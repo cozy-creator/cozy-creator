@@ -10,16 +10,19 @@
 
 use std::future::{Future, IntoFuture};
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::Thread;
 
-use strassen::author::facade::{SessionRequestHost, with_request};
+use strassen::author::facade::{LlmLogitFilter, SessionRequestHost, with_request};
 use strassen::author::{
-    ArtifactStore, AuthorSession, CheckpointWeightStore, OperationId, RequestSpec,
+    ArtifactStore, AuthorError, AuthorResult, AuthorSession, CheckpointWeightStore, OperationId,
+    RequestSpec,
 };
 use strassen::prelude::{
-    Bounded, DraftPolicy, GenerateOptions, Grammar, Image, Media, Sampling, StopReason,
+    Bounded, DraftPolicy, GenerateOptions, Grammar, Image, Media, Part, Sampling, StopReason,
+    Stream, TextDelta, TokenizeOpts,
 };
 use strassen::tokenizer::Tokenizer;
 use strassen::{Engine, HardwareBudget, SmArch};
@@ -187,6 +190,202 @@ mod user_pkg {
             .await?;
         Ok((child_out, oracle_out))
     }
+
+    /// Build a multimodal user-turn chat prompt for `model` (`qwen3_vl::MODEL` or `qwen3_5::MODEL`).
+    pub(super) fn build_vl_chat_tokens(
+        req: &Request<'_>,
+        role: &str,
+        model: &'static Lm,
+        img: Image,
+        prompt: &str,
+    ) -> Result<Tokens> {
+        let media = Media::Image(img);
+        let parts = [UserPart::Media(&media), UserPart::Text(prompt)];
+        let turns = [Turn::User(&parts)];
+        let chat = Chat {
+            turns: &turns,
+            generation_prompt: true,
+            reasoning: Reasoning::Default,
+            tools: None,
+        };
+        req.template(role, model, &chat)
+    }
+
+    /// Direct stateless shifted-target oracle for `qwen3_5::draft_forward` (ZERO shared code with
+    /// `GenerateRunner` or `run_draft_forward_step`!):
+    /// Given `ids[0..L]`, `positions[0..L]`, and exact shifted target carries `[0, h_0..h_{L-2}]`,
+    /// returns `(draft_k[0..L], draft_v[0..L], last_row_logits)` computed directly from block weights.
+    pub(super) async fn oracle_shifted_draft_kv_and_logits(
+        req: &mut Request<'_>,
+        role: &str,
+        ids: &[u32],
+        positions: &[i32],
+        shifted_carries_f32: &[f32],
+        cfg: &qwen3_5::Qwen35Config,
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        let seq_len = ids.len();
+        let h = cfg.hidden_size;
+        let ids_bytes: Vec<u8> = ids.iter().flat_map(|&x| (x as i32).to_le_bytes()).collect();
+        let pos_bytes: Vec<u8> = positions.iter().flat_map(|&x| x.to_le_bytes()).collect();
+        let carry_bytes: Vec<u8> = shifted_carries_f32
+            .iter()
+            .flat_map(|&x| x.to_le_bytes())
+            .collect();
+
+        let ids_t = req
+            .import(HostTensor::from_raw(
+                TensorDesc::contiguous(vec![seq_len], DType::I32),
+                ids_bytes,
+            )?)
+            .await?;
+        let pos_t = req
+            .import(HostTensor::from_raw(
+                TensorDesc::contiguous(vec![seq_len], DType::I32),
+                pos_bytes,
+            )?)
+            .await?;
+        let h_prev_t = req
+            .import(HostTensor::from_raw(
+                TensorDesc::contiguous(vec![1, seq_len, h], DType::F32),
+                carry_bytes,
+            )?)
+            .await?;
+
+        let (k_t, v_t, logits_t) = req
+            .compute(&(ids_t, pos_t, h_prev_t), |ops, (ids_v, pos_v, h_prev_v)| {
+                let s = ops.slot(role)?;
+                let e_raw = s.embedding("token_embd", ids_v)?;
+                let e = s.reshape(e_raw, [1, seq_len, h])?;
+                let q_dim = cfg.heads * cfg.head_dim;
+                let kv_dim = cfg.kv_heads * cfg.head_dim;
+                let rms = |b: &Ops<'_>, name: &str, x: Value<'_>| -> Result<Value<'_>> {
+                    if !cfg.zero_centered_rmsnorm {
+                        return b.rms_norm_weighted(name, x, cfg.rms_norm_eps);
+                    }
+                    let sh = b.shape(x)?;
+                    let dt = b.dtype(x)?;
+                    let dim = *sh.last().unwrap();
+                    let base = b.rms_norm(name, x, cfg.rms_norm_eps)?;
+                    let w = b.weight_tensor(&format!("{name}.weight"), &[dim], dt)?;
+                    let mut wsh = vec![1usize; sh.len()];
+                    wsh[sh.len() - 1] = dim;
+                    let w_exp = b.expand(b.reshape(w, wsh)?, &sh)?;
+                    b.add(base, b.mul(base, w_exp)?)
+                };
+
+                let use_hf = s.has_weight("mtp.eh_proj.weight");
+                let run_block = |b: &Ops<'_>,
+                                 enorm_k: &str,
+                                 hnorm_k: &str,
+                                 eh_k: &str,
+                                 post_k: &str|
+                 -> Result<(Value<'_>, Value<'_>, Value<'_>)> {
+                    let en = rms(b, enorm_k, e)?;
+                    let hn = rms(b, hnorm_k, h_prev_v)?;
+                    let eh = b.concat(&[en, hn], 2)?;
+                    let x = b.linear(eh_k, eh, h)?;
+                    let an = rms(b, "attn_norm", x)?;
+
+                    let qg = b.linear_opt_bias("attn_q", an, 2 * q_dim)?;
+                    let qg5 = b.reshape(qg, [1, seq_len, cfg.heads, 2, cfg.head_dim])?;
+                    let q = b.reshape(b.slice(qg5, 3, 0, 1)?, [1, seq_len, cfg.heads, cfg.head_dim])?;
+                    let gate =
+                        b.reshape(b.slice(qg5, 3, 1, 1)?, [1, seq_len, cfg.heads, cfg.head_dim])?;
+                    let k = b.reshape(
+                        b.linear_opt_bias("attn_k", an, kv_dim)?,
+                        [1, seq_len, cfg.kv_heads, cfg.head_dim],
+                    )?;
+                    let v = b.reshape(
+                        b.linear_opt_bias("attn_v", an, kv_dim)?,
+                        [1, seq_len, cfg.kv_heads, cfg.head_dim],
+                    )?;
+                    let q = rms(b, "attn_q_norm", q)?;
+                    let k = rms(b, "attn_k_norm", k)?;
+                    let q = b.rope_pos_sections(
+                        q,
+                        pos_v,
+                        cfg.partial_rotary_dim,
+                        false,
+                        cfg.rope_theta,
+                        cfg.mrope_sections,
+                    )?;
+                    let k = b.rope_pos_sections(
+                        k,
+                        pos_v,
+                        cfg.partial_rotary_dim,
+                        false,
+                        cfg.rope_theta,
+                        cfg.mrope_sections,
+                    )?;
+                    let mut attn = Attn::new(cfg.heads, cfg.kv_heads, cfg.head_dim);
+                    attn.scale = Some(1.0_f32 / (cfg.head_dim as f32).sqrt());
+                    attn.causal = Causal::BottomRight;
+                    let y = b.attention(q, &[(k, v)], &attn)?;
+                    let gy = b.mul(y, b.sigmoid(gate)?)?;
+                    let flat = b.reshape(gy, [1, seq_len, q_dim])?;
+                    let ao = b.linear_opt_bias("attn_output", flat, h)?;
+                    let u = b.add(x, ao)?;
+                    let fn_in = rms(b, post_k, u)?;
+                    let g_mlp = b.linear("ffn_gate", fn_in, cfg.intermediate_size)?;
+                    let u_mlp = b.linear("ffn_up", fn_in, cfg.intermediate_size)?;
+                    let mlp = b.linear("ffn_down", b.silu_mul(g_mlp, u_mlp)?, h)?;
+                    let y_out = b.add(u, mlp)?;
+                    Ok((k, v, y_out))
+                };
+
+                let (k_out, v_out, y) = if use_hf {
+                    let b = s.sub("mtp");
+                    run_block(&b, "enorm", "hnorm", "eh_proj", "ffn_norm")?
+                } else {
+                    let mut kv_out = None;
+                    let y = s.block(cfg.trunk_layers, "blk", |b| {
+                        let (k, v, y_blk) = run_block(
+                            b,
+                            "nextn.enorm",
+                            "nextn.hnorm",
+                            "nextn.eh_proj",
+                            "attn_post_norm",
+                        )?;
+                        kv_out = Some((k, v));
+                        Ok(y_blk)
+                    })?;
+                    let (k, v) = kv_out.unwrap();
+                    (k, v, y)
+                };
+                let head_norm = if use_hf && s.has_weight("mtp.shared_head_norm.weight") {
+                    "mtp.shared_head_norm"
+                } else {
+                    cfg.shared_head_norm_or_target()
+                };
+                let h_out = rms(&s, head_norm, y)?;
+                let last_row = s.slice(h_out, 1, seq_len - 1, 1)?;
+                let logits = s.linear("output", last_row, cfg.vocab_size)?;
+                Ok((k_out, v_out, logits))
+            })
+            .await?;
+
+        Ok((
+            req.readback(&k_t).await?.to_f32()?,
+            req.readback(&v_t).await?.to_f32()?,
+            req.readback(&logits_t).await?.to_f32()?,
+        ))
+    }
+
+    /// Encode `text` headlessly (`Tap::FinalNorm`) returning `(token_count, hidden_f32)`.
+    pub(super) async fn encode_qwen35_final_norm(
+        req: &mut Request<'_>,
+        role: &str,
+        text: &str,
+        add_special: bool,
+        parse_special: bool,
+    ) -> Result<(usize, Vec<f32>)> {
+        let spec = TextEncode::raw(&qwen3_5::MODEL, text)
+            .with_special(add_special, parse_special)
+            .with_taps(Taps::new(vec![Tap::FinalNorm], LayerPack::Concat));
+        let enc = req.encode_text(role, &spec).await?;
+        let vals = req.readback(&enc.hidden).await?.to_f32()?;
+        Ok((enc.meta.token_count, vals))
+    }
 }
 
 // ============================================================================
@@ -308,12 +507,11 @@ fn tiny_vl_config(deepstack_idx: Vec<usize>) -> Qwen3VlConfig {
     }
 }
 
-fn populate_vl_weights(
+fn populate_vl_vision_weights(
     store: &CheckpointWeightStore,
     slot: &str,
     cfg: &Qwen3VlConfig,
     use_conv3d_hf_layout: bool,
-    include_lm_head: bool,
     deepstack_scale: f32,
 ) {
     let v = cfg.vision.as_ref().expect("vision config");
@@ -521,6 +719,17 @@ fn populate_vl_weights(
             &vec![0.0; v.out_hidden_size],
         )
         .unwrap();
+}
+
+fn populate_vl_weights(
+    store: &CheckpointWeightStore,
+    slot: &str,
+    cfg: &Qwen3VlConfig,
+    use_conv3d_hf_layout: bool,
+    include_lm_head: bool,
+    deepstack_scale: f32,
+) {
+    populate_vl_vision_weights(store, slot, cfg, use_conv3d_hf_layout, deepstack_scale);
 
     // Text backbone
     let h = cfg.hidden_size;
@@ -665,6 +874,7 @@ fn tiny_qwen35_config(hf_style: bool, has_mtp_draft: bool) -> Qwen35Config {
         } else {
             None
         },
+        vision: None,
     }
 }
 
@@ -1488,4 +1698,822 @@ fn qwen3_5_hybrid_gdn_mtp_shifted_own_kv_rollback_fork_reuse_and_grammar() {
             "forked Qwen3.5 child must match isolated oracle bit-exact (hf={hf_style})"
         );
     }
+}
+
+// ============================================================================
+// Codex Audit & Claude Section 4 Conformance Controls (P2, P4.1–P4.4, FLUX.2)
+// ============================================================================
+
+fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len(), "slice lengths must match");
+    a.iter()
+        .zip(b.iter())
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0_f32, f32::max)
+}
+
+#[test]
+fn p2_multimodal_same_session_a_b_a_invalidates_changed_media_and_binding() {
+    let vl_cfg = tiny_vl_config(vec![0, 1]);
+    let mut q35_cfg = tiny_qwen35_config(true, false);
+    q35_cfg.vision = tiny_vl_config(vec![]).vision;
+
+    let store = Arc::new(CheckpointWeightStore::new());
+    populate_vl_weights(&store, "vl_llm", &vl_cfg, true, true, 1.0);
+    // Qwen3.5 multimodal slot: trunk weights + vision tower weights (`v.*`/`mm.*`).
+    populate_qwen35_weights(&store, "q35_vl", &q35_cfg, true);
+    populate_vl_vision_weights(&store, "q35_vl", &tiny_vl_config(vec![]), true, 1.0);
+
+    let artifacts = Arc::new(Mutex::new(ArtifactStore::new()));
+    // Two distinct images with IDENTICAL 8x8 dimensions, IDENTICAL placeholder token layout,
+    // IDENTICAL 1D/4D M-RoPE positions, and IDENTICAL trailing text suffix!
+    let img_a = make_solid_rgb_image(&artifacts, 8, 8, [235, 20, 20]);
+    let img_b = make_solid_rgb_image(&artifacts, 8, 8, [15, 30, 240]);
+
+    let opts = GenerateOptions {
+        sampling: Sampling::Greedy,
+        max_tokens: 3,
+        draft: DraftPolicy::Off,
+        ..GenerateOptions::default()
+    };
+
+    for (role, model) in [
+        ("vl_llm", &strassen_llm::qwen3_vl::MODEL),
+        ("q35_vl", &strassen_llm::qwen3_5::MODEL),
+    ] {
+        let mut session = make_cpu_session(Arc::clone(&store));
+        let mut host = SessionRequestHost::new(&mut session)
+            .with_resolver(store.as_ref())
+            .with_artifact_store(Arc::clone(&artifacts))
+            .with_slot_config("vl_llm", &vl_cfg)
+            .unwrap()
+            .with_slot_config("q35_vl", &q35_cfg)
+            .unwrap()
+            .with_tokenizer("vl_llm", make_vl_tokenizer())
+            .with_tokenizer("q35_vl", make_vl_tokenizer())
+            .with_capture_prefill_logits(true);
+
+        // Fresh single-turn controls for A and B.
+        let run_fresh = |host: &mut SessionRequestHost<'_>, img: Image| -> (Vec<f32>, Vec<u32>) {
+            host.clear_last_prefill_logits();
+            let out = with_request(host, |req| {
+                let toks = user_pkg::build_vl_chat_tokens(req, role, model, img, "describe red")?;
+                let mut s = req.session(role);
+                block_on(req.generate(&mut s, &toks, model, &opts))
+            })
+            .unwrap();
+            (host.last_prefill_logits().unwrap().to_vec(), out.tokens)
+        };
+
+        let (fresh_a_logits, fresh_a_toks) = run_fresh(&mut host, img_a.clone());
+        let (fresh_b_logits, fresh_b_toks) = run_fresh(&mut host, img_b.clone());
+        assert!(
+            max_abs_diff(&fresh_a_logits, &fresh_b_logits) > 1e-4,
+            "{role}: distinct images A and B must produce measurably different next-token logits"
+        );
+
+        // Same-session A -> B -> A with identical placeholder layout & trailing text suffix!
+        let (out_a1, out_b2, out_a3) = with_request(&mut host, |req| {
+            let toks_a =
+                user_pkg::build_vl_chat_tokens(req, role, model, img_a.clone(), "describe red")?;
+            let toks_b =
+                user_pkg::build_vl_chat_tokens(req, role, model, img_b.clone(), "describe red")?;
+            assert_eq!(toks_a.ids(), toks_b.ids(), "placeholder token IDs must be identical");
+            assert_eq!(
+                toks_a.positions(),
+                toks_b.positions(),
+                "1D positions must be identical"
+            );
+            assert_eq!(toks_a.kinds(), toks_b.kinds(), "token kinds must be identical");
+
+            let mut same_s = req.session(role);
+            let o1 = block_on(req.generate(&mut same_s, &toks_a, model, &opts))?;
+            let o2 = block_on(req.generate(&mut same_s, &toks_b, model, &opts))?;
+            let o3 = block_on(req.generate(&mut same_s, &toks_a, model, &opts))?;
+            Ok::<_, AuthorError>((o1, o2, o3))
+        })
+        .unwrap();
+
+        // Also capture exact per-turn prefill logits on the SAME session across A -> B -> A by
+        // reading `last_prefill_logits()` after each turn (using `max_tokens = 1` + same session
+        // inside a helper or comparing via `capture_prefill_logits` on each turn).
+        assert_eq!(out_a1.tokens, fresh_a_toks, "{role}: turn 1 (A) tokens must match fresh A");
+        assert_eq!(
+            out_b2.tokens, fresh_b_toks,
+            "{role}: turn 2 (A -> B on same session) tokens must match fresh B, NOT stale A!"
+        );
+        assert_eq!(
+            out_a3.tokens, fresh_a_toks,
+            "{role}: turn 3 (B -> A on same session) tokens must match fresh A, NOT stale B!"
+        );
+        // Verify turn 3's captured prefill logits (last turn on `same_s`) match fresh A bit-for-bit!
+        let turn3_logits = host.last_prefill_logits().unwrap().to_vec();
+        assert!(
+            max_abs_diff(&turn3_logits, &fresh_a_logits) < 1e-5,
+            "{role}: turn 3 (B -> A) prefill next-token logits must match fresh A (diff={})",
+            max_abs_diff(&turn3_logits, &fresh_a_logits)
+        );
+
+        // And explicitly verify turn 2 (`A -> B`) prefill next-token logits match fresh B bit-for-bit!
+        host.clear_last_prefill_logits();
+        with_request(&mut host, |req| {
+            let toks_a =
+                user_pkg::build_vl_chat_tokens(req, role, model, img_a.clone(), "describe red")?;
+            let toks_b =
+                user_pkg::build_vl_chat_tokens(req, role, model, img_b.clone(), "describe red")?;
+            let mut same_s = req.session(role);
+            let _ = block_on(req.generate(&mut same_s, &toks_a, model, &opts))?;
+            let _ = block_on(req.generate(&mut same_s, &toks_b, model, &opts))?;
+            Ok::<_, AuthorError>(())
+        })
+        .unwrap();
+        let turn2_logits = host.last_prefill_logits().unwrap().to_vec();
+        assert!(
+            max_abs_diff(&turn2_logits, &fresh_b_logits) < 1e-5,
+            "{role}: turn 2 (A -> B) prefill next-token logits must match fresh B (diff={})",
+            max_abs_diff(&turn2_logits, &fresh_b_logits)
+        );
+    }
+
+    // Also verify `.reusable()` cache invalidates when weights_revision changes!
+    let mut session = make_cpu_session(Arc::clone(&store));
+    {
+        let mut host = SessionRequestHost::new(&mut session)
+            .with_resolver(store.as_ref())
+            .with_artifact_store(Arc::clone(&artifacts))
+            .with_slot_config("vl_llm", &vl_cfg)
+            .unwrap()
+            .with_tokenizer("vl_llm", make_vl_tokenizer());
+        let first = with_request(&mut host, |req| {
+            let toks_a = user_pkg::build_vl_chat_tokens(
+                req,
+                "vl_llm",
+                &strassen_llm::qwen3_vl::MODEL,
+                img_a.clone(),
+                "describe red",
+            )?;
+            let mut s = req.session("vl_llm").reusable();
+            block_on(req.generate(&mut s, &toks_a, &strassen_llm::qwen3_vl::MODEL, &opts))
+        })
+        .unwrap();
+        assert_eq!(first.usage.cached, 0);
+    }
+    // Rebind a fresh weight store (bumping `weights_revision`) -> `.reusable()` cache MUST NOT hit!
+    let store2 = Arc::new(CheckpointWeightStore::new());
+    populate_vl_weights(&store2, "vl_llm", &vl_cfg, true, true, 1.0);
+    session.rebind_weights(Arc::clone(&store2));
+    {
+        let mut host = SessionRequestHost::new(&mut session)
+            .with_resolver(store2.as_ref())
+            .with_artifact_store(Arc::clone(&artifacts))
+            .with_slot_config("vl_llm", &vl_cfg)
+            .unwrap()
+            .with_tokenizer("vl_llm", make_vl_tokenizer());
+        let after_rebind = with_request(&mut host, |req| {
+            let toks_a = user_pkg::build_vl_chat_tokens(
+                req,
+                "vl_llm",
+                &strassen_llm::qwen3_vl::MODEL,
+                img_a.clone(),
+                "describe red",
+            )?;
+            let mut s = req.session("vl_llm").reusable();
+            block_on(req.generate(&mut s, &toks_a, &strassen_llm::qwen3_vl::MODEL, &opts))
+        })
+        .unwrap();
+        assert_eq!(
+            after_rebind.usage.cached, 0,
+            "rebound weights_revision must invalidate reusable prefix cache"
+        );
+    }
+}
+
+#[test]
+fn p4_1_unsupported_grammars_regex_and_lark_refused_before_prefill() {
+    let cfg = tiny_qwen35_config(true, false);
+    let store = Arc::new(CheckpointWeightStore::new());
+    populate_qwen35_weights(&store, "qwen35", &cfg, true);
+
+    for bad_grammar in [
+        Grammar::Regex("[0-9]+".to_owned()),
+        Grammar::Lark("start: /[a-z]+/".to_owned()),
+        Grammar::Lark(String::new()),
+    ] {
+        let mut session = make_cpu_session(Arc::clone(&store));
+        let mut host = SessionRequestHost::new(&mut session)
+            .with_resolver(store.as_ref())
+            .with_slot_config("qwen35", &cfg)
+            .unwrap()
+            .with_tokenizer("qwen35", make_vl_tokenizer());
+
+        let opts = GenerateOptions {
+            sampling: Sampling::Greedy,
+            max_tokens: 4,
+            grammar: Some(bad_grammar.clone()),
+            ..GenerateOptions::default()
+        };
+        let (res, consumed) = with_request(&mut host, |req| {
+            let toks = req
+                .tokenize("qwen35", "describe alpine lake", &TokenizeOpts::default())
+                .unwrap();
+            let mut s = req.session("qwen35");
+            let r = block_on(req.generate(&mut s, &toks, &strassen_llm::qwen3_5::MODEL, &opts));
+            (r, s.consumed())
+        });
+        assert!(
+            matches!(res, Err(AuthorError::Unsupported { .. })),
+            "unsupported grammar {bad_grammar:?} must refuse with AuthorError::Unsupported, got {res:?}"
+        );
+        assert_eq!(
+            consumed, 0,
+            "refusal for {bad_grammar:?} must happen BEFORE prefill"
+        );
+        assert_eq!(
+            host.llm_stats().graph_recordings,
+            0,
+            "refusal for {bad_grammar:?} must record ZERO graphs"
+        );
+    }
+}
+
+#[test]
+fn p4_2_streaming_delivers_committed_visible_first_delta_before_completion() {
+    let cfg = tiny_qwen35_config(true, false);
+    let store = Arc::new(CheckpointWeightStore::new());
+    populate_qwen35_weights(&store, "qwen35", &cfg, true);
+
+    // Control 1: Pull first visible delta via `Generating::next_event()` while `!is_finished()`,
+    // cancel immediately, and prove tokens 2..6 had NEVER been generated yet!
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cb_count = Arc::new(AtomicUsize::new(0));
+    let cb_count_ref = Arc::clone(&cb_count);
+    let cancel_ref = Arc::clone(&cancel);
+
+    let engine = Engine::cpu(SmArch::Sm120);
+    let budget = HardwareBudget {
+        usable_vram_bytes: 1024 * 1024 * 1024,
+        vram_cap_bytes: None,
+        pcie_h2d_gbps: 25.0,
+        steps: 1,
+        block_compute_ms_hint: 1.0,
+    };
+    let spec = RequestSpec::new(1, OperationId::new("strassen-llm-test", "p4-2"), budget)
+        .with_cancel(Arc::clone(&cancel));
+    let mut session = AuthorSession::new(engine, spec);
+    session.rebind_weights(Arc::clone(&store));
+
+    let opts = GenerateOptions {
+        sampling: Sampling::Greedy,
+        max_tokens: 6,
+        stream: Stream::Parts,
+        draft: DraftPolicy::Off,
+        ..GenerateOptions::default()
+    };
+
+    let (first_delta, was_unfinished, cancelled_out) = {
+        let mut host = SessionRequestHost::new(&mut session)
+            .with_resolver(store.as_ref())
+            .with_slot_config("qwen35", &cfg)
+            .unwrap()
+            .with_tokenizer("qwen35", make_vl_tokenizer())
+            .with_text_delta_cb(move |delta: &TextDelta| {
+                if matches!(&delta.part, Part::Text(t) if !t.is_empty()) {
+                    cb_count_ref.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+
+        with_request(&mut host, |req| {
+            let toks = req.tokenize("qwen35", "describe alpine lake", &TokenizeOpts::default())?;
+            let mut s = req.session("qwen35");
+            let mut generating =
+                req.generate(&mut s, &toks, &strassen_llm::qwen3_5::MODEL, &opts);
+            let first = generating
+                .next_event()
+                .expect("must yield first committed visible delta");
+            let unfinished = !generating.is_finished();
+            // Cancel RIGHT AFTER observing delta #1 while tokens 2..6 are still in flight!
+            cancel_ref.store(true, Ordering::SeqCst);
+            let out = block_on(generating)?;
+            Ok::<_, AuthorError>((first, unfinished, out))
+        })
+        .unwrap()
+    };
+
+    assert!(
+        matches!(&first_delta.part, Part::Text(t) if !t.is_empty()),
+        "first delta must be non-empty committed visible Part::Text, got {first_delta:?}"
+    );
+    assert!(
+        was_unfinished,
+        "generation MUST still be in flight when first visible delta is delivered!"
+    );
+    assert_eq!(
+        cb_count.load(Ordering::SeqCst),
+        1,
+        "live callback must have fired for delta #1 before cancellation halted tokens 2..6"
+    );
+    assert_eq!(
+        cancelled_out.stop,
+        StopReason::Cancelled,
+        "cancelling after first delta must stop mid-flight"
+    );
+    assert_eq!(
+        cancelled_out.tokens.len(),
+        1,
+        "tokens 2..6 must NOT have been generated before first visible delta was delivered!"
+    );
+
+    // Control 2: Full uncancelled run yields first delta mid-flight, then finishes all 6 tokens!
+    let streamed_text = Arc::new(Mutex::new(String::new()));
+    let streamed_text_ref = Arc::clone(&streamed_text);
+    let mut session2 = make_cpu_session(Arc::clone(&store));
+    let mut host2 = SessionRequestHost::new(&mut session2)
+        .with_resolver(store.as_ref())
+        .with_slot_config("qwen35", &cfg)
+        .unwrap()
+        .with_tokenizer("qwen35", make_vl_tokenizer())
+        .with_text_delta_cb(move |delta: &TextDelta| {
+            if let Part::Text(t) = &delta.part {
+                streamed_text_ref.lock().unwrap().push_str(t);
+            }
+        });
+    let (first2, unfinished2, full_out) = with_request(&mut host2, |req| {
+        let toks = req.tokenize("qwen35", "describe alpine lake", &TokenizeOpts::default())?;
+        let mut s = req.session("qwen35");
+        let mut generating = req.generate(&mut s, &toks, &strassen_llm::qwen3_5::MODEL, &opts);
+        let first = generating.next_event().unwrap();
+        let unfinished = !generating.is_finished();
+        let out = block_on(generating)?;
+        Ok::<_, AuthorError>((first, unfinished, out))
+    })
+    .unwrap();
+    assert!(matches!(&first2.part, Part::Text(t) if !t.is_empty()));
+    assert!(unfinished2);
+    assert_eq!(full_out.stop, StopReason::MaxTokens);
+    assert_eq!(full_out.tokens.len(), 6);
+    assert_eq!(*streamed_text.lock().unwrap(), full_out.text);
+}
+
+#[test]
+fn p4_3_speculative_repair_failure_emits_zero_uncommitted_deltas_or_grammar_advances() {
+    struct RecordingFilter {
+        committed: Arc<Mutex<Vec<u32>>>,
+    }
+    impl LlmLogitFilter for RecordingFilter {
+        fn mask_logits(&mut self, _logits: &mut [f32]) -> AuthorResult<()> {
+            Ok(())
+        }
+        fn commit_token(&mut self, token_id: u32) -> AuthorResult<()> {
+            self.committed.lock().unwrap().push(token_id);
+            Ok(())
+        }
+    }
+
+    let cfg = tiny_qwen35_config(true, true);
+    let store = Arc::new(CheckpointWeightStore::new());
+    populate_qwen35_weights(&store, "qwen35", &cfg, true);
+
+    // Get deterministic baseline greedy tokens [b0, b1, b2, b3].
+    let base_tokens = {
+        let mut session = make_cpu_session(Arc::clone(&store));
+        let mut host = SessionRequestHost::new(&mut session)
+            .with_resolver(store.as_ref())
+            .with_slot_config("qwen35", &cfg)
+            .unwrap()
+            .with_tokenizer("qwen35", make_vl_tokenizer());
+        let opts = GenerateOptions {
+            sampling: Sampling::Greedy,
+            max_tokens: 4,
+            draft: DraftPolicy::Off,
+            ..GenerateOptions::default()
+        };
+        with_request(&mut host, |req| {
+            let toks = req.tokenize("qwen35", "describe alpine lake", &TokenizeOpts::default())?;
+            let mut s = req.session("qwen35");
+            block_on(req.generate(&mut s, &toks, &strassen_llm::qwen3_5::MODEL, &opts))
+        })
+        .unwrap()
+        .tokens
+    };
+    let b0 = base_tokens[0];
+    let b1 = base_tokens[1];
+    let wrong_b2 = (base_tokens[2] + 1) % 60 + 2;
+
+    // Test BOTH fallible repair stages: target recurrent rollback AND draft KV repair!
+    for fault_stage in ["recurrent_rollback", "draft_repair"] {
+        let deltas_seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let committed_toks: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+        let deltas_cb = Arc::clone(&deltas_seen);
+
+        let mut session = make_cpu_session(Arc::clone(&store));
+        let mut host = SessionRequestHost::new(&mut session)
+            .with_resolver(store.as_ref())
+            .with_slot_config("qwen35", &cfg)
+            .unwrap()
+            .with_tokenizer("qwen35", make_vl_tokenizer())
+            .with_text_delta_cb(move |delta: &TextDelta| {
+                if let Part::Text(t) = &delta.part {
+                    deltas_cb.lock().unwrap().push(t.clone());
+                }
+            })
+            .with_logit_filter(RecordingFilter {
+                committed: Arc::clone(&committed_toks),
+            })
+            .with_speculative_repair_fault(fault_stage);
+
+        let opts = GenerateOptions {
+            sampling: Sampling::Greedy,
+            max_tokens: 4,
+            stream: Stream::Parts,
+            draft: DraftPolicy::Force(2),
+            ..GenerateOptions::default()
+        };
+        // Round 0 proposes `[b1, wrong_b2]` so `b1` MATCHES (`matched = 1`, `consumed_in_round = 2 < 3`).
+        // Before the P4.3 fix, `b1`'s delta AND `commit_token(b1)` escaped BEFORE repair failed!
+        let (res, final_toks_len, final_consumed, prompt_len) = with_request(&mut host, |req| {
+            let toks = req
+                .tokenize("qwen35", "describe alpine lake", &TokenizeOpts::default())
+                .unwrap();
+            let plen = toks.len();
+            let mut s = req
+                .session("qwen35")
+                .with_diagnostic_draft_rounds(vec![vec![b1, wrong_b2]]);
+            let r = block_on(req.generate(&mut s, &toks, &strassen_llm::qwen3_5::MODEL, &opts));
+            (r, s.tokens().len(), s.consumed(), plen)
+        });
+
+        assert!(
+            matches!(res, Err(AuthorError::Backend { .. })),
+            "stage '{fault_stage}' must surface injected repair error, got {res:?}"
+        );
+        // ONLY initial prefill anchor `b0` (committed in Step A before round 0) may be present!
+        // ZERO commits or text deltas for `b1` (matched inside the failed round) may escape!
+        let committed = committed_toks.lock().unwrap().clone();
+        assert_eq!(
+            committed,
+            vec![b0],
+            "stage '{fault_stage}': ZERO grammar advances may escape from failed speculative round (got {committed:?}, expected only anchor [{b0}])"
+        );
+        assert_eq!(
+            deltas_seen.lock().unwrap().len(),
+            1,
+            "stage '{fault_stage}': ZERO text deltas for matched draft token b1 may escape on repair failure"
+        );
+        assert_eq!(
+            final_toks_len,
+            prompt_len + 1,
+            "stage '{fault_stage}': session.history must NOT contain uncommitted token b1"
+        );
+        assert_eq!(
+            final_consumed, prompt_len,
+            "stage '{fault_stage}': session.consumed must NOT advance on repair failure"
+        );
+    }
+}
+
+#[test]
+fn p4_4_shifted_mtp_prompt_catchup_first_proposal_and_post_rejection_kv_match_oracle() {
+    let cfg = tiny_qwen35_config(true, true);
+    let store = Arc::new(CheckpointWeightStore::new());
+    populate_qwen35_weights(&store, "qwen35", &cfg, true);
+    let tok = make_vl_tokenizer();
+
+    let mut session = make_cpu_session(Arc::clone(&store));
+    let mut host = SessionRequestHost::new(&mut session)
+        .with_resolver(store.as_ref())
+        .with_slot_config("qwen35", &cfg)
+        .unwrap()
+        .with_tokenizer("qwen35", tok.clone())
+        .with_capture_draft_proposals();
+
+    let prompt_str = "describe alpine lake";
+    let prompt_ids = tok.encode_with_special_parsing(prompt_str, false);
+    let n = prompt_ids.len();
+    assert_eq!(n, 3);
+
+    // Helper: extract first `rows` logical rows from `[1, cap, kv_heads, head_dim]` BSHD buffer.
+    let slice_kv_rows = |buf: &[f32], rows: usize| -> Vec<f32> {
+        let row_elems = cfg.kv_heads * cfg.head_dim;
+        buf[..rows * row_elems].to_vec()
+    };
+
+    // Baseline greedy tokens `[b0, b1, b2, b3]`.
+    let base_out = with_request(&mut host, |req| {
+        let toks = req.tokenize("qwen35", prompt_str, &TokenizeOpts::default())?;
+        let mut s = req.session("qwen35");
+        block_on(req.generate(
+            &mut s,
+            &toks,
+            &strassen_llm::qwen3_5::MODEL,
+            &GenerateOptions {
+                sampling: Sampling::Greedy,
+                max_tokens: 4,
+                draft: DraftPolicy::Off,
+                ..GenerateOptions::default()
+            },
+        ))
+    })
+    .unwrap();
+    let b0 = base_out.tokens[0];
+    let b1 = base_out.tokens[1];
+    let wrong_b1 = (b1 + 1) % 60 + 2;
+    let wrong_b2 = (base_out.tokens[2] + 1) % 60 + 2;
+
+    // Build independent shifted-target oracle for `[prompt..., b0, b1]`!
+    let full_seq_ids = vec![prompt_ids[0], prompt_ids[1], prompt_ids[2], b0, b1];
+    let full_seq_text = full_seq_ids
+        .iter()
+        .map(|&id| tok.id_to_token(id).unwrap())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let (_, h_target_all) = with_request(&mut host, |req| {
+        block_on(user_pkg::encode_qwen35_final_norm(
+            req,
+            "qwen35",
+            &full_seq_text,
+            false,
+            false,
+        ))
+    })
+    .unwrap();
+    let h = cfg.hidden_size;
+    assert_eq!(h_target_all.len(), full_seq_ids.len() * h);
+
+    let shifted_carries = |len: usize| -> Vec<f32> {
+        let mut out = vec![0.0_f32; len * h];
+        for i in 1..len {
+            out[i * h..(i + 1) * h].copy_from_slice(&h_target_all[(i - 1) * h..i * h]);
+        }
+        out
+    };
+
+    // 1. Subcheck A: Draft prompt catch-up (max_tokens = 0, DraftPolicy::Force(2))
+    //    `draft_consumed == prompt.len()` AND draft K/V rows `0..N` == shifted-target oracle!
+    let (prompt_draft_consumed, prompt_draft_k, prompt_draft_v) = with_request(&mut host, |req| {
+        let toks = req.tokenize("qwen35", prompt_str, &TokenizeOpts::default())?;
+        let mut s = req.session("qwen35");
+        let _ = block_on(req.generate(
+            &mut s,
+            &toks,
+            &strassen_llm::qwen3_5::MODEL,
+            &GenerateOptions {
+                sampling: Sampling::Greedy,
+                max_tokens: 0,
+                draft: DraftPolicy::Force(2),
+                ..GenerateOptions::default()
+            },
+        ))?;
+        let snap = block_on(s.draft_snapshot())?;
+        let (kt, vt) = snap.layer_kv(0).expect("draft KV layer 0 must exist");
+        let k_f32 = block_on(req.readback(kt))?.to_f32()?;
+        let v_f32 = block_on(req.readback(vt))?.to_f32()?;
+        Ok::<_, AuthorError>((s.draft_consumed(), k_f32, v_f32))
+    })
+    .unwrap();
+    assert_eq!(
+        prompt_draft_consumed, n,
+        "shifted MTP draft must catch up over ALL prompt tokens before proposing (got {prompt_draft_consumed}, expected {n})"
+    );
+    let pos_n: Vec<i32> = (0..n as i32).collect();
+    let (oracle_prompt_k, oracle_prompt_v, _) = with_request(&mut host, |req| {
+        block_on(user_pkg::oracle_shifted_draft_kv_and_logits(
+            req,
+            "qwen35",
+            &prompt_ids,
+            &pos_n,
+            &shifted_carries(n),
+            &cfg,
+        ))
+    })
+    .unwrap();
+    assert!(
+        max_abs_diff(&slice_kv_rows(&prompt_draft_k, n), &oracle_prompt_k) < 1e-5,
+        "draft prompt K rows must match direct shifted-target oracle"
+    );
+    assert!(
+        max_abs_diff(&slice_kv_rows(&prompt_draft_v, n), &oracle_prompt_v) < 1e-5,
+        "draft prompt V rows must match direct shifted-target oracle"
+    );
+
+    // 2. Subcheck B: Actual first draft proposal logits & token ID vs direct shifted-target oracle
+    //    AND failing control vs broken cursor-0 (no prompt catch-up) draft!
+    host.clear_draft_proposals_log();
+    let _ = with_request(&mut host, |req| {
+        let toks = req.tokenize("qwen35", prompt_str, &TokenizeOpts::default())?;
+        let mut s = req.session("qwen35");
+        block_on(req.generate(
+            &mut s,
+            &toks,
+            &strassen_llm::qwen3_5::MODEL,
+            &GenerateOptions {
+                sampling: Sampling::Greedy,
+                max_tokens: 4,
+                draft: DraftPolicy::Force(2),
+                ..GenerateOptions::default()
+            },
+        ))
+    })
+    .unwrap();
+    let (r0_idx, r0_props, r0_first_logits_opt) = host.draft_proposals_log()[0].clone();
+    assert_eq!(r0_idx, 0);
+    let r0_first_logits = r0_first_logits_opt.expect("round 0 first proposal logits recorded");
+
+    let pos_n1: Vec<i32> = (0..(n + 1) as i32).collect();
+    let (oracle_n1_k, oracle_n1_v, oracle_first_logits) = with_request(&mut host, |req| {
+        block_on(user_pkg::oracle_shifted_draft_kv_and_logits(
+            req,
+            "qwen35",
+            &full_seq_ids[..n + 1],
+            &pos_n1,
+            &shifted_carries(n + 1),
+            &cfg,
+        ))
+    })
+    .unwrap();
+    let oracle_first_tok = oracle_first_logits
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .unwrap()
+        .0 as u32;
+
+    // Broken cursor-0 control: only feeds `[b0]` with `h_{N-1}` and NO prompt history in KV!
+    let (_, _, broken_cursor0_logits) = with_request(&mut host, |req| {
+        block_on(user_pkg::oracle_shifted_draft_kv_and_logits(
+            req,
+            "qwen35",
+            &[b0],
+            &[n as i32],
+            &h_target_all[(n - 1) * h..n * h],
+            &cfg,
+        ))
+    })
+    .unwrap();
+
+    assert!(
+        max_abs_diff(&r0_first_logits, &oracle_first_logits) < 1e-5,
+        "actual first draft proposal logits must match direct shifted-target oracle (diff={})",
+        max_abs_diff(&r0_first_logits, &oracle_first_logits)
+    );
+    assert_eq!(
+        r0_props[0], oracle_first_tok,
+        "actual first draft proposal token must match direct shifted-target oracle"
+    );
+    assert!(
+        max_abs_diff(&r0_first_logits, &broken_cursor0_logits) > 1e-4,
+        "failing->passing control: caught-up shifted draft must differ from broken cursor-0 draft"
+    );
+
+    // 3. Subcheck C: Post-rejection draft KV vs direct shifted-target oracle (0 matches AND 1 match)!
+    //    Case C1: 0 matches (`[wrong_b1, wrong_b2]`), `max_tokens = 2` -> commits `b0` + correction
+    //    `b1` (pending), repairs draft KV to `N + 1` rows (`[prompt..., b0]`)!
+    let (rej0_consumed, rej0_k, rej0_v) = with_request(&mut host, |req| {
+        let toks = req.tokenize("qwen35", prompt_str, &TokenizeOpts::default())?;
+        let mut s = req
+            .session("qwen35")
+            .with_diagnostic_draft_rounds(vec![vec![wrong_b1, wrong_b2]]);
+        let out = block_on(req.generate(
+            &mut s,
+            &toks,
+            &strassen_llm::qwen3_5::MODEL,
+            &GenerateOptions {
+                sampling: Sampling::Greedy,
+                max_tokens: 2,
+                draft: DraftPolicy::Force(2),
+                ..GenerateOptions::default()
+            },
+        ))?;
+        assert_eq!(out.tokens, vec![b0, b1]);
+        let snap = block_on(s.draft_snapshot())?;
+        let (kt, vt) = snap.layer_kv(0).unwrap();
+        Ok::<_, AuthorError>((
+            s.draft_consumed(),
+            block_on(req.readback(kt))?.to_f32()?,
+            block_on(req.readback(vt))?.to_f32()?,
+        ))
+    })
+    .unwrap();
+    assert_eq!(rej0_consumed, n + 1);
+    assert!(
+        max_abs_diff(&slice_kv_rows(&rej0_k, n + 1), &oracle_n1_k) < 1e-5,
+        "post-0-match rejection draft K rows must match direct shifted-target oracle"
+    );
+    assert!(
+        max_abs_diff(&slice_kv_rows(&rej0_v, n + 1), &oracle_n1_v) < 1e-5,
+        "post-0-match rejection draft V rows must match direct shifted-target oracle"
+    );
+
+    //    Case C2: 1 match (`[b1, wrong_b2]`), `max_tokens = 3` -> commits `b0, b1` + correction
+    //    `b2` (pending), repairs draft KV to `N + 2` rows (`[prompt..., b0, b1]`) with ZERO
+    //    recursive draft carry contamination!
+    let pos_n2: Vec<i32> = (0..(n + 2) as i32).collect();
+    let (oracle_n2_k, oracle_n2_v, _) = with_request(&mut host, |req| {
+        block_on(user_pkg::oracle_shifted_draft_kv_and_logits(
+            req,
+            "qwen35",
+            &full_seq_ids[..n + 2],
+            &pos_n2,
+            &shifted_carries(n + 2),
+            &cfg,
+        ))
+    })
+    .unwrap();
+    let (rej1_consumed, rej1_k, rej1_v) = with_request(&mut host, |req| {
+        let toks = req.tokenize("qwen35", prompt_str, &TokenizeOpts::default())?;
+        let mut s = req
+            .session("qwen35")
+            .with_diagnostic_draft_rounds(vec![vec![b1, wrong_b2]]);
+        let out = block_on(req.generate(
+            &mut s,
+            &toks,
+            &strassen_llm::qwen3_5::MODEL,
+            &GenerateOptions {
+                sampling: Sampling::Greedy,
+                max_tokens: 3,
+                draft: DraftPolicy::Force(2),
+                ..GenerateOptions::default()
+            },
+        ))?;
+        assert_eq!(out.tokens, vec![b0, b1, base_out.tokens[2]]);
+        let snap = block_on(s.draft_snapshot())?;
+        let (kt, vt) = snap.layer_kv(0).unwrap();
+        Ok::<_, AuthorError>((
+            s.draft_consumed(),
+            block_on(req.readback(kt))?.to_f32()?,
+            block_on(req.readback(vt))?.to_f32()?,
+        ))
+    })
+    .unwrap();
+    assert_eq!(rej1_consumed, n + 2);
+    assert!(
+        max_abs_diff(&slice_kv_rows(&rej1_k, n + 2), &oracle_n2_k) < 1e-5,
+        "post-1-match partial rejection draft K rows must match direct shifted-target oracle"
+    );
+    assert!(
+        max_abs_diff(&slice_kv_rows(&rej1_v, n + 2), &oracle_n2_v) < 1e-5,
+        "post-1-match partial rejection draft V rows must match direct shifted-target oracle"
+    );
+}
+
+#[test]
+fn flux2_klein_raw_qwen3_tokenizer_does_not_append_spurious_eos() {
+    // Minimal HF Qwen3-style ByteLevel BPE `tokenizer.json` (NO TemplateProcessing adding BOS/EOS!).
+    let qwen3_tok_json = r#"{
+        "version": "1.0",
+        "added_tokens": [
+            {"id": 0, "content": "<|endoftext|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 1, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 2, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 3, "content": "<think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false},
+            {"id": 4, "content": "</think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false}
+        ],
+        "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false},
+        "post_processor": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": true},
+        "decoder": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false},
+        "model": {
+            "type": "BPE",
+            "vocab": {
+                "<|endoftext|>": 0, "<|im_start|>": 1, "<|im_end|>": 2, "<think>": 3, "</think>": 4,
+                "u": 5, "s": 6, "e": 7, "r": 8, "a": 9, "i": 10, "t": 11, "n": 12,
+                "d": 13, "f": 14, "o": 15, "x": 16, "Ċ": 17, "Ġ": 18
+            },
+            "merges": []
+        }
+    }"#;
+    let tok = Tokenizer::from_json_str(qwen3_tok_json).unwrap();
+    assert!(!tok.special_tokens().add_bos_default);
+    assert!(!tok.special_tokens().add_eos_default);
+    assert!(tok.special_tokens().eos.is_some());
+
+    let formatted = "<|im_start|>user\nred fox<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    let expected_ids = tok.encode_with_special_parsing(formatted, true);
+    // Must end with `\n\n` (17, 17), NEVER a spurious trailing `<|endoftext|>` (0) or `<|im_end|>` (2)!
+    assert_eq!(expected_ids[expected_ids.len() - 2..], [17, 17]);
+
+    let cfg = tiny_qwen35_config(true, false);
+    let store = Arc::new(CheckpointWeightStore::new());
+    populate_qwen35_weights(&store, "qwen35", &cfg, true);
+
+    let mut session = make_cpu_session(Arc::clone(&store));
+    let mut host = SessionRequestHost::new(&mut session)
+        .with_resolver(store.as_ref())
+        .with_slot_config("qwen35", &cfg)
+        .unwrap()
+        .with_tokenizer("qwen35", tok);
+
+    let (token_count, _) = with_request(&mut host, |req| {
+        block_on(user_pkg::encode_qwen35_final_norm(
+            req,
+            "qwen35",
+            formatted,
+            true,
+            true,
+        ))
+    })
+    .unwrap();
+    assert_eq!(
+        token_count,
+        expected_ids.len(),
+        "Template::Raw + add_special=true on Qwen3 tokenizer must NOT append a spurious EOS token!"
+    );
 }

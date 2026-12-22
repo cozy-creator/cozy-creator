@@ -22,6 +22,7 @@ pub mod host_binding;
 pub mod lora_slots;
 pub mod media_io;
 pub(crate) mod model_need;
+pub mod native_llm_plugin;
 pub mod plugin_host;
 pub mod quantize;
 pub mod server;

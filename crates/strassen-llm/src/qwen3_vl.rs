@@ -217,6 +217,102 @@ impl Qwen3VlVisionConfig {
     pub fn effective_video_fps(&self) -> f64 {
         self.video_sample_fps.unwrap_or(DEFAULT_VIDEO_SAMPLE_FPS)
     }
+
+    /// Parse optional `vision_config` from a HuggingFace root `config.json` object (shared by
+    /// both Qwen3-VL and Qwen3.5 multimodal checkpoints).
+    pub fn from_hf_root_json(
+        root_obj: &serde_json::Map<String, serde_json::Value>,
+        text_hidden_size: usize,
+    ) -> AuthorResult<Option<Self>> {
+        let Some(v_obj) = root_obj
+            .get("vision_config")
+            .and_then(serde_json::Value::as_object)
+        else {
+            return Ok(None);
+        };
+        let req_usize = |key: &str| -> AuthorResult<usize> {
+            let v = v_obj
+                .get(key)
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| AuthorError::InvalidOp {
+                    op: "Qwen3VlVisionConfig::from_hf_root_json".into(),
+                    detail: format!("HF vision_config missing integer '{key}'"),
+                })?;
+            usize::try_from(v).map_err(|_| AuthorError::InvalidOp {
+                op: "Qwen3VlVisionConfig::from_hf_root_json".into(),
+                detail: format!("HF vision_config '{key}'={v} overflows usize"),
+            })
+        };
+        let opt_usize = |key: &str| -> Option<usize> {
+            v_obj
+                .get(key)
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+        };
+        let deepstack_visual_indexes: Vec<usize> = v_obj
+            .get("deepstack_visual_indexes")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_u64().and_then(|u| usize::try_from(u).ok()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let use_gelu_erf = v_obj
+            .get("hidden_act")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| s == "gelu");
+        let v_cfg = Self {
+            in_channels: opt_usize("in_channels")
+                .or_else(|| opt_usize("in_chans"))
+                .unwrap_or(3),
+            patch_size: opt_usize("patch_size").unwrap_or(16),
+            temporal_patch_size: opt_usize("temporal_patch_size").unwrap_or(2),
+            spatial_merge_size: opt_usize("spatial_merge_size").unwrap_or(2),
+            hidden_size: req_usize("hidden_size")?,
+            out_hidden_size: opt_usize("out_hidden_size").unwrap_or(text_hidden_size),
+            depth: req_usize("depth")?,
+            num_heads: req_usize("num_heads")?,
+            intermediate_size: req_usize("intermediate_size")?,
+            num_position_embeddings: opt_usize("num_position_embeddings").unwrap_or(2304),
+            layer_norm_eps: v_obj
+                .get("layer_norm_eps")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(1e-6) as f32,
+            rope_theta: v_obj
+                .get("rope_theta")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(10_000.0) as f32,
+            rope_sections: None,
+            deepstack_visual_indexes,
+            min_pixels: default_min_pixels(),
+            max_pixels: default_max_pixels(),
+            image_mean: default_image_mean(),
+            image_std: default_image_std(),
+            vision_start_token_id: root_obj
+                .get("vision_start_token_id")
+                .and_then(serde_json::Value::as_u64)
+                .map_or(DEFAULT_VISION_START_ID, |v| v as u32),
+            vision_end_token_id: root_obj
+                .get("vision_end_token_id")
+                .and_then(serde_json::Value::as_u64)
+                .map_or(DEFAULT_VISION_END_ID, |v| v as u32),
+            image_pad_token_id: root_obj
+                .get("image_token_id")
+                .and_then(serde_json::Value::as_u64)
+                .map_or(DEFAULT_IMAGE_PAD_ID, |v| v as u32),
+            video_pad_token_id: root_obj
+                .get("video_token_id")
+                .and_then(serde_json::Value::as_u64)
+                .map_or(DEFAULT_VIDEO_PAD_ID, |v| v as u32),
+            video_sample_fps: Some(DEFAULT_VIDEO_SAMPLE_FPS),
+            use_gelu_erf,
+            has_pre_ln: false,
+            has_post_ln: true,
+        };
+        v_cfg.validate()?;
+        Ok(Some(v_cfg))
+    }
 }
 
 /// Validated Qwen3-VL text decoder configuration (`SlotConfig`).
@@ -348,75 +444,7 @@ impl Qwen3VlConfig {
             })
             .unwrap_or(false);
 
-        let vision = if let Some(v_obj) = root_obj
-            .get("vision_config")
-            .and_then(serde_json::Value::as_object)
-        {
-            let deepstack_visual_indexes: Vec<usize> = v_obj
-                .get("deepstack_visual_indexes")
-                .and_then(serde_json::Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_u64().and_then(|u| usize::try_from(u).ok()))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let use_gelu_erf = v_obj
-                .get("hidden_act")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|s| s == "gelu");
-            let v_cfg = Qwen3VlVisionConfig {
-                in_channels: opt_usize(v_obj, "in_channels").unwrap_or(3),
-                patch_size: opt_usize(v_obj, "patch_size").unwrap_or(16),
-                temporal_patch_size: opt_usize(v_obj, "temporal_patch_size").unwrap_or(2),
-                spatial_merge_size: opt_usize(v_obj, "spatial_merge_size").unwrap_or(2),
-                hidden_size: req_usize(v_obj, "hidden_size")?,
-                out_hidden_size: opt_usize(v_obj, "out_hidden_size").unwrap_or(hidden_size),
-                depth: req_usize(v_obj, "depth")?,
-                num_heads: req_usize(v_obj, "num_heads")?,
-                intermediate_size: req_usize(v_obj, "intermediate_size")?,
-                num_position_embeddings: opt_usize(v_obj, "num_position_embeddings")
-                    .unwrap_or(2304),
-                layer_norm_eps: v_obj
-                    .get("layer_norm_eps")
-                    .and_then(serde_json::Value::as_f64)
-                    .unwrap_or(1e-6) as f32,
-                rope_theta: v_obj
-                    .get("rope_theta")
-                    .and_then(serde_json::Value::as_f64)
-                    .unwrap_or(10_000.0) as f32,
-                rope_sections: None,
-                deepstack_visual_indexes,
-                min_pixels: default_min_pixels(),
-                max_pixels: default_max_pixels(),
-                image_mean: default_image_mean(),
-                image_std: default_image_std(),
-                vision_start_token_id: root_obj
-                    .get("vision_start_token_id")
-                    .and_then(serde_json::Value::as_u64)
-                    .map_or(DEFAULT_VISION_START_ID, |v| v as u32),
-                vision_end_token_id: root_obj
-                    .get("vision_end_token_id")
-                    .and_then(serde_json::Value::as_u64)
-                    .map_or(DEFAULT_VISION_END_ID, |v| v as u32),
-                image_pad_token_id: root_obj
-                    .get("image_token_id")
-                    .and_then(serde_json::Value::as_u64)
-                    .map_or(DEFAULT_IMAGE_PAD_ID, |v| v as u32),
-                video_pad_token_id: root_obj
-                    .get("video_token_id")
-                    .and_then(serde_json::Value::as_u64)
-                    .map_or(DEFAULT_VIDEO_PAD_ID, |v| v as u32),
-                video_sample_fps: Some(DEFAULT_VIDEO_SAMPLE_FPS),
-                use_gelu_erf,
-                has_pre_ln: false,
-                has_post_ln: true,
-            };
-            v_cfg.validate()?;
-            Some(v_cfg)
-        } else {
-            None
-        };
+        let vision = Qwen3VlVisionConfig::from_hf_root_json(root_obj, hidden_size)?;
 
         let deepstack_layers = vision
             .as_ref()

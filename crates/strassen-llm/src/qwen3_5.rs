@@ -104,6 +104,9 @@ pub struct Qwen35Config {
     /// Optional NextN table/head/d2t overrides.
     #[serde(default)]
     pub nextn: Option<Qwen35NextnConfig>,
+    /// Optional bundled Qwen3.5 multimodal vision tower config (shares Qwen3-VL ViT).
+    #[serde(default)]
+    pub vision: Option<crate::qwen3_vl::Qwen3VlVisionConfig>,
 }
 
 impl Qwen35Config {
@@ -235,6 +238,7 @@ impl Qwen35Config {
             })
             .unwrap_or(0);
         let has_mtp_draft = mtp_layers > 0;
+        let vision = crate::qwen3_vl::Qwen3VlVisionConfig::from_hf_root_json(root_obj, hidden_size)?;
 
         let cfg = Self {
             vocab_size,
@@ -258,6 +262,7 @@ impl Qwen35Config {
             tie_word_embeddings,
             has_mtp_draft,
             nextn: None,
+            vision,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -359,6 +364,9 @@ impl Qwen35Config {
                     self.vocab_size
                 ),
             });
+        }
+        if let Some(ref v) = self.vision {
+            v.validate()?;
         }
         Ok(())
     }
@@ -1081,10 +1089,14 @@ pub fn draft_forward<'g>(
     Ok(LmOut { logits, hidden })
 }
 
-/// Exported linked Qwen3.5 [`Lm`] model (hybrid GDN + gated full trunk with `ShiftedOwnKv` NextN draft).
+/// Exported linked Qwen3.5 [`Lm`] model (hybrid GDN + gated full trunk + multimodal vision tower
+/// + `ShiftedOwnKv` NextN draft).
 pub const MODEL: Lm = Lm {
     forward,
-    media: None,
+    media: Some(MediaModel {
+        layout: crate::qwen3_vl::vl_layout,
+        encode: crate::qwen3_vl::vision_tower,
+    }),
     draft: Some(Draft {
         run: draft_forward,
         mode: DraftMode::ShiftedOwnKv,
@@ -1148,12 +1160,13 @@ mod tests {
                 d2t_key: None,
                 d2t_is_delta: true,
             }),
+            vision: None,
         }
     }
 
     #[test]
     fn qwen35_model_export_and_hybrid_layer_schedule() {
-        assert!(MODEL.media.is_none());
+        assert!(MODEL.media.is_some());
         let draft = MODEL.draft.expect("Qwen3.5 must export ShiftedOwnKv draft");
         assert_eq!(draft.mode, DraftMode::ShiftedOwnKv);
 

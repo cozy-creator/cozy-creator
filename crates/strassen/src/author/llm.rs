@@ -32,7 +32,8 @@ use cozytensors::sha256::Sha256;
 use serde::{Deserialize, Serialize};
 
 use crate::author::facade::{
-    HandleRecord, RequestHost, Tensor, lineage_for_host_tensor, lineage_for_llm_encoded,
+    HandleRecord, Request, RequestHost, SharedHost, Tensor, lineage_for_host_tensor,
+    lineage_for_llm_encoded,
 };
 use crate::author::host_tensor::HostTensor;
 use crate::author::media::{Artifact, Audio, Bounded, Image, Video};
@@ -1185,8 +1186,47 @@ impl Tokens {
         self.system_prefix_len
     }
 
+    #[allow(dead_code)]
     pub(crate) fn media_digests(&self) -> Vec<[u8; 32]> {
         self.media_spans.iter().map(|s| s.digest).collect()
+    }
+
+    pub(crate) fn prefix_media_spans(&self) -> Vec<PrefixMediaSpan> {
+        self.media_spans
+            .iter()
+            .enumerate()
+            .map(|(idx, s)| PrefixMediaSpan {
+                start: s.start,
+                len: s.len,
+                digest: s.digest,
+                layout: self.media_layouts.get(idx).cloned(),
+            })
+            .collect()
+    }
+
+    pub(crate) fn prefix_media_spans_up_to(&self, max_len: usize) -> Vec<PrefixMediaSpan> {
+        self.media_spans
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.start + s.len <= max_len)
+            .map(|(idx, s)| PrefixMediaSpan {
+                start: s.start,
+                len: s.len,
+                digest: s.digest,
+                layout: self.media_layouts.get(idx).cloned(),
+            })
+            .collect()
+    }
+
+    pub(crate) fn slice_mrope_positions(&self, len: usize) -> Option<Vec<i32>> {
+        let mr = self.mrope_positions.as_deref()?;
+        let full = self.ids.len();
+        let n = len.min(full);
+        let mut out = Vec::with_capacity(4 * n);
+        for ax in 0..4 {
+            out.extend_from_slice(&mr[ax * full..ax * full + n]);
+        }
+        Some(out)
     }
 
     pub(crate) fn validate_vocab(&self, vocab_size: usize) -> AuthorResult<()> {
@@ -1699,6 +1739,8 @@ pub struct Session<'r> {
     pub(crate) reusable: bool,
     pub(crate) model_ptr: Option<usize>,
     pub(crate) config_digest: Option<[u8; 32]>,
+    pub(crate) weights_revision: Option<u64>,
+    pub(crate) adapter_digest: Option<u64>,
     pub(crate) consumed: usize,
     pub(crate) history: Tokens,
     pub(crate) pending_token: Option<u32>,
@@ -1730,6 +1772,8 @@ impl<'r> Session<'r> {
             reusable: false,
             model_ptr: None,
             config_digest: None,
+            weights_revision: None,
+            adapter_digest: None,
             consumed: 0,
             history: Tokens::from_ids(&[]),
             pending_token: None,
@@ -1777,6 +1821,12 @@ impl<'r> Session<'r> {
     #[inline]
     pub fn consumed(&self) -> usize {
         self.consumed
+    }
+
+    /// Number of logical rows materialized into private `ShiftedOwnKv` draft KV state.
+    #[inline]
+    pub fn draft_consumed(&self) -> usize {
+        self.draft_consumed
     }
 
     /// Copy-on-write branch inheriting committed `C`, `H`, and any pending token without copying
@@ -1827,6 +1877,8 @@ impl<'r> Session<'r> {
             reusable: self.reusable,
             model_ptr: self.model_ptr,
             config_digest: self.config_digest,
+            weights_revision: self.weights_revision,
+            adapter_digest: self.adapter_digest,
             consumed: self.consumed,
             history: self.history.clone(),
             pending_token: self.pending_token,
@@ -1871,68 +1923,130 @@ impl<'r> Session<'r> {
             layers,
         }))
     }
+
+    /// Take an immutable read-only snapshot of the private `ShiftedOwnKv` draft KV layers
+    /// (diagnostic/oracle conformance verification; returns empty layers when no draft KV exists).
+    pub fn draft_snapshot(&self) -> Pending<'r, KvView<'r>> {
+        let layers = self
+            .draft_kv_layers
+            .iter()
+            .map(|l| (l.layer, l.k.clone(), l.v.clone()))
+            .collect();
+        let pos_len = self.draft_consumed.min(self.history.len());
+        Pending::ready(Ok(KvView {
+            role: self.role.clone(),
+            consumed: self.draft_consumed,
+            positions: self.history.positions()[..pos_len].to_vec(),
+            layers,
+        }))
+    }
 }
 
-/// Eager generation handle returned by `req.generate(&mut session, ...)` (`f0fb08ccc` §4).
+/// Incremental generation stream handle returned by `req.generate(&mut session, ...)` (`f0fb08ccc` §4).
 ///
-/// Borrows the [`Session`] exclusively (`'s`) without borrowing `&mut Request`, exposes committed
-/// ordered [`TextDelta`] stream events, and implements `IntoFuture<Output = AuthorResult<Generated>>`.
+/// Borrows the [`Session`] exclusively (`'s`) without borrowing `&mut Request`, yields committed
+/// ordered [`TextDelta`] stream events incrementally BEFORE generation completes, and implements
+/// `IntoFuture<Output = AuthorResult<Generated>>`.
 #[must_use = "Generating handle must be awaited"]
-pub struct Generating<'s> {
+pub struct Generating<'s, 'r> {
+    runner: Option<Box<GenerateRunner<'s, 'r>>>,
     outcome: Option<AuthorResult<Generated>>,
     events: VecDeque<TextDelta>,
-    _session: PhantomData<&'s mut ()>,
 }
 
-impl<'s> Generating<'s> {
+impl<'s, 'r> Generating<'s, 'r> {
     pub(crate) fn ready(outcome: AuthorResult<Generated>, events: Vec<TextDelta>) -> Self {
         Self {
+            runner: None,
             outcome: Some(outcome),
             events: VecDeque::from(events),
-            _session: PhantomData,
         }
     }
 
-    /// Pop the next committed stream delta (in exact sequence order), if any.
+    pub(crate) fn running(runner: GenerateRunner<'s, 'r>) -> Self {
+        Self {
+            runner: Some(Box::new(runner)),
+            outcome: None,
+            events: VecDeque::new(),
+        }
+    }
+
+    fn advance_one_step(&mut self) -> bool {
+        if self.outcome.is_some() {
+            return false;
+        }
+        let Some(runner) = self.runner.as_mut() else {
+            return false;
+        };
+        if let Some(done) = runner.step_once(&mut self.events) {
+            self.outcome = Some(done);
+            self.runner = None;
+            return false;
+        }
+        true
+    }
+
+    /// Whether generation has reached a terminal outcome (completed, stopped, cancelled, or failed).
+    #[inline]
+    pub fn is_finished(&self) -> bool {
+        self.outcome.is_some()
+    }
+
+    /// Drive generation incrementally until the next committed stream delta is ready, returning it
+    /// immediately while subsequent decode steps remain in flight.
     pub fn next_event(&mut self) -> Option<TextDelta> {
-        self.events.pop_front()
+        loop {
+            if let Some(ev) = self.events.pop_front() {
+                return Some(ev);
+            }
+            if self.outcome.is_some() {
+                return None;
+            }
+            if !self.advance_one_step() {
+                return self.events.pop_front();
+            }
+        }
     }
 
-    /// Drain all remaining committed stream deltas in exact sequence order.
+    /// Drain all remaining committed stream deltas in exact sequence order (driving generation to
+    /// completion if still in flight).
     pub fn drain_events(&mut self) -> Vec<TextDelta> {
-        self.events.drain(..).collect()
+        let mut out = Vec::new();
+        while let Some(ev) = self.next_event() {
+            out.push(ev);
+        }
+        out
     }
 
-    /// Inspect buffered committed stream deltas without consuming them.
+    /// Inspect currently buffered committed stream deltas without advancing or consuming them.
     pub fn events(&self) -> Vec<&TextDelta> {
         self.events.iter().collect()
     }
 }
 
-/// Future resolved when awaiting [`Generating<'s>`].
-pub struct GeneratingFuture<'s> {
-    outcome: Option<AuthorResult<Generated>>,
-    _session: PhantomData<&'s mut ()>,
+/// Future resolved when awaiting [`Generating<'s, 'r>`].
+pub struct GeneratingFuture<'s, 'r> {
+    inner: Generating<'s, 'r>,
 }
 
-impl<'s> IntoFuture for Generating<'s> {
+impl<'s, 'r> IntoFuture for Generating<'s, 'r> {
     type Output = AuthorResult<Generated>;
-    type IntoFuture = GeneratingFuture<'s>;
+    type IntoFuture = GeneratingFuture<'s, 'r>;
 
-    fn into_future(mut self) -> Self::IntoFuture {
-        GeneratingFuture {
-            outcome: self.outcome.take(),
-            _session: PhantomData,
-        }
+    fn into_future(self) -> Self::IntoFuture {
+        GeneratingFuture { inner: self }
     }
 }
 
-impl Future for GeneratingFuture<'_> {
+impl Future for GeneratingFuture<'_, '_> {
     type Output = AuthorResult<Generated>;
 
     fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        let out = this.outcome.take().unwrap_or_else(|| {
+        while this.inner.outcome.is_none() && this.inner.runner.is_some() {
+            this.inner.advance_one_step();
+        }
+        let out = this.inner.outcome.take().unwrap_or_else(|| {
             Err(AuthorError::InvalidOp {
                 op: "Generating::poll".into(),
                 detail: "Generating future polled after completion".into(),
@@ -1989,6 +2103,141 @@ pub(crate) enum LlmStatEvent {
     },
 }
 
+/// Canonical ordered media span record used by BOTH active-session and `.reusable()` prefix
+/// validation so identical placeholder layouts with different media payloads or layouts NEVER
+/// alias (`cr-445` / Codex P2).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PrefixMediaSpan {
+    pub(crate) start: usize,
+    pub(crate) len: usize,
+    pub(crate) digest: [u8; 32],
+    pub(crate) layout: Option<MediaLayout>,
+}
+
+/// Borrowed prefix candidate validated uniformly across active `Session` and `.reusable()` cache.
+pub(crate) struct PrefixCandidate<'a> {
+    pub(crate) role: &'a str,
+    pub(crate) model_ptr: usize,
+    pub(crate) config_digest: [u8; 32],
+    pub(crate) weights_revision: u64,
+    pub(crate) adapter_digest: u64,
+    pub(crate) template_id: Option<&'a str>,
+    pub(crate) consumed: usize,
+    pub(crate) tokens: &'a [u32],
+    pub(crate) positions: &'a [i32],
+    pub(crate) mrope_positions: Option<&'a [i32]>,
+    pub(crate) kinds: &'a [TokenKind],
+    pub(crate) media_spans: &'a [PrefixMediaSpan],
+    pub(crate) has_recurrent: bool,
+}
+
+/// Single authoritative prefix validator shared by BOTH active-session matching AND `.reusable()`
+/// prefix-cache lookup (`cr-445` / Codex P2).
+///
+/// Validates:
+/// 1. Full binding identity (`role`, `model_ptr`, `config_digest`, `weights_revision`,
+///    `adapter_digest`, `template_id`).
+/// 2. Full ordered token IDs, 1D positions, 4D M-RoPE positions, and `TokenKind`s.
+/// 3. Full ordered media spans (`start`, `len`, content `digest`, and resolved `MediaLayout`),
+///    capping the match strictly BEFORE the first differing media span and never splitting a span.
+/// 4. Recurrent/GDN exact-boundary discipline (never rewinding a recurrent matrix backwards).
+pub(crate) fn validate_reusable_prefix(
+    cached: &PrefixCandidate<'_>,
+    query: &PrefixCandidate<'_>,
+) -> usize {
+    if cached.role != query.role
+        || cached.model_ptr != query.model_ptr
+        || cached.config_digest != query.config_digest
+        || cached.weights_revision != query.weights_revision
+        || cached.adapter_digest != query.adapter_digest
+        || cached.template_id != query.template_id
+    {
+        return 0;
+    }
+
+    let cached_total = cached.tokens.len();
+    let query_total = query.tokens.len();
+    let max_cmp = cached
+        .consumed
+        .min(cached_total)
+        .min(query_total)
+        .min(cached.positions.len())
+        .min(query.positions.len())
+        .min(cached.kinds.len())
+        .min(query.kinds.len());
+
+    let pos_4d =
+        |positions: &[i32], mrope: Option<&[i32]>, total_len: usize, idx: usize| -> [i32; 4] {
+            if let Some(mr) = mrope
+                && mr.len() >= 4 * total_len
+            {
+                [
+                    mr[idx],
+                    mr[total_len + idx],
+                    mr[2 * total_len + idx],
+                    mr[3 * total_len + idx],
+                ]
+            } else {
+                [positions[idx], positions[idx], positions[idx], 0]
+            }
+        };
+
+    let mut lcp = 0usize;
+    while lcp < max_cmp
+        && cached.tokens[lcp] == query.tokens[lcp]
+        && cached.positions[lcp] == query.positions[lcp]
+        && cached.kinds[lcp] == query.kinds[lcp]
+        && pos_4d(cached.positions, cached.mrope_positions, cached_total, lcp)
+            == pos_4d(query.positions, query.mrope_positions, query_total, lcp)
+    {
+        lcp += 1;
+    }
+
+    let c_spans: Vec<&PrefixMediaSpan> = cached
+        .media_spans
+        .iter()
+        .filter(|s| s.start < lcp)
+        .collect();
+    let q_spans: Vec<&PrefixMediaSpan> = query
+        .media_spans
+        .iter()
+        .filter(|s| s.start < lcp)
+        .collect();
+    for k in 0..c_spans.len().max(q_spans.len()) {
+        match (c_spans.get(k), q_spans.get(k)) {
+            (Some(cs), Some(qs)) => {
+                if cs.start != qs.start
+                    || cs.len != qs.len
+                    || cs.digest != qs.digest
+                    || cs.layout != qs.layout
+                {
+                    lcp = lcp.min(cs.start.min(qs.start));
+                    break;
+                }
+                if cs.start + cs.len > lcp {
+                    lcp = lcp.min(cs.start);
+                    break;
+                }
+            }
+            (Some(s), None) | (None, Some(s)) => {
+                lcp = lcp.min(s.start);
+                break;
+            }
+            (None, None) => break,
+        }
+    }
+
+    if cached.has_recurrent {
+        if lcp == cached.consumed && lcp < query_total {
+            lcp
+        } else {
+            0
+        }
+    } else {
+        lcp.min(query_total.saturating_sub(1))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct LlmPrefixQuery {
     pub(crate) role: String,
@@ -1999,8 +2248,9 @@ pub(crate) struct LlmPrefixQuery {
     pub(crate) template_id: Option<String>,
     pub(crate) tokens: Vec<u32>,
     pub(crate) positions: Vec<i32>,
+    pub(crate) mrope_positions: Option<Vec<i32>>,
     pub(crate) kinds: Vec<TokenKind>,
-    pub(crate) media_digests: Vec<[u8; 32]>,
+    pub(crate) media_spans: Vec<PrefixMediaSpan>,
 }
 
 #[derive(Debug, Clone)]
@@ -2072,8 +2322,9 @@ pub(crate) struct LlmPrefixStoreInput {
     pub(crate) consumed: usize,
     pub(crate) tokens: Vec<u32>,
     pub(crate) positions: Vec<i32>,
+    pub(crate) mrope_positions: Option<Vec<i32>>,
     pub(crate) kinds: Vec<TokenKind>,
-    pub(crate) media_digests: Vec<[u8; 32]>,
+    pub(crate) media_spans: Vec<PrefixMediaSpan>,
     pub(crate) layers: Vec<StoreKvLayerInput>,
     pub(crate) conv_histories: Vec<StoreConvHistoryInput>,
     pub(crate) gdn_states: Vec<StoreGdnStateInput>,
@@ -2123,8 +2374,9 @@ pub(crate) struct CachedPrefixEntry {
     pub(crate) consumed: usize,
     pub(crate) tokens: Vec<u32>,
     pub(crate) positions: Vec<i32>,
+    pub(crate) mrope_positions: Option<Vec<i32>>,
     pub(crate) kinds: Vec<TokenKind>,
-    pub(crate) media_digests: Vec<[u8; 32]>,
+    pub(crate) media_spans: Vec<PrefixMediaSpan>,
     pub(crate) layers: Vec<CachedKvLayer>,
     pub(crate) conv_histories: Vec<CachedConvHistory>,
     pub(crate) gdn_states: Vec<CachedGdnState>,
@@ -2149,39 +2401,41 @@ impl LlmPrefixCache {
     }
 
     pub(crate) fn lookup_best(&mut self, query: &LlmPrefixQuery) -> Option<CachedPrefixHit> {
+        let query_cand = PrefixCandidate {
+            role: &query.role,
+            model_ptr: query.model_ptr,
+            config_digest: query.config_digest,
+            weights_revision: query.weights_revision,
+            adapter_digest: query.adapter_digest,
+            template_id: query.template_id.as_deref(),
+            consumed: query.tokens.len(),
+            tokens: &query.tokens,
+            positions: &query.positions,
+            mrope_positions: query.mrope_positions.as_deref(),
+            kinds: &query.kinds,
+            media_spans: &query.media_spans,
+            has_recurrent: false,
+        };
         let mut best_idx: Option<usize> = None;
         let mut best_lcp = 0usize;
         for (idx, entry) in self.entries.iter().enumerate() {
-            if entry.role != query.role
-                || entry.model_ptr != query.model_ptr
-                || entry.config_digest != query.config_digest
-                || entry.weights_revision != query.weights_revision
-                || entry.adapter_digest != query.adapter_digest
-                || entry.template_id != query.template_id
-            {
-                continue;
-            }
-            if entry.media_digests != query.media_digests {
-                continue;
-            }
-            let max_cmp = entry
-                .consumed
-                .min(entry.tokens.len())
-                .min(query.tokens.len());
-            let mut lcp = 0usize;
-            while lcp < max_cmp
-                && entry.tokens[lcp] == query.tokens[lcp]
-                && entry.positions[lcp] == query.positions[lcp]
-                && entry.kinds[lcp] == query.kinds[lcp]
-            {
-                lcp += 1;
-            }
-            // Recurrent/GDN states are ONLY valid at the exact consumed boundary where they were
-            // stored (cannot rewind a recurrent matrix backwards by slicing!).
             let has_recurrent = !entry.conv_histories.is_empty() || !entry.gdn_states.is_empty();
-            if has_recurrent && (lcp != entry.consumed || lcp >= query.tokens.len()) {
-                continue;
-            }
+            let cached_cand = PrefixCandidate {
+                role: &entry.role,
+                model_ptr: entry.model_ptr,
+                config_digest: entry.config_digest,
+                weights_revision: entry.weights_revision,
+                adapter_digest: entry.adapter_digest,
+                template_id: entry.template_id.as_deref(),
+                consumed: entry.consumed,
+                tokens: &entry.tokens,
+                positions: &entry.positions,
+                mrope_positions: entry.mrope_positions.as_deref(),
+                kinds: &entry.kinds,
+                media_spans: &entry.media_spans,
+                has_recurrent,
+            };
+            let lcp = validate_reusable_prefix(&cached_cand, &query_cand);
             if lcp > best_lcp {
                 best_lcp = lcp;
                 best_idx = Some(idx);
@@ -2233,7 +2487,9 @@ impl LlmPrefixCache {
                 && e.template_id == entry.template_id
                 && e.consumed == entry.consumed
                 && e.tokens == entry.tokens
-                && e.media_digests == entry.media_digests
+                && e.positions == entry.positions
+                && e.mrope_positions == entry.mrope_positions
+                && e.media_spans == entry.media_spans
         }) {
             let old = self.entries.remove(pos);
             Self::entry_release_ids(old, &mut to_release);
@@ -2492,10 +2748,15 @@ pub(crate) fn render_chat_template(
                                         rows,
                                         ..
                                     } => {
-                                        let pad_id = tok
-                                            .token_to_id("<|image_pad|>")
-                                            .or_else(|| tok.token_to_id("<|video_pad|>"))
-                                            .unwrap_or(0);
+                                        let pad_id = if matches!(media, Media::Video { .. }) {
+                                            tok.token_to_id("<|video_pad|>")
+                                                .or_else(|| tok.token_to_id("<|image_pad|>"))
+                                                .unwrap_or(0)
+                                        } else {
+                                            tok.token_to_id("<|image_pad|>")
+                                                .or_else(|| tok.token_to_id("<|video_pad|>"))
+                                                .unwrap_or(0)
+                                        };
                                         let r_count = *rows as usize;
                                         for r in 0..r_count {
                                             let dt = mp.temporal.get(r).copied().unwrap_or(0);
@@ -2927,11 +3188,54 @@ fn apply_penalties(logits: &mut [f32], history: &[u32], penalties: &Penalties) {
     }
 }
 
+/// Upfront grammar validation executed BEFORE prefill/GPU work (`cr-445` / Codex P4.1):
+/// refuses unsupported grammar variants (`Regex`, `Lark`) loudly with `AuthorError::Unsupported`
+/// instead of silently ignoring them!
+fn validate_grammar_request(grammar: Option<&Grammar>, vocab_size: usize) -> AuthorResult<()> {
+    let Some(g) = grammar else {
+        return Ok(());
+    };
+    match g {
+        Grammar::Tokens(allowed) => {
+            if allowed.is_empty() {
+                return Err(AuthorError::InvalidOp {
+                    op: "Grammar::Tokens".into(),
+                    detail: "allowed token list cannot be empty".into(),
+                });
+            }
+            if !allowed.iter().any(|&id| (id as usize) < vocab_size) {
+                return Err(AuthorError::InvalidOp {
+                    op: "Grammar::Tokens".into(),
+                    detail: "no allowed token id lies within vocabulary".into(),
+                });
+            }
+            Ok(())
+        }
+        Grammar::JsonSchema(schema_str) => {
+            let _: serde_json::Value =
+                serde_json::from_str(schema_str).map_err(|e| AuthorError::InvalidOp {
+                    op: "Grammar::JsonSchema".into(),
+                    detail: format!("invalid JSON schema: {e}"),
+                })?;
+            Ok(())
+        }
+        Grammar::Regex(_) => Err(AuthorError::Unsupported {
+            op: "Request::generate(Grammar::Regex)".into(),
+            detail: "Grammar::Regex constrained decoding is not implemented in Strassen LLM; refusing before generation".into(),
+        }),
+        Grammar::Lark(_) => Err(AuthorError::Unsupported {
+            op: "Request::generate(Grammar::Lark)".into(),
+            detail: "Grammar::Lark constrained decoding is not implemented in Strassen LLM; refusing before generation".into(),
+        }),
+    }
+}
+
 fn apply_grammar_mask(
     logits: &mut [f32],
     grammar: Option<&Grammar>,
     tok: &Tokenizer,
     generated_so_far: &str,
+    in_thinking: bool,
 ) -> AuthorResult<()> {
     let Some(g) = grammar else {
         return Ok(());
@@ -2966,8 +3270,9 @@ fn apply_grammar_mask(
             Ok(())
         }
         Grammar::JsonSchema(_) => {
-            // Restrict the first non-whitespace token to valid JSON openers if still empty.
-            if generated_so_far.trim().is_empty() {
+            // Restrict the first visible non-whitespace token to valid JSON openers once outside
+            // any `<think>` block (full per-token enforcement is wired via `LlmLogitFilter`).
+            if !in_thinking && generated_so_far.trim().is_empty() {
                 let mut any_allowed = false;
                 let mut mask = vec![false; logits.len()];
                 for (id, slot) in mask.iter_mut().enumerate() {
@@ -2996,16 +3301,14 @@ fn apply_grammar_mask(
             }
             Ok(())
         }
-        Grammar::Regex(_) => Ok(()),
-        Grammar::Lark(src) => {
-            if src.trim().is_empty() {
-                return Err(AuthorError::InvalidOp {
-                    op: "Grammar::Lark".into(),
-                    detail: "Lark grammar source cannot be empty".into(),
-                });
-            }
-            Ok(())
-        }
+        Grammar::Regex(_) => Err(AuthorError::Unsupported {
+            op: "Grammar::Regex".into(),
+            detail: "Grammar::Regex constrained decoding is not implemented in Strassen LLM".into(),
+        }),
+        Grammar::Lark(_) => Err(AuthorError::Unsupported {
+            op: "Grammar::Lark".into(),
+            detail: "Grammar::Lark constrained decoding is not implemented in Strassen LLM".into(),
+        }),
     }
 }
 
@@ -3096,16 +3399,27 @@ fn validate_final_grammar(grammar: Option<&Grammar>, visible_text: &str) -> Auth
                 })?;
             validate_json_schema_value(&parsed, &schema, "$")
         }
-        Grammar::Tokens(_) | Grammar::Regex(_) | Grammar::Lark(_) => Ok(()),
+        Grammar::Tokens(_) => Ok(()),
+        Grammar::Regex(_) => Err(AuthorError::Unsupported {
+            op: "Grammar::Regex".into(),
+            detail: "Grammar::Regex constrained decoding is not implemented in Strassen LLM".into(),
+        }),
+        Grammar::Lark(_) => Err(AuthorError::Unsupported {
+            op: "Grammar::Lark".into(),
+            detail: "Grammar::Lark constrained decoding is not implemented in Strassen LLM".into(),
+        }),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn select_next_token(
+    host: &mut (dyn RequestHost + '_),
     logits: &mut [f32],
     history: &[u32],
     opts: &GenerateOptions,
     tok: &Tokenizer,
     generated_so_far: &str,
+    in_thinking: bool,
     rng_branch: u64,
     ordinal: u64,
 ) -> AuthorResult<u32> {
@@ -3123,7 +3437,8 @@ fn select_next_token(
     }
     // Apply penalties BEFORE BOTH Greedy and Sample (Codex review / f0fb08ccc).
     apply_penalties(logits, history, &opts.penalties);
-    apply_grammar_mask(logits, opts.grammar.as_ref(), tok, generated_so_far)?;
+    apply_grammar_mask(logits, opts.grammar.as_ref(), tok, generated_so_far, in_thinking)?;
+    host.apply_logit_filter(logits)?;
 
     let greedy_pick = |arr: &[f32]| -> AuthorResult<u32> {
         let mut best_id: Option<usize> = None;
@@ -3248,6 +3563,7 @@ fn longest_partial_suffix(buf: &str, markers: &[&str]) -> usize {
     best
 }
 
+#[derive(Clone)]
 struct StreamAccumulator {
     in_thinking: bool,
     utf8_pending: Vec<u8>,
@@ -3277,7 +3593,16 @@ impl StreamAccumulator {
         }
     }
 
-    fn emit_chunk(&mut self, chunk: &str, is_thinking: bool) {
+    fn drain_new_events(&mut self, dst: &mut VecDeque<TextDelta>) {
+        dst.extend(self.events.drain(..));
+    }
+
+    fn emit_chunk(
+        &mut self,
+        chunk: &str,
+        is_thinking: bool,
+        host: Option<&mut (dyn RequestHost + '_)>,
+    ) {
         if chunk.is_empty() {
             return;
         }
@@ -3311,35 +3636,39 @@ impl StreamAccumulator {
             } else {
                 Part::Text(chunk.to_owned())
             };
-            self.events.push(TextDelta {
+            let delta = TextDelta {
                 item: 0,
                 part_index,
                 seq: self.next_seq,
                 byte_offset,
                 part: delta_part,
-            });
+            };
+            if let Some(h) = host {
+                h.emit_text_delta(&delta);
+            }
+            self.events.push(delta);
             self.next_seq += 1;
         }
     }
 
-    fn emit_parsed(&mut self, text: &str) {
+    fn emit_parsed(&mut self, text: &str, mut host: Option<&mut (dyn RequestHost + '_)>) {
         let mut rest = text;
         while !rest.is_empty() {
             if self.in_thinking {
                 if let Some(pos) = rest.find("</think>") {
-                    self.emit_chunk(&rest[..pos], true);
+                    self.emit_chunk(&rest[..pos], true, host.as_deref_mut());
                     self.in_thinking = false;
                     rest = &rest[pos + "</think>".len()..];
                 } else {
-                    self.emit_chunk(rest, true);
+                    self.emit_chunk(rest, true, host.as_deref_mut());
                     break;
                 }
             } else if let Some(pos) = rest.find("<think>") {
-                self.emit_chunk(&rest[..pos], false);
+                self.emit_chunk(&rest[..pos], false, host.as_deref_mut());
                 self.in_thinking = true;
                 rest = &rest[pos + "<think>".len()..];
             } else {
-                self.emit_chunk(rest, false);
+                self.emit_chunk(rest, false, host.as_deref_mut());
                 break;
             }
         }
@@ -3348,7 +3677,11 @@ impl StreamAccumulator {
     /// Feed raw decoded bytes for one committed token. Returns `Some(matched_stop)` if a stop
     /// string triggered; holds back partial UTF-8 bytes and partial stop/tag suffixes so neither
     /// invalid UTF-8 nor stop strings ever leak to `events` or `visible_text`.
-    fn push_bytes(&mut self, raw: &[u8]) -> Option<String> {
+    fn push_bytes(
+        &mut self,
+        raw: &[u8],
+        host: Option<&mut (dyn RequestHost + '_)>,
+    ) -> Option<String> {
         self.utf8_pending.extend_from_slice(raw);
         let valid_prefix_len = match std::str::from_utf8(&self.utf8_pending) {
             Ok(_) => self.utf8_pending.len(),
@@ -3390,7 +3723,7 @@ impl StreamAccumulator {
             let safe = self.holdback[..pos].to_owned();
             self.holdback.clear();
             self.utf8_pending.clear();
-            self.emit_parsed(&safe);
+            self.emit_parsed(&safe, host);
             return Some(matched);
         }
 
@@ -3402,12 +3735,16 @@ impl StreamAccumulator {
         let commit_len = self.holdback.len().saturating_sub(hold);
         if commit_len > 0 {
             let safe: String = self.holdback.drain(..commit_len).collect();
-            self.emit_parsed(&safe);
+            self.emit_parsed(&safe, host);
         }
         None
     }
 
-    fn finish(mut self) -> (String, Vec<Part>, Vec<TextDelta>) {
+    fn finish(
+        mut self,
+        host: &mut (dyn RequestHost + '_),
+        out_events: &mut VecDeque<TextDelta>,
+    ) -> (String, Vec<Part>) {
         if !self.utf8_pending.is_empty() {
             let lossy = String::from_utf8_lossy(&self.utf8_pending).into_owned();
             self.utf8_pending.clear();
@@ -3415,9 +3752,10 @@ impl StreamAccumulator {
         }
         if !self.holdback.is_empty() {
             let tail = std::mem::take(&mut self.holdback);
-            self.emit_parsed(&tail);
+            self.emit_parsed(&tail, Some(host));
         }
-        (self.visible_text, self.parts, self.events)
+        self.drain_new_events(out_events);
+        (self.visible_text, self.parts)
     }
 }
 
@@ -4454,12 +4792,15 @@ where
             let mut raw_ids =
                 tok.encode_with_special_parsing(spec.text, spec.special.parse_special);
             if spec.special.add_special {
-                if let Some((_, bos)) = tok.special_tokens().bos
+                let sp = tok.special_tokens();
+                if sp.add_bos_default
+                    && let Some((_, bos)) = sp.bos
                     && raw_ids.first().copied() != Some(bos)
                 {
                     raw_ids.insert(0, bos);
                 }
-                if let Some((_, eos)) = tok.special_tokens().eos
+                if sp.add_eos_default
+                    && let Some((_, eos)) = sp.eos
                     && raw_ids.last().copied() != Some(eos)
                 {
                     raw_ids.push(eos);
@@ -5514,8 +5855,9 @@ fn get_or_record_lm_step(
 
 /// Capture-safe, zero-per-token-alloc, zero-full-KV-copy single-token CUDA Graph decode step!
 ///
-/// Eligible when running on CUDA with pure-KV layers (`conv_histories` & `gdn_states` empty),
-/// `kv_cap % 128 == 0`, `head_dim in {64, 128, 256}`, `BF16/FP16` KV, and unaliased KV buffers.
+/// Eligible on CUDA for both pure-KV (`Qwen3`, `Qwen3-VL`) and hybrid KV + GDN/conv-history
+/// (`Qwen3.5`) models when every KV layer has `Cache::Full`, `kv_cap % 128 == 0`,
+/// `head_dim in {64, 128, 256}`, `BF16/FP16` KV, and unaliased KV buffers.
 #[allow(clippy::too_many_arguments)]
 fn try_run_lm_decode_fast<'r, FWrap>(
     host: &mut (dyn RequestHost + '_),
@@ -5531,11 +5873,7 @@ fn try_run_lm_decode_fast<'r, FWrap>(
 where
     FWrap: Fn(HandleRecord, Option<[u8; 32]>) -> Tensor<'r>,
 {
-    if !host.is_cuda_host()
-        || session.kv_layers.is_empty()
-        || !session.conv_histories.is_empty()
-        || !session.gdn_states.is_empty()
-    {
+    if !host.is_cuda_host() || session.kv_layers.is_empty() {
         return Ok(None);
     }
     let all_eligible = session.kv_layers.iter().all(|l| {
@@ -5569,12 +5907,7 @@ where
         None,
     )?;
 
-    // If the model turned out to emit recurrent/history ops, fall back cleanly to general step.
-    if !recorded.history_specs.is_empty()
-        || !recorded.gdn_specs.is_empty()
-        || !recorded.new_kv_specs.is_empty()
-        || !recorded.has_logits
-    {
+    if !recorded.new_kv_specs.is_empty() || !recorded.has_logits {
         return Ok(None);
     }
 
@@ -5583,6 +5916,13 @@ where
         session,
         &recorded.prefix_specs,
         target_cap,
+        wrap_tensor,
+    )?;
+    ensure_recurrent_states_ready(
+        host,
+        session,
+        &recorded.history_specs,
+        &recorded.gdn_specs,
         wrap_tensor,
     )?;
     // Guarantee every KV buffer is unaliased (detaching COW once after fork/prefix-restore) so
@@ -5649,16 +5989,76 @@ where
                     detail: format!("missing KV layer {layer_idx}"),
                 })?;
             fast_inputs.push(FastGraphInput::DeviceDirect(l.v.handle_id()));
+        } else if let Some(rest) = name.strip_prefix("hist_") {
+            let (layer_str, hist_name) =
+                rest.split_once('_').ok_or_else(|| AuthorError::InvalidOp {
+                    op: "try_run_lm_decode_fast".into(),
+                    detail: format!("malformed conv history input name '{name}'"),
+                })?;
+            let layer_idx: usize = layer_str.parse().map_err(|_| AuthorError::InvalidOp {
+                op: "try_run_lm_decode_fast".into(),
+                detail: format!("malformed conv history layer '{name}'"),
+            })?;
+            let t = session
+                .conv_histories
+                .iter()
+                .find(|&(&(l, n), _)| l == layer_idx && n == hist_name)
+                .map(|(_, t)| t)
+                .ok_or_else(|| AuthorError::InvalidOp {
+                    op: "try_run_lm_decode_fast".into(),
+                    detail: format!("missing conv history state ({layer_idx}, '{hist_name}')"),
+                })?;
+            fast_inputs.push(FastGraphInput::Device(t.handle_id()));
+        } else if let Some(rest) = name.strip_prefix("gdn_state_") {
+            let layer_idx: usize = rest.parse().map_err(|_| AuthorError::InvalidOp {
+                op: "try_run_lm_decode_fast".into(),
+                detail: format!("malformed GDN state input name '{name}'"),
+            })?;
+            let t = session.gdn_states.get(&layer_idx).ok_or_else(|| {
+                AuthorError::InvalidOp {
+                    op: "try_run_lm_decode_fast".into(),
+                    detail: format!("missing GDN state for layer {layer_idx}"),
+                }
+            })?;
+            fast_inputs.push(FastGraphInput::Device(t.handle_id()));
         } else {
             return Ok(None);
         }
     }
 
-    let host_outs = host.run_graph_fast_host_outputs(&recorded.graph, &fast_inputs)?;
-    let logits_bytes = host_outs.into_iter().next().ok_or_else(|| AuthorError::InvalidOp {
-        op: "try_run_lm_decode_fast".into(),
-        detail: "fast decode graph produced 0 outputs".into(),
-    })?;
+    let (logits_bytes, dev_outs) =
+        host.run_graph_fast_mixed_outputs(&recorded.graph, &fast_inputs)?;
+    let expected_recurrent = recorded.history_specs.len() + recorded.gdn_specs.len();
+    if dev_outs.len() != expected_recurrent {
+        for rec in dev_outs {
+            host.release_handle(rec.0);
+        }
+        return Err(AuthorError::InvalidOp {
+            op: "try_run_lm_decode_fast".into(),
+            detail: format!(
+                "fast decode produced {} recurrent device outputs, expected {expected_recurrent}",
+                dev_outs.len()
+            ),
+        });
+    }
+    let mut dev_iter = dev_outs.into_iter();
+    for hspec in &recorded.history_specs {
+        if let Some(rec) = dev_iter.next() {
+            session
+                .conv_histories
+                .insert((hspec.layer, hspec.name), wrap_tensor(rec, None));
+        }
+    }
+    for gspec in &recorded.gdn_specs {
+        if let Some(rec) = dev_iter.next() {
+            session
+                .gdn_states
+                .insert(gspec.layer, wrap_tensor(rec, None));
+        }
+    }
+    if expected_recurrent > 0 {
+        host.reclaim_dropped_handles();
+    }
     let logits_dt = recorded.logits_dtype.unwrap_or(DType::Bf16);
     let logits_f32 = dtype_bytes_to_f32(&logits_bytes, logits_dt)?;
     host.record_llm_stat(LlmStatEvent::InPlaceKvWrite);
@@ -6284,6 +6684,50 @@ where
     Ok(wrap_tensor(outs.into_iter().next().expect("1 out"), None))
 }
 
+/// Construct device-resident shifted carries `[initial_carry (or zeros), h_all[0..seq_len - 1]]`
+/// along the sequence axis with ZERO D2H transfers (`cr-445` / Codex P4.4).
+fn build_shifted_prefill_carries_on_device<'r, FWrap>(
+    host: &mut (dyn RequestHost + '_),
+    role: &str,
+    h_all: &Tensor<'r>,
+    initial_carry: Option<&Tensor<'r>>,
+    wrap_tensor: &FWrap,
+) -> AuthorResult<Tensor<'r>>
+where
+    FWrap: Fn(HandleRecord, Option<[u8; 32]>) -> Tensor<'r>,
+{
+    let desc = h_all.desc().clone();
+    let seq_axis = if desc.shape.len() >= 3 { 1 } else { 0 };
+    let seq_len = desc.shape[seq_axis];
+    let row0 = if let Some(prev) = initial_carry {
+        prev.clone()
+    } else {
+        let mut row0_shape = desc.shape.clone();
+        row0_shape[seq_axis] = 1;
+        let row0_desc = TensorDesc::new(row0_shape, desc.dtype, desc.layout);
+        let rec = host.create_zeros(row0_desc)?;
+        wrap_tensor(rec, None)
+    };
+    if seq_len <= 1 {
+        return Ok(row0);
+    }
+    let row0_desc = row0.desc().clone();
+    let slot_configs_owned = host.slot_configs_map().cloned();
+    let graph = Ops::record_multi_with_context(
+        role,
+        host.ulysses_rank(),
+        &[("row0", row0_desc), ("h_all", desc)],
+        host.weight_resolver(),
+        slot_configs_owned.as_ref(),
+        |ops, vals| {
+            let prefix = ops.slice(vals[1], seq_axis, 0, seq_len - 1)?;
+            Ok(vec![ops.concat(&[vals[0], prefix], seq_axis)?])
+        },
+    )?;
+    let outs = host.run_graph_handles(&graph, &[row0.handle_id(), h_all.handle_id()])?;
+    Ok(wrap_tensor(outs.into_iter().next().expect("1 out"), None))
+}
+
 fn publish_prefix_cache(
     host: &mut (dyn RequestHost + '_),
     session: &Session<'_>,
@@ -6339,31 +6783,95 @@ fn publish_prefix_cache(
         consumed: c,
         tokens: session.history.ids()[..c].to_vec(),
         positions: session.history.positions()[..c].to_vec(),
+        mrope_positions: session.history.slice_mrope_positions(c),
         kinds: session.history.kinds()[..c].to_vec(),
-        media_digests: session.history.media_digests(),
+        media_spans: session.history.prefix_media_spans_up_to(c),
         layers,
         conv_histories,
         gdn_states,
     })
 }
 
-/// Lockstep + `ShiftedOwnKv` MTP speculative native LLM generation engine backing
-/// `Request::generate` (`f0fb08ccc` §4).
-pub(crate) fn execute_generate<'r, FWrap>(
-    host: &mut (dyn RequestHost + '_),
-    session: &mut Session<'r>,
+enum DecodeModeState {
+    Lockstep {
+        next_logits: Option<Vec<f32>>,
+        pending_forward_tok: Option<u32>,
+        step_idx: u32,
+    },
+    Speculative {
+        prefill_logits: Option<Vec<f32>>,
+        pending_anchor: Option<u32>,
+        round_idx: usize,
+        force_draft_k: usize,
+        real_shifted_draft: Option<DraftFn>,
+    },
+}
+
+struct ActiveDecodeState {
+    tok: Tokenizer,
+    config_digest: [u8; 32],
+    eos_ids: Vec<u32>,
+    prompt_has_mrope: bool,
+    prompt_count: u32,
+    cached_len: usize,
+    prefill_tokens: u64,
+    prefill_us: u64,
+    gen_t0: Instant,
+    ttft_us: Option<u64>,
+    first_visible_text_us: Option<u64>,
+    decode_us: u64,
+    decode_steps: u64,
+    generated_tokens: Vec<u32>,
+    drafted_total: u32,
+    accepted_total: u32,
+    stream_acc: StreamAccumulator,
+    mode: DecodeModeState,
+}
+
+enum GeneratePhase {
+    Init {
+        tok: Tokenizer,
+        config_digest: [u8; 32],
+        gen_t0: Instant,
+    },
+    Decoding(Box<ActiveDecodeState>),
+    Done,
+}
+
+/// Incremental step-driven generation state machine backing [`Generating<'s, 'r>`] (`f0fb08ccc` §4,
+/// `cr-445` / Codex P2 + P4.1–P4.4).
+pub(crate) struct GenerateRunner<'s, 'r> {
+    host: SharedHost<'r>,
+    request_id: u64,
+    request_nonce: u64,
+    drop_queue: Arc<Mutex<Vec<u64>>>,
+    session: &'s mut Session<'r>,
+    prompt: Tokens,
+    model: &'static Lm,
+    opts: GenerateOptions,
+    phase: GeneratePhase,
+}
+
+/// Construct an incremental [`Generating<'s, 'r>`] handle after running upfront zero-GPU
+/// validation (cancellation, prompt vocab, model/config consistency, and explicit refusal of
+/// unsupported grammars before prefill).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start_generate<'s, 'r>(
+    host: SharedHost<'r>,
+    request_id: u64,
+    request_nonce: u64,
+    drop_queue: Arc<Mutex<Vec<u64>>>,
+    session: &'s mut Session<'r>,
     prompt: &Tokens,
     model: &'static Lm,
     opts: &GenerateOptions,
-    wrap_tensor: FWrap,
-) -> (AuthorResult<Generated>, Vec<TextDelta>)
-where
-    FWrap: Fn(HandleRecord, Option<[u8; 32]>) -> Tensor<'r>,
-{
-    let mut events_out = Vec::new();
+) -> Generating<'s, 'r> {
     let gen_t0 = Instant::now();
-    let res = (|| -> AuthorResult<Generated> {
-        if host.is_cancelled() {
+    let upfront: AuthorResult<(Tokenizer, [u8; 32])> = (|| {
+        let mut h_ref = host.borrow_mut();
+        let h: &mut (dyn RequestHost + '_) = &mut **h_ref;
+        h.reclaim_dropped_handles();
+        if h.is_cancelled() {
             return Err(AuthorError::Cancelled);
         }
         if prompt.is_empty() {
@@ -6372,10 +6880,13 @@ where
                 detail: "prompt Tokens cannot be empty".into(),
             });
         }
-        let tok = host.slot_tokenizer(&session.role)?;
+        let tok = h.slot_tokenizer(&session.role)?;
         prompt.validate_vocab(tok.vocab_size())?;
+        // Refuse unsupported grammars (`Regex`, `Lark`) and invalid schemas/token lists BEFORE
+        // any KV lookup, prefill, or GPU work (`cr-445` / Codex P4.1)!
+        validate_grammar_request(opts.grammar.as_ref(), tok.vocab_size())?;
 
-        let cfg_json = host.slot_config_json(&session.role)?;
+        let cfg_json = h.slot_config_json(&session.role)?;
         let config_digest = config_json_digest(&cfg_json);
         let model_ptr = model.semantic_id();
 
@@ -6395,730 +6906,57 @@ where
                 detail: "slot config changed on an active Session; start a new Session".into(),
             });
         }
-        session.model_ptr = Some(model_ptr);
-        session.config_digest = Some(config_digest);
+        Ok((tok, config_digest))
+    })();
 
-        if let Some(Grammar::JsonSchema(schema_str)) = &opts.grammar {
-            let _: serde_json::Value =
-                serde_json::from_str(schema_str).map_err(|e| AuthorError::InvalidOp {
-                    op: "Grammar::JsonSchema".into(),
-                    detail: format!("invalid JSON schema: {e}"),
-                })?;
-        }
-
-        let mut eos_ids: Vec<u32> = Vec::new();
-        if let Some((_, id)) = tok.special_tokens().eos {
-            eos_ids.push(id);
-        }
-        for special_end in ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "</s>"] {
-            if let Some(id) = tok.token_to_id(special_end)
-                && !eos_ids.contains(&id)
-            {
-                eos_ids.push(id);
-            }
-        }
-
-        // 1. Resolve longest reusable prefix (session's own materialized state OR `.reusable()` store).
-        let mut cached_len = 0usize;
-        if session.consumed > 0 {
-            let max_cmp = session
-                .consumed
-                .min(session.history.len())
-                .min(prompt.len());
-            let mut lcp = 0usize;
-            while lcp < max_cmp
-                && session.history.ids()[lcp] == prompt.ids()[lcp]
-                && session.history.positions()[lcp] == prompt.positions()[lcp]
-                && session.history.kinds()[lcp] == prompt.kinds()[lcp]
-            {
-                lcp += 1;
-            }
-            let has_recurrent =
-                !session.conv_histories.is_empty() || !session.gdn_states.is_empty();
-            if has_recurrent {
-                // Recurrent states cannot be rewound by slicing: only exact prefix match is legal!
-                if lcp == session.consumed && lcp < prompt.len() {
-                    cached_len = lcp;
-                } else {
-                    cached_len = 0;
-                    session.consumed = 0;
-                    session.conv_histories.clear();
-                    session.gdn_states.clear();
-                    session.draft_kv_layers.clear();
-                    session.draft_consumed = 0;
-                    session.last_target_carry = None;
-                }
-            } else {
-                cached_len = lcp.min(prompt.len().saturating_sub(1));
-                session.consumed = cached_len;
-            }
-        } else if session.reusable {
-            let (weights_revision, adapter_digest) = host.weights_revision();
-            let query = LlmPrefixQuery {
-                role: session.role.clone(),
-                model_ptr,
-                config_digest,
-                weights_revision,
-                adapter_digest,
-                template_id: prompt.template_id().map(str::to_owned),
-                tokens: prompt.ids().to_vec(),
-                positions: prompt.positions().to_vec(),
-                kinds: prompt.kinds().to_vec(),
-                media_digests: prompt.media_digests(),
-            };
-            if let Some(restored) = host.llm_prefix_lookup(&query)? {
-                let restore_len = restored.matched_len.min(prompt.len().saturating_sub(1));
-                if restore_len > 0 {
-                    session.kv_layers = restored
-                        .layers
-                        .into_iter()
-                        .map(|rl| KvLayerState {
-                            layer: rl.layer,
-                            k: wrap_tensor(rl.k_rec, None),
-                            v: wrap_tensor(rl.v_rec, None),
-                            cap: rl.cap,
-                            kv_heads: rl.kv_heads,
-                            head_dim: rl.head_dim,
-                            dtype: rl.dtype,
-                            cache: rl.cache,
-                            k_slot_id: None,
-                            v_slot_id: None,
-                            version: 0,
-                            state_drop_queue: Arc::clone(&session.state_drop_queue),
-                        })
-                        .collect();
-                    session.conv_histories = restored
-                        .conv_histories
-                        .into_iter()
-                        .map(|ch| ((ch.layer, ch.name), wrap_tensor(ch.rec, None)))
-                        .collect();
-                    session.gdn_states = restored
-                        .gdn_states
-                        .into_iter()
-                        .map(|gs| (gs.layer, wrap_tensor(gs.rec, None)))
-                        .collect();
-                    session.consumed = restore_len;
-                    cached_len = restore_len;
-                    host.record_llm_stat(LlmStatEvent::PrefixCacheHit);
-                } else {
-                    host.record_llm_stat(LlmStatEvent::PrefixCacheMiss);
-                }
-            } else {
-                host.record_llm_stat(LlmStatEvent::PrefixCacheMiss);
-            }
-        }
-
-        session.history = prompt.clone();
-        session.pending_token = None;
-
-        // Owner decision (2026-12-22): Keep `DraftPolicy::Auto` OFF by default until proven faster;
-        // forced draft (`DraftPolicy::Force(k)` / `diagnostic_draft_rounds`) is diagnostic-only!
-        // Under grammar constraints, stay strictly lockstep (`LLM-API-REVIEW-CODEX.md`).
-        let force_draft_k: usize = if opts.grammar.is_some() {
-            0
-        } else {
-            match opts.draft {
-                DraftPolicy::Force(k) => k as usize,
-                DraftPolicy::Off | DraftPolicy::Auto => 0,
-            }
-        };
-        let use_speculative =
-            opts.grammar.is_none() && (force_draft_k > 0 || !session.diagnostic_draft_rounds.is_empty());
-        let real_shifted_draft: Option<DraftFn> = if force_draft_k > 0
-            && session.diagnostic_draft_rounds.is_empty()
-            && let Some(Draft {
-                run,
-                mode: DraftMode::ShiftedOwnKv,
-            }) = model.draft
-        {
-            Some(run)
-        } else {
-            None
-        };
-
-        // 2. Prefill suffix `prompt[cached_len..]` in ONE call (with multimodal vision tower if present!).
-        let suffix_ids = &prompt.ids()[cached_len..];
-        let suffix_len = suffix_ids.len();
-        let prompt_has_mrope = prompt.mrope_positions().is_some();
-        let suffix_pos: Vec<i32> = if let Some(mr) = prompt.mrope_positions() {
-            let full_n = prompt.len();
-            let mut sub = Vec::with_capacity(4 * suffix_len);
-            for ax in 0..4 {
-                sub.extend_from_slice(&mr[ax * full_n + cached_len..ax * full_n + full_n]);
-            }
-            sub
-        } else {
-            prompt.positions()[cached_len..].to_vec()
-        };
-        let encoded_media = encode_media_spans_on_device(
+    match upfront {
+        Ok((tok, config_digest)) => Generating::running(GenerateRunner {
             host,
-            &session.role,
-            model,
-            prompt,
-            cached_len,
-            prompt.len(),
-        )?;
-
-        let prefill_tokens = suffix_len as u64;
-        let prefill_t0 = Instant::now();
-        let prefill_out_res = run_lm_forward_step(
-            host,
+            request_id,
+            request_nonce,
+            drop_queue,
             session,
+            prompt: prompt.clone(),
             model,
-            config_digest,
-            suffix_ids,
-            &suffix_pos,
-            prompt_has_mrope,
-            cached_len,
-            &[(suffix_len - 1) as i32],
-            None,
-            true,
-            real_shifted_draft.is_some(),
-            real_shifted_draft.is_some(),
-            encoded_media.as_ref(),
-            &wrap_tensor,
-        );
-        if let Some(em) = encoded_media {
-            em.release_all(host);
-        }
-        let prefill_out = prefill_out_res?;
-        let mut next_logits = prefill_out.logits.ok_or_else(|| AuthorError::InvalidOp {
-            op: "Request::generate".into(),
-            detail: "prefill produced no logits".into(),
-        })?;
-        let prefill_us = prefill_t0.elapsed().as_micros() as u64;
-        if host.should_capture_prefill_logits() {
-            host.record_prefill_logits(next_logits.clone());
-        }
-        if let Some(h_all) = prefill_out.hidden {
-            let last_carry = slice_hidden_row_on_device(
-                host,
-                &session.role,
-                &h_all,
-                suffix_len - 1,
-                &wrap_tensor,
-            )?;
-            session.last_target_carry = Some(last_carry);
-        }
-        session.consumed = prompt.len();
-        let prompt_count = prompt.len() as u32;
+            opts: opts.clone(),
+            phase: GeneratePhase::Init {
+                tok,
+                config_digest,
+                gen_t0,
+            },
+        }),
+        Err(err) => Generating::ready(Err(err), Vec::new()),
+    }
+}
 
-        // 3. Decode loop: lockstep fast CUDA-Graph path OR `ShiftedOwnKv` speculative verify/repair!
-        let mut generated_tokens: Vec<u32> = Vec::new();
-        let mut drafted_total: u32 = 0;
-        let mut accepted_total: u32 = 0;
-        let mut stream_acc = StreamAccumulator::new(
-            prompt.generation_prefix(),
-            opts.stop.as_slice().to_vec(),
-            matches!(opts.stream, Stream::Parts),
-        );
-        let mut stop_reason = StopReason::MaxTokens;
-        let mut ttft_us: Option<u64> = None;
-        let mut first_visible_text_us: Option<u64> = None;
-        let mut decode_us: u64 = 0;
-        let mut decode_steps: u64 = 0;
-
-        if opts.max_tokens == 0 {
-            let (text, parts, evs) = stream_acc.finish();
-            events_out = evs;
-            validate_final_grammar(opts.grammar.as_ref(), &text)?;
-            publish_prefix_cache(host, session, model, config_digest)?;
-            let elapsed_us = gen_t0.elapsed().as_micros() as u64;
-            host.record_llm_stat(LlmStatEvent::Timing {
-                prefill_us,
-                ttft_us: elapsed_us,
-                first_visible_text_us: elapsed_us,
-                decode_us: 0,
-                prefill_tokens,
-                decode_steps: 0,
-            });
-            return Ok(Generated {
-                tokens: generated_tokens,
-                text,
-                parts,
-                stop: StopReason::MaxTokens,
-                usage: Usage {
-                    prompt: prompt_count,
-                    cached: cached_len as u32,
-                    generated: 0,
-                    drafted: 0,
-                    accepted: 0,
-                },
-            });
-        }
-
-        let max_tok = opts.max_tokens as usize;
-
-        if use_speculative {
-            // Two-cursor `ShiftedOwnKv` speculative loop:
-            // Step A: commit initial prediction `a` from prefill (`H == C + 1`, `a` pending).
-            let mut pending_anchor: Option<u32> = None;
-            let first_tok = select_next_token(
-                &mut next_logits,
-                session.history.ids(),
-                opts,
-                &tok,
-                &stream_acc.visible_text,
-                session.rng_branch,
-                0,
-            )?;
-            if opts.stop_tokens.as_slice().contains(&first_tok) {
-                stop_reason = StopReason::StopToken(first_tok);
-            } else if eos_ids.contains(&first_tok) {
-                stop_reason = StopReason::Eos;
-            } else {
-                generated_tokens.push(first_tok);
-                session.history.push_generated_id(first_tok, TokenKind::Text);
-                session.pending_token = Some(first_tok);
-                ttft_us = Some(gen_t0.elapsed().as_micros() as u64);
-                let piece_bytes = tok.decode_token_bytes(first_tok).unwrap_or_else(|| {
-                    tok.id_to_token(first_tok).unwrap_or("").as_bytes().to_vec()
-                });
-                let matched_stop = stream_acc.push_bytes(&piece_bytes);
-                if first_visible_text_us.is_none() && !stream_acc.visible_text.is_empty() {
-                    first_visible_text_us = Some(gen_t0.elapsed().as_micros() as u64);
-                }
-                if let Some(s) = matched_stop {
-                    stop_reason = StopReason::StopString(s);
-                } else if generated_tokens.len() >= max_tok {
-                    stop_reason = StopReason::MaxTokens;
-                } else {
-                    pending_anchor = Some(first_tok);
-                }
-            }
-
-            // Step B: speculative verify / rollback / draft-repair rounds!
-            while let Some(anchor) = pending_anchor.take() {
-                if host.is_cancelled() {
-                    stop_reason = StopReason::Cancelled;
-                    break;
-                }
-                let remaining_budget = max_tok.saturating_sub(generated_tokens.len());
-                if remaining_budget == 0 {
-                    stop_reason = StopReason::MaxTokens;
-                    break;
-                }
-
-                // Obtain `k` draft proposals (either diagnostic forced proposals OR real `ShiftedOwnKv` draft).
-                let proposals: Vec<u32> = if let Some(forced) = session.diagnostic_draft_rounds.pop_front() {
-                    forced.into_iter().take(remaining_budget).collect()
-                } else if let Some(draft_fn) = real_shifted_draft {
-                    let k = force_draft_k.min(remaining_budget);
-                    let mut props = Vec::with_capacity(k);
-                    if let Some(mut cur_carry) = session.last_target_carry.clone() {
-                        let mut cur_tok = anchor;
-                        let mut d_pos = *session.history.positions().last().unwrap_or(&(session.consumed as i32));
-                        let mut d_cur = session.draft_consumed;
-                        for j in 0..k {
-                            let d_out = run_draft_forward_step(
-                                host,
-                                session,
-                                model,
-                                draft_fn,
-                                config_digest,
-                                &[cur_tok],
-                                &[d_pos],
-                                &cur_carry,
-                                d_cur,
-                                true,
-                                &wrap_tensor,
-                            )?;
-                            d_cur += 1;
-                            d_pos += 1;
-                            let mut d_logits = d_out.logits.unwrap_or_default();
-                            let d_tok = select_next_token(
-                                &mut d_logits,
-                                session.history.ids(),
-                                opts,
-                                &tok,
-                                &stream_acc.visible_text,
-                                session.rng_branch,
-                                (generated_tokens.len() + j) as u64,
-                            )?;
-                            props.push(d_tok);
-                            cur_tok = d_tok;
-                            if let Some(h_next) = d_out.hidden {
-                                cur_carry = h_next;
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                    props
-                } else {
-                    Vec::new()
-                };
-
-                let k = proposals.len();
-                drafted_total = drafted_total.saturating_add(k as u32);
-
-                // Snapshot pre-round recurrent states (`conv_histories` & `gdn_states`) for exact
-                // rollback if `m < k` (pure KV rollback simply resets `session.consumed`).
-                let pre_c = session.consumed;
-                let has_recurrent =
-                    !session.conv_histories.is_empty() || !session.gdn_states.is_empty();
-                let saved_conv = if has_recurrent && k > 0 {
-                    Some(session.conv_histories.clone())
-                } else {
-                    None
-                };
-                let saved_gdn = if has_recurrent && k > 0 {
-                    Some(session.gdn_states.clone())
-                } else {
-                    None
-                };
-
-                // Target evaluates `[anchor, d1, ..., dk]` in ONE batched verify forward!
-                let mut verify_ids = Vec::with_capacity(1 + k);
-                verify_ids.push(anchor);
-                verify_ids.extend_from_slice(&proposals);
-                let base_pos = *session.history.positions().last().unwrap_or(&(pre_c as i32));
-                let verify_pos_1d: Vec<i32> = (0..=k).map(|j| base_pos + j as i32).collect();
-                let verify_pos: Vec<i32> = if prompt_has_mrope {
-                    let mut p4 = Vec::with_capacity(4 * (1 + k));
-                    for _ in 0..3 {
-                        p4.extend_from_slice(&verify_pos_1d);
-                    }
-                    p4.resize(4 * (1 + k), 0);
-                    p4
-                } else {
-                    verify_pos_1d.clone()
-                };
-                let out_rows: Vec<i32> = (0..=k as i32).collect();
-
-                let decode_t0 = Instant::now();
-                let verify_out = run_lm_forward_step(
-                    host,
-                    session,
-                    model,
-                    config_digest,
-                    &verify_ids,
-                    &verify_pos,
-                    prompt_has_mrope,
-                    pre_c,
-                    &out_rows,
-                    None,
-                    true,
-                    real_shifted_draft.is_some(),
-                    real_shifted_draft.is_some(),
-                    None,
-                    &wrap_tensor,
-                )?;
-                decode_us = decode_us.saturating_add(decode_t0.elapsed().as_micros() as u64);
-                decode_steps = decode_steps.saturating_add(1);
-
-                let all_logits = verify_out.logits.ok_or_else(|| AuthorError::InvalidOp {
-                    op: "Request::generate(speculative)".into(),
-                    detail: "verify forward produced no logits".into(),
-                })?;
-                let vocab = all_logits.len() / (1 + k);
-
-                // Compare row `j` target sample vs `proposals[j]` for `j = 0..k`.
-                let mut matched = 0usize;
-                let mut correction_or_bonus: Option<u32> = None;
-                let mut terminated_on_match = false;
-
-                for j in 0..k {
-                    let mut row_logits = all_logits[j * vocab..(j + 1) * vocab].to_vec();
-                    let target_tok = select_next_token(
-                        &mut row_logits,
-                        session.history.ids(),
-                        opts,
-                        &tok,
-                        &stream_acc.visible_text,
-                        session.rng_branch,
-                        generated_tokens.len() as u64,
-                    )?;
-                    if target_tok == proposals[j] {
-                        // Accepted proposal `proposals[j]`! Check terminal rules BEFORE next row!
-                        if opts.stop_tokens.as_slice().contains(&target_tok) {
-                            stop_reason = StopReason::StopToken(target_tok);
-                            terminated_on_match = true;
-                            break;
-                        }
-                        if eos_ids.contains(&target_tok) {
-                            stop_reason = StopReason::Eos;
-                            terminated_on_match = true;
-                            break;
-                        }
-                        matched += 1;
-                        accepted_total = accepted_total.saturating_add(1);
-                        generated_tokens.push(target_tok);
-                        session.history.push_generated_id(target_tok, TokenKind::Text);
-                        let piece_bytes = tok.decode_token_bytes(target_tok).unwrap_or_else(|| {
-                            tok.id_to_token(target_tok)
-                                .unwrap_or("")
-                                .as_bytes()
-                                .to_vec()
-                        });
-                        if let Some(s) = stream_acc.push_bytes(&piece_bytes) {
-                            stop_reason = StopReason::StopString(s);
-                            terminated_on_match = true;
-                            break;
-                        }
-                        if generated_tokens.len() >= max_tok {
-                            stop_reason = StopReason::MaxTokens;
-                            terminated_on_match = true;
-                            break;
-                        }
-                    } else {
-                        // First mismatch at `j`: target chooses correction `target_tok`!
-                        correction_or_bonus = Some(target_tok);
-                        break;
-                    }
-                }
-
-                // All `k` proposals accepted without terminating -> sample bonus from row `k`!
-                if !terminated_on_match && matched == k {
-                    let mut bonus_logits = all_logits[k * vocab..(k + 1) * vocab].to_vec();
-                    let bonus_tok = select_next_token(
-                        &mut bonus_logits,
-                        session.history.ids(),
-                        opts,
-                        &tok,
-                        &stream_acc.visible_text,
-                        session.rng_branch,
-                        generated_tokens.len() as u64,
-                    )?;
-                    correction_or_bonus = Some(bonus_tok);
-                }
-
-                // Target publishes EXACTLY `consumed_in_round = 1 + matched` rows `[anchor, d1..dm]`!
-                let consumed_in_round = 1 + matched;
-                if consumed_in_round < 1 + k {
-                    // Roll back KV cursor and replay ONLY the accepted `consumed_in_round` rows on
-                    // recurrent layers so GDN & conv history are BIT-EXACT with non-speculative replay!
-                    if let (Some(conv_pre), Some(gdn_pre)) = (saved_conv, saved_gdn) {
-                        session.conv_histories = conv_pre;
-                        session.gdn_states = gdn_pre;
-                        let accepted_ids = &verify_ids[..consumed_in_round];
-                        let accepted_pos: Vec<i32> = if prompt_has_mrope {
-                            let mut p4 = Vec::with_capacity(4 * consumed_in_round);
-                            for _ in 0..3 {
-                                p4.extend_from_slice(&verify_pos_1d[..consumed_in_round]);
-                            }
-                            p4.resize(4 * consumed_in_round, 0);
-                            p4
-                        } else {
-                            verify_pos_1d[..consumed_in_round].to_vec()
-                        };
-                        let _ = run_lm_forward_step(
-                            host,
-                            session,
-                            model,
-                            config_digest,
-                            accepted_ids,
-                            &accepted_pos,
-                            prompt_has_mrope,
-                            pre_c,
-                            &[(consumed_in_round - 1) as i32],
-                            Some(consumed_in_round),
-                            false,
-                            false,
-                            false,
-                            None,
-                            &wrap_tensor,
-                        )?;
-                    }
-                }
-                session.consumed = pre_c + consumed_in_round;
-
-                // Repair private `ShiftedOwnKv` draft KV through `consumed_in_round` using true
-                // verified target carries `h_target[0..consumed_in_round]`!
-                if let (Some(draft_fn), Some(h_verify)) = (real_shifted_draft, verify_out.hidden) {
-                    let mut repair_cur = session.draft_consumed;
-                    let mut prev_carry = session.last_target_carry.clone();
-                    for r in 0..consumed_in_round {
-                        if let Some(ref pc) = prev_carry {
-                            let _ = run_draft_forward_step(
-                                host,
-                                session,
-                                model,
-                                draft_fn,
-                                config_digest,
-                                &[verify_ids[r]],
-                                &[verify_pos_1d[r]],
-                                pc,
-                                repair_cur,
-                                false,
-                                &wrap_tensor,
-                            )?;
-                            repair_cur += 1;
-                        }
-                        prev_carry = Some(slice_hidden_row_on_device(
-                            host,
-                            &session.role,
-                            &h_verify,
-                            r,
-                            &wrap_tensor,
-                        )?);
-                    }
-                    session.draft_consumed = repair_cur;
-                    session.last_target_carry = prev_carry;
-                }
-
-                // Commit correction or bonus token (ONLY if we didn't terminate on a matched token!).
-                if terminated_on_match {
-                    session.pending_token = None;
-                    break;
-                }
-                if let Some(next_tok) = correction_or_bonus {
-                    if opts.stop_tokens.as_slice().contains(&next_tok) {
-                        stop_reason = StopReason::StopToken(next_tok);
-                        session.pending_token = None;
-                        break;
-                    }
-                    if eos_ids.contains(&next_tok) {
-                        stop_reason = StopReason::Eos;
-                        session.pending_token = None;
-                        break;
-                    }
-                    generated_tokens.push(next_tok);
-                    session.history.push_generated_id(next_tok, TokenKind::Text);
-                    session.pending_token = Some(next_tok);
-                    let piece_bytes = tok.decode_token_bytes(next_tok).unwrap_or_else(|| {
-                        tok.id_to_token(next_tok).unwrap_or("").as_bytes().to_vec()
-                    });
-                    if let Some(s) = stream_acc.push_bytes(&piece_bytes) {
-                        stop_reason = StopReason::StopString(s);
-                        break;
-                    }
-                    if generated_tokens.len() >= max_tok {
-                        stop_reason = StopReason::MaxTokens;
-                        break;
-                    }
-                    pending_anchor = Some(next_tok);
-                }
-            }
-        } else {
-            // Standard lockstep decode loop (uses capture-safe `try_run_lm_decode_fast` on CUDA!).
-            for step_idx in 0..opts.max_tokens {
-                if host.is_cancelled() {
-                    stop_reason = StopReason::Cancelled;
-                    break;
-                }
-                let next_tok = select_next_token(
-                    &mut next_logits,
-                    session.history.ids(),
-                    opts,
-                    &tok,
-                    &stream_acc.visible_text,
-                    session.rng_branch,
-                    u64::from(step_idx),
-                )?;
-
-                if opts.stop_tokens.as_slice().contains(&next_tok) {
-                    stop_reason = StopReason::StopToken(next_tok);
-                    break;
-                }
-                if eos_ids.contains(&next_tok) {
-                    stop_reason = StopReason::Eos;
-                    break;
-                }
-
-                generated_tokens.push(next_tok);
-                session.history.push_generated_id(next_tok, TokenKind::Text);
-                session.pending_token = Some(next_tok);
-                if ttft_us.is_none() {
-                    ttft_us = Some(gen_t0.elapsed().as_micros() as u64);
-                }
-
-                let piece_bytes = tok.decode_token_bytes(next_tok).unwrap_or_else(|| {
-                    tok.id_to_token(next_tok).unwrap_or("").as_bytes().to_vec()
-                });
-                let matched_stop = stream_acc.push_bytes(&piece_bytes);
-                if first_visible_text_us.is_none() && !stream_acc.visible_text.is_empty() {
-                    first_visible_text_us = Some(gen_t0.elapsed().as_micros() as u64);
-                }
-                if let Some(matched_stop) = matched_stop {
-                    stop_reason = StopReason::StopString(matched_stop);
-                    break;
-                }
-
-                if step_idx + 1 >= opts.max_tokens {
-                    stop_reason = StopReason::MaxTokens;
-                    break;
-                }
-                if host.is_cancelled() {
-                    stop_reason = StopReason::Cancelled;
-                    break;
-                }
-
-                let decode_cursor = session.consumed;
-                let decode_pos = *session
-                    .history
-                    .positions()
-                    .last()
-                    .unwrap_or(&(decode_cursor as i32));
-                let decode_t0 = Instant::now();
-                let fast_logits = try_run_lm_decode_fast(
-                    host,
-                    session,
-                    model,
-                    config_digest,
-                    next_tok,
-                    decode_pos,
-                    prompt_has_mrope,
-                    decode_cursor,
-                    &wrap_tensor,
-                )?;
-                next_logits = if let Some(fl) = fast_logits {
-                    fl
-                } else {
-                    let dec_pos_slice: Vec<i32> = if prompt_has_mrope {
-                        vec![decode_pos, decode_pos, decode_pos, 0]
-                    } else {
-                        vec![decode_pos]
-                    };
-                    run_lm_forward_step(
-                        host,
-                        session,
-                        model,
-                        config_digest,
-                        &[next_tok],
-                        &dec_pos_slice,
-                        prompt_has_mrope,
-                        decode_cursor,
-                        &[0],
-                        None,
-                        true,
-                        false,
-                        false,
-                        None,
-                        &wrap_tensor,
-                    )?
-                    .logits
-                    .ok_or_else(|| AuthorError::InvalidOp {
-                        op: "Request::generate".into(),
-                        detail: "decode step produced no logits".into(),
-                    })?
-                };
-                decode_us = decode_us.saturating_add(decode_t0.elapsed().as_micros() as u64);
-                decode_steps = decode_steps.saturating_add(1);
-                session.consumed = decode_cursor + 1;
-                session.pending_token = None;
-            }
-        }
-
-        let (text, parts, evs) = stream_acc.finish();
-        events_out = evs;
-        let end_us = gen_t0.elapsed().as_micros() as u64;
-        let final_ttft = ttft_us.unwrap_or(end_us);
-        let final_first_visible = first_visible_text_us.unwrap_or(if !text.is_empty() {
+impl<'s, 'r> GenerateRunner<'s, 'r> {
+    fn finalize_state(
+        host: &mut (dyn RequestHost + '_),
+        session: &Session<'r>,
+        model: &'static Lm,
+        opts: &GenerateOptions,
+        st: ActiveDecodeState,
+        stop_reason: StopReason,
+        out_events: &mut VecDeque<TextDelta>,
+    ) -> AuthorResult<Generated> {
+        let (text, parts) = st.stream_acc.finish(host, out_events);
+        let end_us = st.gen_t0.elapsed().as_micros() as u64;
+        let final_ttft = st.ttft_us.unwrap_or(end_us);
+        let final_first_visible = st.first_visible_text_us.unwrap_or(if !text.is_empty() {
             end_us
         } else {
             final_ttft
         });
         host.record_llm_stat(LlmStatEvent::Timing {
-            prefill_us,
+            prefill_us: st.prefill_us,
             ttft_us: final_ttft,
             first_visible_text_us: final_first_visible,
-            decode_us,
-            prefill_tokens,
-            decode_steps,
+            decode_us: st.decode_us,
+            prefill_tokens: st.prefill_tokens,
+            decode_steps: st.decode_steps,
         });
 
-        publish_prefix_cache(host, session, model, config_digest)?;
+        publish_prefix_cache(host, session, model, st.config_digest)?;
 
         if !matches!(stop_reason, StopReason::Cancelled) {
             validate_final_grammar(opts.grammar.as_ref(), &text)?;
@@ -7126,18 +6964,1008 @@ where
 
         Ok(Generated {
             usage: Usage {
-                prompt: prompt_count,
-                cached: cached_len as u32,
-                generated: generated_tokens.len() as u32,
-                drafted: drafted_total,
-                accepted: accepted_total,
+                prompt: st.prompt_count,
+                cached: st.cached_len as u32,
+                generated: st.generated_tokens.len() as u32,
+                drafted: st.drafted_total,
+                accepted: st.accepted_total,
             },
-            tokens: generated_tokens,
+            tokens: st.generated_tokens,
             text,
             parts,
             stop: stop_reason,
         })
-    })();
+    }
 
-    (res, events_out)
+    /// Execute one incremental step of generation (prefill, 1 lockstep decode token, or 1
+    /// speculative verify/repair round). Pushes newly committed [`TextDelta`]s to `out_events`
+    /// immediately so streaming consumers observe deltas while generation is still in flight.
+    /// Returns `Some(AuthorResult<Generated>)` when generation finishes, or `None` to continue.
+    fn step_once(
+        &mut self,
+        out_events: &mut VecDeque<TextDelta>,
+    ) -> Option<AuthorResult<Generated>> {
+        let phase = std::mem::replace(&mut self.phase, GeneratePhase::Done);
+        let req_id = self.request_id;
+        let req_nonce = self.request_nonce;
+        let drop_queue = Arc::clone(&self.drop_queue);
+        let wrap_tensor = move |rec: HandleRecord, lineage_digest: Option<[u8; 32]>| {
+            Request::wrap_tensor_raw(req_id, req_nonce, &drop_queue, rec, lineage_digest)
+        };
+
+        let mut host_ref = self.host.borrow_mut();
+        let host: &mut (dyn RequestHost + '_) = &mut **host_ref;
+
+        match phase {
+            GeneratePhase::Done => Some(Err(AuthorError::InvalidOp {
+                op: "Generating::step_once".into(),
+                detail: "generation already finished".into(),
+            })),
+
+            GeneratePhase::Init {
+                tok,
+                config_digest,
+                gen_t0,
+            } => {
+                let init_res = (|| -> AuthorResult<Option<Generated>> {
+                    if host.is_cancelled() {
+                        return Err(AuthorError::Cancelled);
+                    }
+                    let model = self.model;
+                    let model_ptr = model.semantic_id();
+                    let (weights_revision, adapter_digest) = host.weights_revision();
+
+                    let mut eos_ids: Vec<u32> = Vec::new();
+                    if let Some((_, id)) = tok.special_tokens().eos {
+                        eos_ids.push(id);
+                    }
+                    for special_end in ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "</s>"] {
+                        if let Some(id) = tok.token_to_id(special_end)
+                            && !eos_ids.contains(&id)
+                        {
+                            eos_ids.push(id);
+                        }
+                    }
+
+                    // Owner decision (2026-12-22): Keep `DraftPolicy::Auto` OFF by default until
+                    // proven faster; forced draft (`DraftPolicy::Force(k)` /
+                    // `diagnostic_draft_rounds`) is diagnostic-only!
+                    // Under explicit grammar constraints, stay strictly lockstep.
+                    let force_draft_k: usize = if self.opts.grammar.is_some() {
+                        0
+                    } else {
+                        match self.opts.draft {
+                            DraftPolicy::Force(k) => k as usize,
+                            DraftPolicy::Off | DraftPolicy::Auto => 0,
+                        }
+                    };
+                    let use_speculative = self.opts.grammar.is_none()
+                        && (force_draft_k > 0 || !self.session.diagnostic_draft_rounds.is_empty());
+                    let real_shifted_draft: Option<DraftFn> = if force_draft_k > 0
+                        && let Some(Draft {
+                            run,
+                            mode: DraftMode::ShiftedOwnKv,
+                        }) = model.draft
+                    {
+                        Some(run)
+                    } else {
+                        None
+                    };
+
+                    // 1. Resolve longest valid reusable prefix via the ONE unified validator
+                    //    (`validate_reusable_prefix`) checking binding identity, ordered tokens,
+                    //    1D + 4D M-RoPE positions, kinds, and full ordered media spans & layouts
+                    //    (`cr-445` / Codex P2)!
+                    let query_media_spans = self.prompt.prefix_media_spans();
+                    let query_cand = PrefixCandidate {
+                        role: &self.session.role,
+                        model_ptr,
+                        config_digest,
+                        weights_revision,
+                        adapter_digest,
+                        template_id: self.prompt.template_id(),
+                        consumed: self.prompt.len(),
+                        tokens: self.prompt.ids(),
+                        positions: self.prompt.positions(),
+                        mrope_positions: self.prompt.mrope_positions(),
+                        kinds: self.prompt.kinds(),
+                        media_spans: &query_media_spans,
+                        has_recurrent: false,
+                    };
+
+                    let mut cached_len = 0usize;
+                    if self.session.consumed > 0 {
+                        let prev_consumed = self.session.consumed;
+                        let has_recurrent = !self.session.conv_histories.is_empty()
+                            || !self.session.gdn_states.is_empty();
+                        let cached_media_spans = self.session.history.prefix_media_spans();
+                        let cached_cand = PrefixCandidate {
+                            role: &self.session.role,
+                            model_ptr: self.session.model_ptr.unwrap_or(usize::MAX),
+                            config_digest: self.session.config_digest.unwrap_or([0u8; 32]),
+                            weights_revision: self.session.weights_revision.unwrap_or(u64::MAX),
+                            adapter_digest: self.session.adapter_digest.unwrap_or(u64::MAX),
+                            template_id: self.session.history.template_id(),
+                            consumed: self.session.consumed,
+                            tokens: self.session.history.ids(),
+                            positions: self.session.history.positions(),
+                            mrope_positions: self.session.history.mrope_positions(),
+                            kinds: self.session.history.kinds(),
+                            media_spans: &cached_media_spans,
+                            has_recurrent,
+                        };
+                        cached_len = validate_reusable_prefix(&cached_cand, &query_cand);
+                        // If shifted MTP draft is active, draft KV must ALSO align to `cached_len`;
+                        // otherwise re-prefill from 0 so shifted draft prompt catch-up is exact!
+                        if real_shifted_draft.is_some()
+                            && (self.session.draft_consumed != cached_len
+                                || (cached_len > 0 && self.session.last_target_carry.is_none()))
+                        {
+                            cached_len = 0;
+                        }
+                        if cached_len == 0 && has_recurrent {
+                            self.session.conv_histories.clear();
+                            self.session.gdn_states.clear();
+                        }
+                        if cached_len == 0
+                            || (cached_len < prev_consumed
+                                && self.session.draft_consumed != cached_len)
+                        {
+                            self.session.draft_kv_layers.clear();
+                            self.session.draft_consumed = 0;
+                            self.session.last_target_carry = None;
+                        }
+                        self.session.consumed = cached_len;
+                    } else if self.session.reusable && real_shifted_draft.is_none() {
+                        let query = LlmPrefixQuery {
+                            role: self.session.role.clone(),
+                            model_ptr,
+                            config_digest,
+                            weights_revision,
+                            adapter_digest,
+                            template_id: self.prompt.template_id().map(str::to_owned),
+                            tokens: self.prompt.ids().to_vec(),
+                            positions: self.prompt.positions().to_vec(),
+                            mrope_positions: self.prompt.mrope_positions().map(ToOwned::to_owned),
+                            kinds: self.prompt.kinds().to_vec(),
+                            media_spans: query_media_spans,
+                        };
+                        if let Some(restored) = host.llm_prefix_lookup(&query)? {
+                            let restore_len =
+                                restored.matched_len.min(self.prompt.len().saturating_sub(1));
+                            if restore_len > 0 {
+                                self.session.kv_layers = restored
+                                    .layers
+                                    .into_iter()
+                                    .map(|rl| KvLayerState {
+                                        layer: rl.layer,
+                                        k: wrap_tensor(rl.k_rec, None),
+                                        v: wrap_tensor(rl.v_rec, None),
+                                        cap: rl.cap,
+                                        kv_heads: rl.kv_heads,
+                                        head_dim: rl.head_dim,
+                                        dtype: rl.dtype,
+                                        cache: rl.cache,
+                                        k_slot_id: None,
+                                        v_slot_id: None,
+                                        version: 0,
+                                        state_drop_queue: Arc::clone(
+                                            &self.session.state_drop_queue,
+                                        ),
+                                    })
+                                    .collect();
+                                self.session.conv_histories = restored
+                                    .conv_histories
+                                    .into_iter()
+                                    .map(|ch| ((ch.layer, ch.name), wrap_tensor(ch.rec, None)))
+                                    .collect();
+                                self.session.gdn_states = restored
+                                    .gdn_states
+                                    .into_iter()
+                                    .map(|gs| (gs.layer, wrap_tensor(gs.rec, None)))
+                                    .collect();
+                                self.session.consumed = restore_len;
+                                cached_len = restore_len;
+                                host.record_llm_stat(LlmStatEvent::PrefixCacheHit);
+                            } else {
+                                host.record_llm_stat(LlmStatEvent::PrefixCacheMiss);
+                            }
+                        } else {
+                            host.record_llm_stat(LlmStatEvent::PrefixCacheMiss);
+                        }
+                    }
+
+                    self.session.model_ptr = Some(model_ptr);
+                    self.session.config_digest = Some(config_digest);
+                    self.session.weights_revision = Some(weights_revision);
+                    self.session.adapter_digest = Some(adapter_digest);
+                    self.session.history = self.prompt.clone();
+                    self.session.pending_token = None;
+
+                    // 2. Prefill suffix `prompt[cached_len..]` in ONE call (with vision tower if
+                    //    any media span intersects `[cached_len..prompt.len())`).
+                    let suffix_ids = &self.prompt.ids()[cached_len..];
+                    let suffix_len = suffix_ids.len();
+                    let prompt_has_mrope = self.prompt.mrope_positions().is_some();
+                    let suffix_pos: Vec<i32> = if let Some(mr) = self.prompt.mrope_positions() {
+                        let full_n = self.prompt.len();
+                        let mut sub = Vec::with_capacity(4 * suffix_len);
+                        for ax in 0..4 {
+                            sub.extend_from_slice(
+                                &mr[ax * full_n + cached_len..ax * full_n + full_n],
+                            );
+                        }
+                        sub
+                    } else {
+                        self.prompt.positions()[cached_len..].to_vec()
+                    };
+                    let encoded_media = encode_media_spans_on_device(
+                        host,
+                        &self.session.role,
+                        model,
+                        &self.prompt,
+                        cached_len,
+                        self.prompt.len(),
+                    )?;
+
+                    let prefill_tokens = suffix_len as u64;
+                    let prefill_t0 = Instant::now();
+                    let prefill_out_res = run_lm_forward_step(
+                        host,
+                        self.session,
+                        model,
+                        config_digest,
+                        suffix_ids,
+                        &suffix_pos,
+                        prompt_has_mrope,
+                        cached_len,
+                        &[(suffix_len - 1) as i32],
+                        None,
+                        true,
+                        real_shifted_draft.is_some(),
+                        real_shifted_draft.is_some(),
+                        encoded_media.as_ref(),
+                        &wrap_tensor,
+                    );
+                    if let Some(em) = encoded_media {
+                        em.release_all(host);
+                    }
+                    let prefill_out = prefill_out_res?;
+                    let next_logits = prefill_out.logits.ok_or_else(|| AuthorError::InvalidOp {
+                        op: "Request::generate".into(),
+                        detail: "prefill produced no logits".into(),
+                    })?;
+                    let prefill_us = prefill_t0.elapsed().as_micros() as u64;
+                    if host.should_capture_prefill_logits() {
+                        host.record_prefill_logits(next_logits.clone());
+                    }
+
+                    // 2b. Shifted MTP prompt catch-up BEFORE any draft proposal (`cr-445` / Codex
+                    //     P4.4): populate private `ShiftedOwnKv` draft KV across ALL suffix rows
+                    //     `cached_len..prompt.len()` using true shifted target carries
+                    //     `[prev_carry (or zeros), h_prefill[0..suffix_len - 1]]`!
+                    if let (Some(draft_fn), Some(h_all)) = (real_shifted_draft, prefill_out.hidden)
+                    {
+                        let suffix_pos_1d = &self.prompt.positions()[cached_len..];
+                        let initial_carry =
+                            if cached_len > 0 && self.session.draft_consumed == cached_len {
+                                self.session.last_target_carry.clone()
+                            } else {
+                                None
+                            };
+                        let h_prev_batch = build_shifted_prefill_carries_on_device(
+                            host,
+                            &self.session.role,
+                            &h_all,
+                            initial_carry.as_ref(),
+                            &wrap_tensor,
+                        )?;
+                        let _ = run_draft_forward_step(
+                            host,
+                            self.session,
+                            model,
+                            draft_fn,
+                            config_digest,
+                            suffix_ids,
+                            suffix_pos_1d,
+                            &h_prev_batch,
+                            cached_len,
+                            false,
+                            &wrap_tensor,
+                        )?;
+                        let last_carry = slice_hidden_row_on_device(
+                            host,
+                            &self.session.role,
+                            &h_all,
+                            suffix_len - 1,
+                            &wrap_tensor,
+                        )?;
+                        self.session.draft_consumed = cached_len + suffix_len;
+                        self.session.last_target_carry = Some(last_carry);
+                    }
+                    self.session.consumed = self.prompt.len();
+                    let prompt_count = self.prompt.len() as u32;
+
+                    let stream_acc = StreamAccumulator::new(
+                        self.prompt.generation_prefix(),
+                        self.opts.stop.as_slice().to_vec(),
+                        matches!(self.opts.stream, Stream::Parts),
+                    );
+                    let mode = if use_speculative {
+                        DecodeModeState::Speculative {
+                            prefill_logits: Some(next_logits),
+                            pending_anchor: None,
+                            round_idx: 0,
+                            force_draft_k,
+                            real_shifted_draft,
+                        }
+                    } else {
+                        DecodeModeState::Lockstep {
+                            next_logits: Some(next_logits),
+                            pending_forward_tok: None,
+                            step_idx: 0,
+                        }
+                    };
+                    let st = ActiveDecodeState {
+                        tok,
+                        config_digest,
+                        eos_ids,
+                        prompt_has_mrope,
+                        prompt_count,
+                        cached_len,
+                        prefill_tokens,
+                        prefill_us,
+                        gen_t0,
+                        ttft_us: None,
+                        first_visible_text_us: None,
+                        decode_us: 0,
+                        decode_steps: 0,
+                        generated_tokens: Vec::new(),
+                        drafted_total: 0,
+                        accepted_total: 0,
+                        stream_acc,
+                        mode,
+                    };
+                    if self.opts.max_tokens == 0 {
+                        let out = Self::finalize_state(
+                            host,
+                            self.session,
+                            model,
+                            &self.opts,
+                            st,
+                            StopReason::MaxTokens,
+                            out_events,
+                        )?;
+                        return Ok(Some(out));
+                    }
+                    self.phase = GeneratePhase::Decoding(Box::new(st));
+                    Ok(None)
+                })();
+
+                match init_res {
+                    Ok(Some(done)) => Some(Ok(done)),
+                    Ok(None) => None,
+                    Err(e) => Some(Err(e)),
+                }
+            }
+
+            GeneratePhase::Decoding(mut st) => {
+                let model = self.model;
+                let max_tok = self.opts.max_tokens as usize;
+
+                let step_res: AuthorResult<Option<StopReason>> = match &mut st.mode {
+                    DecodeModeState::Lockstep {
+                        next_logits,
+                        pending_forward_tok,
+                        step_idx,
+                    } => (|| {
+                        if host.is_cancelled() {
+                            return Ok(Some(StopReason::Cancelled));
+                        }
+                        // If a prior token was committed, run its single-token forward pass NOW
+                        // (ONLY when the consumer advances past the previous delta!).
+                        if let Some(prev_tok) = pending_forward_tok.take() {
+                            let decode_cursor = self.session.consumed;
+                            let decode_pos = *self
+                                .session
+                                .history
+                                .positions()
+                                .last()
+                                .unwrap_or(&(decode_cursor as i32));
+                            let decode_t0 = Instant::now();
+                            let fast_logits = try_run_lm_decode_fast(
+                                host,
+                                self.session,
+                                model,
+                                st.config_digest,
+                                prev_tok,
+                                decode_pos,
+                                st.prompt_has_mrope,
+                                decode_cursor,
+                                &wrap_tensor,
+                            )?;
+                            let logits = if let Some(fl) = fast_logits {
+                                fl
+                            } else {
+                                let dec_pos_slice: Vec<i32> = if st.prompt_has_mrope {
+                                    vec![decode_pos, decode_pos, decode_pos, 0]
+                                } else {
+                                    vec![decode_pos]
+                                };
+                                run_lm_forward_step(
+                                    host,
+                                    self.session,
+                                    model,
+                                    st.config_digest,
+                                    &[prev_tok],
+                                    &dec_pos_slice,
+                                    st.prompt_has_mrope,
+                                    decode_cursor,
+                                    &[0],
+                                    None,
+                                    true,
+                                    false,
+                                    false,
+                                    None,
+                                    &wrap_tensor,
+                                )?
+                                .logits
+                                .ok_or_else(|| AuthorError::InvalidOp {
+                                    op: "Request::generate".into(),
+                                    detail: "decode step produced no logits".into(),
+                                })?
+                            };
+                            st.decode_us =
+                                st.decode_us.saturating_add(decode_t0.elapsed().as_micros() as u64);
+                            st.decode_steps = st.decode_steps.saturating_add(1);
+                            self.session.consumed = decode_cursor + 1;
+                            self.session.pending_token = None;
+                            *next_logits = Some(logits);
+                        }
+
+                        if host.is_cancelled() {
+                            return Ok(Some(StopReason::Cancelled));
+                        }
+
+                        let mut logits = next_logits.take().ok_or_else(|| AuthorError::InvalidOp {
+                            op: "Request::generate".into(),
+                            detail: "missing logits for lockstep decode step".into(),
+                        })?;
+                        let next_tok = select_next_token(
+                            host,
+                            &mut logits,
+                            self.session.history.ids(),
+                            &self.opts,
+                            &st.tok,
+                            &st.stream_acc.visible_text,
+                            st.stream_acc.in_thinking,
+                            self.session.rng_branch,
+                            u64::from(*step_idx),
+                        )?;
+
+                        if self.opts.stop_tokens.as_slice().contains(&next_tok) {
+                            return Ok(Some(StopReason::StopToken(next_tok)));
+                        }
+                        if st.eos_ids.contains(&next_tok) {
+                            return Ok(Some(StopReason::Eos));
+                        }
+
+                        st.generated_tokens.push(next_tok);
+                        self.session.history.push_generated_id(next_tok, TokenKind::Text);
+                        host.on_token_committed(next_tok)?;
+                        self.session.pending_token = Some(next_tok);
+                        if st.ttft_us.is_none() {
+                            st.ttft_us = Some(st.gen_t0.elapsed().as_micros() as u64);
+                        }
+
+                        let piece_bytes = st.tok.decode_token_bytes(next_tok).unwrap_or_else(|| {
+                            st.tok
+                                .id_to_token(next_tok)
+                                .unwrap_or("")
+                                .as_bytes()
+                                .to_vec()
+                        });
+                        let matched_stop = st.stream_acc.push_bytes(&piece_bytes, Some(host));
+                        st.stream_acc.drain_new_events(out_events);
+                        if st.first_visible_text_us.is_none()
+                            && !st.stream_acc.visible_text.is_empty()
+                        {
+                            st.first_visible_text_us =
+                                Some(st.gen_t0.elapsed().as_micros() as u64);
+                        }
+                        if let Some(matched) = matched_stop {
+                            return Ok(Some(StopReason::StopString(matched)));
+                        }
+                        *step_idx += 1;
+                        if *step_idx >= self.opts.max_tokens {
+                            return Ok(Some(StopReason::MaxTokens));
+                        }
+                        *pending_forward_tok = Some(next_tok);
+                        Ok(None)
+                    })(),
+
+                    DecodeModeState::Speculative {
+                        prefill_logits,
+                        pending_anchor,
+                        round_idx,
+                        force_draft_k,
+                        real_shifted_draft,
+                    } => (|| {
+                        // Step A: commit initial prediction `a` from prefill (`H == C + 1`, `a`
+                        // pending) and immediately yield its delta before verify round 0!
+                        if let Some(mut logits) = prefill_logits.take() {
+                            if host.is_cancelled() {
+                                return Ok(Some(StopReason::Cancelled));
+                            }
+                            let first_tok = select_next_token(
+                                host,
+                                &mut logits,
+                                self.session.history.ids(),
+                                &self.opts,
+                                &st.tok,
+                                &st.stream_acc.visible_text,
+                                st.stream_acc.in_thinking,
+                                self.session.rng_branch,
+                                0,
+                            )?;
+                            if self.opts.stop_tokens.as_slice().contains(&first_tok) {
+                                return Ok(Some(StopReason::StopToken(first_tok)));
+                            }
+                            if st.eos_ids.contains(&first_tok) {
+                                return Ok(Some(StopReason::Eos));
+                            }
+                            st.generated_tokens.push(first_tok);
+                            self.session
+                                .history
+                                .push_generated_id(first_tok, TokenKind::Text);
+                            host.on_token_committed(first_tok)?;
+                            self.session.pending_token = Some(first_tok);
+                            st.ttft_us = Some(st.gen_t0.elapsed().as_micros() as u64);
+                            let piece_bytes =
+                                st.tok.decode_token_bytes(first_tok).unwrap_or_else(|| {
+                                    st.tok
+                                        .id_to_token(first_tok)
+                                        .unwrap_or("")
+                                        .as_bytes()
+                                        .to_vec()
+                                });
+                            let matched_stop = st.stream_acc.push_bytes(&piece_bytes, Some(host));
+                            st.stream_acc.drain_new_events(out_events);
+                            if st.first_visible_text_us.is_none()
+                                && !st.stream_acc.visible_text.is_empty()
+                            {
+                                st.first_visible_text_us =
+                                    Some(st.gen_t0.elapsed().as_micros() as u64);
+                            }
+                            if let Some(s) = matched_stop {
+                                return Ok(Some(StopReason::StopString(s)));
+                            }
+                            if st.generated_tokens.len() >= max_tok {
+                                return Ok(Some(StopReason::MaxTokens));
+                            }
+                            *pending_anchor = Some(first_tok);
+                            return Ok(None);
+                        }
+
+                        // Step B: ONE atomic speculative verify / repair / commit round (`cr-445` /
+                        // Codex P4.3 & P4.4).
+                        let Some(anchor) = pending_anchor.take() else {
+                            return Ok(Some(StopReason::MaxTokens));
+                        };
+                        if host.is_cancelled() {
+                            return Ok(Some(StopReason::Cancelled));
+                        }
+                        let remaining_budget = max_tok.saturating_sub(st.generated_tokens.len());
+                        if remaining_budget == 0 {
+                            return Ok(Some(StopReason::MaxTokens));
+                        }
+
+                        // 1. Obtain `k` draft proposals (diagnostic forced OR real `ShiftedOwnKv`
+                        //    draft starting from exact caught-up `session.draft_consumed`).
+                        let mut first_proposal_logits: Option<Vec<f32>> = None;
+                        let proposals: Vec<u32> = if let Some(forced) =
+                            self.session.diagnostic_draft_rounds.pop_front()
+                        {
+                            forced.into_iter().take(remaining_budget).collect()
+                        } else if let Some(draft_fn) = *real_shifted_draft {
+                            let k = (*force_draft_k).min(remaining_budget);
+                            let mut props = Vec::with_capacity(k);
+                            if let Some(mut cur_carry) = self.session.last_target_carry.clone() {
+                                let mut cur_tok = anchor;
+                                let mut d_pos = *self
+                                    .session
+                                    .history
+                                    .positions()
+                                    .last()
+                                    .unwrap_or(&(self.session.consumed as i32));
+                                let mut d_cur = self.session.draft_consumed;
+                                let mut draft_probe_hist = self.session.history.ids().to_vec();
+                                for j in 0..k {
+                                    let d_out = run_draft_forward_step(
+                                        host,
+                                        self.session,
+                                        model,
+                                        draft_fn,
+                                        st.config_digest,
+                                        &[cur_tok],
+                                        &[d_pos],
+                                        &cur_carry,
+                                        d_cur,
+                                        true,
+                                        &wrap_tensor,
+                                    )?;
+                                    d_cur += 1;
+                                    d_pos += 1;
+                                    let mut d_logits = d_out.logits.unwrap_or_default();
+                                    if j == 0 {
+                                        first_proposal_logits = Some(d_logits.clone());
+                                    }
+                                    let d_tok = select_next_token(
+                                        host,
+                                        &mut d_logits,
+                                        &draft_probe_hist,
+                                        &self.opts,
+                                        &st.tok,
+                                        &st.stream_acc.visible_text,
+                                        st.stream_acc.in_thinking,
+                                        self.session.rng_branch,
+                                        (st.generated_tokens.len() + j) as u64,
+                                    )?;
+                                    props.push(d_tok);
+                                    draft_probe_hist.push(d_tok);
+                                    cur_tok = d_tok;
+                                    if let Some(h_next) = d_out.hidden {
+                                        cur_carry = h_next;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            }
+                            props
+                        } else {
+                            Vec::new()
+                        };
+
+                        host.record_draft_proposal(*round_idx, &proposals, first_proposal_logits);
+
+                        let k = proposals.len();
+                        st.drafted_total = st.drafted_total.saturating_add(k as u32);
+
+                        // 2. Snapshot pre-round recurrent states for atomic rollback on rejection OR
+                        //    repair error, and execute target verify forward `[anchor, d1..dk]`.
+                        let pre_c = self.session.consumed;
+                        let has_recurrent = !self.session.conv_histories.is_empty()
+                            || !self.session.gdn_states.is_empty();
+                        let saved_conv = if has_recurrent {
+                            Some(self.session.conv_histories.clone())
+                        } else {
+                            None
+                        };
+                        let saved_gdn = if has_recurrent {
+                            Some(self.session.gdn_states.clone())
+                        } else {
+                            None
+                        };
+
+                        let mut verify_ids = Vec::with_capacity(1 + k);
+                        verify_ids.push(anchor);
+                        verify_ids.extend_from_slice(&proposals);
+                        let base_pos = *self
+                            .session
+                            .history
+                            .positions()
+                            .last()
+                            .unwrap_or(&(pre_c as i32));
+                        let verify_pos_1d: Vec<i32> = (0..=k).map(|j| base_pos + j as i32).collect();
+                        let verify_pos: Vec<i32> = if st.prompt_has_mrope {
+                            let mut p4 = Vec::with_capacity(4 * (1 + k));
+                            for _ in 0..3 {
+                                p4.extend_from_slice(&verify_pos_1d);
+                            }
+                            p4.resize(4 * (1 + k), 0);
+                            p4
+                        } else {
+                            verify_pos_1d.clone()
+                        };
+                        let out_rows: Vec<i32> = (0..=k as i32).collect();
+
+                        let decode_t0 = Instant::now();
+                        let verify_out = run_lm_forward_step(
+                            host,
+                            self.session,
+                            model,
+                            st.config_digest,
+                            &verify_ids,
+                            &verify_pos,
+                            st.prompt_has_mrope,
+                            pre_c,
+                            &out_rows,
+                            None,
+                            true,
+                            real_shifted_draft.is_some(),
+                            real_shifted_draft.is_some(),
+                            None,
+                            &wrap_tensor,
+                        )?;
+                        st.decode_us =
+                            st.decode_us.saturating_add(decode_t0.elapsed().as_micros() as u64);
+                        st.decode_steps = st.decode_steps.saturating_add(1);
+
+                        let all_logits =
+                            verify_out.logits.ok_or_else(|| AuthorError::InvalidOp {
+                                op: "Request::generate(speculative)".into(),
+                                detail: "verify forward produced no logits".into(),
+                            })?;
+                        let vocab = all_logits.len() / (1 + k);
+
+                        // 3. Pure decision pass on scratch state: ZERO mutations to
+                        //    `session.history`, ZERO `host.on_token_committed`, and ZERO
+                        //    `host.emit_text_delta` until ALL fallible repairs succeed (`P4.3`)!
+                        let mut probe_history_ids = self.session.history.ids().to_vec();
+                        let mut probe_stream = st.stream_acc.clone();
+                        let mut tentative_accepted: Vec<u32> = Vec::with_capacity(k);
+                        let mut matched = 0usize;
+                        let mut correction_or_bonus: Option<u32> = None;
+                        let mut terminated_on_match: Option<StopReason> = None;
+
+                        for j in 0..k {
+                            let mut row_logits = all_logits[j * vocab..(j + 1) * vocab].to_vec();
+                            let target_tok = select_next_token(
+                                host,
+                                &mut row_logits,
+                                &probe_history_ids,
+                                &self.opts,
+                                &st.tok,
+                                &probe_stream.visible_text,
+                                probe_stream.in_thinking,
+                                self.session.rng_branch,
+                                (st.generated_tokens.len() + tentative_accepted.len()) as u64,
+                            )?;
+                            if target_tok == proposals[j] {
+                                if self.opts.stop_tokens.as_slice().contains(&target_tok) {
+                                    terminated_on_match = Some(StopReason::StopToken(target_tok));
+                                    break;
+                                }
+                                if st.eos_ids.contains(&target_tok) {
+                                    terminated_on_match = Some(StopReason::Eos);
+                                    break;
+                                }
+                                matched += 1;
+                                tentative_accepted.push(target_tok);
+                                probe_history_ids.push(target_tok);
+                                let piece_bytes =
+                                    st.tok.decode_token_bytes(target_tok).unwrap_or_else(|| {
+                                        st.tok
+                                            .id_to_token(target_tok)
+                                            .unwrap_or("")
+                                            .as_bytes()
+                                            .to_vec()
+                                    });
+                                if let Some(s) = probe_stream.push_bytes(&piece_bytes, None) {
+                                    terminated_on_match = Some(StopReason::StopString(s));
+                                    break;
+                                }
+                                if st.generated_tokens.len() + tentative_accepted.len() >= max_tok {
+                                    terminated_on_match = Some(StopReason::MaxTokens);
+                                    break;
+                                }
+                            } else {
+                                correction_or_bonus = Some(target_tok);
+                                break;
+                            }
+                        }
+
+                        if terminated_on_match.is_none() && matched == k {
+                            let mut bonus_logits = all_logits[k * vocab..(k + 1) * vocab].to_vec();
+                            let bonus_tok = select_next_token(
+                                host,
+                                &mut bonus_logits,
+                                &probe_history_ids,
+                                &self.opts,
+                                &st.tok,
+                                &probe_stream.visible_text,
+                                probe_stream.in_thinking,
+                                self.session.rng_branch,
+                                (st.generated_tokens.len() + tentative_accepted.len()) as u64,
+                            )?;
+                            correction_or_bonus = Some(bonus_tok);
+                        }
+
+                        // 4. Execute ALL fallible state repairs BEFORE any publication, callback,
+                        //    history mutation, or grammar advance (`cr-445` / Codex P4.3)!
+                        let consumed_in_round = 1 + matched;
+                        let repair_res: AuthorResult<Option<(usize, Option<Tensor<'r>>)>> = (|| {
+                            if consumed_in_round < 1 + k
+                                && let (Some(conv_pre), Some(gdn_pre)) =
+                                    (saved_conv.as_ref(), saved_gdn.as_ref())
+                            {
+                                self.session.conv_histories = conv_pre.clone();
+                                self.session.gdn_states = gdn_pre.clone();
+                                host.maybe_inject_speculative_repair_fault("recurrent_rollback")?;
+                                let accepted_ids = &verify_ids[..consumed_in_round];
+                                let accepted_pos: Vec<i32> = if st.prompt_has_mrope {
+                                    let mut p4 = Vec::with_capacity(4 * consumed_in_round);
+                                    for _ in 0..3 {
+                                        p4.extend_from_slice(&verify_pos_1d[..consumed_in_round]);
+                                    }
+                                    p4.resize(4 * consumed_in_round, 0);
+                                    p4
+                                } else {
+                                    verify_pos_1d[..consumed_in_round].to_vec()
+                                };
+                                let _ = run_lm_forward_step(
+                                    host,
+                                    self.session,
+                                    model,
+                                    st.config_digest,
+                                    accepted_ids,
+                                    &accepted_pos,
+                                    st.prompt_has_mrope,
+                                    pre_c,
+                                    &[(consumed_in_round - 1) as i32],
+                                    Some(consumed_in_round),
+                                    false,
+                                    false,
+                                    false,
+                                    None,
+                                    &wrap_tensor,
+                                )?;
+                            }
+
+                            let mut next_draft_state = None;
+                            if let (Some(draft_fn), Some(h_verify)) =
+                                (*real_shifted_draft, verify_out.hidden)
+                            {
+                                host.maybe_inject_speculative_repair_fault("draft_repair")?;
+                                let mut repair_cur = self.session.draft_consumed;
+                                let mut prev_carry = self.session.last_target_carry.clone();
+                                for r in 0..consumed_in_round {
+                                    if let Some(ref pc) = prev_carry {
+                                        let _ = run_draft_forward_step(
+                                            host,
+                                            self.session,
+                                            model,
+                                            draft_fn,
+                                            st.config_digest,
+                                            &[verify_ids[r]],
+                                            &[verify_pos_1d[r]],
+                                            pc,
+                                            repair_cur,
+                                            false,
+                                            &wrap_tensor,
+                                        )?;
+                                        repair_cur += 1;
+                                    }
+                                    prev_carry = Some(slice_hidden_row_on_device(
+                                        host,
+                                        &self.session.role,
+                                        &h_verify,
+                                        r,
+                                        &wrap_tensor,
+                                    )?);
+                                }
+                                next_draft_state = Some((repair_cur, prev_carry));
+                            }
+                            Ok(next_draft_state)
+                        })();
+
+                        let next_draft_state = match repair_res {
+                            Ok(ds) => ds,
+                            Err(err) => {
+                                // Roll back recurrent state atomically so ZERO speculative state,
+                                // text deltas, history, or grammar advances escape!
+                                if let Some(conv_pre) = saved_conv {
+                                    self.session.conv_histories = conv_pre;
+                                }
+                                if let Some(gdn_pre) = saved_gdn {
+                                    self.session.gdn_states = gdn_pre;
+                                }
+                                self.session.consumed = pre_c;
+                                return Err(err);
+                            }
+                        };
+
+                        // 5. ATOMIC COMMIT & PUBLICATION: all repairs succeeded! Now advance
+                        //    cursors, history, grammar commits, and live text deltas together.
+                        self.session.consumed = pre_c + consumed_in_round;
+                        if let Some((new_draft_cur, new_carry)) = next_draft_state {
+                            self.session.draft_consumed = new_draft_cur;
+                            self.session.last_target_carry = new_carry;
+                        }
+
+                        for &acc_tok in &tentative_accepted {
+                            st.accepted_total = st.accepted_total.saturating_add(1);
+                            st.generated_tokens.push(acc_tok);
+                            self.session
+                                .history
+                                .push_generated_id(acc_tok, TokenKind::Text);
+                            host.on_token_committed(acc_tok)?;
+                            let piece_bytes =
+                                st.tok.decode_token_bytes(acc_tok).unwrap_or_else(|| {
+                                    st.tok
+                                        .id_to_token(acc_tok)
+                                        .unwrap_or("")
+                                        .as_bytes()
+                                        .to_vec()
+                                });
+                            let _ = st.stream_acc.push_bytes(&piece_bytes, Some(host));
+                            if st.first_visible_text_us.is_none()
+                                && !st.stream_acc.visible_text.is_empty()
+                            {
+                                st.first_visible_text_us =
+                                    Some(st.gen_t0.elapsed().as_micros() as u64);
+                            }
+                        }
+                        st.stream_acc.drain_new_events(out_events);
+
+                        if let Some(reason) = terminated_on_match {
+                            self.session.pending_token = None;
+                            return Ok(Some(reason));
+                        }
+
+                        if let Some(next_tok) = correction_or_bonus {
+                            if self.opts.stop_tokens.as_slice().contains(&next_tok) {
+                                self.session.pending_token = None;
+                                return Ok(Some(StopReason::StopToken(next_tok)));
+                            }
+                            if st.eos_ids.contains(&next_tok) {
+                                self.session.pending_token = None;
+                                return Ok(Some(StopReason::Eos));
+                            }
+                            st.generated_tokens.push(next_tok);
+                            self.session
+                                .history
+                                .push_generated_id(next_tok, TokenKind::Text);
+                            host.on_token_committed(next_tok)?;
+                            self.session.pending_token = Some(next_tok);
+                            let piece_bytes =
+                                st.tok.decode_token_bytes(next_tok).unwrap_or_else(|| {
+                                    st.tok
+                                        .id_to_token(next_tok)
+                                        .unwrap_or("")
+                                        .as_bytes()
+                                        .to_vec()
+                                });
+                            let matched_stop = st.stream_acc.push_bytes(&piece_bytes, Some(host));
+                            st.stream_acc.drain_new_events(out_events);
+                            if st.first_visible_text_us.is_none()
+                                && !st.stream_acc.visible_text.is_empty()
+                            {
+                                st.first_visible_text_us =
+                                    Some(st.gen_t0.elapsed().as_micros() as u64);
+                            }
+                            if let Some(s) = matched_stop {
+                                return Ok(Some(StopReason::StopString(s)));
+                            }
+                            if st.generated_tokens.len() >= max_tok {
+                                return Ok(Some(StopReason::MaxTokens));
+                            }
+                            *pending_anchor = Some(next_tok);
+                            *round_idx = round_idx.saturating_add(1);
+                            return Ok(None);
+                        }
+                        self.session.pending_token = None;
+                        Ok(Some(StopReason::MaxTokens))
+                    })(),
+                };
+
+                match step_res {
+                    Ok(Some(stop_reason)) => Some(Self::finalize_state(
+                        host,
+                        self.session,
+                        model,
+                        &self.opts,
+                        *st,
+                        stop_reason,
+                        out_events,
+                    )),
+                    Ok(None) => {
+                        self.phase = GeneratePhase::Decoding(st);
+                        None
+                    }
+                    Err(e) => Some(Err(e)),
+                }
+            }
+        }
+    }
 }

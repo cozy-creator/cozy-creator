@@ -29,7 +29,7 @@ use crate::author::llm::{
     CachedConvHistory, CachedGdnState, CachedKvLayer, CachedPrefixEntry, Chat, DetokenizeOpts,
     FastGraphInput, GenerateOptions, Generating, LlmPrefixQuery, LlmPrefixRestored,
     LlmPrefixStoreInput, LlmRuntimeStats, LlmStatEvent, Lm, RestoredConvHistory, RestoredGdnState,
-    RestoredKvLayer, Session, Tokens, execute_encode_text, execute_generate, render_chat_template,
+    RestoredKvLayer, Session, Tokens, execute_encode_text, render_chat_template, start_generate,
 };
 use crate::author::media::{
     Artifact, ArtifactStore, Audio, AudioSpec, HostImage, ImageEncode, PixelSpec, TensorArtifact,
@@ -1077,6 +1077,52 @@ pub trait RequestHost {
             detail: "fast host-output execution not supported on this RequestHost".into(),
         })
     }
+    /// Capture-safe single-token decode execution returning `graph.outputs[0]` (logits) on host
+    /// and any remaining `graph.outputs[1..]` (updated conv-history / GDN recurrent states) as
+    /// zero-copy device handles (`cr-445`).
+    #[allow(private_interfaces)]
+    fn run_graph_fast_mixed_outputs(
+        &mut self,
+        graph: &OpGraph,
+        inputs: &[FastGraphInput<'_>],
+    ) -> AuthorResult<(Vec<u8>, Vec<HandleRecord>)> {
+        if graph.outputs.len() == 1 {
+            let mut host_outs = self.run_graph_fast_host_outputs(graph, inputs)?;
+            let logits = host_outs.pop().ok_or_else(|| AuthorError::InvalidOp {
+                op: "RequestHost::run_graph_fast_mixed_outputs".into(),
+                detail: "fast decode graph produced 0 outputs".into(),
+            })?;
+            return Ok((logits, Vec::new()));
+        }
+        Err(AuthorError::Unsupported {
+            op: "RequestHost::run_graph_fast_mixed_outputs".into(),
+            detail: "fast mixed-output execution not supported on this RequestHost".into(),
+        })
+    }
+    /// Live streaming delta hook invoked immediately as each committed [`TextDelta`] is produced.
+    fn emit_text_delta(&mut self, _delta: &TextDelta) {}
+    /// Optional host-supplied logit mask (e.g. token-level `llguidance` JSON-Schema grammar).
+    fn apply_logit_filter(&mut self, _logits: &mut [f32]) -> AuthorResult<()> {
+        Ok(())
+    }
+    /// Advance optional host-supplied logit filter state after a token is committed.
+    fn on_token_committed(&mut self, _token_id: u32) -> AuthorResult<()> {
+        Ok(())
+    }
+    /// Optional host fault-injection hook for proving atomic speculative rollback before
+    /// publication/callbacks (`cr-445` / Codex P4.3). Default: no-op.
+    fn maybe_inject_speculative_repair_fault(&mut self, _stage: &str) -> AuthorResult<()> {
+        Ok(())
+    }
+    /// Optional host telemetry recording draft proposals and first-proposal logits for direct
+    /// shifted-target oracle verification (`cr-445` / Codex P4.4).
+    fn record_draft_proposal(
+        &mut self,
+        _round: usize,
+        _proposals: &[u32],
+        _first_logits: Option<Vec<f32>>,
+    ) {
+    }
     fn import_host_tensor(&mut self, tensor: HostTensor) -> AuthorResult<HandleRecord>;
     fn readback_handle(&mut self, handle_id: u64) -> AuthorResult<HostTensor>;
     fn release_handle(&mut self, handle_id: u64);
@@ -1362,7 +1408,7 @@ impl SampleRecordedCase {
 
 impl<'r> Request<'r> {
     #[inline]
-    fn wrap_tensor_raw(
+    pub(crate) fn wrap_tensor_raw(
         request_id: u64,
         request_nonce: u64,
         drop_queue: &Arc<Mutex<Vec<u64>>>,
@@ -1955,15 +2001,16 @@ impl<'r> Request<'r> {
         )
     }
 
-    /// Execute lockstep native LLM generation over `s` using `model` and `opts`, returning an
-    /// eager [`Generating<'s>`] handle that borrows `s` (NOT `req`) (`f0fb08ccc` §4).
+    /// Execute lockstep or speculative native LLM generation over `s` using `model` and `opts`,
+    /// returning an incremental [`Generating<'s, 'r>`] stream handle that borrows `s` (NOT `req`)
+    /// and yields committed [`TextDelta`]s as tokens are generated (`f0fb08ccc` §4).
     pub fn generate<'s>(
         &mut self,
         s: &'s mut Session<'r>,
         prompt: &Tokens,
         model: &'static Lm,
         opts: &GenerateOptions,
-    ) -> Generating<'s> {
+    ) -> Generating<'s, 'r> {
         if s.request_nonce != self.request_nonce || s.request_id != self.request_id {
             return Generating::ready(
                 Err(AuthorError::InvalidOp {
@@ -1973,24 +2020,16 @@ impl<'r> Request<'r> {
                 Vec::new(),
             );
         }
-        let req_id = self.request_id;
-        let req_nonce = self.request_nonce;
-        let drop_queue = Arc::clone(&self.drop_queue);
-        let (outcome, events) = {
-            let mut h = self.host.borrow_mut();
-            h.reclaim_dropped_handles();
-            execute_generate(
-                &mut **h,
-                s,
-                prompt,
-                model,
-                opts,
-                move |rec, lineage_digest| {
-                    Self::wrap_tensor_raw(req_id, req_nonce, &drop_queue, rec, lineage_digest)
-                },
-            )
-        };
-        Generating::ready(outcome, events)
+        start_generate(
+            Rc::clone(&self.host),
+            self.request_id,
+            self.request_nonce,
+            Arc::clone(&self.drop_queue),
+            s,
+            prompt,
+            model,
+            opts,
+        )
     }
 
     /// Encode text + ordered multimodal media through `spec.model` bound to `role` under this
@@ -3896,6 +3935,15 @@ fn resolve_sample_table(
 type StageFn<'a> = Box<dyn FnMut(&str) + 'a>;
 type ProgressFn<'a> = Box<dyn FnMut(usize, usize, &str) + 'a>;
 type PreviewSinkFn<'a> = Box<dyn FnMut(&dyn Artifact, &ArtifactStore) -> AuthorResult<()> + 'a>;
+type TextDeltaFn<'a> = Box<dyn FnMut(&TextDelta) + 'a>;
+
+/// Host-side per-step logit filter & state machine (e.g. `llguidance` constrained JSON Schema
+/// decoding) attached to [`SessionRequestHost::with_logit_filter`] without coupling `strassen`
+/// to external grammar crates (`cr-445`).
+pub trait LlmLogitFilter {
+    fn mask_logits(&mut self, logits: &mut [f32]) -> AuthorResult<()>;
+    fn commit_token(&mut self, token_id: u32) -> AuthorResult<()>;
+}
 
 enum TextRoleSlot<'a> {
     Shared(Arc<dyn TextEncoderRole>),
@@ -3947,10 +3995,15 @@ pub struct SessionRequestHost<'a> {
     llm_stats: LlmRuntimeStats,
     capture_prefill_logits: bool,
     last_prefill_logits: Option<Vec<f32>>,
+    capture_draft_proposals: bool,
+    draft_proposals_log: Vec<(usize, Vec<u32>, Option<Vec<f32>>)>,
+    speculative_repair_fault: Arc<Mutex<Option<&'static str>>>,
     fail_commit_slot: Arc<Mutex<Option<usize>>>,
     stage_cb: Option<StageFn<'a>>,
     progress_cb: Option<ProgressFn<'a>>,
     preview_sink: Option<PreviewSinkFn<'a>>,
+    text_delta_cb: Option<TextDeltaFn<'a>>,
+    logit_filter: Option<Box<dyn LlmLogitFilter + 'a>>,
     tap_sink: Option<TapSink>,
 }
 
@@ -3984,10 +4037,15 @@ impl<'a> SessionRequestHost<'a> {
             llm_stats: LlmRuntimeStats::default(),
             capture_prefill_logits: false,
             last_prefill_logits: None,
+            capture_draft_proposals: false,
+            draft_proposals_log: Vec::new(),
+            speculative_repair_fault: Arc::new(Mutex::new(None)),
             fail_commit_slot: Arc::new(Mutex::new(None)),
             stage_cb: None,
             progress_cb: None,
             preview_sink: None,
+            text_delta_cb: None,
+            logit_filter: None,
             tap_sink: None,
         }
     }
@@ -4228,6 +4286,56 @@ impl<'a> SessionRequestHost<'a> {
     {
         self.preview_sink = Some(Box::new(f));
         self
+    }
+
+    /// Attach a live streaming callback fired on every committed [`TextDelta`] during
+    /// `Request::generate` (`Stream::Parts`).
+    pub fn with_text_delta_cb<F>(mut self, f: F) -> Self
+    where
+        F: FnMut(&TextDelta) + 'a,
+    {
+        self.text_delta_cb = Some(Box::new(f));
+        self
+    }
+
+    /// Attach a per-step constrained-decoding [`LlmLogitFilter`] (e.g. `llguidance` JSON Schema).
+    pub fn with_logit_filter<F: LlmLogitFilter + 'a>(mut self, filter: F) -> Self {
+        self.logit_filter = Some(Box::new(filter));
+        self
+    }
+
+    /// Enable recording of speculative draft proposal rounds & first-proposal logits for direct
+    /// shifted-target oracle conformance verification (`cr-445` / P4.4).
+    pub fn with_capture_draft_proposals(mut self) -> Self {
+        self.capture_draft_proposals = true;
+        self
+    }
+
+    /// Inspect recorded `(round_index, proposals, first_proposal_logits)` entries.
+    #[inline]
+    pub fn draft_proposals_log(&self) -> &[(usize, Vec<u32>, Option<Vec<f32>>)] {
+        &self.draft_proposals_log
+    }
+
+    /// Clear recorded draft proposals log.
+    pub fn clear_draft_proposals_log(&mut self) {
+        self.draft_proposals_log.clear();
+    }
+
+    /// Inject a one-shot speculative repair failure at `stage` (`"recurrent_rollback"` or
+    /// `"draft_repair"`) to prove atomic rollback before publication/callbacks (`cr-445` / P4.3).
+    #[doc(hidden)]
+    pub fn with_speculative_repair_fault(self, stage: &'static str) -> Self {
+        if let Ok(mut guard) = self.speculative_repair_fault.lock() {
+            *guard = Some(stage);
+        }
+        self
+    }
+
+    /// Shared handle for arming a one-shot speculative repair fault while `Request` borrows host.
+    #[doc(hidden)]
+    pub fn speculative_repair_fault_injector(&self) -> Arc<Mutex<Option<&'static str>>> {
+        Arc::clone(&self.speculative_repair_fault)
     }
 
     /// Access the host-owned [`ArtifactStore`].
@@ -4714,6 +4822,146 @@ impl RequestHost for SessionRequestHost<'_> {
             }
         }
         Ok(results)
+    }
+
+    #[allow(private_interfaces)]
+    fn run_graph_fast_mixed_outputs(
+        &mut self,
+        graph: &OpGraph,
+        inputs: &[FastGraphInput<'_>],
+    ) -> AuthorResult<(Vec<u8>, Vec<HandleRecord>)> {
+        if let Some(err) = self.wait_permit_error() {
+            return Err(err);
+        }
+        self.reclaim_dropped_handles();
+        if inputs.len() != graph.inputs.len() {
+            return Err(AuthorError::InvalidOp {
+                op: "SessionRequestHost::run_graph_fast_mixed_outputs".into(),
+                detail: format!(
+                    "expected {} inputs, got {}",
+                    graph.inputs.len(),
+                    inputs.len()
+                ),
+            });
+        }
+        if graph.outputs.is_empty() {
+            return Err(AuthorError::InvalidOp {
+                op: "SessionRequestHost::run_graph_fast_mixed_outputs".into(),
+                detail: "graph has 0 outputs".into(),
+            });
+        }
+        let mut input_map: BTreeMap<ValId, ExecInput<'_>> = BTreeMap::new();
+        for (&val_id, inp) in graph.inputs.iter().zip(inputs) {
+            let exec_in = match inp {
+                FastGraphInput::Host(bytes) => ExecInput::Host(bytes),
+                FastGraphInput::Device(hid) => ExecInput::Device(
+                    self.lookup_device("run_graph_fast_mixed_outputs", *hid)?
+                        .clone(),
+                ),
+                FastGraphInput::DeviceDirect(hid) => ExecInput::DeviceDirect(
+                    self.lookup_device("run_graph_fast_mixed_outputs", *hid)?
+                        .clone(),
+                ),
+            };
+            input_map.insert(val_id, exec_in);
+        }
+        let logits_val = graph.outputs[0];
+        let mut output_bindings = BTreeMap::new();
+        for out_val in graph.unique_outputs() {
+            let binding = if out_val == logits_val {
+                ExecOutputBinding::Host
+            } else {
+                ExecOutputBinding::Device
+            };
+            output_bindings.insert(out_val, binding);
+        }
+        let (bound_out, _) =
+            self.session
+                .execute_graph_with_bindings(graph, &input_map, &output_bindings)?;
+        let st = self.session.stats();
+        let h2d = st.host_to_device_input_bytes_last_run;
+        let d2h = st.device_to_host_output_bytes_last_run;
+        self.run_io_history.push((h2d, d2h));
+        self.transfer_totals.graph_h2d_bytes =
+            self.transfer_totals.graph_h2d_bytes.saturating_add(h2d);
+        self.transfer_totals.graph_d2h_bytes =
+            self.transfer_totals.graph_d2h_bytes.saturating_add(d2h);
+        self.transfer_totals.host_sync_count =
+            self.transfer_totals.host_sync_count.saturating_add(1);
+
+        let mut iter = bound_out.ordered_outputs.into_iter();
+        let logits_bytes = match iter.next() {
+            Some(BoundOutputValue::Host(bytes)) => bytes,
+            _ => {
+                return Err(AuthorError::InvalidOp {
+                    op: "SessionRequestHost::run_graph_fast_mixed_outputs".into(),
+                    detail: "expected Host logits at output 0".into(),
+                });
+            }
+        };
+        self.last_graph_output_backings.clear();
+        let mut dev_outputs = Vec::with_capacity(graph.outputs.len().saturating_sub(1));
+        for item in iter {
+            match item {
+                BoundOutputValue::Device(dev_id) => {
+                    self.last_graph_output_backings
+                        .push((dev_id.id(), dev_id.clone()));
+                    dev_outputs.push(self.register_device_handle(dev_id));
+                }
+                BoundOutputValue::Host(_) => {
+                    return Err(AuthorError::InvalidOp {
+                        op: "SessionRequestHost::run_graph_fast_mixed_outputs".into(),
+                        detail: "unexpected Host output for recurrent Device state".into(),
+                    });
+                }
+            }
+        }
+        Ok((logits_bytes, dev_outputs))
+    }
+
+    fn emit_text_delta(&mut self, delta: &TextDelta) {
+        if let Some(cb) = self.text_delta_cb.as_mut() {
+            cb(delta);
+        }
+    }
+
+    fn apply_logit_filter(&mut self, logits: &mut [f32]) -> AuthorResult<()> {
+        if let Some(filter) = self.logit_filter.as_mut() {
+            filter.mask_logits(logits)?;
+        }
+        Ok(())
+    }
+
+    fn on_token_committed(&mut self, token_id: u32) -> AuthorResult<()> {
+        if let Some(filter) = self.logit_filter.as_mut() {
+            filter.commit_token(token_id)?;
+        }
+        Ok(())
+    }
+
+    fn maybe_inject_speculative_repair_fault(&mut self, stage: &str) -> AuthorResult<()> {
+        if let Ok(mut guard) = self.speculative_repair_fault.lock()
+            && guard.is_some_and(|target| target == stage)
+        {
+            *guard = None;
+            return Err(AuthorError::Backend {
+                op: format!("speculative_repair({stage})"),
+                detail: format!("injected speculative repair failure at stage '{stage}'"),
+            });
+        }
+        Ok(())
+    }
+
+    fn record_draft_proposal(
+        &mut self,
+        round: usize,
+        proposals: &[u32],
+        first_logits: Option<Vec<f32>>,
+    ) {
+        if self.capture_draft_proposals {
+            self.draft_proposals_log
+                .push((round, proposals.to_vec(), first_logits));
+        }
     }
 
     fn import_host_tensor(&mut self, tensor: HostTensor) -> AuthorResult<HandleRecord> {
@@ -5231,8 +5479,9 @@ impl RequestHost for SessionRequestHost<'_> {
             consumed: input.consumed,
             tokens: input.tokens,
             positions: input.positions,
+            mrope_positions: input.mrope_positions,
             kinds: input.kinds,
-            media_digests: input.media_digests,
+            media_spans: input.media_spans,
             layers: cached_layers,
             conv_histories: cached_conv,
             gdn_states: cached_gdn,

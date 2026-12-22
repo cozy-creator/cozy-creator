@@ -541,6 +541,20 @@ impl LoadedConstruction {
     fn regime_weight_profile(&self) -> RegimeWeightProfile {
         let weight_bytes = self.estimated_gpu_weight_bytes();
         let Some(plan) = self.dit_plan.as_ref() else {
+            if self.family() == "llm" {
+                // Native `strassen-llm` streams transformer blocks through `varena` ring slots
+                // when weights exceed VRAM; its minimum pinned floor is embeddings/head (~1/8).
+                let est_pinned = (weight_bytes / 8).min(2 * 1024 * 1024 * 1024);
+                let est_block = crate::gpu_residency::vmm_align_saturating(
+                    (weight_bytes.saturating_sub(est_pinned)) / 24,
+                );
+                return RegimeWeightProfile {
+                    total_weight_bytes: weight_bytes,
+                    pinned_weight_bytes: est_pinned,
+                    max_block_bytes: est_block,
+                    tiled_activation_bytes: 0,
+                };
+            }
             return RegimeWeightProfile {
                 total_weight_bytes: weight_bytes,
                 pinned_weight_bytes: weight_bytes,
@@ -611,6 +625,13 @@ impl LoadedConstruction {
                     plan.weights.pinned.aligned_bytes,
                     blocks,
                 )
+            } else if self.family() == "llm" {
+                let est_pinned = (weight_bytes / 8).min(2 * 1024 * 1024 * 1024);
+                let est_block = crate::gpu_residency::vmm_align_saturating(
+                    (weight_bytes.saturating_sub(est_pinned)) / 24,
+                );
+                let blocks = if est_block > 0 { vec![est_block] } else { Vec::new() };
+                (weight_bytes, est_pinned, blocks)
             } else {
                 (weight_bytes, weight_bytes, Vec::new())
             };

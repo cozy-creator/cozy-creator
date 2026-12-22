@@ -1755,7 +1755,20 @@ impl LiveExecBackend {
                 for &inp_val in &graph.inputs {
                     let slice = &plan.arena.value_slices[&inp_val];
                     match &inputs[&inp_val] {
-                        ExecInput::Host(bytes) => self.write_input(slice, bytes)?,
+                        ExecInput::Host(bytes) => {
+                            if bytes.len() == 8
+                                && graph
+                                    .value_desc(inp_val)
+                                    .is_some_and(|d| d.dtype == DType::I64 && d.shape.is_empty())
+                                && let Some(state) = self.cuda_state.as_ref()
+                                && let Ok(mut guard) = state.cached_i64_scalars.lock()
+                            {
+                                let mut raw = [0u8; 8];
+                                raw.copy_from_slice(bytes);
+                                guard.insert(inp_val, i64::from_le_bytes(raw));
+                            }
+                            self.write_input(slice, bytes)?;
+                        }
                         ExecInput::Device(handle) => {
                             let desc = graph.value_desc(inp_val).ok_or_else(|| {
                                 ExecError::Backend {
@@ -1807,7 +1820,20 @@ impl LiveExecBackend {
         for &inp_val in &graph.inputs {
             let slice = &plan.arena.value_slices[&inp_val];
             match &inputs[&inp_val] {
-                ExecInput::Host(bytes) => self.write_input(slice, bytes)?,
+                ExecInput::Host(bytes) => {
+                    if bytes.len() == 8
+                        && graph
+                            .value_desc(inp_val)
+                            .is_some_and(|d| d.dtype == DType::I64 && d.shape.is_empty())
+                        && let Some(state) = self.cuda_state.as_ref()
+                        && let Ok(mut guard) = state.cached_i64_scalars.lock()
+                    {
+                        let mut raw = [0u8; 8];
+                        raw.copy_from_slice(bytes);
+                        guard.insert(inp_val, i64::from_le_bytes(raw));
+                    }
+                    self.write_input(slice, bytes)?;
+                }
                 ExecInput::Device(handle) => {
                     let desc = graph
                         .value_desc(inp_val)
@@ -2112,7 +2138,20 @@ impl LiveExecBackend {
         for &inp_val in &graph.inputs {
             let slice = &plan.arena.value_slices[&inp_val];
             match &inputs[&inp_val] {
-                ExecInput::Host(bytes) => self.write_input(slice, bytes)?,
+                ExecInput::Host(bytes) => {
+                    if bytes.len() == 8
+                        && graph
+                            .value_desc(inp_val)
+                            .is_some_and(|d| d.dtype == DType::I64 && d.shape.is_empty())
+                        && let Some(state) = self.cuda_state.as_ref()
+                        && let Ok(mut guard) = state.cached_i64_scalars.lock()
+                    {
+                        let mut raw = [0u8; 8];
+                        raw.copy_from_slice(bytes);
+                        guard.insert(inp_val, i64::from_le_bytes(raw));
+                    }
+                    self.write_input(slice, bytes)?;
+                }
                 ExecInput::Device(handle) => {
                     let desc = graph
                         .value_desc(inp_val)

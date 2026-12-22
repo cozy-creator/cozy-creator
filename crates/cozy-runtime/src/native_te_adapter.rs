@@ -1259,12 +1259,15 @@ impl StrassenNativeTeService {
                 .tokenizer
                 .encode_with_special_parsing(&formatted, parse_special);
             if add_special {
-                if let Some((_, bos)) = self.mounted.tokenizer.special_tokens().bos
+                let sp = self.mounted.tokenizer.special_tokens();
+                if sp.add_bos_default
+                    && let Some((_, bos)) = sp.bos
                     && raw_ids.first().copied() != Some(bos)
                 {
                     raw_ids.insert(0, bos);
                 }
-                if let Some((_, eos)) = self.mounted.tokenizer.special_tokens().eos
+                if sp.add_eos_default
+                    && let Some((_, eos)) = sp.eos
                     && raw_ids.last().copied() != Some(eos)
                 {
                     raw_ids.push(eos);
