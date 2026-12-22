@@ -13,8 +13,8 @@ git grep -nE '\bunsafe ?(\{|fn |impl |extern |\()' -- '*.rs' | grep -vE '^[^:]+:
 #   invoke `reclaim_idle`, `reclaim_gpu_idle`, `reclaim_device_vram*`, or `reclaim_driver_room`;
 #   all VRAM reclamation in `cozy-runtime` routes exclusively through
 #   `crates/cozy-runtime/src/vram_authority.rs`.
-# - No crate outside `crates/cozy-runtime/src/vram_authority.rs`, `crates/varena/`, and
-#   `crates/llm/src/allocator.rs` (standalone `cozy-llama` daemon) may call `varena::reclaim_idle`.
+# - No crate outside `crates/cozy-runtime/src/vram_authority.rs` and `crates/varena/` may call
+#   `varena::reclaim_idle`.
 # - `reclaim_driver_room` and `strassen::internal::alloc` must remain absent workspace-wide.
 vram_reclaim_violations="$(
   git grep -nE '\b(reclaim_idle|reclaim_gpu_idle|reclaim_device_vram|reclaim_device_vram_with_cudnn|reclaim_driver_room)\b' -- \
@@ -33,11 +33,10 @@ workspace_reclaim_violations="$(
     'crates/*.rs' \
     ':!crates/cozy-runtime/src/vram_authority.rs' \
     ':!crates/varena/*' \
-    ':!crates/llm/src/allocator.rs' \
     | grep -vE '^[^:]+:[0-9]+:\s*//' || true
 )"
 if [[ -n "$workspace_reclaim_violations" ]]; then
-  echo "ERROR: Forbidden varena::reclaim_idle / internal::alloc / reclaim_driver_room outside vram_authority.rs / varena / llm allocator (Owner decision 2026-12-17):" >&2
+  echo "ERROR: Forbidden varena::reclaim_idle / internal::alloc / reclaim_driver_room outside vram_authority.rs / varena (Owner decision 2026-12-17):" >&2
   echo "$workspace_reclaim_violations" >&2
   exit 1
 fi

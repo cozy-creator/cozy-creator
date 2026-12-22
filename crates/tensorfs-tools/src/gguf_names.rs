@@ -1,7 +1,5 @@
-//! Bidirectional GGUF ↔ HuggingFace Transformers tensor-name mappings (`import/gguf_names.json`).
-//!
-//! Shared between `tensorfs::import::gguf` (GGUF → `cozytensors` ingest) and `cozy-llm`
-//! (in-memory `cozytensors` → `libllama` loading without writing any GGUF file to disk).
+//! GGUF → HuggingFace Transformers tensor-name mappings (`import/gguf_names.json`) for
+//! `tensorfs::import::gguf` (GGUF → `cozytensors` ingest).
 //! Compiled unconditionally (independent of the `net` feature) with zero `unsafe` code.
 
 use std::collections::{BTreeMap, HashMap};
@@ -42,17 +40,6 @@ pub struct GgufToUpstream<'a> {
     pub permute_kv: Option<&'a str>,
     /// Whether the upstream key contains `{xid}` (stacked experts to split).
     pub is_expert_stack: bool,
-}
-
-/// Result of mapping an upstream HuggingFace Transformers tensor key into its `llama.cpp` GGUF
-/// tensor name.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UpstreamToGguf {
-    /// Canonical `llama.cpp` GGUF tensor name (e.g. `blk.0.attn_q.weight`, `blk.0.ssm_a`).
-    pub gguf_name: String,
-    /// Optional `<arch>.<kv>` head-count key when rows must be re-permuted into llama.cpp's
-    /// interleaved rotary order (`mistral3`, `llama`).
-    pub permute_kv: Option<String>,
 }
 
 /// All GGUF architecture tables parsed once from `import/gguf_names.json`.
@@ -145,105 +132,6 @@ pub fn is_llama_cpp_only(arch_name: &str, gguf_name: &str) -> bool {
     false
 }
 
-/// Replace the first indexed Transformers block segment (`layers.<N>.`, `blocks.<N>.`,
-/// `deepstack_merger_list.<N>.`) with `{bid}`.
-fn upstream_template(key: &str) -> (String, Option<&str>) {
-    let bytes = key.as_bytes();
-    let mut start = 0usize;
-    while start < bytes.len() {
-        let rest = &key[start..];
-        let seg_end = rest.find('.').map_or(key.len(), |i| start + i);
-        let seg = &key[start..seg_end];
-        if matches!(seg, "layers" | "blocks" | "deepstack_merger_list")
-            && seg_end < key.len()
-        {
-            let after_dot = &key[seg_end + 1..];
-            if let Some((num, tail)) = after_dot.split_once('.') {
-                if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
-                    let mut out = String::with_capacity(key.len() + 4);
-                    out.push_str(&key[..seg_end + 1]);
-                    out.push_str("{bid}.");
-                    out.push_str(tail);
-                    return (out, Some(num));
-                }
-            }
-        }
-        start = seg_end.saturating_add(1);
-    }
-    (key.to_owned(), None)
-}
-
-fn gguf_entry_has_param_suffix(gguf_tmpl: &str) -> bool {
-    gguf_tmpl.ends_with(".weight") || gguf_tmpl.ends_with(".bias")
-}
-
-/// Find the canonical GGUF template for an upstream template, skipping stacked `{xid}` entries
-/// and preferring explicit parameter-suffixed keys (e.g. `blk.{bid}.layer_output_scale.weight`
-/// over bare `blk.{bid}.layer_output_scale`) when two GGUF entries target the same bare HF key.
-fn find_reverse_entry<'a>(m: &'a Arch, up_tmpl: &str) -> Option<(&'a str, Option<&'a str>)> {
-    let mut best: Option<(&'a str, Option<&'a str>)> = None;
-    for (gguf_tmpl, target) in &m.tensors {
-        if target.contains("{xid}") || target != up_tmpl {
-            continue;
-        }
-        let perm = m.permute.get(gguf_tmpl).map(String::as_str);
-        match best {
-            None => best = Some((gguf_tmpl.as_str(), perm)),
-            Some((prev, _)) => {
-                if gguf_entry_has_param_suffix(gguf_tmpl) && !gguf_entry_has_param_suffix(prev) {
-                    best = Some((gguf_tmpl.as_str(), perm));
-                }
-            }
-        }
-    }
-    best
-}
-
-fn map_upstream_candidate(m: &Arch, candidate: &str) -> Option<UpstreamToGguf> {
-    // 1. Exact full-key match (handles bare HF tensors such as `layer_scalar`, `A_log`, `dt_bias`).
-    let (full_tmpl, full_bid) = upstream_template(candidate);
-    if let Some((gguf_tmpl, perm)) = find_reverse_entry(m, &full_tmpl) {
-        return Some(UpstreamToGguf {
-            gguf_name: gguf_tmpl.replace("{bid}", full_bid.unwrap_or("")),
-            permute_kv: perm.map(str::to_owned),
-        });
-    }
-
-    // 2. Standard `<base>.<suffix>` match (`.weight`, `.bias`, etc.).
-    let (base, suffix) = candidate.rsplit_once('.')?;
-    let (base_tmpl, bid) = upstream_template(base);
-    let (gguf_tmpl, perm) = find_reverse_entry(m, &base_tmpl)?;
-    // If the matched GGUF template already carries an explicit `.weight`/`.bias` suffix, don't
-    // double-append.
-    let instantiated = gguf_tmpl.replace("{bid}", bid.unwrap_or(""));
-    let gguf_name = if gguf_entry_has_param_suffix(gguf_tmpl) {
-        instantiated
-    } else {
-        format!("{instantiated}.{suffix}")
-    };
-    Some(UpstreamToGguf {
-        gguf_name,
-        permute_kv: perm.map(str::to_owned),
-    })
-}
-
-/// Map an upstream HuggingFace Transformers tensor key into its canonical `llama.cpp` GGUF tensor
-/// name (and optional Q/K row-permutation head-count KV suffix) for `arch_name`.
-///
-/// Also accepts `model.`-stripped component keys (such as `Qwen3VLModel` / `Qwen3_5Model`
-/// `language_model.*` and `visual.*`) by falling back to `model.<hf_key>`.
-pub fn map_upstream_to_gguf(arch_name: &str, hf_key: &str) -> Option<UpstreamToGguf> {
-    let m = arch(arch_name)?;
-    if let Some(mapped) = map_upstream_candidate(m, hf_key) {
-        return Some(mapped);
-    }
-    if !hf_key.starts_with("model.") {
-        let prefixed = format!("model.{hf_key}");
-        return map_upstream_candidate(m, &prefixed);
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,7 +154,7 @@ mod tests {
     }
 
     #[test]
-    fn maps_mistral3_language_and_pixtral_vision_bidirectionally() {
+    fn maps_mistral3_language_and_pixtral_vision() {
         // Language backbone (with Q/K permutation on attn_q and attn_k).
         let q = map_gguf_to_upstream("mistral3", "blk.29.attn_q.weight").expect("q");
         assert_eq!(q.upstream, "language_model.model.layers.29.self_attn.q_proj.weight");
@@ -299,24 +187,14 @@ mod tests {
         for (gguf, hf) in cases {
             let fwd = map_gguf_to_upstream("mistral3", gguf).expect(gguf);
             assert_eq!(fwd.upstream, hf);
-            let rev = map_upstream_to_gguf("mistral3", hf).expect(hf);
-            assert_eq!(rev.gguf_name, gguf);
         }
-
-        let rev_q = map_upstream_to_gguf(
-            "mistral3",
-            "language_model.model.layers.10.self_attn.q_proj.weight",
-        )
-        .expect("rev q");
-        assert_eq!(rev_q.gguf_name, "blk.10.attn_q.weight");
-        assert_eq!(rev_q.permute_kv.as_deref(), Some("attention.head_count"));
 
         assert!(is_llama_cpp_only("mistral3", "rope_freqs.weight"));
         assert!(is_llama_cpp_only("mistral3", "v.token_embd.img_break"));
     }
 
     #[test]
-    fn maps_qwen3vl_language_visual_and_deepstack_bidirectionally() {
+    fn maps_qwen3vl_language_visual_and_deepstack() {
         let cases = [
             ("token_embd.weight", "model.language_model.embed_tokens.weight"),
             ("output_norm.weight", "model.language_model.norm.weight"),
@@ -342,17 +220,7 @@ mod tests {
             let fwd = map_gguf_to_upstream("qwen3vl", gguf).expect(gguf);
             assert_eq!(fwd.upstream, hf);
             assert_eq!(fwd.permute_kv, None, "qwen3vl uses IMROPE (no Q/K row permute)");
-            let rev = map_upstream_to_gguf("qwen3vl", hf).expect(hf);
-            assert_eq!(rev.gguf_name, gguf);
         }
-
-        // `Qwen3VLModel` keys without leading `model.` prefix (e.g. `krea-2`) also reverse-map.
-        let unprefixed = map_upstream_to_gguf(
-            "qwen3vl",
-            "language_model.layers.4.self_attn.q_proj.weight",
-        )
-        .expect("unprefixed qwen3vl");
-        assert_eq!(unprefixed.gguf_name, "blk.4.attn_q.weight");
     }
 
     #[test]
@@ -386,17 +254,7 @@ mod tests {
         for (gguf, hf) in cases {
             let fwd = map_gguf_to_upstream("qwen35", gguf).expect(gguf);
             assert_eq!(fwd.upstream, hf);
-            let rev = map_upstream_to_gguf("qwen35", hf).expect(hf);
-            assert_eq!(rev.gguf_name, gguf);
         }
-
-        // `Qwen3_5Model` keys without leading `model.` prefix (e.g. `moss`) also reverse-map.
-        let bare = map_upstream_to_gguf("qwen35", "language_model.layers.2.linear_attn.A_log")
-            .expect("unprefixed qwen35 A_log");
-        assert_eq!(bare.gguf_name, "blk.2.ssm_a");
-        let dt = map_upstream_to_gguf("qwen35", "language_model.layers.2.linear_attn.dt_bias")
-            .expect("unprefixed qwen35 dt_bias");
-        assert_eq!(dt.gguf_name, "blk.2.ssm_dt.bias");
     }
 
     #[test]
@@ -430,8 +288,6 @@ mod tests {
             let fwd = map_gguf_to_upstream("gemma4", gguf).expect(gguf);
             assert_eq!(fwd.upstream, hf);
             assert_eq!(fwd.permute_kv, None);
-            let rev = map_upstream_to_gguf("gemma4", hf).expect(hf);
-            assert_eq!(rev.gguf_name, gguf);
         }
 
         // Bare `blk.5.layer_output_scale` (without `.weight`) also maps to `layer_scalar`.
@@ -484,24 +340,6 @@ mod tests {
             let fwd = map_gguf_to_upstream("qwen35moe", gguf).expect(gguf);
             assert_eq!(fwd.upstream, hf);
             assert_eq!(fwd.permute_kv, None);
-            let rev = map_upstream_to_gguf("qwen35moe", hf).expect(hf);
-            assert_eq!(rev.gguf_name, gguf);
         }
-
-        // Suffixed `.weight` expert tensors also reverse-map cleanly without double-suffixing.
-        let suffixed = map_upstream_to_gguf(
-            "qwen35moe",
-            "model.language_model.layers.4.mlp.experts.gate_up_proj.weight",
-        )
-        .expect("suffixed gate_up_proj.weight");
-        assert_eq!(suffixed.gguf_name, "blk.4.ffn_gate_up_exps.weight");
-
-        // Unprefixed `language_model.*` keys also reverse-map.
-        let unprefixed = map_upstream_to_gguf(
-            "qwen35moe",
-            "language_model.layers.2.mlp.experts.down_proj",
-        )
-        .expect("unprefixed qwen35moe down_proj");
-        assert_eq!(unprefixed.gguf_name, "blk.2.ffn_down_exps.weight");
     }
 }

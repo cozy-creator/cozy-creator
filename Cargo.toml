@@ -19,7 +19,6 @@ members = [
     "crates/cozytensors",
     "crates/engine",
     "crates/executor-api",
-    "crates/llm",
     "crates/models/anima",
     "crates/models/birefnet",
     "crates/models/face-detailer",
@@ -181,7 +180,7 @@ opt-level = 3
 [profile.release]
 strip = true
 
-# Fast dev RC profile for rc-dev.yaml / dev-build.yaml / strassen-rc-dev.yaml (xs-259):
+# Fast dev RC profile for rc-dev.yaml / dev-build.yaml (xs-259):
 # inherits release (`strip = true`), lowers opt-level 3 -> 2, disables per-crate thin-local LTO
 # (`lto = "off"`), and widens `codegen-units = 64` for faster LLVM codegen across workspace crates
 # while keeping release-grade runtime speed (GPU math runs in CUDA/Metal sidecars).

@@ -6,7 +6,6 @@
 # Sole permitted exclusions:
 # - `crates/varena/src/backend.rs` (centralized CUDA VMM memory authority)
 # - `crates/platform/src/gpu/cuda.rs` (one-shot 1 MiB hardware discovery probe; no `varena` dep)
-# - `crates/llm/patches/` (upstream ggml patch files until Phase 3)
 # - `crates/strassen/tests/` (standalone CUDA unit-test harnesses; production kernels live in `csrc/` and `src/`)
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -22,7 +21,6 @@ scopes=(
   'crates/*.hpp'
   ':!crates/varena/src/backend.rs'
   ':!crates/platform/src/gpu/cuda.rs'
-  ':!crates/llm/patches/'
   ':!crates/strassen/tests/'
 )
 

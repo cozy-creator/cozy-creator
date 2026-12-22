@@ -232,10 +232,10 @@ mod tests {
     use crate::catalog::ARCH_SPECS;
     use std::path::PathBuf;
     use strassen_kernels_codegen::{
-        KernelPinEntry, KernelPinsBuildFeatures, KernelPinsBuildPolicy, KernelPinsManifest,
-        PlatformSet, compute_schema_hash, generate_kernel_pins_rust, load_spec_from_path,
-        parse_kernel_pins, required_pins_for_platform_set, resolve_kernel_pins_build_policy,
-        validate_kernel_pins,
+        CUDA_RUNTIME_PIN_LOCAL_NAME, CUDA_RUNTIME_PIN_SM, KernelPinEntry, KernelPinsBuildFeatures,
+        KernelPinsBuildPolicy, KernelPinsManifest, PlatformSet, compute_schema_hash,
+        generate_kernel_pins_rust, load_spec_from_path, parse_kernel_pins,
+        required_pins_for_platform_set, resolve_kernel_pins_build_policy, validate_kernel_pins,
     };
 
     #[test]
@@ -276,6 +276,19 @@ mod tests {
                     spec.arch.sidecar_filename_for_os(true),
                 ));
             }
+        }
+        for (target, os, arch) in [
+            ("x86_64-unknown-linux-gnu", "linux", "x86_64"),
+            ("aarch64-unknown-linux-gnu", "linux", "aarch64"),
+            ("x86_64-pc-windows-msvc", "windows", "x86_64"),
+        ] {
+            expected_pairs.push((
+                target,
+                os,
+                arch,
+                CUDA_RUNTIME_PIN_SM,
+                CUDA_RUNTIME_PIN_LOCAL_NAME.to_owned(),
+            ));
         }
         expected_pairs.push((
             "aarch64-apple-darwin",
@@ -320,7 +333,7 @@ mod tests {
         assert!(kernel_pin("x86_64-unknown-linux-gnu", "sm999").is_none());
         assert_eq!(
             kernel_pins_for_target("x86_64-unknown-linux-gnu").count(),
-            8
+            9
         );
     }
 

@@ -52,8 +52,7 @@ pub const MAX_DEFAULT_PINNED_HOST_BUDGET_BYTES: usize =
 /// Additional admission floor (`0 B`) applied on top of `varena::ledger::host::admission`.
 ///
 /// `varena::ledger::host::admission` already subtracts the live OS/cgroup safety reserve before
-/// returning `admission_bytes`, matching `crates/llm/src/allocator.rs` (`LLM_PINNED_HOST_SAFETY_FLOOR_BYTES = 0`)
-/// without stacking a redundant hardcoded 6 GiB double-floor.
+/// returning `admission_bytes`, so no redundant hardcoded 6 GiB double-floor is stacked.
 pub const PINNED_HOST_SAFETY_FLOOR_BYTES: u64 = 0;
 
 /// Conservative fallback cap when total host RAM cannot be queried from the OS.
@@ -1164,7 +1163,7 @@ pub fn quant_lane_from_tensor(tensor: &Tensor) -> Result<QuantLane> {
         ExecLayout::SvdqNvfp4 => Ok(QuantLane::SvdqNvfp4),
         ExecLayout::W4a8ConvRot => Ok(QuantLane::W4A8ConvRot),
         ExecLayout::Ggml(quant) => Err(Error::Weights(format!(
-            "tensor {:?}: {} is a cozy-llama GGML lane, not a Strassen DiT lane",
+            "tensor {:?}: {} is a GGML LLM lane, not a Strassen DiT lane",
             tensor.key,
             quant.scheme_name()
         ))),

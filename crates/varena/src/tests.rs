@@ -2668,8 +2668,8 @@ fn p1_shared_gpu_foreign_pressure_reclaims_own_idle_weights_first_and_evicting_g
     }
 }
 
-/// Wrapper backend with configurable pre-existing external VRAM at `open()` (e.g. a `cozy-llama`
-/// sidecar already holding 8 GiB before the first diffusion `Engine` opens `GpuMemoryManager`).
+/// Wrapper backend with configurable pre-existing external VRAM at `open()` (e.g. another
+/// process already holding 8 GiB before the first diffusion `Engine` opens `GpuMemoryManager`).
 struct PreexistingExternalBackend {
     inner: MockBackend,
     open_free_bytes: usize,
@@ -2884,7 +2884,7 @@ fn finding4_and_finding9_warm_lease_release_and_continuous_ensure_mapped_leased(
 
 #[test]
 fn finding6_effective_ceiling_no_double_subtraction_and_recovers_on_llm_exit() {
-    // 1. Dedicated 24 GiB GPU with pre-existing `cozy-llama` holding 8 GiB at `open()`:
+    // 1. Dedicated 24 GiB GPU with a pre-existing external process holding 8 GiB at `open()`:
     {
         let backend = Arc::new(PreexistingExternalBackend::new(
             24 * GIB,
@@ -3431,7 +3431,7 @@ fn prefix_pin_50_block_cyclic_scan_eliminates_belady_thrash_and_reuses_warm() {
 #[test]
 fn full_resident_32_blocks_zero_evictions_cold_and_warm_even_after_external_vram_frees() {
     // Reproduces the 32 GB RTX 5090 Qwen-Image-2 bug (`drv_peak = 12.71 GiB`, >19 GiB free, yet
-    // 64 evictions!): a temporary external VRAM consumer (e.g. `cozy-llama` TE) latches
+    // 64 evictions!): a temporary external VRAM consumer (e.g. another process) latches
     // `unaccounted_external_bytes` when `free_bytes()` is queried, then frees its VRAM before the
     // 32-block FullResident model runs. `reserve_vram_with_reclaim_on_stream_for_region` MUST
     // refresh the device ceiling BEFORE running reclaim, yielding 0 evictions on cold & warm runs!

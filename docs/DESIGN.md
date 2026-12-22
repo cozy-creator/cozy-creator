@@ -6,16 +6,17 @@
 > - **Strassen v1 Greenfield Hardcut (`xs-273`, `cr-402`–`cr-410`):** Zero legacy `ModelApp`/`AppRegistry`/`ModelFamily`/`dispatch.rs`, zero hand-maintained `crates/api/builtins/*.json`, digest-pinned `KERNEL_PINS` on immutable Sigstore-attested `kernel-blobs-<hash12>` (zero separate `strassen-*` channels), and zero Python inference or CI harnesses.
 > - **D1 (3-Stage Memory Planning — `cr-415`):** `DryRunTape` (`DynamicBound`) -> `DevicePrepPlan` -> `StepVerifier`.
 > - **D2 (Option B Multi-GPU & Single Host Budget — `cl-1443`–`1445`, `var-047`, `tfs-316`):** One zero-CUDA `Engine::NodeScheduler` + permanent per-GPU workers, on-first-use per-gang NCCL with `NCCL_GRAPH_REGISTER=0`/`NCCL_LOCAL_REGISTER=0`, and one node `HostMemoryBudget`.
-> - **D3 (Native LLM Cutover Gate — `cr-401`, `cr-421`):** Pure-Rust `qwen-lm` (target rename `strassen-llm`) over unmodified MIT `ggml-cuda` serving both LLMs and diffusion TEs; retain `cozy-llama` in its isolated OS process until native matches within the **5–10% parity band** of stock `llama.cpp` + MTP per `model × GPU class × platform`. (**M0 cutover remains unstamped / HELD.**)
+> - **D3 (Native LLM — `cr-401`, `cr-421`, `cr-434`):** Pure-Rust `qwen-lm` (target rename `strassen-llm`) over unmodified MIT `ggml-cuda` serving both LLMs and diffusion TEs, measured against stock `llama.cpp` + MTP as an external benchmark baseline (**5–10% parity band** per `model × GPU class × platform`). `cozy-llama` was deleted on 2026-12-22 (below).
 > - **D4 (Shippable Hardcut Order — `cr-419`, `cr-420`):** Land hardcut waves in compile-green order (`rc/0.30.0` compiles green on every commit) with targeted parity proofs before deleting replaced layers.
 > - **D5 (Verification & CI Retirement — `xs-274`, `xs-278`, `xs-279`):** Replace legacy `e2e/` and `release-gate/` workflows with 12 real user journeys (`J1`–`J7b`, `UI-1`–`UI-5`), the 17-row executable mutation gate, deterministic Rust invariant `#[cfg(test)]` suites (`3,368` tests across 4 shards on `push: rc/*`), `cozy-eval`, and the append-only benchmark ledger.
+>
+> **Owner decision (2026-12-22): "you can just delete cozy-llama outright; that's the old llama.cpp linking behavior right? yeah you can just remove that. But we do still want to run llama.cpp as a benchmark to compare ourselves against, just like we do with comfyui"** — `crates/llm` (`cozy-llama`), its patched `llama.cpp` build pipeline, and every route to it are deleted. Until native LLM and LLM text-encoder crates land (`cr-434`), chat, prompt enhancement, the eval VLM judge, and LLM text encoders fail loudly before any GPU work ("LLM runtime removed (cozy-llama deleted 2026-12-22); native LLM path pending (cr-434)"); nothing silently skips a text encoder, substitutes zeros, or drops a judge score. Stock `llama.cpp` remains only as an external benchmark baseline, like ComfyUI.
 >
 > **Owner Decisions (2026-12-20 & 2026-12-21 — Binding Across `rc/0.30.0`):**
 > - **Off-Critical-Path Runtime Compilation Allowed (`cr-413`, `cr-414`):** `"we can allow for compilation. There's nothing wrong with compilation at all; remove any rule / constraint that says 'no runtime compilation'. The only problem with compilation is if it blocks the crtiical path of inference, i.e., we're waiting on something to compile while the job is ready to run"` — cuDNN 9 runtime-compiled SDPA engines + bundled NVRTC are shipped, pre-warmed off the hot step path, and persisted on disk (`--kernel-cache`) with zero global lock across compiles, while preserving caller-owned workspace, 256 MiB cap, denied numerical notes, and clean native FlashAttention fallback when NVRTC is absent. Live Triton codegen remains prohibited.
 > - **Multi-GPU Is a Release Gate (2026-12-21, `cr-422`, `cl-1444`):** `"no I want multi-GPU parallelism to work, otherwise it doesn't count as working or finished"` — zero single-GPU fallback for `0.30.0`; Option B cross-process Ulysses must qualify end-to-end on 2 and 4 GPUs (matching 1-GPU output, faster wall-clock than 1 GPU, clean cancel & rank-kill recovery, and `cr-422` 4× 24 GB H3 15 s completion).
 > - **Single-GPU-Only Preemption (`cl-1443`, `cl-1445`):** `"pausing a 4-GPU run, to have 3 GPUs be idle, and 1 do LLM-inference, is a bad idea generally … If there were a single GPU, pre-empting its long run with a short interactive run might be important"` — interactive requests never pause a running multi-GPU gang (route to a free GPU or queue); single-GPU long runs yield at step boundaries.
 > - **6 GiB VRAM Target & Hybrid OOM Architecture (`cr-415`, `var-043`, `cr-422`):** Realistic upfront planning refuses upfront when the minimum viable floor genuinely exceeds the VRAM cap, paired with `varena` on-the-fly weight auto-eviction and a bounded step-level OOM fallback ladder (`StepVerifier` fatal in production only past the reserved total; strict under `--verify-plan`).
-> - **Keep `cozy-llama` Alive Until Native Qualifies (`cr-401`, `cr-421`):** `"we can keep cozy-llama (the llama.cpp-linked version) alive in the codebase for now, until we can get our native version to work roughly as well"` — `NATIVE_TE_QUALIFIED_ARCHES = &[]`, native Qwen4Exp production cutover disabled, and **M0** remains unstamped.
 > - **Unified `prompt` & Single H3 Text Field (`cr-408`, `cr-410`):** Unified primary text field `prompt` across all models (hard-cut `instructions`, loud `option_retired` refusal); MiniMax-H3 single text field using `[summary]` template (multi-beat retired).
 > - **Release Flow & `rc/0.30.0` (`xs-280`):** Active RC is `rc/0.30.0` (`v0.29.0` already tagged); RCs merge into `master` before cutting releases; `strassen-dev` D17 execution pilot & W-series (`#5126`–`#5137`) remain **PAUSED** pending owner pilot-entry approval.
 > - **PR Review Gate (2026-12-21):** PRs touching runtime, engine/scheduler, kernels, memory planning, storage, or eval gates wait for an independent agent review (`Review (<agent>): approve`) before merge; docs-, test-, tracker-, and CI-only PRs are exempt.
@@ -58,15 +59,15 @@ Cozy Creator ships as a **single native Rust binary (`cozy`)** combining:
 │   • Pure Core::apply(Tick, Event) -> Vec<Command> + SQLite WAL EventLog        │
 │   • Single-Writer TensorFS StoreWriter (`crates/tensorfs`) + HostMemoryBudget  │
 │   • Single-Declaration Model Catalog (`crates/cozy-model-catalog` ALL_SPECS)   │
-└──────────────────┬─────────────────────────────────────┬───────────────────────┘
-                   │ executor-api IPC (N permanent procs) │ Isolated Process (D3)
-                   ▼                                      ▼
-┌──────────────────────────────────────────────┐  ┌──────────────────────────────┐
-│ Permanent Per-GPU Worker (Option B, 1/GPU)   │  │ cozy-llama (`crates/llm`)    │
-│  • cozy-runtime PluginHost (23 ModelPlugins) │  │  • Pinned llama.cpp b13235   │
-│  • Pure-Rust qwen-lm LLM & Native TE Service │  │  • Production MoE + MTP      │
-│  • cozy-wasm-host (`cozy:plugin@0.2.0`)      │  │  • Retained per D3 gate      │
-│  • ONE varena::GpuMemoryManager per GPU      │  └──────────────────────────────┘
+└──────────────────┬─────────────────────────────────────────────────────────────┘
+                   │ executor-api IPC (N permanent procs)
+                   ▼
+┌──────────────────────────────────────────────┐
+│ Permanent Per-GPU Worker (Option B, 1/GPU)   │
+│  • cozy-runtime PluginHost (23 ModelPlugins) │
+│  • Pure-Rust qwen-lm LLM & Native TE Service │
+│  • cozy-wasm-host (`cozy:plugin@0.2.0`)      │
+│  • ONE varena::GpuMemoryManager per GPU      │
 │  • Digest-pinned libstrassen_kernels_sm*.so  │
 └──────────────────────────────────────────────┘
 ```
@@ -92,21 +93,21 @@ Layer 0 (Pure Metadata, Zero GPU/Net):  cozy-plugin-spec ── cozy-inputs-deri
 Layer 1 (Pure Storage & OS Seams):      cozytensors ── platform ── project-vault / project-mount ── api ── executor-api
 Layer 2 (GPU Core & Kernel ABI):        varena ── strassen-kernels (unsafe ABI) ── strassen ── strassen-media ── strassen-components
 Layer 3 (Acyclic Model Authoring):      strassen-model  ──▶  crates/models/* (22 crates, 100% #![forbid(unsafe_code)])
-Layer 4 (Execution Hosts & Daemons):    cozy-wasm-host ── tensorfs ── cozy-runtime (PluginHost) ── llm (cozy-llama)
+Layer 4 (Execution Hosts & Daemons):    cozy-wasm-host ── tensorfs ── cozy-runtime (PluginHost)
 Layer 5 (Control Plane & Product):      engine (zero CUDA) ── calcifer (+ web/app dist) ── cli ── cozy (unified binary)
 Layer 6 (Verification & Tooling):       cozy-journeys ── cozy-eval ── tensorfs-tools ── cozy-sdk
 ```
 
 Every safety invariant is mechanically gated in [`.github/workflows/ci.yaml`](../.github/workflows/ci.yaml):
 - **`#![forbid(unsafe_code)]` Safe Core:** Enforced by [`scripts/ci/check-strassen-invariants.sh`](../scripts/ci/check-strassen-invariants.sh) across **100% of all 23 `ModelPlugin` crates/modules**, `crates/models/qwen-lm`, `crates/cozytensors`, `crates/strassen-model`, `crates/cozy-plugin-spec`, `crates/cozy-model-catalog`, `crates/cozy-wasm-host`, `crates/cozy-eval`, `crates/cozy-journeys`, and `strassen::custom_kernel`.
-- **Audited FFI Boundaries ([`unsafe-boundaries.txt`](../unsafe-boundaries.txt)):** [`scripts/memory-safety.sh`](../scripts/memory-safety.sh) diffs every Rust file containing `unsafe` against the exact allowlist (`strassen-kernels/src/abi.rs`, `strassen/src/{cuda,metal,nccl}_ffi.rs`, `varena/src/{backend,metal,weights,ledger/table}.rs`, `tensorfs/src/{fetch,store}/mod.rs`, `llm/src/*`, and `platform/src/*` OS seams). Any new `unsafe` file fails CI until explicitly reviewed and registered.
+- **Audited FFI Boundaries ([`unsafe-boundaries.txt`](../unsafe-boundaries.txt)):** [`scripts/memory-safety.sh`](../scripts/memory-safety.sh) diffs every Rust file containing `unsafe` against the exact allowlist (`strassen-kernels/src/abi.rs`, `strassen/src/{cuda,metal,nccl}_ffi.rs`, `varena/src/{backend,metal,weights,ledger/table}.rs`, `tensorfs/src/{fetch,store}/mod.rs`, and `platform/src/*` OS seams). Any new `unsafe` file fails CI until explicitly reviewed and registered.
 - **Zero-Python Shipping & CI Policy:** Neither `cozy`, nor GPU inference, nor `ci.yaml`, nor `journeys.yaml` executes Python. `scripts/ci/check-strassen-invariants.sh` enforces a shrink-only allowlist of 3 utility scripts (`scripts/prepare-securefs.py`, `scripts/restart-calcifer-when-idle.py`, `scripts/oracle-parity.py`) outside `sdk/python/`.
 - **Allocator, PTX, Process & Supply-Chain Guards:** `scripts/ci/check-no-raw-cuda-alloc.sh` blocks raw CUDA allocations outside `varena`; `scripts/memory-safety.sh` forbids model crates and runtime code from calling raw `varena::reclaim_idle` or `reclaim_driver_room` directly; `scripts/check-ptx-isolation.sh` blocks inline `asm` outside `csrc/ptx/`; `scripts/ci/pinned-actions.sh` requires 40-hex SHAs on all GitHub Actions and `@sha256:` digests on all container images; `ci.yaml` enforces `PR_SET_PDEATHSIG` isolation to `crates/platform/src/process/linux.rs`; and `scripts/ci/errexit-lint.sh` prevents silent `set -e` bugs across repository shell scripts.
 - **Post-Quantum TLS:** `rustls` compiles with `aws_lc_rs` and `prefer-post-quantum` across Hub and peer transport.
 
 ### 1.3 Audited `unsafe` Boundary Map (`unsafe-boundaries.txt`)
 
-Every Rust file allowed to write `unsafe` across the entire workspace falls into one of six narrow, auditable boundaries verified by `scripts/memory-safety.sh`:
+Every Rust file allowed to write `unsafe` across the entire workspace falls into one of five narrow, auditable boundaries verified by `scripts/memory-safety.sh`:
 
 | Boundary Group | Files in `unsafe-boundaries.txt` | Purpose & Safety Invariant |
 |---|---|---|
@@ -114,7 +115,6 @@ Every Rust file allowed to write `unsafe` across the entire workspace falls into
 | **GPU Driver FFI** | `crates/strassen/src/{cuda,metal,nccl}_ffi.rs` | Thin `libcuda`, Metal Objective-C, and `libnccl.so.2` FFI wrappers; validates tensor handles and bounds before dereferencing any `CUdeviceptr`/`MTLBuffer`. |
 | **VMM & Metal Allocator** | `crates/varena/src/{backend,metal,weights,ledger/table}.rs` (`+ tests.rs`) | Sole owner of CUDA VMM (`cuMemAddressReserve`/`cuMemCreate`/`cuMemMap`), Metal heaps, shared-memory ledger tables, and physical `CUuuid` probing. |
 | **TensorFS `mmap`** | `crates/tensorfs/src/{fetch,store}/mod.rs` | Read-only memory mapping of sealed, lease-protected `.cozytensors` weight files. |
-| **Isolated `cozy-llama` FFI** | `crates/llm/src/{allocator,engine,ffi,ffi_gen,loader}.rs` | Isolated D3 `llama.cpp` process bindings; never linked into Strassen `ModelPlugin` crates. |
 | **OS Seams (`platform`)** | `crates/platform/src/{alarm,contain,durable,gpu,handles,heap,ipc,lock,mounts,net,paths,private_exec,process,service,signal,trash,watch}` | OS-specific locks, `mimalloc` heap return (`heap::give_back`), `PR_SET_PDEATHSIG` (`process/linux.rs` only), file handles, mounts, and GPU discovery. |
 
 ---
@@ -196,7 +196,7 @@ For typed preparation, use [`NormalizedModelPlugin`](../crates/strassen-model/sr
 
 Key guarantees of the `ModelSession` / `RunCtx` lifecycle:
 - **Host-Controlled Residency:** `ModelSession` exposes `engines()`, `supports_host_ram_demotion()`, `set_loras()` (in-place LoRA hot-swap without reloading base weights), `release_scratch()`, and `demote()` so `PluginHost` and `gpu_residency.rs` orchestrate warm cache eviction and host-RAM demotion uniformly across all 23 models.
-- **Decoupled Host Services (`RunCtx`):** Plugins call `TextEncoderService::encode` (oblivious to whether the backend is in-process `NativeTextEncoderService` or `cozy-llama`), `WeightSlots` (resolved TensorFS weight handles + companion LoRA/adapter slots), `RunProgressSink`, `LatentRgbPreviewer`, `VramReliever`, `UlyssesDriver` (multi-GPU sequence parallelism), and typed artifact emitters (`EmittedImage`, `EmittedVideo`, `EmittedSidecar`).
+- **Decoupled Host Services (`RunCtx`):** Plugins call `TextEncoderService::encode` (in-process `NativeTextEncoderService`; LLM text encoders fail before GPU work until `cr-434` lands), `WeightSlots` (resolved TensorFS weight handles + companion LoRA/adapter slots), `RunProgressSink`, `LatentRgbPreviewer`, `VramReliever`, `UlyssesDriver` (multi-GPU sequence parallelism), and typed artifact emitters (`EmittedImage`, `EmittedVideo`, `EmittedSidecar`).
 - **Reusable Diffusion Harness (`DenoiseLoop`, `SlotPool`):** Drives step loops with fixed-VA ping-pong buffers (`SlotPool`), cooperative preemption polling (`StepYieldGate`), step telemetry, and latent RGB preview frames.
 - **Pre-Rewrite Parity Oracle (`cr-420`):** `TapRecorder`, `TapSample`, `OracleReport`, and `compare_against_oracle` capture deterministic tensor sketches at named checkpoints (text embeddings, step-0/mid/final predictions, decoded output) so model rewrites verify numerical parity prior to cutover.
 
@@ -241,7 +241,7 @@ Every built-in Strassen model executes through `PluginHost::with_builtins()` ([`
 | **SDXL** | `SdxlPlugin` | Dual CLIP-L / OpenCLIP-G text encoders, component-scoped LoRAs, img2img / inpainting |
 | **Video & Audio-Video** | `MinimaxH3Plugin` (companion `_/orbit`), `Ltx25Plugin`, `Kandinsky6Plugin`, `SteppeH3VideoPlugin` | Layer streaming up to 121.9 GiB (`ltx-2.5`), 6 GiB activation striping (`minimax-h3`), Ulysses multi-GPU SP, synchronized AAC audio, native `_/orbit` 360° workflow |
 | **Vision, Matting & Upscaling** | `BiRefNetPlugin`, `FaceIdentityPlugin` (`face-swap`), `UpscaleDat2Plugin`, `RelayVsrPlugin` | Sub-second matting, face identity/detailer, 4× tiled image upscale, video super-resolution |
-| **Native LLM / VLM (`NativeLlm`)** | `qwen3`, `qwen3.5`, `qwen3.6`, `qwen4` (`crates/models/qwen-lm` / `crates/llm`) | Declared in `ALL_SPECS` alongside the 23 Strassen models (**27** total built-in `ModelSpec`s) |
+| **Native LLM / VLM (`NativeLlm`)** | `qwen3`, `qwen3.5`, `qwen3.6`, `qwen4` (`crates/models/qwen-lm`) | Declared in `ALL_SPECS` alongside the 23 Strassen models (**27** total built-in `ModelSpec`s) |
 
 **Complete 27-Model `ALL_SPECS` Registry (`crates/cozy-model-catalog/src/lib.rs`):**
 
@@ -270,10 +270,10 @@ Every built-in Strassen model executes through `PluginHost::with_builtins()` ([`
 | 21 | `_/rmbg-3` | `Strassen` | `fibo_2::Fibo2Plugin` (companion spec) | Background removal (`rmbg-3`) |
 | 22 | `_/sdxl` | `Strassen` | `sdxl::SdxlPlugin` | SDXL dual-CLIP generation, img2img, scoped LoRAs |
 | 23 | `_/upscale-models` | `Strassen` | `upscale_dat2::UpscaleDat2Plugin` | Tiled 4× image super-resolution (`upscale-dat2`) |
-| 24 | `_/qwen3` | `NativeLlm` | `qwen-lm` / `cozy-llama` | Dense LLM + Qwen3-VL + `NativeTextEncoderService` |
-| 25 | `_/qwen3.5` | `NativeLlm` | `qwen-lm` / `cozy-llama` | Qwen3.5 dense/MoE interactive chat & VLM |
-| 26 | `_/qwen3.6` | `NativeLlm` | `qwen-lm` / `cozy-llama` | Qwen3.6 interactive chat, JSON schema & VLM |
-| 27 | `_/qwen4` | `NativeLlm` | `qwen-lm` / `cozy-llama` | Qwen4-35B-A3B hybrid GDN+QSA+MoE+PLE+MTP + prompt router/rewriter |
+| 24 | `_/qwen3` | `NativeLlm` | `qwen-lm` | Dense LLM + Qwen3-VL + `NativeTextEncoderService` |
+| 25 | `_/qwen3.5` | `NativeLlm` | `qwen-lm` | Qwen3.5 dense/MoE interactive chat & VLM |
+| 26 | `_/qwen3.6` | `NativeLlm` | `qwen-lm` | Qwen3.6 interactive chat, JSON schema & VLM |
+| 27 | `_/qwen4` | `NativeLlm` | `qwen-lm` | Qwen4-35B-A3B hybrid GDN+QSA+MoE+PLE+MTP + prompt router/rewriter |
 
 *(Note: `SteppeH3VideoPlugin` is additionally registered on `PluginHost` for Steppe H3 video execution, bringing total live `ModelPlugin` registrations to 23 alongside `Fibo2Plugin`'s companion `rmbg-3` spec.)*
 
@@ -330,7 +330,7 @@ Before authoring a single line of CUDA or Metal in [`crates/strassen-kernels/`](
 | **`sk_cudnn`** | Host C++20 | Zero `DT_NEEDED` on `libcudnn` or `libnvrtc`; lazy `dlopen`/`LoadLibrary` trampoline | NVIDIA **`cudnn-frontend` v1.35.1** (`9fcfa0e86cff618778fcfb9eb0e96b541dcf2cef`) Flash SDPA + NHWC Conv2d + NDHWC Conv3d (load-time pre-warm, per-key lock-free compile, UBJSON plan cache under `--kernel-cache/cudnn_plans`, real `compile_ms` telemetry) |
 | **`sk_adapted`** | CUDA C++20 | Targeted CUTLASS GDC flags (`CUTLASS_ENABLE_GDC_FOR_SM90/100`) | Cozy-adapted **NVIDIA `cutlass` v4.9.0** (`0383f97e16189dd5872503395e2f9be7dcf26c3f`) INT8/FP8/NVFP4 `mma.sync`/TMA/EVT GEMMs, `conv3d_int8_mma`, comfy-kitchen shim |
 | **`sk_upstream`** | CUDA C++17 | Upstream comfy-kitchen flags; `ops/adaln.cu` **never** `--use_fast_math` | Unmodified **Comfy-Org `comfy-kitchen` v0.2.44** (`ab8e3cb3656344814806ef58622389ffbe0dbedf`) (`na3d`, FP16 conv3d, INT4 attention, RMSNorm/RoPE) |
-| **`sk_ggml_cuda`** | CUDA C++17 | Upstream ggml flags (`-use_fast_math -extended-lambda`); hidden-symbol shim | Unmodified MIT **`ggml-cuda`** subset from **`llama.cpp` `b13235`** (`6790357d4f99d81e3ead72b4e7f64e33467d6066`, locked to `crates/llm/llama.pin`): `mmvq`, `mmq`, `fattn-vec`, `gdn`, `topk-moe`, `rope` |
+| **`sk_ggml_cuda`** | CUDA C++17 | Upstream ggml flags (`-use_fast_math -extended-lambda`); hidden-symbol shim | Unmodified MIT **`ggml-cuda`** subset from **`llama.cpp` `b13235`** (`6790357d4f99d81e3ead72b4e7f64e33467d6066`, pinned in `UPSTREAM-PINS.toml [pins.llama_cpp]`): `mmvq`, `mmq`, `fattn-vec`, `gdn`, `topk-moe`, `rope` |
 
 - **Consolidated PTX Headers (`cr-411`):** Every inline PTX instruction resides exclusively inside [`crates/strassen-kernels/csrc/ptx/`](../crates/strassen-kernels/csrc/ptx/): `mma_sm80.hpp` (Ampere/Ada/consumer Blackwell `mma.sync`), `wgmma_sm90.hpp` (Hopper `wgmma`), and `tcgen05_sm100.hpp` (datacenter Blackwell `tcgen05` UMMA/TMEM).
 - **Zero-Spill Enforcement (`cr-414`):** `cmake/check_ptxas_spills.cmake` and [`scripts/ci/check-kernel-spills.sh`](../scripts/ci/check-kernel-spills.sh) enforce 0 B register spills across all 8 SMs (`sm_80`–`sm_121`). Following `cr-414`'s spill elimination across 7 formerly allowlisted kernels (slashing total allowlisted spills from `2,060 B` across 8 kernels to `4 B` across 1 kernel), [`scripts/ci/kernel-spill-allowlist.txt`](../scripts/ci/kernel-spill-allowlist.txt) permits only `svdquant_gemm_kernel=4` (4 B on `sm_120`/`sm_121`; 0 B on all other SMs).
@@ -352,7 +352,7 @@ Before authoring a single line of CUDA or Metal in [`crates/strassen-kernels/`](
 
 Cozy eliminated legacy separate `strassen-*` sidecar release channels in favor of **one shipped unit** with compile-time digest pins:
 
-1. **Content-Addressed Kernel Blobs:** [`scripts/kernel-input-hash.sh`](../scripts/kernel-input-hash.sh) hashes every kernel source, `kernels.toml`, `UPSTREAM-PINS.toml`, `TOOLCHAIN-PINS.toml`, and `CMakeLists.txt` into a deterministic 12-hex digest (`<hash12>`, e.g. `b6f54c6054c4`). [`_build-kernels.yaml`](../.github/workflows/_build-kernels.yaml) skips compilation on a cache hit and otherwise publishes immutable, Sigstore-attested per-SM archives under tag **`kernel-blobs-<hash12>`** alongside `kernel-pins.toml`.
+1. **Content-Addressed Kernel Blobs:** [`scripts/kernel-input-hash.sh`](../scripts/kernel-input-hash.sh) hashes every kernel source, `kernels.toml`, `UPSTREAM-PINS.toml`, `TOOLCHAIN-PINS.toml`, and `CMakeLists.txt` into a deterministic 12-hex digest (`<hash12>`, e.g. `b6f54c6054c4`). [`_build-kernels.yaml`](../.github/workflows/_build-kernels.yaml) skips compilation on a cache hit and otherwise publishes immutable, Sigstore-attested per-SM archives under tag **`kernel-blobs-<hash12>`** alongside `kernel-pins.toml`. Each CUDA target also gets a `cuda-runtime` pin: a `.tar.gz` of the pinned CUDA runtime, cuBLAS, NVRTC and cuDNN 9 libraries the sidecars load (`TOOLCHAIN-PINS.toml` `[cuda_runtime.*]`, packed by `scripts/bundle_cuda_runtime.sh`), so hosts with only the NVIDIA driver need no CUDA Toolkit or cuDNN.
 2. **Compile-Time `KERNEL_PINS` Embedding ([`pins.rs`](../crates/strassen-kernels/src/pins.rs)):** `rc-dev.yaml` and `cozy-publish.yaml` pass `COZY_KERNEL_PINS_FILE` with Cargo feature `strict-kernel-pins` (or `strict-kernel-pins-linux-x86_64`), baking exact SHA-256 digests, `SIDECAR_SCHEMA_HASH`, and blob URLs into the `cozy` executable.
 3. **Atomic Co-Install & Rollback (`cl-1446`):** Downloading or updating kernels for a host GPU verifies SHA-256, Sigstore attestation, and embedded `(built_sm, built_os)`, staging all required files into a sibling temporary directory before atomic rename. Missing or truncated companion blobs (`M16`) roll back without touching the active sidecar.
 
@@ -609,9 +609,9 @@ Batch-1 LLM decode is strictly HBM memory-bandwidth bound. `qwen-lm` eliminates 
   - `tokenizer.rs` implements HF-parity Split-regex and standalone GGUF BPE tokenization natively in Rust.
   - `state_machine.rs` (`DecodeStateMachine`, `ChatSessionState`) enforces atomic draft/verify/commit/rollback transactions across KV + GDN recurrent state + QSA + PLE + MTP buffers, canonical sampling order (`logits -> grammar mask -> penalties -> temperature -> top-k/top-p -> Gumbel-max(seed, abs_pos)`), single-use rollback guards, and safe prefix snapshots (refusing to snapshot uncommitted or overrun positions).
 
-### 7.3 D3 Cutover Policy (`cozy-llama` Retention Gate)
+### 7.3 Stock `llama.cpp` Benchmark Baseline (D3)
 
-Per **Owner Decision D3**, [`crates/llm`](../crates/llm/) (`cozy-llama`, built against the identical `llama.cpp` `b13235` pin in `crates/llm/llama.pin`) remains in its own isolated OS process until native `qwen-lm` matches or beats stock `llama.cpp` + MTP throughput and numerical parity for each **`model × GPU class × platform`** cell. On Blackwell RTX 5090, `qwen-lm` already achieves **97.5% of pure `mmvq` HBM3e bandwidth (`150.98 tok/s` on `Qwen3-8B` `q8_0`, `510.76 tok/s` on `Qwen3-0.6B` `q8_0`, `graph_max_abs_diff = 0.0`)**; `cozy-llama` continues serving `qwen4-35b-a3b` (`181.71 tok/s` `q4_k_m`) while hybrid MTP parity completes.
+`cozy-llama` (the linked `llama.cpp` executor) was deleted on 2026-12-22. Stock `llama.cpp` + MTP is run only as an external benchmark baseline, like ComfyUI, and native `qwen-lm` must match or beat it in throughput and numerical parity for each **`model × GPU class × platform`** cell. On Blackwell RTX 5090, `qwen-lm` already achieves **97.5% of pure `mmvq` HBM3e bandwidth (`150.98 tok/s` on `Qwen3-8B` `q8_0`, `510.76 tok/s` on `Qwen3-0.6B` `q8_0`, `graph_max_abs_diff = 0.0`)**. Until the native LLM and text-encoder path lands (`cr-434`), LLM requests fail before GPU work.
 
 ---
 
@@ -708,12 +708,12 @@ Unified-SHA real-GPU qualification archived in `cozy-creator/tracker:evidence/rc
 
 All 3 compressed lanes (`int8`, `nvfp4`, `w4a8`) share bit-identical `vae_decoder` binary payloads (`raw_bytes_sha = e6528747...`, 144 `int8.convrot` tensors = `99.69%` of elements). Against identical captured 4 MP FP32 `latent_4d` (`A1 == A2` noise floor `inf dB`), INT8 ConvRot `decoded_bf16` matches plain BF16 at **`51.72–54.61 dB` RGB8 PSNR** (visually indistinguishable at 1:1 native crops, `0` nonfinites) and runs `144` CPU dequants once at load (`0` during decode), **but** saves `0 MiB` VRAM and `0 MiB` H2D (`768.9 MiB`) while costing **`8,524.4 ms` vs `4.6 ms` cold load (`1,853×` slower)** and **`+1,036.2 MiB` host RSS** vs `0.0 MiB` for plain BF16 (`DirectChunkPlan`). Narrow runtime fix (`resolve_h3_image_vae_components` companion precedence + `has_int8_block_weights`) staged in open Draft PR `#5250` (`cefbf04136`, 3/3 CI green, held for Codex review).
 
-#### D. Pure-Rust Strassen `qwen-lm` (`cr-401`, D3 CLOSED — `cozy-llama` Retained in Production)
+#### D. Pure-Rust Strassen `qwen-lm` vs Stock `llama.cpp` (`cr-401`, D3)
 
 | Engine / Model | Quant / Footprint | Measured Decode (RTX 5090) | Honest Qualification Status (D3 CLOSED) |
 |---|---|---|---|
 | **Strassen `qwen-lm` — `Qwen3-8B`** | `q8_0` (9.2 GB) | `150.98 tok/s` (`6.62 ms/tok`, non-MTP) | `graph_segments = 1, max_abs_diff = 0.0`; stock reaches `201.0 tok/s` w/ MTP |
-| **Strassen `qwen-lm` — `Qwen3.5-0.8B` MTP** | `q8_0` | `1,185 tok/s` (1K) / `1,060 tok/s` (16K) on repeated prompt; `793 tok/s` MTP vs `817` undrafted on ordinary prompts | `all_gates_passed: false` vs stock; 16K peak VRAM `2,531–3,412 MiB` vs `1,768 MiB` stock; 35B MoE & Qwen4Exp hyper-connection backbone remain open — **`NATIVE_TE_QUALIFIED_ARCHES = &[]`, `cozy-llama` stays active** |
+| **Strassen `qwen-lm` — `Qwen3.5-0.8B` MTP** | `q8_0` | `1,185 tok/s` (1K) / `1,060 tok/s` (16K) on repeated prompt; `793 tok/s` MTP vs `817` undrafted on ordinary prompts | `all_gates_passed: false` vs stock; 16K peak VRAM `2,531–3,412 MiB` vs `1,768 MiB` stock; 35B MoE & Qwen4Exp hyper-connection backbone remain open (`cr-434`) |
 
 ---
 
@@ -743,7 +743,7 @@ All 3 compressed lanes (`int8`, `nvfp4`, `w4a8`) share bit-identical `vae_decode
   scripts/dev-remote.sh <pod> [--with-engine] [--watch] [--ssh]
   scripts/dev-remote.sh test <pod> -p api -p cli --lib
   ```
-  [`scripts/dev-remote.sh`](../scripts/dev-remote.sh) defaults to keyless `--source` over the authenticated Engine control plane and automatically falls back to `--ssh` when Engine is down or when building `--release` / `--with-llama`. Always inspect `cozy machine show <pod> --json` (`status.engine_sha256`, `status.executor_sha256`), use `cozy run watch <id> --full` to inspect remote builds, and terminate rentals immediately after measurements (`cozy machine end <pod>`, confirming `$0.00/hr` in `cozy machine ls`).
+  [`scripts/dev-remote.sh`](../scripts/dev-remote.sh) defaults to keyless `--source` over the authenticated Engine control plane and automatically falls back to `--ssh` when Engine is down or when building `--release`. Always inspect `cozy machine show <pod> --json` (`status.engine_sha256`, `status.executor_sha256`), use `cozy run watch <id> --full` to inspect remote builds, and terminate rentals immediately after measurements (`cozy machine end <pod>`, confirming `$0.00/hr` in `cozy machine ls`).
 
 ### 9.2 Pre-`v1.0` Versioning Policy & Bidirectional N±1 Skew
 
