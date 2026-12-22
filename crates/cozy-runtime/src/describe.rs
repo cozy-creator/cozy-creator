@@ -26,9 +26,21 @@ fn output_kind_matches(spec_output: OutputKind, desc_output: OperationOutputKind
     }
 }
 
+fn is_host_weights_derive(ep: &cozy_plugin_spec::EntrypointSpec) -> bool {
+    ep.name == "quantize"
+        || !ep.weights_outputs.is_empty()
+        || ep.emit_empty_weights_outputs
+        || ep
+            .module
+            .is_some_and(|m| m.starts_with("cozy_runtime.derive.") || m.ends_with(".lanes"))
+}
+
 /// Verify that `spec` (catalog metadata) and `operations` (registered `#[entrypoint]` dispatch
 /// descriptors) agree 1-for-1 on function names, wire input fields (`name`, `required`, `aliases`,
 /// `default`), output kind, and single generated `schema_hash` (`Codex #5423` item 2).
+///
+/// Host-owned weights-derive entrypoints (e.g. `quantize`, dispatched directly by
+/// `cozy_runtime::quantize::execute`) are skipped because they are not model `#[entrypoint]`s.
 ///
 /// Returns the verified map of `entrypoint_name -> OperationDescriptor` so `entry()` stamps the
 /// exact single descriptor hash without ever pairing a drifting catalog projection with a
@@ -42,6 +54,9 @@ pub(crate) fn verify_spec_matches_operations(
     let mut expected_names = BTreeSet::new();
 
     for ep in spec.entrypoints {
+        if is_host_weights_derive(ep) {
+            continue;
+        }
         expected_names.insert(ep.name);
         let reg = operations
             .get(spec.id, ep.name)
@@ -155,6 +170,9 @@ fn entry(spec: &ModelSpec, operations: &OperationRegistry) -> Value {
             let Some(name) = func.get("name").and_then(Value::as_str).map(str::to_owned) else {
                 continue;
             };
+            if spec.entrypoint(&name).is_some_and(is_host_weights_derive) {
+                continue;
+            }
             let desc = verified
                 .get(&name)
                 .unwrap_or_else(|| panic!("verified descriptor missing for `{}.{name}`", spec.id));
