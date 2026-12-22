@@ -2974,7 +2974,32 @@ impl<'r> Request<'r> {
             });
         }
 
-        // Apply every in-place slice write, collecting minimal SliceUndoRegions.
+        // Every state entry and out-of-place advance strips content lineage.
+        // For a direct slice update the handles and structure are unchanged.
+        // Never run a fallible binding rebuild after mutating a live slot.
+        let undo_writes = |undos: Vec<SliceUndoRegion>, cause: Option<&AuthorError>| {
+            let mut host = self.host.borrow_mut();
+            let mut first_failure = None;
+            for region in undos.into_iter().rev() {
+                if let Err(err) = host.restore_undo_region(region) {
+                    first_failure.get_or_insert(err);
+                }
+            }
+            if let Some(err) = first_failure {
+                // A failed restore invalidates the whole attempt. Do not let a
+                // fallback read the damaged rows, even if the caller catches this.
+                host.cancel_token().cancel();
+                let original = cause.map_or_else(
+                    || "in-place write declined".into(),
+                    ToString::to_string,
+                );
+                return Err(AuthorError::InvalidOp {
+                    op: "Request::advance(rollback)".into(),
+                    detail: format!("{original}. Could not restore state: {err}"),
+                });
+            }
+            Ok(())
+        };
         let mut undos = Vec::with_capacity(plans.len());
         for plan in &plans {
             let sid = state.slot_ids[plan.slot_idx];
@@ -2987,44 +3012,15 @@ impl<'r> Request<'r> {
             match write_res {
                 Ok(Some(undo)) => undos.push(undo),
                 Ok(None) => {
-                    // Host declined in-place (e.g., aliased backing); restore prior undos & COW.
-                    let mut h = self.host.borrow_mut();
-                    for u in undos.into_iter().rev() {
-                        let _ = h.restore_undo_region(u);
-                    }
+                    undo_writes(undos, None)?;
                     return Ok(None);
                 }
                 Err(err) => {
-                    let mut h = self.host.borrow_mut();
-                    for u in undos.into_iter().rev() {
-                        let _ = h.restore_undo_region(u);
-                    }
+                    undo_writes(undos, Some(&err))?;
                     return Err(err);
                 }
             }
         }
-
-        // Pre-build lineage-stripped state handles before commit so the mutated backing can
-        // never expose an earlier reusable content identity through `snapshot()` or `finish()`.
-        let stripped_next: Vec<Tensor<'r>> = state_tensors
-            .iter()
-            .map(Tensor::without_lineage)
-            .collect();
-        let mut cursor = 0;
-        let rebuilt_current = match state
-            .current
-            .rebuild_from_tensors(&stripped_next, &mut cursor)
-        {
-            Ok(r) => r,
-            Err(err) => {
-                let mut h = self.host.borrow_mut();
-                for u in undos.into_iter().rev() {
-                    let _ = h.restore_undo_region(u);
-                }
-                return Err(err);
-            }
-        };
-        drop(stripped_next);
 
         // Atomically commit the group with the same handles (version bumps by +1).
         let updates: Vec<(u64, u64, u64)> = state
@@ -3036,7 +3032,6 @@ impl<'r> Request<'r> {
         let commit_res = self.host.borrow_mut().commit_state_group(&updates, None);
         match commit_res {
             Ok(versions) => {
-                state.current = rebuilt_current;
                 if let Some(&v) = versions.first() {
                     state.version = v;
                 }
@@ -3044,11 +3039,7 @@ impl<'r> Request<'r> {
                 Ok(Some(()))
             }
             Err(err) => {
-                // Restore EVERY written slice region from undo backup before returning Err!
-                let mut h = self.host.borrow_mut();
-                for u in undos.into_iter().rev() {
-                    let _ = h.restore_undo_region(u);
-                }
+                undo_writes(undos, Some(&err))?;
                 Err(err)
             }
         }
