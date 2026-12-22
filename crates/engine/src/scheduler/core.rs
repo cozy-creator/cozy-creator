@@ -1183,7 +1183,7 @@ impl Core {
                 let spec = self.queued[&job_id].spec.clone();
                 let Some(gang) = self.choose_immediate_placement(&spec) else {
                     if let Some(reason) = self.child_blocked_by_parked_parent(&spec) {
-                        self.abort_queued_job(at, job_id, reason, cmds);
+                        self.abort_queued_job(at, job_id, &reason, cmds);
                         continue;
                     }
                     if spec.priority == JobPriority::Interactive && self.effective_widths(&spec).contains(&1) {

@@ -5359,13 +5359,13 @@ impl Pool {
                                     .and_then(|m| m.free())
                             })
                             .unwrap_or(0);
-                        drop(grant);
+                        let detail = format!(
+                            "GPU {gpu} has a parked parent holding live VRAM ({free_str} B free < {required_vram} B required; shortfall={} B)",
+                            shortfall.unwrap_or(0)
+                        );
                         return Err(io::Error::other(Refused {
                             code: "insufficient_vram_while_parent_parked".into(),
-                            detail: format!(
-                                "GPU {gpu} has a parked parent holding live VRAM ({free_str} B free < {required_vram} B required; shortfall={} B)",
-                                shortfall.unwrap_or(0)
-                            ),
+                            detail,
                         }));
                     }
                 }

@@ -6308,7 +6308,10 @@ impl ExecutorSession {
         adjustments.extend(run_ctx.take_warnings());
         clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
         let app_res = match (app_res, reacquire_res) {
-            (Ok(out), Err(err)) if !out.is_cancelled() => Err(anyhow::anyhow!("{err}")),
+            (Ok(out), Err(err)) if !out.is_cancelled() => Err(InvokeError::Categorized {
+                code: "gpu_reacquire_failed",
+                message: err.to_string(),
+            }),
             (res, _) => res,
         };
         let app_out = match app_res {
