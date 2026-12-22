@@ -1366,7 +1366,13 @@ mod tests {
             a_out: Option<A::Output>,
             b_out: Option<B::Output>,
         }
-        impl<A: Future, B: Future> Future for Join2<A, B> {
+        impl<A, B> Future for Join2<A, B>
+        where
+            A: Future,
+            B: Future,
+            A::Output: Unpin,
+            B::Output: Unpin,
+        {
             type Output = (A::Output, B::Output);
             fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
                 let this = self.get_mut();

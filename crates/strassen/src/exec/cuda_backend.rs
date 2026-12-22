@@ -13000,39 +13000,98 @@ mod cr444_runtime_safety_tests {
         );
         let digest = [0xABu8; 32];
         let mut record_attempts = 0usize;
+        let mut eager_runs = 0usize;
         // Whole-plan capture declines once, then skips recording on step 2+.
-        assert!(!be.attempt_capture_or_remember_declined(digest, None, || {
-            record_attempts += 1;
-            false
-        }));
+        assert!(
+            !be.attempt_capture_or_remember_declined(
+                digest,
+                None,
+                || {
+                    record_attempts += 1;
+                    Ok(false)
+                },
+                || {
+                    eager_runs += 1;
+                    Ok(())
+                },
+            )
+            .unwrap()
+        );
         assert_eq!(record_attempts, 1);
+        assert_eq!(eager_runs, 1);
         assert_eq!(be.declined_capture_count(), 1);
-        assert!(!be.attempt_capture_or_remember_declined(digest, None, || {
-            record_attempts += 1;
-            true
-        }));
+        assert!(
+            !be.attempt_capture_or_remember_declined(
+                digest,
+                None,
+                || {
+                    record_attempts += 1;
+                    Ok(true)
+                },
+                || {
+                    eager_runs += 1;
+                    Ok(())
+                },
+            )
+            .unwrap()
+        );
         assert_eq!(
             record_attempts, 1,
             "declined whole-plan capture must NOT be re-recorded on step 2"
         );
+        assert_eq!(eager_runs, 2);
 
         // Per-segment graphlet capture remembers `(digest, Some(seg_idx))` independently.
-        assert!(!be.attempt_capture_or_remember_declined(digest, Some(0), || {
-            record_attempts += 1;
-            false
-        }));
-        assert!(be.attempt_capture_or_remember_declined(digest, Some(1), || {
-            record_attempts += 1;
-            true
-        }));
-        assert!(!be.attempt_capture_or_remember_declined(digest, Some(0), || {
-            record_attempts += 1;
-            true
-        }));
+        assert!(
+            !be.attempt_capture_or_remember_declined(
+                digest,
+                Some(0),
+                || {
+                    record_attempts += 1;
+                    Ok(false)
+                },
+                || {
+                    eager_runs += 1;
+                    Ok(())
+                },
+            )
+            .unwrap()
+        );
+        assert!(
+            be.attempt_capture_or_remember_declined(
+                digest,
+                Some(1),
+                || {
+                    record_attempts += 1;
+                    Ok(true)
+                },
+                || {
+                    eager_runs += 1;
+                    Ok(())
+                },
+            )
+            .unwrap()
+        );
+        assert!(
+            !be.attempt_capture_or_remember_declined(
+                digest,
+                Some(0),
+                || {
+                    record_attempts += 1;
+                    Ok(true)
+                },
+                || {
+                    eager_runs += 1;
+                    Ok(())
+                },
+            )
+            .unwrap()
+        );
         assert_eq!(
             record_attempts, 3,
             "declined graphlet seg 0 must NOT re-record while seg 1 remains capturable"
         );
+        assert_eq!(eager_runs, 4);
 
         // Drain clears remembered declines so a fresh allocation layout may re-try capture.
         be.drain_ephemeral_keep_pinned();
@@ -13271,7 +13330,7 @@ mod cr444_runtime_safety_tests {
                 &g_pad,
                 &p_pad,
                 &mut be,
-                &BTreeMap::from([(qp, qb.as_slice()), (kp, kb.as_slice()), (vp, vb.as_slice())]),
+                &BTreeMap::from([(qp, qb), (kp, kb), (vp, vb)]),
             )
             .unwrap()
             .outputs[&op],
@@ -13282,7 +13341,7 @@ mod cr444_runtime_safety_tests {
                 &g_ref,
                 &p_ref,
                 &mut be,
-                &BTreeMap::from([(qr, qrb.as_slice()), (kr, krb.as_slice()), (vr, vrb.as_slice())]),
+                &BTreeMap::from([(qr, qrb), (kr, krb), (vr, vrb)]),
             )
             .unwrap()
             .outputs[&or],
@@ -13363,7 +13422,7 @@ mod cr444_runtime_safety_tests {
                         kv_heads: 1,
                         head_dim: 2,
                         mask,
-                        scale: Some(crate::exec::CanonicalF32::from_f32(1.0)),
+                        scale: Some(crate::exec::CanonicalF32::new(1.0)),
                     },
                     extra,
                 },
@@ -13380,8 +13439,12 @@ mod cr444_runtime_safety_tests {
                 .plans
                 .remove(0);
             let mut be = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
-            let refs: BTreeMap<ValId, &[u8]> = feed.iter().map(|(id, b)| (*id, b.as_slice())).collect();
-            from_bytes(&execute_plan(&g, &plan, &mut be, &refs).unwrap().outputs[&out])
+            let feed_map: BTreeMap<ValId, Vec<u8>> = feed.into_iter().collect();
+            from_bytes(
+                &execute_plan(&g, &plan, &mut be, &feed_map)
+                    .unwrap()
+                    .outputs[&out],
+            )
         };
 
         // Isolated: seg 0 sees avg(10,20)=15, seg 1 sees avg(100,200)=150.
