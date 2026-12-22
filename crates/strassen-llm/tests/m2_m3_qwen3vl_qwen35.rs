@@ -3158,6 +3158,7 @@ fn codex_and_claude_generation_core_controls_schema_think_split_kernel_capacity_
                 "vl",
                 &TextEncode::raw(&qwen3_vl::MODEL, "hello").with_media(&[Media::Image(img)]),
             ))
+            .map(|_| ())
         })
         .unwrap_err();
         assert!(
