@@ -1466,11 +1466,12 @@ fn case_1_lanes(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, Stri
                 .map_err(|e| e.to_string())?;
             let got_rep = decode_f32_slice(&out_rep.outputs[&graph.outputs[0]], DType::Bf16)
                 .map_err(|e| e.to_string())?;
+            let w_q_ref = w_q.as_slice();
             let w_deq: Vec<f32> = (0..n)
                 .flat_map(|row| {
                     let sc = f64::from(w_scale[row]);
                     (0..k).map(move |col| {
-                        (f64::from(fp8_e4m3_to_f32(w_q[row * k + col])) * sc) as f32
+                        (f64::from(fp8_e4m3_to_f32(w_q_ref[row * k + col])) * sc) as f32
                     })
                 })
                 .collect();
@@ -2728,10 +2729,11 @@ fn case_4_ops(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, String
     qwen_res
         .insert_bf16("model", "post_quant_conv.weight", vec![64, 64, 1, 1])
         .map_err(|e| e.to_string())?;
-    let qwen_affine_check = |ops: &Ops<'_>,
-                             z: strassen::Value<'_>,
-                             stats_len: usize|
-     -> AuthorResult<strassen::Value<'_>> {
+    fn qwen_affine_check<'g>(
+        ops: &Ops<'g>,
+        z: strassen::Value<'g>,
+        stats_len: usize,
+    ) -> AuthorResult<strassen::Value<'g>> {
         let sh = ops.shape(z)?;
         if sh.len() != 4 || sh[1] != stats_len {
             return Err(AuthorError::InvalidShape {
@@ -2742,7 +2744,7 @@ fn case_4_ops(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, String
             });
         }
         ops.conv2d("post_quant_conv", z, 64, [1, 1], [1, 1], [0, 0])
-    };
+    }
     let ok_64 = Ops::record(
         &[(
             "z",
@@ -3494,11 +3496,11 @@ fn case_6_plan_scoped_residency_and_memory(
         ));
     }
 
-    let out_b = backend
+    let exec_b = backend
         .execute_plan_with_graph_capture(&g_b, &plan_b, &inp_b1)
         .map_err(|e| e.to_string())?;
     let d_b = checked_diff_f32(
-        &decode_f32_slice(&out_b.outputs[&g_b.outputs[0]], DType::Bf16)
+        &decode_f32_slice(&exec_b.outputs[&g_b.outputs[0]], DType::Bf16)
             .map_err(|e| e.to_string())?,
         &structured_f64_ref(&x_b1, &w_b, 4, out_b, in_b),
     )?;
@@ -4189,11 +4191,15 @@ fn case_8_adapters_cold_streamed(
         vec![1.0_f32; d_iso],
         vec![1.0_f32; d_iso],
         None,
-        LoraFormat::Standard,
+        LoraFormat::StandardLora,
     )
     .map_err(|e| e.to_string())?;
-    let adapter_iso =
-        LoraAdapter::from_layers("shared_lora", LoraFormat::Standard, 1.0, vec![delta_iso]);
+    let adapter_iso = LoraAdapter::from_layers(
+        "shared_lora",
+        LoraFormat::StandardLora,
+        1.0,
+        vec![delta_iso],
+    );
     let loras_iso = Arc::new(LoraSet::empty().with_adapter(adapter_iso));
     store_a
         .set_adapters(AdapterOverlay::from_lora_set(Arc::clone(&loras_iso)))
@@ -4286,13 +4292,13 @@ fn case_8_adapters_cold_streamed(
                 down,
                 up,
                 None,
-                LoraFormat::Standard,
+                LoraFormat::StandardLora,
             )
             .map_err(|e| e.to_string())?,
         );
     }
     let cold_adapter =
-        LoraAdapter::from_layers("streamed_lora", LoraFormat::Standard, 0.75, lora_layers);
+        LoraAdapter::from_layers("streamed_lora", LoraFormat::StandardLora, 0.75, lora_layers);
     cold_store
         .set_adapters(AdapterOverlay::from_lora_set(Arc::new(
             LoraSet::empty().with_adapter(cold_adapter),
