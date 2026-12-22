@@ -233,6 +233,8 @@ impl EncodingMatch {
 pub enum HeadDimConstraint {
     Any,
     OneOf(&'static [i32]),
+    Max(i32),
+    Range { min: i32, max: i32 },
 }
 
 impl HeadDimConstraint {
@@ -243,7 +245,34 @@ impl HeadDimConstraint {
             (Self::OneOf(dims), Some(actual)) => {
                 i32::try_from(actual).is_ok_and(|d| dims.contains(&d))
             }
-            (Self::OneOf(_), None) => false,
+            (Self::Max(hi), Some(actual)) => {
+                i32::try_from(actual).is_ok_and(|d| d > 0 && d <= hi)
+            }
+            (Self::Range { min, max }, Some(actual)) => {
+                i32::try_from(actual).is_ok_and(|d| d >= min && d <= max)
+            }
+            (_, None) => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn overlaps(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Any, _) | (_, Self::Any) => true,
+            (Self::OneOf(a), Self::OneOf(b)) => a.iter().any(|x| b.contains(x)),
+            (Self::OneOf(xs), Self::Max(hi)) | (Self::Max(hi), Self::OneOf(xs)) => {
+                xs.iter().any(|&x| x > 0 && x <= hi)
+            }
+            (Self::OneOf(xs), Self::Range { min, max })
+            | (Self::Range { min, max }, Self::OneOf(xs)) => {
+                xs.iter().any(|&x| x >= min && x <= max)
+            }
+            (Self::Max(a), Self::Max(b)) => a > 0 && b > 0,
+            (Self::Max(hi), Self::Range { min, max })
+            | (Self::Range { min, max }, Self::Max(hi)) => min <= hi && max >= 1,
+            (Self::Range { min: a0, max: a1 }, Self::Range { min: b0, max: b1 }) => {
+                a0 <= b1 && b0 <= a1
+            }
         }
     }
 }
@@ -506,15 +535,17 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     quant_gemm("gemm_fp8_tma", SmMask::FP8_TMA, WeightEncoding::Fp8, quant_linear(OperandQuant::Fp8, WeightFidelity::Fp8, Accumulation::F32), WorkspaceRule::Prepared { query: "quantize_fp8_rowwise" }),
     quant_gemm("gemm_nvfp4", SmMask::NVFP4, WeightEncoding::NvFp4, quant_linear(OperandQuant::NvFp4, WeightFidelity::NvFp4, Accumulation::F32), ZERO),
     // Attention: exact kernels outrank lossy ones; cuDNN workspace comes from its own query.
-    // The CUDA backend launches the FA2 kernels at head_dim 128 only (MHA); other head dims and
-    // native GQA (`heads % kv_heads == 0`) route to cuDNN (plus GPU tiled single-head SDPA for
-    // single-head `head_dim > 256` such as Hunyuan VAE attention).
+    // The CUDA backend launches the FA2 kernels at head_dim 128 only (MHA); other head dims <= 256
+    // and native GQA (`heads % kv_heads == 0`) route to cuDNN; single-head `head_dim > 256`
+    // (such as VAE attention) routes to dedicated F32-score tiled rows (`single_head_sdpa_tiled_*`).
     attention("flash_attention_bf16", SmMask::ALL_CUDA, BF16, HeadDimConstraint::OneOf(&[128]), EXACT, ZERO, 10),
     attention("flash_attention_d128_causal", SmMask::ALL_CUDA, BF16, HeadDimConstraint::OneOf(&[128]), exact_sparsity(Sparsity::Causal), ZERO, 5),
-    KernelRow { supports_gqa: true, ..attention("cudnn_sdpa_bf16", SmMask::ALL_CUDA, BF16, HeadDimConstraint::Any, EXACT, WorkspaceRule::Prepared { query: "cudnn_sdpa_workspace_bytes" }, 20) },
-    KernelRow { supports_gqa: true, ..attention("cudnn_sdpa_f16", SmMask::ALL_CUDA, F16, HeadDimConstraint::Any, EXACT, WorkspaceRule::Prepared { query: "cudnn_sdpa_workspace_bytes" }, 20) },
-    KernelRow { supports_gqa: true, ..attention("cudnn_sdpa_causal_bf16", SmMask::ALL_CUDA, BF16, HeadDimConstraint::Any, exact_sparsity(Sparsity::Causal), WorkspaceRule::Prepared { query: "cudnn_sdpa_workspace_bytes" }, 20) },
-    KernelRow { supports_gqa: true, ..attention("cudnn_sdpa_causal_f16", SmMask::ALL_CUDA, F16, HeadDimConstraint::Any, exact_sparsity(Sparsity::Causal), WorkspaceRule::Prepared { query: "cudnn_sdpa_workspace_bytes" }, 20) },
+    KernelRow { supports_gqa: true, ..attention("cudnn_sdpa_bf16", SmMask::ALL_CUDA, BF16, HeadDimConstraint::Max(256), EXACT, WorkspaceRule::Prepared { query: "cudnn_sdpa_workspace_bytes" }, 20) },
+    KernelRow { supports_gqa: true, ..attention("cudnn_sdpa_f16", SmMask::ALL_CUDA, F16, HeadDimConstraint::Max(256), EXACT, WorkspaceRule::Prepared { query: "cudnn_sdpa_workspace_bytes" }, 20) },
+    KernelRow { supports_gqa: true, ..attention("cudnn_sdpa_causal_bf16", SmMask::ALL_CUDA, BF16, HeadDimConstraint::Max(256), exact_sparsity(Sparsity::Causal), WorkspaceRule::Prepared { query: "cudnn_sdpa_workspace_bytes" }, 20) },
+    KernelRow { supports_gqa: true, ..attention("cudnn_sdpa_causal_f16", SmMask::ALL_CUDA, F16, HeadDimConstraint::Max(256), exact_sparsity(Sparsity::Causal), WorkspaceRule::Prepared { query: "cudnn_sdpa_workspace_bytes" }, 20) },
+    KernelRow { source: KernelSource::Backend, ..attention("cuda_backend::single_head_sdpa_tiled_bf16", SmMask::ALL_CUDA, BF16, HeadDimConstraint::Range { min: 257, max: 4096 }, EXACT, WorkspaceRule::Prepared { query: "single_head_sdpa_tiled_workspace_bytes" }, 25) },
+    KernelRow { source: KernelSource::Backend, ..attention("cuda_backend::single_head_sdpa_tiled_f16", SmMask::ALL_CUDA, F16, HeadDimConstraint::Range { min: 257, max: 4096 }, EXACT, WorkspaceRule::Prepared { query: "single_head_sdpa_tiled_workspace_bytes" }, 25) },
     attention("attention_int8_mma", SmMask::INT8_MMA, BF16, HeadDimConstraint::OneOf(strassen_kernels::abi::ATTENTION_INT8_MMA_HEAD_DIMS), int8_attention(Sparsity::Dense), WorkspaceRule::Prepared { query: "attention_workspace_bytes" }, 40),
     attention("block_sparse_attention_int8_mma", SmMask::INT8_MMA, BF16, HeadDimConstraint::OneOf(strassen_kernels::abi::BLOCK_SPARSE_ATTENTION_INT8_MMA_HEAD_DIMS), int8_attention(Sparsity::BlockSparse), WorkspaceRule::Prepared { query: "block_sparse_attention_workspace_bytes" }, 40),
     sidecar("qk_norm_rope_bf16", OpTag::QkNormRope, BF16, W_BF16, ZERO),
@@ -554,11 +585,17 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     KernelRow { activation: DTypeMask::ANY, layouts: LayoutMask::NCHW, ..cpu("cpu_ref_upsample_nearest_2x", OpTag::UpsampleNearest2x, EXACT) },
     // Ops `CudaExecBackend` lowers without a registry-named row yet.
     backend("cuda_backend::elementwise", OpTag::Elementwise, NO_W),
+    KernelRow { workspace: WorkspaceRule::Prepared { query: "quick_gelu_workspace_bytes" }, ..backend("cuda_backend::quick_gelu", OpTag::QuickGelu, NO_W) },
+    KernelRow { activation: DTypeMask::ANY, ..backend("cuda_backend::expand", OpTag::Expand, NO_W) },
+    KernelRow { workspace: WorkspaceRule::Prepared { query: "scale_by_workspace_bytes" }, ..backend("cuda_backend::scale_by", OpTag::ScaleBy, NO_W) },
+    KernelRow { activation: DTypeMask::ANY, ..backend("cuda_backend::shard_sequence", OpTag::ShardSequence, NO_W) },
+    KernelRow { activation: DTypeMask::ANY, capture_safe: false, ..backend("cuda_backend::gather_sequence", OpTag::GatherSequence, NO_W) },
+    KernelRow { workspace: WorkspaceRule::Prepared { query: "moe_workspace_bytes" }, capture_safe: false, ..backend("cuda_backend::moe", OpTag::Moe, EncodingMatch::DenseFloat) },
     backend("cuda_backend::rope", OpTag::RoPE, NO_W),
-    KernelRow { activation: HALF, ..backend("cuda_backend::modulate", OpTag::Modulate, EncodingMatch::DenseFloat) },
-    KernelRow { activation: HALF, workspace: CUBLASLT_WORKSPACE, ..backend("cuda_backend::modulate_linear", OpTag::ModulateLinear, EncodingMatch::DenseFloat) },
+    KernelRow { workspace: WorkspaceRule::Prepared { query: "modulate_workspace_bytes" }, ..backend("cuda_backend::modulate", OpTag::Modulate, EncodingMatch::DenseFloat) },
+    KernelRow { workspace: CUBLASLT_WORKSPACE, ..backend("cuda_backend::modulate_linear", OpTag::ModulateLinear, EncodingMatch::DenseFloat) },
     KernelRow { sm_mask: SmMask::INT8_MMA, activation: BF16, effects: INT8_MOD_LINEAR_EFFECTS, workspace: WorkspaceRule::Prepared { query: "modulate_linear_int8_workspace_bytes" }, ..backend("cuda_backend::modulate_linear_int8", OpTag::ModulateLinear, W_INT8) },
-    KernelRow { activation: HALF, workspace: WorkspaceRule::Prepared { query: "gate_residual_workspace_bytes" }, ..backend("cuda_backend::gate_residual", OpTag::GateResidual, NO_W) },
+    KernelRow { workspace: WorkspaceRule::Prepared { query: "gate_residual_workspace_bytes" }, ..backend("cuda_backend::gate_residual", OpTag::GateResidual, NO_W) },
     KernelRow { activation: DTypeMask::ANY, ..backend("cuda_backend::concat", OpTag::Concat, NO_W) },
     KernelRow { activation: DTypeMask::ANY, ..backend("cuda_backend::pad", OpTag::Pad, NO_W) },
     KernelRow { activation: DTypeMask::ANY, layouts: LayoutMask::NCHW, ..backend("cuda_backend::upsample_nearest_2x", OpTag::UpsampleNearest2x, NO_W) },
@@ -600,6 +637,12 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     cpu("cpu_ref_bmm_nt", OpTag::BmmNT, EXACT),
     cpu("cpu_ref_scale_softmax_rows", OpTag::ScaleSoftmaxRows, EXACT),
     cpu("cpu_ref_aim_gate_fuse", OpTag::AimGateFuse, EXACT),
+    cpu("cpu_ref_quick_gelu", OpTag::QuickGelu, EXACT),
+    KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_expand", OpTag::Expand, EXACT) },
+    cpu("cpu_ref_scale_by", OpTag::ScaleBy, EXACT),
+    KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_shard_sequence", OpTag::ShardSequence, EXACT) },
+    KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_gather_sequence", OpTag::GatherSequence, EXACT) },
+    cpu("cpu_ref_moe", OpTag::Moe, EXACT),
 ];
 
 /// Select one kernel from [`KERNEL_TABLE`] for `node` on `target`, enforcing every independent
@@ -1008,10 +1051,11 @@ mod tests {
                         SmMask::ALL_CUDA
                     };
                     assert_eq!(row.sm_mask, expected_sm, "'{id}' SM mask");
-                    // A backend lowering must not shadow a registry row for the same op and dtype.
+                    // A backend lowering must not shadow a registry row for the same op, dtype, and head_dim.
                     let shadows = |r: &&KernelRow| {
                         matches!(r.source, KernelSource::Sidecar | KernelSource::CublasLt)
                             && r.op_tag == row.op_tag
+                            && r.head_dim.overlaps(row.head_dim)
                             && dtypes
                                 .iter()
                                 .any(|&d| r.activation.contains(d) && row.activation.contains(d))

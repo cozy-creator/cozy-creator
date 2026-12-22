@@ -1010,7 +1010,11 @@ impl<'a, H: ComputeHost> Request<'a, H> {
 
     /// Eagerly enqueue a typed child operation (`cr-434` §8), returning immediately without running inline.
     pub fn spawn<I: Serialize, O: DeserializeOwned + 'a>(&mut self, op: Operation<I, O>, args: I) -> Child<'a, O> {
-        let id = self.host.next_child_id();
+        let id = self
+            .host
+            .child_dispatcher()
+            .and_then(|d| d.next_call_index())
+            .unwrap_or_else(|| self.host.next_child_id());
         let cancel = self.host.request_spec().cancel_token();
         spawn_via_dispatcher(id, op, args, &cancel, self.host.child_dispatcher(), self.host.wait_permit())
     }
@@ -1034,7 +1038,7 @@ impl<B: ExecBackend> LocalComputeHost<B> {
             spec,
             backend,
             plan_cache: BTreeMap::new(),
-            next_child_seq: 1,
+            next_child_seq: 0,
             dispatcher: None,
             wait_permit: None,
         }
@@ -1068,11 +1072,7 @@ impl<B: ExecBackend> ComputeHost for LocalComputeHost<B> {
     }
 
     fn next_child_id(&mut self) -> u64 {
-        let id = self
-            .spec
-            .request_id
-            .saturating_mul(1000)
-            .saturating_add(self.next_child_seq);
+        let id = self.next_child_seq;
         self.next_child_seq = self.next_child_seq.saturating_add(1);
         id
     }

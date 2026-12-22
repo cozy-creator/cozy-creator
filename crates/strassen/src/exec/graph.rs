@@ -983,6 +983,97 @@ pub struct AttentionParams {
     pub scale: Option<CanonicalF32>,
 }
 
+/// Exact unpadded global query/key lengths carried on a sequence-parallel attention node (`A14`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct UlyssesAttnMeta {
+    pub global_seq_q: usize,
+    pub global_seq_kv: usize,
+}
+
+/// FFN activation inside [`OpKind::Moe`] (`A15`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FfnAct {
+    Silu,
+    Gelu,
+    GeluErf,
+    SwiGlu,
+    GeGlu,
+    Relu2,
+}
+
+/// Router probability scoring rule inside [`Router`] (`A15`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouterScore {
+    Softmax,
+    Sigmoid,
+}
+
+/// Router precision, scoring, renormalization, and combine dtype contract (`A15`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Router {
+    pub dtype: DType,
+    pub score: RouterScore,
+    pub renorm: bool,
+    pub combine: DType,
+}
+
+impl Default for Router {
+    fn default() -> Self {
+        Self {
+            dtype: DType::F32,
+            score: RouterScore::Softmax,
+            renorm: true,
+            combine: DType::F32,
+        }
+    }
+}
+
+/// Weight-key naming convention for [`Moe`] (`A15`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MoeKeys {
+    pub router: String,
+    pub expert_prefix: String,
+    pub shared_prefix: Option<String>,
+    pub gate_proj: String,
+    pub up_proj: String,
+    pub down_proj: String,
+}
+
+impl Default for MoeKeys {
+    fn default() -> Self {
+        Self {
+            router: "gate".to_owned(),
+            expert_prefix: "experts".to_owned(),
+            shared_prefix: Some("shared_experts".to_owned()),
+            gate_proj: "gate_proj".to_owned(),
+            up_proj: "up_proj".to_owned(),
+            down_proj: "down_proj".to_owned(),
+        }
+    }
+}
+
+/// Author-facing Mixture-of-Experts specification (`A15`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Moe {
+    pub experts: usize,
+    pub top_k: usize,
+    pub shared: usize,
+    pub hidden: usize,
+    pub act: FfnAct,
+    pub router: Router,
+    pub keys: MoeKeys,
+}
+
+/// Resolved weights for one routed or shared expert inside [`OpKind::Moe`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MoeExpertWeights {
+    pub gate_proj: Option<WeightRef>,
+    pub up_proj: WeightRef,
+    pub down_proj: WeightRef,
+}
+
 /// Typed elementwise operation kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -998,6 +1089,10 @@ pub enum ElementwiseOp {
     Sigmoid,
     TwoSigmoid,
     GeluErf,
+    Clamp {
+        min: CanonicalF32,
+        max: CanonicalF32,
+    },
 }
 
 /// Normalization kind for explicit compound [`OpKind::Modulate`] and [`OpKind::ModulateLinear`]
@@ -1066,6 +1161,12 @@ pub enum OpTag {
     BmmNT,
     ScaleSoftmaxRows,
     AimGateFuse,
+    QuickGelu,
+    Expand,
+    ScaleBy,
+    ShardSequence,
+    GatherSequence,
+    Moe,
 }
 
 impl OpTag {
@@ -1111,6 +1212,12 @@ impl OpTag {
         Self::BmmNT,
         Self::ScaleSoftmaxRows,
         Self::AimGateFuse,
+        Self::QuickGelu,
+        Self::Expand,
+        Self::ScaleBy,
+        Self::ShardSequence,
+        Self::GatherSequence,
+        Self::Moe,
     ];
 
     #[inline]
@@ -1156,6 +1263,12 @@ impl OpTag {
             Self::BmmNT => "bmm_nt",
             Self::ScaleSoftmaxRows => "scale_softmax_rows",
             Self::AimGateFuse => "aim_gate_fuse",
+            Self::QuickGelu => "quick_gelu",
+            Self::Expand => "expand",
+            Self::ScaleBy => "scale_by",
+            Self::ShardSequence => "shard_sequence",
+            Self::GatherSequence => "gather_sequence",
+            Self::Moe => "moe",
         }
     }
 }
@@ -1209,11 +1322,14 @@ pub enum OpKind {
         k_weight: WeightRef,
     },
     /// Explicit fused F32-safe AdaLN modulation: `(1.0f + scale) * norm(x, eps) + shift` (`cr-428`).
+    /// Inputs are `[x, shift, scale]` (3 inputs) or `[x, scale]` (2 inputs, scale-only `A16`).
     Modulate {
         eps: CanonicalF32,
         norm_kind: NormKind,
         weight: Option<WeightRef>,
         bias: Option<WeightRef>,
+        #[serde(default)]
+        zero_centered: bool,
     },
     /// Explicit fused composite: AdaLN modulation + Linear projection (no fusion pass — D17, `cr-428`).
     /// Dispatches strictly by projection `weight.encoding` (`BF16`/`FP16` -> fused AdaLN + cuBLASLt;
@@ -1224,6 +1340,8 @@ pub enum OpKind {
         eps: CanonicalF32,
         norm_kind: NormKind,
         norm_weight: Option<WeightRef>,
+        #[serde(default)]
+        zero_centered: bool,
         weight: WeightRef,
         bias: Option<WeightRef>,
     },
@@ -1386,6 +1504,38 @@ pub enum OpKind {
     AimGateFuse {
         swapped: bool,
     },
+    /// Fused OpenAI CLIP QuickGELU (`x * sigmoid(1.702 * x)` without intermediate BF16 sigmoid store).
+    QuickGelu,
+    /// Explicit broadcast expansion (`A16`, replaces implicit cyclic broadcasts).
+    Expand {
+        target_shape: Vec<usize>,
+    },
+    /// Multiply tensor `x` by a bound scalar tensor `s` (`A1`, avoids recompiling per step).
+    ScaleBy,
+    /// Declare sequence-parallel partitioning along `axis` with exact logical `global_len` (`A14`).
+    ShardSequence {
+        axis: usize,
+        global_len: usize,
+    },
+    /// Gather sequence-parallel shards back to replicated tensor along `axis` (`A14`).
+    GatherSequence {
+        axis: usize,
+        global_len: usize,
+    },
+    /// Routed Mixture-of-Experts with optional shared experts (`A15`).
+    Moe {
+        experts: usize,
+        top_k: usize,
+        shared: usize,
+        in_features: usize,
+        hidden: usize,
+        act: FfnAct,
+        router: Router,
+        router_weight: WeightRef,
+        router_bias: Option<WeightRef>,
+        expert_weights: Vec<MoeExpertWeights>,
+        shared_weights: Vec<MoeExpertWeights>,
+    },
 }
 
 impl OpKind {
@@ -1432,6 +1582,12 @@ impl OpKind {
             Self::BmmNT => OpTag::BmmNT,
             Self::ScaleSoftmaxRows { .. } => OpTag::ScaleSoftmaxRows,
             Self::AimGateFuse { .. } => OpTag::AimGateFuse,
+            Self::QuickGelu => OpTag::QuickGelu,
+            Self::Expand { .. } => OpTag::Expand,
+            Self::ScaleBy => OpTag::ScaleBy,
+            Self::ShardSequence { .. } => OpTag::ShardSequence,
+            Self::GatherSequence { .. } => OpTag::GatherSequence,
+            Self::Moe { .. } => OpTag::Moe,
         }
     }
 
@@ -1452,6 +1608,14 @@ impl OpKind {
             | Self::DeformConv2d { weight, .. } => Some(weight),
             Self::ScaleSoftmaxRows { scales } => scales.as_ref(),
             Self::QkNormRope { q_weight, .. } => Some(q_weight),
+            Self::Moe {
+                expert_weights,
+                router_weight,
+                ..
+            } => expert_weights
+                .first()
+                .map(|e| &e.up_proj)
+                .or(Some(router_weight)),
             Self::Attention(_)
             | Self::RoPE { .. }
             | Self::GateResidual { .. }
@@ -1477,7 +1641,12 @@ impl OpKind {
             | Self::MulSpatialGate
             | Self::L2NormalizeRows { .. }
             | Self::BmmNT
-            | Self::AimGateFuse { .. } => None,
+            | Self::AimGateFuse { .. }
+            | Self::QuickGelu
+            | Self::Expand { .. }
+            | Self::ScaleBy
+            | Self::ShardSequence { .. }
+            | Self::GatherSequence { .. } => None,
         }
     }
 
@@ -1547,6 +1716,25 @@ impl OpKind {
                 out.push(k_weight);
             }
             Self::WeightH2D { weight, .. } | Self::WeightConst { weight } => out.push(weight),
+            Self::Moe {
+                router_weight,
+                router_bias,
+                expert_weights,
+                shared_weights,
+                ..
+            } => {
+                out.push(router_weight);
+                if let Some(b) = router_bias {
+                    out.push(b);
+                }
+                for ew in expert_weights.iter().chain(shared_weights.iter()) {
+                    if let Some(g) = &ew.gate_proj {
+                        out.push(g);
+                    }
+                    out.push(&ew.up_proj);
+                    out.push(&ew.down_proj);
+                }
+            }
             Self::Attention(_)
             | Self::RoPE { .. }
             | Self::GateResidual { .. }
@@ -1572,7 +1760,12 @@ impl OpKind {
             | Self::MulSpatialGate
             | Self::L2NormalizeRows { .. }
             | Self::BmmNT
-            | Self::AimGateFuse { .. } => {}
+            | Self::AimGateFuse { .. }
+            | Self::QuickGelu
+            | Self::Expand { .. }
+            | Self::ScaleBy
+            | Self::ShardSequence { .. }
+            | Self::GatherSequence { .. } => {}
         }
         out
     }
@@ -1595,11 +1788,14 @@ impl OpKind {
             | Self::GateResidual { .. }
             | Self::SiluMul
             | Self::Elementwise(_)
+            | Self::QuickGelu
+            | Self::ScaleBy
             | Self::Cast { .. }
             | Self::WeightH2D { .. }
             | Self::BlockEnter(_)
             | Self::BlockExit(_)
-            | Self::L2NormalizeRows { .. } => true,
+            | Self::L2NormalizeRows { .. }
+            | Self::Moe { .. } => true,
             Self::GroupNorm { .. }
             | Self::Attention(_)
             | Self::Conv2d { .. }
@@ -1610,6 +1806,9 @@ impl OpKind {
             | Self::Pad { .. }
             | Self::UpsampleNearest2x
             | Self::AllToAll { .. }
+            | Self::Expand { .. }
+            | Self::ShardSequence { .. }
+            | Self::GatherSequence { .. }
             | Self::WeightConst { .. }
             | Self::Permute { .. }
             | Self::PixelShuffle { .. }
@@ -1702,6 +1901,12 @@ pub struct OpNode {
     /// Opt-in runtime-owned Ulysses Sequence Parallelism flag (default `false`).
     #[serde(default)]
     pub sequence_parallel: bool,
+    /// Optional exact unpadded global sequence lengths for SP attention (`A14`).
+    #[serde(default)]
+    pub ulysses_meta: Option<UlyssesAttnMeta>,
+    /// True when this node consumes a sequence-partitioned value (`A14` bind rules).
+    #[serde(default)]
+    pub sequence_partitioned: bool,
 }
 
 /// Deterministic 256-bit structural fingerprint of a concrete [`OpGraph`] for plan caching.
@@ -1908,6 +2113,7 @@ impl CanonicalHasher {
                 norm_kind,
                 weight,
                 bias,
+                zero_centered,
             } => {
                 self.write_u32(eps.to_bits());
                 self.write_u8(match norm_kind {
@@ -1916,6 +2122,7 @@ impl CanonicalHasher {
                 });
                 self.write_opt_weight(weight.as_ref());
                 self.write_opt_weight(bias.as_ref());
+                self.write_u8(u8::from(*zero_centered));
             }
             OpKind::ModulateLinear {
                 in_features,
@@ -1923,6 +2130,7 @@ impl CanonicalHasher {
                 eps,
                 norm_kind,
                 norm_weight,
+                zero_centered,
                 weight,
                 bias,
             } => {
@@ -1934,6 +2142,7 @@ impl CanonicalHasher {
                     NormKind::RmsNorm => 2,
                 });
                 self.write_opt_weight(norm_weight.as_ref());
+                self.write_u8(u8::from(*zero_centered));
                 self.write_weight_ref(weight);
                 self.write_opt_weight(bias.as_ref());
             }
@@ -2001,6 +2210,11 @@ impl CanonicalHasher {
                 ElementwiseOp::Sigmoid => self.write_u8(9),
                 ElementwiseOp::TwoSigmoid => self.write_u8(10),
                 ElementwiseOp::GeluErf => self.write_u8(11),
+                ElementwiseOp::Clamp { min, max } => {
+                    self.write_u8(12);
+                    self.write_u32(min.to_bits());
+                    self.write_u32(max.to_bits());
+                }
             },
             OpKind::Cast { target } => self.write_str(target.as_str()),
             OpKind::Reshape { target_shape } => {
@@ -2164,6 +2378,66 @@ impl CanonicalHasher {
             OpKind::L2NormalizeRows { eps } => self.write_u32(eps.to_bits()),
             OpKind::ScaleSoftmaxRows { scales } => self.write_opt_weight(scales.as_ref()),
             OpKind::AimGateFuse { swapped } => self.write_u8(u8::from(*swapped)),
+            OpKind::QuickGelu | OpKind::ScaleBy => {}
+            OpKind::Expand { target_shape } => {
+                self.write_usize(target_shape.len());
+                for &d in target_shape {
+                    self.write_usize(d);
+                }
+            }
+            OpKind::ShardSequence { axis, global_len }
+            | OpKind::GatherSequence { axis, global_len } => {
+                self.write_usize(*axis);
+                self.write_usize(*global_len);
+            }
+            OpKind::Moe {
+                experts,
+                top_k,
+                shared,
+                in_features,
+                hidden,
+                act,
+                router,
+                router_weight,
+                router_bias,
+                expert_weights,
+                shared_weights,
+            } => {
+                self.write_usize(*experts);
+                self.write_usize(*top_k);
+                self.write_usize(*shared);
+                self.write_usize(*in_features);
+                self.write_usize(*hidden);
+                self.write_u8(match act {
+                    FfnAct::Silu => 1,
+                    FfnAct::Gelu => 2,
+                    FfnAct::GeluErf => 3,
+                    FfnAct::SwiGlu => 4,
+                    FfnAct::GeGlu => 5,
+                    FfnAct::Relu2 => 6,
+                });
+                self.write_str(router.dtype.as_str());
+                self.write_u8(match router.score {
+                    RouterScore::Softmax => 1,
+                    RouterScore::Sigmoid => 2,
+                });
+                self.write_u8(u8::from(router.renorm));
+                self.write_str(router.combine.as_str());
+                self.write_weight_ref(router_weight);
+                self.write_opt_weight(router_bias.as_ref());
+                self.write_usize(expert_weights.len());
+                for ew in expert_weights {
+                    self.write_opt_weight(ew.gate_proj.as_ref());
+                    self.write_weight_ref(&ew.up_proj);
+                    self.write_weight_ref(&ew.down_proj);
+                }
+                self.write_usize(shared_weights.len());
+                for ew in shared_weights {
+                    self.write_opt_weight(ew.gate_proj.as_ref());
+                    self.write_weight_ref(&ew.up_proj);
+                    self.write_weight_ref(&ew.down_proj);
+                }
+            }
         }
     }
 
@@ -2223,6 +2497,19 @@ impl OpGraph {
         self.nodes
             .iter()
             .any(|n| n.sequence_parallel && matches!(n.op, OpKind::Attention(_)))
+    }
+
+    /// Returns `true` when the graph contains any sequence-partitioning op (`ShardSequence` /
+    /// `GatherSequence` / SP attention).
+    pub fn has_sequence_partition_ops(&self) -> bool {
+        self.nodes.iter().any(|n| {
+            n.sequence_parallel
+                || n.sequence_partitioned
+                || matches!(
+                    n.op,
+                    OpKind::ShardSequence { .. } | OpKind::GatherSequence { .. }
+                )
+        })
     }
     /// One physical transfer per value, in first-return order.
     pub(crate) fn unique_outputs(&self) -> impl Iterator<Item = ValId> + '_ {
@@ -2315,6 +2602,15 @@ impl OpGraph {
                 None => h.write_u8(0),
             }
             h.write_u8(u8::from(node.sequence_parallel));
+            match node.ulysses_meta {
+                Some(m) => {
+                    h.write_u8(1);
+                    h.write_usize(m.global_seq_q);
+                    h.write_usize(m.global_seq_kv);
+                }
+                None => h.write_u8(0),
+            }
+            h.write_u8(u8::from(node.sequence_partitioned));
         }
 
         h.finish()
@@ -2369,6 +2665,12 @@ impl GraphBuilder {
         self.ulysses_rank = rank_cfg;
     }
 
+    /// Return the currently configured Ulysses rank topology for the graph being recorded.
+    #[inline]
+    pub fn ulysses_rank(&self) -> UlyssesRankConfig {
+        self.ulysses_rank
+    }
+
     /// Toggle runtime-owned Ulysses sequence parallelism on a previously recorded node.
     pub fn set_node_sequence_parallel(&mut self, node_id: NodeId, enabled: bool) {
         if let Some(node) = self.nodes.get_mut(node_id.index()) {
@@ -2376,6 +2678,31 @@ impl GraphBuilder {
         } else {
             self.record_error(format!("unknown node {node_id} for set_node_sequence_parallel"));
         }
+    }
+
+    /// Attach exact unpadded global query/key lengths to a recorded sequence-parallel attention node.
+    pub fn set_node_ulysses_meta(&mut self, node_id: NodeId, meta: UlyssesAttnMeta) {
+        if let Some(node) = self.nodes.get_mut(node_id.index()) {
+            node.ulysses_meta = Some(meta);
+        } else {
+            self.record_error(format!("unknown node {node_id} for set_node_ulysses_meta"));
+        }
+    }
+
+    /// Mark a recorded node as operating on a sequence-partitioned activation (`A14`).
+    pub fn set_node_sequence_partitioned(&mut self, node_id: NodeId, partitioned: bool) {
+        if let Some(node) = self.nodes.get_mut(node_id.index()) {
+            node.sequence_partitioned = partitioned;
+        } else {
+            self.record_error(format!(
+                "unknown node {node_id} for set_node_sequence_partitioned"
+            ));
+        }
+    }
+
+    /// Index of the most recently pushed [`OpNode`], if any.
+    pub fn last_node_id(&self) -> Option<NodeId> {
+        self.nodes.last().map(|n| n.id)
     }
 
     fn record_error(&mut self, msg: impl Into<String>) {
@@ -2468,6 +2795,8 @@ impl GraphBuilder {
             state_out: Vec::new(),
             block: Some(id),
             sequence_parallel: false,
+            ulysses_meta: None,
+            sequence_partitioned: false,
         });
         self.open_blocks.push(OpenBlock {
             id,
@@ -2507,6 +2836,8 @@ impl GraphBuilder {
             state_out: Vec::new(),
             block: Some(block),
             sequence_parallel: false,
+            ulysses_meta: None,
+            sequence_partitioned: false,
         });
         let mut weight_bytes: u64 = 0;
         let weights: Vec<WeightRef> = open.weights.into_values().collect();
@@ -2616,6 +2947,8 @@ impl GraphBuilder {
             state_out,
             block,
             sequence_parallel: false,
+            ulysses_meta: None,
+            sequence_partitioned: false,
         });
         outputs
     }
@@ -2726,6 +3059,7 @@ impl GraphBuilder {
                 norm_kind,
                 weight,
                 bias,
+                zero_centered: false,
             },
             vec![x, shift, scale],
             vec![(format!("{name}.out"), out_desc)],
@@ -2835,6 +3169,36 @@ impl GraphBuilder {
         let out = self.attention(name, q, k, v, params, precision, state_reads, state_updates);
         if let Some(last) = self.nodes.last_mut() {
             last.sequence_parallel = true;
+            last.sequence_partitioned = true;
+        }
+        out
+    }
+
+    /// Record an [`OpKind::Attention`] node opted into Ulysses Sequence Parallelism with explicit
+    /// unpadded global query/key lengths (`global_seq_q`, `global_seq_kv`) so uneven shards never
+    /// leak padded keys into softmax (`cr-444` P0-4, `A14`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_sequence_parallel_with_global_seq(
+        &mut self,
+        name: impl Into<String>,
+        q: ValId,
+        k: ValId,
+        v: ValId,
+        params: AttentionParams,
+        global_seq_q: usize,
+        global_seq_kv: usize,
+        precision: PrecisionReq,
+        state_reads: &[StateId],
+        state_updates: &[StateId],
+    ) -> ValId {
+        let out = self.attention(name, q, k, v, params, precision, state_reads, state_updates);
+        if let Some(last) = self.nodes.last_mut() {
+            last.sequence_parallel = true;
+            last.sequence_partitioned = true;
+            last.ulysses_meta = Some(UlyssesAttnMeta {
+                global_seq_q,
+                global_seq_kv,
+            });
         }
         out
     }

@@ -486,16 +486,22 @@ impl<'a> RunCtx<'a> {
     #[inline] pub fn child_dispatcher(&self) -> Option<&Arc<dyn ChildDispatcher>> { self.child_dispatcher.as_ref() }
     #[inline] pub fn wait_permit(&self) -> Option<&Arc<dyn ChildWaitPermit>> { self.wait_permit.as_ref() }
     /// Release the parent worker's exclusive GPU/compute permit before parking on a child wait.
-    pub fn suspend_for_child_wait(&self) -> PermitReleaseGuard {
-        self.wait_permit
-            .as_deref()
-            .map(|p| p.suspend_for_child_wait())
-            .or_else(|| self.child_dispatcher.as_deref().and_then(|d| d.wait_permit()).map(|p| p.suspend_for_child_wait()))
-            .unwrap_or_else(PermitReleaseGuard::noop)
+    pub fn suspend_for_child_wait(&self) -> strassen::author::AuthorResult<PermitReleaseGuard> {
+        if let Some(p) = self.wait_permit.as_deref() {
+            return p.suspend_for_child_wait();
+        }
+        if let Some(p) = self.child_dispatcher.as_deref().and_then(|d| d.wait_permit()) {
+            return p.suspend_for_child_wait();
+        }
+        Ok(PermitReleaseGuard::noop())
     }
     /// Eagerly enqueue a typed child operation via the wired [`ChildDispatcher`] (`cr-434` §8).
     pub fn spawn<I: Serialize, O: DeserializeOwned + 'a>(&mut self, op: Operation<I, O>, args: I) -> Child<'a, O> {
-        let idx = self.next_child_index.fetch_add(1, Ordering::Relaxed);
+        let idx = self
+            .child_dispatcher
+            .as_deref()
+            .and_then(|d| d.next_call_index())
+            .unwrap_or_else(|| self.next_child_index.fetch_add(1, Ordering::Relaxed));
         spawn_via_dispatcher(idx, op, args, &self.cancel_token, self.child_dispatcher.as_deref(), self.wait_permit.clone())
     }
 

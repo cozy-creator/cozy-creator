@@ -1523,6 +1523,28 @@ fn collect_op_weights<'a>(
         OpKind::ScaleSoftmaxRows { scales: Some(s) } => {
             out.push((s, vec![in0().get(1).copied().unwrap_or(0), 1, 1]))
         }
+        OpKind::Moe {
+            experts,
+            in_features,
+            hidden,
+            router_weight,
+            router_bias,
+            expert_weights,
+            shared_weights,
+            ..
+        } => {
+            out.push((router_weight, vec![*experts, *in_features]));
+            if let Some(b) = router_bias {
+                out.push((b, vec![*experts]));
+            }
+            for ew in expert_weights.iter().chain(shared_weights.iter()) {
+                if let Some(g) = &ew.gate_proj {
+                    out.push((g, vec![*hidden, *in_features]));
+                }
+                out.push((&ew.up_proj, vec![*hidden, *in_features]));
+                out.push((&ew.down_proj, vec![*in_features, *hidden]));
+            }
+        }
         _ => {}
     }
 }

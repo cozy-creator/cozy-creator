@@ -31,27 +31,36 @@ const CTX_LORA_ADAPTER_NAME: &str = "__ctx_loras__";
 const DEFAULT_FALLBACK_VRAM_BYTES: u64 = 24 * 1024 * 1024 * 1024;
 const DEFAULT_TEXT_MAX_TOKENS: usize = 512;
 
-struct NoopWake;
+struct ThreadWake(std::thread::Thread);
 
-impl Wake for NoopWake {
-    fn wake(self: Arc<Self>) {}
+impl Wake for ThreadWake {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
 }
 
 fn block_on<F: Future>(fut: F) -> F::Output {
-    let waker = Waker::from(Arc::new(NoopWake));
+    let waker = Waker::from(Arc::new(ThreadWake(std::thread::current())));
     let mut cx = Context::from_waker(&waker);
     let mut fut = pin!(fut);
     loop {
-        if let Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
-            return v;
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(v) => return v,
+            Poll::Pending => std::thread::park(),
         }
-        std::thread::yield_now();
     }
 }
 
 fn map_author_error(err: AuthorError) -> ModelError {
     match err {
         AuthorError::Cancelled | AuthorError::Exec(ExecError::Cancelled) => ModelError::Cancelled,
+        AuthorError::ChildCancelled { call_index } => {
+            ModelError::Execution(format!("child operation {call_index} cancelled"))
+        }
         AuthorError::Strassen(e) => ModelError::from(e),
         other => ModelError::Execution(other.to_string()),
     }
@@ -535,5 +544,53 @@ mod tests {
             vec![1.0, 2.0, 3.0, 4.0],
             "reopening session B with no adapters must clear prior session A overlay"
         );
+    }
+
+    #[test]
+    fn parking_block_on_wakes_cleanly_and_child_cancelled_never_cancels_parent() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        // 1. Verify parking `block_on` parks the thread until woken by a background thread.
+        struct DelayedReady {
+            ready: Arc<AtomicBool>,
+            waker: Arc<Mutex<Option<Waker>>>,
+        }
+        impl Future for DelayedReady {
+            type Output = u32;
+            fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<u32> {
+                if self.ready.load(Ordering::Acquire) {
+                    return Poll::Ready(77);
+                }
+                *self.waker.lock().unwrap() = Some(cx.waker().clone());
+                if self.ready.load(Ordering::Acquire) {
+                    Poll::Ready(77)
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+        let ready = Arc::new(AtomicBool::new(false));
+        let waker_slot: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+        let (r2, w2) = (Arc::clone(&ready), Arc::clone(&waker_slot));
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            r2.store(true, Ordering::Release);
+            if let Some(w) = w2.lock().unwrap().take() {
+                w.wake();
+            }
+        });
+        assert_eq!(block_on(DelayedReady { ready, waker: waker_slot }), 77);
+        t.join().unwrap();
+
+        // 2. ChildCancelled must NOT map to ModelError::Cancelled (only parent Cancelled does).
+        assert!(matches!(
+            map_author_error(AuthorError::Cancelled),
+            ModelError::Cancelled
+        ));
+        assert!(matches!(
+            map_author_error(AuthorError::ChildCancelled { call_index: 3 }),
+            ModelError::Execution(ref msg) if msg.contains("child operation 3 cancelled")
+        ));
     }
 }

@@ -129,6 +129,27 @@ pub fn qwen_image_vae_decode_raw<'g>(net: &Net<'g>, latent: Value<'g>, cfg: &Qwe
 /// and decode into `[N, out_channels, H, W]` pixels.
 pub fn qwen_image_vae_decode<'g>(net: &Net<'g>, latent: Value<'g>, cfg: &QwenImageVaeConfig) -> AuthorResult<Value<'g>> {
     validate_cfg(net, latent, cfg, "qwen_image_vae_decode")?;
+    let [_, z_c, h_lat, w_lat] = shape_nchw(net, latent, "qwen_image_vae_decode")?;
+    if z_c != cfg.z_dim || h_lat == 0 || w_lat == 0 {
+        return Err(AuthorError::InvalidShape {
+            op: "qwen_image_vae_decode".to_owned(),
+            detail: format!(
+                "expected [N, {}, H>0, W>0], got C={z_c}, {h_lat}x{w_lat}",
+                cfg.z_dim
+            ),
+        });
+    }
+    if cfg.latents_mean.len() != cfg.z_dim || cfg.latents_std.len() != cfg.z_dim {
+        return Err(AuthorError::InvalidShape {
+            op: "qwen_image_vae_decode".to_owned(),
+            detail: format!(
+                "latents_mean ({}) and latents_std ({}) must match z_dim ({})",
+                cfg.latents_mean.len(),
+                cfg.latents_std.len(),
+                cfg.z_dim
+            ),
+        });
+    }
     let denorm = affine_channels(net, latent, &cfg.latents_mean, &cfg.latents_std, false)?;
     qwen_image_vae_decode_raw(net, denorm, cfg)
 }
@@ -246,12 +267,37 @@ fn dup_up_3d<'g>(net: &Net<'g>, x: Value<'g>, ic: usize, oc: usize, ft: usize, f
 
 fn affine_channels<'g>(net: &Net<'g>, x: Value<'g>, mean: &[f32], std: &[f32], norm: bool) -> AuthorResult<Value<'g>> {
     let [_, c, _, _] = shape_nchw(net, x, "affine_channels")?;
-    if mean.iter().all(|&m| m.abs() <= 1e-9) && std.iter().all(|&s| (s - 1.0).abs() <= 1e-9) { return Ok(x); }
-    let ch0 = net.slice(x, 1, 0, 1)?;
+    if mean.len() != c || std.len() != c {
+        return Err(AuthorError::InvalidShape {
+            op: "affine_channels".to_owned(),
+            detail: format!(
+                "channel stats mismatch: input has {c} channels, mean.len()={}, std.len()={}",
+                mean.len(),
+                std.len()
+            ),
+        });
+    }
+    if mean.iter().any(|v| !v.is_finite()) || std.iter().any(|&v| !v.is_finite() || v == 0.0) {
+        return Err(AuthorError::InvalidOp {
+            op: "affine_channels".to_owned(),
+            detail: "latents_mean must be finite and latents_std must be finite and non-zero"
+                .to_owned(),
+        });
+    }
+    if mean.iter().all(|&m| m.abs() <= 1e-9) && std.iter().all(|&s| (s - 1.0).abs() <= 1e-9) {
+        return Ok(x);
+    }
+    let orig_dt = net.dtype(x)?;
+    let xf = if orig_dt == strassen::DType::F32 {
+        x
+    } else {
+        net.cast(x, strassen::DType::F32)?
+    };
+    let ch0 = net.slice(xf, 1, 0, 1)?;
     let ones_1 = net.two_sigmoid(net.scale(ch0, 0.0)?)?;
     let mut parts = Vec::with_capacity(c);
     for idx in 0..c {
-        let mut ch = if idx == 0 { ch0 } else { net.slice(x, 1, idx, 1)? };
+        let mut ch = if idx == 0 { ch0 } else { net.slice(xf, 1, idx, 1)? };
         let (m, s) = (mean[idx], std[idx]);
         if norm {
             if m.abs() > 1e-9 { ch = net.add(ch, net.scale(ones_1, -m)?)?; }
@@ -262,7 +308,12 @@ fn affine_channels<'g>(net: &Net<'g>, x: Value<'g>, mean: &[f32], std: &[f32], n
         }
         parts.push(ch);
     }
-    net.concat(&parts, 1)
+    let out = net.concat(&parts, 1)?;
+    if orig_dt == strassen::DType::F32 {
+        Ok(out)
+    } else {
+        net.cast(out, orig_dt)
+    }
 }
 
 #[cfg(test)]
@@ -303,6 +354,63 @@ mod tests {
             let lat = TensorDesc::new(vec![1, cfg.z_dim, hp / s, wp / s], DType::Bf16, Layout::Nchw);
             let dec = Net::record(&[("latent", lat)], &r, |n, xs| qwen_image_vae_decode(n, xs[0], cfg)).unwrap();
             check(&dec, &[1, cfg.out_channels, hp, wp]);
+        }
+    }
+
+    #[test]
+    fn qwen_image_vae_denorm_validates_63_64_65_channel_bounds() {
+        let r = MemoryWeightResolver::new();
+        let mean_64 = vec![0.25_f32; 64];
+        let std_64 = vec![1.5_f32; 64];
+
+        // 64 channels with 64-element stats records cleanly.
+        let ok_64 = Net::record(
+            &[("z", TensorDesc::new(vec![1, 64, 2, 2], DType::Bf16, Layout::Nchw))],
+            &r,
+            |n, xs| affine_channels(n, xs[0], &mean_64, &std_64, false),
+        );
+        assert!(ok_64.is_ok(), "64-channel denorm must succeed");
+
+        // 63 and 65 channels against 64-element stats must return InvalidShape (never panic!).
+        for bad_c in [63usize, 65] {
+            let err = Net::record(
+                &[("z", TensorDesc::new(vec![1, bad_c, 2, 2], DType::Bf16, Layout::Nchw))],
+                &r,
+                |n, xs| affine_channels(n, xs[0], &mean_64, &std_64, false),
+            )
+            .expect_err("channel mismatch must refuse before indexing");
+            assert!(
+                matches!(err, AuthorError::InvalidShape { .. }),
+                "bad_c={bad_c}: got {err:?}"
+            );
+        }
+
+        // Decode entry point also validates z_dim before affine_channels (63 and 65 rejected!).
+        let cfg_64 = QwenImageVaeConfig {
+            variant: QwenImageVaeVariant::Custom,
+            in_channels: 3,
+            out_channels: 3,
+            z_dim: 64,
+            base_dim: 4,
+            decoder_base_dim: 4,
+            dim_mult: vec![1, 2],
+            num_res_blocks: 1,
+            temperal_downsample: vec![false],
+            is_residual: false,
+            conv_weights_2d: true,
+            patch_size: None,
+            norm_eps: QWEN2_VAE_RMS_NORM_EPS,
+            latents_mean: mean_64,
+            latents_std: std_64,
+        };
+        for bad_c in [63usize, 65] {
+            let err = Net::record(
+                &[("z", TensorDesc::new(vec![1, bad_c, 2, 2], DType::Bf16, Layout::Nchw))],
+                &r,
+                |n, xs| qwen_image_vae_decode(n, xs[0], &cfg_64),
+            )
+            .expect_err("qwen_image_vae_decode must reject mismatched z_dim before affine");
+            assert!(matches!(err, AuthorError::InvalidShape { .. }));
         }
     }
 }

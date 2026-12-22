@@ -319,14 +319,14 @@ impl AuthorSession {
             ),
             plan_cache_hits: 0,
             plan_cache_misses: 0,
-            next_child_seq: 1,
+            next_child_seq: 0,
         }
     }
 
     /// Rebind request grant and cancellation scope before admitting a new request (`cr-434` §9).
     pub fn set_request_spec(&mut self, spec: RequestSpec) {
         self.spec = spec;
-        self.next_child_seq = 1;
+        self.next_child_seq = 0;
     }
 
     #[inline]
@@ -598,11 +598,7 @@ impl ComputeHost for AuthorSession {
     }
 
     fn next_child_id(&mut self) -> u64 {
-        let id = self
-            .spec
-            .request_id
-            .saturating_mul(1000)
-            .saturating_add(self.next_child_seq);
+        let id = self.next_child_seq;
         self.next_child_seq = self.next_child_seq.saturating_add(1);
         id
     }

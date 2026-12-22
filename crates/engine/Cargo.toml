@@ -52,7 +52,6 @@ jiff.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 varena.workspace = true
-strassen = { path = "../strassen" }
 strassen-kernels.workspace = true
 strassen-media.workspace = true
 

@@ -124,7 +124,7 @@ fn apply_clip_activation<'g>(
     act: ClipActivation,
 ) -> AuthorResult<Value<'g>> {
     match act {
-        ClipActivation::QuickGelu => net.mul(x, net.sigmoid(net.scale(x, 1.702)?)?),
+        ClipActivation::QuickGelu => net.quick_gelu(x),
         ClipActivation::GeluErf => net.gelu_erf(x),
         ClipActivation::GeluTanh => net.gelu(x),
     }
@@ -227,5 +227,39 @@ mod tests {
                 bind_cuda_plan(&graph, plan).expect("every ClipText op binds on sm_120");
             }
         }
+    }
+
+    #[test]
+    fn clip_quick_gelu_matches_clip_rs_bf16_bit_exact() {
+        use std::collections::BTreeMap;
+        use strassen::author::{decode_f32_slice, encode_f32_slice};
+        use strassen::exec::{LiveExecBackend, compile_plan_ladder, execute_plan};
+        use strassen::{Engine, SmArch};
+
+        let r = MemoryWeightResolver::new();
+        let g = Net::record(
+            &[("x", TensorDesc::contiguous(vec![1], DType::Bf16))],
+            &r,
+            |net, xs| apply_clip_activation(net, xs[0], ClipActivation::QuickGelu),
+        )
+        .unwrap();
+        let budget = HardwareBudget {
+            usable_vram_bytes: 1 << 30,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let plan = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget)
+            .unwrap()
+            .primary()
+            .unwrap()
+            .clone();
+        let mut backend = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
+        let in_bytes = encode_f32_slice(&[0.8125], DType::Bf16).unwrap();
+        let out = execute_plan(&g, &plan, &mut backend, &BTreeMap::from([(g.inputs[0], in_bytes)]))
+            .unwrap();
+        let got = decode_f32_slice(&out.outputs[&g.outputs[0]], DType::Bf16).unwrap();
+        assert_eq!(got, vec![0.6484375]);
     }
 }

@@ -106,9 +106,31 @@ pub fn istft(stft: &StftOutput, n_fft: usize, win_length: usize, hop_length: usi
         for n in 0..n_fft { acc[fi * hop_length + n] += re[n] * win[n]; win_sq[fi * hop_length + n] += win[n] * win[n]; }
     }
     let pad = if center { n_fft / 2 } else { 0 };
-    if raw_len < 2 * pad { return Err(Error::Config("istft output shorter than center padding".into())); }
-    let mut out: Vec<f32> = (pad..raw_len - pad).map(|i| if win_sq[i] > 1e-11 { (acc[i] / win_sq[i]) as f32 } else { 0.0 }).collect();
-    if let Some(len) = target_len { out.resize(len, 0.0); }
+    if raw_len < 2 * pad {
+        return Err(Error::Config("istft output shorter than center padding".into()));
+    }
+    let (start, end, extra_zeros) = match target_len {
+        Some(len) => {
+            let avail = raw_len - pad;
+            let take = len.min(avail);
+            (pad, pad + take, len - take)
+        }
+        None => (pad, raw_len - pad, 0),
+    };
+    let mut out = Vec::with_capacity((end - start) + extra_zeros);
+    for i in start..end {
+        if win_sq[i] <= 1e-11 {
+            return Err(Error::Config(format!(
+                "istft NOLA condition violated at sample {} (window_sum_sq={})",
+                i - start,
+                win_sq[i]
+            )));
+        }
+        out.push((acc[i] / win_sq[i]) as f32);
+    }
+    if extra_zeros > 0 {
+        out.resize(out.len() + extra_zeros, 0.0);
+    }
     Ok(out)
 }
 
@@ -242,5 +264,35 @@ mod tests {
         normalize_lufs(&mut [&mut l, &mut r], 48_000, -14.0, Some(-1.0)).unwrap();
         assert!((integrated_lufs(&[&l, &r], 48_000).unwrap() - (-14.0)).abs() < 0.15);
         assert!(normalize_peak(&mut l, -1.0).unwrap() > 0.0 && (peak_amplitude(&l) - 10.0f32.powf(-1.0 / 20.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn istft_reconstructs_final_partial_hop_impulses_and_rejects_nola_violation() {
+        // Matches `audio-repro.sh` (cr-444 Standards #6 & §10): unit impulse at the final sample
+        // `n - 1` for `n = 1600` (exact hop multiple), `1601` (+1 sample), and `1759` (hop - 1).
+        for n in [1600usize, 1601, 1759] {
+            let mut sig = vec![0.0_f32; n];
+            sig[n - 1] = 1.0;
+            let stft = stft_complex(&sig, 1024, 1024, 160, true, StftPadMode::Reflect).unwrap();
+            let recon = istft(&stft, 1024, 1024, 160, true, Some(n)).unwrap();
+            assert_eq!(recon.len(), n);
+            let max_err = sig
+                .iter()
+                .zip(&recon)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                (recon[n - 1] - 1.0).abs() < 1e-4 && max_err < 1e-4,
+                "n={n}: recon[n-1]={}, max_err={max_err}",
+                recon[n - 1]
+            );
+        }
+
+        // Uncovered interior NOLA hole (hop > win_length -> zero window_sum_sq in gap) must error.
+        let sig = vec![0.25_f32; 512];
+        let stft = stft_complex(&sig, 64, 16, 48, true, StftPadMode::Reflect).unwrap();
+        let err = istft(&stft, 64, 16, 48, true, Some(sig.len()))
+            .expect_err("NOLA hole must return Error::Config");
+        assert!(err.to_string().contains("NOLA"), "{err}");
     }
 }

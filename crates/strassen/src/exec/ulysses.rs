@@ -194,9 +194,50 @@ impl UlyssesShardPlan {
     pub fn from_local_attention(
         rank_cfg: UlyssesRankConfig, local_seq_q: usize, local_seq_kv: usize, heads: usize, kv_heads: usize, head_dim: usize,
     ) -> Result<Self, PlanError> {
+        Self::from_local_attention_with_global(rank_cfg, local_seq_q, local_seq_kv, None, None, heads, kv_heads, head_dim)
+    }
+
+    /// Reconstruct a [`UlyssesShardPlan`] using explicit unpadded global sequence lengths when
+    /// provided (`cr-444` P0-4 / `A14`), validating exact padded-shard consistency and never
+    /// confusing `valid_tokens + pad` with all-valid tokens.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_local_attention_with_global(
+        rank_cfg: UlyssesRankConfig,
+        local_seq_q: usize,
+        local_seq_kv: usize,
+        global_seq_q: Option<usize>,
+        global_seq_kv: Option<usize>,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+    ) -> Result<Self, PlanError> {
         rank_cfg.validate()?;
-        let sq = local_seq_q.checked_mul(rank_cfg.world_size).ok_or_else(|| PlanError::ArithmeticOverflow { context: "global_seq_q".into() })?;
-        let sk = local_seq_kv.checked_mul(rank_cfg.world_size).ok_or_else(|| PlanError::ArithmeticOverflow { context: "global_seq_kv".into() })?;
+        let padded_q = local_seq_q.checked_mul(rank_cfg.world_size).ok_or_else(|| PlanError::ArithmeticOverflow { context: "global_seq_q".into() })?;
+        let padded_kv = local_seq_kv.checked_mul(rank_cfg.world_size).ok_or_else(|| PlanError::ArithmeticOverflow { context: "global_seq_kv".into() })?;
+        let sq = match global_seq_q {
+            Some(gq) => {
+                if gq == 0 || gq > padded_q || gq.checked_next_multiple_of(rank_cfg.world_size) != Some(padded_q) {
+                    return Err(PlanError::InvalidGraph(format!(
+                        "SP attention global_seq_q={gq} disagrees with local_seq_q={local_seq_q} on world_size={}",
+                        rank_cfg.world_size
+                    )));
+                }
+                gq
+            }
+            None => padded_q,
+        };
+        let sk = match global_seq_kv {
+            Some(gkv) => {
+                if gkv == 0 || gkv > padded_kv || gkv.checked_next_multiple_of(rank_cfg.world_size) != Some(padded_kv) {
+                    return Err(PlanError::InvalidGraph(format!(
+                        "SP attention global_seq_kv={gkv} disagrees with local_seq_kv={local_seq_kv} on world_size={}",
+                        rank_cfg.world_size
+                    )));
+                }
+                gkv
+            }
+            None => padded_kv,
+        };
         Self::new_cross(rank_cfg, sq, sk, heads, kv_heads, head_dim)
     }
 
@@ -317,54 +358,48 @@ pub fn plan_graph_ulysses(graph: &OpGraph) -> Result<UlyssesGraphPlan, PlanError
     let (mut peak_comm_scratch_bytes, mut total_local_attention_activation_bytes) = (0u64, 0u64);
 
     for node in &graph.nodes {
-        match &node.op {
-            OpKind::Attention(p) if node.sequence_parallel => {
-                let (Some(&q_id), Some(&k_id)) = (node.inputs.first(), node.inputs.get(1)) else {
-                    return Err(PlanError::InvalidGraph(format!("SP attention {} missing Q/K inputs", node.name)));
-                };
-                let q = graph.value_desc(q_id).ok_or_else(|| PlanError::InvalidGraph(format!("missing {q_id}")))?;
-                let k = graph.value_desc(k_id).ok_or_else(|| PlanError::InvalidGraph(format!("missing {k_id}")))?;
-                if q.shape.len() != 4 || k.shape.len() != 4 || q.shape[0] == 0 || q.shape[0] != k.shape[0]
-                    || q.shape[2] != p.heads || k.shape[2] != p.kv_heads || q.shape[3] != p.head_dim || k.shape[3] != p.head_dim
-                {
-                    return Err(PlanError::InvalidGraph(format!("SP attention {} shapes q={:?}/k={:?} disagree with {:?}", node.name, q.shape, k.shape, p)));
-                }
-                let batch = q.shape[0];
-                let shard_plan = UlyssesShardPlan::from_local_attention(
-                    graph.ulysses_rank, q.shape[1], k.shape[1], p.heads, p.kv_heads, p.head_dim,
-                )?;
-                let comm_scratch_bytes = shard_plan.comm_scratch_bytes_for_batch(batch, q.dtype)?;
-                let local_activation_bytes = shard_plan.per_rank_attention_activation_bytes(batch, q.dtype)?;
-                let ws_key = (batch, shard_plan.padded_seq_len, shard_plan.padded_kv_seq_len, p.heads, p.kv_heads, p.head_dim, q.dtype.byte_size());
-                distinct_ws.entry(ws_key).and_modify(|v| *v = (*v).max(comm_scratch_bytes)).or_insert(comm_scratch_bytes);
-                peak_comm_scratch_bytes = peak_comm_scratch_bytes.max(comm_scratch_bytes);
-                total_local_attention_activation_bytes = checked_add(total_local_attention_activation_bytes, local_activation_bytes, "total local attn act")?;
-                collectives.push(UlyssesCollectiveOp {
-                    node_id: node.id, kind: UlyssesCollectiveKind::FusedAttentionAllToAll, batch,
-                    dtype: q.dtype, shard_plan, comm_scratch_bytes, local_activation_bytes,
-                });
+        if let OpKind::Attention(p) = &node.op
+            && node.sequence_parallel
+        {
+            let (Some(&q_id), Some(&k_id)) = (node.inputs.first(), node.inputs.get(1)) else {
+                return Err(PlanError::InvalidGraph(format!("SP attention {} missing Q/K inputs", node.name)));
+            };
+            let q = graph.value_desc(q_id).ok_or_else(|| PlanError::InvalidGraph(format!("missing {q_id}")))?;
+            let k = graph.value_desc(k_id).ok_or_else(|| PlanError::InvalidGraph(format!("missing {k_id}")))?;
+            if q.shape.len() != 4 || k.shape.len() != 4 || q.shape[0] == 0 || q.shape[0] != k.shape[0]
+                || q.shape[2] != p.heads || k.shape[2] != p.kv_heads || q.shape[3] != p.head_dim || k.shape[3] != p.head_dim
+            {
+                return Err(PlanError::InvalidGraph(format!("SP attention {} shapes q={:?}/k={:?} disagree with {:?}", node.name, q.shape, k.shape, p)));
             }
-            OpKind::AllToAll { world_size, .. } if *world_size > 1 => {
-                if *world_size != graph.ulysses_rank.world_size {
-                    return Err(PlanError::InvalidGraph(format!(
-                        "AllToAll {} world_size ({world_size}) != graph world_size ({})", node.name, graph.ulysses_rank.world_size
-                    )));
-                }
-                if let Some(&inp) = node.inputs.first() && let Some(desc) = graph.value_desc(inp) {
-                    let bytes = desc.byte_len().map_err(|e| PlanError::InvalidGraph(e.to_string()))?;
-                    let staging = checked_mul(bytes, 2, "AllToAll staging")?;
-                    distinct_ws.entry((0, bytes as usize, 0, *world_size, 0, 0, desc.dtype.byte_size()))
-                        .and_modify(|v| *v = (*v).max(staging)).or_insert(staging);
-                    peak_comm_scratch_bytes = peak_comm_scratch_bytes.max(staging);
-                }
-            }
-            _ => {}
+            let batch = q.shape[0];
+            let (gq, gkv) = node
+                .ulysses_meta
+                .map_or((None, None), |m| (Some(m.global_seq_q), Some(m.global_seq_kv)));
+            let shard_plan = UlyssesShardPlan::from_local_attention_with_global(
+                graph.ulysses_rank, q.shape[1], k.shape[1], gq, gkv, p.heads, p.kv_heads, p.head_dim,
+            )?;
+            let comm_scratch_bytes = shard_plan.comm_scratch_bytes_for_batch(batch, q.dtype)?;
+            let local_activation_bytes = shard_plan.per_rank_attention_activation_bytes(batch, q.dtype)?;
+            let ws_key = (batch, shard_plan.padded_seq_len, shard_plan.padded_kv_seq_len, p.heads, p.kv_heads, p.head_dim, q.dtype.byte_size());
+            distinct_ws.entry(ws_key).and_modify(|v| *v = (*v).max(comm_scratch_bytes)).or_insert(comm_scratch_bytes);
+            peak_comm_scratch_bytes = peak_comm_scratch_bytes.max(comm_scratch_bytes);
+            total_local_attention_activation_bytes = checked_add(total_local_attention_activation_bytes, local_activation_bytes, "total local attn act")?;
+            collectives.push(UlyssesCollectiveOp {
+                node_id: node.id, kind: UlyssesCollectiveKind::FusedAttentionAllToAll, batch,
+                dtype: q.dtype, shard_plan, comm_scratch_bytes, local_activation_bytes,
+            });
         }
     }
 
-    let mut ws_sizes: Vec<u64> = distinct_ws.into_values().collect();
-    ws_sizes.sort_unstable_by(|a, b| b.cmp(a));
-    let reserved_comm_scratch_bytes = ws_sizes.into_iter().take(MAX_CACHED_ULYSSES_WORKSPACES)
+    if distinct_ws.len() > MAX_CACHED_ULYSSES_WORKSPACES {
+        return Err(PlanError::InvalidGraph(format!(
+            "graph has {} distinct Ulysses SP attention workspace shapes, exceeding MAX_CACHED_ULYSSES_WORKSPACES ({MAX_CACHED_ULYSSES_WORKSPACES}); refuse before Ready to prevent post-Ready eviction/reallocation",
+            distinct_ws.len()
+        )));
+    }
+
+    let reserved_comm_scratch_bytes = distinct_ws
+        .into_values()
         .try_fold(0u64, |acc, b| checked_add(acc, b, "reserved ulysses comm scratch"))?;
 
     Ok(UlyssesGraphPlan {
@@ -479,5 +514,46 @@ mod tests {
         let tight = HardwareBudget { usable_vram_bytes: tight_cap, vram_cap_bytes: Some(tight_cap), ..open };
         let err = compile_plan_ladder(&g4, ExecTarget::CpuRef, &tight).unwrap_err();
         assert!(matches!(err, PlanError::InfeasibleFloor { min_floor_bytes, cap_bytes, .. } if min_floor_bytes == p4.peak_total_vram_bytes && cap_bytes == tight_cap));
+    }
+
+    #[test]
+    fn planner_refuses_nine_distinct_ulysses_shapes_and_preserves_uneven_global_seq() {
+        let rank_cfg = UlyssesRankConfig::new(0, 2).unwrap();
+        // 9 distinct attention shapes must fail at planning time before Ready (> MAX_CACHED_ULYSSES_WORKSPACES = 8).
+        let mut gb = GraphBuilder::new();
+        gb.set_ulysses_rank(rank_cfg);
+        let mut last = None;
+        for i in 0..=MAX_CACHED_ULYSSES_WORKSPACES {
+            let local_seq = 16 + i * 2;
+            let d = TensorDesc::contiguous(vec![1, local_seq, 4, 64], DType::Bf16);
+            let q = gb.input(format!("q{i}"), d.clone());
+            let k = gb.input(format!("k{i}"), d.clone());
+            let v = gb.input(format!("v{i}"), d);
+            last = Some(gb.attention_sequence_parallel(
+                format!("sp_{i}"), q, k, v,
+                AttentionParams { heads: 4, kv_heads: 4, head_dim: 64, mask: AttentionMask::Dense, scale: None },
+                PrecisionReq::exact_dense(), &[], &[],
+            ));
+        }
+        gb.mark_output(last.unwrap());
+        let g9 = gb.finish().unwrap();
+        let err = plan_graph_ulysses(&g9).expect_err("9 distinct SP shapes must be refused");
+        assert!(matches!(err, PlanError::InvalidGraph(ref msg) if msg.contains("MAX_CACHED_ULYSSES_WORKSPACES")), "{err}");
+
+        // Uneven shard (3 valid tokens + 1 pad on 2 ranks -> local_seq = 2, global_seq = 3).
+        let mut gb_u = GraphBuilder::new();
+        gb_u.set_ulysses_rank(UlyssesRankConfig::new(1, 2).unwrap());
+        let d = TensorDesc::contiguous(vec![1, 2, 4, 64], DType::Bf16);
+        let (q, k, v) = (gb_u.input("q", d.clone()), gb_u.input("k", d.clone()), gb_u.input("v", d));
+        let o = gb_u.attention_sequence_parallel_with_global_seq(
+            "uneven_sp", q, k, v,
+            AttentionParams { heads: 4, kv_heads: 4, head_dim: 64, mask: AttentionMask::Dense, scale: None },
+            3, 3, PrecisionReq::exact_dense(), &[], &[],
+        );
+        gb_u.mark_output(o);
+        let gu = gb_u.finish().unwrap();
+        let up = plan_graph_ulysses(&gu).unwrap();
+        let sp = &up.collectives[0].shard_plan;
+        assert_eq!((sp.seq_len, sp.padded_seq_len, sp.valid_local_seq_len, sp.pad_tokens), (3, 4, 1, 1));
     }
 }

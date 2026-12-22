@@ -524,6 +524,30 @@ fn node_weights<'a>(g: &OpGraph, n: &'a OpNode) -> AuthorResult<Vec<NodeWeight<'
             let s = d.ok_or_else(|| inv_op(&n.name, "bad out"))?.shape.clone();
             vec![(refs[0], s, true, false)]
         }
+        Moe {
+            experts,
+            in_features,
+            hidden,
+            router_weight,
+            router_bias,
+            expert_weights,
+            shared_weights,
+            ..
+        } => {
+            let mut out = Vec::new();
+            out.push((router_weight, vec![*experts, *in_features], false, false));
+            if let Some(b) = router_bias {
+                out.push((b, vec![*experts], false, false));
+            }
+            for ew in expert_weights.iter().chain(shared_weights.iter()) {
+                if let Some(g) = &ew.gate_proj {
+                    out.push((g, vec![*hidden, *in_features], true, false));
+                }
+                out.push((&ew.up_proj, vec![*hidden, *in_features], true, false));
+                out.push((&ew.down_proj, vec![*in_features, *hidden], true, false));
+            }
+            out
+        }
         other => return Err(inv_op(&n.name, format!("unhandled {}", other.tag()))),
     };
     Ok(out)

@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use crate::exec::check::verify_schedule;
 use crate::exec::cost_profile::{CostProfileStore, GpuSkuKey, H2dTransferKind, RunCostTracker};
 #[cfg(feature = "cuda")]
-use crate::exec::cuda_bind::bind_cuda_plan;
+use crate::exec::cuda_bind::bind_cuda_plan_with_ulysses;
 #[cfg(feature = "cuda")]
 use crate::exec::dma_stage::{DmaUploadOutcome, PinnedDmaRing};
 use crate::exec::dma_stage::PinnedDmaConfig;
@@ -46,9 +46,9 @@ use crate::exec::tensor_store::{
     StateSlotId,
 };
 use crate::exec::graph::{
-    AttentionMask, DType, ElementwiseOp, GateMode, GraphFingerprint, Layout, NodeId, NormKind,
-    OpGraph, OpKind, OpNode, QUANT_PART_ALIGN, SlotId, TensorDesc, ValId, WeightEncoding,
-    WeightRef, staged_weights_bytes,
+    AttentionMask, DType, ElementwiseOp, FfnAct, GateMode, GraphFingerprint, Layout,
+    MoeExpertWeights, NodeId, NormKind, OpGraph, OpKind, OpNode, QUANT_PART_ALIGN, RouterScore,
+    SlotId, TensorDesc, ValId, WeightEncoding, WeightRef, staged_weights_bytes,
 };
 #[cfg(feature = "cuda")]
 use crate::exec::graphlets::{
@@ -427,6 +427,7 @@ impl DeviceMemView for ArenaSliceMemView {
 /// and (under `--features cuda`) live CUDA GPUs.
 pub struct LiveExecBackend {
     dist: Option<Arc<ProcessGroup>>,
+    prepared_ulysses_rank: UlyssesRankConfig,
     config: LiveBackendConfig,
     require_cuda: bool,
     dma_config: PinnedDmaConfig,
@@ -486,6 +487,7 @@ impl LiveExecBackend {
             .flatten();
         Self {
             dist: None,
+            prepared_ulysses_rank: UlyssesRankConfig::single(),
             config,
             require_cuda: false,
             dma_config: PinnedDmaConfig::default(),
@@ -694,6 +696,72 @@ impl LiveExecBackend {
     #[inline]
     pub fn ulysses_rank_config(&self) -> UlyssesRankConfig {
         self.dist.as_deref().map_or_else(UlyssesRankConfig::single, UlyssesRankConfig::from_process_group)
+    }
+
+    /// The single immutable Ulysses rank topology validated and latched during `prepare()`.
+    #[inline]
+    pub fn prepared_ulysses_rank(&self) -> UlyssesRankConfig {
+        self.prepared_ulysses_rank
+    }
+
+    /// Resolve and validate the single immutable Ulysses rank topology for `graph` before `Ready`,
+    /// refusing topology mismatches in BOTH directions (distributed graph without matching PG,
+    /// OR single-rank SP/partition graph on a distributed PG) and poisoned communicators.
+    pub(crate) fn resolve_ulysses_topology(
+        &self,
+        graph: &OpGraph,
+    ) -> Result<UlyssesRankConfig, ExecError> {
+        let backend_rank = self.ulysses_rank_config();
+        let has_sp_ops =
+            graph.has_sequence_parallel_attention() || graph.has_sequence_partition_ops();
+        if graph.ulysses_rank.is_distributed() {
+            if backend_rank != graph.ulysses_rank {
+                return Err(ExecError::Backend {
+                    context: "prepare(ulysses)".to_owned(),
+                    detail: format!(
+                        "distributed graph requires Ulysses rank {}/{} but backend ProcessGroup is {}/{}",
+                        graph.ulysses_rank.rank,
+                        graph.ulysses_rank.world_size,
+                        backend_rank.rank,
+                        backend_rank.world_size
+                    ),
+                });
+            }
+            if let Some(pg) = &self.dist
+                && pg.is_poisoned()
+            {
+                return Err(ExecError::Backend {
+                    context: "prepare(ulysses)".to_owned(),
+                    detail: "attached ProcessGroup communicator is poisoned/aborted; recreate ProcessGroup before launching a new distributed run".to_owned(),
+                });
+            }
+            return Ok(backend_rank);
+        }
+        if backend_rank.is_distributed() && has_sp_ops {
+            return Err(ExecError::Backend {
+                context: "prepare(ulysses)".to_owned(),
+                detail: format!(
+                    "single-rank graph with sequence-parallel ops cannot run on distributed ProcessGroup rank {}/{}; record graph with UlyssesRankConfig {{ rank: {}, world_size: {} }}",
+                    backend_rank.rank,
+                    backend_rank.world_size,
+                    backend_rank.rank,
+                    backend_rank.world_size
+                ),
+            });
+        }
+        Ok(UlyssesRankConfig::single())
+    }
+
+    /// Poison, revoke, abort this rank's NCCL communicator, and drop gang workspaces after
+    /// distributed cancellation or a fatal collective error so subsequent requests start clean.
+    fn abort_distributed_on_error(&self) {
+        if let Some(pg) = &self.dist
+            && pg.is_distributed()
+        {
+            let _ = pg.revoke_on_cancel(std::time::Duration::from_millis(500));
+            pg.abort_own_rank();
+            pg.clear_workspaces();
+        }
     }
 
     /// Read backend runtime configuration.
@@ -957,8 +1025,9 @@ impl LiveExecBackend {
         build_ordered: bool,
     ) -> Result<BoundExecOutput, ExecError> {
         self.check_cuda_required("execute_plan_with_bindings")?;
-        let has_distributed_ulysses =
-            graph.ulysses_rank.is_distributed() && graph.has_sequence_parallel_attention();
+        let resolved_rank = self.resolve_ulysses_topology(graph)?;
+        let has_distributed_ulysses = resolved_rank.is_distributed()
+            && (graph.has_sequence_parallel_attention() || graph.has_sequence_partition_ops());
         if !self.config.enable_cuda_graphs
             || !self.engine.is_cuda()
             || has_distributed_ulysses
@@ -2064,7 +2133,12 @@ impl ExecBackend for LiveExecBackend {
     }
 
     fn prepare(&mut self, graph: &OpGraph, plan: &CompiledPlan) -> Result<(), ExecError> {
-        super::cancel::check()?;
+        if let Err(err) = super::cancel::check() {
+            if self.prepared_ulysses_rank.is_distributed() {
+                self.abort_distributed_on_error();
+            }
+            return Err(err);
+        }
         self.check_cuda_required("prepare")?;
         if plan.target != ExecTarget::CpuRef && !self.engine.is_cuda() {
             return Err(ExecError::CudaRequired {
@@ -2085,19 +2159,17 @@ impl ExecBackend for LiveExecBackend {
                 });
             }
         }
-        if graph.ulysses_rank.is_distributed() && graph.has_sequence_parallel_attention() {
-            let actual = self.ulysses_rank_config();
-            if actual != graph.ulysses_rank {
-                return Err(ExecError::Backend {
-                    context: "prepare(ulysses)".to_owned(),
-                    detail: format!(
-                        "graph requires Ulysses rank {}/{} but backend ProcessGroup is {}/{}",
-                        graph.ulysses_rank.rank, graph.ulysses_rank.world_size, actual.rank, actual.world_size
-                    ),
-                });
-            }
-            let req = plan.ulysses_plan.as_ref().map_or(0, |up| up.comm_scratch_vmm_bytes);
-            let res = plan.vmm_reservations.iter().find(|r| r.role == VmmHandleRole::UlyssesCommScratch).map_or(0, |r| r.aligned_bytes);
+        let resolved_rank = self.resolve_ulysses_topology(graph)?;
+        if resolved_rank.is_distributed() && graph.has_sequence_parallel_attention() {
+            let req = plan
+                .ulysses_plan
+                .as_ref()
+                .map_or(0, |up| up.comm_scratch_vmm_bytes);
+            let res = plan
+                .vmm_reservations
+                .iter()
+                .find(|r| r.role == VmmHandleRole::UlyssesCommScratch)
+                .map_or(0, |r| r.aligned_bytes);
             if req > res {
                 return Err(ExecError::Backend {
                     context: "ulysses comm scratch reservation".to_owned(),
@@ -2105,6 +2177,7 @@ impl ExecBackend for LiveExecBackend {
                 });
             }
         }
+        self.prepared_ulysses_rank = resolved_rank;
 
         self.stats.prepare_count = self.stats.prepare_count.saturating_add(1);
         self.stats.pinned_bytes_uploaded_last_run = 0;
@@ -2388,7 +2461,12 @@ impl ExecBackend for LiveExecBackend {
     }
 
     fn write_input(&mut self, slice: &ArenaSlice, bytes: &[u8]) -> Result<(), ExecError> {
-        super::cancel::check()?;
+        if let Err(err) = super::cancel::check() {
+            if self.prepared_ulysses_rank.is_distributed() {
+                self.abort_distributed_on_error();
+            }
+            return Err(err);
+        }
         let off = usize::try_from(slice.offset).map_err(|_| ExecError::Backend {
             context: "write_input".to_owned(),
             detail: "slice offset exceeds usize".to_owned(),
@@ -2445,7 +2523,12 @@ impl ExecBackend for LiveExecBackend {
     }
 
     fn read_output(&self, slice: &ArenaSlice) -> Result<Vec<u8>, ExecError> {
-        super::cancel::check()?;
+        if let Err(err) = super::cancel::check() {
+            if self.prepared_ulysses_rank.is_distributed() {
+                self.abort_distributed_on_error();
+            }
+            return Err(err);
+        }
         let off = usize::try_from(slice.offset).map_err(|_| ExecError::Backend {
             context: "read_output".to_owned(),
             detail: "slice offset exceeds usize".to_owned(),
@@ -2648,7 +2731,12 @@ impl ExecBackend for LiveExecBackend {
         workspace_slice: Option<&ArenaSlice>,
         weight_slot: Option<SlotRef>,
     ) -> Result<(), ExecError> {
-        super::cancel::check()?;
+        if let Err(err) = super::cancel::check() {
+            if self.prepared_ulysses_rank.is_distributed() {
+                self.abort_distributed_on_error();
+            }
+            return Err(err);
+        }
         self.check_cuda_required(&node.name)?;
         if self.inject_oom_once_at_node == Some(node.id) {
             return Err(ExecError::OutOfMemory {
@@ -2999,7 +3087,11 @@ impl LiveExecBackend {
                 }
             }
         }
-        if let Some(pg) = &self.dist {
+        // PG Ulysses workspaces belong to the distributed gang, not a single backend's
+        // ephemeral arena; release them here ONLY if the communicator is already poisoned.
+        if let Some(pg) = &self.dist
+            && pg.is_poisoned()
+        {
             pg.clear_workspaces();
         }
         self.cpu_arena.clear();
@@ -3190,12 +3282,29 @@ impl LiveExecBackend {
                 OpKind::ModulateLinear {
                     in_features,
                     out_features,
+                    zero_centered,
                     ..
                 },
             ) => {
                 let x = input(0, 1)?;
+                let scale_idx = if node.inputs.len() == 2 { 1 } else { 2 };
+                let scale = input(scale_idx, 1)?;
+                let shift_dt = (node.inputs.len() == 3)
+                    .then(|| input(1, 1).ok().map(|d| d.dtype))
+                    .flatten();
                 let rows = x.numel().map_err(|e| refuse(e.to_string()))? / (*in_features).max(1);
-                let x_bytes = x.byte_len().map_err(|e| refuse(e.to_string()))?;
+                let x_bytes = x
+                    .byte_len()
+                    .map_err(|e| refuse(e.to_string()))?
+                    .checked_next_multiple_of(256)
+                    .ok_or_else(|| refuse("modulate_linear x_bytes overflow".to_owned()))?;
+                let mod_ws = modulate_f32_workspace_bytes(
+                    x,
+                    scale,
+                    shift_dt,
+                    *zero_centered,
+                )
+                .map_err(refuse)?;
                 cuda.cublas()
                     .linear_plan_workspace_bytes(
                         x.dtype,
@@ -3204,7 +3313,21 @@ impl LiveExecBackend {
                         *in_features,
                         cuda.cublas_workspace().bytes(),
                     )
-                    .map(|_| x_bytes)
+                    .and_then(|_| {
+                        x_bytes
+                            .checked_add(mod_ws)
+                            .ok_or_else(|| Error::Config("modulate_linear workspace overflow".into()))
+                    })
+            }
+            ("modulate_workspace_bytes", OpKind::Modulate { zero_centered, .. }) => {
+                let x = input(0, 1)?;
+                let scale_idx = if node.inputs.len() == 2 { 1 } else { 2 };
+                let scale = input(scale_idx, 1)?;
+                let shift_dt = (node.inputs.len() == 3)
+                    .then(|| input(1, 1).ok().map(|d| d.dtype))
+                    .flatten();
+                modulate_f32_workspace_bytes(x, scale, shift_dt, *zero_centered)
+                    .map_err(Error::Config)
             }
             (
                 "modulate_linear_int8_workspace_bytes",
@@ -3237,45 +3360,114 @@ impl LiveExecBackend {
                     .ok_or_else(|| Error::Config("quantized activation size overflows".into()))
             }
             ("gate_residual_workspace_bytes", OpKind::GateResidual { mode }) => {
-                if *mode != GateMode::Sigmoid {
+                let x = input(0, 1)?;
+                let g = input(2, 1)?;
+                let dim = *x
+                    .shape
+                    .last()
+                    .ok_or_else(|| refuse("gate_residual input is rank 0".to_owned()))?;
+                let x_numel = x.numel().map_err(|e| refuse(e.to_string()))?;
+                let g_numel = g.numel().map_err(|e| refuse(e.to_string()))?;
+                let is_scalar = g_numel == 1 && dim > 1;
+                let g_rows = if is_scalar { 1 } else { g_numel / dim.max(1) };
+                if matches!(x.dtype, DType::Bf16 | DType::Fp16)
+                    && g.dtype == x.dtype
+                    && !is_scalar
+                    && *mode != GateMode::Sigmoid
+                {
                     Ok(0)
+                } else if matches!(x.dtype, DType::Bf16 | DType::Fp16)
+                    && !is_scalar
+                    && g_rows <= 64
+                    && *mode != GateMode::Tanh
+                {
+                    (g_numel as u64)
+                        .checked_mul(4)
+                        .and_then(|v| v.checked_next_multiple_of(256))
+                        .ok_or_else(|| Error::Config("gate_residual workspace overflow".into()))
                 } else {
-                    let x = input(0, 1)?;
-                    let g = input(2, 1)?;
-                    let dim = *x
-                        .shape
-                        .last()
-                        .ok_or_else(|| refuse("gate_residual input is rank 0".to_owned()))?;
-                    let x_numel = x.numel().map_err(|e| refuse(e.to_string()))?;
-                    let g_numel = g.numel().map_err(|e| refuse(e.to_string()))?;
-                    let g_rows = g_numel / dim.max(1);
-                    let bytes = if g_rows <= 64 {
-                        (g_numel as u64)
-                            .checked_mul(4)
-                            .ok_or_else(|| refuse("gate_residual workspace overflow".to_owned()))?
-                    } else {
-                        let buf = (x_numel as u64)
-                            .checked_mul(4)
-                            .and_then(|v| v.checked_next_multiple_of(256))
-                            .ok_or_else(|| refuse("gate_residual workspace overflow".to_owned()))?;
-                        buf.checked_mul(2)
-                            .ok_or_else(|| refuse("gate_residual workspace overflow".to_owned()))?
-                    };
-                    Ok(bytes)
+                    let x_f32 = (x_numel as u64)
+                        .checked_mul(4)
+                        .and_then(|v| v.checked_next_multiple_of(256))
+                        .ok_or_else(|| Error::Config("gate_residual workspace overflow".into()))?;
+                    let g_f32 = (g_numel as u64)
+                        .checked_mul(4)
+                        .and_then(|v| v.checked_next_multiple_of(256))
+                        .ok_or_else(|| Error::Config("gate_residual workspace overflow".into()))?;
+                    x_f32
+                        .checked_mul(2)
+                        .and_then(|v| v.checked_add(g_f32))
+                        .ok_or_else(|| Error::Config("gate_residual workspace overflow".into()))
                 }
+            }
+            ("single_head_sdpa_tiled_workspace_bytes", OpKind::Attention(p)) => {
+                let (q, k) = (input(0, 4)?, input(1, 4)?);
+                let (_, _, esq, esk) = effective_attn_dims(graph, node, p, q, k)?;
+                let bq = esq.min(2048);
+                let hd = p.head_dim;
+                let eb = q.dtype.byte_size();
+                let align = |n: usize, mul: usize| -> Result<u64, Error> {
+                    (n as u64)
+                        .checked_mul(mul as u64)
+                        .and_then(|v| v.checked_next_multiple_of(256))
+                        .ok_or_else(|| Error::Config("single_head_sdpa_tiled workspace overflow".into()))
+                };
+                let q_f32 = align(bq.saturating_mul(hd), 4)?;
+                let k_f32 = align(esk.saturating_mul(hd), 4)?;
+                let scores_f32 = align(bq.saturating_mul(esk), 4)?;
+                let probs_low = align(bq.saturating_mul(esk), eb)?;
+                q_f32
+                    .checked_add(k_f32)
+                    .and_then(|v| v.checked_add(scores_f32))
+                    .and_then(|v| v.checked_add(probs_low))
+                    .ok_or_else(|| Error::Config("single_head_sdpa_tiled workspace overflow".into()))
+            }
+            ("quick_gelu_workspace_bytes", OpKind::QuickGelu) => {
+                let x = input(0, 1)?;
+                let numel = x.numel().map_err(|e| refuse(e.to_string()))?;
+                match x.dtype {
+                    DType::Bf16 => Ok(((numel * 2) as u64).next_multiple_of(256)),
+                    DType::F32 => Ok(((numel * 4) as u64).next_multiple_of(256)),
+                    DType::Fp16 => {
+                        let buf = ((numel * 4) as u64).next_multiple_of(256);
+                        buf.checked_mul(2)
+                            .ok_or_else(|| Error::Config("quick_gelu workspace overflow".into()))
+                    }
+                    dt => Err(Error::Unsupported(format!("CUDA QuickGelu on {dt}"))),
+                }
+            }
+            ("scale_by_workspace_bytes", OpKind::ScaleBy) => {
+                let x = input(0, 1)?;
+                let s = input(1, 0)?;
+                let numel = x.numel().map_err(|e| refuse(e.to_string()))?;
+                if x.dtype == s.dtype {
+                    Ok(((numel * x.dtype.byte_size()) as u64).next_multiple_of(256))
+                } else {
+                    let buf = ((numel * 4) as u64).next_multiple_of(256);
+                    buf.checked_mul(2)
+                        .ok_or_else(|| Error::Config("scale_by workspace overflow".into()))
+                }
+            }
+            (
+                "moe_workspace_bytes",
+                OpKind::Moe {
+                    experts,
+                    in_features,
+                    hidden,
+                    ..
+                },
+            ) => {
+                let x = input(0, 1)?;
+                let numel = x.numel().map_err(|e| refuse(e.to_string()))?;
+                let tokens = numel / (*in_features).max(1);
+                moe_cuda_workspace_bytes(tokens, *experts, *in_features, *hidden, x.dtype)
+                    .map_err(Error::Config)
             }
             ("cudnn_sdpa_workspace_bytes", OpKind::Attention(p)) => {
                 let (q, k) = (input(0, 4)?, input(1, 4)?);
                 let is_f16 = q.dtype == DType::Fp16;
                 let (eh, ekh, esq, esk) = effective_attn_dims(graph, node, p, q, k)?;
-                if eh == 1 && ekh == 1 && p.mask == AttentionMask::Dense && p.head_dim > 256 {
-                    let bq = esq.min(2048);
-                    let score_bytes = (bq as u64)
-                        .checked_mul(esk as u64)
-                        .and_then(|v| v.checked_mul(q.dtype.byte_size() as u64))
-                        .ok_or_else(|| refuse("single-head SDPA workspace overflow".to_owned()))?;
-                    Ok(score_bytes)
-                } else if eh != ekh {
+                if eh != ekh {
                     let b = as_i32(q.shape[0])?;
                     let sq = as_i32(esq)?;
                     let sk = as_i32(esk)?;
@@ -3476,7 +3668,7 @@ impl LiveExecBackend {
         required_pinned: &BTreeMap<WeightKey, WeightRef>,
         slot_max_bytes: &BTreeMap<SlotId, usize>,
     ) -> Result<(), ExecError> {
-        bind_cuda_plan(graph, plan)?;
+        bind_cuda_plan_with_ulysses(graph, plan, self.prepared_ulysses_rank)?;
         let required_arena_bytes = arena_reservation(plan)?;
         let slot_bytes = ring_slot_reservations(plan)?;
         for (slot, &need) in slot_max_bytes {
@@ -3719,8 +3911,8 @@ impl LiveExecBackend {
         }
 
         // 6. Pre-warm ProcessGroup Ulysses NCCL workspaces before Ready so Running allocates 0 bytes.
-        if let (Some(pg), Some(up)) = (self.dist.as_ref(), plan.ulysses_plan.as_ref())
-            && pg.is_distributed()
+        if self.prepared_ulysses_rank.is_distributed()
+            && let (Some(pg), Some(up)) = (self.dist.as_ref(), plan.ulysses_plan.as_ref())
         {
             for c in &up.collectives {
                 let sp = &c.shard_plan;
@@ -4024,6 +4216,7 @@ impl LiveExecBackend {
             OpKind::Modulate {
                 eps,
                 norm_kind,
+                zero_centered,
                 weight,
                 bias,
             } => {
@@ -4037,49 +4230,89 @@ impl LiveExecBackend {
                     detail: e.to_string(),
                 })?;
                 let rows = numel / dim.max(1);
-                let shift_rows = input_descs[1]
+                let has_shift = input_descs.len() == 3;
+                let scale_idx = if has_shift { 2 } else { 1 };
+                let scale_desc = input_descs[scale_idx];
+                let scale_rows = scale_desc
                     .numel()
                     .map_err(|e| ExecError::Backend {
                         context: node.name.clone(),
                         detail: e.to_string(),
                     })?
                     / dim.max(1);
-                let rows_per_mod = if shift_rows <= 1 {
+                let rows_per_mod = if scale_rows <= 1 {
                     rows.max(1) as i64
                 } else {
-                    (rows / shift_rows).max(1) as i64
+                    (rows / scale_rows).max(1) as i64
                 };
-                let nw_ptr = match weight {
-                    Some(w) => Some(resolve_cuda_weight_ptr(state, w, weight_slot)?),
+                let nw_info = match weight {
+                    Some(w) => Some((resolve_cuda_weight_ptr(state, w, weight_slot)?, weight_dtype(w)?)),
                     None => None,
                 };
-                let nb_ptr = match bias {
-                    Some(b) => Some(resolve_cuda_weight_ptr(state, b, weight_slot)?),
+                let nb_info = match bias {
+                    Some(b) => Some((resolve_cuda_weight_ptr(state, b, weight_slot)?, weight_dtype(b)?)),
                     None => None,
                 };
-                launch_cuda_adaln_modulate(
-                    cuda,
-                    in_desc.dtype,
-                    *norm_kind,
-                    ptr_of(&output_slices[0].1)?,
-                    ptr_of(&input_slices[0].1)?,
-                    nw_ptr,
-                    nb_ptr,
-                    ptr_of(&input_slices[1].1)?,
-                    ptr_of(&input_slices[2].1)?,
-                    rows as i64,
-                    dim as i32,
-                    rows_per_mod,
-                    eps.to_f32(),
-                    stream,
-                )
-                .map_err(|e| map_strassen_err(&node.name, 0, e))
+                let fast_half = matches!(in_desc.dtype, DType::Bf16 | DType::Fp16)
+                    && has_shift
+                    && !*zero_centered
+                    && input_descs[1].dtype == in_desc.dtype
+                    && scale_desc.dtype == in_desc.dtype;
+                if fast_half {
+                    launch_cuda_adaln_modulate(
+                        cuda,
+                        in_desc.dtype,
+                        *norm_kind,
+                        ptr_of(&output_slices[0].1)?,
+                        ptr_of(&input_slices[0].1)?,
+                        nw_info.map(|(p, _)| p),
+                        nb_info.map(|(p, _)| p),
+                        ptr_of(&input_slices[1].1)?,
+                        ptr_of(&input_slices[2].1)?,
+                        rows as i64,
+                        dim as i32,
+                        rows_per_mod,
+                        eps.to_f32(),
+                        stream,
+                    )
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))
+                } else {
+                    let ws = workspace_slice.ok_or_else(|| ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: "CUDA F32-param Modulate requires workspace slice".to_owned(),
+                    })?;
+                    let shift_arg = has_shift.then(|| -> Result<_, ExecError> {
+                        Ok((ptr_of(&input_slices[1].1)?, input_descs[1].dtype))
+                    }).transpose()?;
+                    launch_cuda_modulate_f32_path(
+                        cuda,
+                        &node.name,
+                        in_desc.dtype,
+                        *norm_kind,
+                        *zero_centered,
+                        ptr_of(&output_slices[0].1)?,
+                        ptr_of(&input_slices[0].1)?,
+                        nw_info,
+                        nb_info,
+                        shift_arg,
+                        (ptr_of(&input_slices[scale_idx].1)?, scale_desc.dtype),
+                        rows,
+                        dim,
+                        scale_rows,
+                        rows_per_mod,
+                        eps.to_f32(),
+                        ptr_of(ws)?,
+                        ws.len,
+                        stream,
+                    )
+                }
             }
             OpKind::ModulateLinear {
                 in_features,
                 out_features,
                 eps,
                 norm_kind,
+                zero_centered,
                 norm_weight,
                 weight,
                 bias,
@@ -4090,28 +4323,30 @@ impl LiveExecBackend {
                     detail: e.to_string(),
                 })?;
                 let rows = numel / *in_features;
+                let has_shift = input_descs.len() == 3;
+                let scale_idx = if has_shift { 2 } else { 1 };
+                let scale_desc = input_descs[scale_idx];
                 let x_ptr = ptr_of(&input_slices[0].1)?;
-                let shift_ptr = ptr_of(&input_slices[1].1)?;
-                let scale_ptr = ptr_of(&input_slices[2].1)?;
+                let scale_ptr = ptr_of(&input_slices[scale_idx].1)?;
                 let out_ptr = ptr_of(&output_slices[0].1)?;
                 let ws_slice = workspace_slice.ok_or_else(|| ExecError::Backend {
                     context: node.name.clone(),
                     detail: "CUDA ModulateLinear requires workspace slice".to_owned(),
                 })?;
-                let shift_rows = input_descs[1]
+                let scale_rows = scale_desc
                     .numel()
                     .map_err(|e| ExecError::Backend {
                         context: node.name.clone(),
                         detail: e.to_string(),
                     })?
                     / (*in_features).max(1);
-                let rows_per_mod = if shift_rows <= 1 {
+                let rows_per_mod = if scale_rows <= 1 {
                     rows.max(1) as i64
                 } else {
-                    (rows / shift_rows).max(1) as i64
+                    (rows / scale_rows).max(1) as i64
                 };
-                let nw_ptr = match norm_weight {
-                    Some(w) => Some(resolve_cuda_weight_ptr(state, w, weight_slot)?),
+                let nw_info = match norm_weight {
+                    Some(w) => Some((resolve_cuda_weight_ptr(state, w, weight_slot)?, weight_dtype(w)?)),
                     None => None,
                 };
                 let w_ptr = resolve_cuda_weight_ptr(state, weight, weight_slot)?;
@@ -4120,6 +4355,7 @@ impl LiveExecBackend {
                     None => None,
                 };
                 if kernel_id == "cuda_backend::modulate_linear_int8" {
+                    let shift_ptr = has_shift.then(|| ptr_of(&input_slices[1].1)).transpose()?;
                     let q_bytes = (rows * *in_features).next_multiple_of(256);
                     let scales_bytes = (rows * 4).next_multiple_of(256);
                     let need_bytes = (q_bytes + scales_bytes) as u64;
@@ -4140,8 +4376,8 @@ impl LiveExecBackend {
                             act_scales_ptr,
                             None,
                             x_ptr,
-                            nw_ptr,
-                            Some(shift_ptr),
+                            nw_info.map(|(p, _)| p),
+                            shift_ptr,
                             Some(scale_ptr),
                             rows as i64,
                             *in_features as i32,
@@ -4175,34 +4411,66 @@ impl LiveExecBackend {
                         )
                         .map_err(|e| map_strassen_err(&node.name, 0, e));
                 }
-                let x_bytes = input_slices[0].1.len;
-                if ws_slice.len < x_bytes {
+                let x_bytes = input_slices[0].1.len.next_multiple_of(256);
+                if ws_slice.len < input_slices[0].1.len {
                     return Err(ExecError::Backend {
                         context: node.name.clone(),
                         detail: format!(
                             "CUDA ModulateLinear workspace {} B < input {} B",
-                            ws_slice.len, x_bytes
+                            ws_slice.len, input_slices[0].1.len
                         ),
                     });
                 }
                 let mod_ptr = ptr_of(ws_slice)?;
-                launch_cuda_adaln_modulate(
-                    cuda,
-                    in_desc.dtype,
-                    *norm_kind,
-                    mod_ptr,
-                    x_ptr,
-                    nw_ptr,
-                    None,
-                    shift_ptr,
-                    scale_ptr,
-                    rows as i64,
-                    *in_features as i32,
-                    rows_per_mod,
-                    eps.to_f32(),
-                    stream,
-                )
-                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                let fast_half = matches!(in_desc.dtype, DType::Bf16 | DType::Fp16)
+                    && has_shift
+                    && !*zero_centered
+                    && input_descs[1].dtype == in_desc.dtype
+                    && scale_desc.dtype == in_desc.dtype;
+                if fast_half {
+                    launch_cuda_adaln_modulate(
+                        cuda,
+                        in_desc.dtype,
+                        *norm_kind,
+                        mod_ptr,
+                        x_ptr,
+                        nw_info.map(|(p, _)| p),
+                        None,
+                        ptr_of(&input_slices[1].1)?,
+                        scale_ptr,
+                        rows as i64,
+                        *in_features as i32,
+                        rows_per_mod,
+                        eps.to_f32(),
+                        stream,
+                    )
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                } else {
+                    let shift_arg = has_shift.then(|| -> Result<_, ExecError> {
+                        Ok((ptr_of(&input_slices[1].1)?, input_descs[1].dtype))
+                    }).transpose()?;
+                    launch_cuda_modulate_f32_path(
+                        cuda,
+                        &node.name,
+                        in_desc.dtype,
+                        *norm_kind,
+                        *zero_centered,
+                        mod_ptr,
+                        x_ptr,
+                        nw_info,
+                        None,
+                        shift_arg,
+                        (scale_ptr, scale_desc.dtype),
+                        rows,
+                        *in_features,
+                        scale_rows,
+                        rows_per_mod,
+                        eps.to_f32(),
+                        mod_ptr + x_bytes,
+                        ws_slice.len.saturating_sub(x_bytes),
+                        stream,
+                    )?;
+                }
 
                 dispatch_cuda_linear(
                     cuda,
@@ -4234,7 +4502,8 @@ impl LiveExecBackend {
                     detail: e.to_string(),
                 })?;
                 let rows = x_numel / dim.max(1);
-                let gate_rows = g_numel / dim.max(1);
+                let is_scalar = g_numel == 1 && dim > 1;
+                let gate_rows = if is_scalar { 1 } else { g_numel / dim.max(1) };
                 let rows_per_gate = if gate_rows <= 1 {
                     rows.max(1) as i64
                 } else {
@@ -4244,174 +4513,92 @@ impl LiveExecBackend {
                 let y_ptr = ptr_of(&input_slices[1].1)?;
                 let gate_ptr = ptr_of(&input_slices[2].1)?;
                 let out_ptr = ptr_of(&output_slices[0].1)?;
-                match mode {
-                    GateMode::Linear => match x_desc.dtype {
-                        DType::Bf16 => cuda.ops().fused_gate_residual_bf16(
-                            out_ptr,
-                            x_ptr,
-                            y_ptr,
-                            Some(gate_ptr),
-                            rows as i64,
-                            dim as i32,
-                            rows_per_gate,
-                            stream,
-                        ),
-                        DType::Fp16 => cuda.ops().fused_gate_residual_f16(
-                            out_ptr,
-                            x_ptr,
-                            y_ptr,
-                            Some(gate_ptr),
-                            rows as i64,
-                            dim as i32,
-                            rows_per_gate,
-                            stream,
-                        ),
-                        dt => Err(Error::Unsupported(format!(
-                            "CUDA GateResidual(Linear) unsupported dtype {dt}"
-                        ))),
+                let fast_half = matches!(x_desc.dtype, DType::Bf16 | DType::Fp16)
+                    && g_desc.dtype == x_desc.dtype
+                    && !is_scalar
+                    && *mode != GateMode::Sigmoid;
+                if fast_half {
+                    match mode {
+                        GateMode::Linear => match x_desc.dtype {
+                            DType::Bf16 => cuda.ops().fused_gate_residual_bf16(
+                                out_ptr,
+                                x_ptr,
+                                y_ptr,
+                                Some(gate_ptr),
+                                rows as i64,
+                                dim as i32,
+                                rows_per_gate,
+                                stream,
+                            ),
+                            DType::Fp16 => cuda.ops().fused_gate_residual_f16(
+                                out_ptr,
+                                x_ptr,
+                                y_ptr,
+                                Some(gate_ptr),
+                                rows as i64,
+                                dim as i32,
+                                rows_per_gate,
+                                stream,
+                            ),
+                            dt => Err(Error::Unsupported(format!(
+                                "CUDA GateResidual(Linear) unsupported dtype {dt}"
+                            ))),
+                        },
+                        GateMode::Tanh => match x_desc.dtype {
+                            DType::Bf16 => cuda.ops().fused_tanh_gate_residual_bf16(
+                                out_ptr,
+                                x_ptr,
+                                y_ptr,
+                                Some(gate_ptr),
+                                rows as i64,
+                                dim as i32,
+                                rows_per_gate,
+                                stream,
+                            ),
+                            DType::Fp16 => cuda.ops().fused_tanh_gate_residual_f16(
+                                out_ptr,
+                                x_ptr,
+                                y_ptr,
+                                Some(gate_ptr),
+                                rows as i64,
+                                dim as i32,
+                                rows_per_gate,
+                                stream,
+                            ),
+                            dt => Err(Error::Unsupported(format!(
+                                "CUDA GateResidual(Tanh) unsupported dtype {dt}"
+                            ))),
+                        },
+                        GateMode::Sigmoid => unreachable!(),
                     }
-                    .map_err(|e| map_strassen_err(&node.name, 0, e)),
-                    GateMode::Tanh => match x_desc.dtype {
-                        DType::Bf16 => cuda.ops().fused_tanh_gate_residual_bf16(
-                            out_ptr,
-                            x_ptr,
-                            y_ptr,
-                            Some(gate_ptr),
-                            rows as i64,
-                            dim as i32,
-                            rows_per_gate,
-                            stream,
-                        ),
-                        DType::Fp16 => cuda.ops().fused_tanh_gate_residual_f16(
-                            out_ptr,
-                            x_ptr,
-                            y_ptr,
-                            Some(gate_ptr),
-                            rows as i64,
-                            dim as i32,
-                            rows_per_gate,
-                            stream,
-                        ),
-                        dt => Err(Error::Unsupported(format!(
-                            "CUDA GateResidual(Tanh) unsupported dtype {dt}"
-                        ))),
-                    }
-                    .map_err(|e| map_strassen_err(&node.name, 0, e)),
-                    GateMode::Sigmoid => {
-                        let cv = cuda.conv_vae_ops().ok_or_else(|| ExecError::Backend {
-                            context: node.name.clone(),
-                            detail: "CUDA GateResidual(Sigmoid) requires conv_vae sidecar ops".to_owned(),
-                        })?;
-                        let ws = workspace_slice.ok_or_else(|| ExecError::Backend {
-                            context: node.name.clone(),
-                            detail: "CUDA GateResidual(Sigmoid) requires F32 workspace slice".to_owned(),
-                        })?;
-                        let ws_ptr = ptr_of(ws)?;
-                        let src_code = dtype_to_cast_code(x_desc.dtype)?;
-                        if gate_rows <= 64 {
-                            let need = (g_numel * 4) as u64;
-                            if ws.len < need {
-                                return Err(ExecError::Backend {
-                                    context: node.name.clone(),
-                                    detail: format!(
-                                        "CUDA GateResidual(Sigmoid) workspace {} B < {} B",
-                                        ws.len, need
-                                    ),
-                                });
-                            }
-                            cuda.ops()
-                                .cast_dtype(gate_ptr, ws_ptr, g_numel as i64, src_code, 0, stream)
-                                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                            cv.unary(DType::F32, ws_ptr, ws_ptr, 2, 0.0, g_numel, stream)
-                                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                            if out_ptr != x_ptr {
-                                cuda.dtod_async(out_ptr, x_ptr, input_slices[0].1.len as usize)
-                                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                            }
-                            let eb = x_desc.dtype.byte_size();
-                            let chunk_rows = rows_per_gate as usize;
-                            let chunk_bytes = (chunk_rows * dim * eb) as u64;
-                            let gate_row_bytes = (dim * 4) as u64;
-                            for gr in 0..gate_rows {
-                                let o_off = out_ptr + (gr as u64) * chunk_bytes;
-                                let y_off = y_ptr + (gr as u64) * chunk_bytes;
-                                let g_off = ws_ptr + (gr as u64) * gate_row_bytes;
-                                match x_desc.dtype {
-                                    DType::Bf16 => cuda.ops().layerscale_residual_bf16_f32(
-                                        o_off,
-                                        y_off,
-                                        g_off,
-                                        rows_per_gate,
-                                        dim as i32,
-                                        false,
-                                        stream,
-                                    ),
-                                    DType::Fp16 => cuda.ops().layerscale_residual_f16_f32(
-                                        o_off,
-                                        y_off,
-                                        g_off,
-                                        rows_per_gate,
-                                        dim as i32,
-                                        stream,
-                                    ),
-                                    dt => Err(Error::Unsupported(format!(
-                                        "CUDA GateResidual(Sigmoid) unsupported dtype {dt}"
-                                    ))),
-                                }
-                                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                            }
-                            Ok(())
-                        } else {
-                            let buf_bytes = (x_numel * 4).next_multiple_of(256);
-                            let need = (buf_bytes * 2) as u64;
-                            if ws.len < need {
-                                return Err(ExecError::Backend {
-                                    context: node.name.clone(),
-                                    detail: format!(
-                                        "CUDA GateResidual(Sigmoid) workspace {} B < {} B",
-                                        ws.len, need
-                                    ),
-                                });
-                            }
-                            let buf_a = ws_ptr;
-                            let buf_b = ws_ptr + buf_bytes as u64;
-                            if gate_rows == rows {
-                                cuda.ops()
-                                    .cast_dtype(gate_ptr, buf_a, x_numel as i64, src_code, 0, stream)
-                                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                            } else {
-                                cuda.ops()
-                                    .cast_dtype(gate_ptr, buf_b, g_numel as i64, src_code, 0, stream)
-                                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                                cuda.ops()
-                                    .copy_strided(
-                                        buf_b,
-                                        buf_a,
-                                        &[gate_rows as i64, rows_per_gate, dim as i64],
-                                        &[dim as i64, 0, 1],
-                                        4,
-                                        stream,
-                                    )
-                                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                            }
-                            cv.unary(DType::F32, buf_a, buf_a, 2, 0.0, x_numel, stream)
-                                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                            cuda.ops()
-                                .cast_dtype(y_ptr, buf_b, x_numel as i64, src_code, 0, stream)
-                                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                            cv.mul_elementwise(DType::F32, buf_a, buf_b, buf_a, x_numel, stream)
-                                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                            cuda.ops()
-                                .cast_dtype(x_ptr, buf_b, x_numel as i64, src_code, 0, stream)
-                                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                            cuda.ops()
-                                .add_f32_inplace(buf_b, buf_a, x_numel as i64, stream)
-                                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                            cuda.ops()
-                                .cast_dtype(buf_b, out_ptr, x_numel as i64, 0, src_code, stream)
-                                .map_err(|e| map_strassen_err(&node.name, 0, e))
-                        }
-                    }
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))
+                } else {
+                    let ws = workspace_slice.ok_or_else(|| ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: "CUDA F32-param GateResidual requires workspace slice".to_owned(),
+                    })?;
+                    launch_cuda_gate_residual_f32_path(
+                        cuda,
+                        &node.name,
+                        *mode,
+                        x_desc.dtype,
+                        g_desc.dtype,
+                        x_ptr,
+                        y_ptr,
+                        gate_ptr,
+                        out_ptr,
+                        input_slices[0].1.len as usize,
+                        x_numel,
+                        g_numel,
+                        rows,
+                        dim,
+                        is_scalar,
+                        gate_rows,
+                        rows_per_gate,
+                        ptr_of(ws)?,
+                        ws.len,
+                        stream,
+                    )
                 }
             }
             OpKind::Attention(params) => {
@@ -4466,108 +4653,141 @@ impl LiveExecBackend {
                                 kvs, qs, scale, None, None, stream,
                             )
                         }
+                        "cuda_backend::single_head_sdpa_tiled_bf16"
+                        | "cuda_backend::single_head_sdpa_tiled_f16" => {
+                            let (ws_base, ws_len) = ws_arg.ok_or_else(|| {
+                                Error::Config(
+                                    "single_head_sdpa_tiled requires prepared F32 workspace slice"
+                                        .into(),
+                                )
+                            })?;
+                            let cv = cuda.conv_vae_ops().ok_or_else(|| {
+                                Error::Unsupported(
+                                    "single_head_sdpa_tiled requires conv_vae sidecar ops".into(),
+                                )
+                            })?;
+                            let b_sz = b as usize;
+                            let sq_u = sq as usize;
+                            let sk_u = sk as usize;
+                            let q_stride_s = q_desc.shape[1];
+                            let k_stride_s = k_desc.shape[1];
+                            let hd = head_dim as usize;
+                            let eb = q_desc.dtype.byte_size();
+                            let src_code = match q_desc.dtype {
+                                DType::Bf16 => 1,
+                                DType::Fp16 => 2,
+                                dt => {
+                                    return Err(Error::Unsupported(format!(
+                                        "single_head_sdpa_tiled on {dt}"
+                                    )));
+                                }
+                            };
+                            let bq = sq_u.min(2048);
+                            let q_f32_bytes = (bq * hd * 4).next_multiple_of(256);
+                            let k_f32_bytes = (sk_u * hd * 4).next_multiple_of(256);
+                            let scores_f32_bytes = (bq * sk_u * 4).next_multiple_of(256);
+                            let probs_low_bytes = (bq * sk_u * eb).next_multiple_of(256);
+                            let need = q_f32_bytes + k_f32_bytes + scores_f32_bytes + probs_low_bytes;
+                            if ws_len < need {
+                                return Err(Error::Config(format!(
+                                    "single_head_sdpa_tiled workspace {ws_len} B < needed {need} B"
+                                )));
+                            }
+                            let q_f32 = ws_base;
+                            let k_f32 = q_f32 + q_f32_bytes as u64;
+                            let scores_f32 = k_f32 + k_f32_bytes as u64;
+                            let probs_low = scores_f32 + scores_f32_bytes as u64;
+                            for bi in 0..b_sz {
+                                let qb_ptr = q_p + (bi * q_stride_s * hd * eb) as u64;
+                                let kb_ptr = k_p + (bi * k_stride_s * hd * eb) as u64;
+                                let vb_ptr = v_p + (bi * k_stride_s * hd * eb) as u64;
+                                let ob_ptr = o_p + (bi * q_stride_s * hd * eb) as u64;
+                                cuda.ops().cast_dtype(
+                                    kb_ptr,
+                                    k_f32,
+                                    (sk_u * hd) as i64,
+                                    src_code,
+                                    0,
+                                    stream,
+                                )?;
+                                for q0 in (0..sq_u).step_by(bq) {
+                                    let tile_q = (sq_u - q0).min(bq);
+                                    let qt_ptr = qb_ptr + (q0 * hd * eb) as u64;
+                                    let ot_ptr = ob_ptr + (q0 * hd * eb) as u64;
+                                    cuda.ops().cast_dtype(
+                                        qt_ptr,
+                                        q_f32,
+                                        (tile_q * hd) as i64,
+                                        src_code,
+                                        0,
+                                        stream,
+                                    )?;
+                                    cuda.cublas().linear_f32(
+                                        q_f32,
+                                        k_f32,
+                                        scores_f32,
+                                        tile_q,
+                                        sk_u,
+                                        hd,
+                                        cuda.cublas_workspace(),
+                                        stream,
+                                    )?;
+                                    cuda.ops().scale_f32_inplace(
+                                        scores_f32,
+                                        scale,
+                                        (tile_q * sk_u) as i64,
+                                        stream,
+                                    )?;
+                                    cv.scale_softmax_rows_f32(
+                                        scores_f32,
+                                        None,
+                                        1,
+                                        1,
+                                        tile_q,
+                                        sk_u,
+                                        stream,
+                                    )?;
+                                    cuda.ops().cast_dtype(
+                                        scores_f32,
+                                        probs_low,
+                                        (tile_q * sk_u) as i64,
+                                        0,
+                                        src_code,
+                                        stream,
+                                    )?;
+                                    match q_desc.dtype {
+                                        DType::Bf16 => cuda.cublas().matmul_nn_bf16(
+                                            probs_low,
+                                            vb_ptr,
+                                            ot_ptr,
+                                            tile_q,
+                                            hd,
+                                            sk_u,
+                                            cuda.cublas_workspace(),
+                                            stream,
+                                        )?,
+                                        DType::Fp16 => cuda.cublas().matmul_nn_fp16(
+                                            probs_low,
+                                            vb_ptr,
+                                            ot_ptr,
+                                            tile_q,
+                                            hd,
+                                            sk_u,
+                                            cuda.cublas_workspace(),
+                                            stream,
+                                        )?,
+                                        _ => unreachable!(),
+                                    }
+                                }
+                            }
+                            Ok(())
+                        }
                         "cudnn_sdpa_causal_bf16"
                         | "cudnn_sdpa_causal_f16"
                         | "cudnn_sdpa_bf16"
                         | "cudnn_sdpa_f16" => {
                             let causal = kernel_id.contains("causal");
-                            if h == 1 && h_kv == 1 && !causal && head_dim > 256 {
-                                let (scores_ptr, ws_len) = ws_arg.ok_or_else(|| {
-                                    Error::Config(
-                                        "single-head SDPA at head_dim > 256 requires workspace slice"
-                                            .into(),
-                                    )
-                                })?;
-                                let b_sz = b as usize;
-                                let sq_u = sq as usize;
-                                let sk_u = sk as usize;
-                                let hd = head_dim as usize;
-                                let eb = q_desc.dtype.byte_size();
-                                let bq = sq_u.min(2048);
-                                let need = bq * sk_u * eb;
-                                if ws_len < need {
-                                    return Err(Error::Config(format!(
-                                        "single-head SDPA workspace {ws_len} B < needed {need} B"
-                                    )));
-                                }
-                                for bi in 0..b_sz {
-                                    let qb_ptr = q_p + (bi * sq_u * hd * eb) as u64;
-                                    let kb_ptr = k_p + (bi * sk_u * hd * eb) as u64;
-                                    let vb_ptr = v_p + (bi * sk_u * hd * eb) as u64;
-                                    let ob_ptr = o_p + (bi * sq_u * hd * eb) as u64;
-                                    for q0 in (0..sq_u).step_by(bq) {
-                                        let tile_q = (sq_u - q0).min(bq);
-                                        let qt_ptr = qb_ptr + (q0 * hd * eb) as u64;
-                                        let ot_ptr = ob_ptr + (q0 * hd * eb) as u64;
-                                        match q_desc.dtype {
-                                            DType::Bf16 => {
-                                                cuda.cublas().linear_bf16_scaled(
-                                                    qt_ptr,
-                                                    kb_ptr,
-                                                    scores_ptr,
-                                                    tile_q,
-                                                    sk_u,
-                                                    hd,
-                                                    scale,
-                                                    cuda.cublas_workspace(),
-                                                    stream,
-                                                )?;
-                                                cuda.ops().row_softmax_bf16(
-                                                    scores_ptr,
-                                                    tile_q as i64,
-                                                    sk,
-                                                    stream,
-                                                )?;
-                                                cuda.cublas().matmul_nn_bf16(
-                                                    scores_ptr,
-                                                    vb_ptr,
-                                                    ot_ptr,
-                                                    tile_q,
-                                                    hd,
-                                                    sk_u,
-                                                    cuda.cublas_workspace(),
-                                                    stream,
-                                                )?;
-                                            }
-                                            DType::Fp16 => {
-                                                cuda.cublas().linear_fp16_scaled(
-                                                    qt_ptr,
-                                                    kb_ptr,
-                                                    scores_ptr,
-                                                    tile_q,
-                                                    sk_u,
-                                                    hd,
-                                                    scale,
-                                                    cuda.cublas_workspace(),
-                                                    stream,
-                                                )?;
-                                                cuda.ops().row_softmax_f16(
-                                                    scores_ptr,
-                                                    tile_q as i64,
-                                                    sk,
-                                                    stream,
-                                                )?;
-                                                cuda.cublas().matmul_nn_fp16(
-                                                    scores_ptr,
-                                                    vb_ptr,
-                                                    ot_ptr,
-                                                    tile_q,
-                                                    hd,
-                                                    sk_u,
-                                                    cuda.cublas_workspace(),
-                                                    stream,
-                                                )?;
-                                            }
-                                            dt => {
-                                                return Err(Error::Unsupported(format!(
-                                                    "single-head SDPA on {dt}"
-                                                )));
-                                            }
-                                        }
-                                    }
-                                }
-                                Ok(())
-                            } else if h != h_kv {
+                            if h != h_kv {
                                 let q_batch_stride = i64::from(sq) * qs;
                                 let kv_batch_stride = i64::from(sk) * kvs;
                                 let ws_view = match ws_arg {
@@ -4680,56 +4900,77 @@ impl LiveExecBackend {
                         ))),
                     }
                 };
-                let res = if node.sequence_parallel
-                    && let Some(pg) = self.dist.as_deref().filter(|pg| pg.is_distributed())
-                {
-                    if q_desc.shape[0] != 1
-                        || q_desc.dtype.byte_size() != 2
-                        || params.kv_heads != params.heads
-                    {
-                        Err(Error::Unsupported(format!(
-                            "CUDA Ulysses attention requires batch=1, BF16/FP16, and kv_heads==heads (got B={}, {}, H={}/{})",
-                            q_desc.shape[0], q_desc.dtype, params.heads, params.kv_heads
-                        )))
-                    } else {
-                        UlyssesShardPlan::from_local_attention(
-                            UlyssesRankConfig::from_process_group(pg),
-                            q_desc.shape[1],
-                            k_desc.shape[1],
+                let res = if node.sequence_parallel && self.prepared_ulysses_rank.is_distributed() {
+                    let pg = self.dist.as_deref().ok_or_else(|| ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: "prepared distributed Ulysses rank missing attached ProcessGroup"
+                            .to_owned(),
+                    })?;
+                    let meta = node.ulysses_meta.as_ref();
+                    let dist_res = UlyssesShardPlan::from_local_attention_with_global(
+                        self.prepared_ulysses_rank,
+                        q_desc.shape[1],
+                        k_desc.shape[1],
+                        meta.map(|m| m.global_seq_q),
+                        meta.map(|m| m.global_seq_kv),
+                        params.heads,
+                        params.kv_heads,
+                        params.head_dim,
+                    )
+                    .map_err(|e| Error::Config(e.to_string()))
+                    .and_then(|shard| {
+                        let eb = q_desc.dtype.byte_size();
+                        pg.ulysses_cross_sdpa_with_local(
+                            &self.engine,
+                            q_ptr,
+                            k_ptr,
+                            v_ptr,
+                            out_ptr,
+                            shard.padded_seq_len,
+                            shard.padded_kv_seq_len,
                             params.heads,
-                            params.kv_heads,
                             params.head_dim,
+                            |q_h, k_h, v_h, o_h, h_l| {
+                                // Pass the TRUE unpadded global lengths `(shard.seq_len, shard.kv_seq_len)`
+                                // so padded key/value tail positions NEVER enter softmax (`cr-444` P0-4).
+                                run_sdpa(
+                                    q_h,
+                                    k_h,
+                                    v_h,
+                                    o_h,
+                                    1,
+                                    h_l as i32,
+                                    h_l as i32,
+                                    shard.seq_len as i32,
+                                    shard.kv_seq_len as i32,
+                                )?;
+                                if shard.seq_len < shard.padded_seq_len {
+                                    let row_bytes = h_l * params.head_dim * eb;
+                                    let pad_off = (shard.seq_len * row_bytes) as u64;
+                                    let pad_bytes =
+                                        (shard.padded_seq_len - shard.seq_len) * row_bytes;
+                                    cuda.driver_arc().memset_d8_on_stream(
+                                        o_h + pad_off,
+                                        0,
+                                        pad_bytes,
+                                        stream,
+                                    )?;
+                                }
+                                Ok(())
+                            },
                         )
-                        .map_err(|e| Error::Config(e.to_string()))
-                        .and_then(|shard| {
-                            let (g_sq, g_sk) = (shard.padded_seq_len, shard.padded_kv_seq_len);
-                            pg.ulysses_cross_sdpa_with_local(
-                                &self.engine,
-                                q_ptr,
-                                k_ptr,
-                                v_ptr,
-                                out_ptr,
-                                g_sq,
-                                g_sk,
-                                params.heads,
-                                params.head_dim,
-                                |q_h, k_h, v_h, o_h, h_l| {
-                                    run_sdpa(
-                                        q_h,
-                                        k_h,
-                                        v_h,
-                                        o_h,
-                                        1,
-                                        h_l as i32,
-                                        h_l as i32,
-                                        g_sq as i32,
-                                        g_sk as i32,
-                                    )
-                                },
-                            )
-                        })
+                    });
+                    if dist_res.is_err() {
+                        self.abort_distributed_on_error();
                     }
+                    dist_res
                 } else {
+                    let meta = node.ulysses_meta.as_ref();
+                    let valid_sq = meta
+                        .map_or(seq_q, |m| (m.global_seq_q as i32).min(seq_q));
+                    let valid_sk = meta
+                        .map_or(seq_k, |m| (m.global_seq_kv as i32).min(seq_k));
+                    let eb = q_desc.dtype.byte_size();
                     run_sdpa(
                         q_ptr,
                         k_ptr,
@@ -4738,9 +4979,26 @@ impl LiveExecBackend {
                         batch,
                         heads,
                         params.kv_heads as i32,
-                        seq_q,
-                        seq_k,
+                        valid_sq,
+                        valid_sk,
                     )
+                    .and_then(|()| {
+                        if valid_sq < seq_q {
+                            let row_bytes = (heads as usize) * params.head_dim * eb;
+                            for bi in 0..(batch as usize) {
+                                let base = out_ptr + (bi * (seq_q as usize) * row_bytes) as u64;
+                                let pad_off = (valid_sq as usize * row_bytes) as u64;
+                                let pad_bytes = ((seq_q - valid_sq) as usize) * row_bytes;
+                                cuda.driver_arc().memset_d8_on_stream(
+                                    base + pad_off,
+                                    0,
+                                    pad_bytes,
+                                    stream,
+                                )?;
+                            }
+                        }
+                        Ok(())
+                    })
                 };
                 res.map_err(|e| map_strassen_err(&node.name, 0, e))
             }
@@ -5391,8 +5649,611 @@ impl LiveExecBackend {
                         };
                         cv.unary(out_desc.dtype, a_ptr, out_ptr, code, param, numel, stream)
                     }
+                    ElementwiseOp::Clamp { min, max } => {
+                        if out_ptr != a_ptr {
+                            cuda.dtod_async(out_ptr, a_ptr, input_slices[0].1.len as usize)
+                                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                        }
+                        let (lo, hi) = (min.to_f32(), max.to_f32());
+                        match out_desc.dtype {
+                            DType::Bf16 => cuda
+                                .ops()
+                                .clamp_bf16_inplace(out_ptr, lo, hi, numel as i64, stream),
+                            DType::Fp16 => cuda
+                                .ops()
+                                .clamp_f16_inplace(out_ptr, lo, hi, numel as i64, stream),
+                            DType::F32 => cuda
+                                .ops()
+                                .clamp_f32_inplace(out_ptr, lo, hi, numel as i64, stream),
+                            dt => Err(Error::Unsupported(format!(
+                                "CUDA Clamp unsupported dtype {dt}"
+                            ))),
+                        }
+                    }
                 };
                 res.map_err(|e| map_strassen_err(&node.name, 0, e))
+            }
+            OpKind::QuickGelu => {
+                let in_desc = input_descs[0];
+                let numel = in_desc.numel().map_err(|e| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: e.to_string(),
+                })?;
+                let a_ptr = ptr_of(&input_slices[0].1)?;
+                let out_ptr = ptr_of(&output_slices[0].1)?;
+                let ws = workspace_slice.ok_or_else(|| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: "CUDA QuickGelu requires workspace slice".to_owned(),
+                })?;
+                let ws_ptr = ptr_of(ws)?;
+                let cv = cuda.conv_vae_ops().ok_or_else(|| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: "CUDA QuickGelu requires conv_vae sidecar ops".to_owned(),
+                })?;
+                match in_desc.dtype {
+                    DType::Bf16 => {
+                        cv.scale_bf16(a_ptr, ws_ptr, 1.702, numel, stream)
+                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                        cuda.ops()
+                            .sigmoid_mul_bf16(a_ptr, ws_ptr, out_ptr, numel as i64, stream)
+                            .map_err(|e| map_strassen_err(&node.name, 0, e))
+                    }
+                    DType::F32 => {
+                        cuda.dtod_async(ws_ptr, a_ptr, numel * 4)
+                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                        cuda.ops()
+                            .scale_f32_inplace(ws_ptr, 1.702, numel as i64, stream)
+                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                        cv.unary(DType::F32, ws_ptr, ws_ptr, 2, 0.0, numel, stream)
+                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                        cv.mul_elementwise(DType::F32, a_ptr, ws_ptr, out_ptr, numel, stream)
+                            .map_err(|e| map_strassen_err(&node.name, 0, e))
+                    }
+                    DType::Fp16 => {
+                        let buf_bytes = (numel * 4).next_multiple_of(256);
+                        let buf_a = ws_ptr;
+                        let buf_b = ws_ptr + buf_bytes as u64;
+                        cuda.ops()
+                            .cast_dtype(a_ptr, buf_a, numel as i64, 2, 0, stream)
+                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                        cuda.dtod_async(buf_b, buf_a, numel * 4)
+                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                        cuda.ops()
+                            .scale_f32_inplace(buf_b, 1.702, numel as i64, stream)
+                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                        cv.unary(DType::F32, buf_b, buf_b, 2, 0.0, numel, stream)
+                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                        cv.mul_elementwise(DType::F32, buf_a, buf_b, buf_a, numel, stream)
+                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                        cuda.ops()
+                            .cast_dtype(buf_a, out_ptr, numel as i64, 0, 2, stream)
+                            .map_err(|e| map_strassen_err(&node.name, 0, e))
+                    }
+                    dt => Err(ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: format!("CUDA QuickGelu unsupported dtype {dt}"),
+                    }),
+                }
+            }
+            OpKind::Expand { target_shape } => {
+                let in_desc = input_descs[0];
+                let out_rank = target_shape.len();
+                let in_rank = in_desc.shape.len();
+                let pad = out_rank.saturating_sub(in_rank);
+                let mut in_strides = vec![1i64; in_rank];
+                for d in (0..in_rank.saturating_sub(1)).rev() {
+                    in_strides[d] = in_strides[d + 1] * (in_desc.shape[d + 1] as i64);
+                }
+                let shape_i64: Vec<i64> = target_shape.iter().map(|&d| d as i64).collect();
+                let mut strides_i64 = vec![0i64; out_rank];
+                for (od, dst) in strides_i64.iter_mut().enumerate() {
+                    if od >= pad {
+                        let id = od - pad;
+                        *dst = if in_desc.shape[id] == 1 { 0 } else { in_strides[id] };
+                    }
+                }
+                let src_ptr = ptr_of(&input_slices[0].1)?;
+                let dst_ptr = ptr_of(&output_slices[0].1)?;
+                cuda.ops()
+                    .copy_strided(
+                        src_ptr,
+                        dst_ptr,
+                        &shape_i64,
+                        &strides_i64,
+                        in_desc.dtype.byte_size() as i32,
+                        stream,
+                    )
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))
+            }
+            OpKind::ScaleBy => {
+                let x_desc = input_descs[0];
+                let s_desc = input_descs[1];
+                let numel = x_desc.numel().map_err(|e| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: e.to_string(),
+                })?;
+                let x_ptr = ptr_of(&input_slices[0].1)?;
+                let s_ptr = ptr_of(&input_slices[1].1)?;
+                let out_ptr = ptr_of(&output_slices[0].1)?;
+                let ws = workspace_slice.ok_or_else(|| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: "CUDA ScaleBy requires workspace slice".to_owned(),
+                })?;
+                let ws_ptr = ptr_of(ws)?;
+                let cv = cuda.conv_vae_ops().ok_or_else(|| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: "CUDA ScaleBy requires conv_vae sidecar ops".to_owned(),
+                })?;
+                if x_desc.dtype == s_desc.dtype {
+                    cuda.ops()
+                        .copy_strided(
+                            s_ptr,
+                            ws_ptr,
+                            &[numel as i64],
+                            &[0],
+                            x_desc.dtype.byte_size() as i32,
+                            stream,
+                        )
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                    cv.mul_elementwise(x_desc.dtype, x_ptr, ws_ptr, out_ptr, numel, stream)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))
+                } else {
+                    let buf_bytes = (numel * 4).next_multiple_of(256);
+                    let buf_a = ws_ptr;
+                    let buf_b = ws_ptr + buf_bytes as u64;
+                    let x_code = dtype_to_cast_code(x_desc.dtype)?;
+                    cuda.ops()
+                        .cast_dtype(x_ptr, buf_a, numel as i64, x_code, 0, stream)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                    cuda.ops()
+                        .copy_strided(s_ptr, buf_b, &[numel as i64], &[0], 4, stream)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                    cv.mul_elementwise(DType::F32, buf_a, buf_b, buf_a, numel, stream)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                    cuda.ops()
+                        .cast_dtype(buf_a, out_ptr, numel as i64, 0, x_code, stream)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))
+                }
+            }
+            OpKind::ShardSequence { axis, global_len } => {
+                let in_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let src_ptr = ptr_of(&input_slices[0].1)?;
+                let dst_ptr = ptr_of(&output_slices[0].1)?;
+                let ws_rank = self.prepared_ulysses_rank;
+                let eb = in_desc.dtype.byte_size();
+                let outer: usize = in_desc.shape[..*axis].iter().product();
+                let inner: usize = in_desc.shape[*axis + 1..].iter().product();
+                let in_axis = in_desc.shape[*axis];
+                let out_axis = out_desc.shape[*axis];
+                let start = if ws_rank.is_distributed() {
+                    ws_rank.rank * out_axis
+                } else {
+                    0
+                };
+                let valid = (*global_len).min(in_axis).saturating_sub(start).min(out_axis);
+                if valid < out_axis {
+                    cuda.driver_arc()
+                        .memset_d8_on_stream(dst_ptr, 0, output_slices[0].1.len as usize, stream)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                }
+                if valid == 0 {
+                    return Ok(());
+                }
+                if outer == 1 && start == 0 && valid == in_axis && valid == out_axis {
+                    return cuda
+                        .dtod_async(dst_ptr, src_ptr, input_slices[0].1.len as usize)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e));
+                }
+                let width_bytes = valid * inner * eb;
+                let src_pitch = in_axis * inner * eb;
+                let dst_pitch = out_axis * inner * eb;
+                let src_x = start * inner * eb;
+                if outer == 1 {
+                    cuda.dtod_async(dst_ptr, src_ptr + src_x as u64, width_bytes)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))
+                } else {
+                    cuda.memcpy_2d_dtod_async(
+                        dst_ptr,
+                        dst_pitch,
+                        0,
+                        src_ptr,
+                        src_pitch,
+                        src_x,
+                        width_bytes,
+                        outer,
+                    )
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))
+                }
+            }
+            OpKind::GatherSequence { axis, global_len } => {
+                let in_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let src_ptr = ptr_of(&input_slices[0].1)?;
+                let dst_ptr = ptr_of(&output_slices[0].1)?;
+                let ws_rank = self.prepared_ulysses_rank;
+                let eb = in_desc.dtype.byte_size();
+                let outer: usize = out_desc.shape[..*axis].iter().product();
+                let inner: usize = out_desc.shape[*axis + 1..].iter().product();
+                let in_axis = in_desc.shape[*axis];
+                let out_axis = out_desc.shape[*axis];
+                if ws_rank.is_distributed() {
+                    let pg = self.dist.as_deref().ok_or_else(|| ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: "prepared distributed Ulysses rank missing attached ProcessGroup"
+                            .to_owned(),
+                    })?;
+                    let inner_bytes = inner * eb;
+                    let rank_byte_counts: Vec<usize> = (0..ws_rank.world_size)
+                        .map(|r| {
+                            let valid_r = (*global_len)
+                                .saturating_sub(r * in_axis)
+                                .min(in_axis);
+                            valid_r * inner_bytes
+                        })
+                        .collect();
+                    let my_bytes = rank_byte_counts[ws_rank.rank];
+                    for o in 0..outer {
+                        let send_p = src_ptr + (o * in_axis * inner_bytes) as u64;
+                        let recv_p = dst_ptr + (o * out_axis * inner_bytes) as u64;
+                        let res = pg.all_gather_bytes_ragged(
+                            &self.engine,
+                            (my_bytes > 0).then_some(send_p),
+                            my_bytes,
+                            &rank_byte_counts,
+                            recv_p,
+                        );
+                        if let Err(e) = res {
+                            self.abort_distributed_on_error();
+                            return Err(map_strassen_err(&node.name, 0, e));
+                        }
+                    }
+                    Ok(())
+                } else if outer == 1 && in_axis == out_axis {
+                    cuda.dtod_async(dst_ptr, src_ptr, output_slices[0].1.len as usize)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))
+                } else {
+                    let copy_len = (*global_len).min(in_axis).min(out_axis);
+                    let width_bytes = copy_len * inner * eb;
+                    let src_pitch = in_axis * inner * eb;
+                    let dst_pitch = out_axis * inner * eb;
+                    if outer == 1 {
+                        cuda.dtod_async(dst_ptr, src_ptr, width_bytes)
+                            .map_err(|e| map_strassen_err(&node.name, 0, e))
+                    } else {
+                        cuda.memcpy_2d_dtod_async(
+                            dst_ptr,
+                            dst_pitch,
+                            0,
+                            src_ptr,
+                            src_pitch,
+                            0,
+                            width_bytes,
+                            outer,
+                        )
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))
+                    }
+                }
+            }
+            OpKind::Moe {
+                experts,
+                top_k,
+                in_features,
+                hidden,
+                act,
+                router,
+                router_weight,
+                router_bias,
+                expert_weights,
+                shared_weights,
+                ..
+            } => {
+                let router_score = &router.score;
+                let renormalize = &router.renorm;
+                let in_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let numel = in_desc.numel().map_err(|e| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: e.to_string(),
+                })?;
+                let tokens = numel / (*in_features).max(1);
+                let x_ptr = ptr_of(&input_slices[0].1)?;
+                let out_ptr = ptr_of(&output_slices[0].1)?;
+                let ws = workspace_slice.ok_or_else(|| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: "CUDA Moe requires workspace slice".to_owned(),
+                })?;
+                let ws_base = ptr_of(ws)?;
+                let cv = cuda.conv_vae_ops().ok_or_else(|| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: "CUDA Moe requires conv_vae sidecar ops".to_owned(),
+                })?;
+                let eb = in_desc.dtype.byte_size();
+                let x_code = dtype_to_cast_code(in_desc.dtype)?;
+                let x_f32_bytes = (tokens * *in_features * 4).next_multiple_of(256);
+                let rw_f32_bytes = (*experts * *in_features * 4).next_multiple_of(256);
+                let logits_bytes = (tokens * *experts * 4).next_multiple_of(256);
+                let acc_bytes = x_f32_bytes;
+                let exp_f32_bytes = x_f32_bytes;
+                let gather_x_bytes = (tokens * *in_features * eb).next_multiple_of(256);
+                let exp_out_bytes = gather_x_bytes;
+                let mid_bytes = (tokens * *hidden * eb).next_multiple_of(256);
+                let total_need = (x_f32_bytes
+                    + rw_f32_bytes
+                    + logits_bytes
+                    + acc_bytes
+                    + exp_f32_bytes
+                    + gather_x_bytes
+                    + exp_out_bytes
+                    + mid_bytes * 2) as u64;
+                if ws.len < total_need {
+                    return Err(ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: format!(
+                            "CUDA Moe workspace {} B < needed {} B",
+                            ws.len, total_need
+                        ),
+                    });
+                }
+                let x_f32 = ws_base;
+                let rw_f32 = x_f32 + x_f32_bytes as u64;
+                let logits_off_rel = x_f32_bytes + rw_f32_bytes;
+                let logits_f32 = ws_base + logits_off_rel as u64;
+                let acc_f32 = logits_f32 + logits_bytes as u64;
+                let exp_f32 = acc_f32 + acc_bytes as u64;
+                let gather_x = exp_f32 + exp_f32_bytes as u64;
+                let exp_out = gather_x + gather_x_bytes as u64;
+                let mid_a = exp_out + exp_out_bytes as u64;
+                let mid_b = mid_a + mid_bytes as u64;
+
+                if in_desc.dtype == DType::F32 {
+                    cuda.dtod_async(x_f32, x_ptr, tokens * *in_features * 4)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                } else {
+                    cuda.ops()
+                        .cast_dtype(x_ptr, x_f32, (tokens * *in_features) as i64, x_code, 0, stream)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                }
+                let rw_ptr = resolve_cuda_weight_ptr(state, router_weight, weight_slot)?;
+                let rw_dt = weight_dtype(router_weight)?;
+                if rw_dt == DType::F32 {
+                    cuda.dtod_async(rw_f32, rw_ptr, *experts * *in_features * 4)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                } else {
+                    cuda.ops()
+                        .cast_dtype(
+                            rw_ptr,
+                            rw_f32,
+                            (*experts * *in_features) as i64,
+                            dtype_to_cast_code(rw_dt)?,
+                            0,
+                            stream,
+                        )
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                }
+                cuda.cublas()
+                    .linear_f32(
+                        x_f32,
+                        rw_f32,
+                        logits_f32,
+                        tokens,
+                        *experts,
+                        *in_features,
+                        cuda.cublas_workspace(),
+                        stream,
+                    )
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                if let Some(rb) = router_bias {
+                    let rb_ptr = resolve_cuda_weight_ptr(state, rb, weight_slot)?;
+                    let rb_dt = weight_dtype(rb)?;
+                    let rb_f32 = if rb_dt == DType::F32 {
+                        rb_ptr
+                    } else {
+                        cuda.ops()
+                            .cast_dtype(
+                                rb_ptr,
+                                acc_f32,
+                                *experts as i64,
+                                dtype_to_cast_code(rb_dt)?,
+                                0,
+                                stream,
+                            )
+                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                        acc_f32
+                    };
+                    cv.add_bias_f32(logits_f32, rb_f32, tokens, *experts, stream)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                }
+
+                let mut logits_bytes_host = vec![0u8; tokens * *experts * 4];
+                arena
+                    .download_at_sync(
+                        ws.offset as usize + logits_off_rel,
+                        &mut logits_bytes_host,
+                        stream,
+                    )
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                let mut by_expert: Vec<Vec<(usize, f32)>> = vec![Vec::new(); *experts];
+                let mut scores = vec![0.0_f32; *experts];
+                for t in 0..tokens {
+                    let row = &logits_bytes_host[t * *experts * 4..(t + 1) * *experts * 4];
+                    let row_logits: Vec<f32> = row
+                        .chunks_exact(4)
+                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect();
+                    match router_score {
+                        RouterScore::Softmax => {
+                            let max_l = row_logits
+                                .iter()
+                                .copied()
+                                .fold(f32::NEG_INFINITY, f32::max);
+                            let mut sum = 0.0_f32;
+                            for (e, &l) in row_logits.iter().enumerate() {
+                                let v = (l - max_l).exp();
+                                scores[e] = v;
+                                sum += v;
+                            }
+                            let inv = if sum > 0.0 { 1.0_f32 / sum } else { 0.0 };
+                            for s in &mut scores {
+                                *s *= inv;
+                            }
+                        }
+                        RouterScore::Sigmoid => {
+                            for (e, &l) in row_logits.iter().enumerate() {
+                                scores[e] = 1.0_f32 / (1.0_f32 + (-l).exp());
+                            }
+                        }
+                    }
+                    let mut order: Vec<usize> = (0..*experts).collect();
+                    order.sort_by(|&a, &b| {
+                        scores[b]
+                            .total_cmp(&scores[a])
+                            .then_with(|| a.cmp(&b))
+                    });
+                    let mut chosen: Vec<(usize, f32)> = order
+                        .into_iter()
+                        .take(*top_k)
+                        .map(|e| (e, scores[e]))
+                        .collect();
+                    if *renormalize {
+                        let sum: f32 = chosen.iter().map(|&(_, w)| w).sum();
+                        if sum > 0.0 {
+                            for (_, w) in &mut chosen {
+                                *w /= sum;
+                            }
+                        }
+                    }
+                    for (e, w) in chosen {
+                        by_expert[e].push((t, w));
+                    }
+                }
+
+                cuda.driver_arc()
+                    .memset_d8_on_stream(acc_f32, 0, tokens * *in_features * 4, stream)
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                let row_eb = (*in_features * eb) as u64;
+                let row_f32_b = (*in_features * 4) as u64;
+                for (e, assigned) in by_expert.iter().enumerate() {
+                    if assigned.is_empty() {
+                        continue;
+                    }
+                    let m = assigned.len();
+                    for (slot_i, &(tok_i, _)) in assigned.iter().enumerate() {
+                        cuda.dtod_async(
+                            gather_x + (slot_i as u64) * row_eb,
+                            x_ptr + (tok_i as u64) * row_eb,
+                            *in_features * eb,
+                        )
+                        .map_err(|err| map_strassen_err(&node.name, 0, err))?;
+                    }
+                    launch_cuda_moe_expert_ffn(
+                        cuda,
+                        cv,
+                        state,
+                        &node.name,
+                        in_desc.dtype,
+                        *act,
+                        &expert_weights[e],
+                        weight_slot,
+                        gather_x,
+                        exp_out,
+                        mid_a,
+                        mid_b,
+                        m,
+                        *in_features,
+                        *hidden,
+                        stream,
+                    )?;
+                    if in_desc.dtype == DType::F32 {
+                        cuda.dtod_async(exp_f32, exp_out, m * *in_features * 4)
+                            .map_err(|err| map_strassen_err(&node.name, 0, err))?;
+                    } else {
+                        cuda.ops()
+                            .cast_dtype(
+                                exp_out,
+                                exp_f32,
+                                (m * *in_features) as i64,
+                                x_code,
+                                0,
+                                stream,
+                            )
+                            .map_err(|err| map_strassen_err(&node.name, 0, err))?;
+                    }
+                    for (slot_i, &(tok_i, w)) in assigned.iter().enumerate() {
+                        let e_row = exp_f32 + (slot_i as u64) * row_f32_b;
+                        let dst_row = acc_f32 + (tok_i as u64) * row_f32_b;
+                        cuda.ops()
+                            .scale_f32_inplace(e_row, w, *in_features as i64, stream)
+                            .map_err(|err| map_strassen_err(&node.name, 0, err))?;
+                        cuda.ops()
+                            .add_f32_inplace(dst_row, e_row, *in_features as i64, stream)
+                            .map_err(|err| map_strassen_err(&node.name, 0, err))?;
+                    }
+                }
+                for sw in shared_weights {
+                    launch_cuda_moe_expert_ffn(
+                        cuda,
+                        cv,
+                        state,
+                        &node.name,
+                        in_desc.dtype,
+                        *act,
+                        sw,
+                        weight_slot,
+                        x_ptr,
+                        exp_out,
+                        mid_a,
+                        mid_b,
+                        tokens,
+                        *in_features,
+                        *hidden,
+                        stream,
+                    )?;
+                    if in_desc.dtype == DType::F32 {
+                        cuda.ops()
+                            .add_f32_inplace(
+                                acc_f32,
+                                exp_out,
+                                (tokens * *in_features) as i64,
+                                stream,
+                            )
+                            .map_err(|err| map_strassen_err(&node.name, 0, err))?;
+                    } else {
+                        cuda.ops()
+                            .cast_dtype(
+                                exp_out,
+                                exp_f32,
+                                (tokens * *in_features) as i64,
+                                x_code,
+                                0,
+                                stream,
+                            )
+                            .map_err(|err| map_strassen_err(&node.name, 0, err))?;
+                        cuda.ops()
+                            .add_f32_inplace(
+                                acc_f32,
+                                exp_f32,
+                                (tokens * *in_features) as i64,
+                                stream,
+                            )
+                            .map_err(|err| map_strassen_err(&node.name, 0, err))?;
+                    }
+                }
+                if out_desc.dtype == DType::F32 {
+                    cuda.dtod_async(out_ptr, acc_f32, tokens * *in_features * 4)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))
+                } else {
+                    cuda.ops()
+                        .cast_dtype(
+                            acc_f32,
+                            out_ptr,
+                            (tokens * *in_features) as i64,
+                            0,
+                            dtype_to_cast_code(out_desc.dtype)?,
+                            stream,
+                        )
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))
+                }
             }
             OpKind::Cast { target } => {
                 let in_desc = input_descs[0];
@@ -6158,14 +7019,608 @@ fn effective_attn_dims(
     q: &TensorDesc,
     k: &TensorDesc,
 ) -> Result<(usize, usize, usize, usize), PlanError> {
+    let meta = node.ulysses_meta.as_ref();
     if node.sequence_parallel && graph.ulysses_rank.is_distributed() {
-        let sp = UlyssesShardPlan::from_local_attention(
-            graph.ulysses_rank, q.shape[1], k.shape[1], p.heads, p.kv_heads, p.head_dim,
+        let sp = UlyssesShardPlan::from_local_attention_with_global(
+            graph.ulysses_rank,
+            q.shape[1],
+            k.shape[1],
+            meta.map(|m| m.global_seq_q),
+            meta.map(|m| m.global_seq_kv),
+            p.heads,
+            p.kv_heads,
+            p.head_dim,
         )?;
-        Ok((sp.local_head_count, sp.local_kv_head_count, sp.padded_seq_len, sp.padded_kv_seq_len))
+        Ok((sp.local_head_count, sp.local_kv_head_count, sp.seq_len, sp.kv_seq_len))
     } else {
-        Ok((p.heads, p.kv_heads, q.shape[1], k.shape[1]))
+        let sq = meta.map_or(q.shape[1], |m| m.global_seq_q.min(q.shape[1]));
+        let sk = meta.map_or(k.shape[1], |m| m.global_seq_kv.min(k.shape[1]));
+        Ok((p.heads, p.kv_heads, sq, sk))
     }
+}
+
+#[cfg(feature = "cuda")]
+fn modulate_f32_workspace_bytes(
+    x: &TensorDesc,
+    scale: &TensorDesc,
+    shift_dt: Option<DType>,
+    zero_centered: bool,
+) -> Result<u64, String> {
+    let fast_half = matches!(x.dtype, DType::Bf16 | DType::Fp16)
+        && !zero_centered
+        && shift_dt == Some(x.dtype)
+        && scale.dtype == x.dtype;
+    if fast_half {
+        return Ok(0);
+    }
+    let dim = *x
+        .shape
+        .last()
+        .ok_or_else(|| "modulate input rank 0".to_owned())?;
+    let x_numel = x.numel().map_err(|e| e.to_string())?;
+    let scale_numel = scale.numel().map_err(|e| e.to_string())?;
+    let buf_bytes = (x_numel as u64)
+        .checked_mul(4)
+        .and_then(|v| v.checked_next_multiple_of(256))
+        .ok_or_else(|| "modulate F32 workspace overflow".to_owned())?;
+    let aux_bytes = (scale_numel.max(dim) as u64)
+        .checked_mul(4)
+        .and_then(|v| v.checked_next_multiple_of(256))
+        .ok_or_else(|| "modulate F32 aux overflow".to_owned())?;
+    buf_bytes
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(aux_bytes))
+        .ok_or_else(|| "modulate F32 total workspace overflow".to_owned())
+}
+
+#[cfg(feature = "cuda")]
+fn moe_cuda_workspace_bytes(
+    tokens: usize,
+    experts: usize,
+    in_features: usize,
+    hidden: usize,
+    dtype: DType,
+) -> Result<u64, String> {
+    let eb = dtype.byte_size();
+    let align = |n: usize, mul: usize| -> Result<u64, String> {
+        (n as u64)
+            .checked_mul(mul as u64)
+            .and_then(|v| v.checked_next_multiple_of(256))
+            .ok_or_else(|| "moe workspace overflow".to_owned())
+    };
+    let x_f32 = align(tokens.saturating_mul(in_features), 4)?;
+    let rw_f32 = align(experts.saturating_mul(in_features), 4)?;
+    let logits = align(tokens.saturating_mul(experts), 4)?;
+    let x_eb = align(tokens.saturating_mul(in_features), eb)?;
+    let mid_eb = align(tokens.saturating_mul(hidden), eb)?;
+    x_f32
+        .checked_mul(3)
+        .and_then(|v| v.checked_add(rw_f32))
+        .and_then(|v| v.checked_add(logits))
+        .and_then(|v| v.checked_add(x_eb.checked_mul(2)?))
+        .and_then(|v| v.checked_add(mid_eb.checked_mul(2)?))
+        .ok_or_else(|| "moe total workspace overflow".to_owned())
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn launch_cuda_modulate_f32_path(
+    cuda: &CudaEngineInner,
+    node_name: &str,
+    x_dtype: DType,
+    norm_kind: NormKind,
+    zero_centered: bool,
+    out_ptr: CuDevicePtr,
+    x_ptr: CuDevicePtr,
+    nw_info: Option<(CuDevicePtr, DType)>,
+    nb_info: Option<(CuDevicePtr, DType)>,
+    shift_info: Option<(CuDevicePtr, DType)>,
+    scale_info: (CuDevicePtr, DType),
+    rows: usize,
+    dim: usize,
+    mod_rows: usize,
+    rows_per_mod: i64,
+    eps: f32,
+    ws_base: CuDevicePtr,
+    ws_len: u64,
+    stream: crate::cuda_ffi::StreamHandle,
+) -> Result<(), ExecError> {
+    let cv = cuda.conv_vae_ops().ok_or_else(|| ExecError::Backend {
+        context: node_name.to_owned(),
+        detail: "CUDA F32-param Modulate requires conv_vae sidecar ops".to_owned(),
+    })?;
+    let x_numel = rows * dim;
+    let mod_numel = mod_rows * dim;
+    let buf_bytes = (x_numel * 4).next_multiple_of(256);
+    let aux_bytes = (mod_numel.max(dim) * 4).next_multiple_of(256);
+    let need = (buf_bytes * 2 + aux_bytes) as u64;
+    if ws_len < need {
+        return Err(ExecError::Backend {
+            context: node_name.to_owned(),
+            detail: format!("CUDA F32-param Modulate workspace {ws_len} B < needed {need} B"),
+        });
+    }
+    let buf_a = ws_base;
+    let buf_b = buf_a + buf_bytes as u64;
+    let buf_c = buf_b + buf_bytes as u64;
+    let x_code = dtype_to_cast_code(x_dtype)?;
+    if x_dtype == DType::F32 {
+        cuda.dtod_async(buf_a, x_ptr, x_numel * 4)
+            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+    } else {
+        cuda.ops()
+            .cast_dtype(x_ptr, buf_a, x_numel as i64, x_code, 0, stream)
+            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+    }
+
+    let load_dim_f32 = |ptr: CuDevicePtr, dt: DType, dst: CuDevicePtr| -> Result<CuDevicePtr, ExecError> {
+        if dt == DType::F32 {
+            Ok(ptr)
+        } else {
+            cuda.ops()
+                .cast_dtype(ptr, dst, dim as i64, dtype_to_cast_code(dt)?, 0, stream)
+                .map_err(|e| map_strassen_err(node_name, 0, e))?;
+            Ok(dst)
+        }
+    };
+
+    match norm_kind {
+        NormKind::RmsNorm => {
+            let w_f32 = match nw_info {
+                Some((p, dt)) => Some(load_dim_f32(p, dt, buf_c)?),
+                None => None,
+            };
+            if zero_centered && w_f32.is_some() {
+                cuda.ops()
+                    .zero_center_rms_norm_f32(
+                        buf_a,
+                        w_f32,
+                        buf_b,
+                        rows as i64,
+                        dim as i32,
+                        eps,
+                        stream,
+                    )
+                    .map_err(|e| map_strassen_err(node_name, 0, e))?;
+            } else {
+                cuda.ops()
+                    .rmsnorm_fp32(buf_a, w_f32, buf_b, rows as i64, dim as i32, eps, stream)
+                    .map_err(|e| map_strassen_err(node_name, 0, e))?;
+            }
+        }
+        NormKind::LayerNorm => {
+            if zero_centered && let Some((wp, wdt)) = nw_info {
+                cv.layer_norm_affine_f32(buf_a, None, None, buf_b, rows, dim, eps, stream)
+                    .map_err(|e| map_strassen_err(node_name, 0, e))?;
+                let w_f32 = load_dim_f32(wp, wdt, buf_c)?;
+                cuda.ops()
+                    .copy_strided(w_f32, buf_a, &[rows as i64, dim as i64], &[0, 1], 4, stream)
+                    .map_err(|e| map_strassen_err(node_name, 0, e))?;
+                cv.mul_elementwise(DType::F32, buf_a, buf_b, buf_a, x_numel, stream)
+                    .map_err(|e| map_strassen_err(node_name, 0, e))?;
+                cuda.ops()
+                    .add_f32_inplace(buf_b, buf_a, x_numel as i64, stream)
+                    .map_err(|e| map_strassen_err(node_name, 0, e))?;
+                if let Some((bp, bdt)) = nb_info {
+                    let b_f32 = load_dim_f32(bp, bdt, buf_c)?;
+                    cv.add_bias_f32(buf_b, b_f32, rows, dim, stream)
+                        .map_err(|e| map_strassen_err(node_name, 0, e))?;
+                }
+            } else {
+                let w_f32 = match nw_info {
+                    Some((p, dt)) => Some(load_dim_f32(p, dt, buf_c)?),
+                    None => None,
+                };
+                cv.layer_norm_affine_f32(buf_a, w_f32, None, buf_b, rows, dim, eps, stream)
+                    .map_err(|e| map_strassen_err(node_name, 0, e))?;
+                if let Some((bp, bdt)) = nb_info {
+                    let b_f32 = load_dim_f32(bp, bdt, buf_c)?;
+                    cv.add_bias_f32(buf_b, b_f32, rows, dim, stream)
+                        .map_err(|e| map_strassen_err(node_name, 0, e))?;
+                }
+            }
+        }
+    }
+
+    let load_mod_param =
+        |ptr: CuDevicePtr, dt: DType| -> Result<CuDevicePtr, ExecError> {
+            let src_f32 = if dt == DType::F32 {
+                ptr
+            } else {
+                cuda.ops()
+                    .cast_dtype(
+                        ptr,
+                        buf_c,
+                        mod_numel as i64,
+                        dtype_to_cast_code(dt)?,
+                        0,
+                        stream,
+                    )
+                    .map_err(|e| map_strassen_err(node_name, 0, e))?;
+                buf_c
+            };
+            if mod_rows == rows {
+                Ok(src_f32)
+            } else {
+                cuda.ops()
+                    .copy_strided(
+                        src_f32,
+                        buf_a,
+                        &[mod_rows as i64, rows_per_mod, dim as i64],
+                        &[dim as i64, 0, 1],
+                        4,
+                        stream,
+                    )
+                    .map_err(|e| map_strassen_err(node_name, 0, e))?;
+                Ok(buf_a)
+            }
+        };
+
+    // (1 + scale) * normed = normed + scale * normed in full IEEE FP32.
+    let scale_f32 = load_mod_param(scale_info.0, scale_info.1)?;
+    cv.mul_elementwise(DType::F32, buf_b, scale_f32, buf_a, x_numel, stream)
+        .map_err(|e| map_strassen_err(node_name, 0, e))?;
+    cuda.ops()
+        .add_f32_inplace(buf_b, buf_a, x_numel as i64, stream)
+        .map_err(|e| map_strassen_err(node_name, 0, e))?;
+
+    if let Some((sp, sdt)) = shift_info {
+        let shift_f32 = load_mod_param(sp, sdt)?;
+        cuda.ops()
+            .add_f32_inplace(buf_b, shift_f32, x_numel as i64, stream)
+            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+    }
+
+    if x_dtype == DType::F32 {
+        cuda.dtod_async(out_ptr, buf_b, x_numel * 4)
+            .map_err(|e| map_strassen_err(node_name, 0, e))
+    } else {
+        cuda.ops()
+            .cast_dtype(buf_b, out_ptr, x_numel as i64, 0, x_code, stream)
+            .map_err(|e| map_strassen_err(node_name, 0, e))
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn launch_cuda_gate_residual_f32_path(
+    cuda: &CudaEngineInner,
+    node_name: &str,
+    mode: GateMode,
+    x_dtype: DType,
+    g_dtype: DType,
+    x_ptr: CuDevicePtr,
+    y_ptr: CuDevicePtr,
+    gate_ptr: CuDevicePtr,
+    out_ptr: CuDevicePtr,
+    x_bytes: usize,
+    x_numel: usize,
+    g_numel: usize,
+    rows: usize,
+    dim: usize,
+    is_scalar: bool,
+    gate_rows: usize,
+    rows_per_gate: i64,
+    ws_base: CuDevicePtr,
+    ws_len: u64,
+    stream: crate::cuda_ffi::StreamHandle,
+) -> Result<(), ExecError> {
+    let cv = cuda.conv_vae_ops().ok_or_else(|| ExecError::Backend {
+        context: node_name.to_owned(),
+        detail: "CUDA F32-param GateResidual requires conv_vae sidecar ops".to_owned(),
+    })?;
+    let x_code = dtype_to_cast_code(x_dtype)?;
+    let g_code = dtype_to_cast_code(g_dtype)?;
+
+    // Fast layerscale path for small per-batch F32/BF16/FP16 gates on BF16/FP16 activations.
+    if matches!(x_dtype, DType::Bf16 | DType::Fp16)
+        && !is_scalar
+        && gate_rows <= 64
+        && mode != GateMode::Tanh
+    {
+        let need = (g_numel * 4).next_multiple_of(256) as u64;
+        if ws_len < need {
+            return Err(ExecError::Backend {
+                context: node_name.to_owned(),
+                detail: format!("CUDA GateResidual workspace {ws_len} B < needed {need} B"),
+            });
+        }
+        if g_dtype == DType::F32 {
+            cuda.dtod_async(ws_base, gate_ptr, g_numel * 4)
+                .map_err(|e| map_strassen_err(node_name, 0, e))?;
+        } else {
+            cuda.ops()
+                .cast_dtype(gate_ptr, ws_base, g_numel as i64, g_code, 0, stream)
+                .map_err(|e| map_strassen_err(node_name, 0, e))?;
+        }
+        if mode == GateMode::Sigmoid {
+            cv.unary(DType::F32, ws_base, ws_base, 2, 0.0, g_numel, stream)
+                .map_err(|e| map_strassen_err(node_name, 0, e))?;
+        }
+        if out_ptr != x_ptr {
+            cuda.dtod_async(out_ptr, x_ptr, x_bytes)
+                .map_err(|e| map_strassen_err(node_name, 0, e))?;
+        }
+        let eb = x_dtype.byte_size();
+        let chunk_bytes = ((rows_per_gate as usize) * dim * eb) as u64;
+        let gate_row_bytes = (dim * 4) as u64;
+        for gr in 0..gate_rows {
+            let o_off = out_ptr + (gr as u64) * chunk_bytes;
+            let y_off = y_ptr + (gr as u64) * chunk_bytes;
+            let g_off = ws_base + (gr as u64) * gate_row_bytes;
+            match x_dtype {
+                DType::Bf16 => cuda.ops().layerscale_residual_bf16_f32(
+                    o_off,
+                    y_off,
+                    g_off,
+                    rows_per_gate,
+                    dim as i32,
+                    false,
+                    stream,
+                ),
+                DType::Fp16 => cuda.ops().layerscale_residual_f16_f32(
+                    o_off,
+                    y_off,
+                    g_off,
+                    rows_per_gate,
+                    dim as i32,
+                    stream,
+                ),
+                _ => unreachable!(),
+            }
+            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+        }
+        return Ok(());
+    }
+
+    let x_f32_bytes = (x_numel * 4).next_multiple_of(256);
+    let g_f32_bytes = (g_numel * 4).next_multiple_of(256);
+    let need = (x_f32_bytes * 2 + g_f32_bytes) as u64;
+    if ws_len < need {
+        return Err(ExecError::Backend {
+            context: node_name.to_owned(),
+            detail: format!("CUDA GateResidual F32 workspace {ws_len} B < needed {need} B"),
+        });
+    }
+    let buf_a = ws_base;
+    let buf_b = buf_a + x_f32_bytes as u64;
+    let buf_g = buf_b + x_f32_bytes as u64;
+
+    if g_dtype == DType::F32 {
+        cuda.dtod_async(buf_g, gate_ptr, g_numel * 4)
+            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+    } else {
+        cuda.ops()
+            .cast_dtype(gate_ptr, buf_g, g_numel as i64, g_code, 0, stream)
+            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+    }
+    match mode {
+        GateMode::Linear => {}
+        GateMode::Sigmoid => {
+            cv.unary(DType::F32, buf_g, buf_g, 2, 0.0, g_numel, stream)
+                .map_err(|e| map_strassen_err(node_name, 0, e))?;
+        }
+        GateMode::Tanh => {
+            // tanh(g) = 2 * sigmoid(2 * g) - 1; apply `2 * sigmoid(2 * g)` here and subtract `y` below.
+            cuda.ops()
+                .scale_f32_inplace(buf_g, 2.0, g_numel as i64, stream)
+                .map_err(|e| map_strassen_err(node_name, 0, e))?;
+            cv.unary(DType::F32, buf_g, buf_g, 3, 0.0, g_numel, stream)
+                .map_err(|e| map_strassen_err(node_name, 0, e))?;
+        }
+    }
+    if is_scalar {
+        cuda.ops()
+            .copy_strided(buf_g, buf_a, &[x_numel as i64], &[0], 4, stream)
+            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+    } else if gate_rows == rows {
+        cuda.dtod_async(buf_a, buf_g, x_numel * 4)
+            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+    } else {
+        cuda.ops()
+            .copy_strided(
+                buf_g,
+                buf_a,
+                &[gate_rows as i64, rows_per_gate, dim as i64],
+                &[dim as i64, 0, 1],
+                4,
+                stream,
+            )
+            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+    }
+    if x_dtype == DType::F32 {
+        cuda.dtod_async(buf_b, y_ptr, x_numel * 4)
+            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+    } else {
+        cuda.ops()
+            .cast_dtype(y_ptr, buf_b, x_numel as i64, x_code, 0, stream)
+            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+    }
+    cv.mul_elementwise(DType::F32, buf_a, buf_b, buf_a, x_numel, stream)
+        .map_err(|e| map_strassen_err(node_name, 0, e))?;
+    if mode == GateMode::Tanh {
+        cuda.ops()
+            .scale_f32_inplace(buf_b, -1.0, x_numel as i64, stream)
+            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+        cuda.ops()
+            .add_f32_inplace(buf_a, buf_b, x_numel as i64, stream)
+            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+    }
+    if x_dtype == DType::F32 {
+        cuda.dtod_async(buf_b, x_ptr, x_numel * 4)
+            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+    } else {
+        cuda.ops()
+            .cast_dtype(x_ptr, buf_b, x_numel as i64, x_code, 0, stream)
+            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+    }
+    cuda.ops()
+        .add_f32_inplace(buf_b, buf_a, x_numel as i64, stream)
+        .map_err(|e| map_strassen_err(node_name, 0, e))?;
+    if x_dtype == DType::F32 {
+        cuda.dtod_async(out_ptr, buf_b, x_numel * 4)
+            .map_err(|e| map_strassen_err(node_name, 0, e))
+    } else {
+        cuda.ops()
+            .cast_dtype(buf_b, out_ptr, x_numel as i64, 0, x_code, stream)
+            .map_err(|e| map_strassen_err(node_name, 0, e))
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn launch_cuda_moe_expert_ffn(
+    cuda: &CudaEngineInner,
+    cv: &crate::cuda_ffi::ConvVaeOps,
+    state: &CudaExecState,
+    node_name: &str,
+    dtype: DType,
+    act: FfnAct,
+    ew: &MoeExpertWeights,
+    weight_slot: Option<SlotRef>,
+    x_ptr: CuDevicePtr,
+    out_ptr: CuDevicePtr,
+    mid_a: CuDevicePtr,
+    mid_b: CuDevicePtr,
+    rows: usize,
+    in_features: usize,
+    hidden: usize,
+    stream: crate::cuda_ffi::StreamHandle,
+) -> Result<(), ExecError> {
+    let up_w = resolve_cuda_weight_ptr(state, &ew.up_proj, weight_slot)?;
+    let dn_w = resolve_cuda_weight_ptr(state, &ew.down_proj, weight_slot)?;
+    let mid_numel = rows * hidden;
+    dispatch_cuda_linear(cuda, dtype, x_ptr, up_w, None, mid_a, rows, hidden, in_features, stream)
+        .map_err(|e| map_strassen_err(node_name, 0, e))?;
+    match act {
+        FfnAct::SwiGlu => {
+            let gw = ew.gate_proj.as_ref().ok_or_else(|| ExecError::Backend {
+                context: node_name.to_owned(),
+                detail: "CUDA Moe SwiGlu expert missing gate_proj".to_owned(),
+            })?;
+            let gate_w = resolve_cuda_weight_ptr(state, gw, weight_slot)?;
+            dispatch_cuda_linear(
+                cuda,
+                dtype,
+                x_ptr,
+                gate_w,
+                None,
+                mid_b,
+                rows,
+                hidden,
+                in_features,
+                stream,
+            )
+            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+            match dtype {
+                DType::Bf16 => cuda
+                    .ops()
+                    .silu_mul_bf16(
+                        mid_b,
+                        Some(mid_a),
+                        mid_a,
+                        rows as i64,
+                        hidden as i32,
+                        hidden as i64,
+                        hidden as i64,
+                        true,
+                        stream,
+                    )
+                    .map_err(|e| map_strassen_err(node_name, 0, e))?,
+                DType::Fp16 => {
+                    cuda.ops()
+                        .silu_f16(mid_b, mid_b, mid_numel as i64, stream)
+                        .map_err(|e| map_strassen_err(node_name, 0, e))?;
+                    cv.mul_elementwise(DType::Fp16, mid_b, mid_a, mid_a, mid_numel, stream)
+                        .map_err(|e| map_strassen_err(node_name, 0, e))?;
+                }
+                DType::F32 => {
+                    cuda.ops()
+                        .silu_f32(mid_b, mid_b, mid_numel as i64, stream)
+                        .map_err(|e| map_strassen_err(node_name, 0, e))?;
+                    cv.mul_elementwise(DType::F32, mid_b, mid_a, mid_a, mid_numel, stream)
+                        .map_err(|e| map_strassen_err(node_name, 0, e))?;
+                }
+                dt => {
+                    return Err(ExecError::Backend {
+                        context: node_name.to_owned(),
+                        detail: format!("CUDA Moe SwiGlu unsupported dtype {dt}"),
+                    });
+                }
+            }
+        }
+        FfnAct::GeGlu => {
+            let gw = ew.gate_proj.as_ref().ok_or_else(|| ExecError::Backend {
+                context: node_name.to_owned(),
+                detail: "CUDA Moe GeGlu expert missing gate_proj".to_owned(),
+            })?;
+            let gate_w = resolve_cuda_weight_ptr(state, gw, weight_slot)?;
+            dispatch_cuda_linear(
+                cuda,
+                dtype,
+                x_ptr,
+                gate_w,
+                None,
+                mid_b,
+                rows,
+                hidden,
+                in_features,
+                stream,
+            )
+            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+            cv.unary(dtype, mid_b, mid_b, 1, 0.0, mid_numel, stream)
+                .map_err(|e| map_strassen_err(node_name, 0, e))?;
+            cv.mul_elementwise(dtype, mid_b, mid_a, mid_a, mid_numel, stream)
+                .map_err(|e| map_strassen_err(node_name, 0, e))?;
+        }
+        FfnAct::Silu => match dtype {
+            DType::Bf16 => cuda
+                .ops()
+                .silu_bf16(mid_a, mid_a, mid_numel as i64, stream)
+                .map_err(|e| map_strassen_err(node_name, 0, e))?,
+            DType::Fp16 => cuda
+                .ops()
+                .silu_f16(mid_a, mid_a, mid_numel as i64, stream)
+                .map_err(|e| map_strassen_err(node_name, 0, e))?,
+            DType::F32 => cuda
+                .ops()
+                .silu_f32(mid_a, mid_a, mid_numel as i64, stream)
+                .map_err(|e| map_strassen_err(node_name, 0, e))?,
+            dt => {
+                return Err(ExecError::Backend {
+                    context: node_name.to_owned(),
+                    detail: format!("CUDA Moe Silu unsupported dtype {dt}"),
+                });
+            }
+        },
+        FfnAct::Gelu => match dtype {
+            DType::Bf16 => cuda
+                .ops()
+                .gelu_tanh_bf16(mid_a, mid_a, mid_numel as i64, stream)
+                .map_err(|e| map_strassen_err(node_name, 0, e))?,
+            DType::Fp16 | DType::F32 => cv
+                .unary(dtype, mid_a, mid_a, 6, 0.0, mid_numel, stream)
+                .map_err(|e| map_strassen_err(node_name, 0, e))?,
+            dt => {
+                return Err(ExecError::Backend {
+                    context: node_name.to_owned(),
+                    detail: format!("CUDA Moe Gelu unsupported dtype {dt}"),
+                });
+            }
+        },
+        FfnAct::GeluErf => {
+            cv.unary(dtype, mid_a, mid_a, 1, 0.0, mid_numel, stream)
+                .map_err(|e| map_strassen_err(node_name, 0, e))?;
+        }
+        FfnAct::Relu2 => {
+            cv.unary(dtype, mid_a, mid_a, 0, 0.0, mid_numel, stream)
+                .map_err(|e| map_strassen_err(node_name, 0, e))?;
+            cv.mul_elementwise(dtype, mid_a, mid_a, mid_a, mid_numel, stream)
+                .map_err(|e| map_strassen_err(node_name, 0, e))?;
+        }
+    }
+    dispatch_cuda_linear(cuda, dtype, mid_a, dn_w, None, out_ptr, rows, in_features, hidden, stream)
+        .map_err(|e| map_strassen_err(node_name, 0, e))
 }
 
 /// An int8 or fp8 linear's workspace: the quantized activation `[m, k]` (one byte each), then its
@@ -6654,12 +8109,14 @@ impl LiveExecBackend {
             OpKind::Modulate {
                 eps,
                 norm_kind,
+                zero_centered,
                 weight,
                 bias,
             } => {
                 let in_desc = input_descs[0];
-                let shift_desc = input_descs[1];
-                let scale_desc = input_descs[2];
+                let has_shift = input_descs.len() == 3;
+                let scale_idx = if has_shift { 2 } else { 1 };
+                let scale_desc = input_descs[scale_idx];
                 let out_desc = output_descs[0];
                 let dim = *in_desc.shape.last().ok_or_else(|| ExecError::Backend {
                     context: node.name.clone(),
@@ -6670,14 +8127,14 @@ impl LiveExecBackend {
                     detail: e.to_string(),
                 })?;
                 let rows = numel / dim.max(1);
-                let shift_rows = shift_desc.numel().map_err(|e| ExecError::Backend {
+                let scale_rows = scale_desc.numel().map_err(|e| ExecError::Backend {
                     context: node.name.clone(),
                     detail: e.to_string(),
                 })? / dim.max(1);
-                let rows_per_mod = if shift_rows <= 1 {
+                let rows_per_mod = if scale_rows <= 1 {
                     rows.max(1)
                 } else {
-                    (rows / shift_rows).max(1)
+                    (rows / scale_rows).max(1)
                 };
                 let nw_pair = match weight {
                     Some(w) => Some((
@@ -6696,24 +8153,24 @@ impl LiveExecBackend {
                     None => None,
                 };
                 let in_off = input_slices[0].1.offset as usize;
-                let shift_off = input_slices[1].1.offset as usize;
-                let scale_off = input_slices[2].1.offset as usize;
+                let shift_arg = has_shift.then(|| (input_slices[1].1.offset as usize, input_descs[1].dtype));
+                let scale_off = input_slices[scale_idx].1.offset as usize;
                 let out_off = output_slices[0].1.offset as usize;
                 let mut mod_row = vec![0.0_f32; dim];
                 for m in 0..rows {
-                    let mod_r = (m / rows_per_mod).min(shift_rows.saturating_sub(1));
+                    let mod_r = (m / rows_per_mod).min(scale_rows.saturating_sub(1));
                     cpu_adaln_modulate_row(
                         &self.cpu_arena,
                         in_off,
                         in_desc.dtype,
-                        shift_off,
-                        shift_desc.dtype,
+                        shift_arg,
                         scale_off,
                         scale_desc.dtype,
                         m * dim,
                         mod_r * dim,
                         dim,
                         *norm_kind,
+                        *zero_centered,
                         eps.to_f32(),
                         nw_pair.as_ref().map(|(b, dt)| (b.as_slice(), *dt)),
                         nb_pair.as_ref().map(|(b, dt)| (b.as_slice(), *dt)),
@@ -6730,31 +8187,33 @@ impl LiveExecBackend {
                 out_features,
                 eps,
                 norm_kind,
+                zero_centered,
                 norm_weight,
                 weight,
                 bias,
             } => {
                 let in_desc = input_descs[0];
-                let shift_desc = input_descs[1];
-                let scale_desc = input_descs[2];
+                let has_shift = input_descs.len() == 3;
+                let scale_idx = if has_shift { 2 } else { 1 };
+                let scale_desc = input_descs[scale_idx];
                 let out_desc = output_descs[0];
                 let in_off = input_slices[0].1.offset as usize;
-                let shift_off = input_slices[1].1.offset as usize;
-                let scale_off = input_slices[2].1.offset as usize;
+                let shift_arg = has_shift.then(|| (input_slices[1].1.offset as usize, input_descs[1].dtype));
+                let scale_off = input_slices[scale_idx].1.offset as usize;
                 let out_off = output_slices[0].1.offset as usize;
                 let numel = in_desc.numel().map_err(|e| ExecError::Backend {
                     context: node.name.clone(),
                     detail: e.to_string(),
                 })?;
                 let rows = numel / *in_features;
-                let shift_rows = shift_desc.numel().map_err(|e| ExecError::Backend {
+                let scale_rows = scale_desc.numel().map_err(|e| ExecError::Backend {
                     context: node.name.clone(),
                     detail: e.to_string(),
                 })? / (*in_features).max(1);
-                let rows_per_mod = if shift_rows <= 1 {
+                let rows_per_mod = if scale_rows <= 1 {
                     rows.max(1)
                 } else {
-                    (rows / shift_rows).max(1)
+                    (rows / scale_rows).max(1)
                 };
                 let nw_pair = match norm_weight {
                     Some(w) => Some((
@@ -6778,19 +8237,19 @@ impl LiveExecBackend {
                 };
                 let mut mod_row = vec![0.0_f32; *in_features];
                 for m in 0..rows {
-                    let mod_r = (m / rows_per_mod).min(shift_rows.saturating_sub(1));
+                    let mod_r = (m / rows_per_mod).min(scale_rows.saturating_sub(1));
                     cpu_adaln_modulate_row(
                         &self.cpu_arena,
                         in_off,
                         in_desc.dtype,
-                        shift_off,
-                        shift_desc.dtype,
+                        shift_arg,
                         scale_off,
                         scale_desc.dtype,
                         m * *in_features,
                         mod_r * *in_features,
                         *in_features,
                         *norm_kind,
+                        *zero_centered,
                         eps.to_f32(),
                         nw_pair.as_ref().map(|(b, dt)| (b.as_slice(), *dt)),
                         None,
@@ -6830,7 +8289,8 @@ impl LiveExecBackend {
                     detail: e.to_string(),
                 })?;
                 let rows = x_numel / dim.max(1);
-                let gate_rows = g_numel / dim.max(1);
+                let is_scalar = g_numel == 1 && dim > 1;
+                let gate_rows = if is_scalar { 1 } else { g_numel / dim.max(1) };
                 let rows_per_gate = if gate_rows <= 1 {
                     rows.max(1)
                 } else {
@@ -6847,7 +8307,8 @@ impl LiveExecBackend {
                     for c in 0..dim {
                         let xv = read_elem_f32(&self.cpu_arena, x_off, row_base + c, x_desc.dtype)?;
                         let yv = read_elem_f32(&self.cpu_arena, y_off, row_base + c, y_desc.dtype)?;
-                        let gv = read_elem_f32(&self.cpu_arena, g_off, gate_base + c, g_desc.dtype)?;
+                        let g_idx = if is_scalar { 0 } else { gate_base + c };
+                        let gv = read_elem_f32(&self.cpu_arena, g_off, g_idx, g_desc.dtype)?;
                         let eff_g = match mode {
                             GateMode::Linear => gv,
                             GateMode::Tanh => gv.tanh(),
@@ -6865,14 +8326,12 @@ impl LiveExecBackend {
                 Ok(())
             }
             OpKind::Attention(params) => {
-                if node.sequence_parallel
-                    && let Some(pg) = self.dist.as_deref().filter(|pg| pg.is_distributed())
-                {
+                if node.sequence_parallel && self.prepared_ulysses_rank.is_distributed() {
                     return Err(ExecError::Backend {
                         context: node.name.clone(),
                         detail: format!(
                             "Ulysses sequence-parallel attention with world_size={} requires a CUDA NCCL Engine",
-                            pg.world_size()
+                            self.prepared_ulysses_rank.world_size
                         ),
                     });
                 }
@@ -6895,6 +8354,14 @@ impl LiveExecBackend {
                 let kv_heads = params.kv_heads;
                 let head_dim = params.head_dim;
                 let seq_k = k_desc.shape[1];
+                let valid_sq = node
+                    .ulysses_meta
+                    .as_ref()
+                    .map_or(seq_q, |m| m.global_seq_q.min(seq_q));
+                let valid_sk = node
+                    .ulysses_meta
+                    .as_ref()
+                    .map_or(seq_k, |m| m.global_seq_kv.min(seq_k));
                 if kv_heads == 0 || !heads.is_multiple_of(kv_heads) {
                     return Err(ExecError::Backend {
                         context: node.name.clone(),
@@ -6912,21 +8379,36 @@ impl LiveExecBackend {
 
                 let mut scores = vec![0.0_f32; seq_k];
                 let mut out_vec = vec![0.0_f32; head_dim];
-                let causal_offset = seq_k as isize - seq_q as isize;
+                let causal_offset = valid_sk as isize - valid_sq as isize;
 
                 for b in 0..batch {
                     for h in 0..heads {
                         let kvh = h / heads_per_kv;
                         for qi in 0..seq_q {
                             let q_base = ((b * seq_q + qi) * heads + h) * head_dim;
+                            if qi >= valid_sq {
+                                for d in 0..head_dim {
+                                    write_elem_f32(
+                                        &mut self.cpu_arena,
+                                        out_off,
+                                        q_base + d,
+                                        out_desc.dtype,
+                                        0.0,
+                                    )?;
+                                }
+                                continue;
+                            }
                             let mut max_score = f32::NEG_INFINITY;
                             for (ki, score_slot) in scores.iter_mut().enumerate() {
-                                let masked = match params.mask {
-                                    AttentionMask::Causal => (ki as isize) > (qi as isize) + causal_offset,
-                                    AttentionMask::Dense
-                                    | AttentionMask::BlockSparse { .. }
-                                    | AttentionMask::RowBias => false,
-                                };
+                                let masked = ki >= valid_sk
+                                    || match params.mask {
+                                        AttentionMask::Causal => {
+                                            (ki as isize) > (qi as isize) + causal_offset
+                                        }
+                                        AttentionMask::Dense
+                                        | AttentionMask::BlockSparse { .. }
+                                        | AttentionMask::RowBias => false,
+                                    };
                                 if masked {
                                     *score_slot = f32::NEG_INFINITY;
                                     continue;
@@ -7444,8 +8926,343 @@ impl LiveExecBackend {
                         ElementwiseOp::Sigmoid => exec_sigmoid_f64(f64::from(a)) as f32,
                         ElementwiseOp::TwoSigmoid => (2.0 * exec_sigmoid_f64(f64::from(a))) as f32,
                         ElementwiseOp::GeluErf => gelu_erf(a),
+                        ElementwiseOp::Clamp { min, max } => {
+                            let lo = min.to_f32();
+                            let hi = max.to_f32();
+                            if a < lo {
+                                lo
+                            } else if a > hi {
+                                hi
+                            } else {
+                                a
+                            }
+                        }
                     };
                     write_elem_f32(&mut self.cpu_arena, out_off, i, out_desc.dtype, v)?;
+                }
+                Ok(())
+            }
+            OpKind::QuickGelu => {
+                let in_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let in_off = input_slices[0].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                let numel = out_desc.numel().map_err(|e| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: e.to_string(),
+                })?;
+                for i in 0..numel {
+                    let a = read_elem_f32(&self.cpu_arena, in_off, i, in_desc.dtype)?;
+                    let gate = if in_desc.dtype == DType::Bf16 {
+                        bf16_bits_to_f32(f32_to_bf16_bits(a * 1.702_f32))
+                    } else {
+                        a * 1.702_f32
+                    };
+                    let sig = 1.0_f32 / (1.0_f32 + (-gate).exp());
+                    write_elem_f32(&mut self.cpu_arena, out_off, i, out_desc.dtype, a * sig)?;
+                }
+                Ok(())
+            }
+            OpKind::ScaleBy => {
+                let x_desc = input_descs[0];
+                let s_desc = input_descs[1];
+                let out_desc = output_descs[0];
+                let x_off = input_slices[0].1.offset as usize;
+                let s_off = input_slices[1].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                let s = read_elem_f32(&self.cpu_arena, s_off, 0, s_desc.dtype)?;
+                let numel = out_desc.numel().map_err(|e| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: e.to_string(),
+                })?;
+                for i in 0..numel {
+                    let a = read_elem_f32(&self.cpu_arena, x_off, i, x_desc.dtype)?;
+                    write_elem_f32(&mut self.cpu_arena, out_off, i, out_desc.dtype, a * s)?;
+                }
+                Ok(())
+            }
+            OpKind::Expand { target_shape } => {
+                let in_desc = input_descs[0];
+                let in_off = input_slices[0].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                let eb = in_desc.dtype.byte_size();
+                let out_rank = target_shape.len();
+                let in_rank = in_desc.shape.len();
+                let pad = out_rank.saturating_sub(in_rank);
+                let mut in_strides = vec![1usize; in_rank];
+                for d in (0..in_rank.saturating_sub(1)).rev() {
+                    in_strides[d] = in_strides[d + 1] * in_desc.shape[d + 1];
+                }
+                let out_numel: usize = target_shape.iter().product();
+                for lin in 0..out_numel {
+                    let mut rem = lin;
+                    let mut src_idx = 0usize;
+                    for d in (0..out_rank).rev() {
+                        let dim = target_shape[d];
+                        let coord = rem % dim;
+                        rem /= dim;
+                        if d >= pad {
+                            let id = d - pad;
+                            let sc = if in_desc.shape[id] == 1 { 0 } else { coord };
+                            src_idx += sc * in_strides[id];
+                        }
+                    }
+                    let s_byte = in_off + src_idx * eb;
+                    let d_byte = out_off + lin * eb;
+                    self.cpu_arena.copy_within(s_byte..s_byte + eb, d_byte);
+                }
+                Ok(())
+            }
+            OpKind::ShardSequence { axis, global_len } => {
+                let in_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let eb = in_desc.dtype.byte_size();
+                let in_off = input_slices[0].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                let out_bytes = output_slices[0].1.len as usize;
+                self.cpu_arena[out_off..out_off + out_bytes].fill(0);
+                let outer: usize = in_desc.shape[..*axis].iter().product();
+                let inner: usize = in_desc.shape[*axis + 1..].iter().product();
+                let in_axis = in_desc.shape[*axis];
+                let out_axis = out_desc.shape[*axis];
+                let start = if self.prepared_ulysses_rank.is_distributed() {
+                    self.prepared_ulysses_rank.rank * out_axis
+                } else {
+                    0
+                };
+                let copy_len = (*global_len).min(in_axis).saturating_sub(start).min(out_axis);
+                let row_bytes = copy_len * inner * eb;
+                for o in 0..outer {
+                    let s = in_off + (o * in_axis + start) * inner * eb;
+                    let d = out_off + o * out_axis * inner * eb;
+                    self.cpu_arena.copy_within(s..s + row_bytes, d);
+                }
+                Ok(())
+            }
+            OpKind::GatherSequence { axis, global_len } => {
+                if self.prepared_ulysses_rank.is_distributed() {
+                    return Err(ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: format!(
+                            "GatherSequence with world_size={} requires a CUDA NCCL Engine",
+                            self.prepared_ulysses_rank.world_size
+                        ),
+                    });
+                }
+                let in_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let eb = in_desc.dtype.byte_size();
+                let in_off = input_slices[0].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                let outer: usize = in_desc.shape[..*axis].iter().product();
+                let inner: usize = in_desc.shape[*axis + 1..].iter().product();
+                let in_axis = in_desc.shape[*axis];
+                let out_axis = out_desc.shape[*axis];
+                let copy_len = (*global_len).min(in_axis).min(out_axis);
+                let row_bytes = copy_len * inner * eb;
+                for o in 0..outer {
+                    let s = in_off + o * in_axis * inner * eb;
+                    let d = out_off + o * out_axis * inner * eb;
+                    self.cpu_arena.copy_within(s..s + row_bytes, d);
+                }
+                Ok(())
+            }
+            OpKind::Moe {
+                experts,
+                top_k,
+                in_features,
+                hidden,
+                act,
+                router,
+                router_weight,
+                router_bias,
+                expert_weights,
+                shared_weights,
+                ..
+            } => {
+                let router_score = &router.score;
+                let renormalize = &router.renorm;
+                let in_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let in_off = input_slices[0].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                let numel = in_desc.numel().map_err(|e| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: e.to_string(),
+                })?;
+                let tokens = numel / (*in_features).max(1);
+                let rw_bytes = resolve_cpu_weight_slice(
+                    &self.cpu_pinned,
+                    &self.cpu_staged,
+                    router_weight,
+                    weight_slot,
+                )?
+                .to_vec();
+                let rw_dt = weight_dtype(router_weight)?;
+                let rb_pair = match router_bias {
+                    Some(b) => Some((
+                        resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, b, weight_slot)?
+                            .to_vec(),
+                        weight_dtype(b)?,
+                    )),
+                    None => None,
+                };
+                let run_ffn = |ew: &MoeExpertWeights, x_tok: &[f32]| -> Result<Vec<f32>, ExecError> {
+                    let up_b = resolve_cpu_weight_slice(
+                        &self.cpu_pinned,
+                        &self.cpu_staged,
+                        &ew.up_proj,
+                        weight_slot,
+                    )?;
+                    let up_dt = weight_dtype(&ew.up_proj)?;
+                    let dn_b = resolve_cpu_weight_slice(
+                        &self.cpu_pinned,
+                        &self.cpu_staged,
+                        &ew.down_proj,
+                        weight_slot,
+                    )?;
+                    let dn_dt = weight_dtype(&ew.down_proj)?;
+                    let gate_pair = match &ew.gate_proj {
+                        Some(gw) => Some((
+                            resolve_cpu_weight_slice(
+                                &self.cpu_pinned,
+                                &self.cpu_staged,
+                                gw,
+                                weight_slot,
+                            )?,
+                            weight_dtype(gw)?,
+                        )),
+                        None => None,
+                    };
+                    let mut mid = vec![0.0_f32; *hidden];
+                    for h in 0..*hidden {
+                        let w_row = h * *in_features;
+                        let mut up_v = 0.0_f32;
+                        for (k, &xv) in x_tok.iter().enumerate() {
+                            up_v += xv * read_elem_f32(up_b, 0, w_row + k, up_dt)?;
+                        }
+                        mid[h] = match act {
+                            FfnAct::SwiGlu => {
+                                let (gb, gdt) = gate_pair.ok_or_else(|| ExecError::Backend {
+                                    context: node.name.clone(),
+                                    detail: "SwiGlu expert missing gate_proj".to_owned(),
+                                })?;
+                                let mut gv = 0.0_f32;
+                                for (k, &xv) in x_tok.iter().enumerate() {
+                                    gv += xv * read_elem_f32(gb, 0, w_row + k, gdt)?;
+                                }
+                                (gv / (1.0_f32 + (-gv).exp())) * up_v
+                            }
+                            FfnAct::GeGlu => {
+                                let (gb, gdt) = gate_pair.ok_or_else(|| ExecError::Backend {
+                                    context: node.name.clone(),
+                                    detail: "GeGlu expert missing gate_proj".to_owned(),
+                                })?;
+                                let mut gv = 0.0_f32;
+                                for (k, &xv) in x_tok.iter().enumerate() {
+                                    gv += xv * read_elem_f32(gb, 0, w_row + k, gdt)?;
+                                }
+                                gelu_erf(gv) * up_v
+                            }
+                            FfnAct::Silu => up_v / (1.0_f32 + (-up_v).exp()),
+                            FfnAct::Gelu => {
+                                let k = (2.0_f32 / std::f32::consts::PI).sqrt();
+                                0.5_f32 * up_v * (1.0_f32 + (k * (up_v + 0.044715_f32 * up_v * up_v * up_v)).tanh())
+                            }
+                            FfnAct::GeluErf => gelu_erf(up_v),
+                            FfnAct::Relu2 => {
+                                let r = up_v.max(0.0_f32);
+                                r * r
+                            }
+                        };
+                    }
+                    let mut out_tok = vec![0.0_f32; *in_features];
+                    for (o, dst) in out_tok.iter_mut().enumerate() {
+                        let w_row = o * *hidden;
+                        let mut acc = 0.0_f32;
+                        for (h, &mv) in mid.iter().enumerate() {
+                            acc += mv * read_elem_f32(dn_b, 0, w_row + h, dn_dt)?;
+                        }
+                        *dst = acc;
+                    }
+                    Ok(out_tok)
+                };
+
+                let mut x_tok = vec![0.0_f32; *in_features];
+                let mut logits = vec![0.0_f32; *experts];
+                let mut scores = vec![0.0_f32; *experts];
+                let mut out_all = vec![0.0_f32; tokens * *in_features];
+                for t in 0..tokens {
+                    let base = t * *in_features;
+                    for (k, dst) in x_tok.iter_mut().enumerate() {
+                        *dst = read_elem_f32(&self.cpu_arena, in_off, base + k, in_desc.dtype)?;
+                    }
+                    for e in 0..*experts {
+                        let mut acc = match &rb_pair {
+                            Some((bb, bdt)) => read_elem_f32(bb, 0, e, *bdt)?,
+                            None => 0.0_f32,
+                        };
+                        let w_row = e * *in_features;
+                        for (k, &xv) in x_tok.iter().enumerate() {
+                            acc += xv * read_elem_f32(&rw_bytes, 0, w_row + k, rw_dt)?;
+                        }
+                        logits[e] = acc;
+                    }
+                    match router_score {
+                        RouterScore::Softmax => {
+                            let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                            let mut sum = 0.0_f32;
+                            for (e, &l) in logits.iter().enumerate() {
+                                let v = (l - max_l).exp();
+                                scores[e] = v;
+                                sum += v;
+                            }
+                            let inv = if sum > 0.0 { 1.0_f32 / sum } else { 0.0 };
+                            for s in &mut scores {
+                                *s *= inv;
+                            }
+                        }
+                        RouterScore::Sigmoid => {
+                            for (e, &l) in logits.iter().enumerate() {
+                                scores[e] = exec_sigmoid_f64(f64::from(l)) as f32;
+                            }
+                        }
+                    }
+                    let mut order: Vec<usize> = (0..*experts).collect();
+                    order.sort_by(|&a, &b| {
+                        scores[b]
+                            .total_cmp(&scores[a])
+                            .then_with(|| a.cmp(&b))
+                    });
+                    let mut chosen: Vec<(usize, f32)> = order
+                        .into_iter()
+                        .take(*top_k)
+                        .map(|e| (e, scores[e]))
+                        .collect();
+                    if *renormalize {
+                        let sum: f32 = chosen.iter().map(|&(_, w)| w).sum();
+                        if sum > 0.0 {
+                            for (_, w) in &mut chosen {
+                                *w /= sum;
+                            }
+                        }
+                    }
+                    let acc_slice = &mut out_all[base..base + *in_features];
+                    for &(e, w) in &chosen {
+                        let e_out = run_ffn(&expert_weights[e], &x_tok)?;
+                        for (dst, &v) in acc_slice.iter_mut().zip(e_out.iter()) {
+                            *dst += w * v;
+                        }
+                    }
+                    for sw in shared_weights {
+                        let s_out = run_ffn(sw, &x_tok)?;
+                        for (dst, &v) in acc_slice.iter_mut().zip(s_out.iter()) {
+                            *dst += v;
+                        }
+                    }
+                }
+                for (i, &val) in out_all.iter().enumerate() {
+                    write_elem_f32(&mut self.cpu_arena, out_off, i, out_desc.dtype, val)?;
                 }
                 Ok(())
             }
@@ -8620,14 +10437,14 @@ fn cpu_adaln_modulate_row(
     arena: &[u8],
     in_off: usize,
     in_dt: DType,
-    shift_off: usize,
-    shift_dt: DType,
+    shift: Option<(usize, DType)>,
     scale_off: usize,
     scale_dt: DType,
     x_row: usize,
     mod_row: usize,
     dim: usize,
     norm_kind: NormKind,
+    zero_centered: bool,
     eps: f32,
     norm_weight: Option<(&[u8], DType)>,
     norm_bias: Option<(&[u8], DType)>,
@@ -8660,12 +10477,16 @@ fn cpu_adaln_modulate_row(
         let d = read_elem_f32(arena, in_off, x_row + k, in_dt)? - mean;
         let mut normed = d * inv_norm;
         if let Some((wb, wdt)) = norm_weight {
-            normed *= read_elem_f32(wb, 0, k, wdt)?;
+            let wv = read_elem_f32(wb, 0, k, wdt)?;
+            normed *= if zero_centered { 1.0_f32 + wv } else { wv };
         }
         if let Some((bb, bdt)) = norm_bias {
             normed += read_elem_f32(bb, 0, k, bdt)?;
         }
-        let sh = read_elem_f32(arena, shift_off, mod_row + k, shift_dt)?;
+        let sh = match shift {
+            Some((shift_off, shift_dt)) => read_elem_f32(arena, shift_off, mod_row + k, shift_dt)?,
+            None => 0.0_f32,
+        };
         let sc = read_elem_f32(arena, scale_off, mod_row + k, scale_dt)?;
         *slot = normed * (1.0_f32 + sc) + sh;
     }
@@ -8812,6 +10633,245 @@ mod compound_ops_tests {
             3.0, 3.0, 4.0, 4.0, 0.0,
         ];
         assert_eq!(out_vis, expected_vis);
+    }
+
+    #[test]
+    fn mixed_f32_modulate_gate_quick_gelu_clamp_and_uneven_sp_masking() {
+        use crate::exec::graph::{
+            AttentionParams, CanonicalF32, GraphBuilder, PrecisionReq, UlyssesAttnMeta,
+        };
+
+        fn pack_f32(vals: &[f32]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out
+        }
+
+        let budget = HardwareBudget {
+            usable_vram_bytes: 1 << 30,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+
+        // 1. Mixed F32 shift/scale/gate with BF16 x: `g = ±0.003` and `scale = 1e-4` survive exact.
+        let mut b = GraphBuilder::new();
+        let x = b.input("x", TensorDesc::contiguous(vec![1, 1, 4], DType::Bf16));
+        let scale = b.input("scale", TensorDesc::contiguous(vec![1, 4], DType::F32));
+        let gate = b.input("gate", TensorDesc::contiguous(vec![1], DType::F32));
+        let m = b.push_op(
+            "mod_noshift",
+            OpKind::Modulate {
+                eps: CanonicalF32::new(1e-6),
+                norm_kind: NormKind::RmsNorm,
+                zero_centered: false,
+                weight: None,
+                bias: None,
+            },
+            vec![x, scale],
+            vec![("mod_noshift.out".to_owned(), TensorDesc::contiguous(vec![1, 1, 4], DType::Bf16))],
+            PrecisionReq::exact_dense(),
+            &[],
+            &[],
+        )[0];
+        let y_g = b.push_op(
+            "gate_scalar_f32",
+            OpKind::GateResidual {
+                mode: GateMode::Tanh,
+            },
+            vec![x, m, gate],
+            vec![("gate_scalar_f32.out".to_owned(), TensorDesc::contiguous(vec![1, 1, 4], DType::Bf16))],
+            PrecisionReq::exact_dense(),
+            &[],
+            &[],
+        )[0];
+        b.mark_output(y_g);
+        let g = b.finish().unwrap();
+        let plan = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget)
+            .unwrap()
+            .primary()
+            .unwrap()
+            .clone();
+        let mut backend = LiveExecBackend::new(Engine::cpu(SmArch::Sm90));
+        let mut ins = BTreeMap::new();
+        ins.insert(x, pack_bf16(&[1.0; 4]));
+        ins.insert(scale, pack_f32(&[0.05; 4]));
+        ins.insert(gate, pack_f32(&[0.003]));
+        let out = execute_plan(&g, &plan, &mut backend, &ins).unwrap();
+        let got = unpack_bf16(&out.outputs[&y_g]);
+        let expected = bf16_bits_to_f32(f32_to_bf16_bits(1.0 + 0.003_f32.tanh() * 1.05));
+        for &v in &got {
+            assert!((v - expected).abs() <= 1e-5, "got {v}, expected {expected}");
+        }
+
+        // 2. QuickGelu BF16 bit-exact: 0.8125 -> 0.6484375.
+        let mut bq = GraphBuilder::new();
+        let xq = bq.input("x", TensorDesc::contiguous(vec![1], DType::Bf16));
+        let yq = bq.push_op(
+            "qg",
+            OpKind::QuickGelu,
+            vec![xq],
+            vec![("qg.out".to_owned(), TensorDesc::contiguous(vec![1], DType::Bf16))],
+            PrecisionReq::exact_dense(),
+            &[],
+            &[],
+        )[0];
+        bq.mark_output(yq);
+        let gq = bq.finish().unwrap();
+        let got_qg = run_cpu_bf16(&gq, &[vec![0.8125]], &[]);
+        assert_eq!(got_qg, vec![0.6484375]);
+
+        // 3. Native Clamp preserves BF16 1/512 bit-exact (unlike relu(x+1)-1).
+        let mut bc = GraphBuilder::new();
+        let xc = bc.input("x", TensorDesc::contiguous(vec![3], DType::Bf16));
+        let yc = bc.push_op(
+            "cl",
+            OpKind::Elementwise(ElementwiseOp::Clamp {
+                min: CanonicalF32::new(-1.0),
+                max: CanonicalF32::new(1.0),
+            }),
+            vec![xc],
+            vec![("cl.out".to_owned(), TensorDesc::contiguous(vec![3], DType::Bf16))],
+            PrecisionReq::exact_dense(),
+            &[],
+            &[],
+        )[0];
+        bc.mark_output(yc);
+        let gc = bc.finish().unwrap();
+        let tiny = 1.0_f32 / 512.0;
+        let got_cl = run_cpu_bf16(&gc, &[vec![tiny, -2.5, 3.0]], &[]);
+        assert_eq!(got_cl, vec![tiny, -1.0, 1.0]);
+
+        // 4. Uneven shard key masking: padded key slot with huge value 1e4 never leaks into softmax.
+        let params = AttentionParams {
+            heads: 1,
+            kv_heads: 1,
+            head_dim: 2,
+            mask: AttentionMask::Dense,
+            scale: None,
+        };
+        let mut b_ref = GraphBuilder::new();
+        let q3 = b_ref.input("q", TensorDesc::contiguous(vec![1, 3, 1, 2], DType::F32));
+        let k3 = b_ref.input("k", TensorDesc::contiguous(vec![1, 3, 1, 2], DType::F32));
+        let v3 = b_ref.input("v", TensorDesc::contiguous(vec![1, 3, 1, 2], DType::F32));
+        let o3 = b_ref.attention(
+            "ref",
+            q3,
+            k3,
+            v3,
+            params,
+            PrecisionReq::exact_dense(),
+            &[],
+            &[],
+        );
+        b_ref.mark_output(o3);
+        let g_ref = b_ref.finish().unwrap();
+
+        let mut b_pad = GraphBuilder::new();
+        let q4 = b_pad.input("q", TensorDesc::contiguous(vec![1, 4, 1, 2], DType::F32));
+        let k4 = b_pad.input("k", TensorDesc::contiguous(vec![1, 4, 1, 2], DType::F32));
+        let v4 = b_pad.input("v", TensorDesc::contiguous(vec![1, 4, 1, 2], DType::F32));
+        let o4 = b_pad.attention(
+            "pad",
+            q4,
+            k4,
+            v4,
+            params,
+            PrecisionReq::exact_dense(),
+            &[],
+            &[],
+        );
+        let nid = b_pad.last_node_id().unwrap();
+        b_pad.set_node_ulysses_meta(
+            nid,
+            UlyssesAttnMeta {
+                global_seq_q: 3,
+                global_seq_kv: 3,
+            },
+        );
+        b_pad.mark_output(o4);
+        let g_pad = b_pad.finish().unwrap();
+
+        let q_valid = vec![1.0_f32, 0.0, 0.0, 1.0, 0.5, 0.5];
+        let k_valid = vec![1.0_f32, 0.0, 0.0, 1.0, -0.5, 0.5];
+        let v_valid = vec![10.0_f32, 20.0, 30.0, 40.0, 50.0, 60.0];
+        let mut q_p = q_valid.clone();
+        q_p.extend_from_slice(&[999.0, 999.0]);
+        let mut k_p = k_valid.clone();
+        k_p.extend_from_slice(&[1e4, 1e4]);
+        let mut v_p = v_valid.clone();
+        v_p.extend_from_slice(&[-1e4, 1e4]);
+
+        let plan_ref = compile_plan_ladder(&g_ref, ExecTarget::CpuRef, &budget)
+            .unwrap()
+            .primary()
+            .unwrap()
+            .clone();
+        let plan_pad = compile_plan_ladder(&g_pad, ExecTarget::CpuRef, &budget)
+            .unwrap()
+            .primary()
+            .unwrap()
+            .clone();
+        let mut be = LiveExecBackend::new(Engine::cpu(SmArch::Sm90));
+        let out_ref = execute_plan(
+            &g_ref,
+            &plan_ref,
+            &mut be,
+            &BTreeMap::from([
+                (q3, pack_f32(&q_valid)),
+                (k3, pack_f32(&k_valid)),
+                (v3, pack_f32(&v_valid)),
+            ]),
+        )
+        .unwrap();
+        let out_pad = execute_plan(
+            &g_pad,
+            &plan_pad,
+            &mut be,
+            &BTreeMap::from([
+                (q4, pack_f32(&q_p)),
+                (k4, pack_f32(&k_p)),
+                (v4, pack_f32(&v_p)),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            &out_pad.outputs[&o4][..out_ref.outputs[&o3].len()],
+            out_ref.outputs[&o3].as_slice(),
+            "padded key/value tail leaked into softmax"
+        );
+
+        // 5. Topology mismatch refusal: distributed graph on single-rank backend refused before Ready.
+        let mut b_dist = GraphBuilder::new();
+        b_dist.set_ulysses_rank(UlyssesRankConfig::new(0, 2).unwrap());
+        let qd = b_dist.input("q", TensorDesc::contiguous(vec![1, 2, 2, 4], DType::Bf16));
+        let kd = b_dist.input("k", TensorDesc::contiguous(vec![1, 2, 2, 4], DType::Bf16));
+        let vd = b_dist.input("v", TensorDesc::contiguous(vec![1, 2, 2, 4], DType::Bf16));
+        let od = b_dist.attention_sequence_parallel(
+            "sp",
+            qd,
+            kd,
+            vd,
+            AttentionParams {
+                heads: 2,
+                kv_heads: 2,
+                head_dim: 4,
+                mask: AttentionMask::Dense,
+                scale: None,
+            },
+            PrecisionReq::exact_dense(),
+            &[],
+            &[],
+        );
+        b_dist.mark_output(od);
+        let g_dist = b_dist.finish().unwrap();
+        let err = be
+            .resolve_ulysses_topology(&g_dist)
+            .expect_err("distributed graph must refuse single-rank backend");
+        assert!(err.to_string().contains("distributed graph requires Ulysses rank 0/2"));
     }
 }
 
