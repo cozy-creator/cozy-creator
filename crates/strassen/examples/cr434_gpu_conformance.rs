@@ -32,7 +32,7 @@ use cozytensors::format::{
     Body, ClassRef, Component, Dtype as CozyDtype, Encoding, GlobalScale, Header, Location,
     NibbleOrder, Part, ScaleLayout, Tensor as CozyTensor,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tensorfs::store::Store;
 
 use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet, fp8_e4m3_to_f32};
@@ -6722,9 +6722,9 @@ mod author_prelude_pkg {
         } else {
             req.session(role)
         };
-        let mut gen = req.generate(&mut session, prompt, &MINI_LM, opts);
-        let deltas = gen.drain_events();
-        let out = gen.await?;
+        let mut generating = req.generate(&mut session, prompt, &MINI_LM, opts);
+        let deltas = generating.drain_events();
+        let out = generating.await?;
         let committed_len = session.tokens().len();
         let consumed_len = session.consumed();
         let snapshot_refused = session.snapshot().await.is_err();
