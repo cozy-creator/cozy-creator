@@ -583,7 +583,7 @@ pub async fn run_j7a(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
 pub async fn run_j7b(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, JourneyError> {
     if config.swap_engine.is_none() && config.swap_strassen.is_none() {
         return Err(JourneyError::Assertion(
-            "J7b requires --swap-engine <VERSION|PATH> and/or --swap-strassen <TAG|PATH>; refusing to pass J7b without executing a real hot-swap".into(),
+            "J7b requires --swap-engine <VERSION|PATH> and/or --swap-strassen <PATH>; refusing to pass J7b without executing a real hot-swap".into(),
         ));
     }
 

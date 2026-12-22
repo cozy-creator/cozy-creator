@@ -64,7 +64,7 @@ pub enum Kandinsky6ExpandMode {
     I2va,
 }
 
-/// Multimodal placeholder marker consumed by `cozy-llama` (`mtmd`).
+/// Multimodal placeholder marker (llama.cpp `mtmd` convention).
 pub const KANDINSKY6_EXPAND_MEDIA_MARKER: &str = "<__media__>";
 /// Default max new tokens for Qwen2.5-VL prompt expansion (`text_embedder.max_length = 1024`).
 pub const KANDINSKY6_EXPAND_MAX_TOKENS: u32 = 1024;
@@ -162,7 +162,7 @@ pub enum Kandinsky6Mode {
     V2a,
 }
 
-/// Pre-encoded text conditioning (from `cozy-llama` Qwen2.5-VL-7B + `ClipTextEncoder` ViT-L/14).
+/// Pre-encoded text conditioning (Qwen2.5-VL-7B + `ClipTextEncoder` ViT-L/14).
 #[derive(Debug, Clone)]
 pub struct Kandinsky6TextConditioning {
     /// Qwen2.5-VL `hidden_states[-1][:, 129:]` (`[1, S_txt, 3584]`).

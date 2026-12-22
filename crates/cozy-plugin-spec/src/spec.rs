@@ -20,7 +20,7 @@ pub const DEFAULT_COZY_REQ: &str = ">=0.29.0";
 pub enum RuntimeKind {
     /// Native Strassen diffusion / video DiT / vision worker (`cozy-runtime`).
     Strassen,
-    /// Native libllama language / vision-language worker (`cozy-llama`).
+    /// Native language / vision-language model (no runtime until cr-445; refused `llm_unavailable`).
     NativeLlm,
 }
 

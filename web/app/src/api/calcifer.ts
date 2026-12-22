@@ -1758,7 +1758,7 @@ models_bytes: number, };
  */
 export type MachineUpdate = { engine?: Component | null,
 /**
- * Zero-Python Strassen runtime binaries/bundle (`strassen-v*`/`strassen-rc-*` release tag or dev build).
+ * Strassen sidecars: a dev build from this computer (sidecar file or bundle); release tags are no longer published.
  */
 strassen?: Component | null,
 /**

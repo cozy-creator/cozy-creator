@@ -667,7 +667,7 @@ pub const SPEC: ModelSpec = ModelSpec {
             t2i_slots: &["expander_t2i"],
             i2i_slots: &["expander_i2i"],
             mention_style: NativeMentionStyle::AngleImageTag,
-            // Empty `system` instructs `cozy-llama` to load each enhancer checkpoint's own
+            // Empty `system` instructs the LLM runtime to load each enhancer checkpoint's own
             // embedded `system_prompt.txt` verbatim (cl-1432 / QP-4).
             system_t2i: NativeSystemPrompt::Static(""),
             system_i2i: NativeSystemPrompt::Static(""),

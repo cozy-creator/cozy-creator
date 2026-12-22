@@ -126,9 +126,7 @@ parse_upstream_pins_toml() {
 }
 
 upstream_pins_file="$repo_root/crates/strassen-kernels/UPSTREAM-PINS.toml"
-llama_pin_file="$repo_root/crates/llm/llama.pin"
 runtime_cmake="$workspace_root/cozy-runtime/kernels/CMakeLists.txt"
-llama_pin=$(grep -Eo '[0-9a-f]{10,40}' "$llama_pin_file" 2>/dev/null | head -n 1 || echo "missing")
 
 echo "# Upstream Kernel & Toolchain Pin Audit ($(date -u +%Y-%m-%dT%H:%M:%SZ))"
 echo ""
@@ -150,8 +148,6 @@ if [ -f "$runtime_cmake" ]; then
     check_github_pin "FlashAttention (runtime)" "Dao-AILab/flash-attention" "$fa_rt_pin"      "main"
     check_github_pin "SageAttention (runtime)"  "thu-ml/SageAttention"      "$sage_rt_pin"    "main"
 fi
-
-check_github_pin "llama.cpp (cozy-llama)" "ggml-org/llama.cpp" "$llama_pin" "master"
 
 echo ""
 echo "Summary: ${behind_count} upstream pin(s) behind or missing."

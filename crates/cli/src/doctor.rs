@@ -44,8 +44,8 @@ pub(crate) struct Args {
     /// otherwise fetches when a feature first needs them. The installers run it.
     #[arg(long)]
     fix: bool,
-    /// Install or repair missing local GPU runtime sidecars (per-SM CUDA kernels,
-    /// cozy-llama, or Apple Metal shaders) without requiring the CUDA Toolkit.
+    /// Install or repair missing local GPU runtime sidecars (per-SM CUDA kernels, CUDA runtime
+    /// libraries, or Apple Metal shaders) without requiring the CUDA Toolkit.
     #[arg(long)]
     install_gpu: bool,
 }
@@ -471,12 +471,7 @@ async fn gpu_sidecars_check(ctx: &Context, install_gpu: bool, fix: bool) -> Opti
         .is_some_and(|c| !c.is_complete());
 
     if install_gpu || (fix && needs_install) {
-        let opts = api::sidecars::ProvisionOptions {
-            target_tag: None,
-            hub_origin: Some(ctx.hub().as_str().to_owned()),
-            force: false,
-            dev: ctx.config.dev,
-        };
+        let opts = api::sidecars::ProvisionOptions { force: false };
         output::say(ctx, "checking and installing local GPU sidecars...");
         let outcome: Result<api::sidecars::ProvisionOutcome, Error> = async {
             ctx.calcifer()
@@ -500,11 +495,10 @@ async fn gpu_sidecars_check(ctx: &Context, install_gpu: bool, fix: bool) -> Opti
                 }
                 api::sidecars::ProvisionStatus::UpToDate => {
                     if !out.unavailable_sm_arches.is_empty() {
-                        let tag = out.release_tag.as_deref().unwrap_or("Strassen release");
                         Some(Check::bad(
                             "gpu sidecars",
                             format!(
-                                "no prebuilt CUDA kernel sidecar published in {tag} for [{}]",
+                                "no prebuilt CUDA kernel sidecar pinned for [{}]",
                                 out.unavailable_sm_arches.join(", ")
                             ),
                         ))
@@ -516,21 +510,17 @@ async fn gpu_sidecars_check(ctx: &Context, install_gpu: bool, fix: bool) -> Opti
                     }
                 }
                 api::sidecars::ProvisionStatus::Installed => {
-                    let tag = out.release_tag.as_deref().unwrap_or("Strassen release");
                     if !out.unavailable_sm_arches.is_empty() {
                         Some(Check::bad(
                             "gpu sidecars",
                             format!(
-                                "installed {} from {tag}, but no prebuilt CUDA kernel sidecar was published for [{}]",
+                                "installed {}, but no prebuilt CUDA kernel sidecar was pinned for [{}]",
                                 out.installed_items.join(", "),
                                 out.unavailable_sm_arches.join(", ")
                             ),
                         ))
                     } else {
-                        let fixed = format!(
-                            "installed {} from {tag}",
-                            out.installed_items.join(", ")
-                        );
+                        let fixed = format!("installed {}", out.installed_items.join(", "));
                         Some(Check::fixed(
                             "gpu sidecars",
                             format_gpu_ready(out.backend.as_ref(), out.lib_dir.as_deref()),

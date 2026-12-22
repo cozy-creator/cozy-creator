@@ -25,7 +25,7 @@ pub use crate::assets::{
     AssetEntry, AssetError, MEDIA_TYPE_JSON, MEDIA_TYPE_TEXT, PackageAssetBundle, json_asset,
     text_asset,
 };
-pub use crate::error::SchemaError;
+pub use crate::error::{LlmUnavailable, SchemaError};
 pub use crate::output::{
     AudioArtifact, ImageArtifact, ModelOutput, OutputArtifact, OutputKind, TextArtifact,
     VideoArtifact,

@@ -68,7 +68,7 @@ pub const IDEOGRAM46_LLM_LAYER_DIM: usize = 4096;
 pub const IDEOGRAM46_QWEN3_VL_ACTIVATION_LAYERS: [usize; 13] =
     [0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 35];
 
-/// Early-exit `max_layer` passed to `cozy-llama` (exclusive 0-based count cap: evaluates decoder
+/// Early-exit `max_layer` passed to the text encoder (exclusive 0-based count cap: evaluates decoder
 /// layers `0..36`, stopping right after `l_out-35` before final norm and `lm_head`).
 pub const IDEOGRAM46_QWEN3_VL_MAX_LAYER: usize = 36;
 

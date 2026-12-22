@@ -7,7 +7,7 @@
 //! zero static JSON copies.
 
 use cozy_model_catalog::CATALOG;
-use cozy_plugin_spec::{ModelSpec, RuntimeKind};
+use cozy_plugin_spec::{LlmUnavailable, ModelSpec, RuntimeKind};
 use serde_json::Value;
 
 use crate::{
@@ -25,7 +25,8 @@ use crate::{
 pub enum BuiltinRuntime {
     /// Native Strassen diffusion / video DiT / vision worker (`cozy-runtime`).
     Strassen,
-    /// Native libllama language / vision-language worker (`cozy-llama`).
+    /// Language / vision-language package; no runtime serves it until the native LLM path lands
+    /// (Engine refuses it with `llm_unavailable`).
     Llm,
 }
 
@@ -34,6 +35,15 @@ impl BuiltinRuntime {
         match self {
             Self::Strassen => "strassen",
             Self::Llm => "llm",
+        }
+    }
+
+    /// Whether this build can run packages of this runtime: the one answer behind Engine's
+    /// `llm_unavailable` refusal and Calcifer's prompt-enhancer availability.
+    pub const fn servable(self) -> Result<(), LlmUnavailable> {
+        match self {
+            Self::Strassen => Ok(()),
+            Self::Llm => Err(LlmUnavailable),
         }
     }
 }
@@ -206,6 +216,14 @@ pub fn tool_of(tool_id: &str) -> Option<Tool> {
         None if tools.len() == 1 => tools.into_iter().next(),
         None => None,
     }
+}
+
+/// Whether this build can run the built-in callable `tool_id` (`qwen4/ask`); a package that isn't
+/// built in is Engine's to judge.
+pub fn servable(tool_id: &str) -> Result<(), LlmUnavailable> {
+    let plain = node::plain(tool_id.trim());
+    let package = Published::parse(plain).map_or_else(|_| plain.to_owned(), |parsed| parsed.package);
+    find(&package).map_or(Ok(()), |builtin| builtin.runtime.servable())
 }
 
 /// Look up a retired-field refusal reason declared by a built-in [`ModelSpec`] for `tool_or_pkg`
@@ -692,22 +710,7 @@ mod tests {
     }
 
     #[test]
-    fn cozy_llama_recipes_use_native_ggml_never_convrot_fp8_nvfp4_or_w4a8() {
-        const COZY_LLAMA_CLASSES: &[&str] = &[
-            "VisionLM",
-            "Captioner",
-            "Upsampler",
-            "H3ImagePE",
-            "H3TextEncoder",
-        ];
-        const FORBIDDEN_LLM_SCHEMES: &[&str] = &[
-            "int8.convrot",
-            "fp8.rowwise",
-            "nvfp4",
-            "w4a8.convrot",
-            "svdq.nvfp4",
-        ];
-
+    fn recipe_lanes_are_declared_quantize_weights_outputs() {
         for builtin in BUILTINS {
             let doc = builtin.interface_value();
             let recipes = doc["recipes"]
@@ -732,101 +735,6 @@ mod tests {
                     "{} recipe {rname} lane {lane:?} missing from quantize.weights_outputs ({weights_outputs:?})",
                     builtin.package
                 );
-                let plan = &recipe["plan"];
-                if plan["kind"].as_str() != Some("quantization") {
-                    continue;
-                }
-                let class = recipe["model"]["class"].as_str().unwrap_or_default();
-                let default_enc = plan["encoding"].as_str().unwrap_or_default();
-                let overrides = plan["encodings"]
-                    .as_array()
-                    .map(Vec::as_slice)
-                    .unwrap_or_default();
-                let includes = plan["include"]
-                    .as_array()
-                    .map(Vec::as_slice)
-                    .unwrap_or_default();
-                let excludes: HashSet<&str> = plan["exclude"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .collect();
-
-                if builtin.runtime == BuiltinRuntime::Llm || COZY_LLAMA_CLASSES.contains(&class) {
-                    assert!(
-                        default_enc.starts_with("ggml."),
-                        "{} cozy-llama recipe {rname} (class {class}) must use ggml.* default encoding, got {default_enc:?}",
-                        builtin.package
-                    );
-                    assert!(
-                        !FORBIDDEN_LLM_SCHEMES.contains(&default_enc),
-                        "{} cozy-llama recipe {rname} must not use {default_enc:?}",
-                        builtin.package
-                    );
-                    for ov in overrides {
-                        let ov_enc = ov["encoding"].as_str().unwrap_or_default();
-                        assert!(
-                            ov_enc.starts_with("ggml."),
-                            "{} cozy-llama recipe {rname} override must use ggml.*, got {ov_enc:?}",
-                            builtin.package
-                        );
-                    }
-                    assert!(
-                        matches!(lane, "q8_0" | "q4_k" | "q5_k" | "q6_k"),
-                        "{} cozy-llama recipe {rname} must target a ggml lane, got {lane:?}",
-                        builtin.package
-                    );
-                    for inc in includes {
-                        let pat = inc.as_str().unwrap_or_default();
-                        assert!(
-                            !pat.contains(".visual."),
-                            "{} cozy-llama recipe {rname} must not quantize vision tower pattern {pat:?}",
-                            builtin.package
-                        );
-                    }
-                    for required_exclude in [
-                        "*visual.*",
-                        "*embed_vision.*",
-                        "*embed_audio.*",
-                        "*mlp.gate.weight",
-                    ] {
-                        assert!(
-                            excludes.contains(required_exclude),
-                            "{} cozy-llama recipe {rname} missing exclude {required_exclude:?}",
-                            builtin.package
-                        );
-                    }
-                } else if builtin.package != "_/sdxl" {
-                    let comps: HashSet<&str> = plan["components"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .collect();
-                    for llm_comp in ["text_encoder", "prompt_upsampler"] {
-                        if comps.contains(llm_comp) {
-                            let expected_pat = format!("{llm_comp}.*");
-                            let has_ggml_override = overrides.iter().any(|ov| {
-                                ov["pattern"].as_str() == Some(expected_pat.as_str())
-                                    && ov["encoding"]
-                                        .as_str()
-                                        .is_some_and(|e| e.starts_with("ggml."))
-                            });
-                            assert!(
-                                has_ggml_override,
-                                "{} recipe {rname} includes cozy-llama component {llm_comp:?} without a ggml.* override for {expected_pat:?}",
-                                builtin.package
-                            );
-                            assert!(
-                                excludes.contains("*visual.*")
-                                    && excludes.contains("*mlp.gate.weight"),
-                                "{} recipe {rname} missing GGML safety excludes",
-                                builtin.package
-                            );
-                        }
-                    }
-                }
             }
         }
 

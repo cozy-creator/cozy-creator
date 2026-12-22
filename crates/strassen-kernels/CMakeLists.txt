@@ -39,7 +39,7 @@ endif()
 set(COMFY_KITCHEN_DIR "$ENV{COMFY_KITCHEN_DIR}" CACHE PATH "Path to pinned Comfy-Org/comfy-kitchen checkout")
 set(CUDNN_FRONTEND_DIR "$ENV{CUDNN_FRONTEND_DIR}" CACHE PATH "Path to pinned NVIDIA/cudnn-frontend checkout")
 set(CUDNN_INCLUDE_DIR "$ENV{CUDNN_INCLUDE_DIR}" CACHE PATH "Optional path to cuDNN 9 headers (cudnn.h)")
-set(STRASSEN_LLAMA_CPP_DIR "$ENV{STRASSEN_LLAMA_CPP_DIR}" CACHE PATH "Path to pinned ggml-org/llama.cpp checkout (locked to crates/llm/llama.pin)")
+set(STRASSEN_LLAMA_CPP_DIR "$ENV{STRASSEN_LLAMA_CPP_DIR}" CACHE PATH "Path to pinned ggml-org/llama.cpp checkout")
 option(STRASSEN_CHECK_SPILLS "Pass --ptxas-options=-v for register/spill diagnostics" ON)
 
 get_filename_component(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
@@ -127,25 +127,6 @@ sk_require_dep(CUTLASS_DIR cutlass "include/cutlass/cutlass.h" "third_party/cutl
 sk_require_dep(COMFY_KITCHEN_DIR comfy_kitchen "comfy_kitchen/backends/cuda/ops/na3d.cu" "third_party/comfy-kitchen")
 sk_require_dep(CUDNN_FRONTEND_DIR cudnn_frontend "include/cudnn_frontend.h" "third_party/cudnn-frontend")
 sk_require_dep(STRASSEN_LLAMA_CPP_DIR llama_cpp "ggml/src/ggml-cuda/mmvq.cu" "third_party/llama.cpp")
-
-# Enforce hard lockstep between `UPSTREAM-PINS.toml [pins.llama_cpp]` and `crates/llm/llama.pin` (`cr-401` M2A).
-set(_llama_pin_file "${REPO_ROOT}/crates/llm/llama.pin")
-if(NOT EXISTS "${_llama_pin_file}")
-    message(FATAL_ERROR "Missing ${_llama_pin_file} required to verify llama_cpp pin lockstep")
-endif()
-file(STRINGS "${_llama_pin_file}" _llama_pin_lines)
-set(_llama_pin_commit "")
-foreach(_line ${_llama_pin_lines})
-    if(_line MATCHES "^[ \t]*commit=([0-9a-fA-F]+)[ \t]*$")
-        string(TOLOWER "${CMAKE_MATCH_1}" _llama_pin_commit)
-        break()
-    endif()
-endforeach()
-if(NOT _llama_pin_commit STREQUAL "${_expected_sha_llama_cpp}")
-    message(FATAL_ERROR
-        "UPSTREAM-PINS.toml [pins.llama_cpp].commit ('${_expected_sha_llama_cpp}') does not match "
-        "crates/llm/llama.pin commit ('${_llama_pin_commit}'); both pins MUST stay identical")
-endif()
 
 set(GGML_DIR "${STRASSEN_LLAMA_CPP_DIR}/ggml")
 set(GGML_CUDA_DIR "${GGML_DIR}/src/ggml-cuda")

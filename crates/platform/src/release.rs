@@ -3,9 +3,7 @@
 //! (`<archive>.sigstore.jsonl`, one Sigstore bundle per line) must verify as this repo's release
 //! workflow run from that release's own tag, pinned by GitHub repository id so a rename keeps
 //! verifying and a repo that takes an old name never does. Rolling RC `cozy` builds (`rc-dev.yaml`)
-//! and `cozy-llama` / Strassen runtime releases (`cozy-publish.yaml`, `rc-dev.yaml`,
-//! `_build-llama.yaml`, plus legacy `strassen-publish.yaml`, `strassen-rc-dev.yaml`) are verified
-//! the same way (xs-248).
+//! are verified the same way (xs-248).
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -30,9 +28,6 @@ pub struct Workflow {
     repository_id: &'static str,
     files: &'static [&'static str],
     refs: Vec<String>,
-    /// Also allow release-candidate branches `refs/heads/rc/<X.Y.Z>` of the pinned repository
-    /// (used only by moving `strassen-rc-dev` until `cozy-llama` is retired by D3).
-    allow_rc_branches: bool,
 }
 
 impl Workflow {
@@ -43,7 +38,6 @@ impl Workflow {
             repository_id: REPOSITORY_ID,
             files: &["cozy-publish.yaml"],
             refs: vec![format!("refs/tags/v{version}")],
-            allow_rc_branches: false,
         }
     }
 
@@ -54,53 +48,6 @@ impl Workflow {
             repository_id: REPOSITORY_ID,
             files: &["rc-dev.yaml"],
             refs: vec![format!("refs/heads/rc/{rc_version}")],
-            allow_rc_branches: false,
-        }
-    }
-
-    /// The workflows that publish `cozy-llama` / Strassen native runtime releases (`strassen-v*` /
-    /// `strassen-rc-*`) in `cozy-creator/cozy-creator` (`_build-llama.yaml`, `cozy-publish.yaml`,
-    /// legacy `strassen-publish.yaml`, and `rc-dev.yaml` for `strassen-rc-*`).
-    /// Versioned `strassen-v<ver>` releases verify ONLY when signed at exact `refs/tags/strassen-v<ver>`
-    /// or their paired release tag `refs/tags/v<ver>` (xs-248); rolling `strassen-rc-<X.Y.Z>`
-    /// releases verify at `refs/tags/<tag>` or their exact matching `refs/heads/rc/<X.Y.Z>` branch.
-    pub fn strassen(tag: &str) -> Self {
-        let mut refs = vec![format!("refs/tags/{tag}")];
-        let files: &'static [&'static str] = if let Some(ver) = tag.strip_prefix("strassen-v") {
-            if !ver.is_empty() {
-                refs.push(format!("refs/tags/v{ver}"));
-            }
-            &["strassen-publish.yaml", "cozy-publish.yaml", "_build-llama.yaml"]
-        } else if let Some(rc) = tag.strip_prefix("strassen-rc-") {
-            if is_rc_branch_version(rc) {
-                refs.push(format!("refs/heads/rc/{rc}"));
-            }
-            &[
-                "strassen-publish.yaml",
-                "cozy-publish.yaml",
-                "rc-dev.yaml",
-                "_build-llama.yaml",
-            ]
-        } else {
-            &["strassen-publish.yaml", "cozy-publish.yaml", "_build-llama.yaml"]
-        };
-        Self {
-            repository_id: REPOSITORY_ID,
-            files,
-            refs,
-            allow_rc_branches: false,
-        }
-    }
-
-    /// The workflows that publish moving `cozy-llama` RC-dev bundles (`strassen-rc-dev`)
-    /// in `cozy-creator/cozy-creator` from an `rc/X.Y.Z` branch (`_build-llama.yaml`,
-    /// `rc-dev.yaml`, and legacy `strassen-rc-dev.yaml`).
-    pub fn strassen_rc_dev() -> Self {
-        Self {
-            repository_id: REPOSITORY_ID,
-            files: &["strassen-rc-dev.yaml", "rc-dev.yaml", "_build-llama.yaml"],
-            refs: vec![],
-            allow_rc_branches: true,
         }
     }
 
@@ -108,31 +55,17 @@ impl Workflow {
         if repository.is_empty() {
             return false;
         }
-        let exact = self.files.iter().any(|file| {
+        self.files.iter().any(|file| {
             self.refs
                 .iter()
                 .any(|at| signer == format!("{repository}/.github/workflows/{file}@{at}"))
-        });
-        let rc_branch = self.allow_rc_branches
-            && self.files.iter().any(|file| {
-                signer
-                    .strip_prefix(&format!("{repository}/.github/workflows/{file}@refs/heads/rc/"))
-                    .is_some_and(is_rc_branch_version)
-            });
-        exact || rc_branch
+        })
     }
 
     fn said(&self) -> String {
-        let workflows = self.files.join(" or ");
-        if self.refs.is_empty() && self.allow_rc_branches {
-            return format!(
-                "{workflows} of GitHub repository {} from refs/heads/rc/*",
-                self.repository_id
-            );
-        }
-        let rc = if self.allow_rc_branches { " or refs/heads/rc/*" } else { "" };
         format!(
-            "{workflows} of GitHub repository {} from {}{rc}",
+            "{} of GitHub repository {} from {}",
+            self.files.join(" or "),
             self.repository_id,
             self.refs.join(" or ")
         )
@@ -360,89 +293,13 @@ fn signed_by(result: &VerificationResult, workflow: &Workflow) -> Result<Verifie
     }
 }
 
-fn is_rc_branch_version(rest: &str) -> bool {
-    let mut parts = rest.split('.');
-    matches!(
-        (parts.next(), parts.next(), parts.next(), parts.next()),
-        (Some(a), Some(b), Some(c), None)
-            if !a.is_empty() && !b.is_empty() && !c.is_empty()
-            && a.bytes().all(|x| x.is_ascii_digit())
-            && b.bytes().all(|x| x.is_ascii_digit())
-            && c.bytes().all(|x| x.is_ascii_digit())
-    )
-}
-
-/// Whether `tag` is a valid Strassen release tag (`strassen-v*` or `strassen-rc-*`).
-pub fn strassen_tag_valid(tag: &str) -> bool {
-    let tail = tag
-        .strip_prefix("strassen-v")
-        .or_else(|| tag.strip_prefix("strassen-rc-"));
-    tail.is_some_and(|rest| {
-        !rest.is_empty()
-            && !tag.contains("..")
-            && tag.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-    })
-}
-
-/// Download directory URL for a Strassen release tag (`strassen-v*` or `strassen-rc-*`).
-pub fn strassen_dir(tag: &str) -> Result<String, Refused> {
-    match strassen_tag_valid(tag) {
-        true => Ok(format!("{RELEASES}/download/{tag}")),
-        false => Err(not_found(format!("{tag:?} is not a Strassen release tag (expected strassen-v* or strassen-rc-*)"))),
-    }
-}
-
-/// The `strassen-runtime-<triple>.<ext>` archive name for this host target.
-pub fn strassen_archive_name() -> Result<String, Refused> {
-    match TARGET {
-        "unreleased" => Err(not_found(format!("no Strassen runtime release exists for {TARGET}"))),
-        target if cfg!(windows) => Ok(format!("strassen-runtime-{target}.zip")),
-        target => Ok(format!("strassen-runtime-{target}.tar.gz")),
-    }
-}
-
-/// Download directory URL for the moving Strassen RC-dev release (`strassen-rc-dev`).
-pub fn strassen_rc_dev_dir() -> String {
-    format!("{RELEASES}/download/strassen-rc-dev")
-}
-
-/// Verifies `STRASSEN-SHA256SUMS` against `STRASSEN-SHA256SUMS.sigstore.jsonl` signed by
-/// `strassen-publish.yaml` in `cozy-creator/cozy-creator`.
-pub fn strassen_sums(tag: &str, sums: &str, bundles: &str, lines: &str) -> Result<String, Refused> {
-    use sha2::Digest as _;
-    let sha256 = hex::encode(sha2::Sha256::digest(sums.as_bytes()));
-    attested(&sha256, bundles, lines, &Workflow::strassen(tag))
-}
-
-/// Verifies `strassen-rc-dev-manifest.json` against `strassen-rc-dev-manifest.json.sigstore.jsonl`
-/// signed by `strassen-rc-dev.yaml` in `cozy-creator/cozy-creator` on `refs/heads/rc/*`.
-pub fn strassen_rc_dev_manifest(manifest: &str, bundles: &str, lines: &str) -> Result<String, Refused> {
-    use sha2::Digest as _;
-    let sha256 = hex::encode(sha2::Sha256::digest(manifest.as_bytes()));
-    attested(&sha256, bundles, lines, &Workflow::strassen_rc_dev())
-}
-
-/// Extracts the 64-hex SHA-256 digest of `asset` from a `SHA256SUMS` / `STRASSEN-SHA256SUMS` file.
-pub fn parse_sha256sums(sums: &str, asset: &str) -> Option<String> {
-    for line in sums.lines() {
-        let mut parts = line.split_whitespace();
-        let Some(hash) = parts.next() else { continue };
-        let Some(name) = parts.next() else { continue };
-        let name = name.strip_prefix('*').unwrap_or(name);
-        if name == asset && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Some(hash.to_ascii_lowercase());
-        }
-    }
-    None
-}
-
 /// Kind of file inside a Strassen runtime hot-swap update.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StrassenFileKind {
-    /// Native executor binary (`cozy-runtime[.exe]`, `cozy-llama[.exe]`, `cozy-llm[.exe]`).
+    /// Native executor binary (`cozy-runtime[.exe]`).
     Executable,
-    /// Native shared library (`libvarena.so`/`libvarena.dylib`/`varena.dll`, or verified release
-    /// `libllama*`/`libmtmd*`/`libggml*` and bundled NVIDIA CUDA/cuDNN runtime libraries).
+    /// Native shared library (`libvarena.so`/`libvarena.dylib`/`varena.dll`, or the NVIDIA
+    /// CUDA/cuDNN runtime libraries of a verified `cuda-runtime` kernel pin).
     Library,
 }
 
@@ -505,7 +362,7 @@ pub fn is_strassen_archive_name(name: &str) -> bool {
 /// Validates and classifies a single Strassen filename against the strict allowlist.
 /// Sidecars (`libstrassen_kernels_sm*.so` / `strassen_kernels_sm*.dll`) and unsafe paths are
 /// explicitly refused with code `strassen_sidecar_protected`.
-pub fn classify_strassen_file(name: &str, allow_llama_libs: bool) -> Result<StrassenFileKind, Refused> {
+pub fn classify_strassen_file(name: &str, allow_cuda_runtime_libs: bool) -> Result<StrassenFileKind, Refused> {
     if name.is_empty() || name.contains(['/', '\\', '\0']) || name.contains("..") {
         return Err(refused(
             "strassen_sidecar_protected",
@@ -522,13 +379,9 @@ pub fn classify_strassen_file(name: &str, allow_llama_libs: bool) -> Result<Stra
         ));
     }
     match name {
-        "cozy-runtime" | "cozy-runtime.exe" | "cozy-llama" | "cozy-llama.exe" | "cozy-llm" | "cozy-llm.exe" => {
-            Ok(StrassenFileKind::Executable)
-        }
+        "cozy-runtime" | "cozy-runtime.exe" => Ok(StrassenFileKind::Executable),
         "libvarena.so" | "libvarena.dylib" | "varena.dll" => Ok(StrassenFileKind::Library),
-        _ if allow_llama_libs && (is_llama_shared_lib(name) || is_cuda_runtime_shared_lib(name)) => {
-            Ok(StrassenFileKind::Library)
-        }
+        _ if allow_cuda_runtime_libs && is_cuda_runtime_shared_lib(name) => Ok(StrassenFileKind::Library),
         _ => Err(refused(
             "strassen_file_refused",
             format!("`{name}` is not an allowed Strassen runtime binary or library"),
@@ -536,24 +389,8 @@ pub fn classify_strassen_file(name: &str, allow_llama_libs: bool) -> Result<Stra
     }
 }
 
-fn is_llama_shared_lib(name: &str) -> bool {
-    if !name.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-+".contains(&c)) {
-        return false;
-    }
-    let unix_so = (name.starts_with("libllama") || name.starts_with("libmtmd") || name.starts_with("libggml"))
-        && (name.ends_with(".so")
-            || name
-                .split_once(".so.")
-                .is_some_and(|(_, ver)| !ver.is_empty() && ver.bytes().all(|b| b.is_ascii_digit() || b == b'.')));
-    let macos_dylib = (name.starts_with("libllama") || name.starts_with("libmtmd") || name.starts_with("libggml"))
-        && name.ends_with(".dylib");
-    let win_dll = (name.starts_with("llama") || name.starts_with("mtmd") || name.starts_with("ggml"))
-        && name.ends_with(".dll");
-    unix_so || macos_dylib || win_dll
-}
-
-/// Verified-release NVIDIA CUDA, NVRTC, and cuDNN 9 redistrib runtime shared libraries bundled
-/// alongside `cozy-llama` so consumer Linux and Windows hosts with only the display driver
+/// NVIDIA CUDA, NVRTC, and cuDNN 9 redistrib runtime shared libraries shipped in the verified
+/// `cuda-runtime` kernel pin so consumer Linux and Windows hosts with only the display driver
 /// (`libcuda.so.1` / `nvcuda.dll`) run without installing the CUDA Toolkit or cuDNN separately.
 fn is_cuda_runtime_shared_lib(name: &str) -> bool {
     if let Some(stem) = name.strip_suffix(".dll") {
@@ -615,7 +452,7 @@ pub struct ExtractedStrassenEntry {
     pub kind: StrassenFileKind,
     /// Path to the extracted file inside `out_dir` (for regular files).
     pub path: PathBuf,
-    /// Relative sibling target filename when the entry is a safe symlink (e.g. `cozy-llm -> cozy-llama`).
+    /// Relative sibling target filename when the entry is a safe symlink (e.g. `libcudnn.so -> libcudnn.so.9`).
     pub symlink_target: Option<String>,
 }
 
@@ -632,12 +469,12 @@ const MAX_STRASSEN_TAR_STREAM_SLACK: u64 = 4 << 20;
 pub fn extract_strassen_archive(
     archive_path: &Path,
     out_dir: &Path,
-    allow_llama_libs: bool,
+    allow_cuda_runtime_libs: bool,
 ) -> Result<Vec<ExtractedStrassenEntry>, Refused> {
     extract_strassen_archive_with_limits(
         archive_path,
         out_dir,
-        allow_llama_libs,
+        allow_cuda_runtime_libs,
         MAX_STRASSEN_BYTES,
         MAX_STRASSEN_ENTRIES,
     )
@@ -646,7 +483,7 @@ pub fn extract_strassen_archive(
 fn extract_strassen_archive_with_limits(
     archive_path: &Path,
     out_dir: &Path,
-    allow_llama_libs: bool,
+    allow_cuda_runtime_libs: bool,
     max_bytes: u64,
     max_entries: usize,
 ) -> Result<Vec<ExtractedStrassenEntry>, Refused> {
@@ -658,9 +495,9 @@ fn extract_strassen_archive_with_limits(
     file.rewind().map_err(io_err)?;
 
     let mut entries = if magic == *b"PK" {
-        extract_strassen_zip(file, out_dir, allow_llama_libs, max_bytes, max_entries)?
+        extract_strassen_zip(file, out_dir, allow_cuda_runtime_libs, max_bytes, max_entries)?
     } else if magic == [0x1f, 0x8b] {
-        extract_strassen_targz(file, out_dir, allow_llama_libs, max_bytes, max_entries)?
+        extract_strassen_targz(file, out_dir, allow_cuda_runtime_libs, max_bytes, max_entries)?
     } else {
         return Err(refused(
             "invalid_update",
@@ -719,7 +556,7 @@ fn extract_strassen_archive_with_limits(
     });
 
     // Materialize validated symlinks inside `out_dir` so pre-drain executable probes resolve
-    // newly staged SONAME symlinks (e.g. `libllama.so.0` / `libggml.so.0`).
+    // newly staged SONAME symlinks (e.g. `libcudnn.so` -> `libcudnn.so.9`).
     for entry in &entries {
         if let Some(target) = &entry.symlink_target {
             crate::durable::symlink(Path::new(target), &entry.path).map_err(|e| {
@@ -780,7 +617,7 @@ fn safe_archive_member_basename(raw: &str) -> Result<Option<String>, Refused> {
 fn extract_strassen_targz(
     file: fs::File,
     out_dir: &Path,
-    allow_llama_libs: bool,
+    allow_cuda_runtime_libs: bool,
     max_bytes: u64,
     max_entries: usize,
 ) -> Result<Vec<ExtractedStrassenEntry>, Refused> {
@@ -813,12 +650,12 @@ fn extract_strassen_targz(
         let Some(name) = safe_archive_member_basename(&raw_path)? else {
             continue;
         };
-        let kind = classify_strassen_file(&name, allow_llama_libs)?;
+        let kind = classify_strassen_file(&name, allow_cuda_runtime_libs)?;
         if !seen.insert(name.clone()) {
             return Err(refused("invalid_update", format!("duplicate entry `{name}` in Strassen bundle")));
         }
         if entry_type.is_symlink() {
-            if !allow_llama_libs {
+            if !allow_cuda_runtime_libs {
                 return Err(refused(
                     "strassen_sidecar_protected",
                     format!("refusing symlink `{name}` in unverified Strassen bundle"),
@@ -837,7 +674,7 @@ fn extract_strassen_targz(
                 ));
             }
             // Symlink targets must be plain sibling basenames in the same allowlist.
-            let target_kind = classify_strassen_file(target_str, allow_llama_libs)?;
+            let target_kind = classify_strassen_file(target_str, allow_cuda_runtime_libs)?;
             if target_kind != kind {
                 return Err(refused(
                     "strassen_sidecar_protected",
@@ -896,7 +733,7 @@ fn extract_strassen_targz(
 fn extract_strassen_zip(
     file: fs::File,
     out_dir: &Path,
-    allow_llama_libs: bool,
+    allow_cuda_runtime_libs: bool,
     max_bytes: u64,
     max_entries: usize,
 ) -> Result<Vec<ExtractedStrassenEntry>, Refused> {
@@ -928,7 +765,7 @@ fn extract_strassen_zip(
         let Some(name) = safe_archive_member_basename(&raw_path)? else {
             continue;
         };
-        let kind = classify_strassen_file(&name, allow_llama_libs)?;
+        let kind = classify_strassen_file(&name, allow_cuda_runtime_libs)?;
         if !seen.insert(name.clone()) {
             return Err(refused("invalid_update", format!("duplicate entry `{name}` in Strassen bundle")));
         }
@@ -992,7 +829,7 @@ pub fn pack_strassen_dir(dir: &Path, out_path: &Path) -> io::Result<Vec<String>>
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "{} contains no allowed Strassen runtime binaries (cozy-runtime, cozy-llama, cozy-llm, libvarena.so, libvarena.dylib)",
+                "{} contains no allowed Strassen runtime binaries (cozy-runtime, libvarena.so, libvarena.dylib)",
                 dir.display()
             ),
         ));
@@ -1059,80 +896,21 @@ mod tests {
     }
 
     #[test]
-    fn strassen_tag_validation() {
-        assert!(strassen_tag_valid("strassen-v0.29.5"));
-        assert!(strassen_tag_valid("strassen-rc-0.29.0"));
-        assert!(strassen_tag_valid("strassen-rc-dev"));
-        assert!(strassen_tag_valid("strassen-v0.29.5-hotfix.1"));
-        assert!(!strassen_tag_valid("v0.29.5"));
-        assert!(!strassen_tag_valid("rc-0.29.0"));
-        assert!(!strassen_tag_valid("strassen-v"));
-        assert!(!strassen_tag_valid("strassen-rc-"));
-        assert!(!strassen_tag_valid("strassen-v0.29.5/../evil"));
-        assert!(!strassen_tag_valid("strassen-v0.29..5"));
-
-        let wf = Workflow::strassen_rc_dev();
-        assert_eq!(wf.files, &["strassen-rc-dev.yaml", "rc-dev.yaml", "_build-llama.yaml"]);
-        assert!(wf.allow_rc_branches);
-        assert!(wf.refs.is_empty());
-        assert!(wf.said().contains("strassen-rc-dev.yaml"));
-        assert!(wf.said().contains("rc-dev.yaml"));
-        assert!(wf.said().contains("_build-llama.yaml"));
-        assert!(wf.said().contains("refs/heads/rc/*"));
-        assert_eq!(
-            strassen_rc_dev_dir(),
-            "https://github.com/cozy-creator/cozy-creator/releases/download/strassen-rc-dev"
-        );
-        // Empty attestation lines must refuse with `unattested`.
-        let err = strassen_rc_dev_manifest("{}", "bundles.jsonl", "").unwrap_err();
-        assert_eq!(err.code, "unattested");
-
+    fn workflow_signers() {
         let repo = "https://github.com/cozy-creator/cozy-creator";
-        assert!(wf.matches_signer(repo, &format!("{repo}/.github/workflows/strassen-rc-dev.yaml@refs/heads/rc/0.29.0")));
-        assert!(wf.matches_signer(repo, &format!("{repo}/.github/workflows/rc-dev.yaml@refs/heads/rc/0.29.0")));
-        assert!(wf.matches_signer(repo, &format!("{repo}/.github/workflows/_build-llama.yaml@refs/heads/rc/0.29.0")));
-        assert!(!wf.matches_signer(repo, &format!("{repo}/.github/workflows/_build-llama.yaml@refs/heads/master")));
-        assert!(!wf.matches_signer(repo, &format!("{repo}/.github/workflows/_build-llama.yaml@refs/heads/feature")));
-        assert!(!wf.matches_signer(repo, &format!("{repo}/.github/workflows/ci.yaml@refs/heads/rc/0.29.0")));
-
         // xs-248: versioned releases verify ONLY at their own exact tag (no master, no wildcard rc/*).
         let cozy_wf = Workflow::cozy("0.29.0");
         assert_eq!(cozy_wf.files, &["cozy-publish.yaml"]);
         assert_eq!(cozy_wf.refs, vec!["refs/tags/v0.29.0"]);
-        assert!(!cozy_wf.allow_rc_branches);
         assert!(cozy_wf.matches_signer(repo, &format!("{repo}/.github/workflows/cozy-publish.yaml@refs/tags/v0.29.0")));
-        assert!(!cozy_wf.matches_signer(repo, &format!("{repo}/.github/workflows/_build-llama.yaml@refs/tags/v0.29.0")));
-
-        let sv_wf = Workflow::strassen("strassen-v0.29.17");
-        assert_eq!(sv_wf.files, &["strassen-publish.yaml", "cozy-publish.yaml", "_build-llama.yaml"]);
-        assert_eq!(sv_wf.refs, vec!["refs/tags/strassen-v0.29.17", "refs/tags/v0.29.17"]);
-        assert!(!sv_wf.allow_rc_branches);
-        assert!(sv_wf.matches_signer(repo, &format!("{repo}/.github/workflows/strassen-publish.yaml@refs/tags/strassen-v0.29.17")));
-        assert!(sv_wf.matches_signer(repo, &format!("{repo}/.github/workflows/cozy-publish.yaml@refs/tags/v0.29.17")));
-        assert!(sv_wf.matches_signer(repo, &format!("{repo}/.github/workflows/_build-llama.yaml@refs/tags/v0.29.17")));
-        assert!(!sv_wf.matches_signer(repo, &format!("{repo}/.github/workflows/_build-llama.yaml@refs/tags/v0.29.16")));
-        assert!(!sv_wf.matches_signer(repo, &format!("{repo}/.github/workflows/_build-llama.yaml@refs/heads/rc/0.29.0")));
-        assert!(!sv_wf.matches_signer(repo, &format!("{repo}/.github/workflows/_build-llama.yaml@refs/heads/master")));
-        assert!(!sv_wf.matches_signer(repo, &format!("{repo}/.github/workflows/ci.yaml@refs/tags/v0.29.17")));
-
-        let src_wf = Workflow::strassen("strassen-rc-0.29.0");
-        assert_eq!(
-            src_wf.files,
-            &["strassen-publish.yaml", "cozy-publish.yaml", "rc-dev.yaml", "_build-llama.yaml"]
-        );
-        assert_eq!(
-            src_wf.refs,
-            vec!["refs/tags/strassen-rc-0.29.0", "refs/heads/rc/0.29.0"]
-        );
-        assert!(!src_wf.allow_rc_branches);
-        assert!(src_wf.matches_signer(repo, &format!("{repo}/.github/workflows/_build-llama.yaml@refs/heads/rc/0.29.0")));
-        assert!(src_wf.matches_signer(repo, &format!("{repo}/.github/workflows/rc-dev.yaml@refs/heads/rc/0.29.0")));
-        assert!(!src_wf.matches_signer(repo, &format!("{repo}/.github/workflows/_build-llama.yaml@refs/heads/rc/0.30.0")));
+        assert!(!cozy_wf.matches_signer(repo, &format!("{repo}/.github/workflows/rc-dev.yaml@refs/tags/v0.29.0")));
 
         let rc_wf = Workflow::rc_dev("0.29.0");
         assert_eq!(rc_wf.files, &["rc-dev.yaml"]);
         assert_eq!(rc_wf.refs, vec!["refs/heads/rc/0.29.0"]);
-        assert!(!rc_wf.allow_rc_branches);
+        assert!(rc_wf.matches_signer(repo, &format!("{repo}/.github/workflows/rc-dev.yaml@refs/heads/rc/0.29.0")));
+        assert!(!rc_wf.matches_signer(repo, &format!("{repo}/.github/workflows/rc-dev.yaml@refs/heads/rc/0.30.0")));
+        assert!(!rc_wf.matches_signer(repo, &format!("{repo}/.github/workflows/ci.yaml@refs/heads/rc/0.29.0")));
 
         assert_eq!(
             rc_dev_sums("0.29.0", "deadbeef  cozy\n", "SHA256SUMS.sigstore.jsonl", "")
@@ -1163,8 +941,6 @@ mod tests {
     #[test]
     fn strassen_allowlist_and_sidecar_protection() {
         assert_eq!(classify_strassen_file("cozy-runtime", false).unwrap(), StrassenFileKind::Executable);
-        assert_eq!(classify_strassen_file("cozy-llama", false).unwrap(), StrassenFileKind::Executable);
-        assert_eq!(classify_strassen_file("cozy-llm", false).unwrap(), StrassenFileKind::Executable);
         assert_eq!(classify_strassen_file("libvarena.so", false).unwrap(), StrassenFileKind::Library);
         assert_eq!(classify_strassen_file("libvarena.dylib", false).unwrap(), StrassenFileKind::Library);
         assert_eq!(classify_strassen_file("varena.dll", false).unwrap(), StrassenFileKind::Library);
@@ -1207,41 +983,17 @@ mod tests {
             "/tmp/libstrassen_kernels_sm89.so",
             "LIBSTRASSEN_KERNELS_SM89.SO",
             "libstrassen_kernels_sm89.so.bak",
-            "cozy-llama",
+            "cozy-runtime",
         ] {
             assert!(!is_exact_cuda_sidecar_filename(not_exact), "expected rejection for {not_exact}");
         }
 
-        // Llama libs allowed only for verified releases.
-        assert!(classify_strassen_file("libllama.so.0", false).is_err());
-        assert_eq!(classify_strassen_file("libllama.so.0", true).unwrap(), StrassenFileKind::Library);
-        assert_eq!(classify_strassen_file("libmtmd.so", true).unwrap(), StrassenFileKind::Library);
-        assert_eq!(classify_strassen_file("libggml-cuda.so.0", true).unwrap(), StrassenFileKind::Library);
+        // CUDA runtime libs allowed only for verified `cuda-runtime` pins.
+        assert_eq!(classify_strassen_file("libcudnn.so.9", false).unwrap_err().code, "strassen_file_refused");
+        assert_eq!(classify_strassen_file("libcudnn.so.9", true).unwrap(), StrassenFileKind::Library);
+        assert_eq!(classify_strassen_file("libcublasLt.so.13", true).unwrap(), StrassenFileKind::Library);
 
-        // macOS .dylib llama/mtmd/ggml libs allowed only for verified releases.
-        for dylib in [
-            "libllama.dylib",
-            "libllama.0.dylib",
-            "libllama.0.0.12466.dylib",
-            "libmtmd.dylib",
-            "libmtmd.0.dylib",
-            "libggml.dylib",
-            "libggml-base.dylib",
-            "libggml-cpu.dylib",
-            "libggml-metal.dylib",
-            "libggml-metal.0.dylib",
-            "libggml-blas.dylib",
-        ] {
-            let err = classify_strassen_file(dylib, false).unwrap_err();
-            assert_eq!(err.code, "strassen_file_refused", "expected refusal for {dylib} when allow_llama_libs=false");
-            assert_eq!(
-                classify_strassen_file(dylib, true).unwrap(),
-                StrassenFileKind::Library,
-                "expected {dylib} to be allowed for verified releases"
-            );
-        }
-
-        // Arbitrary .dylib and .metallib names are always refused even when allow_llama_libs=true.
+        // Arbitrary .dylib and .metallib names are always refused even when allow_cuda_runtime_libs=true.
         for arbitrary in [
             "libevil.dylib",
             "libSystem.B.dylib",
@@ -1249,8 +1001,8 @@ mod tests {
             "varena.dylib",
             "llama.dylib",
             "ggml-metal.dylib",
-            "libllama.dylib.bak",
-            "libllama bad.dylib",
+            "libcudnn.so.9.bak",
+            "libcudnn bad.so",
             "evil.metallib",
             "custom_kernels.metallib",
         ] {
@@ -1271,9 +1023,9 @@ mod tests {
             "sub/strassen_kernels_apple.metallib",
             "../cozy-runtime",
             "../libvarena.dylib",
-            "../libllama.dylib",
-            "sub/libggml-metal.dylib",
-            "/usr/local/lib/libllama.dylib",
+            "../libcudnn.so.9",
+            "sub/libvarena.dylib",
+            "/usr/local/lib/libvarena.so",
             "/usr/local/bin/cozy-runtime",
         ] {
             let err = classify_strassen_file(bad, true).unwrap_err();
@@ -1282,24 +1034,20 @@ mod tests {
     }
 
     #[test]
-    fn extract_strassen_archive_accepts_macos_dylib_bundle_and_rejects_bad_dylibs() {
-        let dir = TempDir::new("macos-dylib");
+    fn extract_strassen_archive_accepts_cuda_runtime_bundle_and_rejects_bad_libs() {
+        let dir = TempDir::new("cuda-runtime");
 
-        // Verified macOS Metal release bundle with versioned .dylib symlinks succeeds.
-        let macos_tar = dir.path().join("strassen-runtime-aarch64-apple-darwin.tar.gz");
+        // Verified `cuda-runtime` pin with SONAME symlinks succeeds.
+        let runtime_tar = dir.path().join("cuda-runtime.tar.gz");
         {
-            let f = fs::File::create(&macos_tar).unwrap();
+            let f = fs::File::create(&runtime_tar).unwrap();
             let enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
             let mut tar = tar::Builder::new(enc);
             for (name, bytes) in [
-                ("cozy-runtime", &b"rt"[..]),
-                ("cozy-llama", &b"ll"[..]),
-                ("libvarena.dylib", &b"va"[..]),
-                ("strassen_kernels_apple.metallib", &b"MTLBtest"[..]),
-                ("libllama.0.dylib", &b"l0"[..]),
-                ("libmtmd.0.dylib", &b"m0"[..]),
-                ("libggml-metal.0.dylib", &b"gm"[..]),
-                ("libggml-blas.0.dylib", &b"gb"[..]),
+                ("libcudart.so.13", &b"rt"[..]),
+                ("libcublas.so.13", &b"bl"[..]),
+                ("libcublasLt.so.13", &b"lt"[..]),
+                ("libcudnn.so.9", &b"dn"[..]),
             ] {
                 let mut h = tar::Header::new_gnu();
                 h.set_entry_type(tar::EntryType::Regular);
@@ -1307,13 +1055,7 @@ mod tests {
                 h.set_mode(0o755);
                 tar.append_data(&mut h, name, bytes).unwrap();
             }
-            for (link, target) in [
-                ("cozy-llm", "cozy-llama"),
-                ("libllama.dylib", "libllama.0.dylib"),
-                ("libmtmd.dylib", "libmtmd.0.dylib"),
-                ("libggml-metal.dylib", "libggml-metal.0.dylib"),
-                ("libggml-blas.dylib", "libggml-blas.0.dylib"),
-            ] {
+            for (link, target) in [("libcudnn.so", "libcudnn.so.9"), ("libcublas.so", "libcublas.so.13")] {
                 let mut h = tar::Header::new_gnu();
                 h.set_entry_type(tar::EntryType::Symlink);
                 h.set_size(0);
@@ -1323,22 +1065,20 @@ mod tests {
             tar.into_inner().unwrap().finish().unwrap();
         }
         let out_ok = dir.path().join("out-ok");
-        let entries = extract_strassen_archive(&macos_tar, &out_ok, true).unwrap();
-        assert_eq!(entries.len(), 13);
-        assert!(out_ok.join("libvarena.dylib").is_file());
-        assert!(out_ok.join("strassen_kernels_apple.metallib").is_file());
-        assert!(out_ok.join("libllama.0.dylib").is_file());
-        assert!(out_ok.join("libggml-metal.0.dylib").is_file());
+        let entries = extract_strassen_archive(&runtime_tar, &out_ok, true).unwrap();
+        assert_eq!(entries.len(), 6);
+        assert!(out_ok.join("libcudnn.so.9").is_file());
+        assert!(out_ok.join("libcublasLt.so.13").is_file());
         assert!(
-            fs::symlink_metadata(out_ok.join("libllama.dylib"))
+            fs::symlink_metadata(out_ok.join("libcudnn.so"))
                 .unwrap()
                 .file_type()
                 .is_symlink()
         );
 
-        // Unverified dev bundle with llama dylibs is refused.
+        // Unverified dev bundle with CUDA runtime libs is refused.
         assert_eq!(
-            extract_strassen_archive(&macos_tar, &dir.path().join("out-dev"), false)
+            extract_strassen_archive(&runtime_tar, &dir.path().join("out-dev"), false)
                 .unwrap_err()
                 .code,
             "strassen_file_refused"
@@ -1364,8 +1104,8 @@ mod tests {
             "strassen_file_refused"
         );
 
-        // Bundle with path traversal on a valid dylib name is refused with strassen_sidecar_protected.
-        let traversal_tar = dir.path().join("traversal-dylib.tar.gz");
+        // Bundle with a nested path on a valid library name is refused with strassen_sidecar_protected.
+        let traversal_tar = dir.path().join("traversal-lib.tar.gz");
         {
             let f = fs::File::create(&traversal_tar).unwrap();
             let enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
@@ -1374,7 +1114,7 @@ mod tests {
             h.set_entry_type(tar::EntryType::Regular);
             h.set_size(4);
             h.set_mode(0o755);
-            tar.append_data(&mut h, "a/b/libllama.dylib", &b"evil"[..]).unwrap();
+            tar.append_data(&mut h, "a/b/libcudnn.so.9", &b"evil"[..]).unwrap();
             tar.into_inner().unwrap().finish().unwrap();
         }
         assert_eq!(
@@ -1387,15 +1127,9 @@ mod tests {
 
     #[test]
     fn strassen_windows_cuda_runtime_dll_allowlist_and_zip_extraction() {
-        // Verified-release Windows llama/ggml/mtmd and CUDA redistrib runtime DLLs are allowed only
-        // when `allow_llama_libs=true` and refused for unverified bundles (`allow_llama_libs=false`).
+        // Verified Windows CUDA redistrib runtime DLLs are allowed only when
+        // `allow_cuda_runtime_libs=true` and refused for unverified bundles.
         for dll in [
-            "llama.dll",
-            "mtmd.dll",
-            "ggml.dll",
-            "ggml-base.dll",
-            "ggml-cpu.dll",
-            "ggml-cuda.dll",
             "cublasLt64_13.dll",
             "cublas64_13.dll",
             "cudart64_13.dll",
@@ -1410,7 +1144,7 @@ mod tests {
             "nvrtc-builtins64_132.dll",
         ] {
             let err = classify_strassen_file(dll, false).unwrap_err();
-            assert_eq!(err.code, "strassen_file_refused", "expected refusal for {dll} when allow_llama_libs=false");
+            assert_eq!(err.code, "strassen_file_refused", "expected refusal for {dll} when allow_cuda_runtime_libs=false");
             assert_eq!(
                 classify_strassen_file(dll, true).unwrap(),
                 StrassenFileKind::Library,
@@ -1418,7 +1152,7 @@ mod tests {
             );
         }
 
-        // Arbitrary, malformed, or system driver DLLs are always refused even when allow_llama_libs=true.
+        // Arbitrary, malformed, or system driver DLLs are always refused even when allow_cuda_runtime_libs=true.
         for bad in [
             "cublasLt64_.dll",
             "cublas64_.dll",
@@ -1455,20 +1189,13 @@ mod tests {
             assert_eq!(err.code, "strassen_sidecar_protected", "expected protected refusal for {protected}");
         }
 
-        // Realistic verified Windows CUDA bundle zip extracts cleanly under allow_llama_libs=true
-        // and is refused under allow_llama_libs=false.
+        // Realistic verified Windows CUDA bundle zip extracts cleanly under allow_cuda_runtime_libs=true
+        // and is refused under allow_cuda_runtime_libs=false.
         let dir = TempDir::new("win-cuda-zip");
         let win_zip = dir.path().join("strassen-runtime-x86_64-pc-windows-msvc.zip");
         let members = [
             "strassen-runtime-x86_64-pc-windows-msvc/cozy-runtime.exe",
-            "strassen-runtime-x86_64-pc-windows-msvc/cozy-llama.exe",
             "strassen-runtime-x86_64-pc-windows-msvc/varena.dll",
-            "strassen-runtime-x86_64-pc-windows-msvc/llama.dll",
-            "strassen-runtime-x86_64-pc-windows-msvc/mtmd.dll",
-            "strassen-runtime-x86_64-pc-windows-msvc/ggml.dll",
-            "strassen-runtime-x86_64-pc-windows-msvc/ggml-base.dll",
-            "strassen-runtime-x86_64-pc-windows-msvc/ggml-cpu.dll",
-            "strassen-runtime-x86_64-pc-windows-msvc/ggml-cuda.dll",
             "strassen-runtime-x86_64-pc-windows-msvc/cublasLt64_13.dll",
             "strassen-runtime-x86_64-pc-windows-msvc/cublas64_13.dll",
             "strassen-runtime-x86_64-pc-windows-msvc/cudart64_13.dll",
@@ -1490,8 +1217,7 @@ mod tests {
         let out_ok = dir.path().join("out-ok");
         let entries = extract_strassen_archive(&win_zip, &out_ok, true).unwrap();
         assert_eq!(entries.len(), members.len());
-        assert!(out_ok.join("cozy-llama.exe").is_file());
-        assert!(out_ok.join("ggml-cuda.dll").is_file());
+        assert!(out_ok.join("cozy-runtime.exe").is_file());
         assert!(out_ok.join("cublasLt64_13.dll").is_file());
         assert!(out_ok.join("cublas64_13.dll").is_file());
         assert!(out_ok.join("cudart64_13.dll").is_file());
@@ -1523,7 +1249,7 @@ mod tests {
         let dir = TempDir::new("linux-nvrtc-tar");
         let tar_path = dir.path().join("strassen-runtime-x86_64-unknown-linux-gnu.tar.gz");
         let members = [
-            "strassen-runtime-x86_64-unknown-linux-gnu/cozy-llama",
+            "strassen-runtime-x86_64-unknown-linux-gnu/cozy-runtime",
             "strassen-runtime-x86_64-unknown-linux-gnu/libcudnn.so.9",
             "strassen-runtime-x86_64-unknown-linux-gnu/libcudnn_graph.so.9",
             "strassen-runtime-x86_64-unknown-linux-gnu/libcudnn_engines_runtime_compiled.so.9",
@@ -1618,7 +1344,7 @@ mod tests {
             h.set_entry_type(tar::EntryType::Symlink);
             h.set_size(0);
             h.set_mode(0o755);
-            tar.append_link(&mut h, "cozy-llm", "cozy-llm").unwrap();
+            tar.append_link(&mut h, "libcudnn.so", "libcudnn.so").unwrap();
             tar.into_inner().unwrap().finish().unwrap();
         }
         assert_eq!(
@@ -1638,7 +1364,7 @@ mod tests {
             h.set_entry_type(tar::EntryType::Symlink);
             h.set_size(0);
             h.set_mode(0o755);
-            tar.append_link(&mut h, "cozy-llm", "cozy-llama").unwrap();
+            tar.append_link(&mut h, "libcudnn.so", "libcudnn.so.9").unwrap();
             tar.into_inner().unwrap().finish().unwrap();
         }
         assert_eq!(
@@ -1648,9 +1374,33 @@ mod tests {
             "strassen_sidecar_protected"
         );
 
-        // 3. Valid release SONAME symlink (`libllama.so -> libllama.so.0 -> libllama.so.0.1`)
-        //    is refused for untrusted dev bundles (`allow_llama_libs=false`), accepted and
-        //    materialized inside `out_dir` for verified releases (`allow_llama_libs=true`).
+        // 3. Unverified dev bundles refuse any symlink, even between allowlisted names.
+        let dev_tar = dir.path().join("dev.tar.gz");
+        {
+            let f = fs::File::create(&dev_tar).unwrap();
+            let enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            let mut tar = tar::Builder::new(enc);
+            let mut h1 = tar::Header::new_gnu();
+            h1.set_entry_type(tar::EntryType::Regular);
+            h1.set_size(6);
+            h1.set_mode(0o755);
+            tar.append_data(&mut h1, "cozy-runtime", &b"binbin"[..]).unwrap();
+            let mut h2 = tar::Header::new_gnu();
+            h2.set_entry_type(tar::EntryType::Symlink);
+            h2.set_size(0);
+            h2.set_mode(0o755);
+            tar.append_link(&mut h2, "cozy-runtime.exe", "cozy-runtime").unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        assert_eq!(
+            extract_strassen_archive(&dev_tar, &dir.path().join("out-dev"), false)
+                .unwrap_err()
+                .code,
+            "strassen_sidecar_protected"
+        );
+
+        // Valid SONAME symlink (`libcudnn.so -> libcudnn.so.9`) in a verified bundle is accepted
+        // and materialized inside `out_dir`.
         let release_tar = dir.path().join("release.tar.gz");
         {
             let f = fs::File::create(&release_tar).unwrap();
@@ -1660,26 +1410,20 @@ mod tests {
             h1.set_entry_type(tar::EntryType::Regular);
             h1.set_size(6);
             h1.set_mode(0o755);
-            tar.append_data(&mut h1, "cozy-llama", &b"binbin"[..]).unwrap();
+            tar.append_data(&mut h1, "libcudnn.so.9", &b"binbin"[..]).unwrap();
             let mut h2 = tar::Header::new_gnu();
             h2.set_entry_type(tar::EntryType::Symlink);
             h2.set_size(0);
             h2.set_mode(0o755);
-            tar.append_link(&mut h2, "cozy-llm", "cozy-llama").unwrap();
+            tar.append_link(&mut h2, "libcudnn.so", "libcudnn.so.9").unwrap();
             tar.into_inner().unwrap().finish().unwrap();
         }
-        assert_eq!(
-            extract_strassen_archive(&release_tar, &dir.path().join("out-dev"), false)
-                .unwrap_err()
-                .code,
-            "strassen_sidecar_protected"
-        );
         let out_rel = dir.path().join("out-rel");
         let entries = extract_strassen_archive(&release_tar, &out_rel, true).unwrap();
         assert_eq!(entries.len(), 2);
-        assert!(out_rel.join("cozy-llama").is_file());
+        assert!(out_rel.join("libcudnn.so.9").is_file());
         assert!(
-            fs::symlink_metadata(out_rel.join("cozy-llm"))
+            fs::symlink_metadata(out_rel.join("libcudnn.so"))
                 .unwrap()
                 .file_type()
                 .is_symlink(),
@@ -1696,12 +1440,12 @@ mod tests {
             h1.set_entry_type(tar::EntryType::Regular);
             h1.set_size(4);
             h1.set_mode(0o755);
-            tar.append_data(&mut h1, "cozy-llama", &b"bin1"[..]).unwrap();
+            tar.append_data(&mut h1, "libcudnn.so.9", &b"bin1"[..]).unwrap();
             let mut h2 = tar::Header::new_gnu();
             h2.set_entry_type(tar::EntryType::Link);
             h2.set_size(0);
             h2.set_mode(0o755);
-            tar.append_link(&mut h2, "cozy-llm", "cozy-llama").unwrap();
+            tar.append_link(&mut h2, "libcudnn.so", "libcudnn.so.9").unwrap();
             tar.into_inner().unwrap().finish().unwrap();
         }
         assert_eq!(
@@ -1717,8 +1461,8 @@ mod tests {
             let f = fs::File::create(&zip_sym).unwrap();
             let mut zw = zip::ZipWriter::new(f);
             zw.add_symlink(
-                "cozy-llm",
-                "cozy-llama",
+                "libcudnn.so",
+                "libcudnn.so.9",
                 zip::write::SimpleFileOptions::default(),
             )
             .unwrap();
@@ -1742,7 +1486,7 @@ mod tests {
             let f = fs::File::create(&tar_bomb).unwrap();
             let enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
             let mut tar = tar::Builder::new(enc);
-            for name in ["cozy-runtime", "cozy-llama"] {
+            for name in ["cozy-runtime", "libvarena.so"] {
                 let mut h = tar::Header::new_gnu();
                 h.set_entry_type(tar::EntryType::Regular);
                 h.set_size(40);
@@ -1798,7 +1542,7 @@ mod tests {
         {
             let f = fs::File::create(&zip_bomb).unwrap();
             let mut zw = zip::ZipWriter::new(f);
-            for name in ["cozy-runtime", "cozy-llama"] {
+            for name in ["cozy-runtime", "libvarena.so"] {
                 zw.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
                 io::Write::write_all(&mut zw, &[b'y'; 40]).unwrap();
             }

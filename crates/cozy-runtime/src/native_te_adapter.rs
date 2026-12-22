@@ -1,28 +1,20 @@
-//! Production D3 cutover adapter routing parity-qualified diffusion text encoders directly to
-//! native in-process Strassen [`qwen_lm::NativeTextEncoderService`] inside the worker's existing
-//! `Engine` / `varena::GpuMemoryManager`, with automatic fail-safe fallback to
-//! [`crate::plugin_host::LlmClientTextEncoder`] (`cozy-llama`) (`cr-418`, D3).
+//! Native in-process Strassen diffusion text encoders ([`qwen_lm::NativeTextEncoderService`])
+//! inside the worker's existing `Engine` / `varena::GpuMemoryManager` (`cr-418`).
 //!
 //! Strictly `#![forbid(unsafe_code)]`:
-//! - **Fail-closed parity gate**: [`NATIVE_TE_QUALIFIED_ARCHES`] defaults to empty (`&[]`) until
-//!   per-layer hidden-state parity against `cozy-llama` is verified on real CUDA hardware, routing
-//!   all diffusion text encoding safely through `cozy-llama` with
-//!   [`NativeTeFallbackReason::ParityUnverified`].
-//! - **CUDA only**: requires `#[cfg(feature = "cuda")]`, non-macOS, live CUDA [`Engine`], and
-//!   runtime `has_ggml_ops()`. macOS Metal and CPU always fall back cleanly to `cozy-llama`.
-//! - **VRAM single-authority**: native TE weights live inside `primary_engine`'s `varena` budget
-//!   (no second process CUDA context, no unmanaged 14 GiB sidecar leak on 6 GiB pods).
-//! - **Fail-safe fallback**: any `precomputed_override`, PEFT LoRA TE adapter, unqualified or
-//!   unsupported architecture/format, missing native vision projector, or pre-execution
-//!   `Error::Unsupported` routes cleanly to `cozy-llama` with a crisp `tracing::info!` / `warn!`
-//!   reason — NEVER swallowing errors after partial execution!
+//! - **Fail-closed parity gate**: [`NATIVE_TE_QUALIFIED_ARCHES`] is empty until per-layer
+//!   hidden-state parity is verified on real hardware.
+//! - **No other LLM runtime**: a binding, platform or request the native path cannot serve fails
+//!   with [`LlmUnavailable`]; [`check_te_binding_servable`] refuses it at Load, before GPU work.
+//! - **VRAM single-authority**: native TE weights live inside `primary_engine`'s `varena` budget.
 
 #![forbid(unsafe_code)]
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use cozy_plugin_spec::LlmUnavailable;
 use qwen_lm::{
     ChatTemplateMode, NativeTextEncoderConfig, NativeTextEncoderService, QwenArch, TargetPlatform,
 };
@@ -34,16 +26,45 @@ use strassen::diffusion::f32_to_bf16_bits;
 use strassen_model::{ModelError, TextEncodeOutput, TextEncodeRequest, TextEncoderService};
 use tensorfs::store::Checkpoint;
 
-use crate::llm_client::{
-    ExtractedHiddenStates, ExtractedHiddenStatesF32, LlmClientConfig, SharedLlmClientCache,
-};
-use crate::plugin_host::LlmClientTextEncoder;
 use crate::stage_memo::{
-    StageMemoPendingStore, check_memo_hidden_dim, check_memo_hidden_dim_f32,
+    ExtractedHiddenStates, ExtractedHiddenStatesF32, StageMemoHandle, StageMemoPendingStore,
+    check_memo_hidden_dim, check_memo_hidden_dim_f32,
 };
 
+/// Model families whose prompts are encoded by an LLM text encoder.
+pub const LLM_TEXT_ENCODER_FAMILIES: &[&str] = &[
+    "minimax-h3",
+    "minimax-h3-image",
+    "p-h3-image",
+    "flux2",
+    "flux3-klein",
+    "qwen-image-2",
+    "krea2",
+    "moss-image",
+    "fibo-2",
+    "ideogram-4-6",
+    "anima",
+    "ltx25",
+    "kandinsky-6",
+    "hy-nomas",
+];
+
+/// The LLM text encoder a construction binds: its checkpoint, component and identity.
+#[derive(Clone, Debug, Default)]
+pub struct TeBinding {
+    /// Checkpoint digest (`sha256:<hex>`), `.gguf` file or `.cozytensors` folder.
+    pub snapshot: PathBuf,
+    pub store: Option<PathBuf>,
+    pub component: Option<String>,
+    pub weights_fingerprint: Option<String>,
+    /// Display name for `loading text encoder (<name>)` stages.
+    pub model_name: Option<String>,
+    /// Per-invoke stage memo (Tier 0 host-RAM LRU + Tier 1 Engine disk store).
+    pub stage_memo: StageMemoHandle,
+}
+
 // ============================================================================
-// 1. D3 Cutover Policy (`NativeTeEligibility`)
+// 1. Native TE Eligibility (`NativeTeEligibility`)
 // ============================================================================
 
 /// Backing weight container format resolved for a native text encoder.
@@ -53,15 +74,11 @@ pub enum NativeTeSourceKind {
     GgufFile,
 }
 
-/// Structured reason why a request or binding routed through the `cozy-llama` fallback.
+/// Why the native path cannot serve a binding or request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NativeTeFallbackReason {
-    PrecomputedOverride,
-    SyntheticFallbackRequested,
-    ExplicitExternalEndpoint,
+pub enum NativeTeUnavailableReason {
     NonCudaBackend,
     CudaGgmlOpsUnavailable,
-    PeftLoraAdapterRequested,
     MissingCheckpointSource,
     ParityUnverified,
     UnsupportedArchitecture,
@@ -71,17 +88,17 @@ pub enum NativeTeFallbackReason {
     NativeLoadUnsupported,
 }
 
-/// Result of evaluating the D3 cutover policy for a binding + runtime backend.
+/// Result of evaluating native TE eligibility for a binding + runtime backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeTeEligibility {
-    /// Eligible for zero-IPC native in-process Strassen `qwen-lm` execution inside `varena`.
+    /// Eligible for in-process Strassen `qwen-lm` execution inside `varena`.
     Eligible {
         arch: QwenArch,
         source: NativeTeSourceKind,
     },
-    /// Route through `LlmClientTextEncoder` (`cozy-llama`) with an explicit diagnostic reason.
-    FallbackToCozyLlama {
-        reason: NativeTeFallbackReason,
+    /// No LLM runtime can serve it: requests fail with [`LlmUnavailable`].
+    Unavailable {
+        reason: NativeTeUnavailableReason,
         detail: String,
     },
 }
@@ -93,14 +110,13 @@ impl NativeTeEligibility {
     }
 }
 
-/// Architectures that have passed real-GPU per-layer hidden-state parity against `cozy-llama`
-/// (`cr-418`, D3) and are approved for live production native TE dispatch.
+/// Architectures that have passed real-GPU per-layer hidden-state parity (`cr-418`) and are
+/// approved for production native TE dispatch.
 ///
-/// Intentionally empty (fail-closed) until `prefill_hidden_states_cuda` layer-aliasing / BF16
-/// residual parity fixes land and per-architecture real-GPU parity evidence is recorded.
+/// Intentionally empty (fail-closed) until per-architecture real-GPU parity evidence is recorded.
 pub const NATIVE_TE_QUALIFIED_ARCHES: &[QwenArch] = &[];
 
-/// Whether `arch` is a D3 candidate diffusion text-encoder family:
+/// Whether `arch` is a candidate diffusion text-encoder family:
 /// `Qwen3` (FLUX.2 Klein, Anima), `Qwen25Vl` (Kandinsky-6, Hy-Nomas), `Qwen3Vl` (FLUX.3-Klein,
 /// Qwen-Image-2, Krea-2, Fibo-2, Ideogram-4.6, MiniMax-H3 / Image / P-H3), `Qwen35` (MOSS-Image),
 /// `Mistral3` (FLUX.2 Dev), and `Gemma4` (LTX-2.5).
@@ -117,12 +133,8 @@ pub const fn is_native_te_candidate_arch(arch: QwenArch) -> bool {
     )
 }
 
-/// Whether `arch` is currently parity-qualified for production D3 diffusion text-encoder native
-/// cutover.
-///
-/// Fail-closed (`false` for all architectures while [`NATIVE_TE_QUALIFIED_ARCHES`] is empty)
-/// until per-layer hidden-state parity against `cozy-llama` passes on real CUDA hardware
-/// (`cr-418`).
+/// Whether `arch` is parity-qualified for production native TE dispatch (`false` for all while
+/// [`NATIVE_TE_QUALIFIED_ARCHES`] is empty, `cr-418`).
 #[inline]
 pub const fn is_native_te_arch_eligible(arch: QwenArch) -> bool {
     if !is_native_te_candidate_arch(arch) {
@@ -137,6 +149,7 @@ pub const fn is_native_te_arch_eligible(arch: QwenArch) -> bool {
     }
     false
 }
+
 
 /// Resolved native TE weight source (either an opened TensorFS `.cozytensors` [`Checkpoint`] or
 /// a standalone `.gguf` file on disk).
@@ -239,132 +252,111 @@ impl ResolvedNativeTeSource {
     }
 }
 
-/// Resolve a native TE weight source from `cfg` and already-opened `bound_checkpoints`.
+/// Resolve a native TE weight source from `binding` and already-opened `bound_checkpoints`.
 ///
 /// Prefers already-opened `Checkpoint`s in `bound_checkpoints` (preserving any attached remote
 /// `ObjectFetcher` and avoiding redundant header parsing), then falls back to TensorFS store
 /// lookup or local `.cozytensors` / `.gguf` files on disk.
 pub fn resolve_native_te_source(
-    cfg: &LlmClientConfig,
+    binding: &TeBinding,
     bound_checkpoints: &[(&str, &Arc<Checkpoint>)],
 ) -> Option<ResolvedNativeTeSource> {
-    let component = cfg
-        .model_component
+    let component = binding
+        .component
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let fingerprint_or = |fallback: String| binding.weights_fingerprint.clone().unwrap_or(fallback);
 
-    if let Some(snap) = cfg.model_snapshot.as_deref() {
-        let raw = snap.to_string_lossy();
-        let trimmed = raw.trim();
-        let digest = trimmed.strip_prefix("sha256:").unwrap_or(trimmed);
-        let is_hex64 = digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit());
+    let snap = binding.snapshot.as_path();
+    let raw = snap.to_string_lossy();
+    let trimmed = raw.trim();
+    let digest = trimmed.strip_prefix("sha256:").unwrap_or(trimmed);
+    let is_hex64 = digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit());
 
-        if is_hex64 {
-            let digest_lc = digest.to_ascii_lowercase();
-            // 1. Match an already-opened bound checkpoint by exact SHA-256 digest.
-            if let Some((_, ck)) = bound_checkpoints
-                .iter()
-                .find(|(_, ck)| ck.id().sha256.eq_ignore_ascii_case(&digest_lc))
-            {
-                let fp = cfg
-                    .weights_fingerprint
-                    .clone()
-                    .unwrap_or_else(|| ck.id().sha256.clone());
-                return Some(ResolvedNativeTeSource::Cozytensors {
-                    checkpoint: Arc::clone(ck),
-                    component,
-                    fingerprint: fp,
-                });
-            }
-            // 2. Open directly from local TensorFS store.
-            if let Some(store_root) = cfg
-                .model_store
-                .as_deref()
-                .or(cfg.companion_root.as_deref())
-                .filter(|p| p.join("blobs").is_dir())
-                && let Ok(store) = tensorfs::store::ReadOnlyStore::open(store_root)
-                && let Ok(ck) = store.checkpoint_by_digest(&digest_lc)
-            {
-                let fp = cfg
-                    .weights_fingerprint
-                    .clone()
-                    .unwrap_or_else(|| ck.id().sha256.clone());
-                return Some(ResolvedNativeTeSource::Cozytensors {
-                    checkpoint: Arc::new(ck),
-                    component,
-                    fingerprint: fp,
-                });
-            }
-        }
-
-        // 3. Direct `.gguf` file on disk.
-        if snap.is_file()
-            && snap
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+    if is_hex64 {
+        let digest_lc = digest.to_ascii_lowercase();
+        // 1. Match an already-opened bound checkpoint by exact SHA-256 digest.
+        if let Some((_, ck)) = bound_checkpoints
+            .iter()
+            .find(|(_, ck)| ck.id().sha256.eq_ignore_ascii_case(&digest_lc))
         {
-            let fp = cfg
-                .weights_fingerprint
-                .clone()
-                .unwrap_or_else(|| snap.display().to_string());
-            return Some(ResolvedNativeTeSource::GgufFile {
-                path: snap.to_path_buf(),
-                fingerprint: fp,
+            return Some(ResolvedNativeTeSource::Cozytensors {
+                checkpoint: Arc::clone(ck),
+                component,
+                fingerprint: fingerprint_or(ck.id().sha256.clone()),
             });
         }
-
-        // 4. Local `.cozytensors` folder or thin header file.
-        if (snap.is_dir()
-            || (snap.is_file()
-                && snap
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("cozytensors"))))
-            && let Ok(ck) = Checkpoint::folder(snap, None)
+        // 2. Open directly from local TensorFS store.
+        if let Some(store_root) = binding.store.as_deref().filter(|p| p.join("blobs").is_dir())
+            && let Ok(store) = tensorfs::store::ReadOnlyStore::open(store_root)
+            && let Ok(ck) = store.checkpoint_by_digest(&digest_lc)
         {
-            let fp = cfg
-                .weights_fingerprint
-                .clone()
-                .unwrap_or_else(|| ck.id().sha256.clone());
+            let fingerprint = fingerprint_or(ck.id().sha256.clone());
             return Some(ResolvedNativeTeSource::Cozytensors {
                 checkpoint: Arc::new(ck),
                 component,
-                fingerprint: fp,
+                fingerprint,
             });
-        }
-
-        // 5. Plain directory containing a non-`mmproj` `.gguf` file.
-        if snap.is_dir()
-            && let Ok(entries) = std::fs::read_dir(snap)
-        {
-            let mut ggufs: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.is_file()
-                        && p.extension()
-                            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
-                        && !p
-                            .file_name()
-                            .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("mmproj"))
-                })
-                .collect();
-            ggufs.sort();
-            if let Some(gguf_path) = ggufs.into_iter().next() {
-                let fp = cfg
-                    .weights_fingerprint
-                    .clone()
-                    .unwrap_or_else(|| gguf_path.display().to_string());
-                return Some(ResolvedNativeTeSource::GgufFile {
-                    path: gguf_path,
-                    fingerprint: fp,
-                });
-            }
         }
     }
 
-    // 6. Fallback slot match when `model_snapshot` wasn't populated separately from `bind.slots`.
+    // 3. Direct `.gguf` file on disk.
+    if snap.is_file()
+        && snap
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+    {
+        return Some(ResolvedNativeTeSource::GgufFile {
+            path: snap.to_path_buf(),
+            fingerprint: fingerprint_or(snap.display().to_string()),
+        });
+    }
+
+    // 4. Local `.cozytensors` folder or thin header file.
+    if (snap.is_dir()
+        || (snap.is_file()
+            && snap
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("cozytensors"))))
+        && let Ok(ck) = Checkpoint::folder(snap, None)
+    {
+        let fingerprint = fingerprint_or(ck.id().sha256.clone());
+        return Some(ResolvedNativeTeSource::Cozytensors {
+            checkpoint: Arc::new(ck),
+            component,
+            fingerprint,
+        });
+    }
+
+    // 5. Plain directory containing a non-`mmproj` `.gguf` file.
+    if snap.is_dir()
+        && let Ok(entries) = std::fs::read_dir(snap)
+    {
+        let mut ggufs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+                    && !p
+                        .file_name()
+                        .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("mmproj"))
+            })
+            .collect();
+        ggufs.sort();
+        if let Some(gguf_path) = ggufs.into_iter().next() {
+            let fingerprint = fingerprint_or(gguf_path.display().to_string());
+            return Some(ResolvedNativeTeSource::GgufFile {
+                path: gguf_path,
+                fingerprint,
+            });
+        }
+    }
+
+    // 6. Bound slot carrying an LLM text-encoder component.
     for (slot_name, ck) in bound_checkpoints {
         let leaf = slot_name.rsplit('.').next().unwrap_or(slot_name);
         let has_te_comp = component
@@ -378,10 +370,6 @@ pub fn resolve_native_te_source(
                     .any(|t| t.key == "token_embd.weight" || t.key == "model.embed_tokens.weight")
             })
         {
-            let fp = cfg
-                .weights_fingerprint
-                .clone()
-                .unwrap_or_else(|| ck.id().sha256.clone());
             return Some(ResolvedNativeTeSource::Cozytensors {
                 checkpoint: Arc::clone(ck),
                 component: component.or_else(|| {
@@ -389,7 +377,7 @@ pub fn resolve_native_te_source(
                         .component("text_encoder")
                         .map(|_| "text_encoder".to_owned())
                 }),
-                fingerprint: fp,
+                fingerprint: fingerprint_or(ck.id().sha256.clone()),
             });
         }
     }
@@ -397,16 +385,10 @@ pub fn resolve_native_te_source(
     None
 }
 
-/// Evaluate the D3 native TE cutover policy for `(engine, cfg, precomputed_override, source)`.
-///
-/// Pure policy evaluator (takes explicit `cuda_enabled`, `is_macos`, `has_ggml_ops` flags via
-/// [`evaluate_native_te_eligibility_with_env`] so unit tests can exhaustively verify macOS Metal,
-/// CPU, non-ggml CUDA, and eligible CUDA branches deterministically on any host).
+/// Evaluate native TE eligibility for `engine` and `resolved_source`.
 pub fn evaluate_native_te_eligibility(
     engine: &Engine,
     cuda_ggml_ops_available: bool,
-    cfg: &LlmClientConfig,
-    precomputed_override: Option<&Path>,
     resolved_source: Option<&ResolvedNativeTeSource>,
 ) -> NativeTeEligibility {
     let is_metal = cfg!(feature = "metal") && engine.is_metal();
@@ -415,22 +397,17 @@ pub fn evaluate_native_te_eligibility(
         is_metal || cfg!(target_os = "macos"),
         engine.is_cuda() || is_metal,
         cuda_ggml_ops_available,
-        cfg,
-        precomputed_override,
         resolved_source,
     )
 }
 
-/// Parameterized D3 cutover policy evaluator using the production [`NATIVE_TE_QUALIFIED_ARCHES`]
-/// allowlist for deterministic cross-platform unit tests.
-#[allow(clippy::too_many_arguments)]
+/// [`evaluate_native_te_eligibility`] with explicit platform flags, against the production
+/// [`NATIVE_TE_QUALIFIED_ARCHES`] allowlist.
 pub fn evaluate_native_te_eligibility_with_env(
     cuda_feature_compiled: bool,
     is_macos: bool,
     engine_is_cuda: bool,
     cuda_ggml_ops_available: bool,
-    cfg: &LlmClientConfig,
-    precomputed_override: Option<&Path>,
     resolved_source: Option<&ResolvedNativeTeSource>,
 ) -> NativeTeEligibility {
     evaluate_native_te_eligibility_with_qualified(
@@ -438,45 +415,23 @@ pub fn evaluate_native_te_eligibility_with_env(
         is_macos,
         engine_is_cuda,
         cuda_ggml_ops_available,
-        cfg,
-        precomputed_override,
         resolved_source,
         NATIVE_TE_QUALIFIED_ARCHES,
     )
 }
 
-/// Parameterized D3 cutover policy evaluator with an explicit parity-qualified architecture
-/// allowlist. Production callers always pass [`NATIVE_TE_QUALIFIED_ARCHES`]; tests and per-arch
-/// parity harnesses can pass an explicit slice without global state or environment variables.
-#[allow(clippy::too_many_arguments)]
+/// Native TE eligibility with an explicit parity-qualified architecture allowlist. Production
+/// callers pass [`NATIVE_TE_QUALIFIED_ARCHES`]; tests and per-arch parity harnesses pass a slice.
 pub fn evaluate_native_te_eligibility_with_qualified(
     cuda_feature_compiled: bool,
     is_macos: bool,
     engine_is_cuda: bool,
     cuda_ggml_ops_available: bool,
-    cfg: &LlmClientConfig,
-    precomputed_override: Option<&Path>,
     resolved_source: Option<&ResolvedNativeTeSource>,
     qualified_arches: &[QwenArch],
 ) -> NativeTeEligibility {
-    if precomputed_override.is_some() || cfg.precomputed_safetensors.is_some() {
-        return NativeTeEligibility::FallbackToCozyLlama {
-            reason: NativeTeFallbackReason::PrecomputedOverride,
-            detail: "precomputed hidden-state safetensors override is configured".into(),
-        };
-    }
-    if cfg.allow_synthetic_fallback {
-        return NativeTeEligibility::FallbackToCozyLlama {
-            reason: NativeTeFallbackReason::SyntheticFallbackRequested,
-            detail: "allow_synthetic_fallback requested".into(),
-        };
-    }
-    if cfg.endpoint.is_some() {
-        return NativeTeEligibility::FallbackToCozyLlama {
-            reason: NativeTeFallbackReason::ExplicitExternalEndpoint,
-            detail: "explicit --llm-socket endpoint pinned by caller".into(),
-        };
-    }
+    use NativeTeUnavailableReason as R;
+    let unavailable = |reason, detail: String| NativeTeEligibility::Unavailable { reason, detail };
     let platform = match (is_macos, cuda_feature_compiled && engine_is_cuda, cuda_ggml_ops_available) {
         (true, true, true) => TargetPlatform::MacOsMetal,
         (false, true, _) if cfg!(target_os = "windows") => TargetPlatform::WindowsCuda,
@@ -484,30 +439,17 @@ pub fn evaluate_native_te_eligibility_with_qualified(
         _ => TargetPlatform::Cpu,
     };
     if platform == TargetPlatform::Cpu {
-        let (reason, detail) = if is_macos && cuda_feature_compiled && engine_is_cuda && !cuda_ggml_ops_available {
-            (NativeTeFallbackReason::CudaGgmlOpsUnavailable, "macOS Metal ggml kernel ops unavailable (`has_ggml_ops() == false`)")
+        return if is_macos && cuda_feature_compiled && engine_is_cuda && !cuda_ggml_ops_available {
+            unavailable(R::CudaGgmlOpsUnavailable, "macOS Metal ggml kernel ops unavailable (`has_ggml_ops() == false`)".into())
         } else {
-            (NativeTeFallbackReason::NonCudaBackend, if is_macos { "macOS non-Metal engine retains cozy-llama fallback under D3" } else { "non-CUDA engine retains cozy-llama fallback under D3" })
+            unavailable(R::NonCudaBackend, "native text encoders need a CUDA or Metal engine".into())
         };
-        return NativeTeEligibility::FallbackToCozyLlama { reason, detail: detail.into() };
     }
     if !cuda_ggml_ops_available {
-        return NativeTeEligibility::FallbackToCozyLlama {
-            reason: NativeTeFallbackReason::CudaGgmlOpsUnavailable,
-            detail: "CUDA ggml-cuda kernel ops unavailable in active Strassen sidecar".into(),
-        };
-    }
-    if cfg.lora_snapshot.is_some() {
-        return NativeTeEligibility::FallbackToCozyLlama {
-            reason: NativeTeFallbackReason::PeftLoraAdapterRequested,
-            detail: "PEFT LoRA text-encoder adapter requires cozy-llama baking".into(),
-        };
+        return unavailable(R::CudaGgmlOpsUnavailable, "CUDA ggml-cuda kernel ops unavailable in active Strassen sidecar".into());
     }
     let Some(source) = resolved_source else {
-        return NativeTeEligibility::FallbackToCozyLlama {
-            reason: NativeTeFallbackReason::MissingCheckpointSource,
-            detail: "no local TensorFS checkpoint or GGUF text-encoder source resolved".into(),
-        };
+        return unavailable(R::MissingCheckpointSource, "no local TensorFS checkpoint or GGUF text-encoder source resolved".into());
     };
     match source.inspect_arch() {
         Ok(arch) if is_native_te_candidate_arch(arch) && qualified_arches.contains(&arch) => {
@@ -516,30 +458,37 @@ pub fn evaluate_native_te_eligibility_with_qualified(
                 source: source.kind(),
             }
         }
-        Ok(arch) if is_native_te_candidate_arch(arch) => {
-            NativeTeEligibility::FallbackToCozyLlama {
-                reason: NativeTeFallbackReason::ParityUnverified,
-                detail: format!(
-                    "architecture `{}` native TE cutover gated off pending real-GPU per-layer parity verification (cr-418)",
-                    arch.as_str()
-                ),
-            }
-        }
-        Ok(arch) => NativeTeEligibility::FallbackToCozyLlama {
-            reason: NativeTeFallbackReason::UnsupportedArchitecture,
-            detail: format!(
-                "architecture `{}` is not supported for native TE cutover",
+        Ok(arch) if is_native_te_candidate_arch(arch) => unavailable(
+            R::ParityUnverified,
+            format!(
+                "architecture `{}` native TE gated off pending real-GPU per-layer parity verification (cr-418)",
                 arch.as_str()
             ),
-        },
-        Err(Error::Unsupported(detail)) => NativeTeEligibility::FallbackToCozyLlama {
-            reason: NativeTeFallbackReason::UnsupportedCheckpointFormat,
-            detail,
-        },
-        Err(err) => NativeTeEligibility::FallbackToCozyLlama {
-            reason: NativeTeFallbackReason::NativeLoadUnsupported,
-            detail: err.to_string(),
-        },
+        ),
+        Ok(arch) => unavailable(
+            R::UnsupportedArchitecture,
+            format!("architecture `{}` is not supported as a native text encoder", arch.as_str()),
+        ),
+        Err(Error::Unsupported(detail)) => unavailable(R::UnsupportedCheckpointFormat, detail),
+        Err(err) => unavailable(R::NativeLoadUnsupported, err.to_string()),
+    }
+}
+
+/// Refuse, from metadata alone (zero weight reads, zero GPU work), a binding no native text
+/// encoder can serve on this build. `has_ggml_ops()` needs a live engine and is re-checked at
+/// encode time.
+pub fn check_te_binding_servable(
+    binding: &TeBinding,
+    bound_checkpoints: &[(&str, &Arc<Checkpoint>)],
+) -> std::result::Result<(), LlmUnavailable> {
+    let gpu_build = cfg!(feature = "cuda") || cfg!(feature = "metal");
+    let source = resolve_native_te_source(binding, bound_checkpoints);
+    match evaluate_native_te_eligibility_with_env(gpu_build, cfg!(target_os = "macos"), gpu_build, true, source.as_ref()) {
+        NativeTeEligibility::Eligible { .. } => Ok(()),
+        NativeTeEligibility::Unavailable { reason, detail } => {
+            tracing::warn!(?reason, %detail, snapshot = %binding.snapshot.display(), "{}", LlmUnavailable);
+            Err(LlmUnavailable)
+        }
     }
 }
 
@@ -669,70 +618,47 @@ impl SharedNativeTeCache {
     }
 }
 
+
 // ============================================================================
-// 3. `HybridTextEncoder`: Native Strassen TE + Fail-Safe `cozy-llama` Fallback
+// 3. `NativeTeAdapter`: the runtime's only text encoder for LLM-encoded models
 // ============================================================================
 
-/// Production hybrid [`TextEncoderService`] implementing D3 (`cr-418`):
-/// - Dispatches eligible CUDA diffusion text encoders directly in-process via
-///   [`NativeTextEncoderService`] inside `engine`'s `varena` budget (zero `cozy-llama` IPC!).
-/// - Automatically falls back to [`LlmClientTextEncoder`] (`cozy-llama`) on macOS Metal, non-CUDA
-///   engines, precomputed overrides, PEFT LoRA TE adapters, unsupported checkpoints/architectures,
-///   or multimodal vision requests when native vision weights are unavailable.
-pub struct HybridTextEncoder<'a> {
+/// Production [`TextEncoderService`] for LLM-encoded models (`cr-418`): dispatches eligible text
+/// encoders in-process via [`NativeTextEncoderService`] inside `engine`'s `varena` budget, and
+/// fails every other binding or request with [`LlmUnavailable`] (never zeros, never a skip).
+pub struct NativeTeAdapter<'a> {
     engine: Arc<Engine>,
-    cfg: LlmClientConfig,
-    fallback: LlmClientTextEncoder<'a>,
+    binding: TeBinding,
     native_cache: Option<&'a SharedNativeTeCache>,
     resolved_source: Option<ResolvedNativeTeSource>,
-    precomputed_override: Option<&'a Path>,
     label: String,
     eligibility: NativeTeEligibility,
     native_dispatch_count: Arc<AtomicUsize>,
-    fallback_dispatch_count: Arc<AtomicUsize>,
     memo_hit_count: Arc<AtomicUsize>,
     #[cfg(test)]
     test_native_override: Option<Arc<NativeTextEncoderService>>,
 }
 
-impl<'a> HybridTextEncoder<'a> {
-    /// Construct a production [`HybridTextEncoder`] for one `ModelPlugin` invoke.
+impl<'a> NativeTeAdapter<'a> {
+    /// Construct a production [`NativeTeAdapter`] for one `ModelPlugin` invoke.
     pub fn new(
         engine: Arc<Engine>,
-        cfg: LlmClientConfig,
-        llm_cache: Option<&'a SharedLlmClientCache>,
+        binding: TeBinding,
         native_cache: Option<&'a SharedNativeTeCache>,
-        precomputed_override: Option<&'a Path>,
         bound_checkpoints: &[(&str, &Arc<Checkpoint>)],
         label: impl Into<String>,
     ) -> Self {
-        let label = label.into();
-        let resolved_source = resolve_native_te_source(&cfg, bound_checkpoints);
+        let resolved_source = resolve_native_te_source(&binding, bound_checkpoints);
         let has_ggml = probe_engine_has_ggml_ops(&engine);
-        let eligibility = evaluate_native_te_eligibility(
-            &engine,
-            has_ggml,
-            &cfg,
-            precomputed_override,
-            resolved_source.as_ref(),
-        );
-        let fallback = LlmClientTextEncoder::new(
-            cfg.clone(),
-            llm_cache,
-            precomputed_override,
-            label.clone(),
-        );
+        let eligibility = evaluate_native_te_eligibility(&engine, has_ggml, resolved_source.as_ref());
         Self {
             engine,
-            cfg,
-            fallback,
+            binding,
             native_cache,
             resolved_source,
-            precomputed_override,
-            label,
+            label: label.into(),
             eligibility,
             native_dispatch_count: Arc::new(AtomicUsize::new(0)),
-            fallback_dispatch_count: Arc::new(AtomicUsize::new(0)),
             memo_hit_count: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
             test_native_override: None,
@@ -740,22 +666,12 @@ impl<'a> HybridTextEncoder<'a> {
     }
 
     #[cfg(test)]
-    pub(crate) fn with_test_native_service(
-        mut self,
-        svc: Arc<NativeTextEncoderService>,
-    ) -> Self {
-        if self.precomputed_override.is_none()
-            && self.cfg.precomputed_safetensors.is_none()
-            && !self.cfg.allow_synthetic_fallback
-            && self.cfg.endpoint.is_none()
-            && self.cfg.lora_snapshot.is_none()
-        {
-            self.eligibility = NativeTeEligibility::Eligible {
-                arch: svc.arch(),
-                source: NativeTeSourceKind::CozytensorsCheckpoint,
-            };
-            self.test_native_override = Some(svc);
-        }
+    pub(crate) fn with_test_native_service(mut self, svc: Arc<NativeTextEncoderService>) -> Self {
+        self.eligibility = NativeTeEligibility::Eligible {
+            arch: svc.arch(),
+            source: NativeTeSourceKind::CozytensorsCheckpoint,
+        };
+        self.test_native_override = Some(svc);
         self
     }
 
@@ -770,45 +686,46 @@ impl<'a> HybridTextEncoder<'a> {
     }
 
     #[inline]
-    pub fn fallback_dispatch_count(&self) -> usize {
-        self.fallback_dispatch_count.load(Ordering::Relaxed)
-    }
-
-    #[inline]
     pub fn memo_hit_count(&self) -> usize {
         self.memo_hit_count.load(Ordering::Relaxed)
     }
 
-    fn check_native_binding_eligibility(&self) -> std::result::Result<(), NativeTeFallback> {
-        #[cfg(test)]
-        if self.test_native_override.is_some() { return Ok(()); }
+    fn check_native_binding_eligibility(&self) -> std::result::Result<(), NativeTeMiss> {
         match &self.eligibility {
-            NativeTeEligibility::FallbackToCozyLlama { reason, detail } => {
-                Err(NativeTeFallback::Fallback { reason: *reason, detail: detail.clone() })
+            NativeTeEligibility::Unavailable { reason, detail } => {
+                Err(NativeTeMiss::Unavailable { reason: *reason, detail: detail.clone() })
             }
             NativeTeEligibility::Eligible { .. } => Ok(()),
+        }
+    }
+
+    /// Map a [`NativeTeMiss`] to the error the plugin sees.
+    fn fail(&self, miss: NativeTeMiss) -> ModelError {
+        match miss {
+            NativeTeMiss::Unavailable { reason, detail } => {
+                tracing::warn!(label = %self.label, ?reason, %detail, "{}", LlmUnavailable);
+                ModelError::LlmUnavailable(LlmUnavailable)
+            }
+            NativeTeMiss::Fatal(err) => err,
         }
     }
 
     fn lookup_stage_memo(
         &self, req: &TextEncodeRequest, resolved_layers: Option<&[usize]>, need_tags: bool,
     ) -> std::result::Result<NativeMemoLookup, ModelError> {
-        let Some(memo) = self.cfg.stage_memo.0.as_ref() else { return Ok(NativeMemoLookup::Miss(None)); };
-        if req.system_prompt.as_deref().is_some_and(|s| !s.is_empty()) { return Ok(NativeMemoLookup::Miss(None)); }
-        let mut query = super::try_text_encode_request_to_llm_query(req)?;
-        if req.qwen3vl_mode.is_some() && query.qwen3vl_mode.is_none() { return Ok(NativeMemoLookup::Miss(None)); }
-        if let Some(layers) = resolved_layers { query.layers = layers.to_vec(); }
-        else if req.layer_indices.iter().any(|&idx| idx < 0) { return Ok(NativeMemoLookup::Miss(None)); }
-        let eff = self.cfg.with_env_defaults();
+        let Some(memo) = self.binding.stage_memo.0.as_ref() else { return Ok(NativeMemoLookup::Miss(None)); };
+        if resolved_layers.is_none() && req.layer_indices.iter().any(|&idx| idx < 0) {
+            return Ok(NativeMemoLookup::Miss(None));
+        }
         if req.dtype.as_deref() == Some("f32") {
             if req.return_image_pad_mask || req.pad_multiple.is_some()
                 || (need_tags && (!req.images.is_empty() || !req.references.is_empty()))
             {
                 return Ok(NativeMemoLookup::Miss(None));
             }
-            let (hit, pending) = memo.lookup_or_claim_f32(&eff, &query);
+            let (hit, pending) = memo.lookup_or_claim_f32(&self.binding, req, resolved_layers);
             if let Some(raw) = hit {
-                check_memo_hidden_dim_f32(&raw, query.expected_hidden_dim)
+                check_memo_hidden_dim_f32(&raw, req.expected_hidden_dim)
                     .map_err(|e| ModelError::TextEncoder(e.to_string()))?;
                 self.memo_hit_count.fetch_add(1, Ordering::Relaxed);
                 let seq_len = raw.seq_len;
@@ -819,9 +736,9 @@ impl<'a> HybridTextEncoder<'a> {
             }
             return Ok(NativeMemoLookup::Miss(Some(NativeMemoPending::F32(pending))));
         }
-        let (hit, pending) = memo.lookup_or_claim_bf16(&eff, &query);
+        let (hit, pending) = memo.lookup_or_claim_bf16(&self.binding, req, resolved_layers);
         if let Some(hs) = hit {
-            check_memo_hidden_dim(&hs, query.expected_hidden_dim)
+            check_memo_hidden_dim(&hs, req.expected_hidden_dim)
                 .map_err(|e| ModelError::TextEncoder(e.to_string()))?;
             self.memo_hit_count.fetch_add(1, Ordering::Relaxed);
             let mut out = TextEncodeOutput::from_bf16_with_mask(
@@ -836,25 +753,16 @@ impl<'a> HybridTextEncoder<'a> {
     fn resolve_or_load_native_service<'cb>(
         &self,
         on_stage: &mut Option<&'cb mut (dyn FnMut(&str) + Send)>,
-    ) -> std::result::Result<Arc<NativeTextEncoderService>, NativeTeFallback> {
+    ) -> std::result::Result<Arc<NativeTextEncoderService>, NativeTeMiss> {
         #[cfg(test)]
         if let Some(ref svc) = self.test_native_override {
             return Ok(Arc::clone(svc));
         }
-
-        match &self.eligibility {
-            NativeTeEligibility::FallbackToCozyLlama { reason, detail } => {
-                return Err(NativeTeFallback::Fallback {
-                    reason: *reason,
-                    detail: detail.clone(),
-                });
-            }
-            NativeTeEligibility::Eligible { .. } => {}
-        }
+        self.check_native_binding_eligibility()?;
 
         let Some(ref source) = self.resolved_source else {
-            return Err(NativeTeFallback::Fallback {
-                reason: NativeTeFallbackReason::MissingCheckpointSource,
+            return Err(NativeTeMiss::Unavailable {
+                reason: NativeTeUnavailableReason::MissingCheckpointSource,
                 detail: "no resolved native TE checkpoint source".into(),
             });
         };
@@ -869,7 +777,7 @@ impl<'a> HybridTextEncoder<'a> {
 
         let load_fn = || {
             if let Some(cb) = on_stage.as_deref_mut() {
-                let stage = match self.cfg.model_name.as_deref() {
+                let stage = match self.binding.model_name.as_deref() {
                     Some(name) if !name.trim().is_empty() => {
                         format!("loading text encoder ({name})")
                     }
@@ -892,57 +800,57 @@ impl<'a> HybridTextEncoder<'a> {
                     arch = svc.arch().as_str(),
                     cache_hit = hit,
                     device_bytes = svc.total_device_bytes(),
-                    "HybridTextEncoder resolved native in-process Strassen TE"
+                    "NativeTeAdapter resolved native in-process Strassen TE"
                 );
                 Ok(svc)
             }
-            Err(Error::Unsupported(detail)) => Err(NativeTeFallback::Fallback {
-                reason: NativeTeFallbackReason::NativeLoadUnsupported,
+            Err(Error::Unsupported(detail)) => Err(NativeTeMiss::Unavailable {
+                reason: NativeTeUnavailableReason::NativeLoadUnsupported,
                 detail,
             }),
-            Err(Error::Cancelled) => Err(NativeTeFallback::Fatal(ModelError::Cancelled)),
-            Err(err) => Err(NativeTeFallback::Fatal(ModelError::Strassen(err))),
+            Err(Error::Cancelled) => Err(NativeTeMiss::Fatal(ModelError::Cancelled)),
+            Err(err) => Err(NativeTeMiss::Fatal(ModelError::Strassen(err))),
         }
     }
 
     fn check_request_native_eligibility(
         svc: &NativeTextEncoderService,
         req: &TextEncodeRequest,
-    ) -> std::result::Result<(), (NativeTeFallbackReason, String)> {
+    ) -> std::result::Result<(), NativeTeMiss> {
         if (!req.images.is_empty() || !req.references.is_empty())
             && !svc.can_execute_multimodal_natively()
         {
-            return Err((
-                NativeTeFallbackReason::MultimodalVisionUnavailable,
-                format!(
-                    "multimodal request ({} images, {} refs) requires cozy-llama (has_vision={}, quantized_lm={})",
+            return Err(NativeTeMiss::Unavailable {
+                reason: NativeTeUnavailableReason::MultimodalVisionUnavailable,
+                detail: format!(
+                    "multimodal request ({} images, {} refs) has no native vision path (has_vision={}, quantized_lm={})",
                     req.images.len(),
                     req.references.len(),
                     svc.has_native_vision(),
                     svc.has_quantized_ggml_weights()
                 ),
-            ));
+            });
         }
         if !req.concat_layers
             && req.layer_indices.len() + usize::from(req.include_final_norm) > 1
             && req.packing.as_deref() != Some("gemma_interleaved")
         {
-            return Err((
-                NativeTeFallbackReason::UnsupportedRequestOption,
-                "unconcatenated multi-layer stacking requires cozy-llama".into(),
-            ));
+            return Err(NativeTeMiss::Unavailable {
+                reason: NativeTeUnavailableReason::UnsupportedRequestOption,
+                detail: "unconcatenated multi-layer stacking has no native path".into(),
+            });
         }
         Ok(())
     }
 
     fn try_encode_native_with_tags(
         &self, req: &TextEncodeRequest, mut on_stage: Option<&mut (dyn FnMut(&str) + Send)>, need_tags: bool,
-    ) -> std::result::Result<(TextEncodeOutput, Vec<u8>), NativeTeFallback> {
+    ) -> std::result::Result<(TextEncodeOutput, Vec<u8>), NativeTeMiss> {
         self.check_native_binding_eligibility()?;
         // Check `stage_memo` (Tier 0 host-RAM LRU + Tier 1 Engine disk store) BEFORE loading
         // native TE weights into VRAM so repeated prompts return in 0 ms with zero GPU work.
         let memo_pending = if req.layer_indices.iter().all(|&idx| idx >= 0) {
-            match self.lookup_stage_memo(req, None, need_tags).map_err(NativeTeFallback::Fatal)? {
+            match self.lookup_stage_memo(req, None, need_tags).map_err(NativeTeMiss::Fatal)? {
                 NativeMemoLookup::Hit(hit) => {
                     if let Some(cb) = on_stage { cb("encoding prompt"); }
                     return Ok(hit);
@@ -953,22 +861,20 @@ impl<'a> HybridTextEncoder<'a> {
             None
         };
         let svc = self.resolve_or_load_native_service(&mut on_stage)?;
-        if let Err((reason, detail)) = Self::check_request_native_eligibility(&svc, req) {
-            return Err(NativeTeFallback::Fallback { reason, detail });
-        }
+        Self::check_request_native_eligibility(&svc, req)?;
         self.encode_one_with_svc(&svc, req, memo_pending, on_stage, need_tags)
     }
 
     fn encode_one_with_svc(
         &self, svc: &NativeTextEncoderService, req: &TextEncodeRequest,
         mut memo_pending: Option<NativeMemoPending>, on_stage: Option<&mut (dyn FnMut(&str) + Send)>, need_tags: bool,
-    ) -> std::result::Result<(TextEncodeOutput, Vec<u8>), NativeTeFallback> {
+    ) -> std::result::Result<(TextEncodeOutput, Vec<u8>), NativeTeMiss> {
         if memo_pending.is_none() && req.layer_indices.iter().any(|&idx| idx < 0) {
             let spec = svc.resolve_extract_spec(req).map_err(|err| match err {
-                Error::Unsupported(detail) => NativeTeFallback::Fallback { reason: NativeTeFallbackReason::NativeLoadUnsupported, detail },
-                other => NativeTeFallback::Fatal(ModelError::Strassen(other)),
+                Error::Unsupported(detail) => NativeTeMiss::Unavailable { reason: NativeTeUnavailableReason::NativeLoadUnsupported, detail },
+                other => NativeTeMiss::Fatal(ModelError::Strassen(other)),
             })?;
-            match self.lookup_stage_memo(req, Some(&spec.extract_layers), need_tags).map_err(NativeTeFallback::Fatal)? {
+            match self.lookup_stage_memo(req, Some(&spec.extract_layers), need_tags).map_err(NativeTeMiss::Fatal)? {
                 NativeMemoLookup::Hit(hit) => {
                     if let Some(cb) = on_stage { cb("encoding prompt"); }
                     return Ok(hit);
@@ -980,15 +886,14 @@ impl<'a> HybridTextEncoder<'a> {
         match svc.encode_with_tags(req) {
             Ok((raw_out, tags)) => {
                 self.native_dispatch_count.fetch_add(1, Ordering::Relaxed);
-                let norm = normalize_native_output_for_plugin(raw_out, req).map_err(NativeTeFallback::Fatal)?;
+                let norm = normalize_native_output_for_plugin(raw_out, req).map_err(NativeTeMiss::Fatal)?;
                 if let Some(pending) = memo_pending { commit_stage_memo(pending, &norm, &tags); }
                 Ok((norm, tags))
             }
-            // Only `Error::Unsupported` (raised BEFORE any partial execution) triggers fallback!
             Err(ModelError::Strassen(Error::Unsupported(detail))) => {
-                Err(NativeTeFallback::Fallback { reason: NativeTeFallbackReason::NativeLoadUnsupported, detail })
+                Err(NativeTeMiss::Unavailable { reason: NativeTeUnavailableReason::NativeLoadUnsupported, detail })
             }
-            Err(err) => Err(NativeTeFallback::Fatal(err)),
+            Err(err) => Err(NativeTeMiss::Fatal(err)),
         }
     }
 }
@@ -1010,16 +915,16 @@ fn commit_stage_memo(pending: NativeMemoPending, norm: &TextEncodeOutput, token_
     }
 }
 
-enum NativeTeFallback {
-    Fallback {
-        reason: NativeTeFallbackReason,
+enum NativeTeMiss {
+    Unavailable {
+        reason: NativeTeUnavailableReason,
         detail: String,
     },
     Fatal(ModelError),
 }
 
-/// Convert [`NativeTextEncoderService`]'s `[1, S, D]` FP32 [`TextEncodeOutput`] into the exact
-/// 2D `[S, D]` BF16/F32 [`TextEncodeOutput`] contract returned by [`LlmClientTextEncoder`].
+/// Convert [`NativeTextEncoderService`]'s `[1, S, D]` FP32 [`TextEncodeOutput`] into the 2D
+/// `[S, D]` BF16/F32 [`TextEncodeOutput`] contract model plugins consume.
 pub fn normalize_native_output_for_plugin(
     out: TextEncodeOutput,
     req: &TextEncodeRequest,
@@ -1038,7 +943,7 @@ pub fn normalize_native_output_for_plugin(
     if req.dtype.as_deref() == Some("f32") {
         let f32_vals = out.to_f32_vec();
         let mut norm = TextEncodeOutput::from_f32(f32_vals, seq_len, hidden_dim);
-        // Match `LlmClientTextEncoder` & F32 stage-memo contract: omit all-ones unpadded mask.
+        // F32 stage-memo contract: omit an all-ones unpadded mask.
         norm.attention_mask = attention_mask.filter(|m| m.contains(&0));
         norm.image_pad_mask = image_pad_mask;
         return Ok(norm);
@@ -1058,40 +963,15 @@ pub fn normalize_native_output_for_plugin(
     Ok(norm)
 }
 
-impl TextEncoderService for HybridTextEncoder<'_> {
+impl TextEncoderService for NativeTeAdapter<'_> {
     fn encode(&self, req: &TextEncodeRequest) -> strassen_model::Result<TextEncodeOutput> {
-        if req.empty_prompt_zeros
-            && req.prompt.is_empty()
-            && self.precomputed_override.is_none()
-            && self.cfg.precomputed_safetensors.is_none()
-        {
+        if req.empty_prompt_zeros && req.prompt.is_empty() {
             let dim = req.expected_hidden_dim.unwrap_or(1024);
             return Ok(TextEncodeOutput::from_bf16(vec![0u8; dim * 2], 1, dim));
         }
-
-        match self.try_encode_native_with_tags(req, None, false) {
-            Ok((out, _)) => Ok(out),
-            Err(NativeTeFallback::Fatal(err)) => Err(err),
-            Err(NativeTeFallback::Fallback { reason, detail }) => {
-                if matches!(reason, NativeTeFallbackReason::NativeLoadUnsupported) {
-                    tracing::warn!(
-                        label = %self.label,
-                        ?reason,
-                        %detail,
-                        "HybridTextEncoder falling back to cozy-llama"
-                    );
-                } else {
-                    tracing::info!(
-                        label = %self.label,
-                        ?reason,
-                        %detail,
-                        "HybridTextEncoder routing to cozy-llama fallback"
-                    );
-                }
-                self.fallback_dispatch_count.fetch_add(1, Ordering::Relaxed);
-                self.fallback.encode(req)
-            }
-        }
+        self.try_encode_native_with_tags(req, None, false)
+            .map(|(out, _)| out)
+            .map_err(|miss| self.fail(miss))
     }
 
     fn encode_batch(
@@ -1100,16 +980,7 @@ impl TextEncoderService for HybridTextEncoder<'_> {
     ) -> strassen_model::Result<Vec<TextEncodeOutput>> {
         if reqs.is_empty() { return Ok(Vec::new()); }
         if reqs.len() == 1 { return Ok(vec![self.encode(&reqs[0])?]); }
-        if let Err(fb) = self.check_native_binding_eligibility() {
-            return match fb {
-                NativeTeFallback::Fatal(err) => Err(err),
-                NativeTeFallback::Fallback { reason, detail } => {
-                    tracing::info!(label = %self.label, batch_len = reqs.len(), ?reason, %detail, "HybridTextEncoder routing batch to cozy-llama fallback");
-                    self.fallback_dispatch_count.fetch_add(1, Ordering::Relaxed);
-                    self.fallback.encode_batch(reqs)
-                }
-            };
-        }
+        self.check_native_binding_eligibility().map_err(|miss| self.fail(miss))?;
 
         let mut results: Vec<Option<TextEncodeOutput>> = vec![None; reqs.len()];
         let mut pendings: Vec<Option<NativeMemoPending>> = (0..reqs.len()).map(|_| None).collect();
@@ -1130,24 +1001,11 @@ impl TextEncoderService for HybridTextEncoder<'_> {
         }
 
         let mut no_stage = None;
-        let svc = match self.resolve_or_load_native_service(&mut no_stage) {
-            Ok(svc) => svc,
-            Err(NativeTeFallback::Fatal(err)) => return Err(err),
-            Err(NativeTeFallback::Fallback { reason, detail }) => {
-                tracing::info!(label = %self.label, batch_len = reqs.len(), ?reason, %detail, "HybridTextEncoder routing batch to cozy-llama fallback");
-                self.fallback_dispatch_count.fetch_add(1, Ordering::Relaxed);
-                return self.fallback.encode_batch(reqs);
-            }
-        };
-        for (i, req) in reqs.iter().enumerate().filter(|(i, _)| results[*i].is_none()) {
-            if let Err((reason, detail)) = Self::check_request_native_eligibility(&svc, req) {
-                tracing::info!(label = %self.label, batch_len = reqs.len(), idx = i, ?reason, %detail, "HybridTextEncoder batch item requires cozy-llama fallback");
-                self.fallback_dispatch_count.fetch_add(1, Ordering::Relaxed);
-                return self.fallback.encode_batch(reqs);
-            }
+        let svc = self.resolve_or_load_native_service(&mut no_stage).map_err(|miss| self.fail(miss))?;
+        for req in reqs.iter().enumerate().filter(|(i, _)| results[*i].is_none()).map(|(_, r)| r) {
+            Self::check_request_native_eligibility(&svc, req).map_err(|miss| self.fail(miss))?;
         }
 
-        let mut executed_any = false;
         for (idx, req) in reqs.iter().enumerate() {
             if results[idx].is_some() { continue; }
             if let Some(prev) = reqs[..idx].iter().position(|p| p == req)
@@ -1156,16 +1014,10 @@ impl TextEncoderService for HybridTextEncoder<'_> {
                 results[idx] = Some(out.clone());
                 continue;
             }
-            match self.encode_one_with_svc(&svc, req, pendings[idx].take(), None, false) {
-                Ok((norm, _)) => { executed_any = true; results[idx] = Some(norm); }
-                Err(NativeTeFallback::Fallback { detail, .. }) if !executed_any => {
-                    tracing::warn!(label = %self.label, %detail, "HybridTextEncoder batch native encode unsupported before execution; falling back to cozy-llama");
-                    self.fallback_dispatch_count.fetch_add(1, Ordering::Relaxed);
-                    return self.fallback.encode_batch(reqs);
-                }
-                Err(NativeTeFallback::Fallback { detail, .. }) => return Err(ModelError::Strassen(Error::Unsupported(detail))),
-                Err(NativeTeFallback::Fatal(err)) => return Err(err),
-            }
+            let (norm, _) = self
+                .encode_one_with_svc(&svc, req, pendings[idx].take(), None, false)
+                .map_err(|miss| self.fail(miss))?;
+            results[idx] = Some(norm);
         }
         Ok(results.into_iter().flatten().collect())
     }
@@ -1174,20 +1026,7 @@ impl TextEncoderService for HybridTextEncoder<'_> {
         &self,
         req: &TextEncodeRequest,
     ) -> strassen_model::Result<(TextEncodeOutput, Vec<u8>)> {
-        match self.try_encode_native_with_tags(req, None, true) {
-            Ok((out, tags)) => Ok((out, tags)),
-            Err(NativeTeFallback::Fatal(err)) => Err(err),
-            Err(NativeTeFallback::Fallback { reason, detail }) => {
-                tracing::info!(
-                    label = %self.label,
-                    ?reason,
-                    %detail,
-                    "HybridTextEncoder encode_with_tags routing to cozy-llama fallback"
-                );
-                self.fallback_dispatch_count.fetch_add(1, Ordering::Relaxed);
-                self.fallback.encode_with_tags(req)
-            }
-        }
+        self.try_encode_native_with_tags(req, None, true).map_err(|miss| self.fail(miss))
     }
 
     fn encode_with_tags_and_stage(
@@ -1195,28 +1034,12 @@ impl TextEncoderService for HybridTextEncoder<'_> {
         req: &TextEncodeRequest,
         on_stage: &mut (dyn FnMut(&str) + Send),
     ) -> strassen_model::Result<(TextEncodeOutput, Vec<u8>)> {
-        match self.try_encode_native_with_tags(req, Some(on_stage), true) {
-            Ok((out, tags)) => Ok((out, tags)),
-            Err(NativeTeFallback::Fatal(err)) => Err(err),
-            Err(NativeTeFallback::Fallback { reason, detail }) => {
-                tracing::info!(
-                    label = %self.label,
-                    ?reason,
-                    %detail,
-                    "HybridTextEncoder encode_with_tags_and_stage routing to cozy-llama fallback"
-                );
-                self.fallback_dispatch_count.fetch_add(1, Ordering::Relaxed);
-                self.fallback.encode_with_tags_and_stage(req, on_stage)
-            }
-        }
+        self.try_encode_native_with_tags(req, Some(on_stage), true).map_err(|miss| self.fail(miss))
     }
 
     fn is_disjoint_from_device(&self, engine_device: i32) -> bool {
-        // When native TE runs in-process on `self.engine`, it shares `engine_device` with the DiT!
-        if self.eligibility.is_eligible() && self.engine.device_ordinal() == engine_device {
-            return false;
-        }
-        self.fallback.is_disjoint_from_device(engine_device)
+        // The native TE runs in-process on `self.engine`.
+        self.engine.device_ordinal() != engine_device
     }
 
     fn supports_layer_extraction(&self) -> bool {
@@ -1228,7 +1051,7 @@ impl TextEncoderService for HybridTextEncoder<'_> {
 // 4. Hidden-State Numerical Parity & Qualification (`te_parity_diff`, `te_parity_qualify`)
 // ============================================================================
 
-/// Exact numerical & structural parity summary comparing native Strassen TE vs `cozy-llama`.
+/// Exact numerical & structural parity summary comparing native Strassen TE vs a reference encoder.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TeParityMetrics {
     pub max_abs_diff: f32,
@@ -1481,6 +1304,7 @@ pub fn te_parity_qualify(
 #[cfg(test)]
 mod tests {
     use std::io::Write as _;
+    use std::path::Path;
 
     use qwen_lm::{DeterministicHashTokenizer, QwenLmConfig, QwenLmModel};
     use strassen::weights::WeightLoader;
@@ -1553,190 +1377,49 @@ mod tests {
     }
 
     #[test]
-    fn d3_cutover_policy_enforces_cuda_macos_precomputed_lora_and_arch_gates() {
+    fn eligibility_enforces_cuda_macos_and_arch_gates() {
+        use NativeTeUnavailableReason as R;
         let dir = tempfile::tempdir().unwrap();
-        let qwen3_gguf = dir.path().join("qwen3.gguf");
-        write_minimal_gguf_header(&qwen3_gguf, "qwen3");
-        let qwen3_src = ResolvedNativeTeSource::GgufFile {
-            path: qwen3_gguf.clone(),
-            fingerprint: "fp-qwen3".into(),
+        let src = |name: &str, arch: &str| {
+            let path = dir.path().join(format!("{name}.gguf"));
+            write_minimal_gguf_header(&path, arch);
+            ResolvedNativeTeSource::GgufFile { path, fingerprint: format!("fp-{name}") }
+        };
+        let qwen3_src = src("qwen3", "qwen3");
+        let qwen4_src = src("qwen4", "qwen4exp");
+        let unknown_src = src("gemma3", "gemma3");
+        let reason = |e: NativeTeEligibility| match e {
+            NativeTeEligibility::Unavailable { reason, .. } => Some(reason),
+            NativeTeEligibility::Eligible { .. } => None,
         };
 
-        let qwen4_gguf = dir.path().join("qwen4.gguf");
-        write_minimal_gguf_header(&qwen4_gguf, "qwen4exp");
-        let qwen4_src = ResolvedNativeTeSource::GgufFile {
-            path: qwen4_gguf,
-            fingerprint: "fp-qwen4".into(),
-        };
+        // 1. CUDA + ggml ops + explicitly parity-qualified Qwen3 is eligible, as is macOS Metal.
+        let eligible = NativeTeEligibility::Eligible { arch: QwenArch::Qwen3, source: NativeTeSourceKind::GgufFile };
+        assert_eq!(evaluate_native_te_eligibility_with_qualified(true, false, true, true, Some(&qwen3_src), &[QwenArch::Qwen3]), eligible);
+        assert_eq!(evaluate_native_te_eligibility_with_qualified(true, true, true, true, Some(&qwen3_src), &[QwenArch::Qwen3]), eligible);
 
-        let unknown_gguf = dir.path().join("gemma3.gguf");
-        write_minimal_gguf_header(&unknown_gguf, "gemma3");
-        let unknown_src = ResolvedNativeTeSource::GgufFile {
-            path: unknown_gguf,
-            fingerprint: "fp-gemma3".into(),
-        };
+        // 2. Production allowlist, missing ggml ops, non-GPU engines and missing sources are unavailable.
+        assert_eq!(reason(evaluate_native_te_eligibility_with_env(true, true, true, true, Some(&qwen3_src))), Some(R::ParityUnverified));
+        assert_eq!(reason(evaluate_native_te_eligibility_with_env(true, true, true, false, Some(&qwen3_src))), Some(R::CudaGgmlOpsUnavailable));
+        assert_eq!(reason(evaluate_native_te_eligibility_with_env(true, true, false, true, Some(&qwen3_src))), Some(R::NonCudaBackend));
+        assert_eq!(reason(evaluate_native_te_eligibility_with_env(true, false, false, true, Some(&qwen3_src))), Some(R::NonCudaBackend));
+        assert_eq!(reason(evaluate_native_te_eligibility_with_env(true, false, true, false, Some(&qwen3_src))), Some(R::CudaGgmlOpsUnavailable));
+        assert_eq!(reason(evaluate_native_te_eligibility_with_env(true, false, true, true, None)), Some(R::MissingCheckpointSource));
 
-        let base_cfg = LlmClientConfig::default();
+        // 3. Unqualified (`qwen4exp`) and unsupported (`gemma3`) architectures are unavailable.
+        assert_eq!(reason(evaluate_native_te_eligibility_with_env(true, false, true, true, Some(&qwen4_src))), Some(R::UnsupportedArchitecture));
+        assert_eq!(reason(evaluate_native_te_eligibility_with_env(true, false, true, true, Some(&unknown_src))), Some(R::UnsupportedCheckpointFormat));
 
-        // 1. Eligible CUDA + ggml ops + explicitly parity-qualified Qwen3 -> Eligible!
-        let ok = evaluate_native_te_eligibility_with_qualified(
-            true,
-            false,
-            true,
-            true,
-            &base_cfg,
-            None,
-            Some(&qwen3_src),
-            &[QwenArch::Qwen3],
-        );
-        assert_eq!(
-            ok,
-            NativeTeEligibility::Eligible {
-                arch: QwenArch::Qwen3,
-                source: NativeTeSourceKind::GgufFile,
-            }
-        );
-
-        // 2. macOS Metal (`TargetPlatform::MacOsMetal`) is allowed when `has_ggml_ops()` is true
-        //    (still fail-closed on `NATIVE_TE_QUALIFIED_ARCHES = &[]`), and falls back without GGML ops or on CPU.
-        assert_eq!(
-            evaluate_native_te_eligibility_with_qualified(true, true, true, true, &base_cfg, None, Some(&qwen3_src), &[QwenArch::Qwen3]),
-            NativeTeEligibility::Eligible { arch: QwenArch::Qwen3, source: NativeTeSourceKind::GgufFile }
-        );
-        assert!(matches!(
-            evaluate_native_te_eligibility_with_env(true, true, true, true, &base_cfg, None, Some(&qwen3_src)),
-            NativeTeEligibility::FallbackToCozyLlama { reason: NativeTeFallbackReason::ParityUnverified, .. }
-        ));
-        assert!(matches!(
-            evaluate_native_te_eligibility_with_env(true, true, true, false, &base_cfg, None, Some(&qwen3_src)),
-            NativeTeEligibility::FallbackToCozyLlama { reason: NativeTeFallbackReason::CudaGgmlOpsUnavailable, .. }
-        ));
-        assert!(matches!(
-            evaluate_native_te_eligibility_with_env(true, true, false, true, &base_cfg, None, Some(&qwen3_src)),
-            NativeTeEligibility::FallbackToCozyLlama { reason: NativeTeFallbackReason::NonCudaBackend, .. }
-        ));
-
-        // 3. Non-CUDA engine or missing ggml ops falls back cleanly.
-        let no_cuda = evaluate_native_te_eligibility_with_env(
-            true,
-            false,
-            false,
-            true,
-            &base_cfg,
-            None,
-            Some(&qwen3_src),
-        );
-        assert!(matches!(
-            no_cuda,
-            NativeTeEligibility::FallbackToCozyLlama {
-                reason: NativeTeFallbackReason::NonCudaBackend,
-                ..
-            }
-        ));
-        let no_ggml = evaluate_native_te_eligibility_with_env(
-            true,
-            false,
-            true,
-            false,
-            &base_cfg,
-            None,
-            Some(&qwen3_src),
-        );
-        assert!(matches!(
-            no_ggml,
-            NativeTeEligibility::FallbackToCozyLlama {
-                reason: NativeTeFallbackReason::CudaGgmlOpsUnavailable,
-                ..
-            }
-        ));
-
-        // 4. `precomputed_override` routes to `LlmClientTextEncoder` identically to before.
-        let precomp = evaluate_native_te_eligibility_with_env(
-            true,
-            false,
-            true,
-            true,
-            &base_cfg,
-            Some(Path::new("/tmp/precomp.safetensors")),
-            Some(&qwen3_src),
-        );
-        assert!(matches!(
-            precomp,
-            NativeTeEligibility::FallbackToCozyLlama {
-                reason: NativeTeFallbackReason::PrecomputedOverride,
-                ..
-            }
-        ));
-
-        // 5. PEFT LoRA adapter on TE falls back cleanly.
-        let lora_cfg = LlmClientConfig {
-            lora_snapshot: Some(PathBuf::from("sha256:abcd")),
-            ..LlmClientConfig::default()
-        };
-        let lora_res = evaluate_native_te_eligibility_with_env(
-            true,
-            false,
-            true,
-            true,
-            &lora_cfg,
-            None,
-            Some(&qwen3_src),
-        );
-        assert!(matches!(
-            lora_res,
-            NativeTeEligibility::FallbackToCozyLlama {
-                reason: NativeTeFallbackReason::PeftLoraAdapterRequested,
-                ..
-            }
-        ));
-
-        // 6. Unqualified arch (`qwen4exp`) and unsupported arch (`gemma3`) fall back cleanly.
-        let q4_res = evaluate_native_te_eligibility_with_env(
-            true,
-            false,
-            true,
-            true,
-            &base_cfg,
-            None,
-            Some(&qwen4_src),
-        );
-        assert!(matches!(
-            q4_res,
-            NativeTeEligibility::FallbackToCozyLlama {
-                reason: NativeTeFallbackReason::UnsupportedArchitecture,
-                ..
-            }
-        ));
-        let g3_res = evaluate_native_te_eligibility_with_env(
-            true,
-            false,
-            true,
-            true,
-            &base_cfg,
-            None,
-            Some(&unknown_src),
-        );
-        assert!(matches!(
-            g3_res,
-            NativeTeEligibility::FallbackToCozyLlama {
-                reason: NativeTeFallbackReason::UnsupportedCheckpointFormat,
-                ..
-            }
-        ));
-
-        // 7. All 6 D3 candidate architecture families are recognized; non-candidates stay rejected.
-        for arch in [
-            QwenArch::Qwen3,
-            QwenArch::Qwen25Vl,
-            QwenArch::Qwen3Vl,
-            QwenArch::Qwen35,
-            QwenArch::Mistral3,
-            QwenArch::Gemma4,
-        ] {
-            assert!(is_native_te_candidate_arch(arch), "{arch:?} must be a D3 candidate");
+        // 4. All 6 candidate architecture families are recognized; non-candidates stay rejected.
+        for arch in [QwenArch::Qwen3, QwenArch::Qwen25Vl, QwenArch::Qwen3Vl, QwenArch::Qwen35, QwenArch::Mistral3, QwenArch::Gemma4] {
+            assert!(is_native_te_candidate_arch(arch), "{arch:?} must be a candidate");
         }
         assert!(!is_native_te_candidate_arch(QwenArch::Qwen4Exp));
         assert!(!is_native_te_candidate_arch(QwenArch::Qwen35Moe));
+
+        // 5. A binding no native encoder serves is refused at Load with the typed error.
+        let binding = TeBinding { snapshot: dir.path().join("qwen3.gguf"), ..TeBinding::default() };
+        assert_eq!(check_te_binding_servable(&binding, &[]), Err(LlmUnavailable));
     }
 
     #[test]
@@ -1756,7 +1439,6 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let base_cfg = LlmClientConfig::default();
         for (gguf_arch, expected_arch) in [
             ("qwen3", QwenArch::Qwen3),
             ("qwen25vl", QwenArch::Qwen25Vl),
@@ -1772,18 +1454,16 @@ mod tests {
                 fingerprint: format!("fp-{gguf_arch}"),
             };
             assert_eq!(src.inspect_arch().unwrap(), expected_arch);
-            let res = evaluate_native_te_eligibility_with_env(
-                true, false, true, true, &base_cfg, None, Some(&src),
-            );
+            let res = evaluate_native_te_eligibility_with_env(true, false, true, true, Some(&src));
             assert!(
                 matches!(
                     res,
-                    NativeTeEligibility::FallbackToCozyLlama {
-                        reason: NativeTeFallbackReason::ParityUnverified,
+                    NativeTeEligibility::Unavailable {
+                        reason: NativeTeUnavailableReason::ParityUnverified,
                         ..
                     }
                 ),
-                "expected ParityUnverified fallback for {expected_arch:?}, got {res:?}"
+                "expected ParityUnverified for {expected_arch:?}, got {res:?}"
             );
         }
     }
@@ -1793,23 +1473,13 @@ mod tests {
         let (engine, native_svc) = tiny_native_service(QwenArch::Qwen3, 101);
         let d = native_svc.model().config.hidden_size;
 
-        // `LlmClientConfig::default()` has `endpoint = None, auto_spawn = false` — any attempt to
-        // touch `cozy-llama` IPC would fail immediately!
-        let hybrid = HybridTextEncoder::new(
-            Arc::clone(&engine),
-            LlmClientConfig::default(),
-            None,
-            None,
-            None,
-            &[],
-            "FLUX.2-Klein",
-        )
-        .with_test_native_service(Arc::clone(&native_svc));
+        let hybrid = NativeTeAdapter::new(Arc::clone(&engine), TeBinding::default(), None, &[], "FLUX.2-Klein")
+            .with_test_native_service(Arc::clone(&native_svc));
 
         assert!(hybrid.eligibility().is_eligible());
         assert!(!hybrid.is_disjoint_from_device(engine.device_ordinal()));
 
-        // 1. BF16 default request -> 2D `[S, 2*D]` BF16 bytes, zero cozy-llama IPC!
+        // 1. BF16 default request -> 2D `[S, 2*D]` BF16 bytes
         let req_bf16 = TextEncodeRequest::new("red fox over snowy ridge", 64)
             .with_layer_indices(vec![0, -1])
             .with_expected_hidden_dim(2 * d);
@@ -1818,9 +1488,8 @@ mod tests {
         assert!(out_bf16.hidden_states_bf16.is_some());
         assert_eq!(out_bf16.to_bf16_bytes().len(), 5 * 2 * d * 2);
         assert_eq!(hybrid.native_dispatch_count(), 1);
-        assert_eq!(hybrid.fallback_dispatch_count(), 0);
 
-        // 2. FP32 request (Fibo 2.0 pattern) -> 2D `[S, 2*D]` FP32 vec, zero cozy-llama IPC!
+        // 2. FP32 request (Fibo 2.0 pattern) -> 2D `[S, 2*D]` FP32 vec
         let req_f32 = TextEncodeRequest::new("red fox over snowy ridge", 64)
             .with_layer_indices(vec![0, 2])
             .with_dtype("f32");
@@ -1829,97 +1498,44 @@ mod tests {
         assert!(out_f32.hidden_states_bf16.is_none());
         assert_eq!(out_f32.hidden_states.len(), 5 * 2 * d);
         assert_eq!(hybrid.native_dispatch_count(), 2);
-        assert_eq!(hybrid.fallback_dispatch_count(), 0);
 
-        // 3. Batch CFG encode executes natively on the same cached TE with zero IPC!
+        // 3. Batch CFG encode executes natively on the same cached TE
         let batch = hybrid.encode_batch(&[req_bf16.clone(), req_f32]).unwrap();
         assert_eq!(batch.len(), 2);
         assert_eq!(hybrid.native_dispatch_count(), 4);
-        assert_eq!(hybrid.fallback_dispatch_count(), 0);
 
         // 4. Text-only `encode_with_tags` emits all `1u8` text tags natively!
         let (tagged_out, tags) = hybrid.encode_with_tags(&req_bf16).unwrap();
         assert_eq!(tags, vec![1u8; tagged_out.token_count]);
         assert_eq!(hybrid.native_dispatch_count(), 5);
-        assert_eq!(hybrid.fallback_dispatch_count(), 0);
     }
 
     #[test]
-    fn hybrid_text_encoder_falls_back_on_unsupported_multimodal_and_respects_precomputed_override() {
+    fn unservable_requests_fail_with_llm_unavailable() {
         let (engine, native_svc) = tiny_native_service(QwenArch::Qwen3, 202);
         let d = native_svc.model().config.hidden_size;
 
-        // 1. Multimodal request on text-only Qwen3 (`vision == None`) falls back cleanly to
-        //    `LlmClientTextEncoder` (which here has `allow_synthetic_fallback = false`, proving
-        //    fallback was genuinely invoked!).
-        let hybrid = HybridTextEncoder::new(
-            Arc::clone(&engine),
-            LlmClientConfig::default(),
-            None,
-            None,
-            None,
-            &[],
-            "Qwen-Image-2",
-        )
-        .with_test_native_service(Arc::clone(&native_svc));
-
+        // 1. Multimodal request on text-only Qwen3 (`vision == None`) has no native path.
+        let adapter = NativeTeAdapter::new(Arc::clone(&engine), TeBinding::default(), None, &[], "Qwen-Image-2")
+            .with_test_native_service(Arc::clone(&native_svc));
         let img = TextEncodeRgbImage::new(4, 4, vec![64u8; 4 * 4 * 3], None);
         let mm_req = TextEncodeRequest::new("Picture 1: <__media__> edit", 64).with_images(vec![img]);
-        let err = hybrid.encode(&mm_req).unwrap_err();
-        assert!(
-            matches!(err, ModelError::TextEncoder(_)),
-            "expected fallback LlmClientTextEncoder error, got {err:?}"
-        );
-        assert_eq!(hybrid.native_dispatch_count(), 0);
-        assert_eq!(hybrid.fallback_dispatch_count(), 1);
+        assert!(matches!(adapter.encode(&mm_req), Err(ModelError::LlmUnavailable(LlmUnavailable))));
+        assert_eq!(adapter.native_dispatch_count(), 0);
 
-        // 2. Non-CUDA CPU engine without test override routes directly to fallback (D3 policy).
-        let cpu_cfg = LlmClientConfig {
-            allow_synthetic_fallback: true,
-            ..LlmClientConfig::default()
-        };
-        let cpu_hybrid = HybridTextEncoder::new(
-            Arc::clone(&engine),
-            cpu_cfg,
-            None,
-            None,
-            None,
-            &[],
-            "Anima-CPU",
-        );
-        assert!(!cpu_hybrid.eligibility().is_eligible());
-        let syn_out = cpu_hybrid
-            .encode(&TextEncodeRequest::new("hello", 16).with_expected_hidden_dim(d))
-            .unwrap();
-        assert_eq!(syn_out.shape[1], d);
-        assert_eq!(cpu_hybrid.native_dispatch_count(), 0);
-        assert_eq!(cpu_hybrid.fallback_dispatch_count(), 1);
+        // 2. A CPU engine is never eligible: every entry point fails with the typed error.
+        let cpu = NativeTeAdapter::new(Arc::clone(&engine), TeBinding::default(), None, &[], "Anima-CPU");
+        assert!(!cpu.eligibility().is_eligible());
+        let req = TextEncodeRequest::new("hello", 16).with_expected_hidden_dim(d);
+        assert!(matches!(cpu.encode(&req), Err(ModelError::LlmUnavailable(_))));
+        assert!(matches!(cpu.encode_with_tags(&req), Err(ModelError::LlmUnavailable(_))));
+        assert!(matches!(cpu.encode_batch(&[req.clone(), req.clone().with_drop_idx(1)]), Err(ModelError::LlmUnavailable(_))));
+        assert_eq!(cpu.native_dispatch_count(), 0);
 
-        // 3. `precomputed_override` ALWAYS bypasses native TE identically to `LlmClientTextEncoder`.
-        let tmp = tempfile::tempdir().unwrap();
-        let precomp_path = tmp.path().join("missing_precomp.safetensors");
-        let precomp_hybrid = HybridTextEncoder::new(
-            Arc::clone(&engine),
-            LlmClientConfig::default(),
-            None,
-            None,
-            Some(&precomp_path),
-            &[],
-            "Precomputed",
-        )
-        .with_test_native_service(Arc::clone(&native_svc));
-        assert!(matches!(
-            precomp_hybrid.eligibility(),
-            NativeTeEligibility::FallbackToCozyLlama {
-                reason: NativeTeFallbackReason::PrecomputedOverride,
-                ..
-            }
-        ));
-        // Invoking encode must route to `LlmClientTextEncoder` (which attempts to read `precomp_path`),
-        // NOT native TE!
-        assert!(precomp_hybrid.encode(&TextEncodeRequest::new("hello", 16)).is_err());
-        assert_eq!(precomp_hybrid.native_dispatch_count(), 0);
-        assert_eq!(precomp_hybrid.fallback_dispatch_count(), 1);
+        // 3. An explicit empty-prompt zeros request is the model's own semantics, not a substitute.
+        let mut empty = TextEncodeRequest::new("", 16).with_expected_hidden_dim(d);
+        empty.empty_prompt_zeros = true;
+        assert_eq!(cpu.encode(&empty).unwrap().shape, vec![1, d]);
     }
 
     #[test]
@@ -2028,7 +1644,7 @@ mod tests {
     fn hybrid_encode_with_tags_dispatches_multimodal_natively_when_vision_available() {
         let (engine, mm_svc) = tiny_multimodal_qwen3vl_service(404);
         assert!(mm_svc.can_execute_multimodal_natively());
-        let hybrid = HybridTextEncoder::new(Arc::clone(&engine), LlmClientConfig::default(), None, None, None, &[], "MiniMax-H3")
+        let hybrid = NativeTeAdapter::new(Arc::clone(&engine), TeBinding::default(), None, &[], "MiniMax-H3")
             .with_test_native_service(mm_svc);
 
         let img = TextEncodeRgbImage::new(4, 4, vec![96u8; 4 * 4 * 3], None);
@@ -2038,7 +1654,7 @@ mod tests {
 
         let (out, tags) = hybrid.encode_with_tags(&req).unwrap();
         assert_eq!((out.token_count, tags.as_slice()), (6, &[1, 1, 0, 0, 0, 1][..]));
-        assert_eq!((hybrid.native_dispatch_count(), hybrid.fallback_dispatch_count()), (1, 0));
+        assert_eq!(hybrid.native_dispatch_count(), 1);
 
         let mut stages = Vec::new();
         let (sliced_out, sliced_tags) = hybrid
@@ -2046,15 +1662,15 @@ mod tests {
             .unwrap();
         assert_eq!((sliced_out.token_count, sliced_tags.as_slice()), (4, &[0, 0, 0, 1][..]));
         assert_eq!(stages, vec!["encoding prompt"]);
-        assert_eq!((hybrid.native_dispatch_count(), hybrid.fallback_dispatch_count()), (2, 0));
+        assert_eq!(hybrid.native_dispatch_count(), 2);
 
-        // Text-only Qwen3 (`can_execute_multimodal_natively() == false`) still falls back cleanly.
+        // Text-only Qwen3 (`can_execute_multimodal_natively() == false`) fails with the typed error.
         let (cpu_engine, text_only_svc) = tiny_native_service(QwenArch::Qwen3, 405);
         assert!(!text_only_svc.can_execute_multimodal_natively());
-        let text_hybrid = HybridTextEncoder::new(cpu_engine, LlmClientConfig::default(), None, None, None, &[], "Qwen3")
+        let text_hybrid = NativeTeAdapter::new(cpu_engine, TeBinding::default(), None, &[], "Qwen3")
             .with_test_native_service(text_only_svc);
-        assert!(text_hybrid.encode_with_tags(&req).is_err());
-        assert_eq!((text_hybrid.native_dispatch_count(), text_hybrid.fallback_dispatch_count()), (0, 1));
+        assert!(matches!(text_hybrid.encode_with_tags(&req), Err(ModelError::LlmUnavailable(_))));
+        assert_eq!(text_hybrid.native_dispatch_count(), 0);
     }
 
     #[test]
@@ -2063,12 +1679,12 @@ mod tests {
 
         let (engine, mm_svc) = tiny_multimodal_qwen3vl_service(505);
         let memo_client = Arc::new(StageMemoClient::tier0_only(StageMemoCache::new(), "native-te:cpu:test"));
-        let cfg = LlmClientConfig {
-            model_snapshot: Some(PathBuf::from("sha256:native-te-memo-test")),
+        let binding = TeBinding {
+            snapshot: PathBuf::from("sha256:native-te-memo-test"),
             stage_memo: StageMemoHandle(Some(memo_client)),
-            ..LlmClientConfig::default()
+            ..TeBinding::default()
         };
-        let hybrid = HybridTextEncoder::new(engine, cfg, None, None, None, &[], "NativeTeMemo")
+        let hybrid = NativeTeAdapter::new(engine, binding, None, &[], "NativeTeMemo")
             .with_test_native_service(mm_svc);
 
         // 1. Standard BF16 `encode()`: 2nd identical call hits stage_memo without re-invoking encoder.
@@ -2101,7 +1717,7 @@ mod tests {
         assert_eq!(hybrid.encode(&req_f32).unwrap(), f32_first);
         assert_eq!((hybrid.native_dispatch_count(), hybrid.memo_hit_count()), (3, 4));
         assert_eq!(hybrid.encode_batch(&[req_bf16, req_f32]).unwrap(), vec![first, f32_first]);
-        assert_eq!((hybrid.native_dispatch_count(), hybrid.memo_hit_count(), hybrid.fallback_dispatch_count()), (3, 6, 0));
+        assert_eq!((hybrid.native_dispatch_count(), hybrid.memo_hit_count()), (3, 6));
     }
 
     #[test]
@@ -2161,12 +1777,12 @@ mod tests {
 
         let (engine, mm_svc) = tiny_multimodal_qwen3vl_service(606);
         let memo_client = Arc::new(StageMemoClient::tier0_only(StageMemoCache::new(), "native-te:ref-miss:test"));
-        let cached_cfg = LlmClientConfig {
-            model_snapshot: Some(PathBuf::from("sha256:native-te-ref-miss-test")),
+        let cached = TeBinding {
+            snapshot: PathBuf::from("sha256:native-te-ref-miss-test"),
             stage_memo: StageMemoHandle(Some(memo_client)),
-            ..LlmClientConfig::default()
+            ..TeBinding::default()
         };
-        let hybrid = HybridTextEncoder::new(Arc::clone(&engine), cached_cfg, None, None, None, &[], "RefMemoTest")
+        let hybrid = NativeTeAdapter::new(Arc::clone(&engine), cached, None, &[], "RefMemoTest")
             .with_test_native_service(Arc::clone(&mm_svc));
 
         let mut req_a = TextEncodeRequest::new("edit subject", 64).with_return_image_pad_mask(true);
@@ -2177,20 +1793,20 @@ mod tests {
 
         // Cold -> warm hit -> changed reference cache miss -> warm hit on changed ref.
         let (cold_out, cold_tags) = hybrid.encode_with_tags(&req_a).unwrap();
-        assert_eq!((hybrid.native_dispatch_count(), hybrid.memo_hit_count(), hybrid.fallback_dispatch_count()), (1, 0, 0));
+        assert_eq!((hybrid.native_dispatch_count(), hybrid.memo_hit_count()), (1, 0));
         assert_eq!(hybrid.encode_with_tags(&req_a).unwrap(), (cold_out.clone(), cold_tags.clone()));
-        assert_eq!((hybrid.native_dispatch_count(), hybrid.memo_hit_count(), hybrid.fallback_dispatch_count()), (1, 1, 0));
+        assert_eq!((hybrid.native_dispatch_count(), hybrid.memo_hit_count()), (1, 1));
         let (changed_out, changed_tags) = hybrid.encode_with_tags(&req_b).unwrap();
-        assert_eq!((hybrid.native_dispatch_count(), hybrid.memo_hit_count(), hybrid.fallback_dispatch_count()), (2, 1, 0));
+        assert_eq!((hybrid.native_dispatch_count(), hybrid.memo_hit_count()), (2, 1));
         assert_eq!(changed_tags, cold_tags);
         assert_ne!(changed_out.to_bf16_bytes(), cold_out.to_bf16_bytes());
         assert_eq!(hybrid.encode_with_tags(&req_b).unwrap(), (changed_out, changed_tags));
-        assert_eq!((hybrid.native_dispatch_count(), hybrid.memo_hit_count(), hybrid.fallback_dispatch_count()), (2, 2, 0));
+        assert_eq!((hybrid.native_dispatch_count(), hybrid.memo_hit_count()), (2, 2));
 
         // Uncached adapter (`stage_memo: None`) always dispatches natively with 0 memo hits.
-        let uncached = HybridTextEncoder::new(engine, LlmClientConfig::default(), None, None, None, &[], "Uncached")
+        let uncached = NativeTeAdapter::new(engine, TeBinding::default(), None, &[], "Uncached")
             .with_test_native_service(mm_svc);
         let _ = (uncached.encode_with_tags(&req_a).unwrap(), uncached.encode_with_tags(&req_a).unwrap());
-        assert_eq!((uncached.native_dispatch_count(), uncached.memo_hit_count(), uncached.fallback_dispatch_count()), (2, 0, 0));
+        assert_eq!((uncached.native_dispatch_count(), uncached.memo_hit_count()), (2, 0));
     }
 }

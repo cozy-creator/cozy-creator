@@ -331,7 +331,7 @@ pub const SPEC: ModelSpec = ModelSpec {
             target: "qwen3.5/ask",
             t2i_slots: &["expander"],
             i2i_slots: &["expander"],
-            // Empty `system` instructs `cozy-llama` to load the authors' verbatim
+            // Empty `system` instructs the LLM runtime to load the authors' verbatim
             // `prompt/t2i/system_prompt.txt`, `prompt/t2i/task_prompt.txt`, and
             // `prompt/edit/task_prompt.txt` assets directly from `minimaxai/minimax-h3-image-pe`
             // (exact `expander.py` / `minimax_h3::image_h3::format_h3_image_pe_prompt` layout,

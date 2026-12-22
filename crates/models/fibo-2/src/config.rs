@@ -166,7 +166,7 @@ pub const FIBO2_SCHEDULER_MAX_SHIFT: f64 = 1.15;
 pub const FIBO2_TEXT_UNIQUE_LAYER_OUT_INDICES: [usize; 15] =
     [4, 6, 8, 10, 12, 15, 17, 19, 21, 23, 26, 28, 30, 32, 34];
 
-/// Early-exit `max_layer` passed to `cozy-llama` (evaluates decoder layers `0..35`, stopping right
+/// Early-exit `max_layer` passed to the text encoder (evaluates decoder layers `0..35`, stopping right
 /// after `l_out-34`).
 pub const FIBO2_TEXT_MAX_LAYER: usize = 35;
 

@@ -6347,7 +6347,8 @@ impl Walk {
             // enhancer, else Qwen-4 on eligible prompt-bearing tools like MiniMax H3 video & SDXL),
             // reusing warm/in-flight background preparation when available, honoring explicit opt-out
             // (`--no-enhance` / `rewriter: "off"`), and never double-expanding an already-valid
-            // Enhanced draft (including manual edits or retries).
+            // Enhanced draft (including manual edits or retries). When Auto's enhancer has no runtime
+            // the Original goes, with a note (Owner decision 2026-12-22).
             let take_rewriter = next.take.as_ref().and_then(|t| t.rewriter.as_deref());
             let take_no_enhance = next.take.as_ref().is_some_and(|t| t.no_enhance);
             let effective_rewriter_raw = take_rewriter.or(asset.rewriter.as_deref());
@@ -6368,10 +6369,10 @@ impl Walk {
                 || resolved_tool_meta
                     .as_ref()
                     .is_some_and(|t| t.native_rewriter.is_some());
-            let resolved_enh = if is_known_generative
+            let picked = if is_known_generative
                 || !matches!(enh_choice, crate::rewrite_policy::EnhancementChoice::Auto)
             {
-                crate::rewrite_policy::resolve_enhancer(
+                crate::rewrite_policy::pick_enhancer(
                     &enh_choice,
                     &effective_with,
                     resolved_tool_meta.as_ref(),
@@ -6380,6 +6381,17 @@ impl Walk {
             } else {
                 crate::rewrite_policy::ResolvedEnhancer::Ineligible
             };
+
+            // Reuse an already-valid persisted Enhanced draft (including manual edits and retries)
+            // when no conflicting per-render rewriter override was passed.
+            let can_reuse_box = box_enhanced.is_some() && take_rewriter.is_none() && !is_auto;
+            let resolved_enh = if can_reuse_box || vlm_routes::original_prompt_of(&fields).is_none() {
+                picked
+            } else {
+                picked.when_servable(&enh_choice, &effective_with)?
+            };
+            let enhancement_skipped = box_enhanced.is_none()
+                && resolved_enh == crate::rewrite_policy::ResolvedEnhancer::Unavailable;
 
             let mut prepared_enhanced_owned: Option<(String, format::EnhancedPrompt)> = None;
             let effective_enhanced: Option<&format::EnhancedPrompt> = match resolved_enh {
@@ -6391,12 +6403,8 @@ impl Walk {
                         box_enhanced
                     }
                 }
+                crate::rewrite_policy::ResolvedEnhancer::Unavailable => box_enhanced,
                 _ => {
-                    // Reuse an already-valid persisted Enhanced draft (including manual edits and
-                    // retries) when no conflicting per-render rewriter override was passed.
-                    let can_reuse_box = box_enhanced.is_some()
-                        && take_rewriter.is_none()
-                        && !is_auto;
                     if can_reuse_box {
                         box_enhanced
                     } else {
@@ -6538,6 +6546,9 @@ impl Walk {
                 return self.folder().update_walk(|walk| settle(&mut walk.walk));
             }
             warnings.iter().for_each(|message| self.say(Told::Warning { message: message.clone(), name: None }));
+            if enhancement_skipped {
+                self.say(Told::Said { message: format!("{name}: {}", crate::rewrite_policy::SKIPPED_NOTE), name: Some(name.clone()) });
+            }
             // What it can't use is struck through on its box, and said once here: a note, not a warning.
             unused.iter().for_each(|unused| self.say(Told::Said { message: unused.line(&name), name: Some(name.clone()) }));
             let (effective_made, routed_provenance) = match auto_plan {

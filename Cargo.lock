@@ -884,27 +884,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cozy-llm"
-version = "0.30.0-dev"
-dependencies = [
- "base64",
- "clap",
- "executor-api",
- "libloading 0.9.0",
- "platform",
- "rustix",
- "serde",
- "serde_json",
- "tempfile",
- "tensorfs",
- "tensorfs-tools",
- "thiserror 2.0.21",
- "tracing",
- "tracing-subscriber",
- "varena",
-]
-
-[[package]]
 name = "cozy-model-catalog"
 version = "0.30.0-dev"
 dependencies = [

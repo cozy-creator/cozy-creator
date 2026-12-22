@@ -271,7 +271,7 @@ pub fn fibo2_text_encode_request(
 
 /// Assemble Fibo 2.0's 6 normalized `[6, S, 3 * layer_dim]` BF16 text bundles from 15 unique
 /// FP32 decoder layer outputs `[S, 15 * layer_dim]` using exact float32 per-layer unit-RMSNorm
-/// (`eps = 1e-6`, matching upstream `briaai/FIBO-2` & `llm_client`).
+/// (`eps = 1e-6`, matching upstream `briaai/FIBO-2`).
 pub fn assemble_fibo2_bundles_from_15_layers_f32(
     data_f32: &[f32],
     seq_len: usize,

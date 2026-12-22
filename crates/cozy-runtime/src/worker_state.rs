@@ -9,8 +9,8 @@
 //!     where rank-0 mints `ncclUniqueId` on `Command::MintNcclUniqueId` and every rank initializes
 //!     via `Command::InitNcclComm` or aborts via `Command::AbortNcclComm`.
 //!   - Dynamic `host_ram_credit_bytes` granted by `Engine::NodeScheduler` (never static `RAM/N`!).
-//!   - Local `GpuMemoryAuthority`, `SharedLlmClientCache`, `PreEncodeCache`, `StageMemoCache`,
-//!     `shared_flux2_vae`, poison tracking, and project-scope forget hooks.
+//!   - Local `GpuMemoryAuthority`, `StageMemoCache`, `shared_flux2_vae`, poison tracking, and
+//!     project-scope forget hooks.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,8 +22,6 @@ use executor_api::PhysicalGpuId;
 use platform::shm::SharedSlabRo;
 use strassen::weights::{SharedHostWeightMapping, SharedWeightProvider};
 
-use crate::llm_client::SharedLlmClientCache;
-use crate::pre_encode::PreEncodeCache;
 use crate::stage_memo::StageMemoCache;
 use crate::gpu_residency::NodeGpuResidency as GpuMemoryAuthority;
 
@@ -292,8 +290,6 @@ pub struct WorkerState {
     gpu_uuid: Mutex<PhysicalGpuId>,
     worker_incarnation: AtomicU64,
     vram_authority: Arc<GpuMemoryAuthority>,
-    llm_clients: Mutex<BTreeMap<i32, SharedLlmClientCache>>,
-    pre_encode_cache: Arc<PreEncodeCache>,
     stage_memo_cache: Arc<StageMemoCache>,
     #[cfg(any(feature = "cuda", feature = "metal"))]
     shared_flux2_vae: crate::warm_cache::SharedFlux2VaeCache,
@@ -334,20 +330,11 @@ impl WorkerState {
 
     pub fn with_authority(vram_authority: Arc<GpuMemoryAuthority>, device_ids: &[i32]) -> Arc<Self> {
         let gpu_uuid = Self::detect_gpu_uuid(device_ids.first().copied().unwrap_or(0));
-        let pre_encode_cache = PreEncodeCache::new();
         let stage_memo_cache = StageMemoCache::new();
-        let mut llm_clients = BTreeMap::new();
-        for &dev in device_ids {
-            let cache = SharedLlmClientCache::new();
-            cache.set_pre_encode_cache(Some(Arc::clone(&pre_encode_cache)));
-            llm_clients.insert(dev, cache);
-        }
         Arc::new(Self {
             gpu_uuid: Mutex::new(gpu_uuid),
             worker_incarnation: AtomicU64::new(initial_worker_incarnation()),
             vram_authority,
-            llm_clients: Mutex::new(llm_clients),
-            pre_encode_cache,
             stage_memo_cache,
             #[cfg(any(feature = "cuda", feature = "metal"))]
             shared_flux2_vae: crate::warm_cache::SharedFlux2VaeCache::default(),
@@ -492,10 +479,6 @@ impl WorkerState {
         Arc::clone(&self.vram_authority)
     }
 
-    pub fn pre_encode_cache(&self) -> Arc<PreEncodeCache> {
-        Arc::clone(&self.pre_encode_cache)
-    }
-
     pub fn stage_memo_cache(&self) -> Arc<StageMemoCache> {
         Arc::clone(&self.stage_memo_cache)
     }
@@ -529,30 +512,6 @@ impl WorkerState {
         self.shared_flux2_vae.clone()
     }
 
-    pub fn llm_client_for_gpu(&self, device_id: i32) -> SharedLlmClientCache {
-        let mut map = self.llm_clients.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(device_id)
-            .or_insert_with(|| {
-                let cache = SharedLlmClientCache::new();
-                cache.set_pre_encode_cache(Some(Arc::clone(&self.pre_encode_cache)));
-                cache
-            })
-            .clone()
-    }
-
-    pub fn shutdown_all_llm_clients(&self) {
-        let clients: Vec<SharedLlmClientCache> = self
-            .llm_clients
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .cloned()
-            .collect();
-        for c in clients {
-            c.shutdown_and_terminate();
-        }
-    }
-
     pub fn register_forget_hook(&self, hook: ForgetProjectHook) {
         self.forget_hooks
             .lock()
@@ -569,12 +528,11 @@ impl WorkerState {
         }
     }
 
-    pub fn forget_project(&self, project: &str) -> (usize, usize, usize) {
+    pub fn forget_project(&self, project: &str) -> (usize, usize) {
         if project.is_empty() {
-            return (0, 0, 0);
+            return (0, 0);
         }
         let stage_memo_dropped = self.stage_memo_cache.forget_project(project);
-        let pre_encode_dropped = self.pre_encode_cache.forget_project(project);
         self.touched_projects
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -588,7 +546,7 @@ impl WorkerState {
         for hook in hooks {
             prepared_dropped = prepared_dropped.saturating_add(hook(project));
         }
-        (stage_memo_dropped, pre_encode_dropped, prepared_dropped)
+        (stage_memo_dropped, prepared_dropped)
     }
 
     pub fn cuda_poisoned_reason_for(&self, devices: &[i32]) -> Option<String> {

@@ -1,7 +1,7 @@
 //! Bounded per-worker-incarnation TensorFS lease registry (`C2`).
 //!
 //! Single authority owning resident TensorFS [`tensorfs::store::StoreWriter`] leases for permanent
-//! `NodeScheduler` workers and standalone workers (`cozy-llama`, CPU, `.wasm`):
+//! `NodeScheduler` workers and standalone workers (CPU, `.wasm`):
 //! - At most 1 active resident lease ID per `(WorkerLeaseOwner, construction)`.
 //! - Prewarm / cold `Load` keep an armed [`LoadLeaseAttempt::Pending`] guard until acknowledged
 //!   (`reply.ok && quiescent`); refusals and RPC errors release immediately.
@@ -141,8 +141,8 @@ impl WorkerLeaseTable {
     pub(crate) fn new(writer: Arc<Mutex<Option<SharedStoreWriter>>>) -> Self {
         Self { writer, next_standalone_incarnation: AtomicU64::new(1), state: Mutex::new(LeaseTableState::default()) }
     }
-    /// Allocate a strictly monotonic non-zero incarnation for a standalone executor (`cozy-llama`,
-    /// CPU, `.wasm`) so OS PID reuse never collides with a retired `(pid, old_incarnation)`.
+    /// Allocate a strictly monotonic non-zero incarnation for a standalone executor (CPU, `.wasm`)
+    /// so OS PID reuse never collides with a retired `(pid, old_incarnation)`.
     pub(crate) fn next_standalone_incarnation(&self) -> u64 {
         self.next_standalone_incarnation.fetch_add(1, Ordering::Relaxed)
     }
@@ -437,20 +437,20 @@ mod tests {
         let inc1 = table.next_standalone_incarnation();
         assert_eq!(inc1, 1);
         let old_owner = WorkerLeaseOwner::Standalone { pid: 4242, incarnation: inc1 };
-        let id1 = table.prepare_load_lease(&old_owner, Some(4242), "c-llama", &digests_a).expect("old").commit().expect("id1");
+        let id1 = table.prepare_load_lease(&old_owner, Some(4242), "c-standalone", &digests_a).expect("old").commit().expect("id1");
         assert_eq!(lease_snapshot(&writer), (BTreeSet::from([id1]), 4096));
 
         let racing = table.prepare_load_lease(&old_owner, Some(4242), "c-race", &digests_b).expect("race");
         table.release_owner(&old_owner);
         assert!(racing.commit().is_none());
         assert_eq!(lease_counts(&writer), (0, 0));
-        assert_eq!(table.prepare_load_lease(&old_owner, Some(4242), "c-llama", &digests_a).err().map(|e| e.kind()), Some(io::ErrorKind::BrokenPipe));
+        assert_eq!(table.prepare_load_lease(&old_owner, Some(4242), "c-standalone", &digests_a).err().map(|e| e.kind()), Some(io::ErrorKind::BrokenPipe));
 
         // OS reuses PID 4242 for a new standalone child: fresh monotonic incarnation succeeds.
         let inc2 = table.next_standalone_incarnation();
         assert_eq!(inc2, 2);
         let new_owner = WorkerLeaseOwner::Standalone { pid: 4242, incarnation: inc2 };
-        let id2 = table.prepare_load_lease(&new_owner, Some(4242), "c-llama", &digests_a).expect("new").commit().expect("id2");
+        let id2 = table.prepare_load_lease(&new_owner, Some(4242), "c-standalone", &digests_a).expect("new").commit().expect("id2");
         let scoped = table.acquire_scoped_lease(&new_owner, Some(4242), "invoke-2", &digests_b).expect("scoped");
         assert_eq!(lease_counts(&writer), (2, 12288));
         drop(scoped);
@@ -458,7 +458,7 @@ mod tests {
 
         // Old incarnation stays retired and duplicate retirement leaves new_owner intact.
         assert_eq!(table.acquire_scoped_lease(&old_owner, Some(4242), "stale", &digests_a).err().map(|e| e.kind()), Some(io::ErrorKind::BrokenPipe));
-        assert!(table.release_owner(&old_owner).is_empty() && table.has_resident(&new_owner, "c-llama"));
+        assert!(table.release_owner(&old_owner).is_empty() && table.has_resident(&new_owner, "c-standalone"));
         table.release_owner(&new_owner);
         assert_eq!(lease_counts(&writer), (0, 0));
 
@@ -472,6 +472,6 @@ mod tests {
         let counts = { let st = table.state(); (st.retired_standalone.len(), st.retired_standalone_order.len()) };
         assert_eq!(counts, (MAX_RETIRED_STANDALONE, MAX_RETIRED_STANDALONE));
         let last_owner = last_owner.expect("last_owner");
-        assert_eq!(table.prepare_load_lease(&last_owner, Some(99_999), "c-llama", &digests_a).err().map(|e| e.kind()), Some(io::ErrorKind::BrokenPipe));
+        assert_eq!(table.prepare_load_lease(&last_owner, Some(99_999), "c-standalone", &digests_a).err().map(|e| e.kind()), Some(io::ErrorKind::BrokenPipe));
     }
 }

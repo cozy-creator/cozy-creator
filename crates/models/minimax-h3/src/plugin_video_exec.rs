@@ -2039,7 +2039,7 @@ fn decode_h3_video_with_canonical_tiling_and_oom_retry<S>(
             tracing::warn!(
                 error = %err,
                 plan = ?plan,
-                "H3ViTDecoder hit VRAM OOM; aggressively reclaiming VRAM + cozy-llama and restarting MP4 writer on canonical tiling"
+                "H3ViTDecoder hit VRAM OOM; aggressively reclaiming VRAM and restarting MP4 writer on canonical tiling"
             );
             vdec.clear_graph_state();
             if let Some(pipe) = pipeline {

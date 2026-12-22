@@ -16,8 +16,8 @@ use strassen::internal::tokenizer::Tokenizer;
 use strassen::{Error, Result};
 use tensorfs::store::{Checkpoint, ObjectFetcher};
 
-use crate::llm_client::{LlmClientConfig, SharedLlmClientCache};
 use crate::media_io::{ImageFormat, StagedInputError};
+use crate::plugin_host::TeBinding;
 use crate::server::{GeneratedImage, OutputSchema};
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::warm_cache::SharedFlux2VaeCache;
@@ -256,9 +256,7 @@ pub struct RunCtx<'a> {
     shared_flux2_vae: Option<&'a SharedFlux2VaeCache>,
     target_devices: &'a [i32],
     process_group: Option<Arc<strassen::engine::ProcessGroup>>,
-    llm_cfg: Option<&'a LlmClientConfig>,
-    llm_cache: Option<&'a SharedLlmClientCache>,
-    precomputed_override: Option<&'a Path>,
+    te_binding: Option<&'a TeBinding>,
     scratch_base: Option<&'a Path>,
     child_dispatcher: Option<Arc<dyn ChildDispatcher>>,
     wait_permit: Option<Arc<dyn ChildWaitPermit>>,
@@ -281,9 +279,7 @@ impl<'a> RunCtx<'a> {
             shared_flux2_vae: None,
             target_devices: &[],
             process_group: None,
-            llm_cfg: None,
-            llm_cache: None,
-            precomputed_override: None,
+            te_binding: None,
             scratch_base: None,
             child_dispatcher: None,
             wait_permit: None,
@@ -317,15 +313,9 @@ impl<'a> RunCtx<'a> {
         self
     }
 
-    pub fn with_llm(
-        mut self,
-        cfg: &'a LlmClientConfig,
-        cache: Option<&'a SharedLlmClientCache>,
-        precomputed_override: Option<&'a Path>,
-    ) -> Self {
-        self.llm_cfg = Some(cfg);
-        self.llm_cache = cache;
-        self.precomputed_override = precomputed_override;
+    /// Bind the construction's LLM text encoder (served only by [`crate::plugin_host::NativeTeAdapter`]).
+    pub fn with_te_binding(mut self, binding: Option<&'a TeBinding>) -> Self {
+        self.te_binding = binding;
         self
     }
 
@@ -356,18 +346,8 @@ impl<'a> RunCtx<'a> {
     }
 
     #[inline]
-    pub fn llm_cfg(&self) -> Option<&'a LlmClientConfig> {
-        self.llm_cfg
-    }
-
-    #[inline]
-    pub fn llm_cache(&self) -> Option<&'a SharedLlmClientCache> {
-        self.llm_cache
-    }
-
-    #[inline]
-    pub fn precomputed_override(&self) -> Option<&'a Path> {
-        self.precomputed_override
+    pub fn te_binding(&self) -> Option<&'a TeBinding> {
+        self.te_binding
     }
 
     #[inline] pub fn child_dispatcher(&self) -> Option<&Arc<dyn ChildDispatcher>> { self.child_dispatcher.as_ref() }

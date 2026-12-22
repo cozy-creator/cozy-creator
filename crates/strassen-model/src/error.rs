@@ -15,6 +15,8 @@ pub enum ModelError {
     Media(#[from] strassen_media::MediaError),
     #[error("text encoder error: {0}")]
     TextEncoder(String),
+    #[error(transparent)]
+    LlmUnavailable(#[from] cozy_plugin_spec::LlmUnavailable),
     #[error("weight loading error: {0}")]
     Weights(String),
     #[error("parity oracle mismatch: {0}")]

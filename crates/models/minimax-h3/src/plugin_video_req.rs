@@ -3108,7 +3108,7 @@ impl MinimaxH3PreparedRequest {
     }
 }
 
-/// Build a Qwen3-VL `l_out-49` [`TextEncodeRequest`] matching `LlmHiddenStateQuery::minimax_h3_qwen3_vl`.
+/// Build a Qwen3-VL `l_out-49` [`TextEncodeRequest`].
 pub fn build_minimax_h3_qwen3vl_text_request(
     prompt: impl Into<String>,
     qwen3vl_mode: &str,
