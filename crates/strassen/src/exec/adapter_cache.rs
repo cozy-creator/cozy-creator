@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::exec::executor::ExecError;
 use crate::exec::graph::{DType, WeightEncoding};
-use crate::v1::adapter::{LoraEpochDigest, LoraSet};
+use crate::v1::adapter::{LoraDelta, LoraEpochDigest, LoraSet};
 use crate::v1::engine::Engine;
 
 /// Default host-memory budget for [`BakedWeightCache`] (`2 GiB`).
@@ -734,7 +734,7 @@ impl DenseLoraGpuBakeHook for EngineDenseLoraGpuBaker {
         {
             bake_fp8_rowwise_lora_cuda(
                 engine,
-                loras,
+                &loras.deltas_for(module_key),
                 module_key,
                 base_packed_bytes,
                 out_features,
@@ -776,7 +776,7 @@ impl DenseLoraGpuBakeHook for EngineDenseLoraGpuBaker {
         {
             bake_nvfp4_lora_cuda(
                 engine,
-                loras,
+                &loras.deltas_for(module_key),
                 module_key,
                 base_packed_bytes,
                 out_features,
@@ -1175,7 +1175,7 @@ fn bake_int8_convrot_lora_cuda(
 #[allow(clippy::too_many_arguments)]
 fn bake_fp8_rowwise_lora_cuda(
     engine: &Engine,
-    loras: &LoraSet,
+    deltas: &[LoraDelta<'_>],
     module_key: &str,
     base_packed_bytes: &[u8],
     out_features: usize,
@@ -1214,18 +1214,12 @@ fn bake_fp8_rowwise_lora_cuda(
             actual: base_packed_bytes.len(),
         });
     }
-    let deltas = loras.deltas_for(module_key);
     if deltas.is_empty() {
         return Ok(base_packed_bytes.to_vec());
     }
-    if deltas.iter().any(|d| d.dora_magnitude.is_some()) {
-        return Err(ExecError::Unsupported {
-            context: ctx_name,
-            detail: "CUDA GPU DoRA baking on fp8.rowwise is unsupported before Ready (refusing silent CPU fallback or dropping DoRA magnitude)".to_owned(),
-        });
-    }
+    reject_refit_dora(deltas, &ctx_name)?;
     let (up_bytes, down_bytes, total_rank) =
-        pack_stacked_lora_factors(&deltas, out_features, in_features, &ctx_name)?;
+        pack_stacked_lora_factors(deltas, out_features, in_features, &ctx_name)?;
     if total_rank == 0 {
         return Ok(base_packed_bytes.to_vec());
     }
@@ -1338,7 +1332,7 @@ fn bake_fp8_rowwise_lora_cuda(
 #[allow(clippy::too_many_arguments)]
 fn bake_nvfp4_lora_cuda(
     engine: &Engine,
-    loras: &LoraSet,
+    deltas: &[LoraDelta<'_>],
     module_key: &str,
     base_packed_bytes: &[u8],
     out_features: usize,
@@ -1377,18 +1371,12 @@ fn bake_nvfp4_lora_cuda(
             actual: base_packed_bytes.len(),
         });
     }
-    let deltas = loras.deltas_for(module_key);
     if deltas.is_empty() {
         return Ok(base_packed_bytes.to_vec());
     }
-    if deltas.iter().any(|d| d.dora_magnitude.is_some()) {
-        return Err(ExecError::Unsupported {
-            context: ctx_name,
-            detail: "CUDA GPU DoRA baking on nvfp4 is unsupported before Ready (refusing silent CPU fallback or dropping DoRA magnitude)".to_owned(),
-        });
-    }
+    reject_refit_dora(deltas, &ctx_name)?;
     let (up_bytes, down_bytes, total_rank) =
-        pack_stacked_lora_factors(&deltas, out_features, in_features, &ctx_name)?;
+        pack_stacked_lora_factors(deltas, out_features, in_features, &ctx_name)?;
     if total_rank == 0 {
         return Ok(base_packed_bytes.to_vec());
     }
@@ -2263,8 +2251,61 @@ pub fn bake_int8_convrot_weight_bytes(
     Ok((baked, false))
 }
 
+fn reject_refit_dora(deltas: &[LoraDelta<'_>], context: &str) -> Result<(), ExecError> {
+    if deltas.iter().any(|d| d.dora_magnitude.is_some()) {
+        return Err(ExecError::Unsupported {
+            context: context.into(),
+            detail: "FP8/NVFP4 scale refitting requires additive LoRA deltas. \
+                     DoRA magnitude blending is unsupported".into(),
+        });
+    }
+    Ok(())
+}
+
+/// Refit once for a logical weight, even when several named adapter sets
+/// contribute factors. The borrowed descriptors preserve alpha/rank and order.
+pub(crate) fn bake_quantized_stack(
+    encoding: WeightEncoding,
+    deltas: &[LoraDelta<'_>],
+    module_key: &str,
+    base: &[u8],
+    engine: Option<&Engine>,
+    #[cfg(feature = "cuda")] scratch: Option<&PreallocatedCudaBakeScratch>,
+) -> Result<(Vec<u8>, bool), ExecError> {
+    let Some(first) = deltas.first() else {
+        return Ok((base.to_vec(), false));
+    };
+    let (n, k) = (first.out_features, first.in_features);
+    let unsupported = || ExecError::Unsupported {
+        context: format!("lora_bake({module_key})"),
+        detail: format!("no stacked scale refit for {encoding} on this backend"),
+    };
+    if let Some(eng) = engine.filter(|e| e.is_cuda()) {
+        #[cfg(feature = "cuda")]
+        {
+            let bake = match encoding {
+                WeightEncoding::Fp8 => bake_fp8_rowwise_lora_cuda,
+                WeightEncoding::NvFp4 => bake_nvfp4_lora_cuda,
+                _ => return Err(unsupported()),
+            };
+            return bake(eng, deltas, module_key, base, n, k, scratch).map(|b| (b, true));
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = eng;
+            return Err(unsupported());
+        }
+    }
+    let bake = match encoding {
+        WeightEncoding::Fp8 => bake_fp8_rowwise_cpu,
+        WeightEncoding::NvFp4 => bake_nvfp4_cpu,
+        _ => return Err(unsupported()),
+    };
+    bake(deltas, module_key, base, n, k).map(|b| (b, false))
+}
+
 fn bake_fp8_rowwise_cpu(
-    loras: &LoraSet,
+    deltas: &[LoraDelta<'_>],
     module_key: &str,
     base_packed_bytes: &[u8],
     out_features: usize,
@@ -2296,11 +2337,11 @@ fn bake_fp8_rowwise_cpu(
             actual: base_packed_bytes.len(),
         });
     }
-    let deltas = loras.deltas_for(module_key);
     if deltas.is_empty() {
         return Ok(base_packed_bytes.to_vec());
     }
-    for d in &deltas {
+    reject_refit_dora(deltas, &ctx_name)?;
+    for d in deltas {
         if d.out_features != out_features || d.in_features != in_features {
             return Err(ExecError::Backend {
                 context: ctx_name,
@@ -2329,7 +2370,7 @@ fn bake_fp8_rowwise_cpu(
         for (c, &code) in src_row.iter().enumerate() {
             merged[c] = decode_e4m3_f32(code) * old_scale;
         }
-        for d in &deltas {
+        for d in deltas {
             let rank = d.rank;
             let eff = d.effective_scale;
             let up_row = &d.up[r * rank..(r + 1) * rank];
@@ -2341,18 +2382,7 @@ fn bake_fp8_rowwise_cpu(
                 }
             }
         }
-        if let Some(dora_delta) = deltas.iter().rev().find(|d| d.dora_magnitude.is_some())
-            && let Some(mag) = dora_delta.dora_magnitude
-        {
-            let norm_sq: f64 = merged.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
-            let norm = norm_sq.sqrt();
-            if norm > 0.0 {
-                let gain = (f64::from(mag[r]) / norm) as f32;
-                for v in &mut merged {
-                    *v *= gain;
-                }
-            }
-        }
+
         let row_amax = merged.iter().fold(0.0_f32, |acc, &v| acc.max(v.abs()));
         let new_scale = (row_amax / FP8_E4M3_MAX).max(FP8_ROW_SCALE_FLOOR);
         out[scale_off + r * 4..scale_off + (r + 1) * 4].copy_from_slice(&new_scale.to_le_bytes());
@@ -2410,7 +2440,7 @@ pub fn bake_fp8_rowwise_weight_bytes(
         return Ok((baked, true));
     }
     let baked = bake_fp8_rowwise_cpu(
-        loras,
+        &loras.deltas_for(module_key),
         module_key,
         base_packed_bytes,
         out_features,
@@ -2420,7 +2450,7 @@ pub fn bake_fp8_rowwise_weight_bytes(
 }
 
 fn bake_nvfp4_cpu(
-    loras: &LoraSet,
+    deltas: &[LoraDelta<'_>],
     module_key: &str,
     base_packed_bytes: &[u8],
     out_features: usize,
@@ -2452,11 +2482,11 @@ fn bake_nvfp4_cpu(
             actual: base_packed_bytes.len(),
         });
     }
-    let deltas = loras.deltas_for(module_key);
     if deltas.is_empty() {
         return Ok(base_packed_bytes.to_vec());
     }
-    for d in &deltas {
+    reject_refit_dora(deltas, &ctx_name)?;
+    for d in deltas {
         if d.out_features != out_features || d.in_features != in_features {
             return Err(ExecError::Backend {
                 context: ctx_name,
@@ -2479,7 +2509,7 @@ fn bake_nvfp4_cpu(
     let mut merged = decode_nvfp4_packed(base_packed_bytes, out_features, in_features)?;
     for r in 0..out_features {
         let row = &mut merged[r * in_features..(r + 1) * in_features];
-        for d in &deltas {
+        for d in deltas {
             let rank = d.rank;
             let eff = d.effective_scale;
             let up_row = &d.up[r * rank..(r + 1) * rank];
@@ -2488,18 +2518,6 @@ fn bake_nvfp4_cpu(
                 let down_row = &d.down[ri * in_features..(ri + 1) * in_features];
                 for (acc, &dv) in row.iter_mut().zip(down_row) {
                     *acc = factor.mul_add(dv, *acc);
-                }
-            }
-        }
-        if let Some(dora_delta) = deltas.iter().rev().find(|d| d.dora_magnitude.is_some())
-            && let Some(mag) = dora_delta.dora_magnitude
-        {
-            let norm_sq: f64 = row.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
-            let norm = norm_sq.sqrt();
-            if norm > 0.0 {
-                let gain = (f64::from(mag[r]) / norm) as f32;
-                for v in row.iter_mut() {
-                    *v *= gain;
                 }
             }
         }
@@ -2593,7 +2611,7 @@ pub fn bake_nvfp4_weight_bytes(
         return Ok((baked, true));
     }
     let baked = bake_nvfp4_cpu(
-        loras,
+        &loras.deltas_for(module_key),
         module_key,
         base_packed_bytes,
         out_features,
@@ -2692,7 +2710,7 @@ pub(crate) fn bake_weight_bytes_with_cuda_scratch(
             .map(|b| (b, true)),
             WeightEncoding::Fp8 => bake_fp8_rowwise_lora_cuda(
                 eng,
-                loras,
+                &loras.deltas_for(module_key),
                 module_key,
                 base_bytes,
                 spec.out_features,
@@ -2702,7 +2720,7 @@ pub(crate) fn bake_weight_bytes_with_cuda_scratch(
             .map(|b| (b, true)),
             WeightEncoding::NvFp4 => bake_nvfp4_lora_cuda(
                 eng,
-                loras,
+                &loras.deltas_for(module_key),
                 module_key,
                 base_bytes,
                 spec.out_features,

@@ -27,7 +27,7 @@ use crate::author::pipeline::{decode_f32_slice, encode_f32_slice};
 use crate::exec::adapter_cache::{
     BakedWeightCache, BakedWeightKey, DenseWeightSpec, EngineDenseLoraGpuBaker, NVFP4_BLOCK,
     bake_fp8_rowwise_weight_bytes, bake_int8_convrot_weight_bytes, bake_nvfp4_weight_bytes,
-    bake_weight_bytes, compute_adapter_stack_digest, next_source_instance_id,
+    bake_quantized_stack, bake_weight_bytes, compute_adapter_stack_digest, next_source_instance_id,
 };
 #[cfg(feature = "cuda")]
 use crate::exec::adapter_cache::{
@@ -804,11 +804,15 @@ fn validate_overlay(st: &StoreState, overlay: &AdapterOverlay) -> AuthorResult<(
                 ),
             }));
         }
-        if is_cuda_bake && deltas.iter().any(|d| d.dora_magnitude.is_some()) {
+        if (is_cuda_bake || matches!(entry.meta.encoding, WeightEncoding::Fp8 | WeightEncoding::NvFp4))
+            && deltas.iter().any(|d| d.dora_magnitude.is_some())
+        {
             return Err(AuthorError::Exec(ExecError::Unsupported {
                 context: format!("CheckpointWeightStore::set_adapters({slot}:{key})"),
                 detail: format!(
-                    "CUDA GPU DoRA baking for '{slot}:{key}' is unsupported before Ready"
+                    "{}DoRA baking for '{slot}:{key}' ({}) is unsupported before Ready",
+                    if is_cuda_bake { "CUDA GPU " } else { "" },
+                    entry.meta.encoding,
                 ),
             }));
         }
@@ -1903,6 +1907,8 @@ impl CheckpointWeightStore {
                         ),
                     });
                 }
+                #[cfg(feature = "cuda")]
+                let mut refit_rank = 0usize;
                 for ov in &matching_overlays {
                     let deltas = ov.loras.deltas_for(mk);
                     if is_cuda_bake && deltas.iter().any(|d| d.dora_magnitude.is_some()) {
@@ -1918,7 +1924,22 @@ impl CheckpointWeightStore {
                     if is_cuda_bake {
                         let out_f = deltas[0].out_features;
                         let in_f = deltas[0].in_features;
-                        let total_rank: usize = deltas.iter().map(|d| d.rank).sum();
+                        // A single scale refit needs the combined rank across
+                        // overlays. Other lanes reuse the buffers per overlay.
+                        let refit = matches!(
+                            entry.meta.encoding,
+                            WeightEncoding::Fp8 | WeightEncoding::NvFp4
+                        );
+                        let initial = if refit { refit_rank } else { 0 };
+                        let total_rank = deltas.iter().try_fold(initial, |rank, d| {
+                            rank.checked_add(d.rank).ok_or_else(|| ExecError::Unsupported {
+                                context: format!("prepare_adapters({}:{})", w.slot, w.key),
+                                detail: "stacked adapter rank overflow".into(),
+                            })
+                        })?;
+                        if refit {
+                            refit_rank = total_rank;
+                        }
                         let up_b = out_f.saturating_mul(total_rank).saturating_mul(4);
                         let down_b = total_rank.saturating_mul(in_f).saturating_mul(4);
                         max_scratch_req.up_bytes = max_scratch_req.up_bytes.max(up_b);
@@ -2094,6 +2115,28 @@ fn bake_entry_with_adapters(
     scratch_ref: BakeScratchRef<'_>,
 ) -> Result<(Vec<u8>, bool), ExecError> {
     let mut bytes = load_raw_entry(entry, ctx)?;
+    if matches!(entry.meta.encoding, WeightEncoding::Fp8 | WeightEncoding::NvFp4) {
+        // The caller already resolved this weight's named subset. Gather only
+        // the active factors for this slot and key, without copying matrices.
+        let deltas: Vec<_> = adapters
+            .iter()
+            .filter(|(_, ov)| ov.applies_to_slot(slot))
+            .flat_map(|(_, ov)| ov.loras.deltas_for(mk))
+            .collect();
+        #[cfg(feature = "cuda")]
+        let scratch = scratch_ref
+            .cuda_scratch
+            .map(|sc| sc.lock().unwrap_or_else(|e| e.into_inner()));
+        return bake_quantized_stack(
+            entry.meta.encoding,
+            &deltas,
+            mk,
+            &bytes,
+            bake_engine,
+            #[cfg(feature = "cuda")]
+            scratch.as_deref(),
+        );
+    }
     let mut any_gpu = false;
     for (_, ov) in adapters {
         if ov.is_empty() || !ov.applies_to_slot(slot) {
