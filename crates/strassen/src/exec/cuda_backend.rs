@@ -6938,7 +6938,9 @@ impl LiveExecBackend {
                 "gemm_fp8_tma" => cuda.ops().has_fp8_gemm(),
                 "cublaslt_matmul_fp8" => {
                     cuda.ops().has_fp8_quantize()
-                        && cuda.ops().has_mul_spatial_gate_f32()
+                        && cuda
+                            .conv_vae_ops()
+                            .is_some_and(|cv| cv.has_mul_spatial_gate_f32())
                         && cuda.ops().has_cast_dtype()
                 }
                 "gemm_nvfp4" => cuda.ops().has_nvfp4(),
@@ -14214,12 +14216,15 @@ fn dispatch_cuda_quant_linear(
                 )));
             }
             let y_f32 = arena_ptr + ws_layout.y_f32_off;
+            let cv = cuda.conv_vae_ops().ok_or_else(|| {
+                fail("cublaslt_matmul_fp8 requires conv_vae ops (spatial_gate_f32)".into())
+            })?;
             // Native Ada `sm_89` FP8 Tensor Core GEMM -> F32, then exact on-device outer-vector
             // row (`x_scale[M]`) and column (`w_scale[N]`) scaling, cast F32 -> BF16, optional bias.
             cuda.cublas()
                 .linear_fp8_e4m3_to_f32(q, w, y_f32, m, n, k, gemm_ws, stream)?;
-            ops.mul_spatial_gate_nchw(DType::F32, y_f32, scales, y_f32, m, n, 1, stream)?;
-            ops.mul_spatial_gate_nchw(DType::F32, y_f32, w_scale, y_f32, 1, m, n, stream)?;
+            cv.mul_spatial_gate_nchw(DType::F32, y_f32, scales, y_f32, m, n, 1, stream)?;
+            cv.mul_spatial_gate_nchw(DType::F32, y_f32, w_scale, y_f32, 1, m, n, stream)?;
             let mn = i64::try_from(
                 m.checked_mul(n)
                     .ok_or_else(|| fail("m * n overflow in cublaslt_matmul_fp8".into()))?,
