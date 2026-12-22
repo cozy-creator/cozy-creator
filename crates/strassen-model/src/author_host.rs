@@ -20,8 +20,8 @@ use strassen::Engine;
 use strassen::author::facade::{SessionRequestHost, with_request};
 use strassen::author::{
     AdapterOverlay, ArtifactStore, AuthorError, AuthorResult, AuthorSession, CheckpointWeightStore,
-    EncodedHostOutput, HostTensor, LayerPack, OperationId, OperationRegistry, RequestSpec, Taps,
-    Template, TextEncode, TextEncoderRole, TextMeta, TokenKind, WeightSlot,
+    ComputeHost, EncodedHostOutput, HostTensor, LayerPack, OperationId, OperationRegistry,
+    RequestSpec, Taps, Template, TextEncode, TextEncoderRole, TextMeta, TokenKind, WeightSlot,
 };
 use strassen::exec::{
     BakedWeightCache, ExecError, HardwareBudget, LiveBackendConfig, LiveExecBackend,
@@ -110,7 +110,6 @@ fn build_real_budget(
     let engine_budget = Some(engine.vram_budget_bytes()).filter(|&b| b > 0);
     let live_free = engine
         .mem_info()
-        .ok()
         .map(|(free, _total)| free)
         .filter(|&b| b > 0);
 
