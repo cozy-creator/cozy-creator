@@ -311,7 +311,10 @@ mod tests {
 
     #[entrypoint(package = "_/drift-probe")]
     async fn render(_req: &mut Request<'_>, _args: EntrypointInputsB) -> strassen::AuthorResult<Image> {
-        Err(strassen::AuthorError::Unsupported("stub".into()))
+        Err(strassen::AuthorError::Unsupported {
+            op: "render".into(),
+            detail: "stub".into(),
+        })
     }
 
     #[test]
