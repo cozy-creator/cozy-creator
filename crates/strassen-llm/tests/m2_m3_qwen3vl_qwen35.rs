@@ -2128,10 +2128,11 @@ fn p4_3_speculative_repair_failure_emits_zero_uncommitted_deltas_or_grammar_adva
     let b1 = base_tokens[1];
     let wrong_b2 = (base_tokens[2] + 1) % 60 + 2;
 
-    // Test BOTH fallible repair stages: target recurrent rollback AND draft KV repair!
+    // Part A: Test BOTH fallible repair stages during speculation (`recurrent_rollback` &
+    // `draft_repair`) with no host logit filter installed: ZERO text deltas or cursor advances
+    // for matched draft token `b1` may escape on repair failure!
     for fault_stage in ["recurrent_rollback", "draft_repair"] {
         let deltas_seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let committed_toks: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
         let deltas_cb = Arc::clone(&deltas_seen);
 
         let mut session = make_cpu_session(Arc::clone(&store));
@@ -2145,9 +2146,6 @@ fn p4_3_speculative_repair_failure_emits_zero_uncommitted_deltas_or_grammar_adva
                     deltas_cb.lock().unwrap().push(t.clone());
                 }
             })
-            .with_logit_filter(RecordingFilter {
-                committed: Arc::clone(&committed_toks),
-            })
             .with_speculative_repair_fault(fault_stage);
 
         let opts = GenerateOptions {
@@ -2157,8 +2155,6 @@ fn p4_3_speculative_repair_failure_emits_zero_uncommitted_deltas_or_grammar_adva
             draft: DraftPolicy::Force(2),
             ..GenerateOptions::default()
         };
-        // Round 0 proposes `[b1, wrong_b2]` so `b1` MATCHES (`matched = 1`, `consumed_in_round = 2 < 3`).
-        // Before the P4.3 fix, `b1`'s delta AND `commit_token(b1)` escaped BEFORE repair failed!
         let (res, final_toks_len, final_consumed, prompt_len) = with_request(&mut host, |req| {
             let toks = req
                 .tokenize("qwen35", "describe alpine lake", &TokenizeOpts::default())
@@ -2179,13 +2175,6 @@ fn p4_3_speculative_repair_failure_emits_zero_uncommitted_deltas_or_grammar_adva
             "stage '{fault_stage}' must surface injected repair error, got {res:?}"
         );
         // ONLY initial prefill anchor `b0` (committed in Step A before round 0) may be present!
-        // ZERO commits or text deltas for `b1` (matched inside the failed round) may escape!
-        let committed = committed_toks.lock().unwrap().clone();
-        assert_eq!(
-            committed,
-            vec![b0],
-            "stage '{fault_stage}': ZERO grammar advances may escape from failed speculative round (got {committed:?}, expected only anchor [{b0}])"
-        );
         assert_eq!(
             deltas_seen.lock().unwrap().len(),
             1,
@@ -2199,6 +2188,106 @@ fn p4_3_speculative_repair_failure_emits_zero_uncommitted_deltas_or_grammar_adva
         assert_eq!(
             final_consumed, prompt_len,
             "stage '{fault_stage}': session.consumed must NOT advance on repair failure"
+        );
+    }
+
+    // Part B (Codex LLM-REVIEW): When ANY host logit filter is installed (even with
+    // `opts.grammar == None`), decode MUST stay strictly lockstep (`drafted == 0`), AND a failing
+    // `commit_token` on token #2 MUST leak ZERO visible delta for token #2!
+    {
+        struct FailOnSecondCommit {
+            committed: Arc<Mutex<Vec<u32>>>,
+        }
+        impl LlmLogitFilter for FailOnSecondCommit {
+            fn mask_logits(&mut self, _logits: &mut [f32]) -> AuthorResult<()> {
+                Ok(())
+            }
+            fn commit_token(&mut self, token_id: u32) -> AuthorResult<()> {
+                let mut g = self.committed.lock().unwrap();
+                if g.len() == 1 {
+                    return Err(AuthorError::InvalidOp {
+                        op: "test_filter::commit_token".into(),
+                        detail: "injected commit failure on token 2".into(),
+                    });
+                }
+                g.push(token_id);
+                Ok(())
+            }
+        }
+        let committed_toks: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+        let deltas_seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let deltas_cb = Arc::clone(&deltas_seen);
+
+        // First verify lockstep enforcement (`drafted == 0`) with a succeeding host filter:
+        let mut s_lock = make_cpu_session(Arc::clone(&store));
+        let mut h_lock = SessionRequestHost::new(&mut s_lock)
+            .with_resolver(store.as_ref())
+            .with_slot_config("qwen35", &cfg)
+            .unwrap()
+            .with_tokenizer("qwen35", make_vl_tokenizer())
+            .with_logit_filter(RecordingFilter {
+                committed: Arc::clone(&committed_toks),
+            });
+        let lock_out = with_request(&mut h_lock, |req| {
+            let toks = req.tokenize("qwen35", "describe alpine lake", &TokenizeOpts::default())?;
+            let mut s = req.session("qwen35");
+            block_on(req.generate(
+                &mut s,
+                &toks,
+                &strassen_llm::qwen3_5::MODEL,
+                &GenerateOptions {
+                    sampling: Sampling::Greedy,
+                    max_tokens: 4,
+                    draft: DraftPolicy::Force(2),
+                    ..GenerateOptions::default()
+                },
+            ))
+        })
+        .unwrap();
+        assert_eq!(
+            lock_out.usage.drafted, 0,
+            "active host logit filter must force lockstep even when opts.grammar is None"
+        );
+        assert_eq!(lock_out.tokens, base_tokens);
+
+        // Now verify failing `commit_token` on token #2 emits ZERO delta for token #2!
+        committed_toks.lock().unwrap().clear();
+        let mut s_fail = make_cpu_session(Arc::clone(&store));
+        let mut h_fail = SessionRequestHost::new(&mut s_fail)
+            .with_resolver(store.as_ref())
+            .with_slot_config("qwen35", &cfg)
+            .unwrap()
+            .with_tokenizer("qwen35", make_vl_tokenizer())
+            .with_text_delta_cb(move |delta: &TextDelta| {
+                if let Part::Text(t) = &delta.part {
+                    deltas_cb.lock().unwrap().push(t.clone());
+                }
+            })
+            .with_logit_filter(FailOnSecondCommit {
+                committed: Arc::clone(&committed_toks),
+            });
+        let fail_res = with_request(&mut h_fail, |req| {
+            let toks = req.tokenize("qwen35", "describe alpine lake", &TokenizeOpts::default())?;
+            let mut s = req.session("qwen35");
+            block_on(req.generate(
+                &mut s,
+                &toks,
+                &strassen_llm::qwen3_5::MODEL,
+                &GenerateOptions {
+                    sampling: Sampling::Greedy,
+                    max_tokens: 4,
+                    stream: Stream::Parts,
+                    draft: DraftPolicy::Force(2),
+                    ..GenerateOptions::default()
+                },
+            ))
+        });
+        assert!(fail_res.is_err());
+        assert_eq!(committed_toks.lock().unwrap().as_slice(), &[b0]);
+        assert_eq!(
+            deltas_seen.lock().unwrap().len(),
+            1,
+            "failed commit_token on token #2 must leak ZERO visible delta for token #2"
         );
     }
 }
@@ -2921,9 +3010,6 @@ fn codex_and_claude_generation_core_controls_schema_think_split_kernel_capacity_
     // ------------------------------------------------------------------
     // 1. Codex #3: Unified JSON Schema validation (upfront unsupported refusal + recursive items/minimum).
     // ------------------------------------------------------------------
-    let cfg = tiny_qwen35_config(true, false);
-    let store = Arc::new(CheckpointWeightStore::new());
-    populate_qwen35_weights(&store, "qwen35", &cfg, true);
     let tok = Tokenizer::from_whitespace_vocab(&[
         "<unk>",
         "<|im_start|>",
@@ -2945,6 +3031,10 @@ fn codex_and_claude_generation_core_controls_schema_think_split_kernel_capacity_
         "tag:",
         "\n",
     ]);
+    let mut cfg = tiny_qwen35_config(true, false);
+    cfg.vocab_size = tok.vocab_size();
+    let store = Arc::new(CheckpointWeightStore::new());
+    populate_qwen35_weights(&store, "qwen35", &cfg, true);
 
     // Unsupported schema keyword (`pattern`, `$ref`) MUST refuse upfront BEFORE prefill!
     {
@@ -3171,7 +3261,7 @@ fn codex_and_claude_generation_core_controls_schema_think_split_kernel_capacity_
     // 4. Claude #6: `prompt + max_tokens > limit` upfront refusal + mid-decode KV OOM -> StopReason::Capacity!
     // ------------------------------------------------------------------
     {
-        let mut cap_cfg = tiny_qwen35_config(true, false);
+        let mut cap_cfg = cfg.clone();
         cap_cfg.max_position_embeddings = Some(20);
         let mut sess = make_cpu_session(Arc::clone(&store));
         let mut host = SessionRequestHost::new(&mut sess)
