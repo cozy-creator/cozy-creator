@@ -1126,7 +1126,7 @@ mod tests {
                 engine,
                 None,
                 store,
-                "model".into(),
+                "model",
                 BTreeMap::new(),
                 BTreeMap::new(),
                 None,
