@@ -636,13 +636,23 @@ fn heun_cfg_resident_zero_io_spill_restore_and_coupled_state() {
         0
     );
 
-    // 3. Resident readback matches expected bytes bit-for-bit without host spill.
-    let dev_id = host.last_graph_output_backings()[0].1.clone();
+    // 3. Rolled-back tentative output from `bad` was released on abort, and resident readback of
+    //    a live handle matches expected bytes bit-for-bit without host spill.
+    let aborted_id = host.last_graph_output_backings()[0].1.clone();
+    assert!(matches!(
+        host.session_mut().readback_tensor(&aborted_id),
+        Err(AuthorError::Exec(ExecError::ValueLost { .. }))
+    ));
+    let expected = HostTensor::from_f32(&[-1.0; 4], [1, 4]).unwrap();
+    let dev_id = host
+        .session_mut()
+        .import_tensor(
+            TensorDesc::contiguous([1, 4], DType::F32),
+            expected.bytes(),
+        )
+        .unwrap();
     let restored = host.session_mut().readback_tensor(&dev_id).unwrap();
-    assert_eq!(
-        restored,
-        HostTensor::from_f32(&[-1.0; 4], [1, 4]).unwrap().bytes()
-    );
+    assert_eq!(restored, expected.bytes());
 
     // 4. Coupled `(video, audio)` `explicit_av` runs cleanly with 0 B H2D / 0 B D2H!
     with_request(&mut host, |req| {

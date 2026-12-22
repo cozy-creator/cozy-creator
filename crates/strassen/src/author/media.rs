@@ -1795,13 +1795,47 @@ pub enum Enhance {
 
 /// Structured prompt input carrying text, ordered immutable [`Image`] references, and
 /// [`Enhance`] policy (`API-REVISION.md` A18).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+///
+/// Accepts either a plain JSON string (`"a red fox"`) or a structured object
+/// (`{"text": "a red fox", "references": [...], "enhance": ...}`) on the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 pub struct Prompt {
     pub text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub references: Vec<Image>,
     #[serde(default)]
     pub enhance: Enhance,
+}
+
+impl<'de> Deserialize<'de> for Prompt {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct PromptStructured {
+            #[serde(default)]
+            text: String,
+            #[serde(default)]
+            references: Vec<Image>,
+            #[serde(default)]
+            enhance: Enhance,
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum PromptWire {
+            Text(String),
+            Structured(PromptStructured),
+        }
+        match PromptWire::deserialize(deserializer)? {
+            PromptWire::Text(text) => Ok(Self::from_text(text)),
+            PromptWire::Structured(s) => Ok(Self {
+                text: s.text,
+                references: s.references,
+                enhance: s.enhance,
+            }),
+        }
+    }
 }
 
 impl Prompt {

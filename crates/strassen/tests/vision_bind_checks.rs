@@ -53,13 +53,15 @@ fn birefnet_vision_op_graph_binds_on_sm89_and_sm120() {
         insert(&mut r, "swin.proj.bias", vec![c]);
         r.insert_f32("model", "swin.rpb", vec![(2 * 4 - 1) * (2 * 4 - 1), 2])
             .unwrap();
-        // Decoder conv + BN + DCNv2 + gate
+        // Decoder conv + BN (eval BatchNorm2d parameters are always F32) + DCNv2 + gate
         insert(&mut r, "dec.conv.weight", vec![c, c, 3, 3]);
         insert(&mut r, "dec.conv.bias", vec![c]);
-        insert(&mut r, "dec.bn.weight", vec![c]);
-        insert(&mut r, "dec.bn.bias", vec![c]);
-        insert(&mut r, "dec.bn.running_mean", vec![c]);
-        insert(&mut r, "dec.bn.running_var", vec![c]);
+        r.insert_f32("model", "dec.bn.weight", vec![c]).unwrap();
+        r.insert_f32("model", "dec.bn.bias", vec![c]).unwrap();
+        r.insert_f32("model", "dec.bn.running_mean", vec![c])
+            .unwrap();
+        r.insert_f32("model", "dec.bn.running_var", vec![c])
+            .unwrap();
         insert(&mut r, "dec.dw.weight", vec![c, 1, 3, 3]);
         insert(&mut r, "dec.dw.bias", vec![c]);
         insert(&mut r, "dec.off.weight", vec![18, c, 3, 3]);

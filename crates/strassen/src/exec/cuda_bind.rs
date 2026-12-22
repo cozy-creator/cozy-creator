@@ -586,7 +586,16 @@ fn check_operands(
             arity(ins, outs, 1, 1)?;
             let (x, y) = (ins[0], outs[0]);
             let (k, n) = (*in_features as u64, *out_features as u64);
-            let rows = numel(x)? / k.max(1);
+            let rows = x
+                .shape
+                .split_last()
+                .ok_or_else(|| "linear input must be at least 1D".to_owned())?
+                .1
+                .iter()
+                .try_fold(1u64, |acc, &d| {
+                    acc.checked_mul(d as u64)
+                        .ok_or_else(|| format!("shape overflow in {:?}", x.shape))
+                })?;
             ensure(
                 x.shape.last() == Some(in_features)
                     && y.shape.last() == Some(out_features)
@@ -632,7 +641,16 @@ fn check_operands(
             })?;
             let (x, y) = (ins[0], outs[0]);
             let (k, n) = (*in_features as u64, *out_features as u64);
-            let rows = numel(x)? / k.max(1);
+            let rows = x
+                .shape
+                .split_last()
+                .ok_or_else(|| "modulate_linear input must be at least 1D".to_owned())?
+                .1
+                .iter()
+                .try_fold(1u64, |acc, &d| {
+                    acc.checked_mul(d as u64)
+                        .ok_or_else(|| format!("shape overflow in {:?}", x.shape))
+                })?;
             ensure(
                 x.shape.last() == Some(in_features)
                     && y.shape.last() == Some(out_features)
@@ -2306,7 +2324,7 @@ mod tests {
         let err2 = bind_cuda_plan_with_ulysses(&g2, &plan2, rank2)
             .expect_err("bind must refuse per-tensor scale kernel on sequence-partitioned value");
         assert!(
-            matches!(err2, ExecError::KernelRefused { ref detail, .. } if detail.contains("per-tensor activation scale")),
+            matches!(err2, ExecError::KernelRefused { ref detail, .. } if detail.contains("per-tensor activation scaling")),
             "got {err2:?}"
         );
     }
