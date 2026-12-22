@@ -453,25 +453,39 @@ fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
 }
 
 #[cfg(feature = "cuda")]
-#[derive(Clone)]
 struct PinnedWeightBuf {
     buf: Arc<DeviceBuf>,
     offset: u64,
+    // A lossless BF16 mirror belongs to this exact F32 version. Binding changes,
+    // eviction and failed staging must retire both buffers in the same operation.
+    bf16_norm: Option<DeviceBuf>,
+}
+
+#[cfg(feature = "cuda")]
+impl residency::PinnedAllocation for PinnedWeightBuf {
+    fn shared_owner(&self) -> Option<usize> {
+        self.buf.shared_owner()
+    }
 }
 
 #[cfg(feature = "cuda")]
 impl PinnedWeightBuf {
     #[inline]
-    fn owned(buf: DeviceBuf) -> Self {
+    fn owned(buf: DeviceBuf, bf16_norm: Option<DeviceBuf>) -> Self {
         Self {
             buf: Arc::new(buf),
             offset: 0,
+            bf16_norm,
         }
     }
 
     #[inline]
     fn slice(buf: Arc<DeviceBuf>, offset: u64) -> Self {
-        Self { buf, offset }
+        Self {
+            buf,
+            offset,
+            bf16_norm: None,
+        }
     }
 
     #[inline]
@@ -603,10 +617,6 @@ struct CudaExecState {
     prepared_outputs: BTreeMap<ValId, (DeviceBuf, u64)>,
     alloc_witness: Option<StreamAllocWitness>,
     pinned: PinnedWeightCache<PinnedWeightBuf>,
-    /// Bit-exact BF16 copies of pinned `F32` RMSNorm weights whose low 16 mantissa bits are all
-    /// zero (zero precision loss; enables `residual_rms_norm_adaln_bf16` & `rms_norm_bf16` on
-    /// GGUF `Q8_0`/`Q4_K` decode, `cr-445`).
-    pinned_bf16_norm_weights: BTreeMap<WeightKey, DeviceBuf>,
     pinned_epoch: u64,
     staged: BTreeMap<SlotId, CudaStagedSlot>,
     events: BTreeMap<EventId, SyncEvent>,
@@ -679,7 +689,6 @@ impl CudaExecState {
             prepared_outputs: BTreeMap::new(),
             alloc_witness: None,
             pinned: PinnedWeightCache::new(),
-            pinned_bf16_norm_weights: BTreeMap::new(),
             pinned_epoch: 1,
             staged: BTreeMap::new(),
             events: BTreeMap::new(),
@@ -3233,7 +3242,8 @@ impl LiveExecBackend {
         let has_bf16_norm_weight = |key: &WeightKey| -> bool {
             self.cuda_state
                 .as_ref()
-                .is_some_and(|s| s.pinned_bf16_norm_weights.contains_key(key))
+                .and_then(|s| s.pinned.get(key))
+                .is_some_and(|b| b.bf16_norm.is_some())
         };
         let opt = analyze_cuda_schedule_range(
             graph,
@@ -4554,8 +4564,9 @@ impl LiveExecBackend {
         let w_ptr = match &ar_plan.weight {
             Some(w) if w.encoding == WeightEncoding::F32 => Some(
                 state
-                    .pinned_bf16_norm_weights
+                    .pinned
                     .get(&w.scoped_cache_key())
+                    .and_then(|b| b.bf16_norm.as_ref())
                     .map(DeviceBuf::ptr)
                     .ok_or_else(|| ExecError::Backend {
                         context: node.name.clone(),
@@ -9554,7 +9565,6 @@ impl LiveExecBackend {
                 }
                 if clear_pinned {
                     state.pinned.clear();
-                    state.pinned_bf16_norm_weights.clear();
                     state.pinned_epoch = state.pinned_epoch.wrapping_add(1);
                     state.warm_graph_fast_path = None;
                 }
@@ -10527,12 +10537,44 @@ impl LiveExecBackend {
             state.last_residency_mode = Some(plan.residency_mode);
             exec_layout_changed = true;
         }
-        let required_keys: BTreeSet<WeightKey> = required_pinned.keys().cloned().collect();
-        let missing_bytes: u64 = required_pinned
+        // The packed norm is optional. Spend only slack in the existing pinned
+        // reservation, never activation or KV headroom. Count a tail per GGML tensor
+        // conservatively until the final slab groups are known.
+        let mut mirror_room = plan
+            .vmm_reservations
             .iter()
-            .filter(|(k, _)| !state.pinned.contains_key(k))
-            .map(|(_, w)| w.bytes)
-            .sum();
+            .filter(|r| {
+                matches!(
+                    r.role,
+                    VmmHandleRole::PinnedNonBlockWeights | VmmHandleRole::PinnedBlock(_)
+                )
+            })
+            .fold(0u64, |sum, r| sum.saturating_add(r.aligned_bytes));
+        let mut missing_bytes = 0u64;
+        for (key, weight) in required_pinned {
+            let tail = if weight.encoding.is_ggml() {
+                GGML_WEIGHT_TAIL_BYTES
+            } else {
+                0
+            };
+            let size = weight.bytes.saturating_add(tail).max(256);
+            mirror_room = mirror_room.saturating_sub(size);
+            if !state.pinned.contains_key(key) {
+                missing_bytes = missing_bytes.saturating_add(size);
+            }
+        }
+        let mut required_keys = BTreeSet::new();
+        for key in required_pinned.keys() {
+            let mirror = state.pinned.get(key).and_then(|b| b.bf16_norm.as_ref());
+            let charge = mirror.map_or(0, DeviceBuf::bytes) as u64;
+            if charge <= mirror_room {
+                mirror_room -= charge;
+                required_keys.insert(key.clone());
+            } else {
+                // Under pressure, evict the pair and restage the source alone.
+                mirror_room = 0;
+            }
+        }
         let usable_budget_bytes: u64 = self
             .config
             .oom_limit_bytes
@@ -10573,9 +10615,6 @@ impl LiveExecBackend {
             state.pinned_epoch = state.pinned_epoch.wrapping_add(1);
             state.warm_graph_fast_path = None;
             let evicted: BTreeSet<WeightKey> = evicted.into_iter().collect();
-            state
-                .pinned_bf16_norm_weights
-                .retain(|k, _| !evicted.contains(k));
             let retired = state.captured_plans.retire_referencing_keys(&evicted);
             if !retired.is_empty() {
                 self.engine.destroy_graph_slots(&retired);
@@ -11093,7 +11132,6 @@ impl LiveExecBackend {
                 }
             }
         }
-        let mut pending_bf16_norms: Vec<(WeightKey, DeviceBuf)> = Vec::new();
         let pending = if slab_pending.is_ok() {
             pinned::stage_missing(
                 &missing_keys,
@@ -11120,6 +11158,7 @@ impl LiveExecBackend {
                         stats.total_device_allocations.saturating_add(1);
                     buf.record_stream(compute_stream)
                         .map_err(|e| map_strassen_err("prepare_cuda_pinned_stream", 0, e))?;
+                    let mut bf16_norm = None;
                     if !data.is_empty() {
                         let t0 = Instant::now();
                         let out = dma_ring.upload_bytes(&buf, 0, data, None)?;
@@ -11144,18 +11183,27 @@ impl LiveExecBackend {
                                 bf16_bytes.push(c[3]);
                             }
                             let bf16_alloc = bf16_bytes.len().max(256);
-                            if let Ok(bf16_buf) = DeviceBuf::alloc_on_stream(
-                                Arc::clone(&driver),
-                                device,
-                                bf16_alloc,
-                                copy_stream,
-                            ) {
-                                let _ = bf16_buf.record_stream(compute_stream);
-                                if dma_ring.upload_bytes(&bf16_buf, 0, &bf16_bytes, None).is_ok() {
-                                    stats.total_device_allocations =
-                                        stats.total_device_allocations.saturating_add(1);
-                                    pending_bf16_norms.push((key.clone(), bf16_buf));
-                                }
+                            if bf16_alloc as u64 <= mirror_room
+                                && let Ok(bf16_buf) = DeviceBuf::alloc_on_stream(
+                                    Arc::clone(&driver),
+                                    device,
+                                    bf16_alloc,
+                                    copy_stream,
+                                )
+                            {
+                                bf16_buf.record_stream(compute_stream).map_err(|e| {
+                                    map_strassen_err("prepare_cuda_norm_stream", 0, e)
+                                })?;
+                                let t0 = Instant::now();
+                                let out = dma_ring.upload_bytes(&bf16_buf, 0, &bf16_bytes, None)?;
+                                uploaded_elapsed = uploaded_elapsed.saturating_add(t0.elapsed());
+                                uploaded_bytes =
+                                    uploaded_bytes.saturating_add(bf16_bytes.len() as u64);
+                                stats.record_dma_outcome(out);
+                                stats.total_device_allocations =
+                                    stats.total_device_allocations.saturating_add(1);
+                                mirror_room -= bf16_alloc as u64;
+                                bf16_norm = Some(bf16_buf);
                             }
                         }
                     }
@@ -11174,7 +11222,9 @@ impl LiveExecBackend {
                             })?;
                     }
                     uploaded_bytes = uploaded_bytes.saturating_add(data.len() as u64);
-                    Ok((PinnedWeightBuf::owned(buf), alloc_len as u64))
+                    let charged =
+                        alloc_len.saturating_add(bf16_norm.as_ref().map_or(0, DeviceBuf::bytes));
+                    Ok((PinnedWeightBuf::owned(buf, bf16_norm), charged as u64))
                 },
             )
         } else {
@@ -11202,9 +11252,6 @@ impl LiveExecBackend {
             state.pinned.insert(key, buf, alloc_bytes);
             state.pinned_epoch = state.pinned_epoch.wrapping_add(1);
             state.warm_graph_fast_path = None;
-        }
-        for (key, bf16_buf) in pending_bf16_norms {
-            state.pinned_bf16_norm_weights.insert(key, bf16_buf);
         }
         self.stats.resident_pinned_bytes = state.pinned.total_bytes();
         self.stats.captured_graph_count = state.captured_plans.len() as u64;
@@ -11443,7 +11490,7 @@ impl LiveExecBackend {
                     if in_desc.dtype == DType::Bf16
                         && w.encoding == WeightEncoding::F32
                         && let Some(bf16_w) =
-                            state.pinned_bf16_norm_weights.get(&w.scoped_cache_key())
+                            state.pinned.get(&w.scoped_cache_key()).and_then(|b| b.bf16_norm.as_ref())
                     {
                         return cuda
                             .ops()
