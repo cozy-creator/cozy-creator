@@ -129,6 +129,9 @@ pub enum Event {
     GpuFault { gpu: PhysicalGpuId, reason: String },
     GpuRecovered { gpu: PhysicalGpuId },
     ResidencyReport { gpu: PhysicalGpuId, worker_incarnation: u64, residency: GpuResidency },
+    /// Update live driver free VRAM (without overwriting newer worker residency report fields)
+    /// and/or clear stale reclaimable/warm residency after a confirmed idle eviction.
+    NvmlFreeUpdated { gpu: PhysicalGpuId, worker_incarnation: u64, nvml_free_bytes: Option<u64>, #[serde(default)] clear_reclaimable: bool },
     WarmModelsUpdated { gpu: PhysicalGpuId, worker_incarnation: u64, warm_models: Vec<String> },
     SubmitJob(JobSpec),
     PlanFailed { job_id: JobId, reason: String },

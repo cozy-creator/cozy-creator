@@ -702,6 +702,12 @@ enum InboxMsg {
     EvictIdle {
         reply: mpsc::Sender<Vec<PendingUnloadConfirm>>,
     },
+    RefreshIdleNvmlFree {
+        gpu: PhysicalGpuId,
+        worker_incarnation: u64,
+        nvml_free_bytes: Option<u64>,
+        clear_reclaimable: bool,
+    },
     RetireIdleWorkers {
         reply: mpsc::Sender<()>,
     },
@@ -967,6 +973,35 @@ impl NodeScheduler {
             }));
     }
 
+    pub(crate) fn update_nvml_free(
+        &self,
+        gpu: PhysicalGpuId,
+        worker_incarnation: u64,
+        nvml_free_bytes: u64,
+    ) {
+        let _ = self.inbox.send(InboxMsg::CoreEvent(CoreEvent::NvmlFreeUpdated {
+            gpu,
+            worker_incarnation,
+            nvml_free_bytes: Some(nvml_free_bytes),
+            clear_reclaimable: false,
+        }));
+    }
+
+    pub(crate) fn refresh_idle_nvml_free(
+        &self,
+        gpu: PhysicalGpuId,
+        worker_incarnation: u64,
+        nvml_free_bytes: Option<u64>,
+        clear_reclaimable: bool,
+    ) {
+        let _ = self.inbox.send(InboxMsg::RefreshIdleNvmlFree {
+            gpu,
+            worker_incarnation,
+            nvml_free_bytes,
+            clear_reclaimable,
+        });
+    }
+
     pub(crate) fn update_warm_models(&self, gpu: PhysicalGpuId, worker_incarnation: u64, warm_models: Vec<String>) {
         let _ = self.inbox.send(InboxMsg::CoreEvent(CoreEvent::WarmModelsUpdated { gpu, worker_incarnation, warm_models }));
     }
@@ -981,8 +1016,12 @@ impl NodeScheduler {
         let _ = self.inbox.send(InboxMsg::ForgetProject(project.to_owned()));
     }
 
-    fn confirm_unloads_with_liveness(&self, pending: Vec<PendingUnloadConfirm>, liveness: &RpcLivenessCtx<'_>) -> BTreeSet<PhysicalGpuId> {
-        let mut confirmed = BTreeSet::new();
+    fn confirm_unloads_with_liveness(
+        &self,
+        pending: Vec<PendingUnloadConfirm>,
+        liveness: &RpcLivenessCtx<'_>,
+    ) -> BTreeMap<PhysicalGpuId, Vec<String>> {
+        let mut confirmed: BTreeMap<PhysicalGpuId, Vec<String>> = BTreeMap::new();
         for item in pending {
             let Some((rx, wake)) = item.waiter else { continue; };
             let ok = match item.client.wait_rpc_observed("hello", false, &rx, wake.as_deref(), liveness, &self.inbox) {
@@ -992,12 +1031,14 @@ impl NodeScheduler {
                 }
                 _ => false,
             };
-            if ok { confirmed.insert(item.gpu); }
+            if ok {
+                confirmed.entry(item.gpu).or_default().extend(item.constructions);
+            }
         }
         confirmed
     }
 
-    fn confirm_unloads(&self, pending: Vec<PendingUnloadConfirm>) -> BTreeSet<PhysicalGpuId> {
+    fn confirm_unloads(&self, pending: Vec<PendingUnloadConfirm>) -> BTreeMap<PhysicalGpuId, Vec<String>> {
         let liveness = RpcLivenessCtx {
             on_liveness: None,
             preempt_paused: None,
@@ -1061,10 +1102,10 @@ impl NodeScheduler {
         rx.recv().ok().flatten()
     }
 
-    pub(crate) fn evict_idle_workers_confirmed(&self) -> BTreeSet<PhysicalGpuId> {
+    pub(crate) fn evict_idle_workers_confirmed(&self) -> BTreeMap<PhysicalGpuId, Vec<String>> {
         let (reply, rx) = mpsc::channel();
-        if self.inbox.send(InboxMsg::EvictIdle { reply }).is_err() { return BTreeSet::new(); }
-        rx.recv().map_or_else(|_| BTreeSet::new(), |pending| self.confirm_unloads(pending))
+        if self.inbox.send(InboxMsg::EvictIdle { reply }).is_err() { return BTreeMap::new(); }
+        rx.recv().map_or_else(|_| BTreeMap::new(), |pending| self.confirm_unloads(pending))
     }
 
     pub(crate) fn evict_idle_workers(&self) -> u32 {
@@ -1330,6 +1371,21 @@ impl Reactor {
         while let Ok(msg) = rx.recv() {
             match msg {
                 InboxMsg::CoreEvent(ev) => {
+                    if let CoreEvent::ResidencyReport {
+                        ref gpu,
+                        worker_incarnation,
+                        ref residency,
+                    } = ev
+                    {
+                        if residency.varena_poisoned {
+                            self.kill_worker_now(
+                                gpu.clone(),
+                                worker_incarnation,
+                                "varena_poisoned in residency_report".into(),
+                            );
+                            continue;
+                        }
+                    }
                     if let CoreEvent::NcclUniqueIdMinted {
                         comm_id,
                         comm_generation,
@@ -1528,6 +1584,21 @@ impl Reactor {
                         }
                     }
                     let _ = reply.send(pending);
+                }
+                InboxMsg::RefreshIdleNvmlFree {
+                    gpu,
+                    worker_incarnation,
+                    nvml_free_bytes,
+                    clear_reclaimable,
+                } => {
+                    if matches!(self.core.gpu_state(&gpu), Some(GpuState::Healthy { .. })) {
+                        self.apply_event(CoreEvent::NvmlFreeUpdated {
+                            gpu,
+                            worker_incarnation,
+                            nvml_free_bytes,
+                            clear_reclaimable,
+                        });
+                    }
                 }
                 InboxMsg::KillAllNonblocking { reply } => {
                     let mut killed = 0usize;
@@ -2964,6 +3035,15 @@ fn handle_worker_frame(
                 } else {
                     incarnation
                 };
+                if residency.varena_poisoned {
+                    client.alive.store(false, Ordering::Release);
+                    let _ = inbox.send(InboxMsg::KillWorker {
+                        gpu: rep_gpu,
+                        incarnation: inc,
+                        reason: "varena_poisoned in residency_report".into(),
+                    });
+                    continue;
+                }
                 let _ = inbox.send(InboxMsg::CoreEvent(CoreEvent::ResidencyReport {
                     gpu: rep_gpu,
                     worker_incarnation: inc,
@@ -4085,6 +4165,7 @@ mod tests {
                     tier: ResidencyTier::Gpu,
                     needs_load: false,
                 }],
+                ..Default::default()
             },
         );
 
@@ -5199,6 +5280,120 @@ mod tests {
         assert_eq!(werr.refusal_code.as_deref(), Some("cuda_context_poisoned"));
         assert!(!sched.is_worker_alive(&gpu_id(1), 1));
         assert!(wait_until(Duration::from_secs(3), || { let occ = sched.gpu_occupancy(); occ.len() == 2 && occ[0].worker_incarnation == 1 && !occ[1].out_of_service && occ[1].worker_incarnation == 2 }));
+        sched.stop();
+    }
+
+    #[test]
+    fn poisoned_varena_residency_report_kills_and_respawns_worker_unblocking_queue() {
+        let sp = MockSpawner::new();
+        let gpus = vec![GpuDeviceInfo {
+            gpu: gpu_id(0),
+            ordinal: 0,
+            total_vram_bytes: 12 * GIB,
+        }];
+        let sched = NodeScheduler::boot(
+            gpus,
+            PairwiseTopology::SingleGpu,
+            Arc::new(HostRamBudget::new(64 * GIB)),
+            sp.clone(),
+        )
+        .expect("boot");
+        assert!(wait_until(Duration::from_secs(3), || {
+            sched
+                .gpu_occupancy()
+                .first()
+                .is_some_and(|o| !o.out_of_service && o.worker_incarnation == 1)
+        }));
+
+        // Idle GPU reports low free VRAM + 0 reclaimable so a 10 GiB job queues.
+        sp.push_unsolicited_residency(
+            &gpu_id(0),
+            1,
+            GpuResidency {
+                gpu: gpu_id(0),
+                local_ordinal: 0,
+                worker_incarnation: 1,
+                nvml_free_bytes: 1 * GIB,
+                varena_reclaimable_bytes: 0,
+                quiescent: true,
+                ..Default::default()
+            },
+        );
+        assert!(wait_until(Duration::from_secs(2), || {
+            sched
+                .gpu_status_overlays()
+                .get(&gpu_id(0))
+                .is_some_and(|o| o.telemetry_reported && o.nvml_free_bytes == 1 * GIB)
+        }));
+
+        let (tx, rx) = mpsc::channel();
+        sched.submit_job(
+            JobSpec {
+                id: JobId(1),
+                priority: JobPriority::Normal,
+                model_key: "flux3-klein".into(),
+                allowed_widths: vec![1],
+                per_rank_vram_bytes: 10 * GIB,
+                per_rank_host_ram_bytes: 2 * GIB,
+                ..JobSpec::default()
+            },
+            JobMeta {
+                request_id: "poison-unblock".into(),
+                ..Default::default()
+            },
+            JobAction::GangInvoke {
+                payload: make_gang_payload("poison-unblock", "flux3-klein"),
+                reply: tx,
+            },
+        );
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(
+            rx.try_recv().is_err(),
+            "10 GiB job must remain queued while GPU 0 reports 1 GiB free + 0 reclaimable"
+        );
+
+        // Worker emits `ResidencyReport` with `varena_poisoned: true` (e.g. CUDA fence failure
+        // during `Release`). Even with high `nvml_free_bytes`, NodeScheduler MUST kill incarnation 1
+        // WITHOUT dispatching onto it, respawn healthy incarnation 2, and serve the queued job on 2.
+        sp.push_unsolicited_residency(
+            &gpu_id(0),
+            1,
+            GpuResidency {
+                gpu: gpu_id(0),
+                local_ordinal: 0,
+                worker_incarnation: 1,
+                nvml_free_bytes: 11 * GIB,
+                varena_reclaimable_bytes: 0,
+                quiescent: true,
+                varena_poisoned: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                sched
+                    .gpu_occupancy()
+                    .first()
+                    .is_some_and(|o| !o.out_of_service && o.worker_incarnation == 2)
+            }),
+            "poisoned varena ResidencyReport must kill inc 1 and respawn inc 2"
+        );
+        let reply = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("queued job must unblock after poisoned worker respawns")
+            .expect("queued job must succeed on fresh incarnation 2");
+        assert!(reply.ok);
+        let loads = sp.loads_seen.lock().unwrap();
+        assert!(
+            !loads.iter().any(|(_, inc, _, _)| *inc == 1),
+            "poisoned incarnation 1 must NEVER receive a queued job dispatch: {loads:?}"
+        );
+        assert!(
+            loads
+                .iter()
+                .any(|(g, inc, c, _)| *g == gpu_id(0) && *inc == 2 && c == "flux3-klein"),
+            "queued job must execute on fresh incarnation 2: {loads:?}"
+        );
         sched.stop();
     }
 }

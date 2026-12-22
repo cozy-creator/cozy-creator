@@ -284,6 +284,8 @@ impl LoadedConstruction {
         if let Some(device) = self.warm_runner.clear() {
             if reclaim_device_idle {
                 reclaim_gpu_idle(device);
+            } else {
+                let _ = crate::gpu_residency::reclaim_after_eviction(device);
             }
         }
         #[cfg(not(any(feature = "cuda", feature = "metal")))]
@@ -2213,7 +2215,7 @@ impl ExecutorSession {
                 let mut frame = self.on_load(*load);
                 if frame.ok {
                     frame.resident_models = Some(self.snapshot_resident_models());
-                    self.emit_residency_report(writer)?;
+                    self.emit_residency_report(writer, true)?;
                 }
                 Ok(Some(frame))
             }
@@ -2238,6 +2240,7 @@ impl ExecutorSession {
             }
             Command::Release(release) => {
                 self.on_release(&release.constructions);
+                self.emit_residency_report(writer, true)?;
                 Ok(None)
             }
             Command::Prewarm(prewarm) => {
@@ -2252,7 +2255,7 @@ impl ExecutorSession {
                 }
                 if frame.ok {
                     frame.resident_models = Some(self.snapshot_resident_models());
-                    self.emit_residency_report(writer)?;
+                    self.emit_residency_report(writer, true)?;
                 }
                 Ok(Some(frame))
             }
@@ -2263,7 +2266,7 @@ impl ExecutorSession {
                     frame.request_id = req_id;
                 }
                 frame.resident_models = Some(self.snapshot_resident_models());
-                self.emit_residency_report(writer)?;
+                self.emit_residency_report(writer, true)?;
                 Ok(Some(frame))
             }
             Command::ForgetProject(forget) => Ok(Some(self.on_forget_project(&forget.project))),
@@ -2279,13 +2282,13 @@ impl ExecutorSession {
             Command::YieldLenderVram(cmd) => {
                 let buf = Arc::new(BufferedFrameSink::default());
                 self.yield_registry.yield_lender_vram(cmd, Arc::clone(&self.worker_state), Some(buf.clone()));
-                if !buf.flush_to(writer)? { self.emit_residency_report(writer)?; }
+                if !buf.flush_to(writer)? { self.emit_residency_report(writer, false)?; }
                 Ok(None)
             }
             Command::RestoreLender(cmd) => {
                 let buf = Arc::new(BufferedFrameSink::default());
                 self.yield_registry.restore_lender(cmd, Arc::clone(&self.worker_state), Some(buf.clone()));
-                if !buf.flush_to(writer)? { self.emit_residency_report(writer)?; }
+                if !buf.flush_to(writer)? { self.emit_residency_report(writer, false)?; }
                 Ok(None)
             }
             Command::ResumeGang(cmd) => {
@@ -2312,13 +2315,17 @@ impl ExecutorSession {
         Frame { reply: "detach_shared_weight_slab".into(), ok: true, quiescent: true, slab_id: cmd.slab_id, ..Frame::default() }
     }
 
-    fn emit_residency_report<W: Write + Send>(&self, writer: &mut W) -> io::Result<()> {
+    fn emit_residency_report<W: Write + Send>(
+        &self,
+        writer: &mut W,
+        quiescent: bool,
+    ) -> io::Result<()> {
         let primary_dev = first_device_ordinal(&self.devices).unwrap_or(0);
         let frame = build_residency_report_frame(
             &self.worker_state,
             primary_dev,
             self.snapshot_resident_models(),
-            true,
+            quiescent,
         );
         write_frame(writer, &frame)
     }
@@ -4991,15 +4998,21 @@ impl ExecutorSession {
             self.prewarm.drain_cancelled();
         }
         #[cfg(any(feature = "cuda", feature = "metal"))]
-        if !poisoned && !has_active_gpu {
-            if session_devs.is_empty() {
-                for dev in self.shared_flux2_vae.clear() {
-                    reclaim_gpu_idle(dev);
+        if !poisoned {
+            if !has_active_gpu {
+                if session_devs.is_empty() {
+                    for dev in self.shared_flux2_vae.clear() {
+                        reclaim_gpu_idle(dev);
+                    }
+                } else {
+                    for &dev in &session_devs {
+                        let _ = self.shared_flux2_vae.clear_device(dev);
+                        reclaim_gpu_idle(dev);
+                    }
                 }
             } else {
                 for &dev in &session_devs {
-                    let _ = self.shared_flux2_vae.clear_device(dev);
-                    reclaim_gpu_idle(dev);
+                    let _ = crate::gpu_residency::reclaim_pending_persistent_vram(dev);
                 }
             }
         }
@@ -9178,22 +9191,29 @@ fn is_llm_application(app: &str) -> bool {
 /// Compute disjoint `(varena_reclaimable_bytes, varena_pinned_bytes)` reported to
 /// `Engine::NodeScheduler` (`cl-1443`).
 ///
-/// - When `quiescent == true` (between invokes), `Command::Release` drops both streamed and
-///   pinned model weights, so all of `weight_resident_bytes` is reported as reclaimable and
-///   `varena_pinned_bytes` is `0` (keeping the two buckets strictly disjoint for
-///   `vram_shortfall_on_gpu` under `--vram-cap`).
-/// - Mid-invoke (`quiescent == false`, including Tier-2 yield/restore), `pinned_bytes` remains
-///   excluded from reclaimable VRAM.
+/// - When `quiescent == true` (between invokes), `Command::Release` drops all loaded runners
+///   (v1 `WeightRegion`s — both streamed and pinned — plus `strassen::exec::CudaExecBackend`
+///   `PersistentPool` / `ScratchArena` VMM allocations), so all live `varena` resident bytes
+///   (`weight_resident_bytes + persistent_and_scratch_bytes`, excluding quarantined slabs) are
+///   reported as reclaimable and `varena_pinned_bytes` is `0` (keeping the two buckets strictly
+///   disjoint for `vram_shortfall_on_gpu` under `--vram-cap`).
+/// - Mid-invoke (`quiescent == false`, including Tier-2 yield/restore), `pinned_bytes` plus
+///   active `persistent_and_scratch_bytes` remain excluded from reclaimable VRAM (reported in
+///   `varena_pinned_bytes` so `--vram-cap` accounts full worker VMM residency).
 #[cfg(any(test, feature = "cuda"))]
 fn compute_reported_reclaimable_and_pinned_vram(
     weight_resident_bytes: u64,
     pinned_bytes: u64,
+    persistent_and_scratch_bytes: u64,
     quiescent: bool,
 ) -> (u64, u64) {
     if quiescent {
-        (weight_resident_bytes, 0)
+        (weight_resident_bytes.saturating_add(persistent_and_scratch_bytes), 0)
     } else {
-        (weight_resident_bytes.saturating_sub(pinned_bytes), pinned_bytes)
+        (
+            weight_resident_bytes.saturating_sub(pinned_bytes),
+            pinned_bytes.saturating_add(persistent_and_scratch_bytes),
+        )
     }
 }
 
@@ -9204,31 +9224,56 @@ fn build_residency_report_frame(
     quiescent: bool,
 ) -> Frame {
     #[cfg(feature = "cuda")]
-    let (nvml_free_bytes, varena_reclaimable_bytes, varena_pinned_bytes) = {
-        let stats = varena::device_stats(primary_dev);
+    let (nvml_free_bytes, varena_reclaimable_bytes, varena_pinned_bytes, varena_poisoned) = {
+        let mgr = varena::GpuMemoryManager::get(primary_dev);
+        let stats = mgr.as_ref().map(|m| m.stats());
         let free = varena::query_nvml_free_bytes(primary_dev)
             .or_else(|| stats.as_ref().map(|st| st.free_bytes as u64))
             .unwrap_or(0);
-        let (weight_res, pin) = stats.map_or((0, 0), |st| {
-            (st.weight_resident_bytes as u64, st.pinned_bytes as u64)
-        });
-        let (rec, rep_pin) = compute_reported_reclaimable_and_pinned_vram(weight_res, pin, quiescent);
-        (free, rec, rep_pin)
+        let poisoned = stats.as_ref().is_some_and(|st| st.poisoned)
+            || mgr.as_ref().is_some_and(|m| m.is_poisoned())
+            || worker_state.any_device_cuda_poisoned(&[primary_dev]);
+        let quarantined = mgr
+            .as_ref()
+            .map_or(0u64, |m| m.persistent_stats().quarantined_bytes as u64);
+        let (weight_res, pin, persistent_and_scratch) = match stats {
+            Some(st) if !poisoned => (
+                st.weight_resident_bytes as u64,
+                st.pinned_bytes as u64,
+                (st.persistent_mapped_bytes as u64)
+                    .saturating_sub(quarantined)
+                    .saturating_add(st.scratch_mapped_bytes as u64),
+            ),
+            _ => (0, 0, 0),
+        };
+        let (rec, rep_pin) = compute_reported_reclaimable_and_pinned_vram(
+            weight_res,
+            pin,
+            persistent_and_scratch,
+            quiescent,
+        );
+        (free, rec, rep_pin, poisoned)
     };
     #[cfg(not(feature = "cuda"))]
-    let (nvml_free_bytes, varena_reclaimable_bytes, varena_pinned_bytes) = {
-        let _ = quiescent;
-        (0u64, 0u64, 0u64)
+    let (nvml_free_bytes, varena_reclaimable_bytes, varena_pinned_bytes, varena_poisoned) = {
+        let poisoned = worker_state.any_device_cuda_poisoned(&[primary_dev]);
+        (0u64, 0u64, 0u64, poisoned)
     };
     let (gpu, inc) = (worker_state.gpu_uuid(), worker_state.worker_incarnation());
     Frame {
         event: Some(Event::ResidencyReport),
         gpu_residency: vec![executor_api::GpuResidency {
-            gpu: gpu.clone(), local_ordinal: u32::try_from(primary_dev).unwrap_or(0), worker_incarnation: inc,
-            nvml_free_bytes, varena_reclaimable_bytes, varena_pinned_bytes,
+            gpu: gpu.clone(),
+            local_ordinal: u32::try_from(primary_dev).unwrap_or(0),
+            worker_incarnation: inc,
+            nvml_free_bytes,
+            varena_reclaimable_bytes,
+            varena_pinned_bytes,
             nccl_comm_bytes: worker_state.total_nccl_comm_bytes(),
             host_ram_used_bytes: varena::global_pinned_host_budget().used_bytes() as u64,
             resident_models,
+            quiescent,
+            varena_poisoned,
         }],
         hello: Hello { gpu_uuid: gpu.0, worker_incarnation: inc, ..Hello::default() },
         ..Frame::default()
@@ -10932,10 +10977,24 @@ mod tests {
         ];
 
         let all_frames = round_trip_commands(commands, ServerConfig::default());
-        // Load, Map, and Invoke each emit an authoritative Event::ResidencyReport before replying.
-        assert_eq!(
-            all_frames.iter().filter(|f| f.event == Some(Event::ResidencyReport)).count(),
-            3
+        // Load, Map, Invoke, and Release each emit an authoritative Event::ResidencyReport.
+        let residency_reports: Vec<&Frame> = all_frames
+            .iter()
+            .filter(|f| f.event == Some(Event::ResidencyReport))
+            .collect();
+        assert_eq!(residency_reports.len(), 4);
+        assert!(
+            residency_reports
+                .iter()
+                .all(|f| f.gpu_residency.first().is_some_and(|g| g.quiescent && !g.varena_poisoned)),
+            "Load/Map/Invoke/Release ResidencyReports must report quiescent=true and varena_poisoned=false"
+        );
+        assert!(
+            residency_reports[3]
+                .gpu_residency
+                .first()
+                .is_some_and(|g| g.resident_models.is_empty()),
+            "Release ResidencyReport must reflect cleared resident_models"
         );
         let replies: Vec<Frame> = all_frames.into_iter().filter(|f| f.event.is_none()).collect();
         // Hello, Start, Load, Map, PrepareRequest, Invoke reply (Cancel, Preview, Release are OOB).
@@ -17306,16 +17365,39 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
     #[test]
     fn residency_report_folds_pinned_into_reclaimable_only_when_quiescent() {
         const GIB_U64: u64 = 1024 * 1024 * 1024;
+        const MIB_U64: u64 = 1024 * 1024;
         // Quiescent: pinned weights fold into reclaimable and reported pinned = 0 (disjoint for
         // `--vram-cap`).
         assert_eq!(
-            compute_reported_reclaimable_and_pinned_vram(2 * GIB_U64, 512 << 20, true),
+            compute_reported_reclaimable_and_pinned_vram(2 * GIB_U64, 512 << 20, 0, true),
             (2 * GIB_U64, 0)
         );
         // Mid-invoke: pinned bytes stay separate so Tier-2 borrowing never overcounts.
         assert_eq!(
-            compute_reported_reclaimable_and_pinned_vram(2 * GIB_U64, 512 << 20, false),
+            compute_reported_reclaimable_and_pinned_vram(2 * GIB_U64, 512 << 20, 0, false),
             (2 * GIB_U64 - (512 << 20), 512 << 20)
+        );
+        // CudaExecBackend PersistentPool residency (e.g. 160 MiB v1 weights + 10,110 MiB
+        // persistent VMM on a 12 GiB GPU with 1.7 GiB NVML free): quiescent reports all
+        // 10,270 MiB reclaimable so warm GPU reuse and eviction work; mid-invoke keeps
+        // persistent VMM non-reclaimable in pinned_bytes so Tier-1/Tier-2 never overcount.
+        assert_eq!(
+            compute_reported_reclaimable_and_pinned_vram(
+                160 * MIB_U64,
+                0,
+                10_110 * MIB_U64,
+                true,
+            ),
+            (10_270 * MIB_U64, 0)
+        );
+        assert_eq!(
+            compute_reported_reclaimable_and_pinned_vram(
+                160 * MIB_U64,
+                0,
+                10_110 * MIB_U64,
+                false,
+            ),
+            (160 * MIB_U64, 10_110 * MIB_U64)
         );
     }
 
@@ -17609,10 +17691,14 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         assert!(stopped.event == Some(Event::GangStepStopped) && stopped.collectives_drained && stopped.step_idx == Some(2));
         reg.yield_lender_vram(executor_api::YieldLenderVram { request_id: "req-ok".into(), stamp: st(3), lending_gpu: gpu.clone(), step_idx: 2 }, Arc::clone(&ws), Some(Arc::clone(&sink)));
         let y = rx.recv().unwrap();
-        assert_eq!((y.event, y.freed_vram_bytes, rx.recv().unwrap().event), (Some(Event::AckYielded), Some(4096), Some(Event::ResidencyReport)));
+        let y_rep = rx.recv().unwrap();
+        assert_eq!((y.event, y.freed_vram_bytes, y_rep.event), (Some(Event::AckYielded), Some(4096), Some(Event::ResidencyReport)));
+        assert!(y_rep.gpu_residency.first().is_some_and(|g| !g.quiescent && !g.varena_poisoned));
         reg.restore_lender(executor_api::RestoreLender { request_id: "req-ok".into(), stamp: st(3), lending_gpu: gpu.clone(), host_ram_credit_bytes: None }, Arc::clone(&ws), Some(Arc::clone(&sink)));
         let r = rx.recv().unwrap();
-        assert_eq!((r.event, r.restore_ok, rx.recv().unwrap().event), (Some(Event::LenderRestored), Some(true), Some(Event::ResidencyReport)));
+        let r_rep = rx.recv().unwrap();
+        assert_eq!((r.event, r.restore_ok, r_rep.event), (Some(Event::LenderRestored), Some(true), Some(Event::ResidencyReport)));
+        assert!(r_rep.gpu_residency.first().is_some_and(|g| !g.quiescent && !g.varena_poisoned));
         reg.resume_gang(executor_api::ResumeGang { request_id: "req-ok".into(), stamp: st(3), step_idx: 2 }, Arc::clone(&ws), Some(Arc::clone(&sink)));
         assert_eq!(rx.recv().unwrap().event, Some(Event::GangResumed));
         w.join().unwrap(); reg.unregister("req-ok");
