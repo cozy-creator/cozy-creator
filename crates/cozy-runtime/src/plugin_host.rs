@@ -2306,10 +2306,12 @@ mod tests {
                 "flux3-klein",
                 "generate_turbo",
                 &json!({
-                    "prompt": "a portrait matching the reference",
+                    "prompt": {
+                        "text": "a portrait matching <ref>",
+                        "references": { "ref": "ref0" }
+                    },
                     "width": 512,
-                    "height": 512,
-                    "references": ["ref0"]
+                    "height": 512
                 }),
                 &meta,
             )

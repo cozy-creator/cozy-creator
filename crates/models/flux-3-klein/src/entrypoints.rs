@@ -765,6 +765,8 @@ fn prepare_klein(
             )
         }
         "generate_turbo" => {
+            let width_opt = take_wire_field(&mut norm, "generate_turbo", "width", &[])?;
+            let height_opt = take_wire_field(&mut norm, "generate_turbo", "height", &[])?;
             let parsed = GenerateTurboInput::from_wire_value(norm.clone())?;
             let GenerateTurboInputFields {
                 prompt, aspect_ratio, megapixels, seed, steps, boxes, regions, prompt_drafting,
@@ -774,11 +776,13 @@ fn prepare_klein(
                     prompt, aspect_ratio, megapixels, seed, steps, boxes, regions, prompt_drafting,
                     guidance: None, negative_prompt: None,
                 },
-                RenderOpts { turbo: true, ..Default::default() },
+                RenderOpts { width_opt, height_opt, turbo: true, ..Default::default() },
                 norm,
             )
         }
         "image" => {
+            let width_opt = take_wire_field(&mut norm, "image", "width", &[])?;
+            let height_opt = take_wire_field(&mut norm, "image", "height", &[])?;
             let parsed = ImageInput::from_wire_value(norm.clone())?;
             let ImageInputFields {
                 prompt, turbo, aspect_ratio, megapixels, seed, boxes, regions, prompt_drafting,
@@ -788,7 +792,7 @@ fn prepare_klein(
                     prompt, aspect_ratio, megapixels: Some(megapixels as f64), seed, steps: None,
                     boxes, regions, prompt_drafting, guidance: None, negative_prompt: None,
                 },
-                RenderOpts { turbo, ..Default::default() },
+                RenderOpts { width_opt, height_opt, turbo, ..Default::default() },
                 norm,
             )
         }
