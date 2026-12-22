@@ -11,6 +11,7 @@ pub mod cuda_backend;
 mod cuda_bind;
 pub mod executor;
 pub mod graph;
+pub mod graphlets;
 pub mod kernels;
 pub mod planner;
 
@@ -29,6 +30,10 @@ pub use graph::{
     PrecisionEffects, PrecisionMismatch, PrecisionReq, SlotId, Sparsity, SparsityMask, StateDecl,
     StateId, StateKind, StateUse, TensorDesc, ValId, ValueInfo, WeightEncoding, WeightFidelity,
     WeightFidelityMask, WeightRef,
+};
+pub use graphlets::{
+    DEFAULT_GRAPHLET_CACHE_CAP, GraphletKey, ScheduleSegment, digest_pinned_vas,
+    digest_ring_slot_vas, digest_staged_offsets, partition_schedule_into_segments,
 };
 pub use kernels::{
     CandidateRejection, DTypeMask, EncodingMatch, ExecTarget, HeadDimConstraint, KERNEL_TABLE,
