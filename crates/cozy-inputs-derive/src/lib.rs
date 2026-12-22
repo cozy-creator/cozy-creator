@@ -9,6 +9,7 @@
 #![deny(unreachable_pub)]
 
 mod attrs;
+mod bindings;
 mod codegen;
 mod entrypoint;
 mod types;
@@ -22,6 +23,17 @@ use syn::{DeriveInput, ItemFn, parse_macro_input};
 pub fn derive_model_inputs(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     match codegen::expand_model_inputs(input) {
+        Ok(tokens) => tokens.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
+/// Derive `strassen::prelude::Bindings` (and `StateBindings` when all fields are owned) for a
+/// named or tuple record (`API-REVISION` A5 & A6).
+#[proc_macro_derive(Bindings, attributes(bindings))]
+pub fn derive_bindings(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    match bindings::expand_bindings(input) {
         Ok(tokens) => tokens.into(),
         Err(err) => err.to_compile_error().into(),
     }

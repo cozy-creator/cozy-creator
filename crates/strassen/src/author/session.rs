@@ -27,8 +27,8 @@ use crate::exec::graph::{GraphFingerprint, OpGraph, TensorDesc, ValId};
 use crate::exec::kernels::ExecTarget;
 use crate::exec::planner::{HardwareBudget, PlanLadder, ResidencyMode};
 use crate::exec::tensor_store::{
-    BoundExecOutput, DeviceTensorId, DeviceTensorStore, ExecInput, ExecOutputBinding, StateSlot,
-    StateSlotId,
+    BoundExecOutput, DeviceTensorId, DeviceTensorStore, ExecInput, ExecOutputBinding,
+    SliceUndoRegion, StateSlot, StateSlotId,
 };
 use crate::v1::engine::Engine;
 
@@ -269,6 +269,35 @@ impl AuthorSession {
         next: DeviceTensorId,
     ) -> AuthorResult<StateSlot> {
         Ok(self.backend.commit_state(slot_id, next)?)
+    }
+
+    pub fn commit_state_group(
+        &mut self,
+        updates: &[(StateSlotId, u64, DeviceTensorId)],
+        optional_output: Option<DeviceTensorId>,
+    ) -> AuthorResult<Vec<StateSlot>> {
+        Ok(self.backend.commit_state_group(updates, optional_output)?)
+    }
+
+    pub fn in_place_write_slice(
+        &mut self,
+        slot_id: StateSlotId,
+        expected_version: u64,
+        update: &DeviceTensorId,
+        axis_starts: &[usize],
+        max_unaliased_refs: usize,
+    ) -> AuthorResult<Option<SliceUndoRegion>> {
+        Ok(self.backend.in_place_write_slice(
+            slot_id,
+            expected_version,
+            update,
+            axis_starts,
+            max_unaliased_refs,
+        )?)
+    }
+
+    pub fn restore_undo_region(&mut self, undo: SliceUndoRegion) -> AuthorResult<()> {
+        Ok(self.backend.restore_undo_region(undo)?)
     }
 
     pub fn abort_state(

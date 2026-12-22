@@ -305,6 +305,37 @@ impl<'p> Value<'p> {
     pub const fn id(self) -> ValId {
         self.id
     }
+
+    #[inline]
+    pub(crate) const fn from_val_id(id: ValId) -> Self {
+        Self {
+            id,
+            _invariant: PhantomData,
+        }
+    }
+}
+
+/// Static or runtime-bound `i64` axis index for [`Ops::slice_at`] and [`Ops::write_slice`]
+/// (`API-REVISION` A5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Index<'g> {
+    Const(usize),
+    Bound(Value<'g>),
+}
+
+/// Crate-internal handle allowing [`crate::author::sampler::Step`] to append bound scalar/noise
+/// inputs into the active recording without exposing `GraphBuilder` publicly.
+#[derive(Clone, Copy)]
+pub(crate) struct InputRecorder<'p> {
+    sink: &'p (dyn RecordSink + 'p),
+    _invariant: PhantomData<fn(&'p ()) -> &'p ()>,
+}
+
+impl<'p> InputRecorder<'p> {
+    pub(crate) fn add_input(&self, name: &str, desc: TensorDesc) -> Value<'p> {
+        let id = self.sink.add_input(name, desc);
+        Value::from_val_id(id)
+    }
 }
 
 /// A state declaration belongs to one recording, just like a tensor value.
@@ -352,6 +383,7 @@ trait RecordSink {
     fn contains_weight(&self, slot: &str, key: &str) -> bool;
     fn has_slot(&self, slot: &str) -> bool;
     fn value_desc(&self, id: ValId) -> AuthorResult<TensorDesc>;
+    fn add_input(&self, name: &str, desc: TensorDesc) -> ValId;
     fn next_anon_id(&self) -> usize;
     fn block_enter(&self, name: String) -> BlockId;
     fn block_exit(&self, block: BlockId);
@@ -396,6 +428,13 @@ impl RecordSink for RecordState<'_> {
             .get(id.index())
             .cloned()
             .ok_or_else(|| AuthorError::Graph(GraphError::UnknownValue(id)))
+    }
+
+    fn add_input(&self, name: &str, desc: TensorDesc) -> ValId {
+        let mut inner = self.inner.borrow_mut();
+        let id = inner.builder.input(name, desc.clone());
+        inner.value_descs.push(desc);
+        id
     }
 
     fn next_anon_id(&self) -> usize {
@@ -653,6 +692,15 @@ impl<'p> Ops<'p> {
         let res = f(&child);
         self.sink.block_exit(bid);
         res
+    }
+
+    /// Borrow the crate-internal dynamic input recorder for `Step<'g>` tables and noise.
+    #[inline]
+    pub(crate) fn input_recorder(&self) -> InputRecorder<'p> {
+        InputRecorder {
+            sink: self.sink,
+            _invariant: PhantomData,
+        }
     }
 
     /// Current active weight slot name.
@@ -1776,9 +1824,66 @@ impl<'p> Ops<'p> {
         self.unary_ew("gelu", ElementwiseOp::Gelu, x)
     }
 
-    /// Elementwise scalar scaling `x * factor`.
+    /// Elementwise scalar scaling `x * factor` (structural constant literal).
     pub fn scale(&self, x: Value<'p>, factor: f32) -> AuthorResult<Value<'p>> {
         self.unary_ew("scale", ElementwiseOp::Scale(CanonicalF32::new(factor)), x)
+    }
+
+    /// Multiply `x` by a runtime-bound 1-element scalar value `s` without baking a constant into
+    /// the recorded graph fingerprint (`API-REVISION` A1).
+    ///
+    /// When `s` is `F32` and `x` is `Bf16`/`Fp16`, computes the multiply in `F32` and casts back
+    /// to preserve reference scalar precision.
+    pub fn scale_by(&self, x: Value<'p>, s: Value<'p>) -> AuthorResult<Value<'p>> {
+        let x_desc = self.desc(x)?;
+        let s_desc = self.desc(s)?;
+        let op_name = self.anon_op_name("scale_by");
+        if s_desc.numel()? != 1 {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!(
+                    "scale_by scalar must have 1 element, got shape {:?}",
+                    s_desc.shape
+                ),
+            });
+        }
+        if x_desc.numel()? == 0 {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!("scale_by input must be non-empty, got {:?}", x_desc.shape),
+            });
+        }
+        if x_desc.dtype == s_desc.dtype {
+            if !matches!(x_desc.dtype, DType::F32 | DType::Bf16 | DType::Fp16) {
+                return Err(AuthorError::InvalidShape {
+                    op: op_name,
+                    detail: format!("scale_by requires float dtype, got {}", x_desc.dtype),
+                });
+            }
+            let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+            let outs = self.sink.push_op(
+                op_name.clone(),
+                OpKind::Elementwise(ElementwiseOp::ScaleBy),
+                vec![x.id, s.id],
+                vec![(format!("{op_name}.out"), x_desc)],
+                prec,
+                &[],
+                &[],
+            );
+            return Ok(self.wrap_val(outs[0]));
+        }
+        if s_desc.dtype == DType::F32 && matches!(x_desc.dtype, DType::Bf16 | DType::Fp16) {
+            let x_f32 = self.cast(x, DType::F32)?;
+            let scaled = self.scale_by(x_f32, s)?;
+            return self.cast(scaled, x_desc.dtype);
+        }
+        Err(AuthorError::InvalidShape {
+            op: op_name,
+            detail: format!(
+                "scale_by incompatible dtypes: x={} vs s={}",
+                x_desc.dtype, s_desc.dtype
+            ),
+        })
     }
 
     /// Elementwise ReLU activation `max(x, 0)`.
@@ -2767,6 +2872,188 @@ impl<'p> Ops<'p> {
             OpKind::Slice { axis, start, len },
             vec![x.id],
             vec![(format!("{op_name}.out"), out_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// Contiguous slice along `axis` starting at a static or runtime-bound `i64` [`Index`]
+    /// covering `start..start + len` (`API-REVISION` A5).
+    pub fn slice_at(
+        &self,
+        x: Value<'p>,
+        axis: usize,
+        start: Index<'p>,
+        len: usize,
+    ) -> AuthorResult<Value<'p>> {
+        match start {
+            Index::Const(s) => self.slice(x, axis, s, len),
+            Index::Bound(start_val) => {
+                let x_desc = self.desc(x)?;
+                let idx_desc = self.desc(start_val)?;
+                let op_name = self.anon_op_name("slice_at");
+                if idx_desc.dtype != DType::I64 || idx_desc.numel()? != 1 {
+                    return Err(AuthorError::InvalidShape {
+                        op: op_name,
+                        detail: format!(
+                            "slice_at bound index must be 1-element I64, got {:?} {}",
+                            idx_desc.shape, idx_desc.dtype
+                        ),
+                    });
+                }
+                if axis >= x_desc.shape.len() {
+                    return Err(AuthorError::InvalidShape {
+                        op: op_name,
+                        detail: format!(
+                            "slice_at axis {axis} out of bounds for rank {}",
+                            x_desc.shape.len()
+                        ),
+                    });
+                }
+                if len > x_desc.shape[axis] {
+                    return Err(AuthorError::InvalidShape {
+                        op: op_name,
+                        detail: format!(
+                            "slice_at len {len} exceeds axis {axis} length {}",
+                            x_desc.shape[axis]
+                        ),
+                    });
+                }
+                let mut out_shape = x_desc.shape.clone();
+                out_shape[axis] = len;
+                let out_desc = TensorDesc::new(out_shape, x_desc.dtype, x_desc.layout);
+                let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+                let outs = self.sink.push_op(
+                    op_name.clone(),
+                    OpKind::SliceAt { axis, len },
+                    vec![x.id, start_val.id],
+                    vec![(format!("{op_name}.out"), out_desc)],
+                    prec,
+                    &[],
+                    &[],
+                );
+                Ok(self.wrap_val(outs[0]))
+            }
+        }
+    }
+
+    /// Write `update` into a sub-region of `base` specified by `(axis, start)` pairs, returning
+    /// the updated tensor with `base`'s shape/dtype/layout (`API-REVISION` A5).
+    ///
+    /// When applied directly to an unaliased [`crate::prelude::State`] value inside
+    /// `Request::advance`, the runtime performs the update in place with an undo copy sized only
+    /// to `update`.
+    pub fn write_slice(
+        &self,
+        base: Value<'p>,
+        at: &[(usize, Index<'p>)],
+        update: Value<'p>,
+    ) -> AuthorResult<Value<'p>> {
+        let base_desc = self.desc(base)?;
+        let upd_desc = self.desc(update)?;
+        let op_name = self.anon_op_name("write_slice");
+        if base_desc.dtype != upd_desc.dtype {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!(
+                    "write_slice dtype mismatch: base={} update={}",
+                    base_desc.dtype, upd_desc.dtype
+                ),
+            });
+        }
+        if base_desc.shape.len() != upd_desc.shape.len() {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!(
+                    "write_slice rank mismatch: base={:?} update={:?}",
+                    base_desc.shape, upd_desc.shape
+                ),
+            });
+        }
+        let rank = base_desc.shape.len();
+        let mut seen = vec![false; rank];
+        let mut axes = Vec::with_capacity(at.len());
+        let mut const_starts = Vec::with_capacity(at.len());
+        let mut inputs = Vec::with_capacity(2 + at.len());
+        inputs.push(base.id);
+        inputs.push(update.id);
+        for &(axis, idx) in at {
+            if axis >= rank {
+                return Err(AuthorError::InvalidShape {
+                    op: op_name,
+                    detail: format!("write_slice axis {axis} out of bounds for rank {rank}"),
+                });
+            }
+            if std::mem::replace(&mut seen[axis], true) {
+                return Err(AuthorError::InvalidShape {
+                    op: op_name,
+                    detail: format!("write_slice duplicate axis {axis}"),
+                });
+            }
+            if upd_desc.shape[axis] > base_desc.shape[axis] {
+                return Err(AuthorError::InvalidShape {
+                    op: op_name,
+                    detail: format!(
+                        "write_slice update axis {axis} len {} > base {}",
+                        upd_desc.shape[axis], base_desc.shape[axis]
+                    ),
+                });
+            }
+            axes.push(axis);
+            match idx {
+                Index::Const(s) => {
+                    let end = s.checked_add(upd_desc.shape[axis]).ok_or_else(|| {
+                        AuthorError::InvalidShape {
+                            op: op_name.clone(),
+                            detail: "write_slice start + len overflow".to_owned(),
+                        }
+                    })?;
+                    if end > base_desc.shape[axis] {
+                        return Err(AuthorError::InvalidShape {
+                            op: op_name,
+                            detail: format!(
+                                "write_slice [{s}..{end}) exceeds axis {axis} length {}",
+                                base_desc.shape[axis]
+                            ),
+                        });
+                    }
+                    const_starts.push(Some(s));
+                }
+                Index::Bound(v) => {
+                    let v_desc = self.desc(v)?;
+                    if v_desc.dtype != DType::I64 || v_desc.numel()? != 1 {
+                        return Err(AuthorError::InvalidShape {
+                            op: op_name,
+                            detail: format!(
+                                "write_slice bound index must be 1-element I64, got {:?} {}",
+                                v_desc.shape, v_desc.dtype
+                            ),
+                        });
+                    }
+                    const_starts.push(None);
+                    inputs.push(v.id);
+                }
+            }
+        }
+        for (ax, &is_sliced) in seen.iter().enumerate() {
+            if !is_sliced && upd_desc.shape[ax] != base_desc.shape[ax] {
+                return Err(AuthorError::InvalidShape {
+                    op: op_name,
+                    detail: format!(
+                        "write_slice unsliced axis {ax} mismatch: base={} update={}",
+                        base_desc.shape[ax], upd_desc.shape[ax]
+                    ),
+                });
+            }
+        }
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::WriteSlice { axes, const_starts },
+            inputs,
+            vec![(format!("{op_name}.out"), base_desc)],
             prec,
             &[],
             &[],

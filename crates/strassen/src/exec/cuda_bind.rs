@@ -62,6 +62,8 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "cuda_backend::elementwise" => (OpTag::Elementwise, DENSE),
         "cast" => (OpTag::Cast, DENSE),
         "copy_strided" if matches!(tag, OpTag::Reshape | OpTag::Slice) => (tag, ANY),
+        "cuda_backend::slice_at" => (OpTag::SliceAt, ANY),
+        "cuda_backend::write_slice" => (OpTag::WriteSlice, ANY),
         "cuda_backend::concat" => (OpTag::Concat, ANY),
         "cuda_backend::pad" => (OpTag::Pad, ANY),
         "cuda_backend::upsample_nearest_2x" => (OpTag::UpsampleNearest2x, ANY),
@@ -776,6 +778,23 @@ fn check_operands(
             check_weight(weight, x.dtype, out_channels * per_out)?;
             check_weights(&[bias.as_ref()], x.dtype, *out_channels)
         }
+        OpKind::Elementwise(ElementwiseOp::ScaleBy) => {
+            arity(ins, outs, 2, 1)?;
+            same(ins[0], outs[0], "scale_by output")?;
+            let n = numel(ins[0])?;
+            ensure(n > 0 && i32::try_from(n).is_ok(), || {
+                format!("scale_by element count {n} must be in 1..=i32::MAX")
+            })?;
+            ensure(
+                ins[1].numel().ok() == Some(1) && ins[1].dtype == ins[0].dtype,
+                || {
+                    format!(
+                        "scale_by scalar must be 1-element {}, got {:?} {}",
+                        ins[0].dtype, ins[1].shape, ins[1].dtype
+                    )
+                },
+            )
+        }
         OpKind::Elementwise(ElementwiseOp::Add | ElementwiseOp::Sub | ElementwiseOp::Mul) => {
             arity(ins, outs, 2, 1)?;
             // The kernels read both operands with the output's element count: no broadcast.
@@ -1211,6 +1230,92 @@ fn check_operands(
                 },
             )?;
             same(ins[0], outs[0], "AIM output")
+        }
+        OpKind::SliceAt { axis, len } => {
+            arity(ins, outs, 2, 1)?;
+            ensure(
+                ins[1].dtype == DType::I64 && ins[1].numel().ok() == Some(1),
+                || {
+                    format!(
+                        "slice_at index must be 1-element I64, got {:?} {}",
+                        ins[1].shape, ins[1].dtype
+                    )
+                },
+            )?;
+            ensure(*axis < ins[0].shape.len() && *len <= ins[0].shape[*axis], || {
+                format!(
+                    "slice_at axis={axis} len={len} out of bounds for {:?}",
+                    ins[0].shape
+                )
+            })?;
+            let mut expect = ins[0].shape.clone();
+            expect[*axis] = *len;
+            shaped(outs[0], Some(&expect), ins[0].dtype, "slice_at output")
+        }
+        OpKind::WriteSlice { axes, const_starts } => {
+            ensure(axes.len() == const_starts.len(), || {
+                "write_slice axes/const_starts length mismatch".to_owned()
+            })?;
+            let bound_count = const_starts.iter().filter(|s| s.is_none()).count();
+            arity(ins, outs, 2 + bound_count, 1)?;
+            same(ins[0], outs[0], "write_slice output")?;
+            let (base, update) = (ins[0], ins[1]);
+            ensure(
+                base.dtype == update.dtype && base.shape.len() == update.shape.len(),
+                || {
+                    format!(
+                        "write_slice base {:?} {} incompatible with update {:?} {}",
+                        base.shape, base.dtype, update.shape, update.dtype
+                    )
+                },
+            )?;
+            let rank = base.shape.len();
+            let mut sliced = vec![false; rank];
+            for (&ax, &st) in axes.iter().zip(const_starts.iter()) {
+                ensure(ax < rank && !std::mem::replace(&mut sliced[ax], true), || {
+                    format!("write_slice invalid or duplicate axis {ax} for rank {rank}")
+                })?;
+                ensure(update.shape[ax] <= base.shape[ax], || {
+                    format!(
+                        "write_slice update axis {ax} len {} > base {}",
+                        update.shape[ax], base.shape[ax]
+                    )
+                })?;
+                if let Some(s) = st {
+                    ensure(
+                        s.checked_add(update.shape[ax])
+                            .is_some_and(|end| end <= base.shape[ax]),
+                        || {
+                            format!(
+                                "write_slice const range {s}..+{} exceeds base axis {ax} len {}",
+                                update.shape[ax], base.shape[ax]
+                            )
+                        },
+                    )?;
+                }
+            }
+            for (ax, &is_sliced) in sliced.iter().enumerate() {
+                if !is_sliced {
+                    ensure(update.shape[ax] == base.shape[ax], || {
+                        format!(
+                            "write_slice unsliced axis {ax} mismatch: {} vs {}",
+                            update.shape[ax], base.shape[ax]
+                        )
+                    })?;
+                }
+            }
+            for bound in &ins[2..] {
+                ensure(
+                    bound.dtype == DType::I64 && bound.numel().ok() == Some(1),
+                    || {
+                        format!(
+                            "write_slice bound index must be 1-element I64, got {:?} {}",
+                            bound.shape, bound.dtype
+                        )
+                    },
+                )?;
+            }
+            Ok(())
         }
         // Slice and concat bounds are refused at record time by `Net`; markers and transfers
         // touch no operands.

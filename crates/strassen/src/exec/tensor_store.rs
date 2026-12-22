@@ -120,6 +120,114 @@ pub struct StateSlot {
     pub version: u64,
 }
 
+/// Undo backup covering ONLY the overwritten sub-region of an in-place `write_slice` state
+/// transition (`API-REVISION` A5 / P13), restored automatically if the group commit aborts.
+pub struct SliceUndoRegion {
+    pub(crate) slot_id: StateSlotId,
+    pub(crate) target: DeviceTensorId,
+    pub(crate) runs: Vec<(usize, usize, usize)>,
+    pub(crate) saved_cpu: Option<Vec<u8>>,
+    #[cfg(feature = "cuda")]
+    pub(crate) saved_cuda: Option<DeviceBuf>,
+}
+
+impl SliceUndoRegion {
+    /// Owning state slot whose sub-region was saved.
+    #[inline]
+    pub fn slot_id(&self) -> StateSlotId {
+        self.slot_id
+    }
+
+    /// Total bytes backed up for undo (equal to the written slice, never the whole ring buffer).
+    #[inline]
+    pub fn undo_bytes(&self) -> usize {
+        self.runs.iter().map(|&(_, _, len)| len).sum()
+    }
+}
+
+/// Compute contiguous `(dst_byte_offset, src_byte_offset, byte_len)` copy runs for writing
+/// `update_shape` into `base_shape` at per-axis start offsets `axis_starts` (length == rank).
+pub(crate) fn compute_write_slice_runs(
+    base_shape: &[usize],
+    update_shape: &[usize],
+    axis_starts: &[usize],
+    elem_bytes: usize,
+    context: &str,
+) -> Result<Vec<(usize, usize, usize)>, ExecError> {
+    if base_shape.len() != update_shape.len() || base_shape.len() != axis_starts.len() {
+        return Err(ExecError::Backend {
+            context: context.to_owned(),
+            detail: format!(
+                "write_slice rank mismatch: base={base_shape:?} update={update_shape:?} starts={axis_starts:?}"
+            ),
+        });
+    }
+    let rank = base_shape.len();
+    for a in 0..rank {
+        let end = axis_starts[a]
+            .checked_add(update_shape[a])
+            .ok_or_else(|| ExecError::Backend {
+                context: context.to_owned(),
+                detail: format!("write_slice axis {a} offset overflow"),
+            })?;
+        if end > base_shape[a] {
+            return Err(ExecError::Backend {
+                context: context.to_owned(),
+                detail: format!(
+                    "write_slice axis {a} range {}..{end} out of bounds for dim {}",
+                    axis_starts[a], base_shape[a]
+                ),
+            });
+        }
+    }
+    if update_shape.contains(&0) {
+        return Ok(Vec::new());
+    }
+    let mut split = rank;
+    while split > 0
+        && update_shape[split - 1] == base_shape[split - 1]
+        && axis_starts[split - 1] == 0
+    {
+        split -= 1;
+    }
+    let outer_rank = split.saturating_sub(1);
+    let inner_elems: usize = update_shape[outer_rank..].iter().product();
+    let run_bytes = inner_elems * elem_bytes;
+
+    let mut base_strides = vec![1usize; rank];
+    let mut upd_strides = vec![1usize; rank];
+    for a in (0..rank.saturating_sub(1)).rev() {
+        base_strides[a] = base_strides[a + 1] * base_shape[a + 1];
+        upd_strides[a] = upd_strides[a + 1] * update_shape[a + 1];
+    }
+
+    let outer_count: usize = update_shape[..outer_rank].iter().product();
+    let mut runs = Vec::with_capacity(outer_count);
+    let mut coords = vec![0usize; outer_rank];
+    let tail_dst_base = if outer_rank < rank {
+        axis_starts[outer_rank] * base_strides[outer_rank]
+    } else {
+        0
+    };
+    for _ in 0..outer_count {
+        let mut dst_elem = tail_dst_base;
+        let mut src_elem = 0usize;
+        for a in 0..outer_rank {
+            dst_elem += (axis_starts[a] + coords[a]) * base_strides[a];
+            src_elem += coords[a] * upd_strides[a];
+        }
+        runs.push((dst_elem * elem_bytes, src_elem * elem_bytes, run_bytes));
+        for a in (0..outer_rank).rev() {
+            coords[a] += 1;
+            if coords[a] < update_shape[a] {
+                break;
+            }
+            coords[a] = 0;
+        }
+    }
+    Ok(runs)
+}
+
 enum TensorBacking {
     #[cfg(feature = "cuda")]
     CudaDevice(DeviceBuf),
@@ -502,6 +610,266 @@ impl DeviceTensorStore {
             let _ = self.release_tensor(&old);
         }
         Ok(updated)
+    }
+
+    /// Atomically validate and publish a coupled group of state slots against their expected
+    /// versions plus an optional co-published output tensor (`cr-444` Spec #3, `API-REVISION` A5).
+    ///
+    /// Every slot lookup, duplicate check, expected-version check, descriptor/byte-length check,
+    /// and optional output validation runs BEFORE any slot is mutated or any prior handle is
+    /// released. If any check fails, ZERO slots advance and ZERO handles are released.
+    pub fn commit_state_group(
+        &mut self,
+        updates: &[(StateSlotId, u64, DeviceTensorId)],
+        optional_output: Option<DeviceTensorId>,
+    ) -> Result<Vec<StateSlot>, ExecError> {
+        // Phase 1: pure read-only prevalidation (fallible, zero mutation).
+        for (i, &(slot_id, expected_version, ref next)) in updates.iter().enumerate() {
+            if updates[..i].iter().any(|&(prev_id, _, _)| prev_id == slot_id) {
+                return Err(ExecError::InvalidTensorBinding {
+                    context: "commit_state_group".to_owned(),
+                    detail: format!("duplicate state slot {} in coupled commit", slot_id.0),
+                });
+            }
+            let prior = self.state_slot(slot_id)?;
+            if prior.version != expected_version {
+                return Err(ExecError::InvalidTensorBinding {
+                    context: "commit_state_group".to_owned(),
+                    detail: format!(
+                        "stale state version {expected_version} != current {} for slot {}",
+                        prior.version, slot_id.0
+                    ),
+                });
+            }
+            self.validate_handle(
+                next,
+                Some(&prior.current.desc),
+                Some(prior.current.byte_len),
+                "commit_state_group",
+            )?;
+        }
+        if let Some(ref out_dev) = optional_output {
+            self.validate_handle(out_dev, None, None, "commit_state_group_output")?;
+        }
+
+        // Phase 2: infallible atomic publication across the entire coupled group.
+        let mut olds = Vec::with_capacity(updates.len());
+        let mut committed = Vec::with_capacity(updates.len());
+        for &(slot_id, _, ref next) in updates {
+            let slot = self.states.get_mut(&slot_id).expect("validated in phase 1");
+            let old = std::mem::replace(&mut slot.current, next.clone());
+            slot.version = slot.version.saturating_add(1);
+            olds.push((old, slot.current.id));
+            committed.push(slot.clone());
+        }
+        for (old, new_id) in olds {
+            if old.id != new_id || self.refcount(&old).unwrap_or(0) > 1 {
+                let _ = self.release_tensor(&old);
+            }
+        }
+        Ok(committed)
+    }
+
+    /// Apply an in-place sub-region update directly to a resident unaliased CPU state slot,
+    /// saving ONLY the overwritten region bytes into a [`SliceUndoRegion`] (`API-REVISION` A5).
+    ///
+    /// Returns `Ok(None)` when the slot is externally aliased (`refcount > max_unaliased_refs`)
+    /// so callers preserve immutable snapshot semantics via copy-on-write instead.
+    pub fn in_place_write_slice_cpu(
+        &mut self,
+        slot_id: StateSlotId,
+        expected_version: u64,
+        update: &DeviceTensorId,
+        axis_starts: &[usize],
+        max_unaliased_refs: usize,
+    ) -> Result<Option<SliceUndoRegion>, ExecError> {
+        let prior = self.state_slot(slot_id)?;
+        if prior.version != expected_version {
+            return Err(ExecError::InvalidTensorBinding {
+                context: "in_place_write_slice_cpu".to_owned(),
+                detail: format!(
+                    "stale state version {expected_version} != current {}",
+                    prior.version
+                ),
+            });
+        }
+        if self.refcount(&prior.current)? > max_unaliased_refs || update.id == prior.current.id {
+            return Ok(None);
+        }
+        self.validate_handle(update, None, None, "in_place_write_slice_cpu")?;
+        if update.desc.dtype != prior.current.desc.dtype {
+            return Err(ExecError::InvalidTensorBinding {
+                context: "in_place_write_slice_cpu".to_owned(),
+                detail: format!(
+                    "update dtype {} != state dtype {}",
+                    update.desc.dtype, prior.current.desc.dtype
+                ),
+            });
+        }
+        let runs = compute_write_slice_runs(
+            &prior.current.desc.shape,
+            &update.desc.shape,
+            axis_starts,
+            prior.current.desc.dtype.byte_size(),
+            "in_place_write_slice_cpu",
+        )?;
+        let (update_bytes, _) = self.read_cpu_or_restore(update, &update.desc)?;
+        let (base_bytes_arc, _) = self.read_cpu_or_restore(&prior.current, &prior.current.desc)?;
+        drop(base_bytes_arc);
+
+        let entry = self.entries.get_mut(&prior.current.id).expect("validated");
+        let TensorBacking::CpuResident(ref mut arc) = entry.backing else {
+            return Ok(None);
+        };
+        let Some(base_mut) = Arc::get_mut(arc) else {
+            return Ok(None);
+        };
+        let total_undo: usize = runs.iter().map(|&(_, _, len)| len).sum();
+        let mut saved = vec![0u8; total_undo];
+        let mut cursor = 0usize;
+        for &(dst_off, src_off, len) in &runs {
+            saved[cursor..cursor + len].copy_from_slice(&base_mut[dst_off..dst_off + len]);
+            base_mut[dst_off..dst_off + len]
+                .copy_from_slice(&update_bytes[src_off..src_off + len]);
+            cursor += len;
+        }
+        Ok(Some(SliceUndoRegion {
+            slot_id,
+            target: prior.current,
+            runs,
+            saved_cpu: Some(saved),
+            #[cfg(feature = "cuda")]
+            saved_cuda: None,
+        }))
+    }
+
+    /// Restore a CPU [`SliceUndoRegion`] after an aborted state group commit.
+    pub fn restore_undo_region_cpu(&mut self, undo: SliceUndoRegion) -> Result<(), ExecError> {
+        let Some(saved) = undo.saved_cpu else {
+            return Ok(());
+        };
+        self.validate_handle(&undo.target, None, None, "restore_undo_region_cpu")?;
+        let entry = self.entries.get_mut(&undo.target.id).expect("validated");
+        let TensorBacking::CpuResident(ref mut arc) = entry.backing else {
+            return Err(ExecError::Backend {
+                context: "restore_undo_region_cpu".to_owned(),
+                detail: "target backing is no longer CpuResident".to_owned(),
+            });
+        };
+        let base_mut = Arc::make_mut(arc);
+        let mut cursor = 0usize;
+        for &(dst_off, _, len) in &undo.runs {
+            base_mut[dst_off..dst_off + len].copy_from_slice(&saved[cursor..cursor + len]);
+            cursor += len;
+        }
+        Ok(())
+    }
+
+    /// CUDA counterpart of [`Self::in_place_write_slice_cpu`]: allocates undo scratch sized ONLY
+    /// to `update.byte_len()`, saves the overwritten region, and copies `update` directly into
+    /// the resident device buffer.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn in_place_write_slice_cuda(
+        &mut self,
+        cuda: &CudaEngineInner,
+        slot_id: StateSlotId,
+        expected_version: u64,
+        update: &DeviceTensorId,
+        axis_starts: &[usize],
+        max_unaliased_refs: usize,
+    ) -> Result<Option<SliceUndoRegion>, ExecError> {
+        let prior = self.state_slot(slot_id)?;
+        if prior.version != expected_version {
+            return Err(ExecError::InvalidTensorBinding {
+                context: "in_place_write_slice_cuda".to_owned(),
+                detail: format!(
+                    "stale state version {expected_version} != current {}",
+                    prior.version
+                ),
+            });
+        }
+        if self.refcount(&prior.current)? > max_unaliased_refs || update.id == prior.current.id {
+            return Ok(None);
+        }
+        self.validate_handle(update, None, None, "in_place_write_slice_cuda")?;
+        if update.desc.dtype != prior.current.desc.dtype {
+            return Err(ExecError::InvalidTensorBinding {
+                context: "in_place_write_slice_cuda".to_owned(),
+                detail: format!(
+                    "update dtype {} != state dtype {}",
+                    update.desc.dtype, prior.current.desc.dtype
+                ),
+            });
+        }
+        let runs = compute_write_slice_runs(
+            &prior.current.desc.shape,
+            &update.desc.shape,
+            axis_starts,
+            prior.current.desc.dtype.byte_size(),
+            "in_place_write_slice_cuda",
+        )?;
+        let (base_ptr, upd_ptr) = {
+            let base_entry = self.lookup_entry(&prior.current, "in_place_write_slice_cuda")?;
+            let upd_entry = self.lookup_entry(update, "in_place_write_slice_cuda")?;
+            match (&base_entry.backing, &upd_entry.backing) {
+                (TensorBacking::CudaDevice(b), TensorBacking::CudaDevice(u)) => (b.ptr(), u.ptr()),
+                _ => return Ok(None),
+            }
+        };
+        let total_undo: usize = runs.iter().map(|&(_, _, len)| len).sum();
+        let alloc_len = if total_undo == 0 {
+            0
+        } else {
+            total_undo.max(256)
+        };
+        let undo_buf = DeviceBuf::alloc_on_stream(
+            cuda.driver_arc(),
+            cuda.device(),
+            alloc_len,
+            cuda.compute_stream(),
+        )
+        .map_err(|e| map_cuda_store_err("in_place_write_slice_undo_alloc", alloc_len as u64, e))?;
+        let mut cursor = 0u64;
+        for &(dst_off, src_off, len) in &runs {
+            cuda.dtod_async(undo_buf.ptr() + cursor, base_ptr + dst_off as u64, len)
+                .map_err(|e| map_cuda_store_err("in_place_write_slice_save_undo", len as u64, e))?;
+            cuda.dtod_async(base_ptr + dst_off as u64, upd_ptr + src_off as u64, len)
+                .map_err(|e| map_cuda_store_err("in_place_write_slice_apply", len as u64, e))?;
+            cursor += len as u64;
+        }
+        Ok(Some(SliceUndoRegion {
+            slot_id,
+            target: prior.current,
+            runs,
+            saved_cpu: None,
+            saved_cuda: Some(undo_buf),
+        }))
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn restore_undo_region_cuda(
+        &mut self,
+        cuda: &CudaEngineInner,
+        undo: SliceUndoRegion,
+    ) -> Result<(), ExecError> {
+        let Some(undo_buf) = undo.saved_cuda else {
+            return self.restore_undo_region_cpu(undo);
+        };
+        let entry = self.lookup_entry(&undo.target, "restore_undo_region_cuda")?;
+        let TensorBacking::CudaDevice(ref base_buf) = entry.backing else {
+            return Err(ExecError::Backend {
+                context: "restore_undo_region_cuda".to_owned(),
+                detail: "target backing is no longer CudaDevice".to_owned(),
+            });
+        };
+        let base_ptr = base_buf.ptr();
+        let mut cursor = 0u64;
+        for &(dst_off, _, len) in &undo.runs {
+            cuda.dtod_async(base_ptr + dst_off as u64, undo_buf.ptr() + cursor, len)
+                .map_err(|e| map_cuda_store_err("restore_undo_region_cuda", len as u64, e))?;
+            cursor += len as u64;
+        }
+        Ok(())
     }
 
     pub fn abort_state(&mut self, slot_id: StateSlotId, tentative_outputs: &[DeviceTensorId]) -> Result<StateSlot, ExecError> {

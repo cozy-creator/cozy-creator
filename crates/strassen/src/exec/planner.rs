@@ -29,8 +29,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::exec::graph::{
-    BlockId, GraphFingerprint, Layout, NodeId, OpGraph, OpKind, OpNode, SlotId, TensorDesc,
-    ValId, WeightRef,
+    BlockId, ElementwiseOp, GraphFingerprint, Layout, NodeId, OpGraph, OpKind, OpNode, SlotId,
+    TensorDesc, ValId, WeightRef,
 };
 use crate::exec::kernels::{
     ExecTarget, KernelChoice, PlanError, resolve_workspaces, select_kernels_for_graph,
@@ -589,18 +589,18 @@ fn checked_mul_u64(a: u64, b: u64, ctx: &str) -> Result<u64, PlanError> {
 /// Returns `true` when `op` is physically row-independent and can be lowered into a real
 /// tiled `TileInputRead -> ComputeNode -> TileOutputWrite` sequence over the leading row dimension.
 pub fn op_is_physically_row_stripeable(op: &OpKind) -> bool {
-    matches!(
-        op,
+    match op {
         OpKind::RmsNorm { .. }
-            | OpKind::LayerNorm { .. }
-            | OpKind::Linear { .. }
-            | OpKind::SiluMul
-            | OpKind::Elementwise(_)
-            | OpKind::Cast { .. }
-            | OpKind::WeightH2D { .. }
-            | OpKind::BlockEnter(_)
-            | OpKind::BlockExit(_)
-    )
+        | OpKind::LayerNorm { .. }
+        | OpKind::Linear { .. }
+        | OpKind::SiluMul
+        | OpKind::Cast { .. }
+        | OpKind::WeightH2D { .. }
+        | OpKind::BlockEnter(_)
+        | OpKind::BlockExit(_) => true,
+        OpKind::Elementwise(ew) => !matches!(ew, ElementwiseOp::ScaleBy),
+        _ => false,
+    }
 }
 
 /// If `graph` can be physically row-tiled (every op row-independent, zero mutable states, every

@@ -639,6 +639,65 @@ impl LiveExecBackend {
         Ok(slot)
     }
 
+    pub fn commit_state_group(
+        &mut self,
+        updates: &[(StateSlotId, u64, DeviceTensorId)],
+        optional_output: Option<DeviceTensorId>,
+    ) -> Result<Vec<StateSlot>, ExecError> {
+        let slots = self
+            .tensor_store
+            .commit_state_group(updates, optional_output)?;
+        self.sync_tensor_store_stats();
+        Ok(slots)
+    }
+
+    pub fn in_place_write_slice(
+        &mut self,
+        slot_id: StateSlotId,
+        expected_version: u64,
+        update: &DeviceTensorId,
+        axis_starts: &[usize],
+        max_unaliased_refs: usize,
+    ) -> Result<Option<crate::exec::tensor_store::SliceUndoRegion>, ExecError> {
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda() {
+            let cuda = self
+                .engine
+                .cuda_inner()
+                .map_err(|e| map_strassen_err("in_place_write_slice", update.byte_len(), e))?;
+            return self.tensor_store.in_place_write_slice_cuda(
+                cuda,
+                slot_id,
+                expected_version,
+                update,
+                axis_starts,
+                max_unaliased_refs,
+            );
+        }
+        self.tensor_store.in_place_write_slice_cpu(
+            slot_id,
+            expected_version,
+            update,
+            axis_starts,
+            max_unaliased_refs,
+        )
+    }
+
+    pub fn restore_undo_region(
+        &mut self,
+        undo: crate::exec::tensor_store::SliceUndoRegion,
+    ) -> Result<(), ExecError> {
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda() {
+            let cuda = self
+                .engine
+                .cuda_inner()
+                .map_err(|e| map_strassen_err("restore_undo_region", undo.undo_bytes() as u64, e))?;
+            return self.tensor_store.restore_undo_region_cuda(cuda, undo);
+        }
+        self.tensor_store.restore_undo_region_cpu(undo)
+    }
+
     pub fn abort_state(&mut self, slot_id: StateSlotId, tentative_outputs: &[DeviceTensorId]) -> Result<StateSlot, ExecError> {
         let slot = self.tensor_store.abort_state(slot_id, tentative_outputs)?;
         self.sync_tensor_store_stats();
@@ -5224,6 +5283,23 @@ impl LiveExecBackend {
                         })?;
                         cv.mul_elementwise(out_desc.dtype, a_ptr, b_ptr, out_ptr, numel, stream)
                     }
+                    ElementwiseOp::ScaleBy => {
+                        let s_ptr = ptr_of(&input_slices[1].1)?;
+                        let cv = cuda.conv_vae_ops().ok_or_else(|| ExecError::Backend {
+                            context: node.name.clone(),
+                            detail: "CUDA ScaleBy requires conv_vae ops".to_owned(),
+                        })?;
+                        cv.mul_spatial_gate_nchw(
+                            out_desc.dtype,
+                            a_ptr,
+                            s_ptr,
+                            out_ptr,
+                            1,
+                            numel,
+                            1,
+                            stream,
+                        )
+                    }
                     ElementwiseOp::Silu => match out_desc.dtype {
                         DType::Bf16 => cuda.ops().silu_bf16(a_ptr, out_ptr, numel as i64, stream),
                         DType::Fp16 => cuda.ops().silu_f16(a_ptr, out_ptr, numel as i64, stream),
@@ -5343,6 +5419,100 @@ impl LiveExecBackend {
                     )
                     .map_err(|e| map_strassen_err(&node.name, 0, e))
                 }
+            }
+            OpKind::SliceAt { axis, len } => {
+                let in_desc = input_descs[0];
+                let mut raw = [0u8; 8];
+                arena
+                    .download_at_sync(input_slices[1].1.offset as usize, &mut raw, stream)
+                    .map_err(|e| map_strassen_err(&node.name, 8, e))?;
+                let start_i64 = i64::from_le_bytes(raw);
+                let in_axis = in_desc.shape[*axis];
+                let start = usize::try_from(start_i64).map_err(|_| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: format!("slice_at negative start {start_i64}"),
+                })?;
+                let end = start.checked_add(*len).ok_or_else(|| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: format!("slice_at start {start} + len {len} overflow"),
+                })?;
+                if end > in_axis {
+                    return Err(ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: format!(
+                            "slice_at [{start}..{end}) out of bounds for axis {axis} len {in_axis}"
+                        ),
+                    });
+                }
+                let elem_bytes = in_desc.dtype.byte_size();
+                let outer: usize = in_desc.shape[..*axis].iter().product();
+                let inner: usize = in_desc.shape[*axis + 1..].iter().product();
+                let src_ptr = ptr_of(&input_slices[0].1)?;
+                let dst_ptr = ptr_of(&output_slices[0].1)?;
+                let row_width_bytes = (*len) * inner * elem_bytes;
+                let src_pitch = in_axis * inner * elem_bytes;
+                let src_x_bytes = start * inner * elem_bytes;
+                if outer == 1 {
+                    cuda.dtod_async(dst_ptr, src_ptr + src_x_bytes as u64, row_width_bytes)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))
+                } else {
+                    cuda.memcpy_2d_dtod_async(
+                        dst_ptr,
+                        row_width_bytes,
+                        0,
+                        src_ptr,
+                        src_pitch,
+                        src_x_bytes,
+                        row_width_bytes,
+                        outer,
+                    )
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))
+                }
+            }
+            OpKind::WriteSlice { axes, const_starts } => {
+                let base_desc = input_descs[0];
+                let upd_desc = input_descs[1];
+                let base_ptr = ptr_of(&input_slices[0].1)?;
+                let upd_ptr = ptr_of(&input_slices[1].1)?;
+                let dst_ptr = ptr_of(&output_slices[0].1)?;
+                cuda.dtod_async(dst_ptr, base_ptr, input_slices[0].1.len as usize)
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                let mut axis_starts = vec![0usize; base_desc.shape.len()];
+                let mut bound_cursor = 2usize;
+                for (&ax, &st) in axes.iter().zip(const_starts.iter()) {
+                    let s = match st {
+                        Some(v) => v,
+                        None => {
+                            let mut raw = [0u8; 8];
+                            arena
+                                .download_at_sync(
+                                    input_slices[bound_cursor].1.offset as usize,
+                                    &mut raw,
+                                    stream,
+                                )
+                                .map_err(|e| map_strassen_err(&node.name, 8, e))?;
+                            bound_cursor += 1;
+                            let v = i64::from_le_bytes(raw);
+                            usize::try_from(v).map_err(|_| ExecError::Backend {
+                                context: node.name.clone(),
+                                detail: format!("write_slice negative start {v} on axis {ax}"),
+                            })?
+                        }
+                    };
+                    axis_starts[ax] = s;
+                }
+                let runs = crate::exec::tensor_store::compute_write_slice_runs(
+                    &base_desc.shape,
+                    &upd_desc.shape,
+                    &axis_starts,
+                    base_desc.dtype.byte_size(),
+                    &node.name,
+                )?;
+                for (dst_off, src_off, len) in runs {
+                    cuda.dtod_async(dst_ptr + dst_off as u64, upd_ptr + src_off as u64, len)
+                        .map_err(|e| map_strassen_err(&node.name, len as u64, e))?;
+                }
+                Ok(())
             }
             OpKind::Concat { axis } => {
                 let out_desc = output_descs[0];
@@ -7344,6 +7514,15 @@ impl LiveExecBackend {
                         ElementwiseOp::Sigmoid => exec_sigmoid_f64(f64::from(a)) as f32,
                         ElementwiseOp::TwoSigmoid => (2.0 * exec_sigmoid_f64(f64::from(a))) as f32,
                         ElementwiseOp::GeluErf => gelu_erf(a),
+                        ElementwiseOp::ScaleBy => {
+                            let s = read_elem_f32(
+                                &self.cpu_arena,
+                                input_slices[1].1.offset as usize,
+                                0,
+                                input_descs[1].dtype,
+                            )?;
+                            a * s
+                        }
                     };
                     write_elem_f32(&mut self.cpu_arena, out_off, i, out_desc.dtype, v)?;
                 }
@@ -7395,6 +7574,99 @@ impl LiveExecBackend {
                     let dst_off = dst_base + (o * (*len) * inner) * elem_bytes;
                     self.cpu_arena
                         .copy_within(src_off..src_off + copy_bytes, dst_off);
+                }
+                Ok(())
+            }
+            OpKind::SliceAt { axis, len } => {
+                let in_desc = input_descs[0];
+                let idx_off = input_slices[1].1.offset as usize;
+                let raw: [u8; 8] = self
+                    .cpu_arena
+                    .get(idx_off..idx_off + 8)
+                    .and_then(|s| s.try_into().ok())
+                    .ok_or_else(|| ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: "slice_at bound index out of arena bounds".to_owned(),
+                    })?;
+                let start_i64 = i64::from_le_bytes(raw);
+                let in_axis = in_desc.shape[*axis];
+                let start = usize::try_from(start_i64).map_err(|_| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: format!("slice_at negative start {start_i64}"),
+                })?;
+                let end = start.checked_add(*len).ok_or_else(|| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: format!("slice_at start {start} + len {len} overflow"),
+                })?;
+                if end > in_axis {
+                    return Err(ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: format!(
+                            "slice_at [{start}..{end}) out of bounds for axis {axis} len {in_axis}"
+                        ),
+                    });
+                }
+                let elem_bytes = in_desc.dtype.byte_size();
+                let outer: usize = in_desc.shape[..*axis].iter().product();
+                let inner: usize = in_desc.shape[*axis + 1..].iter().product();
+                let src_base = input_slices[0].1.offset as usize;
+                let dst_base = output_slices[0].1.offset as usize;
+                let copy_bytes = (*len) * inner * elem_bytes;
+                for o in 0..outer {
+                    let src_off = src_base + ((o * in_axis + start) * inner) * elem_bytes;
+                    let dst_off = dst_base + (o * (*len) * inner) * elem_bytes;
+                    self.cpu_arena
+                        .copy_within(src_off..src_off + copy_bytes, dst_off);
+                }
+                Ok(())
+            }
+            OpKind::WriteSlice { axes, const_starts } => {
+                let base_desc = input_descs[0];
+                let upd_desc = input_descs[1];
+                let base_off = input_slices[0].1.offset as usize;
+                let base_len = input_slices[0].1.len as usize;
+                let upd_off = input_slices[1].1.offset as usize;
+                let dst_off_root = output_slices[0].1.offset as usize;
+                self.cpu_arena
+                    .copy_within(base_off..base_off + base_len, dst_off_root);
+                let mut axis_starts = vec![0usize; base_desc.shape.len()];
+                let mut bound_cursor = 2usize;
+                for (&ax, &st) in axes.iter().zip(const_starts.iter()) {
+                    let s = match st {
+                        Some(v) => v,
+                        None => {
+                            let idx_off = input_slices[bound_cursor].1.offset as usize;
+                            bound_cursor += 1;
+                            let raw: [u8; 8] = self
+                                .cpu_arena
+                                .get(idx_off..idx_off + 8)
+                                .and_then(|s| s.try_into().ok())
+                                .ok_or_else(|| ExecError::Backend {
+                                    context: node.name.clone(),
+                                    detail: "write_slice bound index out of arena bounds"
+                                        .to_owned(),
+                                })?;
+                            let v = i64::from_le_bytes(raw);
+                            usize::try_from(v).map_err(|_| ExecError::Backend {
+                                context: node.name.clone(),
+                                detail: format!("write_slice negative start {v} on axis {ax}"),
+                            })?
+                        }
+                    };
+                    axis_starts[ax] = s;
+                }
+                let runs = crate::exec::tensor_store::compute_write_slice_runs(
+                    &base_desc.shape,
+                    &upd_desc.shape,
+                    &axis_starts,
+                    base_desc.dtype.byte_size(),
+                    &node.name,
+                )?;
+                for (dst_off, src_off, len) in runs {
+                    self.cpu_arena.copy_within(
+                        upd_off + src_off..upd_off + src_off + len,
+                        dst_off_root + dst_off,
+                    );
                 }
                 Ok(())
             }

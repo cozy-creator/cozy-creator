@@ -32,16 +32,19 @@ pub mod exec;
 pub mod prelude;
 pub mod toolkit;
 
+#[doc(hidden)]
+pub use author::facade::__bindings_private;
 pub use author::{
-    AdapterOverlay, AuthorError, AuthorResult, AuthorSession, CancelToken, CheckpointMount,
-    CheckpointWeightStore, Child, ChildDispatcher, ChildWaitPermit, Children, CompiledForward,
-    ComputeHost, ContractBuilder, ContractWeight, DiffusionRunConfig, ExecReceipt, FitMismatch,
-    FitReport, GateMode, Guidance, HostTensor, LocalComputeHost, MemoryWeightResolver, NdRope,
-    NdRopeTables, Net, NormKind, NtkByParts, Operation, Ops, PendingChild, PermitReleaseGuard,
-    Request, RequestSpec, RopeAxisSpec, RopeLayout, Sampler, SamplerKind, StepBranch, StepInfo,
-    TargetInfo, Tiled2dConfig, Value, WEIGHT_CONTRACT_SCHEMA_VERSION, WeightContract, WeightMeta,
-    WeightResolver, WeightSlot, check_header_fit, check_lora_fit, default_quantizable,
-    derive_weight_contract_from_graphs, run_diffusion_loop, run_tiled_2d,
+    AdapterOverlay, AuthorError, AuthorResult, AuthorSession, Branches, CancelToken,
+    CheckpointMount, CheckpointWeightStore, Child, ChildDispatcher, ChildWaitPermit, Children,
+    CompiledForward, ComputeHost, ContractBuilder, ContractWeight, DiffusionRunConfig, ExecReceipt,
+    FitMismatch, FitReport, GateMode, Grid, Guidance, Guided, HostTensor, Index, Interval,
+    LocalComputeHost, MemoryWeightResolver, NdRope, NdRopeTables, Net, NoiseKey, NoiseSpec,
+    NoiseStream, NormKind, NtkByParts, Operation, Ops, PendingChild, PermitReleaseGuard,
+    Prediction, Preds, Request, RequestSpec, Rng, RopeAxisSpec, RopeLayout, Sampler, SamplerKind,
+    Step, StepInfo, TargetInfo, Tiled2dConfig, Truncation, Value, WEIGHT_CONTRACT_SCHEMA_VERSION,
+    WeightContract, WeightMeta, WeightResolver, WeightSlot, check_header_fit, check_lora_fit,
+    default_quantizable, derive_weight_contract_from_graphs, run_diffusion_loop, run_tiled_2d,
 };
 #[doc(hidden)]
 pub use cozy_plugin_spec;
@@ -52,8 +55,9 @@ pub use exec::{
     EngineDenseLoraGpuBaker, ExecInput, ExecOutputBinding, ExecTarget, GpuCostProfile, GpuSkuKey,
     GraphBuilder, H2dTransferKind, HardwareBudget, LiveBackendConfig, LiveBackendStats,
     LiveExecBackend, OomStepDownRunner, OpGraph, PinnedDmaConfig, PinnedDmaRing, PlanLadder,
-    ResidencyMode, StagePrefetchItem, StagePrefetchPolicy, StagePrefetchQueue, StagePrefetchReport,
-    StateSlot, StateSlotId, default_cost_profile_path, execute_plan_with_bindings,
+    ResidencyMode, SliceUndoRegion, StagePrefetchItem, StagePrefetchPolicy, StagePrefetchQueue,
+    StagePrefetchReport, StateSlot, StateSlotId, default_cost_profile_path,
+    execute_plan_with_bindings,
 };
 pub use toolkit::{
     VMM_PAGE_GRANULARITY_BYTES, diffusion, graph_cache, noise, quant_cache, round_up_vmm_page,

@@ -79,20 +79,32 @@
 //!     req.advance(&mut s, &c, |_, (v, _), _| Ok(v)).await
 //! }
 //! ```
+//!
+//! 11. `borrowed_state` — [`Request::state`] rejects borrowed `&Tensor<'r>` (`cr-444` Spec #3, `API-REVISION` A5):
+//! ```compile_fail
+//! use strassen::prelude::*;
+//! async fn bad<'r>(req: &mut Request<'r>, x: Tensor<'r>) -> Result<()> {
+//!     let _s = req.state(&x).await?;
+//!     Ok(())
+//! }
+//! ```
 
 #![forbid(unsafe_code)]
 
-pub use cozy_inputs_derive::{ModelInputs, entrypoint};
+pub use cozy_inputs_derive::{Bindings, ModelInputs, entrypoint};
 
 pub use crate::author::child::{CancelToken, Child, Children, Operation};
 pub use crate::author::facade::{
-    Bindings, Canvas, EntrypointDescriptor, Image, IntoNoiseSpec, Prompt, Request, Seed, State,
-    Steps, Tensor,
+    Bindings, Canvas, Conditioning, EntrypointDescriptor, Image, IntoNoiseSpec, Pending, Prompt,
+    Request, Seed, State, StateBindings, Steps, Tensor,
 };
 pub use crate::author::host_tensor::HostTensor;
-pub use crate::author::net::{AuthorError, AuthorResult, Ops, Value, WeightSlot};
+pub use crate::author::net::{AuthorError, AuthorResult, Index, Ops, Value, WeightSlot};
 pub use crate::author::rope::{NdRope, NdRopeTables, NtkByParts, RopeAxisSpec, RopeLayout};
-pub use crate::author::sampler::{Guidance, Sampler, SamplerKind, StepBranch, StepInfo};
+pub use crate::author::sampler::{
+    Branches, Grid, Guidance, Guided, Interval, NoiseKey, NoiseSpec, NoiseStream, Prediction,
+    Preds, Rng, Sampler, SamplerKind, Step, StepInfo, Truncation,
+};
 pub use crate::exec::graph::{DType, GateMode, Layout, NormKind, TensorDesc};
 
 /// Author-facing result alias matching [`Ops`] and [`Request`] (`cr-434`).

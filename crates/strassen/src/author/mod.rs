@@ -43,8 +43,8 @@ pub use host_tensor::{
     HostTensor, decode_graph_outputs, validate_graph_inputs, validate_graph_inputs_map,
 };
 pub use net::{
-    AuthorError, AuthorResult, BiasMode, MemoryWeightResolver, Net, Ops, State, Value, WeightMeta,
-    WeightResolver, WeightSlot,
+    AuthorError, AuthorResult, BiasMode, Index, MemoryWeightResolver, Net, Ops, State, Value,
+    WeightMeta, WeightResolver, WeightSlot,
 };
 pub use pipeline::compile_plan_for;
 pub use pipeline::{
@@ -55,7 +55,8 @@ pub use pipeline::{
 };
 pub use rope::{NdRope, NdRopeTables, NtkByParts, RopeAxisSpec, RopeLayout};
 pub use sampler::{
-    ApgState, Dpm2mState, Guidance, Sampler, SamplerKind, StepBranch, StepInfo, UniPcDeviceState,
+    ApgState, Branches, Dpm2mState, Grid, Guidance, Guided, Interval, NoiseKey, NoiseSpec,
+    NoiseStream, Prediction, Preds, Rng, Sampler, SamplerKind, Step, StepInfo, Truncation,
     UniPcState, apply_guidance_f32, cfg_zero_star_scale_f32, flow_match_shifted, karras_sigmas,
     log_snr, step_dpm_2m_f32, step_euler_f32, step_heun_f32, step_unipc_f32,
 };
