@@ -240,8 +240,19 @@ impl Core {
             },
             Event::ResidencyReport { gpu, worker_incarnation, residency } => if let Some(r) = self.gpus.get_mut(&gpu).filter(|r| r.incarnation == worker_incarnation) {
                 (r.nvml_free, r.reclaimable, r.pinned, r.nccl_comm, r.host_used) = (Some(residency.nvml_free_bytes), residency.varena_reclaimable_bytes, residency.varena_pinned_bytes, residency.nccl_comm_bytes, residency.host_ram_used_bytes);
-                r.busy_report_received = matches!(r.state, GpuState::Busy { .. });
+                r.busy_report_received = matches!(r.state, GpuState::Busy { .. }) && !residency.quiescent;
                 r.warm_models = residency.resident_models.into_iter().filter(|m| m.tier == ResidencyTier::Gpu && !m.construction.is_empty()).map(|m| m.construction).collect();
+                self.pump(at, &mut cmds);
+            },
+            Event::NvmlFreeUpdated { gpu, worker_incarnation, nvml_free_bytes, clear_reclaimable } => if let Some(r) = self.gpus.get_mut(&gpu).filter(|r| r.incarnation == worker_incarnation) {
+                if let Some(free) = nvml_free_bytes {
+                    r.nvml_free = Some(free);
+                }
+                if clear_reclaimable && matches!(r.state, GpuState::Healthy { .. }) {
+                    r.reclaimable = 0;
+                    r.pinned = 0;
+                    r.warm_models.clear();
+                }
                 self.pump(at, &mut cmds);
             },
             Event::WarmModelsUpdated { gpu, worker_incarnation, warm_models } => if let Some(r) = self.gpus.get_mut(&gpu).filter(|r| r.incarnation == worker_incarnation) {
@@ -1340,7 +1351,7 @@ mod tests {
     #[test]
     fn live_exec_reclaimable_vmm_reuses_warm_gpu_and_post_evict_residency_unblocks_queue() {
         const MIB: u64 = 1 << 20;
-        let rep = |n: u32, free: u64, rec: u64, warm: Option<&str>| Event::ResidencyReport {
+        let rep = |n: u32, free: u64, rec: u64, host: u64, warm: Option<&str>| Event::ResidencyReport {
             gpu: gpu(n),
             worker_incarnation: 1,
             residency: GpuResidency {
@@ -1349,6 +1360,8 @@ mod tests {
                 worker_incarnation: 1,
                 nvml_free_bytes: free,
                 varena_reclaimable_bytes: rec,
+                host_ram_used_bytes: host,
+                quiescent: true,
                 resident_models: warm.into_iter().map(|m| ResidentModel {
                     construction: m.into(),
                     gpu: n,
@@ -1360,32 +1373,224 @@ mod tests {
         };
 
         // 1. 2x 12 GiB GPUs: GPU 0 holds flux3-klein LiveExecBackend (1.7 GiB free + 10.03 GiB
-        //    reclaimable VMM). Run #2 (same model, 10.5 GiB) must reuse warm GPU 0 instead of
-        //    spilling cold onto GPU 1, and Run #3 (different 10.5 GiB model) must admit cleanly
-        //    even when both idle GPUs hold warm 10.03 GiB models.
+        //    quiescent reclaimable VMM). Run #2 (same model, 10.5 GiB) must reuse warm GPU 0
+        //    instead of spilling cold onto GPU 1, and Run #3 (different 10.5 GiB model) must admit
+        //    cleanly even when both idle GPUs hold warm 10.03 GiB models.
         let mut c = boot(2, PairwiseTopology::PcieOnly, 12, 64);
-        let _ = c.apply(Tick(5), rep(0, 1760 * MIB, 10_270 * MIB, Some("flux3-klein")));
-        let _ = c.apply(Tick(5), rep(1, 11_800 * MIB, 0, None));
+        let _ = c.apply(Tick(5), rep(0, 1760 * MIB, 10_270 * MIB, 2 * GIB, Some("flux3-klein")));
+        let _ = c.apply(Tick(5), rep(1, 11_800 * MIB, 0, 0, None));
         let mut run2 = job(2, JobPriority::Normal, "flux3-klein", vec![1]);
         run2.per_rank_vram_bytes = 10_500 * MIB;
         let d2 = c.apply(Tick(10), Event::SubmitJob(run2));
         assert!(d2.iter().any(|cmd| matches!(cmd, Command::DispatchGangRank { job_id: JobId(2), gpu: g, .. } if *g == gpu(0))), "warm GPU 0 with reclaimable LiveExecBackend VMM must be reused: {d2:?}");
         let _ = c.apply(Tick(20), Event::JobFinished { job_id: JobId(2), ok: true, detail: String::new() });
-        let _ = c.apply(Tick(21), rep(1, 1760 * MIB, 10_066 * MIB, Some("flux3-klein")));
+        let _ = c.apply(Tick(21), rep(1, 1760 * MIB, 10_066 * MIB, 2 * GIB, Some("flux3-klein")));
         let mut run3 = job(3, JobPriority::Normal, "qwen-image-2.1", vec![1]);
         run3.per_rank_vram_bytes = 10_500 * MIB;
         assert_eq!(dispatched(&c.apply(Tick(22), Event::SubmitJob(run3))), vec![JobId(3)], "other model must not deadlock when idle GPUs report LiveExecBackend VMM reclaimable");
 
-        // 2. Post-evict ResidencyReport wakes queued runs stuck behind stale low free VRAM.
+        // 2a. `NvmlFreeUpdated { clear_reclaimable: false }` (standalone evict on idle GPU) updates
+        //     ONLY `nvml_free_bytes`, preserving newer worker residency fields (`reclaimable`,
+        //     `host_ram_used_bytes`, `warm_models`) while immediately waking queued runs.
+        let mut s = boot(1, PairwiseTopology::SingleGpu, 12, 64);
+        let _ = s.apply(Tick(5), rep(0, 1760 * MIB, 4000 * MIB, 3 * GIB, Some("flux3-klein")));
+        let mut j5 = job(5, JobPriority::Normal, "qwen-image-2.1", vec![1]);
+        j5.per_rank_vram_bytes = 10_500 * MIB;
+        assert!(s.apply(Tick(6), Event::SubmitJob(j5)).is_empty());
+        let d5 = s.apply(Tick(7), Event::NvmlFreeUpdated {
+            gpu: gpu(0),
+            worker_incarnation: 1,
+            nvml_free_bytes: Some(7000 * MIB),
+            clear_reclaimable: false,
+        });
+        assert_eq!(dispatched(&d5), vec![JobId(5)]);
+        let ov5 = &s.gpu_status_overlays()[&gpu(0)];
+        assert_eq!(
+            (ov5.nvml_free_bytes, ov5.varena_reclaimable_bytes, ov5.host_ram_used_bytes, ov5.warm_models.as_slice()),
+            (7000 * MIB, 4000 * MIB, 3 * GIB, &["flux3-klein".to_owned()][..]),
+            "nvml_free-only refresh must not clobber newer worker residency fields"
+        );
+
+        // 2b. `NvmlFreeUpdated { clear_reclaimable: true }` (confirmed post-evict refresh) clears
+        //     stale reclaimable/warm residency on `Healthy` GPUs, preserves `host_ram_used_bytes`,
+        //     wakes queued runs, and refuses to clear warm/reclaimable once a GPU is `Busy`.
         let mut q = boot(2, PairwiseTopology::PcieOnly, 12, 64);
-        let _ = q.apply(Tick(5), rep(0, 1760 * MIB, 160 * MIB, Some("flux3-klein")));
-        let _ = q.apply(Tick(5), rep(1, 1760 * MIB, 160 * MIB, Some("flux3-klein")));
+        let _ = q.apply(Tick(5), rep(0, 1760 * MIB, 160 * MIB, 2 * GIB, Some("flux3-klein")));
+        let _ = q.apply(Tick(5), rep(1, 1760 * MIB, 160 * MIB, 2 * GIB, Some("flux3-klein")));
         let mut j6 = job(6, JobPriority::Normal, "qwen-image-2.1", vec![1]);
         let mut j7 = job(7, JobPriority::Normal, "qwen-image-2.1", vec![1]);
         (j6.per_rank_vram_bytes, j7.per_rank_vram_bytes) = (10_500 * MIB, 10_500 * MIB);
         assert!(q.apply(Tick(10), Event::SubmitJob(j6)).is_empty());
         assert!(q.apply(Tick(11), Event::SubmitJob(j7)).is_empty());
-        assert_eq!(dispatched(&q.apply(Tick(12), rep(0, 11_800 * MIB, 0, None))), vec![JobId(6)]);
-        assert_eq!(dispatched(&q.apply(Tick(13), rep(1, 11_800 * MIB, 0, None))), vec![JobId(7)]);
+        assert_eq!(
+            dispatched(&q.apply(Tick(12), Event::NvmlFreeUpdated {
+                gpu: gpu(0),
+                worker_incarnation: 1,
+                nvml_free_bytes: Some(11_800 * MIB),
+                clear_reclaimable: true,
+            })),
+            vec![JobId(6)]
+        );
+        let ov0 = &q.gpu_status_overlays()[&gpu(0)];
+        assert_eq!(
+            (ov0.nvml_free_bytes, ov0.varena_reclaimable_bytes, ov0.host_ram_used_bytes),
+            (11_800 * MIB, 0, 2 * GIB)
+        );
+        assert!(ov0.warm_models.is_empty());
+        // GPU 0 is now `Busy` with Job 6; a subsequent quiescent Load report sets warm_models, and
+        // a late `NvmlFreeUpdated { clear_reclaimable: true }` while `Busy` must NOT wipe it.
+        let _ = q.apply(Tick(12), rep(0, 2000 * MIB, 9000 * MIB, 2 * GIB, Some("qwen-image-2.1")));
+        let _ = q.apply(Tick(13), Event::NvmlFreeUpdated {
+            gpu: gpu(0),
+            worker_incarnation: 1,
+            nvml_free_bytes: None,
+            clear_reclaimable: true,
+        });
+        let ov0_busy = &q.gpu_status_overlays()[&gpu(0)];
+        assert_eq!(ov0_busy.varena_reclaimable_bytes, 9000 * MIB);
+        assert_eq!(ov0_busy.warm_models, vec!["qwen-image-2.1".to_owned()]);
+        assert_eq!(
+            dispatched(&q.apply(Tick(14), Event::NvmlFreeUpdated {
+                gpu: gpu(1),
+                worker_incarnation: 1,
+                nvml_free_bytes: Some(11_800 * MIB),
+                clear_reclaimable: true,
+            })),
+            vec![JobId(7)]
+        );
+    }
+
+    #[test]
+    fn busy_gpu_ignores_quiescent_load_residency_report_for_tier1_coresidency() {
+        // Must-Fix 1 OOM repro on a 24 GiB GPU (FAILS on `ba6d8d1bca95` where `Load`'s
+        // `ResidencyReport` flipped `busy_report_received = true` while `GpuState::Busy`):
+        // Idle model A holds 10 GiB persistent VMM, 13 GiB NVML free. Job B (8 GiB) starts
+        // (`GpuState::Busy`), and its quiescent `Load` report arrives showing 13 GiB free +
+        // 10 GiB reclaimable (= 23 GiB). Because busy executor weights cannot be evicted while
+        // Job B runs, a 12 GiB interactive job MUST NOT be Tier-1 co-admitted into 13 GiB!
+        let mut c = boot(1, PairwiseTopology::SingleGpu, 24, 64);
+        let _ = c.apply(
+            Tick(5),
+            Event::ResidencyReport {
+                gpu: gpu(0),
+                worker_incarnation: 1,
+                residency: GpuResidency {
+                    gpu: gpu(0),
+                    local_ordinal: 0,
+                    worker_incarnation: 1,
+                    nvml_free_bytes: 13 * GIB,
+                    varena_reclaimable_bytes: 10 * GIB,
+                    quiescent: true,
+                    resident_models: vec![ResidentModel {
+                        construction: "model-a".into(),
+                        gpu: 0,
+                        tier: ResidencyTier::Gpu,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            },
+        );
+        let mut job_b = job(1, JobPriority::Normal, "model-b", vec![1]);
+        job_b.per_rank_vram_bytes = 8 * GIB;
+        assert_eq!(dispatched(&c.apply(Tick(10), Event::SubmitJob(job_b))), vec![JobId(1)]);
+
+        // Job B's `Command::Load` emits a quiescent `ResidencyReport` while GPU 0 is `Busy`.
+        let _ = c.apply(
+            Tick(11),
+            Event::ResidencyReport {
+                gpu: gpu(0),
+                worker_incarnation: 1,
+                residency: GpuResidency {
+                    gpu: gpu(0),
+                    local_ordinal: 0,
+                    worker_incarnation: 1,
+                    nvml_free_bytes: 13 * GIB,
+                    varena_reclaimable_bytes: 10 * GIB,
+                    quiescent: true,
+                    resident_models: vec![
+                        ResidentModel {
+                            construction: "model-a".into(),
+                            gpu: 0,
+                            tier: ResidencyTier::Gpu,
+                            ..Default::default()
+                        },
+                        ResidentModel {
+                            construction: "model-b".into(),
+                            gpu: 0,
+                            tier: ResidencyTier::Gpu,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+            },
+        );
+        let mut intr = job(2, JobPriority::Interactive, "qwen4", vec![1]);
+        intr.independent_borrower_path = true;
+        intr.per_rank_vram_bytes = 12 * GIB;
+        intr.concurrent_vram_bytes = 12 * GIB;
+        let co = c.apply(Tick(12), Event::SubmitJob(intr));
+        assert!(
+            co.is_empty() && c.coresident_job(&gpu(0)).is_none(),
+            "quiescent Load report while Busy MUST NOT co-admit 12 GiB interactive job into 13 GiB free: {co:?}"
+        );
+
+        // Once Job B finishes (`Healthy`), quiescent reclaimable (13 + 10 = 23 GiB) DOES admit
+        // the queued 12 GiB interactive job immediately.
+        let fin = c.apply(
+            Tick(20),
+            Event::JobFinished {
+                job_id: JobId(1),
+                ok: true,
+                detail: String::new(),
+            },
+        );
+        assert_eq!(dispatched(&fin), vec![JobId(2)]);
+
+        // On an 80 GiB GPU, a quiescent report arriving while `Busy` clears `busy_report_received`
+        // and disables `tier1_capable` even after a prior mid-invoke (`quiescent: false`) report.
+        let mut big = boot(1, PairwiseTopology::SingleGpu, 80, 128);
+        assert_eq!(
+            dispatched(&big.apply(Tick(10), Event::SubmitJob(job(10, JobPriority::Normal, "h3", vec![1])))),
+            vec![JobId(10)]
+        );
+        let _ = big.apply(
+            Tick(11),
+            Event::ResidencyReport {
+                gpu: gpu(0),
+                worker_incarnation: 1,
+                residency: GpuResidency {
+                    gpu: gpu(0),
+                    local_ordinal: 0,
+                    worker_incarnation: 1,
+                    nvml_free_bytes: 16 * GIB,
+                    varena_reclaimable_bytes: 20 * GIB,
+                    quiescent: false,
+                    ..Default::default()
+                },
+            },
+        );
+        assert!(big.gpu_status_overlays()[&gpu(0)].tier1_capable);
+        let _ = big.apply(
+            Tick(12),
+            Event::ResidencyReport {
+                gpu: gpu(0),
+                worker_incarnation: 1,
+                residency: GpuResidency {
+                    gpu: gpu(0),
+                    local_ordinal: 0,
+                    worker_incarnation: 1,
+                    nvml_free_bytes: 16 * GIB,
+                    varena_reclaimable_bytes: 20 * GIB,
+                    quiescent: true,
+                    ..Default::default()
+                },
+            },
+        );
+        assert!(
+            !big.gpu_status_overlays()[&gpu(0)].tier1_capable,
+            "quiescent report while Busy must clear busy_report_received and disable Tier-1 co-residency"
+        );
     }
 }

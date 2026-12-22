@@ -229,6 +229,16 @@ pub struct GpuResidency {
     pub host_ram_used_bytes: u64,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub resident_models: Vec<ResidentModel>,
+    /// `true` when emitted from a quiescent (between-invoke) executor point (`Load`, `Map`,
+    /// `Release`, post-`Invoke`) where `varena_reclaimable_bytes` includes full idle model
+    /// residency; `false` for live mid-invoke reports (`YieldLenderVram` / `RestoreLender`).
+    #[serde(skip_serializing_if = "is_false")]
+    pub quiescent: bool,
+    /// `true` when `varena::GpuMemoryManager::is_poisoned()` (or device CUDA poison) is latched
+    /// on this GPU, signalling `NodeScheduler` to kill and respawn the worker instead of
+    /// stranding the GPU queue.
+    #[serde(skip_serializing_if = "is_false")]
+    pub varena_poisoned: bool,
 }
 
 // --------------------------------------------------------------------------- commands
@@ -2259,22 +2269,49 @@ mod tests {
         // Option B residency report & gang preemption event frames round-trip cleanly.
         let res_frame = Frame {
             event: Some(Event::ResidencyReport),
-            gpu_residency: vec![GpuResidency {
-                gpu: PhysicalGpuId::new("GPU-1"),
-                local_ordinal: 1,
-                worker_incarnation: 5,
-                nvml_free_bytes: 20 << 30,
-                varena_reclaimable_bytes: 8 << 30,
-                varena_pinned_bytes: 4 << 30,
-                nccl_comm_bytes: 55 << 20,
-                host_ram_used_bytes: 12 << 30,
-                resident_models: vec![],
-            }],
+            gpu_residency: vec![
+                GpuResidency {
+                    gpu: PhysicalGpuId::new("GPU-1"),
+                    local_ordinal: 1,
+                    worker_incarnation: 5,
+                    nvml_free_bytes: 20 << 30,
+                    varena_reclaimable_bytes: 8 << 30,
+                    varena_pinned_bytes: 4 << 30,
+                    nccl_comm_bytes: 55 << 20,
+                    host_ram_used_bytes: 12 << 30,
+                    resident_models: vec![],
+                    quiescent: true,
+                    varena_poisoned: false,
+                },
+                GpuResidency {
+                    gpu: PhysicalGpuId::new("GPU-2"),
+                    local_ordinal: 2,
+                    worker_incarnation: 6,
+                    nvml_free_bytes: 1 << 30,
+                    varena_reclaimable_bytes: 0,
+                    varena_pinned_bytes: 0,
+                    nccl_comm_bytes: 0,
+                    host_ram_used_bytes: 0,
+                    resident_models: vec![],
+                    quiescent: false,
+                    varena_poisoned: true,
+                },
+            ],
             ..Frame::default()
         };
         let dec_res: Frame = serde_json::from_slice(&serde_json::to_vec(&res_frame).unwrap()).unwrap();
         assert_eq!(dec_res.event, Some(Event::ResidencyReport));
         assert_eq!(dec_res.gpu_residency, res_frame.gpu_residency);
+        assert!(dec_res.gpu_residency[0].quiescent && !dec_res.gpu_residency[0].varena_poisoned);
+        assert!(!dec_res.gpu_residency[1].quiescent && dec_res.gpu_residency[1].varena_poisoned);
+
+        // Legacy ResidencyReport JSON without `quiescent` or `varena_poisoned` defaults both to false.
+        let legacy_res: Frame = serde_json::from_slice(
+            br#"{"event":"residency_report","gpu_residency":[{"gpu":"GPU-0","local_ordinal":0,"worker_incarnation":1,"nvml_free_bytes":1024,"varena_reclaimable_bytes":0,"varena_pinned_bytes":0}]}"#,
+        )
+        .unwrap();
+        assert!(!legacy_res.gpu_residency[0].quiescent);
+        assert!(!legacy_res.gpu_residency[0].varena_poisoned);
     }
 
     #[test]

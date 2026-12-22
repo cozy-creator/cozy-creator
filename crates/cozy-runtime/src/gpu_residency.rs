@@ -1237,12 +1237,61 @@ pub(crate) fn try_reclaim_device_shortfall(
     }
 }
 
+/// Wait directly on any pending stream-fenced `PersistentPool` retirements after a zero-sync
+/// `trim_fast()`, unmapping freshly-dropped `LiveExecBackend` `DeviceBuf` slabs without invoking
+/// Rung-2 weight eviction or Rung-3 scratch / cuDNN / VAE warm-cache hooks.
+#[cfg(feature = "cuda")]
+fn try_reclaim_pending_persistent_on_manager(
+    mgr: &varena::GpuMemoryManager,
+) -> varena::Result<u64> {
+    let mut freed = mgr.trim_fast()? as u64;
+    if mgr.persistent_stats().pending_fence_bytes > 0 {
+        freed = freed.saturating_add(mgr.sync_pending_persistent_fences()? as u64);
+        freed = freed.saturating_add(mgr.trim_fast()? as u64);
+    }
+    Ok(freed)
+}
+
+/// Reclaim completed Rung-1 slabs and wait directly on pending stream-fenced `PersistentPool`
+/// retirements on `gpu_id` (used for partial `Command::Release` when sibling models stay warm).
+#[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+pub(crate) fn reclaim_pending_persistent_vram(gpu_id: i32) -> u64 {
+    #[cfg(feature = "cuda")]
+    {
+        if gpu_id < 0 {
+            return 0;
+        }
+        let Some(mgr) = varena::GpuMemoryManager::get(gpu_id) else {
+            return 0;
+        };
+        match try_reclaim_pending_persistent_on_manager(&mgr) {
+            Ok(freed) => freed,
+            Err(err) => {
+                tracing::warn!(
+                    gpu_id,
+                    error = %err,
+                    "varena pending persistent fence reclaim failed"
+                );
+                0
+            }
+        }
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = gpu_id;
+        0
+    }
+}
+
 /// Fallible bounded idle reclaim on `gpu_id` for explicit unload/quiesce paths without issuing a
 /// blind `reclaim(usize::MAX)` sweep that smashes cuDNN workspaces and `StepGraph` generations:
 /// 1. Runs Rung-1 zero-sync `trim_fast()` (completed `PersistentPool` frees + graph mempool).
-/// 2. If unpinned resident weight bytes or pending `PersistentPool` stream-fenced frees remain,
-///    runs shortfall-bounded `reclaim(...)` so idle weights and just-dropped `LiveExecBackend`
-///    `DeviceBuf` slabs are unmapped before reporting post-release residency.
+/// 2. If pending `PersistentPool` stream-fenced frees remain (e.g. just-dropped `LiveExecBackend`
+///    `DeviceBuf` slabs), waits directly on those individual fences off-lock via
+///    `sync_pending_persistent_fences()` followed by `trim_fast()` without triggering Rung 3's
+///    scratch / cuDNN / VAE hooks.
+/// 3. If unpinned resident weight bytes remain, runs shortfall-bounded `reclaim(unpinned_weights)`
+///    so Rung 2 evicts only idle unpinned weights without needlessly reaching Rung 3's cuDNN hook.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn try_reclaim_device_vram(gpu_id: i32) -> varena::Result<u64> {
     #[cfg(feature = "cuda")]
@@ -1253,13 +1302,11 @@ pub(crate) fn try_reclaim_device_vram(gpu_id: i32) -> varena::Result<u64> {
         let Some(mgr) = varena::GpuMemoryManager::get(gpu_id) else {
             return Ok(0);
         };
-        let mut freed = mgr.trim_fast()? as u64;
+        let mut freed = try_reclaim_pending_persistent_on_manager(&mgr)?;
         let st = mgr.stats();
         let unpinned_weights = st.weight_resident_bytes.saturating_sub(st.pinned_bytes);
-        let pending_persistent = mgr.persistent_stats().pending_fence_bytes;
-        let reclaim_target = unpinned_weights.saturating_add(pending_persistent);
-        if reclaim_target > 0 {
-            let report = mgr.reclaim(reclaim_target)?;
+        if unpinned_weights > 0 {
+            let report = mgr.reclaim(unpinned_weights)?;
             freed = freed.saturating_add(report.reclaimed_bytes as u64);
         }
         Ok(freed)

@@ -3679,3 +3679,93 @@ fn request_cancel_or_end_preserves_loop_prefix_cache_for_next_request() {
     }
     assert_eq!(mgr.stats().evictions, 0);
 }
+
+#[test]
+fn sync_pending_persistent_fences_unmaps_slabs_without_running_rung2_or_rung3() {
+    // 1. Happy path: pending `PersistentPool` retirement unmaps directly off-lock while sibling
+    //    `ScratchArena`, unpinned `WeightRegion`, and `HookPriority::WarmCache` stay intact.
+    {
+        let backend = Arc::new(MockBackend::new(0, 32 * MIB, 0));
+        backend.set_events_start_pending(true);
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+        let mgr_for_sync = Arc::clone(&mgr);
+        let sync_saw_unlocked = Arc::new(AtomicBool::new(false));
+        let sync_flag = Arc::clone(&sync_saw_unlocked);
+        backend.set_on_sync_event(move |_ev| {
+            assert!(
+                mgr_for_sync.state_is_unlocked(),
+                "sync_pending_persistent_fences must wait strictly off-lock"
+            );
+            sync_flag.store(true, Ordering::Release);
+        });
+
+        let log = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let warm_hook = Arc::new(RecordingHook {
+            name: "sibling_cudnn_cache",
+            priority: HookPriority::WarmCache,
+            freed_per_call: 4 * MIB,
+            log: Arc::clone(&log),
+            manager: Arc::clone(&mgr),
+            calls: AtomicUsize::new(0),
+        });
+        let _guard = mgr.register_hook(warm_hook.clone());
+
+        let arena = mgr.scratch_arena(8 * MIB).unwrap();
+        assert!(arena.ensure_mapped(2 * MIB).unwrap());
+        let src = Arc::new(MockWeightSource::new(0x55));
+        let region = mgr
+            .weight_region(2 * MIB, src, Some("sibling-weights"), None)
+            .unwrap();
+        #[allow(unsafe_code)]
+        let pin = unsafe { region.use_on(1) }.unwrap();
+        drop(pin);
+
+        let p = mgr.alloc_persistent(4 * MIB, 1).unwrap();
+        mgr.free_persistent(p, 1).unwrap();
+        assert_eq!(mgr.trim_fast().unwrap(), 0);
+        assert_eq!(mgr.persistent_stats().pending_fence_bytes, 4 * MIB);
+
+        let freed = mgr.sync_pending_persistent_fences().unwrap();
+        assert_eq!(freed, 4 * MIB);
+        assert!(sync_saw_unlocked.load(Ordering::Acquire));
+        assert_eq!(mgr.persistent_stats().pending_fence_bytes, 0);
+        assert_eq!(mgr.persistent_stats().mapped_bytes, 0);
+        assert_eq!(
+            warm_hook.calls.load(Ordering::Relaxed),
+            0,
+            "WarmCache (cuDNN/VAE) hooks must NOT run during direct persistent fence wait"
+        );
+        assert_eq!(
+            arena.mapped_bytes(),
+            2 * MIB,
+            "sibling ScratchArena must NOT be trimmed during direct persistent fence wait"
+        );
+        assert_eq!(
+            region.state(),
+            RegionState::Mapped,
+            "sibling WeightRegion must NOT be evicted during direct persistent fence wait"
+        );
+    }
+
+    // 2. Fence failure path: quarantines slab permanently, poisons manager, and propagates Err.
+    {
+        let backend = Arc::new(MockBackend::new(0, 16 * MIB, 0));
+        backend.set_events_start_pending(true);
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+        let p = mgr.alloc_persistent(2 * MIB, 1).unwrap();
+        mgr.free_persistent(p, 1).unwrap();
+
+        backend.set_fail_next_sync_event(Some(Error::DeviceFault {
+            operation: "cuEventSynchronize",
+            code: 700,
+        }));
+        let err = mgr
+            .sync_pending_persistent_fences()
+            .expect_err("sync_event failure must propagate");
+        assert!(matches!(err, Error::DeviceFault { code: 700, .. }));
+        assert!(mgr.is_poisoned());
+        assert_eq!(mgr.persistent_stats().quarantined_count, 1);
+        assert_eq!(mgr.persistent_stats().quarantined_bytes, 2 * MIB);
+        assert_eq!(backend.allocated_bytes(), 2 * MIB);
+    }
+}
