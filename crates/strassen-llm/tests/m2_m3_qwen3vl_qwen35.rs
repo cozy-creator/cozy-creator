@@ -251,8 +251,8 @@ mod user_pkg {
             )?)
             .await?;
 
-        let (k_t, v_t, logits_t) = req
-            .compute(&(ids_t, pos_t, h_prev_t), |ops, (ids_v, pos_v, h_prev_v)| {
+        let outs = req
+            .compute_many(&(ids_t, pos_t, h_prev_t), |ops, (ids_v, pos_v, h_prev_v)| {
                 let s = ops.slot(role)?;
                 let e_raw = s.embedding("token_embd", ids_v)?;
                 let e = s.reshape(e_raw, [1, seq_len, h])?;
@@ -360,14 +360,14 @@ mod user_pkg {
                 let h_out = rms(&s, head_norm, y)?;
                 let last_row = s.slice(h_out, 1, seq_len - 1, 1)?;
                 let logits = s.linear("output", last_row, cfg.vocab_size)?;
-                Ok((k_out, v_out, logits))
+                Ok(vec![k_out, v_out, logits])
             })
             .await?;
 
         Ok((
-            req.readback(&k_t).await?.to_f32()?,
-            req.readback(&v_t).await?.to_f32()?,
-            req.readback(&logits_t).await?.to_f32()?,
+            req.readback(&outs[0]).await?.to_f32()?,
+            req.readback(&outs[1]).await?.to_f32()?,
+            req.readback(&outs[2]).await?.to_f32()?,
         ))
     }
 
