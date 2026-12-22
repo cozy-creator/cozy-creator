@@ -75,11 +75,11 @@ use crate::cuda_ffi::{
     CuDevicePtr, DeviceBuf, DeviceMemView, GgmlFattnVecLaunch, GgmlRopeLaunch, PinnedHostBuf,
     SyncEvent,
 };
+#[cfg(feature = "cuda")]
+use crate::exec::delta_net::DeltaNetCudaPlan;
 use crate::exec::delta_net::{
     DeltaNetBatchInputs, DeltaNetSpec, RowMask, delta_net_forward_f32, stable_softplus_f32,
 };
-#[cfg(feature = "cuda")]
-use crate::exec::delta_net::DeltaNetCudaPlan;
 #[cfg(feature = "cuda")]
 use crate::v1::engine::CudaEngineInner;
 #[cfg(any(feature = "cuda", test))]
@@ -440,6 +440,25 @@ struct WarmGraphFastEntry {
 }
 
 #[cfg(feature = "cuda")]
+#[derive(Clone, Copy)]
+struct CachedActQuant {
+    is_fp8: bool,
+    x_ptr: CuDevicePtr,
+    x_end: CuDevicePtr,
+    m: usize,
+    k: usize,
+    q_ptr: CuDevicePtr,
+    scales_ptr: CuDevicePtr,
+    ws_end: CuDevicePtr,
+}
+
+#[cfg(feature = "cuda")]
+#[inline]
+fn cuda_ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+    a_start < b_end && b_start < a_end
+}
+
+#[cfg(feature = "cuda")]
 struct CudaExecState {
     // Declared first so pinned staging ring drains & frees before CUDA events/buffers (#5369).
     dma_ring: Option<PinnedDmaRing>,
@@ -458,6 +477,9 @@ struct CudaExecState {
     graphlets: GraphletCache,
     last_residency_mode: Option<ResidencyMode>,
     cached_i64_scalars: std::sync::Mutex<BTreeMap<ValId, i64>>,
+    /// Deduplicates identical `int8_rotate_quantize` / `fp8_quantize` across sibling linears
+    /// reading the same unchanged activation slice (e.g. Q/K/V and MLP gate/up).
+    last_act_quant: std::sync::Mutex<Option<CachedActQuant>>,
     /// Persistent 64 KiB pinned host staging buffer for zero-sync async H2D of tiny scalar/id
     /// graph inputs before CUDA Graph replay (`cr-445`).
     scalar_staging: Option<PinnedHostBuf>,
@@ -486,6 +508,7 @@ impl CudaExecState {
             graphlets: GraphletCache::default(),
             last_residency_mode: None,
             cached_i64_scalars: std::sync::Mutex::new(BTreeMap::new()),
+            last_act_quant: std::sync::Mutex::new(None),
             scalar_staging: None,
             scalar_staging_cursor: 0,
             direct_device_input_ptrs: BTreeMap::new(),
@@ -1523,19 +1546,16 @@ impl LiveExecBackend {
         build_ordered: bool,
     ) -> Result<BoundExecOutput, ExecError> {
         // Zero-overhead warm CUDA Graph replay fast path: when the exact graph fingerprint,
-        // prepared generation, pinned-weight epoch, arena VA, and direct-VA KV buffer pointers
-        // match the last verified captured graph (and all outputs are host-readback with zero
-        // device-copy inputs), skip redundant `verify_schedule` + `prepare` + SHA-256 layout
-        // hashing + 311-entry pinned VA map reconstruction!
-        let all_host_outputs = output_bindings
-            .values()
-            .all(|b| matches!(b, ExecOutputBinding::Host));
+        // prepared generation, pinned-weight epoch, arena VA, and direct-VA buffer pointers match
+        // the last verified captured graph, skip redundant `verify_schedule` + `prepare` + SHA-256
+        // layout hashing + 300-entry pinned VA map reconstruction (supporting both LLM host I/O
+        // and device-bound diffusion loops with stream-ordered DtoD I/O!).
         let mut fast_direct_va_hash: u64 = 0xcbf29ce484222325;
-        let mut fast_inputs_ok = all_host_outputs && !self.cost_tracker.is_enabled();
+        let mut fast_inputs_ok = !self.cost_tracker.is_enabled();
         if fast_inputs_ok {
             for &inp_val in &graph.inputs {
                 match inputs.get(&inp_val) {
-                    Some(ExecInput::Host(_)) => {}
+                    Some(ExecInput::Host(_)) | Some(ExecInput::Device(_)) => {}
                     Some(ExecInput::DeviceDirect(handle)) => {
                         if let Some(desc) = graph.value_desc(inp_val)
                             && let Some(slice) = plan.arena.value_slices.get(&inp_val)
@@ -1580,12 +1600,25 @@ impl LiveExecBackend {
             });
             if let Some((slot_idx, check_receipt)) = fast_hit {
                 super::cancel::check()?;
+                self.validate_bound_inputs(graph, plan, inputs)?;
                 self.begin_run_telemetry();
+                self.prepare_device_outputs(graph, plan, output_bindings)?;
                 let allocs_before = self.allocations_since_ready();
                 for &inp_val in &graph.inputs {
-                    if let Some(ExecInput::Host(bytes)) = inputs.get(&inp_val) {
-                        let slice = &plan.arena.value_slices[&inp_val];
-                        self.write_input(slice, bytes)?;
+                    let slice = &plan.arena.value_slices[&inp_val];
+                    match &inputs[&inp_val] {
+                        ExecInput::Host(bytes) => self.write_input(slice, bytes)?,
+                        ExecInput::Device(handle) => {
+                            let desc =
+                                graph
+                                    .value_desc(inp_val)
+                                    .ok_or_else(|| ExecError::Backend {
+                                        context: format!("input {inp_val}"),
+                                        detail: "missing value descriptor".to_owned(),
+                                    })?;
+                            self.copy_device_input(slice, desc, handle)?;
+                        }
+                        ExecInput::DeviceDirect(_) => {}
                     }
                 }
                 {
@@ -2238,52 +2271,65 @@ impl LiveExecBackend {
         start_op: usize,
         end_op: usize,
     ) -> Result<(), ExecError> {
-        for op in &plan.schedule[start_op..end_op] {
-            if let ScheduleOp::ComputeNode {
-                node_id,
-                kernel_id,
-                input_slices,
-                output_slices,
-                workspace_slice,
-                weight_slot,
-                ..
-            } = op
-            {
-                let node = graph.node(*node_id).ok_or_else(|| ExecError::Backend {
-                    context: format!("node {node_id}"),
-                    detail: "node missing from graph".to_owned(),
-                })?;
-                let mut input_descs = Vec::with_capacity(node.inputs.len());
-                for &val_id in &node.inputs {
-                    input_descs.push(graph.value_desc(val_id).ok_or_else(|| {
-                        ExecError::Backend {
-                            context: format!("node {node_id} input {val_id}"),
-                            detail: "value desc missing".to_owned(),
-                        }
-                    })?);
-                }
-                let mut output_descs = Vec::with_capacity(node.outputs.len());
-                for &val_id in &node.outputs {
-                    output_descs.push(graph.value_desc(val_id).ok_or_else(|| {
-                        ExecError::Backend {
-                            context: format!("node {node_id} output {val_id}"),
-                            detail: "value desc missing".to_owned(),
-                        }
-                    })?);
-                }
-                self.execute_node(
-                    node,
-                    kernel_id,
-                    &input_descs,
-                    input_slices,
-                    &output_descs,
-                    output_slices,
-                    workspace_slice.as_ref(),
-                    *weight_slot,
-                )?;
-            }
+        if let Some(state) = self.cuda_state.as_ref()
+            && let Ok(mut guard) = state.last_act_quant.lock()
+        {
+            *guard = None;
         }
-        Ok(())
+        let res = (|| {
+            for op in &plan.schedule[start_op..end_op] {
+                if let ScheduleOp::ComputeNode {
+                    node_id,
+                    kernel_id,
+                    input_slices,
+                    output_slices,
+                    workspace_slice,
+                    weight_slot,
+                    ..
+                } = op
+                {
+                    let node = graph.node(*node_id).ok_or_else(|| ExecError::Backend {
+                        context: format!("node {node_id}"),
+                        detail: "node missing from graph".to_owned(),
+                    })?;
+                    let mut input_descs = Vec::with_capacity(node.inputs.len());
+                    for &val_id in &node.inputs {
+                        input_descs.push(graph.value_desc(val_id).ok_or_else(|| {
+                            ExecError::Backend {
+                                context: format!("node {node_id} input {val_id}"),
+                                detail: "value desc missing".to_owned(),
+                            }
+                        })?);
+                    }
+                    let mut output_descs = Vec::with_capacity(node.outputs.len());
+                    for &val_id in &node.outputs {
+                        output_descs.push(graph.value_desc(val_id).ok_or_else(|| {
+                            ExecError::Backend {
+                                context: format!("node {node_id} output {val_id}"),
+                                detail: "value desc missing".to_owned(),
+                            }
+                        })?);
+                    }
+                    self.execute_node(
+                        node,
+                        kernel_id,
+                        &input_descs,
+                        input_slices,
+                        &output_descs,
+                        output_slices,
+                        workspace_slice.as_ref(),
+                        *weight_slot,
+                    )?;
+                }
+            }
+            Ok(())
+        })();
+        if let Some(state) = self.cuda_state.as_ref()
+            && let Ok(mut guard) = state.last_act_quant.lock()
+        {
+            *guard = None;
+        }
+        res
     }
 }
 
@@ -2650,7 +2696,10 @@ fn collect_required_pinned_vas(
         }
     }
     for (&val_id, &ptr) in &state.direct_device_input_ptrs {
-        vas.insert(("__direct_input__".to_owned(), val_id.index().to_string()), ptr);
+        vas.insert(
+            ("__direct_input__".to_owned(), val_id.index().to_string()),
+            ptr,
+        );
     }
     vas
 }
@@ -3171,7 +3220,8 @@ impl ExecBackend for LiveExecBackend {
                     state.scalar_staging = Some(pinned);
                 }
                 let cursor = state.scalar_staging_cursor;
-                if let (Some(arena), Some(pinned)) = (state.arena.as_ref(), state.scalar_staging.as_mut())
+                if let (Some(arena), Some(pinned)) =
+                    (state.arena.as_ref(), state.scalar_staging.as_mut())
                     && cursor.saturating_add(len) <= pinned.len()
                 {
                     pinned.as_mut_slice()[cursor..cursor + len].copy_from_slice(bytes);
@@ -3307,11 +3357,8 @@ impl ExecBackend for LiveExecBackend {
             let mut h2d_kind = H2dTransferKind::Unknown;
             let h2d_t0 = Instant::now();
             for w in weights {
-                let payload = load_weight_for_dma_ref(
-                    &self.host_weights,
-                    self.weight_source.as_deref(),
-                    w,
-                )?;
+                let payload =
+                    load_weight_for_dma_ref(&self.host_weights, self.weight_source.as_deref(), w)?;
                 let len = payload.as_slice().len();
                 if len as u64 != w.bytes {
                     return Err(ExecError::ByteLengthMismatch {
@@ -3631,6 +3678,9 @@ impl ExecBackend for LiveExecBackend {
             if let Ok(mut guard) = state.cached_i64_scalars.lock() {
                 guard.clear();
             }
+            if let Ok(mut guard) = state.last_act_quant.lock() {
+                *guard = None;
+            }
         }
         self.sync_tensor_store_stats();
     }
@@ -3663,7 +3713,10 @@ impl ExecBackend for LiveExecBackend {
         handle: &DeviceTensorId,
     ) -> Result<(), ExecError> {
         let (off, len) = slice_bounds(slice, "copy_device_input")?;
-        if let Some(host_bytes) = self.tensor_store.read_host_ram_tier(handle, expected_desc)? {
+        if let Some(host_bytes) = self
+            .tensor_store
+            .read_host_ram_tier(handle, expected_desc)?
+        {
             if host_bytes.len() != len {
                 return Err(ExecError::ByteLengthMismatch {
                     context: "copy_device_input(host_ram_tier)".to_owned(),
@@ -3675,10 +3728,9 @@ impl ExecBackend for LiveExecBackend {
             #[cfg(feature = "cuda")]
             if self.engine.is_cuda() {
                 if len > 0 {
-                    let cuda = self
-                        .engine
-                        .cuda_inner()
-                        .map_err(|e| map_strassen_err("copy_device_input_host_ram", len as u64, e))?;
+                    let cuda = self.engine.cuda_inner().map_err(|e| {
+                        map_strassen_err("copy_device_input_host_ram", len as u64, e)
+                    })?;
                     let arena = self
                         .cuda_state
                         .as_ref()
@@ -3689,7 +3741,9 @@ impl ExecBackend for LiveExecBackend {
                         })?;
                     arena
                         .upload_at_sync(off, &host_bytes, cuda.compute_stream())
-                        .map_err(|e| map_strassen_err("copy_device_input_host_ram", len as u64, e))?;
+                        .map_err(|e| {
+                            map_strassen_err("copy_device_input_host_ram", len as u64, e)
+                        })?;
                 }
                 self.stats.host_to_device_input_bytes_last_run = self
                     .stats
@@ -3698,10 +3752,13 @@ impl ExecBackend for LiveExecBackend {
                 self.sync_tensor_store_stats();
                 return Ok(());
             }
-            let dst = self.cpu_arena.get_mut(off..off + len).ok_or_else(|| ExecError::Backend {
-                context: "copy_device_input(host_ram_tier)".to_owned(),
-                detail: "slice out of arena bounds".to_owned(),
-            })?;
+            let dst = self
+                .cpu_arena
+                .get_mut(off..off + len)
+                .ok_or_else(|| ExecError::Backend {
+                    context: "copy_device_input(host_ram_tier)".to_owned(),
+                    detail: "slice out of arena bounds".to_owned(),
+                })?;
             dst.copy_from_slice(&host_bytes);
             self.stats.host_to_device_input_bytes_last_run = self
                 .stats
@@ -3923,15 +3980,24 @@ impl ExecBackend for LiveExecBackend {
         });
         if let Some(limit) = cap {
             if declared > limit {
-                let handle = self.tensor_store.insert_host_ram_tier(desc, bytes.to_vec())?;
+                let handle = self
+                    .tensor_store
+                    .insert_host_ram_tier(desc, bytes.to_vec())?;
                 self.stats.host_ram_evictions_total =
                     self.stats.host_ram_evictions_total.saturating_add(1);
-                self.stats.host_ram_evicted_bytes_total =
-                    self.stats.host_ram_evicted_bytes_total.saturating_add(declared);
+                self.stats.host_ram_evicted_bytes_total = self
+                    .stats
+                    .host_ram_evicted_bytes_total
+                    .saturating_add(declared);
                 self.sync_tensor_store_stats();
                 return Ok(handle);
             }
-            if self.tensor_store.resident_tensor_bytes().saturating_add(declared) > limit {
+            if self
+                .tensor_store
+                .resident_tensor_bytes()
+                .saturating_add(declared)
+                > limit
+            {
                 self.enforce_persistent_host_ram_tier(0, declared, &BTreeSet::new())?;
             }
         }
@@ -4019,10 +4085,12 @@ impl LiveExecBackend {
     /// without allocating host zeros or counting H2D PCIe traffic (`cr-445`).
     pub fn alloc_zeroed_tensor(&mut self, desc: TensorDesc) -> Result<DeviceTensorId, ExecError> {
         self.check_cuda_required("alloc_zeroed_tensor")?;
-        let declared = desc.byte_len().map_err(|e| ExecError::InvalidTensorBinding {
-            context: "alloc_zeroed_tensor".to_owned(),
-            detail: e.to_string(),
-        })?;
+        let declared = desc
+            .byte_len()
+            .map_err(|e| ExecError::InvalidTensorBinding {
+                context: "alloc_zeroed_tensor".to_owned(),
+                detail: e.to_string(),
+            })?;
         let byte_len = usize::try_from(declared).map_err(|_| ExecError::InvalidTensorBinding {
             context: "alloc_zeroed_tensor".to_owned(),
             detail: "byte length overflows usize".to_owned(),
@@ -4034,12 +4102,19 @@ impl LiveExecBackend {
                     .insert_host_ram_tier(desc, vec![0u8; byte_len])?;
                 self.stats.host_ram_evictions_total =
                     self.stats.host_ram_evictions_total.saturating_add(1);
-                self.stats.host_ram_evicted_bytes_total =
-                    self.stats.host_ram_evicted_bytes_total.saturating_add(declared);
+                self.stats.host_ram_evicted_bytes_total = self
+                    .stats
+                    .host_ram_evicted_bytes_total
+                    .saturating_add(declared);
                 self.sync_tensor_store_stats();
                 return Ok(handle);
             }
-            if self.tensor_store.resident_tensor_bytes().saturating_add(declared) > limit {
+            if self
+                .tensor_store
+                .resident_tensor_bytes()
+                .saturating_add(declared)
+                > limit
+            {
                 self.enforce_persistent_host_ram_tier(0, declared, &BTreeSet::new())?;
             }
         }
@@ -4076,8 +4151,10 @@ impl LiveExecBackend {
                         .insert_host_ram_tier(desc, vec![0u8; byte_len])?;
                     self.stats.host_ram_evictions_total =
                         self.stats.host_ram_evictions_total.saturating_add(1);
-                    self.stats.host_ram_evicted_bytes_total =
-                        self.stats.host_ram_evicted_bytes_total.saturating_add(declared);
+                    self.stats.host_ram_evicted_bytes_total = self
+                        .stats
+                        .host_ram_evicted_bytes_total
+                        .saturating_add(declared);
                     self.sync_tensor_store_stats();
                     return Ok(handle);
                 }
@@ -5279,6 +5356,49 @@ impl LiveExecBackend {
             ptr_of(slice)
         };
 
+        // Maintain activation quantization dedup cache: only `Linear`, `Reshape`, `Slice`
+        // (with non-overlapping output/workspace ranges) can preserve a cached `(q, scales)` slice.
+        let is_quant_act_linear = matches!(&node.op, OpKind::Linear { .. })
+            && matches!(kernel_id, "gemm_int8_mma" | "gemm_fp8_tma");
+        if !is_quant_act_linear {
+            let preserve_kind = matches!(
+                &node.op,
+                OpKind::Linear { .. } | OpKind::Reshape { .. } | OpKind::Slice { .. }
+            );
+            if let Ok(mut guard) = state.last_act_quant.lock()
+                && let Some(cached) = *guard
+            {
+                let mut invalidate = !preserve_kind;
+                if !invalidate {
+                    for (_, out_s) in output_slices {
+                        if out_s.len > 0 {
+                            let op = ptr_of(out_s)?;
+                            let oe = op.saturating_add(out_s.len);
+                            if cuda_ranges_overlap(op, oe, cached.x_ptr, cached.x_end)
+                                || cuda_ranges_overlap(op, oe, cached.q_ptr, cached.ws_end)
+                            {
+                                invalidate = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !invalidate
+                    && let Some(ws_s) = workspace_slice
+                    && ws_s.len > 0
+                {
+                    let wp = ptr_of(ws_s)?;
+                    let we = wp.saturating_add(ws_s.len);
+                    if cuda_ranges_overlap(wp, we, cached.q_ptr, cached.ws_end) {
+                        invalidate = true;
+                    }
+                }
+                if invalidate {
+                    *guard = None;
+                }
+            }
+        }
+
         match &node.op {
             OpKind::RmsNorm { eps, weight } => {
                 let in_desc = input_descs[0];
@@ -5504,7 +5624,29 @@ impl LiveExecBackend {
                         Some(s) => Some((ptr_of(s)?, s.len)),
                         None => None,
                     };
-                    return dispatch_cuda_quant_linear(
+                    let is_fp8 = kernel_id == "gemm_fp8_tma";
+                    let x_end = x_ptr.saturating_add(input_slices[0].1.len);
+                    let out_end = out_ptr.saturating_add(output_slices[0].1.len);
+                    let mut prequantized: Option<(CuDevicePtr, CuDevicePtr)> = None;
+                    if kernel_id != "gemm_nvfp4"
+                        && let Ok(mut guard) = state.last_act_quant.lock()
+                        && let Some(cached) = *guard
+                    {
+                        if cached.is_fp8 == is_fp8
+                            && cached.x_ptr == x_ptr
+                            && cached.m == rows
+                            && cached.k == *in_features
+                            && !cuda_ranges_overlap(out_ptr, out_end, cached.x_ptr, cached.x_end)
+                            && !cuda_ranges_overlap(out_ptr, out_end, cached.q_ptr, cached.ws_end)
+                        {
+                            prequantized = Some((cached.q_ptr, cached.scales_ptr));
+                        } else if cuda_ranges_overlap(out_ptr, out_end, cached.x_ptr, cached.x_end)
+                            || cuda_ranges_overlap(out_ptr, out_end, cached.q_ptr, cached.ws_end)
+                        {
+                            *guard = None;
+                        }
+                    }
+                    let res = dispatch_cuda_quant_linear(
                         cuda,
                         kernel_id,
                         weight,
@@ -5513,10 +5655,42 @@ impl LiveExecBackend {
                         b_ptr,
                         [rows, *out_features, *in_features],
                         ws,
+                        prequantized,
                         self.engine.sm_count(),
                         stream,
                     )
                     .map_err(|e| map_strassen_err(&node.name, 0, e));
+                    if res.is_ok()
+                        && prequantized.is_none()
+                        && kernel_id != "gemm_nvfp4"
+                        && let Some((ws_ptr, ws_len)) = ws
+                        && let Some((scales_at, need)) = act_quant_layout(rows, *in_features)
+                        && ws_len >= need
+                        && let Ok(mut guard) = state.last_act_quant.lock()
+                    {
+                        let ws_end = ws_ptr.saturating_add(need);
+                        if !cuda_ranges_overlap(out_ptr, out_end, x_ptr, x_end)
+                            && !cuda_ranges_overlap(out_ptr, out_end, ws_ptr, ws_end)
+                        {
+                            *guard = Some(CachedActQuant {
+                                is_fp8,
+                                x_ptr,
+                                x_end,
+                                m: rows,
+                                k: *in_features,
+                                q_ptr: ws_ptr,
+                                scales_ptr: ws_ptr + scales_at,
+                                ws_end,
+                            });
+                        } else {
+                            *guard = None;
+                        }
+                    } else if res.is_err()
+                        && let Ok(mut guard) = state.last_act_quant.lock()
+                    {
+                        *guard = None;
+                    }
+                    return res;
                 }
                 dispatch_cuda_linear(
                     cuda,
@@ -5576,11 +5750,11 @@ impl LiveExecBackend {
                     None => None,
                 };
                 let fast_half = matches!(in_desc.dtype, DType::Bf16 | DType::Fp16)
-                    && has_shift
                     && !*zero_centered
-                    && input_descs[1].dtype == in_desc.dtype
+                    && (!has_shift || input_descs[1].dtype == in_desc.dtype)
                     && scale_desc.dtype == in_desc.dtype;
                 if fast_half {
+                    let shift_ptr = has_shift.then(|| ptr_of(&input_slices[1].1)).transpose()?;
                     launch_cuda_adaln_modulate(
                         cuda,
                         in_desc.dtype,
@@ -5589,8 +5763,8 @@ impl LiveExecBackend {
                         ptr_of(&input_slices[0].1)?,
                         nw_info.map(|(p, _)| p),
                         nb_info.map(|(p, _)| p),
-                        ptr_of(&input_slices[1].1)?,
-                        ptr_of(&input_slices[2].1)?,
+                        shift_ptr,
+                        ptr_of(&input_slices[scale_idx].1)?,
                         rows as i64,
                         dim as i32,
                         rows_per_mod,
@@ -5747,11 +5921,11 @@ impl LiveExecBackend {
                 }
                 let mod_ptr = ptr_of(ws_slice)?;
                 let fast_half = matches!(in_desc.dtype, DType::Bf16 | DType::Fp16)
-                    && has_shift
                     && !*zero_centered
-                    && input_descs[1].dtype == in_desc.dtype
+                    && (!has_shift || input_descs[1].dtype == in_desc.dtype)
                     && scale_desc.dtype == in_desc.dtype;
                 if fast_half {
+                    let shift_ptr = has_shift.then(|| ptr_of(&input_slices[1].1)).transpose()?;
                     launch_cuda_adaln_modulate(
                         cuda,
                         in_desc.dtype,
@@ -5760,7 +5934,7 @@ impl LiveExecBackend {
                         x_ptr,
                         nw_info.map(|(p, _)| p),
                         None,
-                        ptr_of(&input_slices[1].1)?,
+                        shift_ptr,
                         scale_ptr,
                         rows as i64,
                         *in_features as i32,
@@ -6750,15 +6924,8 @@ impl LiveExecBackend {
                                                 bias_host.as_ref()
                                             {
                                                 eval_attn_bias_at(
-                                                    b_bytes,
-                                                    b_desc,
-                                                    *b_kind,
-                                                    bi,
-                                                    global_h,
-                                                    qi,
-                                                    ki,
-                                                    q_seg.0,
-                                                    k_seg.0,
+                                                    b_bytes, b_desc, *b_kind, bi, global_h, qi, ki,
+                                                    q_seg.0, k_seg.0,
                                                 )
                                                 .map_err(|e| Error::Config(e.to_string()))?
                                             } else {
@@ -6792,13 +6959,7 @@ impl LiveExecBackend {
                                     stream,
                                 )?;
                                 cv.scale_softmax_rows_f32(
-                                    scores_f32,
-                                    None,
-                                    1,
-                                    1,
-                                    tile_q,
-                                    valid_sk,
-                                    stream,
+                                    scores_f32, None, 1, 1, tile_q, valid_sk, stream,
                                 )?;
                                 cuda.cublas().matmul_nn_f32(
                                     scores_f32,
@@ -9828,14 +9989,7 @@ impl LiveExecBackend {
                                     )
                                     .map_err(|e| map_strassen_err(&node.name, 0, e))?;
                                 cuda.ops()
-                                    .cast_dtype(
-                                        q_ptr,
-                                        q_f32_ptr,
-                                        q_numel as i64,
-                                        q_code,
-                                        0,
-                                        stream,
-                                    )
+                                    .cast_dtype(q_ptr, q_f32_ptr, q_numel as i64, q_code, 0, stream)
                                     .map_err(|e| map_strassen_err(&node.name, 0, e))?;
                                 launch.parallel_blocks = ws_info.parallel_blocks;
                                 if ws_info.workspace_bytes > 0 {
@@ -10000,12 +10154,7 @@ impl LiveExecBackend {
                             .map_err(|e| map_strassen_err(&node.name, 0, e))?;
                     }
                     cuda.driver_arc()
-                        .memset_d8_on_stream(
-                            y_out_ptr,
-                            0,
-                            output_slices[0].1.len as usize,
-                            stream,
-                        )
+                        .memset_d8_on_stream(y_out_ptr, 0, output_slices[0].1.len as usize, stream)
                         .map_err(|e| map_strassen_err(&node.name, 0, e))?;
                     return Ok(());
                 }
@@ -10068,18 +10217,23 @@ impl LiveExecBackend {
                         .map_err(|e| map_strassen_err(&node.name, 0, e))?;
                     zp
                 };
-                let spec = DeltaNetSpec::new(*num_k_heads, *num_v_heads, *head_dim, 1).map_err(|e| {
-                    ExecError::Backend {
-                        context: node.name.clone(),
-                        detail: e.to_string(),
-                    }
-                })?;
-                let plan =
-                    DeltaNetCudaPlan::single_sequence(&spec, seq, RowMask::ValidPrefix(valid_rows), true)
-                        .map_err(|e| ExecError::Backend {
+                let spec =
+                    DeltaNetSpec::new(*num_k_heads, *num_v_heads, *head_dim, 1).map_err(|e| {
+                        ExecError::Backend {
                             context: node.name.clone(),
                             detail: e.to_string(),
-                        })?;
+                        }
+                    })?;
+                let plan = DeltaNetCudaPlan::single_sequence(
+                    &spec,
+                    seq,
+                    RowMask::ValidPrefix(valid_rows),
+                    true,
+                )
+                .map_err(|e| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: e.to_string(),
+                })?;
                 if let Some(p) = plan {
                     let launch = p.to_ggml_launch(
                         q_f32,
@@ -10579,7 +10733,7 @@ fn modulate_f32_workspace_bytes(
 ) -> Result<u64, String> {
     let fast_half = matches!(x.dtype, DType::Bf16 | DType::Fp16)
         && !zero_centered
-        && shift_dt == Some(x.dtype)
+        && shift_dt.is_none_or(|dt| dt == x.dtype)
         && scale.dtype == x.dtype;
     if fast_half {
         return Ok(0);
@@ -11200,6 +11354,7 @@ fn dispatch_cuda_quant_linear(
     bias: Option<CuDevicePtr>,
     [m, n, k]: [usize; 3],
     ws: Option<(CuDevicePtr, u64)>,
+    prequantized: Option<(CuDevicePtr, CuDevicePtr)>,
     sms: i32,
     stream: crate::cuda_ffi::StreamHandle,
 ) -> Result<(), Error> {
@@ -11228,11 +11383,15 @@ fn dispatch_cuda_quant_linear(
             x, half, w, scale, scale_2, bias, out, half, mi, ni, ki, stream,
         );
     }
-    let (scales_at, need) =
-        act_quant_layout(m, k).ok_or_else(|| fail("activation size overflows".into()))?;
-    let (q, scales) = match ws {
-        Some((ptr, len)) if len >= need => (ptr, ptr + scales_at),
-        _ => return Err(fail(format!("needs a {need} B workspace, got {ws:?}"))),
+    let (q, scales) = if let Some(cached) = prequantized {
+        cached
+    } else {
+        let (scales_at, need) =
+            act_quant_layout(m, k).ok_or_else(|| fail("activation size overflows".into()))?;
+        match ws {
+            Some((ptr, len)) if len >= need => (ptr, ptr + scales_at),
+            _ => return Err(fail(format!("needs a {need} B workspace, got {ws:?}"))),
+        }
     };
     let (w, w_scale) = (part("weight")?, part("scale")?);
     let gemm_ws = cuda.cublas_workspace();
@@ -11240,7 +11399,9 @@ fn dispatch_cuda_quant_linear(
     let config = -1;
     match kernel_id {
         "gemm_int8_mma" => {
-            ops.int8_rotate_quantize(x, q, scales, mi, ki, None, stream)?;
+            if prequantized.is_none() {
+                ops.int8_rotate_quantize(x, q, scales, mi, ki, None, stream)?;
+            }
             ops.int8_mma_sync_gemm_with_bias(
                 q,
                 w,
@@ -11260,7 +11421,9 @@ fn dispatch_cuda_quant_linear(
             )
         }
         "gemm_fp8_tma" => {
-            ops.fp8_quantize(x, half, q, scales, mi, ki, None, stream)?;
+            if prequantized.is_none() {
+                ops.fp8_quantize(x, half, q, scales, mi, ki, None, stream)?;
+            }
             ops.fp8_gemm(
                 q,
                 w,
@@ -12223,12 +12386,13 @@ impl LiveExecBackend {
                     let s = &input_slices[kl_idx].1;
                     let off = s.offset as usize;
                     let len = s.len as usize;
-                    let slice = self.cpu_arena.get(off..off + len).ok_or_else(|| {
-                        ExecError::Backend {
-                            context: node.name.clone(),
-                            detail: "key_len slice out of arena bounds".to_owned(),
-                        }
-                    })?;
+                    let slice =
+                        self.cpu_arena
+                            .get(off..off + len)
+                            .ok_or_else(|| ExecError::Backend {
+                                context: node.name.clone(),
+                                detail: "key_len slice out of arena bounds".to_owned(),
+                            })?;
                     Some(read_key_lens_from_bytes(
                         slice,
                         input_descs[kl_idx],
@@ -12262,9 +12426,7 @@ impl LiveExecBackend {
                 let mut out_vec = vec![0.0_f32; head_dim];
 
                 for b in 0..batch {
-                    let k_limit = key_lens
-                        .as_ref()
-                        .map_or(valid_sk, |kl| kl[b].min(valid_sk));
+                    let k_limit = key_lens.as_ref().map_or(valid_sk, |kl| kl[b].min(valid_sk));
                     for h in 0..heads {
                         let kvh = h / heads_per_kv;
                         for qi in 0..seq_q {
@@ -12324,15 +12486,7 @@ impl LiveExecBackend {
                                     bias_buf.as_ref()
                                 {
                                     eval_attn_bias_at(
-                                        b_bytes,
-                                        b_desc,
-                                        *b_kind,
-                                        b,
-                                        h,
-                                        qi,
-                                        ki,
-                                        q_seg.0,
-                                        k_seg.0,
+                                        b_bytes, b_desc, *b_kind, b, h, qi, ki, q_seg.0, k_seg.0,
                                     )?
                                 } else {
                                     0.0_f32
@@ -12352,7 +12506,11 @@ impl LiveExecBackend {
                                     *score_slot = 0.0;
                                 }
                             }
-                            let inv_sum = if sum_exp > 0.0 { 1.0_f32 / sum_exp } else { 0.0 };
+                            let inv_sum = if sum_exp > 0.0 {
+                                1.0_f32 / sum_exp
+                            } else {
+                                0.0
+                            };
                             out_vec.fill(0.0);
                             for (ki, &prob_raw) in scores.iter().enumerate() {
                                 let prob = prob_raw * inv_sum;
@@ -13240,13 +13398,12 @@ impl LiveExecBackend {
                 let in_off = in_slice.offset as usize;
                 let in_len = in_slice.len as usize;
                 let out_off = out_slice.offset as usize;
-                let in_bytes = self
-                    .cpu_arena
-                    .get(in_off..in_off + in_len)
-                    .ok_or_else(|| ExecError::Backend {
+                let in_bytes = self.cpu_arena.get(in_off..in_off + in_len).ok_or_else(|| {
+                    ExecError::Backend {
                         context: node.name.clone(),
                         detail: "TimestepEmbedding input out of arena bounds".to_owned(),
-                    })?;
+                    }
+                })?;
                 let out_bytes = compute_timestep_embedding_bytes(
                     in_bytes,
                     in_desc,
@@ -13278,13 +13435,13 @@ impl LiveExecBackend {
                 self.cpu_arena
                     .copy_within(src_start..src_start + len, dst_start);
                 if let Some(sink) = self.tap_sink.as_ref() {
-                    let slice = self
-                        .cpu_arena
-                        .get(src_start..src_start + len)
-                        .ok_or_else(|| ExecError::Backend {
-                            context: node.name.clone(),
-                            detail: "Tap source out of arena bounds".to_owned(),
-                        })?;
+                    let slice =
+                        self.cpu_arena
+                            .get(src_start..src_start + len)
+                            .ok_or_else(|| ExecError::Backend {
+                                context: node.name.clone(),
+                                detail: "Tap source out of arena bounds".to_owned(),
+                            })?;
                     sink(name, input_descs[0], slice);
                 }
                 Ok(())
@@ -15136,12 +15293,13 @@ impl LiveExecBackend {
                 } else {
                     vec![0.0_f32; state_numel]
                 };
-                let spec = DeltaNetSpec::new(*num_k_heads, *num_v_heads, *head_dim, 1).map_err(|e| {
-                    ExecError::Backend {
-                        context: node.name.clone(),
-                        detail: e.to_string(),
-                    }
-                })?;
+                let spec =
+                    DeltaNetSpec::new(*num_k_heads, *num_v_heads, *head_dim, 1).map_err(|e| {
+                        ExecError::Backend {
+                            context: node.name.clone(),
+                            detail: e.to_string(),
+                        }
+                    })?;
                 let batch_in = DeltaNetBatchInputs {
                     q: &q_vec,
                     k: &k_vec,
@@ -15151,12 +15309,13 @@ impl LiveExecBackend {
                     bucket_rows: seq,
                     mask: RowMask::ValidPrefix(valid_rows),
                 };
-                let y_vec = delta_net_forward_f32(&mut state_vec, &spec, &batch_in).map_err(|e| {
-                    ExecError::Backend {
-                        context: node.name.clone(),
-                        detail: e.to_string(),
-                    }
-                })?;
+                let y_vec =
+                    delta_net_forward_f32(&mut state_vec, &spec, &batch_in).map_err(|e| {
+                        ExecError::Backend {
+                            context: node.name.clone(),
+                            detail: e.to_string(),
+                        }
+                    })?;
                 let y_off = output_slices[0].1.offset as usize;
                 for (i, &val) in y_vec.iter().enumerate() {
                     write_elem_f32(&mut self.cpu_arena, y_off, i, out_desc.dtype, val)?;
@@ -15345,7 +15504,7 @@ fn launch_cuda_adaln_modulate(
     x_ptr: CuDevicePtr,
     weight_ptr: Option<CuDevicePtr>,
     bias_ptr: Option<CuDevicePtr>,
-    shift_ptr: CuDevicePtr,
+    shift_ptr: Option<CuDevicePtr>,
     scale_ptr: CuDevicePtr,
     rows: i64,
     cols: i32,
@@ -15359,7 +15518,7 @@ fn launch_cuda_adaln_modulate(
             x_ptr,
             weight_ptr,
             bias_ptr,
-            Some(shift_ptr),
+            shift_ptr,
             Some(scale_ptr),
             rows,
             cols,
@@ -15372,7 +15531,7 @@ fn launch_cuda_adaln_modulate(
             x_ptr,
             weight_ptr,
             bias_ptr,
-            Some(shift_ptr),
+            shift_ptr,
             Some(scale_ptr),
             rows,
             cols,
@@ -15384,7 +15543,7 @@ fn launch_cuda_adaln_modulate(
             out_ptr,
             x_ptr,
             weight_ptr,
-            Some(shift_ptr),
+            shift_ptr,
             Some(scale_ptr),
             rows,
             cols,
@@ -15396,7 +15555,7 @@ fn launch_cuda_adaln_modulate(
             out_ptr,
             x_ptr,
             weight_ptr,
-            Some(shift_ptr),
+            shift_ptr,
             Some(scale_ptr),
             rows,
             cols,
@@ -16232,8 +16391,12 @@ mod cr444_runtime_safety_tests {
         );
         be.set_host_ram_tier_budget(varena::PinnedHostBudget::with_limit(256));
 
-        let vals_a: Vec<u8> = (0..16).flat_map(|i| (i as f32 + 1.0).to_le_bytes()).collect();
-        let vals_b: Vec<u8> = (0..16).flat_map(|i| (i as f32 + 10.0).to_le_bytes()).collect();
+        let vals_a: Vec<u8> = (0..16)
+            .flat_map(|i| (i as f32 + 1.0).to_le_bytes())
+            .collect();
+        let vals_b: Vec<u8> = (0..16)
+            .flat_map(|i| (i as f32 + 10.0).to_le_bytes())
+            .collect();
         let h_a = be.import_tensor(desc.clone(), &vals_a).unwrap();
         let h_b = be.import_tensor(desc.clone(), &vals_b).unwrap();
 
@@ -16275,8 +16438,10 @@ mod cr444_runtime_safety_tests {
         let (batch, phys_sq, valid_sq, phys_sk, valid_sk, heads, hd) = (2, 7, 4, 8, 5, 2, 4);
         let q_pad_desc = TensorDesc::new(vec![batch, phys_sq, heads, hd], DType::F32, Layout::Bshd);
         let k_pad_desc = TensorDesc::new(vec![batch, phys_sk, heads, hd], DType::F32, Layout::Bshd);
-        let q_ref_desc = TensorDesc::new(vec![batch, valid_sq, heads, hd], DType::F32, Layout::Bshd);
-        let k_ref_desc = TensorDesc::new(vec![batch, valid_sk, heads, hd], DType::F32, Layout::Bshd);
+        let q_ref_desc =
+            TensorDesc::new(vec![batch, valid_sq, heads, hd], DType::F32, Layout::Bshd);
+        let k_ref_desc =
+            TensorDesc::new(vec![batch, valid_sk, heads, hd], DType::F32, Layout::Bshd);
 
         let mut q_pad = vec![99.0_f32; batch * phys_sq * heads * hd];
         let mut k_pad = vec![-77.0_f32; batch * phys_sk * heads * hd];
@@ -16308,9 +16473,8 @@ mod cr444_runtime_safety_tests {
                 }
             }
         }
-        let to_bytes = |xs: &[f32]| -> Vec<u8> {
-            xs.iter().flat_map(|f| f.to_le_bytes()).collect()
-        };
+        let to_bytes =
+            |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|f| f.to_le_bytes()).collect() };
         let from_bytes = |bs: &[u8]| -> Vec<f32> {
             bs.chunks_exact(4)
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -16429,9 +16593,8 @@ mod cr444_runtime_safety_tests {
     #[test]
     fn masked_attention_segment_kinds_key_len_and_biases_exact() {
         use crate::exec::graph::{AttentionParams, AttnExtraMeta};
-        let to_bytes = |xs: &[f32]| -> Vec<u8> {
-            xs.iter().flat_map(|f| f.to_le_bytes()).collect()
-        };
+        let to_bytes =
+            |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|f| f.to_le_bytes()).collect() };
         let from_bytes = |bs: &[u8]| -> Vec<f32> {
             bs.chunks_exact(4)
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -16495,11 +16658,7 @@ mod cr444_runtime_safety_tests {
                 .remove(0);
             let mut be = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
             let feed_map: BTreeMap<ValId, Vec<u8>> = feed.into_iter().collect();
-            from_bytes(
-                &execute_plan(&g, &plan, &mut be, &feed_map)
-                    .unwrap()
-                    .outputs[&out],
-            )
+            from_bytes(&execute_plan(&g, &plan, &mut be, &feed_map).unwrap().outputs[&out])
         };
 
         // Isolated: seg 0 sees avg(10,20)=15, seg 1 sees avg(100,200)=150.
@@ -16556,10 +16715,17 @@ mod cr444_runtime_safety_tests {
                 bias_input: None,
             },
             AttentionMask::Dense,
-            vec![("key_len", TensorDesc::contiguous(vec![1], DType::I64), kl_bytes)],
+            vec![(
+                "key_len",
+                TensorDesc::contiguous(vec![1], DType::I64),
+                kl_bytes,
+            )],
         );
         for qi in 0..4 {
-            assert!((kl_out[qi * 2] - 15.0).abs() < 1e-4, "key_len=2 must mask tail keys");
+            assert!(
+                (kl_out[qi * 2] - 15.0).abs() < 1e-4,
+                "key_len=2 must mask tail keys"
+            );
         }
 
         // key_len=0 produces exact zeros without NaN.
@@ -16577,7 +16743,10 @@ mod cr444_runtime_safety_tests {
                 0i64.to_le_bytes().to_vec(),
             )],
         );
-        assert!(kl0.iter().all(|&x| x == 0.0), "key_len=0 must produce exact 0 without NaN");
+        assert!(
+            kl0.iter().all(|&x| x == 0.0),
+            "key_len=0 must produce exact 0 without NaN"
+        );
 
         // Bias::Key heavily boosts key 3 (value 200).
         let kb = to_bytes(&[0.0, 0.0, 0.0, 50.0]);
@@ -16605,7 +16774,13 @@ mod cr444_runtime_safety_tests {
             AttentionMask::Dense,
             vec![("bias", TensorDesc::contiguous(vec![2, 2], DType::F32), sb)],
         );
-        assert!((seg_biased[0] - 150.0).abs() < 1e-3, "seg 0 boosted toward seg 1");
-        assert!((seg_biased[4] - 15.0).abs() < 1e-3, "seg 1 boosted toward seg 0");
+        assert!(
+            (seg_biased[0] - 150.0).abs() < 1e-3,
+            "seg 0 boosted toward seg 1"
+        );
+        assert!(
+            (seg_biased[4] - 15.0).abs() < 1e-3,
+            "seg 1 boosted toward seg 0"
+        );
     }
 }

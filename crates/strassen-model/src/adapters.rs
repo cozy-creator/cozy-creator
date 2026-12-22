@@ -1,10 +1,16 @@
-//! Bounded warm adapter state and PEFT low-rank checkpoint loading.
+//! Bounded warm adapter state and PEFT / DoRA / composed-view checkpoint loading.
 use std::collections::BTreeMap;
+
+use serde::Deserialize;
+use serde_json::Value;
 use strassen::adapter::{
-    LoraAdapter, LoraFormat, LoraLayerDelta, LoraTensorRole, f16_bits_to_f32, parse_lora_key,
+    LoraAdapter, LoraFormat, LoraLayerDelta, LoraTensorRole, canonicalize_module_key,
+    f16_bits_to_f32, parse_lora_key,
 };
 use strassen::diffusion::bf16_bits_to_f32;
+use strassen::weights::COMPOSED_ADAPTER_GRAPH_ASSET;
 use strassen::{Error, Result};
+use tensorfs::format::Dtype as TensorFsDtype;
 use tensorfs::store::Checkpoint;
 
 /// A small LRU of *inactive* stacks. The key must include slot order,
@@ -229,6 +235,358 @@ fn load_peft(
         strength,
         layers,
     )))
+}
+
+/// Decode raw TensorFS tensor bytes (`F32` / `BF16` / `F16`) into `(shape, f32_values)`.
+pub fn decode_checkpoint_tensor_f32(
+    key: &str,
+    dtype: &TensorFsDtype,
+    raw_shape: &[u64],
+    raw: &[u8],
+) -> Result<(Vec<usize>, Vec<f32>)> {
+    let shape: Vec<usize> = raw_shape.iter().map(|&d| d as usize).collect();
+    let expected_elems: usize = shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| Error::Weights(format!("tensor {key:?} shape {shape:?} overflow")))?;
+    let vals = floats(dtype.name(), raw)
+        .map_err(|e| Error::Weights(format!("decode tensor {key:?}: {e}")))?;
+    if vals.len() != expected_elems {
+        return Err(Error::Weights(format!(
+            "tensor {key:?} decoded {} elems != shape {shape:?} ({expected_elems})",
+            vals.len()
+        )));
+    }
+    Ok((shape, vals))
+}
+
+/// One adapter loaded from a composed TensorFS view (`model_adapters.json`).
+#[derive(Debug, Clone)]
+pub struct ComposedCheckpointLora {
+    pub name: String,
+    pub is_pdd: bool,
+    pub adapter: LoraAdapter,
+}
+
+/// Load a LoRA or DoRA adapter from a single `component` of a TensorFS [`Checkpoint`], supporting
+/// standard LoRA, Diffusers LoRA, and DoRA `lora_magnitude_vector` tensors while optionally
+/// excluding target modules (e.g. `&["proj_out"]` for PDD overlays).
+pub fn load_checkpoint_lora_component(
+    ck: &Checkpoint,
+    component: &str,
+    name: impl Into<String>,
+    strength: f32,
+    exclude_targets: &[&str],
+) -> Result<LoraAdapter> {
+    if !strength.is_finite() {
+        return Err(Error::Weights("non-finite LoRA strength".into()));
+    }
+    let name = name.into();
+    let comp = ck
+        .component(component)
+        .map_err(|e| Error::Weights(format!("checkpoint missing `{component}` component: {e}")))?;
+    let default_alpha = comp
+        .config
+        .get("lora_alpha")
+        .and_then(|v| v.as_f64())
+        .map(|a| a as f32);
+
+    #[derive(Default)]
+    struct ComponentPair {
+        down: Option<(Vec<usize>, Vec<f32>)>,
+        up: Option<(Vec<usize>, Vec<f32>)>,
+        alpha: Option<f32>,
+        dora_mag: Option<Vec<f32>>,
+        format: Option<LoraFormat>,
+    }
+
+    let mut pairs: BTreeMap<String, ComponentPair> = BTreeMap::new();
+    for tensor in &comp.tensors {
+        let Some(parsed) = parse_lora_key(&tensor.key) else {
+            continue;
+        };
+        let target = canonicalize_module_key(&parsed.target_module);
+        if exclude_targets.iter().any(|&ex| ex == target) {
+            continue;
+        }
+        let raw = ck.read(component, &tensor.key).map_err(|e| {
+            strassen::weights::describe_checkpoint_read_error(
+                ck,
+                component,
+                Some(&format!("LoRA {name}")),
+                Some(&tensor.key),
+                None,
+                e,
+            )
+        })?;
+        let (shape, vals) =
+            decode_checkpoint_tensor_f32(&tensor.key, &tensor.dtype, &tensor.shape, &raw)?;
+        let entry = pairs.entry(target).or_default();
+        entry.format.get_or_insert(parsed.format);
+        match parsed.role {
+            LoraTensorRole::Down => entry.down = Some((shape, vals)),
+            LoraTensorRole::Up => entry.up = Some((shape, vals)),
+            LoraTensorRole::Alpha if vals.len() == 1 => entry.alpha = Some(vals[0]),
+            LoraTensorRole::DoraScale => entry.dora_mag = Some(vals),
+            _ => {}
+        }
+    }
+
+    if pairs.is_empty() {
+        return Err(Error::Weights(format!(
+            "LoRA {name:?} in `{component}` contained zero valid A/B pairs"
+        )));
+    }
+    let mut layers = Vec::with_capacity(pairs.len());
+    let mut adapter_fmt = LoraFormat::StandardLora;
+    for (target, pair) in pairs {
+        let (ds, down) = pair.down.ok_or_else(|| {
+            Error::Weights(format!(
+                "LoRA {name:?} target {target:?} missing down matrix"
+            ))
+        })?;
+        let (us, up) = pair.up.ok_or_else(|| {
+            Error::Weights(format!("LoRA {name:?} target {target:?} missing up matrix"))
+        })?;
+        if ds.len() != 2 || us.len() != 2 || ds[0] != us[1] || ds.contains(&0) || us.contains(&0) {
+            return Err(Error::Weights(format!(
+                "LoRA {name:?} target {target:?} invalid shapes down={ds:?} up={us:?}"
+            )));
+        }
+        let rank = ds[0];
+        let cfg_alpha = comp
+            .config
+            .get("modules")
+            .and_then(|m| m.get(&target))
+            .and_then(|c| c.get("alpha"))
+            .and_then(|v| v.as_f64())
+            .map(|a| a as f32)
+            .or(default_alpha);
+        let alpha = pair.alpha.or(cfg_alpha).unwrap_or(rank as f32);
+        let fmt = if pair.dora_mag.is_some() {
+            LoraFormat::Dora
+        } else {
+            pair.format.unwrap_or(LoraFormat::StandardLora)
+        };
+        adapter_fmt = fmt;
+        layers.push(LoraLayerDelta::new(
+            target,
+            ds[1],
+            us[0],
+            rank,
+            alpha,
+            down,
+            up,
+            pair.dora_mag,
+            fmt,
+        )?);
+    }
+    Ok(LoraAdapter::from_layers(
+        name,
+        adapter_fmt,
+        strength,
+        layers,
+    ))
+}
+
+/// Load ordered LoRA/DoRA adapters (and optional PDD Turbo adapter) grafted into a composed
+/// TensorFS view (`model_adapters.json`).
+pub fn load_composed_checkpoint_loras(
+    ck: &Checkpoint,
+    component: &str,
+    has_pdd_markers: bool,
+) -> Result<Vec<ComposedCheckpointLora>> {
+    #[derive(Deserialize)]
+    struct ComposedGraph {
+        #[serde(default)]
+        layers: Vec<ComposedLayer>,
+        #[serde(default)]
+        adapters: Vec<ComposedRef>,
+    }
+    #[derive(Deserialize)]
+    struct ComposedLayer {
+        component: String,
+        target: String,
+        adapter: String,
+        rank: usize,
+        alpha: f64,
+        strength: f64,
+        #[serde(default)]
+        dora: bool,
+        #[serde(default)]
+        kron: Option<Value>,
+    }
+    #[derive(Deserialize)]
+    struct ComposedRef {
+        #[serde(rename = "ref", default)]
+        reference: String,
+        #[serde(default)]
+        scale: f64,
+        #[serde(default)]
+        component: String,
+        #[serde(default)]
+        pdd: bool,
+    }
+
+    let comp = ck.component(component).map_err(|e| {
+        Error::Weights(format!(
+            "composed view missing `{component}` component: {e}"
+        ))
+    })?;
+    let graph_bytes = ck
+        .asset(component, COMPOSED_ADAPTER_GRAPH_ASSET)
+        .map_err(|e| {
+            Error::Weights(format!(
+                "composed view missing `{component}/{COMPOSED_ADAPTER_GRAPH_ASSET}`: {e}"
+            ))
+        })?;
+    let graph: ComposedGraph = serde_json::from_slice(&graph_bytes)
+        .map_err(|e| Error::Weights(format!("invalid `{COMPOSED_ADAPTER_GRAPH_ASSET}`: {e}")))?;
+
+    let mut layers_by_alias: BTreeMap<String, Vec<&ComposedLayer>> = BTreeMap::new();
+    for layer in &graph.layers {
+        if layer.component != component {
+            continue;
+        }
+        if layer.kron.is_some() {
+            return Err(Error::Weights(format!(
+                "composed view layer {:?} ({}) uses unsupported LoKr",
+                layer.target, layer.adapter
+            )));
+        }
+        layers_by_alias
+            .entry(layer.adapter.clone())
+            .or_default()
+            .push(layer);
+    }
+    let tensor_meta: BTreeMap<&str, &tensorfs::format::Tensor> =
+        comp.tensors.iter().map(|t| (t.key.as_str(), t)).collect();
+
+    let mut ordered_aliases: Vec<(String, String, bool, f32)> = Vec::new();
+    for (idx, ad) in graph.adapters.iter().enumerate() {
+        if !ad.component.is_empty() && ad.component != component {
+            continue;
+        }
+        let alias = format!("adapter_{idx}");
+        if layers_by_alias.contains_key(&alias) {
+            let label = if ad.reference.is_empty() {
+                alias.clone()
+            } else {
+                ad.reference.clone()
+            };
+            ordered_aliases.push((alias, label, ad.pdd, ad.scale as f32));
+        }
+    }
+    for alias in layers_by_alias.keys() {
+        if !ordered_aliases.iter().any(|(a, _, _, _)| a == alias) {
+            let strength = layers_by_alias[alias]
+                .first()
+                .map_or(1.0, |l| l.strength as f32);
+            ordered_aliases.push((alias.clone(), alias.clone(), false, strength));
+        }
+    }
+
+    let mut pdd_alias: Option<String> = ordered_aliases
+        .iter()
+        .find(|(_, _, is_pdd, _)| *is_pdd)
+        .map(|(a, _, _, _)| a.clone());
+    if has_pdd_markers && pdd_alias.is_none() {
+        let candidates: Vec<&str> = ordered_aliases
+            .iter()
+            .filter(|(a, _, _, _)| {
+                layers_by_alias
+                    .get(a)
+                    .is_some_and(|ls| !ls.iter().any(|l| l.target == "proj_out"))
+            })
+            .map(|(a, _, _, _)| a.as_str())
+            .collect();
+        if candidates.len() == 1 {
+            pdd_alias = Some(candidates[0].to_owned());
+        }
+    }
+
+    let mut out = Vec::with_capacity(ordered_aliases.len());
+    for (alias, label, explicit_pdd, adapter_scale) in ordered_aliases {
+        let is_pdd = explicit_pdd || pdd_alias.as_deref() == Some(alias.as_str());
+        let Some(entries) = layers_by_alias.get(&alias) else {
+            continue;
+        };
+        let mut deltas = Vec::with_capacity(entries.len());
+        let mut any_dora = false;
+        for entry in entries {
+            let target = canonicalize_module_key(&entry.target);
+            if is_pdd && target == "proj_out" {
+                continue;
+            }
+            let read_tensor = |suffix: &str| -> Result<(Vec<usize>, Vec<f32>)> {
+                let candidates = [
+                    format!("{}.{}.{suffix}", entry.target, alias),
+                    format!("{}.{}.{suffix}", target, alias),
+                    format!("{component}.{}.{}.{suffix}", target, alias),
+                ];
+                let key = candidates
+                    .iter()
+                    .find(|k| tensor_meta.contains_key(k.as_str()))
+                    .ok_or_else(|| {
+                        Error::Weights(format!(
+                            "composed view missing tensor for {target:?} ({alias}.{suffix})"
+                        ))
+                    })?;
+                let meta = tensor_meta[key.as_str()];
+                let raw = ck
+                    .read(component, key)
+                    .map_err(|e| Error::Weights(format!("read composed tensor {key:?}: {e}")))?;
+                decode_checkpoint_tensor_f32(key, &meta.dtype, &meta.shape, &raw)
+            };
+            let (ds, down) =
+                read_tensor("lora_A.weight").or_else(|_| read_tensor("lora_down.weight"))?;
+            let (us, up) =
+                read_tensor("lora_B.weight").or_else(|_| read_tensor("lora_up.weight"))?;
+            if ds.len() != 2 || us.len() != 2 || ds[0] != us[1] || ds[0] != entry.rank {
+                return Err(Error::Weights(format!(
+                    "composed view {target:?} ({alias}) shape mismatch: down={ds:?} up={us:?} rank={}",
+                    entry.rank
+                )));
+            }
+            let dora_mag = if entry.dora {
+                any_dora = true;
+                Some(read_tensor("lora_magnitude_vector")?.1)
+            } else {
+                None
+            };
+            let fmt = if dora_mag.is_some() {
+                LoraFormat::Dora
+            } else {
+                LoraFormat::StandardLora
+            };
+            let eff_alpha = if adapter_scale.abs() > 1e-12 {
+                (entry.alpha * entry.strength / f64::from(adapter_scale)) as f32
+            } else {
+                entry.alpha as f32
+            };
+            deltas.push(LoraLayerDelta::new(
+                target, ds[1], us[0], entry.rank, eff_alpha, down, up, dora_mag, fmt,
+            )?);
+        }
+        if !deltas.is_empty() {
+            let fmt = if any_dora {
+                LoraFormat::Dora
+            } else {
+                LoraFormat::StandardLora
+            };
+            let strength = if adapter_scale.is_finite() && adapter_scale != 0.0 {
+                adapter_scale
+            } else {
+                1.0
+            };
+            out.push(ComposedCheckpointLora {
+                name: label.clone(),
+                is_pdd,
+                adapter: LoraAdapter::from_layers(label, fmt, strength, deltas),
+            });
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
