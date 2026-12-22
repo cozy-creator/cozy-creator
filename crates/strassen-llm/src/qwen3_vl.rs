@@ -1485,6 +1485,59 @@ pub fn p_h3_image_taps() -> Taps {
     )
 }
 
+/// Canonical Qwen-Image 2.1 ChatML system prefix dropped from conditioning hidden states.
+pub const QWEN_IMAGE_2_SYS_PREFIX: &str =
+    "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n";
+
+/// Format a prompt + `num_images` ordered reference images into the exact Qwen-Image 2.1 ChatML
+/// template (`QWEN_IMAGE_2_SYS_PREFIX` + `<|im_start|>user\n<image1><__media__>...{body}<|im_end|>\n<|im_start|>assistant\n`).
+pub fn format_qwen_image_2_prompt(prompt: &str, num_images: usize) -> String {
+    let body = if prompt.is_empty() { " " } else { prompt };
+    if num_images == 0 {
+        if prompt.starts_with(QWEN_IMAGE_2_SYS_PREFIX) {
+            return prompt.to_owned();
+        }
+        return format!(
+            "{QWEN_IMAGE_2_SYS_PREFIX}<|im_start|>user\n{body}<|im_end|>\n<|im_start|>assistant\n"
+        );
+    }
+    let mut out = String::with_capacity(
+        QWEN_IMAGE_2_SYS_PREFIX.len() + num_images * 24 + body.len() + 48,
+    );
+    out.push_str(QWEN_IMAGE_2_SYS_PREFIX);
+    out.push_str("<|im_start|>user\n");
+    for pic_idx in 1..=num_images {
+        if pic_idx > 1 {
+            out.push(' ');
+        }
+        out.push_str(&format!("<image{pic_idx}><__media__>"));
+    }
+    out.push_str(body);
+    out.push_str("<|im_end|>\n<|im_start|>assistant\n");
+    out
+}
+
+/// Build an on-device raw Qwen-Image 2.1 [`TextEncode`] specification from a pre-formatted
+/// [`format_qwen_image_2_prompt`] string, preserving exact system-prefix drop, assistant suffix,
+/// ordered `<imageN><__media__>` framing, `image_pad_mask`, and `Tap::PreFinalNorm`.
+pub fn qwen_image_2_raw_encode<'a>(
+    formatted_prompt: &'a str,
+    media: &'a [Media],
+    drop_prefix: u32,
+    num_layers: u32,
+) -> TextEncode<'a> {
+    TextEncode::raw(&MODEL, formatted_prompt)
+        .with_media(media)
+        .with_taps(qwen_image_2_taps(num_layers))
+        .with_special(false, true)
+        .with_drop_prefix(drop_prefix)
+        .with_overflow(if media.is_empty() {
+            Overflow::Truncate
+        } else {
+            Overflow::Fail
+        })
+}
+
 /// Build a canonical Qwen-Image 2.1 [`TextEncode`] specification preserving ordered multi-reference
 /// media, system-prefix drop, and pre-final-norm tap.
 pub fn qwen_image_2_encode<'a>(

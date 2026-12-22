@@ -905,6 +905,7 @@ pub struct HostAuthorSession {
     active_adapter_fingerprint: Option<[u8; 32]>,
     text_encode_template: Option<TextEncodeRequest>,
     text_backend_id: String,
+    last_vram_telemetry: RequestVramTelemetry,
 }
 
 impl HostAuthorSession {
@@ -1044,6 +1045,7 @@ impl HostAuthorSession {
             active_adapter_fingerprint: Some([0u8; 32]),
             text_encode_template: None,
             text_backend_id: "run-ctx-text-encoder".to_owned(),
+            last_vram_telemetry: RequestVramTelemetry::default(),
         })
     }
 
@@ -1434,6 +1436,7 @@ impl HostAuthorSession {
             active_adapter_fingerprint: None,
             text_encode_template: None,
             text_backend_id: "run-ctx-text-encoder".to_owned(),
+            last_vram_telemetry: RequestVramTelemetry::default(),
         };
         let _ = host.sync_ctx_loras(ctx)?;
         let _ = host.try_mount_native_text_encoder_from_ctx(ctx, DEFAULT_TEXT_ROLE);
@@ -1552,20 +1555,23 @@ impl HostAuthorSession {
             .rebind_weights(Arc::clone(&self.store));
     }
 
-    /// Inspect `ctx.weights()` for a bound text-encoder checkpoint (TensorFS `.cozytensors` or
-    /// standalone `.gguf`) on `role` (or an embedded `"text_encoder"` component on any bound
-    /// checkpoint) and mount it natively when it uses a qualified `strassen-llm` architecture
-    /// (`Qwen3`, `Qwen3-VL`, or `Qwen3.5`).
+    /// Inspect `weights` for a bound text-encoder checkpoint (TensorFS `.cozytensors` or
+    /// standalone `.gguf`) on `role` (or by leaf name / embedded `"text_encoder"` component) and
+    /// mount it natively when it uses a qualified `strassen-llm` architecture (`Qwen3`,
+    /// `Qwen3-VL`, or `Qwen3.5`).
     ///
     /// Returns `Ok(None)` cleanly when no text-encoder checkpoint is bound or its architecture is
     /// not natively qualified (leaving the legacy host bridge untouched).
-    pub fn try_mount_native_text_encoder_from_ctx(
+    pub fn try_mount_native_text_encoder_from_weights(
         &mut self,
-        ctx: &RunCtx<'_>,
+        weights: &WeightSlots,
         role: &str,
     ) -> Result<Option<MountedNativeLlm>> {
-        if let Some(ck) = ctx.weights().checkpoint(role) {
-            let comp = ctx.weights().component_name(role);
+        if let Some(ck) = weights
+            .checkpoint(role)
+            .or_else(|| weights.checkpoint_by_leaf(role))
+        {
+            let comp = weights.component_name(role);
             if inspect_cozytensors_te_arch(ck, comp)
                 .ok()
                 .and_then(|a| a.to_native_llm())
@@ -1576,7 +1582,7 @@ impl HostAuthorSession {
                 return Ok(Some(mounted));
             }
         }
-        if let Some(path) = ctx.weights().path(role)
+        if let Some(path) = weights.path(role)
             && path.is_file()
             && path
                 .extension()
@@ -1591,7 +1597,7 @@ impl HostAuthorSession {
             return Ok(Some(mounted));
         }
         // Fallback: unified checkpoint (e.g. `anima`) carrying an embedded `text_encoder` component.
-        for (_, ck) in ctx.weights().checkpoints() {
+        for (_, ck) in weights.checkpoints() {
             if ck.header().component("text_encoder").is_some()
                 && inspect_cozytensors_te_arch(ck, Some("text_encoder"))
                     .ok()
@@ -1607,6 +1613,16 @@ impl HostAuthorSession {
             }
         }
         Ok(None)
+    }
+
+    /// Inspect `ctx.weights()` for a bound text-encoder checkpoint and mount it natively onto
+    /// `role` when qualified (delegates to [`Self::try_mount_native_text_encoder_from_weights`]).
+    pub fn try_mount_native_text_encoder_from_ctx(
+        &mut self,
+        ctx: &RunCtx<'_>,
+        role: &str,
+    ) -> Result<Option<MountedNativeLlm>> {
+        self.try_mount_native_text_encoder_from_weights(ctx.weights(), role)
     }
 
     /// True if `role` is bound to a mounted native on-device `strassen-llm` text encoder.
@@ -1686,6 +1702,30 @@ impl HostAuthorSession {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .set_adapters(overlay)
+            .map_err(map_author_error)
+    }
+
+    /// Atomically replace the entire named adapter stack on this session's weight store.
+    /// If validation or GPU prebake fails, rolls back to the exact previous stack (`§1.5`).
+    pub fn set_adapter_stack(
+        &mut self,
+        stack: Vec<(String, AdapterOverlay)>,
+    ) -> Result<u64> {
+        self.session
+            .set_adapter_stack(stack)
+            .map_err(map_author_error)
+    }
+
+    /// Atomically replace the named adapter stack together with optional dim-0 slice overrides on a
+    /// companion slot (e.g. Fun-Acc PDD heads). Validation and rollback cover adapters, companion
+    /// slot overrides, and store revision together as one transaction.
+    pub fn set_adapter_stack_with_dim0_slices(
+        &mut self,
+        stack: Vec<(String, AdapterOverlay)>,
+        slot_slices: Option<(&str, &str, Option<&HostTensor>)>,
+    ) -> Result<u64> {
+        self.session
+            .set_adapter_stack_with_dim0_slices(stack, slot_slices)
             .map_err(map_author_error)
     }
 
@@ -2028,6 +2068,17 @@ impl HostAuthorSession {
         let declared_roles = self.declared_roles.clone();
         let role_adapters = self.role_adapters.clone();
         let artifacts = Arc::clone(&self.artifacts);
+        self.session.clear_peak_plan_vram_bytes();
+        let vram_samples = RefCell::new((0u64, 0u64));
+        let sample_vram = |eng: &Engine| {
+            if let Some((used, _total)) = eng.mem_info() {
+                let mut g = vram_samples.borrow_mut();
+                g.0 = g.0.max(used);
+                g.1 = g.1.saturating_add(1);
+            }
+        };
+        sample_vram(&engine);
+        let _yield_loop_guard = yield_gate.as_ref().map(|g| g.enter_loop());
 
         let (res, output_meta, plan_peak_vram) = {
             let mut sess_guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
@@ -2180,6 +2231,22 @@ impl HostAuthorSession {
         }
         let val = res.map_err(map_author_error)?;
         Ok((val, output_meta, peak_vram))
+    }
+
+    /// Structured high-water peak VRAM, post-settle end residency, and cap telemetry from the most
+    /// recent [`Self::run_request_with`] call (`S5`).
+    #[inline]
+    pub fn last_request_vram_telemetry(&self) -> RequestVramTelemetry {
+        self.last_vram_telemetry
+    }
+
+    /// Current GPU bytes held by this session's backend (`resident_pinned + allocated_arena`).
+    #[inline]
+    pub fn resident_gpu_bytes(&self) -> u64 {
+        self.session
+            .backend()
+            .resident_pinned_bytes()
+            .saturating_add(self.session.backend().allocated_arena_bytes() as u64)
     }
 
     /// Snapshot of live backend execution telemetry (CUDA Graph captures/replays, DMA bytes, allocs).
