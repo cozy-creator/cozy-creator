@@ -1693,6 +1693,12 @@ impl LiveExecBackend {
         output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
         build_ordered: bool,
     ) -> Result<BoundExecOutput, ExecError> {
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda() {
+            self.engine
+                .make_current()
+                .map_err(|e| map_strassen_err("execute_ctx", 0, e))?;
+        }
         // Zero-overhead warm CUDA Graph replay fast path: when the exact graph fingerprint,
         // prepared generation, pinned-weight epoch, arena VA, and direct-VA buffer pointers match
         // the last verified captured graph, skip redundant `verify_schedule` + `prepare` + SHA-256
@@ -5886,6 +5892,9 @@ impl ExecBackend for LiveExecBackend {
         let (out, was_resident) = {
             #[cfg(feature = "cuda")]
             if self.engine.is_cuda() {
+                self.engine
+                    .make_current()
+                    .map_err(|e| map_strassen_err("readback_ctx", handle.byte_len(), e))?;
                 let cuda = self
                     .engine
                     .cuda_inner()
@@ -5960,6 +5969,9 @@ impl ExecBackend for LiveExecBackend {
         }
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
+            self.engine
+                .make_current()
+                .map_err(|e| map_strassen_err("import_tensor_ctx", declared, e))?;
             let cuda = self
                 .engine
                 .cuda_inner()
@@ -6019,8 +6031,20 @@ impl ExecBackend for LiveExecBackend {
                             }
                         }
                         if !uploaded_async {
-                            buf.upload_sync(bytes, cuda.compute_stream())
-                                .map_err(|e| map_strassen_err("import_tensor_h2d", declared, e))?;
+                            buf.upload_sync(bytes, cuda.compute_stream()).map_err(|e| {
+                                map_strassen_err(
+                                    &format!(
+                                        "import_tensor_h2d(shape={:?},dtype={:?},len={},ptr={:#x},buf={})",
+                                        desc.shape,
+                                        desc.dtype,
+                                        bytes.len(),
+                                        buf.ptr(),
+                                        buf.bytes()
+                                    ),
+                                    declared,
+                                    e,
+                                )
+                            })?;
                         }
                     }
                     let handle = self.tensor_store.insert_cuda_device(desc, buf, declared)?;
