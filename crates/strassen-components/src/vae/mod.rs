@@ -117,8 +117,9 @@ pub use qwen_image::{
     unpack_latents, validate_vae_dtype, validate_vae_dtype_for_config,
 };
 pub use qwen_image_net::{
-    QwenImageVaeConfig, qwen_image_vae_decode, qwen_image_vae_decode_raw, qwen_image_vae_encode,
-    qwen_image_vae_encode_moments,
+    QwenImageVaeConfig, qwen_image_vae_decode, qwen_image_vae_decode_packed_on_request,
+    qwen_image_vae_decode_raw, qwen_image_vae_encode, qwen_image_vae_encode_moments,
+    qwen_image_vae_encode_packed_on_request,
 };
 pub use video_3d_net::{
     Hunyuan3dVaeConfig, hunyuan3d_vae_decode, hunyuan3d_vae_encode, hunyuan3d_vae_encode_moments,

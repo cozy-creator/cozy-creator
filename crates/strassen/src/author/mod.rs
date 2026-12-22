@@ -67,8 +67,9 @@ pub use tiling::{
 };
 pub use weights::{
     AdapterOverlay, CheckpointMount, CheckpointWeightStore, EncodedWeightMeta, EncodedWeightPart,
-    ProbeWeightResolver, apply_adapter_overlay_bytes, derive_manifest_from_graph,
-    derive_manifest_from_graphs,
+    LoadedComposedAdapter, ProbeWeightResolver, apply_adapter_overlay_bytes,
+    decode_checkpoint_tensor_f32, derive_manifest_from_graph, derive_manifest_from_graphs,
+    load_checkpoint_lora_component, load_composed_checkpoint_loras,
 };
 
 #[cfg(test)]

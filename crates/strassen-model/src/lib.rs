@@ -30,7 +30,7 @@ pub mod text_encoder;
 pub mod vram;
 pub mod weights;
 pub use crate::adapters::{AdapterStackCache, load_peft_lora_from_checkpoint};
-pub use crate::author_host::HostAuthorSession;
+pub use crate::author_host::{HostAuthorSession, TextEncodeMeta};
 pub use crate::text_encoder::{ChatTemplate, encode_text_bf16};
 pub use crate::weights::{open_component_loader, load_checkpoint_tokenizer};
 

@@ -1,6 +1,6 @@
 [package]
 name = "qwen-image-2"
-description = "Qwen-Image 2.1 4MP DiT topology (297-tensor QwenImage21Transformer2DModel, 3-axis M-RoPE, causal prefix KV-cache, Turbo/PDD scheduler, VAE metadata) and CUDA/cuBLASLt/varena GPU runner"
+description = "Qwen-Image 2.1 4MP DiT on the Strassen Developer API (297-tensor QwenImage21Transformer2DModel, 3-axis M-RoPE, device-resident block-causal prefix KV, Fun-Acc PDD Turbo, unified Qwen-Image VAE)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1,0 +1,3 @@
+{draft}
+
+If this request asks for a transparent background, or for the background to be removed with nothing put in its place, write rewritten_prompt in Qwen-Image-2.1's transparency template: "This is an RGBA image with transparency. <description>. The image has alpha channel and the background is transparent.", and describe no backdrop, white background or checkerboard.

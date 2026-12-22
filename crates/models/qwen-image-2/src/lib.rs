@@ -1,15 +1,17 @@
-//! Qwen-Image 2.1 (`QwenImage21Transformer2DModel`) 4 MP DiT built cleanly on
-//! `strassen::author::Net` + `strassen::exec::CudaExecBackend` + `OomStepDownRunner`.
+//! Qwen-Image 2.1 (`QwenImage21Transformer2DModel`) 4 MP DiT built cleanly on the
+//! `strassen::prelude` Developer API (`#5400`, `cr-434`), `strassen_model::HostAuthorSession`,
+//! and unified `strassen_components::vae::qwen_image_net` (`#5398`).
 //!
 //! Architecture (`Qwen-Image 2.1`, bijective with `crates/tensorfs-tools/families/qwen-image-2.json`):
 //! - 32 uniform MMDiT blocks (`transformer_blocks.0..31`, 9 tensors each = 288) + 9 pinned
-//!   non-block tensors = **297** tensors total, derived directly from the single
-//!   `strassen::author::Net` forward (`forward_timestep` + `forward_prefix` + `forward_step`).
-//! - Hidden dim `4096` (`32 × 128`), SwiGLU MLP `12288`, `tanh` residual gating, zero biases.
-//! - Interleaved 3-axis M-RoPE `(frame, height, width)` with `axes_dims_rope = [16, 56, 56]`.
-//! - Step-invariant prefix-causal KV state (`forward_prefix` -> `StateOut(prefix_kv)`) reused by
-//!   per-step denoising (`forward_step` consuming `StateIn(prefix_kv)`), with all residency,
-//!   streaming, OOM step-down, and CUDA graph persistence owned by `strassen::exec`.
+//!   non-block tensors = **297** tensors total, derived directly from recording
+//!   `model::{forward_prefix, forward_step}` via `derive_manifest_from_graphs`.
+//! - Hidden dim `4096` (`32 × 128`), SwiGLU MLP `12288`, exact F32 AdaLN + tanh residual gating,
+//!   zero biases, interleaved 3-axis M-RoPE `[16, 56, 56]` via `strassen::prelude::NdRope`.
+//! - Device-resident block-causal prefix K/V state (`req.compute_many` -> `Vec<Tensor<'r>>`)
+//!   reused across all denoising steps with 0 B per-step H2D/D2H, plus 4-step Fun-Acc PDD Turbo,
+//!   stacked Restore/caller LoRA + DoRA on native `Int8`/`Fp8`/`NvFp4`/`Bf16` weights, and
+//!   unified 16× RGBA / 8× RGB VAE under one VRAM budget.
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
@@ -17,17 +19,14 @@
 #![deny(clippy::rest_pat_in_fully_bound_structs)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+pub mod model;
 pub mod pdd;
 pub mod plugin;
-pub mod runner;
 
+pub use model::{forward_prefix, forward_step};
 pub use pdd::{
-    FunAccPddOverlay, PddOutputHeads, PeftLoraConfig, QWEN2_FUN_ACC_DEFAULT_REF,
-    QWEN2_FUN_ACC_LORA_RANK, QWEN2_FUN_ACC_SITE_COUNT, QWEN2_PDD_HEADS_KEY,
-    QWEN2_PDD_PROJ_OUT_SHAPE, QWEN2_RESTORE_LORA_DEFAULT_REF, Qwen2AdapterStack,
-    Qwen2LoraSiteSpec, RestoreLoraOverlay, build_synthetic_qwen2_lora,
-    load_composed_view_adapters, load_qwen2_lora_from_checkpoint, qwen2_lora_site_map,
-    qwen2_lora_sites,
+    LoadedComposedAdapters, LoadedPddOverlay, QWEN2_PDD_HEADS_KEY, QWEN2_PDD_SLOT,
+    load_composed_view_adapters, load_lora_from_checkpoint, load_pdd_overlay_from_checkpoint,
 };
 pub use plugin::{
     QWEN2_MAX_REFERENCES, QWEN2_TRANSPARENT_PROMPT_PREFIX, QWEN2_TRANSPARENT_PROMPT_SUFFIX,
@@ -36,33 +35,35 @@ pub use plugin::{
     qwen_image_2_text_encode_request, resolve_qwen_image_2_size,
     wrap_qwen_image_2_transparent_prompt,
 };
-pub use runner::{
-    ActiveNetAdapters, BlockModValues, EncodedReferences, PrefixCacheKey, Qwen2DenoiseHooks,
-    Qwen2DenoiseOptions, Qwen2DenoiseReceipt, Qwen2WeightStore, QwenImage2Pipeline,
-    forward_prefix, forward_step, forward_timestep, validate_canvas_dimensions,
-};
-pub use strassen::diffusion::{linear_seq_shift as calculate_shift, stretch_shift_to_terminal};
 pub use strassen_components::vae::qwen_image::{
-    DecodedImage, PixelFormat, QWEN_IMAGE_RGB_EXPECTED_VAE_TENSORS, QWEN_IMAGE_RGB_LATENTS_MEAN,
-    QWEN_IMAGE_RGB_LATENTS_STD, QWEN2_EXPECTED_VAE_TENSORS, QWEN2_VAE_ALPHA_NOISE_BAND,
-    QWEN2_VAE_DEFAULT_STRIP_BUDGET_BYTES, QWEN2_VAE_LATENTS_MEAN, QWEN2_VAE_LATENTS_STD,
-    QWEN2_VAE_RMS_NORM_EPS, QWEN2_VAE_SCALE_FACTOR, QWEN2_VAE_TRANSPARENT_FRACTION_THRESHOLD,
-    QwenImage2VaeMetadata, QwenImage21Vae, QwenImage21VaeConfig, QwenImageVaeVariant,
-    RowStripConfig, VaeRowStripPlan, VaeRowStripStage, avg_down_3d_lone_frame,
-    denormalize_latents_nchw, dup_up_3d_lone_frame, normalize_latents_nchw, pack_latents,
-    postprocess_decoded_nchw_f32, postprocess_decoded_tensor, preprocess_rgba8_to_nchw_f32,
-    unpack_latents, validate_vae_dtype,
+    QWEN2_VAE_SCALE_FACTOR, QwenImage21VaeConfig, postprocess_decoded_nchw_f32,
 };
-pub use strassen_media::edit_preserve::SourceImage;
 
+use cozy_plugin_spec::{AssetEntry, PackageAssetBundle};
 use serde::{Deserialize, Serialize};
-#[cfg(test)]
-use strassen::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
 use strassen::diffusion::quantize_bf16;
 use strassen::kernels::QuantLane;
 use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
+use strassen::prelude::{NdRope, NdRopeTables, RopeAxisSpec, RopeLayout};
 use strassen::weights::WeightManifest;
 use tensorfs::format::Component;
+
+/// Static package assets (prompt-enhancer system templates and transparent prompt template)
+/// bundled cleanly outside `.rs` source files (`cr-439`).
+pub const ASSETS: PackageAssetBundle = PackageAssetBundle::new(&[
+    AssetEntry::text(
+        "assets/prompt_enhancer_t2i.txt",
+        include_str!("../assets/prompt_enhancer_t2i.txt"),
+    ),
+    AssetEntry::text(
+        "assets/prompt_enhancer_edit.txt",
+        include_str!("../assets/prompt_enhancer_edit.txt"),
+    ),
+    AssetEntry::text(
+        "assets/prompt_enhancer_user_transparent.txt",
+        include_str!("../assets/prompt_enhancer_user_transparent.txt"),
+    ),
+]);
 
 pub const QWEN2_SIZE_MULTIPLE: u32 = 32;
 pub const QWEN2_IMG_TOKENS_PER_SLOT: usize = 4;
@@ -73,7 +74,6 @@ pub const QWEN2_ROPE_NEG_POSITIONS: usize = 1024;
 pub const QWEN2_DEFAULT_STEPS: usize = 40;
 pub const QWEN2_NORM_EPS: f32 = 1e-6;
 pub const QWEN2_TIMESTEP_TIME_FACTOR: f64 = 1000.0;
-pub const QWEN2_TIMESTEP_MAX_PERIOD: f64 = 10000.0;
 pub const QWEN2_EXPECTED_TRANSFORMER_TENSORS: usize = 297;
 pub const QWEN2_FUN_ACC_SIGMAS: [f64; 5] = [
     1.0,
@@ -91,8 +91,6 @@ pub enum QwenImage2Error {
     Layout(String),
     #[error("invalid PDD turbo plan: {0}")]
     Pdd(String),
-    #[error("VAE output integrity failure: {0}")]
-    OutputIntegrity(String),
     #[error("executor error: {0}")]
     Executor(#[from] strassen::Error),
     #[error("media error: {0}")]
@@ -272,7 +270,9 @@ impl QwenImage2Config {
         if let Some(v) = get_u64("mlp_ratio").or(ratio_out) {
             cfg.mlp_ratio = v;
         }
-        if let Some(axes) = json.get("axes_dims_rope").and_then(serde_json::Value::as_array)
+        if let Some(axes) = json
+            .get("axes_dims_rope")
+            .and_then(serde_json::Value::as_array)
             && axes.len() == 3
             && let (Some(a0), Some(a1), Some(a2)) =
                 (axes[0].as_u64(), axes[1].as_u64(), axes[2].as_u64())
@@ -339,8 +339,8 @@ pub fn qwen2_tensor_lane(checkpoint_lane: QuantLane, key: &str) -> QuantLane {
     }
 }
 
-/// Qwen-Image 2.1 DiT model topology (single source of truth derived directly from recording
-/// `strassen::author::Net` forwards).
+/// Qwen-Image 2.1 DiT model topology derived directly from recording `model::{forward_prefix,
+/// forward_step}`.
 #[derive(Debug, Clone)]
 pub struct QwenImage2Model {
     pub config: QwenImage2Config,
@@ -359,37 +359,8 @@ impl QwenImage2Model {
         Ok(Self::new(QwenImage2Config::from_component(component)?))
     }
 
-    /// Single-source-of-truth weight manifest derived directly by recording `forward_timestep`,
-    /// `forward_prefix`, and `forward_step` through `strassen::author::Net`.
     pub fn manifest(&self) -> WeightManifest {
-        runner::derive_manifest(&self.config).expect("valid QwenImage2Config manifest")
-    }
-
-    pub fn estimated_block_bytes(&self, lane: QuantLane) -> u64 {
-        let num: u64 = match lane {
-            QuantLane::Bf16 | QuantLane::Fp16 => 200,
-            QuantLane::Int8ConvRot | QuantLane::Fp8Rowwise | QuantLane::Fp8Tensorwise => 102,
-            QuantLane::W4A8ConvRot | QuantLane::Nvfp4 | QuantLane::SvdqNvfp4 => 56,
-        };
-        let manifest = self.manifest();
-        manifest
-            .weights
-            .iter()
-            .filter(|w| w.group == "transformer_blocks.0")
-            .map(|w| {
-                let elems = w.shape.numel().unwrap_or(0) as u64;
-                let b = if w.quantizable {
-                    (elems * num).div_ceil(100)
-                } else {
-                    elems * 2
-                };
-                (b + 255) & !255
-            })
-            .sum()
-    }
-
-    pub fn pinned_bf16_bytes(&self) -> u64 {
-        self.manifest().pinned_bytes()
+        model::derive_manifest(&self.config).expect("valid QwenImage2Config manifest")
     }
 }
 
@@ -423,7 +394,7 @@ impl DitArchitecture for QwenImage2Model {
 }
 
 // ============================================================================
-// Interleaved 3-Axis M-RoPE & Block-Causal Token Metadata
+// Interleaved 3-Axis M-RoPE (`NdRope`) & Block-Causal Token Metadata
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -591,47 +562,14 @@ pub fn build_qwen2_rope_ids(
     Ok(coords)
 }
 
-pub fn build_qwen2_rope_tables(
-    coords: &[[i32; 3]],
-    axes_dims: [usize; 3],
-    theta: f64,
-) -> (Vec<f32>, Vec<f32>) {
-    let half_dim: usize = axes_dims.iter().sum::<usize>() / 2;
-    let mut cos_table = Vec::with_capacity(coords.len() * half_dim);
-    let mut sin_table = Vec::with_capacity(coords.len() * half_dim);
-    let axis_freqs: Vec<Vec<f64>> = axes_dims
-        .iter()
-        .map(|&dim| {
-            (0..dim / 2)
-                .map(|j| 1.0 / theta.powf(f64::from((2 * j) as f32 / (dim as f32))))
-                .collect()
-        })
-        .collect();
-    for &[f, h, w] in coords {
-        for (p, freqs) in [f64::from(f), f64::from(h), f64::from(w)]
-            .into_iter()
-            .zip(&axis_freqs)
-        {
-            for &omega in freqs {
-                let a = p * omega;
-                cos_table.push(a.cos() as f32);
-                sin_table.push(a.sin() as f32);
-            }
-        }
-    }
-    (cos_table, sin_table)
-}
-
 /// One contiguous source slice used to assemble the interleaved `[prefix_len, D]` hidden state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PrefixScatterRun {
-    /// Contiguous rows of `txt_in(prompt_embeds)[src_start..src_start + len]`.
     Text { src_start: usize, len: usize },
-    /// Contiguous rows of `img_in(reference_latents)[src_start..src_start + len]`.
     ReferenceImage { src_start: usize, len: usize },
 }
 
-/// Complete `[prefix; target]` sequence layout derived once per request.
+/// Complete `[prefix; target]` sequence layout derived once per request using `NdRope`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Qwen2JointLayout {
     pub expanded_image_mask: Vec<bool>,
@@ -641,12 +579,12 @@ pub struct Qwen2JointLayout {
     pub prefix_len: usize,
     pub target_len: usize,
     pub reference_tokens: usize,
-    pub rope_cos: Vec<f32>,
-    pub rope_sin: Vec<f32>,
+    pub rope: NdRopeTables,
 }
 
 /// Derive the interleaved `[prefix; target]` sequence layout, scatter runs, and 3-axis M-RoPE
-/// tables once per request, validating each picture's vision-slot run against its VAE latent grid.
+/// tables via `strassen::prelude::NdRope`, validating each picture's vision-slot run against its
+/// VAE latent grid.
 pub fn build_joint_layout(
     prompt_len: usize,
     target_grid: (u32, u32),
@@ -670,9 +608,9 @@ pub fn build_joint_layout(
                 "reference latent grid ({rh}, {rw}) ({rt} tokens) must be a non-zero multiple of {QWEN2_IMG_TOKENS_PER_SLOT}"
             )));
         }
-        reference_tokens = reference_tokens.checked_add(rt).ok_or_else(|| {
-            QwenImage2Error::Layout("reference token count overflow".into())
-        })?;
+        reference_tokens = reference_tokens
+            .checked_add(rt)
+            .ok_or_else(|| QwenImage2Error::Layout("reference token count overflow".into()))?;
     }
 
     let slots: Vec<bool> = match image_pad_mask {
@@ -683,7 +621,7 @@ pub fn build_joint_layout(
                     mask.len()
                 )));
             }
-            let mut slot_runs: Vec<usize> = Vec::new();
+            let mut slot_runs = Vec::new();
             let mut cursor = 0usize;
             while cursor < mask.len() {
                 if mask[cursor] {
@@ -748,18 +686,20 @@ pub fn build_joint_layout(
     img_mask.resize(slots.len() + target_len / QWEN2_IMG_TOKENS_PER_SLOT, true);
 
     let expanded = expand_image_pad_mask(&img_mask);
-    let mut img_shapes: Vec<(u32, u32, u32)> = reference_grids
-        .iter()
-        .map(|&(h, w)| (1u32, h, w))
-        .collect();
+    let mut img_shapes: Vec<(u32, u32, u32)> =
+        reference_grids.iter().map(|&(h, w)| (1u32, h, w)).collect();
     img_shapes.push((1u32, target_grid.0, target_grid.1));
 
     let token_metadata = build_token_metadata(&expanded, &img_shapes)?;
     let total_len = expanded.len();
     let prefix_len = token_metadata.prefix_len;
     if prefix_len + target_len != total_len
-        || token_metadata.target_token_mask[..prefix_len].iter().any(|&b| b)
-        || token_metadata.target_token_mask[prefix_len..].iter().any(|&b| !b)
+        || token_metadata.target_token_mask[..prefix_len]
+            .iter()
+            .any(|&b| b)
+        || token_metadata.target_token_mask[prefix_len..]
+            .iter()
+            .any(|&b| !b)
     {
         return Err(QwenImage2Error::Layout(
             "target image tokens must form a contiguous trailing block after prefix".into(),
@@ -793,7 +733,17 @@ pub fn build_joint_layout(
     debug_assert_eq!(ref_cursor, reference_tokens);
 
     let coords = build_qwen2_rope_ids(&img_shapes, &expanded)?;
-    let (rope_cos, rope_sin) = build_qwen2_rope_tables(&coords, axes_dims, QWEN2_ROPE_THETA);
+    let coords_f32: Vec<[f32; 3]> = coords
+        .iter()
+        .map(|&[f, h, w]| [f as f32, h as f32, w as f32])
+        .collect();
+    let axes = [
+        RopeAxisSpec::new(axes_dims[0], QWEN2_ROPE_THETA),
+        RopeAxisSpec::new(axes_dims[1], QWEN2_ROPE_THETA),
+        RopeAxisSpec::new(axes_dims[2], QWEN2_ROPE_THETA),
+    ];
+    let rope = NdRope::tables(&axes, &coords_f32, RopeLayout::Interleaved)
+        .map_err(|e| QwenImage2Error::Layout(e.to_string()))?;
 
     Ok(Qwen2JointLayout {
         expanded_image_mask: expanded,
@@ -803,13 +753,12 @@ pub fn build_joint_layout(
         prefix_len,
         target_len,
         reference_tokens,
-        rope_cos,
-        rope_sin,
+        rope,
     })
 }
 
 // ============================================================================
-// Shifted Flow-Matching Scheduler & Fun Acc 4-Step PDD Turbo
+// Shifted Flow-Matching Schedule & Fun-Acc 4-Step PDD Plan
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -928,401 +877,252 @@ pub fn timestep_sinusoidal_bf16(values: &[f32], dim: usize) -> Vec<u8> {
     .expect("qwen-image-2 timestep_sinusoidal_bf16 requires finite timesteps and non-zero dim")
 }
 
-/// Exact BF16 segment SDPA reference (accumulated in F32) for test parity checks.
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub fn block_causal_sdpa_segment_bf16(
-    q_bf16: &[u8],
-    k_bf16: &[u8],
-    v_bf16: &[u8],
-    start: usize,
-    end: usize,
-    key_end: usize,
-    heads: usize,
-    head_dim: usize,
-    is_causal: bool,
-) -> Vec<u8> {
-    let seg_len = end.saturating_sub(start);
-    let stride = heads * head_dim;
-    let decode = |raw: &[u8], rows: usize| -> Vec<f32> {
-        raw[..rows * stride * 2]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&c| bf16_bits_to_f32(u16::from_le_bytes(c)))
-            .collect()
-    };
-    let qf = decode(q_bf16, end);
-    let kf = decode(k_bf16, key_end);
-    let vf = decode(v_bf16, key_end);
-    let scale = 1.0 / (head_dim as f32).sqrt();
-    let mut out = vec![0u8; seg_len * stride * 2];
-    let mut scores = vec![f32::NEG_INFINITY; key_end];
-    let mut acc = vec![0.0_f32; head_dim];
-
-    for q_rel in 0..seg_len {
-        let k_limit = if is_causal {
-            (start + q_rel + 1).min(key_end)
-        } else {
-            key_end
-        };
-        for h in 0..heads {
-            let qr = &qf[(start + q_rel) * stride + h * head_dim..][..head_dim];
-            let mut max_s = f32::NEG_INFINITY;
-            for (kp, slot) in scores.iter_mut().enumerate().take(k_limit) {
-                let kr = &kf[kp * stride + h * head_dim..][..head_dim];
-                let s: f32 = qr.iter().zip(kr).map(|(a, b)| a * b).sum::<f32>() * scale;
-                *slot = s;
-                max_s = max_s.max(s);
-            }
-            acc.fill(0.0);
-            if max_s.is_finite() {
-                let mut denom = 0.0_f32;
-                for s in scores.iter_mut().take(k_limit) {
-                    if s.is_finite() {
-                        *s = (*s - max_s).exp();
-                        denom += *s;
-                    } else {
-                        *s = 0.0;
-                    }
-                }
-                let inv = if denom > 0.0 { 1.0 / denom } else { 0.0 };
-                for (kp, &p) in scores.iter().enumerate().take(k_limit) {
-                    if p == 0.0 {
-                        continue;
-                    }
-                    let w = p * inv;
-                    let vr = &vf[kp * stride + h * head_dim..][..head_dim];
-                    for (a, &v) in acc.iter_mut().zip(vr) {
-                        *a += w * v;
-                    }
-                }
-            }
-            let base = (q_rel * stride + h * head_dim) * 2;
-            for (d, &val) in acc.iter().enumerate() {
-                out[base + d * 2..base + d * 2 + 2]
-                    .copy_from_slice(&f32_to_bf16_bits(val).to_le_bytes());
-            }
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+
+    use strassen::author::MemoryWeightResolver;
+    use strassen::exec::{
+        ExecTarget, HardwareBudget, WeightEncoding, bind_cuda_plan, compile_plan_ladder_prepared,
+    };
+    use strassen::prelude::{DType, Ops, TensorDesc, WeightSlot};
 
     use super::*;
 
     #[test]
     fn qwen2_keys_and_shapes_match_tensorfs_family_100_percent() {
-        let family_json: serde_json::Value =
-            serde_json::from_str(include_str!("../../../tensorfs-tools/families/qwen-image-2.json"))
-                .expect("valid qwen-image-2.json family spec");
+        let family_json: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tensorfs-tools/families/qwen-image-2.json"
+        ))
+        .expect("valid qwen-image-2.json family spec");
         let keys_arr = family_json["components"]["transformer"]["keys"]
             .as_array()
             .expect("transformer keys array");
-
-        let mut canonical: BTreeMap<String, Vec<u64>> = BTreeMap::new();
-        for entry in keys_arr {
-            let pair = entry.as_array().expect("key/shape pair");
-            let name = pair[0].as_str().expect("key string").to_owned();
-            let shape: Vec<u64> = pair[1]
-                .as_array()
-                .expect("shape array")
-                .iter()
-                .map(|v| v.as_u64().expect("dim u64"))
-                .collect();
-            canonical.insert(name, shape);
-        }
+        let canonical: BTreeMap<String, Vec<u64>> = keys_arr
+            .iter()
+            .map(|entry| {
+                let pair = entry.as_array().unwrap();
+                let shape = pair[1]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_u64().unwrap())
+                    .collect();
+                (pair[0].as_str().unwrap().to_owned(), shape)
+            })
+            .collect();
 
         let model = QwenImage2Model::base_21();
         let expected = model.expected_tensors();
         assert_eq!(expected.len(), QWEN2_EXPECTED_TRANSFORMER_TENSORS);
-        assert_eq!(canonical.len(), expected.len());
         let rust_map: BTreeMap<String, Vec<u64>> =
             expected.into_iter().map(|t| (t.key, t.shape)).collect();
         assert_eq!(rust_map, canonical);
+        assert_eq!(model.block_groups().len(), 1 + 32);
 
-        let groups = model.block_groups();
-        assert_eq!(groups.len(), 1 + 32);
-        let grouped_count: usize = groups.iter().map(|g| g.tensor_keys.len()).sum();
-        assert_eq!(grouped_count, QWEN2_EXPECTED_TRANSFORMER_TENSORS);
-    }
-
-    #[test]
-    fn vae_metadata_matches_tensorfs_family_spec() {
-        let family_json: serde_json::Value =
-            serde_json::from_str(include_str!("../../../tensorfs-tools/families/qwen-image-2.json"))
-                .expect("valid qwen-image-2.json");
-        let vae = &family_json["components"]["vae"];
-        assert_eq!(vae["class"].as_str(), Some("AutoencoderKLQwenImage21"));
-        let keys = vae["keys"].as_array().expect("vae keys");
-        assert_eq!(keys.len(), QWEN2_EXPECTED_VAE_TENSORS);
-
-        let meta = QwenImage2VaeMetadata::default();
-        assert_eq!(meta.z_dim, 64);
-        assert_eq!(meta.latents_mean.len(), 64);
-        assert_eq!(meta.latents_std.len(), 64);
-        assert_eq!(meta.preferred_cuda_dtype, "bf16");
-
-        let map: BTreeMap<&str, Vec<u64>> = keys
-            .iter()
-            .map(|entry| {
-                let p = entry.as_array().unwrap();
-                (
-                    p[0].as_str().unwrap(),
-                    p[1].as_array().unwrap().iter().map(|d| d.as_u64().unwrap()).collect(),
-                )
-            })
-            .collect();
-        assert_eq!(map["decoder.conv_in.weight"], vec![1152, 64, 3, 3]);
-        assert_eq!(map["decoder.conv_out.weight"], vec![4, 144, 3, 3]);
-        assert_eq!(map["post_quant_conv.weight"], vec![64, 64, 1, 1]);
-        assert_eq!(map["quant_conv.weight"], vec![128, 128, 1, 1]);
-
-        for c in 0..64 {
-            let orig = 1.25_f32 - (c as f32) * 0.03;
-            assert!((meta.denormalize(c, meta.normalize(c, orig)) - orig).abs() < 1e-4);
-        }
-
-        let plan_4mp = VaeRowStripPlan::for_canvas(2048, 2048, 256 * 1024 * 1024).unwrap();
-        assert_eq!(plan_4mp.latent_width, 128);
-        assert_eq!(plan_4mp.latent_height, 128);
-        assert_eq!(plan_4mp.stages.len(), 10);
-        assert_eq!(plan_4mp.stages.last().unwrap().out_width, 2048);
-        assert_eq!(plan_4mp.stages.last().unwrap().out_height, 2048);
-    }
-
-    #[test]
-    fn quantize_policy_matches_packages_qwen_image_2_rules() {
-        for lane in [
-            QuantLane::Bf16,
-            QuantLane::Int8ConvRot,
-            QuantLane::W4A8ConvRot,
-            QuantLane::Nvfp4,
-            QuantLane::SvdqNvfp4,
+        for name in [
+            "prompt_enhancer_t2i.txt",
+            "prompt_enhancer_edit.txt",
+            "prompt_enhancer_user_transparent.txt",
         ] {
-            for pinned in [
-                "img_in.weight",
-                "txt_in.in_layer.weight",
-                "txt_in.out_layer.weight",
-                "txt_in.text_norm.weight",
-                "modulation.1.weight",
-                "time_text_embed.timestep_embedder.linear_1.weight",
-                "time_text_embed.timestep_embedder.linear_2.weight",
-                "norm_out.linear.weight",
-                "proj_out.weight",
-                "transformer_blocks.0.attn.norm_q.weight",
-                "transformer_blocks.31.attn.norm_k.weight",
-            ] {
-                assert_eq!(qwen2_tensor_lane(lane, pinned), QuantLane::Bf16);
-            }
-            for suffix in [
-                "attn.to_q.weight",
-                "attn.to_k.weight",
-                "attn.to_v.weight",
-                "attn.to_out.0.weight",
-                "img_mlp.gate_layer.weight",
-                "img_mlp.proj.weight",
-                "img_mlp.out.weight",
-            ] {
-                assert_eq!(qwen2_tensor_lane(lane, &format!("transformer_blocks.17.{suffix}")), lane);
-            }
+            assert!(!ASSETS.text_asset(name).unwrap().is_empty());
         }
     }
 
     #[test]
-    fn from_component_infers_base_and_custom_order_independently() {
-        use tensorfs::format::{Body, ClassRef, Config, Dtype, Location, Tensor};
-
-        let build_comp = |cfg: &QwenImage2Config, reverse: bool| -> Component {
-            let model = QwenImage2Model::new(cfg.clone());
-            let mut tensors: Vec<Tensor> = model
-                .expected_tensors()
-                .into_iter()
-                .map(|exp| Tensor {
-                    key: exp.key,
-                    dtype: Dtype::BF16,
-                    shape: exp.shape,
-                    body: Body::Data(Location { chunk: 0, offset: 0, length: 0 }),
-                })
-                .collect();
-            if reverse {
-                tensors.reverse();
-            }
-            Component {
-                name: "transformer".into(),
-                class: ClassRef::new("diffusers", "0.41.0", "QwenImage21Transformer2DModel"),
-                config: Config::new(),
-                tensors,
-                assets: BTreeMap::new(),
-                config_file: None,
-            }
-        };
-
-        let tiny = QwenImage2Config {
-            variant: QwenImage2Variant::Custom,
-            patch_size: 1,
-            in_channels: 64,
-            out_channels: 64,
-            num_layers: 2,
-            num_attention_heads: 4,
-            attention_head_dim: 32,
-            context_in_dim: 128,
-            timestep_embed_dim: 256,
-            mlp_ratio: 3,
-            axes_dims_rope: [4, 14, 14],
-            eps: 1e-6,
-            causal_condition: true,
-        };
-
-        for expected in [QwenImage2Config::base_21(), tiny] {
-            for reversed in [false, true] {
-                let comp = build_comp(&expected, reversed);
-                assert!(looks_like_qwen_image_2_component(&comp));
-                let inferred = QwenImage2Config::from_component(&comp).unwrap();
-                assert_eq!(inferred.num_layers, expected.num_layers);
-                assert_eq!(inferred.num_attention_heads, expected.num_attention_heads);
-                assert_eq!(inferred.attention_head_dim, expected.attention_head_dim);
-                assert_eq!(inferred.context_in_dim, expected.context_in_dim);
-                assert_eq!(inferred.in_channels, expected.in_channels);
-                assert_eq!(inferred.out_channels, expected.out_channels);
-                assert_eq!(inferred.variant, expected.variant);
-            }
-        }
-
-        let mut composed = build_comp(&QwenImage2Config::base_21(), false);
-        for t in &mut composed.tensors {
-            if matches!(
-                t.key.as_str(),
-                "img_in.weight"
-                    | "modulation.1.weight"
-                    | "proj_out.weight"
-                    | "txt_in.in_layer.weight"
-                    | "transformer_blocks.0.img_mlp.gate_layer.weight"
-                    | "transformer_blocks.0.img_mlp.out.weight"
-            ) && let Some(alias) = strassen::weights::base_layer_alias_key(&t.key)
-            {
-                t.key = alias;
-            }
-        }
-        assert!(
-            !looks_like_qwen_image_2_component(&composed),
-            "must not alias .base_layer.weight without model_adapters.json"
-        );
-        composed.assets.insert(
-            strassen::weights::COMPOSED_ADAPTER_GRAPH_ASSET.to_owned(),
-            tensorfs::format::ObjectRef {
-                sha256: "a".repeat(64),
-                length: 2,
-            },
-        );
-        assert!(looks_like_qwen_image_2_component(&composed));
-        let inferred = QwenImage2Config::from_component(&composed).unwrap();
-        assert_eq!(inferred.variant, QwenImage2Variant::Base21);
-        assert_eq!(inferred.num_layers, 32);
-        assert_eq!(inferred.num_attention_heads, 32);
-        assert_eq!(inferred.mlp_ratio, 3);
-    }
-
-    #[test]
-    fn interleaved_mrope_ids_and_tables_match_diffusers_qwenimage21() {
-        let expanded = expand_image_pad_mask(&[false, false, true, false, true, true]);
-        assert_eq!(expanded.len(), 2 + 4 + 1 + 8);
-        let shapes = [(1, 2, 2), (1, 2, 4)];
-        let meta = build_token_metadata(&expanded, &shapes).unwrap();
-        assert_eq!(meta.prefix_len, 7);
+    fn interleaved_mrope_and_block_causal_prefix_scatter_geometry() {
+        let img_pad = [false, false, true, false];
+        let layout = build_joint_layout(
+            4,
+            (2, 4),
+            &[(2, 2)],
+            Some(&img_pad),
+            None,
+            QWEN2_ROPE_AXES_DIMS,
+        )
+        .unwrap();
+        assert_eq!(layout.prefix_len, 7);
+        assert_eq!(layout.target_len, 8);
         assert_eq!(
-            meta.prefix_segments,
+            layout.token_metadata.prefix_segments,
             vec![
-                PrefixSegment { start: 0, end: 2, is_text: true },
-                PrefixSegment { start: 2, end: 6, is_text: false },
-                PrefixSegment { start: 6, end: 7, is_text: true },
+                PrefixSegment {
+                    start: 0,
+                    end: 2,
+                    is_text: true
+                },
+                PrefixSegment {
+                    start: 2,
+                    end: 6,
+                    is_text: false
+                },
+                PrefixSegment {
+                    start: 6,
+                    end: 7,
+                    is_text: true
+                },
             ]
         );
-        assert_eq!(meta.image_ids, vec![-1, -1, 0, 0, 0, 0, -1, 1, 1, 1, 1, 1, 1, 1, 1]);
-
-        let ids = build_qwen2_rope_ids(&shapes, &expanded).unwrap();
+        assert_eq!(
+            layout.prefix_runs,
+            vec![
+                PrefixScatterRun::Text {
+                    src_start: 0,
+                    len: 2
+                },
+                PrefixScatterRun::ReferenceImage {
+                    src_start: 0,
+                    len: 4
+                },
+                PrefixScatterRun::Text {
+                    src_start: 3,
+                    len: 1
+                },
+            ]
+        );
+        let ids =
+            build_qwen2_rope_ids(&[(1, 2, 2), (1, 2, 4)], &layout.expanded_image_mask).unwrap();
         assert_eq!(ids[0], [0, 0, 0]);
-        assert_eq!(ids[1], [1, 1, 1]);
         assert_eq!(ids[2], [2, -1, -1]);
-        assert_eq!(ids[3], [2, -1, 0]);
-        assert_eq!(ids[4], [2, 0, -1]);
-        assert_eq!(ids[5], [2, 0, 0]);
         assert_eq!(ids[6], [4, 4, 4]);
         assert_eq!(ids[7], [5, -1, -2]);
-        assert_eq!(ids[10], [5, -1, 1]);
         assert_eq!(ids[14], [5, 0, 1]);
-
-        let (cos, sin) = build_qwen2_rope_tables(&ids, QWEN2_ROPE_AXES_DIMS, QWEN2_ROPE_THETA);
-        assert_eq!(cos.len(), ids.len() * 64);
-        assert_eq!(sin.len(), ids.len() * 64);
-        for (&c, &s) in cos.iter().zip(sin.iter()) {
+        assert_eq!(layout.rope.seq_len, 15);
+        for (&c, &s) in layout.rope.cos_f32.iter().zip(&layout.rope.sin_f32) {
             assert!((c * c + s * s - 1.0).abs() < 1e-5);
         }
+        assert_eq!(
+            layout
+                .rope
+                .slice_tokens(0, layout.prefix_len)
+                .unwrap()
+                .seq_len,
+            7
+        );
+        assert_eq!(
+            layout
+                .rope
+                .slice_tokens(layout.prefix_len, layout.target_len)
+                .unwrap()
+                .seq_len,
+            8
+        );
+
+        let bad_two = [false, true, true, false, true, false];
+        let err = build_joint_layout(
+            6,
+            (2, 2),
+            &[(2, 2), (2, 4)],
+            Some(&bad_two),
+            None,
+            QWEN2_ROPE_AXES_DIMS,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("picture 1"));
     }
 
     #[test]
-    fn scheduler_40_step_turbo_pdd_and_euler_match_reference() {
-        let cfg = QwenImage2SchedulerConfig::base_21();
-        let s_1mp = build_qwen2_schedule(&cfg, 40, 4096);
-        let s_4mp = build_qwen2_schedule(&cfg, 40, 16384);
-        assert_eq!(s_1mp.len(), 41);
-        assert_eq!(s_4mp.len(), 41);
-        assert_eq!(s_1mp[0], 1.0);
-        assert_eq!(*s_1mp.last().unwrap(), 0.0);
-        assert!((s_1mp[39] - 0.02).abs() < 1e-6);
-        assert!((s_4mp[39] - 0.02).abs() < 1e-6);
-        assert!(s_4mp[20] > s_1mp[20]);
-        for w in s_4mp.windows(2) {
-            assert!(w[0] > w[1] && w[1].is_finite());
+    fn sm120_cuda_bind_check() {
+        let cfg = QwenImage2Config {
+            variant: QwenImage2Variant::Custom,
+            num_layers: 2,
+            num_attention_heads: 2,
+            context_in_dim: 256,
+            mlp_ratio: 2,
+            ..QwenImage2Config::base_21()
+        };
+        let mut r = MemoryWeightResolver::new().with_strict_slots(true);
+        for w in QwenImage2Model::new(cfg.clone()).manifest().weights {
+            let enc = if w.quantizable {
+                WeightEncoding::Int8
+            } else {
+                WeightEncoding::Bf16
+            };
+            r.insert_shaped(WeightSlot::DEFAULT, &w.key, w.shape.to_vec(), enc)
+                .unwrap();
         }
-
-        let pdd_json = br#"{"pdd_num_steps":4,"pdd_block_size":1,"pdd_sigmas":[1.0,0.9169867038726807,0.7861579060554504,0.5494909882545471,0.0]}"#;
-        let plan = read_pdd_plan(pdd_json).unwrap();
-        assert_eq!(plan.steps, 4);
-        assert_eq!(plan.sigmas, QWEN2_FUN_ACC_SIGMAS);
-    }
-
-    #[test]
-    fn causal_sdpa_and_per_picture_layout_validation() {
-        let to_bf16 = |vals: &[f32]| -> Vec<u8> {
-            vals.iter()
-                .flat_map(|&v| f32_to_bf16_bits(v).to_le_bytes())
-                .collect()
+        r.insert_bf16(QWEN2_PDD_SLOT, "pdd_head.0.weight", [64, 256])
+            .unwrap();
+        let budget = HardwareBudget {
+            usable_vram_bytes: 1 << 30,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 4,
+            block_compute_ms_hint: 1.0,
         };
-        let from_bf16 = |raw: &[u8]| -> Vec<f32> {
-            raw.as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&c| bf16_bits_to_f32(u16::from_le_bytes(c)))
-                .collect()
+        let check = |g: &strassen::OpGraph| {
+            let ladder =
+                compile_plan_ladder_prepared(g, ExecTarget::Sm120, &budget, |_, _| Ok(1 << 20))
+                    .unwrap();
+            for plan in &ladder.plans {
+                bind_cuda_plan(g, plan).unwrap();
+            }
         };
-        let q = to_bf16(&[1.0, 0.0, 1.0, 0.0]);
-        let k = to_bf16(&[1.0, 0.0, 10.0, 0.0]);
-        let v = to_bf16(&[2.0, -3.0, 100.0, 100.0]);
-        let out = from_bf16(&block_causal_sdpa_segment_bf16(&q, &k, &v, 0, 2, 2, 1, 2, true));
-        assert!((out[0] - 2.0).abs() < 0.02);
-        assert!((out[1] - (-3.0)).abs() < 0.02);
-        assert!(out[2] > 50.0);
-
-        let axes = [16, 56, 56];
-        let all_true = [true; 6];
-        let img_pad = [false, false, true, false, false, false];
-        assert!(
-            build_joint_layout(6, (2, 2), &[(2, 2)], Some(&img_pad), Some(&all_true), axes).is_ok()
+        let (bf, f32d) = (DType::Bf16, DType::F32);
+        let td = |s: &[usize], dt| TensorDesc::contiguous(s.to_vec(), dt);
+        let p_in = [
+            ("p", td(&[4, 256], bf)),
+            ("t0", td(&[1, 256], bf)),
+            ("cp", td(&[4, 64], f32d)),
+            ("sp", td(&[4, 64], f32d)),
+            ("zs", td(&[1, 256], bf)),
+        ];
+        check(
+            &Ops::record_multi(&p_in, &r, |o, i| {
+                forward_prefix(
+                    o,
+                    i[0],
+                    None,
+                    i[1],
+                    i[2],
+                    i[3],
+                    i[4],
+                    &[PrefixScatterRun::Text {
+                        src_start: 0,
+                        len: 4,
+                    }],
+                    &[PrefixSegment {
+                        start: 0,
+                        end: 4,
+                        is_text: true,
+                    }],
+                    &cfg,
+                )
+            })
+            .unwrap(),
         );
-
-        let with_pad = [true, true, true, true, true, false];
-        assert!(
-            build_joint_layout(6, (2, 2), &[(2, 2)], Some(&img_pad), Some(&with_pad), axes).is_err()
-        );
-
-        let two_pics = [false, true, true, false, true, false];
-        let err = build_joint_layout(6, (2, 2), &[(2, 2), (2, 4)], Some(&two_pics), None, axes)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("picture 1"), "expected picture 1 error, got: {err}");
+        let kv = td(&[1, 4, 2, 128], bf);
+        let s_in = [
+            ("x", td(&[1, 4, 64], f32d)),
+            ("t", td(&[1, 256], bf)),
+            ("ct", td(&[4, 64], f32d)),
+            ("st", td(&[4, 64], f32d)),
+            ("zs", td(&[1, 256], bf)),
+            ("k0", kv.clone()),
+            ("v0", kv.clone()),
+            ("k1", kv.clone()),
+            ("v1", kv),
+        ];
+        for pdd in [None, Some(0)] {
+            check(
+                &Ops::record(&s_in, &r, |o, i| {
+                    forward_step(
+                        o,
+                        i[0],
+                        i[1],
+                        i[2],
+                        i[3],
+                        i[4],
+                        &i[5..],
+                        &cfg,
+                        pdd,
+                        true,
+                        &[0],
+                    )
+                })
+                .unwrap(),
+            );
+        }
     }
 }

@@ -34,6 +34,7 @@ use crate::exec::tensor_store::{
     BoundOutputValue, DeviceTensorId, ExecInput, ExecOutputBinding, StateSlotId,
 };
 use crate::toolkit::noise::TorchCpuRng;
+use crate::v1::yield_gate::{StepYieldGate, StepYieldLoopGuard};
 
 type Brand<'a> = PhantomData<fn(&'a ()) -> &'a ()>;
 
@@ -286,6 +287,13 @@ impl<'r, S> State<'r, S> {
     #[inline]
     pub fn version(&self) -> u64 {
         self.version
+    }
+
+    /// Borrow the latest committed request-scoped handle(s) for read-only consumption
+    /// without relinquishing exclusive writer ownership (`cr-434` §6–§7).
+    #[inline]
+    pub fn value(&self) -> &S {
+        &self.current
     }
 
     /// Relinquish exclusive writer access and return the latest committed handles with zero copy.
@@ -1515,6 +1523,8 @@ pub struct SessionRequestHost<'a> {
     image_decoder: Option<ImageDecoderFn<'a>>,
     progress_cb: Option<ProgressFn<'a>>,
     encode_prefetch: Option<(StagePrefetchQueue, StagePrefetchPolicy)>,
+    yield_gate: Option<Arc<StepYieldGate>>,
+    _yield_loop_guard: Option<StepYieldLoopGuard>,
 }
 
 impl<'a> SessionRequestHost<'a> {
@@ -1537,6 +1547,8 @@ impl<'a> SessionRequestHost<'a> {
             image_decoder: None,
             progress_cb: None,
             encode_prefetch: None,
+            yield_gate: None,
+            _yield_loop_guard: None,
         }
     }
 
@@ -1600,6 +1612,15 @@ impl<'a> SessionRequestHost<'a> {
         policy: StagePrefetchPolicy,
     ) -> Self {
         self.encode_prefetch = Some((queue, policy));
+        self
+    }
+
+    /// Attach a [`StepYieldGate`] checked automatically at sampler step boundaries reported via
+    /// [`Request::progress`], releasing ephemeral scratch while preserving pinned weights on yield.
+    pub fn with_yield_gate(mut self, gate: Arc<StepYieldGate>) -> Self {
+        let guard = gate.enter_loop();
+        self.yield_gate = Some(gate);
+        self._yield_loop_guard = Some(guard);
         self
     }
 
@@ -1919,10 +1940,11 @@ impl RequestHost for SessionRequestHost<'_> {
             && !queue.is_empty()
         {
             let cancel = Arc::clone(&self.session.request_spec().cancel);
-            let _ = self
-                .session
-                .backend_mut()
-                .prefetch_pinned_weights(queue, policy, Some(cancel.as_ref()));
+            let _ = self.session.backend_mut().prefetch_pinned_weights(
+                queue,
+                policy,
+                Some(cancel.as_ref()),
+            );
         }
         let f = self.text_encoder.as_mut().expect("checked above");
         let tensor = f(prompt)?;
@@ -1956,6 +1978,22 @@ impl RequestHost for SessionRequestHost<'_> {
     fn on_progress(&mut self, step: usize, total: usize, message: &str) {
         if let Some(cb) = self.progress_cb.as_mut() {
             cb(step, total, message);
+        }
+        if step > 0
+            && step < total
+            && let Some(gate) = self.yield_gate.as_ref().cloned()
+        {
+            let cancel = Arc::clone(&self.session.request_spec().cancel);
+            let _ = gate.maybe_yield_at_step_boundary_with(
+                step - 1,
+                Some(cancel.as_ref()),
+                &mut *self.session,
+                |s| {
+                    s.drain_ephemeral_keep_pinned();
+                    Ok(0)
+                },
+                |_| Ok(()),
+            );
         }
     }
 }

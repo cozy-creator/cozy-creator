@@ -24,7 +24,7 @@ pub mod ulysses;
 pub use adapter_cache::{
     BakedWeightCache, BakedWeightCacheStats, BakedWeightKey, CachedLoraWeightSource,
     DEFAULT_BAKED_WEIGHT_CACHE_BYTES, DenseLoraGpuBakeHook, DenseWeightSpec,
-    EngineDenseLoraGpuBaker, bake_dense_weight_bytes,
+    EngineDenseLoraGpuBaker, bake_dense_weight_bytes, bake_weight_bytes,
 };
 pub use cancel::with_request_cancellation;
 pub use check::{AliasHazard, CheckError, CheckReceipt, verify_schedule};
@@ -47,10 +47,6 @@ pub use dma_stage::{
 pub use executor::{
     CpuFaultInjector, CpuRefBackend, ExecBackend, ExecError, ExecOutput, OomStepDownRunner,
     StepDownAttempt, StepDownOutcome, StepDownReceipt, execute_plan, execute_plan_with_bindings,
-};
-pub use tensor_store::{
-    BoundExecOutput, BoundOutputValue, DeviceTensorId, DeviceTensorStore, ExecInput,
-    ExecOutputBinding, StateSlot, StateSlotId,
 };
 pub use graph::{
     Accumulation, AccumulationMask, Approximation, AttentionMask, AttentionParams, BlockId,
@@ -77,6 +73,10 @@ pub use planner::{
     VmmHandleRole, VmmReservation, align_up_checked, aligned_offset_from_base, allocate_arena,
     allocate_arena_with_base, compile_plan_ladder, compile_plan_ladder_prepared,
     plan_residency_ladder, round_vmm_window,
+};
+pub use tensor_store::{
+    BoundExecOutput, BoundOutputValue, DeviceTensorId, DeviceTensorStore, ExecInput,
+    ExecOutputBinding, StateSlot, StateSlotId,
 };
 pub use ulysses::{
     MAX_CACHED_ULYSSES_WORKSPACES, RankSegmentSlice, SequenceSegment, UlyssesCollectiveKind,
