@@ -1220,6 +1220,16 @@ impl WarmRunner {
     pub(crate) fn supports_host_ram_demotion(&self) -> bool {
         self.0.supports_host_ram_demotion()
     }
+
+    /// Resident GPU weight bytes currently held by this runner on `dev` (covering both
+    /// `LiveExecBackend` pinned weight tensors and `Engine` VMM weight regions).
+    #[cfg_attr(
+        not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn resident_weight_vram_bytes(&self, dev: i32) -> u64 {
+        self.0.resident_weight_vram_bytes(dev)
+    }
 }
 
 #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -1237,21 +1247,9 @@ impl WarmCacheValue for WarmRunner {
     }
 
     fn has_mapped_gpu_weights(&self) -> Option<bool> {
-        if let Some(mapped) = self.0.has_mapped_gpu_weights() {
-            return Some(mapped);
-        }
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
         {
-            let engines = self.engines();
-            let mut any_vmm = false;
-            let mut mapped_bytes = 0u64;
-            for eng in &engines {
-                if eng.use_vmm_streaming() {
-                    any_vmm = true;
-                    mapped_bytes = mapped_bytes.saturating_add(eng.vmm_weight_vram_bytes());
-                }
-            }
-            any_vmm.then_some(mapped_bytes > 0)
+            self.0.has_mapped_gpu_weights()
         }
         #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
         {

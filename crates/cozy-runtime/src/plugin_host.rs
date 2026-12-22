@@ -723,9 +723,28 @@ impl WarmEntrypointSession {
         self.host.demote();
     }
 
-    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+    #[cfg_attr(
+        not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))),
+        allow(dead_code)
+    )]
     pub(crate) fn has_mapped_gpu_weights(&self) -> Option<bool> {
         Some(self.host.has_mapped_gpu_weights())
+    }
+
+    /// Resident GPU weight bytes currently held by this session on `dev` (covering both
+    /// `LiveExecBackend` pinned weight tensors and `Engine` VMM weight regions).
+    #[cfg_attr(
+        not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn resident_weight_vram_bytes(&self, dev: i32) -> u64 {
+        let eng = self.host.engine();
+        if eng.device_ordinal() != dev {
+            return 0;
+        }
+        self.host
+            .resident_pinned_bytes()
+            .saturating_add(eng.vmm_weight_vram_bytes())
     }
 
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
