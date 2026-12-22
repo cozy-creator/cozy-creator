@@ -946,6 +946,8 @@ pub fn forward<'g>(
             let u = b.add(x, a)?;
             let post_norm_key = if b.has_weight("attn_post_norm.weight") {
                 "attn_post_norm"
+            } else if b.has_weight("post_attention_norm.weight") {
+                "post_attention_norm"
             } else {
                 "ffn_norm"
             };
@@ -1054,6 +1056,8 @@ pub fn draft_forward<'g>(
         let u = b.add(x, gated_full_attn(&b, 0, attn_in, p, kv, &c)?)?;
         let post_norm_key = if b.has_weight("attn_post_norm.weight") {
             "attn_post_norm"
+        } else if b.has_weight("post_attention_norm.weight") {
+            "post_attention_norm"
         } else {
             "ffn_norm"
         };
@@ -1086,6 +1090,8 @@ pub fn draft_forward<'g>(
             let u = b.add(x, gated_full_attn(b, 0, attn_in, p, kv, &c)?)?;
             let post_norm_key = if b.has_weight("attn_post_norm.weight") {
                 "attn_post_norm"
+            } else if b.has_weight("post_attention_norm.weight") {
+                "post_attention_norm"
             } else {
                 "ffn_norm"
             };

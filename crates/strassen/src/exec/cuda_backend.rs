@@ -1038,6 +1038,8 @@ impl LiveExecBackend {
                     .engine
                     .cuda_inner()
                     .map_err(|e| map_strassen_err("host_ram_tier_evict", handle.byte_len(), e))?;
+                cuda.bind_thread_context()
+                    .map_err(|e| map_strassen_err("host_ram_tier_evict_ctx", 0, e))?;
                 self.tensor_store.evict_to_host_ram_cuda(cuda, &handle)?
             } else {
                 self.tensor_store.evict_to_host_ram_cpu(&handle)?
@@ -1140,6 +1142,8 @@ impl LiveExecBackend {
             let cuda = exec_engine
                 .cuda_inner()
                 .map_err(|e| map_strassen_err("in_place_write_slice", update.byte_len(), e))?;
+            cuda.bind_thread_context()
+                .map_err(|e| map_strassen_err("in_place_write_slice_ctx", 0, e))?;
             let _exec_guard = cuda.lock_exec_stream();
             return self.tensor_store.in_place_write_slice_cuda(
                 cuda,
@@ -1165,9 +1169,13 @@ impl LiveExecBackend {
     ) -> Result<(), ExecError> {
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
-            let cuda = self.engine.cuda_inner().map_err(|e| {
+            let exec_engine = Arc::clone(&self.engine);
+            let cuda = exec_engine.cuda_inner().map_err(|e| {
                 map_strassen_err("restore_undo_region", undo.undo_bytes() as u64, e)
             })?;
+            cuda.bind_thread_context()
+                .map_err(|e| map_strassen_err("restore_undo_region_ctx", 0, e))?;
+            let _exec_guard = cuda.lock_exec_stream();
             return self.tensor_store.restore_undo_region_cuda(cuda, undo);
         }
         self.tensor_store.restore_undo_region_cpu(undo)
@@ -1570,12 +1578,12 @@ impl LiveExecBackend {
         let _exec_engine = Arc::clone(&self.engine);
         #[cfg(feature = "cuda")]
         let _exec_guard = if _exec_engine.is_cuda() {
-            Some(
-                _exec_engine
-                    .cuda_inner()
-                    .map_err(|e| map_strassen_err("execute_plan_with_bindings", 0, e))?
-                    .lock_exec_stream(),
-            )
+            let cuda = _exec_engine
+                .cuda_inner()
+                .map_err(|e| map_strassen_err("execute_plan_with_bindings", 0, e))?;
+            cuda.bind_thread_context()
+                .map_err(|e| map_strassen_err("execute_plan_with_bindings_ctx", 0, e))?;
+            Some(cuda.lock_exec_stream())
         } else {
             None
         };
@@ -5715,10 +5723,13 @@ impl ExecBackend for LiveExecBackend {
         let (out, was_resident) = {
             #[cfg(feature = "cuda")]
             if self.engine.is_cuda() {
-                let cuda = self
-                    .engine
+                let exec_engine = Arc::clone(&self.engine);
+                let cuda = exec_engine
                     .cuda_inner()
                     .map_err(|e| map_strassen_err("readback_tensor", handle.byte_len(), e))?;
+                cuda.bind_thread_context()
+                    .map_err(|e| map_strassen_err("readback_tensor_ctx", 0, e))?;
+                let _exec_guard = cuda.lock_exec_stream();
                 self.tensor_store.readback_cuda(cuda, handle)?
             } else {
                 self.tensor_store.readback_cpu(handle)?
@@ -5793,6 +5804,8 @@ impl ExecBackend for LiveExecBackend {
             let cuda = exec_engine
                 .cuda_inner()
                 .map_err(|e| map_strassen_err("import_tensor", declared, e))?;
+            cuda.bind_thread_context()
+                .map_err(|e| map_strassen_err("import_tensor_ctx", 0, e))?;
             let _exec_guard = cuda.lock_exec_stream();
             let alloc_len = if bytes.is_empty() {
                 0
@@ -5954,6 +5967,8 @@ impl LiveExecBackend {
             let cuda = exec_engine
                 .cuda_inner()
                 .map_err(|e| map_strassen_err("alloc_zeroed_tensor", declared, e))?;
+            cuda.bind_thread_context()
+                .map_err(|e| map_strassen_err("alloc_zeroed_tensor_ctx", 0, e))?;
             let _exec_guard = cuda.lock_exec_stream();
             let alloc_len = if byte_len == 0 { 0 } else { byte_len.max(256) };
             match DeviceBuf::alloc_on_stream(
@@ -6009,6 +6024,9 @@ impl LiveExecBackend {
         self.declined_captures.clear();
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
+            if let Ok(cuda) = self.engine.cuda_inner() {
+                let _ = cuda.bind_thread_context();
+            }
             if let Some(state) = self.cuda_state.as_mut()
                 && let Some(mut ring) = state.dma_ring.take()
             {

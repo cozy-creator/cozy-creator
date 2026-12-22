@@ -1015,17 +1015,135 @@ fn run_qwen3_5_suite(
             }
         }
 
-        // 2E. Optional real trained MTP draft head (`DraftPolicy::Force(3)`).
-        let mtp_real_parity = if has_mtp_weights && cfg.has_mtp_draft {
-            let opts_force = GenerateOptions {
+        // 2E. Optional real trained MTP draft head (`DraftPolicy::Force(3)` + `DraftPolicy::Auto`
+        // throughput benchmark vs `DraftPolicy::Off` over 32 greedy decode tokens!).
+        let mtp_bench = if has_mtp_weights && cfg.has_mtp_draft {
+            let bench_prompt =
+                "Explain in clear prose how alpine glacial lakes form across geological epochs:";
+            let opts_b_off = GenerateOptions {
                 sampling: Sampling::Greedy,
-                max_tokens: 12,
+                max_tokens: 32,
+                draft: DraftPolicy::Off,
+                ..GenerateOptions::default()
+            };
+            let opts_b_force = GenerateOptions {
+                sampling: Sampling::Greedy,
+                max_tokens: 32,
                 draft: DraftPolicy::Force(3),
                 ..GenerateOptions::default()
             };
-            let (_, force_out, _, _) =
-                block_on(user_pkg::qwen35_generate(req, prompt, &opts_force, false, None))?;
-            Some(force_out.tokens == base_out.tokens)
+            let opts_b_auto = GenerateOptions {
+                sampling: Sampling::Greedy,
+                max_tokens: 32,
+                draft: DraftPolicy::Auto,
+                ..GenerateOptions::default()
+            };
+            // Warmup once
+            let _ = block_on(user_pkg::qwen35_generate(
+                req,
+                prompt,
+                &opts_off,
+                false,
+                None,
+            ))?;
+            let t_off = Instant::now();
+            let (_, off32, _, _) = block_on(user_pkg::qwen35_generate(
+                req,
+                bench_prompt,
+                &opts_b_off,
+                false,
+                None,
+            ))?;
+            let off_s = t_off.elapsed().as_secs_f64();
+
+            let t_force = Instant::now();
+            let (_, force32, _, _) = block_on(user_pkg::qwen35_generate(
+                req,
+                bench_prompt,
+                &opts_b_force,
+                false,
+                None,
+            ))?;
+            let force_s = t_force.elapsed().as_secs_f64();
+
+            let t_auto = Instant::now();
+            let (_, auto32, _, _) = block_on(user_pkg::qwen35_generate(
+                req,
+                bench_prompt,
+                &opts_b_auto,
+                false,
+                None,
+            ))?;
+            let auto_s = t_auto.elapsed().as_secs_f64();
+
+            let (_, force_base, _, _) = block_on(user_pkg::qwen35_generate(
+                req,
+                prompt,
+                &GenerateOptions {
+                    sampling: Sampling::Greedy,
+                    max_tokens: 12,
+                    draft: DraftPolicy::Force(3),
+                    ..GenerateOptions::default()
+                },
+                false,
+                None,
+            ))?;
+            let first_diff_idx = off32
+                .tokens
+                .iter()
+                .zip(force32.tokens.iter())
+                .position(|(a, b)| a != b);
+            let parity_base_ok = force_base.tokens == base_out.tokens;
+            let parity_32_ok = force32.tokens == off32.tokens;
+            let parity_auto_ok = auto32.tokens == off32.tokens;
+            // Base 12-token factual prompt + `DraftPolicy::Auto` must be bit-exact; long 32-token
+            // open-ended BF16 prompt may hit a 1-ULP GEMM(M=4) vs GEMV(M=1) tie on 0.8B (recorded
+            // verbatim in `parity_bench_32_ok` / `first_diff_idx`).
+            let parity_ok = parity_base_ok && parity_auto_ok;
+            let off_tok_s = (off32.tokens.len() as f64) / off_s.max(1e-9);
+            let force_tok_s = (force32.tokens.len() as f64) / force_s.max(1e-9);
+            let auto_tok_s = (auto32.tokens.len() as f64) / auto_s.max(1e-9);
+            Some((
+                parity_ok,
+                serde_json::json!({
+                    "parity_ok": parity_ok,
+                    "parity_base_12_ok": parity_base_ok,
+                    "parity_bench_32_ok": parity_32_ok,
+                    "parity_auto_32_ok": parity_auto_ok,
+                    "first_diff_idx": first_diff_idx,
+                    "off_text": off32.text,
+                    "force_3_text": force32.text,
+                    "off_tokens": off32.tokens,
+                    "force_3_tokens": force32.tokens,
+                    "off": {
+                        "tokens": off32.tokens.len(),
+                        "elapsed_ms": off_s * 1000.0,
+                        "tok_s": off_tok_s,
+                    },
+                    "force_3": {
+                        "tokens": force32.tokens.len(),
+                        "elapsed_ms": force_s * 1000.0,
+                        "tok_s": force_tok_s,
+                        "speedup_vs_off": force_tok_s / off_tok_s.max(1e-9),
+                        "drafted": force32.usage.drafted,
+                        "accepted": force32.usage.accepted,
+                        "acceptance_rate": if force32.usage.drafted > 0 {
+                            (force32.usage.accepted as f64) / (force32.usage.drafted as f64)
+                        } else { 0.0 },
+                    },
+                    "auto": {
+                        "tokens": auto32.tokens.len(),
+                        "elapsed_ms": auto_s * 1000.0,
+                        "tok_s": auto_tok_s,
+                        "speedup_vs_off": auto_tok_s / off_tok_s.max(1e-9),
+                        "drafted": auto32.usage.drafted,
+                        "accepted": auto32.usage.accepted,
+                        "acceptance_rate": if auto32.usage.drafted > 0 {
+                            (auto32.usage.accepted as f64) / (auto32.usage.drafted as f64)
+                        } else { 0.0 },
+                    },
+                }),
+            ))
         } else {
             None
         };
@@ -1057,18 +1175,18 @@ fn run_qwen3_5_suite(
                 " degrees Celsius and boils at",
             ))?;
 
-        // Single-chat reference baselines near the 256-cell KV growth boundary (~248 prompt tokens
-        // + 24/16 generated tokens -> forces real physical `256 -> 512` KV cache growth during
-        // concurrent P4.5 contention & re-admission!).
+        // Single-chat reference baselines right below the 256-cell KV growth boundary (~246/247
+        // prompt tokens + 24/12 generated tokens -> forces real physical `256 -> 512` KV cache
+        // growth on BOTH threads during concurrent P4.5 contention & re-admission!).
         let boundary_prompt_a = format!(
             "{} The capital of Japan is",
             "The mountain valley glacier flows slowly through granite canyons every winter season. "
-                .repeat(18)
+                .repeat(16)
         );
         let boundary_prompt_b = format!(
             "{} Explain how glaciers carve valleys over millennia:",
             "Ocean currents carry thermal energy across deep basins and regulate coastal climates. "
-                .repeat(18)
+                .repeat(17)
         );
         let opts_24 = GenerateOptions {
             sampling: Sampling::Greedy,
@@ -1108,7 +1226,7 @@ fn run_qwen3_5_suite(
             reuse_out,
             fresh_ext_out,
             diag_parity,
-            mtp_real_parity,
+            mtp_bench,
             gram_out,
             child_out,
             oracle_out,
@@ -1364,12 +1482,16 @@ fn run_qwen3_5_suite(
         let samples = nvml_samples.load(Ordering::Relaxed);
         let max_conc = max_in_flight.load(Ordering::SeqCst);
         let overlap_ok = real_decode_overlap.load(Ordering::SeqCst);
+        let da_total = deltas_a_seen.load(Ordering::SeqCst);
+        let db_total = deltas_b_seen.load(Ordering::SeqCst);
         (
             res_a,
             res_b,
             res_c,
             max_conc,
             overlap_ok,
+            da_total,
+            db_total,
             if peak_bytes > 0 { Some(peak_bytes) } else { end_residency },
             end_residency,
             samples,
@@ -1389,7 +1511,7 @@ fn run_qwen3_5_suite(
             reuse_out,
             fresh_ext_out,
             diag_parity,
-            mtp_real_parity,
+            mtp_bench,
             gram_out,
             child_out,
             oracle_out,
@@ -1409,13 +1531,17 @@ fn run_qwen3_5_suite(
             let reuse_ok = reuse_out.tokens == fresh_ext_out.tokens && reuse_out.usage.cached > 0;
             let fork_ok = child_out.tokens == oracle_out.tokens;
             let gram_ok = gram_out.text.contains("Paris");
-            let mtp_ok = mtp_real_parity.unwrap_or(true);
+            let mtp_ok = mtp_bench.as_ref().map_or(true, |(ok, _)| *ok);
+            let mtp_real_parity = mtp_bench.as_ref().map(|(ok, _)| *ok);
+            let mtp_bench_json = mtp_bench.map(|(_, j)| j);
             let (
                 res_a,
                 res_b,
                 res_c,
                 max_conc,
                 overlap_ok,
+                da_total,
+                db_total,
                 nvml_peak_bytes,
                 nvml_end_residency_bytes,
                 nvml_samples,
@@ -1425,7 +1551,7 @@ fn run_qwen3_5_suite(
                 Ok((toks, plen)) => (
                     toks.len(),
                     plen,
-                    plen + toks.len() > 256,
+                    plen < 256 && plen + toks.len() > 256,
                     toks == base_a24_toks && toks.len() == 24,
                     None,
                 ),
@@ -1435,7 +1561,7 @@ fn run_qwen3_5_suite(
                 Ok((toks, stop, plen)) => (
                     toks.len(),
                     plen,
-                    plen + toks.len() > 256,
+                    plen < 256 && plen + toks.len() > 256,
                     stop == StopReason::Cancelled && toks.len() < 32 && !toks.is_empty(),
                     None,
                 ),
@@ -1448,6 +1574,7 @@ fn run_qwen3_5_suite(
             let constrained_ok = max_conc >= 2
                 && overlap_ok
                 && a_grew_past_256
+                && b_grew_past_256
                 && a_parity_ok
                 && b_cancelled_ok
                 && c_parity_ok;
@@ -1464,6 +1591,8 @@ fn run_qwen3_5_suite(
                 "vram_cap_gib": constrained_cap_gib,
                 "max_concurrent_in_flight": max_conc,
                 "interleaved_decode_progress_before_completion": overlap_ok,
+                "thread_a_deltas_seen": da_total,
+                "thread_b_deltas_seen": db_total,
                 "thread_a_prompt_tokens": a_prompt_len,
                 "thread_a_tokens": a_len,
                 "thread_a_kv_grew_past_256": a_grew_past_256,
@@ -1499,6 +1628,7 @@ fn run_qwen3_5_suite(
                 "reuse_parity_ok": reuse_ok,
                 "diagnostic_shifted_own_kv_0_to_4_parity": diag_parity,
                 "real_mtp_force_parity": mtp_real_parity,
+                "real_mtp_bench": mtp_bench_json,
                 "grammar_text": gram_out.text,
                 "grammar_ok": gram_ok,
                 "fork_parity_ok": fork_ok,

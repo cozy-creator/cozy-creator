@@ -4870,6 +4870,14 @@ impl CudaEngineInner {
             .unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Ensure this engine's retained primary CUDA context is current on the calling OS thread
+    /// (`cuCtxGetCurrent` fast-path no-op when already bound). Required when multiple worker
+    /// threads share one `Engine` across concurrent `LiveExecBackend` sessions (`cr-445` P4.5).
+    #[inline]
+    pub(crate) fn bind_thread_context(&self) -> Result<()> {
+        self.driver.set_context(self.context)
+    }
+
     #[inline]
     pub(crate) fn cublas(&self) -> &CublasLt {
         &self.cublas

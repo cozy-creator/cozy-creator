@@ -32,4 +32,6 @@ thiserror.workspace = true
 workspace = true
 
 [dev-dependencies]
+strassen-kernels = { workspace = true, default-features = false }
 tempfile.workspace = true
+varena = { workspace = true }

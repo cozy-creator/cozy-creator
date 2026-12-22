@@ -1560,13 +1560,14 @@ impl<'p> Net<'p> {
             let full = self.full_key(&format!("{name}.weight"));
             let meta = self.sink.resolve_weight(&self.slot, &full)?;
             let expected_4d = [out_channels, in_channels / groups, kernel[0], kernel[1]];
-            let accept_3d_conv1d = groups == in_channels
+            let accept_conv1d = groups == in_channels
                 && groups == out_channels
                 && kernel[0] == 1
-                && meta.shape.as_deref() == Some(&[out_channels, 1, kernel[1]]);
+                && (meta.shape.as_deref() == Some(&[out_channels, 1, kernel[1]])
+                    || meta.shape.as_deref() == Some(&[out_channels, kernel[1]]));
             if let Some(actual) = meta.shape.as_deref()
                 && actual != expected_4d
-                && !accept_3d_conv1d
+                && !accept_conv1d
             {
                 return Err(AuthorError::WeightShapeMismatch {
                     slot: self.slot.clone(),
@@ -1585,7 +1586,22 @@ impl<'p> Net<'p> {
         } else {
             vec![batch, out_channels, h_out, w_out]
         };
-        let out_desc = TensorDesc::new(out_shape, x_desc.dtype, x_desc.layout);
+        let cast_f32_depthwise = weight.encoding == WeightEncoding::F32
+            && x_desc.dtype != DType::F32
+            && groups == in_channels
+            && groups == out_channels
+            && kernel[0] == 1;
+        let x_in = if cast_f32_depthwise {
+            self.cast(x, DType::F32)?
+        } else {
+            x
+        };
+        let compute_dtype = if cast_f32_depthwise {
+            DType::F32
+        } else {
+            x_desc.dtype
+        };
+        let out_desc = TensorDesc::new(out_shape, compute_dtype, x_desc.layout);
         let prec = self
             .precision
             .unwrap_or_else(|| PrecisionReq::for_weight_encoding(weight.encoding));
@@ -1602,13 +1618,18 @@ impl<'p> Net<'p> {
                 weight,
                 bias,
             },
-            vec![x.id],
+            vec![x_in.id],
             vec![(format!("{op_name}.out"), out_desc)],
             prec,
             &[],
             &[],
         );
-        Ok(self.wrap_val(outs[0]))
+        let out_val = self.wrap_val(outs[0]);
+        if cast_f32_depthwise {
+            self.cast(out_val, x_desc.dtype)
+        } else {
+            Ok(out_val)
+        }
     }
 
     /// 3D Convolution (`[N, C, T, H, W]`, `groups = 1`, optional bias auto-detected).
