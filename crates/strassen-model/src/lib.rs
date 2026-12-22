@@ -30,10 +30,13 @@ pub mod session;
 pub mod text_encoder;
 pub mod vram;
 pub mod weights;
-pub use crate::adapters::{AdapterStackCache, load_peft_lora_from_checkpoint};
+pub use crate::adapters::{
+    AdapterStackCache, ComposedCheckpointLora, decode_checkpoint_tensor_f32,
+    load_checkpoint_lora_component, load_composed_checkpoint_loras, load_peft_lora_from_checkpoint,
+};
 pub use crate::author_host::{HostAuthorSession, mount_hf_llm_checkpoint_slot};
 pub use crate::text_encoder::{ChatTemplate, encode_text_bf16};
-pub use crate::weights::{open_component_loader, load_checkpoint_tokenizer};
+pub use crate::weights::{load_checkpoint_tokenizer, open_component_loader};
 
 pub use crate::session::{GraphSessionState, VmmDenoiseSession};
 pub use crate::vram::run_vae_with_oom_retry;
@@ -43,7 +46,9 @@ pub use crate::ctx::{
     EmittedVideo, InvokeMeta, LocalRunHarness, LoraLoader, NoopProgressSink, RecordingProgressSink,
     RunArtifactMeta, RunCtx, RunProgressSink, UlyssesContext, VramReliever,
 };
-pub use crate::denoise::{DenoiseConfig, DenoiseLoop, DenoiseStats, DenoiseStep, DenoiseStepOutput, SlotPool};
+pub use crate::denoise::{
+    DenoiseConfig, DenoiseLoop, DenoiseStats, DenoiseStep, DenoiseStepOutput, SlotPool,
+};
 pub use crate::diffusion::{
     DecodedImagePixels, DecodedRgbTapView, FloatTapView, ImageTaps, PreparedReferenceImage,
     ReferenceFitMode, ReferencePrepSpec, STAGE_DECODING, STAGE_DENOISING, STAGE_ENCODING_PROMPT,
@@ -60,11 +65,16 @@ pub use crate::diffusion::{
 };
 pub use crate::error::{ModelError, Result};
 pub use crate::geometry::{CanvasSizeSpec, apply_primary_edit_frame_rgb};
-pub use crate::media::{DeferredStagedMedia, collect_prompt_and_direct_refs, decode_staged_image_rgb};
-pub use crate::output::{MuxedVideo, WorkDirGuard, emit_rgb8_image, emit_rgba8_image, finalize_video_output, mux_rgb8_mp4};
+pub use crate::media::{
+    DeferredStagedMedia, collect_prompt_and_direct_refs, decode_staged_image_rgb,
+};
 pub use crate::oracle::{
     DEFAULT_TAP_SKETCH_LEN, OracleComparison, OracleMismatchError, OracleReport, TapDelta,
     TapRecorder, TapSample, compare_against_oracle,
+};
+pub use crate::output::{
+    MuxedVideo, WorkDirGuard, emit_rgb8_image, emit_rgba8_image, finalize_video_output,
+    mux_rgb8_mp4,
 };
 pub use crate::plugin::{
     CompanionSlotSpec, ErasedModelPlugin, ModelPlugin, ModelSession, PrepareMeta,
@@ -159,11 +169,22 @@ mod tests {
     #[test]
     fn typed_preparation_normalizes_maps_and_refuses_retired_fields() {
         let mut spec = DUMMY_SPEC;
-        spec.retired_fields = &[cozy_plugin_spec::RetiredFieldSpec { name: "old_seed", reason: "use seed" }];
-        assert!(matches!(check_retired_fields(&spec, "generate", &json!({"old_seed":null})),
-            Err(ModelError::Schema(cozy_plugin_spec::SchemaError::RetiredField { .. }))));
-        let normalized = DummyStandalonePlugin.normalize_request("generate",
-            json!({"prompt":{"references":{"z":"first","a":"last"}}})).unwrap();
+        spec.retired_fields = &[cozy_plugin_spec::RetiredFieldSpec {
+            name: "old_seed",
+            reason: "use seed",
+        }];
+        assert!(matches!(
+            check_retired_fields(&spec, "generate", &json!({"old_seed":null})),
+            Err(ModelError::Schema(
+                cozy_plugin_spec::SchemaError::RetiredField { .. }
+            ))
+        ));
+        let normalized = DummyStandalonePlugin
+            .normalize_request(
+                "generate",
+                json!({"prompt":{"references":{"z":"first","a":"last"}}}),
+            )
+            .unwrap();
         let map = normalized["prompt"]["references"].as_object().unwrap();
         assert_eq!(map.keys().next().unwrap(), "a");
         let mut prepared = PreparedInvocation::new("generate", 41u64);
@@ -215,8 +236,12 @@ mod tests {
                 |_c| Ok(64 * 1024 * 1024),
                 |_c| Ok(()),
                 |c, slots, step| {
-                    let (latent_slot, reused) =
-                        slots.allocate_or_reuse(c.step_ctx(), "latent", &[1, 3, 4, 4], DType::F32)?;
+                    let (latent_slot, reused) = slots.allocate_or_reuse(
+                        c.step_ctx(),
+                        "latent",
+                        &[1, 3, 4, 4],
+                        DType::F32,
+                    )?;
                     assert!(reused, "SlotPool must reuse fixed-VA slot on every step");
                     let preview_tensor = c.step_ctx().from_host_f32(&init, [1, 3, 4, 4])?;
                     c.tap_f32(
@@ -248,7 +273,8 @@ mod tests {
     }
 
     #[test]
-    fn standalone_model_plugin_runs_with_zero_cozy_runtime_dependency_and_preempts_via_yield_gate() {
+    fn standalone_model_plugin_runs_with_zero_cozy_runtime_dependency_and_preempts_via_yield_gate()
+    {
         let plugin = DummyStandalonePlugin;
         let gate = StepYieldGate::new_arc();
         let gate_req = Arc::clone(&gate);
@@ -300,14 +326,43 @@ mod tests {
     #[test]
     fn ulysses_context_and_binary_packet_roundtrip_bit_exact() {
         let single = UlyssesContext::single();
-        assert_eq!((single.rank(), single.world_size(), single.is_distributed(), single.is_rank0(), single.is_follower()), (0, 1, false, true, false));
+        assert_eq!(
+            (
+                single.rank(),
+                single.world_size(),
+                single.is_distributed(),
+                single.is_rank0(),
+                single.is_follower()
+            ),
+            (0, 1, false, true, false)
+        );
         let engine = strassen::Engine::cpu(strassen::SmArch::Sm89);
-        assert_eq!(single.broadcast_host_bytes(&engine, Some(b"ok")).unwrap(), b"ok");
+        assert_eq!(
+            single.broadcast_host_bytes(&engine, Some(b"ok")).unwrap(),
+            b"ok"
+        );
 
-        let pg = strassen::engine::ProcessGroup::simulated_cpu_with_ranks(2, 1, 7, vec![2, 5]).unwrap();
+        let pg =
+            strassen::engine::ProcessGroup::simulated_cpu_with_ranks(2, 1, 7, vec![2, 5]).unwrap();
         let ulysses = UlyssesContext::new(pg);
-        assert_eq!((ulysses.rank(), ulysses.world_size(), ulysses.is_distributed(), ulysses.is_rank0(), ulysses.is_follower()), (1, 2, true, false, true));
-        assert_eq!((ulysses.comm_generation(), ulysses.ordered_physical_ranks(), ulysses.nccl_version()), (7, &[2, 5][..], None));
+        assert_eq!(
+            (
+                ulysses.rank(),
+                ulysses.world_size(),
+                ulysses.is_distributed(),
+                ulysses.is_rank0(),
+                ulysses.is_follower()
+            ),
+            (1, 2, true, false, true)
+        );
+        assert_eq!(
+            (
+                ulysses.comm_generation(),
+                ulysses.ordered_physical_ranks(),
+                ulysses.nccl_version()
+            ),
+            (7, &[2, 5][..], None)
+        );
 
         let mut harness = LocalRunHarness::new().with_ulysses(ulysses);
         let ctx = harness.ctx().unwrap();
@@ -327,9 +382,15 @@ mod tests {
         assert_eq!(meta["tag"], "stage1");
         assert_eq!(r.next_bytes().unwrap(), b"bf16-raw");
         let got_f32 = r.next_f32_vec().unwrap();
-        assert_eq!(got_f32.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), f32s.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        assert_eq!(
+            got_f32.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            f32s.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
         let got_f64 = r.next_f64_vec().unwrap();
-        assert_eq!(got_f64.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), f64s.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        assert_eq!(
+            got_f64.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            f64s.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
         r.finish().unwrap();
         assert!(BinaryPacketReader::open::<serde_json::Value>(&pkt[..2]).is_err());
     }

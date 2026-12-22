@@ -27,11 +27,17 @@ use std::sync::Arc;
 #[derive(Debug, Clone, PartialEq)]
 pub enum LatentScaling {
     /// Affine latent scaling `z_scaled = (z - shift_factor) * scaling_factor`.
-    Affine { scaling_factor: f64, shift_factor: f64 },
+    Affine {
+        scaling_factor: f64,
+        shift_factor: f64,
+    },
     /// Checkpoint running-mean / running-var batch normalization on `patch_size × patch_size` patches.
     BatchNorm { eps: f32, patch_size: usize },
     /// Per-channel standardization `z_norm = (z - mean[c]) / std[c]`.
-    ChannelMeanStd { mean: &'static [f32], std: &'static [f32] },
+    ChannelMeanStd {
+        mean: &'static [f32],
+        std: &'static [f32],
+    },
     /// Unscaled latent space (`scaling_factor = 1.0`, `shift_factor = 0.0`).
     Identity,
     /// Native pixel-space model with no VAE (e.g. `hidream-o1`).
@@ -39,27 +45,63 @@ pub enum LatentScaling {
 }
 
 impl LatentScaling {
-    pub const fn sdxl() -> Self { Self::Affine { scaling_factor: 0.13025, shift_factor: 0.0 } }
-    pub const fn flux_2() -> Self { Self::BatchNorm { eps: 1e-4, patch_size: 2 } }
-    pub const fn flux_3_klein() -> Self { Self::flux_2() }
-    pub const fn fibo_2() -> Self { Self::flux_2() }
-    pub const fn ideogram_4_6() -> Self { Self::flux_2() }
-    pub const fn moss_image() -> Self { Self::flux_2() }
+    pub const fn sdxl() -> Self {
+        Self::Affine {
+            scaling_factor: 0.13025,
+            shift_factor: 0.0,
+        }
+    }
+    pub const fn flux_2() -> Self {
+        Self::BatchNorm {
+            eps: 1e-4,
+            patch_size: 2,
+        }
+    }
+    pub const fn flux_3_klein() -> Self {
+        Self::flux_2()
+    }
+    pub const fn fibo_2() -> Self {
+        Self::flux_2()
+    }
+    pub const fn ideogram_4_6() -> Self {
+        Self::flux_2()
+    }
+    pub const fn moss_image() -> Self {
+        Self::flux_2()
+    }
     pub const fn qwen_image_2() -> Self {
-        Self::ChannelMeanStd { mean: &QWEN2_VAE_LATENTS_MEAN, std: &QWEN2_VAE_LATENTS_STD }
+        Self::ChannelMeanStd {
+            mean: &QWEN2_VAE_LATENTS_MEAN,
+            std: &QWEN2_VAE_LATENTS_STD,
+        }
     }
     pub const fn krea_2() -> Self {
-        Self::ChannelMeanStd { mean: &QWEN_IMAGE_RGB_LATENTS_MEAN, std: &QWEN_IMAGE_RGB_LATENTS_STD }
+        Self::ChannelMeanStd {
+            mean: &QWEN_IMAGE_RGB_LATENTS_MEAN,
+            std: &QWEN_IMAGE_RGB_LATENTS_STD,
+        }
     }
-    pub const fn anima() -> Self { Self::krea_2() }
-    pub const fn hidream_o1() -> Self { Self::PixelSpace }
+    pub const fn anima() -> Self {
+        Self::krea_2()
+    }
+    pub const fn hidream_o1() -> Self {
+        Self::PixelSpace
+    }
     pub const fn hunyuan_image_3() -> Self {
-        Self::Affine { scaling_factor: HUNYUAN_IMAGE_3_VAE_SCALING_FACTOR, shift_factor: 0.0 }
+        Self::Affine {
+            scaling_factor: HUNYUAN_IMAGE_3_VAE_SCALING_FACTOR,
+            shift_factor: 0.0,
+        }
     }
     pub const fn kandinsky_6() -> Self {
-        Self::Affine { scaling_factor: HUNYUAN_VIDEO_VAE_SCALING_FACTOR, shift_factor: 0.0 }
+        Self::Affine {
+            scaling_factor: HUNYUAN_VIDEO_VAE_SCALING_FACTOR,
+            shift_factor: 0.0,
+        }
     }
-    pub const fn hy_nomas() -> Self { Self::Identity }
+    pub const fn hy_nomas() -> Self {
+        Self::Identity
+    }
 }
 
 /// Canonical [`strassen_model::WeightSlots`] shared-resource key for a host-pooled [`Flux2Vae`].
@@ -102,8 +144,8 @@ pub use dcae::{
     RmsNorm3d, pixel_shuffle_3d, pixel_unshuffle_3d,
 };
 pub use hunyuan3d::{
-    HUNYUAN_IMAGE_3_VAE_SCALING_FACTOR, HUNYUAN_IMAGE_3_VAE_TENSOR_COUNT,
-    HUNYUAN_VAE_TILE_LATENT, HUNYUAN_VAE_TILE_OVERLAP_LATENT, HUNYUAN_VIDEO_VAE_SCALING_FACTOR,
+    HUNYUAN_IMAGE_3_VAE_SCALING_FACTOR, HUNYUAN_IMAGE_3_VAE_TENSOR_COUNT, HUNYUAN_VAE_TILE_LATENT,
+    HUNYUAN_VAE_TILE_OVERLAP_LATENT, HUNYUAN_VIDEO_VAE_SCALING_FACTOR,
     HUNYUAN_VIDEO_VAE_TENSOR_COUNT, HunyuanVae3d, HunyuanVae3dConfig, HunyuanVae3dTileConfig,
     HunyuanVae3dVariant,
 };
@@ -119,8 +161,9 @@ pub use qwen_image::{
     unpack_latents, validate_vae_dtype, validate_vae_dtype_for_config,
 };
 pub use qwen_image_net::{
-    QwenImageVaeConfig, qwen_image_vae_decode, qwen_image_vae_decode_raw, qwen_image_vae_encode,
-    qwen_image_vae_encode_moments,
+    QwenImageVaeConfig, mount_qwen_image_vae_bf16, qwen_image_vae_decode,
+    qwen_image_vae_decode_packed_on_request, qwen_image_vae_decode_raw, qwen_image_vae_encode,
+    qwen_image_vae_encode_moments, qwen_image_vae_encode_packed_on_request,
 };
 pub use video_3d_net::{
     Hunyuan3dVaeConfig, hunyuan3d_vae_decode, hunyuan3d_vae_encode, hunyuan3d_vae_encode_moments,
@@ -137,13 +180,31 @@ mod tests {
         assert_eq!(VaeConfig::fibo_2(), VaeConfig::flux2());
         assert_eq!(VaeConfig::ideogram_4_6(), VaeConfig::flux2());
         assert_eq!(VaeConfig::moss_image(), VaeConfig::moss_flux2());
-        assert_eq!(QwenImage21VaeConfig::qwen_image_2(), QwenImage21VaeConfig::qwen_image_21());
-        assert_eq!(QwenImage21VaeConfig::krea_2(), QwenImage21VaeConfig::qwen_image_rgb());
-        assert_eq!(QwenImage21VaeConfig::anima(), QwenImage21VaeConfig::qwen_image_rgb());
-        assert_eq!(HunyuanVae3dConfig::hunyuan_video(), HunyuanVae3dConfig::kandinsky_6());
+        assert_eq!(
+            QwenImage21VaeConfig::qwen_image_2(),
+            QwenImage21VaeConfig::qwen_image_21()
+        );
+        assert_eq!(
+            QwenImage21VaeConfig::krea_2(),
+            QwenImage21VaeConfig::qwen_image_rgb()
+        );
+        assert_eq!(
+            QwenImage21VaeConfig::anima(),
+            QwenImage21VaeConfig::qwen_image_rgb()
+        );
+        assert_eq!(
+            HunyuanVae3dConfig::hunyuan_video(),
+            HunyuanVae3dConfig::kandinsky_6()
+        );
         assert_eq!(DcaeVConfig::hy_nomas(), DcaeVConfig::f32t4c32());
 
-        assert_eq!(LatentScaling::sdxl(), LatentScaling::Affine { scaling_factor: 0.13025, shift_factor: 0.0 });
+        assert_eq!(
+            LatentScaling::sdxl(),
+            LatentScaling::Affine {
+                scaling_factor: 0.13025,
+                shift_factor: 0.0
+            }
+        );
         assert_eq!(LatentScaling::flux_3_klein(), LatentScaling::flux_2());
         assert_eq!(LatentScaling::fibo_2(), LatentScaling::flux_2());
         assert_eq!(LatentScaling::ideogram_4_6(), LatentScaling::flux_2());
@@ -151,8 +212,14 @@ mod tests {
         assert_eq!(LatentScaling::anima(), LatentScaling::krea_2());
         assert_eq!(LatentScaling::hidream_o1(), LatentScaling::PixelSpace);
         assert_eq!(LatentScaling::hy_nomas(), LatentScaling::Identity);
-        assert!(matches!(LatentScaling::qwen_image_2(), LatentScaling::ChannelMeanStd { mean, std } if mean.len() == 64 && std.len() == 64));
-        assert!(matches!(LatentScaling::hunyuan_image_3(), LatentScaling::Affine { scaling_factor, .. } if (scaling_factor - HUNYUAN_IMAGE_3_VAE_SCALING_FACTOR).abs() < 1e-9));
-        assert!(matches!(LatentScaling::kandinsky_6(), LatentScaling::Affine { scaling_factor, .. } if (scaling_factor - HUNYUAN_VIDEO_VAE_SCALING_FACTOR).abs() < 1e-9));
+        assert!(
+            matches!(LatentScaling::qwen_image_2(), LatentScaling::ChannelMeanStd { mean, std } if mean.len() == 64 && std.len() == 64)
+        );
+        assert!(
+            matches!(LatentScaling::hunyuan_image_3(), LatentScaling::Affine { scaling_factor, .. } if (scaling_factor - HUNYUAN_IMAGE_3_VAE_SCALING_FACTOR).abs() < 1e-9)
+        );
+        assert!(
+            matches!(LatentScaling::kandinsky_6(), LatentScaling::Affine { scaling_factor, .. } if (scaling_factor - HUNYUAN_VIDEO_VAE_SCALING_FACTOR).abs() < 1e-9)
+        );
     }
 }

@@ -812,8 +812,9 @@ impl AuthorSession {
         self.backend.drain_ephemeral_keep_pinned();
     }
 
-    /// Settle a completed request keeping multi-plan pinned weights, high-water arena, and
-    /// captured CUDA Graphs warm whenever the backend's multi-plan cache fits in VRAM.
+    /// Settle a healthy completed request while preserving pinned weights, the high-water CUDA
+    /// arena, and captured CUDA Graphs whenever VRAM headroom allows (otherwise drains ephemeral
+    /// buffers identically to [`Self::drain_ephemeral_keep_pinned`]).
     pub fn settle_request_keep_warm(&mut self) {
         self.backend.settle_request_keep_warm();
     }

@@ -363,8 +363,13 @@ fn build_text_encode_request(
                 }
             }
         }
-        req.images = rgb_images;
-        req.references = ref_media;
+        if req.qwen3vl_mode.is_some() {
+            req.images.clear();
+            req.references = ref_media;
+        } else {
+            req.images = rgb_images;
+            req.references.clear();
+        }
     }
 
     Ok(req)
@@ -536,54 +541,49 @@ impl HostAuthorSession {
         Self::open_inner(ctx, store, true)
     }
 
-    /// Open a live CUDA-backed [`HostAuthorSession`] from an [`Engine`], [`WeightSlots`], and
-    /// [`CheckpointWeightStore`] inside [`crate::ModelPlugin::load_session`].
-    pub fn open_for_session(
+    /// Open a live CUDA-backed [`HostAuthorSession`] directly from `(engine, vram_cap_bytes, store)`
+    /// inside `ModelPlugin::load_session` (where `&RunCtx` is not yet constructed).
+    pub fn open_for_engine(
         engine: Arc<Engine>,
-        weights: &WeightSlots,
+        vram_cap_bytes: Option<u64>,
         store: Arc<CheckpointWeightStore>,
     ) -> Result<Self> {
-        let vram_cap_bytes = weights
-            .resource::<u64>(VRAM_CAP_BYTES_RESOURCE_KEY)
-            .map(|v| *v)
-            .filter(|&b| b > 0);
-        let ctx_grant = weights
-            .resource::<u64>(VRAM_BUDGET_BYTES_RESOURCE_KEY)
-            .map(|v| *v)
-            .filter(|&b| b > 0);
-        let engine_budget = Some(engine.vram_budget_bytes()).filter(|&b| b > 0);
-        let live_free = engine
-            .mem_info()
-            .map(|(free, _total)| free)
-            .filter(|&b| b > 0);
-        let raw_usable = match ctx_grant.or(engine_budget).or(live_free) {
-            Some(bytes) => bytes,
-            None if engine.is_cuda() => {
-                return Err(ModelError::Execution(
-                    "cannot resolve real GPU VRAM grant during load_session".into(),
-                ));
-            }
-            None => vram_cap_bytes.unwrap_or(CPU_TEST_DEFAULT_BUDGET_BYTES),
-        };
-        let usable_vram_bytes = match vram_cap_bytes {
-            Some(cap) => raw_usable.min(cap),
-            None => raw_usable,
-        };
+        let cap = vram_cap_bytes.filter(|&b| b > 0);
         let config = LiveBackendConfig {
             enable_cuda_graphs: true,
-            oom_limit_bytes: vram_cap_bytes,
+            oom_limit_bytes: cap,
         };
         let mut backend = LiveExecBackend::with_config_cuda(Arc::clone(&engine), config)
             .map_err(|e| ModelError::Execution(e.to_string()))?;
         backend.set_pinned_dma_config(PinnedDmaConfig::default());
-        backend.set_retain_multi_plan_cache(true);
+        backend.set_retain_pinned_within_budget(true);
 
+        store.clear_adapters();
         let baked_cache = Arc::new(BakedWeightCache::default());
         store.attach_baked_cache(Arc::clone(&baked_cache), Some(Arc::clone(&engine)));
 
+        let raw_usable = Some(engine.vram_budget_bytes())
+            .filter(|&b| b > 0)
+            .or_else(|| {
+                engine
+                    .mem_info()
+                    .map(|(free, _total)| free)
+                    .filter(|&b| b > 0)
+            })
+            .or(cap)
+            .ok_or_else(|| {
+                ModelError::Execution(
+                    "cannot resolve real GPU VRAM grant for HostAuthorSession::open_for_engine"
+                        .into(),
+                )
+            })?;
+        let usable_vram_bytes = match cap {
+            Some(limit) => raw_usable.min(limit),
+            None => raw_usable,
+        };
         let budget = HardwareBudget {
             usable_vram_bytes,
-            vram_cap_bytes,
+            vram_cap_bytes: cap,
             pcie_h2d_gbps: UNMEASURED_PCIE_H2D_GBPS,
             steps: 1,
             block_compute_ms_hint: UNMEASURED_BLOCK_COMPUTE_MS,
@@ -609,10 +609,24 @@ impl HostAuthorSession {
             declared_roles: BTreeSet::new(),
             role_adapters: BTreeMap::new(),
             next_request_id: 1,
-            active_adapter_fingerprint: None,
+            active_adapter_fingerprint: Some([0u8; 32]),
             text_encode_template: None,
             text_backend_id: "run-ctx-text-encoder".to_owned(),
         })
+    }
+
+    /// Open a live CUDA-backed [`HostAuthorSession`] from `(engine, weights, store)` inside
+    /// [`crate::ModelPlugin::load_session`], reading VRAM cap/budget resources from `weights`.
+    pub fn open_for_session(
+        engine: Arc<Engine>,
+        weights: &WeightSlots,
+        store: Arc<CheckpointWeightStore>,
+    ) -> Result<Self> {
+        let cap = weights
+            .resource::<u64>(VRAM_CAP_BYTES_RESOURCE_KEY)
+            .map(|v| *v)
+            .filter(|&b| b > 0);
+        Self::open_for_engine(engine, cap, store)
     }
 
     /// Borrow the owning [`Engine`] for [`crate::ModelSession::engines`].
@@ -621,18 +635,11 @@ impl HostAuthorSession {
         self.session.backend().engine()
     }
 
-    /// Snapshot live CUDA backend execution telemetry (CUDA Graph captures/replays, DMA stats).
-    #[inline]
-    pub fn backend_stats(&self) -> LiveBackendStats {
-        self.session.backend().stats().clone()
-    }
-
     /// Unique non-marker kernel IDs executed across plans in this session.
     #[inline]
     pub fn executed_kernels(&self) -> &BTreeSet<String> {
         self.session.executed_kernels()
     }
-
     fn open_inner(
         ctx: &RunCtx<'_>,
         store: Arc<CheckpointWeightStore>,
@@ -651,9 +658,7 @@ impl HostAuthorSession {
             LiveExecBackend::with_config(Arc::clone(&engine), config)
         };
         backend.set_pinned_dma_config(PinnedDmaConfig::default());
-        if engine.is_cuda() {
-            backend.set_retain_multi_plan_cache(true);
-        }
+        backend.set_retain_pinned_within_budget(true);
         if let Some(pg) = ctx.process_group() {
             backend.set_process_group(Some(Arc::clone(pg)));
         }
@@ -1092,19 +1097,29 @@ impl HostAuthorSession {
         let res = {
             let (text_encoder, sink) = ctx.text_encoder_and_sink_mut();
             let wants_previews = sink.wants_previews();
-            let sink_cell = RefCell::new((sink, 0usize, 0usize));
+            let sink_cell = RefCell::new((sink, 0usize, 0usize, String::new()));
 
             let mut host = SessionRequestHost::new(&mut self.session)
                 .with_default_slot(default_slot)
                 .with_artifact_store(artifacts)
                 .with_stage_cb(|stage| {
-                    sink_cell.borrow_mut().0.on_stage(stage);
-                })
-                .with_progress_cb(|step, total, _msg| {
                     let mut guard = sink_cell.borrow_mut();
-                    guard.1 = step;
-                    guard.2 = total;
-                    guard.0.on_progress(step, total, None);
+                    guard.0.on_stage(stage);
+                    guard.3.clear();
+                    guard.3.push_str(stage);
+                })
+                .with_progress_cb(|step, total, msg| {
+                    let mut guard = sink_cell.borrow_mut();
+                    if !msg.is_empty() && guard.3 != msg {
+                        guard.0.on_stage(msg);
+                        guard.3.clear();
+                        guard.3.push_str(msg);
+                    }
+                    if total > 0 || step > 0 {
+                        guard.1 = step;
+                        guard.2 = total;
+                        guard.0.on_progress(step, total, None);
+                    }
                 });
             if let Some(gate) = yield_gate {
                 host = host.with_yield_gate(gate);
@@ -1164,23 +1179,29 @@ impl HostAuthorSession {
             with_request(&mut host, |req| block_on(f(req, env)))
         };
 
-        // On success, settle request handles while keeping multi-plan pinned weights, high-water
-        // arena, and captured CUDA Graphs warm when they fit in VRAM; on error/cancellation,
-        // release ephemeral arena/staging buffers unconditionally (`cr-444` Standards #2).
+        // Settle request scratch unconditionally on error/cancellation; on healthy completion keep
+        // pinned weights + high-water CUDA arena + captured CUDA Graphs warm when VRAM headroom
+        // allows (still drains cleanly under tight VRAM caps and on `drain_for_yield()`).
         if res.is_ok() {
             self.session.settle_request_keep_warm();
         } else {
             self.session.drain_ephemeral_keep_pinned();
         }
-        // A8: if this request switched adapters and then failed (e.g. during pre-Ready adapter
-        // baking), invalidate `active_adapter_fingerprint` and clear the broken overlay so the
-        // next request ALWAYS reconciles cleanly instead of silently running the failed adapter!
+        // A8: if this request switched `ctx.loras()` and then failed (e.g. during pre-Ready adapter
+        // baking), remove ONLY `CTX_LORA_ADAPTER_NAME` so model-managed overlays stay intact while
+        // the next request ALWAYS reconciles `ctx.loras()` cleanly.
         if adapter_switched && res.is_err() {
-            self.store.clear_adapters();
+            let _ = self.store.remove_adapter(CTX_LORA_ADAPTER_NAME);
             self.session.rebind_weights(Arc::clone(&self.store));
-            self.active_adapter_fingerprint = None;
+            self.active_adapter_fingerprint = Some([0u8; 32]);
         }
         res.map_err(map_author_error)
+    }
+
+    /// Snapshot of live backend execution telemetry (CUDA Graph captures/replays, DMA bytes, allocs).
+    #[inline]
+    pub fn backend_stats(&self) -> strassen::exec::LiveBackendStats {
+        self.session.backend().stats().clone()
     }
 
     /// Drain in-flight work and ephemeral arena/staging buffers on Tier-2 yield while preserving
@@ -1547,7 +1568,10 @@ mod tests {
             .run_request(&mut ctx, 4, |req| {
                 Box::pin(async move {
                     let enc = req
-                        .encode_text("text_encoder", &TextEncode::raw(&TEST_LM, "clean session b"))
+                        .encode_text(
+                            "text_encoder",
+                            &TextEncode::raw(&TEST_LM, "clean session b"),
+                        )
                         .await?;
                     let y = req
                         .compute(&enc.hidden, |ops, x| ops.linear("proj", x, 4))
