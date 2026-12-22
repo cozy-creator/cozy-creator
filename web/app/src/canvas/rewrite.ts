@@ -457,6 +457,11 @@ export function isSpeculativeDeferredError(error: { code?: string } | null | und
   return error?.code === "speculative_deferred" || error?.code === "speculative_throttled"
 }
 
+/** Whether `/rewrite` answered that no runtime exists for the enhancer: a render goes on, and Calcifer decides what it sends. */
+export function isEnhancerUnavailableError(error: { code?: string } | null | undefined): boolean {
+  return error?.code === "llm_unavailable"
+}
+
 const EXCLUDED_EXACT_TOOLS = new Set(["cozy/auto", "cozy/edit", "cozy/frame", "cozy/cut"])
 const EXCLUDED_ENHANCE_SEGMENTS = new Set([
   "upscale",

@@ -529,6 +529,7 @@ fn extract_payload_prompt_field(
 /// Guarantees:
 /// - Skipped on `--no-enhance` / `--raw` / `rewriter: "off"`, non-Call runs (`--warm`, `quantize`),
 ///   and ineligible tools (VLM `qwen4/ask`, `qwen3.5/ask`, `upscale`, `cozy/*`, etc.).
+/// - Skipped with a note when `Auto`'s enhancer has no runtime; a named one is refused.
 /// - Preserves exact bound reference files, order, edit roles, and model/LoRA overrides.
 ///   Never changes reference bytes or silently falls back on enhancer failure.
 async fn maybe_enhance_headless_submit(
@@ -580,6 +581,12 @@ async fn maybe_enhance_headless_submit(
         resolved_tool.as_ref(),
         Some(true),
     )?;
+    if resolved_enh == crate::rewrite_policy::ResolvedEnhancer::Unavailable {
+        notes.push(Note {
+            level: NoteLevel::Info,
+            message: crate::rewrite_policy::SKIPPED_NOTE.to_owned(),
+        });
+    }
     if !resolved_enh.is_active() {
         return Ok(());
     }

@@ -880,21 +880,29 @@ pub(super) async fn rewrite_prompt(
             "Prompt enhancement is turned off for this box.",
         )));
     }
-    if speculative {
-        let resolved_enh = crate::rewrite_policy::resolve_enhancer(
-            &choice,
-            &request.tool,
-            resolved_tool.as_ref(),
-            None,
-        )
-        .map_err(Refusal)?;
-        if !resolved_enh.is_active() {
-            return Err(Refusal(Error::new(
-                Kind::Validation,
-                "rewriter_ineligible",
-                "This tool does not use automatic prompt enhancement.",
-            )));
-        }
+    let picked = crate::rewrite_policy::pick_enhancer(
+        &choice,
+        &request.tool,
+        resolved_tool.as_ref(),
+        (!speculative).then_some(true),
+    )
+    .map_err(Refusal)?;
+    if speculative && !picked.is_active() {
+        return Err(Refusal(Error::new(
+            Kind::Validation,
+            "rewriter_ineligible",
+            "This tool does not use automatic prompt enhancement.",
+        )));
+    }
+    // Pressing Enhance on a tool that isn't enhanced on its own runs Qwen-4. An enhancer with no
+    // runtime is answered in the stream: the page renders the Original, and typing shows no error.
+    let picked = match picked {
+        crate::rewrite_policy::ResolvedEnhancer::Ineligible => crate::rewrite_policy::ResolvedEnhancer::Qwen4,
+        picked => picked,
+    };
+    if let Err(why) = picked.servable(&request.tool) {
+        let err = crate::rewrite_policy::unavailable(picked.label().unwrap_or("Cozy"), why);
+        return Ok(single_event_sse("error", json!({ "code": err.code, "message": err.message })));
     }
 
     let image_sizes: Vec<Option<(u32, u32)>> = image_targets

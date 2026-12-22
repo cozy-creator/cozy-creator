@@ -46,6 +46,15 @@ pub(crate) enum NativeFamily {
     Llm,
 }
 
+impl NativeFamily {
+    const fn runtime(self) -> api::builtins::BuiltinRuntime {
+        match self {
+            Self::Strassen => api::builtins::BuiltinRuntime::Strassen,
+            Self::Llm => api::builtins::BuiltinRuntime::Llm,
+        }
+    }
+}
+
 /// Resolved runtime launch target: the unified `cozy` binary invoked via its hidden
 /// `cozy __cozy_runtime` multi-call subcommand (`cl-1359`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -299,18 +308,16 @@ impl NativeDiscovery {
         package: &str,
         family: NativeFamily,
     ) -> Result<NativeExecutor, NativeRefusal> {
-        match family {
-            NativeFamily::Llm => Err(NativeRefusal {
-                code: api::error::LlmUnavailable::CODE,
-                detail: api::error::LlmUnavailable.to_string(),
-            }),
-            NativeFamily::Strassen => match self.runtime_bin.clone()? {
-                Some(resolved) => Ok(resolved.into_strassen_executor()),
-                None => Err(missing_embedded_runtime_refusal(
-                    package,
-                    "Strassen native execution",
-                )),
-            },
+        family.runtime().servable().map_err(|why| NativeRefusal {
+            code: api::error::LlmUnavailable::CODE,
+            detail: why.to_string(),
+        })?;
+        match self.runtime_bin.clone()? {
+            Some(resolved) => Ok(resolved.into_strassen_executor()),
+            None => Err(missing_embedded_runtime_refusal(
+                package,
+                "Strassen native execution",
+            )),
         }
     }
 }

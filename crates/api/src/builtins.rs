@@ -7,7 +7,7 @@
 //! zero static JSON copies.
 
 use cozy_model_catalog::CATALOG;
-use cozy_plugin_spec::{ModelSpec, RuntimeKind};
+use cozy_plugin_spec::{LlmUnavailable, ModelSpec, RuntimeKind};
 use serde_json::Value;
 
 use crate::{
@@ -35,6 +35,15 @@ impl BuiltinRuntime {
         match self {
             Self::Strassen => "strassen",
             Self::Llm => "llm",
+        }
+    }
+
+    /// Whether this build can run packages of this runtime: the one answer behind Engine's
+    /// `llm_unavailable` refusal and Calcifer's prompt-enhancer availability.
+    pub const fn servable(self) -> Result<(), LlmUnavailable> {
+        match self {
+            Self::Strassen => Ok(()),
+            Self::Llm => Err(LlmUnavailable),
         }
     }
 }
@@ -207,6 +216,14 @@ pub fn tool_of(tool_id: &str) -> Option<Tool> {
         None if tools.len() == 1 => tools.into_iter().next(),
         None => None,
     }
+}
+
+/// Whether this build can run the built-in callable `tool_id` (`qwen4/ask`); a package that isn't
+/// built in is Engine's to judge.
+pub fn servable(tool_id: &str) -> Result<(), LlmUnavailable> {
+    let plain = node::plain(tool_id.trim());
+    let package = Published::parse(plain).map_or_else(|_| plain.to_owned(), |parsed| parsed.package);
+    find(&package).map_or(Ok(()), |builtin| builtin.runtime.servable())
 }
 
 /// Look up a retired-field refusal reason declared by a built-in [`ModelSpec`] for `tool_or_pkg`

@@ -664,6 +664,7 @@ pub(crate) fn resolved_summary(resolved: &ResolvedEnhancer) -> (&'static str, Op
     match resolved {
         ResolvedEnhancer::Disabled => ("off", None, None),
         ResolvedEnhancer::Ineligible => ("ineligible", None, None),
+        ResolvedEnhancer::Unavailable => ("unavailable", None, None),
         ResolvedEnhancer::Native(meta) => ("native", Some(meta.id.clone()), Some(meta.label.clone())),
         ResolvedEnhancer::Qwen4 => ("qwen4", Some("qwen4".to_owned()), Some("Qwen-4".to_owned())),
         ResolvedEnhancer::Explicit(r) => ("explicit", Some(r.clone()), Some(r.clone())),

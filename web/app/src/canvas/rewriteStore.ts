@@ -4,6 +4,7 @@ import { say } from "../ui/notes"
 import { type EnhancedMap, getEnhancedEntry, withFinalEnhancedEntry } from "./enhancedPrompts"
 import {
   formatVlmError,
+  isEnhancerUnavailableError,
   isRewriterOff,
   isSpeculativeDeferredError,
   type RewriteDoneEvent,
@@ -22,8 +23,9 @@ export type RewritePrepStatus =
   | "failed"
   | "canceled"
   | "deferred"
+  | "unavailable"
 
-export type RewriteSettledOutcome = "completed" | "failed" | "canceled" | "deferred"
+export type RewriteSettledOutcome = "completed" | "failed" | "canceled" | "deferred" | "unavailable"
 
 export interface RewriteSettledEvent {
   readonly projectId: string
@@ -172,7 +174,7 @@ export class RewriteStore {
     }
   }
 
-  /** Subscribes to terminal rewrite outcomes (`completed`, `failed`, `canceled`, `deferred`) for render-after-enhance orchestration (`cl-1407`). */
+  /** Subscribes to terminal rewrite outcomes (`completed`, `failed`, `canceled`, `deferred`, `unavailable`) for render-after-enhance orchestration (`cl-1407`). */
   onSettled = (listener: (event: RewriteSettledEvent) => void): (() => void) => {
     this.settledListeners.add(listener)
     return () => {
@@ -388,6 +390,7 @@ export class RewriteStore {
         prev.state.status === "rewriting" ||
         prev.state.prepStatus === "ready" ||
         prev.state.prepStatus === "deferred" ||
+        prev.state.prepStatus === "unavailable" ||
         prev.state.prepStatus === "failed")
     ) {
       return
@@ -926,6 +929,18 @@ export class RewriteStore {
             this.emitSettled(entry.state, "deferred")
             return
           }
+          // Only a pressed Enhance says it: background preparation stays quiet, even once Render joined it.
+          if (isSpeculative && isEnhancerUnavailableError(err)) {
+            this.updateState(entry, {
+              status: "idle",
+              prepStatus: "unavailable",
+              speculative: false,
+              lastError: null,
+              ...failPatch(),
+            })
+            this.emitSettled(entry.state, "unavailable")
+            return
+          }
           this.updateState(entry, {
             status: "idle",
             prepStatus: "failed",
@@ -936,7 +951,7 @@ export class RewriteStore {
           if (!stillSpeculative) {
             say(formatVlmError(err), err, { project: projectId })
           }
-          this.emitSettled(entry.state, "failed")
+          this.emitSettled(entry.state, isEnhancerUnavailableError(err) ? "unavailable" : "failed")
         },
       })
     } catch (caught) {
