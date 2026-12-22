@@ -2014,24 +2014,24 @@ impl HostAuthorSession {
         //    `fps`/`frame_count`/`duration_ms`/`has_audio`.
         if let Ok(vid) = serde_json::from_value::<Video>(raw_output.clone()) {
             if !vid.is_follower_noop() {
-                let (bytes, media_type, has_audio) = {
+                let bytes = {
                     let store = self.artifacts.lock().unwrap_or_else(|e| e.into_inner());
-                    let (b, mt, ha) = store
+                    store
                         .resolve_video_encoded_bytes(&vid)
-                        .map_err(map_author_error)?;
-                    (b.to_vec(), mt.to_owned(), ha)
+                        .map_err(map_author_error)?
+                        .to_vec()
                 };
                 let prompt_opt = (!ctx.run_meta().prompt.is_empty())
                     .then(|| ctx.run_meta().prompt.clone());
                 let seed_opt = (ctx.run_meta().seed != 0).then_some(ctx.run_meta().seed);
                 ctx.emit_video(
                     bytes,
-                    media_type,
+                    vid.media_type().to_owned(),
                     vid.width(),
                     vid.height(),
                     vid.fps().as_f64(),
                     vid.frame_count(),
-                    has_audio,
+                    vid.has_audio(),
                     seed_opt,
                     prompt_opt,
                 )?;
