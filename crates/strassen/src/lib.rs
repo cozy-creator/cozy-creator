@@ -43,8 +43,9 @@ pub use exec::{
     CachedLoraWeightSource, CompiledPlan, CudaExecBackend, DenseLoraGpuBakeHook, DenseWeightSpec,
     DeviceTensorId, DeviceTensorStore, EngineDenseLoraGpuBaker, ExecInput, ExecOutputBinding,
     ExecTarget, GraphBuilder, HardwareBudget, LiveBackendConfig, LiveBackendStats, LiveExecBackend,
-    OomStepDownRunner, OpGraph, PlanLadder, ResidencyMode, StateSlot, StateSlotId,
-    execute_plan_with_bindings,
+    OomStepDownRunner, OpGraph, PinnedDmaConfig, PinnedDmaRing, PlanLadder, ResidencyMode,
+    StagePrefetchItem, StagePrefetchPolicy, StagePrefetchQueue, StagePrefetchReport, StateSlot,
+    StateSlotId, execute_plan_with_bindings,
 };
 pub use toolkit::{
     VMM_PAGE_GRANULARITY_BYTES, diffusion, graph_cache, noise, quant_cache, round_up_vmm_page,

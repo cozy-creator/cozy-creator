@@ -23,6 +23,7 @@
 mod pinned;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -31,6 +32,12 @@ use serde::{Deserialize, Serialize};
 use crate::exec::check::verify_schedule;
 #[cfg(feature = "cuda")]
 use crate::exec::cuda_bind::bind_cuda_plan;
+#[cfg(feature = "cuda")]
+use crate::exec::dma_stage::{DmaUploadOutcome, PinnedDmaRing};
+use crate::exec::dma_stage::{
+    PinnedDmaConfig, PrefetchStepOutcome, StagePrefetchPolicy, StagePrefetchQueue,
+    StagePrefetchReport,
+};
 #[cfg(feature = "cuda")]
 use crate::exec::executor::export_bound_outputs;
 use crate::exec::executor::{
@@ -88,6 +95,39 @@ pub type CudaExecBackend = LiveExecBackend;
 pub trait WeightByteSource: Send + Sync {
     /// Load raw encoded weight bytes for `(slot, key)`.
     fn load_weight_bytes(&self, slot: &str, key: &str) -> Result<Vec<u8>, ExecError>;
+
+    /// Optional zero-copy read-only backing slice (e.g., page-aligned TensorFS mmap chunk).
+    fn load_weight_readonly_arc(&self, _slot: &str, _key: &str) -> Result<Option<Arc<dyn AsRef<[u8]> + Send + Sync>>, ExecError> { Ok(None) }
+}
+
+enum LoadedWeightBytes { ReadonlyArc(Arc<dyn AsRef<[u8]> + Send + Sync>), Owned(Vec<u8>) }
+impl LoadedWeightBytes {
+    #[inline] fn as_slice(&self) -> &[u8] { match self { Self::ReadonlyArc(a) => (**a).as_ref(), Self::Owned(v) => v.as_slice() } }
+    fn into_vec(self) -> Vec<u8> { match self { Self::ReadonlyArc(a) => (*a).as_ref().to_vec(), Self::Owned(v) => v } }
+}
+
+impl AsRef<[u8]> for LoadedWeightBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+fn load_weight_for_dma(host_weights: &BTreeMap<(String, String), Vec<u8>>, weight_source: Option<&dyn WeightByteSource>, slot: &str, key: &str) -> Result<LoadedWeightBytes, ExecError> {
+    super::cancel::check()?;
+    let loaded = if let Some(bytes) = host_weights.get(&(slot.to_owned(), key.to_owned())) {
+        LoadedWeightBytes::Owned(bytes.clone())
+    } else if let Some(src) = weight_source {
+        if let Some(arc) = src.load_weight_readonly_arc(slot, key)? {
+            LoadedWeightBytes::ReadonlyArc(arc)
+        } else {
+            LoadedWeightBytes::Owned(src.load_weight_bytes(slot, key)?)
+        }
+    } else {
+        return Err(ExecError::MissingWeight { slot: slot.to_owned(), key: key.to_owned() });
+    };
+    super::cancel::check()?;
+    Ok(loaded)
 }
 
 #[cfg(test)]
@@ -157,6 +197,32 @@ pub struct LiveBackendStats {
     /// Number of recoverable streaming CUDA graphlet capture declines that fell back cleanly to
     /// eager launch on the exact same [`CompiledPlan`].
     pub cuda_graphlet_fallbacks: u64,
+    /// Cumulative bytes uploaded through pinned DMA (2-slot staging ring + zero-copy register).
+    pub pinned_dma_bytes_total: u64,
+    /// Cumulative bytes uploaded via zero-copy `cuMemHostRegister_v2(READ_ONLY | PORTABLE)`.
+    pub pinned_dma_zero_copy_bytes_total: u64,
+    /// Cumulative bytes that fell back to pageable `DeviceBuf::upload_sync` / `upload_at_sync`.
+    pub pinned_dma_fallback_bytes_total: u64,
+    /// Peak page-locked host staging bytes allocated in [`PinnedDmaRing`] (`<= 128 MiB`).
+    pub pinned_stage_peak_bytes: u64,
+    /// Cumulative bytes prefetched via [`StagePrefetchQueue`] / [`LiveExecBackend::prefetch_pinned_weights`].
+    pub overlap_prefetch_bytes_total: u64,
+}
+
+#[cfg(feature = "cuda")]
+impl LiveBackendStats {
+    fn record_dma_outcome(&mut self, out: DmaUploadOutcome) {
+        self.pinned_dma_bytes_total = self
+            .pinned_dma_bytes_total
+            .saturating_add(out.zero_copy_bytes.saturating_add(out.pinned_ring_bytes));
+        self.pinned_dma_zero_copy_bytes_total = self
+            .pinned_dma_zero_copy_bytes_total
+            .saturating_add(out.zero_copy_bytes);
+        self.pinned_dma_fallback_bytes_total = self
+            .pinned_dma_fallback_bytes_total
+            .saturating_add(out.fallback_bytes);
+        self.pinned_stage_peak_bytes = self.pinned_stage_peak_bytes.max(out.stage_peak_bytes);
+    }
 }
 
 struct CpuStagedSlot {
@@ -257,9 +323,12 @@ mod graph_lease_tests {
 
 #[cfg(feature = "cuda")]
 struct CudaExecState {
+    // Declared first so pinned staging ring drains & frees before CUDA events/buffers (#5369).
+    dma_ring: Option<PinnedDmaRing>,
     arena: Option<DeviceBuf>,
     alloc_witness: Option<StreamAllocWitness>,
     pinned: PinnedWeightCache<DeviceBuf>,
+    prefetched: BTreeMap<(String, String), DeviceBuf>,
     staged: BTreeMap<SlotId, CudaStagedSlot>,
     events: BTreeMap<EventId, SyncEvent>,
     graph_owner: Arc<()>,
@@ -273,9 +342,11 @@ struct CudaExecState {
 impl CudaExecState {
     fn new() -> Self {
         Self {
+            dma_ring: None,
             arena: None,
             alloc_witness: None,
             pinned: PinnedWeightCache::new(),
+            prefetched: BTreeMap::new(),
             staged: BTreeMap::new(),
             events: BTreeMap::new(),
             graph_owner: Arc::new(()),
@@ -284,6 +355,24 @@ impl CudaExecState {
             graphlets: GraphletCache::default(),
             last_residency_mode: None,
         }
+    }
+    fn resident_vram_bytes(&self) -> u64 {
+        self.arena
+            .as_ref()
+            .map_or(0u64, |b| b.bytes() as u64)
+            .saturating_add(self.pinned.total_bytes())
+            .saturating_add(
+                self.prefetched
+                    .values()
+                    .map(|b| b.bytes() as u64)
+                    .sum::<u64>(),
+            )
+            .saturating_add(
+                self.staged
+                    .values()
+                    .map(|s| s.capacity_bytes as u64)
+                    .sum::<u64>(),
+            )
     }
 }
 
@@ -342,11 +431,13 @@ pub struct LiveExecBackend {
     dist: Option<Arc<ProcessGroup>>,
     config: LiveBackendConfig,
     require_cuda: bool,
+    dma_config: PinnedDmaConfig,
     stats: LiveBackendStats,
     host_weights: BTreeMap<(String, String), Vec<u8>>,
     weight_source: Option<Arc<dyn WeightByteSource>>,
     cpu_arena: Vec<u8>,
     cpu_pinned: PinnedWeightCache<Vec<u8>>,
+    cpu_prefetched: BTreeMap<(String, String), Vec<u8>>,
     cpu_staged: BTreeMap<SlotId, CpuStagedSlot>,
     cpu_ready_events: BTreeSet<EventId>,
     cpu_free_events: BTreeSet<EventId>,
@@ -367,7 +458,14 @@ impl Drop for LiveExecBackend {
     fn drop(&mut self) {
         #[cfg(feature = "cuda")]
         if let Some(mut state) = self.cuda_state.take() {
+            // #5369: drain in-flight copy events & drop pinned host staging before `Engine` drops streams.
+            if let Some(mut ring) = state.dma_ring.take() {
+                let _ = ring.drain();
+                drop(ring);
+            }
             retire_graphs(&self.engine, &mut state, true);
+            let _ = self.engine.sync_copy();
+            let _ = self.engine.sync_compute();
             drop(state);
         }
     }
@@ -387,11 +485,13 @@ impl LiveExecBackend {
             dist: None,
             config,
             require_cuda: false,
+            dma_config: PinnedDmaConfig::default(),
             stats: LiveBackendStats::default(),
             host_weights: BTreeMap::new(),
             weight_source: None,
             cpu_arena: Vec::new(),
             cpu_pinned: PinnedWeightCache::new(),
+            cpu_prefetched: BTreeMap::new(),
             cpu_staged: BTreeMap::new(),
             cpu_ready_events: BTreeSet::new(),
             cpu_free_events: BTreeSet::new(),
@@ -564,6 +664,103 @@ impl LiveExecBackend {
         Ok(())
     }
 
+    #[inline]
+    pub fn pinned_dma_config(&self) -> PinnedDmaConfig { self.dma_config }
+
+    /// Update pinned DMA staging ring config, draining & releasing prior slots cleanly.
+    pub fn set_pinned_dma_config(&mut self, config: PinnedDmaConfig) {
+        self.dma_config = config;
+        #[cfg(feature = "cuda")]
+        if let Some(state) = self.cuda_state.as_mut() && let Some(mut ring) = state.dma_ring.take() {
+            let _ = ring.drain();
+        }
+    }
+
+    pub fn prefetched_weight_count(&self) -> usize {
+        #[cfg(feature = "cuda")]
+        if let Some(state) = &self.cuda_state { return state.prefetched.len(); }
+        self.cpu_prefetched.len()
+    }
+
+    /// Order `compute_stream` behind any in-flight asynchronous prefetched DMA (`cuStreamWaitEvent`).
+    pub fn fence_prefetched_on_compute(&mut self) -> Result<(), ExecError> {
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda() && let Some(state) = &self.cuda_state && let Some(ring) = &state.dma_ring {
+            let cuda = self.engine.cuda_inner().map_err(|e| map_strassen_err("fence_prefetched", 0, e))?;
+            return ring.fence_compute(cuda.compute_stream());
+        }
+        Ok(())
+    }
+
+    /// Queue `plan`'s pinned prefix (`0..K`) and stream weights within VRAM headroom (`cr-429`).
+    pub fn prefetch_plan_prefix(&mut self, graph: &OpGraph, plan: &CompiledPlan, policy: StagePrefetchPolicy, cancel: Option<&AtomicBool>) -> StagePrefetchReport {
+        let mut queue = StagePrefetchQueue::from_plan_prefix(graph, plan);
+        self.prefetch_pinned_weights(&mut queue, policy, cancel)
+    }
+
+    /// Non-blocking, VRAM-headroom-guarded speculative prefetch of upcoming stage weights onto
+    /// `copy_stream` via [`PinnedDmaRing`]. Never evicts active stage pins; polls `cancel` before
+    /// every item and staging slot fill (`cr-429`).
+    pub fn prefetch_pinned_weights(&mut self, queue: &mut StagePrefetchQueue, policy: StagePrefetchPolicy, cancel: Option<&AtomicBool>) -> StagePrefetchReport {
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda() {
+            let Ok(cuda) = self.engine.cuda_inner() else { return StagePrefetchReport::default(); };
+            let (driver, device, context, compute_stream, copy_stream) = (cuda.driver_arc(), cuda.device(), cuda.context_handle(), cuda.compute_stream(), cuda.copy_stream());
+            let varena_free = cuda.varena_device().free_bytes() as u64;
+            let state = self.cuda_state.get_or_insert_with(CudaExecState::new);
+            let avail = self.config.oom_limit_bytes.map_or(varena_free, |lim| varena_free.min(lim.saturating_sub(state.resident_vram_bytes())));
+            let ring = state.dma_ring.get_or_insert_with(|| PinnedDmaRing::new(Arc::clone(&driver), context, copy_stream, self.dma_config));
+            let (pinned, prefetched, host_w, src, stats) = (&state.pinned, &mut state.prefetched, &self.host_weights, self.weight_source.as_deref(), &mut self.stats);
+            return queue.drain_with_budget(avail, policy, cancel, |item, rem| {
+                let key = item.binding_key();
+                if pinned.contains_key(&key) || prefetched.contains_key(&key) { return PrefetchStepOutcome::AlreadyResident; }
+                if item.bytes.max(256) > rem { return PrefetchStepOutcome::HeadroomExhausted; }
+                let Ok(payload) = load_weight_for_dma(host_w, src, &item.slot, &item.key) else { return PrefetchStepOutcome::HeadroomExhausted; };
+                let (len, alloc) = (payload.as_slice().len(), payload.as_slice().len().max(256));
+                if (alloc as u64) > rem { return PrefetchStepOutcome::HeadroomExhausted; }
+                let Ok(buf) = DeviceBuf::alloc_on_stream(Arc::clone(&driver), device, alloc, copy_stream) else { return PrefetchStepOutcome::HeadroomExhausted; };
+                if buf.record_stream(compute_stream).is_err() { return PrefetchStepOutcome::HeadroomExhausted; }
+                if len > 0 {
+                    match ring.upload_bytes(&buf, 0, payload.as_slice(), cancel) {
+                        Ok(out) => stats.record_dma_outcome(out),
+                        Err(ExecError::Cancelled) => return PrefetchStepOutcome::Cancelled,
+                        Err(_) => {
+                            return if cancel
+                                .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+                            {
+                                PrefetchStepOutcome::Cancelled
+                            } else {
+                                PrefetchStepOutcome::HeadroomExhausted
+                            };
+                        }
+                    }
+                }
+                prefetched.insert(key, buf);
+                stats.overlap_prefetch_bytes_total = stats.overlap_prefetch_bytes_total.saturating_add(len as u64);
+                stats.total_device_allocations = stats.total_device_allocations.saturating_add(1);
+                PrefetchStepOutcome::Prefetched { charged_vram_bytes: alloc as u64 }
+            });
+        }
+        let cap = self.config.oom_limit_bytes.unwrap_or_else(|| self.engine.vram_budget_bytes());
+        let used: u64 = (self.cpu_arena.len() as u64)
+            .saturating_add(self.cpu_pinned.total_bytes())
+            .saturating_add(self.cpu_prefetched.values().map(|v| v.len() as u64).sum::<u64>())
+            .saturating_add(self.cpu_staged.values().map(|s| s.capacity_bytes as u64).sum::<u64>());
+        let (pinned, prefetched, host_w, src, stats) = (&self.cpu_pinned, &mut self.cpu_prefetched, &self.host_weights, self.weight_source.as_deref(), &mut self.stats);
+        queue.drain_with_budget(cap.saturating_sub(used), policy, cancel, |item, rem| {
+            let key = item.binding_key();
+            if pinned.contains_key(&key) || prefetched.contains_key(&key) { return PrefetchStepOutcome::AlreadyResident; }
+            if item.bytes.max(256) > rem { return PrefetchStepOutcome::HeadroomExhausted; }
+            let Ok(payload) = load_weight_for_dma(host_w, src, &item.slot, &item.key) else { return PrefetchStepOutcome::HeadroomExhausted; };
+            let data = payload.into_vec();
+            let (len, charged) = (data.len() as u64, data.len().max(256) as u64);
+            if charged > rem { return PrefetchStepOutcome::HeadroomExhausted; }
+            prefetched.insert(key, data);
+            stats.overlap_prefetch_bytes_total = stats.overlap_prefetch_bytes_total.saturating_add(len);
+            stats.total_device_allocations = stats.total_device_allocations.saturating_add(1);
+            PrefetchStepOutcome::Prefetched { charged_vram_bytes: charged }
+        })
+    }
     /// Access the underlying Strassen [`Engine`].
     #[inline]
     pub fn engine(&self) -> &Arc<Engine> {
@@ -641,8 +838,10 @@ impl LiveExecBackend {
         };
         if let Some(binding) = replaced {
             self.cpu_pinned.remove(binding);
+            self.cpu_prefetched.remove(binding);
         } else {
             let _ = self.cpu_pinned.retain(|key| !affected(key));
+            self.cpu_prefetched.retain(|key, _| !affected(key));
         }
         for slot in self.cpu_staged.values_mut() {
             slot.offsets.retain(|key, _| !affected(key));
@@ -650,6 +849,7 @@ impl LiveExecBackend {
         self.stats.resident_pinned_bytes = self.cpu_pinned.total_bytes();
         #[cfg(feature = "cuda")]
         if let Some(state) = &mut self.cuda_state {
+            state.prefetched.retain(|key, _| !affected(key));
             if state.pinned.keys_any(|k| affected(k)) {
                 // Captured graphs may reference these addresses. Drain both streams, retire
                 // affected graphs, and release only affected pinned weights so unrelated warm
@@ -2018,6 +2218,11 @@ impl ExecBackend for LiveExecBackend {
             if self.cpu_pinned.contains_key(key) {
                 continue;
             }
+            if let Some(prefetched) = self.cpu_prefetched.remove(key) {
+                let len = prefetched.len() as u64;
+                self.cpu_pinned.insert(key.clone(), prefetched, len);
+                continue;
+            }
             let bytes = self.load_host_weight(&key.0, &key.1)?;
             let len = bytes.len() as u64;
             uploaded_bytes = uploaded_bytes.saturating_add(len);
@@ -2190,7 +2395,33 @@ impl ExecBackend for LiveExecBackend {
         weights: &[WeightRef],
         _bytes: u64,
     ) -> Result<(), ExecError> {
-        // Resolve host bytes upfront before borrowing slot state mutably.
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda() {
+            let cuda = self.engine.cuda_inner().map_err(|e| map_strassen_err("weight_h2d", 0, e))?;
+            let state = self.cuda_state.as_mut().ok_or_else(|| ExecError::Backend { context: format!("weight_h2d({slot})"), detail: "CUDA state not initialized".to_owned() })?;
+            let dma_ring = state.dma_ring.get_or_insert_with(|| PinnedDmaRing::new(cuda.driver_arc(), cuda.context_handle(), cuda.copy_stream(), self.dma_config));
+            let staged = state.staged.get_mut(&slot.slot).ok_or_else(|| ExecError::Backend { context: format!("weight_h2d({slot})"), detail: "CUDA staging slot was not pre-allocated in prepare()".to_owned() })?;
+            staged.offsets.clear();
+            let (mut cursor, mut total_bytes) = (0usize, 0u64);
+            for w in weights {
+                let payload = load_weight_for_dma(&self.host_weights, self.weight_source.as_deref(), &w.slot, &w.key)?;
+                let len = payload.as_slice().len();
+                if len as u64 != w.bytes {
+                    return Err(ExecError::ByteLengthMismatch { context: format!("streamed weight '{}'", w.key), expected: usize::try_from(w.bytes).unwrap_or(usize::MAX), actual: len });
+                }
+                let end = cursor + len;
+                if end > staged.capacity_bytes { return Err(ExecError::UnplannedAllocation { count: 1 }); }
+                if len > 0 { self.stats.record_dma_outcome(dma_ring.upload_bytes(&staged.buf, cursor, payload.as_slice(), None)?); }
+                staged.offsets.insert((w.slot.clone(), w.key.clone()), (cursor, len));
+                cursor = end;
+                total_bytes = total_bytes.saturating_add(len as u64);
+            }
+            staged.generation = slot.generation;
+            self.stats.streamed_bytes_h2d_last_run = self.stats.streamed_bytes_h2d_last_run.saturating_add(total_bytes);
+            self.stats.streamed_bytes_h2d_total = self.stats.streamed_bytes_h2d_total.saturating_add(total_bytes);
+            return Ok(());
+        }
+
         let mut payloads = Vec::with_capacity(weights.len());
         let mut total_bytes: u64 = 0;
         for w in weights {
@@ -2204,50 +2435,6 @@ impl ExecBackend for LiveExecBackend {
             }
             total_bytes = total_bytes.saturating_add(data.len() as u64);
             payloads.push(((w.slot.clone(), w.key.clone()), data));
-        }
-
-        #[cfg(feature = "cuda")]
-        if self.engine.is_cuda() {
-            let cuda = self
-                .engine
-                .cuda_inner()
-                .map_err(|e| map_strassen_err("weight_h2d", total_bytes, e))?;
-            let state = self.cuda_state.as_mut().ok_or_else(|| ExecError::Backend {
-                context: format!("weight_h2d({slot})"),
-                detail: "CUDA state not initialized".to_owned(),
-            })?;
-            let staged = state
-                .staged
-                .get_mut(&slot.slot)
-                .ok_or_else(|| ExecError::Backend {
-                    context: format!("weight_h2d({slot})"),
-                    detail: "CUDA staging slot was not pre-allocated in prepare()".to_owned(),
-                })?;
-            staged.offsets.clear();
-            let mut cursor = 0usize;
-            for (key, data) in payloads {
-                super::cancel::check()?;
-                let end = cursor + data.len();
-                if end > staged.capacity_bytes {
-                    return Err(ExecError::UnplannedAllocation { count: 1 });
-                }
-                staged
-                    .buf
-                    .upload_at_sync(cursor, &data, cuda.copy_stream())
-                    .map_err(|e| map_strassen_err("weight_h2d", data.len() as u64, e))?;
-                staged.offsets.insert(key, (cursor, data.len()));
-                cursor = end;
-            }
-            staged.generation = slot.generation;
-            self.stats.streamed_bytes_h2d_last_run = self
-                .stats
-                .streamed_bytes_h2d_last_run
-                .saturating_add(total_bytes);
-            self.stats.streamed_bytes_h2d_total = self
-                .stats
-                .streamed_bytes_h2d_total
-                .saturating_add(total_bytes);
-            return Ok(());
         }
 
         let staged = self
@@ -2487,6 +2674,9 @@ impl LiveExecBackend {
     fn drain_ephemeral_internal(&mut self, clear_pinned: bool) {
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
+            if let Some(state) = self.cuda_state.as_mut() && let Some(mut ring) = state.dma_ring.take() {
+                let _ = ring.drain();
+            }
             let _ = self.engine.sync_compute();
             let _ = self.engine.sync_copy();
             if let Some(state) = self.cuda_state.as_mut() {
@@ -2496,6 +2686,7 @@ impl LiveExecBackend {
                 state.staged.clear();
                 state.alloc_witness = None;
                 state.arena = None;
+                state.prefetched.clear();
                 if clear_pinned {
                     state.pinned.clear();
                 }
@@ -2506,6 +2697,7 @@ impl LiveExecBackend {
         }
         self.cpu_arena.clear();
         self.cpu_staged.clear();
+        self.cpu_prefetched.clear();
         if clear_pinned {
             self.cpu_pinned.clear();
         }
@@ -3155,9 +3347,19 @@ impl LiveExecBackend {
         }
         let required_keys: BTreeSet<WeightKey> = required_pinned.keys().cloned().collect();
 
-        // Touch all already-resident required weights so hot alternating plans stay fresh in LRU.
+        // Touch all already-resident required weights and promote any prefetched weights so hot
+        // alternating plans stay fresh in LRU without re-uploading.
+        let mut promoted_prefetched = false;
         for key in &required_keys {
-            state.pinned.touch(key);
+            if !state.pinned.contains_key(key)
+                && let Some(buf) = state.prefetched.remove(key)
+            {
+                let alloc_bytes = buf.bytes() as u64;
+                state.pinned.insert(key.clone(), buf, alloc_bytes);
+                promoted_prefetched = true;
+            } else {
+                state.pinned.touch(key);
+            }
         }
         let mut required_resident_bytes: u64 = 0;
         let mut needed_new_pinned_bytes: u64 = 0;
@@ -3247,7 +3449,8 @@ impl LiveExecBackend {
             }
         }
 
-        // 3. Stage missing pinned weights one at a time (bounded host payload, atomic publish).
+        // 3. Stage missing pinned weights one at a time through PinnedDmaRing (<= 128 MiB host
+        //    RAM, #5375, #5379 cancellation, atomic publish).
         let missing_keys: Vec<(WeightKey, u64)> = required_pinned
             .iter()
             .filter(|(k, _)| !state.pinned.contains_key(k))
@@ -3255,12 +3458,15 @@ impl LiveExecBackend {
             .collect();
         let mut uploaded_bytes: u64 = 0;
         let host_weights = &self.host_weights;
-        let weight_source = self.weight_source.as_ref();
+        let weight_source = self.weight_source.as_deref();
         let engine = &self.engine;
         let stats = &mut self.stats;
+        let mut dma_ring = state.dma_ring.take().unwrap_or_else(|| {
+            PinnedDmaRing::new(Arc::clone(&driver), context, copy_stream, self.dma_config)
+        });
         let pending = pinned::stage_missing(
             &missing_keys,
-            |key| load_host_weight_from(host_weights, weight_source, &key.0, &key.1),
+            |key| load_weight_for_dma(host_weights, weight_source, &key.0, &key.1),
             |data| {
                 super::cancel::check()?;
                 let alloc_len = data.len().max(256);
@@ -3279,20 +3485,26 @@ impl LiveExecBackend {
                 buf.record_stream(compute_stream)
                     .map_err(|e| map_strassen_err("prepare_cuda_pinned_stream", 0, e))?;
                 if !data.is_empty() {
-                    buf.upload_sync(data, copy_stream).map_err(|e| {
-                        map_strassen_err("prepare_cuda_pinned_upload", data.len() as u64, e)
-                    })?;
+                    let out = dma_ring.upload_bytes(&buf, 0, data, None)?;
+                    stats.record_dma_outcome(out);
                 }
                 uploaded_bytes = uploaded_bytes.saturating_add(data.len() as u64);
                 Ok((buf, alloc_len as u64))
             },
         );
+        let fence_res = if uploaded_bytes > 0 || promoted_prefetched {
+            dma_ring.fence_compute(compute_stream)
+        } else {
+            Ok(())
+        };
+        state.dma_ring = Some(dma_ring);
         // Count completed transfers even on a failed attempt.
         self.stats.pinned_bytes_uploaded_last_run = uploaded_bytes;
         self.stats.pinned_bytes_uploaded_total = self
             .stats
             .pinned_bytes_uploaded_total
             .saturating_add(uploaded_bytes);
+        fence_res?;
         for (key, (buf, alloc_bytes)) in pending? {
             state.pinned.insert(key, buf, alloc_bytes);
         }
