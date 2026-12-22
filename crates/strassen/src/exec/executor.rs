@@ -18,12 +18,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::exec::check::{CheckError, CheckReceipt, verify_schedule};
 use crate::exec::graph::{
-    DType, ElementwiseOp, NodeId, OpGraph, OpKind, OpNode, SlotId, TensorDesc, ValId, WeightRef,
+    DType, ElementwiseOp, GraphFingerprint, NodeId, OpGraph, OpKind, OpNode, SlotId, TensorDesc,
+    ValId, WeightRef,
 };
 use crate::exec::kernels::{ExecTarget, KernelChoice, PlanError};
 use crate::exec::planner::{
-    ArenaSlice, CompiledPlan, EventId, PlanLadder, ResidencyMode, RowTile, ScheduleOp, SlotRef,
-    tiled_tensor_desc,
+    ArenaSlice, CompiledPlan, EventId, HardwareBudget, PlanLadder, ResidencyMode, RowTile,
+    ScheduleOp, SlotRef, tiled_tensor_desc,
 };
 use crate::toolkit::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
 
@@ -150,6 +151,11 @@ pub trait ExecBackend {
 
     /// Drain in-flight work and release all ephemeral arena and staging buffers before retry/exit.
     fn drain_and_release_ephemeral(&mut self);
+
+    /// Calibrate `base` with any per-GPU measured cost feedback bound to this backend (`cr-431`).
+    fn calibrate_budget(&self, _fp: Option<GraphFingerprint>, base: HardwareBudget) -> HardwareBudget {
+        base
+    }
 }
 
 /// Execute a single [`CompiledPlan`] after verifying its two-stream schedule, asserting zero

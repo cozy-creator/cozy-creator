@@ -36,8 +36,10 @@ pub use author::{
     WeightResolver, WeightSlot, run_diffusion_loop, run_tiled_2d,
 };
 pub use exec::{
-    CompiledPlan, CudaExecBackend, ExecTarget, GraphBuilder, HardwareBudget, LiveBackendConfig,
+    BlockCostEntry, CompiledPlan, CostProfileSource, CostProfileStore, CudaExecBackend, ExecTarget,
+    GpuCostProfile, GpuSkuKey, GraphBuilder, H2dTransferKind, HardwareBudget, LiveBackendConfig,
     LiveBackendStats, LiveExecBackend, OomStepDownRunner, OpGraph, PlanLadder, ResidencyMode,
+    default_cost_profile_path,
 };
 pub use toolkit::{
     VMM_PAGE_GRANULARITY_BYTES, diffusion, graph_cache, noise, quant_cache, round_up_vmm_page,

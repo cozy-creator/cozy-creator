@@ -20,24 +20,25 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "cuda")]
 use crate::exec::check::verify_schedule;
+use crate::exec::cost_profile::{CostProfileStore, GpuSkuKey, H2dTransferKind, RunCostTracker};
 #[cfg(feature = "cuda")]
 use crate::exec::cuda_bind::bind_cuda_plan;
 use crate::exec::executor::{ExecBackend, ExecError, ExecOutput, execute_plan};
-#[cfg(any(feature = "cuda", test))]
-use crate::exec::graph::GraphFingerprint;
 use crate::exec::graph::{
-    AttentionMask, DType, ElementwiseOp, Layout, NodeId, OpGraph, OpKind, OpNode, SlotId,
-    TensorDesc, ValId, WeightEncoding, WeightRef,
+    AttentionMask, DType, ElementwiseOp, GraphFingerprint, Layout, NodeId, OpGraph, OpKind, OpNode,
+    SlotId, TensorDesc, ValId, WeightEncoding, WeightRef,
 };
 use crate::exec::kernels::{ExecTarget, KernelChoice, PlanError};
 use crate::exec::planner::{
-    ArenaSlice, CompiledPlan, EventId, ResidencyMode, ScheduleOp, SlotRef, VmmHandleRole,
+    ArenaSlice, CompiledPlan, EventId, HardwareBudget, ResidencyMode, ScheduleOp, SlotRef,
+    VmmHandleRole,
 };
 use crate::toolkit::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
 use crate::v1::adapter::{f16_bits_to_f32, f32_to_f16_bits};
@@ -299,6 +300,7 @@ pub struct LiveExecBackend {
     #[cfg(feature = "cuda")]
     cuda_state: Option<CudaExecState>,
     allocations_at_ready: u64,
+    cost_tracker: RunCostTracker,
     /// Optional one-shot mid-run OOM injection for deterministic step-down verification.
     pub inject_oom_once_at_node: Option<NodeId>,
     /// Optional one-shot unplanned-allocation injection (negative control).
@@ -329,6 +331,7 @@ impl LiveExecBackend {
             #[cfg(feature = "cuda")]
             cuda_state,
             allocations_at_ready: 0,
+            cost_tracker: RunCostTracker::default(),
             inject_oom_once_at_node: None,
             inject_unplanned_alloc_at_node: None,
         }
@@ -356,6 +359,31 @@ impl LiveExecBackend {
     #[inline]
     pub fn stats(&self) -> &LiveBackendStats {
         &self.stats
+    }
+
+    /// Latest EMA-smoothed sustained H2D bandwidth in GB/s (`[1.0, 128.0]`).
+    pub fn measured_h2d_gbps(&self) -> Option<f64> {
+        self.cost_tracker.measured_h2d_gbps()
+    }
+
+    /// Measured compute wall-clock duration in milliseconds for the most recently completed run.
+    pub fn last_run_compute_ms(&self) -> Option<f64> {
+        self.cost_tracker.last_run_compute_ms
+    }
+
+    /// Bind a persistent [`CostProfileStore`] + [`GpuSkuKey`] for automatic measured feedback.
+    pub fn apply_cost_profile(&mut self, sku: GpuSkuKey, store: Arc<Mutex<CostProfileStore>>) {
+        self.cost_tracker.bound = Some((sku, store));
+    }
+
+    /// Calibrate `base` with this backend's attached [`CostProfileStore`] and live measurements.
+    pub fn calibrate_budget(&self, fp: Option<GraphFingerprint>, base: HardwareBudget) -> HardwareBudget {
+        self.cost_tracker.calibrate(fp, base)
+    }
+
+    /// Atomically flush the attached [`CostProfileStore`] to disk (`Ok(())` when unbound/in-memory).
+    pub fn flush_cost_profile(&self) -> std::io::Result<()> {
+        self.cost_tracker.flush()
     }
 
     /// Publish a new source version. Rebind even the same provider after changing
@@ -582,6 +610,7 @@ impl LiveExecBackend {
             self.engine.destroy_graph_slots(&[stale.lease]);
         }
 
+        let compute_t0 = Instant::now();
         if let Some(slot_idx) = replay_slot {
             let cuda = self
                 .engine
@@ -699,11 +728,13 @@ impl LiveExecBackend {
             }
         }
 
+        let compute_elapsed = compute_t0.elapsed();
         let allocs_after = self.allocations_since_ready();
         let unplanned = allocs_after.saturating_sub(allocs_before);
         if unplanned > 0 {
             return Err(ExecError::UnplannedAllocation { count: unplanned });
         }
+        self.cost_tracker.finish_run(Some(compute_elapsed));
 
         let mut outputs = BTreeMap::new();
         for out_val in graph.unique_outputs() {
@@ -1095,6 +1126,7 @@ impl ExecBackend for LiveExecBackend {
         self.stats.prepare_count = self.stats.prepare_count.saturating_add(1);
         self.stats.pinned_bytes_uploaded_last_run = 0;
         self.stats.streamed_bytes_h2d_last_run = 0;
+        self.cost_tracker.begin_plan(plan.graph_fingerprint, graph.blocks.len());
 
         // Collect all required pinned weights (non-block pinned + pinned prefix blocks 0..K).
         let mut required_pinned: BTreeMap<(String, String), WeightRef> = BTreeMap::new();
@@ -1346,6 +1378,7 @@ impl ExecBackend for LiveExecBackend {
                 })?;
             staged.offsets.clear();
             let mut cursor = 0usize;
+            let h2d_t0 = Instant::now();
             for (key, data) in payloads {
                 let end = cursor + data.len();
                 if end > staged.capacity_bytes {
@@ -1358,6 +1391,7 @@ impl ExecBackend for LiveExecBackend {
                 staged.offsets.insert(key, (cursor, data.len()));
                 cursor = end;
             }
+            let h2d_elapsed = h2d_t0.elapsed();
             staged.generation = slot.generation;
             self.stats.streamed_bytes_h2d_last_run = self
                 .stats
@@ -1367,6 +1401,7 @@ impl ExecBackend for LiveExecBackend {
                 .stats
                 .streamed_bytes_h2d_total
                 .saturating_add(total_bytes);
+            self.cost_tracker.record_h2d(total_bytes, h2d_elapsed, H2dTransferKind::Pageable);
             return Ok(());
         }
 
@@ -1379,6 +1414,7 @@ impl ExecBackend for LiveExecBackend {
             })?;
         staged.offsets.clear();
         let mut cursor = 0usize;
+        let h2d_t0 = Instant::now();
         for (key, data) in payloads {
             let end = cursor + data.len();
             if end > staged.capacity_bytes {
@@ -1391,6 +1427,7 @@ impl ExecBackend for LiveExecBackend {
             staged.offsets.insert(key, (cursor, data.len()));
             cursor = end;
         }
+        let h2d_elapsed = h2d_t0.elapsed();
         staged.generation = slot.generation;
         self.stats.streamed_bytes_h2d_last_run = self
             .stats
@@ -1400,6 +1437,7 @@ impl ExecBackend for LiveExecBackend {
             .stats
             .streamed_bytes_h2d_total
             .saturating_add(total_bytes);
+        self.cost_tracker.record_h2d(total_bytes, h2d_elapsed, H2dTransferKind::Unknown);
         Ok(())
     }
 
@@ -1483,6 +1521,7 @@ impl ExecBackend for LiveExecBackend {
         ) {
             return Ok(());
         }
+        self.cost_tracker.mark_compute_start();
 
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
@@ -1579,6 +1618,7 @@ impl ExecBackend for LiveExecBackend {
             }
             cuda.sync_compute_stream()
                 .map_err(|e| map_strassen_err("terminal_join_sync", 0, e))?;
+            self.cost_tracker.finish_run(None);
             return Ok(());
         }
         for &ev in drain_events {
@@ -1589,6 +1629,7 @@ impl ExecBackend for LiveExecBackend {
                 });
             }
         }
+        self.cost_tracker.finish_run(None);
         Ok(())
     }
 
@@ -1613,8 +1654,13 @@ impl ExecBackend for LiveExecBackend {
         self.cpu_pinned.clear();
         self.cpu_ready_events.clear();
         self.cpu_free_events.clear();
+        self.cost_tracker.clear_in_flight();
         self.inject_oom_once_at_node = None;
         self.stats.drain_count = self.stats.drain_count.saturating_add(1);
+    }
+
+    fn calibrate_budget(&self, fp: Option<GraphFingerprint>, base: HardwareBudget) -> HardwareBudget {
+        LiveExecBackend::calibrate_budget(self, fp, base)
     }
 }
 
@@ -1897,6 +1943,7 @@ impl LiveExecBackend {
             .as_mut()
             .expect("cuda_state initialized above");
         let mut uploaded_bytes: u64 = 0;
+        let mut uploaded_elapsed = std::time::Duration::ZERO;
         for (key, data) in missing_payloads {
             let declared = required_pinned.get(&key).map_or(0, |w| w.bytes);
             if data.len() as u64 != declared {
@@ -1913,8 +1960,10 @@ impl LiveExecBackend {
             buf.record_stream(compute_stream)
                 .map_err(|e| map_strassen_err("prepare_cuda_pinned_stream", 0, e))?;
             if !data.is_empty() {
+                let t0 = Instant::now();
                 buf.upload_sync(&data, copy_stream)
                     .map_err(|e| map_strassen_err("prepare_cuda_pinned_upload", data.len() as u64, e))?;
+                uploaded_elapsed = uploaded_elapsed.saturating_add(t0.elapsed());
             }
             uploaded_bytes = uploaded_bytes.saturating_add(data.len() as u64);
             state.pinned.insert(key, buf);
@@ -1995,6 +2044,7 @@ impl LiveExecBackend {
         witness.at_ready = witness.count();
         state.alloc_witness = Some(witness);
         self.allocations_at_ready = self.stats.total_device_allocations;
+        self.cost_tracker.record_h2d(uploaded_bytes, uploaded_elapsed, H2dTransferKind::Pageable);
         Ok(())
     }
 
