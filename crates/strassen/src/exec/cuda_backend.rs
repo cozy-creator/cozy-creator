@@ -1824,6 +1824,42 @@ impl LiveExecBackend {
                         b.ok_or_else(|| Error::Unsupported("cuDNN conv2d declined".into()))
                     })
             }
+            // The arm splits the slice into 256-aligned im2col and output halves; each holds at
+            // least one output row strip.
+            (
+                "deform_conv2d_im2col_bytes",
+                OpKind::DeformConv2d {
+                    in_channels,
+                    out_channels,
+                    kernel,
+                    ..
+                },
+            ) => {
+                let x = input(0, 4)?;
+                let w_out = node
+                    .outputs
+                    .first()
+                    .and_then(|&v| graph.value_desc(v))
+                    .and_then(|d| d.shape.get(3).copied())
+                    .ok_or_else(|| refuse("output is not NCHW".to_owned()))?;
+                let (b, c_in, c_out) = (x.shape[0], *in_channels, *out_channels);
+                let strip = match x.dtype {
+                    DType::Bf16 => crate::cuda_ffi::conv2d_im2col_min_scratch_bytes(
+                        b, c_in, c_out, kernel[0], kernel[1], w_out,
+                    ),
+                    DType::F32 => crate::cuda_ffi::conv2d_f32_im2col_min_scratch_bytes(
+                        b, c_in, c_out, kernel[0], kernel[1], w_out,
+                    ),
+                    dt => Err(Error::Unsupported(format!("deform_conv2d on {dt}"))),
+                };
+                strip.and_then(|(col, out)| {
+                    col.max(out)
+                        .checked_next_multiple_of(256)
+                        .and_then(|half| half.checked_mul(2))
+                        .map(|bytes| bytes as u64)
+                        .ok_or_else(|| Error::Kernel("deform_conv2d workspace overflows".into()))
+                })
+            }
             _ => return Err(refuse("the CUDA backend has no such query".to_owned())),
         };
         bytes.map_err(|e| refuse(e.to_string()))

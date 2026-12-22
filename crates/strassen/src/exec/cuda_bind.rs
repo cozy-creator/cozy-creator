@@ -18,12 +18,13 @@ const FP16: &[DType] = &[DType::Fp16];
 const F32: &[DType] = &[DType::F32];
 const HALF: &[DType] = &[DType::Bf16, DType::Fp16];
 const DENSE: &[DType] = &[DType::Bf16, DType::Fp16, DType::F32];
+const BF16_F32: &[DType] = &[DType::Bf16, DType::F32];
 /// Byte-moving kernels: any dtype.
 const ANY: &[DType] = &[];
 
 /// Op and activation dtypes each CUDA kernel id runs: one entry per CUDA `KERNEL_TABLE` row the
 /// backend implements (`kernels.toml` names, cuBLASLt, or `cuda_backend::` lowerings). Every other
-/// id (block-sparse attention, the unbound `cuda_backend::` vision ops) is refused.
+/// id (block-sparse attention) is refused.
 fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType])> {
     Some(match kernel_id {
         "rms_norm_bf16" => (OpTag::RmsNorm, BF16),
@@ -60,13 +61,30 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "cuMemcpyHtoDAsync" => (OpTag::WeightH2D, ANY),
         "block_enter" => (OpTag::BlockEnter, ANY),
         "block_exit" => (OpTag::BlockExit, ANY),
+        "cuda_backend::weight_const" => (OpTag::WeightConst, DENSE),
+        "cuda_backend::permute" => (OpTag::Permute, ANY),
+        "cuda_backend::pixel_shuffle" => (OpTag::PixelShuffle, ANY),
+        "cuda_backend::pad_2d" => (OpTag::Pad2d, ANY),
+        "cuda_backend::batch_norm_2d" => (OpTag::BatchNorm2d, DENSE),
+        "cuda_backend::adaptive_avg_pool_2d" => (OpTag::AdaptiveAvgPool2d, DENSE),
+        "cuda_backend::interpolate_2d_bilinear" => (OpTag::Interpolate2dBilinear, DENSE),
+        "cuda_backend::window_partition_shift" => (OpTag::WindowPartitionShift, BF16_F32),
+        "cuda_backend::window_attention" => (OpTag::WindowAttention, BF16_F32),
+        "cuda_backend::window_unpartition_unshift" => (OpTag::WindowUnpartitionUnshift, BF16_F32),
+        "cuda_backend::deform_conv2d" => (OpTag::DeformConv2d, BF16_F32),
+        "cuda_backend::mul_spatial_gate" => (OpTag::MulSpatialGate, DENSE),
+        // These four launch F32 kernels that take no dtype argument.
+        "cuda_backend::l2_normalize_rows" => (OpTag::L2NormalizeRows, F32),
+        "cuda_backend::bmm_nt" => (OpTag::BmmNT, F32),
+        "cuda_backend::scale_softmax_rows" => (OpTag::ScaleSoftmaxRows, F32),
+        "cuda_backend::aim_gate_fuse" => (OpTag::AimGateFuse, F32),
         _ => return None,
     })
 }
 
 /// Bind every compute node of `plan` to the CUDA kernel it names, refusing before any
-/// allocation or launch.
-pub(crate) fn bind_cuda_plan(graph: &OpGraph, plan: &CompiledPlan) -> Result<(), ExecError> {
+/// allocation or launch. Needs no GPU, so CPU tests can check a model's graph against it.
+pub fn bind_cuda_plan(graph: &OpGraph, plan: &CompiledPlan) -> Result<(), ExecError> {
     for op in &plan.schedule {
         let ScheduleOp::ComputeNode {
             node_id,
@@ -110,8 +128,8 @@ fn bind_node(
     outs: &[&TensorDesc],
     has_workspace: bool,
 ) -> Result<(), String> {
-    let (tag, dtypes) =
-        kernel_domain(kernel_id, node.op.tag()).ok_or("kernel id is not implemented by the CUDA backend")?;
+    let (tag, dtypes) = kernel_domain(kernel_id, node.op.tag())
+        .ok_or("kernel id is not implemented by the CUDA backend")?;
     ensure(tag == node.op.tag(), || {
         format!("kernel runs {tag}, node is {}", node.op.tag())
     })?;
@@ -220,6 +238,89 @@ fn check_rope_tables(tables: &[&TensorDesc], seq: usize, head_dim: usize) -> Res
         )?;
     }
     Ok(())
+}
+
+fn dims<const N: usize>(d: &TensorDesc, what: &str) -> Result<[usize; N], String> {
+    d.shape
+        .as_slice()
+        .try_into()
+        .map_err(|_| format!("{what} must be rank {N}, got {:?}", d.shape))
+}
+
+/// Channel-first `[B, C, H, W]`: the vision kernels index NCHW and refuse channel-last data.
+fn nchw(d: &TensorDesc, what: &str) -> Result<[usize; 4], String> {
+    ensure(
+        matches!(d.layout, Layout::Contiguous | Layout::Nchw),
+        || format!("{what} must be NCHW, got {:?}", d.layout),
+    )?;
+    dims(d, what)
+}
+
+fn shaped(d: &TensorDesc, shape: Option<&[usize]>, dtype: DType, what: &str) -> Result<(), String> {
+    ensure(
+        shape.is_some_and(|s| d.shape == s) && d.dtype == dtype,
+        || {
+            let want = shape.unwrap_or(&[]);
+            format!(
+                "{what} must be {want:?} {dtype}, got {:?} {}",
+                d.shape, d.dtype
+            )
+        },
+    )
+}
+
+fn prod(dims: &[usize]) -> Option<usize> {
+    dims.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d))
+}
+
+/// The F32 row kernels take signed 32-bit row and column counts; the same contract as
+/// `Net::check_f32_rows` (#5339).
+fn f32_rows(d: &TensorDesc, what: &str) -> Result<(), String> {
+    let cols = d.shape.last().copied().unwrap_or(0);
+    let rows = prod(&d.shape[..d.shape.len().saturating_sub(1)]);
+    ensure(
+        !d.shape.contains(&0)
+            && i32::try_from(cols).is_ok_and(|c| c > 0)
+            && rows.is_some_and(|r| i32::try_from(r).is_ok()),
+        || {
+            format!(
+                "{what} {:?} needs nonempty rows and columns within i32",
+                d.shape
+            )
+        },
+    )
+}
+
+/// Padded window grid shared by window partition and unpartition; returns the window count.
+#[allow(clippy::too_many_arguments)]
+fn window_grid(
+    h: usize,
+    w: usize,
+    hp: usize,
+    wp: usize,
+    h_sp: usize,
+    w_sp: usize,
+    shift_h: usize,
+    shift_w: usize,
+) -> Result<usize, String> {
+    ensure(
+        h > 0
+            && w > 0
+            && h_sp > 0
+            && w_sp > 0
+            && hp >= h
+            && wp >= w
+            && hp.is_multiple_of(h_sp)
+            && wp.is_multiple_of(w_sp)
+            && shift_h < h_sp
+            && shift_w < w_sp,
+        || {
+            format!(
+                "window grid {h}x{w} padded to {hp}x{wp} with {h_sp}x{w_sp} windows and shift {shift_h}x{shift_w}"
+            )
+        },
+    )?;
+    prod(&[hp / h_sp, wp / w_sp]).ok_or_else(|| "window count overflows".to_owned())
 }
 
 fn check_operands(
@@ -506,9 +607,370 @@ fn check_operands(
                 )
             })
         }
+        OpKind::WeightConst { weight } => {
+            arity(ins, outs, 0, 1)?;
+            // The launch copies the output's bytes straight from the weight.
+            check_weight(
+                weight,
+                outs[0].dtype,
+                outs[0].numel().map_err(|e| e.to_string())?,
+            )
+        }
+        OpKind::Permute { dims: order } => {
+            arity(ins, outs, 1, 1)?;
+            let (x, y) = (ins[0], outs[0]);
+            let rank = x.shape.len();
+            let mut seen = [false; 6];
+            ensure(
+                rank <= 6
+                    && order.len() == rank
+                    && order
+                        .iter()
+                        .all(|&d| d < rank && !std::mem::replace(&mut seen[d], true)),
+                || {
+                    format!(
+                        "permute {order:?} of a rank-{rank} input (copy_strided runs rank <= 6)"
+                    )
+                },
+            )?;
+            let expect: Vec<usize> = order.iter().map(|&d| x.shape[d]).collect();
+            shaped(y, Some(&expect), x.dtype, "permute output")?;
+            ensure(matches!(x.dtype.byte_size(), 1 | 2 | 4 | 8), || {
+                format!("copy_strided does not move {}", x.dtype)
+            })
+        }
+        OpKind::PixelShuffle { factor } => {
+            arity(ins, outs, 1, 1)?;
+            let [b, c, h, w] = nchw(ins[0], "pixel_shuffle input")?;
+            nchw(outs[0], "pixel_shuffle output")?;
+            let r = *factor;
+            let expect = r
+                .checked_mul(r)
+                .filter(|&r2| r2 > 0 && c.is_multiple_of(r2))
+                .and_then(|r2| Some([b, c / r2, h.checked_mul(r)?, w.checked_mul(r)?]));
+            shaped(
+                outs[0],
+                expect.as_ref().map(|e| &e[..]),
+                ins[0].dtype,
+                "pixel_shuffle output",
+            )
+        }
+        OpKind::Pad2d {
+            pad_bottom,
+            pad_right,
+        } => {
+            arity(ins, outs, 1, 1)?;
+            let [b, c, h, w] = nchw(ins[0], "pad_2d input")?;
+            nchw(outs[0], "pad_2d output")?;
+            let expect = h
+                .checked_add(*pad_bottom)
+                .zip(w.checked_add(*pad_right))
+                .map(|(h, w)| [b, c, h, w]);
+            shaped(
+                outs[0],
+                expect.as_ref().map(|e| &e[..]),
+                ins[0].dtype,
+                "pad_2d output",
+            )
+        }
+        OpKind::BatchNorm2d {
+            weight,
+            bias,
+            running_mean,
+            running_var,
+            ..
+        } => {
+            arity(ins, outs, 1, 1)?;
+            let [_, c, _, _] = nchw(ins[0], "batch_norm input")?;
+            same(ins[0], outs[0], "batch_norm output")?;
+            // The kernels read all four `[C]` parameters as `*const f32`.
+            [weight, bias, running_mean, running_var]
+                .into_iter()
+                .try_for_each(|p| check_weight(p, DType::F32, c))
+        }
+        OpKind::AdaptiveAvgPool2d => {
+            arity(ins, outs, 1, 1)?;
+            let [b, c, _, _] = nchw(ins[0], "pool input")?;
+            nchw(outs[0], "pool output")?;
+            shaped(outs[0], Some(&[b, c, 1, 1]), ins[0].dtype, "pool output")
+        }
+        OpKind::Interpolate2dBilinear { out_h, out_w, .. } => {
+            arity(ins, outs, 1, 1)?;
+            let [b, c, _, _] = nchw(ins[0], "interpolate input")?;
+            nchw(outs[0], "interpolate output")?;
+            let expect = [b, c, *out_h, *out_w];
+            ensure(*out_h > 0 && *out_w > 0, || {
+                "empty interpolate target".to_owned()
+            })?;
+            shaped(outs[0], Some(&expect), ins[0].dtype, "interpolate output")
+        }
+        OpKind::WindowPartitionShift {
+            h,
+            w,
+            hp,
+            wp,
+            h_sp,
+            w_sp,
+            shift_h,
+            shift_w,
+        } => {
+            arity(ins, outs, 1, 1)?;
+            let [b, l, c] = dims::<3>(ins[0], "window_partition input")?;
+            let nw = window_grid(*h, *w, *hp, *wp, *h_sp, *w_sp, *shift_h, *shift_w)?;
+            ensure(Some(l) == h.checked_mul(*w), || {
+                format!("window_partition input has {l} tokens, not {h}x{w}")
+            })?;
+            let expect = b
+                .checked_mul(nw)
+                .zip(h_sp.checked_mul(*w_sp))
+                .map(|(bw, n)| [bw, n, c]);
+            shaped(
+                outs[0],
+                expect.as_ref().map(|e| &e[..]),
+                ins[0].dtype,
+                "window_partition output",
+            )
+        }
+        OpKind::WindowAttention {
+            num_heads,
+            h_sp,
+            w_sp,
+            hp,
+            wp,
+            shift_h,
+            shift_w,
+            ..
+        } => {
+            ensure(matches!(ins.len(), 1 | 2) && outs.len() == 1, || {
+                format!(
+                    "window_attention takes qkv and an optional bias table, got {} inputs",
+                    ins.len()
+                )
+            })?;
+            let [b_win, n, c3] = dims::<3>(ins[0], "window_attention qkv")?;
+            let (heads, c) = (*num_heads, c3 / 3);
+            ensure(
+                *h_sp > 0
+                    && *w_sp > 0
+                    && hp >= h_sp
+                    && wp >= w_sp
+                    && hp.is_multiple_of(*h_sp)
+                    && wp.is_multiple_of(*w_sp)
+                    && Some(n) == h_sp.checked_mul(*w_sp),
+                || {
+                    format!(
+                        "qkv {:?} does not hold {h_sp}x{w_sp} windows of a {hp}x{wp} grid",
+                        ins[0].shape
+                    )
+                },
+            )?;
+            // The kernel keeps one head's row in registers: head_dim <= 256.
+            ensure(
+                c3.is_multiple_of(3)
+                    && heads > 0
+                    && c > 0
+                    && c.is_multiple_of(heads)
+                    && c / heads <= 256,
+                || format!("qkv width {c3} does not split into 3 x {heads} heads of <= 256"),
+            )?;
+            let nw = (hp / h_sp) * (wp / w_sp);
+            ensure(
+                (*shift_h == 0 && *shift_w == 0) || b_win.is_multiple_of(nw),
+                || format!("shifted window batch {b_win} is not a multiple of {nw} windows"),
+            )?;
+            if let Some(table) = ins.get(1) {
+                let rows = (2 * h_sp - 1) * (2 * w_sp - 1);
+                shaped(
+                    table,
+                    Some(&[rows, heads]),
+                    DType::F32,
+                    "relative position bias table",
+                )?;
+            }
+            shaped(
+                outs[0],
+                Some(&[b_win, n, c]),
+                ins[0].dtype,
+                "window_attention output",
+            )
+        }
+        OpKind::WindowUnpartitionUnshift {
+            batch,
+            h,
+            w,
+            hp,
+            wp,
+            h_sp,
+            w_sp,
+            shift_h,
+            shift_w,
+        } => {
+            arity(ins, outs, 1, 1)?;
+            let [bn, n, c] = dims::<3>(ins[0], "window_unpartition input")?;
+            let nw = window_grid(*h, *w, *hp, *wp, *h_sp, *w_sp, *shift_h, *shift_w)?;
+            ensure(
+                Some(bn) == batch.checked_mul(nw) && n == h_sp * w_sp,
+                || {
+                    format!(
+                        "window_unpartition input {:?} is not {batch} x {nw} windows of {h_sp}x{w_sp}",
+                        ins[0].shape
+                    )
+                },
+            )?;
+            let expect = h.checked_mul(*w).map(|hw| [*batch, hw, c]);
+            shaped(
+                outs[0],
+                expect.as_ref().map(|e| &e[..]),
+                ins[0].dtype,
+                "window_unpartition output",
+            )
+        }
+        OpKind::DeformConv2d {
+            in_channels,
+            out_channels,
+            kernel,
+            stride,
+            padding,
+            dilation,
+            groups,
+            has_mask,
+            weight,
+            bias,
+        } => {
+            arity(ins, outs, if *has_mask { 3 } else { 2 }, 1)?;
+            ensure(*groups == 1, || {
+                format!("grouped deform_conv2d (groups={groups})")
+            })?;
+            ensure(has_workspace, || {
+                "deform_conv2d needs a workspace".to_owned()
+            })?;
+            let (x, off, y) = (ins[0], ins[1], outs[0]);
+            let [b, c_in, h, w] = nchw(x, "deform_conv2d input")?;
+            let [yb, c_out, h_out, w_out] = nchw(y, "deform_conv2d output")?;
+            let out_dim = |i: usize, input: usize| {
+                let span = dilation[i]
+                    .checked_mul(kernel[i].checked_sub(1)?)?
+                    .checked_add(1)?;
+                (dilation[i] > 0).then(|| conv_dim(input, span, stride[i], padding[i]))?
+            };
+            ensure(
+                (yb, c_in, c_out) == (b, *in_channels, *out_channels)
+                    && y.dtype == x.dtype
+                    && out_dim(0, h) == Some(h_out)
+                    && out_dim(1, w) == Some(w_out),
+                || {
+                    format!(
+                        "deform_conv2d {:?} -> {:?} disagrees with its geometry",
+                        x.shape, y.shape
+                    )
+                },
+            )?;
+            nchw(off, "deform_conv2d offset")?;
+            let k_area = kernel[0] * kernel[1];
+            let groups_of = |ch: usize| (k_area > 0).then(|| ch / (2 * k_area));
+            let og = groups_of(off.shape[1]).filter(|&og| og > 0 && c_in.is_multiple_of(og));
+            let Some(og) = og else {
+                return Err(format!(
+                    "offset {:?} does not hold 2 x kh x kw per offset group",
+                    off.shape
+                ));
+            };
+            shaped(
+                off,
+                Some(&[b, 2 * og * k_area, h_out, w_out]),
+                x.dtype,
+                "deform_conv2d offset",
+            )?;
+            if *has_mask {
+                nchw(ins[2], "deform_conv2d mask")?;
+                shaped(
+                    ins[2],
+                    Some(&[b, og * k_area, h_out, w_out]),
+                    x.dtype,
+                    "deform_conv2d mask",
+                )?;
+            }
+            check_weight(weight, x.dtype, c_out * c_in * k_area)?;
+            check_weights(&[bias.as_ref()], x.dtype, c_out)
+        }
+        OpKind::MulSpatialGate => {
+            arity(ins, outs, 2, 1)?;
+            let [b, _, h, w] = nchw(ins[0], "spatial gate input")?;
+            nchw(ins[1], "spatial gate")?;
+            shaped(ins[1], Some(&[b, 1, h, w]), ins[0].dtype, "spatial gate")?;
+            same(ins[0], outs[0], "spatial gate output")
+        }
+        OpKind::L2NormalizeRows { .. } => {
+            arity(ins, outs, 1, 1)?;
+            f32_rows(ins[0], "l2_normalize input")?;
+            same(ins[0], outs[0], "l2_normalize output")
+        }
+        OpKind::BmmNT => {
+            arity(ins, outs, 2, 1)?;
+            let (a, b) = (ins[0], ins[1]);
+            let r = a.shape.len();
+            ensure(
+                r >= 2
+                    && b.shape.len() == r
+                    && a.shape[..r - 2] == b.shape[..r - 2]
+                    && a.shape[r - 1] == b.shape[r - 1]
+                    && !a.shape.contains(&0)
+                    && !b.shape.contains(&0)
+                    && b.dtype == DType::F32,
+                || {
+                    format!(
+                        "bmm_nt a {:?} {} / b {:?} {}",
+                        a.shape, a.dtype, b.shape, b.dtype
+                    )
+                },
+            )?;
+            let mut expect = a.shape.clone();
+            expect[r - 1] = b.shape[r - 2];
+            shaped(outs[0], Some(&expect), DType::F32, "bmm_nt output")
+        }
+        OpKind::ScaleSoftmaxRows { scales } => {
+            arity(ins, outs, 1, 1)?;
+            let [_, heads, _, _] = dims::<4>(ins[0], "softmax input")?;
+            ensure(
+                matches!(ins[0].layout, Layout::Contiguous | Layout::Bhsd),
+                || {
+                    format!(
+                        "softmax input must be [B, H, R, C], got {:?}",
+                        ins[0].layout
+                    )
+                },
+            )?;
+            f32_rows(ins[0], "softmax input")?;
+            same(ins[0], outs[0], "softmax output")?;
+            // Per-head scales are read as `*const f32`.
+            scales
+                .as_ref()
+                .map_or(Ok(()), |s| check_weight(s, DType::F32, heads))
+        }
+        OpKind::AimGateFuse { .. } => {
+            arity(ins, outs, 4, 1)?;
+            let [b, hw, c] = dims::<3>(ins[0], "AIM attention")?;
+            let [cb, cc, ch, cw] = nchw(ins[1], "AIM conv")?;
+            ensure(
+                (cb, cc) == (b, c)
+                    && ch.checked_mul(cw) == Some(hw)
+                    && ins.iter().all(|d| d.dtype == DType::F32)
+                    && ins[2].numel().ok() == b.checked_mul(c)
+                    && ins[3].numel().ok() == b.checked_mul(hw),
+                || {
+                    let shapes: Vec<_> = ins.iter().map(|d| (&d.shape, d.dtype)).collect();
+                    format!("AIM operands {shapes:?} are not F32 [B,HW,C], [B,C,H,W], B*C, B*HW")
+                },
+            )?;
+            same(ins[0], outs[0], "AIM output")
+        }
         // Slice and concat bounds are refused at record time by `Net`; markers and transfers
-        // touch no operands. An op without a `kernel_domain` entry was refused before this.
-        _ => Ok(()),
+        // touch no operands.
+        OpKind::Slice { .. }
+        | OpKind::Concat { .. }
+        | OpKind::WeightH2D { .. }
+        | OpKind::BlockEnter(_)
+        | OpKind::BlockExit(_) => Ok(()),
     }
 }
 
@@ -553,8 +1015,24 @@ mod tests {
         }
     }
 
+    /// Refused before Ready: at kernel selection or at bind.
+    fn refused(graph: &OpGraph) -> String {
+        match plan_on_sm120(graph) {
+            Err(PlanError::KernelSelectionRefused { detail, .. }) => detail,
+            Ok(plan) => match bind_cuda_plan(graph, &plan) {
+                Err(ExecError::KernelRefused { detail, .. }) => detail,
+                other => panic!("expected a refusal, got {other:?}"),
+            },
+            Err(other) => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
     fn bf16(shape: &[usize]) -> TensorDesc {
         TensorDesc::contiguous(shape.to_vec(), DType::Bf16)
+    }
+
+    fn f32_desc(shape: &[usize]) -> TensorDesc {
+        TensorDesc::contiguous(shape.to_vec(), DType::F32)
     }
 
     fn attention<'p>(net: &Net<'p>, ins: &[Value<'p>], kv_heads: usize) -> AuthorResult<Value<'p>> {
@@ -679,5 +1157,73 @@ mod tests {
         })
         .unwrap();
         bind_on_sm120(&g).expect("a BF16 DiT block must bind on sm_120");
+    }
+
+    /// #5306: each graph records and, admitted unchecked, would make a vision kernel read or
+    /// write outside its tensors. DAT2 and BiRefNet test that their real graphs still bind.
+    #[test]
+    fn bind_refuses_vision_operands_the_kernels_would_overrun() {
+        let mut r = MemoryWeightResolver::new();
+        for leaf in ["weight", "bias", "running_mean", "running_var"] {
+            r.insert_bf16("model", format!("bn.{leaf}"), vec![4])
+                .unwrap();
+        }
+        r.insert_bf16("model", "table", vec![225, 2]).unwrap();
+        r.insert_bf16("model", "dcn.weight", vec![4, 4, 3, 3])
+            .unwrap();
+
+        // The batched matmul hard-codes 4-byte strides; `Net` refuses BF16 when recording (#5339).
+        let pair = [("a", bf16(&[1, 2, 8, 16])), ("b", bf16(&[1, 2, 8, 16]))];
+        assert!(Net::record(&pair, &r, |net, x| net.bmm_nt(x[0], x[1])).is_err());
+
+        // BatchNorm parameters are read as F32 `[C]`.
+        let g = Net::record(&[("x", bf16(&[1, 4, 8, 8]))], &r, |net, x| {
+            net.batch_norm_2d("bn", x[0], 1e-5, false)
+        })
+        .unwrap();
+        refused(&g);
+
+        // A BF16 weight materialized as F32 would be copied at twice its size.
+        let g = Net::record(&[("x", f32_desc(&[225, 2]))], &r, |net, x| {
+            net.add(x[0], net.weight_tensor("table", &[225, 2], DType::F32)?)
+        })
+        .unwrap();
+        assert!(refused(&g).contains("reads f32"));
+
+        // 2 x 4 windows of 8x8 on a 16x16 grid, but the input holds 4 windows.
+        let g = Net::record(&[("x", bf16(&[4, 64, 8]))], &r, |net, x| {
+            net.window_unpartition_unshift(x[0], 2, 16, 16, 16, 16, 8, 8, 0, 0)
+        })
+        .unwrap();
+        assert!(refused(&g).contains("window_unpartition input"));
+
+        // The bias table is indexed as F32 `[(2 h_sp - 1)(2 w_sp - 1), heads]`.
+        let ins = [("qkv", bf16(&[4, 64, 24])), ("rpb", f32_desc(&[10, 2]))];
+        let g = Net::record(&ins, &r, |net, x| {
+            net.window_attention(x[0], Some(x[1]), 2, 8, 8, 16, 16, 0, 0, 0.0)
+        })
+        .unwrap();
+        assert!(refused(&g).contains("bias table"));
+
+        // 9 offset channels hold no whole 2 x 3 x 3 offset group.
+        let ins = [("x", bf16(&[1, 4, 8, 8])), ("off", bf16(&[1, 9, 8, 8]))];
+        let g = Net::record(&ins, &r, |net, x| {
+            let (k, one) = ([3, 3], [1, 1]);
+            net.deform_conv2d(
+                "dcn",
+                x[0],
+                x[1],
+                None,
+                4,
+                k,
+                one,
+                one,
+                one,
+                1,
+                BiasMode::None,
+            )
+        })
+        .unwrap();
+        assert!(refused(&g).contains("offset"));
     }
 }
