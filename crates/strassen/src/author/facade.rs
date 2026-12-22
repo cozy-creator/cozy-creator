@@ -48,6 +48,7 @@ use crate::exec::graph::{DType, Layout, OpGraph, OpKind, TensorDesc, ValId};
 use crate::exec::tensor_store::{
     BoundOutputValue, DeviceTensorId, ExecInput, ExecOutputBinding, SliceUndoRegion, StateSlotId,
 };
+use crate::exec::ulysses::UlyssesRankConfig;
 use crate::tokenizer::{EncodeOptions, Tokenizer};
 
 type Brand<'a> = PhantomData<fn(&'a ()) -> &'a ()>;
@@ -813,6 +814,9 @@ pub trait RequestHost {
     }
     fn default_weight_slot(&self) -> &str {
         WeightSlot::DEFAULT
+    }
+    fn ulysses_rank(&self) -> UlyssesRankConfig {
+        UlyssesRankConfig::single()
     }
     fn weight_resolver(&self) -> &dyn WeightResolver;
     fn run_graph_handles(
@@ -1661,14 +1665,15 @@ impl<'r> Request<'r> {
                 .zip(&bound)
                 .map(|(n, b)| (n.as_str(), Self::bound_input_desc(b)))
                 .collect();
-            let graph = Ops::record_with_slot(
+            let graph = Ops::record_multi_with_slot_and_rank(
                 self.host.default_weight_slot(),
+                self.host.ulysses_rank(),
                 &descs,
                 self.host.weight_resolver(),
                 |ops, vals| {
                     let mut ctx = BindContext::new(vals, Some(ops.input_recorder()));
                     let bound_vals = inputs.bind_values(&mut ctx);
-                    f(ops, bound_vals)
+                    Ok(vec![f(ops, bound_vals)?])
                 },
             )?;
             let (handles, ephemeral) = self.materialize_bound_handles(&bound)?;
@@ -1715,8 +1720,9 @@ impl<'r> Request<'r> {
                 .zip(&bound)
                 .map(|(n, b)| (n.as_str(), Self::bound_input_desc(b)))
                 .collect();
-            let graph = Ops::record_multi_with_slot(
+            let graph = Ops::record_multi_with_slot_and_rank(
                 self.host.default_weight_slot(),
+                self.host.ulysses_rank(),
                 &descs,
                 self.host.weight_resolver(),
                 |ops, vals| {
@@ -2104,8 +2110,9 @@ impl<'r> Request<'r> {
             descs.push((names[state_count + i].as_str(), Self::bound_input_desc(b)));
         }
 
-        let graph = Ops::record_multi_with_slot(
+        let graph = Ops::record_multi_with_slot_and_rank(
             self.host.default_weight_slot(),
+            self.host.ulysses_rank(),
             &descs,
             self.host.weight_resolver(),
             |ops, vals| {
@@ -2505,8 +2512,9 @@ impl<'r> Request<'r> {
 
                         let mut captured_facts = StepFactReads::default();
                         let guidance_for_rec = guidance_spec.as_ref().map(|(g, _)| *g);
-                        let graph = Ops::record_multi_with_slot(
+                        let graph = Ops::record_multi_with_slot_and_rank(
                             self.host.default_weight_slot(),
+                            self.host.ulysses_rank(),
                             &descs,
                             self.host.weight_resolver(),
                             |ops, vals| {
@@ -3186,6 +3194,10 @@ impl RequestHost for SessionRequestHost<'_> {
 
     fn default_weight_slot(&self) -> &str {
         &self.default_slot
+    }
+
+    fn ulysses_rank(&self) -> UlyssesRankConfig {
+        self.session.backend().ulysses_rank_config()
     }
 
     fn weight_resolver(&self) -> &dyn WeightResolver {

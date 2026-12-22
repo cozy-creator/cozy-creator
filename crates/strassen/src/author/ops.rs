@@ -557,6 +557,12 @@ impl<'g> Ops<'g> {
     // A14 · Multi-GPU by Declaration (`shard_sequence` / `gather_sequence`)
     // ------------------------------------------------------------------------
 
+    /// Bind a [`SeqLayout`] into a recording-local [`Seq<'g>`] handle (`A13`/`A14`).
+    #[inline]
+    pub fn seq(&self, layout: &SeqLayout) -> Seq<'g> {
+        Seq::from_layout(layout)
+    }
+
     /// Declare sequence partitioning along `axis` with true unpadded sequence layout `seq` (`A14`).
     pub fn shard_sequence(
         &self,
