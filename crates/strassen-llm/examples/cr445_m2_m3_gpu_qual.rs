@@ -114,7 +114,8 @@ mod user_pkg {
         img: Image,
         max_tokens: u32,
     ) -> Result<Generated> {
-        let parts = [UserPart::Image(img), UserPart::Text(prompt)];
+        let media = Media::Image(img);
+        let parts = [UserPart::Media(&media), UserPart::Text(prompt)];
         let turns = [Turn::User(&parts)];
         let chat = Chat {
             turns: &turns,
@@ -270,7 +271,7 @@ mod user_pkg {
                 },
             )
             .await?;
-        let mut all_ids = first.token_ids.clone();
+        let mut all_ids = first.tokens.clone();
         let decode_rem = max_tokens.saturating_sub(1);
         let t0 = std::time::Instant::now();
         let cont = if decode_rem > 0 {
@@ -291,10 +292,10 @@ mod user_pkg {
         };
         let elapsed_s = t0.elapsed().as_secs_f64();
         if decode_rem > 0 {
-            all_ids.extend_from_slice(&cont.token_ids);
+            all_ids.extend_from_slice(&cont.tokens);
         }
         let mut combined = cont;
-        combined.token_ids = all_ids;
+        combined.tokens = all_ids;
         Ok((prompt_ids, combined, elapsed_s))
     }
 }
@@ -520,13 +521,27 @@ fn query_gpu_info() -> (String, String, Option<u64>) {
 
 fn resolve_budget(is_cuda: bool, total_vram_mib: Option<u64>, cap_gib: Option<f64>) -> HardwareBudget {
     if let Some(gib) = cap_gib {
-        return HardwareBudget::new((gib * 1024.0 * 1024.0 * 1024.0) as u64);
+        let cap = (gib * 1024.0 * 1024.0 * 1024.0) as u64;
+        return HardwareBudget {
+            usable_vram_bytes: cap,
+            vram_cap_bytes: Some(cap),
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
     }
-    if is_cuda {
+    let usable = if is_cuda {
         let total = total_vram_mib.unwrap_or(24 * 1024) * 1024 * 1024;
-        HardwareBudget::new((total * 85) / 100)
+        (total * 85) / 100
     } else {
-        HardwareBudget::new(8 * 1024 * 1024 * 1024)
+        8 * 1024 * 1024 * 1024
+    };
+    HardwareBudget {
+        usable_vram_bytes: usable,
+        vram_cap_bytes: None,
+        pcie_h2d_gbps: 25.0,
+        steps: 1,
+        block_compute_ms_hint: 1.0,
     }
 }
 
@@ -600,7 +615,7 @@ fn run_qwen3_vl_suite(
         Err(e) => return serde_json::json!({"suite": "qwen3_vl", "status": "failed", "error": e}),
     };
     let mut host = SessionRequestHost::new(&mut session)
-        .with_resolver(Arc::clone(&store))
+        .with_resolver(store.as_ref())
         .with_artifact_store(Arc::clone(&artifacts))
         .with_slot_config("vl_encoder", &cfg)
         .unwrap()
@@ -711,7 +726,7 @@ fn run_qwen3_vl_suite(
                 let _ = write_f32_bin(&dd.join("qwen3_vl_2ref_ba_mixed.bin"), &r2_ba.hidden_f32);
             }
 
-            let passed = finite_ok && swapped_diff > 1e-3 && pad_tail_zero && d2h_after_encode_ok && !gen.token_ids.is_empty();
+            let passed = finite_ok && swapped_diff > 1e-3 && pad_tail_zero && d2h_after_encode_ok && !gen.tokens.is_empty();
             serde_json::json!({
                 "suite": "qwen3_vl",
                 "status": if passed { "passed" } else { "failed" },
@@ -728,7 +743,7 @@ fn run_qwen3_vl_suite(
                 "r1_valid_tokens": r1.token_count,
                 "r2_ab_shape": r2_ab.hidden_shape,
                 "swapped_ref_max_abs_diff": swapped_diff,
-                "multimodal_gen_tokens": gen.token_ids,
+                "multimodal_gen_tokens": gen.tokens,
                 "multimodal_gen_text": gen.text,
                 "nvml_process_bytes": sample_nvml_process_bytes(engine),
             })
@@ -779,7 +794,7 @@ fn run_qwen3_5_suite(
         Err(e) => return serde_json::json!({"suite": "qwen3_5", "status": "failed", "error": e}),
     };
     let mut host = SessionRequestHost::new(&mut session)
-        .with_resolver(Arc::clone(&store))
+        .with_resolver(store.as_ref())
         .with_slot_config("qwen35", &cfg)
         .unwrap()
         .with_tokenizer("qwen35", tok.clone());
@@ -806,8 +821,8 @@ fn run_qwen3_5_suite(
 
         // 2D. Diagnostic `ShiftedOwnKv` match counts 0..=4 + all-accepted bonus + rollback parity!
         let mut diag_parity = Vec::new();
-        if base_out.token_ids.len() >= 6 {
-            let b = &base_out.token_ids;
+        if base_out.tokens.len() >= 6 {
+            let b = &base_out.tokens;
             for matches in 0..=4usize {
                 let mut round = Vec::with_capacity(4);
                 for j in 0..4 {
@@ -824,7 +839,7 @@ fn run_qwen3_5_suite(
                     false,
                     Some(vec![round]),
                 ))?;
-                diag_parity.push((matches, diag_out.token_ids == base_out.token_ids));
+                diag_parity.push((matches, diag_out.tokens == base_out.tokens));
             }
         }
 
@@ -838,16 +853,17 @@ fn run_qwen3_5_suite(
             };
             let (_, force_out, _, _) =
                 block_on(user_pkg::qwen35_generate(req, prompt, &opts_force, false, None))?;
-            Some(force_out.token_ids == base_out.token_ids)
+            Some(force_out.tokens == base_out.tokens)
         } else {
             None
         };
 
         // 2F. Grammar lockstep + fork isolation!
+        let paris_toks = tok.encode(" Paris", false);
         let opts_gram = GenerateOptions {
             sampling: Sampling::Greedy,
             max_tokens: 4,
-            grammar: Some(Grammar::literal(" Paris")),
+            grammar: Some(Grammar::Tokens(paris_toks)),
             draft: DraftPolicy::Off,
             ..GenerateOptions::default()
         };
@@ -899,8 +915,8 @@ fn run_qwen3_5_suite(
             }
             let finite_ok = tap_f32.iter().all(|v| v.is_finite());
             let all_diag_ok = !diag_parity.is_empty() && diag_parity.iter().all(|&(_, ok)| ok);
-            let reuse_ok = reuse_out.token_ids == base_out.token_ids && reuse_out.usage.cached > 0;
-            let fork_ok = child_out.token_ids == oracle_out.token_ids;
+            let reuse_ok = reuse_out.tokens == base_out.tokens && reuse_out.usage.cached > 0;
+            let fork_ok = child_out.tokens == oracle_out.tokens;
             let gram_ok = gram_out.text.contains("Paris");
             let mtp_ok = mtp_real_parity.unwrap_or(true);
             let passed = finite_ok && all_diag_ok && reuse_ok && fork_ok && gram_ok && mtp_ok && base_toks == base_consumed;
@@ -914,7 +930,7 @@ fn run_qwen3_5_suite(
                 "tap_prompt_ids": tap_prompt_ids,
                 "tap_shape": tap_shape,
                 "prompt_ids": prompt_ids,
-                "base_tokens": base_out.token_ids,
+                "base_tokens": base_out.tokens,
                 "base_text": base_out.text,
                 "reuse_cached_tokens": reuse_out.usage.cached,
                 "reuse_parity_ok": reuse_ok,
@@ -971,7 +987,7 @@ fn run_qwen3_graph_bench_suite(
     let run_mode = |enable_graphs: bool| -> Result<(Vec<u32>, String, f64, u64, u64, u64, Option<u64>), String> {
         let mut session = build_session(engine, is_cuda, enable_graphs, Arc::clone(&store), budget)?;
         let mut host = SessionRequestHost::new(&mut session)
-            .with_resolver(Arc::clone(&store))
+            .with_resolver(store.as_ref())
             .with_slot_config("llm", &cfg)
             .map_err(|e| e.to_string())?
             .with_tokenizer("llm", tok.clone());
@@ -982,7 +998,7 @@ fn run_qwen3_graph_bench_suite(
         let stats = host.session().stats().clone();
         let nvml = sample_nvml_process_bytes(engine);
         Ok((
-            out.token_ids,
+            out.tokens,
             out.text,
             elapsed_s,
             stats.cuda_graph_captures,

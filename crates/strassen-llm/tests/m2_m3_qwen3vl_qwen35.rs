@@ -19,7 +19,7 @@ use strassen::author::{
     ArtifactStore, AuthorSession, CheckpointWeightStore, OperationId, RequestSpec,
 };
 use strassen::prelude::{
-    DraftPolicy, GenerateOptions, Grammar, Image, Media, Sampling, StopReason, TokenizeOpts,
+    DraftPolicy, GenerateOptions, Grammar, Image, Media, Sampling, StopReason,
 };
 use strassen::tokenizer::Tokenizer;
 use strassen::{Engine, HardwareBudget, SmArch};
@@ -95,7 +95,8 @@ mod user_pkg {
         img: Image,
         max_tokens: u32,
     ) -> Result<Generated> {
-        let parts = [UserPart::Image(img), UserPart::Text(prompt)];
+        let media = Media::Image(img);
+        let parts = [UserPart::Media(&media), UserPart::Text(prompt)];
         let turns = [Turn::User(&parts)];
         let chat = Chat {
             turns: &turns,
@@ -1024,11 +1025,14 @@ fn make_solid_rgb_image(artifacts: &Arc<Mutex<ArtifactStore>>, w: u32, h: u32, r
 
 fn make_cpu_session(store: Arc<CheckpointWeightStore>) -> AuthorSession {
     let engine = Engine::cpu(SmArch::Sm120);
-    let spec = RequestSpec::new(
-        1,
-        OperationId::new("strassen-llm-test", "m2-m3"),
-        HardwareBudget::new(1024 * 1024 * 1024),
-    );
+    let budget = HardwareBudget {
+        usable_vram_bytes: 1024 * 1024 * 1024,
+        vram_cap_bytes: None,
+        pcie_h2d_gbps: 25.0,
+        steps: 1,
+        block_compute_ms_hint: 1.0,
+    };
+    let spec = RequestSpec::new(1, OperationId::new("strassen-llm-test", "m2-m3"), budget);
     let mut session = AuthorSession::new(engine, spec);
     session.rebind_weights(store);
     session
@@ -1110,7 +1114,7 @@ fn qwen3_vl_headless_0_1_2_swapped_refs_deepstack_and_multimodal_generate() {
 
         let mut session = make_cpu_session(Arc::clone(&store));
         let mut host = SessionRequestHost::new(&mut session)
-            .with_resolver(Arc::clone(&store))
+            .with_resolver(store.as_ref())
             .with_artifact_store(Arc::clone(&artifacts))
             .with_slot_config("vl_encoder", &cfg)
             .unwrap()
@@ -1174,8 +1178,8 @@ fn qwen3_vl_headless_0_1_2_swapped_refs_deepstack_and_multimodal_generate() {
             r2_ab.hidden_f32, r2_ba.hidden_f32,
             "swapping ref order [A,B] vs [B,A] must change encoded features (conv3d={use_conv3d_hf})"
         );
-        assert_eq!(gen_out.token_ids.len(), 4);
-        assert_eq!(gen_out.stop, StopReason::Length);
+        assert_eq!(gen_out.tokens.len(), 4);
+        assert_eq!(gen_out.stop, StopReason::MaxTokens);
     }
 
     // Verify DeepStack actually injects into target layers (zero-scale DeepStack differs from 1.0)!
@@ -1191,7 +1195,7 @@ fn qwen3_vl_headless_0_1_2_swapped_refs_deepstack_and_multimodal_generate() {
             .unwrap();
         let mut session = make_cpu_session(Arc::clone(&store));
         let mut host = SessionRequestHost::new(&mut session)
-            .with_resolver(Arc::clone(&store))
+            .with_resolver(store.as_ref())
             .with_artifact_store(Arc::clone(&artifacts))
             .with_slot_config("vl_encoder", &cfg)
             .unwrap()
@@ -1266,7 +1270,7 @@ fn qwen3_5_hybrid_gdn_mtp_shifted_own_kv_rollback_fork_reuse_and_grammar() {
 
         let mut session = make_cpu_session(Arc::clone(&store));
         let mut host = SessionRequestHost::new(&mut session)
-            .with_resolver(Arc::clone(&store))
+            .with_resolver(store.as_ref())
             .with_slot_config("qwen35", &cfg)
             .unwrap()
             .with_tokenizer("qwen35", make_vl_tokenizer());
@@ -1288,7 +1292,7 @@ fn qwen3_5_hybrid_gdn_mtp_shifted_own_kv_rollback_fork_reuse_and_grammar() {
             ))
         })
         .unwrap();
-        assert_eq!(base_out.token_ids.len(), 6);
+        assert_eq!(base_out.tokens.len(), 6);
         assert_eq!(base_toks, base_consumed);
 
         // 2. Owner decision (2026-12-22): `DraftPolicy::Auto` stays OFF by default!
@@ -1308,7 +1312,7 @@ fn qwen3_5_hybrid_gdn_mtp_shifted_own_kv_rollback_fork_reuse_and_grammar() {
             ))
         })
         .unwrap();
-        assert_eq!(auto_out.token_ids, base_out.token_ids);
+        assert_eq!(auto_out.tokens, base_out.tokens);
 
         // 3. Real trained `ShiftedOwnKv` MTP draft head (`DraftPolicy::Force(3)`) MUST produce
         //    bit-identical greedy token IDs to baseline!
@@ -1329,13 +1333,13 @@ fn qwen3_5_hybrid_gdn_mtp_shifted_own_kv_rollback_fork_reuse_and_grammar() {
         })
         .unwrap();
         assert_eq!(
-            force_out.token_ids, base_out.token_ids,
+            force_out.tokens, base_out.tokens,
             "real ShiftedOwnKv MTP speculative decode must match non-speculative greedy (hf={hf_style})"
         );
         assert_eq!(force_toks, force_consumed);
 
         // 4. Exhaustive diagnostic draft match-count matrix: 0, 1, 2, 3, 4 matches + all-accepted bonus!
-        let b = &base_out.token_ids;
+        let b = &base_out.tokens;
         let wrong = |tok: u32| (tok + 1) % 60 + 2;
         for matches in 0..=4usize {
             let mut round = Vec::with_capacity(4);
@@ -1357,18 +1361,18 @@ fn qwen3_5_hybrid_gdn_mtp_shifted_own_kv_rollback_fork_reuse_and_grammar() {
             })
             .unwrap();
             assert_eq!(
-                diag_out.token_ids, base_out.token_ids,
+                diag_out.tokens, base_out.tokens,
                 "ShiftedOwnKv diagnostic matches={matches} must match baseline bit-exact (hf={hf_style})"
             );
             assert_eq!(diag_toks, diag_consumed);
         }
 
         // 5. Terminal matched stop inside a speculative round (stop on token index 2).
-        let stop_tok_str = make_vl_tokenizer().decode(&[b[2]], false).unwrap();
+        let stop_tok_str = make_vl_tokenizer().decode(&[b[2]], false);
         let opts_stop = GenerateOptions {
             sampling: Sampling::Greedy,
             max_tokens: 6,
-            stop_sequences: vec![stop_tok_str],
+            stop: vec![stop_tok_str],
             draft: DraftPolicy::Force(4),
             ..GenerateOptions::default()
         };
@@ -1382,14 +1386,15 @@ fn qwen3_5_hybrid_gdn_mtp_shifted_own_kv_rollback_fork_reuse_and_grammar() {
             ))
         })
         .unwrap();
-        assert_eq!(stop_out.stop, StopReason::StopSequence);
-        assert!(stop_out.token_ids.len() <= 3);
+        assert!(matches!(stop_out.stop, StopReason::StopString(_)));
+        assert!(stop_out.tokens.len() <= 3);
 
         // 6. Grammar lockstep with forced draft: must honor allowed tokens cleanly.
+        let alpha_id = make_vl_tokenizer().encode("alpha", false)[0];
         let opts_gram = GenerateOptions {
             sampling: Sampling::Greedy,
             max_tokens: 3,
-            grammar: Some(Grammar::literal("alpha")),
+            grammar: Some(Grammar::Tokens(vec![alpha_id])),
             draft: DraftPolicy::Force(2),
             ..GenerateOptions::default()
         };
@@ -1416,7 +1421,7 @@ fn qwen3_5_hybrid_gdn_mtp_shifted_own_kv_rollback_fork_reuse_and_grammar() {
             ))
         })
         .unwrap();
-        assert_eq!(reuse_out.token_ids, base_out.token_ids);
+        assert_eq!(reuse_out.tokens, base_out.tokens);
         assert!(
             reuse_out.usage.cached > 0,
             "exact-cut recurrent prefix must hit .reusable() cache"
@@ -1433,7 +1438,7 @@ fn qwen3_5_hybrid_gdn_mtp_shifted_own_kv_rollback_fork_reuse_and_grammar() {
         })
         .unwrap();
         assert_eq!(
-            child_out.token_ids, oracle_out.token_ids,
+            child_out.tokens, oracle_out.tokens,
             "forked Qwen3.5 child must match isolated oracle bit-exact (hf={hf_style})"
         );
     }
