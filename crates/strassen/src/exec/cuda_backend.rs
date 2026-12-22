@@ -46,6 +46,12 @@ use crate::exec::graph::{
     AttentionMask, DType, ElementwiseOp, GateMode, Layout, NodeId, NormKind, OpGraph, OpKind,
     OpNode, SlotId, TensorDesc, ValId, WeightEncoding, WeightRef,
 };
+#[cfg(feature = "cuda")]
+use crate::exec::graphlets::{
+    CapturedGraphlet, GraphletCache, GraphletKey, ScheduleSegment, digest_pinned_vas,
+    digest_ring_slot_vas, digest_staged_offsets, graphlet_slot_key,
+    partition_schedule_into_segments,
+};
 use crate::exec::kernels::{ExecTarget, KernelChoice, PlanError};
 use crate::exec::planner::{
     ArenaSlice, CompiledPlan, EventId, ResidencyMode, ScheduleOp, SlotRef, VmmHandleRole,
@@ -144,6 +150,13 @@ pub struct LiveBackendStats {
     pub resident_tensor_bytes: u64,
     /// Total bytes currently held spilled to accounted host storage in [`DeviceTensorStore`].
     pub spilled_tensor_bytes: u64,
+    /// Number of per-block streaming CUDA graphlets captured (`cr-427`).
+    pub cuda_graphlet_captures: u64,
+    /// Number of warm streaming CUDA graphlet replays executed (`cr-427`).
+    pub cuda_graphlet_replays: u64,
+    /// Number of recoverable streaming CUDA graphlet capture declines that fell back cleanly to
+    /// eager launch on the exact same [`CompiledPlan`].
+    pub cuda_graphlet_fallbacks: u64,
 }
 
 struct CpuStagedSlot {
@@ -252,6 +265,8 @@ struct CudaExecState {
     graph_owner: Arc<()>,
     graph_ns: usize,
     captured_plans: CapturedGraphCache,
+    graphlets: GraphletCache,
+    last_residency_mode: Option<ResidencyMode>,
 }
 
 #[cfg(feature = "cuda")]
@@ -266,7 +281,20 @@ impl CudaExecState {
             graph_owner: Arc::new(()),
             graph_ns: NEXT_GRAPH_NS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             captured_plans: CapturedGraphCache::new(DEFAULT_MAX_CAPTURED_PLANS),
+            graphlets: GraphletCache::default(),
+            last_residency_mode: None,
         }
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn retire_graphs(engine: &Engine, state: &mut CudaExecState, include_whole_plan: bool) {
+    let mut leases = state.graphlets.invalidate_all();
+    if include_whole_plan {
+        leases.extend(state.captured_plans.retire_all());
+    }
+    if !leases.is_empty() {
+        engine.destroy_graph_slots(&leases);
     }
 }
 
@@ -339,10 +367,7 @@ impl Drop for LiveExecBackend {
     fn drop(&mut self) {
         #[cfg(feature = "cuda")]
         if let Some(mut state) = self.cuda_state.take() {
-            let leases = state.captured_plans.retire_all();
-            if !leases.is_empty() {
-                self.engine.destroy_graph_slots(&leases);
-            }
+            retire_graphs(&self.engine, &mut state, true);
             drop(state);
         }
     }
@@ -649,13 +674,16 @@ impl LiveExecBackend {
                 if !retired.is_empty() {
                     self.engine.destroy_graph_slots(&retired);
                 }
+                retire_graphs(&self.engine, state, false);
                 for slot in state.staged.values_mut() {
                     slot.offsets.retain(|key, _| !affected(key));
                 }
                 self.stats.resident_pinned_bytes = state.pinned.total_bytes();
                 self.stats.captured_graph_count = state.captured_plans.len() as u64;
             } else {
-                // Staged values are never captured. Keep the ring allocation.
+                // Staged values may be referenced by captured streaming graphlets.
+                // Retire graphlet leases cleanly while retaining the ring allocation.
+                retire_graphs(&self.engine, state, false);
                 for slot in state.staged.values_mut() {
                     slot.offsets.retain(|key, _| !affected(key));
                 }
@@ -742,9 +770,16 @@ impl LiveExecBackend {
         0
     }
 
-    /// Execute `plan` using optional CUDA Graph capture/replay when enabled and eligible
-    /// (`FullResident`, compute-only schedule, all kernels `capture_safe`), falling back cleanly
-    /// to verified eager execution via [`execute_plan`] on CPU or whenever capture declines.
+    /// Execute `plan` using optional CUDA Graph capture/replay when enabled and eligible:
+    /// - `FullResident` compute-only schedules with all `capture_safe` kernels use the
+    ///   single-graph whole-plan capture fast path.
+    /// - Streaming schedules (`PartialResidentPin`, `FullDoubleBuffered`, `SingleSlot`, or any
+    ///   untiled schedule containing `WeightH2D` ops) partition into per-block CUDA graphlets
+    ///   (`cr-427`) replayed against fixed-VA `varena` ring slots while async H2D transfers
+    ///   overlap on `copy_stream`.
+    /// - CPU, `ActivationStriped` tiled plans, or plans with CUDA graphs disabled run via
+    ///   verified eager execution ([`execute_plan`]). Recoverable capture declines fall back to
+    ///   verified eager execution on the exact same [`CompiledPlan`].
     pub fn execute_plan_with_graph_capture(
         &mut self,
         graph: &OpGraph,
@@ -754,33 +789,52 @@ impl LiveExecBackend {
         self.check_cuda_required("execute_plan_with_graph_capture")?;
         let has_distributed_ulysses =
             graph.ulysses_rank.is_distributed() && graph.has_sequence_parallel_attention();
-        let eligible = self.config.enable_cuda_graphs
-            && self.engine.is_cuda()
-            && !has_distributed_ulysses
-            && plan.residency_mode == ResidencyMode::FullResident
-            && plan.arena.kernel_choices.iter().all(|c| c.capture_safe)
-            && !plan
-                .schedule
-                .iter()
-                .any(|op| matches!(op, ScheduleOp::WeightH2D { .. }));
-
-        if !eligible {
+        if !self.config.enable_cuda_graphs
+            || !self.engine.is_cuda()
+            || has_distributed_ulysses
+            || matches!(plan.residency_mode, ResidencyMode::ActivationStriped { .. })
+            || plan.schedule.iter().any(|op| {
+                matches!(
+                    op,
+                    ScheduleOp::TileInputRead { .. } | ScheduleOp::TileOutputWrite { .. }
+                )
+            })
+        {
             return execute_plan(graph, plan, self, inputs);
         }
 
         #[cfg(feature = "cuda")]
         {
-            self.execute_cuda_graphed(graph, plan, inputs)
+            let has_weight_h2d = plan
+                .schedule
+                .iter()
+                .any(|op| matches!(op, ScheduleOp::WeightH2D { .. }));
+
+            if plan.residency_mode == ResidencyMode::FullResident
+                && !has_weight_h2d
+                && plan.arena.kernel_choices.iter().all(|c| c.capture_safe)
+            {
+                return self.execute_cuda_graphed(graph, plan, inputs);
+            }
+
+            if has_weight_h2d
+                || matches!(
+                    plan.residency_mode,
+                    ResidencyMode::PartialResidentPin { .. }
+                        | ResidencyMode::FullDoubleBuffered { .. }
+                        | ResidencyMode::SingleSlot
+                )
+            {
+                return self.execute_cuda_streaming_graphlets(graph, plan, inputs);
+            }
         }
-        #[cfg(not(feature = "cuda"))]
-        {
-            execute_plan(graph, plan, self, inputs)
-        }
+
+        execute_plan(graph, plan, self, inputs)
     }
 
     /// Execute `plan` with mixed host/device [`ExecInput`]s and [`ExecOutputBinding`]s, using
-    /// CUDA Graph capture/replay when enabled and eligible, with zero host round-trips for
-    /// device-resident inputs and outputs (`cr-434` §6).
+    /// CUDA Graph capture/replay (or per-block streaming CUDA graphlets) when enabled and
+    /// eligible, with zero host round-trips for device-resident inputs and outputs (`cr-434` §6).
     pub fn execute_plan_with_bindings(
         &mut self,
         graph: &OpGraph,
@@ -788,30 +842,62 @@ impl LiveExecBackend {
         inputs: &BTreeMap<ValId, ExecInput<'_>>,
         output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
     ) -> Result<BoundExecOutput, ExecError> {
+        self.check_cuda_required("execute_plan_with_bindings")?;
         let has_distributed_ulysses =
             graph.ulysses_rank.is_distributed() && graph.has_sequence_parallel_attention();
-        let eligible = self.config.enable_cuda_graphs
-            && self.engine.is_cuda()
-            && !has_distributed_ulysses
-            && plan.residency_mode == ResidencyMode::FullResident
-            && plan.arena.kernel_choices.iter().all(|c| c.capture_safe)
-            && !plan
-                .schedule
-                .iter()
-                .any(|op| matches!(op, ScheduleOp::WeightH2D { .. }));
-
-        if !eligible {
+        if !self.config.enable_cuda_graphs
+            || !self.engine.is_cuda()
+            || has_distributed_ulysses
+            || matches!(plan.residency_mode, ResidencyMode::ActivationStriped { .. })
+            || plan.schedule.iter().any(|op| {
+                matches!(
+                    op,
+                    ScheduleOp::TileInputRead { .. } | ScheduleOp::TileOutputWrite { .. }
+                )
+            })
+        {
             return execute_plan_with_bindings(graph, plan, self, inputs, output_bindings);
         }
 
         #[cfg(feature = "cuda")]
         {
-            self.execute_cuda_graphed_with_bindings(graph, plan, inputs, output_bindings, true)
+            let has_weight_h2d = plan
+                .schedule
+                .iter()
+                .any(|op| matches!(op, ScheduleOp::WeightH2D { .. }));
+
+            if plan.residency_mode == ResidencyMode::FullResident
+                && !has_weight_h2d
+                && plan.arena.kernel_choices.iter().all(|c| c.capture_safe)
+            {
+                return self.execute_cuda_graphed_with_bindings(
+                    graph,
+                    plan,
+                    inputs,
+                    output_bindings,
+                    true,
+                );
+            }
+
+            if has_weight_h2d
+                || matches!(
+                    plan.residency_mode,
+                    ResidencyMode::PartialResidentPin { .. }
+                        | ResidencyMode::FullDoubleBuffered { .. }
+                        | ResidencyMode::SingleSlot
+                )
+            {
+                return self.execute_cuda_streaming_graphlets_with_bindings(
+                    graph,
+                    plan,
+                    inputs,
+                    output_bindings,
+                    true,
+                );
+            }
         }
-        #[cfg(not(feature = "cuda"))]
-        {
-            execute_plan_with_bindings(graph, plan, self, inputs, output_bindings)
-        }
+
+        execute_plan_with_bindings(graph, plan, self, inputs, output_bindings)
     }
 
     fn load_host_weight(&self, slot: &str, key: &str) -> Result<Vec<u8>, ExecError> {
@@ -825,6 +911,51 @@ impl LiveExecBackend {
         } else {
             usize::try_from(w.bytes).unwrap_or(0)
         }
+    }
+
+    #[cfg(feature = "cuda")]
+    fn validate_bound_inputs(
+        &self,
+        graph: &OpGraph,
+        plan: &CompiledPlan,
+        inputs: &BTreeMap<ValId, ExecInput<'_>>,
+    ) -> Result<(), ExecError> {
+        for &inp_val in &graph.inputs {
+            let Some(input) = inputs.get(&inp_val) else {
+                return Err(ExecError::MissingInput(inp_val));
+            };
+            let desc = graph.value_desc(inp_val).ok_or_else(|| ExecError::Backend {
+                context: format!("input {inp_val}"),
+                detail: "missing value descriptor".to_owned(),
+            })?;
+            let slice = plan
+                .arena
+                .value_slices
+                .get(&inp_val)
+                .ok_or_else(|| ExecError::Backend {
+                    context: format!("input {inp_val}"),
+                    detail: "missing planned arena slice".to_owned(),
+                })?;
+            match input {
+                ExecInput::Host(bytes) => {
+                    let expected = usize::try_from(slice.len).map_err(|_| ExecError::Backend {
+                        context: format!("input {inp_val}"),
+                        detail: "slice length exceeds usize".to_owned(),
+                    })?;
+                    if bytes.len() != expected {
+                        return Err(ExecError::ByteLengthMismatch {
+                            context: format!("input {inp_val}"),
+                            expected,
+                            actual: bytes.len(),
+                        });
+                    }
+                }
+                ExecInput::Device(handle) => {
+                    self.validate_device_input(desc, slice.len, handle)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     #[cfg(feature = "cuda")]
@@ -864,43 +995,7 @@ impl LiveExecBackend {
         build_ordered: bool,
     ) -> Result<BoundExecOutput, ExecError> {
         let check_receipt = verify_schedule(graph, plan)?;
-
-        for &inp_val in &graph.inputs {
-            let Some(input) = inputs.get(&inp_val) else {
-                return Err(ExecError::MissingInput(inp_val));
-            };
-            let desc = graph.value_desc(inp_val).ok_or_else(|| ExecError::Backend {
-                context: format!("input {inp_val}"),
-                detail: "missing value descriptor".to_owned(),
-            })?;
-            let slice = plan
-                .arena
-                .value_slices
-                .get(&inp_val)
-                .ok_or_else(|| ExecError::Backend {
-                    context: format!("input {inp_val}"),
-                    detail: "missing planned arena slice".to_owned(),
-                })?;
-            match input {
-                ExecInput::Host(bytes) => {
-                    let expected = usize::try_from(slice.len).map_err(|_| ExecError::Backend {
-                        context: format!("input {inp_val}"),
-                        detail: "slice length exceeds usize".to_owned(),
-                    })?;
-                    if bytes.len() != expected {
-                        return Err(ExecError::ByteLengthMismatch {
-                            context: format!("input {inp_val}"),
-                            expected,
-                            actual: bytes.len(),
-                        });
-                    }
-                }
-                ExecInput::Device(handle) => {
-                    self.validate_device_input(desc, slice.len, handle)?;
-                }
-            }
-        }
-
+        self.validate_bound_inputs(graph, plan, inputs)?;
         self.begin_run_telemetry();
         self.prepare(graph, plan)?;
 
@@ -1097,12 +1192,240 @@ impl LiveExecBackend {
     }
 
     #[cfg(feature = "cuda")]
+    fn execute_cuda_streaming_graphlets(
+        &mut self,
+        graph: &OpGraph,
+        plan: &CompiledPlan,
+        inputs: &BTreeMap<ValId, Vec<u8>>,
+    ) -> Result<ExecOutput, ExecError> {
+        let bound_inputs: BTreeMap<ValId, ExecInput<'_>> = inputs
+            .iter()
+            .map(|(&val, bytes)| (val, ExecInput::Host(bytes.as_slice())))
+            .collect();
+        let bound_outputs = BTreeMap::new();
+        let out = self.execute_cuda_streaming_graphlets_with_bindings(
+            graph,
+            plan,
+            &bound_inputs,
+            &bound_outputs,
+            false,
+        )?;
+        Ok(ExecOutput {
+            outputs: out.host_outputs,
+            residency_mode: out.residency_mode,
+            allocations_during_run: out.allocations_during_run,
+            check_receipt: out.check_receipt,
+        })
+    }
+
+    #[cfg(feature = "cuda")]
+    fn execute_cuda_streaming_graphlets_with_bindings(
+        &mut self,
+        graph: &OpGraph,
+        plan: &CompiledPlan,
+        inputs: &BTreeMap<ValId, ExecInput<'_>>,
+        output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
+        build_ordered: bool,
+    ) -> Result<BoundExecOutput, ExecError> {
+        let check_receipt = verify_schedule(graph, plan)?;
+        self.validate_bound_inputs(graph, plan, inputs)?;
+        self.begin_run_telemetry();
+        self.prepare(graph, plan)?;
+        for &inp_val in &graph.inputs {
+            let slice = &plan.arena.value_slices[&inp_val];
+            match &inputs[&inp_val] {
+                ExecInput::Host(bytes) => self.write_input(slice, bytes)?,
+                ExecInput::Device(handle) => {
+                    let desc = graph.value_desc(inp_val).ok_or_else(|| ExecError::Backend {
+                        context: format!("input {inp_val}"),
+                        detail: "missing value descriptor".to_owned(),
+                    })?;
+                    self.copy_device_input(slice, desc, handle)?;
+                }
+            }
+        }
+        let allocs_before = self.allocations_since_ready();
+        let arena_va = self.cuda_state.as_ref().and_then(|s| s.arena.as_ref()).map_or(0, DeviceBuf::ptr);
+
+        let mut saw_terminal_join = false;
+        for segment in partition_schedule_into_segments(graph, plan) {
+            match segment {
+                ScheduleSegment::SyncOrCopy(op_idx) => match &plan.schedule[op_idx] {
+                    ScheduleOp::WeightH2D { slot, weights, bytes, .. } => self.weight_h2d(*slot, weights, *bytes)?,
+                    ScheduleOp::SignalCopyReady { event, slot, .. } => self.signal_copy_ready(*event, *slot)?,
+                    ScheduleOp::WaitCopyReady { event, slot, .. } => self.wait_copy_ready(*event, *slot)?,
+                    ScheduleOp::SignalCopyFree { event, slot, .. } => self.signal_copy_free(*event, *slot)?,
+                    ScheduleOp::WaitCopyFree { event, slot, .. } => self.wait_copy_free(*event, *slot)?,
+                    ScheduleOp::TerminalJoin { drain_events, .. } => {
+                        self.terminal_join(drain_events)?;
+                        saw_terminal_join = true;
+                    }
+                    ScheduleOp::ComputeNode { .. } => self.run_schedule_compute_range(graph, plan, op_idx, op_idx + 1)?,
+                    ScheduleOp::TileInputRead { .. } | ScheduleOp::TileOutputWrite { .. } => {
+                        return Err(ExecError::Backend {
+                            context: "cuda_streaming_graphlets".to_owned(),
+                            detail: "tiled op not supported in untiled graphlet path".to_owned(),
+                        });
+                    }
+                },
+                ScheduleSegment::ComputeRun { seg_idx, start_op, end_op, capture_safe, used_ring_slots, used_pinned_keys } => {
+                    if !capture_safe || (end_op - start_op) < 2 {
+                        self.run_schedule_compute_range(graph, plan, start_op, end_op)?;
+                    } else {
+                        self.run_or_capture_graphlet(graph, plan, seg_idx, start_op, end_op, arena_va, &used_ring_slots, &used_pinned_keys)?;
+                    }
+                }
+            }
+        }
+
+        if !saw_terminal_join {
+            self.engine.cuda_inner().and_then(|c| c.sync_compute_stream()).map_err(|e| map_strassen_err("cuda_graphlet_final_sync", 0, e))?;
+        }
+        let unplanned = self.allocations_since_ready().saturating_sub(allocs_before);
+        if unplanned > 0 {
+            return Err(ExecError::UnplannedAllocation { count: unplanned });
+        }
+        let (host_outputs, device_outputs, ordered_outputs) =
+            export_bound_outputs(graph, plan, self, output_bindings, None, build_ordered)?;
+        Ok(BoundExecOutput {
+            ordered_outputs,
+            host_outputs,
+            device_outputs,
+            residency_mode: plan.residency_mode,
+            allocations_during_run: unplanned,
+            check_receipt,
+        })
+    }
+
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    fn run_or_capture_graphlet(
+        &mut self,
+        graph: &OpGraph,
+        plan: &CompiledPlan,
+        seg_idx: usize,
+        start_op: usize,
+        end_op: usize,
+        arena_va: u64,
+        used_ring_slots: &[SlotId],
+        used_pinned_keys: &[(String, String)],
+    ) -> Result<(), ExecError> {
+        let key = {
+            let s = self.cuda_state.as_ref().ok_or_else(|| ExecError::Backend {
+                context: format!("cuda_graphlet[{seg_idx}]"),
+                detail: "missing CUDA execution state".to_owned(),
+            })?;
+            GraphletKey {
+                fingerprint: plan.graph_fingerprint,
+                seg_idx,
+                arena_va,
+                ring_slot_vas_digest: digest_ring_slot_vas(used_ring_slots, |id| s.staged.get(&id).map_or(0, |st| st.buf.ptr())),
+                staged_offsets_digest: digest_staged_offsets(used_ring_slots, |id| s.staged.get(&id).map(|st| st.offsets.iter())),
+                pinned_vas_digest: digest_pinned_vas(used_pinned_keys, |k| s.pinned.get(k).map_or(0, DeviceBuf::ptr)),
+            }
+        };
+
+        let replay_slot = {
+            let eng = &self.engine;
+            self.cuda_state.as_mut().and_then(|s| s.graphlets.resolve_live(&key, |l| eng.is_graph_slot_live(l)))
+        };
+        if let Some(slot_idx) = replay_slot {
+            self.engine.cuda_inner().and_then(|c| c.launch_graph(slot_idx)).map_err(|e| map_strassen_err("cuda_graphlet_replay", 0, e))?;
+            self.stats.cuda_graphlet_replays = self.stats.cuda_graphlet_replays.saturating_add(1);
+            return Ok(());
+        }
+
+        if let Some(stale) = self.cuda_state.as_mut().and_then(|s| s.graphlets.take_stale(plan.graph_fingerprint, seg_idx)) {
+            self.engine.destroy_graph_slots(&[stale]);
+        }
+        let (owner_weak, graph_ns, preferred) = self
+            .cuda_state
+            .as_ref()
+            .map(|s| (Arc::downgrade(&s.graph_owner), s.graph_ns, s.graphlets.live_slot_indices()))
+            .ok_or_else(|| ExecError::Backend {
+                context: format!("cuda_graphlet_capture[{seg_idx}]"),
+                detail: "missing CUDA execution state".to_owned(),
+            })?;
+        let slot_key = graphlet_slot_key(graph_ns, plan.graph_fingerprint, seg_idx);
+        let slot_res = self
+            .engine
+            .cuda_inner()
+            .map_err(|e| map_strassen_err("cuda_graphlet_slot", 0, e))?
+            .graph_slot_for(slot_key, &owner_weak, &[], &preferred);
+        let begin_res = match slot_res {
+            Ok(lease) => match self
+                .engine
+                .cuda_inner()
+                .map_err(|e| map_strassen_err("cuda_graphlet_begin", 0, e))?
+                .begin_capture_segment(lease.slot_idx)
+            {
+                Ok(guard) => Ok((lease, guard)),
+                Err(err) => {
+                    self.engine.destroy_graph_slots(&[lease]);
+                    Err(err)
+                }
+            },
+            Err(err) => Err(CaptureSegmentError::RecoverableCapture(err)),
+        };
+
+        let (slot_lease, cap_guard) = match begin_res {
+            Ok(pair) => pair,
+            Err(CaptureSegmentError::RecoverableCapture(_)) => {
+                self.stats.cuda_graphlet_fallbacks = self.stats.cuda_graphlet_fallbacks.saturating_add(1);
+                return self.run_schedule_compute_range(graph, plan, start_op, end_op);
+            }
+            Err(CaptureSegmentError::Fatal(err)) => return Err(map_strassen_err("cuda_graphlet_begin", 0, err)),
+        };
+
+        if let Err(err) = self.run_schedule_compute_range(graph, plan, start_op, end_op) {
+            if let Ok(cuda) = self.engine.cuda_inner() { cuda.abort_capture_segment(cap_guard); }
+            self.engine.destroy_graph_slots(&[slot_lease]);
+            return Err(err);
+        }
+        let end_res = self
+            .engine
+            .cuda_inner()
+            .map_err(|e| map_strassen_err("cuda_graphlet_end", 0, e))?
+            .end_and_launch_capture_segment(slot_lease.slot_idx, cap_guard);
+        match end_res {
+            Ok(()) => {
+                let evicted = self.cuda_state.as_mut()
+                    .map(|s| s.graphlets.insert(CapturedGraphlet { key, lease: slot_lease }))
+                    .unwrap_or_default();
+                if !evicted.is_empty() { self.engine.destroy_graph_slots(&evicted); }
+                self.stats.cuda_graphlet_captures = self.stats.cuda_graphlet_captures.saturating_add(1);
+                Ok(())
+            }
+            Err(CaptureSegmentError::RecoverableCapture(_)) => {
+                self.engine.destroy_graph_slots(&[slot_lease]);
+                self.stats.cuda_graphlet_fallbacks = self.stats.cuda_graphlet_fallbacks.saturating_add(1);
+                self.run_schedule_compute_range(graph, plan, start_op, end_op)
+            }
+            Err(CaptureSegmentError::Fatal(err)) => {
+                self.engine.destroy_graph_slots(&[slot_lease]);
+                Err(map_strassen_err("cuda_graphlet_end", 0, err))
+            }
+        }
+    }
+
+    #[cfg(feature = "cuda")]
     fn run_schedule_compute_only(
         &mut self,
         graph: &OpGraph,
         plan: &CompiledPlan,
     ) -> Result<(), ExecError> {
-        for op in &plan.schedule {
+        self.run_schedule_compute_range(graph, plan, 0, plan.schedule.len())
+    }
+
+    #[cfg(feature = "cuda")]
+    fn run_schedule_compute_range(
+        &mut self,
+        graph: &OpGraph,
+        plan: &CompiledPlan,
+        start_op: usize,
+        end_op: usize,
+    ) -> Result<(), ExecError> {
+        for op in &plan.schedule[start_op..end_op] {
             if let ScheduleOp::ComputeNode {
                 node_id,
                 kernel_id,
@@ -1433,6 +1756,7 @@ fn alloc_cuda_buf_with_lru_retry(
             if !retired.is_empty() {
                 engine.destroy_graph_slots(&retired);
             }
+            retire_graphs(engine, state, false);
             stats.pinned_weights_evicted_total = stats
                 .pinned_weights_evicted_total
                 .saturating_add(evicted_keys.len() as u64);
@@ -2166,10 +2490,8 @@ impl LiveExecBackend {
             let _ = self.engine.sync_compute();
             let _ = self.engine.sync_copy();
             if let Some(state) = self.cuda_state.as_mut() {
-                let leases = state.captured_plans.retire_all();
-                if !leases.is_empty() {
-                    self.engine.destroy_graph_slots(&leases);
-                }
+                retire_graphs(&self.engine, state, true);
+                state.last_residency_mode = None;
                 state.events.clear();
                 state.staged.clear();
                 state.alloc_witness = None;
@@ -2827,6 +3149,10 @@ impl LiveExecBackend {
         let copy_stream = cuda.copy_stream();
 
         let state = self.cuda_state.get_or_insert_with(CudaExecState::new);
+        if state.last_residency_mode != Some(plan.residency_mode) {
+            retire_graphs(&self.engine, state, false);
+            state.last_residency_mode = Some(plan.residency_mode);
+        }
         let required_keys: BTreeSet<WeightKey> = required_pinned.keys().cloned().collect();
 
         // Touch all already-resident required weights so hot alternating plans stay fresh in LRU.
@@ -2880,6 +3206,7 @@ impl LiveExecBackend {
             if !retired.is_empty() {
                 self.engine.destroy_graph_slots(&retired);
             }
+            retire_graphs(&self.engine, state, false);
             let evicted_count = evict_keys.len() as u64;
             let freed_bytes = state.pinned.evict_keys(&evict_keys);
             self.stats.pinned_weights_evicted_total = self
@@ -2894,15 +3221,12 @@ impl LiveExecBackend {
             self.stats.captured_graph_count = state.captured_plans.len() as u64;
         }
 
-        // Apply arena grow/shrink only when required (retiring captured graphs whose arena VA
-        // will change).
+        // Apply arena grow/shrink only when required (retiring captured graphs & graphlets whose
+        // arena VA will change).
         if let ArenaResizeAction::Grow(next) | ArenaResizeAction::Shrink(next) = arena_action {
             cuda.sync_compute_stream()
                 .map_err(|e| map_strassen_err("prepare_cuda_arena_sync", 0, e))?;
-            let retired = state.captured_plans.retire_all();
-            if !retired.is_empty() {
-                self.engine.destroy_graph_slots(&retired);
-            }
+            retire_graphs(&self.engine, state, true);
             self.stats.captured_graph_count = 0;
             state.arena = None;
             if next > 0 {
@@ -2979,6 +3303,14 @@ impl LiveExecBackend {
         }
 
         // 4. Back each RingSlot reservation at its reserved size.
+        let ring_changed = state.staged.len() != slot_bytes.len()
+            || state
+                .staged
+                .iter()
+                .any(|(sid, s)| slot_bytes.get(sid) != Some(&s.capacity_bytes));
+        if ring_changed {
+            retire_graphs(&self.engine, state, false);
+        }
         state
             .staged
             .retain(|sid, s| slot_bytes.get(sid) == Some(&s.capacity_bytes));
