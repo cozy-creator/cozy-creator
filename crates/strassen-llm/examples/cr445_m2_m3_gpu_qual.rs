@@ -270,6 +270,124 @@ mod user_pkg {
         Ok((prompt_ids, shape, vals))
     }
 
+    pub(super) struct Cr451ReplacementOutcome {
+        pub(super) failed_schema_rejected: bool,
+        pub(super) continuation_parity_ok: bool,
+        pub(super) failed_prompt_cached_rows: u32,
+        pub(super) valid_replacement_tokens: Vec<u32>,
+    }
+
+    pub(super) async fn qwen35_cr451_replacement_check(
+        req: &mut Request<'_>,
+        has_mtp: bool,
+    ) -> Result<Cr451ReplacementOutcome> {
+        let prompt_a = "The capital of France is";
+        let prompt_a_ext = "The capital of France is located in";
+        let prompt_b = "Ocean currents carry thermal energy across deep basins and regulate coastal climates.";
+        let toks_a = req.tokenize("qwen35", prompt_a, &TokenizeOpts::default())?;
+        let toks_a_ext = req.tokenize("qwen35", prompt_a_ext, &TokenizeOpts::default())?;
+        let toks_b = req.tokenize("qwen35", prompt_b, &TokenizeOpts::default())?;
+
+        let seed_opts = GenerateOptions {
+            sampling: Sampling::Greedy,
+            max_tokens: 2,
+            draft: if has_mtp {
+                DraftPolicy::Force(2)
+            } else {
+                DraftPolicy::Off
+            },
+            ..GenerateOptions::default()
+        };
+        let cont_opts = GenerateOptions {
+            sampling: Sampling::Greedy,
+            max_tokens: 8,
+            draft: if has_mtp {
+                DraftPolicy::Force(2)
+            } else {
+                DraftPolicy::Off
+            },
+            ..GenerateOptions::default()
+        };
+
+        // Untouched oracle session: seed A -> continue A_ext.
+        let mut oracle = req.session("qwen35");
+        let _ = req
+            .generate(&mut oracle, &toks_a, &qwen3_5::MODEL, &seed_opts)
+            .await?;
+        let oracle_cont = req
+            .generate(&mut oracle, &toks_a_ext, &qwen3_5::MODEL, &cont_opts)
+            .await?;
+
+        // Target session: seed A -> attempt replacement with B + failing JSON schema (`max_tokens = 0`).
+        let mut s = req.session("qwen35").reusable();
+        let _ = req
+            .generate(&mut s, &toks_a, &qwen3_5::MODEL, &seed_opts)
+            .await?;
+        let fail_opts = GenerateOptions {
+            sampling: Sampling::Greedy,
+            max_tokens: 0,
+            grammar: Some(Grammar::JsonSchema(
+                serde_json::json!({
+                    "type": "object",
+                    "required": ["answer"],
+                    "properties": { "answer": { "type": "string" } },
+                    "additionalProperties": false
+                })
+                .to_string(),
+            )),
+            draft: DraftPolicy::Off,
+            ..GenerateOptions::default()
+        };
+        let failed_schema_rejected = req
+            .generate(&mut s, &toks_b, &qwen3_5::MODEL, &fail_opts)
+            .await
+            .is_err();
+
+        // Continuing A on the SAME session must match the untouched oracle bit-for-bit!
+        let recovered_cont = req
+            .generate(&mut s, &toks_a_ext, &qwen3_5::MODEL, &cont_opts)
+            .await?;
+        let continuation_parity_ok = recovered_cont.tokens == oracle_cont.tokens;
+
+        // Fresh reusable session querying B must see 0 cached rows from the failed replacement!
+        let mut probe_b = req.session("qwen35").reusable();
+        let probe_out = req
+            .generate(
+                &mut probe_b,
+                &toks_b,
+                &qwen3_5::MODEL,
+                &GenerateOptions {
+                    sampling: Sampling::Greedy,
+                    max_tokens: 1,
+                    draft: DraftPolicy::Off,
+                    ..GenerateOptions::default()
+                },
+            )
+            .await?;
+
+        // Valid replacement A -> B while pre-call KV/GDN temporarily coexists during replacement.
+        let valid_rep = req
+            .generate(
+                &mut s,
+                &toks_b,
+                &qwen3_5::MODEL,
+                &GenerateOptions {
+                    sampling: Sampling::Greedy,
+                    max_tokens: 8,
+                    draft: DraftPolicy::Off,
+                    ..GenerateOptions::default()
+                },
+            )
+            .await?;
+
+        Ok(Cr451ReplacementOutcome {
+            failed_schema_rejected,
+            continuation_parity_ok,
+            failed_prompt_cached_rows: probe_out.usage.cached,
+            valid_replacement_tokens: valid_rep.tokens,
+        })
+    }
+
     pub(super) async fn qwen35_fork_test(
         req: &mut Request<'_>,
         shared_text: &str,
@@ -569,6 +687,54 @@ fn load_hf_tokenizer(dir: &Path) -> Result<Tokenizer, String> {
         tok = updated;
     }
     Ok(tok)
+}
+
+fn sample_varena_resident_bytes(engine: &Engine) -> Option<(u64, u64, u64)> {
+    #[cfg(feature = "cuda")]
+    if engine.is_cuda()
+        && let Ok(mgr) = varena::GpuMemoryManager::open(engine.device_ordinal())
+    {
+        let st = mgr.stats();
+        let ps = mgr.persistent_stats();
+        return Some((
+            st.resident_bytes as u64,
+            st.usable_capacity_bytes as u64,
+            ps.quarantined_bytes as u64,
+        ));
+    }
+    #[cfg(not(feature = "cuda"))]
+    let _ = engine;
+    None
+}
+
+#[cfg(feature = "cuda")]
+struct SharedVarenaCapGuard {
+    device: i32,
+    prior_cap: Option<usize>,
+}
+
+#[cfg(feature = "cuda")]
+impl SharedVarenaCapGuard {
+    fn install(device: i32, cap_bytes: usize) -> Option<(Self, u64, u64)> {
+        let mgr = varena::GpuMemoryManager::open(device).ok()?;
+        let prior_cap = mgr.vram_cap_bytes();
+        mgr.set_vram_cap(Some(cap_bytes));
+        let st = mgr.stats();
+        Some((
+            Self { device, prior_cap },
+            st.vram_cap_bytes.unwrap_or(0) as u64,
+            st.usable_capacity_bytes as u64,
+        ))
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl Drop for SharedVarenaCapGuard {
+    fn drop(&mut self) {
+        if let Ok(mgr) = varena::GpuMemoryManager::open(self.device) {
+            mgr.set_vram_cap(self.prior_cap);
+        }
+    }
 }
 
 fn sample_nvml_process_bytes(engine: &Engine) -> Option<u64> {
@@ -1215,6 +1381,54 @@ fn run_qwen3_5_suite(
             None,
         ))?;
 
+        // 2F-bis. Codex #5426 real-GPU transactional prompt replacement + coexisting peak check!
+        let rep_before_nvml = sample_nvml_process_bytes(engine);
+        let rep_before_varena = sample_varena_resident_bytes(engine).map(|(r, _, _)| r);
+        let rep_stop = Arc::new(AtomicBool::new(false));
+        let rep_peak_nvml = Arc::new(AtomicU64::new(rep_before_nvml.unwrap_or(0)));
+        let rep_peak_varena = Arc::new(AtomicU64::new(rep_before_varena.unwrap_or(0)));
+        let rep_poller = {
+            let eng = Arc::clone(engine);
+            let st = Arc::clone(&rep_stop);
+            let pn = Arc::clone(&rep_peak_nvml);
+            let pv = Arc::clone(&rep_peak_varena);
+            std::thread::spawn(move || {
+                while !st.load(Ordering::Relaxed) {
+                    if let Some(b) = sample_nvml_process_bytes(&eng) {
+                        pn.fetch_max(b, Ordering::Relaxed);
+                    }
+                    if let Some((r, _, _)) = sample_varena_resident_bytes(&eng) {
+                        pv.fetch_max(r, Ordering::Relaxed);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            })
+        };
+        let cr451_out = block_on(user_pkg::qwen35_cr451_replacement_check(
+            req,
+            has_mtp_weights && cfg.has_mtp_draft,
+        ))?;
+        rep_stop.store(true, Ordering::Relaxed);
+        let _ = rep_poller.join();
+        let rep_after_nvml = sample_nvml_process_bytes(engine);
+        let rep_after_varena = sample_varena_resident_bytes(engine).map(|(r, _, _)| r);
+        let cr451_txn_json = serde_json::json!({
+            "passed": cr451_out.failed_schema_rejected
+                && cr451_out.continuation_parity_ok
+                && cr451_out.failed_prompt_cached_rows == 0
+                && !cr451_out.valid_replacement_tokens.is_empty(),
+            "failed_schema_rejected": cr451_out.failed_schema_rejected,
+            "continuation_parity_ok": cr451_out.continuation_parity_ok,
+            "failed_prompt_cached_rows": cr451_out.failed_prompt_cached_rows,
+            "valid_replacement_tokens": cr451_out.valid_replacement_tokens.len(),
+            "before_nvml_bytes": rep_before_nvml,
+            "peak_nvml_bytes": rep_peak_nvml.load(Ordering::Relaxed),
+            "after_nvml_bytes": rep_after_nvml,
+            "before_varena_resident_bytes": rep_before_varena,
+            "peak_varena_resident_bytes": rep_peak_varena.load(Ordering::Relaxed),
+            "after_varena_resident_bytes": rep_after_varena,
+        });
+
         Ok::<_, strassen::author::AuthorError>((
             tap_prompt_ids,
             tap_shape,
@@ -1236,6 +1450,7 @@ fn run_qwen3_5_suite(
             base_c16.tokens,
             boundary_prompt_a,
             boundary_prompt_b,
+            cr451_txn_json,
         ))
     });
 
@@ -1252,24 +1467,48 @@ fn run_qwen3_5_suite(
         ),
     };
 
-    // Separate per-session limits exercise overlap and actual KV growth.
-    // A shared-grant pressure verdict requires a separate Engine run.
-    let constrained_cap_gib = 4.0_f64;
-    let constrained_budget = resolve_budget(is_cuda, None, Some(constrained_cap_gib));
+    // 2G. Codex P4.5: ONE shared contended device-wide `varena` VRAM grant (4.5 GiB hard cap
+    // minus varena safety slack => ~4.0 GiB usable shared ceiling) shared by BOTH live threads
+    // starting right below 256 cells and physically growing KV 256 -> 512 during overlapped decode,
+    // with peer-disconnect-aware handshake, mid-decode cancel of Thread B, zero leaked reservations,
+    // and healthy re-admission of Thread C!
+    let shared_cap_gib = 4.5_f64;
+    let shared_cap_bytes = (shared_cap_gib * 1024.0 * 1024.0 * 1024.0) as usize;
+    let shared_budget = resolve_budget(is_cuda, None, Some(shared_cap_gib));
     let p4_5_report = {
+        #[cfg(feature = "cuda")]
+        let shared_cap_guard = if is_cuda {
+            SharedVarenaCapGuard::install(engine.device_ordinal(), shared_cap_bytes)
+        } else {
+            None
+        };
+        #[cfg(feature = "cuda")]
+        let (installed_cap_bytes, varena_usable_bytes) = shared_cap_guard
+            .as_ref()
+            .map(|(_, c, u)| (Some(*c), Some(*u)))
+            .unwrap_or((None, None));
+        #[cfg(not(feature = "cuda"))]
+        let (installed_cap_bytes, varena_usable_bytes): (Option<u64>, Option<u64>) = (None, None);
+
+        let varena_before_bytes = sample_varena_resident_bytes(engine).map(|(r, _, _)| r);
         let nvml_stop = Arc::new(AtomicBool::new(false));
         let nvml_peak = Arc::new(AtomicU64::new(0));
+        let varena_peak = Arc::new(AtomicU64::new(0));
         let nvml_samples = Arc::new(AtomicU64::new(0));
         let poll_ms: u64 = 15;
         let engine_poll = Arc::clone(engine);
         let stop_poll = Arc::clone(&nvml_stop);
         let peak_poll = Arc::clone(&nvml_peak);
+        let vpeak_poll = Arc::clone(&varena_peak);
         let count_poll = Arc::clone(&nvml_samples);
         let poller = std::thread::spawn(move || {
             while !stop_poll.load(Ordering::Relaxed) {
                 if let Some(b) = sample_nvml_process_bytes(&engine_poll) {
                     peak_poll.fetch_max(b, Ordering::Relaxed);
                     count_poll.fetch_add(1, Ordering::Relaxed);
+                }
+                if let Some((r, _, _)) = sample_varena_resident_bytes(&engine_poll) {
+                    vpeak_poll.fetch_max(r, Ordering::Relaxed);
                 }
                 std::thread::sleep(Duration::from_millis(poll_ms));
             }
@@ -1309,7 +1548,7 @@ fn run_qwen3_5_suite(
                         is_cuda,
                         false,
                         store1.clone(),
-                        constrained_budget,
+                        shared_budget,
                         101,
                         None,
                     )?;
@@ -1377,7 +1616,7 @@ fn run_qwen3_5_suite(
                         is_cuda,
                         false,
                         store2.clone(),
-                        constrained_budget,
+                        shared_budget,
                         102,
                         Some(Arc::clone(&cb_cancel)),
                     )?;
@@ -1440,14 +1679,14 @@ fn run_qwen3_5_suite(
                 )
             });
 
-        // Healthy re-admission immediately after contention & cancellation under the SAME 4 GiB cap!
+        // Healthy re-admission immediately after contention & cancellation under the SAME shared cap!
         let res_c: Result<Vec<u32>, String> = (|| {
             let mut sess_c = build_session_with_cancel(
                 engine,
                 is_cuda,
                 false,
                 Arc::clone(&store),
-                constrained_budget,
+                shared_budget,
                 103,
                 None,
             )?;
@@ -1478,12 +1717,16 @@ fn run_qwen3_5_suite(
         nvml_stop.store(true, Ordering::Relaxed);
         let _ = poller.join();
         let end_residency = sample_nvml_process_bytes(engine);
+        let varena_end = sample_varena_resident_bytes(engine);
+        let varena_peak_bytes = varena_peak.load(Ordering::Relaxed);
         let peak_bytes = nvml_peak.load(Ordering::Relaxed);
         let samples = nvml_samples.load(Ordering::Relaxed);
         let max_conc = max_in_flight.load(Ordering::SeqCst);
         let overlap_ok = real_decode_overlap.load(Ordering::SeqCst);
         let da_total = deltas_a_seen.load(Ordering::SeqCst);
         let db_total = deltas_b_seen.load(Ordering::SeqCst);
+        #[cfg(feature = "cuda")]
+        drop(shared_cap_guard);
         (
             res_a,
             res_b,
@@ -1496,6 +1739,16 @@ fn run_qwen3_5_suite(
             end_residency,
             samples,
             poll_ms,
+            installed_cap_bytes,
+            varena_usable_bytes,
+            varena_before_bytes,
+            if varena_peak_bytes > 0 {
+                Some(varena_peak_bytes)
+            } else {
+                varena_end.map(|(r, _, _)| r)
+            },
+            varena_end.map(|(r, _, _)| r),
+            varena_end.map(|(_, _, q)| q),
         )
     };
 
@@ -1521,6 +1774,7 @@ fn run_qwen3_5_suite(
             base_c16_toks,
             _p45_pa,
             _p45_pb,
+            cr451_txn_json,
         )) => {
             if let Some(dd) = dump_dir {
                 let _ = std::fs::create_dir_all(dd);
@@ -1534,6 +1788,10 @@ fn run_qwen3_5_suite(
             let mtp_ok = mtp_bench.as_ref().map_or(true, |(ok, _)| *ok);
             let mtp_real_parity = mtp_bench.as_ref().map(|(ok, _)| *ok);
             let mtp_bench_json = mtp_bench.map(|(_, j)| j);
+            let cr451_txn_ok = cr451_txn_json
+                .get("passed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let (
                 res_a,
                 res_b,
@@ -1546,62 +1804,98 @@ fn run_qwen3_5_suite(
                 nvml_end_residency_bytes,
                 nvml_samples,
                 nvml_poll_ms,
+                installed_cap_bytes,
+                varena_usable_bytes,
+                varena_before_bytes,
+                varena_peak_bytes,
+                varena_end_bytes,
+                varena_quarantined_bytes,
             ) = p4_5_report;
-            let (a_len, a_prompt_len, a_grew_past_256, a_parity_ok, a_err) = match res_a {
-                Ok((toks, plen, consumed, grows)) => (
-                    toks.len(),
-                    plen,
-                    plen < 256 && consumed > 256 && grows > 0,
-                    toks == base_a24_toks && toks.len() == 24,
-                    None,
-                ),
-                Err(e) => (0, 0, false, false, Some(e)),
-            };
-            let (b_len, b_prompt_len, b_grew_past_256, b_cancelled_ok, b_err) = match res_b {
+            let (a_len, a_prompt_len, a_consumed, a_grows, a_grew_past_256, a_parity_ok, a_err) =
+                match res_a {
+                    Ok((toks, plen, consumed, grows)) => (
+                        toks.len(),
+                        plen,
+                        consumed,
+                        grows,
+                        plen < 256 && consumed > 256 && grows > 0,
+                        toks == base_a24_toks && toks.len() == 24,
+                        None,
+                    ),
+                    Err(e) => (0, 0, 0, 0, false, false, Some(e)),
+                };
+            let (
+                b_len,
+                b_prompt_len,
+                b_consumed,
+                b_grows,
+                b_grew_past_256,
+                b_cancelled_ok,
+                b_err,
+            ) = match res_b {
                 Ok((toks, stop, plen, consumed, grows)) => (
                     toks.len(),
                     plen,
+                    consumed,
+                    grows,
                     plen < 256 && consumed > 256 && grows > 0,
                     stop == StopReason::Cancelled && toks.len() < 32 && !toks.is_empty(),
                     None,
                 ),
-                Err(e) => (0, 0, false, false, Some(e)),
+                Err(e) => (0, 0, 0, 0, false, false, Some(e)),
             };
             let (c_len, c_parity_ok, c_err) = match res_c {
                 Ok(toks) => (toks.len(), toks == base_c16_toks && toks.len() == 16, None),
                 Err(e) => (0, false, Some(e)),
             };
+            let shared_grant_enforced = !is_cuda
+                || (installed_cap_bytes == Some(shared_cap_bytes as u64)
+                    && varena_peak_bytes
+                        .is_some_and(|p| p > 0 && p <= shared_cap_bytes as u64)
+                    && varena_quarantined_bytes.unwrap_or(0) == 0);
             let constrained_ok = max_conc >= 2
                 && overlap_ok
                 && a_grew_past_256
                 && b_grew_past_256
                 && a_parity_ok
                 && b_cancelled_ok
-                && c_parity_ok;
+                && c_parity_ok
+                && shared_grant_enforced;
             let passed = finite_ok
                 && all_diag_ok
                 && reuse_ok
                 && fork_ok
                 && gram_ok
                 && mtp_ok
+                && cr451_txn_ok
                 && constrained_ok
                 && base_toks == base_consumed + 1;
             let p4_5_json = serde_json::json!({
                 "passed": constrained_ok,
-                "budget_scope": "per_session",
-                "shared_pressure_verified": false,
-                "per_session_vram_cap_gib": constrained_cap_gib,
+                "budget_scope": "shared_varena_grant",
+                "shared_pressure_verified": shared_grant_enforced && is_cuda,
+                "shared_vram_cap_gib": shared_cap_gib,
+                "shared_vram_cap_bytes": installed_cap_bytes,
+                "varena_usable_capacity_bytes": varena_usable_bytes,
+                "varena_before_resident_bytes": varena_before_bytes,
+                "varena_peak_resident_bytes": varena_peak_bytes,
+                "varena_end_resident_bytes": varena_end_bytes,
+                "varena_quarantined_bytes": varena_quarantined_bytes,
                 "max_concurrent_in_flight": max_conc,
                 "interleaved_decode_progress_before_completion": overlap_ok,
                 "thread_a_deltas_seen": da_total,
                 "thread_b_deltas_seen": db_total,
                 "thread_a_prompt_tokens": a_prompt_len,
                 "thread_a_tokens": a_len,
+                "thread_a_consumed_rows": a_consumed,
+                "thread_a_kv_grows": a_grows,
                 "thread_a_kv_grew_past_256": a_grew_past_256,
                 "thread_a_parity_ok": a_parity_ok,
                 "thread_a_error": a_err,
                 "thread_b_prompt_tokens": b_prompt_len,
                 "thread_b_tokens_before_cancel": b_len,
+                "thread_b_consumed_rows": b_consumed,
+                "thread_b_kv_grows": b_grows,
                 "thread_b_kv_grew_past_256": b_grew_past_256,
                 "thread_b_cancelled_cleanly": b_cancelled_ok,
                 "thread_b_error": b_err,
@@ -1631,6 +1925,7 @@ fn run_qwen3_5_suite(
                 "diagnostic_shifted_own_kv_0_to_4_parity": diag_parity,
                 "real_mtp_force_parity": mtp_real_parity,
                 "real_mtp_bench": mtp_bench_json,
+                "cr451_replacement_txn": cr451_txn_json,
                 "grammar_text": gram_out.text,
                 "grammar_ok": gram_ok,
                 "fork_parity_ok": fork_ok,
