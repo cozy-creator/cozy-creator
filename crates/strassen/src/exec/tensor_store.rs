@@ -109,6 +109,9 @@ pub enum ExecInput<'a> {
     Host(&'a [u8]),
     /// Backend-owned device tensor copied directly DtoD on `compute_stream` (zero host transfer).
     Device(DeviceTensorId),
+    /// Backend-owned resident CUDA device tensor bound directly by VA with ZERO arena DtoD copy
+    /// (used for unaliased persistent KV buffers during capture-safe single-token LLM decode).
+    DeviceDirect(DeviceTensorId),
 }
 
 impl<'a> From<&'a [u8]> for ExecInput<'a> {
@@ -954,6 +957,34 @@ impl DeviceTensorStore {
             TensorBacking::CudaDevice(_) => Err(ExecError::Backend {
                 context: "read_cpu_resident".to_owned(),
                 detail: "CUDA device tensor cannot be consumed on CPU path".to_owned(),
+            }),
+        }
+    }
+
+    /// Resolve the live resident CUDA device pointer of `handle` with ZERO copy (for `DeviceDirect`).
+    #[cfg(feature = "cuda")]
+    pub(crate) fn cuda_device_ptr(
+        &self,
+        handle: &DeviceTensorId,
+        expected_desc: &TensorDesc,
+        expected_len: usize,
+    ) -> Result<CuDevicePtr, ExecError> {
+        self.validate_handle(
+            handle,
+            Some(expected_desc),
+            Some(expected_len as u64),
+            "cuda_device_ptr",
+        )?;
+        let entry = self.entries.get(&handle.id).expect("validated");
+        match &entry.backing {
+            TensorBacking::CudaDevice(buf) => Ok(buf.ptr()),
+            TensorBacking::HostRamTier { .. } => Err(ExecError::Backend {
+                context: "cuda_device_ptr".to_owned(),
+                detail: "HostRamTier tensor cannot be bound via DeviceDirect".to_owned(),
+            }),
+            TensorBacking::CpuResident(_) => Err(ExecError::Unsupported {
+                context: "cuda_device_ptr".to_owned(),
+                detail: "CPU-resident tensor cannot be bound via DeviceDirect".to_owned(),
             }),
         }
     }

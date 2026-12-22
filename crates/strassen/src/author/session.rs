@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::author::llm::{CachedKvLayer, CachedPrefixEntry, LlmPrefixCache, LlmPrefixQuery};
+use crate::author::llm::{CachedPrefixEntry, LlmPrefixCache, LlmPrefixQuery};
 use crate::author::net::{AuthorError, AuthorResult};
 use crate::author::pipeline::{ComputeHost, ComputeOutcome, RequestSpec, compile_plan_for};
 use crate::author::weights::{AdapterOverlay, CheckpointWeightStore};
@@ -676,7 +676,7 @@ impl AuthorSession {
     pub(crate) fn lookup_llm_prefix(
         &mut self,
         query: &LlmPrefixQuery,
-    ) -> Option<(usize, Vec<CachedKvLayer>)> {
+    ) -> Option<crate::author::llm::CachedPrefixHit> {
         self.llm_prefix_cache.lookup_best(query)
     }
 

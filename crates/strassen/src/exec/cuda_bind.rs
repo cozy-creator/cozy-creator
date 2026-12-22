@@ -80,6 +80,8 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "cuda_backend::kv_attention" | "cuda_backend::kv_attention_causal" => {
             (OpTag::KvAttention, HALF)
         }
+        "cuda_backend::delta_net" => (OpTag::DeltaNet, DENSE),
+        "cuda_backend::gdn_decay_gate" => (OpTag::GdnDecayGate, DENSE),
         "cuda_backend::masked_sdpa_dense"
         | "cuda_backend::masked_sdpa_causal"
         | "cuda_backend::masked_sdpa_block" => (OpTag::MaskedAttention, DENSE),
@@ -1446,12 +1448,20 @@ fn check_operands(
         }
         OpKind::WeightConst { weight } => {
             arity(ins, outs, 0, 1)?;
-            // The launch copies the output's bytes straight from the weight.
-            check_weight(
-                weight,
-                outs[0].dtype,
-                outs[0].numel().map_err(|e| e.to_string())?,
-            )
+            let numel = outs[0].numel().map_err(|e| e.to_string())?;
+            let w_dt = match weight.encoding {
+                WeightEncoding::F32 => Some(DType::F32),
+                WeightEncoding::Bf16 => Some(DType::Bf16),
+                WeightEncoding::F16 => Some(DType::Fp16),
+                _ => None,
+            };
+            if let Some(src_dt) = w_dt
+                && matches!(outs[0].dtype, DType::F32 | DType::Bf16 | DType::Fp16)
+            {
+                check_weight(weight, src_dt, numel)
+            } else {
+                check_weight(weight, outs[0].dtype, numel)
+            }
         }
         OpKind::Permute { dims: order } => {
             arity(ins, outs, 1, 1)?;
@@ -1951,14 +1961,24 @@ fn check_operands(
             shaped(outs[0], Some(&expect), ins[0].dtype, "gather_rows output")
         }
         OpKind::RopePos {
-            head_dim, rot_dim, ..
+            head_dim,
+            rot_dim,
+            vision,
+            ..
         } => {
             arity(ins, outs, 2, 1)?;
             let [_, s, _, hd] = bshd(ins[0], "x")?;
             same(ins[0], outs[0], "rope_pos output")?;
             ensure(
-                hd == *head_dim && *rot_dim <= hd && rot_dim % 2 == 0,
-                || format!("rope_pos invalid head_dim={head_dim}, rot_dim={rot_dim}, x_hd={hd}"),
+                hd == *head_dim
+                    && *rot_dim <= hd
+                    && rot_dim % 2 == 0
+                    && (!*vision || *rot_dim == hd / 2),
+                || {
+                    format!(
+                        "rope_pos invalid head_dim={head_dim}, rot_dim={rot_dim}, vision={vision}, x_hd={hd}"
+                    )
+                },
             )?;
             ensure(
                 ins[1].dtype == DType::I32 && (ins[1].shape == [s] || ins[1].shape == [4, s]),
@@ -1978,12 +1998,13 @@ fn check_operands(
             sliding_window,
             has_prefix,
             has_new_kv,
+            has_kv_len,
             ..
         } => {
             ensure(sliding_window.is_none(), || {
                 "CUDA kv_attention sliding_window is not yet supported on this backend".to_owned()
             })?;
-            let expected_ins = match (*has_prefix, *has_new_kv) {
+            let base_ins = match (*has_prefix, *has_new_kv) {
                 (false, true) => 4,
                 (true, true) => 7,
                 (true, false) => 5,
@@ -1991,6 +2012,7 @@ fn check_operands(
                     return Err("kv_attention requires prefix KV or new KV".to_owned());
                 }
             };
+            let expected_ins = base_ins + usize::from(*has_kv_len);
             arity(ins, outs, expected_ins, 1)?;
             let [b, _, h, hd] = bshd(ins[0], "q")?;
             same(ins[0], outs[0], "kv_attention output vs q")?;
@@ -2047,9 +2069,85 @@ fn check_operands(
                     || "kv_attention valid_q_len must be 1-element I64".to_owned(),
                 )?;
             }
+            if *has_kv_len {
+                let kvlen = ins[base_ins];
+                ensure(
+                    kvlen.dtype == DType::I32 && kvlen.numel().ok() == Some(1),
+                    || "kv_attention kv_len must be 1-element I32".to_owned(),
+                )?;
+            }
             ensure(has_workspace, || {
                 "kv_attention requires a prepared workspace".to_owned()
             })
+        }
+        OpKind::DeltaNet {
+            num_k_heads,
+            num_v_heads,
+            head_dim,
+            has_state_in,
+        } => {
+            let expected_ins = if *has_state_in { 7 } else { 6 };
+            arity(ins, outs, expected_ins, 2)?;
+            let [b, s, hk, d] = bshd(ins[0], "q")?;
+            same(ins[0], ins[1], "k vs q")?;
+            let [vb, vs, hv, vd] = bshd(ins[2], "v")?;
+            ensure(
+                (b, hk, d) == (1, *num_k_heads, *head_dim)
+                    && (vb, vs, hv, vd) == (b, s, *num_v_heads, *head_dim)
+                    && *num_k_heads > 0
+                    && *num_v_heads > 0
+                    && num_v_heads.is_multiple_of(*num_k_heads)
+                    && matches!(*head_dim, 16 | 32 | 64 | 128)
+                    && ins[2].dtype == ins[0].dtype
+                    && ins[3].shape == [b, s, hv]
+                    && ins[4].shape == [b, s, hv]
+                    && ins[3].dtype == ins[0].dtype
+                    && ins[4].dtype == ins[0].dtype,
+                || {
+                    format!(
+                        "delta_net invalid inputs q={:?} v={:?} gate={:?} beta={:?}",
+                        ins[0].shape, ins[2].shape, ins[3].shape, ins[4].shape
+                    )
+                },
+            )?;
+            let valid_idx = if *has_state_in {
+                let st = ins[5];
+                ensure(
+                    st.dtype == DType::F32 && st.shape == [b, hv, d, d],
+                    || format!("delta_net state_in must be F32 [{b}, {hv}, {d}, {d}], got {:?} {}", st.shape, st.dtype),
+                )?;
+                6
+            } else {
+                5
+            };
+            let vlen = ins[valid_idx];
+            ensure(
+                vlen.dtype == DType::I64 && vlen.numel().ok() == Some(1),
+                || "delta_net valid_rows must be 1-element I64".to_owned(),
+            )?;
+            same(ins[2], outs[0], "delta_net output y vs v")?;
+            shaped(outs[1], Some(&[b, hv, d, d]), DType::F32, "delta_net state_out")
+        }
+        OpKind::GdnDecayGate {
+            num_v_heads,
+            a_log,
+            dt_bias,
+        } => {
+            arity(ins, outs, 1, 1)?;
+            same(ins[0], outs[0], "gdn_decay_gate output")?;
+            ensure(
+                ins[0].shape.last().copied() == Some(*num_v_heads),
+                || format!("gdn_decay_gate last dim {:?} != num_v_heads={num_v_heads}", ins[0].shape),
+            )?;
+            ensure(
+                a_log.encoding.is_dense() && dt_bias.encoding.is_dense(),
+                || "gdn_decay_gate weights must be dense float".to_owned(),
+            )?;
+            ensure(
+                a_log.bytes == (*num_v_heads as u64) * a_log.encoding.device_bytes(&[1]).unwrap_or(0)
+                    && dt_bias.bytes == (*num_v_heads as u64) * dt_bias.encoding.device_bytes(&[1]).unwrap_or(0),
+                || format!("gdn_decay_gate weight byte lengths do not match num_v_heads={num_v_heads}"),
+            )
         }
         // Slice and concat bounds are refused at record time by `Net`; markers and transfers
         // touch no operands.

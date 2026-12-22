@@ -1207,6 +1207,8 @@ pub enum ElementwiseOp {
     },
     /// Multiply tensor `a` by 1-element scalar tensor `b` (bound data, zero graph literal).
     ScaleBy,
+    /// Numerically stable `softplus(x) = ln(1 + exp(x))` (`cr-445` M3 Qwen3.5 GDN).
+    Softplus,
 }
 
 /// Normalization kind for explicit compound [`OpKind::Modulate`] and [`OpKind::ModulateLinear`]
@@ -1288,6 +1290,8 @@ pub enum OpTag {
     GatherRows,
     RopePos,
     KvAttention,
+    DeltaNet,
+    GdnDecayGate,
     TimestepEmbedding,
     Tap,
 }
@@ -1348,6 +1352,8 @@ impl OpTag {
         Self::GatherRows,
         Self::RopePos,
         Self::KvAttention,
+        Self::DeltaNet,
+        Self::GdnDecayGate,
         Self::TimestepEmbedding,
         Self::Tap,
     ];
@@ -1408,6 +1414,8 @@ impl OpTag {
             Self::GatherRows => "gather_rows",
             Self::RopePos => "rope_pos",
             Self::KvAttention => "kv_attention",
+            Self::DeltaNet => "delta_net",
+            Self::GdnDecayGate => "gdn_decay_gate",
             Self::TimestepEmbedding => "timestep_embedding",
             Self::Tap => "tap",
         }
@@ -1705,13 +1713,15 @@ pub enum OpKind {
     GatherRows {
         axis: usize,
     },
-    /// Position-indexed RoPE / NeoX / M-RoPE (`inputs = [x, pos]`, `cr-445`).
+    /// Position-indexed RoPE / NeoX / M-RoPE / 2D Vision RoPE (`inputs = [x, pos]`, `cr-445`).
     RopePos {
         head_dim: usize,
         rot_dim: usize,
         interleaved: bool,
         theta: CanonicalF32,
         sections: [i32; 4],
+        #[serde(default)]
+        vision: bool,
     },
     /// Cached / variable-length causal or sliding-window attention (`cr-445`).
     KvAttention {
@@ -1723,6 +1733,25 @@ pub enum OpKind {
         sliding_window: Option<u32>,
         has_prefix: bool,
         has_new_kv: bool,
+        #[serde(default)]
+        has_kv_len: bool,
+        #[serde(default)]
+        scatter_into_prefix: bool,
+    },
+    /// Gated DeltaNet linear-time recurrence (`inputs = [q, k, v, gate, beta, (state_in?), valid_rows]`,
+    /// `outputs = [y, state_out]`, `cr-445` M3 Qwen3.5).
+    DeltaNet {
+        num_k_heads: usize,
+        num_v_heads: usize,
+        head_dim: usize,
+        has_state_in: bool,
+    },
+    /// Fused HF Qwen3.5 GDN log-decay gate `g = -exp(clamp(a_log, -20, 20)) * softplus(alpha + dt_bias)`
+    /// (`inputs = [alpha]`, `weights = (a_log, dt_bias)`, `cr-445` M3).
+    GdnDecayGate {
+        num_v_heads: usize,
+        a_log: WeightRef,
+        dt_bias: WeightRef,
     },
     /// Sinusoidal timestep embedding (`API-REVISION.md` §3, spec §1 `TimeEmbed::FLUX`).
     TimestepEmbedding {
@@ -1796,6 +1825,8 @@ impl OpKind {
             Self::GatherRows { .. } => OpTag::GatherRows,
             Self::RopePos { .. } => OpTag::RopePos,
             Self::KvAttention { .. } => OpTag::KvAttention,
+            Self::DeltaNet { .. } => OpTag::DeltaNet,
+            Self::GdnDecayGate { .. } => OpTag::GdnDecayGate,
             Self::TimestepEmbedding { .. } => OpTag::TimestepEmbedding,
             Self::Tap { .. } => OpTag::Tap,
         }
@@ -1818,6 +1849,7 @@ impl OpKind {
             | Self::BatchNorm2d { weight, .. }
             | Self::DeformConv2d { weight, .. } => Some(weight),
             Self::ScaleSoftmaxRows { scales } => scales.as_ref(),
+            Self::GdnDecayGate { a_log, .. } => Some(a_log),
             Self::QkNormRope { q_weight, .. } => Some(q_weight),
             Self::Moe {
                 expert_weights,
@@ -1864,6 +1896,7 @@ impl OpKind {
             | Self::GatherRows { .. }
             | Self::RopePos { .. }
             | Self::KvAttention { .. }
+            | Self::DeltaNet { .. }
             | Self::TimestepEmbedding { .. }
             | Self::Tap { .. } => None,
         }
@@ -1934,6 +1967,10 @@ impl OpKind {
                 out.push(q_weight);
                 out.push(k_weight);
             }
+            Self::GdnDecayGate { a_log, dt_bias, .. } => {
+                out.push(a_log);
+                out.push(dt_bias);
+            }
             Self::WeightH2D { weight, .. }
             | Self::WeightConst { weight }
             | Self::Embedding { weight, .. } => out.push(weight),
@@ -1993,6 +2030,7 @@ impl OpKind {
             | Self::GatherRows { .. }
             | Self::RopePos { .. }
             | Self::KvAttention { .. }
+            | Self::DeltaNet { .. }
             | Self::TimestepEmbedding { .. }
             | Self::Tap { .. } => {}
         }
@@ -2061,7 +2099,9 @@ impl OpKind {
             | Self::Embedding { .. }
             | Self::GatherRows { .. }
             | Self::RopePos { .. }
-            | Self::KvAttention { .. } => false,
+            | Self::KvAttention { .. }
+            | Self::DeltaNet { .. }
+            | Self::GdnDecayGate { .. } => false,
         }
     }
 }
@@ -2520,6 +2560,7 @@ impl CanonicalHasher {
                     self.write_u32(max.to_bits());
                 }
                 ElementwiseOp::ScaleBy => self.write_u8(13),
+                ElementwiseOp::Softplus => self.write_u8(14),
             },
             OpKind::Cast { target } => self.write_str(target.as_str()),
             OpKind::Reshape { target_shape } => {
@@ -2781,6 +2822,7 @@ impl CanonicalHasher {
                 interleaved,
                 theta,
                 sections,
+                vision,
             } => {
                 self.write_usize(*head_dim);
                 self.write_usize(*rot_dim);
@@ -2789,6 +2831,7 @@ impl CanonicalHasher {
                 for &s in sections {
                     self.write_u32(s as u32);
                 }
+                self.write_u8(u8::from(*vision));
             }
             OpKind::KvAttention {
                 heads,
@@ -2799,6 +2842,8 @@ impl CanonicalHasher {
                 sliding_window,
                 has_prefix,
                 has_new_kv,
+                has_kv_len,
+                scatter_into_prefix,
             } => {
                 self.write_usize(*heads);
                 self.write_usize(*kv_heads);
@@ -2828,6 +2873,28 @@ impl CanonicalHasher {
                 }
                 self.write_u8(u8::from(*has_prefix));
                 self.write_u8(u8::from(*has_new_kv));
+                self.write_u8(u8::from(*has_kv_len));
+                self.write_u8(u8::from(*scatter_into_prefix));
+            }
+            OpKind::DeltaNet {
+                num_k_heads,
+                num_v_heads,
+                head_dim,
+                has_state_in,
+            } => {
+                self.write_usize(*num_k_heads);
+                self.write_usize(*num_v_heads);
+                self.write_usize(*head_dim);
+                self.write_u8(u8::from(*has_state_in));
+            }
+            OpKind::GdnDecayGate {
+                num_v_heads,
+                a_log,
+                dt_bias,
+            } => {
+                self.write_usize(*num_v_heads);
+                self.write_weight_ref(a_log);
+                self.write_weight_ref(dt_bias);
             }
             OpKind::TimestepEmbedding {
                 dim,
