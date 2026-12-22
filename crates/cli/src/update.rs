@@ -17,11 +17,10 @@ use crate::{Context, machine::Adopted};
 #[derive(clap::Args, Debug)]
 pub(crate) struct Args {
     /// Release to install. Without a version, update to the latest release; an older one is installed only when named.
-    /// With `--sidecars`, optionally pin a Strassen release tag or version (e.g. `strassen-v0.1.0`).
     version: Option<String>,
-    /// Install or refresh local GPU runtime sidecars (per-SM CUDA kernels, cozy-llama,
-    /// or Apple Metal shaders) instead of updating the cozy binary.
-    #[arg(long)]
+    /// Install or refresh local GPU runtime sidecars (per-SM CUDA kernels, CUDA runtime
+    /// libraries, or Apple Metal shaders) pinned by this cozy binary instead of updating it.
+    #[arg(long, conflicts_with = "version")]
     sidecars: bool,
     /// Dev-only: install the latest rolling RC prerelease build (e.g. `rc-0.29.0`). Omit TAG to follow the open RC.
     #[arg(
@@ -65,22 +64,17 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
         return Ok(ExitCode::SUCCESS);
     }
     if args.sidecars {
-        update_sidecars(ctx, args.version.as_deref()).await?;
+        update_sidecars(ctx).await?;
         return Ok(ExitCode::SUCCESS);
     }
     update(ctx, args.version.as_deref()).await?;
     Ok(ExitCode::SUCCESS)
 }
 
-/// `cozy update --sidecars [TAG]`: verifies and atomically installs/refreshes local GPU sidecars
-/// via Calcifer (`POST /v1/sidecars/provision`), sharing Engine's single sidecar installer and lock.
-async fn update_sidecars(ctx: &Context, wanted: Option<&str>) -> Result<(), Error> {
-    let opts = api::sidecars::ProvisionOptions {
-        target_tag: wanted.map(str::to_owned),
-        hub_origin: Some(ctx.hub().as_str().to_owned()),
-        force: true,
-        dev: ctx.config.dev,
-    };
+/// `cozy update --sidecars`: verifies and atomically installs/refreshes local GPU sidecars via
+/// Calcifer (`POST /v1/sidecars/provision`), sharing Engine's single sidecar installer and lock.
+async fn update_sidecars(ctx: &Context) -> Result<(), Error> {
+    let opts = api::sidecars::ProvisionOptions { force: true };
     crate::output::say(ctx, "checking and installing local GPU sidecars...");
     let outcome: api::sidecars::ProvisionOutcome = ctx
         .calcifer()
@@ -102,34 +96,25 @@ async fn update_sidecars(ctx: &Context, wanted: Option<&str>) -> Result<(), Erro
             );
         }
         api::sidecars::ProvisionStatus::UpToDate => {
-            if let Some(tag) = outcome.release_tag.as_deref() {
-                println!("local GPU sidecars are up to date ({tag})");
-            } else {
-                println!("local GPU sidecars are up to date");
-            }
+            println!("local GPU sidecars are up to date");
             if !outcome.unavailable_sm_arches.is_empty() {
-                let tag = outcome.release_tag.as_deref().unwrap_or("Strassen release");
                 crate::output::warn(&format!(
-                    "no prebuilt CUDA kernel sidecar published in {tag} for: {}",
+                    "no prebuilt CUDA kernel sidecar pinned for: {}",
                     outcome.unavailable_sm_arches.join(", ")
                 ));
             }
         }
         api::sidecars::ProvisionStatus::Installed => {
-            let tag = outcome.release_tag.as_deref().unwrap_or("Strassen release");
             println!(
-                "installed local GPU sidecars ({tag}): {}",
+                "installed local GPU sidecars: {}",
                 outcome.installed_items.join(", ")
             );
             if let Some(dir) = outcome.lib_dir.as_deref() {
                 println!("  path: {}", dir.display());
             }
-            if let Some(signer) = outcome.signer.as_deref() {
-                println!("  signed by {signer}");
-            }
             if !outcome.unavailable_sm_arches.is_empty() {
                 crate::output::warn(&format!(
-                    "no prebuilt CUDA kernel sidecar published in {tag} for: {}",
+                    "no prebuilt CUDA kernel sidecar pinned for: {}",
                     outcome.unavailable_sm_arches.join(", ")
                 ));
             }
@@ -142,14 +127,12 @@ fn sidecars_json_document(outcome: &api::sidecars::ProvisionOutcome) -> serde_js
     serde_json::json!({
         "status": outcome.status,
         "changed": outcome.status == api::sidecars::ProvisionStatus::Installed,
-        "release_tag": outcome.release_tag,
         "backend": outcome.backend,
         "bin_dir": outcome.bin_dir,
         "lib_dir": outcome.lib_dir,
         "installed_items": outcome.installed_items,
         "unavailable_sm_arches": outcome.unavailable_sm_arches,
         "unsupported_sm_arches": outcome.unsupported_sm_arches,
-        "signer": outcome.signer,
         "note": outcome.note,
     })
 }
@@ -635,14 +618,12 @@ mod tests {
     fn sidecars_json_document_reports_changed_flag_accurately() {
         let no_gpu = api::sidecars::ProvisionOutcome {
             status: api::sidecars::ProvisionStatus::NoGpu,
-            release_tag: None,
             backend: None,
             bin_dir: None,
             lib_dir: None,
             installed_items: vec![],
             unavailable_sm_arches: vec![],
             unsupported_sm_arches: vec![],
-            signer: None,
             note: Some("no local GPU".into()),
         };
         let doc = sidecars_json_document(&no_gpu);
@@ -651,20 +632,17 @@ mod tests {
 
         let installed = api::sidecars::ProvisionOutcome {
             status: api::sidecars::ProvisionStatus::Installed,
-            release_tag: Some("strassen-v0.1.0".into()),
             backend: Some(api::sidecars::GpuBackend::Cuda(vec!["sm89".into()])),
             bin_dir: Some(PathBuf::from("/home/u/.cozy/bin")),
             lib_dir: Some(PathBuf::from("/home/u/.cozy/bin")),
             installed_items: vec!["libstrassen_kernels_sm89.so".into(), "libvarena.so".into()],
             unavailable_sm_arches: vec![],
             unsupported_sm_arches: vec![],
-            signer: Some("strassen-publish.yaml".into()),
             note: None,
         };
         let doc = sidecars_json_document(&installed);
         assert_eq!(doc["status"], "installed");
         assert_eq!(doc["changed"], true);
-        assert_eq!(doc["release_tag"], "strassen-v0.1.0");
     }
 
     #[test]

@@ -9,7 +9,6 @@ use serde_json::Value;
 use strassen::engine::Engine;
 use strassen::{Error, Result};
 
-use crate::llm_client::SharedLlmClientCache;
 
 pub use executor_api::{
     INPUT_NOT_STAGED_CODE, StagedInputError, StagedInputs, parse_sha256_digest,
@@ -617,25 +616,19 @@ pub(crate) fn query_engine_free_vram(engine: &Engine) -> Option<u64> {
 
 /// Stage 1 non-evicting GPU ephemera trim prior to VAE decode: releases scratch slabs,
 /// CUDA Graph mempool, and completed/idle `varena` working slabs while preserving ALL resident
-/// DiT VMM weight pages, captured `StepGraph`s (`graph_scratch_generation`), and warm
-/// `cozy-llama` text encoders.
+/// DiT VMM weight pages and captured `StepGraph`s (`graph_scratch_generation`).
 pub(crate) fn release_engine_ephemera_only(engine: &Engine) {
     engine.release_ephemeral_buffers();
     let _ = engine.trim_device_graph_mempool();
     let _ = crate::gpu_residency::trim_gpu_fast(engine.device_ordinal());
 }
 
-/// Staged pre-VAE-decode / OOM-retry VRAM reclaim that avoids evicting warm `cozy-llama` TEs
-/// unless releasing DiT ephemera (Stage 1) and cuDNN scratch + DiT VMM weight pages (Stage 2)
-/// still leaves free VRAM below `min_free_bytes` (or `force_llm == true`).
-pub(crate) fn reclaim_vram_for_vae_decode(
-    engine: &Engine,
-    min_free_bytes: u64,
-    llm_cache: Option<&SharedLlmClientCache>,
-    force_llm: bool,
-) {
+/// Staged pre-VAE-decode / OOM-retry VRAM reclaim: releases DiT ephemera (Stage 1), then cuDNN
+/// scratch + DiT VMM weight pages (Stage 2) while free VRAM stays below `min_free_bytes` (or
+/// always, when `force == true`).
+pub(crate) fn reclaim_vram_for_vae_decode(engine: &Engine, min_free_bytes: u64, force: bool) {
     release_engine_ephemera_only(engine);
-    if !force_llm
+    if !force
         && let Some(free) = query_engine_free_vram(engine)
         && free >= min_free_bytes
     {
@@ -650,28 +643,10 @@ pub(crate) fn reclaim_vram_for_vae_decode(
         if dev >= 0 {
             if min_free_bytes > 0 {
                 let _ = crate::gpu_residency::ensure_free_vram(dev, min_free_bytes);
-            } else if force_llm {
+            } else if force {
                 let _ = crate::gpu_residency::reclaim_device_vram(dev);
             }
-            if !force_llm
-                && let Some(free) = query_engine_free_vram(engine)
-                && free >= min_free_bytes
-            {
-                return;
-            }
-            if let Some(cache) = llm_cache {
-                let threshold = if force_llm {
-                    0
-                } else {
-                    crate::llm_client::SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES
-                };
-                let _ = cache.reclaim_idle_if_above(dev, threshold, force_llm);
-            }
         }
-    }
-    #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
-    {
-        let _ = (force_llm, llm_cache);
     }
 }
 

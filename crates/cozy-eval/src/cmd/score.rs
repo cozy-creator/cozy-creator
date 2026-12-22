@@ -22,7 +22,7 @@ use cozy_eval::metrics::video::{
     DEFAULT_VIDEO_KEYFRAMES, VideoEvalConfig, compute_video_face_id_report_multi_ref,
     evaluate_video_file, paired_video_psnr, save_filmstrip_png,
 };
-use cozy_eval::metrics::vlm_judge::{CozyLlamaJudge, VieScoreJudge, VlmBatchItem, VlmBatchMedia};
+use cozy_eval::metrics::vlm_judge::{VieScoreJudge, VlmBatchItem, VlmBatchMedia, VlmJudgeBackend};
 use cozy_eval::protocols::{
     EvalProtocolMode, compute_protocol_reports, grade_dpg_item, grade_geneval_item, grade_ocr_item,
     parse_protocol_modes,
@@ -70,12 +70,6 @@ pub(crate) struct ScoreArgs {
     tracks: Option<String>,
     #[command(flatten)]
     vlm: VlmBackendArgs,
-    /// Path to the `cozy` binary (used with `--vlm-machine`).
-    #[arg(long, default_value = "cozy")]
-    cozy_bin: PathBuf,
-    /// Isolated scratch Cozy project directory for `--vlm-machine` (defaults to `<temp_dir>/cozy_eval_vlm_proj`).
-    #[arg(long)]
-    project_dir: Option<PathBuf>,
     /// Model name sent to `--vlm-url`.
     #[arg(long, default_value = "Qwen/Qwen2.5-VL-7B-Instruct")]
     vlm_model: String,
@@ -235,7 +229,7 @@ struct PendingVlmJob<'a> {
 }
 
 fn flush_vlm_batch(
-    judge: &VieScoreJudge<CozyLlamaJudge>,
+    judge: &VieScoreJudge<Box<dyn VlmJudgeBackend>>,
     pending: &mut Vec<PendingVlmJob<'_>>,
     rows: &mut [ItemEvalScore],
     thresholds: &GateThresholds,
@@ -367,9 +361,7 @@ impl ScoreArgs {
                 validate_target_label(&model)?;
             }
         }
-        let vlm_backend =
-            self.vlm
-                .connect(self.cozy_bin, self.project_dir, self.vlm_model, None)?;
+        let vlm_backend = self.vlm.connect(false, &self.vlm_model)?;
         let vlm_judge = vlm_backend.map(|b| VieScoreJudge::new(b).with_preset(parsed_vlm_preset));
         let (suite, ds_dir) = self.suite.load()?;
         let parsed_tracks = resolve_tracks_for_suite(self.tracks.as_deref(), &suite)?;

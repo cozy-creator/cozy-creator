@@ -1,4 +1,4 @@
-//! On-demand local GPU kernel sidecar & legacy runtime detection and resolution (`cr-404`).
+//! On-demand local GPU kernel sidecar and CUDA runtime library detection and resolution (`cr-404`).
 //!
 //! Used by `cozy doctor`, `cozy doctor --install-gpu`, `cozy update`, and Engine boot to inspect
 //! and provision native GPU sidecars without requiring the CUDA Toolkit:
@@ -6,8 +6,7 @@
 //!   (`libstrassen_kernels_sm{arch}.so` / `.dll`) or macOS Apple Silicon Metal shader library
 //!   (`strassen_kernels_apple.metallib`), pinned by exact SHA-256 + `SIDECAR_SCHEMA_HASH` inside
 //!   every shipped `cozy` binary.
-//! - **Legacy Runtime Track (`// LEGACY(cr-401)`):** `cozy-llama` + `libllama`/`libggml-*`/`libmtmd`
-//!   + CUDA/cuDNN redistrib runtime libs until `cr-401` deletes `crates/llm`.
+//! - **CUDA runtime libraries:** CUDA/cuDNN redistributable runtime libs (bundled or system).
 //!
 //! Security & durability invariants:
 //! - CPU-only hosts perform zero network calls and zero downloads.
@@ -148,16 +147,6 @@ pub struct SidecarDirs {
 }
 
 impl SidecarDirs {
-    pub fn all_bin_dirs(&self) -> Vec<&Path> {
-        let mut dirs: Vec<&Path> = vec![self.bin_dir.as_path()];
-        for dir in &self.extra_bin_dirs {
-            if !dirs.contains(&dir.as_path()) {
-                dirs.push(dir.as_path());
-            }
-        }
-        dirs
-    }
-
     pub fn all_lib_dirs(&self) -> Vec<&Path> {
         let mut dirs: Vec<&Path> = vec![self.lib_dir.as_path()];
         if self.bin_dir != self.lib_dir {
@@ -628,8 +617,6 @@ fn resolve_strassen_lib_dir(bin_dir: &Path) -> PathBuf {
         let has_strassen_lib = |dir: &Path| {
             dir.join("libvarena.so").is_file()
                 || dir.join("libvarena.dylib").is_file()
-                || dir.join("libllama.so").is_file()
-                || dir.join("libllama.dylib").is_file()
                 || dir.join(STRASSEN_APPLE_METALLIB).is_file()
         };
         if split.is_dir() && (has_strassen_lib(&split) || !has_strassen_lib(&flat)) {
@@ -722,14 +709,13 @@ pub fn has_versioned_so_major(dirs: &[&Path], soname: &str) -> bool {
 /// Checks whether all required native sidecars for `(target, backend)` are installed.
 ///
 /// The Strassen runtime is embedded inside `cozy` (`cozy __cozy_runtime`, `cl-1359`), so only
-/// native GPU sidecars (`cozy-llama` + llama/ggml libs, bundled or system CUDA/cuDNN runtime libs,
-/// or Apple `.metallib`, and the matching per-SM CUDA kernel library) are required.
+/// native GPU sidecars (bundled or system CUDA/cuDNN runtime libs, or Apple `.metallib`, and the
+/// matching per-SM CUDA kernel library) are required.
 pub fn check_completeness_with(
     dirs: &SidecarDirs,
     target: &str,
     backend: &GpuBackend,
 ) -> CompletenessReport {
-    let bin_dirs = dirs.all_bin_dirs();
     let lib_dirs = dirs.all_lib_dirs();
     let sys_cuda_dirs = if cfg!(test) {
         Vec::new()
@@ -748,14 +734,6 @@ pub fn check_completeness_with(
 
     match target {
         "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" => {
-            if !has_any_file(&bin_dirs, &["cozy-llama"]) {
-                missing_runtime.push("cozy-llama".to_owned());
-            }
-            for lib in ["libllama", "libggml", "libggml-cuda"] {
-                if !has_shared_lib_prefix(&lib_dirs, lib, ".so") {
-                    missing_runtime.push(format!("{lib}.so"));
-                }
-            }
             for soname in [
                 "libcudart.so.13",
                 "libcublas.so.13",
@@ -768,13 +746,7 @@ pub fn check_completeness_with(
             }
         }
         "x86_64-pc-windows-msvc" => {
-            if !has_any_file(&bin_dirs, &["cozy-llama.exe"]) {
-                missing_runtime.push("cozy-llama.exe".to_owned());
-            }
             for dll in [
-                "llama.dll",
-                "ggml.dll",
-                "ggml-cuda.dll",
                 "cublasLt64_13.dll",
                 "cublas64_13.dll",
                 "cudart64_13.dll",
@@ -787,19 +759,8 @@ pub fn check_completeness_with(
                 missing_runtime.push("cudnn64_9.dll".to_owned());
             }
         }
-        // LEGACY(cr-401): Apple Silicon `cozy-llama` + Metal llama dylibs.
-        // Universal `strassen_kernels_apple.metallib` is tracked orthogonally in the kernel
-        // sidecars track (`missing_sm_arches` key `"apple"`).
-        "aarch64-apple-darwin" => {
-            if !has_any_file(&bin_dirs, &["cozy-llama"]) {
-                missing_runtime.push("cozy-llama".to_owned());
-            }
-            for lib in ["libllama", "libggml"] {
-                if !has_shared_lib_prefix(&lib_dirs, lib, ".dylib") {
-                    missing_runtime.push(format!("{lib}.dylib"));
-                }
-            }
-        }
+        // Apple Silicon needs only the universal `strassen_kernels_apple.metallib`, tracked in
+        // the kernel sidecars track (`missing_sm_arches` key `"apple"`).
         _ => {}
     }
 
@@ -856,58 +817,13 @@ fn has_any_file(dirs: &[&Path], names: &[&str]) -> bool {
     false
 }
 
-fn has_shared_lib_prefix(dirs: &[&Path], prefix: &str, ext: &str) -> bool {
-    let exact = format!("{prefix}{ext}");
-    let dot_prefix = format!("{prefix}.");
-    for dir in dirs {
-        if dir.join(&exact).is_file() {
-            return true;
-        }
-        let Ok(entries) = fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(name) = entry.file_name().into_string() else {
-                continue;
-            };
-            let matches = match ext {
-                ".so" => {
-                    name == exact
-                        || name
-                            .strip_prefix(&format!("{prefix}.so."))
-                            .is_some_and(|ver| {
-                                !ver.is_empty()
-                                    && ver.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-                            })
-                }
-                ".dylib" => {
-                    name == exact || (name.starts_with(&dot_prefix) && name.ends_with(".dylib"))
-                }
-                _ => name == exact,
-            };
-            if matches && entry.path().is_file() {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 /// Options controlling explicit local GPU sidecar installation / refresh (`POST /v1/sidecars/provision`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProvisionOptions {
-    /// Optional explicit Strassen release tag or version (e.g. `strassen-v0.1.0` or `0.1.0`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub target_tag: Option<String>,
-    /// Optional TensorHub origin for `GET /v1/software` version lookup.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hub_origin: Option<String>,
-    /// When true, also re-check installed sidecars against the resolved release and upgrade
-    /// any whose digest changed (used by `cozy update --sidecars`).
+    /// When true, also re-check installed sidecars against the compiled-in pins and upgrade any
+    /// whose digest changed (used by `cozy update --sidecars`).
     pub force: bool,
-    /// Whether this build / config tracks RC/dev releases.
-    pub dev: bool,
 }
 
 /// Outcome classification for CLI / JSON rendering.
@@ -924,8 +840,6 @@ pub enum ProvisionStatus {
 pub struct ProvisionOutcome {
     pub status: ProvisionStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub release_tag: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<GpuBackend>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bin_dir: Option<PathBuf>,
@@ -937,8 +851,6 @@ pub struct ProvisionOutcome {
     pub unavailable_sm_arches: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unsupported_sm_arches: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
@@ -1038,26 +950,10 @@ mod tests {
             assert!(!empty.is_complete(), "{target}");
             assert!(!empty.missing_runtime_items.contains(&"cozy-runtime".into()), "{target}");
             assert!(!empty.missing_runtime_items.contains(&"libvarena.so".into()), "{target}");
-            assert!(empty.missing_runtime_items.contains(&"cozy-llama".into()), "{target}");
-            assert!(empty.missing_runtime_items.contains(&"libllama.so".into()), "{target}");
-            assert!(empty.missing_runtime_items.contains(&"libggml.so".into()), "{target}");
-            assert!(empty.missing_runtime_items.contains(&"libggml-cuda.so".into()), "{target}");
+            assert!(empty.missing_runtime_items.contains(&"libcudnn.so.9".into()), "{target}");
             assert_eq!(empty.missing_sm_arches, vec!["sm89".to_owned()], "{target}");
 
-            // Legacy `cozy-llm` alone does NOT satisfy completeness (cr-361).
-            fs::write(dir.path().join("cozy-llm"), b"legacy").unwrap();
-            assert!(
-                check_completeness_with(&dirs, target, &sm89)
-                    .missing_runtime_items
-                    .contains(&"cozy-llama".into()),
-                "{target}"
-            );
-
             for file in [
-                "cozy-llama",
-                "libllama.so.0",
-                "libggml.so.0",
-                "libggml-cuda.so.0",
                 "libcudart.so.13",
                 "libcublas.so.13",
                 "libcublasLt.so.13",
@@ -1078,14 +974,12 @@ mod tests {
 
         let outcome = ProvisionOutcome {
             status: ProvisionStatus::UpToDate,
-            release_tag: None,
             backend: Some(GpuBackend::Cuda(vec!["sm89".into()])),
             bin_dir: None,
             lib_dir: Some(PathBuf::from("/tmp/sidecars")),
             installed_items: Vec::new(),
             unavailable_sm_arches: Vec::new(),
             unsupported_sm_arches: Vec::new(),
-            signer: None,
             note: None,
         };
         let encoded = serde_json::to_string(&outcome).unwrap();

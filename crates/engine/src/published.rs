@@ -1,7 +1,7 @@
 //! Published packages and their models, prepared from a Hub by name (th-245) and reused:
 //! held installations and anonymous model resolutions avoid Hub reads. Capability-backed model
 //! reads verify their current root authority before reusing local bytes. Every package runs
-//! natively via Strassen (`cozy-runtime`) or `cozy-llama`/`cozy-llm` with zero Python and zero `uv`.
+//! natively via Strassen (`cozy-runtime`) with zero Python and zero `uv`.
 use crate::{
     stored,
     gpu_service::{Plan, Pool, ModelGrant},
@@ -1147,8 +1147,8 @@ impl Publisher {
             .find(|dir| dir.join(CARD).is_file())
     }
 
-    /// The installation alias of `release` when executed by a native Rust binary (`cozy-runtime` /
-    /// `cozy-llama`): keyed by native executor binary.
+    /// The installation alias of `release` when executed by a native Rust binary (`cozy-runtime`):
+    /// keyed by native executor binary.
     fn native_release_alias(
         &self,
         request: &Request,
@@ -1403,7 +1403,7 @@ impl Publisher {
             false => request.release.clone(),
         };
         // Read the card first so Hub-published or controller-pushed `.wasm` releases route straight
-        // to `install_wasm` without requiring native binaries (`cozy-llama` / Strassen runtime).
+        // to `install_wasm` without requiring the native Strassen runtime.
         let card = self.card(service, actor, request, &release, &catalog)?;
         if card.wasm.is_some() {
             return self.install_wasm(service, actor, request, &release, card, job);
@@ -1627,7 +1627,7 @@ impl Publisher {
     }
 
     /// Zero-`uv`, zero-Python installation fast path for packages served by native Rust executors
-    /// (`cozy-runtime` / `cozy-llm`). Skips PyTorch base installation, wheel downloads, `uv venv`,
+    /// (`cozy-runtime`). Skips PyTorch base installation, wheel downloads, `uv venv`,
     /// `uv sync`, and Python runtime description completely.
     #[allow(clippy::too_many_arguments)]
     fn install_native(
@@ -2972,7 +2972,7 @@ fn publish_generation(dir: &Path, record: &Value) -> Result<(), Failure> {
 }
 
 /// Write an atomic zero-`uv`, zero-Python generation directory for a native Rust executor
-/// (`cozy-runtime` / `cozy-llm`). Only the atomic `generation.json` rename makes it resolvable by
+/// (`cozy-runtime`). Only the atomic `generation.json` rename makes it resolvable by
 /// [`crate::catalog::Catalog::resolve`].
 pub(crate) fn publish_native_generation(
     generations: &Path,
@@ -3602,7 +3602,7 @@ fn installation_supports_multi_gpu_group(
     }
 }
 
-/// Installation alias for a native Rust executor (`cozy-runtime` / `cozy-llm`) at `(origin, package, release)`.
+/// Installation alias for a native Rust executor (`cozy-runtime`) at `(origin, package, release)`.
 /// Versioned as `native-v1:` so stale cached native installations are invalidated for both pinned
 /// and unpinned requests.
 fn native_release_alias_for(

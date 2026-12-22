@@ -6,7 +6,7 @@
 //! `recipe` name) against the source checkpoint's components and tensor keys, runs TensorFS's
 //! pure-Rust quantizer (Strassen `int8.convrot`, `fp8.rowwise`, `nvfp4`, `w4a8.convrot` for
 //! DiT/UNet components; native `ggml.q8_0`, `ggml.q4_k`, `ggml.q5_k`, `ggml.q6_k` via
-//! `ggml-ref/1` for `cozy-llama` LLMs, VLMs, text encoders, and prompt expanders), writes
+//! `ggml-ref/1` for LLMs, VLMs, text encoders, and prompt expanders), writes
 //! `metadata.provenance`, commits the resulting local tree in the machine's TensorFS store, and
 //! returns the tree digest for `Request::CheckpointItem` publication.
 
@@ -90,17 +90,17 @@ pub struct QuantizeOutput {
     pub cancelled: bool,
 }
 
-/// Standalone `cozy-llama`-only recipe model classes that must always use native `ggml.*`
+/// LLM-only recipe model classes that must always use native `ggml.*`
 /// encodings (`ggml.q8_0` / `ggml.q4_k`), never Strassen `int8.convrot`, `fp8.rowwise`, `nvfp4`,
 /// or `w4a8.convrot`.
-fn is_cozy_llama_model_class(class: &str) -> bool {
+fn is_llm_model_class(class: &str) -> bool {
     matches!(
         class,
         "VisionLM" | "Captioner" | "Upsampler" | "H3ImagePE" | "H3TextEncoder"
     )
 }
 
-fn is_cozy_llama_arch_tag(tag: &str) -> bool {
+fn is_llm_arch_tag(tag: &str) -> bool {
     matches!(
         tag,
         "Qwen2_5_VLForConditionalGeneration"
@@ -158,9 +158,9 @@ fn is_cozy_llama_arch_tag(tag: &str) -> bool {
     )
 }
 
-/// Whether `comp` is a `cozy-llama`-only LLM/VLM/text-encoder component (as opposed to a native
+/// Whether `comp` is an LLM/VLM/text-encoder component (as opposed to a native
 /// Strassen DiT, UNet, VAE, CLIP, HiDream-O1, or Hunyuan-Image-3 component).
-fn is_cozy_llama_component(comp: &Component) -> bool {
+fn is_llm_component(comp: &Component) -> bool {
     // HiDream-O1 is a pure-Strassen unified diffusion model whose checkpoint component reuses
     // HuggingFace's `Qwen3VLForConditionalGeneration` class name; detect it via its diffusion keys.
     if comp.tensors().iter().any(|t| {
@@ -177,7 +177,7 @@ fn is_cozy_llama_component(comp: &Component) -> bool {
     if cls.library == "cozy" && cls.name == "ggml" {
         return true;
     }
-    if is_cozy_llama_arch_tag(&cls.name) {
+    if is_llm_arch_tag(&cls.name) {
         return true;
     }
     let cfg = comp.config();
@@ -188,7 +188,7 @@ fn is_cozy_llama_component(comp: &Component) -> bool {
             arches
                 .iter()
                 .filter_map(JsonValue::as_str)
-                .any(is_cozy_llama_arch_tag)
+                .any(is_llm_arch_tag)
         })
     {
         return true;
@@ -196,14 +196,14 @@ fn is_cozy_llama_component(comp: &Component) -> bool {
     if cfg
         .get("model_type")
         .and_then(JsonValue::as_str)
-        .is_some_and(is_cozy_llama_arch_tag)
+        .is_some_and(is_llm_arch_tag)
     {
         return true;
     }
     cfg.get("text_config")
         .and_then(|v| v.get("model_type"))
         .and_then(JsonValue::as_str)
-        .is_some_and(is_cozy_llama_arch_tag)
+        .is_some_and(is_llm_arch_tag)
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -252,24 +252,24 @@ struct QuantizationPlan {
     output_precision: String,
 }
 
-fn check_cozy_llama_recipe_policy(
+fn check_llm_recipe_policy(
     entry: &RecipeEntry,
     default_scheme: &SchemeSpec,
     overrides: &[SchemeSpec],
 ) -> Result<(), String> {
-    if !is_cozy_llama_model_class(&entry.model.class) {
+    if !is_llm_model_class(&entry.model.class) {
         return Ok(());
     }
     if !default_scheme.is_ggml() {
         return Err(format!(
-            "recipe {:?} targets cozy-llama model class {:?} with non-ggml encoding {:?}; use ggml.q8_0 or ggml.q4_k",
+            "recipe {:?} targets LLM model class {:?} with non-ggml encoding {:?}; use ggml.q8_0 or ggml.q4_k",
             entry.name, entry.model.class, default_scheme.encoding.scheme
         ));
     }
     for ov in overrides {
         if !ov.is_ggml() {
             return Err(format!(
-                "recipe {:?} targets cozy-llama model class {:?} with non-ggml override encoding {:?}; use ggml.q8_0 or ggml.q4_k",
+                "recipe {:?} targets LLM model class {:?} with non-ggml override encoding {:?}; use ggml.q8_0 or ggml.q4_k",
                 entry.name, entry.model.class, ov.encoding.scheme
             ));
         }
@@ -309,7 +309,7 @@ fn native_recipe(entry: RecipeEntry) -> Result<NativeRecipe, String> {
         .iter()
         .map(|ov| parse(&ov.encoding))
         .collect::<Result<Vec<_>, _>>()?;
-    check_cozy_llama_recipe_policy(&entry, &default_scheme, &overrides)?;
+    check_llm_recipe_policy(&entry, &default_scheme, &overrides)?;
     // For "preserve" the source dtype is immaterial to validation. Selection
     // resolves the actual output dtype against each tensor in the checkpoint.
     tensorfs_tools::quantize::resolve_output_dtype(
@@ -444,13 +444,13 @@ fn select_for_recipe(
             require_all_components: false,
         },
         |comp, tensor, scheme| {
-            let comp_is_cozy_llama =
-                entry.model.class != "HiDreamO1" && is_cozy_llama_component(comp);
-            if comp_is_cozy_llama && !scheme.is_ggml() {
+            let comp_is_llm =
+                entry.model.class != "HiDreamO1" && is_llm_component(comp);
+            if comp_is_llm && !scheme.is_ggml() {
                 return tensorfs::failure::fail(
                     Kind::Invalid,
                     format!(
-                        "recipe {:?} would encode cozy-llama component {:?} ({}) tensor {:?} with non-ggml scheme {:?}; use ggml.q8_0 or ggml.q4_k",
+                        "recipe {:?} would encode LLM component {:?} ({}) tensor {:?} with non-ggml scheme {:?}; use ggml.q8_0 or ggml.q4_k",
                         entry.name,
                         comp.name(),
                         comp.cls().name,
@@ -1494,8 +1494,8 @@ mod tests {
     }
 
     #[test]
-    fn refuses_non_ggml_recipe_on_cozy_llama_models_and_components() {
-        // 1. Standalone cozy-llama model class with legacy int8.convrot / nvfp4 / w4a8.convrot /
+    fn refuses_non_ggml_recipe_on_llm_models_and_components() {
+        // 1. LLM model class with legacy int8.convrot / nvfp4 / w4a8.convrot /
         //    fp8.rowwise is refused early in `validate_request`.
         for (lane, enc) in [
             ("int8", "int8.convrot"),
@@ -1590,9 +1590,9 @@ mod tests {
         let candidates = compatible_recipes(Some(&mixed_legacy_iface), &req).unwrap();
         let err = pick_recipe(&ckpt, candidates, &req)
             .err()
-            .expect("non-ggml encoding on cozy-llama text_encoder must be refused");
+            .expect("non-ggml encoding on an LLM text_encoder must be refused");
         assert!(
-            err.contains("cozy-llama component") && err.contains("ggml.q8_0"),
+            err.contains("LLM component") && err.contains("ggml.q8_0"),
             "unexpected refusal message: {err}"
         );
     }
@@ -1613,7 +1613,7 @@ mod tests {
         .unwrap();
 
         // 1. Real HiDream-O1 layout: `Qwen3VLForConditionalGeneration` + diffusion keys
-        //    (`model.x_embedder.proj1.weight`, etc.) must not be treated as a cozy-llama component.
+        //    (`model.x_embedder.proj1.weight`, etc.) must not be treated as an LLM component.
         let hidream_ckpt = rt.block_on(async {
             let mut w = open_writer(&client, WriterOptions::default()).unwrap();
             {
@@ -1639,8 +1639,8 @@ mod tests {
             w.commit().await.unwrap()
         });
         assert!(
-            !is_cozy_llama_component(hidream_ckpt.component("model").unwrap()),
-            "HiDream-O1 component carrying diffusion keys must not be classified as cozy-llama"
+            !is_llm_component(hidream_ckpt.component("model").unwrap()),
+            "HiDream-O1 component carrying diffusion keys must not be classified as an LLM"
         );
 
         // 2. Minimal synthetic checkpoint without diffusion keys still succeeds via

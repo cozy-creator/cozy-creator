@@ -10,8 +10,6 @@ use std::{collections::BTreeMap, path::PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-mod llm_host;
-pub use llm_host::{LlmHostShortfall, admit_llm_offload};
 mod cuda_fault;
 pub use cuda_fault::{
     CUDA_CONTEXT_POISONED_CODE, frame_cuda_poisoned_reason, is_frame_cuda_poisoned,
@@ -31,7 +29,7 @@ pub const MAX_FRAME: usize = 256 * 1024 * 1024;
 
 /// Third-party environment variable names that Engine's launch seal imposes on an executor and
 /// verifies in its `hello` reply (`Hello::sealed`). Cozy's own paths (`--home`, `--kernel-cache`,
-/// `--tensorfs-store`, `--local-origins`, `--sidecar`, `--metallib`, `--llm-bin`) pass on argv.
+/// `--tensorfs-store`, `--local-origins`, `--sidecar`, `--metallib`) pass on argv.
 pub const SEALED_ENV_NAMES: &[&str] = &[
     "CUDA_VISIBLE_DEVICES",
     "CUDA_DEVICE_ORDER",
@@ -832,19 +830,14 @@ pub enum ResidencyTier {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ResidentModel {
-    /// Construction key as Engine passed it in `Load::construction` (or a runtime-owned sidecar
-    /// key such as `"sidecar-llm:<digest>"` when `checkpoints` is populated).
+    /// Construction key as Engine passed it in `Load::construction`.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub construction: String,
     /// Physical GPU ordinal (within this executor's visible CUDA devices) holding this entry.
     pub gpu: u32,
     /// Authoritative residency tier (`gpu`, `ram`, or `cold`).
     pub tier: ResidencyTier,
-    /// Optional checkpoint manifest digests (`sha256:<hex>`) for models loaded outside Engine's
-    /// `Load` plan (e.g., `cozy-llama` sidecar text encoders / VLMs warm on a GPU).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub checkpoints: Vec<String>,
-    /// True when the executor unloaded the construction handle (e.g. `cozy-llama` `Map(Ram)` into
+    /// True when the executor unloaded the construction handle (`Map(Ram)` into
     /// `pinned_host_cache`), so Engine must send `Command::Load` again before invoking it while
     /// still advertising its Host-RAM residency tier.
     #[serde(skip_serializing_if = "is_false")]
@@ -1469,8 +1462,10 @@ pub enum Request {
     ChildPoll(ChildPoll),
     ChildCancel(ChildCancel),
     ChildForget(ChildForget),
-    /// A deviceless root's GPUs end (`Context.release_gpus()`).
+    /// A parent releasing its GPU lane/grant while parked awaiting a child (`cr-444` Spec #5).
     GpuRelease(GpuRelease),
+    /// A parent reacquiring its previously released GPU lane/grant after a child wait resumes.
+    GpuReacquire(GpuReacquire),
     /// A hint about a future call: Engine may prepare its weights.
     ModelPrefetch(ModelPrefetch),
     /// A model this call reads now: Engine fetches what of it isn't here before every other download, and answers once
@@ -1532,9 +1527,17 @@ pub struct ChildForget {
     pub call_index: u64,
 }
 
-/// A deviceless root giving up its GPUs; it has no fields.
+/// A parent giving up its GPU lane/grant while suspended awaiting a child; it has no fields.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct GpuRelease {}
+
+/// Reacquire a parent GPU grant previously released via [`GpuRelease`] (`cr-444` Spec #5).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GpuReacquire {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub grant_token: String,
+}
 
 /// A future call's callee and its model choices, for Engine to prepare.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1641,6 +1644,7 @@ impl Request {
             "child_cancel" => Request::ChildCancel(one(fields)?),
             "child_forget" => Request::ChildForget(one(fields)?),
             "gpu_release" => Request::GpuRelease(one(fields)?),
+            "gpu_reacquire" => Request::GpuReacquire(one(fields)?),
             "model_prefetch" => Request::ModelPrefetch(one(fields)?),
             "model_need" => Request::ModelNeed(one(fields)?),
             "publish" => Request::Publish(one(fields)?),
@@ -2331,34 +2335,24 @@ mod tests {
         .expect("decode empty snapshot");
         assert_eq!(empty.resident_models, Some(vec![]));
 
-        // Full multi-GPU snapshot round-trips every tier, checkpoint list, and `needs_load`.
+        // Full multi-GPU snapshot round-trips every tier and `needs_load`.
         let entries = vec![
             ResidentModel {
                 construction: "gpu-h3".into(),
                 gpu: 0,
                 tier: ResidencyTier::Gpu,
-                checkpoints: vec![],
                 needs_load: false,
             },
             ResidentModel {
                 construction: "gpu-qwen".into(),
                 gpu: 1,
                 tier: ResidencyTier::Ram,
-                checkpoints: vec![],
                 needs_load: true,
             },
             ResidentModel {
                 construction: "gpu-flux".into(),
                 gpu: 0,
                 tier: ResidencyTier::Cold,
-                checkpoints: vec![],
-                needs_load: false,
-            },
-            ResidentModel {
-                construction: "sidecar-llm:sha256:abc".into(),
-                gpu: 1,
-                tier: ResidencyTier::Gpu,
-                checkpoints: vec!["sha256:abc".into()],
                 needs_load: false,
             },
         ];

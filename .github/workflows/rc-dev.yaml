@@ -20,13 +20,6 @@ on:
           - linux-x86_64
           - all
         default: linux-x86_64
-      llama_mode:
-        description: "cozy-llama build mode: 'rc-dev' (Linux x86_64) or 'release' (all 4 platforms dry-run)"
-        type: choice
-        options:
-          - rc-dev
-          - release
-        default: rc-dev
 
 # Split job-level concurrency (xs-259): superseded `changed` / `build` jobs cancel immediately so
 # pushes never queue behind obsolete builds, while `publish` stays strictly serialized with
@@ -220,21 +213,6 @@ jobs:
     uses: ./.github/workflows/_build-kernels.yaml
     with:
       platform_set: ${{ inputs.platform_set || 'linux-x86_64' }}
-      sha: ${{ github.sha }}
-
-  # Hash-cached `cozy-llama` builder/publisher onto `strassen-rc-dev` (retained while D3 keeps
-  # `cozy-llama` in service; skips in ~10s whenever `cozy-llm`'s crate closure is unchanged).
-  # Passing `llama_mode=release` via `workflow_dispatch` runs an all-4-platform dry-run (empty tag).
-  llama:
-    needs: changed
-    permissions:
-      contents: write
-      attestations: write
-      id-token: write
-      actions: read
-    uses: ./.github/workflows/_build-llama.yaml
-    with:
-      mode: ${{ inputs.llama_mode || 'rc-dev' }}
       sha: ${{ github.sha }}
 
   build:

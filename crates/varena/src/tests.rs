@@ -1388,10 +1388,10 @@ fn var047_external_vram_nccl_comm_debit_reduces_admission_and_credit_restores() 
     assert_eq!(mgr.usable_capacity_bytes(), 16 * MIB);
     assert_eq!(mgr.free_bytes(), 16 * MIB);
 
-    // Debit 6 MiB for an NCCL communicator + 2 MiB for ModuleCode + 2 MiB for InProcessLlmGrant.
+    // Debit 6 MiB for an NCCL communicator + 2 MiB for ModuleCode + 2 MiB for GraphExec.
     mgr.debit_external_vram(ExternalVramKind::NcclComm, 100, (6 * MIB) as u64);
     mgr.debit_external_vram(ExternalVramKind::ModuleCode, 1, (2 * MIB) as u64);
-    mgr.debit_external_vram(ExternalVramKind::InProcessLlmGrant, 0, (2 * MIB) as u64);
+    mgr.debit_external_vram(ExternalVramKind::GraphExec, 0, (2 * MIB) as u64);
 
     assert_eq!(mgr.external_vram_bytes(), 10 * MIB);
     assert_eq!(mgr.usable_capacity_bytes(), 6 * MIB);
@@ -2668,25 +2668,25 @@ fn p1_shared_gpu_foreign_pressure_reclaims_own_idle_weights_first_and_evicting_g
     }
 }
 
-/// Wrapper backend with configurable pre-existing external VRAM at `open()` (e.g. a `cozy-llama`
-/// sidecar already holding 8 GiB before the first diffusion `Engine` opens `GpuMemoryManager`).
+/// Wrapper backend with configurable pre-existing external VRAM at `open()` (e.g. another
+/// process already holding 8 GiB before the first diffusion `Engine` opens `GpuMemoryManager`).
 struct PreexistingExternalBackend {
     inner: MockBackend,
     open_free_bytes: usize,
-    live_external_llm_bytes: AtomicUsize,
+    live_external_bytes: AtomicUsize,
 }
 
 impl PreexistingExternalBackend {
-    fn new(total_bytes: usize, ctx_overhead: usize, preexisting_llm_bytes: usize) -> Self {
+    fn new(total_bytes: usize, ctx_overhead: usize, preexisting_bytes: usize) -> Self {
         Self {
             inner: MockBackend::new(0, total_bytes, ctx_overhead),
-            open_free_bytes: total_bytes.saturating_sub(preexisting_llm_bytes),
-            live_external_llm_bytes: AtomicUsize::new(preexisting_llm_bytes),
+            open_free_bytes: total_bytes.saturating_sub(preexisting_bytes),
+            live_external_bytes: AtomicUsize::new(preexisting_bytes),
         }
     }
 
-    fn set_live_external_llm_bytes(&self, bytes: usize) {
-        self.live_external_llm_bytes.store(bytes, Ordering::Release);
+    fn set_live_external_bytes(&self, bytes: usize) {
+        self.live_external_bytes.store(bytes, Ordering::Release);
     }
 }
 
@@ -2759,7 +2759,7 @@ impl crate::backend::VmmBackend for PreexistingExternalBackend {
     }
     fn mem_info(&self) -> Result<(usize, usize)> {
         let (inner_free, total) = self.inner.mem_info()?;
-        let ext = self.live_external_llm_bytes.load(Ordering::Acquire);
+        let ext = self.live_external_bytes.load(Ordering::Acquire);
         Ok((inner_free.saturating_sub(ext), total))
     }
     fn nvml_free_bytes(&self) -> Option<u64> {
@@ -2883,8 +2883,8 @@ fn finding4_and_finding9_warm_lease_release_and_continuous_ensure_mapped_leased(
 }
 
 #[test]
-fn finding6_effective_ceiling_no_double_subtraction_and_recovers_on_llm_exit() {
-    // 1. Dedicated 24 GiB GPU with pre-existing `cozy-llama` holding 8 GiB at `open()`:
+fn finding6_effective_ceiling_no_double_subtraction_and_recovers_on_external_exit() {
+    // 1. Dedicated 24 GiB GPU with a pre-existing external process holding 8 GiB at `open()`:
     {
         let backend = Arc::new(PreexistingExternalBackend::new(
             24 * GIB,
@@ -2894,21 +2894,20 @@ fn finding6_effective_ceiling_no_double_subtraction_and_recovers_on_llm_exit() {
         let mgr = GpuMemoryManager::with_backend(backend.clone());
         let slack0 = FALLBACK_PHYSICAL_RESERVE_BYTES;
 
-        // Before `update_llm_residency` debits `InProcessLlmGrant`:
+        // Before the pre-existing allocation is debited as own external VRAM:
         // `nvml_free_at_open == 16 GiB`, `LibraryBaseline == 250 MiB`.
         assert_eq!(mgr.usable_capacity_bytes(), 16 * GIB - slack0 - 250 * MIB);
 
-        // `update_llm_residency` debits the pre-existing 8 GiB LLM under `InProcessLlmGrant`:
-        // MUST NOT double-subtract down to 8 GiB!
-        mgr.debit_external_vram(ExternalVramKind::InProcessLlmGrant, 0, (8 * GIB) as u64);
+        // Debiting the pre-existing 8 GiB as own external VRAM MUST NOT double-subtract down to 8 GiB!
+        mgr.debit_external_vram(ExternalVramKind::NcclComm, 0, (8 * GIB) as u64);
         assert_eq!(
             mgr.usable_capacity_bytes(),
             16 * GIB - slack0 - 250 * MIB,
-            "pre-existing external LLM MUST NOT be subtracted twice"
+            "pre-existing external VRAM MUST NOT be subtracted twice"
         );
 
         // `measure_baseline_overhead` after eager cuBLAS/cuDNN (+150 MiB -> 400 MiB total)
-        // must still measure exact 400 MiB even with pre-existing LLM already debited!
+        // must still measure exact 400 MiB even with the pre-existing allocation already debited!
         backend.inner.set_extra_driver_used_bytes(150 * MIB);
         let measured = mgr.measure_baseline_overhead();
         assert_eq!(measured, 400 * MIB);
@@ -2917,17 +2916,17 @@ fn finding6_effective_ceiling_no_double_subtraction_and_recovers_on_llm_exit() {
             16 * GIB - MEASURED_BASELINE_SLACK_BYTES - 400 * MIB
         );
 
-        // Explicit `--vram-cap 12 GiB` covers whole Cozy footprint (`usable + LLM + baseline + slack == 12 GiB`):
+        // Explicit `--vram-cap 12 GiB` covers whole Cozy footprint (`usable + external + baseline + slack == 12 GiB`):
         mgr.set_vram_cap(Some(12 * GIB));
         assert_eq!(
             mgr.usable_capacity_bytes(),
             12 * GIB - MEASURED_BASELINE_SLACK_BYTES - 8 * GIB - 400 * MIB
         );
 
-        // Sidecar exits and `credit_external_vram(InProcessLlmGrant, 0)` runs:
+        // The allocation is freed and `credit_external_vram(NcclComm, 0)` runs:
         // Under 12 GiB cap, recovers full 8 GiB up to 12 GiB cap!
-        backend.set_live_external_llm_bytes(0);
-        let credited = mgr.credit_external_vram(ExternalVramKind::InProcessLlmGrant, 0);
+        backend.set_live_external_bytes(0);
+        let credited = mgr.credit_external_vram(ExternalVramKind::NcclComm, 0);
         assert_eq!(credited, (8 * GIB) as u64);
         assert_eq!(
             mgr.usable_capacity_bytes(),
@@ -2948,14 +2947,14 @@ fn finding6_effective_ceiling_no_double_subtraction_and_recovers_on_llm_exit() {
         let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
         assert_eq!(mgr.usable_capacity_bytes(), 16 * GIB);
         let epoch_before = mgr.room_epoch();
-        backend.set_live_external_llm_bytes(0);
+        backend.set_live_external_bytes(0);
         assert_eq!(mgr.free_bytes(), 24 * GIB);
         assert_eq!(mgr.usable_capacity_bytes(), 24 * GIB);
         assert!(mgr.room_epoch() > epoch_before);
     }
 
-    // 3. Shared GPU with pre-existing Xorg (1 GiB) + pre-existing LLM (8 GiB):
-    //    debiting LLM removes double-subtraction while preserving Xorg exclusion AND post-open
+    // 3. Shared GPU with pre-existing Xorg (1 GiB) + pre-existing external allocation (8 GiB):
+    //    debiting it removes double-subtraction while preserving Xorg exclusion AND post-open
     //    `Error::ForeignMemoryPressure` semantics!
     {
         let backend = Arc::new(PreexistingExternalBackend::new(24 * GIB, 0, 9 * GIB));
@@ -2963,13 +2962,13 @@ fn finding6_effective_ceiling_no_double_subtraction_and_recovers_on_llm_exit() {
         mgr.set_shared(true);
         assert_eq!(mgr.usable_capacity_bytes(), 15 * GIB);
 
-        // Debit 8 GiB LLM -> only 1 GiB (Xorg) remains unaccounted; usable stays 15 GiB!
-        mgr.debit_external_vram(ExternalVramKind::InProcessLlmGrant, 0, (8 * GIB) as u64);
+        // Debit 8 GiB -> only 1 GiB (Xorg) remains unaccounted; usable stays 15 GiB!
+        mgr.debit_external_vram(ExternalVramKind::NcclComm, 0, (8 * GIB) as u64);
         assert_eq!(mgr.usable_capacity_bytes(), 15 * GIB);
 
-        // LLM exits (only 1 GiB Xorg remains live) -> usable recovers to 23 GiB!
-        backend.set_live_external_llm_bytes(1 * GIB);
-        mgr.credit_external_vram(ExternalVramKind::InProcessLlmGrant, 0);
+        // The allocation is freed (only 1 GiB Xorg remains live) -> usable recovers to 23 GiB!
+        backend.set_live_external_bytes(1 * GIB);
+        mgr.credit_external_vram(ExternalVramKind::NcclComm, 0);
         assert_eq!(mgr.usable_capacity_bytes(), 23 * GIB);
 
         // Post-open foreign surge (22 GiB foreign -> only 1 GiB driver free) MUST NOT shrink
@@ -3431,7 +3430,7 @@ fn prefix_pin_50_block_cyclic_scan_eliminates_belady_thrash_and_reuses_warm() {
 #[test]
 fn full_resident_32_blocks_zero_evictions_cold_and_warm_even_after_external_vram_frees() {
     // Reproduces the 32 GB RTX 5090 Qwen-Image-2 bug (`drv_peak = 12.71 GiB`, >19 GiB free, yet
-    // 64 evictions!): a temporary external VRAM consumer (e.g. `cozy-llama` TE) latches
+    // 64 evictions!): a temporary external VRAM consumer (e.g. another process) latches
     // `unaccounted_external_bytes` when `free_bytes()` is queried, then frees its VRAM before the
     // 32-block FullResident model runs. `reserve_vram_with_reclaim_on_stream_for_region` MUST
     // refresh the device ceiling BEFORE running reclaim, yielding 0 evictions on cold & warm runs!

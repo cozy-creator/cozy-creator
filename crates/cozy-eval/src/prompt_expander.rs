@@ -81,11 +81,10 @@ use crate::metrics::video::{
     extract_video_data, probe_video_file, render_filmstrip,
 };
 use crate::metrics::vlm_judge::{
-    DEFAULT_COZY_VLM_BATCH_SIZE, DEFAULT_VLM_MAX_SIDE, DEFAULT_VLM_MAX_TOKENS,
-    MAX_COZY_RUN_BATCH_SIZE, VieScore, VieScoreJudge, VlmBatchItem, VlmBatchMedia, VlmImage,
-    VlmJudgeBackend, VlmRequest, VlmRubricPreset, build_pairwise_prompt_with_refs,
-    normalize_pair_for_arena, parse_pairwise_verdict, resize_for_vlm, strip_think_blocks,
-    truncate_chars,
+    DEFAULT_VLM_BATCH_SIZE, DEFAULT_VLM_MAX_SIDE, DEFAULT_VLM_MAX_TOKENS, MAX_VLM_BATCH_SIZE,
+    VieScore, VieScoreJudge, VlmBatchItem, VlmBatchMedia, VlmImage, VlmJudgeBackend, VlmRequest,
+    VlmRubricPreset, build_pairwise_prompt_with_refs, normalize_pair_for_arena,
+    parse_pairwise_verdict, resize_for_vlm, strip_think_blocks, truncate_chars,
 };
 use crate::protocols::{
     AbsenceItemResult, DpgItemResult, GenEvalItemResult, OcrItemResult, build_absence_prompt,
@@ -4862,7 +4861,7 @@ impl Default for PromptExpanderConfig {
             render_blind_sheets: false,
             vlm_preset: VlmRubricPreset::VieScore,
             vlm_max_side: DEFAULT_VLM_MAX_SIDE,
-            vlm_batch_size: DEFAULT_COZY_VLM_BATCH_SIZE,
+            vlm_batch_size: DEFAULT_VLM_BATCH_SIZE,
             video_cfg: VideoEvalConfig::default(),
             calcifer_client: None,
             git_sha: "unknown".to_owned(),
@@ -5497,7 +5496,7 @@ fn run_batched_vlm_scoring<B: VlmJudgeBackend>(
     metas: &[RecordEvalMeta<'_>],
     cfg: &PromptExpanderConfig,
 ) -> Result<()> {
-    let chunk_size = cfg.vlm_batch_size.clamp(1, MAX_COZY_RUN_BATCH_SIZE);
+    let chunk_size = cfg.vlm_batch_size.clamp(1, MAX_VLM_BATCH_SIZE);
     let judge = VieScoreJudge::new(backend)
         .with_preset(cfg.vlm_preset)
         .with_max_side(cfg.vlm_max_side);
@@ -8759,7 +8758,7 @@ mod tests {
         };
         let report = run_prompt_expander_benchmark_with_scorers::<
             CalciferRewriteHttpClient,
-            crate::metrics::vlm_judge::CozyLlamaJudge,
+            Box<dyn VlmJudgeBackend>,
         >(
             std::slice::from_ref(qwen),
             &[&item1, &item2],
@@ -9118,7 +9117,7 @@ mod tests {
         seed_control_arms(&cfg, qwen, &[&item1, &item2, &item3], &img_a_bytes);
         let report = run_prompt_expander_benchmark_with_scorers::<
             CalciferRewriteHttpClient,
-            crate::metrics::vlm_judge::CozyLlamaJudge,
+            Box<dyn VlmJudgeBackend>,
         >(
             std::slice::from_ref(qwen),
             &[&item1, &item2, &item3],
@@ -9339,7 +9338,7 @@ mod tests {
             dry_run: true,
             ..PromptExpanderConfig::default()
         };
-        let report = run_prompt_expander_benchmark::<MockRewriter, crate::metrics::vlm_judge::CozyLlamaJudge>(
+        let report = run_prompt_expander_benchmark::<MockRewriter, Box<dyn VlmJudgeBackend>>(
             &models,
             &items,
             &corpus.corpus_name,

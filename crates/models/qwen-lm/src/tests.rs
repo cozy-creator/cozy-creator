@@ -4427,9 +4427,7 @@ fn d3_defaults_require_proof() {
     for os in [crate::TargetPlatform::LinuxCuda, crate::TargetPlatform::WindowsCuda] {
         for arch in ["Sm89", "Sm90", "Sm120"] {
             let key = crate::QualificationKey { os, gpu_arch: arch.into(), ..d3_key() };
-            let d = selector.select(&key);
-            assert_eq!(d.backend, crate::LlmBackendChoice::CozyLlamaFallback);
-            assert!(!d.meets_d3_gate);
+            assert!(!selector.select(&key).meets_d3_gate);
         }
     }
 }
@@ -4509,7 +4507,7 @@ fn d3_native_llm_selector_policy_and_proof_promotion_gates() {
         change(&mut rejected);
         assert!(!rejected.meets_d3_cutover_gate());
     }
-    assert_eq!(selector.record_qualification_proof(&key, proof.clone()).unwrap(), LlmBackendChoice::NativeStrassen);
+    selector.record_qualification_proof(&key, proof.clone()).unwrap();
     assert!(selector.select(&key).meets_d3_gate);
     let mut dense = proof.clone();
     dense.baseline.mtp_enabled = false;
@@ -4538,20 +4536,17 @@ fn d3_native_llm_selector_policy_and_proof_promotion_gates() {
         QualificationKey { execution_impl: ExecutionImpl { mode: crate::DecodeStepMode::HostSyncMtp { draft_len: 2 }, ..key.execution_impl }, ..key.clone() },
     ] {
         assert!(selector.record_qualification_proof(&different, proof.clone()).is_err());
-        let d = selector.select(&different);
-        assert_eq!(d.backend, LlmBackendChoice::CozyLlamaFallback);
-        assert!(!d.meets_d3_gate);
+        assert!(!selector.select(&different).meets_d3_gate);
     }
 
     // Q2: changing ONLY external draft_identity invalidates prior D3 evidence!
     let draft_a = QualificationKey { draft_identity: Some(format!("sha256:{}", "a".repeat(64))), ..key.clone() };
     let mut proof_a = proof.clone();
     proof_a.baseline.key = draft_a.clone();
-    assert_eq!(selector.record_qualification_proof(&draft_a, proof_a.clone()).unwrap(), LlmBackendChoice::NativeStrassen);
+    selector.record_qualification_proof(&draft_a, proof_a.clone()).unwrap();
     assert!(selector.select(&draft_a).meets_d3_gate);
     let draft_b = QualificationKey { draft_identity: Some(format!("sha256:{}", "b".repeat(64))), ..draft_a.clone() };
     assert!(!selector.select(&draft_b).meets_d3_gate);
-    assert_eq!(selector.select(&draft_b).backend, LlmBackendChoice::CozyLlamaFallback);
     assert!(selector.record_qualification_proof(&draft_b, proof_a).is_err());
     // Empty or synthetic draft_identity must be rejected!
     for bad_draft in ["", "   ", "synthetic:draft"] {

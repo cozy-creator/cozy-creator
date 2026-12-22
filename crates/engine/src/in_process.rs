@@ -288,7 +288,6 @@ impl InProcessHost {
                 display_pace,
                 logs,
                 gpu_samples,
-                hub_url,
                 dev,
                 cuda_graph_replay_audit,
                 vault_enabled,
@@ -462,8 +461,6 @@ impl InProcessHost {
                     &updates,
                     &gpus,
                     &runtime_for_sidecars,
-                    Some(hub_url.as_str()),
-                    dev,
                     false,
                     false,
                 )
@@ -485,10 +482,6 @@ impl InProcessHost {
                         provisioned,
                     );
                 }
-                let llm_bin = crate::native_executor::NativeDiscovery::for_home(&grant.home)
-                    .llm_bin
-                    .ok()
-                    .flatten();
                 let gpu_cfg = serde_json::json!({
                     "devices": devices.join(","),
                     "inventory": gpus,
@@ -498,7 +491,6 @@ impl InProcessHost {
                     "display_pace": display_pace,
                     "environment": executor_env,
                     "sidecar_dir": sidecar_env.as_ref().map(|p| p.lib_dir.clone()),
-                    "llm_bin": llm_bin,
                     "host": {"mode": mode.name()},
                     "gpu_samples": gpu_samples,
                     "dev": dev,
@@ -522,8 +514,6 @@ impl InProcessHost {
                             Arc::clone(&updates),
                             gpus.clone(),
                             runtime_for_sidecars.clone(),
-                            Some(hub_url.clone()),
-                            dev,
                             false,
                             false,
                         ) {

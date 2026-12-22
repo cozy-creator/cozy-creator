@@ -139,7 +139,10 @@ pub use resize::{
     resize_lanczos_rgba8_premultiplied, restore_rgb_u8,
 };
 pub use tiling::{
-    CausalTemporalDecodePlan, CausalTemporalEncodePlan, CausalTemporalWindow, TileGridPlan,
-    TilePlan, blend_temporal_windows, centered_linear_ramp_weight, compute_tile_ranges,
-    linear_blend_weights, split_tiles_aligned, temporal_blend_weights,
+    CausalTemporalDecodePlan, CausalTemporalEncodePlan, CausalTemporalWindow, TileGrid2d,
+    TileGrid3d, TileGridPlan, TilePlan, TileRect2d, TileRect3d, accumulate_tile_nchw_f32,
+    blend_temporal_windows, centered_linear_ramp_weight, compute_tile_ranges,
+    extract_tile_nchw_f32, feather_ramp_1d, feather_weights_2d, feather_weights_3d,
+    linear_blend_weights, normalize_accumulated_nchw_f32, split_tiles_aligned,
+    temporal_blend_weights, tile_spans_1d,
 };

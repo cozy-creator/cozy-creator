@@ -6,29 +6,63 @@
 
 #![forbid(unsafe_code)]
 
+pub mod adapter_cache;
+mod cancel;
 pub mod check;
+pub mod cost_profile;
 pub mod cuda_backend;
 mod cuda_bind;
+pub mod dma_stage;
 pub mod executor;
 pub mod graph;
+pub mod graphlets;
 pub mod kernels;
+pub mod metric;
 pub mod planner;
+pub mod tensor_store;
+pub mod ulysses;
 
+pub use adapter_cache::{
+    BakedWeightCache, BakedWeightCacheStats, BakedWeightKey, DEFAULT_BAKED_WEIGHT_CACHE_BYTES,
+    DenseLoraGpuBakeHook, DenseWeightSpec, EngineDenseLoraGpuBaker, bake_dense_weight_bytes,
+    bake_int8_convrot_weight_bytes, bake_weight_bytes, compute_adapter_stack_digest,
+    compute_lora_set_digest, next_source_instance_id,
+};
+pub use cancel::with_request_cancellation;
 pub use check::{AliasHazard, CheckError, CheckReceipt, verify_schedule};
+pub use cost_profile::{
+    BlockCostEntry, COST_PROFILE_SCHEMA_VERSION, CostProfileSource, CostProfileStore,
+    DEFAULT_BLOCK_GROUP, DEFAULT_EMA_ALPHA, GpuCostProfile, GpuSkuKey, H2dTransferKind,
+    MAX_BLOCK_COMPUTE_MS, MAX_CACHED_FINGERPRINTS, MAX_H2D_GBPS, MIN_BLOCK_COMPUTE_MS,
+    MIN_H2D_GBPS, default_cost_profile_path,
+};
 pub use cuda_backend::{
-    CudaExecBackend, LiveBackendConfig, LiveBackendStats, LiveExecBackend, WeightByteSource,
+    CudaExecBackend, LiveBackendConfig, LiveBackendStats, LiveExecBackend, TapSink,
+    WeightByteSource,
+};
+pub use cuda_bind::bind_cuda_plan;
+pub use dma_stage::{
+    DEFAULT_PINNED_DMA_SLOT_BYTES, DmaUploadKind, DmaUploadOutcome, DmaUploadTelemetry,
+    HOST_PAGE_ALIGN_BYTES, MAX_PINNED_DMA_STAGE_BYTES, PINNED_DMA_RING_SLOTS, PinnedDmaConfig,
+    PinnedDmaRing,
 };
 pub use executor::{
     CpuFaultInjector, CpuRefBackend, ExecBackend, ExecError, ExecOutput, OomStepDownRunner,
-    StepDownAttempt, StepDownOutcome, StepDownReceipt, execute_plan,
+    StepDownAttempt, StepDownOutcome, StepDownReceipt, execute_plan, execute_plan_with_bindings,
 };
 pub use graph::{
-    Accumulation, AccumulationMask, Approximation, AttentionMask, AttentionParams, BlockId,
-    BlockSummary, CanonicalF32, Determinism, ElementwiseOp, GraphBuilder, GraphError,
-    GraphFingerprint, NodeId, OpGraph, OpKind, OpNode, OpTag, OperandQuant, OperandQuantMask,
-    PrecisionEffects, PrecisionMismatch, PrecisionReq, SlotId, Sparsity, SparsityMask, StateDecl,
-    StateId, StateKind, StateUse, TensorDesc, ValId, ValueInfo, WeightEncoding, WeightFidelity,
-    WeightFidelityMask, WeightRef,
+    Accumulation, AccumulationMask, Approximation, AttentionMask, AttentionParams, AttnBiasKind,
+    AttnExtraMeta, AttnSegKind, BlockId, BlockSummary, CanonicalF32, Determinism, ElementwiseOp,
+    GateMode, GraphBuilder, GraphError, GraphFingerprint, NodeId, NormKind, OpGraph, OpKind,
+    OpNode, OpTag, OperandQuant, OperandQuantMask, PrecisionEffects, PrecisionMismatch,
+    PrecisionReq, QUANT_PART_ALIGN, QuantLayout, QuantPart, SlotId, Sparsity, SparsityMask,
+    StateDecl, StateId, StateKind, StateUse, TensorDesc, ValId, ValueInfo, WeightEncoding,
+    WeightFidelity, WeightFidelityMask, WeightRef, staged_weights_bytes,
+};
+pub use graphlets::{
+    DEFAULT_GRAPHLET_CACHE_CAP, GraphletKey, ScheduleSegment, digest_pinned_vas,
+    digest_plan_layout, digest_ring_slot_vas, digest_staged_offsets,
+    partition_schedule_into_segments,
 };
 pub use kernels::{
     CandidateRejection, DTypeMask, EncodingMatch, ExecTarget, HeadDimConstraint, KERNEL_TABLE,
@@ -36,10 +70,20 @@ pub use kernels::{
     resolve_workspaces, select_kernel, select_kernel_from_table, select_kernels_for_graph,
     select_kernels_for_graph_with_table,
 };
+pub use metric::{NumericDiff, checked_diff_f32, checked_exact_bytes, checked_max_abs_diff_f32};
 pub use planner::{
     ArenaLayout, ArenaSlice, CompiledPlan, DEFAULT_TENSOR_ALIGN_BYTES, EventId, HardwareBudget,
-    PlanLadder, ResidencyMode, ScheduleOp, SlotRef, StreamKind, VMM_PAGE_GRANULARITY_BYTES,
-    VmmHandleRole, VmmReservation, align_up_checked, aligned_offset_from_base, allocate_arena,
-    allocate_arena_with_base, compile_plan_ladder, compile_plan_ladder_prepared,
-    plan_residency_ladder, round_vmm_window,
+    HostRamTierPlan, PlanLadder, ResidencyMode, ScheduleOp, SlotRef, StreamKind,
+    VMM_PAGE_GRANULARITY_BYTES, VmmHandleRole, VmmReservation, align_up_checked,
+    aligned_offset_from_base, allocate_arena, allocate_arena_with_base, compile_plan_ladder,
+    compile_plan_ladder_prepared, plan_persistent_tensor_host_ram_tier, plan_residency_ladder,
+    round_vmm_window,
+};
+pub use tensor_store::{
+    BoundExecOutput, BoundOutputValue, DeviceTensorId, DeviceTensorStore, ExecInput,
+    ExecOutputBinding, SliceUndoRegion, StateSlot, StateSlotId,
+};
+pub use ulysses::{
+    MAX_CACHED_ULYSSES_WORKSPACES, RankSegmentSlice, SequenceSegment, UlyssesCollectiveKind,
+    UlyssesCollectiveOp, UlyssesGraphPlan, UlyssesRankConfig, UlyssesShardPlan, plan_graph_ulysses,
 };

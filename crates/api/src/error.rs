@@ -2,6 +2,7 @@
 //! the CLI's `--json` output and its exit code. A run that ends failed is an answer, not a
 //! refusal. `kind` is the class a program branches on;
 //! `code` is the stable specific name (`idempotency_conflict`, `machine_not_found`).
+pub use cozy_plugin_spec::LlmUnavailable;
 use serde::{Deserialize, Serialize};
 
 /// Process exit codes shared by the CLI and documented for scripts and agents.

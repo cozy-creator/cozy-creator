@@ -11,7 +11,6 @@ on:
       - 'crates/strassen-kernels/scripts/build_metallib.sh'
       - 'crates/strassen-kernels/UPSTREAM-PINS.toml'
       - 'crates/strassen-kernels/TOOLCHAIN-PINS.toml'
-      - 'crates/llm/llama.pin'
       - '.github/workflows/metal-kernels.yaml'
   push:
     branches:
@@ -21,7 +20,6 @@ on:
       - 'crates/strassen-kernels/scripts/build_metallib.sh'
       - 'crates/strassen-kernels/UPSTREAM-PINS.toml'
       - 'crates/strassen-kernels/TOOLCHAIN-PINS.toml'
-      - 'crates/llm/llama.pin'
       - '.github/workflows/metal-kernels.yaml'
   workflow_dispatch:
 
@@ -52,11 +50,6 @@ jobs:
             echo "::error::[pins.llama_cpp].commit in crates/strassen-kernels/UPSTREAM-PINS.toml must pin a 40-hex SHA (got '${llama_cpp_ref:-<missing>}')"
             exit 1
           fi
-          llama_pin_commit="$(sed -nE 's/^[[:space:]]*commit=([0-9a-fA-F]{40})[[:space:]]*$/\1/p' crates/llm/llama.pin | head -n 1 | tr 'A-F' 'a-f')"
-          if [ "$llama_pin_commit" != "$llama_cpp_ref" ]; then
-            echo "::error::UPSTREAM-PINS.toml [pins.llama_cpp].commit ($llama_cpp_ref) != crates/llm/llama.pin commit (${llama_pin_commit:-<missing>})"
-            exit 1
-          fi
           echo "llama_cpp_ref=${llama_cpp_ref}" >> "$GITHUB_OUTPUT"
 
       - name: Cache pinned ggml-org llama.cpp repository
@@ -66,7 +59,7 @@ jobs:
           path: third_party/llama.cpp
           key: kernel-llama-cpp-macos-${{ steps.pins.outputs.llama_cpp_ref }}
 
-      - name: Checkout pinned ggml-org llama.cpp (locked to crates/llm/llama.pin)
+      - name: Checkout pinned ggml-org llama.cpp
         if: ${{ steps.llama-cpp-cache.outputs.cache-hit != 'true' }}
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:

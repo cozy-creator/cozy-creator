@@ -29,12 +29,13 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::exec::graph::{
-    BlockId, GraphFingerprint, Layout, NodeId, OpGraph, OpKind, OpNode, SlotId, TensorDesc,
-    ValId, WeightRef,
+    BlockId, ElementwiseOp, GraphFingerprint, Layout, NodeId, OpGraph, OpKind, OpNode, SlotId,
+    TensorDesc, ValId, WeightRef,
 };
 use crate::exec::kernels::{
     ExecTarget, KernelChoice, PlanError, resolve_workspaces, select_kernels_for_graph,
 };
+use crate::exec::ulysses::{UlyssesGraphPlan, plan_graph_ulysses};
 
 /// Default byte alignment for activation and workspace slices inside the arena (CUDA 256-byte).
 pub const DEFAULT_TENSOR_ALIGN_BYTES: u64 = 256;
@@ -522,6 +523,8 @@ pub enum VmmHandleRole {
     PinnedNonBlockWeights,
     PinnedBlock(BlockId),
     RingSlot(SlotId),
+    /// Per-rank NCCL All-to-All staging & head-sharded scratch buffers for Ulysses SP (`world_size > 1`).
+    UlyssesCommScratch,
 }
 
 /// One coarse contiguous physical VMM reservation declared by a [`CompiledPlan`].
@@ -546,7 +549,44 @@ pub struct CompiledPlan {
     pub peak_total_vram_bytes: u64,
     pub pinned_prefix_blocks: usize,
     pub ring_slots: usize,
+    /// Per-rank Ulysses SP collective & comm-scratch accounting (`None` when `world_size == 1` or no SP ops).
+    #[serde(default)]
+    pub ulysses_plan: Option<UlyssesGraphPlan>,
     pub schedule: Vec<ScheduleOp>,
+}
+
+impl CompiledPlan {
+    /// Total device bytes needed to retain the requested unique `device_outputs` outside the
+    /// activation arena (each non-empty CUDA `DeviceBuf` rounds up to at least 256 B).
+    pub fn surviving_output_bytes(
+        graph: &OpGraph,
+        device_outputs: impl IntoIterator<Item = ValId>,
+    ) -> u64 {
+        let mut seen = BTreeSet::new();
+        let mut total = 0u64;
+        for val_id in device_outputs {
+            if !seen.insert(val_id) {
+                continue;
+            }
+            if let Some(desc) = graph.value_desc(val_id)
+                && let Ok(len) = desc.byte_len()
+                && len > 0
+            {
+                total = total.saturating_add(len.max(DEFAULT_TENSOR_ALIGN_BYTES));
+            }
+        }
+        total
+    }
+
+    /// Peak total VRAM required by this plan plus surviving device outputs retained after the run.
+    pub fn peak_vram_with_surviving_outputs(
+        &self,
+        graph: &OpGraph,
+        device_outputs: impl IntoIterator<Item = ValId>,
+    ) -> u64 {
+        self.peak_total_vram_bytes
+            .saturating_add(Self::surviving_output_bytes(graph, device_outputs))
+    }
 }
 
 /// Ordered ladder of feasible [`CompiledPlan`]s ranked fastest/lowest-movement first, with
@@ -583,18 +623,18 @@ fn checked_mul_u64(a: u64, b: u64, ctx: &str) -> Result<u64, PlanError> {
 /// Returns `true` when `op` is physically row-independent and can be lowered into a real
 /// tiled `TileInputRead -> ComputeNode -> TileOutputWrite` sequence over the leading row dimension.
 pub fn op_is_physically_row_stripeable(op: &OpKind) -> bool {
-    matches!(
-        op,
+    match op {
         OpKind::RmsNorm { .. }
-            | OpKind::LayerNorm { .. }
-            | OpKind::Linear { .. }
-            | OpKind::SiluMul
-            | OpKind::Elementwise(_)
-            | OpKind::Cast { .. }
-            | OpKind::WeightH2D { .. }
-            | OpKind::BlockEnter(_)
-            | OpKind::BlockExit(_)
-    )
+        | OpKind::LayerNorm { .. }
+        | OpKind::Linear { .. }
+        | OpKind::SiluMul
+        | OpKind::Cast { .. }
+        | OpKind::WeightH2D { .. }
+        | OpKind::BlockEnter(_)
+        | OpKind::BlockExit(_) => true,
+        OpKind::Elementwise(ew) => !matches!(ew, ElementwiseOp::ScaleBy),
+        _ => false,
+    }
 }
 
 /// If `graph` can be physically row-tiled (every op row-independent, zero mutable states, every
@@ -717,6 +757,49 @@ fn allocate_tiled_arena(
         untiled_arena.align_bytes,
     )?;
     Ok(Some((tiled_arena, tiles)))
+}
+
+/// Planner-owned residency tier decision for persistent request tensors (`Q1 Option-B`).
+///
+/// When `plan.peak_total_vram_bytes + persistent_vram_bytes + surviving_output_bytes` exceeds the
+/// effective GPU cap (e.g. MOSS 4 MP 8.1 GiB ref K/V under a 6 GiB GPU cap), the planner computes
+/// the exact persistent tensor bytes to move into the bounded `HostMemoryBudget`-governed host-RAM
+/// tier (zero disk I/O, never exposed as a public author `spill_tensor` API).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostRamTierPlan {
+    /// Total persistent request tensor bytes currently resident in GPU VRAM.
+    pub persistent_vram_bytes: u64,
+    /// Combined VRAM demand (`plan_peak_vram + surviving_outputs + persistent_vram`).
+    pub total_requested_vram_bytes: u64,
+    /// Effective GPU VRAM cap.
+    pub effective_cap_bytes: u64,
+    /// Minimum persistent tensor bytes to move from VRAM into the bounded host-RAM tier (`0` when
+    /// everything fits resident in VRAM).
+    pub bytes_to_move_to_host_ram: u64,
+    /// Remaining VRAM headroom available for non-evicted persistent request tensors.
+    pub remaining_persistent_vram_budget: u64,
+}
+
+/// Compute the deterministic planner-owned host-RAM tier offload requirement (`Q1 Option-B`) for
+/// persistent request tensors alongside a plan under `effective_cap_bytes`.
+pub fn plan_persistent_tensor_host_ram_tier(
+    plan_peak_vram_bytes: u64,
+    surviving_output_bytes: u64,
+    persistent_vram_bytes: u64,
+    effective_cap_bytes: u64,
+) -> HostRamTierPlan {
+    let plan_plus_outputs = plan_peak_vram_bytes.saturating_add(surviving_output_bytes);
+    let total_requested_vram_bytes = plan_plus_outputs.saturating_add(persistent_vram_bytes);
+    let remaining_persistent_vram_budget = effective_cap_bytes.saturating_sub(plan_plus_outputs);
+    let bytes_to_move_to_host_ram =
+        persistent_vram_bytes.saturating_sub(remaining_persistent_vram_budget);
+    HostRamTierPlan {
+        persistent_vram_bytes,
+        total_requested_vram_bytes,
+        effective_cap_bytes,
+        bytes_to_move_to_host_ram,
+        remaining_persistent_vram_budget,
+    }
 }
 
 /// Summary of the primary lookahead residency decision for a block sequence under `hw_budget`
@@ -999,7 +1082,15 @@ pub fn plan_residency_ladder_with_policy(
     let mut block_vmm_bytes = Vec::with_capacity(graph.blocks.len());
     let mut largest_single_block_vmm: u64 = 0;
     for b in &graph.blocks {
-        let aligned = round_vmm_window(b.weight_bytes)?;
+        // Account for the 256-byte per-weight staging alignment applied by `weight_h2d` when
+        // sizing `RingSlot` and block VMM reservations (`#5365` Must-Fix #1), while keeping
+        // `bytes_moved_per_step` equal to raw payload bytes (`b.weight_bytes`).
+        let staged = b.staged_weight_bytes().ok_or_else(|| {
+            PlanError::ArithmeticOverflow {
+                context: format!("staged weight bytes for block {}", b.id),
+            }
+        })?;
+        let aligned = round_vmm_window(staged)?;
         block_vmm_bytes.push(aligned);
         if aligned > largest_single_block_vmm {
             largest_single_block_vmm = aligned;
@@ -1024,6 +1115,16 @@ pub fn plan_residency_ladder_with_policy(
             checked_add_u64(explicit_slots_total_vmm, aligned, "explicit WeightH2D slot VMM")?;
     }
 
+    // Account for runtime-owned Ulysses Sequence Parallelism NCCL All-to-All scratch (`world_size > 1`)
+    // so multi-GPU plans never under-reserve VMM headroom (cr-422).
+    let ulysses_plan = plan_graph_ulysses(graph)?;
+    let ulysses_comm_vmm = ulysses_plan.comm_scratch_vmm_bytes;
+    let fixed_extra_vmm = checked_add_u64(
+        explicit_slots_total_vmm,
+        ulysses_comm_vmm,
+        "explicit slots + ulysses comm scratch VMM",
+    )?;
+
     // Build REAL physically-tiled `ArenaLayout` candidates (never divide the untiled estimate).
     let mut tiled_candidates: Vec<(usize, ArenaLayout, Vec<RowTile>)> = Vec::new();
     let mut min_activation_vmm = arena.vmm_window_bytes;
@@ -1038,10 +1139,15 @@ pub fn plan_residency_ladder_with_policy(
         }
     }
 
+    let min_activation_with_comm = checked_add_u64(
+        min_activation_vmm,
+        ulysses_comm_vmm,
+        "min_activations + ulysses comm scratch",
+    )?;
     let min_floor_bytes = checked_add_u64(
         checked_add_u64(
             checked_add_u64(
-                min_activation_vmm,
+                min_activation_with_comm,
                 largest_single_block_vmm,
                 "min_activations + largest_block",
             )?,
@@ -1056,7 +1162,7 @@ pub fn plan_residency_ladder_with_policy(
         return Err(PlanError::InfeasibleFloor {
             min_floor_bytes,
             cap_bytes: cap,
-            min_activation_bytes: min_activation_vmm,
+            min_activation_bytes: min_activation_with_comm,
             largest_block_bytes: largest_single_block_vmm,
             pinned_bytes: pinned_non_block_vmm,
         });
@@ -1065,8 +1171,8 @@ pub fn plan_residency_ladder_with_policy(
     let num_blocks = graph.blocks.len();
     let base_fixed_unstriped = checked_add_u64(
         checked_add_u64(arena.vmm_window_bytes, pinned_non_block_vmm, "arena + pinned")?,
-        explicit_slots_total_vmm,
-        "arena + pinned + explicit_slots",
+        fixed_extra_vmm,
+        "arena + pinned + explicit_slots + ulysses_comm",
     )?;
 
     let mut plans: Vec<CompiledPlan> = Vec::new();
@@ -1082,6 +1188,7 @@ pub fn plan_residency_ladder_with_policy(
                              tier_arena: &ArenaLayout,
                              tiles: Option<&[RowTile]>|
      -> Result<Option<u64>, PlanError> {
+        if super::cancel::requested() { return Err(PlanError::Cancelled); }
         if candidates_evaluated >= policy.max_candidates {
             return Ok(None);
         }
@@ -1114,7 +1221,7 @@ pub fn plan_residency_ladder_with_policy(
         let peak_total = compute_tier_peak_vram(
             tier_arena.vmm_window_bytes,
             pinned_non_block_vmm,
-            explicit_slots_total_vmm,
+            fixed_extra_vmm,
             &block_vmm_bytes,
             pinned_prefix,
             effective_ring_slots,
@@ -1143,6 +1250,7 @@ pub fn plan_residency_ladder_with_policy(
             &block_vmm_bytes,
             max_tail_vmm,
             peak_total,
+            &ulysses_plan,
             tiles,
         )?;
         plans.push(compiled);
@@ -1325,6 +1433,7 @@ fn build_compiled_plan(
     block_vmm_bytes: &[u64],
     max_tail_vmm: u64,
     peak_total_vram_bytes: u64,
+    ulysses_plan: &UlyssesGraphPlan,
     tiles: Option<&[RowTile]>,
 ) -> Result<CompiledPlan, PlanError> {
     let num_blocks = graph.blocks.len();
@@ -1465,6 +1574,13 @@ fn build_compiled_plan(
             next_handle += 1;
         }
     }
+    if ulysses_plan.comm_scratch_vmm_bytes > 0 {
+        vmm_reservations.push(VmmReservation {
+            handle_id: next_handle,
+            role: VmmHandleRole::UlyssesCommScratch,
+            aligned_bytes: ulysses_plan.comm_scratch_vmm_bytes,
+        });
+    }
 
     // 3. Emit explicit two-stream schedule (Compute + Copy with ready/free events & generations).
     let schedule = match tiles {
@@ -1499,6 +1615,7 @@ fn build_compiled_plan(
         peak_total_vram_bytes,
         pinned_prefix_blocks,
         ring_slots,
+        ulysses_plan: (!ulysses_plan.is_empty()).then_some(ulysses_plan.clone()),
         schedule,
     })
 }
@@ -2251,4 +2368,32 @@ fn emit_tiled_two_stream_schedule(
     });
 
     Ok(schedule)
+}
+
+#[cfg(test)]
+mod host_ram_tier_tests {
+    use super::*;
+
+    #[test]
+    fn plan_persistent_tensor_host_ram_tier_computes_exact_offload_for_oversized_ref_kv() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        // MOSS 4 MP scenario: 8.1 GiB persistent ref K/V + 3.5 GiB active plan under 6 GiB GPU cap.
+        let persistent = 8 * GIB + (100 << 20);
+        let plan_vram = 3 * GIB + (512 << 20);
+        let surviving = 256 << 20;
+        let cap = 6 * GIB;
+        let decision =
+            plan_persistent_tensor_host_ram_tier(plan_vram, surviving, persistent, cap);
+        assert_eq!(decision.remaining_persistent_vram_budget, cap - plan_vram - surviving);
+        assert_eq!(
+            decision.bytes_to_move_to_host_ram,
+            persistent - decision.remaining_persistent_vram_budget
+        );
+        assert!(decision.bytes_to_move_to_host_ram > 5 * GIB);
+
+        // When everything fits in VRAM, zero persistent bytes move to host RAM.
+        let fit = plan_persistent_tensor_host_ram_tier(2 * GIB, 256 << 20, 2 * GIB, 6 * GIB);
+        assert_eq!(fit.bytes_to_move_to_host_ram, 0);
+        assert_eq!(fit.remaining_persistent_vram_budget, 6 * GIB - 2 * GIB - (256 << 20));
+    }
 }

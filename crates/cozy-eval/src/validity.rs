@@ -1242,6 +1242,15 @@ pub fn evaluate_gate(
                 agg.vlm_overall.as_ref().map_or(0, |s| s.count),
                 agg.ok
             ));
+        } else if protocol.eval_lane == EvalLane::QualityBenchmark
+            && agg.ok > 0
+            && agg.vlm_overall.is_none()
+        {
+            // A quality verdict without judge scores is unavailable, never a pass.
+            any_indeterminate = true;
+            reasons.push(format!(
+                "{model}: no VLM judge scores; judge-based quality metrics unavailable"
+            ));
         }
 
         if !disregarded.contains("vlm_overall")

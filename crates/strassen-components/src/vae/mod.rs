@@ -12,10 +12,14 @@
 //!   (`AutoencoderKLHunyuanVideo`, 248 tensors).
 //! - [`dcae`]: Apache/MIT `DC-AE-V` (`dc-ae-v-1.0-f32t4c32`, 340 tensors, `Hy-Nomas`).
 
+pub mod audio_net;
 pub mod autoencoder_kl;
+pub mod autoencoder_kl_net;
 pub mod dcae;
 pub mod hunyuan3d;
 pub mod qwen_image;
+pub mod qwen_image_net;
+pub mod video_3d_net;
 
 use std::sync::Arc;
 
@@ -77,11 +81,19 @@ impl std::fmt::Debug for SharedFlux2VaeHandle {
     }
 }
 
+pub use audio_net::{
+    AudioCausalityAxis, AudioVaeNetConfig, AudioVaeNormKind, audio_latents_patchify,
+    audio_latents_unpatchify, audio_vae_decode, audio_vae_encode, audio_vae_encode_moments,
+};
 pub use autoencoder_kl::{
     DecodedFlux2Image, EncodedReferences, Flux2Vae, ReferencePrepPlan, VaeConfig, VaeDecoder,
     VaeDecoderModel, VaeEncoder, VaeEncoderModel, VaeExpectedTensor, VaeTileConfig, VaeVariant,
     check_finite_rgb, flux2_patchify_bn_f32, flux2_unpatchify_bn_f32, plan_reference_prep,
     prepare_reference_rgb,
+};
+pub use autoencoder_kl_net::{
+    AutoencoderKlConfig, autoencoder_kl_decode, autoencoder_kl_encode,
+    autoencoder_kl_encode_moments,
 };
 pub use dcae::{
     DCAE_V_F32T4C32_TENSOR_COUNT, DcaeV, DcaeVConfig, DcaeVDecoder, DcaeVEncoder, DcaeVTileConfig,
@@ -103,6 +115,13 @@ pub use qwen_image::{
     denormalize_latents_nchw, dup_up_3d_lone_frame, normalize_latents_nchw, pack_latents,
     postprocess_decoded_nchw_f32, postprocess_decoded_tensor, preprocess_rgba8_to_nchw_f32,
     unpack_latents, validate_vae_dtype, validate_vae_dtype_for_config,
+};
+pub use qwen_image_net::{
+    QwenImageVaeConfig, qwen_image_vae_decode, qwen_image_vae_decode_raw, qwen_image_vae_encode,
+    qwen_image_vae_encode_moments,
+};
+pub use video_3d_net::{
+    Hunyuan3dVaeConfig, hunyuan3d_vae_decode, hunyuan3d_vae_encode, hunyuan3d_vae_encode_moments,
 };
 
 #[cfg(test)]

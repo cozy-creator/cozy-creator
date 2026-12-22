@@ -1,0 +1,6450 @@
+//! Live GPU Conformance Runner (`crates/strassen/examples/cr434_gpu_conformance.rs`,
+//! `cr-434` §11 & `cr-444` Standards #5 / Spec #4–#5 / Exit Criteria).
+//!
+//! Exercises all 12 ordered qualification cases on the unified Strassen Developer API
+//! (`Ops<'g>`, `Request<'r>`, `Tensor<'r>`, `State<'r, S>`, `Sampler`, `Guided<T>`, `Children`)
+//! and live CUDA execution engine (`DeviceTensorStore`, native quantized GEMMs, plan-scoped
+//! residency, per-block streaming CUDA graphlets `#5395`, pre-Ready `BakedWeightCache` LoRAs,
+//! multi-chunk `tensorfs` `read_rows` + 16-expert top-2 `ops.moe`, `PinnedDmaRing` `#5396` +
+//! P0-3 fence retention, async child dispatch + IPC permit state machine + `#5369` clean teardown,
+//! and real 2-GPU NCCL Ulysses sequence parallelism) with zero multi-GB checkpoint dependencies.
+//!
+//! Usage:
+//!   `cargo run --release -p strassen --features cuda --example cr434_gpu_conformance -- --require-cuda`
+//!   `cargo run -p strassen --example cr434_gpu_conformance -- --cpu --out /tmp/smoke.json`
+//!   `cargo run --release -p strassen --features cuda --example cr434_gpu_conformance -- --require-cuda --case lanes,capture_replay --ranks 1`
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::task::{Context, Poll, Wake, Waker};
+use std::time::{Duration, Instant};
+
+use cozytensors::format::{
+    Body, ClassRef, Component, Dtype as CozyDtype, Encoding, GlobalScale, Header, Location,
+    NibbleOrder, Part, ScaleLayout, Tensor as CozyTensor,
+};
+use serde::Serialize;
+use tensorfs::store::Store;
+
+use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet, fp8_e4m3_to_f32};
+use strassen::author::facade::{SessionRequestHost, with_request};
+use strassen::author::pipeline::{compile_plan_for, decode_f32_slice, encode_f32_slice};
+use strassen::author::{
+    AdapterOverlay, AuthorError, AuthorResult, AuthorSession, CancelToken, CheckpointWeightStore,
+    ChildDispatcher, ChildWaitPermit, HostTensor, MemoryWeightResolver, OperationId, PendingChild,
+    PermitReleaseGuard, RequestSpec,
+};
+#[cfg(feature = "cuda")]
+use strassen::engine::EngineConfig;
+use strassen::engine::ProcessGroup;
+use strassen::exec::graph::{
+    AccumulationMask, CanonicalF32, GateMode, GraphBuilder, NormKind, OpKind, PrecisionReq,
+    WeightEncoding,
+};
+use strassen::exec::{
+    BakedWeightCache, CompiledPlan, ExecBackend, ExecError, ExecInput, ExecOutputBinding,
+    ExecTarget, LiveBackendConfig, LiveExecBackend, MAX_PINNED_DMA_STAGE_BYTES, NumericDiff,
+    OomStepDownRunner, PinnedDmaConfig, PlanError, ResidencyMode, ScheduleOp, SmMask,
+    StepDownOutcome, UlyssesRankConfig, VmmHandleRole, WeightByteSource, bind_cuda_plan,
+    checked_diff_f32, checked_exact_bytes, checked_max_abs_diff_f32, compile_plan_ladder_prepared,
+    digest_plan_layout, partition_schedule_into_segments, with_request_cancellation,
+};
+#[cfg(feature = "cuda")]
+use strassen::internal::cuda_ffi::CudaDriver;
+#[cfg(feature = "cuda")]
+use strassen::internal::nccl_ffi::{NcclLib, NcclProcessRankComm};
+use strassen::nn::ggml::f32_to_fp8_e4m3fn_cpu;
+use strassen::prelude::{
+    Approx, Attn, Children, DType, FfnAct, Grid, Guidance, Guided, Image, Layout, Mod, Moe,
+    MoeKeys, Norm, Operation, Ops, PredictionKind, Preds, Router, RouterScore, Rows, Sampler,
+    SamplerKind, SegKind, SeqLayout, SigmaSpace, TensorDesc,
+};
+use strassen::{Engine, HardwareBudget, SmArch};
+use strassen_kernels::{discover_sidecar_path, loaded_sidecar_identity, pins::sha256_file};
+
+const ALL_CASE_NAMES: &[&str] = &[
+    "lanes",
+    "capture_replay",
+    "precision",
+    "ops",
+    "state_and_sampler",
+    "plan_scoped_residency_and_memory",
+    "streaming_graphlets",
+    "adapters_cold_streamed",
+    "gather_and_moe",
+    "pinned_dma_and_fence",
+    "children_and_ipc",
+    "ulysses_two_rank",
+];
+
+// ============================================================================
+// CLI, Minimal Executor, TempDir Guard, Hardware / Sidecar / NVML Probes
+// ============================================================================
+
+struct CliArgs {
+    force_cpu: bool,
+    require_cuda: bool,
+    selected_cases: Option<BTreeSet<String>>,
+    out_path: Option<PathBuf>,
+    ranks: Option<usize>,
+}
+
+fn print_usage() {
+    eprintln!(
+        "Usage: cr434_gpu_conformance [--require-cuda] [--cpu] [--case <name[,name...]>] [--out <path>] [--ranks <1|2>]\n\
+         Cases: {}",
+        ALL_CASE_NAMES.join(", ")
+    );
+}
+
+fn parse_cli() -> Result<CliArgs, String> {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let mut force_cpu = false;
+    let mut require_cuda = false;
+    let mut selected: BTreeSet<String> = BTreeSet::new();
+    let mut out_path: Option<PathBuf> = None;
+    let mut ranks: Option<usize> = None;
+
+    let mut i = 0usize;
+    while i < raw.len() {
+        let arg = &raw[i];
+        if arg == "--help" || arg == "-h" {
+            print_usage();
+            std::process::exit(0);
+        } else if arg == "--cpu" {
+            force_cpu = true;
+        } else if arg == "--require-cuda" {
+            require_cuda = true;
+        } else if arg == "--case" {
+            i += 1;
+            let val = raw
+                .get(i)
+                .ok_or_else(|| "--case requires a case name".to_owned())?;
+            for part in val.split(',') {
+                let p = part.trim();
+                if !p.is_empty() {
+                    selected.insert(p.to_owned());
+                }
+            }
+        } else if let Some(val) = arg.strip_prefix("--case=") {
+            for part in val.split(',') {
+                let p = part.trim();
+                if !p.is_empty() {
+                    selected.insert(p.to_owned());
+                }
+            }
+        } else if arg == "--out" {
+            i += 1;
+            let val = raw
+                .get(i)
+                .ok_or_else(|| "--out requires a file path".to_owned())?;
+            out_path = Some(PathBuf::from(val));
+        } else if let Some(val) = arg.strip_prefix("--out=") {
+            out_path = Some(PathBuf::from(val));
+        } else if arg == "--ranks" {
+            i += 1;
+            let val = raw
+                .get(i)
+                .ok_or_else(|| "--ranks requires 1 or 2".to_owned())?;
+            let r: usize = val
+                .parse()
+                .map_err(|_| format!("invalid --ranks value '{val}' (expected 1 or 2)"))?;
+            if r != 1 && r != 2 {
+                return Err(format!("invalid --ranks value {r} (expected 1 or 2)"));
+            }
+            ranks = Some(r);
+        } else if let Some(val) = arg.strip_prefix("--ranks=") {
+            let r: usize = val
+                .parse()
+                .map_err(|_| format!("invalid --ranks value '{val}' (expected 1 or 2)"))?;
+            if r != 1 && r != 2 {
+                return Err(format!("invalid --ranks value {r} (expected 1 or 2)"));
+            }
+            ranks = Some(r);
+        } else {
+            return Err(format!("unknown argument: {arg}"));
+        }
+        i += 1;
+    }
+
+    if force_cpu && require_cuda {
+        return Err("--cpu and --require-cuda are mutually exclusive".to_owned());
+    }
+    for name in &selected {
+        if !ALL_CASE_NAMES.contains(&name.as_str()) {
+            return Err(format!(
+                "unknown --case '{name}' (valid: {})",
+                ALL_CASE_NAMES.join(", ")
+            ));
+        }
+    }
+
+    Ok(CliArgs {
+        force_cpu,
+        require_cuda,
+        selected_cases: (!selected.is_empty()).then_some(selected),
+        out_path,
+        ranks,
+    })
+}
+
+struct ThreadWake(std::thread::Thread);
+impl Wake for ThreadWake {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+fn block_on<F: std::future::IntoFuture>(fut: F) -> F::Output {
+    let waker = Waker::from(Arc::new(ThreadWake(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = pin!(fut.into_future());
+    loop {
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(v) => return v,
+            Poll::Pending => std::thread::park(),
+        }
+    }
+}
+
+struct TempDirGuard(PathBuf);
+impl TempDirGuard {
+    fn create(tag: &str) -> Result<Self, String> {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("strassen_cr444_{tag}_{}_{n}", std::process::id()));
+        if dir.exists() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("create temp dir {}: {e}", dir.display()))?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn cuda_device_count() -> usize {
+    #[cfg(feature = "cuda")]
+    {
+        if let Ok(drv) = CudaDriver::load()
+            && let Ok(n) = drv.device_count()
+            && n > 0
+        {
+            return n as usize;
+        }
+    }
+    0
+}
+
+fn sample_nvml_process_bytes(engine: &Engine) -> Option<u64> {
+    #[cfg(feature = "cuda")]
+    if engine.is_cuda() {
+        return varena::nvml_process_used_bytes(engine.device_ordinal(), std::process::id());
+    }
+    #[cfg(not(feature = "cuda"))]
+    let _ = engine;
+    None
+}
+
+fn detect_git_sha() -> String {
+    if let Some(sha) = option_env!("COZY_GIT_SHA")
+        && !sha.trim().is_empty()
+    {
+        return sha.trim().to_owned();
+    }
+    if let Ok(sha) = std::env::var("COZY_GIT_SHA")
+        && !sha.trim().is_empty()
+    {
+        return sha.trim().to_owned();
+    }
+    if let Some(sha) = option_env!("STRASSEN_GIT_SHA")
+        && !sha.trim().is_empty()
+        && sha.trim() != "unknown"
+    {
+        return sha.trim().to_owned();
+    }
+    std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+/// Honest per-case compile counter recording any `compile_plan_for` calls after the Ready
+/// phase begins (never hardcoding literal `0` in receipts, `GEMINI-NEXT-8` §7).
+#[derive(Default)]
+struct CompileTracker {
+    ready_entered: bool,
+    compiles_after_ready: u64,
+}
+
+impl CompileTracker {
+    fn enter_ready(&mut self) {
+        self.ready_entered = true;
+    }
+
+    fn exit_ready(&mut self) {
+        self.ready_entered = false;
+    }
+
+    fn compile_plan(
+        &mut self,
+        graph: &strassen::exec::OpGraph,
+        backend: &LiveExecBackend,
+        budget: &HardwareBudget,
+    ) -> Result<strassen::exec::PlanLadder, strassen::author::AuthorError> {
+        if self.ready_entered {
+            self.compiles_after_ready = self.compiles_after_ready.saturating_add(1);
+        }
+        Ok(compile_plan_for(graph, backend, budget)?)
+    }
+
+    fn compiles_after_ready(&self) -> u64 {
+        self.compiles_after_ready
+    }
+}
+
+fn query_nvidia_smi_info() -> (String, String, String) {
+    let mut sku = "unknown".to_owned();
+    let mut driver = "unknown".to_owned();
+    let mut cuda = "unknown".to_owned();
+
+    if let Ok(out) = std::process::Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=name,driver_version",
+            "--format=csv,noheader",
+            "-i",
+            "0",
+        ])
+        .output()
+        && out.status.success()
+        && let Ok(text) = String::from_utf8(out.stdout)
+        && let Some(line) = text.lines().next()
+    {
+        let mut parts = line.split(',').map(str::trim);
+        if let Some(n) = parts.next().filter(|s| !s.is_empty()) {
+            sku = n.to_owned();
+        }
+        if let Some(d) = parts.next().filter(|s| !s.is_empty()) {
+            driver = d.to_owned();
+        }
+    }
+
+    if let Ok(out) = std::process::Command::new("nvidia-smi").output()
+        && out.status.success()
+        && let Ok(text) = String::from_utf8(out.stdout)
+        && let Some((pos, label_len)) = text
+            .find("CUDA Version:")
+            .map(|p| (p, "CUDA Version:".len()))
+            .or_else(|| {
+                text.find("CUDA UMD Version:")
+                    .map(|p| (p, "CUDA UMD Version:".len()))
+            })
+    {
+        let rest = &text[pos + label_len..];
+        if let Some(ver) = rest.split_whitespace().next() {
+            let clean = ver.trim_matches(|c: char| !c.is_ascii_digit() && c != '.');
+            if !clean.is_empty() {
+                cuda = clean.to_owned();
+            }
+        }
+    }
+
+    (sku, driver, cuda)
+}
+
+fn query_hardware_info(engine: &Engine, is_cuda: bool, force_cpu: bool) -> HardwareInfo {
+    if !is_cuda || force_cpu {
+        return HardwareInfo {
+            gpu_count: if force_cpu { 0 } else { cuda_device_count() },
+            gpu_sku: "cpu_smoke".to_owned(),
+            sm_arch: "none".to_owned(),
+            driver_version: "none".to_owned(),
+            cuda_version: "none".to_owned(),
+        };
+    }
+    let (gpu_sku, driver_version, cuda_version) = query_nvidia_smi_info();
+    HardwareInfo {
+        gpu_count: cuda_device_count().max(1),
+        gpu_sku,
+        sm_arch: engine.arch().as_str().to_owned(),
+        driver_version,
+        cuda_version,
+    }
+}
+
+fn query_sidecar_info(engine: &Engine, is_cuda: bool) -> SidecarInfo {
+    if let Some(id) = loaded_sidecar_identity() {
+        return SidecarInfo {
+            path: Some(id.path.display().to_string()),
+            sha256: Some(id.sha256),
+        };
+    }
+    #[cfg(feature = "cuda")]
+    if let Some(bundle) = engine.sidecar_bundle() {
+        let arch = bundle.built_sm();
+        let path = discover_sidecar_path(arch)
+            .or_else(|| {
+                let p = PathBuf::from("/usr/local/lib/cozy/strassen").join(arch.sidecar_filename());
+                p.is_file().then_some(p)
+            })
+            .map(|p| p.display().to_string());
+        return SidecarInfo {
+            path,
+            sha256: Some(bundle.sha256().to_owned()),
+        };
+    }
+    if is_cuda {
+        let arch = engine.arch();
+        let candidate = discover_sidecar_path(arch).or_else(|| {
+            let p = PathBuf::from("/usr/local/lib/cozy/strassen").join(arch.sidecar_filename());
+            p.is_file().then_some(p)
+        });
+        if let Some(p) = candidate {
+            let sha = sha256_file(&p).ok();
+            return SidecarInfo {
+                path: Some(p.display().to_string()),
+                sha256: sha,
+            };
+        }
+    }
+    SidecarInfo {
+        path: None,
+        sha256: None,
+    }
+}
+
+// ============================================================================
+// Machine-Readable Receipt Schema (`cr-444` Spec #4/#5)
+// ============================================================================
+
+#[derive(Debug, Serialize)]
+struct HardwareInfo {
+    gpu_count: usize,
+    gpu_sku: String,
+    sm_arch: String,
+    driver_version: String,
+    cuda_version: String,
+}
+
+#[derive(Debug, Serialize)]
+struct SidecarInfo {
+    path: Option<String>,
+    sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CaseStatus {
+    Passed,
+    Failed,
+    #[allow(dead_code)]
+    RefusedExpected,
+    Unqualified,
+    Skipped,
+}
+
+#[derive(Debug, Serialize)]
+struct CaseReceipt {
+    name: &'static str,
+    status: CaseStatus,
+    actual_dispatched_lane: String,
+    kernels_used: Vec<String>,
+    reference: String,
+    result: serde_json::Value,
+    peak_vram_plan_bytes: u64,
+    peak_vram_nvml_bytes: Option<u64>,
+    transfers_h2d_bytes: u64,
+    transfers_d2h_bytes: u64,
+    captures: u64,
+    replays: u64,
+    compiles_after_ready: u64,
+    allocations_since_ready: u64,
+    open_refusals: Vec<String>,
+    detail: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+impl CaseReceipt {
+    fn skipped(name: &'static str, reason: impl Into<String>) -> Self {
+        let reason = reason.into();
+        Self {
+            name,
+            status: CaseStatus::Skipped,
+            actual_dispatched_lane: "none".to_owned(),
+            kernels_used: Vec::new(),
+            reference: "skipped".to_owned(),
+            result: serde_json::json!({ "skipped": true }),
+            peak_vram_plan_bytes: 0,
+            peak_vram_nvml_bytes: None,
+            transfers_h2d_bytes: 0,
+            transfers_d2h_bytes: 0,
+            captures: 0,
+            replays: 0,
+            compiles_after_ready: 0,
+            allocations_since_ready: 0,
+            open_refusals: vec![reason],
+            detail: serde_json::json!({}),
+            error: None,
+        }
+    }
+
+    fn failed(name: &'static str, is_cuda: bool, err: String) -> Self {
+        Self {
+            name,
+            status: CaseStatus::Failed,
+            actual_dispatched_lane: if is_cuda {
+                "cuda_failed".to_owned()
+            } else {
+                "cpu_smoke_failed".to_owned()
+            },
+            kernels_used: Vec::new(),
+            reference: "failed".to_owned(),
+            result: serde_json::json!({ "error": err }),
+            peak_vram_plan_bytes: 0,
+            peak_vram_nvml_bytes: None,
+            transfers_h2d_bytes: 0,
+            transfers_d2h_bytes: 0,
+            captures: 0,
+            replays: 0,
+            compiles_after_ready: 0,
+            allocations_since_ready: 0,
+            open_refusals: Vec::new(),
+            detail: serde_json::json!({}),
+            error: Some(err),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct ReceiptSummary {
+    total: usize,
+    passed: usize,
+    failed: usize,
+    refused_expected: usize,
+    unqualified: usize,
+    skipped: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct ConformanceReceipt {
+    schema_version: &'static str,
+    status: &'static str,
+    qualified: bool,
+    mode: &'static str,
+    cuda_feature_enabled: bool,
+    git_sha: String,
+    hardware: HardwareInfo,
+    sidecar: SidecarInfo,
+    summary: ReceiptSummary,
+    cases: Vec<CaseReceipt>,
+}
+
+// ============================================================================
+// Deterministic Data, Math Oracles, and Plan Helpers
+// ============================================================================
+
+fn det_f32(len: usize, seed: u64, scale: f32) -> Vec<f32> {
+    let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let u = ((state >> 40) as f32) / ((1u32 << 24) as f32);
+        out.push((u * 2.0 - 1.0) * scale);
+    }
+    out
+}
+
+fn bf16_roundtrip(vals: &[f32]) -> Vec<f32> {
+    let raw = encode_f32_slice(vals, DType::Bf16).expect("encode bf16");
+    decode_f32_slice(&raw, DType::Bf16).expect("decode bf16")
+}
+
+fn diff_json(d: NumericDiff) -> serde_json::Value {
+    serde_json::json!({
+        "max_abs_diff": d.max_abs_diff,
+        "rel_l2_error": d.rel_l2_error,
+        "max_abs_index": d.max_abs_index,
+        "count": d.count,
+    })
+}
+
+fn collect_kernels(plans: &[&CompiledPlan]) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    for plan in plans {
+        for op in &plan.schedule {
+            if let ScheduleOp::ComputeNode { kernel_id, .. } = op
+                && kernel_id != "block_enter"
+                && kernel_id != "block_exit"
+            {
+                set.insert(kernel_id.clone());
+            }
+        }
+    }
+    set.into_iter().collect()
+}
+
+fn open_engine(force_cpu: bool, require_cuda: bool) -> Result<(Arc<Engine>, bool), String> {
+    if force_cpu {
+        return Ok((Engine::cpu(SmArch::Sm120), false));
+    }
+    #[cfg(feature = "cuda")]
+    {
+        match Engine::cuda(EngineConfig::default()) {
+            Ok(eng) => return Ok((eng, true)),
+            Err(err) if require_cuda => {
+                return Err(format!("--require-cuda failed to open CUDA Engine: {err}"));
+            }
+            Err(_) => {}
+        }
+    }
+    #[cfg(not(feature = "cuda"))]
+    if require_cuda {
+        return Err("--require-cuda requested but binary was built without --features cuda".into());
+    }
+    Ok((Engine::cpu(SmArch::Sm120), false))
+}
+
+fn default_budget(vram_bytes: u64) -> HardwareBudget {
+    HardwareBudget {
+        usable_vram_bytes: vram_bytes,
+        vram_cap_bytes: Some(vram_bytes),
+        pcie_h2d_gbps: 25.0,
+        steps: 4,
+        block_compute_ms_hint: 1.0,
+    }
+}
+
+/// Exact regular Hadamard `H4 ⊗ H4 ⊗ H4 ⊗ H4 / 16` matching `quantize_int8_hadamard`
+/// (`crates/strassen-kernels/csrc/custom/quantize_activations.cu`): symmetric and orthogonal.
+fn hadamard256_regular_inplace(v: &mut [f32]) {
+    assert!(v.len().is_multiple_of(256));
+    for group in v.chunks_exact_mut(256) {
+        for stride in [1usize, 4, 16, 64] {
+            let span = stride * 4;
+            for block in (0..256).step_by(span) {
+                for offset in 0..stride {
+                    let i0 = block + offset;
+                    let i1 = i0 + stride;
+                    let i2 = i0 + 2 * stride;
+                    let i3 = i0 + 3 * stride;
+                    let (a, b, c, d) = (group[i0], group[i1], group[i2], group[i3]);
+                    let s = (a + b) + (c + d);
+                    group[i0] = s - 2.0 * d;
+                    group[i1] = s - 2.0 * c;
+                    group[i2] = s - 2.0 * b;
+                    group[i3] = s - 2.0 * a;
+                }
+            }
+        }
+        for x in group.iter_mut() {
+            *x *= 0.0625;
+        }
+    }
+}
+
+fn linear_f64_ref(x: &[f32], w: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
+    let mut out = vec![0.0_f32; m * n];
+    for row in 0..m {
+        for col in 0..n {
+            let mut acc = 0.0_f64;
+            for t in 0..k {
+                acc += f64::from(x[row * k + t]) * f64::from(w[col * k + t]);
+            }
+            out[row * n + col] = acc as f32;
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sdpa_f64_ref(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    b: usize,
+    sq: usize,
+    sk: usize,
+    h: usize,
+    h_kv: usize,
+    d: usize,
+) -> Vec<f32> {
+    let scale = 1.0_f64 / (d as f64).sqrt();
+    let ratio = h / h_kv;
+    let mut out = vec![0.0_f32; b * sq * h * d];
+    for bi in 0..b {
+        for hi in 0..h {
+            let kvh = hi / ratio;
+            for qi in 0..sq {
+                let mut scores = vec![0.0_f64; sk];
+                let mut max_s = f64::NEG_INFINITY;
+                for ki in 0..sk {
+                    let mut dot = 0.0_f64;
+                    for di in 0..d {
+                        let qv = f64::from(q[((bi * sq + qi) * h + hi) * d + di]);
+                        let kv = f64::from(k[((bi * sk + ki) * h_kv + kvh) * d + di]);
+                        dot += qv * kv;
+                    }
+                    let s = dot * scale;
+                    scores[ki] = s;
+                    if s > max_s {
+                        max_s = s;
+                    }
+                }
+                let mut denom = 0.0_f64;
+                for s in &mut scores {
+                    *s = (*s - max_s).exp();
+                    denom += *s;
+                }
+                for di in 0..d {
+                    let mut acc = 0.0_f64;
+                    for ki in 0..sk {
+                        let p = scores[ki] / denom;
+                        let vv = f64::from(v[((bi * sk + ki) * h_kv + kvh) * d + di]);
+                        acc += p * vv;
+                    }
+                    out[((bi * sq + qi) * h + hi) * d + di] = acc as f32;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn sdpa_uniform_avg_ref(
+    v: &[f32],
+    b: usize,
+    sq: usize,
+    sk: usize,
+    h: usize,
+    h_kv: usize,
+    d: usize,
+) -> Vec<f32> {
+    let ratio = h / h_kv;
+    let inv = 1.0_f64 / (sk as f64);
+    let mut out = vec![0.0_f32; b * sq * h * d];
+    for bi in 0..b {
+        for hi in 0..h {
+            let kvh = hi / ratio;
+            for di in 0..d {
+                let mut mean = 0.0_f64;
+                for ki in 0..sk {
+                    mean += f64::from(v[((bi * sk + ki) * h_kv + kvh) * d + di]);
+                }
+                let val = (mean * inv) as f32;
+                for qi in 0..sq {
+                    out[((bi * sq + qi) * h + hi) * d + di] = val;
+                }
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn conv2d_f64_ref(
+    x: &[f32],
+    w: &[f32],
+    b: usize,
+    ci: usize,
+    h: usize,
+    wi: usize,
+    co: usize,
+    kh: usize,
+    kw: usize,
+    pad: usize,
+) -> Vec<f32> {
+    let mut out = vec![0.0_f32; b * co * h * wi];
+    for bi in 0..b {
+        for oc in 0..co {
+            for oh in 0..h {
+                for ow in 0..wi {
+                    let mut acc = 0.0_f64;
+                    for ic in 0..ci {
+                        for fy in 0..kh {
+                            let iy = oh as isize + fy as isize - pad as isize;
+                            if iy < 0 || iy >= h as isize {
+                                continue;
+                            }
+                            for fx in 0..kw {
+                                let ix = ow as isize + fx as isize - pad as isize;
+                                if ix < 0 || ix >= wi as isize {
+                                    continue;
+                                }
+                                let xv = f64::from(
+                                    x[((bi * ci + ic) * h + iy as usize) * wi + ix as usize],
+                                );
+                                let wv = f64::from(w[((oc * ci + ic) * kh + fy) * kw + fx]);
+                                acc += xv * wv;
+                            }
+                        }
+                    }
+                    out[((bi * co + oc) * h + oh) * wi + ow] = acc as f32;
+                }
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Case 1: `lanes` (FIRST! Live SM detection + bf16/int8/fp8/nvfp4/w4a8/svdq)
+// ============================================================================
+
+#[derive(Debug, Serialize)]
+struct LaneEntry {
+    lane: &'static str,
+    target: String,
+    kernel_id: Option<String>,
+    state: &'static str,
+    bound: bool,
+    executed: bool,
+    replayed: bool,
+    refused: bool,
+    skipped: bool,
+    captures: u64,
+    replays: u64,
+    allocations_since_ready: u64,
+    resident_bytes: Option<u64>,
+    expected_packed_bytes: Option<u64>,
+    max_abs_diff: Option<f32>,
+    rel_l2_error: Option<f64>,
+    detail: String,
+}
+
+fn verify_unsupported_encoded_checkpoint_refused(
+    scheme: &'static str,
+) -> Result<(bool, String), String> {
+    let tmp = TempDirGuard::create(scheme)?;
+    let store = Store::shared(tmp.path()).map_err(|e| format!("open store ({scheme}): {e}"))?;
+    let chunk = vec![0u8; 32 * 1024];
+    let chunk_ref = store
+        .put_bytes(&chunk)
+        .map_err(|e| format!("put chunk ({scheme}): {e}"))?;
+
+    let tensor = match scheme {
+        "w4a8.convrot" => CozyTensor {
+            key: "blocks.0.ff.gate.weight".into(),
+            dtype: CozyDtype::BF16,
+            shape: vec![64, 256],
+            body: Body::Encoded {
+                encoding: Encoding::w4a8_convrot(256),
+                parts: vec![
+                    Part {
+                        role: "weight".into(),
+                        dtype: CozyDtype::I8,
+                        shape: vec![64, 128],
+                        chunk: 0,
+                        offset: 0,
+                        length: 8192,
+                    },
+                    Part {
+                        role: "group_scale".into(),
+                        dtype: CozyDtype::F8_E4M3,
+                        shape: vec![64, 16],
+                        chunk: 0,
+                        offset: 8192,
+                        length: 1024,
+                    },
+                    Part {
+                        role: "scale".into(),
+                        dtype: CozyDtype::F32,
+                        shape: vec![64],
+                        chunk: 0,
+                        offset: 12288,
+                        length: 256,
+                    },
+                ],
+            },
+        },
+        "svdq.nvfp4" => {
+            let mut enc = Encoding::nvfp4(
+                GlobalScale::Multiply,
+                NibbleOrder::LowFirst,
+                ScaleLayout::RowMajor,
+            );
+            enc.scheme = "svdq.nvfp4".into();
+            CozyTensor {
+                key: "blocks.0.attn.to_q.weight".into(),
+                dtype: CozyDtype::BF16,
+                shape: vec![64, 64],
+                body: Body::Encoded {
+                    encoding: enc,
+                    parts: vec![
+                        Part {
+                            role: "weight".into(),
+                            dtype: CozyDtype::F4,
+                            shape: vec![64, 64],
+                            chunk: 0,
+                            offset: 0,
+                            length: 2048,
+                        },
+                        Part {
+                            role: "scale".into(),
+                            dtype: CozyDtype::F8_E4M3,
+                            shape: vec![64, 4],
+                            chunk: 0,
+                            offset: 4096,
+                            length: 256,
+                        },
+                        Part {
+                            role: "scale_2".into(),
+                            dtype: CozyDtype::F32,
+                            shape: vec![1],
+                            chunk: 0,
+                            offset: 8192,
+                            length: 4,
+                        },
+                        Part {
+                            role: "pre_quant_scale".into(),
+                            dtype: CozyDtype::BF16,
+                            shape: vec![64],
+                            chunk: 0,
+                            offset: 12288,
+                            length: 128,
+                        },
+                        Part {
+                            role: "lowrank_down".into(),
+                            dtype: CozyDtype::BF16,
+                            shape: vec![16, 64],
+                            chunk: 0,
+                            offset: 16384,
+                            length: 2048,
+                        },
+                        Part {
+                            role: "lowrank_up".into(),
+                            dtype: CozyDtype::BF16,
+                            shape: vec![64, 16],
+                            chunk: 0,
+                            offset: 20480,
+                            length: 2048,
+                        },
+                    ],
+                },
+            }
+        }
+        other => return Err(format!("unsupported refusal scheme {other}")),
+    };
+
+    let comp = Component {
+        name: "model".into(),
+        class: ClassRef::new("test", "1", "Linear"),
+        config: Default::default(),
+        tensors: vec![tensor],
+        ..Default::default()
+    };
+    let header = Header::new(vec![chunk_ref], None, vec![comp], BTreeMap::new())
+        .map_err(|e| format!("header ({scheme}): {e}"))?;
+    let cbor = header
+        .to_cbor()
+        .map_err(|e| format!("header cbor ({scheme}): {e}"))?;
+    let hdr_ref = store
+        .put_bytes(&cbor)
+        .map_err(|e| format!("put header ({scheme}): {e}"))?;
+    let ck = Arc::new(
+        store
+            .checkpoint(&hdr_ref)
+            .map_err(|e| format!("open checkpoint ({scheme}): {e}"))?,
+    );
+    let weight_store = CheckpointWeightStore::new();
+    match weight_store.mount_checkpoint("model", ck, "model") {
+        Ok(_) => Err(format!(
+            "{scheme} unexpectedly mounted without native exec kernel"
+        )),
+        Err(err) => {
+            let msg = err.to_string();
+            if !msg.contains("has no native exec kernel") {
+                return Err(format!(
+                    "{scheme} failed with unexpected error (expected pre-Ready refusal): {msg}"
+                ));
+            }
+            Ok((true, msg))
+        }
+    }
+}
+
+fn case_1_lanes(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, String> {
+    // Active regression guard: strict checked comparator MUST reject NaN, ±Inf, and len mismatch!
+    if checked_max_abs_diff_f32(&[0.0, f32::NAN], &[0.0, 0.0]).is_ok()
+        || checked_max_abs_diff_f32(&[0.0], &[f32::INFINITY]).is_ok()
+        || checked_max_abs_diff_f32(&[0.0], &[0.0, 0.0]).is_ok()
+    {
+        return Err("checked_max_abs_diff_f32 failed to reject NaN/Inf/length mismatch".to_owned());
+    }
+
+    let (m, n, k) = (16usize, 256usize, 256usize);
+    let actual_target = if is_cuda {
+        ExecTarget::from(engine.arch())
+    } else {
+        ExecTarget::CpuRef
+    };
+    let mut lane_rows: Vec<LaneEntry> = Vec::new();
+    let mut kernels_used: BTreeSet<String> = BTreeSet::new();
+    let mut total_captures = 0u64;
+    let mut total_replays = 0u64;
+    let mut max_plan_vram = 0u64;
+    let mut total_h2d = 0u64;
+    let mut total_d2h = 0u64;
+    let mut max_allocs = 0u64;
+    let mut tracker = CompileTracker::default();
+    let mut open_refusals = Vec::new();
+
+    let x_cap_bf16 = bf16_roundtrip(&det_f32(m * k, 1001, 0.5));
+    let x_rep_bf16 = bf16_roundtrip(&det_f32(m * k, 1002, 0.5));
+    let x_cap_bytes = encode_f32_slice(&x_cap_bf16, DType::Bf16).map_err(|e| e.to_string())?;
+    let x_rep_bytes = encode_f32_slice(&x_rep_bf16, DType::Bf16).map_err(|e| e.to_string())?;
+
+    // ------------------------------------------------------------------------
+    // 1a. `bf16` native GEMM + capture + observed replay on changed input + F64 oracle
+    // ------------------------------------------------------------------------
+    {
+        let w_bf16 = bf16_roundtrip(&det_f32(n * k, 1101, 0.2));
+        let w_bytes = encode_f32_slice(&w_bf16, DType::Bf16).map_err(|e| e.to_string())?;
+        let store = Arc::new(CheckpointWeightStore::new());
+        store
+            .insert_bytes(
+                "model",
+                "proj.weight",
+                [n, k],
+                WeightEncoding::Bf16,
+                w_bytes,
+            )
+            .map_err(|e| e.to_string())?;
+        let graph = Ops::record(
+            &[("x", TensorDesc::contiguous(vec![m, k], DType::Bf16))],
+            store.as_ref(),
+            |ops, xs| ops.linear("proj", xs[0], n),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let mut backend = LiveExecBackend::with_config(
+            Arc::clone(engine),
+            LiveBackendConfig {
+                enable_cuda_graphs: true,
+                ..Default::default()
+            },
+        );
+        backend.bind_weight_source(store);
+        let plan = tracker
+            .compile_plan(&graph, &backend, &default_budget(256 << 20))
+            .map_err(|e| format!("bf16 plan: {e}"))?
+            .primary()
+            .ok_or("bf16 empty plan")?
+            .clone();
+        tracker.enter_ready();
+        let chosen = plan
+            .schedule
+            .iter()
+            .find_map(|op| match op {
+                ScheduleOp::ComputeNode { kernel_id, .. } => Some(kernel_id.clone()),
+                _ => None,
+            })
+            .ok_or("bf16 missing compute node")?;
+        if is_cuda {
+            if chosen != "cublaslt_matmul_bf16" {
+                return Err(format!("bf16 expected cublaslt_matmul_bf16, got {chosen}"));
+            }
+            bind_cuda_plan(&graph, &plan).map_err(|e| format!("bf16 bind: {e}"))?;
+        }
+        kernels_used.insert(chosen.clone());
+        max_plan_vram = max_plan_vram.max(plan.peak_total_vram_bytes);
+
+        let out_cap = backend
+            .execute_plan_with_graph_capture(
+                &graph,
+                &plan,
+                &BTreeMap::from([(graph.inputs[0], x_cap_bytes.clone())]),
+            )
+            .map_err(|e| format!("bf16 capture exec: {e}"))?;
+        let out_rep = backend
+            .execute_plan_with_graph_capture(
+                &graph,
+                &plan,
+                &BTreeMap::from([(graph.inputs[0], x_rep_bytes.clone())]),
+            )
+            .map_err(|e| format!("bf16 replay exec: {e}"))?;
+        let got_cap = decode_f32_slice(&out_cap.outputs[&graph.outputs[0]], DType::Bf16)
+            .map_err(|e| e.to_string())?;
+        let got_rep = decode_f32_slice(&out_rep.outputs[&graph.outputs[0]], DType::Bf16)
+            .map_err(|e| e.to_string())?;
+        let ref_cap = linear_f64_ref(&x_cap_bf16, &w_bf16, m, n, k);
+        let ref_rep = linear_f64_ref(&x_rep_bf16, &w_bf16, m, n, k);
+        let d_cap = checked_diff_f32(&got_cap, &ref_cap)?;
+        let d_rep = checked_diff_f32(&got_rep, &ref_rep)?;
+        if d_cap.max_abs_diff > 5e-2
+            || d_rep.max_abs_diff > 5e-2
+            || d_cap.rel_l2_error > 1e-2
+            || d_rep.rel_l2_error > 1e-2
+        {
+            return Err(format!(
+                "bf16 F64 parity failed: cap=(max={} rel={}) rep=(max={} rel={})",
+                d_cap.max_abs_diff, d_cap.rel_l2_error, d_rep.max_abs_diff, d_rep.rel_l2_error
+            ));
+        }
+        let allocs = out_cap
+            .allocations_during_run
+            .max(out_rep.allocations_during_run);
+        if allocs != 0 {
+            return Err(format!("bf16 unexpected allocations after Ready: {allocs}"));
+        }
+        tracker.exit_ready();
+        let st = backend.stats().clone();
+        if is_cuda && (st.cuda_graph_captures == 0 || st.cuda_graph_replays == 0) {
+            return Err(format!(
+                "bf16 expected captures>0 & replays>0, got captures={} replays={}",
+                st.cuda_graph_captures, st.cuda_graph_replays
+            ));
+        }
+        total_captures += st.cuda_graph_captures;
+        total_replays += st.cuda_graph_replays;
+        total_h2d += st.pinned_bytes_uploaded_total;
+        total_d2h += st.device_to_host_output_bytes_last_run;
+        max_allocs = max_allocs.max(allocs);
+        lane_rows.push(LaneEntry {
+            lane: "bf16",
+            target: actual_target.as_str().to_owned(),
+            kernel_id: Some(chosen),
+            state: if is_cuda { "replayed" } else { "executed" },
+            bound: is_cuda,
+            executed: true,
+            replayed: is_cuda && st.cuda_graph_replays > 0,
+            refused: false,
+            skipped: false,
+            captures: st.cuda_graph_captures,
+            replays: st.cuda_graph_replays,
+            allocations_since_ready: allocs,
+            resident_bytes: Some(backend.resident_pinned_bytes()),
+            expected_packed_bytes: Some((n * k * 2) as u64),
+            max_abs_diff: Some(d_cap.max_abs_diff.max(d_rep.max_abs_diff)),
+            rel_l2_error: Some(d_cap.rel_l2_error.max(d_rep.rel_l2_error)),
+            detail: format!(
+                "cap_diff={:.6}, rep_diff={:.6}",
+                d_cap.max_abs_diff, d_rep.max_abs_diff
+            ),
+        });
+    }
+
+    // ------------------------------------------------------------------------
+    // 1b. `int8.convrot` (`gemm_int8_mma` via CheckpointWeightStore, 0 host decodes!)
+    // ------------------------------------------------------------------------
+    {
+        let w_logical = det_f32(n * k, 1201, 0.25);
+        let mut w_q = vec![0i8; n * k];
+        let mut w_scale = vec![0.0_f32; n];
+        for row in 0..n {
+            let mut w_rot = w_logical[row * k..(row + 1) * k].to_vec();
+            hadamard256_regular_inplace(&mut w_rot);
+            let mut amax = 0.0_f32;
+            for &v in &w_rot {
+                amax = amax.max(v.abs());
+            }
+            let scale = (amax / 127.0).max(1e-12);
+            w_scale[row] = scale;
+            let inv = 1.0_f32 / scale;
+            for col in 0..k {
+                w_q[row * k + col] =
+                    (w_rot[col] * inv).clamp(-127.0, 127.0).round_ties_even() as i8;
+            }
+        }
+        let layout = WeightEncoding::Int8
+            .quant_layout(&[n, k])
+            .ok_or("missing Int8 quant_layout")?;
+        let w_off = layout.offset("weight").ok_or("missing int8 weight part")? as usize;
+        let s_off = layout.offset("scale").ok_or("missing int8 scale part")? as usize;
+        let mut packed = vec![0u8; layout.bytes as usize];
+        for (i, &q) in w_q.iter().enumerate() {
+            packed[w_off + i] = q as u8;
+        }
+        for (i, &s) in w_scale.iter().enumerate() {
+            packed[s_off + i * 4..s_off + (i + 1) * 4].copy_from_slice(&s.to_le_bytes());
+        }
+
+        let store = Arc::new(CheckpointWeightStore::new());
+        store
+            .insert_bytes("model", "proj.weight", [n, k], WeightEncoding::Int8, packed)
+            .map_err(|e| e.to_string())?;
+        let graph = Ops::record(
+            &[("x", TensorDesc::contiguous(vec![m, k], DType::Bf16))],
+            store.as_ref(),
+            |ops, xs| ops.linear("proj", xs[0], n),
+        )
+        .map_err(|e| e.to_string())?;
+
+        if is_cuda && SmMask::INT8_MMA.contains(actual_target) {
+            let mut backend = LiveExecBackend::with_config_cuda(
+                Arc::clone(engine),
+                LiveBackendConfig {
+                    enable_cuda_graphs: true,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            backend.bind_weight_source(store);
+            let plan = compile_plan_for(&graph, &backend, &default_budget(256 << 20))
+                .map_err(|e| format!("int8.convrot plan: {e}"))?
+                .primary()
+                .ok_or("int8.convrot empty plan")?
+                .clone();
+            let chosen = plan
+                .schedule
+                .iter()
+                .find_map(|op| match op {
+                    ScheduleOp::ComputeNode { kernel_id, .. } => Some(kernel_id.clone()),
+                    _ => None,
+                })
+                .ok_or("int8.convrot missing compute node")?;
+            if chosen != "gemm_int8_mma" {
+                return Err(format!("int8.convrot expected gemm_int8_mma, got {chosen}"));
+            }
+            bind_cuda_plan(&graph, &plan).map_err(|e| format!("int8.convrot bind: {e}"))?;
+            kernels_used.insert(chosen.clone());
+            max_plan_vram = max_plan_vram.max(plan.peak_total_vram_bytes);
+
+            let out_cap = backend
+                .execute_plan_with_graph_capture(
+                    &graph,
+                    &plan,
+                    &BTreeMap::from([(graph.inputs[0], x_cap_bytes.clone())]),
+                )
+                .map_err(|e| format!("int8.convrot capture: {e}"))?;
+            let out_rep = backend
+                .execute_plan_with_graph_capture(
+                    &graph,
+                    &plan,
+                    &BTreeMap::from([(graph.inputs[0], x_rep_bytes.clone())]),
+                )
+                .map_err(|e| format!("int8.convrot replay: {e}"))?;
+            let resident = backend.resident_pinned_bytes();
+            if resident != layout.bytes {
+                return Err(format!(
+                    "int8.convrot resident bytes {resident} != packed parts {}",
+                    layout.bytes
+                ));
+            }
+            let allocs = out_cap
+                .allocations_during_run
+                .max(out_rep.allocations_during_run);
+            if allocs != 0 {
+                return Err(format!(
+                    "int8.convrot unexpected allocations after Ready: {allocs}"
+                ));
+            }
+            let st = backend.stats().clone();
+            if st.cuda_graph_captures == 0 || st.cuda_graph_replays == 0 {
+                return Err(format!(
+                    "int8.convrot expected captures>0 & replays>0, got captures={} replays={}",
+                    st.cuda_graph_captures, st.cuda_graph_replays
+                ));
+            }
+            let got_cap = decode_f32_slice(&out_cap.outputs[&graph.outputs[0]], DType::Bf16)
+                .map_err(|e| e.to_string())?;
+            let got_rep = decode_f32_slice(&out_rep.outputs[&graph.outputs[0]], DType::Bf16)
+                .map_err(|e| e.to_string())?;
+
+            let int8_oracle = |x_in: &[f32]| -> (Vec<f32>, Vec<f32>) {
+                let mut ref_q = vec![0.0_f32; m * n];
+                let mut ref_log = vec![0.0_f32; m * n];
+                for row in 0..m {
+                    let mut x_rot = x_in[row * k..(row + 1) * k].to_vec();
+                    hadamard256_regular_inplace(&mut x_rot);
+                    let mut amax = 0.0_f32;
+                    for &v in &x_rot {
+                        amax = amax.max(v.abs());
+                    }
+                    let xs = (amax / 127.0).max(1e-12);
+                    let inv = 1.0_f32 / xs;
+                    let x_q: Vec<i8> = x_rot
+                        .iter()
+                        .map(|&v| (v * inv).clamp(-127.0, 127.0).round_ties_even() as i8)
+                        .collect();
+                    for col in 0..n {
+                        let mut acc_i32 = 0i32;
+                        let mut acc_f64 = 0.0_f64;
+                        for t in 0..k {
+                            acc_i32 += i32::from(x_q[t]) * i32::from(w_q[col * k + t]);
+                            acc_f64 +=
+                                f64::from(x_in[row * k + t]) * f64::from(w_logical[col * k + t]);
+                        }
+                        ref_q[row * n + col] =
+                            (f64::from(acc_i32) * f64::from(xs) * f64::from(w_scale[col])) as f32;
+                        ref_log[row * n + col] = acc_f64 as f32;
+                    }
+                }
+                (ref_q, ref_log)
+            };
+            let (rq_cap, rl_cap) = int8_oracle(&x_cap_bf16);
+            let (rq_rep, rl_rep) = int8_oracle(&x_rep_bf16);
+            let dq_cap = checked_diff_f32(&got_cap, &rq_cap)?;
+            let dq_rep = checked_diff_f32(&got_rep, &rq_rep)?;
+            let dl_cap = checked_diff_f32(&got_cap, &rl_cap)?;
+            let dl_rep = checked_diff_f32(&got_rep, &rl_rep)?;
+            if dq_cap.max_abs_diff > 0.05
+                || dq_rep.max_abs_diff > 0.05
+                || dl_cap.max_abs_diff > 0.25
+                || dl_rep.max_abs_diff > 0.25
+            {
+                return Err(format!(
+                    "int8.convrot parity failed: q_cap={} q_rep={} log_cap={} log_rep={}",
+                    dq_cap.max_abs_diff,
+                    dq_rep.max_abs_diff,
+                    dl_cap.max_abs_diff,
+                    dl_rep.max_abs_diff
+                ));
+            }
+            total_captures += st.cuda_graph_captures;
+            total_replays += st.cuda_graph_replays;
+            total_h2d += st.pinned_bytes_uploaded_total;
+            total_d2h += st.device_to_host_output_bytes_last_run;
+            max_allocs = max_allocs.max(allocs);
+            lane_rows.push(LaneEntry {
+                lane: "int8.convrot",
+                target: actual_target.as_str().to_owned(),
+                kernel_id: Some(chosen),
+                state: "replayed",
+                bound: true,
+                executed: true,
+                replayed: true,
+                refused: false,
+                skipped: false,
+                captures: st.cuda_graph_captures,
+                replays: st.cuda_graph_replays,
+                allocations_since_ready: allocs,
+                resident_bytes: Some(resident),
+                expected_packed_bytes: Some(layout.bytes),
+                max_abs_diff: Some(dq_cap.max_abs_diff.max(dq_rep.max_abs_diff)),
+                rel_l2_error: Some(dl_cap.rel_l2_error.max(dl_rep.rel_l2_error)),
+                detail: format!(
+                    "vs_int8_cap={:.5}, vs_int8_rep={:.5}, vs_logical_f64_cap={:.5}, resident==packed ({})",
+                    dq_cap.max_abs_diff, dq_rep.max_abs_diff, dl_cap.max_abs_diff, resident
+                ),
+            });
+        } else if is_cuda {
+            let mut backend =
+                LiveExecBackend::new_cuda(Arc::clone(engine)).map_err(|e| e.to_string())?;
+            backend.bind_weight_source(store);
+            match compile_plan_for(&graph, &backend, &default_budget(256 << 20)) {
+                Err(PlanError::KernelSelectionRefused { .. }) => {
+                    lane_rows.push(LaneEntry {
+                        lane: "int8.convrot",
+                        target: actual_target.as_str().to_owned(),
+                        kernel_id: None,
+                        state: "refused",
+                        bound: false,
+                        executed: false,
+                        replayed: false,
+                        refused: true,
+                        skipped: false,
+                        captures: 0,
+                        replays: 0,
+                        allocations_since_ready: 0,
+                        resident_bytes: None,
+                        expected_packed_bytes: Some(layout.bytes),
+                        max_abs_diff: None,
+                        rel_l2_error: None,
+                        detail: format!("explicit pre-Ready refusal on {actual_target}"),
+                    });
+                }
+                other => {
+                    return Err(format!(
+                        "int8.convrot expected pre-Ready refusal on {actual_target}, got {other:?}"
+                    ));
+                }
+            }
+        } else {
+            lane_rows.push(LaneEntry {
+                lane: "int8.convrot",
+                target: actual_target.as_str().to_owned(),
+                kernel_id: None,
+                state: "skipped",
+                bound: false,
+                executed: false,
+                replayed: false,
+                refused: false,
+                skipped: true,
+                captures: 0,
+                replays: 0,
+                allocations_since_ready: 0,
+                resident_bytes: None,
+                expected_packed_bytes: Some(layout.bytes),
+                max_abs_diff: None,
+                rel_l2_error: None,
+                detail: "CUDA GPU required to execute gemm_int8_mma".to_owned(),
+            });
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 1c. `fp8` (`gemm_fp8_tma` on sm_90/sm_100/sm_103/sm_120/sm_121; explicit refusal on sm_89!)
+    // ------------------------------------------------------------------------
+    {
+        let w_logical = det_f32(n * k, 1301, 0.25);
+        let mut w_q = vec![0u8; n * k];
+        let mut w_scale = vec![0.0_f32; n];
+        for row in 0..n {
+            let mut amax = 0.0_f32;
+            for col in 0..k {
+                amax = amax.max(w_logical[row * k + col].abs());
+            }
+            let scale = (amax / 448.0).max(1e-12);
+            w_scale[row] = scale;
+            let inv = 1.0_f32 / scale;
+            for col in 0..k {
+                w_q[row * k + col] = f32_to_fp8_e4m3fn_cpu(w_logical[row * k + col] * inv);
+            }
+        }
+        let layout = WeightEncoding::Fp8
+            .quant_layout(&[n, k])
+            .ok_or("missing Fp8 quant_layout")?;
+        let w_off = layout.offset("weight").ok_or("missing fp8 weight part")? as usize;
+        let s_off = layout.offset("scale").ok_or("missing fp8 scale part")? as usize;
+        let mut packed = vec![0u8; layout.bytes as usize];
+        packed[w_off..w_off + w_q.len()].copy_from_slice(&w_q);
+        for (i, &s) in w_scale.iter().enumerate() {
+            packed[s_off + i * 4..s_off + (i + 1) * 4].copy_from_slice(&s.to_le_bytes());
+        }
+
+        let store = Arc::new(CheckpointWeightStore::new());
+        store
+            .insert_bytes("model", "proj.weight", [n, k], WeightEncoding::Fp8, packed)
+            .map_err(|e| e.to_string())?;
+        let graph = Ops::record(
+            &[("x", TensorDesc::contiguous(vec![m, k], DType::Bf16))],
+            store.as_ref(),
+            |ops, xs| ops.linear("proj", xs[0], n),
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Always verify sm_89 explicitly refuses `fp8` pre-Ready (never silently skipped).
+        let sm89_refusal = compile_plan_ladder_prepared(
+            &graph,
+            ExecTarget::Sm89,
+            &default_budget(256 << 20),
+            |_, _| Ok(1 << 20),
+        );
+        if !matches!(sm89_refusal, Err(PlanError::KernelSelectionRefused { .. })) {
+            return Err(format!(
+                "fp8 on sm_89 must refuse pre-Ready with KernelSelectionRefused, got {sm89_refusal:?}"
+            ));
+        }
+
+        if is_cuda && SmMask::FP8_TMA.contains(actual_target) {
+            let mut backend = LiveExecBackend::with_config_cuda(
+                Arc::clone(engine),
+                LiveBackendConfig {
+                    enable_cuda_graphs: true,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            backend.bind_weight_source(store);
+            let plan = compile_plan_for(&graph, &backend, &default_budget(256 << 20))
+                .map_err(|e| format!("fp8 plan: {e}"))?
+                .primary()
+                .ok_or("fp8 empty plan")?
+                .clone();
+            let chosen = plan
+                .schedule
+                .iter()
+                .find_map(|op| match op {
+                    ScheduleOp::ComputeNode { kernel_id, .. } => Some(kernel_id.clone()),
+                    _ => None,
+                })
+                .ok_or("fp8 missing compute node")?;
+            if chosen != "gemm_fp8_tma" {
+                return Err(format!("fp8 expected gemm_fp8_tma, got {chosen}"));
+            }
+            bind_cuda_plan(&graph, &plan).map_err(|e| format!("fp8 bind: {e}"))?;
+            kernels_used.insert(chosen.clone());
+            max_plan_vram = max_plan_vram.max(plan.peak_total_vram_bytes);
+
+            let out_cap = backend
+                .execute_plan_with_graph_capture(
+                    &graph,
+                    &plan,
+                    &BTreeMap::from([(graph.inputs[0], x_cap_bytes.clone())]),
+                )
+                .map_err(|e| format!("fp8 capture: {e}"))?;
+            let out_rep = backend
+                .execute_plan_with_graph_capture(
+                    &graph,
+                    &plan,
+                    &BTreeMap::from([(graph.inputs[0], x_rep_bytes.clone())]),
+                )
+                .map_err(|e| format!("fp8 replay: {e}"))?;
+            let resident = backend.resident_pinned_bytes();
+            if resident != layout.bytes {
+                return Err(format!(
+                    "fp8 resident bytes {resident} != packed parts {}",
+                    layout.bytes
+                ));
+            }
+            let allocs = out_cap
+                .allocations_during_run
+                .max(out_rep.allocations_during_run);
+            if allocs != 0 {
+                return Err(format!("fp8 unexpected allocations after Ready: {allocs}"));
+            }
+            let st = backend.stats().clone();
+            if st.cuda_graph_captures == 0 || st.cuda_graph_replays == 0 {
+                return Err(format!(
+                    "fp8 expected captures>0 & replays>0, got captures={} replays={}",
+                    st.cuda_graph_captures, st.cuda_graph_replays
+                ));
+            }
+            let got_cap = decode_f32_slice(&out_cap.outputs[&graph.outputs[0]], DType::Bf16)
+                .map_err(|e| e.to_string())?;
+            let got_rep = decode_f32_slice(&out_rep.outputs[&graph.outputs[0]], DType::Bf16)
+                .map_err(|e| e.to_string())?;
+            let w_q_ref = w_q.as_slice();
+            let w_deq: Vec<f32> = (0..n)
+                .flat_map(|row| {
+                    let sc = f64::from(w_scale[row]);
+                    (0..k).map(move |col| {
+                        (f64::from(fp8_e4m3_to_f32(w_q_ref[row * k + col])) * sc) as f32
+                    })
+                })
+                .collect();
+            let ref_cap = linear_f64_ref(&x_cap_bf16, &w_deq, m, n, k);
+            let ref_rep = linear_f64_ref(&x_rep_bf16, &w_deq, m, n, k);
+            let d_cap = checked_diff_f32(&got_cap, &ref_cap)?;
+            let d_rep = checked_diff_f32(&got_rep, &ref_rep)?;
+            if d_cap.max_abs_diff > 0.25
+                || d_rep.max_abs_diff > 0.25
+                || d_cap.rel_l2_error > 0.05
+                || d_rep.rel_l2_error > 0.05
+            {
+                return Err(format!(
+                    "fp8 F64 parity failed: cap=(max={} rel={}) rep=(max={} rel={})",
+                    d_cap.max_abs_diff, d_cap.rel_l2_error, d_rep.max_abs_diff, d_rep.rel_l2_error
+                ));
+            }
+            total_captures += st.cuda_graph_captures;
+            total_replays += st.cuda_graph_replays;
+            total_h2d += st.pinned_bytes_uploaded_total;
+            total_d2h += st.device_to_host_output_bytes_last_run;
+            max_allocs = max_allocs.max(allocs);
+            lane_rows.push(LaneEntry {
+                lane: "fp8",
+                target: actual_target.as_str().to_owned(),
+                kernel_id: Some(chosen),
+                state: "replayed",
+                bound: true,
+                executed: true,
+                replayed: true,
+                refused: false,
+                skipped: false,
+                captures: st.cuda_graph_captures,
+                replays: st.cuda_graph_replays,
+                allocations_since_ready: allocs,
+                resident_bytes: Some(resident),
+                expected_packed_bytes: Some(layout.bytes),
+                max_abs_diff: Some(d_cap.max_abs_diff.max(d_rep.max_abs_diff)),
+                rel_l2_error: Some(d_cap.rel_l2_error.max(d_rep.rel_l2_error)),
+                detail: format!(
+                    "cap_diff={:.5}, rep_diff={:.5}, sm89_pre_ready_refusal=verified",
+                    d_cap.max_abs_diff, d_rep.max_abs_diff
+                ),
+            });
+        } else if is_cuda {
+            let mut backend =
+                LiveExecBackend::new_cuda(Arc::clone(engine)).map_err(|e| e.to_string())?;
+            backend.bind_weight_source(store);
+            match compile_plan_for(&graph, &backend, &default_budget(256 << 20)) {
+                Err(PlanError::KernelSelectionRefused { .. }) => {
+                    lane_rows.push(LaneEntry {
+                        lane: "fp8",
+                        target: actual_target.as_str().to_owned(),
+                        kernel_id: None,
+                        state: "refused",
+                        bound: false,
+                        executed: false,
+                        replayed: false,
+                        refused: true,
+                        skipped: false,
+                        captures: 0,
+                        replays: 0,
+                        allocations_since_ready: 0,
+                        resident_bytes: None,
+                        expected_packed_bytes: Some(layout.bytes),
+                        max_abs_diff: None,
+                        rel_l2_error: None,
+                        detail: format!(
+                            "explicit pre-Ready refusal on live {actual_target} (gemm_fp8_tma requires sm90+)"
+                        ),
+                    });
+                }
+                other => {
+                    return Err(format!(
+                        "fp8 expected explicit pre-Ready refusal on {actual_target}, got {other:?}"
+                    ));
+                }
+            }
+        } else {
+            lane_rows.push(LaneEntry {
+                lane: "fp8",
+                target: actual_target.as_str().to_owned(),
+                kernel_id: None,
+                state: "skipped",
+                bound: false,
+                executed: false,
+                replayed: false,
+                refused: false,
+                skipped: true,
+                captures: 0,
+                replays: 0,
+                allocations_since_ready: 0,
+                resident_bytes: None,
+                expected_packed_bytes: Some(layout.bytes),
+                max_abs_diff: None,
+                rel_l2_error: None,
+                detail: "sm89_pre_ready_refusal=verified; live gemm_fp8_tma requires CUDA sm90+"
+                    .to_owned(),
+            });
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 1d. `nvfp4` (`gemm_nvfp4` on sm_100/sm_103/sm_120/sm_121; explicit refusal on sm_89/sm_86!)
+    // ------------------------------------------------------------------------
+    {
+        const E2M1_LUT: [f32; 16] = [
+            0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+        ];
+        const SCALE_CODES: [u8; 4] = [0x30, 0x34, 0x38, 0x3C]; // 0.5, 0.75, 1.0, 1.5 exact E4M3
+        let scale_2 = 0.25_f32;
+        let mut w_nibbles = vec![0u8; n * (k / 2)];
+        let mut w_block_scales = vec![0u8; n * (k / 16)];
+        let mut w_deq = vec![0.0_f32; n * k];
+
+        let mut st_rng = 0x517c_c1b7_2722_0a95_u64;
+        let mut next_u = || {
+            st_rng = st_rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            st_rng
+        };
+        for row in 0..n {
+            for blk in 0..(k / 16) {
+                let sc_code = SCALE_CODES[(next_u() >> 60) as usize & 3];
+                w_block_scales[row * (k / 16) + blk] = sc_code;
+                let sc = f64::from(fp8_e4m3_to_f32(sc_code)) * f64::from(scale_2);
+                for pair in 0..8 {
+                    let lo_idx = ((next_u() >> 56) as usize) & 0x0F;
+                    let hi_idx = ((next_u() >> 56) as usize) & 0x0F;
+                    let col0 = blk * 16 + pair * 2;
+                    let col1 = col0 + 1;
+                    // LowFirst nibble order matching `gemm_nvfp4.cu` & `cozytensors`:
+                    w_nibbles[row * (k / 2) + col0 / 2] = (lo_idx as u8) | ((hi_idx as u8) << 4);
+                    w_deq[row * k + col0] = (f64::from(E2M1_LUT[lo_idx]) * sc) as f32;
+                    w_deq[row * k + col1] = (f64::from(E2M1_LUT[hi_idx]) * sc) as f32;
+                }
+            }
+        }
+
+        // Construct E2M1-grid-aligned activations so dynamic NVFP4 activation quantization has
+        // minimal quantization noise and checks real Blackwell FP4 Tensor Core math sharply!
+        let make_nvfp4_x = |seed: u64| -> Vec<f32> {
+            let mut s = seed;
+            let mut out = vec![0.0_f32; m * k];
+            for row in 0..m {
+                for blk in 0..(k / 16) {
+                    let bscale = if (row + blk) % 2 == 0 {
+                        0.25_f32
+                    } else {
+                        0.5_f32
+                    };
+                    for j in 0..16 {
+                        s = s
+                            .wrapping_mul(6364136223846793005)
+                            .wrapping_add(1442695040888963407);
+                        let code = ((s >> 56) as usize) & 0x0F;
+                        out[row * k + blk * 16 + j] = E2M1_LUT[code] * bscale;
+                    }
+                }
+            }
+            bf16_roundtrip(&out)
+        };
+        let x4_cap = make_nvfp4_x(1401);
+        let x4_rep = make_nvfp4_x(1402);
+        let x4_cap_bytes = encode_f32_slice(&x4_cap, DType::Bf16).map_err(|e| e.to_string())?;
+        let x4_rep_bytes = encode_f32_slice(&x4_rep, DType::Bf16).map_err(|e| e.to_string())?;
+
+        let layout = WeightEncoding::NvFp4
+            .quant_layout(&[n, k])
+            .ok_or("missing NvFp4 quant_layout")?;
+        let w_off = layout.offset("weight").ok_or("missing nvfp4 weight")? as usize;
+        let s_off = layout.offset("scale").ok_or("missing nvfp4 scale")? as usize;
+        let s2_off = layout.offset("scale_2").ok_or("missing nvfp4 scale_2")? as usize;
+        let mut packed = vec![0u8; layout.bytes as usize];
+        packed[w_off..w_off + w_nibbles.len()].copy_from_slice(&w_nibbles);
+        packed[s_off..s_off + w_block_scales.len()].copy_from_slice(&w_block_scales);
+        packed[s2_off..s2_off + 4].copy_from_slice(&scale_2.to_le_bytes());
+
+        let store = Arc::new(CheckpointWeightStore::new());
+        store
+            .insert_bytes(
+                "model",
+                "proj.weight",
+                [n, k],
+                WeightEncoding::NvFp4,
+                packed,
+            )
+            .map_err(|e| e.to_string())?;
+        let graph = Ops::record(
+            &[("x", TensorDesc::contiguous(vec![m, k], DType::Bf16))],
+            store.as_ref(),
+            |ops, xs| ops.linear("proj", xs[0], n),
+        )
+        .map_err(|e| e.to_string())?;
+
+        for refused_sm in [ExecTarget::Sm89, ExecTarget::Sm86] {
+            let r = compile_plan_ladder_prepared(
+                &graph,
+                refused_sm,
+                &default_budget(256 << 20),
+                |_, _| Ok(0),
+            );
+            if !matches!(r, Err(PlanError::KernelSelectionRefused { .. })) {
+                return Err(format!(
+                    "nvfp4 on {refused_sm} must refuse pre-Ready with KernelSelectionRefused, got {r:?}"
+                ));
+            }
+        }
+
+        if is_cuda && SmMask::NVFP4.contains(actual_target) {
+            let mut backend = LiveExecBackend::with_config_cuda(
+                Arc::clone(engine),
+                LiveBackendConfig {
+                    enable_cuda_graphs: true,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            backend.bind_weight_source(store);
+            let plan = compile_plan_for(&graph, &backend, &default_budget(256 << 20))
+                .map_err(|e| format!("nvfp4 plan: {e}"))?
+                .primary()
+                .ok_or("nvfp4 empty plan")?
+                .clone();
+            let chosen = plan
+                .schedule
+                .iter()
+                .find_map(|op| match op {
+                    ScheduleOp::ComputeNode { kernel_id, .. } => Some(kernel_id.clone()),
+                    _ => None,
+                })
+                .ok_or("nvfp4 missing compute node")?;
+            if chosen != "gemm_nvfp4" {
+                return Err(format!("nvfp4 expected gemm_nvfp4, got {chosen}"));
+            }
+            bind_cuda_plan(&graph, &plan).map_err(|e| format!("nvfp4 bind: {e}"))?;
+            kernels_used.insert(chosen.clone());
+            max_plan_vram = max_plan_vram.max(plan.peak_total_vram_bytes);
+
+            let out_cap = backend
+                .execute_plan_with_graph_capture(
+                    &graph,
+                    &plan,
+                    &BTreeMap::from([(graph.inputs[0], x4_cap_bytes)]),
+                )
+                .map_err(|e| format!("nvfp4 capture: {e}"))?;
+            let out_rep = backend
+                .execute_plan_with_graph_capture(
+                    &graph,
+                    &plan,
+                    &BTreeMap::from([(graph.inputs[0], x4_rep_bytes)]),
+                )
+                .map_err(|e| format!("nvfp4 replay: {e}"))?;
+            let resident = backend.resident_pinned_bytes();
+            if resident != layout.bytes {
+                return Err(format!(
+                    "nvfp4 resident bytes {resident} != packed parts {}",
+                    layout.bytes
+                ));
+            }
+            let allocs = out_cap
+                .allocations_during_run
+                .max(out_rep.allocations_during_run);
+            if allocs != 0 {
+                return Err(format!(
+                    "nvfp4 unexpected allocations after Ready: {allocs}"
+                ));
+            }
+            let st = backend.stats().clone();
+            if st.cuda_graph_captures == 0 || st.cuda_graph_replays == 0 {
+                return Err(format!(
+                    "nvfp4 expected captures>0 & replays>0, got captures={} replays={}",
+                    st.cuda_graph_captures, st.cuda_graph_replays
+                ));
+            }
+            let got_cap = decode_f32_slice(&out_cap.outputs[&graph.outputs[0]], DType::Bf16)
+                .map_err(|e| e.to_string())?;
+            let got_rep = decode_f32_slice(&out_rep.outputs[&graph.outputs[0]], DType::Bf16)
+                .map_err(|e| e.to_string())?;
+            let ref_cap = linear_f64_ref(&x4_cap, &w_deq, m, n, k);
+            let ref_rep = linear_f64_ref(&x4_rep, &w_deq, m, n, k);
+            let d_cap = checked_diff_f32(&got_cap, &ref_cap)?;
+            let d_rep = checked_diff_f32(&got_rep, &ref_rep)?;
+            if d_cap.rel_l2_error > 0.08 || d_rep.rel_l2_error > 0.08 {
+                return Err(format!(
+                    "nvfp4 F64 parity failed: cap=(max={} rel={}) rep=(max={} rel={})",
+                    d_cap.max_abs_diff, d_cap.rel_l2_error, d_rep.max_abs_diff, d_rep.rel_l2_error
+                ));
+            }
+            total_captures += st.cuda_graph_captures;
+            total_replays += st.cuda_graph_replays;
+            total_h2d += st.pinned_bytes_uploaded_total;
+            total_d2h += st.device_to_host_output_bytes_last_run;
+            max_allocs = max_allocs.max(allocs);
+            lane_rows.push(LaneEntry {
+                lane: "nvfp4",
+                target: actual_target.as_str().to_owned(),
+                kernel_id: Some(chosen),
+                state: "replayed",
+                bound: true,
+                executed: true,
+                replayed: true,
+                refused: false,
+                skipped: false,
+                captures: st.cuda_graph_captures,
+                replays: st.cuda_graph_replays,
+                allocations_since_ready: allocs,
+                resident_bytes: Some(resident),
+                expected_packed_bytes: Some(layout.bytes),
+                max_abs_diff: Some(d_cap.max_abs_diff.max(d_rep.max_abs_diff)),
+                rel_l2_error: Some(d_cap.rel_l2_error.max(d_rep.rel_l2_error)),
+                detail: format!(
+                    "cap_rel_l2={:.5}, rep_rel_l2={:.5}, sm86/sm89_pre_ready_refusal=verified",
+                    d_cap.rel_l2_error, d_rep.rel_l2_error
+                ),
+            });
+        } else if is_cuda {
+            let mut backend =
+                LiveExecBackend::new_cuda(Arc::clone(engine)).map_err(|e| e.to_string())?;
+            backend.bind_weight_source(store);
+            match compile_plan_for(&graph, &backend, &default_budget(256 << 20)) {
+                Err(PlanError::KernelSelectionRefused { .. }) => {
+                    lane_rows.push(LaneEntry {
+                        lane: "nvfp4",
+                        target: actual_target.as_str().to_owned(),
+                        kernel_id: None,
+                        state: "refused",
+                        bound: false,
+                        executed: false,
+                        replayed: false,
+                        refused: true,
+                        skipped: false,
+                        captures: 0,
+                        replays: 0,
+                        allocations_since_ready: 0,
+                        resident_bytes: None,
+                        expected_packed_bytes: Some(layout.bytes),
+                        max_abs_diff: None,
+                        rel_l2_error: None,
+                        detail: format!(
+                            "explicit pre-Ready refusal on live {actual_target} (gemm_nvfp4 requires Blackwell sm100+)"
+                        ),
+                    });
+                }
+                other => {
+                    return Err(format!(
+                        "nvfp4 expected explicit pre-Ready refusal on {actual_target}, got {other:?}"
+                    ));
+                }
+            }
+        } else {
+            lane_rows.push(LaneEntry {
+                lane: "nvfp4",
+                target: actual_target.as_str().to_owned(),
+                kernel_id: None,
+                state: "skipped",
+                bound: false,
+                executed: false,
+                replayed: false,
+                refused: false,
+                skipped: true,
+                captures: 0,
+                replays: 0,
+                allocations_since_ready: 0,
+                resident_bytes: None,
+                expected_packed_bytes: Some(layout.bytes),
+                max_abs_diff: None,
+                rel_l2_error: None,
+                detail:
+                    "sm86/sm89_pre_ready_refusal=verified; live gemm_nvfp4 requires CUDA Blackwell"
+                        .to_owned(),
+            });
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 1e. `w4a8` and `svdq`: explicit pre-Ready refusal everywhere!
+    // ------------------------------------------------------------------------
+    for (lane_name, scheme) in [("w4a8", "w4a8.convrot"), ("svdq", "svdq.nvfp4")] {
+        let (_, msg) = verify_unsupported_encoded_checkpoint_refused(scheme)?;
+        lane_rows.push(LaneEntry {
+            lane: lane_name,
+            target: actual_target.as_str().to_owned(),
+            kernel_id: None,
+            state: "refused",
+            bound: false,
+            executed: false,
+            replayed: false,
+            refused: true,
+            skipped: false,
+            captures: 0,
+            replays: 0,
+            allocations_since_ready: 0,
+            resident_bytes: None,
+            expected_packed_bytes: None,
+            max_abs_diff: None,
+            rel_l2_error: None,
+            detail: msg,
+        });
+    }
+
+    let status = if is_cuda {
+        CaseStatus::Passed
+    } else {
+        open_refusals.push("CUDA GPU not active (CPU smoke mode)".to_owned());
+        CaseStatus::Unqualified
+    };
+
+    Ok(CaseReceipt {
+        name: "lanes",
+        status,
+        actual_dispatched_lane: format!("live_target:{}", actual_target.as_str()),
+        kernels_used: kernels_used.into_iter().collect(),
+        reference: "independent F64 GEMM + exact Hadamard/E4M3/E2M1 quantized oracles".to_owned(),
+        result: serde_json::json!({
+            "actual_target": actual_target.as_str(),
+            "lanes": lane_rows,
+        }),
+        peak_vram_plan_bytes: max_plan_vram,
+        peak_vram_nvml_bytes: sample_nvml_process_bytes(engine),
+        transfers_h2d_bytes: total_h2d,
+        transfers_d2h_bytes: total_d2h,
+        captures: total_captures,
+        replays: total_replays,
+        compiles_after_ready: tracker.compiles_after_ready(),
+        allocations_since_ready: max_allocs,
+        open_refusals,
+        detail: serde_json::json!({
+            "m": m,
+            "n": n,
+            "k": k,
+            "detected_sm_arch": engine.arch().as_str(),
+        }),
+        error: None,
+    })
+}
+
+// ============================================================================
+// Case 2: `capture_replay` (distinct weights per block + changed inputs on replay)
+// ============================================================================
+
+fn case_2_capture_replay(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, String> {
+    let (num_blocks, batch, seq, dim) = (4usize, 1usize, 32usize, 256usize);
+    let mut resolver = MemoryWeightResolver::new();
+    for i in 0..num_blocks {
+        resolver
+            .insert_bf16("model", format!("blocks.{i}.norm.weight"), vec![dim])
+            .map_err(|e| e.to_string())?;
+        resolver
+            .insert_bf16("model", format!("blocks.{i}.fc1.weight"), vec![dim, dim])
+            .map_err(|e| e.to_string())?;
+        resolver
+            .insert_bf16("model", format!("blocks.{i}.fc2.weight"), vec![dim, dim])
+            .map_err(|e| e.to_string())?;
+    }
+
+    let x_desc = TensorDesc::contiguous(vec![batch, seq, dim], DType::Bf16);
+    let graph = Ops::record(&[("x", x_desc)], &resolver, |ops, xs| {
+        let mut h = xs[0];
+        for i in 0..num_blocks {
+            h = ops.block(i, "blocks", |b| {
+                let y = b.rms_norm("norm", h, 1e-6)?;
+                let y = b.linear("fc1", y, dim)?;
+                let y = b.silu(y)?;
+                let y = b.linear("fc2", y, dim)?;
+                b.add(h, y)
+            })?;
+        }
+        Ok(h)
+    })
+    .map_err(|e| e.to_string())?;
+
+    let mut backend = LiveExecBackend::with_config(
+        Arc::clone(engine),
+        LiveBackendConfig {
+            enable_cuda_graphs: false,
+            ..Default::default()
+        },
+    );
+    for i in 0..num_blocks {
+        let seed_base = 200 + (i as u64) * 37;
+        let w_norm: Vec<f32> = (0..dim)
+            .map(|c| 0.9 + 0.2 * (((c + i * 7) % 13) as f32 / 12.0))
+            .collect();
+        backend.insert_weight_bf16("model", format!("blocks.{i}.norm.weight"), &w_norm);
+        backend.insert_weight_bf16(
+            "model",
+            format!("blocks.{i}.fc1.weight"),
+            &det_f32(dim * dim, seed_base + 1, 0.04),
+        );
+        backend.insert_weight_bf16(
+            "model",
+            format!("blocks.{i}.fc2.weight"),
+            &det_f32(dim * dim, seed_base + 2, 0.04),
+        );
+    }
+
+    let mut tracker = CompileTracker::default();
+    let plan = tracker
+        .compile_plan(&graph, &backend, &default_budget(256 << 20))
+        .map_err(|e| e.to_string())?
+        .primary()
+        .ok_or("empty plan ladder")?
+        .clone();
+    tracker.enter_ready();
+
+    let x_cap_vals = bf16_roundtrip(&det_f32(batch * seq * dim, 2001, 0.5));
+    let x_rep_vals = bf16_roundtrip(&det_f32(batch * seq * dim, 2999, 0.5));
+    let input_sep = checked_diff_f32(&x_cap_vals, &x_rep_vals)?;
+    if input_sep.max_abs_diff < 0.1 {
+        return Err("capture and replay inputs are not sufficiently distinct".to_owned());
+    }
+    let in_cap = BTreeMap::from([(
+        graph.inputs[0],
+        encode_f32_slice(&x_cap_vals, DType::Bf16).map_err(|e| e.to_string())?,
+    )]);
+    let in_rep = BTreeMap::from([(
+        graph.inputs[0],
+        encode_f32_slice(&x_rep_vals, DType::Bf16).map_err(|e| e.to_string())?,
+    )]);
+
+    let out_eager_cap = backend
+        .execute_plan_with_graph_capture(&graph, &plan, &in_cap)
+        .map_err(|e| e.to_string())?;
+    let out_eager_rep = backend
+        .execute_plan_with_graph_capture(&graph, &plan, &in_rep)
+        .map_err(|e| e.to_string())?;
+    let eager_cap = decode_f32_slice(&out_eager_cap.outputs[&graph.outputs[0]], DType::Bf16)
+        .map_err(|e| e.to_string())?;
+    let eager_rep = decode_f32_slice(&out_eager_rep.outputs[&graph.outputs[0]], DType::Bf16)
+        .map_err(|e| e.to_string())?;
+    let out_sep = checked_diff_f32(&eager_cap, &eager_rep)?;
+    if out_sep.max_abs_diff < 0.1 {
+        return Err(format!(
+            "changed inputs did not materially change output (diff={})",
+            out_sep.max_abs_diff
+        ));
+    }
+
+    backend.config_mut().enable_cuda_graphs = true;
+    let out_capture = backend
+        .execute_plan_with_graph_capture(&graph, &plan, &in_cap)
+        .map_err(|e| e.to_string())?;
+    let out_replay = backend
+        .execute_plan_with_graph_capture(&graph, &plan, &in_rep)
+        .map_err(|e| e.to_string())?;
+
+    let cap_vals = decode_f32_slice(&out_capture.outputs[&graph.outputs[0]], DType::Bf16)
+        .map_err(|e| e.to_string())?;
+    let rep_vals = decode_f32_slice(&out_replay.outputs[&graph.outputs[0]], DType::Bf16)
+        .map_err(|e| e.to_string())?;
+    let diff_cap = checked_diff_f32(&cap_vals, &eager_cap)?;
+    let diff_rep = checked_diff_f32(&rep_vals, &eager_rep)?;
+    checked_exact_bytes(
+        &out_capture.outputs[&graph.outputs[0]],
+        &out_eager_cap.outputs[&graph.outputs[0]],
+    )?;
+    checked_exact_bytes(
+        &out_replay.outputs[&graph.outputs[0]],
+        &out_eager_rep.outputs[&graph.outputs[0]],
+    )?;
+
+    if diff_cap.max_abs_diff != 0.0 || diff_rep.max_abs_diff != 0.0 {
+        return Err(format!(
+            "eager vs capture/replay mismatch: cap={} rep={}",
+            diff_cap.max_abs_diff, diff_rep.max_abs_diff
+        ));
+    }
+    let allocs = out_capture
+        .allocations_during_run
+        .max(out_replay.allocations_during_run);
+    if allocs != 0 {
+        return Err(format!("unexpected allocations after Ready: {allocs}"));
+    }
+    let st = backend.stats().clone();
+    if is_cuda && (st.cuda_graph_captures == 0 || st.cuda_graph_replays == 0) {
+        return Err(format!(
+            "expected cuda_graph_captures>=1 & cuda_graph_replays>=1, got captures={} replays={} fallbacks={}",
+            st.cuda_graph_captures, st.cuda_graph_replays, st.cuda_graph_fallbacks
+        ));
+    }
+
+    let mut open_refusals = Vec::new();
+    let status = if is_cuda {
+        CaseStatus::Passed
+    } else {
+        open_refusals.push("CUDA GPU not active (CPU smoke mode)".to_owned());
+        CaseStatus::Unqualified
+    };
+
+    Ok(CaseReceipt {
+        name: "capture_replay",
+        status,
+        actual_dispatched_lane: if is_cuda {
+            "cuda_graph_full_resident".to_owned()
+        } else {
+            "cpu_ref".to_owned()
+        },
+        kernels_used: collect_kernels(&[&plan]),
+        reference: "eager CUDA execution on distinct capture & replay inputs".to_owned(),
+        result: serde_json::json!({
+            "eager_vs_capture": diff_json(diff_cap),
+            "eager_vs_replay": diff_json(diff_rep),
+            "capture_vs_replay_output_separation": out_sep.max_abs_diff,
+        }),
+        peak_vram_plan_bytes: plan.peak_total_vram_bytes,
+        peak_vram_nvml_bytes: sample_nvml_process_bytes(engine),
+        transfers_h2d_bytes: st.pinned_bytes_uploaded_total,
+        transfers_d2h_bytes: st.device_to_host_output_bytes_last_run,
+        captures: st.cuda_graph_captures,
+        replays: st.cuda_graph_replays,
+        compiles_after_ready: tracker.compiles_after_ready(),
+        allocations_since_ready: allocs,
+        open_refusals,
+        detail: serde_json::json!({
+            "num_blocks": num_blocks,
+            "residency_mode": format!("{:?}", plan.residency_mode),
+            "distinct_weights_per_block": true,
+            "distinct_capture_vs_replay_inputs": true,
+        }),
+        error: None,
+    })
+}
+
+// ============================================================================
+// Case 3: `precision` (F32 Mod<'g> & GateResidual on BF16 x + cyclic refusal)
+// ============================================================================
+
+fn case_3_precision(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, String> {
+    let (batch, seq, dim) = (2usize, 4usize, 64usize);
+    let n = batch * seq * dim;
+    let eps = 1e-6_f32;
+
+    // Craft x where channel 0 has norm_x ~ 4.0 and exact F32 canceling shift = -norm_x,
+    // with F32 scale = 2^-9 (0.001953125 < 2^-8, sub-BF16-ULP around 1.0!).
+    // NEVER pre-round shift, scale, or gate to BF16!
+    let mut x_raw = vec![0.0_f32; n];
+    for row in 0..(batch * seq) {
+        x_raw[row * dim] = 2.0;
+        for c in 1..16 {
+            x_raw[row * dim + c] = 0.5 * if c % 2 == 0 { 1.0 } else { -1.0 };
+        }
+    }
+    let x_bf16 = bf16_roundtrip(&x_raw);
+
+    let rms0 = (x_bf16[..dim]
+        .iter()
+        .map(|&v| f64::from(v) * f64::from(v))
+        .sum::<f64>()
+        / (dim as f64)
+        + f64::from(eps))
+    .sqrt();
+    let norm0_f32: Vec<f32> = x_bf16[..dim]
+        .iter()
+        .map(|&v| (f64::from(v) / rms0) as f32)
+        .collect();
+    let shift_f32: Vec<f32> = (0..batch)
+        .flat_map(|_| norm0_f32.iter().map(|&v| -v))
+        .collect();
+    let sub_ulp_scale = 2.0_f32.powi(-9); // 0.001953125 < 2^-8 (1/256)
+    let scale_f32 = vec![sub_ulp_scale; batch * dim];
+
+    let mut gate_f32 = vec![0.0_f32; batch * dim];
+    for (i, slot) in gate_f32.iter_mut().enumerate() {
+        *slot = match i % 4 {
+            0 => 0.003_f32,
+            1 => -0.003_f32,
+            2 => 0.25_f32,
+            _ => -0.4_f32,
+        };
+    }
+    let y_bf16 = bf16_roundtrip(&det_f32(n, 3022, 1.0));
+    let x_zero = vec![0.0_f32; n];
+
+    let resolver = MemoryWeightResolver::new();
+    let desc_x = TensorDesc::contiguous(vec![batch, seq, dim], DType::Bf16);
+    let desc_p_f32 = TensorDesc::contiguous(vec![batch, dim], DType::F32);
+
+    let graph = Ops::record_multi(
+        &[
+            ("x", desc_x.clone()),
+            ("shift", desc_p_f32.clone()),
+            ("scale", desc_p_f32.clone()),
+            ("x_zero", desc_x.clone()),
+            ("y", desc_x.clone()),
+            ("gate", desc_p_f32.clone()),
+        ],
+        &resolver,
+        |ops, ins| {
+            let m = ops.modulate(
+                ins[0],
+                &Mod {
+                    shift: Some(ins[1]),
+                    scale: ins[2],
+                    rows: Rows::PerBatch,
+                },
+                Norm::RMS,
+                eps,
+            )?;
+            let gl = ops.gate_residual(ins[3], ins[4], ins[5], Rows::PerBatch, GateMode::Linear)?;
+            let gt = ops.gate_residual(ins[3], ins[4], ins[5], Rows::PerBatch, GateMode::Tanh)?;
+            let gs =
+                ops.gate_residual(ins[3], ins[4], ins[5], Rows::PerBatch, GateMode::Sigmoid)?;
+            Ok(vec![m, gl, gt, gs])
+        },
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut backend = LiveExecBackend::new(Arc::clone(engine));
+    let mut tracker = CompileTracker::default();
+    let plan = tracker
+        .compile_plan(&graph, &backend, &default_budget(128 << 20))
+        .map_err(|e| e.to_string())?
+        .primary()
+        .ok_or("empty precision plan")?
+        .clone();
+    tracker.enter_ready();
+    if is_cuda {
+        bind_cuda_plan(&graph, &plan).map_err(|e| format!("precision bind: {e}"))?;
+    }
+
+    let inputs = BTreeMap::from([
+        (
+            graph.inputs[0],
+            encode_f32_slice(&x_bf16, DType::Bf16).map_err(|e| e.to_string())?,
+        ),
+        (
+            graph.inputs[1],
+            encode_f32_slice(&shift_f32, DType::F32).map_err(|e| e.to_string())?,
+        ),
+        (
+            graph.inputs[2],
+            encode_f32_slice(&scale_f32, DType::F32).map_err(|e| e.to_string())?,
+        ),
+        (
+            graph.inputs[3],
+            encode_f32_slice(&x_zero, DType::Bf16).map_err(|e| e.to_string())?,
+        ),
+        (
+            graph.inputs[4],
+            encode_f32_slice(&y_bf16, DType::Bf16).map_err(|e| e.to_string())?,
+        ),
+        (
+            graph.inputs[5],
+            encode_f32_slice(&gate_f32, DType::F32).map_err(|e| e.to_string())?,
+        ),
+    ]);
+    let out = backend
+        .execute_plan_with_graph_capture(&graph, &plan, &inputs)
+        .map_err(|e| e.to_string())?;
+
+    let got_mod = decode_f32_slice(&out.outputs[&graph.outputs[0]], DType::Bf16)
+        .map_err(|e| e.to_string())?;
+    let got_lin = decode_f32_slice(&out.outputs[&graph.outputs[1]], DType::Bf16)
+        .map_err(|e| e.to_string())?;
+    let got_tanh = decode_f32_slice(&out.outputs[&graph.outputs[2]], DType::Bf16)
+        .map_err(|e| e.to_string())?;
+    let got_sig = decode_f32_slice(&out.outputs[&graph.outputs[3]], DType::Bf16)
+        .map_err(|e| e.to_string())?;
+
+    // Independent F64 references using exact unrounded F32 shift/scale/gate!
+    let mut ref_mod = vec![0.0_f32; n];
+    let mut ref_lin = vec![0.0_f32; n];
+    let mut ref_tanh = vec![0.0_f32; n];
+    let mut ref_sig = vec![0.0_f32; n];
+    for b in 0..batch {
+        for s in 0..seq {
+            let r_off = (b * seq + s) * dim;
+            let rms = (x_bf16[r_off..r_off + dim]
+                .iter()
+                .map(|&v| f64::from(v) * f64::from(v))
+                .sum::<f64>()
+                / (dim as f64)
+                + f64::from(eps))
+            .sqrt();
+            for c in 0..dim {
+                let idx = r_off + c;
+                let xn = f64::from(x_bf16[idx]) / rms;
+                let sc = f64::from(scale_f32[b * dim + c]);
+                let sh = f64::from(shift_f32[b * dim + c]);
+                ref_mod[idx] = (xn * (1.0 + sc) + sh) as f32;
+
+                let g = f64::from(gate_f32[b * dim + c]);
+                let y = f64::from(y_bf16[idx]);
+                ref_lin[idx] = (g * y) as f32;
+                ref_tanh[idx] = (g.tanh() * y) as f32;
+                ref_sig[idx] = ((1.0 / (1.0 + (-g).exp())) * y) as f32;
+            }
+        }
+    }
+
+    let d_mod = checked_diff_f32(&got_mod, &ref_mod)?;
+    let d_lin = checked_diff_f32(&got_lin, &ref_lin)?;
+    let d_tanh = checked_diff_f32(&got_tanh, &ref_tanh)?;
+    let d_sig = checked_diff_f32(&got_sig, &ref_sig)?;
+
+    if got_mod[0].abs() < 0.005 || d_mod.max_abs_diff > 5e-3 {
+        return Err(format!(
+            "F32 modulate scale=2^-9 failed: got[0]={} ref[0]={} max_diff={}",
+            got_mod[0], ref_mod[0], d_mod.max_abs_diff
+        ));
+    }
+    if d_lin.max_abs_diff > 5e-3 || d_tanh.max_abs_diff > 5e-3 || d_sig.max_abs_diff > 5e-3 {
+        return Err(format!(
+            "F32 gate_residual parity failed: lin={} tanh={} sig={}",
+            d_lin.max_abs_diff, d_tanh.max_abs_diff, d_sig.max_abs_diff
+        ));
+    }
+    if got_tanh[0].signum() != ref_tanh[0].signum()
+        || got_tanh[1].signum() != ref_tanh[1].signum()
+        || got_tanh[0] == 0.0
+        || got_tanh[1] == 0.0
+        || got_lin[0] == 0.0
+        || got_lin[1] == 0.0
+    {
+        return Err(format!(
+            "F32 gate ±0.003 collapsed: tanh=({}, {}), lin=({}, {})",
+            got_tanh[0], got_tanh[1], got_lin[0], got_lin[1]
+        ));
+    }
+
+    // Verify cyclic broadcast (`x [2, 4, D]` with `[4, D]` shift/scale) is refused at BOTH Ops & bind!
+    let bad_p = TensorDesc::contiguous(vec![seq, dim], DType::F32);
+    let ops_cyclic_err = Ops::record(
+        &[
+            ("x", desc_x.clone()),
+            ("shift", bad_p.clone()),
+            ("scale", bad_p.clone()),
+        ],
+        &resolver,
+        |ops, ins| {
+            ops.modulate(
+                ins[0],
+                &Mod {
+                    shift: Some(ins[1]),
+                    scale: ins[2],
+                    rows: Rows::PerBatch,
+                },
+                Norm::RMS,
+                eps,
+            )
+        },
+    );
+    if !matches!(ops_cyclic_err, Err(AuthorError::InvalidShape { .. })) {
+        return Err(format!(
+            "Ops::modulate must refuse cyclic [4, D] broadcast on [2, 4, D], got {ops_cyclic_err:?}"
+        ));
+    }
+    let mut gb = GraphBuilder::new();
+    let gx = gb.input("x", desc_x.clone());
+    let gsh = gb.input("shift", bad_p.clone());
+    let gsc = gb.input("scale", bad_p);
+    let gm = gb.push_op(
+        "cyclic_mod",
+        OpKind::Modulate {
+            eps: CanonicalF32::new(eps),
+            norm_kind: NormKind::RmsNorm,
+            zero_centered: false,
+            weight: None,
+            bias: None,
+        },
+        vec![gx, gsh, gsc],
+        vec![("out".to_owned(), desc_x)],
+        PrecisionReq::exact_dense(),
+        &[],
+        &[],
+    )[0];
+    gb.mark_output(gm);
+    let g_cyclic = gb.finish().map_err(|e| e.to_string())?;
+    let cyclic_target = if is_cuda {
+        ExecTarget::from(engine.arch())
+    } else {
+        ExecTarget::Sm120
+    };
+    let cyclic_plan = compile_plan_ladder_prepared(
+        &g_cyclic,
+        cyclic_target,
+        &default_budget(64 << 20),
+        |_, _| Ok(64 << 10),
+    )
+    .map_err(|e| e.to_string())?
+    .primary()
+    .ok_or("empty cyclic plan")?
+    .clone();
+    let bind_cyclic_err = bind_cuda_plan(&g_cyclic, &cyclic_plan);
+    if !matches!(bind_cyclic_err, Err(ExecError::KernelRefused { .. })) {
+        return Err(format!(
+            "bind_cuda_plan must refuse cyclic [4, D] broadcast on [2, 4, D], got {bind_cyclic_err:?}"
+        ));
+    }
+
+    let mut open_refusals = Vec::new();
+    let status = if is_cuda {
+        CaseStatus::Passed
+    } else {
+        open_refusals.push("CUDA GPU not active (CPU smoke mode)".to_owned());
+        CaseStatus::Unqualified
+    };
+
+    Ok(CaseReceipt {
+        name: "precision",
+        status,
+        actual_dispatched_lane: if is_cuda {
+            "f32_mod_params_on_bf16_act".to_owned()
+        } else {
+            "cpu_ref".to_owned()
+        },
+        kernels_used: collect_kernels(&[&plan]),
+        reference: "independent F64 Mod/GateResidual oracle with unrounded F32 params".to_owned(),
+        result: serde_json::json!({
+            "modulate_scale_2_neg9": diff_json(d_mod),
+            "gate_linear": diff_json(d_lin),
+            "gate_tanh": diff_json(d_tanh),
+            "gate_sigmoid": diff_json(d_sig),
+            "cyclic_broadcast_refused_ops": true,
+            "cyclic_broadcast_refused_bind": true,
+        }),
+        peak_vram_plan_bytes: plan.peak_total_vram_bytes,
+        peak_vram_nvml_bytes: sample_nvml_process_bytes(engine),
+        transfers_h2d_bytes: backend.stats().host_to_device_input_bytes_last_run,
+        transfers_d2h_bytes: backend.stats().device_to_host_output_bytes_last_run,
+        captures: 0,
+        replays: 0,
+        compiles_after_ready: tracker.compiles_after_ready(),
+        allocations_since_ready: out.allocations_during_run,
+        open_refusals,
+        detail: serde_json::json!({
+            "scale_value": sub_ulp_scale,
+            "modulate_got0": got_mod[0],
+            "modulate_ref0": ref_mod[0],
+            "gate_pm_0_003_preserved": true,
+        }),
+        error: None,
+    })
+}
+
+// ============================================================================
+// Case 4: `ops` (sharp 0..30 SDPA GQA 8/2 + D=1024 + Conv2d + QuickGelu + Clamp + 63/65 refusal)
+// ============================================================================
+
+/// Build Q/K/V with **soft, non-saturating** attention scores (`0.5..3.0` active softmax regime,
+/// NEVER saturating to one-hot) AND **distinct K and V per KV head** so wrong GQA head grouping
+/// or wrong `1/sqrt(d)` attention scale cannot silently pass (`GEMINI-NEXT-8` §7).
+fn make_soft_distinct_sdpa_qkv(
+    b: usize,
+    sq: usize,
+    sk: usize,
+    h: usize,
+    h_kv: usize,
+    d: usize,
+    target_score: f32,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let ratio = h / h_kv;
+    let mut q = det_f32(b * sq * h * d, 401, 0.03);
+    let mut k = det_f32(b * sk * h_kv * d, 402, 0.03);
+    let mut v = vec![0.0_f32; b * sk * h_kv * d];
+
+    // Assign every `(ki, kvh)` pair a distinct signature channel `sig_dim = (ki * h_kv + kvh) % d`
+    // and match both `k_star` (weight `1.0 * amp` -> logit ~`target_score`) and `k_second`
+    // (weight `0.55 * amp` -> logit ~`0.55 * target_score`) so logits live in `~0.0..3.0`
+    // (non-saturating softmax!) and every KV head carries distinct K channels & opposite-signed V.
+    let amp = (target_score * (d as f32).sqrt()).sqrt();
+    for bi in 0..b {
+        for kvh in 0..h_kv {
+            let kvh_sign = if kvh % 2 == 0 { 1.0_f32 } else { -1.0_f32 };
+            let kvh_offset = (kvh as f32 + 1.0) * 0.4;
+            for ki in 0..sk {
+                let sig_dim = (ki * h_kv + kvh) % d;
+                let base = ((bi * sk + ki) * h_kv + kvh) * d;
+                k[base + sig_dim] = amp;
+                let key_sign = if (ki + kvh) % 2 == 0 {
+                    1.0_f32
+                } else {
+                    -1.0_f32
+                };
+                for di in 0..d {
+                    v[base + di] = kvh_sign
+                        * key_sign
+                        * (0.4 + kvh_offset + 1.6 * (((ki * 3 + di + kvh * 5) % 7) as f32 / 6.0));
+                }
+            }
+        }
+        for hi in 0..h {
+            let kvh = hi / ratio;
+            for qi in 0..sq {
+                let k_star = (qi * 7 + hi * 3) % sk;
+                let k_second = (k_star + 1) % sk;
+                let sig_primary = (k_star * h_kv + kvh) % d;
+                let sig_secondary = (k_second * h_kv + kvh) % d;
+                let base = ((bi * sq + qi) * h + hi) * d;
+                q[base + sig_primary] = amp;
+                if sig_secondary != sig_primary {
+                    q[base + sig_secondary] = 0.55 * amp;
+                }
+            }
+        }
+    }
+    (bf16_roundtrip(&q), bf16_roundtrip(&k), bf16_roundtrip(&v))
+}
+
+fn case_4_ops(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, String> {
+    let mut backend = LiveExecBackend::new(Arc::clone(engine));
+    let mut tracker = CompileTracker::default();
+    let budget = default_budget(256 << 20);
+    let mut kernels = BTreeSet::new();
+    let mut max_plan_vram = 0u64;
+    let mut max_allocs = 0u64;
+
+    // 4a. Native cuDNN GQA (8/2, head_dim=64) with soft scores (`0.5..3.0`) & distinct K/V per KV head!
+    let (b, sq, sk, h, h_kv, hd) = (1usize, 32usize, 32usize, 8usize, 2usize, 64usize);
+    let (q_gqa, k_gqa, v_gqa) = make_soft_distinct_sdpa_qkv(b, sq, sk, h, h_kv, hd, 2.6);
+    let g_gqa = Ops::record(
+        &[
+            (
+                "q",
+                TensorDesc::new(vec![b, sq, h, hd], DType::Bf16, Layout::Bshd),
+            ),
+            (
+                "k",
+                TensorDesc::new(vec![b, sk, h_kv, hd], DType::Bf16, Layout::Bshd),
+            ),
+            (
+                "v",
+                TensorDesc::new(vec![b, sk, h_kv, hd], DType::Bf16, Layout::Bshd),
+            ),
+        ],
+        &MemoryWeightResolver::new(),
+        |ops, ins| ops.attention(ins[0], &[(ins[1], ins[2])], &Attn::new(h, h_kv, hd)),
+    )
+    .map_err(|e| e.to_string())?;
+    let plan_gqa = tracker
+        .compile_plan(&g_gqa, &backend, &budget)
+        .map_err(|e| e.to_string())?
+        .primary()
+        .ok_or("empty GQA plan")?
+        .clone();
+    kernels.extend(collect_kernels(&[&plan_gqa]));
+    max_plan_vram = max_plan_vram.max(plan_gqa.peak_total_vram_bytes);
+    let out_gqa = backend
+        .execute_plan_with_graph_capture(
+            &g_gqa,
+            &plan_gqa,
+            &BTreeMap::from([
+                (
+                    g_gqa.inputs[0],
+                    encode_f32_slice(&q_gqa, DType::Bf16).map_err(|e| e.to_string())?,
+                ),
+                (
+                    g_gqa.inputs[1],
+                    encode_f32_slice(&k_gqa, DType::Bf16).map_err(|e| e.to_string())?,
+                ),
+                (
+                    g_gqa.inputs[2],
+                    encode_f32_slice(&v_gqa, DType::Bf16).map_err(|e| e.to_string())?,
+                ),
+            ]),
+        )
+        .map_err(|e| e.to_string())?;
+    let got_gqa = decode_f32_slice(&out_gqa.outputs[&g_gqa.outputs[0]], DType::Bf16)
+        .map_err(|e| e.to_string())?;
+    let ref_gqa = sdpa_f64_ref(&q_gqa, &k_gqa, &v_gqa, b, sq, sk, h, h_kv, hd);
+    let unif_gqa = sdpa_uniform_avg_ref(&v_gqa, b, sq, sk, h, h_kv, hd);
+    let d_gqa = checked_diff_f32(&got_gqa, &ref_gqa)?;
+    let d_gqa_vs_unif = checked_diff_f32(&got_gqa, &unif_gqa)?;
+    if d_gqa_vs_unif.max_abs_diff <= 0.1 {
+        return Err(format!(
+            "GQA soft scores did not separate from uniform mean (diff {} <= 0.1)",
+            d_gqa_vs_unif.max_abs_diff
+        ));
+    }
+    if d_gqa.max_abs_diff > 2e-2 {
+        return Err(format!("GQA 8/2 parity failed: {}", d_gqa.max_abs_diff));
+    }
+    max_allocs = max_allocs.max(out_gqa.allocations_during_run);
+
+    // 4b. Honest `single_head_sdpa_tiled_bf16` (D=1024) with soft scores (`0.5..3.0`):
+    //     §2 #8: exact precision MUST refuse half-precision probability tiled SDPA on CUDA,
+    //     while explicit BF16 accumulation (`MayApproximate` + BF16 mask) selects & matches F64!
+    let (sh_s, sh_hd) = (16usize, 1024usize);
+    let (q_sh, k_sh, v_sh) = make_soft_distinct_sdpa_qkv(1, sh_s, sh_s, 1, 1, sh_hd, 2.4);
+    let sh_inputs = [
+        (
+            "q",
+            TensorDesc::new(vec![1, sh_s, 1, sh_hd], DType::Bf16, Layout::Bshd),
+        ),
+        (
+            "k",
+            TensorDesc::new(vec![1, sh_s, 1, sh_hd], DType::Bf16, Layout::Bshd),
+        ),
+        (
+            "v",
+            TensorDesc::new(vec![1, sh_s, 1, sh_hd], DType::Bf16, Layout::Bshd),
+        ),
+    ];
+    if is_cuda {
+        let g_sh_exact = Ops::record(&sh_inputs, &MemoryWeightResolver::new(), |ops, ins| {
+            ops.attention(ins[0], &[(ins[1], ins[2])], &Attn::new(1, 1, sh_hd))
+        })
+        .map_err(|e| e.to_string())?;
+        if tracker.compile_plan(&g_sh_exact, &backend, &budget).is_ok() {
+            return Err(
+                "single_head_sdpa_tiled_bf16 (BF16 probabilities) must NOT satisfy Approx::Exact"
+                    .to_owned(),
+            );
+        }
+    }
+    let sh_prec = PrecisionReq::exact_dense()
+        .with_accumulation(AccumulationMask::F32.union(AccumulationMask::BF16));
+    let g_sh = Ops::record(&sh_inputs, &MemoryWeightResolver::new(), |ops, ins| {
+        let mut sh_attn = Attn::new(1, 1, sh_hd);
+        sh_attn.approx = Approx::MayApproximate {
+            protect_layers: false,
+            protect_steps: false,
+        };
+        ops.with_precision(sh_prec)
+            .attention(ins[0], &[(ins[1], ins[2])], &sh_attn)
+    })
+    .map_err(|e| e.to_string())?;
+    let plan_sh = tracker
+        .compile_plan(&g_sh, &backend, &budget)
+        .map_err(|e| e.to_string())?
+        .primary()
+        .ok_or("empty single-head SDPA plan")?
+        .clone();
+    let sh_kernels = collect_kernels(&[&plan_sh]);
+    if is_cuda
+        && !sh_kernels
+            .iter()
+            .any(|k| k == "cuda_backend::single_head_sdpa_tiled_bf16")
+    {
+        return Err(format!(
+            "expected cuda_backend::single_head_sdpa_tiled_bf16 for D=1024, got {sh_kernels:?}"
+        ));
+    }
+    kernels.extend(sh_kernels);
+    max_plan_vram = max_plan_vram.max(plan_sh.peak_total_vram_bytes);
+    let out_sh = backend
+        .execute_plan_with_graph_capture(
+            &g_sh,
+            &plan_sh,
+            &BTreeMap::from([
+                (
+                    g_sh.inputs[0],
+                    encode_f32_slice(&q_sh, DType::Bf16).map_err(|e| e.to_string())?,
+                ),
+                (
+                    g_sh.inputs[1],
+                    encode_f32_slice(&k_sh, DType::Bf16).map_err(|e| e.to_string())?,
+                ),
+                (
+                    g_sh.inputs[2],
+                    encode_f32_slice(&v_sh, DType::Bf16).map_err(|e| e.to_string())?,
+                ),
+            ]),
+        )
+        .map_err(|e| e.to_string())?;
+    let got_sh = decode_f32_slice(&out_sh.outputs[&g_sh.outputs[0]], DType::Bf16)
+        .map_err(|e| e.to_string())?;
+    let ref_sh = sdpa_f64_ref(&q_sh, &k_sh, &v_sh, 1, sh_s, sh_s, 1, 1, sh_hd);
+    let unif_sh = sdpa_uniform_avg_ref(&v_sh, 1, sh_s, sh_s, 1, 1, sh_hd);
+    let d_sh = checked_diff_f32(&got_sh, &ref_sh)?;
+    let d_sh_vs_unif = checked_diff_f32(&got_sh, &unif_sh)?;
+    if d_sh_vs_unif.max_abs_diff <= 0.1 {
+        return Err(format!(
+            "D=1024 SDPA scores not sharp enough (diff vs uniform {} <= 0.1)",
+            d_sh_vs_unif.max_abs_diff
+        ));
+    }
+    if d_sh.max_abs_diff > 2e-2 {
+        return Err(format!(
+            "single_head_sdpa_tiled_bf16 D=1024 parity failed: {}",
+            d_sh.max_abs_diff
+        ));
+    }
+    max_allocs = max_allocs.max(out_sh.allocations_during_run);
+
+    // 4c. BF16 Conv2d (`[1, 16, 16, 16] -> [1, 32, 16, 16]`, 3x3, 0 allocs).
+    let (cb, ci, co, ch, cw) = (1usize, 16usize, 32usize, 16usize, 16usize);
+    let x_conv = bf16_roundtrip(&det_f32(cb * ci * ch * cw, 421, 0.3));
+    let w_conv = bf16_roundtrip(&det_f32(co * ci * 3 * 3, 422, 0.1));
+    let mut conv_res = MemoryWeightResolver::new();
+    conv_res
+        .insert_bf16("model", "conv.weight", vec![co, ci, 3, 3])
+        .map_err(|e| e.to_string())?;
+    let g_conv = Ops::record(
+        &[(
+            "x",
+            TensorDesc::new(vec![cb, ci, ch, cw], DType::Bf16, Layout::Nchw),
+        )],
+        &conv_res,
+        |ops, ins| ops.conv2d("conv", ins[0], co, [3, 3], [1, 1], [1, 1]),
+    )
+    .map_err(|e| e.to_string())?;
+    backend.insert_weight_bf16("model", "conv.weight", &w_conv);
+    let plan_conv = compile_plan_for(&g_conv, &backend, &budget)
+        .map_err(|e| e.to_string())?
+        .primary()
+        .ok_or("empty conv2d plan")?
+        .clone();
+    kernels.extend(collect_kernels(&[&plan_conv]));
+    max_plan_vram = max_plan_vram.max(plan_conv.peak_total_vram_bytes);
+    let out_conv = backend
+        .execute_plan_with_graph_capture(
+            &g_conv,
+            &plan_conv,
+            &BTreeMap::from([(
+                g_conv.inputs[0],
+                encode_f32_slice(&x_conv, DType::Bf16).map_err(|e| e.to_string())?,
+            )]),
+        )
+        .map_err(|e| e.to_string())?;
+    let got_conv = decode_f32_slice(&out_conv.outputs[&g_conv.outputs[0]], DType::Bf16)
+        .map_err(|e| e.to_string())?;
+    let ref_conv = conv2d_f64_ref(&x_conv, &w_conv, cb, ci, ch, cw, co, 3, 3, 1);
+    let d_conv = checked_diff_f32(&got_conv, &ref_conv)?;
+    if d_conv.max_abs_diff > 5e-2 || out_conv.allocations_during_run != 0 {
+        return Err(format!(
+            "BF16 conv2d failed: diff={} allocs={}",
+            d_conv.max_abs_diff, out_conv.allocations_during_run
+        ));
+    }
+    max_allocs = max_allocs.max(out_conv.allocations_during_run);
+
+    // 4d. CLIP fused `QuickGelu` (`0.8125 -> 0.6484375` exact BF16!).
+    let g_qg = Ops::record(
+        &[("x", TensorDesc::contiguous(vec![4], DType::Bf16))],
+        &MemoryWeightResolver::new(),
+        |ops, ins| ops.quick_gelu(ins[0]),
+    )
+    .map_err(|e| e.to_string())?;
+    let plan_qg = compile_plan_for(&g_qg, &backend, &budget)
+        .map_err(|e| e.to_string())?
+        .primary()
+        .ok_or("empty quick_gelu plan")?
+        .clone();
+    kernels.extend(collect_kernels(&[&plan_qg]));
+    let qg_in = [0.8125_f32, -0.8125, 0.0, 2.0];
+    let out_qg = backend
+        .execute_plan_with_graph_capture(
+            &g_qg,
+            &plan_qg,
+            &BTreeMap::from([(
+                g_qg.inputs[0],
+                encode_f32_slice(&qg_in, DType::Bf16).map_err(|e| e.to_string())?,
+            )]),
+        )
+        .map_err(|e| e.to_string())?;
+    let got_qg = decode_f32_slice(&out_qg.outputs[&g_qg.outputs[0]], DType::Bf16)
+        .map_err(|e| e.to_string())?;
+    if got_qg[0] != 0.6484375_f32 {
+        return Err(format!(
+            "CLIP QuickGelu(0.8125) bit mismatch: got {}, expected 0.6484375",
+            got_qg[0]
+        ));
+    }
+    let ref_qg: Vec<f32> = qg_in
+        .iter()
+        .map(|&v| {
+            let x = f64::from(v);
+            (x / (1.0 + (-1.702 * x).exp())) as f32
+        })
+        .collect();
+    let d_qg = checked_diff_f32(&got_qg, &ref_qg)?;
+    if d_qg.max_abs_diff > 2e-2 {
+        return Err(format!("QuickGelu parity failed: {}", d_qg.max_abs_diff));
+    }
+
+    // 4e. Video 3D exact `Clamp` (`1/512` preserved bit-exact in BF16!).
+    let g_cl = Ops::record(
+        &[("x", TensorDesc::contiguous(vec![4], DType::Bf16))],
+        &MemoryWeightResolver::new(),
+        |ops, ins| ops.clamp(ins[0], -1.0, 1.0),
+    )
+    .map_err(|e| e.to_string())?;
+    let plan_cl = compile_plan_for(&g_cl, &backend, &budget)
+        .map_err(|e| e.to_string())?
+        .primary()
+        .ok_or("empty clamp plan")?
+        .clone();
+    kernels.extend(collect_kernels(&[&plan_cl]));
+    let tiny = 1.0_f32 / 512.0;
+    let out_cl = backend
+        .execute_plan_with_graph_capture(
+            &g_cl,
+            &plan_cl,
+            &BTreeMap::from([(
+                g_cl.inputs[0],
+                encode_f32_slice(&[tiny, -tiny, -2.5, 3.0], DType::Bf16)
+                    .map_err(|e| e.to_string())?,
+            )]),
+        )
+        .map_err(|e| e.to_string())?;
+    let expected_cl_bytes =
+        encode_f32_slice(&[tiny, -tiny, -1.0, 1.0], DType::Bf16).map_err(|e| e.to_string())?;
+    checked_exact_bytes(&out_cl.outputs[&g_cl.outputs[0]], &expected_cl_bytes)?;
+
+    // 4f. Qwen VAE 63/65-channel typed refusal vs 64-channel valid contract (conv + channel stats).
+    let mut qwen_res = MemoryWeightResolver::new();
+    qwen_res
+        .insert_bf16("model", "post_quant_conv.weight", vec![64, 64, 1, 1])
+        .map_err(|e| e.to_string())?;
+    fn qwen_affine_check<'g>(
+        ops: &Ops<'g>,
+        z: strassen::Value<'g>,
+        stats_len: usize,
+    ) -> AuthorResult<strassen::Value<'g>> {
+        let sh = ops.shape(z)?;
+        if sh.len() != 4 || sh[1] != stats_len {
+            return Err(AuthorError::InvalidShape {
+                op: "qwen_image_vae_affine_channels".into(),
+                detail: format!(
+                    "channel stats mismatch: input shape {sh:?}, expected C={stats_len}"
+                ),
+            });
+        }
+        ops.conv2d("post_quant_conv", z, 64, [1, 1], [1, 1], [0, 0])
+    }
+    let ok_64 = Ops::record(
+        &[(
+            "z",
+            TensorDesc::new(vec![1, 64, 2, 2], DType::Bf16, Layout::Nchw),
+        )],
+        &qwen_res,
+        |ops, ins| qwen_affine_check(ops, ins[0], 64),
+    );
+    if ok_64.is_err() {
+        return Err(format!("64-channel Qwen VAE contract failed: {ok_64:?}"));
+    }
+    for bad_c in [63usize, 65usize] {
+        let bad_affine = Ops::record(
+            &[(
+                "z",
+                TensorDesc::new(vec![1, bad_c, 2, 2], DType::Bf16, Layout::Nchw),
+            )],
+            &qwen_res,
+            |ops, ins| qwen_affine_check(ops, ins[0], 64),
+        );
+        let bad_conv = Ops::record(
+            &[(
+                "z",
+                TensorDesc::new(vec![1, bad_c, 2, 2], DType::Bf16, Layout::Nchw),
+            )],
+            &qwen_res,
+            |ops, ins| ops.conv2d("post_quant_conv", ins[0], 64, [1, 1], [1, 1], [0, 0]),
+        );
+        if !matches!(bad_affine, Err(AuthorError::InvalidShape { .. }))
+            || !matches!(
+                bad_conv,
+                Err(AuthorError::WeightShapeMismatch { .. } | AuthorError::InvalidShape { .. })
+            )
+        {
+            return Err(format!(
+                "Qwen VAE {bad_c}-channel input must return typed shape refusal, got affine={bad_affine:?} conv={bad_conv:?}"
+            ));
+        }
+    }
+
+    let mut open_refusals = Vec::new();
+    let status = if is_cuda {
+        CaseStatus::Passed
+    } else {
+        open_refusals.push("CUDA GPU not active (CPU smoke mode)".to_owned());
+        CaseStatus::Unqualified
+    };
+
+    Ok(CaseReceipt {
+        name: "ops",
+        status,
+        actual_dispatched_lane: if is_cuda {
+            "cudnn_sdpa_tiled_conv_elementwise".to_owned()
+        } else {
+            "cpu_ref".to_owned()
+        },
+        kernels_used: kernels.into_iter().collect(),
+        reference: "independent F64 SDPA/Conv2d/QuickGelu + bit-exact BF16 Clamp/QuickGelu"
+            .to_owned(),
+        result: serde_json::json!({
+            "gqa_8_2": diff_json(d_gqa),
+            "gqa_8_2_vs_uniform": d_gqa_vs_unif.max_abs_diff,
+            "single_head_d1024": diff_json(d_sh),
+            "single_head_d1024_vs_uniform": d_sh_vs_unif.max_abs_diff,
+            "bf16_conv2d": diff_json(d_conv),
+            "clip_quick_gelu_0_8125": got_qg[0],
+            "video_3d_clamp_1_over_512_exact": true,
+            "qwen_vae_63_65_channel_refused": true,
+        }),
+        peak_vram_plan_bytes: max_plan_vram,
+        peak_vram_nvml_bytes: sample_nvml_process_bytes(engine),
+        transfers_h2d_bytes: backend.stats().pinned_bytes_uploaded_total,
+        transfers_d2h_bytes: backend.stats().device_to_host_output_bytes_last_run,
+        captures: 0,
+        replays: 0,
+        compiles_after_ready: tracker.compiles_after_ready(),
+        allocations_since_ready: max_allocs,
+        open_refusals,
+        detail: serde_json::json!({
+            "attention_score_span": "0.5..3.0_soft_distinct_kv",
+            "single_head_d1024_exact_refused": is_cuda,
+            "bf16_conv2d_allocs": out_conv.allocations_during_run,
+        }),
+        error: None,
+    })
+}
+
+// ============================================================================
+// Case 5: `state_and_sampler` (30-step resident + Cfg/CfgZeroStar/Apg + coupled AV rollback)
+// ============================================================================
+
+fn guidance_f64_step(
+    guidance: Guidance,
+    step_idx: usize,
+    c: &[f32],
+    u: &[f32],
+    apg_mom: &mut Option<Vec<f64>>,
+) -> Vec<f64> {
+    let n = c.len();
+    match guidance {
+        Guidance::Cfg { scale } => (0..n)
+            .map(|i| f64::from(u[i]) + f64::from(scale) * (f64::from(c[i]) - f64::from(u[i])))
+            .collect(),
+        Guidance::CfgZeroStar {
+            scale,
+            zero_init_steps,
+        } => {
+            if step_idx < zero_init_steps as usize {
+                return vec![0.0_f64; n];
+            }
+            let u_norm = u
+                .iter()
+                .map(|&v| f64::from(v) * f64::from(v))
+                .sum::<f64>()
+                .sqrt()
+                .max(1e-6);
+            let u_hat: Vec<f64> = u.iter().map(|&v| f64::from(v) / u_norm).collect();
+            let dot: f64 = c
+                .iter()
+                .zip(&u_hat)
+                .map(|(&cv, &uh)| f64::from(cv) * uh)
+                .sum();
+            (0..n)
+                .map(|i| {
+                    let proj = dot * u_hat[i];
+                    proj + f64::from(scale) * (f64::from(c[i]) - proj)
+                })
+                .collect()
+        }
+        Guidance::Apg {
+            scale,
+            momentum,
+            norm_threshold,
+        } => {
+            let mut diff: Vec<f64> = (0..n).map(|i| f64::from(c[i]) - f64::from(u[i])).collect();
+            if momentum != 0.0 {
+                if let Some(prev) = apg_mom.as_ref() {
+                    for i in 0..n {
+                        diff[i] += f64::from(momentum) * prev[i];
+                    }
+                }
+                *apg_mom = Some(diff.clone());
+            }
+            if norm_threshold > 0.0 {
+                let d_norm = diff.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-6);
+                let d_hat: Vec<f64> = diff.iter().map(|&v| v / d_norm).collect();
+                let real_norm: f64 = diff.iter().zip(&d_hat).map(|(a, b)| a * b).sum();
+                let clamped = real_norm.min(f64::from(norm_threshold));
+                for i in 0..n {
+                    diff[i] = d_hat[i] * clamped;
+                }
+            }
+            let c_norm = c
+                .iter()
+                .map(|&v| f64::from(v) * f64::from(v))
+                .sum::<f64>()
+                .sqrt()
+                .max(1e-6);
+            let c_hat: Vec<f64> = c.iter().map(|&v| f64::from(v) / c_norm).collect();
+            let dot_c: f64 = diff.iter().zip(&c_hat).map(|(a, b)| a * b).sum();
+            (0..n)
+                .map(|i| {
+                    let d_orth = diff[i] - dot_c * c_hat[i];
+                    f64::from(c[i]) + (f64::from(scale) - 1.0) * d_orth
+                })
+                .collect()
+        }
+    }
+}
+
+fn case_5_state_and_sampler(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, String> {
+    let dim = 64usize;
+    let store = Arc::new(CheckpointWeightStore::new());
+    let mut eye = vec![0.0_f32; dim * dim];
+    for i in 0..dim {
+        eye[i * dim + i] = 1.0;
+    }
+    let w_eye = HostTensor::from_f32(&eye, [dim, dim]).map_err(|e| e.to_string())?;
+    for key in [
+        "ref_k.weight",
+        "ref_v.weight",
+        "alias.weight",
+        "step.weight",
+    ] {
+        store
+            .insert_tensor("model", key, &w_eye)
+            .map_err(|e| e.to_string())?;
+    }
+
+    let mut session = AuthorSession::new(
+        Arc::clone(engine),
+        RequestSpec::new(
+            5,
+            OperationId::new("conformance", "state_and_sampler"),
+            default_budget(256 << 20),
+        ),
+    );
+    session.rebind_weights(store);
+
+    let mut host = SessionRequestHost::new(&mut session);
+
+    // 5a. `[y, y]` alias refcount == 2 (charged once).
+    with_request(&mut host, |req| {
+        block_on(async {
+            let x = req
+                .import(HostTensor::from_f32(&det_f32(dim, 501, 1.0), [1, dim])?)
+                .await?;
+            let _refs = req
+                .compute_many(&x, |ops, v| {
+                    let y = ops.linear("alias", v, dim)?;
+                    Ok(vec![y, y])
+                })
+                .await?;
+            Ok::<_, AuthorError>(())
+        })
+    })
+    .map_err(|e| e.to_string())?;
+    let alias_backings = host.last_graph_output_backings().to_vec();
+    if alias_backings.len() != 2 || alias_backings[0].0 != alias_backings[1].0 {
+        return Err(format!(
+            "expected 2 shared alias backings, got {alias_backings:?}"
+        ));
+    }
+    let alias_refcount = host
+        .session()
+        .tensor_store()
+        .refcount(&alias_backings[0].1)
+        .map_err(|e| format!("alias refcount: {e}"))?;
+    if alias_refcount != 2 {
+        return Err(format!(
+            "expected aliased [y, y] backing refcount == 2, got {alias_refcount}"
+        ));
+    }
+    host.reclaim_dropped();
+    if host.session().tensor_store().live_tensor_count() != 0 {
+        return Err(format!(
+            "alias handles leaked after drop reclamation: live={}",
+            host.session().tensor_store().live_tensor_count()
+        ));
+    }
+
+    // 5b. Reference K/V + 30-step resident loop with data-bound `Step<'g>` (shifted sigmas):
+    //     0 compiles after step 0 (Ready), 0 B H2D/D2H for latents/refs, O(1) live tensors!
+    host.clear_run_io_history();
+    host.clear_transfer_totals();
+    let misses_before_30 = host.session().plan_cache_misses();
+    let hits_before_30 = host.session().plan_cache_hits();
+
+    let (step30_out_vals, live_after_30) = with_request(&mut host, |req| {
+        block_on(async {
+            let ref_in = req
+                .import(HostTensor::from_f32(&det_f32(dim, 502, 0.25), [1, dim])?)
+                .await?;
+            let kv = req
+                .compute_many(&ref_in, |ops, r| {
+                    Ok(vec![
+                        ops.linear("ref_k", r, dim)?,
+                        ops.linear("ref_v", r, dim)?,
+                    ])
+                })
+                .await?;
+            let x0 = req
+                .import(HostTensor::from_f32(&vec![1.0_f32; dim], [1, dim])?)
+                .await?;
+            let sampler = Sampler::new(
+                SamplerKind::Euler,
+                Grid::flow_match_shifted(30, 3.0)?,
+                PredictionKind::Velocity,
+            )?;
+            let final_lat = req
+                .sample(x0, &sampler, &kv, |ops, x, st, kv_vals| {
+                    let h = ops.linear("step", x, dim)?;
+                    let scaled_k = ops.scale_by(kv_vals[0], st.sigma())?;
+                    ops.add(h, scaled_k)
+                })
+                .await?;
+            let out_host = req.readback(&final_lat).await?;
+            Ok::<_, AuthorError>(out_host.to_f32()?)
+        })
+    })
+    .map_err(|e| e.to_string())
+    .map(|vals| {
+        host.reclaim_dropped();
+        (vals, host.session().tensor_store().live_tensor_count())
+    })?;
+
+    let misses_30 = host.session().plan_cache_misses() - misses_before_30;
+    let hits_30 = host.session().plan_cache_hits() - hits_before_30;
+    let io_30 = host.run_io_history().to_vec();
+    if io_30.len() != 31 {
+        return Err(format!(
+            "expected 31 runs (1 compute_many + 30 steps), got {}",
+            io_30.len()
+        ));
+    }
+    let step30_graph_h2d: u64 = io_30.iter().map(|&(h, _)| h).sum();
+    let step30_graph_d2h: u64 = io_30.iter().map(|&(_, d)| d).sum();
+    if step30_graph_h2d != 0 || step30_graph_d2h != 0 {
+        return Err(format!(
+            "30-step resident loop moved host bytes: graph_h2d={step30_graph_h2d} graph_d2h={step30_graph_d2h}"
+        ));
+    }
+    // 1 compile for compute_many + 1 compile for the 30-step sample graph = 2 misses total (0 compiles after step 0!).
+    let compiles_after_ready_30 = misses_30.saturating_sub(2);
+    if compiles_after_ready_30 != 0 || hits_30 < 29 {
+        return Err(format!(
+            "30-step shifted-sigma loop recompiled after Ready: misses={misses_30} hits={hits_30}"
+        ));
+    }
+    if live_after_30 > 8 {
+        return Err(format!(
+            "30-step loop leaked live tensors (expected O(1) <= 8, got {live_after_30})"
+        ));
+    }
+    if step30_out_vals.iter().any(|v| !v.is_finite()) {
+        return Err("30-step resident output contained non-finite values".to_owned());
+    }
+
+    // 5c. Guided `Request::sample` (`Cfg`, `CfgZeroStar`, `Apg`):
+    //     3 guided steps = 3 commits, 0 B host readback in guidance, F64 parity!
+    let mut guidance_diffs = BTreeMap::new();
+    let cond_vec = det_f32(dim, 511, 0.8);
+    let uncond_vec = det_f32(dim, 512, 0.4);
+    let init_vec = det_f32(dim, 513, 1.0);
+    let sigmas_3 = vec![1.0_f32, 0.6, 0.3, 0.0];
+
+    for (g_name, guidance) in [
+        ("cfg", Guidance::Cfg { scale: 3.5 }),
+        (
+            "cfg_zero_star",
+            Guidance::CfgZeroStar {
+                scale: 3.5,
+                zero_init_steps: 1,
+            },
+        ),
+        (
+            "apg",
+            Guidance::Apg {
+                scale: 3.5,
+                momentum: -0.5,
+                norm_threshold: 2.5,
+            },
+        ),
+    ] {
+        let sampler = Sampler::new(
+            SamplerKind::Euler,
+            Grid::sigmas(sigmas_3.clone(), SigmaSpace::Flow).map_err(|e| e.to_string())?,
+            PredictionKind::Velocity,
+        )
+        .map_err(|e| e.to_string())?;
+        host.clear_run_io_history();
+        host.clear_transfer_totals();
+        let got_vals = with_request(&mut host, |req| {
+            block_on(async {
+                let c = req
+                    .import(HostTensor::from_f32(&cond_vec, [1, dim])?)
+                    .await?;
+                let u = req
+                    .import(HostTensor::from_f32(&uncond_vec, [1, dim])?)
+                    .await?;
+                let x0 = req
+                    .import(HostTensor::from_f32(&init_vec, [1, dim])?)
+                    .await?;
+                let guided = Guided::new(c, u, guidance);
+                let out_t = req
+                    .sample(x0, &sampler, &guided, |ops, x, _st, br| {
+                        Ok(Preds::joint(ops.add(x, br.cond)?, ops.add(x, br.uncond)?))
+                    })
+                    .await?;
+                // Only 1 readback at the end (dim * 4 bytes); guidance itself does 0 B readback!
+                req.readback(&out_t).await?.to_f32()
+            })
+        })
+        .map_err(|e| format!("guided {g_name}: {e}"))?;
+        let totals = host.transfer_totals();
+        let expected_final_rb = (dim * 4) as u64;
+        let rb_during_sample = totals.readback_bytes.saturating_sub(expected_final_rb);
+        let d2h_during_sample = totals.graph_d2h_bytes;
+        let syncs_during = totals.host_sync_count.saturating_sub(1);
+        let runs_during_sample = host.run_io_history().len();
+
+        if runs_during_sample != 3 {
+            return Err(format!(
+                "guided {g_name}: expected 3 commits/runs, got {runs_during_sample}"
+            ));
+        }
+        if rb_during_sample != 0 || d2h_during_sample != 0 || syncs_during != 0 {
+            return Err(format!(
+                "guided {g_name}: host readback leaked during guidance (rb={rb_during_sample}, d2h={d2h_during_sample}, syncs={syncs_during})"
+            ));
+        }
+
+        // Independent F64 Euler + guidance reference!
+        let mut x_ref: Vec<f64> = init_vec.iter().map(|&v| f64::from(v)).collect();
+        let mut apg_mom: Option<Vec<f64>> = None;
+        for step_idx in 0..3 {
+            let dt = f64::from(sigmas_3[step_idx + 1] - sigmas_3[step_idx]);
+            let pred_c: Vec<f32> = (0..dim)
+                .map(|i| (x_ref[i] + f64::from(cond_vec[i])) as f32)
+                .collect();
+            let pred_u: Vec<f32> = (0..dim)
+                .map(|i| (x_ref[i] + f64::from(uncond_vec[i])) as f32)
+                .collect();
+            let g_pred = guidance_f64_step(guidance, step_idx, &pred_c, &pred_u, &mut apg_mom);
+            for i in 0..dim {
+                x_ref[i] += dt * g_pred[i];
+            }
+        }
+        let ref_f32: Vec<f32> = x_ref.into_iter().map(|v| v as f32).collect();
+        let d = checked_diff_f32(&got_vals, &ref_f32)?;
+        if d.max_abs_diff > 1e-3 {
+            return Err(format!(
+                "guided {g_name} F64 parity failed: max_diff={}",
+                d.max_abs_diff
+            ));
+        }
+        guidance_diffs.insert(g_name, diff_json(d));
+    }
+
+    // 5d. Coupled `(video, audio)` `State<'r, (Tensor<'r>, Tensor<'r>)>`:
+    //     - snapshot survives across overwrites while un-snapshotted versions expire,
+    //     - injected commit failure on slot 2 (index 1) atomically rolls back BOTH video & audio,
+    //     - clean retry succeeds,
+    //     - stale generation / missing backing returns typed `ValueLost` (NO silent host spill!).
+    let fail_injector = host.fail_commit_injector();
+    let (ver_after_fail, ver_after_retry, retry_v, retry_a, snap0_v, snap0_a, final_dev_handle) =
+        with_request(&mut host, |req| {
+            block_on(async {
+                let v0 = req
+                    .import(HostTensor::from_f32(&[1.0_f32; 16], [1, 16])?)
+                    .await?;
+                let a0 = req
+                    .import(HostTensor::from_f32(&[2.0_f32; 8], [1, 8])?)
+                    .await?;
+                let mut av = req.state((v0, a0)).await?;
+                let snap0 = av.snapshot();
+
+                // Commit 1: v = 2.0, a = 4.0
+                req.advance(&mut av, &(), |ops, (v, a), ()| {
+                    Ok((ops.scale(v, 2.0)?, ops.scale(a, 2.0)?))
+                })
+                .await?;
+
+                // Inject failure on slot 2 (index 1 = audio): BOTH video & audio must roll back!
+                *fail_injector.lock().unwrap() = Some(1);
+                let fail_res = req
+                    .advance(&mut av, &(), |ops, (v, a), ()| {
+                        Ok((ops.scale(v, 99.0)?, ops.scale(a, 99.0)?))
+                    })
+                    .await;
+                if fail_res.is_ok() {
+                    return Err(AuthorError::InvalidOp {
+                        op: "coupled_av".into(),
+                        detail: "injected slot-2 failure unexpectedly committed".into(),
+                    });
+                }
+                let ver_after_fail = av.version();
+
+                // Clean retry: v = 2.0 * 3.0 = 6.0, a = 4.0 * 3.0 = 12.0
+                req.advance(&mut av, &(), |ops, (v, a), ()| {
+                    Ok((ops.scale(v, 3.0)?, ops.scale(a, 3.0)?))
+                })
+                .await?;
+                let ver_after_retry = av.version();
+
+                // Overwrite again (version 2 expires while snap0 stays alive!): v = 12.0, a = 24.0
+                req.advance(&mut av, &(), |ops, (v, a), ()| {
+                    Ok((ops.scale(v, 2.0)?, ops.scale(a, 2.0)?))
+                })
+                .await?;
+
+                let (fv, fa) = av.finish();
+                let rv = req.readback(&fv).await?.to_f32()?;
+                let ra = req.readback(&fa).await?.to_f32()?;
+                let sv = req.readback(&snap0.0).await?.to_f32()?;
+                let sa = req.readback(&snap0.1).await?.to_f32()?;
+                Ok::<_, AuthorError>((ver_after_fail, ver_after_retry, rv, ra, sv, sa))
+            })
+        })
+        .map_err(|e| format!("coupled AV state failed: {e}"))
+        .and_then(|(vf, vr, rv, ra, sv, sa)| {
+            let h = host
+                .last_graph_output_backings()
+                .first()
+                .ok_or("missing AV device backing")?
+                .1
+                .clone();
+            Ok((vf, vr, rv, ra, sv, sa, h))
+        })?;
+
+    if ver_after_fail != 1 || ver_after_retry != 2 {
+        return Err(format!(
+            "coupled AV atomic rollback version mismatch: after_fail={ver_after_fail} after_retry={ver_after_retry}"
+        ));
+    }
+    if checked_max_abs_diff_f32(&retry_v, &[12.0_f32; 16])? > 1e-5
+        || checked_max_abs_diff_f32(&retry_a, &[24.0_f32; 8])? > 1e-5
+    {
+        return Err(format!(
+            "coupled AV post-rollback values wrong: v[0]={}, a[0]={}",
+            retry_v[0], retry_a[0]
+        ));
+    }
+    if checked_max_abs_diff_f32(&snap0_v, &[1.0_f32; 16])? > 1e-5
+        || checked_max_abs_diff_f32(&snap0_a, &[2.0_f32; 8])? > 1e-5
+    {
+        return Err("snap0 corrupted across subsequent overwrites".to_owned());
+    }
+
+    // Stale generation / missing backing MUST return typed `ValueLost` (NO silent host spill!).
+    host.reclaim_dropped();
+    let missing_res = host.session_mut().readback_tensor(&final_dev_handle);
+    if !matches!(
+        missing_res,
+        Err(AuthorError::Exec(ExecError::ValueLost { .. }))
+    ) {
+        return Err(format!(
+            "expected ExecError::ValueLost on released/missing backing, got {missing_res:?}"
+        ));
+    }
+    let live_handle = host
+        .session_mut()
+        .import_tensor(
+            TensorDesc::contiguous(vec![1, 4], DType::F32),
+            &encode_f32_slice(&[1.0, 2.0, 3.0, 4.0], DType::F32).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+    let new_gen = host.session_mut().invalidate_tensor_generation();
+    let stale_res = host.session_mut().readback_tensor(&live_handle);
+    if !matches!(
+        stale_res,
+        Err(AuthorError::Exec(ExecError::ValueLost { .. }))
+    ) {
+        return Err(format!(
+            "expected ExecError::ValueLost on invalidated generation backing, got {stale_res:?}"
+        ));
+    }
+
+    let mut open_refusals = Vec::new();
+    let status = if is_cuda {
+        CaseStatus::Passed
+    } else {
+        open_refusals.push("CUDA GPU not active (CPU smoke mode)".to_owned());
+        CaseStatus::Unqualified
+    };
+
+    Ok(CaseReceipt {
+        name: "state_and_sampler",
+        status,
+        actual_dispatched_lane: if is_cuda {
+            "resident_device_tensor_store".to_owned()
+        } else {
+            "cpu_ref".to_owned()
+        },
+        kernels_used: vec![
+            "cublaslt_matmul_f32 / cuda_backend::elementwise / scale_by / l2_normalize_rows / bmm_nt"
+                .to_owned(),
+        ],
+        reference: "independent F64 Euler + Cfg/CfgZeroStar/Apg + transactional State oracle"
+            .to_owned(),
+        result: serde_json::json!({
+            "step30_compiles_after_ready": compiles_after_ready_30,
+            "step30_plan_cache_hits": hits_30,
+            "step30_graph_h2d_bytes": step30_graph_h2d,
+            "step30_graph_d2h_bytes": step30_graph_d2h,
+            "live_tensors_after_30_steps": live_after_30,
+            "guidance_diffs": guidance_diffs,
+            "coupled_av_rollback_verified": true,
+            "snapshot_survived_overwrites": true,
+            "value_lost_refusal_verified": true,
+        }),
+        peak_vram_plan_bytes: 0,
+        peak_vram_nvml_bytes: sample_nvml_process_bytes(engine),
+        transfers_h2d_bytes: step30_graph_h2d,
+        transfers_d2h_bytes: step30_graph_d2h,
+        captures: host.session().stats().cuda_graph_captures,
+        replays: host.session().stats().cuda_graph_replays,
+        compiles_after_ready: compiles_after_ready_30,
+        allocations_since_ready: 0,
+        open_refusals,
+        detail: serde_json::json!({
+            "invalidated_generation": new_gen,
+            "ver_after_injected_slot2_failure": ver_after_fail,
+            "ver_after_retry": ver_after_retry,
+        }),
+        error: None,
+    })
+}
+
+// ============================================================================
+// Case 6: `plan_scoped_residency_and_memory`
+//   (non-zero A->A->B->A + cap peak incl. surviving outputs + declined capture
+//    stays tier 0 + forced OOM step-down + mid-run cancel & warm reuse)
+// ============================================================================
+
+/// Fast non-zero rank-1 + diagonal BF16 matrix (`W[r, c] = a[r]*b[c] + (r==c ? d[r] : 0)`),
+/// giving distinct non-zero weights across 20 MiB rounded cleanly to BF16.
+fn make_structured_weights(out_f: usize, in_f: usize, seed: u64) -> Vec<f32> {
+    let a = bf16_roundtrip(&det_f32(out_f, seed + 1, 0.08));
+    let b = bf16_roundtrip(&det_f32(in_f, seed + 2, 0.08));
+    let diag = bf16_roundtrip(&det_f32(out_f.min(in_f), seed + 3, 0.15));
+    let mut w = vec![0.0_f32; out_f * in_f];
+    for r in 0..out_f {
+        let ar = a[r];
+        let base = r * in_f;
+        for c in 0..in_f {
+            let mut v = ar * b[c];
+            if r == c && r < diag.len() {
+                v += diag[r];
+            }
+            w[base + c] = v;
+        }
+    }
+    bf16_roundtrip(&w)
+}
+
+fn structured_f64_ref(x: &[f32], w_bf16: &[f32], m: usize, out_f: usize, in_f: usize) -> Vec<f32> {
+    linear_f64_ref(x, w_bf16, m, out_f, in_f)
+}
+
+struct CancelOnBlockSource {
+    inner: Arc<CheckpointWeightStore>,
+    trigger_substring: String,
+    cancel_flag: Arc<AtomicBool>,
+    armed: AtomicBool,
+}
+
+impl WeightByteSource for CancelOnBlockSource {
+    fn load_weight_bytes(&self, slot: &str, key: &str) -> Result<Vec<u8>, ExecError> {
+        if self.armed.load(Ordering::Acquire) && key.contains(&self.trigger_substring) {
+            self.cancel_flag.store(true, Ordering::Release);
+        }
+        self.inner.load_weight_bytes(slot, key)
+    }
+}
+
+fn case_6_plan_scoped_residency_and_memory(
+    engine: &Arc<Engine>,
+    is_cuda: bool,
+) -> Result<CaseReceipt, String> {
+    let mut kernels = BTreeSet::new();
+    let mut max_plan_vram = 0u64;
+
+    // ------------------------------------------------------------------------
+    // 6a. Non-zero Graph A (20 MiB) -> A repeat (0 B upload, replays>=1) -> B (4 MiB) -> A return
+    // ------------------------------------------------------------------------
+    let (in_a, out_a) = (5120usize, 2048usize);
+    let (in_b, out_b) = (2048usize, 1024usize);
+    let w_a = make_structured_weights(out_a, in_a, 600);
+    let w_b = make_structured_weights(out_b, in_b, 610);
+
+    let mut res_a = MemoryWeightResolver::new();
+    res_a
+        .insert_bf16("model", "a.weight", vec![out_a, in_a])
+        .map_err(|e| e.to_string())?;
+    let mut res_b = MemoryWeightResolver::new();
+    res_b
+        .insert_bf16("model", "b.weight", vec![out_b, in_b])
+        .map_err(|e| e.to_string())?;
+
+    let g_a = Ops::record(
+        &[("x", TensorDesc::contiguous(vec![1, 4, in_a], DType::Bf16))],
+        &res_a,
+        |ops, xs| ops.linear("a", xs[0], out_a),
+    )
+    .map_err(|e| e.to_string())?;
+    let g_b = Ops::record(
+        &[("x", TensorDesc::contiguous(vec![1, 4, in_b], DType::Bf16))],
+        &res_b,
+        |ops, xs| ops.linear("b", xs[0], out_b),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut backend = LiveExecBackend::with_config(
+        Arc::clone(engine),
+        LiveBackendConfig {
+            enable_cuda_graphs: true,
+            ..Default::default()
+        },
+    );
+    backend.insert_weight_bf16("model", "a.weight", &w_a);
+    backend.insert_weight_bf16("model", "b.weight", &w_b);
+
+    let mut tracker = CompileTracker::default();
+    let budget = default_budget(256 << 20);
+    let plan_a = tracker
+        .compile_plan(&g_a, &backend, &budget)
+        .map_err(|e| e.to_string())?
+        .primary()
+        .ok_or("empty plan A")?
+        .clone();
+    let plan_b = tracker
+        .compile_plan(&g_b, &backend, &budget)
+        .map_err(|e| e.to_string())?
+        .primary()
+        .ok_or("empty plan B")?
+        .clone();
+    tracker.enter_ready();
+    kernels.extend(collect_kernels(&[&plan_a, &plan_b]));
+    max_plan_vram = max_plan_vram
+        .max(plan_a.peak_total_vram_bytes)
+        .max(plan_b.peak_total_vram_bytes);
+
+    let x_a1 = bf16_roundtrip(&det_f32(4 * in_a, 621, 0.2));
+    let x_a2 = bf16_roundtrip(&det_f32(4 * in_a, 622, 0.2));
+    let x_b1 = bf16_roundtrip(&det_f32(4 * in_b, 623, 0.2));
+    let inp_a1 = BTreeMap::from([(
+        g_a.inputs[0],
+        encode_f32_slice(&x_a1, DType::Bf16).map_err(|e| e.to_string())?,
+    )]);
+    let inp_a2 = BTreeMap::from([(
+        g_a.inputs[0],
+        encode_f32_slice(&x_a2, DType::Bf16).map_err(|e| e.to_string())?,
+    )]);
+    let inp_b1 = BTreeMap::from([(
+        g_b.inputs[0],
+        encode_f32_slice(&x_b1, DType::Bf16).map_err(|e| e.to_string())?,
+    )]);
+
+    let arena_res = |plan: &CompiledPlan| -> usize {
+        let bytes = if is_cuda {
+            plan.vmm_reservations
+                .iter()
+                .find(|r| r.role == VmmHandleRole::ActivationArena)
+                .map_or(0, |r| r.aligned_bytes)
+        } else {
+            plan.arena.total_arena_bytes
+        };
+        bytes as usize
+    };
+
+    let out_a1 = backend
+        .execute_plan_with_graph_capture(&g_a, &plan_a, &inp_a1)
+        .map_err(|e| e.to_string())?;
+    let a1_uploaded = backend.stats().pinned_bytes_uploaded_last_run;
+    let d_a1 = checked_diff_f32(
+        &decode_f32_slice(&out_a1.outputs[&g_a.outputs[0]], DType::Bf16)
+            .map_err(|e| e.to_string())?,
+        &structured_f64_ref(&x_a1, &w_a, 4, out_a, in_a),
+    )?;
+    if d_a1.max_abs_diff > 5e-3 || d_a1.rel_l2_error > 1e-2 {
+        return Err(format!(
+            "Graph A1 parity failed: max={} rel={}",
+            d_a1.max_abs_diff, d_a1.rel_l2_error
+        ));
+    }
+
+    let out_a2 = backend
+        .execute_plan_with_graph_capture(&g_a, &plan_a, &inp_a2)
+        .map_err(|e| e.to_string())?;
+    let a2_uploaded = backend.stats().pinned_bytes_uploaded_last_run;
+    let a2_replays = backend.stats().cuda_graph_replays;
+    let d_a2 = checked_diff_f32(
+        &decode_f32_slice(&out_a2.outputs[&g_a.outputs[0]], DType::Bf16)
+            .map_err(|e| e.to_string())?,
+        &structured_f64_ref(&x_a2, &w_a, 4, out_a, in_a),
+    )?;
+    if a2_uploaded != 0
+        || d_a2.max_abs_diff > 5e-3
+        || d_a2.rel_l2_error > 1e-2
+        || (is_cuda && a2_replays == 0)
+    {
+        return Err(format!(
+            "Graph A repeat failed: uploaded={a2_uploaded} replays={a2_replays} max={} rel={}",
+            d_a2.max_abs_diff, d_a2.rel_l2_error
+        ));
+    }
+
+    let exec_b = backend
+        .execute_plan_with_graph_capture(&g_b, &plan_b, &inp_b1)
+        .map_err(|e| e.to_string())?;
+    let d_b = checked_diff_f32(
+        &decode_f32_slice(&exec_b.outputs[&g_b.outputs[0]], DType::Bf16)
+            .map_err(|e| e.to_string())?,
+        &structured_f64_ref(&x_b1, &w_b, 4, out_b, in_b),
+    )?;
+    let b_resident = (
+        backend.resident_pinned_weight_count(),
+        backend.resident_pinned_bytes(),
+        backend.allocated_arena_bytes(),
+    );
+    let b_expected = (1, (out_b * in_b * 2) as u64, arena_res(&plan_b));
+    if b_resident != b_expected || d_b.max_abs_diff > 5e-3 || d_b.rel_l2_error > 1e-2 {
+        return Err(format!(
+            "Graph B switch failed: resident={b_resident:?} expected={b_expected:?} max={} rel={}",
+            d_b.max_abs_diff, d_b.rel_l2_error
+        ));
+    }
+
+    let out_a3 = backend
+        .execute_plan_with_graph_capture(&g_a, &plan_a, &inp_a1)
+        .map_err(|e| e.to_string())?;
+    let a3_uploaded = backend.stats().pinned_bytes_uploaded_last_run;
+    let a3_arena = backend.allocated_arena_bytes();
+    let d_a3 = checked_diff_f32(
+        &decode_f32_slice(&out_a3.outputs[&g_a.outputs[0]], DType::Bf16)
+            .map_err(|e| e.to_string())?,
+        &structured_f64_ref(&x_a1, &w_a, 4, out_a, in_a),
+    )?;
+    if a3_uploaded != a1_uploaded
+        || a3_arena != arena_res(&plan_a)
+        || d_a3.max_abs_diff > 5e-3
+        || d_a3.rel_l2_error > 1e-2
+    {
+        return Err(format!(
+            "Graph A return failed: uploaded={a3_uploaded} (was {a1_uploaded}) arena={a3_arena} max={} rel={}",
+            d_a3.max_abs_diff, d_a3.rel_l2_error
+        ));
+    }
+    tracker.exit_ready();
+    let captures_6a = backend.stats().cuda_graph_captures;
+    let replays_6a = backend.stats().cuda_graph_replays;
+    let h2d_6a = backend.stats().pinned_bytes_uploaded_total;
+    drop(backend);
+
+    // ------------------------------------------------------------------------
+    // 6b. Cap peak including surviving device outputs (refuses tight cap, succeeds at exact peak, 0 allocs after export!)
+    // ------------------------------------------------------------------------
+    let surv_desc = TensorDesc::contiguous(vec![1, 4096, 1024], DType::Bf16); // 8 MiB surviving output!
+    let g_surv = Ops::record(
+        &[("x", surv_desc.clone())],
+        &MemoryWeightResolver::new(),
+        |ops, xs| ops.add(xs[0], xs[0]),
+    )
+    .map_err(|e| e.to_string())?;
+    let mut be_surv = LiveExecBackend::new(Arc::clone(engine));
+    let plan_surv = compile_plan_for(&g_surv, &be_surv, &default_budget(64 << 20))
+        .map_err(|e| e.to_string())?
+        .primary()
+        .ok_or("empty surviving-output plan")?
+        .clone();
+    let surviving_bytes = CompiledPlan::surviving_output_bytes(&g_surv, [g_surv.outputs[0]]);
+    let peak_with_surv = plan_surv.peak_vram_with_surviving_outputs(&g_surv, [g_surv.outputs[0]]);
+    let host_surv_in =
+        encode_f32_slice(&vec![1.5_f32; 4096 * 1024], DType::Bf16).map_err(|e| e.to_string())?;
+    let surv_ins = BTreeMap::from([(g_surv.inputs[0], ExecInput::Host(&host_surv_in))]);
+    let surv_outs = BTreeMap::from([(g_surv.outputs[0], ExecOutputBinding::Device)]);
+
+    // Cap equal to plan peak alone (excluding 8 MiB surviving output) MUST refuse before launch!
+    be_surv.config_mut().oom_limit_bytes = Some(plan_surv.peak_total_vram_bytes);
+    let tight_res = be_surv.execute_plan_with_bindings(&g_surv, &plan_surv, &surv_ins, &surv_outs);
+    if !matches!(tight_res, Err(ExecError::OutOfMemory { .. })) {
+        return Err(format!(
+            "surviving output cap check must refuse when cap == plan_peak (missing {} B surviving), got {tight_res:?}",
+            surviving_bytes
+        ));
+    }
+    // Cap equal to plan_peak + surviving_output_bytes MUST succeed with 0 allocations after export!
+    be_surv.config_mut().oom_limit_bytes = Some(peak_with_surv);
+    let ok_surv = be_surv
+        .execute_plan_with_bindings(&g_surv, &plan_surv, &surv_ins, &surv_outs)
+        .map_err(|e| format!("within-cap surviving output failed: {e}"))?;
+    if ok_surv.allocations_during_run != 0 {
+        return Err(format!(
+            "surviving output export reported {} unplanned allocations after Ready",
+            ok_surv.allocations_during_run
+        ));
+    }
+    let surv_dev_handle = ok_surv
+        .device_outputs
+        .get(&g_surv.outputs[0])
+        .ok_or("missing surviving device handle")?
+        .clone();
+    let surv_rb = decode_f32_slice(
+        &be_surv
+            .readback_tensor(&surv_dev_handle)
+            .map_err(|e| e.to_string())?,
+        DType::Bf16,
+    )
+    .map_err(|e| e.to_string())?;
+    if checked_max_abs_diff_f32(&surv_rb[..64], &[3.0_f32; 64])? > 1e-4 {
+        return Err("surviving output values mismatch".to_owned());
+    }
+    let _ = be_surv.release_tensor(&surv_dev_handle);
+    drop(be_surv);
+
+    // ------------------------------------------------------------------------
+    // 6c. Declined capture stays on tier 0 (NEVER steps down residency tier!)
+    // ------------------------------------------------------------------------
+    let (declined_tier, declined_fallbacks) = {
+        let mut r_dec = MemoryWeightResolver::new();
+        for i in 0..4 {
+            r_dec
+                .insert_bf16("model", format!("blocks.{i}.proj.weight"), vec![1024, 1024])
+                .map_err(|e| e.to_string())?;
+        }
+        let g_dec = Ops::record(
+            &[("x", TensorDesc::contiguous(vec![1, 4, 1024], DType::Bf16))],
+            &r_dec,
+            |ops, xs| {
+                let mut h = xs[0];
+                for i in 0..4 {
+                    h = ops.block(i, "blocks", |b| b.linear("proj", h, 1024))?;
+                }
+                Ok(h)
+            },
+        )
+        .map_err(|e| e.to_string())?;
+
+        // On CUDA, `max_graph_slots = 0` triggers a real `RecoverableCapture` decline at capture!
+        #[cfg(feature = "cuda")]
+        let eng_dec = if is_cuda {
+            Engine::cuda(EngineConfig::default().with_max_graph_slots(0))
+                .map_err(|e| format!("open max_graph_slots=0 CUDA engine: {e}"))?
+        } else {
+            Arc::clone(engine)
+        };
+        #[cfg(not(feature = "cuda"))]
+        let eng_dec = Arc::clone(engine);
+
+        let mut be_dec = LiveExecBackend::with_config(
+            eng_dec,
+            LiveBackendConfig {
+                enable_cuda_graphs: true,
+                ..Default::default()
+            },
+        );
+        let w_small = det_f32(1024 * 1024, 631, 0.02);
+        for i in 0..4 {
+            be_dec.insert_weight_bf16("model", format!("blocks.{i}.proj.weight"), &w_small);
+        }
+        let ladder_dec = compile_plan_for(&g_dec, &be_dec, &default_budget(64 << 20))
+            .map_err(|e| e.to_string())?;
+        let x_dec = encode_f32_slice(&det_f32(4 * 1024, 632, 0.25), DType::Bf16)
+            .map_err(|e| e.to_string())?;
+        let in_dec = BTreeMap::from([(g_dec.inputs[0], x_dec)]);
+        // L1: Opt explicitly into graph capture so Check 6c verifies declined capture stays on
+        // tier 0 AND remembers the declined capture on step 2 without re-recording!
+        let (_, receipt_dec) = OomStepDownRunner::run_with_graph_capture(
+            &g_dec,
+            &ladder_dec,
+            &mut be_dec,
+            &in_dec,
+            true,
+        )
+        .map_err(|e| format!("declined capture run failed: {e}"))?;
+        if receipt_dec.winning_tier_index != 0 || receipt_dec.step_downs != 0 {
+            return Err(format!(
+                "declined capture must stay on tier 0, got tier={} step_downs={}",
+                receipt_dec.winning_tier_index, receipt_dec.step_downs
+            ));
+        }
+        let fb = be_dec.stats().cuda_graph_fallbacks;
+        if is_cuda && fb == 0 {
+            return Err("expected cuda_graph_fallbacks >= 1 on max_graph_slots=0".to_owned());
+        }
+        let (_, receipt_dec_step2) = OomStepDownRunner::run_with_graph_capture(
+            &g_dec,
+            &ladder_dec,
+            &mut be_dec,
+            &in_dec,
+            true,
+        )
+        .map_err(|e| format!("declined capture repeat run failed: {e}"))?;
+        if receipt_dec_step2.winning_tier_index != 0 || be_dec.stats().cuda_graph_fallbacks != fb {
+            return Err(format!(
+                "declined capture re-recorded on step 2: fallbacks {} -> {}",
+                fb,
+                be_dec.stats().cuda_graph_fallbacks
+            ));
+        }
+        (receipt_dec.winning_tier_index, fb)
+    };
+
+    // ------------------------------------------------------------------------
+    // 6d. Forced execution OOM steps down cleanly to lower-VRAM tier + exact parity
+    // ------------------------------------------------------------------------
+    let (step_down_tier, step_downs, drain_count_oom) = {
+        let mut r_oom = MemoryWeightResolver::new();
+        for i in 0..6 {
+            r_oom
+                .insert_bf16("model", format!("blocks.{i}.proj.weight"), vec![1024, 1024])
+                .map_err(|e| e.to_string())?;
+        }
+        let g_oom = Ops::record(
+            &[("x", TensorDesc::contiguous(vec![1, 4, 1024], DType::Bf16))],
+            &r_oom,
+            |ops, xs| {
+                let mut h = xs[0];
+                for i in 0..6 {
+                    h = ops.block(i, "blocks", |b| b.linear("proj", h, 1024))?;
+                }
+                Ok(h)
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        let mut be_oom = LiveExecBackend::new(Arc::clone(engine));
+        for i in 0..6 {
+            be_oom.insert_weight_bf16(
+                "model",
+                format!("blocks.{i}.proj.weight"),
+                &det_f32(1024 * 1024, 640 + i as u64, 0.02),
+            );
+        }
+        let ladder_oom = compile_plan_for(&g_oom, &be_oom, &default_budget(64 << 20))
+            .map_err(|e| e.to_string())?;
+        let lower_idx = ladder_oom
+            .plans
+            .iter()
+            .position(|p| p.peak_total_vram_bytes < ladder_oom.plans[0].peak_total_vram_bytes)
+            .ok_or("expected multi-tier ladder with strictly lower-VRAM fallback rung")?;
+        let x_oom = encode_f32_slice(&det_f32(4 * 1024, 649, 0.25), DType::Bf16)
+            .map_err(|e| e.to_string())?;
+        let in_oom = BTreeMap::from([(g_oom.inputs[0], x_oom)]);
+
+        // Reference on tier 0 with no synthetic limit:
+        let (out_tier0, _) = OomStepDownRunner::run(&g_oom, &ladder_oom, &mut be_oom, &in_oom)
+            .map_err(|e| format!("oom ref tier 0: {e}"))?;
+        let ref_oom = decode_f32_slice(&out_tier0.outputs[&g_oom.outputs[0]], DType::Bf16)
+            .map_err(|e| e.to_string())?;
+
+        // Force OOM on tier 0 -> MUST step down to `lower_idx` and match tier 0 output!
+        be_oom.config_mut().oom_limit_bytes =
+            Some(ladder_oom.plans[lower_idx].peak_total_vram_bytes);
+        let (out_sd, rec_sd) = OomStepDownRunner::run(&g_oom, &ladder_oom, &mut be_oom, &in_oom)
+            .map_err(|e| format!("oom step-down failed: {e}"))?;
+        let got_sd = decode_f32_slice(&out_sd.outputs[&g_oom.outputs[0]], DType::Bf16)
+            .map_err(|e| e.to_string())?;
+        let d_sd = checked_diff_f32(&got_sd, &ref_oom)?;
+        if rec_sd.winning_tier_index < lower_idx
+            || rec_sd.step_downs == 0
+            || !matches!(
+                rec_sd.attempts[0].outcome,
+                StepDownOutcome::OutOfMemory { .. }
+            )
+            || d_sd.max_abs_diff > 1e-4
+        {
+            return Err(format!(
+                "OOM step-down invariant failed: winning_tier={} step_downs={} diff={}",
+                rec_sd.winning_tier_index, rec_sd.step_downs, d_sd.max_abs_diff
+            ));
+        }
+        (
+            rec_sd.winning_tier_index,
+            rec_sd.step_downs,
+            be_oom.stats().drain_count,
+        )
+    };
+
+    // ------------------------------------------------------------------------
+    // 6e. Mid-run cancel followed by healthy warm reuse on the same backend!
+    // ------------------------------------------------------------------------
+    let cancel_reuse_diff = {
+        let store = Arc::new(CheckpointWeightStore::new());
+        for i in 0..6 {
+            store
+                .insert_bf16(
+                    "model",
+                    format!("blocks.{i}.proj.weight"),
+                    [1024, 1024],
+                    &det_f32(1024 * 1024, 660 + i as u64, 0.02),
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        let g_can = Ops::record(
+            &[("x", TensorDesc::contiguous(vec![1, 4, 1024], DType::Bf16))],
+            store.as_ref(),
+            |ops, xs| {
+                let mut h = xs[0];
+                for i in 0..6 {
+                    h = ops.block(i, "blocks", |b| b.linear("proj", h, 1024))?;
+                }
+                Ok(h)
+            },
+        )
+        .map_err(|e| e.to_string())?;
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let src = Arc::new(CancelOnBlockSource {
+            inner: store,
+            trigger_substring: "blocks.3.".to_owned(),
+            cancel_flag: Arc::clone(&cancel_flag),
+            armed: AtomicBool::new(false),
+        });
+        let mut be_can = LiveExecBackend::with_config(
+            Arc::clone(engine),
+            LiveBackendConfig {
+                enable_cuda_graphs: true,
+                ..Default::default()
+            },
+        );
+        be_can.bind_weight_source(Arc::clone(&src) as Arc<dyn WeightByteSource>);
+        // Tight 12 MiB cap forces streaming so block 3 loads mid-run via weight_h2d!
+        let ladder_can = compile_plan_for(&g_can, &be_can, &default_budget(12 << 20))
+            .map_err(|e| e.to_string())?;
+        let x_can = encode_f32_slice(&det_f32(4 * 1024, 669, 0.25), DType::Bf16)
+            .map_err(|e| e.to_string())?;
+        let in_can = BTreeMap::from([(g_can.inputs[0], x_can)]);
+
+        let (out_warm, _) = OomStepDownRunner::run(&g_can, &ladder_can, &mut be_can, &in_can)
+            .map_err(|e| format!("cancel warm ref failed: {e}"))?;
+        let warm_vals = decode_f32_slice(&out_warm.outputs[&g_can.outputs[0]], DType::Bf16)
+            .map_err(|e| e.to_string())?;
+
+        // Arm mid-run cancel when block 3 streams in -> MUST return ExecError::Cancelled!
+        cancel_flag.store(false, Ordering::Release);
+        src.armed.store(true, Ordering::Release);
+        let cancel_res = with_request_cancellation(Arc::clone(&cancel_flag), || {
+            OomStepDownRunner::run(&g_can, &ladder_can, &mut be_can, &in_can)
+        });
+        src.armed.store(false, Ordering::Release);
+        cancel_flag.store(false, Ordering::Release);
+        if !matches!(cancel_res, Err(ExecError::Cancelled)) {
+            return Err(format!(
+                "mid-run cancel expected ExecError::Cancelled, got {cancel_res:?}"
+            ));
+        }
+
+        // Healthy follow-up reuse on the exact same backend MUST succeed with 0.0 diff!
+        let (out_after, _) = with_request_cancellation(Arc::new(AtomicBool::new(false)), || {
+            OomStepDownRunner::run(&g_can, &ladder_can, &mut be_can, &in_can)
+        })
+        .map_err(|e| format!("healthy reuse after cancel failed: {e}"))?;
+        let after_vals = decode_f32_slice(&out_after.outputs[&g_can.outputs[0]], DType::Bf16)
+            .map_err(|e| e.to_string())?;
+        let d_after = checked_diff_f32(&after_vals, &warm_vals)?;
+        if d_after.max_abs_diff != 0.0 || out_after.allocations_during_run != 0 {
+            return Err(format!(
+                "post-cancel warm reuse mismatch: diff={} allocs={}",
+                d_after.max_abs_diff, out_after.allocations_during_run
+            ));
+        }
+        d_after.max_abs_diff
+    };
+
+    let mut open_refusals = Vec::new();
+    let status = if is_cuda {
+        CaseStatus::Passed
+    } else {
+        open_refusals.push("CUDA GPU not active (CPU smoke mode)".to_owned());
+        CaseStatus::Unqualified
+    };
+
+    Ok(CaseReceipt {
+        name: "plan_scoped_residency_and_memory",
+        status,
+        actual_dispatched_lane: if is_cuda {
+            "vmm_plan_scoped_residency".to_owned()
+        } else {
+            "cpu_ref".to_owned()
+        },
+        kernels_used: kernels.into_iter().collect(),
+        reference: "independent F64 matmul + exact VMM reservation & OOM ladder invariants"
+            .to_owned(),
+        result: serde_json::json!({
+            "graph_a1_diff": diff_json(d_a1),
+            "graph_a2_repeat_upload_bytes": a2_uploaded,
+            "graph_a2_replays": a2_replays,
+            "graph_b_resident": b_resident,
+            "graph_a_return_upload_bytes": a3_uploaded,
+            "surviving_output_cap_refused_tight": true,
+            "surviving_output_peak_bytes": peak_with_surv,
+            "declined_capture_winning_tier": declined_tier,
+            "declined_capture_fallbacks": declined_fallbacks,
+            "forced_oom_winning_tier": step_down_tier,
+            "forced_oom_step_downs": step_downs,
+            "forced_oom_drain_count": drain_count_oom,
+            "post_cancel_warm_reuse_diff": cancel_reuse_diff,
+        }),
+        peak_vram_plan_bytes: max_plan_vram.max(peak_with_surv),
+        peak_vram_nvml_bytes: sample_nvml_process_bytes(engine),
+        transfers_h2d_bytes: h2d_6a,
+        transfers_d2h_bytes: 0,
+        captures: captures_6a,
+        replays: replays_6a,
+        compiles_after_ready: tracker.compiles_after_ready(),
+        allocations_since_ready: 0,
+        open_refusals,
+        detail: serde_json::json!({
+            "surviving_output_bytes": surviving_bytes,
+            "graph_a_first_upload_bytes": a1_uploaded,
+        }),
+        error: None,
+    })
+}
+
+// ============================================================================
+// Case 7: `streaming_graphlets` (distinct weights + changed inputs + >=7 replays + plan_layout_digest miss)
+// ============================================================================
+
+fn shift_plan_activation_slices(plan: &CompiledPlan, delta: u64) -> CompiledPlan {
+    let mut shifted = plan.clone();
+    for s in shifted.arena.value_slices.values_mut() {
+        s.offset += delta;
+    }
+    for s in shifted.arena.workspace_slices.values_mut() {
+        s.offset += delta;
+    }
+    shifted.arena.total_arena_bytes += delta;
+    for op in &mut shifted.schedule {
+        if let ScheduleOp::ComputeNode {
+            input_slices,
+            output_slices,
+            workspace_slice,
+            ..
+        } = op
+        {
+            for (_, s) in input_slices.iter_mut() {
+                s.offset += delta;
+            }
+            for (_, s) in output_slices.iter_mut() {
+                s.offset += delta;
+            }
+            if let Some(ws) = workspace_slice.as_mut() {
+                ws.offset += delta;
+            }
+        }
+    }
+    shifted
+}
+
+fn case_7_streaming_graphlets(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, String> {
+    // 10 transformer-like blocks (~4 MiB each = 40 MiB total), distinct weights per block!
+    // Under a 22 MiB cap, planner picks `PartialResidentPin` with >= 1 pinned prefix + >= 7 streamed
+    // tail blocks -> >= 8 ComputeRun segments per run (>= 7 graphlet replays on a single replay!).
+    let (num_blocks, seq, dim) = (10usize, 16usize, 1024usize);
+    let mut resolver = MemoryWeightResolver::new();
+    for i in 0..num_blocks {
+        resolver
+            .insert_bf16("model", format!("blocks.{i}.norm.weight"), vec![dim])
+            .map_err(|e| e.to_string())?;
+        resolver
+            .insert_bf16("model", format!("blocks.{i}.fc1.weight"), vec![dim, dim])
+            .map_err(|e| e.to_string())?;
+        resolver
+            .insert_bf16("model", format!("blocks.{i}.fc2.weight"), vec![dim, dim])
+            .map_err(|e| e.to_string())?;
+    }
+
+    let graph = Ops::record(
+        &[("x", TensorDesc::contiguous(vec![1, seq, dim], DType::Bf16))],
+        &resolver,
+        |ops, xs| {
+            let mut h = xs[0];
+            for i in 0..num_blocks {
+                h = ops.block(i, "blocks", |b| {
+                    let y = b.rms_norm("norm", h, 1e-6)?;
+                    let y = b.linear("fc1", y, dim)?;
+                    let y = b.silu(y)?;
+                    let y = b.linear("fc2", y, dim)?;
+                    b.add(h, y)
+                })?;
+            }
+            Ok(h)
+        },
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut backend = LiveExecBackend::with_config(
+        Arc::clone(engine),
+        LiveBackendConfig {
+            enable_cuda_graphs: false,
+            ..Default::default()
+        },
+    );
+    for i in 0..num_blocks {
+        let s = 700 + (i as u64) * 53;
+        let w_norm: Vec<f32> = (0..dim)
+            .map(|c| 0.95 + 0.1 * (((c + i * 11) % 17) as f32 / 16.0))
+            .collect();
+        backend.insert_weight_bf16("model", format!("blocks.{i}.norm.weight"), &w_norm);
+        backend.insert_weight_bf16(
+            "model",
+            format!("blocks.{i}.fc1.weight"),
+            &det_f32(dim * dim, s + 1, 0.02),
+        );
+        backend.insert_weight_bf16(
+            "model",
+            format!("blocks.{i}.fc2.weight"),
+            &det_f32(dim * dim, s + 2, 0.02),
+        );
+    }
+
+    let mut tracker = CompileTracker::default();
+    let ladder = tracker
+        .compile_plan(&graph, &backend, &default_budget(22 << 20))
+        .map_err(|e| e.to_string())?;
+    tracker.enter_ready();
+    let plan = ladder
+        .plans
+        .iter()
+        .find(|p| matches!(p.residency_mode, ResidencyMode::PartialResidentPin { .. }))
+        .or_else(|| ladder.primary())
+        .ok_or("empty streaming plan")?
+        .clone();
+    if !matches!(
+        plan.residency_mode,
+        ResidencyMode::PartialResidentPin { .. }
+    ) {
+        return Err(format!(
+            "expected PartialResidentPin under 22 MiB cap, got {:?}",
+            plan.residency_mode
+        ));
+    }
+
+    let x_cap_vals = bf16_roundtrip(&det_f32(seq * dim, 751, 0.25));
+    let x_rep_vals = bf16_roundtrip(&det_f32(seq * dim, 752, 0.25));
+    let in_cap = BTreeMap::from([(
+        graph.inputs[0],
+        encode_f32_slice(&x_cap_vals, DType::Bf16).map_err(|e| e.to_string())?,
+    )]);
+    let in_rep = BTreeMap::from([(
+        graph.inputs[0],
+        encode_f32_slice(&x_rep_vals, DType::Bf16).map_err(|e| e.to_string())?,
+    )]);
+
+    let out_eager_cap = backend
+        .execute_plan_with_graph_capture(&graph, &plan, &in_cap)
+        .map_err(|e| e.to_string())?;
+    let out_eager_rep = backend
+        .execute_plan_with_graph_capture(&graph, &plan, &in_rep)
+        .map_err(|e| e.to_string())?;
+    let eager_cap = decode_f32_slice(&out_eager_cap.outputs[&graph.outputs[0]], DType::Bf16)
+        .map_err(|e| e.to_string())?;
+    let eager_rep = decode_f32_slice(&out_eager_rep.outputs[&graph.outputs[0]], DType::Bf16)
+        .map_err(|e| e.to_string())?;
+    if checked_max_abs_diff_f32(&eager_cap, &eager_rep)? < 0.05 {
+        return Err("streaming capture/replay outputs did not differ on changed inputs".to_owned());
+    }
+
+    backend.config_mut().enable_cuda_graphs = true;
+    let out_g1 = backend
+        .execute_plan_with_graph_capture(&graph, &plan, &in_cap)
+        .map_err(|e| e.to_string())?;
+    let out_g2 = backend
+        .execute_plan_with_graph_capture(&graph, &plan, &in_rep)
+        .map_err(|e| e.to_string())?;
+
+    let g1_vals = decode_f32_slice(&out_g1.outputs[&graph.outputs[0]], DType::Bf16)
+        .map_err(|e| e.to_string())?;
+    let g2_vals = decode_f32_slice(&out_g2.outputs[&graph.outputs[0]], DType::Bf16)
+        .map_err(|e| e.to_string())?;
+    let diff_g1 = checked_diff_f32(&g1_vals, &eager_cap)?;
+    let diff_g2 = checked_diff_f32(&g2_vals, &eager_rep)?;
+    if diff_g1.max_abs_diff != 0.0 || diff_g2.max_abs_diff != 0.0 {
+        return Err(format!(
+            "streaming graphlet mismatch: cap={} rep={}",
+            diff_g1.max_abs_diff, diff_g2.max_abs_diff
+        ));
+    }
+    let allocs = out_g1
+        .allocations_during_run
+        .max(out_g2.allocations_during_run);
+    if allocs != 0 {
+        return Err(format!(
+            "streaming graphlets allocated {allocs} after Ready"
+        ));
+    }
+    let captures_before_shift = backend.stats().cuda_graphlet_captures;
+    let replays_before_shift = backend.stats().cuda_graphlet_replays;
+    if is_cuda && (captures_before_shift < 7 || replays_before_shift < 7) {
+        return Err(format!(
+            "expected >= 7 streaming graphlet captures & replays, got captures={captures_before_shift} replays={replays_before_shift}"
+        ));
+    }
+
+    // Verify `GraphletKey::plan_layout_digest` MISSES and RE-CAPTURES when activation slice
+    // offsets shift by +256 B while `ActivationArena`, `RingSlot`, and pinned base VAs stay fixed!
+    let plan_shifted = shift_plan_activation_slices(&plan, 256);
+    let digest_orig = digest_plan_layout(&plan, 1);
+    let digest_shifted = digest_plan_layout(&plan_shifted, 1);
+    if digest_orig == digest_shifted {
+        return Err("plan_layout_digest failed to change on shifted activation offsets".to_owned());
+    }
+    let arena_bytes_before = backend.allocated_arena_bytes();
+    let out_shifted = backend
+        .execute_plan_with_graph_capture(&graph, &plan_shifted, &in_rep)
+        .map_err(|e| format!("shifted-layout streaming graphlet run failed: {e}"))?;
+    let shifted_vals = decode_f32_slice(&out_shifted.outputs[&graph.outputs[0]], DType::Bf16)
+        .map_err(|e| e.to_string())?;
+    let diff_shifted = checked_diff_f32(&shifted_vals, &eager_rep)?;
+    if diff_shifted.max_abs_diff != 0.0 || out_shifted.allocations_during_run != 0 {
+        return Err(format!(
+            "shifted-layout graphlet run failed: diff={} allocs={}",
+            diff_shifted.max_abs_diff, out_shifted.allocations_during_run
+        ));
+    }
+    let captures_after_shift = backend.stats().cuda_graphlet_captures;
+    let replays_after_shift = backend.stats().cuda_graphlet_replays;
+    if is_cuda {
+        if backend.allocated_arena_bytes() != arena_bytes_before {
+            return Err("shifted plan unexpectedly reallocated ActivationArena".to_owned());
+        }
+        if captures_after_shift <= captures_before_shift
+            || replays_after_shift != replays_before_shift
+        {
+            return Err(format!(
+                "shifted plan_layout_digest did not miss & re-capture: captures {captures_before_shift}->{captures_after_shift}, replays {replays_before_shift}->{replays_after_shift}"
+            ));
+        }
+    }
+
+    let st = backend.stats().clone();
+    let compute_runs = partition_schedule_into_segments(&graph, &plan)
+        .into_iter()
+        .filter(|s| matches!(s, strassen::exec::ScheduleSegment::ComputeRun { .. }))
+        .count();
+    let mut open_refusals = Vec::new();
+    let status = if is_cuda {
+        CaseStatus::Passed
+    } else {
+        open_refusals.push("CUDA GPU not active (CPU smoke mode)".to_owned());
+        CaseStatus::Unqualified
+    };
+
+    Ok(CaseReceipt {
+        name: "streaming_graphlets",
+        status,
+        actual_dispatched_lane: if is_cuda {
+            "partial_resident_pin_cuda_graphlets".to_owned()
+        } else {
+            "cpu_ref".to_owned()
+        },
+        kernels_used: collect_kernels(&[&plan]),
+        reference: "eager streaming execution on changed capture/replay inputs + shifted layout"
+            .to_owned(),
+        result: serde_json::json!({
+            "eager_vs_capture": diff_json(diff_g1),
+            "eager_vs_replay": diff_json(diff_g2),
+            "shifted_layout_diff": diff_json(diff_shifted),
+            "graphlet_captures_initial": captures_before_shift,
+            "graphlet_replays_initial": replays_before_shift,
+            "graphlet_captures_after_layout_shift": captures_after_shift,
+            "plan_layout_digest_missed_and_recaptured": !is_cuda || (captures_after_shift > captures_before_shift && replays_after_shift == replays_before_shift),
+        }),
+        peak_vram_plan_bytes: plan.peak_total_vram_bytes,
+        peak_vram_nvml_bytes: sample_nvml_process_bytes(engine),
+        transfers_h2d_bytes: st.streamed_bytes_h2d_total + st.pinned_bytes_uploaded_total,
+        transfers_d2h_bytes: st.device_to_host_output_bytes_last_run,
+        captures: st.cuda_graphlet_captures,
+        replays: st.cuda_graphlet_replays,
+        compiles_after_ready: tracker.compiles_after_ready(),
+        allocations_since_ready: allocs.max(out_shifted.allocations_during_run),
+        open_refusals,
+        detail: serde_json::json!({
+            "residency_mode": format!("{:?}", plan.residency_mode),
+            "compute_run_segments": compute_runs,
+            "distinct_weights_per_block": true,
+        }),
+        error: None,
+    })
+}
+
+// ============================================================================
+// Case 8: `adapters_cold_streamed` (shared BakedWeightCache isolation + cold streamed LoRA)
+// ============================================================================
+
+fn case_8_adapters_cold_streamed(
+    engine: &Arc<Engine>,
+    is_cuda: bool,
+) -> Result<CaseReceipt, String> {
+    // 8a. Shared BakedWeightCache across Checkpoint A (10.0) and Checkpoint B (20.0) -> 11.0 & 21.0
+    let shared_cache = Arc::new(BakedWeightCache::new(64 << 20));
+    let bake_eng = if is_cuda {
+        Some(Arc::clone(engine))
+    } else {
+        None
+    };
+
+    let d_iso = 16usize;
+    let store_a = Arc::new(CheckpointWeightStore::new());
+    let store_b = Arc::new(CheckpointWeightStore::new());
+    store_a.attach_baked_cache(Arc::clone(&shared_cache), bake_eng.clone());
+    store_b.attach_baked_cache(Arc::clone(&shared_cache), bake_eng.clone());
+    store_a
+        .insert_bf16(
+            "model",
+            "proj.weight",
+            [d_iso, d_iso],
+            &vec![10.0_f32; d_iso * d_iso],
+        )
+        .map_err(|e| e.to_string())?;
+    store_b
+        .insert_bf16(
+            "model",
+            "proj.weight",
+            [d_iso, d_iso],
+            &vec![20.0_f32; d_iso * d_iso],
+        )
+        .map_err(|e| e.to_string())?;
+
+    let delta_iso = LoraLayerDelta::new(
+        "proj",
+        d_iso,
+        d_iso,
+        1,
+        1.0,
+        vec![1.0_f32; d_iso],
+        vec![1.0_f32; d_iso],
+        None,
+        LoraFormat::StandardLora,
+    )
+    .map_err(|e| e.to_string())?;
+    let adapter_iso = LoraAdapter::from_layers(
+        "shared_lora",
+        LoraFormat::StandardLora,
+        1.0,
+        vec![delta_iso],
+    );
+    let loras_iso = Arc::new(LoraSet::empty().with_adapter(adapter_iso));
+    store_a
+        .set_adapters(AdapterOverlay::from_lora_set(Arc::clone(&loras_iso)))
+        .map_err(|e| e.to_string())?;
+    store_b
+        .set_adapters(AdapterOverlay::from_lora_set(loras_iso))
+        .map_err(|e| e.to_string())?;
+
+    let run_iso = |store: Arc<CheckpointWeightStore>| -> Result<Vec<f32>, String> {
+        let g = Ops::record(
+            &[("x", TensorDesc::contiguous(vec![1, d_iso], DType::Bf16))],
+            store.as_ref(),
+            |ops, xs| ops.linear("proj", xs[0], d_iso),
+        )
+        .map_err(|e| e.to_string())?;
+        let mut be = LiveExecBackend::new(Arc::clone(engine));
+        be.bind_weight_source(store);
+        let plan = compile_plan_for(&g, &be, &default_budget(64 << 20))
+            .map_err(|e| e.to_string())?
+            .primary()
+            .ok_or("empty iso plan")?
+            .clone();
+        let mut one_hot = vec![0.0_f32; d_iso];
+        one_hot[0] = 1.0;
+        let in_bytes = encode_f32_slice(&one_hot, DType::Bf16).map_err(|e| e.to_string())?;
+        let out = be
+            .execute_plan_with_graph_capture(&g, &plan, &BTreeMap::from([(g.inputs[0], in_bytes)]))
+            .map_err(|e| e.to_string())?;
+        decode_f32_slice(&out.outputs[&g.outputs[0]], DType::Bf16).map_err(|e| e.to_string())
+    };
+    let out_a = run_iso(Arc::clone(&store_a))?;
+    let out_b = run_iso(Arc::clone(&store_b))?;
+    let diff_iso_a = checked_diff_f32(&out_a, &vec![11.0_f32; d_iso])?;
+    let diff_iso_b = checked_diff_f32(&out_b, &vec![21.0_f32; d_iso])?;
+    if diff_iso_a.max_abs_diff > 1e-2 || diff_iso_b.max_abs_diff > 1e-2 {
+        return Err(format!(
+            "shared BakedWeightCache cross-checkpoint leak: A[0]={} (expect 11.0), B[0]={} (expect 21.0)",
+            out_a[0], out_b[0]
+        ));
+    }
+    let iso_stats = shared_cache.stats();
+    if is_cuda && (iso_stats.gpu_bakes < 2 || iso_stats.cpu_bakes != 0) {
+        return Err(format!(
+            "expected CUDA GPU baking with 0 CPU fallbacks, got {iso_stats:?}"
+        ));
+    }
+
+    // 8b. Cold streamed LoRA under a tight VRAM cap (PartialResidentPin / streaming tier):
+    //     pre-Ready adapter baking completes BEFORE Ready with 0 unplanned allocations during run!
+    let (num_blocks, seq, dim, rank) = (6usize, 8usize, 1024usize, 4usize);
+    let cold_cache = Arc::new(BakedWeightCache::new(64 << 20));
+    let cold_store = Arc::new(CheckpointWeightStore::new());
+    cold_store.attach_baked_cache(Arc::clone(&cold_cache), bake_eng);
+
+    let mut lora_layers = Vec::with_capacity(num_blocks);
+    let mut merged_ref_weights = Vec::with_capacity(num_blocks);
+    for i in 0..num_blocks {
+        let w_base = bf16_roundtrip(&det_f32(dim * dim, 800 + (i as u64) * 19, 0.02));
+        cold_store
+            .insert_bf16(
+                "model",
+                format!("blocks.{i}.proj.weight"),
+                [dim, dim],
+                &w_base,
+            )
+            .map_err(|e| e.to_string())?;
+        let down = det_f32(rank * dim, 850 + (i as u64) * 13, 0.05);
+        let up = det_f32(dim * rank, 870 + (i as u64) * 17, 0.05);
+        // GEMINI-NEXT-8 §7: use `alpha != rank` (`16.0 / 4 = 4.0`) so dropping `alpha / rank` fails!
+        let alpha = 16.0_f32;
+        let scale = (alpha / (rank as f32)) * 0.75_f32;
+        let mut merged = w_base.clone();
+        for r in 0..dim {
+            for c in 0..dim {
+                let mut d = 0.0_f64;
+                for k_r in 0..rank {
+                    d += f64::from(up[r * rank + k_r]) * f64::from(down[k_r * dim + c]);
+                }
+                merged[r * dim + c] =
+                    (f64::from(w_base[r * dim + c]) + f64::from(scale) * d) as f32;
+            }
+        }
+        merged_ref_weights.push(bf16_roundtrip(&merged));
+        lora_layers.push(
+            LoraLayerDelta::new(
+                format!("blocks.{i}.proj"),
+                dim,
+                dim,
+                rank,
+                alpha,
+                down,
+                up,
+                None,
+                LoraFormat::StandardLora,
+            )
+            .map_err(|e| e.to_string())?,
+        );
+    }
+    let cold_adapter =
+        LoraAdapter::from_layers("streamed_lora", LoraFormat::StandardLora, 0.75, lora_layers);
+    cold_store
+        .set_adapters(AdapterOverlay::from_lora_set(Arc::new(
+            LoraSet::empty().with_adapter(cold_adapter),
+        )))
+        .map_err(|e| e.to_string())?;
+    // Evict opportunistic pre-bake so `prepare()` MUST perform cold pre-Ready baking!
+    cold_cache.clear();
+    let bakes_before = cold_cache.stats().bakes;
+
+    let g_cold = Ops::record(
+        &[("x", TensorDesc::contiguous(vec![1, seq, dim], DType::Bf16))],
+        cold_store.as_ref(),
+        |ops, xs| {
+            let mut h = xs[0];
+            for i in 0..num_blocks {
+                h = ops.block(i, "blocks", |b| {
+                    let y = b.linear("proj", h, dim)?;
+                    b.add(h, y)
+                })?;
+            }
+            Ok(h)
+        },
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut be_cold = LiveExecBackend::with_config(
+        Arc::clone(engine),
+        LiveBackendConfig {
+            enable_cuda_graphs: true,
+            ..Default::default()
+        },
+    );
+    be_cold.bind_weight_source(cold_store);
+    let mut tracker = CompileTracker::default();
+    // 6 blocks × 2 MiB = 12 MiB total weights -> 10 MiB tight cap forces streaming tier!
+    let plan_cold = tracker
+        .compile_plan(&g_cold, &be_cold, &default_budget(10 << 20))
+        .map_err(|e| e.to_string())?
+        .primary()
+        .ok_or("empty cold streamed LoRA plan")?
+        .clone();
+    tracker.enter_ready();
+    if !matches!(
+        plan_cold.residency_mode,
+        ResidencyMode::PartialResidentPin { .. }
+            | ResidencyMode::FullDoubleBuffered { .. }
+            | ResidencyMode::SingleSlot
+    ) {
+        return Err(format!(
+            "expected streaming tier under 10 MiB cap for 12 MiB blocks, got {:?}",
+            plan_cold.residency_mode
+        ));
+    }
+
+    let x_cold = bf16_roundtrip(&det_f32(seq * dim, 899, 0.25));
+    let out_cold = be_cold
+        .execute_plan_with_graph_capture(
+            &g_cold,
+            &plan_cold,
+            &BTreeMap::from([(
+                g_cold.inputs[0],
+                encode_f32_slice(&x_cold, DType::Bf16).map_err(|e| e.to_string())?,
+            )]),
+        )
+        .map_err(|e| format!("cold streamed LoRA exec failed: {e}"))?;
+    if out_cold.allocations_during_run != 0 {
+        return Err(format!(
+            "cold streamed LoRA allocated {} after Ready",
+            out_cold.allocations_during_run
+        ));
+    }
+    let cold_stats = cold_cache.stats();
+    if cold_stats.bakes <= bakes_before {
+        return Err(format!(
+            "expected pre-Ready cold bakes > {bakes_before}, got {cold_stats:?}"
+        ));
+    }
+    if is_cuda && (cold_stats.gpu_bakes == 0 || cold_stats.cpu_bakes != 0) {
+        return Err(format!(
+            "cold streamed LoRA on CUDA must GPU-bake with 0 CPU fallbacks, got {cold_stats:?}"
+        ));
+    }
+
+    // Independent F64 merged-weight forward reference!
+    let mut ref_h = x_cold.clone();
+    for mw in &merged_ref_weights {
+        let y = linear_f64_ref(&ref_h, mw, seq, dim, dim);
+        let next: Vec<f32> = ref_h
+            .iter()
+            .zip(&y)
+            .map(|(&a, &b)| (f64::from(a) + f64::from(b)) as f32)
+            .collect();
+        ref_h = bf16_roundtrip(&next);
+    }
+    let got_cold = decode_f32_slice(&out_cold.outputs[&g_cold.outputs[0]], DType::Bf16)
+        .map_err(|e| e.to_string())?;
+    let diff_cold = checked_diff_f32(&got_cold, &ref_h)?;
+    if diff_cold.max_abs_diff > 0.05 || diff_cold.rel_l2_error > 0.02 {
+        return Err(format!(
+            "cold streamed LoRA merged parity failed: max={} rel={}",
+            diff_cold.max_abs_diff, diff_cold.rel_l2_error
+        ));
+    }
+
+    let st = be_cold.stats().clone();
+    let mut open_refusals = Vec::new();
+    let status = if is_cuda {
+        CaseStatus::Passed
+    } else {
+        open_refusals.push("CUDA GPU not active (CPU smoke mode)".to_owned());
+        CaseStatus::Unqualified
+    };
+
+    Ok(CaseReceipt {
+        name: "adapters_cold_streamed",
+        status,
+        actual_dispatched_lane: if is_cuda {
+            "pre_ready_gpu_lora_bake_streaming".to_owned()
+        } else {
+            "cpu_ref".to_owned()
+        },
+        kernels_used: collect_kernels(&[&plan_cold]),
+        reference: "independent F64 (W + scale * B @ A) merged oracle".to_owned(),
+        result: serde_json::json!({
+            "shared_cache_checkpoint_a_out0": out_a[0],
+            "shared_cache_checkpoint_b_out0": out_b[0],
+            "shared_cache_zero_cross_leaks": true,
+            "cold_streamed_lora_diff": diff_json(diff_cold),
+            "cold_cache_bakes": cold_stats.bakes,
+            "cold_cache_gpu_bakes": cold_stats.gpu_bakes,
+            "cold_cache_cpu_bakes": cold_stats.cpu_bakes,
+        }),
+        peak_vram_plan_bytes: plan_cold.peak_total_vram_bytes,
+        peak_vram_nvml_bytes: sample_nvml_process_bytes(engine),
+        transfers_h2d_bytes: st.streamed_bytes_h2d_total + st.pinned_bytes_uploaded_total,
+        transfers_d2h_bytes: st.device_to_host_output_bytes_last_run,
+        captures: st.cuda_graphlet_captures,
+        replays: st.cuda_graphlet_replays,
+        compiles_after_ready: tracker.compiles_after_ready(),
+        allocations_since_ready: out_cold.allocations_during_run,
+        open_refusals,
+        detail: serde_json::json!({
+            "residency_mode": format!("{:?}", plan_cold.residency_mode),
+            "store_a_source_id": store_a.source_id(),
+            "store_b_source_id": store_b.source_id(),
+        }),
+        error: None,
+    })
+}
+
+// ============================================================================
+// Case 9: `gather_and_moe` (multi-chunk read_rows > 64 MiB + 16-expert top-2 ops.moe)
+// ============================================================================
+
+struct CountingWeightSource {
+    inner: Arc<CheckpointWeightStore>,
+    counts: Mutex<BTreeMap<String, usize>>,
+}
+
+impl CountingWeightSource {
+    fn new(inner: Arc<CheckpointWeightStore>) -> Self {
+        Self {
+            inner,
+            counts: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn clear_counts(&self) {
+        self.counts.lock().unwrap().clear();
+    }
+
+    fn snapshot(&self) -> BTreeMap<String, usize> {
+        self.counts.lock().unwrap().clone()
+    }
+}
+
+impl WeightByteSource for CountingWeightSource {
+    fn load_weight_bytes(&self, slot: &str, key: &str) -> Result<Vec<u8>, ExecError> {
+        *self
+            .counts
+            .lock()
+            .unwrap()
+            .entry(format!("{slot}:{key}"))
+            .or_insert(0) += 1;
+        self.inner.load_weight_bytes(slot, key)
+    }
+}
+
+fn case_9_gather_and_moe(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, String> {
+    // 9a. Multi-chunk `tensorfs` `Checkpoint::read_rows` gathering rows from chunk 2 (> 64 MiB offset!)
+    let (gather_rows_checked, chunk2_byte_offset) = {
+        let tmp = TempDirGuard::create("gather_chunks")?;
+        let store = Store::shared(tmp.path()).map_err(|e| format!("open gather store: {e}"))?;
+        let c0_len = 32usize << 20; // 32 MiB
+        let c1_len = 32usize << 20; // 32 MiB -> chunk 2 starts at EXACT 64 MiB!
+        let c2_len = 4usize << 20; // 4 MiB -> total 68 MiB
+
+        let fill_chunk = |chunk_id: u8, len: usize| -> Vec<u8> {
+            let mut buf = vec![0u8; len];
+            // Fast 64-bit word pattern uniquely encoding (chunk_id, byte_offset).
+            for (w_idx, chunk8) in buf.chunks_exact_mut(8).enumerate() {
+                let v =
+                    ((chunk_id as u64) << 56) ^ (w_idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                chunk8.copy_from_slice(&v.to_le_bytes());
+            }
+            buf
+        };
+        let byte_at_global = |global_off: usize| -> u8 {
+            let (chunk_id, local_off) = if global_off < c0_len {
+                (0u8, global_off)
+            } else if global_off < c0_len + c1_len {
+                (1u8, global_off - c0_len)
+            } else {
+                (2u8, global_off - c0_len - c1_len)
+            };
+            let w_idx = local_off / 8;
+            let lane = local_off % 8;
+            let v = ((chunk_id as u64) << 56) ^ (w_idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            v.to_le_bytes()[lane]
+        };
+
+        let o0 = store
+            .put_bytes(&fill_chunk(0, c0_len))
+            .map_err(|e| format!("put c0: {e}"))?;
+        let o1 = store
+            .put_bytes(&fill_chunk(1, c1_len))
+            .map_err(|e| format!("put c1: {e}"))?;
+        let o2 = store
+            .put_bytes(&fill_chunk(2, c2_len))
+            .map_err(|e| format!("put c2: {e}"))?;
+
+        let start_off = 4096usize;
+        let hidden = 512usize;
+        let row_bytes = hidden * 2; // 1024 B/row (BF16)
+        let num_rows = 66_000usize; // 66_000 * 1024 = 67_584_000 B (> 64 MiB -> spills deep into chunk 2!)
+        let loc = Location {
+            chunk: 0,
+            offset: start_off as u64,
+            length: (num_rows * row_bytes) as u64,
+        };
+        let comp = Component {
+            name: "language_model".into(),
+            class: ClassRef::new("test", "1", "Embedding"),
+            config: Default::default(),
+            tensors: vec![CozyTensor {
+                key: "embed_tokens.weight".into(),
+                dtype: CozyDtype::BF16,
+                shape: vec![num_rows as u64, hidden as u64],
+                body: Body::Data(loc),
+            }],
+            ..Default::default()
+        };
+        let header = Header::new(vec![o0, o1, o2], None, vec![comp], BTreeMap::new())
+            .map_err(|e| format!("gather header: {e}"))?;
+        let hdr_ref = store
+            .put_bytes(&header.to_cbor().map_err(|e| format!("gather cbor: {e}"))?)
+            .map_err(|e| format!("put gather header: {e}"))?;
+        let ck = store
+            .checkpoint(&hdr_ref)
+            .map_err(|e| format!("open gather checkpoint: {e}"))?;
+
+        // Row 32_764 straddles chunk 0 -> chunk 1; Row 65_532 starts at exact 64 MiB (chunk 2);
+        // Row 65_999 is > 64 MiB deep inside chunk 2!
+        let ids = [65_999u64, 0, 32_764, 65_532, 65_999, 65_700];
+        let got = ck
+            .read_rows("language_model", "embed_tokens.weight", &ids)
+            .map_err(|e| format!("read_rows failed: {e}"))?;
+        if got.len() != ids.len() * row_bytes {
+            return Err(format!(
+                "read_rows byte length mismatch: {} != {}",
+                got.len(),
+                ids.len() * row_bytes
+            ));
+        }
+        for (i, &id) in ids.iter().enumerate() {
+            let g_start = start_off + (id as usize) * row_bytes;
+            let expected: Vec<u8> = (g_start..g_start + row_bytes)
+                .map(&byte_at_global)
+                .collect();
+            checked_exact_bytes(&got[i * row_bytes..(i + 1) * row_bytes], &expected)?;
+        }
+        if ck
+            .read_rows("language_model", "embed_tokens.weight", &[num_rows as u64])
+            .is_ok()
+        {
+            return Err("read_rows failed to refuse out-of-bounds row ID".to_owned());
+        }
+        let c2_off = (start_off + 65_999 * row_bytes) as u64;
+        if c2_off <= (64u64 << 20) {
+            return Err(format!("expected chunk 2 offset > 64 MiB, got {c2_off}"));
+        }
+        (ids.len(), c2_off)
+    };
+
+    // 9b. 16-expert top-2 `ops.moe` verifying each nonresident expert is uploaded at most once per step + F64 parity!
+    let (experts, top_k, shared, tokens, dim, hidden) =
+        (16usize, 2usize, 1usize, 8usize, 256usize, 512usize);
+    let moe_spec = Moe {
+        experts,
+        top_k,
+        shared,
+        hidden,
+        act: FfnAct::SwiGlu,
+        router: Router {
+            dtype: DType::F32,
+            score: RouterScore::Softmax,
+            renorm: true,
+            combine: DType::F32,
+        },
+        keys: MoeKeys::default(),
+    };
+
+    let store = Arc::new(CheckpointWeightStore::new());
+    let router_w = det_f32(experts * dim, 901, 0.3);
+    store
+        .insert_f32(
+            "model",
+            "blocks.0.moe.gate.weight",
+            [experts, dim],
+            &router_w,
+        )
+        .map_err(|e| e.to_string())?;
+
+    let mut exp_gate = Vec::with_capacity(experts);
+    let mut exp_up = Vec::with_capacity(experts);
+    let mut exp_down = Vec::with_capacity(experts);
+    for e in 0..experts {
+        let g = bf16_roundtrip(&det_f32(hidden * dim, 910 + (e as u64) * 3, 0.04));
+        let u = bf16_roundtrip(&det_f32(hidden * dim, 911 + (e as u64) * 3, 0.04));
+        let d = bf16_roundtrip(&det_f32(dim * hidden, 912 + (e as u64) * 3, 0.04));
+        store
+            .insert_bf16(
+                "model",
+                format!("blocks.0.moe.experts.{e}.gate_proj.weight"),
+                [hidden, dim],
+                &g,
+            )
+            .map_err(|e| e.to_string())?;
+        store
+            .insert_bf16(
+                "model",
+                format!("blocks.0.moe.experts.{e}.up_proj.weight"),
+                [hidden, dim],
+                &u,
+            )
+            .map_err(|e| e.to_string())?;
+        store
+            .insert_bf16(
+                "model",
+                format!("blocks.0.moe.experts.{e}.down_proj.weight"),
+                [dim, hidden],
+                &d,
+            )
+            .map_err(|e| e.to_string())?;
+        exp_gate.push(g);
+        exp_up.push(u);
+        exp_down.push(d);
+    }
+    let sh_g = bf16_roundtrip(&det_f32(hidden * dim, 980, 0.04));
+    let sh_u = bf16_roundtrip(&det_f32(hidden * dim, 981, 0.04));
+    let sh_d = bf16_roundtrip(&det_f32(dim * hidden, 982, 0.04));
+    store
+        .insert_bf16(
+            "model",
+            "blocks.0.moe.shared_experts.0.gate_proj.weight",
+            [hidden, dim],
+            &sh_g,
+        )
+        .map_err(|e| e.to_string())?;
+    store
+        .insert_bf16(
+            "model",
+            "blocks.0.moe.shared_experts.0.up_proj.weight",
+            [hidden, dim],
+            &sh_u,
+        )
+        .map_err(|e| e.to_string())?;
+    store
+        .insert_bf16(
+            "model",
+            "blocks.0.moe.shared_experts.0.down_proj.weight",
+            [dim, hidden],
+            &sh_d,
+        )
+        .map_err(|e| e.to_string())?;
+
+    // Add a live 8 MiB NON-ZERO residual bottleneck block (`[8192, 256]` + `[256, 8192]` BF16 = 8 MiB)
+    // so Block 0 (~12.77 MiB -> 14 MiB VMM) + Block 1 (8 MiB) + arena (2 MiB) = 24 MiB exceeds
+    // the 20 MiB VRAM cap, forcing Block 0 (the 16-expert MoE) to stream nonresidency while
+    // contributing a verified non-zero residual (`GEMINI-NEXT-8` §7)!
+    let up_res_w = bf16_roundtrip(&det_f32(8192 * dim, 985, 0.08));
+    let down_res_w = bf16_roundtrip(&det_f32(dim * 8192, 986, 0.03));
+    store
+        .insert_bf16("model", "blocks.1.up_res.weight", [8192, dim], &up_res_w)
+        .map_err(|e| e.to_string())?;
+    store
+        .insert_bf16(
+            "model",
+            "blocks.1.down_res.weight",
+            [dim, 8192],
+            &down_res_w,
+        )
+        .map_err(|e| e.to_string())?;
+
+    let g_moe = Ops::record(
+        &[(
+            "x",
+            TensorDesc::contiguous(vec![1, tokens, dim], DType::Bf16),
+        )],
+        store.as_ref(),
+        |ops, xs| {
+            let h = ops.block(0, "blocks", |b| b.moe("moe", xs[0], &moe_spec))?;
+            ops.block(1, "blocks", |b| {
+                let z = b.linear("up_res", h, 8192)?;
+                let z = b.linear("down_res", z, dim)?;
+                b.add(h, z)
+            })
+        },
+    )
+    .map_err(|e| e.to_string())?;
+
+    let counter = Arc::new(CountingWeightSource::new(store));
+    let mut be_moe = LiveExecBackend::new(Arc::clone(engine));
+    be_moe.bind_weight_source(Arc::clone(&counter) as Arc<dyn WeightByteSource>);
+
+    let mut tracker = CompileTracker::default();
+    // 20 MiB cap: FullResident (24 MiB) does not fit, SingleSlot (16 MiB) fits cleanly!
+    let ladder_moe = tracker
+        .compile_plan(&g_moe, &be_moe, &default_budget(20 << 20))
+        .map_err(|e| format!("moe plan: {e}"))?;
+    tracker.enter_ready();
+    let plan_moe = ladder_moe
+        .plans
+        .iter()
+        .find(|p| p.pinned_prefix_blocks == 0)
+        .or_else(|| ladder_moe.primary())
+        .ok_or("empty moe plan")?
+        .clone();
+    if plan_moe.pinned_prefix_blocks > 0 {
+        return Err(format!(
+            "expected nonresident streamed MoE block (pinned_prefix_blocks == 0), got {:?}",
+            plan_moe.residency_mode
+        ));
+    }
+
+    let x_moe = bf16_roundtrip(&det_f32(tokens * dim, 995, 0.4));
+    let in_moe = BTreeMap::from([(
+        g_moe.inputs[0],
+        encode_f32_slice(&x_moe, DType::Bf16).map_err(|e| e.to_string())?,
+    )]);
+    counter.clear_counts();
+    let out_moe = be_moe
+        .execute_plan_with_graph_capture(&g_moe, &plan_moe, &in_moe)
+        .map_err(|e| format!("moe exec failed: {e}"))?;
+    let load_counts = counter.snapshot();
+    let mut max_expert_uploads = 0usize;
+    for (k, &cnt) in &load_counts {
+        if k.contains(".experts.") {
+            max_expert_uploads = max_expert_uploads.max(cnt);
+            if cnt > 1 {
+                return Err(format!(
+                    "nonresident MoE expert weight '{k}' uploaded {cnt} times in one step (must be <= 1!)"
+                ));
+            }
+        }
+    }
+    if max_expert_uploads == 0 {
+        return Err("nonresident MoE experts were not loaded through WeightByteSource".to_owned());
+    }
+
+    // Independent F64 16-expert top-2 SwiGLU + shared expert reference!
+    let swiglu_ffn = |x_row: &[f32], g_w: &[f32], u_w: &[f32], d_w: &[f32]| -> Vec<f64> {
+        let mut mid = vec![0.0_f64; hidden];
+        for h_i in 0..hidden {
+            let mut g_acc = 0.0_f64;
+            let mut u_acc = 0.0_f64;
+            for c in 0..dim {
+                let xv = f64::from(x_row[c]);
+                g_acc += xv * f64::from(g_w[h_i * dim + c]);
+                u_acc += xv * f64::from(u_w[h_i * dim + c]);
+            }
+            let silu_g = g_acc / (1.0 + (-g_acc).exp());
+            mid[h_i] = silu_g * u_acc;
+        }
+        let mut y = vec![0.0_f64; dim];
+        for o in 0..dim {
+            let mut acc = 0.0_f64;
+            for h_i in 0..hidden {
+                acc += mid[h_i] * f64::from(d_w[o * hidden + h_i]);
+            }
+            y[o] = acc;
+        }
+        y
+    };
+
+    let mut ref_moe = vec![0.0_f32; tokens * dim];
+    let mut activated_experts = BTreeSet::new();
+    for t in 0..tokens {
+        let xr = &x_moe[t * dim..(t + 1) * dim];
+        let mut logits = vec![0.0_f64; experts];
+        let mut max_l = f64::NEG_INFINITY;
+        for e in 0..experts {
+            let mut acc = 0.0_f64;
+            for c in 0..dim {
+                acc += f64::from(xr[c]) * f64::from(router_w[e * dim + c]);
+            }
+            logits[e] = acc;
+            if acc > max_l {
+                max_l = acc;
+            }
+        }
+        let mut probs: Vec<f64> = logits.iter().map(|&l| (l - max_l).exp()).collect();
+        let sum_p: f64 = probs.iter().sum();
+        for p in &mut probs {
+            *p /= sum_p;
+        }
+        let mut order: Vec<usize> = (0..experts).collect();
+        order.sort_by(|&a, &b| probs[b].total_cmp(&probs[a]).then_with(|| a.cmp(&b)));
+        let top: Vec<(usize, f64)> = order
+            .into_iter()
+            .take(top_k)
+            .map(|e| (e, probs[e]))
+            .collect();
+        let top_sum: f64 = top.iter().map(|&(_, w)| w).sum();
+        let mut acc = swiglu_ffn(xr, &sh_g, &sh_u, &sh_d);
+        for (e, w) in top {
+            activated_experts.insert(e);
+            let wn = w / top_sum;
+            let ey = swiglu_ffn(xr, &exp_gate[e], &exp_up[e], &exp_down[e]);
+            for c in 0..dim {
+                acc[c] += wn * ey[c];
+            }
+        }
+        for c in 0..dim {
+            ref_moe[t * dim + c] = acc[c] as f32;
+        }
+    }
+    let ref_moe_h = bf16_roundtrip(&ref_moe);
+    let res_mid = bf16_roundtrip(&linear_f64_ref(&ref_moe_h, &up_res_w, tokens, 8192, dim));
+    let res_delta = linear_f64_ref(&res_mid, &down_res_w, tokens, dim, 8192);
+    let max_res_delta = res_delta.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+    if max_res_delta < 1e-3 {
+        return Err(format!(
+            "MoE Block 1 residual must be non-zero, got max_abs={max_res_delta}"
+        ));
+    }
+    let ref_final: Vec<f32> = ref_moe_h
+        .iter()
+        .zip(&res_delta)
+        .map(|(&h, &z)| (f64::from(h) + f64::from(z)) as f32)
+        .collect();
+    let got_moe = decode_f32_slice(&out_moe.outputs[&g_moe.outputs[0]], DType::Bf16)
+        .map_err(|e| e.to_string())?;
+    let diff_moe = checked_diff_f32(&got_moe, &ref_final)?;
+    if diff_moe.max_abs_diff > 0.03 || diff_moe.rel_l2_error > 0.015 {
+        return Err(format!(
+            "16-expert top-2 MoE + non-zero residual F64 parity failed: max={} rel={}",
+            diff_moe.max_abs_diff, diff_moe.rel_l2_error
+        ));
+    }
+
+    let st = be_moe.stats().clone();
+    let mut open_refusals = Vec::new();
+    let status = if is_cuda {
+        CaseStatus::Passed
+    } else {
+        open_refusals.push("CUDA GPU not active (CPU smoke mode)".to_owned());
+        CaseStatus::Unqualified
+    };
+
+    Ok(CaseReceipt {
+        name: "gather_and_moe",
+        status,
+        actual_dispatched_lane: if is_cuda {
+            "tensorfs_read_rows_and_streamed_moe".to_owned()
+        } else {
+            "cpu_ref".to_owned()
+        },
+        kernels_used: collect_kernels(&[&plan_moe]),
+        reference: "exact multi-chunk byte pattern + independent F64 16-expert top-2 SwiGLU oracle"
+            .to_owned(),
+        result: serde_json::json!({
+            "read_rows_checked": gather_rows_checked,
+            "chunk2_byte_offset": chunk2_byte_offset,
+            "moe_diff": diff_json(diff_moe),
+            "max_uploads_per_nonresident_expert": max_expert_uploads,
+            "distinct_activated_experts": activated_experts.len(),
+        }),
+        peak_vram_plan_bytes: plan_moe.peak_total_vram_bytes,
+        peak_vram_nvml_bytes: sample_nvml_process_bytes(engine),
+        transfers_h2d_bytes: st.streamed_bytes_h2d_total + st.pinned_bytes_uploaded_total,
+        transfers_d2h_bytes: st.device_to_host_output_bytes_last_run,
+        captures: 0,
+        replays: 0,
+        compiles_after_ready: tracker.compiles_after_ready(),
+        allocations_since_ready: out_moe.allocations_during_run,
+        open_refusals,
+        detail: serde_json::json!({
+            "moe_residency_mode": format!("{:?}", plan_moe.residency_mode),
+            "experts": experts,
+            "top_k": top_k,
+        }),
+        error: None,
+    })
+}
+
+// ============================================================================
+// Case 10: `pinned_dma_and_fence` (steady-state BW sep from cold prepare + 128 MiB cap + P0-3 fence)
+// ============================================================================
+
+struct PreloadedDmaSource {
+    blocks: BTreeMap<String, Arc<Vec<u8>>>,
+}
+
+impl WeightByteSource for PreloadedDmaSource {
+    fn load_weight_bytes(&self, slot: &str, key: &str) -> Result<Vec<u8>, ExecError> {
+        self.blocks
+            .get(key)
+            .map(|b| (**b).clone())
+            .ok_or_else(|| ExecError::MissingWeight {
+                slot: slot.to_owned(),
+                key: key.to_owned(),
+            })
+    }
+
+    fn load_weight_readonly_arc(
+        &self,
+        _slot: &str,
+        key: &str,
+    ) -> Result<Option<Arc<dyn AsRef<[u8]> + Send + Sync>>, ExecError> {
+        Ok(self
+            .blocks
+            .get(key)
+            .map(|b| Arc::clone(b) as Arc<dyn AsRef<[u8]> + Send + Sync>))
+    }
+}
+
+fn case_10_pinned_dma_and_fence(
+    engine: &Arc<Engine>,
+    is_cuda: bool,
+) -> Result<CaseReceipt, String> {
+    // 4 streamed blocks × 64 MiB ([4096, 8192] BF16) = 256 MiB total through 2×64 MiB PinnedDmaRing!
+    // Each block carries a DISTINCT non-zero BF16 pattern that is executed & read back to prove
+    // real uploaded contents landed intact on GPU without slot corruption (`GEMINI-NEXT-8` §7).
+    let (in_f, out_f) = (8192usize, 4096usize);
+    let chunk_bytes = out_f * in_f * 2; // 64 MiB
+    let total_bytes = (chunk_bytes * 4) as u64; // 256 MiB
+
+    let mut resolver = MemoryWeightResolver::new();
+    for i in 0..4 {
+        resolver
+            .insert_bf16("model", format!("blocks.{i}.w.weight"), vec![out_f, in_f])
+            .map_err(|e| e.to_string())?;
+    }
+    let graph = Ops::record(
+        &[("x", TensorDesc::contiguous(vec![1, 1, in_f], DType::Bf16))],
+        &resolver,
+        |ops, xs| {
+            let mut acc = ops.block(0, "blocks", |b| b.linear("w", xs[0], out_f))?;
+            for i in 1..4 {
+                let h = ops.block(i, "blocks", |b| b.linear("w", xs[0], out_f))?;
+                acc = ops.add(acc, h)?;
+            }
+            Ok(acc)
+        },
+    )
+    .map_err(|e| e.to_string())?;
+
+    // Build 4 distinct non-zero 64 MiB BF16 weight matrices (period-8 across columns so exact F64
+    // verification is O(out_f * 8) while every single byte across 256 MiB is distinct per block!).
+    let x_lanes_f32: [f32; 8] =
+        std::array::from_fn(|l| bf16_roundtrip(&[0.001_f32 * ((l as f32) + 1.0)])[0]);
+    let mut x_vals = Vec::with_capacity(in_f);
+    for c in 0..in_f {
+        x_vals.push(x_lanes_f32[c % 8]);
+    }
+    let x_bytes = encode_f32_slice(&x_vals, DType::Bf16).map_err(|e| e.to_string())?;
+
+    let mut dma_blocks = BTreeMap::new();
+    let mut per_block_ref: Vec<Vec<f32>> = Vec::with_capacity(4);
+    let repeats = (in_f / 8) as f64;
+    let block_gains = [0.10_f32, -0.05_f32, 0.25_f32, 0.40_f32];
+    for (i, &gain) in block_gains.iter().enumerate() {
+        let mut raw = vec![0u8; chunk_bytes];
+        let mut row_ref = vec![0.0_f32; out_f];
+        for r in 0..out_f {
+            let base_v =
+                gain + ((r % 13) as f32 - 6.0) * 0.005 * if i % 2 == 0 { 1.0 } else { -1.0 };
+            let mut pat_bytes = [0u8; 16];
+            let mut lane_dot = 0.0_f64;
+            for l in 0..8usize {
+                let w_f32 = bf16_roundtrip(&[base_v * (((l + i) % 4 + 1) as f32 * 0.25)])[0];
+                lane_dot += f64::from(w_f32) * f64::from(x_lanes_f32[l]);
+                let enc = encode_f32_slice(&[w_f32], DType::Bf16).map_err(|e| e.to_string())?;
+                pat_bytes[l * 2] = enc[0];
+                pat_bytes[l * 2 + 1] = enc[1];
+            }
+            row_ref[r] = (lane_dot * repeats) as f32;
+            let row_slice = &mut raw[r * in_f * 2..(r + 1) * in_f * 2];
+            for chunk in row_slice.chunks_exact_mut(16) {
+                chunk.copy_from_slice(&pat_bytes);
+            }
+        }
+        per_block_ref.push(row_ref);
+        dma_blocks.insert(format!("blocks.{i}.w.weight"), Arc::new(raw));
+    }
+    let mut expected_sum = vec![0.0_f32; out_f];
+    for r in 0..out_f {
+        let mut acc = 0.0_f64;
+        for b_ref in &per_block_ref {
+            acc += f64::from(b_ref[r]);
+        }
+        expected_sum[r] = acc as f32;
+    }
+
+    let mut backend = LiveExecBackend::new(Arc::clone(engine));
+    backend.set_pinned_dma_config(PinnedDmaConfig::default());
+    backend.bind_weight_source(Arc::new(PreloadedDmaSource { blocks: dma_blocks }));
+
+    let mut tracker = CompileTracker::default();
+    // 140 MiB cap on 4×64 MiB blocks forces streaming (`FullDoubleBuffered`, pinned_prefix_blocks == 0)!
+    let ladder = tracker
+        .compile_plan(&graph, &backend, &default_budget(140 << 20))
+        .map_err(|e| format!("dma plan: {e}"))?;
+    tracker.enter_ready();
+    let plan = ladder
+        .plans
+        .iter()
+        .find(|p| p.pinned_prefix_blocks == 0)
+        .or_else(|| ladder.primary())
+        .ok_or("empty DMA plan")?
+        .clone();
+    let h2d_ops: Vec<_> = plan
+        .schedule
+        .iter()
+        .filter_map(|op| match op {
+            ScheduleOp::WeightH2D {
+                slot,
+                weights,
+                bytes,
+                ..
+            } => Some((*slot, weights.clone(), *bytes)),
+            _ => None,
+        })
+        .collect();
+    if h2d_ops.len() < 4 {
+        return Err(format!(
+            "expected 4 streamed 64 MiB WeightH2D ops, got {} (mode={:?})",
+            h2d_ops.len(),
+            plan.residency_mode
+        ));
+    }
+
+    // 1. Cold prepare + warmup pass (allocates RingSlots + cuMemHostAlloc 2×64 MiB pinned host slots!).
+    let t_cold = Instant::now();
+    backend.prepare(&graph, &plan).map_err(|e| e.to_string())?;
+    for (slot, weights, bytes) in &h2d_ops {
+        backend
+            .weight_h2d(*slot, weights, *bytes)
+            .map_err(|e| format!("dma warmup weight_h2d: {e}"))?;
+    }
+    let _ = engine.sync_copy();
+    let cold_ms = t_cold.elapsed().as_secs_f64() * 1e3;
+
+    // 2. Steady-state measurement (ZERO cuMemHostAlloc, ZERO DeviceBuf alloc!):
+    let dma_before = backend.stats().pinned_dma_bytes_total;
+    let fb_before = backend.stats().pinned_dma_fallback_bytes_total;
+    let allocs_before = backend.allocations_since_ready();
+    let t_steady = Instant::now();
+    for (slot, weights, bytes) in &h2d_ops {
+        backend
+            .weight_h2d(*slot, weights, *bytes)
+            .map_err(|e| format!("dma steady weight_h2d: {e}"))?;
+    }
+    let _ = engine.sync_copy();
+    let steady_s = t_steady.elapsed().as_secs_f64().max(1e-9);
+    let allocs_during = backend
+        .allocations_since_ready()
+        .saturating_sub(allocs_before);
+
+    let st = backend.stats().clone();
+    let dma_delta = st.pinned_dma_bytes_total.saturating_sub(dma_before);
+    let fb_delta = st.pinned_dma_fallback_bytes_total.saturating_sub(fb_before);
+    let steady_gbps = (total_bytes as f64) / (steady_s * 1e9);
+
+    if st.pinned_stage_peak_bytes > MAX_PINNED_DMA_STAGE_BYTES as u64 {
+        return Err(format!(
+            "pinned_stage_peak_bytes {} > 128 MiB cap",
+            st.pinned_stage_peak_bytes
+        ));
+    }
+    if fb_delta != 0 || st.pinned_dma_fallback_bytes_total != 0 {
+        return Err(format!(
+            "unexpected pageable DMA fallback: steady_fb={fb_delta} total_fb={}",
+            st.pinned_dma_fallback_bytes_total
+        ));
+    }
+    if is_cuda && dma_delta < total_bytes {
+        return Err(format!(
+            "expected >= {total_bytes} B steady-state pinned DMA, got {dma_delta} B"
+        ));
+    }
+    if allocs_during != 0 {
+        return Err(format!(
+            "steady-state DMA allocated {allocs_during} times after Ready"
+        ));
+    }
+
+    // 3. End-to-end execution + readback verifying all 4 distinct 64 MiB streamed blocks landed
+    //    intact on GPU (no zero/constant buffer or aliased slot could pass!).
+    let exec_out = backend
+        .execute_plan_with_graph_capture(
+            &graph,
+            &plan,
+            &BTreeMap::from([(graph.inputs[0], x_bytes)]),
+        )
+        .map_err(|e| format!("dma content-verification exec failed: {e}"))?;
+    let got_sum = decode_f32_slice(&exec_out.outputs[&graph.outputs[0]], DType::Bf16)
+        .map_err(|e| e.to_string())?;
+    let d_contents = checked_diff_f32(&got_sum, &expected_sum)?;
+    if d_contents.max_abs_diff > 0.25 || d_contents.rel_l2_error > 0.02 {
+        return Err(format!(
+            "pinned DMA streamed block content verification failed: max={} rel={}",
+            d_contents.max_abs_diff, d_contents.rel_l2_error
+        ));
+    }
+    // Verify repeating any single block 4x would fail by > 1.0!
+    let wrong_block0_4x: Vec<f32> = per_block_ref[0].iter().map(|&v| v * 4.0).collect();
+    if checked_diff_f32(&got_sum, &wrong_block0_4x)?.max_abs_diff < 1.0 {
+        return Err("streamed blocks did not produce distinct per-block contributions".to_owned());
+    }
+
+    let mut open_refusals = Vec::new();
+    let status = if is_cuda {
+        CaseStatus::Passed
+    } else {
+        open_refusals.push("CUDA GPU not active (CPU smoke mode)".to_owned());
+        CaseStatus::Unqualified
+    };
+
+    Ok(CaseReceipt {
+        name: "pinned_dma_and_fence",
+        status,
+        actual_dispatched_lane: if is_cuda {
+            "pinned_dma_ring_2x64mib".to_owned()
+        } else {
+            "cpu_ref".to_owned()
+        },
+        kernels_used: vec!["cuMemcpyHtoDAsync".to_owned()],
+        reference:
+            "PinnedDmaRing 128 MiB cap + fallback==0 + distinct 4x64 MiB block content readback"
+                .to_owned(),
+        result: serde_json::json!({
+            "cold_prepare_and_warmup_ms": cold_ms,
+            "steady_state_ms": steady_s * 1e3,
+            "steady_state_gbps": steady_gbps,
+            "steady_state_pinned_dma_bytes": dma_delta,
+            "fallback_bytes": fb_delta,
+            "pinned_stage_peak_bytes": st.pinned_stage_peak_bytes,
+            "stage_cap_128mib_honored": st.pinned_stage_peak_bytes <= MAX_PINNED_DMA_STAGE_BYTES as u64,
+            "distinct_block_readback_diff": diff_json(d_contents),
+        }),
+        peak_vram_plan_bytes: plan.peak_total_vram_bytes,
+        peak_vram_nvml_bytes: sample_nvml_process_bytes(engine),
+        transfers_h2d_bytes: dma_delta,
+        transfers_d2h_bytes: exec_out.outputs[&graph.outputs[0]].len() as u64,
+        captures: 0,
+        replays: 0,
+        compiles_after_ready: tracker.compiles_after_ready(),
+        allocations_since_ready: allocs_during.max(exec_out.allocations_during_run),
+        open_refusals,
+        detail: serde_json::json!({
+            "residency_mode": format!("{:?}", plan.residency_mode),
+            "uploaded_bytes_per_pass": total_bytes,
+            "distinct_non_zero_blocks_verified": 4,
+        }),
+        error: None,
+    })
+}
+
+// ============================================================================
+// Case 11: `children_and_ipc`
+//   (4 eager children, reverse completion, ChildCancelled, immutable handles,
+//    IPC gpu_release/gpu_reacquire + NoGrantHeld + double-release refusal + #5369 teardown)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParentGrantMode {
+    SingleGpuHeld,
+    DevicelessNoGrant,
+    MultiGpuGang,
+}
+
+struct IpcGrantLedger {
+    mode: ParentGrantMode,
+    held_by_parent: bool,
+    released_token: Option<String>,
+    next_token: u64,
+    frames: Vec<(String, Option<String>)>,
+    releases: usize,
+    reacquires: usize,
+    refusals: usize,
+}
+
+impl IpcGrantLedger {
+    fn new(mode: ParentGrantMode) -> Self {
+        Self {
+            mode,
+            held_by_parent: mode == ParentGrantMode::SingleGpuHeld,
+            released_token: None,
+            next_token: 1,
+            frames: Vec::new(),
+            releases: 0,
+            reacquires: 0,
+            refusals: 0,
+        }
+    }
+}
+
+struct IpcGrantState {
+    ledger: Mutex<IpcGrantLedger>,
+    cv: Condvar,
+    child_holding: Mutex<bool>,
+}
+
+impl IpcGrantState {
+    fn new(mode: ParentGrantMode) -> Arc<Self> {
+        Arc::new(Self {
+            ledger: Mutex::new(IpcGrantLedger::new(mode)),
+            cv: Condvar::new(),
+            child_holding: Mutex::new(false),
+        })
+    }
+
+    fn acquire_for_child(&self) {
+        let mut g = self.ledger.lock().unwrap();
+        while g.held_by_parent {
+            g = self.cv.wait(g).unwrap();
+        }
+        *self.child_holding.lock().unwrap() = true;
+    }
+
+    fn release_from_child(&self) {
+        *self.child_holding.lock().unwrap() = false;
+        self.cv.notify_all();
+    }
+}
+
+struct IpcPermitHook(Arc<IpcGrantState>);
+
+impl ChildWaitPermit for IpcPermitHook {
+    fn suspend_for_child_wait(&self) -> AuthorResult<PermitReleaseGuard> {
+        let mut g = self.0.ledger.lock().unwrap();
+        g.frames.push(("gpu_release".to_owned(), None));
+        match g.mode {
+            ParentGrantMode::DevicelessNoGrant => {
+                // Explicitly acknowledged `no_grant_held`: returns Ok(noop), zero gpu_reacquire on drop.
+                Ok(PermitReleaseGuard::noop())
+            }
+            ParentGrantMode::MultiGpuGang => {
+                g.refusals += 1;
+                Err(AuthorError::Unsupported {
+                    op: "gpu_release".into(),
+                    detail: "multi-GPU gang parent cannot release a single rank during child wait"
+                        .into(),
+                })
+            }
+            ParentGrantMode::SingleGpuHeld => {
+                if !g.held_by_parent || g.released_token.is_some() {
+                    // Double-release refusal (NEVER silently return noop!).
+                    g.refusals += 1;
+                    return Err(AuthorError::ResourceExhausted(
+                        "gpu_release_refused: grant already released".into(),
+                    ));
+                }
+                let tok = format!("gpu-grant-{}", g.next_token);
+                g.next_token += 1;
+                g.held_by_parent = false;
+                g.released_token = Some(tok.clone());
+                g.releases += 1;
+                self.0.cv.notify_all();
+                let st = Arc::clone(&self.0);
+                Ok(PermitReleaseGuard::new(move || {
+                    let mut g = st.ledger.lock().unwrap();
+                    while *st.child_holding.lock().unwrap() {
+                        g = st.cv.wait(g).unwrap();
+                    }
+                    g.frames
+                        .push(("gpu_reacquire".to_owned(), Some(tok.clone())));
+                    if g.released_token.as_deref() == Some(tok.as_str()) {
+                        g.released_token = None;
+                        g.held_by_parent = true;
+                        g.reacquires += 1;
+                    }
+                    st.cv.notify_all();
+                }))
+            }
+        }
+    }
+}
+
+struct ReverseOrderChildDispatcher {
+    state: Arc<IpcGrantState>,
+    hook: Arc<dyn ChildWaitPermit>,
+    submitted: AtomicUsize,
+}
+
+impl ChildDispatcher for ReverseOrderChildDispatcher {
+    fn submit(
+        &self,
+        call_index: u64,
+        _op_module: &str,
+        _op_export: &str,
+        payload_json: String,
+        child_cancel: CancelToken,
+    ) -> AuthorResult<PendingChild> {
+        let idx = self.submitted.fetch_add(1, Ordering::Relaxed);
+        let (pending, completer) = PendingChild::channel(call_index, child_cancel.clone(), || {});
+        let st = Arc::clone(&self.state);
+        // Reverse completion delays: slot 3 finishes first (20ms), slot 2 (80ms), slot 0 (160ms).
+        // Slot 1 is cancelled by parent immediately!
+        let delay_ms = match idx {
+            3 => 20,
+            2 => 80,
+            0 => 160,
+            _ => 120,
+        };
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+            if child_cancel.is_cancelled() {
+                completer.complete(Err(AuthorError::ChildCancelled { call_index }));
+                return;
+            }
+            st.acquire_for_child();
+            let img: Image = serde_json::from_str(&payload_json).expect("decode Image handle");
+            st.release_from_child();
+            if child_cancel.is_cancelled() {
+                completer.complete(Err(AuthorError::ChildCancelled { call_index }));
+            } else {
+                let out = serde_json::to_string(&img).expect("encode Image handle");
+                completer.complete(Ok(out));
+            }
+        });
+        Ok(pending)
+    }
+
+    fn wait_permit(&self) -> Option<Arc<dyn ChildWaitPermit>> {
+        Some(Arc::clone(&self.hook))
+    }
+}
+
+const ECHO_IMAGE: Operation<Image, Image> = Operation::new("conformance", "echo_image");
+
+fn case_11_children_and_ipc(is_cuda: bool) -> Result<CaseReceipt, String> {
+    // 11a. Single-GPU parent grant release/reacquire + double-release refusal + 4 eager children
+    //      (reverse completion + slot 1 ChildCancelled without cancelling parent + immutable handles)
+    let ipc_state = IpcGrantState::new(ParentGrantMode::SingleGpuHeld);
+    let hook: Arc<dyn ChildWaitPermit> = Arc::new(IpcPermitHook(Arc::clone(&ipc_state)));
+
+    // Verify double-release refusal explicitly before running child fanout!
+    {
+        let g1 = hook
+            .suspend_for_child_wait()
+            .map_err(|e| format!("first gpu_release failed: {e}"))?;
+        let double_res = hook.suspend_for_child_wait();
+        if !matches!(double_res, Err(AuthorError::ResourceExhausted(_))) {
+            return Err(format!(
+                "double gpu_release must refuse with ResourceExhausted, got {double_res:?}"
+            ));
+        }
+        drop(g1);
+        if !ipc_state.ledger.lock().unwrap().held_by_parent {
+            return Err("gpu_reacquire did not restore parent grant on guard drop".to_owned());
+        }
+    }
+
+    // Verify deviceless `NoGrantHeld`: Ok(noop) + ZERO `gpu_reacquire` frame on drop!
+    let deviceless_ok = {
+        let st_none = IpcGrantState::new(ParentGrantMode::DevicelessNoGrant);
+        let h_none = IpcPermitHook(Arc::clone(&st_none));
+        let guard = h_none
+            .suspend_for_child_wait()
+            .map_err(|e| format!("deviceless NoGrantHeld failed: {e}"))?;
+        drop(guard);
+        let frames = st_none.ledger.lock().unwrap().frames.clone();
+        if frames.len() != 1 || frames[0].0 != "gpu_release" {
+            return Err(format!(
+                "deviceless NoGrantHeld sent unexpected frames: {frames:?}"
+            ));
+        }
+        true
+    };
+
+    // Verify multi-GPU gang refusal: typed AuthorError::Unsupported (NEVER silent noop!).
+    let gang_refused = {
+        let st_gang = IpcGrantState::new(ParentGrantMode::MultiGpuGang);
+        let h_gang = IpcPermitHook(st_gang);
+        let res = h_gang.suspend_for_child_wait();
+        if !matches!(res, Err(AuthorError::Unsupported { .. })) {
+            return Err(format!(
+                "multi-GPU gang gpu_release must return Unsupported, got {res:?}"
+            ));
+        }
+        true
+    };
+
+    // Run 4 eager children with reverse completion + independent cancel on slot 1 + immutable handles!
+    let disp: Arc<dyn ChildDispatcher> = Arc::new(ReverseOrderChildDispatcher {
+        state: Arc::clone(&ipc_state),
+        hook: Arc::clone(&hook),
+        submitted: AtomicUsize::new(0),
+    });
+    let mut session = AuthorSession::new(
+        Engine::cpu(SmArch::Sm120),
+        RequestSpec::new(
+            11,
+            OperationId::new("conformance", "children_and_ipc"),
+            default_budget(64 << 20),
+        ),
+    );
+    let mut host = SessionRequestHost::new(&mut session)
+        .with_child_dispatcher(disp)
+        .with_wait_permit(hook);
+    let img_handles: Vec<Image> = {
+        let mut store = host.artifact_store().lock().unwrap();
+        // Register 64×64 RGB8 images (12 KiB of raw pixels each) and verify JSON stays tiny (< 512 B)!
+        [10u8, 20, 30, 40]
+            .into_iter()
+            .map(|v| {
+                store
+                    .register_image_rgb8(64, 64, vec![v; 64 * 64 * 3])
+                    .unwrap()
+            })
+            .collect()
+    };
+    let sample_json = serde_json::to_string(&img_handles[0]).map_err(|e| e.to_string())?;
+    if sample_json.len() >= 512
+        || sample_json.contains("\"pixels\"")
+        || sample_json.contains("\"data\"")
+    {
+        return Err(format!(
+            "Image artifact handle leaked raw pixels in JSON (len={}): {sample_json}",
+            sample_json.len()
+        ));
+    }
+
+    let (completion_order, slot1_is_child_cancelled, outcomes, parent_ok) =
+        with_request(&mut host, |req| {
+            let (order, s1_cc, seen) = block_on(async {
+                let mut jobs = Children::from([
+                    req.spawn(ECHO_IMAGE, img_handles[0].clone()),
+                    req.spawn(ECHO_IMAGE, img_handles[1].clone()),
+                    req.spawn(ECHO_IMAGE, img_handles[2].clone()),
+                    req.spawn(ECHO_IMAGE, img_handles[3].clone()),
+                ]);
+                jobs.cancel_slot(1);
+                let mut order = Vec::new();
+                let mut seen = BTreeMap::new();
+                let mut s1_cc = false;
+                while let Some((slot, res)) = jobs.next_completed().await {
+                    order.push(slot);
+                    if slot == 1 && matches!(res, Err(AuthorError::ChildCancelled { .. })) {
+                        s1_cc = true;
+                    }
+                    seen.insert(slot, res.is_ok());
+                }
+                (order, s1_cc, seen)
+            });
+            (order, s1_cc, seen, req.check_cancelled().is_ok())
+        });
+    drop(host);
+
+    if outcomes.get(&0) != Some(&true)
+        || outcomes.get(&1) != Some(&false)
+        || outcomes.get(&2) != Some(&true)
+        || outcomes.get(&3) != Some(&true)
+    {
+        return Err(format!("unexpected Children slot outcomes: {outcomes:?}"));
+    }
+    if !slot1_is_child_cancelled || !parent_ok {
+        return Err(format!(
+            "slot 1 cancel invariant failed: slot1_is_child_cancelled={slot1_is_child_cancelled} parent_ok={parent_ok}"
+        ));
+    }
+    let non_cancelled_order: Vec<usize> = completion_order
+        .iter()
+        .copied()
+        .filter(|&s| s != 1)
+        .collect();
+    if non_cancelled_order != vec![3, 2, 0] {
+        return Err(format!(
+            "expected reverse completion order [3, 2, 0], got {non_cancelled_order:?}"
+        ));
+    }
+    let ledger = ipc_state.ledger.lock().unwrap();
+    if !ledger.held_by_parent || ledger.releases < 2 || ledger.reacquires != ledger.releases {
+        return Err(format!(
+            "IPC grant lifecycle imbalance: held={} releases={} reacquires={}",
+            ledger.held_by_parent, ledger.releases, ledger.reacquires
+        ));
+    }
+    let (releases, reacquires, refusals) = (ledger.releases, ledger.reacquires, ledger.refusals);
+    drop(ledger);
+
+    // 11b. #5369 clean backend teardown & reopen across 2 rounds without CUresult 709!
+    let mut teardown_rounds = 0usize;
+    let mut last_plan_vram = 0u64;
+    let mut last_nvml = None;
+    let mut tracker = CompileTracker::default();
+    for round in 1..=2 {
+        let (eng, _) = open_engine(!is_cuda, is_cuda)?;
+        let mut backend = LiveExecBackend::with_config(
+            eng,
+            LiveBackendConfig {
+                enable_cuda_graphs: true,
+                ..Default::default()
+            },
+        );
+        let desc = TensorDesc::contiguous(vec![1, 16], DType::F32);
+        let graph = Ops::record(
+            &[("x", desc.clone())],
+            &MemoryWeightResolver::new(),
+            |ops, xs| ops.add(xs[0], xs[0]),
+        )
+        .map_err(|e| format!("teardown round {round} record: {e}"))?;
+        tracker.exit_ready();
+        let plan = tracker
+            .compile_plan(&graph, &backend, &default_budget(64 << 20))
+            .map_err(|e| format!("teardown round {round} plan: {e}"))?
+            .primary()
+            .ok_or("empty teardown plan")?
+            .clone();
+        tracker.enter_ready();
+        last_plan_vram = plan.peak_total_vram_bytes;
+        let x_bytes = encode_f32_slice(&[1.5_f32; 16], DType::F32).map_err(|e| e.to_string())?;
+        let _dev = backend
+            .import_tensor(desc, &x_bytes)
+            .map_err(|e| format!("teardown round {round} import_tensor: {e}"))?;
+        let out = backend
+            .execute_plan_with_graph_capture(
+                &graph,
+                &plan,
+                &BTreeMap::from([(graph.inputs[0], x_bytes)]),
+            )
+            .map_err(|e| format!("teardown round {round} exec: {e}"))?;
+        let vals = decode_f32_slice(&out.outputs[&graph.outputs[0]], DType::F32)
+            .map_err(|e| e.to_string())?;
+        if checked_max_abs_diff_f32(&vals, &[3.0_f32; 16])? > 1e-5 {
+            return Err(format!("teardown round {round} wrong result {}", vals[0]));
+        }
+        last_nvml = sample_nvml_process_bytes(backend.engine());
+        drop(backend);
+        teardown_rounds += 1;
+    }
+
+    let mut open_refusals = Vec::new();
+    let status = if is_cuda {
+        CaseStatus::Passed
+    } else {
+        open_refusals.push("CUDA GPU not active (CPU smoke mode)".to_owned());
+        CaseStatus::Unqualified
+    };
+
+    Ok(CaseReceipt {
+        name: "children_and_ipc",
+        status,
+        actual_dispatched_lane: if is_cuda {
+            "async_children_ipc_permit_and_cuda_teardown".to_owned()
+        } else {
+            "cpu_smoke_children_ipc_permit".to_owned()
+        },
+        kernels_used: vec!["cuda_backend::elementwise".to_owned()],
+        reference:
+            "ChildWaitPermit / gpu_release / NoGrantHeld / double-release refusal + #5369 teardown"
+                .to_owned(),
+        result: serde_json::json!({
+            "children_slot_outcomes": outcomes,
+            "reverse_completion_order": non_cancelled_order,
+            "slot1_child_cancelled_parent_unscathed": slot1_is_child_cancelled && parent_ok,
+            "image_handle_json_bytes": sample_json.len(),
+            "zero_raw_pixels_in_json": true,
+            "ipc_permit_releases": releases,
+            "ipc_permit_reacquires": reacquires,
+            "ipc_double_release_refusals": refusals,
+            "deviceless_no_grant_held_ok": deviceless_ok,
+            "multi_gpu_gang_refused": gang_refused,
+            "clean_teardown_reopen_rounds": teardown_rounds,
+        }),
+        peak_vram_plan_bytes: last_plan_vram,
+        peak_vram_nvml_bytes: last_nvml,
+        transfers_h2d_bytes: 0,
+        transfers_d2h_bytes: 0,
+        captures: 0,
+        replays: 0,
+        compiles_after_ready: tracker.compiles_after_ready(),
+        allocations_since_ready: 0,
+        open_refusals,
+        detail: serde_json::json!({
+            "ipc_permit_scope": "strassen_child_wait_permit_protocol",
+        }),
+        error: None,
+    })
+}
+
+// ============================================================================
+// Case 12: `ulysses_two_rank` (REAL 2-GPU distributed forward + uneven shard
+//          + nonzero pad + both-direction topology mismatch + cancel/abort & recovery)
+// ============================================================================
+
+fn build_ulysses_attention_graph(
+    rank_cfg: UlyssesRankConfig,
+    padded_in_seq: usize,
+    global_len: usize,
+    heads: usize,
+    head_dim: usize,
+    inject_post_shard_pad: bool,
+) -> Result<strassen::OpGraph, String> {
+    let layout = SeqLayout::new().seg("tokens", global_len, SegKind::Dense);
+    let qkv_desc = TensorDesc::new(
+        vec![1, padded_in_seq, heads, head_dim],
+        DType::Bf16,
+        Layout::Bshd,
+    );
+    let local_seq = if rank_cfg.is_distributed() {
+        global_len.div_ceil(rank_cfg.world_size)
+    } else {
+        padded_in_seq
+    };
+    let poison_desc = TensorDesc::new(
+        vec![1, local_seq, heads, head_dim],
+        DType::Bf16,
+        Layout::Bshd,
+    );
+    let resolver = MemoryWeightResolver::new();
+    let mut descs = vec![
+        ("q", qkv_desc.clone()),
+        ("k", qkv_desc.clone()),
+        ("v", qkv_desc),
+    ];
+    if inject_post_shard_pad {
+        descs.push(("pad_poison", poison_desc));
+    }
+    Ops::record_multi_with_slot_and_rank("model", rank_cfg, &descs, &resolver, |ops, ins| {
+        let seq = ops.seq(&layout);
+        let mut qs = ops.shard_sequence(ins[0], 1, seq)?;
+        let mut ks = ops.shard_sequence(ins[1], 1, seq)?;
+        let mut vs = ops.shard_sequence(ins[2], 1, seq)?;
+        if inject_post_shard_pad {
+            // Add nonzero poison ONLY on the invalid padded tail token(s) after sharding!
+            qs = ops.add(qs, ins[3])?;
+            ks = ops.add(ks, ins[3])?;
+            vs = ops.add(vs, ins[3])?;
+        }
+        let attn_out = ops.attention(qs, &[(ks, vs)], &Attn::new(heads, heads, head_dim))?;
+        let gathered = ops.gather_sequence(attn_out)?;
+        Ok(vec![gathered])
+    })
+    .map_err(|e| format!("record ulysses graph ({rank_cfg:?}): {e}"))
+}
+
+fn verify_topology_mismatch_both_directions(
+    single_be: &mut LiveExecBackend,
+    dist_be: &mut LiveExecBackend,
+    padded_in_seq: usize,
+    global_len: usize,
+    heads: usize,
+    head_dim: usize,
+) -> Result<(String, String), String> {
+    let g_dist = build_ulysses_attention_graph(
+        UlyssesRankConfig::new(0, 2).map_err(|e| e.to_string())?,
+        padded_in_seq,
+        global_len,
+        heads,
+        head_dim,
+        false,
+    )?;
+    let g_single = build_ulysses_attention_graph(
+        UlyssesRankConfig::single(),
+        padded_in_seq,
+        global_len,
+        heads,
+        head_dim,
+        false,
+    )?;
+
+    let budget = default_budget(256 << 20);
+    let p_dist = compile_plan_for(&g_dist, dist_be, &budget)
+        .map_err(|e| format!("topology plan dist: {e}"))?
+        .primary()
+        .ok_or("empty dist plan")?
+        .clone();
+    let p_single = compile_plan_for(&g_single, single_be, &budget)
+        .map_err(|e| format!("topology plan single: {e}"))?
+        .primary()
+        .ok_or("empty single plan")?
+        .clone();
+
+    let dummy = vec![0u8; padded_in_seq * heads * head_dim * 2];
+    let ins_dist = BTreeMap::from([
+        (g_dist.inputs[0], dummy.clone()),
+        (g_dist.inputs[1], dummy.clone()),
+        (g_dist.inputs[2], dummy.clone()),
+    ]);
+    let ins_single = BTreeMap::from([
+        (g_single.inputs[0], dummy.clone()),
+        (g_single.inputs[1], dummy.clone()),
+        (g_single.inputs[2], dummy),
+    ]);
+
+    // Direction A: distributed graph on single-rank backend MUST refuse before dispatch!
+    let err_a = match single_be.execute_plan_with_graph_capture(&g_dist, &p_dist, &ins_dist) {
+        Ok(_) => {
+            return Err("distributed graph unexpectedly executed on single-rank backend".into());
+        }
+        Err(e) => e.to_string(),
+    };
+    if !err_a.contains("distributed graph requires Ulysses rank") {
+        return Err(format!(
+            "unexpected Direction-A topology mismatch error: {err_a}"
+        ));
+    }
+
+    // Direction B: single-rank SP graph on distributed 2-rank backend MUST refuse before dispatch!
+    let err_b = match dist_be.execute_plan_with_graph_capture(&g_single, &p_single, &ins_single) {
+        Ok(_) => {
+            return Err(
+                "single-rank SP graph unexpectedly executed on distributed 2-rank backend".into(),
+            );
+        }
+        Err(e) => e.to_string(),
+    };
+    if !err_b.contains("single-rank graph with sequence-parallel ops cannot run on distributed") {
+        return Err(format!(
+            "unexpected Direction-B topology mismatch error: {err_b}"
+        ));
+    }
+
+    Ok((err_a, err_b))
+}
+
+fn case_12_ulysses_two_rank(
+    is_cuda: bool,
+    gpu_count: usize,
+    explicit_ranks: Option<usize>,
+) -> Result<CaseReceipt, String> {
+    if explicit_ranks == Some(1) {
+        return Ok(CaseReceipt::skipped(
+            "ulysses_two_rank",
+            "skipped by --ranks 1",
+        ));
+    }
+
+    let (global_len, padded_in_seq, heads, head_dim) = (13usize, 14usize, 4usize, 64usize);
+
+    if !is_cuda || gpu_count < 2 {
+        // Still exercise both-direction topology mismatch refusal offline on CPU, while honestly
+        // marking this case `unqualified` (NEVER `passed`!) with `open_refusals`.
+        let mut single_be = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
+        let sim_pg = ProcessGroup::simulated_cpu(2, 0).map_err(|e| e.to_string())?;
+        let mut dist_be =
+            LiveExecBackend::new(Engine::cpu(SmArch::Sm120)).with_process_group(sim_pg);
+        let (err_a, err_b) = verify_topology_mismatch_both_directions(
+            &mut single_be,
+            &mut dist_be,
+            padded_in_seq,
+            global_len,
+            heads,
+            head_dim,
+        )?;
+        let reason = if !is_cuda {
+            "requires >= 2 CUDA GPUs (running in CPU smoke mode)".to_owned()
+        } else {
+            "requires >= 2 CUDA GPUs".to_owned()
+        };
+        return Ok(CaseReceipt {
+            name: "ulysses_two_rank",
+            status: CaseStatus::Unqualified,
+            actual_dispatched_lane: "unqualified_single_or_cpu".to_owned(),
+            kernels_used: Vec::new(),
+            reference: "1-rank CUDA + independent F64 uneven-shard SDPA oracle".to_owned(),
+            result: serde_json::json!({
+                "gpu_count": gpu_count,
+                "topology_mismatch_dist_on_single_refused": true,
+                "topology_mismatch_single_on_dist_refused": true,
+            }),
+            peak_vram_plan_bytes: 0,
+            peak_vram_nvml_bytes: None,
+            transfers_h2d_bytes: 0,
+            transfers_d2h_bytes: 0,
+            captures: 0,
+            replays: 0,
+            compiles_after_ready: 0,
+            allocations_since_ready: 0,
+            open_refusals: vec![reason],
+            detail: serde_json::json!({
+                "dir_a_refusal": err_a,
+                "dir_b_refusal": err_b,
+            }),
+            error: None,
+        });
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    {
+        unreachable!("is_cuda is false without cuda feature");
+    }
+
+    #[cfg(feature = "cuda")]
+    {
+        // Build soft, non-saturating uneven-shard Q/K/V (`global_len = 13` valid tokens, padded
+        // input len = 14) with distinct per-head K/V and HUGE NONZERO poison on token 13!
+        let (q_valid, k_valid, v_valid) =
+            make_soft_distinct_sdpa_qkv(1, global_len, global_len, heads, heads, head_dim, 2.2);
+        let tok_elems = heads * head_dim;
+        let mut q_full = q_valid.clone();
+        q_full.extend(std::iter::repeat_n(40.0_f32, tok_elems));
+        let mut k_full = k_valid.clone();
+        k_full.extend(std::iter::repeat_n(40.0_f32, tok_elems));
+        let mut v_full = v_valid.clone();
+        v_full.extend(std::iter::repeat_n(-40.0_f32, tok_elems));
+
+        let q_bytes = encode_f32_slice(&q_full, DType::Bf16).map_err(|e| e.to_string())?;
+        let k_bytes = encode_f32_slice(&k_full, DType::Bf16).map_err(|e| e.to_string())?;
+        let v_bytes = encode_f32_slice(&v_full, DType::Bf16).map_err(|e| e.to_string())?;
+
+        // Independent F64 reference strictly over valid tokens `0..13`!
+        let f64_ref = sdpa_f64_ref(
+            &q_valid, &k_valid, &v_valid, 1, global_len, global_len, heads, heads, head_dim,
+        );
+
+        // 1. 1-rank CUDA reference on GPU 0 strictly over unpadded valid tokens `0..13`!
+        let ref_1rank_vals = {
+            let eng0 =
+                Engine::cuda(EngineConfig::new().with_device(0)).map_err(|e| e.to_string())?;
+            let mut be0 = LiveExecBackend::new_cuda(eng0).map_err(|e| e.to_string())?;
+            let g1 = build_ulysses_attention_graph(
+                UlyssesRankConfig::single(),
+                global_len,
+                global_len,
+                heads,
+                head_dim,
+                false,
+            )?;
+            let p1 = compile_plan_for(&g1, &be0, &default_budget(256 << 20))
+                .map_err(|e| format!("1-rank ulysses plan: {e}"))?
+                .primary()
+                .ok_or("empty 1-rank plan")?
+                .clone();
+            let qv_b = encode_f32_slice(&q_valid, DType::Bf16).map_err(|e| e.to_string())?;
+            let kv_b = encode_f32_slice(&k_valid, DType::Bf16).map_err(|e| e.to_string())?;
+            let vv_b = encode_f32_slice(&v_valid, DType::Bf16).map_err(|e| e.to_string())?;
+            let out1 = be0
+                .execute_plan_with_graph_capture(
+                    &g1,
+                    &p1,
+                    &BTreeMap::from([
+                        (g1.inputs[0], qv_b),
+                        (g1.inputs[1], kv_b),
+                        (g1.inputs[2], vv_b),
+                    ]),
+                )
+                .map_err(|e| format!("1-rank ulysses exec: {e}"))?;
+            let vals = decode_f32_slice(&out1.outputs[&g1.outputs[0]], DType::Bf16)
+                .map_err(|e| e.to_string())?;
+            let d = checked_diff_f32(&vals, &f64_ref)?;
+            if d.max_abs_diff > 2e-2 {
+                return Err(format!(
+                    "1-rank uneven-shard reference vs F64 failed: {}",
+                    d.max_abs_diff
+                ));
+            }
+            vals
+        };
+
+        // 2. Real 2-GPU NCCL clique on GPU 0 and GPU 1:
+        //    - topology mismatch refusal in BOTH directions,
+        //    - uneven shard + nonzero post-shard pad token forward parity vs 1-rank & F64,
+        //    - cancel/abort poisoning clique 1, followed by healthy clique 2 recovery!
+        let nccl = NcclLib::load().map_err(|e| format!("load libnccl.so.2: {e}"))?;
+        let uid1 = nccl
+            .get_unique_id()
+            .map_err(|e| format!("ncclGetUniqueId clique 1: {e}"))?;
+        let uid2 = nccl
+            .get_unique_id()
+            .map_err(|e| format!("ncclGetUniqueId clique 2: {e}"))?;
+
+        let local_seq = global_len.div_ceil(2); // 7 tokens per rank; rank 1 slot 6 is pad!
+        let make_rank_poison = |rank: usize| -> Result<Vec<u8>, String> {
+            let mut buf = vec![0.0_f32; local_seq * tok_elems];
+            if rank == 1 {
+                // Inject HUGE NONZERO poison (+50.0) directly into rank 1's padded token slot 6!
+                let pad_start = (local_seq - 1) * tok_elems;
+                for v in &mut buf[pad_start..] {
+                    *v = 50.0;
+                }
+            }
+            encode_f32_slice(&buf, DType::Bf16).map_err(|e| e.to_string())
+        };
+
+        struct RankResult {
+            out_bytes: Vec<u8>,
+            recovery_bytes: Vec<u8>,
+            kernels: Vec<String>,
+            plan_vram: u64,
+            nvml_bytes: Option<u64>,
+            allocs: u64,
+            compiles_after_ready: u64,
+            topo_errors: Option<(String, String)>,
+            poisoned_reuse_refused: bool,
+        }
+
+        let rank_results: Vec<Result<RankResult, String>> = std::thread::scope(|scope| {
+            (0..2usize)
+                .map(|rank| {
+                    let qb = q_bytes.clone();
+                    let kb = k_bytes.clone();
+                    let vb = v_bytes.clone();
+                    let poison_bytes = make_rank_poison(rank);
+                    scope.spawn(move || -> Result<RankResult, String> {
+                        let poison_bytes = poison_bytes?;
+                        let eng = Engine::cuda(EngineConfig::new().with_device(rank as i32))
+                            .map_err(|e| format!("rank {rank} Engine::cuda: {e}"))?;
+                        let comm1 = Arc::new(
+                            NcclProcessRankComm::init_rank_with_physical_ranks(
+                                1,
+                                2,
+                                rank,
+                                rank as std::ffi::c_int,
+                                vec![0, 1],
+                                uid1,
+                            )
+                            .map_err(|e| format!("rank {rank} NCCL clique 1 init: {e}"))?,
+                        );
+                        let pg1 = ProcessGroup::from_rank_comm(comm1)
+                            .map_err(|e| format!("rank {rank} ProcessGroup 1: {e}"))?;
+                        let mut be = LiveExecBackend::new_cuda(Arc::clone(&eng))
+                            .map_err(|e| format!("rank {rank} backend: {e}"))?
+                            .with_process_group(Arc::clone(&pg1));
+
+                        // Rank 0 tests BOTH directions of topology mismatch BEFORE dispatch!
+                        let topo_errors = if rank == 0 {
+                            let mut single_be = LiveExecBackend::new_cuda(Arc::clone(&eng))
+                                .map_err(|e| e.to_string())?;
+                            Some(verify_topology_mismatch_both_directions(
+                                &mut single_be,
+                                &mut be,
+                                padded_in_seq,
+                                global_len,
+                                heads,
+                                head_dim,
+                            )?)
+                        } else {
+                            None
+                        };
+
+                        let rank_cfg =
+                            UlyssesRankConfig::new(rank, 2).map_err(|e| e.to_string())?;
+                        let g2 = build_ulysses_attention_graph(
+                            rank_cfg,
+                            padded_in_seq,
+                            global_len,
+                            heads,
+                            head_dim,
+                            true,
+                        )?;
+                        let mut tracker = CompileTracker::default();
+                        let p2 = tracker
+                            .compile_plan(&g2, &be, &default_budget(256 << 20))
+                            .map_err(|e| format!("rank {rank} plan: {e}"))?
+                            .primary()
+                            .ok_or("empty 2-rank plan")?
+                            .clone();
+                        tracker.enter_ready();
+                        let kernels = collect_kernels(&[&p2]);
+                        let plan_vram = p2.peak_total_vram_bytes;
+                        let in_map = BTreeMap::from([
+                            (g2.inputs[0], qb.clone()),
+                            (g2.inputs[1], kb.clone()),
+                            (g2.inputs[2], vb.clone()),
+                            (g2.inputs[3], poison_bytes.clone()),
+                        ]);
+
+                        // Execute real 2-GPU uneven-shard forward!
+                        let out2 = be
+                            .execute_plan_with_graph_capture(&g2, &p2, &in_map)
+                            .map_err(|e| format!("rank {rank} 2-GPU exec: {e}"))?;
+                        let nvml_bytes = sample_nvml_process_bytes(&eng);
+                        let allocs = out2.allocations_during_run;
+                        let out_bytes = out2.outputs[&g2.outputs[0]].clone();
+
+                        // 2-rank cancel/abort followed by poisoned-PG refusal!
+                        let cancel_flag = Arc::new(AtomicBool::new(true));
+                        let cancel_res = with_request_cancellation(cancel_flag, || {
+                            be.execute_plan_with_graph_capture(&g2, &p2, &in_map)
+                        });
+                        if !matches!(cancel_res, Err(ExecError::Cancelled)) {
+                            return Err(format!(
+                                "rank {rank} expected ExecError::Cancelled on 2-rank cancel, got {cancel_res:?}"
+                            ));
+                        }
+                        if !pg1.is_poisoned() {
+                            return Err(format!(
+                                "rank {rank} expected ProcessGroup 1 to be poisoned after cancel"
+                            ));
+                        }
+                        let reuse_poisoned =
+                            be.execute_plan_with_graph_capture(&g2, &p2, &in_map);
+                        let poisoned_reuse_refused = reuse_poisoned.is_err();
+                        if !poisoned_reuse_refused {
+                            return Err(format!(
+                                "rank {rank} reused poisoned ProcessGroup without refusal!"
+                            ));
+                        }
+
+                        // Tear down poisoned clique 1 and recover on fresh clique 2!
+                        be.set_process_group(None);
+                        drop(pg1);
+
+                        let comm2 = Arc::new(
+                            NcclProcessRankComm::init_rank_with_physical_ranks(
+                                2,
+                                2,
+                                rank,
+                                rank as std::ffi::c_int,
+                                vec![0, 1],
+                                uid2,
+                            )
+                            .map_err(|e| format!("rank {rank} NCCL clique 2 init: {e}"))?,
+                        );
+                        let pg2 = ProcessGroup::from_rank_comm(comm2)
+                            .map_err(|e| format!("rank {rank} ProcessGroup 2: {e}"))?;
+                        be.set_process_group(Some(pg2));
+                        let out_rec = be
+                            .execute_plan_with_graph_capture(&g2, &p2, &in_map)
+                            .map_err(|e| format!("rank {rank} post-abort recovery exec: {e}"))?;
+                        let recovery_bytes = out_rec.outputs[&g2.outputs[0]].clone();
+
+                        Ok(RankResult {
+                            out_bytes,
+                            recovery_bytes,
+                            kernels,
+                            plan_vram,
+                            nvml_bytes,
+                            allocs: allocs.max(out_rec.allocations_during_run),
+                            compiles_after_ready: tracker.compiles_after_ready(),
+                            topo_errors,
+                            poisoned_reuse_refused,
+                        })
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("ulysses rank thread panicked".to_owned()))
+                })
+                .collect()
+        });
+
+        let mut unpacked = Vec::with_capacity(2);
+        for res in rank_results {
+            unpacked.push(res?);
+        }
+        let r0 = &unpacked[0];
+        let r1 = &unpacked[1];
+
+        // Both ranks must gather bit-identical outputs!
+        checked_exact_bytes(&r0.out_bytes, &r1.out_bytes)?;
+        checked_exact_bytes(&r0.recovery_bytes, &r1.recovery_bytes)?;
+        checked_exact_bytes(&r0.out_bytes, &r0.recovery_bytes)?;
+
+        let got_2rank = decode_f32_slice(&r0.out_bytes, DType::Bf16).map_err(|e| e.to_string())?;
+        let d_vs_1rank = checked_diff_f32(&got_2rank, &ref_1rank_vals)?;
+        let d_vs_f64 = checked_diff_f32(&got_2rank, &f64_ref)?;
+        if d_vs_1rank.max_abs_diff > 2e-2 || d_vs_f64.max_abs_diff > 2e-2 {
+            return Err(format!(
+                "2-rank Ulysses parity failed: vs_1rank={} vs_f64={}",
+                d_vs_1rank.max_abs_diff, d_vs_f64.max_abs_diff
+            ));
+        }
+
+        Ok(CaseReceipt {
+            name: "ulysses_two_rank",
+            status: CaseStatus::Passed,
+            actual_dispatched_lane: "nccl_2rank_ulysses_sp".to_owned(),
+            kernels_used: r0.kernels.clone(),
+            reference: "1-rank CUDA + independent F64 uneven-shard SDPA oracle".to_owned(),
+            result: serde_json::json!({
+                "two_rank_vs_one_rank": diff_json(d_vs_1rank),
+                "two_rank_vs_f64": diff_json(d_vs_f64),
+                "rank0_vs_rank1_bit_exact": true,
+                "topology_mismatch_both_directions_refused": r0.topo_errors.is_some(),
+                "cancel_abort_and_healthy_recovery_verified": r0.poisoned_reuse_refused && r1.poisoned_reuse_refused,
+            }),
+            peak_vram_plan_bytes: r0.plan_vram.max(r1.plan_vram),
+            peak_vram_nvml_bytes: r0.nvml_bytes.or(r1.nvml_bytes),
+            transfers_h2d_bytes: 0,
+            transfers_d2h_bytes: 0,
+            captures: 0,
+            replays: 0,
+            compiles_after_ready: r0.compiles_after_ready.max(r1.compiles_after_ready),
+            allocations_since_ready: r0.allocs.max(r1.allocs),
+            open_refusals: Vec::new(),
+            detail: serde_json::json!({
+                "world_size": 2,
+                "global_seq_len": global_len,
+                "padded_input_seq_len": padded_in_seq,
+                "post_shard_pad_poison_value": 50.0,
+                "dir_a_refusal": r0.topo_errors.as_ref().map(|(a, _)| a.as_str()),
+                "dir_b_refusal": r0.topo_errors.as_ref().map(|(_, b)| b.as_str()),
+            }),
+            error: None,
+        })
+    }
+}
+
+// ============================================================================
+// Runner Harness & Entrypoint
+// ============================================================================
+
+fn run_selected(
+    name: &'static str,
+    selected: &Option<BTreeSet<String>>,
+    is_cuda: bool,
+    f: impl FnOnce() -> Result<CaseReceipt, String>,
+) -> CaseReceipt {
+    if let Some(set) = selected
+        && !set.contains(name)
+    {
+        return CaseReceipt::skipped(name, "not selected by --case filter");
+    }
+    match f() {
+        Ok(r) => r,
+        Err(err) => CaseReceipt::failed(name, is_cuda, err),
+    }
+}
+
+fn main() {
+    let cli = match parse_cli() {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("argument error: {err}");
+            print_usage();
+            std::process::exit(2);
+        }
+    };
+
+    let (engine, is_cuda) = match open_engine(cli.force_cpu, cli.require_cuda) {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("conformance init error: {err}");
+            std::process::exit(2);
+        }
+    };
+
+    let hardware = query_hardware_info(&engine, is_cuda, cli.force_cpu);
+    let sidecar = query_sidecar_info(&engine, is_cuda);
+    let git_sha = detect_git_sha();
+    let gpu_count = hardware.gpu_count;
+
+    // Exact ordered 12 conformance cases (`cr-444` & `cr-434`).
+    let mut cases = Vec::with_capacity(ALL_CASE_NAMES.len());
+    cases.push(run_selected("lanes", &cli.selected_cases, is_cuda, || {
+        case_1_lanes(&engine, is_cuda)
+    }));
+    cases.push(run_selected(
+        "capture_replay",
+        &cli.selected_cases,
+        is_cuda,
+        || case_2_capture_replay(&engine, is_cuda),
+    ));
+    cases.push(run_selected(
+        "precision",
+        &cli.selected_cases,
+        is_cuda,
+        || case_3_precision(&engine, is_cuda),
+    ));
+    cases.push(run_selected("ops", &cli.selected_cases, is_cuda, || {
+        case_4_ops(&engine, is_cuda)
+    }));
+    cases.push(run_selected(
+        "state_and_sampler",
+        &cli.selected_cases,
+        is_cuda,
+        || case_5_state_and_sampler(&engine, is_cuda),
+    ));
+    cases.push(run_selected(
+        "plan_scoped_residency_and_memory",
+        &cli.selected_cases,
+        is_cuda,
+        || case_6_plan_scoped_residency_and_memory(&engine, is_cuda),
+    ));
+    cases.push(run_selected(
+        "streaming_graphlets",
+        &cli.selected_cases,
+        is_cuda,
+        || case_7_streaming_graphlets(&engine, is_cuda),
+    ));
+    cases.push(run_selected(
+        "adapters_cold_streamed",
+        &cli.selected_cases,
+        is_cuda,
+        || case_8_adapters_cold_streamed(&engine, is_cuda),
+    ));
+    cases.push(run_selected(
+        "gather_and_moe",
+        &cli.selected_cases,
+        is_cuda,
+        || case_9_gather_and_moe(&engine, is_cuda),
+    ));
+    cases.push(run_selected(
+        "pinned_dma_and_fence",
+        &cli.selected_cases,
+        is_cuda,
+        || case_10_pinned_dma_and_fence(&engine, is_cuda),
+    ));
+
+    // Drop the sole primary Arc<Engine> BEFORE Case 11 (`#5369` clean teardown & reopen) and
+    // Case 12 (2-GPU NCCL clique opening fresh GPU 0 and GPU 1 contexts).
+    drop(engine);
+
+    cases.push(run_selected(
+        "children_and_ipc",
+        &cli.selected_cases,
+        is_cuda,
+        || case_11_children_and_ipc(is_cuda),
+    ));
+    cases.push(run_selected(
+        "ulysses_two_rank",
+        &cli.selected_cases,
+        is_cuda,
+        || case_12_ulysses_two_rank(is_cuda, gpu_count, cli.ranks),
+    ));
+
+    let mut summary = ReceiptSummary {
+        total: cases.len(),
+        passed: 0,
+        failed: 0,
+        refused_expected: 0,
+        unqualified: 0,
+        skipped: 0,
+    };
+    for c in &cases {
+        match c.status {
+            CaseStatus::Passed => summary.passed += 1,
+            CaseStatus::Failed => summary.failed += 1,
+            CaseStatus::RefusedExpected => summary.refused_expected += 1,
+            CaseStatus::Unqualified => summary.unqualified += 1,
+            CaseStatus::Skipped => summary.skipped += 1,
+        }
+    }
+
+    // Qualification honesty (`GEMINI-NEXT-8` §7): `qualified` MUST be `false` whenever ANY
+    // required case is skipped, unqualified, refused_expected, or failed (including `--ranks 1`
+    // or `--case` partial filters!).
+    let all_required_passed = is_cuda
+        && summary.failed == 0
+        && summary.unqualified == 0
+        && summary.skipped == 0
+        && summary.refused_expected == 0
+        && summary.passed == summary.total;
+    let top_status = if summary.failed > 0 {
+        "failed"
+    } else if all_required_passed {
+        "passed"
+    } else {
+        "unqualified"
+    };
+    let qualified = all_required_passed;
+
+    let receipt = ConformanceReceipt {
+        schema_version: "cr444.gpu_conformance.v1",
+        status: top_status,
+        qualified,
+        mode: if is_cuda { "cuda" } else { "cpu_smoke" },
+        cuda_feature_enabled: cfg!(feature = "cuda"),
+        git_sha,
+        hardware,
+        sidecar,
+        summary,
+        cases,
+    };
+
+    let json = serde_json::to_string_pretty(&receipt).expect("serialize conformance receipt");
+    if let Some(ref out_path) = cli.out_path {
+        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty())
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            eprintln!(
+                "failed to create output directory {}: {err}",
+                parent.display()
+            );
+            std::process::exit(2);
+        }
+        if let Err(err) = std::fs::write(out_path, format!("{json}\n")) {
+            eprintln!("failed to write receipt to {}: {err}", out_path.display());
+            std::process::exit(2);
+        }
+    }
+    println!("{json}");
+
+    if receipt.summary.failed > 0 || (cli.ranks == Some(2) && (!is_cuda || gpu_count < 2)) {
+        std::process::exit(1);
+    }
+}

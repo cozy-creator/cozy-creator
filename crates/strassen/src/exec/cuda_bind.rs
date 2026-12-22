@@ -8,22 +8,24 @@
 
 use crate::exec::executor::ExecError;
 use crate::exec::graph::{
-    AttentionMask, DType, ElementwiseOp, Layout, OpGraph, OpKind, OpNode, OpTag, TensorDesc, ValId,
-    WeightEncoding, WeightRef,
+    AttentionMask, DType, ElementwiseOp, GateMode, Layout, NormKind, OpGraph, OpKind, OpNode,
+    OpTag, TensorDesc, ValId, WeightEncoding, WeightRef,
 };
 use crate::exec::planner::{CompiledPlan, ScheduleOp};
+use crate::exec::ulysses::{UlyssesRankConfig, UlyssesShardPlan};
 
 const BF16: &[DType] = &[DType::Bf16];
 const FP16: &[DType] = &[DType::Fp16];
 const F32: &[DType] = &[DType::F32];
 const HALF: &[DType] = &[DType::Bf16, DType::Fp16];
 const DENSE: &[DType] = &[DType::Bf16, DType::Fp16, DType::F32];
+const BF16_F32: &[DType] = &[DType::Bf16, DType::F32];
 /// Byte-moving kernels: any dtype.
 const ANY: &[DType] = &[];
 
 /// Op and activation dtypes each CUDA kernel id runs: one entry per CUDA `KERNEL_TABLE` row the
 /// backend implements (`kernels.toml` names, cuBLASLt, or `cuda_backend::` lowerings). Every other
-/// id (block-sparse attention, the unbound `cuda_backend::` vision ops) is refused.
+/// id (block-sparse attention) is refused.
 fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType])> {
     Some(match kernel_id {
         "rms_norm_bf16" => (OpTag::RmsNorm, BF16),
@@ -37,13 +39,20 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "cublaslt_matmul_bf16" => (OpTag::Linear, BF16),
         "cublaslt_matmul_f16" => (OpTag::Linear, FP16),
         "cublaslt_matmul_f32" => (OpTag::Linear, F32),
-        "cuda_backend::modulate_linear" => (OpTag::ModulateLinear, HALF),
+        "gemm_int8_mma" | "gemm_fp8_tma" | "gemm_nvfp4" => (OpTag::Linear, BF16),
+        "cuda_backend::modulate" => (OpTag::Modulate, DENSE),
+        "cuda_backend::modulate_linear" => (OpTag::ModulateLinear, DENSE),
+        "cuda_backend::modulate_linear_int8" => (OpTag::ModulateLinear, BF16),
+        "cuda_backend::gate_residual" => (OpTag::GateResidual, DENSE),
         "flash_attention_bf16"
         | "flash_attention_d128_causal"
         | "attention_int8_mma"
         | "cudnn_sdpa_bf16"
-        | "cudnn_sdpa_causal_bf16" => (OpTag::Attention, BF16),
-        "cudnn_sdpa_f16" | "cudnn_sdpa_causal_f16" => (OpTag::Attention, FP16),
+        | "cudnn_sdpa_causal_bf16"
+        | "cuda_backend::single_head_sdpa_tiled_bf16" => (OpTag::Attention, BF16),
+        "cudnn_sdpa_f16"
+        | "cudnn_sdpa_causal_f16"
+        | "cuda_backend::single_head_sdpa_tiled_f16" => (OpTag::Attention, FP16),
         "cuda_backend::rope" => (OpTag::RoPE, BF16),
         "qk_norm_rope_bf16" => (OpTag::QkNormRope, BF16),
         "cuda_backend::silu_mul" => (OpTag::SiluMul, DENSE),
@@ -54,19 +63,67 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "conv3d_f16" => (OpTag::Conv3d, FP16),
         "conv3d_f32" => (OpTag::Conv3d, F32),
         "cuda_backend::elementwise" => (OpTag::Elementwise, DENSE),
+        "cuda_backend::quick_gelu" => (OpTag::QuickGelu, DENSE),
+        "cuda_backend::expand" => (OpTag::Expand, ANY),
+        "cuda_backend::scale_by" => (OpTag::ScaleBy, DENSE),
+        "cuda_backend::shard_sequence" => (OpTag::ShardSequence, ANY),
+        "cuda_backend::gather_sequence" => (OpTag::GatherSequence, ANY),
+        "cuda_backend::moe" => (OpTag::Moe, DENSE),
+        "cuda_backend::masked_sdpa_dense"
+        | "cuda_backend::masked_sdpa_causal"
+        | "cuda_backend::masked_sdpa_block" => (OpTag::MaskedAttention, DENSE),
+        "cuda_backend::timestep_embedding" => (OpTag::TimestepEmbedding, DENSE),
+        "cuda_backend::tap" => (OpTag::Tap, ANY),
         "cast" => (OpTag::Cast, DENSE),
         "copy_strided" if matches!(tag, OpTag::Reshape | OpTag::Slice) => (tag, ANY),
+        "cuda_backend::slice_at" => (OpTag::SliceAt, ANY),
+        "cuda_backend::write_slice" => (OpTag::WriteSlice, ANY),
         "cuda_backend::concat" => (OpTag::Concat, ANY),
+        "cuda_backend::pad" => (OpTag::Pad, ANY),
+        "cuda_backend::upsample_nearest_2x" => (OpTag::UpsampleNearest2x, ANY),
         "cuMemcpyHtoDAsync" => (OpTag::WeightH2D, ANY),
         "block_enter" => (OpTag::BlockEnter, ANY),
         "block_exit" => (OpTag::BlockExit, ANY),
+        "cuda_backend::weight_const" => (OpTag::WeightConst, DENSE),
+        "cuda_backend::permute" => (OpTag::Permute, ANY),
+        "cuda_backend::pixel_shuffle" => (OpTag::PixelShuffle, ANY),
+        "cuda_backend::pad_2d" => (OpTag::Pad2d, ANY),
+        "cuda_backend::batch_norm_2d" => (OpTag::BatchNorm2d, DENSE),
+        "cuda_backend::adaptive_avg_pool_2d" => (OpTag::AdaptiveAvgPool2d, DENSE),
+        "cuda_backend::interpolate_2d_bilinear" => (OpTag::Interpolate2dBilinear, DENSE),
+        "cuda_backend::window_partition_shift" => (OpTag::WindowPartitionShift, BF16_F32),
+        "cuda_backend::window_attention" => (OpTag::WindowAttention, BF16_F32),
+        "cuda_backend::window_unpartition_unshift" => (OpTag::WindowUnpartitionUnshift, BF16_F32),
+        "cuda_backend::deform_conv2d" => (OpTag::DeformConv2d, BF16_F32),
+        "cuda_backend::mul_spatial_gate" => (OpTag::MulSpatialGate, DENSE),
+        // These four launch F32 kernels that take no dtype argument.
+        "cuda_backend::l2_normalize_rows" => (OpTag::L2NormalizeRows, F32),
+        "cuda_backend::bmm_nt" => (OpTag::BmmNT, F32),
+        "cuda_backend::scale_softmax_rows" => (OpTag::ScaleSoftmaxRows, F32),
+        "cuda_backend::aim_gate_fuse" => (OpTag::AimGateFuse, F32),
         _ => return None,
     })
 }
 
 /// Bind every compute node of `plan` to the CUDA kernel it names, refusing before any
-/// allocation or launch.
-pub(crate) fn bind_cuda_plan(graph: &OpGraph, plan: &CompiledPlan) -> Result<(), ExecError> {
+/// allocation or launch. Needs no GPU, so CPU tests can check a model's graph against it.
+pub fn bind_cuda_plan(graph: &OpGraph, plan: &CompiledPlan) -> Result<(), ExecError> {
+    bind_cuda_plan_with_ulysses(graph, plan, graph.ulysses_rank)
+}
+
+/// Bind every compute node of `plan` against the unified prepared [`UlyssesRankConfig`], refusing
+/// topology, dtype, GQA, and per-tensor-scale violations before `Ready` (`cr-444` P0-4, `A14`).
+pub(crate) fn bind_cuda_plan_with_ulysses(
+    graph: &OpGraph,
+    plan: &CompiledPlan,
+    prepared_rank: UlyssesRankConfig,
+) -> Result<(), ExecError> {
+    prepared_rank
+        .validate()
+        .map_err(|e| ExecError::Backend {
+            context: "bind_cuda_plan(ulysses)".to_owned(),
+            detail: e.to_string(),
+        })?;
     for op in &plan.schedule {
         let ScheduleOp::ComputeNode {
             node_id,
@@ -89,10 +146,71 @@ pub(crate) fn bind_cuda_plan(graph: &OpGraph, plan: &CompiledPlan) -> Result<(),
         else {
             return Err(refuse(node.name.clone(), "operand has no desc".to_owned()));
         };
-        bind_node(node, kernel_id, &ins, &outs, workspace_slice.is_some())
-            .map_err(|detail| refuse(node.name.clone(), detail))?;
+        bind_node(
+            node,
+            kernel_id,
+            &ins,
+            &outs,
+            workspace_slice.is_some(),
+            prepared_rank,
+        )
+        .map_err(|detail| refuse(node.name.clone(), detail))?;
     }
     Ok(())
+}
+
+/// Strict compound-op parameter broadcast classification (`A16`, `review-5400-ulysses-kernels.md` S5):
+/// accepts ONLY PerBatch (`[B, 1, ..., D]`, `[B, D]`, or `[D]` when `B == 1`), Full (`== x.shape`),
+/// or scalar `[1]` (only when `allow_scalar == true`). Cyclic `rows % mod_rows` broadcast is refused!
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModBroadcast {
+    Scalar,
+    PerBatch { batch: usize, rows_per_batch: usize },
+    Full { rows: usize },
+}
+
+pub(crate) fn validate_mod_param_shape(
+    x_shape: &[usize],
+    param_shape: &[usize],
+    allow_scalar: bool,
+) -> Result<ModBroadcast, String> {
+    let dim = *x_shape
+        .last()
+        .ok_or_else(|| "compound op input must have rank >= 1".to_owned())?;
+    if dim == 0 || x_shape.contains(&0) {
+        return Err(format!("compound op input {x_shape:?} has a zero dimension"));
+    }
+    let x_numel = prod(x_shape).ok_or_else(|| "compound op input numel overflow".to_owned())?;
+    let rows = x_numel / dim;
+    let batch = if x_shape.len() >= 2 { x_shape[0] } else { 1 };
+    if allow_scalar && param_shape == [1] {
+        return Ok(ModBroadcast::Scalar);
+    }
+    if param_shape == x_shape {
+        return Ok(ModBroadcast::Full { rows });
+    }
+    let is_per_batch_2d = param_shape.len() == 2 && param_shape[0] == batch && param_shape[1] == dim;
+    let is_per_batch_nd = param_shape.len() == x_shape.len()
+        && param_shape[0] == batch
+        && param_shape[param_shape.len() - 1] == dim
+        && param_shape[1..param_shape.len() - 1].iter().all(|&d| d == 1);
+    let is_per_batch_1d = batch == 1 && param_shape.len() == 1 && param_shape[0] == dim;
+    if is_per_batch_2d || is_per_batch_nd || is_per_batch_1d {
+        return Ok(ModBroadcast::PerBatch {
+            batch,
+            rows_per_batch: (rows / batch.max(1)).max(1),
+        });
+    }
+    Err(format!(
+        "parameter shape {param_shape:?} violates strict broadcast for x={x_shape:?} (expected PerBatch [{batch}, 1, {dim}]/[{batch}, {dim}] or Full {x_shape:?}{}; cyclic broadcast refused)",
+        if allow_scalar { " or Scalar [1]" } else { "" }
+    ))
+}
+
+#[inline]
+pub(crate) fn valid_mod_param_dtype(x_dtype: DType, param_dtype: DType) -> bool {
+    param_dtype == x_dtype
+        || (param_dtype == DType::F32 && matches!(x_dtype, DType::Bf16 | DType::Fp16))
 }
 
 fn descs<'g>(graph: &'g OpGraph, ids: &[ValId]) -> Option<Vec<&'g TensorDesc>> {
@@ -109,9 +227,10 @@ fn bind_node(
     ins: &[&TensorDesc],
     outs: &[&TensorDesc],
     has_workspace: bool,
+    ulysses_rank: UlyssesRankConfig,
 ) -> Result<(), String> {
-    let (tag, dtypes) =
-        kernel_domain(kernel_id, node.op.tag()).ok_or("kernel id is not implemented by the CUDA backend")?;
+    let (tag, dtypes) = kernel_domain(kernel_id, node.op.tag())
+        .ok_or("kernel id is not implemented by the CUDA backend")?;
     ensure(tag == node.op.tag(), || {
         format!("kernel runs {tag}, node is {}", node.op.tag())
     })?;
@@ -123,7 +242,18 @@ fn bind_node(
     if let Some(d) = ins.iter().chain(outs).find(|d| d.layout == Layout::Strided) {
         return Err(format!("strided operand {:?} is not supported", d.shape));
     }
-    check_operands(node, kernel_id, ins, outs, has_workspace)
+    // A14: forbid per-tensor/non-row-local activation scales on sequence-partitioned values.
+    if node.sequence_partitioned
+        && matches!(
+            kernel_id,
+            "gemm_nvfp4" | "attention_int8_mma" | "block_sparse_attention_int8_mma"
+        )
+    {
+        return Err(format!(
+            "kernel '{kernel_id}' uses per-tensor activation scaling which is forbidden on sequence-partitioned values"
+        ));
+    }
+    check_operands(node, kernel_id, ins, outs, has_workspace, ulysses_rank)
 }
 
 fn arity(
@@ -178,6 +308,64 @@ fn check_weight(w: &WeightRef, act: DType, elements: usize) -> Result<(), String
     })
 }
 
+/// The weight encoding a quantized GEMM reads.
+fn quant_gemm_encoding(kernel_id: &str) -> Option<WeightEncoding> {
+    match kernel_id {
+        "gemm_int8_mma" => Some(WeightEncoding::Int8),
+        "gemm_fp8_tma" => Some(WeightEncoding::Fp8),
+        "gemm_nvfp4" => Some(WeightEncoding::NvFp4),
+        _ => None,
+    }
+}
+
+/// A quantized GEMM reads `w` (`[n, k]`) packed per [`WeightEncoding::quant_layout`]: its label
+/// must be the kernel's encoding, its declared bytes that layout's, `(rows, n, k)` strictly
+/// non-zero (avoiding host SIGFPE in `quantize_activations.cu`), `n % 8 == 0` for `Int8`/`Fp8`
+/// CUTLASS epilogues (`AlignC = 8` / `AlignmentD = 8`), and `k` within the kernel's block size.
+fn check_quant_weight(
+    kernel_id: &str,
+    enc: WeightEncoding,
+    w: &WeightRef,
+    rows: u64,
+    n: usize,
+    k: usize,
+    has_workspace: bool,
+) -> Result<(), String> {
+    ensure(w.encoding == enc, || {
+        format!(
+            "weight '{}' is {}; {kernel_id} reads {enc}",
+            w.key, w.encoding
+        )
+    })?;
+    ensure(rows > 0 && n > 0 && k > 0, || {
+        format!("{kernel_id} requires non-zero rows/n/k, got rows={rows}, n={n}, k={k}")
+    })?;
+    if matches!(enc, WeightEncoding::Int8 | WeightEncoding::Fp8) {
+        ensure(n.is_multiple_of(8), || {
+            format!("{kernel_id} requires n a multiple of 8, got {n}")
+        })?;
+    }
+    let expected = enc.device_bytes(&[n, k]);
+    ensure(expected == Some(w.bytes), || {
+        format!(
+            "weight '{}' declares {} B; {enc} [{n}, {k}] with its scales needs {expected:?} B",
+            w.key, w.bytes
+        )
+    })?;
+    // int8 rotates the activation in 256-wide Hadamard blocks; fp8 and nvfp4 read 16-wide blocks.
+    let (align, max_k) = match enc {
+        WeightEncoding::Int8 => (256, 32_768),
+        WeightEncoding::Fp8 => (16, 32_768),
+        _ => (16, i32::MAX as usize),
+    };
+    ensure(k.is_multiple_of(align) && k <= max_k, || {
+        format!("{kernel_id} needs k a multiple of {align} up to {max_k}, got {k}")
+    })?;
+    ensure(has_workspace || enc == WeightEncoding::NvFp4, || {
+        format!("{kernel_id} needs a workspace for the quantized activation")
+    })
+}
+
 fn check_weights(ws: &[Option<&WeightRef>], act: DType, elements: usize) -> Result<(), String> {
     ws.iter()
         .flatten()
@@ -222,12 +410,100 @@ fn check_rope_tables(tables: &[&TensorDesc], seq: usize, head_dim: usize) -> Res
     Ok(())
 }
 
+/// Packed byte length of an `int8.convrot` `[n, k]` weight (canonical [`WeightEncoding::device_bytes`]).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn int8_convrot_packed_bytes(out_features: usize, in_features: usize) -> Option<u64> {
+    WeightEncoding::Int8.device_bytes(&[out_features, in_features])
+}
+fn dims<const N: usize>(d: &TensorDesc, what: &str) -> Result<[usize; N], String> {
+    d.shape
+        .as_slice()
+        .try_into()
+        .map_err(|_| format!("{what} must be rank {N}, got {:?}", d.shape))
+}
+
+/// Channel-first `[B, C, H, W]`: the vision kernels index NCHW and refuse channel-last data.
+fn nchw(d: &TensorDesc, what: &str) -> Result<[usize; 4], String> {
+    ensure(
+        matches!(d.layout, Layout::Contiguous | Layout::Nchw),
+        || format!("{what} must be NCHW, got {:?}", d.layout),
+    )?;
+    dims(d, what)
+}
+
+fn shaped(d: &TensorDesc, shape: Option<&[usize]>, dtype: DType, what: &str) -> Result<(), String> {
+    ensure(
+        shape.is_some_and(|s| d.shape == s) && d.dtype == dtype,
+        || {
+            let want = shape.unwrap_or(&[]);
+            format!(
+                "{what} must be {want:?} {dtype}, got {:?} {}",
+                d.shape, d.dtype
+            )
+        },
+    )
+}
+
+fn prod(dims: &[usize]) -> Option<usize> {
+    dims.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d))
+}
+
+/// The F32 row kernels take signed 32-bit row and column counts; the same contract as
+/// `Net::check_f32_rows` (#5339).
+fn f32_rows(d: &TensorDesc, what: &str) -> Result<(), String> {
+    let cols = d.shape.last().copied().unwrap_or(0);
+    let rows = prod(&d.shape[..d.shape.len().saturating_sub(1)]);
+    ensure(
+        !d.shape.contains(&0)
+            && i32::try_from(cols).is_ok_and(|c| c > 0)
+            && rows.is_some_and(|r| i32::try_from(r).is_ok()),
+        || {
+            format!(
+                "{what} {:?} needs nonempty rows and columns within i32",
+                d.shape
+            )
+        },
+    )
+}
+
+/// Padded window grid shared by window partition and unpartition; returns the window count.
+#[allow(clippy::too_many_arguments)]
+fn window_grid(
+    h: usize,
+    w: usize,
+    hp: usize,
+    wp: usize,
+    h_sp: usize,
+    w_sp: usize,
+    shift_h: usize,
+    shift_w: usize,
+) -> Result<usize, String> {
+    ensure(
+        h > 0
+            && w > 0
+            && h_sp > 0
+            && w_sp > 0
+            && hp >= h
+            && wp >= w
+            && hp.is_multiple_of(h_sp)
+            && wp.is_multiple_of(w_sp)
+            && shift_h < h_sp
+            && shift_w < w_sp,
+        || {
+            format!(
+                "window grid {h}x{w} padded to {hp}x{wp} with {h_sp}x{w_sp} windows and shift {shift_h}x{shift_w}"
+            )
+        },
+    )?;
+    prod(&[hp / h_sp, wp / w_sp]).ok_or_else(|| "window count overflows".to_owned())
+}
 fn check_operands(
     node: &OpNode,
     kernel_id: &str,
     ins: &[&TensorDesc],
     outs: &[&TensorDesc],
     has_workspace: bool,
+    ulysses_rank: UlyssesRankConfig,
 ) -> Result<(), String> {
     match &node.op {
         OpKind::RmsNorm { weight, .. } | OpKind::LayerNorm { weight, .. } => {
@@ -261,24 +537,70 @@ fn check_operands(
             })?;
             check_weights(&[weight.as_ref(), bias.as_ref()], x.dtype, channels)
         }
+        OpKind::Modulate {
+            norm_kind,
+            weight,
+            bias,
+            zero_centered,
+            ..
+        } => {
+            ensure(matches!(ins.len(), 2 | 3) && outs.len() == 1, || {
+                format!(
+                    "modulate expects 2 ([x, scale]) or 3 ([x, shift, scale]) inputs and 1 output, got {} and {}",
+                    ins.len(),
+                    outs.len()
+                )
+            })?;
+            same(ins[0], outs[0], "modulate output")?;
+            let (shift_opt, scale) = if ins.len() == 3 {
+                (Some(ins[1]), ins[2])
+            } else {
+                (None, ins[1])
+            };
+            if let Some(shift) = shift_opt {
+                same(shift, scale, "modulate scale vs shift")?;
+            }
+            let dim = *ins[0].shape.last().ok_or("rank-0 input")?;
+            ensure(dim > 0, || "modulate input has zero last dim".to_owned())?;
+            ensure(valid_mod_param_dtype(ins[0].dtype, scale.dtype), || {
+                format!(
+                    "modulate parameter dtype {} incompatible with activation {}",
+                    scale.dtype, ins[0].dtype
+                )
+            })?;
+            validate_mod_param_shape(&ins[0].shape, &scale.shape, false)?;
+            ensure(*norm_kind == NormKind::LayerNorm || bias.is_none(), || {
+                "RmsNorm modulate does not accept a norm bias".to_owned()
+            })?;
+            let needs_f32_ws = scale.dtype != ins[0].dtype
+                || shift_opt.is_none()
+                || *zero_centered
+                || ins[0].dtype == DType::F32;
+            ensure(!needs_f32_ws || has_workspace, || {
+                "F32-parameter / scale-only / zero-centered / F32 modulate needs a workspace"
+                    .to_owned()
+            })?;
+            check_weights(&[weight.as_ref(), bias.as_ref()], ins[0].dtype, dim)
+        }
         OpKind::Linear {
             in_features,
             out_features,
             weight,
             bias,
-        }
-        | OpKind::ModulateLinear {
-            in_features,
-            out_features,
-            weight,
-            bias,
-            ..
         } => {
-            let modulate = matches!(node.op, OpKind::ModulateLinear { .. });
-            arity(ins, outs, if modulate { 3 } else { 1 }, 1)?;
+            arity(ins, outs, 1, 1)?;
             let (x, y) = (ins[0], outs[0]);
             let (k, n) = (*in_features as u64, *out_features as u64);
-            let rows = numel(x)? / k.max(1);
+            let rows = x
+                .shape
+                .split_last()
+                .ok_or_else(|| "linear input must be at least 1D".to_owned())?
+                .1
+                .iter()
+                .try_fold(1u64, |acc, &d| {
+                    acc.checked_mul(d as u64)
+                        .ok_or_else(|| format!("shape overflow in {:?}", x.shape))
+                })?;
             ensure(
                 x.shape.last() == Some(in_features)
                     && y.shape.last() == Some(out_features)
@@ -291,22 +613,122 @@ fn check_operands(
                     )
                 },
             )?;
-            if modulate {
-                same(ins[1], ins[2], "modulate scale vs shift")?;
-                let mod_rows = numel(ins[1])? / k.max(1);
-                ensure(
-                    ins[1].dtype == x.dtype
-                        && numel(ins[1])? == mod_rows * k
-                        && mod_rows > 0
-                        && rows % mod_rows == 0,
-                    || format!("shift {:?} does not tile {rows} rows of {k}", ins[1].shape),
-                )?;
-                ensure(has_workspace, || {
-                    "modulate_linear needs a workspace".to_owned()
-                })?;
+            match quant_gemm_encoding(kernel_id) {
+                Some(enc) => check_quant_weight(
+                    kernel_id,
+                    enc,
+                    weight,
+                    rows,
+                    *out_features,
+                    *in_features,
+                    has_workspace,
+                )?,
+                None => check_weight(weight, x.dtype, in_features * out_features)?,
             }
-            check_weight(weight, x.dtype, in_features * out_features)?;
             check_weights(&[bias.as_ref()], x.dtype, *out_features)
+        }
+        OpKind::ModulateLinear {
+            in_features,
+            out_features,
+            norm_kind,
+            norm_weight,
+            zero_centered,
+            weight,
+            bias,
+            ..
+        } => {
+            ensure(matches!(ins.len(), 2 | 3) && outs.len() == 1, || {
+                format!(
+                    "modulate_linear expects 2 or 3 inputs and 1 output, got {} and {}",
+                    ins.len(),
+                    outs.len()
+                )
+            })?;
+            let (x, y) = (ins[0], outs[0]);
+            let (k, n) = (*in_features as u64, *out_features as u64);
+            let rows = x
+                .shape
+                .split_last()
+                .ok_or_else(|| "modulate_linear input must be at least 1D".to_owned())?
+                .1
+                .iter()
+                .try_fold(1u64, |acc, &d| {
+                    acc.checked_mul(d as u64)
+                        .ok_or_else(|| format!("shape overflow in {:?}", x.shape))
+                })?;
+            ensure(
+                x.shape.last() == Some(in_features)
+                    && y.shape.last() == Some(out_features)
+                    && x.dtype == y.dtype
+                    && numel(y)? == rows * n,
+                || {
+                    format!(
+                        "modulate_linear {k}->{n} does not map {:?} to {:?}",
+                        x.shape, y.shape
+                    )
+                },
+            )?;
+            let (shift_opt, scale) = if ins.len() == 3 {
+                (Some(ins[1]), ins[2])
+            } else {
+                (None, ins[1])
+            };
+            if let Some(shift) = shift_opt {
+                same(shift, scale, "modulate scale vs shift")?;
+            }
+            ensure(valid_mod_param_dtype(x.dtype, scale.dtype), || {
+                format!(
+                    "modulate_linear parameter dtype {} incompatible with activation {}",
+                    scale.dtype, x.dtype
+                )
+            })?;
+            validate_mod_param_shape(&x.shape, &scale.shape, false)?;
+            ensure(has_workspace, || {
+                "modulate_linear needs a workspace".to_owned()
+            })?;
+            check_weights(&[norm_weight.as_ref()], x.dtype, *in_features)?;
+            if kernel_id == "cuda_backend::modulate_linear_int8" {
+                ensure(*norm_kind == NormKind::RmsNorm, || {
+                    "rms_norm_adaln_quantize_int8 requires NormKind::RmsNorm".to_owned()
+                })?;
+                ensure(
+                    shift_opt.is_some() && !*zero_centered && scale.dtype == x.dtype,
+                    || "modulate_linear_int8 fused path requires BF16 shift/scale and plain norm weight".to_owned(),
+                )?;
+                check_quant_weight(
+                    kernel_id,
+                    WeightEncoding::Int8,
+                    weight,
+                    rows,
+                    *out_features,
+                    *in_features,
+                    has_workspace,
+                )?;
+            } else {
+                check_weight(weight, x.dtype, in_features * out_features)?;
+            }
+            check_weights(&[bias.as_ref()], x.dtype, *out_features)
+        }
+        OpKind::GateResidual { mode } => {
+            arity(ins, outs, 3, 1)?;
+            same(ins[0], ins[1], "gate_residual y vs x")?;
+            same(ins[0], outs[0], "gate_residual output")?;
+            let dim = *ins[0].shape.last().ok_or("rank-0 input")?;
+            ensure(dim > 0, || "gate_residual input has zero last dim".to_owned())?;
+            ensure(valid_mod_param_dtype(ins[0].dtype, ins[2].dtype), || {
+                format!(
+                    "gate_residual gate dtype {} incompatible with activation {}",
+                    ins[2].dtype, ins[0].dtype
+                )
+            })?;
+            let bcast = validate_mod_param_shape(&ins[0].shape, &ins[2].shape, true)?;
+            let needs_ws = *mode == GateMode::Sigmoid
+                || ins[2].dtype != ins[0].dtype
+                || ins[0].dtype == DType::F32
+                || bcast == ModBroadcast::Scalar;
+            ensure(!needs_ws || has_workspace, || {
+                "F32/scalar/sigmoid gate_residual needs an F32 workspace".to_owned()
+            })
         }
         OpKind::Attention(p) => {
             arity(ins, outs, 3, 1)?;
@@ -317,16 +739,15 @@ fn check_operands(
             ensure(ins[1].dtype == ins[0].dtype, || {
                 "q and k/v dtypes differ".to_owned()
             })?;
-            ensure((h, hd, kb, khd) == (p.heads, p.head_dim, b, hd), || {
-                format!(
-                    "q {:?} / k {:?} disagree with {p:?}",
-                    ins[0].shape, ins[1].shape
-                )
-            })?;
-            // The kernels take one head count and index K/V with it: no grouped-query attention.
-            ensure(kh == p.heads && p.kv_heads == p.heads, || {
-                format!("kv_heads {kh} != heads {} (GQA) is not supported", p.heads)
-            })?;
+            ensure(
+                p.heads > 0 && p.kv_heads > 0 && (h, kh, hd, kb, khd) == (p.heads, p.kv_heads, p.head_dim, b, hd),
+                || {
+                    format!(
+                        "q {:?} / k {:?} disagree with {p:?}",
+                        ins[0].shape, ins[1].shape
+                    )
+                },
+            )?;
             let causal = kernel_id.contains("causal");
             ensure(
                 matches!(
@@ -335,16 +756,187 @@ fn check_operands(
                 ),
                 || format!("mask {:?} does not match this kernel", p.mask),
             )?;
+            if kernel_id.starts_with("cudnn_sdpa") {
+                ensure(p.heads.is_multiple_of(p.kv_heads), || {
+                    format!(
+                        "heads {} not divisible by kv_heads {} (invalid GQA)",
+                        p.heads, p.kv_heads
+                    )
+                })?;
+                ensure(hd > 0 && hd <= 256, || {
+                    format!("head_dim {hd} exceeds {kernel_id} limit 256")
+                })?;
+            } else if matches!(
+                kernel_id,
+                "cuda_backend::single_head_sdpa_tiled_bf16"
+                    | "cuda_backend::single_head_sdpa_tiled_f16"
+            ) {
+                ensure(p.heads == 1 && p.kv_heads == 1 && p.mask == AttentionMask::Dense, || {
+                    format!(
+                        "{kernel_id} requires single-head dense attention (h=1, kv_h=1, Dense) for head_dim={hd}, got h={}, kv_h={}, mask={:?}",
+                        p.heads, p.kv_heads, p.mask
+                    )
+                })?;
+                ensure(hd > 256 && hd <= 4096, || {
+                    format!("head_dim {hd} outside {kernel_id} range (256, 4096]")
+                })?;
+                ensure(has_workspace, || {
+                    format!("{kernel_id} needs an F32 score-tile workspace")
+                })?;
+            } else {
+                ensure(kh == p.heads && p.kv_heads == p.heads, || {
+                    format!(
+                        "kv_heads {kh} != heads {} (GQA) is not supported by {kernel_id}",
+                        p.heads
+                    )
+                })?;
+                ensure(
+                    !kernel_id.starts_with("flash_attention") || hd == 128,
+                    || format!("head_dim {hd} != 128"),
+                )?;
+                // `attention_int8_mma` is built for head_dim 64, 128 and 256 only.
+                ensure(
+                    kernel_id != "attention_int8_mma"
+                        || (has_workspace && matches!(hd, 64 | 128 | 256)),
+                    || format!("int8 attention needs a workspace and head_dim 64/128/256, got {hd}"),
+                )?;
+            }
+            if node.sequence_parallel && ulysses_rank.is_distributed() {
+                ensure(b == 1, || {
+                    format!("Ulysses sequence-parallel attention requires batch=1, got {b}")
+                })?;
+                ensure(
+                    ins[0].dtype.byte_size() == 2 && matches!(ins[0].dtype, DType::Bf16 | DType::Fp16),
+                    || {
+                        format!(
+                            "Ulysses sequence-parallel attention requires BF16 or FP16, got {}",
+                            ins[0].dtype
+                        )
+                    },
+                )?;
+                ensure(p.kv_heads == p.heads, || {
+                    format!(
+                        "Ulysses sequence-parallel attention does not support GQA (heads={}, kv_heads={})",
+                        p.heads, p.kv_heads
+                    )
+                })?;
+                let (gq, gkv) = node
+                    .ulysses_meta
+                    .map_or((None, None), |m| (Some(m.global_seq_q), Some(m.global_seq_kv)));
+                UlyssesShardPlan::from_local_attention_with_global(
+                    ulysses_rank,
+                    ins[0].shape[1],
+                    ins[1].shape[1],
+                    gq,
+                    gkv,
+                    p.heads,
+                    p.kv_heads,
+                    p.head_dim,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        }
+        OpKind::MaskedAttention { params: p, extra } => {
+            let expected_ins = 3
+                + usize::from(extra.key_len_input.is_some())
+                + usize::from(extra.bias_input.is_some());
+            arity(ins, outs, expected_ins, 1)?;
+            let [b, sq, h, hd] = bshd(ins[0], "q")?;
+            let [kb, sk, kh, khd] = bshd(ins[1], "k")?;
+            same(ins[1], ins[2], "v vs k")?;
+            same(ins[0], outs[0], "masked_attention output vs q")?;
+            ensure(ins[1].dtype == ins[0].dtype, || {
+                "q and k/v dtypes differ".to_owned()
+            })?;
             ensure(
-                !kernel_id.starts_with("flash_attention") || hd == 128,
-                || format!("head_dim {hd} != 128"),
+                p.heads > 0
+                    && p.kv_heads > 0
+                    && p.heads.is_multiple_of(p.kv_heads)
+                    && (h, kh, hd, kb, khd) == (p.heads, p.kv_heads, p.head_dim, b, hd),
+                || {
+                    format!(
+                        "masked_attention q {:?} / k {:?} disagree with {p:?}",
+                        ins[0].shape, ins[1].shape
+                    )
+                },
             )?;
-            // `attention_int8_mma` is built for head_dim 64, 128 and 256 only.
+            ensure(has_workspace, || {
+                format!("{kernel_id} needs an F32 masked score workspace")
+            })?;
+            if let Some(kl_idx) = extra.key_len_input {
+                ensure(kl_idx < ins.len(), || {
+                    format!("key_len_input index {kl_idx} out of bounds for {}", ins.len())
+                })?;
+                let kl = ins[kl_idx];
+                ensure(
+                    matches!(kl.dtype, DType::I64 | DType::I32)
+                        && (kl.shape.is_empty() || kl.shape == [1] || kl.shape == [b]),
+                    || {
+                        format!(
+                            "masked_attention key_len must be I64/I32 with shape [], [1], or [{b}], got {:?} {}",
+                            kl.shape, kl.dtype
+                        )
+                    },
+                )?;
+            }
+            if let Some((b_idx, b_kind)) = extra.bias_input {
+                ensure(b_idx < ins.len(), || {
+                    format!("bias_input index {b_idx} out of bounds for {}", ins.len())
+                })?;
+                let bd = ins[b_idx];
+                ensure(
+                    matches!(bd.dtype, DType::F32 | DType::Bf16 | DType::Fp16),
+                    || format!("masked_attention bias dtype {} must be float", bd.dtype),
+                )?;
+                match b_kind {
+                    crate::exec::graph::AttnBiasKind::Key => {
+                        let _ = (sq, sk);
+                        ensure(
+                            !bd.shape.is_empty() && bd.shape.len() <= 4,
+                            || format!("Bias::Key rank must be 1..=4, got {:?}", bd.shape),
+                        )?;
+                    }
+                    crate::exec::graph::AttnBiasKind::Segment => {
+                        let nq = extra.q_segments.len();
+                        let nk = extra.k_segments.len();
+                        ensure(
+                            nq > 0
+                                && nk > 0
+                                && bd.shape.len() >= 2
+                                && bd.shape.len() <= 4
+                                && bd.shape[bd.shape.len() - 2] == nq
+                                && bd.shape[bd.shape.len() - 1] == nk,
+                            || {
+                                format!(
+                                    "Bias::Segment expects trailing [{nq}, {nk}], got {:?}",
+                                    bd.shape
+                                )
+                            },
+                        )?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        OpKind::TimestepEmbedding { dim, .. } => {
+            arity(ins, outs, 1, 1)?;
+            ensure(*dim > 0, || "timestep_embedding dim must be > 0".to_owned())?;
             ensure(
-                kernel_id != "attention_int8_mma"
-                    || (has_workspace && matches!(hd, 64 | 128 | 256)),
-                || format!("int8 attention needs a workspace and head_dim 64/128/256, got {hd}"),
+                matches!(ins[0].dtype, DType::F32 | DType::Bf16 | DType::Fp16)
+                    && outs[0].dtype == ins[0].dtype
+                    && outs[0].shape.last() == Some(dim),
+                || {
+                    format!(
+                        "timestep_embedding {:?} ({}) -> {:?} ({}) incompatible with dim={dim}",
+                        ins[0].shape, ins[0].dtype, outs[0].shape, outs[0].dtype
+                    )
+                },
             )
+        }
+        OpKind::Tap { .. } => {
+            arity(ins, outs, 1, 1)?;
+            same(ins[0], outs[0], "tap output")
         }
         OpKind::RoPE { head_dim, .. } => {
             arity(ins, outs, 3, 1)?;
@@ -468,6 +1060,23 @@ fn check_operands(
             check_weight(weight, x.dtype, out_channels * per_out)?;
             check_weights(&[bias.as_ref()], x.dtype, *out_channels)
         }
+        OpKind::Elementwise(ElementwiseOp::ScaleBy) => {
+            arity(ins, outs, 2, 1)?;
+            same(ins[0], outs[0], "scale_by output")?;
+            let n = numel(ins[0])?;
+            ensure(n > 0 && i32::try_from(n).is_ok(), || {
+                format!("scale_by element count {n} must be in 1..=i32::MAX")
+            })?;
+            ensure(
+                ins[1].numel().ok() == Some(1) && ins[1].dtype == ins[0].dtype,
+                || {
+                    format!(
+                        "scale_by scalar must be 1-element {}, got {:?} {}",
+                        ins[0].dtype, ins[1].shape, ins[1].dtype
+                    )
+                },
+            )
+        }
         OpKind::Elementwise(ElementwiseOp::Add | ElementwiseOp::Sub | ElementwiseOp::Mul) => {
             arity(ins, outs, 2, 1)?;
             // The kernels read both operands with the output's element count: no broadcast.
@@ -478,6 +1087,14 @@ fn check_operands(
                 "elementwise operand b (broadcast is not supported)",
             )
         }
+        OpKind::Elementwise(ElementwiseOp::Clamp { min, max }) => {
+            arity(ins, outs, 1, 1)?;
+            let (lo, hi) = (min.to_f32(), max.to_f32());
+            ensure(lo.is_finite() && hi.is_finite() && lo <= hi, || {
+                format!("clamp requires finite min <= max, got [{lo}, {hi}]")
+            })?;
+            same(ins[0], outs[0], "clamp output")
+        }
         OpKind::Elementwise(_) | OpKind::AllToAll { .. } => {
             arity(ins, outs, 1, 1)?;
             if let OpKind::AllToAll { world_size, .. } = node.op {
@@ -486,6 +1103,144 @@ fn check_operands(
                 })?;
             }
             same(ins[0], outs[0], "output")
+        }
+        OpKind::QuickGelu => {
+            arity(ins, outs, 1, 1)?;
+            same(ins[0], outs[0], "quick_gelu output")?;
+            ensure(has_workspace, || {
+                "quick_gelu needs a gate workspace".to_owned()
+            })
+        }
+        OpKind::Expand { target_shape } => {
+            arity(ins, outs, 1, 1)?;
+            let (x, y) = (ins[0], outs[0]);
+            ensure(
+                y.shape == *target_shape && y.dtype == x.dtype && x.shape.len() <= y.shape.len(),
+                || format!("expand {:?} -> {:?} ({:?})", x.shape, y.shape, target_shape),
+            )?;
+            let pad = y.shape.len() - x.shape.len();
+            for (idx, &xd) in x.shape.iter().enumerate() {
+                let yd = y.shape[pad + idx];
+                ensure(xd == yd || xd == 1, || {
+                    format!("expand axis {idx}: dim {xd} cannot broadcast to {yd}")
+                })?;
+            }
+            ensure(matches!(x.dtype.byte_size(), 1 | 2 | 4 | 8), || {
+                format!("expand unsupported dtype {}", x.dtype)
+            })
+        }
+        OpKind::ScaleBy => {
+            arity(ins, outs, 2, 1)?;
+            same(ins[0], outs[0], "scale_by output")?;
+            ensure(
+                ins[1].numel().ok() == Some(1)
+                    && (ins[1].dtype == ins[0].dtype || ins[1].dtype == DType::F32),
+                || format!(
+                    "scale_by scalar must be 1-element float matching activation or F32, got {:?} {} for {}",
+                    ins[1].shape, ins[1].dtype, ins[0].dtype
+                ),
+            )?;
+            ensure(has_workspace, || "scale_by needs a workspace".to_owned())
+        }
+        OpKind::ShardSequence { axis, global_len } => {
+            arity(ins, outs, 1, 1)?;
+            let (x, y) = (ins[0], outs[0]);
+            let non_axis_ok = x.dtype == y.dtype
+                && x.shape.len() == y.shape.len()
+                && *axis < x.shape.len()
+                && x.shape
+                    .iter()
+                    .zip(&y.shape)
+                    .enumerate()
+                    .all(|(d, (&a, &b))| d == *axis || a == b);
+            let ws = ulysses_rank.world_size.max(1);
+            let expected_out = if ws > 1 {
+                global_len.div_ceil(ws)
+            } else {
+                x.shape.get(*axis).copied().unwrap_or(0)
+            };
+            ensure(
+                non_axis_ok
+                    && *global_len > 0
+                    && x.shape[*axis] >= *global_len
+                    && y.shape[*axis] == expected_out,
+                || format!(
+                    "shard_sequence axis={axis} global_len={global_len} world_size={ws} incompatible with {:?} -> {:?}",
+                    x.shape, y.shape
+                ),
+            )
+        }
+        OpKind::GatherSequence { axis, global_len } => {
+            arity(ins, outs, 1, 1)?;
+            let (x, y) = (ins[0], outs[0]);
+            let non_axis_ok = x.dtype == y.dtype
+                && x.shape.len() == y.shape.len()
+                && *axis < x.shape.len()
+                && x.shape
+                    .iter()
+                    .zip(&y.shape)
+                    .enumerate()
+                    .all(|(d, (&a, &b))| d == *axis || a == b);
+            let ws = ulysses_rank.world_size.max(1);
+            let expected_in = if ws > 1 {
+                global_len.div_ceil(ws)
+            } else {
+                *global_len
+            };
+            ensure(
+                non_axis_ok
+                    && *global_len > 0
+                    && x.shape[*axis] >= expected_in
+                    && y.shape[*axis] == *global_len,
+                || format!(
+                    "gather_sequence axis={axis} global_len={global_len} world_size={ws} incompatible with {:?} -> {:?}",
+                    x.shape, y.shape
+                ),
+            )
+        }
+        OpKind::Moe {
+            experts,
+            top_k,
+            shared,
+            in_features,
+            hidden,
+            router,
+            router_weight,
+            router_bias,
+            expert_weights,
+            shared_weights,
+            ..
+        } => {
+            arity(ins, outs, 1, 1)?;
+            same(ins[0], outs[0], "moe output")?;
+            let dim = *ins[0].shape.last().ok_or("moe input rank 0")?;
+            ensure(
+                ins[0].shape.len() >= 2
+                    && dim > 0
+                    && *in_features == dim
+                    && *experts > 0
+                    && *top_k > 0
+                    && *top_k <= *experts
+                    && *hidden > 0
+                    && expert_weights.len() == *experts
+                    && shared_weights.len() == *shared,
+                || format!(
+                    "invalid moe geometry experts={experts}, top_k={top_k}, in_features={in_features}, hidden={hidden}, dim={dim}"
+                ),
+            )?;
+            ensure(has_workspace, || "moe needs a workspace".to_owned())?;
+            check_weight(router_weight, router.dtype, experts * dim)?;
+            if let Some(rb) = router_bias {
+                check_weight(rb, router.dtype, *experts)?;
+            }
+            for ew in expert_weights.iter().chain(shared_weights.iter()) {
+                if let Some(g) = &ew.gate_proj {
+                    check_weight(g, ins[0].dtype, hidden * dim)?;
+                }
+                check_weight(&ew.up_proj, ins[0].dtype, hidden * dim)?;
+                check_weight(&ew.down_proj, ins[0].dtype, dim * hidden)?;
+            }
+            Ok(())
         }
         OpKind::Cast { target } => {
             arity(ins, outs, 1, 1)?;
@@ -506,9 +1261,497 @@ fn check_operands(
                 )
             })
         }
+        OpKind::Pad { pads } => {
+            arity(ins, outs, 1, 1)?;
+            ensure(!pads.is_empty() && pads.len() == ins[0].shape.len(), || {
+                format!("pad {:?} does not match input {:?}", pads, ins[0].shape)
+            })?;
+            let expect: Option<Vec<usize>> = ins[0]
+                .shape
+                .iter()
+                .zip(pads.iter())
+                .map(|(&d, &(b, a))| d.checked_add(b)?.checked_add(a))
+                .collect();
+            shaped(outs[0], expect.as_deref(), ins[0].dtype, "pad output")
+        }
+        OpKind::UpsampleNearest2x => {
+            arity(ins, outs, 1, 1)?;
+            let [b, c, h, w] = nchw(ins[0], "upsample_nearest_2x input")?;
+            nchw(outs[0], "upsample_nearest_2x output")?;
+            ensure(
+                b > 0
+                    && c > 0
+                    && h > 0
+                    && w > 0
+                    && matches!(ins[0].dtype.byte_size(), 1 | 2 | 4 | 8),
+                || {
+                    format!(
+                        "upsample_nearest_2x invalid input {:?} {}",
+                        ins[0].shape, ins[0].dtype
+                    )
+                },
+            )?;
+            let expect = h
+                .checked_mul(2)
+                .zip(w.checked_mul(2))
+                .map(|(h2, w2)| [b, c, h2, w2]);
+            shaped(
+                outs[0],
+                expect.as_ref().map(|e| &e[..]),
+                ins[0].dtype,
+                "upsample_nearest_2x output",
+            )
+        }
+        OpKind::WeightConst { weight } => {
+            arity(ins, outs, 0, 1)?;
+            // The launch copies the output's bytes straight from the weight.
+            check_weight(
+                weight,
+                outs[0].dtype,
+                outs[0].numel().map_err(|e| e.to_string())?,
+            )
+        }
+        OpKind::Permute { dims: order } => {
+            arity(ins, outs, 1, 1)?;
+            let (x, y) = (ins[0], outs[0]);
+            let rank = x.shape.len();
+            let mut seen = [false; 6];
+            ensure(
+                rank <= 6
+                    && order.len() == rank
+                    && order
+                        .iter()
+                        .all(|&d| d < rank && !std::mem::replace(&mut seen[d], true)),
+                || {
+                    format!(
+                        "permute {order:?} of a rank-{rank} input (copy_strided runs rank <= 6)"
+                    )
+                },
+            )?;
+            let expect: Vec<usize> = order.iter().map(|&d| x.shape[d]).collect();
+            shaped(y, Some(&expect), x.dtype, "permute output")?;
+            ensure(matches!(x.dtype.byte_size(), 1 | 2 | 4 | 8), || {
+                format!("copy_strided does not move {}", x.dtype)
+            })
+        }
+        OpKind::PixelShuffle { factor } => {
+            arity(ins, outs, 1, 1)?;
+            let [b, c, h, w] = nchw(ins[0], "pixel_shuffle input")?;
+            nchw(outs[0], "pixel_shuffle output")?;
+            let r = *factor;
+            let expect = r
+                .checked_mul(r)
+                .filter(|&r2| r2 > 0 && c.is_multiple_of(r2))
+                .and_then(|r2| Some([b, c / r2, h.checked_mul(r)?, w.checked_mul(r)?]));
+            shaped(
+                outs[0],
+                expect.as_ref().map(|e| &e[..]),
+                ins[0].dtype,
+                "pixel_shuffle output",
+            )
+        }
+        OpKind::Pad2d {
+            pad_bottom,
+            pad_right,
+        } => {
+            arity(ins, outs, 1, 1)?;
+            let [b, c, h, w] = nchw(ins[0], "pad_2d input")?;
+            nchw(outs[0], "pad_2d output")?;
+            let expect = h
+                .checked_add(*pad_bottom)
+                .zip(w.checked_add(*pad_right))
+                .map(|(h, w)| [b, c, h, w]);
+            shaped(
+                outs[0],
+                expect.as_ref().map(|e| &e[..]),
+                ins[0].dtype,
+                "pad_2d output",
+            )
+        }
+        OpKind::BatchNorm2d {
+            weight,
+            bias,
+            running_mean,
+            running_var,
+            ..
+        } => {
+            arity(ins, outs, 1, 1)?;
+            let [_, c, _, _] = nchw(ins[0], "batch_norm input")?;
+            same(ins[0], outs[0], "batch_norm output")?;
+            // The kernels read all four `[C]` parameters as `*const f32`.
+            [weight, bias, running_mean, running_var]
+                .into_iter()
+                .try_for_each(|p| check_weight(p, DType::F32, c))
+        }
+        OpKind::AdaptiveAvgPool2d => {
+            arity(ins, outs, 1, 1)?;
+            let [b, c, _, _] = nchw(ins[0], "pool input")?;
+            nchw(outs[0], "pool output")?;
+            shaped(outs[0], Some(&[b, c, 1, 1]), ins[0].dtype, "pool output")
+        }
+        OpKind::Interpolate2dBilinear { out_h, out_w, .. } => {
+            arity(ins, outs, 1, 1)?;
+            let [b, c, _, _] = nchw(ins[0], "interpolate input")?;
+            nchw(outs[0], "interpolate output")?;
+            let expect = [b, c, *out_h, *out_w];
+            ensure(*out_h > 0 && *out_w > 0, || {
+                "empty interpolate target".to_owned()
+            })?;
+            shaped(outs[0], Some(&expect), ins[0].dtype, "interpolate output")
+        }
+        OpKind::WindowPartitionShift {
+            h,
+            w,
+            hp,
+            wp,
+            h_sp,
+            w_sp,
+            shift_h,
+            shift_w,
+        } => {
+            arity(ins, outs, 1, 1)?;
+            let [b, l, c] = dims::<3>(ins[0], "window_partition input")?;
+            let nw = window_grid(*h, *w, *hp, *wp, *h_sp, *w_sp, *shift_h, *shift_w)?;
+            ensure(Some(l) == h.checked_mul(*w), || {
+                format!("window_partition input has {l} tokens, not {h}x{w}")
+            })?;
+            let expect = b
+                .checked_mul(nw)
+                .zip(h_sp.checked_mul(*w_sp))
+                .map(|(bw, n)| [bw, n, c]);
+            shaped(
+                outs[0],
+                expect.as_ref().map(|e| &e[..]),
+                ins[0].dtype,
+                "window_partition output",
+            )
+        }
+        OpKind::WindowAttention {
+            num_heads,
+            h_sp,
+            w_sp,
+            hp,
+            wp,
+            shift_h,
+            shift_w,
+            ..
+        } => {
+            ensure(matches!(ins.len(), 1 | 2) && outs.len() == 1, || {
+                format!(
+                    "window_attention takes qkv and an optional bias table, got {} inputs",
+                    ins.len()
+                )
+            })?;
+            let [b_win, n, c3] = dims::<3>(ins[0], "window_attention qkv")?;
+            let (heads, c) = (*num_heads, c3 / 3);
+            ensure(
+                *h_sp > 0
+                    && *w_sp > 0
+                    && hp >= h_sp
+                    && wp >= w_sp
+                    && hp.is_multiple_of(*h_sp)
+                    && wp.is_multiple_of(*w_sp)
+                    && Some(n) == h_sp.checked_mul(*w_sp),
+                || {
+                    format!(
+                        "qkv {:?} does not hold {h_sp}x{w_sp} windows of a {hp}x{wp} grid",
+                        ins[0].shape
+                    )
+                },
+            )?;
+            // The kernel keeps one head's row in registers: head_dim <= 256.
+            ensure(
+                c3.is_multiple_of(3)
+                    && heads > 0
+                    && c > 0
+                    && c.is_multiple_of(heads)
+                    && c / heads <= 256,
+                || format!("qkv width {c3} does not split into 3 x {heads} heads of <= 256"),
+            )?;
+            let nw = (hp / h_sp) * (wp / w_sp);
+            ensure(
+                (*shift_h == 0 && *shift_w == 0) || b_win.is_multiple_of(nw),
+                || format!("shifted window batch {b_win} is not a multiple of {nw} windows"),
+            )?;
+            if let Some(table) = ins.get(1) {
+                let rows = (2 * h_sp - 1) * (2 * w_sp - 1);
+                shaped(
+                    table,
+                    Some(&[rows, heads]),
+                    DType::F32,
+                    "relative position bias table",
+                )?;
+            }
+            shaped(
+                outs[0],
+                Some(&[b_win, n, c]),
+                ins[0].dtype,
+                "window_attention output",
+            )
+        }
+        OpKind::WindowUnpartitionUnshift {
+            batch,
+            h,
+            w,
+            hp,
+            wp,
+            h_sp,
+            w_sp,
+            shift_h,
+            shift_w,
+        } => {
+            arity(ins, outs, 1, 1)?;
+            let [bn, n, c] = dims::<3>(ins[0], "window_unpartition input")?;
+            let nw = window_grid(*h, *w, *hp, *wp, *h_sp, *w_sp, *shift_h, *shift_w)?;
+            ensure(
+                Some(bn) == batch.checked_mul(nw) && n == h_sp * w_sp,
+                || {
+                    format!(
+                        "window_unpartition input {:?} is not {batch} x {nw} windows of {h_sp}x{w_sp}",
+                        ins[0].shape
+                    )
+                },
+            )?;
+            let expect = h.checked_mul(*w).map(|hw| [*batch, hw, c]);
+            shaped(
+                outs[0],
+                expect.as_ref().map(|e| &e[..]),
+                ins[0].dtype,
+                "window_unpartition output",
+            )
+        }
+        OpKind::DeformConv2d {
+            in_channels,
+            out_channels,
+            kernel,
+            stride,
+            padding,
+            dilation,
+            groups,
+            has_mask,
+            weight,
+            bias,
+        } => {
+            arity(ins, outs, if *has_mask { 3 } else { 2 }, 1)?;
+            ensure(*groups == 1, || {
+                format!("grouped deform_conv2d (groups={groups})")
+            })?;
+            ensure(has_workspace, || {
+                "deform_conv2d needs a workspace".to_owned()
+            })?;
+            let (x, off, y) = (ins[0], ins[1], outs[0]);
+            let [b, c_in, h, w] = nchw(x, "deform_conv2d input")?;
+            let [yb, c_out, h_out, w_out] = nchw(y, "deform_conv2d output")?;
+            let out_dim = |i: usize, input: usize| {
+                let span = dilation[i]
+                    .checked_mul(kernel[i].checked_sub(1)?)?
+                    .checked_add(1)?;
+                (dilation[i] > 0).then(|| conv_dim(input, span, stride[i], padding[i]))?
+            };
+            ensure(
+                (yb, c_in, c_out) == (b, *in_channels, *out_channels)
+                    && y.dtype == x.dtype
+                    && out_dim(0, h) == Some(h_out)
+                    && out_dim(1, w) == Some(w_out),
+                || {
+                    format!(
+                        "deform_conv2d {:?} -> {:?} disagrees with its geometry",
+                        x.shape, y.shape
+                    )
+                },
+            )?;
+            nchw(off, "deform_conv2d offset")?;
+            let k_area = kernel[0] * kernel[1];
+            let groups_of = |ch: usize| (k_area > 0).then(|| ch / (2 * k_area));
+            let og = groups_of(off.shape[1]).filter(|&og| og > 0 && c_in.is_multiple_of(og));
+            let Some(og) = og else {
+                return Err(format!(
+                    "offset {:?} does not hold 2 x kh x kw per offset group",
+                    off.shape
+                ));
+            };
+            shaped(
+                off,
+                Some(&[b, 2 * og * k_area, h_out, w_out]),
+                x.dtype,
+                "deform_conv2d offset",
+            )?;
+            if *has_mask {
+                nchw(ins[2], "deform_conv2d mask")?;
+                shaped(
+                    ins[2],
+                    Some(&[b, og * k_area, h_out, w_out]),
+                    x.dtype,
+                    "deform_conv2d mask",
+                )?;
+            }
+            check_weight(weight, x.dtype, c_out * c_in * k_area)?;
+            check_weights(&[bias.as_ref()], x.dtype, c_out)
+        }
+        OpKind::MulSpatialGate => {
+            arity(ins, outs, 2, 1)?;
+            let [b, _, h, w] = nchw(ins[0], "spatial gate input")?;
+            nchw(ins[1], "spatial gate")?;
+            shaped(ins[1], Some(&[b, 1, h, w]), ins[0].dtype, "spatial gate")?;
+            same(ins[0], outs[0], "spatial gate output")
+        }
+        OpKind::L2NormalizeRows { .. } => {
+            arity(ins, outs, 1, 1)?;
+            f32_rows(ins[0], "l2_normalize input")?;
+            same(ins[0], outs[0], "l2_normalize output")
+        }
+        OpKind::BmmNT => {
+            arity(ins, outs, 2, 1)?;
+            let (a, b) = (ins[0], ins[1]);
+            let r = a.shape.len();
+            ensure(
+                r >= 2
+                    && b.shape.len() == r
+                    && a.shape[..r - 2] == b.shape[..r - 2]
+                    && a.shape[r - 1] == b.shape[r - 1]
+                    && !a.shape.contains(&0)
+                    && !b.shape.contains(&0)
+                    && b.dtype == DType::F32,
+                || {
+                    format!(
+                        "bmm_nt a {:?} {} / b {:?} {}",
+                        a.shape, a.dtype, b.shape, b.dtype
+                    )
+                },
+            )?;
+            let mut expect = a.shape.clone();
+            expect[r - 1] = b.shape[r - 2];
+            shaped(outs[0], Some(&expect), DType::F32, "bmm_nt output")
+        }
+        OpKind::ScaleSoftmaxRows { scales } => {
+            arity(ins, outs, 1, 1)?;
+            let [_, heads, _, _] = dims::<4>(ins[0], "softmax input")?;
+            ensure(
+                matches!(ins[0].layout, Layout::Contiguous | Layout::Bhsd),
+                || {
+                    format!(
+                        "softmax input must be [B, H, R, C], got {:?}",
+                        ins[0].layout
+                    )
+                },
+            )?;
+            f32_rows(ins[0], "softmax input")?;
+            same(ins[0], outs[0], "softmax output")?;
+            // Per-head scales are read as `*const f32`.
+            scales
+                .as_ref()
+                .map_or(Ok(()), |s| check_weight(s, DType::F32, heads))
+        }
+        OpKind::AimGateFuse { .. } => {
+            arity(ins, outs, 4, 1)?;
+            let [b, hw, c] = dims::<3>(ins[0], "AIM attention")?;
+            let [cb, cc, ch, cw] = nchw(ins[1], "AIM conv")?;
+            ensure(
+                (cb, cc) == (b, c)
+                    && ch.checked_mul(cw) == Some(hw)
+                    && ins.iter().all(|d| d.dtype == DType::F32)
+                    && ins[2].numel().ok() == b.checked_mul(c)
+                    && ins[3].numel().ok() == b.checked_mul(hw),
+                || {
+                    let shapes: Vec<_> = ins.iter().map(|d| (&d.shape, d.dtype)).collect();
+                    format!("AIM operands {shapes:?} are not F32 [B,HW,C], [B,C,H,W], B*C, B*HW")
+                },
+            )?;
+            same(ins[0], outs[0], "AIM output")
+        }
+        OpKind::SliceAt { axis, len } => {
+            arity(ins, outs, 2, 1)?;
+            ensure(
+                ins[1].dtype == DType::I64 && ins[1].numel().ok() == Some(1),
+                || {
+                    format!(
+                        "slice_at index must be 1-element I64, got {:?} {}",
+                        ins[1].shape, ins[1].dtype
+                    )
+                },
+            )?;
+            ensure(*axis < ins[0].shape.len() && *len <= ins[0].shape[*axis], || {
+                format!(
+                    "slice_at axis={axis} len={len} out of bounds for {:?}",
+                    ins[0].shape
+                )
+            })?;
+            let mut expect = ins[0].shape.clone();
+            expect[*axis] = *len;
+            shaped(outs[0], Some(&expect), ins[0].dtype, "slice_at output")
+        }
+        OpKind::WriteSlice { axes, const_starts } => {
+            ensure(axes.len() == const_starts.len(), || {
+                "write_slice axes/const_starts length mismatch".to_owned()
+            })?;
+            let bound_count = const_starts.iter().filter(|s| s.is_none()).count();
+            arity(ins, outs, 2 + bound_count, 1)?;
+            same(ins[0], outs[0], "write_slice output")?;
+            let (base, update) = (ins[0], ins[1]);
+            ensure(
+                base.dtype == update.dtype && base.shape.len() == update.shape.len(),
+                || {
+                    format!(
+                        "write_slice base {:?} {} incompatible with update {:?} {}",
+                        base.shape, base.dtype, update.shape, update.dtype
+                    )
+                },
+            )?;
+            let rank = base.shape.len();
+            let mut sliced = vec![false; rank];
+            for (&ax, &st) in axes.iter().zip(const_starts.iter()) {
+                ensure(ax < rank && !std::mem::replace(&mut sliced[ax], true), || {
+                    format!("write_slice invalid or duplicate axis {ax} for rank {rank}")
+                })?;
+                ensure(update.shape[ax] <= base.shape[ax], || {
+                    format!(
+                        "write_slice update axis {ax} len {} > base {}",
+                        update.shape[ax], base.shape[ax]
+                    )
+                })?;
+                if let Some(s) = st {
+                    ensure(
+                        s.checked_add(update.shape[ax])
+                            .is_some_and(|end| end <= base.shape[ax]),
+                        || {
+                            format!(
+                                "write_slice const range {s}..+{} exceeds base axis {ax} len {}",
+                                update.shape[ax], base.shape[ax]
+                            )
+                        },
+                    )?;
+                }
+            }
+            for (ax, &is_sliced) in sliced.iter().enumerate() {
+                if !is_sliced {
+                    ensure(update.shape[ax] == base.shape[ax], || {
+                        format!(
+                            "write_slice unsliced axis {ax} mismatch: {} vs {}",
+                            update.shape[ax], base.shape[ax]
+                        )
+                    })?;
+                }
+            }
+            for bound in &ins[2..] {
+                ensure(
+                    bound.dtype == DType::I64 && bound.numel().ok() == Some(1),
+                    || {
+                        format!(
+                            "write_slice bound index must be 1-element I64, got {:?} {}",
+                            bound.shape, bound.dtype
+                        )
+                    },
+                )?;
+            }
+            Ok(())
+        }
         // Slice and concat bounds are refused at record time by `Net`; markers and transfers
-        // touch no operands. An op without a `kernel_domain` entry was refused before this.
-        _ => Ok(()),
+        // touch no operands.
+        OpKind::Slice { .. }
+        | OpKind::Concat { .. }
+        | OpKind::WeightH2D { .. }
+        | OpKind::BlockEnter(_)
+        | OpKind::BlockExit(_) => Ok(()),
     }
 }
 
@@ -518,9 +1761,9 @@ mod tests {
     use crate::author::{AuthorResult, BiasMode, MemoryWeightResolver, Net, Value};
     use crate::exec::graph::AttentionParams;
     use crate::exec::kernels::{ExecTarget, PlanError};
-    use crate::exec::planner::{HardwareBudget, compile_plan_ladder_prepared};
+    use crate::exec::planner::{HardwareBudget, PlanLadder, compile_plan_ladder_prepared};
 
-    fn plan_on_sm120(graph: &OpGraph) -> Result<CompiledPlan, PlanError> {
+    fn ladder_on(graph: &OpGraph, target: ExecTarget) -> Result<PlanLadder, PlanError> {
         let budget = HardwareBudget {
             usable_vram_bytes: 1 << 30,
             vram_cap_bytes: None,
@@ -529,8 +1772,11 @@ mod tests {
             block_compute_ms_hint: 1.0,
         };
         // The real workspace queries need a GPU; any resolved size exercises binding.
-        let ladder =
-            compile_plan_ladder_prepared(graph, ExecTarget::Sm120, &budget, |_, _| Ok(1 << 20))?;
+        compile_plan_ladder_prepared(graph, target, &budget, |_, _| Ok(1 << 20))
+    }
+
+    fn plan_on_sm120(graph: &OpGraph) -> Result<CompiledPlan, PlanError> {
+        let ladder = ladder_on(graph, ExecTarget::Sm120)?;
         Ok(ladder.primary().expect("tier 0").clone())
     }
 
@@ -553,8 +1799,24 @@ mod tests {
         }
     }
 
+    /// Refused before Ready: at kernel selection or at bind.
+    fn refused(graph: &OpGraph) -> String {
+        match plan_on_sm120(graph) {
+            Err(PlanError::KernelSelectionRefused { detail, .. }) => detail,
+            Ok(plan) => match bind_cuda_plan(graph, &plan) {
+                Err(ExecError::KernelRefused { detail, .. }) => detail,
+                other => panic!("expected a refusal, got {other:?}"),
+            },
+            Err(other) => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
     fn bf16(shape: &[usize]) -> TensorDesc {
         TensorDesc::contiguous(shape.to_vec(), DType::Bf16)
+    }
+
+    fn f32_desc(shape: &[usize]) -> TensorDesc {
+        TensorDesc::contiguous(shape.to_vec(), DType::F32)
     }
 
     fn attention<'p>(net: &Net<'p>, ins: &[Value<'p>], kv_heads: usize) -> AuthorResult<Value<'p>> {
@@ -601,11 +1863,18 @@ mod tests {
         .unwrap();
         assert!(refusal(&g).contains("broadcast"));
 
+        // No NVFP4 kernel before Blackwell: refused at planning, before Ready.
         let g = Net::record(&[("x", bf16(&[2, 32]))], &r, |net, x| {
             net.linear("q4", x[0], 16)
         })
         .unwrap();
-        assert!(plan_refusal(&g).contains("NvFp4"));
+        assert!(matches!(
+            ladder_on(&g, ExecTarget::Sm89),
+            Err(PlanError::KernelSelectionRefused {
+                encoding: Some(WeightEncoding::NvFp4),
+                ..
+            })
+        ));
 
         let qkv = |v: TensorDesc| {
             [
@@ -617,13 +1886,121 @@ mod tests {
         let g = Net::record(&qkv(bf16(&[1, 4, 2, 8])), &r, |net, x| attention(net, x, 2)).unwrap();
         assert!(refusal(&g).contains("v vs k"));
 
-        let gqa = [
-            ("q", bf16(&[1, 4, 2, 4])),
-            ("k", bf16(&[1, 4, 1, 4])),
-            ("v", bf16(&[1, 4, 1, 4])),
+        // Native GQA (`heads % kv_heads == 0`) now routes to cuDNN SDPA and binds cleanly;
+        // non-divisible GQA (`heads=3, kv_heads=2`) is refused loudly.
+        let valid_gqa = [
+            ("q", bf16(&[1, 4, 2, 128])),
+            ("k", bf16(&[1, 4, 1, 128])),
+            ("v", bf16(&[1, 4, 1, 128])),
         ];
-        let g = Net::record(&gqa, &r, |net, x| attention(net, x, 1)).unwrap();
+        let g = Net::record(&valid_gqa, &r, |net, x| {
+            net.attention(
+                x[0],
+                x[1],
+                x[2],
+                AttentionParams {
+                    heads: 2,
+                    kv_heads: 1,
+                    head_dim: 128,
+                    mask: AttentionMask::Dense,
+                    scale: None,
+                },
+            )
+        })
+        .unwrap();
+        let gqa_plan = plan_on_sm120(&g).unwrap();
+        assert_eq!(gqa_plan.arena.kernel_choices[0].kernel_id, "cudnn_sdpa_bf16");
+        bind_cuda_plan(&g, &gqa_plan).expect("valid native GQA binds to cudnn_sdpa_bf16");
+
+        let bad_gqa = [
+            ("q", bf16(&[1, 4, 3, 4])),
+            ("k", bf16(&[1, 4, 2, 4])),
+            ("v", bf16(&[1, 4, 2, 4])),
+        ];
+        let g = Net::record(&bad_gqa, &r, |net, x| {
+            net.attention(
+                x[0],
+                x[1],
+                x[2],
+                AttentionParams {
+                    heads: 3,
+                    kv_heads: 2,
+                    head_dim: 4,
+                    mask: AttentionMask::Dense,
+                    scale: None,
+                },
+            )
+        })
+        .unwrap();
         assert!(refusal(&g).contains("GQA"));
+
+        // Single-head large head_dim SDPA (Hunyuan VAE d=1024) casts probabilities to BF16:
+        // default strict F32-accumulation exact_dense() honestly refuses it at kernel selection,
+        // explicitly permitting BF16 accumulation binds cleanly on GPU, while multi-head d=1024
+        // is refused before launch (`review-5400-delta` §2 #8).
+        let allow_bf16_prob = crate::exec::graph::PrecisionReq::exact_dense().with_accumulation(
+            crate::exec::graph::AccumulationMask::F32
+                .union(crate::exec::graph::AccumulationMask::BF16),
+        );
+        let vae_sdpa = [
+            ("q", bf16(&[1, 16, 1, 1024])),
+            ("k", bf16(&[1, 16, 1, 1024])),
+            ("v", bf16(&[1, 16, 1, 1024])),
+        ];
+        let g_exact = Net::record(&vae_sdpa, &r, |net, x| {
+            net.attention(
+                x[0],
+                x[1],
+                x[2],
+                AttentionParams {
+                    heads: 1,
+                    kv_heads: 1,
+                    head_dim: 1024,
+                    mask: AttentionMask::Dense,
+                    scale: None,
+                },
+            )
+        })
+        .unwrap();
+        assert!(plan_refusal(&g_exact).contains("accumulation=Bf16"));
+        let g = Net::record(&vae_sdpa, &r, |net, x| {
+            net.with_precision(allow_bf16_prob).attention(
+                x[0],
+                x[1],
+                x[2],
+                AttentionParams {
+                    heads: 1,
+                    kv_heads: 1,
+                    head_dim: 1024,
+                    mask: AttentionMask::Dense,
+                    scale: None,
+                },
+            )
+        })
+        .unwrap();
+        bind_on_sm120(&g).expect("single-head d=1024 VAE SDPA binds cleanly");
+
+        let mh_1024 = [
+            ("q", bf16(&[1, 16, 4, 1024])),
+            ("k", bf16(&[1, 16, 4, 1024])),
+            ("v", bf16(&[1, 16, 4, 1024])),
+        ];
+        let g = Net::record(&mh_1024, &r, |net, x| {
+            net.with_precision(allow_bf16_prob).attention(
+                x[0],
+                x[1],
+                x[2],
+                AttentionParams {
+                    heads: 4,
+                    kv_heads: 4,
+                    head_dim: 1024,
+                    mask: AttentionMask::Dense,
+                    scale: None,
+                },
+            )
+        })
+        .unwrap();
+        assert!(refusal(&g).contains("head_dim"));
 
         let f32 = TensorDesc::contiguous(vec![1, 4, 2, 4], DType::F32);
         let g = Net::record(
@@ -679,5 +2056,498 @@ mod tests {
         })
         .unwrap();
         bind_on_sm120(&g).expect("a BF16 DiT block must bind on sm_120");
+    }
+
+    /// #5306: each graph records and, admitted unchecked, would make a vision kernel read or
+    /// write outside its tensors. DAT2 and BiRefNet test that their real graphs still bind.
+    #[test]
+    fn bind_refuses_vision_operands_the_kernels_would_overrun() {
+        let mut r = MemoryWeightResolver::new();
+        for leaf in ["weight", "bias", "running_mean", "running_var"] {
+            r.insert_bf16("model", format!("bn.{leaf}"), vec![4])
+                .unwrap();
+        }
+        r.insert_bf16("model", "table", vec![225, 2]).unwrap();
+        r.insert_bf16("model", "dcn.weight", vec![4, 4, 3, 3])
+            .unwrap();
+
+        // The batched matmul hard-codes 4-byte strides; `Net` refuses BF16 when recording (#5339).
+        let pair = [("a", bf16(&[1, 2, 8, 16])), ("b", bf16(&[1, 2, 8, 16]))];
+        assert!(Net::record(&pair, &r, |net, x| net.bmm_nt(x[0], x[1])).is_err());
+
+        // BatchNorm parameters are read as F32 `[C]`.
+        let g = Net::record(&[("x", bf16(&[1, 4, 8, 8]))], &r, |net, x| {
+            net.batch_norm_2d("bn", x[0], 1e-5, false)
+        })
+        .unwrap();
+        refused(&g);
+
+        // A BF16 weight materialized as F32 would be copied at twice its size.
+        let g = Net::record(&[("x", f32_desc(&[225, 2]))], &r, |net, x| {
+            net.add(x[0], net.weight_tensor("table", &[225, 2], DType::F32)?)
+        })
+        .unwrap();
+        assert!(refused(&g).contains("reads f32"));
+
+        // 2 x 4 windows of 8x8 on a 16x16 grid, but the input holds 4 windows.
+        let g = Net::record(&[("x", bf16(&[4, 64, 8]))], &r, |net, x| {
+            net.window_unpartition_unshift(x[0], 2, 16, 16, 16, 16, 8, 8, 0, 0)
+        })
+        .unwrap();
+        assert!(refused(&g).contains("window_unpartition input"));
+
+        // The bias table is indexed as F32 `[(2 h_sp - 1)(2 w_sp - 1), heads]`.
+        let ins = [("qkv", bf16(&[4, 64, 24])), ("rpb", f32_desc(&[10, 2]))];
+        let g = Net::record(&ins, &r, |net, x| {
+            net.window_attention(x[0], Some(x[1]), 2, 8, 8, 16, 16, 0, 0, 0.0)
+        })
+        .unwrap();
+        assert!(refused(&g).contains("bias table"));
+
+        // 9 offset channels hold no whole 2 x 3 x 3 offset group.
+        let ins = [("x", bf16(&[1, 4, 8, 8])), ("off", bf16(&[1, 9, 8, 8]))];
+        let g = Net::record(&ins, &r, |net, x| {
+            let (k, one) = ([3, 3], [1, 1]);
+            net.deform_conv2d(
+                "dcn",
+                x[0],
+                x[1],
+                None,
+                4,
+                k,
+                one,
+                one,
+                one,
+                1,
+                BiasMode::None,
+            )
+        })
+        .unwrap();
+        assert!(refused(&g).contains("offset"));
+    }
+
+    #[test]
+    fn bind_accepts_compound_ops_encoding_dispatch_and_vision_binds() {
+        let mut r = MemoryWeightResolver::new();
+        r.insert_bf16("model", "bf16_proj.weight", vec![16, 256]).unwrap();
+        r.insert(
+            "model",
+            "int8_proj.weight",
+            int8_convrot_packed_bytes(16, 256).unwrap(),
+            WeightEncoding::Int8,
+        );
+        r.insert_f32("model", "slope", vec![1, 4, 1, 1]).unwrap();
+        for leaf in ["weight", "bias", "running_mean", "running_var"] {
+            r.insert_f32("model", format!("bn.{leaf}"), vec![4]).unwrap();
+        }
+        r.insert_f32("model", "bad_bn.weight", vec![4]).unwrap();
+        r.insert_bf16("model", "bad_bn.bias", vec![4]).unwrap();
+        r.insert_f32("model", "bad_bn.running_mean", vec![4]).unwrap();
+        r.insert_f32("model", "bad_bn.running_var", vec![4]).unwrap();
+        r.insert_f32("model", "attn_scale", vec![2, 1, 1]).unwrap();
+
+        // Compound F32 modulate + gate_residual + pad + upsample_nearest_2x + BF16/INT8 modulate_linear.
+        let g = Net::record(
+            &[
+                ("x", bf16(&[2, 4, 256])),
+                ("sh", bf16(&[2, 256])),
+                ("sc", bf16(&[2, 256])),
+                ("g", bf16(&[2, 256])),
+                ("img", TensorDesc::new(vec![1, 4, 8, 8], DType::Bf16, Layout::Nchw)),
+            ],
+            &r,
+            |net, xs| {
+                let m = net.modulate(xs[0], xs[1], xs[2], 1e-6, NormKind::RmsNorm)?;
+                let g1 = net.gate_residual(xs[0], m, xs[3], GateMode::Tanh)?;
+                let g2 = net.gate_residual(g1, m, xs[3], GateMode::Sigmoid)?;
+                let p_bf16 = net.modulate_linear_with_norm(g2, xs[1], xs[2], "bf16_proj", 16, 1e-6, NormKind::LayerNorm)?;
+                let p_int8 = net.modulate_linear_with_norm(g2, xs[1], xs[2], "int8_proj", 16, 1e-6, NormKind::RmsNorm)?;
+                let _ = net.add(p_bf16, p_int8)?;
+                let padded = net.pad(xs[4], &[(0, 0), (0, 0), (1, 1), (2, 2)])?;
+                net.upsample_nearest_2x(padded)
+            },
+        )
+        .unwrap();
+        let plan = plan_on_sm120(&g).unwrap();
+        let ids: Vec<&str> = plan.arena.kernel_choices.iter().map(|c| c.kernel_id.as_str()).collect();
+        assert!(ids.contains(&"cuda_backend::modulate"));
+        assert!(ids.contains(&"cuda_backend::gate_residual"));
+        assert!(ids.contains(&"cuda_backend::modulate_linear"));
+        assert!(ids.contains(&"cuda_backend::modulate_linear_int8"));
+        assert!(ids.contains(&"cuda_backend::pad"));
+        assert!(ids.contains(&"cuda_backend::upsample_nearest_2x"));
+        bind_cuda_plan(&g, &plan).expect("compound ops + INT8/BF16 modulate_linear bind cleanly");
+
+        // INT8 modulate_linear with LayerNorm is refused at bind (rms_norm_adaln_quantize_int8 is RMSNorm-only).
+        let bad_ln_int8 = Net::record(
+            &[("x", bf16(&[1, 4, 256])), ("sh", bf16(&[1, 256])), ("sc", bf16(&[1, 256]))],
+            &r,
+            |net, xs| net.modulate_linear_with_norm(xs[0], xs[1], xs[2], "int8_proj", 16, 1e-6, NormKind::LayerNorm),
+        )
+        .unwrap();
+        assert!(refusal(&bad_ln_int8).contains("RmsNorm"));
+
+        // Vision & F32 attention ops bind cleanly when operands satisfy contracts.
+        let f32_nchw = TensorDesc::new(vec![1, 4, 8, 8], DType::F32, Layout::Nchw);
+        let f32_gate = TensorDesc::new(vec![1, 1, 8, 8], DType::F32, Layout::Nchw);
+        let f32_q = TensorDesc::contiguous(vec![1, 2, 4, 8], DType::F32);
+        let vis = Net::record(
+            &[("img", f32_nchw.clone()), ("gate", f32_gate), ("q", f32_q.clone()), ("k", f32_q)],
+            &r,
+            |net, xs| {
+                let _w = net.weight_tensor("slope", &[1, 4, 1, 1], DType::F32)?;
+                let h = net.batch_norm_2d("bn", xs[0], 1e-5, false)?;
+                let h = net.mul_spatial_gate(h, xs[1])?;
+                let p = net.adaptive_avg_pool2d_1x1(h)?;
+                let _n = net.l2_normalize_rows(net.reshape(p, [1, 4])?, 1e-6)?;
+                let _up = net.interpolate_2d_bilinear(h, 16, 16, false)?;
+                let scores = net.bmm_nt(xs[2], xs[3])?;
+                net.scale_softmax_rows(scores, Some("attn_scale"))
+            },
+        )
+        .unwrap();
+        bind_on_sm120(&vis).expect("checked face-swap/vision/F32-attn ops bind cleanly");
+
+        // BatchNorm2d with non-F32 bias is refused loudly at bind.
+        let bad_bn = Net::record(&[("img", f32_nchw)], &r, |net, xs| {
+            net.batch_norm_2d("bad_bn", xs[0], 1e-5, false)
+        })
+        .unwrap();
+        assert!(refusal(&bad_bn).contains("bad_bn.bias"));
+    }
+
+    fn quant_resolver(enc: WeightEncoding, n: usize, k: usize) -> MemoryWeightResolver {
+        let mut r = MemoryWeightResolver::new();
+        r.insert_shaped("model", "w.weight", vec![n, k], enc)
+            .unwrap();
+        r
+    }
+
+    fn linear_graph(r: &MemoryWeightResolver, n: usize, k: usize) -> OpGraph {
+        Net::record(&[("x", bf16(&[2, 8, k]))], r, |net, x| {
+            net.linear("w", x[0], n)
+        })
+        .unwrap()
+    }
+
+    fn compute_kernel(plan: &CompiledPlan) -> &str {
+        plan.schedule
+            .iter()
+            .find_map(|op| match op {
+                ScheduleOp::ComputeNode { kernel_id, .. } => Some(kernel_id.as_str()),
+                _ => None,
+            })
+            .expect("a compute node")
+    }
+
+    /// Each quantized lane plans onto its own `kernels.toml` GEMM and binds with its packed
+    /// weight. Before, planning refused every quantized linear on every GPU.
+    #[test]
+    fn quantized_linears_bind_on_their_own_kernel() {
+        let (n, k) = (64, 256);
+        for (enc, kernel) in [
+            (WeightEncoding::Int8, "gemm_int8_mma"),
+            (WeightEncoding::Fp8, "gemm_fp8_tma"),
+            (WeightEncoding::NvFp4, "gemm_nvfp4"),
+        ] {
+            let g = linear_graph(&quant_resolver(enc, n, k), n, k);
+            let plan = plan_on_sm120(&g).unwrap_or_else(|e| panic!("{enc} plans on sm_120: {e}"));
+            assert_eq!(compute_kernel(&plan), kernel);
+            bind_cuda_plan(&g, &plan).unwrap_or_else(|e| panic!("{enc} binds: {e}"));
+        }
+        // NVFP4 handles arbitrary non-multiple-of-8 scalar tails (`n = 12`).
+        let nvfp4_tail = linear_graph(&quant_resolver(WeightEncoding::NvFp4, 12, 256), 12, 256);
+        bind_on_sm120(&nvfp4_tail).expect("nvfp4 allows arbitrary n > 0");
+        // sm_103 has no INT8 tensor cores: refused at planning, before Ready.
+        let int8 = linear_graph(&quant_resolver(WeightEncoding::Int8, n, k), n, k);
+        assert!(matches!(
+            ladder_on(&int8, ExecTarget::Sm103),
+            Err(PlanError::KernelSelectionRefused { .. })
+        ));
+    }
+
+    /// #5310 MF1 + #5365 Must-Fix #2: mislabelled quantized weights, `k = 0`, `n = 0`, and
+    /// `n % 8 != 0` for INT8/FP8 CUTLASS GEMMs are refused at bind before Ready.
+    #[test]
+    fn bind_refuses_a_mislabelled_quantized_weight() {
+        let (n, k) = (64, 256);
+        let mut decoded = MemoryWeightResolver::new();
+        decoded.insert(
+            "model",
+            "w.weight",
+            (n * k * 2) as u64,
+            WeightEncoding::Int8,
+        );
+        let detail = refusal(&linear_graph(&decoded, n, k));
+        assert!(detail.contains("needs Some(16640) B"), "{detail}");
+
+        let int8_plan = plan_on_sm120(&linear_graph(
+            &quant_resolver(WeightEncoding::Int8, n, k),
+            n,
+            k,
+        ))
+        .expect("int8 plans on sm_120");
+        let bf16_graph = linear_graph(&quant_resolver(WeightEncoding::Bf16, n, k), n, k);
+        match bind_cuda_plan(&bf16_graph, &int8_plan) {
+            Err(ExecError::KernelRefused { detail, .. }) => {
+                assert!(detail.contains("gemm_int8_mma reads int8"), "{detail}")
+            }
+            other => panic!("expected KernelRefused, got {other:?}"),
+        }
+
+        // The int8 activation is rotated in 256-wide blocks.
+        let detail = refusal(&linear_graph(
+            &quant_resolver(WeightEncoding::Int8, n, 128),
+            n,
+            128,
+        ));
+        assert!(detail.contains("multiple of 256"), "{detail}");
+
+        // #5365 Must-Fix #2: k == 0 must be refused before Ready (prevents host SIGFPE in
+        // `quantize_activations.cu`), and n % 8 != 0 must be refused for INT8 & FP8 GEMMs.
+        for enc in [WeightEncoding::Int8, WeightEncoding::Fp8, WeightEncoding::NvFp4] {
+            let zero_k = refusal(&linear_graph(&quant_resolver(enc, 64, 0), 64, 0));
+            assert!(zero_k.contains("non-zero"), "{enc} k=0: {zero_k}");
+            let zero_n = refusal(&linear_graph(&quant_resolver(enc, 0, 256), 0, 256));
+            assert!(zero_n.contains("non-zero"), "{enc} n=0: {zero_n}");
+        }
+        for enc in [WeightEncoding::Int8, WeightEncoding::Fp8] {
+            let bad_n = refusal(&linear_graph(&quant_resolver(enc, 12, 256), 12, 256));
+            assert!(bad_n.contains("multiple of 8"), "{enc} n=12: {bad_n}");
+        }
+    }
+
+    /// The planner streams a quantized weight at its packed size, scales included; it used to
+    /// count `n * k` bytes for int8.
+    #[test]
+    fn planner_streams_quantized_weights_at_their_packed_size() {
+        let (n, k) = (256, 256);
+        let packed: u64 = 256 * 256 + 256 * 4;
+        assert_eq!(WeightEncoding::Int8.device_bytes(&[n, k]), Some(packed));
+        let mut r = MemoryWeightResolver::new();
+        for i in 0..3 {
+            r.insert_shaped(
+                "model",
+                format!("blocks.{i}.lin.weight"),
+                vec![n, k],
+                WeightEncoding::Int8,
+            )
+            .unwrap();
+        }
+        let g = Net::record(&[("x", bf16(&[8, k]))], &r, |net, x| {
+            let mut h = x[0];
+            for i in 0..3 {
+                h = net.block(i, "blocks", |b| b.linear("lin", h, n))?;
+            }
+            Ok(h)
+        })
+        .unwrap();
+        assert_eq!(g.blocks.len(), 3);
+        assert!(g.blocks.iter().all(|b| b.weight_bytes == packed));
+        let ladder = ladder_on(&g, ExecTarget::Sm120).expect("plans on sm_120");
+        let streamed = ladder
+            .plans
+            .iter()
+            .find(|p| p.bytes_moved_per_step > 0)
+            .expect("a streaming tier");
+        assert_eq!(streamed.bytes_moved_per_step, 3 * packed);
+        for op in &streamed.schedule {
+            if let ScheduleOp::WeightH2D { bytes, .. } = op {
+                assert_eq!(*bytes, packed);
+            }
+        }
+    }
+
+    #[test]
+    fn single_head_sdpa_tiled_selects_honest_kernel_row_not_cudnn() {
+        use crate::exec::graph::{Accumulation, AccumulationMask, GraphBuilder, PrecisionReq};
+        let params = AttentionParams {
+            heads: 1,
+            kv_heads: 1,
+            head_dim: 512,
+            mask: AttentionMask::Dense,
+            scale: None,
+        };
+
+        // Strict F32-accumulation exact_dense() MUST refuse half-probability single-head SDPA.
+        let mut b_exact = GraphBuilder::new();
+        let qe = b_exact.input("q", bf16(&[1, 16, 1, 512]));
+        let ke = b_exact.input("k", bf16(&[1, 16, 1, 512]));
+        let ve = b_exact.input("v", bf16(&[1, 16, 1, 512]));
+        let oe = b_exact.attention(
+            "single_head_512_exact",
+            qe,
+            ke,
+            ve,
+            params.clone(),
+            PrecisionReq::exact_dense(),
+            &[],
+            &[],
+        );
+        b_exact.mark_output(oe);
+        let g_exact = b_exact.finish().unwrap();
+        assert!(
+            plan_on_sm120(&g_exact).is_err(),
+            "exact_dense() must refuse single_head_sdpa_tiled_bf16 when probabilities cast to BF16"
+        );
+
+        // Allowing BF16 accumulation explicitly selects the honest row and binds cleanly.
+        let mut b = GraphBuilder::new();
+        let q = b.input("q", bf16(&[1, 16, 1, 512]));
+        let k = b.input("k", bf16(&[1, 16, 1, 512]));
+        let v = b.input("v", bf16(&[1, 16, 1, 512]));
+        let out = b.attention(
+            "single_head_512",
+            q,
+            k,
+            v,
+            params,
+            PrecisionReq::exact_dense()
+                .with_accumulation(AccumulationMask::F32.union(AccumulationMask::BF16)),
+            &[],
+            &[],
+        );
+        b.mark_output(out);
+        let g = b.finish().unwrap();
+        let plan = plan_on_sm120(&g).expect("single-head D=512 plans on sm_120");
+        assert_eq!(
+            plan.arena.kernel_choices[0].kernel_id,
+            "cuda_backend::single_head_sdpa_tiled_bf16"
+        );
+        assert_eq!(
+            plan.arena.kernel_choices[0].effects.accumulation,
+            Accumulation::Bf16
+        );
+        bind_cuda_plan(&g, &plan).expect("single_head_sdpa_tiled binds cleanly");
+    }
+
+    #[test]
+    fn ulysses_bind_refuses_gqa_f32_and_per_tensor_scale_on_partitioned_values() {
+        use crate::exec::graph::{GraphBuilder, PrecisionReq, WeightRef};
+        // 1. GQA (`kv_heads != heads`) on distributed Ulysses refused at bind time before Ready.
+        let rank2 = UlyssesRankConfig::new(0, 2).unwrap();
+        let mut b = GraphBuilder::new();
+        b.set_ulysses_rank(rank2);
+        let q = b.input("q", bf16(&[1, 4, 4, 64]));
+        let k = b.input("k", bf16(&[1, 4, 2, 64]));
+        let v = b.input("v", bf16(&[1, 4, 2, 64]));
+        let params = AttentionParams {
+            heads: 4,
+            kv_heads: 2,
+            head_dim: 64,
+            mask: AttentionMask::Dense,
+            scale: None,
+        };
+        let out = b.attention_sequence_parallel(
+            "sp_gqa",
+            q,
+            k,
+            v,
+            params,
+            PrecisionReq::exact_dense(),
+            &[],
+            &[],
+        );
+        b.mark_output(out);
+        let g = b.finish().unwrap();
+        let plan = plan_on_sm120(&g).expect("GQA SP graph compiles before bind");
+        let err = bind_cuda_plan_with_ulysses(&g, &plan, rank2)
+            .expect_err("bind must refuse GQA under Ulysses before Ready");
+        assert!(
+            matches!(err, ExecError::KernelRefused { ref detail, .. } if detail.contains("does not support GQA")),
+            "got {err:?}"
+        );
+
+        // 2. Per-tensor activation scale kernel (`gemm_nvfp4`) refused on sequence-partitioned tensor (`A14`).
+        let mut b2 = GraphBuilder::new();
+        b2.set_ulysses_rank(rank2);
+        let x = b2.input("x", bf16(&[4, 256]));
+        let w_bytes = WeightEncoding::NvFp4.device_bytes(&[256, 256]).unwrap();
+        let w = WeightRef::new("model", "proj.weight", w_bytes, WeightEncoding::NvFp4);
+        let y = b2.linear(
+            "part_nvfp4",
+            x,
+            256,
+            256,
+            w,
+            None,
+            PrecisionReq::for_weight_encoding(WeightEncoding::NvFp4),
+        );
+        let nid = b2.last_node_id().unwrap();
+        b2.set_node_sequence_partitioned(nid, true);
+        b2.mark_output(y);
+        let g2 = b2.finish().unwrap();
+        let plan2 = plan_on_sm120(&g2).expect("NVFP4 linear plans on sm_120");
+        let err2 = bind_cuda_plan_with_ulysses(&g2, &plan2, rank2)
+            .expect_err("bind must refuse per-tensor scale kernel on sequence-partitioned value");
+        assert!(
+            matches!(err2, ExecError::KernelRefused { ref detail, .. } if detail.contains("per-tensor activation scaling")),
+            "got {err2:?}"
+        );
+    }
+
+    #[test]
+    fn compound_ops_accept_f32_params_and_refuse_cyclic_row_broadcast() {
+        use crate::exec::graph::{CanonicalF32, GraphBuilder, NormKind, PrecisionReq};
+        // 1. Accept F32 shift & scale alongside BF16 x on Modulate, and F32 gate on GateResidual.
+        let mut b = GraphBuilder::new();
+        let x = b.input("x", bf16(&[2, 4, 8]));
+        let shift = b.input("shift", f32_desc(&[2, 1, 8]));
+        let scale = b.input("scale", f32_desc(&[2, 1, 8]));
+        let gate = b.input("gate", f32_desc(&[2, 1, 8]));
+        let m = b.push_op(
+            "mod_f32",
+            OpKind::Modulate {
+                eps: CanonicalF32::new(1e-6),
+                norm_kind: NormKind::RmsNorm,
+                zero_centered: false,
+                weight: None,
+                bias: None,
+            },
+            vec![x, shift, scale],
+            vec![("mod_f32.out".to_owned(), bf16(&[2, 4, 8]))],
+            PrecisionReq::exact_dense(),
+            &[],
+            &[],
+        )[0];
+        let g_out = b.push_op(
+            "gate_f32",
+            OpKind::GateResidual {
+                mode: GateMode::Tanh,
+            },
+            vec![x, m, gate],
+            vec![("gate_f32.out".to_owned(), bf16(&[2, 4, 8]))],
+            PrecisionReq::exact_dense(),
+            &[],
+            &[],
+        )[0];
+        b.mark_output(g_out);
+        let g = b.finish().unwrap();
+        bind_on_sm120(&g).expect("F32 shift/scale/gate with BF16 x must bind cleanly");
+
+        // 2. Refuse cyclic broadcast `[4, 8]` on `x [2, 4, 8]` (`rows = 8`, `mod_rows = 4`, neither 1, B=2, nor rows=8).
+        let mut b_bad = GraphBuilder::new();
+        let x2 = b_bad.input("x", bf16(&[2, 4, 8]));
+        let sh2 = b_bad.input("shift", f32_desc(&[4, 8]));
+        let sc2 = b_bad.input("scale", f32_desc(&[4, 8]));
+        let m2 = b_bad.push_op(
+            "mod_cyclic",
+            OpKind::Modulate {
+                eps: CanonicalF32::new(1e-6),
+                norm_kind: NormKind::RmsNorm,
+                zero_centered: false,
+                weight: None,
+                bias: None,
+            },
+            vec![x2, sh2, sc2],
+            vec![("mod_cyclic.out".to_owned(), bf16(&[2, 4, 8]))],
+            PrecisionReq::exact_dense(),
+            &[],
+            &[],
+        )[0];
+        b_bad.mark_output(m2);
+        let g_bad = b_bad.finish().unwrap();
+        let detail = refusal(&g_bad);
+        assert!(detail.contains("cyclic broadcast refused"), "{detail}");
     }
 }

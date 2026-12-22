@@ -372,7 +372,7 @@ impl CaptureGuard {
                         &[],
                         &caller_live_slots,
                     )
-                    .map_err(CaptureSegmentError::Fatal)?;
+                    .map_err(|err| CaptureSegmentError::Fatal(err.into_error()))?;
                 let guard = cuda.begin_capture_segment(lease.slot_idx)?;
                 Ok((lease, guard))
             })();

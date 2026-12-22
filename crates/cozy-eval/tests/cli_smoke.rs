@@ -584,32 +584,50 @@ fn cli_list_models_and_video_dry_run_smoke() {
             1,
             "relayvsr should score only its 1 supported VSR item, skipping unsupported items"
         );
-        assert_eq!(vsr_report["gate"]["verdict"], "PASS");
+        // Without a VLM judge the quality verdict is unavailable, never a pass.
+        assert_eq!(vsr_report["gate"]["verdict"], "INDETERMINATE");
+        assert!(
+            vsr_report["gate"]["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r
+                    .as_str()
+                    .unwrap()
+                    .contains("judge-based quality metrics unavailable")),
+            "expected judge-unavailable gate reason: {}",
+            vsr_report["gate"]
+        );
     }
 }
 
 #[test]
-fn cli_retired_vlm_socket_and_dishonest_rubric_presets_fail_loudly() {
+fn cli_vlm_judge_requests_and_dishonest_rubric_presets_fail_loudly() {
     let bin = env!("CARGO_BIN_EXE_cozy-eval");
     let dir = tempfile::tempdir().unwrap();
 
-    for (flag, val) in [
-        ("--vlm-socket", "/tmp/cozy-llama.sock"),
-        ("--vlm-snapshot", "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
-        ("--vlm-store", "/var/lib/tensorfs"),
-        ("--vlm-component", "model"),
-        ("--vlm-devices", "cpu"),
+    // Judge-by-default runs without `--vlm-url` refuse before any work.
+    for argv in [
+        vec![
+            "bench",
+            "rc",
+            "--machine",
+            "test-pod",
+            "--version",
+            "0.30.0-rc.1",
+        ],
+        vec!["prompt-expander", "--machine", "test-pod"],
     ] {
         let out = Command::new(bin)
             .current_dir(dir.path())
-            .args(["score", flag, val, "--no-sheets"])
+            .args(&argv)
             .output()
-            .expect("run cozy-eval score with retired IPC flag");
-        assert!(!out.status.success(), "{flag} must fail loudly");
+            .expect("run cozy-eval with a VLM judge request");
+        assert!(!out.status.success(), "{argv:?} must fail loudly");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            stderr.contains("retired") && stderr.contains(flag),
-            "expected retired refusal for {flag}, got: {stderr}"
+            stderr.contains("VLM judge unavailable: cozy-llama removed; native judge pending"),
+            "expected judge-unavailable refusal for {argv:?}, got: {stderr}"
         );
     }
 
@@ -867,7 +885,7 @@ fn cli_score_help_flags_and_hidden_retired_flags() {
     let bin = env!("CARGO_BIN_EXE_cozy-eval");
     let dir = tempfile::tempdir().unwrap();
 
-    // `cozy-eval score --help` advertises --protocol, --vlm-preset, --dinov2-weights, qwen3.6/ask
+    // `cozy-eval score --help` advertises --protocol, --vlm-preset, --dinov2-weights
     // and hides retired --pickscore-model / --pickscore-tokenizer / --clip-text-model flags
     let score_help = Command::new(bin)
         .current_dir(dir.path())
@@ -880,12 +898,7 @@ fn cli_score_help_flags_and_hidden_retired_flags() {
         String::from_utf8_lossy(&score_help.stderr)
     );
     let score_out = String::from_utf8_lossy(&score_help.stdout);
-    for flag in [
-        "--protocol",
-        "--vlm-preset",
-        "--dinov2-weights",
-        "qwen3.6/ask",
-    ] {
+    for flag in ["--protocol", "--vlm-preset", "--dinov2-weights"] {
         assert!(
             score_out.contains(flag),
             "expected `{flag}` in `cozy-eval score --help`:\n{score_out}"
@@ -1325,7 +1338,6 @@ fn cli_bench_rc_help_defaults_and_retired_refs_dir_refusal() {
         "0.29.0-rc.1",
         "0.29.0-rc.2",
         "0.29.0",
-        "qwen3.6/ask",
     ] {
         assert!(
             rc_out.contains(expected),
@@ -1343,7 +1355,7 @@ fn cli_bench_rc_help_defaults_and_retired_refs_dir_refusal() {
 
     // 2. Passing retired `--refs-dir` fails loudly across `bench rc`, `bench run`, `bench report`, `bench kernel-sweep`.
     for argv in [
-        vec!["bench", "rc", "--machine", "test-pod", "--version", "0.29.0-rc.1", "--refs-dir", "/tmp/old-refs"],
+        vec!["bench", "rc", "--machine", "test-pod", "--version", "0.29.0-rc.1", "--refs-dir", "/tmp/old-refs", "--dry-run"],
         vec!["bench", "run", "--refs-dir", "/tmp/old-refs", "--dry-run"],
         vec!["bench", "report", "--refs-dir", "/tmp/old-refs", "--skip-eval"],
         vec!["bench", "kernel-sweep", "--gpu", "h100", "--refs-dir", "/tmp/old-refs", "--dry-run"],

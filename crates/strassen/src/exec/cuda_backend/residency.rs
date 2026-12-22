@@ -1,0 +1,304 @@
+//! The current plan's pinned weights and the bounded multi-plan CUDA Graph capture cache for
+//! [`super::LiveExecBackend`] (`cr-434` §6).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+#[cfg(any(feature = "cuda", test))]
+use crate::exec::graph::GraphFingerprint;
+#[cfg(any(feature = "cuda", test))]
+use crate::v1::engine::GraphSlotLease;
+
+/// Default cap on live captured CUDA Graphs cached per [`super::LiveExecBackend`].
+#[cfg(any(feature = "cuda", test))]
+pub(super) const DEFAULT_MAX_CAPTURED_PLANS: usize = 8;
+
+/// Canonical `(slot, key)` identifier for a pinned weight tensor.
+pub(super) type WeightKey = (String, String);
+
+pub(super) struct PinnedEntry<V> {
+    pub(super) buf: V,
+    pub(super) bytes: u64,
+}
+
+/// Pinned resident weights of the current plan; `prepare` evicts every key the next plan does
+/// not name, so nothing outlives the plan reservation that sized it (#5331).
+pub(super) struct PinnedWeightCache<V> {
+    entries: BTreeMap<WeightKey, PinnedEntry<V>>,
+    total_bytes: u64,
+}
+
+impl<V> Default for PinnedWeightCache<V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<V> PinnedWeightCache<V> {
+    pub(super) fn new() -> Self {
+        Self { entries: BTreeMap::new(), total_bytes: 0 }
+    }
+
+    #[inline] pub(super) fn len(&self) -> usize { self.entries.len() }
+    #[inline] pub(super) fn total_bytes(&self) -> u64 { self.total_bytes }
+    #[inline] pub(super) fn contains_key(&self, key: &WeightKey) -> bool { self.entries.contains_key(key) }
+    #[inline] pub(super) fn get(&self, key: &WeightKey) -> Option<&V> { self.entries.get(key).map(|e| &e.buf) }
+
+    #[cfg(feature = "cuda")]
+    pub(super) fn keys_any(&self, mut pred: impl FnMut(&WeightKey) -> bool) -> bool {
+        self.entries.keys().any(|k| pred(k))
+    }
+
+    pub(super) fn insert(&mut self, key: WeightKey, buf: V, bytes: u64) {
+        if let Some(old) = self.entries.insert(key, PinnedEntry { buf, bytes }) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+    }
+
+    pub(super) fn remove(&mut self, key: &WeightKey) -> Option<PinnedEntry<V>> {
+        let old = self.entries.remove(key)?;
+        self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        Some(old)
+    }
+
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(&WeightKey) -> bool) -> Vec<WeightKey> {
+        let removed: Vec<WeightKey> = self.entries.keys().filter(|k| !keep(k)).cloned().collect();
+        for key in &removed {
+            let _ = self.remove(key);
+        }
+        removed
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+
+    pub(super) fn evict_keys(&mut self, keys: &[WeightKey]) -> u64 {
+        keys.iter()
+            .filter_map(|k| self.remove(k))
+            .fold(0u64, |acc, e| acc.saturating_add(e.bytes))
+    }
+
+    pub(super) fn evict_all_non_required(
+        &mut self,
+        required: &BTreeSet<WeightKey>,
+    ) -> (Vec<WeightKey>, u64) {
+        let keys: Vec<WeightKey> = self
+            .entries
+            .keys()
+            .filter(|k| !required.contains(*k))
+            .cloned()
+            .collect();
+        let freed = self.evict_keys(&keys);
+        (keys, freed)
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+pub(super) struct CapturedComputeGraph {
+    pub(super) fingerprint: GraphFingerprint,
+    pub(super) plan_layout_digest: [u8; 32],
+    pub(super) arena_va: u64,
+    pub(super) pinned_vas: BTreeMap<WeightKey, u64>,
+    pub(super) lease: GraphSlotLease,
+    pub(super) last_touch: u64,
+}
+
+/// Bounded per-fingerprint LRU cache of captured CUDA Graphs (`DEFAULT_MAX_CAPTURED_PLANS`).
+#[cfg(any(feature = "cuda", test))]
+pub(super) struct CapturedGraphCache {
+    entries: BTreeMap<GraphFingerprint, CapturedComputeGraph>,
+    max_entries: usize,
+    touch_seq: u64,
+}
+
+#[cfg(any(feature = "cuda", test))]
+impl CapturedGraphCache {
+    pub(super) fn new(max_entries: usize) -> Self {
+        Self { entries: BTreeMap::new(), max_entries, touch_seq: 0 }
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(super) fn replayable_slot(
+        &mut self,
+        fingerprint: GraphFingerprint,
+        plan_layout_digest: [u8; 32],
+        arena_va: u64,
+        pinned_vas: &BTreeMap<WeightKey, u64>,
+        lease_live: impl Fn(GraphSlotLease) -> bool,
+    ) -> Option<usize> {
+        let entry = self.entries.get_mut(&fingerprint)?;
+        if entry.plan_layout_digest == plan_layout_digest
+            && entry.arena_va == arena_va
+            && entry.pinned_vas == *pinned_vas
+            && lease_live(entry.lease)
+        {
+            self.touch_seq = self.touch_seq.saturating_add(1);
+            entry.last_touch = self.touch_seq;
+            Some(entry.lease.slot_idx)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn take_entry(&mut self, fingerprint: GraphFingerprint) -> Option<GraphSlotLease> {
+        self.entries.remove(&fingerprint).map(|e| e.lease)
+    }
+
+    pub(super) fn insert(&mut self, mut entry: CapturedComputeGraph) -> Vec<GraphSlotLease> {
+        let mut evicted = Vec::new();
+        if self.max_entries == 0 {
+            evicted.push(entry.lease);
+            return evicted;
+        }
+        if let Some(old) = self.entries.remove(&entry.fingerprint)
+            && old.lease != entry.lease
+        {
+            evicted.push(old.lease);
+        }
+        while self.entries.len() >= self.max_entries {
+            let lru_fp = self
+                .entries
+                .iter()
+                .min_by(|(fa, a), (fb, b)| a.last_touch.cmp(&b.last_touch).then_with(|| fa.cmp(fb)))
+                .map(|(fp, _)| *fp);
+            let Some(fp) = lru_fp else { break };
+            if let Some(old) = self.entries.remove(&fp) {
+                evicted.push(old.lease);
+            }
+        }
+        self.touch_seq = self.touch_seq.saturating_add(1);
+        entry.last_touch = self.touch_seq;
+        self.entries.insert(entry.fingerprint, entry);
+        evicted
+    }
+
+    pub(super) fn retire_referencing_keys(
+        &mut self,
+        evicted_keys: &BTreeSet<WeightKey>,
+    ) -> Vec<GraphSlotLease> {
+        if evicted_keys.is_empty() {
+            return Vec::new();
+        }
+        let stale: Vec<GraphFingerprint> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.pinned_vas.keys().any(|k| evicted_keys.contains(k)))
+            .map(|(fp, _)| *fp)
+            .collect();
+        stale
+            .into_iter()
+            .filter_map(|fp| self.entries.remove(&fp).map(|e| e.lease))
+            .collect()
+    }
+
+    pub(super) fn retire_all(&mut self) -> Vec<GraphSlotLease> {
+        std::mem::take(&mut self.entries)
+            .into_values()
+            .map(|e| e.lease)
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SmArch;
+    use crate::author::{MemoryWeightResolver, Net};
+    use crate::exec::cuda_backend::LiveExecBackend;
+    use crate::exec::executor::{ExecBackend, ExecError, execute_plan};
+    use crate::exec::graph::{DType, TensorDesc};
+    use crate::exec::kernels::ExecTarget;
+    use crate::exec::planner::{HardwareBudget, compile_plan_ladder};
+    use crate::v1::engine::{Engine, GraphSlotTable};
+    use std::sync::Arc;
+
+    fn wkey(name: &str) -> WeightKey {
+        ("model".to_owned(), name.to_owned())
+    }
+
+    #[test]
+    fn each_plan_holds_exactly_its_arena_and_pinned_weights() {
+        let make_plan = |name: &str, rows: usize| {
+            let mut r = MemoryWeightResolver::new();
+            r.insert_f32("model", format!("{name}.weight"), [16, 16]).unwrap();
+            let g = Net::record(
+                &[("x", TensorDesc::contiguous([rows, 16], DType::F32))],
+                &r,
+                |net, ins| net.linear(name, ins[0], 16),
+            )
+            .unwrap();
+            let b = HardwareBudget {
+                usable_vram_bytes: 64 << 20,
+                vram_cap_bytes: None,
+                pcie_h2d_gbps: 25.0,
+                steps: 1,
+                block_compute_ms_hint: 1.0,
+            };
+            let p = compile_plan_ladder(&g, ExecTarget::CpuRef, &b).unwrap().plans.remove(0);
+            let i = BTreeMap::from([(g.inputs[0], vec![0u8; rows * 16 * 4])]);
+            (g, p, i)
+        };
+        let (ga, pa, ia) = make_plan("plan_a", 64);
+        let (gb, pb, ib) = make_plan("plan_b", 1);
+
+        let mut be = LiveExecBackend::new(Engine::cpu_with_vram_budget(SmArch::Sm120, 64 << 20));
+        for n in ["plan_a", "plan_b"] {
+            be.insert_weight_f32("model", format!("{n}.weight"), &vec![1.0; 256]);
+        }
+        execute_plan(&ga, &pa, &mut be, &ia).unwrap();
+        execute_plan(&ga, &pa, &mut be, &ia).unwrap();
+        assert_eq!(be.stats().pinned_bytes_uploaded_last_run, 0);
+        let arena_a = be.allocated_arena_bytes();
+
+        // B1: a smaller plan shrinks the arena to its own size and drops A's weight (#5331).
+        execute_plan(&gb, &pb, &mut be, &ib).unwrap();
+        let arena_b = usize::try_from(pb.arena.total_arena_bytes).unwrap();
+        assert!(arena_b < arena_a);
+        assert_eq!((be.allocated_arena_bytes(), be.resident_pinned_weight_count()), (arena_b, 1));
+        assert_eq!((be.stats().pinned_weights_evicted_total, be.stats().pinned_bytes_evicted_total), (1, 1024));
+        execute_plan(&ga, &pa, &mut be, &ia).unwrap();
+        assert_eq!((be.allocated_arena_bytes(), be.stats().pinned_bytes_uploaded_last_run), (arena_a, 1024));
+
+        // Cancellation drain releases the arena and staging but keeps the plan's pinned weights.
+        be.drain_ephemeral_keep_pinned();
+        assert_eq!((be.allocated_arena_bytes(), be.resident_pinned_weight_count()), (0, 1));
+    }
+
+    #[test]
+    fn multi_plan_capture_cache_and_require_cuda_refusal() {
+        let mut table = GraphSlotTable::new(16);
+        let owner = Arc::new(());
+        let mut cache = CapturedGraphCache::new(2);
+        let (fp_a, fp_b, fp_c) = (GraphFingerprint([1, 0, 0, 0]), GraphFingerprint([2, 0, 0, 0]), GraphFingerprint([3, 0, 0, 0]));
+        let (va, vb, vc) = (BTreeMap::from([(wkey("a"), 0xA000)]), BTreeMap::from([(wkey("b"), 0xB000)]), BTreeMap::from([(wkey("c"), 0xC000)]));
+        let (la, _) = table.resolve_with_evictions((0xEE01, 1, 0, 0, 1), &Arc::downgrade(&owner), &[], &[]).unwrap();
+        let (lb, _) = table.resolve_with_evictions((0xEE01, 1, 0, 0, 2), &Arc::downgrade(&owner), &[], &[]).unwrap();
+        let (lc, _) = table.resolve_with_evictions((0xEE01, 1, 0, 0, 3), &Arc::downgrade(&owner), &[], &[]).unwrap();
+
+        let (da, db, dc) = ([0x11u8; 32], [0x22u8; 32], [0x33u8; 32]);
+        assert!(cache.insert(CapturedComputeGraph { fingerprint: fp_a, plan_layout_digest: da, arena_va: 0x1000, pinned_vas: va.clone(), lease: la, last_touch: 0 }).is_empty());
+        assert!(cache.insert(CapturedComputeGraph { fingerprint: fp_b, plan_layout_digest: db, arena_va: 0x1000, pinned_vas: vb.clone(), lease: lb, last_touch: 0 }).is_empty());
+        assert_eq!(cache.replayable_slot(fp_a, da, 0x1000, &va, |l| table.is_lease_live(l)), Some(la.slot_idx));
+        assert_eq!(cache.replayable_slot(fp_a, [0x99u8; 32], 0x1000, &va, |l| table.is_lease_live(l)), None);
+        assert_eq!(cache.replayable_slot(fp_b, db, 0x1000, &vb, |l| table.is_lease_live(l)), Some(lb.slot_idx));
+        assert_eq!(cache.replayable_slot(fp_b, db, 0x1000, &BTreeMap::from([(wkey("b"), 0xBEEF)]), |l| table.is_lease_live(l)), None);
+        assert_eq!(cache.insert(CapturedComputeGraph { fingerprint: fp_c, plan_layout_digest: dc, arena_va: 0x1000, pinned_vas: vc.clone(), lease: lc, last_touch: 0 }), vec![la]);
+        assert_eq!(cache.retire_referencing_keys(&BTreeSet::from([wkey("b")])), vec![lb]);
+        assert_eq!(cache.replayable_slot(fp_c, dc, 0x1000, &vc, |l| table.is_lease_live(l)), Some(lc.slot_idx));
+
+        assert!(matches!(LiveExecBackend::new_cuda(Engine::cpu(SmArch::Sm120)).err(), Some(ExecError::CudaRequired { .. })));
+        let mut be = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
+        assert!(matches!(be.set_require_cuda(true), Err(ExecError::CudaRequired { .. })));
+        let mut cpu_be = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
+        let g = Net::record(&[("x", TensorDesc::contiguous([1, 4], DType::F32))], &MemoryWeightResolver::new(), |net, ins| net.add(ins[0], ins[0])).unwrap();
+        let mut plan = compile_plan_ladder(&g, ExecTarget::CpuRef, &HardwareBudget { usable_vram_bytes: 64 << 20, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 }).unwrap().plans.remove(0);
+        plan.target = ExecTarget::Sm120;
+        assert!(matches!(cpu_be.prepare(&g, &plan), Err(ExecError::CudaRequired { .. })));
+    }
+}
