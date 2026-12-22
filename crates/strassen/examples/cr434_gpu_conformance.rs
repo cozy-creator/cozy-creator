@@ -62,8 +62,8 @@ use strassen::internal::nccl_ffi::{NcclLib, NcclProcessRankComm};
 use strassen::nn::ggml::f32_to_fp8_e4m3fn_cpu;
 use strassen::prelude::{
     Attn, Children, DType, FfnAct, Grid, Guidance, Guided, Image, Layout, Mod, Moe, MoeKeys, Norm,
-    Operation, Ops, Preds, Router, RouterScore, Rows, Sampler, SamplerKind, SegKind, SeqLayout,
-    TensorDesc,
+    Operation, Ops, PredictionKind, Preds, Router, RouterScore, Rows, Sampler, SamplerKind,
+    SegKind, SeqLayout, SigmaSpace, TensorDesc,
 };
 use strassen::{Engine, HardwareBudget, SmArch};
 use strassen_kernels::{discover_sidecar_path, loaded_sidecar_identity, pins::sha256_file};
@@ -3008,7 +3008,11 @@ fn case_5_state_and_sampler(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseR
             let x0 = req
                 .import(HostTensor::from_f32(&vec![1.0_f32; dim], [1, dim])?)
                 .await?;
-            let sampler = Sampler::new(SamplerKind::Euler, Grid::flow_match_shifted(30, 3.0)?)?;
+            let sampler = Sampler::new(
+                SamplerKind::Euler,
+                Grid::flow_match_shifted(30, 3.0)?,
+                PredictionKind::Velocity,
+            )?;
             let final_lat = req
                 .sample(x0, &sampler, &kv, |ops, x, st, kv_vals| {
                     let h = ops.linear("step", x, dim)?;
@@ -3086,7 +3090,8 @@ fn case_5_state_and_sampler(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseR
     ] {
         let sampler = Sampler::new(
             SamplerKind::Euler,
-            Grid::sigmas(sigmas_3.clone()).map_err(|e| e.to_string())?,
+            Grid::sigmas(sigmas_3.clone(), SigmaSpace::Flow).map_err(|e| e.to_string())?,
+            PredictionKind::Velocity,
         )
         .map_err(|e| e.to_string())?;
         host.clear_run_io_history();

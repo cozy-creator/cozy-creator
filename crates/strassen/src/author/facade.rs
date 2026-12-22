@@ -12,6 +12,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::marker::PhantomData;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -30,14 +31,14 @@ use crate::author::needs::{AdapterSet, SlotConfig, TokenizeOpts};
 use crate::author::net::{
     AuthorError, AuthorResult, MemoryWeightResolver, Value, WeightResolver, WeightSlot,
 };
-use crate::author::noise::{NoiseSpec, NoiseStream, Rng, generate_noise_bytes};
+use crate::author::noise::{NoiseSpec, generate_noise_bytes};
 use crate::author::ops::{Ops, Seq, SeqLayout};
 use crate::author::pending::Pending;
 use crate::author::pipeline::ComputeHost;
 use crate::author::registry::OperationDescriptor;
 use crate::author::sampler::{
-    Branches, DynamicStepInput, Guidance, Guided, Interval, Prediction, Preds, Sampler, Step,
-    StepFactReads, StepInfo,
+    Branches, DynamicStepInput, Guidance, Guided, Interval, Prediction, Preds,
+    ResolvedDynamicInput, Sampler, Step, StepFactReads, StepInfo,
 };
 use crate::author::session::AuthorSession;
 use crate::author::text::{Encoded, EncodedHostOutput, TextEncode, TextEncoderRole};
@@ -269,8 +270,11 @@ impl<'r> State<'r, Tensor<'r>> {
 /// Macro-support plumbing for `#[derive(Bindings)]` — not part of the stable public API.
 #[doc(hidden)]
 pub mod __bindings_private {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
     use crate::author::net::{InputRecorder, Value};
-    use crate::author::sampler::Preds;
+    use crate::author::sampler::{Preds, ResolvedDynamicInput};
 
     pub trait Sealed {}
 
@@ -337,15 +341,23 @@ pub mod __bindings_private {
         pub(crate) values: Vec<Value<'g>>,
         pub(crate) cursor: usize,
         pub(crate) recorder: Option<InputRecorder<'g>>,
+        pub(crate) dynamic_sink: Option<Rc<RefCell<Vec<ResolvedDynamicInput>>>>,
+        pub(crate) next_step_ordinal: usize,
     }
 
     impl<'g> BindContext<'g> {
         #[inline]
-        pub(crate) fn new(values: &[Value<'g>], recorder: Option<InputRecorder<'g>>) -> Self {
+        pub(crate) fn new(
+            values: &[Value<'g>],
+            recorder: Option<InputRecorder<'g>>,
+            dynamic_sink: Option<Rc<RefCell<Vec<ResolvedDynamicInput>>>>,
+        ) -> Self {
             Self {
                 values: values.to_vec(),
                 cursor: 0,
                 recorder,
+                dynamic_sink,
+                next_step_ordinal: 0,
             }
         }
 
@@ -359,6 +371,18 @@ pub mod __bindings_private {
         #[inline]
         pub(crate) fn recorder(&self) -> Option<InputRecorder<'g>> {
             self.recorder
+        }
+
+        #[inline]
+        pub(crate) fn dynamic_sink(&self) -> Option<Rc<RefCell<Vec<ResolvedDynamicInput>>>> {
+            self.dynamic_sink.as_ref().map(Rc::clone)
+        }
+
+        #[inline]
+        pub(crate) fn next_step_ordinal(&mut self) -> usize {
+            let n = self.next_step_ordinal;
+            self.next_step_ordinal += 1;
+            n
         }
     }
 }
@@ -577,17 +601,27 @@ impl<'r> Bindings<'r> for StepInfo {
         false
     }
     fn collect_inputs(&self, out: &mut Vec<BoundInput<'r>>) {
-        out.push(BoundInput::ScalarF32(self.sigma));
-        out.push(BoundInput::ScalarF32(self.sigma_next));
+        out.push(BoundInput::ScalarF32(self.sigma()));
+        out.push(BoundInput::ScalarF32(self.sigma_next()));
         out.push(BoundInput::ScalarF32(self.dt()));
-        out.push(BoundInput::ScalarF32(self.sigma));
+        out.push(BoundInput::ScalarF32(self.timestep()));
     }
     fn bind_values<'g>(&self, ctx: &mut BindContext<'g>) -> Step<'g> {
         let sigma = ctx.next_value();
         let sigma_next = ctx.next_value();
         let dt = ctx.next_value();
         let timestep = ctx.next_value();
-        Step::from_bind_context(*self, sigma, sigma_next, dt, timestep, ctx.recorder())
+        let ordinal = ctx.next_step_ordinal();
+        Step::from_bind_context(
+            self.clone(),
+            sigma,
+            sigma_next,
+            dt,
+            timestep,
+            ordinal,
+            ctx.dynamic_sink(),
+            ctx.recorder(),
+        )
     }
     fn collect_values<'g>(values: Step<'g>, out: &mut Vec<Value<'g>>) {
         out.push(values.sigma());
@@ -1005,7 +1039,7 @@ struct SampleRecordedCase {
 impl SampleRecordedCase {
     fn matches(&self, step: &StepInfo, guided: bool, is_terminal: bool, apg_first: bool) -> bool {
         if let Some(idx) = self.matched_index
-            && idx != step.index
+            && idx != step.index()
         {
             return false;
         }
@@ -1022,7 +1056,7 @@ impl SampleRecordedCase {
         if let Some(zi_steps) = self.facts.read_zero_init
             && let Some(zi_val) = self.matched_zero_init
         {
-            let cur_zi = step.index < (zi_steps as usize);
+            let cur_zi = step.index() < (zi_steps as usize);
             if cur_zi != zi_val {
                 return false;
             }
@@ -1184,6 +1218,34 @@ impl<'r> Request<'r> {
         Ok((handles, ephemeral))
     }
 
+    fn materialize_dynamic_inputs(
+        &mut self,
+        dynamic: &[ResolvedDynamicInput],
+        handles: &mut Vec<u64>,
+        ephemeral: &mut Vec<u64>,
+    ) -> AuthorResult<()> {
+        for item in dynamic {
+            let rec = match item {
+                ResolvedDynamicInput::ScalarF32(v) => self.host.create_scalar_f32(*v),
+                ResolvedDynamicInput::Noise(spec) => self.host.create_noise(spec),
+            };
+            match rec {
+                Ok((hid, _, _)) => {
+                    ephemeral.push(hid);
+                    handles.push(hid);
+                }
+                Err(e) => {
+                    for &eh in ephemeral.iter() {
+                        self.host.release_handle(eh);
+                    }
+                    ephemeral.clear();
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn release_ephemeral(&mut self, ephemeral: &[u64]) {
         for &hid in ephemeral {
             self.host.release_handle(hid);
@@ -1241,17 +1303,23 @@ impl<'r> Request<'r> {
             .zip(&bound)
             .map(|(n, b)| (n.as_str(), Self::bound_input_desc(b)))
             .collect();
+        let dynamic_sink = Rc::new(RefCell::new(Vec::<ResolvedDynamicInput>::new()));
         let graph = Ops::record_with_slot(
             self.host.default_weight_slot(),
             &descs,
             self.host.weight_resolver(),
             |ops, vals| {
-                let mut ctx = BindContext::new(vals, Some(ops.input_recorder()));
+                let mut ctx = BindContext::new(
+                    vals,
+                    Some(ops.input_recorder()),
+                    Some(Rc::clone(&dynamic_sink)),
+                );
                 let bound_vals = src.bind_values(&mut ctx);
                 f(ops, bound_vals)
             },
         )?;
-        let (handles, ephemeral) = self.materialize_bound_handles(&bound)?;
+        let (mut handles, mut ephemeral) = self.materialize_bound_handles(&bound)?;
+        self.materialize_dynamic_inputs(&dynamic_sink.borrow(), &mut handles, &mut ephemeral)?;
         let outs_res = self.host.run_graph_handles(&graph, &handles);
         self.release_ephemeral(&ephemeral);
         let outs = outs_res?;
@@ -1665,18 +1733,24 @@ impl<'r> Request<'r> {
                 .zip(&bound)
                 .map(|(n, b)| (n.as_str(), Self::bound_input_desc(b)))
                 .collect();
+            let dynamic_sink = Rc::new(RefCell::new(Vec::<ResolvedDynamicInput>::new()));
             let graph = Ops::record_multi_with_slot_and_rank(
                 self.host.default_weight_slot(),
                 self.host.ulysses_rank(),
                 &descs,
                 self.host.weight_resolver(),
                 |ops, vals| {
-                    let mut ctx = BindContext::new(vals, Some(ops.input_recorder()));
+                    let mut ctx = BindContext::new(
+                        vals,
+                        Some(ops.input_recorder()),
+                        Some(Rc::clone(&dynamic_sink)),
+                    );
                     let bound_vals = inputs.bind_values(&mut ctx);
                     Ok(vec![f(ops, bound_vals)?])
                 },
             )?;
-            let (handles, ephemeral) = self.materialize_bound_handles(&bound)?;
+            let (mut handles, mut ephemeral) = self.materialize_bound_handles(&bound)?;
+            self.materialize_dynamic_inputs(&dynamic_sink.borrow(), &mut handles, &mut ephemeral)?;
             let run_res = self.host.run_graph_handles(&graph, &handles);
             self.release_ephemeral(&ephemeral);
             let outs = run_res?;
@@ -1720,18 +1794,24 @@ impl<'r> Request<'r> {
                 .zip(&bound)
                 .map(|(n, b)| (n.as_str(), Self::bound_input_desc(b)))
                 .collect();
+            let dynamic_sink = Rc::new(RefCell::new(Vec::<ResolvedDynamicInput>::new()));
             let graph = Ops::record_multi_with_slot_and_rank(
                 self.host.default_weight_slot(),
                 self.host.ulysses_rank(),
                 &descs,
                 self.host.weight_resolver(),
                 |ops, vals| {
-                    let mut ctx = BindContext::new(vals, Some(ops.input_recorder()));
+                    let mut ctx = BindContext::new(
+                        vals,
+                        Some(ops.input_recorder()),
+                        Some(Rc::clone(&dynamic_sink)),
+                    );
                     let bound_vals = inputs.bind_values(&mut ctx);
                     f(ops, bound_vals)
                 },
             )?;
-            let (handles, ephemeral) = self.materialize_bound_handles(&bound)?;
+            let (mut handles, mut ephemeral) = self.materialize_bound_handles(&bound)?;
+            self.materialize_dynamic_inputs(&dynamic_sink.borrow(), &mut handles, &mut ephemeral)?;
             let run_res = self.host.run_graph_handles(&graph, &handles);
             self.release_ephemeral(&ephemeral);
             let outs = run_res?;
@@ -1976,7 +2056,9 @@ impl<'r> Request<'r> {
                             return Ok(None);
                         };
                         bound_cursor += 1;
-                        if idx_in_pos < state_count {
+                        if idx_in_pos < state_count
+                            || idx_in_pos - state_count >= bound_inputs.len()
+                        {
                             return Ok(None);
                         }
                         let BoundInput::ScalarI64(raw_i64) = bound_inputs[idx_in_pos - state_count]
@@ -2110,13 +2192,18 @@ impl<'r> Request<'r> {
             descs.push((names[state_count + i].as_str(), Self::bound_input_desc(b)));
         }
 
+        let dynamic_sink = Rc::new(RefCell::new(Vec::<ResolvedDynamicInput>::new()));
         let graph = Ops::record_multi_with_slot_and_rank(
             self.host.default_weight_slot(),
             self.host.ulysses_rank(),
             &descs,
             self.host.weight_resolver(),
             |ops, vals| {
-                let mut ctx = BindContext::new(vals, Some(ops.input_recorder()));
+                let mut ctx = BindContext::new(
+                    vals,
+                    Some(ops.input_recorder()),
+                    Some(Rc::clone(&dynamic_sink)),
+                );
                 let state_vals = state.current.bind_values(&mut ctx);
                 let input_vals = inputs.bind_values(&mut ctx);
                 let (next_state_vals, extra_out) = step(ops, state_vals, input_vals)?;
@@ -2158,7 +2245,12 @@ impl<'r> Request<'r> {
             }
         }
 
-        let (input_handles, ephemeral) = self.materialize_bound_handles(&bound_inputs)?;
+        let (mut input_handles, mut ephemeral) = self.materialize_bound_handles(&bound_inputs)?;
+        self.materialize_dynamic_inputs(
+            &dynamic_sink.borrow(),
+            &mut input_handles,
+            &mut ephemeral,
+        )?;
         let mut in_handles = Vec::with_capacity(old_handles.len() + input_handles.len());
         in_handles.extend_from_slice(&old_handles);
         in_handles.extend_from_slice(&input_handles);
@@ -2362,6 +2454,15 @@ impl<'r> Request<'r> {
                 detail: "sampler has 0 steps".into(),
             });
         }
+        if sampler.requires_noise() && sampler.noise_stream().is_none() {
+            return Err(AuthorError::InvalidOp {
+                op: "Request::sample".into(),
+                detail: format!(
+                    "stochastic sampler {:?} requires Sampler::with_noise(NoiseStream); refusing implicit seed 0",
+                    sampler.kind()
+                ),
+            });
+        }
 
         let guidance_spec = cond.__guidance_spec();
         if let Some((ref g, ref interval)) = guidance_spec {
@@ -2432,24 +2533,21 @@ impl<'r> Request<'r> {
         let mut pre_ts_h = Vec::with_capacity(steps.len());
         let pre_res: AuthorResult<()> = (|| {
             for s in &steps {
-                pre_sigma_h.push(cached_scalar_f32(self.host, &mut scalar_cache, s.sigma)?);
+                pre_sigma_h.push(cached_scalar_f32(self.host, &mut scalar_cache, s.sigma())?);
                 pre_sigma_next_h.push(cached_scalar_f32(
                     self.host,
                     &mut scalar_cache,
-                    s.sigma_next,
+                    s.sigma_next(),
                 )?);
                 pre_dt_h.push(cached_scalar_f32(self.host, &mut scalar_cache, s.dt())?);
                 pre_ts_h.push(cached_scalar_f32(
                     self.host,
                     &mut scalar_cache,
-                    sampler.model_timestep_at(s.index),
+                    s.timestep(),
                 )?);
             }
             Ok(())
         })();
-
-        let default_noise_stream = NoiseStream::new(Rng::TorchCpu, 0, 0);
-        let noise_stream = sampler.noise_stream().unwrap_or(&default_noise_stream);
 
         let mut recorded_cases: Vec<SampleRecordedCase> = Vec::new();
         let mut apg_seen_guided = false;
@@ -2457,21 +2555,21 @@ impl<'r> Request<'r> {
         let mut loop_res: AuthorResult<()> = pre_res;
         if loop_res.is_ok() {
             loop_res = (|| -> AuthorResult<()> {
-                for (step_pos, &step_info) in steps.iter().enumerate() {
+                for (step_pos, step_info) in steps.iter().enumerate() {
                     self.check_cancelled()?;
                     self.host
-                        .on_progress(step_info.index, step_info.total, "sampling");
+                        .on_progress(step_info.index(), step_info.total(), "sampling");
 
                     let is_guided = guidance_spec
                         .as_ref()
-                        .is_some_and(|(_, interval)| interval.contains(&step_info));
-                    let is_terminal = sampler.is_step_terminal(&step_info);
+                        .is_some_and(|(_, interval)| interval.contains(step_info));
+                    let is_terminal = sampler.is_step_terminal(step_info);
                     let apg_first = has_apg_mom && is_guided && !apg_seen_guided;
 
                     // Reuse cached recorded graph if a previous case matches every read host fact!
                     let case_idx = if let Some(idx) = recorded_cases
                         .iter()
-                        .position(|c| c.matches(&step_info, is_guided, is_terminal, apg_first))
+                        .position(|c| c.matches(step_info, is_guided, is_terminal, apg_first))
                     {
                         idx
                     } else {
@@ -2522,7 +2620,7 @@ impl<'r> Request<'r> {
                                 let hist_vals = &vals[1..1 + hist_len];
                                 let apg_in_val = has_apg_mom.then(|| vals[1 + hist_len]);
                                 let st = Step::for_sample_recording(
-                                    step_info,
+                                    step_info.clone(),
                                     vals[base_step],
                                     vals[base_step + 1],
                                     vals[base_step + 2],
@@ -2544,6 +2642,7 @@ impl<'r> Request<'r> {
                                         let mut stage_ctx = BindContext::new(
                                             &vals[base_cond..],
                                             Some(ops.input_recorder()),
+                                            None,
                                         );
                                         let stage_cond = cond.bind_values(&mut stage_ctx);
                                         let raw_pred = predict(ops, cur_x, stage_st, stage_cond)?;
@@ -2566,7 +2665,7 @@ impl<'r> Request<'r> {
                                                 preds.cond
                                             }
                                         };
-                                        Ok(Prediction::Velocity(pred_val))
+                                        Ok(Prediction::from_kind(sampler.predicts(), pred_val))
                                     },
                                 )?;
 
@@ -2626,19 +2725,19 @@ impl<'r> Request<'r> {
                                         sampler,
                                         guidance_spec.as_ref().map(|(g, _)| *g),
                                         name,
-                                        s.index,
+                                        s.index(),
                                     )?;
                                     let _ = cached_scalar_f32(self.host, &mut scalar_cache, val)?;
                                 }
                             }
                         }
 
-                        let matched_index = captured_facts.read_index.then_some(step_info.index);
+                        let matched_index = captured_facts.read_index.then_some(step_info.index());
                         let matched_guided = captured_facts.read_guided.then_some(is_guided);
                         let matched_terminal = captured_facts.read_terminal.then_some(is_terminal);
                         let matched_zero_init = captured_facts
                             .read_zero_init
-                            .map(|zi| step_info.index < (zi as usize));
+                            .map(|zi| step_info.index() < (zi as usize));
                         let matched_apg_first = has_apg_mom.then_some(apg_first);
 
                         recorded_cases.push(SampleRecordedCase {
@@ -2672,7 +2771,7 @@ impl<'r> Request<'r> {
                                     sampler,
                                     guidance_spec.as_ref().map(|(g, _)| *g),
                                     name,
-                                    step_info.index,
+                                    step_info.index(),
                                 )?;
                                 in_handles.push(cached_scalar_f32(
                                     self.host,
@@ -2681,9 +2780,18 @@ impl<'r> Request<'r> {
                                 )?);
                             }
                             DynamicStepInput::Noise(req) => {
+                                let noise_stream = sampler.noise_stream().ok_or_else(|| {
+                                    for &nh in &step_noise_handles {
+                                        self.host.release_handle(nh);
+                                    }
+                                    AuthorError::InvalidOp {
+                                        op: "Request::sample".into(),
+                                        detail: "Step::noise requires Sampler::with_noise(NoiseStream); refusing implicit seed 0".into(),
+                                    }
+                                })?;
                                 let spec = noise_stream.step_spec(
                                     req.slot,
-                                    step_info.schedule_index,
+                                    step_info.schedule_index(),
                                     req.stage,
                                     &req.shape,
                                     req.dtype,

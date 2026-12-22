@@ -14,16 +14,18 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use crate::author::facade::{Request, Tensor};
 use crate::author::net::{AuthorError, AuthorResult, InputRecorder, Value};
-use crate::author::noise::NoiseStream;
+use crate::author::noise::{NoiseSpec, NoiseStream};
 use crate::author::ops::Ops;
 use crate::exec::graph::{DType, TensorDesc, ValId};
 
@@ -182,12 +184,19 @@ impl Guidance {
                 check_same_shape(ops, p.cond, u, "Guidance::apply_op")?;
                 let orig_desc = ops.desc(p.cond)?;
                 let n = orig_desc.numel()?;
+                let (batch_dim, item_numel) = if orig_desc.shape.len() <= 1 {
+                    (1usize, n)
+                } else {
+                    let b = orig_desc.shape[0];
+                    (b, n / b)
+                };
                 let ((c, dt), (u, _)) = (to_f32_op(ops, p.cond)?, to_f32_op(ops, u)?);
-                let c_row = ops.reshape(c, [1, n])?;
-                let u_row = ops.reshape(u, [1, n])?;
+                let c_row = ops.reshape(c, [batch_dim, 1, item_numel])?;
+                let u_row = ops.reshape(u, [batch_dim, 1, item_numel])?;
                 let u_hat = ops.l2_normalize_rows(u_row, L2_NORM_EPS)?;
                 let dot_uhat = ops.bmm_nt(c_row, u_hat)?;
-                let proj_row = ops.scale_by(u_hat, dot_uhat)?;
+                let dot_exp = ops.expand(dot_uhat, &[batch_dim, 1, item_numel])?;
+                let proj_row = ops.mul(u_hat, dot_exp)?;
                 let proj = ops.reshape(proj_row, orig_desc.shape.clone())?;
                 // s* * u + scale * (c - s* * u) == scale * (c - proj) + proj
                 let diff = ops.subtract(c, proj)?;
@@ -209,6 +218,12 @@ impl Guidance {
                 check_same_shape(ops, p.cond, u, "Guidance::apply_op")?;
                 let orig_desc = ops.desc(p.cond)?;
                 let n = orig_desc.numel()?;
+                let (batch_dim, item_numel) = if orig_desc.shape.len() <= 1 {
+                    (1usize, n)
+                } else {
+                    let b = orig_desc.shape[0];
+                    (b, n / b)
+                };
                 let ((c, dt), (u, _)) = (to_f32_op(ops, p.cond)?, to_f32_op(ops, u)?);
                 let mut diff = ops.subtract(c, u)?;
 
@@ -239,21 +254,27 @@ impl Guidance {
                 };
 
                 if norm_threshold > 0.0 {
-                    let d_row = ops.reshape(diff, [1, n])?;
+                    let d_row = ops.reshape(diff, [batch_dim, 1, item_numel])?;
                     let d_hat = ops.l2_normalize_rows(d_row, L2_NORM_EPS)?;
-                    let d_norm = ops.bmm_nt(d_row, d_hat)?; // [1, 1] F32 == ||diff||_2
+                    let d_norm = ops.bmm_nt(d_row, d_hat)?; // [B, 1, 1] F32 == per-item ||diff||_2
                     let eta = if let Some(t) = try_step_table(st, "__apg_norm_threshold")? {
-                        ops.reshape(t, [1, 1])?
+                        let t3 = ops.reshape(t, [1, 1, 1])?;
+                        if batch_dim == 1 {
+                            t3
+                        } else {
+                            ops.expand(t3, &[batch_dim, 1, 1])?
+                        }
                     } else {
                         // Standalone fallback without bound table: 2*sigmoid(0) == 1.0 -> scale by eta.
                         let zero = ops.scale(d_norm, 0.0)?;
                         let one = ops.two_sigmoid(zero)?;
                         ops.scale(one, norm_threshold)?
                     };
-                    // min(||d||_2, eta) = eta - relu(eta - ||d||_2)
+                    // min(||d||_2, eta) = eta - relu(eta - ||d||_2) per batch item
                     let gap = ops.subtract(eta, d_norm)?;
                     let clamped_norm = ops.subtract(eta, ops.relu(gap)?)?;
-                    let clamped_row = ops.scale_by(d_hat, clamped_norm)?;
+                    let clamped_norm_exp = ops.expand(clamped_norm, &[batch_dim, 1, item_numel])?;
+                    let clamped_row = ops.mul(d_hat, clamped_norm_exp)?;
                     let clamped = ops.reshape(clamped_row, orig_desc.shape.clone())?;
                     // Preserve `diff`'s layout via zero-diff add only when layout differs.
                     diff = if orig_desc.layout == crate::exec::graph::Layout::Contiguous {
@@ -264,12 +285,13 @@ impl Guidance {
                     };
                 }
 
-                // Orthogonal component: d_orth = diff - (<diff, c_hat> * c_hat)
-                let c_row = ops.reshape(c, [1, n])?;
+                // Per-item orthogonal component: d_orth = diff - (<diff, c_hat> * c_hat)
+                let c_row = ops.reshape(c, [batch_dim, 1, item_numel])?;
                 let c_hat = ops.l2_normalize_rows(c_row, L2_NORM_EPS)?;
-                let d_row2 = ops.reshape(diff, [1, n])?;
+                let d_row2 = ops.reshape(diff, [batch_dim, 1, item_numel])?;
                 let dot_chat = ops.bmm_nt(d_row2, c_hat)?;
-                let proj_row = ops.scale_by(c_hat, dot_chat)?;
+                let dot_chat_exp = ops.expand(dot_chat, &[batch_dim, 1, item_numel])?;
+                let proj_row = ops.mul(c_hat, dot_chat_exp)?;
                 let proj = ops.reshape(proj_row, orig_desc.shape.clone())?;
                 let d_orth = ops.subtract(diff, proj)?;
                 let scaled_orth = scale_with_step_or_const(
@@ -349,21 +371,141 @@ impl<'g> Preds<'g> {
 // A1 · Data-Bound StepInfo and Step<'g>
 // ============================================================================
 
-/// Per-step schedule metadata yielded once per logical accepted update by [`Sampler::steps`]
-/// (`API-REVISION` A1).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// Resolved dynamic step input captured during a [`crate::author::facade::Bindings`] recording
+/// (`advance` / `compute`) so the host binds table scalars and per-step noise tensors BEFORE launch.
+#[derive(Debug, Clone)]
+pub(crate) enum ResolvedDynamicInput {
+    ScalarF32(f32),
+    Noise(NoiseSpec),
+}
+
+/// Identifies which stage's sigma/alpha coordinates a [`Step`] represents inside multi-stage
+/// integrators (`Heun` stage 1 uses `sigma_next`; `PiFlow` substep `k` uses `sigma_k`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StageSigmaKind {
+    Primary,
+    HeunNext,
+    PiFlowSubstep { k: u32, substeps: u32 },
+}
+
+impl StageSigmaKind {
+    fn qualify_table_name(self, base: &str) -> Cow<'_, str> {
+        match self {
+            Self::Primary => Cow::Borrowed(base),
+            Self::HeunNext => Cow::Owned(format!("__s1{base}")),
+            Self::PiFlowSubstep { k: 0, .. } => Cow::Borrowed(base),
+            Self::PiFlowSubstep { k, .. } => Cow::Owned(format!("__pf{k}{base}")),
+        }
+    }
+}
+
+/// Opaque per-step identity yielded once per logical accepted update by [`Sampler::steps`]
+/// (`be67dad04`, `API-REVISION` A1).
+///
+/// Built exclusively by [`Sampler::steps`]: carries the schedule index, sigmas, real model
+/// timestep, per-step named table rows, optional [`NoiseStream`], guided flag, prediction kind,
+/// and sigma space so explicit `Request::advance` loops lose nothing compared to `Request::sample`.
+#[derive(Clone, Debug, PartialEq)]
 pub struct StepInfo {
-    pub index: usize,
-    pub schedule_index: usize,
-    pub total: usize,
-    pub sigma: f32,
-    pub sigma_next: f32,
+    index: usize,
+    schedule_index: usize,
+    total: usize,
+    sigma: f32,
+    sigma_next: f32,
+    timestep: f32,
+    is_terminal: bool,
+    tables: Arc<BTreeMap<&'static str, f32>>,
+    noise_stream: Option<NoiseStream>,
+    guided: bool,
+    predicts: PredictionKind,
+    sigma_space: SigmaSpace,
+    sampler_ctx: Option<Arc<Sampler>>,
 }
 
 impl StepInfo {
     #[inline]
+    pub fn index(&self) -> usize {
+        self.index
+    }
+
+    #[inline]
+    pub fn schedule_index(&self) -> usize {
+        self.schedule_index
+    }
+
+    #[inline]
+    pub fn total(&self) -> usize {
+        self.total
+    }
+
+    #[inline]
+    pub fn sigma(&self) -> f32 {
+        self.sigma
+    }
+
+    #[inline]
+    pub fn sigma_next(&self) -> f32 {
+        self.sigma_next
+    }
+
+    #[inline]
+    pub fn timestep(&self) -> f32 {
+        self.timestep
+    }
+
+    #[inline]
     pub fn dt(&self) -> f32 {
         self.sigma_next - self.sigma
+    }
+
+    #[inline]
+    pub fn guided(&self) -> bool {
+        self.guided
+    }
+
+    /// Set this step's `guided` flag according to `interval` for explicit `Request::advance` loops.
+    #[inline]
+    pub fn guided_in(mut self, interval: &Interval) -> Self {
+        self.guided = interval.contains(&self);
+        self
+    }
+
+    #[inline]
+    pub(crate) fn is_terminal(&self) -> bool {
+        self.is_terminal
+    }
+
+    #[inline]
+    pub(crate) fn predicts(&self) -> PredictionKind {
+        self.predicts
+    }
+
+    #[inline]
+    pub(crate) fn sigma_space(&self) -> SigmaSpace {
+        self.sigma_space
+    }
+
+    #[inline]
+    pub(crate) fn resolve_table_value(&self, name: &str) -> AuthorResult<f32> {
+        if let Some(&v) = self.tables.get(name) {
+            return Ok(v);
+        }
+        if let Some(ref sampler) = self.sampler_ctx {
+            return sampler.resolve_table_value(name, self.index);
+        }
+        Err(err_op(
+            "Step::table",
+            format!("step table '{name}' is not bound in this recording"),
+        ))
+    }
+
+    #[inline]
+    pub(crate) fn can_resolve_table(&self, name: &str) -> bool {
+        self.tables.contains_key(name)
+            || self
+                .sampler_ctx
+                .as_ref()
+                .is_some_and(|s| s.resolve_table_value(name, self.index).is_ok())
     }
 }
 
@@ -413,23 +555,24 @@ pub struct Step<'g> {
     dt: Value<'g>,
     timestep: Value<'g>,
     tables: BTreeMap<String, Value<'g>>,
-    host_index: usize,
-    host_schedule_index: usize,
-    host_total: usize,
+    step_info: StepInfo,
     host_stage: u8,
+    stage_kind: StageSigmaKind,
     host_guided: bool,
     host_is_terminal: bool,
-    allow_dynamic_tables: bool,
+    sample_mode: bool,
+    bind_ordinal: usize,
     facts: Rc<RefCell<StepFactReads>>,
+    dynamic_sink: Option<Rc<RefCell<Vec<ResolvedDynamicInput>>>>,
     recorder: Option<InputRecorder<'g>>,
 }
 
 impl std::fmt::Debug for Step<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Step")
-            .field("index", &self.host_index)
-            .field("schedule_index", &self.host_schedule_index)
-            .field("total", &self.host_total)
+            .field("index", &self.step_info.index)
+            .field("schedule_index", &self.step_info.schedule_index)
+            .field("total", &self.step_info.total)
             .field("stage", &self.host_stage)
             .field("guided", &self.host_guided)
             .field("tables", &self.tables.keys().collect::<Vec<_>>())
@@ -438,9 +581,9 @@ impl std::fmt::Debug for Step<'_> {
 }
 
 impl<'g> Step<'g> {
-    /// Construct a [`Step<'g>`] directly inside an `Ops::record` closure from pre-bound scalar
-    /// [`Value<'g>`] inputs.
-    pub fn from_values(
+    /// Internal test/recording constructor from pre-bound scalar [`Value<'g>`] inputs.
+    #[allow(dead_code)]
+    pub(crate) fn from_values(
         ops: &Ops<'g>,
         info: StepInfo,
         sigma: Value<'g>,
@@ -448,46 +591,55 @@ impl<'g> Step<'g> {
         dt: Value<'g>,
         timestep: Value<'g>,
     ) -> Self {
+        let guided = info.guided;
+        let is_terminal = info.is_terminal;
         Self {
             sigma,
             sigma_next,
             dt,
             timestep,
             tables: BTreeMap::new(),
-            host_index: info.index,
-            host_schedule_index: info.schedule_index,
-            host_total: info.total,
+            step_info: info,
             host_stage: 0,
-            host_guided: false,
-            host_is_terminal: info.sigma_next <= 0.0,
-            allow_dynamic_tables: false,
+            stage_kind: StageSigmaKind::Primary,
+            host_guided: guided,
+            host_is_terminal: is_terminal,
+            sample_mode: false,
+            bind_ordinal: 0,
             facts: Rc::new(RefCell::new(StepFactReads::default())),
+            dynamic_sink: None,
             recorder: Some(ops.input_recorder()),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_bind_context(
         info: StepInfo,
         sigma: Value<'g>,
         sigma_next: Value<'g>,
         dt: Value<'g>,
         timestep: Value<'g>,
+        bind_ordinal: usize,
+        dynamic_sink: Option<Rc<RefCell<Vec<ResolvedDynamicInput>>>>,
         recorder: Option<InputRecorder<'g>>,
     ) -> Self {
+        let guided = info.guided;
+        let is_terminal = info.is_terminal;
         Self {
             sigma,
             sigma_next,
             dt,
             timestep,
             tables: BTreeMap::new(),
-            host_index: info.index,
-            host_schedule_index: info.schedule_index,
-            host_total: info.total,
+            step_info: info,
             host_stage: 0,
-            host_guided: false,
-            host_is_terminal: info.sigma_next <= 0.0,
-            allow_dynamic_tables: false,
+            stage_kind: StageSigmaKind::Primary,
+            host_guided: guided,
+            host_is_terminal: is_terminal,
+            sample_mode: false,
+            bind_ordinal,
             facts: Rc::new(RefCell::new(StepFactReads::default())),
+            dynamic_sink,
             recorder,
         }
     }
@@ -509,32 +661,35 @@ impl<'g> Step<'g> {
             dt,
             timestep,
             tables: BTreeMap::new(),
-            host_index: info.index,
-            host_schedule_index: info.schedule_index,
-            host_total: info.total,
+            step_info: info,
             host_stage: 0,
+            stage_kind: StageSigmaKind::Primary,
             host_guided: guided,
             host_is_terminal: is_terminal,
-            allow_dynamic_tables: true,
+            sample_mode: true,
+            bind_ordinal: 0,
             facts: Rc::new(RefCell::new(StepFactReads::default())),
+            dynamic_sink: None,
             recorder: Some(recorder),
         }
     }
 
     #[inline]
-    pub fn with_guided(mut self, guided: bool) -> Self {
+    #[allow(dead_code)]
+    pub(crate) fn with_guided(mut self, guided: bool) -> Self {
         self.host_guided = guided;
         self
     }
 
     #[inline]
-    pub fn with_stage(mut self, stage: u8) -> Self {
+    pub(crate) fn with_stage(mut self, stage: u8) -> Self {
         self.host_stage = stage;
         self
     }
 
     #[inline]
-    pub fn with_table_value(mut self, name: impl Into<String>, value: Value<'g>) -> Self {
+    #[allow(dead_code)]
+    pub(crate) fn with_table_value(mut self, name: impl Into<String>, value: Value<'g>) -> Self {
         self.tables.insert(name.into(), value);
         self
     }
@@ -543,17 +698,30 @@ impl<'g> Step<'g> {
     pub(crate) fn with_stage_at_next(&self, stage: u8, next_timestep: Value<'g>) -> Self {
         let mut derived = self.clone();
         derived.host_stage = stage;
+        derived.stage_kind = StageSigmaKind::HeunNext;
         derived.sigma = self.sigma_next;
         derived.timestep = next_timestep;
         derived
     }
 
     #[inline]
-    pub(crate) fn with_stage_sigma(&self, stage: u8, sigma: Value<'g>, dt: Value<'g>) -> Self {
+    pub(crate) fn with_stage_sigma(
+        &self,
+        k: u32,
+        substeps: u32,
+        sigma: Value<'g>,
+        timestep: Value<'g>,
+        dt: Value<'g>,
+    ) -> Self {
         let mut derived = self.clone();
-        derived.host_stage = stage;
+        derived.host_stage = k as u8;
+        derived.stage_kind = if k == 0 {
+            StageSigmaKind::Primary
+        } else {
+            StageSigmaKind::PiFlowSubstep { k, substeps }
+        };
         derived.sigma = sigma;
-        derived.timestep = sigma;
+        derived.timestep = timestep;
         derived.dt = dt;
         derived
     }
@@ -572,12 +740,17 @@ impl<'g> Step<'g> {
     #[inline]
     pub(crate) fn is_zero_init(&self, zero_init_steps: u32) -> bool {
         self.facts.borrow_mut().read_zero_init = Some(zero_init_steps);
-        self.host_index < (zero_init_steps as usize)
+        self.step_info.index < (zero_init_steps as usize)
     }
 
     #[inline]
     pub(crate) fn host_index_raw(&self) -> usize {
-        self.host_index
+        self.step_info.index
+    }
+
+    #[inline]
+    pub(crate) fn stage_kind(&self) -> StageSigmaKind {
+        self.stage_kind
     }
 
     /// Bound scalar `sigma` at the current stage (data input, never re-records).
@@ -609,20 +782,39 @@ impl<'g> Step<'g> {
         if let Some(&v) = self.tables.get(name) {
             return Ok(v);
         }
-        if self.allow_dynamic_tables
-            && let Some(rec) = self.recorder
-        {
-            let mut facts = self.facts.borrow_mut();
-            if let Some(&val_id) = facts.dynamic_tables.get(name) {
-                return Ok(Value::from_val_id(val_id));
+        if let Some(rec) = self.recorder {
+            if self.sample_mode {
+                let mut facts = self.facts.borrow_mut();
+                if let Some(&val_id) = facts.dynamic_tables.get(name) {
+                    return Ok(Value::from_val_id(val_id));
+                }
+                let desc = TensorDesc::contiguous(Vec::new(), DType::F32);
+                let val = rec.add_input(&format!("step_table_{name}"), desc);
+                facts.dynamic_tables.insert(name.to_owned(), val.id());
+                facts.dynamic_inputs.push(DynamicStepInput::Table {
+                    name: name.to_owned(),
+                });
+                return Ok(val);
             }
-            let desc = TensorDesc::contiguous(Vec::new(), DType::F32);
-            let val = rec.add_input(&format!("step_table_{name}"), desc);
-            facts.dynamic_tables.insert(name.to_owned(), val.id());
-            facts.dynamic_inputs.push(DynamicStepInput::Table {
-                name: name.to_owned(),
-            });
-            return Ok(val);
+            if let Some(ref sink) = self.dynamic_sink {
+                {
+                    let facts = self.facts.borrow();
+                    if let Some(&val_id) = facts.dynamic_tables.get(name) {
+                        return Ok(Value::from_val_id(val_id));
+                    }
+                }
+                let scalar_val = self.step_info.resolve_table_value(name)?;
+                let mut facts = self.facts.borrow_mut();
+                let desc = TensorDesc::contiguous(Vec::new(), DType::F32);
+                let val = rec.add_input(&format!("step{}_table_{name}", self.bind_ordinal), desc);
+                facts.dynamic_tables.insert(name.to_owned(), val.id());
+                facts.dynamic_inputs.push(DynamicStepInput::Table {
+                    name: name.to_owned(),
+                });
+                sink.borrow_mut()
+                    .push(ResolvedDynamicInput::ScalarF32(scalar_val));
+                return Ok(val);
+            }
         }
         Err(err_op(
             "Step::table",
@@ -639,6 +831,18 @@ impl<'g> Step<'g> {
                 format!("noise shape {:?} must be non-empty", shape),
             ));
         }
+        if !matches!(dtype, DType::F32 | DType::Bf16 | DType::Fp16) {
+            return Err(err_op(
+                "Step::noise",
+                format!("noise dtype must be floating-point (F32/Bf16/Fp16), got {dtype}"),
+            ));
+        }
+        let stream = self.step_info.noise_stream.as_ref().ok_or_else(|| {
+            err_op(
+                "Step::noise",
+                "Step::noise requires Sampler::with_noise(NoiseStream); refusing implicit seed 0",
+            )
+        })?;
         let rec = self.recorder.ok_or_else(|| {
             err_op(
                 "Step::noise",
@@ -663,7 +867,13 @@ impl<'g> Step<'g> {
             return Ok(Value::from_val_id(existing.val_id));
         }
         let desc = TensorDesc::contiguous(shape.to_vec(), dtype);
-        let val = rec.add_input(&format!("step_noise_s{}_k{slot}", self.host_stage), desc);
+        let val = rec.add_input(
+            &format!(
+                "step{}_noise_s{}_k{slot}",
+                self.bind_ordinal, self.host_stage
+            ),
+            desc,
+        );
         let req = StepNoiseRequest {
             slot,
             stage: self.host_stage,
@@ -673,6 +883,16 @@ impl<'g> Step<'g> {
         };
         facts.noise_requests.push(req.clone());
         facts.dynamic_inputs.push(DynamicStepInput::Noise(req));
+        if let Some(ref sink) = self.dynamic_sink {
+            let spec = stream.step_spec(
+                slot,
+                self.step_info.schedule_index,
+                self.host_stage,
+                shape,
+                dtype,
+            );
+            sink.borrow_mut().push(ResolvedDynamicInput::Noise(spec));
+        }
         Ok(val)
     }
 
@@ -680,7 +900,7 @@ impl<'g> Step<'g> {
     #[inline]
     pub fn index(&self) -> usize {
         self.facts.borrow_mut().read_index = true;
-        self.host_index
+        self.step_info.index
     }
 
     /// Host fact: stage index within a multi-stage update (0 = predictor, 1 = corrector).
@@ -700,7 +920,10 @@ impl<'g> Step<'g> {
 }
 
 fn try_step_table<'g>(st: &Step<'g>, name: &str) -> AuthorResult<Option<Value<'g>>> {
-    if st.tables.contains_key(name) || st.allow_dynamic_tables {
+    if st.tables.contains_key(name)
+        || st.sample_mode
+        || (st.dynamic_sink.is_some() && st.step_info.can_resolve_table(name))
+    {
         Ok(Some(st.table(name)?))
     } else {
         Ok(None)
@@ -725,6 +948,24 @@ fn scale_with_step_or_const<'g>(
 // A3 · Sampler Library (`Grid`, `Truncation`, `Prediction`, `SamplerKind`, `Sampler`)
 // ============================================================================
 
+/// Model prediction parameterization declared once on [`Sampler::new`] (`be67dad04`, `API-REVISION` A3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PredictionKind {
+    Velocity,
+    Epsilon,
+    V,
+    Sample,
+}
+
+/// Noise-schedule coordinate space for [`Grid::Sigmas`] (`be67dad04`, `API-REVISION` A3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SigmaSpace {
+    Flow,
+    VarianceExploding,
+}
+
 /// Model prediction parameterization consumed by [`Sampler::step_op`] / [`Sampler::integrate_op`]
 /// (`API-REVISION` A3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -742,13 +983,36 @@ impl<'g> Prediction<'g> {
             Self::Velocity(v) | Self::Epsilon(v) | Self::V(v) | Self::Sample(v) => v,
         }
     }
+
+    #[inline]
+    pub const fn kind(self) -> PredictionKind {
+        match self {
+            Self::Velocity(_) => PredictionKind::Velocity,
+            Self::Epsilon(_) => PredictionKind::Epsilon,
+            Self::V(_) => PredictionKind::V,
+            Self::Sample(_) => PredictionKind::Sample,
+        }
+    }
+
+    #[inline]
+    pub const fn from_kind(kind: PredictionKind, value: Value<'g>) -> Self {
+        match kind {
+            PredictionKind::Velocity => Self::Velocity(value),
+            PredictionKind::Epsilon => Self::Epsilon(value),
+            PredictionKind::V => Self::V(value),
+            PredictionKind::Sample => Self::Sample(value),
+        }
+    }
 }
 
-/// Schedule grid backing a [`Sampler`] (`API-REVISION` A3).
+/// Schedule grid backing a [`Sampler`] (`be67dad04`, `API-REVISION` A3).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "grid", rename_all = "snake_case")]
 pub enum Grid {
-    Sigmas(Vec<f32>),
+    Sigmas {
+        sigmas: Vec<f32>,
+        space: SigmaSpace,
+    },
     Times {
         t: Vec<f32>,
         increasing: bool,
@@ -760,15 +1024,24 @@ pub enum Grid {
 }
 
 impl Grid {
-    /// Construct a validated [`Grid::Sigmas`] schedule.
-    pub fn sigmas(sigmas: Vec<f32>) -> AuthorResult<Self> {
+    /// Construct a validated [`Grid::Sigmas`] schedule with an explicit [`SigmaSpace`].
+    pub fn sigmas(sigmas: Vec<f32>, space: SigmaSpace) -> AuthorResult<Self> {
         validate_sigmas(&sigmas, false)?;
-        Ok(Self::Sigmas(sigmas))
+        if space == SigmaSpace::Flow && sigmas.iter().any(|&s| s > 1.0) {
+            return Err(err_op(
+                "Grid::sigmas",
+                "SigmaSpace::Flow sigmas must be in [0.0, 1.0]; use SigmaSpace::VarianceExploding for Karras/EDM sigmas > 1",
+            ));
+        }
+        Ok(Self::Sigmas { sigmas, space })
     }
 
     /// Rational-shifted FlowMatch sigma grid `shift * t / (1 + (shift - 1) * t)` over `1.0 -> 0.0`.
     pub fn flow_match_shifted(steps: usize, shift: f64) -> AuthorResult<Self> {
-        Ok(Self::Sigmas(flow_match_shifted(steps, shift)?))
+        Ok(Self::Sigmas {
+            sigmas: flow_match_shifted(steps, shift)?,
+            space: SigmaSpace::Flow,
+        })
     }
 
     /// Exponential/empirical mu-shifted FlowMatch sigma grid `exp(mu) / (exp(mu) + (1/t - 1))`.
@@ -792,14 +1065,18 @@ impl Grid {
                 }) as f32
             })
             .collect();
-        Ok(Self::Sigmas(sigmas))
+        Ok(Self::Sigmas {
+            sigmas,
+            space: SigmaSpace::Flow,
+        })
     }
 
     /// Karras sigma grid on `[sigma_max, sigma_min]` with exponent `rho`, followed by terminal `0.0`.
     pub fn karras(steps: usize, sigma_min: f64, sigma_max: f64, rho: f64) -> AuthorResult<Self> {
-        Ok(Self::Sigmas(karras_sigmas(
-            steps, sigma_min, sigma_max, rho,
-        )?))
+        Ok(Self::Sigmas {
+            sigmas: karras_sigmas(steps, sigma_min, sigma_max, rho)?,
+            space: SigmaSpace::VarianceExploding,
+        })
     }
 
     /// Logit-normal / sigmoid-shifted rectified-flow schedule over `1.0 -> 0.0`.
@@ -823,7 +1100,10 @@ impl Grid {
                 }) as f32
             })
             .collect();
-        Ok(Self::Sigmas(sigmas))
+        Ok(Self::Sigmas {
+            sigmas,
+            space: SigmaSpace::Flow,
+        })
     }
 }
 
@@ -999,24 +1279,101 @@ impl UniPcState {
     }
 }
 
-/// Canonical denoising sampler pairing [`SamplerKind`], [`Grid`], named per-step tables, and an
-/// optional [`NoiseStream`] (`API-REVISION` A1 & A3).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScheduleSpace {
+    FlowDecreasing,
+    FlowIncreasing,
+    VarianceExploding,
+    Vp,
+}
+
+fn parse_stage_prefix(name: &str, kind: SamplerKind) -> (StageSigmaKind, &str) {
+    if let Some(rest) = name.strip_prefix("__s1")
+        && rest.starts_with("__")
+    {
+        return (StageSigmaKind::HeunNext, rest);
+    }
+    if let Some(after_pf) = name.strip_prefix("__pf")
+        && let Some(sep) = after_pf.find("__")
+        && let Ok(k) = after_pf[..sep].parse::<u32>()
+    {
+        let substeps = match kind {
+            SamplerKind::PiFlow { substeps } => substeps.max(1),
+            _ => 1,
+        };
+        return (
+            StageSigmaKind::PiFlowSubstep { k, substeps },
+            &after_pf[sep..],
+        );
+    }
+    (StageSigmaKind::Primary, name)
+}
+
+fn vp_timestep_for_sigma(
+    alphas_cumprod: &[f32],
+    target_sigma: f32,
+    fallback_bracket: Option<((f32, f32), (f32, f32))>,
+) -> f32 {
+    let t64 = f64::from(target_sigma);
+    let sigma_at = |a: f32| -> f64 { ((1.0 - f64::from(a)) / f64::from(a)).max(0.0).sqrt() };
+    if alphas_cumprod.len() >= 2 {
+        let s_first = sigma_at(alphas_cumprod[0]);
+        if t64 <= s_first {
+            return 0.0;
+        }
+        for k in 0..(alphas_cumprod.len() - 1) {
+            let s_lo = sigma_at(alphas_cumprod[k]);
+            let s_hi = sigma_at(alphas_cumprod[k + 1]);
+            if t64 >= s_lo && t64 <= s_hi {
+                let frac = if s_lo > 0.0 && s_hi > s_lo {
+                    (t64.ln() - s_lo.ln()) / (s_hi.ln() - s_lo.ln())
+                } else if s_hi > s_lo {
+                    (t64 - s_lo) / (s_hi - s_lo)
+                } else {
+                    0.0
+                };
+                return (k as f64 + frac.clamp(0.0, 1.0)) as f32;
+            }
+        }
+        let last_idx = alphas_cumprod.len() - 1;
+        if t64 >= sigma_at(alphas_cumprod[last_idx]) {
+            return last_idx as f32;
+        }
+    }
+    if let Some(((s_hi, t_hi), (s_lo, t_lo))) = fallback_bracket {
+        let denom = f64::from(s_hi) - f64::from(s_lo);
+        if denom.abs() > 1e-12 {
+            let w = ((t64 - f64::from(s_lo)) / denom).clamp(0.0, 1.0);
+            return (f64::from(t_lo) + w * (f64::from(t_hi) - f64::from(t_lo))) as f32;
+        }
+    }
+    0.0
+}
+
+/// Canonical denoising sampler pairing [`SamplerKind`], [`Grid`], [`PredictionKind`], named
+/// per-step tables, and an optional [`NoiseStream`] (`be67dad04`, `API-REVISION` A1 & A3).
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Sampler {
     pub kind: SamplerKind,
+    predicts: PredictionKind,
+    sigma_space: SigmaSpace,
     grid: Grid,
     sigmas: Vec<f32>,
     model_timesteps: Vec<f32>,
     vp_alphas: Option<Vec<f32>>,
     increasing: bool,
     schedule_offset: usize,
-    tables: BTreeMap<String, Vec<f32>>,
+    tables: BTreeMap<&'static str, Vec<f32>>,
     noise_stream: Option<NoiseStream>,
 }
 
 impl Sampler {
-    /// Construct a validated [`Sampler`] from an integrator [`SamplerKind`] and [`Grid`].
-    pub fn new(kind: SamplerKind, grid: Grid) -> AuthorResult<Self> {
+    /// Construct a validated [`Sampler`] from an integrator [`SamplerKind`], [`Grid`], and
+    /// declared [`PredictionKind`] (`be67dad04`).
+    ///
+    /// Refuses any `(kind, grid, predicts)` combination that has no implemented formula BEFORE
+    /// recording.
+    pub fn new(kind: SamplerKind, grid: Grid, predicts: PredictionKind) -> AuthorResult<Self> {
         match kind {
             SamplerKind::UniPc { order, .. } if !(1..=2).contains(&order) => {
                 return Err(err_op("Sampler::new", "UniPc order must be 1..=2"));
@@ -1035,14 +1392,26 @@ impl Sampler {
             _ => {}
         }
 
-        let (sigmas, model_timesteps, vp_alphas, increasing) = match &grid {
-            Grid::Sigmas(s) => {
+        let (sigmas, model_timesteps, vp_alphas, increasing, sigma_space) = match &grid {
+            Grid::Sigmas { sigmas: s, space } => {
                 validate_sigmas(s, false)?;
-                (s.clone(), s.clone(), None, false)
+                if *space == SigmaSpace::Flow && s.iter().any(|&v| v > 1.0) {
+                    return Err(err_op(
+                        "Sampler::new",
+                        "SigmaSpace::Flow sigmas must be in [0.0, 1.0]; use SigmaSpace::VarianceExploding for Karras/EDM sigmas",
+                    ));
+                }
+                (s.clone(), s.clone(), None, false, *space)
             }
             Grid::Times { t, increasing } => {
                 validate_sigmas(t, *increasing)?;
-                (t.clone(), t.clone(), None, *increasing)
+                if t.iter().any(|&v| v > 1.0) {
+                    return Err(err_op(
+                        "Sampler::new",
+                        "Grid::Times entries must be in [0.0, 1.0]",
+                    ));
+                }
+                (t.clone(), t.clone(), None, *increasing, SigmaSpace::Flow)
             }
             Grid::Vp {
                 alphas_cumprod,
@@ -1086,12 +1455,56 @@ impl Sampler {
                 alphas.push(1.0);
                 model_t.push(0.0);
                 validate_sigmas(&sigs, false)?;
-                (sigs, model_t, Some(alphas), false)
+                (
+                    sigs,
+                    model_t,
+                    Some(alphas),
+                    false,
+                    SigmaSpace::VarianceExploding,
+                )
             }
         };
 
+        // Refuse `(grid, predicts)` combinations that have no well-defined mathematical formula.
+        match (&grid, predicts) {
+            (
+                Grid::Sigmas {
+                    space: SigmaSpace::Flow,
+                    ..
+                }
+                | Grid::Times { .. },
+                PredictionKind::V,
+            ) => {
+                return Err(err_op(
+                    "Sampler::new",
+                    "PredictionKind::V has no formula on rectified-flow grids; use Velocity, Epsilon, or Sample",
+                ));
+            }
+            (
+                Grid::Sigmas {
+                    space: SigmaSpace::VarianceExploding,
+                    ..
+                },
+                PredictionKind::Velocity,
+            ) => {
+                return Err(err_op(
+                    "Sampler::new",
+                    "PredictionKind::Velocity has no formula on VarianceExploding grids; use Epsilon, V, or Sample",
+                ));
+            }
+            (Grid::Vp { .. }, PredictionKind::Velocity) => {
+                return Err(err_op(
+                    "Sampler::new",
+                    "PredictionKind::Velocity has no formula on Grid::Vp; use Epsilon, V, or Sample",
+                ));
+            }
+            _ => {}
+        }
+
         Ok(Self {
             kind,
+            predicts,
+            sigma_space,
             grid,
             sigmas,
             model_timesteps,
@@ -1101,6 +1514,19 @@ impl Sampler {
             tables: BTreeMap::new(),
             noise_stream: None,
         })
+    }
+
+    #[inline]
+    fn schedule_space(&self) -> ScheduleSpace {
+        if self.vp_alphas.is_some() {
+            ScheduleSpace::Vp
+        } else if self.increasing {
+            ScheduleSpace::FlowIncreasing
+        } else if self.sigma_space == SigmaSpace::VarianceExploding {
+            ScheduleSpace::VarianceExploding
+        } else {
+            ScheduleSpace::FlowDecreasing
+        }
     }
 
     /// Truncate the schedule for img2img / denoise strength while preserving `schedule_index`.
@@ -1164,11 +1590,25 @@ impl Sampler {
                     if (self.sigmas[pos] - target).abs() <= 1e-7 {
                         self.slice_from(pos);
                     } else {
+                        let inserted_ts = if let Grid::Vp {
+                            ref alphas_cumprod, ..
+                        } = self.grid
+                        {
+                            let fallback = (pos > 0).then(|| {
+                                (
+                                    (self.sigmas[pos - 1], self.model_timesteps[pos - 1]),
+                                    (self.sigmas[pos], self.model_timesteps[pos]),
+                                )
+                            });
+                            vp_timestep_for_sigma(alphas_cumprod, target, fallback)
+                        } else {
+                            target
+                        };
                         let mut next_s = Vec::with_capacity(self.sigmas.len() - pos + 1);
                         next_s.push(target);
                         next_s.extend_from_slice(&self.sigmas[pos..]);
                         let mut next_t = Vec::with_capacity(next_s.len());
-                        next_t.push(target);
+                        next_t.push(inserted_ts);
                         next_t.extend_from_slice(&self.model_timesteps[pos..]);
                         if let Some(ref alphas) = self.vp_alphas {
                             let alpha_target =
@@ -1193,7 +1633,10 @@ impl Sampler {
                         format!("invalid DiffusersFloor({strength}): must be in (0, 1]"),
                     ));
                 }
-                let init_steps = ((total as f64) * f64::from(strength)).floor() as usize;
+                // Compensate for f32 rounding error (< 0.5 ULP ~ 6e-8) so e.g. 10 * 0.7_f32 == 7
+                // and 20 * 0.7_f32 == 14 matching Python `int(num_inference_steps * strength)`.
+                let prod = (total as f64) * f64::from(strength);
+                let init_steps = (prod + 5e-7 * prod.max(1.0)).floor() as usize;
                 let active = init_steps.clamp(1, total);
                 let start = total - active;
                 self.slice_from(start);
@@ -1235,7 +1678,7 @@ impl Sampler {
                 ),
             ));
         }
-        self.tables.insert(name.to_owned(), rows);
+        self.tables.insert(name, rows);
         Ok(self)
     }
 
@@ -1249,6 +1692,16 @@ impl Sampler {
     #[inline]
     pub fn kind(&self) -> SamplerKind {
         self.kind
+    }
+
+    #[inline]
+    pub fn predicts(&self) -> PredictionKind {
+        self.predicts
+    }
+
+    #[inline]
+    pub fn sigma_space(&self) -> SigmaSpace {
+        self.sigma_space
     }
 
     #[inline]
@@ -1267,6 +1720,14 @@ impl Sampler {
     }
 
     #[inline]
+    pub(crate) fn requires_noise(&self) -> bool {
+        matches!(
+            self.kind,
+            SamplerKind::EulerAncestral { eta } | SamplerKind::Ddim { eta } if eta > 0.0
+        )
+    }
+
+    #[inline]
     pub(crate) fn noise_stream(&self) -> Option<&NoiseStream> {
         self.noise_stream.as_ref()
     }
@@ -1281,23 +1742,48 @@ impl Sampler {
 
     #[inline]
     pub(crate) fn is_step_terminal(&self, step: &StepInfo) -> bool {
-        if self.increasing {
-            step.sigma_next >= 1.0
-        } else {
-            step.sigma_next <= 0.0
-        }
+        step.is_terminal()
     }
 
     /// Yield **ONE [`StepInfo`] per accepted logical update** (`len == self.num_steps()`).
     pub fn steps(&self) -> impl ExactSizeIterator<Item = StepInfo> + DoubleEndedIterator + '_ {
         let total = self.num_steps();
         let offset = self.schedule_offset;
-        (0..total).map(move |index| StepInfo {
-            index,
-            schedule_index: offset + index,
-            total,
-            sigma: self.sigmas[index],
-            sigma_next: self.sigmas[index + 1],
+        let sampler_ctx = Arc::new(self.clone());
+        let predicts = self.predicts;
+        let sigma_space = self.sigma_space;
+        let noise_stream = self.noise_stream.clone();
+        let increasing = self.increasing;
+        (0..total).map(move |index| {
+            let sigma = self.sigmas[index];
+            let sigma_next = self.sigmas[index + 1];
+            let timestep = self.model_timestep_at(index);
+            let is_terminal = if increasing {
+                sigma_next >= 1.0
+            } else {
+                sigma_next <= 0.0
+            };
+            let mut row_tables = BTreeMap::new();
+            for (&name, rows) in &self.tables {
+                if let Some(&val) = rows.get(index) {
+                    row_tables.insert(name, val);
+                }
+            }
+            StepInfo {
+                index,
+                schedule_index: offset + index,
+                total,
+                sigma,
+                sigma_next,
+                timestep,
+                is_terminal,
+                tables: Arc::new(row_tables),
+                noise_stream: noise_stream.clone(),
+                guided: false,
+                predicts,
+                sigma_space,
+                sampler_ctx: Some(Arc::clone(&sampler_ctx)),
+            }
         })
     }
 
@@ -1331,6 +1817,132 @@ impl Sampler {
         Ok(out)
     }
 
+    #[inline]
+    fn alpha_sigma_at(&self, index: usize) -> (f64, f64) {
+        let s = f64::from(self.sigmas[index]);
+        match self.schedule_space() {
+            ScheduleSpace::FlowDecreasing => (1.0 - s, s),
+            ScheduleSpace::FlowIncreasing => (s, 1.0 - s),
+            ScheduleSpace::VarianceExploding => (1.0, s),
+            ScheduleSpace::Vp => {
+                let a_bar = self
+                    .vp_alphas
+                    .as_ref()
+                    .and_then(|v| v.get(index).copied())
+                    .map(f64::from)
+                    .unwrap_or(1.0);
+                (a_bar.max(0.0).sqrt(), (1.0 - a_bar).max(0.0).sqrt())
+            }
+        }
+    }
+
+    fn stage_coords(
+        &self,
+        stage: StageSigmaKind,
+        step_index: usize,
+    ) -> AuthorResult<(f64, f64, f64)> {
+        let s0 = *self.sigmas.get(step_index).ok_or_else(|| {
+            err_op(
+                "Step::table",
+                format!("step index {step_index} out of bounds"),
+            )
+        })?;
+        let s1 = *self.sigmas.get(step_index + 1).ok_or_else(|| {
+            err_op(
+                "Step::table",
+                format!("step index {} out of bounds", step_index + 1),
+            )
+        })?;
+        let (s_stage, vp_a_bar) = match stage {
+            StageSigmaKind::Primary => (
+                f64::from(s0),
+                self.vp_alphas
+                    .as_ref()
+                    .and_then(|v| v.get(step_index).copied())
+                    .map(f64::from),
+            ),
+            StageSigmaKind::HeunNext => (
+                f64::from(s1),
+                self.vp_alphas
+                    .as_ref()
+                    .and_then(|v| v.get(step_index + 1).copied())
+                    .map(f64::from),
+            ),
+            StageSigmaKind::PiFlowSubstep { k, substeps } => {
+                let frac = f64::from(k) / f64::from(substeps.max(1));
+                let s_k = f64::from(s0) + frac * (f64::from(s1) - f64::from(s0));
+                let a_k = self.vp_alphas.as_ref().map(|_| 1.0 / (1.0 + s_k * s_k));
+                (s_k, a_k)
+            }
+        };
+        let (alpha, noise_sigma) = match self.schedule_space() {
+            ScheduleSpace::FlowDecreasing => (1.0 - s_stage, s_stage),
+            ScheduleSpace::FlowIncreasing => (s_stage, 1.0 - s_stage),
+            ScheduleSpace::VarianceExploding => (1.0, s_stage),
+            ScheduleSpace::Vp => {
+                let a_bar = vp_a_bar.unwrap_or(1.0);
+                (a_bar.max(0.0).sqrt(), (1.0 - a_bar).max(0.0).sqrt())
+            }
+        };
+        Ok((s_stage, alpha, noise_sigma))
+    }
+
+    fn resolve_stage_table_value(
+        &self,
+        stage: StageSigmaKind,
+        base_name: &str,
+        step_index: usize,
+    ) -> AuthorResult<f32> {
+        let (s_stage, alpha, noise_sigma) = self.stage_coords(stage, step_index)?;
+        match base_name {
+            "__alpha" => Ok(alpha as f32),
+            "__inv_alpha" => Ok(if alpha.abs() < 1e-12 {
+                0.0
+            } else {
+                (1.0 / alpha) as f32
+            }),
+            "__noise_sigma" => Ok(noise_sigma as f32),
+            "__inv_noise_sigma" => Ok(if noise_sigma.abs() < 1e-12 {
+                0.0
+            } else {
+                (1.0 / noise_sigma) as f32
+            }),
+            "__one_minus_t" => Ok((1.0 - s_stage) as f32),
+            "__v_x0_x_coeff" | "__v_x0_v_coeff" | "__v_eps_x_coeff" | "__v_eps_v_coeff" => {
+                let (x0_x, x0_v, eps_x, eps_v) = match self.schedule_space() {
+                    ScheduleSpace::Vp => (alpha, noise_sigma, noise_sigma, alpha),
+                    ScheduleSpace::VarianceExploding => {
+                        let denom = s_stage * s_stage + 1.0;
+                        let sqrt_denom = denom.sqrt();
+                        (
+                            1.0 / denom,
+                            s_stage / sqrt_denom,
+                            s_stage / denom,
+                            1.0 / sqrt_denom,
+                        )
+                    }
+                    ScheduleSpace::FlowDecreasing | ScheduleSpace::FlowIncreasing => {
+                        return Err(err_op(
+                            "Step::table",
+                            "v-prediction coefficients are undefined on rectified-flow grids",
+                        ));
+                    }
+                };
+                Ok(match base_name {
+                    "__v_x0_x_coeff" => x0_x as f32,
+                    "__v_x0_v_coeff" => x0_v as f32,
+                    "__v_eps_x_coeff" => eps_x as f32,
+                    "__v_eps_v_coeff" => eps_v as f32,
+                    _ => unreachable!(),
+                })
+            }
+            other => Err(err_op(
+                "Step::table",
+                format!("unknown stage sampler table '{other}'"),
+            )),
+        }
+    }
+
     /// Resolve a user-attached or internal per-step scalar table value for `step_index`.
     pub(crate) fn resolve_table_value(&self, name: &str, step_index: usize) -> AuthorResult<f32> {
         if let Some(rows) = self.tables.get(name) {
@@ -1358,46 +1970,45 @@ impl Sampler {
         })?;
         let s64 = f64::from(s);
         let sn64 = f64::from(s_next);
+
+        let (stage_kind, base_name) = parse_stage_prefix(name, self.kind);
+        if matches!(
+            base_name,
+            "__alpha"
+                | "__inv_alpha"
+                | "__noise_sigma"
+                | "__inv_noise_sigma"
+                | "__one_minus_t"
+                | "__v_x0_x_coeff"
+                | "__v_x0_v_coeff"
+                | "__v_eps_x_coeff"
+                | "__v_eps_v_coeff"
+        ) {
+            return self.resolve_stage_table_value(stage_kind, base_name, step_index);
+        }
+
         match name {
             "__timestep_next" => Ok(self.model_timestep_at(step_index + 1)),
-            "__inv_sigma" => Ok(if s.abs() < 1e-12 {
-                0.0
-            } else {
-                (1.0 / s64) as f32
-            }),
-            "__inv_one_minus_sigma" => Ok(if (1.0 - s64).abs() < 1e-12 {
-                0.0
-            } else {
-                (1.0 / (1.0 - s64)) as f32
-            }),
-            "__euler_x_coeff" => Ok(if s64.abs() < 1e-12 {
-                0.0
-            } else {
-                (sn64 / s64) as f32
-            }),
-            "__euler_x0_coeff" => Ok(if s64.abs() < 1e-12 {
-                1.0
-            } else {
-                (1.0 - sn64 / s64) as f32
-            }),
-            "__vp_sqrt_alpha" | "__vp_sqrt_one_minus_alpha" | "__vp_inv_sqrt_alpha" => {
-                let a = self
-                    .vp_alphas
-                    .as_ref()
-                    .and_then(|v| v.get(step_index).copied())
-                    .map(f64::from)
-                    .unwrap_or_else(|| (1.0 - s64).clamp(0.0, 1.0).powi(2));
-                let sa = a.max(1e-12).sqrt();
-                match name {
-                    "__vp_sqrt_alpha" => Ok(sa as f32),
-                    "__vp_sqrt_one_minus_alpha" => Ok((1.0 - a).max(0.0).sqrt() as f32),
-                    "__vp_inv_sqrt_alpha" => Ok((1.0 / sa) as f32),
+            "__euler_x_coeff" | "__euler_x0_coeff" => {
+                let (a0, sig0) = self.alpha_sigma_at(step_index);
+                let (a1, sig1) = self.alpha_sigma_at(step_index + 1);
+                let (cx, cx0) = if sig0 <= 1e-12 {
+                    (0.0, a1)
+                } else {
+                    let r = sig1 / sig0;
+                    (r, a1 - a0 * r)
+                };
+                Ok(match name {
+                    "__euler_x_coeff" => cx as f32,
+                    "__euler_x0_coeff" => cx0 as f32,
                     _ => unreachable!(),
-                }
+                })
             }
             "__dpm_sc" | "__dpm_cc" | "__dpm_pc" => {
-                let prev_s = (step_index > 0).then(|| f64::from(self.sigmas[step_index - 1]));
-                let (sc, cc, pc) = dpm_2m_coeffs(s64, sn64, prev_s);
+                let cur = self.alpha_sigma_at(step_index);
+                let next = self.alpha_sigma_at(step_index + 1);
+                let prev = (step_index > 0).then(|| self.alpha_sigma_at(step_index - 1));
+                let (sc, cc, pc) = dpm_2m_coeffs_alpha_sigma(cur, next, prev);
                 Ok(match name {
                     "__dpm_sc" => sc,
                     "__dpm_cc" => cc,
@@ -1411,26 +2022,30 @@ impl Sampler {
                     SamplerKind::UniPc { order, bh2 } => (usize::from(order.clamp(1, 2)), bh2),
                     _ => (2, true),
                 };
+                let cur = self.alpha_sigma_at(step_index);
+                let next = self.alpha_sigma_at(step_index + 1);
                 let (c_x, c_last, c_m0, c_p, c_corr) = if step_index == 0 {
                     (1.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32)
                 } else {
-                    let s0 = f64::from(self.sigmas[step_index - 1]);
-                    let s1 = (step_index >= 2).then(|| f64::from(self.sigmas[step_index - 2]));
-                    let prev_ord = if s <= 0.0 {
+                    let prev0 = self.alpha_sigma_at(step_index - 1);
+                    let prev1 = (step_index >= 2).then(|| self.alpha_sigma_at(step_index - 2));
+                    let prev_ord = if cur.1 <= 0.0 {
                         1
                     } else {
                         max_order.min(step_index)
                     };
-                    let (xs, m0c, pc, cc) = unipc_coeffs(s64, s0, s1, prev_ord, true, bh2);
+                    let (xs, m0c, pc, cc) =
+                        unipc_coeffs_alpha_sigma(cur, prev0, prev1, prev_ord, true, bh2);
                     (0.0_f32, xs, m0c, pc, cc)
                 };
-                let ord = if s_next <= 0.0 {
+                let ord = if next.1 <= 0.0 {
                     1
                 } else {
                     max_order.min(step_index + 1)
                 };
-                let prev_s = (step_index >= 1).then(|| f64::from(self.sigmas[step_index - 1]));
-                let (p_cur, p_m0, p_p, _) = unipc_coeffs(sn64, s64, prev_s, ord, false, bh2);
+                let prev0 = (step_index >= 1).then(|| self.alpha_sigma_at(step_index - 1));
+                let (p_cur, p_m0, p_p, _) =
+                    unipc_coeffs_alpha_sigma(next, cur, prev0, ord, false, bh2);
                 Ok(match name {
                     "__unipc_c_x" => c_x,
                     "__unipc_c_last" => c_last,
@@ -1461,16 +2076,19 @@ impl Sampler {
                     let dir = (1.0 - a_prev - sig_ddim * sig_ddim).max(0.0).sqrt();
                     (a_prev.max(0.0).sqrt() as f32, dir as f32, sig_ddim as f32)
                 } else {
-                    let sig_up = if sn64 <= 0.0 || s64 <= 1e-12 {
+                    let (_, sig0) = self.alpha_sigma_at(step_index);
+                    let (a1, sig1) = self.alpha_sigma_at(step_index + 1);
+                    let sig_up = if sig1 <= 0.0 || sig0 <= 1e-12 {
                         0.0
                     } else {
                         let raw = eta
-                            * ((sn64 * sn64 * (s64 * s64 - sn64 * sn64).max(0.0)) / (s64 * s64))
+                            * ((sig1 * sig1 * (sig0 * sig0 - sig1 * sig1).max(0.0))
+                                / (sig0 * sig0))
                                 .sqrt();
-                        raw.min(sn64)
+                        raw.min(sig1)
                     };
-                    let sig_down = (sn64 * sn64 - sig_up * sig_up).max(0.0).sqrt();
-                    ((1.0 - sig_down) as f32, sig_down as f32, sig_up as f32)
+                    let sig_down = (sig1 * sig1 - sig_up * sig_up).max(0.0).sqrt();
+                    (a1 as f32, sig_down as f32, sig_up as f32)
                 };
                 Ok(match name {
                     "__ddim_c_x0" => c_x0,
@@ -1479,22 +2097,46 @@ impl Sampler {
                     _ => unreachable!(),
                 })
             }
-            "__anc_dt_down" | "__anc_sigma_up" => {
+            "__anc_c_x" | "__anc_c_x0" | "__anc_sigma_up" => {
                 let eta = match self.kind {
                     SamplerKind::EulerAncestral { eta } => f64::from(eta),
                     _ => 1.0,
                 };
-                let sig_up = if sn64 <= 0.0 || s64 <= 1e-12 {
-                    0.0
+                let (a0, sig0) = self.alpha_sigma_at(step_index);
+                let (a1, sig1) = self.alpha_sigma_at(step_index + 1);
+                let (sig_up, sig_down) = if let Some(ref alphas) = self.vp_alphas {
+                    let a_t = f64::from(alphas[step_index]);
+                    let a_prev = f64::from(alphas[step_index + 1]);
+                    let su = if a_prev >= 1.0 || (1.0 - a_t) <= 1e-12 {
+                        0.0
+                    } else {
+                        (eta * (((1.0 - a_prev) / (1.0 - a_t)) * (1.0 - a_t / a_prev).max(0.0))
+                            .max(0.0)
+                            .sqrt())
+                        .min(sig1)
+                    };
+                    (su, (sig1 * sig1 - su * su).max(0.0).sqrt())
                 } else {
-                    let raw = eta
-                        * ((sn64 * sn64 * (s64 * s64 - sn64 * sn64).max(0.0)) / (s64 * s64)).sqrt();
-                    raw.min(sn64)
+                    let su = if sig1 <= 0.0 || sig0 <= 1e-12 {
+                        0.0
+                    } else {
+                        let raw = eta
+                            * ((sig1 * sig1 * (sig0 * sig0 - sig1 * sig1).max(0.0))
+                                / (sig0 * sig0))
+                                .sqrt();
+                        raw.min(sig1)
+                    };
+                    (su, (sig1 * sig1 - su * su).max(0.0).sqrt())
                 };
-                let sig_down = (sn64 * sn64 - sig_up * sig_up).max(0.0).sqrt();
-                let dt_down = sig_down - s64;
+                let (c_x, c_x0) = if sig0 <= 1e-12 {
+                    (0.0, a1)
+                } else {
+                    let cx = sig_down / sig0;
+                    (cx, a1 - a0 * cx)
+                };
                 Ok(match name {
-                    "__anc_dt_down" => dt_down as f32,
+                    "__anc_c_x" => c_x as f32,
+                    "__anc_c_x0" => c_x0 as f32,
                     "__anc_sigma_up" => sig_up as f32,
                     _ => unreachable!(),
                 })
@@ -1510,6 +2152,19 @@ impl Sampler {
                 let frac = (k as f64) / (sub as f64);
                 Ok((s64 + frac * (sn64 - s64)) as f32)
             }
+            _ if name.starts_with("__piflow_timestep_") => {
+                let k: usize = name["__piflow_timestep_".len()..]
+                    .parse()
+                    .map_err(|_| err_op("Step::table", format!("invalid piflow table '{name}'")))?;
+                let sub = match self.kind {
+                    SamplerKind::PiFlow { substeps } => substeps.max(1) as usize,
+                    _ => 1,
+                };
+                let frac = (k as f64) / (sub as f64);
+                let t0 = f64::from(self.model_timestep_at(step_index));
+                let t1 = f64::from(self.model_timestep_at(step_index + 1));
+                Ok((t0 + frac * (t1 - t0)) as f32)
+            }
             "__piflow_dt_sub" => {
                 let sub = match self.kind {
                     SamplerKind::PiFlow { substeps } => f64::from(substeps.max(1)),
@@ -1524,7 +2179,37 @@ impl Sampler {
         }
     }
 
-    fn prediction_to_velocity_f32<'g>(
+    fn scale_stage_table<'g>(
+        &self,
+        ops: &Ops<'g>,
+        st: &Step<'g>,
+        x: Value<'g>,
+        base_name: &str,
+    ) -> AuthorResult<Value<'g>> {
+        let qualified = st.stage_kind().qualify_table_name(base_name);
+        let fallback =
+            self.resolve_stage_table_value(st.stage_kind(), base_name, st.host_index_raw())?;
+        scale_with_step_or_const(ops, st, x, qualified.as_ref(), fallback)
+    }
+
+    fn validate_prediction(&self, op: &str, pred: Prediction<'_>) -> AuthorResult<()> {
+        if pred.kind() != self.predicts {
+            return Err(err_op(
+                op,
+                format!(
+                    "prediction {:?} does not match sampler's declared PredictionKind::{:?}",
+                    pred.kind(),
+                    self.predicts
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Convert any valid [`Prediction`] at `st`'s current stage coordinates into the probability-
+    /// flow ODE derivative `d` (used by `Heun` and `PiFlow` at EVERY stage with that stage's own
+    /// sigma/alpha!).
+    fn prediction_to_ode_deriv_f32<'g>(
         &self,
         ops: &Ops<'g>,
         st: &Step<'g>,
@@ -1532,34 +2217,56 @@ impl Sampler {
         pred: Prediction<'g>,
     ) -> AuthorResult<Value<'g>> {
         let (p_f32, _) = to_f32_op(ops, pred.value())?;
-        check_same_shape(ops, x_f32, p_f32, "prediction_to_velocity")?;
-        match pred {
-            Prediction::Velocity(_) => Ok(p_f32),
-            Prediction::Sample(_) => {
-                // v = (x - x0) / sigma
-                let diff = ops.subtract(x_f32, p_f32)?;
-                let inv_s = self.resolve_table_value("__inv_sigma", st.host_index_raw())?;
-                scale_with_step_or_const(ops, st, diff, "__inv_sigma", inv_s)
-            }
-            Prediction::Epsilon(_) => {
-                if self.vp_alphas.is_some() {
-                    let x0 = self.prediction_to_x0_f32(ops, st, x_f32, pred)?;
-                    let diff = ops.subtract(x_f32, x0)?;
-                    let inv_s = self.resolve_table_value("__inv_sigma", st.host_index_raw())?;
-                    scale_with_step_or_const(ops, st, diff, "__inv_sigma", inv_s)
-                } else {
-                    let diff = ops.subtract(p_f32, x_f32)?;
-                    let inv =
-                        self.resolve_table_value("__inv_one_minus_sigma", st.host_index_raw())?;
-                    scale_with_step_or_const(ops, st, diff, "__inv_one_minus_sigma", inv)
+        check_same_shape(ops, x_f32, p_f32, "prediction_to_ode_deriv")?;
+        match self.schedule_space() {
+            ScheduleSpace::FlowDecreasing => match pred {
+                Prediction::Velocity(_) => Ok(p_f32),
+                Prediction::Sample(_) => {
+                    // v = (x - x0) / s_stage
+                    let diff = ops.subtract(x_f32, p_f32)?;
+                    self.scale_stage_table(ops, st, diff, "__inv_noise_sigma")
                 }
-            }
-            Prediction::V(_) => {
-                let x0 = self.prediction_to_x0_f32(ops, st, x_f32, pred)?;
-                let diff = ops.subtract(x_f32, x0)?;
-                let inv_s = self.resolve_table_value("__inv_sigma", st.host_index_raw())?;
-                scale_with_step_or_const(ops, st, diff, "__inv_sigma", inv_s)
-            }
+                Prediction::Epsilon(_) => {
+                    // v = (eps - x) / (1 - s_stage)
+                    let diff = ops.subtract(p_f32, x_f32)?;
+                    self.scale_stage_table(ops, st, diff, "__inv_alpha")
+                }
+                Prediction::V(_) => Err(err_op(
+                    "prediction_to_ode_deriv",
+                    "Prediction::V is unsupported on rectified-flow grids",
+                )),
+            },
+            ScheduleSpace::FlowIncreasing => match pred {
+                Prediction::Velocity(_) => Ok(p_f32),
+                Prediction::Sample(_) => {
+                    // v = (x0 - x) / (1 - t_stage)
+                    let diff = ops.subtract(p_f32, x_f32)?;
+                    self.scale_stage_table(ops, st, diff, "__inv_noise_sigma")
+                }
+                Prediction::Epsilon(_) => {
+                    // v = (x - eps) / t_stage
+                    let diff = ops.subtract(x_f32, p_f32)?;
+                    self.scale_stage_table(ops, st, diff, "__inv_alpha")
+                }
+                Prediction::V(_) => Err(err_op(
+                    "prediction_to_ode_deriv",
+                    "Prediction::V is unsupported on rectified-flow grids",
+                )),
+            },
+            ScheduleSpace::VarianceExploding => match pred {
+                Prediction::Epsilon(_) => Ok(p_f32),
+                Prediction::Sample(_) => {
+                    // d = (x - x0) / s_stage
+                    let diff = ops.subtract(x_f32, p_f32)?;
+                    self.scale_stage_table(ops, st, diff, "__inv_noise_sigma")
+                }
+                Prediction::V(_) => self.prediction_to_eps_f32(ops, st, x_f32, pred),
+                Prediction::Velocity(_) => Err(err_op(
+                    "prediction_to_ode_deriv",
+                    "Prediction::Velocity is unsupported on VarianceExploding grids",
+                )),
+            },
+            ScheduleSpace::Vp => self.prediction_to_eps_f32(ops, st, x_f32, pred),
         }
     }
 
@@ -1574,37 +2281,52 @@ impl Sampler {
         check_same_shape(ops, x_f32, p_f32, "prediction_to_x0")?;
         match pred {
             Prediction::Sample(_) => Ok(p_f32),
-            Prediction::Velocity(_) => {
-                // x0 = x - sigma * v
-                let sv = ops.scale_by(p_f32, st.sigma())?;
-                ops.subtract(x_f32, sv)
-            }
-            Prediction::Epsilon(_) => {
-                if self.vp_alphas.is_some() {
-                    let idx = st.host_index_raw();
-                    let s1m = self.resolve_table_value("__vp_sqrt_one_minus_alpha", idx)?;
-                    let inv_sa = self.resolve_table_value("__vp_inv_sqrt_alpha", idx)?;
-                    let term =
-                        scale_with_step_or_const(ops, st, p_f32, "__vp_sqrt_one_minus_alpha", s1m)?;
-                    let num = ops.subtract(x_f32, term)?;
-                    scale_with_step_or_const(ops, st, num, "__vp_inv_sqrt_alpha", inv_sa)
-                } else {
-                    let idx = st.host_index_raw();
-                    let inv = self.resolve_table_value("__inv_one_minus_sigma", idx)?;
+            Prediction::Velocity(_) => match self.schedule_space() {
+                ScheduleSpace::FlowDecreasing => {
+                    // x0 = x - t * v
+                    let sv = ops.scale_by(p_f32, st.sigma())?;
+                    ops.subtract(x_f32, sv)
+                }
+                ScheduleSpace::FlowIncreasing => {
+                    // x0 = x + (1 - t) * v
+                    let term = self.scale_stage_table(ops, st, p_f32, "__one_minus_t")?;
+                    ops.add(x_f32, term)
+                }
+                ScheduleSpace::VarianceExploding | ScheduleSpace::Vp => Err(err_op(
+                    "prediction_to_x0",
+                    "Prediction::Velocity is unsupported on VarianceExploding/Vp grids",
+                )),
+            },
+            Prediction::Epsilon(_) => match self.schedule_space() {
+                ScheduleSpace::VarianceExploding => {
+                    // x0 = x - sigma * eps
+                    let se = ops.scale_by(p_f32, st.sigma())?;
+                    ops.subtract(x_f32, se)
+                }
+                ScheduleSpace::FlowDecreasing => {
+                    // x0 = (x - sigma * eps) / (1 - sigma)
                     let se = ops.scale_by(p_f32, st.sigma())?;
                     let num = ops.subtract(x_f32, se)?;
-                    scale_with_step_or_const(ops, st, num, "__inv_one_minus_sigma", inv)
+                    self.scale_stage_table(ops, st, num, "__inv_alpha")
                 }
-            }
-            Prediction::V(_) => {
-                let idx = st.host_index_raw();
-                let sa = self.resolve_table_value("__vp_sqrt_alpha", idx)?;
-                let s1m = self.resolve_table_value("__vp_sqrt_one_minus_alpha", idx)?;
-                let a_term = scale_with_step_or_const(ops, st, x_f32, "__vp_sqrt_alpha", sa)?;
-                let b_term =
-                    scale_with_step_or_const(ops, st, p_f32, "__vp_sqrt_one_minus_alpha", s1m)?;
-                ops.subtract(a_term, b_term)
-            }
+                ScheduleSpace::FlowIncreasing | ScheduleSpace::Vp => {
+                    // x0 = (x - noise_sigma * eps) / alpha
+                    let se = self.scale_stage_table(ops, st, p_f32, "__noise_sigma")?;
+                    let num = ops.subtract(x_f32, se)?;
+                    self.scale_stage_table(ops, st, num, "__inv_alpha")
+                }
+            },
+            Prediction::V(_) => match self.schedule_space() {
+                ScheduleSpace::Vp | ScheduleSpace::VarianceExploding => {
+                    let a_term = self.scale_stage_table(ops, st, x_f32, "__v_x0_x_coeff")?;
+                    let b_term = self.scale_stage_table(ops, st, p_f32, "__v_x0_v_coeff")?;
+                    ops.subtract(a_term, b_term)
+                }
+                ScheduleSpace::FlowDecreasing | ScheduleSpace::FlowIncreasing => Err(err_op(
+                    "prediction_to_x0",
+                    "Prediction::V is unsupported on rectified-flow grids",
+                )),
+            },
         }
     }
 
@@ -1619,29 +2341,53 @@ impl Sampler {
         check_same_shape(ops, x_f32, p_f32, "prediction_to_eps")?;
         match pred {
             Prediction::Epsilon(_) => Ok(p_f32),
-            Prediction::V(_) => {
-                let idx = st.host_index_raw();
-                let sa = self.resolve_table_value("__vp_sqrt_alpha", idx)?;
-                let s1m = self.resolve_table_value("__vp_sqrt_one_minus_alpha", idx)?;
-                let a_term = scale_with_step_or_const(ops, st, p_f32, "__vp_sqrt_alpha", sa)?;
-                let b_term =
-                    scale_with_step_or_const(ops, st, x_f32, "__vp_sqrt_one_minus_alpha", s1m)?;
-                ops.add(a_term, b_term)
-            }
-            Prediction::Velocity(_) | Prediction::Sample(_) => {
-                let x0 = self.prediction_to_x0_f32(ops, st, x_f32, pred)?;
-                let v = self.prediction_to_velocity_f32(ops, st, x_f32, pred)?;
-                // Under rectified flow: eps = x0 + v
-                ops.add(x0, v)
+            Prediction::V(_) => match self.schedule_space() {
+                ScheduleSpace::Vp | ScheduleSpace::VarianceExploding => {
+                    let a_term = self.scale_stage_table(ops, st, x_f32, "__v_eps_x_coeff")?;
+                    let b_term = self.scale_stage_table(ops, st, p_f32, "__v_eps_v_coeff")?;
+                    ops.add(a_term, b_term)
+                }
+                ScheduleSpace::FlowDecreasing | ScheduleSpace::FlowIncreasing => Err(err_op(
+                    "prediction_to_eps",
+                    "Prediction::V is unsupported on rectified-flow grids",
+                )),
+            },
+            Prediction::Velocity(_) => match self.schedule_space() {
+                ScheduleSpace::FlowDecreasing => {
+                    // eps = x + (1 - t) * v
+                    let term = self.scale_stage_table(ops, st, p_f32, "__one_minus_t")?;
+                    ops.add(x_f32, term)
+                }
+                ScheduleSpace::FlowIncreasing => {
+                    // eps = x - t * v
+                    let term = ops.scale_by(p_f32, st.sigma())?;
+                    ops.subtract(x_f32, term)
+                }
+                ScheduleSpace::VarianceExploding | ScheduleSpace::Vp => Err(err_op(
+                    "prediction_to_eps",
+                    "Prediction::Velocity is unsupported on VarianceExploding/Vp grids",
+                )),
+            },
+            Prediction::Sample(_) => {
+                // eps = (x - alpha * x0) / noise_sigma
+                let ax0 = if self.schedule_space() == ScheduleSpace::VarianceExploding {
+                    p_f32
+                } else {
+                    self.scale_stage_table(ops, st, p_f32, "__alpha")?
+                };
+                let num = ops.subtract(x_f32, ax0)?;
+                self.scale_stage_table(ops, st, num, "__inv_noise_sigma")
             }
         }
     }
 
     /// Record a single-evaluation on-device update (`API-REVISION` A3).
     ///
-    /// **Refuses** multi-stage / multistep integrators (`Heun`, `Dpm2m`, `UniPc`, `PiFlow`) with
-    /// a typed `AuthorError::InvalidOp` BEFORE recording any ops! Use [`Self::integrate_op`] for
-    /// those integrators.
+    /// - **Refuses** multi-stage / multistep integrators (`Heun`, `Dpm2m`, `UniPc`, `PiFlow`) with
+    ///   a typed `AuthorError::InvalidOp` BEFORE recording any ops. Use [`Self::integrate_op`] for
+    ///   those integrators.
+    /// - **Refuses** any [`Prediction`] variant that does not match [`Self::predicts`].
+    /// - **Refuses** stochastic `Ddim`/`EulerAncestral` (`eta > 0`) without [`Self::with_noise`].
     pub fn step_op<'g>(
         &self,
         ops: &Ops<'g>,
@@ -1650,6 +2396,7 @@ impl Sampler {
         p: Prediction<'g>,
         hist: &[Value<'g>],
     ) -> AuthorResult<(Value<'g>, Vec<Value<'g>>)> {
+        self.validate_prediction("Sampler::step_op", p)?;
         match self.kind {
             SamplerKind::Heun => {
                 return Err(err_op(
@@ -1709,6 +2456,12 @@ impl Sampler {
                         format!("Ddim expects 0 history tensors, got {}", hist.len()),
                     ));
                 }
+                if eta > 0.0 && self.noise_stream.is_none() {
+                    return Err(err_op(
+                        "Sampler::step_op",
+                        "Ddim with eta > 0 requires Sampler::with_noise(NoiseStream); refusing implicit seed 0",
+                    ));
+                }
                 check_same_shape(ops, x, p.value(), "Sampler::step_op")?;
                 let x_desc = ops.desc(x)?;
                 let (x_f32, orig_dt) = to_f32_op(ops, x)?;
@@ -1738,14 +2491,22 @@ impl Sampler {
                         ),
                     ));
                 }
+                if eta > 0.0 && self.noise_stream.is_none() {
+                    return Err(err_op(
+                        "Sampler::step_op",
+                        "EulerAncestral with eta > 0 requires Sampler::with_noise(NoiseStream); refusing implicit seed 0",
+                    ));
+                }
                 check_same_shape(ops, x, p.value(), "Sampler::step_op")?;
                 let x_desc = ops.desc(x)?;
                 let (x_f32, orig_dt) = to_f32_op(ops, x)?;
-                let v_f32 = self.prediction_to_velocity_f32(ops, st, x_f32, p)?;
+                let x0 = self.prediction_to_x0_f32(ops, st, x_f32, p)?;
                 let idx = st.host_index_raw();
-                let dt_down = self.resolve_table_value("__anc_dt_down", idx)?;
-                let delta = scale_with_step_or_const(ops, st, v_f32, "__anc_dt_down", dt_down)?;
-                let mut next = ops.add(x_f32, delta)?;
+                let c_x = self.resolve_table_value("__anc_c_x", idx)?;
+                let c_x0 = self.resolve_table_value("__anc_c_x0", idx)?;
+                let t_x = scale_with_step_or_const(ops, st, x_f32, "__anc_c_x", c_x)?;
+                let t_x0 = scale_with_step_or_const(ops, st, x0, "__anc_c_x0", c_x0)?;
+                let mut next = ops.add(t_x, t_x0)?;
                 if eta > 0.0 {
                     let sig_up = self.resolve_table_value("__anc_sigma_up", idx)?;
                     let z = st.noise(0, &x_desc.shape, DType::F32)?;
@@ -1788,24 +2549,49 @@ impl Sampler {
                 }
                 let st0 = st.clone().with_stage(0);
                 let p0 = f(&st0, x)?;
+                self.validate_prediction("Sampler::integrate_op", p0)?;
                 let (x_f32, orig_dt) = to_f32_op(ops, x)?;
-                let v0 = self.prediction_to_velocity_f32(ops, &st0, x_f32, p0)?;
-                if st.is_terminal() {
-                    // Terminal Euler exception at sigma_next == 0 (or 1.0 when increasing).
-                    let next = ops.add(x_f32, ops.scale_by(v0, st.dt())?)?;
+                let d0 = self.prediction_to_ode_deriv_f32(ops, &st0, x_f32, p0)?;
+                if self.schedule_space() == ScheduleSpace::Vp {
+                    // VP probability-flow ODE in EDM coordinates: x_edm = x_t / alpha_t,
+                    // d(x_edm)/d(s_edm) = eps, x_{t_next} = alpha_{t_next} * x_edm_next.
+                    let x_edm_0 = self.scale_stage_table(ops, &st0, x_f32, "__inv_alpha")?;
+                    if st.is_terminal() {
+                        let x_edm_next = ops.add(x_edm_0, ops.scale_by(d0, st.dt())?)?;
+                        return Ok((from_f32_op(ops, x_edm_next, orig_dt)?, Vec::new()));
+                    }
+                    let next_ts =
+                        try_step_table(st, "__timestep_next")?.unwrap_or_else(|| st.sigma_next());
+                    let st1 = st.with_stage_at_next(1, next_ts);
+                    let x_edm_pred = ops.add(x_edm_0, ops.scale_by(d0, st.dt())?)?;
+                    let x_pred_f32 = self.scale_stage_table(ops, &st1, x_edm_pred, "__alpha")?;
+                    let x_pred = from_f32_op(ops, x_pred_f32, orig_dt)?;
+                    let p1 = f(&st1, x_pred)?;
+                    self.validate_prediction("Sampler::integrate_op", p1)?;
+                    let d1 = self.prediction_to_ode_deriv_f32(ops, &st1, x_pred_f32, p1)?;
+                    let half_dt = ops.scale(st.dt(), 0.5)?;
+                    let d_sum = ops.add(d0, d1)?;
+                    let x_edm_next = ops.add(x_edm_0, ops.scale_by(d_sum, half_dt)?)?;
+                    let next = self.scale_stage_table(ops, &st1, x_edm_next, "__alpha")?;
                     return Ok((from_f32_op(ops, next, orig_dt)?, Vec::new()));
                 }
-                let x_pred_f32 = ops.add(x_f32, ops.scale_by(v0, st.dt())?)?;
+                if st.is_terminal() {
+                    // Terminal Euler exception at sigma_next == 0 (or 1.0 when increasing).
+                    let next = ops.add(x_f32, ops.scale_by(d0, st.dt())?)?;
+                    return Ok((from_f32_op(ops, next, orig_dt)?, Vec::new()));
+                }
+                let x_pred_f32 = ops.add(x_f32, ops.scale_by(d0, st.dt())?)?;
                 let x_pred = from_f32_op(ops, x_pred_f32, orig_dt)?;
                 let next_ts =
                     try_step_table(st, "__timestep_next")?.unwrap_or_else(|| st.sigma_next());
                 let st1 = st.with_stage_at_next(1, next_ts);
                 let p1 = f(&st1, x_pred)?;
-                let v1 = self.prediction_to_velocity_f32(ops, &st1, x_pred_f32, p1)?;
+                self.validate_prediction("Sampler::integrate_op", p1)?;
+                let d1 = self.prediction_to_ode_deriv_f32(ops, &st1, x_pred_f32, p1)?;
                 // 0.5 is a structural constant of Heun (identical across every step!).
                 let half_dt = ops.scale(st.dt(), 0.5)?;
-                let v_sum = ops.add(v0, v1)?;
-                let next = ops.add(x_f32, ops.scale_by(v_sum, half_dt)?)?;
+                let d_sum = ops.add(d0, d1)?;
+                let next = ops.add(x_f32, ops.scale_by(d_sum, half_dt)?)?;
                 Ok((from_f32_op(ops, next, orig_dt)?, Vec::new()))
             }
             SamplerKind::Dpm2m => {
@@ -1816,6 +2602,7 @@ impl Sampler {
                     ));
                 }
                 let p = f(st, x)?;
+                self.validate_prediction("Sampler::integrate_op", p)?;
                 let (x_f32, orig_dt) = to_f32_op(ops, x)?;
                 let x0 = self.prediction_to_x0_f32(ops, st, x_f32, p)?;
                 let idx = st.host_index_raw();
@@ -1848,6 +2635,7 @@ impl Sampler {
                 check_same_shape(ops, x, prev_newer, "Sampler::integrate_op(UniPc)")?;
                 check_same_shape(ops, x, last_lat, "Sampler::integrate_op(UniPc)")?;
                 let p = f(st, x)?;
+                self.validate_prediction("Sampler::integrate_op", p)?;
                 let (x_f32, orig_dt) = to_f32_op(ops, x)?;
                 let (p_old, _) = to_f32_op(ops, prev_older)?;
                 let (p_new, _) = to_f32_op(ops, prev_newer)?;
@@ -1898,13 +2686,51 @@ impl Sampler {
                     ));
                 }
                 let sub = substeps.max(1);
-                let orig_dt = ops.dtype(x)?;
-                let mut cur = x;
+                let (x_f32, orig_dt) = to_f32_op(ops, x)?;
                 let dt_sub_val = if let Some(v) = try_step_table(st, "__piflow_dt_sub")? {
                     v
                 } else {
                     ops.scale(st.dt(), 1.0 / (sub as f32))?
                 };
+                if self.schedule_space() == ScheduleSpace::Vp {
+                    let mut x_edm = self.scale_stage_table(ops, st, x_f32, "__inv_alpha")?;
+                    for k in 0..sub {
+                        let sigma_k = if k == 0 {
+                            st.sigma()
+                        } else {
+                            let key = format!("__piflow_sigma_{k}");
+                            if let Some(v) = try_step_table(st, &key)? {
+                                v
+                            } else {
+                                let frac = (k as f32) / (sub as f32);
+                                ops.add(st.sigma(), ops.scale(st.dt(), frac)?)?
+                            }
+                        };
+                        let ts_k = if k == 0 {
+                            st.timestep()
+                        } else {
+                            let key = format!("__piflow_timestep_{k}");
+                            try_step_table(st, &key)?.unwrap_or(sigma_k)
+                        };
+                        let st_k = st.with_stage_sigma(k, sub, sigma_k, ts_k, dt_sub_val);
+                        let cur_f32 = if k == 0 {
+                            x_f32
+                        } else {
+                            self.scale_stage_table(ops, &st_k, x_edm, "__alpha")?
+                        };
+                        let cur_in = from_f32_op(ops, cur_f32, orig_dt)?;
+                        let pk = f(&st_k, cur_in)?;
+                        self.validate_prediction("Sampler::integrate_op", pk)?;
+                        let dk = self.prediction_to_ode_deriv_f32(ops, &st_k, cur_f32, pk)?;
+                        x_edm = ops.add(x_edm, ops.scale_by(dk, dt_sub_val)?)?;
+                    }
+                    let next_ts =
+                        try_step_table(st, "__timestep_next")?.unwrap_or_else(|| st.sigma_next());
+                    let st_end = st.with_stage_at_next(sub as u8, next_ts);
+                    let next_f32 = self.scale_stage_table(ops, &st_end, x_edm, "__alpha")?;
+                    return Ok((from_f32_op(ops, next_f32, orig_dt)?, Vec::new()));
+                }
+                let mut cur = x;
                 for k in 0..sub {
                     let sigma_k = if k == 0 {
                         st.sigma()
@@ -1917,11 +2743,18 @@ impl Sampler {
                             ops.add(st.sigma(), ops.scale(st.dt(), frac)?)?
                         }
                     };
-                    let st_k = st.with_stage_sigma(k as u8, sigma_k, dt_sub_val);
+                    let ts_k = if k == 0 {
+                        st.timestep()
+                    } else {
+                        let key = format!("__piflow_timestep_{k}");
+                        try_step_table(st, &key)?.unwrap_or(sigma_k)
+                    };
+                    let st_k = st.with_stage_sigma(k, sub, sigma_k, ts_k, dt_sub_val);
                     let pk = f(&st_k, cur)?;
+                    self.validate_prediction("Sampler::integrate_op", pk)?;
                     let (cur_f32, _) = to_f32_op(ops, cur)?;
-                    let vk = self.prediction_to_velocity_f32(ops, &st_k, cur_f32, pk)?;
-                    let next_f32 = ops.add(cur_f32, ops.scale_by(vk, dt_sub_val)?)?;
+                    let dk = self.prediction_to_ode_deriv_f32(ops, &st_k, cur_f32, pk)?;
+                    let next_f32 = ops.add(cur_f32, ops.scale_by(dk, dt_sub_val)?)?;
                     cur = from_f32_op(ops, next_f32, orig_dt)?;
                 }
                 Ok((cur, Vec::new()))
@@ -2112,16 +2945,23 @@ pub fn step_dpm_2m_f32(
     state: &mut Dpm2mState,
 ) -> AuthorResult<()> {
     check_len(latent, pred, "step_dpm_2m_f32")?;
-    let sigma = f64::from(step.sigma);
-    let x0: Vec<f32> = latent
-        .iter()
-        .zip(pred)
-        .map(|(&x, &v)| (f64::from(x) - sigma * f64::from(v)) as f32)
-        .collect();
-    let (sc, cc, pc) = dpm_2m_coeffs(
-        sigma,
-        f64::from(step.sigma_next),
-        state.prev_sigma.map(f64::from),
+    let sigma = f64::from(step.sigma());
+    let x0: Vec<f32> = match step.predicts() {
+        PredictionKind::Sample => pred.to_vec(),
+        _ => latent
+            .iter()
+            .zip(pred)
+            .map(|(&x, &v)| (f64::from(x) - sigma * f64::from(v)) as f32)
+            .collect(),
+    };
+    let to_pair = |s: f64| match step.sigma_space() {
+        SigmaSpace::Flow => (1.0 - s, s),
+        SigmaSpace::VarianceExploding => (1.0, s),
+    };
+    let (sc, cc, pc) = dpm_2m_coeffs_alpha_sigma(
+        to_pair(sigma),
+        to_pair(f64::from(step.sigma_next())),
+        state.prev_sigma.map(|ps| to_pair(f64::from(ps))),
     );
     let prev = if pc != 0.0 {
         state.prev_x0.as_deref()
@@ -2132,7 +2972,7 @@ pub fn step_dpm_2m_f32(
         *x = sc * *x + cc * m0 + prev.map_or(0.0, |p| pc * p[i]);
     }
     state.prev_x0 = Some(x0);
-    state.prev_sigma = Some(step.sigma);
+    state.prev_sigma = Some(step.sigma());
     Ok(())
 }
 
@@ -2144,12 +2984,16 @@ pub fn step_unipc_f32(
     state: &mut UniPcState,
 ) -> AuthorResult<()> {
     check_len(latent, pred, "step_unipc_f32")?;
-    let sigma = f64::from(step.sigma);
-    let x0: Vec<f32> = latent
-        .iter()
-        .zip(pred)
-        .map(|(&x, &v)| x - step.sigma * v)
-        .collect();
+    let sigma = f64::from(step.sigma());
+    let space = step.sigma_space();
+    let x0: Vec<f32> = match step.predicts() {
+        PredictionKind::Sample => pred.to_vec(),
+        _ => latent
+            .iter()
+            .zip(pred)
+            .map(|(&x, &v)| x - step.sigma() * v)
+            .collect(),
+    };
     let cur = match state.last_latent.as_deref() {
         Some(last) if !state.outputs.is_empty() => unipc_update_f32(
             &state.outputs,
@@ -2159,6 +3003,7 @@ pub fn step_unipc_f32(
             state.last_order,
             Some(&x0),
             state.bh2,
+            space,
         ),
         _ => latent.to_vec(),
     };
@@ -2168,7 +3013,7 @@ pub fn step_unipc_f32(
     }
     state.outputs.push(x0);
     state.sigmas.push(sigma);
-    let ord = if step.sigma_next <= 0.0 {
+    let ord = if step.sigma_next() <= 0.0 {
         1
     } else {
         usize::from(state.order).min(state.outputs.len())
@@ -2178,11 +3023,12 @@ pub fn step_unipc_f32(
     latent.copy_from_slice(&unipc_update_f32(
         &state.outputs,
         &state.sigmas,
-        f64::from(step.sigma_next),
+        f64::from(step.sigma_next()),
         &cur,
         ord,
         None,
         state.bh2,
+        space,
     ));
     Ok(())
 }
@@ -2225,16 +3071,32 @@ fn from_f32_op<'g>(ops: &Ops<'g>, v: Value<'g>, target: DType) -> AuthorResult<V
     }
 }
 
-fn dpm_2m_coeffs(sigma_now: f64, sigma_next: f64, prev_sigma: Option<f64>) -> (f32, f32, f32) {
-    if sigma_next <= 0.0 {
-        return (0.0, 1.0, 0.0);
+#[inline]
+fn alpha_sigma_log_snr(alpha: f64, sigma: f64) -> f64 {
+    if sigma <= 0.0 {
+        f64::INFINITY
+    } else if alpha <= 0.0 {
+        f64::NEG_INFINITY
+    } else {
+        alpha.ln() - sigma.ln()
     }
-    let (s_s, s_t) = (sigma_now.clamp(0.0, 1.0), sigma_next.clamp(0.0, 1.0));
-    let (lam_s, lam_t) = (log_snr(s_s), log_snr(s_t));
+}
+
+fn dpm_2m_coeffs_alpha_sigma(
+    cur: (f64, f64),
+    next: (f64, f64),
+    prev: Option<(f64, f64)>,
+) -> (f32, f32, f32) {
+    let (a_s, s_s) = cur;
+    let (a_t, s_t) = next;
+    if s_t <= 0.0 {
+        return (0.0, a_t as f32, 0.0);
+    }
+    let (lam_s, lam_t) = (alpha_sigma_log_snr(a_s, s_s), alpha_sigma_log_snr(a_t, s_t));
     let h = lam_t - lam_s;
-    let x0_s = -(1.0 - s_t) * if !h.is_finite() { -1.0 } else { (-h).exp_m1() };
-    let k = prev_sigma.and_then(|ps| {
-        let h0 = lam_s - log_snr(ps.clamp(0.0, 1.0));
+    let x0_s = -a_t * if !h.is_finite() { -1.0 } else { (-h).exp_m1() };
+    let k = prev.and_then(|(a_p, s_p)| {
+        let h0 = lam_s - alpha_sigma_log_snr(a_p, s_p);
         if h.abs() < 1e-12 || h0.abs() < 1e-12 {
             None
         } else if !h0.is_finite() || !h.is_finite() {
@@ -2247,23 +3109,26 @@ fn dpm_2m_coeffs(sigma_now: f64, sigma_next: f64, prev_sigma: Option<f64>) -> (f
     ((s_t / s_s.max(1e-12)) as f32, cc as f32, pc as f32)
 }
 
-fn unipc_coeffs(
-    sigma_t: f64,
-    sigma_s0: f64,
-    sigma_s1: Option<f64>,
+fn unipc_coeffs_alpha_sigma(
+    target: (f64, f64),
+    s0: (f64, f64),
+    s1: Option<(f64, f64)>,
     order: usize,
     has_corr: bool,
     bh2: bool,
 ) -> (f32, f32, f32, f32) {
-    if sigma_t <= 0.0 && !has_corr && order <= 1 {
-        return (0.0, 1.0, 0.0, 0.0);
+    let (a_t, sig_t) = target;
+    let (a_0, sig_0) = s0;
+    if sig_t <= 0.0 && !has_corr && order <= 1 {
+        return (0.0, a_t as f32, 0.0, 0.0);
     }
-    let (lam_s0, h) = (log_snr(sigma_s0), log_snr(sigma_t) - log_snr(sigma_s0));
+    let lam_s0 = alpha_sigma_log_snr(a_0, sig_0);
+    let h = alpha_sigma_log_snr(a_t, sig_t) - lam_s0;
     if h.abs() < 1e-12 {
         return (1.0, 0.0, 0.0, 0.0);
     }
     let rk = if order >= 2 {
-        sigma_s1.map(|s1| (log_snr(s1) - lam_s0) / h)
+        s1.map(|(a_1, sig_1)| (alpha_sigma_log_snr(a_1, sig_1) - lam_s0) / h)
     } else {
         None
     };
@@ -2291,10 +3156,7 @@ fn unipc_coeffs(
             }
         }
     };
-    let (xs, bs) = (
-        (sigma_t / sigma_s0.max(1e-12)) as f32,
-        ((1.0 - sigma_t) * hp1) as f32,
-    );
+    let (xs, bs) = ((sig_t / sig_0.max(1e-12)) as f32, (a_t * hp1) as f32);
     let (pw, cw) = match (has_corr, rk) {
         (false, Some(r)) if r.is_finite() && r.abs() > 1e-12 => ((0.5 / r) as f32, 0.0),
         (false, _) => (0.0, 0.0),
@@ -2306,6 +3168,7 @@ fn unipc_coeffs(
     (xs, -bs + bs * (pw + cw), -bs * pw, -bs * cw)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn unipc_update_f32(
     outputs: &[Vec<f32>],
     sigmas: &[f64],
@@ -2314,13 +3177,18 @@ fn unipc_update_f32(
     order: usize,
     corr: Option<&[f32]>,
     bh2: bool,
+    space: SigmaSpace,
 ) -> Vec<f32> {
+    let to_pair = |s: f64| match space {
+        SigmaSpace::Flow => (1.0 - s, s),
+        SigmaSpace::VarianceExploding => (1.0, s),
+    };
     let n = outputs.len();
     let prev = (order >= 2 && n >= 2).then(|| (outputs[n - 2].as_slice(), sigmas[n - 2]));
-    let (xs, m0c, pc, cc) = unipc_coeffs(
-        sigma_t,
-        sigmas[n - 1],
-        prev.map(|(_, s)| s),
+    let (xs, m0c, pc, cc) = unipc_coeffs_alpha_sigma(
+        to_pair(sigma_t),
+        to_pair(sigmas[n - 1]),
+        prev.map(|(_, s)| to_pair(s)),
         order,
         corr.is_some(),
         bh2,
@@ -2359,36 +3227,82 @@ mod tests {
         }
     }
 
+    fn make_vp_alphas_cumprod(num_train_steps: usize) -> Vec<f32> {
+        // Standard linear-sqrt beta schedule (SD 1.5 / SDXL style):
+        // beta_start = 0.00085, beta_end = 0.012 -> sigma(999) ~ 14.61.
+        let b0 = 0.00085_f64.sqrt();
+        let b1 = 0.012_f64.sqrt();
+        let mut prod = 1.0_f64;
+        let mut out = Vec::with_capacity(num_train_steps);
+        for i in 0..num_train_steps {
+            let frac = if num_train_steps <= 1 {
+                0.0
+            } else {
+                (i as f64) / ((num_train_steps - 1) as f64)
+            };
+            let beta = (b0 + frac * (b1 - b0)).powi(2);
+            prod *= 1.0 - beta;
+            out.push(prod as f32);
+        }
+        out
+    }
+
+    fn run_single_output_graph(
+        graph: &crate::exec::graph::OpGraph,
+        inputs: &[Vec<u8>],
+    ) -> Vec<f32> {
+        let mut backend = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
+        let ladder = compile_plan_for(graph, &backend, &test_budget()).unwrap();
+        let ins: BTreeMap<ValId, Vec<u8>> = graph
+            .inputs
+            .iter()
+            .copied()
+            .zip(inputs.iter().cloned())
+            .collect();
+        let (exec, _) = OomStepDownRunner::run(graph, &ladder, &mut backend, &ins).unwrap();
+        decode_f32_slice(&exec.outputs[&graph.outputs[0]], DType::F32).unwrap()
+    }
+
     #[test]
     fn steps_yield_one_per_logical_update_and_step_op_refuses_multistage() {
         let grid = Grid::flow_match_shifted(3, 1.0).unwrap();
-        let euler = Sampler::new(SamplerKind::Euler, grid.clone()).unwrap();
+        let euler =
+            Sampler::new(SamplerKind::Euler, grid.clone(), PredictionKind::Velocity).unwrap();
         let steps: Vec<StepInfo> = euler.steps().collect();
         assert_eq!(steps.len(), euler.num_steps());
         assert_eq!(
-            steps.iter().map(|s| s.index).collect::<Vec<_>>(),
+            steps.iter().map(StepInfo::index).collect::<Vec<_>>(),
             vec![0, 1, 2]
         );
         assert_eq!(
-            steps.iter().map(|s| s.schedule_index).collect::<Vec<_>>(),
+            steps
+                .iter()
+                .map(StepInfo::schedule_index)
+                .collect::<Vec<_>>(),
             vec![0, 1, 2]
         );
 
         let d = TensorDesc::contiguous([1], DType::F32);
         let scalar = TensorDesc::contiguous(Vec::<usize>::new(), DType::F32);
         let samplers = [
-            Sampler::new(SamplerKind::Euler, grid.clone()).unwrap(),
-            Sampler::new(SamplerKind::Heun, grid.clone()).unwrap(),
-            Sampler::new(SamplerKind::Dpm2m, grid.clone()).unwrap(),
+            Sampler::new(SamplerKind::Euler, grid.clone(), PredictionKind::Velocity).unwrap(),
+            Sampler::new(SamplerKind::Heun, grid.clone(), PredictionKind::Velocity).unwrap(),
+            Sampler::new(SamplerKind::Dpm2m, grid.clone(), PredictionKind::Velocity).unwrap(),
             Sampler::new(
                 SamplerKind::UniPc {
                     order: 2,
                     bh2: true,
                 },
                 grid.clone(),
+                PredictionKind::Velocity,
             )
             .unwrap(),
-            Sampler::new(SamplerKind::PiFlow { substeps: 2 }, grid).unwrap(),
+            Sampler::new(
+                SamplerKind::PiFlow { substeps: 2 },
+                grid,
+                PredictionKind::Velocity,
+            )
+            .unwrap(),
         ];
         let mut results = Vec::new();
         for s in &samplers {
@@ -2424,6 +3338,7 @@ mod tests {
         let sampler = Sampler::new(
             SamplerKind::Euler,
             Grid::flow_match_shifted(28, 3.0).unwrap(),
+            PredictionKind::Velocity,
         )
         .unwrap();
         let d = TensorDesc::contiguous([1, 4], DType::F32);
@@ -2462,21 +3377,28 @@ mod tests {
         let guidance = Guidance::Cfg { scale: 2.0 };
         let sampler = Sampler::new(
             SamplerKind::Heun,
-            Grid::sigmas(vec![1.0, 0.75, 0.0]).unwrap(),
+            Grid::sigmas(vec![1.0, 0.75, 0.0], SigmaSpace::Flow).unwrap(),
+            PredictionKind::Velocity,
         )
         .unwrap();
         let (mut latent, mut eval_count) = (vec![5.0_f32], 0usize);
         let steps: Vec<StepInfo> = sampler.steps().collect();
-        for &step in &steps {
-            step_heun_f32(&mut latent, step, Some(guidance), None, |x, _, is_cond| {
-                eval_count += 1;
-                Ok(vec![x[0] + if is_cond { 1.0 } else { -1.0 }])
-            })
+        for step in &steps {
+            step_heun_f32(
+                &mut latent,
+                step.clone(),
+                Some(guidance),
+                None,
+                |x, _, is_cond| {
+                    eval_count += 1;
+                    Ok(vec![x[0] + if is_cond { 1.0 } else { -1.0 }])
+                },
+            )
             .unwrap();
         }
         assert_eq!((latent, eval_count), (vec![-1.4375], 6));
 
-        let step0 = steps[0];
+        let step0 = steps[0].clone().guided_in(&Interval::Always);
         let desc = TensorDesc::contiguous([1], DType::F32);
         let scalar = TensorDesc::contiguous(Vec::<usize>::new(), DType::F32);
         let graph = Ops::record(
@@ -2491,8 +3413,7 @@ mod tests {
             ],
             &MemoryWeightResolver::new(),
             |ops, ins| {
-                let st =
-                    Step::from_values(ops, step0, ins[3], ins[4], ins[5], ins[6]).with_guided(true);
+                let st = Step::from_values(ops, step0.clone(), ins[3], ins[4], ins[5], ins[6]);
                 let (next, _) =
                     sampler.integrate_op(ops, &st, ins[0], &[], |stage_st, cur_x| {
                         let cond = ops.add(cur_x, ins[1])?;
@@ -2505,23 +3426,20 @@ mod tests {
             },
         )
         .unwrap();
-        let mut backend = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
-        let ladder = compile_plan_for(&graph, &backend, &test_budget()).unwrap();
         let f = |v: f32| encode_f32_slice(&[v], DType::F32).unwrap();
-        let ins = BTreeMap::from([
-            (graph.inputs[0], f(5.0)),
-            (graph.inputs[1], f(1.0)),
-            (graph.inputs[2], f(-1.0)),
-            (graph.inputs[3], f(step0.sigma)),
-            (graph.inputs[4], f(step0.sigma_next)),
-            (graph.inputs[5], f(step0.dt())),
-            (graph.inputs[6], f(step0.sigma)),
-        ]);
-        let (exec, _) = OomStepDownRunner::run(&graph, &ladder, &mut backend, &ins).unwrap();
-        assert_eq!(
-            decode_f32_slice(&exec.outputs[&graph.outputs[0]], DType::F32).unwrap(),
-            vec![3.25]
+        let out = run_single_output_graph(
+            &graph,
+            &[
+                f(5.0),
+                f(1.0),
+                f(-1.0),
+                f(step0.sigma()),
+                f(step0.sigma_next()),
+                f(step0.dt()),
+                f(step0.timestep()),
+            ],
         );
+        assert_eq!(out, vec![3.25]);
     }
 
     #[test]
@@ -2542,13 +3460,13 @@ mod tests {
 
         let desc = TensorDesc::contiguous([3], DType::F32);
         let scalar = TensorDesc::contiguous(Vec::<usize>::new(), DType::F32);
-        let step1 = StepInfo {
-            index: 1,
-            schedule_index: 1,
-            total: 4,
-            sigma: 0.75,
-            sigma_next: 0.5,
-        };
+        let sampler = Sampler::new(
+            SamplerKind::Euler,
+            Grid::sigmas(vec![1.0, 0.75, 0.5, 0.25, 0.0], SigmaSpace::Flow).unwrap(),
+            PredictionKind::Velocity,
+        )
+        .unwrap();
+        let step1 = sampler.steps().nth(1).unwrap().guided_in(&Interval::Always);
         let run_guidance = |g: Guidance, c: &[f32], u: &[f32]| -> Vec<f32> {
             let graph = Ops::record(
                 &[
@@ -2561,26 +3479,24 @@ mod tests {
                 ],
                 &MemoryWeightResolver::new(),
                 |ops, ins| {
-                    let st = Step::from_values(ops, step1, ins[2], ins[3], ins[4], ins[5])
-                        .with_guided(true);
+                    let st = Step::from_values(ops, step1.clone(), ins[2], ins[3], ins[4], ins[5]);
                     let (out, _) = g.apply_op(ops, &st, Preds::joint(ins[0], ins[1]), None)?;
                     Ok(out)
                 },
             )
             .unwrap();
-            let mut backend = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
-            let ladder = compile_plan_for(&graph, &backend, &test_budget()).unwrap();
             let f = |v: f32| encode_f32_slice(&[v], DType::F32).unwrap();
-            let ins = BTreeMap::from([
-                (graph.inputs[0], encode_f32_slice(c, DType::F32).unwrap()),
-                (graph.inputs[1], encode_f32_slice(u, DType::F32).unwrap()),
-                (graph.inputs[2], f(step1.sigma)),
-                (graph.inputs[3], f(step1.sigma_next)),
-                (graph.inputs[4], f(step1.dt())),
-                (graph.inputs[5], f(step1.sigma)),
-            ]);
-            let (exec, _) = OomStepDownRunner::run(&graph, &ladder, &mut backend, &ins).unwrap();
-            decode_f32_slice(&exec.outputs[&graph.outputs[0]], DType::F32).unwrap()
+            run_single_output_graph(
+                &graph,
+                &[
+                    encode_f32_slice(c, DType::F32).unwrap(),
+                    encode_f32_slice(u, DType::F32).unwrap(),
+                    f(step1.sigma()),
+                    f(step1.sigma_next()),
+                    f(step1.dt()),
+                    f(step1.timestep()),
+                ],
+            )
         };
 
         let dev_cfg0 = run_guidance(cfg0, &cond, &uncond);
@@ -2605,5 +3521,652 @@ mod tests {
         for (&a, &b) in dev_orth.iter().zip(&ref_orth) {
             assert!((a - b).abs() < 1e-4, "APG orth device {a} != host {b}");
         }
+    }
+
+    #[test]
+    fn a6_sampler_new_validates_combinations_and_step_op_refuses_mismatch() {
+        let flow = Grid::flow_match_shifted(4, 1.0).unwrap();
+        let times_inc = Grid::Times {
+            t: vec![0.0, 0.5, 1.0],
+            increasing: true,
+        };
+        let karras = Grid::karras(4, 0.03, 14.6146, 7.0).unwrap();
+        let vp = Grid::Vp {
+            alphas_cumprod: make_vp_alphas_cumprod(1000),
+            timesteps: vec![999, 749, 499, 249],
+        };
+
+        // Invalid combinations MUST be refused BEFORE recording:
+        assert!(matches!(
+            Sampler::new(SamplerKind::Euler, flow.clone(), PredictionKind::V),
+            Err(AuthorError::InvalidOp { .. })
+        ));
+        assert!(matches!(
+            Sampler::new(SamplerKind::Euler, times_inc.clone(), PredictionKind::V),
+            Err(AuthorError::InvalidOp { .. })
+        ));
+        assert!(matches!(
+            Sampler::new(SamplerKind::Euler, karras.clone(), PredictionKind::Velocity),
+            Err(AuthorError::InvalidOp { .. })
+        ));
+        assert!(matches!(
+            Sampler::new(SamplerKind::Euler, vp.clone(), PredictionKind::Velocity),
+            Err(AuthorError::InvalidOp { .. })
+        ));
+        // High Karras sigma declared as SigmaSpace::Flow MUST be refused:
+        assert!(matches!(
+            Grid::sigmas(vec![14.6, 5.0, 0.0], SigmaSpace::Flow),
+            Err(AuthorError::InvalidOp { .. })
+        ));
+
+        // Valid combinations succeed with expected SigmaSpace & PredictionKind:
+        let s_karras = Sampler::new(SamplerKind::Euler, karras, PredictionKind::Epsilon).unwrap();
+        assert_eq!(s_karras.predicts(), PredictionKind::Epsilon);
+        assert_eq!(s_karras.sigma_space(), SigmaSpace::VarianceExploding);
+
+        let s_vp = Sampler::new(SamplerKind::Euler, vp, PredictionKind::V).unwrap();
+        assert_eq!(s_vp.predicts(), PredictionKind::V);
+        let vp_step0 = s_vp.steps().next().unwrap();
+        assert_eq!(vp_step0.timestep(), 999.0);
+        assert!(
+            (vp_step0.sigma() - 14.6146).abs() < 0.05,
+            "VP sigma(999) should be ~14.61, got {}",
+            vp_step0.sigma()
+        );
+
+        // step_op MUST refuse a Prediction variant that mismatches Sampler::predicts():
+        let d = TensorDesc::contiguous([2], DType::F32);
+        let scalar = TensorDesc::contiguous(Vec::<usize>::new(), DType::F32);
+        let step0 = s_karras.steps().next().unwrap();
+        let mismatch = Ops::record(
+            &[
+                ("x", d.clone()),
+                ("p", d),
+                ("sigma", scalar.clone()),
+                ("sigma_next", scalar.clone()),
+                ("dt", scalar.clone()),
+                ("ts", scalar),
+            ],
+            &MemoryWeightResolver::new(),
+            |ops, ins| {
+                let st = Step::from_values(ops, step0, ins[2], ins[3], ins[4], ins[5]);
+                let (nx, _) =
+                    s_karras.step_op(ops, &st, ins[0], Prediction::Sample(ins[1]), &[])?;
+                Ok(nx)
+            },
+        );
+        assert!(matches!(mismatch, Err(AuthorError::InvalidOp { .. })));
+    }
+
+    #[test]
+    fn a10_1_dpm2m_and_unipc_karras_and_vp_exact_at_high_sigma() {
+        // Karras sigmas reaching 14.6146 (previously clamped to 1.0 -> no-op!).
+        let karras_grid = Grid::sigmas(
+            vec![14.6146, 8.0, 4.0, 1.5, 0.0],
+            SigmaSpace::VarianceExploding,
+        )
+        .unwrap();
+        let dpm_karras = Sampler::new(
+            SamplerKind::Dpm2m,
+            karras_grid.clone(),
+            PredictionKind::Epsilon,
+        )
+        .unwrap();
+
+        // Step 0 (14.6146 -> 8.0): exact VE DPM++ 2M coefficients (NOT clamped to sc=1, cc=0!).
+        let sc0 = dpm_karras.resolve_table_value("__dpm_sc", 0).unwrap();
+        let cc0 = dpm_karras.resolve_table_value("__dpm_cc", 0).unwrap();
+        let pc0 = dpm_karras.resolve_table_value("__dpm_pc", 0).unwrap();
+        let expect_sc0 = (8.0_f64 / 14.6146_f64) as f32;
+        let expect_cc0 = (1.0 - 8.0_f64 / 14.6146_f64) as f32;
+        assert!(
+            (sc0 - expect_sc0).abs() < 1e-5,
+            "Karras DPM++ 2M sc0={sc0} != {expect_sc0}"
+        );
+        assert!(
+            (cc0 - expect_cc0).abs() < 1e-5,
+            "Karras DPM++ 2M cc0={cc0} != {expect_cc0}"
+        );
+        assert_eq!(pc0, 0.0);
+
+        // Step 1 (8.0 -> 4.0, prev = 14.6146): exact 2nd-order log-SNR lambda = -ln(sigma).
+        let lam_p = -(14.6146_f64.ln());
+        let lam_s = -(8.0_f64.ln());
+        let lam_t = -(4.0_f64.ln());
+        let h0 = lam_s - lam_p;
+        let h = lam_t - lam_s;
+        let r = h0 / h;
+        let k = 0.5 / r;
+        let x0_s = -((-h).exp_m1());
+        let sc1 = dpm_karras.resolve_table_value("__dpm_sc", 1).unwrap();
+        let cc1 = dpm_karras.resolve_table_value("__dpm_cc", 1).unwrap();
+        let pc1 = dpm_karras.resolve_table_value("__dpm_pc", 1).unwrap();
+        assert!((sc1 - 0.5).abs() < 1e-5);
+        assert!((cc1 - (x0_s * (1.0 + k)) as f32).abs() < 1e-5);
+        assert!((pc1 - (-x0_s * k) as f32).abs() < 1e-5);
+
+        // Full multi-step Karras integration via host reference oracle for Dpm2m & UniPc:
+        // Ground truth x(sigma) = x0 + sigma * eps with constant eps -> MUST recover exact x0!
+        let x0_true = [2.5_f32, -1.25, 0.75, 4.0];
+        let eps_true = [-0.5_f32, 1.0, 0.25, -0.75];
+        for use_unipc in [false, true] {
+            let mut lat: Vec<f32> = x0_true
+                .iter()
+                .zip(&eps_true)
+                .map(|(&x0, &e)| x0 + 14.6146 * e)
+                .collect();
+            let mut dpm_st = Dpm2mState::default();
+            let mut unipc_st = UniPcState::with_variant(2, true).unwrap();
+            let sampler = Sampler::new(
+                if use_unipc {
+                    SamplerKind::UniPc {
+                        order: 2,
+                        bh2: true,
+                    }
+                } else {
+                    SamplerKind::Dpm2m
+                },
+                karras_grid.clone(),
+                PredictionKind::Epsilon,
+            )
+            .unwrap();
+            for step in sampler.steps() {
+                if use_unipc {
+                    step_unipc_f32(&mut lat, &eps_true, step.clone(), &mut unipc_st).unwrap();
+                } else {
+                    step_dpm_2m_f32(&mut lat, &eps_true, step.clone(), &mut dpm_st).unwrap();
+                }
+                // Check intermediate marginal x(sigma_next) = x0 + sigma_next * eps!
+                for (i, &got) in lat.iter().enumerate() {
+                    let want = x0_true[i] + step.sigma_next() * eps_true[i];
+                    assert!(
+                        (got - want).abs() < 1e-3,
+                        "Karras {} step {} [{i}]: got {got} != want {want}",
+                        if use_unipc { "UniPc" } else { "Dpm2m" },
+                        step.index()
+                    );
+                }
+            }
+        }
+
+        // Grid::Vp exact log-SNR = ln(sqrt(alpha_bar) / sqrt(1 - alpha_bar)):
+        let alphas = make_vp_alphas_cumprod(1000);
+        let vp_grid = Grid::Vp {
+            alphas_cumprod: alphas.clone(),
+            timesteps: vec![999, 749, 499, 249],
+        };
+        let dpm_vp =
+            Sampler::new(SamplerKind::Dpm2m, vp_grid.clone(), PredictionKind::Epsilon).unwrap();
+        let a0 = f64::from(alphas[999]);
+        let a1 = f64::from(alphas[749]);
+        let (alpha0, sig0) = (a0.sqrt(), (1.0 - a0).sqrt());
+        let (alpha1, sig1) = (a1.sqrt(), (1.0 - a1).sqrt());
+        let h_vp = (alpha1 / sig1).ln() - (alpha0 / sig0).ln();
+        let expect_vp_sc = (sig1 / sig0) as f32;
+        let expect_vp_cc = (-alpha1 * (-h_vp).exp_m1()) as f32;
+        assert!((dpm_vp.resolve_table_value("__dpm_sc", 0).unwrap() - expect_vp_sc).abs() < 1e-5);
+        assert!((dpm_vp.resolve_table_value("__dpm_cc", 0).unwrap() - expect_vp_cc).abs() < 1e-5);
+
+        let unipc_vp = Sampler::new(
+            SamplerKind::UniPc {
+                order: 2,
+                bh2: false,
+            },
+            vp_grid,
+            PredictionKind::Epsilon,
+        )
+        .unwrap();
+        let p_cur = unipc_vp.resolve_table_value("__unipc_p_cur", 0).unwrap();
+        let p_m0 = unipc_vp.resolve_table_value("__unipc_p_m0", 0).unwrap();
+        assert!((p_cur - expect_vp_sc).abs() < 1e-5);
+        assert!((p_m0 - expect_vp_cc).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a10_2_stochastic_samplers_refuse_missing_noise_stream() {
+        let grid = Grid::flow_match_shifted(4, 1.0).unwrap();
+        let d = TensorDesc::contiguous([1, 4], DType::F32);
+        let scalar = TensorDesc::contiguous(Vec::<usize>::new(), DType::F32);
+        for kind in [
+            SamplerKind::EulerAncestral { eta: 1.0 },
+            SamplerKind::Ddim { eta: 0.5 },
+        ] {
+            let sampler = Sampler::new(kind, grid.clone(), PredictionKind::Velocity).unwrap();
+            let step0 = sampler.steps().next().unwrap();
+            let res = Ops::record(
+                &[
+                    ("x", d.clone()),
+                    ("v", d.clone()),
+                    ("sigma", scalar.clone()),
+                    ("sigma_next", scalar.clone()),
+                    ("dt", scalar.clone()),
+                    ("ts", scalar.clone()),
+                ],
+                &MemoryWeightResolver::new(),
+                |ops, ins| {
+                    let st = Step::from_values(ops, step0, ins[2], ins[3], ins[4], ins[5]);
+                    sampler
+                        .integrate_op(ops, &st, ins[0], &[], |_, _| {
+                            Ok(Prediction::Velocity(ins[1]))
+                        })
+                        .map(|(nx, _)| nx)
+                },
+            );
+            assert!(
+                matches!(res, Err(AuthorError::InvalidOp { .. })),
+                "{kind:?} without with_noise must refuse with InvalidOp, got {res:?}"
+            );
+        }
+
+        // Deterministic eta == 0.0 MUST succeed without a noise stream.
+        for kind in [
+            SamplerKind::EulerAncestral { eta: 0.0 },
+            SamplerKind::Ddim { eta: 0.0 },
+        ] {
+            let sampler = Sampler::new(kind, grid.clone(), PredictionKind::Velocity).unwrap();
+            let step0 = sampler.steps().next().unwrap();
+            let res = Ops::record(
+                &[
+                    ("x", d.clone()),
+                    ("v", d.clone()),
+                    ("sigma", scalar.clone()),
+                    ("sigma_next", scalar.clone()),
+                    ("dt", scalar.clone()),
+                    ("ts", scalar.clone()),
+                ],
+                &MemoryWeightResolver::new(),
+                |ops, ins| {
+                    let st = Step::from_values(ops, step0, ins[2], ins[3], ins[4], ins[5]);
+                    sampler
+                        .step_op(ops, &st, ins[0], Prediction::Velocity(ins[1]), &[])
+                        .map(|(nx, _)| nx)
+                },
+            );
+            assert!(
+                res.is_ok(),
+                "{kind:?} with eta == 0.0 must succeed without noise stream"
+            );
+        }
+    }
+
+    #[test]
+    fn a10_3_diffusers_floor_exact_step_counts() {
+        for (total, strength, expect) in [
+            (10usize, 0.7_f32, 7usize),
+            (20, 0.7, 14),
+            (10, 0.9, 9),
+            (100, 0.7, 70),
+            (10, 0.4, 4),
+            (10, 0.6999, 6),
+        ] {
+            let base = Sampler::new(
+                SamplerKind::Euler,
+                Grid::flow_match_shifted(total, 1.0).unwrap(),
+                PredictionKind::Velocity,
+            )
+            .unwrap();
+            let trunc = base
+                .truncated(Truncation::DiffusersFloor(strength))
+                .unwrap();
+            assert_eq!(
+                trunc.num_steps(),
+                expect,
+                "DiffusersFloor({strength}) on {total} steps: expected {expect}, got {}",
+                trunc.num_steps()
+            );
+            let first = trunc.steps().next().unwrap();
+            assert_eq!(first.schedule_index(), total - expect);
+        }
+    }
+
+    #[test]
+    fn a10_4_heun_and_piflow_use_each_stages_own_sigma() {
+        // Test Heun & PiFlow on Karras (10.0 -> 5.0, non-terminal!) with Sample (x0) prediction.
+        // True x(sigma) = x0 + sigma * eps with x0 = 2.0, eps = 1.0:
+        //   x(10.0) = 12.0 -> x(5.0) MUST be 7.0!
+        // Without A10.4 fix, Heun stage 1 divides (7.0 - 2.0) by stage 0's sigma=10.0 instead of
+        // stage 1's sigma=5.0, getting d1 = 0.5 and x_next = 12.0 + 0.5*(-5)*(1 + 0.5) = 8.25!
+        let karras = Grid::sigmas(vec![10.0, 5.0, 0.0], SigmaSpace::VarianceExploding).unwrap();
+        let d = TensorDesc::contiguous([2], DType::F32);
+        let scalar = TensorDesc::contiguous(Vec::<usize>::new(), DType::F32);
+        let f = |v: f32| encode_f32_slice(&[v], DType::F32).unwrap();
+
+        for kind in [SamplerKind::Heun, SamplerKind::PiFlow { substeps: 4 }] {
+            let sampler = Sampler::new(kind, karras.clone(), PredictionKind::Sample).unwrap();
+            let step0 = sampler.steps().next().unwrap();
+            let graph = Ops::record(
+                &[
+                    ("x", d.clone()),
+                    ("x0", d.clone()),
+                    ("sigma", scalar.clone()),
+                    ("sigma_next", scalar.clone()),
+                    ("dt", scalar.clone()),
+                    ("ts", scalar.clone()),
+                ],
+                &MemoryWeightResolver::new(),
+                |ops, ins| {
+                    let st = Step::from_values(ops, step0.clone(), ins[2], ins[3], ins[4], ins[5]);
+                    sampler
+                        .integrate_op(ops, &st, ins[0], &[], |_, _| Ok(Prediction::Sample(ins[1])))
+                        .map(|(nx, _)| nx)
+                },
+            )
+            .unwrap();
+            let out = run_single_output_graph(
+                &graph,
+                &[
+                    encode_f32_slice(&[12.0, -7.0], DType::F32).unwrap(), // x0=[2, 3], eps=[1, -1]
+                    encode_f32_slice(&[2.0, 3.0], DType::F32).unwrap(),
+                    f(step0.sigma()),
+                    f(step0.sigma_next()),
+                    f(step0.dt()),
+                    f(step0.timestep()),
+                ],
+            );
+            let want = [7.0_f32, -2.0_f32]; // x0 + 5.0 * eps
+            for (i, (&got, &exp)) in out.iter().zip(&want).enumerate() {
+                assert!(
+                    (got - exp).abs() < 1e-4,
+                    "{kind:?} Karras Sample [{i}]: got {got} != {exp}"
+                );
+            }
+        }
+
+        // Also verify Flow (0.8 -> 0.4, non-terminal!) with Epsilon prediction:
+        // x(s) = (1 - s)*x0 + s*eps with x0 = 2.0, eps = 10.0:
+        //   x(0.8) = 8.4 -> x(0.4) MUST be 5.2!
+        let flow = Grid::sigmas(vec![0.8, 0.4, 0.0], SigmaSpace::Flow).unwrap();
+        for kind in [SamplerKind::Heun, SamplerKind::PiFlow { substeps: 4 }] {
+            let sampler = Sampler::new(kind, flow.clone(), PredictionKind::Epsilon).unwrap();
+            let step0 = sampler.steps().next().unwrap();
+            let graph = Ops::record(
+                &[
+                    ("x", d.clone()),
+                    ("eps", d.clone()),
+                    ("sigma", scalar.clone()),
+                    ("sigma_next", scalar.clone()),
+                    ("dt", scalar.clone()),
+                    ("ts", scalar.clone()),
+                ],
+                &MemoryWeightResolver::new(),
+                |ops, ins| {
+                    let st = Step::from_values(ops, step0.clone(), ins[2], ins[3], ins[4], ins[5]);
+                    sampler
+                        .integrate_op(ops, &st, ins[0], &[], |_, _| {
+                            Ok(Prediction::Epsilon(ins[1]))
+                        })
+                        .map(|(nx, _)| nx)
+                },
+            )
+            .unwrap();
+            let out = run_single_output_graph(
+                &graph,
+                &[
+                    encode_f32_slice(&[8.4, 8.4], DType::F32).unwrap(),
+                    encode_f32_slice(&[10.0, 10.0], DType::F32).unwrap(),
+                    f(step0.sigma()),
+                    f(step0.sigma_next()),
+                    f(step0.dt()),
+                    f(step0.timestep()),
+                ],
+            );
+            for &got in &out {
+                assert!(
+                    (got - 5.2).abs() < 1e-4,
+                    "{kind:?} Flow Epsilon: got {got} != 5.2"
+                );
+            }
+        }
+
+        // Also verify Karras (10.0 -> 5.0) with V prediction (stage 0 and stage 1 have different v(sigma)!):
+        let heun_v = Sampler::new(SamplerKind::Heun, karras, PredictionKind::V).unwrap();
+        let step0 = heun_v.steps().next().unwrap();
+        let v_at = |s: f32, x0: f32, eps: f32| -> f32 {
+            let d = (s * s + 1.0).sqrt();
+            (1.0 / d) * eps - (s / d) * x0
+        };
+        let graph_v = Ops::record(
+            &[
+                ("x", d.clone()),
+                ("v0", d.clone()),
+                ("v1", d),
+                ("sigma", scalar.clone()),
+                ("sigma_next", scalar.clone()),
+                ("dt", scalar.clone()),
+                ("ts", scalar),
+            ],
+            &MemoryWeightResolver::new(),
+            |ops, ins| {
+                let st = Step::from_values(ops, step0.clone(), ins[3], ins[4], ins[5], ins[6]);
+                heun_v
+                    .integrate_op(ops, &st, ins[0], &[], |stage_st, _| {
+                        let pv = if stage_st.stage() == 0 {
+                            ins[1]
+                        } else {
+                            ins[2]
+                        };
+                        Ok(Prediction::V(pv))
+                    })
+                    .map(|(nx, _)| nx)
+            },
+        )
+        .unwrap();
+        let out_v = run_single_output_graph(
+            &graph_v,
+            &[
+                encode_f32_slice(&[12.0, -7.0], DType::F32).unwrap(),
+                encode_f32_slice(&[v_at(10.0, 2.0, 1.0), v_at(10.0, 3.0, -1.0)], DType::F32)
+                    .unwrap(),
+                encode_f32_slice(&[v_at(5.0, 2.0, 1.0), v_at(5.0, 3.0, -1.0)], DType::F32).unwrap(),
+                f(step0.sigma()),
+                f(step0.sigma_next()),
+                f(step0.dt()),
+                f(step0.timestep()),
+            ],
+        );
+        assert!((out_v[0] - 7.0).abs() < 1e-4 && (out_v[1] - (-2.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a10_5_euler_ancestral_flow_vs_edm_and_per_item_batch_guidance() {
+        // Part 1: EulerAncestral Flow vs EDM deterministic mean at s=0.8 -> s_next=0.5, eta=1.0:
+        // With x0 = 4.0, eps = 0.0:
+        //   - Flow marginal at s_next=0.5 has mean (1 - 0.5) * 4.0 = 2.0 (NOT (1 - 0.3125)*4 = 2.75!)
+        //   - EDM marginal at s_next=0.5 has mean 1.0 * 4.0 = 4.0!
+        let anc_flow = Sampler::new(
+            SamplerKind::EulerAncestral { eta: 1.0 },
+            Grid::sigmas(vec![0.8, 0.5, 0.0], SigmaSpace::Flow).unwrap(),
+            PredictionKind::Velocity,
+        )
+        .unwrap();
+        let anc_ve = Sampler::new(
+            SamplerKind::EulerAncestral { eta: 1.0 },
+            Grid::sigmas(vec![0.8, 0.5, 0.0], SigmaSpace::VarianceExploding).unwrap(),
+            PredictionKind::Epsilon,
+        )
+        .unwrap();
+
+        let cx_flow = anc_flow.resolve_table_value("__anc_c_x", 0).unwrap();
+        let cx0_flow = anc_flow.resolve_table_value("__anc_c_x0", 0).unwrap();
+        let x_flow_0 = (1.0 - 0.8) * 4.0_f32; // 0.8
+        let mean_flow = cx_flow * x_flow_0 + cx0_flow * 4.0;
+        assert!(
+            (mean_flow - 2.0).abs() < 1e-5,
+            "Flow EulerAncestral mean must be (1 - 0.5)*4 = 2.0, got {mean_flow}"
+        );
+
+        let cx_ve = anc_ve.resolve_table_value("__anc_c_x", 0).unwrap();
+        let cx0_ve = anc_ve.resolve_table_value("__anc_c_x0", 0).unwrap();
+        let mean_ve = cx_ve * 4.0 + cx0_ve * 4.0;
+        assert!(
+            (mean_ve - 4.0).abs() < 1e-5,
+            "VE EulerAncestral mean must be 4.0, got {mean_ve}"
+        );
+
+        // Part 2: Batch-size-2 per-item normalization for BOTH CfgZeroStar and Apg!
+        // Item 0: c0 = [3, 4, 0], u0 = [6, 0, 0] (s*_0 = 0.5, ||c0 - u0|| = 5)
+        // Item 1: c1 = [100, 200, 0], u1 = [10, 0, 0] (s*_1 = 10.0, ||c1 - u1|| ~ 219.3)
+        let desc_b2 = TensorDesc::contiguous([2, 3], DType::F32);
+        let scalar = TensorDesc::contiguous(Vec::<usize>::new(), DType::F32);
+        let sampler = Sampler::new(
+            SamplerKind::Euler,
+            Grid::sigmas(vec![1.0, 0.75, 0.5, 0.0], SigmaSpace::Flow).unwrap(),
+            PredictionKind::Velocity,
+        )
+        .unwrap();
+        let step1 = sampler.steps().nth(1).unwrap().guided_in(&Interval::Always);
+        let f = |v: f32| encode_f32_slice(&[v], DType::F32).unwrap();
+
+        let run_b2 = |g: Guidance, c: &[f32; 6], u: &[f32; 6]| -> Vec<f32> {
+            let graph = Ops::record(
+                &[
+                    ("c", desc_b2.clone()),
+                    ("u", desc_b2.clone()),
+                    ("sigma", scalar.clone()),
+                    ("sigma_next", scalar.clone()),
+                    ("dt", scalar.clone()),
+                    ("ts", scalar.clone()),
+                ],
+                &MemoryWeightResolver::new(),
+                |ops, ins| {
+                    let st = Step::from_values(ops, step1.clone(), ins[2], ins[3], ins[4], ins[5]);
+                    let (out, _) = g.apply_op(ops, &st, Preds::joint(ins[0], ins[1]), None)?;
+                    Ok(out)
+                },
+            )
+            .unwrap();
+            run_single_output_graph(
+                &graph,
+                &[
+                    encode_f32_slice(c, DType::F32).unwrap(),
+                    encode_f32_slice(u, DType::F32).unwrap(),
+                    f(step1.sigma()),
+                    f(step1.sigma_next()),
+                    f(step1.dt()),
+                    f(step1.timestep()),
+                ],
+            )
+        };
+
+        let c_b2 = [3.0_f32, 4.0, 0.0, 100.0, 200.0, 0.0];
+        let u_b2 = [6.0_f32, 0.0, 0.0, 10.0, 0.0, 0.0];
+        let cfg0 = Guidance::CfgZeroStar {
+            scale: 4.0,
+            zero_init_steps: 1,
+        };
+        let got_cfg0 = run_b2(cfg0, &c_b2, &u_b2);
+        let exp0 = apply_guidance_f32(cfg0, &c_b2[..3], Some(&u_b2[..3]), 1, None).unwrap();
+        let exp1 = apply_guidance_f32(cfg0, &c_b2[3..], Some(&u_b2[3..]), 1, None).unwrap();
+        for (i, (&a, &b)) in got_cfg0[..3].iter().zip(&exp0).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-3,
+                "CfgZeroStar batch[0][{i}]: got {a} != per-item {b}"
+            );
+        }
+        for (i, (&a, &b)) in got_cfg0[3..].iter().zip(&exp1).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-2,
+                "CfgZeroStar batch[1][{i}]: got {a} != per-item {b}"
+            );
+        }
+
+        // APG with norm_threshold = 2.0:
+        // Item 0 has ||diff_0|| = 1.0 < 2.0 (MUST NOT be clamped!).
+        // Item 1 has ||diff_1|| = 100.0 > 2.0 (MUST be clamped to 2.0!).
+        let c_apg = [3.0_f32, 4.0, 0.0, 10.0, 0.0, 0.0];
+        let u_apg = [3.0_f32, 4.0, -1.0, 10.0, -100.0, 0.0];
+        let apg = Guidance::Apg {
+            scale: 5.0,
+            momentum: 0.0,
+            norm_threshold: 2.0,
+        };
+        let got_apg = run_b2(apg, &c_apg, &u_apg);
+        let apg_exp0 = apply_guidance_f32(apg, &c_apg[..3], Some(&u_apg[..3]), 1, None).unwrap();
+        let apg_exp1 = apply_guidance_f32(apg, &c_apg[3..], Some(&u_apg[3..]), 1, None).unwrap();
+        for (i, (&a, &b)) in got_apg[..3].iter().zip(&apg_exp0).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-3,
+                "APG batch[0][{i}]: got {a} != per-item {b}"
+            );
+        }
+        for (i, (&a, &b)) in got_apg[3..].iter().zip(&apg_exp1).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-3,
+                "APG batch[1][{i}]: got {a} != per-item {b}"
+            );
+        }
+    }
+
+    #[test]
+    fn a10_6_insert_sigma_on_vp_and_increasing_times_x0_sign() {
+        // Part 1: Truncation::InsertSigma on Grid::Vp MUST compute matching interpolated VP
+        // timestep (NOT store raw sigma as timestep!).
+        let alphas = make_vp_alphas_cumprod(1000);
+        let vp_grid = Grid::Vp {
+            alphas_cumprod: alphas.clone(),
+            timesteps: vec![999, 749, 499, 249],
+        };
+        let base_vp = Sampler::new(SamplerKind::Euler, vp_grid, PredictionKind::Epsilon).unwrap();
+        let sigma_600 = ((1.0 - f64::from(alphas[600])) / f64::from(alphas[600])).sqrt() as f32;
+        let trunc_vp = base_vp
+            .truncated(Truncation::InsertSigma(sigma_600))
+            .unwrap();
+        let first_step = trunc_vp.steps().next().unwrap();
+        assert!((first_step.sigma() - sigma_600).abs() < 1e-5);
+        assert!(
+            (first_step.timestep() - 600.0).abs() < 0.5,
+            "InsertSigma on Grid::Vp must interpolate timestep ~600.0, got {} (raw sigma was {sigma_600})",
+            first_step.timestep()
+        );
+
+        // Part 2: Grid::Times { increasing: true } sign convention:
+        // x(t) = t * x0 + (1 - t) * eps, v = x0 - eps, dt = t_next - t > 0, x0 = x + (1 - t) * v!
+        let inc_grid = Grid::Times {
+            t: vec![0.0, 0.25, 0.5, 0.75, 1.0],
+            increasing: true,
+        };
+        let dpm_inc = Sampler::new(SamplerKind::Dpm2m, inc_grid, PredictionKind::Velocity).unwrap();
+        let step1 = dpm_inc.steps().nth(1).unwrap(); // t = 0.25 -> 0.50
+        assert!((step1.dt() - 0.25).abs() < 1e-6);
+
+        let d = TensorDesc::contiguous([2], DType::F32);
+        let scalar = TensorDesc::contiguous(Vec::<usize>::new(), DType::F32);
+        let f = |v: f32| encode_f32_slice(&[v], DType::F32).unwrap();
+        // Record `prediction_to_x0_f32` directly at t = 0.25 with x0 = [3, -1], eps = [-1, 3]:
+        //   x(0.25) = 0.25*[3, -1] + 0.75*[-1, 3] = [0.0, 2.0]
+        //   v = x0 - eps = [4.0, -4.0]
+        //   x + (1 - 0.25)*v = [0 + 3, 2 - 3] = [3.0, -1.0] == x0!
+        // (Old code computed x - t*v = [-1.0, 3.0] == eps instead of x0!)
+        let g = Ops::record(
+            &[
+                ("x", d.clone()),
+                ("v", d),
+                ("sigma", scalar.clone()),
+                ("sigma_next", scalar.clone()),
+                ("dt", scalar.clone()),
+                ("ts", scalar),
+            ],
+            &MemoryWeightResolver::new(),
+            |ops, ins| {
+                let st = Step::from_values(ops, step1.clone(), ins[2], ins[3], ins[4], ins[5]);
+                dpm_inc.prediction_to_x0_f32(ops, &st, ins[0], Prediction::Velocity(ins[1]))
+            },
+        )
+        .unwrap();
+        let x0_got = run_single_output_graph(
+            &g,
+            &[
+                encode_f32_slice(&[0.0, 2.0], DType::F32).unwrap(),
+                encode_f32_slice(&[4.0, -4.0], DType::F32).unwrap(),
+                f(step1.sigma()),
+                f(step1.sigma_next()),
+                f(step1.dt()),
+                f(step1.timestep()),
+            ],
+        );
+        assert!(
+            (x0_got[0] - 3.0).abs() < 1e-5 && (x0_got[1] - (-1.0)).abs() < 1e-5,
+            "increasing Grid::Times x0 recovery must be [3.0, -1.0], got {x0_got:?}"
+        );
     }
 }

@@ -135,6 +135,22 @@
 //!     Ok(())
 //! }
 //! ```
+//!
+//! 15. `opaque_step_info` — [`StepInfo`] is opaque (constructed only by [`Sampler::steps`]):
+//! ```compile_fail
+//! use strassen::prelude::*;
+//! fn bad() -> StepInfo {
+//!     StepInfo { index: 0, schedule_index: 0, total: 1, sigma: 1.0, sigma_next: 0.0 }
+//! }
+//! ```
+//!
+//! 16. `hidden_step_from_values` — internal [`Step`] constructors are NOT public in the author API:
+//! ```compile_fail
+//! use strassen::prelude::*;
+//! fn bad<'g>(ops: &Ops<'g>, info: StepInfo, v: Value<'g>) -> Step<'g> {
+//!     Step::from_values(ops, info, v, v, v, v)
+//! }
+//! ```
 
 #![forbid(unsafe_code)]
 
@@ -166,8 +182,8 @@ pub use crate::author::pending::{Pending, PendingFuture};
 pub use crate::author::registry::{MediaRoleSpec, OperationDescriptor, OperationOutputKind};
 pub use crate::author::rope::{NdRope, NdRopeTables, NtkByParts, RopeAxisSpec, RopeLayout};
 pub use crate::author::sampler::{
-    Branches, Grid, Guidance, Guided, Interval, Prediction, Preds, Sampler, SamplerKind, Step,
-    StepInfo, Truncation,
+    Branches, Grid, Guidance, Guided, Interval, Prediction, PredictionKind, Preds, Sampler,
+    SamplerKind, SigmaSpace, Step, StepInfo, Truncation,
 };
 pub use crate::author::text::{
     Encoded, ImageSpan, LayerPack, Overflow, SpecialTokens, Taps, Template, TextEncode, TextMeta,
