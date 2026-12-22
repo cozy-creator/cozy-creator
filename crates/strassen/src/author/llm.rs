@@ -40,11 +40,13 @@ use crate::author::needs::SlotConfig;
 use crate::author::net::{AuthorError, AuthorResult, Value};
 use crate::author::ops::{Approx, Attn, Causal, Ops, SegKind, Seq, SeqLayout};
 use crate::author::pending::Pending;
+use crate::author::session::ReusableResultKey;
 use crate::author::text::{
     Encoded, ImageSpan, LayerPack, Overflow, Tap, Template, TextEncode, TextMeta, TokenKind,
 };
 use crate::exec::graph::{
-    AttentionMask, CanonicalF32, DType, Layout, OpGraph, PrecisionReq, TensorDesc, WeightEncoding,
+    AttentionMask, CanonicalF32, DType, GraphFingerprint, Layout, OpGraph, PrecisionReq,
+    TensorDesc, WeightEncoding,
 };
 use crate::exec::tensor_store::DeviceTensorId;
 use crate::toolkit::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
@@ -4409,6 +4411,19 @@ fn build_raw_tokens_with_media(
 // Headless On-Device `execute_encode_text` (`f0fb08ccc` §4)
 // ============================================================================
 
+fn encode_text_cache_fingerprint(cond_digest: &[u8; 32]) -> GraphFingerprint {
+    let mut h = Sha256::new();
+    h.update(b"strassen.encode_text.cache/1:");
+    h.update(cond_digest);
+    let d = h.finish();
+    GraphFingerprint([
+        u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]),
+        u64::from_le_bytes([d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15]]),
+        u64::from_le_bytes([d[16], d[17], d[18], d[19], d[20], d[21], d[22], d[23]]),
+        u64::from_le_bytes([d[24], d[25], d[26], d[27], d[28], d[29], d[30], d[31]]),
+    ])
+}
+
 /// Execute `spec.model.forward` headlessly (`Pos::needs_logits() == false`) under the active
 /// request's `RequestHost`, returning device-resident `Tensor<'r>` handles for `Encoded.hidden`,
 /// `Encoded.layers`, and `Encoded.mask` with ZERO host round-trips!
@@ -4417,7 +4432,7 @@ pub(crate) fn execute_encode_text<'r, FWrap>(
     role: &str,
     spec: &TextEncode<'_>,
     wrap_tensor: FWrap,
-) -> AuthorResult<Encoded<'r>>
+) -> AuthorResult<(Encoded<'r>, Option<(ReusableResultKey, Vec<u64>)>)>
 where
     FWrap: Fn(HandleRecord, Option<[u8; 32]>) -> Tensor<'r>,
 {
@@ -4537,21 +4552,45 @@ where
     let kept_len = valid_len - effective_drop;
     let out_len = spec.pad_to.map_or(kept_len, |p| (p as usize).max(kept_len));
 
-    // 2b. Run multimodal vision tower on device when media spans are present (0 D2H!).
-    let encoded_media =
-        encode_media_spans_on_device(host, role, spec.model, &tokens, 0, valid_len)?;
-    let use_mrope_4d = tokens.mrope_positions().is_some();
+    let cond_digest = spec.conditioning_digest(role, "strassen-llm");
+    let weight_ctx = host.reusable_weight_context();
+    let cache_fp = encode_text_cache_fingerprint(&cond_digest);
+    let cache_key = ReusableResultKey {
+        graph_fingerprint: cache_fp,
+        input_lineage_digests: vec![cond_digest],
+        weight_source_id: weight_ctx.0,
+        weight_revision: weight_ctx.1,
+        adapter_digest: weight_ctx.2,
+    };
+    let expected_outs = 1 + spec.taps.ordered.len();
+    let hit_outs = match host.lookup_reusable_handles(&cache_key)? {
+        Some(outs) if outs.len() == expected_outs => Some(outs),
+        Some(stale) => {
+            for rec in stale {
+                host.release_handle(rec.0);
+            }
+            None
+        }
+        None => None,
+    };
+    let (mut outs, reusable_commit) = if let Some(hit_outs) = hit_outs {
+        (hit_outs, None)
+    } else {
+        // 2b. Run multimodal vision tower on device when media spans are present (0 D2H!).
+        let encoded_media =
+            encode_media_spans_on_device(host, role, spec.model, &tokens, 0, valid_len)?;
+        let use_mrope_4d = tokens.mrope_positions().is_some();
 
-    // When `pad_to` is requested for a text-only causal encode (`effective_drop == 0`), run the
-    // causal LM at fixed `graph_len = out_len` and zero padded rows (`valid_len..out_len`) via a
-    // device mask input. Causal attention guarantees rows `0..valid_len` are bit-identical while
-    // every prompt with `valid_len <= out_len` reuses ONE compiled plan and captured CUDA Graph!
-    let pad_in_graph = spec.pad_to.is_some()
-        && encoded_media.is_none()
-        && effective_drop == 0
-        && !use_mrope_4d
-        && valid_len <= out_len;
-    let graph_len = if pad_in_graph { out_len } else { valid_len };
+        // When `pad_to` is requested for a text-only causal encode (`effective_drop == 0`), run the
+        // causal LM at fixed `graph_len = out_len` and zero padded rows (`valid_len..out_len`) via a
+        // device mask input. Causal attention guarantees rows `0..valid_len` are bit-identical while
+        // every prompt with `valid_len <= out_len` reuses ONE compiled plan and captured CUDA Graph!
+        let pad_in_graph = spec.pad_to.is_some()
+            && encoded_media.is_none()
+            && effective_drop == 0
+            && !use_mrope_4d
+            && valid_len <= out_len;
+        let graph_len = if pad_in_graph { out_len } else { valid_len };
 
     // 3. Record `spec.model.forward` with `needs_logits == false` (ZERO LM head weight lookup!).
     let pos_shape = if use_mrope_4d {
@@ -4827,23 +4866,24 @@ where
     if let Some(em) = encoded_media {
         em.release_all(host);
     }
-    let mut outs = outs_res?;
-    if outs.is_empty() {
-        return Err(AuthorError::InvalidOp {
-            op: "Request::encode_text".into(),
-            detail: "encoder graph produced zero outputs".into(),
-        });
-    }
-    let cond_digest = spec.conditioning_digest(role, "strassen-llm");
-    let weight_ctx = host.reusable_weight_context();
-    let hidden_lin = lineage_for_llm_encoded(&cond_digest, graph.fingerprint.0, weight_ctx, "hidden");
+        let outs = outs_res?;
+        if outs.is_empty() {
+            return Err(AuthorError::InvalidOp {
+                op: "Request::encode_text".into(),
+                detail: "encoder graph produced zero outputs".into(),
+            });
+        }
+        let hids: Vec<u64> = outs.iter().map(|r| r.0).collect();
+        (outs, Some((cache_key, hids)))
+    };
+    let hidden_lin = lineage_for_llm_encoded(&cond_digest, cache_fp.0, weight_ctx, "hidden");
     let hidden = wrap_tensor(outs.remove(0), Some(hidden_lin));
     let layers: Vec<Tensor<'r>> = outs
         .into_iter()
         .enumerate()
         .map(|(idx, rec)| {
             let tag = format!("layer.{idx}");
-            let lin = lineage_for_llm_encoded(&cond_digest, graph.fingerprint.0, weight_ctx, &tag);
+            let lin = lineage_for_llm_encoded(&cond_digest, cache_fp.0, weight_ctx, &tag);
             wrap_tensor(rec, Some(lin))
         })
         .collect();
@@ -4881,13 +4921,16 @@ where
         backend_id: "strassen-llm".to_owned(),
     };
 
-    Ok(Encoded {
-        hidden,
-        layers,
-        mask,
-        pooled: None,
-        meta,
-    })
+    Ok((
+        Encoded {
+            hidden,
+            layers,
+            mask,
+            pooled: None,
+            meta,
+        },
+        reusable_commit,
+    ))
 }
 
 // ============================================================================

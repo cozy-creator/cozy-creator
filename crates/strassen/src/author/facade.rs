@@ -2000,6 +2000,7 @@ impl<'r> Request<'r> {
     /// through the shared `AuthorSession` (`Engine` + `varena`) unless a host test-double
     /// `TextEncoderRole` override is explicitly bound on `role`.
     pub fn encode_text(&mut self, role: &str, spec: &TextEncode<'_>) -> Pending<'r, Encoded<'r>> {
+        let mut reusable_commit: Option<(ReusableResultKey, Vec<u64>)> = None;
         let res = (|| {
             self.check_cancelled()?;
             if role.trim().is_empty() {
@@ -2022,12 +2023,25 @@ impl<'r> Request<'r> {
                 let drop_queue = Arc::clone(&self.drop_queue);
                 let mut h = self.host.borrow_mut();
                 h.reclaim_dropped_handles();
-                execute_encode_text(&mut **h, role, spec, move |rec, lineage_digest| {
-                    Self::wrap_tensor_raw(req_id, req_nonce, &drop_queue, rec, lineage_digest)
-                })
+                let (encoded, commit) =
+                    execute_encode_text(&mut **h, role, spec, move |rec, lineage_digest| {
+                        Self::wrap_tensor_raw(req_id, req_nonce, &drop_queue, rec, lineage_digest)
+                    })?;
+                reusable_commit = commit;
+                Ok(encoded)
             }
         })();
-        Pending::ready(res)
+        let on_reusable: Option<Box<dyn FnOnce() + Send>> = match (&res, reusable_commit) {
+            (Ok(_), Some((key, hids))) => self.host.borrow().reusable_commit_queue().map(|q| {
+                Box::new(move || {
+                    if let Ok(mut guard) = q.lock() {
+                        guard.push((key, hids));
+                    }
+                }) as Box<dyn FnOnce() + Send>
+            }),
+            _ => None,
+        };
+        Pending::ready_with_reusable_hook(res, None, on_reusable)
     }
 
     /// Encode a batch of prompts in one text-encoder session window (`f0fb08ccc` §4).
@@ -2064,7 +2078,7 @@ impl<'r> Request<'r> {
                 h.reclaim_dropped_handles();
                 let mut encoded = Vec::with_capacity(specs.len());
                 for spec in specs {
-                    encoded.push(execute_encode_text(
+                    let (enc, _) = execute_encode_text(
                         &mut **h,
                         role,
                         spec,
@@ -2077,7 +2091,8 @@ impl<'r> Request<'r> {
                                 lineage_digest,
                             )
                         },
-                    )?);
+                    )?;
+                    encoded.push(enc);
                 }
                 Ok(encoded)
             }

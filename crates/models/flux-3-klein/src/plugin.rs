@@ -236,7 +236,7 @@ async fn encode_klein_prompt<'r>(
         })?;
         Some(padded_text_token_len(toks.len()) as u32)
     } else { Some(FLUX3_PAD_MULTIPLE as u32) };
-    let encoded = req.encode_text(TE_SLOT, &flux3_klein_encode(&formatted, pad_to)).await?;
+    let encoded = req.encode_text(TE_SLOT, &flux3_klein_encode(&formatted, pad_to)).reusable().await?;
     let seq = match encoded.hidden.shape() {
         &[s, d] | &[1, s, d] if d == expected_dim && s > 0 && s <= FLUX3_MAX_TEXT_TOKENS => s,
         other => return Err(AuthorError::InvalidShape {
