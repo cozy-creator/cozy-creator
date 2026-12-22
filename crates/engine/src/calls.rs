@@ -539,7 +539,10 @@ impl Calls {
         let key = self.run_key(&record.id);
         let callables = invocables(&held.record, &record.invocation.module, document).1;
         let allow_untyped_calls = match held.record.native_executor.as_ref() {
-            Some(crate::native_executor::NativeExecutor::Strassen { .. }) => false,
+            Some(
+                crate::native_executor::NativeExecutor::Strassen { .. }
+                | crate::native_executor::NativeExecutor::StrassenMultiCall(_),
+            ) => false,
             Some(crate::native_executor::NativeExecutor::StrassenWasm { .. }) | None => true,
         };
         let submission = record.submission.as_ref();

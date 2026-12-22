@@ -21,7 +21,7 @@ use serde_json::{Map, Value, json};
 use crate::author::child::Operation;
 use crate::author::facade::Request;
 use crate::author::media::{
-    Audio, Bounded, Canvas, Image, Images, Mask, Outcome, Prompt, TensorArtifact, Text, Video,
+    Audio, Bounded, Canvas, Image, Mask, Outcome, Prompt, TensorArtifact, Text, Video,
 };
 use crate::author::needs::Needs;
 use crate::author::net::{AuthorError, AuthorResult};
@@ -835,22 +835,6 @@ impl WireSchema for Prompt {
             kind: MediaKind::Image,
             is_list: true,
             required: false,
-        }]
-    }
-}
-impl WireSchema for Images {
-    fn wire_schema_json() -> Value {
-        json!({ "list": { "asset": "image" } })
-    }
-    fn wire_output_selector() -> Option<&'static str> {
-        Some("images")
-    }
-    fn wire_media_roles() -> Vec<MediaRoleSpec> {
-        vec![MediaRoleSpec {
-            field: "input".into(),
-            kind: MediaKind::Image,
-            is_list: true,
-            required: true,
         }]
     }
 }
