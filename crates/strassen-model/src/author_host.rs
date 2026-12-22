@@ -61,9 +61,9 @@ fn map_author_error(err: AuthorError) -> ModelError {
 
 fn sku_key_for_engine(engine: &Engine) -> GpuSkuKey {
     let raw = if engine.is_cuda() {
-        format!("cuda-{}-sm{}", engine.arch(), engine.sm_count())
+        format!("cuda-{:?}-sm{}", engine.arch(), engine.sm_count())
     } else {
-        format!("host-{}-sm{}", engine.arch(), engine.sm_count())
+        format!("host-{:?}-sm{}", engine.arch(), engine.sm_count())
     };
     GpuSkuKey::new(&raw, engine.arch()).with_current_sidecar_schema()
 }
