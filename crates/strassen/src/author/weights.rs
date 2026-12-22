@@ -4146,8 +4146,8 @@ mod tests {
 
         let delta = LoraLayerDelta::new(
             "proj",
-            n,
             k,
+            n,
             rank,
             8.0,
             down,

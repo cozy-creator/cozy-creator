@@ -7666,8 +7666,8 @@ fn case_14_int8_convrot_lora_and_dora_refusal(
 
     let delta_lora = LoraLayerDelta::new(
         "proj",
-        n,
         k,
+        n,
         rank,
         alpha,
         down.clone(),
@@ -7687,8 +7687,8 @@ fn case_14_int8_convrot_lora_and_dora_refusal(
     let dora_mag: Vec<f32> = (0..n).map(|r| 1.25 + 0.01 * ((r % 17) as f32)).collect();
     let delta_dora = LoraLayerDelta::new(
         "proj",
-        n,
         k,
+        n,
         rank,
         alpha,
         down,
@@ -8106,8 +8106,8 @@ fn case_16_fp8_nvfp4_lora(
 
     let delta_lora = LoraLayerDelta::new(
         "proj",
-        n,
         k,
+        n,
         rank,
         alpha,
         down.clone(),
@@ -8126,8 +8126,8 @@ fn case_16_fp8_nvfp4_lora(
     let dora_mag: Vec<f32> = (0..n).map(|r| 1.2 + 0.01 * ((r % 13) as f32)).collect();
     let delta_dora = LoraLayerDelta::new(
         "proj",
-        n,
         k,
+        n,
         rank,
         alpha,
         down,
