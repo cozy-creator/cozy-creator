@@ -2588,6 +2588,24 @@ impl ArtifactStore {
         &self.host_budget
     }
 
+    /// Total heap bytes currently retained across all stored image/tensor/audio/text artifacts.
+    pub fn retained_bytes(&self) -> usize {
+        self.entries
+            .values()
+            .map(|e| match &e.payload {
+                StoredPayload::Image { host, encoded } => host.bytes().len() + encoded.len(),
+                StoredPayload::Tensor(t) | StoredPayload::Audio(t) => t.bytes().len(),
+                StoredPayload::Text(s) => s.len(),
+                StoredPayload::Video { .. } => 0,
+            })
+            .fold(0usize, usize::saturating_add)
+    }
+
+    /// Remove and drop a request-scoped artifact by ID, freeing its raw & encoded host bytes.
+    pub fn remove(&mut self, artifact_id: &str) -> bool {
+        self.entries.remove(artifact_id).is_some()
+    }
+
     fn next_id(prefix: &str, digest: &[u8; 32]) -> (String, String) {
         let seq = NEXT_ARTIFACT_SEQ.fetch_add(1, Ordering::Relaxed);
         let short = &sha256_hex(digest)[..16];

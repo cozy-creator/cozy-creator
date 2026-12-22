@@ -1917,7 +1917,16 @@ impl<'r> Session<'r> {
     /// device KV buffers (`f0fb08ccc` §4). Writes on either parent or fork automatically detach
     /// aliased KV buffers before mutating so sibling state is never affected.
     pub fn fork(&self) -> AuthorResult<Session<'r>> {
-        let branch = NEXT_SESSION_BRANCH.fetch_add(1, Ordering::Relaxed);
+        let mut branch = self.shared_state();
+        branch.rng_branch = NEXT_SESSION_BRANCH.fetch_add(1, Ordering::Relaxed);
+        branch.recorded_buckets = self.recorded_buckets.clone();
+        Ok(branch)
+    }
+
+    // Share immutable tensor interests, never writable slots. The first write to a shared
+    // layer takes the existing copy-on-write path. No graph clones or RNG branch allocation
+    // for internal transaction snapshots.
+    fn shared_state(&self) -> Self {
         let forked_layers = self
             .kv_layers
             .iter()
@@ -1954,7 +1963,7 @@ impl<'r> Session<'r> {
                 state_drop_queue: Arc::clone(&self.state_drop_queue),
             })
             .collect();
-        Ok(Session {
+        Self {
             role: self.role.clone(),
             request_id: self.request_id,
             request_nonce: self.request_nonce,
@@ -1973,11 +1982,11 @@ impl<'r> Session<'r> {
             draft_consumed: self.draft_consumed,
             last_target_carry: self.last_target_carry.clone(),
             diagnostic_draft_rounds: VecDeque::new(),
-            recorded_buckets: self.recorded_buckets.clone(),
-            rng_branch: branch,
+            recorded_buckets: HashMap::new(),
+            rng_branch: self.rng_branch,
             state_drop_queue: Arc::clone(&self.state_drop_queue),
             _brand: PhantomData,
-        })
+        }
     }
 
     /// Take an immutable read-only per-layer K/V snapshot (`f0fb08ccc` §4).
@@ -5676,6 +5685,66 @@ where
 // Lockstep Zero-Re-Recording `execute_generate` (`f0fb08ccc` §4)
 // ============================================================================
 
+// Own fresh slots before copying any bytes. If a copy, later layer allocation or group
+// commit fails, KvLayerState::drop reclaims the entire unpublished candidate.
+fn private_kv_copy<'r, FWrap>(
+    host: &mut (dyn RequestHost + '_),
+    src: &KvLayerState<'r>,
+    cap: usize,
+    append: Option<(usize, u64, u64)>,
+    wrap_tensor: &FWrap,
+) -> AuthorResult<KvLayerState<'r>>
+where
+    FWrap: Fn(HandleRecord, Option<[u8; 32]>) -> Tensor<'r>,
+{
+    let desc = TensorDesc::new(
+        vec![1, cap, src.kv_heads, src.head_dim],
+        src.dtype,
+        Layout::Bshd,
+    );
+    let mut dst = KvLayerState {
+        layer: src.layer,
+        k: wrap_tensor(host.create_zeros(desc.clone())?, None),
+        v: wrap_tensor(host.create_zeros(desc)?, None),
+        cap,
+        kv_heads: src.kv_heads,
+        head_dim: src.head_dim,
+        dtype: src.dtype,
+        cache: src.cache,
+        k_slot_id: None,
+        v_slot_id: None,
+        version: 0,
+        state_drop_queue: Arc::clone(&src.state_drop_queue),
+    };
+    let (ks, _, _) = host.create_state(dst.k.handle_id())?;
+    dst.k_slot_id = Some(ks);
+    let (vs, _, _) = host.create_state(dst.v.handle_id())?;
+    dst.v_slot_id = Some(vs);
+    let mut copy = |slot, handle, row| -> AuthorResult<()> {
+        if host
+            .in_place_write_slice(slot, 0, handle, &[0, row, 0, 0])?
+            .is_none()
+        {
+            return Err(AuthorError::InvalidOp {
+                op: "Session::private_kv_copy".into(),
+                detail: "fresh KV buffer unexpectedly aliased".into(),
+            });
+        }
+        Ok(())
+    };
+    copy(ks, src.k.handle_id(), 0)?;
+    copy(vs, src.v.handle_id(), 0)?;
+    if let Some((row, k, v)) = append {
+        copy(ks, k, row)?;
+        copy(vs, v, row)?;
+    }
+    dst.version = host.commit_state_group(
+        &[(ks, 0, dst.k.handle_id()), (vs, 0, dst.v.handle_id())],
+        None,
+    )?[0];
+    Ok(dst)
+}
+
 /// Ensure each `KvLayerState` in `session` has a live `DeviceTensorStore` state slot and
 /// capacity `>= needed_cap`, growing on-device via `in_place_write_slice` with zero host copies.
 fn ensure_kv_layers_ready<'r, FWrap>(
@@ -5738,60 +5807,7 @@ where
         if l.cap < needed_cap {
             host.maybe_inject_speculative_repair_fault("kv_growth_oom")?;
             grew_any = true;
-            let new_desc = TensorDesc::new(
-                vec![1, needed_cap, l.kv_heads, l.head_dim],
-                l.dtype,
-                Layout::Bshd,
-            );
-            let new_k_rec = host.create_zeros(new_desc.clone())?;
-            let new_v_rec = match host.create_zeros(new_desc) {
-                Ok(r) => r,
-                Err(e) => {
-                    host.release_handle(new_k_rec.0);
-                    return Err(e);
-                }
-            };
-            let new_k = wrap_tensor(new_k_rec, None);
-            let new_v = wrap_tensor(new_v_rec, None);
-            let (nk_sid, _, _) = host.create_state(new_k.handle_id())?;
-            let (nv_sid, _, _) = match host.create_state(new_v.handle_id()) {
-                Ok(r) => r,
-                Err(e) => {
-                    host.drop_state(nk_sid);
-                    return Err(e);
-                }
-            };
-            // Copy existing `[1, old_cap, H_kv, D]` rows into `[0..old_cap]` of the grown buffer
-            // directly on device via `in_place_write_slice` (zero host round-trips!).
-            let copy_k = host.in_place_write_slice(nk_sid, 0, l.k.handle_id(), &[0, 0, 0, 0])?;
-            let copy_v = host.in_place_write_slice(nv_sid, 0, l.v.handle_id(), &[0, 0, 0, 0])?;
-            if copy_k.is_none() || copy_v.is_none() {
-                host.drop_state(nk_sid);
-                host.drop_state(nv_sid);
-                return Err(AuthorError::InvalidOp {
-                    op: "Session::grow_kv".into(),
-                    detail: "freshly allocated KV grow buffer unexpectedly aliased".into(),
-                });
-            }
-            let new_versions = host.commit_state_group(
-                &[
-                    (nk_sid, 0, new_k.handle_id()),
-                    (nv_sid, 0, new_v.handle_id()),
-                ],
-                None,
-            )?;
-            if let Some(old_ksid) = l.k_slot_id.take() {
-                host.drop_state(old_ksid);
-            }
-            if let Some(old_vsid) = l.v_slot_id.take() {
-                host.drop_state(old_vsid);
-            }
-            l.k = new_k;
-            l.v = new_v;
-            l.cap = needed_cap;
-            l.k_slot_id = Some(nk_sid);
-            l.v_slot_id = Some(nv_sid);
-            l.version = new_versions[0];
+            *l = private_kv_copy(host, l, needed_cap, None, wrap_tensor)?;
         } else if l.k_slot_id.is_none() || l.v_slot_id.is_none() {
             let (k_sid, _, _) = host.create_state(l.k.handle_id())?;
             let (v_sid, _, _) = match host.create_state(l.v.handle_id()) {
@@ -5918,45 +5934,17 @@ where
                 op: "commit_kv_append(cow)".into(),
                 detail: format!("missing KV layer state for layer {layer_idx}"),
             })?;
-        let desc = TensorDesc::new(
-            vec![1, l.cap, l.kv_heads, l.head_dim],
-            l.dtype,
-            Layout::Bshd,
-        );
-        let nk = wrap_tensor(host.create_zeros(desc.clone())?, None);
-        let nv = wrap_tensor(host.create_zeros(desc)?, None);
-        let (nk_sid, _, _) = host.create_state(nk.handle_id())?;
-        let (nv_sid, _, _) = match host.create_state(nv.handle_id()) {
-            Ok(r) => r,
-            Err(e) => {
-                host.drop_state(nk_sid);
-                return Err(e);
-            }
-        };
-        // Copy old KV buffer + apply new slice at `[0, cursor, 0, 0]` on the fresh buffer.
-        let _ = host.in_place_write_slice(nk_sid, 0, l.k.handle_id(), &[0, 0, 0, 0])?;
-        let _ = host.in_place_write_slice(nv_sid, 0, l.v.handle_id(), &[0, 0, 0, 0])?;
-        let _ = host.in_place_write_slice(nk_sid, 0, k_new_hid, &[0, cursor, 0, 0])?;
-        let _ = host.in_place_write_slice(nv_sid, 0, v_new_hid, &[0, cursor, 0, 0])?;
-        let vs = host.commit_state_group(
-            &[(nk_sid, 0, nk.handle_id()), (nv_sid, 0, nv.handle_id())],
-            None,
-        )?;
-        staged.push((layer_idx, nk, nv, nk_sid, nv_sid, vs[0]));
+        staged.push(private_kv_copy(
+            host,
+            l,
+            l.cap,
+            Some((cursor, k_new_hid, v_new_hid)),
+            wrap_tensor,
+        )?);
     }
-    for (layer_idx, nk, nv, nk_sid, nv_sid, ver) in staged {
-        if let Some(l) = session.kv_layers.iter_mut().find(|l| l.layer == layer_idx) {
-            if let Some(old_k) = l.k_slot_id.take() {
-                host.drop_state(old_k);
-            }
-            if let Some(old_v) = l.v_slot_id.take() {
-                host.drop_state(old_v);
-            }
-            l.k = nk;
-            l.v = nv;
-            l.k_slot_id = Some(nk_sid);
-            l.v_slot_id = Some(nv_sid);
-            l.version = ver;
+    for next in staged {
+        if let Some(l) = session.kv_layers.iter_mut().find(|l| l.layer == next.layer) {
+            *l = next;
         }
     }
     host.record_llm_stat(LlmStatEvent::CowKvWrite);
@@ -6011,38 +5999,7 @@ where
             continue;
         }
         detached_any = true;
-        let desc = TensorDesc::new(
-            vec![1, l.cap, l.kv_heads, l.head_dim],
-            l.dtype,
-            Layout::Bshd,
-        );
-        let nk = wrap_tensor(host.create_zeros(desc.clone())?, None);
-        let nv = wrap_tensor(host.create_zeros(desc)?, None);
-        let (nk_sid, _, _) = host.create_state(nk.handle_id())?;
-        let (nv_sid, _, _) = match host.create_state(nv.handle_id()) {
-            Ok(r) => r,
-            Err(e) => {
-                host.drop_state(nk_sid);
-                return Err(e);
-            }
-        };
-        let _ = host.in_place_write_slice(nk_sid, 0, l.k.handle_id(), &[0, 0, 0, 0])?;
-        let _ = host.in_place_write_slice(nv_sid, 0, l.v.handle_id(), &[0, 0, 0, 0])?;
-        let vs = host.commit_state_group(
-            &[(nk_sid, 0, nk.handle_id()), (nv_sid, 0, nv.handle_id())],
-            None,
-        )?;
-        if let Some(old_k) = l.k_slot_id.take() {
-            host.drop_state(old_k);
-        }
-        if let Some(old_v) = l.v_slot_id.take() {
-            host.drop_state(old_v);
-        }
-        l.k = nk;
-        l.v = nv;
-        l.k_slot_id = Some(nk_sid);
-        l.v_slot_id = Some(nv_sid);
-        l.version = vs[0];
+        *l = private_kv_copy(host, l, l.cap, None, wrap_tensor)?;
     }
     if detached_any {
         host.record_llm_stat(LlmStatEvent::CowKvWrite);
@@ -7302,19 +7259,30 @@ where
     Ok(wrap_tensor(outs.into_iter().next().expect("1 out"), None))
 }
 
-fn publish_prefix_cache(
+fn publish_prefixes<'s, 'r: 's>(
     host: &mut (dyn RequestHost + '_),
-    session: &Session<'_>,
+    sessions: impl Iterator<Item = &'s Session<'r>>,
     model: &'static Lm,
     config_digest: [u8; 32],
 ) -> AuthorResult<()> {
-    if !session.reusable
-        || session.consumed == 0
-        || (session.kv_layers.is_empty() && session.gdn_states.is_empty())
-    {
-        return Ok(());
+    let entries: Vec<_> = sessions
+        .filter(|s| {
+            s.reusable && s.consumed > 0 && !(s.kv_layers.is_empty() && s.gdn_states.is_empty())
+        })
+        .map(|s| prefix_input(s, model, config_digest, host.weights_revision()))
+        .collect();
+    if !entries.is_empty() {
+        host.llm_prefix_store(entries)?;
     }
-    let (weights_revision, adapter_digest) = host.weights_revision();
+    Ok(())
+}
+
+fn prefix_input(
+    session: &Session<'_>,
+    model: &'static Lm,
+    config_digest: [u8; 32],
+    (weights_revision, adapter_digest): (u64, u64),
+) -> LlmPrefixStoreInput {
     let c = session.consumed.min(session.history.len());
     let layers = session
         .kv_layers
@@ -7347,7 +7315,7 @@ fn publish_prefix_cache(
             handle: t.handle_id(),
         })
         .collect();
-    host.llm_prefix_store(LlmPrefixStoreInput {
+    LlmPrefixStoreInput {
         role: session.role.clone(),
         model_ptr: model.semantic_id(),
         config_digest,
@@ -7363,7 +7331,7 @@ fn publish_prefix_cache(
         layers,
         conv_histories,
         gdn_states,
-    })
+    }
 }
 
 enum DecodeModeState {
@@ -7637,6 +7605,7 @@ pub(crate) fn start_generate<'s, 'r>(
 }
 
 impl<'s, 'r> GenerateRunner<'s, 'r> {
+    #[allow(clippy::too_many_arguments)]
     fn finalize_state(
         host: &mut (dyn RequestHost + '_),
         session: &Session<'r>,
@@ -7645,6 +7614,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
         st: ActiveDecodeState,
         stop_reason: StopReason,
         out_events: &mut VecDeque<TextDelta>,
+        staged_prefixes: &[Session<'r>],
     ) -> AuthorResult<Generated> {
         let (text, parts) = st.stream_acc.finish(host, out_events);
         let end_us = st.gen_t0.elapsed().as_micros() as u64;
@@ -7663,11 +7633,15 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
             decode_steps: st.decode_steps,
         });
 
-        publish_prefix_cache(host, session, model, st.config_digest)?;
-
         if !matches!(stop_reason, StopReason::Cancelled) {
             validate_final_grammar(opts.grammar.as_ref(), &text)?;
         }
+        publish_prefixes(
+            host,
+            staged_prefixes.iter().chain(std::iter::once(session)),
+            model,
+            st.config_digest,
+        )?;
 
         Ok(Generated {
             usage: Usage {
@@ -7763,19 +7737,12 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         None
                     };
 
-                    // Snapshot the caller's exact pre-call session state so ANY failure during
-                    // prefix restore, prefill, or draft catch-up rolls back atomically (Codex P4.3)!
-                    let snap_consumed = self.session.consumed;
-                    let snap_history = self.session.history.clone();
-                    let snap_pending = self.session.pending_token;
-                    let snap_model_ptr = self.session.model_ptr;
-                    let snap_config_digest = self.session.config_digest;
-                    let snap_weights_rev = self.session.weights_revision;
-                    let snap_adapter_digest = self.session.adapter_digest;
-                    let snap_conv = self.session.conv_histories.clone();
-                    let snap_gdn = self.session.gdn_states.clone();
-                    let snap_draft_consumed = self.session.draft_consumed;
-                    let snap_last_carry = self.session.last_target_carry.clone();
+                    // Keep the original physical versions and slot owners alive until every
+                    // fallible prefill step succeeds. Only immutable recordings can be reused
+                    // across an abort. The next proposal stays queued until decode begins.
+                    let mut candidate = self.session.shared_state();
+                    candidate.recorded_buckets = std::mem::take(&mut self.session.recorded_buckets);
+                    let mut previous = std::mem::replace(self.session, candidate);
 
                     let run_init_tx = || -> AuthorResult<Option<Generated>> {
 
@@ -7830,7 +7797,10 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         {
                             cached_len = 0;
                         }
-                        if cached_len == 0 && has_recurrent {
+                        if cached_len == 0 {
+                            // A replacement needs none of the old buffers. Rebuild in fresh
+                            // storage rather than copying invalidated rows into the candidate.
+                            self.session.kv_layers.clear();
                             self.session.conv_histories.clear();
                             self.session.gdn_states.clear();
                         }
@@ -7954,6 +7924,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
 
                     let prefill_tokens = (full_n - cached_len) as u64;
                     let prefill_t0 = Instant::now();
+                    let mut staged_prefixes = Vec::with_capacity(checkpoint_ends.len());
                     let mut cur = cached_len;
                     for &boundary in &checkpoint_ends {
                         let chunk_ids = &self.prompt.ids()[cur..boundary];
@@ -7988,7 +7959,8 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         }
                         let _ = chunk_res?;
                         self.session.consumed = boundary;
-                        publish_prefix_cache(host, self.session, model, config_digest)?;
+                        // Hold the boundary privately through suffix execution and validation.
+                        staged_prefixes.push(self.session.shared_state());
                         cur = boundary;
                     }
 
@@ -8133,28 +8105,22 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             st,
                             StopReason::MaxTokens,
                             out_events,
+                            &staged_prefixes,
                         )?;
                         return Ok(Some(out));
                     }
+                    publish_prefixes(host, staged_prefixes.iter(), model, config_digest)?;
                     self.phase = GeneratePhase::Decoding(Box::new(st));
                     Ok(None)
                     };
                     match run_init_tx() {
-                        Ok(res) => Ok(res),
+                        Ok(res) => {
+                            self.session.diagnostic_draft_rounds = previous.diagnostic_draft_rounds;
+                            Ok(res)
+                        }
                         Err(err) => {
-                            // Atomic prefill/catch-up rollback: leave caller's prior session state
-                            // completely intact!
-                            self.session.consumed = snap_consumed;
-                            self.session.history = snap_history;
-                            self.session.pending_token = snap_pending;
-                            self.session.model_ptr = snap_model_ptr;
-                            self.session.config_digest = snap_config_digest;
-                            self.session.weights_revision = snap_weights_rev;
-                            self.session.adapter_digest = snap_adapter_digest;
-                            self.session.conv_histories = snap_conv;
-                            self.session.gdn_states = snap_gdn;
-                            self.session.draft_consumed = snap_draft_consumed;
-                            self.session.last_target_carry = snap_last_carry;
+                            previous.recorded_buckets = std::mem::take(&mut self.session.recorded_buckets);
+                            *self.session = previous;
                             Err(err)
                         }
                     }
@@ -8927,6 +8893,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         *st,
                         stop_reason,
                         out_events,
+                        &[],
                     )),
                     Ok(None) => {
                         self.phase = GeneratePhase::Decoding(st);

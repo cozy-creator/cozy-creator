@@ -1285,7 +1285,7 @@ pub trait RequestHost {
     }
 
     #[allow(private_interfaces)]
-    fn llm_prefix_store(&mut self, _input: LlmPrefixStoreInput) -> AuthorResult<()> {
+    fn llm_prefix_store(&mut self, _inputs: Vec<LlmPrefixStoreInput>) -> AuthorResult<()> {
         Ok(())
     }
 
@@ -5462,121 +5462,78 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     #[allow(private_interfaces)]
-    fn llm_prefix_store(&mut self, input: LlmPrefixStoreInput) -> AuthorResult<()> {
+    fn llm_prefix_store(&mut self, inputs: Vec<LlmPrefixStoreInput>) -> AuthorResult<()> {
         self.reclaim_dropped_handles();
-        let mut cached_layers = Vec::with_capacity(input.layers.len());
-        let mut cached_conv = Vec::with_capacity(input.conv_histories.len());
-        let mut cached_gdn = Vec::with_capacity(input.gdn_states.len());
-        let mut retained = Vec::with_capacity(
-            input.layers.len() * 2 + input.conv_histories.len() + input.gdn_states.len(),
-        );
-        for l in input.layers {
-            let k_dev = match self.lookup_device("llm_prefix_store(k)", l.k_handle) {
-                Ok(d) => d.clone(),
-                Err(e) => {
-                    for r in retained {
-                        let _ = self.session.release_tensor(&r);
-                    }
-                    return Err(e);
-                }
+        // Retain every layer of every legal prefix cut before exposing the first one. A
+        // missing handle or failed retain leaves both the old cache and its LRU intact.
+        let mut retained = Vec::new();
+        let mut entries = Vec::with_capacity(inputs.len());
+        let staged = (|| -> AuthorResult<()> {
+            let mut hold = |op, handle| -> AuthorResult<DeviceTensorId> {
+                let dev = self.lookup_device(op, handle)?.clone();
+                self.session.retain_tensor(&dev)?;
+                retained.push(dev.clone());
+                Ok(dev)
             };
-            let v_dev = match self.lookup_device("llm_prefix_store(v)", l.v_handle) {
-                Ok(d) => d.clone(),
-                Err(e) => {
-                    for r in retained {
-                        let _ = self.session.release_tensor(&r);
-                    }
-                    return Err(e);
+            for input in inputs {
+                let mut cached_layers = Vec::with_capacity(input.layers.len());
+                let mut cached_conv = Vec::with_capacity(input.conv_histories.len());
+                let mut cached_gdn = Vec::with_capacity(input.gdn_states.len());
+                for l in input.layers {
+                    cached_layers.push(CachedKvLayer {
+                        layer: l.layer,
+                        k_dev: hold("llm_prefix_store(k)", l.k_handle)?,
+                        v_dev: hold("llm_prefix_store(v)", l.v_handle)?,
+                        cap: l.cap,
+                        kv_heads: l.kv_heads,
+                        head_dim: l.head_dim,
+                        dtype: l.dtype,
+                        cache: l.cache,
+                    });
                 }
-            };
-            if let Err(e) = self.session.retain_tensor(&k_dev) {
-                for r in retained {
-                    let _ = self.session.release_tensor(&r);
+                for ch in input.conv_histories {
+                    cached_conv.push(CachedConvHistory {
+                        layer: ch.layer,
+                        name: ch.name,
+                        dev: hold("llm_prefix_store(conv)", ch.handle)?,
+                    });
                 }
-                return Err(e);
+                for gs in input.gdn_states {
+                    cached_gdn.push(CachedGdnState {
+                        layer: gs.layer,
+                        dev: hold("llm_prefix_store(gdn)", gs.handle)?,
+                    });
+                }
+                entries.push(CachedPrefixEntry {
+                    role: input.role,
+                    model_ptr: input.model_ptr,
+                    config_digest: input.config_digest,
+                    weights_revision: input.weights_revision,
+                    adapter_digest: input.adapter_digest,
+                    template_id: input.template_id,
+                    consumed: input.consumed,
+                    tokens: input.tokens,
+                    positions: input.positions,
+                    mrope_positions: input.mrope_positions,
+                    kinds: input.kinds,
+                    media_spans: input.media_spans,
+                    layers: cached_layers,
+                    conv_histories: cached_conv,
+                    gdn_states: cached_gdn,
+                    last_used_seq: 0,
+                });
             }
-            retained.push(k_dev.clone());
-            if let Err(e) = self.session.retain_tensor(&v_dev) {
-                for r in retained {
-                    let _ = self.session.release_tensor(&r);
-                }
-                return Err(e);
+            Ok(())
+        })();
+        if let Err(err) = staged {
+            for dev in retained {
+                let _ = self.session.release_tensor(&dev);
             }
-            retained.push(v_dev.clone());
-            cached_layers.push(CachedKvLayer {
-                layer: l.layer,
-                k_dev,
-                v_dev,
-                cap: l.cap,
-                kv_heads: l.kv_heads,
-                head_dim: l.head_dim,
-                dtype: l.dtype,
-                cache: l.cache,
-            });
+            return Err(err);
         }
-        for ch in input.conv_histories {
-            let dev = match self.lookup_device("llm_prefix_store(conv)", ch.handle) {
-                Ok(d) => d.clone(),
-                Err(e) => {
-                    for r in retained {
-                        let _ = self.session.release_tensor(&r);
-                    }
-                    return Err(e);
-                }
-            };
-            if let Err(e) = self.session.retain_tensor(&dev) {
-                for r in retained {
-                    let _ = self.session.release_tensor(&r);
-                }
-                return Err(e);
-            }
-            retained.push(dev.clone());
-            cached_conv.push(CachedConvHistory {
-                layer: ch.layer,
-                name: ch.name,
-                dev,
-            });
+        for entry in entries {
+            self.session.store_llm_prefix(entry);
         }
-        for gs in input.gdn_states {
-            let dev = match self.lookup_device("llm_prefix_store(gdn)", gs.handle) {
-                Ok(d) => d.clone(),
-                Err(e) => {
-                    for r in retained {
-                        let _ = self.session.release_tensor(&r);
-                    }
-                    return Err(e);
-                }
-            };
-            if let Err(e) = self.session.retain_tensor(&dev) {
-                for r in retained {
-                    let _ = self.session.release_tensor(&r);
-                }
-                return Err(e);
-            }
-            retained.push(dev.clone());
-            cached_gdn.push(CachedGdnState {
-                layer: gs.layer,
-                dev,
-            });
-        }
-        self.session.store_llm_prefix(CachedPrefixEntry {
-            role: input.role,
-            model_ptr: input.model_ptr,
-            config_digest: input.config_digest,
-            weights_revision: input.weights_revision,
-            adapter_digest: input.adapter_digest,
-            template_id: input.template_id,
-            consumed: input.consumed,
-            tokens: input.tokens,
-            positions: input.positions,
-            mrope_positions: input.mrope_positions,
-            kinds: input.kinds,
-            media_spans: input.media_spans,
-            layers: cached_layers,
-            conv_histories: cached_conv,
-            gdn_states: cached_gdn,
-            last_used_seq: 0,
-        });
         Ok(())
     }
 
