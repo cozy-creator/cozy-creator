@@ -15,10 +15,6 @@ use crate::{
     service::Service,
 };
 use serde_json::{json, Value};
-use strassen::author::{
-    AuthorError, AuthorResult, CancelToken, ChildCompleter, ChildDispatcher, ChildWaitPermit,
-    PendingChild,
-};
 use std::{
     collections::HashMap,
     fs::{self, File},
@@ -26,9 +22,156 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, Weak,
+        Arc, Condvar, Mutex, Weak,
     },
 };
+
+/// Live GPU lane/grant accounting across parents participating in child-wait suspension (`cr-444`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GpuGrantCounters {
+    pub active_grants: u64,
+    pub suspended_grants: u64,
+    pub active_pinned_bytes: u64,
+    pub suspended_pinned_bytes: u64,
+    pub release_count: u64,
+    pub reacquire_count: u64,
+    pub refused_count: u64,
+}
+
+#[derive(Debug, Clone)]
+struct ParentGpuGrant {
+    pinned_bytes: u64,
+    suspended_token: Option<String>,
+}
+
+#[derive(Default)]
+struct GpuGrantLedger {
+    /// Active & suspended GPU grants keyed by parent `RunKey`.
+    grants: HashMap<RunKey, ParentGpuGrant>,
+    /// Monotonic token sequence for `GpuRelease` / `GpuReacquire` handshakes.
+    next_token_seq: u64,
+    /// Number of simultaneously held active GPU grants (drops when a parent suspends so a child can
+    /// be admitted on that GPU; blocks reacquire while another active grant occupies the single-GPU
+    /// lane when `lane_capacity > 0`).
+    active_grants: u64,
+    suspended_grants: u64,
+    active_pinned_bytes: u64,
+    suspended_pinned_bytes: u64,
+    release_count: u64,
+    reacquire_count: u64,
+    refused_count: u64,
+    /// Optional single-GPU lane capacity enforced during A->B->A suspension/reacquisition tests.
+    lane_capacity: Option<u64>,
+}
+
+impl GpuGrantLedger {
+    fn snapshot(&self) -> GpuGrantCounters {
+        GpuGrantCounters {
+            active_grants: self.active_grants,
+            suspended_grants: self.suspended_grants,
+            active_pinned_bytes: self.active_pinned_bytes,
+            suspended_pinned_bytes: self.suspended_pinned_bytes,
+            release_count: self.release_count,
+            reacquire_count: self.reacquire_count,
+            refused_count: self.refused_count,
+        }
+    }
+
+    fn register(&mut self, key: RunKey, pinned_bytes: u64) {
+        if let Some(prev) = self.grants.remove(&key) {
+            if prev.suspended_token.is_some() {
+                self.suspended_grants = self.suspended_grants.saturating_sub(1);
+                self.suspended_pinned_bytes =
+                    self.suspended_pinned_bytes.saturating_sub(prev.pinned_bytes);
+            } else {
+                self.active_grants = self.active_grants.saturating_sub(1);
+                self.active_pinned_bytes =
+                    self.active_pinned_bytes.saturating_sub(prev.pinned_bytes);
+            }
+        }
+        self.grants.insert(
+            key,
+            ParentGpuGrant {
+                pinned_bytes,
+                suspended_token: None,
+            },
+        );
+        self.active_grants = self.active_grants.saturating_add(1);
+        self.active_pinned_bytes = self.active_pinned_bytes.saturating_add(pinned_bytes);
+    }
+
+    fn unregister(&mut self, key: &RunKey) {
+        if let Some(prev) = self.grants.remove(key) {
+            if prev.suspended_token.is_some() {
+                self.suspended_grants = self.suspended_grants.saturating_sub(1);
+                self.suspended_pinned_bytes =
+                    self.suspended_pinned_bytes.saturating_sub(prev.pinned_bytes);
+            } else {
+                self.active_grants = self.active_grants.saturating_sub(1);
+                self.active_pinned_bytes =
+                    self.active_pinned_bytes.saturating_sub(prev.pinned_bytes);
+            }
+        }
+    }
+
+    fn release_for_wait(
+        &mut self,
+        key: &RunKey,
+        parent_id: &str,
+        fallback_pinned_bytes: u64,
+    ) -> Result<String, String> {
+        if !self.grants.contains_key(key) {
+            self.register(key.clone(), fallback_pinned_bytes);
+        }
+        let Some(entry) = self.grants.get_mut(key) else {
+            self.refused_count = self.refused_count.saturating_add(1);
+            return Err("parent has no releasable GPU grant".into());
+        };
+        if entry.suspended_token.is_some() {
+            self.refused_count = self.refused_count.saturating_add(1);
+            return Err("parent GPU grant is already suspended".into());
+        }
+        self.next_token_seq = self.next_token_seq.saturating_add(1);
+        let token = format!("gpu-grant:{parent_id}:{}", self.next_token_seq);
+        entry.suspended_token = Some(token.clone());
+        let pinned = entry.pinned_bytes;
+        self.active_grants = self.active_grants.saturating_sub(1);
+        self.active_pinned_bytes = self.active_pinned_bytes.saturating_sub(pinned);
+        self.suspended_grants = self.suspended_grants.saturating_add(1);
+        self.suspended_pinned_bytes = self.suspended_pinned_bytes.saturating_add(pinned);
+        self.release_count = self.release_count.saturating_add(1);
+        Ok(token)
+    }
+
+    fn try_reacquire(&mut self, key: &RunKey, grant_token: &str) -> Result<Option<String>, String> {
+        let Some(entry) = self.grants.get(key) else {
+            self.refused_count = self.refused_count.saturating_add(1);
+            return Err("no grant registered for parent".into());
+        };
+        let Some(expected) = entry.suspended_token.as_deref() else {
+            self.refused_count = self.refused_count.saturating_add(1);
+            return Err("parent GPU grant is not currently suspended".into());
+        };
+        if expected != grant_token {
+            self.refused_count = self.refused_count.saturating_add(1);
+            return Err(format!("grant_token mismatch: unexpected {grant_token:?}"));
+        }
+        if let Some(cap) = self.lane_capacity {
+            if self.active_grants >= cap {
+                return Ok(None);
+            }
+        }
+        let entry = self.grants.get_mut(key).expect("checked above");
+        let token = entry.suspended_token.take().expect("checked above");
+        let pinned = entry.pinned_bytes;
+        self.suspended_grants = self.suspended_grants.saturating_sub(1);
+        self.suspended_pinned_bytes = self.suspended_pinned_bytes.saturating_sub(pinned);
+        self.active_grants = self.active_grants.saturating_add(1);
+        self.active_pinned_bytes = self.active_pinned_bytes.saturating_add(pinned);
+        self.reacquire_count = self.reacquire_count.saturating_add(1);
+        Ok(Some(token))
+    }
+}
 
 pub(crate) struct Calls {
     service: Weak<Service>,
@@ -39,6 +182,9 @@ pub(crate) struct Calls {
     machine: Arc<crate::origin::Machine>,
     /// Each live call's fetches, by scope-qualified run key: its cancel ends them at once.
     fetches: Mutex<HashMap<RunKey, Vec<Weak<crate::access::Fetch>>>>,
+    /// Active & suspended GPU grant ledger for parent child-wait suspension (`cr-444` Spec #5).
+    gpu_grants: Mutex<GpuGrantLedger>,
+    gpu_grants_cv: Condvar,
     stopped: Arc<AtomicBool>,
     nudge_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
@@ -105,95 +251,24 @@ impl Parent {
     }
 }
 
-/// Default bounded in-flight child queue capacity per parent attempt (`cr-434` §8).
-pub const DEFAULT_MAX_IN_FLIGHT_CHILDREN: usize = 64;
-
 /// An attempt that may call: its calls' record, kept for the nudges while it lives.
 pub(crate) struct Caller {
     calls: Arc<Calls>,
     parent: Arc<Parent>,
 }
 impl Caller {
-    /// One of its attempt's call frames: a child call, poll, cancel, prefetch or GPU release.
+    /// One of its attempt's call frames: a child call, poll, cancel, prefetch, or GPU release/reacquire.
     pub(crate) fn seam(&self, frame: &Frame) -> io::Result<(Answer, Option<File>)> {
         self.calls.seam(&self.parent, frame)
-    }
-    #[allow(dead_code)]
-    pub(crate) fn dispatcher(&self) -> Arc<EngineChildDispatcher> {
-        Arc::new(EngineChildDispatcher::new(Arc::clone(&self.calls), Arc::clone(&self.parent)))
     }
 }
 impl Drop for Caller {
     fn drop(&mut self) {
         self.calls.parents.lock().unwrap().remove(&self.parent.key);
-        for call in self.parent.calls.lock().unwrap().by_index.values_mut() { call.waiter = None; }
+        let mut ledger = self.calls.gpu_grants.lock().unwrap_or_else(|e| e.into_inner());
+        ledger.unregister(&self.parent.key);
+        self.calls.gpu_grants_cv.notify_all();
     }
-}
-
-/// Real [`ChildDispatcher`] wired directly to `Engine::calls` (`cr-434` §8, `cl-1449`).
-pub struct EngineChildDispatcher {
-    calls: Arc<Calls>,
-    parent: Arc<Parent>,
-    max_in_flight: usize,
-    wait_permit: Option<Arc<dyn ChildWaitPermit>>,
-}
-
-impl EngineChildDispatcher {
-    fn new(calls: Arc<Calls>, parent: Arc<Parent>) -> Self {
-        Self { calls, parent, max_in_flight: DEFAULT_MAX_IN_FLIGHT_CHILDREN, wait_permit: None }
-    }
-    pub fn with_max_in_flight(mut self, max_in_flight: usize) -> Self { self.max_in_flight = max_in_flight.max(1); self }
-    pub fn with_wait_permit(mut self, permit: Arc<dyn ChildWaitPermit>) -> Self { self.wait_permit = Some(permit); self }
-}
-
-impl ChildDispatcher for EngineChildDispatcher {
-    fn submit(&self, call_index: u64, op_module: &str, op_export: &str, payload_json: String, child_cancel: CancelToken) -> AuthorResult<PendingChild> {
-        if child_cancel.is_cancelled() { return Err(AuthorError::Cancelled); }
-        if self.parent.calls.lock().unwrap().by_index.values().filter(|c| c.waiter.is_some()).count() >= self.max_in_flight {
-            return Err(AuthorError::ChildQueueFull { capacity: self.max_in_flight });
-        }
-        let call = executor_api::ChildCall {
-            call_index, module: op_module.to_owned(), export: op_export.to_owned(),
-            payload: wrap_serving_payload(&payload_json)?, progress_label: format!("{op_module}:{op_export}"), saved: Vec::new(),
-        };
-        let scope = self.parent.key.scope.as_deref();
-        let answer = crate::sealed_vault::within_scope_opt(scope, || self.calls.child_call(&self.parent, 0, &call))
-            .map_err(|(code, detail)| AuthorError::ChildDispatch { code: code.to_owned(), detail })?;
-        if !answer.ok || answer.state != "pending" {
-            return Ok(PendingChild::ready(call_index, child_cancel, answer_to_child_outcome(answer)));
-        }
-        let (calls_c, parent_c) = (Arc::clone(&self.calls), Arc::clone(&self.parent));
-        let (pending, completer) = PendingChild::channel(call_index, child_cancel, move || {
-            crate::sealed_vault::within_scope_opt(parent_c.key.scope.as_deref(), || calls_c.cancel_child(&parent_c, call_index));
-        });
-        if let Some(entry) = self.parent.calls.lock().unwrap().by_index.get_mut(&call_index) { entry.waiter = Some(completer); }
-        crate::sealed_vault::within_scope_opt(scope, || self.calls.settle_waiters(&self.parent));
-        Ok(pending)
-    }
-    fn wait_permit(&self) -> Option<Arc<dyn ChildWaitPermit>> { self.wait_permit.clone() }
-}
-
-fn wrap_serving_payload(payload_json: &str) -> AuthorResult<String> {
-    let parsed: Value = serde_json::from_str(payload_json).map_err(|e| AuthorError::ChildSerialization(e.to_string()))?;
-    let env = match parsed {
-        Value::Object(ref m) if m.get("payload").is_some_and(Value::is_object) => parsed,
-        Value::Object(_) => json!({ "payload": parsed, "models": {} }),
-        other => json!({ "payload": { "input": other }, "models": {} }),
-    };
-    serde_json::to_string(&env).map_err(|e| AuthorError::ChildSerialization(e.to_string()))
-}
-
-fn answer_to_child_outcome(answer: Answer) -> AuthorResult<String> {
-    if !answer.ok {
-        return Err(if answer.code == "child_canceled" { AuthorError::Cancelled } else {
-            let code = if answer.code.is_empty() { "child_call_failed".to_owned() } else { answer.code };
-            AuthorError::ChildDispatch { code, detail: answer.detail }
-        });
-    }
-    if answer.state == "succeeded" || answer.state == "completed" {
-        return Ok(if answer.result.is_empty() { "null".to_owned() } else { answer.result });
-    }
-    Err(AuthorError::ChildDispatch { code: "child_state_invalid".to_owned(), detail: format!("unexpected state {:?}", answer.state) })
 }
 
 /// What a package's executor may call, sent on its Start.
@@ -223,8 +298,6 @@ struct ChildCall {
     /// The answered result and grants, once the child succeeded (materialized once).
     settled: Option<(String, Vec<ByteGrant>)>,
     progress: (u64, Option<String>),
-    /// Optional async completion sender registered by [`EngineChildDispatcher`].
-    waiter: Option<ChildCompleter>,
 }
 
 #[derive(Clone)]
@@ -247,6 +320,8 @@ impl Calls {
             parents: Mutex::new(HashMap::new()),
             machine,
             fetches: Mutex::default(),
+            gpu_grants: Mutex::new(GpuGrantLedger::default()),
+            gpu_grants_cv: Condvar::new(),
             stopped: Arc::clone(&stopped),
             nudge_thread: Mutex::new(None),
         });
@@ -263,12 +338,30 @@ impl Calls {
     /// transitively `Arc<Store>` / `OwnerLock`) is dropped before shutdown returns.
     pub(crate) fn stop(&self, engine: &Engine) {
         self.stopped.store(true, Ordering::Release);
+        self.gpu_grants_cv.notify_all();
         engine.notify_observed();
         if let Some(handle) = self.nudge_thread.lock().unwrap().take() {
             if handle.thread().id() != std::thread::current().id() {
                 let _ = handle.join();
             }
         }
+    }
+
+    /// Snapshot live GPU grant and pinned-byte counters across parents (`cr-444` Spec #5).
+    #[allow(dead_code)]
+    pub(crate) fn gpu_grant_counters(&self) -> GpuGrantCounters {
+        self.gpu_grants
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot()
+    }
+
+    /// Register (or update) an admitted parent's GPU grant and pinned byte footprint.
+    #[allow(dead_code)]
+    pub(crate) fn register_parent_gpu_grant(&self, key: RunKey, pinned_bytes: u64) {
+        let mut ledger = self.gpu_grants.lock().unwrap_or_else(|e| e.into_inner());
+        ledger.register(key, pinned_bytes);
+        self.gpu_grants_cv.notify_all();
     }
 
     fn run_key(&self, id: &str) -> RunKey {
@@ -343,7 +436,15 @@ impl Calls {
             inputs: record.invocation.inputs.clone(),
             calls: Mutex::new(CallTable::default()),
         });
-        self.parents.lock().unwrap().insert(key, parent.clone());
+        self.parents.lock().unwrap().insert(key.clone(), parent.clone());
+        if record.invocation.degree > 0 {
+            let pinned_bytes = self
+                .service
+                .upgrade()
+                .and_then(|s| s.pool().map(|p| p.scheduler().shared_pool().pinned_bytes()))
+                .unwrap_or(0);
+            self.register_parent_gpu_grant(key, pinned_bytes);
+        }
         Caller { calls: self.clone(), parent }
     }
 
@@ -391,7 +492,9 @@ impl Calls {
         if let Some(runs) = self.runs.upgrade() {
             runs.end(&key);
         }
-        self.notify_parent_of(id);
+        let mut ledger = self.gpu_grants.lock().unwrap_or_else(|e| e.into_inner());
+        ledger.unregister(&key);
+        self.gpu_grants_cv.notify_all();
     }
 
     fn cancel_child(&self, parent: &Parent, call_index: u64) {
@@ -399,41 +502,6 @@ impl Calls {
         if let (Some(child), Some(service)) = (child, self.service.upgrade()) {
             if let Ok(record) = service.engine.get(&child) {
                 cancel(&service.engine, &record);
-            }
-        }
-    }
-
-    fn settle_waiters(&self, parent: &Parent) {
-        let Some(service) = self.service.upgrade() else { return };
-        let pending: Vec<(u64, String)> = parent
-            .calls
-            .lock()
-            .unwrap()
-            .by_index
-            .iter()
-            .filter_map(|(&idx, c)| c.waiter.as_ref().map(|_| (idx, c.child.clone())))
-            .collect();
-        for (call_index, child_id) in pending {
-            if !service.engine.get(&child_id).is_ok_and(|r| r.state.terminal()) {
-                continue;
-            }
-            let outcome = self
-                .state(parent, 0, call_index)
-                .map_err(|(code, detail)| AuthorError::ChildDispatch { code: code.to_owned(), detail })
-                .and_then(answer_to_child_outcome);
-            let waiter = parent.calls.lock().unwrap().by_index.get_mut(&call_index).and_then(|c| c.waiter.take());
-            if let Some(completer) = waiter {
-                completer.complete(outcome);
-            }
-        }
-    }
-
-    fn notify_parent_of(&self, child_id: &str) {
-        let parents: Vec<Arc<Parent>> = self.parents.lock().unwrap().values().cloned().collect();
-        for parent in parents {
-            let matches = parent.calls.lock().unwrap().by_index.values().any(|c| c.child == child_id && c.waiter.is_some());
-            if matches {
-                crate::sealed_vault::within_scope_opt(parent.key.scope.as_deref(), || self.settle_waiters(&parent));
             }
         }
     }
@@ -528,7 +596,6 @@ impl Calls {
             request: request.clone(),
             settled: None,
             progress: (0, None),
-            waiter: None,
         });
         drop(calls);
         self.state(parent, seq, call.call_index)
@@ -666,16 +733,94 @@ impl Calls {
             // A model the call reads now: what of it isn't here comes before everything else (cl-966), answered once it has.
             Some(Request::ModelNeed(need)) => self.model_need_inner(&parent.id, frame.seq, need),
             Some(Request::GpuRelease(_)) => {
-                let service = self.service.upgrade()
+                let service = self
+                    .service
+                    .upgrade()
                     .ok_or_else(|| io::Error::other("the machine is stopping"))?;
                 let record = service.engine.get(&parent.id)?;
-                // Only a deviceless root ends its lane: a call on a GPU cannot give up its own
-                // device safely, and a child cannot end its root's future GPU work.
-                if let (true, Some(pool)) = (record.invocation.parent.is_empty() && record.invocation.degree == 0, service.pool()) {
-                    let root = service.engine.root_key(record.root_seq());
-                    pool.release(&service.engine, &root);
+                if record.invocation.degree == 0 {
+                    // Deviceless / workflow-only parent holds no GPU grant; acknowledge explicitly.
+                    if record.invocation.parent.is_empty() {
+                        if let Some(pool) = service.pool() {
+                            let root = service.engine.root_key(record.root_seq());
+                            pool.release(&service.engine, &root);
+                        }
+                    }
+                    let mut answer = Answer::ok(frame.seq);
+                    answer.state = "no_grant_held".into();
+                    Ok(answer)
+                } else if record.invocation.degree > 1 {
+                    let mut ledger = self.gpu_grants.lock().unwrap_or_else(|e| e.into_inner());
+                    ledger.refused_count = ledger.refused_count.saturating_add(1);
+                    Err((
+                        "gpu_release_refused",
+                        format!(
+                            "multi-GPU gang parent (degree={}) cannot release a single rank during child wait",
+                            record.invocation.degree
+                        ),
+                    ))
+                } else {
+                    let fallback_pinned = service
+                        .pool()
+                        .map(|p| p.scheduler().shared_pool().pinned_bytes())
+                        .unwrap_or(0);
+                    let release_res = {
+                        let mut ledger = self.gpu_grants.lock().unwrap_or_else(|e| e.into_inner());
+                        let res = ledger.release_for_wait(&parent.key, &parent.id, fallback_pinned);
+                        self.gpu_grants_cv.notify_all();
+                        res
+                    };
+                    match release_res {
+                        Ok(grant_token) => {
+                            if record.invocation.parent.is_empty() {
+                                if let Some(pool) = service.pool() {
+                                    let root = service.engine.root_key(record.root_seq());
+                                    pool.release(&service.engine, &root);
+                                }
+                            }
+                            let mut answer = Answer::ok(frame.seq);
+                            answer.state = "released".into();
+                            answer.result = grant_token;
+                            Ok(answer)
+                        }
+                        Err(reason) => Err(("gpu_release_refused", reason)),
+                    }
                 }
-                Ok(Answer::ok(frame.seq))
+            }
+            Some(Request::GpuReacquire(reacq)) => {
+                let service = self
+                    .service
+                    .upgrade()
+                    .ok_or_else(|| io::Error::other("the machine is stopping"))?;
+                let mut ledger = self.gpu_grants.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if self.stopped.load(Ordering::Acquire) {
+                        break Err(("gpu_reacquire_refused", "machine is stopping".into()));
+                    }
+                    if service
+                        .engine
+                        .get(&parent.id)
+                        .is_ok_and(|r| r.cancel_actor.is_some())
+                    {
+                        break Err(("gpu_reacquire_refused", "parent run was canceled".into()));
+                    }
+                    match ledger.try_reacquire(&parent.key, &reacq.grant_token) {
+                        Ok(Some(token)) => {
+                            self.gpu_grants_cv.notify_all();
+                            let mut answer = Answer::ok(frame.seq);
+                            answer.state = "reacquired".into();
+                            answer.result = token;
+                            break Ok(answer);
+                        }
+                        Ok(None) => {
+                            ledger = self
+                                .gpu_grants_cv
+                                .wait(ledger)
+                                .unwrap_or_else(|e| e.into_inner());
+                        }
+                        Err(reason) => break Err(("gpu_reacquire_refused", reason)),
+                    }
+                }
             }
             _ => return Ok((Answer::unavailable(frame.seq), None)),
         };
@@ -1283,20 +1428,12 @@ fn nudge(calls: Weak<Calls>, engine: Arc<Engine>, stopped: Arc<AtomicBool>) {
         };
         let parents: Vec<Arc<Parent>> = calls.parents.lock().unwrap().values().cloned().collect();
         for parent in parents {
-            let has_waiters = {
-                let table = parent.calls.lock().unwrap();
-                if let (Some(mut watcher), false) =
-                    (table.watcher.as_ref(), table.by_index.is_empty())
-                {
-                    // A full socket already holds a nudge; one is enough.
-                    let _ = watcher.write(&[0]);
-                }
-                table.by_index.values().any(|c| c.waiter.is_some())
-            };
-            if has_waiters {
-                crate::sealed_vault::within_scope_opt(parent.key.scope.as_deref(), || {
-                    calls.settle_waiters(&parent);
-                });
+            let table = parent.calls.lock().unwrap();
+            if let (Some(mut watcher), false) =
+                (table.watcher.as_ref(), table.by_index.is_empty())
+            {
+                // A full socket already holds a nudge; one is enough.
+                let _ = watcher.write(&[0]);
             }
         }
     }
@@ -1408,5 +1545,75 @@ mod wasm_invocable_tests {
             callables.contains_key(&("sdxl".into(), "generate".into())),
             "wasm generation should expose built-in sdxl:generate"
         );
+    }
+
+    #[test]
+    fn gpu_grant_ledger_tracks_a_to_b_to_a_suspension_reacquire_and_refusals() {
+        let mut ledger = GpuGrantLedger {
+            lane_capacity: Some(1),
+            ..Default::default()
+        };
+        let parent_a = RunKey::new(None, "run-parent-a");
+        let child_b = RunKey::new(None, "run-child-b");
+        const PINNED_A: u64 = 512 << 20;
+        const PINNED_B: u64 = 256 << 20;
+
+        // Parent A admitted on the single GPU.
+        ledger.register(parent_a.clone(), PINNED_A);
+        let c0 = ledger.snapshot();
+        assert_eq!(c0.active_grants, 1);
+        assert_eq!(c0.active_pinned_bytes, PINNED_A);
+        assert_eq!(c0.suspended_grants, 0);
+
+        // Parent A releases GPU lane before awaiting child B.
+        let token = ledger
+            .release_for_wait(&parent_a, "run-parent-a", PINNED_A)
+            .expect("first release succeeds");
+        let c1 = ledger.snapshot();
+        assert_eq!(c1.active_grants, 0);
+        assert_eq!(c1.active_pinned_bytes, 0);
+        assert_eq!(c1.suspended_grants, 1);
+        assert_eq!(c1.suspended_pinned_bytes, PINNED_A);
+        assert_eq!(c1.release_count, 1);
+
+        // Double release while already suspended is refused explicitly.
+        assert!(ledger
+            .release_for_wait(&parent_a, "run-parent-a", PINNED_A)
+            .is_err());
+        assert_eq!(ledger.snapshot().refused_count, 1);
+
+        // Child B is admitted onto the freed single GPU while A is suspended.
+        ledger.register(child_b.clone(), PINNED_B);
+        assert_eq!(ledger.snapshot().active_grants, 1);
+        assert_eq!(ledger.snapshot().active_pinned_bytes, PINNED_B);
+
+        // Parent A cannot reacquire while B still holds the single-GPU lane.
+        assert_eq!(
+            ledger
+                .try_reacquire(&parent_a, &token)
+                .expect("capacity contention returns Ok(None)"),
+            None
+        );
+
+        // Wrong grant token is refused explicitly.
+        assert!(ledger.try_reacquire(&parent_a, "wrong-token").is_err());
+        assert_eq!(ledger.snapshot().refused_count, 2);
+
+        // Child B finishes and frees the GPU lane; parent A reacquires cleanly.
+        ledger.unregister(&child_b);
+        let reacquired = ledger
+            .try_reacquire(&parent_a, &token)
+            .expect("reacquire succeeds once lane is free");
+        assert_eq!(reacquired.as_deref(), Some(token.as_str()));
+        let c2 = ledger.snapshot();
+        assert_eq!(c2.active_grants, 1);
+        assert_eq!(c2.active_pinned_bytes, PINNED_A);
+        assert_eq!(c2.suspended_grants, 0);
+        assert_eq!(c2.suspended_pinned_bytes, 0);
+        assert_eq!(c2.reacquire_count, 1);
+
+        ledger.unregister(&parent_a);
+        assert_eq!(ledger.snapshot().active_grants, 0);
+        assert_eq!(ledger.snapshot().active_pinned_bytes, 0);
     }
 }

@@ -33,31 +33,37 @@ use strassen::author::{
 };
 #[cfg(feature = "cuda")]
 use strassen::engine::EngineConfig;
-use strassen::exec::graph::{AttentionMask, AttentionParams, GateMode, NormKind, WeightEncoding};
+use strassen::exec::graph::{GateMode, WeightEncoding};
 use strassen::exec::{
     CompiledPlan, ExecBackend, ExecError, ExecTarget, LiveBackendConfig, LiveExecBackend,
     MAX_PINNED_DMA_STAGE_BYTES, PinnedDmaConfig, ResidencyMode, ScheduleOp, VmmHandleRole,
     WeightByteSource, bind_cuda_plan, compile_plan_ladder_prepared,
 };
 use strassen::prelude::{
-    Children, DType, Guidance, Image, Layout, Operation, Ops, Sampler, SamplerKind, TensorDesc,
+    Attn, Children, DType, Guidance, Image, Layout, Mod, Norm, Operation, Ops, Rows, Sampler,
+    SamplerKind, TensorDesc,
 };
 use strassen::{Engine, HardwareBudget, SmArch};
 
-struct NoopWake;
-impl Wake for NoopWake {
-    fn wake(self: Arc<Self>) {}
+struct ThreadWake(std::thread::Thread);
+impl Wake for ThreadWake {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
 }
 
 fn block_on<F: Future>(fut: F) -> F::Output {
-    let waker = Waker::from(Arc::new(NoopWake));
+    let waker = Waker::from(Arc::new(ThreadWake(std::thread::current())));
     let mut cx = Context::from_waker(&waker);
     let mut fut = pin!(fut);
     loop {
-        if let Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
-            return v;
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(v) => return v,
+            Poll::Pending => std::thread::park(),
         }
-        std::thread::yield_now();
     }
 }
 
@@ -322,10 +328,20 @@ fn check_2_compound_f32_modulate_and_gate_residual(
         ],
         &resolver,
         |ops, ins| {
-            let m = ops.modulate(ins[0], ins[1], ins[2], eps, NormKind::RmsNorm)?;
-            let gl = ops.gate_residual(ins[3], ins[4], ins[5], GateMode::Linear)?;
-            let gt = ops.gate_residual(ins[3], ins[4], ins[5], GateMode::Tanh)?;
-            let gs = ops.gate_residual(ins[3], ins[4], ins[5], GateMode::Sigmoid)?;
+            let m = ops.modulate(
+                ins[0],
+                &Mod {
+                    shift: Some(ins[1]),
+                    scale: ins[2],
+                    rows: Rows::PerBatch,
+                },
+                Norm::RMS,
+                eps,
+            )?;
+            let gl = ops.gate_residual(ins[3], ins[4], ins[5], Rows::PerBatch, GateMode::Linear)?;
+            let gt = ops.gate_residual(ins[3], ins[4], ins[5], Rows::PerBatch, GateMode::Tanh)?;
+            let gs =
+                ops.gate_residual(ins[3], ins[4], ins[5], Rows::PerBatch, GateMode::Sigmoid)?;
             Ok(vec![m, gl, gt, gs])
         },
     )
@@ -565,18 +581,7 @@ fn check_3_gqa_single_head_sdpa_and_bf16_conv2d(
         ],
         &MemoryWeightResolver::new(),
         |ops, ins| {
-            ops.attention(
-                ins[0],
-                ins[1],
-                ins[2],
-                AttentionParams {
-                    heads: h,
-                    kv_heads: h_kv,
-                    head_dim: hd,
-                    mask: AttentionMask::Dense,
-                    scale: None,
-                },
-            )
+            ops.attention(ins[0], &[(ins[1], ins[2])], &Attn::new(h, h_kv, hd))
         },
     )
     .map_err(|e| e.to_string())?;
@@ -632,18 +637,7 @@ fn check_3_gqa_single_head_sdpa_and_bf16_conv2d(
         ],
         &MemoryWeightResolver::new(),
         |ops, ins| {
-            ops.attention(
-                ins[0],
-                ins[1],
-                ins[2],
-                AttentionParams {
-                    heads: 1,
-                    kv_heads: 1,
-                    head_dim: sh_hd,
-                    mask: AttentionMask::Dense,
-                    scale: None,
-                },
-            )
+            ops.attention(ins[0], &[(ins[1], ins[2])], &Attn::new(1, 1, sh_hd))
         },
     )
     .map_err(|e| e.to_string())?;
@@ -1366,10 +1360,10 @@ impl GpuPermit {
 struct PermitHook(Arc<GpuPermit>);
 
 impl ChildWaitPermit for PermitHook {
-    fn suspend_for_child_wait(&self) -> PermitReleaseGuard {
+    fn suspend_for_child_wait(&self) -> AuthorResult<PermitReleaseGuard> {
         self.0.release();
         let p = Arc::clone(&self.0);
-        PermitReleaseGuard::new(move || p.acquire())
+        Ok(PermitReleaseGuard::new(move || p.acquire()))
     }
 }
 

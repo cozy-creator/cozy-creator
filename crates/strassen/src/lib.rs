@@ -33,13 +33,15 @@ pub mod prelude;
 pub mod toolkit;
 
 pub use author::{
-    AdapterOverlay, AuthorError, AuthorResult, AuthorSession, CancelToken, CheckpointMount,
-    CheckpointWeightStore, Child, ChildDispatcher, ChildWaitPermit, Children, CompiledForward,
-    ComputeHost, ContractBuilder, ContractWeight, DiffusionRunConfig, ExecReceipt, FitMismatch,
-    FitReport, GateMode, Guidance, HostTensor, LocalComputeHost, MemoryWeightResolver, NdRope,
-    NdRopeTables, Net, NormKind, NtkByParts, Operation, Ops, PendingChild, PermitReleaseGuard,
-    Request, RequestSpec, RopeAxisSpec, RopeLayout, Sampler, SamplerKind, StepBranch, StepInfo,
-    TargetInfo, Tiled2dConfig, Value, WEIGHT_CONTRACT_SCHEMA_VERSION, WeightContract, WeightMeta,
+    AdapterOverlay, Approx, Attn, AuthorError, AuthorResult, AuthorSession, Bias, Buckets,
+    CancelToken, Causal, CheckpointMount, CheckpointWeightStore, Child, ChildByteGrant,
+    ChildDispatcher, ChildWaitPermit, Children, CompiledForward, ComputeHost, ContractBuilder,
+    ContractWeight, DiffusionRunConfig, ExecReceipt, FfnAct, FitMismatch, FitReport, GateMode,
+    Guidance, HostTensor, LocalComputeHost, MemoryWeightResolver, Mod, Moe, MoeKeys, NdRope,
+    NdRopeTables, Net, Norm, NormKind, NormWeight, NtkByParts, Operation, Ops, PendingChild,
+    PermitReleaseGuard, Request, RequestSpec, RopeAxisSpec, RopeLayout, Router, RouterScore, Rows,
+    Sampler, SamplerKind, SegKind, Seq, SeqLayout, SeqSegSpec, StepBranch, StepInfo, TargetInfo,
+    Tiled2dConfig, Value, WEIGHT_CONTRACT_SCHEMA_VERSION, WeightContract, WeightMeta,
     WeightResolver, WeightSlot, check_header_fit, check_lora_fit, default_quantizable,
     derive_weight_contract_from_graphs, run_diffusion_loop, run_tiled_2d,
 };

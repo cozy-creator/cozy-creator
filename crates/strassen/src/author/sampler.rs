@@ -9,7 +9,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::author::net::{AuthorError, AuthorResult, Ops, Value};
+use crate::author::net::{AuthorError, AuthorResult, Value};
+use crate::author::ops::Ops;
 use crate::exec::graph::DType;
 
 const PROJ_EPS: f64 = 1e-8;

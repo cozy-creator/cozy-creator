@@ -20,8 +20,9 @@ use crate::author::child::{
 };
 use crate::author::host_tensor::HostTensor;
 use crate::author::net::{
-    AuthorError, AuthorResult, MemoryWeightResolver, Ops, Value, WeightResolver, WeightSlot,
+    AuthorError, AuthorResult, MemoryWeightResolver, Value, WeightResolver, WeightSlot,
 };
+use crate::author::ops::{Ops, Seq, SeqLayout};
 use crate::author::pipeline::{ComputeHost, encode_f32_slice};
 use crate::author::sampler::{
     ApgState, Guidance, Sampler, SamplerKind, StepBranch, StepInfo, UniPcDeviceState,
@@ -350,6 +351,23 @@ impl<'r> Bindings<'r> for () {
         _cursor: &mut usize,
     ) -> AuthorResult<Self> {
         Ok(())
+    }
+}
+
+impl sealed::Sealed for SeqLayout {}
+impl<'r> Bindings<'r> for SeqLayout {
+    type Values<'g> = Seq<'g>;
+    fn collect_tensors(&self, _out: &mut Vec<Tensor<'r>>) {}
+    fn bind_values<'g>(&self, _values: &[Value<'g>], _cursor: &mut usize) -> Seq<'g> {
+        Seq::from_layout(self)
+    }
+    fn collect_values<'g>(_values: Seq<'g>, _out: &mut Vec<Value<'g>>) {}
+    fn rebuild_from_tensors(
+        &self,
+        _tensors: &[Tensor<'r>],
+        _cursor: &mut usize,
+    ) -> AuthorResult<Self> {
+        Ok(self.clone())
     }
 }
 
@@ -1477,7 +1495,11 @@ impl<'r> Request<'r> {
         I: Serialize,
         O: DeserializeOwned + 'r,
     {
-        let call_index = self.host.next_child_id();
+        let dispatcher_call_index = self
+            .host
+            .child_dispatcher()
+            .and_then(|d| d.next_call_index());
+        let call_index = dispatcher_call_index.unwrap_or_else(|| self.host.next_child_id());
         let cancel_token = self.host.cancel_token();
         let wait_permit = self.host.child_wait_permit();
         let dispatcher = self.host.child_dispatcher();

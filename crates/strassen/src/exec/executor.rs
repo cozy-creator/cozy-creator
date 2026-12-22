@@ -1473,8 +1473,337 @@ impl ExecBackend for CpuRefBackend {
                         ElementwiseOp::Sigmoid => 1.0_f32 / (1.0_f32 + (-a).exp()),
                         ElementwiseOp::TwoSigmoid => 2.0_f32 / (1.0_f32 + (-a).exp()),
                         ElementwiseOp::GeluErf => gelu_erf(a),
+                        ElementwiseOp::Clamp { min, max } => {
+                            let lo = min.to_f32();
+                            let hi = max.to_f32();
+                            if a < lo {
+                                lo
+                            } else if a > hi {
+                                hi
+                            } else {
+                                a
+                            }
+                        }
                     };
                     write_elem_f32(&mut self.arena, out_off, i, out_desc.dtype, v)?;
+                }
+                Ok(())
+            }
+            OpKind::QuickGelu => {
+                let in_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let in_off = input_slices[0].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                let numel = out_desc.numel().map_err(|e| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: e.to_string(),
+                })?;
+                for i in 0..numel {
+                    let a = read_elem_f32(&self.arena, in_off, i, in_desc.dtype)?;
+                    let gate = if in_desc.dtype == DType::Bf16 {
+                        bf16_bits_to_f32(f32_to_bf16_bits(a * 1.702_f32))
+                    } else {
+                        a * 1.702_f32
+                    };
+                    let sig = 1.0_f32 / (1.0_f32 + (-gate).exp());
+                    write_elem_f32(&mut self.arena, out_off, i, out_desc.dtype, a * sig)?;
+                }
+                Ok(())
+            }
+            OpKind::ScaleBy => {
+                let x_desc = input_descs[0];
+                let s_desc = input_descs[1];
+                let out_desc = output_descs[0];
+                let x_off = input_slices[0].1.offset as usize;
+                let s_off = input_slices[1].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                let s = read_elem_f32(&self.arena, s_off, 0, s_desc.dtype)?;
+                let numel = out_desc.numel().map_err(|e| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: e.to_string(),
+                })?;
+                for i in 0..numel {
+                    let a = read_elem_f32(&self.arena, x_off, i, x_desc.dtype)?;
+                    write_elem_f32(&mut self.arena, out_off, i, out_desc.dtype, a * s)?;
+                }
+                Ok(())
+            }
+            OpKind::Expand { target_shape } => {
+                let in_desc = input_descs[0];
+                let in_off = input_slices[0].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                let eb = in_desc.dtype.byte_size();
+                let out_rank = target_shape.len();
+                let in_rank = in_desc.shape.len();
+                let pad = out_rank.saturating_sub(in_rank);
+                let mut in_strides = vec![1usize; in_rank];
+                for d in (0..in_rank.saturating_sub(1)).rev() {
+                    in_strides[d] = in_strides[d + 1] * in_desc.shape[d + 1];
+                }
+                let out_numel: usize = target_shape.iter().product();
+                for lin in 0..out_numel {
+                    let mut rem = lin;
+                    let mut src_idx = 0usize;
+                    for d in (0..out_rank).rev() {
+                        let dim = target_shape[d];
+                        let coord = rem % dim;
+                        rem /= dim;
+                        if d >= pad {
+                            let id = d - pad;
+                            let in_dim = in_desc.shape[id];
+                            let sc = if in_dim == 1 { 0 } else { coord };
+                            src_idx += sc * in_strides[id];
+                        }
+                    }
+                    let s_byte = in_off + src_idx * eb;
+                    let d_byte = out_off + lin * eb;
+                    self.arena.copy_within(s_byte..s_byte + eb, d_byte);
+                }
+                Ok(())
+            }
+            OpKind::ShardSequence { axis, global_len } => {
+                let in_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let eb = in_desc.dtype.byte_size();
+                let in_off = input_slices[0].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                let out_bytes = output_slices[0].1.len as usize;
+                self.arena[out_off..out_off + out_bytes].fill(0);
+                let outer: usize = in_desc.shape[..*axis].iter().product();
+                let inner: usize = in_desc.shape[*axis + 1..].iter().product();
+                let in_axis = in_desc.shape[*axis];
+                let out_axis = out_desc.shape[*axis];
+                let copy_len = (*global_len).min(in_axis).min(out_axis);
+                let row_bytes = copy_len * inner * eb;
+                for o in 0..outer {
+                    let s = in_off + o * in_axis * inner * eb;
+                    let d = out_off + o * out_axis * inner * eb;
+                    self.arena.copy_within(s..s + row_bytes, d);
+                }
+                Ok(())
+            }
+            OpKind::GatherSequence { axis, global_len } => {
+                let in_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let eb = in_desc.dtype.byte_size();
+                let in_off = input_slices[0].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                let outer: usize = in_desc.shape[..*axis].iter().product();
+                let inner: usize = in_desc.shape[*axis + 1..].iter().product();
+                let in_axis = in_desc.shape[*axis];
+                let out_axis = out_desc.shape[*axis];
+                let copy_len = (*global_len).min(in_axis).min(out_axis);
+                let row_bytes = copy_len * inner * eb;
+                for o in 0..outer {
+                    let s = in_off + o * in_axis * inner * eb;
+                    let d = out_off + o * out_axis * inner * eb;
+                    self.arena.copy_within(s..s + row_bytes, d);
+                }
+                Ok(())
+            }
+            OpKind::Moe {
+                experts,
+                top_k,
+                in_features,
+                hidden,
+                act,
+                router,
+                router_weight,
+                router_bias,
+                expert_weights,
+                shared_weights,
+                ..
+            } => {
+                use crate::exec::graph::{FfnAct, MoeExpertWeights, RouterScore};
+                let router_score = &router.score;
+                let renormalize = &router.renorm;
+                let in_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let in_off = input_slices[0].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                let numel = in_desc.numel().map_err(|e| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: e.to_string(),
+                })?;
+                let tokens = numel / (*in_features).max(1);
+                let rw_bytes = resolve_weight_slice(
+                    &self.pinned_weights,
+                    &self.staged_slots,
+                    router_weight,
+                    weight_slot,
+                )?;
+                let rw_dt = weight_dtype(router_weight)?;
+                let rb_pair = match router_bias {
+                    Some(b) => Some((
+                        resolve_weight_slice(
+                            &self.pinned_weights,
+                            &self.staged_slots,
+                            b,
+                            weight_slot,
+                        )?,
+                        weight_dtype(b)?,
+                    )),
+                    None => None,
+                };
+                let run_ffn = |ew: &MoeExpertWeights, x_tok: &[f32]| -> Result<Vec<f32>, ExecError> {
+                    let up_b = resolve_weight_slice(
+                        &self.pinned_weights,
+                        &self.staged_slots,
+                        &ew.up_proj,
+                        weight_slot,
+                    )?;
+                    let up_dt = weight_dtype(&ew.up_proj)?;
+                    let dn_b = resolve_weight_slice(
+                        &self.pinned_weights,
+                        &self.staged_slots,
+                        &ew.down_proj,
+                        weight_slot,
+                    )?;
+                    let dn_dt = weight_dtype(&ew.down_proj)?;
+                    let gate_pair = match &ew.gate_proj {
+                        Some(gw) => Some((
+                            resolve_weight_slice(
+                                &self.pinned_weights,
+                                &self.staged_slots,
+                                gw,
+                                weight_slot,
+                            )?,
+                            weight_dtype(gw)?,
+                        )),
+                        None => None,
+                    };
+                    let mut mid = vec![0.0_f32; *hidden];
+                    for h in 0..*hidden {
+                        let w_row = h * *in_features;
+                        let mut up_v = 0.0_f32;
+                        for (k, &xv) in x_tok.iter().enumerate() {
+                            up_v += xv * read_elem_f32(up_b, 0, w_row + k, up_dt)?;
+                        }
+                        mid[h] = match act {
+                            FfnAct::SwiGlu => {
+                                let (gb, gdt) = gate_pair.ok_or_else(|| ExecError::Backend {
+                                    context: node.name.clone(),
+                                    detail: "SwiGlu expert missing gate_proj".to_owned(),
+                                })?;
+                                let mut gv = 0.0_f32;
+                                for (k, &xv) in x_tok.iter().enumerate() {
+                                    gv += xv * read_elem_f32(gb, 0, w_row + k, gdt)?;
+                                }
+                                (gv / (1.0_f32 + (-gv).exp())) * up_v
+                            }
+                            FfnAct::GeGlu => {
+                                let (gb, gdt) = gate_pair.ok_or_else(|| ExecError::Backend {
+                                    context: node.name.clone(),
+                                    detail: "GeGlu expert missing gate_proj".to_owned(),
+                                })?;
+                                let mut gv = 0.0_f32;
+                                for (k, &xv) in x_tok.iter().enumerate() {
+                                    gv += xv * read_elem_f32(gb, 0, w_row + k, gdt)?;
+                                }
+                                gelu_erf(gv) * up_v
+                            }
+                            FfnAct::Silu => up_v / (1.0_f32 + (-up_v).exp()),
+                            FfnAct::Gelu => {
+                                let k = (2.0_f32 / std::f32::consts::PI).sqrt();
+                                0.5_f32
+                                    * up_v
+                                    * (1.0_f32
+                                        + (k * (up_v + 0.044715_f32 * up_v * up_v * up_v)).tanh())
+                            }
+                            FfnAct::GeluErf => gelu_erf(up_v),
+                            FfnAct::Relu2 => {
+                                let r = up_v.max(0.0_f32);
+                                r * r
+                            }
+                        };
+                    }
+                    let mut out_tok = vec![0.0_f32; *in_features];
+                    for (o, dst) in out_tok.iter_mut().enumerate() {
+                        let w_row = o * *hidden;
+                        let mut acc = 0.0_f32;
+                        for (h, &mv) in mid.iter().enumerate() {
+                            acc += mv * read_elem_f32(dn_b, 0, w_row + h, dn_dt)?;
+                        }
+                        *dst = acc;
+                    }
+                    Ok(out_tok)
+                };
+
+                let mut x_tok = vec![0.0_f32; *in_features];
+                let mut logits = vec![0.0_f32; *experts];
+                let mut scores = vec![0.0_f32; *experts];
+                let mut out_all = vec![0.0_f32; tokens * *in_features];
+                for t in 0..tokens {
+                    let base = t * *in_features;
+                    for (k, dst) in x_tok.iter_mut().enumerate() {
+                        *dst = read_elem_f32(&self.arena, in_off, base + k, in_desc.dtype)?;
+                    }
+                    for e in 0..*experts {
+                        let mut acc = match rb_pair {
+                            Some((bb, bdt)) => read_elem_f32(bb, 0, e, bdt)?,
+                            None => 0.0_f32,
+                        };
+                        let w_row = e * *in_features;
+                        for (k, &xv) in x_tok.iter().enumerate() {
+                            acc += xv * read_elem_f32(rw_bytes, 0, w_row + k, rw_dt)?;
+                        }
+                        logits[e] = acc;
+                    }
+                    match router_score {
+                        RouterScore::Softmax => {
+                            let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                            let mut sum = 0.0_f32;
+                            for (e, &l) in logits.iter().enumerate() {
+                                let v = (l - max_l).exp();
+                                scores[e] = v;
+                                sum += v;
+                            }
+                            let inv = if sum > 0.0 { 1.0_f32 / sum } else { 0.0 };
+                            for s in &mut scores {
+                                *s *= inv;
+                            }
+                        }
+                        RouterScore::Sigmoid => {
+                            for (e, &l) in logits.iter().enumerate() {
+                                scores[e] = 1.0_f32 / (1.0_f32 + (-l).exp());
+                            }
+                        }
+                    }
+                    let mut order: Vec<usize> = (0..*experts).collect();
+                    order.sort_by(|&a, &b| {
+                        scores[b]
+                            .total_cmp(&scores[a])
+                            .then_with(|| a.cmp(&b))
+                    });
+                    let mut chosen: Vec<(usize, f32)> = order
+                        .into_iter()
+                        .take(*top_k)
+                        .map(|e| (e, scores[e]))
+                        .collect();
+                    if *renormalize {
+                        let sum: f32 = chosen.iter().map(|&(_, w)| w).sum();
+                        if sum > 0.0 {
+                            for (_, w) in &mut chosen {
+                                *w /= sum;
+                            }
+                        }
+                    }
+                    let acc_slice = &mut out_all[base..base + *in_features];
+                    for &(e, w) in &chosen {
+                        let e_out = run_ffn(&expert_weights[e], &x_tok)?;
+                        for (dst, &v) in acc_slice.iter_mut().zip(e_out.iter()) {
+                            *dst += w * v;
+                        }
+                    }
+                    for sw in shared_weights {
+                        let s_out = run_ffn(sw, &x_tok)?;
+                        for (dst, &v) in acc_slice.iter_mut().zip(s_out.iter()) {
+                            *dst += v;
+                        }
+                    }
+                }
+                for (i, &val) in out_all.iter().enumerate() {
+                    write_elem_f32(&mut self.arena, out_off, i, out_desc.dtype, val)?;
                 }
                 Ok(())
             }

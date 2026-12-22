@@ -185,9 +185,7 @@ fn add_scalar<'g>(net: &Net<'g>, x: Value<'g>, delta: f32) -> AuthorResult<Value
 }
 
 fn clamp_unit<'g>(net: &Net<'g>, x: Value<'g>) -> AuthorResult<Value<'g>> {
-    let ones = net.two_sigmoid(net.scale(x, 0.0)?)?;
-    let lo = net.subtract(net.relu(net.add(x, ones)?)?, ones)?;
-    net.subtract(ones, net.relu(net.subtract(ones, lo)?)?)
+    net.clamp(x, -1.0, 1.0)
 }
 
 fn replicate_pad_5d<'g>(net: &Net<'g>, x: Value<'g>, pt_l: usize, ph: usize, pw: usize) -> AuthorResult<Value<'g>> {
@@ -370,5 +368,40 @@ mod tests {
             let dec = Net::record(&[("latent", lat)], &r, |n, xs| hunyuan3d_vae_decode(n, xs[0], &cfg)).unwrap();
             check(&dec, &vid_shape);
         }
+    }
+
+    #[test]
+    fn video_3d_clamp_unit_preserves_bf16_one_over_512_bit_exact() {
+        use std::collections::BTreeMap;
+        use strassen::author::{decode_f32_slice, encode_f32_slice};
+        use strassen::exec::{LiveExecBackend, compile_plan_ladder, execute_plan};
+        use strassen::{Engine, SmArch};
+
+        let r = MemoryWeightResolver::new();
+        let g = Net::record(
+            &[("x", TensorDesc::contiguous(vec![4], DType::Bf16))],
+            &r,
+            |n, xs| clamp_unit(n, xs[0]),
+        )
+        .unwrap();
+        let budget = HardwareBudget {
+            usable_vram_bytes: 1 << 30,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let plan = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget)
+            .unwrap()
+            .primary()
+            .unwrap()
+            .clone();
+        let mut backend = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
+        let tiny = 1.0_f32 / 512.0;
+        let in_bytes = encode_f32_slice(&[tiny, -tiny, -2.0, 2.5], DType::Bf16).unwrap();
+        let out = execute_plan(&g, &plan, &mut backend, &BTreeMap::from([(g.inputs[0], in_bytes)]))
+            .unwrap();
+        let got = decode_f32_slice(&out.outputs[&g.outputs[0]], DType::Bf16).unwrap();
+        assert_eq!(got, vec![tiny, -tiny, -1.0, 1.0]);
     }
 }

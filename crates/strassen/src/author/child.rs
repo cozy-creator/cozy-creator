@@ -131,6 +131,13 @@ impl CancelToken {
         self.node.local.load(Ordering::Acquire)
     }
     #[inline]
+    pub fn is_parent_cancelled(&self) -> bool {
+        self.node
+            .parent
+            .as_deref()
+            .is_some_and(CancelNode::is_cancelled)
+    }
+    #[inline]
     pub fn local_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.node.local)
     }
@@ -164,8 +171,23 @@ impl Drop for PermitReleaseGuard {
 }
 
 /// Host callback releasing exclusive GPU/compute permits while a parent parks awaiting a child.
+///
+/// Must explicitly succeed with a [`PermitReleaseGuard`] or return a typed error (never silently
+/// return a no-op guard on a GPU parent whose grant was not released!).
 pub trait ChildWaitPermit: Send + Sync {
-    fn suspend_for_child_wait(&self) -> PermitReleaseGuard;
+    fn suspend_for_child_wait(&self) -> AuthorResult<PermitReleaseGuard>;
+}
+
+/// Artifact/byte grant returned alongside a settled child answer (`cr-444` Spec #5 / `review-5400-author` S9).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ChildByteGrant {
+    pub output_id: String,
+    pub kind: String,
+    pub digest: String,
+    pub local: String,
+    pub length: u64,
+    pub content_bytes: u64,
+    pub media_type: String,
 }
 
 /// Raw JSON outcome delivered on child settlement.
@@ -173,18 +195,24 @@ pub type ChildRawOutcome = AuthorResult<String>;
 
 struct PendingState {
     outcome: Option<ChildRawOutcome>,
+    byte_grants: Vec<ChildByteGrant>,
     waker: Option<Waker>,
     cancelled: bool,
     cancel_hook: Option<Box<dyn FnOnce() + Send>>,
 }
 
-fn settle_state(state: &Mutex<PendingState>, outcome: ChildRawOutcome) {
+fn settle_state(
+    state: &Mutex<PendingState>,
+    outcome: ChildRawOutcome,
+    byte_grants: Vec<ChildByteGrant>,
+) {
     let waker = {
         let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
         if g.outcome.is_some() {
             return;
         }
         g.outcome = Some(outcome);
+        g.byte_grants = byte_grants;
         g.cancel_hook = None;
         g.waker.take()
     };
@@ -195,13 +223,23 @@ fn settle_state(state: &Mutex<PendingState>, outcome: ChildRawOutcome) {
 
 /// Single-shot completion sender paired with [`PendingChild`]; wakes parked futures on settle.
 pub struct ChildCompleter {
+    call_index: u64,
+    child_cancel: CancelToken,
     state: Arc<Mutex<PendingState>>,
     completed: bool,
 }
 impl ChildCompleter {
-    pub fn complete(mut self, outcome: ChildRawOutcome) {
+    pub fn complete(self, outcome: ChildRawOutcome) {
+        self.complete_with_grants(outcome, Vec::new());
+    }
+
+    pub fn complete_with_grants(
+        mut self,
+        outcome: ChildRawOutcome,
+        byte_grants: Vec<ChildByteGrant>,
+    ) {
         self.completed = true;
-        settle_state(&self.state, outcome);
+        settle_state(&self.state, outcome, byte_grants);
     }
 }
 impl Drop for ChildCompleter {
@@ -209,20 +247,26 @@ impl Drop for ChildCompleter {
         if self.completed {
             return;
         }
-        let err = if self
+        let cancelled = self
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .cancelled
-        {
-            AuthorError::Cancelled
+            .cancelled;
+        let err = if cancelled || self.child_cancel.is_cancelled() {
+            if self.child_cancel.is_parent_cancelled() {
+                AuthorError::Cancelled
+            } else {
+                AuthorError::ChildCancelled {
+                    call_index: self.call_index,
+                }
+            }
         } else {
             AuthorError::ChildDispatch {
                 code: "child_disconnected".into(),
                 detail: "child channel closed".into(),
             }
         };
-        settle_state(&self.state, Err(err));
+        settle_state(&self.state, Err(err), Vec::new());
     }
 }
 
@@ -240,6 +284,7 @@ impl PendingChild {
     ) -> (Self, ChildCompleter) {
         let state = Arc::new(Mutex::new(PendingState {
             outcome: None,
+            byte_grants: Vec::new(),
             waker: None,
             cancelled: false,
             cancel_hook: Some(Box::new(on_cancel)),
@@ -247,18 +292,29 @@ impl PendingChild {
         (
             Self {
                 call_index,
-                child_cancel,
+                child_cancel: child_cancel.clone(),
                 state: Arc::clone(&state),
             },
             ChildCompleter {
+                call_index,
+                child_cancel,
                 state,
                 completed: false,
             },
         )
     }
     pub fn ready(call_index: u64, child_cancel: CancelToken, outcome: ChildRawOutcome) -> Self {
+        Self::ready_with_grants(call_index, child_cancel, outcome, Vec::new())
+    }
+    pub fn ready_with_grants(
+        call_index: u64,
+        child_cancel: CancelToken,
+        outcome: ChildRawOutcome,
+        byte_grants: Vec<ChildByteGrant>,
+    ) -> Self {
         let state = Arc::new(Mutex::new(PendingState {
             outcome: Some(outcome),
+            byte_grants,
             waker: None,
             cancelled: false,
             cancel_hook: None,
@@ -284,8 +340,16 @@ impl PendingChild {
             .outcome
             .is_some()
     }
+    pub fn byte_grants(&self) -> Vec<ChildByteGrant> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .byte_grants
+            .clone()
+    }
 
     /// Idempotently cancel ONLY this child subtree and invoke its backend cancel hook.
+    /// If the child already published an outcome, that outcome is preserved cleanly.
     pub fn cancel(&self) {
         self.child_cancel.cancel();
         let (hook, waker) = {
@@ -294,13 +358,20 @@ impl PendingChild {
                 return;
             }
             g.cancelled = true;
+            if g.outcome.is_some() {
+                g.cancel_hook = None;
+                return;
+            }
             let hook = g.cancel_hook.take();
-            let waker = if g.outcome.is_none() {
-                g.outcome = Some(Err(AuthorError::Cancelled));
-                g.waker.take()
+            let err = if self.child_cancel.is_parent_cancelled() {
+                AuthorError::Cancelled
             } else {
-                None
+                AuthorError::ChildCancelled {
+                    call_index: self.call_index,
+                }
             };
+            g.outcome = Some(Err(err));
+            let waker = g.waker.take();
             (hook, waker)
         };
         if let Some(hook) = hook {
@@ -330,7 +401,14 @@ impl PendingChild {
         if let Some(hook) = hook {
             hook();
         }
-        Poll::Ready(Err(AuthorError::Cancelled))
+        let err = if self.child_cancel.is_parent_cancelled() {
+            AuthorError::Cancelled
+        } else {
+            AuthorError::ChildCancelled {
+                call_index: self.call_index,
+            }
+        };
+        Poll::Ready(Err(err))
     }
     pub fn poll_outcome(&mut self, cx: &mut Context<'_>) -> Poll<ChildRawOutcome> {
         self.take_or_poll(Some(cx))
@@ -348,6 +426,10 @@ pub trait ChildDispatcher: Send + Sync {
         child_cancel: CancelToken,
     ) -> AuthorResult<PendingChild>;
     fn wait_permit(&self) -> Option<Arc<dyn ChildWaitPermit>> {
+        None
+    }
+    /// Optional authoritative invocation-scoped monotonic `call_index` allocator.
+    fn next_call_index(&self) -> Option<u64> {
         None
     }
 }
@@ -451,6 +533,12 @@ impl<'r, O> Child<'r, O> {
             .as_ref()
             .is_some_and(|p| p.child_cancel().is_cancelled())
     }
+    pub fn byte_grants(&self) -> Vec<ChildByteGrant> {
+        self.pending
+            .as_ref()
+            .map(PendingChild::byte_grants)
+            .unwrap_or_default()
+    }
 }
 impl<O> Drop for Child<'_, O> {
     fn drop(&mut self) {
@@ -497,11 +585,20 @@ impl<'r, O: DeserializeOwned + 'r> Future for ChildFuture<'r, O> {
         if this.active_guard.is_none()
             && let Some(permit) = this.wait_permit.as_ref()
         {
-            this.active_guard = Some(permit.suspend_for_child_wait());
-            if let Poll::Ready(raw) = this.pending.take_or_poll(None) {
-                this.completed = true;
-                this.active_guard = None;
-                return Poll::Ready(decode_output(this.operation, raw));
+            match permit.suspend_for_child_wait() {
+                Ok(guard) => {
+                    this.active_guard = Some(guard);
+                    if let Poll::Ready(raw) = this.pending.take_or_poll(None) {
+                        this.completed = true;
+                        this.active_guard = None;
+                        return Poll::Ready(decode_output(this.operation, raw));
+                    }
+                }
+                Err(err) => {
+                    this.pending.cancel();
+                    this.completed = true;
+                    return Poll::Ready(Err(err));
+                }
             }
         }
         Poll::Pending
@@ -627,16 +724,28 @@ impl<'r, O: DeserializeOwned + 'r> Future for NextCompleted<'_, 'r, O> {
             return Poll::Ready(Some(done));
         }
         if this.active_guard.is_none()
-            && let Some(permit) = this
+            && let Some((slot_idx, permit)) = this
                 .children
                 .slots
                 .iter()
-                .flatten()
-                .find_map(|c| c.wait_permit.clone())
+                .enumerate()
+                .find_map(|(i, c)| c.as_ref().and_then(|ch| ch.wait_permit.clone()).map(|p| (i, p)))
         {
-            this.active_guard = Some(permit.suspend_for_child_wait());
-            if let Some(done) = this.poll_slots(None) {
-                return Poll::Ready(Some(done));
+            match permit.suspend_for_child_wait() {
+                Ok(guard) => {
+                    this.active_guard = Some(guard);
+                    if let Some(done) = this.poll_slots(None) {
+                        return Poll::Ready(Some(done));
+                    }
+                }
+                Err(err) => {
+                    if let Some(mut ch) = this.children.slots[slot_idx].take() {
+                        ch.cancel();
+                        let _ = ch.pending.take();
+                        this.children.remaining = this.children.remaining.saturating_sub(1);
+                    }
+                    return Poll::Ready(Some((slot_idx, Err(err))));
+                }
             }
         }
         Poll::Pending
@@ -852,7 +961,7 @@ mod tests {
                 && !e2.cancel.is_cancelled()
                 && matches!(
                     block_on(jobs.next_completed()).unwrap(),
-                    (0, Err(AuthorError::Cancelled))
+                    (0, Err(AuthorError::ChildCancelled { .. }))
                 )
         );
         e2.completer.complete(Ok("200".into()));
@@ -899,10 +1008,10 @@ mod tests {
         }
         struct Hook(Arc<GpuPermit>);
         impl ChildWaitPermit for Hook {
-            fn suspend_for_child_wait(&self) -> PermitReleaseGuard {
+            fn suspend_for_child_wait(&self) -> AuthorResult<PermitReleaseGuard> {
                 self.0.release();
                 let p = Arc::clone(&self.0);
-                PermitReleaseGuard::new(move || p.acquire())
+                Ok(PermitReleaseGuard::new(move || p.acquire()))
             }
         }
         struct WorkerDisp {

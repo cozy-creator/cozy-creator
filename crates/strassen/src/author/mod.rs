@@ -21,6 +21,7 @@ pub mod contract;
 pub mod facade;
 pub mod host_tensor;
 pub mod net;
+pub mod ops;
 pub mod pipeline;
 pub mod rope;
 pub mod sampler;
@@ -28,11 +29,11 @@ pub mod session;
 pub mod tiling;
 pub mod weights;
 
-pub use crate::exec::graph::{GateMode, NormKind};
+pub use crate::exec::graph::{FfnAct, GateMode, Moe, MoeKeys, NormKind, Router, RouterScore};
 pub use child::{
-    CancelToken, Child, ChildCompleter, ChildDispatcher, ChildFuture, ChildRawOutcome,
-    ChildWaitPermit, Children, NextCompleted, Operation, PendingChild, PermitReleaseGuard,
-    spawn_via_dispatcher,
+    CancelToken, Child, ChildByteGrant, ChildCompleter, ChildDispatcher, ChildFuture,
+    ChildRawOutcome, ChildWaitPermit, Children, NextCompleted, Operation, PendingChild,
+    PermitReleaseGuard, spawn_via_dispatcher,
 };
 pub use contract::{
     ContractBuilder, ContractWeight, FitMismatch, FitReport, WEIGHT_CONTRACT_SCHEMA_VERSION,
@@ -43,8 +44,12 @@ pub use host_tensor::{
     HostTensor, decode_graph_outputs, validate_graph_inputs, validate_graph_inputs_map,
 };
 pub use net::{
-    AuthorError, AuthorResult, BiasMode, MemoryWeightResolver, Net, Ops, State, Value, WeightMeta,
+    AuthorError, AuthorResult, BiasMode, MemoryWeightResolver, Net, State, Value, WeightMeta,
     WeightResolver, WeightSlot,
+};
+pub use ops::{
+    Approx, Attn, Bias, Buckets, Causal, Mod, Norm, NormWeight, Ops, Rows, SegKind, Seq,
+    SeqLayout, SeqSegSpec,
 };
 pub use pipeline::compile_plan_for;
 pub use pipeline::{

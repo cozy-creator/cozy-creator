@@ -84,16 +84,22 @@
 
 pub use cozy_inputs_derive::{ModelInputs, entrypoint};
 
-pub use crate::author::child::{CancelToken, Child, Children, Operation};
+pub use crate::author::child::{CancelToken, Child, ChildByteGrant, Children, Operation};
 pub use crate::author::facade::{
     Bindings, Canvas, EntrypointDescriptor, Image, IntoNoiseSpec, Prompt, Request, Seed, State,
     Steps, Tensor,
 };
 pub use crate::author::host_tensor::HostTensor;
-pub use crate::author::net::{AuthorError, AuthorResult, Ops, Value, WeightSlot};
+pub use crate::author::net::{AuthorError, AuthorResult, Value, WeightSlot};
+pub use crate::author::ops::{
+    Approx, Attn, Bias, Buckets, Causal, Mod, Norm, NormWeight, Ops, Rows, SegKind, Seq,
+    SeqLayout, SeqSegSpec,
+};
 pub use crate::author::rope::{NdRope, NdRopeTables, NtkByParts, RopeAxisSpec, RopeLayout};
 pub use crate::author::sampler::{Guidance, Sampler, SamplerKind, StepBranch, StepInfo};
-pub use crate::exec::graph::{DType, GateMode, Layout, NormKind, TensorDesc};
+pub use crate::exec::graph::{
+    DType, FfnAct, GateMode, Layout, Moe, MoeKeys, NormKind, Router, RouterScore, TensorDesc,
+};
 
 /// Author-facing result alias matching [`Ops`] and [`Request`] (`cr-434`).
 pub type Result<T> = AuthorResult<T>;

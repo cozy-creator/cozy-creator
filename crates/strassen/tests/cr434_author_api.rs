@@ -187,7 +187,12 @@ impl ChildDispatcher for AsyncTagDispatcher {
                 }
             }
             if child_cancel.is_cancelled() {
-                completer.complete(Err(AuthorError::Cancelled));
+                let err = if child_cancel.is_parent_cancelled() {
+                    AuthorError::Cancelled
+                } else {
+                    AuthorError::ChildCancelled { call_index }
+                };
+                completer.complete(Err(err));
                 return;
             }
             let img = Image::from_encoded("image/raw", 1, 1, tag);
@@ -451,7 +456,69 @@ fn heun_cfg_resident_zero_io_spill_restore_and_coupled_state() {
         outcomes.contains(&(0, true))
             && outcomes.contains(&(1, false))
             && outcomes.contains(&(2, true)),
-        "cancelling slot 1 must yield Cancelled only for slot 1 while siblings 0 and 2 succeed: {outcomes:?}"
+        "cancelling slot 1 must yield ChildCancelled only for slot 1 while siblings 0 and 2 succeed: {outcomes:?}"
     );
+
+    // 7. Verify 2026-12-22 A13/A14/A15/A16 paper-port Ops<'g> surface through prelude.
+    {
+        use strassen::prelude::*;
+        let mut r = strassen::author::MemoryWeightResolver::new();
+        r.insert_f32("model", "moe.gate.weight", vec![2, 4]).unwrap();
+        for e in 0..2 {
+            r.insert_bf16("model", format!("moe.experts.{e}.gate_proj.weight"), vec![8, 4])
+                .unwrap();
+            r.insert_bf16("model", format!("moe.experts.{e}.up_proj.weight"), vec![8, 4])
+                .unwrap();
+            r.insert_bf16("model", format!("moe.experts.{e}.down_proj.weight"), vec![4, 8])
+                .unwrap();
+        }
+        let seq_layout = SeqLayout::new()
+            .seg("text", 2, SegKind::Dense)
+            .seg("img", 2, SegKind::Dense)
+            .bucket(Buckets::multiple_of(4));
+        assert_eq!(seq_layout.total_len(), 4);
+        assert_eq!(seq_layout.capacity(), 4);
+
+        let g = Ops::record(
+            &[
+                ("x", TensorDesc::contiguous(vec![1, 4, 4], DType::Bf16)),
+                ("scale", TensorDesc::contiguous(vec![1, 4], DType::F32)),
+                ("gate", TensorDesc::contiguous(vec![1], DType::F32)),
+            ],
+            &r,
+            |ops, ins| {
+                let m = ops.modulate(
+                    ins[0],
+                    &Mod {
+                        shift: None,
+                        scale: ins[1],
+                        rows: Rows::PerBatch,
+                    },
+                    Norm::RMS,
+                    1e-6,
+                )?;
+                let y = ops.moe(
+                    "moe",
+                    m,
+                    &Moe {
+                        experts: 2,
+                        top_k: 1,
+                        shared: 0,
+                        hidden: 8,
+                        act: FfnAct::SwiGlu,
+                        router: Router::default(),
+                        keys: MoeKeys::default(),
+                    },
+                )?;
+                let g_out = ops.gate_residual(ins[0], y, ins[2], Rows::PerBatch, GateMode::Tanh)?;
+                let q = ops.reshape(g_out, [1, 4, 1, 4])?;
+                let a = ops.attention(q, &[(q, q)], &Attn::new(1, 1, 4))?;
+                ops.expand(ops.reshape(a, [1, 4, 4])?, &[1, 4, 4])
+            },
+        )
+        .expect("A13/A15/A16 Ops graph records cleanly");
+        assert!(g.nodes.len() >= 5);
+    }
+
     let _ = TensorDesc::contiguous(vec![1, 4], DType::F32);
 }

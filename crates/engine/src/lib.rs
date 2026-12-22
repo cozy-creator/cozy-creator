@@ -25,7 +25,7 @@ mod gateway;
 mod hub;
 pub mod in_process;
 mod calls;
-pub use calls::{DEFAULT_MAX_IN_FLIGHT_CHILDREN, EngineChildDispatcher};
+pub use calls::GpuGrantCounters;
 mod clients;
 mod journal;
 mod private_journal;

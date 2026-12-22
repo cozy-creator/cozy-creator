@@ -150,9 +150,23 @@ impl AutoencoderKlConfig {
     }
 }
 
-impl From<&VaeConfig> for AutoencoderKlConfig {
-    fn from(v: &VaeConfig) -> Self {
-        Self {
+impl TryFrom<&VaeConfig> for AutoencoderKlConfig {
+    type Error = AuthorError;
+
+    fn try_from(v: &VaeConfig) -> AuthorResult<Self> {
+        if v.has_batch_norm {
+            return Err(AuthorError::Unsupported(
+                "AutoencoderKlConfig does not support VaeConfig.has_batch_norm = true; use a batch-norm-aware VAE forward"
+                    .to_owned(),
+            ));
+        }
+        if v.patch_size != 1 {
+            return Err(AuthorError::Unsupported(format!(
+                "AutoencoderKlConfig does not support VaeConfig.patch_size = {} (only unpatched patch_size == 1 is supported)",
+                v.patch_size
+            )));
+        }
+        let cfg = Self {
             in_channels: v.in_channels as usize,
             latent_channels: v.latent_channels as usize,
             out_channels: v.out_channels as usize,
@@ -169,7 +183,9 @@ impl From<&VaeConfig> for AutoencoderKlConfig {
             has_quant_conv: v.has_quant_conv,
             has_post_quant_conv: v.has_post_quant_conv,
             apply_scaling: true,
-        }
+        };
+        cfg.validate()?;
+        Ok(cfg)
     }
 }
 
@@ -557,5 +573,25 @@ mod tests {
         })
         .expect("AutoencoderKL decode records cleanly");
         check_sm120(&dec_graph, &[1, 3, 8, 8]);
+    }
+
+    #[test]
+    fn try_from_vae_config_refuses_batch_norm_and_non_unit_patch_size() {
+        let mut ok_cfg = VaeConfig::sdxl();
+        ok_cfg.has_batch_norm = false;
+        ok_cfg.patch_size = 1;
+        assert!(AutoencoderKlConfig::try_from(&ok_cfg).is_ok());
+
+        let mut bn_cfg = ok_cfg.clone();
+        bn_cfg.has_batch_norm = true;
+        let err_bn = AutoencoderKlConfig::try_from(&bn_cfg)
+            .expect_err("has_batch_norm=true must be refused loudly");
+        assert!(matches!(err_bn, AuthorError::Unsupported(_)));
+
+        let mut patch_cfg = ok_cfg;
+        patch_cfg.patch_size = 2;
+        let err_patch = AutoencoderKlConfig::try_from(&patch_cfg)
+            .expect_err("patch_size != 1 must be refused loudly");
+        assert!(matches!(err_patch, AuthorError::Unsupported(_)));
     }
 }
