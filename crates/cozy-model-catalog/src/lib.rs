@@ -343,7 +343,7 @@ mod tests {
         assert_eq!((mm.top_k, mm.temperature, mm.top_p, mm.thinking), (Some(20), 1.0, Some(0.95), Some(true)));
         assert_eq!(mm.stop, &["<|im_end|>", "<|endoftext|>"]);
         // Empty static system delegates verbatim author prompts (`prompt/t2i/*`, `prompt/edit/*`)
-        // to the `minimaxai/minimax-h3-image-pe` checkpoint in `cozy-llama` (zero paraphrases).
+        // to the `minimaxai/minimax-h3-image-pe` checkpoint in the LLM runtime (zero paraphrases).
         assert_eq!(mm.system_t2i, NativeSystemPrompt::Static(""));
         assert_eq!(mm.system_i2i, NativeSystemPrompt::Static(""));
         assert_eq!(mm.user_t2i, NativeUserFormat::PlainDraft);

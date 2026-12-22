@@ -140,8 +140,6 @@ pub struct Software {
     #[serde(deserialize_with = "null_is_empty")]
     pub cozy: String,
     #[serde(deserialize_with = "null_is_empty")]
-    pub strassen: String,
-    #[serde(deserialize_with = "null_is_empty")]
     pub executor_backend: String,
     /// The operator's pin, not the current worker image's.
     pub pinned: bool,
@@ -1373,12 +1371,12 @@ mod model_representation_tests {
         assert_eq!(parsed.protocol_version, 1);
         assert_eq!(parsed.min_cozy, "0.1.0");
         assert_eq!(parsed.cozy, "0.1.0");
-        assert_eq!(parsed.strassen, "strassen-v0.1.0");
         assert_eq!(parsed.executor_backend, "strassen");
         assert!(parsed.pinned);
         assert_eq!(parsed.capabilities, vec!["remote_build", "strassen_hotswap"]);
 
-        // Missing or null optional/list fields default cleanly; retired legacy fields are ignored.
+        // Missing or null optional/list fields default cleanly; retired fields (`runtime`,
+        // `tensorfs`, `strassen`) are ignored.
         let minimal = serde_json::json!({
             "runtime": "0.49.0",
             "tensorfs": "0.29.0",
@@ -1392,7 +1390,6 @@ mod model_representation_tests {
         assert_eq!(fallback.protocol_version, 0);
         assert!(fallback.min_cozy.is_empty());
         assert!(fallback.cozy.is_empty());
-        assert!(fallback.strassen.is_empty());
         assert!(fallback.executor_backend.is_empty());
         assert!(fallback.capabilities.is_empty());
         assert!(!fallback.pinned);

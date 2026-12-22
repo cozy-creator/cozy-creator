@@ -69,38 +69,23 @@ fn older_minor(machine: &str, own: &str) -> bool {
     }
 }
 
-/// Picks the software components to update on a flagless `cozy machine update`
-/// given the Hub's `GET /v1/software` target and the machine's current status.
-///
-/// Strassen is co-updated only alongside a `cozy` update (`cozy_moves`), so an independent
-/// Strassen patch never causes repeated no-op re-updates while `status.node.version` already
-/// matches `target.cozy` (explicit `--strassen <tag>` handles standalone Strassen hot-swaps).
+/// Picks the software components to update on a flagless `cozy machine update` given the Hub's
+/// `GET /v1/software` target and the machine's current status: the `cozy` binary, which carries
+/// the Strassen runtime (sidecars follow its compiled-in kernel pins).
 fn hub_update_components(
     target: &api::hub::types::Software,
     status: &MachineStatus,
     placed_cozy: bool,
 ) -> Vec<(&'static str, Component)> {
-    let moves = |running: &str, wanted: &str| {
-        running != wanted && (target.pinned || newer(wanted, running))
-    };
-    let mut asked = Vec::new();
     let cozy = target.cozy.trim();
-    let cozy_moves = !cozy.is_empty() && moves(&status.node.version, cozy);
-    if cozy_moves && !placed_cozy {
-        asked.push(("engine", Component::Version(cozy.to_owned())));
+    let moves = !cozy.is_empty()
+        && status.node.version != cozy
+        && (target.pinned || newer(cozy, &status.node.version));
+    if moves && !placed_cozy {
+        vec![("engine", Component::Version(cozy.to_owned()))]
+    } else {
+        Vec::new()
     }
-    let strassen = target.strassen.trim();
-    if cozy_moves && !strassen.is_empty() {
-        let tag = if platform::release::strassen_tag_valid(strassen) {
-            strassen.to_owned()
-        } else {
-            format!("strassen-v{}", strassen.trim_start_matches('v'))
-        };
-        if platform::release::strassen_tag_valid(&tag) {
-            asked.push(("strassen", Component::Version(tag)));
-        }
-    }
-    asked
 }
 
 impl Machines {
@@ -283,16 +268,11 @@ impl Machines {
         for (member, component) in asked {
             let (path, built) = match component {
                 Component::Version(tag) if member == "strassen" => {
-                    if !platform::release::strassen_tag_valid(&tag) {
-                        return Err(Error::new(
-                            Kind::Validation,
-                            "component_refused",
-                            format!("{tag:?} isn't a Strassen release tag (expected strassen-v* or strassen-rc-*)."),
-                        ));
-                    }
-                    named.push(format!("strassen {tag}"));
-                    payload.insert("strassen".into(), tag.into());
-                    continue;
+                    return Err(Error::new(
+                        Kind::Validation,
+                        "component_refused",
+                        format!("Strassen release tags ({tag:?}) are no longer published; pass a local sidecar file, bundle or artifact dir."),
+                    ));
                 }
                 Component::Version(version) if api::prerelease::dev(&version) => {
                     let version = release(&version)?;
@@ -722,79 +702,23 @@ mod tests {
     }
 
     #[test]
-    fn hub_update_components_checks_cozy_and_strassen_skew() {
+    fn hub_update_components_moves_cozy_only_forward_unless_pinned() {
         let mut status = MachineStatus::default();
         status.node.version = "0.1.0".into();
 
-        // Up-to-date on cozy -> empty even if strassen has an independent patch (prevents loop;
-        // standalone Strassen hot-swaps use explicit `--strassen <tag>`).
-        let same = api::hub::types::Software {
-            protocol_version: 1,
-            cozy: "0.1.0".into(),
-            strassen: "strassen-v0.1.0".into(),
-            ..Default::default()
-        };
+        let same = api::hub::types::Software { protocol_version: 1, cozy: "0.1.0".into(), ..Default::default() };
         assert!(hub_update_components(&same, &status, false).is_empty());
 
-        let strassen_patch_only = api::hub::types::Software {
-            cozy: "0.1.0".into(),
-            strassen: "strassen-v0.1.1".into(),
-            ..Default::default()
-        };
-        assert!(hub_update_components(&strassen_patch_only, &status, false).is_empty());
+        let ahead = api::hub::types::Software { cozy: "0.2.0".into(), ..Default::default() };
+        assert_eq!(hub_update_components(&ahead, &status, false), vec![("engine", Component::Version("0.2.0".into()))]);
+        // A `cozy` already placed by `cozy update` goes with the update instead.
+        assert!(hub_update_components(&ahead, &status, true).is_empty());
 
-        // When cozy advances, strassen co-updates (including bare semver normalization and RC tags);
-        // placed cozy skips engine while still co-updating strassen.
-        let both = api::hub::types::Software {
-            cozy: "0.2.0".into(),
-            strassen: "0.2.0".into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            hub_update_components(&both, &status, false),
-            vec![
-                ("engine", Component::Version("0.2.0".into())),
-                ("strassen", Component::Version("strassen-v0.2.0".into())),
-            ]
-        );
-        assert_eq!(
-            hub_update_components(&both, &status, true),
-            vec![("strassen", Component::Version("strassen-v0.2.0".into()))]
-        );
-
-        let with_rc_tag = api::hub::types::Software {
-            cozy: "0.2.0".into(),
-            strassen: "strassen-rc-0.2.0".into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            hub_update_components(&with_rc_tag, &status, false),
-            vec![
-                ("engine", Component::Version("0.2.0".into())),
-                ("strassen", Component::Version("strassen-rc-0.2.0".into())),
-            ]
-        );
-
-        // Older unpinned target is skipped; pinned target downgrades both.
+        // Older unpinned target is skipped; a pinned one downgrades.
         status.node.version = "0.2.0".into();
-        let older_unpinned = api::hub::types::Software {
-            cozy: "0.1.0".into(),
-            strassen: "strassen-v0.1.0".into(),
-            pinned: false,
-            ..Default::default()
-        };
+        let older_unpinned = api::hub::types::Software { cozy: "0.1.0".into(), pinned: false, ..Default::default() };
         assert!(hub_update_components(&older_unpinned, &status, false).is_empty());
-
-        let older_pinned = api::hub::types::Software {
-            pinned: true,
-            ..older_unpinned
-        };
-        assert_eq!(
-            hub_update_components(&older_pinned, &status, false),
-            vec![
-                ("engine", Component::Version("0.1.0".into())),
-                ("strassen", Component::Version("strassen-v0.1.0".into())),
-            ]
-        );
+        let older_pinned = api::hub::types::Software { pinned: true, ..older_unpinned };
+        assert_eq!(hub_update_components(&older_pinned, &status, false), vec![("engine", Component::Version("0.1.0".into()))]);
     }
 }

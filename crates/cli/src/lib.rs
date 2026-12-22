@@ -545,7 +545,7 @@ mod guide_tests {
         let update = Cli::try_parse_from(["cozy", "update", "--sidecars"]).unwrap();
         assert!(matches!(update.command, Some(Command::Update(_))));
 
-        let pinned = Cli::try_parse_from(["cozy", "update", "--sidecars", "strassen-v0.1.0"]).unwrap();
-        assert!(matches!(pinned.command, Some(Command::Update(_))));
+        // Sidecars follow the compiled-in kernel pins; a version is refused.
+        assert!(Cli::try_parse_from(["cozy", "update", "--sidecars", "strassen-v0.1.0"]).is_err());
     }
 }

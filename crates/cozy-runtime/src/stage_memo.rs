@@ -39,16 +39,40 @@ use tensorfs::sha256::{
     Sha256, digest as sha256_digest, hex as sha256_hex, hex_digest as sha256_hex_digest,
 };
 
-use crate::llm_client::{
-    ExtractedHiddenStates, ExtractedHiddenStatesF32, LlmClientConfig, LlmHiddenStateQuery,
-    LlmRefMedia, LlmRgbImage, LlmVideoClip,
-};
-use crate::model_need::{AnswerDemux, FrameSink};
+use strassen_model::{TextEncodeRefMedia, TextEncodeRequest, TextEncodeRgbImage, TextEncodeVideoClip};
 
-/// Canonical stage identifier for BF16 `cozy-llama` hidden-state extraction.
-pub const STAGE_LLM_HIDDEN_STATES_BF16: &str = "cozy_runtime.llm_hidden_states_bf16/1";
-/// Canonical stage identifier for F32 `cozy-llama` hidden-state extraction (e.g. Fibo 2.0).
-pub const STAGE_LLM_HIDDEN_STATES_F32: &str = "cozy_runtime.llm_hidden_states_f32/1";
+use crate::model_need::{AnswerDemux, FrameSink};
+use crate::plugin_host::native_te_adapter::TeBinding;
+
+/// Canonical stage identifier for BF16 text-encoder hidden states.
+pub const STAGE_TE_HIDDEN_STATES_BF16: &str = "cozy_runtime.te_hidden_states_bf16/1";
+/// Canonical stage identifier for F32 text-encoder hidden states (e.g. Fibo 2.0).
+pub const STAGE_TE_HIDDEN_STATES_F32: &str = "cozy_runtime.te_hidden_states_f32/1";
+
+/// Memoized FP32 text-encoder hidden states (`dtype = "f32"`, e.g. Fibo 2.0).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExtractedHiddenStatesF32 {
+    pub data_f32: Vec<f32>,
+    pub seq_len: usize,
+    pub hidden_dim: usize,
+    pub captured_layers: Vec<String>,
+}
+
+/// Memoized BF16 text-encoder hidden states of shape `[seq_len, hidden_dim]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedHiddenStates {
+    /// Tightly-packed little-endian BF16 bytes.
+    pub hidden_states_bf16: Vec<u8>,
+    pub seq_len: usize,
+    pub hidden_dim: usize,
+    /// Per-token modality tags (`1 = text`, `0 = vision`), `seq_len` long.
+    pub token_tags: Vec<u8>,
+    /// Optional attention mask (`1 = real`, `0 = right-pad`).
+    pub attention_mask: Option<Vec<u8>>,
+    /// Optional Qwen-Image-2 image-pad mask (`true` for `<|image_pad|>` positions).
+    pub image_pad_mask: Option<Vec<bool>>,
+    pub captured_layers: Vec<String>,
+}
 
 /// Default Tier 0 in-process host-RAM LRU budget (`1 GiB`) when `Start.memo.process_bytes < 0`.
 pub const DEFAULT_STAGE_MEMO_PROCESS_BYTES: usize = 1024 * 1024 * 1024;
@@ -72,33 +96,26 @@ const IPC_POLL_INTERVAL: Duration = Duration::from_millis(15);
 pub struct StageMemoKey([u8; 32]);
 
 impl StageMemoKey {
-    /// Compute the deterministic [`StageMemoKey`] for an LLM hidden-state extraction stage.
+    /// Compute the deterministic [`StageMemoKey`] for a text-encoding stage.
     ///
-    /// Commits strictly to:
-    /// - `stage` (e.g. [`STAGE_LLM_HIDDEN_STATES_BF16`] vs [`STAGE_LLM_HIDDEN_STATES_F32`])
-    /// - `numerics` (backend/architecture precision scope)
-    /// - model checkpoint/store/component/weights-fingerprint/LoRA/construction identity
-    ///   (and `endpoint` when `model_snapshot` is absent)
-    /// - every wire-affecting field of [`LlmHiddenStateQuery`] including formatted/upsampled
-    ///   `prompt`, tapped `layers`, `max_layer`, `dtype`, `drop_idx`, `max_length`,
-    ///   `pad_multiple`, `qwen3vl_mode`, `packing`, flags, and full raw bytes of all `references`
-    ///   and inline `images`.
-    ///
-    /// Strictly excludes transport/residency-only fields (`devices`, `cancel_flag`,
-    /// `expected_hidden_dim`, `shared_daemon_*`, `estimated_weight_bytes`) so identical work
-    /// across lanes/GPUs of the same architecture shares cache entries cleanly.
-    pub fn for_llm_hidden_states(
+    /// Commits to `stage`, `numerics` (backend/architecture precision scope), the encoder's
+    /// checkpoint/store/component/weights-fingerprint identity, and every wire-affecting field of
+    /// `req` (with `layers`, when given, replacing `req.layer_indices` after resolution), including
+    /// the full raw bytes of all `references` and inline `images`. `expected_hidden_dim` is a check,
+    /// not an input, so identical work across lanes/GPUs of one architecture shares entries.
+    pub fn for_text_encoding(
         stage: &str,
         numerics: &str,
-        config: &LlmClientConfig,
-        query: &LlmHiddenStateQuery,
+        binding: &TeBinding,
+        req: &TextEncodeRequest,
+        layers: Option<&[usize]>,
     ) -> Self {
         let mut h = Sha256::new();
-        h.update(b"cozy-stage-memo-v1\0llm-hidden-states\0");
+        h.update(b"cozy-stage-memo-v1\0te-hidden-states\0");
 
         hash_str(&mut h, stage);
         hash_str(&mut h, numerics);
-        hash_llm_query_key(&mut h, config, query, false);
+        hash_te_request_key(&mut h, binding, req, layers);
 
         Self(h.finish())
     }
@@ -781,18 +798,19 @@ impl StageMemoClient {
         }
     }
 
-    /// Look up BF16 hidden states in Tier 0 -> Tier 1 before invoking `cozy-llama`.
+    /// Look up BF16 hidden states in Tier 0 -> Tier 1 before running the text encoder.
     ///
-    /// On a hit, returns `(Some(hs), noop_guard)` without touching VRAM or `cozy-llama`.
+    /// On a hit, returns `(Some(hs), noop_guard)` without touching VRAM.
     /// On a miss, returns `(None, pending_guard)` which MUST be committed via
     /// [`StageMemoPendingStore::commit_bf16`] (or dropped to release any Engine claim cleanly).
     pub fn lookup_or_claim_bf16(
         self: &Arc<Self>,
-        config: &LlmClientConfig,
-        query: &LlmHiddenStateQuery,
+        binding: &TeBinding,
+        req: &TextEncodeRequest,
+        layers: Option<&[usize]>,
     ) -> (Option<ExtractedHiddenStates>, StageMemoPendingStore) {
-        let stage = STAGE_LLM_HIDDEN_STATES_BF16;
-        let (raw, pending) = self.lookup_or_claim_raw(stage, config, query);
+        let stage = STAGE_TE_HIDDEN_STATES_BF16;
+        let (raw, pending) = self.lookup_or_claim_raw(stage, binding, req, layers);
         let Some(bytes) = raw else {
             return (None, pending);
         };
@@ -809,14 +827,15 @@ impl StageMemoClient {
         }
     }
 
-    /// Look up F32 hidden states in Tier 0 -> Tier 1 before invoking `cozy-llama`.
+    /// Look up F32 hidden states in Tier 0 -> Tier 1 before running the text encoder.
     pub fn lookup_or_claim_f32(
         self: &Arc<Self>,
-        config: &LlmClientConfig,
-        query: &LlmHiddenStateQuery,
+        binding: &TeBinding,
+        req: &TextEncodeRequest,
+        layers: Option<&[usize]>,
     ) -> (Option<ExtractedHiddenStatesF32>, StageMemoPendingStore) {
-        let stage = STAGE_LLM_HIDDEN_STATES_F32;
-        let (raw, pending) = self.lookup_or_claim_raw(stage, config, query);
+        let stage = STAGE_TE_HIDDEN_STATES_F32;
+        let (raw, pending) = self.lookup_or_claim_raw(stage, binding, req, layers);
         let Some(bytes) = raw else {
             return (None, pending);
         };
@@ -836,10 +855,11 @@ impl StageMemoClient {
     fn lookup_or_claim_raw(
         self: &Arc<Self>,
         stage: &'static str,
-        config: &LlmClientConfig,
-        query: &LlmHiddenStateQuery,
+        binding: &TeBinding,
+        req: &TextEncodeRequest,
+        layers: Option<&[usize]>,
     ) -> (Option<Arc<Vec<u8>>>, StageMemoPendingStore) {
-        let key = StageMemoKey::for_llm_hidden_states(stage, &self.numerics, config, query);
+        let key = StageMemoKey::for_text_encoding(stage, &self.numerics, binding, req, layers);
         if self.cache.is_disputed(stage, &self.numerics) {
             return (None, StageMemoPendingStore::noop(key));
         }
@@ -850,7 +870,7 @@ impl StageMemoClient {
                 key = %key,
                 stage,
                 bytes = bytes.len(),
-                "stage memo hit (tier0): skipping text-encoder VRAM relief and cozy-llama RPC"
+                "stage memo hit (tier0): skipping text encoding"
             );
             return (Some(bytes), StageMemoPendingStore::noop(key));
         }
@@ -885,7 +905,7 @@ impl StageMemoClient {
                             stage,
                             bytes = arc.len(),
                             saved_cost_ms = answer.cost_ms,
-                            "stage memo hit (tier1): skipping text-encoder VRAM relief and cozy-llama RPC"
+                            "stage memo hit (tier1): skipping text encoding"
                         );
                         return (Some(arc), StageMemoPendingStore::noop(key));
                     }
@@ -1095,8 +1115,7 @@ impl Drop for StageMemoPendingStore {
     }
 }
 
-/// Optional per-invoke [`StageMemoClient`] carried on [`LlmClientConfig`] (mirrors [`crate::llm_client::CancelFlag`]
-/// and [`crate::llm_client::ModelNeedRelay`]).
+/// Optional per-invoke [`StageMemoClient`] carried on [`TeBinding`].
 #[derive(Clone, Default)]
 pub struct StageMemoHandle(pub Option<Arc<StageMemoClient>>);
 
@@ -1121,100 +1140,62 @@ impl Eq for StageMemoHandle {}
 // Hashing & Binary Cursor Helpers
 // ============================================================================
 
-/// Shared canonical LLM query hasher used by both [`StageMemoKey`] and [`crate::pre_encode::PreEncodeKey`]
-/// (`cr-378` RT-14).
-///
-/// Deterministically commits to the exact TE model identity (`model_snapshot`, `model_store`,
-/// `model_component`, `weights_fingerprint`, `lora_snapshot`, `lora_store`, `lora_component`,
-/// `construction`, and `endpoint`) AND every wire-affecting field of [`LlmHiddenStateQuery`],
-/// while excluding transport/placement fields (`devices`, `cancel_flag`, `expected_hidden_dim`,
-/// `shared_daemon_*`).
-pub(crate) fn hash_llm_query_key(
+/// Canonical text-encoding key hasher: the encoder's checkpoint/store/component/weights identity
+/// and every wire-affecting field of `req` (`layers` replaces `req.layer_indices` once resolved).
+fn hash_te_request_key(
     h: &mut Sha256,
-    config: &LlmClientConfig,
-    query: &LlmHiddenStateQuery,
-    always_hash_endpoint: bool,
+    binding: &TeBinding,
+    req: &TextEncodeRequest,
+    layers: Option<&[usize]>,
 ) {
-    // Model / revision / component / weights / LoRA identity.
-    hash_opt_str(
-        h,
-        config
-            .model_snapshot
-            .as_ref()
-            .map(|p| p.to_string_lossy())
-            .as_deref(),
-    );
-    hash_opt_str(
-        h,
-        config
-            .model_store
-            .as_ref()
-            .map(|p| p.to_string_lossy())
-            .as_deref(),
-    );
-    hash_opt_str(h, config.model_component.as_deref());
-    hash_opt_str(h, config.weights_fingerprint.as_deref());
-    hash_opt_str(
-        h,
-        config
-            .lora_snapshot
-            .as_ref()
-            .map(|p| p.to_string_lossy())
-            .as_deref(),
-    );
-    hash_opt_str(
-        h,
-        config
-            .lora_store
-            .as_ref()
-            .map(|p| p.to_string_lossy())
-            .as_deref(),
-    );
-    hash_opt_str(h, config.lora_component.as_deref());
-    hash_str(h, &config.construction);
-    if always_hash_endpoint || config.model_snapshot.is_none() {
-        hash_opt_str(
-            h,
-            config
-                .endpoint
-                .as_ref()
-                .map(|p| p.to_string_lossy())
-                .as_deref(),
-        );
-    } else {
-        hash_opt_str(h, None);
-    }
+    hash_str(h, &binding.snapshot.to_string_lossy());
+    hash_opt_str(h, binding.store.as_ref().map(|p| p.to_string_lossy()).as_deref());
+    hash_opt_str(h, binding.component.as_deref());
+    hash_opt_str(h, binding.weights_fingerprint.as_deref());
 
-    // Full wire-affecting query parameters.
-    hash_str(h, &query.prompt);
-    hash_u64(h, query.layers.len() as u64);
-    for &layer in &query.layers {
-        hash_u64(h, layer as u64);
+    hash_str(h, &req.prompt);
+    hash_opt_str(h, req.negative_prompt.as_deref());
+    hash_opt_str(h, req.system_prompt.as_deref());
+    hash_u64(h, req.max_tokens as u64);
+    match layers {
+        Some(resolved) => {
+            h.update(&[1u8]);
+            hash_u64(h, resolved.len() as u64);
+            for &layer in resolved {
+                hash_u64(h, layer as u64);
+            }
+        }
+        None => {
+            h.update(&[0u8]);
+            hash_u64(h, req.layer_indices.len() as u64);
+            for &layer in &req.layer_indices {
+                hash_u64(h, i64::from(layer) as u64);
+            }
+        }
     }
-    hash_opt_u64(h, query.gemma4_all_layers.map(|v| v as u64));
-    hash_opt_str(h, query.packing.as_deref());
-    hash_bool(h, query.hf_hidden_state_index);
-    hash_bool(h, query.include_final_norm);
-    hash_bool(h, query.pre_final_norm);
-    hash_bool(h, query.concat_layers);
-    hash_bool(h, query.add_special_tokens);
-    hash_bool(h, query.parse_special);
-    hash_opt_str(h, query.qwen3vl_mode.map(|m| m.as_str()));
+    hash_opt_u64(h, req.all_layers_count.map(|v| v as u64));
+    hash_opt_str(h, req.packing.as_deref());
+    hash_bool(h, req.hf_hidden_state_index);
+    hash_bool(h, req.include_final_norm);
+    hash_bool(h, req.pre_final_norm);
+    hash_bool(h, req.concat_layers);
+    hash_bool(h, req.add_special_tokens);
+    hash_bool(h, req.parse_special);
+    hash_opt_str(h, req.qwen3vl_mode.as_deref());
 
-    hash_u64(h, query.references.len() as u64);
-    for r in &query.references {
+    hash_u64(h, req.references.len() as u64);
+    for r in &req.references {
         hash_ref_media(h, r);
     }
 
-    hash_opt_u64(h, query.pad_multiple.map(|v| v as u64));
-    hash_opt_u64(h, query.max_length.map(|v| v as u64));
-    hash_u64(h, query.drop_idx as u64);
-    hash_bool(h, query.return_image_pad_mask);
-    hash_opt_str(h, query.dtype.as_deref());
-    hash_opt_u64(h, query.max_layer.map(|v| v as u64));
+    hash_opt_u64(h, req.pad_multiple.map(|v| v as u64));
+    hash_u64(h, req.drop_idx as u64);
+    hash_bool(h, req.return_image_pad_mask);
+    hash_opt_str(h, req.dtype.as_deref());
+    hash_opt_u64(h, req.max_layer.map(|v| v as u64));
 
-    hash_u64(h, query.images.len() as u64);
-    for img in &query.images {
+    hash_u64(h, req.images.len() as u64);
+    for img in &req.images {
         hash_rgb_image(h, img);
     }
 }
@@ -1265,14 +1246,14 @@ fn hash_f64(h: &mut Sha256, v: f64) {
     hash_u64(h, bits);
 }
 
-fn hash_rgb_image(h: &mut Sha256, img: &LlmRgbImage) {
+fn hash_rgb_image(h: &mut Sha256, img: &TextEncodeRgbImage) {
     hash_u64(h, u64::from(img.width));
     hash_u64(h, u64::from(img.height));
     hash_opt_str(h, img.id.as_deref());
     hash_bytes(h, &img.rgb);
 }
 
-fn hash_video_clip(h: &mut Sha256, vid: &LlmVideoClip) {
+fn hash_video_clip(h: &mut Sha256, vid: &TextEncodeVideoClip) {
     hash_u64(h, vid.frames.len() as u64);
     for frame in &vid.frames {
         hash_rgb_image(h, frame);
@@ -1299,14 +1280,14 @@ fn hash_video_clip(h: &mut Sha256, vid: &LlmVideoClip) {
     }
 }
 
-fn hash_ref_media(h: &mut Sha256, media: &LlmRefMedia) {
+fn hash_ref_media(h: &mut Sha256, media: &TextEncodeRefMedia) {
     match media {
-        LlmRefMedia::Audio => h.update(&[0u8]),
-        LlmRefMedia::Image(img) => {
+        TextEncodeRefMedia::Audio => h.update(&[0u8]),
+        TextEncodeRefMedia::Image(img) => {
             h.update(&[1u8]);
             hash_rgb_image(h, img);
         }
-        LlmRefMedia::Video(vid) => {
+        TextEncodeRefMedia::Video(vid) => {
             h.update(&[2u8]);
             hash_video_clip(h, vid);
         }
@@ -1399,10 +1380,10 @@ impl<'a> ByteCursor<'a> {
     }
 }
 
-/// Derive a deterministic runtime numerics tag for `cozy-llama` hidden-state extraction so entries
-/// are never shared across different backend families (CUDA vs Metal vs CPU), GPU SM targets, or
-/// Cozy/cozy-llama builds (`cr-378` RT-14).
-pub fn llm_numerics_tag(devices: &str, target_arch: &str) -> String {
+/// Derive a deterministic runtime numerics tag for text-encoder hidden states so entries are
+/// never shared across backend families (CUDA vs Metal vs CPU), GPU SM targets, or Cozy builds
+/// (`cr-378` RT-14).
+pub fn te_numerics_tag(devices: &str, target_arch: &str) -> String {
     let lower = devices.trim().to_ascii_lowercase();
     let backend = if lower.is_empty() || lower == "cpu" {
         "cpu"
@@ -1411,7 +1392,7 @@ pub fn llm_numerics_tag(devices: &str, target_arch: &str) -> String {
     } else {
         "cuda"
     };
-    format!("cozy-llama:{backend}:{target_arch}:{}", api::VERSION)
+    format!("native-te:{backend}:{target_arch}:{}", api::VERSION)
 }
 
 /// Verify an optional `expected_hidden_dim` on a memoized [`ExtractedHiddenStates`] hit.
@@ -1449,8 +1430,11 @@ pub(crate) fn check_memo_hidden_dim_f32(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm_client::{Flux2EncoderProfile, Qwen3VlMode};
     use strassen::diffusion::f32_to_bf16_bits;
+
+    fn key(stage: &str, numerics: &str, binding: &TeBinding, req: &TextEncodeRequest) -> StageMemoKey {
+        StageMemoKey::for_text_encoding(stage, numerics, binding, req, None)
+    }
 
     fn sample_bf16_hs(seq_len: usize, hidden_dim: usize, offset: f32) -> ExtractedHiddenStates {
         let mut hidden_states_bf16 = Vec::with_capacity(seq_len * hidden_dim * 2);
@@ -1482,171 +1466,82 @@ mod tests {
 
     #[test]
     fn stage_memo_key_is_sensitive_to_every_prompt_model_reference_and_param_axis() {
-        let base_cfg = LlmClientConfig {
-            model_snapshot: Some(PathBuf::from("sha256:aaaa1111")),
-            model_store: Some(PathBuf::from("/store")),
-            model_component: Some("text_encoder".into()),
+        const N: &str = "native-te:cuda:sm_120";
+        let base_te = TeBinding {
+            snapshot: PathBuf::from("sha256:aaaa1111"),
+            store: Some(PathBuf::from("/store")),
+            component: Some("text_encoder".into()),
             weights_fingerprint: Some("fp-v1".into()),
-            construction: "llm-w-aaaa".into(),
-            devices: "cuda:0".into(),
-            ..LlmClientConfig::default()
+            ..TeBinding::default()
         };
-        let base_q = LlmHiddenStateQuery::flux2("red fox in snow", Flux2EncoderProfile::Dev);
-        let base_key = StageMemoKey::for_llm_hidden_states(
-            STAGE_LLM_HIDDEN_STATES_BF16,
-            "cozy-llama:cuda:sm_120",
-            &base_cfg,
-            &base_q,
-        );
+        let base_q = TextEncodeRequest::new("red fox in snow", 512).with_layer_indices(vec![9, 19, 29]);
+        let base_key = key(STAGE_TE_HIDDEN_STATES_BF16, N, &base_te, &base_q);
 
         // Key hex satisfies Engine's `16..=128` ASCII alphanumeric constraint.
         let hex = base_key.to_hex();
         assert_eq!(hex.len(), 64);
         assert!(hex.bytes().all(|b| b.is_ascii_alphanumeric()));
 
-        // Transport-only differences (GPU ordinal, expected_hidden_dim) MUST produce the same key.
-        let mut same_cfg = base_cfg.clone();
-        same_cfg.devices = "cuda:1".into();
-        same_cfg.shared_daemon_max_loaded = Some(4);
-        let mut same_q = base_q.clone();
-        same_q.expected_hidden_dim = None;
-        assert_eq!(
-            base_key,
-            StageMemoKey::for_llm_hidden_states(
-                STAGE_LLM_HIDDEN_STATES_BF16,
-                "cozy-llama:cuda:sm_120",
-                &same_cfg,
-                &same_q,
-            )
-        );
+        // `expected_hidden_dim` and the display name are not inputs.
+        let mut same_te = base_te.clone();
+        same_te.model_name = Some("Qwen3".into());
+        let same_q = base_q.clone().with_expected_hidden_dim(7680);
+        assert_eq!(base_key, key(STAGE_TE_HIDDEN_STATES_BF16, N, &same_te, &same_q));
 
-        // 1. Different prompt.
-        let q_upsampled = LlmHiddenStateQuery::flux2(
-            "A vivid close-up of a red fox standing in fresh powder snow at dawn",
-            Flux2EncoderProfile::Dev,
-        );
-        assert_ne!(
-            base_key,
-            StageMemoKey::for_llm_hidden_states(
-                STAGE_LLM_HIDDEN_STATES_BF16,
-                "cozy-llama:cuda:sm_120",
-                &base_cfg,
-                &q_upsampled,
-            )
-        );
+        // 1. Different prompt or system prompt.
+        let q_upsampled = TextEncodeRequest::new("A vivid close-up of a red fox in fresh snow", 512)
+            .with_layer_indices(vec![9, 19, 29]);
+        assert_ne!(base_key, key(STAGE_TE_HIDDEN_STATES_BF16, N, &base_te, &q_upsampled));
+        let mut q_system = base_q.clone();
+        q_system.system_prompt = Some("describe".into());
+        assert_ne!(base_key, key(STAGE_TE_HIDDEN_STATES_BF16, N, &base_te, &q_system));
 
-        // 2. Different model snapshot / revision / weights fingerprint / LoRA.
-        let mut cfg_rev = base_cfg.clone();
-        cfg_rev.model_snapshot = Some(PathBuf::from("sha256:bbbb2222"));
-        assert_ne!(
-            base_key,
-            StageMemoKey::for_llm_hidden_states(
-                STAGE_LLM_HIDDEN_STATES_BF16,
-                "cozy-llama:cuda:sm_120",
-                &cfg_rev,
-                &base_q,
-            )
-        );
-        let mut cfg_lora = base_cfg.clone();
-        cfg_lora.lora_snapshot = Some(PathBuf::from("sha256:lora9999"));
-        assert_ne!(
-            base_key,
-            StageMemoKey::for_llm_hidden_states(
-                STAGE_LLM_HIDDEN_STATES_BF16,
-                "cozy-llama:cuda:sm_120",
-                &cfg_lora,
-                &base_q,
-            )
-        );
+        // 2. Different model snapshot / weights fingerprint.
+        let mut te_rev = base_te.clone();
+        te_rev.snapshot = PathBuf::from("sha256:bbbb2222");
+        assert_ne!(base_key, key(STAGE_TE_HIDDEN_STATES_BF16, N, &te_rev, &base_q));
+        let mut te_fp = base_te.clone();
+        te_fp.weights_fingerprint = Some("fp-v2".into());
+        assert_ne!(base_key, key(STAGE_TE_HIDDEN_STATES_BF16, N, &te_fp, &base_q));
 
         // 3. Different stage kind or numerics scope.
+        assert_ne!(base_key, key(STAGE_TE_HIDDEN_STATES_F32, N, &base_te, &base_q));
+        assert_ne!(base_key, key(STAGE_TE_HIDDEN_STATES_BF16, "native-te:cuda:sm_90", &base_te, &base_q));
+
+        // 4. Different reference or inline image bytes.
+        let img_a = TextEncodeRgbImage::new(2, 2, vec![10; 12], None);
+        let img_b = TextEncodeRgbImage::new(2, 2, vec![11; 12], None);
+        let mut q_ref_a = TextEncodeRequest::new("edit sky", 1024).with_qwen3vl_mode("ref2va");
+        q_ref_a.references = vec![TextEncodeRefMedia::Image(img_a.clone())];
+        let mut q_ref_b = q_ref_a.clone();
+        q_ref_b.references = vec![TextEncodeRefMedia::Image(img_b.clone())];
         assert_ne!(
-            base_key,
-            StageMemoKey::for_llm_hidden_states(
-                STAGE_LLM_HIDDEN_STATES_F32,
-                "cozy-llama:cuda:sm_120",
-                &base_cfg,
-                &base_q,
-            )
+            key(STAGE_TE_HIDDEN_STATES_BF16, N, &base_te, &q_ref_a),
+            key(STAGE_TE_HIDDEN_STATES_BF16, N, &base_te, &q_ref_b)
         );
+        let q_inline_a = TextEncodeRequest::new("portrait", 512).with_images(vec![img_a]).with_dtype("f32");
+        let q_inline_b = TextEncodeRequest::new("portrait", 512).with_images(vec![img_b]).with_dtype("f32");
         assert_ne!(
-            base_key,
-            StageMemoKey::for_llm_hidden_states(
-                STAGE_LLM_HIDDEN_STATES_BF16,
-                "cozy-llama:cuda:sm_90",
-                &base_cfg,
-                &base_q,
-            )
+            key(STAGE_TE_HIDDEN_STATES_F32, N, &base_te, &q_inline_a),
+            key(STAGE_TE_HIDDEN_STATES_F32, N, &base_te, &q_inline_b)
         );
 
-        // 4. Different reference image bytes / dimensions / inline images.
-        let img_a = LlmRgbImage::new(2, 2, vec![10; 12]).unwrap();
-        let img_b = LlmRgbImage::new(2, 2, vec![11; 12]).unwrap();
-        let q_ref_a = LlmHiddenStateQuery::minimax_h3_qwen3_vl(
-            "edit sky",
-            Qwen3VlMode::Ref2va,
-            vec![LlmRefMedia::Image(img_a.clone())],
-            Some(5120),
-        );
-        let q_ref_b = LlmHiddenStateQuery::minimax_h3_qwen3_vl(
-            "edit sky",
-            Qwen3VlMode::Ref2va,
-            vec![LlmRefMedia::Image(img_b.clone())],
-            Some(5120),
-        );
-        assert_ne!(
-            StageMemoKey::for_llm_hidden_states(
-                STAGE_LLM_HIDDEN_STATES_BF16,
-                "cozy-llama:cuda:sm_120",
-                &base_cfg,
-                &q_ref_a,
-            ),
-            StageMemoKey::for_llm_hidden_states(
-                STAGE_LLM_HIDDEN_STATES_BF16,
-                "cozy-llama:cuda:sm_120",
-                &base_cfg,
-                &q_ref_b,
-            )
-        );
-
-        let q_inline_a = LlmHiddenStateQuery::fibo2("portrait", vec![img_a], Some(15 * 2560));
-        let q_inline_b = LlmHiddenStateQuery::fibo2("portrait", vec![img_b], Some(15 * 2560));
-        assert_ne!(
-            StageMemoKey::for_llm_hidden_states(
-                STAGE_LLM_HIDDEN_STATES_F32,
-                "cozy-llama:cuda:sm_120",
-                &base_cfg,
-                &q_inline_a,
-            ),
-            StageMemoKey::for_llm_hidden_states(
-                STAGE_LLM_HIDDEN_STATES_F32,
-                "cozy-llama:cuda:sm_120",
-                &base_cfg,
-                &q_inline_b,
-            )
-        );
-
-        // 5. Different max_layer / layers / drop_idx.
-        let mut q_ml = base_q.clone();
-        q_ml.max_layer = Some(29);
+        // 5. Different max_layer, drop_idx or resolved layers.
+        assert_ne!(base_key, key(STAGE_TE_HIDDEN_STATES_BF16, N, &base_te, &base_q.clone().with_max_layer(29)));
+        assert_ne!(base_key, key(STAGE_TE_HIDDEN_STATES_BF16, N, &base_te, &base_q.clone().with_drop_idx(34)));
         assert_ne!(
             base_key,
-            StageMemoKey::for_llm_hidden_states(
-                STAGE_LLM_HIDDEN_STATES_BF16,
-                "cozy-llama:cuda:sm_120",
-                &base_cfg,
-                &q_ml,
-            )
+            StageMemoKey::for_text_encoding(STAGE_TE_HIDDEN_STATES_BF16, N, &base_te, &base_q, Some(&[9, 19, 29]))
         );
     }
 
     #[test]
     fn binary_round_trip_verifies_key_checksum_and_finiteness() {
-        let cfg = LlmClientConfig::default();
-        let q1 = LlmHiddenStateQuery::flux2("sunset", Flux2EncoderProfile::Klein4B);
-        let q2 = LlmHiddenStateQuery::flux2("sunrise", Flux2EncoderProfile::Klein4B);
-        let k1 = StageMemoKey::for_llm_hidden_states(STAGE_LLM_HIDDEN_STATES_BF16, "n", &cfg, &q1);
-        let k2 = StageMemoKey::for_llm_hidden_states(STAGE_LLM_HIDDEN_STATES_BF16, "n", &cfg, &q2);
+        let te = TeBinding::default();
+        let q1 = TextEncodeRequest::new("sunset", 512);
+        let q2 = TextEncodeRequest::new("sunrise", 512);
+        let k1 = key(STAGE_TE_HIDDEN_STATES_BF16, "n", &te, &q1);
+        let k2 = key(STAGE_TE_HIDDEN_STATES_BF16, "n", &te, &q2);
 
         let hs = sample_bf16_hs(4, 8, -1.5);
         let raw = encode_hidden_states_bf16(&k1, &hs).expect("encode bf16");
@@ -1668,7 +1563,7 @@ mod tests {
         assert!(encode_hidden_states_bf16(&k1, &nan_hs).is_err());
 
         // F32 round-trip + Inf refusal.
-        let kf = StageMemoKey::for_llm_hidden_states(STAGE_LLM_HIDDEN_STATES_F32, "n", &cfg, &q1);
+        let kf = key(STAGE_TE_HIDDEN_STATES_F32, "n", &te, &q1);
         let f32_hs = sample_f32_hs(3, 6, 0.25);
         let raw_f32 = encode_hidden_states_f32(&kf, &f32_hs).expect("encode f32");
         let dec_f32 = decode_hidden_states_f32(&kf, &raw_f32).expect("decode f32");
@@ -1682,26 +1577,11 @@ mod tests {
 
     #[test]
     fn tier0_lru_evicts_oldest_entries_and_honors_zero_cap() {
-        let cfg = LlmClientConfig::default();
+        let te = TeBinding::default();
         let hs = sample_bf16_hs(4, 16, 0.0);
-        let k1 = StageMemoKey::for_llm_hidden_states(
-            STAGE_LLM_HIDDEN_STATES_BF16,
-            "n",
-            &cfg,
-            &LlmHiddenStateQuery::anima_qwen3("a", Some(16)),
-        );
-        let k2 = StageMemoKey::for_llm_hidden_states(
-            STAGE_LLM_HIDDEN_STATES_BF16,
-            "n",
-            &cfg,
-            &LlmHiddenStateQuery::anima_qwen3("b", Some(16)),
-        );
-        let k3 = StageMemoKey::for_llm_hidden_states(
-            STAGE_LLM_HIDDEN_STATES_BF16,
-            "n",
-            &cfg,
-            &LlmHiddenStateQuery::anima_qwen3("c", Some(16)),
-        );
+        let k1 = key(STAGE_TE_HIDDEN_STATES_BF16, "n", &te, &TextEncodeRequest::new("a", 512));
+        let k2 = key(STAGE_TE_HIDDEN_STATES_BF16, "n", &te, &TextEncodeRequest::new("b", 512));
+        let k3 = key(STAGE_TE_HIDDEN_STATES_BF16, "n", &te, &TextEncodeRequest::new("c", 512));
         let b1 = Arc::new(encode_hidden_states_bf16(&k1, &hs).unwrap());
         let b2 = Arc::new(encode_hidden_states_bf16(&k2, &hs).unwrap());
         let b3 = Arc::new(encode_hidden_states_bf16(&k3, &hs).unwrap());
@@ -1802,12 +1682,12 @@ mod tests {
             entry_bytes: 512 * 1024,
         });
 
-        let cfg = LlmClientConfig {
-            model_snapshot: Some(PathBuf::from("sha256:1234abcd")),
-            model_component: Some("text_encoder".into()),
-            ..LlmClientConfig::default()
+        let te = TeBinding {
+            snapshot: PathBuf::from("sha256:1234abcd"),
+            component: Some("text_encoder".into()),
+            ..TeBinding::default()
         };
-        let q = LlmHiddenStateQuery::anima_qwen3("lantern glow", Some(8));
+        let q = TextEncodeRequest::new("lantern glow", 512);
         let hs = sample_bf16_hs(4, 8, 1.0);
 
         // Run 1: Tier 0 + Tier 1 miss -> commit stores into both Tier 0 and Engine Tier 1.
@@ -1816,10 +1696,10 @@ mod tests {
             Some(Arc::clone(&ipc)),
             Some(dir.path().to_path_buf()),
             settings,
-            "cozy-llama:cuda:sm_120".into(),
+            "native-te:cuda:sm_120".into(),
             None,
         ));
-        let (hit1, pending1) = client1.lookup_or_claim_bf16(&cfg, &q);
+        let (hit1, pending1) = client1.lookup_or_claim_bf16(&te, &q, None);
         assert!(hit1.is_none());
         pending1.commit_bf16(&hs);
 
@@ -1829,16 +1709,16 @@ mod tests {
             Some(Arc::clone(&ipc)),
             Some(dir.path().to_path_buf()),
             settings,
-            "cozy-llama:cuda:sm_120".into(),
+            "native-te:cuda:sm_120".into(),
             None,
         ));
-        let (hit2, _pending2) = client2.lookup_or_claim_bf16(&cfg, &q);
+        let (hit2, _pending2) = client2.lookup_or_claim_bf16(&te, &q, None);
         assert_eq!(hit2.as_ref(), Some(&hs));
 
         // Run 3: Uncommitted miss dropped (simulating compute error/cancel) MUST send
         // `stage_memo_store` with `reason = "failed"` to settle Engine's claim!
-        let q_fail = LlmHiddenStateQuery::anima_qwen3("will fail", Some(8));
-        let (hit3, pending3) = client2.lookup_or_claim_bf16(&cfg, &q_fail);
+        let q_fail = TextEncodeRequest::new("will fail", 512);
+        let (hit3, pending3) = client2.lookup_or_claim_bf16(&te, &q_fail, None);
         assert!(hit3.is_none());
         drop(pending3);
 
@@ -1851,38 +1731,5 @@ mod tests {
         // No temporary stage-memo files left behind in spool directory.
         let leftover: Vec<_> = fs::read_dir(dir.path()).unwrap().flatten().collect();
         assert!(leftover.is_empty(), "spool dir should be clean, got {leftover:?}");
-    }
-
-    #[test]
-    fn routed_llm_extract_returns_stage_memo_hit_before_waking_cozy_llama() {
-        let cache = StageMemoCache::new();
-        let memo = Arc::new(StageMemoClient::tier0_only(
-            Arc::clone(&cache),
-            "cozy-llama:cuda:sm_120",
-        ));
-        // Point `endpoint` at a non-existent path: any attempt to connect or wake `cozy-llama`
-        // would fail immediately with an IO error.
-        let cfg = LlmClientConfig {
-            endpoint: Some(PathBuf::from("/nonexistent/cozy-llama-must-not-be-touched.sock")),
-            model_snapshot: Some(PathBuf::from("sha256:deadbeef0011")),
-            model_component: Some("text_encoder".into()),
-            stage_memo: StageMemoHandle(Some(Arc::clone(&memo))),
-            ..LlmClientConfig::default()
-        };
-        let q = LlmHiddenStateQuery::flux2("golden hour mountain lake", Flux2EncoderProfile::Dev);
-        let expected = sample_bf16_hs(4, Flux2EncoderProfile::Dev.hidden_dim(), 0.5);
-
-        // Pre-populate Tier 0 via the miss->commit flow.
-        let (miss, pending) = memo.lookup_or_claim_bf16(&cfg, &q);
-        assert!(miss.is_none());
-        pending.commit_bf16(&expected);
-
-        // Routed extraction through `SharedLlmClientCache` MUST hit stage memo and return
-        // `expected` without ever touching the bogus socket or waking `cozy-llama`.
-        let llm_cache = crate::llm_client::SharedLlmClientCache::new();
-        let got = llm_cache
-            .extract_hidden_states_routed(&cfg, &q)
-            .expect("stage memo hit must bypass cozy-llama connection");
-        assert_eq!(got, expected);
     }
 }

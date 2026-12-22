@@ -1,7 +1,7 @@
 //! Thin `cozy-runtime` `PluginRegistry` + `PluginHost` dispatch layer (`cr-402` S6, `cr-406`,
 //! `cr-410` Wave 5, `cr-419`).
 //!
-//! 100% of built-in non-LLM models resolve and execute exclusively through [`PluginRegistry`] and
+//! 100% of built-in models resolve and execute exclusively through [`PluginRegistry`] and
 //! Strassen v1 [`ModelPlugin`] (zero legacy `ModelApp`, `AppRegistry`, or `ModelFamily` layers).
 
 #![forbid(unsafe_code)]
@@ -27,7 +27,7 @@ use strassen::{
 use strassen_model::{
     EmittedSidecar, EmittedVideo, ErasedModelPlugin, ModelError, ModelPlugin, ModelSession,
     PrepareMeta as PluginPrepareMeta, PreparedInvocation, RunCtx as PluginRunCtx, RunProgressSink,
-    TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest, TextEncoderService, UlyssesContext,
+    TextEncoderService, UlyssesContext,
     VramReliever,
 };
 use tensorfs::format::{Component, Header};
@@ -37,12 +37,6 @@ use crate::host_binding::{
     AppBinding, AppImageItem, AppOutputs, AppSidecarArtifact, LoadCtx,
     PrepareMeta as HostPrepareMeta, ResolvePreparedError, RunCtx as HostRunCtx,
     strip_unconsumed_host_fields_with_adjustments,
-};
-use crate::llm_client::{
-    CozyLlamaClient, ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, LlmRefMedia,
-    LlmRgbImage, LlmVideoClip, Qwen3VlMode, SharedLlmClientCache, resolve_hidden_states_cached,
-    resolve_hidden_states_cached_with_stage, resolve_hidden_states_f32_cached,
-    resolve_hidden_states_with_client,
 };
 use crate::media_io::{
     BoundReference, ImageFormat as RuntimeImageFormat, ReferenceRole, StagedInputError,
@@ -60,12 +54,12 @@ use crate::warm_cache::{SharedFlux2VaeEntry, SharedVaeKey, WarmRunner, WarmRunne
 pub mod native_te_adapter;
 
 pub use native_te_adapter::{
-    HybridTextEncoder, NATIVE_TE_QUALIFIED_ARCHES, NativeTeCacheKey, NativeTeEligibility,
-    NativeTeFallbackReason, NativeTeSourceKind, ResolvedNativeTeSource, SharedNativeTeCache,
-    TeLayerParityMetrics, TeParityMetrics, TeParityQualification, TeParityQualifyConfig,
-    evaluate_native_te_eligibility, evaluate_native_te_eligibility_with_qualified,
-    is_native_te_arch_eligible, is_native_te_candidate_arch, resolve_native_te_source,
-    te_parity_diff, te_parity_qualify,
+    LLM_TEXT_ENCODER_FAMILIES, NATIVE_TE_QUALIFIED_ARCHES, NativeTeAdapter, NativeTeCacheKey,
+    NativeTeEligibility, NativeTeSourceKind, NativeTeUnavailableReason, ResolvedNativeTeSource,
+    SharedNativeTeCache, TeBinding, TeLayerParityMetrics, TeParityMetrics, TeParityQualification,
+    TeParityQualifyConfig, check_te_binding_servable, evaluate_native_te_eligibility,
+    evaluate_native_te_eligibility_with_qualified, is_native_te_arch_eligible,
+    is_native_te_candidate_arch, resolve_native_te_source, te_parity_diff, te_parity_qualify,
 };
 
 /// Typed errors returned by [`PluginRegistry`] and [`PluginHost`].
@@ -885,451 +879,6 @@ fn build_plugin_engine(
     }
 }
 
-fn parse_qwen3vl_mode(raw: &str) -> Option<Qwen3VlMode> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "t2va" => Some(Qwen3VlMode::T2va),
-        "fl2va" => Some(Qwen3VlMode::Fl2va),
-        "ref2va" => Some(Qwen3VlMode::Ref2va),
-        "minimax_h3_image" => Some(Qwen3VlMode::MinimaxH3Image),
-        "qwen_image_2" => Some(Qwen3VlMode::QwenImage2),
-        _ => None,
-    }
-}
-
-fn convert_text_encode_ref_media(media: &TextEncodeRefMedia) -> LlmRefMedia {
-    match media {
-        TextEncodeRefMedia::Audio => LlmRefMedia::Audio,
-        TextEncodeRefMedia::Image(img) => LlmRefMedia::Image(LlmRgbImage {
-            width: img.width,
-            height: img.height,
-            rgb: img.rgb.clone(),
-            id: img.id.clone(),
-        }),
-        TextEncodeRefMedia::Video(vid) => LlmRefMedia::Video(LlmVideoClip {
-            frames: vid
-                .frames
-                .iter()
-                .map(|f| LlmRgbImage {
-                    width: f.width,
-                    height: f.height,
-                    rgb: f.rgb.clone(),
-                    id: f.id.clone(),
-                })
-                .collect(),
-            has_audio: vid.has_audio,
-            source_fps: vid.source_fps,
-            sample_fps: vid.sample_fps,
-            temporal_patch: vid.temporal_patch,
-            timestamps_sec: vid.timestamps_sec.clone(),
-        }),
-    }
-}
-
-/// Returns `true` iff `cozy-llama`'s configured `devices` list is non-empty and every target is
-/// known to be disjoint from `engine_device` (CPU/Metal or a different CUDA ordinal).
-pub(crate) fn llm_devices_disjoint_from_cuda_ordinal(devices: &str, engine_device: i32) -> bool {
-    let trimmed = devices.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let mut saw_entry = false;
-    for raw in trimmed.split(',') {
-        let tok = raw.trim();
-        if tok.is_empty() {
-            continue;
-        }
-        saw_entry = true;
-        let lower = tok.to_ascii_lowercase();
-        if lower == "cpu" || lower == "metal" || lower.starts_with("metal:") {
-            continue;
-        }
-        let parsed_ordinal = if let Some(rest) = lower.strip_prefix("cuda:") {
-            rest.trim().parse::<i32>().ok().filter(|&d| d >= 0)
-        } else if lower == "cuda" {
-            Some(0)
-        } else {
-            lower.parse::<i32>().ok().filter(|&d| d >= 0)
-        };
-        match parsed_ordinal {
-            Some(ord) if ord == engine_device => return false,
-            Some(_) => {}
-            None => return false,
-        }
-    }
-    saw_entry
-}
-
-/// Convert a generic [`TextEncodeRequest`] from any `ModelPlugin` into `cozy-runtime`'s
-/// [`LlmHiddenStateQuery`] for live `cozy-llama` hidden-state extraction and pre-encode overlap.
-pub fn text_encode_request_to_llm_query(req: &TextEncodeRequest) -> LlmHiddenStateQuery {
-    let images: Vec<LlmRgbImage> = req
-        .images
-        .iter()
-        .map(|img| LlmRgbImage {
-            width: img.width,
-            height: img.height,
-            rgb: img.rgb.clone(),
-            id: img.id.clone(),
-        })
-        .collect();
-    let references: Vec<LlmRefMedia> = req
-        .references
-        .iter()
-        .map(convert_text_encode_ref_media)
-        .collect();
-    LlmHiddenStateQuery {
-        prompt: req.prompt.clone(),
-        layers: req
-            .layer_indices
-            .iter()
-            .filter_map(|&idx| usize::try_from(idx).ok())
-            .collect(),
-        gemma4_all_layers: req.all_layers_count,
-        packing: req.packing.clone(),
-        hf_hidden_state_index: req.hf_hidden_state_index,
-        include_final_norm: req.include_final_norm,
-        pre_final_norm: req.pre_final_norm,
-        concat_layers: req.concat_layers,
-        add_special_tokens: req.add_special_tokens,
-        parse_special: req.parse_special,
-        qwen3vl_mode: req.qwen3vl_mode.as_deref().and_then(parse_qwen3vl_mode),
-        references,
-        pad_multiple: req.pad_multiple,
-        max_length: (req.max_tokens > 0).then_some(req.max_tokens),
-        drop_idx: req.drop_idx,
-        return_image_pad_mask: req.return_image_pad_mask,
-        dtype: req.dtype.clone(),
-        max_layer: req.max_layer,
-        images,
-        expected_hidden_dim: req.expected_hidden_dim,
-    }
-}
-
-fn try_text_encode_request_to_llm_query(
-    req: &TextEncodeRequest,
-) -> strassen_model::Result<LlmHiddenStateQuery> {
-    let mut images = Vec::with_capacity(req.images.len());
-    for img in &req.images {
-        let mut llm_img = LlmRgbImage::new(img.width, img.height, img.rgb.clone())
-            .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-        llm_img.id = img.id.clone();
-        images.push(llm_img);
-    }
-    let mut references = Vec::with_capacity(req.references.len());
-    for r in &req.references {
-        match r {
-            TextEncodeRefMedia::Audio => references.push(LlmRefMedia::Audio),
-            TextEncodeRefMedia::Image(img) => {
-                let mut llm_img = LlmRgbImage::new(img.width, img.height, img.rgb.clone())
-                    .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-                llm_img.id = img.id.clone();
-                references.push(LlmRefMedia::Image(llm_img));
-            }
-            TextEncodeRefMedia::Video(vid) => {
-                let mut frames = Vec::with_capacity(vid.frames.len());
-                for f in &vid.frames {
-                    let mut llm_f = LlmRgbImage::new(f.width, f.height, f.rgb.clone())
-                        .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-                    llm_f.id = f.id.clone();
-                    frames.push(llm_f);
-                }
-                references.push(LlmRefMedia::Video(LlmVideoClip {
-                    frames,
-                    has_audio: vid.has_audio,
-                    source_fps: vid.source_fps,
-                    sample_fps: vid.sample_fps,
-                    temporal_patch: vid.temporal_patch,
-                    timestamps_sec: vid.timestamps_sec.clone(),
-                }));
-            }
-        }
-    }
-    let mut q = text_encode_request_to_llm_query(req);
-    q.images = images;
-    q.references = references;
-    Ok(q)
-}
-
-/// Live [`TextEncoderService`] adapter backed by `cozy-runtime`'s persistent
-/// [`SharedLlmClientCache`] / `cozy-llama` hidden-state endpoint.
-pub struct LlmClientTextEncoder<'a> {
-    cfg: LlmClientConfig,
-    cache: Option<&'a SharedLlmClientCache>,
-    precomputed_override: Option<&'a Path>,
-    label: String,
-}
-
-impl<'a> LlmClientTextEncoder<'a> {
-    pub fn new(
-        cfg: LlmClientConfig,
-        cache: Option<&'a SharedLlmClientCache>,
-        precomputed_override: Option<&'a Path>,
-        label: impl Into<String>,
-    ) -> Self {
-        Self {
-            cfg,
-            cache,
-            precomputed_override,
-            label: label.into(),
-        }
-    }
-}
-
-impl TextEncoderService for LlmClientTextEncoder<'_> {
-    fn encode(&self, req: &TextEncodeRequest) -> strassen_model::Result<TextEncodeOutput> {
-        if req.empty_prompt_zeros
-            && req.prompt.is_empty()
-            && self.precomputed_override.is_none()
-            && self.cfg.precomputed_safetensors.is_none()
-        {
-            let dim = req.expected_hidden_dim.unwrap_or(1024);
-            return Ok(TextEncodeOutput::from_bf16(vec![0u8; dim * 2], 1, dim));
-        }
-        let query = try_text_encode_request_to_llm_query(req)?;
-        if req.dtype.as_deref() == Some("f32") {
-            let raw = resolve_hidden_states_f32_cached(
-                &self.cfg,
-                self.cache,
-                self.precomputed_override,
-                &query,
-                &self.label,
-            )
-            .map_err(|e| match e {
-                Error::Cancelled => ModelError::Cancelled,
-                other => ModelError::TextEncoder(other.to_string()),
-            })?;
-            return Ok(TextEncodeOutput::from_f32(
-                raw.data_f32,
-                raw.seq_len,
-                raw.hidden_dim,
-            ));
-        }
-        let hs = resolve_hidden_states_cached(
-            &self.cfg,
-            self.cache,
-            self.precomputed_override,
-            &query,
-            &self.label,
-        )
-        .map_err(|e| match e {
-            Error::Cancelled => ModelError::Cancelled,
-            other => ModelError::TextEncoder(other.to_string()),
-        })?;
-        let mut out = TextEncodeOutput::from_bf16_with_mask(
-            hs.hidden_states_bf16,
-            hs.seq_len,
-            hs.hidden_dim,
-            hs.attention_mask,
-        );
-        out.image_pad_mask = hs.image_pad_mask;
-        Ok(out)
-    }
-
-    fn encode_with_tags(
-        &self,
-        req: &TextEncodeRequest,
-    ) -> strassen_model::Result<(TextEncodeOutput, Vec<u8>)> {
-        let query = try_text_encode_request_to_llm_query(req)?;
-        let hs = resolve_hidden_states_cached(
-            &self.cfg,
-            self.cache,
-            self.precomputed_override,
-            &query,
-            &self.label,
-        )
-        .map_err(|e| match e {
-            Error::Cancelled => ModelError::Cancelled,
-            other => ModelError::TextEncoder(other.to_string()),
-        })?;
-        let mut out = TextEncodeOutput::from_bf16_with_mask(
-            hs.hidden_states_bf16,
-            hs.seq_len,
-            hs.hidden_dim,
-            hs.attention_mask,
-        );
-        out.image_pad_mask = hs.image_pad_mask;
-        Ok((out, hs.token_tags))
-    }
-
-    fn encode_with_tags_and_stage(
-        &self,
-        req: &TextEncodeRequest,
-        on_stage: &mut (dyn FnMut(&str) + Send),
-    ) -> strassen_model::Result<(TextEncodeOutput, Vec<u8>)> {
-        let query = try_text_encode_request_to_llm_query(req)?;
-        let hs = resolve_hidden_states_cached_with_stage(
-            &self.cfg,
-            self.cache,
-            self.precomputed_override,
-            &query,
-            &self.label,
-            on_stage,
-        )
-        .map_err(|e| match e {
-            Error::Cancelled => ModelError::Cancelled,
-            other => ModelError::TextEncoder(other.to_string()),
-        })?;
-        let mut out = TextEncodeOutput::from_bf16_with_mask(
-            hs.hidden_states_bf16,
-            hs.seq_len,
-            hs.hidden_dim,
-            hs.attention_mask,
-        );
-        out.image_pad_mask = hs.image_pad_mask;
-        Ok((out, hs.token_tags))
-    }
-
-    fn is_disjoint_from_device(&self, engine_device: i32) -> bool {
-        let eff = self.cfg.with_env_defaults();
-        if self.precomputed_override.is_some()
-            || eff.precomputed_safetensors.is_some()
-            || eff.allow_synthetic_fallback
-        {
-            return true;
-        }
-        llm_devices_disjoint_from_cuda_ordinal(&eff.devices, engine_device)
-    }
-
-    fn encode_batch(
-        &self,
-        reqs: &[TextEncodeRequest],
-    ) -> strassen_model::Result<Vec<TextEncodeOutput>> {
-        if reqs.is_empty() {
-            return Ok(Vec::new());
-        }
-        if reqs.len() == 1 {
-            return Ok(vec![self.encode(&reqs[0])?]);
-        }
-
-        let queries: Vec<LlmHiddenStateQuery> = reqs
-            .iter()
-            .map(try_text_encode_request_to_llm_query)
-            .collect::<strassen_model::Result<Vec<_>>>()?;
-
-        let eff = self.cfg.with_env_defaults();
-        if self.precomputed_override.is_some() || eff.precomputed_safetensors.is_some() {
-            let mut out = Vec::with_capacity(queries.len());
-            for q in &queries {
-                let hs = resolve_hidden_states_cached(
-                    &self.cfg,
-                    self.cache,
-                    self.precomputed_override,
-                    q,
-                    &self.label,
-                )
-                .map_err(|e| match e {
-                    Error::Cancelled => ModelError::Cancelled,
-                    other => ModelError::TextEncoder(other.to_string()),
-                })?;
-                out.push(TextEncodeOutput::from_bf16_with_mask(
-                    hs.hidden_states_bf16,
-                    hs.seq_len,
-                    hs.hidden_dim,
-                    hs.attention_mask,
-                ));
-            }
-            return Ok(out);
-        }
-
-        let needs_live_llm = eff.endpoint.is_some() || eff.auto_spawn;
-
-        // Check stage memoization BEFORE checking out `cozy-llama` so 100% memo hits return in
-        // 0 ms without waking TE or triggering VRAM relief.
-        let mut results: Vec<Option<ExtractedHiddenStates>> = vec![None; queries.len()];
-        let mut pendings: Vec<Option<crate::stage_memo::StageMemoPendingStore>> =
-            (0..queries.len()).map(|_| None).collect();
-        if needs_live_llm
-            && let Some(memo) = eff.stage_memo.0.as_ref()
-        {
-            for (i, q) in queries.iter().enumerate() {
-                if let Some(prev_idx) = reqs[..i].iter().position(|prev| prev == &reqs[i]) {
-                    if let Some(ref hs) = results[prev_idx] {
-                        results[i] = Some(hs.clone());
-                    }
-                    continue;
-                }
-                let (hit, pending) = memo.lookup_or_claim_bf16(&eff, q);
-                if let Some(ref hs) = hit {
-                    crate::stage_memo::check_memo_hidden_dim(hs, q.expected_hidden_dim)
-                        .map_err(|e| ModelError::TextEncoder(e.to_string()))?;
-                }
-                results[i] = hit;
-                pendings[i] = Some(pending);
-            }
-        }
-
-        if !results.iter().all(Option::is_some) {
-            let mut computed_flags = vec![false; queries.len()];
-            let mut encode_missing = |client: &mut Option<CozyLlamaClient>,
-                                      active_cfg: &LlmClientConfig|
-             -> Result<()> {
-                for i in 0..queries.len() {
-                    if results[i].is_some() {
-                        continue;
-                    }
-                    if let Some(prev_idx) = reqs[..i].iter().position(|prev| prev == &reqs[i])
-                        && let Some(ref hs) = results[prev_idx]
-                    {
-                        results[i] = Some(hs.clone());
-                        continue;
-                    }
-                    let hs = resolve_hidden_states_with_client(
-                        active_cfg,
-                        client,
-                        self.precomputed_override,
-                        &queries[i],
-                        &self.label,
-                    )?;
-                    results[i] = Some(hs);
-                    computed_flags[i] = true;
-                }
-                Ok(())
-            };
-
-            let has_visual = queries
-                .iter()
-                .any(crate::llm_client::query_has_visual_inputs);
-            let batch_res = match (self.cache, needs_live_llm) {
-                (Some(cache), true) => {
-                    cache.with_checked_out_routed_visual(&eff, has_visual, encode_missing)
-                }
-                (Some(cache), false) => cache.with_checked_out(|c| encode_missing(c, &self.cfg)),
-                (None, _) => {
-                    let mut local_client = None;
-                    encode_missing(&mut local_client, &self.cfg)
-                }
-            };
-            batch_res.map_err(|e| match e {
-                Error::Cancelled => ModelError::Cancelled,
-                other => ModelError::TextEncoder(other.to_string()),
-            })?;
-
-            for i in 0..queries.len() {
-                if computed_flags[i]
-                    && let Some(ref hs) = results[i]
-                    && let Some(pending) = pendings[i].take()
-                {
-                    pending.commit_bf16(hs);
-                }
-            }
-        }
-
-        let mut out = Vec::with_capacity(queries.len());
-        for slot in results {
-            let hs = slot.ok_or_else(|| {
-                ModelError::TextEncoder("text encoder batch produced missing hidden states".into())
-            })?;
-            out.push(TextEncodeOutput::from_bf16_with_mask(
-                hs.hidden_states_bf16,
-                hs.seq_len,
-                hs.hidden_dim,
-                hs.attention_mask,
-            ));
-        }
-        Ok(out)
-    }
-}
-
 /// Live IPC [`RunProgressSink`] translating `ModelPlugin` step/stage events into 1-based
 /// `cozy-runtime` progress frames while keeping `wants_previews() == false` unless explicitly
 /// enabled (preserving `hello.previews == 0`).
@@ -1445,7 +994,6 @@ impl RunProgressSink for IpcRunProgressSink<'_> {
 /// weights first whenever tight VRAM headroom requires reclamation before VAE decode.
 #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
 struct HostVramReliever<'a> {
-    llm_cache: Option<&'a SharedLlmClientCache>,
     native_te_cache: Option<&'a SharedNativeTeCache>,
 }
 
@@ -1469,12 +1017,7 @@ impl VramReliever for HostVramReliever<'_> {
                 );
             }
         }
-        crate::media_io::reclaim_vram_for_vae_decode(
-            engine,
-            min_free_bytes,
-            self.llm_cache,
-            force_aggressive,
-        );
+        crate::media_io::reclaim_vram_for_vae_decode(engine, min_free_bytes, force_aggressive);
     }
 }
 
@@ -1576,18 +1119,21 @@ pub struct PreparedPluginCall {
     pub invocation: PreparedInvocation,
     pub profile: InferenceProfile,
     pub attention_backend: Option<AttentionBackend>,
-    pub pre_encode_query: Option<LlmHiddenStateQuery>,
     pub adjustments: Vec<Value>,
     pub features: BTreeMap<String, Value>,
     pub geometry: Option<DenoiseGeometry>,
 }
 
-fn model_error_to_strassen(err: ModelError) -> Error {
+pub(crate) fn model_error_to_strassen(err: ModelError) -> Error {
     match err {
         ModelError::Cancelled => Error::Cancelled,
         ModelError::Strassen(inner) => inner,
         ModelError::Weights(msg) => Error::Weights(msg),
         ModelError::TextEncoder(msg) => Error::TextEncoder(msg),
+        // `strassen::Error` has no variant for it: carry the stable code as the message prefix.
+        ModelError::LlmUnavailable(err) => {
+            Error::TextEncoder(format!("{}: {err}", cozy_plugin_spec::LlmUnavailable::CODE))
+        }
         ModelError::Media(err) => Error::Media(err.to_string()),
         ModelError::Schema(err) => Error::Config(err.to_string()),
         ModelError::OracleMismatch(msg)
@@ -1733,10 +1279,6 @@ impl PluginHost {
         let default_profile = plugin.default_profile_for_prepared(&invocation);
         let (profile, attention_backend) =
             crate::parse_inference_profile_and_attention_with_default(obj, default_profile)?;
-        let pre_encode_query = invocation
-            .text_pre_encode
-            .as_ref()
-            .map(text_encode_request_to_llm_query);
         let mut features = invocation.features.clone();
         features.insert("profile".into(), Value::from(profile.as_str()));
         if let Some(backend) = attention_backend {
@@ -1751,7 +1293,6 @@ impl PluginHost {
             invocation,
             profile,
             attention_backend,
-            pre_encode_query,
             adjustments,
             features,
             geometry,
@@ -1787,7 +1328,7 @@ impl PluginHost {
     }
 
     /// Execute a prepared migrated [`ModelPlugin`] end-to-end on the live runtime host:
-    /// warm session cache, shared `Flux2Vae` pooling, hot-swapped LoRAs, `cozy-llama`
+    /// warm session cache, shared `Flux2Vae` pooling, hot-swapped LoRAs, the native
     /// `TextEncoderService`, 1-based IPC progress, cooperative cancel, `StepYieldGate`
     /// preemption, and spool output conversion.
     pub(crate) fn execute_prepared(
@@ -2423,30 +1964,21 @@ impl PluginHost {
                     Error::Config(format!("ModelSession for `{}` returned no Engine", spec.id))
                 })?;
 
-            let llm_cfg = run_ctx.llm_cfg().cloned();
-            let llm_cache = run_ctx.llm_cache();
-            let precomputed_override = run_ctx.precomputed_override();
-            let _incoming_engine_guard = llm_cache
-                .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&primary_engine)));
-
             let native_te_cache = lease.native_te_cache.clone();
             let bound_te_checkpoints: Vec<(&str, &Arc<tensorfs::store::Checkpoint>)> = bind
                 .active_slots()
                 .chain(invoke_sources.iter().map(|(k, ck)| (k.as_str(), ck)))
                 .collect();
-            let text_encoder = llm_cfg.map(|cfg| {
-                HybridTextEncoder::new(
+            let text_encoder = run_ctx.te_binding().cloned().map(|binding| {
+                NativeTeAdapter::new(
                     Arc::clone(&primary_engine),
-                    cfg,
-                    llm_cache,
+                    binding,
                     Some(&native_te_cache),
-                    precomputed_override,
                     &bound_te_checkpoints,
                     spec.title,
                 )
             });
             let vram_reliever = HostVramReliever {
-                llm_cache,
                 native_te_cache: Some(&native_te_cache),
             };
             let lora_loader = HostLoraLoader;
@@ -3153,65 +2685,7 @@ mod tests {
                 });
         }
 
-        let assert_query_eq = |actual: Option<&LlmHiddenStateQuery>,
-                               expected: &LlmHiddenStateQuery| {
-            let actual = actual.expect("expected pre_encode_query to be Some");
-            assert_eq!(actual.prompt, expected.prompt);
-            assert_eq!(actual.layers, expected.layers);
-            assert_eq!(actual.gemma4_all_layers, expected.gemma4_all_layers);
-            assert_eq!(actual.packing, expected.packing);
-            assert_eq!(actual.hf_hidden_state_index, expected.hf_hidden_state_index);
-            assert_eq!(actual.include_final_norm, expected.include_final_norm);
-            assert_eq!(actual.pre_final_norm, expected.pre_final_norm);
-            assert_eq!(actual.concat_layers, expected.concat_layers);
-            assert_eq!(actual.add_special_tokens, expected.add_special_tokens);
-            assert_eq!(actual.parse_special, expected.parse_special);
-            assert_eq!(actual.qwen3vl_mode, expected.qwen3vl_mode);
-            assert_eq!(actual.references.len(), expected.references.len());
-            assert_eq!(actual.pad_multiple, expected.pad_multiple);
-            assert_eq!(actual.max_length, expected.max_length);
-            assert_eq!(actual.drop_idx, expected.drop_idx);
-            assert_eq!(actual.return_image_pad_mask, expected.return_image_pad_mask);
-            assert_eq!(actual.dtype, expected.dtype);
-            assert_eq!(actual.max_layer, expected.max_layer);
-            assert_eq!(actual.images.len(), expected.images.len());
-            assert_eq!(actual.expected_hidden_dim, expected.expected_hidden_dim);
-        };
-
-        // Verify LTX-2.5 & Kandinsky 6 pre-encode queries match exact `LlmHiddenStateQuery` presets.
-        let ltx_meta = HostPrepareMeta {
-            application: "ltx_2_5:app",
-            variant_name: "ltx-2.5",
-            block_count: 48,
-            residency_mode: Some(json!("vmm")),
-            output_schema: None,
-            encode_only: false,
-        };
-        let ltx_prep = host
-            .prepare_request("ltx25", "generate", &json!({"prompt": "ocean waves at dawn"}), &ltx_meta)
-            .expect("ltx25 prepare_request");
-        assert_query_eq(
-            ltx_prep.pre_encode_query.as_ref(),
-            &LlmHiddenStateQuery::ltx25_gemma("ocean waves at dawn", 48, 1024, None),
-        );
-
-        let k6_meta = HostPrepareMeta {
-            application: "kandinsky_6:app",
-            variant_name: "kandinsky-6",
-            block_count: 32,
-            residency_mode: Some(json!("vmm")),
-            output_schema: None,
-            encode_only: false,
-        };
-        let k6_prep = host
-            .prepare_request("kandinsky-6", "generate", &json!({"prompt": "a violin solo"}), &k6_meta)
-            .expect("kandinsky-6 prepare_request");
-        assert_query_eq(
-            k6_prep.pre_encode_query.as_ref(),
-            &LlmHiddenStateQuery::kandinsky6_qwen25vl("a violin solo", None),
-        );
-
-        // Validate host envelope + prepare_request + pre_encode_query parity + strict refusal.
+        // Validate host envelope + prepare_request + strict refusal.
         let meta = HostPrepareMeta {
             application: "flux_3_klein:app",
             variant_name: "flux-3-klein-4b",
@@ -3251,23 +2725,6 @@ mod tests {
                 .iter()
                 .any(|a| a["field"] == "profile")
         );
-
-        // Pre-encode query matches `LlmHiddenStateQuery::flux3_klein_qwen3_vl` 100%.
-        let expected_q =
-            LlmHiddenStateQuery::flux3_klein_qwen3_vl("a ceramic teapot on a wooden desk", None);
-        let actual_q = prep
-            .pre_encode_query
-            .as_ref()
-            .expect("pre_encode_query must be populated");
-        assert_eq!(actual_q.prompt, expected_q.prompt);
-        assert_eq!(actual_q.layers, expected_q.layers);
-        assert_eq!(actual_q.hf_hidden_state_index, expected_q.hf_hidden_state_index);
-        assert_eq!(actual_q.concat_layers, expected_q.concat_layers);
-        assert_eq!(actual_q.pad_multiple, expected_q.pad_multiple);
-        assert_eq!(actual_q.max_length, expected_q.max_length);
-        assert_eq!(actual_q.max_layer, expected_q.max_layer);
-        assert_eq!(actual_q.add_special_tokens, expected_q.add_special_tokens);
-        assert_eq!(actual_q.parse_special, expected_q.parse_special);
 
         // Retired `attention_backend`, retired `keep_unchanged`, and unknown fields fail loudly.
         assert!(
@@ -3365,9 +2822,8 @@ mod tests {
             .validate_package_interface("flux2", &builtin.interface_value())
             .expect("real built-in flux-2 cozy.package/1 manifest must validate cleanly");
 
-        // 1. FLUX.2 Dev (`turbo: true` default): pre_encode_query matches Dev Mistral-Small-3.2,
-        //    activates `turbo_lora`, preserves `edit_frame` without emitting `"ignored"`, and
-        //    emits `"ignored"` for `lora_mode`.
+        // 1. FLUX.2 Dev (`turbo: true` default): activates `turbo_lora`, preserves `edit_frame`
+        //    without emitting `"ignored"`, and emits `"ignored"` for `lora_mode`.
         let dev_meta = HostPrepareMeta {
             application: "flux_2:app",
             variant_name: "flux-2-dev",
@@ -3408,23 +2864,6 @@ mod tests {
                 .any(|a| a["field"] == "edit_frame"),
             "flux-2 must consume edit_frame, never strip it as ignored"
         );
-        let expected_dev_q = LlmHiddenStateQuery::flux2(
-            "a lantern on a wooden pier",
-            crate::llm_client::Flux2EncoderProfile::Dev,
-        );
-        let actual_dev_q = dev_prep
-            .pre_encode_query
-            .as_ref()
-            .expect("flux-2 dev pre_encode_query must be populated");
-        assert_eq!(actual_dev_q.prompt, expected_dev_q.prompt);
-        assert_eq!(actual_dev_q.layers, expected_dev_q.layers);
-        assert_eq!(actual_dev_q.max_layer, expected_dev_q.max_layer);
-        assert_eq!(
-            actual_dev_q.expected_hidden_dim,
-            expected_dev_q.expected_hidden_dim
-        );
-        assert_eq!(actual_dev_q.max_length, expected_dev_q.max_length);
-
         // 2. FLUX.2 Dev (`turbo: false`) & Klein 9B do NOT activate `turbo_lora`.
         let dev_base = host
             .prepare_request(
@@ -3448,18 +2887,6 @@ mod tests {
             .prepare_request("flux2", "generate", &json!({"prompt": "a cabin"}), &klein_meta)
             .unwrap();
         assert!(!klein_prep.invocation.lora_activations.contains_key("turbo_lora"));
-        let expected_klein_q = LlmHiddenStateQuery::flux2(
-            "a cabin",
-            crate::llm_client::Flux2EncoderProfile::Klein9B,
-        );
-        let actual_klein_q = klein_prep.pre_encode_query.as_ref().unwrap();
-        assert_eq!(actual_klein_q.prompt, expected_klein_q.prompt);
-        assert_eq!(actual_klein_q.layers, expected_klein_q.layers);
-        assert_eq!(actual_klein_q.max_layer, expected_klein_q.max_layer);
-        assert_eq!(
-            actual_klein_q.expected_hidden_dim,
-            expected_klein_q.expected_hidden_dim
-        );
 
         // 3. Retired `keep_unchanged` and unknown fields fail loudly.
         let retired = host
@@ -3549,8 +2976,7 @@ mod tests {
             encode_only: false,
         };
 
-        // 1. Plain T2I: zero companion LoRA activations, strips `edit_frame` with `"ignored"`,
-        //    and populates `pre_encode_query` matching `LlmHiddenStateQuery::moss_image_qwen35`.
+        // 1. Plain T2I: zero companion LoRA activations, strips `edit_frame` with `"ignored"`.
         let t2i = host
             .prepare_request(
                 "moss-image",
@@ -3570,21 +2996,6 @@ mod tests {
                 .iter()
                 .any(|a| a["field"] == "edit_frame" && a["kind"] == "ignored")
         );
-        let expected_q = LlmHiddenStateQuery::moss_image_qwen35(
-            "a quiet mountain temple at dawn",
-            Some(4096),
-        );
-        let actual_q = t2i
-            .pre_encode_query
-            .as_ref()
-            .expect("moss-image T2I pre_encode_query must be populated");
-        assert_eq!(actual_q.prompt, expected_q.prompt);
-        assert_eq!(actual_q.layers, expected_q.layers);
-        assert_eq!(actual_q.add_special_tokens, expected_q.add_special_tokens);
-        assert_eq!(actual_q.parse_special, expected_q.parse_special);
-        assert_eq!(actual_q.max_length, expected_q.max_length);
-        assert_eq!(actual_q.expected_hidden_dim, expected_q.expected_hidden_dim);
-
         // 2. Edit entrypoint activates `edit_lora` at strength 1.0 when reference images are given.
         let hex = "c".repeat(64);
         let mut edit_call = host
@@ -3711,35 +3122,6 @@ mod tests {
                 });
         }
 
-        // Verify Hy-Nomas & Anima `TextEncodeRequest` -> `LlmHiddenStateQuery` parity.
-        let hn_req = hy_nomas::hy_nomas_text_encode_request("A mountain lake", 0, Some(3584));
-        let hn_q = text_encode_request_to_llm_query(&hn_req);
-        let hn_expected = LlmHiddenStateQuery::hy_nomas("A mountain lake", 0, Some(3584));
-        assert_eq!(hn_q.prompt, hn_expected.prompt);
-        assert_eq!(hn_q.layers, hn_expected.layers);
-        assert_eq!(hn_q.max_layer, hn_expected.max_layer);
-        assert_eq!(hn_q.drop_idx, hn_expected.drop_idx);
-        assert_eq!(hn_q.max_length, hn_expected.max_length);
-        assert_eq!(hn_q.include_final_norm, hn_expected.include_final_norm);
-        assert_eq!(hn_q.hf_hidden_state_index, hn_expected.hf_hidden_state_index);
-
-        let an_req = anima::anima_text_encode_request("1girl, sakura", Some(1024));
-        let an_q = text_encode_request_to_llm_query(&an_req);
-        let an_expected = LlmHiddenStateQuery::anima_qwen3("1girl, sakura", Some(1024));
-        assert_eq!(an_q.prompt, an_expected.prompt);
-        assert_eq!(an_q.include_final_norm, an_expected.include_final_norm);
-        assert_eq!(an_q.add_special_tokens, an_expected.add_special_tokens);
-        assert_eq!(an_q.parse_special, an_expected.parse_special);
-        assert_eq!(an_q.max_length, an_expected.max_length);
-
-        // Verify `empty_prompt_zeros` returns `[1, D]` BF16 zeros without hitting cozy-llama.
-        let te = LlmClientTextEncoder::new(LlmClientConfig::default(), None, None, "Anima");
-        let empty_out = te
-            .encode(&anima::anima_text_encode_request("", Some(32)))
-            .unwrap();
-        assert_eq!(empty_out.shape, vec![1, 32]);
-        assert!(empty_out.to_bf16_bytes().iter().all(|&b| b == 0));
-
         // Verify retired fields are refused across Hunyuan-Image-3 and Anima.
         let meta = HostPrepareMeta {
             application: "test:app",
@@ -3827,7 +3209,6 @@ mod tests {
             )
             .expect("minimax-h3 T2VA prepare_request must succeed");
         assert_eq!(h3_t2va.profile, InferenceProfile::Fast);
-        assert!(h3_t2va.pre_encode_query.is_some());
         assert_eq!(
             h3_t2va.invocation.variant_override.as_deref(),
             Some("minimax-h3-fl2va")
@@ -3870,7 +3251,6 @@ mod tests {
             )
             .expect("orbit prepare_request via minimax-h3 plugin must succeed");
         assert_eq!(orbit_prep.entrypoint, "orbit");
-        assert!(orbit_prep.pre_encode_query.is_none());
         assert_eq!(
             orbit_prep.invocation.variant_override.as_deref(),
             Some("minimax-h3-ref2va")
@@ -3929,12 +3309,6 @@ mod tests {
             .expect("p-h3-image prepare_request with edit_frame must succeed");
         assert_eq!(ph3_prep.profile, InferenceProfile::Quality);
         assert!(!ph3_prep.adjustments.iter().any(|a| a["field"] == "edit_frame"));
-        let ph3_q = ph3_prep
-            .pre_encode_query
-            .as_ref()
-            .expect("p-h3-image T2I pre_encode_query must be populated");
-        assert!(ph3_q.include_final_norm, "p-h3-image must preserve include_final_norm=true");
-        assert_eq!(ph3_q.layers, vec![12, 18, 24, 30]);
         assert!(
             host.prepare_request(
                 "p-h3-image",
@@ -4128,122 +3502,6 @@ mod tests {
             host.resolve_prepared_inputs("orbit", &mut orbit_call, &BTreeMap::new()),
             Err(ResolvePreparedError::NotStaged(_))
         ));
-    }
-
-    #[test]
-    fn h3_llm_devices_disjoint_overlap_gate() {
-        assert!(!llm_devices_disjoint_from_cuda_ordinal("", 0));
-        assert!(!llm_devices_disjoint_from_cuda_ordinal("   ", 0));
-        assert!(!llm_devices_disjoint_from_cuda_ordinal("cuda:0", 0));
-        assert!(!llm_devices_disjoint_from_cuda_ordinal("cuda", 0));
-        assert!(!llm_devices_disjoint_from_cuda_ordinal("0", 0));
-        assert!(!llm_devices_disjoint_from_cuda_ordinal("cuda:1,cuda:0", 0));
-        assert!(!llm_devices_disjoint_from_cuda_ordinal("unknown", 0));
-
-        assert!(llm_devices_disjoint_from_cuda_ordinal("cpu", 0));
-        assert!(llm_devices_disjoint_from_cuda_ordinal("metal", 0));
-        assert!(llm_devices_disjoint_from_cuda_ordinal("metal:0", 0));
-        assert!(llm_devices_disjoint_from_cuda_ordinal("cuda:1", 0));
-        assert!(llm_devices_disjoint_from_cuda_ordinal("cuda", 1));
-        assert!(llm_devices_disjoint_from_cuda_ordinal("cuda:1,cuda:2", 0));
-        assert!(llm_devices_disjoint_from_cuda_ordinal("1", 0));
-    }
-
-    #[test]
-    fn ph3_32gb_te_coresidency_and_reclaim_policy() {
-        let mib = 1024u64 * 1024;
-        let gib = 1024 * mib;
-
-        // Co-residency on 32 GB RTX 5090 (`32_607 MiB`): P-H3-Image (19 GiB DiT + 1.1 GiB VAE +
-        // 0.2 GiB activations = 20.3 GiB) + Qwen3-VL-4B (4.6 GiB weights / 6.5 GiB live NVML)
-        // MUST stay co-resident on 32 GB even with 1.3 GiB live free, and MUST reclaim on 24 GB!
-        let total_5090 = 32_607 * mib;
-        let total_4090 = 24 * gib;
-        let ph3_verified_peak = 20_787 * mib; // ~20.3 GiB (19 GiB DiT + 1.1 GiB VAE + 0.2 GiB act)
-        let ph3_weights = 20_582 * mib; // ~20.1 GiB
-        let post_te_5090 =
-            crate::server::post_te_required_headroom_bytes(ph3_verified_peak, ph3_weights, total_5090);
-        assert!(
-            post_te_5090 <= ph3_verified_peak + gib,
-            "post-TE headroom must use lean <= 1 GiB margin, got {} MiB",
-            post_te_5090 / mib
-        );
-        let te_4b_weights = 4_710 * mib; // 4.6 GiB
-        let te_4b_nvml = 6_656 * mib; // 6.5 GiB including KV/compute/ctx
-        assert!(
-            !crate::llm_client::should_reclaim_te_after_encode(
-                post_te_5090,
-                te_4b_weights,
-                total_5090,
-                Some(3_500 * mib),
-                ph3_weights,
-            ),
-            "P-H3-Image (19 GB) + Qwen3-VL-4B (4.6 GB) MUST stay co-resident on 32 GB RTX 5090"
-        );
-        assert!(
-            !crate::llm_client::should_reclaim_te_after_encode(
-                post_te_5090,
-                te_4b_nvml,
-                total_5090,
-                Some(1_331 * mib),
-                ph3_verified_peak,
-            ),
-            "P-H3-Image + Qwen3-VL-4B (6.5 GiB NVML) MUST stay co-resident on 32 GB even at 1.3 GiB live free"
-        );
-        let post_te_4090 =
-            crate::server::post_te_required_headroom_bytes(ph3_verified_peak, ph3_weights, total_4090);
-        assert!(
-            crate::llm_client::should_reclaim_te_after_encode(
-                post_te_4090,
-                te_4b_weights,
-                total_4090,
-                Some(1_500 * mib),
-                ph3_weights,
-            ),
-            "P-H3-Image (20.3 GiB) + Qwen3-VL-4B (4.6 GiB) MUST reclaim TE on tight 24 GB RTX 4090"
-        );
-
-        // `should_preserve_matching_te`: cold invoke MUST NOT preserve TE when `te_vram == 0`
-        // (unknown footprint), MUST preserve on 32 GB when authoritative TE + model fits, and
-        // MUST reclaim on 24 GB cold when TE + model does not fit!
-        assert!(
-            !crate::server::should_preserve_matching_te(true, false, post_te_5090, 0, total_5090),
-            "cold invoke with te_vram == 0 must not blindly preserve TE"
-        );
-        assert!(
-            crate::server::should_preserve_matching_te(
-                true,
-                false,
-                post_te_5090,
-                te_4b_nvml,
-                total_5090
-            ),
-            "cold invoke on 32 GB must preserve matching Qwen3-VL-4B when model + TE fits"
-        );
-        assert!(
-            !crate::server::should_preserve_matching_te(
-                true,
-                false,
-                post_te_4090,
-                te_4b_weights,
-                total_4090
-            ),
-            "cold invoke on 24 GB must not preserve matching TE when model + TE exceeds usable VRAM"
-        );
-        assert!(
-            !crate::server::should_preserve_matching_te(
-                false,
-                true,
-                post_te_5090,
-                te_4b_weights,
-                total_5090
-            ),
-            "non-matching TE must never be preserved"
-        );
-        assert!(
-            crate::server::should_preserve_matching_te(true, true, post_te_5090, 0, total_5090),
-            "warm GPU-resident incoming model may preserve matching TE until post-TE reclaim check"
-        );
     }
 
     #[test]

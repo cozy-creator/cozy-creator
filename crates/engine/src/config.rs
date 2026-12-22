@@ -67,8 +67,6 @@ pub(crate) struct Config {
     pub warnings: Vec<String>,
     /// Tests only: recorded GPU readings every call reads (`machine.gpu_samples`, when `dev = true`).
     pub gpu_samples: Option<PathBuf>,
-    /// Configured TensorHub origin (for `GET /v1/software` Strassen version lookup on local GPU boot).
-    pub hub_url: String,
     /// Top-level `dev = true`: unhides dev-only config keys and features.
     pub dev: bool,
     /// Dev-only opt-in (`dev = true` and `machine.cuda_graph_replay_audit = true`): executors audit
@@ -118,7 +116,6 @@ pub(crate) fn for_local(home: &platform::paths::Home, config: &shared::Config) -
         grant,
         warnings: Vec::new(),
         gpu_samples: config.dev.then(|| machine.gpu_samples.clone()).flatten(),
-        hub_url: config.hub_url.as_str().to_owned(),
         dev: config.dev,
         cuda_graph_replay_audit: config.dev && machine.cuda_graph_replay_audit,
         vault_enabled: machine.vault_enabled,
@@ -141,7 +138,6 @@ pub(crate) fn reread(config: &mut Config) -> io::Result<()> {
     config.mode = mode(config.grant.lifetime, &loaded.config.machine);
     config.display_pace = display_pace(config.mode, &loaded.config.machine);
     config.gpu_samples = loaded.config.dev.then(|| loaded.config.machine.gpu_samples.clone()).flatten();
-    config.hub_url = loaded.config.hub_url.as_str().to_owned();
     config.dev = loaded.config.dev;
     config.cuda_graph_replay_audit =
         loaded.config.dev && loaded.config.machine.cuda_graph_replay_audit;
@@ -211,7 +207,6 @@ fn from_loaded(
         grant,
         warnings,
         gpu_samples: loaded.config.dev.then(|| machine.gpu_samples.clone()).flatten(),
-        hub_url: loaded.config.hub_url.as_str().to_owned(),
         dev: loaded.config.dev,
         cuda_graph_replay_audit: loaded.config.dev && machine.cuda_graph_replay_audit,
         vault_enabled: !rental && machine.vault_enabled,

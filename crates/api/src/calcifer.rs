@@ -2558,7 +2558,7 @@ pub enum LogEvent {
 pub struct MachineUpdate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<Component>,
-    /// Zero-Python Strassen runtime binaries/bundle (`strassen-v*`/`strassen-rc-*` release tag or dev build).
+    /// Strassen sidecars: a dev build from this computer (sidecar file or bundle); release tags are no longer published.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strassen: Option<Component>,
     /// Development only: the most of each GPU's memory the machine uses, in bytes; 0 lifts it.
