@@ -93,6 +93,13 @@ pub enum SlotMountKind {
         preferred_components: Vec<String>,
         fallback_from_primary: bool,
     },
+    /// Mount a Qwen-Image VAE (`AutoencoderKLQwenImage21` / `AutoencoderKLQwenImage`) via
+    /// `strassen-components::vae::mount_qwen_image_vae_bf16`, storing its `QwenImage21VaeConfig`
+    /// JSON for `req.config(slot_name)`.
+    QwenImageVae {
+        preferred_components: Vec<String>,
+        fallback_from_primary: bool,
+    },
     /// Mount a qualified native `strassen-llm` text encoder (`Qwen3` / `Qwen3-VL` / `Qwen3.5`)
     /// from either TensorFS `.cozytensors` or standalone `.gguf` (+ sibling `mmproj*.gguf`).
     /// When `max_layers` is set, clamps the mounted slot config depth (`config_json_with_depth`).

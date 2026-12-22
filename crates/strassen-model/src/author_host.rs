@@ -34,7 +34,8 @@ use strassen::exec::{
 use strassen::prelude::{DType, HostImage, Image, Images, Request, TensorDesc};
 use strassen::tokenizer::Tokenizer;
 use strassen_components::vae::autoencoder_kl_net::mount_autoencoder_kl_slot;
-use strassen_media::image::decode_image_file_rgb;
+use strassen_components::vae::{QwenImage21VaeConfig, mount_qwen_image_vae_bf16};
+use strassen_media::image::decode_image_file_rgba;
 
 use crate::ctx::RunCtx;
 use crate::entrypoint_pkg::{
@@ -508,19 +509,39 @@ pub fn mount_hf_llm_checkpoint_slot(
     Some((cfg_bytes, tok))
 }
 
-/// High-water per-request VRAM sampler (`S5`) recording true peak live device usage across
-/// stage transitions, sampling steps, and planned graph execution.
-struct RequestVramTelemetry {
-    engine: Arc<Engine>,
-    peak_used_bytes: AtomicU64,
+/// Structured high-water VRAM telemetry recorded across a [`HostAuthorSession`] request (`S5`).
+///
+/// Explicitly separates highest sampled live VRAM across stage/step boundaries, peak planned VRAM,
+/// post-settle end residency, and configured VRAM cap alongside sampling provenance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub struct RequestVramTelemetry {
+    pub peak_vram_bytes: u64,
+    pub peak_plan_vram_bytes: u64,
+    pub end_residency_bytes: u64,
+    pub vram_cap_bytes: Option<u64>,
+    pub sample_count: u64,
+    pub sample_source: &'static str,
+    pub sample_interval: &'static str,
 }
 
-impl RequestVramTelemetry {
+/// High-water per-request VRAM sampler (`S5`) recording peak live device usage across
+/// stage transitions, sampling steps, pre-settle, and post-settle boundaries.
+struct LiveVramSampler {
+    engine: Arc<Engine>,
+    peak_used_bytes: AtomicU64,
+    sample_count: AtomicU64,
+}
+
+impl LiveVramSampler {
     fn new(engine: Arc<Engine>) -> Self {
-        let initial = engine.mem_info().map_or(0, |(used, _)| used);
+        let (initial, count) = match engine.mem_info() {
+            Some((used, _)) => (used, 1),
+            None => (0, 0),
+        };
         Self {
             engine,
             peak_used_bytes: AtomicU64::new(initial),
+            sample_count: AtomicU64::new(count),
         }
     }
 
@@ -528,13 +549,44 @@ impl RequestVramTelemetry {
     fn sample(&self) {
         if let Some((used, _)) = self.engine.mem_info() {
             self.peak_used_bytes.fetch_max(used, Ordering::Relaxed);
+            self.sample_count.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    #[inline]
-    fn peak_bytes(&self, plan_peak: u64) -> u64 {
-        self.sample();
-        self.peak_used_bytes.load(Ordering::Relaxed).max(plan_peak)
+    fn finalize(
+        &self,
+        peak_plan_vram_bytes: u64,
+        pre_settle_backend_bytes: u64,
+        end_backend_bytes: u64,
+        vram_cap_bytes: Option<u64>,
+    ) -> RequestVramTelemetry {
+        let sampled_peak = self.peak_used_bytes.load(Ordering::Relaxed);
+        let sample_count = self.sample_count.load(Ordering::Relaxed);
+        let end_driver_used = self.engine.mem_info().map(|(used, _)| used);
+        let (peak_vram_bytes, end_residency_bytes, sample_source) = match end_driver_used {
+            Some(end_used) => (
+                sampled_peak
+                    .max(end_used)
+                    .max(peak_plan_vram_bytes)
+                    .max(pre_settle_backend_bytes),
+                end_used,
+                "engine.mem_info+plan_high_water",
+            ),
+            None => (
+                peak_plan_vram_bytes.max(pre_settle_backend_bytes),
+                end_backend_bytes,
+                "author_session.plan_and_backend",
+            ),
+        };
+        RequestVramTelemetry {
+            peak_vram_bytes,
+            peak_plan_vram_bytes,
+            end_residency_bytes,
+            vram_cap_bytes,
+            sample_count,
+            sample_source,
+            sample_interval: "request_start,every_stage_and_step,pre_settle,post_settle",
+        }
     }
 }
 
@@ -652,8 +704,10 @@ pub struct HostAuthorSession {
     /// new session with no adapters on a reused store ALWAYS clears prior overlays & invalidates
     /// backend bindings; `cr-444` P0-1).
     active_adapter_fingerprint: Option<[u8; 32]>,
+    active_companion_slices_fingerprint: Option<[u8; 32]>,
     text_encode_template: Option<TextEncodeRequest>,
     text_backend_id: String,
+    last_vram_telemetry: RequestVramTelemetry,
 }
 
 impl HostAuthorSession {
@@ -708,8 +762,71 @@ impl HostAuthorSession {
             role_adapters: BTreeMap::new(),
             next_request_id: 1,
             active_adapter_fingerprint: Some([0u8; 32]),
+            active_companion_slices_fingerprint: Some([0u8; 32]),
             text_encode_template: None,
             text_backend_id: "run-ctx-text-encoder".to_owned(),
+            last_vram_telemetry: RequestVramTelemetry::default(),
+        })
+    }
+
+    /// Open a CPU-backed [`HostAuthorSession`] with an optional synthetic VRAM cap for
+    /// deterministic in-memory unit tests in model crates (production entrypoints MUST call
+    /// [`Self::open`] / [`Self::open_for_session`]).
+    #[doc(hidden)]
+    pub fn open_for_cpu_test(
+        engine: Arc<Engine>,
+        vram_cap_bytes: Option<u64>,
+        store: Arc<CheckpointWeightStore>,
+    ) -> Result<Self> {
+        let cap = vram_cap_bytes.filter(|&b| b > 0);
+        let config = LiveBackendConfig {
+            enable_cuda_graphs: false,
+            oom_limit_bytes: cap,
+        };
+        let mut backend = LiveExecBackend::with_config(Arc::clone(&engine), config);
+        backend.set_pinned_dma_config(PinnedDmaConfig::default());
+        backend.set_retain_pinned_within_budget(true);
+        store.clear_adapters();
+        let baked_cache = Arc::new(BakedWeightCache::default());
+        store.attach_baked_cache(Arc::clone(&baked_cache), Some(Arc::clone(&engine)));
+        let usable = cap.unwrap_or(CPU_TEST_DEFAULT_BUDGET_BYTES);
+        let budget = HardwareBudget {
+            usable_vram_bytes: usable,
+            vram_cap_bytes: cap,
+            pcie_h2d_gbps: UNMEASURED_PCIE_H2D_GBPS,
+            steps: 1,
+            block_compute_ms_hint: UNMEASURED_BLOCK_COMPUTE_MS,
+        };
+        let spec = RequestSpec::new(1, OperationId::new("strassen", "cpu_test"), budget);
+        let mut session = AuthorSession::with_backend(backend, spec);
+        session.rebind_weights(Arc::clone(&store));
+        let session = Arc::new(Mutex::new(session));
+
+        let mut text_encoder_roles = BTreeSet::new();
+        text_encoder_roles.insert(DEFAULT_TEXT_ROLE.to_owned());
+
+        Ok(Self {
+            #[cfg(feature = "cuda")]
+            _reclaim_guard: None,
+            engine,
+            session,
+            store,
+            artifacts: Arc::new(Mutex::new(ArtifactStore::new())),
+            baked_cache,
+            default_slot: WeightSlot::DEFAULT.to_owned(),
+            text_encoder_roles,
+            custom_text_roles: BTreeMap::new(),
+            native_text_encoders: BTreeMap::new(),
+            slot_configs: BTreeMap::new(),
+            tokenizers: BTreeMap::new(),
+            declared_roles: BTreeSet::new(),
+            role_adapters: BTreeMap::new(),
+            next_request_id: 1,
+            active_adapter_fingerprint: Some([0u8; 32]),
+            active_companion_slices_fingerprint: Some([0u8; 32]),
+            text_encode_template: None,
+            text_backend_id: "run-ctx-text-encoder".to_owned(),
+            last_vram_telemetry: RequestVramTelemetry::default(),
         })
     }
 
@@ -789,8 +906,10 @@ impl HostAuthorSession {
             role_adapters: BTreeMap::new(),
             next_request_id: 1,
             active_adapter_fingerprint: Some([0u8; 32]),
+            active_companion_slices_fingerprint: Some([0u8; 32]),
             text_encode_template: None,
             text_backend_id: "run-ctx-text-encoder".to_owned(),
+            last_vram_telemetry: RequestVramTelemetry::default(),
         })
     }
 
@@ -846,15 +965,83 @@ impl HostAuthorSession {
 
     /// Atomically replace the active adapter stack on this session's weight store.
     pub fn set_adapter_stack(&mut self, stack: Vec<(String, AdapterOverlay)>) -> Result<u64> {
-        let digest = self
-            .store
-            .set_adapter_stack(stack)
-            .map_err(map_author_error)?;
+        self.set_adapter_stack_with_dim0_slices(stack, None)
+    }
+
+    /// Atomically replace the named adapter stack together with optional dim-0 slice overrides on a
+    /// companion weight slot (e.g. Fun-Acc PDD per-step heads). Validation and rollback cover
+    /// adapters, companion slot overrides, slot membership, per-slot revisions, and store revision
+    /// together as one transaction (`§1.5`).
+    pub fn set_adapter_stack_with_dim0_slices(
+        &mut self,
+        stack: Vec<(String, AdapterOverlay)>,
+        slot_slices: Option<(&str, &str, Option<&HostTensor>)>,
+    ) -> Result<u64> {
+        let res = self
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_adapter_stack_with_dim0_slices(stack, slot_slices)
+            .map_err(map_author_error);
+        if res.is_ok() {
+            self.active_adapter_fingerprint = None;
+            self.active_companion_slices_fingerprint = None;
+        }
+        res
+    }
+
+    /// Atomically synchronize a runtime [`LoraSet`] together with optional companion dim-0 slice
+    /// overrides (e.g. Fun-Acc PDD heads) and companion slot config JSON on this warm session.
+    ///
+    /// On validation or GPU prebake failure, rolls back adapters, companion slot overrides, slot
+    /// membership, per-slot revisions, and store revision atomically while leaving `slot_configs`
+    /// and cached fingerprints untouched. On success, records `active_adapter_fingerprint` so
+    /// subsequent `run_request_configured` calls with the same `ctx.loras()` are zero-cost no-ops.
+    pub fn sync_loras_with_dim0_slices(
+        &mut self,
+        loras: &Arc<LoraSet>,
+        slot_slices: Option<(&str, &str, Option<&HostTensor>)>,
+        slot_config: Option<(&str, Option<serde_json::Value>)>,
+    ) -> Result<bool> {
+        let incoming_lora_fp = compute_lora_set_digest(loras);
+        let incoming_slices_fp = compute_companion_slices_digest(slot_slices, slot_config.as_ref());
+        if self.active_adapter_fingerprint == Some(incoming_lora_fp)
+            && self.active_companion_slices_fingerprint == Some(incoming_slices_fp)
+        {
+            return Ok(false);
+        }
+
+        let is_empty = loras.is_empty() || incoming_lora_fp == [0u8; 32];
+        let stack = if is_empty {
+            Vec::new()
+        } else {
+            vec![(
+                CTX_LORA_ADAPTER_NAME.to_owned(),
+                AdapterOverlay::from_lora_set(Arc::clone(loras)),
+            )]
+        };
+
         self.session
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .rebind_weights(Arc::clone(&self.store));
-        Ok(digest)
+            .set_adapter_stack_with_dim0_slices(stack, slot_slices)
+            .map_err(map_author_error)?;
+
+        if let Some((slot_name, maybe_cfg)) = slot_config {
+            match maybe_cfg {
+                Some(cfg_val) => {
+                    self.declared_roles.insert(slot_name.to_owned());
+                    self.slot_configs.insert(slot_name.to_owned(), cfg_val);
+                }
+                None => {
+                    self.declared_roles.remove(slot_name);
+                    self.slot_configs.remove(slot_name);
+                }
+            }
+        }
+        self.active_adapter_fingerprint = Some(incoming_lora_fp);
+        self.active_companion_slices_fingerprint = Some(incoming_slices_fp);
+        Ok(true)
     }
 
     /// Execute a declarative [`EntrypointMountPlan`] against `weights`, mounting checkpoints,
@@ -980,6 +1167,62 @@ impl HostAuthorSession {
                     })?;
                     let vae_cfg_json = serde_json::to_value(&vae_cfg).map_err(|e| {
                         ModelError::Weights(format!("serialize VAE config: {e}"))
+                    })?;
+                    self.declared_roles.insert(slot.slot_name.clone());
+                    self.slot_configs
+                        .insert(slot.slot_name.clone(), vae_cfg_json);
+                }
+                SlotMountKind::QwenImageVae {
+                    preferred_components,
+                    fallback_from_primary,
+                } => {
+                    let ckpt_opt = resolve_ckpt().or_else(|| {
+                        (*fallback_from_primary)
+                            .then(|| {
+                                weights
+                                    .checkpoint("transformer")
+                                    .or_else(|| weights.checkpoint("model"))
+                            })
+                            .flatten()
+                    });
+                    let Some(ckpt) = ckpt_opt else {
+                        if slot.required {
+                            return Err(ModelError::Weights(format!(
+                                "missing required Qwen-Image VAE checkpoint slot `{}`",
+                                slot.weight_slot
+                            )));
+                        }
+                        continue;
+                    };
+                    let comp_name = preferred_components
+                        .iter()
+                        .find(|c| ckpt.header().component(c).is_some())
+                        .map(String::as_str)
+                        .or_else(|| {
+                            weights
+                                .component_name(&slot.weight_slot)
+                                .filter(|c| ckpt.header().component(c).is_some())
+                        })
+                        .unwrap_or("vae");
+                    let vae_cfg = ckpt
+                        .component(comp_name)
+                        .ok()
+                        .and_then(|c| QwenImage21VaeConfig::from_component(c).ok())
+                        .unwrap_or_else(QwenImage21VaeConfig::qwen_image_21);
+                    mount_qwen_image_vae_bf16(
+                        &self.store,
+                        &slot.slot_name,
+                        Arc::clone(ckpt),
+                        comp_name,
+                    )
+                    .map_err(|e| {
+                        ModelError::Weights(format!(
+                            "mount Qwen-Image VAE slot `{}`: {e}",
+                            slot.slot_name
+                        ))
+                    })?;
+                    let vae_cfg_json = serde_json::to_value(&vae_cfg).map_err(|e| {
+                        ModelError::Weights(format!("serialize Qwen-Image VAE config: {e}"))
                     })?;
                     self.declared_roles.insert(slot.slot_name.clone());
                     self.slot_configs
@@ -1143,8 +1386,10 @@ impl HostAuthorSession {
             role_adapters: BTreeMap::new(),
             next_request_id: 1,
             active_adapter_fingerprint: None,
+            active_companion_slices_fingerprint: None,
             text_encode_template: None,
             text_backend_id: "run-ctx-text-encoder".to_owned(),
+            last_vram_telemetry: RequestVramTelemetry::default(),
         };
         let _ = host.sync_ctx_loras(ctx)?;
         let _ = host.try_mount_native_text_encoder_from_ctx(ctx, DEFAULT_TEXT_ROLE);
@@ -1467,9 +1712,10 @@ impl HostAuthorSession {
     ) -> Result<(serde_json::Value, u64)> {
         let _artifact_cleanup = ArtifactCleanupGuard::arm(Arc::clone(&self.artifacts));
 
-        // 1. Stage declared reference / input media into ArtifactStore ONCE under their exact IDs.
+        // 1. Stage declared reference / input media into ArtifactStore ONCE under their exact IDs
+        //    preserving RGBA8 alpha channels (opaque inputs have A=255 and `.to_rgb8()` strips A).
         for staged in &hints.staged_media {
-            let (width, height, rgb) = decode_image_file_rgb(&staged.path).map_err(|e| {
+            let (width, height, rgba) = decode_image_file_rgba(&staged.path).map_err(|e| {
                 ModelError::Execution(format!(
                     "decode staged image `{}` ({}): {e}",
                     staged.artifact_id,
@@ -1478,7 +1724,7 @@ impl HostAuthorSession {
             })?;
             let raw_bytes = std::fs::read(&staged.path).unwrap_or_default();
             let host_img =
-                HostImage::from_rgb8(width, height, rgb).map_err(map_author_error)?;
+                HostImage::from_rgba8(width, height, rgba).map_err(map_author_error)?;
             self.artifacts
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1542,10 +1788,14 @@ impl HostAuthorSession {
             },
         )?;
 
-        // 4. Merge output metadata + high-water peak VRAM onto RunCtx.
+        // 4. Merge output metadata + high-water peak VRAM & structured VRAM telemetry onto RunCtx.
         {
             let rm = ctx.run_meta_mut();
             rm.peak_vram_bytes = rm.peak_vram_bytes.max(peak_vram_bytes);
+            if let Ok(vram_json) = serde_json::to_value(self.last_vram_telemetry) {
+                rm.extra_doc_fields
+                    .insert("vram_telemetry".into(), vram_json);
+            }
             for (k, v) in output_meta {
                 rm.extra_doc_fields.insert(k, v);
             }
@@ -1691,13 +1941,14 @@ impl HostAuthorSession {
         let adapter_switched = self.sync_ctx_loras(ctx)?;
 
         let engine = Arc::clone(ctx.engine());
-        let vram_telemetry = Arc::new(RequestVramTelemetry::new(Arc::clone(&engine)));
+        let vram_sampler = Arc::new(LiveVramSampler::new(Arc::clone(&engine)));
         let vram_cap_bytes = resolve_vram_cap(ctx);
         let cancel_flag = Arc::clone(ctx.cancellation());
         let cancel_token = ctx.cancel_token();
         let child_dispatcher = ctx.child_dispatcher().cloned();
         let wait_permit = ctx.wait_permit().cloned();
         let yield_gate = ctx.yield_gate().cloned();
+        let _yield_loop_guard = yield_gate.as_ref().map(|g| g.enter_loop());
         let process_group = ctx.process_group().cloned();
         let raw_request_id = ctx.invoke_meta().request_id.clone();
         let op_label = operation_label_from_ctx(ctx);
@@ -1736,7 +1987,7 @@ impl HostAuthorSession {
         let role_adapters = self.role_adapters.clone();
         let artifacts = Arc::clone(&self.artifacts);
 
-        let (res, output_meta, plan_peak_vram) = {
+        let (res, output_meta, plan_peak_vram, pre_settle_backend_bytes, end_backend_bytes) = {
             let mut sess_guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
             {
                 let backend = sess_guard.backend_mut();
@@ -1750,8 +2001,8 @@ impl HostAuthorSession {
             let wants_previews = sink.wants_previews();
             let sink_cell = RefCell::new((sink, 0usize, 0usize, String::new()));
             let sink_ref = &sink_cell;
-            let vram_stage = Arc::clone(&vram_telemetry);
-            let vram_prog = Arc::clone(&vram_telemetry);
+            let vram_stage = Arc::clone(&vram_sampler);
+            let vram_prog = Arc::clone(&vram_sampler);
 
             let mut host = SessionRequestHost::new(&mut sess_guard)
                 .with_default_slot(default_slot)
@@ -1836,20 +2087,35 @@ impl HostAuthorSession {
             let out = strassen::exec::with_request_cancellation(cancel_flag, || {
                 with_request(&mut host, |req| block_on(f(req, env)))
             });
-            vram_telemetry.sample();
+            vram_sampler.sample();
             let meta = host.take_output_meta();
             let plan_peak = host.peak_plan_vram_bytes();
             drop(host);
+
+            let pre_settle_backend = sess_guard
+                .backend()
+                .resident_pinned_bytes()
+                .saturating_add(sess_guard.backend().allocated_arena_bytes() as u64);
 
             if out.is_ok() {
                 sess_guard.settle_request_keep_warm();
             } else {
                 sess_guard.drain_ephemeral_keep_pinned();
             }
-            (out, meta, plan_peak)
+            let end_backend = sess_guard
+                .backend()
+                .resident_pinned_bytes()
+                .saturating_add(sess_guard.backend().allocated_arena_bytes() as u64);
+            (out, meta, plan_peak, pre_settle_backend, end_backend)
         };
 
-        let peak_vram = vram_telemetry.peak_bytes(plan_peak_vram);
+        self.last_vram_telemetry = vram_sampler.finalize(
+            plan_peak_vram,
+            pre_settle_backend_bytes,
+            end_backend_bytes,
+            vram_cap_bytes,
+        );
+        let peak_vram = self.last_vram_telemetry.peak_vram_bytes;
 
         if adapter_switched && res.is_err() {
             let _ = self.store.remove_adapter(CTX_LORA_ADAPTER_NAME);
@@ -1861,6 +2127,21 @@ impl HostAuthorSession {
         }
         let val = res.map_err(map_author_error)?;
         Ok((val, output_meta, peak_vram))
+    }
+
+    /// Structured high-water peak VRAM, post-settle end residency, and cap telemetry from the most
+    /// recent request (`S5`).
+    #[inline]
+    pub fn last_request_vram_telemetry(&self) -> RequestVramTelemetry {
+        self.last_vram_telemetry
+    }
+
+    /// Current GPU bytes held by this session's backend (`resident_pinned + allocated_arena`).
+    pub fn resident_gpu_bytes(&self) -> u64 {
+        let sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        sess.backend()
+            .resident_pinned_bytes()
+            .saturating_add(sess.backend().allocated_arena_bytes() as u64)
     }
 
     /// Snapshot of live backend execution telemetry (CUDA Graph captures/replays, DMA bytes, allocs).
@@ -1984,6 +2265,56 @@ impl HostAuthorSession {
         self.active_adapter_fingerprint = Some(incoming_fp);
         Ok(true)
     }
+}
+
+fn compute_companion_slices_digest(
+    slot_slices: Option<(&str, &str, Option<&HostTensor>)>,
+    slot_config: Option<&(&str, Option<serde_json::Value>)>,
+) -> [u8; 32] {
+    let mut h = tensorfs::sha256::Sha256::new();
+    h.update(b"strassen_model.companion_slices/1:");
+    match slot_slices {
+        None => h.update(&[0]),
+        Some((slot, prefix, maybe_tensor)) => {
+            h.update(&[1]);
+            h.update(&(slot.len() as u64).to_le_bytes());
+            h.update(slot.as_bytes());
+            h.update(&(prefix.len() as u64).to_le_bytes());
+            h.update(prefix.as_bytes());
+            match maybe_tensor {
+                None => h.update(&[0]),
+                Some(t) => {
+                    h.update(&[1]);
+                    let dt = format!("{:?}", t.dtype());
+                    h.update(&(dt.len() as u64).to_le_bytes());
+                    h.update(dt.as_bytes());
+                    h.update(&(t.shape().len() as u64).to_le_bytes());
+                    for &dim in t.shape() {
+                        h.update(&(dim as u64).to_le_bytes());
+                    }
+                    h.update(t.bytes());
+                }
+            }
+        }
+    }
+    match slot_config {
+        None => h.update(&[0]),
+        Some((slot, maybe_cfg)) => {
+            h.update(&[1]);
+            h.update(&(slot.len() as u64).to_le_bytes());
+            h.update(slot.as_bytes());
+            match maybe_cfg {
+                None => h.update(&[0]),
+                Some(v) => {
+                    h.update(&[1]);
+                    if let Ok(bytes) = serde_json::to_vec(v) {
+                        h.update(&bytes);
+                    }
+                }
+            }
+        }
+    }
+    h.finish()
 }
 
 #[cfg(test)]

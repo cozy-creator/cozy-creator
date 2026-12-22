@@ -1,6 +1,6 @@
-//! Qwen-Image 2.1 (`QwenImage21Transformer2DModel`) 4 MP DiT built cleanly on the
-//! `strassen::prelude` Developer API, `strassen_model::HostAuthorSession`,
-//! `strassen_llm::qwen3_vl`, and unified `strassen_components::vae::qwen_image_net`.
+//! Qwen-Image 2.1 (`QwenImage21Transformer2DModel`) 4 MP DiT authored purely on
+//! `strassen::prelude::*` `#[entrypoint]` + `req.sample` + `Ops<'g>`, `strassen_llm::qwen3_vl`,
+//! and unified `strassen_components::vae::qwen_image_net` with ZERO `ModelPlugin` / `ModelSession`.
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
@@ -8,25 +8,27 @@
 #![deny(clippy::rest_pat_in_fully_bound_structs)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+pub mod entrypoints;
 pub mod model;
 pub mod pdd;
-pub mod plugin;
 
+pub use entrypoints::{
+    GENERATE, GENERATE_REGISTRATION, GENERATE_TURBO, GENERATE_TURBO_REGISTRATION, IMAGE,
+    IMAGE_REGISTRATION, QWEN2_MAX_REFERENCES, QWEN2_TRANSPARENT_PROMPT_PREFIX,
+    QWEN2_TRANSPARENT_PROMPT_SUFFIX, QWEN2_UPSCALE_MAX_EXTRA_REFERENCES, Qwen2ResolvedLayout,
+    Qwen2ResolvedRef, UPSCALE, UPSCALE_REGISTRATION, calculate_qwen2_reference_dimensions,
+    default_steps, estimate_qwen2_text_tokens, package, qwen_image_2_text_encode_request,
+    qwen2_latent_noise_spec, resolve_qwen_image_2_size, wrap_qwen_image_2_transparent_prompt,
+};
 pub use model::{forward_prefix, forward_step};
 pub use pdd::{
     LoadedComposedAdapters, LoadedPddOverlay, QWEN2_PDD_HEADS_KEY, QWEN2_PDD_SLOT,
     load_composed_view_adapters, load_lora_from_checkpoint, load_pdd_overlay_from_checkpoint,
 };
-pub use plugin::{
-    QWEN2_MAX_REFERENCES, QWEN2_TRANSPARENT_PROMPT_PREFIX, QWEN2_TRANSPARENT_PROMPT_SUFFIX,
-    QWEN2_UPSCALE_MAX_EXTRA_REFERENCES, QwenImage2Plugin, QwenImage2Session,
-    calculate_qwen2_reference_dimensions, default_steps, estimate_qwen2_text_tokens,
-    qwen_image_2_text_encode_request, resolve_qwen_image_2_size,
-    wrap_qwen_image_2_transparent_prompt,
-};
 pub use strassen_components::vae::qwen_image::{
     QWEN2_VAE_SCALE_FACTOR, QwenImage21VaeConfig, postprocess_decoded_nchw_f32,
 };
+pub use strassen_model::{PddPlan, read_pdd_plan};
 
 use serde::{Deserialize, Serialize};
 use strassen::diffusion::quantize_bf16;
@@ -754,43 +756,6 @@ pub fn build_qwen2_schedule(
         precision: strassen::diffusion::FlowMatchPrecision::F64RoundedToF32,
     }
     .sigmas(steps, image_seq_len)
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PddPlan {
-    pub steps: usize,
-    pub sigmas: Vec<f64>,
-    pub heads_shape: [usize; 3],
-}
-
-pub fn read_pdd_plan(raw_json: &[u8]) -> Result<PddPlan> {
-    #[derive(Deserialize)]
-    struct RawPdd {
-        pdd_num_steps: usize,
-        #[serde(default = "default_one")]
-        pdd_block_size: usize,
-        pdd_sigmas: Vec<f64>,
-    }
-    fn default_one() -> usize {
-        1
-    }
-    let parsed: RawPdd = serde_json::from_slice(raw_json)?;
-    if parsed.pdd_num_steps == 0
-        || parsed.pdd_sigmas.len() != parsed.pdd_num_steps + 1
-        || parsed.pdd_block_size != 1
-    {
-        return Err(QwenImage2Error::Pdd(format!(
-            "pdd_config.json has {} sigmas for {} steps (block_size={})",
-            parsed.pdd_sigmas.len(),
-            parsed.pdd_num_steps,
-            parsed.pdd_block_size
-        )));
-    }
-    Ok(PddPlan {
-        steps: parsed.pdd_num_steps,
-        sigmas: parsed.pdd_sigmas,
-        heads_shape: [parsed.pdd_num_steps, 64, 4096],
-    })
 }
 
 #[inline]

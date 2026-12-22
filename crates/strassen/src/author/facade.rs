@@ -2265,6 +2265,16 @@ impl<'r> Request<'r> {
         Pending::ready(res)
     }
 
+    /// Stage a preprocessed raw [`HostImage`] into the request's `ArtifactStore` with zero image
+    /// codec compression and a deterministic pixel content digest (for feeding resized references
+    /// into [`Self::encode_text`] while preserving `.reusable()` cache hits and RAII cleanup).
+    pub fn stage_host_image(&mut self, host_image: HostImage) -> AuthorResult<Image> {
+        self.check_cancelled()?;
+        let store_arc = self.host.borrow().artifact_store()?;
+        let mut store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
+        store.register_raw_image(host_image)
+    }
+
     /// Open a [`Video`] artifact handle into a disk-spooled windowed [`VideoReader<'r>`]
     /// (`API-REVISION.md` A11, `review-5400-delta` A13).
     pub fn open_video(&mut self, video: &Video) -> Pending<'r, VideoReader<'r>> {

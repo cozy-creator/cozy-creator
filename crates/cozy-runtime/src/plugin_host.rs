@@ -119,6 +119,8 @@ impl PluginRegistry {
         let mut reg = Self::new();
         reg.register_package(flux_3_klein::package())
             .expect("built-in flux_3_klein EntrypointPackage registration must never collide");
+        reg.register_package(qwen_image_2::package())
+            .expect("built-in qwen_image_2 EntrypointPackage registration must never collide");
         reg
     }
 
@@ -470,6 +472,11 @@ fn transformer_loader(source: TransformerSource<'_>) -> Option<TransformerLoader
         flux_3_klein,
         flux_3_klein::looks_like_flux3_klein_component,
         flux_3_klein::Flux3KleinModel
+    );
+    candidate!(
+        qwen_image_2,
+        qwen_image_2::looks_like_qwen_image_2_component,
+        qwen_image_2::QwenImage2Model
     );
     None
 }
@@ -1708,14 +1715,30 @@ impl PluginHost {
             let requested_adapters = crate::lora_slots::transformer_adapter_keys(&lora_slots);
             if lease.active_adapters != requested_adapters {
                 let t_swap = Instant::now();
-                let combined = crate::lora_slots::load_model_lora_set(spec.title, &lora_slots)?;
+                let (combined, pdd_bundle) =
+                    crate::lora_slots::load_model_adapter_bundle(spec.title, &lora_slots)?;
+                let has_pdd = pdd_bundle.is_some();
+                let pdd_slices = match pdd_bundle.as_ref() {
+                    Some((heads, _)) => (strassen_model::PDD_SLOT, "pdd_head", Some(heads)),
+                    None => (strassen_model::PDD_SLOT, "pdd_head", None),
+                };
+                let pdd_cfg = pdd_bundle.as_ref().map(|(_, cfg)| cfg.clone());
+                lease
+                    .host
+                    .sync_loras_with_dim0_slices(
+                        &combined,
+                        Some(pdd_slices),
+                        Some((strassen_model::PDD_SLOT, pdd_cfg)),
+                    )
+                    .map_err(model_error_to_strassen)?;
                 lease.active_adapters = requested_adapters;
                 lease.active_loras = combined;
                 tracing::info!(
                     package = spec.id,
                     lora_slots = lora_slots.len(),
+                    has_pdd,
                     swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
-                    "EntrypointHost updated runtime LoraSet/DoRA on warm session (0 base reload)"
+                    "EntrypointHost updated runtime LoraSet/DoRA/PDD atomically on warm session (0 base reload)"
                 );
             }
 
@@ -1839,6 +1862,27 @@ impl PluginHost {
                                 use_int8_attention,
                             )
                         });
+                if run_res.is_ok() {
+                    let vram = lease.host.last_request_vram_telemetry();
+                    let st = lease.host.backend_stats();
+                    tracing::info!(
+                        package = spec.id,
+                        entrypoint = %call.hints.canonical_entrypoint,
+                        cuda_graph_captures = st.cuda_graph_captures,
+                        cuda_graph_replays = st.cuda_graph_replays,
+                        cuda_graph_fallbacks = st.cuda_graph_fallbacks,
+                        pinned_dma_bytes = st.pinned_dma_bytes_total,
+                        pinned_uploaded_last = st.pinned_bytes_uploaded_last_run,
+                        resident_pinned_bytes = st.resident_pinned_bytes,
+                        peak_vram_bytes = vram.peak_vram_bytes,
+                        peak_plan_vram_bytes = vram.peak_plan_vram_bytes,
+                        end_residency_bytes = vram.end_residency_bytes,
+                        vram_cap_bytes = vram.vram_cap_bytes,
+                        vram_samples = vram.sample_count,
+                        vram_source = vram.sample_source,
+                        "EntrypointHost request telemetry"
+                    );
+                }
 
                 let mut meta = plugin_ctx.run_meta().clone();
                 let emitted_images = plugin_ctx.take_emitted_images();
@@ -2267,6 +2311,17 @@ mod tests {
                     .get("_/flux.3-klein", op)
                     .is_some(),
                 "missing built-in #[entrypoint] {op}"
+            );
+        }
+        assert!(host.registry().contains("qwen-image-2"));
+        assert!(host.registry().contains("_/qwen-image-2"));
+        for op in ["generate", "generate_turbo", "image", "upscale"] {
+            assert!(
+                host.registry()
+                    .operations()
+                    .get("_/qwen-image-2", op)
+                    .is_some(),
+                "missing built-in qwen-image-2 #[entrypoint] {op}"
             );
         }
 

@@ -33,10 +33,14 @@ pub mod vram;
 pub mod weights;
 
 pub use crate::adapters::{
-    AdapterStackCache, ComposedCheckpointLora, decode_checkpoint_tensor_f32,
-    load_checkpoint_lora_component, load_composed_checkpoint_loras, load_peft_lora_from_checkpoint,
+    AdapterStackCache, ComposedCheckpointLora, LoadedComposedPddAdapters, LoadedPddOverlay,
+    PDD_HEADS_KEY, PDD_SLOT, PddPlan, checkpoint_has_pdd_markers, decode_checkpoint_tensor_f32,
+    load_checkpoint_lora_component, load_composed_checkpoint_loras, load_composed_pdd_adapters,
+    load_pdd_overlay_from_checkpoint, load_peft_lora_from_checkpoint, read_pdd_plan,
 };
-pub use crate::author_host::{HostAuthorSession, mount_hf_llm_checkpoint_slot};
+pub use crate::author_host::{
+    HostAuthorSession, RequestVramTelemetry, mount_hf_llm_checkpoint_slot,
+};
 pub use crate::ctx::{
     BinaryPacketReader, BinaryPacketWriter, BoundReferenceRecord, EmittedImage, EmittedSidecar,
     EmittedVideo, InvokeMeta, LocalRunHarness, LoraLoader, NoopProgressSink, RecordingProgressSink,
@@ -55,7 +59,8 @@ pub use crate::diffusion::{
     encode_prompt_with_stages, enter_sampler_yield_scope, init_latent_noise_bf16_f32,
     init_latent_noise_f32, planar_f32_neg1_pos1_to_rgb8, planar_f32_neg1_pos1_to_rgba8,
     planar_f32_zero_one_to_rgb8, prepare_reference_image, prepare_reference_pixels,
-    rgb_bytes_to_planar_f32_neg1_pos1, rgb_bytes_to_planar_f32_zero_one,
+    reference_conditioned_noise_stream, rgb_bytes_to_planar_f32_neg1_pos1,
+    rgb_bytes_to_planar_f32_zero_one,
     rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1, rgba_bytes_to_planar_f32_neg1_pos1,
     validate_author_request_policy, validate_quant_policy,
 };

@@ -2814,7 +2814,7 @@ pub(crate) fn render_chat_template(
         flat.extend_from_slice(&mrope_t);
         flat.extend_from_slice(&mrope_h);
         flat.extend_from_slice(&mrope_w);
-        flat.resize(4 * n, 0);
+        flat.extend_from_slice(&mrope_t);
         Some(flat)
     } else {
         None
@@ -4389,7 +4389,7 @@ fn build_raw_tokens_with_media(
     mrope_flat.extend_from_slice(&mrope_t);
     mrope_flat.extend_from_slice(&mrope_h);
     mrope_flat.extend_from_slice(&mrope_w);
-    mrope_flat.resize(4 * n, 0);
+    mrope_flat.extend_from_slice(&mrope_t);
 
     Ok(Tokens::from_parts(
         ids,
