@@ -921,6 +921,7 @@ struct LocalRef2VaStage {
 }
 
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
 enum PackedKind {
     Text(usize),
     CondVideo(usize),

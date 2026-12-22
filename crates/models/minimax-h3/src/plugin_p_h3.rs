@@ -560,7 +560,6 @@ impl PH3ImagePlugin {
         // 4. Resolve upscale `first_step` + hoisted AdaLN tables (`Full` vs `AdalnPruned`).
         let first_step = if req.upscale { ph3_upscale_first_step(req.denoise).map_err(|e| ModelError::InvalidInput(e.to_string()))? } else { 0 };
         let upscale_start = (req.upscale && first_step > 0).then(|| ref_latents_owned[0].2.as_slice());
-        let all_sigmas = ph3_image_sigmas_f32();
         let all_timesteps = ph3_image_timesteps();
         let steps_per_img = (PH3_IMAGE_STEPS - first_step).max(1);
 

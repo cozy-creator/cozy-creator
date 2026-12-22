@@ -1206,7 +1206,6 @@ pub fn dominant_quant_lane_of_component(comp: &tensorfs::format::Component) -> Q
             tensorfs::format::Dtype::F16 => QuantLane::Fp16,
             _ => QuantLane::Bf16,
         },
-        _ => QuantLane::Bf16,
     }
 }
 
