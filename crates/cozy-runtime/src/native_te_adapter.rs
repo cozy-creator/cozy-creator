@@ -2470,7 +2470,7 @@ mod tests {
     use strassen_model::native_llm::NativeLlmArch;
     use strassen_model::TextEncodeRgbImage;
     use tensorfs::format::{
-        ALIGN, Body, ClassRef, Component, Config, Dtype as CozyDtype, Header, Location, Metadata,
+        ALIGN, Body, ClassRef, Component, Dtype as CozyDtype, Header, Location, Metadata,
         Tensor as CozyTensor,
     };
 
@@ -2489,6 +2489,8 @@ mod tests {
         write_str(&mut buf, "general.architecture");
         buf.extend_from_slice(&8u32.to_le_bytes());
         write_str(&mut buf, arch);
+        let aligned = buf.len().next_multiple_of(32);
+        buf.resize(aligned, 0);
         let mut f = std::fs::File::create(path).unwrap();
         f.write_all(&buf).unwrap();
     }
