@@ -1934,15 +1934,37 @@ mod tests {
         .unwrap();
         assert!(refusal(&g).contains("GQA"));
 
-        // Single-head large head_dim SDPA (Hunyuan VAE d=1024) binds cleanly on GPU, while
-        // multi-head d=1024 is refused before launch.
+        // Single-head large head_dim SDPA (Hunyuan VAE d=1024) casts probabilities to BF16:
+        // default strict F32-accumulation exact_dense() honestly refuses it at kernel selection,
+        // explicitly permitting BF16 accumulation binds cleanly on GPU, while multi-head d=1024
+        // is refused before launch (`review-5400-delta` §2 #8).
+        let allow_bf16_prob = crate::exec::graph::PrecisionReq::exact_dense().with_accumulation(
+            crate::exec::graph::AccumulationMask::F32
+                .union(crate::exec::graph::AccumulationMask::BF16),
+        );
         let vae_sdpa = [
             ("q", bf16(&[1, 16, 1, 1024])),
             ("k", bf16(&[1, 16, 1, 1024])),
             ("v", bf16(&[1, 16, 1, 1024])),
         ];
-        let g = Net::record(&vae_sdpa, &r, |net, x| {
+        let g_exact = Net::record(&vae_sdpa, &r, |net, x| {
             net.attention(
+                x[0],
+                x[1],
+                x[2],
+                AttentionParams {
+                    heads: 1,
+                    kv_heads: 1,
+                    head_dim: 1024,
+                    mask: AttentionMask::Dense,
+                    scale: None,
+                },
+            )
+        })
+        .unwrap();
+        assert!(plan_refusal(&g_exact).contains("accumulation=Bf16"));
+        let g = Net::record(&vae_sdpa, &r, |net, x| {
+            net.with_precision(allow_bf16_prob).attention(
                 x[0],
                 x[1],
                 x[2],
@@ -1964,7 +1986,7 @@ mod tests {
             ("v", bf16(&[1, 16, 4, 1024])),
         ];
         let g = Net::record(&mh_1024, &r, |net, x| {
-            net.attention(
+            net.with_precision(allow_bf16_prob).attention(
                 x[0],
                 x[1],
                 x[2],

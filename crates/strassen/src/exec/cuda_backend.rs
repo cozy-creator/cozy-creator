@@ -13206,9 +13206,10 @@ mod cr444_runtime_safety_tests {
         // A single persistent tensor larger than the GPU cap imports directly to HostRamTier,
         // and fails loudly with OOM if it ALSO exceeds the PinnedHostBudget.
         be.set_host_ram_tier_budget(varena::PinnedHostBudget::with_limit(32));
-        let big_desc = TensorDesc::contiguous([1, 2048], DType::F32); // 8192 B > cap & > 32 B host budget
+        let big_elems = ((plan.peak_total_vram_bytes as usize + 4096) / 4).max(2048);
+        let big_desc = TensorDesc::contiguous([1, big_elems], DType::F32);
         let err = be
-            .import_tensor(big_desc, &vec![0u8; 8192])
+            .import_tensor(big_desc, &vec![0u8; big_elems * 4])
             .expect_err("exceeding PinnedHostBudget must refuse cleanly");
         assert!(matches!(err, ExecError::OutOfMemory { .. }));
         let _ = h_b;
