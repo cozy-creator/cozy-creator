@@ -1076,17 +1076,25 @@ pub(crate) fn observe(engine: &Engine, pool: &crate::gpu_service::Pool, id: &str
     let _ = engine.observe_progress(id, seen.completed, payload.to_string());
 }
 
-/// `(module, export)` of every invocable of the environment declared `memoize=True`.
+/// `(module, export)` (and `(package, export)` for `#[entrypoint]` typed operations) of every
+/// invocable of the environment declared `memoize=True`.
 fn pure_callables(generation: &crate::catalog::Generation) -> std::collections::HashSet<(String, String)> {
-    std::iter::once(&generation.interface)
-        .chain(generation.callees.iter().map(|c| &c.interface))
-        .flat_map(api::interface::entrypoints)
-        .filter(|entry| api::interface::memoized(entry))
-        .filter_map(|entry| {
-            let (module, export) = api::interface::callable(entry)?;
-            Some((module.into(), export.into()))
-        })
-        .collect()
+    let mut set = std::collections::HashSet::new();
+    for iface in std::iter::once(&generation.interface).chain(generation.callees.iter().map(|c| &c.interface)) {
+        let pkg = iface.get("package").and_then(Value::as_str);
+        for entry in api::interface::entrypoints(iface) {
+            if !api::interface::memoized(entry) {
+                continue;
+            }
+            if let Some((module, export)) = api::interface::callable(entry) {
+                set.insert((module.into(), export.into()));
+                if let Some(pkg) = pkg.filter(|p| !p.is_empty() && *p != module) {
+                    set.insert((pkg.into(), export.into()));
+                }
+            }
+        }
+    }
+    set
 }
 
 /// Every App this environment holds: its own exports, including internal ones, and the
@@ -1130,6 +1138,10 @@ fn invocables(
     };
     for (owner, interface, builtin) in apps {
         let own = !is_wasm && owner == application;
+        let pkg_id = interface
+            .get("package")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
         for entry in api::interface::entrypoints(interface) {
             let (Some((module, export)), Some(name)) =
                 (api::interface::callable(entry), api::interface::name(entry))
@@ -1140,28 +1152,42 @@ fn invocables(
             if !own && api::interface::internal(entry) {
                 continue;
             }
-            let key = (module.to_string(), export.to_string());
-            if let Some(existing) = callables.get_mut(&key) {
-                if existing.as_ref().is_some_and(|(app, _, _, _)| app != owner) {
-                    *existing = None;
-                }
-                continue;
-            }
             let files = api::interface::files_parameter(entry).map(String::from);
             let schema_hash = entry
                 .get("schema_hash")
                 .and_then(Value::as_str)
                 .map(String::from);
-            callables.insert(
-                key,
-                Some((owner.to_string(), name.to_string(), files, schema_hash)),
-            );
-            rows.push(CallInterface {
-                module: module.into(),
-                export: export.into(),
-                self_call: own,
-                builtin: (builtin && !own).then(|| "operations".into()),
-            });
+            let callee_entry = (owner.to_string(), name.to_string(), files, schema_hash);
+            let key = (module.to_string(), export.to_string());
+            let mut primary_inserted = false;
+            if let Some(existing) = callables.get_mut(&key) {
+                if existing.as_ref().is_some_and(|(app, _, _, _)| app != owner) {
+                    *existing = None;
+                }
+            } else {
+                callables.insert(key, Some(callee_entry.clone()));
+                primary_inserted = true;
+            }
+            // Also index `(package, export)` so pure `#[entrypoint(package = "...")]` callers
+            // invoking `req.spawn(OP, input)` resolve cleanly alongside legacy module spellings.
+            if let Some(pkg) = pkg_id.filter(|p| *p != module) {
+                let pkg_key = (pkg.to_string(), export.to_string());
+                if let Some(existing) = callables.get_mut(&pkg_key) {
+                    if existing.as_ref().is_some_and(|(app, _, _, _)| app != owner) {
+                        *existing = None;
+                    }
+                } else {
+                    callables.insert(pkg_key, Some(callee_entry));
+                }
+            }
+            if primary_inserted {
+                rows.push(CallInterface {
+                    module: module.into(),
+                    export: export.into(),
+                    self_call: own,
+                    builtin: (builtin && !own).then(|| "operations".into()),
+                });
+            }
         }
     }
     (rows, callables)

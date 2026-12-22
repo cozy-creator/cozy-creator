@@ -1371,14 +1371,14 @@ mod tests {
     use crate::exec::planner::{HardwareBudget, VmmHandleRole, compile_plan_ladder_prepared};
 
     fn cuda_target() -> ExecTarget {
-        ExecTarget::Cuda { sm: 90 }
+        ExecTarget::Sm90
     }
 
     fn int8_weight(slot: &str, key: &str, out_f: usize, in_f: usize) -> WeightRef {
         let bytes = WeightEncoding::Int8
             .quant_layout(&[out_f, in_f])
             .expect("int8 layout")
-            .total_bytes;
+            .bytes;
         WeightRef::new(slot, key, bytes, WeightEncoding::Int8)
     }
 

@@ -27,7 +27,7 @@ use strassen::exec::adapter_cache::bake_int8_convrot_weight_bytes;
 use strassen::exec::graph::WeightEncoding;
 use strassen::exec::planner::HardwareBudget;
 use strassen::prelude::*;
-use strassen::v1::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
+use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
 use strassen::{Engine, SmArch};
 
 struct NoopWake;
@@ -190,7 +190,7 @@ fn p0_4_sample_rejects_nested_guided_conditioning() {
             PredictionKind::Velocity,
         )
         .unwrap();
-        let nested = (Guided::cfg(2.0, c, u), 1.0_f32);
+        let nested = (Guided::new(c, u, Guidance::Cfg { scale: 2.0 }), 1.0_f32);
         let err = ready(req.sample(x, &sampler, &nested, |_ops, cur, _st, (_g, _s)| Ok(cur)))
             .expect_err("nested Guided<T> inside tuple must be rejected");
         assert!(
@@ -281,13 +281,11 @@ fn p1_8_zero_input_compute_with_ops_seq_layout_succeeds() {
     let mut session = cpu_session();
     let mut host = SessionRequestHost::new(&mut session);
     with_request(&mut host, |req| {
-        let layout = SeqLayout::new([
-            SeqSegSpec::new("text", SegKind::Text, 4),
-            SeqSegSpec::new("img", SegKind::Image, 8),
-        ])
-        .unwrap();
+        let layout = SeqLayout::new()
+            .seg("text", 4, SegKind::Text)
+            .seg("img", 8, SegKind::Image);
         let out = ready(req.compute(&(), |ops, ()| {
-            let seq = ops.seq(&layout)?;
+            let seq = ops.seq(&layout);
             let total = seq.total_len_value();
             ops.cast(total, DType::F32)
         }))
@@ -655,8 +653,8 @@ fn int8_convrot_dora_strength_blending_matches_formula() {
 
     let delta = LoraLayerDelta::new(
         "proj",
-        n,
         k,
+        n,
         rank,
         4.0,
         down,

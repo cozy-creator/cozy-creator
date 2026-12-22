@@ -2334,8 +2334,8 @@ mod tests {
             .expect("staged resolution succeeds");
         let geom = call.geometry.expect("geometry present");
         // 512x512 target = 1,024 tokens; 2048x2048 ref = 16,384 tokens!
-        assert_eq!(geom.img_tokens, 1_024);
-        assert_eq!(geom.ref_tokens, 16_384);
+        assert_eq!((geom.width, geom.height), (512, 512));
+        assert_eq!(geom.reference_tokens, 16_384);
         assert_eq!(call.hints.staged_media.len(), 1);
     }
 }
