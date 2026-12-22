@@ -6729,7 +6729,7 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn read_weight_f32(&self, slot: &str, key: &str) -> AuthorResult<Vec<f32>> {
-        let Some(store) = self.session.weight_store() else {
+        let Some(store) = self.session.weights() else {
             return Err(AuthorError::MissingWeight {
                 slot: slot.to_owned(),
                 key: key.to_owned(),
@@ -6754,7 +6754,7 @@ impl RequestHost for SessionRequestHost<'_> {
             return Ok(rank0_payload.unwrap_or(&[]).to_vec());
         }
         let eng = Arc::clone(self.session.backend().engine());
-        pg.broadcast_host_bytes(&eng, rank0_payload)
+        pg.broadcast_host_bytes(&eng, rank0_payload, 0)
             .map_err(AuthorError::Strassen)
     }
 
@@ -6770,7 +6770,7 @@ impl RequestHost for SessionRequestHost<'_> {
             return Ok(Some(local_payload.to_vec()));
         }
         let eng = Arc::clone(self.session.backend().engine());
-        pg.gather_host_bytes_ragged(&eng, local_payload, rank_byte_counts)
+        pg.gather_host_bytes_ragged(&eng, local_payload, rank_byte_counts, 0)
             .map_err(AuthorError::Strassen)
     }
 }

@@ -791,6 +791,7 @@ fn validate_overlay(st: &StoreState, overlay: &AdapterOverlay) -> AuthorResult<(
     if overlay.is_empty() {
         return Ok(());
     }
+    #[cfg(feature = "cuda")]
     let is_cuda_bake = st.bake_engine.as_deref().is_some_and(Engine::is_cuda);
     for ((slot, key), entry) in st.overrides.iter().chain(
         st.entries
@@ -2114,7 +2115,8 @@ impl CheckpointWeightStore {
             }
             let rev = self.revision.load(Ordering::Acquire);
             let epoch = self.lora_epoch.load(Ordering::Acquire);
-            let is_cuda_bake = st.bake_engine.as_deref().is_some_and(Engine::is_cuda);
+            #[cfg(feature = "cuda")]
+    let is_cuda_bake = st.bake_engine.as_deref().is_some_and(Engine::is_cuda);
             let mut seen = BTreeSet::new();
             let mut work = Vec::new();
             let mut total_adapted_bytes: u64 = 0;
