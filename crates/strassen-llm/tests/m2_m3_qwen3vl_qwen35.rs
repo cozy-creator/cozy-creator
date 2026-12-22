@@ -3652,7 +3652,7 @@ fn cr451_failed_prefill_publishes_no_reusable_prefix() {
 
 #[test]
 fn cr445_authority_scoped_prefix_cache_isolates_projects_and_forgets_cleanly() {
-    use strassen::prelude::{Chat, Reasoning, Turn, UserPart};
+    use strassen::prelude::{Chat, Generated, Reasoning, Turn, UserPart};
     use strassen_llm::qwen3_5::MODEL;
 
     let cfg = tiny_qwen35_config(true, false);

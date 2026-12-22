@@ -1129,7 +1129,6 @@ mod tests {
                 "model".into(),
                 BTreeMap::new(),
                 BTreeMap::new(),
-                BTreeSet::new(),
                 None,
             )
             .expect("open CPU WorkerLlmHost"),

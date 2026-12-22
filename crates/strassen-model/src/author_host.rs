@@ -22,7 +22,7 @@ use strassen::Engine;
 use strassen::adapter::{LoraAdapter, LoraSet};
 use strassen::author::facade::{SessionRequestHost, with_request};
 use strassen::author::{
-    AdapterOverlay, Artifact, ArtifactStore, AuthorError, AuthorResult, AuthorSession,
+    AdapterOverlay, ArtifactStore, AuthorError, AuthorResult, AuthorSession,
     CheckpointMount, CheckpointWeightStore, ComputeHost, EncodedHostOutput, HostTensor, LayerPack,
     Media, OperationId, OperationRegistry, RequestSpec, Tap, Template, TextEncode, TextEncoderRole,
     TextMeta, TokenKind, WeightResolver, WeightSlot, hf_llm_to_gguf_key,
