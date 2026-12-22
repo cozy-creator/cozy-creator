@@ -1,0 +1,1296 @@
+//! Shared native `strassen-llm` (`Qwen3`, `Qwen3-VL`, `Qwen3.5`) checkpoint inspection,
+//! `CheckpointWeightStore` mounting (HF↔GGUF aliases, headless LM-head stripping, retained-layer
+//! detection, vision config + preprocessor metadata), and tokenizer loading (`tokenizer.json`,
+//! `vocab.json` + `merges.txt`, or embedded GGUF metadata) (`cr-445`).
+//!
+//! Shared by both [`crate::HostAuthorSession`] (direct on-device `Request::encode_text`) and
+//! `cozy-runtime`'s `NativeTeAdapter` (`TextEncoderService` bridge). Strictly `#![forbid(unsafe_code)]`.
+
+#![forbid(unsafe_code)]
+
+use std::path::Path;
+use std::sync::Arc;
+
+use serde_json::Value as Json;
+use strassen::author::{
+    CheckpointMount, CheckpointWeightStore, GgufMetadata, GgufMountOptions, GgufValue,
+    WeightResolver, is_lm_head_key,
+};
+use strassen::prelude::Lm;
+use strassen::tokenizer::{GgufTokenizerMetadata, Tokenizer};
+use strassen::{Error, Result};
+use strassen_llm::qwen3::{self, Qwen3Config};
+use strassen_llm::qwen3_5::{self, Qwen35Config};
+use strassen_llm::qwen3_vl::{
+    self, DEFAULT_IMAGE_PAD_ID, DEFAULT_VIDEO_PAD_ID, DEFAULT_VIDEO_SAMPLE_FPS,
+    DEFAULT_VISION_END_ID, DEFAULT_VISION_START_ID, Qwen3VlConfig, Qwen3VlVisionConfig,
+};
+use tensorfs::format::{Body, Component as CozyComponent, Dtype as CozyDtype, config_json};
+use tensorfs::store::Checkpoint;
+use tensorfs::{ExecLayout, GgmlQuant};
+
+/// Real-GPU-qualified native `strassen-llm` text-encoder architectures (`cr-445`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NativeLlmArch {
+    Qwen3,
+    Qwen3Vl,
+    Qwen35,
+}
+
+impl NativeLlmArch {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Qwen3 => "qwen3",
+            Self::Qwen3Vl => "qwen3_vl",
+            Self::Qwen35 => "qwen3_5",
+        }
+    }
+
+    #[inline]
+    pub const fn model(self) -> &'static Lm {
+        match self {
+            Self::Qwen3 => &qwen3::MODEL,
+            Self::Qwen3Vl => &qwen3_vl::MODEL,
+            Self::Qwen35 => &qwen3_5::MODEL,
+        }
+    }
+
+    #[inline]
+    pub const fn as_detected(self) -> DetectedTeArch {
+        match self {
+            Self::Qwen3 => DetectedTeArch::Qwen3,
+            Self::Qwen3Vl => DetectedTeArch::Qwen3Vl,
+            Self::Qwen35 => DetectedTeArch::Qwen35,
+        }
+    }
+}
+
+/// Architecture detected from checkpoint metadata (covers both qualified `strassen-llm` families
+/// and recognized-but-unqualified / unsupported families for honest fail-closed diagnostics).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DetectedTeArch {
+    Qwen3,
+    Qwen25Vl,
+    Qwen3Vl,
+    Qwen35,
+    Mistral3,
+    Gemma4,
+    Qwen3Moe,
+    Qwen3VlMoe,
+    Qwen35Moe,
+    Qwen4Exp,
+}
+
+impl DetectedTeArch {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Qwen3 => "qwen3",
+            Self::Qwen25Vl => "qwen25vl",
+            Self::Qwen3Vl => "qwen3vl",
+            Self::Qwen35 => "qwen35",
+            Self::Mistral3 => "mistral3",
+            Self::Gemma4 => "gemma4",
+            Self::Qwen3Moe => "qwen3moe",
+            Self::Qwen3VlMoe => "qwen3vlmoe",
+            Self::Qwen35Moe => "qwen35moe",
+            Self::Qwen4Exp => "qwen4exp",
+        }
+    }
+
+    #[inline]
+    pub const fn to_native_llm(self) -> Option<NativeLlmArch> {
+        match self {
+            Self::Qwen3 => Some(NativeLlmArch::Qwen3),
+            Self::Qwen3Vl => Some(NativeLlmArch::Qwen3Vl),
+            Self::Qwen35 => Some(NativeLlmArch::Qwen35),
+            _ => None,
+        }
+    }
+
+    /// Parse a HuggingFace `architectures[]` / `model_type` or GGUF `general.architecture` tag.
+    pub fn from_tag(raw: &str) -> Option<Self> {
+        let s = raw.trim().to_ascii_lowercase();
+        let compact: String = s.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        match compact.as_str() {
+            "qwen4" | "qwen4exp" => Some(Self::Qwen4Exp),
+            "qwen35moe" | "qwen36moe" => Some(Self::Qwen35Moe),
+            "qwen35" | "qwen36" | "qwen35text" | "qwen35model" | "qwen35forcausallm"
+            | "qwen35forconditionalgeneration" => Some(Self::Qwen35),
+            "qwen3vlmoe" | "qwen3vlmoeforconditionalgeneration" => Some(Self::Qwen3VlMoe),
+            "qwen3vl" | "qwen3vltext" | "qwen3vlmodel" | "qwen3vlforconditionalgeneration" => {
+                Some(Self::Qwen3Vl)
+            }
+            "qwen3moe" | "qwen3moemodel" | "qwen3moeforcausallm" => Some(Self::Qwen3Moe),
+            "qwen3" | "qwen3model" | "qwen3forcausallm" => Some(Self::Qwen3),
+            "qwen25vl" | "qwen25vltext" | "qwen25vlforconditionalgeneration" => {
+                Some(Self::Qwen25Vl)
+            }
+            "mistral3" | "ministral3" | "mistral3model" => Some(Self::Mistral3),
+            "gemma4" | "gemma4unified" | "gemma4forconditionalgeneration" | "gemma4forcausallm" => {
+                Some(Self::Gemma4)
+            }
+            _ => {
+                if compact.contains("qwen4") {
+                    Some(Self::Qwen4Exp)
+                } else if (compact.contains("qwen35") || compact.contains("qwen36"))
+                    && compact.contains("moe")
+                {
+                    Some(Self::Qwen35Moe)
+                } else if compact.contains("qwen35") || compact.contains("qwen36") {
+                    Some(Self::Qwen35)
+                } else if compact.contains("qwen3vl") && compact.contains("moe") {
+                    Some(Self::Qwen3VlMoe)
+                } else if compact.contains("qwen3vl") {
+                    Some(Self::Qwen3Vl)
+                } else if compact.contains("qwen3") && compact.contains("moe") {
+                    Some(Self::Qwen3Moe)
+                } else if compact.starts_with("qwen3") {
+                    Some(Self::Qwen3)
+                } else if compact.contains("qwen25vl") {
+                    Some(Self::Qwen25Vl)
+                } else if compact.contains("mistral3") || compact.contains("ministral3") {
+                    Some(Self::Mistral3)
+                } else if compact.starts_with("gemma4") {
+                    Some(Self::Gemma4)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Detect architecture from a parsed HuggingFace `config.json` or GGUF KV JSON document.
+    pub fn from_config_json(root: &Json) -> Option<Self> {
+        if let Some(arch) = root.get("general.architecture").and_then(Json::as_str) {
+            return Self::from_tag(arch);
+        }
+        if let Some(arches) = root.get("architectures").and_then(Json::as_array) {
+            for entry in arches {
+                if let Some(tag) = entry.as_str().and_then(Self::from_tag) {
+                    return Some(tag);
+                }
+            }
+        }
+        if let Some(mt) = root.get("model_type").and_then(Json::as_str)
+            && let Some(tag) = Self::from_tag(mt)
+        {
+            return Some(tag);
+        }
+        if let Some(tc_mt) = root
+            .get("text_config")
+            .and_then(|tc| tc.get("model_type"))
+            .and_then(Json::as_str)
+            && let Some(tag) = Self::from_tag(tc_mt)
+        {
+            return Some(tag);
+        }
+        None
+    }
+}
+
+/// Summary returned after mounting a native `strassen-llm` text encoder into a
+/// [`CheckpointWeightStore`] slot.
+#[derive(Clone)]
+pub struct MountedNativeLlm {
+    pub arch: NativeLlmArch,
+    pub model: &'static Lm,
+    pub config_json: Json,
+    pub tokenizer: Tokenizer,
+    pub declared_layers: usize,
+    pub retained_layers: usize,
+    pub hidden_size: usize,
+    pub has_vision: bool,
+    pub has_output_norm: bool,
+    pub uses_gguf_keys: bool,
+    pub approx_weight_bytes: u64,
+}
+
+impl std::fmt::Debug for MountedNativeLlm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MountedNativeLlm")
+            .field("arch", &self.arch)
+            .field("declared_layers", &self.declared_layers)
+            .field("retained_layers", &self.retained_layers)
+            .field("hidden_size", &self.hidden_size)
+            .field("has_vision", &self.has_vision)
+            .field("has_output_norm", &self.has_output_norm)
+            .field("uses_gguf_keys", &self.uses_gguf_keys)
+            .field("approx_weight_bytes", &self.approx_weight_bytes)
+            .finish()
+    }
+}
+
+impl MountedNativeLlm {
+    /// Return a slot-config JSON value clamped to `depth` layers (`1..=self.retained_layers`) so
+    /// early-exit requests (`FLUX.3 Klein` `max_layer = 32`, `MiniMax-H3` `max_layer = 50`) only
+    /// record, stage, and execute layers `0..depth`.
+    pub fn config_json_for_depth(&self, depth: usize) -> Json {
+        let clamped = depth.clamp(1, self.retained_layers.max(1));
+        if clamped == self.retained_layers {
+            return self.config_json.clone();
+        }
+        let mut val = self.config_json.clone();
+        if let Some(obj) = val.as_object_mut() {
+            match self.arch {
+                NativeLlmArch::Qwen3 | NativeLlmArch::Qwen3Vl => {
+                    obj.insert("layers".into(), Json::from(clamped));
+                }
+                NativeLlmArch::Qwen35 => {
+                    obj.insert("trunk_layers".into(), Json::from(clamped));
+                    if let Some(arr) = obj.get_mut("layer_is_recurrent").and_then(Json::as_array_mut)
+                        && arr.len() > clamped
+                    {
+                        arr.truncate(clamped);
+                    }
+                }
+            }
+        }
+        val
+    }
+}
+
+/// Select the text-encoder / LLM component inside a TensorFS [`Checkpoint`].
+pub fn select_llm_component<'a>(
+    ckpt: &'a Checkpoint,
+    requested: Option<&str>,
+) -> Result<&'a CozyComponent> {
+    let header = ckpt.header();
+    if let Some(name) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        return header.component(name).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "cozytensors checkpoint missing requested TE component {name:?}"
+            ))
+        });
+    }
+    header
+        .components()
+        .iter()
+        .find(|c| {
+            c.tensors.iter().any(|t| {
+                matches!(
+                    t.key.as_str(),
+                    "token_embd.weight"
+                        | "model.embed_tokens.weight"
+                        | "model.language_model.embed_tokens.weight"
+                        | "language_model.model.embed_tokens.weight"
+                        | "text_encoder.model.embed_tokens.weight"
+                )
+            })
+        })
+        .or_else(|| {
+            header.components().iter().find(|c| {
+                let n = c.name.to_ascii_lowercase();
+                n.contains("text_encoder")
+                    || n.contains("llm")
+                    || n.contains("language")
+                    || n == "model"
+            })
+        })
+        .or_else(|| header.components().first())
+        .ok_or_else(|| Error::Unsupported("cozytensors checkpoint contains 0 components".into()))
+}
+
+/// Check whether `ckpt` / `component` stores any non-LM-head tensor using GGML block quantization.
+pub fn cozytensors_uses_ggml_encoding(ckpt: &Checkpoint, component: Option<&str>) -> bool {
+    let Ok(comp) = select_llm_component(ckpt, component) else {
+        return false;
+    };
+    comp.tensors.iter().any(|t| {
+        if is_lm_head_key(&t.key) {
+            return false;
+        }
+        matches!(
+            &t.body,
+            Body::Encoded { .. }
+                if matches!(ExecLayout::validate_canonical(t), Ok(ExecLayout::Ggml(_)))
+        )
+    })
+}
+
+fn validate_cozytensors_component_encodings(comp: &CozyComponent) -> Result<()> {
+    for t in &comp.tensors {
+        if is_lm_head_key(&t.key) {
+            continue;
+        }
+        match &t.body {
+            Body::Data(_) => match t.dtype {
+                CozyDtype::F8_E4M3 | CozyDtype::F8_E5M2 | CozyDtype::I8 => {
+                    return Err(Error::Unsupported(format!(
+                        "cozytensors tensor '{}' has unencoded quantized dtype {:?}",
+                        t.key, t.dtype
+                    )));
+                }
+                _ => {}
+            },
+            Body::Encoded { encoding, .. } => {
+                let layout = ExecLayout::validate_canonical(t).map_err(|e| {
+                    Error::Unsupported(format!(
+                        "cozytensors tensor '{}' failed ExecLayout validation: {e}",
+                        t.key
+                    ))
+                })?;
+                match layout {
+                    ExecLayout::Int8ConvRot
+                    | ExecLayout::Fp8Rowwise
+                    | ExecLayout::Nvfp4
+                    | ExecLayout::Ggml(GgmlQuant::Q8_0 | GgmlQuant::Q4K) => {}
+                    other => {
+                        return Err(Error::Unsupported(format!(
+                            "cozytensors tensor '{}' uses encoded layout {:?} ({}) which has no native strassen-llm exec kernel",
+                            t.key, other, encoding.scheme
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolve raw JSON config document (HF `config.json`, component config metadata, or GGUF KV JSON)
+/// from a TensorFS `.cozytensors` checkpoint without reading any weight tensors.
+fn resolve_cozytensors_raw_config(ckpt: &Checkpoint, comp: &CozyComponent) -> Result<Json> {
+    let direct_bytes = if let Ok(bytes) = ckpt.asset(&comp.name, "config.json") {
+        Some(bytes)
+    } else if comp.config_name() != "config.json"
+        && let Ok(bytes) = ckpt.asset(&comp.name, comp.config_name())
+    {
+        Some(bytes)
+    } else {
+        None
+    };
+    if let Some(bytes) = direct_bytes {
+        return serde_json::from_slice(&bytes)
+            .map_err(|e| Error::Config(format!("invalid component config.json: {e}")));
+    }
+
+    if !comp.config.is_empty() {
+        let cfg_bytes = config_json(&comp.config);
+        if let Ok(val) = serde_json::from_slice::<Json>(&cfg_bytes)
+            && DetectedTeArch::from_config_json(&val).is_some()
+        {
+            return Ok(val);
+        }
+    }
+
+    for asset_name in comp.assets.keys() {
+        let lower = asset_name.to_ascii_lowercase();
+        let is_gguf_json = matches!(
+            lower.as_str(),
+            "gguf_kv.json" | "gguf_metadata.json" | "metadata.json"
+        ) || (lower.contains("gguf") && lower.ends_with(".json"));
+        if is_gguf_json
+            && let Ok(bytes) = ckpt.asset(&comp.name, asset_name)
+            && let Ok(val) = serde_json::from_slice::<Json>(&bytes)
+        {
+            return Ok(val);
+        }
+    }
+
+    Err(Error::Unsupported(format!(
+        "cozytensors component {:?} has no supported HF config.json or GGUF KV metadata",
+        comp.name
+    )))
+}
+
+/// Metadata-only architecture probe for a TensorFS `.cozytensors` checkpoint (zero weight reads,
+/// zero GPU allocations).
+pub fn inspect_cozytensors_te_arch(
+    ckpt: &Checkpoint,
+    component: Option<&str>,
+) -> Result<DetectedTeArch> {
+    let comp = select_llm_component(ckpt, component)?;
+    if comp.tensors.is_empty() {
+        return Err(Error::Unsupported(format!(
+            "cozytensors component {:?} has 0 tensors (opaque bundled asset; no native loader)",
+            comp.name
+        )));
+    }
+    let raw_cfg = resolve_cozytensors_raw_config(ckpt, comp)?;
+    let arch = DetectedTeArch::from_config_json(&raw_cfg).ok_or_else(|| {
+        Error::Unsupported(format!(
+            "cozytensors component {:?} config does not identify a supported LLM architecture",
+            comp.name
+        ))
+    })?;
+    // For architectures eligible for native execution, also verify tensor encodings upfront so
+    // `check_te_binding_servable` refuses unsupported quantized formats honestly at Load.
+    if arch.to_native_llm().is_some() {
+        validate_cozytensors_component_encodings(comp)?;
+    }
+    Ok(arch)
+}
+
+/// Metadata-only architecture probe for a standalone `.gguf` file (zero tensor I/O / zero GPU).
+pub fn inspect_gguf_te_arch(gguf_path: &Path) -> Result<DetectedTeArch> {
+    let meta = GgufMetadata::from_file(gguf_path)
+        .map_err(|e| Error::Unsupported(format!("inspect GGUF '{}': {e}", gguf_path.display())))?;
+    if meta.architecture.trim().is_empty() {
+        return Err(Error::Unsupported(format!(
+            "GGUF '{}' metadata missing `general.architecture`",
+            gguf_path.display()
+        )));
+    }
+    DetectedTeArch::from_tag(&meta.architecture).ok_or_else(|| {
+        Error::Unsupported(format!(
+            "GGUF architecture {:?} is not supported by native strassen-llm text encoder",
+            meta.architecture
+        ))
+    })
+}
+
+/// Build an HF-compatible config JSON payload from a GGUF-KV JSON map (when a `.cozytensors`
+/// checkpoint embeds GGUF KV metadata instead of HF `config.json`).
+fn gguf_kv_json_to_hf_json(raw: &Json) -> Result<Json> {
+    let Some(obj) = raw.as_object() else {
+        return Err(Error::Unsupported("GGUF KV metadata is not a JSON object".into()));
+    };
+    let arch = obj
+        .get("general.architecture")
+        .and_then(Json::as_str)
+        .unwrap_or("");
+    let get_u64 = |suffix: &str| -> Option<u64> {
+        obj.get(&format!("{arch}.{suffix}"))
+            .and_then(|v| v.as_u64().or_else(|| v.as_i64().and_then(|i| u64::try_from(i).ok())))
+    };
+    let get_f64 = |suffix: &str| -> Option<f64> {
+        obj.get(&format!("{arch}.{suffix}")).and_then(Json::as_f64)
+    };
+    let mut out = serde_json::Map::new();
+    out.insert("model_type".into(), Json::String(arch.to_owned()));
+    if let Some(v) = get_u64("block_count") {
+        out.insert("num_hidden_layers".into(), Json::from(v));
+    }
+    if let Some(v) = get_u64("embedding_length") {
+        out.insert("hidden_size".into(), Json::from(v));
+    }
+    if let Some(v) = get_u64("attention.head_count") {
+        out.insert("num_attention_heads".into(), Json::from(v));
+    }
+    if let Some(v) = get_u64("attention.head_count_kv").or_else(|| get_u64("attention.head_count")) {
+        out.insert("num_key_value_heads".into(), Json::from(v));
+    }
+    if let Some(v) = get_u64("attention.key_length") {
+        out.insert("head_dim".into(), Json::from(v));
+    }
+    if let Some(v) = get_u64("feed_forward_length") {
+        out.insert("intermediate_size".into(), Json::from(v));
+    }
+    let vocab = obj
+        .get("tokenizer.ggml.tokens")
+        .and_then(Json::as_array)
+        .map(|a| a.len() as u64)
+        .or_else(|| get_u64("vocab_size"));
+    if let Some(v) = vocab {
+        out.insert("vocab_size".into(), Json::from(v));
+    }
+    if let Some(v) = get_f64("attention.layer_norm_rms_epsilon") {
+        out.insert("rms_norm_eps".into(), Json::from(v));
+    }
+    if let Some(v) = get_f64("rope.freq_base") {
+        out.insert("rope_theta".into(), Json::from(v));
+    }
+    if let Some(sections) = obj.get(&format!("{arch}.rope.dimension_sections")) {
+        out.insert(
+            "rope_scaling".into(),
+            serde_json::json!({ "mrope_section": sections }),
+        );
+    }
+    if let Some(v) = get_u64("full_attention_interval") {
+        out.insert("full_attention_interval".into(), Json::from(v));
+    }
+    if let Some(v) = get_u64("ssm.conv_kernel") {
+        out.insert("linear_conv_kernel_dim".into(), Json::from(v));
+    }
+    if let Some(v) = get_u64("ssm.group_count") {
+        out.insert("linear_num_key_heads".into(), Json::from(v));
+    }
+    if let Some(v) = get_u64("ssm.time_step_rank") {
+        out.insert("linear_num_value_heads".into(), Json::from(v));
+    }
+    if let Some(v) = get_u64("ssm.state_size") {
+        out.insert("linear_key_head_dim".into(), Json::from(v));
+    }
+    if let Some(rot_dim) = get_u64("rope.dimension_count")
+        && let Some(hd) = get_u64("attention.key_length")
+        && hd > 0
+    {
+        out.insert(
+            "partial_rotary_factor".into(),
+            Json::from((rot_dim as f64) / (hd as f64)),
+        );
+    }
+    Ok(Json::Object(out))
+}
+
+fn apply_qwen3vl_preprocessor_overrides(
+    ckpt: &Checkpoint,
+    comp: &CozyComponent,
+    vision: &mut Qwen3VlVisionConfig,
+) {
+    let raw_pre = ckpt
+        .asset(&comp.name, "preprocessor_config.json")
+        .ok()
+        .or_else(|| ckpt.asset(&comp.name, "processor/preprocessor_config.json").ok())
+        .or_else(|| {
+            ckpt.header()
+                .component("processor")
+                .and_then(|p| {
+                    ckpt.asset(&p.name, "preprocessor_config.json")
+                        .ok()
+                        .or_else(|| (!p.config.is_empty()).then(|| config_json(&p.config)))
+                })
+        });
+    let Some(bytes) = raw_pre else {
+        return;
+    };
+    let Ok(val) = serde_json::from_slice::<Json>(&bytes) else {
+        return;
+    };
+    let Some(obj) = val.as_object() else {
+        return;
+    };
+    let min_px = obj
+        .get("min_pixels")
+        .and_then(Json::as_u64)
+        .or_else(|| obj.get("size").and_then(|s| s.get("shortest_edge")).and_then(Json::as_u64));
+    let max_px = obj
+        .get("max_pixels")
+        .and_then(Json::as_u64)
+        .or_else(|| obj.get("size").and_then(|s| s.get("longest_edge")).and_then(Json::as_u64));
+    if let (Some(lo), Some(hi)) = (min_px, max_px)
+        && lo > 0
+        && hi >= lo
+    {
+        vision.min_pixels = lo;
+        vision.max_pixels = hi;
+    } else if let Some(lo) = min_px
+        && lo > 0
+        && lo <= vision.max_pixels
+    {
+        vision.min_pixels = lo;
+    } else if let Some(hi) = max_px
+        && hi >= vision.min_pixels
+    {
+        vision.max_pixels = hi;
+    }
+    if let Some(arr) = obj.get("image_mean").and_then(Json::as_array)
+        && arr.len() == 3
+        && let (Some(a), Some(b), Some(c)) = (arr[0].as_f64(), arr[1].as_f64(), arr[2].as_f64())
+    {
+        vision.image_mean = [a as f32, b as f32, c as f32];
+    }
+    if let Some(arr) = obj.get("image_std").and_then(Json::as_array)
+        && arr.len() == 3
+        && let (Some(a), Some(b), Some(c)) = (arr[0].as_f64(), arr[1].as_f64(), arr[2].as_f64())
+    {
+        vision.image_std = [a as f32, b as f32, c as f32];
+    }
+}
+
+/// Prioritized component list for resolving an LLM's tokenizer assets without accidentally picking
+/// up a secondary non-LLM tokenizer (such as Anima's `t5_tokenizer`!).
+fn prioritized_tokenizer_components<'a>(
+    ckpt: &'a Checkpoint,
+    primary_comp: &'a CozyComponent,
+) -> Vec<&'a CozyComponent> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut push = |c: &'a CozyComponent| {
+        if seen.insert(c.name.as_str()) {
+            out.push(c);
+        }
+    };
+    push(primary_comp);
+    let comps = ckpt.header().components();
+    for preferred in ["tokenizer", "processor"] {
+        if let Some(c) = comps.iter().find(|c| c.name == preferred) {
+            push(c);
+        }
+    }
+    for c in comps {
+        let name_lc = c.name.to_ascii_lowercase();
+        let class_lc = c.class.name.to_ascii_lowercase();
+        if (class_lc.contains("qwen") || class_lc.contains("gpt"))
+            && !name_lc.contains("t5")
+            && name_lc != "tokenizer_2"
+        {
+            push(c);
+        }
+    }
+    for c in comps {
+        let name_lc = c.name.to_ascii_lowercase();
+        if !name_lc.contains("t5") && name_lc != "tokenizer_2" {
+            push(c);
+        }
+    }
+    out
+}
+
+fn find_asset_in_components(
+    ckpt: &Checkpoint,
+    comps: &[&CozyComponent],
+    candidates: &[&str],
+) -> Option<Vec<u8>> {
+    for c in comps {
+        for &name in candidates {
+            if let Ok(bytes) = ckpt.asset(&c.name, name) {
+                return Some(bytes);
+            }
+        }
+    }
+    None
+}
+
+fn load_cozytensors_llm_tokenizer(
+    ckpt: &Checkpoint,
+    comp: &CozyComponent,
+    raw_cfg: &Json,
+) -> Result<Tokenizer> {
+    let comps = prioritized_tokenizer_components(ckpt, comp);
+    let tok_cfg_bytes = find_asset_in_components(
+        ckpt,
+        &comps,
+        &["tokenizer_config.json", "processor/tokenizer_config.json"],
+    )
+    .or_else(|| {
+        comps.iter().find_map(|c| {
+            (c.config_name() == "tokenizer_config.json" && !c.config.is_empty())
+                .then(|| config_json(&c.config))
+        })
+    });
+    let chat_template_bytes = find_asset_in_components(
+        ckpt,
+        &comps,
+        &[
+            "chat_template.jinja",
+            "processor/chat_template.jinja",
+            "chat_template.json",
+            "processor/chat_template.json",
+        ],
+    );
+
+    let apply_extras = |mut tok: Tokenizer| -> Result<Tokenizer> {
+        if let Some(ref cfg_bytes) = tok_cfg_bytes {
+            tok = tok.with_hf_tokenizer_config_json(cfg_bytes)?;
+        }
+        if tok.chat_template().is_none()
+            && let Some(ref ct_bytes) = chat_template_bytes
+            && let Ok(ct_str) = std::str::from_utf8(ct_bytes)
+        {
+            if let Ok(val) = serde_json::from_str::<Json>(ct_str)
+                && let Some(s) = val.get("chat_template").and_then(Json::as_str)
+                && !s.trim().is_empty()
+            {
+                tok = tok.with_chat_template(s);
+            } else if !ct_str.trim().is_empty() {
+                tok = tok.with_chat_template(ct_str);
+            }
+        }
+        Ok(tok)
+    };
+
+    // 1. Primary path: HuggingFace `tokenizer.json`
+    if let Some(tok_bytes) = find_asset_in_components(
+        ckpt,
+        &comps,
+        &["tokenizer.json", "processor/tokenizer.json"],
+    ) {
+        let tok = Tokenizer::from_hf_tokenizer_json(&tok_bytes)?;
+        return apply_extras(tok);
+    }
+
+    // 2. Fallback path: HuggingFace `vocab.json` + `merges.txt` (e.g. MiniMax-H3 Qwen3-VL-32B!)
+    if let (Some(vocab_bytes), Some(merges_bytes)) = (
+        find_asset_in_components(ckpt, &comps, &["vocab.json", "processor/vocab.json"]),
+        find_asset_in_components(ckpt, &comps, &["merges.txt", "processor/merges.txt"]),
+    ) {
+        let tok = Tokenizer::from_hf_vocab_and_merges(
+            &vocab_bytes,
+            &merges_bytes,
+            tok_cfg_bytes.as_deref(),
+        )?;
+        return apply_extras(tok);
+    }
+
+    // 3. Fallback path: GGUF KV JSON embedded tokenizer arrays
+    if let Some(tokens_arr) = raw_cfg.get("tokenizer.ggml.tokens").and_then(Json::as_array) {
+        let tokens: Vec<String> = tokens_arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        if !tokens.is_empty() {
+            let merges: Vec<String> = raw_cfg
+                .get("tokenizer.ggml.merges")
+                .and_then(Json::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let token_types: Vec<i32> = raw_cfg
+                .get("tokenizer.ggml.token_type")
+                .and_then(Json::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_i64().map(|x| x as i32))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let meta = GgufTokenizerMetadata {
+                model: raw_cfg
+                    .get("tokenizer.ggml.model")
+                    .and_then(Json::as_str)
+                    .unwrap_or("gpt2")
+                    .to_owned(),
+                pre: raw_cfg
+                    .get("tokenizer.ggml.pre")
+                    .and_then(Json::as_str)
+                    .map(str::to_owned),
+                tokens,
+                merges,
+                token_types,
+                scores: Vec::new(),
+                bos_token_id: raw_cfg
+                    .get("tokenizer.ggml.bos_token_id")
+                    .and_then(Json::as_u64)
+                    .map(|v| v as u32),
+                eos_token_id: raw_cfg
+                    .get("tokenizer.ggml.eos_token_id")
+                    .and_then(Json::as_u64)
+                    .map(|v| v as u32),
+                eot_token_id: raw_cfg
+                    .get("tokenizer.ggml.eot_token_id")
+                    .and_then(Json::as_u64)
+                    .map(|v| v as u32),
+                pad_token_id: raw_cfg
+                    .get("tokenizer.ggml.padding_token_id")
+                    .and_then(Json::as_u64)
+                    .map(|v| v as u32),
+                unk_token_id: raw_cfg
+                    .get("tokenizer.ggml.unknown_token_id")
+                    .and_then(Json::as_u64)
+                    .map(|v| v as u32),
+                add_bos_token: raw_cfg
+                    .get("tokenizer.ggml.add_bos_token")
+                    .and_then(Json::as_bool),
+                add_eos_token: raw_cfg
+                    .get("tokenizer.ggml.add_eos_token")
+                    .and_then(Json::as_bool),
+                add_space_prefix: raw_cfg
+                    .get("tokenizer.ggml.add_space_prefix")
+                    .and_then(Json::as_bool),
+                chat_template: raw_cfg
+                    .get("tokenizer.chat_template")
+                    .and_then(Json::as_str)
+                    .map(str::to_owned),
+            };
+            let tok = Tokenizer::from_gguf_metadata(&meta)?;
+            return apply_extras(tok);
+        }
+    }
+
+    Err(Error::Unsupported(format!(
+        "cozytensors component {:?} missing tokenizer.json, vocab.json+merges.txt, and embedded GGUF tokenizer metadata",
+        comp.name
+    )))
+}
+
+fn count_retained_layers(store: &CheckpointWeightStore, slot: &str, declared: usize) -> usize {
+    let mut n = 0usize;
+    while n < declared {
+        if store.contains(slot, &format!("blk.{n}.attn_norm.weight")) {
+            n += 1;
+        } else {
+            break;
+        }
+    }
+    if n == 0 { declared } else { n }
+}
+
+/// Mount a TensorFS `.cozytensors` text-encoder checkpoint into `store` under `slot` with
+/// HF↔GGUF aliases, optional headless LM-head stripping, typed `strassen-llm` slot config, and
+/// resolved tokenizer (`cr-445`).
+pub fn mount_cozytensors_llm_into_store(
+    store: &CheckpointWeightStore,
+    slot: &str,
+    ckpt: &Arc<Checkpoint>,
+    component: Option<&str>,
+    headless: bool,
+) -> Result<MountedNativeLlm> {
+    let comp = select_llm_component(ckpt, component)?;
+    if comp.tensors.is_empty() {
+        return Err(Error::Unsupported(format!(
+            "cozytensors component {:?} has 0 tensors (opaque bundled asset; no native loader)",
+            comp.name
+        )));
+    }
+    validate_cozytensors_component_encodings(comp)?;
+
+    let raw_cfg = resolve_cozytensors_raw_config(ckpt, comp)?;
+    let detected = DetectedTeArch::from_config_json(&raw_cfg).ok_or_else(|| {
+        Error::Unsupported(format!(
+            "cozytensors component {:?} does not identify a supported LLM architecture",
+            comp.name
+        ))
+    })?;
+    let arch = detected.to_native_llm().ok_or_else(|| {
+        Error::Unsupported(format!(
+            "architecture `{}` is not natively supported by strassen-llm",
+            detected.as_str()
+        ))
+    })?;
+
+    let hf_cfg_val = if raw_cfg.get("general.architecture").is_some() {
+        gguf_kv_json_to_hf_json(&raw_cfg)?
+    } else {
+        raw_cfg.clone()
+    };
+    let hf_cfg_bytes = serde_json::to_vec(&hf_cfg_val)
+        .map_err(|e| Error::Config(format!("serialize LLM config json: {e}")))?;
+
+    let uses_gguf_keys = comp
+        .tensors
+        .iter()
+        .any(|t| t.key == "token_embd.weight" || t.key.starts_with("blk."));
+
+    let approx_weight_bytes: u64 = comp
+        .tensors
+        .iter()
+        .filter(|t| !headless || !is_lm_head_key(&t.key))
+        .map(|t| match &t.body {
+            Body::Data(loc) => loc.length,
+            Body::Encoded { parts, .. } => parts.iter().map(|p| p.length).sum(),
+        })
+        .sum();
+
+    let mut mount = CheckpointMount::new(slot, Arc::clone(ckpt), &comp.name).with_hf_llm_aliases();
+    if headless {
+        mount = mount.without_lm_head();
+    }
+    store
+        .mount(mount)
+        .map_err(|e| Error::Weights(format!("mount native TE slot '{slot}': {e}")))?;
+
+    // If the checkpoint splits vision weights into a sibling `visual` / `vision` component,
+    // mount it into the same slot so `qwen3_vl::vision_tower` finds `v.*` and `mm.*` seamlessly.
+    for sibling in ckpt.header().components() {
+        if sibling.name == comp.name || sibling.tensors.is_empty() {
+            continue;
+        }
+        let n = sibling.name.to_ascii_lowercase();
+        if (n == "visual" || n == "vision" || n == "vision_tower")
+            && validate_cozytensors_component_encodings(sibling).is_ok()
+        {
+            let _ = store.mount(
+                CheckpointMount::new(slot, Arc::clone(ckpt), &sibling.name).with_hf_llm_aliases(),
+            );
+        }
+    }
+
+    let retained_hint = raw_cfg
+        .get("cozy_h3")
+        .and_then(|v| v.get("retained_decoder_layers"))
+        .and_then(Json::as_u64)
+        .and_then(|v| usize::try_from(v).ok());
+
+    let (config_json, declared_layers, retained_layers, hidden_size, has_vision) = match arch {
+        NativeLlmArch::Qwen3 => {
+            let mut cfg = Qwen3Config::from_hf_config_json(&hf_cfg_bytes)
+                .map_err(|e| Error::Config(e.to_string()))?;
+            let declared = cfg.layers;
+            let mut retained = count_retained_layers(store, slot, declared);
+            if let Some(hint) = retained_hint {
+                retained = retained.min(hint.max(1));
+            }
+            cfg.layers = retained;
+            if store.contains(slot, "blk.0.attn_qkv.weight")
+                && !store.contains(slot, "blk.0.attn_q.weight")
+            {
+                cfg.fused_qkv = true;
+            }
+            let hidden = cfg.hidden_size;
+            let json = serde_json::to_value(&cfg)
+                .map_err(|e| Error::Config(format!("serialize Qwen3Config: {e}")))?;
+            (json, declared, retained, hidden, false)
+        }
+        NativeLlmArch::Qwen3Vl => {
+            let mut cfg = Qwen3VlConfig::from_hf_config_json(&hf_cfg_bytes)
+                .map_err(|e| Error::Config(e.to_string()))?;
+            let declared = cfg.layers;
+            let mut retained = count_retained_layers(store, slot, declared);
+            if let Some(hint) = retained_hint {
+                retained = retained.min(hint.max(1));
+            }
+            cfg.layers = retained;
+            if let Some(ref mut v) = cfg.vision {
+                apply_qwen3vl_preprocessor_overrides(ckpt, comp, v);
+            }
+            let has_vis = cfg.vision.is_some()
+                && (store.contains(slot, "v.patch_embd.weight")
+                    || store.contains(slot, "v.patch_embd.0.weight"));
+            let hidden = cfg.hidden_size;
+            let json = serde_json::to_value(&cfg)
+                .map_err(|e| Error::Config(format!("serialize Qwen3VlConfig: {e}")))?;
+            (json, declared, retained, hidden, has_vis)
+        }
+        NativeLlmArch::Qwen35 => {
+            let mut cfg = Qwen35Config::from_hf_config_json(&hf_cfg_bytes)
+                .map_err(|e| Error::Config(e.to_string()))?;
+            if uses_gguf_keys {
+                cfg.zero_centered_rmsnorm = false;
+            }
+            let declared = cfg.trunk_layers;
+            let mut retained = count_retained_layers(store, slot, declared);
+            if let Some(hint) = retained_hint {
+                retained = retained.min(hint.max(1));
+            }
+            cfg.trunk_layers = retained;
+            if cfg.layer_is_recurrent.len() > retained {
+                cfg.layer_is_recurrent.truncate(retained);
+            }
+            let hidden = cfg.hidden_size;
+            let json = serde_json::to_value(&cfg)
+                .map_err(|e| Error::Config(format!("serialize Qwen35Config: {e}")))?;
+            (json, declared, retained, hidden, false)
+        }
+    };
+
+    let has_output_norm = store.contains(slot, "output_norm.weight");
+    let tokenizer = load_cozytensors_llm_tokenizer(ckpt, comp, &raw_cfg)?;
+
+    Ok(MountedNativeLlm {
+        arch,
+        model: arch.model(),
+        config_json,
+        tokenizer,
+        declared_layers,
+        retained_layers,
+        hidden_size,
+        has_vision,
+        has_output_norm,
+        uses_gguf_keys,
+        approx_weight_bytes,
+    })
+}
+
+/// Locate a sibling `mmproj*.gguf` vision projector alongside `gguf_path`, if present.
+pub fn find_sibling_mmproj_gguf(gguf_path: &Path) -> Option<std::path::PathBuf> {
+    let parent = gguf_path.parent()?;
+    let mut candidates: Vec<std::path::PathBuf> = std::fs::read_dir(parent)
+        .ok()?
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| {
+            p.is_file()
+                && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    let lower = n.to_ascii_lowercase();
+                    lower.contains("mmproj") && lower.ends_with(".gguf")
+                })
+        })
+        .collect();
+    candidates.sort();
+    candidates.into_iter().next()
+}
+
+fn build_qwen3vl_vision_config_from_mmproj(
+    store: &CheckpointWeightStore,
+    slot: &str,
+    mm_meta: &GgufMetadata,
+    text_hidden_size: usize,
+) -> Result<Qwen3VlVisionConfig> {
+    let req_usize = |key: &str| -> Result<usize> {
+        mm_meta
+            .get(key)
+            .and_then(GgufValue::as_usize)
+            .ok_or_else(|| Error::Weights(format!("mmproj GGUF missing `{key}`")))
+    };
+    let depth = req_usize("clip.vision.block_count")?;
+    let hidden_size = req_usize("clip.vision.embedding_length")?;
+    let out_hidden_size = mm_meta
+        .get("clip.vision.projection_dim")
+        .and_then(GgufValue::as_usize)
+        .unwrap_or(text_hidden_size);
+    let num_heads = req_usize("clip.vision.attention.head_count")?;
+    let intermediate_size = req_usize("clip.vision.feed_forward_length")?;
+    let patch_size = mm_meta
+        .get("clip.vision.patch_size")
+        .and_then(GgufValue::as_usize)
+        .unwrap_or(16);
+    let spatial_merge_size = mm_meta
+        .get("clip.vision.spatial_merge_size")
+        .and_then(GgufValue::as_usize)
+        .unwrap_or(2);
+    let layer_norm_eps = mm_meta
+        .get("clip.vision.attention.layer_norm_epsilon")
+        .and_then(GgufValue::as_f32)
+        .unwrap_or(1e-6);
+
+    let num_position_embeddings = store
+        .resolve(slot, "v.position_embd.weight")
+        .ok()
+        .and_then(|m| m.shape.as_deref().and_then(|s| s.first().copied()))
+        .unwrap_or(2304);
+
+    let mut deepstack_visual_indexes: Vec<usize> = Vec::new();
+    for i in 0..depth {
+        if store.contains(slot, &format!("v.deepstack.{i}.fc1.weight"))
+            || store.contains(slot, &format!("v.deepstack.{i}.norm.weight"))
+        {
+            deepstack_visual_indexes.push(i);
+        }
+    }
+
+    let parse_rgb3 = |key: &str, fallback: [f32; 3]| -> [f32; 3] {
+        mm_meta
+            .get(key)
+            .and_then(GgufValue::as_f32_slice)
+            .filter(|s| s.len() == 3)
+            .map(|s| [s[0], s[1], s[2]])
+            .unwrap_or(fallback)
+    };
+    let image_mean = parse_rgb3("clip.vision.image_mean", [0.5, 0.5, 0.5]);
+    let image_std = parse_rgb3("clip.vision.image_std", [0.5, 0.5, 0.5]);
+    let min_pixels = mm_meta
+        .get("clip.vision.image_min_pixels")
+        .and_then(GgufValue::as_u64)
+        .unwrap_or(65_536);
+    let max_pixels = mm_meta
+        .get("clip.vision.image_max_pixels")
+        .and_then(GgufValue::as_u64)
+        .unwrap_or(16_777_216)
+        .max(min_pixels);
+    let use_gelu_erf = mm_meta
+        .get("clip.use_gelu")
+        .and_then(GgufValue::as_bool)
+        .unwrap_or(false);
+
+    let cfg = Qwen3VlVisionConfig {
+        in_channels: 3,
+        patch_size,
+        temporal_patch_size: 2,
+        spatial_merge_size,
+        hidden_size,
+        out_hidden_size,
+        depth,
+        num_heads,
+        intermediate_size,
+        num_position_embeddings,
+        layer_norm_eps,
+        rope_theta: 10_000.0,
+        rope_sections: None,
+        deepstack_visual_indexes,
+        min_pixels,
+        max_pixels,
+        image_mean,
+        image_std,
+        vision_start_token_id: DEFAULT_VISION_START_ID,
+        vision_end_token_id: DEFAULT_VISION_END_ID,
+        image_pad_token_id: DEFAULT_IMAGE_PAD_ID,
+        video_pad_token_id: DEFAULT_VIDEO_PAD_ID,
+        video_sample_fps: Some(DEFAULT_VIDEO_SAMPLE_FPS),
+        use_gelu_erf,
+        has_pre_ln: store.contains(slot, "v.pre_ln.weight"),
+        has_post_ln: store.contains(slot, "v.post_ln.weight"),
+    };
+    cfg.validate().map_err(|e| Error::Config(e.to_string()))?;
+    Ok(cfg)
+}
+
+/// Mount a standalone `.gguf` (+ optional sibling `mmproj*.gguf`) text-encoder file lazily into
+/// `store` under `slot` (`F32`/`F16`/`BF16`/`Q8_0`/`Q4_K`), resolving typed `strassen-llm` slot
+/// config and tokenizer (`tokenizer.json` or embedded GGUF metadata) (`cr-445`).
+pub fn mount_gguf_llm_into_store(
+    store: &CheckpointWeightStore,
+    slot: &str,
+    gguf_path: &Path,
+    mmproj_path: Option<&Path>,
+    headless: bool,
+) -> Result<MountedNativeLlm> {
+    let mut opts = GgufMountOptions::new().with_hf_llm_aliases();
+    if headless {
+        opts = opts.without_lm_head();
+    }
+    let meta = store
+        .mount_gguf_file(slot, gguf_path, opts)
+        .map_err(|e| Error::Unsupported(format!("mount GGUF '{}': {e}", gguf_path.display())))?;
+
+    let detected = DetectedTeArch::from_tag(&meta.architecture).ok_or_else(|| {
+        Error::Unsupported(format!(
+            "GGUF architecture {:?} is not supported by native strassen-llm text encoder",
+            meta.architecture
+        ))
+    })?;
+    let arch = detected.to_native_llm().ok_or_else(|| {
+        Error::Unsupported(format!(
+            "architecture `{}` is not natively supported by strassen-llm",
+            detected.as_str()
+        ))
+    })?;
+
+    // Optional sibling `mmproj*.gguf` vision projector for multimodal Qwen3-VL.
+    let mm_meta = if let Some(mp) = mmproj_path.filter(|p| p.is_file()) {
+        Some(
+            store
+                .mount_gguf_mmproj_file(slot, mp, GgufMountOptions::new())
+                .map_err(|e| {
+                    Error::Weights(format!("mount mmproj GGUF '{}': {e}", mp.display()))
+                })?,
+        )
+    } else {
+        None
+    };
+
+    // Synthesize HF-compatible config JSON from GGUF metadata (plus sibling config.json if present).
+    let sibling_cfg_bytes = gguf_path
+        .parent()
+        .map(|p| p.join("config.json"))
+        .filter(|p| p.is_file())
+        .and_then(|p| std::fs::read(&p).ok());
+    let hf_cfg_bytes = match sibling_cfg_bytes {
+        Some(b) => b,
+        None => {
+            let mut val: Json = serde_json::from_slice(
+                &meta
+                    .to_hf_config_json()
+                    .map_err(|e| Error::Config(e.to_string()))?,
+            )
+            .map_err(|e| Error::Config(format!("parse synthesized GGUF config json: {e}")))?;
+            if let Some(obj) = val.as_object_mut() {
+                if let Some(sections) = meta.rope_dimension_sections() {
+                    obj.insert(
+                        "rope_scaling".into(),
+                        serde_json::json!({ "mrope_section": sections }),
+                    );
+                }
+                if let Some(v) = meta.arch_get("full_attention_interval").and_then(GgufValue::as_u64) {
+                    obj.insert("full_attention_interval".into(), Json::from(v));
+                }
+                if let Some(v) = meta.arch_get("ssm.conv_kernel").and_then(GgufValue::as_u64) {
+                    obj.insert("linear_conv_kernel_dim".into(), Json::from(v));
+                }
+                if let Some(v) = meta.arch_get("ssm.group_count").and_then(GgufValue::as_u64) {
+                    obj.insert("linear_num_key_heads".into(), Json::from(v));
+                }
+                if let Some(v) = meta.arch_get("ssm.time_step_rank").and_then(GgufValue::as_u64) {
+                    obj.insert("linear_num_value_heads".into(), Json::from(v));
+                }
+                if let Some(v) = meta.arch_get("ssm.state_size").and_then(GgufValue::as_u64) {
+                    obj.insert("linear_key_head_dim".into(), Json::from(v));
+                }
+                if let Some(rot_dim) = meta.arch_get("rope.dimension_count").and_then(GgufValue::as_u64)
+                    && let Some(hd) = meta.key_length
+                    && hd > 0
+                {
+                    obj.insert(
+                        "partial_rotary_factor".into(),
+                        Json::from((rot_dim as f64) / (hd as f64)),
+                    );
+                }
+            }
+            serde_json::to_vec(&val)
+                .map_err(|e| Error::Config(format!("serialize GGUF config json: {e}")))?
+        }
+    };
+
+    let (config_json, declared_layers, retained_layers, hidden_size, has_vision) = match arch {
+        NativeLlmArch::Qwen3 => {
+            let mut cfg = Qwen3Config::from_hf_config_json(&hf_cfg_bytes)
+                .map_err(|e| Error::Config(e.to_string()))?;
+            let declared = cfg.layers;
+            let retained = count_retained_layers(store, slot, declared);
+            cfg.layers = retained;
+            if store.contains(slot, "blk.0.attn_qkv.weight")
+                && !store.contains(slot, "blk.0.attn_q.weight")
+            {
+                cfg.fused_qkv = true;
+            }
+            let hidden = cfg.hidden_size;
+            let json = serde_json::to_value(&cfg)
+                .map_err(|e| Error::Config(format!("serialize Qwen3Config: {e}")))?;
+            (json, declared, retained, hidden, false)
+        }
+        NativeLlmArch::Qwen3Vl => {
+            let mut cfg = Qwen3VlConfig::from_hf_config_json(&hf_cfg_bytes)
+                .map_err(|e| Error::Config(e.to_string()))?;
+            let declared = cfg.layers;
+            let retained = count_retained_layers(store, slot, declared);
+            cfg.layers = retained;
+            if let Some(sections) = meta.rope_dimension_sections() {
+                let mut arr = [0i32; 4];
+                for (i, &s) in sections.iter().take(4).enumerate() {
+                    arr[i] = s;
+                }
+                cfg.mrope_sections = arr;
+            }
+            if cfg.vision.is_none()
+                && let Some(ref mm) = mm_meta
+            {
+                let vcfg = build_qwen3vl_vision_config_from_mmproj(
+                    store,
+                    slot,
+                    mm,
+                    cfg.hidden_size,
+                )?;
+                cfg.deepstack_layers = vcfg.deepstack_visual_indexes.len();
+                cfg.vision = Some(vcfg);
+            }
+            let has_vis = cfg.vision.is_some()
+                && (store.contains(slot, "v.patch_embd.weight")
+                    || store.contains(slot, "v.patch_embd.0.weight"));
+            let hidden = cfg.hidden_size;
+            let json = serde_json::to_value(&cfg)
+                .map_err(|e| Error::Config(format!("serialize Qwen3VlConfig: {e}")))?;
+            (json, declared, retained, hidden, has_vis)
+        }
+        NativeLlmArch::Qwen35 => {
+            let mut cfg = Qwen35Config::from_hf_config_json(&hf_cfg_bytes)
+                .map_err(|e| Error::Config(e.to_string()))?;
+            // GGUF Qwen3.5 RMSNorm weights already fold `+1.0`.
+            cfg.zero_centered_rmsnorm = false;
+            let declared = cfg.trunk_layers;
+            let retained = count_retained_layers(store, slot, declared);
+            cfg.trunk_layers = retained;
+            if cfg.layer_is_recurrent.len() > retained {
+                cfg.layer_is_recurrent.truncate(retained);
+            }
+            let hidden = cfg.hidden_size;
+            let json = serde_json::to_value(&cfg)
+                .map_err(|e| Error::Config(format!("serialize Qwen35Config: {e}")))?;
+            (json, declared, retained, hidden, false)
+        }
+    };
+
+    // Load tokenizer: prefer sibling `tokenizer.json` (+ `tokenizer_config.json`), fallback to
+    // embedded GGUF vocabulary & merges via `GgufMetadata::build_tokenizer()`.
+    let tokenizer = if let Some(parent) = gguf_path.parent()
+        && parent.join("tokenizer.json").is_file()
+    {
+        Tokenizer::from_hf_dir(parent)?
+    } else {
+        meta.build_tokenizer()
+            .map_err(|e| Error::Unsupported(format!("GGUF tokenizer load: {e}")))?
+    };
+
+    let mut approx_weight_bytes = std::fs::metadata(gguf_path).map(|m| m.len()).unwrap_or(0);
+    if let Some(mp) = mmproj_path.filter(|p| p.is_file()) {
+        approx_weight_bytes = approx_weight_bytes
+            .saturating_add(std::fs::metadata(mp).map(|m| m.len()).unwrap_or(0));
+    }
+
+    Ok(MountedNativeLlm {
+        arch,
+        model: arch.model(),
+        config_json,
+        tokenizer,
+        declared_layers,
+        retained_layers,
+        hidden_size,
+        has_vision,
+        has_output_norm: store.contains(slot, "output_norm.weight"),
+        uses_gguf_keys: true,
+        approx_weight_bytes,
+    })
+}

@@ -28,6 +28,7 @@ cuda = [
     "varena/cuda",
     "strassen/cuda",
     "strassen-components/cuda",
+    "strassen-llm/cuda",
     "strassen-model/cuda",
     "anima/cuda",
     "birefnet/cuda",
@@ -75,6 +76,7 @@ cozy-wasm-host = { workspace = true }
 platform = { workspace = true, features = ["seams-core"] }
 strassen = { path = "../strassen" }
 strassen-components.workspace = true
+strassen-llm = { workspace = true }
 strassen-media.workspace = true
 strassen-model.workspace = true
 executor-api.workspace = true
