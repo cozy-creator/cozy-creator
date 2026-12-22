@@ -32,13 +32,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::author::facade::{HandleRecord, RequestHost, Tensor};
 use crate::author::host_tensor::HostTensor;
-use crate::author::media::{Audio, Bounded, Image, Video};
+use crate::author::media::{Artifact, Audio, Bounded, Image, Video};
 use crate::author::needs::SlotConfig;
 use crate::author::net::{AuthorError, AuthorResult, Value};
 use crate::author::ops::{Approx, Attn, Causal, Ops, SegKind, Seq, SeqLayout};
 use crate::author::pending::Pending;
 use crate::author::text::{
-    Encoded, ImageSpan, LayerPack, Overflow, Tap, Taps, Template, TextEncode, TextMeta, TokenKind,
+    Encoded, ImageSpan, LayerPack, Overflow, Tap, Template, TextEncode, TextMeta, TokenKind,
 };
 use crate::exec::graph::{
     AttentionMask, CanonicalF32, DType, Layout, OpGraph, PrecisionReq, TensorDesc,
@@ -2384,7 +2384,7 @@ pub(crate) fn render_chat_template(
         }
     }
 
-    let mut toks = Tokens::from_parts(
+    let toks = Tokens::from_parts(
         ids,
         media_spans,
         kinds,
@@ -2418,7 +2418,7 @@ fn media_to_info(media: &Media) -> MediaInfo {
             kind: MediaKind::Video,
             width: video.width(),
             height: video.height(),
-            frames: video.frames(),
+            frames: video.frame_count(),
             fps: *fps,
             frame_times: Vec::new(),
             samples: 0,
@@ -2432,7 +2432,10 @@ fn media_to_info(media: &Media) -> MediaInfo {
             frames: 0,
             fps: 0.0,
             frame_times: Vec::new(),
-            samples: audio.samples(),
+            samples: audio
+                .duration_ms()
+                .saturating_mul(u64::from(audio.sample_rate()))
+                / 1000,
             sample_rate: audio.sample_rate(),
             channels: u32::from(audio.channels()),
         },

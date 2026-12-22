@@ -11954,15 +11954,14 @@ impl LiveExecBackend {
                 let sec1 = sec0 + sections[1].max(0) as usize;
                 let sec2 = sec1 + sections[2].max(0) as usize;
                 let theta_f64 = f64::from(theta.to_f32().max(1.0));
-                let read_pos = |axis_idx: usize, s_idx: usize| -> i32 {
-                    let elem = if is_mrope {
-                        axis_idx * seq + s_idx
-                    } else {
-                        s_idx
-                    };
+                let pos_count = if is_mrope { 4 * seq } else { seq };
+                let mut pos_vals = Vec::with_capacity(pos_count);
+                for elem in 0..pos_count {
                     let off = pos_off + elem * 4;
-                    i32::from_le_bytes(self.cpu_arena[off..off + 4].try_into().unwrap())
-                };
+                    pos_vals.push(i32::from_le_bytes(
+                        self.cpu_arena[off..off + 4].try_into().unwrap(),
+                    ));
+                }
                 for b in 0..batch {
                     for s in 0..seq {
                         for h in 0..heads {
@@ -11979,7 +11978,11 @@ impl LiveExecBackend {
                                 } else {
                                     3
                                 };
-                                let pos_val = read_pos(p_axis, s);
+                                let pos_val = if is_mrope {
+                                    pos_vals[p_axis * seq + s]
+                                } else {
+                                    pos_vals[s]
+                                };
                                 let freq = 1.0 / theta_f64.powf((2 * i) as f64 / (*rot_dim as f64));
                                 let angle = f64::from(pos_val) * freq;
                                 let (cos_v, sin_v) = (angle.cos() as f32, angle.sin() as f32);
