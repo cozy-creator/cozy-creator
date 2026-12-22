@@ -939,7 +939,8 @@ fn merge_four<'g>(
     o.reshape(x, [n_patches / 4, hidden * 4])
 }
 
-/// Two-layer GELU spatial-merger MLP projector (`fc1 -> gelu -> fc2`, both with bias).
+/// Two-layer GELU spatial-merger MLP projector (`fc1 -> gelu_erf -> fc2`, both with bias;
+/// matches HF `Qwen3VLVisionPatchMerger` `nn.GELU()`).
 fn gelu_projector<'g>(
     scope: &Ops<'g>,
     fc1_key: &str,
@@ -949,7 +950,7 @@ fn gelu_projector<'g>(
     out_dim: usize,
 ) -> AuthorResult<Value<'g>> {
     let h = scope.linear_bias(fc1_key, x, merged_dim)?;
-    let h = scope.gelu(h)?;
+    let h = scope.gelu_erf(h)?;
     scope.linear_bias(fc2_key, h, out_dim)
 }
 

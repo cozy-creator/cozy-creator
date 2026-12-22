@@ -429,6 +429,17 @@ mod graph_lease_tests {
 }
 
 #[cfg(feature = "cuda")]
+struct WarmGraphFastEntry {
+    graph_fingerprint: crate::exec::graph::GraphFingerprint,
+    prepared_exec_generation: u64,
+    pinned_epoch: u64,
+    arena_va: CuDevicePtr,
+    direct_va_hash: u64,
+    slot_idx: usize,
+    check_receipt: crate::exec::check::CheckReceipt,
+}
+
+#[cfg(feature = "cuda")]
 struct CudaExecState {
     // Declared first so pinned staging ring drains & frees before CUDA events/buffers (#5369).
     dma_ring: Option<PinnedDmaRing>,
@@ -436,12 +447,14 @@ struct CudaExecState {
     prepared_outputs: BTreeMap<ValId, (DeviceBuf, u64)>,
     alloc_witness: Option<StreamAllocWitness>,
     pinned: PinnedWeightCache<DeviceBuf>,
+    pinned_epoch: u64,
     staged: BTreeMap<SlotId, CudaStagedSlot>,
     events: BTreeMap<EventId, SyncEvent>,
     graph_owner: Arc<()>,
     graph_ns: usize,
     prepared_exec_generation: u64,
     captured_plans: CapturedGraphCache,
+    warm_graph_fast_path: Option<WarmGraphFastEntry>,
     graphlets: GraphletCache,
     last_residency_mode: Option<ResidencyMode>,
     cached_i64_scalars: std::sync::Mutex<BTreeMap<ValId, i64>>,
@@ -462,12 +475,14 @@ impl CudaExecState {
             prepared_outputs: BTreeMap::new(),
             alloc_witness: None,
             pinned: PinnedWeightCache::new(),
+            pinned_epoch: 1,
             staged: BTreeMap::new(),
             events: BTreeMap::new(),
             graph_owner: Arc::new(()),
             graph_ns: NEXT_GRAPH_NS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             prepared_exec_generation: 1,
             captured_plans: CapturedGraphCache::new(DEFAULT_MAX_CAPTURED_PLANS),
+            warm_graph_fast_path: None,
             graphlets: GraphletCache::default(),
             last_residency_mode: None,
             cached_i64_scalars: std::sync::Mutex::new(BTreeMap::new()),
@@ -483,6 +498,8 @@ fn retire_graphs(engine: &Engine, state: &mut CudaExecState, include_whole_plan:
     let mut leases = state.graphlets.invalidate_all();
     if include_whole_plan {
         leases.extend(state.captured_plans.retire_all());
+        state.warm_graph_fast_path = None;
+        state.pinned_epoch = state.pinned_epoch.wrapping_add(1);
     }
     if !leases.is_empty() {
         engine.destroy_graph_slots(&leases);
@@ -1204,6 +1221,8 @@ impl LiveExecBackend {
         #[cfg(feature = "cuda")]
         if let Some(state) = &mut self.cuda_state {
             state.prepared_exec_generation = state.prepared_exec_generation.wrapping_add(1).max(1);
+            state.pinned_epoch = state.pinned_epoch.wrapping_add(1);
+            state.warm_graph_fast_path = None;
             if state.pinned.keys_any(|k| affected(k)) {
                 // Captured graphs may reference these addresses. Drain both streams, retire
                 // affected graphs, and release only affected pinned weights so unrelated warm
@@ -1503,6 +1522,100 @@ impl LiveExecBackend {
         output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
         build_ordered: bool,
     ) -> Result<BoundExecOutput, ExecError> {
+        // Zero-overhead warm CUDA Graph replay fast path: when the exact graph fingerprint,
+        // prepared generation, pinned-weight epoch, arena VA, and direct-VA KV buffer pointers
+        // match the last verified captured graph (and all outputs are host-readback with zero
+        // device-copy inputs), skip redundant `verify_schedule` + `prepare` + SHA-256 layout
+        // hashing + 311-entry pinned VA map reconstruction!
+        let all_host_outputs = output_bindings
+            .values()
+            .all(|b| matches!(b, ExecOutputBinding::Host));
+        let mut fast_direct_va_hash: u64 = 0xcbf29ce484222325;
+        let mut fast_inputs_ok = all_host_outputs && !self.cost_tracker.is_enabled();
+        if fast_inputs_ok {
+            for &inp_val in &graph.inputs {
+                match inputs.get(&inp_val) {
+                    Some(ExecInput::Host(_)) => {}
+                    Some(ExecInput::DeviceDirect(handle)) => {
+                        if let Some(desc) = graph.value_desc(inp_val)
+                            && let Some(slice) = plan.arena.value_slices.get(&inp_val)
+                            && let Ok(ptr) =
+                                self.tensor_store
+                                    .cuda_device_ptr(handle, desc, slice.len as usize)
+                        {
+                            fast_direct_va_hash ^= inp_val.0 as u64;
+                            fast_direct_va_hash = fast_direct_va_hash.wrapping_mul(0x100000001b3);
+                            fast_direct_va_hash ^= ptr;
+                            fast_direct_va_hash = fast_direct_va_hash.wrapping_mul(0x100000001b3);
+                        } else {
+                            fast_inputs_ok = false;
+                            break;
+                        }
+                    }
+                    _ => {
+                        fast_inputs_ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if fast_inputs_ok {
+            let fast_hit = self.cuda_state.as_ref().and_then(|s| {
+                let entry = s.warm_graph_fast_path.as_ref()?;
+                let arena_va = s.arena.as_ref().map_or(0, DeviceBuf::ptr);
+                if entry.graph_fingerprint == plan.graph_fingerprint
+                    && entry.prepared_exec_generation == s.prepared_exec_generation
+                    && entry.pinned_epoch == s.pinned_epoch
+                    && entry.arena_va == arena_va
+                    && entry.direct_va_hash == fast_direct_va_hash
+                    && s.captured_plans
+                        .is_fingerprint_live(plan.graph_fingerprint, |lease| {
+                            self.engine.is_graph_slot_live(lease)
+                        })
+                {
+                    Some((entry.slot_idx, entry.check_receipt.clone()))
+                } else {
+                    None
+                }
+            });
+            if let Some((slot_idx, check_receipt)) = fast_hit {
+                super::cancel::check()?;
+                self.begin_run_telemetry();
+                let allocs_before = self.allocations_since_ready();
+                for &inp_val in &graph.inputs {
+                    if let Some(ExecInput::Host(bytes)) = inputs.get(&inp_val) {
+                        let slice = &plan.arena.value_slices[&inp_val];
+                        self.write_input(slice, bytes)?;
+                    }
+                }
+                {
+                    let cuda = self
+                        .engine
+                        .cuda_inner()
+                        .map_err(|e| map_strassen_err("cuda_graph_fast_replay", 0, e))?;
+                    cuda.launch_graph(slot_idx)
+                        .map_err(|e| map_strassen_err("cuda_graph_fast_replay", 0, e))?;
+                }
+                self.stats.cuda_graph_replays = self.stats.cuda_graph_replays.saturating_add(1);
+                let (host_outputs, device_outputs, ordered_outputs) =
+                    export_bound_outputs(graph, plan, self, output_bindings, None, build_ordered)?;
+                let allocs_after = self.allocations_since_ready();
+                let unplanned = allocs_after.saturating_sub(allocs_before);
+                if unplanned > 0 {
+                    release_exported_device_outputs(self, &device_outputs, &ordered_outputs);
+                    return Err(ExecError::UnplannedAllocation { count: unplanned });
+                }
+                return Ok(BoundExecOutput {
+                    ordered_outputs,
+                    host_outputs,
+                    device_outputs,
+                    residency_mode: plan.residency_mode,
+                    allocations_during_run: unplanned,
+                    check_receipt,
+                });
+            }
+        }
+
         let check_receipt = verify_schedule(graph, plan)?;
         self.validate_bound_inputs(graph, plan, inputs)?;
         self.begin_run_telemetry();
@@ -1586,6 +1699,26 @@ impl LiveExecBackend {
                 .map_err(|e| map_strassen_err("cuda_graph_replay", 0, e))?;
             cuda.sync_compute_stream()
                 .map_err(|e| map_strassen_err("cuda_graph_replay_sync", 0, e))?;
+            if let Some(state) = self.cuda_state.as_mut() {
+                let mut d_hash: u64 = 0xcbf29ce484222325;
+                for &v in &graph.inputs {
+                    if let Some(&p) = state.direct_device_input_ptrs.get(&v) {
+                        d_hash ^= v.0 as u64;
+                        d_hash = d_hash.wrapping_mul(0x100000001b3);
+                        d_hash ^= p;
+                        d_hash = d_hash.wrapping_mul(0x100000001b3);
+                    }
+                }
+                state.warm_graph_fast_path = Some(WarmGraphFastEntry {
+                    graph_fingerprint: plan.graph_fingerprint,
+                    prepared_exec_generation: exec_gen,
+                    pinned_epoch: state.pinned_epoch,
+                    arena_va,
+                    direct_va_hash: d_hash,
+                    slot_idx,
+                    check_receipt: check_receipt.clone(),
+                });
+            }
             self.stats.cuda_graph_replays = self.stats.cuda_graph_replays.saturating_add(1);
         } else if self.is_capture_declined(plan_layout_digest, None) {
             // L1: This `(plan_layout_digest, whole-plan)` previously declined capture; execute
@@ -1660,6 +1793,17 @@ impl LiveExecBackend {
                                     cuda.sync_compute_stream()
                                         .map_err(|e| map_strassen_err("cuda_graph_sync", 0, e))?;
                                     if let Some(state) = self.cuda_state.as_mut() {
+                                        let captured_slot_idx = slot_lease.slot_idx;
+                                        let mut d_hash: u64 = 0xcbf29ce484222325;
+                                        for &v in &graph.inputs {
+                                            if let Some(&p) = state.direct_device_input_ptrs.get(&v)
+                                            {
+                                                d_hash ^= v.0 as u64;
+                                                d_hash = d_hash.wrapping_mul(0x100000001b3);
+                                                d_hash ^= p;
+                                                d_hash = d_hash.wrapping_mul(0x100000001b3);
+                                            }
+                                        }
                                         let evicted =
                                             state.captured_plans.insert(CapturedComputeGraph {
                                                 fingerprint: plan.graph_fingerprint,
@@ -1672,6 +1816,15 @@ impl LiveExecBackend {
                                         if !evicted.is_empty() {
                                             self.engine.destroy_graph_slots(&evicted);
                                         }
+                                        state.warm_graph_fast_path = Some(WarmGraphFastEntry {
+                                            graph_fingerprint: plan.graph_fingerprint,
+                                            prepared_exec_generation: exec_gen,
+                                            pinned_epoch: state.pinned_epoch,
+                                            arena_va,
+                                            direct_va_hash: d_hash,
+                                            slot_idx: captured_slot_idx,
+                                            check_receipt: check_receipt.clone(),
+                                        });
                                         self.stats.captured_graph_count =
                                             state.captured_plans.len() as u64;
                                     }
@@ -3610,6 +3763,8 @@ impl ExecBackend for LiveExecBackend {
         expected_desc: &TensorDesc,
         handle: &DeviceTensorId,
     ) -> Result<(), ExecError> {
+        #[cfg(not(feature = "cuda"))]
+        let _ = val_id;
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda()
             && self
@@ -3965,6 +4120,8 @@ impl LiveExecBackend {
                 state.arena = None;
                 if clear_pinned {
                     state.pinned.clear();
+                    state.pinned_epoch = state.pinned_epoch.wrapping_add(1);
+                    state.warm_graph_fast_path = None;
                 }
             }
         }
@@ -4867,6 +5024,8 @@ impl LiveExecBackend {
             cuda.sync_compute_stream()
                 .map_err(|e| map_strassen_err("prepare_cuda_evict_sync", 0, e))?;
             let (evicted, freed_bytes) = state.pinned.evict_all_non_required(&required_keys);
+            state.pinned_epoch = state.pinned_epoch.wrapping_add(1);
+            state.warm_graph_fast_path = None;
             let evicted: BTreeSet<WeightKey> = evicted.into_iter().collect();
             let retired = state.captured_plans.retire_referencing_keys(&evicted);
             if !retired.is_empty() {
@@ -4978,6 +5137,8 @@ impl LiveExecBackend {
         }
         for (key, (buf, alloc_bytes)) in pending {
             state.pinned.insert(key, buf, alloc_bytes);
+            state.pinned_epoch = state.pinned_epoch.wrapping_add(1);
+            state.warm_graph_fast_path = None;
         }
         self.stats.resident_pinned_bytes = state.pinned.total_bytes();
         self.stats.captured_graph_count = state.captured_plans.len() as u64;

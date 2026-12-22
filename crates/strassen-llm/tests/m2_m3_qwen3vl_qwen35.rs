@@ -19,7 +19,7 @@ use strassen::author::{
     ArtifactStore, AuthorSession, CheckpointWeightStore, OperationId, RequestSpec,
 };
 use strassen::prelude::{
-    DraftPolicy, GenerateOptions, Grammar, Image, Media, Sampling, StopReason,
+    Bounded, DraftPolicy, GenerateOptions, Grammar, Image, Media, Sampling, StopReason,
 };
 use strassen::tokenizer::Tokenizer;
 use strassen::{Engine, HardwareBudget, SmArch};
@@ -1158,7 +1158,7 @@ fn qwen3_vl_headless_0_1_2_swapped_refs_deepstack_and_multimodal_generate() {
                 || {},
             ))?;
             let gen_out = block_on(user_pkg::run_vl_generate(req, "describe red", img_a.clone(), 4))?;
-            Ok((r0, r1, r2_ab, r2_ba, gen_out))
+            Ok::<_, strassen::author::AuthorError>((r0, r1, r2_ab, r2_ba, gen_out))
         })
         .unwrap();
 
@@ -1293,7 +1293,7 @@ fn qwen3_5_hybrid_gdn_mtp_shifted_own_kv_rollback_fork_reuse_and_grammar() {
         })
         .unwrap();
         assert_eq!(base_out.tokens.len(), 6);
-        assert_eq!(base_toks, base_consumed);
+        assert_eq!(base_toks, base_consumed + 1);
 
         // 2. Owner decision (2026-12-22): `DraftPolicy::Auto` stays OFF by default!
         let opts_auto = GenerateOptions {
@@ -1336,7 +1336,7 @@ fn qwen3_5_hybrid_gdn_mtp_shifted_own_kv_rollback_fork_reuse_and_grammar() {
             force_out.tokens, base_out.tokens,
             "real ShiftedOwnKv MTP speculative decode must match non-speculative greedy (hf={hf_style})"
         );
-        assert_eq!(force_toks, force_consumed);
+        assert_eq!(force_toks, force_consumed + 1);
 
         // 4. Exhaustive diagnostic draft match-count matrix: 0, 1, 2, 3, 4 matches + all-accepted bonus!
         let b = &base_out.tokens;
@@ -1364,7 +1364,7 @@ fn qwen3_5_hybrid_gdn_mtp_shifted_own_kv_rollback_fork_reuse_and_grammar() {
                 diag_out.tokens, base_out.tokens,
                 "ShiftedOwnKv diagnostic matches={matches} must match baseline bit-exact (hf={hf_style})"
             );
-            assert_eq!(diag_toks, diag_consumed);
+            assert_eq!(diag_toks, diag_consumed + 1);
         }
 
         // 5. Terminal matched stop inside a speculative round (stop on token index 2).
@@ -1372,7 +1372,7 @@ fn qwen3_5_hybrid_gdn_mtp_shifted_own_kv_rollback_fork_reuse_and_grammar() {
         let opts_stop = GenerateOptions {
             sampling: Sampling::Greedy,
             max_tokens: 6,
-            stop: vec![stop_tok_str],
+            stop: Bounded::new(vec![stop_tok_str]).unwrap(),
             draft: DraftPolicy::Force(4),
             ..GenerateOptions::default()
         };
@@ -1390,7 +1390,7 @@ fn qwen3_5_hybrid_gdn_mtp_shifted_own_kv_rollback_fork_reuse_and_grammar() {
         assert!(stop_out.tokens.len() <= 3);
 
         // 6. Grammar lockstep with forced draft: must honor allowed tokens cleanly.
-        let alpha_id = make_vl_tokenizer().encode("alpha", false)[0];
+        let alpha_id = make_vl_tokenizer().encode("alpha")[0];
         let opts_gram = GenerateOptions {
             sampling: Sampling::Greedy,
             max_tokens: 3,
@@ -1410,8 +1410,12 @@ fn qwen3_5_hybrid_gdn_mtp_shifted_own_kv_rollback_fork_reuse_and_grammar() {
         .unwrap();
         assert!(gram_out.text.contains("alpha"));
 
-        // 7. `.reusable()` exact-cut prefix hit on recurrent GDN + full KV state!
-        let (reuse_out, _, _) = with_request(&mut host, |req| {
+        // 7. `.reusable()` recurrent legal-cut discipline:
+        //    - Step 1 cached `consumed == 8` (3 prompt + 5 generated), so re-querying the 3-token
+        //      prefix MUST miss (`lcp = 3 < 8`, cannot rewind GDN recurrent state!).
+        //    - Caching a `max_tokens = 1` turn (`consumed == 3`) and then continuing from that
+        //      exact 3-token cut (`lcp == 3 == entry.consumed`) MUST hit `usage.cached == 3`!
+        let (partial_cut_out, _, _) = with_request(&mut host, |req| {
             block_on(user_pkg::run_qwen35_generate(
                 req,
                 "describe alpine lake",
@@ -1421,11 +1425,53 @@ fn qwen3_5_hybrid_gdn_mtp_shifted_own_kv_rollback_fork_reuse_and_grammar() {
             ))
         })
         .unwrap();
-        assert_eq!(reuse_out.tokens, base_out.tokens);
-        assert!(
-            reuse_out.usage.cached > 0,
-            "exact-cut recurrent prefix must hit .reusable() cache"
+        assert_eq!(partial_cut_out.tokens, base_out.tokens);
+        assert_eq!(
+            partial_cut_out.usage.cached, 0,
+            "partial-cut recurrent prefix (lcp < consumed) must NOT hit .reusable() cache"
         );
+
+        let opts_1 = GenerateOptions {
+            sampling: Sampling::Greedy,
+            max_tokens: 1,
+            draft: DraftPolicy::Off,
+            ..GenerateOptions::default()
+        };
+        let _ = with_request(&mut host, |req| {
+            block_on(user_pkg::run_qwen35_generate(
+                req,
+                "describe alpine lake",
+                &opts_1,
+                true,
+                None,
+            ))
+        })
+        .unwrap();
+        let (exact_cut_out, _, _) = with_request(&mut host, |req| {
+            block_on(user_pkg::run_qwen35_generate(
+                req,
+                "describe alpine lake red",
+                &opts_off,
+                true,
+                None,
+            ))
+        })
+        .unwrap();
+        let (fresh_ext_out, _, _) = with_request(&mut host, |req| {
+            block_on(user_pkg::run_qwen35_generate(
+                req,
+                "describe alpine lake red",
+                &opts_off,
+                false,
+                None,
+            ))
+        })
+        .unwrap();
+        assert_eq!(
+            exact_cut_out.usage.cached, 3,
+            "exact-cut recurrent continuation (lcp == entry.consumed) must hit .reusable() cache"
+        );
+        assert_eq!(exact_cut_out.tokens, fresh_ext_out.tokens);
 
         // 8. `Session::fork()` CoW isolation of BOTH full KV and GDN recurrent/conv state!
         let (child_out, oracle_out) = with_request(&mut host, |req| {

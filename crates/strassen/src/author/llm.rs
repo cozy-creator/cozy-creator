@@ -52,6 +52,7 @@ use crate::tokenizer::Tokenizer;
 use crate::v1::adapter::{f16_bits_to_f32, f32_to_f16_bits};
 
 /// Mixed host/device/direct-VA graph input passed to `RequestHost::run_graph_fast_host_outputs`.
+#[allow(dead_code)]
 pub(crate) enum FastGraphInput<'a> {
     Host(&'a [u8]),
     Device(u64),
@@ -542,6 +543,7 @@ pub(crate) struct RecordedKvLayerSpec {
 pub(crate) struct RecordedHistorySpec {
     pub(crate) layer: usize,
     pub(crate) name: &'static str,
+    #[allow(dead_code)]
     pub(crate) keep: usize,
     pub(crate) row_shape: Vec<usize>,
     pub(crate) dtype: DType,
@@ -1121,6 +1123,7 @@ impl Tokens {
     }
 
     #[inline]
+    #[allow(dead_code)]
     pub(crate) fn next_mrope_pos(&self) -> i32 {
         self.next_mrope_pos
     }
@@ -3608,6 +3611,20 @@ fn resize_rgb8_bicubic_nchw_f32(
             ),
         });
     }
+    if src_w == dst_w && src_h == dst_h {
+        let plane = dst_h * dst_w;
+        let mut out = vec![0.0_f32; 3 * plane];
+        for idx in 0..plane {
+            let p = idx * 3;
+            for c in 0..3 {
+                let px = f32::from(rgb8[p + c]) / 255.0;
+                out[c * plane + idx] = (px - mean[c]) / std[c];
+            }
+        }
+        return Ok(out);
+    }
+    // Match PIL `Image.BICUBIC` (`ImagingResample`): truncate filter support to `[0, src_len)`
+    // and renormalize over in-bounds taps, clamping the intermediate horizontal pass to [0, 255].
     let sample_1d = |src_len: usize, dst_len: usize| -> Vec<Vec<(usize, f64)>> {
         let scale = (src_len as f64) / (dst_len as f64);
         let support = if scale > 1.0 { 2.0 * scale } else { 2.0 };
@@ -3615,15 +3632,14 @@ fn resize_rgb8_bicubic_nchw_f32(
         let mut table = Vec::with_capacity(dst_len);
         for d in 0..dst_len {
             let center = (d as f64 + 0.5) * scale - 0.5;
-            let lo = (center - support).floor() as isize;
-            let hi = (center + support).ceil() as isize;
+            let lo = ((center - support).floor() as isize).max(0);
+            let hi = ((center + support).ceil() as isize).min((src_len as isize) - 1);
             let mut taps = Vec::new();
             let mut sum = 0.0_f64;
             for i in lo..=hi {
                 let w = cubic_weight((i as f64 - center) * inv_scale);
                 if w != 0.0 {
-                    let clamped = i.clamp(0, (src_len as isize) - 1) as usize;
-                    taps.push((clamped, w));
+                    taps.push((i as usize, w));
                     sum += w;
                 }
             }
@@ -3653,9 +3669,9 @@ fn resize_rgb8_bicubic_nchw_f32(
                 acc[2] += f64::from(rgb8[p + 2]) * w;
             }
             let out_p = (sy * dst_w + dx) * 3;
-            tmp[out_p] = acc[0];
-            tmp[out_p + 1] = acc[1];
-            tmp[out_p + 2] = acc[2];
+            tmp[out_p] = acc[0].clamp(0.0, 255.0);
+            tmp[out_p + 1] = acc[1].clamp(0.0, 255.0);
+            tmp[out_p + 2] = acc[2].clamp(0.0, 255.0);
         }
     }
 

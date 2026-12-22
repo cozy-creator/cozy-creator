@@ -53,11 +53,11 @@ mod user_pkg {
 
     pub(super) struct VlEncodeDump {
         pub(super) hidden_shape: Vec<usize>,
-        pub(super) layer_shapes: Vec<Vec<usize>>,
+        pub(super) _layer_shapes: Vec<Vec<usize>>,
         pub(super) hidden_f32: Vec<f32>,
-        pub(super) downstream_shape: Vec<usize>,
+        pub(super) _downstream_shape: Vec<usize>,
         pub(super) mask_u8: Vec<u8>,
-        pub(super) token_count: u32,
+        pub(super) token_count: usize,
     }
 
     /// Encode text + ordered reference images with mixed taps `[BlockOut(mid), FinalNorm]` and
@@ -100,12 +100,105 @@ mod user_pkg {
 
         Ok(VlEncodeDump {
             hidden_shape: encoded.hidden.shape().to_vec(),
-            layer_shapes: encoded.layers.iter().map(|t| t.shape().to_vec()).collect(),
+            _layer_shapes: encoded.layers.iter().map(|t| t.shape().to_vec()).collect(),
             hidden_f32,
-            downstream_shape: downstream.shape().to_vec(),
+            _downstream_shape: downstream.shape().to_vec(),
             mask_u8,
             token_count: encoded.meta.token_count,
         })
+    }
+
+    pub(super) async fn vl_pilot_presets_smoke(
+        req: &mut Request<'_>,
+        img: &Image,
+        num_layers: u32,
+    ) -> Result<(Vec<usize>, Vec<usize>, Vec<usize>)> {
+        let media = [Media::Image(img.clone())];
+        // 1. Qwen-Image 2.1: ordered ref image + system prompt + drop_prefix + pre-final-norm tap
+        let qi2_spec = qwen3_vl::qwen_image_2_encode(
+            "A cinematic sunrise over alpine glaciers.",
+            &media,
+            Some("Describe the scene cleanly."),
+            4,
+            num_layers,
+        );
+        let qi2 = req.encode_text("vl_encoder", &qi2_spec).await?;
+
+        // 2. FLUX.3 Klein style: multi-layer intermediate taps concatenated + padded chunk
+        let klein_taps = Taps::new(
+            (4u32..=num_layers.min(32))
+                .step_by(4)
+                .map(qwen3_vl::hf_hidden_state_to_tap)
+                .collect(),
+            LayerPack::Concat,
+        );
+        let klein_spec = TextEncode::raw(&qwen3_vl::MODEL, "Studio portrait in warm rim light.")
+            .with_taps(klein_taps)
+            .with_special(false, true)
+            .with_pad_to(32);
+        let klein = req.encode_text("vl_encoder", &klein_spec).await?;
+
+        // 3. P-H3-Image / MiniMax-H3 style: mixed intermediate BlockOut + FinalNorm + ordered ref
+        let ph3_taps = Taps::new(
+            vec![
+                Tap::BlockOut(num_layers / 4),
+                Tap::BlockOut(num_layers / 2),
+                Tap::BlockOut((num_layers * 3) / 4),
+                Tap::FinalNorm,
+            ],
+            LayerPack::Concat,
+        );
+        let ph3_spec = TextEncode::raw(&qwen3_vl::MODEL, "Reference subject walking through rain.")
+            .with_media(&media)
+            .with_taps(ph3_taps)
+            .with_special(false, true);
+        let ph3 = req.encode_text("vl_encoder", &ph3_spec).await?;
+
+        Ok((
+            qi2.hidden.shape().to_vec(),
+            klein.hidden.shape().to_vec(),
+            ph3.hidden.shape().to_vec(),
+        ))
+    }
+
+    pub(super) async fn qwen35_interleaved_two_chats(
+        req: &mut Request<'_>,
+        prompt_a: &str,
+        turn2_a: &str,
+        prompt_b: &str,
+        turn2_b: &str,
+    ) -> Result<(Vec<u32>, Vec<u32>)> {
+        let opts = GenerateOptions {
+            sampling: Sampling::Greedy,
+            max_tokens: 4,
+            draft: DraftPolicy::Off,
+            ..GenerateOptions::default()
+        };
+        let mut sa = req.session("qwen35");
+        let mut sb = req.session("qwen35");
+
+        let ta1 = req.tokenize("qwen35", prompt_a, &TokenizeOpts::default())?;
+        let tb1 = req.tokenize("qwen35", prompt_b, &TokenizeOpts::default())?;
+        let out_a1 = req.generate(&mut sa, &ta1, &qwen3_5::MODEL, &opts).await?;
+        let out_b1 = req.generate(&mut sb, &tb1, &qwen3_5::MODEL, &opts).await?;
+
+        let ta2_ext = req.tokenize("qwen35", turn2_a, &TokenizeOpts::default())?;
+        let tb2_ext = req.tokenize("qwen35", turn2_b, &TokenizeOpts::default())?;
+        let mut ta2 = ta1;
+        ta2.extend(&Tokens::from_ids(&out_a1.tokens))?;
+        ta2.extend(&ta2_ext)?;
+        let mut tb2 = tb1;
+        tb2.extend(&Tokens::from_ids(&out_b1.tokens))?;
+        tb2.extend(&tb2_ext)?;
+
+        let out_a2 = req.generate(&mut sa, &ta2, &qwen3_5::MODEL, &opts).await?;
+        let out_b2 = req.generate(&mut sb, &tb2, &qwen3_5::MODEL, &opts).await?;
+
+        let mut all_a = out_a1.tokens;
+        all_a.extend_from_slice(&out_a2.tokens);
+        let mut all_b = out_b1.tokens;
+        all_b.extend_from_slice(&out_b2.tokens);
+        Ok((all_a, all_b))
     }
 
     pub(super) async fn vl_multimodal_generate(
@@ -166,6 +259,7 @@ mod user_pkg {
         let toks = req.tokenize("qwen35", prompt, &TokenizeOpts::default())?;
         let prompt_ids = toks.ids().to_vec();
         let spec = TextEncode::raw(&qwen3_5::MODEL, prompt)
+            .with_special(false, false)
             .with_taps(Taps::single(Tap::FinalNorm));
         let enc = req.encode_text("qwen35", &spec).await?;
         let shape = enc.hidden.shape().to_vec();
@@ -275,10 +369,12 @@ mod user_pkg {
         let decode_rem = max_tokens.saturating_sub(1);
         let t0 = std::time::Instant::now();
         let cont = if decode_rem > 0 {
-            let empty = Tokens::from_ids(&[]);
+            let mut cont_ids = prompt_ids.clone();
+            cont_ids.extend_from_slice(&first.tokens);
+            let cont_toks = Tokens::from_ids(&cont_ids);
             req.generate(
                 &mut s,
-                &empty,
+                &cont_toks,
                 &qwen3::MODEL,
                 &GenerateOptions {
                     sampling: Sampling::Greedy,
@@ -445,8 +541,10 @@ fn load_hf_tokenizer(dir: &Path) -> Result<Tokenizer, String> {
         .map_err(|e| format!("read {}/tokenizer.json: {e}", dir.display()))?;
     let mut tok = Tokenizer::from_hf_tokenizer_json(&tok_bytes)
         .map_err(|e| format!("parse tokenizer.json: {e}"))?;
-    if let Ok(cfg_bytes) = std::fs::read(dir.join("tokenizer_config.json")) {
-        let _ = tok.apply_hf_tokenizer_config_json(&cfg_bytes);
+    if let Ok(cfg_bytes) = std::fs::read(dir.join("tokenizer_config.json"))
+        && let Ok(updated) = tok.clone().with_hf_tokenizer_config_json(&cfg_bytes)
+    {
+        tok = updated;
     }
     Ok(tok)
 }
@@ -469,13 +567,29 @@ fn write_f32_bin(path: &Path, vals: &[f32]) -> Result<(), String> {
     std::fs::write(path, &bytes).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
-fn make_deterministic_rgb(w: u32, h: u32, seed: u8) -> Vec<u8> {
+fn make_smooth_rgb(w: u32, h: u32, variant: u8) -> Vec<u8> {
     let mut out = Vec::with_capacity((w * h * 3) as usize);
+    let wf = (w.saturating_sub(1)).max(1) as f32;
+    let hf = (h.saturating_sub(1)).max(1) as f32;
     for y in 0..h {
+        let yf = (y as f32) / hf;
         for x in 0..w {
-            let r = seed.wrapping_add(((x * 255) / w.max(1)) as u8);
-            let g = seed.wrapping_mul(3).wrapping_add(((y * 255) / h.max(1)) as u8);
-            let b = seed.wrapping_mul(7).wrapping_add((((x + y) * 127) / (w + h).max(1)) as u8);
+            let xf = (x as f32) / wf;
+            let (r, g, b) = if variant == 0 {
+                // Warm sunset sky over deep blue lake (smooth, zero modulo wrap)
+                (
+                    (230.0 * (1.0 - 0.55 * yf) + 20.0 * xf).clamp(0.0, 255.0) as u8,
+                    (110.0 * (1.0 - 0.4 * yf) + 90.0 * (1.0 - (xf - 0.5).abs() * 2.0)).clamp(0.0, 255.0) as u8,
+                    (60.0 + 180.0 * yf).clamp(0.0, 255.0) as u8,
+                )
+            } else {
+                // Cool emerald forest gradient (smooth, distinct palette from variant 0)
+                (
+                    (35.0 + 70.0 * xf).clamp(0.0, 255.0) as u8,
+                    (195.0 - 85.0 * yf + 35.0 * xf).clamp(0.0, 255.0) as u8,
+                    (170.0 * (1.0 - 0.6 * xf) + 45.0 * yf).clamp(0.0, 255.0) as u8,
+                )
+            };
             out.push(r);
             out.push(g);
             out.push(b);
@@ -591,12 +705,14 @@ fn run_qwen3_vl_suite(
     }
 
     let artifacts = Arc::new(Mutex::new(ArtifactStore::new()));
-    let rgb_a = make_deterministic_rgb(128, 128, 25);
-    let rgb_b = make_deterministic_rgb(128, 128, 165);
+    // Image A: 256x256 (zero-resize exact multiple of 32 >= min_pixels);
+    // Image B: 128x128 (exercises smart_resize upscaling 128x128 -> 256x256 + PIL-matched bicubic).
+    let rgb_a = make_smooth_rgb(256, 256, 0);
+    let rgb_b = make_smooth_rgb(128, 128, 1);
     let img_a = artifacts
         .lock()
         .unwrap()
-        .register_image_rgb8(128, 128, rgb_a.clone())
+        .register_image_rgb8(256, 256, rgb_a.clone())
         .unwrap();
     let img_b = artifacts
         .lock()
@@ -606,7 +722,7 @@ fn run_qwen3_vl_suite(
 
     if let Some(dd) = dump_dir {
         let _ = std::fs::create_dir_all(dd);
-        let _ = std::fs::write(dd.join("qwen3_vl_img_a_128x128.rgb"), &rgb_a);
+        let _ = std::fs::write(dd.join("qwen3_vl_img_a_256x256.rgb"), &rgb_a);
         let _ = std::fs::write(dd.join("qwen3_vl_img_b_128x128.rgb"), &rgb_b);
     }
 
@@ -650,7 +766,7 @@ fn run_qwen3_vl_suite(
     });
     if res_on_device.is_ok() {
         let totals = host.transfer_totals();
-        d2h_during_downstream = totals.device_to_host_bytes;
+        d2h_during_downstream = totals.readback_bytes + totals.graph_d2h_bytes;
         d2h_after_encode_ok = d2h_during_downstream == 0;
     }
 
@@ -696,17 +812,22 @@ fn run_qwen3_vl_suite(
             true,
             || {},
         ))?;
-        let gen = block_on(user_pkg::vl_multimodal_generate(
+        let pilot_shapes = block_on(user_pkg::vl_pilot_presets_smoke(
+            req,
+            &img_a,
+            cfg.layers as u32,
+        ))?;
+        let gen_out = block_on(user_pkg::vl_multimodal_generate(
             req,
             "What colors dominate this image? Answer in one short sentence.",
             img_a.clone(),
             24,
         ))?;
-        Ok((r0, r1, r2_ab, r2_ba, gen))
+        Ok::<_, strassen::author::AuthorError>((r0, r1, r2_ab, r2_ba, pilot_shapes, gen_out))
     });
 
     match res {
-        Ok((r0, r1, r2_ab, r2_ba, gen)) => {
+        Ok((r0, r1, r2_ab, r2_ba, (qi2_shape, klein_shape, ph3_shape), gen_out)) => {
             let finite_ok = r0.hidden_f32.iter().all(|v| v.is_finite())
                 && r1.hidden_f32.iter().all(|v| v.is_finite())
                 && r2_ab.hidden_f32.iter().all(|v| v.is_finite())
@@ -726,7 +847,20 @@ fn run_qwen3_vl_suite(
                 let _ = write_f32_bin(&dd.join("qwen3_vl_2ref_ba_mixed.bin"), &r2_ba.hidden_f32);
             }
 
-            let passed = finite_ok && swapped_diff > 1e-3 && pad_tail_zero && d2h_after_encode_ok && !gen.tokens.is_empty();
+            let r0_valid_unpadded = if r0.mask_u8.is_empty() {
+                r0.token_count
+            } else {
+                r0.mask_u8.iter().filter(|&&b| b != 0).count()
+            };
+            let pilots_ok = qi2_shape.last() == Some(&cfg.hidden_size)
+                && klein_shape.last() == Some(&(cfg.hidden_size * ((cfg.layers.min(32)) / 4)))
+                && ph3_shape.last() == Some(&(cfg.hidden_size * 4));
+            let passed = finite_ok
+                && swapped_diff > 1e-3
+                && pad_tail_zero
+                && d2h_after_encode_ok
+                && pilots_ok
+                && !gen_out.tokens.is_empty();
             serde_json::json!({
                 "suite": "qwen3_vl",
                 "status": if passed { "passed" } else { "failed" },
@@ -738,13 +872,19 @@ fn run_qwen3_vl_suite(
                 "finite_ok": finite_ok,
                 "pad_tail_mask_zero": pad_tail_zero,
                 "r0_shape": r0.hidden_shape,
-                "r0_valid_tokens": r0.token_count,
+                "r0_valid_tokens": r0_valid_unpadded,
                 "r1_shape": r1.hidden_shape,
                 "r1_valid_tokens": r1.token_count,
                 "r2_ab_shape": r2_ab.hidden_shape,
                 "swapped_ref_max_abs_diff": swapped_diff,
-                "multimodal_gen_tokens": gen.tokens,
-                "multimodal_gen_text": gen.text,
+                "pilot_preset_shapes": {
+                    "qwen_image_2": qi2_shape,
+                    "flux3_klein": klein_shape,
+                    "p_h3_image": ph3_shape,
+                    "all_ok": pilots_ok,
+                },
+                "multimodal_gen_tokens": gen_out.tokens,
+                "multimodal_gen_text": gen_out.text,
                 "nvml_process_bytes": sample_nvml_process_bytes(engine),
             })
         }
@@ -786,8 +926,8 @@ fn run_qwen3_5_suite(
     if let Err(e) = store.mount_safetensors_dir("qwen35", dir, opts) {
         return serde_json::json!({"suite": "qwen3_5", "status": "failed", "error": format!("mount qwen35: {e}")});
     }
-    let has_mtp_weights = store.contains_weight("qwen35", "mtp.eh_proj.weight")
-        || store.contains_weight("qwen35", &format!("blk.{}.nextn.eh_proj.weight", cfg.trunk_layers));
+    let has_mtp_weights = store.contains("qwen35", "mtp.eh_proj.weight")
+        || store.contains("qwen35", &format!("blk.{}.nextn.eh_proj.weight", cfg.trunk_layers));
 
     let mut session = match build_session(engine, is_cuda, false, Arc::clone(&store), budget) {
         Ok(s) => s,
@@ -815,9 +955,19 @@ fn run_qwen3_5_suite(
         let (prompt_ids, base_out, base_toks, base_consumed) =
             block_on(user_pkg::qwen35_generate(req, prompt, &opts_off, true, None))?;
 
-        // 2C. Exact-cut `.reusable()` prefix hit.
+        // 2C. Exact-cut `.reusable()` recurrent prefix hit (seed `max_tokens = 1` so `consumed == prompt.len()`).
+        let opts_seed = GenerateOptions {
+            sampling: Sampling::Greedy,
+            max_tokens: 1,
+            draft: DraftPolicy::Off,
+            ..GenerateOptions::default()
+        };
+        let _ = block_on(user_pkg::qwen35_generate(req, prompt, &opts_seed, true, None))?;
+        let ext_prompt = "The capital of France is located in";
         let (_, reuse_out, _, _) =
-            block_on(user_pkg::qwen35_generate(req, prompt, &opts_off, true, None))?;
+            block_on(user_pkg::qwen35_generate(req, ext_prompt, &opts_off, true, None))?;
+        let (_, fresh_ext_out, _, _) =
+            block_on(user_pkg::qwen35_generate(req, ext_prompt, &opts_off, false, None))?;
 
         // 2D. Diagnostic `ShiftedOwnKv` match counts 0..=4 + all-accepted bonus + rollback parity!
         let mut diag_parity = Vec::new();
@@ -859,7 +1009,7 @@ fn run_qwen3_5_suite(
         };
 
         // 2F. Grammar lockstep + fork isolation!
-        let paris_toks = tok.encode(" Paris", false);
+        let paris_toks = tok.encode(" Paris");
         let opts_gram = GenerateOptions {
             sampling: Sampling::Greedy,
             max_tokens: 4,
@@ -876,7 +1026,16 @@ fn run_qwen3_5_suite(
             " in winter.",
         ))?;
 
-        Ok((
+        let (two_chat_unconstrained_a, two_chat_unconstrained_b) =
+            block_on(user_pkg::qwen35_interleaved_two_chats(
+                req,
+                "The capital of Japan is",
+                " and its largest port is",
+                "Water freezes at",
+                " degrees Celsius and boils at",
+            ))?;
+
+        Ok::<_, strassen::author::AuthorError>((
             tap_prompt_ids,
             tap_shape,
             tap_f32,
@@ -885,13 +1044,44 @@ fn run_qwen3_5_suite(
             base_toks,
             base_consumed,
             reuse_out,
+            fresh_ext_out,
             diag_parity,
             mtp_real_parity,
             gram_out,
             child_out,
             oracle_out,
+            two_chat_unconstrained_a,
+            two_chat_unconstrained_b,
         ))
     });
+
+    // Drop unconstrained session before running constrained-VRAM (4 GiB cap) interleaved 2-chat test
+    // so NVML measurement reflects ONLY the constrained session!
+    drop(host);
+    drop(session);
+
+    // 2G. Constrained-VRAM (4 GiB cap) interleaved 2-chat growth test!
+    let constrained_budget = resolve_budget(is_cuda, None, Some(4.0));
+    let constrained_two_chat = (|| -> Result<(Vec<u32>, Vec<u32>, Option<u64>), String> {
+        let mut c_session =
+            build_session(engine, is_cuda, false, Arc::clone(&store), constrained_budget)?;
+        let mut c_host = SessionRequestHost::new(&mut c_session)
+            .with_resolver(store.as_ref())
+            .with_slot_config("qwen35", &cfg)
+            .map_err(|e| e.to_string())?
+            .with_tokenizer("qwen35", tok);
+        let (ca, cb) = with_request(&mut c_host, |req| {
+            block_on(user_pkg::qwen35_interleaved_two_chats(
+                req,
+                "The capital of Japan is",
+                " and its largest port is",
+                "Water freezes at",
+                " degrees Celsius and boils at",
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+        Ok((ca, cb, sample_nvml_process_bytes(engine)))
+    })();
 
     match res {
         Ok((
@@ -903,11 +1093,14 @@ fn run_qwen3_5_suite(
             base_toks,
             base_consumed,
             reuse_out,
+            fresh_ext_out,
             diag_parity,
             mtp_real_parity,
             gram_out,
             child_out,
             oracle_out,
+            two_chat_unconstrained_a,
+            two_chat_unconstrained_b,
         )) => {
             if let Some(dd) = dump_dir {
                 let _ = std::fs::create_dir_all(dd);
@@ -915,11 +1108,25 @@ fn run_qwen3_5_suite(
             }
             let finite_ok = tap_f32.iter().all(|v| v.is_finite());
             let all_diag_ok = !diag_parity.is_empty() && diag_parity.iter().all(|&(_, ok)| ok);
-            let reuse_ok = reuse_out.tokens == base_out.tokens && reuse_out.usage.cached > 0;
+            let reuse_ok = reuse_out.tokens == fresh_ext_out.tokens && reuse_out.usage.cached > 0;
             let fork_ok = child_out.tokens == oracle_out.tokens;
             let gram_ok = gram_out.text.contains("Paris");
             let mtp_ok = mtp_real_parity.unwrap_or(true);
-            let passed = finite_ok && all_diag_ok && reuse_ok && fork_ok && gram_ok && mtp_ok && base_toks == base_consumed;
+            let (constrained_ok, constrained_nvml) = match constrained_two_chat {
+                Ok((ca, cb, nv)) => (
+                    ca == two_chat_unconstrained_a && cb == two_chat_unconstrained_b && ca.len() == 8 && cb.len() == 8,
+                    nv,
+                ),
+                Err(_) => (false, None),
+            };
+            let passed = finite_ok
+                && all_diag_ok
+                && reuse_ok
+                && fork_ok
+                && gram_ok
+                && mtp_ok
+                && constrained_ok
+                && base_toks == base_consumed + 1;
             serde_json::json!({
                 "suite": "qwen3_5",
                 "status": if passed { "passed" } else { "failed" },
@@ -939,6 +1146,8 @@ fn run_qwen3_5_suite(
                 "grammar_text": gram_out.text,
                 "grammar_ok": gram_ok,
                 "fork_parity_ok": fork_ok,
+                "constrained_vram_4gib_two_chat_parity_ok": constrained_ok,
+                "constrained_vram_nvml_bytes": constrained_nvml,
                 "nvml_process_bytes": sample_nvml_process_bytes(engine),
             })
         }
