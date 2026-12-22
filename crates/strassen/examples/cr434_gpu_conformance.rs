@@ -8596,7 +8596,7 @@ fn case_16_fp8_nvfp4_lora(
                 return Err(format!("{enc_name} disjoint slot 'aux' was unexpectedly mutated"));
             }
             // Subset ("pos" only) applies +1.0 on col 1 on GPU.
-            let pos_ref = WeightRef::new("model", "proj.weight", base_bytes.len(), enc)
+            let pos_ref = WeightRef::new("model", "proj.weight", base_bytes.len() as u64, enc)
                 .with_adapter_subset(Some(vec!["pos".to_owned()]));
             let pos_only_bytes = store_op
                 .load_weight_bytes_for_ref(&pos_ref)

@@ -4367,7 +4367,7 @@ mod tests {
             );
 
             // 3. Subset selection ("pos" only) applies +1.0 on col 1 cleanly.
-            let pos_ref = WeightRef::new("model", "proj.weight", base_bytes.len(), enc)
+            let pos_ref = WeightRef::new("model", "proj.weight", base_bytes.len() as u64, enc)
                 .with_adapter_subset(Some(vec!["pos".to_owned()]));
             let pos_bytes = store.load_weight_bytes_for_ref(&pos_ref).unwrap();
             let pos_dec = match enc {
