@@ -364,11 +364,11 @@ impl SteppeH3VideoPipeline {
         }
     }
 
-    /// Load a [`SteppeH3VideoPipeline`] directly from a TensorFS [`tensorfs::Checkpoint`]
+    /// Load a [`SteppeH3VideoPipeline`] directly from a TensorFS [`tensorfs::store::Checkpoint`]
     /// component on `engine` (isolating `SteppeH3VideoTransformer`'s loader from callers).
     pub fn load_from_checkpoint(
         engine: Arc<Engine>,
-        checkpoint: Arc<tensorfs::Checkpoint>,
+        checkpoint: Arc<tensorfs::store::Checkpoint>,
         component_name: &str,
         config: SteppeH3VideoConfig,
     ) -> Result<Self> {
@@ -385,13 +385,10 @@ impl SteppeH3VideoPipeline {
         }
         #[cfg(not(feature = "cuda"))]
         {
-            let loader = strassen::weights::WeightLoader::from_checkpoint_cpu(
-                checkpoint,
-                component_name,
-                strassen::adapter::QuantPolicy::force_bf16(),
-            )?;
-            let model = SteppeH3VideoTransformer::load(config, &loader)?;
-            Ok(Self::new(engine, model))
+            let _ = (engine, checkpoint, component_name, config);
+            Err(SteppeH3VideoError::Strassen(strassen::Error::Unsupported(
+                "live GPU checkpoint loading requires building with `cuda` feature".into(),
+            )))
         }
     }
 
