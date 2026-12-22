@@ -1,13 +1,16 @@
 //! Live GPU Conformance Runner (`crates/strassen/examples/cr434_gpu_conformance.rs`,
-//! `cr-434` §11 & `cr-444` Standards #5 / Spec #4–#5 / Exit Criteria).
+//! `cr-434` §11, `cr-444` Standards #5 / Spec #4–#5 / Exit Criteria, & `GEMINI-NEXT-8` §7).
 //!
-//! Exercises all 12 ordered qualification cases on the unified Strassen Developer API
-//! (`Ops<'g>`, `Request<'r>`, `Tensor<'r>`, `State<'r, S>`, `Sampler`, `Guided<T>`, `Children`)
-//! and live CUDA execution engine (`DeviceTensorStore`, native quantized GEMMs, plan-scoped
-//! residency, per-block streaming CUDA graphlets `#5395`, pre-Ready `BakedWeightCache` LoRAs,
-//! multi-chunk `tensorfs` `read_rows` + 16-expert top-2 `ops.moe`, `PinnedDmaRing` `#5396` +
-//! P0-3 fence retention, async child dispatch + IPC permit state machine + `#5369` clean teardown,
-//! and real 2-GPU NCCL Ulysses sequence parallelism) with zero multi-GB checkpoint dependencies.
+//! Exercises all 15 ordered qualification cases on the unified Strassen Developer API
+//! (`Ops<'g>`, `Request<'r>`, `Tensor<'r>`, `State<'r, S>`, `Sampler`, `Guided<T>`, `Children`,
+//! `Lm`, `TilePlan`, `AdapterSet`, `.reusable()`) and live CUDA execution engine
+//! (`AuthorSession` + `SessionRequestHost` + `with_request`, `DeviceTensorStore`, native quantized
+//! GEMMs, plan-scoped residency, per-block streaming CUDA graphlets `#5395`, pre-Ready
+//! `BakedWeightCache` BF16 & native `int8.convrot` LoRAs + GPU DoRA refusal, multi-chunk `tensorfs`
+//! `read_rows` + 16-expert top-2 `ops.moe`, `PinnedDmaRing` `#5396` + P0-3 fence retention, async
+//! child dispatch + IPC permit state machine + `#5369` clean teardown, real 2-GPU NCCL Ulysses
+//! sequence parallelism, and the full `cr-434` spec matrix `1p`/`options`/`tiling`/`transition`/
+//! `1q`/`llm`) with zero multi-GB checkpoint dependencies.
 //!
 //! Usage:
 //!   `cargo run --release -p strassen --features cuda --example cr434_gpu_conformance -- --require-cuda`
@@ -48,12 +51,14 @@ use strassen::exec::graph::{
     WeightEncoding,
 };
 use strassen::exec::{
-    BakedWeightCache, CompiledPlan, ExecBackend, ExecError, ExecInput, ExecOutputBinding,
-    ExecTarget, LiveBackendConfig, LiveExecBackend, MAX_PINNED_DMA_STAGE_BYTES, NumericDiff,
-    OomStepDownRunner, PinnedDmaConfig, PlanError, ResidencyMode, ScheduleOp, SmMask,
-    StepDownOutcome, UlyssesRankConfig, VmmHandleRole, WeightByteSource, bind_cuda_plan,
-    checked_diff_f32, checked_exact_bytes, checked_max_abs_diff_f32, compile_plan_ladder_prepared,
-    digest_plan_layout, partition_schedule_into_segments, with_request_cancellation,
+    BakedWeightCache, BakedWeightKey, CompiledPlan, DenseWeightSpec, EngineDenseLoraGpuBaker,
+    ExecBackend, ExecError, ExecInput, ExecOutputBinding, ExecTarget, LiveBackendConfig,
+    LiveExecBackend, MAX_PINNED_DMA_STAGE_BYTES, NumericDiff, OomStepDownRunner, PinnedDmaConfig,
+    PlanError, ResidencyMode, ScheduleOp, SmMask, StepDownOutcome, UlyssesRankConfig,
+    VmmHandleRole, WeightByteSource, bake_int8_convrot_weight_bytes, bake_weight_bytes,
+    bind_cuda_plan, checked_diff_f32, checked_exact_bytes, checked_max_abs_diff_f32,
+    compile_plan_ladder_prepared, compute_lora_set_digest, digest_plan_layout,
+    partition_schedule_into_segments, with_request_cancellation,
 };
 #[cfg(feature = "cuda")]
 use strassen::internal::cuda_ffi::CudaDriver;
@@ -61,9 +66,11 @@ use strassen::internal::cuda_ffi::CudaDriver;
 use strassen::internal::nccl_ffi::{NcclLib, NcclProcessRankComm};
 use strassen::nn::ggml::f32_to_fp8_e4m3fn_cpu;
 use strassen::prelude::{
-    Approx, Attn, Children, DType, FfnAct, Grid, Guidance, Guided, Image, Layout, Mod, Moe,
-    MoeKeys, Norm, Operation, Ops, PredictionKind, Preds, Router, RouterScore, Rows, Sampler,
-    SamplerKind, SegKind, SeqLayout, SigmaSpace, TensorDesc,
+    Accum, Approx, Attn, Bounded, Causal, Children, DType, DraftPolicy, FfnAct, GenerateOptions,
+    Grid, Guidance, Guided, Image, Layout, Mod, Moe, MoeKeys, Norm, Operation, Ops, Penalties,
+    PredictionKind, Preds, Region, Router, RouterScore, Rows, Sampler, SamplerKind, Sampling,
+    SegKind, SeqLayout, SigmaSpace, StopReason, Stream, TensorDesc, Tile, TilePlan, TokenKind,
+    Tokenizer, Tokens, Window,
 };
 use strassen::{Engine, HardwareBudget, SmArch};
 use strassen_kernels::{discover_sidecar_path, loaded_sidecar_identity, pins::sha256_file};
@@ -81,6 +88,9 @@ const ALL_CASE_NAMES: &[&str] = &[
     "pinned_dma_and_fence",
     "children_and_ipc",
     "ulysses_two_rank",
+    "host_author_session_qwen_int8",
+    "int8_convrot_lora_and_dora_refusal",
+    "cr434_spec_matrix_1p_1q_options_tiling_transition_llm",
 ];
 
 // ============================================================================
@@ -6260,6 +6270,3310 @@ fn case_12_ulysses_two_rank(
 }
 
 // ============================================================================
+// Prelude-Only Author Submodule (`strassen::prelude::*` ONLY — Cases 13–15)
+// ============================================================================
+
+mod author_prelude_pkg {
+    use serde::{Deserialize, Serialize};
+    use strassen::prelude::*;
+
+    /// Qwen3-style transformer block dimensions for Case 13 (`int8.convrot` through `Request`).
+    #[derive(Debug, Clone, Copy)]
+    pub(super) struct QwenBlockDims {
+        pub(super) seq: usize,
+        pub(super) hidden: usize,
+        pub(super) heads: usize,
+        pub(super) kv_heads: usize,
+        pub(super) head_dim: usize,
+        pub(super) intermediate: usize,
+        pub(super) eps: f32,
+        pub(super) rope_theta: f32,
+    }
+
+    /// Execute one real Qwen-style transformer block (RMSNorm + Q/K/V + QK-Norm + RoPE + causal
+    /// GQA SDPA + O-proj + residual + RMSNorm + SwiGLU gate/up/down + residual) purely through
+    /// `strassen::prelude::*` (`Request<'_>` + `Ops<'g>`).
+    pub(super) async fn run_qwen_block_request(
+        req: &mut Request<'_>,
+        x_host: HostTensor,
+        pos_host: HostTensor,
+        dims: QwenBlockDims,
+    ) -> Result<Vec<f32>> {
+        let x = req.import(x_host).await?;
+        let pos = req.import(pos_host).await?;
+        let q_dim = dims.heads * dims.head_dim;
+        let kv_dim = dims.kv_heads * dims.head_dim;
+        let out = req
+            .compute(&(x, pos), |ops, (x_v, pos_v)| {
+                ops.block(0, "blk", |b| {
+                    let n = b.rms_norm_weighted("attn_norm", x_v, dims.eps)?;
+                    let q_lin = b.linear("attn_q", n, q_dim)?;
+                    let k_lin = b.linear("attn_k", n, kv_dim)?;
+                    let v_lin = b.linear("attn_v", n, kv_dim)?;
+
+                    let q = b.reshape(q_lin, [1, dims.seq, dims.heads, dims.head_dim])?;
+                    let k = b.reshape(k_lin, [1, dims.seq, dims.kv_heads, dims.head_dim])?;
+                    let v = b.reshape(v_lin, [1, dims.seq, dims.kv_heads, dims.head_dim])?;
+
+                    let q = b.rms_norm_weighted("attn_q_norm", q, dims.eps)?;
+                    let k = b.rms_norm_weighted("attn_k_norm", k, dims.eps)?;
+
+                    let q = b.rope_pos(q, pos_v, dims.head_dim, false, dims.rope_theta)?;
+                    let k = b.rope_pos(k, pos_v, dims.head_dim, false, dims.rope_theta)?;
+
+                    let mut attn = Attn::new(dims.heads, dims.kv_heads, dims.head_dim);
+                    attn.causal = Causal::BottomRight;
+                    let y_attn = b.attention(q, &[(k, v)], &attn)?;
+                    let y_flat = b.reshape(y_attn, [1, dims.seq, q_dim])?;
+                    let o_proj = b.linear("attn_output", y_flat, dims.hidden)?;
+                    let u = b.add(x_v, o_proj)?;
+
+                    let fn_in = b.rms_norm_weighted("ffn_norm", u, dims.eps)?;
+                    let gate = b.linear("ffn_gate", fn_in, dims.intermediate)?;
+                    let up = b.linear("ffn_up", fn_in, dims.intermediate)?;
+                    let act = b.silu_mul(gate, up)?;
+                    let down = b.linear("ffn_down", act, dims.hidden)?;
+                    b.add(u, down)
+                })
+            })
+            .await?;
+        req.readback(&out).await?.to_f32()
+    }
+
+    /// Execute a single `ops.linear("proj", v, out_features)` through `Request` (Case 14).
+    pub(super) async fn run_single_linear_request(
+        req: &mut Request<'_>,
+        x_host: HostTensor,
+        out_features: usize,
+    ) -> Result<Vec<f32>> {
+        let x = req.import(x_host).await?;
+        let y = req
+            .compute(&x, |ops, v| ops.linear("proj", v, out_features))
+            .await?;
+        req.readback(&y).await?.to_f32()
+    }
+
+    /// Case 15 (`1p`): RMSNorm + linear projection through `Request`.
+    pub(super) async fn run_1p_rmsnorm_linear(
+        req: &mut Request<'_>,
+        x_host: HostTensor,
+        out_features: usize,
+        eps: f32,
+    ) -> Result<Vec<f32>> {
+        let x = req.import(x_host).await?;
+        let y = req
+            .compute(&x, |ops, v| {
+                let n = ops.rms_norm_weighted("norm", v, eps)?;
+                ops.linear("proj", n, out_features)
+            })
+            .await?;
+        req.readback(&y).await?.to_f32()
+    }
+
+    /// Case 15 (`options`): 6-step Heun shifted-sigma sampler using data-bound `Step<'g>`.
+    pub(super) async fn run_options_heun_sampler(
+        req: &mut Request<'_>,
+        x0_host: HostTensor,
+        bias_host: HostTensor,
+        sampler: &Sampler,
+    ) -> Result<Vec<f32>> {
+        let x0 = req.import(x0_host).await?;
+        let b = req.import(bias_host).await?;
+        let out = req
+            .sample(x0, sampler, &b, |ops, x, st, bv| {
+                let s_term = ops.scale_by(bv, st.sigma())?;
+                ops.add(x, s_term)
+            })
+            .await?;
+        req.readback(&out).await?.to_f32()
+    }
+
+    /// Case 15 (`options`): `Attn` causal & custom scale dynamic options.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn run_options_attn(
+        req: &mut Request<'_>,
+        q_host: HostTensor,
+        k_host: HostTensor,
+        v_host: HostTensor,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        causal: Causal,
+        scale: Option<f32>,
+    ) -> Result<Vec<f32>> {
+        let q = req.import(q_host).await?;
+        let k = req.import(k_host).await?;
+        let v = req.import(v_host).await?;
+        let out = req
+            .compute(&(q, k, v), |ops, (qv, kv, vv)| {
+                let mut p = Attn::new(heads, kv_heads, head_dim);
+                p.causal = causal;
+                p.scale = scale;
+                ops.attention(qv, &[(kv, vv)], &p)
+            })
+            .await?;
+        req.readback(&out).await?.to_f32()
+    }
+
+    /// Case 15 (`tiling`): ND device-resident `Request::tile_map` with distinct per-tile scale
+    /// factors (`tile_scales`) so overlapping pixels strictly exercise `Window::Ramp` blending.
+    pub(super) async fn run_tiling_no_readback(
+        req: &mut Request<'_>,
+        x2_host: HostTensor,
+        plan_2d: &TilePlan,
+        x3_host: HostTensor,
+        plan_3d: &TilePlan,
+        tile_scales: &[f32],
+    ) -> Result<()> {
+        let x2 = req.import(x2_host).await?;
+        let mut i2 = 0usize;
+        let _y2 = req
+            .tile_map(&x2, plan_2d, |ops, tile| {
+                let s = tile_scales[i2 % tile_scales.len()];
+                i2 += 1;
+                ops.scale(tile, s)
+            })
+            .await?;
+        let x3 = req.import(x3_host).await?;
+        let mut i3 = 0usize;
+        let _y3 = req
+            .tile_map(&x3, plan_3d, |ops, tile| {
+                let s = tile_scales[i3 % tile_scales.len()];
+                i3 += 1;
+                ops.scale(tile, s)
+            })
+            .await?;
+        Ok(())
+    }
+
+    pub(super) async fn run_tiling_with_readback(
+        req: &mut Request<'_>,
+        x_host: HostTensor,
+        plan: &TilePlan,
+        tile_scales: &[f32],
+    ) -> Result<Vec<f32>> {
+        let x = req.import(x_host).await?;
+        let mut idx = 0usize;
+        let y = req
+            .tile_map(&x, plan, |ops, tile| {
+                let s = tile_scales[idx % tile_scales.len()];
+                idx += 1;
+                ops.scale(tile, s)
+            })
+            .await?;
+        req.readback(&y).await?.to_f32()
+    }
+
+    /// Case 15 (`transition`): Stage A -> Stage B device-resident handoff with zero host copy.
+    pub(super) async fn run_stage_transition(
+        req: &mut Request<'_>,
+        x_host: HostTensor,
+        num_blocks: usize,
+        dim: usize,
+        on_after_stage_a: impl FnOnce(),
+        on_after_stage_b: impl FnOnce(),
+    ) -> Result<Vec<f32>> {
+        let x = req.import(x_host).await?;
+        let mid = req
+            .compute(&x, |ops, v| {
+                let s = ops.slot("stage_a")?;
+                let mut h = v;
+                for i in 0..num_blocks {
+                    h = s.block(i, "blocks", |b| {
+                        let y = b.linear("proj", h, dim)?;
+                        b.add(h, y)
+                    })?;
+                }
+                Ok(h)
+            })
+            .await?;
+        on_after_stage_a();
+        let out = req
+            .compute(&mid, |ops, v| {
+                let s = ops.slot("stage_b")?;
+                let mut h = v;
+                for i in 0..num_blocks {
+                    h = s.block(i, "blocks", |b| {
+                        let y = b.linear("proj", h, dim)?;
+                        b.add(h, y)
+                    })?;
+                }
+                Ok(h)
+            })
+            .await?;
+        on_after_stage_b();
+        req.readback(&out).await?.to_f32()
+    }
+
+    /// Case 15 (`1q`): `.reusable()` cross-request compute cache check.
+    pub(super) async fn run_reusable_linear(
+        req: &mut Request<'_>,
+        x_host: HostTensor,
+        out_features: usize,
+    ) -> Result<Vec<f32>> {
+        let x = req.import(x_host).await?;
+        let y = req
+            .compute(&x, |ops, v| ops.linear("reus_proj", v, out_features))
+            .reusable()
+            .await?;
+        req.readback(&y).await?.to_f32()
+    }
+
+    /// Case 15 (`1q`): `ops.slot_with` adapter subset isolation in one graph.
+    pub(super) async fn run_adapter_subset_isolation(
+        req: &mut Request<'_>,
+        x_host: HostTensor,
+        out_features: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        let x = req.import(x_host).await?;
+        let set_only_a = req.adapter_set("dit", &["adapter_a"])?;
+        let outs = req
+            .compute_many(&x, |ops, v| {
+                let full = ops.slot("dit")?.linear("sub_proj", v, out_features)?;
+                let only_a = ops
+                    .slot_with("dit", &set_only_a)?
+                    .linear("sub_proj", v, out_features)?;
+                let neg_a = ops.scale(only_a, -1.0)?;
+                let diff_b = ops.add(full, neg_a)?;
+                Ok(vec![full, only_a, diff_b])
+            })
+            .await?;
+        Ok((
+            req.readback(&outs[0]).await?.to_f32()?,
+            req.readback(&outs[1]).await?.to_f32()?,
+            req.readback(&outs[2]).await?.to_f32()?,
+        ))
+    }
+
+    /// Self-contained mini Qwen3-style [`Lm`] config & unified forward (`strassen::prelude::*` ONLY).
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub(super) struct MiniLmConfig {
+        pub(super) layers: usize,
+        pub(super) hidden_size: usize,
+        pub(super) heads: usize,
+        pub(super) kv_heads: usize,
+        pub(super) head_dim: usize,
+        pub(super) intermediate_size: usize,
+        pub(super) vocab_size: usize,
+        pub(super) rms_norm_eps: f32,
+        pub(super) rope_theta: f32,
+    }
+
+    pub(super) const MINI_LM: Lm = Lm {
+        forward: mini_lm_forward,
+        media: None,
+        draft: None,
+    };
+
+    pub(super) fn mini_lm_forward<'g>(
+        o: &Ops<'g>,
+        t: &Toks<'g>,
+        p: &Pos<'g>,
+        kv: &mut Kv<'g>,
+    ) -> Result<LmOut<'g>> {
+        let c = o.config::<MiniLmConfig>()?;
+        let emb = t.embed(o, "token_embd", 1.0)?;
+        let emb_shape = o.shape(emb)?;
+        let seq_len = emb_shape[0];
+        let x0 = o.reshape(emb, [1, seq_len, c.hidden_size])?;
+        let mut x = o.tap_layer("embedding", None, x0);
+
+        let causal_seq = p.seq(MediaAttention::Causal);
+        let q_dim = c.heads * c.head_dim;
+        let kv_dim = c.kv_heads * c.head_dim;
+
+        for i in 0..c.layers {
+            x = o.block(i, "blk", |b| {
+                let n = b.rms_norm_weighted("attn_norm", x, c.rms_norm_eps)?;
+                let q_lin = b.linear("attn_q", n, q_dim)?;
+                let k_lin = b.linear("attn_k", n, kv_dim)?;
+                let v_lin = b.linear("attn_v", n, kv_dim)?;
+
+                let q = b.reshape(q_lin, [1, seq_len, c.heads, c.head_dim])?;
+                let k = b.reshape(k_lin, [1, seq_len, c.kv_heads, c.head_dim])?;
+                let v = b.reshape(v_lin, [1, seq_len, c.kv_heads, c.head_dim])?;
+
+                let q = b.rms_norm_weighted("attn_q_norm", q, c.rms_norm_eps)?;
+                let k = b.rms_norm_weighted("attn_k_norm", k, c.rms_norm_eps)?;
+
+                let q = b.rope_pos(q, p.ids(), c.head_dim, false, c.rope_theta)?;
+                let k = b.rope_pos(k, p.ids(), c.head_dim, false, c.rope_theta)?;
+
+                let mut attn = Attn::new(c.heads, c.kv_heads, c.head_dim);
+                attn.causal = Causal::BottomRight;
+                attn.segments = Some((causal_seq, causal_seq));
+                let y = kv.attend(b, i, Cache::Full, q, Some((k, v)), &attn)?;
+
+                let y_flat = b.reshape(y, [1, seq_len, q_dim])?;
+                let attn_out = b.linear("attn_output", y_flat, c.hidden_size)?;
+                let u = b.add(x, attn_out)?;
+
+                let fn_in = b.rms_norm_weighted("ffn_norm", u, c.rms_norm_eps)?;
+                let gate = b.linear("ffn_gate", fn_in, c.intermediate_size)?;
+                let up = b.linear("ffn_up", fn_in, c.intermediate_size)?;
+                let act = b.silu_mul(gate, up)?;
+                let down = b.linear("ffn_down", act, c.hidden_size)?;
+                b.add(u, down)
+            })?;
+            x = o.tap_layer("l_out", Some(i), x);
+        }
+
+        let x = o.tap_layer("result_pre_norm", None, x);
+        let z = o.tap_layer(
+            "result_norm",
+            None,
+            o.rms_norm_weighted("output_norm", x, c.rms_norm_eps)?,
+        );
+
+        let logits = if p.needs_logits() {
+            let selected = o.gather_rows(z, p.outputs(), 1)?;
+            Some(o.linear("output", selected, c.vocab_size)?)
+        } else {
+            None
+        };
+
+        Ok(LmOut {
+            logits,
+            hidden: None,
+        })
+    }
+
+    pub(super) struct HeadlessEncodeOutcome {
+        pub(super) hidden_shape: Vec<usize>,
+        pub(super) layer_shapes: Vec<Vec<usize>>,
+        pub(super) downstream_shape: Vec<usize>,
+        pub(super) hidden_f32: Vec<f32>,
+        pub(super) layer0_f32: Vec<f32>,
+        pub(super) layer1_f32: Vec<f32>,
+        pub(super) downstream_f32: Vec<f32>,
+        pub(super) mask_u8: Vec<u8>,
+        pub(super) kinds: Vec<TokenKind>,
+        pub(super) backend_id: String,
+    }
+
+    pub(super) async fn run_headless_encode_and_consume(
+        req: &mut Request<'_>,
+        prompt: &str,
+        drop_prefix: u32,
+        pad_to: u32,
+        on_after_encode: impl FnOnce(),
+        on_after_downstream: impl FnOnce(),
+    ) -> Result<HeadlessEncodeOutcome> {
+        let spec = TextEncode::chat(&MINI_LM, prompt)
+            .with_taps(Taps::new(
+                vec![Tap::BlockOut(0), Tap::FinalNorm],
+                LayerPack::Concat,
+            ))
+            .with_drop_prefix(drop_prefix)
+            .with_pad_to(pad_to);
+        let encoded = req.encode_text("text_encoder", &spec).await?;
+        on_after_encode();
+        let downstream = req
+            .compute(&encoded.hidden, |ops, h| {
+                ops.slot("dit")?.linear("cond_proj", h, 64)
+            })
+            .await?;
+        on_after_downstream();
+
+        let hidden_shape = encoded.hidden.shape().to_vec();
+        let layer_shapes = encoded.layers.iter().map(|t| t.shape().to_vec()).collect();
+        let downstream_shape = downstream.shape().to_vec();
+        let hidden_f32 = req.readback(&encoded.hidden).await?.to_f32()?;
+        let layer0_f32 = req.readback(&encoded.layers[0]).await?.to_f32()?;
+        let layer1_f32 = req.readback(&encoded.layers[1]).await?.to_f32()?;
+        let downstream_f32 = req.readback(&downstream).await?.to_f32()?;
+        let mask_u8 = match encoded.mask.as_ref() {
+            Some(m) => req.readback(m).await?.bytes().to_vec(),
+            None => Vec::new(),
+        };
+        Ok(HeadlessEncodeOutcome {
+            hidden_shape,
+            layer_shapes,
+            downstream_shape,
+            hidden_f32,
+            layer0_f32,
+            layer1_f32,
+            downstream_f32,
+            mask_u8,
+            kinds: encoded.meta.kinds,
+            backend_id: encoded.meta.backend_id,
+        })
+    }
+
+    pub(super) async fn attempt_headless_generate(
+        req: &mut Request<'_>,
+        prompt: &str,
+    ) -> Result<Generated> {
+        let toks = req.tokenize("text_encoder", prompt, &TokenizeOpts::default())?;
+        let mut s = req.session("text_encoder");
+        req.generate(&mut s, &toks, &MINI_LM, &GenerateOptions::default())
+            .await
+    }
+
+    pub(super) async fn run_mini_lm_generate(
+        req: &mut Request<'_>,
+        role: &str,
+        prompt: &Tokens,
+        reusable: bool,
+        opts: &GenerateOptions,
+    ) -> Result<(Generated, Vec<TextDelta>, usize, usize, bool)> {
+        let mut session = if reusable {
+            req.session(role).reusable()
+        } else {
+            req.session(role)
+        };
+        let mut generating = req.generate(&mut session, prompt, &MINI_LM, opts);
+        let deltas = generating.drain_events();
+        let out = generating.await?;
+        let committed_len = session.tokens().len();
+        let consumed_len = session.consumed();
+        let snapshot_refused = session.snapshot().await.is_err();
+        Ok((out, deltas, committed_len, consumed_len, snapshot_refused))
+    }
+
+    pub(super) fn check_request_role_and_config(
+        req: &Request<'_>,
+        role: &str,
+    ) -> Result<(bool, MiniLmConfig)> {
+        req.check_cancelled()?;
+        let has = req.has_role(role);
+        let cfg = req.config::<MiniLmConfig>(role)?;
+        Ok((has, cfg))
+    }
+}
+
+// ============================================================================
+// Shared Host Helpers & Independent F64 Oracles for Cases 13–15
+// ============================================================================
+
+fn build_author_session(
+    engine: &Arc<Engine>,
+    is_cuda: bool,
+    enable_cuda_graphs: bool,
+    budget: HardwareBudget,
+    op_name: &'static str,
+    req_id: u64,
+    store: Arc<CheckpointWeightStore>,
+) -> Result<AuthorSession, String> {
+    let config = LiveBackendConfig {
+        enable_cuda_graphs,
+        oom_limit_bytes: budget.vram_cap_bytes,
+    };
+    let mut backend = if is_cuda {
+        LiveExecBackend::with_config_cuda(Arc::clone(engine), config)
+            .map_err(|e| format!("LiveExecBackend::with_config_cuda ({op_name}): {e}"))?
+    } else {
+        LiveExecBackend::with_config(Arc::clone(engine), config)
+    };
+    backend.set_pinned_dma_config(PinnedDmaConfig::default());
+    let spec = RequestSpec::new(req_id, OperationId::new("conformance", op_name), budget);
+    let mut session = AuthorSession::with_backend(backend, spec);
+    session.rebind_weights(store);
+    Ok(session)
+}
+
+fn pack_int8_convrot_weight(
+    w_logical: &[f32],
+    n: usize,
+    k: usize,
+) -> Result<(Vec<u8>, Vec<i8>, Vec<f32>), String> {
+    if w_logical.len() != n * k || !k.is_multiple_of(256) {
+        return Err(format!(
+            "pack_int8_convrot_weight invalid shape [{n}, {k}] for len {}",
+            w_logical.len()
+        ));
+    }
+    let mut w_q = vec![0i8; n * k];
+    let mut w_scale = vec![0.0_f32; n];
+    for row in 0..n {
+        let mut w_rot = w_logical[row * k..(row + 1) * k].to_vec();
+        hadamard256_regular_inplace(&mut w_rot);
+        let mut amax = 0.0_f32;
+        for &v in &w_rot {
+            amax = amax.max(v.abs());
+        }
+        let scale = (amax / 127.0).max(1e-12);
+        w_scale[row] = scale;
+        let inv = 1.0_f32 / scale;
+        for col in 0..k {
+            w_q[row * k + col] = (w_rot[col] * inv).clamp(-127.0, 127.0).round_ties_even() as i8;
+        }
+    }
+    let layout = WeightEncoding::Int8
+        .quant_layout(&[n, k])
+        .ok_or_else(|| format!("missing Int8 quant_layout for [{n}, {k}]"))?;
+    let w_off = layout.offset("weight").ok_or("missing int8 weight part")? as usize;
+    let s_off = layout.offset("scale").ok_or("missing int8 scale part")? as usize;
+    let mut packed = vec![0u8; layout.bytes as usize];
+    for (i, &q) in w_q.iter().enumerate() {
+        packed[w_off + i] = q as u8;
+    }
+    for (i, &s) in w_scale.iter().enumerate() {
+        packed[s_off + i * 4..s_off + (i + 1) * 4].copy_from_slice(&s.to_le_bytes());
+    }
+    Ok((packed, w_q, w_scale))
+}
+
+fn int8_convrot_linear_f64_oracle(
+    x_bf16: &[f32],
+    w_q: &[i8],
+    w_scale: &[f32],
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Vec<f32> {
+    let mut out = vec![0.0_f32; m * n];
+    for row in 0..m {
+        let mut x_rot = x_bf16[row * k..(row + 1) * k].to_vec();
+        hadamard256_regular_inplace(&mut x_rot);
+        let mut amax = 0.0_f32;
+        for &v in &x_rot {
+            amax = amax.max(v.abs());
+        }
+        let xs = (amax / 127.0).max(1e-12);
+        let inv = 1.0_f32 / xs;
+        let x_q: Vec<i8> = x_rot
+            .iter()
+            .map(|&v| (v * inv).clamp(-127.0, 127.0).round_ties_even() as i8)
+            .collect();
+        for col in 0..n {
+            let mut acc_i32 = 0i32;
+            for t in 0..k {
+                acc_i32 += i32::from(x_q[t]) * i32::from(w_q[col * k + t]);
+            }
+            out[row * n + col] =
+                (f64::from(acc_i32) * f64::from(xs) * f64::from(w_scale[col])) as f32;
+        }
+    }
+    out
+}
+
+fn rms_norm_f64_ref(x: &[f32], w: &[f32], rows: usize, dim: usize, eps: f64) -> Vec<f32> {
+    let mut out = vec![0.0_f32; rows * dim];
+    for r in 0..rows {
+        let mut sum_sq = 0.0_f64;
+        for c in 0..dim {
+            let v = f64::from(x[r * dim + c]);
+            sum_sq += v * v;
+        }
+        let inv_rms = 1.0_f64 / (sum_sq / (dim as f64) + eps).sqrt();
+        for c in 0..dim {
+            out[r * dim + c] = (f64::from(x[r * dim + c]) * inv_rms * f64::from(w[c])) as f32;
+        }
+    }
+    out
+}
+
+fn rope_neox_f64_ref(
+    x: &[f32],
+    pos: &[i32],
+    b: usize,
+    seq: usize,
+    heads: usize,
+    head_dim: usize,
+    theta: f64,
+) -> Vec<f32> {
+    let half = head_dim / 2;
+    let mut out = x.to_vec();
+    for bi in 0..b {
+        for si in 0..seq {
+            let p = f64::from(pos[si]);
+            for hi in 0..heads {
+                let base = ((bi * seq + si) * heads + hi) * head_dim;
+                for i in 0..half {
+                    let freq = 1.0_f64 / theta.powf((2 * i) as f64 / (head_dim as f64));
+                    let angle = p * freq;
+                    let (cos_v, sin_v) = (angle.cos(), angle.sin());
+                    let x0 = f64::from(x[base + i]);
+                    let x1 = f64::from(x[base + half + i]);
+                    out[base + i] = (x0 * cos_v - x1 * sin_v) as f32;
+                    out[base + half + i] = (x0 * sin_v + x1 * cos_v) as f32;
+                }
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sdpa_f64_ref_opts(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    b: usize,
+    sq: usize,
+    sk: usize,
+    h: usize,
+    h_kv: usize,
+    d: usize,
+    causal_bottom_right: bool,
+    scale_override: Option<f64>,
+) -> Vec<f32> {
+    let scale = scale_override.unwrap_or_else(|| 1.0_f64 / (d as f64).sqrt());
+    let ratio = h / h_kv;
+    let mut out = vec![0.0_f32; b * sq * h * d];
+    for bi in 0..b {
+        for hi in 0..h {
+            let kvh = hi / ratio;
+            for qi in 0..sq {
+                let max_k = if causal_bottom_right {
+                    let offset = sk.saturating_sub(sq);
+                    (offset + qi + 1).min(sk)
+                } else {
+                    sk
+                };
+                let mut scores = vec![f64::NEG_INFINITY; max_k];
+                let mut max_s = f64::NEG_INFINITY;
+                for (ki, score_slot) in scores.iter_mut().enumerate().take(max_k) {
+                    let mut dot = 0.0_f64;
+                    for di in 0..d {
+                        let qv = f64::from(q[((bi * sq + qi) * h + hi) * d + di]);
+                        let kv = f64::from(k[((bi * sk + ki) * h_kv + kvh) * d + di]);
+                        dot += qv * kv;
+                    }
+                    let s = dot * scale;
+                    *score_slot = s;
+                    if s > max_s {
+                        max_s = s;
+                    }
+                }
+                let mut denom = 0.0_f64;
+                for s in &mut scores {
+                    *s = (*s - max_s).exp();
+                    denom += *s;
+                }
+                for di in 0..d {
+                    let mut acc = 0.0_f64;
+                    for (ki, &exp_s) in scores.iter().enumerate().take(max_k) {
+                        let p = exp_s / denom;
+                        let vv = f64::from(v[((bi * sk + ki) * h_kv + kvh) * d + di]);
+                        acc += p * vv;
+                    }
+                    out[((bi * sq + qi) * h + hi) * d + di] = acc as f32;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn swiglu_f64_ref(gate: &[f32], up: &[f32]) -> Vec<f32> {
+    gate.iter()
+        .zip(up)
+        .map(|(&g, &u)| {
+            let gf = f64::from(g);
+            let silu = gf / (1.0_f64 + (-gf).exp());
+            (silu * f64::from(u)) as f32
+        })
+        .collect()
+}
+
+fn host_tensor_i32(vals: &[i32], shape: impl Into<Vec<usize>>) -> Result<HostTensor, String> {
+    let mut bytes = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    HostTensor::from_raw(TensorDesc::contiguous(shape, DType::I32), bytes)
+        .map_err(|e| format!("host_tensor_i32: {e}"))
+}
+
+fn window_ramp_1d_f64(pos: usize, len: usize, touch_start: bool, touch_end: bool) -> f64 {
+    if len <= 1 {
+        return 1.0;
+    }
+    let half = (len / 2).max(1);
+    let dist_start = pos;
+    let dist_end = len - 1 - pos;
+    let ramp = |d: usize, edge: usize| -> f64 { ((d + 1) as f64 / (edge + 1) as f64).clamp(0.0, 1.0) };
+    let w_start = if touch_start || dist_start >= half {
+        1.0
+    } else {
+        ramp(dist_start, half)
+    };
+    let w_end = if touch_end || dist_end >= half {
+        1.0
+    } else {
+        ramp(dist_end, half)
+    };
+    w_start.min(w_end)
+}
+
+fn tile_overlap_blend_f64_ref(
+    input: &[f32],
+    leading_shape: &[usize],
+    spatial_shape: &[usize],
+    tiles: &[Tile],
+    tile_scales: &[f32],
+) -> Vec<f32> {
+    let leading_elems: usize = leading_shape.iter().product();
+    let rank = spatial_shape.len();
+    let spatial_vol: usize = spatial_shape.iter().product();
+    let mut strides = vec![1usize; rank];
+    for a in (0..rank.saturating_sub(1)).rev() {
+        strides[a] = strides[a + 1] * spatial_shape[a + 1];
+    }
+    let mut acc = vec![0.0_f64; leading_elems * spatial_vol];
+    let mut w_sum = vec![0.0_f64; spatial_vol];
+
+    for (t_idx, tile) in tiles.iter().enumerate() {
+        let scale = f64::from(tile_scales[t_idx % tile_scales.len()]);
+        let per_axis: Vec<Vec<f64>> = (0..rank)
+            .map(|a| {
+                let len = tile.dst.extent[a];
+                let touch_start = tile.dst.origin[a] == 0;
+                let touch_end = tile.dst.origin[a] + len >= spatial_shape[a];
+                (0..len)
+                    .map(|p| match tile.window {
+                        Window::None => 1.0,
+                        Window::Ramp => window_ramp_1d_f64(p, len, touch_start, touch_end),
+                        _ => window_ramp_1d_f64(p, len, touch_start, touch_end),
+                    })
+                    .collect()
+            })
+            .collect();
+        let tile_vol: usize = tile.dst.extent.iter().product();
+        let mut coords = vec![0usize; rank];
+        for _ in 0..tile_vol {
+            let mut w = 1.0_f64;
+            let mut src_sp = 0usize;
+            let mut dst_sp = 0usize;
+            for a in 0..rank {
+                w *= per_axis[a][coords[a]];
+                src_sp += (tile.src.origin[a] + coords[a]) * strides[a];
+                dst_sp += (tile.dst.origin[a] + coords[a]) * strides[a];
+            }
+            w_sum[dst_sp] += w;
+            for l in 0..leading_elems {
+                let v = f64::from(input[l * spatial_vol + src_sp]) * scale;
+                acc[l * spatial_vol + dst_sp] += v * w;
+            }
+            for a in (0..rank).rev() {
+                coords[a] += 1;
+                if coords[a] < tile.dst.extent[a] {
+                    break;
+                }
+                coords[a] = 0;
+            }
+        }
+    }
+
+    let mut out = vec![0.0_f32; leading_elems * spatial_vol];
+    for l in 0..leading_elems {
+        for sp in 0..spatial_vol {
+            let denom = w_sum[sp];
+            out[l * spatial_vol + sp] = if denom > 0.0 {
+                (acc[l * spatial_vol + sp] / denom) as f32
+            } else {
+                0.0
+            };
+        }
+    }
+    out
+}
+
+fn make_conformance_tokenizer() -> Tokenizer {
+    let mut vocab: Vec<String> = [
+        "<unk>",
+        "<|endoftext|>",
+        "<|im_start|>",
+        "<|im_end|>",
+        "<think>",
+        "</think>",
+        "system",
+        "user",
+        "assistant",
+        "hello",
+        "alpine",
+        "lake",
+        "secret",
+        "step",
+        "reply",
+        "ok",
+        "followup",
+        "completely",
+        "different",
+        "unrelated",
+        "alpha",
+        "E",
+        "N",
+        "D",
+        "tail",
+        "loop",
+        "alt",
+        "branchA",
+        "branchB",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let mut k = 0usize;
+    while vocab.len() < 64 {
+        vocab.push(format!("w{k}"));
+        k += 1;
+    }
+    let refs: Vec<&str> = vocab.iter().map(String::as_str).collect();
+    Tokenizer::from_whitespace_vocab(&refs)
+}
+
+// ============================================================================
+// Case 13: `host_author_session_qwen_int8` (`GEMINI-NEXT-8` §7.1)
+//   Real Qwen-style transformer block (Q/K/V/O + RMSNorm + QK-Norm + RoPE +
+//   causal GQA SDPA + SwiGLU gate/up/down) in `int8.convrot` through
+//   `AuthorSession` + `SessionRequestHost` + `with_request` (`strassen::prelude::*`)
+//   with CUDA Graph capture/replay ON!
+// ============================================================================
+
+fn case_13_host_author_session_qwen_int8(
+    engine: &Arc<Engine>,
+    is_cuda: bool,
+) -> Result<CaseReceipt, String> {
+    let dims = author_prelude_pkg::QwenBlockDims {
+        seq: 16,
+        hidden: 256,
+        heads: 4,
+        kv_heads: 2,
+        head_dim: 64,
+        intermediate: 512,
+        eps: 1e-6,
+        rope_theta: 1_000_000.0,
+    };
+    let q_dim = dims.heads * dims.head_dim;
+    let kv_dim = dims.kv_heads * dims.head_dim;
+    let actual_target = if is_cuda {
+        ExecTarget::from(engine.arch())
+    } else {
+        ExecTarget::CpuRef
+    };
+    let can_run_int8_cuda = is_cuda && SmMask::INT8_MMA.contains(actual_target);
+
+    // Build deterministic logical weights for all 4 RMSNorms + 7 Qwen linears.
+    let w_attn_norm: Vec<f32> = (0..dims.hidden)
+        .map(|i| 0.92 + 0.16 * ((i % 13) as f32 / 12.0))
+        .collect();
+    let w_attn_norm = bf16_roundtrip(&w_attn_norm);
+    let w_q_norm = bf16_roundtrip(
+        &(0..dims.head_dim)
+            .map(|i| 0.95 + 0.10 * ((i % 9) as f32 / 8.0))
+            .collect::<Vec<_>>(),
+    );
+    let w_k_norm = bf16_roundtrip(
+        &(0..dims.head_dim)
+            .map(|i| 0.93 + 0.14 * ((i % 11) as f32 / 10.0))
+            .collect::<Vec<_>>(),
+    );
+    let w_ffn_norm = bf16_roundtrip(
+        &(0..dims.hidden)
+            .map(|i| 0.90 + 0.20 * ((i % 15) as f32 / 14.0))
+            .collect::<Vec<_>>(),
+    );
+
+    let w_q_log = det_f32(q_dim * dims.hidden, 1301, 0.12);
+    let w_k_log = det_f32(kv_dim * dims.hidden, 1302, 0.12);
+    let w_v_log = det_f32(kv_dim * dims.hidden, 1303, 0.12);
+    let w_o_log = det_f32(dims.hidden * q_dim, 1304, 0.08);
+    let w_gate_log = det_f32(dims.intermediate * dims.hidden, 1305, 0.09);
+    let w_up_log = det_f32(dims.intermediate * dims.hidden, 1306, 0.09);
+    let w_down_log = det_f32(dims.hidden * dims.intermediate, 1307, 0.06);
+
+    let (pq, wq_q, wq_s) = pack_int8_convrot_weight(&w_q_log, q_dim, dims.hidden)?;
+    let (pk, wk_q, wk_s) = pack_int8_convrot_weight(&w_k_log, kv_dim, dims.hidden)?;
+    let (pv, wv_q, wv_s) = pack_int8_convrot_weight(&w_v_log, kv_dim, dims.hidden)?;
+    let (po, wo_q, wo_s) = pack_int8_convrot_weight(&w_o_log, dims.hidden, q_dim)?;
+    let (pg, wg_q, wg_s) = pack_int8_convrot_weight(&w_gate_log, dims.intermediate, dims.hidden)?;
+    let (pu, wu_q, wu_s) = pack_int8_convrot_weight(&w_up_log, dims.intermediate, dims.hidden)?;
+    let (pd, wd_q, wd_s) = pack_int8_convrot_weight(&w_down_log, dims.hidden, dims.intermediate)?;
+
+    let store = Arc::new(CheckpointWeightStore::new());
+    store
+        .insert_bf16("model", "blk.0.attn_norm.weight", [dims.hidden], &w_attn_norm)
+        .map_err(|e| e.to_string())?;
+    store
+        .insert_bf16("model", "blk.0.attn_q_norm.weight", [dims.head_dim], &w_q_norm)
+        .map_err(|e| e.to_string())?;
+    store
+        .insert_bf16("model", "blk.0.attn_k_norm.weight", [dims.head_dim], &w_k_norm)
+        .map_err(|e| e.to_string())?;
+    store
+        .insert_bf16("model", "blk.0.ffn_norm.weight", [dims.hidden], &w_ffn_norm)
+        .map_err(|e| e.to_string())?;
+
+    if can_run_int8_cuda {
+        for (key, shape, packed) in [
+            ("blk.0.attn_q.weight", [q_dim, dims.hidden], pq),
+            ("blk.0.attn_k.weight", [kv_dim, dims.hidden], pk),
+            ("blk.0.attn_v.weight", [kv_dim, dims.hidden], pv),
+            ("blk.0.attn_output.weight", [dims.hidden, q_dim], po),
+            ("blk.0.ffn_gate.weight", [dims.intermediate, dims.hidden], pg),
+            ("blk.0.ffn_up.weight", [dims.intermediate, dims.hidden], pu),
+            ("blk.0.ffn_down.weight", [dims.hidden, dims.intermediate], pd),
+        ] {
+            store
+                .insert_bytes("model", key, shape, WeightEncoding::Int8, packed)
+                .map_err(|e| e.to_string())?;
+        }
+    } else {
+        for (key, shape, vals) in [
+            ("blk.0.attn_q.weight", [q_dim, dims.hidden], &w_q_log),
+            ("blk.0.attn_k.weight", [kv_dim, dims.hidden], &w_k_log),
+            ("blk.0.attn_v.weight", [kv_dim, dims.hidden], &w_v_log),
+            ("blk.0.attn_output.weight", [dims.hidden, q_dim], &w_o_log),
+            ("blk.0.ffn_gate.weight", [dims.intermediate, dims.hidden], &w_gate_log),
+            ("blk.0.ffn_up.weight", [dims.intermediate, dims.hidden], &w_up_log),
+            ("blk.0.ffn_down.weight", [dims.hidden, dims.intermediate], &w_down_log),
+        ] {
+            store
+                .insert_bf16("model", key, shape, &bf16_roundtrip(vals))
+                .map_err(|e| e.to_string())?;
+        }
+    }
+
+    let x_cap_vals = bf16_roundtrip(&det_f32(dims.seq * dims.hidden, 1311, 0.45));
+    let x_rep_vals = bf16_roundtrip(&det_f32(dims.seq * dims.hidden, 1312, 0.45));
+    let pos_vals: Vec<i32> = (0..dims.seq as i32).collect();
+    let x_cap_ht = HostTensor::from_f32_as(&x_cap_vals, [1, dims.seq, dims.hidden], DType::Bf16)
+        .map_err(|e| e.to_string())?;
+    let x_rep_ht = HostTensor::from_f32_as(&x_rep_vals, [1, dims.seq, dims.hidden], DType::Bf16)
+        .map_err(|e| e.to_string())?;
+    let pos_ht = host_tensor_i32(&pos_vals, [dims.seq])?;
+
+    // Independent F64 Qwen-block oracle (exact ConvRot Hadamard-256 int8 linear when on int8 lane).
+    let qwen_block_oracle = |x_in: &[f32], use_int8: bool| -> Vec<f32> {
+        let lin = |inp: &[f32],
+                   wq: &[i8],
+                   ws: &[f32],
+                   wlog: &[f32],
+                   m: usize,
+                   n: usize,
+                   k: usize|
+         -> Vec<f32> {
+            if use_int8 {
+                bf16_roundtrip(&int8_convrot_linear_f64_oracle(inp, wq, ws, m, n, k))
+            } else {
+                bf16_roundtrip(&linear_f64_ref(inp, &bf16_roundtrip(wlog), m, n, k))
+            }
+        };
+        let n_attn = bf16_roundtrip(&rms_norm_f64_ref(
+            x_in,
+            &w_attn_norm,
+            dims.seq,
+            dims.hidden,
+            f64::from(dims.eps),
+        ));
+        let q_raw = lin(&n_attn, &wq_q, &wq_s, &w_q_log, dims.seq, q_dim, dims.hidden);
+        let k_raw = lin(&n_attn, &wk_q, &wk_s, &w_k_log, dims.seq, kv_dim, dims.hidden);
+        let v_raw = lin(&n_attn, &wv_q, &wv_s, &w_v_log, dims.seq, kv_dim, dims.hidden);
+
+        let q_n = bf16_roundtrip(&rms_norm_f64_ref(
+            &q_raw,
+            &w_q_norm,
+            dims.seq * dims.heads,
+            dims.head_dim,
+            f64::from(dims.eps),
+        ));
+        let k_n = bf16_roundtrip(&rms_norm_f64_ref(
+            &k_raw,
+            &w_k_norm,
+            dims.seq * dims.kv_heads,
+            dims.head_dim,
+            f64::from(dims.eps),
+        ));
+        let q_r = bf16_roundtrip(&rope_neox_f64_ref(
+            &q_n,
+            &pos_vals,
+            1,
+            dims.seq,
+            dims.heads,
+            dims.head_dim,
+            f64::from(dims.rope_theta),
+        ));
+        let k_r = bf16_roundtrip(&rope_neox_f64_ref(
+            &k_n,
+            &pos_vals,
+            1,
+            dims.seq,
+            dims.kv_heads,
+            dims.head_dim,
+            f64::from(dims.rope_theta),
+        ));
+        let y_attn = bf16_roundtrip(&sdpa_f64_ref_opts(
+            &q_r,
+            &k_r,
+            &v_raw,
+            1,
+            dims.seq,
+            dims.seq,
+            dims.heads,
+            dims.kv_heads,
+            dims.head_dim,
+            true,
+            None,
+        ));
+        let o_proj = lin(&y_attn, &wo_q, &wo_s, &w_o_log, dims.seq, dims.hidden, q_dim);
+        let u: Vec<f32> = bf16_roundtrip(
+            &x_in
+                .iter()
+                .zip(&o_proj)
+                .map(|(&a, &b)| (f64::from(a) + f64::from(b)) as f32)
+                .collect::<Vec<_>>(),
+        );
+        let fn_in = bf16_roundtrip(&rms_norm_f64_ref(
+            &u,
+            &w_ffn_norm,
+            dims.seq,
+            dims.hidden,
+            f64::from(dims.eps),
+        ));
+        let gate = lin(
+            &fn_in,
+            &wg_q,
+            &wg_s,
+            &w_gate_log,
+            dims.seq,
+            dims.intermediate,
+            dims.hidden,
+        );
+        let up = lin(
+            &fn_in,
+            &wu_q,
+            &wu_s,
+            &w_up_log,
+            dims.seq,
+            dims.intermediate,
+            dims.hidden,
+        );
+        let act = bf16_roundtrip(&swiglu_f64_ref(&gate, &up));
+        let down = lin(
+            &act,
+            &wd_q,
+            &wd_s,
+            &w_down_log,
+            dims.seq,
+            dims.hidden,
+            dims.intermediate,
+        );
+        u.iter()
+            .zip(&down)
+            .map(|(&a, &b)| (f64::from(a) + f64::from(b)) as f32)
+            .collect()
+    };
+
+    let budget = default_budget(256 << 20);
+
+    // 1. Eager `AuthorSession` reference (`enable_cuda_graphs = false`) on both inputs.
+    let (eager_cap, eager_rep) = {
+        let mut eager_sess = build_author_session(
+            engine,
+            is_cuda,
+            false,
+            budget.clone(),
+            "qwen_int8_eager",
+            130,
+            Arc::clone(&store),
+        )?;
+        let mut eager_host = SessionRequestHost::new(&mut eager_sess);
+        let c = with_request(&mut eager_host, |req| {
+            block_on(author_prelude_pkg::run_qwen_block_request(
+                req,
+                x_cap_ht.clone(),
+                pos_ht.clone(),
+                dims,
+            ))
+        })
+        .map_err(|e| format!("qwen_int8 eager cap failed: {e}"))?;
+        let r = with_request(&mut eager_host, |req| {
+            block_on(author_prelude_pkg::run_qwen_block_request(
+                req,
+                x_rep_ht.clone(),
+                pos_ht.clone(),
+                dims,
+            ))
+        })
+        .map_err(|e| format!("qwen_int8 eager rep failed: {e}"))?;
+        (c, r)
+    };
+    let cap_vs_rep_diff = checked_max_abs_diff_f32(&eager_cap, &eager_rep)?;
+    if cap_vs_rep_diff < 0.05 {
+        return Err(format!(
+            "qwen_int8 changed inputs produced nearly identical outputs ({cap_vs_rep_diff})"
+        ));
+    }
+
+    // 2. Live production `AuthorSession` (`enable_cuda_graphs = true`, identical to `HostAuthorSession`).
+    let mut sess = build_author_session(
+        engine,
+        is_cuda,
+        true,
+        budget,
+        "qwen_int8_graphs",
+        131,
+        Arc::clone(&store),
+    )?;
+    let mut host = SessionRequestHost::new(&mut sess);
+
+    // Warmup + CUDA Graph capture on `x_cap`.
+    let got_cap = with_request(&mut host, |req| {
+        block_on(author_prelude_pkg::run_qwen_block_request(
+            req,
+            x_cap_ht,
+            pos_ht.clone(),
+            dims,
+        ))
+    })
+    .map_err(|e| format!("qwen_int8 graph capture failed: {e}"))?;
+    let misses_at_ready = host.session().plan_cache_misses();
+    let hits_at_ready = host.session().plan_cache_hits();
+    let arena_bytes_at_ready = host.session().backend().allocated_arena_bytes();
+    let captures_after_cap = host.session().stats().cuda_graph_captures;
+
+    // Steady-state CUDA Graph replay on CHANGED input `x_rep` (0 compiles, 0 post-Ready allocs,
+    // 0 arena reallocs, 0 weight re-uploads, replays > 0!).
+    let got_rep = with_request(&mut host, |req| {
+        block_on(author_prelude_pkg::run_qwen_block_request(
+            req, x_rep_ht, pos_ht, dims,
+        ))
+    })
+    .map_err(|e| format!("qwen_int8 graph replay failed: {e}"))?;
+    let allocs_after_ready = host.session().backend().allocations_since_ready();
+    let arena_bytes_after_rep = host.session().backend().allocated_arena_bytes();
+    let pinned_uploaded_on_replay = host.session().stats().pinned_bytes_uploaded_last_run;
+    let compiles_after_ready = host
+        .session()
+        .plan_cache_misses()
+        .saturating_sub(misses_at_ready);
+    let plan_hits_replay = host
+        .session()
+        .plan_cache_hits()
+        .saturating_sub(hits_at_ready);
+    let kernels: Vec<String> = host.executed_kernels().iter().cloned().collect();
+    let peak_plan_vram = host.peak_plan_vram_bytes();
+    let st = host.session().stats().clone();
+
+    let diff_eager_cap = checked_diff_f32(&got_cap, &eager_cap)?;
+    let diff_eager_rep = checked_diff_f32(&got_rep, &eager_rep)?;
+    if diff_eager_cap.max_abs_diff != 0.0 || diff_eager_rep.max_abs_diff != 0.0 {
+        return Err(format!(
+            "qwen_int8 eager_vs_replay mismatch: cap={} rep={}",
+            diff_eager_cap.max_abs_diff, diff_eager_rep.max_abs_diff
+        ));
+    }
+
+    let ref_cap = qwen_block_oracle(&x_cap_vals, can_run_int8_cuda);
+    let ref_rep = qwen_block_oracle(&x_rep_vals, can_run_int8_cuda);
+    let diff_f64_cap = checked_diff_f32(&got_cap, &ref_cap)?;
+    let diff_f64_rep = checked_diff_f32(&got_rep, &ref_rep)?;
+    if diff_f64_cap.max_abs_diff > 0.08
+        || diff_f64_rep.max_abs_diff > 0.08
+        || diff_f64_cap.rel_l2_error > 0.025
+        || diff_f64_rep.rel_l2_error > 0.025
+    {
+        return Err(format!(
+            "qwen_int8 F64 ConvRot oracle parity failed: cap=(max={} rel={}) rep=(max={} rel={})",
+            diff_f64_cap.max_abs_diff,
+            diff_f64_cap.rel_l2_error,
+            diff_f64_rep.max_abs_diff,
+            diff_f64_rep.rel_l2_error
+        ));
+    }
+    if compiles_after_ready != 0 || plan_hits_replay == 0 {
+        return Err(format!(
+            "qwen_int8 recompiled after Ready: compiles_after_ready={compiles_after_ready}, replay_hits={plan_hits_replay}"
+        ));
+    }
+    if allocs_after_ready != 0
+        || arena_bytes_after_rep != arena_bytes_at_ready
+        || pinned_uploaded_on_replay != 0
+    {
+        return Err(format!(
+            "qwen_int8 allocated/re-uploaded after Ready: stream_allocs={allocs_after_ready}, arena={arena_bytes_at_ready}->{arena_bytes_after_rep}, replay_h2d={pinned_uploaded_on_replay}"
+        ));
+    }
+
+    let dispatched_gemm_int8 = kernels.iter().any(|k| k == "gemm_int8_mma");
+    let dispatched_bf16_gemm = kernels.iter().any(|k| k == "cublaslt_matmul_bf16");
+    if can_run_int8_cuda {
+        if !dispatched_gemm_int8 || dispatched_bf16_gemm {
+            return Err(format!(
+                "qwen_int8 must dispatch real gemm_int8_mma (NOT cublaslt_matmul_bf16), got {kernels:?}"
+            ));
+        }
+        if captures_after_cap == 0 || st.cuda_graph_replays == 0 {
+            return Err(format!(
+                "qwen_int8 expected captures>0 & replays>0 through AuthorSession, got captures={} replays={} fallbacks={}",
+                st.cuda_graph_captures, st.cuda_graph_replays, st.cuda_graph_fallbacks
+            ));
+        }
+    }
+
+    let mut open_refusals = Vec::new();
+    let status = if can_run_int8_cuda {
+        CaseStatus::Passed
+    } else {
+        open_refusals.push(format!(
+            "CUDA GPU with SmMask::INT8_MMA required for int8.convrot gemm_int8_mma + CUDA graphs (target={actual_target})"
+        ));
+        CaseStatus::Unqualified
+    };
+
+    Ok(CaseReceipt {
+        name: "host_author_session_qwen_int8",
+        status,
+        actual_dispatched_lane: if can_run_int8_cuda {
+            "author_session_qwen_int8_convrot_cuda_graph".to_owned()
+        } else {
+            "cpu_smoke_author_session_bf16".to_owned()
+        },
+        kernels_used: kernels,
+        reference:
+            "eager AuthorSession (bit-equal) + independent F64 ConvRot Hadamard-256 Qwen-block oracle"
+                .to_owned(),
+        result: serde_json::json!({
+            "dispatched_gemm_int8_mma": dispatched_gemm_int8,
+            "bf16_gemm_fallback_absent": !dispatched_bf16_gemm,
+            "eager_vs_capture": diff_json(diff_eager_cap),
+            "eager_vs_replay": diff_json(diff_eager_rep),
+            "f64_convrot_cap": diff_json(diff_f64_cap),
+            "f64_convrot_rep": diff_json(diff_f64_rep),
+            "changed_input_delta": cap_vs_rep_diff,
+            "plan_cache_hits_on_replay": plan_hits_replay,
+        }),
+        peak_vram_plan_bytes: peak_plan_vram,
+        peak_vram_nvml_bytes: sample_nvml_process_bytes(engine),
+        transfers_h2d_bytes: st.pinned_bytes_uploaded_total,
+        transfers_d2h_bytes: st.device_to_host_output_bytes_last_run,
+        captures: st.cuda_graph_captures,
+        replays: st.cuda_graph_replays,
+        compiles_after_ready,
+        allocations_since_ready: allocs_after_ready,
+        open_refusals,
+        detail: serde_json::json!({
+            "seq": dims.seq,
+            "hidden": dims.hidden,
+            "heads": dims.heads,
+            "kv_heads": dims.kv_heads,
+            "head_dim": dims.head_dim,
+            "intermediate": dims.intermediate,
+            "prelude_only_author_module": true,
+            "int8_linears_count": 7,
+        }),
+        error: None,
+    })
+}
+
+// ============================================================================
+// Case 14: `int8_convrot_lora_and_dora_refusal` (`GEMINI-NEXT-8` §7.8)
+//   - Native on-device `int8.convrot` LoRA (`lora_bake_int8_hadamard` via
+//     `CheckpointWeightStore::set_adapters` + `BakedWeightCache`, `gpu_bakes > 0`,
+//     `cpu_bakes == 0`, `alpha = 16 != rank = 4`) + independent F64 ConvRot +
+//     `scale * B @ A` oracle.
+//   - Pre-Ready GPU DoRA refusal (`ExecError::Unsupported`, NOT silent ignore!)
+//     on both BF16 and `int8.convrot` + A8 atomic adapter-state preservation.
+// ============================================================================
+
+fn case_14_int8_convrot_lora_and_dora_refusal(
+    engine: &Arc<Engine>,
+    is_cuda: bool,
+) -> Result<CaseReceipt, String> {
+    let (m, n, k, rank) = (16usize, 256usize, 256usize, 4usize);
+    let alpha = 16.0_f32;
+    let strength = 0.75_f32;
+    let effective_scale = (alpha / (rank as f32)) * strength; // 3.0 (!= 1.0!)
+
+    let actual_target = if is_cuda {
+        ExecTarget::from(engine.arch())
+    } else {
+        ExecTarget::CpuRef
+    };
+    let can_run_int8_cuda = is_cuda && SmMask::INT8_MMA.contains(actual_target);
+
+    let w_logical = det_f32(n * k, 1401, 0.20);
+    let (packed_base, w_q_base, w_scale_base) = pack_int8_convrot_weight(&w_logical, n, k)?;
+    let down = det_f32(rank * k, 1402, 0.15);
+    let up = det_f32(n * rank, 1403, 0.15);
+
+    let x_cap_vals = bf16_roundtrip(&det_f32(m * k, 1404, 0.45));
+    let x_rep_vals = bf16_roundtrip(&det_f32(m * k, 1405, 0.45));
+
+    // Independent F64 Hadamard-256 ConvRot + `effective_scale * B @ A` oracle.
+    let mut oracle_merged_q = vec![0i8; n * k];
+    let mut oracle_merged_scale = vec![0.0_f32; n];
+    let mut oracle_logical_merged = vec![0.0_f32; n * k];
+    for r in 0..n {
+        let mut delta_row = vec![0.0_f32; k];
+        for c in 0..k {
+            let mut acc = 0.0_f64;
+            for ri in 0..rank {
+                acc += f64::from(up[r * rank + ri])
+                    * f64::from(effective_scale)
+                    * f64::from(down[ri * k + c]);
+            }
+            delta_row[c] = acc as f32;
+            oracle_logical_merged[r * k + c] = (f64::from(w_logical[r * k + c]) + acc) as f32;
+        }
+        hadamard256_regular_inplace(&mut delta_row);
+        let mut merged_rot = vec![0.0_f32; k];
+        let mut amax = 0.0_f32;
+        for c in 0..k {
+            let v = (f64::from(w_q_base[r * k + c]) * f64::from(w_scale_base[r])
+                + f64::from(delta_row[c])) as f32;
+            merged_rot[c] = v;
+            amax = amax.max(v.abs());
+        }
+        let new_s = (amax / 127.0).max(1e-12);
+        oracle_merged_scale[r] = new_s;
+        for c in 0..k {
+            oracle_merged_q[r * k + c] =
+                (merged_rot[c] / new_s).clamp(-127.0, 127.0).round_ties_even() as i8;
+        }
+    }
+
+    let delta_lora = LoraLayerDelta::new(
+        "proj",
+        n,
+        k,
+        rank,
+        alpha,
+        down.clone(),
+        up.clone(),
+        None,
+        LoraFormat::StandardLora,
+    )
+    .map_err(|e| e.to_string())?;
+    let adapter_lora = LoraAdapter::from_layers(
+        "int8_convrot_lora",
+        LoraFormat::StandardLora,
+        strength,
+        vec![delta_lora],
+    );
+    let lora_set = Arc::new(LoraSet::empty().with_adapter(adapter_lora));
+
+    let dora_mag: Vec<f32> = (0..n).map(|r| 1.25 + 0.01 * ((r % 17) as f32)).collect();
+    let delta_dora = LoraLayerDelta::new(
+        "proj",
+        n,
+        k,
+        rank,
+        alpha,
+        down,
+        up,
+        Some(dora_mag),
+        LoraFormat::Dora,
+    )
+    .map_err(|e| e.to_string())?;
+    let adapter_dora =
+        LoraAdapter::from_layers("dora_adapter", LoraFormat::Dora, strength, vec![delta_dora]);
+    let dora_set = Arc::new(LoraSet::empty().with_adapter(adapter_dora));
+
+    if !can_run_int8_cuda {
+        // Offline CPU smoke check: verify `bake_int8_convrot_weight_bytes` CPU parity vs our
+        // independent F64 oracle while honestly marking `Unqualified` without CUDA!
+        let (cpu_baked, _) = bake_int8_convrot_weight_bytes(
+            &lora_set,
+            "proj",
+            &packed_base,
+            n,
+            k,
+            None,
+            None,
+        )
+        .map_err(|e| format!("cpu bake_int8_convrot_weight_bytes failed: {e}"))?;
+        let layout = WeightEncoding::Int8
+            .quant_layout(&[n, k])
+            .ok_or("missing Int8 layout")?;
+        let w_off = layout.offset("weight").ok_or("missing weight part")? as usize;
+        let s_off = layout.offset("scale").ok_or("missing scale part")? as usize;
+        let baked_q: Vec<i8> = cpu_baked[w_off..w_off + n * k]
+            .iter()
+            .map(|&b| b as i8)
+            .collect();
+        let baked_s: Vec<f32> = (0..n)
+            .map(|r| {
+                let sl = &cpu_baked[s_off + r * 4..s_off + (r + 1) * 4];
+                f32::from_le_bytes([sl[0], sl[1], sl[2], sl[3]])
+            })
+            .collect();
+        let y_baked = int8_convrot_linear_f64_oracle(&x_cap_vals, &baked_q, &baked_s, m, n, k);
+        let y_oracle = int8_convrot_linear_f64_oracle(
+            &x_cap_vals,
+            &oracle_merged_q,
+            &oracle_merged_scale,
+            m,
+            n,
+            k,
+        );
+        let diff_cpu = checked_diff_f32(&y_baked, &y_oracle)?;
+        if diff_cpu.max_abs_diff > 0.08 {
+            return Err(format!(
+                "cpu int8.convrot LoRA bake mismatch vs oracle: {}",
+                diff_cpu.max_abs_diff
+            ));
+        }
+        return Ok(CaseReceipt {
+            name: "int8_convrot_lora_and_dora_refusal",
+            status: CaseStatus::Unqualified,
+            actual_dispatched_lane: "cpu_smoke_int8_convrot_lora".to_owned(),
+            kernels_used: Vec::new(),
+            reference:
+                "independent F64 Hadamard-256 ConvRot + (alpha/rank)*strength*B@A oracle + GPU DoRA refusal"
+                    .to_owned(),
+            result: serde_json::json!({
+                "cpu_smoke_int8_lora_diff": diff_json(diff_cpu),
+                "alpha": alpha,
+                "rank": rank,
+                "effective_scale": effective_scale,
+            }),
+            peak_vram_plan_bytes: 0,
+            peak_vram_nvml_bytes: None,
+            transfers_h2d_bytes: 0,
+            transfers_d2h_bytes: 0,
+            captures: 0,
+            replays: 0,
+            compiles_after_ready: 0,
+            allocations_since_ready: 0,
+            open_refusals: vec![format!(
+                "CUDA GPU with SmMask::INT8_MMA required for lora_bake_int8_hadamard and GPU DoRA refusal (target={actual_target})"
+            )],
+            detail: serde_json::json!({}),
+            error: None,
+        });
+    }
+
+    // 14a. Native GPU `int8.convrot` LoRA bake (`lora_bake_int8_hadamard`) via
+    //      `CheckpointWeightStore::set_adapters` + `BakedWeightCache` + `AuthorSession`!
+    let cache = Arc::new(BakedWeightCache::new(64 << 20));
+    let store = Arc::new(CheckpointWeightStore::new());
+    store.attach_baked_cache(Arc::clone(&cache), Some(Arc::clone(engine)));
+    store
+        .insert_bytes(
+            "model",
+            "proj.weight",
+            [n, k],
+            WeightEncoding::Int8,
+            packed_base.clone(),
+        )
+        .map_err(|e| e.to_string())?;
+    let valid_digest = store
+        .set_adapters(AdapterOverlay::from_lora_set(Arc::clone(&lora_set)))
+        .map_err(|e| format!("int8.convrot set_adapters failed: {e}"))?;
+
+    // Run through `AuthorSession` with CUDA graphs ON on two distinct BF16 inputs.
+    let mut sess = build_author_session(
+        engine,
+        true,
+        true,
+        default_budget(256 << 20),
+        "int8_convrot_lora",
+        140,
+        Arc::clone(&store),
+    )?;
+    let mut host = SessionRequestHost::new(&mut sess);
+    let x_cap_ht = HostTensor::from_f32_as(&x_cap_vals, [m, k], DType::Bf16)
+        .map_err(|e| e.to_string())?;
+    let x_rep_ht = HostTensor::from_f32_as(&x_rep_vals, [m, k], DType::Bf16)
+        .map_err(|e| e.to_string())?;
+
+    let got_cap = with_request(&mut host, |req| {
+        block_on(author_prelude_pkg::run_single_linear_request(
+            req, x_cap_ht, n,
+        ))
+    })
+    .map_err(|e| format!("int8.convrot LoRA capture run failed: {e}"))?;
+    let misses_at_ready = host.session().plan_cache_misses();
+    let got_rep = with_request(&mut host, |req| {
+        block_on(author_prelude_pkg::run_single_linear_request(
+            req, x_rep_ht, n,
+        ))
+    })
+    .map_err(|e| format!("int8.convrot LoRA replay run failed: {e}"))?;
+    let allocs_after_ready = host.session().backend().allocations_since_ready();
+    let compiles_after_ready = host
+        .session()
+        .plan_cache_misses()
+        .saturating_sub(misses_at_ready);
+    let kernels: Vec<String> = host.executed_kernels().iter().cloned().collect();
+    let peak_plan_vram = host.peak_plan_vram_bytes();
+    let st = host.session().stats().clone();
+
+    let cache_stats = cache.stats();
+    if cache_stats.gpu_bakes == 0 || cache_stats.cpu_bakes != 0 {
+        return Err(format!(
+            "int8.convrot LoRA must GPU-bake via lora_bake_int8_hadamard with 0 CPU fallbacks, got {cache_stats:?}"
+        ));
+    }
+    if !kernels.iter().any(|k_id| k_id == "gemm_int8_mma") {
+        return Err(format!(
+            "int8.convrot LoRA expected gemm_int8_mma dispatch, got {kernels:?}"
+        ));
+    }
+    if st.cuda_graph_captures == 0 || st.cuda_graph_replays == 0 {
+        return Err(format!(
+            "int8.convrot LoRA expected captures>0 & replays>0, got captures={} replays={}",
+            st.cuda_graph_captures, st.cuda_graph_replays
+        ));
+    }
+    if compiles_after_ready != 0 || allocs_after_ready != 0 {
+        return Err(format!(
+            "int8.convrot LoRA post-Ready violation: compiles={compiles_after_ready} allocs={allocs_after_ready}"
+        ));
+    }
+
+    // Compare against BOTH exact Hadamard-256 ConvRot merged oracle AND logical F64 oracle,
+    // plus negative control vs unadapted base weight!
+    let ref_q_cap = int8_convrot_linear_f64_oracle(
+        &x_cap_vals,
+        &oracle_merged_q,
+        &oracle_merged_scale,
+        m,
+        n,
+        k,
+    );
+    let ref_q_rep = int8_convrot_linear_f64_oracle(
+        &x_rep_vals,
+        &oracle_merged_q,
+        &oracle_merged_scale,
+        m,
+        n,
+        k,
+    );
+    let ref_log_cap = linear_f64_ref(&x_cap_vals, &oracle_logical_merged, m, n, k);
+    let ref_unadapted_cap = linear_f64_ref(&x_cap_vals, &w_logical, m, n, k);
+
+    let dq_cap = checked_diff_f32(&got_cap, &ref_q_cap)?;
+    let dq_rep = checked_diff_f32(&got_rep, &ref_q_rep)?;
+    let dlog_cap = checked_diff_f32(&got_cap, &ref_log_cap)?;
+    let d_vs_base = checked_diff_f32(&got_cap, &ref_unadapted_cap)?;
+
+    if dq_cap.max_abs_diff > 0.12
+        || dq_rep.max_abs_diff > 0.12
+        || dlog_cap.rel_l2_error > 0.04
+    {
+        return Err(format!(
+            "int8.convrot LoRA parity failed: q_cap=(max={} rel={}) q_rep=(max={} rel={}) log_cap=(max={} rel={})",
+            dq_cap.max_abs_diff,
+            dq_cap.rel_l2_error,
+            dq_rep.max_abs_diff,
+            dq_rep.rel_l2_error,
+            dlog_cap.max_abs_diff,
+            dlog_cap.rel_l2_error
+        ));
+    }
+    if d_vs_base.max_abs_diff < 0.5 {
+        return Err(format!(
+            "int8.convrot LoRA output too close to unadapted base ({}) — delta was dropped!",
+            d_vs_base.max_abs_diff
+        ));
+    }
+
+    // 14b. Pre-Ready GPU DoRA refusal (honest `ExecError::Unsupported`, NEVER silent ignore!)
+    //      Verify on BOTH:
+    //      1) `int8.convrot` via `store.set_adapters` (and A8 atomic preservation of `valid_digest`!)
+    //      2) BF16 via `store_bf16.set_adapters`
+    //      3) Direct `bake_weight_bytes` with `EngineDenseLoraGpuBaker` on BF16 and `int8.convrot`!
+    let dora_int8_err = match store.set_adapters(AdapterOverlay::from_lora_set(Arc::clone(&dora_set))) {
+        Ok(_) => return Err("GPU DoRA on int8.convrot unexpectedly succeeded instead of refusing".into()),
+        Err(AuthorError::Exec(ExecError::Unsupported { detail, .. })) => detail,
+        Err(other) => {
+            return Err(format!(
+                "GPU DoRA on int8.convrot returned unexpected error (expected ExecError::Unsupported): {other}"
+            ));
+        }
+    };
+    if store.adapter_digest() != valid_digest {
+        return Err(format!(
+            "A8 violation: failed DoRA set_adapters mutated adapter_digest ({} != {valid_digest})",
+            store.adapter_digest()
+        ));
+    }
+
+    let store_bf16 = Arc::new(CheckpointWeightStore::new());
+    let bf16_cache = Arc::new(BakedWeightCache::new(16 << 20));
+    store_bf16.attach_baked_cache(Arc::clone(&bf16_cache), Some(Arc::clone(engine)));
+    store_bf16
+        .insert_bf16("model", "proj.weight", [n, k], &bf16_roundtrip(&w_logical))
+        .map_err(|e| e.to_string())?;
+    let dora_bf16_err =
+        match store_bf16.set_adapters(AdapterOverlay::from_lora_set(Arc::clone(&dora_set))) {
+            Ok(_) => return Err("GPU DoRA on BF16 unexpectedly succeeded instead of refusing".into()),
+            Err(AuthorError::Exec(ExecError::Unsupported { detail, .. })) => detail,
+            Err(other) => {
+                return Err(format!(
+                    "GPU DoRA on BF16 returned unexpected error (expected ExecError::Unsupported): {other}"
+                ));
+            }
+        };
+    if bf16_cache.stats().cpu_bakes != 0 {
+        return Err(format!(
+            "GPU DoRA refusal silently fell back to CPU baking: {:?}",
+            bf16_cache.stats()
+        ));
+    }
+
+    let dora_direct_int8_refused = matches!(
+        bake_weight_bytes(
+            &dora_set,
+            "proj",
+            &packed_base,
+            DenseWeightSpec::new(WeightEncoding::Int8, n, k),
+            Some(engine.as_ref()),
+            Some(&EngineDenseLoraGpuBaker),
+        ),
+        Err(ExecError::Unsupported { .. })
+    );
+    let bf16_bytes = encode_f32_slice(&bf16_roundtrip(&w_logical), DType::Bf16)
+        .map_err(|e| e.to_string())?;
+    let dora_direct_bf16_refused = matches!(
+        bake_weight_bytes(
+            &dora_set,
+            "proj",
+            &bf16_bytes,
+            DenseWeightSpec::new(WeightEncoding::Bf16, n, k),
+            Some(engine.as_ref()),
+            Some(&EngineDenseLoraGpuBaker),
+        ),
+        Err(ExecError::Unsupported { .. })
+    );
+    let dora_cache_refused = {
+        let key = BakedWeightKey::new(
+            99_001,
+            1,
+            "model",
+            "proj.weight",
+            1,
+            compute_lora_set_digest(&dora_set),
+            WeightEncoding::Int8,
+            0,
+        );
+        matches!(
+            bf16_cache.get_or_bake(key, || {
+                bake_weight_bytes(
+                    &dora_set,
+                    "proj",
+                    &packed_base,
+                    DenseWeightSpec::new(WeightEncoding::Int8, n, k),
+                    Some(engine.as_ref()),
+                    Some(&EngineDenseLoraGpuBaker),
+                )
+            }),
+            Err(ExecError::Unsupported { .. })
+        )
+    };
+    if !dora_direct_int8_refused || !dora_direct_bf16_refused || !dora_cache_refused {
+        return Err(format!(
+            "direct GPU DoRA bake refusal failed: int8={dora_direct_int8_refused} bf16={dora_direct_bf16_refused} cache={dora_cache_refused}"
+        ));
+    }
+
+    Ok(CaseReceipt {
+        name: "int8_convrot_lora_and_dora_refusal",
+        status: CaseStatus::Passed,
+        actual_dispatched_lane: "gpu_lora_bake_int8_hadamard_and_dora_refusal".to_owned(),
+        kernels_used: {
+            let mut ks = kernels;
+            ks.push("lora_bake_int8_hadamard".to_owned());
+            ks
+        },
+        reference:
+            "independent F64 Hadamard-256 ConvRot + (alpha/rank)*strength*B@A oracle + ExecError::Unsupported GPU DoRA refusal"
+                .to_owned(),
+        result: serde_json::json!({
+            "gpu_bakes": cache_stats.gpu_bakes,
+            "cpu_bakes": cache_stats.cpu_bakes,
+            "alpha": alpha,
+            "rank": rank,
+            "strength": strength,
+            "effective_scale": effective_scale,
+            "vs_convrot_oracle_cap": diff_json(dq_cap),
+            "vs_convrot_oracle_rep": diff_json(dq_rep),
+            "vs_logical_f64_cap": diff_json(dlog_cap),
+            "delta_vs_unadapted_base_max_abs": d_vs_base.max_abs_diff,
+            "gpu_dora_int8_refused_unsupported": true,
+            "gpu_dora_bf16_refused_unsupported": true,
+            "gpu_dora_atomic_state_preserved": true,
+            "gpu_dora_direct_bake_refused": true,
+            "gpu_dora_zero_cpu_fallback": bf16_cache.stats().cpu_bakes == 0,
+        }),
+        peak_vram_plan_bytes: peak_plan_vram,
+        peak_vram_nvml_bytes: sample_nvml_process_bytes(engine),
+        transfers_h2d_bytes: st.pinned_bytes_uploaded_total,
+        transfers_d2h_bytes: st.device_to_host_output_bytes_last_run,
+        captures: st.cuda_graph_captures,
+        replays: st.cuda_graph_replays,
+        compiles_after_ready,
+        allocations_since_ready: allocs_after_ready,
+        open_refusals: Vec::new(),
+        detail: serde_json::json!({
+            "dora_int8_refusal": dora_int8_err,
+            "dora_bf16_refusal": dora_bf16_err,
+        }),
+        error: None,
+    })
+}
+
+// ============================================================================
+// Case 15: `cr434_spec_matrix_1p_1q_options_tiling_transition_llm` (`GEMINI-NEXT-8` §7.8)
+//   - `1p`: RMSNorm + linear weight H2D bit-equal eager vs replay
+//   - `options`: Request / GenerateOptions / Attn / Sampler dynamic options
+//   - `tiling`: ND Request::tile_map device-resident 0 B readback + F64 blend parity
+//   - `transition`: Stage A -> Stage B 0 B H2D/D2H on-device handoff + tight-cap eviction
+//   - `1q`: .reusable() cache hit/miss/invalidation + ops.slot_with adapter_subset isolation
+//   - `llm`: Mini Lm headless req.encode_text + multi-token req.generate w/ KV & prefix cache
+// ============================================================================
+
+fn case_15_cr434_spec_matrix_1p_1q_options_tiling_transition_llm(
+    engine: &Arc<Engine>,
+    is_cuda: bool,
+) -> Result<CaseReceipt, String> {
+    let mut all_kernels: BTreeSet<String> = BTreeSet::new();
+    let mut max_plan_vram = 0u64;
+    let mut total_captures = 0u64;
+    let mut total_replays = 0u64;
+    let mut total_compiles_after_ready = 0u64;
+    let mut max_allocs_after_ready = 0u64;
+
+    // ------------------------------------------------------------------------
+    // 15.1 (`1p`): RMSNorm + linear weight H2D bit-equal eager vs replay
+    // ------------------------------------------------------------------------
+    let (p1_diff_eager_rep, p1_diff_f64, p1_h2d_first, p1_h2d_replay) = {
+        let (seq, dim) = (16usize, 256usize);
+        let w_norm = bf16_roundtrip(
+            &(0..dim)
+                .map(|i| 0.90 + 0.20 * ((i % 17) as f32 / 16.0))
+                .collect::<Vec<_>>(),
+        );
+        let w_proj = bf16_roundtrip(&det_f32(dim * dim, 1501, 0.12));
+        let store = Arc::new(CheckpointWeightStore::new());
+        store
+            .insert_bf16("model", "norm.weight", [dim], &w_norm)
+            .map_err(|e| e.to_string())?;
+        store
+            .insert_bf16("model", "proj.weight", [dim, dim], &w_proj)
+            .map_err(|e| e.to_string())?;
+
+        let x_cap = bf16_roundtrip(&det_f32(seq * dim, 1502, 0.5));
+        let x_rep = bf16_roundtrip(&det_f32(seq * dim, 1503, 0.5));
+        let x_cap_ht =
+            HostTensor::from_f32_as(&x_cap, [1, seq, dim], DType::Bf16).map_err(|e| e.to_string())?;
+        let x_rep_ht =
+            HostTensor::from_f32_as(&x_rep, [1, seq, dim], DType::Bf16).map_err(|e| e.to_string())?;
+
+        let mut eager_sess = build_author_session(
+            engine,
+            is_cuda,
+            false,
+            default_budget(128 << 20),
+            "1p_eager",
+            151,
+            Arc::clone(&store),
+        )?;
+        let mut eager_host = SessionRequestHost::new(&mut eager_sess);
+        let e_cap = with_request(&mut eager_host, |req| {
+            block_on(author_prelude_pkg::run_1p_rmsnorm_linear(
+                req,
+                x_cap_ht.clone(),
+                dim,
+                1e-6,
+            ))
+        })
+        .map_err(|e| format!("1p eager cap: {e}"))?;
+        let e_rep = with_request(&mut eager_host, |req| {
+            block_on(author_prelude_pkg::run_1p_rmsnorm_linear(
+                req,
+                x_rep_ht.clone(),
+                dim,
+                1e-6,
+            ))
+        })
+        .map_err(|e| format!("1p eager rep: {e}"))?;
+        if checked_max_abs_diff_f32(&e_cap, &e_rep)? < 0.1 {
+            return Err("1p changed inputs did not produce distinct outputs".to_owned());
+        }
+
+        let mut sess = build_author_session(
+            engine,
+            is_cuda,
+            true,
+            default_budget(128 << 20),
+            "1p_graphs",
+            152,
+            Arc::clone(&store),
+        )?;
+        let mut host = SessionRequestHost::new(&mut sess);
+        let g_cap = with_request(&mut host, |req| {
+            block_on(author_prelude_pkg::run_1p_rmsnorm_linear(
+                req, x_cap_ht, dim, 1e-6,
+            ))
+        })
+        .map_err(|e| format!("1p graph cap: {e}"))?;
+        let h2d_first = host.session().stats().pinned_bytes_uploaded_last_run;
+        let misses_ready = host.session().plan_cache_misses();
+
+        let g_rep = with_request(&mut host, |req| {
+            block_on(author_prelude_pkg::run_1p_rmsnorm_linear(
+                req, x_rep_ht, dim, 1e-6,
+            ))
+        })
+        .map_err(|e| format!("1p graph rep: {e}"))?;
+        let h2d_replay = host.session().stats().pinned_bytes_uploaded_last_run;
+        let compiles_post = host
+            .session()
+            .plan_cache_misses()
+            .saturating_sub(misses_ready);
+        let allocs_post = host.session().backend().allocations_since_ready();
+        let st = host.session().stats().clone();
+        all_kernels.extend(host.executed_kernels().iter().cloned());
+        max_plan_vram = max_plan_vram.max(host.peak_plan_vram_bytes());
+        total_captures += st.cuda_graph_captures;
+        total_replays += st.cuda_graph_replays;
+        total_compiles_after_ready += compiles_post;
+        max_allocs_after_ready = max_allocs_after_ready.max(allocs_post);
+
+        let d_cap = checked_diff_f32(&g_cap, &e_cap)?;
+        let d_rep = checked_diff_f32(&g_rep, &e_rep)?;
+        if d_cap.max_abs_diff != 0.0 || d_rep.max_abs_diff != 0.0 {
+            return Err(format!(
+                "1p bit-equal eager vs replay failed: cap={} rep={}",
+                d_cap.max_abs_diff, d_rep.max_abs_diff
+            ));
+        }
+        if is_cuda && (h2d_first == 0 || h2d_replay != 0 || st.cuda_graph_replays == 0) {
+            return Err(format!(
+                "1p H2D/replay invariant failed: h2d_first={h2d_first} h2d_replay={h2d_replay} replays={}",
+                st.cuda_graph_replays
+            ));
+        }
+        if compiles_post != 0 || allocs_post != 0 {
+            return Err(format!(
+                "1p post-Ready violation: compiles={compiles_post} allocs={allocs_post}"
+            ));
+        }
+        let n_ref = bf16_roundtrip(&rms_norm_f64_ref(&x_rep, &w_norm, seq, dim, 1e-6));
+        let f64_ref = linear_f64_ref(&n_ref, &w_proj, seq, dim, dim);
+        let d_f64 = checked_diff_f32(&g_rep, &f64_ref)?;
+        if d_f64.max_abs_diff > 5e-2 || d_f64.rel_l2_error > 1e-2 {
+            return Err(format!(
+                "1p F64 RMSNorm+Linear parity failed: max={} rel={}",
+                d_f64.max_abs_diff, d_f64.rel_l2_error
+            ));
+        }
+        (d_rep, d_f64, h2d_first, h2d_replay)
+    };
+
+    // ------------------------------------------------------------------------
+    // 15.2 (`options`): Sampler (Heun 0-recompile) + Attn (causal + custom scale)
+    //                   + GenerateOptions (penalties + stop-string holdback) + Request
+    // ------------------------------------------------------------------------
+    let (opt_heun_diff, opt_heun_compiles, opt_attn_causal_diff, opt_attn_scale_delta, opt_gen_ok) = {
+        let store = Arc::new(CheckpointWeightStore::new());
+        let mut sess = build_author_session(
+            engine,
+            is_cuda,
+            true,
+            default_budget(128 << 20),
+            "options_sampler_attn",
+            153,
+            store,
+        )?;
+        let mut host = SessionRequestHost::new(&mut sess);
+
+        // 15.2a: Heun 6-step shifted-sigma sampler with data-bound `Step<'g>` -> 0 recompiles!
+        let d_s = 32usize;
+        let x0_v = det_f32(d_s, 1521, 0.8);
+        let b_v = det_f32(d_s, 1522, 0.35);
+        let grid = Grid::flow_match_shifted(6, 2.5).map_err(|e| e.to_string())?;
+        let sampler = Sampler::new(SamplerKind::Heun, grid, PredictionKind::Velocity)
+            .map_err(|e| e.to_string())?;
+        let sigmas = sampler.sigmas().to_vec();
+        let misses_before = host.session().plan_cache_misses();
+        let got_heun = with_request(&mut host, |req| {
+            block_on(author_prelude_pkg::run_options_heun_sampler(
+                req,
+                HostTensor::from_f32(&x0_v, [1, d_s])?,
+                HostTensor::from_f32(&b_v, [1, d_s])?,
+                &sampler,
+            ))
+        })
+        .map_err(|e| format!("options Heun sampler failed: {e}"))?;
+        let heun_misses = host.session().plan_cache_misses() - misses_before;
+        // Heun has 2 structural cases (non-terminal 2-slope + terminal Euler when sigma_next == 0)
+        // so across 6 steps it MUST compile <= 2 plans total (0 per-step recompiles!).
+        if heun_misses > 2 {
+            return Err(format!(
+                "options Heun sampler recompiled per step: plan_cache_misses={heun_misses}"
+            ));
+        }
+        // Independent F64 Heun reference (`v(x, sigma) = x + sigma * b`).
+        let mut x_ref: Vec<f64> = x0_v.iter().map(|&v| f64::from(v)).collect();
+        for step in 0..sigmas.len() - 1 {
+            let s0 = f64::from(sigmas[step]);
+            let s1 = f64::from(sigmas[step + 1]);
+            let dt = s1 - s0;
+            let v1: Vec<f64> = (0..d_s).map(|i| x_ref[i] + s0 * f64::from(b_v[i])).collect();
+            if s1 == 0.0 {
+                for i in 0..d_s {
+                    x_ref[i] += dt * v1[i];
+                }
+            } else {
+                let x_e: Vec<f64> = (0..d_s).map(|i| x_ref[i] + dt * v1[i]).collect();
+                let v2: Vec<f64> = (0..d_s).map(|i| x_e[i] + s1 * f64::from(b_v[i])).collect();
+                for i in 0..d_s {
+                    x_ref[i] += 0.5 * dt * (v1[i] + v2[i]);
+                }
+            }
+        }
+        let heun_ref_f32: Vec<f32> = x_ref.into_iter().map(|v| v as f32).collect();
+        let heun_diff = checked_diff_f32(&got_heun, &heun_ref_f32)?;
+        if heun_diff.max_abs_diff > 2e-3 {
+            return Err(format!(
+                "options Heun F64 parity failed: max={}",
+                heun_diff.max_abs_diff
+            ));
+        }
+
+        // 15.2b: `Attn` causal & custom scale (`0.18` vs default `0.125`) on GQA 4:2 `d=64`.
+        let (sq, heads, kv_heads, hd) = (16usize, 4usize, 2usize, 64usize);
+        let (qv, kv, vv) = make_soft_distinct_sdpa_qkv(1, sq, sq, heads, kv_heads, hd, 2.0);
+        let q_ht = HostTensor::from_f32_as(&qv, [1, sq, heads, hd], DType::Bf16)
+            .map_err(|e| e.to_string())?
+            .with_layout(Layout::Bshd);
+        let k_ht = HostTensor::from_f32_as(&kv, [1, sq, kv_heads, hd], DType::Bf16)
+            .map_err(|e| e.to_string())?
+            .with_layout(Layout::Bshd);
+        let v_ht = HostTensor::from_f32_as(&vv, [1, sq, kv_heads, hd], DType::Bf16)
+            .map_err(|e| e.to_string())?
+            .with_layout(Layout::Bshd);
+
+        let custom_scale = 0.18_f32;
+        let out_dense_custom = with_request(&mut host, |req| {
+            block_on(author_prelude_pkg::run_options_attn(
+                req,
+                q_ht.clone(),
+                k_ht.clone(),
+                v_ht.clone(),
+                heads,
+                kv_heads,
+                hd,
+                Causal::None,
+                Some(custom_scale),
+            ))
+        })
+        .map_err(|e| format!("options Attn dense custom scale: {e}"))?;
+        let out_causal_custom = with_request(&mut host, |req| {
+            block_on(author_prelude_pkg::run_options_attn(
+                req,
+                q_ht.clone(),
+                k_ht.clone(),
+                v_ht.clone(),
+                heads,
+                kv_heads,
+                hd,
+                Causal::BottomRight,
+                Some(custom_scale),
+            ))
+        })
+        .map_err(|e| format!("options Attn causal custom scale: {e}"))?;
+        let out_dense_default = with_request(&mut host, |req| {
+            block_on(author_prelude_pkg::run_options_attn(
+                req,
+                q_ht,
+                k_ht,
+                v_ht,
+                heads,
+                kv_heads,
+                hd,
+                Causal::None,
+                None,
+            ))
+        })
+        .map_err(|e| format!("options Attn dense default scale: {e}"))?;
+
+        let ref_dense_custom = sdpa_f64_ref_opts(
+            &qv,
+            &kv,
+            &vv,
+            1,
+            sq,
+            sq,
+            heads,
+            kv_heads,
+            hd,
+            false,
+            Some(f64::from(custom_scale)),
+        );
+        let ref_causal_custom = sdpa_f64_ref_opts(
+            &qv,
+            &kv,
+            &vv,
+            1,
+            sq,
+            sq,
+            heads,
+            kv_heads,
+            hd,
+            true,
+            Some(f64::from(custom_scale)),
+        );
+        let d_dense = checked_diff_f32(&out_dense_custom, &ref_dense_custom)?;
+        let d_causal = checked_diff_f32(&out_causal_custom, &ref_causal_custom)?;
+        let causal_vs_dense = checked_max_abs_diff_f32(&out_causal_custom, &out_dense_custom)?;
+        let custom_vs_default = checked_max_abs_diff_f32(&out_dense_custom, &out_dense_default)?;
+        if d_dense.max_abs_diff > 2e-2 || d_causal.max_abs_diff > 2e-2 {
+            return Err(format!(
+                "options Attn F64 parity failed: dense={} causal={}",
+                d_dense.max_abs_diff, d_causal.max_abs_diff
+            ));
+        }
+        if causal_vs_dense < 0.05 || custom_vs_default < 0.01 {
+            return Err(format!(
+                "options Attn flags did not visibly affect output: causal_vs_dense={causal_vs_dense} custom_vs_default={custom_vs_default}"
+            ));
+        }
+        all_kernels.extend(host.executed_kernels().iter().cloned());
+
+        // 15.2c: `GenerateOptions` (stop-string holdback + presence penalty before Greedy)
+        //        + `Request::has_role` / `Request::config` on deterministic 1-layer BF16 MiniLm!
+        let tok = make_conformance_tokenizer();
+        let sm_cfg = author_prelude_pkg::MiniLmConfig {
+            layers: 1,
+            hidden_size: 64,
+            heads: 1,
+            kv_heads: 1,
+            head_dim: 64,
+            intermediate_size: 64,
+            vocab_size: 64,
+            rms_norm_eps: 1e-6,
+            rope_theta: 10_000.0,
+        };
+        let sm_store = Arc::new(CheckpointWeightStore::new());
+        let h_sm = sm_cfg.hidden_size;
+        let mut emb = vec![0.0_f32; sm_cfg.vocab_size * h_sm];
+        let mut out_w = vec![0.0_f32; sm_cfg.vocab_size * h_sm];
+        let id_of = |w: &str| tok.token_to_id(w).unwrap() as usize;
+        let (id_hello, id_alpha, id_e, id_n, id_d, id_tail, id_loop, id_alt) = (
+            id_of("hello"),
+            id_of("alpha"),
+            id_of("E"),
+            id_of("N"),
+            id_of("D"),
+            id_of("tail"),
+            id_of("loop"),
+            id_of("alt"),
+        );
+        emb[id_hello * h_sm] = 1.0;
+        emb[id_alpha * h_sm + 1] = 1.0;
+        emb[id_e * h_sm + 2] = 1.0;
+        emb[id_n * h_sm + 3] = 1.0;
+        emb[id_d * h_sm + 4] = 1.0;
+        emb[id_tail * h_sm + 5] = 1.0;
+        emb[id_loop * h_sm + 6] = 1.0;
+        emb[id_alt * h_sm + 7] = 1.0;
+
+        // With hidden_size=64, one-hot RMSNorm output on active dim is 8.0:
+        // weight 2.0 -> logit 16.0, weight 1.5 -> logit 12.0 (delta = 4.0).
+        out_w[id_alpha * h_sm] = 2.0;
+        out_w[id_e * h_sm + 1] = 2.0;
+        out_w[id_n * h_sm + 2] = 2.0;
+        out_w[id_d * h_sm + 3] = 2.0;
+        out_w[id_tail * h_sm + 4] = 2.0;
+        out_w[id_tail * h_sm + 5] = 2.0;
+        out_w[id_loop * h_sm + 6] = 2.0;
+        out_w[id_alt * h_sm + 6] = 1.5;
+        out_w[id_alt * h_sm + 7] = 2.0;
+
+        sm_store
+            .insert_bf16("llm_opt", "token_embd.weight", [sm_cfg.vocab_size, h_sm], &emb)
+            .map_err(|e| e.to_string())?;
+        sm_store
+            .insert_bf16("llm_opt", "blk.0.attn_norm.weight", [h_sm], &vec![1.0; h_sm])
+            .map_err(|e| e.to_string())?;
+        for kname in [
+            "blk.0.attn_q.weight",
+            "blk.0.attn_k.weight",
+            "blk.0.attn_v.weight",
+            "blk.0.attn_output.weight",
+            "blk.0.ffn_gate.weight",
+            "blk.0.ffn_up.weight",
+            "blk.0.ffn_down.weight",
+        ] {
+            sm_store
+                .insert_bf16("llm_opt", kname, [h_sm, h_sm], &vec![0.0; h_sm * h_sm])
+                .map_err(|e| e.to_string())?;
+        }
+        sm_store
+            .insert_bf16("llm_opt", "blk.0.attn_q_norm.weight", [h_sm], &vec![1.0; h_sm])
+            .map_err(|e| e.to_string())?;
+        sm_store
+            .insert_bf16("llm_opt", "blk.0.attn_k_norm.weight", [h_sm], &vec![1.0; h_sm])
+            .map_err(|e| e.to_string())?;
+        sm_store
+            .insert_bf16("llm_opt", "blk.0.ffn_norm.weight", [h_sm], &vec![1.0; h_sm])
+            .map_err(|e| e.to_string())?;
+        sm_store
+            .insert_bf16("llm_opt", "output_norm.weight", [h_sm], &vec![1.0; h_sm])
+            .map_err(|e| e.to_string())?;
+        sm_store
+            .insert_bf16("llm_opt", "output.weight", [sm_cfg.vocab_size, h_sm], &out_w)
+            .map_err(|e| e.to_string())?;
+
+        let mut sm_sess = build_author_session(
+            engine,
+            is_cuda,
+            true,
+            default_budget(128 << 20),
+            "options_generate",
+            154,
+            sm_store,
+        )?;
+        let mut sm_host = SessionRequestHost::new(&mut sm_sess)
+            .with_slot_config("llm_opt", &sm_cfg)
+            .map_err(|e| e.to_string())?
+            .with_tokenizer("llm_opt", tok);
+
+        with_request(&mut sm_host, |req| {
+            let (has_role, got_cfg) =
+                author_prelude_pkg::check_request_role_and_config(req, "llm_opt")?;
+            if !has_role || got_cfg != sm_cfg {
+                return Err(AuthorError::InvalidOp {
+                    op: "options_config".into(),
+                    detail: format!("has_role={has_role} cfg mismatch"),
+                });
+            }
+            block_on(async {
+                // Stop-string holdback: `hello -> alpha -> E -> N -> D` with `stop = ["END"]`.
+                let opts_stop = GenerateOptions {
+                    sampling: Sampling::Greedy,
+                    penalties: Penalties::default(),
+                    max_tokens: 12,
+                    stop: Bounded::new(vec!["END".to_owned()])?,
+                    stop_tokens: Bounded::empty(),
+                    grammar: None,
+                    draft: DraftPolicy::Off,
+                    stream: Stream::Parts,
+                };
+                let (out_stop, _, _, _, _) = author_prelude_pkg::run_mini_lm_generate(
+                    req,
+                    "llm_opt",
+                    &Tokens::from_ids(&[id_hello as u32]),
+                    false,
+                    &opts_stop,
+                )
+                .await?;
+                if out_stop.stop != StopReason::StopString("END".to_owned())
+                    || out_stop.text != "alpha"
+                {
+                    return Err(AuthorError::InvalidOp {
+                        op: "options_stop_string".into(),
+                        detail: format!(
+                            "expected StopString('END') & text='alpha', got stop={:?} text={:?}",
+                            out_stop.stop, out_stop.text
+                        ),
+                    });
+                }
+
+                // Presence penalty BEFORE Greedy flips `loop -> loop` to `loop -> alt`!
+                let opts_pen = GenerateOptions {
+                    sampling: Sampling::Greedy,
+                    penalties: Penalties {
+                        presence: 6.0,
+                        frequency: 0.0,
+                        repeat: 1.0,
+                        last_n: 16,
+                    },
+                    max_tokens: 1,
+                    stop: Bounded::empty(),
+                    stop_tokens: Bounded::empty(),
+                    grammar: None,
+                    draft: DraftPolicy::Off,
+                    stream: Stream::Off,
+                };
+                let (out_pen, _, _, _, _) = author_prelude_pkg::run_mini_lm_generate(
+                    req,
+                    "llm_opt",
+                    &Tokens::from_ids(&[id_loop as u32]),
+                    false,
+                    &opts_pen,
+                )
+                .await?;
+                if out_pen.tokens != vec![id_alt as u32] {
+                    return Err(AuthorError::InvalidOp {
+                        op: "options_penalty_greedy".into(),
+                        detail: format!(
+                            "expected presence penalty to flip loop->alt ({id_alt}), got {:?}",
+                            out_pen.tokens
+                        ),
+                    });
+                }
+                Ok::<_, AuthorError>(())
+            })
+        })
+        .map_err(|e| format!("options GenerateOptions failed: {e}"))?;
+
+        (
+            heun_diff,
+            heun_misses,
+            d_causal,
+            custom_vs_default,
+            true,
+        )
+    };
+
+    // ------------------------------------------------------------------------
+    // 15.3 (`tiling`): ND `Request::tile_map` device-resident 0 B readback + F64 blend parity
+    // ------------------------------------------------------------------------
+    let (tile_rb_bytes, tile_2d_diff, tile_3d_diff, tile_3d_vs_f64_accum) = {
+        let store = Arc::new(CheckpointWeightStore::new());
+        let mut sess = build_author_session(
+            engine,
+            is_cuda,
+            true,
+            default_budget(128 << 20),
+            "tiling_nd",
+            155,
+            store,
+        )?;
+        let mut host = SessionRequestHost::new(&mut sess);
+
+        let tile_scales = [2.0_f32, 4.0_f32];
+        // 2D NCHW `[1, 4, 8, 8]` BF16 with overlapping tiles [0..6) and [2..8) along H.
+        let data_2d = bf16_roundtrip(&det_f32(4 * 8 * 8, 1531, 1.0));
+        let plan_2d = TilePlan::new(
+            "2d_overlap_ramp",
+            vec![
+                Tile::new(
+                    Region::rect_2d(0, 0, 6, 8),
+                    Region::rect_2d(0, 0, 6, 8),
+                    Window::Ramp,
+                ),
+                Tile::new(
+                    Region::rect_2d(2, 0, 6, 8),
+                    Region::rect_2d(2, 0, 6, 8),
+                    Window::Ramp,
+                ),
+            ],
+            Accum::F32,
+        );
+        // 3D `[1, 2, 6, 4, 4]` F32 with overlapping tiles [0..4) and [2..6) along T.
+        let data_3d = det_f32(2 * 6 * 4 * 4, 1532, 1.0);
+        let plan_3d_f32 = TilePlan::new(
+            "3d_overlap_ramp_f32",
+            vec![
+                Tile::new(
+                    Region::rect_3d(0, 0, 0, 4, 4, 4),
+                    Region::rect_3d(0, 0, 0, 4, 4, 4),
+                    Window::Ramp,
+                ),
+                Tile::new(
+                    Region::rect_3d(2, 0, 0, 4, 4, 4),
+                    Region::rect_3d(2, 0, 0, 4, 4, 4),
+                    Window::Ramp,
+                ),
+            ],
+            Accum::F32,
+        );
+        let plan_3d_f64 =
+            TilePlan::new("3d_overlap_ramp_f64", plan_3d_f32.tiles.clone(), Accum::F64);
+
+        let x2_ht = HostTensor::from_f32_as(&data_2d, [1, 4, 8, 8], DType::Bf16)
+            .map_err(|e| e.to_string())?
+            .with_layout(Layout::Nchw);
+        let x3_ht = HostTensor::from_f32(&data_3d, [1, 2, 6, 4, 4]).map_err(|e| e.to_string())?;
+
+        // Pass 1: Strictly verify 0 B host readback for BOTH 2D and 3D `Accum::F32`!
+        host.clear_transfer_totals();
+        with_request(&mut host, |req| {
+            block_on(author_prelude_pkg::run_tiling_no_readback(
+                req,
+                x2_ht.clone(),
+                &plan_2d,
+                x3_ht.clone(),
+                &plan_3d_f32,
+                &tile_scales,
+            ))
+        })
+        .map_err(|e| format!("tiling zero-readback pass failed: {e}"))?;
+        let rb_bytes = host.transfer_totals().readback_bytes;
+        if rb_bytes != 0 {
+            return Err(format!(
+                "ND Accum::F32 tile_map leaked {rb_bytes} B host readback (must be 0 B)"
+            ));
+        }
+
+        // Pass 2: Read back 2D F32, 3D F32, and 3D F64 and compare against independent F64 oracle!
+        let (got_2d, got_3d_f32, got_3d_f64) = with_request(&mut host, |req| {
+            block_on(async {
+                let y2 = author_prelude_pkg::run_tiling_with_readback(
+                    req,
+                    x2_ht,
+                    &plan_2d,
+                    &tile_scales,
+                )
+                .await?;
+                let y3_f32 = author_prelude_pkg::run_tiling_with_readback(
+                    req,
+                    x3_ht.clone(),
+                    &plan_3d_f32,
+                    &tile_scales,
+                )
+                .await?;
+                let y3_f64 = author_prelude_pkg::run_tiling_with_readback(
+                    req,
+                    x3_ht,
+                    &plan_3d_f64,
+                    &tile_scales,
+                )
+                .await?;
+                Ok::<_, AuthorError>((y2, y3_f32, y3_f64))
+            })
+        })
+        .map_err(|e| format!("tiling readback pass failed: {e}"))?;
+
+        let ref_2d =
+            tile_overlap_blend_f64_ref(&data_2d, &[1, 4], &[8, 8], &plan_2d.tiles, &tile_scales);
+        let ref_3d = tile_overlap_blend_f64_ref(
+            &data_3d,
+            &[1, 2],
+            &[6, 4, 4],
+            &plan_3d_f32.tiles,
+            &tile_scales,
+        );
+        let d2 = checked_diff_f32(&got_2d, &ref_2d)?;
+        let d3 = checked_diff_f32(&got_3d_f32, &ref_3d)?;
+        let d3_f64 = checked_diff_f32(&got_3d_f32, &got_3d_f64)?;
+        if d2.max_abs_diff > 5e-2 || d3.max_abs_diff > 1e-4 || d3_f64.max_abs_diff > 1e-4 {
+            return Err(format!(
+                "tiling F64 overlap-blend parity failed: 2d={} 3d={} 3d_vs_f64={}",
+                d2.max_abs_diff, d3.max_abs_diff, d3_f64.max_abs_diff
+            ));
+        }
+        // Negative control: unblended pure-scale-2.0 output MUST fail badly (> 0.5)!
+        let wrong_no_blend: Vec<f32> = data_3d.iter().map(|&v| v * 2.0).collect();
+        if checked_max_abs_diff_f32(&got_3d_f32, &wrong_no_blend)? < 0.5 {
+            return Err("tiling overlap blend did not differ from single-tile scale".to_owned());
+        }
+        all_kernels.extend(host.executed_kernels().iter().cloned());
+        (rb_bytes, d2, d3, d3_f64)
+    };
+
+    // ------------------------------------------------------------------------
+    // 15.4 (`transition`): Coupled Stage A -> Stage B 0 B H2D/D2H on-device handoff
+    //                      + clean residency handoff & eviction under tight 14 MiB cap
+    // ------------------------------------------------------------------------
+    let (trans_b_io, trans_rb_before_final, trans_evicted_weights, trans_diff_f64) = {
+        let (num_blocks, seq, dim) = (4usize, 8usize, 1024usize);
+        let store = Arc::new(CheckpointWeightStore::new());
+        let mut weights_a = Vec::with_capacity(num_blocks);
+        let mut weights_b = Vec::with_capacity(num_blocks);
+        for i in 0..num_blocks {
+            let wa = make_structured_weights(dim, dim, 1540 + (i as u64) * 10);
+            let wb = make_structured_weights(dim, dim, 1580 + (i as u64) * 10);
+            store
+                .insert_bf16("stage_a", format!("blocks.{i}.proj.weight"), [dim, dim], &wa)
+                .map_err(|e| e.to_string())?;
+            store
+                .insert_bf16("stage_b", format!("blocks.{i}.proj.weight"), [dim, dim], &wb)
+                .map_err(|e| e.to_string())?;
+            weights_a.push(wa);
+            weights_b.push(wb);
+        }
+        // Stage A = 8 MiB weights, Stage B = 8 MiB weights; tight 14 MiB cap forces Stage B
+        // to evict Stage A's pinned weights while keeping Stage A's output tensor live on-device!
+        let mut sess = build_author_session(
+            engine,
+            is_cuda,
+            true,
+            default_budget(14 << 20),
+            "stage_transition",
+            156,
+            store,
+        )?;
+        let mut host = SessionRequestHost::new(&mut sess)
+            .with_declared_role("stage_a")
+            .with_declared_role("stage_b");
+
+        let x_in = bf16_roundtrip(&det_f32(seq * dim, 1549, 0.25));
+        let x_ht =
+            HostTensor::from_f32_as(&x_in, [1, seq, dim], DType::Bf16).map_err(|e| e.to_string())?;
+
+        let stage_b_started = Arc::new(AtomicBool::new(false));
+        let stage_b_done = Arc::new(AtomicBool::new(false));
+        let s1 = Arc::clone(&stage_b_started);
+        let s2 = Arc::clone(&stage_b_done);
+
+        let evicted_before = host.session().stats().pinned_weights_evicted_total;
+        host.clear_run_io_history();
+        host.clear_transfer_totals();
+        let got_out = with_request(&mut host, |req| {
+            block_on(author_prelude_pkg::run_stage_transition(
+                req,
+                x_ht,
+                num_blocks,
+                dim,
+                || s1.store(true, Ordering::Release),
+                || s2.store(true, Ordering::Release),
+            ))
+        })
+        .map_err(|e| format!("stage transition A->B failed: {e}"))?;
+        if !stage_b_started.load(Ordering::Acquire) || !stage_b_done.load(Ordering::Acquire) {
+            return Err("stage transition hooks did not execute".to_owned());
+        }
+        let io_hist = host.run_io_history().to_vec();
+        if io_hist.len() != 2 {
+            return Err(format!(
+                "stage transition expected 2 graph runs (A then B), got {}",
+                io_hist.len()
+            ));
+        }
+        let stage_b_io = io_hist[1];
+        if stage_b_io != (0, 0) {
+            return Err(format!(
+                "stage B must consume stage A output on-device with (0, 0) H2D/D2H, got {stage_b_io:?}"
+            ));
+        }
+        let expected_final_rb = (seq * dim * 2) as u64;
+        let rb_before_final = host
+            .transfer_totals()
+            .readback_bytes
+            .saturating_sub(expected_final_rb);
+        if rb_before_final != 0 {
+            return Err(format!(
+                "stage transition performed unexpected intermediate readback ({rb_before_final} B)"
+            ));
+        }
+        let evicted_delta = host
+            .session()
+            .stats()
+            .pinned_weights_evicted_total
+            .saturating_sub(evicted_before);
+        if evicted_delta == 0 {
+            return Err(
+                "stage transition A->B under tight 14 MiB cap did not evict stage A pinned weights"
+                    .to_owned(),
+            );
+        }
+
+        // Independent F64 Stage A -> Stage B reference!
+        let mut ref_h = x_in;
+        for w in weights_a.iter().chain(weights_b.iter()) {
+            let y = linear_f64_ref(&ref_h, w, seq, dim, dim);
+            let next: Vec<f32> = ref_h
+                .iter()
+                .zip(&y)
+                .map(|(&a, &b)| (f64::from(a) + f64::from(b)) as f32)
+                .collect();
+            ref_h = bf16_roundtrip(&next);
+        }
+        let d_trans = checked_diff_f32(&got_out, &ref_h)?;
+        if d_trans.max_abs_diff > 0.08 || d_trans.rel_l2_error > 0.025 {
+            return Err(format!(
+                "stage transition F64 parity failed: max={} rel={}",
+                d_trans.max_abs_diff, d_trans.rel_l2_error
+            ));
+        }
+        all_kernels.extend(host.executed_kernels().iter().cloned());
+        max_plan_vram = max_plan_vram.max(host.peak_plan_vram_bytes());
+        (stage_b_io, rb_before_final, evicted_delta, d_trans)
+    };
+
+    // ------------------------------------------------------------------------
+    // 15.5 (`1q`): `.reusable()` cache hit vs miss + invalidation
+    //              AND `ops.slot_with` `adapter_subset` isolation on GPU
+    // ------------------------------------------------------------------------
+    let (q1_reusable_hits, q1_prepare_stays_1, q1_subset_diff_full, q1_subset_diff_a, q1_subset_diff_b) = {
+        let (seq, dim, rank) = (8usize, 256usize, 2usize);
+        let cache = Arc::new(BakedWeightCache::new(64 << 20));
+        let bake_eng = if is_cuda {
+            Some(Arc::clone(engine))
+        } else {
+            None
+        };
+        let store = Arc::new(CheckpointWeightStore::new());
+        store.attach_baked_cache(Arc::clone(&cache), bake_eng);
+
+        let w_reus = bf16_roundtrip(&det_f32(dim * dim, 1551, 0.1));
+        store
+            .insert_bf16("model", "reus_proj.weight", [dim, dim], &w_reus)
+            .map_err(|e| e.to_string())?;
+
+        // Part A: `.reusable()` cross-request cache hit vs miss + adapter invalidation!
+        let mut sess = build_author_session(
+            engine,
+            is_cuda,
+            true,
+            default_budget(128 << 20),
+            "1q_reusable",
+            157,
+            Arc::clone(&store),
+        )?;
+        let x1_vals = bf16_roundtrip(&det_f32(seq * dim, 1552, 0.4));
+        let x2_vals = bf16_roundtrip(&det_f32(seq * dim, 1553, 0.4));
+        let x1_ht = HostTensor::from_f32_as(&x1_vals, [1, seq, dim], DType::Bf16)
+            .map_err(|e| e.to_string())?;
+        let x2_ht = HostTensor::from_f32_as(&x2_vals, [1, seq, dim], DType::Bf16)
+            .map_err(|e| e.to_string())?;
+
+        let out1 = {
+            let mut h = SessionRequestHost::new(&mut sess);
+            with_request(&mut h, |req| {
+                block_on(author_prelude_pkg::run_reusable_linear(
+                    req,
+                    x1_ht.clone(),
+                    dim,
+                ))
+            })
+            .map_err(|e| format!("1q reusable req1: {e}"))?
+        };
+        let prep_after_1 = sess.stats().prepare_count;
+        let out2 = {
+            let mut h = SessionRequestHost::new(&mut sess);
+            with_request(&mut h, |req| {
+                block_on(author_prelude_pkg::run_reusable_linear(
+                    req,
+                    x1_ht.clone(),
+                    dim,
+                ))
+            })
+            .map_err(|e| format!("1q reusable req2 (hit): {e}"))?
+        };
+        let prep_after_2 = sess.stats().prepare_count;
+        let hits_after_2 = sess.reusable_cache_hits();
+        if prep_after_2 != prep_after_1 || hits_after_2 == 0 {
+            return Err(format!(
+                "1q .reusable() hit failed: prep {prep_after_1}->{prep_after_2}, hits={hits_after_2}"
+            ));
+        }
+        if checked_max_abs_diff_f32(&out1, &out2)? != 0.0 {
+            return Err("1q .reusable() cache hit output was not bit-exact".to_owned());
+        }
+        let out3 = {
+            let mut h = SessionRequestHost::new(&mut sess);
+            with_request(&mut h, |req| {
+                block_on(author_prelude_pkg::run_reusable_linear(req, x2_ht, dim))
+            })
+            .map_err(|e| format!("1q reusable req3 (changed input miss): {e}"))?
+        };
+        if sess.stats().prepare_count <= prep_after_2
+            || checked_max_abs_diff_f32(&out1, &out3)? < 0.05
+        {
+            return Err("1q .reusable() did not miss on changed input".to_owned());
+        }
+
+        // Invalidate `.reusable()` via adapter update on `reus_proj`!
+        let d_reus_down = det_f32(rank * dim, 1554, 0.12);
+        let d_reus_up = det_f32(dim * rank, 1555, 0.12);
+        let d_reus = LoraLayerDelta::new(
+            "reus_proj",
+            dim,
+            dim,
+            rank,
+            8.0,
+            d_reus_down,
+            d_reus_up,
+            None,
+            LoraFormat::StandardLora,
+        )
+        .map_err(|e| e.to_string())?;
+        sess.set_adapters(Arc::new(LoraSet::empty().with_adapter(
+            LoraAdapter::from_layers("reus_lora", LoraFormat::StandardLora, 1.0, vec![d_reus]),
+        )))
+        .map_err(|e| e.to_string())?;
+        let prep_before_4 = sess.stats().prepare_count;
+        let out4 = {
+            let mut h = SessionRequestHost::new(&mut sess);
+            with_request(&mut h, |req| {
+                block_on(author_prelude_pkg::run_reusable_linear(
+                    req,
+                    x1_ht.clone(),
+                    dim,
+                ))
+            })
+            .map_err(|e| format!("1q reusable req4 (adapter invalidation): {e}"))?
+        };
+        if sess.stats().prepare_count <= prep_before_4
+            || checked_max_abs_diff_f32(&out1, &out4)? < 0.1
+        {
+            return Err("1q .reusable() did not invalidate on adapter change".to_owned());
+        }
+
+        // Part B: `ops.slot_with` `adapter_subset` isolation on GPU (`adapter_a` + `adapter_b`)!
+        let sub_cache = Arc::new(BakedWeightCache::new(64 << 20));
+        let sub_store = Arc::new(CheckpointWeightStore::new());
+        sub_store.attach_baked_cache(
+            Arc::clone(&sub_cache),
+            if is_cuda {
+                Some(Arc::clone(engine))
+            } else {
+                None
+            },
+        );
+        let w_base = bf16_roundtrip(&det_f32(dim * dim, 1560, 0.08));
+        sub_store
+            .insert_bf16("dit", "sub_proj.weight", [dim, dim], &w_base)
+            .map_err(|e| e.to_string())?;
+
+        let a_down = det_f32(rank * dim, 1561, 0.10);
+        let a_up = det_f32(dim * rank, 1562, 0.10);
+        let b_down = det_f32(rank * dim, 1563, 0.12);
+        let b_up = det_f32(dim * rank, 1564, 0.12);
+        let (alpha_a, alpha_b) = (8.0_f32, 12.0_f32);
+        let (scale_a, scale_b) = (alpha_a / rank as f32, alpha_b / rank as f32);
+
+        let delta_a = LoraLayerDelta::new(
+            "sub_proj",
+            dim,
+            dim,
+            rank,
+            alpha_a,
+            a_down.clone(),
+            a_up.clone(),
+            None,
+            LoraFormat::StandardLora,
+        )
+        .map_err(|e| e.to_string())?;
+        let delta_b = LoraLayerDelta::new(
+            "sub_proj",
+            dim,
+            dim,
+            rank,
+            alpha_b,
+            b_down.clone(),
+            b_up.clone(),
+            None,
+            LoraFormat::StandardLora,
+        )
+        .map_err(|e| e.to_string())?;
+        sub_store
+            .push_adapter(
+                "adapter_a",
+                AdapterOverlay::from_lora_set(Arc::new(LoraSet::empty().with_adapter(
+                    LoraAdapter::from_layers("adapter_a", LoraFormat::StandardLora, 1.0, vec![delta_a]),
+                )))
+                .with_slot("dit"),
+            )
+            .map_err(|e| e.to_string())?;
+        sub_store
+            .push_adapter(
+                "adapter_b",
+                AdapterOverlay::from_lora_set(Arc::new(LoraSet::empty().with_adapter(
+                    LoraAdapter::from_layers("adapter_b", LoraFormat::StandardLora, 1.0, vec![delta_b]),
+                )))
+                .with_slot("dit"),
+            )
+            .map_err(|e| e.to_string())?;
+
+        let mut sub_sess = build_author_session(
+            engine,
+            is_cuda,
+            true,
+            default_budget(128 << 20),
+            "1q_adapter_subset",
+            158,
+            sub_store,
+        )?;
+        let mut sub_host = SessionRequestHost::new(&mut sub_sess)
+            .with_default_slot("dit")
+            .with_role_adapters("dit", ["adapter_a", "adapter_b"]);
+
+        let (got_full, got_only_a, got_diff_b) = with_request(&mut sub_host, |req| {
+            block_on(author_prelude_pkg::run_adapter_subset_isolation(
+                req, x1_ht, dim,
+            ))
+        })
+        .map_err(|e| format!("1q ops.slot_with failed: {e}"))?;
+
+        if is_cuda && (sub_cache.stats().gpu_bakes == 0 || sub_cache.stats().cpu_bakes != 0) {
+            return Err(format!(
+                "1q adapter_subset expected GPU bake with 0 CPU fallbacks, got {:?}",
+                sub_cache.stats()
+            ));
+        }
+
+        let merge_w = |base: &[f32], pairs: &[(&[f32], &[f32], f32)]| -> Vec<f32> {
+            let mut out = base.to_vec();
+            for &(u_m, d_m, sc) in pairs {
+                for r in 0..dim {
+                    for c in 0..dim {
+                        let mut acc = 0.0_f64;
+                        for ri in 0..rank {
+                            acc += f64::from(u_m[r * rank + ri]) * f64::from(d_m[ri * dim + c]);
+                        }
+                        out[r * dim + c] = (f64::from(out[r * dim + c]) + f64::from(sc) * acc) as f32;
+                    }
+                }
+            }
+            bf16_roundtrip(&out)
+        };
+        let w_only_a = merge_w(&w_base, &[(&a_up, &a_down, scale_a)]);
+        let w_full = merge_w(
+            &w_base,
+            &[(&a_up, &a_down, scale_a), (&b_up, &b_down, scale_b)],
+        );
+        let ref_full = linear_f64_ref(&x1_vals, &w_full, seq, dim, dim);
+        let ref_only_a = linear_f64_ref(&x1_vals, &w_only_a, seq, dim, dim);
+        let ref_diff_b: Vec<f32> = ref_full
+            .iter()
+            .zip(&ref_only_a)
+            .map(|(&f, &a)| (f64::from(f) - f64::from(a)) as f32)
+            .collect();
+        let d_full = checked_diff_f32(&got_full, &ref_full)?;
+        let d_a = checked_diff_f32(&got_only_a, &ref_only_a)?;
+        let d_b = checked_diff_f32(&got_diff_b, &ref_diff_b)?;
+        if d_full.max_abs_diff > 0.08 || d_a.max_abs_diff > 0.08 || d_b.max_abs_diff > 0.08 {
+            return Err(format!(
+                "1q ops.slot_with parity failed: full={} only_a={} diff_b={}",
+                d_full.max_abs_diff, d_a.max_abs_diff, d_b.max_abs_diff
+            ));
+        }
+        if checked_max_abs_diff_f32(&got_full, &got_only_a)? < 0.2 {
+            return Err("1q ops.slot_with did not isolate adapter_b from adapter_a".to_owned());
+        }
+        all_kernels.extend(sub_host.executed_kernels().iter().cloned());
+        (hits_after_2, prep_after_2 == prep_after_1, d_full, d_a, d_b)
+    };
+
+    // ------------------------------------------------------------------------
+    // 15.6 (`llm` + `1q` prefix KV cache): Mini Qwen3-style `Lm` headless
+    //      `req.encode_text` (NO LM head) + multi-token `req.generate` with KV cache,
+    //      0 per-token graph recording after warmup, prefix cache hit vs miss, nonfinite gate!
+    // ------------------------------------------------------------------------
+    let (
+        llm_encode_ds_io,
+        llm_headless_refused,
+        llm_decode_tokens,
+        llm_graph_recordings,
+        llm_graph_reuses,
+        llm_prefix_hits,
+        llm_prefix_cached_tokens,
+        llm_prefix_logit_diff,
+        llm_nonfinite_count,
+    ) = {
+        let cfg = author_prelude_pkg::MiniLmConfig {
+            layers: 2,
+            hidden_size: 256,
+            heads: 4,
+            kv_heads: 2,
+            head_dim: 64,
+            intermediate_size: 512,
+            vocab_size: 64,
+            rms_norm_eps: 1e-6,
+            rope_theta: 1_000_000.0,
+        };
+        let populate_mini_lm =
+            |store: &CheckpointWeightStore, slot: &str, include_lm_head: bool| -> Result<(), String> {
+                let h = cfg.hidden_size;
+                let q_dim = cfg.heads * cfg.head_dim;
+                let kv_dim = cfg.kv_heads * cfg.head_dim;
+                let inter = cfg.intermediate_size;
+                store
+                    .insert_bf16(
+                        slot,
+                        "token_embd.weight",
+                        [cfg.vocab_size, h],
+                        &bf16_roundtrip(&det_f32(cfg.vocab_size * h, 1601, 0.25)),
+                    )
+                    .map_err(|e| e.to_string())?;
+                for i in 0..cfg.layers {
+                    let s = 1610 + (i as u64) * 30;
+                    store
+                        .insert_bf16(slot, format!("blk.{i}.attn_norm.weight"), [h], &vec![1.0; h])
+                        .map_err(|e| e.to_string())?;
+                    store
+                        .insert_bf16(
+                            slot,
+                            format!("blk.{i}.attn_q.weight"),
+                            [q_dim, h],
+                            &bf16_roundtrip(&det_f32(q_dim * h, s + 1, 0.08)),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    store
+                        .insert_bf16(
+                            slot,
+                            format!("blk.{i}.attn_k.weight"),
+                            [kv_dim, h],
+                            &bf16_roundtrip(&det_f32(kv_dim * h, s + 2, 0.08)),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    store
+                        .insert_bf16(
+                            slot,
+                            format!("blk.{i}.attn_v.weight"),
+                            [kv_dim, h],
+                            &bf16_roundtrip(&det_f32(kv_dim * h, s + 3, 0.08)),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    store
+                        .insert_bf16(
+                            slot,
+                            format!("blk.{i}.attn_q_norm.weight"),
+                            [cfg.head_dim],
+                            &vec![1.0; cfg.head_dim],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    store
+                        .insert_bf16(
+                            slot,
+                            format!("blk.{i}.attn_k_norm.weight"),
+                            [cfg.head_dim],
+                            &vec![1.0; cfg.head_dim],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    store
+                        .insert_bf16(
+                            slot,
+                            format!("blk.{i}.attn_output.weight"),
+                            [h, q_dim],
+                            &bf16_roundtrip(&det_f32(h * q_dim, s + 4, 0.08)),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    store
+                        .insert_bf16(slot, format!("blk.{i}.ffn_norm.weight"), [h], &vec![1.0; h])
+                        .map_err(|e| e.to_string())?;
+                    store
+                        .insert_bf16(
+                            slot,
+                            format!("blk.{i}.ffn_gate.weight"),
+                            [inter, h],
+                            &bf16_roundtrip(&det_f32(inter * h, s + 5, 0.06)),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    store
+                        .insert_bf16(
+                            slot,
+                            format!("blk.{i}.ffn_up.weight"),
+                            [inter, h],
+                            &bf16_roundtrip(&det_f32(inter * h, s + 6, 0.06)),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    store
+                        .insert_bf16(
+                            slot,
+                            format!("blk.{i}.ffn_down.weight"),
+                            [h, inter],
+                            &bf16_roundtrip(&det_f32(h * inter, s + 7, 0.06)),
+                        )
+                        .map_err(|e| e.to_string())?;
+                }
+                store
+                    .insert_bf16(slot, "output_norm.weight", [h], &vec![1.0; h])
+                    .map_err(|e| e.to_string())?;
+                if include_lm_head {
+                    store
+                        .insert_bf16(
+                            slot,
+                            "output.weight",
+                            [cfg.vocab_size, h],
+                            &bf16_roundtrip(&det_f32(cfg.vocab_size * h, 1699, 0.10)),
+                        )
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            };
+
+        let tok = make_conformance_tokenizer();
+
+        // 15.6a: Headless `req.encode_text` (NO LM head in `text_encoder` slot!) -> downstream `dit`
+        let te_store = Arc::new(CheckpointWeightStore::new());
+        populate_mini_lm(&te_store, "text_encoder", false)?;
+        te_store
+            .insert_bf16(
+                "dit",
+                "cond_proj.weight",
+                [64, cfg.hidden_size * 2],
+                &bf16_roundtrip(&det_f32(64 * cfg.hidden_size * 2, 1690, 0.05)),
+            )
+            .map_err(|e| e.to_string())?;
+
+        let mut te_sess = build_author_session(
+            engine,
+            is_cuda,
+            true,
+            default_budget(256 << 20),
+            "llm_headless_encode",
+            159,
+            te_store,
+        )?;
+        let mut te_host = SessionRequestHost::new(&mut te_sess)
+            .with_slot_config("text_encoder", &cfg)
+            .map_err(|e| e.to_string())?
+            .with_tokenizer("text_encoder", tok.clone())
+            .with_declared_role("dit");
+
+        te_host.clear_run_io_history();
+        let enc_out = with_request(&mut te_host, |req| {
+            block_on(author_prelude_pkg::run_headless_encode_and_consume(
+                req,
+                "alpine lake",
+                1,
+                12,
+                || {},
+                || {},
+            ))
+        })
+        .map_err(|e| format!("llm headless encode_text failed: {e}"))?;
+
+        let enc_io = te_host.run_io_history().to_vec();
+        if enc_io.len() < 2 {
+            return Err(format!(
+                "llm headless encode_text expected >= 2 runs, got {}",
+                enc_io.len()
+            ));
+        }
+        let ds_io = *enc_io.last().unwrap();
+        if ds_io != (0, 0) {
+            return Err(format!(
+                "llm downstream req.compute(&encoded.hidden) must run with (0, 0) H2D/D2H, got {ds_io:?}"
+            ));
+        }
+        if enc_out.hidden_shape != vec![1, 12, cfg.hidden_size * 2]
+            || enc_out.layer_shapes != vec![vec![1, 12, cfg.hidden_size], vec![1, 12, cfg.hidden_size]]
+            || enc_out.downstream_shape != vec![1, 12, 64]
+            || enc_out.backend_id != "strassen-llm"
+        {
+            return Err(format!(
+                "llm headless encode_text metadata/shape mismatch: hidden={:?} layers={:?} ds={:?} backend={}",
+                enc_out.hidden_shape, enc_out.layer_shapes, enc_out.downstream_shape, enc_out.backend_id
+            ));
+        }
+        let d_h = cfg.hidden_size;
+        if enc_out.layer0_f32[..d_h] == enc_out.layer1_f32[..d_h] {
+            return Err("llm BlockOut(0) and FinalNorm taps were identical".to_owned());
+        }
+        // Row 11 is padded -> MUST be exact zero on both taps!
+        if !enc_out.layer0_f32[11 * d_h..12 * d_h].iter().all(|&v| v == 0.0)
+            || !enc_out.layer1_f32[11 * d_h..12 * d_h].iter().all(|&v| v == 0.0)
+        {
+            return Err("llm headless encode_text padded tail row 11 was non-zero".to_owned());
+        }
+        let enc_nonfinite = enc_out
+            .hidden_f32
+            .iter()
+            .chain(&enc_out.layer0_f32)
+            .chain(&enc_out.layer1_f32)
+            .chain(&enc_out.downstream_f32)
+            .filter(|v| !v.is_finite())
+            .count();
+        if enc_nonfinite != 0 {
+            return Err(format!(
+                "llm headless encode_text produced {enc_nonfinite} non-finite values"
+            ));
+        }
+        let row_map_ok = enc_out.kinds.len() == 12
+            && enc_out.mask_u8.len() == 12
+            && enc_out
+                .kinds
+                .iter()
+                .zip(&enc_out.mask_u8)
+                .all(|(&k, &m)| if m != 0 { k != TokenKind::Pad } else { k == TokenKind::Pad });
+        if !row_map_ok {
+            return Err("llm headless encode_text mask/kinds row map mismatch".to_owned());
+        }
+        // Negative control: `req.generate` on headless slot MUST refuse `MissingWeight(output.weight)`!
+        let headless_gen_res = with_request(&mut te_host, |req| {
+            block_on(author_prelude_pkg::attempt_headless_generate(
+                req,
+                "alpine lake",
+            ))
+        });
+        let headless_refused = matches!(
+            headless_gen_res,
+            Err(AuthorError::MissingWeight { ref key, .. }) if key == "output.weight"
+        );
+        if !headless_refused {
+            return Err(format!(
+                "llm headless generate expected MissingWeight(output.weight), got {headless_gen_res:?}"
+            ));
+        }
+        all_kernels.extend(te_host.executed_kernels().iter().cloned());
+
+        // 15.6b: Multi-token `req.generate` with KV cache + 0 per-token graph recordings after warmup
+        //        + `.reusable()` prefix KV cache hit vs miss + nonfinite logit gate!
+        let llm_store = Arc::new(CheckpointWeightStore::new());
+        populate_mini_lm(&llm_store, "llm", true)?;
+        let mut llm_sess = build_author_session(
+            engine,
+            is_cuda,
+            true,
+            default_budget(256 << 20),
+            "llm_generate",
+            160,
+            Arc::clone(&llm_store),
+        )?;
+        let mut llm_host = SessionRequestHost::new(&mut llm_sess)
+            .with_slot_config("llm", &cfg)
+            .map_err(|e| e.to_string())?
+            .with_tokenizer("llm", tok.clone())
+            .with_capture_prefill_logits(true);
+
+        let id_of = |w: &str| tok.token_to_id(w).unwrap();
+        let prompt1_ids = [
+            id_of("hello"),
+            id_of("alpine"),
+            id_of("lake"),
+            id_of("step"),
+            id_of("reply"),
+            id_of("ok"),
+        ];
+        let prompt2_ids = [
+            id_of("hello"),
+            id_of("alpine"),
+            id_of("lake"),
+            id_of("step"),
+            id_of("reply"),
+            id_of("ok"),
+            id_of("followup"),
+            id_of("alpha"),
+        ];
+        let prompt3_ids = [
+            id_of("completely"),
+            id_of("different"),
+            id_of("unrelated"),
+            id_of("tail"),
+        ];
+
+        let opts_12 = GenerateOptions {
+            sampling: Sampling::Greedy,
+            penalties: Penalties::default(),
+            max_tokens: 12,
+            stop: Bounded::empty(),
+            stop_tokens: Bounded::empty(),
+            grammar: None,
+            draft: DraftPolicy::Off,
+            stream: Stream::Parts,
+        };
+
+        llm_host.clear_llm_stats();
+        let (gen1, _deltas1, comm1, cons1, snap_refused1) = with_request(&mut llm_host, |req| {
+            block_on(author_prelude_pkg::run_mini_lm_generate(
+                req,
+                "llm",
+                &Tokens::from_ids(&prompt1_ids),
+                true,
+                &opts_12,
+            ))
+        })
+        .map_err(|e| format!("llm multi-token generate failed: {e}"))?;
+
+        let stats1 = llm_host.llm_stats();
+        let logits1 = llm_host
+            .last_prefill_logits()
+            .ok_or("llm prefill logits not captured")?
+            .to_vec();
+        let nonfinite1 = logits1.iter().filter(|v| !v.is_finite()).count();
+        if nonfinite1 != 0 || logits1.len() != cfg.vocab_size {
+            return Err(format!(
+                "llm turn-1 prefill logits nonfinite={nonfinite1} len={}",
+                logits1.len()
+            ));
+        }
+        if gen1.tokens.len() != 12
+            || gen1.stop != StopReason::MaxTokens
+            || comm1 != prompt1_ids.len() + 12
+            || cons1 != prompt1_ids.len() + 11
+            || !snap_refused1
+        {
+            return Err(format!(
+                "llm two-cursor / decode contract failed: len={} stop={:?} H={comm1} C={cons1} snap_ref={snap_refused1}",
+                gen1.tokens.len(),
+                gen1.stop
+            ));
+        }
+        // Strictly 2 recordings: 1 prefill + 1 decode@256 = 0 per-token re-recordings after warmup!
+        if stats1.graph_recordings != 2
+            || stats1.graph_reuses != 10
+            || stats1.in_place_kv_writes != 12
+            || stats1.cow_kv_writes != 0
+        {
+            return Err(format!(
+                "llm decode warmup/in-place KV invariant failed: {stats1:?}"
+            ));
+        }
+
+        // Turn 2 (fresh `.reusable()` session sharing `prompt1_ids` prefix + 2 suffix tokens):
+        // MUST hit prefix KV cache (`prefix_cache_hits >= 1`, `usage.cached == prompt1_ids.len()`)!
+        let opts_2 = GenerateOptions {
+            max_tokens: 2,
+            ..opts_12.clone()
+        };
+        let (gen2, _, _, _, _) = with_request(&mut llm_host, |req| {
+            block_on(author_prelude_pkg::run_mini_lm_generate(
+                req,
+                "llm",
+                &Tokens::from_ids(&prompt2_ids),
+                true,
+                &opts_2,
+            ))
+        })
+        .map_err(|e| format!("llm prefix-hit turn 2 failed: {e}"))?;
+        let logits2_cached = llm_host
+            .last_prefill_logits()
+            .ok_or("llm turn-2 logits missing")?
+            .to_vec();
+        let stats2 = llm_host.llm_stats();
+        if stats2.prefix_cache_hits < 1 || gen2.usage.cached != prompt1_ids.len() as u32 {
+            return Err(format!(
+                "llm prefix KV cache did not hit on shared prefix: hits={} cached={} (expect {})",
+                stats2.prefix_cache_hits,
+                gen2.usage.cached,
+                prompt1_ids.len()
+            ));
+        }
+
+        // Turn 3 (unrelated prompt): MUST miss prefix KV cache (`usage.cached == 0`)!
+        let misses_before_t3 = stats2.prefix_cache_misses;
+        let (gen3, _, _, _, _) = with_request(&mut llm_host, |req| {
+            block_on(author_prelude_pkg::run_mini_lm_generate(
+                req,
+                "llm",
+                &Tokens::from_ids(&prompt3_ids),
+                true,
+                &opts_2,
+            ))
+        })
+        .map_err(|e| format!("llm unrelated-prompt turn 3 failed: {e}"))?;
+        let stats3 = llm_host.llm_stats();
+        if stats3.prefix_cache_misses <= misses_before_t3 || gen3.usage.cached != 0 {
+            return Err(format!(
+                "llm unrelated prompt unexpectedly hit prefix cache: misses {}->{}, cached={}",
+                misses_before_t3, stats3.prefix_cache_misses, gen3.usage.cached
+            ));
+        }
+
+        // Cold uncached reference for `prompt2_ids` on a fresh session -> verify cached prefix
+        // logits match uncached full prefill within tight parity!
+        let logits2_cold = {
+            let mut cold_sess = build_author_session(
+                engine,
+                is_cuda,
+                true,
+                default_budget(256 << 20),
+                "llm_cold_ref",
+                161,
+                llm_store,
+            )?;
+            let mut cold_host = SessionRequestHost::new(&mut cold_sess)
+                .with_slot_config("llm", &cfg)
+                .map_err(|e| e.to_string())?
+                .with_tokenizer("llm", tok)
+                .with_capture_prefill_logits(true);
+            let _ = with_request(&mut cold_host, |req| {
+                block_on(author_prelude_pkg::run_mini_lm_generate(
+                    req,
+                    "llm",
+                    &Tokens::from_ids(&prompt2_ids),
+                    false,
+                    &opts_2,
+                ))
+            })
+            .map_err(|e| format!("llm cold ref failed: {e}"))?;
+            cold_host
+                .last_prefill_logits()
+                .ok_or("llm cold ref logits missing")?
+                .to_vec()
+        };
+        let prefix_logit_diff = checked_diff_f32(&logits2_cached, &logits2_cold)?;
+        if prefix_logit_diff.max_abs_diff > 5e-2 {
+            return Err(format!(
+                "llm cached-prefix vs cold-prefill logits mismatch: max={}",
+                prefix_logit_diff.max_abs_diff
+            ));
+        }
+        let nonfinite2 = logits2_cached.iter().filter(|v| !v.is_finite()).count();
+        all_kernels.extend(llm_host.executed_kernels().iter().cloned());
+        max_plan_vram = max_plan_vram.max(llm_host.peak_plan_vram_bytes());
+
+        (
+            ds_io,
+            headless_refused,
+            gen1.tokens.len(),
+            stats1.graph_recordings,
+            stats1.graph_reuses,
+            stats2.prefix_cache_hits,
+            gen2.usage.cached,
+            prefix_logit_diff,
+            enc_nonfinite + nonfinite1 + nonfinite2,
+        )
+    };
+
+    let mut open_refusals = Vec::new();
+    let status = if is_cuda {
+        CaseStatus::Passed
+    } else {
+        open_refusals.push("CUDA GPU not active (CPU smoke mode)".to_owned());
+        CaseStatus::Unqualified
+    };
+
+    Ok(CaseReceipt {
+        name: "cr434_spec_matrix_1p_1q_options_tiling_transition_llm",
+        status,
+        actual_dispatched_lane: if is_cuda {
+            "author_session_cr434_full_spec_matrix_cuda".to_owned()
+        } else {
+            "cpu_smoke_cr434_spec_matrix".to_owned()
+        },
+        kernels_used: all_kernels.into_iter().collect(),
+        reference:
+            "independent F64 oracles for 1p/Heun/Attn/Window::Ramp tiling/Stage A->B/slot_with + cold vs cached LLM prefill"
+                .to_owned(),
+        result: serde_json::json!({
+            "1p": {
+                "eager_vs_replay": diff_json(p1_diff_eager_rep),
+                "f64_parity": diff_json(p1_diff_f64),
+                "h2d_first_bytes": p1_h2d_first,
+                "h2d_replay_bytes": p1_h2d_replay,
+            },
+            "options": {
+                "heun_f64_diff": diff_json(opt_heun_diff),
+                "heun_plan_compiles_6steps": opt_heun_compiles,
+                "attn_causal_custom_scale_f64": diff_json(opt_attn_causal_diff),
+                "attn_custom_vs_default_scale_delta": opt_attn_scale_delta,
+                "generate_options_stop_and_penalty_ok": opt_gen_ok,
+            },
+            "tiling": {
+                "device_resident_readback_bytes": tile_rb_bytes,
+                "nd_2d_f64_blend_diff": diff_json(tile_2d_diff),
+                "nd_3d_f64_blend_diff": diff_json(tile_3d_diff),
+                "nd_3d_f32_vs_f64_accum_diff": diff_json(tile_3d_vs_f64_accum),
+            },
+            "transition": {
+                "stage_b_io_h2d_d2h": trans_b_io,
+                "intermediate_readback_bytes": trans_rb_before_final,
+                "stage_a_evicted_pinned_weights": trans_evicted_weights,
+                "stage_a_to_b_f64_diff": diff_json(trans_diff_f64),
+            },
+            "1q": {
+                "reusable_cache_hits": q1_reusable_hits,
+                "reusable_hit_prepare_unchanged": q1_prepare_stays_1,
+                "slot_with_full_diff": diff_json(q1_subset_diff_full),
+                "slot_with_only_a_diff": diff_json(q1_subset_diff_a),
+                "slot_with_delta_b_diff": diff_json(q1_subset_diff_b),
+            },
+            "llm": {
+                "headless_encode_downstream_io": llm_encode_ds_io,
+                "headless_generate_refused_missing_weight": llm_headless_refused,
+                "decode_tokens": llm_decode_tokens,
+                "decode_graph_recordings": llm_graph_recordings,
+                "decode_graph_reuses": llm_graph_reuses,
+                "prefix_kv_cache_hits": llm_prefix_hits,
+                "prefix_kv_cached_tokens": llm_prefix_cached_tokens,
+                "prefix_cached_vs_cold_logits": diff_json(llm_prefix_logit_diff),
+                "nonfinite_values": llm_nonfinite_count,
+            },
+        }),
+        peak_vram_plan_bytes: max_plan_vram,
+        peak_vram_nvml_bytes: sample_nvml_process_bytes(engine),
+        transfers_h2d_bytes: p1_h2d_first,
+        transfers_d2h_bytes: 0,
+        captures: total_captures,
+        replays: total_replays,
+        compiles_after_ready: total_compiles_after_ready,
+        allocations_since_ready: max_allocs_after_ready,
+        open_refusals,
+        detail: serde_json::json!({
+            "prelude_only_author_module": true,
+            "sub_checks": ["1p", "options", "tiling", "transition", "1q", "llm"],
+        }),
+        error: None,
+    })
+}
+
+// ============================================================================
 // Runner Harness & Entrypoint
 // ============================================================================
 
@@ -6303,7 +9617,7 @@ fn main() {
     let git_sha = detect_git_sha();
     let gpu_count = hardware.gpu_count;
 
-    // Exact ordered 12 conformance cases (`cr-444` & `cr-434`).
+    // Exact ordered 15 conformance cases (`cr-444`, `cr-434`, & `GEMINI-NEXT-8` §7).
     let mut cases = Vec::with_capacity(ALL_CASE_NAMES.len());
     cases.push(run_selected("lanes", &cli.selected_cases, is_cuda, || {
         case_1_lanes(&engine, is_cuda)
@@ -6360,6 +9674,27 @@ fn main() {
         || case_10_pinned_dma_and_fence(&engine, is_cuda),
     ));
 
+    // Execute Cases 13–15 while the primary `Arc<Engine>` is live, then emit them in exact
+    // 1..15 order after Case 11 (`#5369` clean teardown & reopen) and Case 12 (2-GPU NCCL)!
+    let case_13 = run_selected(
+        "host_author_session_qwen_int8",
+        &cli.selected_cases,
+        is_cuda,
+        || case_13_host_author_session_qwen_int8(&engine, is_cuda),
+    );
+    let case_14 = run_selected(
+        "int8_convrot_lora_and_dora_refusal",
+        &cli.selected_cases,
+        is_cuda,
+        || case_14_int8_convrot_lora_and_dora_refusal(&engine, is_cuda),
+    );
+    let case_15 = run_selected(
+        "cr434_spec_matrix_1p_1q_options_tiling_transition_llm",
+        &cli.selected_cases,
+        is_cuda,
+        || case_15_cr434_spec_matrix_1p_1q_options_tiling_transition_llm(&engine, is_cuda),
+    );
+
     // Drop the sole primary Arc<Engine> BEFORE Case 11 (`#5369` clean teardown & reopen) and
     // Case 12 (2-GPU NCCL clique opening fresh GPU 0 and GPU 1 contexts).
     drop(engine);
@@ -6376,6 +9711,9 @@ fn main() {
         is_cuda,
         || case_12_ulysses_two_rank(is_cuda, gpu_count, cli.ranks),
     ));
+    cases.push(case_13);
+    cases.push(case_14);
+    cases.push(case_15);
 
     let mut summary = ReceiptSummary {
         total: cases.len(),
