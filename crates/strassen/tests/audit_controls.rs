@@ -734,7 +734,7 @@ mod wire_id_bounded_img_4 {
 
     #[entrypoint(package = "demo")]
     async fn batch(_req: &mut Request<'_>, _input: BatchReq) -> Result<Bounded<Image, 4>> {
-        Bounded::try_from_vec(Vec::new())
+        Bounded::new(Vec::new())
     }
 }
 
@@ -749,7 +749,7 @@ mod wire_id_bounded_img_8 {
 
     #[entrypoint(package = "demo")]
     async fn batch(_req: &mut Request<'_>, _input: BatchReq) -> Result<Bounded<Image, 8>> {
-        Bounded::try_from_vec(Vec::new())
+        Bounded::new(Vec::new())
     }
 }
 
@@ -764,7 +764,7 @@ mod wire_id_bounded_audio_4 {
 
     #[entrypoint(package = "demo")]
     async fn batch(_req: &mut Request<'_>, _input: BatchReq) -> Result<Bounded<Audio, 4>> {
-        Bounded::try_from_vec(Vec::new())
+        Bounded::new(Vec::new())
     }
 }
 
@@ -782,7 +782,7 @@ mod wire_id_record_a {
     async fn inspect(_req: &mut Request<'_>, x: u32) -> Result<OutputAlpha> {
         Ok(OutputAlpha {
             score: x as f32,
-            items: Bounded::try_from_vec(vec![x])?,
+            items: Bounded::new(vec![x])?,
         })
     }
 }
@@ -801,7 +801,7 @@ mod wire_id_record_renamed {
     async fn inspect(_req: &mut Request<'_>, x: u32) -> Result<OutputBeta> {
         Ok(OutputBeta {
             score: x as f32,
-            items: Bounded::try_from_vec(vec![x])?,
+            items: Bounded::new(vec![x])?,
         })
     }
 }
@@ -820,7 +820,7 @@ mod wire_id_record_mutated_bound {
     async fn inspect(_req: &mut Request<'_>, x: u32) -> Result<OutputAlpha> {
         Ok(OutputAlpha {
             score: x as f32,
-            items: Bounded::try_from_vec(vec![x])?,
+            items: Bounded::new(vec![x])?,
         })
     }
 }
