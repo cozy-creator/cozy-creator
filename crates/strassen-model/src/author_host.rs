@@ -1096,6 +1096,7 @@ mod tests {
     use super::*;
     use crate::ctx::{InvokeMeta, LocalRunHarness, NoopProgressSink};
     use crate::text_encoder::TextEncoderService;
+    use strassen::WeightResolver;
     use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
     use strassen::prelude::{ImageEncode, Kv, Lm, LmOut, Media, Ops, Pos, TextEncode, Toks};
 
@@ -1545,7 +1546,7 @@ mod tests {
             ],
         )));
 
-        let mut ctx_open = harness.ctx().unwrap();
+        let ctx_open = harness.ctx().unwrap();
         let mut host = HostAuthorSession::open_inner(&ctx_open, Arc::clone(&store), false).unwrap();
         drop(ctx_open);
 

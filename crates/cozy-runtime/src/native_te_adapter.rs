@@ -1100,7 +1100,7 @@ impl StrassenNativeTeService {
             return;
         };
         let free = total.saturating_sub(used);
-        let desired_free = self.mounted.approx_weight_bytes.min(4 * GIB).max(2 * GIB);
+        let desired_free = self.mounted.approx_weight_bytes.clamp(2 * GIB, 4 * GIB);
         if free < desired_free {
             crate::media_io::release_engine_ephemera_only(&self.engine);
             let free_after = self
