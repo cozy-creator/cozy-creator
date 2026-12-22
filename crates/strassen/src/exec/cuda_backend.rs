@@ -11024,7 +11024,7 @@ mod compound_ops_tests {
             q3,
             k3,
             v3,
-            params,
+            params.clone(),
             PrecisionReq::exact_dense(),
             &[],
             &[],
