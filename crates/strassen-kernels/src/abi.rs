@@ -2069,14 +2069,14 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
         );
         // SAFETY: Opening our freshly compiled test shared object to confirm single export.
         let raw_lib = unsafe { Library::new(&valid_so) }.expect("dlopen valid mock sidecar");
-        // SAFETY: Verifying `strassen_kernel_manifest` is NOT publicly exported.
+        // SAFETY: Probing whether `strassen_kernel_manifest` is absent from dynamic exports.
+        let hidden_manifest_sym = unsafe {
+            raw_lib.get::<unsafe extern "C" fn() -> *const StrassenKernelManifest>(
+                b"strassen_kernel_manifest\0",
+            )
+        };
         assert!(
-            unsafe {
-                raw_lib.get::<unsafe extern "C" fn() -> *const StrassenKernelManifest>(
-                    b"strassen_kernel_manifest\0",
-                )
-            }
-            .is_err(),
+            hidden_manifest_sym.is_err(),
             "strassen_kernel_manifest must stay hidden (sole public export is kernel_table)"
         );
         drop(raw_lib);
