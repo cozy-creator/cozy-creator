@@ -327,7 +327,7 @@ pub fn load_checkpoint_lora_component(
             LoraTensorRole::Down => entry.down = Some((shape, vals)),
             LoraTensorRole::Up => entry.up = Some((shape, vals)),
             LoraTensorRole::Alpha if vals.len() == 1 => entry.alpha = Some(vals[0]),
-            LoraTensorRole::DoraScale => entry.dora_mag = Some(vals),
+            LoraTensorRole::DoraMagnitude => entry.dora_mag = Some(vals),
             _ => {}
         }
     }

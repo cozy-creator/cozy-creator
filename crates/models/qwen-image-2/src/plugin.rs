@@ -1178,7 +1178,7 @@ impl QwenImage2Plugin {
                     cuda_graph_captures = st.cuda_graph_captures,
                     cuda_graph_replays = st.cuda_graph_replays,
                     cuda_graph_fallbacks = st.cuda_graph_fallbacks,
-                    pinned_dma_bytes = st.dma.pinned_dma_bytes_total,
+                    pinned_dma_bytes = st.pinned_dma_bytes_total,
                     pinned_uploaded_last = st.pinned_bytes_uploaded_last_run,
                     resident_pinned_bytes = st.resident_pinned_bytes,
                     "Qwen-Image 2.1 request complete"
