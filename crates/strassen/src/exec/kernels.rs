@@ -512,12 +512,26 @@ const W_BF16: EncodingMatch = EncodingMatch::Exact(WeightEncoding::Bf16);
 const W_F16: EncodingMatch = EncodingMatch::Exact(WeightEncoding::F16);
 const W_F32: EncodingMatch = EncodingMatch::Exact(WeightEncoding::F32);
 const W_INT8: EncodingMatch = EncodingMatch::Exact(WeightEncoding::Int8);
+const W_GGML_Q8_0: EncodingMatch = EncodingMatch::Exact(WeightEncoding::GgmlQ8_0);
+const W_GGML_Q4K: EncodingMatch = EncodingMatch::Exact(WeightEncoding::GgmlQ4K);
 const NO_W: EncodingMatch = EncodingMatch::None;
 const ZERO: WorkspaceRule = WorkspaceRule::Zero;
 const INT8_MOD_LINEAR_EFFECTS: PrecisionEffects = PrecisionEffects {
     operand_quant: OperandQuant::Int8,
     weight_fidelity: WeightFidelity::Int8,
     accumulation: Accumulation::I32,
+    ..EXACT
+};
+const GGML_Q8_0_LINEAR_EFFECTS: PrecisionEffects =
+    quant_linear(OperandQuant::Int8, WeightFidelity::GgmlQ8_0, Accumulation::F32);
+const GGML_Q4K_LINEAR_EFFECTS: PrecisionEffects =
+    quant_linear(OperandQuant::Int8, WeightFidelity::GgmlQ4K, Accumulation::F32);
+const GGML_Q8_0_EXACT_EFFECTS: PrecisionEffects = PrecisionEffects {
+    weight_fidelity: WeightFidelity::GgmlQ8_0,
+    ..EXACT
+};
+const GGML_Q4K_EXACT_EFFECTS: PrecisionEffects = PrecisionEffects {
+    weight_fidelity: WeightFidelity::GgmlQ4K,
     ..EXACT
 };
 
@@ -539,6 +553,9 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     quant_gemm("gemm_int8_mma", SmMask::INT8_MMA, WeightEncoding::Int8, quant_linear(OperandQuant::Int8, WeightFidelity::Int8, Accumulation::I32), WorkspaceRule::Prepared { query: "quantize_int8_hadamard" }),
     quant_gemm("gemm_fp8_tma", SmMask::FP8_TMA, WeightEncoding::Fp8, quant_linear(OperandQuant::Fp8, WeightFidelity::Fp8, Accumulation::F32), WorkspaceRule::Prepared { query: "quantize_fp8_rowwise" }),
     quant_gemm("gemm_nvfp4", SmMask::NVFP4, WeightEncoding::NvFp4, quant_linear(OperandQuant::NvFp4, WeightFidelity::NvFp4, Accumulation::F32), ZERO),
+    // Native GGML block-quantized linears (`strassen_ggml_mmvq` for M <= 8 decode, `strassen_ggml_mmq` for M > 8 prefill).
+    KernelRow { activation: DTypeMask::FLOAT, effects: GGML_Q8_0_LINEAR_EFFECTS, workspace: WorkspaceRule::Prepared { query: "ggml_linear_workspace_bytes" }, priority: 10, ..backend("cuda_backend::ggml_q8_0_linear", OpTag::Linear, W_GGML_Q8_0) },
+    KernelRow { activation: DTypeMask::FLOAT, effects: GGML_Q4K_LINEAR_EFFECTS, workspace: WorkspaceRule::Prepared { query: "ggml_linear_workspace_bytes" }, priority: 10, ..backend("cuda_backend::ggml_q4k_linear", OpTag::Linear, W_GGML_Q4K) },
     // Attention: exact kernels outrank lossy ones; cuDNN workspace comes from its own query.
     // The CUDA backend launches the FA2 kernels at head_dim 128 only (MHA); other head dims <= 256
     // and native GQA (`heads % kv_heads == 0`) route to cuDNN; single-head `head_dim > 256`
@@ -572,6 +589,8 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     cpu("cpu_ref_layer_norm", OpTag::LayerNorm, EXACT),
     cpu("cpu_ref_group_norm", OpTag::GroupNorm, EXACT),
     cpu("cpu_ref_linear", OpTag::Linear, EXACT),
+    KernelRow { encoding: W_GGML_Q8_0, ..cpu("cpu_ref_ggml_q8_0_linear", OpTag::Linear, GGML_Q8_0_EXACT_EFFECTS) },
+    KernelRow { encoding: W_GGML_Q4K, ..cpu("cpu_ref_ggml_q4k_linear", OpTag::Linear, GGML_Q4K_EXACT_EFFECTS) },
     cpu("cpu_ref_modulate", OpTag::Modulate, EXACT),
     cpu("cpu_ref_modulate_linear", OpTag::ModulateLinear, EXACT),
     cpu("cpu_ref_gate_residual", OpTag::GateResidual, EXACT),
@@ -663,6 +682,8 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_gather_sequence", OpTag::GatherSequence, EXACT) },
     cpu("cpu_ref_moe", OpTag::Moe, EXACT),
     KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_embedding", OpTag::Embedding, EXACT) },
+    KernelRow { activation: DTypeMask::ANY, encoding: W_GGML_Q8_0, ..cpu("cpu_ref_ggml_q8_0_embedding", OpTag::Embedding, GGML_Q8_0_EXACT_EFFECTS) },
+    KernelRow { activation: DTypeMask::ANY, encoding: W_GGML_Q4K, ..cpu("cpu_ref_ggml_q4k_embedding", OpTag::Embedding, GGML_Q4K_EXACT_EFFECTS) },
     KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_gather_rows", OpTag::GatherRows, EXACT) },
     cpu("cpu_ref_rope_pos", OpTag::RopePos, EXACT),
     KernelRow { supports_gqa: true, ..cpu("cpu_ref_kv_attention", OpTag::KvAttention, EXACT) },
@@ -670,6 +691,8 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     cpu("cpu_ref_delta_net", OpTag::DeltaNet, EXACT),
     cpu("cpu_ref_gdn_decay_gate", OpTag::GdnDecayGate, EXACT),
     KernelRow { activation: DTypeMask::ANY, ..backend("cuda_backend::embedding", OpTag::Embedding, EncodingMatch::DenseFloat) },
+    KernelRow { activation: DTypeMask::ANY, effects: GGML_Q8_0_EXACT_EFFECTS, workspace: WorkspaceRule::Prepared { query: "ggml_embedding_workspace_bytes" }, priority: 10, ..backend("cuda_backend::ggml_q8_0_embedding", OpTag::Embedding, W_GGML_Q8_0) },
+    KernelRow { activation: DTypeMask::ANY, effects: GGML_Q4K_EXACT_EFFECTS, workspace: WorkspaceRule::Prepared { query: "ggml_embedding_workspace_bytes" }, priority: 10, ..backend("cuda_backend::ggml_q4k_embedding", OpTag::Embedding, W_GGML_Q4K) },
     KernelRow { activation: DTypeMask::ANY, capture_safe: false, ..backend("cuda_backend::gather_rows", OpTag::GatherRows, NO_W) },
     backend("cuda_backend::rope_pos", OpTag::RopePos, NO_W),
     KernelRow { activation: HALF, layouts: LayoutMask::BSHD, supports_gqa: true, capture_safe: false, workspace: WorkspaceRule::Prepared { query: "kv_attention_workspace_bytes" }, ..backend("cuda_backend::kv_attention", OpTag::KvAttention, NO_W) },
@@ -1194,10 +1217,22 @@ mod tests {
                         SmMask::ALL_CUDA
                     };
                     assert_eq!(row.sm_mask, expected_sm, "'{id}' SM mask");
-                    // A backend lowering must not shadow a registry row for the same op, dtype, and head_dim.
+                    // A backend lowering must not shadow a registry row for the same op, encoding, dtype, and head_dim.
+                    let encodings_overlap = |a: EncodingMatch, b: EncodingMatch| match (a, b) {
+                        (EncodingMatch::Any, _) | (_, EncodingMatch::Any) => true,
+                        (EncodingMatch::None, EncodingMatch::None)
+                        | (EncodingMatch::None, EncodingMatch::DenseFloat)
+                        | (EncodingMatch::DenseFloat, EncodingMatch::None)
+                        | (EncodingMatch::DenseFloat, EncodingMatch::DenseFloat) => true,
+                        (EncodingMatch::Exact(x), EncodingMatch::Exact(y)) => x == y,
+                        (EncodingMatch::Exact(x), EncodingMatch::DenseFloat)
+                        | (EncodingMatch::DenseFloat, EncodingMatch::Exact(x)) => x.is_dense(),
+                        _ => false,
+                    };
                     let shadows = |r: &&KernelRow| {
                         matches!(r.source, KernelSource::Sidecar | KernelSource::CublasLt)
                             && r.op_tag == row.op_tag
+                            && encodings_overlap(r.encoding, row.encoding)
                             && r.head_dim.overlaps(row.head_dim)
                             && dtypes
                                 .iter()
