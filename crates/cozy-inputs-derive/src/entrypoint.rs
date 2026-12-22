@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
+use syn::parse::Parse;
 use syn::spanned::Spanned;
 use syn::{
     FnArg, GenericArgument, ItemFn, LitInt, LitStr, Path, PathArguments, ReturnType, Token, Type,
