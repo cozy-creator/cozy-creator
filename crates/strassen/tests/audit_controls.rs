@@ -299,7 +299,7 @@ fn p1_8_zero_input_compute_with_ops_seq_layout_succeeds() {
         }))
         .unwrap();
         let ht = ready(req.readback(&out)).unwrap();
-        assert_eq!(ht.as_bytes(), &12_i64.to_le_bytes());
+        assert_eq!(ht.bytes(), &12_i64.to_le_bytes());
     });
 }
 
@@ -495,7 +495,7 @@ fn wire_schema_hash_and_single_derive_spawn_and_descriptor() {
     assert_eq!(recorded[0].1, "generate");
     assert_eq!(recorded[0].2, pkg_original::GENERATE.schema_hash());
     let payload: serde_json::Value = serde_json::from_str(&recorded[0].3).unwrap();
-    assert_eq!(payload["prompt"], "hello");
+    assert_eq!(payload["prompt"]["text"], "hello");
     assert_eq!(payload["count"], 7);
     drop(host);
 

@@ -564,7 +564,7 @@ impl RecordSink for RecordState<'_> {
             .recorded_seqs
             .get(seq_id as usize)
             .map_or(0, |s| s.total_len);
-        let desc = TensorDesc::contiguous(vec![1], DType::I64);
+        let desc = TensorDesc::contiguous(Vec::new(), DType::I64);
         let id = inner
             .builder
             .input(format!("__seq_{seq_id}_total_len"), desc.clone());
@@ -595,7 +595,7 @@ impl RecordSink for RecordState<'_> {
             return Ok(val);
         }
         let seg_len = seq.segments[seg_idx].len;
-        let desc = TensorDesc::contiguous(vec![1], DType::I64);
+        let desc = TensorDesc::contiguous(Vec::new(), DType::I64);
         let id = inner
             .builder
             .input(format!("__seq_{seq_id}_seg_{name}_len"), desc.clone());

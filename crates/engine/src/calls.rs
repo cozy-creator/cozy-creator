@@ -1639,6 +1639,14 @@ mod wasm_invocable_tests {
             callables.contains_key(&("sdxl".into(), "generate".into())),
             "wasm generation should expose built-in sdxl:generate"
         );
+        assert!(
+            callables.contains_key(&("flux_3_klein".into(), "generate_turbo".into())),
+            "wasm generation should expose legacy flux_3_klein:generate_turbo"
+        );
+        assert!(
+            callables.contains_key(&("_/flux.3-klein".into(), "generate_turbo".into())),
+            "wasm generation should expose package-keyed _/flux.3-klein:generate_turbo for #[entrypoint] req.spawn"
+        );
     }
 
     #[test]

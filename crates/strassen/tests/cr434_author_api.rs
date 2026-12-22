@@ -651,13 +651,19 @@ fn heun_cfg_resident_zero_io_spill_restore_and_coupled_state() {
             assert!(bad.is_err(), "mismatched next-state shape must fail");
             let v_err = state.version();
             let final_t = state.finish();
-            // Mutable State output lacks pure cross-request lineage -> `.reusable()` fails cleanly!
+            // Mutable State output lacks pure cross-request lineage -> `.reusable()` refuses
+            // BEFORE executing any graph (zero wasted GPU compute, `AUDIT.md` P1-7).
             let reuse_err = req
                 .compute(&final_t, |ops, v| ops.scale(v, 1.0))
                 .reusable()
                 .await
                 .unwrap_err();
             assert!(matches!(reuse_err, AuthorError::MissingLineage { .. }));
+
+            // A dropped tentative compute output is reclaimed on the next host call (`readback`),
+            // leaving its device backing `ValueLost` after drop.
+            let tentative = req.compute(&final_t, |ops, v| ops.scale(v, 1.0)).await?;
+            drop(tentative);
 
             let rb = req.readback(&final_t).await?;
             Ok::<_, AuthorError>((rb.to_f32()?[0], v_err))

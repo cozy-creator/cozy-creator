@@ -67,7 +67,9 @@ fn exercise_cancellation(mut harness: LocalRunHarness) {
         };
         let plan = compile_plan_for(&graph, &backend, &budget).unwrap();
         let inputs = std::collections::BTreeMap::from([(graph.inputs[0], 3f32.to_le_bytes().to_vec())]);
-        let result = OomStepDownRunner::run(&graph, &plan, &mut backend, &inputs);
+        let result = strassen::exec::with_request_cancellation(Arc::clone(ctx.cancellation()), || {
+            OomStepDownRunner::run(&graph, &plan, &mut backend, &inputs)
+        });
         if ctx.is_cancelled() {
             assert_eq!(
                 source.reads.load(Ordering::Relaxed),

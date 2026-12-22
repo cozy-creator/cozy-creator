@@ -1832,7 +1832,10 @@ impl HostAuthorSession {
                 host = host.with_wait_permit(permit);
             }
 
-            let out = with_request(&mut host, |req| block_on(f(req, env)));
+            let cancel_flag = Arc::clone(ctx.cancellation());
+            let out = strassen::exec::with_request_cancellation(cancel_flag, || {
+                with_request(&mut host, |req| block_on(f(req, env)))
+            });
             vram_telemetry.sample();
             let meta = host.take_output_meta();
             let plan_peak = host.peak_plan_vram_bytes();
