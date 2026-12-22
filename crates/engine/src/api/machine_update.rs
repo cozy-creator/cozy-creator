@@ -45,8 +45,7 @@ struct Cohort {
     source: Option<v1::DevTarget>,
     /// The `cozy` binary, Engine: a release version, or the `engine` input's dev binary.
     engine: Option<String>,
-    /// Zero-Python Strassen runtime binaries/bundle: a signed `strassen-v*`/`strassen-rc-*`
-    /// release tag, or the `strassen` input's staged binary or `.tar.gz`/`.zip` bundle.
+    /// Strassen sidecars: the `strassen` input's staged binary or `.tar.gz`/`.zip` bundle.
     strassen: Option<String>,
     /// The `cozy` release the caller installed at the machine's launch path (`cozy update`).
     cozy: Option<String>,
@@ -260,16 +259,16 @@ fn stage(
     let binary = choose("engine", BINARY, cohort.engine, false)?;
     let allow_dev_sidecar = binary.as_ref().is_some_and(|b| !b.file.is_empty());
     let strassen = choose("strassen", "", cohort.strassen, allow_dev_sidecar)?;
-    if let Some(choice) = &strassen {
-        if choice.file.is_empty() && !platform::release::strassen_tag_valid(&choice.version) {
-            return Err(Error::validation(
-                "invalid_update",
-                format!(
-                    "{:?} is not a Strassen release tag (expected strassen-v* or strassen-rc-*)",
-                    choice.version
-                ),
-            ));
-        }
+    if let Some(choice) = &strassen
+        && choice.file.is_empty()
+    {
+        return Err(Error::validation(
+            "invalid_update",
+            format!(
+                "Strassen updates stage a sidecar file or bundle; release tags ({:?}) are no longer published",
+                choice.version
+            ),
+        ));
     }
     // A limit stands a card in for a smaller one, never a larger: above a card, that card is as it was.
     let limit = cohort.gpu_memory_limit;
@@ -424,7 +423,7 @@ mod tests {
         for (owner, dev) in [(true, false), (false, true), (false, false)] {
             assert_eq!(source.validate_source(inputs, owner, dev).unwrap_err().code, "dev_build_only");
         }
-        let mixed: Cohort = serde_json::from_str(r#"{"source":"engine","strassen":"strassen-v1"}"#).unwrap();
+        let mixed: Cohort = serde_json::from_str(r#"{"source":"engine","strassen":"strassen-bundle.tar.gz"}"#).unwrap();
         assert!(mixed.validate_source(inputs, true, true).is_err());
         assert!(source.validate_source(&[], true, true).is_err());
         assert!(source.validate_source(&[file.clone(), file.clone()], true, true).is_err());
@@ -434,12 +433,7 @@ mod tests {
     }
 
     #[test]
-    fn cohort_parses_strassen_tag_and_file_without_unknown_fields() {
-        let tag_cohort: Cohort =
-            serde_json::from_str(r#"{"strassen": "strassen-rc-0.29.0"}"#).unwrap();
-        assert_eq!(tag_cohort.strassen.as_deref(), Some("strassen-rc-0.29.0"));
-        assert!(tag_cohort.unknown.is_empty());
-
+    fn cohort_parses_strassen_file_without_unknown_fields() {
         let combined: Cohort = serde_json::from_str(
             r#"{"engine": "0.29.0-dev", "strassen": "strassen-bundle.tar.gz"}"#,
         )

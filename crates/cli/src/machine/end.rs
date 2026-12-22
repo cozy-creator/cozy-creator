@@ -529,10 +529,9 @@ fn require_dev_path(ctx: &Context, flag: &str) -> Result<(), Error> {
     .remedy("put `dev = true` at the top of ~/.cozy/config.toml"))
 }
 
-/// Classification of a `--strassen <TAG|PATH>` CLI argument.
+/// Classification of a `--strassen <PATH>` CLI argument.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum StrassenArg {
-    ReleaseTag(String),
     File(PathBuf),
     ArtifactDir(PathBuf),
 }
@@ -603,26 +602,19 @@ fn classify_strassen_arg(raw: &str) -> Result<StrassenArg, Error> {
             ),
         ));
     }
-    if platform::release::strassen_tag_valid(raw) {
-        return Ok(StrassenArg::ReleaseTag(raw.to_owned()));
-    }
     Err(Error::new(
         Kind::Validation,
         "component_refused",
-        format!(
-            "{raw:?} is neither an existing path nor a Strassen release tag (expected strassen-v* or strassen-rc-*)"
-        ),
+        format!("{raw:?} is not an existing Strassen sidecar file, .tar.gz/.zip bundle, or artifact dir"),
     ))
 }
 
-/// Resolves `--strassen <TAG|PATH>` into a `Component`: a signed release tag, a single sidecar
-/// file or `.tar.gz`/`.zip` archive, or a pre-built artifact directory packed into a
-/// deterministic `.tar.gz` (the Strassen runtime itself ships embedded inside `cozy` via
-/// `--engine`).
+/// Resolves `--strassen <PATH>` into a `Component`: a single sidecar file or `.tar.gz`/`.zip`
+/// archive, or a pre-built artifact directory packed into a deterministic `.tar.gz` (the Strassen
+/// runtime itself ships embedded inside `cozy` via `--engine`).
 async fn strassen_component(ctx: &Context, value: Option<String>) -> Result<Option<Component>, Error> {
     let Some(value) = value else { return Ok(None) };
     match classify_strassen_arg(&value)? {
-        StrassenArg::ReleaseTag(tag) => Ok(Some(Component::Version(tag))),
         StrassenArg::File(path) => {
             require_dev_path(ctx, "--strassen")?;
             let name = path
@@ -800,21 +792,11 @@ mod tests {
     }
 
     #[test]
-    fn classify_strassen_arg_covers_tags_files_dirs_workspaces_and_sidecars() {
-        // Release tags.
-        assert_eq!(
-            classify_strassen_arg("strassen-v0.29.5").unwrap(),
-            StrassenArg::ReleaseTag("strassen-v0.29.5".into())
-        );
-        assert_eq!(
-            classify_strassen_arg("strassen-rc-0.29.0").unwrap(),
-            StrassenArg::ReleaseTag("strassen-rc-0.29.0".into())
-        );
-        // Invalid tag / missing path refused.
-        assert_eq!(
-            classify_strassen_arg("v0.29.5").unwrap_err().code,
-            "component_refused"
-        );
+    fn classify_strassen_arg_covers_files_dirs_and_sidecars_and_refuses_tags() {
+        // Release tags are no longer published: anything but an existing path is refused.
+        for raw in ["strassen-v0.29.5", "strassen-rc-0.29.0", "v0.29.5"] {
+            assert_eq!(classify_strassen_arg(raw).unwrap_err().code, "component_refused");
+        }
 
         let dir = tempfile::tempdir().unwrap();
 

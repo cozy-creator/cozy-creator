@@ -13,6 +13,7 @@ and list it here.
 | Command | What |
 |---|---|
 | `cozy machine rent <sku> --provider runpod\|vast` | Quote and buy on that provider only. The Hub prefers a datacenter holding one of our NFS drives; the quote names provider and datacenter, and `cozy machine show` (`--json`: `rental.provider`, `rental.datacenter`, `rental.nfs_drive`) says where it landed and whether the drive mounted. |
+| `cozy machine update <name> --strassen PATH` | Hot-swap the Strassen sidecars from a local sidecar file, `.tar.gz`/`.zip` bundle or artifact dir (Strassen release tags are no longer published). |
 | `cozy machine update <name> --source DIR [--engine DIR] [--strassen DIR] [--list-source]` / `--remote-build` | Pack Git-indexed Cozy workspace build inputs into one reviewed ZIP, upload over the authenticated Engine control plane without SSH, compile incrementally on an owned Linux dev rental, and activate with drain/healthcheck/rollback (`docs/DESIGN.md`, cl-1350). `--list-source` prints the selected paths, sizes, and SHA-256 without uploading. |
 | `cozy model show <org/name>[@release] --gpu CC[,CC…] [--components A,B]` | Only the lane a machine with those GPUs (compute capabilities: `8.9`, `12.0`) resolves, through the Hub's resolve Engine asks for a slot that takes encoded weights and reads those components, by capability alone (memory unasked). `--json`: `resolved {gpus, components, lane, checkpoint, reasons}`. |
 | `cozy run <fn> --attention-capture SPEC` | The Runtime writes what its attention kernels receive, on the machine (xs-171's corpus): SPEC is JSON or `@FILE`, `{"dir": "/abs/path", "sites": ["<component>/<module path>" fnmatch, ...], "calls": [ordinal, ...], "heads": 4, "seed": 0}`. Under `dir/<request id>/`: `census.jsonl` (every call's shape, band and kernel) and one safetensors of the kept heads' Q/K/V per matching call. The run, and every child it calls, is never answered from the call memo. Needs Engine and TensorFS of the same build. |
@@ -36,7 +37,7 @@ RC is the minor after this cozy's release, or an RC build's own (`0.26.0-dev+g1a
   `machine: <m> runs RC builds: cozy <sha>`.
 - An update by hand that names software holds a rental where it is, the RC's own builds too. `cozy machine update <m>`
   with nothing named moves it to the RC again. `--engine <VERSION|PATH>` updates the `cozy` binary and
-  `--strassen <TAG|PATH>` hot-swaps the native Strassen runtime (legacy Python `--runtime` and `--tensorfs` flags are removed).
+  `--strassen <PATH>` hot-swaps the Strassen sidecars (legacy Python `--runtime` and `--tensorfs` flags are removed).
 
 ## Retired: `[calcifer] packages` Python checkouts
 

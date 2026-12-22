@@ -177,8 +177,8 @@ pub(crate) struct Request {
     pub binary: Option<Choice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<(::api::machine::DevTarget, Choice)>,
-    /// Zero-Python Strassen runtime binaries/bundle (`cozy machine update --strassen`): a signed
-    /// `strassen-v*`/`strassen-rc-*` release tag, or a staged binary / `.tar.gz` / `.zip` bundle.
+    /// Strassen sidecars (`cozy machine update --strassen`): a staged binary / `.tar.gz` / `.zip`
+    /// bundle.
     #[serde(default)]
     pub strassen: Option<Choice>,
     /// What its caller noted of the ask, for its outcome (`Status::notes`).
@@ -562,7 +562,7 @@ pub(crate) struct Updates {
     /// Bumped at each write of an update's record: its log's followers read it again.
     written: tokio::sync::watch::Sender<()>,
     lifecycle: Option<Arc<super::lifecycle::Lifecycle>>,
-    /// The downloader signed releases land through (`release::cozy` / `release::strassen`).
+    /// The downloader signed releases land through (`release::cozy`).
     machine: Option<Arc<Machine>>,
     /// The running update's stop: its cancel ends the download in flight.
     stop: Mutex<Stop>,
@@ -1832,8 +1832,8 @@ impl Updates {
     }
 
     /// Resolves, unpacks (with strict allowlist + sidecar protection), and pre-drain validates a
-    /// Strassen runtime update (staged single binary, dev-gated exact CUDA kernel sidecar, staged
-    /// `.tar.gz`/`.zip` bundle, or signed `strassen-v*`/`strassen-rc-*` release).
+    /// Strassen runtime update (staged single binary, dev-gated exact CUDA kernel sidecar, or staged
+    /// `.tar.gz`/`.zip` bundle).
     fn prepare_strassen(
         &self,
         choice: &Choice,
@@ -1859,7 +1859,10 @@ impl Updates {
             && !choice.file.is_empty()
             && is_exact_cuda_sidecar_filename(&choice.file);
         let prepared = (|| -> io::Result<PreparedStrassen> {
-            let (entries, sha256) = if !choice.file.is_empty() {
+            if choice.file.is_empty() {
+                return Err(invalid("a Strassen update stages a sidecar file or bundle; release tags are no longer published"));
+            }
+            let (entries, sha256) = {
                 if choice.file.contains(['/', '\\', '\0'])
                     || choice.file.contains("..")
                     || (platform::release::is_strassen_sidecar_name(&choice.file)
@@ -1898,20 +1901,9 @@ impl Updates {
                     }]
                 };
                 (entries, choice.sha256.clone())
-            } else {
-                let machine = self
-                    .machine
-                    .as_ref()
-                    .ok_or_else(|| invalid("This machine is not configured to download software releases."))?;
-                let stop = self.stop.lock().unwrap().clone();
-                let downloads = self.paths.update("downloads");
-                let (archive, sha256) = super::release::strassen(&choice.version, &downloads, machine, &stop)?;
-                let entries = extract_strassen_archive(&archive, &staging_dir, true).map_err(refused)?;
-                (entries, sha256)
             };
 
-            let from_archive = choice.file.is_empty()
-                || platform::release::is_strassen_archive_name(&choice.file);
+            let from_archive = platform::release::is_strassen_archive_name(&choice.file);
             let mut items = Vec::with_capacity(entries.len());
             for entry in entries {
                 if from_archive
