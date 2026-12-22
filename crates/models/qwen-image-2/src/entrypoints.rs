@@ -263,12 +263,14 @@ pub struct Qwen2ResolvedLayout {
 impl Qwen2ResolvedLayout {
     fn edit_frame_parsed(&self) -> Result<Option<EditFrame>> {
         match self.edit_frame {
-            Some([x, y, w, h]) => EditFrame::new(x, y, w, h)
-                .map(Some)
-                .map_err(|e| AuthorError::InvalidOp {
+            Some([x, y, w, h]) => {
+                let frame = EditFrame { x, y, w, h };
+                frame.validate().map_err(|e| AuthorError::InvalidOp {
                     op: "qwen_image_2::edit_frame".into(),
                     detail: e,
-                }),
+                })?;
+                Ok(Some(frame))
+            }
             None => Ok(None),
         }
     }
