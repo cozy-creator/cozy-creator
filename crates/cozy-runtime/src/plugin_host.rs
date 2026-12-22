@@ -724,6 +724,17 @@ impl WarmEntrypointSession {
     pub(crate) fn has_mapped_gpu_weights(&self) -> Option<bool> {
         Some(self.host.has_mapped_gpu_weights())
     }
+
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+    pub(crate) fn resident_weight_vram_bytes(&self, dev: i32) -> u64 {
+        let eng = self.host.engine();
+        if eng.device_ordinal() != dev {
+            return 0;
+        }
+        self.host
+            .resident_pinned_bytes()
+            .saturating_add(eng.vmm_weight_vram_bytes())
+    }
 }
 
 #[cfg(any(feature = "cuda", feature = "metal"))]

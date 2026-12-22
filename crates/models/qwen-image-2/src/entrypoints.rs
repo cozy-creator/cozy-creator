@@ -1687,7 +1687,13 @@ mod tests {
     fn turbo_pdd_heads_and_adapters_commit_and_rollback_atomically_with_slot_revisions() {
         let (mut host, store) = make_cpu_host_with_proj(None);
         let mut harness = LocalRunHarness::new();
-        let mut ctx = harness.ctx().unwrap();
+        let eval_with_loras = |host: &mut HostAuthorSession,
+                               harness: &mut LocalRunHarness,
+                               loras: &Arc<LoraSet>|
+         -> Vec<f32> {
+            let mut ctx = harness.ctx().unwrap().with_loras(Arc::clone(loras));
+            eval_proj(host, &mut ctx)
+        };
 
         let make_plan = |steps: usize| PddPlan {
             steps,
@@ -1695,6 +1701,7 @@ mod tests {
             heads_shape: [steps, 2, 2],
         };
         let make_heads = |val: f32| HostTensor::from_f32(&vec![val; 4 * 2 * 2], [4, 2, 2]).unwrap();
+        let empty = LoraSet::empty_arc();
 
         // 1. Failed FIRST activation (no prior PDD heads): valid heads + incompatible 8x8 LoRA.
         let rev0 = store.revision();
@@ -1713,7 +1720,10 @@ mod tests {
         assert_eq!(store.revision(), rev0);
         assert_eq!(store.slot_revisions(), slot_revs0);
         assert!(store.resolve(QWEN2_PDD_SLOT, "pdd_head.0.weight").is_err());
-        assert_eq!(eval_proj(&mut host, &mut ctx), vec![1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(
+            eval_with_loras(&mut host, &mut harness, &empty),
+            vec![1.0, 2.0, 3.0, 4.0]
+        );
 
         // 2. Valid Turbo PDD A activation -> heads=2.0, LoRA A (+1.0).
         let lora_a = make_proj_lora("pdd_a", 4, 4, 1.0);
@@ -1728,7 +1738,7 @@ mod tests {
         let slot_revs_a = store.slot_revisions();
         assert!(rev_a > rev0);
         assert_eq!(
-            eval_proj(&mut host, &mut ctx),
+            eval_with_loras(&mut host, &mut harness, &lora_a),
             vec![2.0, 2.0, 3.0, 4.0]
         );
 
@@ -1745,7 +1755,10 @@ mod tests {
         );
         assert_eq!(store.revision(), rev_a);
         assert_eq!(store.slot_revisions(), slot_revs_a);
-        assert_eq!(eval_proj(&mut host, &mut ctx), vec![2.0, 2.0, 3.0, 4.0]);
+        assert_eq!(
+            eval_with_loras(&mut host, &mut harness, &lora_a),
+            vec![2.0, 2.0, 3.0, 4.0]
+        );
         let h0_after = store
             .load_weight_bytes(QWEN2_PDD_SLOT, "pdd_head.0.weight")
             .unwrap();
@@ -1767,17 +1780,23 @@ mod tests {
             .is_err()
         );
         assert_eq!(store.revision(), rev_a);
-        assert_eq!(eval_proj(&mut host, &mut ctx), vec![2.0, 2.0, 3.0, 4.0]);
+        assert_eq!(
+            eval_with_loras(&mut host, &mut harness, &lora_a),
+            vec![2.0, 2.0, 3.0, 4.0]
+        );
 
         // 5. Deactivate Turbo -> Base clears PDD overrides cleanly and restores identity output.
         host.sync_loras_with_dim0_slices(
-            &LoraSet::empty_arc(),
+            &empty,
             Some((QWEN2_PDD_SLOT, "pdd_head", None)),
             Some((QWEN2_PDD_SLOT, None)),
         )
         .unwrap();
         assert!(store.resolve(QWEN2_PDD_SLOT, "pdd_head.0.weight").is_err());
-        assert_eq!(eval_proj(&mut host, &mut ctx), vec![1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(
+            eval_with_loras(&mut host, &mut harness, &empty),
+            vec![1.0, 2.0, 3.0, 4.0]
+        );
     }
 
     #[test]

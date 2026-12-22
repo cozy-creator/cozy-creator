@@ -22,9 +22,9 @@ use strassen::Engine;
 use strassen::adapter::LoraSet;
 use strassen::author::facade::{SessionRequestHost, with_request};
 use strassen::author::{
-    AdapterOverlay, Artifact, ArtifactStore, AuthorError, AuthorResult, AuthorSession,
-    CheckpointMount, CheckpointWeightStore, ComputeHost, EncodedHostOutput, HostTensor, LayerPack,
-    Media, OperationId, OperationRegistry, RequestSpec, Tap, Template, TextEncode, TextEncoderRole,
+    AdapterOverlay, ArtifactStore, AuthorError, AuthorResult, AuthorSession, CheckpointMount,
+    CheckpointWeightStore, ComputeHost, EncodedHostOutput, HostTensor, LayerPack, Media,
+    OperationId, OperationRegistry, RequestSpec, Tap, Template, TextEncode, TextEncoderRole,
     TextMeta, TokenKind, WeightSlot,
 };
 use strassen::exec::{
@@ -641,7 +641,7 @@ fn register_session_reclaim_hook(
     let mgr = varena::GpuMemoryManager::get(dev)?;
     let weak_sess = Arc::downgrade(session);
     let weak_engine = Arc::downgrade(engine);
-    Some(mgr.register_hook(Arc::new(varena::FnReclaimHook::new(
+    let mut hook = varena::FnReclaimHook::new(
         format!("gpu{dev}:host_author_session"),
         varena::HookPriority::WarmCache,
         move |_| {
@@ -671,7 +671,11 @@ fn register_session_reclaim_hook(
                 .saturating_add(arena_before)
                 .saturating_add(vmm_freed)
         },
-    ))))
+    );
+    if let Some(oid) = engine.varena_owner_id() {
+        hook = hook.with_owner_id(oid);
+    }
+    Some(mgr.register_hook(Arc::new(hook)))
 }
 
 /// Host-owned execution session powering pure `#[entrypoint]` packages (`cr-434` / `cr-444` /
@@ -2155,6 +2159,15 @@ impl HostAuthorSession {
         sess.backend()
             .resident_pinned_bytes()
             .saturating_add(sess.backend().allocated_arena_bytes() as u64)
+    }
+
+    /// Current GPU bytes held in pinned weight tensors by this session's backend.
+    pub fn resident_pinned_bytes(&self) -> u64 {
+        self.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .backend()
+            .resident_pinned_bytes()
     }
 
     /// Snapshot of live backend execution telemetry (CUDA Graph captures/replays, DMA bytes, allocs).

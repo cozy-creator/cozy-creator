@@ -1949,12 +1949,16 @@ impl ExecutorSession {
                 let mut live_vmm_weight_bytes = 0u64;
                 let mut any_vmm_on_dev = false;
                 let mut any_mapped_vmm_on_dev = false;
+                let runner_weight_bytes = c
+                    .warm_runner
+                    .with_runner(|r| r.resident_weight_vram_bytes(dev))
+                    .unwrap_or(0);
                 for eng in &engines {
                     if eng.device_ordinal() == dev {
                         let eng_vmm_bytes = eng.vmm_weight_vram_bytes();
                         if eng.use_vmm_streaming() {
                             any_vmm_on_dev = true;
-                            if eng_vmm_bytes > 0 {
+                            if eng_vmm_bytes > 0 || runner_weight_bytes > 0 {
                                 any_mapped_vmm_on_dev = true;
                             }
                         }
@@ -1965,6 +1969,9 @@ impl ExecutorSession {
                                 live_vmm_weight_bytes.saturating_add(eng_vmm_bytes);
                         }
                     }
+                }
+                if is_primary_cache_owner {
+                    live_vmm_weight_bytes = live_vmm_weight_bytes.max(runner_weight_bytes);
                 }
                 let tier = match c.warm_runner.residency() {
                     Some(WarmResidency::Gpu) => {
@@ -4866,10 +4873,15 @@ impl ExecutorSession {
             .iter()
             .any(|e| e.device_ordinal() == dev && e.use_vmm_streaming());
         let incoming_resident_weight_bytes = if incoming_already_on_gpu && incoming_uses_vmm {
-            incoming_engines
+            let runner_weight_bytes = incoming
+                .warm_runner
+                .with_runner(|r| r.resident_weight_vram_bytes(dev))
+                .unwrap_or(0);
+            let vmm_bytes = incoming_engines
                 .iter()
                 .filter(|e| e.device_ordinal() == dev)
-                .fold(0u64, |acc, e| acc.saturating_add(e.vmm_weight_vram_bytes()))
+                .fold(0u64, |acc, e| acc.saturating_add(e.vmm_weight_vram_bytes()));
+            runner_weight_bytes.max(vmm_bytes)
         } else if incoming_already_on_gpu {
             weight_bytes
         } else {
