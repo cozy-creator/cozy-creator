@@ -124,7 +124,7 @@ pub fn partition_schedule_into_segments(
                 }
                 if let Some(node) = node {
                     for w in node.op.weight_refs() {
-                        let k = (w.slot.clone(), w.key.clone());
+                        let k = w.scoped_cache_key();
                         let hit = weight_slot
                             .is_some_and(|sr| staged.get(&sr.slot).is_some_and(|s| s.contains(&k)));
                         if !hit {
@@ -135,10 +135,7 @@ pub fn partition_schedule_into_segments(
             }
             ScheduleOp::WeightH2D { slot, weights, .. } => {
                 PendingRun::flush(&mut pending, &mut out, &mut next_seg);
-                let ks = weights
-                    .iter()
-                    .map(|w| (w.slot.clone(), w.key.clone()))
-                    .collect();
+                let ks = weights.iter().map(WeightRef::scoped_cache_key).collect();
                 staged.insert(slot.slot, ks);
                 out.push(ScheduleSegment::SyncOrCopy(idx));
             }

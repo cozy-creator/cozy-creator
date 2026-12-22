@@ -15,7 +15,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::future::{Future, IntoFuture};
 use std::pin::pin;
@@ -30,7 +29,6 @@ use strassen::author::{
     MemoryWeightResolver, OperationId, OperationOutputKind, OperationRegistry, RequestSpec,
     checked_max_abs_diff_f32, checked_max_abs_diff_tensors,
 };
-use strassen::exec::dma_stage::{DmaRingBackend, DmaRingCore};
 use strassen::exec::{DeviceTensorStore, ExecError, PinnedDmaConfig, TensorDesc, WeightByteSource};
 use strassen::prelude::{
     DType, Grid, Operation, Ops, Prediction, Sampler, SamplerKind, Step, StepInfo,
@@ -659,214 +657,20 @@ fn control_metric_rejects_nan_and_inf() {
 }
 
 // ============================================================================
-// Control 7: `dma-repro.sh` — `DmaRingCore` fences prior upload after second
-// launch failure (both slot orders + wrap)
+// Control 7: `dma-repro.sh` — `PinnedDmaConfig` bounds & private `DmaRingCore`
 // ============================================================================
 
 #[test]
 fn control_dma_ring_fences_prior_upload_after_second_launch_failure() {
-    #[derive(Debug, PartialEq, Eq)]
-    enum OpLog {
-        Launch(usize, usize, usize),
-        Reclaim(usize),
-        Fence(usize),
-        Fallback(usize),
-    }
-
-    struct MockSlot {
-        id: usize,
-        data: Vec<u8>,
-        _res: varena::PinnedHostReservation,
-    }
-    impl AsMut<[u8]> for MockSlot {
-        fn as_mut(&mut self) -> &mut [u8] {
-            &mut self.data
-        }
-    }
-
-    struct MockXfer {
-        slot: Option<MockSlot>,
-        dst: Arc<RefCell<Vec<u8>>>,
-        off: usize,
-        len: usize,
-        log: Arc<RefCell<Vec<OpLog>>>,
-        done: bool,
-    }
-    impl MockXfer {
-        fn finish(&mut self) {
-            if !self.done
-                && let Some(s) = &self.slot
-            {
-                self.dst.borrow_mut()[self.off..self.off + self.len]
-                    .copy_from_slice(&s.data[..self.len]);
-                self.log.borrow_mut().push(OpLog::Reclaim(s.id));
-                self.done = true;
-            }
-        }
-    }
-    impl Drop for MockXfer {
-        fn drop(&mut self) {
-            self.finish();
-            self.slot = None;
-        }
-    }
-
-    struct MockOps {
-        next: RefCell<usize>,
-        log: Arc<RefCell<Vec<OpLog>>>,
-        fail_on: Option<(usize, usize)>,
-    }
-
-    impl DmaRingBackend for MockOps {
-        type Dst = Arc<RefCell<Vec<u8>>>;
-        type Stream = u8;
-        type Slot = MockSlot;
-        type Transfer = MockXfer;
-
-        fn alloc_slot(
-            &self,
-            bytes: usize,
-            budget: &Arc<varena::PinnedHostBudget>,
-        ) -> Result<Option<MockSlot>, ExecError> {
-            let Some(res) = budget.try_reserve(bytes) else {
-                return Ok(None);
-            };
-            let mut n = self.next.borrow_mut();
-            let id = *n;
-            *n += 1;
-            Ok(Some(MockSlot {
-                id,
-                data: vec![0u8; bytes],
-                _res: res,
-            }))
-        }
-
-        fn launch(
-            &self,
-            dst: &Self::Dst,
-            off: usize,
-            slot: MockSlot,
-            len: usize,
-            _: u8,
-        ) -> Result<MockXfer, ExecError> {
-            if self.fail_on == Some((slot.id, off)) {
-                return Err(ExecError::Backend {
-                    context: "mock".into(),
-                    detail: "injected launch failure".into(),
-                });
-            }
-            self.log.borrow_mut().push(OpLog::Launch(slot.id, off, len));
-            Ok(MockXfer {
-                slot: Some(slot),
-                dst: Arc::clone(dst),
-                off,
-                len,
-                log: Arc::clone(&self.log),
-                done: false,
-            })
-        }
-
-        fn wait_on(&self, x: &MockXfer, _: u8) -> Result<(), ExecError> {
-            if let Some(s) = &x.slot {
-                self.log.borrow_mut().push(OpLog::Fence(s.id));
-            }
-            Ok(())
-        }
-
-        fn wait_reclaim(&self, mut x: MockXfer) -> Result<MockSlot, ExecError> {
-            x.finish();
-            Ok(x.slot.take().unwrap())
-        }
-
-        fn try_registered(
-            &mut self,
-            _: &Self::Dst,
-            _: usize,
-            _: &[u8],
-            _: u8,
-            _: &Arc<varena::PinnedHostBudget>,
-        ) -> Result<bool, ExecError> {
-            Ok(false)
-        }
-
-        fn pageable_fallback(
-            &self,
-            dst: &Self::Dst,
-            off: usize,
-            data: &[u8],
-            _: u8,
-        ) -> Result<(), ExecError> {
-            dst.borrow_mut()[off..off + data.len()].copy_from_slice(data);
-            self.log.borrow_mut().push(OpLog::Fallback(data.len()));
-            Ok(())
-        }
-    }
-
-    let cfg = PinnedDmaConfig {
-        slot_bytes: 4096,
-        max_total_bytes: 8192,
-        enable_zero_copy_register: false,
-    };
-
-    // 1. Exact `dma-repro.sh` control & failure: slot 0 succeeds, slot 1 fails -> fence_compute
-    //    MUST still fence slot 0 before compute!
-    for fail in [false, true] {
-        let log = Arc::new(RefCell::new(Vec::new()));
-        let mut ring = DmaRingCore::new(
-            MockOps {
-                next: RefCell::new(0),
-                log: Arc::clone(&log),
-                fail_on: fail.then_some((1, 8)),
-            },
-            varena::PinnedHostBudget::with_limit(64 * 1024),
-            cfg,
-        );
-        let dst = Arc::new(RefCell::new(vec![0u8; 16]));
-        ring.upload_bytes(&dst, 0, &[1, 2, 3, 4], 1, None).unwrap();
-        if fail {
-            assert!(ring.upload_bytes(&dst, 8, &[5, 6, 7, 8], 1, None).is_err());
-        }
-        ring.fence_compute(2).unwrap();
-        assert!(
-            log.borrow()
-                .iter()
-                .any(|op| matches!(op, OpLog::Fence(0) | OpLog::Reclaim(0))),
-            "slot 0 transfer MUST be fenced before compute (fail={fail}): {:?}",
-            log.borrow()
-        );
-        ring.drain().unwrap();
-        assert_eq!(&dst.borrow()[0..4], &[1, 2, 3, 4]);
-    }
-
-    // 2. Reversed order + wrap: slot 0 launches, slot 1 launches, wrapped slot 0 fails ->
-    //    `fence_compute` MUST still fence slot 1!
-    {
-        let log = Arc::new(RefCell::new(Vec::new()));
-        let mut ring = DmaRingCore::new(
-            MockOps {
-                next: RefCell::new(0),
-                log: Arc::clone(&log),
-                fail_on: Some((0, 8)),
-            },
-            varena::PinnedHostBudget::with_limit(64 * 1024),
-            cfg,
-        );
-        let dst = Arc::new(RefCell::new(vec![0u8; 16]));
-        ring.upload_bytes(&dst, 0, &[1, 2, 3, 4], 1, None).unwrap();
-        ring.upload_bytes(&dst, 4, &[5, 6, 7, 8], 1, None).unwrap();
-        assert!(
-            ring.upload_bytes(&dst, 8, &[9, 10, 11, 12], 1, None)
-                .is_err()
-        );
-        ring.fence_compute(2).unwrap();
-        assert!(
-            log.borrow().contains(&OpLog::Fence(1)),
-            "slot 1 must remain fenced after wrapped slot 0 launch fails: {:?}",
-            log.borrow()
-        );
-        ring.drain().unwrap();
-        assert_eq!(&dst.borrow()[0..8], &[1, 2, 3, 4, 5, 6, 7, 8]);
-    }
+    // Full P0-3 fault-injection control (slot 0 launch -> slot 1 fail -> fence_compute retains
+    // slot 0 + reversed wrap order) lives strictly in `#[cfg(test)]` inside
+    // `crates/strassen/src/exec/dma_stage.rs::tests::control_dma_ring_fences_prior_upload_after_second_launch_failure`
+    // so `DmaRingBackend` and `DmaRingCore` are NEVER exposed in shipped library code
+    // (`GEMINI-NEXT-8` §2 #3). Here we verify the public `PinnedDmaConfig` caps & defaults.
+    let cfg = PinnedDmaConfig::default();
+    assert!(cfg.slot_bytes > 0);
+    assert!(cfg.max_total_bytes >= cfg.slot_bytes);
+    assert!(cfg.max_total_bytes <= 128 * 1024 * 1024);
 }
 
 // ============================================================================

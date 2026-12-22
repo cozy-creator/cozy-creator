@@ -3725,7 +3725,8 @@ impl<'p> Net<'p> {
             full,
             meta.bytes,
             meta.encoding,
-        ))
+        )
+        .with_adapter_subset(self.adapter_subset.clone()))
     }
 
     fn resolve_optional_weight_checked(

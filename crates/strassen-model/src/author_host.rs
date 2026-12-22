@@ -481,12 +481,9 @@ impl HostAuthorSession {
 
         let budget = build_real_budget(ctx, &engine, vram_cap_bytes, 1)?;
         let request_id = derive_request_id(ctx.invoke_meta().request_id.as_deref(), 1);
-        let mut spec = RequestSpec::new(
-            request_id,
-            OperationId::new("strassen", "session"),
-            budget,
-        )
-        .with_cancel_token(ctx.cancel_token());
+        let mut spec =
+            RequestSpec::new(request_id, OperationId::new("strassen", "session"), budget)
+                .with_cancel_token(ctx.cancel_token());
         if let Some(ref raw_id) = ctx.invoke_meta().request_id {
             spec = spec.with_engine_request_id(raw_id.clone());
         }
@@ -516,7 +513,7 @@ impl HostAuthorSession {
             text_encode_template: None,
             text_backend_id: "run-ctx-text-encoder".to_owned(),
         };
-        host.sync_ctx_loras(ctx)?;
+        let _ = host.sync_ctx_loras(ctx)?;
         Ok(host)
     }
 
@@ -710,7 +707,7 @@ impl HostAuthorSession {
             return Err(ModelError::Cancelled);
         }
 
-        self.sync_ctx_loras(ctx)?;
+        let adapter_switched = self.sync_ctx_loras(ctx)?;
 
         let engine = Arc::clone(ctx.engine());
         let vram_cap_bytes = resolve_vram_cap(ctx);
@@ -738,12 +735,8 @@ impl HostAuthorSession {
         let fallback_id = self.next_request_id;
         self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
         let request_id = derive_request_id(raw_request_id.as_deref(), fallback_id);
-        let mut spec = RequestSpec::new(
-            request_id,
-            OperationId::new("strassen", "invoke"),
-            budget,
-        )
-        .with_cancel_token(cancel_token);
+        let mut spec = RequestSpec::new(request_id, OperationId::new("strassen", "invoke"), budget)
+            .with_cancel_token(cancel_token);
         if let Some(raw_id) = raw_request_id {
             spec = spec.with_engine_request_id(raw_id);
         }
@@ -835,6 +828,14 @@ impl HostAuthorSession {
         // Settle request scratch (arena, staging, request handles) unconditionally on success,
         // ordinary error, AND cancellation while leaving reusable pinned weights intact (`cr-444` Standards #2).
         self.session.drain_ephemeral_keep_pinned();
+        // A8: if this request switched adapters and then failed (e.g. during pre-Ready adapter
+        // baking), invalidate `active_adapter_fingerprint` and clear the broken overlay so the
+        // next request ALWAYS reconciles cleanly instead of silently running the failed adapter!
+        if adapter_switched && res.is_err() {
+            self.store.clear_adapters();
+            self.session.rebind_weights(Arc::clone(&self.store));
+            self.active_adapter_fingerprint = None;
+        }
         res.map_err(map_author_error)
     }
 
@@ -868,43 +869,60 @@ impl HostAuthorSession {
         self.session.request_spec()
     }
 
-    fn sync_ctx_loras(&mut self, ctx: &RunCtx<'_>) -> Result<()> {
+    /// Synchronize `ctx.loras()` onto `self.store` atomically (`A8`). Returns `Ok(true)` if the
+    /// active adapter state changed on this call.
+    fn sync_ctx_loras(&mut self, ctx: &RunCtx<'_>) -> Result<bool> {
         let loras = ctx.loras();
         let incoming_fp = compute_lora_set_digest(loras);
         let is_empty = loras.is_empty() || incoming_fp == [0u8; 32];
 
-        // On initial session open (`None`), always reset any leftover overlays on a reused store
-        // even when both initial and incoming epochs are zero (`cr-444` P0-1).
+        // On initial session open (or after a rolled-back failed switch when fingerprint is `None`),
+        // always reset any leftover overlays on a reused store even when both initial and incoming
+        // epochs are zero (`cr-444` P0-1, `A8`).
         if self.active_adapter_fingerprint.is_none() {
             if is_empty {
                 self.store.clear_adapters();
                 self.session.rebind_weights(Arc::clone(&self.store));
             } else {
                 self.store.clear_adapters();
-                let _ = self.push_adapter(
+                if let Err(err) = self.push_adapter(
                     CTX_LORA_ADAPTER_NAME,
                     AdapterOverlay::from_lora_set(Arc::clone(loras)),
-                )?;
+                ) {
+                    self.active_adapter_fingerprint = None;
+                    self.session.rebind_weights(Arc::clone(&self.store));
+                    return Err(err);
+                }
             }
             self.active_adapter_fingerprint = Some(incoming_fp);
-            return Ok(());
+            return Ok(true);
         }
 
         if self.active_adapter_fingerprint == Some(incoming_fp) {
-            return Ok(());
+            return Ok(false);
         }
 
-        if is_empty {
-            let _ = self.remove_adapter(CTX_LORA_ADAPTER_NAME)?;
+        let res = if is_empty {
+            let r = self.remove_adapter(CTX_LORA_ADAPTER_NAME).map(|_| ());
             self.session.rebind_weights(Arc::clone(&self.store));
+            r
         } else {
-            let _ = self.push_adapter(
+            self.push_adapter(
                 CTX_LORA_ADAPTER_NAME,
                 AdapterOverlay::from_lora_set(Arc::clone(loras)),
-            )?;
+            )
+            .map(|_| ())
+        };
+        if let Err(err) = res {
+            // A8: CheckpointWeightStore rolled back atomically; ALSO clear our cached fingerprint
+            // and rebind weights so the next request ALWAYS re-applies cleanly and never silently
+            // renders the failed adapter.
+            self.active_adapter_fingerprint = None;
+            self.session.rebind_weights(Arc::clone(&self.store));
+            return Err(err);
         }
         self.active_adapter_fingerprint = Some(incoming_fp);
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -1269,7 +1287,13 @@ mod tests {
                 w.wake();
             }
         });
-        assert_eq!(block_on(DelayedReady { ready, waker: waker_slot }), 77);
+        assert_eq!(
+            block_on(DelayedReady {
+                ready,
+                waker: waker_slot
+            }),
+            77
+        );
         t.join().unwrap();
 
         // 2. ChildCancelled must NOT map to ModelError::Cancelled (only parent Cancelled does).
@@ -1281,5 +1305,106 @@ mod tests {
             map_author_error(AuthorError::ChildCancelled { call_index: 3 }),
             ModelError::Execution(ref msg) if msg.contains("child operation 3 cancelled")
         ));
+    }
+
+    #[test]
+    fn failed_lora_switch_rolls_back_and_subsequent_request_renders_requested_lora_cleanly() {
+        // A8: Request 1 (LoRA A) -> Request 2 (failing LoRA B) -> Request 3 (LoRA A)
+        // must render A cleanly (and Request 4 empty renders base).
+        let mut harness = LocalRunHarness::new().with_text_encoder(MultimodalEchoEncoder);
+        let store = Arc::new(CheckpointWeightStore::new());
+        let mut eye = vec![0.0_f32; 16];
+        for i in 0..4 {
+            eye[i * 4 + i] = 1.0;
+        }
+        store
+            .insert_f32("model", "proj.weight", [4, 4], &eye)
+            .unwrap();
+
+        let fmt = LoraFormat::StandardLora;
+        let lora_a = Arc::new(LoraSet::empty().with_adapter(LoraAdapter::from_layers(
+            "lora_a",
+            fmt,
+            1.0,
+            vec![
+                LoraLayerDelta::new(
+                    "proj",
+                    4,
+                    4,
+                    1,
+                    1.0,
+                    vec![1.0, 0.0, 0.0, 0.0],
+                    vec![5.0, 0.0, 0.0, 0.0],
+                    None,
+                    fmt,
+                )
+                .unwrap(),
+            ],
+        )));
+        // Failing LoRA B has invalid output dimension [3, 4] vs checkpoint [4, 4].
+        let lora_b_bad = Arc::new(LoraSet::empty().with_adapter(LoraAdapter::from_layers(
+            "lora_b_bad",
+            fmt,
+            1.0,
+            vec![
+                LoraLayerDelta::new(
+                    "proj",
+                    4,
+                    3,
+                    1,
+                    1.0,
+                    vec![1.0, 0.0, 0.0, 0.0],
+                    vec![100.0, 0.0, 0.0],
+                    None,
+                    fmt,
+                )
+                .unwrap(),
+            ],
+        )));
+
+        let mut ctx_open = harness.ctx().unwrap();
+        let mut host = HostAuthorSession::open_inner(&ctx_open, Arc::clone(&store), false).unwrap();
+        drop(ctx_open);
+
+        let run_once = |host: &mut HostAuthorSession, ctx: &mut RunCtx<'_>| -> Result<Vec<f32>> {
+            let out = host.run_request(ctx, 1, |req| {
+                Box::pin(async move {
+                    let x = req
+                        .import(HostTensor::from_f32(&[1.0, 2.0, 3.0, 4.0], [1, 4])?)
+                        .await?;
+                    let y = req.compute(&x, |ops, v| ops.linear("proj", v, 4)).await?;
+                    req.readback(&y).await
+                })
+            })?;
+            Ok(out.to_f32().unwrap())
+        };
+
+        // Request 1: LoRA A -> [1 + 5, 2, 3, 4] = [6, 2, 3, 4].
+        let mut ctx_a1 = harness.ctx().unwrap().with_loras(Arc::clone(&lora_a));
+        assert_eq!(
+            run_once(&mut host, &mut ctx_a1).unwrap(),
+            vec![6.0, 2.0, 3.0, 4.0]
+        );
+        drop(ctx_a1);
+
+        // Request 2: failing LoRA B -> MUST fail and roll back cleanly.
+        let mut ctx_b = harness.ctx().unwrap().with_loras(Arc::clone(&lora_b_bad));
+        assert!(run_once(&mut host, &mut ctx_b).is_err());
+        drop(ctx_b);
+
+        // Request 3: LoRA A -> MUST re-apply and render A cleanly ([6, 2, 3, 4]).
+        let mut ctx_a2 = harness.ctx().unwrap().with_loras(Arc::clone(&lora_a));
+        assert_eq!(
+            run_once(&mut host, &mut ctx_a2).unwrap(),
+            vec![6.0, 2.0, 3.0, 4.0]
+        );
+        drop(ctx_a2);
+
+        // Request 4: empty adapters -> renders unadapted base ([1, 2, 3, 4]).
+        let mut ctx_empty = harness.ctx().unwrap();
+        assert_eq!(
+            run_once(&mut host, &mut ctx_empty).unwrap(),
+            vec![1.0, 2.0, 3.0, 4.0]
+        );
     }
 }

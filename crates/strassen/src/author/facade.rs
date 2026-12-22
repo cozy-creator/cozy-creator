@@ -15,6 +15,7 @@ use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use cozytensors::sha256::Sha256;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -39,7 +40,7 @@ use crate::author::sampler::{
     Branches, DynamicStepInput, Guidance, Guided, Interval, Prediction, Preds, Sampler, Step,
     StepFactReads, StepInfo,
 };
-use crate::author::session::AuthorSession;
+use crate::author::session::{AuthorSession, ReusableCachedOutputs, ReusableResultKey};
 use crate::author::text::{Encoded, EncodedHostOutput, TextEncode, TextEncoderRole};
 use crate::author::tile::{
     Accum, TilePlan, accumulate_nchw_tile_f64, extract_nchw_tile_f32, normalize_nchw_tiles,
@@ -124,7 +125,7 @@ pub struct Tensor<'r> {
     request_nonce: u64,
     handle_id: u64,
     backing_id: u64,
-    has_lineage: bool,
+    lineage_digest: Option<[u8; 32]>,
     desc: TensorDesc,
     drop_guard: Arc<TensorDropGuard>,
     _brand: Brand<'r>,
@@ -170,12 +171,90 @@ impl<'r> Tensor<'r> {
     }
     #[inline]
     pub(crate) fn has_lineage(&self) -> bool {
-        self.has_lineage
+        self.lineage_digest.is_some()
+    }
+    #[inline]
+    pub(crate) fn lineage_digest(&self) -> Option<[u8; 32]> {
+        self.lineage_digest
     }
     #[inline]
     pub(crate) fn interest_count(&self) -> usize {
         Arc::strong_count(&self.drop_guard)
     }
+}
+
+fn lineage_for_host_tensor(tag: &str, t: &HostTensor, extra: Option<&[u8]>) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"strassen.lineage.host/1:");
+    h.update(tag.as_bytes());
+    h.update(&[0u8]);
+    let desc = t.desc();
+    h.update(&(desc.shape.len() as u64).to_le_bytes());
+    for &d in &desc.shape {
+        h.update(&(d as u64).to_le_bytes());
+    }
+    h.update(desc.dtype.as_str().as_bytes());
+    h.update(&[desc.layout as u8]);
+    if let Some(ex) = extra {
+        h.update(&(ex.len() as u64).to_le_bytes());
+        h.update(ex);
+    } else {
+        h.update(&0u64.to_le_bytes());
+    }
+    h.update(&(t.bytes().len() as u64).to_le_bytes());
+    h.update(t.bytes());
+    h.finish()
+}
+
+fn lineage_for_scalar_f32(v: f32) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"strassen.lineage.f32/1:");
+    h.update(&v.to_bits().to_le_bytes());
+    h.finish()
+}
+
+fn lineage_for_scalar_i64(v: i64) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"strassen.lineage.i64/1:");
+    h.update(&v.to_le_bytes());
+    h.finish()
+}
+
+fn lineage_for_compute_output(key: &ReusableResultKey, output_idx: usize) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"strassen.lineage.compute/1:");
+    h.update(&key.graph_fingerprint.0);
+    h.update(&key.weight_source_id.to_le_bytes());
+    h.update(&key.weight_revision.to_le_bytes());
+    h.update(&key.adapter_digest);
+    h.update(&(key.input_lineage_digests.len() as u64).to_le_bytes());
+    for d in &key.input_lineage_digests {
+        h.update(d);
+    }
+    h.update(&(output_idx as u64).to_le_bytes());
+    h.finish()
+}
+
+fn lineage_for_tile_map(input_digest: [u8; 32], plan: &TilePlan) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"strassen.lineage.tile_map/1:");
+    h.update(&input_digest);
+    h.update(&(plan.tiles.len() as u64).to_le_bytes());
+    for t in &plan.tiles {
+        for &v in &t.src.origin {
+            h.update(&(v as u64).to_le_bytes());
+        }
+        for &v in &t.src.extent {
+            h.update(&(v as u64).to_le_bytes());
+        }
+        for &v in &t.dst.origin {
+            h.update(&(v as u64).to_le_bytes());
+        }
+        for &v in &t.dst.extent {
+            h.update(&(v as u64).to_le_bytes());
+        }
+    }
+    h.finish()
 }
 
 struct StateDropGuard {
@@ -894,6 +973,27 @@ pub trait RequestHost {
         Arc::new(Mutex::new(Vec::new()))
     }
 
+    #[doc(hidden)]
+    fn reusable_weight_context(&mut self) -> (u64, u64, [u8; 32]) {
+        (0, 0, [0u8; 32])
+    }
+
+    #[doc(hidden)]
+    fn lookup_reusable_handles(
+        &mut self,
+        _key: &ReusableResultKey,
+    ) -> AuthorResult<Option<Vec<HandleRecord>>> {
+        Ok(None)
+    }
+
+    #[doc(hidden)]
+    fn reusable_commit_queue(&self) -> Option<Arc<Mutex<Vec<(ReusableResultKey, Vec<u64>)>>>> {
+        None
+    }
+
+    #[doc(hidden)]
+    fn flush_reusable_commits(&mut self) {}
+
     fn encode_text_role(
         &mut self,
         role: &str,
@@ -989,7 +1089,9 @@ where
         state_drop_queue,
         _brand: PhantomData,
     };
-    f(&mut req)
+    let out = f(&mut req);
+    req.host.flush_reusable_commits();
+    out
 }
 
 struct SampleRecordedCase {
@@ -1041,14 +1143,14 @@ impl<'r> Request<'r> {
     fn wrap_tensor(
         &self,
         (handle_id, backing_id, desc): HandleRecord,
-        has_lineage: bool,
+        lineage_digest: Option<[u8; 32]>,
     ) -> Tensor<'r> {
         Tensor {
             request_id: self.request_id,
             request_nonce: self.request_nonce,
             handle_id,
             backing_id,
-            has_lineage,
+            lineage_digest,
             desc,
             drop_guard: Arc::new(TensorDropGuard {
                 handle_id,
@@ -1108,24 +1210,31 @@ impl<'r> Request<'r> {
         &mut self,
         output: EncodedHostOutput,
     ) -> AuthorResult<Encoded<'r>> {
+        let cond_digest = output.meta.conditioning_digest.as_bytes().to_vec();
+        let hidden_lin =
+            lineage_for_host_tensor("encoded.hidden", &output.hidden, Some(&cond_digest));
         let hidden_rec = self.host.import_host_tensor(output.hidden)?;
-        let hidden = self.wrap_tensor(hidden_rec, true);
+        let hidden = self.wrap_tensor(hidden_rec, Some(hidden_lin));
         let mut layers = Vec::with_capacity(output.layers.len());
-        for layer in output.layers {
+        for (idx, layer) in output.layers.into_iter().enumerate() {
+            let tag = format!("encoded.layer.{idx}");
+            let layer_lin = lineage_for_host_tensor(&tag, &layer, Some(&cond_digest));
             let layer_rec = self.host.import_host_tensor(layer)?;
-            layers.push(self.wrap_tensor(layer_rec, true));
+            layers.push(self.wrap_tensor(layer_rec, Some(layer_lin)));
         }
         let mask = match output.mask {
             Some(m) => {
+                let lin = lineage_for_host_tensor("encoded.mask", &m, Some(&cond_digest));
                 let rec = self.host.import_host_tensor(m)?;
-                Some(self.wrap_tensor(rec, true))
+                Some(self.wrap_tensor(rec, Some(lin)))
             }
             None => None,
         };
         let pooled = match output.pooled {
             Some(p) => {
+                let lin = lineage_for_host_tensor("encoded.pooled", &p, Some(&cond_digest));
                 let rec = self.host.import_host_tensor(p)?;
-                Some(self.wrap_tensor(rec, true))
+                Some(self.wrap_tensor(rec, Some(lin)))
             }
             None => None,
         };
@@ -1282,7 +1391,7 @@ impl<'r> Request<'r> {
         self.host.reclaim_dropped_handles();
         let _ = spec.tensor_desc()?;
         let rec = self.host.create_noise(spec)?;
-        Ok(self.wrap_tensor(rec, true))
+        Ok(self.wrap_tensor(rec, Some(spec.lineage_digest())))
     }
 
     /// Allocate a zero-initialized tensor on device (used by [`Sampler::history`]).
@@ -1290,7 +1399,7 @@ impl<'r> Request<'r> {
         self.check_cancelled()?;
         self.host.reclaim_dropped_handles();
         let rec = self.host.create_zeros(desc)?;
-        Ok(self.wrap_tensor(rec, false))
+        Ok(self.wrap_tensor(rec, None))
     }
 
     /// Import a validated [`HostTensor`] onto the device (`API-REVISION.md` A7).
@@ -1298,8 +1407,9 @@ impl<'r> Request<'r> {
         let res = (|| {
             self.check_cancelled()?;
             self.host.reclaim_dropped_handles();
+            let lin = lineage_for_host_tensor("import", &tensor, None);
             let rec = self.host.import_host_tensor(tensor)?;
-            Ok(self.wrap_tensor(rec, true))
+            Ok(self.wrap_tensor(rec, Some(lin)))
         })();
         Pending::ready(res)
     }
@@ -1491,8 +1601,9 @@ impl<'r> Request<'r> {
                 store.resolve_image(image)?
             };
             let host_tensor = host_img.to_host_tensor(px)?;
+            let lin = lineage_for_host_tensor("import_image", &host_tensor, None);
             let rec = self.host.import_host_tensor(host_tensor)?;
-            Ok(self.wrap_tensor(rec, true))
+            Ok(self.wrap_tensor(rec, Some(lin)))
         })();
         Pending::ready(res)
     }
@@ -1632,8 +1743,9 @@ impl<'r> Request<'r> {
                 let store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
                 store.resolve_tensor(artifact, space)?
             };
+            let lin = lineage_for_host_tensor("import_artifact", &host_tensor, None);
             let rec = self.host.import_host_tensor(host_tensor)?;
-            Ok(self.wrap_tensor(rec, true))
+            Ok(self.wrap_tensor(rec, Some(lin)))
         })();
         Pending::ready(res)
     }
@@ -1645,15 +1757,21 @@ impl<'r> Request<'r> {
         F: for<'g> FnOnce(&Ops<'g>, I::Values<'g>) -> AuthorResult<Value<'g>>,
     {
         let mut lineage_error = None;
+        let mut cache_key: Option<ReusableResultKey> = None;
+        let mut cache_hit = false;
         let res = (|| {
             self.check_cancelled()?;
             self.host.reclaim_dropped_handles();
             let bound = self.collect_bound_inputs("Request::compute", inputs)?;
-            let all_have_lineage = bound.iter().all(|b| match b {
-                BoundInput::Tensor(t) => t.has_lineage(),
-                BoundInput::ScalarF32(_) | BoundInput::ScalarI64(_) => true,
-            });
-            if !all_have_lineage {
+            let input_lineage: Option<Vec<[u8; 32]>> = bound
+                .iter()
+                .map(|b| match b {
+                    BoundInput::Tensor(t) => t.lineage_digest(),
+                    BoundInput::ScalarF32(v) => Some(lineage_for_scalar_f32(*v)),
+                    BoundInput::ScalarI64(v) => Some(lineage_for_scalar_i64(*v)),
+                })
+                .collect();
+            if input_lineage.is_none() {
                 lineage_error = Some(
                     "compute input lacks verifiable content lineage (mutable state outputs must be exported as artifacts before reuse)"
                         .to_owned(),
@@ -1676,10 +1794,33 @@ impl<'r> Request<'r> {
                     Ok(vec![f(ops, bound_vals)?])
                 },
             )?;
-            let (handles, ephemeral) = self.materialize_bound_handles(&bound)?;
-            let run_res = self.host.run_graph_handles(&graph, &handles);
-            self.release_ephemeral(&ephemeral);
-            let outs = run_res?;
+            let outs = if let Some(input_lineage_digests) = input_lineage {
+                let (weight_source_id, weight_revision, adapter_digest) =
+                    self.host.reusable_weight_context();
+                let key = ReusableResultKey {
+                    graph_fingerprint: graph.fingerprint,
+                    input_lineage_digests,
+                    weight_source_id,
+                    weight_revision,
+                    adapter_digest,
+                };
+                if let Some(hit_outs) = self.host.lookup_reusable_handles(&key)? {
+                    cache_hit = true;
+                    cache_key = Some(key);
+                    hit_outs
+                } else {
+                    cache_key = Some(key);
+                    let (handles, ephemeral) = self.materialize_bound_handles(&bound)?;
+                    let run_res = self.host.run_graph_handles(&graph, &handles);
+                    self.release_ephemeral(&ephemeral);
+                    run_res?
+                }
+            } else {
+                let (handles, ephemeral) = self.materialize_bound_handles(&bound)?;
+                let run_res = self.host.run_graph_handles(&graph, &handles);
+                self.release_ephemeral(&ephemeral);
+                run_res?
+            };
             let first = outs
                 .into_iter()
                 .next()
@@ -1687,9 +1828,21 @@ impl<'r> Request<'r> {
                     op: "Request::compute".into(),
                     detail: "recorded computation produced zero outputs".into(),
                 })?;
-            Ok(self.wrap_tensor(first, all_have_lineage))
+            let out_lineage = cache_key.as_ref().map(|k| lineage_for_compute_output(k, 0));
+            Ok(self.wrap_tensor(first, out_lineage))
         })();
-        Pending::ready_with_lineage(res, lineage_error)
+        let on_reusable: Option<Box<dyn FnOnce() + Send>> = match (&res, cache_key, cache_hit) {
+            (Ok(t), Some(key), false) => self.host.reusable_commit_queue().map(|q| {
+                let hid = t.handle_id;
+                Box::new(move || {
+                    if let Ok(mut guard) = q.lock() {
+                        guard.push((key, vec![hid]));
+                    }
+                }) as Box<dyn FnOnce() + Send>
+            }),
+            _ => None,
+        };
+        Pending::ready_with_reusable_hook(res, lineage_error, on_reusable)
     }
 
     /// Record synchronously and submit a multi-output device computation preserving aliases
@@ -1700,15 +1853,21 @@ impl<'r> Request<'r> {
         F: for<'g> FnOnce(&Ops<'g>, I::Values<'g>) -> AuthorResult<Vec<Value<'g>>>,
     {
         let mut lineage_error = None;
+        let mut cache_key: Option<ReusableResultKey> = None;
+        let mut cache_hit = false;
         let res = (|| {
             self.check_cancelled()?;
             self.host.reclaim_dropped_handles();
             let bound = self.collect_bound_inputs("Request::compute_many", inputs)?;
-            let all_have_lineage = bound.iter().all(|b| match b {
-                BoundInput::Tensor(t) => t.has_lineage(),
-                BoundInput::ScalarF32(_) | BoundInput::ScalarI64(_) => true,
-            });
-            if !all_have_lineage {
+            let input_lineage: Option<Vec<[u8; 32]>> = bound
+                .iter()
+                .map(|b| match b {
+                    BoundInput::Tensor(t) => t.lineage_digest(),
+                    BoundInput::ScalarF32(v) => Some(lineage_for_scalar_f32(*v)),
+                    BoundInput::ScalarI64(v) => Some(lineage_for_scalar_i64(*v)),
+                })
+                .collect();
+            if input_lineage.is_none() {
                 lineage_error = Some(
                     "compute_many input lacks verifiable content lineage (mutable state outputs must be exported as artifacts before reuse)"
                         .to_owned(),
@@ -1731,16 +1890,56 @@ impl<'r> Request<'r> {
                     f(ops, bound_vals)
                 },
             )?;
-            let (handles, ephemeral) = self.materialize_bound_handles(&bound)?;
-            let run_res = self.host.run_graph_handles(&graph, &handles);
-            self.release_ephemeral(&ephemeral);
-            let outs = run_res?;
+            let outs = if let Some(input_lineage_digests) = input_lineage {
+                let (weight_source_id, weight_revision, adapter_digest) =
+                    self.host.reusable_weight_context();
+                let key = ReusableResultKey {
+                    graph_fingerprint: graph.fingerprint,
+                    input_lineage_digests,
+                    weight_source_id,
+                    weight_revision,
+                    adapter_digest,
+                };
+                if let Some(hit_outs) = self.host.lookup_reusable_handles(&key)? {
+                    cache_hit = true;
+                    cache_key = Some(key);
+                    hit_outs
+                } else {
+                    cache_key = Some(key);
+                    let (handles, ephemeral) = self.materialize_bound_handles(&bound)?;
+                    let run_res = self.host.run_graph_handles(&graph, &handles);
+                    self.release_ephemeral(&ephemeral);
+                    run_res?
+                }
+            } else {
+                let (handles, ephemeral) = self.materialize_bound_handles(&bound)?;
+                let run_res = self.host.run_graph_handles(&graph, &handles);
+                self.release_ephemeral(&ephemeral);
+                run_res?
+            };
             Ok(outs
                 .into_iter()
-                .map(|rec| self.wrap_tensor(rec, all_have_lineage))
+                .enumerate()
+                .map(|(idx, rec)| {
+                    let out_lin = cache_key
+                        .as_ref()
+                        .map(|k| lineage_for_compute_output(k, idx));
+                    self.wrap_tensor(rec, out_lin)
+                })
                 .collect())
         })();
-        Pending::ready_with_lineage(res, lineage_error)
+        let on_reusable: Option<Box<dyn FnOnce() + Send>> = match (&res, cache_key, cache_hit) {
+            (Ok(ts), Some(key), false) => self.host.reusable_commit_queue().map(|q| {
+                let hids: Vec<u64> = ts.iter().map(|t| t.handle_id).collect();
+                Box::new(move || {
+                    if let Ok(mut guard) = q.lock() {
+                        guard.push((key, hids));
+                    }
+                }) as Box<dyn FnOnce() + Send>
+            }),
+            _ => None,
+        };
+        Pending::ready_with_reusable_hook(res, lineage_error, on_reusable)
     }
 
     /// Execute a declared deterministic [`TilePlan`] over `x` with declared [`Window`] blending
@@ -1756,8 +1955,8 @@ impl<'r> Request<'r> {
     where
         F: for<'g> FnMut(&Ops<'g>, Value<'g>) -> AuthorResult<Value<'g>>,
     {
-        let lineage_error =
-            (!x.has_lineage).then(|| "tile_map input lacks verifiable content lineage".to_owned());
+        let lineage_error = (!x.has_lineage())
+            .then(|| "tile_map input lacks verifiable content lineage".to_owned());
         let res = (|| {
             self.check_cancelled()?;
             self.host.reclaim_dropped_handles();
@@ -1857,7 +2056,8 @@ impl<'r> Request<'r> {
                 HostTensor::from_f32_as(&final_f32, [batch, final_c, out_h, out_w], out_dtype)?
                     .with_layout(out_layout);
             let rec = self.host.import_host_tensor(final_host)?;
-            Ok(self.wrap_tensor(rec, x.has_lineage))
+            let out_lin = x.lineage_digest().map(|d| lineage_for_tile_map(d, plan));
+            Ok(self.wrap_tensor(rec, out_lin))
         })();
         Pending::ready_with_lineage(res, lineage_error)
     }
@@ -1929,6 +2129,19 @@ impl<'r> Request<'r> {
         if state_tensors.iter().any(|t| t.interest_count() > 2) {
             return Ok(None);
         }
+        // A7: Never mutate in place if two state slots alias the same backing OR if ANY
+        // bound input tensor aliases a state slot's backing.
+        let state_backing_ids: BTreeSet<u64> =
+            state_tensors.iter().map(|t| t.backing_id()).collect();
+        if state_backing_ids.len() != state_count {
+            return Ok(None);
+        }
+        if bound_inputs.iter().any(|b| match b {
+            BoundInput::Tensor(t) => state_backing_ids.contains(&t.backing_id()),
+            BoundInput::ScalarF32(_) | BoundInput::ScalarI64(_) => false,
+        }) {
+            return Ok(None);
+        }
 
         // Map graph input ValIds to their position in `in_handles`.
         let mut val_to_in_idx = HashMap::with_capacity(graph.inputs.len());
@@ -1962,6 +2175,13 @@ impl<'r> Request<'r> {
             let Some(&upd_in_pos) = node.inputs.get(1).and_then(|v| val_to_in_idx.get(v)) else {
                 return Ok(None);
             };
+            // A7: Coupled state-to-state write hazard! If ANY write_slice's update operand is
+            // ALSO one of the state handles being mutated in this `advance` group (e.g.
+            // `(write_slice(last, 0, new), write_slice(ring, i, last))`), decline in-place so
+            // COW reads the pre-advance state identically regardless of slot order or snapshots.
+            if upd_in_pos < state_count || old_handles.contains(&in_handles[upd_in_pos]) {
+                return Ok(None);
+            }
             let mut axis_starts = vec![0usize; state_tensors[i].shape().len()];
             let mut bound_cursor = 2usize;
             for (&ax, &st) in axes.iter().zip(const_starts.iter()) {
@@ -2209,7 +2429,7 @@ impl<'r> Request<'r> {
         let next_tensors: Vec<Tensor<'r>> = outs[..state_count]
             .iter()
             .cloned()
-            .map(|rec| self.wrap_tensor(rec, false))
+            .map(|rec| self.wrap_tensor(rec, None))
             .collect();
         let mut cursor = 0;
         let rebuilt = match state
@@ -2225,7 +2445,7 @@ impl<'r> Request<'r> {
             }
         };
         let extra = if has_extra_output {
-            Some(self.wrap_tensor(outs[state_count].clone(), false))
+            Some(self.wrap_tensor(outs[state_count].clone(), None))
         } else {
             None
         };
@@ -2737,7 +2957,7 @@ impl<'r> Request<'r> {
                     // Replace current handles and immediately reclaim superseded step tensors!
                     let next_state_tensors: Vec<Tensor<'r>> = outs
                         .into_iter()
-                        .map(|rec| self.wrap_tensor(rec, false))
+                        .map(|rec| self.wrap_tensor(rec, None))
                         .collect();
                     cur_state_tensors = next_state_tensors;
                     state_version = new_versions[0];
@@ -2881,6 +3101,7 @@ pub struct SessionRequestHost<'a> {
     states: HashMap<u64, StateBinding>,
     drop_queue: Arc<Mutex<Vec<u64>>>,
     state_drop_queue: Arc<Mutex<Vec<u64>>>,
+    reusable_commit_queue: Arc<Mutex<Vec<(ReusableResultKey, Vec<u64>)>>>,
     run_io_history: Vec<(u64, u64)>,
     last_graph_output_backings: Vec<(u64, DeviceTensorId)>,
     transfer_totals: RequestTransferTotals,
@@ -2911,6 +3132,7 @@ impl<'a> SessionRequestHost<'a> {
             states: HashMap::new(),
             drop_queue: Arc::new(Mutex::new(Vec::new())),
             state_drop_queue: Arc::new(Mutex::new(Vec::new())),
+            reusable_commit_queue: Arc::new(Mutex::new(Vec::new())),
             run_io_history: Vec::new(),
             last_graph_output_backings: Vec::new(),
             transfer_totals: RequestTransferTotals::default(),
@@ -3151,6 +3373,8 @@ impl<'a> SessionRequestHost<'a> {
 
 impl Drop for SessionRequestHost<'_> {
     fn drop(&mut self) {
+        // Persist any staged `.reusable()` entries BEFORE releasing handles (`A15`).
+        <Self as RequestHost>::flush_reusable_commits(self);
         <Self as RequestHost>::reclaim_dropped_handles(self);
         let state_slots: Vec<StateSlotId> = self
             .states
@@ -3219,6 +3443,9 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn reclaim_dropped_handles(&mut self) {
+        // Persist any staged `.reusable()` entries BEFORE releasing dropped handles (`A15`) so
+        // `let y = req.compute(...).reusable().await?; drop(y);` still populates the cache.
+        self.flush_reusable_commits();
         // Retire finished/dropped state writer slots first so their backing refcounts drop before
         // handle reclamation checks final release.
         let retired_states: Vec<u64> = self
@@ -3241,6 +3468,114 @@ impl RequestHost for SessionRequestHost<'_> {
                 let _ = self.session.release_tensor(&dev_id);
             }
         }
+    }
+
+    fn reusable_weight_context(&mut self) -> (u64, u64, [u8; 32]) {
+        self.session.reusable_weight_context()
+    }
+
+    fn reusable_commit_queue(&self) -> Option<Arc<Mutex<Vec<(ReusableResultKey, Vec<u64>)>>>> {
+        Some(Arc::clone(&self.reusable_commit_queue))
+    }
+
+    fn flush_reusable_commits(&mut self) {
+        let pending: Vec<(ReusableResultKey, Vec<u64>)> = self
+            .reusable_commit_queue
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        for (key, hids) in pending {
+            if hids.is_empty() {
+                continue;
+            }
+            let mut backing_to_unique: HashMap<u64, usize> = HashMap::new();
+            let mut unique_outputs: Vec<(TensorDesc, Arc<Vec<u8>>)> = Vec::new();
+            let mut output_alias_indices: Vec<usize> = Vec::with_capacity(hids.len());
+            let mut ok = true;
+            for hid in hids {
+                let Some(dev_id) = self.handles.get(&hid).cloned() else {
+                    ok = false;
+                    break;
+                };
+                if let Some(&u_idx) = backing_to_unique.get(&dev_id.id()) {
+                    output_alias_indices.push(u_idx);
+                    continue;
+                }
+                match self.session.readback_tensor(&dev_id) {
+                    Ok(bytes) => {
+                        let u_idx = unique_outputs.len();
+                        backing_to_unique.insert(dev_id.id(), u_idx);
+                        unique_outputs.push((dev_id.desc().clone(), Arc::new(bytes)));
+                        output_alias_indices.push(u_idx);
+                    }
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                self.session.insert_reusable_result(
+                    key,
+                    ReusableCachedOutputs {
+                        unique_outputs,
+                        output_alias_indices,
+                    },
+                );
+            }
+        }
+    }
+
+    fn lookup_reusable_handles(
+        &mut self,
+        key: &ReusableResultKey,
+    ) -> AuthorResult<Option<Vec<HandleRecord>>> {
+        self.flush_reusable_commits();
+        let Some(cached) = self.session.lookup_reusable_result(key) else {
+            return Ok(None);
+        };
+        let mut unique_devs: Vec<DeviceTensorId> = Vec::with_capacity(cached.unique_outputs.len());
+        for (desc, bytes) in &cached.unique_outputs {
+            match self.session.import_tensor(desc.clone(), bytes) {
+                Ok(dev_id) => unique_devs.push(dev_id),
+                Err(err) => {
+                    for dev in unique_devs {
+                        let _ = self.session.release_tensor(&dev);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        let mut seen_unique = vec![false; unique_devs.len()];
+        let mut retained_extras: Vec<DeviceTensorId> = Vec::new();
+        let mut ordered_devs: Vec<DeviceTensorId> =
+            Vec::with_capacity(cached.output_alias_indices.len());
+        for &u_idx in &cached.output_alias_indices {
+            let dev_id = unique_devs[u_idx].clone();
+            if seen_unique[u_idx] {
+                if let Err(err) = self.session.retain_tensor(&dev_id) {
+                    for d in retained_extras {
+                        let _ = self.session.release_tensor(&d);
+                    }
+                    for d in unique_devs {
+                        let _ = self.session.release_tensor(&d);
+                    }
+                    return Err(err);
+                }
+                retained_extras.push(dev_id.clone());
+            } else {
+                seen_unique[u_idx] = true;
+            }
+            ordered_devs.push(dev_id);
+        }
+        self.last_graph_output_backings.clear();
+        let mut results = Vec::with_capacity(ordered_devs.len());
+        for dev_id in ordered_devs {
+            self.last_graph_output_backings
+                .push((dev_id.id(), dev_id.clone()));
+            results.push(self.register_device_handle(dev_id));
+        }
+        Ok(Some(results))
     }
 
     fn run_graph_handles(

@@ -25,7 +25,8 @@ pub mod ulysses;
 pub use adapter_cache::{
     BakedWeightCache, BakedWeightCacheStats, BakedWeightKey, DEFAULT_BAKED_WEIGHT_CACHE_BYTES,
     DenseLoraGpuBakeHook, DenseWeightSpec, EngineDenseLoraGpuBaker, bake_dense_weight_bytes,
-    compute_adapter_stack_digest, compute_lora_set_digest, next_source_instance_id,
+    bake_int8_convrot_weight_bytes, bake_weight_bytes, compute_adapter_stack_digest,
+    compute_lora_set_digest, next_source_instance_id,
 };
 pub use cancel::with_request_cancellation;
 pub use check::{AliasHazard, CheckError, CheckReceipt, verify_schedule};
@@ -40,9 +41,9 @@ pub use cuda_backend::{
 };
 pub use cuda_bind::bind_cuda_plan;
 pub use dma_stage::{
-    DEFAULT_PINNED_DMA_SLOT_BYTES, DmaFenceRetentionProof, DmaUploadKind, DmaUploadOutcome,
-    DmaUploadTelemetry, HOST_PAGE_ALIGN_BYTES, MAX_PINNED_DMA_STAGE_BYTES, PINNED_DMA_RING_SLOTS,
-    PinnedDmaConfig, PinnedDmaRing, verify_dma_ring_fence_retention_on_second_slot_failure,
+    DEFAULT_PINNED_DMA_SLOT_BYTES, DmaUploadKind, DmaUploadOutcome, DmaUploadTelemetry,
+    HOST_PAGE_ALIGN_BYTES, MAX_PINNED_DMA_STAGE_BYTES, PINNED_DMA_RING_SLOTS, PinnedDmaConfig,
+    PinnedDmaRing,
 };
 pub use executor::{
     CpuFaultInjector, CpuRefBackend, ExecBackend, ExecError, ExecOutput, OomStepDownRunner,
@@ -71,10 +72,11 @@ pub use kernels::{
 pub use metric::{NumericDiff, checked_diff_f32, checked_exact_bytes, checked_max_abs_diff_f32};
 pub use planner::{
     ArenaLayout, ArenaSlice, CompiledPlan, DEFAULT_TENSOR_ALIGN_BYTES, EventId, HardwareBudget,
-    PlanLadder, ResidencyMode, ScheduleOp, SlotRef, StreamKind, VMM_PAGE_GRANULARITY_BYTES,
-    VmmHandleRole, VmmReservation, align_up_checked, aligned_offset_from_base, allocate_arena,
-    allocate_arena_with_base, compile_plan_ladder, compile_plan_ladder_prepared,
-    plan_residency_ladder, round_vmm_window,
+    HostRamTierPlan, PlanLadder, ResidencyMode, ScheduleOp, SlotRef, StreamKind,
+    VMM_PAGE_GRANULARITY_BYTES, VmmHandleRole, VmmReservation, align_up_checked,
+    aligned_offset_from_base, allocate_arena, allocate_arena_with_base, compile_plan_ladder,
+    compile_plan_ladder_prepared, plan_persistent_tensor_host_ram_tier, plan_residency_ladder,
+    round_vmm_window,
 };
 pub use tensor_store::{
     BoundExecOutput, BoundOutputValue, DeviceTensorId, DeviceTensorStore, ExecInput,

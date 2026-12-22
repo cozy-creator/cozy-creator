@@ -265,6 +265,10 @@ pub trait ExecBackend {
     /// Defaults to the canonical eager walker [`execute_plan_inner`]; backends with CUDA Graph or
     /// streaming graphlet capture override this so [`OomStepDownRunner`] is the single recovery
     /// loop for both eager and captured runs (`cr-444` Standards #4, `review-5400-exec` S9).
+    ///
+    /// When `allow_graph_capture` is `false` (default for legacy [`OomStepDownRunner::run`],
+    /// `L1`), backends MUST execute eagerly without capturing whole-plan CUDA graphs or streaming
+    /// graphlets.
     fn execute_bound_plan(
         &mut self,
         graph: &OpGraph,
@@ -272,10 +276,12 @@ pub trait ExecBackend {
         inputs: &BTreeMap<ValId, ExecInput<'_>>,
         output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
         build_ordered: bool,
+        allow_graph_capture: bool,
     ) -> Result<BoundExecOutput, ExecError>
     where
         Self: Sized,
     {
+        let _ = allow_graph_capture;
         execute_plan_inner(graph, plan, self, inputs, output_bindings, build_ordered)
     }
 }
@@ -793,10 +799,59 @@ pub struct StepDownReceipt {
 /// Runs tier 0 (fastest feasible residency plan) first; if `ExecError::OutOfMemory` occurs at
 /// preparation or at a step/block boundary, cleanly drains ephemeral buffers and steps down to
 /// progressively tighter residency tiers until execution succeeds or the ladder is exhausted.
-pub struct OomStepDownRunner;
+///
+/// `allow_graph_capture` defaults to `false` (eager execution) for legacy [`Self::run`] (`L1`)
+/// so offloaded models never unexpectedly capture whole-plan graphs or streaming graphlets unless
+/// explicitly opted in via [`Self::with_graph_capture`], [`Self::run_with_graph_capture`], or
+/// [`Self::run_with_bindings`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OomStepDownRunner {
+    pub allow_graph_capture: bool,
+}
 
 impl OomStepDownRunner {
+    /// Construct a runner with `allow_graph_capture = false` (eager by default, `L1`).
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            allow_graph_capture: false,
+        }
+    }
+
+    /// Explicitly opt into (or out of) whole-plan / streaming CUDA Graph capture on this runner.
+    #[inline]
+    pub const fn with_graph_capture(mut self, allow_graph_capture: bool) -> Self {
+        self.allow_graph_capture = allow_graph_capture;
+        self
+    }
+
+    /// Execute `ladder` with host-only inputs. Defaults to eager (`allow_graph_capture = false`,
+    /// `L1`) so legacy callers never trigger unplanned CUDA graph/graphlet capture.
     pub fn run<B: ExecBackend>(
+        graph: &OpGraph,
+        ladder: &PlanLadder,
+        backend: &mut B,
+        inputs: &BTreeMap<ValId, Vec<u8>>,
+    ) -> Result<(ExecOutput, StepDownReceipt), ExecError> {
+        Self::new().run_host(graph, ladder, backend, inputs)
+    }
+
+    /// Execute `ladder` with host-only inputs and an explicit `allow_graph_capture` opt-in (`L1`).
+    pub fn run_with_graph_capture<B: ExecBackend>(
+        graph: &OpGraph,
+        ladder: &PlanLadder,
+        backend: &mut B,
+        inputs: &BTreeMap<ValId, Vec<u8>>,
+        allow_graph_capture: bool,
+    ) -> Result<(ExecOutput, StepDownReceipt), ExecError> {
+        Self::new()
+            .with_graph_capture(allow_graph_capture)
+            .run_host(graph, ladder, backend, inputs)
+    }
+
+    /// Execute `ladder` with host-only inputs honoring `self.allow_graph_capture`.
+    pub fn run_host<B: ExecBackend>(
+        &self,
         graph: &OpGraph,
         ladder: &PlanLadder,
         backend: &mut B,
@@ -814,6 +869,7 @@ impl OomStepDownRunner {
             &BTreeMap::new(),
             false,
             false,
+            self.allow_graph_capture,
         )?;
         Ok((
             ExecOutput {
@@ -828,7 +884,8 @@ impl OomStepDownRunner {
 
     /// Execute `ladder` with mixed host/device [`ExecInput`]s and [`ExecOutputBinding`]s,
     /// stepping down cleanly on [`ExecError::OutOfMemory`] while preserving surviving
-    /// device-resident tensors across retries (`cr-434` §6 & §7).
+    /// device-resident tensors across retries (`cr-434` §6 & §7) and explicitly opting into
+    /// CUDA Graph / streaming graphlet capture when enabled on `backend`.
     pub fn run_with_bindings<B: ExecBackend>(
         graph: &OpGraph,
         ladder: &PlanLadder,
@@ -836,9 +893,33 @@ impl OomStepDownRunner {
         inputs: &BTreeMap<ValId, ExecInput<'_>>,
         output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
     ) -> Result<(BoundExecOutput, StepDownReceipt), ExecError> {
-        Self::run_inner(graph, ladder, backend, inputs, output_bindings, true, true)
+        Self::new()
+            .with_graph_capture(true)
+            .run_bound(graph, ladder, backend, inputs, output_bindings)
     }
 
+    /// Execute `ladder` with mixed host/device bindings honoring `self.allow_graph_capture`.
+    pub fn run_bound<B: ExecBackend>(
+        &self,
+        graph: &OpGraph,
+        ladder: &PlanLadder,
+        backend: &mut B,
+        inputs: &BTreeMap<ValId, ExecInput<'_>>,
+        output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
+    ) -> Result<(BoundExecOutput, StepDownReceipt), ExecError> {
+        Self::run_inner(
+            graph,
+            ladder,
+            backend,
+            inputs,
+            output_bindings,
+            true,
+            true,
+            self.allow_graph_capture,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn run_inner<B: ExecBackend>(
         graph: &OpGraph,
         ladder: &PlanLadder,
@@ -847,12 +928,20 @@ impl OomStepDownRunner {
         output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
         build_ordered: bool,
         keep_pinned_on_non_oom: bool,
+        allow_graph_capture: bool,
     ) -> Result<(BoundExecOutput, StepDownReceipt), ExecError> {
         let mut attempts = Vec::with_capacity(ladder.plans.len());
         let mut last_oom = String::from("empty plan ladder");
 
         for (tier_index, plan) in ladder.plans.iter().enumerate() {
-            match backend.execute_bound_plan(graph, plan, inputs, output_bindings, build_ordered) {
+            match backend.execute_bound_plan(
+                graph,
+                plan,
+                inputs,
+                output_bindings,
+                build_ordered,
+                allow_graph_capture,
+            ) {
                 Ok(output) => {
                     attempts.push(StepDownAttempt {
                         tier_index,
@@ -3630,5 +3719,134 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn oom_step_down_runner_defaults_to_eager_and_requires_explicit_capture_opt_in() {
+        // L1 regression test: legacy `OomStepDownRunner::run` MUST default to eager
+        // (`allow_graph_capture == false`, `captures == 0`), while `run_with_graph_capture(..., true)`
+        // and `run_with_bindings(...)` opt into capture explicitly.
+        struct CaptureProbeBackend {
+            inner: CpuRefBackend,
+            captures: usize,
+            eager_runs: usize,
+        }
+
+        impl ExecBackend for CaptureProbeBackend {
+            fn target(&self) -> ExecTarget {
+                self.inner.target()
+            }
+            fn prepare(&mut self, graph: &OpGraph, plan: &CompiledPlan) -> Result<(), ExecError> {
+                self.inner.prepare(graph, plan)
+            }
+            fn allocations_since_ready(&self) -> u64 {
+                self.inner.allocations_since_ready()
+            }
+            fn write_input(&mut self, slice: &ArenaSlice, bytes: &[u8]) -> Result<(), ExecError> {
+                self.inner.write_input(slice, bytes)
+            }
+            fn read_output(&self, slice: &ArenaSlice) -> Result<Vec<u8>, ExecError> {
+                self.inner.read_output(slice)
+            }
+            fn weight_h2d(
+                &mut self,
+                slot: SlotRef,
+                weights: &[WeightRef],
+                bytes: u64,
+            ) -> Result<(), ExecError> {
+                self.inner.weight_h2d(slot, weights, bytes)
+            }
+            fn signal_copy_ready(&mut self, event: EventId, slot: SlotRef) -> Result<(), ExecError> {
+                self.inner.signal_copy_ready(event, slot)
+            }
+            fn wait_copy_ready(&mut self, event: EventId, slot: SlotRef) -> Result<(), ExecError> {
+                self.inner.wait_copy_ready(event, slot)
+            }
+            fn execute_node(
+                &mut self,
+                node: &OpNode,
+                kernel_id: &str,
+                input_descs: &[&TensorDesc],
+                input_slices: &[(ValId, ArenaSlice)],
+                output_descs: &[&TensorDesc],
+                output_slices: &[(ValId, ArenaSlice)],
+                workspace_slice: Option<&ArenaSlice>,
+                weight_slot: Option<SlotRef>,
+            ) -> Result<(), ExecError> {
+                self.inner.execute_node(
+                    node,
+                    kernel_id,
+                    input_descs,
+                    input_slices,
+                    output_descs,
+                    output_slices,
+                    workspace_slice,
+                    weight_slot,
+                )
+            }
+            fn signal_copy_free(&mut self, event: EventId, slot: SlotRef) -> Result<(), ExecError> {
+                self.inner.signal_copy_free(event, slot)
+            }
+            fn wait_copy_free(&mut self, event: EventId, slot: SlotRef) -> Result<(), ExecError> {
+                self.inner.wait_copy_free(event, slot)
+            }
+            fn terminal_join(&mut self, drain_events: &[EventId]) -> Result<(), ExecError> {
+                self.inner.terminal_join(drain_events)
+            }
+            fn drain_and_release_ephemeral(&mut self) {
+                self.inner.drain_and_release_ephemeral();
+            }
+            fn execute_bound_plan(
+                &mut self,
+                graph: &OpGraph,
+                plan: &CompiledPlan,
+                inputs: &BTreeMap<ValId, ExecInput<'_>>,
+                output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
+                build_ordered: bool,
+                allow_graph_capture: bool,
+            ) -> Result<BoundExecOutput, ExecError> {
+                if allow_graph_capture {
+                    self.captures += 1;
+                } else {
+                    self.eager_runs += 1;
+                }
+                execute_plan_inner(graph, plan, self, inputs, output_bindings, build_ordered)
+            }
+        }
+
+        let mut gb = GraphBuilder::new();
+        let x = gb.input("x", TensorDesc::contiguous(vec![1, 4], DType::F32));
+        let y = gb.rms_norm("norm", x, 1e-6, None, PrecisionReq::strict_f32());
+        gb.mark_output(y);
+        let graph = gb.finish().unwrap();
+        let budget = HardwareBudget {
+            usable_vram_bytes: 64 << 20,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let ladder = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget).unwrap();
+        let host_in = f32_to_bytes(&[1.0, 2.0, 3.0, 4.0]);
+        let inputs = BTreeMap::from([(x, host_in.clone())]);
+
+        let mut probe = CaptureProbeBackend {
+            inner: CpuRefBackend::new(),
+            captures: 0,
+            eager_runs: 0,
+        };
+        assert!(!OomStepDownRunner::default().allow_graph_capture);
+        OomStepDownRunner::run(&graph, &ladder, &mut probe, &inputs).unwrap();
+        assert_eq!(probe.captures, 0, "OomStepDownRunner::run must default to eager");
+        assert_eq!(probe.eager_runs, 1);
+
+        OomStepDownRunner::run_with_graph_capture(&graph, &ladder, &mut probe, &inputs, true)
+            .unwrap();
+        assert_eq!(probe.captures, 1);
+
+        let bound_in = BTreeMap::from([(x, ExecInput::Host(host_in.as_slice()))]);
+        OomStepDownRunner::run_with_bindings(&graph, &ladder, &mut probe, &bound_in, &BTreeMap::new())
+            .unwrap();
+        assert_eq!(probe.captures, 2, "run_with_bindings must opt into capture");
     }
 }

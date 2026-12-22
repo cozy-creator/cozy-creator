@@ -44,7 +44,8 @@ use strassen::author::{
 use strassen::engine::EngineConfig;
 use strassen::engine::ProcessGroup;
 use strassen::exec::graph::{
-    CanonicalF32, GateMode, GraphBuilder, NormKind, OpKind, PrecisionReq, WeightEncoding,
+    AccumulationMask, CanonicalF32, GateMode, GraphBuilder, NormKind, OpKind, PrecisionReq,
+    WeightEncoding,
 };
 use strassen::exec::{
     BakedWeightCache, CompiledPlan, ExecBackend, ExecError, ExecInput, ExecOutputBinding,
@@ -52,8 +53,7 @@ use strassen::exec::{
     OomStepDownRunner, PinnedDmaConfig, PlanError, ResidencyMode, ScheduleOp, SmMask,
     StepDownOutcome, UlyssesRankConfig, VmmHandleRole, WeightByteSource, bind_cuda_plan,
     checked_diff_f32, checked_exact_bytes, checked_max_abs_diff_f32, compile_plan_ladder_prepared,
-    digest_plan_layout, partition_schedule_into_segments,
-    verify_dma_ring_fence_retention_on_second_slot_failure, with_request_cancellation,
+    digest_plan_layout, partition_schedule_into_segments, with_request_cancellation,
 };
 #[cfg(feature = "cuda")]
 use strassen::internal::cuda_ffi::CudaDriver;
@@ -61,9 +61,9 @@ use strassen::internal::cuda_ffi::CudaDriver;
 use strassen::internal::nccl_ffi::{NcclLib, NcclProcessRankComm};
 use strassen::nn::ggml::f32_to_fp8_e4m3fn_cpu;
 use strassen::prelude::{
-    Attn, Children, DType, FfnAct, Grid, Guidance, Guided, Image, Layout, Mod, Moe, MoeKeys, Norm,
-    Operation, Ops, Preds, Router, RouterScore, Rows, Sampler, SamplerKind, SegKind, SeqLayout,
-    TensorDesc,
+    Approx, Attn, Children, DType, FfnAct, Grid, Guidance, Guided, Image, Layout, Mod, Moe,
+    MoeKeys, Norm, Operation, Ops, Preds, Router, RouterScore, Rows, Sampler, SamplerKind, SegKind,
+    SeqLayout, TensorDesc,
 };
 use strassen::{Engine, HardwareBudget, SmArch};
 use strassen_kernels::{discover_sidecar_path, loaded_sidecar_identity, pins::sha256_file};
@@ -275,6 +275,12 @@ fn detect_git_sha() -> String {
     {
         return sha.trim().to_owned();
     }
+    if let Some(sha) = option_env!("STRASSEN_GIT_SHA")
+        && !sha.trim().is_empty()
+        && sha.trim() != "unknown"
+    {
+        return sha.trim().to_owned();
+    }
     std::process::Command::new("git")
         .args(["rev-parse", "HEAD"])
         .output()
@@ -284,6 +290,40 @@ fn detect_git_sha() -> String {
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unknown".to_owned())
+}
+
+/// Honest per-case compile counter recording any `compile_plan_for` calls after the Ready
+/// phase begins (never hardcoding literal `0` in receipts, `GEMINI-NEXT-8` §7).
+#[derive(Default)]
+struct CompileTracker {
+    ready_entered: bool,
+    compiles_after_ready: u64,
+}
+
+impl CompileTracker {
+    fn enter_ready(&mut self) {
+        self.ready_entered = true;
+    }
+
+    fn exit_ready(&mut self) {
+        self.ready_entered = false;
+    }
+
+    fn compile_plan(
+        &mut self,
+        graph: &strassen::exec::OpGraph,
+        backend: &LiveExecBackend,
+        budget: &HardwareBudget,
+    ) -> Result<strassen::exec::PlanLadder, strassen::author::AuthorError> {
+        if self.ready_entered {
+            self.compiles_after_ready = self.compiles_after_ready.saturating_add(1);
+        }
+        compile_plan_for(graph, backend, budget)
+    }
+
+    fn compiles_after_ready(&self) -> u64 {
+        self.compiles_after_ready
+    }
 }
 
 fn query_nvidia_smi_info() -> (String, String, String) {
@@ -965,6 +1005,7 @@ fn case_1_lanes(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, Stri
     let mut total_h2d = 0u64;
     let mut total_d2h = 0u64;
     let mut max_allocs = 0u64;
+    let mut tracker = CompileTracker::default();
     let mut open_refusals = Vec::new();
 
     let x_cap_bf16 = bf16_roundtrip(&det_f32(m * k, 1001, 0.5));
@@ -1003,11 +1044,13 @@ fn case_1_lanes(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, Stri
             },
         );
         backend.bind_weight_source(store);
-        let plan = compile_plan_for(&graph, &backend, &default_budget(256 << 20))
+        let plan = tracker
+            .compile_plan(&graph, &backend, &default_budget(256 << 20))
             .map_err(|e| format!("bf16 plan: {e}"))?
             .primary()
             .ok_or("bf16 empty plan")?
             .clone();
+        tracker.enter_ready();
         let chosen = plan
             .schedule
             .iter()
@@ -1047,10 +1090,14 @@ fn case_1_lanes(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, Stri
         let ref_rep = linear_f64_ref(&x_rep_bf16, &w_bf16, m, n, k);
         let d_cap = checked_diff_f32(&got_cap, &ref_cap)?;
         let d_rep = checked_diff_f32(&got_rep, &ref_rep)?;
-        if d_cap.max_abs_diff > 0.1 || d_rep.max_abs_diff > 0.1 {
+        if d_cap.max_abs_diff > 5e-2
+            || d_rep.max_abs_diff > 5e-2
+            || d_cap.rel_l2_error > 1e-2
+            || d_rep.rel_l2_error > 1e-2
+        {
             return Err(format!(
-                "bf16 F64 parity failed: cap={} rep={}",
-                d_cap.max_abs_diff, d_rep.max_abs_diff
+                "bf16 F64 parity failed: cap=(max={} rel={}) rep=(max={} rel={})",
+                d_cap.max_abs_diff, d_cap.rel_l2_error, d_rep.max_abs_diff, d_rep.rel_l2_error
             ));
         }
         let allocs = out_cap
@@ -1059,6 +1106,7 @@ fn case_1_lanes(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, Stri
         if allocs != 0 {
             return Err(format!("bf16 unexpected allocations after Ready: {allocs}"));
         }
+        tracker.exit_ready();
         let st = backend.stats().clone();
         if is_cuda && (st.cuda_graph_captures == 0 || st.cuda_graph_replays == 0) {
             return Err(format!(
@@ -1897,7 +1945,7 @@ fn case_1_lanes(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, Stri
         transfers_d2h_bytes: total_d2h,
         captures: total_captures,
         replays: total_replays,
-        compiles_after_ready: 0,
+        compiles_after_ready: tracker.compiles_after_ready(),
         allocations_since_ready: max_allocs,
         open_refusals,
         detail: serde_json::json!({
@@ -1970,11 +2018,14 @@ fn case_2_capture_replay(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseRece
         );
     }
 
-    let plan = compile_plan_for(&graph, &backend, &default_budget(256 << 20))
+    let mut tracker = CompileTracker::default();
+    let plan = tracker
+        .compile_plan(&graph, &backend, &default_budget(256 << 20))
         .map_err(|e| e.to_string())?
         .primary()
         .ok_or("empty plan ladder")?
         .clone();
+    tracker.enter_ready();
 
     let x_cap_vals = bf16_roundtrip(&det_f32(batch * seq * dim, 2001, 0.5));
     let x_rep_vals = bf16_roundtrip(&det_f32(batch * seq * dim, 2999, 0.5));
@@ -2081,7 +2132,7 @@ fn case_2_capture_replay(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseRece
         transfers_d2h_bytes: st.device_to_host_output_bytes_last_run,
         captures: st.cuda_graph_captures,
         replays: st.cuda_graph_replays,
-        compiles_after_ready: 0,
+        compiles_after_ready: tracker.compiles_after_ready(),
         allocations_since_ready: allocs,
         open_refusals,
         detail: serde_json::json!({
@@ -2179,11 +2230,14 @@ fn case_3_precision(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, 
     .map_err(|e| e.to_string())?;
 
     let mut backend = LiveExecBackend::new(Arc::clone(engine));
-    let plan = compile_plan_for(&graph, &backend, &default_budget(128 << 20))
+    let mut tracker = CompileTracker::default();
+    let plan = tracker
+        .compile_plan(&graph, &backend, &default_budget(128 << 20))
         .map_err(|e| e.to_string())?
         .primary()
         .ok_or("empty precision plan")?
         .clone();
+    tracker.enter_ready();
     if is_cuda {
         bind_cuda_plan(&graph, &plan).map_err(|e| format!("precision bind: {e}"))?;
     }
@@ -2390,7 +2444,7 @@ fn case_3_precision(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, 
         transfers_d2h_bytes: backend.stats().device_to_host_output_bytes_last_run,
         captures: 0,
         replays: 0,
-        compiles_after_ready: 0,
+        compiles_after_ready: tracker.compiles_after_ready(),
         allocations_since_ready: out.allocations_during_run,
         open_refusals,
         detail: serde_json::json!({
@@ -2407,9 +2461,10 @@ fn case_3_precision(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, 
 // Case 4: `ops` (sharp 0..30 SDPA GQA 8/2 + D=1024 + Conv2d + QuickGelu + Clamp + 63/65 refusal)
 // ============================================================================
 
-/// Build Q/K/V where each query attends sharply to a distinct target key with softmax score
-/// spanning `0..30` so uniform average CANNOT pass (`diff vs uniform > 0.5`).
-fn make_sharp_sdpa_qkv(
+/// Build Q/K/V with **soft, non-saturating** attention scores (`0.5..3.0` active softmax regime,
+/// NEVER saturating to one-hot) AND **distinct K and V per KV head** so wrong GQA head grouping
+/// or wrong `1/sqrt(d)` attention scale cannot silently pass (`GEMINI-NEXT-8` §7).
+fn make_soft_distinct_sdpa_qkv(
     b: usize,
     sq: usize,
     sk: usize,
@@ -2419,33 +2474,47 @@ fn make_sharp_sdpa_qkv(
     target_score: f32,
 ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
     let ratio = h / h_kv;
-    let mut q = det_f32(b * sq * h * d, 401, 0.05);
-    let mut k = det_f32(b * sk * h_kv * d, 402, 0.05);
+    let mut q = det_f32(b * sq * h * d, 401, 0.03);
+    let mut k = det_f32(b * sk * h_kv * d, 402, 0.03);
     let mut v = vec![0.0_f32; b * sk * h_kv * d];
 
-    // Reserve `sk` orthogonal-ish signature channels per key so `q[qi]` matches `k[k_star]`
-    // with `dot / sqrt(d) ~ target_score` (20..28) while non-matching keys score ~0..2!
+    // Assign every `(ki, kvh)` pair a distinct signature channel `sig_dim = (ki * h_kv + kvh) % d`
+    // and match both `k_star` (weight `1.0 * amp` -> logit ~`target_score`) and `k_second`
+    // (weight `0.55 * amp` -> logit ~`0.55 * target_score`) so logits live in `~0.0..3.0`
+    // (non-saturating softmax!) and every KV head carries distinct K channels & opposite-signed V.
     let amp = (target_score * (d as f32).sqrt()).sqrt();
     for bi in 0..b {
         for kvh in 0..h_kv {
+            let kvh_sign = if kvh % 2 == 0 { 1.0_f32 } else { -1.0_f32 };
+            let kvh_offset = (kvh as f32 + 1.0) * 0.4;
             for ki in 0..sk {
-                let sig_dim = ki % d;
+                let sig_dim = (ki * h_kv + kvh) % d;
                 let base = ((bi * sk + ki) * h_kv + kvh) * d;
                 k[base + sig_dim] = amp;
-                // Distinct high-contrast V per key so peak selection differs sharply from uniform mean!
-                let sign = if ki % 2 == 0 { 1.0_f32 } else { -1.0_f32 };
+                let key_sign = if (ki + kvh) % 2 == 0 {
+                    1.0_f32
+                } else {
+                    -1.0_f32
+                };
                 for di in 0..d {
-                    v[base + di] = sign * (0.25 + 1.5 * (((ki + di) % 7) as f32 / 6.0));
+                    v[base + di] = kvh_sign
+                        * key_sign
+                        * (0.4 + kvh_offset + 1.6 * (((ki * 3 + di + kvh * 5) % 7) as f32 / 6.0));
                 }
             }
         }
         for hi in 0..h {
-            let _kvh = hi / ratio;
+            let kvh = hi / ratio;
             for qi in 0..sq {
                 let k_star = (qi * 7 + hi * 3) % sk;
-                let sig_dim = k_star % d;
+                let k_second = (k_star + 1) % sk;
+                let sig_primary = (k_star * h_kv + kvh) % d;
+                let sig_secondary = (k_second * h_kv + kvh) % d;
                 let base = ((bi * sq + qi) * h + hi) * d;
-                q[base + sig_dim] = amp;
+                q[base + sig_primary] = amp;
+                if sig_secondary != sig_primary {
+                    q[base + sig_secondary] = 0.55 * amp;
+                }
             }
         }
     }
@@ -2454,14 +2523,15 @@ fn make_sharp_sdpa_qkv(
 
 fn case_4_ops(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, String> {
     let mut backend = LiveExecBackend::new(Arc::clone(engine));
+    let mut tracker = CompileTracker::default();
     let budget = default_budget(256 << 20);
     let mut kernels = BTreeSet::new();
     let mut max_plan_vram = 0u64;
     let mut max_allocs = 0u64;
 
-    // 4a. Native cuDNN GQA (8/2, head_dim=64) with scores spanning 0..30!
+    // 4a. Native cuDNN GQA (8/2, head_dim=64) with soft scores (`0.5..3.0`) & distinct K/V per KV head!
     let (b, sq, sk, h, h_kv, hd) = (1usize, 32usize, 32usize, 8usize, 2usize, 64usize);
-    let (q_gqa, k_gqa, v_gqa) = make_sharp_sdpa_qkv(b, sq, sk, h, h_kv, hd, 24.0);
+    let (q_gqa, k_gqa, v_gqa) = make_soft_distinct_sdpa_qkv(b, sq, sk, h, h_kv, hd, 2.6);
     let g_gqa = Ops::record(
         &[
             (
@@ -2481,7 +2551,8 @@ fn case_4_ops(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, String
         |ops, ins| ops.attention(ins[0], &[(ins[1], ins[2])], &Attn::new(h, h_kv, hd)),
     )
     .map_err(|e| e.to_string())?;
-    let plan_gqa = compile_plan_for(&g_gqa, &backend, &budget)
+    let plan_gqa = tracker
+        .compile_plan(&g_gqa, &backend, &budget)
         .map_err(|e| e.to_string())?
         .primary()
         .ok_or("empty GQA plan")?
@@ -2516,7 +2587,7 @@ fn case_4_ops(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, String
     let d_gqa_vs_unif = checked_diff_f32(&got_gqa, &unif_gqa)?;
     if d_gqa_vs_unif.max_abs_diff <= 0.1 {
         return Err(format!(
-            "GQA scores not sharp enough (diff vs uniform {} <= 0.1)",
+            "GQA soft scores did not separate from uniform mean (diff {} <= 0.1)",
             d_gqa_vs_unif.max_abs_diff
         ));
     }
@@ -2525,29 +2596,51 @@ fn case_4_ops(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, String
     }
     max_allocs = max_allocs.max(out_gqa.allocations_during_run);
 
-    // 4b. Honest `single_head_sdpa_tiled_bf16` (D=1024) with scores spanning 0..30!
+    // 4b. Honest `single_head_sdpa_tiled_bf16` (D=1024) with soft scores (`0.5..3.0`):
+    //     §2 #8: exact precision MUST refuse half-precision probability tiled SDPA on CUDA,
+    //     while explicit BF16 accumulation (`MayApproximate` + BF16 mask) selects & matches F64!
     let (sh_s, sh_hd) = (16usize, 1024usize);
-    let (q_sh, k_sh, v_sh) = make_sharp_sdpa_qkv(1, sh_s, sh_s, 1, 1, sh_hd, 24.0);
-    let g_sh = Ops::record(
-        &[
-            (
-                "q",
-                TensorDesc::new(vec![1, sh_s, 1, sh_hd], DType::Bf16, Layout::Bshd),
-            ),
-            (
-                "k",
-                TensorDesc::new(vec![1, sh_s, 1, sh_hd], DType::Bf16, Layout::Bshd),
-            ),
-            (
-                "v",
-                TensorDesc::new(vec![1, sh_s, 1, sh_hd], DType::Bf16, Layout::Bshd),
-            ),
-        ],
-        &MemoryWeightResolver::new(),
-        |ops, ins| ops.attention(ins[0], &[(ins[1], ins[2])], &Attn::new(1, 1, sh_hd)),
-    )
+    let (q_sh, k_sh, v_sh) = make_soft_distinct_sdpa_qkv(1, sh_s, sh_s, 1, 1, sh_hd, 2.4);
+    let sh_inputs = [
+        (
+            "q",
+            TensorDesc::new(vec![1, sh_s, 1, sh_hd], DType::Bf16, Layout::Bshd),
+        ),
+        (
+            "k",
+            TensorDesc::new(vec![1, sh_s, 1, sh_hd], DType::Bf16, Layout::Bshd),
+        ),
+        (
+            "v",
+            TensorDesc::new(vec![1, sh_s, 1, sh_hd], DType::Bf16, Layout::Bshd),
+        ),
+    ];
+    if is_cuda {
+        let g_sh_exact = Ops::record(&sh_inputs, &MemoryWeightResolver::new(), |ops, ins| {
+            ops.attention(ins[0], &[(ins[1], ins[2])], &Attn::new(1, 1, sh_hd))
+        })
+        .map_err(|e| e.to_string())?;
+        if tracker.compile_plan(&g_sh_exact, &backend, &budget).is_ok() {
+            return Err(
+                "single_head_sdpa_tiled_bf16 (BF16 probabilities) must NOT satisfy Approx::Exact"
+                    .to_owned(),
+            );
+        }
+    }
+    let sh_prec = PrecisionReq::exact_dense()
+        .with_accumulation(AccumulationMask::F32.union(AccumulationMask::BF16));
+    let mut sh_attn = Attn::new(1, 1, sh_hd);
+    sh_attn.approx = Approx::MayApproximate {
+        protect_layers: false,
+        protect_steps: false,
+    };
+    let g_sh = Ops::record(&sh_inputs, &MemoryWeightResolver::new(), |ops, ins| {
+        ops.with_precision(sh_prec)
+            .attention(ins[0], &[(ins[1], ins[2])], &sh_attn)
+    })
     .map_err(|e| e.to_string())?;
-    let plan_sh = compile_plan_for(&g_sh, &backend, &budget)
+    let plan_sh = tracker
+        .compile_plan(&g_sh, &backend, &budget)
         .map_err(|e| e.to_string())?
         .primary()
         .ok_or("empty single-head SDPA plan")?
@@ -2820,11 +2913,12 @@ fn case_4_ops(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, String
         transfers_d2h_bytes: backend.stats().device_to_host_output_bytes_last_run,
         captures: 0,
         replays: 0,
-        compiles_after_ready: 0,
+        compiles_after_ready: tracker.compiles_after_ready(),
         allocations_since_ready: max_allocs,
         open_refusals,
         detail: serde_json::json!({
-            "attention_score_span": "0..30",
+            "attention_score_span": "0.5..3.0_soft_distinct_kv",
+            "single_head_d1024_exact_refused": is_cuda,
             "bf16_conv2d_allocs": out_conv.allocations_during_run,
         }),
         error: None,
@@ -3422,17 +3516,21 @@ fn case_6_plan_scoped_residency_and_memory(
     backend.insert_weight_bf16("model", "a.weight", &w_a);
     backend.insert_weight_bf16("model", "b.weight", &w_b);
 
+    let mut tracker = CompileTracker::default();
     let budget = default_budget(256 << 20);
-    let plan_a = compile_plan_for(&g_a, &backend, &budget)
+    let plan_a = tracker
+        .compile_plan(&g_a, &backend, &budget)
         .map_err(|e| e.to_string())?
         .primary()
         .ok_or("empty plan A")?
         .clone();
-    let plan_b = compile_plan_for(&g_b, &backend, &budget)
+    let plan_b = tracker
+        .compile_plan(&g_b, &backend, &budget)
         .map_err(|e| e.to_string())?
         .primary()
         .ok_or("empty plan B")?
         .clone();
+    tracker.enter_ready();
     kernels.extend(collect_kernels(&[&plan_a, &plan_b]));
     max_plan_vram = max_plan_vram
         .max(plan_a.peak_total_vram_bytes)
@@ -3475,8 +3573,11 @@ fn case_6_plan_scoped_residency_and_memory(
             .map_err(|e| e.to_string())?,
         &structured_f64_ref(&x_a1, &w_a, 4, out_a, in_a),
     )?;
-    if d_a1.max_abs_diff > 0.2 {
-        return Err(format!("Graph A1 parity failed: {}", d_a1.max_abs_diff));
+    if d_a1.max_abs_diff > 5e-3 || d_a1.rel_l2_error > 1e-2 {
+        return Err(format!(
+            "Graph A1 parity failed: max={} rel={}",
+            d_a1.max_abs_diff, d_a1.rel_l2_error
+        ));
     }
 
     let out_a2 = backend
@@ -3489,10 +3590,14 @@ fn case_6_plan_scoped_residency_and_memory(
             .map_err(|e| e.to_string())?,
         &structured_f64_ref(&x_a2, &w_a, 4, out_a, in_a),
     )?;
-    if a2_uploaded != 0 || d_a2.max_abs_diff > 0.2 || (is_cuda && a2_replays == 0) {
+    if a2_uploaded != 0
+        || d_a2.max_abs_diff > 5e-3
+        || d_a2.rel_l2_error > 1e-2
+        || (is_cuda && a2_replays == 0)
+    {
         return Err(format!(
-            "Graph A repeat failed: uploaded={a2_uploaded} replays={a2_replays} diff={}",
-            d_a2.max_abs_diff
+            "Graph A repeat failed: uploaded={a2_uploaded} replays={a2_replays} max={} rel={}",
+            d_a2.max_abs_diff, d_a2.rel_l2_error
         ));
     }
 
@@ -3510,10 +3615,10 @@ fn case_6_plan_scoped_residency_and_memory(
         backend.allocated_arena_bytes(),
     );
     let b_expected = (1, (out_b * in_b * 2) as u64, arena_res(&plan_b));
-    if b_resident != b_expected || d_b.max_abs_diff > 0.2 {
+    if b_resident != b_expected || d_b.max_abs_diff > 5e-3 || d_b.rel_l2_error > 1e-2 {
         return Err(format!(
-            "Graph B switch failed: resident={b_resident:?} expected={b_expected:?} diff={}",
-            d_b.max_abs_diff
+            "Graph B switch failed: resident={b_resident:?} expected={b_expected:?} max={} rel={}",
+            d_b.max_abs_diff, d_b.rel_l2_error
         ));
     }
 
@@ -3527,12 +3632,17 @@ fn case_6_plan_scoped_residency_and_memory(
             .map_err(|e| e.to_string())?,
         &structured_f64_ref(&x_a1, &w_a, 4, out_a, in_a),
     )?;
-    if a3_uploaded != a1_uploaded || a3_arena != arena_res(&plan_a) || d_a3.max_abs_diff > 0.2 {
+    if a3_uploaded != a1_uploaded
+        || a3_arena != arena_res(&plan_a)
+        || d_a3.max_abs_diff > 5e-3
+        || d_a3.rel_l2_error > 1e-2
+    {
         return Err(format!(
-            "Graph A return failed: uploaded={a3_uploaded} (was {a1_uploaded}) arena={a3_arena} diff={}",
-            d_a3.max_abs_diff
+            "Graph A return failed: uploaded={a3_uploaded} (was {a1_uploaded}) arena={a3_arena} max={} rel={}",
+            d_a3.max_abs_diff, d_a3.rel_l2_error
         ));
     }
+    tracker.exit_ready();
     let captures_6a = backend.stats().cuda_graph_captures;
     let replays_6a = backend.stats().cuda_graph_replays;
     let h2d_6a = backend.stats().pinned_bytes_uploaded_total;
@@ -3648,11 +3758,15 @@ fn case_6_plan_scoped_residency_and_memory(
             .map_err(|e| e.to_string())?;
         let x_dec = encode_f32_slice(&det_f32(4 * 1024, 632, 0.25), DType::Bf16)
             .map_err(|e| e.to_string())?;
-        let (_, receipt_dec) = OomStepDownRunner::run(
+        let in_dec = BTreeMap::from([(g_dec.inputs[0], x_dec)]);
+        // L1: Opt explicitly into graph capture so Check 6c verifies declined capture stays on
+        // tier 0 AND remembers the declined capture on step 2 without re-recording!
+        let (_, receipt_dec) = OomStepDownRunner::run_with_graph_capture(
             &g_dec,
             &ladder_dec,
             &mut be_dec,
-            &BTreeMap::from([(g_dec.inputs[0], x_dec)]),
+            &in_dec,
+            true,
         )
         .map_err(|e| format!("declined capture run failed: {e}"))?;
         if receipt_dec.winning_tier_index != 0 || receipt_dec.step_downs != 0 {
@@ -3664,6 +3778,21 @@ fn case_6_plan_scoped_residency_and_memory(
         let fb = be_dec.stats().cuda_graph_fallbacks;
         if is_cuda && fb == 0 {
             return Err("expected cuda_graph_fallbacks >= 1 on max_graph_slots=0".to_owned());
+        }
+        let (_, receipt_dec_step2) = OomStepDownRunner::run_with_graph_capture(
+            &g_dec,
+            &ladder_dec,
+            &mut be_dec,
+            &in_dec,
+            true,
+        )
+        .map_err(|e| format!("declined capture repeat run failed: {e}"))?;
+        if receipt_dec_step2.winning_tier_index != 0 || be_dec.stats().cuda_graph_fallbacks != fb {
+            return Err(format!(
+                "declined capture re-recorded on step 2: fallbacks {} -> {}",
+                fb,
+                be_dec.stats().cuda_graph_fallbacks
+            ));
         }
         (receipt_dec.winning_tier_index, fb)
     };
@@ -3869,7 +3998,7 @@ fn case_6_plan_scoped_residency_and_memory(
         transfers_d2h_bytes: 0,
         captures: captures_6a,
         replays: replays_6a,
-        compiles_after_ready: 0,
+        compiles_after_ready: tracker.compiles_after_ready(),
         allocations_since_ready: 0,
         open_refusals,
         detail: serde_json::json!({
@@ -3977,8 +4106,11 @@ fn case_7_streaming_graphlets(engine: &Arc<Engine>, is_cuda: bool) -> Result<Cas
         );
     }
 
-    let ladder =
-        compile_plan_for(&graph, &backend, &default_budget(22 << 20)).map_err(|e| e.to_string())?;
+    let mut tracker = CompileTracker::default();
+    let ladder = tracker
+        .compile_plan(&graph, &backend, &default_budget(22 << 20))
+        .map_err(|e| e.to_string())?;
+    tracker.enter_ready();
     let plan = ladder
         .plans
         .iter()
@@ -4132,7 +4264,7 @@ fn case_7_streaming_graphlets(engine: &Arc<Engine>, is_cuda: bool) -> Result<Cas
         transfers_d2h_bytes: st.device_to_host_output_bytes_last_run,
         captures: st.cuda_graphlet_captures,
         replays: st.cuda_graphlet_replays,
-        compiles_after_ready: 0,
+        compiles_after_ready: tracker.compiles_after_ready(),
         allocations_since_ready: allocs.max(out_shifted.allocations_during_run),
         open_refusals,
         detail: serde_json::json!({
@@ -4268,7 +4400,8 @@ fn case_8_adapters_cold_streamed(
             .map_err(|e| e.to_string())?;
         let down = det_f32(rank * dim, 850 + (i as u64) * 13, 0.05);
         let up = det_f32(dim * rank, 870 + (i as u64) * 17, 0.05);
-        let alpha = 4.0_f32; // alpha / rank = 1.0
+        // GEMINI-NEXT-8 §7: use `alpha != rank` (`16.0 / 4 = 4.0`) so dropping `alpha / rank` fails!
+        let alpha = 16.0_f32;
         let scale = (alpha / (rank as f32)) * 0.75_f32;
         let mut merged = w_base.clone();
         for r in 0..dim {
@@ -4332,12 +4465,15 @@ fn case_8_adapters_cold_streamed(
         },
     );
     be_cold.bind_weight_source(cold_store);
+    let mut tracker = CompileTracker::default();
     // 6 blocks × 2 MiB = 12 MiB total weights -> 10 MiB tight cap forces streaming tier!
-    let plan_cold = compile_plan_for(&g_cold, &be_cold, &default_budget(10 << 20))
+    let plan_cold = tracker
+        .compile_plan(&g_cold, &be_cold, &default_budget(10 << 20))
         .map_err(|e| e.to_string())?
         .primary()
         .ok_or("empty cold streamed LoRA plan")?
         .clone();
+    tracker.enter_ready();
     if !matches!(
         plan_cold.residency_mode,
         ResidencyMode::PartialResidentPin { .. }
@@ -4434,7 +4570,7 @@ fn case_8_adapters_cold_streamed(
         transfers_d2h_bytes: st.device_to_host_output_bytes_last_run,
         captures: st.cuda_graphlet_captures,
         replays: st.cuda_graphlet_replays,
-        compiles_after_ready: 0,
+        compiles_after_ready: tracker.compiles_after_ready(),
         allocations_since_ready: out_cold.allocations_during_run,
         open_refusals,
         detail: serde_json::json!({
@@ -4682,15 +4818,22 @@ fn case_9_gather_and_moe(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseRece
         )
         .map_err(|e| e.to_string())?;
 
-    // Add a live 8 MiB zero-residual bottleneck block (`[8192, 256]` + `[256, 8192]` BF16 = 8 MiB)
+    // Add a live 8 MiB NON-ZERO residual bottleneck block (`[8192, 256]` + `[256, 8192]` BF16 = 8 MiB)
     // so Block 0 (~12.77 MiB -> 14 MiB VMM) + Block 1 (8 MiB) + arena (2 MiB) = 24 MiB exceeds
-    // the 20 MiB VRAM cap, forcing Block 0 (the 16-expert MoE) to stream nonresidency!
-    let zero_8m = vec![0.0_f32; 8192 * dim];
+    // the 20 MiB VRAM cap, forcing Block 0 (the 16-expert MoE) to stream nonresidency while
+    // contributing a verified non-zero residual (`GEMINI-NEXT-8` §7)!
+    let up_res_w = bf16_roundtrip(&det_f32(8192 * dim, 985, 0.02));
+    let down_res_w = bf16_roundtrip(&det_f32(dim * 8192, 986, 0.006));
     store
-        .insert_bf16("model", "blocks.1.up_zero.weight", [8192, dim], &zero_8m)
+        .insert_bf16("model", "blocks.1.up_res.weight", [8192, dim], &up_res_w)
         .map_err(|e| e.to_string())?;
     store
-        .insert_bf16("model", "blocks.1.down_zero.weight", [dim, 8192], &zero_8m)
+        .insert_bf16(
+            "model",
+            "blocks.1.down_res.weight",
+            [dim, 8192],
+            &down_res_w,
+        )
         .map_err(|e| e.to_string())?;
 
     let g_moe = Ops::record(
@@ -4702,8 +4845,8 @@ fn case_9_gather_and_moe(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseRece
         |ops, xs| {
             let h = ops.block(0, "blocks", |b| b.moe("moe", xs[0], &moe_spec))?;
             ops.block(1, "blocks", |b| {
-                let z = b.linear("up_zero", h, 8192)?;
-                let z = b.linear("down_zero", z, dim)?;
+                let z = b.linear("up_res", h, 8192)?;
+                let z = b.linear("down_res", z, dim)?;
                 b.add(h, z)
             })
         },
@@ -4714,9 +4857,12 @@ fn case_9_gather_and_moe(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseRece
     let mut be_moe = LiveExecBackend::new(Arc::clone(engine));
     be_moe.bind_weight_source(Arc::clone(&counter) as Arc<dyn WeightByteSource>);
 
+    let mut tracker = CompileTracker::default();
     // 20 MiB cap: FullResident (24 MiB) does not fit, SingleSlot (16 MiB) fits cleanly!
-    let ladder_moe = compile_plan_for(&g_moe, &be_moe, &default_budget(20 << 20))
+    let ladder_moe = tracker
+        .compile_plan(&g_moe, &be_moe, &default_budget(20 << 20))
         .map_err(|e| format!("moe plan: {e}"))?;
+    tracker.enter_ready();
     let plan_moe = ladder_moe
         .plans
         .iter()
@@ -4823,12 +4969,26 @@ fn case_9_gather_and_moe(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseRece
             ref_moe[t * dim + c] = acc[c] as f32;
         }
     }
+    let ref_moe_h = bf16_roundtrip(&ref_moe);
+    let res_mid = bf16_roundtrip(&linear_f64_ref(&ref_moe_h, &up_res_w, tokens, 8192, dim));
+    let res_delta = linear_f64_ref(&res_mid, &down_res_w, tokens, dim, 8192);
+    let max_res_delta = res_delta.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+    if max_res_delta < 1e-3 {
+        return Err(format!(
+            "MoE Block 1 residual must be non-zero, got max_abs={max_res_delta}"
+        ));
+    }
+    let ref_final: Vec<f32> = ref_moe_h
+        .iter()
+        .zip(&res_delta)
+        .map(|(&h, &z)| (f64::from(h) + f64::from(z)) as f32)
+        .collect();
     let got_moe = decode_f32_slice(&out_moe.outputs[&g_moe.outputs[0]], DType::Bf16)
         .map_err(|e| e.to_string())?;
-    let diff_moe = checked_diff_f32(&got_moe, &ref_moe)?;
-    if diff_moe.max_abs_diff > 0.05 || diff_moe.rel_l2_error > 0.02 {
+    let diff_moe = checked_diff_f32(&got_moe, &ref_final)?;
+    if diff_moe.max_abs_diff > 0.03 || diff_moe.rel_l2_error > 0.015 {
         return Err(format!(
-            "16-expert top-2 MoE F64 parity failed: max={} rel={}",
+            "16-expert top-2 MoE + non-zero residual F64 parity failed: max={} rel={}",
             diff_moe.max_abs_diff, diff_moe.rel_l2_error
         ));
     }
@@ -4866,7 +5026,7 @@ fn case_9_gather_and_moe(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseRece
         transfers_d2h_bytes: st.device_to_host_output_bytes_last_run,
         captures: 0,
         replays: 0,
-        compiles_after_ready: 0,
+        compiles_after_ready: tracker.compiles_after_ready(),
         allocations_since_ready: out_moe.allocations_during_run,
         open_refusals,
         detail: serde_json::json!({
@@ -4883,22 +5043,29 @@ fn case_9_gather_and_moe(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseRece
 // ============================================================================
 
 struct PreloadedDmaSource {
-    chunk: Arc<Vec<u8>>,
+    blocks: BTreeMap<String, Arc<Vec<u8>>>,
 }
 
 impl WeightByteSource for PreloadedDmaSource {
-    fn load_weight_bytes(&self, _slot: &str, _key: &str) -> Result<Vec<u8>, ExecError> {
-        Ok((*self.chunk).clone())
+    fn load_weight_bytes(&self, slot: &str, key: &str) -> Result<Vec<u8>, ExecError> {
+        self.blocks
+            .get(key)
+            .map(|b| (**b).clone())
+            .ok_or_else(|| ExecError::MissingWeight {
+                slot: slot.to_owned(),
+                key: key.to_owned(),
+            })
     }
 
     fn load_weight_readonly_arc(
         &self,
         _slot: &str,
-        _key: &str,
+        key: &str,
     ) -> Result<Option<Arc<dyn AsRef<[u8]> + Send + Sync>>, ExecError> {
-        Ok(Some(
-            Arc::clone(&self.chunk) as Arc<dyn AsRef<[u8]> + Send + Sync>
-        ))
+        Ok(self
+            .blocks
+            .get(key)
+            .map(|b| Arc::clone(b) as Arc<dyn AsRef<[u8]> + Send + Sync>))
     }
 }
 
@@ -4907,6 +5074,8 @@ fn case_10_pinned_dma_and_fence(
     is_cuda: bool,
 ) -> Result<CaseReceipt, String> {
     // 4 streamed blocks × 64 MiB ([4096, 8192] BF16) = 256 MiB total through 2×64 MiB PinnedDmaRing!
+    // Each block carries a DISTINCT non-zero BF16 pattern that is executed & read back to prove
+    // real uploaded contents landed intact on GPU without slot corruption (`GEMINI-NEXT-8` §7).
     let (in_f, out_f) = (8192usize, 4096usize);
     let chunk_bytes = out_f * in_f * 2; // 64 MiB
     let total_bytes = (chunk_bytes * 4) as u64; // 256 MiB
@@ -4931,16 +5100,63 @@ fn case_10_pinned_dma_and_fence(
     )
     .map_err(|e| e.to_string())?;
 
+    // Build 4 distinct non-zero 64 MiB BF16 weight matrices (period-8 across columns so exact F64
+    // verification is O(out_f * 8) while every single byte across 256 MiB is distinct per block!).
+    let x_lanes_f32: [f32; 8] =
+        std::array::from_fn(|l| bf16_roundtrip(&[0.001_f32 * ((l as f32) + 1.0)])[0]);
+    let mut x_vals = Vec::with_capacity(in_f);
+    for c in 0..in_f {
+        x_vals.push(x_lanes_f32[c % 8]);
+    }
+    let x_bytes = encode_f32_slice(&x_vals, DType::Bf16).map_err(|e| e.to_string())?;
+
+    let mut dma_blocks = BTreeMap::new();
+    let mut per_block_ref: Vec<Vec<f32>> = Vec::with_capacity(4);
+    let repeats = (in_f / 8) as f64;
+    let block_gains = [0.10_f32, -0.05_f32, 0.25_f32, 0.40_f32];
+    for (i, &gain) in block_gains.iter().enumerate() {
+        let mut raw = vec![0u8; chunk_bytes];
+        let mut row_ref = vec![0.0_f32; out_f];
+        for r in 0..out_f {
+            let base_v =
+                gain + ((r % 13) as f32 - 6.0) * 0.005 * if i % 2 == 0 { 1.0 } else { -1.0 };
+            let mut pat_bytes = [0u8; 16];
+            let mut lane_dot = 0.0_f64;
+            for l in 0..8usize {
+                let w_f32 = bf16_roundtrip(&[base_v * (((l + i) % 4 + 1) as f32 * 0.25)])[0];
+                lane_dot += f64::from(w_f32) * f64::from(x_lanes_f32[l]);
+                let enc = encode_f32_slice(&[w_f32], DType::Bf16).map_err(|e| e.to_string())?;
+                pat_bytes[l * 2] = enc[0];
+                pat_bytes[l * 2 + 1] = enc[1];
+            }
+            row_ref[r] = (lane_dot * repeats) as f32;
+            let row_slice = &mut raw[r * in_f * 2..(r + 1) * in_f * 2];
+            for chunk in row_slice.chunks_exact_mut(16) {
+                chunk.copy_from_slice(&pat_bytes);
+            }
+        }
+        per_block_ref.push(row_ref);
+        dma_blocks.insert(format!("blocks.{i}.w.weight"), Arc::new(raw));
+    }
+    let mut expected_sum = vec![0.0_f32; out_f];
+    for r in 0..out_f {
+        let mut acc = 0.0_f64;
+        for b_ref in &per_block_ref {
+            acc += f64::from(b_ref[r]);
+        }
+        expected_sum[r] = acc as f32;
+    }
+
     let mut backend = LiveExecBackend::new(Arc::clone(engine));
     backend.set_pinned_dma_config(PinnedDmaConfig::default());
-    let shared_chunk = Arc::new(vec![0x3Cu8; chunk_bytes]);
-    backend.bind_weight_source(Arc::new(PreloadedDmaSource {
-        chunk: shared_chunk,
-    }));
+    backend.bind_weight_source(Arc::new(PreloadedDmaSource { blocks: dma_blocks }));
 
+    let mut tracker = CompileTracker::default();
     // 140 MiB cap on 4×64 MiB blocks forces streaming (`FullDoubleBuffered`, pinned_prefix_blocks == 0)!
-    let ladder = compile_plan_for(&graph, &backend, &default_budget(140 << 20))
+    let ladder = tracker
+        .compile_plan(&graph, &backend, &default_budget(140 << 20))
         .map_err(|e| format!("dma plan: {e}"))?;
+    tracker.enter_ready();
     let plan = ladder
         .plans
         .iter()
@@ -5024,8 +5240,29 @@ fn case_10_pinned_dma_and_fence(
         ));
     }
 
-    // 3. Verify P0-3 fence retention across injected 2nd-slot launch failure, wrap-around, and cancel!
-    let fence_proof = verify_dma_ring_fence_retention_on_second_slot_failure()?;
+    // 3. End-to-end execution + readback verifying all 4 distinct 64 MiB streamed blocks landed
+    //    intact on GPU (no zero/constant buffer or aliased slot could pass!).
+    let exec_out = backend
+        .execute_plan_with_graph_capture(
+            &graph,
+            &plan,
+            &BTreeMap::from([(graph.inputs[0], x_bytes)]),
+        )
+        .map_err(|e| format!("dma content-verification exec failed: {e}"))?;
+    let got_sum = decode_f32_slice(&exec_out.outputs[&graph.outputs[0]], DType::Bf16)
+        .map_err(|e| e.to_string())?;
+    let d_contents = checked_diff_f32(&got_sum, &expected_sum)?;
+    if d_contents.max_abs_diff > 0.25 || d_contents.rel_l2_error > 0.02 {
+        return Err(format!(
+            "pinned DMA streamed block content verification failed: max={} rel={}",
+            d_contents.max_abs_diff, d_contents.rel_l2_error
+        ));
+    }
+    // Verify repeating any single block 4x would fail by > 1.0!
+    let wrong_block0_4x: Vec<f32> = per_block_ref[0].iter().map(|&v| v * 4.0).collect();
+    if checked_diff_f32(&got_sum, &wrong_block0_4x)?.max_abs_diff < 1.0 {
+        return Err("streamed blocks did not produce distinct per-block contributions".to_owned());
+    }
 
     let mut open_refusals = Vec::new();
     let status = if is_cuda {
@@ -5044,7 +5281,9 @@ fn case_10_pinned_dma_and_fence(
             "cpu_ref".to_owned()
         },
         kernels_used: vec!["cuMemcpyHtoDAsync".to_owned()],
-        reference: "PinnedDmaRing 128 MiB cap + fallback==0 + P0-3 fence retention".to_owned(),
+        reference:
+            "PinnedDmaRing 128 MiB cap + fallback==0 + distinct 4x64 MiB block content readback"
+                .to_owned(),
         result: serde_json::json!({
             "cold_prepare_and_warmup_ms": cold_ms,
             "steady_state_ms": steady_s * 1e3,
@@ -5053,20 +5292,21 @@ fn case_10_pinned_dma_and_fence(
             "fallback_bytes": fb_delta,
             "pinned_stage_peak_bytes": st.pinned_stage_peak_bytes,
             "stage_cap_128mib_honored": st.pinned_stage_peak_bytes <= MAX_PINNED_DMA_STAGE_BYTES as u64,
-            "fence_retention_proof": fence_proof,
+            "distinct_block_readback_diff": diff_json(d_contents),
         }),
         peak_vram_plan_bytes: plan.peak_total_vram_bytes,
         peak_vram_nvml_bytes: sample_nvml_process_bytes(engine),
         transfers_h2d_bytes: dma_delta,
-        transfers_d2h_bytes: 0,
+        transfers_d2h_bytes: exec_out.outputs[&graph.outputs[0]].len() as u64,
         captures: 0,
         replays: 0,
-        compiles_after_ready: 0,
-        allocations_since_ready: allocs_during,
+        compiles_after_ready: tracker.compiles_after_ready(),
+        allocations_since_ready: allocs_during.max(exec_out.allocations_during_run),
         open_refusals,
         detail: serde_json::json!({
             "residency_mode": format!("{:?}", plan.residency_mode),
             "uploaded_bytes_per_pass": total_bytes,
+            "distinct_non_zero_blocks_verified": 4,
         }),
         error: None,
     })
@@ -5400,6 +5640,7 @@ fn case_11_children_and_ipc(is_cuda: bool) -> Result<CaseReceipt, String> {
     let mut teardown_rounds = 0usize;
     let mut last_plan_vram = 0u64;
     let mut last_nvml = None;
+    let mut tracker = CompileTracker::default();
     for round in 1..=2 {
         let (eng, _) = open_engine(!is_cuda, is_cuda)?;
         let mut backend = LiveExecBackend::with_config(
@@ -5416,11 +5657,14 @@ fn case_11_children_and_ipc(is_cuda: bool) -> Result<CaseReceipt, String> {
             |ops, xs| ops.add(xs[0], xs[0]),
         )
         .map_err(|e| format!("teardown round {round} record: {e}"))?;
-        let plan = compile_plan_for(&graph, &backend, &default_budget(64 << 20))
+        tracker.exit_ready();
+        let plan = tracker
+            .compile_plan(&graph, &backend, &default_budget(64 << 20))
             .map_err(|e| format!("teardown round {round} plan: {e}"))?
             .primary()
             .ok_or("empty teardown plan")?
             .clone();
+        tracker.enter_ready();
         last_plan_vram = plan.peak_total_vram_bytes;
         let x_bytes = encode_f32_slice(&[1.5_f32; 16], DType::F32).map_err(|e| e.to_string())?;
         let _dev = backend
@@ -5482,7 +5726,7 @@ fn case_11_children_and_ipc(is_cuda: bool) -> Result<CaseReceipt, String> {
         transfers_d2h_bytes: 0,
         captures: 0,
         replays: 0,
-        compiles_after_ready: 0,
+        compiles_after_ready: tracker.compiles_after_ready(),
         allocations_since_ready: 0,
         open_refusals,
         detail: serde_json::json!({
@@ -5697,10 +5941,10 @@ fn case_12_ulysses_two_rank(
 
     #[cfg(feature = "cuda")]
     {
-        // Build sharp uneven-shard Q/K/V (`global_len = 13` valid tokens, padded input len = 14)
-        // with HUGE NONZERO poison values on token 13 (both pre-shard AND post-shard)!
+        // Build soft, non-saturating uneven-shard Q/K/V (`global_len = 13` valid tokens, padded
+        // input len = 14) with distinct per-head K/V and HUGE NONZERO poison on token 13!
         let (q_valid, k_valid, v_valid) =
-            make_sharp_sdpa_qkv(1, global_len, global_len, heads, heads, head_dim, 18.0);
+            make_soft_distinct_sdpa_qkv(1, global_len, global_len, heads, heads, head_dim, 2.2);
         let tok_elems = heads * head_dim;
         let mut q_full = q_valid.clone();
         q_full.extend(std::iter::repeat_n(40.0_f32, tok_elems));
@@ -5794,6 +6038,7 @@ fn case_12_ulysses_two_rank(
             plan_vram: u64,
             nvml_bytes: Option<u64>,
             allocs: u64,
+            compiles_after_ready: u64,
             topo_errors: Option<(String, String)>,
             poisoned_reuse_refused: bool,
         }
@@ -5852,11 +6097,14 @@ fn case_12_ulysses_two_rank(
                             head_dim,
                             true,
                         )?;
-                        let p2 = compile_plan_for(&g2, &be, &default_budget(256 << 20))
+                        let mut tracker = CompileTracker::default();
+                        let p2 = tracker
+                            .compile_plan(&g2, &be, &default_budget(256 << 20))
                             .map_err(|e| format!("rank {rank} plan: {e}"))?
                             .primary()
                             .ok_or("empty 2-rank plan")?
                             .clone();
+                        tracker.enter_ready();
                         let kernels = collect_kernels(&[&p2]);
                         let plan_vram = p2.peak_total_vram_bytes;
                         let in_map = BTreeMap::from([
@@ -5928,6 +6176,7 @@ fn case_12_ulysses_two_rank(
                             plan_vram,
                             nvml_bytes,
                             allocs: allocs.max(out_rec.allocations_during_run),
+                            compiles_after_ready: tracker.compiles_after_ready(),
                             topo_errors,
                             poisoned_reuse_refused,
                         })
@@ -5983,7 +6232,7 @@ fn case_12_ulysses_two_rank(
             transfers_d2h_bytes: 0,
             captures: 0,
             replays: 0,
-            compiles_after_ready: 0,
+            compiles_after_ready: r0.compiles_after_ready.max(r1.compiles_after_ready),
             allocations_since_ready: r0.allocs.max(r1.allocs),
             open_refusals: Vec::new(),
             detail: serde_json::json!({
@@ -6135,15 +6384,23 @@ fn main() {
         }
     }
 
-    // Smoke mode without CUDA MUST report `"status": "unqualified"` (NEVER `"passed"`!).
+    // Qualification honesty (`GEMINI-NEXT-8` §7): `qualified` MUST be `false` whenever ANY
+    // required case is skipped, unqualified, refused_expected, or failed (including `--ranks 1`
+    // or `--case` partial filters!).
+    let all_required_passed = is_cuda
+        && summary.failed == 0
+        && summary.unqualified == 0
+        && summary.skipped == 0
+        && summary.refused_expected == 0
+        && summary.passed == summary.total;
     let top_status = if summary.failed > 0 {
         "failed"
-    } else if !is_cuda || summary.unqualified > 0 {
-        "unqualified"
-    } else {
+    } else if all_required_passed {
         "passed"
+    } else {
+        "unqualified"
     };
-    let qualified = top_status == "passed";
+    let qualified = all_required_passed;
 
     let receipt = ConformanceReceipt {
         schema_version: "cr444.gpu_conformance.v1",

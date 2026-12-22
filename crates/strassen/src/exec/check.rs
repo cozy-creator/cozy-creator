@@ -271,7 +271,8 @@ fn check_no_overlap(
 type WeightIdentity = (String, String, u64, WeightEncoding);
 
 fn weight_identity(w: &WeightRef) -> WeightIdentity {
-    (w.slot.clone(), w.key.clone(), w.bytes, w.encoding)
+    let (slot, scoped_key) = w.scoped_cache_key();
+    (slot, scoped_key, w.bytes, w.encoding)
 }
 
 fn expected_value_bytes_for_pass(

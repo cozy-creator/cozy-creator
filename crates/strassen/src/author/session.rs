@@ -33,6 +33,10 @@ use crate::v1::engine::Engine;
 pub const DEFAULT_PLAN_CACHE_MAX_ENTRIES: usize = 64;
 /// Default maximum estimated host metadata bytes retained in [`AuthorSession`]'s plan cache (16 MiB).
 pub const DEFAULT_PLAN_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Default maximum `.reusable()` result entries retained in [`AuthorSession`]'s bounded cache (`A15`).
+pub const DEFAULT_REUSABLE_CACHE_MAX_ENTRIES: usize = 32;
+/// Default maximum payload bytes retained in [`AuthorSession`]'s `.reusable()` cache (128 MiB, `A15`).
+pub const DEFAULT_REUSABLE_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
 
 /// Read-only execution target summary recorded on a [`CompiledForward`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -276,11 +280,147 @@ impl BoundedPlanCache {
     }
 }
 
+/// Content-addressed key for engine-owned `.reusable()` cross-request result caching (`A15`, `cr-434` Q5).
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ReusableResultKey {
+    pub(crate) graph_fingerprint: GraphFingerprint,
+    pub(crate) input_lineage_digests: Vec<[u8; 32]>,
+    pub(crate) weight_source_id: u64,
+    pub(crate) weight_revision: u64,
+    pub(crate) adapter_digest: [u8; 32],
+}
+
+/// Bounded host-backed snapshot of `.reusable()` outputs preserving multi-output aliasing (`[y, y]`).
+#[derive(Debug, Clone)]
+pub(crate) struct ReusableCachedOutputs {
+    pub(crate) unique_outputs: Vec<(TensorDesc, Arc<Vec<u8>>)>,
+    pub(crate) output_alias_indices: Vec<usize>,
+}
+
+impl ReusableCachedOutputs {
+    fn total_bytes(&self) -> usize {
+        self.unique_outputs
+            .iter()
+            .map(|(_, b)| b.len())
+            .fold(0usize, usize::saturating_add)
+    }
+}
+
+struct BoundedReusableCache {
+    max_entries: usize,
+    max_bytes: usize,
+    current_bytes: usize,
+    access_seq: u64,
+    entries: HashMap<ReusableResultKey, (ReusableCachedOutputs, usize, u64)>,
+    lru: BTreeMap<u64, ReusableResultKey>,
+}
+
+impl BoundedReusableCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            max_entries,
+            max_bytes,
+            current_bytes: 0,
+            access_seq: 0,
+            entries: HashMap::new(),
+            lru: BTreeMap::new(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    fn current_bytes(&self) -> usize {
+        self.current_bytes
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        self.access_seq = self.access_seq.wrapping_add(1);
+        self.access_seq
+    }
+
+    fn remove_key(&mut self, key: &ReusableResultKey) -> bool {
+        let Some((_, bytes, seq)) = self.entries.remove(key) else {
+            return false;
+        };
+        self.lru.remove(&seq);
+        self.current_bytes = self.current_bytes.saturating_sub(bytes);
+        true
+    }
+
+    fn evict_oldest(&mut self) -> bool {
+        let Some((&oldest_seq, _)) = self.lru.iter().next() else {
+            return false;
+        };
+        if let Some(evicted_key) = self.lru.remove(&oldest_seq)
+            && let Some((_, bytes, _)) = self.entries.remove(&evicted_key)
+        {
+            self.current_bytes = self.current_bytes.saturating_sub(bytes);
+            return true;
+        }
+        false
+    }
+
+    fn get(&mut self, key: &ReusableResultKey) -> Option<ReusableCachedOutputs> {
+        let old_seq = self.entries.get(key)?.2;
+        let new_seq = self.next_seq();
+        self.lru.remove(&old_seq);
+        self.lru.insert(new_seq, key.clone());
+        let entry = self.entries.get_mut(key)?;
+        entry.2 = new_seq;
+        Some(entry.0.clone())
+    }
+
+    fn insert(&mut self, key: ReusableResultKey, val: ReusableCachedOutputs) {
+        let bytes = val.total_bytes();
+        if self.max_entries == 0 || self.max_bytes == 0 || bytes > self.max_bytes {
+            return;
+        }
+        self.remove_key(&key);
+        while self.entries.len() >= self.max_entries
+            || self.current_bytes.saturating_add(bytes) > self.max_bytes
+        {
+            if !self.evict_oldest() {
+                break;
+            }
+        }
+        let seq = self.next_seq();
+        self.current_bytes = self.current_bytes.saturating_add(bytes);
+        self.lru.insert(seq, key.clone());
+        self.entries.insert(key, (val, bytes, seq));
+    }
+
+    fn set_limits(&mut self, max_entries: usize, max_bytes: usize) {
+        self.max_entries = max_entries;
+        self.max_bytes = max_bytes;
+        if max_entries == 0 || max_bytes == 0 {
+            self.clear();
+            return;
+        }
+        while self.entries.len() > self.max_entries || self.current_bytes > self.max_bytes {
+            if !self.evict_oldest() {
+                break;
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.lru.clear();
+        self.current_bytes = 0;
+    }
+}
+
 /// Worker/host-owned execution session backing [`ComputeHost`] and [`crate::author::Request`].
 ///
-/// Reconciles bounded plan caching, `#5332` weight rebind invalidation, and single-loop
-/// `OomStepDownRunner` recovery into a single host authority without exposing `Engine`,
-/// `CudaExecBackend`, or `HardwareBudget` to ordinary model code.
+/// Reconciles bounded plan caching, `#5332` weight rebind invalidation, bounded `.reusable()`
+/// result caching (`A15`), and single-loop `OomStepDownRunner` recovery into a single host
+/// authority without exposing `Engine`, `CudaExecBackend`, or `HardwareBudget` to ordinary model
+/// code.
 pub struct AuthorSession {
     backend: CudaExecBackend,
     spec: RequestSpec,
@@ -290,6 +430,9 @@ pub struct AuthorSession {
     plan_cache: BoundedPlanCache,
     plan_cache_hits: u64,
     plan_cache_misses: u64,
+    reusable_cache: BoundedReusableCache,
+    reusable_cache_hits: u64,
+    reusable_cache_misses: u64,
     next_child_seq: u64,
 }
 
@@ -318,6 +461,12 @@ impl AuthorSession {
             ),
             plan_cache_hits: 0,
             plan_cache_misses: 0,
+            reusable_cache: BoundedReusableCache::new(
+                DEFAULT_REUSABLE_CACHE_MAX_ENTRIES,
+                DEFAULT_REUSABLE_CACHE_MAX_BYTES,
+            ),
+            reusable_cache_hits: 0,
+            reusable_cache_misses: 0,
             next_child_seq: 0,
         }
     }
@@ -374,6 +523,63 @@ impl AuthorSession {
     pub fn clear_plan_cache(&mut self) {
         self.plan_cache.clear();
     }
+    #[inline]
+    pub fn reusable_cache_entries(&self) -> usize {
+        self.reusable_cache.len()
+    }
+    #[inline]
+    pub fn reusable_cache_bytes(&self) -> usize {
+        self.reusable_cache.current_bytes()
+    }
+    #[inline]
+    pub fn reusable_cache_hits(&self) -> u64 {
+        self.reusable_cache_hits
+    }
+    #[inline]
+    pub fn reusable_cache_misses(&self) -> u64 {
+        self.reusable_cache_misses
+    }
+    pub fn set_reusable_cache_limits(&mut self, max_entries: usize, max_bytes: usize) {
+        self.reusable_cache.set_limits(max_entries, max_bytes);
+    }
+    pub fn clear_reusable_cache(&mut self) {
+        self.reusable_cache.clear();
+    }
+
+    pub(crate) fn reusable_weight_context(&mut self) -> (u64, u64, [u8; 32]) {
+        self.sync_store_if_mutated();
+        match self.weights.as_deref() {
+            Some(store) => (
+                store.source_id(),
+                store.revision(),
+                store.adapter_digest_bytes(),
+            ),
+            None => (0, 0, [0u8; 32]),
+        }
+    }
+
+    pub(crate) fn lookup_reusable_result(
+        &mut self,
+        key: &ReusableResultKey,
+    ) -> Option<ReusableCachedOutputs> {
+        self.sync_store_if_mutated();
+        if let Some(hit) = self.reusable_cache.get(key) {
+            self.reusable_cache_hits = self.reusable_cache_hits.saturating_add(1);
+            Some(hit)
+        } else {
+            self.reusable_cache_misses = self.reusable_cache_misses.saturating_add(1);
+            None
+        }
+    }
+
+    pub(crate) fn insert_reusable_result(
+        &mut self,
+        key: ReusableResultKey,
+        outputs: ReusableCachedOutputs,
+    ) {
+        self.sync_store_if_mutated();
+        self.reusable_cache.insert(key, outputs);
+    }
 
     pub fn import_tensor(
         &mut self,
@@ -396,6 +602,7 @@ impl AuthorSession {
     }
 
     pub fn invalidate_tensor_generation(&mut self) -> u64 {
+        self.reusable_cache.clear();
         self.backend.invalidate_tensor_generation()
     }
 
@@ -468,6 +675,9 @@ impl AuthorSession {
         if !same || rev != self.bound_store_revision {
             self.plan_cache.clear();
         }
+        if !same || rev != self.bound_store_revision || digest != self.bound_adapter_digest {
+            self.reusable_cache.clear();
+        }
         let cloned = Arc::clone(&store);
         self.backend.bind_weight_source(cloned);
         self.bound_store_revision = rev;
@@ -502,6 +712,7 @@ impl AuthorSession {
 
     /// Drain in-flight work and release ephemeral arena and staging buffers (also evicts pinned weights).
     pub fn drain_ephemeral(&mut self) {
+        self.reusable_cache.clear();
         self.backend.drain_and_release_ephemeral();
     }
 

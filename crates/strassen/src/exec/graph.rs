@@ -419,6 +419,11 @@ pub struct WeightRef {
     pub key: String,
     pub bytes: u64,
     pub encoding: WeightEncoding,
+    /// Optional per-use adapter subset recorded from `Ops::slot_with(role, &set)` (`A11`).
+    /// `None` applies all active adapters targeting `slot`; `Some(names)` applies ONLY matching
+    /// adapters for this weight use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter_subset: Option<Vec<String>>,
 }
 
 impl WeightRef {
@@ -433,6 +438,30 @@ impl WeightRef {
             key: key.into(),
             bytes,
             encoding,
+            adapter_subset: None,
+        }
+    }
+
+    /// Attach a canonicalized per-use adapter subset (`ops.slot_with`) to this weight reference.
+    pub fn with_adapter_subset(mut self, subset: Option<Vec<String>>) -> Self {
+        self.adapter_subset = subset.map(|mut names| {
+            names.sort();
+            names.dedup();
+            names
+        });
+        self
+    }
+
+    /// Canonical `(slot, scoped_key)` cache identity distinguishing full-slot weight uses
+    /// (`adapter_subset == None`) from subset-scoped `ops.slot_with` uses (`adapter_subset == Some`)
+    /// so both can coexist safely in one graph, pinned map, or staging slot (`A11`).
+    pub fn scoped_cache_key(&self) -> (String, String) {
+        match &self.adapter_subset {
+            None => (self.slot.clone(), self.key.clone()),
+            Some(names) => (
+                self.slot.clone(),
+                format!("{}::adapters[{}]", self.key, names.join(",")),
+            ),
         }
     }
 }
@@ -2027,6 +2056,13 @@ impl CanonicalHasher {
         self.write_str(&w.key);
         self.write_u64(w.bytes);
         self.write_str(w.encoding.as_str());
+        if let Some(ref subset) = w.adapter_subset {
+            self.write_u8(1);
+            self.write_usize(subset.len());
+            for name in subset {
+                self.write_str(name);
+            }
+        }
     }
 
     fn write_opt_weight(&mut self, w: Option<&WeightRef>) {
@@ -2969,16 +3005,14 @@ impl GraphBuilder {
             let weights: Vec<WeightRef> = op.weight_refs().into_iter().cloned().collect();
             if let Some(open) = self.open_blocks.last_mut() {
                 for w in weights {
-                    open.weights.entry((w.slot.clone(), w.key.clone())).or_insert(w);
+                    open.weights.entry(w.scoped_cache_key()).or_insert(w);
                 }
                 if !op.is_stripeable() {
                     open.is_stripeable = false;
                 }
             } else {
                 for w in weights {
-                    self.pinned_weights
-                        .entry((w.slot.clone(), w.key.clone()))
-                        .or_insert(w);
+                    self.pinned_weights.entry(w.scoped_cache_key()).or_insert(w);
                 }
             }
         }
@@ -3298,7 +3332,7 @@ impl GraphBuilder {
             .nodes
             .iter()
             .filter_map(|n| match &n.op {
-                OpKind::WeightH2D { weight, .. } => Some((weight.slot.clone(), weight.key.clone())),
+                OpKind::WeightH2D { weight, .. } => Some(weight.scoped_cache_key()),
                 _ => None,
             })
             .collect();

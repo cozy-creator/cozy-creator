@@ -9,8 +9,9 @@
 //!   and cross-store aliasing.
 //! - Every [`StateSlot`] mutation requires the consumed `expected_version`, and multi-slot
 //!   updates publish atomically through [`DeviceTensorStore::commit_state_group`].
-//! - No public host spill tier exists; missing or invalidated backing fails loudly with
-//!   [`ExecError::ValueLost`].
+//! - No public host spill tier exists; the planner-owned host-RAM tier (`Q1 Option-B`) is
+//!   strictly crate-private, `varena::PinnedHostBudget`-governed, and performs zero disk I/O.
+//!   Missing or invalidated backing fails loudly with [`ExecError::ValueLost`].
 
 #![forbid(unsafe_code)]
 
@@ -230,12 +231,13 @@ pub(crate) fn compute_write_slice_runs(
     }
     let rank = base_shape.len();
     for a in 0..rank {
-        let end = axis_starts[a]
-            .checked_add(update_shape[a])
-            .ok_or_else(|| ExecError::Backend {
-                context: context.to_owned(),
-                detail: format!("write_slice axis {a} offset overflow"),
-            })?;
+        let end =
+            axis_starts[a]
+                .checked_add(update_shape[a])
+                .ok_or_else(|| ExecError::Backend {
+                    context: context.to_owned(),
+                    detail: format!("write_slice axis {a} offset overflow"),
+                })?;
         if end > base_shape[a] {
             return Err(ExecError::Backend {
                 context: context.to_owned(),
@@ -294,10 +296,45 @@ pub(crate) fn compute_write_slice_runs(
     Ok(runs)
 }
 
+/// Two-phase transactional run applier (`A15`):
+/// 1. Saves EVERY overwritten run into the undo buffer BEFORE modifying any destination bytes.
+/// 2. Applies each run; if run `idx` returns `Err`, immediately restores runs `0..=idx` in reverse
+///    order from the saved undo buffer before returning the original `Err`.
+fn apply_write_slice_runs_transactional<C, E>(
+    ctx: &mut C,
+    runs: &[(usize, usize, usize)],
+    mut save_run: impl FnMut(&mut C, usize, usize, usize, usize) -> Result<(), E>,
+    mut apply_run: impl FnMut(&mut C, usize, usize, usize, usize) -> Result<(), E>,
+    mut restore_run: impl FnMut(&mut C, usize, usize, usize) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut cursor = 0usize;
+    let mut saved_offsets = Vec::with_capacity(runs.len());
+    for (idx, &(dst_off, _, len)) in runs.iter().enumerate() {
+        save_run(ctx, idx, cursor, dst_off, len)?;
+        saved_offsets.push((dst_off, cursor, len));
+        cursor += len;
+    }
+    for (idx, &(dst_off, src_off, len)) in runs.iter().enumerate() {
+        if let Err(err) = apply_run(ctx, idx, dst_off, src_off, len) {
+            for &(r_dst, r_undo, r_len) in saved_offsets[..=idx].iter().rev() {
+                let _ = restore_run(ctx, r_dst, r_undo, r_len);
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
 enum TensorBacking {
     #[cfg(feature = "cuda")]
     CudaDevice(DeviceBuf),
     CpuResident(Arc<Vec<u8>>),
+    /// Planner-owned host-RAM tier (`Q1 Option-B`): strictly crate-private, charged against
+    /// `varena::PinnedHostBudget`, zero disk I/O.
+    HostRamTier {
+        bytes: Arc<Vec<u8>>,
+        _budget_reservation: varena::PinnedHostReservation,
+    },
 }
 
 struct TensorEntry {
@@ -305,20 +342,25 @@ struct TensorEntry {
     desc: TensorDesc,
     byte_len: u64,
     refcount: usize,
+    touch_seq: u64,
     backing: TensorBacking,
 }
 
 /// Runtime-owned store for device-resident immutable tensors, generation fencing
-/// (`ExecError::ValueLost`), alias refcounting, and atomic versioned `StateSlot` commits.
+/// (`ExecError::ValueLost`), alias refcounting, planner-owned host-RAM tiering (`Q1 Option-B`),
+/// and atomic versioned `StateSlot` commits.
 pub struct DeviceTensorStore {
     store_id: u64,
     device_ordinal: Option<usize>,
     generation: u64,
     next_tensor_id: u64,
     next_state_id: u64,
+    touch_seq: u64,
     entries: BTreeMap<u64, TensorEntry>,
     states: BTreeMap<StateSlotId, StateSlot>,
     resident_tensor_bytes: u64,
+    host_ram_tier_bytes: u64,
+    host_ram_budget: Arc<varena::PinnedHostBudget>,
 }
 
 impl Default for DeviceTensorStore {
@@ -333,16 +375,34 @@ impl DeviceTensorStore {
     }
 
     pub fn with_device_ordinal(device_ordinal: Option<usize>) -> Self {
+        Self::with_host_ram_budget(
+            device_ordinal,
+            Arc::clone(varena::global_pinned_host_budget()),
+        )
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn with_host_ram_budget(
+        device_ordinal: Option<usize>,
+        host_ram_budget: Arc<varena::PinnedHostBudget>,
+    ) -> Self {
         Self {
             store_id: next_store_id(),
             device_ordinal,
             generation: 1,
             next_tensor_id: 1,
             next_state_id: 1,
+            touch_seq: 0,
             entries: BTreeMap::new(),
             states: BTreeMap::new(),
             resident_tensor_bytes: 0,
+            host_ram_tier_bytes: 0,
+            host_ram_budget,
         }
+    }
+
+    pub(crate) fn set_host_ram_budget(&mut self, budget: Arc<varena::PinnedHostBudget>) {
+        self.host_ram_budget = budget;
     }
 
     #[inline]
@@ -364,6 +424,22 @@ impl DeviceTensorStore {
     #[inline]
     pub fn resident_tensor_bytes(&self) -> u64 {
         self.resident_tensor_bytes
+    }
+    #[inline]
+    pub fn host_ram_tier_bytes(&self) -> u64 {
+        self.host_ram_tier_bytes
+    }
+    #[inline]
+    pub fn host_ram_tier_tensor_count(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|e| matches!(e.backing, TensorBacking::HostRamTier { .. }))
+            .count()
+    }
+
+    fn next_touch(&mut self) -> u64 {
+        self.touch_seq = self.touch_seq.saturating_add(1);
+        self.touch_seq
     }
 
     fn value_lost(&self, tensor_id: u64, handle_generation: u64, reason: String) -> ExecError {
@@ -397,6 +473,8 @@ impl DeviceTensorStore {
         }
         let id = self.next_tensor_id;
         self.next_tensor_id = self.next_tensor_id.saturating_add(1);
+        let touch_seq = self.next_touch();
+        let is_host_tier = matches!(backing, TensorBacking::HostRamTier { .. });
         let handle = DeviceTensorId {
             store_id: self.store_id,
             device_ordinal: self.device_ordinal,
@@ -412,10 +490,15 @@ impl DeviceTensorStore {
                 desc,
                 byte_len: declared,
                 refcount: 1,
+                touch_seq,
                 backing,
             },
         );
-        self.resident_tensor_bytes = self.resident_tensor_bytes.saturating_add(declared);
+        if is_host_tier {
+            self.host_ram_tier_bytes = self.host_ram_tier_bytes.saturating_add(declared);
+        } else {
+            self.resident_tensor_bytes = self.resident_tensor_bytes.saturating_add(declared);
+        }
         Ok(handle)
     }
 
@@ -574,7 +657,283 @@ impl DeviceTensorStore {
         )
     }
 
-    /// Borrow resident CPU bytes directly (zero host spill restore).
+    /// Insert bytes directly into the planner-owned, `PinnedHostBudget`-charged host-RAM tier
+    /// (`Q1 Option-B`, crate-private, zero disk I/O).
+    pub(crate) fn insert_host_ram_tier(
+        &mut self,
+        desc: TensorDesc,
+        bytes: Vec<u8>,
+    ) -> Result<DeviceTensorId, ExecError> {
+        let len = bytes.len();
+        let res = self
+            .host_ram_budget
+            .try_reserve(len)
+            .ok_or_else(|| ExecError::OutOfMemory {
+                location: "host_ram_tier_insert".to_owned(),
+                requested_bytes: len as u64,
+                available_bytes: self.host_ram_budget.remaining_bytes() as u64,
+            })?;
+        self.insert_resident(
+            desc,
+            len as u64,
+            TensorBacking::HostRamTier {
+                bytes: Arc::new(bytes),
+                _budget_reservation: res,
+            },
+            "insert_host_ram_tier",
+        )
+    }
+
+    /// Borrow bytes directly from the planner-owned host-RAM tier if `handle` currently resides
+    /// there, or `Ok(None)` if `handle` is resident on device/CPU (`Q1 Option-B`).
+    pub(crate) fn read_host_ram_tier(
+        &self,
+        handle: &DeviceTensorId,
+        expected_desc: &TensorDesc,
+    ) -> Result<Option<Arc<Vec<u8>>>, ExecError> {
+        let exp = expected_desc
+            .byte_len()
+            .map_err(|e| ExecError::InvalidTensorBinding {
+                context: "read_host_ram_tier".to_owned(),
+                detail: e.to_string(),
+            })?;
+        self.validate_handle(handle, Some(expected_desc), Some(exp), "read_host_ram_tier")?;
+        let entry = self.entries.get(&handle.id).expect("validated");
+        match &entry.backing {
+            TensorBacking::HostRamTier { bytes, .. } => Ok(Some(Arc::clone(bytes))),
+            _ => Ok(None),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_in_host_ram_tier(&self, handle: &DeviceTensorId) -> Result<bool, ExecError> {
+        let entry = self.lookup_entry(handle, "is_in_host_ram_tier")?;
+        Ok(matches!(entry.backing, TensorBacking::HostRamTier { .. }))
+    }
+
+    pub(crate) fn touch_handle(&mut self, handle: &DeviceTensorId) {
+        let seq = self.next_touch();
+        if let Some(entry) = self.entries.get_mut(&handle.id)
+            && entry.generation == handle.generation
+        {
+            entry.touch_seq = seq;
+        }
+    }
+
+    /// Return coldest (LRU) currently device-resident handles covering at least `target_bytes`,
+    /// preferring tensors NOT in `protected_ids` first (`Q1 Option-B`).
+    pub(crate) fn evict_lru_to_host_ram_candidates(
+        &self,
+        target_bytes: u64,
+        protected_ids: &BTreeSet<u64>,
+    ) -> Vec<DeviceTensorId> {
+        if target_bytes == 0 {
+            return Vec::new();
+        }
+        let mut cold: Vec<(bool, u64, u64, DeviceTensorId)> = self
+            .entries
+            .iter()
+            .filter_map(|(&id, e)| {
+                if matches!(e.backing, TensorBacking::HostRamTier { .. }) || e.byte_len == 0 {
+                    return None;
+                }
+                let is_protected = protected_ids.contains(&id);
+                let handle = DeviceTensorId {
+                    store_id: self.store_id,
+                    device_ordinal: self.device_ordinal,
+                    id,
+                    generation: e.generation,
+                    desc: e.desc.clone(),
+                    byte_len: e.byte_len,
+                };
+                Some((is_protected, e.touch_seq, id, handle))
+            })
+            .collect();
+        // Evict non-protected coldest tensors first; fall back to protected inputs only if still
+        // needed (host-RAM-tier inputs stream directly into the pre-allocated arena via H2D).
+        cold.sort_by_key(|&(prot, seq, id, _)| (prot, seq, id));
+        let mut picked = Vec::new();
+        let mut acc = 0u64;
+        for (_, _, _, handle) in cold {
+            if acc >= target_bytes {
+                break;
+            }
+            acc = acc.saturating_add(handle.byte_len);
+            picked.push(handle);
+        }
+        picked
+    }
+
+    /// Planner-owned eviction from CPU-resident backing into the `PinnedHostBudget`-charged
+    /// host-RAM tier (`Q1 Option-B`, crate-private, zero disk I/O).
+    pub(crate) fn evict_to_host_ram_cpu(
+        &mut self,
+        handle: &DeviceTensorId,
+    ) -> Result<u64, ExecError> {
+        self.validate_handle(handle, None, None, "evict_to_host_ram_cpu")?;
+        let byte_len = self.entries[&handle.id].byte_len;
+        if matches!(
+            self.entries[&handle.id].backing,
+            TensorBacking::HostRamTier { .. }
+        ) {
+            return Ok(0);
+        }
+        let len = usize::try_from(byte_len).map_err(|_| ExecError::Backend {
+            context: "evict_to_host_ram_cpu".to_owned(),
+            detail: "tensor length exceeds usize".to_owned(),
+        })?;
+        let res = self
+            .host_ram_budget
+            .try_reserve(len)
+            .ok_or_else(|| ExecError::OutOfMemory {
+                location: "evict_to_host_ram_cpu".to_owned(),
+                requested_bytes: byte_len,
+                available_bytes: self.host_ram_budget.remaining_bytes() as u64,
+            })?;
+        let entry = self.entries.get_mut(&handle.id).expect("validated");
+        let bytes = match &entry.backing {
+            TensorBacking::CpuResident(arc) => Arc::clone(arc),
+            TensorBacking::HostRamTier { .. } => return Ok(0),
+            #[cfg(feature = "cuda")]
+            TensorBacking::CudaDevice(_) => {
+                return Err(ExecError::Backend {
+                    context: "evict_to_host_ram_cpu".to_owned(),
+                    detail: "CUDA device tensor requires evict_to_host_ram_cuda".to_owned(),
+                });
+            }
+        };
+        entry.backing = TensorBacking::HostRamTier {
+            bytes,
+            _budget_reservation: res,
+        };
+        self.resident_tensor_bytes = self.resident_tensor_bytes.saturating_sub(byte_len);
+        self.host_ram_tier_bytes = self.host_ram_tier_bytes.saturating_add(byte_len);
+        Ok(byte_len)
+    }
+
+    /// Planner-owned restore from the `PinnedHostBudget`-charged host-RAM tier back to
+    /// CPU-resident backing (`Q1 Option-B`, crate-private, zero disk I/O).
+    #[allow(dead_code)]
+    pub(crate) fn restore_from_host_ram_cpu(
+        &mut self,
+        handle: &DeviceTensorId,
+    ) -> Result<u64, ExecError> {
+        self.validate_handle(handle, None, None, "restore_from_host_ram_cpu")?;
+        let byte_len = self.entries[&handle.id].byte_len;
+        let bytes = match &self.entries[&handle.id].backing {
+            TensorBacking::HostRamTier { bytes, .. } => Arc::clone(bytes),
+            TensorBacking::CpuResident(_) => return Ok(0),
+            #[cfg(feature = "cuda")]
+            TensorBacking::CudaDevice(_) => return Ok(0),
+        };
+        let seq = self.next_touch();
+        let entry = self.entries.get_mut(&handle.id).expect("validated");
+        // Replacing `backing` drops `_budget_reservation`, crediting `host_ram_budget` immediately.
+        entry.backing = TensorBacking::CpuResident(bytes);
+        entry.touch_seq = seq;
+        self.host_ram_tier_bytes = self.host_ram_tier_bytes.saturating_sub(byte_len);
+        self.resident_tensor_bytes = self.resident_tensor_bytes.saturating_add(byte_len);
+        Ok(byte_len)
+    }
+
+    /// Planner-owned eviction from CUDA VRAM into the `PinnedHostBudget`-charged host-RAM tier
+    /// (`Q1 Option-B`, crate-private, zero disk I/O).
+    #[cfg(feature = "cuda")]
+    pub(crate) fn evict_to_host_ram_cuda(
+        &mut self,
+        cuda: &CudaEngineInner,
+        handle: &DeviceTensorId,
+    ) -> Result<u64, ExecError> {
+        self.validate_handle(handle, None, None, "evict_to_host_ram_cuda")?;
+        let byte_len = self.entries[&handle.id].byte_len;
+        if matches!(
+            self.entries[&handle.id].backing,
+            TensorBacking::HostRamTier { .. }
+        ) {
+            return Ok(0);
+        }
+        let len = usize::try_from(byte_len).map_err(|_| ExecError::Backend {
+            context: "evict_to_host_ram_cuda".to_owned(),
+            detail: "tensor length exceeds usize".to_owned(),
+        })?;
+        let res = self
+            .host_ram_budget
+            .try_reserve(len)
+            .ok_or_else(|| ExecError::OutOfMemory {
+                location: "evict_to_host_ram_cuda".to_owned(),
+                requested_bytes: byte_len,
+                available_bytes: self.host_ram_budget.remaining_bytes() as u64,
+            })?;
+        let mut host_bytes = vec![0u8; len];
+        {
+            let entry = self.entries.get(&handle.id).expect("validated");
+            match &entry.backing {
+                TensorBacking::CudaDevice(buf) => {
+                    if !host_bytes.is_empty() {
+                        buf.download_sync(&mut host_bytes, cuda.compute_stream())
+                            .map_err(|e| {
+                                map_cuda_store_err("evict_to_host_ram_cuda_dtoh", byte_len, e)
+                            })?;
+                    }
+                }
+                TensorBacking::CpuResident(arc) => {
+                    host_bytes.copy_from_slice(arc);
+                }
+                TensorBacking::HostRamTier { .. } => return Ok(0),
+            }
+        }
+        let entry = self.entries.get_mut(&handle.id).expect("validated");
+        // Dropping the prior `CudaDevice(DeviceBuf)` immediately releases GPU VRAM.
+        entry.backing = TensorBacking::HostRamTier {
+            bytes: Arc::new(host_bytes),
+            _budget_reservation: res,
+        };
+        self.resident_tensor_bytes = self.resident_tensor_bytes.saturating_sub(byte_len);
+        self.host_ram_tier_bytes = self.host_ram_tier_bytes.saturating_add(byte_len);
+        Ok(byte_len)
+    }
+
+    /// Planner-owned restore from the `PinnedHostBudget`-charged host-RAM tier back into CUDA
+    /// VRAM (`Q1 Option-B`, crate-private, zero disk I/O).
+    #[cfg(feature = "cuda")]
+    #[allow(dead_code)]
+    pub(crate) fn restore_from_host_ram_cuda(
+        &mut self,
+        cuda: &CudaEngineInner,
+        handle: &DeviceTensorId,
+    ) -> Result<u64, ExecError> {
+        self.validate_handle(handle, None, None, "restore_from_host_ram_cuda")?;
+        let byte_len = self.entries[&handle.id].byte_len;
+        let bytes = match &self.entries[&handle.id].backing {
+            TensorBacking::HostRamTier { bytes, .. } => Arc::clone(bytes),
+            TensorBacking::CudaDevice(_) | TensorBacking::CpuResident(_) => return Ok(0),
+        };
+        let alloc_len = if bytes.is_empty() {
+            0
+        } else {
+            bytes.len().max(256)
+        };
+        let buf = DeviceBuf::alloc_on_stream(
+            cuda.driver_arc(),
+            cuda.device(),
+            alloc_len,
+            cuda.compute_stream(),
+        )
+        .map_err(|e| map_cuda_store_err("restore_from_host_ram_cuda_alloc", alloc_len as u64, e))?;
+        if !bytes.is_empty() {
+            buf.upload_sync(&bytes, cuda.compute_stream())
+                .map_err(|e| map_cuda_store_err("restore_from_host_ram_cuda_h2d", byte_len, e))?;
+        }
+        let seq = self.next_touch();
+        let entry = self.entries.get_mut(&handle.id).expect("validated");
+        entry.backing = TensorBacking::CudaDevice(buf);
+        entry.touch_seq = seq;
+        self.host_ram_tier_bytes = self.host_ram_tier_bytes.saturating_sub(byte_len);
+        self.resident_tensor_bytes = self.resident_tensor_bytes.saturating_add(byte_len);
+        Ok(byte_len)
+    }
+
+    /// Borrow resident CPU (or planner host-RAM-tier) bytes directly.
     pub fn read_cpu_resident(
         &self,
         handle: &DeviceTensorId,
@@ -590,6 +949,7 @@ impl DeviceTensorStore {
         let entry = self.entries.get(&handle.id).expect("validated");
         match &entry.backing {
             TensorBacking::CpuResident(arc) => Ok(Arc::clone(arc)),
+            TensorBacking::HostRamTier { bytes, .. } => Ok(Arc::clone(bytes)),
             #[cfg(feature = "cuda")]
             TensorBacking::CudaDevice(_) => Err(ExecError::Backend {
                 context: "read_cpu_resident".to_owned(),
@@ -625,6 +985,10 @@ impl DeviceTensorStore {
                 }
                 Ok(expected_len as u64)
             }
+            TensorBacking::HostRamTier { .. } => Err(ExecError::Backend {
+                context: "copy_to_cuda_arena".to_owned(),
+                detail: "HostRamTier tensor must stream through arena.upload_at_sync".to_owned(),
+            }),
             TensorBacking::CpuResident(_) => Err(ExecError::Unsupported {
                 context: "copy_to_cuda_arena".to_owned(),
                 detail: "CPU-resident tensor cannot be consumed on CUDA path without host import"
@@ -637,6 +1001,7 @@ impl DeviceTensorStore {
         let entry = self.lookup_entry(handle, "readback_tensor")?;
         match &entry.backing {
             TensorBacking::CpuResident(arc) => Ok((arc.as_ref().clone(), true)),
+            TensorBacking::HostRamTier { bytes, .. } => Ok((bytes.as_ref().clone(), false)),
             #[cfg(feature = "cuda")]
             TensorBacking::CudaDevice(_) => Err(ExecError::Backend {
                 context: "readback_cpu".to_owned(),
@@ -665,6 +1030,7 @@ impl DeviceTensorStore {
                 }
                 Ok((out, true))
             }
+            TensorBacking::HostRamTier { bytes, .. } => Ok((bytes.as_ref().clone(), false)),
             TensorBacking::CpuResident(arc) => Ok((arc.as_ref().clone(), true)),
         }
     }
@@ -692,8 +1058,13 @@ impl DeviceTensorStore {
         if remaining == 0
             && let Some(removed) = self.entries.remove(&handle.id)
         {
-            self.resident_tensor_bytes =
-                self.resident_tensor_bytes.saturating_sub(removed.byte_len);
+            if matches!(removed.backing, TensorBacking::HostRamTier { .. }) {
+                self.host_ram_tier_bytes =
+                    self.host_ram_tier_bytes.saturating_sub(removed.byte_len);
+            } else {
+                self.resident_tensor_bytes =
+                    self.resident_tensor_bytes.saturating_sub(removed.byte_len);
+            }
         }
         Ok(remaining)
     }
@@ -703,6 +1074,7 @@ impl DeviceTensorStore {
         self.entries.clear();
         self.states.clear();
         self.resident_tensor_bytes = 0;
+        self.host_ram_tier_bytes = 0;
         self.generation
     }
 
@@ -881,10 +1253,15 @@ impl DeviceTensorStore {
             prior.current.desc.dtype.byte_size(),
             "in_place_write_slice_cpu",
         )?;
-        let update_bytes = self.read_cpu_resident(update, &update.desc)?;
+        let update_bytes = {
+            let upd_entry = self.lookup_entry(update, "in_place_write_slice_cpu")?;
+            match &upd_entry.backing {
+                TensorBacking::CpuResident(arc) => Arc::clone(arc),
+                _ => return Ok(None),
+            }
+        };
 
         let entry = self.entries.get_mut(&prior.current.id).expect("validated");
-        #[allow(irrefutable_let_patterns)]
         let TensorBacking::CpuResident(ref mut arc) = entry.backing else {
             return Ok(None);
         };
@@ -893,13 +1270,56 @@ impl DeviceTensorStore {
         };
         let total_undo: usize = runs.iter().map(|&(_, _, len)| len).sum();
         let mut saved = vec![0u8; total_undo];
-        let mut cursor = 0usize;
-        for &(dst_off, src_off, len) in &runs {
-            saved[cursor..cursor + len].copy_from_slice(&base_mut[dst_off..dst_off + len]);
-            base_mut[dst_off..dst_off + len]
-                .copy_from_slice(&update_bytes[src_off..src_off + len]);
-            cursor += len;
-        }
+        let mut copy_ctx = (&mut *base_mut, &mut saved);
+        apply_write_slice_runs_transactional(
+            &mut copy_ctx,
+            &runs,
+            |(base, undo), _, undo_off, dst_off, len| {
+                let src = base
+                    .get(dst_off..dst_off + len)
+                    .ok_or_else(|| ExecError::Backend {
+                        context: "in_place_write_slice_cpu_save".to_owned(),
+                        detail: format!(
+                            "destination range {dst_off}..{} out of bounds (len={})",
+                            dst_off + len,
+                            base.len()
+                        ),
+                    })?;
+                undo[undo_off..undo_off + len].copy_from_slice(src);
+                Ok(())
+            },
+            |(base, _), _, dst_off, src_off, len| {
+                let src =
+                    update_bytes
+                        .get(src_off..src_off + len)
+                        .ok_or_else(|| ExecError::Backend {
+                            context: "in_place_write_slice_cpu_apply".to_owned(),
+                            detail: format!(
+                                "update range {src_off}..{} out of bounds (len={})",
+                                src_off + len,
+                                update_bytes.len()
+                            ),
+                        })?;
+                let dst =
+                    base.get_mut(dst_off..dst_off + len)
+                        .ok_or_else(|| ExecError::Backend {
+                            context: "in_place_write_slice_cpu_apply".to_owned(),
+                            detail: format!(
+                                "destination range {dst_off}..{} out of bounds (len={})",
+                                dst_off + len,
+                                base.len()
+                            ),
+                        })?;
+                dst.copy_from_slice(src);
+                Ok(())
+            },
+            |(base, undo), dst_off, undo_off, len| {
+                if let Some(dst) = base.get_mut(dst_off..dst_off + len) {
+                    dst.copy_from_slice(&undo[undo_off..undo_off + len]);
+                }
+                Ok(())
+            },
+        )?;
         Ok(Some(SliceUndoRegion {
             slot_id,
             target: prior.current,
@@ -917,7 +1337,6 @@ impl DeviceTensorStore {
         };
         self.validate_handle(&undo.target, None, None, "restore_undo_region_cpu")?;
         let entry = self.entries.get_mut(&undo.target.id).expect("validated");
-        #[allow(irrefutable_let_patterns)]
         let TensorBacking::CpuResident(ref mut arc) = entry.backing else {
             return Err(ExecError::Backend {
                 context: "restore_undo_region_cpu".to_owned(),
@@ -934,8 +1353,9 @@ impl DeviceTensorStore {
     }
 
     /// CUDA counterpart of [`Self::in_place_write_slice_cpu`]: allocates undo scratch sized ONLY
-    /// to `update.byte_len()`, saves the overwritten region, and copies `update` directly into
-    /// the resident device buffer.
+    /// to `update.byte_len()`, saves ALL overwritten runs before mutating any destination run,
+    /// and immediately restores any already-written runs from `undo_buf` if a copy/driver error
+    /// occurs halfway through writing runs (`A15`).
     #[cfg(feature = "cuda")]
     pub(crate) fn in_place_write_slice_cuda(
         &mut self,
@@ -999,14 +1419,26 @@ impl DeviceTensorStore {
             cuda.compute_stream(),
         )
         .map_err(|e| map_cuda_store_err("in_place_write_slice_undo_alloc", alloc_len as u64, e))?;
-        let mut cursor = 0u64;
-        for &(dst_off, src_off, len) in &runs {
-            cuda.dtod_async(undo_buf.ptr() + cursor, base_ptr + dst_off as u64, len)
-                .map_err(|e| map_cuda_store_err("in_place_write_slice_save_undo", len as u64, e))?;
-            cuda.dtod_async(base_ptr + dst_off as u64, upd_ptr + src_off as u64, len)
-                .map_err(|e| map_cuda_store_err("in_place_write_slice_apply", len as u64, e))?;
-            cursor += len as u64;
-        }
+        let undo_ptr = undo_buf.ptr();
+        let mut unit_ctx = ();
+        apply_write_slice_runs_transactional(
+            &mut unit_ctx,
+            &runs,
+            |(), _, undo_off, dst_off, len| {
+                cuda.dtod_async(undo_ptr + undo_off as u64, base_ptr + dst_off as u64, len)
+                    .map_err(|e| {
+                        map_cuda_store_err("in_place_write_slice_save_undo", len as u64, e)
+                    })
+            },
+            |(), _, dst_off, src_off, len| {
+                cuda.dtod_async(base_ptr + dst_off as u64, upd_ptr + src_off as u64, len)
+                    .map_err(|e| map_cuda_store_err("in_place_write_slice_apply", len as u64, e))
+            },
+            |(), dst_off, undo_off, len| {
+                cuda.dtod_async(base_ptr + dst_off as u64, undo_ptr + undo_off as u64, len)
+                    .map_err(|e| map_cuda_store_err("in_place_write_slice_rollback", len as u64, e))
+            },
+        )?;
         Ok(Some(SliceUndoRegion {
             slot_id,
             target: prior.current,
@@ -1384,5 +1816,102 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn mid_write_slice_driver_error_restores_already_written_runs_atomically() {
+        // A15: 3-run strided write where run 1 fails mid-apply -> run 0 MUST be restored!
+        let mut dst = vec![10u8, 11, 20, 21, 30, 31, 40, 41, 50, 51, 60, 61];
+        let original = dst.clone();
+        let upd = vec![99u8, 98, 97, 96, 95, 94];
+        let runs = vec![(0usize, 0usize, 2usize), (4, 2, 2), (8, 4, 2)];
+        let mut undo = vec![0u8; 6];
+        let mut ctx = (&mut dst, &mut undo);
+
+        let err = apply_write_slice_runs_transactional(
+            &mut ctx,
+            &runs,
+            |(base, u), _, undo_off, dst_off, len| {
+                u[undo_off..undo_off + len].copy_from_slice(&base[dst_off..dst_off + len]);
+                Ok::<(), &'static str>(())
+            },
+            |(base, _), idx, dst_off, src_off, len| {
+                if idx == 1 {
+                    // Simulate partial corruption/error on run 1 after run 0 succeeded.
+                    base[dst_off] = 0xEE;
+                    return Err("injected mid-write driver error on run 1");
+                }
+                base[dst_off..dst_off + len].copy_from_slice(&upd[src_off..src_off + len]);
+                Ok(())
+            },
+            |(base, u), dst_off, undo_off, len| {
+                base[dst_off..dst_off + len].copy_from_slice(&u[undo_off..undo_off + len]);
+                Ok(())
+            },
+        )
+        .expect_err("mid-write failure must propagate Err");
+        assert_eq!(err, "injected mid-write driver error on run 1");
+        assert_eq!(
+            dst, original,
+            "all already-written runs must be restored identically on mid-write error"
+        );
+    }
+
+    #[test]
+    fn planner_host_ram_tier_evict_restore_and_budget_accounting() {
+        let budget = varena::PinnedHostBudget::with_limit(32);
+        let mut store = DeviceTensorStore::with_host_ram_budget(None, Arc::clone(&budget));
+        let desc = TensorDesc::contiguous([4], DType::F32); // 16 B
+        let a = store
+            .insert_cpu_resident(desc.clone(), f32_bytes(&[1.0, 2.0, 3.0, 4.0]))
+            .unwrap();
+        let b = store
+            .insert_cpu_resident(desc.clone(), f32_bytes(&[5.0, 6.0, 7.0, 8.0]))
+            .unwrap();
+        let c = store
+            .insert_cpu_resident(desc.clone(), f32_bytes(&[9.0, 10.0, 11.0, 12.0]))
+            .unwrap();
+        assert_eq!(store.resident_tensor_bytes(), 48);
+        assert_eq!(store.host_ram_tier_bytes(), 0);
+        assert_eq!(budget.used_bytes(), 0);
+
+        // Touch `a` so `b` is coldest (LRU) and evicted first.
+        store.touch_handle(&a);
+        let candidates = store.evict_lru_to_host_ram_candidates(16, &BTreeSet::new());
+        assert_eq!(candidates, vec![b.clone()]);
+
+        assert_eq!(store.evict_to_host_ram_cpu(&b).unwrap(), 16);
+        assert_eq!(store.evict_to_host_ram_cpu(&c).unwrap(), 16);
+        assert_eq!(store.resident_tensor_bytes(), 16);
+        assert_eq!(store.host_ram_tier_bytes(), 32);
+        assert_eq!(store.host_ram_tier_tensor_count(), 2);
+        assert_eq!(budget.used_bytes(), 32);
+        assert!(store.is_in_host_ram_tier(&b).unwrap());
+        assert_eq!(
+            store.readback_cpu(&b).unwrap(),
+            (f32_bytes(&[5.0, 6.0, 7.0, 8.0]), false)
+        );
+
+        // Budget is now full (32/32 B) -> evicting `a` refuses honestly with OutOfMemory!
+        assert!(matches!(
+            store.evict_to_host_ram_cpu(&a),
+            Err(ExecError::OutOfMemory { .. })
+        ));
+
+        // Restoring `b` returns it to resident storage and immediately credits HostMemoryBudget!
+        assert_eq!(store.restore_from_host_ram_cpu(&b).unwrap(), 16);
+        assert_eq!(budget.used_bytes(), 16);
+        assert_eq!(store.resident_tensor_bytes(), 32);
+        assert_eq!(store.host_ram_tier_bytes(), 16);
+        assert!(!store.is_in_host_ram_tier(&b).unwrap());
+        assert_eq!(
+            store.readback_cpu(&b).unwrap(),
+            (f32_bytes(&[5.0, 6.0, 7.0, 8.0]), true)
+        );
+
+        // Releasing `c` while in host-RAM tier credits HostMemoryBudget cleanly back to 0!
+        assert_eq!(store.release_tensor(&c).unwrap(), 0);
+        assert_eq!(budget.used_bytes(), 0);
+        assert_eq!(store.host_ram_tier_bytes(), 0);
     }
 }

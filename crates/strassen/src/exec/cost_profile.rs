@@ -408,7 +408,17 @@ pub(crate) struct RunCostTracker {
 }
 
 impl RunCostTracker {
+    /// Returns `true` only when a caller explicitly opted into `cr-431` cost-profile tracking
+    /// via `LiveExecBackend::apply_cost_profile` (`review-5400-delta` §5).
+    #[inline]
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.bound.is_some()
+    }
+
     pub(crate) fn measured_h2d_gbps(&self) -> Option<f64> {
+        if !self.is_enabled() {
+            return None;
+        }
         let s = self
             .bound
             .as_ref()
@@ -426,9 +436,9 @@ impl RunCostTracker {
             if src == CostProfileSource::Measured {
                 return cal;
             }
-        }
-        if let Some(gbps) = self.measured_h2d_gbps {
-            b.pcie_h2d_gbps = gbps;
+            if let Some(gbps) = self.measured_h2d_gbps {
+                b.pcie_h2d_gbps = gbps;
+            }
         }
         b
     }
@@ -440,6 +450,9 @@ impl RunCostTracker {
     }
 
     pub(crate) fn begin_plan(&mut self, fp: GraphFingerprint, blocks: usize) {
+        if !self.is_enabled() {
+            return;
+        }
         self.clear_in_flight();
         (self.fp, self.blocks) = (Some(fp), blocks);
     }
@@ -450,10 +463,16 @@ impl RunCostTracker {
     }
 
     pub(crate) fn mark_compute_start(&mut self) {
+        if !self.is_enabled() {
+            return;
+        }
         self.compute_start.get_or_insert_with(Instant::now);
     }
 
     pub(crate) fn record_h2d(&mut self, bytes: u64, elapsed: Duration, kind: H2dTransferKind) {
+        if !self.is_enabled() {
+            return;
+        }
         let ns = nanos(elapsed);
         if bytes == 0 || ns == 0 {
             return;
@@ -469,6 +488,9 @@ impl RunCostTracker {
     }
 
     pub(crate) fn finish_run(&mut self, elapsed: Option<Duration>) {
+        if !self.is_enabled() {
+            return;
+        }
         let compute_ns = match elapsed {
             Some(d) => nanos(d),
             None => self.compute_start.take().map_or(0, |s| {
@@ -704,14 +726,24 @@ mod tests {
         let shared = Arc::new(Mutex::new(st));
         let mut be = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
         assert!(be.measured_h2d_gbps().is_none() && be.last_run_compute_ms().is_none());
-        be.apply_cost_profile(fast, Arc::clone(&shared));
-        assert!((be.measured_h2d_gbps().unwrap() - 50.0).abs() < 1e-6);
-        assert_eq!(be.calibrate_budget(fp, base), fb);
 
+        // Without explicit opt-in via `apply_cost_profile`, prepare/execute MUST NOT record into
+        // `cost_tracker` (`review-5400-delta` §5).
         let tg = block_graph(1, 64, 4);
         be.insert_weight_f32("model", "b0.w", &[1.0; 16]);
         let ladder = compile_plan_for(&tg, &be, &base).unwrap();
         let in_map = BTreeMap::from([(tg.inputs[0], vec![0u8; 16])]);
+        execute_plan(&tg, ladder.primary().unwrap(), &mut be, &in_map).unwrap();
+        assert!(
+            be.measured_h2d_gbps().is_none() && be.last_run_compute_ms().is_none(),
+            "prepare/execute must not record into cost_profile unless explicitly opted in"
+        );
+        assert_eq!(be.calibrate_budget(fp, base), base);
+
+        // Explicit opt-in enables calibration and run recording.
+        be.apply_cost_profile(fast, Arc::clone(&shared));
+        assert!((be.measured_h2d_gbps().unwrap() - 50.0).abs() < 1e-6);
+        assert_eq!(be.calibrate_budget(fp, base), fb);
         execute_plan(&tg, ladder.primary().unwrap(), &mut be, &in_map).unwrap();
         assert!(be.last_run_compute_ms().is_some());
         be.flush_cost_profile().unwrap();

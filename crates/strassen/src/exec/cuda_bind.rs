@@ -2232,11 +2232,7 @@ mod tests {
 
     #[test]
     fn single_head_sdpa_tiled_selects_honest_kernel_row_not_cudnn() {
-        use crate::exec::graph::{GraphBuilder, PrecisionReq};
-        let mut b = GraphBuilder::new();
-        let q = b.input("q", bf16(&[1, 16, 1, 512]));
-        let k = b.input("k", bf16(&[1, 16, 1, 512]));
-        let v = b.input("v", bf16(&[1, 16, 1, 512]));
+        use crate::exec::graph::{Accumulation, AccumulationMask, GraphBuilder, PrecisionReq};
         let params = AttentionParams {
             heads: 1,
             kv_heads: 1,
@@ -2244,13 +2240,42 @@ mod tests {
             mask: AttentionMask::Dense,
             scale: None,
         };
+
+        // Strict F32-accumulation exact_dense() MUST refuse half-probability single-head SDPA.
+        let mut b_exact = GraphBuilder::new();
+        let qe = b_exact.input("q", bf16(&[1, 16, 1, 512]));
+        let ke = b_exact.input("k", bf16(&[1, 16, 1, 512]));
+        let ve = b_exact.input("v", bf16(&[1, 16, 1, 512]));
+        let oe = b_exact.attention(
+            "single_head_512_exact",
+            qe,
+            ke,
+            ve,
+            params.clone(),
+            PrecisionReq::exact_dense(),
+            &[],
+            &[],
+        );
+        b_exact.mark_output(oe);
+        let g_exact = b_exact.finish().unwrap();
+        assert!(
+            plan_on_sm120(&g_exact).is_err(),
+            "exact_dense() must refuse single_head_sdpa_tiled_bf16 when probabilities cast to BF16"
+        );
+
+        // Allowing BF16 accumulation explicitly selects the honest row and binds cleanly.
+        let mut b = GraphBuilder::new();
+        let q = b.input("q", bf16(&[1, 16, 1, 512]));
+        let k = b.input("k", bf16(&[1, 16, 1, 512]));
+        let v = b.input("v", bf16(&[1, 16, 1, 512]));
         let out = b.attention(
             "single_head_512",
             q,
             k,
             v,
             params,
-            PrecisionReq::exact_dense(),
+            PrecisionReq::exact_dense()
+                .with_accumulation(AccumulationMask::F32.union(AccumulationMask::BF16)),
             &[],
             &[],
         );
@@ -2260,6 +2285,10 @@ mod tests {
         assert_eq!(
             plan.arena.kernel_choices[0].kernel_id,
             "cuda_backend::single_head_sdpa_tiled_bf16"
+        );
+        assert_eq!(
+            plan.arena.kernel_choices[0].effects.accumulation,
+            Accumulation::Bf16
         );
         bind_cuda_plan(&g, &plan).expect("single_head_sdpa_tiled binds cleanly");
     }

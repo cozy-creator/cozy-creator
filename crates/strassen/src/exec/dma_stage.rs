@@ -6,8 +6,9 @@
 
 #![forbid(unsafe_code)]
 
-use std::cell::RefCell;
+#[cfg(any(feature = "cuda", test))]
 use std::sync::Arc;
+#[cfg(any(feature = "cuda", test))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::cuda_ffi::{
     ContextHandle, CudaDriver, DeviceBuf, PinnedH2DTransfer, PinnedHostBuf, StreamHandle, SyncEvent,
 };
+#[cfg(any(feature = "cuda", test))]
 use crate::exec::executor::ExecError;
 
 pub const PINNED_DMA_RING_SLOTS: usize = 2;
@@ -81,6 +83,7 @@ pub struct DmaUploadTelemetry {
     pub pinned_stage_peak_bytes: u64,
 }
 
+#[cfg(any(feature = "cuda", test))]
 fn check_dma_cancel(cancel: Option<&AtomicBool>) -> Result<(), ExecError> {
     super::cancel::check()?;
     if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
@@ -89,8 +92,8 @@ fn check_dma_cancel(cancel: Option<&AtomicBool>) -> Result<(), ExecError> {
     Ok(())
 }
 
-#[doc(hidden)]
-pub trait DmaRingBackend {
+#[cfg(any(feature = "cuda", test))]
+trait DmaRingBackend {
     type Dst: ?Sized;
     type Stream: Copy;
     type Slot: AsMut<[u8]>;
@@ -127,6 +130,7 @@ pub trait DmaRingBackend {
     ) -> Result<(), ExecError>;
 }
 
+#[cfg(any(feature = "cuda", test))]
 enum SlotState<B: DmaRingBackend> {
     Idle(B::Slot),
     InFlight {
@@ -136,8 +140,8 @@ enum SlotState<B: DmaRingBackend> {
     },
 }
 
-#[doc(hidden)]
-pub struct DmaRingCore<B: DmaRingBackend> {
+#[cfg(any(feature = "cuda", test))]
+struct DmaRingCore<B: DmaRingBackend> {
     backend: B,
     budget: Arc<varena::PinnedHostBudget>,
     config: PinnedDmaConfig,
@@ -148,9 +152,9 @@ pub struct DmaRingCore<B: DmaRingBackend> {
     telemetry: DmaUploadTelemetry,
 }
 
+#[cfg(any(feature = "cuda", test))]
 impl<B: DmaRingBackend> DmaRingCore<B> {
-    #[doc(hidden)]
-    pub fn new(backend: B, budget: Arc<varena::PinnedHostBudget>, config: PinnedDmaConfig) -> Self {
+    fn new(backend: B, budget: Arc<varena::PinnedHostBudget>, config: PinnedDmaConfig) -> Self {
         Self {
             backend,
             budget,
@@ -302,8 +306,7 @@ impl<B: DmaRingBackend> DmaRingCore<B> {
         }
     }
 
-    #[doc(hidden)]
-    pub fn upload_bytes(
+    fn upload_bytes(
         &mut self,
         dst: &B::Dst,
         dst_off: usize,
@@ -391,8 +394,7 @@ impl<B: DmaRingBackend> DmaRingCore<B> {
     /// Order `compute_stream` behind EVERY currently in-flight transfer (in launch order),
     /// independent of slot indices so a failed later launch never drops an earlier fence
     /// (`cr-444` P0-3).
-    #[doc(hidden)]
-    pub fn fence_compute(&self, compute_stream: B::Stream) -> Result<(), ExecError> {
+    fn fence_compute(&self, compute_stream: B::Stream) -> Result<(), ExecError> {
         let mut pending: Vec<(u64, &B::Transfer)> = self
             .slots
             .iter()
@@ -410,8 +412,7 @@ impl<B: DmaRingBackend> DmaRingCore<B> {
         Ok(())
     }
 
-    #[doc(hidden)]
-    pub fn drain(&mut self) -> Result<(), ExecError> {
+    fn drain(&mut self) -> Result<(), ExecError> {
         let mut first_err = None;
         let mut idx = 0usize;
         while idx < self.slots.len() {
@@ -435,19 +436,20 @@ impl<B: DmaRingBackend> DmaRingCore<B> {
         first_err.map_or(Ok(()), Err)
     }
 
-    #[doc(hidden)]
+    #[cfg(test)]
     #[inline]
-    pub fn telemetry(&self) -> DmaUploadTelemetry {
+    fn telemetry(&self) -> DmaUploadTelemetry {
         self.telemetry
     }
 
-    #[doc(hidden)]
+    #[cfg(test)]
     #[inline]
-    pub fn active_ring_bytes(&self) -> usize {
+    fn active_ring_bytes(&self) -> usize {
         self.active_ring_bytes
     }
 }
 
+#[cfg(any(feature = "cuda", test))]
 impl<B: DmaRingBackend> Drop for DmaRingCore<B> {
     fn drop(&mut self) {
         let _ = self.drain();
@@ -710,323 +712,339 @@ impl PinnedDmaRing {
     }
 }
 
-/// Conformance proof summary returned by [`verify_dma_ring_fence_retention_on_second_slot_failure`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DmaFenceRetentionProof {
-    pub second_slot_failure_fenced_slot0: bool,
-    pub wrapped_slot_failure_fenced_slot1: bool,
-    pub cancel_after_chunk0_fenced_slot0: bool,
-    pub recovered_after_slot_removal: bool,
-    pub stage_peak_bytes: u64,
-    pub final_budget_used_bytes: usize,
-}
-
-/// Verify `DmaRingCore` fence retention across injected 2nd-slot launch failure, wrap-around
-/// launch failure, and mid-upload cancellation (`cr-444` P0-3).
-pub fn verify_dma_ring_fence_retention_on_second_slot_failure()
--> Result<DmaFenceRetentionProof, String> {
-    #[derive(Debug, PartialEq, Eq)]
-    enum Event {
-        Launch(usize),
-        Reclaim(usize),
-        Fence(usize),
-    }
-
-    struct ProbeSlot {
-        id: usize,
-        data: Vec<u8>,
-        _res: varena::PinnedHostReservation,
-    }
-    impl AsMut<[u8]> for ProbeSlot {
-        fn as_mut(&mut self) -> &mut [u8] {
-            &mut self.data
-        }
-    }
-
-    struct ProbeXfer {
-        slot: Option<ProbeSlot>,
-        dst: Arc<RefCell<Vec<u8>>>,
-        off: usize,
-        len: usize,
-        log: Arc<RefCell<Vec<Event>>>,
-        done: bool,
-    }
-    impl ProbeXfer {
-        fn finish(&mut self) {
-            if !self.done
-                && let Some(s) = &self.slot
-            {
-                self.dst.borrow_mut()[self.off..self.off + self.len]
-                    .copy_from_slice(&s.data[..self.len]);
-                self.log.borrow_mut().push(Event::Reclaim(s.id));
-                self.done = true;
-            }
-        }
-    }
-    impl Drop for ProbeXfer {
-        fn drop(&mut self) {
-            self.finish();
-            self.slot = None;
-        }
-    }
-
-    struct ProbeBackend {
-        next: RefCell<usize>,
-        log: Arc<RefCell<Vec<Event>>>,
-        fail_launch_on: Option<(usize, usize)>,
-        cancel_after_first: Option<Arc<AtomicBool>>,
-    }
-    impl DmaRingBackend for ProbeBackend {
-        type Dst = Arc<RefCell<Vec<u8>>>;
-        type Stream = u8;
-        type Slot = ProbeSlot;
-        type Transfer = ProbeXfer;
-
-        fn alloc_slot(
-            &self,
-            bytes: usize,
-            budget: &Arc<varena::PinnedHostBudget>,
-        ) -> Result<Option<ProbeSlot>, ExecError> {
-            let Some(res) = budget.try_reserve(bytes) else {
-                return Ok(None);
-            };
-            let mut n = self.next.borrow_mut();
-            let id = *n;
-            *n += 1;
-            Ok(Some(ProbeSlot {
-                id,
-                data: vec![0u8; bytes],
-                _res: res,
-            }))
-        }
-
-        fn launch(
-            &self,
-            dst: &Self::Dst,
-            off: usize,
-            slot: ProbeSlot,
-            len: usize,
-            _: u8,
-        ) -> Result<ProbeXfer, ExecError> {
-            if self.fail_launch_on == Some((slot.id, off)) {
-                return Err(ExecError::Backend {
-                    context: "dma_fence_probe".into(),
-                    detail: format!("injected slot {} launch failure at offset {off}", slot.id),
-                });
-            }
-            self.log.borrow_mut().push(Event::Launch(slot.id));
-            if let Some(flag) = &self.cancel_after_first {
-                flag.store(true, Ordering::Release);
-            }
-            Ok(ProbeXfer {
-                slot: Some(slot),
-                dst: Arc::clone(dst),
-                off,
-                len,
-                log: Arc::clone(&self.log),
-                done: false,
-            })
-        }
-
-        fn wait_on(&self, x: &ProbeXfer, _: u8) -> Result<(), ExecError> {
-            if let Some(s) = &x.slot {
-                self.log.borrow_mut().push(Event::Fence(s.id));
-            }
-            Ok(())
-        }
-
-        fn wait_reclaim(&self, mut x: ProbeXfer) -> Result<ProbeSlot, ExecError> {
-            x.finish();
-            x.slot.take().ok_or_else(|| ExecError::Backend {
-                context: "dma_fence_probe".into(),
-                detail: "missing slot in wait_reclaim".into(),
-            })
-        }
-
-        fn try_registered(
-            &mut self,
-            _dst: &Self::Dst,
-            _off: usize,
-            _data: &[u8],
-            _stream: u8,
-            _budget: &Arc<varena::PinnedHostBudget>,
-        ) -> Result<bool, ExecError> {
-            Ok(false)
-        }
-
-        fn pageable_fallback(
-            &self,
-            dst: &Self::Dst,
-            off: usize,
-            data: &[u8],
-            _: u8,
-        ) -> Result<(), ExecError> {
-            dst.borrow_mut()[off..off + data.len()].copy_from_slice(data);
-            Ok(())
-        }
-    }
-
-    let cfg = PinnedDmaConfig {
-        slot_bytes: 4096,
-        max_total_bytes: 8192,
-        enable_zero_copy_register: false,
-    };
-    let budget = varena::PinnedHostBudget::with_limit(64 * 1024);
-
-    // 1. Slot 0 succeeds, slot 1 fails on launch -> fence_compute MUST fence slot 0, then recover.
-    let (second_slot_fenced, recovered, stage_peak) = {
-        let log = Arc::new(RefCell::new(Vec::new()));
-        let mut ring = DmaRingCore::new(
-            ProbeBackend {
-                next: RefCell::new(0),
-                log: Arc::clone(&log),
-                fail_launch_on: Some((1, 8)),
-                cancel_after_first: None,
-            },
-            Arc::clone(&budget),
-            cfg,
-        );
-        let dst = Arc::new(RefCell::new(vec![0u8; 16]));
-        ring.upload_bytes(&dst, 0, &[1, 2, 3, 4], 1, None)
-            .map_err(|e| format!("slot 0 upload failed: {e}"))?;
-        if ring.upload_bytes(&dst, 8, &[5, 6, 7, 8], 1, None).is_ok() {
-            return Err("injected slot 1 launch failure unexpectedly succeeded".into());
-        }
-        ring.fence_compute(2)
-            .map_err(|e| format!("fence_compute after slot 1 failure: {e}"))?;
-        let fenced_s0 = log.borrow().contains(&Event::Fence(0));
-        if !fenced_s0 {
-            return Err(format!(
-                "slot 0 was NOT fenced after slot 1 launch failure: {:?}",
-                log.borrow()
-            ));
-        }
-        if ring.active_ring_bytes > cfg.effective_max_total_bytes() {
-            return Err(format!(
-                "active_ring_bytes {} > cap {}",
-                ring.active_ring_bytes,
-                cfg.effective_max_total_bytes()
-            ));
-        }
-        ring.upload_bytes(&dst, 8, &[5, 6, 7, 8], 1, None)
-            .map_err(|e| format!("recovery upload failed: {e}"))?;
-        ring.fence_compute(2)
-            .map_err(|e| format!("recovery fence failed: {e}"))?;
-        ring.drain()
-            .map_err(|e| format!("recovery drain failed: {e}"))?;
-        if !log.borrow().contains(&Event::Launch(0)) || !log.borrow().contains(&Event::Reclaim(0)) {
-            return Err(format!(
-                "slot 0 launch/reclaim missing from DMA log: {:?}",
-                log.borrow()
-            ));
-        }
-        let ok_bytes =
-            &dst.borrow()[0..4] == &[1, 2, 3, 4] && &dst.borrow()[8..12] == &[5, 6, 7, 8];
-        if !ok_bytes {
-            return Err("DMA recovery bytes corrupted".into());
-        }
-        (fenced_s0, ok_bytes, ring.telemetry.pinned_stage_peak_bytes)
-    };
-
-    // 2. Wrap-around failure: slot 0 ok, slot 1 ok, wrapped slot 0 fails -> slot 1 MUST stay fenced.
-    let wrapped_fenced = {
-        let log = Arc::new(RefCell::new(Vec::new()));
-        let mut ring = DmaRingCore::new(
-            ProbeBackend {
-                next: RefCell::new(0),
-                log: Arc::clone(&log),
-                fail_launch_on: Some((0, 8)),
-                cancel_after_first: None,
-            },
-            Arc::clone(&budget),
-            cfg,
-        );
-        let dst = Arc::new(RefCell::new(vec![0u8; 16]));
-        ring.upload_bytes(&dst, 0, &[1, 2, 3, 4], 1, None)
-            .map_err(|e| format!("wrap slot 0 failed: {e}"))?;
-        ring.upload_bytes(&dst, 4, &[5, 6, 7, 8], 1, None)
-            .map_err(|e| format!("wrap slot 1 failed: {e}"))?;
-        if ring
-            .upload_bytes(&dst, 8, &[9, 10, 11, 12], 1, None)
-            .is_ok()
-        {
-            return Err("injected wrapped slot 0 launch failure unexpectedly succeeded".into());
-        }
-        ring.fence_compute(2)
-            .map_err(|e| format!("wrap fence_compute failed: {e}"))?;
-        let fenced_s1 = log.borrow().contains(&Event::Fence(1));
-        if !fenced_s1 {
-            return Err(format!(
-                "slot 1 was NOT fenced after wrapped slot 0 failure: {:?}",
-                log.borrow()
-            ));
-        }
-        ring.drain()
-            .map_err(|e| format!("wrap drain failed: {e}"))?;
-        if &dst.borrow()[0..8] != &[1, 2, 3, 4, 5, 6, 7, 8] {
-            return Err("wrap drain lost committed bytes".into());
-        }
-        fenced_s1
-    };
-
-    // 3. Cancellation after first chunk still fences already-launched slot 0.
-    let cancel_fenced = {
-        let log = Arc::new(RefCell::new(Vec::new()));
-        let cancel = Arc::new(AtomicBool::new(false));
-        let mut ring = DmaRingCore::new(
-            ProbeBackend {
-                next: RefCell::new(0),
-                log: Arc::clone(&log),
-                fail_launch_on: None,
-                cancel_after_first: Some(Arc::clone(&cancel)),
-            },
-            Arc::clone(&budget),
-            cfg,
-        );
-        let dst = Arc::new(RefCell::new(vec![0u8; 8192]));
-        let payload = vec![42u8; 8192];
-        match ring.upload_bytes(&dst, 0, &payload, 1, Some(&cancel)) {
-            Err(ExecError::Cancelled) => {}
-            other => {
-                return Err(format!(
-                    "expected ExecError::Cancelled after chunk 0, got {other:?}"
-                ));
-            }
-        }
-        ring.fence_compute(2)
-            .map_err(|e| format!("cancel fence_compute failed: {e}"))?;
-        let fenced_s0 = log.borrow().contains(&Event::Fence(0));
-        if !fenced_s0 {
-            return Err(format!(
-                "slot 0 was NOT fenced after mid-upload cancellation: {:?}",
-                log.borrow()
-            ));
-        }
-        ring.drain()
-            .map_err(|e| format!("cancel drain failed: {e}"))?;
-        fenced_s0
-    };
-
-    let final_budget_used = budget.used_bytes();
-    if final_budget_used != 0 {
-        return Err(format!(
-            "PinnedHostBudget leaked {final_budget_used} B after ring drop"
-        ));
-    }
-
-    Ok(DmaFenceRetentionProof {
-        second_slot_failure_fenced_slot0: second_slot_fenced,
-        wrapped_slot_failure_fenced_slot1: wrapped_fenced,
-        cancel_after_chunk0_fenced_slot0: cancel_fenced,
-        recovered_after_slot_removal: recovered,
-        stage_peak_bytes: stage_peak,
-        final_budget_used_bytes: final_budget_used,
-    })
-}
-
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
     use super::*;
+
+    /// Test-only conformance proof summary verifying `DmaRingCore` fence retention across injected
+    /// launch failures, wrap-around failures, and mid-upload cancellation (`cr-444` P0-3).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct DmaFenceRetentionProof {
+        second_slot_failure_fenced_slot0: bool,
+        wrapped_slot_failure_fenced_slot1: bool,
+        cancel_after_chunk0_fenced_slot0: bool,
+        recovered_after_slot_removal: bool,
+        stage_peak_bytes: u64,
+        final_budget_used_bytes: usize,
+    }
+
+    fn verify_dma_ring_fence_retention_on_second_slot_failure()
+    -> Result<DmaFenceRetentionProof, String> {
+        #[derive(Debug, PartialEq, Eq)]
+        enum Event {
+            Launch(usize),
+            Reclaim(usize),
+            Fence(usize),
+        }
+
+        struct ProbeSlot {
+            id: usize,
+            data: Vec<u8>,
+            _res: varena::PinnedHostReservation,
+        }
+        impl AsMut<[u8]> for ProbeSlot {
+            fn as_mut(&mut self) -> &mut [u8] {
+                &mut self.data
+            }
+        }
+
+        struct ProbeXfer {
+            slot: Option<ProbeSlot>,
+            dst: Arc<RefCell<Vec<u8>>>,
+            off: usize,
+            len: usize,
+            log: Arc<RefCell<Vec<Event>>>,
+            done: bool,
+        }
+        impl ProbeXfer {
+            fn finish(&mut self) {
+                if !self.done
+                    && let Some(s) = &self.slot
+                {
+                    self.dst.borrow_mut()[self.off..self.off + self.len]
+                        .copy_from_slice(&s.data[..self.len]);
+                    self.log.borrow_mut().push(Event::Reclaim(s.id));
+                    self.done = true;
+                }
+            }
+        }
+        impl Drop for ProbeXfer {
+            fn drop(&mut self) {
+                self.finish();
+                self.slot = None;
+            }
+        }
+
+        struct ProbeBackend {
+            next: RefCell<usize>,
+            log: Arc<RefCell<Vec<Event>>>,
+            fail_launch_on: Option<(usize, usize)>,
+            cancel_after_first: Option<Arc<AtomicBool>>,
+        }
+        impl DmaRingBackend for ProbeBackend {
+            type Dst = Arc<RefCell<Vec<u8>>>;
+            type Stream = u8;
+            type Slot = ProbeSlot;
+            type Transfer = ProbeXfer;
+
+            fn alloc_slot(
+                &self,
+                bytes: usize,
+                budget: &Arc<varena::PinnedHostBudget>,
+            ) -> Result<Option<ProbeSlot>, ExecError> {
+                let Some(res) = budget.try_reserve(bytes) else {
+                    return Ok(None);
+                };
+                let mut n = self.next.borrow_mut();
+                let id = *n;
+                *n += 1;
+                Ok(Some(ProbeSlot {
+                    id,
+                    data: vec![0u8; bytes],
+                    _res: res,
+                }))
+            }
+
+            fn launch(
+                &self,
+                dst: &Self::Dst,
+                off: usize,
+                slot: ProbeSlot,
+                len: usize,
+                _: u8,
+            ) -> Result<ProbeXfer, ExecError> {
+                if self.fail_launch_on == Some((slot.id, off)) {
+                    return Err(ExecError::Backend {
+                        context: "dma_fence_probe".into(),
+                        detail: format!("injected slot {} launch failure at offset {off}", slot.id),
+                    });
+                }
+                self.log.borrow_mut().push(Event::Launch(slot.id));
+                if let Some(flag) = &self.cancel_after_first {
+                    flag.store(true, Ordering::Release);
+                }
+                Ok(ProbeXfer {
+                    slot: Some(slot),
+                    dst: Arc::clone(dst),
+                    off,
+                    len,
+                    log: Arc::clone(&self.log),
+                    done: false,
+                })
+            }
+
+            fn wait_on(&self, x: &ProbeXfer, _: u8) -> Result<(), ExecError> {
+                if let Some(s) = &x.slot {
+                    self.log.borrow_mut().push(Event::Fence(s.id));
+                }
+                Ok(())
+            }
+
+            fn wait_reclaim(&self, mut x: ProbeXfer) -> Result<ProbeSlot, ExecError> {
+                x.finish();
+                x.slot.take().ok_or_else(|| ExecError::Backend {
+                    context: "dma_fence_probe".into(),
+                    detail: "missing slot in wait_reclaim".into(),
+                })
+            }
+
+            fn try_registered(
+                &mut self,
+                _dst: &Self::Dst,
+                _off: usize,
+                _data: &[u8],
+                _stream: u8,
+                _budget: &Arc<varena::PinnedHostBudget>,
+            ) -> Result<bool, ExecError> {
+                Ok(false)
+            }
+
+            fn pageable_fallback(
+                &self,
+                dst: &Self::Dst,
+                off: usize,
+                data: &[u8],
+                _: u8,
+            ) -> Result<(), ExecError> {
+                dst.borrow_mut()[off..off + data.len()].copy_from_slice(data);
+                Ok(())
+            }
+        }
+
+        let cfg = PinnedDmaConfig {
+            slot_bytes: 4096,
+            max_total_bytes: 8192,
+            enable_zero_copy_register: false,
+        };
+        let budget = varena::PinnedHostBudget::with_limit(64 * 1024);
+
+        let (second_slot_fenced, recovered, stage_peak) = {
+            let log = Arc::new(RefCell::new(Vec::new()));
+            let mut ring = DmaRingCore::new(
+                ProbeBackend {
+                    next: RefCell::new(0),
+                    log: Arc::clone(&log),
+                    fail_launch_on: Some((1, 8)),
+                    cancel_after_first: None,
+                },
+                Arc::clone(&budget),
+                cfg,
+            );
+            let dst = Arc::new(RefCell::new(vec![0u8; 16]));
+            ring.upload_bytes(&dst, 0, &[1, 2, 3, 4], 1, None)
+                .map_err(|e| format!("slot 0 upload failed: {e}"))?;
+            if ring.upload_bytes(&dst, 8, &[5, 6, 7, 8], 1, None).is_ok() {
+                return Err("injected slot 1 launch failure unexpectedly succeeded".into());
+            }
+            ring.fence_compute(2)
+                .map_err(|e| format!("fence_compute after slot 1 failure: {e}"))?;
+            let fenced_s0 = log.borrow().contains(&Event::Fence(0));
+            if !fenced_s0 {
+                return Err(format!(
+                    "slot 0 was NOT fenced after slot 1 launch failure: {:?}",
+                    log.borrow()
+                ));
+            }
+            if ring.active_ring_bytes() > cfg.effective_max_total_bytes() {
+                return Err(format!(
+                    "active_ring_bytes {} > cap {}",
+                    ring.active_ring_bytes(),
+                    cfg.effective_max_total_bytes()
+                ));
+            }
+            ring.upload_bytes(&dst, 8, &[5, 6, 7, 8], 1, None)
+                .map_err(|e| format!("recovery upload failed: {e}"))?;
+            ring.fence_compute(2)
+                .map_err(|e| format!("recovery fence failed: {e}"))?;
+            ring.drain()
+                .map_err(|e| format!("recovery drain failed: {e}"))?;
+            if !log.borrow().contains(&Event::Launch(0))
+                || !log.borrow().contains(&Event::Reclaim(0))
+            {
+                return Err(format!(
+                    "slot 0 launch/reclaim missing from DMA log: {:?}",
+                    log.borrow()
+                ));
+            }
+            let ok_bytes =
+                &dst.borrow()[0..4] == &[1, 2, 3, 4] && &dst.borrow()[8..12] == &[5, 6, 7, 8];
+            if !ok_bytes {
+                return Err("DMA recovery bytes corrupted".into());
+            }
+            (
+                fenced_s0,
+                ok_bytes,
+                ring.telemetry().pinned_stage_peak_bytes,
+            )
+        };
+
+        let wrapped_fenced = {
+            let log = Arc::new(RefCell::new(Vec::new()));
+            let mut ring = DmaRingCore::new(
+                ProbeBackend {
+                    next: RefCell::new(0),
+                    log: Arc::clone(&log),
+                    fail_launch_on: Some((0, 8)),
+                    cancel_after_first: None,
+                },
+                Arc::clone(&budget),
+                cfg,
+            );
+            let dst = Arc::new(RefCell::new(vec![0u8; 16]));
+            ring.upload_bytes(&dst, 0, &[1, 2, 3, 4], 1, None)
+                .map_err(|e| format!("wrap slot 0 failed: {e}"))?;
+            ring.upload_bytes(&dst, 4, &[5, 6, 7, 8], 1, None)
+                .map_err(|e| format!("wrap slot 1 failed: {e}"))?;
+            if ring
+                .upload_bytes(&dst, 8, &[9, 10, 11, 12], 1, None)
+                .is_ok()
+            {
+                return Err("injected wrapped slot 0 launch failure unexpectedly succeeded".into());
+            }
+            ring.fence_compute(2)
+                .map_err(|e| format!("wrap fence_compute failed: {e}"))?;
+            let fenced_s1 = log.borrow().contains(&Event::Fence(1));
+            if !fenced_s1 {
+                return Err(format!(
+                    "slot 1 was NOT fenced after wrapped slot 0 failure: {:?}",
+                    log.borrow()
+                ));
+            }
+            ring.drain()
+                .map_err(|e| format!("wrap drain failed: {e}"))?;
+            if &dst.borrow()[0..8] != &[1, 2, 3, 4, 5, 6, 7, 8] {
+                return Err("wrap drain lost committed bytes".into());
+            }
+            fenced_s1
+        };
+
+        let cancel_fenced = {
+            let log = Arc::new(RefCell::new(Vec::new()));
+            let cancel = Arc::new(AtomicBool::new(false));
+            let mut ring = DmaRingCore::new(
+                ProbeBackend {
+                    next: RefCell::new(0),
+                    log: Arc::clone(&log),
+                    fail_launch_on: None,
+                    cancel_after_first: Some(Arc::clone(&cancel)),
+                },
+                Arc::clone(&budget),
+                cfg,
+            );
+            let dst = Arc::new(RefCell::new(vec![0u8; 8192]));
+            let payload = vec![42u8; 8192];
+            match ring.upload_bytes(&dst, 0, &payload, 1, Some(&cancel)) {
+                Err(ExecError::Cancelled) => {}
+                other => {
+                    return Err(format!(
+                        "expected ExecError::Cancelled after chunk 0, got {other:?}"
+                    ));
+                }
+            }
+            ring.fence_compute(2)
+                .map_err(|e| format!("cancel fence_compute failed: {e}"))?;
+            let fenced_s0 = log.borrow().contains(&Event::Fence(0));
+            if !fenced_s0 {
+                return Err(format!(
+                    "slot 0 was NOT fenced after mid-upload cancellation: {:?}",
+                    log.borrow()
+                ));
+            }
+            ring.drain()
+                .map_err(|e| format!("cancel drain failed: {e}"))?;
+            fenced_s0
+        };
+
+        let final_budget_used = budget.used_bytes();
+        if final_budget_used != 0 {
+            return Err(format!(
+                "PinnedHostBudget leaked {final_budget_used} B after ring drop"
+            ));
+        }
+
+        Ok(DmaFenceRetentionProof {
+            second_slot_failure_fenced_slot0: second_slot_fenced,
+            wrapped_slot_failure_fenced_slot1: wrapped_fenced,
+            cancel_after_chunk0_fenced_slot0: cancel_fenced,
+            recovered_after_slot_removal: recovered,
+            stage_peak_bytes: stage_peak,
+            final_budget_used_bytes: final_budget_used,
+        })
+    }
+
+    #[test]
+    fn control_dma_ring_fences_prior_upload_after_second_launch_failure() {
+        let proof = verify_dma_ring_fence_retention_on_second_slot_failure()
+            .expect("P0-3 DMA ring fence retention proof must pass");
+        assert!(proof.second_slot_failure_fenced_slot0);
+        assert!(proof.wrapped_slot_failure_fenced_slot1);
+        assert!(proof.cancel_after_chunk0_fenced_slot0);
+        assert!(proof.recovered_after_slot_removal);
+        assert!(proof.stage_peak_bytes <= 8192);
+        assert_eq!(proof.final_budget_used_bytes, 0);
+    }
 
     #[derive(Debug, PartialEq, Eq)]
     enum OpLog {

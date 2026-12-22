@@ -636,21 +636,32 @@ fn heun_cfg_resident_zero_io_spill_restore_and_coupled_state() {
         0
     );
 
-    // 3. Rolled-back tentative output from `bad` was released on abort, and resident readback of
-    //    a live handle matches expected bytes bit-for-bit without host spill.
+    // 3. Rolled-back tentative output from `reuse_err` was released on drop, AND direct
+    //    device-resident readback of a REAL computed output (never a trivial import-then-readback,
+    //    `GEMINI-NEXT-7` §1) matches the exact computed value bit-for-bit!
     let aborted_id = host.last_graph_output_backings()[0].1.clone();
     assert!(matches!(
         host.session_mut().readback_tensor(&aborted_id),
         Err(AuthorError::Exec(ExecError::ValueLost { .. }))
     ));
-    let expected = HostTensor::from_f32(&[-1.0; 4], [1, 4]).unwrap();
-    let dev_id = host
-        .session_mut()
-        .import_tensor(
-            TensorDesc::contiguous([1, 4], DType::F32),
-            expected.bytes(),
-        )
-        .unwrap();
+    with_request(&mut host, |req| {
+        block_on(async {
+            let x = req
+                .import(HostTensor::from_f32(&[1.0, -2.0, 3.0, -4.0], [1, 4])?)
+                .await?;
+            let _computed = req
+                .compute(&x, |ops, v| {
+                    let doubled = ops.scale(v, 2.0)?;
+                    ops.add(doubled, v)
+                })
+                .await?;
+            Ok::<_, AuthorError>(())
+        })
+    })
+    .expect("computed device-resident output");
+    let dev_id = host.last_graph_output_backings()[0].1.clone();
+    host.session_mut().retain_tensor(&dev_id).unwrap();
+    let expected = HostTensor::from_f32(&[3.0, -6.0, 9.0, -12.0], [1, 4]).unwrap();
     let restored = host.session_mut().readback_tensor(&dev_id).unwrap();
     assert_eq!(restored, expected.bytes());
 
@@ -729,14 +740,27 @@ fn heun_cfg_resident_zero_io_spill_restore_and_coupled_state() {
     {
         use strassen::prelude::*;
         let mut r = strassen::author::MemoryWeightResolver::new();
-        r.insert_f32("model", "moe.gate.weight", vec![2, 4]).unwrap();
+        r.insert_f32("model", "moe.gate.weight", vec![2, 4])
+            .unwrap();
         for e in 0..2 {
-            r.insert_bf16("model", format!("moe.experts.{e}.gate_proj.weight"), vec![8, 4])
-                .unwrap();
-            r.insert_bf16("model", format!("moe.experts.{e}.up_proj.weight"), vec![8, 4])
-                .unwrap();
-            r.insert_bf16("model", format!("moe.experts.{e}.down_proj.weight"), vec![4, 8])
-                .unwrap();
+            r.insert_bf16(
+                "model",
+                format!("moe.experts.{e}.gate_proj.weight"),
+                vec![8, 4],
+            )
+            .unwrap();
+            r.insert_bf16(
+                "model",
+                format!("moe.experts.{e}.up_proj.weight"),
+                vec![8, 4],
+            )
+            .unwrap();
+            r.insert_bf16(
+                "model",
+                format!("moe.experts.{e}.down_proj.weight"),
+                vec![4, 8],
+            )
+            .unwrap();
         }
         let seq_layout = SeqLayout::new()
             .seg("text", 2, SegKind::Dense)
@@ -1420,4 +1444,249 @@ fn t3_derive_bindings_arity_8_and_write_slice_in_place_undo() {
         vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
         "snapshot taken before write_slice must remain immutable via COW"
     );
+}
+
+#[test]
+fn coupled_write_slice_state_hazard_declines_in_place_identically_with_and_without_snapshot() {
+    // A7: `(write_slice(last, 0, new), write_slice(ring, 0, last))` MUST write the OLD value
+    // of `last` into `ring[0]` identically whether or not an external snapshot is held!
+    let run = |hold_snapshot: bool| -> (Vec<f32>, Vec<f32>) {
+        let store = Arc::new(CheckpointWeightStore::new());
+        let mut session = cpu_session(store);
+        let mut host = SessionRequestHost::new(&mut session);
+        with_request(&mut host, |req| {
+            block_on(async {
+                let last0 = req
+                    .import(HostTensor::from_f32(&[10.0, 11.0], [1, 2])?)
+                    .await?;
+                let ring0 = req
+                    .import(HostTensor::from_f32(&[0.0, 0.0, 0.0, 0.0], [2, 2])?)
+                    .await?;
+                let new_val = req
+                    .import(HostTensor::from_f32(&[99.0, 100.0], [1, 2])?)
+                    .await?;
+                let mut state = req.state((last0, ring0)).await?;
+                let _snap = hold_snapshot.then(|| state.snapshot());
+                req.advance(&mut state, &new_val, |ops, (last, ring), nv| {
+                    let next_last = ops.write_slice(last, &[(0, Index::Const(0))], nv)?;
+                    let next_ring = ops.write_slice(ring, &[(0, Index::Const(0))], last)?;
+                    Ok((next_last, next_ring))
+                })
+                .await?;
+                let (final_last, final_ring) = state.finish();
+                Ok::<_, AuthorError>((
+                    req.readback(&final_last).await?.to_f32()?,
+                    req.readback(&final_ring).await?.to_f32()?,
+                ))
+            })
+        })
+        .unwrap()
+    };
+
+    let without_snap = run(false);
+    let with_snap = run(true);
+    assert_eq!(without_snap.0, vec![99.0, 100.0]);
+    assert_eq!(
+        without_snap.1,
+        vec![10.0, 11.0, 0.0, 0.0],
+        "ring[0] must receive the OLD value of last ([10, 11]), NOT the newly overwritten [99, 100]"
+    );
+    assert_eq!(
+        without_snap, with_snap,
+        "coupled write_slice result must NEVER depend on whether a snapshot clone is held"
+    );
+}
+
+#[test]
+fn ops_slot_with_applies_only_requested_adapter_subset() {
+    // A11: `ops.slot("dit")` applies `[adapter_a, adapter_b]` while
+    // `ops.slot_with("dit", &set_only_a)` applies ONLY `adapter_a` (even in the SAME graph!).
+    use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
+    use strassen::author::AdapterOverlay;
+
+    let store = Arc::new(CheckpointWeightStore::new());
+    store
+        .insert_f32("dit", "proj.weight", [1, 1], &[10.0])
+        .unwrap();
+    let fmt = LoraFormat::StandardLora;
+    let delta_a =
+        LoraLayerDelta::new("proj", 1, 1, 1, 1.0, vec![1.0], vec![2.0], None, fmt).unwrap();
+    let delta_b =
+        LoraLayerDelta::new("proj", 1, 1, 1, 1.0, vec![1.0], vec![5.0], None, fmt).unwrap();
+    store
+        .push_adapter(
+            "adapter_a",
+            AdapterOverlay::from_lora_set(Arc::new(LoraSet::empty().with_adapter(
+                LoraAdapter::from_layers("adapter_a", fmt, 1.0, vec![delta_a]),
+            )))
+            .with_slot("dit"),
+        )
+        .unwrap();
+    store
+        .push_adapter(
+            "adapter_b",
+            AdapterOverlay::from_lora_set(Arc::new(LoraSet::empty().with_adapter(
+                LoraAdapter::from_layers("adapter_b", fmt, 1.0, vec![delta_b]),
+            )))
+            .with_slot("dit"),
+        )
+        .unwrap();
+
+    let mut session = cpu_session(store);
+    let mut host = SessionRequestHost::new(&mut session)
+        .with_default_slot("dit")
+        .with_role_adapters("dit", ["adapter_a", "adapter_b"]);
+
+    let (both_out, only_a_out, combined_out) = with_request(&mut host, |req| {
+        block_on(async {
+            let x = req.import(HostTensor::from_f32(&[1.0], [1, 1])?).await?;
+            let set_only_a = req.adapter_set("dit", &["adapter_a"])?;
+
+            let y_both = req
+                .compute(&x, |ops, v| ops.slot("dit")?.linear("proj", v, 1))
+                .await?;
+            let y_only_a = req
+                .compute(&x, |ops, v| {
+                    ops.slot_with("dit", &set_only_a)?.linear("proj", v, 1)
+                })
+                .await?;
+            // Both `slot("dit")` and `slot_with("dit", &set_only_a)` inside ONE graph!
+            let y_diff = req
+                .compute(&x, |ops, v| {
+                    let full = ops.slot("dit")?.linear("proj", v, 1)?;
+                    let sub = ops.slot_with("dit", &set_only_a)?.linear("proj", v, 1)?;
+                    ops.sub(full, sub)
+                })
+                .await?;
+
+            Ok::<_, AuthorError>((
+                req.readback(&y_both).await?.to_f32()?[0],
+                req.readback(&y_only_a).await?.to_f32()?[0],
+                req.readback(&y_diff).await?.to_f32()?[0],
+            ))
+        })
+    })
+    .unwrap();
+
+    assert_eq!(both_out, 17.0, "slot(dit) must apply base(10)+a(2)+b(5)=17");
+    assert_eq!(
+        only_a_out, 12.0,
+        "slot_with(dit, [adapter_a]) must apply base(10)+a(2)=12"
+    );
+    assert_eq!(
+        combined_out, 5.0,
+        "full - subset_a must equal adapter_b's delta (5)"
+    );
+}
+
+#[test]
+fn pending_reusable_caches_identical_inputs_and_invalidates_on_input_or_adapter_change() {
+    // A15 / cr-434 Q5: real bounded engine-owned `.reusable()` caching across requests,
+    // invalidating on changed input OR changed adapter, while refusing unkeyed mutable state.
+    use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
+
+    let store = Arc::new(CheckpointWeightStore::new());
+    store
+        .insert_f32("model", "proj.weight", [1, 1], &[3.0])
+        .unwrap();
+    let mut session = cpu_session(Arc::clone(&store));
+
+    // Request 1: cold compute with `.reusable()` executes the graph (prepare_count == 1).
+    let out1 = {
+        let mut host = SessionRequestHost::new(&mut session);
+        with_request(&mut host, |req| {
+            block_on(async {
+                let x = req.import(HostTensor::from_f32(&[4.0], [1, 1])?).await?;
+                let y = req
+                    .compute(&x, |ops, v| ops.linear("proj", v, 1))
+                    .reusable()
+                    .await?;
+                req.readback(&y).await
+            })
+        })
+        .unwrap()
+        .to_f32()
+        .unwrap()
+    };
+    assert_eq!(out1, vec![12.0]);
+    assert_eq!(session.backend().stats().prepare_count, 1);
+    assert_eq!(session.reusable_cache_entries(), 1);
+    assert_eq!(session.reusable_cache_hits(), 0);
+    assert_eq!(session.tensor_store().live_tensor_count(), 0);
+
+    // Request 2: identical input + same graph + same weights -> REAL cache HIT (prepare_count stays 1!).
+    let out2 = {
+        let mut host = SessionRequestHost::new(&mut session);
+        with_request(&mut host, |req| {
+            block_on(async {
+                let x = req.import(HostTensor::from_f32(&[4.0], [1, 1])?).await?;
+                let y = req
+                    .compute(&x, |ops, v| ops.linear("proj", v, 1))
+                    .reusable()
+                    .await?;
+                req.readback(&y).await
+            })
+        })
+        .unwrap()
+        .to_f32()
+        .unwrap()
+    };
+    assert_eq!(out2, vec![12.0]);
+    assert_eq!(
+        session.backend().stats().prepare_count,
+        1,
+        "reusable cache hit must NOT re-execute the graph"
+    );
+    assert_eq!(session.reusable_cache_hits(), 1);
+
+    // Request 3: changed input [5.0] -> cache MISS, executes graph and returns 15.0.
+    let out3 = {
+        let mut host = SessionRequestHost::new(&mut session);
+        with_request(&mut host, |req| {
+            block_on(async {
+                let x = req.import(HostTensor::from_f32(&[5.0], [1, 1])?).await?;
+                let y = req
+                    .compute(&x, |ops, v| ops.linear("proj", v, 1))
+                    .reusable()
+                    .await?;
+                req.readback(&y).await
+            })
+        })
+        .unwrap()
+        .to_f32()
+        .unwrap()
+    };
+    assert_eq!(out3, vec![15.0]);
+    assert_eq!(session.backend().stats().prepare_count, 2);
+
+    // Request 4: adapter change on `store` invalidates cache even for original input [4.0]!
+    let fmt = LoraFormat::StandardLora;
+    let delta = LoraLayerDelta::new("proj", 1, 1, 1, 1.0, vec![1.0], vec![2.0], None, fmt).unwrap();
+    session
+        .set_adapters(Arc::new(LoraSet::empty().with_adapter(
+            LoraAdapter::from_layers("plus_two", fmt, 1.0, vec![delta]),
+        )))
+        .unwrap();
+    let out4 = {
+        let mut host = SessionRequestHost::new(&mut session);
+        with_request(&mut host, |req| {
+            block_on(async {
+                let x = req.import(HostTensor::from_f32(&[4.0], [1, 1])?).await?;
+                let y = req
+                    .compute(&x, |ops, v| ops.linear("proj", v, 1))
+                    .reusable()
+                    .await?;
+                req.readback(&y).await
+            })
+        })
+        .unwrap()
+        .to_f32()
+        .unwrap()
+    };
+    assert_eq!(
+        out4,
+        vec![20.0],
+        "adapter change must invalidate reusable cache (4.0 * (3.0 + 2.0) = 20.0)"
+    );
+    assert_eq!(session.backend().stats().prepare_count, 3);
 }
