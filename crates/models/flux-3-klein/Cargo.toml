@@ -1,6 +1,6 @@
 [package]
 name = "flux-3-klein"
-description = "FLUX.3 Image Klein DiT ModelPlugin (359/357-tensor Flux3Transformer2DModel, 43 uniform parallel blocks, FP32 Q/K RMSNorm + 4D interleaved RoPE, condition caching, flow_map, shared AutoencoderKLFlux2) on strassen v1"
+description = "FLUX.3 Image Klein DiT ModelPlugin (Flux3Transformer2DModel, 43 uniform parallel blocks, F32 AdaLN + gated residual, 4D interleaved NdRope, native INT8/FP8/NVFP4/BF16 CheckpointWeightStore, unified AutoencoderKLFlux2, native strassen-llm Qwen3-VL) on Strassen Developer API"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,7 +14,7 @@ path = "src/lib.rs"
 [features]
 default = []
 # Real CUDA Driver / cuBLASLt / Strassen kernel sidecar execution.
-cuda = ["strassen/cuda", "strassen-components/cuda", "strassen-model/cuda"]
+cuda = ["strassen/cuda", "strassen-components/cuda", "strassen-llm/cuda", "strassen-model/cuda"]
 
 [dependencies]
 cozy-model-catalog.workspace = true
@@ -23,9 +23,11 @@ serde.workspace = true
 serde_json.workspace = true
 strassen = { path = "../../strassen" }
 strassen-components.workspace = true
+strassen-llm.workspace = true
 strassen-media.workspace = true
 strassen-model.workspace = true
 tensorfs = { workspace = true, default-features = false }
+tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

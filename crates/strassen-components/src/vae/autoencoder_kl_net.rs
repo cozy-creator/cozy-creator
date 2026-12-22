@@ -1,5 +1,5 @@
-//! Pure, stateless [`Net`] encoder & decoder for Conv2d `AutoencoderKL` / `AutoencoderKLFlux2`
-//! checkpoints (`cr-436` Phase 1).
+//! Pure, stateless [`Net`] & [`Ops`] encoder & decoder for Conv2d `AutoencoderKL` /
+//! `AutoencoderKLFlux2` checkpoints (`cr-436` Phase 1).
 //!
 //! Covers FLUX.1, FLUX.2, FLUX.3 Klein, SDXL, FIBO-2, Ideogram 4.6, and asymmetric MOSS-Image
 //! (`[96, 192, 384, 384]` decoder) checkpoints with zero weight structs, zero `WeightLoader`,
@@ -8,13 +8,30 @@
 
 #![forbid(unsafe_code)]
 
-use serde::{Deserialize, Serialize};
-use strassen::author::{AuthorError, AuthorResult, Net, Value};
-use strassen::exec::{AttentionMask, AttentionParams};
+use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+use strassen::author::{
+    AuthorError, AuthorResult, CheckpointMount, CheckpointWeightStore, HostTensor, Net, Value,
+};
+use strassen::exec::{AttentionMask, AttentionParams, ExecError, PlanError, WeightEncoding};
+use strassen::prelude::{Accum, Attn, DType, Ops, Region, Request, Tensor, Tile, TilePlan, Window};
+use strassen_media::tiling::TileGrid2d;
+use tensorfs::format::{Component, Dtype as CozyDtype};
+use tensorfs::store::Checkpoint;
+
+use crate::fixture::{convert_bytes_to_bf16, convert_bytes_to_f32};
 use crate::vae::autoencoder_kl::VaeConfig;
 
-/// Structural hyperparameters for stateless [`Net`] `AutoencoderKL` encode / decode graphs.
+fn default_bn_eps() -> f32 {
+    1e-4
+}
+
+fn default_patch_size() -> usize {
+    1
+}
+
+/// Structural hyperparameters for stateless [`Net`] / [`Ops`] `AutoencoderKL` encode / decode graphs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AutoencoderKlConfig {
     pub in_channels: usize,
@@ -34,6 +51,15 @@ pub struct AutoencoderKlConfig {
     /// When `true`, encode applies `(mean - shift_factor) * scaling_factor` and decode applies
     /// `latent / scaling_factor + shift_factor` (no-op when `scaling_factor == 1.0 && shift_factor == 0.0`).
     pub apply_scaling: bool,
+    /// Whether this VAE normalizes patchified latents via `bn.running_{mean,var}` (`AutoencoderKLFlux2`).
+    #[serde(default)]
+    pub has_batch_norm: bool,
+    /// Epsilon used with `bn.running_var` (`1e-4` for `AutoencoderKLFlux2`).
+    #[serde(default = "default_bn_eps")]
+    pub batch_norm_eps: f32,
+    /// Spatial patchification factor (`2` for `AutoencoderKLFlux2`, `1` for SDXL / FLUX.1).
+    #[serde(default = "default_patch_size")]
+    pub patch_size: usize,
 }
 
 impl AutoencoderKlConfig {
@@ -53,6 +79,9 @@ impl AutoencoderKlConfig {
             has_quant_conv: true,
             has_post_quant_conv: true,
             apply_scaling: true,
+            has_batch_norm: false,
+            batch_norm_eps: 1e-4,
+            patch_size: 1,
         }
     }
 
@@ -69,7 +98,7 @@ impl AutoencoderKlConfig {
         }
     }
 
-    /// FLUX.2 / FLUX.3 Klein / FIBO-2 / Ideogram 4.6 `AutoencoderKLFlux2` (`z = 32`, identity scale).
+    /// FLUX.2 / FLUX.3 Klein / FIBO-2 / Ideogram 4.6 `AutoencoderKLFlux2` (`z = 32`, 2×2 patch + BN).
     pub fn flux2() -> Self {
         Self {
             latent_channels: 32,
@@ -77,8 +106,33 @@ impl AutoencoderKlConfig {
             shift_factor: 0.0,
             has_quant_conv: true,
             has_post_quant_conv: true,
+            has_batch_norm: true,
+            batch_norm_eps: 1e-4,
+            patch_size: 2,
             ..Self::sdxl()
         }
+    }
+
+    /// Infer [`AutoencoderKlConfig`] directly from a `cozytensors/1` `"vae"` [`Component`].
+    pub fn from_component(component: &Component) -> AuthorResult<Self> {
+        let vae_cfg = VaeConfig::from_component(component).map_err(|e| AuthorError::InvalidOp {
+            op: "AutoencoderKlConfig::from_component".into(),
+            detail: e.to_string(),
+        })?;
+        Self::try_from(&vae_cfg)
+    }
+
+    #[inline]
+    pub fn packed_latent_channels(&self) -> usize {
+        self.latent_channels
+            .saturating_mul(self.patch_size)
+            .saturating_mul(self.patch_size)
+    }
+
+    /// Pixels per packed latent token (`spatial_scale_factor * patch_size`; `16` for FLUX.2/FLUX.3).
+    #[inline]
+    pub fn patch_px(&self) -> u32 {
+        (self.spatial_scale_factor().saturating_mul(self.patch_size)) as u32
     }
 
     pub fn flux_3_klein() -> Self {
@@ -130,6 +184,9 @@ impl AutoencoderKlConfig {
             || self.out_channels == 0
             || self.layers_per_block == 0
             || self.norm_num_groups == 0
+            || self.patch_size == 0
+            || !self.batch_norm_eps.is_finite()
+            || self.batch_norm_eps < 0.0
             || self.block_out_channels.is_empty()
             || dec_ch.is_empty()
             || !self.scaling_factor.is_finite()
@@ -154,22 +211,6 @@ impl TryFrom<&VaeConfig> for AutoencoderKlConfig {
     type Error = AuthorError;
 
     fn try_from(v: &VaeConfig) -> AuthorResult<Self> {
-        if v.has_batch_norm {
-            return Err(AuthorError::Unsupported {
-                op: "AutoencoderKlConfig::try_from".to_owned(),
-                detail: "AutoencoderKlConfig does not support VaeConfig.has_batch_norm = true; use a batch-norm-aware VAE forward"
-                    .to_owned(),
-            });
-        }
-        if v.patch_size != 1 {
-            return Err(AuthorError::Unsupported {
-                op: "AutoencoderKlConfig::try_from".to_owned(),
-                detail: format!(
-                    "AutoencoderKlConfig does not support VaeConfig.patch_size = {} (only unpatched patch_size == 1 is supported)",
-                    v.patch_size
-                ),
-            });
-        }
         let cfg = Self {
             in_channels: v.in_channels as usize,
             latent_channels: v.latent_channels as usize,
@@ -187,11 +228,121 @@ impl TryFrom<&VaeConfig> for AutoencoderKlConfig {
             has_quant_conv: v.has_quant_conv,
             has_post_quant_conv: v.has_post_quant_conv,
             apply_scaling: true,
+            has_batch_norm: v.has_batch_norm,
+            batch_norm_eps: v.batch_norm_eps,
+            patch_size: v.patch_size.max(1),
         };
         cfg.validate()?;
         Ok(cfg)
     }
 }
+
+/// Mount a `cozytensors/1` `AutoencoderKL` / `AutoencoderKLFlux2` checkpoint component into
+/// `store` under `slot`:
+/// - Preserves BF16 / F16 weights verbatim with zero CPU conversion.
+/// - Converts any un-cast F32 conv/norm weights to BF16 so CUDA `group_norm_bf16` + cuDNN conv2d
+///   bind cleanly without failing on F32-stored checkpoints.
+/// - Mounts exact F32 forward (`bn.*`) and inverse (`bn.inv.*`) BatchNorm parameters when
+///   `bn.running_mean` & `bn.running_var` are present (`AutoencoderKLFlux2`).
+pub fn mount_autoencoder_kl_slot(
+    store: &CheckpointWeightStore,
+    slot: &str,
+    checkpoint: Arc<Checkpoint>,
+    component: &str,
+) -> AuthorResult<AutoencoderKlConfig> {
+    let comp = checkpoint
+        .component(component)
+        .ok()
+        .or_else(|| checkpoint.header().component("vae"))
+        .or_else(|| checkpoint.header().component("model"))
+        .or_else(|| {
+            checkpoint.components().iter().find(|c| {
+                c.tensors
+                    .iter()
+                    .any(|t| t.key == "decoder.conv_out.weight")
+            })
+        })
+        .ok_or_else(|| AuthorError::InvalidOp {
+            op: "mount_autoencoder_kl_slot".into(),
+            detail: format!("checkpoint missing '{component}' VAE component"),
+        })?;
+    let comp_name = comp.name.clone();
+    let cfg = AutoencoderKlConfig::from_component(comp)?;
+    store.mount(CheckpointMount::new(slot, Arc::clone(&checkpoint), &comp_name))?;
+
+    // CUDA `group_norm` supports BF16/FP16 only: if a checkpoint stores non-BN VAE weights in F32,
+    // convert only those weights once at mount into BF16 overrides.
+    for t in &comp.tensors {
+        if t.dtype == CozyDtype::F32 && !t.key.starts_with("bn.") {
+            let raw = checkpoint
+                .read(&comp_name, &t.key)
+                .map_err(|e| AuthorError::InvalidOp {
+                    op: "mount_autoencoder_kl_slot".into(),
+                    detail: format!("read {comp_name}.{}: {e}", t.key),
+                })?;
+            let bf16 = convert_bytes_to_bf16(t.dtype.name(), &raw).map_err(|e| {
+                AuthorError::InvalidOp {
+                    op: "mount_autoencoder_kl_slot".into(),
+                    detail: format!("convert {comp_name}.{} to bf16: {e}", t.key),
+                }
+            })?;
+            let shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
+            store.insert_bytes(slot, &t.key, shape, WeightEncoding::Bf16, bf16)?;
+        }
+    }
+
+    if cfg.has_batch_norm {
+        let packed = cfg.packed_latent_channels();
+        let read_bn = |key: &str| -> AuthorResult<Option<Vec<f32>>> {
+            let Some(t) = comp.tensors.iter().find(|t| t.key == key) else {
+                return Ok(None);
+            };
+            let raw = checkpoint
+                .read(&comp_name, key)
+                .map_err(|e| AuthorError::InvalidOp {
+                    op: "mount_autoencoder_kl_slot".into(),
+                    detail: format!("read {comp_name}.{key}: {e}"),
+                })?;
+            let vals = convert_bytes_to_f32(t.dtype.name(), &raw).map_err(|e| {
+                AuthorError::InvalidOp {
+                    op: "mount_autoencoder_kl_slot".into(),
+                    detail: format!("decode {comp_name}.{key}: {e}"),
+                }
+            })?;
+            if vals.len() != packed {
+                return Err(AuthorError::InvalidShape {
+                    op: "mount_autoencoder_kl_slot".into(),
+                    detail: format!("{comp_name}.{key} len {} != packed {packed}", vals.len()),
+                });
+            }
+            Ok(Some(vals))
+        };
+        if let (Some(mean), Some(var)) = (
+            read_bn("bn.running_mean")?,
+            read_bn("bn.running_var")?,
+        ) {
+            let ones = vec![1.0_f32; packed];
+            let zeros = vec![0.0_f32; packed];
+            let stds: Vec<f32> = var
+                .iter()
+                .map(|&v| (v + cfg.batch_norm_eps).sqrt())
+                .collect();
+            store.insert_f32(slot, "bn.weight", [packed], &ones)?;
+            store.insert_f32(slot, "bn.bias", [packed], &zeros)?;
+            store.insert_f32(slot, "bn.running_mean", [packed], &mean)?;
+            store.insert_f32(slot, "bn.running_var", [packed], &var)?;
+            store.insert_f32(slot, "bn.inv.weight", [packed], &stds)?;
+            store.insert_f32(slot, "bn.inv.bias", [packed], &mean)?;
+            store.insert_f32(slot, "bn.inv.running_mean", [packed], &zeros)?;
+            store.insert_f32(slot, "bn.inv.running_var", [packed], &ones)?;
+        }
+    }
+    Ok(cfg)
+}
+
+// ============================================================================
+// Stateless `Net<'g>` Encoder & Decoder (Legacy-Compatible Surface)
+// ============================================================================
 
 /// Encode NCHW `[N, in_channels, H, W]` pixels in `[-1, 1]` into raw Gaussian posterior moments
 /// `[N, 2 * latent_channels, H / scale, W / scale]` (`[mean, logvar]`).
@@ -259,8 +410,7 @@ pub fn autoencoder_kl_encode_moments<'g>(
 }
 
 /// Encode NCHW `[N, in_channels, H, W]` pixels in `[-1, 1]` into the posterior mode latent
-/// `[N, latent_channels, H / scale, W / scale]`, applying `(mean - shift_factor) * scaling_factor`
-/// when `cfg.apply_scaling` is enabled.
+/// `[N, latent_channels, H / scale, W / scale]`.
 pub fn autoencoder_kl_encode<'g>(
     net: &Net<'g>,
     rgb: Value<'g>,
@@ -279,8 +429,7 @@ pub fn autoencoder_kl_encode<'g>(
     Ok(mean)
 }
 
-/// Decode NCHW `[N, latent_channels, H_lat, W_lat]` latents into `[N, out_channels, H, W]` RGB,
-/// applying `latent / scaling_factor + shift_factor` when `cfg.apply_scaling` is enabled.
+/// Decode NCHW `[N, latent_channels, H_lat, W_lat]` latents into `[N, out_channels, H, W]` RGB.
 pub fn autoencoder_kl_decode<'g>(
     net: &Net<'g>,
     latent: Value<'g>,
@@ -341,7 +490,7 @@ pub fn autoencoder_kl_decode<'g>(
                 h_s = resnet_block(&up.sub(format!("resnets.{r}")), h_s, r_in, out_c, cfg)?;
             }
             if has_up {
-                let up2x = upsample_nearest_2x(up, h_s)?;
+                let up2x = up.upsample_nearest_2x(h_s)?;
                 h_s = up
                     .sub("upsamplers.0")
                     .conv2d("conv", up2x, out_c, [3, 3], [1, 1], [1, 1])?;
@@ -355,8 +504,430 @@ pub fn autoencoder_kl_decode<'g>(
     dec.conv2d("conv_out", cur, cfg.out_channels, [3, 3], [1, 1], [1, 1])
 }
 
+// ============================================================================
+// Paper-Port `Ops<'g>` Encoder, Decoder & On-Device `AutoencoderKLFlux2`
+// ============================================================================
+
+/// `Ops<'g>`-native `AutoencoderKL` encode (`[N, in_c, H, W]` -> `[N, z_c, H/scale, W/scale]`).
+pub fn autoencoder_kl_encode_ops<'g>(
+    ops: &Ops<'g>,
+    rgb: Value<'g>,
+    cfg: &AutoencoderKlConfig,
+) -> AuthorResult<Value<'g>> {
+    cfg.validate()?;
+    let [_, in_c, h, w] = shape_nchw_ops(ops, rgb, "autoencoder_kl_encode_ops")?;
+    let scale = cfg.spatial_scale_factor();
+    if in_c != cfg.in_channels
+        || h == 0
+        || w == 0
+        || !h.is_multiple_of(scale)
+        || !w.is_multiple_of(scale)
+    {
+        return Err(AuthorError::InvalidShape {
+            op: "autoencoder_kl_encode_ops".to_owned(),
+            detail: format!(
+                "expected [N, {}, H, W] with H,W positive multiples of {scale}, got C={in_c}, H={h}, W={w}",
+                cfg.in_channels
+            ),
+        });
+    }
+
+    let enc = ops.sub("encoder");
+    let first_c = cfg.block_out_channels[0];
+    let last_c = *cfg.block_out_channels.last().unwrap();
+    let mut cur = enc.conv2d("conv_in", rgb, first_c, [3, 3], [1, 1], [1, 1])?;
+
+    let mut prev_c = first_c;
+    for (stage_idx, &out_c) in cfg.block_out_channels.iter().enumerate() {
+        let has_down = stage_idx + 1 < cfg.block_out_channels.len();
+        cur = enc.block(stage_idx, "down_blocks", |down| {
+            let mut h_s = cur;
+            for r in 0..cfg.layers_per_block {
+                let r_in = if r == 0 { prev_c } else { out_c };
+                h_s = resnet_block_ops(&down.sub(format!("resnets.{r}")), h_s, r_in, out_c, cfg)?;
+            }
+            if has_down {
+                let padded = down.pad_2d(h_s, 1, 1)?;
+                h_s = down.sub("downsamplers.0").conv2d(
+                    "conv",
+                    padded,
+                    out_c,
+                    [3, 3],
+                    [2, 2],
+                    [0, 0],
+                )?;
+            }
+            Ok(h_s)
+        })?;
+        prev_c = out_c;
+    }
+
+    cur = mid_block_ops(&enc, cur, last_c, cfg)?;
+    cur = enc.silu(enc.group_norm("conv_norm_out", cur, cfg.norm_num_groups, cfg.norm_eps)?)?;
+    let two_z = cfg.latent_channels * 2;
+    cur = enc.conv2d("conv_out", cur, two_z, [3, 3], [1, 1], [1, 1])?;
+    if cfg.has_quant_conv {
+        cur = ops.conv2d("quant_conv", cur, two_z, [1, 1], [1, 1], [0, 0])?;
+    }
+    let mut mean = ops.slice(cur, 1, 0, cfg.latent_channels)?;
+    if cfg.apply_scaling {
+        if cfg.shift_factor.abs() > 1e-9 {
+            mean = add_scalar_ops(ops, mean, -(cfg.shift_factor as f32))?;
+        }
+        if (cfg.scaling_factor - 1.0).abs() > 1e-9 {
+            mean = ops.scale(mean, cfg.scaling_factor as f32)?;
+        }
+    }
+    Ok(mean)
+}
+
+/// `Ops<'g>`-native `AutoencoderKL` decode (`[N, z_c, H_lat, W_lat]` -> `[N, out_c, H, W]`).
+pub fn autoencoder_kl_decode_ops<'g>(
+    ops: &Ops<'g>,
+    latent: Value<'g>,
+    cfg: &AutoencoderKlConfig,
+) -> AuthorResult<Value<'g>> {
+    cfg.validate()?;
+    let [_, z_c, h_lat, w_lat] = shape_nchw_ops(ops, latent, "autoencoder_kl_decode_ops")?;
+    if z_c != cfg.latent_channels || h_lat == 0 || w_lat == 0 {
+        return Err(AuthorError::InvalidShape {
+            op: "autoencoder_kl_decode_ops".to_owned(),
+            detail: format!(
+                "expected [N, {}, H_lat, W_lat] with positive spatial dims, got C={z_c}, H={h_lat}, W={w_lat}",
+                cfg.latent_channels
+            ),
+        });
+    }
+
+    let mut z = latent;
+    if cfg.apply_scaling {
+        if (cfg.scaling_factor - 1.0).abs() > 1e-9 {
+            z = ops.scale(z, (1.0 / cfg.scaling_factor) as f32)?;
+        }
+        if cfg.shift_factor.abs() > 1e-9 {
+            z = add_scalar_ops(ops, z, cfg.shift_factor as f32)?;
+        }
+    }
+    if cfg.has_post_quant_conv {
+        z = ops.conv2d(
+            "post_quant_conv",
+            z,
+            cfg.latent_channels,
+            [1, 1],
+            [1, 1],
+            [0, 0],
+        )?;
+    }
+
+    let rev_ch: Vec<usize> = cfg
+        .effective_decoder_block_out_channels()
+        .iter()
+        .copied()
+        .rev()
+        .collect();
+    let top_c = rev_ch[0];
+    let resnets_per_up = cfg.layers_per_block + 1;
+
+    let dec = ops.sub("decoder");
+    let mut cur = dec.conv2d("conv_in", z, top_c, [3, 3], [1, 1], [1, 1])?;
+    cur = mid_block_ops(&dec, cur, top_c, cfg)?;
+
+    let mut prev_c = top_c;
+    for (stage_idx, &out_c) in rev_ch.iter().enumerate() {
+        let has_up = stage_idx + 1 < rev_ch.len();
+        cur = dec.block(stage_idx, "up_blocks", |up| {
+            let mut h_s = cur;
+            for r in 0..resnets_per_up {
+                let r_in = if r == 0 { prev_c } else { out_c };
+                h_s = resnet_block_ops(&up.sub(format!("resnets.{r}")), h_s, r_in, out_c, cfg)?;
+            }
+            if has_up {
+                let up2x = up.upsample_nearest_2x(h_s)?;
+                h_s = up
+                    .sub("upsamplers.0")
+                    .conv2d("conv", up2x, out_c, [3, 3], [1, 1], [1, 1])?;
+            }
+            Ok(h_s)
+        })?;
+        prev_c = out_c;
+    }
+
+    cur = dec.silu(dec.group_norm("conv_norm_out", cur, cfg.norm_num_groups, cfg.norm_eps)?)?;
+    dec.conv2d("conv_out", cur, cfg.out_channels, [3, 3], [1, 1], [1, 1])
+}
+
+/// Patchify `[1, z_c, rows*p, cols*p]` NCHW posterior mode latent into `[rows*cols, z_c*p*p]`
+/// tokens and apply exact F32 `AutoencoderKLFlux2` `bn` normalization when mounted.
+pub fn flux2_latent_nchw_to_tokens<'g>(
+    ops: &Ops<'g>,
+    latent: Value<'g>,
+    cfg: &AutoencoderKlConfig,
+) -> AuthorResult<Value<'g>> {
+    cfg.validate()?;
+    let [n, z_c, h_lat, w_lat] = shape_nchw_ops(ops, latent, "flux2_latent_nchw_to_tokens")?;
+    let p = cfg.patch_size;
+    if n != 1 || z_c != cfg.latent_channels || !h_lat.is_multiple_of(p) || !w_lat.is_multiple_of(p)
+    {
+        return Err(AuthorError::InvalidShape {
+            op: "flux2_latent_nchw_to_tokens".into(),
+            detail: format!(
+                "expected [1, {}, H_lat, W_lat] divisible by patch_size {p}, got [{n}, {z_c}, {h_lat}, {w_lat}]",
+                cfg.latent_channels
+            ),
+        });
+    }
+    let (rows, cols, packed_c) = (h_lat / p, w_lat / p, cfg.packed_latent_channels());
+    let mut grid = if p == 1 {
+        latent
+    } else {
+        let r6 = ops.reshape(latent, [1, z_c, rows, p, cols, p])?;
+        let p6 = ops.permute(r6, &[0, 1, 3, 5, 2, 4])?;
+        ops.reshape(p6, [1, packed_c, rows, cols])?
+    };
+    if cfg.has_batch_norm
+        && ops.has_weight("bn.weight")
+        && ops.has_weight("bn.bias")
+        && ops.has_weight("bn.running_mean")
+        && ops.has_weight("bn.running_var")
+    {
+        grid = ops.batch_norm_2d("bn", grid, cfg.batch_norm_eps, false)?;
+    }
+    let nhwc = ops.permute(grid, &[0, 2, 3, 1])?;
+    ops.reshape(nhwc, [rows * cols, packed_c])
+}
+
+/// Denormalize `[rows*cols, z_c*p*p]` FLUX.2/FLUX.3 tokens via `bn.inv` (when mounted) and
+/// unpatchify back to `[1, z_c, rows*p, cols*p]` NCHW in `DType::Bf16`.
+pub fn flux2_tokens_to_latent_nchw<'g>(
+    ops: &Ops<'g>,
+    tokens: Value<'g>,
+    rows: usize,
+    cols: usize,
+    cfg: &AutoencoderKlConfig,
+) -> AuthorResult<Value<'g>> {
+    cfg.validate()?;
+    let shape = ops.shape(tokens)?;
+    let packed_c = cfg.packed_latent_channels();
+    if shape.as_slice() != [rows * cols, packed_c] || rows == 0 || cols == 0 {
+        return Err(AuthorError::InvalidShape {
+            op: "flux2_tokens_to_latent_nchw".into(),
+            detail: format!(
+                "expected [{}, {packed_c}], got {shape:?} (rows={rows}, cols={cols})",
+                rows * cols
+            ),
+        });
+    }
+    let mut grid = ops.permute(ops.reshape(tokens, [1, rows, cols, packed_c])?, &[0, 3, 1, 2])?;
+    if cfg.has_batch_norm
+        && ops.has_weight("bn.inv.weight")
+        && ops.has_weight("bn.inv.bias")
+        && ops.has_weight("bn.inv.running_mean")
+        && ops.has_weight("bn.inv.running_var")
+    {
+        grid = ops.batch_norm_2d("bn.inv", grid, 0.0, false)?;
+    }
+    if ops.dtype(grid)? != DType::Bf16 {
+        grid = ops.cast(grid, DType::Bf16)?;
+    }
+    let p = cfg.patch_size;
+    if p == 1 {
+        Ok(grid)
+    } else {
+        let r6 = ops.reshape(grid, [1, cfg.latent_channels, p, p, rows, cols])?;
+        let p6 = ops.permute(r6, &[0, 1, 4, 2, 5, 3])?;
+        ops.reshape(p6, [1, cfg.latent_channels, rows * p, cols * p])
+    }
+}
+
+/// Complete on-device `AutoencoderKLFlux2` encode (`[1, C, H, W]` -> `[rows*cols, packed_c]` tokens).
+pub fn flux2_vae_encode_tokens<'g>(
+    ops: &Ops<'g>,
+    rgb: Value<'g>,
+    cfg: &AutoencoderKlConfig,
+) -> AuthorResult<Value<'g>> {
+    let mean = autoencoder_kl_encode_ops(ops, rgb, cfg)?;
+    flux2_latent_nchw_to_tokens(ops, mean, cfg)
+}
+
+/// Complete on-device `AutoencoderKLFlux2` decode (`[rows*cols, packed_c]` tokens -> `[1, out_c, H, W]`).
+pub fn flux2_vae_decode_tokens<'g>(
+    ops: &Ops<'g>,
+    tokens: Value<'g>,
+    rows: usize,
+    cols: usize,
+    cfg: &AutoencoderKlConfig,
+) -> AuthorResult<Value<'g>> {
+    let latent = flux2_tokens_to_latent_nchw(ops, tokens, rows, cols, cfg)?;
+    autoencoder_kl_decode_ops(ops, latent, cfg)
+}
+
+fn is_oom_or_infeasible(err: &AuthorError) -> bool {
+    matches!(
+        err,
+        AuthorError::Exec(ExecError::OutOfMemory { .. } | ExecError::LadderExhausted { .. })
+            | AuthorError::Plan(PlanError::InfeasibleFloor { .. })
+    )
+}
+
+/// Untiled-first on-device `AutoencoderKLFlux2` encode inside a [`Request<'r>`], stepping down
+/// to on-device feathered tiles (`req.tile_map`) ONLY if an extreme VRAM cap triggers OOM.
+pub async fn encode_flux2_rgb_adaptive<'r>(
+    req: &mut Request<'r>,
+    rgb_nchw: HostTensor,
+    vae_slot: &str,
+    cfg: &AutoencoderKlConfig,
+) -> AuthorResult<Tensor<'r>> {
+    cfg.validate()?;
+    let rgb_dev = req.import(rgb_nchw).await?;
+    match req
+        .compute(&rgb_dev, |ops, x| {
+            flux2_vae_encode_tokens(&ops.slot(vae_slot)?, x, cfg)
+        })
+        .await
+    {
+        Ok(toks) => return Ok(toks),
+        Err(err) if is_oom_or_infeasible(&err) => {}
+        Err(err) => return Err(err),
+    }
+
+    let shape = rgb_dev.shape();
+    let scale = cfg.spatial_scale_factor();
+    let (h_lat, w_lat) = (shape[2] / scale, shape[3] / scale);
+    let max_lat = h_lat.max(w_lat);
+    let mut last_err = None;
+    for tile_lat in [128usize, 64, 32] {
+        if tile_lat >= max_lat && tile_lat > 32 {
+            continue;
+        }
+        let ov_lat = (tile_lat / 4).min(16);
+        let grid = TileGrid2d::new(h_lat, w_lat, tile_lat, tile_lat, ov_lat, ov_lat).map_err(
+            |e| AuthorError::InvalidShape {
+                op: "encode_flux2_rgb_adaptive".into(),
+                detail: e.to_string(),
+            },
+        )?;
+        let tiles: Vec<Tile> = grid
+            .tiles()
+            .iter()
+            .map(|&r| {
+                let s = r.scale(scale);
+                Tile::new(
+                    Region::rect_2d(s.y, s.x, s.height, s.width),
+                    Region::rect_2d(r.y, r.x, r.height, r.width),
+                    Window::Ramp,
+                )
+            })
+            .collect();
+        let plan = TilePlan::approximate("flux2_vae_encode", tiles, Accum::F32);
+        match req
+            .tile_map(&rgb_dev, &plan, |ops, x_tile| {
+                autoencoder_kl_encode_ops(&ops.slot(vae_slot)?, x_tile, cfg)
+            })
+            .await
+        {
+            Ok(latent_nchw) => {
+                return req
+                    .compute(&latent_nchw, |ops, z| {
+                        flux2_latent_nchw_to_tokens(&ops.slot(vae_slot)?, z, cfg)
+                    })
+                    .await;
+            }
+            Err(err) if is_oom_or_infeasible(&err) => last_err = Some(err),
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| AuthorError::InvalidOp {
+        op: "encode_flux2_rgb_adaptive".into(),
+        detail: "exhausted adaptive VAE encode tile sizes".into(),
+    }))
+}
+
+/// Untiled-first on-device `AutoencoderKLFlux2` decode inside a [`Request<'r>`], stepping down
+/// to on-device feathered tiles (`req.tile_map`) ONLY if an extreme VRAM cap triggers OOM.
+pub async fn decode_flux2_tokens_adaptive<'r>(
+    req: &mut Request<'r>,
+    tokens: &Tensor<'r>,
+    rows: usize,
+    cols: usize,
+    vae_slot: &str,
+    cfg: &AutoencoderKlConfig,
+) -> AuthorResult<Tensor<'r>> {
+    cfg.validate()?;
+    match req
+        .compute(tokens, |ops, z| {
+            flux2_vae_decode_tokens(&ops.slot(vae_slot)?, z, rows, cols, cfg)
+        })
+        .await
+    {
+        Ok(rgb_dev) => return Ok(rgb_dev),
+        Err(err) if is_oom_or_infeasible(&err) => {}
+        Err(err) => return Err(err),
+    }
+
+    let unpatched_dev = req
+        .compute(tokens, |ops, z| {
+            flux2_tokens_to_latent_nchw(&ops.slot(vae_slot)?, z, rows, cols, cfg)
+        })
+        .await?;
+
+    let (h_lat, w_lat) = (rows * cfg.patch_size, cols * cfg.patch_size);
+    let scale = cfg.decoder_spatial_scale_factor();
+    let max_lat = h_lat.max(w_lat);
+    let mut last_err = None;
+    for tile_lat in [128usize, 64, 32] {
+        if tile_lat >= max_lat && tile_lat > 32 {
+            continue;
+        }
+        let ov_lat = (tile_lat / 4).min(16);
+        let grid = TileGrid2d::new(h_lat, w_lat, tile_lat, tile_lat, ov_lat, ov_lat).map_err(
+            |e| AuthorError::InvalidShape {
+                op: "decode_flux2_tokens_adaptive".into(),
+                detail: e.to_string(),
+            },
+        )?;
+        let tiles: Vec<Tile> = grid
+            .tiles()
+            .iter()
+            .map(|&r| {
+                let d = r.scale(scale);
+                Tile::new(
+                    Region::rect_2d(r.y, r.x, r.height, r.width),
+                    Region::rect_2d(d.y, d.x, d.height, d.width),
+                    Window::Ramp,
+                )
+            })
+            .collect();
+        let plan = TilePlan::approximate("flux2_vae_decode", tiles, Accum::F32);
+        match req
+            .tile_map(&unpatched_dev, &plan, |ops, z_tile| {
+                autoencoder_kl_decode_ops(&ops.slot(vae_slot)?, z_tile, cfg)
+            })
+            .await
+        {
+            Ok(rgb_dev) => return Ok(rgb_dev),
+            Err(err) if is_oom_or_infeasible(&err) => last_err = Some(err),
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| AuthorError::InvalidOp {
+        op: "decode_flux2_tokens_adaptive".into(),
+        detail: "exhausted adaptive VAE decode tile sizes".into(),
+    }))
+}
+
 fn shape_nchw<'g>(net: &Net<'g>, x: Value<'g>, op: &str) -> AuthorResult<[usize; 4]> {
     let shape = net.shape(x)?;
+    shape
+        .as_slice()
+        .try_into()
+        .map_err(|_| AuthorError::InvalidShape {
+            op: op.to_owned(),
+            detail: format!("expected 4D NCHW tensor, got {shape:?}"),
+        })
+}
+
+fn shape_nchw_ops<'g>(ops: &Ops<'g>, x: Value<'g>, op: &str) -> AuthorResult<[usize; 4]> {
+    let shape = ops.shape(x)?;
     shape
         .as_slice()
         .try_into()
@@ -372,15 +943,9 @@ fn add_scalar<'g>(net: &Net<'g>, x: Value<'g>, delta: f32) -> AuthorResult<Value
     net.add(x, net.scale(ones, delta)?)
 }
 
-/// Bit-exact 2× nearest-neighbor spatial upsampling on NCHW `[N, C, H, W] -> [N, C, 2*H, 2*W]`
-/// expressed purely via bindable `reshape` + `concat`.
-fn upsample_nearest_2x<'g>(net: &Net<'g>, x: Value<'g>) -> AuthorResult<Value<'g>> {
-    let [n, c, h, w] = shape_nchw(net, x, "upsample_nearest_2x")?;
-    let x_w = net.reshape(x, [n, c, h, w, 1])?;
-    let x_w2 = net.concat(&[x_w, x_w], 4)?;
-    let x_h = net.reshape(x_w2, [n, c, h, 1, w * 2])?;
-    let x_h2 = net.concat(&[x_h, x_h], 3)?;
-    net.reshape(x_h2, [n, c, h * 2, w * 2])
+fn add_scalar_ops<'g>(ops: &Ops<'g>, x: Value<'g>, delta: f32) -> AuthorResult<Value<'g>> {
+    let ones = ops.two_sigmoid(ops.scale(x, 0.0)?)?;
+    ops.add(x, ops.scale(ones, delta)?)
 }
 
 fn mid_block<'g>(
@@ -393,6 +958,19 @@ fn mid_block<'g>(
         let h0 = resnet_block(&mid.sub("resnets.0"), x, c, c, cfg)?;
         let ha = mid_attention(&mid.sub("attentions.0"), h0, c, cfg)?;
         resnet_block(&mid.sub("resnets.1"), ha, c, c, cfg)
+    })
+}
+
+fn mid_block_ops<'g>(
+    ops: &Ops<'g>,
+    x: Value<'g>,
+    c: usize,
+    cfg: &AutoencoderKlConfig,
+) -> AuthorResult<Value<'g>> {
+    ops.block_named("mid_block", |mid| {
+        let h0 = resnet_block_ops(&mid.sub("resnets.0"), x, c, c, cfg)?;
+        let ha = mid_attention_ops(&mid.sub("attentions.0"), h0, c, cfg)?;
+        resnet_block_ops(&mid.sub("resnets.1"), ha, c, c, cfg)
     })
 }
 
@@ -413,6 +991,25 @@ fn resnet_block<'g>(
         x
     };
     net.add(h, skip)
+}
+
+fn resnet_block_ops<'g>(
+    ops: &Ops<'g>,
+    x: Value<'g>,
+    in_c: usize,
+    out_c: usize,
+    cfg: &AutoencoderKlConfig,
+) -> AuthorResult<Value<'g>> {
+    let h = ops.silu(ops.group_norm("norm1", x, cfg.norm_num_groups, cfg.norm_eps)?)?;
+    let h = ops.conv2d("conv1", h, out_c, [3, 3], [1, 1], [1, 1])?;
+    let h = ops.silu(ops.group_norm("norm2", h, cfg.norm_num_groups, cfg.norm_eps)?)?;
+    let h = ops.conv2d("conv2", h, out_c, [3, 3], [1, 1], [1, 1])?;
+    let skip = if in_c != out_c {
+        ops.conv2d("conv_shortcut", x, out_c, [1, 1], [1, 1], [0, 0])?
+    } else {
+        x
+    };
+    ops.add(h, skip)
 }
 
 fn mid_attention<'g>(
@@ -441,6 +1038,27 @@ fn mid_attention<'g>(
         .linear_opt_bias("0", net.reshape(attn, [n, seq, c])?, c)?;
     let proj_nchw = net.reshape(net.permute(proj, &[0, 2, 1])?, [n, c, h, w])?;
     net.add(x, proj_nchw)
+}
+
+fn mid_attention_ops<'g>(
+    ops: &Ops<'g>,
+    x: Value<'g>,
+    c: usize,
+    cfg: &AutoencoderKlConfig,
+) -> AuthorResult<Value<'g>> {
+    let [n, ch, h, w] = shape_nchw_ops(ops, x, "mid_attention_ops")?;
+    let seq = h * w;
+    let normed = ops.group_norm("group_norm", x, cfg.norm_num_groups, cfg.norm_eps)?;
+    let flat = ops.permute(ops.reshape(normed, [n, ch, seq])?, &[0, 2, 1])?;
+    let q = ops.reshape(ops.linear_opt_bias("to_q", flat, c)?, [n, seq, 1, c])?;
+    let k = ops.reshape(ops.linear_opt_bias("to_k", flat, c)?, [n, seq, 1, c])?;
+    let v = ops.reshape(ops.linear_opt_bias("to_v", flat, c)?, [n, seq, 1, c])?;
+    let attn = ops.attention(q, &[(k, v)], &Attn::new(1, 1, c))?;
+    let proj = ops
+        .sub("to_out")
+        .linear_opt_bias("0", ops.reshape(attn, [n, seq, c])?, c)?;
+    let proj_nchw = ops.reshape(ops.permute(proj, &[0, 2, 1])?, [n, c, h, w])?;
+    ops.add(x, proj_nchw)
 }
 
 #[cfg(test)]
@@ -485,14 +1103,29 @@ mod tests {
             cfg.effective_decoder_block_out_channels(),
         );
         let two_z = cfg.latent_channels * 2;
-        add_wb(&mut r, "encoder.conv_in", vec![ec[0], cfg.in_channels, 3, 3], ec[0]);
+        add_wb(
+            &mut r,
+            "encoder.conv_in",
+            vec![ec[0], cfg.in_channels, 3, 3],
+            ec[0],
+        );
         let mut prev = ec[0];
         for (i, &oc) in ec.iter().enumerate() {
             for j in 0..cfg.layers_per_block {
-                add_resnet(&mut r, &format!("encoder.down_blocks.{i}.resnets.{j}"), if j == 0 { prev } else { oc }, oc);
+                add_resnet(
+                    &mut r,
+                    &format!("encoder.down_blocks.{i}.resnets.{j}"),
+                    if j == 0 { prev } else { oc },
+                    oc,
+                );
             }
             if i + 1 < ec.len() {
-                add_wb(&mut r, &format!("encoder.down_blocks.{i}.downsamplers.0.conv"), vec![oc, oc, 3, 3], oc);
+                add_wb(
+                    &mut r,
+                    &format!("encoder.down_blocks.{i}.downsamplers.0.conv"),
+                    vec![oc, oc, 3, 3],
+                    oc,
+                );
             }
             prev = oc;
         }
@@ -508,26 +1141,55 @@ mod tests {
             add_wb(&mut r, "post_quant_conv", vec![z, z, 1, 1], z);
         }
         let rev_d: Vec<usize> = dc.iter().copied().rev().collect();
-        add_wb(&mut r, "decoder.conv_in", vec![rev_d[0], cfg.latent_channels, 3, 3], rev_d[0]);
+        add_wb(
+            &mut r,
+            "decoder.conv_in",
+            vec![rev_d[0], cfg.latent_channels, 3, 3],
+            rev_d[0],
+        );
         add_mid(&mut r, "decoder.mid_block", rev_d[0]);
         prev = rev_d[0];
         for (i, &oc) in rev_d.iter().enumerate() {
             for j in 0..(cfg.layers_per_block + 1) {
-                add_resnet(&mut r, &format!("decoder.up_blocks.{i}.resnets.{j}"), if j == 0 { prev } else { oc }, oc);
+                add_resnet(
+                    &mut r,
+                    &format!("decoder.up_blocks.{i}.resnets.{j}"),
+                    if j == 0 { prev } else { oc },
+                    oc,
+                );
             }
             if i + 1 < rev_d.len() {
-                add_wb(&mut r, &format!("decoder.up_blocks.{i}.upsamplers.0.conv"), vec![oc, oc, 3, 3], oc);
+                add_wb(
+                    &mut r,
+                    &format!("decoder.up_blocks.{i}.upsamplers.0.conv"),
+                    vec![oc, oc, 3, 3],
+                    oc,
+                );
             }
             prev = oc;
         }
         let bot_d = *rev_d.last().unwrap();
         add_wb(&mut r, "decoder.conv_norm_out", vec![bot_d], bot_d);
-        add_wb(&mut r, "decoder.conv_out", vec![cfg.out_channels, bot_d, 3, 3], cfg.out_channels);
+        add_wb(
+            &mut r,
+            "decoder.conv_out",
+            vec![cfg.out_channels, bot_d, 3, 3],
+            cfg.out_channels,
+        );
+        if cfg.has_batch_norm {
+            let packed = cfg.packed_latent_channels();
+            for pfx in ["bn", "bn.inv"] {
+                for leaf in ["weight", "bias", "running_mean", "running_var"] {
+                    r.insert_f32("model", format!("{pfx}.{leaf}"), vec![packed])
+                        .unwrap();
+                }
+            }
+        }
         r
     }
 
     #[test]
-    fn autoencoder_kl_encode_and_decode_bind_cleanly_on_sm120() {
+    fn autoencoder_kl_and_flux2_bn_ops_bind_cleanly_on_sm120() {
         let cfg = AutoencoderKlConfig {
             in_channels: 3,
             latent_channels: 4,
@@ -537,11 +1199,14 @@ mod tests {
             layers_per_block: 1,
             norm_num_groups: 4,
             norm_eps: 1e-6,
-            scaling_factor: 0.3611,
-            shift_factor: 0.1159,
+            scaling_factor: 1.0,
+            shift_factor: 0.0,
             has_quant_conv: true,
             has_post_quant_conv: true,
             apply_scaling: true,
+            has_batch_norm: true,
+            batch_norm_eps: 1e-4,
+            patch_size: 2,
         };
         let resolver = populate_tiny_vae(&cfg);
         let budget = HardwareBudget {
@@ -565,37 +1230,23 @@ mod tests {
         };
 
         let rgb = TensorDesc::new(vec![1, 3, 8, 8], DType::Bf16, Layout::Nchw);
-        let enc_graph = Net::record(&[("rgb", rgb)], &resolver, |net, xs| {
+        let enc_graph = Net::record(&[("rgb", rgb.clone())], &resolver, |net, xs| {
             autoencoder_kl_encode(net, xs[0], &cfg)
         })
         .expect("AutoencoderKL encode records cleanly");
         check_sm120(&enc_graph, &[1, 4, 4, 4]);
 
-        let lat = TensorDesc::new(vec![1, 4, 4, 4], DType::Bf16, Layout::Nchw);
-        let dec_graph = Net::record(&[("latent", lat)], &resolver, |net, xs| {
-            autoencoder_kl_decode(net, xs[0], &cfg)
+        let flux2_enc = Ops::record(&[("rgb", rgb)], &resolver, |ops, xs| {
+            flux2_vae_encode_tokens(ops, xs[0], &cfg)
         })
-        .expect("AutoencoderKL decode records cleanly");
-        check_sm120(&dec_graph, &[1, 3, 8, 8]);
-    }
+        .expect("Flux2 encode tokens records cleanly");
+        check_sm120(&flux2_enc, &[4, 16]);
 
-    #[test]
-    fn try_from_vae_config_refuses_batch_norm_and_non_unit_patch_size() {
-        let mut ok_cfg = VaeConfig::sdxl();
-        ok_cfg.has_batch_norm = false;
-        ok_cfg.patch_size = 1;
-        assert!(AutoencoderKlConfig::try_from(&ok_cfg).is_ok());
-
-        let mut bn_cfg = ok_cfg.clone();
-        bn_cfg.has_batch_norm = true;
-        let err_bn = AutoencoderKlConfig::try_from(&bn_cfg)
-            .expect_err("has_batch_norm=true must be refused loudly");
-        assert!(matches!(err_bn, AuthorError::Unsupported { .. }));
-
-        let mut patch_cfg = ok_cfg;
-        patch_cfg.patch_size = 2;
-        let err_patch = AutoencoderKlConfig::try_from(&patch_cfg)
-            .expect_err("patch_size != 1 must be refused loudly");
-        assert!(matches!(err_patch, AuthorError::Unsupported { .. }));
+        let toks = TensorDesc::contiguous(vec![4, 16], DType::F32);
+        let flux2_dec = Ops::record(&[("tokens", toks)], &resolver, |ops, xs| {
+            flux2_vae_decode_tokens(ops, xs[0], 2, 2, &cfg)
+        })
+        .expect("Flux2 decode tokens records cleanly");
+        check_sm120(&flux2_dec, &[1, 3, 8, 8]);
     }
 }

@@ -30,7 +30,7 @@ pub mod text_encoder;
 pub mod vram;
 pub mod weights;
 pub use crate::adapters::{AdapterStackCache, load_peft_lora_from_checkpoint};
-pub use crate::author_host::HostAuthorSession;
+pub use crate::author_host::{HostAuthorSession, mount_hf_llm_checkpoint_slot};
 pub use crate::text_encoder::{ChatTemplate, encode_text_bf16};
 pub use crate::weights::{open_component_loader, load_checkpoint_tokenizer};
 
@@ -48,7 +48,8 @@ pub use crate::diffusion::{
     ReferenceFitMode, ReferencePrepSpec, STAGE_DECODING, STAGE_DENOISING, STAGE_ENCODING_PROMPT,
     STAGE_LOADING_TEXT_ENCODER, StagedPromptEncoding, StandardDiffusionTaps, SupportedPolicies,
     TAP_DECODED_RGB, TAP_FINAL_LATENT, TAP_INIT_NOISE, TAP_PROMPT_EMBEDS,
-    check_step_yield_and_cancel, compute_aspect_snapped_size, emit_standard_diffusion_taps,
+    check_step_yield_and_cancel, compute_aspect_snapped_size, detect_component_quant_lane,
+    emit_standard_diffusion_taps,
     encode_image_artifact, encode_prompt_pair_with_stages, encode_prompt_with_stages,
     enter_sampler_yield_scope, init_latent_noise_bf16_f32, init_latent_noise_f32,
     planar_f32_neg1_pos1_to_rgb8, planar_f32_neg1_pos1_to_rgba8, planar_f32_zero_one_to_rgb8,

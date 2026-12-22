@@ -92,8 +92,10 @@ pub use autoencoder_kl::{
     prepare_reference_rgb,
 };
 pub use autoencoder_kl_net::{
-    AutoencoderKlConfig, autoencoder_kl_decode, autoencoder_kl_encode,
-    autoencoder_kl_encode_moments,
+    AutoencoderKlConfig, autoencoder_kl_decode, autoencoder_kl_decode_ops, autoencoder_kl_encode,
+    autoencoder_kl_encode_moments, autoencoder_kl_encode_ops, decode_flux2_tokens_adaptive,
+    encode_flux2_rgb_adaptive, flux2_latent_nchw_to_tokens, flux2_tokens_to_latent_nchw,
+    flux2_vae_decode_tokens, flux2_vae_encode_tokens, mount_autoencoder_kl_slot,
 };
 pub use dcae::{
     DCAE_V_F32T4C32_TENSOR_COUNT, DcaeV, DcaeVConfig, DcaeVDecoder, DcaeVEncoder, DcaeVTileConfig,

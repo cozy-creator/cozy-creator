@@ -1,9 +1,7 @@
 //! FLUX.3 Image Klein domain configuration, `DitArchitecture`, `D8` 4081->4096 prompt padding,
-//! quantization lane expert policy, and alpha-shifted sampling regime resolution (`flux-3-klein`).
+//! and quantization lane policy (`flux-3-klein`).
 
 #![forbid(unsafe_code)]
-
-use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use strassen::kernels::QuantLane;
@@ -49,29 +47,6 @@ pub fn padded_text_token_len(real_tokens: usize) -> usize {
         .div_ceil(FLUX3_PAD_MULTIPLE)
         .saturating_mul(FLUX3_PAD_MULTIPLE)
         .min(FLUX3_MAX_TEXT_TOKENS)
-}
-
-/// Exact FLUX.3 Klein alpha-shifted schedule (`alpha * t / (1 + (alpha - 1) * t)` over
-/// `linspace(1.0, 0.0, steps + 1)`).
-pub fn alpha_shift_schedule(steps: usize, alpha: f64) -> Vec<f64> {
-    strassen::diffusion::TimestepSchedule::shifted_rational(steps, alpha).into_sigmas()
-}
-
-/// Reusable FLUX.3 alpha-shifted timestep schedule builder (`alpha = 16.0` by default).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct Flux3AlphaSchedule {
-    pub alpha: f64,
-}
-
-impl Default for Flux3AlphaSchedule {
-    fn default() -> Self {
-        Self { alpha: FLUX3_DEFAULT_ALPHA }
-    }
-}
-
-impl Flux3AlphaSchedule {
-    pub fn new(alpha: f64) -> Self { Self { alpha } }
-    pub fn sigmas(&self, steps: usize) -> Vec<f64> { alpha_shift_schedule(steps, self.alpha) }
 }
 
 /// Exact structural hyperparameters of `Flux3Transformer2DModel`.
@@ -256,9 +231,7 @@ pub fn looks_like_flux3_klein_component(component: &Component) -> bool {
         && insp.has_tensor("single_transformer_blocks.0.attn.to_q.weight")
 }
 
-/// FLUX.3 Klein quantization expert policy (`quantize.py`):
-/// - `x_embedders.*`, `timestep_embedder.*`, `target_timestep_embedder.*`, `proj_out`, and Q/K norms stay BF16.
-/// - 4-bit lanes apply to the 43 DiT block linears; shared modulations/`context_embedder`/`norm_out` stay INT8.
+/// FLUX.3 Klein quantization expert policy (`quantize.py`).
 pub fn flux3_klein_tensor_lane(checkpoint_lane: QuantLane, key: &str) -> QuantLane {
     if matches!(checkpoint_lane, QuantLane::Bf16 | QuantLane::Fp16) {
         return checkpoint_lane;
@@ -283,114 +256,20 @@ pub fn flux3_klein_tensor_lane(checkpoint_lane: QuantLane, key: &str) -> QuantLa
     QuantLane::Bf16
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Flux3KleinRegime { Base, Distilled }
-
-impl Flux3KleinRegime {
-    #[inline] pub const fn from_config(cfg: &Flux3KleinConfig) -> Self { if cfg.flow_map { Self::Distilled } else { Self::Base } }
-    #[inline] pub const fn default_steps(self) -> usize { match self { Self::Base => FLUX3_BASE_DEFAULT_STEPS, Self::Distilled => FLUX3_TURBO_DEFAULT_STEPS } }
-    #[inline] pub const fn max_steps(self) -> usize { match self { Self::Base => FLUX3_BASE_MAX_STEPS, Self::Distilled => FLUX3_TURBO_MAX_STEPS } }
-    #[inline] pub const fn default_guidance(self) -> Option<f32> { match self { Self::Base => Some(FLUX3_BASE_DEFAULT_GUIDANCE), Self::Distilled => None } }
-}
-
 pub fn default_steps(variant: &str, turbo: bool) -> usize {
-    if turbo || variant.contains("distilled") || variant.contains("turbo") { FLUX3_TURBO_DEFAULT_STEPS } else { FLUX3_BASE_DEFAULT_STEPS }
+    if turbo || variant.contains("distilled") || variant.contains("turbo") {
+        FLUX3_TURBO_DEFAULT_STEPS
+    } else {
+        FLUX3_BASE_DEFAULT_STEPS
+    }
 }
 
 pub fn default_guidance(variant: &str, turbo: bool) -> f32 {
-    if turbo || variant.contains("distilled") || variant.contains("turbo") { 1.0 } else { FLUX3_BASE_DEFAULT_GUIDANCE }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Flux3KleinEndpoint { Generate, GenerateTurbo, Image, Upscale }
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Flux3KleinSamplingPlan {
-    pub regime: Flux3KleinRegime,
-    pub steps: usize,
-    pub guidance: Option<f32>,
-    pub use_cfg: bool,
-    pub use_condition_cache: bool,
-    pub use_flow_map: bool,
-    pub warnings: Vec<String>,
-}
-
-pub fn resolve_sampling_plan(
-    cfg: &Flux3KleinConfig,
-    steps_override: Option<usize>,
-    guidance_override: Option<f32>,
-) -> Flux3KleinSamplingPlan {
-    let regime = Flux3KleinRegime::from_config(cfg);
-    let mut warnings = Vec::new();
-    let steps = match steps_override {
-        Some(s) => {
-            let clamped = s.clamp(1, regime.max_steps());
-            if clamped != s {
-                warnings.push(format!("steps clamped from {s} to {clamped} (valid range 1..={})", regime.max_steps()));
-            }
-            clamped
-        }
-        None => regime.default_steps(),
-    };
-    let guidance = match regime {
-        Flux3KleinRegime::Distilled => {
-            if guidance_override.is_some() {
-                warnings.push("ignored: FLUX.3 Klein distilled flow-map takes no guidance".into());
-            }
-            None
-        }
-        Flux3KleinRegime::Base => {
-            let raw = guidance_override.unwrap_or(FLUX3_BASE_DEFAULT_GUIDANCE);
-            let clamped = if raw.is_finite() { raw.clamp(1.0, FLUX3_MAX_GUIDANCE) } else { FLUX3_BASE_DEFAULT_GUIDANCE };
-            if (clamped - raw).abs() > f32::EPSILON || !raw.is_finite() {
-                warnings.push(format!("guidance clamped from {raw} to {clamped} (valid range 1.0..={FLUX3_MAX_GUIDANCE})"));
-            }
-            Some(clamped)
-        }
-    };
-    Flux3KleinSamplingPlan {
-        regime,
-        steps,
-        guidance,
-        use_cfg: matches!(regime, Flux3KleinRegime::Base) && guidance.is_some_and(|g| g > 1.0),
-        use_condition_cache: !cfg.flow_map,
-        use_flow_map: cfg.flow_map,
-        warnings,
+    if turbo || variant.contains("distilled") || variant.contains("turbo") {
+        1.0
+    } else {
+        FLUX3_BASE_DEFAULT_GUIDANCE
     }
-}
-
-pub fn truncate_schedule_for_denoise(timesteps: &[f64], denoise: f64) -> strassen::Result<Vec<f64>> {
-    strassen::diffusion::truncate_schedule_for_denoise(timesteps, denoise)
-}
-
-pub fn verify_manifest_bijection(
-    model: &Flux3KleinModel,
-    canonical: &BTreeMap<String, Vec<u64>>,
-) -> strassen::Result<()> {
-    strassen::weights::verify_manifest_bijection(
-        "FLUX.3 Klein",
-        &model.expected_tensors(),
-        canonical.iter().map(|(k, s)| (k.as_str(), s.as_slice())),
-    )?;
-    Ok(())
-}
-
-pub fn parse_family_manifest_json(
-    family_json_str: &str,
-    flow_map: bool,
-) -> strassen::Result<BTreeMap<String, Vec<u64>>> {
-    let mut out = strassen::weights::parse_family_component_keys(family_json_str, "transformer")?;
-    if !flow_map {
-        let doc: serde_json::Value = serde_json::from_str(family_json_str)?;
-        if let Some(arr) = doc["components"]["transformer"]["optional"].as_array() {
-            for k in arr.iter().filter_map(serde_json::Value::as_str) {
-                out.remove(k);
-            }
-        }
-    }
-    Ok(out)
 }
 
 /// FLUX.3 Klein `DitArchitecture` descriptor whose manifest & block groups derive directly from

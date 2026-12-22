@@ -93,6 +93,69 @@ impl SupportedPolicies {
             _ => Self { allowed_quant_preferences: &[], allowed_layer_override_lanes: &[], ..Self::exact_dense_bf16() },
         }
     }
+
+    /// Native checkpoint quantization lane policy for `CheckpointWeightStore`-backed models
+    /// preserving pre-quantized `Int8ConvRot`, `Fp8Rowwise`, `Nvfp4`, `Bf16`, or `Fp16` weights
+    /// with zero CPU dequantization (`#5355`, `#5365`, `#5367`).
+    pub const fn for_native_checkpoint_lane(workload: ModelWorkload, lane: QuantLane) -> Self {
+        let base = Self { workload, active_lane: lane, ..Self::exact_dense_bf16() };
+        match lane {
+            QuantLane::Bf16 => base,
+            QuantLane::Fp16 => Self {
+                allowed_quant_preferences: &[QuantPreference::ForceFp16],
+                allowed_layer_override_lanes: &[QuantLane::Fp16],
+                ..base
+            },
+            QuantLane::Int8ConvRot => Self {
+                allowed_quant_preferences: &[QuantPreference::ForceInt8],
+                allowed_layer_override_lanes: &[QuantLane::Int8ConvRot, QuantLane::Bf16],
+                ..base
+            },
+            QuantLane::Fp8Rowwise => Self {
+                allowed_quant_preferences: &[QuantPreference::ForceFp8],
+                allowed_layer_override_lanes: &[QuantLane::Fp8Rowwise, QuantLane::Bf16],
+                ..base
+            },
+            QuantLane::Nvfp4 => Self {
+                allowed_quant_preferences: &[QuantPreference::ForceNvfp4],
+                allowed_layer_override_lanes: &[QuantLane::Nvfp4, QuantLane::Int8ConvRot, QuantLane::Bf16],
+                ..base
+            },
+            _ => Self { allowed_quant_preferences: &[], allowed_layer_override_lanes: &[], ..base },
+        }
+    }
+}
+
+/// Detect the dominant native quantization lane of a `cozytensors/1` checkpoint [`tensorfs::format::Component`].
+pub fn detect_component_quant_lane(component: &tensorfs::format::Component) -> QuantLane {
+    let (mut has_nvfp4, mut has_fp8, mut has_int8, mut has_f16) = (false, false, false, false);
+    for t in &component.tensors {
+        match &t.body {
+            tensorfs::format::Body::Encoded { .. } => match tensorfs::ExecLayout::validate_canonical(t) {
+                Ok(tensorfs::ExecLayout::Nvfp4) => has_nvfp4 = true,
+                Ok(tensorfs::ExecLayout::Fp8Rowwise) => has_fp8 = true,
+                Ok(tensorfs::ExecLayout::Int8ConvRot) => has_int8 = true,
+                _ => {}
+            },
+            tensorfs::format::Body::Data(_) => match &t.dtype {
+                tensorfs::format::Dtype::F8_E4M3 => has_fp8 = true,
+                tensorfs::format::Dtype::I8 => has_int8 = true,
+                tensorfs::format::Dtype::F16 => has_f16 = true,
+                _ => {}
+            },
+        }
+    }
+    if has_nvfp4 {
+        QuantLane::Nvfp4
+    } else if has_fp8 {
+        QuantLane::Fp8Rowwise
+    } else if has_int8 {
+        QuantLane::Int8ConvRot
+    } else if has_f16 {
+        QuantLane::Fp16
+    } else {
+        QuantLane::Bf16
+    }
 }
 
 fn unsupported_policy(model: &str, setting: &str, detail: impl std::fmt::Display) -> ModelError {

@@ -238,6 +238,13 @@ pub trait ModelPlugin: Send + Sync {
         false
     }
 
+    /// Whether the host should pre-construct the legacy separate-engine `Flux2Vae` resource.
+    /// Models migrated onto `HostAuthorSession` + stateless `autoencoder_kl_net` override this
+    /// to `false` so VAE weights run under ONE unified VRAM budget without double-allocating.
+    fn uses_legacy_shared_flux2_vae(&self) -> bool {
+        true
+    }
+
     /// Full wire [`InputFieldSpec`] slice accepted by `entrypoint` (including any runtime/wire-only
     /// compatibility fields flattened onto the plugin's `#[derive(ModelInputs)]` contract).
     ///
@@ -409,6 +416,11 @@ pub trait ErasedModelPlugin: Send + Sync {
     /// Whether this plugin manages its own adapter stack internally.
     fn manages_own_adapters(&self) -> bool;
 
+    /// Whether the host should pre-construct the legacy separate-engine `Flux2Vae` resource.
+    fn uses_legacy_shared_flux2_vae(&self) -> bool {
+        true
+    }
+
     /// Full wire [`InputFieldSpec`] slice accepted by `entrypoint`.
     fn wire_fields_for_entrypoint(&self, entrypoint: &str) -> Option<&'static [InputFieldSpec]>;
 
@@ -530,6 +542,10 @@ impl<P: ModelPlugin> ErasedModelPlugin for P {
 
     fn manages_own_adapters(&self) -> bool {
         ModelPlugin::manages_own_adapters(self)
+    }
+
+    fn uses_legacy_shared_flux2_vae(&self) -> bool {
+        ModelPlugin::uses_legacy_shared_flux2_vae(self)
     }
 
     fn wire_fields_for_entrypoint(&self, entrypoint: &str) -> Option<&'static [InputFieldSpec]> {
