@@ -46,7 +46,7 @@ enum StrassenBakeGrid : int32_t {
     STRASSEN_BAKE_GRID_KEEP  = StrassenLoraBakeDelta::GRID_KEEP,
 };
 
-// `struct StrassenLoraBakeDelta` is generated directly from `kernels.toml` inside `kernel_table.hpp`.
+// `struct StrassenLoraBakeDelta` is defined in `strassen_kernels_abi.h` (included via `kernel_table.hpp`).
 
 }  // extern "C"
 

@@ -1,5 +1,6 @@
 //! Build script for `strassen-kernels`:
-//! 1. Generates `$OUT_DIR/abi_generated.rs` from `kernels.toml` via `strassen-kernels-codegen` (`cr-403`).
+//! 1. Generates `$OUT_DIR/abi_generated.rs` from `csrc/include/strassen_kernels_abi.h` via
+//!    `strassen-kernels-codegen` (`cr-403`, `cr-440`).
 //! 2. Generates `$OUT_DIR/kernel_pins_generated.rs` from `COZY_KERNEL_PINS_FILE` (defaulting to
 //!    `crates/strassen-kernels/kernel-pins.toml`), with **code-driven** strictness resolved purely
 //!    from Cargo profile and Cargo features (`strict-kernel-pins*`, `dev-unpinned-kernels`) —
@@ -16,8 +17,8 @@ fn main() {
         PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set"));
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR not set"));
 
-    // 1. Generate C-ABI bindings from `kernels.toml`.
-    let spec_path = manifest_dir.join("kernels.toml");
+    // 1. Generate C-ABI bindings from `csrc/include/strassen_kernels_abi.h`.
+    let spec_path = manifest_dir.join("csrc/include/strassen_kernels_abi.h");
     println!("cargo:rerun-if-changed={}", spec_path.display());
 
     let spec = strassen_kernels_codegen::load_spec_from_path(&spec_path)

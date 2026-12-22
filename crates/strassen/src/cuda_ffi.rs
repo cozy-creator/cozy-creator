@@ -29,6 +29,7 @@ pub use crate::kernels::abi::{
     FnStrassenRmsNormFp32, FnStrassenSnake1dF32, FnStrassenSnakeBetaF32,
     FnStrassenVitRopeNdF32Bf16, FnStrassenW4A8Gemm, FnStrassenW4A8Unpack,
     FnStrassenWindowAttentionNa3d, KernelSidecarBundle, SIDECAR_ABI_VERSION, SIDECAR_SCHEMA_HASH,
+    SidecarError, SidecarKernelCapability, SidecarManifest,
     StrassenCudnnSdpaDesc, StrassenGgmlBundle, StrassenGgmlFattnVecDesc, StrassenGgmlGdnDesc,
     StrassenGgmlMmqDesc, StrassenGgmlMmvqDesc, StrassenGgmlRopeDesc, StrassenGgmlSsmConvDesc,
     StrassenGgmlSsmConvStateDesc, StrassenGgmlTopkMoeDesc, StrassenLoraBakeDelta,
@@ -6360,6 +6361,20 @@ impl StrassenKernelOps {
     #[inline]
     pub fn sidecar(&self) -> &KernelSidecarBundle {
         &self.sidecar
+    }
+
+    /// Self-reporting capability manifest discovered from the loaded sidecar's versioned
+    /// `kernel_table()->manifest` (`cr-440`, `cr-444` §9).
+    #[inline]
+    pub fn manifest(&self) -> &SidecarManifest {
+        self.sidecar.manifest()
+    }
+
+    /// Return `true` iff the loaded sidecar's runtime capability manifest reports `kernel_name`
+    /// as compiled and active.
+    #[inline]
+    pub fn manifest_has_active_kernel(&self, kernel_name: &str) -> bool {
+        self.sidecar.manifest_has_active_kernel(kernel_name)
     }
 
     /// Configure the persistent on-disk cuDNN plan cache directory in the loaded sidecar (`P1.6`).

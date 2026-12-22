@@ -1,14 +1,14 @@
 //! CLI entrypoint for `strassen-kernels-codegen`:
 //!
 //! ```text
-//! strassen-kernels-codegen [--spec <kernels.toml>] --print-hash
-//! strassen-kernels-codegen [--spec <kernels.toml>] --print-abi-version
+//! strassen-kernels-codegen [--spec <strassen_kernels_abi.h>] --print-hash
+//! strassen-kernels-codegen [--spec <strassen_kernels_abi.h>] --print-abi-version
 //! strassen-kernels-codegen --print-sms <linux-x86_64|linux-aarch64|windows-x86_64>
-//! strassen-kernels-codegen --spec <kernels.toml> --sm <sm80..sm121> --os <linux|windows> --out-dir <dir> [--rust-out <file>]
-//! strassen-kernels-codegen [--spec <kernels.toml>] --check-pins <pins.toml> [--platform-set <all|linux-x86_64>] [--expected-input-hash <sha256>]
-//! strassen-kernels-codegen [--spec <kernels.toml>] --missing-pins <pins.toml|none> --expected-input-hash <sha256> [--platform-set <all|linux-x86_64>]
-//! strassen-kernels-codegen [--spec <kernels.toml>] --merge-pins --input-hash <sha256> --out <pins.toml> [--base <pins.toml>] --add <target|os|arch|sm|local_name|asset_name|sha256|url>...
-//! strassen-kernels-codegen [--spec <kernels.toml>] --generate-pins-rust <pins.toml> --rust-out <file> [--strict] [--platform-set <all|linux-x86_64>]
+//! strassen-kernels-codegen --spec <strassen_kernels_abi.h> --sm <sm80..sm121> --os <linux|windows> --out-dir <dir> [--rust-out <file>]
+//! strassen-kernels-codegen [--spec <strassen_kernels_abi.h>] --check-pins <pins.toml> [--platform-set <all|linux-x86_64>] [--expected-input-hash <sha256>]
+//! strassen-kernels-codegen [--spec <strassen_kernels_abi.h>] --missing-pins <pins.toml|none> --expected-input-hash <sha256> [--platform-set <all|linux-x86_64>]
+//! strassen-kernels-codegen [--spec <strassen_kernels_abi.h>] --merge-pins --input-hash <sha256> --out <pins.toml> [--base <pins.toml>] --add <target|os|arch|sm|local_name|asset_name|sha256|url>...
+//! strassen-kernels-codegen [--spec <strassen_kernels_abi.h>] --generate-pins-rust <pins.toml> --rust-out <file> [--strict] [--platform-set <all|linux-x86_64>]
 //! ```
 //!
 //! Emits into `--out-dir`:
@@ -31,20 +31,20 @@ fn default_spec_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("codegen manifest dir should have parent")
-        .join("kernels.toml")
+        .join("csrc/include/strassen_kernels_abi.h")
 }
 
 fn usage() {
     eprintln!(
         "Usage:\n  \
-         strassen-kernels-codegen [--spec <kernels.toml>] --print-hash\n  \
-         strassen-kernels-codegen [--spec <kernels.toml>] --print-abi-version\n  \
+         strassen-kernels-codegen [--spec <strassen_kernels_abi.h>] --print-hash\n  \
+         strassen-kernels-codegen [--spec <strassen_kernels_abi.h>] --print-abi-version\n  \
          strassen-kernels-codegen --print-sms <linux-x86_64|linux-aarch64|windows-x86_64>\n  \
-         strassen-kernels-codegen --spec <kernels.toml> --sm <arch> --os <linux|windows> --out-dir <dir> [--rust-out <file>]\n  \
-         strassen-kernels-codegen [--spec <kernels.toml>] --check-pins <pins.toml> [--platform-set <all|linux-x86_64>] [--expected-input-hash <sha256>]\n  \
-         strassen-kernels-codegen [--spec <kernels.toml>] --missing-pins <pins.toml|none> --expected-input-hash <sha256> [--platform-set <all|linux-x86_64>]\n  \
-         strassen-kernels-codegen [--spec <kernels.toml>] --merge-pins --input-hash <sha256> --out <pins.toml> [--base <pins.toml>] --add <target|os|arch|sm|local|asset|sha256|url>...\n  \
-         strassen-kernels-codegen [--spec <kernels.toml>] --generate-pins-rust <pins.toml> --rust-out <file> [--strict] [--platform-set <all|linux-x86_64>]"
+         strassen-kernels-codegen --spec <strassen_kernels_abi.h> --sm <arch> --os <linux|windows> --out-dir <dir> [--rust-out <file>]\n  \
+         strassen-kernels-codegen [--spec <strassen_kernels_abi.h>] --check-pins <pins.toml> [--platform-set <all|linux-x86_64>] [--expected-input-hash <sha256>]\n  \
+         strassen-kernels-codegen [--spec <strassen_kernels_abi.h>] --missing-pins <pins.toml|none> --expected-input-hash <sha256> [--platform-set <all|linux-x86_64>]\n  \
+         strassen-kernels-codegen [--spec <strassen_kernels_abi.h>] --merge-pins --input-hash <sha256> --out <pins.toml> [--base <pins.toml>] --add <target|os|arch|sm|local|asset|sha256|url>...\n  \
+         strassen-kernels-codegen [--spec <strassen_kernels_abi.h>] --generate-pins-rust <pins.toml> --rust-out <file> [--strict] [--platform-set <all|linux-x86_64>]"
     );
 }
 
