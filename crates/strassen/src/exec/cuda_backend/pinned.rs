@@ -11,7 +11,7 @@ type Key = (String, String);
 pub(super) fn stage_missing<Host: AsRef<[u8]>, Device>(
     missing: &[(Key, u64)],
     mut load: impl FnMut(&Key) -> Result<Host, ExecError>,
-    mut upload_sync: impl FnMut(&[u8]) -> Result<Device, ExecError>,
+    mut upload_sync: impl FnMut(&Key, &[u8]) -> Result<Device, ExecError>,
 ) -> Result<Vec<(Key, Device)>, ExecError> {
     // Pending devices stay private until every miss succeeds. On any error,
     // dropping this vec releases all new allocations through their stream.
@@ -26,7 +26,7 @@ pub(super) fn stage_missing<Host: AsRef<[u8]>, Device>(
                 actual: data.len(),
             });
         }
-        let buf = upload_sync(data)?;
+        let buf = upload_sync(key, data)?;
         pending.push((key.clone(), buf));
         // The synchronous upload completed. Drop this payload before loading the next.
     }
@@ -38,14 +38,16 @@ pub(super) fn stage<Host: AsRef<[u8]>, Device>(
     required: &BTreeMap<Key, WeightRef>,
     resident: &BTreeMap<Key, Device>,
     load: impl FnMut(&Key) -> Result<Host, ExecError>,
-    upload_sync: impl FnMut(&[u8]) -> Result<Device, ExecError>,
+    mut upload_sync: impl FnMut(&[u8]) -> Result<Device, ExecError>,
 ) -> Result<BTreeMap<Key, Device>, ExecError> {
     let missing: Vec<(Key, u64)> = required
         .iter()
         .filter(|(key, _)| !resident.contains_key(*key))
         .map(|(key, weight)| (key.clone(), weight.bytes))
         .collect();
-    Ok(stage_missing(&missing, load, upload_sync)?.into_iter().collect())
+    Ok(stage_missing(&missing, load, |_, data| upload_sync(data))?
+        .into_iter()
+        .collect())
 }
 
 #[cfg(test)]

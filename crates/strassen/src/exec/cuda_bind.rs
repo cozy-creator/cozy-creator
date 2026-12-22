@@ -40,6 +40,9 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "cublaslt_matmul_f16" => (OpTag::Linear, FP16),
         "cublaslt_matmul_f32" => (OpTag::Linear, F32),
         "gemm_int8_mma" | "gemm_fp8_tma" | "gemm_nvfp4" => (OpTag::Linear, BF16),
+        "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q4k_linear" => {
+            (OpTag::Linear, DENSE)
+        }
         "cuda_backend::modulate" => (OpTag::Modulate, DENSE),
         "cuda_backend::modulate_linear" => (OpTag::ModulateLinear, DENSE),
         "cuda_backend::modulate_linear_int8" => (OpTag::ModulateLinear, BF16),
@@ -69,7 +72,9 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "cuda_backend::shard_sequence" => (OpTag::ShardSequence, ANY),
         "cuda_backend::gather_sequence" => (OpTag::GatherSequence, ANY),
         "cuda_backend::moe" => (OpTag::Moe, DENSE),
-        "cuda_backend::embedding" => (OpTag::Embedding, ANY),
+        "cuda_backend::embedding"
+        | "cuda_backend::ggml_q8_0_embedding"
+        | "cuda_backend::ggml_q4k_embedding" => (OpTag::Embedding, ANY),
         "cuda_backend::gather_rows" => (OpTag::GatherRows, ANY),
         "cuda_backend::rope_pos" => (OpTag::RopePos, DENSE),
         "cuda_backend::kv_attention" | "cuda_backend::kv_attention_causal" => {
@@ -319,6 +324,75 @@ fn check_weight(w: &WeightRef, act: DType, elements: usize) -> Result<(), String
     })
 }
 
+/// Dense weight element check allowing any dense float (`F32`/`F16`/`Bf16`) encoding (e.g.
+/// F32 GGUF norm weights or biases consumed by BF16 activations).
+fn check_dense_float_weight(w: &WeightRef, elements: usize) -> Result<(), String> {
+    let elem: u64 = match w.encoding {
+        WeightEncoding::Bf16 | WeightEncoding::F16 => 2,
+        WeightEncoding::F32 => 4,
+        enc => {
+            return Err(format!(
+                "weight '{}' is {enc}; expected dense float (f32/bf16/f16)",
+                w.key
+            ));
+        }
+    };
+    let expected = (elements as u64).checked_mul(elem);
+    ensure(expected == Some(w.bytes), || {
+        format!(
+            "weight '{}' declares {} B; its shape needs {expected:?} B",
+            w.key, w.bytes
+        )
+    })
+}
+
+/// The GGML block-quantized weight encoding a GGML linear/embedding kernel reads.
+fn ggml_kernel_encoding(kernel_id: &str) -> Option<WeightEncoding> {
+    match kernel_id {
+        "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q8_0_embedding" => {
+            Some(WeightEncoding::GgmlQ8_0)
+        }
+        "cuda_backend::ggml_q4k_linear" | "cuda_backend::ggml_q4k_embedding" => {
+            Some(WeightEncoding::GgmlQ4K)
+        }
+        _ => None,
+    }
+}
+
+/// Validate a GGML block-quantized `[rows_w, cols_w]` (`Q8_0` or `Q4_K`) weight tensor.
+fn check_ggml_weight(
+    kernel_id: &str,
+    enc: WeightEncoding,
+    w: &WeightRef,
+    rows_w: usize,
+    cols_w: usize,
+) -> Result<(), String> {
+    ensure(w.encoding == enc, || {
+        format!(
+            "weight '{}' is {}; {kernel_id} reads {enc}",
+            w.key, w.encoding
+        )
+    })?;
+    ensure(rows_w > 0 && cols_w > 0, || {
+        format!("{kernel_id} requires non-zero weight shape, got [{rows_w}, {cols_w}]")
+    })?;
+    let block = match enc {
+        WeightEncoding::GgmlQ8_0 => 32usize,
+        WeightEncoding::GgmlQ4K => 256usize,
+        other => return Err(format!("{kernel_id} unexpected GGML encoding {other}")),
+    };
+    ensure(cols_w.is_multiple_of(block), || {
+        format!("{kernel_id} requires inner dim a multiple of {block}, got {cols_w}")
+    })?;
+    let expected = enc.device_bytes(&[rows_w, cols_w]);
+    ensure(expected == Some(w.bytes), || {
+        format!(
+            "weight '{}' declares {} B; {enc} [{rows_w}, {cols_w}] needs {expected:?} B",
+            w.key, w.bytes
+        )
+    })
+}
+
 /// The weight encoding a quantized GEMM reads.
 fn quant_gemm_encoding(kernel_id: &str) -> Option<WeightEncoding> {
     match kernel_id {
@@ -517,15 +591,24 @@ fn check_operands(
     ulysses_rank: UlyssesRankConfig,
 ) -> Result<(), String> {
     match &node.op {
-        OpKind::RmsNorm { weight, .. } | OpKind::LayerNorm { weight, .. } => {
+        OpKind::RmsNorm { weight, .. } => {
             arity(ins, outs, 1, 1)?;
             same(ins[0], outs[0], "norm output")?;
-            let bias = match &node.op {
-                OpKind::LayerNorm { bias, .. } => bias.as_ref(),
-                _ => None,
-            };
             let dim = *ins[0].shape.last().ok_or("rank-0 input")?;
-            check_weights(&[weight.as_ref(), bias], ins[0].dtype, dim)
+            if let Some(w) = weight {
+                if matches!(ins[0].dtype, DType::Bf16 | DType::F32) {
+                    check_dense_float_weight(w, dim)?;
+                } else {
+                    check_weight(w, ins[0].dtype, dim)?;
+                }
+            }
+            Ok(())
+        }
+        OpKind::LayerNorm { weight, bias, .. } => {
+            arity(ins, outs, 1, 1)?;
+            same(ins[0], outs[0], "norm output")?;
+            let dim = *ins[0].shape.last().ok_or("rank-0 input")?;
+            check_weights(&[weight.as_ref(), bias.as_ref()], ins[0].dtype, dim)
         }
         OpKind::GroupNorm {
             groups,
@@ -621,6 +704,17 @@ fn check_operands(
                     )
                 },
             )?;
+            if let Some(enc) = ggml_kernel_encoding(kernel_id) {
+                ensure(rows > 0, || format!("{kernel_id} requires rows > 0"))?;
+                check_ggml_weight(kernel_id, enc, weight, *out_features, *in_features)?;
+                ensure(has_workspace, || {
+                    format!("{kernel_id} needs a workspace for Q8_1 / MMQ scratch")
+                })?;
+                if let Some(b) = bias {
+                    check_dense_float_weight(b, *out_features)?;
+                }
+                return Ok(());
+            }
             match quant_gemm_encoding(kernel_id) {
                 Some(enc) => check_quant_weight(
                     kernel_id,
@@ -1823,6 +1917,25 @@ fn check_operands(
                     outs[0].shape
                 )
             })?;
+            ensure(DENSE.contains(&outs[0].dtype), || {
+                format!(
+                    "embedding output dtype {} must be F32/BF16/FP16",
+                    outs[0].dtype
+                )
+            })?;
+            if let Some(enc) = ggml_kernel_encoding(kernel_id) {
+                check_ggml_weight(kernel_id, enc, weight, *vocab_size, *embed_dim)?;
+                ensure(
+                    outs[0].dtype == DType::F32 || ins[0].numel().ok() == Some(0) || has_workspace,
+                    || {
+                        format!(
+                            "{kernel_id} needs an F32 gather workspace for {} output",
+                            outs[0].dtype
+                        )
+                    },
+                )?;
+                return Ok(());
+            }
             check_weight(weight, outs[0].dtype, vocab_size * embed_dim)
         }
         OpKind::GatherRows { axis } => {
@@ -2908,5 +3021,64 @@ mod tests {
         let g_bad = b_bad.finish().unwrap();
         let detail = refusal(&g_bad);
         assert!(detail.contains("cyclic broadcast refused"), "{detail}");
+    }
+
+    #[test]
+    fn ggml_q8_0_q4k_linear_embedding_and_mixed_rmsnorm_bind_cleanly() {
+        for (enc, lin_k, emb_k, k_valid, k_bad) in [
+            (
+                WeightEncoding::GgmlQ8_0,
+                "cuda_backend::ggml_q8_0_linear",
+                "cuda_backend::ggml_q8_0_embedding",
+                64usize,
+                48usize,
+            ),
+            (
+                WeightEncoding::GgmlQ4K,
+                "cuda_backend::ggml_q4k_linear",
+                "cuda_backend::ggml_q4k_embedding",
+                256usize,
+                128usize,
+            ),
+        ] {
+            let mut r = MemoryWeightResolver::new();
+            r.insert_shaped("model", "token_embd.weight", vec![16, k_valid], enc)
+                .unwrap();
+            r.insert_f32("model", "attn_norm.weight", vec![k_valid])
+                .unwrap();
+            r.insert_shaped("model", "proj.weight", vec![32, k_valid], enc)
+                .unwrap();
+            r.insert_f32("model", "proj.bias", vec![32]).unwrap();
+
+            let ids = TensorDesc::contiguous(vec![1, 4], DType::I32);
+            let g = Net::record(&[("ids", ids)], &r, |net, xs| {
+                let emb = net.embedding("token_embd", xs[0])?;
+                let normed = net.rms_norm_weighted("attn_norm", emb, 1e-6)?;
+                net.linear_bias("proj", normed, 32)
+            })
+            .unwrap();
+            let plan = plan_on_sm120(&g).unwrap_or_else(|e| panic!("{enc} plans on sm_120: {e}"));
+            let kernels: Vec<&str> = plan
+                .arena
+                .kernel_choices
+                .iter()
+                .map(|c| c.kernel_id.as_str())
+                .collect();
+            assert_eq!(kernels, vec![emb_k, "rms_norm_bf16", lin_k]);
+            bind_cuda_plan(&g, &plan).unwrap_or_else(|e| panic!("{enc} binds on sm_120: {e}"));
+
+            // Bad block divisibility (`k_bad`) must be refused before Ready.
+            let mut bad_r = MemoryWeightResolver::new();
+            bad_r.insert("model", "proj.weight", 4096, enc);
+            let bad_g = Net::record(&[("x", bf16(&[2, k_bad]))], &bad_r, |net, xs| {
+                net.linear("proj", xs[0], 16)
+            })
+            .unwrap();
+            let detail = refusal(&bad_g);
+            assert!(
+                detail.contains("multiple of"),
+                "{enc} bad alignment refusal: {detail}"
+            );
+        }
     }
 }
