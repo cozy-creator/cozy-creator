@@ -48,7 +48,8 @@ pub use contract::{
     derive_weight_contract_from_graphs,
 };
 pub use host_tensor::{
-    HostTensor, decode_graph_outputs, validate_graph_inputs, validate_graph_inputs_map,
+    HostTensor, checked_max_abs_diff_f32, checked_max_abs_diff_tensors, decode_graph_outputs,
+    validate_graph_inputs, validate_graph_inputs_map,
 };
 pub use media::{
     AlphaMode, Artifact, ArtifactKind, ArtifactRef, ArtifactStore, Audio, AudioSpec, Bounded,
@@ -65,8 +66,8 @@ pub use net::{
 };
 pub use noise::{NoiseKey, NoiseSpec, NoiseStream, Rng};
 pub use ops::{
-    Approx, Attn, Bias, Buckets, Causal, Mod, Norm, NormWeight, Ops, Rows, SegKind, Seq,
-    SeqLayout, SeqSegSpec,
+    Approx, Attn, Bias, Buckets, Causal, Mod, Norm, NormWeight, Ops, Rows, SegKind, Seq, SeqLayout,
+    SeqSegSpec,
 };
 pub use pending::{Pending, PendingCompleter, PendingFuture};
 pub use pipeline::compile_plan_for;

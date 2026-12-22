@@ -332,3 +332,82 @@ pub fn decode_graph_outputs(graph: &OpGraph, out: &ExecOutput) -> AuthorResult<V
         })
         .collect()
 }
+
+/// Checked elementwise maximum absolute difference between two `f32` slices (`cr-444` Standards #5).
+///
+/// Rejects mismatched lengths and any non-finite operand (`NaN`, `+Inf`, `-Inf`) or non-finite
+/// difference loudly with a typed [`AuthorError`] instead of letting `f32::max` ignore `NaN`.
+pub fn checked_max_abs_diff_f32(lhs: &[f32], rhs: &[f32]) -> AuthorResult<f32> {
+    if lhs.len() != rhs.len() {
+        return Err(bad_shape(
+            "checked_max_abs_diff_f32",
+            format!("length mismatch: lhs={} vs rhs={}", lhs.len(), rhs.len()),
+        ));
+    }
+    let mut max_diff = 0.0_f32;
+    for (idx, (&a, &b)) in lhs.iter().zip(rhs.iter()).enumerate() {
+        if !a.is_finite() || !b.is_finite() {
+            return Err(bad_op(
+                "checked_max_abs_diff_f32",
+                format!("non-finite operand at index {idx}: lhs={a}, rhs={b}"),
+            ));
+        }
+        let diff = (a - b).abs();
+        if !diff.is_finite() {
+            return Err(bad_op(
+                "checked_max_abs_diff_f32",
+                format!("non-finite difference at index {idx}: |{a} - {b}| = {diff}"),
+            ));
+        }
+        if diff > max_diff {
+            max_diff = diff;
+        }
+    }
+    Ok(max_diff)
+}
+
+/// Checked maximum absolute difference between two [`HostTensor`]s (`cr-444` Standards #5).
+///
+/// Requires identical logical shape, dtype, layout, and byte length, and rejects any non-finite
+/// element (`NaN`, `+Inf`, `-Inf`) loudly with a typed [`AuthorError`].
+pub fn checked_max_abs_diff_tensors(lhs: &HostTensor, rhs: &HostTensor) -> AuthorResult<f32> {
+    if lhs.shape() != rhs.shape() {
+        return Err(bad_shape(
+            "checked_max_abs_diff_tensors",
+            format!(
+                "shape mismatch: lhs={:?} vs rhs={:?}",
+                lhs.shape(),
+                rhs.shape()
+            ),
+        ));
+    }
+    if lhs.dtype() != rhs.dtype() {
+        return Err(bad_op(
+            "checked_max_abs_diff_tensors",
+            format!("dtype mismatch: lhs={} vs rhs={}", lhs.dtype(), rhs.dtype()),
+        ));
+    }
+    if lhs.layout() != rhs.layout() {
+        return Err(bad_op(
+            "checked_max_abs_diff_tensors",
+            format!(
+                "layout mismatch: lhs={:?} vs rhs={:?}",
+                lhs.layout(),
+                rhs.layout()
+            ),
+        ));
+    }
+    if lhs.byte_len() != rhs.byte_len() {
+        return Err(bad_shape(
+            "checked_max_abs_diff_tensors",
+            format!(
+                "byte length mismatch: lhs={} B vs rhs={} B",
+                lhs.byte_len(),
+                rhs.byte_len()
+            ),
+        ));
+    }
+    let a = lhs.to_f32()?;
+    let b = rhs.to_f32()?;
+    checked_max_abs_diff_f32(&a, &b)
+}

@@ -6,9 +6,7 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(any(feature = "cuda", test))]
 use std::sync::Arc;
-#[cfg(any(feature = "cuda", test))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -17,7 +15,6 @@ use serde::{Deserialize, Serialize};
 use crate::cuda_ffi::{
     ContextHandle, CudaDriver, DeviceBuf, PinnedH2DTransfer, PinnedHostBuf, StreamHandle, SyncEvent,
 };
-#[cfg(any(feature = "cuda", test))]
 use crate::exec::executor::ExecError;
 
 pub const PINNED_DMA_RING_SLOTS: usize = 2;
@@ -83,7 +80,6 @@ pub struct DmaUploadTelemetry {
     pub pinned_stage_peak_bytes: u64,
 }
 
-#[cfg(any(feature = "cuda", test))]
 fn check_dma_cancel(cancel: Option<&AtomicBool>) -> Result<(), ExecError> {
     super::cancel::check()?;
     if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
@@ -92,8 +88,8 @@ fn check_dma_cancel(cancel: Option<&AtomicBool>) -> Result<(), ExecError> {
     Ok(())
 }
 
-#[cfg(any(feature = "cuda", test))]
-trait DmaRingBackend {
+#[doc(hidden)]
+pub trait DmaRingBackend {
     type Dst: ?Sized;
     type Stream: Copy;
     type Slot: AsMut<[u8]>;
@@ -130,7 +126,6 @@ trait DmaRingBackend {
     ) -> Result<(), ExecError>;
 }
 
-#[cfg(any(feature = "cuda", test))]
 enum SlotState<B: DmaRingBackend> {
     Idle(B::Slot),
     InFlight {
@@ -140,8 +135,8 @@ enum SlotState<B: DmaRingBackend> {
     },
 }
 
-#[cfg(any(feature = "cuda", test))]
-struct DmaRingCore<B: DmaRingBackend> {
+#[doc(hidden)]
+pub struct DmaRingCore<B: DmaRingBackend> {
     backend: B,
     budget: Arc<varena::PinnedHostBudget>,
     config: PinnedDmaConfig,
@@ -152,9 +147,9 @@ struct DmaRingCore<B: DmaRingBackend> {
     telemetry: DmaUploadTelemetry,
 }
 
-#[cfg(any(feature = "cuda", test))]
 impl<B: DmaRingBackend> DmaRingCore<B> {
-    fn new(backend: B, budget: Arc<varena::PinnedHostBudget>, config: PinnedDmaConfig) -> Self {
+    #[doc(hidden)]
+    pub fn new(backend: B, budget: Arc<varena::PinnedHostBudget>, config: PinnedDmaConfig) -> Self {
         Self {
             backend,
             budget,
@@ -306,7 +301,8 @@ impl<B: DmaRingBackend> DmaRingCore<B> {
         }
     }
 
-    fn upload_bytes(
+    #[doc(hidden)]
+    pub fn upload_bytes(
         &mut self,
         dst: &B::Dst,
         dst_off: usize,
@@ -394,7 +390,8 @@ impl<B: DmaRingBackend> DmaRingCore<B> {
     /// Order `compute_stream` behind EVERY currently in-flight transfer (in launch order),
     /// independent of slot indices so a failed later launch never drops an earlier fence
     /// (`cr-444` P0-3).
-    fn fence_compute(&self, compute_stream: B::Stream) -> Result<(), ExecError> {
+    #[doc(hidden)]
+    pub fn fence_compute(&self, compute_stream: B::Stream) -> Result<(), ExecError> {
         let mut pending: Vec<(u64, &B::Transfer)> = self
             .slots
             .iter()
@@ -412,7 +409,8 @@ impl<B: DmaRingBackend> DmaRingCore<B> {
         Ok(())
     }
 
-    fn drain(&mut self) -> Result<(), ExecError> {
+    #[doc(hidden)]
+    pub fn drain(&mut self) -> Result<(), ExecError> {
         let mut first_err = None;
         let mut idx = 0usize;
         while idx < self.slots.len() {
@@ -435,9 +433,20 @@ impl<B: DmaRingBackend> DmaRingCore<B> {
         }
         first_err.map_or(Ok(()), Err)
     }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn telemetry(&self) -> DmaUploadTelemetry {
+        self.telemetry
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn active_ring_bytes(&self) -> usize {
+        self.active_ring_bytes
+    }
 }
 
-#[cfg(any(feature = "cuda", test))]
 impl<B: DmaRingBackend> Drop for DmaRingCore<B> {
     fn drop(&mut self) {
         let _ = self.drain();

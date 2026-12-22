@@ -81,7 +81,7 @@
 //! }
 //! ```
 //!
-//! 11. `sealed_entrypoint_bypass` — `#[entrypoint]` emits NO public `<name>_invoke` bypass:
+//! 11. `sealed_entrypoint_bypass` — `#[entrypoint]` emits NO public `<name>_invoke` bypass (`cr-444` `pkg.rs` + `caller.rs`):
 //! ```compile_fail
 //! mod pkg {
 //!     use strassen::prelude::*;
@@ -92,6 +92,23 @@
 //! }
 //! async fn bypass(req: &mut strassen::prelude::Request<'_>) -> strassen::prelude::Result<u32> {
 //!     pkg::echo_invoke(req, 41).await
+//! }
+//! ```
+//!
+//! Positive control for `sealed_entrypoint_bypass` — submitting `pkg::ECHO` through [`Request::spawn`] compiles cleanly:
+//! ```no_run
+//! mod pkg {
+//!     use strassen::prelude::*;
+//!     #[entrypoint(package = "probe")]
+//!     async fn echo(_req: &mut Request<'_>, n: u32) -> Result<u32> {
+//!         Ok(n + 1)
+//!     }
+//! }
+//! async fn intended(req: &mut strassen::prelude::Request<'_>) -> strassen::prelude::Result<u32> {
+//!     req.spawn(pkg::ECHO, 41).await
+//! }
+//! fn main() {
+//!     let _ = intended;
 //! }
 //! ```
 //!
@@ -106,6 +123,15 @@
 //! use strassen::prelude::*;
 //! async fn bad<'r>(req: &mut Request<'r>, x: Tensor<'r>) -> Result<()> {
 //!     let _s = req.state(&x).await?;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! 14. `nested_borrowed_state` — [`Request::state`] recursively rejects nested borrows (`(a, &b)`):
+//! ```compile_fail
+//! use strassen::prelude::*;
+//! async fn bad<'r>(req: &mut Request<'r>, a: Tensor<'r>, b: Tensor<'r>) -> Result<()> {
+//!     let _s = req.state((a, &b)).await?;
 //!     Ok(())
 //! }
 //! ```
@@ -133,8 +159,8 @@ pub use crate::author::needs::{
 pub use crate::author::net::{AuthorError, AuthorResult, BiasMode, Index, Value, WeightSlot};
 pub use crate::author::noise::{NoiseKey, NoiseSpec, NoiseStream, Rng};
 pub use crate::author::ops::{
-    Approx, Attn, Bias, Buckets, Causal, Mod, Norm, NormWeight, Ops, Rows, SegKind, Seq,
-    SeqLayout, SeqSegSpec,
+    Approx, Attn, Bias, Buckets, Causal, Mod, Norm, NormWeight, Ops, Rows, SegKind, Seq, SeqLayout,
+    SeqSegSpec,
 };
 pub use crate::author::pending::{Pending, PendingFuture};
 pub use crate::author::registry::{MediaRoleSpec, OperationDescriptor, OperationOutputKind};
