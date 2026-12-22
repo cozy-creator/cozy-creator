@@ -26,6 +26,10 @@ pub struct Qwen3Config {
     pub fused_qkv: bool,
     #[serde(default)]
     pub qkv_bias: bool,
+    /// Optional maximum context window (`max_position_embeddings` / `context_length`) enforced
+    /// upfront before prefill & KV allocation (`cr-445`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_position_embeddings: Option<usize>,
 }
 
 impl Qwen3Config {
@@ -143,6 +147,10 @@ impl Qwen3Config {
             .get("attention_bias")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
+        let max_position_embeddings = opt_usize("max_position_embeddings")?
+            .or(opt_usize("context_length")?)
+            .or(opt_usize("max_seq_len")?)
+            .filter(|&n| n > 0);
 
         let config = Self {
             layers,
@@ -157,6 +165,7 @@ impl Qwen3Config {
             tie_word_embeddings,
             fused_qkv: false,
             qkv_bias,
+            max_position_embeddings,
         };
         config.validate()?;
         Ok(config)

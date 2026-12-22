@@ -2592,6 +2592,7 @@ mod tests {
             tie_word_embeddings: false,
             fused_qkv: false,
             qkv_bias: false,
+            max_position_embeddings: None,
         };
         let tokenizer = Tokenizer::from_whitespace_vocab(&[
             "red", "fox", "over", "snowy", "ridge", "hello", "world", "alpha", "beta", "gamma",
@@ -2663,6 +2664,7 @@ mod tests {
             mrope_sections: [2, 0, 0, 0],
             tie_word_embeddings: false,
             deepstack_layers: 0,
+            max_position_embeddings: None,
             vision: None,
         };
         let tokenizer = Tokenizer::from_whitespace_vocab(&[

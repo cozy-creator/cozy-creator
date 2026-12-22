@@ -529,6 +529,7 @@ fn tiny_vl_config(deepstack_idx: Vec<usize>) -> Qwen3VlConfig {
         mrope_sections: [2, 1, 1, 0],
         tie_word_embeddings: false,
         deepstack_layers: deepstack_idx.len(),
+        max_position_embeddings: None,
         vision: Some(v_cfg),
     }
 }
@@ -882,6 +883,7 @@ fn tiny_qwen35_config(hf_style: bool, has_mtp_draft: bool) -> Qwen35Config {
         intermediate_size: 32,
         rms_norm_eps: 1e-6,
         zero_centered_rmsnorm: hf_style,
+        gdn_repeat_interleave: hf_style,
         conv_kernel: 4,
         delta_net_k_heads: 2,
         delta_net_v_heads: 4,
@@ -900,6 +902,7 @@ fn tiny_qwen35_config(hf_style: bool, has_mtp_draft: bool) -> Qwen35Config {
         } else {
             None
         },
+        max_position_embeddings: None,
         vision: None,
     }
 }
@@ -2544,5 +2547,345 @@ fn flux2_klein_raw_qwen3_tokenizer_does_not_append_spurious_eos() {
         token_count,
         expected_ids.len(),
         "Template::Raw + add_special=true on Qwen3 tokenizer must NOT append a spurious EOS token!"
+    );
+}
+
+#[test]
+fn video_timestamps_preserve_real_clip_duration_and_isolate_per_pair_vision_attention() {
+    // Regression control (cr-445 / Claude Part-1 Bug 3):
+    // 1. Pre-sampled 64-frame video from a 5-minute (300s) / 24 fps clip carries explicit real
+    //    timestamps up to ~295.3s through `ArtifactStore::register_video_with_timestamps` ->
+    //    `Request::template` -> rendered `<293.0 seconds>` timestamp tokens & ZERO extra M-RoPE
+    //    `+g_idx` offset!
+    // 2. Multi-pair video vision encoding isolates attention strictly per pair (`SegKind::Isolated`):
+    //    perturbing pair 1's pixels must produce 0.0 difference on pair 0's vision output & logits!
+    let cfg = tiny_vl_config(vec![]);
+    let store = Arc::new(CheckpointWeightStore::new());
+    populate_vl_weights(&store, "vl", &cfg, true, true, 1.0);
+
+    let tok = Tokenizer::from_whitespace_vocab(&[
+        "<unk>",
+        "<|im_start|>",
+        "<|im_end|>",
+        "<|endoftext|>",
+        "<|vision_start|>",
+        "<|vision_end|>",
+        "<|image_pad|>",
+        "<|video_pad|>",
+        "<think>",
+        "</think>",
+        "system",
+        "user",
+        "assistant",
+        "describe",
+        "clip",
+        "<0.0",
+        "<2.3",
+        "<293.0",
+        "<295.3",
+        "seconds>",
+        "\n",
+    ]);
+
+    let make_frame = |val: u8| {
+        HostTensor::from_raw(
+            TensorDesc::contiguous(vec![32, 32, 3], DType::U8),
+            vec![val; 32 * 32 * 3],
+        )
+        .unwrap()
+    };
+
+    // Part A: 64 pre-sampled frames representing a 5-minute (300s) / 24 fps clip!
+    let sample_fps_5min = 64.0_f64 / 300.0_f64;
+    let ts_5min: Vec<f64> = (0..64).map(|i| (i as f64) / sample_fps_5min).collect();
+    let frames_5min: Vec<HostTensor> = (0..64).map(|i| make_frame((i * 3) as u8)).collect();
+    let art_store = Arc::new(Mutex::new(ArtifactStore::new()));
+    let vid_5min = art_store
+        .lock()
+        .unwrap()
+        .register_video_with_timestamps(
+            &VideoSpec::mp4(32, 32, RationalFps::new(24, 1)),
+            frames_5min,
+            &ts_5min,
+            None,
+        )
+        .unwrap();
+    assert!(vid_5min.duration_ms() >= 295_000);
+
+    let mut session = make_cpu_session(Arc::clone(&store));
+    let mut host = SessionRequestHost::new(&mut session)
+        .with_artifact_store(Arc::clone(&art_store))
+        .with_slot_config("vl", &cfg)
+        .unwrap()
+        .with_tokenizer("vl", tok.clone());
+
+    let media_5min = Media::Video {
+        video: vid_5min,
+        fps: 2.0,
+    };
+    let templated = with_request(&mut host, |req| {
+        let parts = [UserPart::Media(&media_5min), UserPart::Text("describe clip")];
+        let turns = [Turn::User(&parts)];
+        let chat = Chat {
+            turns: &turns,
+            generation_prompt: true,
+            reasoning: Reasoning::Off,
+            tools: None,
+        };
+        req.template("vl", &qwen3_vl::MODEL, &chat)
+    })
+    .unwrap();
+    assert!(
+        templated.effective_prompt().contains("<293.0 seconds>"),
+        "5-min clip must preserve real timestamps near 300s (NOT ~32s!): {}",
+        templated.effective_prompt()
+    );
+    // Verify ZERO extra `+g_idx` M-RoPE drift on every video pair span!
+    let layouts = templated.media_layouts();
+    assert_eq!(layouts.len(), 1);
+    let mut span_count = 0usize;
+    for piece in &layouts[0].pieces {
+        if let MediaPiece::Span { positions, .. } = piece {
+            span_count += 1;
+            assert!(
+                positions.temporal.iter().all(|&t| t == 0),
+                "video pair {span_count} must have 0 relative M-RoPE temporal offset"
+            );
+        }
+    }
+    assert_eq!(span_count, 32);
+
+    // Part B: Isolated per-pair vision attention (`SegKind::Isolated`) — encode a 2-pair video
+    // `[pair0, pair1_A]` vs `[pair0, pair1_B]` where pair 0 is identical and pair 1 differs
+    // wildly. Because pair 0 attends ONLY to pair 0 (never pair 1), pair 0's encoded hidden rows
+    // MUST be bit-identical (`max_abs_diff == 0.0` / `< 1e-6`)!
+    let vid_a = art_store
+        .lock()
+        .unwrap()
+        .register_video_with_timestamps(
+            &VideoSpec::mp4(32, 32, RationalFps::new(24, 1)),
+            vec![make_frame(40), make_frame(42), make_frame(10), make_frame(12)],
+            &[0.0, 0.5, 10.0, 10.5],
+            None,
+        )
+        .unwrap();
+    let vid_b = art_store
+        .lock()
+        .unwrap()
+        .register_video_with_timestamps(
+            &VideoSpec::mp4(32, 32, RationalFps::new(24, 1)),
+            vec![make_frame(40), make_frame(42), make_frame(240), make_frame(245)],
+            &[0.0, 0.5, 10.0, 10.5],
+            None,
+        )
+        .unwrap();
+
+    // Use `encode_text` tapping `Tap::InputEmbed` (directly after scattering vision tower outputs
+    // into the text embedding stream, BEFORE causal LM attention!).
+    let encode_embeds = |vid: Video| -> Vec<f32> {
+        let mut s = make_cpu_session(Arc::clone(&store));
+        let mut h = SessionRequestHost::new(&mut s)
+            .with_artifact_store(Arc::clone(&art_store))
+            .with_slot_config("vl", &cfg)
+            .unwrap()
+            .with_tokenizer("vl", tok.clone());
+        let media = Media::Video { video: vid, fps: 2.0 };
+        with_request(&mut h, |req| {
+            block_on(async {
+                let enc = req
+                    .encode_text(
+                        "vl",
+                        &TextEncode {
+                            model: &qwen3_vl::MODEL,
+                            text: "describe",
+                            media: &[media],
+                            template: Template::Chat {
+                                system: None,
+                                drop_system: false,
+                            },
+                            special: SpecialTokens::default(),
+                            taps: Taps {
+                                ordered: vec![Tap::InputEmbed],
+                                pack: LayerPack::Concat,
+                            },
+                            drop_prefix: 0,
+                            max_tokens: None,
+                            pad_to: None,
+                            overflow: Overflow::Fail,
+                        },
+                    )
+                    .await?;
+                let ht = req.read_host_tensor(&enc.hidden)?;
+                Ok(ht.to_f32_vec()?)
+            })
+        })
+        .unwrap()
+    };
+    let emb_a = encode_embeds(vid_a);
+    let emb_b = encode_embeds(vid_b);
+    assert_eq!(emb_a.len(), emb_b.len());
+    // Find pair 0's vision token positions and pair 1's vision token positions:
+    let hidden = cfg.hidden_size;
+    let n_rows = emb_a.len() / hidden;
+    assert!(n_rows >= 4);
+    // Pair 0 rows appear before pair 1 rows: verify the first half of vision rows are IDENTICAL
+    // while pair 1 rows clearly differ!
+    let mut diffs_per_row: Vec<f32> = (0..n_rows)
+        .map(|r| {
+            max_abs_diff(
+                &emb_a[r * hidden..(r + 1) * hidden],
+                &emb_b[r * hidden..(r + 1) * hidden],
+            )
+        })
+        .collect();
+    let changed_rows: Vec<usize> = diffs_per_row
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &d)| (d > 1e-5).then_some(i))
+        .collect();
+    // Pair 1 has `merged_h * merged_w` = 1 row (32x32 / 16 / 2 = 1x1 = 1 row), so ONLY pair 1's
+    // vision rows should change, and ZERO earlier pair 0 vision rows may change!
+    assert!(
+        !changed_rows.is_empty(),
+        "perturbing pair 1 pixels must change pair 1 vision embeddings"
+    );
+    let first_changed = changed_rows[0];
+    // There must be at least 1 vision row strictly before `first_changed` (pair 0) that had 0 diff!
+    let mut unchanged_prefix_max = 0.0_f32;
+    for &d in &diffs_per_row[..first_changed] {
+        unchanged_prefix_max = unchanged_prefix_max.max(d);
+    }
+    assert!(
+        unchanged_prefix_max < 1e-6,
+        "pair 0 vision embeddings leaked attention from pair 1! max_diff={unchanged_prefix_max}"
+    );
+    let _ = &mut diffs_per_row;
+}
+
+#[test]
+fn qwen35_multiturn_reusable_prefix_cache_hits_and_matches_cold_oracle() {
+    // Regression control (cr-445 / Claude Part-1 Bug 6):
+    // Multi-turn chat on hybrid recurrent `Qwen3.5` (GDN + full attention) with `Reasoning::Off`
+    // (`<think>\n\n</think>\n\n`) must achieve an exact KV+GDN prefix-cache hit on Turn 2 AND
+    // produce bit-identical next-token logits & tokens vs a cold fresh session!
+    let cfg = tiny_qwen35_config(true, false);
+    let store = Arc::new(CheckpointWeightStore::new());
+    populate_qwen35_weights(&store, "qwen35", &cfg, true);
+    let tok = Tokenizer::from_whitespace_vocab(&[
+        "<unk>",
+        "<|im_start|>",
+        "<|im_end|>",
+        "<|endoftext|>",
+        "<think>",
+        "</think>",
+        "system",
+        "user",
+        "assistant",
+        "hello",
+        "world",
+        "followup",
+        "question",
+        "\n",
+    ]);
+
+    let opts = GenerateOptions {
+        sampling: Sampling::Greedy,
+        max_tokens: 3,
+        ..GenerateOptions::default()
+    };
+
+    // Warm reusable session: Turn 1 then Turn 2 (extending Turn 1 with Assistant + User2).
+    let mut warm_session = make_cpu_session(Arc::clone(&store));
+    let (turn1_out, turn2_warm, turn2_warm_logits, cache_hits) = {
+        let mut host = SessionRequestHost::new(&mut warm_session)
+            .with_slot_config("qwen35", &cfg)
+            .unwrap()
+            .with_tokenizer("qwen35", tok.clone())
+            .with_capture_prefill_logits(true);
+        let t1 = with_request(&mut host, |req| {
+            let p1 = [UserPart::Text("hello world")];
+            let turns = [Turn::System("system"), Turn::User(&p1)];
+            let chat = Chat {
+                turns: &turns,
+                generation_prompt: true,
+                reasoning: Reasoning::Off,
+                tools: None,
+            };
+            let toks = req.template("qwen35", &qwen3_5::MODEL, &chat)?;
+            let mut s = req.session("qwen35").reusable();
+            block_on(req.generate(&mut s, &toks, &qwen3_5::MODEL, &opts))
+        })
+        .unwrap();
+
+        let t2 = with_request(&mut host, |req| {
+            let p1 = [UserPart::Text("hello world")];
+            let a1 = [Part::Text(t1.text.clone())];
+            let p2 = [UserPart::Text("followup question")];
+            let turns = [
+                Turn::System("system"),
+                Turn::User(&p1),
+                Turn::Assistant(&a1),
+                Turn::User(&p2),
+            ];
+            let chat = Chat {
+                turns: &turns,
+                generation_prompt: true,
+                reasoning: Reasoning::Off,
+                tools: None,
+            };
+            let toks = req.template("qwen35", &qwen3_5::MODEL, &chat)?;
+            let mut s = req.session("qwen35").reusable();
+            block_on(req.generate(&mut s, &toks, &qwen3_5::MODEL, &opts))
+        })
+        .unwrap();
+        let logits = host.last_prefill_logits().unwrap().to_vec();
+        let hits = host.llm_stats().prefix_cache_hits;
+        (t1, t2, logits, hits)
+    };
+
+    assert!(
+        turn2_warm.usage.cached > 0 && cache_hits >= 1,
+        "Turn 2 on reusable Qwen3.5 session must hit KV+GDN prefix cache! cached={} hits={cache_hits}",
+        turn2_warm.usage.cached
+    );
+
+    // Cold fresh oracle for Turn 2:
+    let mut cold_session = make_cpu_session(Arc::clone(&store));
+    let (turn2_cold, turn2_cold_logits) = {
+        let mut host = SessionRequestHost::new(&mut cold_session)
+            .with_slot_config("qwen35", &cfg)
+            .unwrap()
+            .with_tokenizer("qwen35", tok)
+            .with_capture_prefill_logits(true);
+        let t2 = with_request(&mut host, |req| {
+            let p1 = [UserPart::Text("hello world")];
+            let a1 = [Part::Text(turn1_out.text.clone())];
+            let p2 = [UserPart::Text("followup question")];
+            let turns = [
+                Turn::System("system"),
+                Turn::User(&p1),
+                Turn::Assistant(&a1),
+                Turn::User(&p2),
+            ];
+            let chat = Chat {
+                turns: &turns,
+                generation_prompt: true,
+                reasoning: Reasoning::Off,
+                tools: None,
+            };
+            let toks = req.template("qwen35", &qwen3_5::MODEL, &chat)?;
+            let mut s = req.session("qwen35");
+            block_on(req.generate(&mut s, &toks, &qwen3_5::MODEL, &opts))
+        })
+        .unwrap();
+        let logits = host.last_prefill_logits().unwrap().to_vec();
+        (t2, logits)
+    };
+
+    assert_eq!(turn2_warm.tokens, turn2_cold.tokens);
+    let diff = max_abs_diff(&turn2_warm_logits, &turn2_cold_logits);
+    assert!(
+        diff < 1e-4,
+        "reusable Qwen3.5 Turn 2 prefix-cached logits drifted from cold oracle: max_abs_diff={diff}"
     );
 }

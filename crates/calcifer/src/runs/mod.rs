@@ -706,7 +706,7 @@ async fn maybe_enhance_headless_submit(
         submit.agreed.clone(),
     )?;
 
-    let is_auto_choice = matches!(choice, crate::rewrite_policy::EnhancementChoice::Auto);
+    let fallback_choice = choice.clone();
     let spec = crate::enhance_prep::PrepSpec {
         key: prep_key,
         backend,
@@ -730,14 +730,22 @@ async fn maybe_enhance_headless_submit(
 
     let outcome = match api.enhance_prep.prepare_or_join(spec, false).await {
         Ok(o) => o,
-        Err(err) if is_auto_choice && err.code == ::api::error::LlmUnavailable::CODE => {
-            notes.push(Note {
-                level: NoteLevel::Info,
-                message: crate::rewrite_policy::SKIPPED_NOTE.to_owned(),
-            });
-            return Ok(());
+        Err(err) => {
+            if let Some((is_warn, message)) =
+                crate::rewrite_policy::auto_enhance_fallback_note(&fallback_choice, &err)
+            {
+                notes.push(Note {
+                    level: if is_warn {
+                        NoteLevel::Warning
+                    } else {
+                        NoteLevel::Info
+                    },
+                    message,
+                });
+                return Ok(());
+            }
+            return Err(err);
         }
-        Err(err) => return Err(err),
     };
     let r = outcome.result;
     if let Some(map) = payload_val.as_object_mut() {

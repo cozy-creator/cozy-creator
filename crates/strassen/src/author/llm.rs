@@ -231,7 +231,12 @@ pub struct MediaInfo {
     pub width: u32,
     pub height: u32,
     pub frames: u32,
+    /// Underlying source video frame rate (frames per second).
     pub fps: f32,
+    /// Optional target sampling rate requested by `Media::Video { fps }` (separate from source
+    /// `fps` so 5-minute 24 fps clips sampled at 2 fps preserve real timestamps up to ~300s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_fps: Option<f32>,
     pub frame_times: Vec<f64>,
     pub samples: u64,
     pub sample_rate: u32,
@@ -1519,7 +1524,7 @@ impl Default for Penalties {
             presence: 0.0,
             frequency: 0.0,
             repeat: 1.0,
-            last_n: 64,
+            last_n: u32::MAX,
         }
     }
 }
@@ -2730,7 +2735,33 @@ pub(crate) fn render_chat_template(
                             let layout = (mm.layout)(&facts, &info)?;
                             let span_start = ids.len();
                             let mut total_span_rows = 0usize;
-                            for piece in &layout.pieces {
+                            let is_video = matches!(media, Media::Video { .. });
+                            for (piece_idx, piece) in layout.pieces.iter().enumerate() {
+                                if is_video
+                                    && matches!(piece, MediaPiece::Delimiter(_))
+                                    && let Some(MediaPiece::Span { source, .. }) =
+                                        layout.pieces.get(piece_idx + 1)
+                                    && source.times.len() >= 2
+                                {
+                                    let mid = (source.times[0] + source.times[1]) * 0.5;
+                                    let norm_mid = if mid == 0.0 { 0.0 } else { mid };
+                                    let ts_label = format!("<{norm_mid:.1} seconds>");
+                                    push_untrusted_text(
+                                        tok,
+                                        &ts_label,
+                                        &mut ids,
+                                        &mut kinds,
+                                        &mut positions,
+                                        &mut next_pos,
+                                    );
+                                    sync_text_mrope(
+                                        &positions,
+                                        &mut mrope_t,
+                                        &mut mrope_h,
+                                        &mut mrope_w,
+                                    );
+                                    effective_prompt.push_str(&ts_label);
+                                }
                                 match piece {
                                     MediaPiece::Delimiter(delims) => {
                                         for &d in delims {
@@ -3107,28 +3138,39 @@ fn media_to_info(media: &Media) -> MediaInfo {
             height: img.height(),
             frames: 1,
             fps: 0.0,
+            sample_fps: None,
             frame_times: vec![0.0],
             samples: 0,
             sample_rate: 0,
             channels: 3,
         },
-        Media::Video { video, fps } => MediaInfo {
-            kind: MediaKind::Video,
-            width: video.width(),
-            height: video.height(),
-            frames: video.frame_count(),
-            fps: *fps,
-            frame_times: Vec::new(),
-            samples: 0,
-            sample_rate: 0,
-            channels: 3,
-        },
+        Media::Video { video, fps } => {
+            let source_fps = video.fps().as_f64() as f32;
+            let requested_sample_fps = (*fps > 0.0 && fps.is_finite()).then_some(*fps);
+            MediaInfo {
+                kind: MediaKind::Video,
+                width: video.width(),
+                height: video.height(),
+                frames: video.frame_count(),
+                fps: if source_fps.is_finite() && source_fps > 0.0 {
+                    source_fps
+                } else {
+                    *fps
+                },
+                sample_fps: requested_sample_fps,
+                frame_times: video.frame_times_secs(),
+                samples: 0,
+                sample_rate: 0,
+                channels: 3,
+            }
+        }
         Media::Audio(audio) => MediaInfo {
             kind: MediaKind::Audio,
             width: 0,
             height: 0,
             frames: 0,
             fps: 0.0,
+            sample_fps: None,
             frame_times: Vec::new(),
             samples: audio
                 .duration_ms()
@@ -4347,7 +4389,22 @@ fn encode_media_spans_on_device(
                 TensorDesc::contiguous(vec![4, n_patches], DType::I32),
             ),
         ];
-        let vis_seq_layout = SeqLayout::new().seg("vision", n_patches, SegKind::Dense);
+        let vis_seq_layout = if n_pairs <= 1 {
+            SeqLayout::new().seg("vision", n_patches, SegKind::Dense)
+        } else {
+            // Video temporal pairs attend strictly within each pair (block-diagonal cu_seqlens
+            // isolation matching HF Qwen3-VL / Qwen3.5 `cu_seqlens = repeat_interleave(H*W, T)`).
+            let patches_per_pair = (grid.height * grid.width) as usize;
+            let mut layout = SeqLayout::new();
+            for pair_idx in 0..n_pairs {
+                layout = layout.seg(
+                    format!("vision_pair_{pair_idx}"),
+                    patches_per_pair,
+                    SegKind::Isolated,
+                );
+            }
+            layout
+        };
         let vis_graph = match Ops::record_multi_with_context(
             role,
             host.ulysses_rank(),
@@ -6807,12 +6864,53 @@ enum DecodeModeState {
     },
 }
 
+/// Extract declared maximum sequence/context length from a slot config JSON (`cr-445`).
+pub fn configured_max_context_len(cfg_json: &serde_json::Value) -> Option<usize> {
+    let lookup = |obj: &serde_json::Map<String, serde_json::Value>| -> Option<usize> {
+        for key in ["max_position_embeddings", "context_length", "max_seq_len"] {
+            if let Some(v) = obj.get(key).and_then(serde_json::Value::as_u64)
+                && let Ok(n) = usize::try_from(v)
+                && n > 0
+            {
+                return Some(n);
+            }
+        }
+        None
+    };
+    let root = cfg_json.as_object()?;
+    lookup(root).or_else(|| {
+        root.get("text_config")
+            .and_then(serde_json::Value::as_object)
+            .and_then(lookup)
+    })
+}
+
+fn config_has_recurrent_layers(cfg_json: &serde_json::Value) -> bool {
+    let check = |obj: &serde_json::Map<String, serde_json::Value>| -> bool {
+        obj.contains_key("delta_net_k_heads")
+            || obj.contains_key("linear_num_key_heads")
+            || obj.contains_key("conv_kernel")
+            || obj
+                .get("layer_is_recurrent")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|arr| arr.iter().any(|v| v.as_bool() == Some(true)))
+    };
+    cfg_json.as_object().is_some_and(|root| {
+        check(root)
+            || root
+                .get("text_config")
+                .and_then(serde_json::Value::as_object)
+                .is_some_and(check)
+    })
+}
+
 struct ActiveDecodeState {
     tok: Tokenizer,
     config_digest: [u8; 32],
     eos_ids: Vec<u32>,
     prompt_has_mrope: bool,
     prompt_count: u32,
+    max_ctx: Option<usize>,
     cached_len: usize,
     prefill_tokens: u64,
     prefill_us: u64,
@@ -6832,6 +6930,8 @@ enum GeneratePhase {
     Init {
         tok: Tokenizer,
         config_digest: [u8; 32],
+        max_ctx: Option<usize>,
+        has_recurrent_cfg: bool,
         gen_t0: Instant,
     },
     Decoding(Box<ActiveDecodeState>),
@@ -6867,7 +6967,7 @@ pub(crate) fn start_generate<'s, 'r>(
     opts: &GenerateOptions,
 ) -> Generating<'s, 'r> {
     let gen_t0 = Instant::now();
-    let upfront: AuthorResult<(Tokenizer, [u8; 32])> = (|| {
+    let upfront: AuthorResult<(Tokenizer, [u8; 32], Option<usize>, bool)> = (|| {
         let mut h_ref = host.borrow_mut();
         let h: &mut (dyn RequestHost + '_) = &mut **h_ref;
         h.reclaim_dropped_handles();
@@ -6887,6 +6987,19 @@ pub(crate) fn start_generate<'s, 'r>(
         validate_grammar_request(opts.grammar.as_ref(), tok.vocab_size())?;
 
         let cfg_json = h.slot_config_json(&session.role)?;
+        let max_ctx = configured_max_context_len(&cfg_json);
+        let has_recurrent_cfg = config_has_recurrent_layers(&cfg_json);
+        if let Some(limit) = max_ctx
+            && (prompt.len() > limit || (prompt.len() == limit && opts.max_tokens > 0))
+        {
+            return Err(AuthorError::InvalidOp {
+                op: "Request::generate".into(),
+                detail: format!(
+                    "context_length_exceeded: prompt length ({} tokens) exceeds model context limit ({limit} tokens)",
+                    prompt.len()
+                ),
+            });
+        }
         let config_digest = config_json_digest(&cfg_json);
         let model_ptr = model.semantic_id();
 
@@ -6906,11 +7019,11 @@ pub(crate) fn start_generate<'s, 'r>(
                 detail: "slot config changed on an active Session; start a new Session".into(),
             });
         }
-        Ok((tok, config_digest))
+        Ok((tok, config_digest, max_ctx, has_recurrent_cfg))
     })();
 
     match upfront {
-        Ok((tok, config_digest)) => Generating::running(GenerateRunner {
+        Ok((tok, config_digest, max_ctx, has_recurrent_cfg)) => Generating::running(GenerateRunner {
             host,
             request_id,
             request_nonce,
@@ -6922,6 +7035,8 @@ pub(crate) fn start_generate<'s, 'r>(
             phase: GeneratePhase::Init {
                 tok,
                 config_digest,
+                max_ctx,
+                has_recurrent_cfg,
                 gen_t0,
             },
         }),
@@ -7005,6 +7120,8 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
             GeneratePhase::Init {
                 tok,
                 config_digest,
+                max_ctx,
+                has_recurrent_cfg,
                 gen_t0,
             } => {
                 let init_res = (|| -> AuthorResult<Option<Generated>> {
@@ -7182,34 +7299,101 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     self.session.history = self.prompt.clone();
                     self.session.pending_token = None;
 
-                    // 2. Prefill suffix `prompt[cached_len..]` in ONE call (with vision tower if
-                    //    any media span intersects `[cached_len..prompt.len())`).
-                    let suffix_ids = &self.prompt.ids()[cached_len..];
-                    let suffix_len = suffix_ids.len();
+                    // 2. Prefill suffix `prompt[cached_len..]` (with reusable boundary checkpoints
+                    //    for hybrid recurrent/GDN sessions so multi-turn chats and shared long
+                    //    system prompts achieve exact GDN+KV prefix hits across turns even when
+                    //    `<think>\n\n</think>\n\n` or user turns differ!).
+                    let full_n = self.prompt.len();
                     let prompt_has_mrope = self.prompt.mrope_positions().is_some();
-                    let suffix_pos: Vec<i32> = if let Some(mr) = self.prompt.mrope_positions() {
-                        let full_n = self.prompt.len();
-                        let mut sub = Vec::with_capacity(4 * suffix_len);
-                        for ax in 0..4 {
-                            sub.extend_from_slice(
-                                &mr[ax * full_n + cached_len..ax * full_n + full_n],
-                            );
+                    let slice_pos = |start: usize, end: usize| -> Vec<i32> {
+                        let len = end - start;
+                        if let Some(mr) = self.prompt.mrope_positions() {
+                            let mut sub = Vec::with_capacity(4 * len);
+                            for ax in 0..4 {
+                                sub.extend_from_slice(&mr[ax * full_n + start..ax * full_n + end]);
+                            }
+                            sub
+                        } else {
+                            self.prompt.positions()[start..end].to_vec()
                         }
-                        sub
-                    } else {
-                        self.prompt.positions()[cached_len..].to_vec()
                     };
+
+                    let mut checkpoint_ends: Vec<usize> = Vec::new();
+                    if self.session.reusable && has_recurrent_cfg && real_shifted_draft.is_none() {
+                        let safe_boundary = |b: usize| -> bool {
+                            b > cached_len
+                                && b < full_n
+                                && !self
+                                    .prompt
+                                    .media_spans()
+                                    .iter()
+                                    .any(|s| s.start < b && b < s.start + s.len)
+                        };
+                        let sys_len = self.prompt.system_prefix_len();
+                        if sys_len >= 64 && safe_boundary(sys_len) {
+                            checkpoint_ends.push(sys_len);
+                        }
+                        if let Some(&last_tb) = self.prompt.turn_boundaries().last()
+                            && safe_boundary(last_tb)
+                            && !checkpoint_ends.contains(&last_tb)
+                        {
+                            checkpoint_ends.push(last_tb);
+                        }
+                        checkpoint_ends.sort_unstable();
+                    }
+
+                    let prefill_tokens = (full_n - cached_len) as u64;
+                    let prefill_t0 = Instant::now();
+                    let mut cur = cached_len;
+                    for &boundary in &checkpoint_ends {
+                        let chunk_ids = &self.prompt.ids()[cur..boundary];
+                        let chunk_pos = slice_pos(cur, boundary);
+                        let encoded_media = encode_media_spans_on_device(
+                            host,
+                            &self.session.role,
+                            model,
+                            &self.prompt,
+                            cur,
+                            boundary,
+                        )?;
+                        let chunk_res = run_lm_forward_step(
+                            host,
+                            self.session,
+                            model,
+                            config_digest,
+                            chunk_ids,
+                            &chunk_pos,
+                            prompt_has_mrope,
+                            cur,
+                            &[(chunk_ids.len() - 1) as i32],
+                            None,
+                            false,
+                            false,
+                            false,
+                            encoded_media.as_ref(),
+                            &wrap_tensor,
+                        );
+                        if let Some(em) = encoded_media {
+                            em.release_all(host);
+                        }
+                        let _ = chunk_res?;
+                        self.session.consumed = boundary;
+                        publish_prefix_cache(host, self.session, model, config_digest)?;
+                        cur = boundary;
+                    }
+
+                    let suffix_ids = &self.prompt.ids()[cur..full_n];
+                    let suffix_len = suffix_ids.len();
+                    let suffix_pos = slice_pos(cur, full_n);
                     let encoded_media = encode_media_spans_on_device(
                         host,
                         &self.session.role,
                         model,
                         &self.prompt,
-                        cached_len,
-                        self.prompt.len(),
+                        cur,
+                        full_n,
                     )?;
 
-                    let prefill_tokens = suffix_len as u64;
-                    let prefill_t0 = Instant::now();
                     let prefill_out_res = run_lm_forward_step(
                         host,
                         self.session,
@@ -7218,7 +7402,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         suffix_ids,
                         &suffix_pos,
                         prompt_has_mrope,
-                        cached_len,
+                        cur,
                         &[(suffix_len - 1) as i32],
                         None,
                         true,
@@ -7246,9 +7430,9 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     //     `[prev_carry (or zeros), h_prefill[0..suffix_len - 1]]`!
                     if let (Some(draft_fn), Some(h_all)) = (real_shifted_draft, prefill_out.hidden)
                     {
-                        let suffix_pos_1d = &self.prompt.positions()[cached_len..];
+                        let suffix_pos_1d = &self.prompt.positions()[cur..full_n];
                         let initial_carry =
-                            if cached_len > 0 && self.session.draft_consumed == cached_len {
+                            if cur > 0 && self.session.draft_consumed == cur {
                                 self.session.last_target_carry.clone()
                             } else {
                                 None
@@ -7269,7 +7453,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             suffix_ids,
                             suffix_pos_1d,
                             &h_prev_batch,
-                            cached_len,
+                            cur,
                             false,
                             &wrap_tensor,
                         )?;
@@ -7280,7 +7464,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             suffix_len - 1,
                             &wrap_tensor,
                         )?;
-                        self.session.draft_consumed = cached_len + suffix_len;
+                        self.session.draft_consumed = cur + suffix_len;
                         self.session.last_target_carry = Some(last_carry);
                     }
                     self.session.consumed = self.prompt.len();
@@ -7312,6 +7496,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         eos_ids,
                         prompt_has_mrope,
                         prompt_count,
+                        max_ctx,
                         cached_len,
                         prefill_tokens,
                         prefill_us,
@@ -7480,6 +7665,14 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         if *step_idx >= self.opts.max_tokens {
                             return Ok(Some(StopReason::MaxTokens));
                         }
+                        if let Some(limit) = st.max_ctx
+                            && self.session.history.len() >= limit
+                        {
+                            return Ok(Some(StopReason::Capacity {
+                                resource: format!("context_length:{limit}"),
+                                retryable: false,
+                            }));
+                        }
                         *pending_forward_tok = Some(next_tok);
                         Ok(None)
                     })(),
@@ -7543,6 +7736,14 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             if st.generated_tokens.len() >= max_tok {
                                 return Ok(Some(StopReason::MaxTokens));
                             }
+                            if let Some(limit) = st.max_ctx
+                                && self.session.history.len() >= limit
+                            {
+                                return Ok(Some(StopReason::Capacity {
+                                    resource: format!("context_length:{limit}"),
+                                    retryable: false,
+                                }));
+                            }
                             *pending_anchor = Some(first_tok);
                             return Ok(None);
                         }
@@ -7555,7 +7756,18 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         if host.is_cancelled() {
                             return Ok(Some(StopReason::Cancelled));
                         }
-                        let remaining_budget = max_tok.saturating_sub(st.generated_tokens.len());
+                        let ctx_rem = st
+                            .max_ctx
+                            .map_or(usize::MAX, |limit| limit.saturating_sub(self.session.history.len()));
+                        if ctx_rem == 0 {
+                            return Ok(Some(StopReason::Capacity {
+                                resource: format!("context_length:{}", st.max_ctx.unwrap_or(0)),
+                                retryable: false,
+                            }));
+                        }
+                        let remaining_budget = max_tok
+                            .saturating_sub(st.generated_tokens.len())
+                            .min(ctx_rem);
                         if remaining_budget == 0 {
                             return Ok(Some(StopReason::MaxTokens));
                         }

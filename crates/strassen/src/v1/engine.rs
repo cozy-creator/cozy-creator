@@ -1568,6 +1568,11 @@ pub(crate) struct CudaEngineInner {
     vmm_scratch_reserve_bytes: usize,
     compute_stream: StreamHandle,
     copy_stream: StreamHandle,
+    /// Serializes individual graph-step executions and stream-ordered tensor allocations across
+    /// concurrent `CudaExecBackend` sessions sharing this `Engine` (`compute_stream` +
+    /// `cublas_workspace` + `StreamAllocWitness`), while allowing concurrent sessions to hold
+    /// their persistent weights/KV caches resident simultaneously (`cr-445` / Codex P4.5).
+    exec_stream_lock: Mutex<()>,
     driver: Arc<CudaDriver>,
     runtime: Mutex<CudaBlockGraphRuntime>,
 }
@@ -1997,6 +2002,7 @@ impl Engine {
                     vmm_scratch_reserve_bytes,
                     compute_stream,
                     copy_stream,
+                    exec_stream_lock: Mutex::new(()),
                     driver,
                     runtime: Mutex::new(runtime),
                 })),
@@ -4855,6 +4861,13 @@ impl CudaEngineInner {
     #[inline]
     pub(crate) fn copy_stream(&self) -> StreamHandle {
         self.copy_stream
+    }
+
+    #[inline]
+    pub(crate) fn lock_exec_stream(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.exec_stream_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     #[inline]

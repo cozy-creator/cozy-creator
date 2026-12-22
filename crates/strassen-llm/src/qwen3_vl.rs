@@ -344,6 +344,10 @@ pub struct Qwen3VlConfig {
     pub tie_word_embeddings: bool,
     #[serde(default)]
     pub deepstack_layers: usize,
+    /// Optional maximum context window (`max_position_embeddings` / `context_length`) enforced
+    /// upfront before prefill & KV allocation (`cr-445`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_position_embeddings: Option<usize>,
     /// Optional bundled vision tower config (read by [`vl_layout`] / [`vision_tower`] when the
     /// slot config wraps both text and vision sections).
     #[serde(default)]
@@ -449,6 +453,11 @@ impl Qwen3VlConfig {
         let deepstack_layers = vision
             .as_ref()
             .map_or(0, |v| v.deepstack_visual_indexes.len());
+        let max_position_embeddings = opt_usize(text_obj, "max_position_embeddings")
+            .or_else(|| opt_usize(root_obj, "max_position_embeddings"))
+            .or_else(|| opt_usize(text_obj, "context_length"))
+            .or_else(|| opt_usize(text_obj, "max_seq_len"))
+            .filter(|&n| n > 0);
         let cfg = Self {
             vocab_size,
             output_vocab_size: None,
@@ -464,6 +473,7 @@ impl Qwen3VlConfig {
             mrope_sections,
             tie_word_embeddings,
             deepstack_layers,
+            max_position_embeddings,
             vision,
         };
         cfg.validate()?;
@@ -654,17 +664,22 @@ pub fn sample_video_pairs(m: &MediaInfo, sample_fps: f64) -> AuthorResult<Vec<Vi
         ((0..m.frames).collect(), m.frame_times.clone())
     } else {
         let source_fps = f64::from(m.fps);
+        let eff_sample_fps = m
+            .sample_fps
+            .map(f64::from)
+            .filter(|&f| f.is_finite() && f > 0.0)
+            .unwrap_or(sample_fps);
         if !source_fps.is_finite()
             || source_fps <= 0.0
-            || !sample_fps.is_finite()
-            || sample_fps <= 0.0
+            || !eff_sample_fps.is_finite()
+            || eff_sample_fps <= 0.0
         {
             return Err(AuthorError::InvalidOp {
                 op: "qwen3_vl::sample_video_pairs".into(),
-                detail: format!("invalid video fps source={source_fps} sample={sample_fps}"),
+                detail: format!("invalid video fps source={source_fps} sample={eff_sample_fps}"),
             });
         }
-        let stride = source_fps / sample_fps;
+        let stride = source_fps / eff_sample_fps;
         let mut idx_out = Vec::new();
         let mut cursor = 0.0_f64;
         loop {
@@ -684,8 +699,11 @@ pub fn sample_video_pairs(m: &MediaInfo, sample_fps: f64) -> AuthorResult<Vec<Vi
         if idx_out.is_empty() {
             idx_out.push(0);
         }
-        let ts_out: Vec<f64> = (0..idx_out.len())
-            .map(|i| (i as f64) / sample_fps)
+        // Compute true clip timestamps from each sampled frame's index and real source FPS
+        // (NEVER assuming uniform sample_fps spacing when source_fps/sample_fps is fractional).
+        let ts_out: Vec<f64> = idx_out
+            .iter()
+            .map(|&idx| f64::from(idx) / source_fps)
             .collect();
         (idx_out, ts_out)
     };
@@ -868,8 +886,12 @@ pub fn vl_layout_with_config(c: &Qwen3VlVisionConfig, m: &MediaInfo) -> AuthorRe
             };
 
             let mut pieces = Vec::with_capacity(pairs.len() * 3);
-            for (g_idx, pair) in pairs.iter().enumerate() {
+            for pair in &pairs {
                 pieces.push(MediaPiece::Delimiter(vec![c.vision_start_token_id]));
+                // Each video temporal pair is emitted as its own delimited chunk whose `next_pos`
+                // in the host template ALREADY advances past prior pairs and `<X.X seconds>`
+                // timestamps (`cr-445`), so `t_index` within each 1-pair chunk is 0 (zero extra
+                // `+g_idx` M-RoPE offset!).
                 pieces.push(MediaPiece::Span {
                     source: SourceRange {
                         start: u64::from(pair.frame_0),
@@ -877,7 +899,7 @@ pub fn vl_layout_with_config(c: &Qwen3VlVisionConfig, m: &MediaInfo) -> AuthorRe
                         times: vec![pair.time_0, pair.time_1],
                     },
                     transform: transform.clone(),
-                    positions: build_group_mrope_positions(g_idx as i32, merged_h, merged_w),
+                    positions: build_group_mrope_positions(0, merged_h, merged_w),
                     rows: rows_per_pair,
                 });
                 pieces.push(MediaPiece::Delimiter(vec![c.vision_end_token_id]));
@@ -1625,6 +1647,7 @@ mod tests {
             height: 128,
             frames: 1,
             fps: 0.0,
+            sample_fps: None,
             frame_times: vec![0.0],
             samples: 0,
             sample_rate: 0,
@@ -1664,6 +1687,7 @@ mod tests {
             height: 128,
             frames: 25,
             fps: 24.0,
+            sample_fps: Some(2.0),
             frame_times: vec![],
             samples: 0,
             sample_rate: 0,
@@ -1678,6 +1702,48 @@ mod tests {
 
         let vlayout = vl_layout_with_config(&cfg, &clip).unwrap();
         assert_eq!(vlayout.pieces.len(), 6); // 2 pairs x (start, span, end)
+        for piece in &vlayout.pieces {
+            if let MediaPiece::Span { positions, .. } = piece {
+                assert!(
+                    positions.temporal.iter().all(|&t| t == 0),
+                    "per-pair relative M-RoPE temporal offset must be 0 (no extra +g_idx drift)"
+                );
+            }
+        }
+
+        // 5-minute (300s) / 24 fps clip sampled at 2 fps preserves true timestamps up to ~300s
+        // (and zero extra M-RoPE pair offset on pair 299!).
+        let five_min_clip = MediaInfo {
+            kind: MediaKind::Video,
+            width: 128,
+            height: 128,
+            frames: 300 * 24,
+            fps: 24.0,
+            sample_fps: Some(2.0),
+            frame_times: vec![],
+            samples: 0,
+            sample_rate: 0,
+            channels: 3,
+        };
+        let five_min_pairs = sample_video_pairs(&five_min_clip, 2.0).unwrap();
+        assert_eq!(five_min_pairs.len(), 300);
+        assert!((five_min_pairs.first().unwrap().midpoint_time - 0.25).abs() < 1e-6);
+        assert!(
+            five_min_pairs.last().unwrap().midpoint_time >= 299.0,
+            "5-min clip must reach ~300s, got {}",
+            five_min_pairs.last().unwrap().midpoint_time
+        );
+        let five_min_layout = vl_layout_with_config(&cfg, &five_min_clip).unwrap();
+        let last_span = five_min_layout
+            .pieces
+            .iter()
+            .rev()
+            .find_map(|p| match p {
+                MediaPiece::Span { positions, .. } => Some(positions),
+                _ => None,
+            })
+            .unwrap();
+        assert!(last_span.temporal.iter().all(|&t| t == 0));
     }
 
     #[test]

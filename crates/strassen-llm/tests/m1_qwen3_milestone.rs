@@ -240,6 +240,7 @@ fn default_qwen3_config() -> Qwen3Config {
         tie_word_embeddings: false,
         fused_qkv: false,
         qkv_bias: false,
+        max_position_embeddings: None,
     }
 }
 
@@ -679,6 +680,7 @@ fn m1_stop_string_holdback_greedy_penalties_grammar_and_sampling() {
         tie_word_embeddings: false,
         fused_qkv: false,
         qkv_bias: false,
+        max_position_embeddings: None,
     };
 
     // Build a deterministic 1-layer residual Qwen3 checkpoint whose attention & FFN outputs are 0
@@ -1532,4 +1534,164 @@ fn m1_hf_config_tokenizer_and_safetensors_dir_end_to_end() {
     assert!(!host.executed_kernels().is_empty());
     assert!(host.llm_stats().last_prefill_tokens > 0);
     assert_eq!(host.llm_stats().last_decode_steps, 3);
+}
+
+#[test]
+fn repetition_and_presence_penalties_cover_full_sequence_beyond_64_tokens() {
+    // Regression control (cr-445 / Claude Part-1 Bug 4): token #0 occurring at position 0 must
+    // STILL be penalized at position 100 (well beyond the old hardcoded 64-token window!).
+    let tok = make_tokenizer();
+    let cfg = Qwen3Config {
+        layers: 1,
+        hidden_size: 8,
+        heads: 2,
+        kv_heads: 2,
+        head_dim: 4,
+        intermediate_size: 8,
+        vocab_size: 64,
+        rms_norm_eps: 1e-6,
+        rope_theta: 10_000.0,
+        tie_word_embeddings: false,
+        fused_qkv: false,
+        qkv_bias: false,
+        max_position_embeddings: Some(256),
+    };
+
+    // Deterministic 1-layer residual checkpoint where zero attention/FFN weights make output
+    // logits depend solely on the last token's embedding:
+    //   `hello` (token #0) and `alt` get competing logits (10.0 vs 8.5) on `tail`.
+    //   Without penalty (or if window were truncated at 64), `tail` at pos 100 picks `hello`.
+    //   With default full-sequence `Penalties { presence: 3.0, ..Default::default() }`, `hello`
+    //   at pos 0 is penalized to 7.0 < 8.5, so `tail` picks `alt`!
+    let store = Arc::new(CheckpointWeightStore::new());
+    let h = cfg.hidden_size;
+    let mut emb = vec![0.0_f32; cfg.vocab_size * h];
+    let mut out_w = vec![0.0_f32; cfg.vocab_size * h];
+    let id_hello = tok.token_to_id("hello").unwrap() as usize;
+    let id_alt = tok.token_to_id("alt").unwrap() as usize;
+    let id_tail = tok.token_to_id("tail").unwrap() as usize;
+
+    for t in 0..cfg.vocab_size {
+        emb[t * h] = 1.0;
+    }
+    emb[id_tail * h] = 0.0;
+    emb[id_tail * h + 1] = 1.0;
+    let s = (h as f32).sqrt();
+    out_w[id_hello * h + 1] = 10.0 / s;
+    out_w[id_alt * h + 1] = 8.5 / s;
+
+    store
+        .insert_f32("llm", "token_embd.weight", [cfg.vocab_size, h], &emb)
+        .unwrap();
+    store
+        .insert_f32("llm", "blk.0.attn_norm.weight", [h], &vec![1.0; h])
+        .unwrap();
+    for k in [
+        "blk.0.attn_q.weight",
+        "blk.0.attn_k.weight",
+        "blk.0.attn_v.weight",
+        "blk.0.attn_output.weight",
+        "blk.0.ffn_gate.weight",
+        "blk.0.ffn_up.weight",
+        "blk.0.ffn_down.weight",
+    ] {
+        store
+            .insert_f32("llm", k, [h, h], &vec![0.0; h * h])
+            .unwrap();
+    }
+    store
+        .insert_f32("llm", "blk.0.attn_q_norm.weight", [4], &vec![1.0; 4])
+        .unwrap();
+    store
+        .insert_f32("llm", "blk.0.attn_k_norm.weight", [4], &vec![1.0; 4])
+        .unwrap();
+    store
+        .insert_f32("llm", "blk.0.ffn_norm.weight", [h], &vec![1.0; h])
+        .unwrap();
+    store
+        .insert_f32("llm", "output_norm.weight", [h], &vec![1.0; h])
+        .unwrap();
+    store
+        .insert_f32("llm", "output.weight", [cfg.vocab_size, h], &out_w)
+        .unwrap();
+
+    // Prompt has `hello` at position 0, followed by 99 `alpha` filler tokens, ending with `tail`
+    // at position 100 (distance 100 > 64!).
+    let mut prompt_words = Vec::with_capacity(101);
+    prompt_words.push("hello");
+    prompt_words.extend(std::iter::repeat_n("alpha", 99));
+    prompt_words.push("tail");
+    let prompt_str = prompt_words.join(" ");
+
+    let mut session = cpu_session(Arc::clone(&store), None);
+    let mut host = SessionRequestHost::new(&mut session)
+        .with_slot_config("llm", &cfg)
+        .unwrap()
+        .with_tokenizer("llm", tok);
+
+    // Control 1: no penalty -> picks `hello` (10.0 > 8.5).
+    let no_pen = GenerateOptions {
+        sampling: Sampling::Greedy,
+        penalties: Penalties::default(),
+        max_tokens: 1,
+        ..GenerateOptions::default()
+    };
+    let out_unpen = with_request(&mut host, |req| {
+        let toks = req.tokenize("llm", &prompt_str, &TokenizeOpts::default())?;
+        assert!(
+            toks.len() >= 100,
+            "prompt must exceed 64 tokens (got {})",
+            toks.len()
+        );
+        let mut s = req.session("llm");
+        block_on(req.generate(&mut s, &toks, &qwen3::MODEL, &no_pen))
+    })
+    .unwrap();
+    assert_eq!(out_unpen.tokens, vec![id_hello as u32]);
+
+    // Control 2: `Penalties::default()` with `presence: 3.0` -> `hello` at pos 0 IS penalized at
+    // pos 100 (`10.0 - 3.0 = 7.0 < 8.5`), so `alt` wins!
+    let with_presence = GenerateOptions {
+        sampling: Sampling::Greedy,
+        penalties: Penalties {
+            presence: 3.0,
+            ..Penalties::default()
+        },
+        max_tokens: 1,
+        ..GenerateOptions::default()
+    };
+    let out_pres = with_request(&mut host, |req| {
+        let toks = req.tokenize("llm", &prompt_str, &TokenizeOpts::default())?;
+        let mut s = req.session("llm");
+        block_on(req.generate(&mut s, &toks, &qwen3::MODEL, &with_presence))
+    })
+    .unwrap();
+    assert_eq!(
+        out_pres.tokens,
+        vec![id_alt as u32],
+        "token #0 must still be penalized by presence penalty at token #100!"
+    );
+
+    // Control 3: `Penalties::default()` with `repeat: 1.5` -> `hello` at pos 0 IS penalized
+    // (`10.0 / 1.5 = 6.67 < 8.5`), so `alt` wins!
+    let with_repeat = GenerateOptions {
+        sampling: Sampling::Greedy,
+        penalties: Penalties {
+            repeat: 1.5,
+            ..Penalties::default()
+        },
+        max_tokens: 1,
+        ..GenerateOptions::default()
+    };
+    let out_rep = with_request(&mut host, |req| {
+        let toks = req.tokenize("llm", &prompt_str, &TokenizeOpts::default())?;
+        let mut s = req.session("llm");
+        block_on(req.generate(&mut s, &toks, &qwen3::MODEL, &with_repeat))
+    })
+    .unwrap();
+    assert_eq!(
+        out_rep.tokens,
+        vec![id_alt as u32],
+        "token #0 must still be penalized by repeat penalty at token #100!"
+    );
 }

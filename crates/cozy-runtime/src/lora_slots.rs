@@ -105,7 +105,14 @@ fn decode_lora_tensor_f32(dtype_name: &str, raw: &[u8]) -> Result<Vec<f32>> {
     }
 }
 
-const COMPOSED_VIEW_COMPONENTS: &[&str] = &["transformer", "unet", "text_encoder", "text_encoder_2"];
+const COMPOSED_VIEW_COMPONENTS: &[&str] = &[
+    "transformer",
+    "unet",
+    "text_encoder",
+    "text_encoder_2",
+    "model",
+    "language_model",
+];
 
 fn component_has_lora_payload(comp: &tensorfs::format::Component) -> bool {
     (COMPOSED_VIEW_COMPONENTS.contains(&comp.name.as_str())

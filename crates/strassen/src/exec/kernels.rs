@@ -880,6 +880,23 @@ pub fn select_kernel_from_table(
             }
             _ => false,
         }
+    } else if chosen.kernel_id == "cuda_backend::delta_net" {
+        match (&node.op, input_descs.first()) {
+            (
+                OpKind::DeltaNet {
+                    head_dim,
+                    has_state_in: true,
+                    ..
+                },
+                Some(q_d),
+            ) => {
+                q_d.shape.len() == 4
+                    && q_d.shape[0] == 1
+                    && q_d.shape[1] == 1
+                    && matches!(*head_dim, 16 | 32 | 64 | 128)
+            }
+            _ => false,
+        }
     } else {
         chosen.capture_safe
     };

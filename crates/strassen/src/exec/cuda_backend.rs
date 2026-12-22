@@ -1136,10 +1136,11 @@ impl LiveExecBackend {
     ) -> Result<Option<crate::exec::tensor_store::SliceUndoRegion>, ExecError> {
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
-            let cuda = self
-                .engine
+            let exec_engine = Arc::clone(&self.engine);
+            let cuda = exec_engine
                 .cuda_inner()
                 .map_err(|e| map_strassen_err("in_place_write_slice", update.byte_len(), e))?;
+            let _exec_guard = cuda.lock_exec_stream();
             return self.tensor_store.in_place_write_slice_cuda(
                 cuda,
                 slot_id,
@@ -1565,6 +1566,19 @@ impl LiveExecBackend {
         allow_graph_capture: bool,
     ) -> Result<BoundExecOutput, ExecError> {
         self.check_cuda_required("execute_plan_with_bindings")?;
+        #[cfg(feature = "cuda")]
+        let _exec_engine = Arc::clone(&self.engine);
+        #[cfg(feature = "cuda")]
+        let _exec_guard = if _exec_engine.is_cuda() {
+            Some(
+                _exec_engine
+                    .cuda_inner()
+                    .map_err(|e| map_strassen_err("execute_plan_with_bindings", 0, e))?
+                    .lock_exec_stream(),
+            )
+        } else {
+            None
+        };
         let resolved_rank = self.resolve_ulysses_topology(graph)?;
         let has_distributed_ulysses = resolved_rank.is_distributed()
             && (graph.has_sequence_parallel_attention() || graph.has_sequence_partition_ops());
@@ -5775,10 +5789,11 @@ impl ExecBackend for LiveExecBackend {
         }
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
-            let cuda = self
-                .engine
+            let exec_engine = Arc::clone(&self.engine);
+            let cuda = exec_engine
                 .cuda_inner()
                 .map_err(|e| map_strassen_err("import_tensor", declared, e))?;
+            let _exec_guard = cuda.lock_exec_stream();
             let alloc_len = if bytes.is_empty() {
                 0
             } else {
@@ -5935,10 +5950,11 @@ impl LiveExecBackend {
         }
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
-            let cuda = self
-                .engine
+            let exec_engine = Arc::clone(&self.engine);
+            let cuda = exec_engine
                 .cuda_inner()
                 .map_err(|e| map_strassen_err("alloc_zeroed_tensor", declared, e))?;
+            let _exec_guard = cuda.lock_exec_stream();
             let alloc_len = if byte_len == 0 { 0 } else { byte_len.max(256) };
             match DeviceBuf::alloc_on_stream(
                 cuda.driver_arc(),
@@ -6989,8 +7005,19 @@ impl LiveExecBackend {
         const CROSS_PLAN_HEADROOM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
         let cur_arena_bytes = state.arena.as_ref().map_or(0, DeviceBuf::bytes);
         let retained_arena_bytes = cur_arena_bytes.max(required_arena_bytes) as u64;
-        let can_retain_cross_plan = self.retain_pinned_within_budget
+        // Decouple pinned-weight retention from oversized prior-plan arena retention (`cr-445`):
+        // on a 16 GiB card, a large prefill arena should shrink cleanly for decode without
+        // forcing pinned weights to be evicted and reloaded between plans/turns!
+        let can_retain_pinned = self.retain_pinned_within_budget
             && usable_budget_bytes > 0
+            && state
+                .pinned
+                .total_bytes()
+                .saturating_add(missing_bytes)
+                .saturating_add(required_arena_bytes as u64)
+                .saturating_add(CROSS_PLAN_HEADROOM_BYTES)
+                <= usable_budget_bytes;
+        let can_retain_cross_plan = can_retain_pinned
             && state
                 .pinned
                 .total_bytes()
@@ -7000,8 +7027,8 @@ impl LiveExecBackend {
                 <= usable_budget_bytes;
 
         // 1. Hold exactly this plan's reservations (#5331), unless cross-plan retention is enabled
-        //    and all pinned weights + missing weights + arena fit comfortably within VRAM budget.
-        if !can_retain_cross_plan && state.pinned.keys_any(|k| !required_keys.contains(k)) {
+        //    and all pinned weights + missing weights + required arena fit within VRAM budget.
+        if !can_retain_pinned && state.pinned.keys_any(|k| !required_keys.contains(k)) {
             cuda.sync_compute_stream()
                 .map_err(|e| map_strassen_err("prepare_cuda_evict_sync", 0, e))?;
             let (evicted, freed_bytes) = state.pinned.evict_all_non_required(&required_keys);

@@ -37,15 +37,15 @@ use qwen_lm::{
     llm_seed, load_checkpoint_system_prompt, sanitize_llm_seed, validate_json_value,
 };
 use serde_json::{Map, Value, json};
-use strassen::adapter::InferenceProfile;
+use strassen::adapter::{InferenceProfile, LoraAdapter, LoraSet};
 use strassen::author::facade::{LlmLogitFilter, SessionRequestHost, with_request};
 use strassen::author::{
-    ArtifactStore, AuthorError, AuthorResult, AuthorSession, CheckpointWeightStore, OperationId,
-    RequestSpec,
+    AdapterOverlay, ArtifactStore, AuthorError, AuthorResult, AuthorSession, CheckpointWeightStore,
+    OperationId, RequestSpec, configured_max_context_len, hf_llm_to_gguf_key,
 };
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
-use strassen::exec::{HardwareBudget, LiveBackendConfig, LiveExecBackend, PinnedDmaConfig};
+use strassen::exec::{ExecError, HardwareBudget, LiveBackendConfig, LiveExecBackend, PinnedDmaConfig};
 use strassen::nn::has_ggml_ops;
 use strassen::prelude::{
     Bounded, Chat, DType, DraftPolicy, GenerateOptions, Grammar, HostTensor, Media, Part,
@@ -95,12 +95,21 @@ enum NamedRef {
     Video { name: String, asset: MediaRef },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChatRole {
+    User,
+    Assistant,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LlmTurn {
     text: String,
     images: Vec<MediaRef>,
     videos: Vec<MediaRef>,
     refs: Vec<NamedRef>,
+    /// Optional prior `(role, text)` conversation history preceding this user turn (populated when
+    /// callers pass `messages: [...]` for interactive multi-turn chat).
+    history: Vec<(ChatRole, String)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -127,6 +136,8 @@ pub struct StrassenNativeLlmRequest {
     pub top_p: f32,
     pub top_k: Option<i32>,
     pub presence_penalty: Option<f32>,
+    pub frequency_penalty: Option<f32>,
+    pub repeat_penalty: Option<f32>,
     pub seed: u32,
     pub stop: Vec<String>,
     video: VideoParams,
@@ -353,10 +364,74 @@ fn parse_ask_turns(obj: &Map<String, Value>, is_caption: bool) -> ModelResult<Ve
                         images,
                         videos,
                         refs: Vec::new(),
+                        history: Vec::new(),
                     })
                 })
                 .collect();
         }
+    }
+    if let Some(v) = obj.get("messages").filter(|v| !v.is_null()) {
+        let arr = v
+            .as_array()
+            .ok_or_else(|| bad("`messages` must be an array"))?;
+        if arr.is_empty() {
+            return Err(bad("`messages` must be non-empty"));
+        }
+        if !sp.is_empty() {
+            return Err(bad("cannot combine `messages` with top-level `prompt`"));
+        }
+        let mut history: Vec<(ChatRole, String)> = Vec::new();
+        for (i, item) in arr.iter().enumerate() {
+            let m = item
+                .as_object()
+                .ok_or_else(|| bad(format!("`messages[{i}]` must be an object")))?;
+            let role = m
+                .get("role")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .ok_or_else(|| bad(format!("`messages[{i}].role` must be a string")))?;
+            let content = match m.get("content") {
+                Some(Value::String(s)) if s.len() <= MAX_TEXT => s.clone(),
+                Some(Value::Array(parts)) => {
+                    let mut buf = String::new();
+                    for p in parts {
+                        if let Some(t) = p.get("text").and_then(Value::as_str) {
+                            buf.push_str(t);
+                        }
+                    }
+                    if buf.len() > MAX_TEXT {
+                        return Err(bad(format!("`messages[{i}].content` exceeds {MAX_TEXT} bytes")));
+                    }
+                    buf
+                }
+                _ => return Err(bad(format!("`messages[{i}].content` must be string or parts array"))),
+            };
+            match role.as_str() {
+                "system" => {
+                    // System messages are merged in `from_payload` when building `system`.
+                }
+                "user" => history.push((ChatRole::User, content)),
+                "assistant" => history.push((ChatRole::Assistant, content)),
+                other => return Err(bad(format!("unsupported `messages[{i}].role` {other:?}"))),
+            }
+        }
+        let Some((ChatRole::User, last_user_text)) = history.pop() else {
+            return Err(bad("`messages` must end with a `user` message"));
+        };
+        let text = if !last_user_text.trim().is_empty() {
+            last_user_text
+        } else if !si.is_empty() || !sv.is_empty() {
+            DEFAULT_CAPTION_PROMPT.to_owned()
+        } else {
+            return Err(bad("final `messages` user turn must be non-empty"));
+        };
+        return Ok(vec![LlmTurn {
+            text,
+            images: si,
+            videos: sv,
+            refs: Vec::new(),
+            history,
+        }]);
     }
     let text = if !sp.trim().is_empty() {
         sp
@@ -364,7 +439,7 @@ fn parse_ask_turns(obj: &Map<String, Value>, is_caption: bool) -> ModelResult<Ve
         DEFAULT_CAPTION_PROMPT.to_owned()
     } else {
         return Err(bad(
-            "requires non-empty `prompt`, `images`, `videos`, or `prompts`",
+            "requires non-empty `prompt`, `images`, `videos`, `messages`, or `prompts`",
         ));
     };
     Ok(vec![LlmTurn {
@@ -372,6 +447,7 @@ fn parse_ask_turns(obj: &Map<String, Value>, is_caption: bool) -> ModelResult<Ve
         images: si,
         videos: sv,
         refs: Vec::new(),
+        history: Vec::new(),
     }])
 }
 
@@ -434,6 +510,7 @@ fn parse_textbox_turn(obj: &Map<String, Value>, is_caption: bool) -> ModelResult
         images,
         videos,
         refs,
+        history: Vec::new(),
     })
 }
 
@@ -470,7 +547,22 @@ impl StrassenNativeLlmRequest {
         if ep == "generate" && obj.get("messages").is_some_and(|v| !v.is_null()) {
             return Err(bad("`messages` is not supported on generic `generate`"));
         }
-        let system = opt_str(obj, "system")?;
+        let mut system = opt_str(obj, "system")?;
+        if let Some(arr) = obj.get("messages").and_then(Value::as_array) {
+            for m in arr {
+                if m.get("role")
+                    .and_then(Value::as_str)
+                    .is_some_and(|r| r.trim().eq_ignore_ascii_case("system"))
+                    && let Some(c) = m.get("content").and_then(Value::as_str)
+                    && !c.is_empty()
+                {
+                    if !system.is_empty() {
+                        system.push('\n');
+                    }
+                    system.push_str(c);
+                }
+            }
+        }
         if system.contains(DEFAULT_MEDIA_MARKER) {
             return Err(bad(format!(
                 "`system` must not contain reserved media marker `{DEFAULT_MEDIA_MARKER}`"
@@ -558,6 +650,10 @@ impl StrassenNativeLlmRequest {
         };
         let presence_penalty = opt_f64(obj, "presence_penalty", |p| (-2.0..=2.0).contains(&p))?
             .map_or(dpp, |p| (p != 0.0).then_some(p as f32));
+        let frequency_penalty = opt_f64(obj, "frequency_penalty", |p| (-2.0..=2.0).contains(&p))?
+            .and_then(|p| (p != 0.0).then_some(p as f32));
+        let repeat_penalty = opt_f64(obj, "repeat_penalty", |p| p > 0.0 && p <= 10.0)?
+            .and_then(|p| ((p - 1.0).abs() > 1e-6).then_some(p as f32));
         let seed = opt_u64(obj, "seed", 0, 9_007_199_254_740_991)?.map_or(0, llm_seed);
         let stop = match obj.get("stop") {
             None | Some(Value::Null) => Vec::new(),
@@ -602,6 +698,7 @@ impl StrassenNativeLlmRequest {
                     images: parse_media_list(obj.get("images"), "images")?,
                     videos: parse_media_list(obj.get("videos"), "videos")?,
                     refs: Vec::new(),
+                    history: Vec::new(),
                 }],
             ),
             "write" => (
@@ -634,6 +731,8 @@ impl StrassenNativeLlmRequest {
             top_p,
             top_k,
             presence_penalty,
+            frequency_penalty,
+            repeat_penalty,
             seed,
             stop,
             video,
@@ -791,6 +890,7 @@ fn resolve_llm_hardware_budget(
     engine: &Engine,
     vram_cap_bytes: Option<u64>,
     own_pinned_bytes: u64,
+    own_arena_bytes: u64,
 ) -> HardwareBudget {
     let live_free = engine
         .mem_info()
@@ -798,6 +898,7 @@ fn resolve_llm_hardware_budget(
             total
                 .saturating_sub(used)
                 .saturating_add(own_pinned_bytes)
+                .saturating_add(own_arena_bytes)
                 .min(total)
         })
         .filter(|&b| b > 0);
@@ -920,6 +1021,17 @@ impl LlmLogitFilter for LlguidanceLogitFilter {
 fn map_author_err(err: AuthorError) -> ModelError {
     match err {
         AuthorError::Cancelled => ModelError::Cancelled,
+        AuthorError::InvalidOp { ref detail, .. }
+            if detail.contains("context_length_exceeded") =>
+        {
+            ModelError::InvalidInput(detail.clone())
+        }
+        AuthorError::Unsupported { op, detail } => {
+            ModelError::Strassen(Error::Unsupported(format!("{op}: {detail}")))
+        }
+        AuthorError::Exec(ExecError::Unsupported { context, detail }) => {
+            ModelError::Strassen(Error::Unsupported(format!("{context}: {detail}")))
+        }
         AuthorError::Exec(ref e) if e.to_string().to_ascii_lowercase().contains("cancelled") => {
             ModelError::Cancelled
         }
@@ -988,7 +1100,18 @@ fn decode_staged_video(
         .resolved
         .as_deref()
         .ok_or_else(|| bad(format!("staged video `{}` not resolved", a.raw)))?;
-    let (frames, _) = Mp4Reader::sample_video_frames_rgb8(
+    // Preserve BOTH real source video FPS (from `ffprobe`) AND exact per-frame timestamps from
+    // `sample_video_frames_rgb8` separately from target `vision_sample_fps` (`cr-445`) so long
+    // clips (e.g. 5 min / 24 fps capped to 64 frames) retain true timestamps up to ~300s!
+    let source_fps = Mp4Reader::probe(path)
+        .ok()
+        .filter(|p| p.fps_num > 0 && p.fps_den > 0)
+        .map(|p| RationalFps::new(p.fps_num, p.fps_den))
+        .unwrap_or_else(|| {
+            let fps_num = ((vision_sample_fps * 1000.0).round().max(1.0)) as u32;
+            RationalFps::new(fps_num, 1000)
+        });
+    let (frames, frame_times) = Mp4Reader::sample_video_frames_rgb8(
         path,
         vs.fps,
         vs.min_frames,
@@ -1012,15 +1135,15 @@ fn decode_staged_video(
             .map_err(map_author_err)
         })
         .collect::<ModelResult<_>>()?;
-    let fps_num = ((vision_sample_fps * 1000.0).round().max(1.0)) as u32;
-    let spec = VideoSpec::mp4(w, h, RationalFps::new(fps_num, 1000));
+    let spec = VideoSpec::mp4(w, h, source_fps);
     let video = artifacts
-        .register_video(&spec, host_frames, None)
+        .register_video_with_timestamps(&spec, host_frames, &frame_times, None)
         .map_err(map_author_err)?;
+    let target_sample_fps = vs.fps.unwrap_or(vision_sample_fps) as f32;
     Ok((
         Media::Video {
             video,
-            fps: vision_sample_fps as f32,
+            fps: target_sample_fps,
         },
         (w, h),
     ))
@@ -1054,8 +1177,8 @@ pub struct StrassenNativeLlmSession {
     _reclaim_guard: Option<varena::HookGuard>,
     session: Arc<Mutex<AuthorSession>>,
     mounted: MountedNativeLlm,
-    #[allow(dead_code)]
     store: Arc<CheckpointWeightStore>,
+    active_lora_digest: Option<u64>,
     tok_env: OnceLock<TokEnv>,
     h3_pe_assets: Option<H3ImagePeAssets>,
     default_system_prompt: Option<String>,
@@ -1152,7 +1275,11 @@ impl StrassenNativeLlmSession {
             LiveExecBackend::with_config(Arc::clone(&engine), cfg)
         };
         backend.set_pinned_dma_config(PinnedDmaConfig::default());
-        let budget = resolve_llm_hardware_budget(&engine, vram_cap_bytes, 0);
+        // Retain pinned weights & warm CUDA Graphs across turns/plans when VRAM budget allows
+        // (e.g. 9B Q8_0 on 16 GiB cards -> 0 weight reloads between chat turns!), relying on the
+        // `varena::HookPriority::WarmCache` hook to evict cleanly when another model needs VRAM.
+        backend.set_retain_pinned_within_budget(true);
+        let budget = resolve_llm_hardware_budget(&engine, vram_cap_bytes, 0, 0);
         let spec = RequestSpec::new(1, OperationId::new("strassen-llm", "native-chat"), budget);
         let mut session = AuthorSession::with_backend(backend, spec);
         session.rebind_weights(Arc::clone(&store));
@@ -1205,12 +1332,109 @@ impl StrassenNativeLlmSession {
             session,
             mounted,
             store,
+            active_lora_digest: None,
             tok_env: OnceLock::new(),
             h3_pe_assets,
             default_system_prompt,
             vram_cap_bytes,
             engine,
         })
+    }
+
+    /// Resolve a LoRA layer target stem (raw GGUF/Strassen key OR HuggingFace PEFT key such as
+    /// `base_model.model.model.layers.0.self_attn.q_proj`) to the exact mounted module stem in
+    /// `self.store` (`LLM_SLOT_NAME`).
+    fn resolve_lora_target_stem(&self, raw_target: &str) -> Option<String> {
+        let trimmed = raw_target.trim().trim_end_matches(".weight");
+        if self.store.contains(LLM_SLOT_NAME, &format!("{trimmed}.weight")) {
+            return Some(trimmed.to_owned());
+        }
+        let stripped = trimmed
+            .strip_prefix("base_model.model.")
+            .or_else(|| trimmed.strip_prefix("base_model."))
+            .unwrap_or(trimmed);
+        if self
+            .store
+            .contains(LLM_SLOT_NAME, &format!("{stripped}.weight"))
+        {
+            return Some(stripped.to_owned());
+        }
+        if let Some(mapped) = hf_llm_to_gguf_key(&format!("{stripped}.weight"))
+            && self.store.contains(LLM_SLOT_NAME, &mapped)
+        {
+            return Some(mapped.trim_end_matches(".weight").to_owned());
+        }
+        None
+    }
+
+    /// Canonicalize & validate a requested [`LoraSet`] against the mounted native LLM weights.
+    /// Refuses loudly with a typed [`Error::Unsupported`] whenever an adapter is empty or targets
+    /// keys absent from the checkpoint (NEVER silently ignores requested LoRAs!).
+    fn canonicalize_llm_lora_set(&self, loras: &LoraSet) -> ModelResult<LoraSet> {
+        let mut canonical = LoraSet::empty();
+        for adapter in loras.adapters() {
+            if adapter.layers.is_empty() {
+                return Err(ModelError::Strassen(Error::Unsupported(format!(
+                    "LLM LoRA `{}` contains 0 layer deltas; refusing to silently ignore empty LoRA",
+                    adapter.name
+                ))));
+            }
+            let mut unmatched: Vec<String> = Vec::new();
+            let mut mapped_layers = Vec::with_capacity(adapter.layers.len());
+            for delta in &adapter.layers {
+                if let Some(stem) = self.resolve_lora_target_stem(&delta.target) {
+                    let mut d = delta.clone();
+                    d.target = stem;
+                    mapped_layers.push(d);
+                } else if unmatched.len() < 8 {
+                    unmatched.push(delta.target.clone());
+                }
+            }
+            if !unmatched.is_empty() {
+                return Err(ModelError::Strassen(Error::Unsupported(format!(
+                    "LLM LoRA `{}` targets unmatched weight(s) not present in mounted `{}` checkpoint: {:?}; refusing to silently ignore LoRA",
+                    adapter.name,
+                    self.mounted.arch.as_str(),
+                    unmatched
+                ))));
+            }
+            canonical.push(LoraAdapter {
+                name: adapter.name.clone(),
+                strength: adapter.strength,
+                layers: mapped_layers,
+            });
+        }
+        Ok(canonical)
+    }
+
+    /// Mount (or clear) runtime LoRAs onto this warm native LLM session via
+    /// [`CheckpointWeightStore::set_adapter_stack`]. Rolls back atomically and refuses loudly on
+    /// unmatched targets or non-bakeable quantized encodings (`cr-445`).
+    pub fn apply_loras(&mut self, loras: &Arc<LoraSet>) -> ModelResult<()> {
+        let incoming_digest = if loras.is_empty() {
+            0
+        } else {
+            AdapterOverlay::from_lora_set(Arc::clone(loras)).digest()
+        };
+        if self.active_lora_digest == Some(incoming_digest) {
+            return Ok(());
+        }
+        if loras.is_empty() {
+            self.store.clear_adapters();
+            let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            sess.rebind_weights(Arc::clone(&self.store));
+            self.active_lora_digest = Some(0);
+            return Ok(());
+        }
+        let canonical = self.canonicalize_llm_lora_set(loras)?;
+        let overlay = AdapterOverlay::from_lora_set(Arc::new(canonical));
+        self.store
+            .set_adapter_stack(vec![("llm_lora".to_owned(), overlay)])
+            .map_err(map_author_err)?;
+        let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        sess.rebind_weights(Arc::clone(&self.store));
+        self.active_lora_digest = Some(incoming_digest);
+        Ok(())
     }
 
     #[inline]
@@ -1265,6 +1489,11 @@ impl StrassenNativeLlmSession {
         let mut last_finish = "stop".to_owned();
         let mut graph_captures_delta = 0u64;
         let mut graph_replays_delta = 0u64;
+        let mut cached_tokens_sum = 0u32;
+        let mut prefix_hits_delta = 0u64;
+        let mut prefix_misses_delta = 0u64;
+        let mut pinned_evicted_delta = 0u64;
+        let mut resident_pinned_after = 0u64;
         let vision_fps = configured_vision_fps(&self.mounted.config_json);
 
         for (idx, turn) in req.turns.iter().enumerate() {
@@ -1421,9 +1650,9 @@ impl StrassenNativeLlmSession {
             };
             let penalties = Penalties {
                 presence: req.presence_penalty.unwrap_or(0.0),
-                frequency: 0.0,
-                repeat: 1.0,
-                last_n: 64,
+                frequency: req.frequency_penalty.unwrap_or(0.0),
+                repeat: req.repeat_penalty.unwrap_or(1.0),
+                last_n: u32::MAX,
             };
             // Owner decision (2026-12-22): Keep `DraftPolicy::Auto` OFF by default!
             let gen_opts = GenerateOptions {
@@ -1458,11 +1687,16 @@ impl StrassenNativeLlmSession {
             let mut trim_leading_ws = req.thinking;
             let mut first_vis_at: Option<Instant> = None;
 
-            let (generated, llm_stats, caps_delta, reps_delta) = {
+            let (generated, llm_stats, caps_delta, reps_delta, evicted_d, resident_b) = {
                 let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
                 let own_pinned = sess.backend().resident_pinned_bytes();
-                let budget =
-                    resolve_llm_hardware_budget(&self.engine, self.vram_cap_bytes, own_pinned);
+                let own_arena = sess.backend().allocated_arena_bytes() as u64;
+                let budget = resolve_llm_hardware_budget(
+                    &self.engine,
+                    self.vram_cap_bytes,
+                    own_pinned,
+                    own_arena,
+                );
                 let req_id = NEXT_LLM_REQ_ID.fetch_add(1, Ordering::Relaxed);
                 let spec = RequestSpec::new(
                     req_id,
@@ -1474,8 +1708,21 @@ impl StrassenNativeLlmSession {
 
                 let caps_before = sess.stats().cuda_graph_captures;
                 let reps_before = sess.stats().cuda_graph_replays;
+                let evicted_before = sess.stats().pinned_weights_evicted_total;
                 let model_ref = self.mounted.model;
-                let config_val = self.mounted.config_json.clone();
+                let mut config_val = self.mounted.config_json.clone();
+                let model_max_ctx = configured_max_context_len(&config_val);
+                let effective_max_ctx = match (model_max_ctx, req.n_ctx.map(|n| n as usize)) {
+                    (Some(m), Some(n)) => Some(m.min(n)),
+                    (Some(m), None) => Some(m),
+                    (None, Some(n)) => Some(n),
+                    (None, None) => None,
+                };
+                if let Some(limit) = effective_max_ctx
+                    && let Some(obj) = config_val.as_object_mut()
+                {
+                    obj.insert("max_position_embeddings".into(), json!(limit));
+                }
                 let tok_clone = self.mounted.tokenizer.clone();
                 let is_raw_generate = req.entrypoint == "generate" && decoded_media.is_empty();
 
@@ -1540,9 +1787,32 @@ impl StrassenNativeLlmSession {
                                 }
                             }
                         }
-                        let mut turns = Vec::with_capacity(2);
+                        let hist_user_parts: Vec<Option<[UserPart<'_>; 1]>> = turn
+                            .history
+                            .iter()
+                            .map(|(role, text)| match role {
+                                ChatRole::User => Some([UserPart::Text(text.as_str())]),
+                                ChatRole::Assistant => None,
+                            })
+                            .collect();
+                        let hist_asst_parts: Vec<Option<[Part; 1]>> = turn
+                            .history
+                            .iter()
+                            .map(|(role, text)| match role {
+                                ChatRole::Assistant => Some([Part::Text(text.clone())]),
+                                ChatRole::User => None,
+                            })
+                            .collect();
+                        let mut turns = Vec::with_capacity(turn.history.len() + 2);
                         if !effective_sys.is_empty() {
                             turns.push(Turn::System(&effective_sys));
+                        }
+                        for i in 0..turn.history.len() {
+                            if let Some(ref up) = hist_user_parts[i] {
+                                turns.push(Turn::User(up));
+                            } else if let Some(ref ap) = hist_asst_parts[i] {
+                                turns.push(Turn::Assistant(ap));
+                            }
                         }
                         turns.push(Turn::User(&parts));
                         let chat = Chat {
@@ -1553,7 +1823,19 @@ impl StrassenNativeLlmSession {
                         };
                         author_req.template(LLM_SLOT_NAME, model_ref, &chat)?
                     };
-                    let mut llm_session = author_req.session(LLM_SLOT_NAME);
+                    if let Some(limit) = effective_max_ctx
+                        && (prompt_tokens.len() > limit
+                            || (prompt_tokens.len() == limit && req.max_tokens > 0))
+                    {
+                        return Err(AuthorError::InvalidOp {
+                            op: "StrassenNativeLlmSession::execute_request".into(),
+                            detail: format!(
+                                "context_length_exceeded: prompt length ({} tokens) exceeds context limit ({limit} tokens)",
+                                prompt_tokens.len()
+                            ),
+                        });
+                    }
+                    let mut llm_session = author_req.session(LLM_SLOT_NAME).reusable();
                     let generating =
                         author_req.generate(&mut llm_session, &prompt_tokens, model_ref, &gen_opts);
                     block_on(generating)
@@ -1568,10 +1850,14 @@ impl StrassenNativeLlmSession {
                 let reps_d = stats_after
                     .cuda_graph_replays
                     .saturating_sub(reps_before);
+                let ev_d = stats_after
+                    .pinned_weights_evicted_total
+                    .saturating_sub(evicted_before);
                 sess.settle_request_keep_warm();
+                let res_b = sess.backend().resident_pinned_bytes();
 
                 let gen_out = run_res.map_err(map_author_err)?;
-                (gen_out, llm_stats, caps_d, reps_d)
+                (gen_out, llm_stats, caps_d, reps_d, ev_d, res_b)
             };
 
             if matches!(generated.stop, StopReason::Cancelled) || cancel.load(Ordering::Acquire) {
@@ -1604,6 +1890,11 @@ impl StrassenNativeLlmSession {
             tot_ms += ms;
             p_sum = p_sum.saturating_add(generated.usage.prompt);
             c_sum = c_sum.saturating_add(generated.usage.generated);
+            cached_tokens_sum = cached_tokens_sum.saturating_add(generated.usage.cached);
+            prefix_hits_delta = prefix_hits_delta.saturating_add(llm_stats.prefix_cache_hits);
+            prefix_misses_delta = prefix_misses_delta.saturating_add(llm_stats.prefix_cache_misses);
+            pinned_evicted_delta = pinned_evicted_delta.saturating_add(evicted_d);
+            resident_pinned_after = resident_b;
             graph_captures_delta = graph_captures_delta.saturating_add(caps_delta);
             graph_replays_delta = graph_replays_delta.saturating_add(reps_delta);
             last_finish = reason.clone();
@@ -1651,6 +1942,7 @@ impl StrassenNativeLlmSession {
                 "usage".into(),
                 json!({
                     "prompt_tokens": p_sum,
+                    "cached_tokens": cached_tokens_sum,
                     "completion_tokens": c_sum,
                     "total_tokens": p_sum + c_sum,
                 }),
@@ -1669,6 +1961,10 @@ impl StrassenNativeLlmSession {
                     "decode_tok_per_s": if dc_ms > 0.0 { f64::from(c_sum) / (dc_ms / 1000.0) } else { 0.0 },
                     "graph_captures": graph_captures_delta,
                     "graph_replays": graph_replays_delta,
+                    "prefix_cache_hits": prefix_hits_delta,
+                    "prefix_cache_misses": prefix_misses_delta,
+                    "pinned_weights_evicted": pinned_evicted_delta,
+                    "resident_pinned_bytes": resident_pinned_after,
                 }),
             ),
         ]);
@@ -1683,8 +1979,12 @@ impl ModelSession for StrassenNativeLlmSession {
         vec![Arc::clone(&self.engine)]
     }
 
+    fn set_loras(&mut self, loras: Arc<LoraSet>) -> ModelResult<()> {
+        self.apply_loras(&loras)
+    }
+
     fn handles_own_adapters(&self) -> bool {
-        true
+        false
     }
 
     fn release_scratch(&mut self) {
@@ -1723,6 +2023,7 @@ impl StrassenNativeLlmPlugin {
         let req = prepared.into_request::<StrassenNativeLlmRequest>()?;
         ctx.ensure_session::<StrassenNativeLlmSession>(self)?;
         let cancel = Arc::clone(ctx.cancellation());
+        let active_loras = Arc::clone(ctx.loras());
         let (out, extra, peak) = {
             let (_step_ctx, sess_opt, progress) = ctx.run_parts_mut();
             let mut forward = |f: &str, i: u32, d: &str| {
@@ -1731,10 +2032,11 @@ impl StrassenNativeLlmPlugin {
                     cb(f, i, d);
                 }
             };
-            sess_opt
+            let sess = sess_opt
                 .and_then(|s| s.as_any_mut().downcast_mut::<StrassenNativeLlmSession>())
-                .ok_or_else(|| ModelError::Execution("missing StrassenNativeLlmSession".into()))?
-                .execute_request(&cancel, &req, Some(&mut forward))?
+                .ok_or_else(|| ModelError::Execution("missing StrassenNativeLlmSession".into()))?;
+            sess.apply_loras(&active_loras)?;
+            sess.execute_request(&cancel, &req, Some(&mut forward))?
         };
         let meta = ctx.run_meta_mut();
         meta.prompt = req
@@ -1761,7 +2063,7 @@ impl ModelPlugin for StrassenNativeLlmPlugin {
     }
 
     fn manages_own_adapters(&self) -> bool {
-        true
+        false
     }
 
     fn wire_fields_for_entrypoint(&self, ep: &str) -> Option<&'static [InputFieldSpec]> {
@@ -1840,6 +2142,7 @@ impl ModelPlugin for StrassenNativeLlmPlugin {
         let geom = r.plan_geometry();
         let mut prep = PreparedInvocation::new(r.entrypoint.clone(), r);
         prep.geometry = Some(geom);
+        prep.lora_activations.insert("magic_prompt_lora".into(), 1.0);
         Ok(prep)
     }
 
@@ -2051,6 +2354,7 @@ mod tests {
             tie_word_embeddings: true,
             fused_qkv: false,
             qkv_bias: false,
+            max_position_embeddings: Some(256),
         };
         let store = Arc::new(CheckpointWeightStore::new());
         let insert_f32 = |key: &str, shape: &[usize], val: f32| {
@@ -2137,5 +2441,266 @@ mod tests {
         }
         assert_eq!(ctx.run_meta().extra_doc_fields["backend"], json!("strassen-llm"));
         assert_eq!(ctx.run_meta().extra_doc_fields["response_kind"], json!("ask_texts"));
+    }
+
+    fn build_synthetic_qwen3_session(
+        max_pos: Option<usize>,
+        vram_cap: Option<u64>,
+    ) -> (Arc<Engine>, StrassenNativeLlmSession) {
+        let tok = test_tokenizer();
+        let vocab = tok.vocab_size();
+        let cfg = Qwen3Config {
+            layers: 1,
+            hidden_size: 16,
+            heads: 2,
+            kv_heads: 2,
+            head_dim: 8,
+            intermediate_size: 32,
+            vocab_size: vocab,
+            rms_norm_eps: 1e-6,
+            rope_theta: 1_000_000.0,
+            tie_word_embeddings: true,
+            fused_qkv: false,
+            qkv_bias: false,
+            max_position_embeddings: max_pos,
+        };
+        let store = Arc::new(CheckpointWeightStore::new());
+        let insert_f32 = |key: &str, shape: &[usize], seed: usize| {
+            let numel: usize = shape.iter().product();
+            let vals: Vec<f32> = (0..numel)
+                .map(|i| (((i.wrapping_mul(31).wrapping_add(seed)) % 19) as f32 - 9.0) * 0.03)
+                .collect();
+            store
+                .insert_f32(LLM_SLOT_NAME, key, shape.to_vec(), &vals)
+                .unwrap();
+        };
+        insert_f32("token_embd.weight", &[vocab, 16], 1);
+        store
+            .insert_f32(LLM_SLOT_NAME, "blk.0.attn_norm.weight", [16], &[1.0; 16])
+            .unwrap();
+        insert_f32("blk.0.attn_q.weight", &[16, 16], 2);
+        insert_f32("blk.0.attn_k.weight", &[16, 16], 3);
+        insert_f32("blk.0.attn_v.weight", &[16, 16], 4);
+        store
+            .insert_f32(LLM_SLOT_NAME, "blk.0.attn_q_norm.weight", [8], &[1.0; 8])
+            .unwrap();
+        store
+            .insert_f32(LLM_SLOT_NAME, "blk.0.attn_k_norm.weight", [8], &[1.0; 8])
+            .unwrap();
+        insert_f32("blk.0.attn_output.weight", &[16, 16], 5);
+        store
+            .insert_f32(LLM_SLOT_NAME, "blk.0.ffn_norm.weight", [16], &[1.0; 16])
+            .unwrap();
+        insert_f32("blk.0.ffn_gate.weight", &[32, 16], 6);
+        insert_f32("blk.0.ffn_up.weight", &[32, 16], 7);
+        insert_f32("blk.0.ffn_down.weight", &[16, 32], 8);
+        store
+            .insert_f32(LLM_SLOT_NAME, "output_norm.weight", [16], &[1.0; 16])
+            .unwrap();
+
+        let mounted = MountedNativeLlm {
+            arch: NativeLlmArch::Qwen3,
+            model: NativeLlmArch::Qwen3.model(),
+            config_json: serde_json::to_value(&cfg).unwrap(),
+            tokenizer: tok,
+            declared_layers: 1,
+            retained_layers: 1,
+            hidden_size: 16,
+            has_vision: false,
+            has_output_norm: true,
+            uses_gguf_keys: true,
+            approx_weight_bytes: 4096,
+        };
+        let engine = Engine::cpu(SmArch::Sm120);
+        let sess = StrassenNativeLlmSession::from_mounted(
+            Arc::clone(&engine),
+            store,
+            mounted,
+            vram_cap,
+            None,
+            None,
+        )
+        .unwrap();
+        (engine, sess)
+    }
+
+    #[test]
+    fn llm_lora_mounts_hf_keyed_adapters_and_refuses_unmatched_loudly() {
+        use strassen::adapter::{LoraFormat, LoraLayerDelta};
+        let (_engine, mut sess) = build_synthetic_qwen3_session(Some(256), None);
+        let plugin = StrassenNativeLlmPlugin;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let req = plugin
+            .prepare("ask", json!({"prompt": "hello world", "max_tokens": 4}), &meta("qwen3_5:app"))
+            .unwrap()
+            .into_request::<StrassenNativeLlmRequest>()
+            .unwrap();
+
+        // 1. Baseline generation with empty LoRA set.
+        let (base_out, _, _) = sess.execute_request(&cancel, &req, None).unwrap();
+
+        // 2. Unmatched LoRA target MUST fail loudly BEFORE execution (never silently ignored!).
+        let mut bad_set = LoraSet::empty();
+        bad_set.push(LoraAdapter {
+            name: "bad_magic_prompt".into(),
+            strength: 1.0,
+            layers: vec![LoraLayerDelta {
+                target: "base_model.model.model.layers.99.self_attn.q_proj".into(),
+                down: vec![1.0; 16],
+                up: vec![1.0; 16],
+                rank: 1,
+                in_features: 16,
+                out_features: 16,
+                alpha: 1.0,
+                dora_magnitude: None,
+                format: LoraFormat::Peft,
+            }],
+        });
+        let err = sess.set_loras(Arc::new(bad_set)).unwrap_err();
+        assert!(
+            matches!(err, ModelError::Strassen(Error::Unsupported(_))),
+            "unmatched LLM LoRA must fail loudly with Unsupported, got {err:?}"
+        );
+
+        // 3. Valid HF-keyed PEFT LoRA targeting `blk.0.attn_output` via HF key name mounts cleanly
+        //    and actively modifies generation, then clearing restores exact baseline!
+        let mut good_set = LoraSet::empty();
+        let down: Vec<f32> = (0..16).map(|i| if i % 2 == 0 { 2.5 } else { -2.5 }).collect();
+        let up: Vec<f32> = (0..16).map(|i| if i % 3 == 0 { 3.0 } else { -1.5 }).collect();
+        good_set.push(LoraAdapter {
+            name: "magic_prompt_lora".into(),
+            strength: 1.0,
+            layers: vec![LoraLayerDelta {
+                target: "base_model.model.model.layers.0.self_attn.o_proj".into(),
+                down,
+                up,
+                rank: 1,
+                in_features: 16,
+                out_features: 16,
+                alpha: 4.0,
+                dora_magnitude: None,
+                format: LoraFormat::Peft,
+            }],
+        });
+        sess.set_loras(Arc::new(good_set)).unwrap();
+        let (lora_out, _, _) = sess.execute_request(&cancel, &req, None).unwrap();
+        assert_ne!(
+            format!("{base_out:?}"),
+            format!("{lora_out:?}"),
+            "mounted HF-keyed LLM LoRA must take effect on generation"
+        );
+
+        // Clearing LoRAs restores exact baseline output.
+        sess.set_loras(LoraSet::empty_arc()).unwrap();
+        let (restored_out, _, _) = sess.execute_request(&cancel, &req, None).unwrap();
+        assert_eq!(format!("{base_out:?}"), format!("{restored_out:?}"));
+    }
+
+    #[test]
+    fn context_limit_refuses_overlong_prompt_upfront_and_stops_cleanly_at_capacity() {
+        let (_engine, mut sess) = build_synthetic_qwen3_session(Some(20), None);
+        let plugin = StrassenNativeLlmPlugin;
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        // 1. Prompt exceeding `max_position_embeddings = 20` is refused upfront with InvalidInput!
+        let long_prompt = vec!["hello"; 25].join(" ");
+        let over_req = plugin
+            .prepare("ask", json!({"prompt": long_prompt, "max_tokens": 4}), &meta("qwen3_5:app"))
+            .unwrap()
+            .into_request::<StrassenNativeLlmRequest>()
+            .unwrap();
+        let err = sess.execute_request(&cancel, &over_req, None).unwrap_err();
+        assert!(
+            matches!(err, ModelError::InvalidInput(ref msg) if msg.contains("context_length_exceeded")),
+            "expected context_length_exceeded InvalidInput, got {err:?}"
+        );
+
+        // 2. Prompt fitting inside `max_position_embeddings = 20` succeeds and stops cleanly at
+        //    `capacity` instead of overrunning the model context window when `max_tokens` is huge!
+        let ok_req = plugin
+            .prepare("ask", json!({"prompt": "hello", "max_tokens": 64}), &meta("qwen3_5:app"))
+            .unwrap()
+            .into_request::<StrassenNativeLlmRequest>()
+            .unwrap();
+        let (ModelOutput::Multi { artifacts }, extra, _) =
+            sess.execute_request(&cancel, &ok_req, None).unwrap()
+        else {
+            panic!("expected Multi");
+        };
+        let OutputArtifact::Text(t) = &artifacts[0] else {
+            panic!("expected Text");
+        };
+        assert_eq!(extra["finish_reason"], json!("capacity"));
+        assert!(
+            t.prompt_tokens.unwrap_or(0) + t.completion_tokens.unwrap_or(0) <= 20,
+            "generation must stop cleanly at max_position_embeddings=20"
+        );
+    }
+
+    #[test]
+    fn multiturn_chat_retains_weights_under_16gib_cap_and_hits_kv_prefix_cache() {
+        let cap_16gib = Some(16 * GIB);
+        let (_engine, mut sess) = build_synthetic_qwen3_session(Some(256), cap_16gib);
+        let plugin = StrassenNativeLlmPlugin;
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        // Turn 1: initial question via `messages`.
+        let req1 = plugin
+            .prepare(
+                "ask",
+                json!({
+                    "system": "sky blue",
+                    "messages": [{"role": "user", "content": "hello world"}],
+                    "max_tokens": 3
+                }),
+                &meta("qwen3_5:app"),
+            )
+            .unwrap()
+            .into_request::<StrassenNativeLlmRequest>()
+            .unwrap();
+        let (ModelOutput::Multi { artifacts: a1 }, extra1, _) =
+            sess.execute_request(&cancel, &req1, None).unwrap()
+        else {
+            panic!("expected Multi");
+        };
+        let OutputArtifact::Text(t1) = &a1[0] else {
+            panic!("expected Text");
+        };
+        assert_eq!(extra1["timing"]["pinned_weights_evicted"], json!(0));
+
+        // Turn 2: follow-up turn extending Turn 1 -> MUST hit KV prefix cache AND evict 0 weights!
+        let req2 = plugin
+            .prepare(
+                "ask",
+                json!({
+                    "system": "sky blue",
+                    "messages": [
+                        {"role": "user", "content": "hello world"},
+                        {"role": "assistant", "content": t1.text},
+                        {"role": "user", "content": "sky blue"}
+                    ],
+                    "max_tokens": 3
+                }),
+                &meta("qwen3_5:app"),
+            )
+            .unwrap()
+            .into_request::<StrassenNativeLlmRequest>()
+            .unwrap();
+        let (_out2, extra2, _) = sess.execute_request(&cancel, &req2, None).unwrap();
+        assert_eq!(
+            extra2["timing"]["pinned_weights_evicted"],
+            json!(0),
+            "multi-turn chat under 16 GiB cap must NOT evict/reload pinned weights between turns"
+        );
+        assert!(
+            extra2["usage"]["cached_tokens"].as_u64().unwrap_or(0) > 0,
+            "Turn 2 must hit reusable KV prefix cache! usage={}",
+            extra2["usage"]
+        );
+        assert!(
+            extra2["timing"]["prefix_cache_hits"].as_u64().unwrap_or(0) >= 1,
+            "Turn 2 must record prefix_cache_hits >= 1! timing={}",
+            extra2["timing"]
+        );
     }
 }

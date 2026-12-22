@@ -62,6 +62,7 @@ pub use llm::{
     MediaLayoutFn, MediaModel, MediaPiece, MediaPositions, MediaRows, MediaSpan, MediaTransform,
     Part, PatchGrid, Patches, Penalties, Pos, Reasoning, Sampling, Session, SlotFacts, SourceRange,
     StopReason, Stream, TextDelta, Tokens, Toks, Turn, Usage, UserPart,
+    configured_max_context_len,
 };
 pub use media::{
     AlphaMode, Artifact, ArtifactKind, ArtifactRef, ArtifactStore, Audio, AudioSpec, Bounded,

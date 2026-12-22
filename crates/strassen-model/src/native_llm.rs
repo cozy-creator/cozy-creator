@@ -504,6 +504,9 @@ fn gguf_kv_json_to_hf_json(raw: &Json) -> Result<Json> {
     if let Some(v) = get_u64("feed_forward_length") {
         out.insert("intermediate_size".into(), Json::from(v));
     }
+    if let Some(v) = get_u64("context_length") {
+        out.insert("max_position_embeddings".into(), Json::from(v));
+    }
     let vocab = obj
         .get("tokenizer.ggml.tokens")
         .and_then(Json::as_array)
@@ -986,6 +989,7 @@ pub fn mount_cozytensors_llm_into_store(
                 .map_err(|e| Error::Config(e.to_string()))?;
             if uses_gguf_keys {
                 cfg.zero_centered_rmsnorm = false;
+                cfg.gdn_repeat_interleave = false;
             }
             let declared = cfg.trunk_layers;
             let mut retained = count_retained_layers(store, slot, declared);
@@ -1312,8 +1316,9 @@ pub fn mount_gguf_llm_into_store(
         NativeLlmArch::Qwen35 => {
             let mut cfg = Qwen35Config::from_hf_config_json(&hf_cfg_bytes)
                 .map_err(|e| Error::Config(e.to_string()))?;
-            // GGUF Qwen3.5 RMSNorm weights already fold `+1.0`.
+            // GGUF Qwen3.5 RMSNorm weights fold `+1.0` and permute GDN V/Z/A/B/out_proj heads to `h % Hk`.
             cfg.zero_centered_rmsnorm = false;
+            cfg.gdn_repeat_interleave = false;
             let declared = cfg.trunk_layers;
             let retained = count_retained_layers(store, slot, declared);
             cfg.trunk_layers = retained;

@@ -15,9 +15,10 @@
 //! 6. `Explicit(model_ref)` -> explicit user-selected VLM checkpoint.
 //!
 //! An enhancer this build has no runtime for (Owner decision 2026-12-22: enhancers "are optional after
-//! all") is skipped on `Auto`: the run continues with the original prompt and says so. One the user
-//! named (`Native`, `Qwen4`, `Explicit`) is refused with `llm_unavailable` instead. An enhancer that
-//! runs and fails is NEVER silently turned into a fallback or raw run.
+//! all") — or one that hits an operational failure like OOM/capacity while running under `Auto` —
+//! is skipped with an explicit note and the run continues with the original prompt. Cancellation
+//! always propagates, and an enhancer the user explicitly named (`Native`, `Qwen4`, `Explicit`) or
+//! explicitly invoked via Enhance always fails loudly with its typed error.
 
 use ::api::{
     calcifer::tool::{self, Tool, ToolRewriter},
@@ -187,6 +188,40 @@ impl ResolvedEnhancer {
 pub(crate) fn unavailable(label: &str, why: LlmUnavailable) -> Error {
     Error::new(Kind::Validation, LlmUnavailable::CODE, format!("{label} can't enhance prompts yet: {why}."))
         .remedy("Render with your original prompt: leave the enhancer on auto, or turn it off.")
+}
+
+/// Decides whether an enhancement error during a render should gracefully fall back to the
+/// original prompt with an explicit user-facing note (`Some((is_warning, message))`), or abort the
+/// render with the typed error (`None`).
+///
+/// - Only [`EnhancementChoice::Auto`] may fall back; explicit choices (`Native`, `Qwen4`,
+///   `Explicit`) always return `None` so their typed error reaches the caller.
+/// - Cancellation (`"canceled"` / `"cancelled"`) always returns `None` so stop signals are never
+///   swallowed.
+/// - [`LlmUnavailable::CODE`] emits the standard informational [`SKIPPED_NOTE`]; operational
+///   failures (OOM, capacity, `vlm_run_failed`, etc.) emit a warning note naming the exact error
+///   code and message so the render can proceed cleanly with the original prompt.
+pub(crate) fn auto_enhance_fallback_note(
+    choice: &EnhancementChoice,
+    err: &Error,
+) -> Option<(bool, String)> {
+    if !matches!(choice, EnhancementChoice::Auto) {
+        return None;
+    }
+    if matches!(err.code.as_str(), "canceled" | "cancelled") {
+        return None;
+    }
+    if err.code == LlmUnavailable::CODE {
+        Some((false, SKIPPED_NOTE.to_owned()))
+    } else {
+        Some((
+            true,
+            format!(
+                "Automatic prompt enhancement skipped ({}): {} Rendered with your original prompt.",
+                err.code, err.message
+            ),
+        ))
+    }
 }
 
 /// Splits a tool identifier (`[org/]pkg/fn[@release]`) into `(package, callable_name)`.
@@ -395,6 +430,50 @@ mod tests {
             let target = picked.target(tool_id).unwrap();
             let expected = if ::api::builtins::servable(&target).is_ok() { Ok(picked) } else { without };
             assert_eq!(resolve_enhancer(&choice, tool_id, None, None), expected);
+        }
+    }
+
+    #[test]
+    fn auto_enhance_fallback_skips_oom_and_capacity_but_preserves_explicit_errors_and_cancel() {
+        let oom = Error::new(Kind::Unavailable, "out_of_memory", "CUDA out of memory");
+        let cap = Error::new(Kind::Unavailable, "vlm_run_failed", "KV cache capacity exceeded");
+        let unavail = Error::new(Kind::Validation, LlmUnavailable::CODE, "no runtime");
+        let cancel = Error::new(Kind::Conflict, "canceled", "Prompt enhancement was canceled.");
+
+        // Auto falls back cleanly with a warning note on OOM / runtime failure, and info note on LlmUnavailable.
+        let (warn_oom, msg_oom) = auto_enhance_fallback_note(&EnhancementChoice::Auto, &oom)
+            .expect("Auto must skip on enhancer OOM rather than failing the whole render");
+        assert!(warn_oom);
+        assert!(msg_oom.contains("out_of_memory") && msg_oom.contains("original prompt"));
+
+        let (warn_cap, msg_cap) = auto_enhance_fallback_note(&EnhancementChoice::Auto, &cap)
+            .expect("Auto must skip on enhancer capacity/runtime failure");
+        assert!(warn_cap);
+        assert!(msg_cap.contains("vlm_run_failed"));
+
+        let (warn_unavail, msg_unavail) =
+            auto_enhance_fallback_note(&EnhancementChoice::Auto, &unavail)
+                .expect("Auto must skip on LlmUnavailable");
+        assert!(!warn_unavail);
+        assert_eq!(msg_unavail, SKIPPED_NOTE);
+
+        // Cancellation must NEVER be swallowed even under Auto.
+        assert!(auto_enhance_fallback_note(&EnhancementChoice::Auto, &cancel).is_none());
+
+        // Explicit enhancers must NEVER be silently skipped on OOM or other failures.
+        for explicit in [
+            EnhancementChoice::Native,
+            EnhancementChoice::Qwen4,
+            EnhancementChoice::Explicit("qwen/qwen3.5-9b@0.2.0".to_owned()),
+        ] {
+            assert!(
+                auto_enhance_fallback_note(&explicit, &oom).is_none(),
+                "explicit choice {explicit:?} must propagate OOM error"
+            );
+            assert!(
+                auto_enhance_fallback_note(&explicit, &unavail).is_none(),
+                "explicit choice {explicit:?} must propagate LlmUnavailable"
+            );
         }
     }
 }
