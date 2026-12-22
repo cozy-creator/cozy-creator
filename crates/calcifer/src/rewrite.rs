@@ -3386,7 +3386,7 @@ mod tests {
             .is_none()
         );
 
-        // 1. MiniMax-H3-Image PE leaves `system` empty so `cozy-llama` loads the checkpoint's
+        // 1. MiniMax-H3-Image PE leaves `system` empty so the LLM runtime loads the checkpoint's
         //    verbatim `prompt/t2i/*` & `prompt/edit/*` author assets, with top_k=20 and thinking=true.
         let mm = resolve_rewriter_override(
             Some("native"),

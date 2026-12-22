@@ -535,7 +535,6 @@ enum StrassenArg {
     ReleaseTag(String),
     File(PathBuf),
     ArtifactDir(PathBuf),
-    Workspace(PathBuf),
 }
 
 fn classify_strassen_arg(raw: &str) -> Result<StrassenArg, Error> {
@@ -573,7 +572,7 @@ fn classify_strassen_arg(raw: &str) -> Result<StrassenArg, Error> {
             Kind::Validation,
             "strassen_file_refused",
             format!(
-                "`{name}` is not an allowed Strassen sidecar binary, CUDA kernel sidecar, or archive (expected cozy-llama, libstrassen_kernels_sm*.so, strassen_kernels_sm*.dll, libvarena.so, varena.dll, or .tar.gz/.zip)"
+                "`{name}` is not an allowed Strassen sidecar library, CUDA kernel sidecar, or archive (expected libstrassen_kernels_sm*.so, strassen_kernels_sm*.dll, libvarena.so, varena.dll, or .tar.gz/.zip)"
             ),
         ));
     }
@@ -595,14 +594,11 @@ fn classify_strassen_arg(raw: &str) -> Result<StrassenArg, Error> {
         if has_artifact {
             return Ok(StrassenArg::ArtifactDir(path.to_path_buf()));
         }
-        if path.join("Cargo.toml").is_file() && path.join("crates/llm/Cargo.toml").is_file() {
-            return Ok(StrassenArg::Workspace(path.to_path_buf()));
-        }
         return Err(Error::new(
             Kind::Validation,
             "strassen_dir_empty",
             format!(
-                "{} contains neither pre-built Strassen sidecars (cozy-llama, libvarena.so) nor a Cozy Cargo workspace checkout",
+                "{} contains no pre-built Strassen sidecars (libvarena.so, CUDA kernel sidecars)",
                 path.display()
             ),
         ));
@@ -620,9 +616,9 @@ fn classify_strassen_arg(raw: &str) -> Result<StrassenArg, Error> {
 }
 
 /// Resolves `--strassen <TAG|PATH>` into a `Component`: a signed release tag, a single sidecar
-/// binary or `.tar.gz`/`.zip` archive, a pre-built artifact directory packed into a deterministic
-/// `.tar.gz`, or a Cargo workspace checkout compiled for `cozy-llama` (the Strassen runtime itself
-/// ships embedded inside `cozy` via `--engine`).
+/// file or `.tar.gz`/`.zip` archive, or a pre-built artifact directory packed into a
+/// deterministic `.tar.gz` (the Strassen runtime itself ships embedded inside `cozy` via
+/// `--engine`).
 async fn strassen_component(ctx: &Context, value: Option<String>) -> Result<Option<Component>, Error> {
     let Some(value) = value else { return Ok(None) };
     match classify_strassen_arg(&value)? {
@@ -661,40 +657,7 @@ async fn strassen_component(ctx: &Context, value: Option<String>) -> Result<Opti
                 version: None,
             })))
         }
-        StrassenArg::Workspace(dir) => {
-            require_dev_path(ctx, "--strassen")?;
-            let built = build_strassen_workspace(&dir)?;
-            let name = built
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let sha256 = crate::send::Sender::new(ctx).await?.file(&built).await?;
-            Ok(Some(Component::File(api::calcifer::DevBuild {
-                sha256,
-                name,
-                version: None,
-            })))
-        }
     }
-}
-
-fn build_strassen_workspace(dir: &Path) -> Result<PathBuf, Error> {
-    let failed = |why: String| Error::new(Kind::Validation, "build_failed", format!("{}: {why}", dir.display()));
-    let mut cmd = std::process::Command::new("cargo");
-    cmd.args(["build", "--release", "-p", "cozy-llm", "--bin", "cozy-llama"]);
-    if cfg!(target_os = "macos") {
-        cmd.args(["--features", "metal,llama"]);
-    } else {
-        cmd.args(["--features", "cuda,llama"]);
-    }
-    let status = cmd.current_dir(dir).status();
-    match status {
-        Ok(status) if status.success() => {}
-        Ok(status) => return Err(failed(format!("the build exited {status}"))),
-        Err(e) => return Err(failed(e.to_string())),
-    }
-    let bin = if cfg!(windows) { "cozy-llama.exe" } else { "cozy-llama" };
-    std::path::absolute(dir.join("target/release").join(bin)).map_err(|e| failed(e.to_string()))
 }
 
 /// The release a `cozy` binary says it is, when it runs here.
@@ -863,12 +826,12 @@ mod tests {
             "standalone_runtime_retired"
         );
 
-        // Single allowed sidecar binary & bundle.
-        let llama = dir.path().join("cozy-llama");
-        std::fs::write(&llama, b"bin").unwrap();
+        // Single allowed sidecar library & bundle.
+        let varena = dir.path().join("libvarena.so");
+        std::fs::write(&varena, b"so").unwrap();
         assert_eq!(
-            classify_strassen_arg(llama.to_str().unwrap()).unwrap(),
-            StrassenArg::File(llama.clone())
+            classify_strassen_arg(varena.to_str().unwrap()).unwrap(),
+            StrassenArg::File(varena.clone())
         );
         let bundle = dir.path().join("strassen-bundle.tar.gz");
         std::fs::write(&bundle, b"tar").unwrap();
@@ -910,16 +873,6 @@ mod tests {
         assert_eq!(
             classify_strassen_arg(dir.path().to_str().unwrap()).unwrap(),
             StrassenArg::ArtifactDir(dir.path().to_path_buf())
-        );
-
-        // Cargo workspace checkout (builds cozy-llama sidecar).
-        let ws = tempfile::tempdir().unwrap();
-        std::fs::write(ws.path().join("Cargo.toml"), b"[workspace]\n").unwrap();
-        std::fs::create_dir_all(ws.path().join("crates/llm")).unwrap();
-        std::fs::write(ws.path().join("crates/llm/Cargo.toml"), b"[package]\n").unwrap();
-        assert_eq!(
-            classify_strassen_arg(ws.path().to_str().unwrap()).unwrap(),
-            StrassenArg::Workspace(ws.path().to_path_buf())
         );
 
         // Empty directory refused.

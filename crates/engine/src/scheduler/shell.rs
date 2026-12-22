@@ -165,8 +165,8 @@ pub(crate) struct GangInvokePayload {
     pub(crate) liveness_override: Option<(Duration, Duration, Duration)>,
 }
 
-/// Exclusive 1-GPU + `HostRamBudget` lease granted by [`NodeScheduler`] (used for standalone
-/// `cozy-llama` until D3 cutover, isolated `.wasm` GPU workers, and background warm-set tasks).
+/// Exclusive 1-GPU + `HostRamBudget` lease granted by [`NodeScheduler`] (used for isolated
+/// `.wasm` GPU workers and background warm-set tasks).
 #[allow(dead_code)]
 pub(crate) struct GpuLease {
     pub(crate) job_id: JobId,
@@ -209,7 +209,7 @@ impl Drop for GpuLease {
 /// for all `W` ranks of a job (after lazy NCCL comm init and shared-slab attachment complete).
 ///
 /// Works identically for both Option B permanent-worker Strassen gangs (`execute_gang`) and
-/// exclusive 1-GPU leases (standalone `cozy-llama` / isolated `.wasm` workers). Dropping without
+/// exclusive 1-GPU leases (isolated `.wasm` workers). Dropping without
 /// calling [`Self::finish`] or [`Self::execute_gang`] releases the GPUs & host-RAM reservation.
 pub(crate) struct GangGrant {
     pub(crate) job_id: JobId,
@@ -4083,7 +4083,6 @@ mod tests {
                     construction: "gpu-flux2".into(),
                     gpu: 0,
                     tier: ResidencyTier::Gpu,
-                    checkpoints: vec![],
                     needs_load: false,
                 }],
             },

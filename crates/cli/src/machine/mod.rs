@@ -121,7 +121,7 @@ enum Verb {
         /// Cozy binary version, local binary or source checkout.
         #[arg(long, value_name = "VERSION|PATH")]
         engine: Option<String>,
-        /// Strassen runtime release tag (strassen-v*/strassen-rc-*), binary, .tar.gz bundle, artifact dir, or workspace checkout.
+        /// Strassen runtime release tag (strassen-v*/strassen-rc-*), sidecar file, .tar.gz bundle, or artifact dir.
         #[arg(long, value_name = "TAG|PATH")]
         strassen: Option<String>,
         /// Compile a local Cozy checkout on your dev rental and hot-swap it without SSH.

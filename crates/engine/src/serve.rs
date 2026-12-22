@@ -209,7 +209,6 @@ fn run_machine(
         endpoint,
         logs,
         gpu_samples,
-        hub_url,
         dev,
         cuda_graph_replay_audit,
         vault_enabled,
@@ -423,7 +422,6 @@ fn run_machine(
             &updates,
             &gpus,
             runtime.handle(),
-            Some(hub_url.as_str()),
             dev,
             rental,
             allow_unpinned_kernels,
@@ -445,10 +443,6 @@ fn run_machine(
         if let Some(ref provisioned) = sidecar_env {
             crate::machine::local_sidecars::apply_executor_env(&mut executor_env, provisioned);
         }
-        let llm_bin = crate::native_executor::NativeDiscovery::for_home(&grant.home)
-            .llm_bin
-            .ok()
-            .flatten();
         let config = serde_json::json!({
             "devices": devices.join(","),
             "inventory": gpus,
@@ -458,7 +452,6 @@ fn run_machine(
             "display_pace": display_pace,
             "environment": executor_env,
             "sidecar_dir": sidecar_env.as_ref().map(|p| p.lib_dir.clone()),
-            "llm_bin": llm_bin,
             // `machine.mode`, else a rented pod is the machine's alone and anywhere else it is a guest.
             "host": {"mode": mode.name()},
             "gpu_samples": gpu_samples,
@@ -486,7 +479,6 @@ fn run_machine(
                     Arc::clone(&updates),
                     gpus.clone(),
                     runtime.handle().clone(),
-                    Some(hub_url.clone()),
                     dev,
                     rental,
                     allow_unpinned_kernels,

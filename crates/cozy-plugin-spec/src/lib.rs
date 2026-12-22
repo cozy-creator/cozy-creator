@@ -20,7 +20,7 @@ extern crate self as cozy_plugin_spec;
 
 pub use cozy_inputs_derive::ModelInputs;
 
-pub use crate::error::SchemaError;
+pub use crate::error::{LlmUnavailable, SchemaError};
 pub use crate::output::{
     AudioArtifact, ImageArtifact, ModelOutput, OutputArtifact, OutputKind, TextArtifact,
     VideoArtifact,

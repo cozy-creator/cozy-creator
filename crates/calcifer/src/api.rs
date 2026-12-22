@@ -892,10 +892,7 @@ async fn provision_sidecars(
     State(api): State<Arc<Api>>,
     body: Result<axum::body::Bytes, BytesRejection>,
 ) -> Result<Json<api::sidecars::ProvisionOutcome>, Refusal> {
-    let mut opts: api::sidecars::ProvisionOptions = parse(&body?)?;
-    if opts.hub_origin.as_deref().map(str::trim).unwrap_or("").is_empty() {
-        opts.hub_origin = Some(api.machines.hubs.default_origin().as_str().to_owned());
-    }
+    let opts: api::sidecars::ProvisionOptions = parse(&body?)?;
     let home = api.machines.hubs.home().clone();
     let exe = platform::exe::running()
         .or_else(|_| std::env::current_exe())

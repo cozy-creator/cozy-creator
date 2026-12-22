@@ -329,8 +329,6 @@ impl Paths {
             let has_strassen_lib = |dir: &Path| {
                 dir.join("libvarena.so").is_file()
                     || dir.join("libvarena.dylib").is_file()
-                    || dir.join("libllama.so").is_file()
-                    || dir.join("libllama.dylib").is_file()
                     || dir.join(platform::release::STRASSEN_APPLE_METALLIB).is_file()
             };
             if split.is_dir() && (has_strassen_lib(&split) || !has_strassen_lib(&flat)) {
@@ -1917,10 +1915,7 @@ impl Updates {
             let mut items = Vec::with_capacity(entries.len());
             for entry in entries {
                 if from_archive
-                    && matches!(
-                        entry.name.as_str(),
-                        "cozy-runtime" | "cozy-runtime.exe" | "cozy-llm" | "cozy-llm.exe"
-                    )
+                    && matches!(entry.name.as_str(), "cozy-runtime" | "cozy-runtime.exe")
                 {
                     continue;
                 }
@@ -1998,30 +1993,12 @@ impl Updates {
                             use std::os::unix::fs::PermissionsExt as _;
                             fs::set_permissions(&item.staged, fs::Permissions::from_mode(0o755))?;
                         }
-                        if matches!(item.name.as_str(), "cozy-llama" | "cozy-llama.exe")
-                            && choice.file.is_empty()
-                        {
-                            super::binary::check_cozy_llama_replacement(
-                                &item.staged,
-                                Some(&item.target),
-                                &lib_dirs,
-                                super::local_sidecars::cuda_devices_visible(),
-                            )
-                            .map(drop)
-                            .map_err(|err| {
-                                io::Error::other(Coded {
-                                    code: err.code(),
-                                    message: format!("{}: {}", item.name, err.message()),
-                                })
-                            })?;
-                        } else {
-                            super::binary::check_strassen_executable(&item.staged, &lib_dirs).map_err(|why| {
-                                io::Error::other(Coded {
-                                    code: "binary_incompatible",
-                                    message: format!("{}: {why}", item.name),
-                                })
-                            })?;
-                        }
+                        super::binary::check_strassen_executable(&item.staged, &lib_dirs).map_err(|why| {
+                            io::Error::other(Coded {
+                                code: "binary_incompatible",
+                                message: format!("{}: {why}", item.name),
+                            })
+                        })?;
                     }
                     StrassenFileKind::Library => {
                         let check = if item.name == platform::release::STRASSEN_APPLE_METALLIB {
@@ -2373,8 +2350,6 @@ mod tests {
         assert!(is_strassen_stage_file("strassen_kernels_apple.metallib"));
         for rejected in [
             "libevil.dylib",
-            "libllama.dylib",
-            "libggml-metal.dylib",
             "evil.metallib",
             "strassen_kernels_other.metallib",
             "../libvarena.dylib",
@@ -2414,8 +2389,8 @@ mod tests {
             fs::canonicalize(&flat_dir).unwrap()
         );
 
-        // Once split holds `libllama.dylib`, `strassen_lib_dir` prefers split.
-        fs::write(split_dir.join("libllama.dylib"), b"llama-dylib").unwrap();
+        // Once split holds `libvarena.dylib`, `strassen_lib_dir` prefers split.
+        fs::write(split_dir.join("libvarena.dylib"), b"dylib").unwrap();
         #[cfg(unix)]
         assert_eq!(
             paths.strassen_lib_dir().unwrap(),
@@ -2424,13 +2399,7 @@ mod tests {
 
         // `strassen_target` routes valid macOS dylibs and `strassen_kernels_apple.metallib`
         // to the library dir and refuses traversal/sidecars.
-        for lib in [
-            "libvarena.dylib",
-            "strassen_kernels_apple.metallib",
-            "libllama.dylib",
-            "libmtmd.dylib",
-            "libggml-metal.dylib",
-        ] {
+        for lib in ["libvarena.dylib", "strassen_kernels_apple.metallib"] {
             let target = paths
                 .strassen_target(lib, platform::release::StrassenFileKind::Library)
                 .unwrap();
@@ -2439,9 +2408,9 @@ mod tests {
             assert_eq!(target.parent().unwrap(), fs::canonicalize(&split_dir).unwrap());
         }
         for bad in [
-            "../libllama.dylib",
+            "../libvarena.dylib",
             "../strassen_kernels_apple.metallib",
-            "sub/libggml.dylib",
+            "sub/libvarena.dylib",
             "libstrassen_kernels_sm89.dylib",
             "strassen_kernels_other.metallib",
         ] {
@@ -2494,9 +2463,10 @@ mod tests {
         fs::create_dir_all(&bin_dir).unwrap();
         fs::create_dir_all(&lib_dir).unwrap();
 
-        // Install an initial `cozy-llama` sidecar and a protected per-SM CUDA sidecar.
-        let initial_bytes = b"initial-old-cozy-llama";
-        fs::write(bin_dir.join(crate::native_executor::LLM_BIN_NAME), initial_bytes).unwrap();
+        // Install an initial `libvarena.so` runtime library and a protected per-SM CUDA sidecar.
+        const LIB: &str = "libvarena.so";
+        let initial_bytes = b"initial-old-libvarena";
+        fs::write(lib_dir.join(LIB), initial_bytes).unwrap();
         let sidecar_path = lib_dir.join("libstrassen_kernels_sm89.so");
         let sidecar_bytes = b"protected-cuda-sidecar-bytes";
         fs::write(&sidecar_path, sidecar_bytes).unwrap();
@@ -2526,7 +2496,7 @@ mod tests {
         }
 
         // Sidecar and traversal staging must be explicitly refused with 400 strassen_sidecar_protected.
-        for forbidden in ["libstrassen_kernels_sm89.so", "strassen_kernels_sm120.dll", "../cozy-llama"] {
+        for forbidden in ["libstrassen_kernels_sm89.so", "strassen_kernels_sm120.dll", "../libvarena.so"] {
             let mut cursor = io::Cursor::new(b"evil");
             let (code, msg) = updates.stage(forbidden, &mut cursor).unwrap_err();
             assert_eq!(code, 400, "expected 400 for {forbidden}");
@@ -2536,17 +2506,17 @@ mod tests {
             );
         }
 
-        // Stage a real host executable as `cozy-llama` and execute zero-restart hot-swap.
+        // Stage a real host native binary as `libvarena.so` and execute zero-restart hot-swap.
         let new_bytes = fs::read(&host_bin).unwrap();
         let (sha, len) = updates
-            .stage(crate::native_executor::LLM_BIN_NAME, &mut io::Cursor::new(&new_bytes))
+            .stage(LIB, &mut io::Cursor::new(&new_bytes))
             .unwrap();
         assert_eq!(len, new_bytes.len() as u64);
 
         let mut req = empty_request();
         req.operation = "op-strassen-hotswap-1".into();
         req.strassen = Some(Choice {
-            file: crate::native_executor::LLM_BIN_NAME.into(),
+            file: LIB.into(),
             sha256: sha.clone(),
             ..Default::default()
         });
@@ -2569,9 +2539,9 @@ mod tests {
         assert_eq!(updates.strassen_sha256(), sha);
         assert_eq!(restarts.load(Ordering::SeqCst), 0, "strassen-only update must NOT restart Engine");
         assert_eq!(retires.load(Ordering::SeqCst), 1, "idle native executors must be retired once");
-        assert_eq!(fs::read(bin_dir.join(crate::native_executor::LLM_BIN_NAME)).unwrap(), new_bytes);
-        let backup_prefix = format!(".{}.prev-", crate::native_executor::LLM_BIN_NAME);
-        let backup_files: Vec<PathBuf> = fs::read_dir(&bin_dir)
+        assert_eq!(fs::read(lib_dir.join(LIB)).unwrap(), new_bytes);
+        let backup_prefix = format!(".{LIB}.prev-");
+        let backup_files: Vec<PathBuf> = fs::read_dir(&lib_dir)
             .unwrap()
             .flatten()
             .map(|e| e.path())
@@ -2589,7 +2559,7 @@ mod tests {
         let mut req2 = empty_request();
         req2.operation = "op-strassen-hotswap-2".into();
         req2.strassen = Some(Choice {
-            file: crate::native_executor::LLM_BIN_NAME.into(),
+            file: LIB.into(),
             sha256: sha.clone(),
             ..Default::default()
         });
@@ -2617,27 +2587,27 @@ mod tests {
         fs::create_dir_all(&bin_dir).unwrap();
         fs::create_dir_all(&stage_dir).unwrap();
 
-        let target_existing = bin_dir.join("cozy-llama");
-        let target_new = bin_dir.join("libllama.so");
+        let target_existing = bin_dir.join("libexisting.so");
+        let target_new = bin_dir.join("libnew.so");
         let target_failing = bin_dir.join("libvarena.so");
-        fs::write(&target_existing, b"old-llama").unwrap();
+        fs::write(&target_existing, b"old-lib").unwrap();
 
-        let staged_existing = stage_dir.join("cozy-llama");
-        let staged_new = stage_dir.join("libllama.so");
+        let staged_existing = stage_dir.join("libexisting.so");
+        let staged_new = stage_dir.join("libnew.so");
         let staged_missing = stage_dir.join("missing-libvarena.so");
-        fs::write(&staged_existing, b"new-llama").unwrap();
-        fs::write(&staged_new, b"new-libllama").unwrap();
+        fs::write(&staged_existing, b"new-lib").unwrap();
+        fs::write(&staged_new, b"new-libnew").unwrap();
 
         let items = vec![
             StrassenSwapItem {
-                name: "cozy-llama".into(),
-                kind: platform::release::StrassenFileKind::Executable,
+                name: "libexisting.so".into(),
+                kind: platform::release::StrassenFileKind::Library,
                 staged: staged_existing,
                 symlink_target: None,
                 target: target_existing.clone(),
             },
             StrassenSwapItem {
-                name: "libllama.so".into(),
+                name: "libnew.so".into(),
                 kind: platform::release::StrassenFileKind::Library,
                 staged: staged_new,
                 symlink_target: None,
@@ -2656,14 +2626,14 @@ mod tests {
         assert!(swap_strassen_items(&items, &backups).is_err(), "missing 3rd staged file must fail");
 
         // Item 1 rolled back to old bytes; Item 2 (newly created) removed!
-        assert_eq!(fs::read(&target_existing).unwrap(), b"old-llama");
+        assert_eq!(fs::read(&target_existing).unwrap(), b"old-lib");
         assert!(!target_new.exists(), "newly created file must be removed on mid-bundle rollback");
 
         // Also test combined `--engine` + `--strassen` rollback via `rollback_pending`.
         let engine_dir = dir.path().join("engine");
         fs::create_dir_all(engine_dir.join("update")).unwrap();
         let paths = Paths::new(&engine_dir, dir.path()).with_strassen_dirs(bin_dir.clone(), bin_dir.clone());
-        let prev = bin_dir.join(".cozy-llama-previous");
+        let prev = bin_dir.join(".libexisting.so-previous");
         fs::write(&prev, b"before-combined").unwrap();
         fs::write(&target_existing, b"after-combined").unwrap();
         write_marker(&paths, STRASSEN_SHA256, &"b".repeat(64)).unwrap();

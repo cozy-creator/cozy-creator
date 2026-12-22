@@ -1,13 +1,13 @@
 //! Pod-startup RC auto-updater for both the `cozy` Engine binary (`rc-<x.y.z>` `SHA256SUMS`) and
-//! native Strassen runtime binaries (`strassen-rc-dev` `strassen-rc-dev-manifest.json`:
-//! `cozy-runtime`, `libvarena.so`, and `cozy-llama`).
+//! native Strassen runtime libraries (`strassen-rc-dev` `strassen-rc-dev-manifest.json`:
+//! `libvarena.so`).
 //!
 //! Runs on rented pods (`Lifetime::Rental`) booting on an RC channel before marking ready:
 //! - Checks the rolling release index with short bounded timeouts.
 //! - Verifies Sigstore build provenance on `strassen-rc-dev-manifest.json` (pinned to
 //!   `strassen-rc-dev.yaml` in `cozy-creator/cozy-creator` on `refs/heads/rc/*`).
-//! - Diffs per-binary SHA-256 digests against local `/usr/local/bin/{cozy-runtime,cozy-llama}`
-//!   and `/usr/local/lib[/cozy/strassen]/libvarena.so`, downloading **only** changed binaries.
+//! - Diffs per-binary SHA-256 digests against local `/usr/local/lib[/cozy/strassen]/libvarena.so`,
+//!   downloading **only** changed binaries.
 //! - Verifies every downloaded binary's SHA-256 and native header/`--version` before atomically
 //!   swapping in place with rollback on error.
 //! - Always fails open on offline / GitHub rate-limit / missing manifest / verification errors:
@@ -53,7 +53,6 @@ const MAX_TEXT_BYTES: usize = 4 << 20;
 /// Strict allowlist of Strassen binaries managed by `strassen-rc-dev`.
 const ALLOWED_BINARIES: &[(&str, StrassenFileKind)] = &[
     ("cozy-runtime", StrassenFileKind::Executable),
-    ("cozy-llama", StrassenFileKind::Executable),
     ("libvarena.so", StrassenFileKind::Library),
 ];
 
@@ -82,8 +81,8 @@ impl fmt::Display for AutoUpdateError {
 impl std::error::Error for AutoUpdateError {}
 
 /// Moving `strassen-rc-dev-manifest.json` published by `.github/workflows/strassen-rc-dev.yaml`
-/// (`// LEGACY(cr-401)`: manages `cozy-llama` / `libvarena.so` only; kernel sidecars are pinned
-/// directly inside every `cozy` binary via `KERNEL_PINS`).
+/// (manages `libvarena.so` only; kernel sidecars are pinned directly inside every `cozy` binary
+/// via `KERNEL_PINS`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct StrassenRcManifest {
     pub(crate) schema_version: u32,
@@ -517,9 +516,9 @@ pub(crate) fn file_sha256(path: &Path) -> io::Result<Option<String>> {
     Ok(Some(hex_lower(&hash.finalize())))
 }
 
-/// Compares each legacy binary (`cozy-llama`, `libvarena.so`) in `manifest` against its installed
-/// local file under `paths`, returning only those whose local file is missing or has a different
-/// SHA-256 digest (`// LEGACY(cr-401)`). Never touches kernel sidecars.
+/// Compares each managed binary (`libvarena.so`) in `manifest` against its installed local file
+/// under `paths`, returning only those whose local file is missing or has a different SHA-256
+/// digest. Never touches kernel sidecars.
 pub(crate) fn diff_binaries(
     manifest: &StrassenRcManifest,
     paths: &Paths,
@@ -599,8 +598,8 @@ fn fetch_with_fallback(
 /// 6. Verifies each downloaded binary's SHA-256 (refusing with `sha256_mismatch` before touching disk).
 /// 7. Validates each staged binary via `validate_binary`.
 /// 8. Atomically backs up and swaps all changed binaries with rollback on mid-batch error.
-// LEGACY(cr-401): Syncs `cozy-llama` / `libvarena.so` only from `strassen-rc-dev-manifest.json`.
-// Never touches per-SM CUDA sidecars or macOS `.metallib`.
+// Syncs `libvarena.so` only from `strassen-rc-dev-manifest.json`. Never touches per-SM CUDA
+// sidecars or macOS `.metallib`.
 #[allow(clippy::too_many_arguments)]
 fn sync_strassen_with<V, B>(
     base_url: &str,
@@ -782,26 +781,9 @@ fn validate_native_strassen_binary(
     lib_dirs: &[&Path],
 ) -> Result<(), AutoUpdateError> {
     match item.kind {
-        StrassenFileKind::Executable => {
-            if matches!(item.name.as_str(), "cozy-llama" | "cozy-llama.exe") {
-                super::binary::check_cozy_llama_replacement(
-                    &item.staged,
-                    Some(&item.target),
-                    lib_dirs,
-                    super::local_sidecars::cuda_devices_visible(),
-                )
-                .map(drop)
-                .map_err(|err| {
-                    AutoUpdateError::new(err.code(), format!("{}: {}", item.name, err.message()))
-                })
-            } else {
-                super::binary::check_strassen_executable(&item.staged, lib_dirs)
-                    .map(drop)
-                    .map_err(|why| {
-                        AutoUpdateError::new("binary_incompatible", format!("{}: {why}", item.name))
-                    })
-            }
-        }
+        StrassenFileKind::Executable => super::binary::check_strassen_executable(&item.staged, lib_dirs)
+            .map(drop)
+            .map_err(|why| AutoUpdateError::new("binary_incompatible", format!("{}: {why}", item.name))),
         StrassenFileKind::Library => {
             super::binary::check_native_header(&item.staged).map_err(|why| {
                 AutoUpdateError::new("binary_incompatible", format!("{}: {why}", item.name))
@@ -1598,8 +1580,8 @@ pub(crate) fn sync_cozy_on_boot_entry(
     }
 }
 
-/// Phase 2 of pod-boot RC auto-update (`// LEGACY(cr-401)`): syncs `cozy-llama` and
-/// `libvarena.so` ONLY from attested `strassen-rc-dev-manifest.json` under the shared sidecars
+/// Phase 2 of pod-boot RC auto-update: syncs `libvarena.so` ONLY from attested
+/// `strassen-rc-dev-manifest.json` under the shared sidecars
 /// lock. Kernel sidecars are provisioned exclusively via `KERNEL_PINS`. Always fails open.
 pub(crate) fn sync_strassen_on_boot(
     paths: &Paths,
@@ -1764,7 +1746,6 @@ mod tests {
         target: &str,
         runtime_sha: &str,
         varena_sha: &str,
-        llama_sha: &str,
     ) -> String {
         serde_json::json!({
             "schema_version": 1,
@@ -1787,13 +1768,6 @@ mod tests {
                     "size": 200,
                     "commit": "1111111111111111111111111111111111111111",
                     "kind": "library"
-                },
-                "cozy-llama": {
-                    "sha256": llama_sha,
-                    "url": "https://github.com/cozy-creator/cozy-creator/releases/download/strassen-rc-dev/cozy-llama-abcdef12-linux-x86_64",
-                    "size": 300,
-                    "commit": "2222222222222222222222222222222222222222",
-                    "kind": "executable"
                 }
             }
         })
@@ -1804,7 +1778,7 @@ mod tests {
     fn manifest_parsing_validates_schema_target_sha_url_and_sidecar_protection() {
         let sha = "a".repeat(64);
         let pinned_prefix = release::strassen_rc_dev_dir();
-        let valid = make_manifest_json("x86_64-unknown-linux-gnu", &sha, &sha, &sha);
+        let valid = make_manifest_json("x86_64-unknown-linux-gnu", &sha, &sha);
         let parsed = parse_manifest(
             &valid,
             "x86_64-unknown-linux-gnu",
@@ -1814,7 +1788,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parsed.schema_version, 1);
-        assert_eq!(parsed.binaries.len(), 3);
+        assert_eq!(parsed.binaries.len(), 2);
         assert_eq!(parsed.binaries["cozy-runtime"].sha256, sha);
 
         // Cross-minor rc_branch rejected so pods never pull mismatched ABI.
@@ -2108,18 +2082,14 @@ mod tests {
         fs::create_dir_all(&lib_dir).unwrap();
 
         let unused_runtime = b"ignored-standalone-runtime";
-        let same_varena = b"baked-libvarena-unchanged";
-        let old_llama = b"baked-cozy-llama-v1";
-        let new_llama = b"updated-cozy-llama-v2";
-
-        fs::write(lib_dir.join("libvarena.so"), same_varena).unwrap();
-        fs::write(bin_dir.join("cozy-llama"), old_llama).unwrap();
+        let old_varena = b"baked-libvarena-v1";
+        let new_varena = b"updated-libvarena-v2";
+        fs::write(lib_dir.join("libvarena.so"), old_varena).unwrap();
 
         let manifest_json = make_manifest_json(
             "x86_64-unknown-linux-gnu",
             &sha256_bytes(unused_runtime),
-            &sha256_bytes(same_varena),
-            &sha256_bytes(new_llama),
+            &sha256_bytes(new_varena),
         );
 
         let base = "https://example.invalid/strassen-rc-dev";
@@ -2129,10 +2099,7 @@ mod tests {
             format!("{base}/{MANIFEST_BUNDLES_ASSET}"),
             Ok(Some("{\"mock\":\"bundle\"}\n".into())),
         );
-        transport.set_blob(
-            "https://github.com/cozy-creator/cozy-creator/releases/download/strassen-rc-dev/cozy-llama-abcdef12-linux-x86_64",
-            new_llama.to_vec(),
-        );
+        transport.set_blob("https://github.com/cozy-creator/cozy-creator/releases/download/strassen-rc-dev/libvarena-abcdef12-linux-x86_64.so", new_varena.to_vec());
 
         let paths = Paths::new(&engine_dir, dir.path()).with_strassen_dirs(bin_dir.clone(), lib_dir.clone());
         let pinned = release::strassen_rc_dev_dir();
@@ -2149,16 +2116,13 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(report.updated, vec!["cozy-llama"]);
-        assert_eq!(report.skipped, vec!["libvarena.so"]);
-        // ONLY cozy-llama was downloaded — libvarena.so and standalone cozy-runtime were never fetched!
+        assert_eq!(report.updated, vec!["libvarena.so"]);
+        assert!(report.skipped.is_empty());
+        // ONLY libvarena.so was downloaded — standalone cozy-runtime was never fetched!
         assert_eq!(transport.downloads().len(), 1);
-        assert!(transport.downloads()[0].contains("cozy-llama-abcdef12"));
-
-        // Verify atomic swap replaced cozy-llama, preserved unchanged libvarena.so, and never created cozy-runtime.
+        assert!(transport.downloads()[0].contains("libvarena-abcdef12"));
         assert!(!bin_dir.join("cozy-runtime").exists());
-        assert_eq!(fs::read(lib_dir.join("libvarena.so")).unwrap(), same_varena);
-        assert_eq!(fs::read(bin_dir.join("cozy-llama")).unwrap(), new_llama);
+        assert_eq!(fs::read(lib_dir.join("libvarena.so")).unwrap(), new_varena);
 
         // Second run with the same manifest downloads ZERO binaries!
         let report2 = sync_strassen_with(
@@ -2174,7 +2138,7 @@ mod tests {
         )
         .unwrap();
         assert!(report2.updated.is_empty());
-        assert_eq!(report2.skipped, vec!["cozy-llama", "libvarena.so"]);
+        assert_eq!(report2.skipped, vec!["libvarena.so"]);
         assert_eq!(transport.downloads().len(), 1, "second sync must download zero files");
     }
 
@@ -2189,19 +2153,15 @@ mod tests {
         fs::create_dir_all(&lib_dir).unwrap();
 
         let unused_runtime = b"unused-runtime";
-        let same_varena = b"baked-libvarena";
-        let baked_llama = b"baked-cozy-llama-safe";
-        let expected_new_llama = b"legit-cozy-llama-v2";
-        let tampered_llama = b"TAMPERED-MALICIOUS-BYTES";
-
-        fs::write(lib_dir.join("libvarena.so"), same_varena).unwrap();
-        fs::write(bin_dir.join("cozy-llama"), baked_llama).unwrap();
+        let baked_varena = b"baked-libvarena-safe";
+        let expected_new_varena = b"legit-libvarena-v2";
+        let tampered_varena = b"TAMPERED-MALICIOUS-BYTES";
+        fs::write(lib_dir.join("libvarena.so"), baked_varena).unwrap();
 
         let manifest_json = make_manifest_json(
             "x86_64-unknown-linux-gnu",
             &sha256_bytes(unused_runtime),
-            &sha256_bytes(same_varena),
-            &sha256_bytes(expected_new_llama),
+            &sha256_bytes(expected_new_varena),
         );
 
         let base = "https://example.invalid/strassen-rc-dev";
@@ -2212,10 +2172,7 @@ mod tests {
             Ok(Some("{\"mock\":\"bundle\"}\n".into())),
         );
         // Server returns tampered bytes whose SHA-256 does NOT match the manifest!
-        transport.set_blob(
-            "https://github.com/cozy-creator/cozy-creator/releases/download/strassen-rc-dev/cozy-llama-abcdef12-linux-x86_64",
-            tampered_llama.to_vec(),
-        );
+        transport.set_blob("https://github.com/cozy-creator/cozy-creator/releases/download/strassen-rc-dev/libvarena-abcdef12-linux-x86_64.so", tampered_varena.to_vec());
 
         let paths = Paths::new(&engine_dir, dir.path()).with_strassen_dirs(bin_dir.clone(), lib_dir.clone());
         let pinned = release::strassen_rc_dev_dir();
@@ -2232,8 +2189,8 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code, "sha256_mismatch");
-        // Baked binary MUST remain completely untouched on disk!
-        assert_eq!(fs::read(bin_dir.join("cozy-llama")).unwrap(), baked_llama);
+        // Baked library MUST remain completely untouched on disk!
+        assert_eq!(fs::read(lib_dir.join("libvarena.so")).unwrap(), baked_varena);
     }
 
     #[test]
@@ -2248,10 +2205,8 @@ mod tests {
 
         let unused_runtime = b"unused-runtime";
         let baked_varena = b"baked-varena";
-        let baked_llama = b"baked-llama";
-        let new_llama = b"fresh-llama";
+        let new_varena = b"fresh-varena";
         fs::write(lib_dir.join("libvarena.so"), baked_varena).unwrap();
-        fs::write(bin_dir.join("cozy-llama"), baked_llama).unwrap();
 
         let paths = Paths::new(&engine_dir, dir.path()).with_strassen_dirs(bin_dir.clone(), lib_dir.clone());
         let pinned = release::strassen_rc_dev_dir();
@@ -2276,7 +2231,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code, "rate_limited");
-        assert_eq!(fs::read(bin_dir.join("cozy-llama")).unwrap(), baked_llama);
+        assert_eq!(fs::read(lib_dir.join("libvarena.so")).unwrap(), baked_varena);
 
         // 2. Missing manifest (404 on both primary and .old) returns manifest_missing.
         let missing = MockTransport::new();
@@ -2299,8 +2254,7 @@ mod tests {
         let manifest_json = make_manifest_json(
             "x86_64-unknown-linux-gnu",
             &sha256_bytes(unused_runtime),
-            &sha256_bytes(baked_varena),
-            &sha256_bytes(new_llama),
+            &sha256_bytes(new_varena),
         );
         swap_window.set_text(format!("{base}/{MANIFEST_ASSET}"), Ok(None));
         swap_window.set_text(format!("{base}/{MANIFEST_ASSET_OLD}"), Ok(Some(manifest_json)));
@@ -2309,10 +2263,7 @@ mod tests {
             format!("{base}/{MANIFEST_BUNDLES_ASSET_OLD}"),
             Ok(Some("{\"mock\":\"bundle\"}\n".into())),
         );
-        swap_window.set_blob(
-            "https://github.com/cozy-creator/cozy-creator/releases/download/strassen-rc-dev/cozy-llama-abcdef12-linux-x86_64",
-            new_llama.to_vec(),
-        );
+        swap_window.set_blob("https://github.com/cozy-creator/cozy-creator/releases/download/strassen-rc-dev/libvarena-abcdef12-linux-x86_64.so", new_varena.to_vec());
         let report = sync_strassen_with(
             base,
             "x86_64-unknown-linux-gnu",
@@ -2325,8 +2276,8 @@ mod tests {
             |_item, _libs| Ok(()),
         )
         .unwrap();
-        assert_eq!(report.updated, vec!["cozy-llama"]);
-        assert_eq!(fs::read(bin_dir.join("cozy-llama")).unwrap(), new_llama);
+        assert_eq!(report.updated, vec!["libvarena.so"]);
+        assert_eq!(fs::read(lib_dir.join("libvarena.so")).unwrap(), new_varena);
     }
 
     #[test]
@@ -2339,10 +2290,10 @@ mod tests {
         fs::create_dir_all(&bin_dir).unwrap();
         fs::create_dir_all(&lib_dir).unwrap();
 
-        let baked = b"baked-llama";
-        fs::write(bin_dir.join("cozy-llama"), baked).unwrap();
+        let baked = b"baked-varena";
+        fs::write(lib_dir.join("libvarena.so"), baked).unwrap();
         let sha = "b".repeat(64);
-        let manifest_json = make_manifest_json("x86_64-unknown-linux-gnu", &sha, &sha, &sha);
+        let manifest_json = make_manifest_json("x86_64-unknown-linux-gnu", &sha, &sha);
 
         let base = "https://example.invalid/strassen-rc-dev";
         let transport = MockTransport::new();
@@ -2352,7 +2303,7 @@ mod tests {
             Ok(Some("not-a-valid-sigstore-bundle\n".into())),
         );
 
-        let paths = Paths::new(&engine_dir, dir.path()).with_strassen_dirs(bin_dir.clone(), lib_dir);
+        let paths = Paths::new(&engine_dir, dir.path()).with_strassen_dirs(bin_dir.clone(), lib_dir.clone());
         let pinned = release::strassen_rc_dev_dir();
         let err = sync_strassen_with(
             base,
@@ -2371,7 +2322,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, "unattested");
         assert!(transport.downloads().is_empty(), "must never download unattested binaries");
-        assert_eq!(fs::read(bin_dir.join("cozy-llama")).unwrap(), baked);
+        assert_eq!(fs::read(lib_dir.join("libvarena.so")).unwrap(), baked);
     }
 
     #[test]
@@ -2458,16 +2409,13 @@ mod tests {
         fs::create_dir_all(&lib_dir).unwrap();
 
         fs::write(lib_dir.join("libvarena.so"), b"old-var").unwrap();
-        fs::write(bin_dir.join("cozy-llama"), b"old-llm").unwrap();
 
         let new_rt = b"ignored-rt-bytes";
         let new_var = b"new-var-bytes";
-        let new_llm = b"new-llm-bytes";
         let manifest_json = make_manifest_json(
             "x86_64-unknown-linux-gnu",
             &sha256_bytes(new_rt),
             &sha256_bytes(new_var),
-            &sha256_bytes(new_llm),
         );
 
         let base = "https://example.invalid/strassen-rc-dev";
@@ -2480,10 +2428,6 @@ mod tests {
         transport.set_blob(
             "https://github.com/cozy-creator/cozy-creator/releases/download/strassen-rc-dev/libvarena-abcdef12-linux-x86_64.so",
             new_var.to_vec(),
-        );
-        transport.set_blob(
-            "https://github.com/cozy-creator/cozy-creator/releases/download/strassen-rc-dev/cozy-llama-abcdef12-linux-x86_64",
-            new_llm.to_vec(),
         );
 
         let paths = Paths::new(&engine_dir, dir.path()).with_strassen_dirs(bin_dir.clone(), lib_dir.clone());
@@ -2501,11 +2445,10 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(report.updated, vec!["cozy-llama", "libvarena.so"]);
+        assert_eq!(report.updated, vec!["libvarena.so"]);
         assert!(report.skipped.is_empty());
         assert!(!bin_dir.join("cozy-runtime").exists());
         assert_eq!(fs::read(lib_dir.join("libvarena.so")).unwrap(), new_var);
-        assert_eq!(fs::read(bin_dir.join("cozy-llama")).unwrap(), new_llm);
     }
 
     #[test]
@@ -2519,17 +2462,14 @@ mod tests {
         fs::create_dir_all(&lib_dir).unwrap();
 
         let unused_rt = b"unused-rt";
-        let same_var = b"same-var";
-        let baked_llm = b"baked-llm-original";
-        let new_llm = b"broken-elf-llm";
-        fs::write(lib_dir.join("libvarena.so"), same_var).unwrap();
-        fs::write(bin_dir.join("cozy-llama"), baked_llm).unwrap();
+        let baked_var = b"baked-var-original";
+        let new_var = b"broken-elf-var";
+        fs::write(lib_dir.join("libvarena.so"), baked_var).unwrap();
 
         let manifest_json = make_manifest_json(
             "x86_64-unknown-linux-gnu",
             &sha256_bytes(unused_rt),
-            &sha256_bytes(same_var),
-            &sha256_bytes(new_llm),
+            &sha256_bytes(new_var),
         );
         let base = "https://example.invalid/strassen-rc-dev";
         let transport = MockTransport::new();
@@ -2538,12 +2478,9 @@ mod tests {
             format!("{base}/{MANIFEST_BUNDLES_ASSET}"),
             Ok(Some("{\"mock\":\"bundle\"}\n".into())),
         );
-        transport.set_blob(
-            "https://github.com/cozy-creator/cozy-creator/releases/download/strassen-rc-dev/cozy-llama-abcdef12-linux-x86_64",
-            new_llm.to_vec(),
-        );
+        transport.set_blob("https://github.com/cozy-creator/cozy-creator/releases/download/strassen-rc-dev/libvarena-abcdef12-linux-x86_64.so", new_var.to_vec());
 
-        let paths = Paths::new(&engine_dir, dir.path()).with_strassen_dirs(bin_dir.clone(), lib_dir);
+        let paths = Paths::new(&engine_dir, dir.path()).with_strassen_dirs(bin_dir.clone(), lib_dir.clone());
         let pinned = release::strassen_rc_dev_dir();
         let err = sync_strassen_with(
             base,
@@ -2563,7 +2500,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code, "binary_incompatible");
-        assert_eq!(fs::read(bin_dir.join("cozy-llama")).unwrap(), baked_llm);
+        assert_eq!(fs::read(lib_dir.join("libvarena.so")).unwrap(), baked_var);
         // Staging directory must have been cleaned up on Drop.
         let update_dir = paths.update("");
         if update_dir.is_dir() {
@@ -2574,73 +2511,6 @@ mod tests {
                 .count();
             assert_eq!(leftover, 0, "staging directory leaked after validator error");
         }
-    }
-
-    #[test]
-    fn mid_batch_swap_error_rolls_back_already_swapped_binaries() {
-        let dir = tempfile::tempdir().unwrap();
-        let engine_dir = dir.path().join("engine");
-        let bin_dir = dir.path().join("usr/local/bin");
-        let lib_dir = dir.path().join("usr/local/lib");
-        fs::create_dir_all(&engine_dir).unwrap();
-        fs::create_dir_all(&bin_dir).unwrap();
-        fs::create_dir_all(&lib_dir).unwrap();
-
-        let unused_runtime = b"unused-runtime";
-        let baked_llama = b"baked-cozy-llama";
-        let baked_varena = b"baked-libvarena";
-        fs::write(bin_dir.join("cozy-llama"), baked_llama).unwrap();
-        fs::write(lib_dir.join("libvarena.so"), baked_varena).unwrap();
-
-        let new_llama = b"new-cozy-llama";
-        let new_varena = b"new-libvarena";
-        let manifest_json = make_manifest_json(
-            "x86_64-unknown-linux-gnu",
-            &sha256_bytes(unused_runtime),
-            &sha256_bytes(new_varena),
-            &sha256_bytes(new_llama),
-        );
-        let base = "https://example.invalid/strassen-rc-dev";
-        let transport = MockTransport::new();
-        transport.set_text(format!("{base}/{MANIFEST_ASSET}"), Ok(Some(manifest_json)));
-        transport.set_text(
-            format!("{base}/{MANIFEST_BUNDLES_ASSET}"),
-            Ok(Some("{\"mock\":\"bundle\"}\n".into())),
-        );
-        transport.set_blob(
-            "https://github.com/cozy-creator/cozy-creator/releases/download/strassen-rc-dev/cozy-llama-abcdef12-linux-x86_64",
-            new_llama.to_vec(),
-        );
-        transport.set_blob(
-            "https://github.com/cozy-creator/cozy-creator/releases/download/strassen-rc-dev/libvarena-abcdef12-linux-x86_64.so",
-            new_varena.to_vec(),
-        );
-
-        let paths = Paths::new(&engine_dir, dir.path()).with_strassen_dirs(bin_dir.clone(), lib_dir.clone());
-        let pinned = release::strassen_rc_dev_dir();
-        // Remove the staged `libvarena.so` file right after validation so `cozy-llama` (sorted
-        // first) swaps on disk, `libvarena.so` fails mid-batch, and rollback restores `cozy-llama`!
-        let err = sync_strassen_with(
-            base,
-            "x86_64-unknown-linux-gnu",
-            Some("0.29.0"),
-            Some(&pinned),
-            false,
-            &paths,
-            &transport,
-            |_m, _u, _l| Ok("mock".into()),
-            |item, _libs| {
-                if item.name == "libvarena.so" {
-                    fs::remove_file(&item.staged).unwrap();
-                }
-                Ok(())
-            },
-        )
-        .unwrap_err();
-        assert_eq!(err.code, "swap_failed");
-        // Both `cozy-llama` (already swapped before error) and `libvarena.so` MUST hold original bytes!
-        assert_eq!(fs::read(bin_dir.join("cozy-llama")).unwrap(), baked_llama);
-        assert_eq!(fs::read(lib_dir.join("libvarena.so")).unwrap(), baked_varena);
     }
 
     #[test]
@@ -2788,17 +2658,14 @@ mod tests {
 
         let old_varena = b"old-varena";
         let new_varena = b"new-varena-rc-dev";
-        let same_llama = b"same-cozy-llama";
         let new_runtime = b"unused-standalone-cozy-runtime";
 
         fs::write(lib_dir.join("libvarena.so"), old_varena).unwrap();
-        fs::write(bin_dir.join("cozy-llama"), same_llama).unwrap();
 
         let manifest_json = make_manifest_json(
             "x86_64-unknown-linux-gnu",
             &sha256_bytes(new_runtime),
             &sha256_bytes(new_varena),
-            &sha256_bytes(same_llama),
         );
         let paths = Paths::new(&engine_dir, dir.path()).with_strassen_dirs(bin_dir.clone(), lib_dir.clone());
         let pinned = release::strassen_rc_dev_dir();
@@ -2818,7 +2685,7 @@ mod tests {
             mc_plan.changed.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
             vec!["libvarena.so"]
         );
-        assert_eq!(mc_plan.up_to_date, vec!["cozy-llama"]);
+        assert!(mc_plan.up_to_date.is_empty());
 
         // 2. `sync_strassen_with` downloads & swaps ONLY `libvarena.so` and
         //    never fetches or writes standalone `cozy-runtime`.
@@ -2851,7 +2718,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(mc_report.updated, vec!["libvarena.so"]);
-        assert_eq!(mc_report.skipped, vec!["cozy-llama"]);
+        assert!(mc_report.skipped.is_empty());
         assert!(!bin_dir.join("cozy-runtime").exists());
         assert_eq!(fs::read(lib_dir.join("libvarena.so")).unwrap(), new_varena);
         assert_eq!(transport.downloads().len(), 1);
@@ -2976,109 +2843,6 @@ mod tests {
         assert_eq!(err.code, "unattested");
         assert!(transport.downloads().is_empty());
         assert_eq!(fs::read(&launch_path).unwrap(), b"baked-cozy");
-    }
-
-    #[test]
-    fn sync_strassen_refuses_cozy_llama_downgrade_and_ignores_kernel_sidecars() {
-        use super::super::binary::{check_cozy_llama_replacement_with, CozyLlamaCheck};
-
-        let dir = tempfile::tempdir().unwrap();
-        let engine_dir = dir.path().join("engine");
-        let bin_dir = dir.path().join("usr/local/bin");
-        let lib_dir = dir.path().join("usr/local/lib/cozy/strassen");
-        fs::create_dir_all(&engine_dir).unwrap();
-        fs::create_dir_all(&bin_dir).unwrap();
-        fs::create_dir_all(&lib_dir).unwrap();
-
-        let modern_llama = b"modern-self-check-cozy-llama-6.4mb";
-        let legacy_llama = b"older-legacy-cozy-llama-3.9mb";
-        let pinned_sm90 = b"pinned-sm90-untouched";
-        fs::write(bin_dir.join("cozy-llama"), modern_llama).unwrap();
-        fs::write(lib_dir.join("libstrassen_kernels_sm90.so"), pinned_sm90).unwrap();
-
-        let pinned = release::strassen_rc_dev_dir();
-        let manifest_with_llama_and_sidecar = serde_json::json!({
-            "schema_version": 1,
-            "channel": "strassen-rc-dev",
-            "rc_branch": "rc/0.29.0",
-            "commit": "abcdef1234567890",
-            "target": "x86_64-unknown-linux-gnu",
-            "binaries": {
-                "cozy-llama": {
-                    "sha256": sha256_bytes(legacy_llama),
-                    "url": format!("{pinned}/cozy-llama-old12345-linux-x86_64"),
-                    "kind": "executable"
-                },
-                "libstrassen_kernels_sm90.so": {
-                    "sha256": sha256_bytes(b"ignored-manifest-sm90"),
-                    "url": format!("{pinned}/libstrassen_kernels_sm90-abcdef12-linux-x86_64.so"),
-                    "kind": "library"
-                }
-            }
-        })
-        .to_string();
-
-        let base = "https://example.invalid/strassen-rc-dev";
-        let paths = Paths::new(&engine_dir, dir.path())
-            .with_strassen_dirs(bin_dir.clone(), lib_dir.clone());
-
-        let t1 = MockTransport::new();
-        t1.set_text(
-            format!("{base}/{MANIFEST_ASSET}"),
-            Ok(Some(manifest_with_llama_and_sidecar)),
-        );
-        t1.set_text(
-            format!("{base}/{MANIFEST_BUNDLES_ASSET}"),
-            Ok(Some("{\"mock\":\"bundle\"}\n".into())),
-        );
-        t1.set_blob(
-            format!("{pinned}/cozy-llama-old12345-linux-x86_64"),
-            legacy_llama.to_vec(),
-        );
-        let err = sync_strassen_with(
-            base,
-            "x86_64-unknown-linux-gnu",
-            Some("0.29.0"),
-            Some(&pinned),
-            false,
-            &paths,
-            &t1,
-            |_m, _u, _l| Ok("mock".into()),
-            |item, _libs| {
-                if item.name == "cozy-llama" {
-                    check_cozy_llama_replacement_with(
-                        &item.staged,
-                        Some(&item.target),
-                        |p| {
-                            if fs::read(p).unwrap() == modern_llama {
-                                Ok(CozyLlamaCheck::SelfCheck("ok".into()))
-                            } else {
-                                Ok(CozyLlamaCheck::LegacyVersionOnly("cozy-llama 0.29.0".into()))
-                            }
-                        },
-                        |p| {
-                            if fs::read(p).unwrap() == modern_llama {
-                                Ok(CozyLlamaCheck::SelfCheck("ok".into()))
-                            } else {
-                                Ok(CozyLlamaCheck::LegacyVersionOnly("cozy-llama 0.29.0".into()))
-                            }
-                        },
-                    )
-                    .map(drop)
-                    .map_err(|err| AutoUpdateError::new(err.code(), err.message()))
-                } else {
-                    Ok(())
-                }
-            },
-        )
-        .unwrap_err();
-        assert_eq!(err.code, "llama_downgrade_refused");
-        assert_eq!(fs::read(bin_dir.join("cozy-llama")).unwrap(), modern_llama);
-        assert_eq!(
-            fs::read(lib_dir.join("libstrassen_kernels_sm90.so")).unwrap(),
-            pinned_sm90,
-            "legacy sync_strassen_with must never download or overwrite kernel sidecars"
-        );
     }
 
     #[test]

@@ -1,8 +1,8 @@
 //! Native Rust executor discovery and dispatch policy (`xs-235`, `cl-1359`).
 //!
 //! Engine always launches the Strassen runtime embedded inside `cozy` (`cozy __cozy_runtime`),
-//! eliminating standalone `cozy-runtime` binary skew, and locates the `cozy-llama` sidecar
-//! binary for LLM workloads.
+//! eliminating standalone `cozy-runtime` binary skew. LLM packages are refused with
+//! `llm_unavailable` until the native LLM path lands.
 
 use std::{
     env,
@@ -37,22 +37,12 @@ pub(crate) fn is_multi_call_runtime_enabled() -> bool {
     MULTI_CALL_RUNTIME_ENABLED.load(Ordering::Acquire)
 }
 
-/// Binary filename for the native libllama executor (`cozy-llama`) on the current target OS.
-#[cfg(windows)]
-pub(crate) const LLM_BIN_NAME: &str = "cozy-llama.exe";
-/// Binary filename for the native libllama executor (`cozy-llama`) on the current target OS.
-#[cfg(not(windows))]
-pub(crate) const LLM_BIN_NAME: &str = "cozy-llama";
-
-/// Candidate binary filenames for [`NativeFamily::Llm`] (`cozy-llama` only; `cozy-llm` alias retired in `cr-361`).
-pub(crate) const LLM_BIN_CANDIDATES: &[&str] = &[LLM_BIN_NAME];
-
 /// Which native Rust executor family can serve a package.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NativeFamily {
     /// Diffusion / video DiT model family served by embedded `cozy __cozy_runtime` (Strassen).
     Strassen,
-    /// Text / chat LLM family served by `cozy-llama` (libllama).
+    /// Text / chat LLM family: refused with `llm_unavailable` until the native LLM path lands.
     Llm,
 }
 
@@ -109,8 +99,6 @@ pub(crate) enum NativeExecutor {
         #[serde(default, skip_serializing_if = "is_false")]
         uses_custom_gpu_kernels: bool,
     },
-    /// Native libllama worker (`cozy-llm`).
-    Llm(PathBuf),
 }
 
 impl NativeExecutor {
@@ -119,7 +107,6 @@ impl NativeExecutor {
         match self {
             Self::Strassen(path)
             | Self::StrassenMultiCall(path)
-            | Self::Llm(path)
             | Self::StrassenWasm { binary: path, .. } => path.as_path(),
         }
     }
@@ -132,7 +119,7 @@ impl NativeExecutor {
                 wasm_sha256,
                 ..
             } => Some((wasm_module.as_path(), wasm_sha256.as_str())),
-            Self::Strassen(_) | Self::StrassenMultiCall(_) | Self::Llm(_) => None,
+            Self::Strassen(_) | Self::StrassenMultiCall(_) => None,
         }
     }
 
@@ -179,20 +166,6 @@ impl NativeExecutor {
                 uses_custom_gpu_kernels: false,
                 ..
             } => "cozy-runtime-wasm",
-            Self::Llm(_) => "cozy-llm",
-        }
-    }
-
-    /// Whether this native executor binary natively handles multi-GPU groups without requiring
-    /// a `Hello::multi_lane > 0` node-daemon capability negotiation.
-    ///
-    /// Native Strassen (`cozy-runtime`) negotiates multi-lane capability via `Hello`; until
-    /// `Hello::parallel_capabilities` advertises wired multi-rank execution, Engine keeps
-    /// constructed Strassen models single-GPU (`degree = 1`).
-    pub(crate) fn supports_multi_gpu_group(&self) -> bool {
-        match self {
-            Self::Strassen(_) | Self::StrassenMultiCall(_) | Self::StrassenWasm { .. } => false,
-            Self::Llm(_) => true,
         }
     }
 
@@ -203,8 +176,7 @@ impl NativeExecutor {
     /// - Isolated custom-GPU-kernel `.wasm` worker dials with
     ///   `__cozy_wasm_gpu_worker --connect <endpoint>` (multi-call) or
     ///   `--isolated-custom-gpu-worker --connect <endpoint>` (standalone).
-    /// - `cozy-llm` dials with `--socket <endpoint> --root <root>`.
-    pub(crate) fn spawn_args(&self, socket: &Path, root: &Path) -> Vec<OsString> {
+    pub(crate) fn spawn_args(&self, socket: &Path) -> Vec<OsString> {
         match self {
             Self::Strassen(_) => {
                 vec![OsString::from("--connect"), socket.as_os_str().to_os_string()]
@@ -246,12 +218,6 @@ impl NativeExecutor {
                 args.push(socket.as_os_str().to_os_string());
                 args
             }
-            Self::Llm(_) => vec![
-                OsString::from("--socket"),
-                socket.as_os_str().to_os_string(),
-                OsString::from("--root"),
-                root.as_os_str().to_os_string(),
-            ],
         }
     }
 }
@@ -275,45 +241,18 @@ impl std::error::Error for NativeRefusal {}
 #[derive(Clone, Debug)]
 pub(crate) struct NativeDiscovery {
     pub runtime_bin: Result<Option<ResolvedRuntime>, NativeRefusal>,
-    pub llm_bin: Result<Option<PathBuf>, NativeRefusal>,
 }
 
 impl NativeDiscovery {
-    /// Discover installed native binaries for the active home without reading any environment
-    /// variable overrides (`cl-1379`, `cl-1380`).
-    ///
-    /// Strassen diffusion/video workloads always launch the embedded `cozy __cozy_runtime`
-    /// subcommand (`cl-1359`); `cozy-llama` is located only beside the current executable or
-    /// under `<home>/sidecars/v<version>/`.
+    /// Discover the embedded runtime without reading any environment variable overrides
+    /// (`cl-1379`, `cl-1380`): Strassen diffusion/video workloads always launch the embedded
+    /// `cozy __cozy_runtime` subcommand (`cl-1359`).
     pub(crate) fn from_env() -> Self {
-        let cozy_home = std::env::home_dir().map(|u| platform::paths::Home::under(&u));
-        Self::discover(cozy_home.as_ref().map(|h| h.root()))
-    }
-
-    /// Discover installed native binaries strictly within `home` (never falling back to another
-    /// home's `~/.cozy` binaries, `cl-1380`).
-    pub(crate) fn for_home(home: &platform::paths::Home) -> Self {
-        Self::discover(Some(home.root()))
-    }
-
-    fn discover(cozy_home: Option<&Path>) -> Self {
-        let current_exe = current_executable();
-        let exe_dir = current_exe
-            .as_deref()
-            .and_then(Path::parent)
-            .map(Path::to_path_buf);
-        let multi_call_enabled = is_multi_call_runtime_enabled();
-
-        let runtime_bin = locate_embedded_runtime(if multi_call_enabled {
-            current_exe.as_deref()
-        } else {
-            None
-        });
-        let llm_bin = locate_binary_in_home(exe_dir.as_deref(), cozy_home, LLM_BIN_CANDIDATES);
-
+        let current_exe = is_multi_call_runtime_enabled()
+            .then(current_executable)
+            .flatten();
         Self {
-            runtime_bin,
-            llm_bin,
+            runtime_bin: locate_embedded_runtime(current_exe.as_deref()),
         }
     }
 
@@ -352,22 +291,19 @@ impl NativeDiscovery {
         self.select_family(package, family)
     }
 
-    /// Select the native Rust executor binary for a resolved [`NativeFamily`], probing only
-    /// the binary required by that family (`#4734`).
+    /// Select the native Rust executor binary for a resolved [`NativeFamily`] (`#4734`).
+    ///
+    /// LLM packages are refused with `llm_unavailable` before any download or GPU work.
     pub(crate) fn select_family(
         &self,
         package: &str,
         family: NativeFamily,
     ) -> Result<NativeExecutor, NativeRefusal> {
         match family {
-            NativeFamily::Llm => match self.llm_bin.clone()? {
-                Some(path) => Ok(NativeExecutor::Llm(path)),
-                None => Err(missing_binary_refusal(
-                    LLM_BIN_NAME,
-                    package,
-                    "Strassen native execution",
-                )),
-            },
+            NativeFamily::Llm => Err(NativeRefusal {
+                code: api::error::LlmUnavailable::CODE,
+                detail: api::error::LlmUnavailable.to_string(),
+            }),
             NativeFamily::Strassen => match self.runtime_bin.clone()? {
                 Some(resolved) => Ok(resolved.into_strassen_executor()),
                 None => Err(missing_embedded_runtime_refusal(
@@ -434,21 +370,6 @@ fn missing_embedded_runtime_refusal(package: &str, reason: &str) -> NativeRefusa
     }
 }
 
-fn missing_binary_refusal(
-    bin_name: &str,
-    package: &str,
-    reason: &str,
-) -> NativeRefusal {
-    NativeRefusal {
-        code: "native_executor_missing",
-        detail: format!(
-            "{reason} requires native `{bin_name}` for `{package}`, but no executable was found \
-             (checked sibling of current executable and <cozy_home>/sidecars/v{}/{bin_name})",
-            env!("CARGO_PKG_VERSION")
-        ),
-    }
-}
-
 /// Resolve the embedded `cozy __cozy_runtime` launch target (`cl-1359`).
 ///
 /// The runtime ships exclusively inside `cozy`: standalone `cozy-runtime` binaries, sibling
@@ -472,41 +393,6 @@ fn current_executable() -> Option<PathBuf> {
         .map(|launch| launch.path.clone())
         .filter(|path| is_executable_file(path))
         .or_else(|| env::current_exe().ok().filter(|path| is_executable_file(path)))
-}
-
-/// Locate and canonicalize the first matching native executor binary among `bin_names` in priority
-/// order: sibling of the current executable, then strictly `<cozy_home>/sidecars/v<version>/`.
-/// Never falls back to another home's `~/.cozy` binaries or reads `COZY_NATIVE_LLM_BIN` (`cl-1379`, `cl-1380`).
-pub(crate) fn locate_binary_in_home(
-    exe_dir: Option<&Path>,
-    cozy_home: Option<&Path>,
-    bin_names: &[&str],
-) -> Result<Option<PathBuf>, NativeRefusal> {
-    if let Some(dir) = exe_dir {
-        for &bin_name in bin_names {
-            let sibling = dir.join(bin_name);
-            if is_executable_file(&sibling) {
-                if let Ok(canonical) = fs::canonicalize(&sibling) {
-                    return Ok(Some(canonical));
-                }
-            }
-        }
-    }
-
-    if let Some(root) = cozy_home {
-        let version_dir = format!("v{}", env!("CARGO_PKG_VERSION"));
-        let sidecars_dir = root.join("sidecars").join(&version_dir);
-        for &bin_name in bin_names {
-            let installed = sidecars_dir.join(bin_name);
-            if is_executable_file(&installed) {
-                if let Ok(canonical) = fs::canonicalize(&installed) {
-                    return Ok(Some(canonical));
-                }
-            }
-        }
-    }
-
-    Ok(None)
 }
 
 /// True when `path` exists, is a regular file, and carries execute permission on Unix.
@@ -546,14 +432,13 @@ mod tests {
     }
 
     #[test]
-    fn spawn_args_matches_strassen_and_llm_cli_contracts() {
+    fn spawn_args_matches_strassen_cli_contracts() {
         let socket = Path::new("/tmp/cozy-test/executor.sock");
-        let root = Path::new("/tmp/cozy-test/exec-root");
 
         let strassen = NativeExecutor::Strassen(PathBuf::from("/usr/local/bin/cozy-runtime"));
         assert!(!strassen.is_multi_call());
         assert_eq!(
-            strassen.spawn_args(socket, root),
+            strassen.spawn_args(socket),
             vec![
                 OsString::from("--connect"),
                 OsString::from("/tmp/cozy-test/executor.sock"),
@@ -564,7 +449,7 @@ mod tests {
         assert!(unified.is_multi_call());
         assert_eq!(unified.kind_str(), "cozy-runtime");
         assert_eq!(
-            unified.spawn_args(socket, root),
+            unified.spawn_args(socket),
             vec![
                 OsString::from(RUNTIME_SUBCOMMAND),
                 OsString::from("--connect"),
@@ -583,7 +468,7 @@ mod tests {
         assert!(!wasm_standalone.uses_custom_gpu_kernels());
         assert_eq!(wasm_standalone.kind_str(), "cozy-runtime-wasm");
         assert_eq!(
-            wasm_standalone.spawn_args(socket, root),
+            wasm_standalone.spawn_args(socket),
             vec![
                 OsString::from("--connect"),
                 OsString::from("/tmp/cozy-test/executor.sock"),
@@ -600,7 +485,7 @@ mod tests {
         assert!(wasm_unified.is_multi_call());
         assert!(!wasm_unified.uses_custom_gpu_kernels());
         assert_eq!(
-            wasm_unified.spawn_args(socket, root),
+            wasm_unified.spawn_args(socket),
             vec![
                 OsString::from(RUNTIME_SUBCOMMAND),
                 OsString::from("--connect"),
@@ -618,7 +503,7 @@ mod tests {
         assert!(wasm_custom_unified.uses_custom_gpu_kernels());
         assert_eq!(wasm_custom_unified.kind_str(), "cozy-wasm-gpu-worker");
         assert_eq!(
-            wasm_custom_unified.spawn_args(socket, root),
+            wasm_custom_unified.spawn_args(socket),
             vec![
                 OsString::from(WASM_GPU_WORKER_SUBCOMMAND),
                 OsString::from("--connect"),
@@ -635,23 +520,11 @@ mod tests {
         };
         assert!(wasm_custom_standalone.uses_custom_gpu_kernels());
         assert_eq!(
-            wasm_custom_standalone.spawn_args(socket, root),
+            wasm_custom_standalone.spawn_args(socket),
             vec![
                 OsString::from(ISOLATED_CUSTOM_GPU_WORKER_FLAG),
                 OsString::from("--connect"),
                 OsString::from("/tmp/cozy-test/executor.sock"),
-            ]
-        );
-
-        let llm = NativeExecutor::Llm(PathBuf::from("/usr/local/bin/cozy-llm"));
-        assert!(!llm.is_multi_call());
-        assert_eq!(
-            llm.spawn_args(socket, root),
-            vec![
-                OsString::from("--socket"),
-                OsString::from("/tmp/cozy-test/executor.sock"),
-                OsString::from("--root"),
-                OsString::from("/tmp/cozy-test/exec-root"),
             ]
         );
     }
@@ -714,89 +587,6 @@ mod tests {
     }
 
     #[test]
-    fn locate_binary_in_home_prefers_sibling_then_own_home_without_cross_home_fallback() {
-        let dir = tempfile::tempdir().unwrap();
-        let exe_dir = dir.path().join("exe");
-        let sibling_bin = exe_dir.join(LLM_BIN_NAME);
-        let cozy_home = dir.path().join("cozy-home");
-        let home_bin = cozy_home
-            .join("sidecars")
-            .join(format!("v{}", env!("CARGO_PKG_VERSION")))
-            .join(LLM_BIN_NAME);
-
-        // Nothing installed -> Ok(None).
-        assert_eq!(
-            locate_binary_in_home(Some(&exe_dir), Some(&cozy_home), &[LLM_BIN_NAME]).unwrap(),
-            None
-        );
-
-        // Only <cozy_home>/sidecars/v<ver>/ present -> canonicalized path.
-        make_fake_exec(&home_bin);
-        let home_canon = fs::canonicalize(&home_bin).unwrap();
-        assert_eq!(
-            locate_binary_in_home(Some(&exe_dir), Some(&cozy_home), &[LLM_BIN_NAME]).unwrap(),
-            Some(home_canon)
-        );
-
-        // Another home does NOT fall back to the first home's binaries.
-        let other_home = dir.path().join("other-home");
-        assert_eq!(
-            locate_binary_in_home(Some(&exe_dir), Some(&other_home), &[LLM_BIN_NAME]).unwrap(),
-            None
-        );
-
-        // Sibling of current exe takes precedence over <cozy_home>/sidecars and is canonicalized.
-        make_fake_exec(&sibling_bin);
-        let sibling_canon = fs::canonicalize(&sibling_bin).unwrap();
-        assert_eq!(
-            locate_binary_in_home(Some(&exe_dir), Some(&cozy_home), &[LLM_BIN_NAME]).unwrap(),
-            Some(sibling_canon)
-        );
-    }
-
-    #[test]
-    fn llm_binary_discovery_resolves_only_cozy_llama_and_rejects_retired_cozy_llm_alias() {
-        let dir = tempfile::tempdir().unwrap();
-        let exe_dir = dir.path().join("exe");
-        let cozy_home = dir.path().join("cozy-home");
-        let exe_llama = exe_dir.join(LLM_BIN_NAME);
-        let sidecars = cozy_home
-            .join("sidecars")
-            .join(format!("v{}", env!("CARGO_PKG_VERSION")));
-        let home_llama = sidecars.join(LLM_BIN_NAME);
-        let home_retired_alias = sidecars.join("cozy-llm");
-
-        // 1. Neither installed -> None.
-        assert_eq!(
-            locate_binary_in_home(Some(&exe_dir), Some(&cozy_home), LLM_BIN_CANDIDATES).unwrap(),
-            None
-        );
-
-        // 2. Retired `cozy-llm` alias alone is ignored (`cr-361`).
-        make_fake_exec(&home_retired_alias);
-        assert_eq!(
-            locate_binary_in_home(Some(&exe_dir), Some(&cozy_home), LLM_BIN_CANDIDATES).unwrap(),
-            None
-        );
-
-        // 3. `cozy-llama` in <cozy_home>/sidecars/v<ver>/ resolves cleanly.
-        make_fake_exec(&home_llama);
-        let home_llama_canon = fs::canonicalize(&home_llama).unwrap();
-        assert_eq!(
-            locate_binary_in_home(Some(&exe_dir), Some(&cozy_home), LLM_BIN_CANDIDATES).unwrap(),
-            Some(home_llama_canon)
-        );
-
-        // 4. Sibling `cozy-llama` in exe_dir takes precedence over sidecars dir.
-        make_fake_exec(&exe_llama);
-        let exe_llama_canon = fs::canonicalize(&exe_llama).unwrap();
-        assert_eq!(
-            locate_binary_in_home(Some(&exe_dir), Some(&cozy_home), LLM_BIN_CANDIDATES).unwrap(),
-            Some(exe_llama_canon)
-        );
-    }
-
-    #[test]
     fn status_executor_backend_always_reports_strassen() {
         assert_eq!(status_executor_backend(), "strassen");
     }
@@ -807,7 +597,6 @@ mod tests {
         let exe_dir = dir.path().join("exe");
         let fake_cozy = exe_dir.join("cozy");
         let socket = Path::new("/tmp/cozy-test/executor.sock");
-        let root = Path::new("/tmp/cozy-test/exec-root");
 
         // 1. Without multi-call executable -> Ok(None).
         assert_eq!(locate_embedded_runtime(None).unwrap(), None);
@@ -824,7 +613,7 @@ mod tests {
         assert_eq!(exec, NativeExecutor::StrassenMultiCall(cozy_canon.clone()));
         assert_eq!(exec.binary(), cozy_canon.as_path());
         assert_eq!(
-            exec.spawn_args(socket, root),
+            exec.spawn_args(socket),
             vec![
                 OsString::from(RUNTIME_SUBCOMMAND),
                 OsString::from("--connect"),
@@ -867,7 +656,6 @@ mod tests {
     #[test]
     fn discovery_always_selects_native_or_refuses_loudly() {
         let cozy = PathBuf::from("/opt/cozy/bin/cozy");
-        let llm = PathBuf::from("/opt/cozy/bin/cozy-llama");
 
         let flux2_manifest = api::builtins::find("_/flux-2").unwrap().interface_value();
         let anima_manifest = api::builtins::find("_/anima").unwrap().interface_value();
@@ -880,10 +668,9 @@ mod tests {
             "cozy": ">=99.0.0"
         });
 
-        // 1. Unified multi-call `cozy` + `cozy-llama` routes by manifest `family`.
+        // 1. Unified multi-call `cozy` routes by manifest `family`; LLM packages refuse early.
         let unified = NativeDiscovery {
             runtime_bin: Ok(Some(ResolvedRuntime::multi_call(cozy.clone()))),
-            llm_bin: Ok(Some(llm.clone())),
         };
         assert_eq!(
             unified.select_for_manifest("_/flux-2", &flux2_manifest).unwrap(),
@@ -898,8 +685,8 @@ mod tests {
             NativeExecutor::StrassenMultiCall(cozy.clone())
         );
         assert_eq!(
-            unified.select_for_manifest("_/qwen3", &qwen3_manifest).unwrap(),
-            NativeExecutor::Llm(llm.clone())
+            unified.select_for_manifest("_/qwen3", &qwen3_manifest).unwrap_err().code,
+            api::error::LlmUnavailable::CODE
         );
         assert_eq!(
             unified.select_for_manifest("acme/legacy-python", &legacy_manifest).unwrap_err().code,
@@ -915,30 +702,14 @@ mod tests {
         );
 
         // 2. Missing native binaries refuse loudly (never fall back to Python/uv).
-        let missing = NativeDiscovery {
-            runtime_bin: Ok(None),
-            llm_bin: Ok(None),
-        };
+        let missing = NativeDiscovery { runtime_bin: Ok(None) };
         assert_eq!(
             missing.select_for_manifest("_/flux-2", &flux2_manifest).unwrap_err().code,
             "native_executor_missing"
         );
         assert_eq!(
             missing.select_for_manifest("_/qwen3", &qwen3_manifest).unwrap_err().code,
-            "native_executor_missing"
-        );
-
-        // 3. Invalid explicit LLM override MUST refuse loudly.
-        let bad_override = NativeDiscovery {
-            runtime_bin: Ok(None),
-            llm_bin: Err(NativeRefusal {
-                code: "native_executor_config_invalid",
-                detail: "bad override".into(),
-            }),
-        };
-        assert_eq!(
-            bad_override.select_for_manifest("_/qwen3", &qwen3_manifest).unwrap_err().code,
-            "native_executor_config_invalid"
+            api::error::LlmUnavailable::CODE
         );
     }
 
@@ -1405,7 +1176,6 @@ mod tests {
             cgroup_namespace: None,
             ephemeral_logs: false,
             sidecar_dir: None,
-            llm_bin: None,
         };
         let launcher = ChildLauncher::new().unwrap();
         let mut saw_birth = false;
@@ -1876,9 +1646,7 @@ mod tests {
             .expect("2-GPU pool init");
 
         let fake_runtime = dir.path().join("cozy-runtime");
-        let fake_llm = dir.path().join("cozy-llama");
         make_fake_exec(&fake_runtime);
-        make_fake_exec(&fake_llm);
 
         // Publish real `_/minimax-h3` under `NativeExecutor::Strassen`.
         // Static JSON `sequence_parallel.degrees` claims are removed and ignored; Engine keeps
@@ -1930,14 +1698,10 @@ mod tests {
         assert_eq!(pool.degree_for(ltx_gen_entry, Some(&ltx_held.record), 0), 1);
         assert_eq!(pool.widths(ltx_gen_entry, &ltx_held.record, 0), vec![1]);
 
-        // Even non-Strassen records stay single-GPU without runtime-advertised capabilities,
-        // while `NativeExecutor::Llm` preserves `supports_multi_gpu_group() == true`.
+        // Even non-Strassen records stay single-GPU without runtime-advertised capabilities.
         let mut multi_gpu_record = h3_held.record.clone();
         multi_gpu_record.native_executor = None;
         assert_eq!(pool.degree_for(upscale_entry, Some(&multi_gpu_record), 0), 1);
         assert_eq!(pool.widths(upscale_entry, &multi_gpu_record, 0), vec![1]);
-        multi_gpu_record.native_executor = Some(NativeExecutor::Llm(fake_llm));
-        assert!(multi_gpu_record.supports_multi_gpu_group());
-        assert_eq!(pool.degree_for(upscale_entry, Some(&multi_gpu_record), 0), 1);
     }
 }
