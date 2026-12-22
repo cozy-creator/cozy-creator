@@ -93,17 +93,20 @@ fn normalize_lookup_key(raw: &str) -> String {
 }
 
 /// Registry mapping canonical [`ModelSpec::id`], `spec.family`, short family slugs, and aliases
-/// to [`ErasedModelPlugin`] instances (`cr-402` S6, `cr-406`).
+/// to [`ErasedModelPlugin`] instances (`cr-402` S6, `cr-406`) alongside `#[entrypoint]`
+/// [`strassen::author::OperationRegistry`] registrations (`cr-444` Spec #1).
 #[derive(Default)]
 pub struct PluginRegistry {
     by_canonical_id: BTreeMap<&'static str, Arc<dyn ErasedModelPlugin>>,
     lookup: BTreeMap<String, &'static str>,
+    operations: strassen::author::OperationRegistry,
 }
 
 impl std::fmt::Debug for PluginRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PluginRegistry")
             .field("ids", &self.by_canonical_id.keys().collect::<Vec<_>>())
+            .field("operations", &self.operations)
             .finish()
     }
 }
@@ -269,6 +272,29 @@ impl PluginRegistry {
             .collect();
         out.sort_by_key(|spec| spec.id);
         out
+    }
+
+    /// Register a `#[entrypoint]` operation (`cr-444` Spec #1) so one declaration feeds BOTH
+    /// `describe()` discovery AND sealed runtime dispatch.
+    pub fn register_operation(
+        &mut self,
+        reg: &'static strassen::author::OperationRegistration,
+    ) -> std::result::Result<(), PluginHostError> {
+        self.operations
+            .register(reg)
+            .map_err(|e| PluginHostError::Model(ModelError::Execution(e.to_string())))
+    }
+
+    /// Borrow the unified [`strassen::author::OperationRegistry`].
+    #[inline]
+    pub fn operations(&self) -> &strassen::author::OperationRegistry {
+        &self.operations
+    }
+
+    /// Mutably borrow the unified [`strassen::author::OperationRegistry`].
+    #[inline]
+    pub fn operations_mut(&mut self) -> &mut strassen::author::OperationRegistry {
+        &mut self.operations
     }
 
     /// Validate a `cozy.package/1` interface document against a registered plugin's [`ModelSpec`]
@@ -2450,15 +2476,20 @@ impl PluginHost {
                 native_te_cache: Some(&native_te_cache),
             };
             let lora_loader = HostLoraLoader;
+            let request_id = run_ctx.request_id().to_owned();
             let invoke_meta = strassen_model::InvokeMeta {
                 variant_name: bind.variant_name.to_owned(),
                 vram_cap_bytes: load_ctx.vram_cap_bytes,
                 invoke_unbound: bind.invoke_unbound.clone(),
+                request_id: Some(request_id.clone()),
+                operation_package: Some(spec.id.to_owned()),
+                operation_name: Some(call.invocation.entrypoint.clone()),
             };
             let work_dir = run_ctx.create_work_dir()?;
 
-            let request_id = run_ctx.request_id().to_owned();
             let cancel_token = run_ctx.cancel_token();
+            let child_dispatcher = run_ctx.child_dispatcher().cloned();
+            let wait_permit = run_ctx.wait_permit().cloned();
             let yield_gate = crate::server::active_yield_gate(&request_id);
 
             let run_warnings: Vec<Value>;
@@ -2514,6 +2545,12 @@ impl PluginHost {
                 .with_invoke_meta(invoke_meta);
                 if let Some(pg) = active_pg {
                     plugin_ctx = plugin_ctx.with_ulysses(UlyssesContext::new(pg));
+                }
+                if let Some(dispatcher) = child_dispatcher {
+                    plugin_ctx = plugin_ctx.with_child_dispatcher(dispatcher);
+                }
+                if let Some(permit) = wait_permit {
+                    plugin_ctx = plugin_ctx.with_wait_permit(permit);
                 }
 
                 let run_res = plugin.run_prepared(&mut plugin_ctx, call.invocation);

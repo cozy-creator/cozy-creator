@@ -29,15 +29,52 @@ mod v1;
 
 pub mod author;
 pub mod exec;
+pub mod prelude;
 pub mod toolkit;
+
+#[doc(hidden)]
+pub use author::facade::__bindings_private;
 pub use author::{
-    AuthorError, AuthorResult, ComputeHost, DiffusionRunConfig, LocalComputeHost,
-    MemoryWeightResolver, Net, Request, RequestSpec, Tiled2dConfig, Value, WeightMeta,
-    WeightResolver, WeightSlot, run_diffusion_loop, run_tiled_2d,
+    AdapterOverlay, Approx, Attn, AuthorError, AuthorResult, AuthorSession, Bias, Branches,
+    Buckets, CancelToken, Causal, CheckpointMount, CheckpointWeightStore, Child, ChildByteGrant,
+    ChildDispatcher, ChildWaitPermit, Children, CompiledForward, ComputeHost, ContractBuilder,
+    ContractWeight, DiffusionRunConfig, ExecReceipt, FfnAct, FitMismatch, FitReport, GateMode,
+    Grid, Guidance, Guided, HostTensor, Index, Interval, LocalComputeHost, MemoryWeightResolver,
+    Mod, Moe, MoeKeys, NdRope, NdRopeTables, Net, NoiseKey, NoiseSpec, NoiseStream, Norm, NormKind,
+    NormWeight, NtkByParts, Operation, Ops, PendingChild, PermitReleaseGuard, Prediction,
+    PredictionKind, Preds, Request, RequestSpec, Rng, RopeAxisSpec, RopeLayout, Router,
+    RouterScore, Rows, Sampler, SamplerKind, SegKind, Seq, SeqLayout, SeqSegSpec,
+    SharedChildWaitPermit, SigmaSpace, Step, StepInfo, TargetInfo, Tiled2dConfig, TimeEmbed,
+    TimeEmbedOrder, Truncation, Value, WEIGHT_CONTRACT_SCHEMA_VERSION, WeightContract, WeightMeta,
+    WeightResolver, WeightSlot, check_header_fit, check_lora_fit, checked_max_abs_diff_f32,
+    checked_max_abs_diff_tensors, default_quantizable, derive_weight_contract_from_graphs,
+    run_diffusion_loop, run_tiled_2d,
 };
+#[doc(hidden)]
+pub use cozy_plugin_spec;
+
+/// Hidden macro-support re-exports used exclusively by `#[entrypoint]` and `#[derive(ModelInputs)]`
+/// expansions so external packages compile with only `--extern strassen` and `use strassen::prelude::*;`.
+#[doc(hidden)]
+pub mod __private {
+    pub use cozy_plugin_spec;
+    pub use serde;
+    pub use serde_json;
+
+    pub use crate::author::registry::{
+        DispatchToken, FallbackInputDecode, FallbackOutputSchema, FallbackPayloadSchema,
+        InputDecodeProbe, KnownOutputSchema, ModelInputsInputDecode, ModelInputsPayloadSchema,
+        OperationRegistration, OutputSchemaProbe, PayloadSchemaProbe, PrimitivePayloadSchema,
+        UnitInputDecode, fnv1a_entrypoint_hash,
+    };
+}
+
 pub use exec::{
-    CompiledPlan, CudaExecBackend, ExecTarget, GraphBuilder, HardwareBudget, LiveBackendConfig,
-    LiveBackendStats, LiveExecBackend, OomStepDownRunner, OpGraph, PlanLadder, ResidencyMode,
+    BakedWeightCache, BakedWeightCacheStats, BakedWeightKey, BoundExecOutput, BoundOutputValue,
+    CompiledPlan, CudaExecBackend, DenseLoraGpuBakeHook, DenseWeightSpec, EngineDenseLoraGpuBaker,
+    ExecInput, ExecOutputBinding, ExecTarget, GraphBuilder, HardwareBudget, LiveBackendConfig,
+    LiveBackendStats, OomStepDownRunner, OpGraph, PinnedDmaConfig, PlanLadder, ResidencyMode,
+    SliceUndoRegion, StateSlot, StateSlotId, TapSink, execute_plan_with_bindings,
 };
 pub use toolkit::{
     VMM_PAGE_GRANULARITY_BYTES, diffusion, graph_cache, noise, quant_cache, round_up_vmm_page,
@@ -48,9 +85,7 @@ pub use v1::{
 };
 
 pub use crate::ctx::StepCtx;
-pub use crate::custom_kernel::{
-    CustomKernelFormat, CustomKernelModule, KernelArg, LaunchConfig,
-};
+pub use crate::custom_kernel::{CustomKernelFormat, CustomKernelModule, KernelArg, LaunchConfig};
 pub use crate::engine::{Engine, EngineConfig};
 pub use crate::graph::{RegimeStepGraphCache, StepGraph, StepGraphStats, io_tensors_sig};
 pub use crate::internal::kernels::{QuantLane, SmArch};
@@ -63,45 +98,6 @@ pub use crate::yield_gate::{
     StepYieldGangGuard, StepYieldGate, StepYieldLoopGuard, StepYieldStats, YieldHandle,
     YieldWaitOutcome,
 };
-
-/// Convenient prelude of core `strassen` types and traits.
-pub mod prelude {
-    pub use crate::adapter::{
-        AttentionPolicy, InferenceProfile, LokrFactor, LokrLayer, LokrSpec, LoraSet, QuantPolicy,
-        SafetensorsArchive, SafetensorsTensorView, apply_lokr_delta,
-    };
-    pub use crate::chunking::{ChunkBudget, StripePlan};
-    pub use crate::ctx::{Scope, StepCtx};
-    pub use crate::custom_kernel::{
-        CustomKernelFormat, CustomKernelModule, KernelArg, LaunchConfig,
-    };
-    pub use crate::dist::{SequenceShard, UlyssesScratch};
-    pub use crate::engine::{Engine, EngineConfig};
-    pub use crate::graph::{RegimeStepGraphCache, StepGraph, StepGraphStats, io_tensors_sig};
-    pub use crate::internal::kernels::{QuantLane, SmArch};
-    pub use crate::model::RunCallbacks;
-    pub use crate::nn::{PrefixKvCache, PrefixKvCacheSpec, PrefixKvPlacement};
-    pub use crate::tensor::{DType, Layout, Tensor};
-    pub use crate::toolkit::diffusion::{
-        CfgArgs, DiffusionSolver, DpmPlusPlus2M, Euler, EulerAncestral, FlashSampler,
-        FlowMatchEuler, FlowMatchShift, PredictionKind, SchedulerSpec, SdxlSigmaSpacing, ShiftLaw,
-        SigmaScheduleSpec, SolverKind, TimestepSchedule, UniPc, cfg_blend_f32,
-        cfg_blend_f32_or_bf16, img2img_init, sinusoidal_timestep_embedding,
-    };
-    pub use crate::toolkit::graph_cache::{
-        ExecutionRegime, GraphKey as StructuralGraphKey, RefSegmentMeta, TensorSig,
-    };
-    pub use crate::toolkit::noise::Noise;
-    pub use crate::toolkit::{VMM_PAGE_GRANULARITY_BYTES, round_up_vmm_page};
-    pub use crate::weights::{
-        PinnedModule, SideFileTable, StreamedBlocks, TensorNeedSet, WeightLoader, WeightManifest,
-    };
-    pub use crate::yield_gate::{
-        StepYieldGangGuard, StepYieldGate, StepYieldLoopGuard, StepYieldStats, YieldHandle,
-        YieldWaitOutcome,
-    };
-    pub use crate::{Error, Result};
-}
 
 /// Internal low-level runtime, FFI, and v0 compatibility modules.
 ///
@@ -133,21 +129,25 @@ pub mod internal {
 pub(crate) use crate::internal::metal_ffi;
 #[cfg(feature = "cuda")]
 pub(crate) use crate::internal::{cuda_errors, cuda_ffi, nccl_ffi};
-pub(crate) use crate::internal::{graph as raw_graph, ops, tensor as raw_tensor, weights as raw_weights};
+pub(crate) use crate::internal::{
+    graph as raw_graph, ops, tensor as raw_tensor, weights as raw_weights,
+};
 
 /// Model declarations, shape metadata and lightweight diagnostics.
 pub mod models {
     pub use crate::internal::models::{
         BlockGroupKind, BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
     };
-    pub use crate::internal::tensor::{LatentStats, read_peak_host_rss_bytes, summarize_bf16_latent};
+    pub use crate::internal::tensor::{
+        LatentStats, read_peak_host_rss_bytes, summarize_bf16_latent,
+    };
 }
 
 /// Kernel selection for model declarations. Raw dispatch stays private to the runtime.
 pub mod kernels {
+    pub(crate) use crate::internal::kernels::*;
     pub use crate::internal::kernels::{BlockKernelOp, QuantLane, SmArch};
     pub use crate::internal::ops::{AttnBackend, BenchWeightLane};
-    pub(crate) use crate::internal::kernels::*;
 }
 
 /// Tokenization shared by model loaders and text encoders.

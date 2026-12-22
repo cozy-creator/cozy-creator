@@ -15,6 +15,7 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 mod cli;
+pub mod child_dispatch;
 mod describe;
 pub mod gpu_residency;
 pub mod host_binding;
@@ -31,6 +32,11 @@ pub mod ulysses_runtime;
 pub mod warm_cache;
 pub mod worker_state;
 
+pub use child_dispatch::{
+    DEFAULT_IPC_MAX_IN_FLIGHT_CHILDREN, GpuReleaseResponse, IpcChildDispatcher,
+    IpcGpuReleasePermit, SERVING_ENVELOPE_MARKER, parse_gpu_reacquire_answer,
+    parse_gpu_release_answer,
+};
 pub use cli::{
     MULTI_CALL_SUBCOMMAND, WASM_GPU_WORKER_SUBCOMMAND, run_from_args,
     run_wasm_gpu_worker_from_args,

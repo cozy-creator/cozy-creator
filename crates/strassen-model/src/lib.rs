@@ -13,8 +13,10 @@
 #![deny(unreachable_pub)]
 
 pub mod adapters;
+pub mod author_host;
 pub mod ctx;
 pub mod denoise;
+pub mod diffusion;
 pub mod error;
 pub mod geometry;
 pub mod media;
@@ -28,6 +30,7 @@ pub mod text_encoder;
 pub mod vram;
 pub mod weights;
 pub use crate::adapters::{AdapterStackCache, load_peft_lora_from_checkpoint};
+pub use crate::author_host::HostAuthorSession;
 pub use crate::text_encoder::{ChatTemplate, encode_text_bf16};
 pub use crate::weights::{open_component_loader, load_checkpoint_tokenizer};
 
@@ -40,6 +43,19 @@ pub use crate::ctx::{
     RunArtifactMeta, RunCtx, RunProgressSink, UlyssesContext, VramReliever,
 };
 pub use crate::denoise::{DenoiseConfig, DenoiseLoop, DenoiseStats, DenoiseStep, DenoiseStepOutput, SlotPool};
+pub use crate::diffusion::{
+    DecodedImagePixels, DecodedRgbTapView, FloatTapView, ImageTaps, PreparedReferenceImage,
+    ReferenceFitMode, ReferencePrepSpec, STAGE_DECODING, STAGE_DENOISING, STAGE_ENCODING_PROMPT,
+    STAGE_LOADING_TEXT_ENCODER, StagedPromptEncoding, StandardDiffusionTaps, SupportedPolicies,
+    TAP_DECODED_RGB, TAP_FINAL_LATENT, TAP_INIT_NOISE, TAP_PROMPT_EMBEDS,
+    check_step_yield_and_cancel, compute_aspect_snapped_size, emit_standard_diffusion_taps,
+    encode_image_artifact, encode_prompt_pair_with_stages, encode_prompt_with_stages,
+    enter_sampler_yield_scope, init_latent_noise_bf16_f32, init_latent_noise_f32,
+    planar_f32_neg1_pos1_to_rgb8, planar_f32_neg1_pos1_to_rgba8, planar_f32_zero_one_to_rgb8,
+    prepare_reference_image, prepare_reference_pixels, rgb_bytes_to_planar_f32_neg1_pos1,
+    rgb_bytes_to_planar_f32_zero_one, rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1,
+    rgba_bytes_to_planar_f32_neg1_pos1, validate_author_request_policy, validate_quant_policy,
+};
 pub use crate::error::{ModelError, Result};
 pub use crate::geometry::{CanvasSizeSpec, apply_primary_edit_frame_rgb};
 pub use crate::media::{DeferredStagedMedia, collect_prompt_and_direct_refs, decode_staged_image_rgb};
@@ -67,6 +83,7 @@ pub use crate::weights::{
 
 #[cfg(test)]
 mod tests {
+    mod request_cancel;
     use std::sync::Arc;
     use std::thread;
 

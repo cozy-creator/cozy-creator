@@ -721,7 +721,7 @@ pub(crate) struct GraphSlotTable {
 #[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
 impl GraphSlotTable {
     pub(crate) fn new(max_slots: usize) -> Self {
-        let cap = max_slots.max(1);
+        let cap = max_slots;
         Self { capacity: cap, tick: 0, next_gen: 1, free_slots: (0..cap).rev().collect(), slot_gens: vec![0; cap], entries: HashMap::with_capacity(cap), lru_evictions: 0, dead_reclaimed: 0 }
     }
 
@@ -6648,19 +6648,36 @@ impl CudaEngineInner {
     /// Assign or retrieve a bounded-LRU `CUgraphExec` slot lease for
     /// `(slot_namespace, block_id, phase_id, seg_idx, structural_fp)`, tearing down any
     /// dead-owner or LRU-evicted `CUgraphExec` handles cleanly on GPU before reuse.
+    ///
+    /// Classifies clean pre-launch slot-table exhaustion as `RecoverableCapture`, while slot
+    /// collisions, `sync_compute_stream()` failures, sticky device faults, and cancellation are
+    /// always `Fatal` (`cr-444` P0-5, `review-5400-exec` S7).
     pub(crate) fn graph_slot_for(
         &self,
         key: GraphSlotKey,
         caller_owner: &Weak<()>,
         hard_protected: &[usize],
         preferred_protected: &[usize],
-    ) -> Result<GraphSlotLease> {
+    ) -> std::result::Result<GraphSlotLease, CaptureSegmentError> {
         let (lease, evicted) = {
             let mut slots = self.graph_slots.lock().unwrap_or_else(|e| e.into_inner());
-            slots.resolve_with_evictions(key, caller_owner, hard_protected, preferred_protected)?
+            slots
+                .resolve_with_evictions(key, caller_owner, hard_protected, preferred_protected)
+                .map_err(|err| {
+                    let recoverable = matches!(
+                        &err,
+                        Error::Schedule(msg) if msg.contains("exceeded Engine max_graph_slots")
+                    );
+                    if recoverable {
+                        CaptureSegmentError::RecoverableCapture(err)
+                    } else {
+                        CaptureSegmentError::Fatal(err)
+                    }
+                })?
         };
         if !evicted.is_empty() {
-            self.sync_compute_stream()?;
+            self.sync_compute_stream()
+                .map_err(CaptureSegmentError::Fatal)?;
             let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.destroy_block_graph_slots(&evicted);
         }
@@ -6703,11 +6720,13 @@ impl CudaEngineInner {
         };
         if let Err((err, recoverable)) = res {
             drop(cap_guard);
-            return Err(if recoverable {
-                CaptureSegmentError::RecoverableCapture(err)
-            } else {
-                CaptureSegmentError::Fatal(err)
-            });
+            return Err(
+                if recoverable && !err.is_device_fault() && !matches!(err, Error::Cancelled) {
+                    CaptureSegmentError::RecoverableCapture(err)
+                } else {
+                    CaptureSegmentError::Fatal(err)
+                },
+            );
         }
         self.capturing.store(true, Ordering::Release);
         Ok(cap_guard)
@@ -6735,21 +6754,25 @@ impl CudaEngineInner {
         let graph = match graph_res {
             Ok(g) => g,
             Err((err, recoverable)) => {
-                return Err(if recoverable {
-                    CaptureSegmentError::RecoverableCapture(err)
-                } else {
-                    CaptureSegmentError::Fatal(err)
-                });
+                return Err(
+                    if recoverable && !err.is_device_fault() && !matches!(err, Error::Cancelled) {
+                        CaptureSegmentError::RecoverableCapture(err)
+                    } else {
+                        CaptureSegmentError::Fatal(err)
+                    },
+                );
             }
         };
         let exec = match graph.instantiate_with_reclaim() {
             Ok(e) => e,
             Err((err, recoverable)) => {
-                return Err(if recoverable {
-                    CaptureSegmentError::RecoverableCapture(err)
-                } else {
-                    CaptureSegmentError::Fatal(err)
-                });
+                return Err(
+                    if recoverable && !err.is_device_fault() && !matches!(err, Error::Cancelled) {
+                        CaptureSegmentError::RecoverableCapture(err)
+                    } else {
+                        CaptureSegmentError::Fatal(err)
+                    },
+                );
             }
         };
         {
@@ -7096,6 +7119,74 @@ impl ProcessGroup {
         UlyssesPlan::new(self.world_size, seq_len, num_heads, head_dim)
     }
 
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_ulysses_workspace_locked(
+        &self,
+        engine: &Arc<Engine>,
+        cuda: &CudaEngineInner,
+        rt: &CudaBlockGraphRuntime,
+        rank_state: &mut RankState,
+        global_seq_q: usize,
+        global_seq_kv: usize,
+        num_heads: usize,
+        head_dim: usize,
+    ) -> Result<usize> {
+        let key = (global_seq_q, global_seq_kv, num_heads, head_dim, 2usize);
+        if rank_state.engine.as_ref().is_none_or(|prev| !Arc::ptr_eq(prev, engine)) {
+            rank_state.engine = Some(Arc::clone(engine));
+        }
+        if rank_state.comm_stream.is_none() {
+            rank_state.comm_stream = Some(RankCommStream {
+                stream: rt.create_non_blocking_stream()?,
+                inputs_ready: rt.create_sync_event()?,
+                all_done: rt.create_sync_event()?,
+            });
+        }
+        let comm_stream_handle = rank_state.comm_stream.as_ref().expect("initialized above").stream.handle();
+        if let Some(pos) = rank_state.workspaces.iter().position(|(k, _)| *k == key) {
+            if pos + 1 < rank_state.workspaces.len() {
+                let entry = rank_state.workspaces.remove(pos);
+                rank_state.workspaces.push(entry);
+            }
+            return Ok(rank_state.workspaces.len() - 1);
+        }
+        if rank_state.workspaces.len() >= MAX_CACHED_ULYSSES_WORKSPACES {
+            rank_state.workspaces.remove(0);
+        }
+        let cross_plan = UlyssesCrossPlan::new(self.world_size, global_seq_q, global_seq_kv, num_heads, head_dim)?;
+        let ws = UlyssesRankWorkspace::new_cross_with_comm_stream(rt, cross_plan, self.rank, 2, Some(comm_stream_handle))?;
+        cuda.driver.synchronize_stream(comm_stream_handle)?;
+        ws.prepare_cudnn_sdpa_bf16(cuda.ops());
+        rank_state.workspaces.push((key, ws));
+        Ok(rank_state.workspaces.len() - 1)
+    }
+
+    /// Pre-allocate and cache the NCCL All-to-All [`UlyssesRankWorkspace`] during `prepare()`
+    /// so `strassen::exec::LiveExecBackend` allocates 0 device bytes after `Ready`.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn prepare_ulysses_workspace(
+        &self,
+        engine: &Arc<Engine>,
+        global_seq_q: usize,
+        global_seq_kv: usize,
+        num_heads: usize,
+        head_dim: usize,
+    ) -> Result<()> {
+        if !self.is_distributed() {
+            return Ok(());
+        }
+        let cuda = engine.cuda_inner()?;
+        let _ctx_guard = cuda.driver.push_context(cuda.context)?;
+        let (clique, _comm) = self.live_clique_and_comm()?;
+        let rt = cuda.runtime.try_lock().map_err(|_| {
+            Error::Schedule("cannot prepare Ulysses NCCL workspace while CUDA graph capture holds runtime lock".into())
+        })?;
+        let mut rank_state = clique.rank_state.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.ensure_ulysses_workspace_locked(engine, cuda, &rt, &mut rank_state, global_seq_q, global_seq_kv, num_heads, head_dim)?;
+        Ok(())
+    }
+
     /// Build a validated unequal-length [`UlyssesCrossPlan`] for global query length `seq_q`,
     /// global key/value length `seq_kv`, total attention heads `num_heads`, and `head_dim`.
     pub fn ulysses_cross_plan(
@@ -7134,69 +7225,16 @@ impl ProcessGroup {
         let cuda = engine.cuda_inner()?;
         let _ctx_guard = cuda.driver.push_context(cuda.context)?;
         let (clique, comm) = self.live_clique_and_comm()?;
-        let key = (global_seq_q, global_seq_kv, num_heads, head_dim, 2usize);
         let rt = cuda.runtime.try_lock().map_err(|_| {
             Error::Schedule(
                 "cannot execute Ulysses NCCL All-to-All while CUDA graph capture holds runtime lock"
                     .into(),
             )
         })?;
-        let mut rank_state = clique
-            .rank_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if rank_state
-            .engine
-            .as_ref()
-            .is_none_or(|prev| !Arc::ptr_eq(prev, engine))
-        {
-            rank_state.engine = Some(Arc::clone(engine));
-        }
-        if rank_state.comm_stream.is_none() {
-            rank_state.comm_stream = Some(RankCommStream {
-                stream: rt.create_non_blocking_stream()?,
-                inputs_ready: rt.create_sync_event()?,
-                all_done: rt.create_sync_event()?,
-            });
-        }
-        let comm_stream_handle = rank_state
-            .comm_stream
-            .as_ref()
-            .expect("initialized above")
-            .stream
-            .handle();
-        let ws_idx = if let Some(pos) = rank_state.workspaces.iter().position(|(k, _)| *k == key) {
-            if pos + 1 < rank_state.workspaces.len() {
-                let entry = rank_state.workspaces.remove(pos);
-                rank_state.workspaces.push(entry);
-            }
-            rank_state.workspaces.len() - 1
-        } else {
-            if rank_state.workspaces.len() >= MAX_CACHED_ULYSSES_WORKSPACES {
-                rank_state.workspaces.remove(0);
-            }
-            let cross_plan = UlyssesCrossPlan::new(
-                self.world_size,
-                global_seq_q,
-                global_seq_kv,
-                num_heads,
-                head_dim,
-            )?;
-            let ws = UlyssesRankWorkspace::new_cross_with_comm_stream(
-                &rt,
-                cross_plan,
-                self.rank,
-                2,
-                Some(comm_stream_handle),
-            )?;
-            // Drain any in-flight NCCL work on `comm_stream` before building new cuDNN SDPA plans
-            // so sidecar plan-finalization locks can never deadlock against a peer rank still
-            // executing an earlier pipelined exchange.
-            cuda.driver.synchronize_stream(comm_stream_handle)?;
-            ws.prepare_cudnn_sdpa_bf16(cuda.ops());
-            rank_state.workspaces.push((key, ws));
-            rank_state.workspaces.len() - 1
-        };
+        let mut rank_state = clique.rank_state.lock().unwrap_or_else(|e| e.into_inner());
+        let ws_idx = self.ensure_ulysses_workspace_locked(
+            engine, cuda, &rt, &mut rank_state, global_seq_q, global_seq_kv, num_heads, head_dim,
+        )?;
         let (_, ref ws) = rank_state.workspaces[ws_idx];
         let t0 = (self.rank == 0).then(std::time::Instant::now);
         let res = ws.ulysses_execute_with_local_sdpa(

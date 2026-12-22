@@ -12,6 +12,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::exec::ulysses::UlyssesRankConfig;
 pub use crate::tensor::{DType, Layout};
 
 /// Scoped value handle local to one [`OpGraph`].
@@ -174,6 +175,8 @@ pub enum GraphError {
     },
     #[error("empty precision intersection on field '{field}': no kernel can satisfy both constraints")]
     EmptyPrecisionIntersection { field: &'static str },
+    #[error("invalid Ulysses rank config: rank={rank} for world_size={world_size}")]
+    InvalidUlyssesRank { rank: usize, world_size: usize },
     #[error("deferred graph builder errors ({count}): {summary}")]
     DeferredErrors { count: usize, summary: String },
 }
@@ -301,6 +304,106 @@ impl WeightEncoding {
             Self::GgmlQ4K => WeightFidelity::GgmlQ4K,
         }
     }
+
+    /// `bf16`, `f16` or `f32`: one stored element per logical element.
+    #[inline]
+    pub const fn is_dense(self) -> bool {
+        matches!(self, Self::Bf16 | Self::F16 | Self::F32)
+    }
+
+    /// Device layout of a quantized `[n, k]` linear weight, the `cozytensors` parts its GEMM reads:
+    /// `Int8` is `int8.convrot` (rotation 256) and `Fp8` is `fp8.rowwise` (E4M3), each `weight`
+    /// `[n, k]` plus an F32 `scale` per row; `NvFp4` is `weight` `[n, k/2]`, E4M3 `scale`
+    /// `[n, k/16]` and F32 `scale_2`. `None` for other encodings or a shape that is not `[n, k]`.
+    pub fn quant_layout(self, shape: &[usize]) -> Option<QuantLayout> {
+        let &[n, k] = shape else { return None };
+        let (n, k) = (n as u64, k as u64);
+        let sizes = match self {
+            Self::Int8 | Self::Fp8 => [("weight", n.checked_mul(k)), ("scale", n.checked_mul(4))],
+            Self::NvFp4 => [
+                ("weight", n.checked_mul(k.div_ceil(2))),
+                ("scale", n.checked_mul(k.div_ceil(16))),
+            ],
+            _ => return None,
+        };
+        let tail = (self == Self::NvFp4).then_some(("scale_2", Some(4)));
+        let mut layout = QuantLayout {
+            parts: [QuantPart::default(); 3],
+            count: 0,
+            bytes: 0,
+        };
+        for (role, bytes) in sizes.into_iter().chain(tail) {
+            let offset = layout.bytes.checked_next_multiple_of(QUANT_PART_ALIGN)?;
+            let bytes = bytes?;
+            layout.parts[layout.count] = QuantPart {
+                role,
+                offset,
+                bytes,
+            };
+            layout.count += 1;
+            layout.bytes = offset.checked_add(bytes)?;
+        }
+        layout.bytes = layout.bytes.checked_next_multiple_of(QUANT_PART_ALIGN)?;
+        Some(layout)
+    }
+
+    /// Device bytes of a weight of `shape`: dense elements, GGML blocks, or a [`QuantLayout`].
+    pub fn device_bytes(self, shape: &[usize]) -> Option<u64> {
+        let numel = shape
+            .iter()
+            .try_fold(1u64, |acc, &d| acc.checked_mul(d as u64))?;
+        match self {
+            Self::F32 => numel.checked_mul(4),
+            Self::Bf16 | Self::F16 => numel.checked_mul(2),
+            Self::Int8 | Self::Fp8 | Self::NvFp4 => self.quant_layout(shape).map(|l| l.bytes),
+            Self::GgmlQ8_0 => numel.div_ceil(32).checked_mul(34),
+            Self::GgmlQ4K => numel.div_ceil(256).checked_mul(144),
+        }
+    }
+}
+
+/// Alignment of every part, and of the total, in a quantized weight's device buffer.
+pub const QUANT_PART_ALIGN: u64 = 256;
+
+/// One part of a quantized weight in its device buffer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QuantPart {
+    pub role: &'static str,
+    pub offset: u64,
+    pub bytes: u64,
+}
+
+/// Packed device layout of a quantized linear weight ([`WeightEncoding::quant_layout`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuantLayout {
+    parts: [QuantPart; 3],
+    count: usize,
+    /// Buffer length, a multiple of [`QUANT_PART_ALIGN`].
+    pub bytes: u64,
+}
+
+impl QuantLayout {
+    pub fn parts(&self) -> &[QuantPart] {
+        &self.parts[..self.count]
+    }
+
+    pub fn offset(&self, role: &str) -> Option<u64> {
+        self.parts()
+            .iter()
+            .find(|p| p.role == role)
+            .map(|p| p.offset)
+    }
+}
+
+/// Total staging slot byte footprint for laying out `weights` sequentially with each weight
+/// aligned to [`QUANT_PART_ALIGN`] (256 bytes), matching `LiveExecBackend::weight_h2d`.
+pub fn staged_weights_bytes(weights: &[WeightRef]) -> Option<u64> {
+    let mut cursor = 0u64;
+    for w in weights {
+        cursor = cursor.checked_next_multiple_of(QUANT_PART_ALIGN)?;
+        cursor = cursor.checked_add(w.bytes)?;
+    }
+    Some(cursor)
 }
 
 impl fmt::Display for WeightEncoding {
@@ -316,6 +419,11 @@ pub struct WeightRef {
     pub key: String,
     pub bytes: u64,
     pub encoding: WeightEncoding,
+    /// Optional per-use adapter subset recorded from `Ops::slot_with(role, &set)` (`A11`).
+    /// `None` applies all active adapters targeting `slot`; `Some(names)` applies ONLY matching
+    /// adapters for this weight use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter_subset: Option<Vec<String>>,
 }
 
 impl WeightRef {
@@ -330,6 +438,30 @@ impl WeightRef {
             key: key.into(),
             bytes,
             encoding,
+            adapter_subset: None,
+        }
+    }
+
+    /// Attach a canonicalized per-use adapter subset (`ops.slot_with`) to this weight reference.
+    pub fn with_adapter_subset(mut self, subset: Option<Vec<String>>) -> Self {
+        self.adapter_subset = subset.map(|mut names| {
+            names.sort();
+            names.dedup();
+            names
+        });
+        self
+    }
+
+    /// Canonical `(slot, scoped_key)` cache identity distinguishing full-slot weight uses
+    /// (`adapter_subset == None`) from subset-scoped `ops.slot_with` uses (`adapter_subset == Some`)
+    /// so both can coexist safely in one graph, pinned map, or staging slot (`A11`).
+    pub fn scoped_cache_key(&self) -> (String, String) {
+        match &self.adapter_subset {
+            None => (self.slot.clone(), self.key.clone()),
+            Some(names) => (
+                self.slot.clone(),
+                format!("{}::adapters[{}]", self.key, names.join(",")),
+            ),
         }
     }
 }
@@ -880,6 +1012,145 @@ pub struct AttentionParams {
     pub scale: Option<CanonicalF32>,
 }
 
+/// Exact unpadded global query/key lengths carried on a sequence-parallel attention node (`A14`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct UlyssesAttnMeta {
+    pub global_seq_q: usize,
+    pub global_seq_kv: usize,
+}
+
+/// Segment attention visibility class carried inside [`AttnExtraMeta`] (`A13` / `review-5400-delta` A3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttnSegKind {
+    Causal,
+    Block,
+    Dense,
+    Isolated,
+}
+
+/// Additive attention score bias layout carried inside [`AttnExtraMeta`] (`A13` / `review-5400-delta` A3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttnBiasKind {
+    Key,
+    Segment,
+}
+
+/// Extended masking, dynamic `key_len`, and additive score `bias` metadata for
+/// [`OpKind::MaskedAttention`] (`A13` / `review-5400-delta` A3).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AttnExtraMeta {
+    pub q_segments: Vec<(AttnSegKind, usize)>,
+    pub k_segments: Vec<(AttnSegKind, usize)>,
+    /// Index into `node.inputs` holding the runtime valid key-length tensor (`I64` or `I32`).
+    pub key_len_input: Option<usize>,
+    /// Index into `node.inputs` holding the additive score bias tensor plus its [`AttnBiasKind`].
+    pub bias_input: Option<(usize, AttnBiasKind)>,
+}
+
+impl AttnExtraMeta {
+    /// Returns `true` when this metadata requires explicit additive masking/biasing beyond plain
+    /// dense/causal SDPA.
+    #[inline]
+    pub fn needs_mask_or_bias(&self) -> bool {
+        self.key_len_input.is_some()
+            || self.bias_input.is_some()
+            || self
+                .q_segments
+                .iter()
+                .any(|&(k, _)| k != AttnSegKind::Dense)
+            || self
+                .k_segments
+                .iter()
+                .any(|&(k, _)| k != AttnSegKind::Dense)
+    }
+}
+
+/// FFN activation inside [`OpKind::Moe`] (`A15`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FfnAct {
+    Silu,
+    Gelu,
+    GeluErf,
+    SwiGlu,
+    GeGlu,
+    Relu2,
+}
+
+/// Router probability scoring rule inside [`Router`] (`A15`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouterScore {
+    Softmax,
+    Sigmoid,
+}
+
+/// Router precision, scoring, renormalization, and combine dtype contract (`A15`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Router {
+    pub dtype: DType,
+    pub score: RouterScore,
+    pub renorm: bool,
+    pub combine: DType,
+}
+
+impl Default for Router {
+    fn default() -> Self {
+        Self {
+            dtype: DType::F32,
+            score: RouterScore::Softmax,
+            renorm: true,
+            combine: DType::F32,
+        }
+    }
+}
+
+/// Weight-key naming convention for [`Moe`] (`A15`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MoeKeys {
+    pub router: String,
+    pub expert_prefix: String,
+    pub shared_prefix: Option<String>,
+    pub gate_proj: String,
+    pub up_proj: String,
+    pub down_proj: String,
+}
+
+impl Default for MoeKeys {
+    fn default() -> Self {
+        Self {
+            router: "gate".to_owned(),
+            expert_prefix: "experts".to_owned(),
+            shared_prefix: Some("shared_experts".to_owned()),
+            gate_proj: "gate_proj".to_owned(),
+            up_proj: "up_proj".to_owned(),
+            down_proj: "down_proj".to_owned(),
+        }
+    }
+}
+
+/// Author-facing Mixture-of-Experts specification (`A15`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Moe {
+    pub experts: usize,
+    pub top_k: usize,
+    pub shared: usize,
+    pub hidden: usize,
+    pub act: FfnAct,
+    pub router: Router,
+    pub keys: MoeKeys,
+}
+
+/// Resolved weights for one routed or shared expert inside [`OpKind::Moe`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MoeExpertWeights {
+    pub gate_proj: Option<WeightRef>,
+    pub up_proj: WeightRef,
+    pub down_proj: WeightRef,
+}
+
 /// Typed elementwise operation kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -895,6 +1166,34 @@ pub enum ElementwiseOp {
     Sigmoid,
     TwoSigmoid,
     GeluErf,
+    Clamp {
+        min: CanonicalF32,
+        max: CanonicalF32,
+    },
+    /// Multiply tensor `a` by 1-element scalar tensor `b` (bound data, zero graph literal).
+    ScaleBy,
+}
+
+/// Normalization kind for explicit compound [`OpKind::Modulate`] and [`OpKind::ModulateLinear`]
+/// ops (`cr-428`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NormKind {
+    LayerNorm,
+    RmsNorm,
+}
+
+/// Gate activation mode for explicit compound [`OpKind::GateResidual`] (`x + mode(gate) * y` in
+/// F32 before output cast, `cr-428`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateMode {
+    /// `out = x + gate * y`
+    Linear,
+    /// `out = x + tanh(gate) * y` (F32 `tanhf` before output cast)
+    Tanh,
+    /// `out = x + sigmoid(gate) * y` (F32 `1 / (1 + exp(-gate))` before output cast)
+    Sigmoid,
 }
 
 /// Compact `Copy` discriminant for [`OpKind`], used as lookup key in `const KERNEL_TABLE`.
@@ -906,9 +1205,12 @@ pub enum OpTag {
     GroupNorm,
     Linear,
     Attention,
+    MaskedAttention,
     RoPE,
     QkNormRope,
+    Modulate,
     ModulateLinear,
+    GateResidual,
     SiluMul,
     Conv2d,
     Conv3d,
@@ -916,7 +1218,11 @@ pub enum OpTag {
     Cast,
     Reshape,
     Slice,
+    SliceAt,
+    WriteSlice,
     Concat,
+    Pad,
+    UpsampleNearest2x,
     AllToAll,
     WeightH2D,
     BlockEnter,
@@ -937,6 +1243,14 @@ pub enum OpTag {
     BmmNT,
     ScaleSoftmaxRows,
     AimGateFuse,
+    QuickGelu,
+    Expand,
+    ScaleBy,
+    ShardSequence,
+    GatherSequence,
+    Moe,
+    TimestepEmbedding,
+    Tap,
 }
 
 impl OpTag {
@@ -947,9 +1261,12 @@ impl OpTag {
         Self::GroupNorm,
         Self::Linear,
         Self::Attention,
+        Self::MaskedAttention,
         Self::RoPE,
         Self::QkNormRope,
+        Self::Modulate,
         Self::ModulateLinear,
+        Self::GateResidual,
         Self::SiluMul,
         Self::Conv2d,
         Self::Conv3d,
@@ -957,7 +1274,11 @@ impl OpTag {
         Self::Cast,
         Self::Reshape,
         Self::Slice,
+        Self::SliceAt,
+        Self::WriteSlice,
         Self::Concat,
+        Self::Pad,
+        Self::UpsampleNearest2x,
         Self::AllToAll,
         Self::WeightH2D,
         Self::BlockEnter,
@@ -978,6 +1299,14 @@ impl OpTag {
         Self::BmmNT,
         Self::ScaleSoftmaxRows,
         Self::AimGateFuse,
+        Self::QuickGelu,
+        Self::Expand,
+        Self::ScaleBy,
+        Self::ShardSequence,
+        Self::GatherSequence,
+        Self::Moe,
+        Self::TimestepEmbedding,
+        Self::Tap,
     ];
 
     #[inline]
@@ -988,9 +1317,12 @@ impl OpTag {
             Self::GroupNorm => "group_norm",
             Self::Linear => "linear",
             Self::Attention => "attention",
+            Self::MaskedAttention => "masked_attention",
             Self::RoPE => "rope",
             Self::QkNormRope => "qk_norm_rope",
+            Self::Modulate => "modulate",
             Self::ModulateLinear => "modulate_linear",
+            Self::GateResidual => "gate_residual",
             Self::SiluMul => "silu_mul",
             Self::Conv2d => "conv2d",
             Self::Conv3d => "conv3d",
@@ -998,7 +1330,11 @@ impl OpTag {
             Self::Cast => "cast",
             Self::Reshape => "reshape",
             Self::Slice => "slice",
+            Self::SliceAt => "slice_at",
+            Self::WriteSlice => "write_slice",
             Self::Concat => "concat",
+            Self::Pad => "pad",
+            Self::UpsampleNearest2x => "upsample_nearest_2x",
             Self::AllToAll => "all_to_all",
             Self::WeightH2D => "weight_h2d",
             Self::BlockEnter => "block_enter",
@@ -1019,6 +1355,14 @@ impl OpTag {
             Self::BmmNT => "bmm_nt",
             Self::ScaleSoftmaxRows => "scale_softmax_rows",
             Self::AimGateFuse => "aim_gate_fuse",
+            Self::QuickGelu => "quick_gelu",
+            Self::Expand => "expand",
+            Self::ScaleBy => "scale_by",
+            Self::ShardSequence => "shard_sequence",
+            Self::GatherSequence => "gather_sequence",
+            Self::Moe => "moe",
+            Self::TimestepEmbedding => "timestep_embedding",
+            Self::Tap => "tap",
         }
     }
 }
@@ -1056,6 +1400,13 @@ pub enum OpKind {
         bias: Option<WeightRef>,
     },
     Attention(AttentionParams),
+    /// Attention with explicit segment masks (`Causal`/`Block`/`Dense`/`Isolated`), dynamic
+    /// runtime `key_len`, additive score `bias` (`Key`/`Segment`), or block-causal masking
+    /// (`A13` / `review-5400-delta` A3).
+    MaskedAttention {
+        params: AttentionParams,
+        extra: AttnExtraMeta,
+    },
     RoPE {
         head_dim: usize,
         interleaved: bool,
@@ -1071,13 +1422,33 @@ pub enum OpKind {
         q_weight: WeightRef,
         k_weight: WeightRef,
     },
-    /// Explicit fused composite: AdaLN modulation + Linear projection (no fusion pass — D17).
+    /// Explicit fused F32-safe AdaLN modulation: `(1.0f + scale) * norm(x, eps) + shift` (`cr-428`).
+    /// Inputs are `[x, shift, scale]` (3 inputs) or `[x, scale]` (2 inputs, scale-only `A16`).
+    Modulate {
+        eps: CanonicalF32,
+        norm_kind: NormKind,
+        weight: Option<WeightRef>,
+        bias: Option<WeightRef>,
+        #[serde(default)]
+        zero_centered: bool,
+    },
+    /// Explicit fused composite: AdaLN modulation + Linear projection (no fusion pass — D17, `cr-428`).
+    /// Dispatches strictly by projection `weight.encoding` (`BF16`/`FP16` -> fused AdaLN + cuBLASLt;
+    /// `Int8` with `NormKind::RmsNorm` -> `#5260` `rms_norm_adaln_quantize_int8` + INT8 MMA GEMM).
     ModulateLinear {
         in_features: usize,
         out_features: usize,
         eps: CanonicalF32,
+        norm_kind: NormKind,
+        norm_weight: Option<WeightRef>,
+        #[serde(default)]
+        zero_centered: bool,
         weight: WeightRef,
         bias: Option<WeightRef>,
+    },
+    /// Explicit fused F32-safe gated residual: `x + mode(gate) * y` (`cr-428`).
+    GateResidual {
+        mode: GateMode,
     },
     /// Explicit fused composite: `silu(gate) * up` (SwiGLU / gated MLP activation).
     SiluMul,
@@ -1113,9 +1484,26 @@ pub enum OpKind {
         start: usize,
         len: usize,
     },
+    /// Contiguous slice along `axis` starting at a runtime-bound `i64` scalar `inputs[1]` (`A5`).
+    SliceAt {
+        axis: usize,
+        len: usize,
+    },
+    /// Update a sub-region of `inputs[0]` (`base`) with `inputs[1]` (`update`) at `(axis, start)`
+    /// offsets where `None` entries in `const_starts` consume bound `i64` scalar inputs (`A5`).
+    WriteSlice {
+        axes: Vec<usize>,
+        const_starts: Vec<Option<usize>>,
+    },
     Concat {
         axis: usize,
     },
+    /// General N-dimensional zero-padding (`pads` has one `(before, after)` pair per axis).
+    Pad {
+        pads: Vec<(usize, usize)>,
+    },
+    /// 2x nearest-neighbor spatial upsampling on NCHW `[B, C, H, W] -> [B, C, 2*H, 2*W]`.
+    UpsampleNearest2x,
     AllToAll {
         world_size: usize,
         scatter_axis: usize,
@@ -1228,6 +1616,51 @@ pub enum OpKind {
     AimGateFuse {
         swapped: bool,
     },
+    /// Fused OpenAI CLIP QuickGELU (`x * sigmoid(1.702 * x)` without intermediate BF16 sigmoid store).
+    QuickGelu,
+    /// Explicit broadcast expansion (`A16`, replaces implicit cyclic broadcasts).
+    Expand {
+        target_shape: Vec<usize>,
+    },
+    /// Multiply tensor `x` by a bound scalar tensor `s` (`A1`, avoids recompiling per step).
+    ScaleBy,
+    /// Declare sequence-parallel partitioning along `axis` with exact logical `global_len` (`A14`).
+    ShardSequence {
+        axis: usize,
+        global_len: usize,
+    },
+    /// Gather sequence-parallel shards back to replicated tensor along `axis` (`A14`).
+    GatherSequence {
+        axis: usize,
+        global_len: usize,
+    },
+    /// Routed Mixture-of-Experts with optional shared experts (`A15`).
+    Moe {
+        experts: usize,
+        top_k: usize,
+        shared: usize,
+        in_features: usize,
+        hidden: usize,
+        act: FfnAct,
+        router: Router,
+        router_weight: WeightRef,
+        router_bias: Option<WeightRef>,
+        expert_weights: Vec<MoeExpertWeights>,
+        shared_weights: Vec<MoeExpertWeights>,
+    },
+    /// Sinusoidal timestep embedding (`API-REVISION.md` §3, spec §1 `TimeEmbed::FLUX`).
+    TimestepEmbedding {
+        dim: usize,
+        scale: CanonicalF32,
+        cos_first: bool,
+        shift: CanonicalF32,
+        max_period: CanonicalF32,
+        round_input: bool,
+    },
+    /// Opt-in named activation probe for `cozy-eval` parity (`Ops::tap`).
+    Tap {
+        name: String,
+    },
 }
 
 impl OpKind {
@@ -1239,9 +1672,12 @@ impl OpKind {
             Self::GroupNorm { .. } => OpTag::GroupNorm,
             Self::Linear { .. } => OpTag::Linear,
             Self::Attention(_) => OpTag::Attention,
+            Self::MaskedAttention { .. } => OpTag::MaskedAttention,
             Self::RoPE { .. } => OpTag::RoPE,
             Self::QkNormRope { .. } => OpTag::QkNormRope,
+            Self::Modulate { .. } => OpTag::Modulate,
             Self::ModulateLinear { .. } => OpTag::ModulateLinear,
+            Self::GateResidual { .. } => OpTag::GateResidual,
             Self::SiluMul => OpTag::SiluMul,
             Self::Conv2d { .. } => OpTag::Conv2d,
             Self::Conv3d { .. } => OpTag::Conv3d,
@@ -1249,7 +1685,11 @@ impl OpKind {
             Self::Cast { .. } => OpTag::Cast,
             Self::Reshape { .. } => OpTag::Reshape,
             Self::Slice { .. } => OpTag::Slice,
+            Self::SliceAt { .. } => OpTag::SliceAt,
+            Self::WriteSlice { .. } => OpTag::WriteSlice,
             Self::Concat { .. } => OpTag::Concat,
+            Self::Pad { .. } => OpTag::Pad,
+            Self::UpsampleNearest2x => OpTag::UpsampleNearest2x,
             Self::AllToAll { .. } => OpTag::AllToAll,
             Self::WeightH2D { .. } => OpTag::WeightH2D,
             Self::BlockEnter(_) => OpTag::BlockEnter,
@@ -1270,6 +1710,14 @@ impl OpKind {
             Self::BmmNT => OpTag::BmmNT,
             Self::ScaleSoftmaxRows { .. } => OpTag::ScaleSoftmaxRows,
             Self::AimGateFuse { .. } => OpTag::AimGateFuse,
+            Self::QuickGelu => OpTag::QuickGelu,
+            Self::Expand { .. } => OpTag::Expand,
+            Self::ScaleBy => OpTag::ScaleBy,
+            Self::ShardSequence { .. } => OpTag::ShardSequence,
+            Self::GatherSequence { .. } => OpTag::GatherSequence,
+            Self::Moe { .. } => OpTag::Moe,
+            Self::TimestepEmbedding { .. } => OpTag::TimestepEmbedding,
+            Self::Tap { .. } => OpTag::Tap,
         }
     }
 
@@ -1278,7 +1726,8 @@ impl OpKind {
         match self {
             Self::RmsNorm { weight, .. }
             | Self::LayerNorm { weight, .. }
-            | Self::GroupNorm { weight, .. } => weight.as_ref(),
+            | Self::GroupNorm { weight, .. }
+            | Self::Modulate { weight, .. } => weight.as_ref(),
             Self::Linear { weight, .. }
             | Self::ModulateLinear { weight, .. }
             | Self::Conv2d { weight, .. }
@@ -1289,14 +1738,28 @@ impl OpKind {
             | Self::DeformConv2d { weight, .. } => Some(weight),
             Self::ScaleSoftmaxRows { scales } => scales.as_ref(),
             Self::QkNormRope { q_weight, .. } => Some(q_weight),
+            Self::Moe {
+                expert_weights,
+                router_weight,
+                ..
+            } => expert_weights
+                .first()
+                .map(|e| &e.up_proj)
+                .or(Some(router_weight)),
             Self::Attention(_)
+            | Self::MaskedAttention { .. }
             | Self::RoPE { .. }
+            | Self::GateResidual { .. }
             | Self::SiluMul
             | Self::Elementwise(_)
             | Self::Cast { .. }
             | Self::Reshape { .. }
             | Self::Slice { .. }
+            | Self::SliceAt { .. }
+            | Self::WriteSlice { .. }
             | Self::Concat { .. }
+            | Self::Pad { .. }
+            | Self::UpsampleNearest2x
             | Self::AllToAll { .. }
             | Self::BlockEnter(_)
             | Self::BlockExit(_)
@@ -1311,7 +1774,14 @@ impl OpKind {
             | Self::MulSpatialGate
             | Self::L2NormalizeRows { .. }
             | Self::BmmNT
-            | Self::AimGateFuse { .. } => None,
+            | Self::AimGateFuse { .. }
+            | Self::QuickGelu
+            | Self::Expand { .. }
+            | Self::ScaleBy
+            | Self::ShardSequence { .. }
+            | Self::GatherSequence { .. }
+            | Self::TimestepEmbedding { .. }
+            | Self::Tap { .. } => None,
         }
     }
 
@@ -1324,7 +1794,9 @@ impl OpKind {
                     out.push(w);
                 }
             }
-            Self::LayerNorm { weight, bias, .. } | Self::GroupNorm { weight, bias, .. } => {
+            Self::LayerNorm { weight, bias, .. }
+            | Self::GroupNorm { weight, bias, .. }
+            | Self::Modulate { weight, bias, .. } => {
                 if let Some(w) = weight {
                     out.push(w);
                 }
@@ -1332,8 +1804,21 @@ impl OpKind {
                     out.push(b);
                 }
             }
+            Self::ModulateLinear {
+                norm_weight,
+                weight,
+                bias,
+                ..
+            } => {
+                if let Some(nw) = norm_weight {
+                    out.push(nw);
+                }
+                out.push(weight);
+                if let Some(b) = bias {
+                    out.push(b);
+                }
+            }
             Self::Linear { weight, bias, .. }
-            | Self::ModulateLinear { weight, bias, .. }
             | Self::Conv2d { weight, bias, .. }
             | Self::Conv3d { weight, bias, .. }
             | Self::DeformConv2d { weight, bias, .. } => {
@@ -1366,14 +1851,39 @@ impl OpKind {
                 out.push(k_weight);
             }
             Self::WeightH2D { weight, .. } | Self::WeightConst { weight } => out.push(weight),
+            Self::Moe {
+                router_weight,
+                router_bias,
+                expert_weights,
+                shared_weights,
+                ..
+            } => {
+                out.push(router_weight);
+                if let Some(b) = router_bias {
+                    out.push(b);
+                }
+                for ew in expert_weights.iter().chain(shared_weights.iter()) {
+                    if let Some(g) = &ew.gate_proj {
+                        out.push(g);
+                    }
+                    out.push(&ew.up_proj);
+                    out.push(&ew.down_proj);
+                }
+            }
             Self::Attention(_)
+            | Self::MaskedAttention { .. }
             | Self::RoPE { .. }
+            | Self::GateResidual { .. }
             | Self::SiluMul
             | Self::Elementwise(_)
             | Self::Cast { .. }
             | Self::Reshape { .. }
             | Self::Slice { .. }
+            | Self::SliceAt { .. }
+            | Self::WriteSlice { .. }
             | Self::Concat { .. }
+            | Self::Pad { .. }
+            | Self::UpsampleNearest2x
             | Self::AllToAll { .. }
             | Self::BlockEnter(_)
             | Self::BlockExit(_)
@@ -1388,7 +1898,14 @@ impl OpKind {
             | Self::MulSpatialGate
             | Self::L2NormalizeRows { .. }
             | Self::BmmNT
-            | Self::AimGateFuse { .. } => {}
+            | Self::AimGateFuse { .. }
+            | Self::QuickGelu
+            | Self::Expand { .. }
+            | Self::ScaleBy
+            | Self::ShardSequence { .. }
+            | Self::GatherSequence { .. }
+            | Self::TimestepEmbedding { .. }
+            | Self::Tap { .. } => {}
         }
         out
     }
@@ -1406,22 +1923,37 @@ impl OpKind {
             | Self::Linear { .. }
             | Self::RoPE { .. }
             | Self::QkNormRope { .. }
+            | Self::Modulate { .. }
             | Self::ModulateLinear { .. }
+            | Self::GateResidual { .. }
             | Self::SiluMul
             | Self::Elementwise(_)
+            | Self::QuickGelu
+            | Self::ScaleBy
             | Self::Cast { .. }
             | Self::WeightH2D { .. }
             | Self::BlockEnter(_)
             | Self::BlockExit(_)
-            | Self::L2NormalizeRows { .. } => true,
+            | Self::L2NormalizeRows { .. }
+            | Self::Moe { .. }
+            | Self::Tap { .. } => true,
             Self::GroupNorm { .. }
             | Self::Attention(_)
+            | Self::MaskedAttention { .. }
+            | Self::TimestepEmbedding { .. }
             | Self::Conv2d { .. }
             | Self::Conv3d { .. }
             | Self::Reshape { .. }
             | Self::Slice { .. }
+            | Self::SliceAt { .. }
+            | Self::WriteSlice { .. }
             | Self::Concat { .. }
+            | Self::Pad { .. }
+            | Self::UpsampleNearest2x
             | Self::AllToAll { .. }
+            | Self::Expand { .. }
+            | Self::ShardSequence { .. }
+            | Self::GatherSequence { .. }
             | Self::WeightConst { .. }
             | Self::Permute { .. }
             | Self::PixelShuffle { .. }
@@ -1482,6 +2014,14 @@ pub struct BlockSummary {
     pub is_stripeable: bool,
 }
 
+impl BlockSummary {
+    /// Total 256-byte-aligned staging slot footprint required to hold all weights in this block
+    /// in [`Self::weights`] order, matching `LiveExecBackend::weight_h2d`.
+    pub fn staged_weight_bytes(&self) -> Option<u64> {
+        staged_weights_bytes(&self.weights)
+    }
+}
+
 /// One recorded value slot in an [`OpGraph`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValueInfo {
@@ -1503,6 +2043,15 @@ pub struct OpNode {
     pub state_in: Vec<StateUse>,
     pub state_out: Vec<StateUse>,
     pub block: Option<BlockId>,
+    /// Opt-in runtime-owned Ulysses Sequence Parallelism flag (default `false`).
+    #[serde(default)]
+    pub sequence_parallel: bool,
+    /// Optional exact unpadded global sequence lengths for SP attention (`A14`).
+    #[serde(default)]
+    pub ulysses_meta: Option<UlyssesAttnMeta>,
+    /// True when this node consumes a sequence-partitioned value (`A14` bind rules).
+    #[serde(default)]
+    pub sequence_partitioned: bool,
 }
 
 /// Deterministic 256-bit structural fingerprint of a concrete [`OpGraph`] for plan caching.
@@ -1596,6 +2145,13 @@ impl CanonicalHasher {
         self.write_str(&w.key);
         self.write_u64(w.bytes);
         self.write_str(w.encoding.as_str());
+        if let Some(ref subset) = w.adapter_subset {
+            self.write_u8(1);
+            self.write_usize(subset.len());
+            for name in subset {
+                self.write_str(name);
+            }
+        }
     }
 
     fn write_opt_weight(&mut self, w: Option<&WeightRef>) {
@@ -1678,6 +2234,65 @@ impl CanonicalHasher {
                     None => self.write_u8(0),
                 }
             }
+            OpKind::MaskedAttention { params: p, extra } => {
+                self.write_usize(p.heads);
+                self.write_usize(p.kv_heads);
+                self.write_usize(p.head_dim);
+                match p.mask {
+                    AttentionMask::Dense => self.write_u8(1),
+                    AttentionMask::Causal => self.write_u8(2),
+                    AttentionMask::BlockSparse { block_size } => {
+                        self.write_u8(3);
+                        self.write_usize(block_size);
+                    }
+                    AttentionMask::RowBias => self.write_u8(4),
+                }
+                match p.scale {
+                    Some(s) => {
+                        self.write_u8(1);
+                        self.write_u32(s.to_bits());
+                    }
+                    None => self.write_u8(0),
+                }
+                self.write_usize(extra.q_segments.len());
+                for &(k, len) in &extra.q_segments {
+                    self.write_u8(match k {
+                        AttnSegKind::Causal => 1,
+                        AttnSegKind::Block => 2,
+                        AttnSegKind::Dense => 3,
+                        AttnSegKind::Isolated => 4,
+                    });
+                    self.write_usize(len);
+                }
+                self.write_usize(extra.k_segments.len());
+                for &(k, len) in &extra.k_segments {
+                    self.write_u8(match k {
+                        AttnSegKind::Causal => 1,
+                        AttnSegKind::Block => 2,
+                        AttnSegKind::Dense => 3,
+                        AttnSegKind::Isolated => 4,
+                    });
+                    self.write_usize(len);
+                }
+                match extra.key_len_input {
+                    Some(idx) => {
+                        self.write_u8(1);
+                        self.write_usize(idx);
+                    }
+                    None => self.write_u8(0),
+                }
+                match extra.bias_input {
+                    Some((idx, kind)) => {
+                        self.write_u8(1);
+                        self.write_usize(idx);
+                        self.write_u8(match kind {
+                            AttnBiasKind::Key => 1,
+                            AttnBiasKind::Segment => 2,
+                        });
+                    }
+                    None => self.write_u8(0),
+                }
+            }
             OpKind::RoPE {
                 head_dim,
                 interleaved,
@@ -1704,18 +2319,50 @@ impl CanonicalHasher {
                 self.write_weight_ref(q_weight);
                 self.write_weight_ref(k_weight);
             }
+            OpKind::Modulate {
+                eps,
+                norm_kind,
+                weight,
+                bias,
+                zero_centered,
+            } => {
+                self.write_u32(eps.to_bits());
+                self.write_u8(match norm_kind {
+                    NormKind::LayerNorm => 1,
+                    NormKind::RmsNorm => 2,
+                });
+                self.write_opt_weight(weight.as_ref());
+                self.write_opt_weight(bias.as_ref());
+                self.write_u8(u8::from(*zero_centered));
+            }
             OpKind::ModulateLinear {
                 in_features,
                 out_features,
                 eps,
+                norm_kind,
+                norm_weight,
+                zero_centered,
                 weight,
                 bias,
             } => {
                 self.write_usize(*in_features);
                 self.write_usize(*out_features);
                 self.write_u32(eps.to_bits());
+                self.write_u8(match norm_kind {
+                    NormKind::LayerNorm => 1,
+                    NormKind::RmsNorm => 2,
+                });
+                self.write_opt_weight(norm_weight.as_ref());
+                self.write_u8(u8::from(*zero_centered));
                 self.write_weight_ref(weight);
                 self.write_opt_weight(bias.as_ref());
+            }
+            OpKind::GateResidual { mode } => {
+                self.write_u8(match mode {
+                    GateMode::Linear => 1,
+                    GateMode::Tanh => 2,
+                    GateMode::Sigmoid => 3,
+                });
             }
             OpKind::SiluMul => {}
             OpKind::Conv2d {
@@ -1774,6 +2421,12 @@ impl CanonicalHasher {
                 ElementwiseOp::Sigmoid => self.write_u8(9),
                 ElementwiseOp::TwoSigmoid => self.write_u8(10),
                 ElementwiseOp::GeluErf => self.write_u8(11),
+                ElementwiseOp::Clamp { min, max } => {
+                    self.write_u8(12);
+                    self.write_u32(min.to_bits());
+                    self.write_u32(max.to_bits());
+                }
+                ElementwiseOp::ScaleBy => self.write_u8(13),
             },
             OpKind::Cast { target } => self.write_str(target.as_str()),
             OpKind::Reshape { target_shape } => {
@@ -1787,7 +2440,35 @@ impl CanonicalHasher {
                 self.write_usize(*start);
                 self.write_usize(*len);
             }
+            OpKind::SliceAt { axis, len } => {
+                self.write_usize(*axis);
+                self.write_usize(*len);
+            }
+            OpKind::WriteSlice { axes, const_starts } => {
+                self.write_usize(axes.len());
+                for &a in axes {
+                    self.write_usize(a);
+                }
+                self.write_usize(const_starts.len());
+                for s in const_starts {
+                    match s {
+                        Some(v) => {
+                            self.write_u8(1);
+                            self.write_usize(*v);
+                        }
+                        None => self.write_u8(0),
+                    }
+                }
+            }
             OpKind::Concat { axis } => self.write_usize(*axis),
+            OpKind::Pad { pads } => {
+                self.write_usize(pads.len());
+                for &(before, after) in pads {
+                    self.write_usize(before);
+                    self.write_usize(after);
+                }
+            }
+            OpKind::UpsampleNearest2x => {}
             OpKind::AllToAll {
                 world_size,
                 scatter_axis,
@@ -1929,6 +2610,84 @@ impl CanonicalHasher {
             OpKind::L2NormalizeRows { eps } => self.write_u32(eps.to_bits()),
             OpKind::ScaleSoftmaxRows { scales } => self.write_opt_weight(scales.as_ref()),
             OpKind::AimGateFuse { swapped } => self.write_u8(u8::from(*swapped)),
+            OpKind::QuickGelu | OpKind::ScaleBy => {}
+            OpKind::Expand { target_shape } => {
+                self.write_usize(target_shape.len());
+                for &d in target_shape {
+                    self.write_usize(d);
+                }
+            }
+            OpKind::ShardSequence { axis, global_len }
+            | OpKind::GatherSequence { axis, global_len } => {
+                self.write_usize(*axis);
+                self.write_usize(*global_len);
+            }
+            OpKind::Moe {
+                experts,
+                top_k,
+                shared,
+                in_features,
+                hidden,
+                act,
+                router,
+                router_weight,
+                router_bias,
+                expert_weights,
+                shared_weights,
+            } => {
+                self.write_usize(*experts);
+                self.write_usize(*top_k);
+                self.write_usize(*shared);
+                self.write_usize(*in_features);
+                self.write_usize(*hidden);
+                self.write_u8(match act {
+                    FfnAct::Silu => 1,
+                    FfnAct::Gelu => 2,
+                    FfnAct::GeluErf => 3,
+                    FfnAct::SwiGlu => 4,
+                    FfnAct::GeGlu => 5,
+                    FfnAct::Relu2 => 6,
+                });
+                self.write_str(router.dtype.as_str());
+                self.write_u8(match router.score {
+                    RouterScore::Softmax => 1,
+                    RouterScore::Sigmoid => 2,
+                });
+                self.write_u8(u8::from(router.renorm));
+                self.write_str(router.combine.as_str());
+                self.write_weight_ref(router_weight);
+                self.write_opt_weight(router_bias.as_ref());
+                self.write_usize(expert_weights.len());
+                for ew in expert_weights {
+                    self.write_opt_weight(ew.gate_proj.as_ref());
+                    self.write_weight_ref(&ew.up_proj);
+                    self.write_weight_ref(&ew.down_proj);
+                }
+                self.write_usize(shared_weights.len());
+                for ew in shared_weights {
+                    self.write_opt_weight(ew.gate_proj.as_ref());
+                    self.write_weight_ref(&ew.up_proj);
+                    self.write_weight_ref(&ew.down_proj);
+                }
+            }
+            OpKind::TimestepEmbedding {
+                dim,
+                scale,
+                cos_first,
+                shift,
+                max_period,
+                round_input,
+            } => {
+                self.write_usize(*dim);
+                self.write_u32(scale.to_bits());
+                self.write_u8(u8::from(*cos_first));
+                self.write_u32(shift.to_bits());
+                self.write_u32(max_period.to_bits());
+                self.write_u8(u8::from(*round_input));
+            }
+            OpKind::Tap { name } => {
+                self.write_str(name);
+            }
         }
     }
 
@@ -1961,11 +2720,51 @@ pub struct OpGraph {
     pub pinned_weight_bytes: u64,
     /// True when every compute op in the graph supports activation striping.
     pub is_stripeable: bool,
+    /// Runtime-owned Ulysses rank topology (`world_size == 1` by default, zero-cost no-op).
+    #[serde(default)]
+    pub ulysses_rank: UlyssesRankConfig,
     /// Canonical deterministic structural fingerprint for plan caching.
     pub fingerprint: GraphFingerprint,
 }
 
 impl OpGraph {
+    /// Clone this graph bound to `rank_cfg` and recompute its structural fingerprint.
+    pub fn with_ulysses_rank(&self, rank_cfg: UlyssesRankConfig) -> Result<Self, GraphError> {
+        if rank_cfg.world_size == 0 || rank_cfg.rank >= rank_cfg.world_size {
+            return Err(GraphError::InvalidUlyssesRank {
+                rank: rank_cfg.rank,
+                world_size: rank_cfg.world_size,
+            });
+        }
+        let mut cloned = self.clone();
+        cloned.ulysses_rank = rank_cfg;
+        cloned.fingerprint = cloned.compute_fingerprint();
+        Ok(cloned)
+    }
+
+    /// Returns `true` when any attention node opts into Ulysses sequence parallelism.
+    pub fn has_sequence_parallel_attention(&self) -> bool {
+        self.nodes.iter().any(|n| {
+            n.sequence_parallel
+                && matches!(
+                    n.op,
+                    OpKind::Attention(_) | OpKind::MaskedAttention { .. }
+                )
+        })
+    }
+
+    /// Returns `true` when the graph contains any sequence-partitioning op (`ShardSequence` /
+    /// `GatherSequence` / SP attention).
+    pub fn has_sequence_partition_ops(&self) -> bool {
+        self.nodes.iter().any(|n| {
+            n.sequence_parallel
+                || n.sequence_partitioned
+                || matches!(
+                    n.op,
+                    OpKind::ShardSequence { .. } | OpKind::GatherSequence { .. }
+                )
+        })
+    }
     /// One physical transfer per value, in first-return order.
     pub(crate) fn unique_outputs(&self) -> impl Iterator<Item = ValId> + '_ {
         let mut seen = BTreeSet::new();
@@ -1993,6 +2792,8 @@ impl OpGraph {
     pub fn compute_fingerprint(&self) -> GraphFingerprint {
         let mut h = CanonicalHasher::new();
         h.write_str("strassen.exec.op_graph.v1");
+        h.write_usize(self.ulysses_rank.rank);
+        h.write_usize(self.ulysses_rank.world_size);
 
         h.write_usize(self.values.len());
         for v in &self.values {
@@ -2054,6 +2855,16 @@ impl OpGraph {
                 }
                 None => h.write_u8(0),
             }
+            h.write_u8(u8::from(node.sequence_parallel));
+            match node.ulysses_meta {
+                Some(m) => {
+                    h.write_u8(1);
+                    h.write_usize(m.global_seq_q);
+                    h.write_usize(m.global_seq_kv);
+                }
+                None => h.write_u8(0),
+            }
+            h.write_u8(u8::from(node.sequence_partitioned));
         }
 
         h.finish()
@@ -2083,6 +2894,7 @@ pub struct GraphBuilder {
     blocks: Vec<BlockSummary>,
     open_blocks: Vec<OpenBlock>,
     pinned_weights: BTreeMap<(String, String), WeightRef>,
+    ulysses_rank: UlyssesRankConfig,
     errors: Vec<String>,
 }
 
@@ -2090,6 +2902,61 @@ impl GraphBuilder {
     /// Create an empty graph builder.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Set the runtime-owned Ulysses rank topology for the graph being recorded.
+    pub fn set_ulysses_rank(&mut self, rank_cfg: UlyssesRankConfig) {
+        if rank_cfg.world_size == 0 || rank_cfg.rank >= rank_cfg.world_size {
+            self.record_error(
+                GraphError::InvalidUlyssesRank {
+                    rank: rank_cfg.rank,
+                    world_size: rank_cfg.world_size,
+                }
+                .to_string(),
+            );
+            return;
+        }
+        self.ulysses_rank = rank_cfg;
+    }
+
+    /// Return the currently configured Ulysses rank topology for the graph being recorded.
+    #[inline]
+    pub fn ulysses_rank(&self) -> UlyssesRankConfig {
+        self.ulysses_rank
+    }
+
+    /// Toggle runtime-owned Ulysses sequence parallelism on a previously recorded node.
+    pub fn set_node_sequence_parallel(&mut self, node_id: NodeId, enabled: bool) {
+        if let Some(node) = self.nodes.get_mut(node_id.index()) {
+            node.sequence_parallel = enabled;
+        } else {
+            self.record_error(format!("unknown node {node_id} for set_node_sequence_parallel"));
+        }
+    }
+
+    /// Attach exact unpadded global query/key lengths to a recorded sequence-parallel attention node.
+    pub fn set_node_ulysses_meta(&mut self, node_id: NodeId, meta: UlyssesAttnMeta) {
+        if let Some(node) = self.nodes.get_mut(node_id.index()) {
+            node.ulysses_meta = Some(meta);
+        } else {
+            self.record_error(format!("unknown node {node_id} for set_node_ulysses_meta"));
+        }
+    }
+
+    /// Mark a recorded node as operating on a sequence-partitioned activation (`A14`).
+    pub fn set_node_sequence_partitioned(&mut self, node_id: NodeId, partitioned: bool) {
+        if let Some(node) = self.nodes.get_mut(node_id.index()) {
+            node.sequence_partitioned = partitioned;
+        } else {
+            self.record_error(format!(
+                "unknown node {node_id} for set_node_sequence_partitioned"
+            ));
+        }
+    }
+
+    /// Index of the most recently pushed [`OpNode`], if any.
+    pub fn last_node_id(&self) -> Option<NodeId> {
+        self.nodes.last().map(|n| n.id)
     }
 
     fn record_error(&mut self, msg: impl Into<String>) {
@@ -2181,6 +3048,9 @@ impl GraphBuilder {
             state_in: Vec::new(),
             state_out: Vec::new(),
             block: Some(id),
+            sequence_parallel: false,
+            ulysses_meta: None,
+            sequence_partitioned: false,
         });
         self.open_blocks.push(OpenBlock {
             id,
@@ -2219,6 +3089,9 @@ impl GraphBuilder {
             state_in: Vec::new(),
             state_out: Vec::new(),
             block: Some(block),
+            sequence_parallel: false,
+            ulysses_meta: None,
+            sequence_partitioned: false,
         });
         let mut weight_bytes: u64 = 0;
         let weights: Vec<WeightRef> = open.weights.into_values().collect();
@@ -2302,16 +3175,14 @@ impl GraphBuilder {
             let weights: Vec<WeightRef> = op.weight_refs().into_iter().cloned().collect();
             if let Some(open) = self.open_blocks.last_mut() {
                 for w in weights {
-                    open.weights.entry((w.slot.clone(), w.key.clone())).or_insert(w);
+                    open.weights.entry(w.scoped_cache_key()).or_insert(w);
                 }
                 if !op.is_stripeable() {
                     open.is_stripeable = false;
                 }
             } else {
                 for w in weights {
-                    self.pinned_weights
-                        .entry((w.slot.clone(), w.key.clone()))
-                        .or_insert(w);
+                    self.pinned_weights.entry(w.scoped_cache_key()).or_insert(w);
                 }
             }
         }
@@ -2327,6 +3198,9 @@ impl GraphBuilder {
             state_in,
             state_out,
             block,
+            sequence_parallel: false,
+            ulysses_meta: None,
+            sequence_partitioned: false,
         });
         outputs
     }
@@ -2410,6 +3284,70 @@ impl GraphBuilder {
         outs[0]
     }
 
+    /// Record an [`OpKind::Modulate`] F32-safe AdaLN modulation node.
+    #[allow(clippy::too_many_arguments)]
+    pub fn modulate(
+        &mut self,
+        name: impl Into<String>,
+        x: ValId,
+        shift: ValId,
+        scale: ValId,
+        eps: f32,
+        norm_kind: NormKind,
+        weight: Option<WeightRef>,
+        bias: Option<WeightRef>,
+        precision: PrecisionReq,
+    ) -> ValId {
+        let name = name.into();
+        let out_desc = self
+            .values
+            .get(x.index())
+            .map(|v| v.desc.clone())
+            .unwrap_or_else(|| TensorDesc::contiguous(vec![0], DType::F32));
+        self.push_op(
+            name.clone(),
+            OpKind::Modulate {
+                eps: CanonicalF32::new(eps),
+                norm_kind,
+                weight,
+                bias,
+                zero_centered: false,
+            },
+            vec![x, shift, scale],
+            vec![(format!("{name}.out"), out_desc)],
+            precision,
+            &[],
+            &[],
+        )[0]
+    }
+
+    /// Record an [`OpKind::GateResidual`] F32-safe gated residual node (`x + mode(gate) * y`).
+    pub fn gate_residual(
+        &mut self,
+        name: impl Into<String>,
+        x: ValId,
+        y: ValId,
+        gate: ValId,
+        mode: GateMode,
+        precision: PrecisionReq,
+    ) -> ValId {
+        let name = name.into();
+        let out_desc = self
+            .values
+            .get(x.index())
+            .map(|v| v.desc.clone())
+            .unwrap_or_else(|| TensorDesc::contiguous(vec![0], DType::F32));
+        self.push_op(
+            name.clone(),
+            OpKind::GateResidual { mode },
+            vec![x, y, gate],
+            vec![(format!("{name}.out"), out_desc)],
+            precision,
+            &[],
+            &[],
+        )[0]
+    }
+
     /// Record an [`OpKind::SiluMul`] composite node (`silu(gate) * up`).
     pub fn silu_mul(
         &mut self,
@@ -2466,6 +3404,57 @@ impl GraphBuilder {
         outs[0]
     }
 
+    /// Record an [`OpKind::Attention`] node (`q, k, v -> out`) opted into runtime-owned Ulysses
+    /// Sequence Parallelism (`sequence_parallel = true`; zero-cost no-op when `world_size == 1`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_sequence_parallel(
+        &mut self,
+        name: impl Into<String>,
+        q: ValId,
+        k: ValId,
+        v: ValId,
+        params: AttentionParams,
+        precision: PrecisionReq,
+        state_reads: &[StateId],
+        state_updates: &[StateId],
+    ) -> ValId {
+        let out = self.attention(name, q, k, v, params, precision, state_reads, state_updates);
+        if let Some(last) = self.nodes.last_mut() {
+            last.sequence_parallel = true;
+            last.sequence_partitioned = true;
+        }
+        out
+    }
+
+    /// Record an [`OpKind::Attention`] node opted into Ulysses Sequence Parallelism with explicit
+    /// unpadded global query/key lengths (`global_seq_q`, `global_seq_kv`) so uneven shards never
+    /// leak padded keys into softmax (`cr-444` P0-4, `A14`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_sequence_parallel_with_global_seq(
+        &mut self,
+        name: impl Into<String>,
+        q: ValId,
+        k: ValId,
+        v: ValId,
+        params: AttentionParams,
+        global_seq_q: usize,
+        global_seq_kv: usize,
+        precision: PrecisionReq,
+        state_reads: &[StateId],
+        state_updates: &[StateId],
+    ) -> ValId {
+        let out = self.attention(name, q, k, v, params, precision, state_reads, state_updates);
+        if let Some(last) = self.nodes.last_mut() {
+            last.sequence_parallel = true;
+            last.sequence_partitioned = true;
+            last.ulysses_meta = Some(UlyssesAttnMeta {
+                global_seq_q,
+                global_seq_kv,
+            });
+        }
+        out
+    }
+
     /// Record an explicit [`OpKind::WeightH2D`] transfer into a staging/ring slot.
     pub fn weight_h2d(
         &mut self,
@@ -2513,7 +3502,7 @@ impl GraphBuilder {
             .nodes
             .iter()
             .filter_map(|n| match &n.op {
-                OpKind::WeightH2D { weight, .. } => Some((weight.slot.clone(), weight.key.clone())),
+                OpKind::WeightH2D { weight, .. } => Some(weight.scoped_cache_key()),
                 _ => None,
             })
             .collect();
@@ -2538,6 +3527,7 @@ impl GraphBuilder {
             pinned_weights,
             pinned_weight_bytes,
             is_stripeable,
+            ulysses_rank: self.ulysses_rank,
             fingerprint: GraphFingerprint([0; 4]),
         };
         graph.fingerprint = graph.compute_fingerprint();

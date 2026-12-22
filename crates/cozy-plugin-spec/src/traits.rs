@@ -1,8 +1,437 @@
-//! Core traits (`ModelInputs`, `FlattenInputs`) and private proc-macro runtime helpers.
+//! Core traits (`ModelInputs`, `FlattenInputs`, `InputFieldSchema`) and private proc-macro runtime helpers.
+
+use std::collections::{BTreeMap, HashMap};
 
 use crate::error::SchemaError;
-use crate::spec::{CanvasPolicy, InputFieldSpec, RetiredFieldSpec};
-use crate::types::StagedInputs;
+use crate::spec::{CanvasPolicy, FieldType, InputFieldSpec, RetiredFieldSpec};
+use crate::types::{AspectRatio, ImageFormat, MediaKind, PromptInput, StagedInputs, StagedMedia};
+
+/// Runtime field schema descriptor derived via [`InputFieldSchema`] trait classification
+/// (`API-REVISION.md` A8 — never by fragile syntactic type-name matching alone).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RuntimeFieldSpec {
+    pub name: &'static str,
+    pub aliases: &'static [&'static str],
+    pub doc: &'static str,
+    pub type_json: serde_json::Value,
+    pub required: bool,
+    pub default: Option<serde_json::Value>,
+    pub media_kind: Option<MediaKind>,
+    pub is_prompt: bool,
+    pub is_list: bool,
+    pub advanced: bool,
+    pub hidden: bool,
+}
+
+/// Trait-based field classification for `#[derive(ModelInputs)]` (`API-REVISION.md` A8).
+///
+/// Any primitive, type alias (`Seed`, `Steps`), or facade type (`Prompt`, `Image`, `Video`,
+/// `Audio`, `Mask`, `Loras`, `Canvas`, `TilePolicy`, `Bounded<T, N>`) advertises its canonical
+/// wire schema, parsing, validation, and staged-media resolution through this trait rather than
+/// syntactic type-name matching in `cozy-inputs-derive`.
+pub trait InputFieldSchema: Sized {
+    /// Canonical JSON wire type descriptor for this field type.
+    fn field_type_json() -> serde_json::Value;
+
+    /// Whether `null` / omission is accepted as `None`.
+    fn is_optional() -> bool {
+        false
+    }
+
+    /// Whether this field is an ordered sequence / bounded list.
+    fn is_list() -> bool {
+        false
+    }
+
+    /// Whether this field carries a structured prompt (text + optional references).
+    fn is_prompt() -> bool {
+        false
+    }
+
+    /// Media modality carried by this field (if it is an image/video/audio artifact or list thereof).
+    fn media_kind() -> Option<MediaKind> {
+        None
+    }
+
+    /// Parse a single wire JSON value into `Self`.
+    fn parse_wire_field(field: &str, value: serde_json::Value) -> Result<Self, SchemaError>;
+
+    /// Validate domain invariants on `self` (e.g. finiteness, bounds, safe artifact IDs).
+    fn validate_field(&self, _field: &str) -> Result<(), SchemaError> {
+        Ok(())
+    }
+
+    /// Resolve any embedded staged media references against `staged`.
+    fn resolve_staged_field(
+        &mut self,
+        _field: &str,
+        _allowed_kinds: &[MediaKind],
+        _staged: &StagedInputs,
+    ) -> Result<(), SchemaError> {
+        Ok(())
+    }
+
+    /// Check integer range constraint (`#[cozy(range(min..=max))]`) via trait dispatch.
+    fn check_range_i64_field(&self, field: &str, _min: i64, _max: i64) -> Result<(), SchemaError> {
+        Err(SchemaError::InvalidType {
+            field: field.to_owned(),
+            message: "integer range constraint is not supported for this field type".into(),
+        })
+    }
+
+    /// Check floating-point range constraint (`#[cozy(range(min..=max))]`) via trait dispatch.
+    fn check_range_f64_field(&self, field: &str, _min: f64, _max: f64) -> Result<(), SchemaError> {
+        Err(SchemaError::InvalidType {
+            field: field.to_owned(),
+            message: "float range constraint is not supported for this field type".into(),
+        })
+    }
+
+    /// Check maximum collection/reference item count (`#[cozy(max_items = N)]`) via trait dispatch.
+    fn check_max_items_field(&self, field: &str, _max_items: usize) -> Result<(), SchemaError> {
+        Err(SchemaError::InvalidType {
+            field: field.to_owned(),
+            message: "max_items constraint is not supported for this field type".into(),
+        })
+    }
+}
+
+fn static_field_type_to_json(ty: FieldType) -> serde_json::Value {
+    match ty {
+        FieldType::String => serde_json::json!("string"),
+        FieldType::Bool => serde_json::json!("bool"),
+        FieldType::I64 => serde_json::json!("int"),
+        FieldType::U64 | FieldType::Seed => serde_json::json!("uint"),
+        FieldType::F64 => serde_json::json!("float"),
+        FieldType::Prompt => serde_json::json!({ "prompt": {} }),
+        FieldType::AspectRatio => serde_json::json!("aspect_ratio"),
+        FieldType::ImageFormat => serde_json::json!({ "literal": ["png", "webp", "jpeg"] }),
+        FieldType::StagedMedia(kind) => serde_json::json!({ "asset": kind.as_str() }),
+        FieldType::List(inner) => serde_json::json!({ "list": static_field_type_to_json(*inner) }),
+        FieldType::MapStringToF64List => {
+            serde_json::json!({ "map": { "key": "string", "value": { "list": "float" } } })
+        }
+        FieldType::Json => serde_json::json!("json"),
+    }
+}
+
+fn runtime_spec_from_static(f: &InputFieldSpec) -> RuntimeFieldSpec {
+    let type_json = f
+        .type_json
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_else(|| static_field_type_to_json(f.ty));
+    let media_kind = match f.ty {
+        FieldType::StagedMedia(k) => Some(k),
+        FieldType::List(inner) => match *inner {
+            FieldType::StagedMedia(k) => Some(k),
+            _ => None,
+        },
+        _ => None,
+    };
+    RuntimeFieldSpec {
+        name: f.name,
+        aliases: f.aliases,
+        doc: f.doc,
+        type_json,
+        required: f.required,
+        default: f.default.map(|d| d.to_json()),
+        media_kind,
+        is_prompt: matches!(f.ty, FieldType::Prompt),
+        is_list: matches!(f.ty, FieldType::List(_)),
+        advanced: f.advanced,
+        hidden: f.hidden,
+    }
+}
+
+macro_rules! impl_int_field_schema {
+    ($json:literal, $($ty:ty),+ $(,)?) => {
+        $(
+            impl InputFieldSchema for $ty {
+                fn field_type_json() -> serde_json::Value {
+                    serde_json::json!($json)
+                }
+                fn parse_wire_field(field: &str, value: serde_json::Value) -> Result<Self, SchemaError> {
+                    __private::deserialize_field::<Self>(field, value)
+                }
+                fn check_range_i64_field(&self, field: &str, min: i64, max: i64) -> Result<(), SchemaError> {
+                    __private::check_range_i128(field, *self as i128, min, max)
+                }
+                fn check_range_f64_field(&self, field: &str, min: f64, max: f64) -> Result<(), SchemaError> {
+                    __private::check_range_f64(field, *self as f64, min, max)
+                }
+            }
+        )+
+    };
+}
+
+impl_int_field_schema!("int", i8, i16, i32, i64, isize);
+impl_int_field_schema!("uint", u8, u16, u32, u64, usize);
+
+impl InputFieldSchema for bool {
+    fn field_type_json() -> serde_json::Value {
+        serde_json::json!("bool")
+    }
+    fn parse_wire_field(field: &str, value: serde_json::Value) -> Result<Self, SchemaError> {
+        __private::deserialize_field::<Self>(field, value)
+    }
+}
+
+impl InputFieldSchema for String {
+    fn field_type_json() -> serde_json::Value {
+        serde_json::json!("string")
+    }
+    fn parse_wire_field(field: &str, value: serde_json::Value) -> Result<Self, SchemaError> {
+        __private::deserialize_field::<Self>(field, value)
+    }
+}
+
+impl InputFieldSchema for f32 {
+    fn field_type_json() -> serde_json::Value {
+        serde_json::json!("float")
+    }
+    fn parse_wire_field(field: &str, value: serde_json::Value) -> Result<Self, SchemaError> {
+        let v = __private::deserialize_field::<Self>(field, value)?;
+        __private::check_finite_f64(field, f64::from(v))?;
+        Ok(v)
+    }
+    fn validate_field(&self, field: &str) -> Result<(), SchemaError> {
+        __private::check_finite_f64(field, f64::from(*self))
+    }
+    fn check_range_f64_field(&self, field: &str, min: f64, max: f64) -> Result<(), SchemaError> {
+        __private::check_range_f64(field, f64::from(*self), min, max)
+    }
+}
+
+impl InputFieldSchema for f64 {
+    fn field_type_json() -> serde_json::Value {
+        serde_json::json!("float")
+    }
+    fn parse_wire_field(field: &str, value: serde_json::Value) -> Result<Self, SchemaError> {
+        let v = __private::deserialize_field::<Self>(field, value)?;
+        __private::check_finite_f64(field, v)?;
+        Ok(v)
+    }
+    fn validate_field(&self, field: &str) -> Result<(), SchemaError> {
+        __private::check_finite_f64(field, *self)
+    }
+    fn check_range_f64_field(&self, field: &str, min: f64, max: f64) -> Result<(), SchemaError> {
+        __private::check_range_f64(field, *self, min, max)
+    }
+}
+
+impl InputFieldSchema for PromptInput {
+    fn field_type_json() -> serde_json::Value {
+        serde_json::json!({ "prompt": {} })
+    }
+    fn is_prompt() -> bool {
+        true
+    }
+    fn parse_wire_field(field: &str, value: serde_json::Value) -> Result<Self, SchemaError> {
+        PromptInput::from_wire_value(field, value)
+    }
+    fn validate_field(&self, field: &str) -> Result<(), SchemaError> {
+        self.validate_refs(field)
+    }
+    fn resolve_staged_field(
+        &mut self,
+        field: &str,
+        allowed_kinds: &[MediaKind],
+        staged: &StagedInputs,
+    ) -> Result<(), SchemaError> {
+        self.resolve_staged(field, allowed_kinds, staged)
+    }
+    fn check_max_items_field(&self, field: &str, max_items: usize) -> Result<(), SchemaError> {
+        __private::check_max_items(field, self.references.len(), max_items)
+    }
+}
+
+impl InputFieldSchema for AspectRatio {
+    fn field_type_json() -> serde_json::Value {
+        serde_json::json!("aspect_ratio")
+    }
+    fn parse_wire_field(field: &str, value: serde_json::Value) -> Result<Self, SchemaError> {
+        __private::parse_aspect_ratio(field, value)
+    }
+}
+
+impl InputFieldSchema for ImageFormat {
+    fn field_type_json() -> serde_json::Value {
+        serde_json::json!({ "literal": ["png", "webp", "jpeg"] })
+    }
+    fn parse_wire_field(field: &str, value: serde_json::Value) -> Result<Self, SchemaError> {
+        __private::deserialize_field::<Self>(field, value)
+    }
+}
+
+impl InputFieldSchema for StagedMedia {
+    fn field_type_json() -> serde_json::Value {
+        serde_json::json!({ "asset": "media" })
+    }
+    fn parse_wire_field(field: &str, value: serde_json::Value) -> Result<Self, SchemaError> {
+        StagedMedia::from_wire_value(field, value)
+    }
+    fn validate_field(&self, field: &str) -> Result<(), SchemaError> {
+        self.validate_ref(field)
+    }
+    fn resolve_staged_field(
+        &mut self,
+        field: &str,
+        allowed_kinds: &[MediaKind],
+        staged: &StagedInputs,
+    ) -> Result<(), SchemaError> {
+        if allowed_kinds.len() == 1 {
+            self.resolve(field, allowed_kinds[0], staged)
+        } else {
+            self.resolve_any_of(field, allowed_kinds, staged)
+        }
+    }
+}
+
+impl InputFieldSchema for serde_json::Value {
+    fn field_type_json() -> serde_json::Value {
+        serde_json::json!("json")
+    }
+    fn parse_wire_field(_field: &str, value: serde_json::Value) -> Result<Self, SchemaError> {
+        Ok(value)
+    }
+}
+
+impl<T: InputFieldSchema> InputFieldSchema for Option<T> {
+    fn field_type_json() -> serde_json::Value {
+        serde_json::json!({ "union": ["null", T::field_type_json()] })
+    }
+    fn is_optional() -> bool {
+        true
+    }
+    fn is_list() -> bool {
+        T::is_list()
+    }
+    fn is_prompt() -> bool {
+        T::is_prompt()
+    }
+    fn media_kind() -> Option<MediaKind> {
+        T::media_kind()
+    }
+    fn parse_wire_field(field: &str, value: serde_json::Value) -> Result<Self, SchemaError> {
+        match value {
+            serde_json::Value::Null => Ok(None),
+            other => T::parse_wire_field(field, other).map(Some),
+        }
+    }
+    fn validate_field(&self, field: &str) -> Result<(), SchemaError> {
+        if let Some(inner) = self {
+            inner.validate_field(field)?;
+        }
+        Ok(())
+    }
+    fn resolve_staged_field(
+        &mut self,
+        field: &str,
+        allowed_kinds: &[MediaKind],
+        staged: &StagedInputs,
+    ) -> Result<(), SchemaError> {
+        if let Some(inner) = self {
+            inner.resolve_staged_field(field, allowed_kinds, staged)?;
+        }
+        Ok(())
+    }
+    fn check_range_i64_field(&self, field: &str, min: i64, max: i64) -> Result<(), SchemaError> {
+        if let Some(inner) = self {
+            inner.check_range_i64_field(field, min, max)?;
+        }
+        Ok(())
+    }
+    fn check_range_f64_field(&self, field: &str, min: f64, max: f64) -> Result<(), SchemaError> {
+        if let Some(inner) = self {
+            inner.check_range_f64_field(field, min, max)?;
+        }
+        Ok(())
+    }
+    fn check_max_items_field(&self, field: &str, max_items: usize) -> Result<(), SchemaError> {
+        if let Some(inner) = self {
+            inner.check_max_items_field(field, max_items)?;
+        }
+        Ok(())
+    }
+}
+
+impl<T: InputFieldSchema> InputFieldSchema for Vec<T> {
+    fn field_type_json() -> serde_json::Value {
+        serde_json::json!({ "list": T::field_type_json() })
+    }
+    fn is_list() -> bool {
+        true
+    }
+    fn media_kind() -> Option<MediaKind> {
+        T::media_kind()
+    }
+    fn parse_wire_field(field: &str, value: serde_json::Value) -> Result<Self, SchemaError> {
+        match value {
+            serde_json::Value::Array(items) => items
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| T::parse_wire_field(&format!("{field}[{i}]"), v))
+                .collect(),
+            other => Err(SchemaError::InvalidType {
+                field: field.to_owned(),
+                message: format!(
+                    "expected array, got {}",
+                    crate::types::json_type_name(&other)
+                ),
+            }),
+        }
+    }
+    fn validate_field(&self, field: &str) -> Result<(), SchemaError> {
+        for (i, item) in self.iter().enumerate() {
+            item.validate_field(&format!("{field}[{i}]"))?;
+        }
+        Ok(())
+    }
+    fn resolve_staged_field(
+        &mut self,
+        field: &str,
+        allowed_kinds: &[MediaKind],
+        staged: &StagedInputs,
+    ) -> Result<(), SchemaError> {
+        for (i, item) in self.iter_mut().enumerate() {
+            item.resolve_staged_field(&format!("{field}[{i}]"), allowed_kinds, staged)?;
+        }
+        Ok(())
+    }
+    fn check_range_i64_field(&self, field: &str, min: i64, max: i64) -> Result<(), SchemaError> {
+        for item in self {
+            item.check_range_i64_field(field, min, max)?;
+        }
+        Ok(())
+    }
+    fn check_range_f64_field(&self, field: &str, min: f64, max: f64) -> Result<(), SchemaError> {
+        for item in self {
+            item.check_range_f64_field(field, min, max)?;
+        }
+        Ok(())
+    }
+    fn check_max_items_field(&self, field: &str, max_items: usize) -> Result<(), SchemaError> {
+        __private::check_max_items(field, self.len(), max_items)
+    }
+}
+
+impl InputFieldSchema for BTreeMap<String, Vec<f64>> {
+    fn field_type_json() -> serde_json::Value {
+        serde_json::json!({ "map": { "key": "string", "value": { "list": "float" } } })
+    }
+    fn parse_wire_field(field: &str, value: serde_json::Value) -> Result<Self, SchemaError> {
+        __private::deserialize_field::<Self>(field, value)
+    }
+}
+
+impl InputFieldSchema for HashMap<String, Vec<f64>> {
+    fn field_type_json() -> serde_json::Value {
+        serde_json::json!({ "map": { "key": "string", "value": { "list": "float" } } })
+    }
+    fn parse_wire_field(field: &str, value: serde_json::Value) -> Result<Self, SchemaError> {
+        __private::deserialize_field::<Self>(field, value)
+    }
+}
 
 /// Single-source-of-truth contract for a model entrypoint's typed inputs.
 ///
@@ -75,6 +504,82 @@ pub trait ModelInputs: Sized {
     /// }
     /// ```
     fn into_fields(self) -> Self::Consumed;
+
+    /// Runtime trait-classified field schemas (preferring [`InputFieldSchema`] over syntactic
+    /// type names) (`API-REVISION.md` A8).
+    fn runtime_fields() -> Vec<RuntimeFieldSpec> {
+        Self::FIELDS.iter().map(runtime_spec_from_static).collect()
+    }
+
+    /// Canonical JSON wire schema derived directly from this `ModelInputs` declaration.
+    fn wire_schema_json() -> serde_json::Value {
+        let fields: Vec<serde_json::Value> = Self::runtime_fields()
+            .into_iter()
+            .map(|f| {
+                let mut m = serde_json::Map::new();
+                m.insert("name".into(), serde_json::Value::String(f.name.to_owned()));
+                m.insert("type".into(), f.type_json);
+                m.insert("required".into(), serde_json::Value::Bool(f.required));
+                if let Some(default) = f.default {
+                    m.insert("default".into(), default);
+                }
+                if !f.aliases.is_empty() {
+                    m.insert("aliases".into(), serde_json::json!(f.aliases));
+                }
+                if !f.doc.is_empty() {
+                    m.insert("doc".into(), serde_json::Value::String(f.doc.to_owned()));
+                }
+                if let Some(kind) = f.media_kind {
+                    m.insert(
+                        "media_kind".into(),
+                        serde_json::Value::String(kind.as_str().to_owned()),
+                    );
+                }
+                if f.advanced {
+                    m.insert("advanced".into(), serde_json::Value::Bool(true));
+                }
+                if f.hidden {
+                    m.insert("hidden".into(), serde_json::Value::Bool(true));
+                }
+                serde_json::Value::Object(m)
+            })
+            .collect();
+        let mut root = serde_json::Map::new();
+        root.insert(
+            "entrypoint".into(),
+            serde_json::Value::String(Self::ENTRYPOINT.to_owned()),
+        );
+        if !Self::SUMMARY.is_empty() {
+            root.insert(
+                "summary".into(),
+                serde_json::Value::String(Self::SUMMARY.to_owned()),
+            );
+        }
+        root.insert("fields".into(), serde_json::Value::Array(fields));
+        if !Self::RETIRED_FIELDS.is_empty() {
+            let mut retired = serde_json::Map::new();
+            for r in Self::RETIRED_FIELDS {
+                retired.insert(
+                    r.name.to_owned(),
+                    serde_json::Value::String(r.reason.to_owned()),
+                );
+            }
+            root.insert("retired_fields".into(), serde_json::Value::Object(retired));
+        }
+        if let Some(c) = Self::CANVAS {
+            root.insert(
+                "canvas".into(),
+                serde_json::json!({
+                    "grid": c.grid,
+                    "min_side": c.min_side,
+                    "max_side": c.max_side,
+                    "max_mp": c.max_mp,
+                    "default_mp": c.default_mp,
+                }),
+            );
+        }
+        serde_json::Value::Object(root)
+    }
 }
 
 /// Helper trait implemented by structs that can be embedded via `#[cozy(flatten)]`.
@@ -98,6 +603,14 @@ pub trait FlattenInputs: Sized {
 
     /// Resolve staged media references inside the flattened struct.
     fn resolve_staged_flattened(&mut self, staged: &StagedInputs) -> Result<(), SchemaError>;
+
+    /// Runtime trait-classified field schemas contributed by this flattened struct.
+    fn flattened_runtime_fields() -> Vec<RuntimeFieldSpec> {
+        Self::FLATTENED_FIELDS
+            .iter()
+            .map(runtime_spec_from_static)
+            .collect()
+    }
 }
 
 /// Private runtime helpers invoked by code generated by `#[derive(ModelInputs)]`.
@@ -106,11 +619,213 @@ pub trait FlattenInputs: Sized {
 pub mod __private {
     pub use serde_json;
 
+    use std::marker::PhantomData;
+
     use serde::de::DeserializeOwned;
     use serde_json::{Map, Value};
 
+    use super::InputFieldSchema;
     use crate::error::SchemaError;
-    use crate::types::{AspectRatio, PromptInput, StagedMedia, json_type_name};
+    use crate::types::{
+        AspectRatio, MediaKind, PromptInput, StagedInputs, StagedMedia, json_type_name,
+    };
+
+    /// Autoref probe enabling trait-based `InputFieldSchema` dispatch with zero-break fallback
+    /// for plain `DeserializeOwned` custom types (`API-REVISION.md` A8).
+    pub struct SchemaProbe<T>(pub PhantomData<fn() -> T>);
+
+    pub trait SpecializedFieldSchema<T> {
+        fn field_type_json(&self) -> Value;
+        fn media_kind(&self) -> Option<MediaKind>;
+        fn is_prompt(&self) -> bool;
+        fn is_list(&self) -> bool;
+        fn parse_wire(&self, field: &str, value: Value) -> Result<T, SchemaError>;
+        fn validate_wire(&self, field: &str, val: &T) -> Result<(), SchemaError>;
+        fn resolve_staged_wire(
+            &self,
+            field: &str,
+            val: &mut T,
+            allowed: &[MediaKind],
+            staged: &StagedInputs,
+        ) -> Result<(), SchemaError>;
+        fn check_range_i64_wire(
+            &self,
+            field: &str,
+            val: &T,
+            min: i64,
+            max: i64,
+        ) -> Result<(), SchemaError>;
+        fn check_range_f64_wire(
+            &self,
+            field: &str,
+            val: &T,
+            min: f64,
+            max: f64,
+        ) -> Result<(), SchemaError>;
+        fn check_max_items_wire(
+            &self,
+            field: &str,
+            val: &T,
+            max_items: usize,
+        ) -> Result<(), SchemaError>;
+    }
+
+    impl<T: InputFieldSchema> SpecializedFieldSchema<T> for &SchemaProbe<T> {
+        fn field_type_json(&self) -> Value {
+            T::field_type_json()
+        }
+        fn media_kind(&self) -> Option<MediaKind> {
+            T::media_kind()
+        }
+        fn is_prompt(&self) -> bool {
+            T::is_prompt()
+        }
+        fn is_list(&self) -> bool {
+            T::is_list()
+        }
+        fn parse_wire(&self, field: &str, value: Value) -> Result<T, SchemaError> {
+            T::parse_wire_field(field, value)
+        }
+        fn validate_wire(&self, field: &str, val: &T) -> Result<(), SchemaError> {
+            val.validate_field(field)
+        }
+        fn resolve_staged_wire(
+            &self,
+            field: &str,
+            val: &mut T,
+            allowed: &[MediaKind],
+            staged: &StagedInputs,
+        ) -> Result<(), SchemaError> {
+            val.resolve_staged_field(field, allowed, staged)
+        }
+        fn check_range_i64_wire(
+            &self,
+            field: &str,
+            val: &T,
+            min: i64,
+            max: i64,
+        ) -> Result<(), SchemaError> {
+            val.check_range_i64_field(field, min, max)
+        }
+        fn check_range_f64_wire(
+            &self,
+            field: &str,
+            val: &T,
+            min: f64,
+            max: f64,
+        ) -> Result<(), SchemaError> {
+            val.check_range_f64_field(field, min, max)
+        }
+        fn check_max_items_wire(
+            &self,
+            field: &str,
+            val: &T,
+            max_items: usize,
+        ) -> Result<(), SchemaError> {
+            val.check_max_items_field(field, max_items)
+        }
+    }
+
+    pub trait FallbackFieldSchema<T> {
+        fn field_type_json(&self) -> Value;
+        fn media_kind(&self) -> Option<MediaKind>;
+        fn is_prompt(&self) -> bool;
+        fn is_list(&self) -> bool;
+        fn parse_wire(&self, field: &str, value: Value) -> Result<T, SchemaError>;
+        fn validate_wire(&self, field: &str, val: &T) -> Result<(), SchemaError>;
+        fn resolve_staged_wire(
+            &self,
+            field: &str,
+            val: &mut T,
+            allowed: &[MediaKind],
+            staged: &StagedInputs,
+        ) -> Result<(), SchemaError>;
+        fn check_range_i64_wire(
+            &self,
+            field: &str,
+            val: &T,
+            min: i64,
+            max: i64,
+        ) -> Result<(), SchemaError>;
+        fn check_range_f64_wire(
+            &self,
+            field: &str,
+            val: &T,
+            min: f64,
+            max: f64,
+        ) -> Result<(), SchemaError>;
+        fn check_max_items_wire(
+            &self,
+            field: &str,
+            val: &T,
+            max_items: usize,
+        ) -> Result<(), SchemaError>;
+    }
+
+    impl<T: DeserializeOwned> FallbackFieldSchema<T> for SchemaProbe<T> {
+        fn field_type_json(&self) -> Value {
+            serde_json::json!("json")
+        }
+        fn media_kind(&self) -> Option<MediaKind> {
+            None
+        }
+        fn is_prompt(&self) -> bool {
+            false
+        }
+        fn is_list(&self) -> bool {
+            false
+        }
+        fn parse_wire(&self, field: &str, value: Value) -> Result<T, SchemaError> {
+            deserialize_field::<T>(field, value)
+        }
+        fn validate_wire(&self, _field: &str, _val: &T) -> Result<(), SchemaError> {
+            Ok(())
+        }
+        fn resolve_staged_wire(
+            &self,
+            _field: &str,
+            _val: &mut T,
+            _allowed: &[MediaKind],
+            _staged: &StagedInputs,
+        ) -> Result<(), SchemaError> {
+            Ok(())
+        }
+        fn check_range_i64_wire(
+            &self,
+            field: &str,
+            _val: &T,
+            _min: i64,
+            _max: i64,
+        ) -> Result<(), SchemaError> {
+            Err(SchemaError::InvalidType {
+                field: field.to_owned(),
+                message: "integer range constraint requires InputFieldSchema".into(),
+            })
+        }
+        fn check_range_f64_wire(
+            &self,
+            field: &str,
+            _val: &T,
+            _min: f64,
+            _max: f64,
+        ) -> Result<(), SchemaError> {
+            Err(SchemaError::InvalidType {
+                field: field.to_owned(),
+                message: "float range constraint requires InputFieldSchema".into(),
+            })
+        }
+        fn check_max_items_wire(
+            &self,
+            field: &str,
+            _val: &T,
+            _max_items: usize,
+        ) -> Result<(), SchemaError> {
+            Err(SchemaError::InvalidType {
+                field: field.to_owned(),
+                message: "max_items constraint requires InputFieldSchema".into(),
+            })
+        }
+    }
 
     pub fn take_field_or_alias(
         entrypoint: &'static str,

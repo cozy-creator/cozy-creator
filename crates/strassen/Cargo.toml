@@ -19,10 +19,13 @@ cuda = ["strassen-kernels/cuda", "varena/cuda", "dep:libloading"]
 metal = ["strassen-kernels/metal", "varena/metal", "dep:libloading"]
 
 [dependencies]
+cozy-inputs-derive.workspace = true
+cozy-plugin-spec.workspace = true
 cozytensors.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 strassen-kernels = { workspace = true, default-features = false }
+strassen-media = { workspace = true, default-features = false }
 tensorfs = { workspace = true, default-features = false }
 thiserror.workspace = true
 tracing.workspace = true
