@@ -523,6 +523,7 @@ fn attach_slot_config<'a>(
     host: SessionRequestHost<'a>,
     arch: user_pkg::Arch,
     cfg_bytes: &[u8],
+    is_gguf: bool,
 ) -> Result<SessionRequestHost<'a>, String> {
     match arch {
         user_pkg::Arch::Qwen3 => {
@@ -532,8 +533,12 @@ fn attach_slot_config<'a>(
                 .map_err(|e| e.to_string())
         }
         user_pkg::Arch::Qwen35 => {
-            let cfg = Qwen35Config::from_hf_config_json(cfg_bytes)
+            let mut cfg = Qwen35Config::from_hf_config_json(cfg_bytes)
                 .map_err(|e| format!("parse Qwen35Config: {e}"))?;
+            if is_gguf {
+                // Stock llama.cpp Qwen3.5 GGUFs pre-bake `(1 + w)` into RMSNorm weights.
+                cfg.zero_centered_rmsnorm = false;
+            }
             host.with_slot_config("llm", &cfg)
                 .map_err(|e| e.to_string())
         }
@@ -630,9 +635,17 @@ fn main() {
     let budget = resolve_budget(is_cuda, total_vram_mib, cli.vram_cap_gib);
 
     let store = Arc::new(CheckpointWeightStore::new());
+    let is_gguf = cli.gguf_file.is_some();
     let (cfg_bytes, tok, source_kind, source_path) = if let Some(ref gguf) = cli.gguf_file {
         let meta = GgufMetadata::from_file(gguf).expect("parse GGUF metadata");
-        let cfg_b = meta.to_hf_config_json().expect("GGUF to HF config json");
+        let cfg_b = if matches!(arch, user_pkg::Arch::Qwen35)
+            && let Some(ref tdir) = cli.tokenizer_dir
+            && tdir.join("config.json").exists()
+        {
+            std::fs::read(tdir.join("config.json")).expect("read HF config.json for GGUF Qwen3.5")
+        } else {
+            meta.to_hf_config_json().expect("GGUF to HF config json")
+        };
         let tok = if let Some(ref tdir) = cli.tokenizer_dir {
             load_hf_tokenizer(tdir).expect("load tokenizer-dir")
         } else {
@@ -680,6 +693,7 @@ fn main() {
                 .with_tokenizer("llm", tok.clone()),
             arch,
             &cfg_bytes,
+            is_gguf,
         )
         .expect("attach config");
         for p in &cli.prompts {
@@ -697,6 +711,7 @@ fn main() {
                 .with_tokenizer("llm", tok.clone()),
             arch,
             &cfg_bytes,
+            is_gguf,
         )
         .expect("attach config");
         let _ = with_request(&mut host, |req| {
@@ -749,6 +764,7 @@ fn main() {
                             }),
                         arch,
                         &cfg_bytes,
+                        is_gguf,
                     )?;
                     let (out, wall_s) = with_request(&mut host, |req| {
                         block_on(user_pkg::generate_from_ids(
@@ -910,6 +926,7 @@ fn main() {
                     .with_capture_prefill_logits(true),
                 arch,
                 &cfg_bytes,
+                is_gguf,
             )
             .expect("attach config");
             with_request(&mut host, |req| {
@@ -968,6 +985,7 @@ fn main() {
                 .with_tokenizer("llm", tok.clone()),
             arch,
             &cfg_bytes,
+            is_gguf,
         )
         .expect("attach config");
         let (eager_out, _) = with_request(&mut host, |req| {

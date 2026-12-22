@@ -529,7 +529,6 @@ struct WarmGraphFastEntry {
     slot_idx: usize,
     check_receipt: crate::exec::check::CheckReceipt,
     host_input_slices: Vec<(ValId, ArenaSlice)>,
-    last_host_inputs: Vec<Vec<u8>>,
     direct_input_vals: Vec<(ValId, u64)>,
     device_input_slices: Vec<(ValId, ArenaSlice)>,
     device_output_slices: Vec<(ValId, ArenaSlice)>,
@@ -1966,18 +1965,10 @@ impl LiveExecBackend {
                 context: "warm_decode_fast_replay".to_owned(),
                 detail: "CUDA arena not allocated".to_owned(),
             })?;
-            for (idx, (&bytes, &(_, slice))) in host_inputs
+            for (&bytes, &(_, slice)) in host_inputs
                 .iter()
                 .zip(entry.host_input_slices.iter())
-                .enumerate()
             {
-                if entry
-                    .last_host_inputs
-                    .get(idx)
-                    .is_some_and(|prev| prev.as_slice() == bytes)
-                {
-                    continue;
-                }
                 let off = slice.offset as usize;
                 let len = bytes.len();
                 if len > 0 {
@@ -2000,10 +1991,6 @@ impl LiveExecBackend {
                             .map_err(|e| map_strassen_err("warm_decode_fast_h2d", len as u64, e))?;
                     }
                     uploaded_h2d = uploaded_h2d.saturating_add(len as u64);
-                }
-                if let Some(slot) = entry.last_host_inputs.get_mut(idx) {
-                    slot.clear();
-                    slot.extend_from_slice(bytes);
                 }
             }
 
@@ -2070,7 +2057,6 @@ impl LiveExecBackend {
     ) -> WarmGraphFastEntry {
         let mut d_hash: u64 = 0xcbf29ce484222325;
         let mut host_input_slices = Vec::new();
-        let mut last_host_inputs = Vec::new();
         let mut direct_input_vals = Vec::new();
         let mut device_input_slices = Vec::new();
         let mut missing_input = false;
@@ -2080,9 +2066,8 @@ impl LiveExecBackend {
                 continue;
             };
             match inputs.get(&v) {
-                Some(ExecInput::Host(bytes)) => {
+                Some(ExecInput::Host(_)) => {
                     host_input_slices.push((v, slice));
-                    last_host_inputs.push(bytes.to_vec());
                 }
                 Some(ExecInput::DeviceDirect(_)) => {
                     if let Some(&p) = state.direct_device_input_ptrs.get(&v) {
@@ -2139,7 +2124,6 @@ impl LiveExecBackend {
             slot_idx,
             check_receipt,
             host_input_slices,
-            last_host_inputs,
             direct_input_vals,
             device_input_slices,
             device_output_slices,
@@ -2242,20 +2226,6 @@ impl LiveExecBackend {
                             self.copy_device_input(slice, desc, handle)?;
                         }
                         ExecInput::DeviceDirect(_) => {}
-                    }
-                }
-                if let Some(entry) = self
-                    .cuda_state
-                    .as_mut()
-                    .and_then(|s| s.warm_graph_fast_path.as_mut())
-                {
-                    for (idx, &(v, _)) in entry.host_input_slices.iter().enumerate() {
-                        if let Some(ExecInput::Host(bytes)) = inputs.get(&v)
-                            && let Some(slot) = entry.last_host_inputs.get_mut(idx)
-                        {
-                            slot.clear();
-                            slot.extend_from_slice(bytes);
-                        }
                     }
                 }
                 {
@@ -8978,11 +8948,6 @@ impl ExecBackend for LiveExecBackend {
             state.scalar_staging_cursor = 0;
             state.direct_device_input_ptrs.clear();
             state.scratch_val_ptrs.clear();
-            if let Some(entry) = state.warm_graph_fast_path.as_mut() {
-                for slot in &mut entry.last_host_inputs {
-                    slot.clear();
-                }
-            }
             if let Ok(mut guard) = state.cached_i64_scalars.lock() {
                 guard.clear();
             }

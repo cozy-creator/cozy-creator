@@ -6339,10 +6339,7 @@ where
 {
     let tok_bytes = (token_id as i32).to_le_bytes();
     let pos_1d = pos_val.to_le_bytes();
-    let mut pos_4d = [0u8; 16];
-    pos_4d[0..4].copy_from_slice(&pos_1d);
-    pos_4d[4..8].copy_from_slice(&pos_1d);
-    pos_4d[8..12].copy_from_slice(&pos_1d);
+    let pos_4d = pack_mrope_1tok_bytes(pos_val);
     let out_row_bytes = 0i32.to_le_bytes();
     let ord_bytes = (cursor as i32).to_le_bytes();
     let pl_bytes = (cursor as i64).to_le_bytes();
