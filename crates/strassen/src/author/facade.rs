@@ -1507,6 +1507,7 @@ pub struct SessionRequestHost<'a> {
     next_id: u64,
     handles: HashMap<u64, DeviceTensorId>,
     states: HashMap<u64, StateBinding>,
+    run_io_history: Vec<(u64, u64)>,
     text_encoder: Option<TextEncoderFn<'a>>,
     image_encoder: Option<ImageEncoderFn<'a>>,
     image_decoder: Option<ImageDecoderFn<'a>>,
@@ -1526,6 +1527,7 @@ impl<'a> SessionRequestHost<'a> {
             next_id: 1,
             handles: HashMap::new(),
             states: HashMap::new(),
+            run_io_history: Vec::new(),
             text_encoder: None,
             image_encoder: None,
             image_decoder: None,
@@ -1591,6 +1593,19 @@ impl<'a> SessionRequestHost<'a> {
     #[inline]
     pub fn session_mut(&mut self) -> &mut AuthorSession {
         self.session
+    }
+
+    /// Inspect `(host_to_device_input_bytes_last_run, device_to_host_output_bytes_last_run)`
+    /// recorded after each graph execution on this host (host/conformance telemetry only).
+    #[inline]
+    pub fn run_io_history(&self) -> &[(u64, u64)] {
+        &self.run_io_history
+    }
+
+    /// Clear recorded per-run host I/O telemetry (host/conformance telemetry only).
+    #[inline]
+    pub fn clear_run_io_history(&mut self) {
+        self.run_io_history.clear();
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -1701,6 +1716,11 @@ impl RequestHost for SessionRequestHost<'_> {
         let (bound_out, _) =
             self.session
                 .execute_graph_with_bindings(graph, &input_map, &output_bindings)?;
+        let st = self.session.stats();
+        self.run_io_history.push((
+            st.host_to_device_input_bytes_last_run,
+            st.device_to_host_output_bytes_last_run,
+        ));
 
         let mut results = Vec::with_capacity(bound_out.ordered_outputs.len());
         for item in bound_out.ordered_outputs {

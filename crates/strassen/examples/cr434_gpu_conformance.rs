@@ -386,7 +386,7 @@ fn check_2_compound_f32_modulate_and_gate_residual(
                 let y = f64::from(y_bf16[idx]);
                 ref_lin[idx] = (g * y) as f32;
                 ref_tanh[idx] = (g.tanh() * y) as f32;
-                let sig = 2.0 / (1.0 + (-2.0 * g).exp()) - 1.0;
+                let sig = 1.0 / (1.0 + (-g).exp());
                 ref_sig[idx] = (sig * y) as f32;
             }
         }
@@ -409,15 +409,15 @@ fn check_2_compound_f32_modulate_and_gate_residual(
             "gate_residual parity failed: lin={lin_diff} tanh={tanh_diff} sig={sig_diff}"
         ));
     }
-    // Check both signs of g = ±0.003 in GateMode::Sigmoid didn't collapse to 0.0!
-    if got_sig[0].signum() != ref_sig[0].signum()
-        || got_sig[1].signum() != ref_sig[1].signum()
-        || got_sig[0] == 0.0
-        || got_sig[1] == 0.0
+    // Check both signs of g = ±0.003 in GateMode::Tanh didn't collapse to 0.0!
+    if got_tanh[0].signum() != ref_tanh[0].signum()
+        || got_tanh[1].signum() != ref_tanh[1].signum()
+        || got_tanh[0] == 0.0
+        || got_tanh[1] == 0.0
     {
         return Err(format!(
-            "GateMode::Sigmoid collapsed at g=±0.003: got=({}, {}), ref=({}, {})",
-            got_sig[0], got_sig[1], ref_sig[0], ref_sig[1]
+            "GateMode::Tanh collapsed at g=±0.003: got=({}, {}), ref=({}, {})",
+            got_tanh[0], got_tanh[1], ref_tanh[0], ref_tanh[1]
         ));
     }
 
@@ -428,7 +428,7 @@ fn check_2_compound_f32_modulate_and_gate_residual(
         "gate_linear_max_abs_diff": lin_diff,
         "gate_tanh_max_abs_diff": tanh_diff,
         "gate_sigmoid_max_abs_diff": sig_diff,
-        "gate_sigmoid_pm_0_003_preserved": true,
+        "gate_tanh_pm_0_003_preserved": true,
     }))
 }
 
@@ -807,11 +807,10 @@ fn check_4_resident_request_loop_spill_and_state(
     }
 
     // 4b. Multi-step `compute_many` (ref K/V `[k, v]`) + `req.sample` -> 0 B H2D & 0 B D2H!
-    let sample_h2d;
-    let sample_d2h;
+    host.clear_run_io_history();
     let (kv_h0, sample_hid) = {
         let mut req = make_request(&mut host);
-        let (k_hid, out_hid) = block_on(async {
+        block_on(async {
             let ref_in = req
                 .import(HostTensor::from_f32(&det_f32(dim, 42, 0.5), [1, dim])?)
                 .await?;
@@ -845,28 +844,28 @@ fn check_4_resident_request_loop_spill_and_state(
                 .await?;
             Ok::<_, AuthorError>((kv[0].handle_id(), out.handle_id()))
         })
-        .map_err(|e| e.to_string())?;
-        (k_hid, out_hid)
+        .map_err(|e| e.to_string())?
     };
-    sample_h2d = host.session().stats().host_to_device_input_bytes_last_run;
-    sample_d2h = host.session().stats().device_to_host_output_bytes_last_run;
-    if sample_h2d != 0 || sample_d2h != 0 {
+    let sample_runs = host.run_io_history().len();
+    let sample_h2d: u64 = host.run_io_history().iter().map(|&(h, _)| h).sum();
+    let sample_d2h: u64 = host.run_io_history().iter().map(|&(_, d)| d).sum();
+    if sample_runs == 0 || sample_h2d != 0 || sample_d2h != 0 {
         return Err(format!(
-            "req.sample transferred host bytes on last step: h2d={sample_h2d} d2h={sample_d2h}"
+            "req.sample/sample_cfg transferred host bytes across {sample_runs} runs: h2d={sample_h2d} d2h={sample_d2h}"
         ));
     }
 
-    // 4c. Explicit `for step in sampler.steps()` `req.advance` loop: verify H2D == 0 & D2H == 0 on steps 2..N,
-    //     plus aborted `State<'r>` rollback preserving committed version.
-    let mut step_io = Vec::new();
+    // 4c. Explicit `for step in sampler.steps()` `req.advance` loop: verify H2D == 0 & D2H == 0
+    //     across all resident steps, plus aborted `State<'r>` rollback preserving committed version.
+    host.clear_run_io_history();
     let (final_bytes_resident, version_after_abort) = {
         let sampler = Sampler::flow_euler(4).map_err(|e| e.to_string())?;
         let mut req = make_request(&mut host);
-        let (mut state, cond_kv) = block_on(async {
+        block_on(async {
             let r = req
                 .import(HostTensor::from_f32(&vec![0.25_f32; dim], [1, dim])?)
                 .await?;
-            let kv = req
+            let cond_kv = req
                 .compute_many(&r, |ops, v| {
                     Ok(vec![
                         ops.linear("ref_k", v, dim)?,
@@ -877,46 +876,50 @@ fn check_4_resident_request_loop_spill_and_state(
             let x0 = req
                 .import(HostTensor::from_f32(&vec![2.0_f32; dim], [1, dim])?)
                 .await?;
-            let st = req.state(x0).await?;
-            Ok::<_, AuthorError>((st, kv))
-        })
-        .map_err(|e| e.to_string())?;
-        drop(req);
+            let mut state = req.state(x0).await?;
 
-        for step in sampler.steps() {
-            {
-                let mut req = make_request(&mut host);
-                block_on(req.advance(&mut state, &cond_kv, |ops, lat, kv_vals| {
+            for step in sampler.steps() {
+                req.advance(&mut state, &cond_kv, |ops, lat, kv_vals| {
                     let pred = ops.add(lat, kv_vals[1])?;
                     sampler.step_op(ops, lat, pred, step)
-                }))
-                .map_err(|e| e.to_string())?;
+                })
+                .await?;
             }
-            let st = host.session().stats();
-            step_io.push((
-                step.index,
-                st.host_to_device_input_bytes_last_run,
-                st.device_to_host_output_bytes_last_run,
-            ));
-        }
-        let mut req = make_request(&mut host);
-        let bad = block_on(req.advance(&mut state, &(), |ops, lat, ()| ops.reshape(lat, [dim])));
-        if bad.is_ok() {
-            return Err("expected mismatched state shape advance to abort".into());
-        }
-        let v_after = state.version();
-        let finished = state.finish();
-        let bytes = block_on(req.readback(&finished))
-            .map_err(|e| e.to_string())?
-            .into_bytes();
-        (bytes, v_after)
+
+            let bad = req
+                .advance(&mut state, &(), |ops, lat, ()| ops.reshape(lat, [dim]))
+                .await;
+            if bad.is_ok() {
+                return Err(AuthorError::InvalidOp {
+                    op: "conformance_4c".into(),
+                    detail: "expected mismatched state shape advance to abort".into(),
+                });
+            }
+            let v_after = state.version();
+            let finished = state.finish();
+            let bytes = req.readback(&finished).await?.into_bytes();
+            Ok::<_, AuthorError>((bytes, v_after))
+        })
+        .map_err(|e| e.to_string())?
     };
     if version_after_abort != 4 {
         return Err(format!(
             "aborted advance corrupted state version: expected 4, got {version_after_abort}"
         ));
     }
-    for &(idx, h2d, d2h) in step_io.iter().skip(1) {
+    let io_history = host.run_io_history();
+    if io_history.len() != 5 {
+        return Err(format!(
+            "expected 5 graph runs in 4c (1 compute_many + 4 advance), got {}",
+            io_history.len()
+        ));
+    }
+    let step_io: Vec<(usize, u64, u64)> = io_history[1..]
+        .iter()
+        .enumerate()
+        .map(|(idx, &(h2d, d2h))| (idx, h2d, d2h))
+        .collect();
+    for &(idx, h2d, d2h) in &step_io {
         if h2d != 0 || d2h != 0 {
             return Err(format!(
                 "explicit advance step {idx} transferred host bytes: h2d={h2d} d2h={d2h}"
@@ -959,8 +962,9 @@ fn check_4_resident_request_loop_spill_and_state(
 
     Ok(serde_json::json!({
         "alias_refcount": alias_refcount,
-        "sample_last_step_h2d_bytes": sample_h2d,
-        "sample_last_step_d2h_bytes": sample_d2h,
+        "sample_graph_runs": sample_runs,
+        "sample_total_h2d_bytes": sample_h2d,
+        "sample_total_d2h_bytes": sample_d2h,
         "explicit_advance_steps_io": step_io,
         "version_after_aborted_advance": version_after_abort,
         "spilled_bytes": spilled_bytes,
