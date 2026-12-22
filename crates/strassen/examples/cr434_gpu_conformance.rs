@@ -2,7 +2,7 @@
 //!
 //! Exercises the unified Strassen Developer API (`Ops<'g>`, `Request<'r>`, `Tensor<'r>`,
 //! `State<'r, S>`, `Sampler`, `Children`) and live CUDA execution engine (`DeviceTensorStore`,
-//! cross-plan LRU residency, per-block streaming CUDA graphlets `#5395`, `PinnedDmaRing` `#5396`,
+//! plan-scoped weight residency, per-block streaming CUDA graphlets `#5395`, `PinnedDmaRing` `#5396`,
 //! compound F32 `modulate`/`gate_residual` `#5393`, native cuDNN GQA + tiled single-head SDPA +
 //! BF16 cuDNN Conv2d `#5371`, async `Request::spawn` + `PermitReleaseGuard` `#5390`, and `#5369`
 //! stream-safe teardown) with zero multi-GB checkpoint dependencies.
@@ -35,9 +35,9 @@ use strassen::author::{
 use strassen::engine::EngineConfig;
 use strassen::exec::graph::{AttentionMask, AttentionParams, GateMode, NormKind, WeightEncoding};
 use strassen::exec::{
-    ExecBackend, ExecError, ExecTarget, LiveBackendConfig, LiveExecBackend,
-    MAX_PINNED_DMA_STAGE_BYTES, PinnedDmaConfig, ResidencyMode, ScheduleOp, WeightByteSource,
-    bind_cuda_plan, compile_plan_ladder_prepared,
+    CompiledPlan, ExecBackend, ExecError, ExecTarget, LiveBackendConfig, LiveExecBackend,
+    MAX_PINNED_DMA_STAGE_BYTES, PinnedDmaConfig, ResidencyMode, ScheduleOp, VmmHandleRole,
+    WeightByteSource, bind_cuda_plan, compile_plan_ladder_prepared,
 };
 use strassen::prelude::{
     Children, DType, Guidance, Image, Layout, Operation, Ops, Sampler, SamplerKind, TensorDesc,
@@ -977,10 +977,10 @@ fn check_4_resident_request_loop_spill_and_state(
 }
 
 // ============================================================================
-// Check 5: Cross-plan LRU weight residency (Graph A 20 MiB <-> Graph B 4 MiB)
+// Check 5: Each plan holds exactly its reservations (Graph A 20 MiB -> Graph B 4 MiB, B1)
 // ============================================================================
 
-fn check_5_cross_plan_lru_residency(
+fn check_5_plan_scoped_residency(
     engine: &Arc<Engine>,
     is_cuda: bool,
 ) -> Result<serde_json::Value, String> {
@@ -1035,49 +1035,69 @@ fn check_5_cross_plan_lru_residency(
 
     let inp_a = BTreeMap::from([(g_a.inputs[0], vec![0u8; 4 * in_a * 2])]);
     let inp_b = BTreeMap::from([(g_b.inputs[0], vec![0u8; 4 * in_b * 2])]);
+    let arena_reservation = |plan: &CompiledPlan| -> usize {
+        let bytes = if is_cuda {
+            plan.vmm_reservations
+                .iter()
+                .find(|r| r.role == VmmHandleRole::ActivationArena)
+                .map_or(0, |r| r.aligned_bytes)
+        } else {
+            plan.arena.total_arena_bytes
+        };
+        bytes as usize
+    };
 
     backend
         .execute_plan_with_graph_capture(&g_a, &plan_a, &inp_a)
         .map_err(|e| e.to_string())?;
     let a1_uploaded = backend.stats().pinned_bytes_uploaded_last_run;
-
-    backend
-        .execute_plan_with_graph_capture(&g_b, &plan_b, &inp_b)
-        .map_err(|e| e.to_string())?;
-    let b1_uploaded = backend.stats().pinned_bytes_uploaded_last_run;
-
     backend
         .execute_plan_with_graph_capture(&g_a, &plan_a, &inp_a)
         .map_err(|e| e.to_string())?;
     let a2_uploaded = backend.stats().pinned_bytes_uploaded_last_run;
+    let a2_replays = backend.stats().cuda_graph_replays;
 
+    // B1: switching plans keeps only plan B's reservations resident (#5331).
     backend
         .execute_plan_with_graph_capture(&g_b, &plan_b, &inp_b)
         .map_err(|e| e.to_string())?;
-    let b2_uploaded = backend.stats().pinned_bytes_uploaded_last_run;
+    let b_resident = (
+        backend.resident_pinned_weight_count(),
+        backend.resident_pinned_bytes(),
+        backend.allocated_arena_bytes(),
+    );
+    let b_expected = (1, (out_b * in_b * 2) as u64, arena_reservation(&plan_b));
+
+    backend
+        .execute_plan_with_graph_capture(&g_a, &plan_a, &inp_a)
+        .map_err(|e| e.to_string())?;
+    let a3_uploaded = backend.stats().pinned_bytes_uploaded_last_run;
+    let a3_arena = backend.allocated_arena_bytes();
+
+    if a2_uploaded != 0 {
+        return Err(format!("repeating Graph A re-uploaded {a2_uploaded} B"));
+    }
+    if is_cuda && a2_replays == 0 {
+        return Err("repeating Graph A did not replay its captured graph".to_owned());
+    }
+    if b_resident != b_expected {
+        return Err(format!(
+            "Graph B holds (weights, pinned bytes, arena bytes) = {b_resident:?}; its plan reserves {b_expected:?}"
+        ));
+    }
+    if a3_uploaded != a1_uploaded || a3_arena != arena_reservation(&plan_a) {
+        return Err(format!(
+            "returning to Graph A: uploaded {a3_uploaded} B (first run {a1_uploaded} B), arena {a3_arena} B"
+        ));
+    }
 
     let st = backend.stats().clone();
-    let cached_graphs = backend.cached_captured_graph_count();
-
-    if a2_uploaded != 0 || b2_uploaded != 0 {
-        return Err(format!(
-            "alternating Graph A <-> B re-uploaded weights: a2={a2_uploaded} b2={b2_uploaded}"
-        ));
-    }
-    if is_cuda && (cached_graphs < 2 || st.cuda_graph_replays < 2) {
-        return Err(format!(
-            "expected both graphs replayable: cached_graphs={cached_graphs} replays={}",
-            st.cuda_graph_replays
-        ));
-    }
-
     Ok(serde_json::json!({
         "graph_a_first_upload_bytes": a1_uploaded,
-        "graph_b_first_upload_bytes": b1_uploaded,
-        "graph_a_second_upload_bytes": a2_uploaded,
-        "graph_b_second_upload_bytes": b2_uploaded,
-        "resident_pinned_bytes": st.resident_pinned_bytes,
-        "cached_captured_graphs": cached_graphs,
+        "graph_a_repeat_upload_bytes": a2_uploaded,
+        "graph_b_resident": b_resident,
+        "graph_a_return_upload_bytes": a3_uploaded,
+        "pinned_bytes_evicted_total": st.pinned_bytes_evicted_total,
         "cuda_graph_replays": st.cuda_graph_replays,
     }))
 }
@@ -1791,8 +1811,8 @@ fn main() {
         run_check("4_resident_request_loop_spill_and_state", || {
             check_4_resident_request_loop_spill_and_state(&engine)
         }),
-        run_check("5_cross_plan_lru_residency", || {
-            check_5_cross_plan_lru_residency(&engine, is_cuda)
+        run_check("5_plan_scoped_residency", || {
+            check_5_plan_scoped_residency(&engine, is_cuda)
         }),
         run_check("6_streaming_cuda_graphlets", || {
             check_6_streaming_cuda_graphlets(&engine, is_cuda)

@@ -1,5 +1,5 @@
-//! Cross-plan LRU pinned-weight residency, high-water arena sizing, and bounded multi-plan
-//! CUDA Graph capture cache for [`super::LiveExecBackend`] (`cr-434` §6).
+//! The current plan's pinned weights and the bounded multi-plan CUDA Graph capture cache for
+//! [`super::LiveExecBackend`] (`cr-434` §6).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -18,15 +18,13 @@ pub(super) type WeightKey = (String, String);
 pub(super) struct PinnedEntry<V> {
     pub(super) buf: V,
     pub(super) bytes: u64,
-    last_touch: u64,
 }
 
-/// Cross-plan LRU cache of pinned resident weights. Keeps weights from earlier plans resident
-/// while `retained_pinned + needed_new_pinned + plan_arena_and_ring <= budget_limit`.
+/// Pinned resident weights of the current plan; `prepare` evicts every key the next plan does
+/// not name, so nothing outlives the plan reservation that sized it (#5331).
 pub(super) struct PinnedWeightCache<V> {
     entries: BTreeMap<WeightKey, PinnedEntry<V>>,
     total_bytes: u64,
-    touch_seq: u64,
 }
 
 impl<V> Default for PinnedWeightCache<V> {
@@ -37,31 +35,21 @@ impl<V> Default for PinnedWeightCache<V> {
 
 impl<V> PinnedWeightCache<V> {
     pub(super) fn new() -> Self {
-        Self { entries: BTreeMap::new(), total_bytes: 0, touch_seq: 0 }
+        Self { entries: BTreeMap::new(), total_bytes: 0 }
     }
 
     #[inline] pub(super) fn len(&self) -> usize { self.entries.len() }
     #[inline] pub(super) fn total_bytes(&self) -> u64 { self.total_bytes }
     #[inline] pub(super) fn contains_key(&self, key: &WeightKey) -> bool { self.entries.contains_key(key) }
     #[inline] pub(super) fn get(&self, key: &WeightKey) -> Option<&V> { self.entries.get(key).map(|e| &e.buf) }
-    #[inline] pub(super) fn entry_bytes(&self, key: &WeightKey) -> Option<u64> { self.entries.get(key).map(|e| e.bytes) }
 
     #[cfg(feature = "cuda")]
     pub(super) fn keys_any(&self, mut pred: impl FnMut(&WeightKey) -> bool) -> bool {
         self.entries.keys().any(|k| pred(k))
     }
 
-    pub(super) fn touch(&mut self, key: &WeightKey) {
-        if let Some(entry) = self.entries.get_mut(key) {
-            self.touch_seq = self.touch_seq.saturating_add(1);
-            entry.last_touch = self.touch_seq;
-        }
-    }
-
     pub(super) fn insert(&mut self, key: WeightKey, buf: V, bytes: u64) {
-        self.touch_seq = self.touch_seq.saturating_add(1);
-        let entry = PinnedEntry { buf, bytes, last_touch: self.touch_seq };
-        if let Some(old) = self.entries.insert(key, entry) {
+        if let Some(old) = self.entries.insert(key, PinnedEntry { buf, bytes }) {
             self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
         }
         self.total_bytes = self.total_bytes.saturating_add(bytes);
@@ -86,47 +74,12 @@ impl<V> PinnedWeightCache<V> {
         self.total_bytes = 0;
     }
 
-    /// Select oldest-first non-required keys to evict so
-    /// `retained_pinned + needed_new_pinned + plan_arena_and_ring <= budget_limit`.
-    pub(super) fn select_lru_evictions(
-        &self,
-        required: &BTreeSet<WeightKey>,
-        needed_new_pinned_bytes: u64,
-        plan_arena_and_ring_bytes: u64,
-        budget_limit: u64,
-    ) -> Vec<WeightKey> {
-        let mut projected = self
-            .total_bytes
-            .saturating_add(needed_new_pinned_bytes)
-            .saturating_add(plan_arena_and_ring_bytes);
-        if projected <= budget_limit {
-            return Vec::new();
-        }
-        let mut candidates: Vec<(u64, WeightKey, u64)> = self
-            .entries
-            .iter()
-            .filter(|(k, _)| !required.contains(*k))
-            .map(|(k, e)| (e.last_touch, k.clone(), e.bytes))
-            .collect();
-        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let mut evict = Vec::new();
-        for (_, key, bytes) in candidates {
-            evict.push(key);
-            projected = projected.saturating_sub(bytes);
-            if projected <= budget_limit {
-                break;
-            }
-        }
-        evict
-    }
-
     pub(super) fn evict_keys(&mut self, keys: &[WeightKey]) -> u64 {
         keys.iter()
             .filter_map(|k| self.remove(k))
             .fold(0u64, |acc, e| acc.saturating_add(e.bytes))
     }
 
-    #[cfg(any(feature = "cuda", test))]
     pub(super) fn evict_all_non_required(
         &mut self,
         required: &BTreeSet<WeightKey>,
@@ -140,38 +93,6 @@ impl<V> PinnedWeightCache<V> {
         let freed = self.evict_keys(&keys);
         (keys, freed)
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ArenaResizeAction {
-    Keep,
-    Grow(usize),
-    Shrink(usize),
-}
-
-/// Keep the activation arena at high-water mark across smaller plans; only grow when required or
-/// shrink when the oversized arena itself would exceed `budget_limit`.
-pub(super) fn plan_arena_resize(
-    current_bytes: usize,
-    required_bytes: usize,
-    ring_bytes: u64,
-    required_pinned_bytes: u64,
-    non_evictable_bytes: u64,
-    budget_limit: u64,
-) -> ArenaResizeAction {
-    if current_bytes < required_bytes {
-        return ArenaResizeAction::Grow(required_bytes);
-    }
-    if current_bytes > required_bytes {
-        let floor = (current_bytes as u64)
-            .saturating_add(ring_bytes)
-            .saturating_add(required_pinned_bytes)
-            .saturating_add(non_evictable_bytes);
-        if floor > budget_limit {
-            return ArenaResizeAction::Shrink(required_bytes);
-        }
-    }
-    ArenaResizeAction::Keep
 }
 
 #[cfg(any(feature = "cuda", test))]
@@ -297,7 +218,7 @@ mod tests {
     }
 
     #[test]
-    fn cross_plan_lru_retention_high_water_arena_and_cancel_preserve_pinned() {
+    fn each_plan_holds_exactly_its_arena_and_pinned_weights() {
         let make_plan = |name: &str, rows: usize| {
             let mut r = MemoryWeightResolver::new();
             r.insert_f32("model", format!("{name}.weight"), [16, 16]).unwrap();
@@ -318,41 +239,30 @@ mod tests {
             let i = BTreeMap::from([(g.inputs[0], vec![0u8; rows * 16 * 4])]);
             (g, p, i)
         };
-        let (ga, pa, ia) = make_plan("plan_a", 4);
+        let (ga, pa, ia) = make_plan("plan_a", 64);
         let (gb, pb, ib) = make_plan("plan_b", 1);
-        let (gc, pc, ic) = make_plan("plan_c", 1);
 
-        let mut warm = LiveExecBackend::new(Engine::cpu_with_vram_budget(SmArch::Sm120, 64 << 20));
-        for n in ["plan_a", "plan_b", "plan_c"] {
-            warm.insert_weight_f32("model", format!("{n}.weight"), &vec![1.0; 256]);
+        let mut be = LiveExecBackend::new(Engine::cpu_with_vram_budget(SmArch::Sm120, 64 << 20));
+        for n in ["plan_a", "plan_b"] {
+            be.insert_weight_f32("model", format!("{n}.weight"), &vec![1.0; 256]);
         }
-        execute_plan(&ga, &pa, &mut warm, &ia).unwrap();
-        let hw_arena = warm.allocated_arena_bytes();
-        execute_plan(&gb, &pb, &mut warm, &ib).unwrap();
-        assert_eq!((warm.resident_pinned_weight_count(), warm.allocated_arena_bytes()), (2, hw_arena));
-        execute_plan(&ga, &pa, &mut warm, &ia).unwrap();
-        assert_eq!((warm.stats().pinned_bytes_uploaded_last_run, warm.stats().pinned_weights_evicted_total), (0, 0));
+        execute_plan(&ga, &pa, &mut be, &ia).unwrap();
+        execute_plan(&ga, &pa, &mut be, &ia).unwrap();
+        assert_eq!(be.stats().pinned_bytes_uploaded_last_run, 0);
+        let arena_a = be.allocated_arena_bytes();
 
-        // Cancellation drain releases ephemeral arena/staging without evicting shared pinned weights.
-        warm.drain_ephemeral_keep_pinned();
-        assert_eq!((warm.allocated_arena_bytes(), warm.resident_pinned_weight_count()), (0, 2));
+        // B1: a smaller plan shrinks the arena to its own size and drops A's weight (#5331).
+        execute_plan(&gb, &pb, &mut be, &ib).unwrap();
+        let arena_b = usize::try_from(pb.arena.total_arena_bytes).unwrap();
+        assert!(arena_b < arena_a);
+        assert_eq!((be.allocated_arena_bytes(), be.resident_pinned_weight_count()), (arena_b, 1));
+        assert_eq!((be.stats().pinned_weights_evicted_total, be.stats().pinned_bytes_evicted_total), (1, 1024));
+        execute_plan(&ga, &pa, &mut be, &ia).unwrap();
+        assert_eq!((be.allocated_arena_bytes(), be.stats().pinned_bytes_uploaded_last_run), (arena_a, 1024));
 
-        // Tight budget (arena + 2 weights = hw_arena + 2048 B): A -> B -> A -> C evicts only LRU B.
-        let mut tight = LiveExecBackend::new(Engine::cpu_with_vram_budget(
-            SmArch::Sm120,
-            (hw_arena as u64) + 2048,
-        ));
-        for n in ["plan_a", "plan_b", "plan_c"] {
-            tight.insert_weight_f32("model", format!("{n}.weight"), &vec![1.0; 256]);
-        }
-        execute_plan(&ga, &pa, &mut tight, &ia).unwrap();
-        execute_plan(&gb, &pb, &mut tight, &ib).unwrap();
-        execute_plan(&ga, &pa, &mut tight, &ia).unwrap();
-        execute_plan(&gc, &pc, &mut tight, &ic).unwrap();
-        assert_eq!((tight.stats().pinned_weights_evicted_total, tight.stats().pinned_bytes_evicted_total), (1, 1024));
-        execute_plan(&ga, &pa, &mut tight, &ia).unwrap();
-        assert_eq!(tight.stats().pinned_bytes_uploaded_last_run, 0);
-        assert_eq!(plan_arena_resize(4096, 1024, 0, 2048, 0, 4096), ArenaResizeAction::Shrink(1024));
+        // Cancellation drain releases the arena and staging but keeps the plan's pinned weights.
+        be.drain_ephemeral_keep_pinned();
+        assert_eq!((be.allocated_arena_bytes(), be.resident_pinned_weight_count()), (0, 1));
     }
 
     #[test]
