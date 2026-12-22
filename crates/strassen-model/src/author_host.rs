@@ -360,8 +360,13 @@ fn build_text_encode_request(
                 }
             }
         }
-        req.images = rgb_images;
-        req.references = ref_media;
+        if req.qwen3vl_mode.is_some() {
+            req.images.clear();
+            req.references = ref_media;
+        } else {
+            req.images = rgb_images;
+            req.references.clear();
+        }
     }
 
     Ok(req)
@@ -497,6 +502,7 @@ impl HostAuthorSession {
         let mut backend = LiveExecBackend::with_config_cuda(Arc::clone(&engine), config)
             .map_err(|e| ModelError::Execution(e.to_string()))?;
         backend.set_pinned_dma_config(PinnedDmaConfig::default());
+        backend.set_retain_pinned_within_budget(true);
 
         store.clear_adapters();
         let baked_cache = Arc::new(BakedWeightCache::default());
@@ -504,7 +510,12 @@ impl HostAuthorSession {
 
         let raw_usable = Some(engine.vram_budget_bytes())
             .filter(|&b| b > 0)
-            .or_else(|| engine.mem_info().map(|(free, _)| free).filter(|&b| b > 0))
+            .or_else(|| {
+                engine
+                    .mem_info()
+                    .map(|(used, total)| total.saturating_sub(used))
+                    .filter(|&b| b > 0)
+            })
             .or(cap)
             .ok_or_else(|| {
                 ModelError::Execution(
@@ -538,6 +549,7 @@ impl HostAuthorSession {
             default_slot: WeightSlot::DEFAULT.to_owned(),
             text_encoder_roles,
             custom_text_roles: BTreeMap::new(),
+            native_text_encoders: BTreeMap::new(),
             slot_configs: BTreeMap::new(),
             tokenizers: BTreeMap::new(),
             declared_roles: BTreeSet::new(),
@@ -567,6 +579,7 @@ impl HostAuthorSession {
             LiveExecBackend::with_config(Arc::clone(&engine), config)
         };
         backend.set_pinned_dma_config(PinnedDmaConfig::default());
+        backend.set_retain_pinned_within_budget(true);
         if let Some(pg) = ctx.process_group() {
             backend.set_process_group(Some(Arc::clone(pg)));
         }
@@ -1070,9 +1083,14 @@ impl HostAuthorSession {
             with_request(&mut host, |req| block_on(f(req, env)))
         };
 
-        // Settle request scratch (arena, staging, request handles) unconditionally on success,
-        // ordinary error, AND cancellation while leaving reusable pinned weights intact (`cr-444` Standards #2).
-        self.session.drain_ephemeral_keep_pinned();
+        // Settle request scratch unconditionally on error/cancellation; on healthy completion keep
+        // pinned weights + high-water CUDA arena + captured CUDA Graphs warm when VRAM headroom
+        // allows (still drains cleanly under tight VRAM caps and on `drain_for_yield()`).
+        if res.is_ok() {
+            self.session.settle_request_keep_warm();
+        } else {
+            self.session.drain_ephemeral_keep_pinned();
+        }
         // A8: if this request switched `ctx.loras()` and then failed (e.g. during pre-Ready adapter
         // baking), remove ONLY `CTX_LORA_ADAPTER_NAME` so model-managed overlays stay intact while
         // the next request ALWAYS reconciles `ctx.loras()` cleanly.

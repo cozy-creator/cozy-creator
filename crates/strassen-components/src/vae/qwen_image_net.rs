@@ -13,6 +13,66 @@ use crate::vae::qwen_image::QwenImage21VaeConfig;
 /// Canonical configuration for stateless [`Ops`] Qwen-Image VAE encode / decode graphs.
 pub type QwenImageVaeConfig = QwenImage21VaeConfig;
 
+/// Mount a Qwen-Image VAE component into `store`, converting dense F32 tensors (such as
+/// `madebyollin/texture-fix-vae`) to BF16 once at session load so CUDA runs native cuDNN BF16
+/// Conv2d at half VRAM while leaving already-BF16 VAE checkpoints zero-copy.
+pub fn mount_qwen_image_vae_bf16(
+    store: &strassen::author::CheckpointWeightStore,
+    slot: &str,
+    ck: std::sync::Arc<tensorfs::store::Checkpoint>,
+    component: &str,
+) -> AuthorResult<()> {
+    store.mount_checkpoint(slot, std::sync::Arc::clone(&ck), component)?;
+    let comp = ck
+        .component(component)
+        .map_err(|e| AuthorError::InvalidOp {
+            op: "mount_qwen_image_vae_bf16".into(),
+            detail: e.to_string(),
+        })?;
+    let comp_prefix = format!("{component}.");
+    for t in &comp.tensors {
+        if matches!(t.body, tensorfs::format::Body::Data(_))
+            && t.dtype == tensorfs::format::Dtype::F32
+        {
+            let raw = ck
+                .read(component, &t.key)
+                .map_err(|e| AuthorError::InvalidOp {
+                    op: format!("mount_qwen_image_vae_bf16({})", t.key),
+                    detail: e.to_string(),
+                })?;
+            let shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
+            let mut bf16 = Vec::with_capacity(raw.len() / 2);
+            for chunk in raw.chunks_exact(4) {
+                let bits = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                let b16 = if (bits & 0x7fff_ffff) > 0x7f80_0000 {
+                    ((bits >> 16) as u16) | 0x0040
+                } else {
+                    let lsb = (bits >> 16) & 1;
+                    ((bits.wrapping_add(0x7fff).wrapping_add(lsb)) >> 16) as u16
+                };
+                bf16.extend_from_slice(&b16.to_le_bytes());
+            }
+            if let Some(stripped) = t.key.strip_prefix(&comp_prefix) {
+                store.insert_bytes(
+                    slot,
+                    stripped,
+                    shape.clone(),
+                    strassen::exec::WeightEncoding::Bf16,
+                    bf16.clone(),
+                )?;
+            }
+            store.insert_bytes(
+                slot,
+                &t.key,
+                shape,
+                strassen::exec::WeightEncoding::Bf16,
+                bf16,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Encode NCHW `[N, in_channels, H, W]` pixels in `[-1, 1]` into raw Gaussian posterior moments
 /// `[N, 2 * z_dim, H / scale, W / scale]` (`[mean, logvar]`).
 pub fn qwen_image_vae_encode_moments<'g>(

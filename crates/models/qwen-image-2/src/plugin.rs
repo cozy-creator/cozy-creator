@@ -32,8 +32,9 @@ use strassen::weights::COMPOSED_ADAPTER_GRAPH_ASSET;
 use strassen::{DenoiseGeometry, Error};
 use strassen_components::media::SourceImage;
 use strassen_components::vae::{
-    QWEN2_VAE_SCALE_FACTOR, QwenImage21VaeConfig, postprocess_decoded_nchw_f32,
-    qwen_image_vae_decode_packed_on_request, qwen_image_vae_encode_packed_on_request,
+    QWEN2_VAE_SCALE_FACTOR, QwenImage21VaeConfig, mount_qwen_image_vae_bf16,
+    postprocess_decoded_nchw_f32, qwen_image_vae_decode_packed_on_request,
+    qwen_image_vae_encode_packed_on_request,
 };
 use strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;
 use strassen_media::edit_frame::{
@@ -611,6 +612,7 @@ async fn run_qwen2_request<'a, 'r>(
     req: &'a mut Request<'r>,
     env: &'a RunRequestEnv,
 ) -> AuthorResult<RequestRunOutput> {
+    let t_req0 = std::time::Instant::now();
     // 1. Encode prompt (+ ordered reference images) via Qwen3-VL directly onto device.
     req.progress(0, 0, STAGE_ENCODING_PROMPT);
     let te_spec = strassen_llm::qwen3_vl::qwen_image_2_encode(
@@ -621,6 +623,7 @@ async fn run_qwen2_request<'a, 'r>(
         0,
     );
     let encoded = req.encode_text("text_encoder", &te_spec).await?;
+    let te_ms = t_req0.elapsed().as_secs_f64() * 1000.0;
     let expected_ctx_dim = env.cfg.context_in_dim as usize;
     let text_shape = encoded.hidden.shape().to_vec();
     let text_seq_len = match text_shape.as_slice() {
@@ -691,6 +694,7 @@ async fn run_qwen2_request<'a, 'r>(
         .await?;
 
     // 4. Run `forward_prefix` ONCE: all 64 `(k_prefix, v_prefix)` tensors stay 100% on device.
+    let t_prefix0 = std::time::Instant::now();
     let prefix_runs = &layout.prefix_runs;
     let prefix_segments = &layout.token_metadata.prefix_segments;
     let prefix_kv: Vec<Tensor<'r>> = req
@@ -714,8 +718,10 @@ async fn run_qwen2_request<'a, 'r>(
             },
         )
         .await?;
+    let prefix_ms = t_prefix0.elapsed().as_secs_f64() * 1000.0;
 
     // 5. Pre-import per-step sinusoidal timestep embeddings BEFORE step 0 (0 B H2D in loop).
+    let t_imp0 = std::time::Instant::now();
     let steps: Vec<_> = env.sampler.steps().collect();
     let mut step_t_sins = Vec::with_capacity(steps.len());
     for step in &steps {
@@ -733,9 +739,11 @@ async fn run_qwen2_request<'a, 'r>(
             .await?,
         );
     }
+    let step_import_ms = t_imp0.elapsed().as_secs_f64() * 1000.0;
 
     // 6. Denoise: fuse `forward_step` + `sampler.step_op` into ONE `req.advance` graph per step
     //    so all 40 base steps capture ONCE and replay ONE CUDA Graph 39 times with 0 stalls!
+    let t_denoise0 = std::time::Instant::now();
     let in_c = env.cfg.packed_in_channels() as usize;
     let num_images = env.num_images.max(1);
     let mut images = Vec::with_capacity(num_images as usize);
@@ -798,7 +806,9 @@ async fn run_qwen2_request<'a, 'r>(
             None
         };
 
+        let denoise_ms = t_denoise0.elapsed().as_secs_f64() * 1000.0;
         req.progress(0, 0, STAGE_DECODING);
+        let t_vae0 = std::time::Instant::now();
         let decoded_nchw = qwen_image_vae_decode_packed_on_request(
             req,
             QWEN2_VAE_SLOT,
@@ -808,6 +818,17 @@ async fn run_qwen2_request<'a, 'r>(
             &env.vae_cfg,
         )
         .await?;
+        let vae_ms = t_vae0.elapsed().as_secs_f64() * 1000.0;
+        tracing::info!(
+            img_idx,
+            te_ms = format_args!("{te_ms:.1}"),
+            prefix_ms = format_args!("{prefix_ms:.1}"),
+            step_import_ms = format_args!("{step_import_ms:.1}"),
+            denoise_ms = format_args!("{denoise_ms:.1}"),
+            vae_ms = format_args!("{vae_ms:.1}"),
+            total_ms = format_args!("{:.1}", t_req0.elapsed().as_secs_f64() * 1000.0),
+            "Qwen-Image 2.1 stage timings"
+        );
         images.push(SingleImageOutput {
             seed: img_seed,
             decoded_nchw,
@@ -1370,8 +1391,7 @@ impl ModelPlugin for QwenImage2Plugin {
         store
             .mount_checkpoint(WeightSlot::DEFAULT, Arc::clone(active_dit), "transformer")
             .map_err(|e| ModelError::Weights(format!("Qwen-Image 2.1 DiT mount failed: {e}")))?;
-        store
-            .mount_checkpoint(QWEN2_VAE_SLOT, Arc::clone(vae_source), "vae")
+        mount_qwen_image_vae_bf16(&store, QWEN2_VAE_SLOT, Arc::clone(vae_source), "vae")
             .map_err(|e| ModelError::Weights(format!("Qwen-Image 2.1 VAE mount failed: {e}")))?;
 
         let encodings = store.slot_weight_encodings(WeightSlot::DEFAULT);

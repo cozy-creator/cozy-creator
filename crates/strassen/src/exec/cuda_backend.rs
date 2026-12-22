@@ -454,6 +454,47 @@ struct CachedActQuant {
     ws_end: CuDevicePtr,
 }
 
+/// Deferred `Modulate` (LayerNorm/RmsNorm AdaLN) or `SiluMul` fused directly into the immediately
+/// following `quantize_int8_hadamard` / `quantize_fp8_rowwise` kernel via `CozyInt8Prologue`.
+/// Eliminates intermediate BF16 VRAM writes/reads (e.g. 100 MB/layer MLP SwiGLU + 50 MB/layer
+/// AdaLN on Qwen-Image 2.1) while keeping `CudaExecState: Send + Sync` with zero `unsafe`.
+#[cfg(feature = "cuda")]
+#[derive(Clone, Copy)]
+struct PendingActPrologue {
+    skipped_out_ptr: CuDevicePtr,
+    orig_x_ptr: CuDevicePtr,
+    m: usize,
+    k: usize,
+    scale_ptr: CuDevicePtr,
+    shift_ptr: CuDevicePtr,
+    up_ptr: CuDevicePtr,
+    scale_stride: i64,
+    shift_stride: i64,
+    rows_per_entry: i32,
+    norm: i32,
+    eps: f32,
+    activation: i32,
+    remaining_uses: usize,
+}
+
+#[cfg(feature = "cuda")]
+impl PendingActPrologue {
+    #[inline]
+    fn to_c_prologue(self) -> crate::kernels::abi::CozyInt8Prologue {
+        crate::kernels::abi::CozyInt8Prologue {
+            scale: self.scale_ptr as *const std::ffi::c_void,
+            shift: self.shift_ptr as *const std::ffi::c_void,
+            scale_stride: self.scale_stride,
+            shift_stride: self.shift_stride,
+            rows_per_entry: self.rows_per_entry,
+            norm: self.norm,
+            eps: self.eps,
+            activation: self.activation,
+            up: self.up_ptr as *const std::ffi::c_void,
+        }
+    }
+}
+
 #[cfg(feature = "cuda")]
 #[inline]
 fn cuda_ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
@@ -482,6 +523,9 @@ struct CudaExecState {
     /// Deduplicates identical `int8_rotate_quantize` / `fp8_quantize` across sibling linears
     /// reading the same unchanged activation slice (e.g. Q/K/V and MLP gate/up).
     last_act_quant: std::sync::Mutex<Option<CachedActQuant>>,
+    /// Active fused prologue deferred from a skipped `Modulate` or `SiluMul` node into the
+    /// immediately following quantized `Linear` consumer(s).
+    pending_act_prologue: std::sync::Mutex<Option<PendingActPrologue>>,
     /// Persistent 64 KiB pinned host staging buffer for zero-sync async H2D of tiny scalar/id
     /// graph inputs before CUDA Graph replay (`cr-445`).
     scalar_staging: Option<PinnedHostBuf>,
@@ -511,6 +555,7 @@ impl CudaExecState {
             last_residency_mode: None,
             cached_i64_scalars: std::sync::Mutex::new(BTreeMap::new()),
             last_act_quant: std::sync::Mutex::new(None),
+            pending_act_prologue: std::sync::Mutex::new(None),
             scalar_staging: None,
             scalar_staging_cursor: 0,
             direct_device_input_ptrs: BTreeMap::new(),
@@ -644,6 +689,10 @@ pub struct LiveExecBackend {
     pub inject_oom_once_at_node: Option<NodeId>,
     /// Optional one-shot unplanned-allocation injection (negative control).
     pub inject_unplanned_alloc_at_node: Option<NodeId>,
+    /// Retain non-required pinned weights & high-water arena across multi-stage plans on the same
+    /// session (e.g. `forward_prefix` -> `forward_step` -> `vae_decode`) whenever VRAM budget fits.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    retain_pinned_within_budget: bool,
     // Fields drop in declaration order. Every live `DeviceBuf` in `cuda_state` and `tensor_store`
     // records its final event on an engine stream, so release them before dropping `engine` (`#5369`).
     engine: Arc<Engine>,
@@ -704,6 +753,7 @@ impl LiveExecBackend {
             cost_tracker: RunCostTracker::default(),
             inject_oom_once_at_node: None,
             inject_unplanned_alloc_at_node: None,
+            retain_pinned_within_budget: false,
             engine,
         }
     }
@@ -728,6 +778,58 @@ impl LiveExecBackend {
     pub fn with_require_cuda(mut self, require_cuda: bool) -> Result<Self, ExecError> {
         self.set_require_cuda(require_cuda)?;
         Ok(self)
+    }
+
+    /// Toggle cross-plan pinned-weight & high-water arena retention when VRAM headroom allows.
+    /// Keeps multi-stage sessions (e.g. DiT prefix + denoise + VAE) from thrashing pinned weights
+    /// and retiring captured CUDA Graphs on every stage transition while still evicting under
+    /// tight VRAM caps (`--gpu-memory-limit 6GiB`).
+    pub fn set_retain_pinned_within_budget(&mut self, retain: bool) {
+        self.retain_pinned_within_budget = retain;
+    }
+
+    /// Settle a completed healthy request while keeping pinned weights, the high-water activation
+    /// arena, and captured CUDA Graphs warm across back-to-back requests whenever VRAM headroom
+    /// comfortably allows (`pinned + arena + 2 GiB <= usable_budget_bytes`). Falls back to
+    /// [`ExecBackend::drain_ephemeral_keep_pinned`] on CPU, under tight VRAM caps
+    /// (`--gpu-memory-limit 6GiB`), or when streaming ring slots were active.
+    pub fn settle_request_keep_warm(&mut self) {
+        #[cfg(feature = "cuda")]
+        if self.retain_pinned_within_budget && self.engine.is_cuda() {
+            const CROSS_PLAN_HEADROOM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+            let usable_budget_bytes: u64 = self
+                .config
+                .oom_limit_bytes
+                .filter(|&b| b > 0)
+                .or_else(|| Some(self.engine.vram_budget_bytes()).filter(|&b| b > 0))
+                .or_else(|| self.engine.mem_info().map(|(_, total)| total))
+                .unwrap_or(0);
+            let can_keep = self.cuda_state.as_ref().is_some_and(|state| {
+                let arena_bytes = state.arena.as_ref().map_or(0, DeviceBuf::bytes) as u64;
+                state.staged.is_empty()
+                    && usable_budget_bytes > 0
+                    && state
+                        .pinned
+                        .total_bytes()
+                        .saturating_add(arena_bytes)
+                        .saturating_add(CROSS_PLAN_HEADROOM_BYTES)
+                        <= usable_budget_bytes
+            });
+            if can_keep {
+                let _ = self.engine.sync_compute();
+                let _ = self.engine.sync_copy();
+                if let Some(state) = self.cuda_state.as_mut() {
+                    state.prepared_outputs.clear();
+                    state.direct_device_input_ptrs.clear();
+                    state.alloc_witness = None;
+                }
+                self.cost_tracker.clear_in_flight();
+                self.inject_oom_once_at_node = None;
+                self.stats.resident_pinned_bytes = self.resident_pinned_bytes();
+                return;
+            }
+        }
+        self.drain_ephemeral_internal(false);
     }
 
     /// Toggle strict CUDA execution enforcement (`MF10`).
@@ -2266,6 +2368,282 @@ impl LiveExecBackend {
     }
 
     #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn try_fuse_act_prologue(
+        &self,
+        graph: &OpGraph,
+        plan: &CompiledPlan,
+        sched_idx: usize,
+        end_op: usize,
+        use_counts: &BTreeMap<ValId, usize>,
+        graph_outputs: &BTreeSet<ValId>,
+        node: &OpNode,
+        input_descs: &[&TensorDesc],
+        input_slices: &[(ValId, ArenaSlice)],
+        output_slices: &[(ValId, ArenaSlice)],
+    ) -> Option<PendingActPrologue> {
+        use crate::kernels::abi::CozyInt8Prologue;
+        if self.inject_oom_once_at_node.is_some()
+            || self.inject_unplanned_alloc_at_node.is_some()
+            || node.outputs.len() != 1
+            || output_slices.len() != 1
+        {
+            return None;
+        }
+        let out_val = node.outputs[0];
+        if graph_outputs.contains(&out_val) {
+            return None;
+        }
+        let total_uses = *use_counts.get(&out_val)?;
+        if total_uses == 0 {
+            return None;
+        }
+        let state = self.cuda_state.as_ref()?;
+        let arena_base = state.arena.as_ref()?.ptr();
+        let slice_va = |s: &ArenaSlice| arena_base.checked_add(s.offset);
+        let skipped_out_ptr = slice_va(&output_slices[0].1)?;
+
+        // Extract candidate prologue inputs & geometry from `Modulate` or `SiluMul`.
+        let (
+            orig_x_ptr,
+            orig_x_end,
+            m,
+            k,
+            scale_ptr,
+            scale_end,
+            shift_ptr,
+            shift_end,
+            up_ptr,
+            up_end,
+            scale_stride,
+            shift_stride,
+            rows_per_entry,
+            norm,
+            eps,
+            activation,
+        ) = match &node.op {
+            OpKind::Modulate {
+                eps,
+                norm_kind,
+                zero_centered,
+                weight,
+                bias,
+            } => {
+                if *zero_centered || weight.is_some() || bias.is_some() {
+                    return None;
+                }
+                let in_desc = *input_descs.first()?;
+                if in_desc.dtype != DType::Bf16 {
+                    return None;
+                }
+                let k = *in_desc.shape.last()?;
+                if k == 0 || !k.is_multiple_of(8) {
+                    return None;
+                }
+                let numel = in_desc.numel().ok()?;
+                if numel == 0 || !numel.is_multiple_of(k) {
+                    return None;
+                }
+                let m = numel / k;
+                let has_shift = input_descs.len() == 3;
+                if !has_shift && input_descs.len() != 2 {
+                    return None;
+                }
+                let scale_idx = if has_shift { 2 } else { 1 };
+                let scale_desc = input_descs[scale_idx];
+                if scale_desc.dtype != DType::Bf16 {
+                    return None;
+                }
+                let scale_numel = scale_desc.numel().ok()?;
+                if scale_numel == 0 || !scale_numel.is_multiple_of(k) {
+                    return None;
+                }
+                let scale_rows = scale_numel / k;
+                if !m.is_multiple_of(scale_rows) {
+                    return None;
+                }
+                let rows_per_entry = i32::try_from(m / scale_rows).ok()?;
+                if rows_per_entry <= 0 {
+                    return None;
+                }
+                let (shift_ptr, shift_end, shift_stride) = if has_shift {
+                    let sh_desc = input_descs[1];
+                    if sh_desc.dtype != DType::Bf16 || sh_desc.numel().ok()? != scale_numel {
+                        return None;
+                    }
+                    let sp = slice_va(&input_slices[1].1)?;
+                    let se = sp.checked_add(input_slices[1].1.len)?;
+                    let ss = if scale_rows > 1 { k as i64 } else { 0 };
+                    (sp, se, ss)
+                } else {
+                    (0, 0, 0)
+                };
+                let xp = slice_va(&input_slices[0].1)?;
+                let xe = xp.checked_add(input_slices[0].1.len)?;
+                let scp = slice_va(&input_slices[scale_idx].1)?;
+                let sce = scp.checked_add(input_slices[scale_idx].1.len)?;
+                let scale_stride = if scale_rows > 1 { k as i64 } else { 0 };
+                let norm = match norm_kind {
+                    NormKind::LayerNorm => CozyInt8Prologue::NORM_LAYER,
+                    NormKind::RmsNorm => CozyInt8Prologue::NORM_RMS,
+                };
+                (
+                    xp,
+                    xe,
+                    m,
+                    k,
+                    scp,
+                    sce,
+                    shift_ptr,
+                    shift_end,
+                    0,
+                    0,
+                    scale_stride,
+                    shift_stride,
+                    rows_per_entry,
+                    norm,
+                    eps.to_f32(),
+                    CozyInt8Prologue::ACT_NONE,
+                )
+            }
+            OpKind::SiluMul => {
+                if input_descs.len() != 2
+                    || input_descs[0].dtype != DType::Bf16
+                    || input_descs[1].dtype != DType::Bf16
+                    || input_descs[0].shape != input_descs[1].shape
+                {
+                    return None;
+                }
+                let k = *input_descs[0].shape.last()?;
+                if k == 0 || !k.is_multiple_of(8) {
+                    return None;
+                }
+                let numel = input_descs[0].numel().ok()?;
+                if numel == 0 || !numel.is_multiple_of(k) {
+                    return None;
+                }
+                let m = numel / k;
+                let gp = slice_va(&input_slices[0].1)?;
+                let ge = gp.checked_add(input_slices[0].1.len)?;
+                let up = slice_va(&input_slices[1].1)?;
+                let ue = up.checked_add(input_slices[1].1.len)?;
+                (
+                    gp,
+                    ge,
+                    m,
+                    k,
+                    0,
+                    0,
+                    0,
+                    0,
+                    up,
+                    ue,
+                    0,
+                    0,
+                    1,
+                    CozyInt8Prologue::NORM_NONE,
+                    0.0,
+                    CozyInt8Prologue::ACT_SWIGLU,
+                )
+            }
+            _ => return None,
+        };
+
+        let (_, need_ws) = act_quant_layout(m, k)?;
+        // Verify that ALL consumers of `out_val` are an immediately following contiguous run of
+        // quantized `gemm_int8_mma` / `gemm_fp8_tma` `Linear` nodes sharing `(m, k)` and whose
+        // outputs never clobber any prologue input buffer.
+        let mut matched = 0usize;
+        let mut common_kernel: Option<&str> = None;
+        for next_op in &plan.schedule[sched_idx + 1..end_op] {
+            let ScheduleOp::ComputeNode {
+                node_id: next_id,
+                kernel_id: next_kid,
+                input_slices: next_in,
+                output_slices: next_out,
+                workspace_slice: next_ws,
+                ..
+            } = next_op
+            else {
+                break;
+            };
+            let next_node = graph.node(*next_id)?;
+            if next_node.inputs.first().copied() != Some(out_val) {
+                break;
+            }
+            if next_node.inputs[1..].contains(&out_val) {
+                return None;
+            }
+            let OpKind::Linear { in_features, .. } = &next_node.op else {
+                return None;
+            };
+            if !matches!(next_kid.as_str(), "gemm_int8_mma" | "gemm_fp8_tma") || *in_features != k {
+                return None;
+            }
+            if let Some(ck) = common_kernel {
+                if ck != next_kid.as_str() {
+                    return None;
+                }
+            } else {
+                common_kernel = Some(next_kid.as_str());
+            }
+            let next_in_desc = graph.value_desc(out_val)?;
+            if next_in_desc.dtype != DType::Bf16 || next_in_desc.numel().ok()? != m * k {
+                return None;
+            }
+            let ws_s = next_ws.as_ref()?;
+            if ws_s.len < need_ws {
+                return None;
+            }
+            let ws_start = slice_va(ws_s)?;
+            let ws_end = ws_start.checked_add(ws_s.len)?;
+            if cuda_ranges_overlap(ws_start, ws_end, orig_x_ptr, orig_x_end)
+                || (scale_ptr != 0 && cuda_ranges_overlap(ws_start, ws_end, scale_ptr, scale_end))
+                || (shift_ptr != 0 && cuda_ranges_overlap(ws_start, ws_end, shift_ptr, shift_end))
+                || (up_ptr != 0 && cuda_ranges_overlap(ws_start, ws_end, up_ptr, up_end))
+            {
+                return None;
+            }
+            if next_in.first()?.0 != out_val {
+                return None;
+            }
+            let out_s = &next_out.first()?.1;
+            let op_start = slice_va(out_s)?;
+            let op_end = op_start.checked_add(out_s.len)?;
+            if cuda_ranges_overlap(op_start, op_end, orig_x_ptr, orig_x_end)
+                || (scale_ptr != 0 && cuda_ranges_overlap(op_start, op_end, scale_ptr, scale_end))
+                || (shift_ptr != 0 && cuda_ranges_overlap(op_start, op_end, shift_ptr, shift_end))
+                || (up_ptr != 0 && cuda_ranges_overlap(op_start, op_end, up_ptr, up_end))
+            {
+                return None;
+            }
+            matched += 1;
+            if matched == total_uses {
+                break;
+            }
+        }
+        if matched != total_uses {
+            return None;
+        }
+        Some(PendingActPrologue {
+            skipped_out_ptr,
+            orig_x_ptr,
+            m,
+            k,
+            scale_ptr,
+            shift_ptr,
+            up_ptr,
+            scale_stride,
+            shift_stride,
+            rows_per_entry,
+            norm,
+            eps,
+            activation,
+            remaining_uses: matched,
+        })
+    }
+
+    #[cfg(feature = "cuda")]
     fn run_schedule_compute_range(
         &mut self,
         graph: &OpGraph,
@@ -2273,13 +2651,25 @@ impl LiveExecBackend {
         start_op: usize,
         end_op: usize,
     ) -> Result<(), ExecError> {
-        if let Some(state) = self.cuda_state.as_ref()
-            && let Ok(mut guard) = state.last_act_quant.lock()
-        {
-            *guard = None;
+        if let Some(state) = self.cuda_state.as_ref() {
+            if let Ok(mut guard) = state.last_act_quant.lock() {
+                *guard = None;
+            }
+            if let Ok(mut guard) = state.pending_act_prologue.lock() {
+                *guard = None;
+            }
         }
+        let mut use_counts: BTreeMap<ValId, usize> = BTreeMap::new();
+        for node in &graph.nodes {
+            for &v in &node.inputs {
+                *use_counts.entry(v).or_insert(0) += 1;
+            }
+        }
+        let graph_outputs: BTreeSet<ValId> = graph.outputs.iter().copied().collect();
+        let mut fused_prologues = 0usize;
         let res = (|| {
-            for op in &plan.schedule[start_op..end_op] {
+            for (rel_idx, op) in plan.schedule[start_op..end_op].iter().enumerate() {
+                let sched_idx = start_op + rel_idx;
                 if let ScheduleOp::ComputeNode {
                     node_id,
                     kernel_id,
@@ -2312,6 +2702,41 @@ impl LiveExecBackend {
                             }
                         })?);
                     }
+                    if matches!(node.op, OpKind::Modulate { .. } | OpKind::SiluMul)
+                        && let Some(pending) = self.try_fuse_act_prologue(
+                            graph,
+                            plan,
+                            sched_idx,
+                            end_op,
+                            &use_counts,
+                            &graph_outputs,
+                            node,
+                            &input_descs,
+                            input_slices,
+                            output_slices,
+                        )
+                    {
+                        fused_prologues += 1;
+                        if let Some(state) = self.cuda_state.as_ref() {
+                            if let Ok(mut guard) = state.last_act_quant.lock() {
+                                *guard = None;
+                            }
+                            if let Ok(mut guard) = state.pending_act_prologue.lock() {
+                                *guard = Some(pending);
+                            }
+                        }
+                        continue;
+                    }
+                    if !matches!(node.op, OpKind::Linear { .. })
+                        && let Some(state) = self.cuda_state.as_ref()
+                    {
+                        if let Ok(mut guard) = state.last_act_quant.lock() {
+                            *guard = None;
+                        }
+                        if let Ok(mut guard) = state.pending_act_prologue.lock() {
+                            *guard = None;
+                        }
+                    }
                     self.execute_node(
                         node,
                         kernel_id,
@@ -2326,10 +2751,20 @@ impl LiveExecBackend {
             }
             Ok(())
         })();
-        if let Some(state) = self.cuda_state.as_ref()
-            && let Ok(mut guard) = state.last_act_quant.lock()
-        {
-            *guard = None;
+        if fused_prologues > 0 {
+            tracing::debug!(
+                fused_prologues,
+                ops = end_op.saturating_sub(start_op),
+                "LiveExecBackend fused CozyInt8Prologue ops into quantized GEMMs"
+            );
+        }
+        if let Some(state) = self.cuda_state.as_ref() {
+            if let Ok(mut guard) = state.last_act_quant.lock() {
+                *guard = None;
+            }
+            if let Ok(mut guard) = state.pending_act_prologue.lock() {
+                *guard = None;
+            }
         }
         res
     }
@@ -5188,10 +5623,34 @@ impl LiveExecBackend {
             exec_layout_changed = true;
         }
         let required_keys: BTreeSet<WeightKey> = required_pinned.keys().cloned().collect();
+        let missing_bytes: u64 = required_pinned
+            .iter()
+            .filter(|(k, _)| !state.pinned.contains_key(k))
+            .map(|(_, w)| w.bytes)
+            .sum();
+        let usable_budget_bytes: u64 = self
+            .config
+            .oom_limit_bytes
+            .filter(|&b| b > 0)
+            .or_else(|| Some(self.engine.vram_budget_bytes()).filter(|&b| b > 0))
+            .or_else(|| self.engine.mem_info().map(|(_, total)| total))
+            .unwrap_or(0);
+        const CROSS_PLAN_HEADROOM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+        let cur_arena_bytes = state.arena.as_ref().map_or(0, DeviceBuf::bytes);
+        let retained_arena_bytes = cur_arena_bytes.max(required_arena_bytes) as u64;
+        let can_retain_cross_plan = self.retain_pinned_within_budget
+            && usable_budget_bytes > 0
+            && state
+                .pinned
+                .total_bytes()
+                .saturating_add(missing_bytes)
+                .saturating_add(retained_arena_bytes)
+                .saturating_add(CROSS_PLAN_HEADROOM_BYTES)
+                <= usable_budget_bytes;
 
-        // 1. Hold exactly this plan's reservations (#5331): VRAM kept beyond them is invisible to
-        //    varena and to `peak_total_vram_bytes`, so evict pinned weights the plan does not name.
-        if state.pinned.keys_any(|k| !required_keys.contains(k)) {
+        // 1. Hold exactly this plan's reservations (#5331), unless cross-plan retention is enabled
+        //    and all pinned weights + missing weights + arena fit comfortably within VRAM budget.
+        if !can_retain_cross_plan && state.pinned.keys_any(|k| !required_keys.contains(k)) {
             cuda.sync_compute_stream()
                 .map_err(|e| map_strassen_err("prepare_cuda_evict_sync", 0, e))?;
             let (evicted, freed_bytes) = state.pinned.evict_all_non_required(&required_keys);
@@ -5216,9 +5675,10 @@ impl LiveExecBackend {
             self.stats.captured_graph_count = state.captured_plans.len() as u64;
         }
 
-        // 2. Back exactly the plan's ActivationArena reservation; a new arena retires every
-        //    captured graph and graphlet, since they hold the old arena's addresses (#5311).
-        if state.arena.as_ref().map_or(0, DeviceBuf::bytes) != required_arena_bytes {
+        // 2. Back the plan's ActivationArena reservation; keep an existing larger arena when
+        //    cross-plan retention fits so captured CUDA Graphs survive stage transitions (#5311).
+        let keep_existing_arena = can_retain_cross_plan && cur_arena_bytes >= required_arena_bytes;
+        if !keep_existing_arena && cur_arena_bytes != required_arena_bytes {
             cuda.sync_compute_stream()
                 .map_err(|e| map_strassen_err("prepare_cuda_arena_sync", 0, e))?;
             retire_graphs(&self.engine, state, true);
@@ -5822,6 +6282,21 @@ impl LiveExecBackend {
                             *guard = None;
                         }
                     }
+                    let mut active_prologue: Option<PendingActPrologue> = None;
+                    if kernel_id != "gemm_nvfp4"
+                        && let Ok(mut guard) = state.pending_act_prologue.lock()
+                        && let Some(mut pend) = *guard
+                    {
+                        if pend.skipped_out_ptr == x_ptr && pend.m == rows && pend.k == *in_features
+                        {
+                            active_prologue = Some(pend);
+                            pend.remaining_uses = pend.remaining_uses.saturating_sub(1);
+                            *guard = (pend.remaining_uses > 0).then_some(pend);
+                        } else {
+                            *guard = None;
+                        }
+                    }
+                    let c_prologue = active_prologue.map(|p| (p.orig_x_ptr, p.to_c_prologue()));
                     let res = dispatch_cuda_quant_linear(
                         cuda,
                         kernel_id,
@@ -5832,6 +6307,7 @@ impl LiveExecBackend {
                         [rows, *out_features, *in_features],
                         ws,
                         prequantized,
+                        c_prologue.as_ref().map(|(ptr, p)| (*ptr, p)),
                         self.engine.sm_count(),
                         stream,
                     )
@@ -12072,6 +12548,7 @@ fn dispatch_cuda_quant_linear(
     [m, n, k]: [usize; 3],
     ws: Option<(CuDevicePtr, u64)>,
     prequantized: Option<(CuDevicePtr, CuDevicePtr)>,
+    fused_prologue: Option<(CuDevicePtr, &crate::kernels::abi::CozyInt8Prologue)>,
     sms: i32,
     stream: crate::cuda_ffi::StreamHandle,
 ) -> Result<(), Error> {
@@ -12117,7 +12594,11 @@ fn dispatch_cuda_quant_linear(
     match kernel_id {
         "gemm_int8_mma" => {
             if prequantized.is_none() {
-                ops.int8_rotate_quantize(x, q, scales, mi, ki, None, stream)?;
+                let (qx, pro) = match fused_prologue {
+                    Some((orig_x, p)) => (orig_x, Some(p)),
+                    None => (x, None),
+                };
+                ops.int8_rotate_quantize(qx, q, scales, mi, ki, pro, stream)?;
             }
             ops.int8_mma_sync_gemm_with_bias(
                 q,
@@ -12139,7 +12620,11 @@ fn dispatch_cuda_quant_linear(
         }
         "gemm_fp8_tma" => {
             if prequantized.is_none() {
-                ops.fp8_quantize(x, half, q, scales, mi, ki, None, stream)?;
+                let (qx, pro) = match fused_prologue {
+                    Some((orig_x, p)) => (orig_x, Some(p)),
+                    None => (x, None),
+                };
+                ops.fp8_quantize(qx, half, q, scales, mi, ki, pro, stream)?;
             }
             ops.fp8_gemm(
                 q,
