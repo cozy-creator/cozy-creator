@@ -184,6 +184,7 @@ impl Lm {
                 h.update(&(d.run as usize as u64).to_le_bytes());
                 let mode_tag: u8 = match d.mode {
                     DraftMode::ShiftedOwnKv => 1,
+                    DraftMode::FixedPositionSharedKv => 2,
                 };
                 h.update(&[mode_tag]);
             }
@@ -4743,9 +4744,8 @@ fn encode_media_spans_on_device(
             // isolation matching HF Qwen3-VL / Qwen3.5 `cu_seqlens = repeat_interleave(H*W, T)`).
             let patches_per_pair = (grid.height * grid.width) as usize;
             let mut layout = SeqLayout::new();
-            for pair_idx in 0..n_pairs {
-                let seg_name = format!("vision_pair_{pair_idx}");
-                layout = layout.seg(&seg_name, patches_per_pair, SegKind::Isolated);
+            for _ in 0..n_pairs {
+                layout = layout.seg("vision_pair", patches_per_pair, SegKind::Isolated);
             }
             layout
         };
@@ -7257,12 +7257,12 @@ fn binding_config_tokenizer_digest(cfg_json: &serde_json::Value, tok: &Tokenizer
     h.update(&config_json_digest(cfg_json));
     h.update(&(tok.vocab_size() as u64).to_le_bytes());
     let sp = tok.special_tokens();
-    if let Some((s, id)) = sp.bos {
+    if let Some((ref s, id)) = sp.bos {
         h.update(b"bos:");
         h.update(s.as_bytes());
         h.update(&id.to_le_bytes());
     }
-    if let Some((s, id)) = sp.eos {
+    if let Some((ref s, id)) = sp.eos {
         h.update(b"eos:");
         h.update(s.as_bytes());
         h.update(&id.to_le_bytes());
@@ -7594,7 +7594,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     let snap_draft_consumed = self.session.draft_consumed;
                     let snap_last_carry = self.session.last_target_carry.clone();
 
-                    let mut run_init_tx = || -> AuthorResult<Option<Generated>> {
+                    let run_init_tx = || -> AuthorResult<Option<Generated>> {
 
                     // 1. Resolve longest valid reusable prefix via the ONE unified validator
                     //    (`validate_reusable_prefix`) checking binding identity, ordered tokens,
