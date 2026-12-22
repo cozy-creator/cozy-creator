@@ -1665,10 +1665,7 @@ mod tests {
                             std::thread::sleep(std::time::Duration::from_millis(2));
                         }
                         gpu.release();
-                        c.complete(Err(AuthorError::ChildCancelled {
-                            operation: OperationId::new("demo", "work"),
-                            child_id: id,
-                        }));
+                        c.complete(Err(AuthorError::ChildCancelled { call_index: id }));
                         return;
                     }
                     c.push_event(ChildEvent::Progress {
@@ -1731,7 +1728,7 @@ mod tests {
             drop(child);
             drop(r);
             // Next device access lazily reacquires the 1-GPU grant once the cancelled child exits!
-            h.wait_permit()
+            crate::author::pipeline::ComputeHost::wait_permit(&h)
                 .unwrap()
                 .ensure_device_ready()
                 .expect("lazy reacquire before next device access must succeed");

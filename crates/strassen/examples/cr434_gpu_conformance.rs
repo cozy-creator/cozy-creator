@@ -5825,10 +5825,7 @@ fn case_11_children_and_ipc(is_cuda: bool) -> Result<CaseReceipt, String> {
                                     std::thread::sleep(std::time::Duration::from_millis(5));
                                 }
                                 lane.release();
-                                c.complete(Err(AuthorError::ChildCancelled {
-                                    operation: OperationId::new("live_gpu", "live_until_cancel"),
-                                    child_id: id,
-                                }));
+                                c.complete(Err(AuthorError::ChildCancelled { call_index: id }));
                             }
                             Err(e) => {
                                 lane.release();
