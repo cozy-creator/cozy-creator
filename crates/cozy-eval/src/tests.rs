@@ -38,12 +38,8 @@ use crate::metrics::video::{
     save_filmstrip_png,
 };
 use crate::metrics::vlm_judge::{
-    CozyLlamaJudge, CozyRunPromptInput, MAX_COZY_RUN_BATCH_SIZE, VieScore, VieScoreJudge,
-    VlmBackend, VlmBatchItem, VlmBatchMedia, VlmJudgeBackend, VlmRequest,
-    build_cozy_run_ask_payload, build_cozy_run_vlm_command, build_viescore_prompt,
-    parse_cozy_run_texts, parse_viescore_response,
-    strip_think_blocks,
-    validate_vlm_machine, validate_vlm_target,
+    VieScore, VieScoreJudge, VlmBatchItem, VlmBatchMedia, VlmJudgeBackend, VlmRequest,
+    build_viescore_prompt, parse_viescore_response, strip_think_blocks,
 };
 use crate::report::{
     EvalReport, load_json_report, render_comparison_markdown, render_markdown_scorecard,
@@ -887,7 +883,7 @@ fn native_face_id_pipeline_detect_align_embed_cosine_end_to_end() {
 }
 
 // ============================================================================
-// 5. VIEScore VLM Judge, `<think>`/JSON Parser & Live `cozy-llama` IPC Tests
+// 5. VIEScore VLM Judge & `<think>`/JSON Parser Tests
 // ============================================================================
 
 #[test]
@@ -1991,7 +1987,7 @@ fn multi_image_extra_references_bind_ref2_and_ref3_in_payloads_and_calcifer_boxe
     };
     let strict_err = run_prompt_expander_benchmark_with_scorers::<
         crate::prompt_expander::CalciferRewriteHttpClient,
-        CozyLlamaJudge,
+        MockVlmBackend,
     >(
         std::slice::from_ref(qwen),
         &[pe_item],
@@ -3217,286 +3213,6 @@ fn compare_reports_detects_video_and_audio_regressions_and_face_id_consistency()
 }
 
 // ============================================================================
-// Native Batched `cozy run qwen3.5/ask` VLM Judge (`VlmBackend::CozyRun`)
-// ============================================================================
-
-#[test]
-fn cozy_run_vlm_payload_bounds_and_command_format() {
-    // Empty batch refused
-    assert!(build_cozy_run_ask_payload(&[], "", 512, 0.0, 0).is_err());
-
-    // Over 16 prompts refused
-    let too_many: Vec<CozyRunPromptInput> = (0..=MAX_COZY_RUN_BATCH_SIZE)
-        .map(|i| CozyRunPromptInput {
-            text: format!("prompt {i}"),
-            images: vec![],
-            videos: vec![],
-        })
-        .collect();
-    assert!(build_cozy_run_ask_payload(&too_many, "", 512, 0.0, 0).is_err());
-
-    // Empty prompt text refused
-    assert!(
-        build_cozy_run_ask_payload(
-            &[CozyRunPromptInput {
-                text: "   ".to_owned(),
-                images: vec![],
-                videos: vec![],
-            }],
-            "",
-            512,
-            0.0,
-            0,
-        )
-        .is_err()
-    );
-
-    // >4 videos in one prompt refused
-    assert!(
-        build_cozy_run_ask_payload(
-            &[CozyRunPromptInput {
-                text: "score".to_owned(),
-                images: vec![],
-                videos: (0..5).map(|i| std::path::PathBuf::from(format!("/tmp/v{i}.mp4"))).collect(),
-            }],
-            "",
-            512,
-            0.0,
-            0,
-        )
-        .is_err()
-    );
-
-    // Valid mixed batch (image + native video)
-    let prompts = vec![
-        CozyRunPromptInput {
-            text: "Score image 1".to_owned(),
-            images: vec![
-                std::path::PathBuf::from("/tmp/ref.png"),
-                std::path::PathBuf::from("/tmp/out.png"),
-            ],
-            videos: vec![],
-        },
-        CozyRunPromptInput {
-            text: "Score video 1".to_owned(),
-            images: vec![],
-            videos: vec![std::path::PathBuf::from("/tmp/clip.mp4")],
-        },
-    ];
-    let payload = build_cozy_run_ask_payload(&prompts, "strict json", 512, 0.0, 0).unwrap();
-    assert_eq!(payload["thinking"], json!(false));
-    assert_eq!(payload["temperature"], json!(0.0));
-    assert_eq!(payload["seed"], json!(0));
-    assert_eq!(payload["max_tokens"], json!(512));
-    assert_eq!(payload["system"], json!("strict json"));
-    assert_eq!(payload["prompts"].as_array().unwrap().len(), 2);
-    assert_eq!(
-        payload["prompts"][0]["images"],
-        json!(["/tmp/ref.png", "/tmp/out.png"])
-    );
-    assert_eq!(payload["prompts"][1]["videos"], json!(["/tmp/clip.mp4"]));
-
-    // Command construction for qwen3.5/ask, qwen3/ask, qwen3.6/ask
-    let argv = build_cozy_run_vlm_command(
-        "cozy",
-        "qwen3.5/ask",
-        Path::new("/tmp/req.json"),
-        "kakeru",
-    );
-    assert_eq!(
-        argv,
-        vec![
-            "cozy",
-            "run",
-            "qwen3.5/ask",
-            "--input",
-            "/tmp/req.json",
-            "--json",
-            "-y",
-            "--on",
-            "kakeru"
-        ]
-    );
-    let argv_36 = build_cozy_run_vlm_command("cozy", "qwen3.6/ask", Path::new("/tmp/r.json"), "");
-    assert!(!argv_36.iter().any(|a| a == "--on"));
-    assert_eq!(argv_36[2], "qwen3.6/ask");
-}
-
-#[test]
-fn cozy_run_vlm_ndjson_parsing_and_reasoning_alias() {
-    let ndjson = concat!(
-        "{\"type\":\"run.created\",\"sequence_number\":1,\"run\":{\"status\":\"queued\"}}\n",
-        "{\"type\":\"run.in_progress\",\"sequence_number\":2,\"run\":{\"status\":\"in_progress\"}}\n",
-        "{\"type\":\"run.completed\",\"sequence_number\":3,\"run\":{\"status\":\"completed\",\"result\":{\"texts\":[\"<think>checking</think>```json\\n{\\\"SC\\\": 9, \\\"PQ\\\": 8.5, \\\"reasoning\\\": \\\"crisp match\\\"}\\n```\",\"{\\\"SC\\\": 4, \\\"PQ\\\": 9, \\\"copy_paste_detected\\\": true, \\\"rationale\\\": \\\"copied input\\\"}\"]}}}\n",
-    );
-    let texts = parse_cozy_run_texts(ndjson, 2).unwrap();
-    assert_eq!(texts.len(), 2);
-
-    let v0 = parse_viescore_response(&texts[0]).unwrap();
-    assert_eq!(v0.sc, 9.0);
-    assert_eq!(v0.pq, Some(8.5));
-    assert_eq!(v0.rationale, "crisp match");
-    assert!(!v0.copy_paste_detected);
-
-    let v1 = parse_viescore_response(&texts[1]).unwrap();
-    assert_eq!(v1.sc, 4.0);
-    assert_eq!(v1.pq, Some(9.0));
-    assert!(v1.copy_paste_detected);
-    assert_eq!(v1.rationale, "copied input");
-
-    // Wrong count is rejected cleanly
-    assert!(parse_cozy_run_texts(ndjson, 3).is_err());
-
-    // Failed run surfaces structured reason
-    let failed = "{\"type\":\"run.failed\",\"sequence_number\":2,\"run\":{\"status\":\"failed\",\"reason\":{\"code\":\"oom\",\"message\":\"GPU OOM on worker\"}}}\n";
-    let err = parse_cozy_run_texts(failed, 1).unwrap_err();
-    assert!(err.to_string().contains("GPU OOM on worker"));
-}
-
-#[test]
-fn cozy_run_vlm_rejects_forbidden_project_dirs() {
-    for bad in ["/tmp/Desktop/vlm_proj", "/tmp/Documents/eval", "/tmp/my_documents/run"] {
-        let judge = CozyLlamaJudge::from_cozy_run(
-            "cozy",
-            "local",
-            "qwen3.5/ask",
-            bad,
-        );
-        assert!(matches!(judge.backend(), VlmBackend::CozyRun { .. }));
-        let req = VlmRequest {
-            prompt: "score".to_owned(),
-            images: vec![],
-            videos: vec![],
-            max_tokens: 128,
-            temperature: 0.0,
-            seed: 0,
-        };
-        let err = judge.complete(&req).unwrap_err();
-        assert!(
-            matches!(err, EvalError::ProtectedProjectPath(_)),
-            "expected ProtectedProjectPath for {bad}, got {err:?}"
-        );
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn cozy_run_vlm_batched_execution_chunks_images_and_native_video() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let tmp = tempfile::tempdir().unwrap();
-    let proj_dir = tmp.path().join("vlm_scratch_proj");
-    std::fs::create_dir_all(&proj_dir).unwrap();
-    // Pre-mark as initialized scratch project so fake binary only receives `cozy run`.
-    std::fs::write(proj_dir.join("project.db"), b"scratch").unwrap();
-
-    let call_log = tmp.path().join("calls.log");
-    let fake_cozy = tmp.path().join("fake_cozy.sh");
-    let script = format!(
-        r#"#!/usr/bin/env bash
-set -euo pipefail
-REQ=""
-TARGET="${{2:-}}"
-shift 1 || true
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --input) REQ="$2"; shift 2 ;;
-    *) shift 1 ;;
-  esac
-done
-# Count prompts in request JSON by counting occurrences of '"text":'
-COUNT=$(grep -c '"text":' "$REQ")
-HAS_VID=$(grep -c '\.mp4' "$REQ" || true)
-echo "$TARGET count=$COUNT has_vid=$HAS_VID" >> "{log}"
-TEXTS=""
-for ((i=0; i<COUNT; i++)); do
-  ENTRY="\"{{\\\"SC\\\": 8.5, \\\"PQ\\\": 9.0, \\\"copy_paste_detected\\\": false, \\\"reasoning\\\": \\\"batch item $i\\\"}}\""
-  if [[ -n "$TEXTS" ]]; then TEXTS="$TEXTS,$ENTRY"; else TEXTS="$ENTRY"; fi
-done
-printf '{{"type":"run.created","sequence_number":1,"run":{{"status":"queued"}}}}\n'
-printf '{{"type":"run.completed","sequence_number":2,"run":{{"status":"completed","result":{{"texts":[%s]}}}}}}\n' "$TEXTS"
-"#,
-        log = call_log.display()
-    );
-    std::fs::write(&fake_cozy, script).unwrap();
-    let mut perms = std::fs::metadata(&fake_cozy).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&fake_cozy, perms).unwrap();
-
-    let backend = CozyLlamaJudge::from_cozy_run(&fake_cozy, "kakeru", "qwen3.5/ask", &proj_dir)
-        .with_batch_size(2);
-    assert_eq!(backend.batch_size(), 2);
-    let judge = VieScoreJudge::new(backend);
-    assert!(judge.supports_native_video());
-
-    let img_a = gradient_image(32, 32, 0);
-    let img_b = gradient_image(32, 32, 40);
-    let fake_mp4 = tmp.path().join("clip.mp4");
-    let mut mp4_bytes = vec![0u8; 256];
-    mp4_bytes[4..8].copy_from_slice(b"ftyp");
-    std::fs::write(&fake_mp4, &mp4_bytes).unwrap();
-
-    let suite = sample_image_suite();
-    let t2i_item = &suite.items[0];
-    let ref_item = suite
-        .items
-        .iter()
-        .find(|it| it.track == EvalTrack::ReferenceIdentity)
-        .unwrap();
-    let vid_suite = sample_video_suite();
-    let vid_item = &vid_suite.items[0];
-
-    // 5 items with batch_size=2 -> 3 cozy run calls (2 + 2 + 1)
-    let batch = vec![
-        VlmBatchItem {
-            item: t2i_item,
-            media: VlmBatchMedia::Image(&img_a),
-            references: vec![],
-        },
-        VlmBatchItem {
-            item: ref_item,
-            media: VlmBatchMedia::Image(&img_b),
-            references: vec![&img_a],
-        },
-        VlmBatchItem {
-            item: t2i_item,
-            media: VlmBatchMedia::Image(&img_b),
-            references: vec![],
-        },
-        VlmBatchItem {
-            item: ref_item,
-            media: VlmBatchMedia::Image(&img_a),
-            references: vec![&img_b],
-        },
-        VlmBatchItem {
-            item: vid_item,
-            media: VlmBatchMedia::VideoFile(&fake_mp4),
-            references: vec![],
-        },
-    ];
-    let scores = judge.judge_batch(&batch).unwrap();
-    assert_eq!(scores.len(), 5);
-    for s in &scores {
-        assert_eq!(s.sc, 8.5);
-        assert_eq!(s.pq, Some(9.0));
-        assert_eq!(s.overall, 8.5);
-    }
-
-    let log_text = std::fs::read_to_string(&call_log).unwrap();
-    let lines: Vec<&str> = log_text.lines().collect();
-    assert_eq!(lines.len(), 3, "expected 3 batched calls (2+2+1), got:\n{log_text}");
-    assert!(lines[0].contains("qwen3.5/ask count=2 has_vid=0"));
-    assert!(lines[1].contains("qwen3.5/ask count=2 has_vid=0"));
-    assert!(lines[2].contains("qwen3.5/ask count=1 has_vid=1"));
-
-    // Also verify single-item judge_video_file & judge_image convenience methods
-    let single_vid = judge.judge_video_file(vid_item, &fake_mp4, None).unwrap();
-    assert_eq!(single_vid.sc, 8.5);
-    let single_img = judge.judge_image(t2i_item, &img_a, None).unwrap();
-    assert_eq!(single_img.pq, Some(9.0));
-}
-
-// ============================================================================
 // Native Pure-Rust Strassen CLIP-I & CLIP-T Scorer (`metrics::clip`)
 // ============================================================================
 
@@ -3762,63 +3478,72 @@ fn native_strassen_clip_end_to_end_safetensors_clip_i_and_clip_t_and_scorecard()
 }
 
 #[test]
-fn cozy_run_vlm_ignores_run_log_text_and_fails_on_run_failed() {
-    // Regression test [P0]: `run.log` carries top-level `"text"`, which MUST NOT be treated as a
-    // single-item result when `expected_count == 1` and the run subsequently fails.
-    let ndjson = concat!(
-        "{\"type\":\"run.created\",\"sequence_number\":1,\"run\":{\"status\":\"queued\"}}\n",
-        "{\"type\":\"run.log\",\"sequence_number\":2,\"at_ms\":1000,\"level\":\"info\",\"text\":\"loading qwen3.5 weights\"}\n",
-        "{\"type\":\"run.failed\",\"sequence_number\":3,\"run\":{\"status\":\"failed\",\"reason\":{\"code\":\"oom\",\"message\":\"worker ran out of VRAM\"}}}\n",
-    );
-    let err = parse_cozy_run_texts(ndjson, 1).unwrap_err();
-    let msg = err.to_string();
-    assert!(
-        msg.contains("worker ran out of VRAM"),
-        "expected failure reason, got: {msg}"
-    );
-    assert!(
-        !msg.contains("loading qwen3.5 weights"),
-        "must not leak run.log text as result: {msg}"
-    );
+fn http_vlm_judge_posts_chat_completion_to_external_server() {
+    use std::io::{BufRead, BufReader, Read, Write};
 
-    // Even if only `run.log` appeared without `run.completed`, it must return Err.
-    let log_only = "{\"type\":\"run.log\",\"sequence_number\":1,\"at_ms\":1,\"level\":\"info\",\"text\":\"still running\"}\n";
-    assert!(parse_cozy_run_texts(log_only, 1).is_err());
+    // Stand-in for a separately run OpenAI-compatible server (e.g. stock llama-server).
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1/", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut head = String::new();
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                content_length = v.trim().parse().unwrap();
+            }
+            if line == "\r\n" {
+                break;
+            }
+            head.push_str(&line);
+        }
+        let mut body = vec![0u8; content_length];
+        reader.read_exact(&mut body).unwrap();
+        let reply = r#"{"choices":[{"message":{"content":"{\"SC\": 8.5}"}}]}"#;
+        write!(
+            reader.get_mut(),
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+            reply.len()
+        )
+        .unwrap();
+        (head, String::from_utf8(body).unwrap())
+    });
 
-    // A `run.completed` followed by `run.failed` must still fail loudly.
-    let completed_then_failed = concat!(
-        "{\"type\":\"run.completed\",\"sequence_number\":1,\"run\":{\"status\":\"completed\",\"result\":{\"texts\":[\"{\\\"SC\\\":9,\\\"PQ\\\":9}\"]}}}\n",
-        "{\"type\":\"run.failed\",\"sequence_number\":2,\"run\":{\"status\":\"failed\",\"reason\":{\"code\":\"export\",\"message\":\"post-run failure\"}}}\n",
-    );
-    let err2 = parse_cozy_run_texts(completed_then_failed, 1).unwrap_err();
-    assert!(err2.to_string().contains("post-run failure"));
-}
-
-#[test]
-fn vlm_target_and_machine_validation_rejects_flags_empty_and_whitespace() {
-    assert!(validate_vlm_target("qwen3.5/ask").is_ok());
-    assert!(validate_vlm_target("qwen3/ask").is_ok());
-    assert!(validate_vlm_target("qwen3.6/ask").is_ok());
-    assert!(validate_vlm_machine("kakeru").is_ok());
-    assert!(validate_vlm_machine("local").is_ok());
-
-    for bad in ["", "   ", "-x", "--on=evil", "qwen3.5/ask --extra", "kakeru\nfoo", "a\tb", "bad\x00x"] {
-        assert!(validate_vlm_target(bad).is_err(), "target `{bad:?}` should be rejected");
-        assert!(validate_vlm_machine(bad).is_err(), "machine `{bad:?}` should be rejected");
-    }
-
-    // Complete refuses empty/flag-like machine before spawning anything
-    let tmp = tempfile::tempdir().unwrap();
-    let bad_judge = CozyLlamaJudge::from_cozy_run("cozy", "--evil", "qwen3.5/ask", tmp.path().join("proj"));
+    let judge =
+        crate::metrics::vlm_judge::HttpVlmJudge::new(&base_url, "judge-model", Some("k".into()));
     let req = VlmRequest {
-        prompt: "score".to_owned(),
-        images: vec![],
+        prompt: "score this".to_owned(),
+        images: vec![crate::metrics::vlm_judge::VlmImage {
+            id: "out".to_owned(),
+            image: gradient_image(8, 8, 0),
+        }],
         videos: vec![],
-        max_tokens: 128,
+        max_tokens: 64,
         temperature: 0.0,
-        seed: 0,
+        seed: 7,
     };
-    assert!(bad_judge.complete(&req).is_err());
+    assert_eq!(judge.complete(&req).unwrap(), r#"{"SC": 8.5}"#);
+    let (head, body) = server.join().unwrap();
+    assert!(head.starts_with("POST /v1/chat/completions "), "{head}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("authorization: bearer k"),
+        "{head}"
+    );
+    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["model"], "judge-model");
+    assert_eq!(body["seed"], 7);
+    let content = body["messages"][0]["content"].as_array().unwrap();
+    assert!(
+        content[0]["image_url"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,")
+    );
+    assert_eq!(content[1]["text"], "score this");
 }
 
 #[test]
@@ -4213,18 +3938,12 @@ fn arena_position_swap_bias_detection_bradley_terry_elo_and_security() {
 
 #[test]
 fn frontier_vlm_presets_and_pickscore_calculation_and_aggregation() {
-        use crate::metrics::vlm_judge::{
-        DEFAULT_COZY_VLM_TARGET, PairwiseChoice, VlmRubricPreset, build_vlm_aesthetic_rubric_prompt,
-        build_pairwise_prompt, build_vlm_reward_rubric_prompt, parse_vlm_aesthetic_rubric_response,
-        parse_pairwise_verdict, parse_rubric_response_with_components,
+    use crate::metrics::vlm_judge::{
+        PairwiseChoice, VlmRubricPreset, build_pairwise_prompt, build_vlm_aesthetic_rubric_prompt,
+        build_vlm_reward_rubric_prompt, parse_pairwise_verdict,
+        parse_rubric_response_with_components, parse_vlm_aesthetic_rubric_response,
         parse_vlm_reward_rubric_response,
     };
-
-    // Default VLM target updated to qwen3.6/ask while accepting qwen3.5/ask & future qwen4/ask
-    assert_eq!(DEFAULT_COZY_VLM_TARGET, "qwen3.6/ask");
-    assert!(validate_vlm_target("qwen3.6/ask").is_ok());
-    assert!(validate_vlm_target("qwen3.5/ask").is_ok());
-    assert!(validate_vlm_target("qwen4/ask").is_ok());
 
     // Preset CLI parsing
     assert_eq!("viescore".parse::<VlmRubricPreset>().unwrap(), VlmRubricPreset::VieScore);

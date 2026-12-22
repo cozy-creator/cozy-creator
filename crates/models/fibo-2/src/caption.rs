@@ -32,7 +32,7 @@ pub const FIBO2_T2I_NEGATIVE_PROMPT: &str = concat!(
 /// Diffusers Qwen3-VL vision marker.
 pub const FIBO2_VISION_MARKER: &str = "<|vision_start|><|image_pad|><|vision_end|>";
 
-/// `cozy-llama` / `libmtmd` inline media placeholder marker.
+/// Inline media placeholder marker (llama.cpp `libmtmd` convention).
 pub const FIBO2_MTMD_MEDIA_MARKER: &str = "<__media__>";
 
 /// Qwen3-VL chat template prefix (`<|im_start|>user\n`).
@@ -444,7 +444,7 @@ pub fn prepare_t2i_prompt(prompt: &str, text_marker: Option<&str>) -> String {
 }
 
 /// Format an edit prompt JSON object (`BriaFibo2Pipeline._get_edit_prompt`) with inline vision
-/// markers (`marker`, e.g. `FIBO2_MTMD_MEDIA_MARKER` for `cozy-llama`), preserving exact canonical
+/// markers (`marker`, e.g. [`FIBO2_MTMD_MEDIA_MARKER`]), preserving exact canonical
 /// key order: `image`/`image_1..N` -> `structured_caption` -> `edit_instruction`.
 pub fn prepare_edit_prompt(
     prompt: &str,

@@ -2,7 +2,7 @@
 //!
 //! Loads directly from `.cozytensors` (`model.vision_tower.*` / `vision_tower.*` +
 //! `model.embed_vision.embedding_projection.weight`) OR bundled/standalone `mmproj` GGUF
-//! (`v.*` / `mm.input_projection.weight`), matching `crates/llm/src/mmproj.rs` and HF `Gemma4VisionModel`.
+//! (`v.*` / `mm.input_projection.weight`), matching llama.cpp `mtmd` and HF `Gemma4VisionModel`.
 
 #![forbid(unsafe_code)]
 

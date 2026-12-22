@@ -1,4 +1,22 @@
 use super::*;
+use crate::metrics::vlm_judge::VlmRequest;
+
+/// Judge that refuses every request, as an unreachable backend would.
+struct RefusingJudge;
+
+impl VlmJudgeBackend for RefusingJudge {
+    fn name(&self) -> &str {
+        "refusing"
+    }
+
+    fn complete(&self, _request: &VlmRequest) -> Result<String> {
+        Err(EvalError::Judge("refused".into()))
+    }
+}
+
+fn refusing_judge() -> VieScoreJudge<Box<dyn VlmJudgeBackend>> {
+    VieScoreJudge::new(Box::new(RefusingJudge))
+}
 
 fn kernel_record(cache: &BenchCache, id: &str, version: &str) -> CacheRecord {
     let (sha, path) = cache.put_blob_bytes(&make_test_png(17), "png").unwrap();
@@ -56,12 +74,10 @@ fn ev027_expected_and_observed_text_invalidate_cache() {
 #[test]
 fn ev027_rubrics_have_distinct_score_keys() {
     use crate::metrics::vlm_judge::VlmRubricPreset;
-    let backend = CozyLlamaJudge::from_cozy_run("cozy", "machine", "qwen3.6/ask", ".");
     let mut scorers = BenchScorers::none();
-    scorers.vlm_judge = Some(VieScoreJudge::new(backend.clone()));
+    scorers.vlm_judge = Some(refusing_judge());
     let first = scorers.judge_tag();
-    scorers.vlm_judge =
-        Some(VieScoreJudge::new(backend).with_preset(VlmRubricPreset::VlmAestheticRubric));
+    scorers.vlm_judge = Some(refusing_judge().with_preset(VlmRubricPreset::VlmAestheticRubric));
     assert_ne!(first, scorers.judge_tag());
 }
 
@@ -71,15 +87,7 @@ fn ev027_failed_requested_judge_leaves_no_cache_hit() {
     let cache = BenchCache::open(tmp.path()).unwrap();
     let rec = kernel_record(&cache, "cudnn", "0.30.0-rc.1");
     let mut scorers = BenchScorers::none();
-    // Invalid target fails before any launch. No process or model is needed.
-    let backend = CozyLlamaJudge::from_cozy_run(
-        tmp.path().join("absent"),
-        "machine",
-        "invalid/target/format",
-        tmp.path(),
-    )
-    .with_max_retries(1);
-    scorers.vlm_judge = Some(VieScoreJudge::new(backend));
+    scorers.vlm_judge = Some(refusing_judge());
     for _ in 0..2 {
         assert!(score_record_if_needed(&cache, &rec, None, &scorers, false).is_err());
         assert!(cache.list_evals().unwrap().is_empty());

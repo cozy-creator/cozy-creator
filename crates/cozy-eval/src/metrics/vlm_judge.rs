@@ -5,17 +5,14 @@
 //!   `ReferenceIdentity`, `ImageEdit`, and `VideoGeneration`.
 //! - Strict JSON parser that strips `<think>...</think>` reasoning blocks and Markdown code
 //!   fences cleanly before parsing, with deterministic clamping to `[0.0, 10.0]`.
-//! - Pluggable [`VlmJudgeBackend`] trait.
-//! - Built-in [`CozyLlamaJudge`] supporting:
-//!   1. Native batched `cozy run qwen3.6/ask` (also supports `qwen3.5/ask` and `qwen3/ask`) via
-//!      [`VlmBackend::CozyRun`] — runs directly on any Cozy machine (`--vlm-machine`), packing
-//!      up to 16 multimodal prompts (images and/or native `.mp4` videos) per single GPU call!
-//!   2. OpenAI-compatible HTTP (`POST <base_url>/chat/completions`, `temperature = 0.0`) via
-//!      workspace `reqwest` for local `llama-server` / vLLM / remote judge endpoints.
+//! - Pluggable [`VlmJudgeBackend`] trait with [`HttpVlmJudge`]: OpenAI-compatible HTTP
+//!   (`POST <base_url>/chat/completions`) against a separately run server such as stock
+//!   `llama-server`, vLLM or a hosted API. The `cozy run` judge on cozy-llama was deleted
+//!   (2026-12-22); other judge requests fail with [`VLM_JUDGE_UNAVAILABLE`] until the native judge
+//!   lands (cr-434).
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
@@ -29,18 +26,15 @@ use crate::manifest::{EvalItem, EvalTrack};
 use crate::metrics::video::{
     VideoEvalConfig, VideoExtractionOutcome, extract_video_data, render_filmstrip,
 };
-use crate::runner::{ensure_isolated_project, resolve_cozy_bin, run_command_with_timeout};
 use crate::{EvalError, Result};
 
 /// Maximum image side (pixels) sent to the VLM judge (conserves visual token budget while
 /// preserving detail).
 pub const DEFAULT_VLM_MAX_SIDE: usize = 768;
 
-/// Default Cozy built-in VLM entrypoint for `--vlm-machine`.
-///
-/// Recommended general multimodal judge (`Qwen3.6-35B-A3B` via `qwen3.6/ask`); still accepts
-/// `qwen3.5/ask`, `qwen3/ask`, or any validated `<pkg>/<fn>` such as future `qwen4/ask`.
-pub const DEFAULT_COZY_VLM_TARGET: &str = "qwen3.6/ask";
+/// Refusal for every VLM judge request until the native judge lands (cr-434).
+pub const VLM_JUDGE_UNAVAILABLE: &str =
+    "VLM judge unavailable: cozy-llama removed; native judge pending";
 
 /// VLM evaluation rubric preset controlling prompt formatting and score parsing.
 ///
@@ -206,11 +200,11 @@ pub struct PairwiseVerdict {
     pub raw_response: String,
 }
 
-/// Hard upper bound on prompts per single `qwen3.5/ask` (`qwen3/ask`, `qwen3.6/ask`) call.
-pub const MAX_COZY_RUN_BATCH_SIZE: usize = 16;
+/// Hard upper bound on prompts packed into one judge call.
+pub const MAX_VLM_BATCH_SIZE: usize = 16;
 
-/// Default batch size for `--vlm-machine` judging.
-pub const DEFAULT_COZY_VLM_BATCH_SIZE: usize = 8;
+/// Default prompts packed into one judge call.
+pub const DEFAULT_VLM_BATCH_SIZE: usize = 8;
 
 /// Default max output tokens per VIEScore JSON verdict.
 pub const DEFAULT_VLM_MAX_TOKENS: u32 = 512;
@@ -253,7 +247,7 @@ pub struct VlmRequest {
     pub prompt: String,
     pub images: Vec<VlmImage>,
     /// Optional native video file paths (`.mp4`/`.mov`/`.webm`) passed directly to backends that
-    /// support native video decoding (e.g. `VlmBackend::CozyRun` targeting `qwen3.5/ask`).
+    /// support native video decoding.
     pub videos: Vec<PathBuf>,
     pub max_tokens: u32,
     pub temperature: f32,
@@ -275,8 +269,8 @@ pub trait VlmJudgeBackend: Send + Sync {
 
     /// Execute a batch of deterministic multimodal completions, preserving 1-to-1 ordering.
     ///
-    /// Backends supporting native multi-prompt batching (such as [`VlmBackend::CozyRun`] calling
-    /// `qwen3.5/ask`) override this method to pack up to 16 prompts per GPU invocation.
+    /// Backends supporting native multi-prompt batching override this to pack up to
+    /// [`MAX_VLM_BATCH_SIZE`] prompts per invocation.
     fn complete_batch(&self, requests: &[VlmRequest]) -> Result<Vec<String>> {
         requests.iter().map(|r| self.complete(r)).collect()
     }
@@ -285,8 +279,7 @@ pub trait VlmJudgeBackend: Send + Sync {
     /// JSON-parse failures.
     ///
     /// Defaults to `1` so deterministic mock/test backends never sleep or consume extra responses;
-    /// real network/RPC backends such as [`CozyLlamaJudge`] override this to
-    /// [`DEFAULT_VLM_MAX_RETRIES`] (`3`).
+    /// [`HttpVlmJudge`] overrides this to [`DEFAULT_VLM_MAX_RETRIES`] (`3`).
     fn max_retry_attempts(&self) -> usize {
         1
     }
@@ -1254,7 +1247,7 @@ pub enum VlmBatchMedia<'a> {
     /// Ordered video keyframes rendered into a horizontal filmstrip before judging.
     VideoFrames(&'a [RgbImage]),
     /// Native video file path (`.mp4`/`.mov`/`.webm`). Sent directly in `videos: [path]` on
-    /// backends supporting native video (`VlmBackend::CozyRun`), or via keyframe filmstrip fallback
+    /// backends supporting native video, or via keyframe filmstrip fallback
     /// on image-only backends.
     VideoFile(&'a Path),
 }
@@ -1492,7 +1485,7 @@ impl<B: VlmJudgeBackend> VieScoreJudge<B> {
 
     /// Judge a rendered video file (`.mp4`/`.mov`/`.webm`).
     ///
-    /// On backends supporting native video (such as [`VlmBackend::CozyRun`] with `qwen3.6/ask`),
+    /// On backends supporting native video,
     /// passes the video path directly via `videos: [path]`; on image-only backends, falls back to
     /// keyframe filmstrip extraction.
     pub fn judge_video_file(
@@ -1571,8 +1564,7 @@ impl<B: VlmJudgeBackend> VieScoreJudge<B> {
             .collect())
     }
 
-    /// Judge a batch of multimodal items in one or more batched backend invocations (chunking up
-    /// to 16 prompts per `cozy run qwen3.6/ask` call when backed by [`VlmBackend::CozyRun`]),
+    /// Judge a batch of multimodal items in one or more batched backend invocations,
     /// returning per-item [`Result<VieScore>`] so a single malformed JSON response never aborts
     /// the rest of a batch.
     pub fn judge_batch_results(&self, batch: &[VlmBatchItem<'_>]) -> Result<Vec<Result<VieScore>>> {
@@ -1591,576 +1583,36 @@ impl<B: VlmJudgeBackend> VieScoreJudge<B> {
     }
 }
 
-/// One prompt entry inside the `prompts` array of `qwen3.5/ask` (`qwen3/ask`, `qwen3.6/ask`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CozyRunPromptInput {
-    pub text: String,
-    #[serde(default)]
-    pub images: Vec<PathBuf>,
-    #[serde(default)]
-    pub videos: Vec<PathBuf>,
-}
-
-/// Build the exact JSON input payload for `cozy run qwen3.5/ask` (`qwen3/ask`, `qwen3.6/ask`),
-/// enforcing the entrypoint schema bounds (`1..=16` prompts, `<=16` images, `<=4` videos per prompt).
-pub fn build_cozy_run_ask_payload(
-    prompts: &[CozyRunPromptInput],
-    system: &str,
-    max_tokens: u32,
-    temperature: f32,
-    seed: u32,
-) -> Result<Value> {
-    if prompts.is_empty() {
-        return Err(EvalError::Judge(
-            "cozy run VLM batch must contain at least 1 prompt".into(),
-        ));
-    }
-    if prompts.len() > MAX_COZY_RUN_BATCH_SIZE {
-        return Err(EvalError::Judge(format!(
-            "cozy run VLM batch size {} exceeds qwen3.5/ask maximum of {MAX_COZY_RUN_BATCH_SIZE}",
-            prompts.len()
-        )));
-    }
-    let mut prompt_vals = Vec::with_capacity(prompts.len());
-    for (idx, p) in prompts.iter().enumerate() {
-        if p.text.trim().is_empty() {
-            return Err(EvalError::Judge(format!(
-                "cozy run VLM prompt[{idx}] text must not be empty"
-            )));
-        }
-        if p.images.len() > 16 {
-            return Err(EvalError::Judge(format!(
-                "cozy run VLM prompt[{idx}] has {} images (maximum 16)",
-                p.images.len()
-            )));
-        }
-        if p.videos.len() > 4 {
-            return Err(EvalError::Judge(format!(
-                "cozy run VLM prompt[{idx}] has {} videos (maximum 4)",
-                p.videos.len()
-            )));
-        }
-        let img_strs: Vec<String> = p
-            .images
-            .iter()
-            .map(|path| path.to_string_lossy().into_owned())
-            .collect();
-        let vid_strs: Vec<String> = p
-            .videos
-            .iter()
-            .map(|path| path.to_string_lossy().into_owned())
-            .collect();
-        prompt_vals.push(json!({
-            "text": p.text,
-            "images": img_strs,
-            "videos": vid_strs,
-        }));
-    }
-
-    Ok(json!({
-        "prompts": prompt_vals,
-        "system": system,
-        "thinking": false,
-        "max_tokens": max_tokens.clamp(1, 16384),
-        "temperature": temperature.clamp(0.0, 2.0),
-        "seed": seed,
-    }))
-}
-
-/// Validate a CLI token such as `--vlm-target` or `--vlm-machine`, rejecting empty strings,
-/// leading `-` (CLI flag injection), and any whitespace or control characters.
-fn validate_cozy_cli_arg(flag: &str, value: &str) -> Result<()> {
-    if value.trim().is_empty() {
-        return Err(EvalError::Config(format!(
-            "{flag} must not be empty or whitespace"
-        )));
-    }
-    if value.starts_with('-') {
-        return Err(EvalError::Config(format!(
-            "{flag} `{value}` must not start with `-`"
-        )));
-    }
-    if value.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(EvalError::Config(format!(
-            "{flag} `{value}` must not contain whitespace or control characters"
-        )));
-    }
-    Ok(())
-}
-
-/// Validate `--vlm-target` (e.g. `qwen3.5/ask`, `qwen3/ask`, `qwen3.6/ask`).
-pub fn validate_vlm_target(target: &str) -> Result<()> {
-    validate_cozy_cli_arg("--vlm-target", target)
-}
-
-/// Validate `--vlm-machine` (e.g. `kakeru`, `local`).
-pub fn validate_vlm_machine(machine: &str) -> Result<()> {
-    validate_cozy_cli_arg("--vlm-machine", machine)
-}
-
-/// Build the exact `cozy run <target> --input <req.json> --json -y [--on <machine>]` argv vector.
-pub fn build_cozy_run_vlm_command(
-    cozy_bin: &str,
-    target: &str,
-    request_path: &Path,
-    machine: &str,
-) -> Vec<String> {
-    let mut cmd = vec![
-        cozy_bin.to_owned(),
-        "run".to_owned(),
-        target.to_owned(),
-        "--input".to_owned(),
-        request_path.to_string_lossy().into_owned(),
-        "--json".to_owned(),
-        "-y".to_owned(),
-    ];
-    if !machine.trim().is_empty() {
-        cmd.push("--on".to_owned());
-        cmd.push(machine.trim().to_owned());
-    }
-    cmd
-}
-
-/// Parse the `texts` vector from `cozy run <target> --json` NDJSON stdout (or a standalone run /
-/// result JSON object), enforcing exact `expected_count` parity.
-pub fn parse_cozy_run_texts(stdout: &str, expected_count: usize) -> Result<Vec<String>> {
-    let mut parsed_texts: Option<Vec<String>> = None;
-    let mut failure_reason: Option<String> = None;
-
-    let extract_from_value =
-        |val: &Value, texts_out: &mut Option<Vec<String>>, err_out: &mut Option<String>| {
-            if let Some(ev_type) = val.get("type").and_then(Value::as_str) {
-                // Calcifer NDJSON `Event` envelope: ONLY inspect terminal lifecycle events.
-                // Never read top-level `text` (which belongs to `run.log` events!).
-                match ev_type {
-                    "run.failed" | "run.canceled" => {
-                        *texts_out = None;
-                        let msg = val
-                            .pointer("/run/reason/message")
-                            .and_then(Value::as_str)
-                            .or_else(|| val.pointer("/run/reason/code").and_then(Value::as_str))
-                            .unwrap_or("cozy run failed");
-                        *err_out = Some(msg.to_owned());
-                    }
-                    "run.completed" => {
-                        if let Some(items) =
-                            val.pointer("/run/result/texts").and_then(Value::as_array)
-                        {
-                            let strs: Option<Vec<String>> = items
-                                .iter()
-                                .map(|v| v.as_str().map(str::to_owned))
-                                .collect();
-                            if let Some(list) = strs {
-                                *texts_out = Some(list);
-                                return;
-                            }
-                        }
-                        if expected_count == 1
-                            && let Some(single) =
-                                val.pointer("/run/result/text").and_then(Value::as_str)
-                        {
-                            *texts_out = Some(vec![single.to_owned()]);
-                        }
-                    }
-                    _ => {}
-                }
-                return;
-            }
-
-            // Standalone JSON record / result object / CLI refusal envelope (no `type` tag).
-            if let Some(msg) = val.pointer("/error/message").and_then(Value::as_str) {
-                *texts_out = None;
-                *err_out = Some(msg.to_owned());
-                return;
-            }
-
-            let arr = val
-                .pointer("/run/result/texts")
-                .or_else(|| val.pointer("/result/texts"))
-                .or_else(|| val.get("texts"))
-                .and_then(Value::as_array);
-            if let Some(items) = arr {
-                let strs: Option<Vec<String>> = items
-                    .iter()
-                    .map(|v| v.as_str().map(str::to_owned))
-                    .collect();
-                if let Some(list) = strs {
-                    *texts_out = Some(list);
-                    return;
-                }
-            }
-
-            if expected_count == 1
-                && let Some(single) = val
-                    .pointer("/run/result/text")
-                    .or_else(|| val.pointer("/result/text"))
-                    .or_else(|| val.get("text"))
-                    .and_then(Value::as_str)
-            {
-                *texts_out = Some(vec![single.to_owned()]);
-            }
-        };
-
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || !trimmed.starts_with('{') {
-            continue;
-        }
-        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-            extract_from_value(&val, &mut parsed_texts, &mut failure_reason);
-        }
-    }
-
-    if parsed_texts.is_none()
-        && failure_reason.is_none()
-        && let Ok(val) = serde_json::from_str::<Value>(stdout.trim())
-    {
-        extract_from_value(&val, &mut parsed_texts, &mut failure_reason);
-    }
-
-    if let Some(reason) = failure_reason {
-        return Err(EvalError::Judge(format!("cozy run VLM failed: {reason}")));
-    }
-
-    if let Some(texts) = parsed_texts {
-        if texts.len() != expected_count {
-            return Err(EvalError::Judge(format!(
-                "cozy run VLM returned {} texts, expected {expected_count}",
-                texts.len()
-            )));
-        }
-        return Ok(texts);
-    }
-
-    Err(EvalError::Judge(format!(
-        "cozy run VLM output missing result.texts (expected {expected_count} entries): {}",
-        truncate_chars(stdout.trim(), 300)
-    )))
-}
-
-/// Transport / execution backend for [`CozyLlamaJudge`] and [`VieScoreJudge`].
+/// Deterministic judge over an OpenAI-compatible endpoint (`POST <base_url>/chat/completions`)
+/// served by a separate, unlinked process (stock `llama-server`, vLLM, hosted APIs). Sends
+/// images only, so video is judged through keyframe filmstrips.
 #[derive(Debug, Clone)]
-pub enum VlmBackend {
-    /// Native batched `cozy run qwen3.6/ask` (also supports `qwen3.5/ask` and `qwen3/ask`)
-    /// executed inside an isolated scratch Cozy project on `--vlm-machine`.
-    CozyRun {
-        cozy_bin: PathBuf,
-        machine: String,
-        target: String,
-        project_dir: PathBuf,
-    },
-    /// OpenAI-compatible HTTP endpoint (e.g. `http://127.0.0.1:8080/v1`, OpenRouter, OpenAI).
-    OpenAiHttp {
-        base_url: String,
-        model: String,
-        api_key: Option<String>,
-        timeout_secs: u64,
-    },
-}
-
-/// Backwards-compatible alias for [`VlmBackend`].
-pub type CozyLlamaTransport = VlmBackend;
-
-/// Built-in deterministic (`temperature = 0.0`) VLM judge backend speaking native batched
-/// `cozy run qwen3.6/ask` or OpenAI-compatible HTTP.
-#[derive(Debug, Clone)]
-pub struct CozyLlamaJudge {
+pub struct HttpVlmJudge {
     label: String,
-    transport: VlmBackend,
-    batch_size: usize,
-    timeout_secs: u64,
-    max_retries: usize,
+    base_url: String,
+    model: String,
+    api_key: Option<String>,
 }
 
-impl CozyLlamaJudge {
-    /// Run VIEScore judging via native batched `cozy run <target> --on <machine>` (default target
-    /// `qwen3.6/ask`; supports `qwen3.5/ask` and `qwen3/ask`).
-    pub fn from_cozy_run(
-        cozy_bin: impl Into<PathBuf>,
-        machine: impl Into<String>,
-        target: impl Into<String>,
-        project_dir: impl Into<PathBuf>,
-    ) -> Self {
-        let cozy_bin = cozy_bin.into();
-        let machine = machine.into();
-        let target_raw = target.into();
-        let target = if target_raw.trim().is_empty() {
-            DEFAULT_COZY_VLM_TARGET.to_owned()
-        } else {
-            target_raw.trim().to_owned()
-        };
-        let project_dir = project_dir.into();
-        let label = format!("cozy-run:{target}@{machine}");
+impl HttpVlmJudge {
+    /// Judge with `model` at `base_url` (e.g. `http://127.0.0.1:8080/v1`).
+    pub fn new(base_url: &str, model: &str, api_key: Option<String>) -> Self {
+        let base_url = base_url.trim_end_matches('/').to_owned();
         Self {
-            label,
-            transport: VlmBackend::CozyRun {
-                cozy_bin,
-                machine,
-                target,
-                project_dir,
-            },
-            batch_size: DEFAULT_COZY_VLM_BATCH_SIZE,
-            timeout_secs: 300,
-            max_retries: DEFAULT_VLM_MAX_RETRIES,
-        }
-    }
-
-    /// Connect to an OpenAI-compatible multimodal HTTP endpoint (`POST <base_url>/chat/completions`).
-    pub fn from_openai_http(
-        base_url: impl Into<String>,
-        model: impl Into<String>,
-        api_key: Option<String>,
-    ) -> Self {
-        let base_url = base_url.into().trim_end_matches('/').to_owned();
-        let model = model.into();
-        let label = format!("http:{model}@{base_url}");
-        Self {
-            label,
-            transport: VlmBackend::OpenAiHttp {
-                base_url,
-                model,
-                api_key,
-                timeout_secs: 120,
-            },
-            batch_size: 1,
-            timeout_secs: 120,
-            max_retries: DEFAULT_VLM_MAX_RETRIES,
-        }
-    }
-
-    /// Construct from an explicit [`VlmBackend`] configuration.
-    pub fn with_transport(label: impl Into<String>, transport: VlmBackend) -> Self {
-        let (batch_size, timeout_secs) = match &transport {
-            VlmBackend::CozyRun { .. } => (DEFAULT_COZY_VLM_BATCH_SIZE, 300),
-            VlmBackend::OpenAiHttp { timeout_secs, .. } => (1, *timeout_secs),
-        };
-        Self {
-            label: label.into(),
-            transport,
-            batch_size,
-            timeout_secs,
-            max_retries: DEFAULT_VLM_MAX_RETRIES,
-        }
-    }
-
-    /// Set the maximum total attempts (initial + retries) for transient VLM failures (clamped to `1..=5`).
-    pub fn with_max_retries(mut self, max_retries: usize) -> Self {
-        self.max_retries = max_retries.clamp(1, 5);
-        self
-    }
-
-    /// Set the per-call prompt batch size (clamped to `1..=16` for `qwen3.6/ask`).
-    pub fn with_batch_size(mut self, batch_size: usize) -> Self {
-        self.batch_size = batch_size.clamp(1, MAX_COZY_RUN_BATCH_SIZE);
-        self
-    }
-
-    /// Set the per-invocation wall-clock timeout in seconds.
-    pub fn with_timeout_secs(mut self, timeout_secs: u64) -> Self {
-        let secs = timeout_secs.max(1);
-        self.timeout_secs = secs;
-        match &mut self.transport {
-            VlmBackend::OpenAiHttp { timeout_secs, .. } => {
-                *timeout_secs = secs;
-            }
-            VlmBackend::CozyRun { .. } => {}
-        }
-        self
-    }
-
-    /// Configured prompt batch size (`1..=16`).
-    pub fn batch_size(&self) -> usize {
-        self.batch_size
-    }
-
-    /// Borrow the underlying [`VlmBackend`].
-    pub fn backend(&self) -> &VlmBackend {
-        &self.transport
-    }
-
-    fn complete_batch_via_cozy_run(&self, requests: &[VlmRequest]) -> Result<Vec<String>> {
-        let VlmBackend::CozyRun {
-            cozy_bin,
-            machine,
-            target,
-            project_dir,
-        } = &self.transport
-        else {
-            unreachable!();
-        };
-
-        if requests.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        validate_vlm_target(target)?;
-        validate_vlm_machine(machine)?;
-
-        let cozy_bin_str = cozy_bin.to_string_lossy();
-        // Enforce protected project path guard (`FORBIDDEN_PROJECT_SUBSTRINGS`) and initialize
-        // scratch Cozy project when absent.
-        ensure_isolated_project(project_dir, &cozy_bin_str, false)?;
-        let resolved_bin = resolve_cozy_bin(&cozy_bin_str)?;
-
-        let chunk_size = self.batch_size.clamp(1, MAX_COZY_RUN_BATCH_SIZE);
-        let mut all_texts = Vec::with_capacity(requests.len());
-
-        for chunk in requests.chunks(chunk_size) {
-            let tmp_dir = tempfile::Builder::new()
-                .prefix("cozy_eval_vlm_batch_")
-                .tempdir()?;
-
-            let mut prompt_inputs = Vec::with_capacity(chunk.len());
-            let mut max_tokens = DEFAULT_VLM_MAX_TOKENS;
-            let mut temperature = 0.0_f32;
-            let mut seed = 0_u32;
-
-            for (req_idx, req) in chunk.iter().enumerate() {
-                if req_idx == 0 {
-                    max_tokens = req.max_tokens;
-                    temperature = req.temperature;
-                    seed = req.seed;
-                } else {
-                    max_tokens = max_tokens.max(req.max_tokens);
-                }
-
-                let mut img_paths = Vec::with_capacity(req.images.len());
-                for (img_idx, img) in req.images.iter().enumerate() {
-                    let png_bytes = encode_png_rgb(
-                        &img.image.data,
-                        img.image.width as u32,
-                        img.image.height as u32,
-                    )?;
-                    let safe_id: String = img
-                        .id
-                        .chars()
-                        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                        .take(24)
-                        .collect();
-                    let png_path = tmp_dir
-                        .path()
-                        .join(format!("item_{req_idx:02}_img_{img_idx:02}_{safe_id}.png"));
-                    fs::write(&png_path, png_bytes)?;
-                    let abs_png = png_path
-                        .canonicalize()
-                        .unwrap_or_else(|_| png_path.clone());
-                    img_paths.push(abs_png);
-                }
-
-                let mut vid_paths = Vec::with_capacity(req.videos.len());
-                for (vid_idx, vid) in req.videos.iter().enumerate() {
-                    if !vid.is_file() {
-                        return Err(EvalError::Judge(format!(
-                            "cozy run VLM video input does not exist: {}",
-                            vid.display()
-                        )));
-                    }
-                    // Stage under an anonymous path inside `tmp_dir` (hardlink, fallback to copy)
-                    // so raw `<results_dir>/<model>/...` paths never leak into `request.json`.
-                    let ext = vid
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .filter(|e| e.chars().all(|c| c.is_ascii_alphanumeric()))
-                        .unwrap_or("mp4");
-                    let staged = tmp_dir
-                        .path()
-                        .join(format!("item_{req_idx:02}_vid_{vid_idx:02}.{ext}"));
-                    if fs::hard_link(vid, &staged).is_err() {
-                        fs::copy(vid, &staged)?;
-                    }
-                    let abs_vid = staged.canonicalize().unwrap_or(staged);
-                    vid_paths.push(abs_vid);
-                }
-
-                prompt_inputs.push(CozyRunPromptInput {
-                    text: req.prompt.clone(),
-                    images: img_paths,
-                    videos: vid_paths,
-                });
-            }
-
-            let payload =
-                build_cozy_run_ask_payload(&prompt_inputs, "", max_tokens, temperature, seed)?;
-            let req_path = tmp_dir.path().join("request.json");
-            fs::write(&req_path, serde_json::to_string_pretty(&payload)? + "\n")?;
-            let abs_req_path = req_path
-                .canonicalize()
-                .unwrap_or_else(|_| req_path.clone());
-
-            let argv = build_cozy_run_vlm_command(&resolved_bin, target, &abs_req_path, machine);
-            let max_attempts = self.max_retries.max(1);
-            let mut last_err: Option<EvalError> = None;
-            let mut chunk_texts: Option<Vec<String>> = None;
-            for attempt in 0..max_attempts {
-                if attempt > 0 {
-                    std::thread::sleep(self.retry_backoff(attempt - 1));
-                }
-                let (exit_code, stdout, stderr, timed_out) = run_command_with_timeout(
-                    &argv,
-                    project_dir,
-                    Duration::from_secs(self.timeout_secs.max(1)),
-                )?;
-                if timed_out {
-                    return Err(EvalError::Judge(format!(
-                        "`cozy run {target}` on `{machine}` timed out after {}s for batch of {} item(s)",
-                        self.timeout_secs,
-                        chunk.len()
-                    )));
-                }
-                if exit_code != Some(0) {
-                    let err = if let Err(parsed_err) = parse_cozy_run_texts(&stdout, chunk.len()) {
-                        EvalError::Judge(format!(
-                            "`cozy run {target}` on `{machine}` exited with {:?} ({parsed_err}); stderr: {}",
-                            exit_code,
-                            truncate_chars(stderr.trim(), 300)
-                        ))
-                    } else {
-                        EvalError::Judge(format!(
-                            "`cozy run {target}` on `{machine}` exited with {:?}; stderr: {}",
-                            exit_code,
-                            truncate_chars(stderr.trim(), 300)
-                        ))
-                    };
-                    last_err = Some(err);
-                    continue;
-                }
-                match parse_cozy_run_texts(&stdout, chunk.len()) {
-                    Ok(texts) => {
-                        chunk_texts = Some(texts);
-                        break;
-                    }
-                    Err(err) => {
-                        last_err = Some(err);
-                    }
-                }
-            }
-            let texts = match chunk_texts {
-                Some(t) => t,
-                None => {
-                    return Err(last_err.unwrap_or_else(|| {
-                        EvalError::Judge(format!(
-                            "`cozy run {target}` on `{machine}` failed after {max_attempts} attempt(s)"
-                        ))
-                    }));
-                }
-            };
-            all_texts.extend(texts);
-        }
-
-        Ok(all_texts)
-    }
-
-    fn complete_via_http(&self, req: &VlmRequest) -> Result<String> {
-        let CozyLlamaTransport::OpenAiHttp {
+            label: format!("http:{model}@{base_url}"),
             base_url,
-            model,
+            model: model.to_owned(),
             api_key,
-            timeout_secs,
-        } = &self.transport
-        else {
-            unreachable!();
-        };
+        }
+    }
+}
 
+impl VlmJudgeBackend for HttpVlmJudge {
+    fn name(&self) -> &str {
+        &self.label
+    }
+
+    fn complete(&self, req: &VlmRequest) -> Result<String> {
         let mut content = Vec::with_capacity(req.images.len() + 1);
         for img in &req.images {
             let png_bytes = encode_png_rgb(
@@ -2181,9 +1633,9 @@ impl CozyLlamaJudge {
             "text": req.prompt,
         }));
 
-        let url = format!("{base_url}/chat/completions");
+        let url = format!("{}/chat/completions", self.base_url);
         let body = json!({
-            "model": model,
+            "model": self.model,
             "temperature": req.temperature,
             "max_tokens": req.max_tokens,
             "seed": req.seed,
@@ -2193,9 +1645,9 @@ impl CozyLlamaJudge {
             }],
         });
 
-        let timeout = Duration::from_secs((*timeout_secs).max(1));
-        let api_key_owned = api_key.clone();
-        let max_attempts = self.max_retries.max(1);
+        let timeout = Duration::from_secs(120);
+        let api_key_owned = self.api_key.clone();
+        let max_attempts = DEFAULT_VLM_MAX_RETRIES;
         let run_http = move || -> Result<String> {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -2295,44 +1747,39 @@ impl CozyLlamaJudge {
             run_http()
         }
     }
-}
-
-impl VlmJudgeBackend for CozyLlamaJudge {
-    fn name(&self) -> &str {
-        &self.label
-    }
-
-    fn supports_native_video(&self) -> bool {
-        matches!(self.transport, VlmBackend::CozyRun { .. })
-    }
-
-    fn complete(&self, request: &VlmRequest) -> Result<String> {
-        match &self.transport {
-            VlmBackend::CozyRun { .. } => {
-                let mut results = self.complete_batch_via_cozy_run(std::slice::from_ref(request))?;
-                results.pop().ok_or_else(|| {
-                    EvalError::Judge("cozy run VLM returned empty texts vector".into())
-                })
-            }
-            VlmBackend::OpenAiHttp { .. } => self.complete_via_http(request),
-        }
-    }
-
-    fn complete_batch(&self, requests: &[VlmRequest]) -> Result<Vec<String>> {
-        match &self.transport {
-            VlmBackend::CozyRun { .. } => self.complete_batch_via_cozy_run(requests),
-            VlmBackend::OpenAiHttp { .. } => {
-                requests.iter().map(|r| self.complete(r)).collect()
-            }
-        }
-    }
 
     fn max_retry_attempts(&self) -> usize {
-        self.max_retries.max(1)
+        DEFAULT_VLM_MAX_RETRIES
     }
 }
 
 impl<B: VlmJudgeBackend + ?Sized> VlmJudgeBackend for &B {
+    fn name(&self) -> &str {
+        (**self).name()
+    }
+
+    fn supports_native_video(&self) -> bool {
+        (**self).supports_native_video()
+    }
+
+    fn complete(&self, request: &VlmRequest) -> Result<String> {
+        (**self).complete(request)
+    }
+
+    fn complete_batch(&self, requests: &[VlmRequest]) -> Result<Vec<String>> {
+        (**self).complete_batch(requests)
+    }
+
+    fn max_retry_attempts(&self) -> usize {
+        (**self).max_retry_attempts()
+    }
+
+    fn retry_backoff(&self, retry_idx: usize) -> Duration {
+        (**self).retry_backoff(retry_idx)
+    }
+}
+
+impl<B: VlmJudgeBackend + ?Sized> VlmJudgeBackend for Box<B> {
     fn name(&self) -> &str {
         (**self).name()
     }

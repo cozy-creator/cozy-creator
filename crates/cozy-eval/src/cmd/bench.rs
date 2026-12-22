@@ -17,10 +17,7 @@ use cozy_eval::bench::{
     resolve_rc_version, score_record_if_needed, serve_reports, validate_prompt_suite_assets,
 };
 use cozy_eval::metrics::face_id::discover_face_id_weights;
-use cozy_eval::metrics::vlm_judge::{
-    CozyLlamaJudge, DEFAULT_COZY_VLM_BATCH_SIZE, DEFAULT_COZY_VLM_TARGET, MAX_COZY_RUN_BATCH_SIZE,
-    VieScoreJudge, VlmRubricPreset, validate_vlm_machine, validate_vlm_target,
-};
+use cozy_eval::metrics::vlm_judge::VieScoreJudge;
 use cozy_eval::{EvalError, Result};
 
 use super::{NativeScorerArgs, VlmBackendArgs, load_optional_face_id_scorer, parse_csv_list};
@@ -99,7 +96,7 @@ enum BenchCommand {
 
 #[derive(Debug, Args)]
 struct BenchRcArgs {
-    /// Cozy GPU machine/pod name to run benchmarks and VLM judging on (`--on <machine>`).
+    /// Cozy GPU machine/pod name to run benchmarks on (`--on <machine>`).
     #[arg(long)]
     machine: String,
     /// Cozy SemVer 2.0.0 release/RC version label stamped onto new cache records
@@ -149,21 +146,11 @@ struct BenchRcArgs {
     /// Per-invocation timeout in seconds.
     #[arg(long, default_value_t = 600)]
     timeout_secs: u64,
-    /// Optional Cozy machine override for VLM judging (defaults to `--machine`).
-    #[arg(long)]
-    vlm_machine: Option<String>,
-    /// Built-in Cozy VLM entrypoint used for automatic VLM judging.
-    #[arg(long, default_value = DEFAULT_COZY_VLM_TARGET)]
-    vlm_target: String,
-    /// Prompts packed per `cozy run <vlm-target>` judging batch (clamped `1..=16`).
-    #[arg(long, default_value_t = DEFAULT_COZY_VLM_BATCH_SIZE)]
-    vlm_batch_size: usize,
-    /// VLM evaluation rubric preset (`viescore`, `vlm-reward-rubric`, `vlm-aesthetic-rubric`).
-    #[arg(long, default_value = "viescore")]
-    vlm_preset: String,
-    /// Isolated scratch Cozy project directory for VLM judging.
-    #[arg(long)]
-    project_dir: Option<PathBuf>,
+    #[command(flatten)]
+    vlm: VlmBackendArgs,
+    /// Model name sent to `--vlm-url`.
+    #[arg(long, default_value = "Qwen/Qwen2.5-VL-7B-Instruct")]
+    vlm_model: String,
     /// Ignore cached Cozy records and re-run Cozy jobs.
     #[arg(long)]
     refresh: bool,
@@ -350,9 +337,6 @@ struct KernelSweepArgs {
     verify_plan: bool,
     #[command(flatten)]
     vlm: VlmBackendArgs,
-    /// Isolated scratch Cozy project directory for `--vlm-machine`.
-    #[arg(long)]
-    project_dir: Option<PathBuf>,
     /// Model name sent to `--vlm-url`.
     #[arg(long, default_value = "Qwen/Qwen2.5-VL-7B-Instruct")]
     vlm_model: String,
@@ -393,12 +377,6 @@ struct BenchReportArgs {
     rescore: bool,
     #[command(flatten)]
     vlm: VlmBackendArgs,
-    /// Path to the `cozy` binary (used with `--vlm-machine`).
-    #[arg(long, default_value = "cozy")]
-    cozy_bin: PathBuf,
-    /// Isolated scratch Cozy project directory for `--vlm-machine`.
-    #[arg(long)]
-    project_dir: Option<PathBuf>,
     /// Model name sent to `--vlm-url`.
     #[arg(long, default_value = "Qwen/Qwen2.5-VL-7B-Instruct")]
     vlm_model: String,
@@ -444,10 +422,9 @@ impl BenchArgs {
 
 impl BenchRcArgs {
     fn run(self) -> Result<ExitCode> {
-        let parsed_preset: VlmRubricPreset = self.vlm_preset.parse()?;
-        let vlm_machine = self.vlm_machine.unwrap_or_else(|| self.machine.clone());
-        validate_vlm_machine(&vlm_machine)?;
-        validate_vlm_target(&self.vlm_target)?;
+        // The release report needs the VLM judge: refuse before any download or GPU work.
+        let parsed_preset = self.vlm.parse_preset()?;
+        let vlm_backend = self.vlm.connect(!self.dry_run, &self.vlm_model)?;
 
         let all_cases = self.suite_args.load()?;
         let cases = filter_cases(all_cases, self.cases.as_deref())?;
@@ -686,21 +663,11 @@ impl BenchRcArgs {
             }
         }
 
-        let scorers = if self.dry_run {
-            BenchScorers::none()
-        } else {
-            let proj_dir = self
-                .project_dir
-                .unwrap_or_else(|| std::env::temp_dir().join("cozy_eval_vlm_proj"));
-            let batch_size = self.vlm_batch_size.clamp(1, MAX_COZY_RUN_BATCH_SIZE);
-            let backend = CozyLlamaJudge::from_cozy_run(
-                self.cozy_bin.clone(),
-                vlm_machine,
-                self.vlm_target.clone(),
-                proj_dir,
-            )
-            .with_batch_size(batch_size);
-            BenchScorers::new(Some(VieScoreJudge::new(backend).with_preset(parsed_preset)))
+        let scorers = match vlm_backend {
+            Some(backend) if !self.dry_run => {
+                BenchScorers::new(Some(VieScoreJudge::new(backend).with_preset(parsed_preset)))
+            }
+            _ => BenchScorers::none(),
         };
 
         let cfg = BenchReportConfig {
@@ -1142,7 +1109,7 @@ impl KernelSweepArgs {
             }
         }
         let parsed_preset = self.vlm.parse_preset()?;
-        self.vlm.validate_retired_flags()?;
+        let vlm_backend = self.vlm.connect(false, &self.vlm_model)?;
 
         let gpu_sku = normalize_gpu_id(&self.gpu);
         let profile = gpu_profile(&gpu_sku).ok_or_else(|| {
@@ -1218,12 +1185,6 @@ impl KernelSweepArgs {
         let scorers = if self.dry_run {
             BenchScorers::none()
         } else {
-            let vlm_backend = self.vlm.connect(
-                self.cozy_bin.clone(),
-                self.project_dir.clone(),
-                self.vlm_model.clone(),
-                None,
-            )?;
             let vlm_judge = vlm_backend.map(|b| VieScoreJudge::new(b).with_preset(parsed_preset));
             BenchScorers::new(vlm_judge)
         };
@@ -1467,6 +1428,7 @@ impl BenchReportArgs {
     fn run(self) -> Result<ExitCode> {
         self.native_scorers.validate_retired_flags()?;
         let parsed_preset = self.vlm.parse_preset()?;
+        let vlm_backend = self.vlm.connect(false, &self.vlm_model)?;
         let cache = BenchCache::open(&self.cache_dir)?;
 
         let cases = self.suite_args.load()?;
@@ -1477,9 +1439,6 @@ impl BenchReportArgs {
         let scorers = if self.skip_eval {
             BenchScorers::none()
         } else {
-            let vlm_backend =
-                self.vlm
-                    .connect(self.cozy_bin, self.project_dir, self.vlm_model, None)?;
             let vlm_judge = vlm_backend.map(|b| VieScoreJudge::new(b).with_preset(parsed_preset));
             let mut shared_engine = None;
             // Resolve once so the exact files used by the loaders are fingerprinted.
