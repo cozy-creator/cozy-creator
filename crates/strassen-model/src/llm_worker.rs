@@ -846,7 +846,7 @@ fn run_worker_loop(
                 let payload = job.payload;
                 let fut: Pin<Box<dyn Future<Output = AuthorResult<Value>> + '_>> =
                     Box::pin(async move {
-                        reg.dispatch(dispatch_token, &pkg, &ep, hash, &mut req, payload)
+                        reg.dispatch(&dispatch_token, &pkg, &ep, hash, &mut req, payload)
                             .await
                     });
                 let start_vram = engine_ref.mem_info().map_or(0, |(used, _)| used);

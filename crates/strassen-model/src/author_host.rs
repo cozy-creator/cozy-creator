@@ -17,7 +17,6 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread::Thread;
 
 use cozy_plugin_spec::ImageFormat;
-use serde::Serialize;
 use strassen::Engine;
 use strassen::adapter::{LoraAdapter, LoraSet};
 use strassen::author::facade::{SessionRequestHost, with_request};
@@ -25,7 +24,7 @@ use strassen::author::{
     AdapterOverlay, Artifact, ArtifactStore, AuthorError, AuthorResult, AuthorSession,
     CheckpointMount, CheckpointWeightStore, ComputeHost, EncodedHostOutput, HostTensor, LayerPack,
     Media, OperationId, OperationRegistry, RequestSpec, Tap, Template, TextEncode, TextEncoderRole,
-    TextMeta, TokenKind, WeightSlot, hf_llm_to_gguf_key,
+    TextMeta, TokenKind, WeightResolver, WeightSlot, hf_llm_to_gguf_key,
 };
 use strassen::exec::{
     BakedWeightCache, ExecError, HardwareBudget, LiveBackendConfig, LiveExecBackend,
@@ -263,21 +262,24 @@ pub(crate) fn canonicalize_llm_lora_set(
 
     let mut canonical = LoraSet::empty();
     for adapter in loras.adapters() {
-        if adapter.layers.is_empty() {
+        if adapter.is_empty() {
             return Err(ModelError::Strassen(strassen::Error::Unsupported(format!(
                 "LLM LoRA `{}` contains 0 layer deltas; refusing to ignore empty LoRA",
                 adapter.name
             ))));
         }
         let mut unmatched = Vec::new();
-        let mut mapped_layers = Vec::with_capacity(adapter.layers.len());
-        for delta in &adapter.layers {
-            if let Some(stem) = resolve_stem(&delta.target) {
+        let mut mapped_layers = Vec::with_capacity(adapter.len());
+        for target_key in adapter.target_modules() {
+            let Some(delta) = adapter.get(target_key) else {
+                continue;
+            };
+            if let Some(stem) = resolve_stem(&delta.target_module) {
                 let mut d = delta.clone();
-                d.target = stem;
+                d.target_module = stem;
                 mapped_layers.push(d);
             } else if unmatched.len() < 8 {
-                unmatched.push(delta.target.clone());
+                unmatched.push(delta.target_module.clone());
             }
         }
         if !unmatched.is_empty() {
@@ -286,11 +288,12 @@ pub(crate) fn canonicalize_llm_lora_set(
                 adapter.name, unmatched
             ))));
         }
-        canonical.push(LoraAdapter {
-            name: adapter.name.clone(),
-            strength: adapter.strength,
-            layers: mapped_layers,
-        });
+        canonical.push(LoraAdapter::from_layers(
+            adapter.name.clone(),
+            adapter.format,
+            adapter.strength,
+            mapped_layers,
+        ));
     }
     Ok(canonical)
 }
@@ -303,19 +306,16 @@ pub(crate) fn mount_native_llm_checkpoint_slot(
     ckpt: &Arc<tensorfs::store::Checkpoint>,
     component: Option<&str>,
 ) -> Result<(MountedNativeLlm, serde_json::Value)> {
-    let (_arch, comp_name) = check_generative_llm_checkpoint_header(ckpt, component).map_err(|e| {
-        match e {
-            strassen::Error::Unsupported(detail) => {
-                tracing::warn!(%detail, "native LLM checkpoint refused before load");
+    let (_arch, comp_name) =
+        check_generative_llm_checkpoint_header(ckpt, component).map_err(|e| match e {
+            strassen::Error::Unsupported(_) => {
                 ModelError::LlmUnavailable(cozy_plugin_spec::LlmUnavailable)
             }
             other => ModelError::Strassen(other),
-        }
-    })?;
+        })?;
     let mounted = mount_cozytensors_llm_into_store(store, slot_name, ckpt, Some(&comp_name), false)
         .map_err(|e| match e {
-            strassen::Error::Unsupported(detail) => {
-                tracing::warn!(%detail, "native LLM checkpoint mount refused");
+            strassen::Error::Unsupported(_) => {
                 ModelError::LlmUnavailable(cozy_plugin_spec::LlmUnavailable)
             }
             other => ModelError::Strassen(other),
@@ -905,7 +905,6 @@ pub struct HostAuthorSession {
     active_adapter_fingerprint: Option<[u8; 32]>,
     text_encode_template: Option<TextEncodeRequest>,
     text_backend_id: String,
-    last_vram_telemetry: RequestVramTelemetry,
 }
 
 impl HostAuthorSession {
@@ -1045,7 +1044,6 @@ impl HostAuthorSession {
             active_adapter_fingerprint: Some([0u8; 32]),
             text_encode_template: None,
             text_backend_id: "run-ctx-text-encoder".to_owned(),
-            last_vram_telemetry: RequestVramTelemetry::default(),
         })
     }
 
@@ -1436,7 +1434,6 @@ impl HostAuthorSession {
             active_adapter_fingerprint: None,
             text_encode_template: None,
             text_backend_id: "run-ctx-text-encoder".to_owned(),
-            last_vram_telemetry: RequestVramTelemetry::default(),
         };
         let _ = host.sync_ctx_loras(ctx)?;
         let _ = host.try_mount_native_text_encoder_from_ctx(ctx, DEFAULT_TEXT_ROLE);
@@ -1705,17 +1702,6 @@ impl HostAuthorSession {
             .map_err(map_author_error)
     }
 
-    /// Atomically replace the entire named adapter stack on this session's weight store.
-    /// If validation or GPU prebake fails, rolls back to the exact previous stack (`§1.5`).
-    pub fn set_adapter_stack(
-        &mut self,
-        stack: Vec<(String, AdapterOverlay)>,
-    ) -> Result<u64> {
-        self.session
-            .set_adapter_stack(stack)
-            .map_err(map_author_error)
-    }
-
     /// Atomically replace the named adapter stack together with optional dim-0 slice overrides on a
     /// companion slot (e.g. Fun-Acc PDD heads). Validation and rollback cover adapters, companion
     /// slot overrides, and store revision together as one transaction.
@@ -1725,6 +1711,8 @@ impl HostAuthorSession {
         slot_slices: Option<(&str, &str, Option<&HostTensor>)>,
     ) -> Result<u64> {
         self.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .set_adapter_stack_with_dim0_slices(stack, slot_slices)
             .map_err(map_author_error)
     }
@@ -2068,16 +2056,6 @@ impl HostAuthorSession {
         let declared_roles = self.declared_roles.clone();
         let role_adapters = self.role_adapters.clone();
         let artifacts = Arc::clone(&self.artifacts);
-        self.session.clear_peak_plan_vram_bytes();
-        let vram_samples = RefCell::new((0u64, 0u64));
-        let sample_vram = |eng: &Engine| {
-            if let Some((used, _total)) = eng.mem_info() {
-                let mut g = vram_samples.borrow_mut();
-                g.0 = g.0.max(used);
-                g.1 = g.1.saturating_add(1);
-            }
-        };
-        sample_vram(&engine);
         let _yield_loop_guard = yield_gate.as_ref().map(|g| g.enter_loop());
 
         let (res, output_meta, plan_peak_vram) = {
@@ -2233,20 +2211,13 @@ impl HostAuthorSession {
         Ok((val, output_meta, peak_vram))
     }
 
-    /// Structured high-water peak VRAM, post-settle end residency, and cap telemetry from the most
-    /// recent [`Self::run_request_with`] call (`S5`).
-    #[inline]
-    pub fn last_request_vram_telemetry(&self) -> RequestVramTelemetry {
-        self.last_vram_telemetry
-    }
-
     /// Current GPU bytes held by this session's backend (`resident_pinned + allocated_arena`).
     #[inline]
     pub fn resident_gpu_bytes(&self) -> u64 {
-        self.session
-            .backend()
+        let sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        sess.backend()
             .resident_pinned_bytes()
-            .saturating_add(self.session.backend().allocated_arena_bytes() as u64)
+            .saturating_add(sess.backend().allocated_arena_bytes() as u64)
     }
 
     /// Snapshot of live backend execution telemetry (CUDA Graph captures/replays, DMA bytes, allocs).
