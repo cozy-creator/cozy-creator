@@ -1,243 +1,83 @@
-//! Narrow `cr-434` lifetime-branded author facade (`Request<'r>`, `Tensor<'r>`, `State<'r, S>`,
-//! sealed `Bindings<'r>`, `Canvas`, `Image`, `EntrypointDescriptor`) backed directly by
-//! host-owned [`AuthorSession`], [`crate::exec::DeviceTensorStore`] (`#5389`), canonical
-//! [`crate::author::child`] (`#5390`), and canonical [`crate::author::sampler`] (`#5392`).
+//! Narrow `cr-434` / `cr-444` lifetime-branded author facade (`Request<'r>`, `Tensor<'r>`,
+//! `State<'r, S>`, sealed `Bindings<'r>`, higher-ranked `with_request`, `SessionRequestHost`)
+//! backed directly by host-owned [`AuthorSession`], [`crate::exec::DeviceTensorStore`] (`#5389`),
+//! canonical [`crate::author::child`] (`#5390`), and canonical [`crate::author::sampler`] (`#5392`).
 //!
 //! Strictly `#![forbid(unsafe_code)]`. Exposes ZERO backend, `Engine`, `CudaExecBackend`, or
 //! `HardwareBudget` controls to model authors.
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::marker::PhantomData;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
+use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
 
 use crate::author::child::{
     CancelToken, Child, ChildDispatcher, ChildWaitPermit, Operation, spawn_via_dispatcher,
 };
 use crate::author::host_tensor::HostTensor;
+use crate::author::media::{
+    Artifact, ArtifactStore, Audio, AudioSpec, HostImage, ImageEncode, PixelSpec, TensorArtifact,
+    TensorSpace, Text, Video, VideoReader, VideoSpec, VideoWriter, host_tensor_to_image,
+};
+use crate::author::needs::{AdapterSet, SlotConfig, TokenizeOpts};
 use crate::author::net::{
     AuthorError, AuthorResult, MemoryWeightResolver, Value, WeightResolver, WeightSlot,
 };
+use crate::author::noise::{NoiseSpec, generate_noise_bytes};
 use crate::author::ops::{Ops, Seq, SeqLayout};
-use crate::author::pipeline::{ComputeHost, encode_f32_slice};
+use crate::author::pending::Pending;
+use crate::author::registry::OperationDescriptor;
 use crate::author::sampler::{
     ApgState, Guidance, Sampler, SamplerKind, StepBranch, StepInfo, UniPcDeviceState,
     apply_guidance_f32,
 };
 use crate::author::session::AuthorSession;
+use crate::author::text::{Encoded, EncodedHostOutput, TextEncode, TextEncoderRole};
+use crate::author::tile::{
+    Accum, TilePlan, accumulate_nchw_tile_f64, extract_nchw_tile_f32, normalize_nchw_tiles,
+};
 use crate::exec::graph::{DType, Layout, OpGraph, TensorDesc, ValId};
 use crate::exec::tensor_store::{
     BoundOutputValue, DeviceTensorId, ExecInput, ExecOutputBinding, StateSlotId,
 };
-use crate::toolkit::noise::TorchCpuRng;
+use crate::tokenizer::{EncodeOptions, Tokenizer};
 
 type Brand<'a> = PhantomData<fn(&'a ()) -> &'a ()>;
+
+/// Process-global monotonic nonce stamped onto every [`Request<'r>`] and its owned handles so
+/// two requests in the same scope (even sharing `request_id == 1`) can never cross-read handles
+/// (`review-5400-author.md` S12).
+static NEXT_REQUEST_NONCE: AtomicU64 = AtomicU64::new(1);
 
 /// Resolved handle triple `(handle_id, backing_id, desc)` issued by a [`RequestHost`].
 pub type HandleRecord = (u64, u64, TensorDesc);
 
-/// Canonical prompt value in `strassen::prelude` (`cr-434` §1).
-pub type Prompt = cozy_plugin_spec::PromptInput;
 /// Canonical deterministic seed type (`cr-434` §1).
 pub type Seed = u64;
 /// Canonical denoising step count (`cr-434` §1).
 pub type Steps = u32;
+/// Alias preserving backwards references to `OperationDescriptor`.
+pub type EntrypointDescriptor = OperationDescriptor;
 
-/// Target image canvas dimensions `(width, height)` in pixels (`cr-434` §1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Canvas {
-    pub width: u32,
-    pub height: u32,
-}
-
-impl Canvas {
-    #[inline]
-    pub const fn new(width: u32, height: u32) -> Self {
-        Self { width, height }
-    }
-}
-
-impl From<[u32; 2]> for Canvas {
-    #[inline]
-    fn from([width, height]: [u32; 2]) -> Self {
-        Self { width, height }
-    }
-}
-
-impl From<(u32, u32)> for Canvas {
-    #[inline]
-    fn from((width, height): (u32, u32)) -> Self {
-        Self { width, height }
-    }
-}
-
-/// Immutable typed image artifact returned by `req.decode_image` and public entrypoints (`cr-434`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Image {
-    width: u32,
-    height: u32,
-    media_type: String,
-    bytes: Vec<u8>,
-}
-
-impl Image {
-    pub fn from_rgb8(width: u32, height: u32, bytes: Vec<u8>) -> AuthorResult<Self> {
-        let expected = (width as usize)
-            .saturating_mul(height as usize)
-            .saturating_mul(3);
-        if width == 0 || height == 0 || bytes.len() != expected {
-            return Err(AuthorError::InvalidShape {
-                op: "Image::from_rgb8".into(),
-                detail: format!(
-                    "expected {expected} RGB8 bytes for {width}x{height}, got {}",
-                    bytes.len()
-                ),
-            });
-        }
-        Ok(Self {
-            width,
-            height,
-            media_type: "image/raw-rgb8".into(),
-            bytes,
-        })
-    }
-
-    pub fn from_encoded(
-        media_type: impl Into<String>,
-        width: u32,
-        height: u32,
-        bytes: Vec<u8>,
-    ) -> Self {
-        Self {
-            width,
-            height,
-            media_type: media_type.into(),
-            bytes,
-        }
-    }
-
-    #[inline]
-    pub fn width(&self) -> u32 {
-        self.width
-    }
-    #[inline]
-    pub fn height(&self) -> u32 {
-        self.height
-    }
-    #[inline]
-    pub fn media_type(&self) -> &str {
-        &self.media_type
-    }
-    #[inline]
-    pub fn bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-    #[inline]
-    pub fn into_bytes(self) -> Vec<u8> {
-        self.bytes
-    }
-}
-
-/// Static descriptor emitted alongside each `#[entrypoint]` operation (`cr-434` §3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct EntrypointDescriptor {
-    pub package: &'static str,
-    pub name: &'static str,
-    pub input_type: &'static str,
-    pub output_type: &'static str,
-}
-
-impl EntrypointDescriptor {
-    #[inline]
-    pub const fn new(
-        package: &'static str,
-        name: &'static str,
-        input_type: &'static str,
-        output_type: &'static str,
-    ) -> Self {
-        Self {
-            package,
-            name,
-            input_type,
-            output_type,
-        }
-    }
-}
-
-/// Conversion into a validated latent [`TensorDesc`] for [`Request::noise`].
-pub trait IntoNoiseSpec {
-    fn into_noise_desc(self) -> AuthorResult<TensorDesc>;
-}
-
-impl IntoNoiseSpec for TensorDesc {
-    fn into_noise_desc(self) -> AuthorResult<TensorDesc> {
-        if self.numel()? == 0 {
-            return Err(AuthorError::InvalidShape {
-                op: "Request::noise".into(),
-                detail: "noise extent must be non-empty".into(),
-            });
-        }
-        Ok(self)
-    }
-}
-
-impl IntoNoiseSpec for [u32; 2] {
-    fn into_noise_desc(self) -> AuthorResult<TensorDesc> {
-        let [w, h] = self;
-        if w == 0 || h == 0 {
-            return Err(AuthorError::InvalidShape {
-                op: "Request::noise".into(),
-                detail: format!("invalid canvas {w}x{h}"),
-            });
-        }
-        Ok(TensorDesc::contiguous(
-            vec![
-                1,
-                4,
-                (h as usize).div_ceil(8).max(1),
-                (w as usize).div_ceil(8).max(1),
-            ],
-            DType::F32,
-        ))
-    }
-}
-
-impl IntoNoiseSpec for Canvas {
-    fn into_noise_desc(self) -> AuthorResult<TensorDesc> {
-        [self.width, self.height].into_noise_desc()
-    }
-}
-
-impl IntoNoiseSpec for [usize; 4] {
-    fn into_noise_desc(self) -> AuthorResult<TensorDesc> {
-        TensorDesc::contiguous(self.to_vec(), DType::F32).into_noise_desc()
-    }
-}
-
-impl IntoNoiseSpec for Vec<usize> {
-    fn into_noise_desc(self) -> AuthorResult<TensorDesc> {
-        TensorDesc::contiguous(self, DType::F32).into_noise_desc()
-    }
-}
-
-impl IntoNoiseSpec for (Vec<usize>, DType) {
-    fn into_noise_desc(self) -> AuthorResult<TensorDesc> {
-        TensorDesc::contiguous(self.0, self.1).into_noise_desc()
-    }
-}
+// Re-export key facade-owned value types for callers importing via `strassen::author::facade`.
+pub use crate::author::media::{Canvas, Image, Prompt};
 
 /// Immutable, request-branded logical tensor handle surviving across forwards (`cr-434` §6).
 ///
-/// Cheap `Clone`, invariant in `'r`, exposes NO device pointers, raw bytes, or serialization.
+/// Cheap `Clone`, invariant in `'r`, exposes NO device pointers, raw bytes, internal handle IDs,
+/// or serialization (`review-5400-author.md` S12).
 #[derive(Debug, Clone)]
 pub struct Tensor<'r> {
     request_id: u64,
+    request_nonce: u64,
     handle_id: u64,
     backing_id: u64,
+    has_lineage: bool,
     desc: TensorDesc,
     _brand: Brand<'r>,
 }
@@ -260,12 +100,18 @@ impl<'r> Tensor<'r> {
         self.desc.layout
     }
     #[inline]
-    pub fn handle_id(&self) -> u64 {
+    #[allow(dead_code)]
+    pub(crate) fn handle_id(&self) -> u64 {
         self.handle_id
     }
     #[inline]
-    pub fn backing_id(&self) -> u64 {
+    #[allow(dead_code)]
+    pub(crate) fn backing_id(&self) -> u64 {
         self.backing_id
+    }
+    #[inline]
+    pub(crate) fn has_lineage(&self) -> bool {
+        self.has_lineage
     }
 }
 
@@ -276,6 +122,7 @@ impl<'r> Tensor<'r> {
 #[derive(Debug)]
 pub struct State<'r, S = Tensor<'r>> {
     request_id: u64,
+    request_nonce: u64,
     slot_ids: Vec<u64>,
     version: u64,
     current: S,
@@ -504,6 +351,19 @@ macro_rules! impl_bindings_tuple {
 impl_bindings_tuple!((0, A), (1, B));
 impl_bindings_tuple!((0, A), (1, B), (2, C));
 impl_bindings_tuple!((0, A), (1, B), (2, C), (3, D));
+impl_bindings_tuple!((0, A), (1, B), (2, C), (3, D), (4, E));
+impl_bindings_tuple!((0, A), (1, B), (2, C), (3, D), (4, E), (5, F));
+impl_bindings_tuple!((0, A), (1, B), (2, C), (3, D), (4, E), (5, F), (6, G));
+impl_bindings_tuple!(
+    (0, A),
+    (1, B),
+    (2, C),
+    (3, D),
+    (4, E),
+    (5, F),
+    (6, G),
+    (7, H)
+);
 
 /// Host runtime seam backing [`Request<'r>`] (NEVER exported in `strassen::prelude`).
 pub trait RequestHost {
@@ -529,7 +389,7 @@ pub trait RequestHost {
     fn import_host_tensor(&mut self, tensor: HostTensor) -> AuthorResult<HandleRecord>;
     fn readback_handle(&mut self, handle_id: u64) -> AuthorResult<HostTensor>;
     fn release_handle(&mut self, handle_id: u64);
-    fn create_noise(&mut self, seed: u64, desc: TensorDesc) -> AuthorResult<HandleRecord>;
+    fn create_noise(&mut self, spec: &NoiseSpec) -> AuthorResult<HandleRecord>;
     fn create_scalar_f32(&mut self, value: f32) -> AuthorResult<HandleRecord>;
     fn create_state(&mut self, initial_handle: u64) -> AuthorResult<(u64, u64, TensorDesc)>;
     fn state_handle(&self, state_id: u64, expected_version: u64) -> AuthorResult<u64>;
@@ -540,64 +400,119 @@ pub trait RequestHost {
         next_handle: u64,
     ) -> AuthorResult<u64>;
     fn abort_state(&mut self, state_id: u64, tentative_handles: &[u64]);
-    fn encode_text_hook(&mut self, _prompt: &Prompt) -> AuthorResult<HandleRecord> {
-        Err(AuthorError::InvalidOp {
-            op: "Request::encode_text".into(),
-            detail: "no text encoder slot bound on host".into(),
+
+    fn encode_text_role(
+        &mut self,
+        role: &str,
+        _spec: &TextEncode<'_>,
+    ) -> AuthorResult<EncodedHostOutput> {
+        Err(AuthorError::UnknownSlot {
+            slot: role.to_owned(),
         })
     }
-    fn encode_image_hook(&mut self, _image: &Image) -> AuthorResult<HandleRecord> {
-        Err(AuthorError::InvalidOp {
-            op: "Request::encode_image".into(),
-            detail: "no image encoder slot bound on host".into(),
+
+    fn encode_texts_role(
+        &mut self,
+        role: &str,
+        specs: &[TextEncode<'_>],
+    ) -> AuthorResult<Vec<EncodedHostOutput>> {
+        specs
+            .iter()
+            .map(|spec| self.encode_text_role(role, spec))
+            .collect()
+    }
+
+    fn slot_config_json(&self, role: &str) -> AuthorResult<serde_json::Value> {
+        Err(AuthorError::UnknownSlot {
+            slot: role.to_owned(),
         })
     }
-    fn decode_image_hook(&mut self, _handle_id: u64) -> AuthorResult<Image> {
-        Err(AuthorError::InvalidOp {
-            op: "Request::decode_image".into(),
-            detail: "no image decoder slot bound on host".into(),
+
+    fn slot_tokenizer(&self, role: &str) -> AuthorResult<Tokenizer> {
+        Err(AuthorError::UnknownSlot {
+            slot: role.to_owned(),
         })
     }
+
+    fn has_role(&self, _role: &str) -> bool {
+        false
+    }
+
+    fn role_adapter_names(&self, role: &str) -> AuthorResult<Vec<String>> {
+        Err(AuthorError::UnknownSlot {
+            slot: role.to_owned(),
+        })
+    }
+
+    fn artifact_store(&self) -> AuthorResult<Arc<Mutex<ArtifactStore>>> {
+        Err(AuthorError::Unsupported {
+            op: "RequestHost::artifact_store".into(),
+            detail: "host has no ArtifactStore bound".into(),
+        })
+    }
+
     fn on_progress(&mut self, _step: usize, _total: usize, _message: &str) {}
-    fn on_preview(&mut self, _label: &str, _bytes: &[u8]) -> AuthorResult<()> {
-        Ok(())
+
+    fn preview_available(&self) -> bool {
+        false
+    }
+
+    fn emit_preview(&mut self, _artifact: &dyn Artifact) -> AuthorResult<()> {
+        Err(AuthorError::Unsupported {
+            op: "Request::preview".into(),
+            detail: "preview is not available on this host".into(),
+        })
     }
 }
 
-/// Host-supplied lifetime-branded request capability (`cr-434` §4).
+/// Host-supplied lifetime-branded request capability (`cr-434` §4, `API-REVISION.md` A4–A19).
 ///
 /// Ordinary model code receives `&mut Request<'_>` and NEVER constructs a session or accesses
 /// `Engine`, `CudaExecBackend`, or `HardwareBudget`.
 pub struct Request<'r> {
     host: &'r mut (dyn RequestHost + 'r),
     request_id: u64,
+    request_nonce: u64,
     _brand: Brand<'r>,
 }
 
-/// Host-only constructor binding a [`RequestHost`] to a fresh [`Request<'r>`] (not in `prelude`).
-pub fn make_request<'r>(host: &'r mut (dyn RequestHost + 'r)) -> Request<'r> {
+/// Canonical higher-ranked host constructor binding a [`RequestHost`] to a fresh generative
+/// [`Request<'r>`] brand (`review-5400-author.md` S12 — NEVER exported in `strassen::prelude`).
+pub fn with_request<'h, R, F>(host: &'h mut (dyn RequestHost + 'h), f: F) -> R
+where
+    F: for<'r> FnOnce(&mut Request<'r>) -> R,
+{
     let request_id = host.request_id();
-    Request {
+    let request_nonce = NEXT_REQUEST_NONCE.fetch_add(1, Ordering::Relaxed);
+    let mut req = Request {
         host,
         request_id,
+        request_nonce,
         _brand: PhantomData,
-    }
+    };
+    f(&mut req)
 }
 
 impl<'r> Request<'r> {
     #[inline]
-    fn wrap_tensor(&self, (handle_id, backing_id, desc): HandleRecord) -> Tensor<'r> {
+    fn wrap_tensor(
+        &self,
+        (handle_id, backing_id, desc): HandleRecord,
+        has_lineage: bool,
+    ) -> Tensor<'r> {
         Tensor {
             request_id: self.request_id,
+            request_nonce: self.request_nonce,
             handle_id,
             backing_id,
+            has_lineage,
             desc,
             _brand: PhantomData,
         }
     }
 
     fn check_tensor(&self, op: &str, t: &Tensor<'r>) -> AuthorResult<()> {
-        if t.request_id != self.request_id {
+        if t.request_nonce != self.request_nonce || t.request_id != self.request_id {
             return Err(AuthorError::InvalidOp {
                 op: op.into(),
                 detail: "tensor handle belongs to a different request".into(),
@@ -619,6 +534,32 @@ impl<'r> Request<'r> {
         Ok(tensors)
     }
 
+    fn import_encoded_host_output(
+        &mut self,
+        output: EncodedHostOutput,
+    ) -> AuthorResult<Encoded<'r>> {
+        let hidden = self.wrap_tensor(self.host.import_host_tensor(output.hidden)?, true);
+        let mut layers = Vec::with_capacity(output.layers.len());
+        for layer in output.layers {
+            layers.push(self.wrap_tensor(self.host.import_host_tensor(layer)?, true));
+        }
+        let mask = match output.mask {
+            Some(m) => Some(self.wrap_tensor(self.host.import_host_tensor(m)?, true)),
+            None => None,
+        };
+        let pooled = match output.pooled {
+            Some(p) => Some(self.wrap_tensor(self.host.import_host_tensor(p)?, true)),
+            None => None,
+        };
+        Ok(Encoded {
+            hidden,
+            layers,
+            mask,
+            pooled,
+            meta: output.meta,
+        })
+    }
+
     pub fn check_cancelled(&self) -> AuthorResult<()> {
         if self.host.is_cancelled() {
             Err(AuthorError::Cancelled)
@@ -631,55 +572,37 @@ impl<'r> Request<'r> {
         self.host.on_progress(step, total, message);
     }
 
-    pub fn preview(&mut self, label: &str, bytes: &[u8]) -> AuthorResult<()> {
-        self.check_cancelled()?;
-        self.host.on_preview(label, bytes)
+    /// Whether the active host will accept preview artifacts (`review-5400-author.md` S10).
+    #[inline]
+    pub fn preview_available(&self) -> bool {
+        self.host.preview_available()
     }
 
-    pub fn noise<S: IntoNoiseSpec>(&mut self, seed: Seed, extent: S) -> AuthorResult<Tensor<'r>> {
+    /// Emit a provisional preview artifact. Returns [`AuthorError::Unsupported`] when previews
+    /// are unavailable on this host instead of silently succeeding (`review-5400-author.md` S10).
+    pub fn preview<A: Artifact>(&mut self, artifact: &A) -> AuthorResult<()> {
         self.check_cancelled()?;
-        let desc = extent.into_noise_desc()?;
-        let rec = self.host.create_noise(seed, desc)?;
-        Ok(self.wrap_tensor(rec))
+        if !self.host.preview_available() {
+            return Err(AuthorError::Unsupported {
+                op: "Request::preview".into(),
+                detail: "preview is not available on this host".into(),
+            });
+        }
+        self.host.emit_preview(artifact)
     }
 
-    pub async fn import(&mut self, tensor: HostTensor) -> AuthorResult<Tensor<'r>> {
-        self.check_cancelled()?;
-        let rec = self.host.import_host_tensor(tensor)?;
-        Ok(self.wrap_tensor(rec))
-    }
-
-    pub async fn readback(&mut self, tensor: &Tensor<'r>) -> AuthorResult<HostTensor> {
-        self.check_cancelled()?;
-        self.check_tensor("Request::readback", tensor)?;
-        self.host.readback_handle(tensor.handle_id)
-    }
-
-    pub async fn encode_text(&mut self, prompt: &Prompt) -> AuthorResult<Tensor<'r>> {
-        self.check_cancelled()?;
-        let rec = self.host.encode_text_hook(prompt)?;
-        Ok(self.wrap_tensor(rec))
-    }
-
-    pub async fn encode_image(&mut self, image: &Image) -> AuthorResult<Tensor<'r>> {
-        self.check_cancelled()?;
-        let rec = self.host.encode_image_hook(image)?;
-        Ok(self.wrap_tensor(rec))
-    }
-
-    pub async fn decode_image(&mut self, x: &Tensor<'r>) -> AuthorResult<Image> {
-        self.check_cancelled()?;
-        self.check_tensor("Request::decode_image", x)?;
-        self.host.decode_image_hook(x.handle_id)
-    }
-
-    pub async fn compute<I, F>(&mut self, inputs: &I, f: F) -> AuthorResult<Tensor<'r>>
+    /// Offer a lightweight preview recording paced by the host (`API-REVISION.md` A11).
+    /// Performs zero recording, GPU compute, or readback when [`Self::preview_available`] is false.
+    pub fn offer_preview<S, F>(&mut self, src: &S, f: F) -> AuthorResult<()>
     where
-        I: Bindings<'r>,
-        F: for<'g> FnOnce(&Ops<'g>, I::Values<'g>) -> AuthorResult<Value<'g>>,
+        S: Bindings<'r>,
+        F: for<'g> FnOnce(&Ops<'g>, S::Values<'g>) -> AuthorResult<Value<'g>>,
     {
         self.check_cancelled()?;
-        let tensors = self.collect_checked("Request::compute", inputs)?;
+        if !self.host.preview_available() {
+            return Ok(());
+        }
+        let tensors = self.collect_checked("Request::offer_preview", src)?;
         let names: Vec<String> = (0..tensors.len()).map(|i| format!("in_{i}")).collect();
         let descs: Vec<(&str, TensorDesc)> = names
             .iter()
@@ -692,7 +615,7 @@ impl<'r> Request<'r> {
             self.host.weight_resolver(),
             |ops, vals| {
                 let mut cursor = 0;
-                let bound = inputs.bind_values(vals, &mut cursor);
+                let bound = src.bind_values(vals, &mut cursor);
                 f(ops, bound)
             },
         )?;
@@ -702,38 +625,572 @@ impl<'r> Request<'r> {
             .into_iter()
             .next()
             .ok_or_else(|| AuthorError::InvalidOp {
-                op: "Request::compute".into(),
-                detail: "recorded computation produced zero outputs".into(),
+                op: "Request::offer_preview".into(),
+                detail: "preview recording produced zero outputs".into(),
             })?;
-        Ok(self.wrap_tensor(first))
+        let host_tensor = self.host.readback_handle(first.0);
+        self.host.release_handle(first.0);
+        let host_tensor = host_tensor?;
+        let enc = ImageEncode::webp();
+        let host_img = host_tensor_to_image(&host_tensor, &enc)?;
+        let store_arc = self.host.artifact_store()?;
+        let preview_img = {
+            let mut store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
+            store.register_host_image(host_img, &enc)?
+        };
+        self.host.emit_preview(&preview_img)
     }
 
-    pub async fn compute_many<I, F>(&mut self, inputs: &I, f: F) -> AuthorResult<Vec<Tensor<'r>>>
+    /// Generate a deterministic logical noise tensor using the package-declared generator,
+    /// shape, dtype, key, and optional axis draw order (`API-REVISION.md` A4, `cr-444` Spec #2).
+    pub fn noise(&mut self, spec: &NoiseSpec) -> AuthorResult<Tensor<'r>> {
+        self.check_cancelled()?;
+        let _ = spec.tensor_desc()?;
+        let rec = self.host.create_noise(spec)?;
+        Ok(self.wrap_tensor(rec, true))
+    }
+
+    /// Import a validated [`HostTensor`] onto the device (`API-REVISION.md` A7).
+    pub fn import(&mut self, tensor: HostTensor) -> Pending<'r, Tensor<'r>> {
+        let res = (|| {
+            self.check_cancelled()?;
+            let rec = self.host.import_host_tensor(tensor)?;
+            Ok(self.wrap_tensor(rec, true))
+        })();
+        Pending::ready(res)
+    }
+
+    /// Read back a device tensor to host memory (`API-REVISION.md` A7).
+    pub fn readback(&mut self, tensor: &Tensor<'r>) -> Pending<'r, HostTensor> {
+        let res = (|| {
+            self.check_cancelled()?;
+            self.check_tensor("Request::readback", tensor)?;
+            self.host.readback_handle(tensor.handle_id)
+        })();
+        Pending::ready(res)
+    }
+
+    /// Read back multiple device tensors in one host sync batch (`API-REVISION.md` A7).
+    pub fn readback_many(&mut self, tensors: &[&Tensor<'r>]) -> Pending<'r, Vec<HostTensor>> {
+        let res = (|| {
+            self.check_cancelled()?;
+            for t in tensors {
+                self.check_tensor("Request::readback_many", t)?;
+            }
+            let mut out = Vec::with_capacity(tensors.len());
+            for t in tensors {
+                out.push(self.host.readback_handle(t.handle_id)?);
+            }
+            Ok(out)
+        })();
+        Pending::ready(res)
+    }
+
+    /// Read typed slot configuration validated at Load (`API-REVISION.md` A8).
+    pub fn config<C: SlotConfig>(&self, role: &str) -> AuthorResult<C> {
+        self.check_cancelled()?;
+        let raw = self.host.slot_config_json(role)?;
+        serde_json::from_value(raw).map_err(|e| AuthorError::InvalidOp {
+            op: "Request::config".into(),
+            detail: format!("slot '{role}' config decode failed: {e}"),
+        })
+    }
+
+    /// Read the tokenizer bound to `role` (`API-REVISION.md` A8).
+    pub fn tokenizer(&self, role: &str) -> AuthorResult<Tokenizer> {
+        self.check_cancelled()?;
+        self.host.slot_tokenizer(role)
+    }
+
+    /// Query whether optional/declared `role` is bound on this request (`API-REVISION.md` A8).
+    #[inline]
+    pub fn has_role(&self, role: &str) -> bool {
+        self.host.has_role(role)
+    }
+
+    /// Build a verified per-calculation adapter subset for `ops.slot_with(role, &set)`
+    /// (`API-REVISION.md` A9).
+    pub fn adapter_set(&self, role: &str, names: &[&str]) -> AuthorResult<AdapterSet> {
+        self.check_cancelled()?;
+        let available = self.host.role_adapter_names(role)?;
+        let mut selected = Vec::with_capacity(names.len());
+        for &name in names {
+            if !available.iter().any(|a| a == name) {
+                return Err(AuthorError::InvalidOp {
+                    op: "Request::adapter_set".into(),
+                    detail: format!(
+                        "adapter '{name}' is not declared/bound on role '{role}' (available: {available:?})"
+                    ),
+                });
+            }
+            selected.push(name.to_owned());
+        }
+        Ok(AdapterSet::new(role.to_owned(), selected))
+    }
+
+    /// Tokenize `text` with `role`'s bound tokenizer into an `I64` `[1, seq]` [`HostTensor`]
+    /// for Ops-native encoders (`API-REVISION.md` A10).
+    pub fn tokenize(
+        &self,
+        role: &str,
+        text: &str,
+        opts: &TokenizeOpts,
+    ) -> AuthorResult<HostTensor> {
+        self.check_cancelled()?;
+        let tok = self.host.slot_tokenizer(role)?;
+        let mut ids: Vec<u32> = if opts.add_special_tokens && opts.parse_special {
+            tok.encode_with_options(
+                text,
+                EncodeOptions {
+                    max_length: opts.max_tokens.or(opts.pad_to),
+                    add_bos: true,
+                    add_eos: true,
+                    pad_to_max_length: opts.pad_to.is_some(),
+                    truncate: opts.max_tokens.is_some(),
+                },
+            )
+            .input_ids
+        } else {
+            let mut raw = tok.encode_with_special_parsing(text, opts.parse_special);
+            if let Some(max_tok) = opts.max_tokens
+                && raw.len() > max_tok
+            {
+                raw.truncate(max_tok);
+            }
+            if let Some(pad_to) = opts.pad_to
+                && raw.len() < pad_to
+            {
+                raw.resize(pad_to, 0);
+            }
+            raw
+        };
+        if let Some(pad_to) = opts.pad_to
+            && ids.len() < pad_to
+        {
+            ids.resize(pad_to, 0);
+        }
+        let mut bytes = Vec::with_capacity(ids.len() * 8);
+        for id in &ids {
+            bytes.extend_from_slice(&i64::from(*id).to_le_bytes());
+        }
+        HostTensor::from_raw(
+            TensorDesc::contiguous(vec![1, ids.len()], DType::I64),
+            bytes,
+        )
+    }
+
+    /// Encode text + ordered reference images through declared LLM-class encoder `role`
+    /// (`API-REVISION.md` A10, `cr-444` Spec #2).
+    pub fn encode_text(&mut self, role: &str, spec: &TextEncode<'_>) -> Pending<'r, Encoded<'r>> {
+        let res = (|| {
+            self.check_cancelled()?;
+            if role.trim().is_empty() {
+                return Err(AuthorError::InvalidOp {
+                    op: "Request::encode_text".into(),
+                    detail: "text encoder role name must be non-empty".into(),
+                });
+            }
+            let out = self.host.encode_text_role(role, spec)?;
+            self.import_encoded_host_output(out)
+        })();
+        Pending::ready(res)
+    }
+
+    /// Encode a batch of prompts in one text-encoder session window (`API-REVISION.md` A10).
+    pub fn encode_texts(
+        &mut self,
+        role: &str,
+        specs: &[TextEncode<'_>],
+    ) -> Pending<'r, Vec<Encoded<'r>>> {
+        let res = (|| {
+            self.check_cancelled()?;
+            if role.trim().is_empty() {
+                return Err(AuthorError::InvalidOp {
+                    op: "Request::encode_texts".into(),
+                    detail: "text encoder role name must be non-empty".into(),
+                });
+            }
+            let outs = self.host.encode_texts_role(role, specs)?;
+            let mut encoded = Vec::with_capacity(outs.len());
+            for out in outs {
+                encoded.push(self.import_encoded_host_output(out)?);
+            }
+            Ok(encoded)
+        })();
+        Pending::ready(res)
+    }
+
+    /// Open an immutable [`Image`] handle into a host pixel view (`API-REVISION.md` A11).
+    pub fn open_image(&mut self, image: &Image) -> Pending<'r, HostImage> {
+        let res = (|| {
+            self.check_cancelled()?;
+            let store_arc = self.host.artifact_store()?;
+            let store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
+            store.resolve_image(image)
+        })();
+        Pending::ready(res)
+    }
+
+    /// Import an immutable [`Image`] handle directly into a device [`Tensor<'r>`] obeying `px`
+    /// (`API-REVISION.md` A11).
+    pub fn import_image(&mut self, image: &Image, px: &PixelSpec) -> Pending<'r, Tensor<'r>> {
+        let res = (|| {
+            self.check_cancelled()?;
+            let host_img = {
+                let store_arc = self.host.artifact_store()?;
+                let store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
+                store.resolve_image(image)?
+            };
+            let host_tensor = host_img.to_host_tensor(px)?;
+            let rec = self.host.import_host_tensor(host_tensor)?;
+            Ok(self.wrap_tensor(rec, true))
+        })();
+        Pending::ready(res)
+    }
+
+    /// Stage a pixel device [`Tensor<'r>`] as an immutable [`Image`] artifact handle
+    /// (`API-REVISION.md` A11).
+    pub fn image(&mut self, pixels: &Tensor<'r>, enc: &ImageEncode) -> Pending<'r, Image> {
+        let res = (|| {
+            self.check_cancelled()?;
+            self.check_tensor("Request::image", pixels)?;
+            let host_tensor = self.host.readback_handle(pixels.handle_id)?;
+            let host_img = host_tensor_to_image(&host_tensor, enc)?;
+            let store_arc = self.host.artifact_store()?;
+            let mut store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
+            store.register_host_image(host_img, enc)
+        })();
+        Pending::ready(res)
+    }
+
+    /// Stage a [`HostImage`] directly as an immutable [`Image`] artifact handle (`API-REVISION.md` A11).
+    pub fn image_from_host(
+        &mut self,
+        host_image: HostImage,
+        enc: &ImageEncode,
+    ) -> Pending<'r, Image> {
+        let res = (|| {
+            self.check_cancelled()?;
+            let store_arc = self.host.artifact_store()?;
+            let mut store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
+            store.register_host_image(host_image, enc)
+        })();
+        Pending::ready(res)
+    }
+
+    /// Open a [`Video`] artifact handle into a windowed [`VideoReader<'r>`] (`API-REVISION.md` A11).
+    pub fn open_video(&mut self, video: &Video) -> Pending<'r, VideoReader<'r>> {
+        let res = (|| {
+            self.check_cancelled()?;
+            let store_arc = self.host.artifact_store()?;
+            let store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
+            let (info, frames, audio) = store.resolve_video(video)?;
+            Ok(VideoReader::new(info, frames, audio))
+        })();
+        Pending::ready(res)
+    }
+
+    /// Create a streaming [`VideoWriter<'r>`] backed by the host artifact store (`API-REVISION.md` A11).
+    pub fn video_writer(&mut self, spec: &VideoSpec) -> AuthorResult<VideoWriter<'r>> {
+        self.check_cancelled()?;
+        if spec.width == 0 || spec.height == 0 || spec.fps.num == 0 || spec.fps.den == 0 {
+            return Err(AuthorError::InvalidShape {
+                op: "Request::video_writer".into(),
+                detail: format!(
+                    "invalid VideoSpec {:?} ({}x{})",
+                    spec.fps, spec.width, spec.height
+                ),
+            });
+        }
+        let store = self.host.artifact_store()?;
+        Ok(VideoWriter::new(self.request_nonce, spec.clone(), store))
+    }
+
+    /// Append a device frame tensor to a [`VideoWriter<'r>`] (`API-REVISION.md` A11).
+    pub fn video_append(
+        &mut self,
+        writer: &mut VideoWriter<'r>,
+        frame: &Tensor<'r>,
+    ) -> AuthorResult<()> {
+        self.check_cancelled()?;
+        self.check_tensor("Request::video_append", frame)?;
+        if writer.request_nonce() != self.request_nonce {
+            return Err(AuthorError::InvalidOp {
+                op: "Request::video_append".into(),
+                detail: "VideoWriter belongs to a different request".into(),
+            });
+        }
+        let host_frame = self.host.readback_handle(frame.handle_id)?;
+        writer.append_host(host_frame)
+    }
+
+    /// Stage a waveform [`Tensor<'r>`] as an immutable [`Audio`] artifact handle (`API-REVISION.md` A11).
+    pub fn audio(&mut self, wave: &Tensor<'r>, spec: &AudioSpec) -> Pending<'r, Audio> {
+        let res = (|| {
+            self.check_cancelled()?;
+            self.check_tensor("Request::audio", wave)?;
+            let host_wave = self.host.readback_handle(wave.handle_id)?;
+            let store_arc = self.host.artifact_store()?;
+            let mut store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
+            store.register_audio(spec, host_wave)
+        })();
+        Pending::ready(res)
+    }
+
+    /// Stage UTF-8 text as an immutable [`Text`] artifact handle (`API-REVISION.md` A11).
+    pub fn text(&mut self, content: String) -> AuthorResult<Text> {
+        self.check_cancelled()?;
+        let store_arc = self.host.artifact_store()?;
+        let mut store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
+        store.register_text(content)
+    }
+
+    /// Explicitly export a request [`Tensor<'r>`] into an immutable [`TensorArtifact`] tagged with
+    /// a package-declared [`TensorSpace`] (`API-REVISION.md` A11, design §4).
+    pub fn export(
+        &mut self,
+        tensor: &Tensor<'r>,
+        space: &'static TensorSpace,
+    ) -> Pending<'r, TensorArtifact> {
+        let res = (|| {
+            self.check_cancelled()?;
+            self.check_tensor("Request::export", tensor)?;
+            space.validate_desc("Request::export", tensor.desc())?;
+            let host_tensor = self.host.readback_handle(tensor.handle_id)?;
+            let store_arc = self.host.artifact_store()?;
+            let mut store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
+            store.register_tensor(space, host_tensor)
+        })();
+        Pending::ready(res)
+    }
+
+    /// Explicitly import a [`TensorArtifact`] back into a request [`Tensor<'r>`], validating exact
+    /// [`TensorSpace`] tag, dtype, and rank (`API-REVISION.md` A11, design §4).
+    pub fn import_artifact(
+        &mut self,
+        artifact: &TensorArtifact,
+        space: &'static TensorSpace,
+    ) -> Pending<'r, Tensor<'r>> {
+        let res = (|| {
+            self.check_cancelled()?;
+            let host_tensor = {
+                let store_arc = self.host.artifact_store()?;
+                let store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
+                store.resolve_tensor(artifact, space)?
+            };
+            let rec = self.host.import_host_tensor(host_tensor)?;
+            Ok(self.wrap_tensor(rec, true))
+        })();
+        Pending::ready(res)
+    }
+
+    /// Record synchronously and submit a single-output device computation (`API-REVISION.md` A7/A17).
+    pub fn compute<I, F>(&mut self, inputs: &I, f: F) -> Pending<'r, Tensor<'r>>
+    where
+        I: Bindings<'r>,
+        F: for<'g> FnOnce(&Ops<'g>, I::Values<'g>) -> AuthorResult<Value<'g>>,
+    {
+        let mut lineage_error = None;
+        let res = (|| {
+            self.check_cancelled()?;
+            let tensors = self.collect_checked("Request::compute", inputs)?;
+            let all_have_lineage = tensors.iter().all(Tensor::has_lineage);
+            if !all_have_lineage {
+                lineage_error = Some(
+                    "compute input lacks verifiable content lineage (mutable state outputs must be exported as artifacts before reuse)"
+                        .to_owned(),
+                );
+            }
+            let names: Vec<String> = (0..tensors.len()).map(|i| format!("in_{i}")).collect();
+            let descs: Vec<(&str, TensorDesc)> = names
+                .iter()
+                .zip(&tensors)
+                .map(|(n, t)| (n.as_str(), t.desc.clone()))
+                .collect();
+            let graph = Ops::record_with_slot(
+                self.host.default_weight_slot(),
+                &descs,
+                self.host.weight_resolver(),
+                |ops, vals| {
+                    let mut cursor = 0;
+                    let bound = inputs.bind_values(vals, &mut cursor);
+                    f(ops, bound)
+                },
+            )?;
+            let handles: Vec<u64> = tensors.iter().map(|t| t.handle_id).collect();
+            let outs = self.host.run_graph_handles(&graph, &handles)?;
+            let first = outs
+                .into_iter()
+                .next()
+                .ok_or_else(|| AuthorError::InvalidOp {
+                    op: "Request::compute".into(),
+                    detail: "recorded computation produced zero outputs".into(),
+                })?;
+            Ok(self.wrap_tensor(first, all_have_lineage))
+        })();
+        Pending::ready_with_lineage(res, lineage_error)
+    }
+
+    /// Record synchronously and submit a multi-output device computation preserving aliases
+    /// (`API-REVISION.md` A7/A17).
+    pub fn compute_many<I, F>(&mut self, inputs: &I, f: F) -> Pending<'r, Vec<Tensor<'r>>>
     where
         I: Bindings<'r>,
         F: for<'g> FnOnce(&Ops<'g>, I::Values<'g>) -> AuthorResult<Vec<Value<'g>>>,
     {
-        self.check_cancelled()?;
-        let tensors = self.collect_checked("Request::compute_many", inputs)?;
-        let names: Vec<String> = (0..tensors.len()).map(|i| format!("in_{i}")).collect();
-        let descs: Vec<(&str, TensorDesc)> = names
-            .iter()
-            .zip(&tensors)
-            .map(|(n, t)| (n.as_str(), t.desc.clone()))
-            .collect();
-        let graph = Ops::record_multi_with_slot(
-            self.host.default_weight_slot(),
-            &descs,
-            self.host.weight_resolver(),
-            |ops, vals| {
-                let mut cursor = 0;
-                let bound = inputs.bind_values(vals, &mut cursor);
-                f(ops, bound)
-            },
-        )?;
-        let handles: Vec<u64> = tensors.iter().map(|t| t.handle_id).collect();
-        let outs = self.host.run_graph_handles(&graph, &handles)?;
-        Ok(outs.into_iter().map(|rec| self.wrap_tensor(rec)).collect())
+        let mut lineage_error = None;
+        let res = (|| {
+            self.check_cancelled()?;
+            let tensors = self.collect_checked("Request::compute_many", inputs)?;
+            let all_have_lineage = tensors.iter().all(Tensor::has_lineage);
+            if !all_have_lineage {
+                lineage_error = Some(
+                    "compute_many input lacks verifiable content lineage (mutable state outputs must be exported as artifacts before reuse)"
+                        .to_owned(),
+                );
+            }
+            let names: Vec<String> = (0..tensors.len()).map(|i| format!("in_{i}")).collect();
+            let descs: Vec<(&str, TensorDesc)> = names
+                .iter()
+                .zip(&tensors)
+                .map(|(n, t)| (n.as_str(), t.desc.clone()))
+                .collect();
+            let graph = Ops::record_multi_with_slot(
+                self.host.default_weight_slot(),
+                &descs,
+                self.host.weight_resolver(),
+                |ops, vals| {
+                    let mut cursor = 0;
+                    let bound = inputs.bind_values(vals, &mut cursor);
+                    f(ops, bound)
+                },
+            )?;
+            let handles: Vec<u64> = tensors.iter().map(|t| t.handle_id).collect();
+            let outs = self.host.run_graph_handles(&graph, &handles)?;
+            Ok(outs
+                .into_iter()
+                .map(|rec| self.wrap_tensor(rec, all_have_lineage))
+                .collect())
+        })();
+        Pending::ready_with_lineage(res, lineage_error)
+    }
+
+    /// Execute a declared deterministic [`TilePlan`] over `x` with declared [`Window`] blending
+    /// and [`Accum::F32`] / [`Accum::F64`] accumulation (`API-REVISION.md` A12).
+    ///
+    /// Geometry is fixed per request and never altered silently by memory pressure.
+    pub fn tile_map<F>(
+        &mut self,
+        x: &Tensor<'r>,
+        plan: &TilePlan,
+        mut f: F,
+    ) -> Pending<'r, Tensor<'r>>
+    where
+        F: for<'g> FnMut(&Ops<'g>, Value<'g>) -> AuthorResult<Value<'g>>,
+    {
+        let lineage_error =
+            (!x.has_lineage).then(|| "tile_map input lacks verifiable content lineage".to_owned());
+        let res = (|| {
+            self.check_cancelled()?;
+            self.check_tensor("Request::tile_map", x)?;
+            let (out_h, out_w) = plan.validate_2d(x.desc())?;
+            let (batch, in_c, in_h, in_w) =
+                (x.shape()[0], x.shape()[1], x.shape()[2], x.shape()[3]);
+            let out_dtype = x.dtype();
+            let out_layout = x.layout();
+            let x_host = self.host.readback_handle(x.handle_id)?;
+            let x_f32 = x_host.to_f32()?;
+
+            let mut out_c: Option<usize> = None;
+            let mut acc: Vec<f64> = Vec::new();
+            let mut weight_sum = vec![0.0_f64; out_h * out_w];
+            let quantize_f32 = matches!(plan.accum, Accum::F32);
+
+            for (idx, tile) in plan.tiles.iter().enumerate() {
+                self.check_cancelled()?;
+                let tile_in_f32 = extract_nchw_tile_f32(&x_f32, batch, in_c, in_h, in_w, &tile.src);
+                let tile_in_shape = vec![batch, in_c, tile.src.extent[0], tile.src.extent[1]];
+                let tile_in_host = HostTensor::from_f32_as(&tile_in_f32, tile_in_shape, out_dtype)?
+                    .with_layout(out_layout);
+                let tile_in_desc = tile_in_host.desc().clone();
+                let tile_in_rec = self.host.import_host_tensor(tile_in_host)?;
+
+                let tile_res: AuthorResult<HostTensor> = (|| {
+                    let graph = Ops::record_with_slot(
+                        self.host.default_weight_slot(),
+                        &[("tile", tile_in_desc)],
+                        self.host.weight_resolver(),
+                        |ops, vals| f(ops, vals[0]),
+                    )?;
+                    let outs = self.host.run_graph_handles(&graph, &[tile_in_rec.0])?;
+                    let first = outs
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| AuthorError::InvalidOp {
+                            op: "Request::tile_map".into(),
+                            detail: format!("tile[{idx}] produced zero outputs"),
+                        })?;
+                    let rb = self.host.readback_handle(first.0);
+                    self.host.release_handle(first.0);
+                    rb
+                })();
+                self.host.release_handle(tile_in_rec.0);
+                let tile_out_host = tile_res?;
+
+                let out_shape = tile_out_host.shape();
+                if out_shape.len() != 4
+                    || out_shape[0] != batch
+                    || out_shape[2] != tile.dst.extent[0]
+                    || out_shape[3] != tile.dst.extent[1]
+                {
+                    return Err(AuthorError::InvalidShape {
+                        op: "Request::tile_map".into(),
+                        detail: format!(
+                            "tile[{idx}] output shape {out_shape:?} does not match dst extent [{batch}, C, {}, {}]",
+                            tile.dst.extent[0], tile.dst.extent[1]
+                        ),
+                    });
+                }
+                let tile_c = out_shape[1];
+                match out_c {
+                    None => {
+                        out_c = Some(tile_c);
+                        acc.resize(batch * tile_c * out_h * out_w, 0.0_f64);
+                    }
+                    Some(prev_c) if prev_c != tile_c => {
+                        return Err(AuthorError::InvalidShape {
+                            op: "Request::tile_map".into(),
+                            detail: format!(
+                                "tile[{idx}] output channels {tile_c} != earlier tile channels {prev_c}"
+                            ),
+                        });
+                    }
+                    Some(_) => {}
+                }
+                let tile_vals = tile_out_host.to_f32()?;
+                accumulate_nchw_tile_f64(
+                    &mut acc,
+                    &mut weight_sum,
+                    &tile_vals,
+                    batch,
+                    tile_c,
+                    out_h,
+                    out_w,
+                    &tile.dst,
+                    tile.window,
+                    quantize_f32,
+                );
+            }
+
+            let final_c = out_c.unwrap_or(in_c);
+            let final_f32 = normalize_nchw_tiles(&acc, &weight_sum, batch, final_c, out_h, out_w);
+            let final_host =
+                HostTensor::from_f32_as(&final_f32, [batch, final_c, out_h, out_w], out_dtype)?
+                    .with_layout(out_layout);
+            let rec = self.host.import_host_tensor(final_host)?;
+            Ok(self.wrap_tensor(rec, x.has_lineage))
+        })();
+        Pending::ready_with_lineage(res, lineage_error)
     }
 
     /// Initialize an exclusive transactional versioned [`State<'r, S>`] backed directly by
@@ -748,6 +1205,7 @@ impl<'r> Request<'r> {
         }
         Ok(State {
             request_id: self.request_id,
+            request_nonce: self.request_nonce,
             slot_ids,
             version: 0,
             current: initial,
@@ -773,7 +1231,7 @@ impl<'r> Request<'r> {
         ) -> AuthorResult<(S::Values<'g>, Option<Value<'g>>)>,
     {
         self.check_cancelled()?;
-        if state.request_id != self.request_id {
+        if state.request_nonce != self.request_nonce || state.request_id != self.request_id {
             return Err(AuthorError::InvalidOp {
                 op: op_name.into(),
                 detail: "state handle belongs to a different request".into(),
@@ -883,10 +1341,11 @@ impl<'r> Request<'r> {
             }
         }
 
+        // Mutable state transitions do not automatically carry pure cross-request lineage.
         let next_tensors: Vec<Tensor<'r>> = outs[..state_count]
             .iter()
             .cloned()
-            .map(|rec| self.wrap_tensor(rec))
+            .map(|rec| self.wrap_tensor(rec, false))
             .collect();
         let mut cursor = 0;
         let rebuilt = state
@@ -896,7 +1355,7 @@ impl<'r> Request<'r> {
         state.version = new_version;
 
         let extra = if has_extra_output {
-            Some(self.wrap_tensor(outs[state_count].clone()))
+            Some(self.wrap_tensor(outs[state_count].clone(), false))
         } else {
             None
         };
@@ -1465,7 +1924,7 @@ impl<'r> Request<'r> {
                     self.host.release_handle(cur_handle);
                 }
                 state.version = new_ver;
-                state.current = self.wrap_tensor(next_rec);
+                state.current = self.wrap_tensor(next_rec, false);
             }
             Ok(())
         })();
@@ -1506,10 +1965,22 @@ impl<'r> Request<'r> {
     }
 }
 
-type TextEncoderFn<'a> = Box<dyn FnMut(&Prompt) -> AuthorResult<HostTensor> + 'a>;
-type ImageEncoderFn<'a> = Box<dyn FnMut(&Image) -> AuthorResult<HostTensor> + 'a>;
-type ImageDecoderFn<'a> = Box<dyn FnMut(&HostTensor) -> AuthorResult<Image> + 'a>;
 type ProgressFn<'a> = Box<dyn FnMut(usize, usize, &str) + 'a>;
+type PreviewSinkFn<'a> = Box<dyn FnMut(&dyn Artifact, &ArtifactStore) -> AuthorResult<()> + 'a>;
+
+enum TextRoleSlot<'a> {
+    Shared(Arc<dyn TextEncoderRole>),
+    Scoped(Box<dyn TextEncoderRole + 'a>),
+}
+
+impl TextRoleSlot<'_> {
+    fn as_role(&self) -> &dyn TextEncoderRole {
+        match self {
+            Self::Shared(arc) => arc.as_ref(),
+            Self::Scoped(boxed) => boxed.as_ref(),
+        }
+    }
+}
 
 struct StateBinding {
     slot_id: StateSlotId,
@@ -1518,7 +1989,8 @@ struct StateBinding {
 }
 
 /// Host-side [`RequestHost`] backed directly by one worker-owned [`AuthorSession`],
-/// [`crate::exec::DeviceTensorStore`] (`#5389`), and [`ChildDispatcher`] (`#5390`).
+/// [`crate::exec::DeviceTensorStore`] (`#5389`), [`ArtifactStore`] (`API-REVISION.md` A11),
+/// role-bound [`TextEncoderRole`]s (`A10`), and [`ChildDispatcher`] (`#5390`).
 pub struct SessionRequestHost<'a> {
     session: &'a mut AuthorSession,
     resolver: Option<&'a dyn WeightResolver>,
@@ -1527,19 +1999,24 @@ pub struct SessionRequestHost<'a> {
     cancel_token: CancelToken,
     child_dispatcher: Option<Arc<dyn ChildDispatcher>>,
     wait_permit: Option<Arc<dyn ChildWaitPermit>>,
+    artifacts: Arc<Mutex<ArtifactStore>>,
+    text_roles: BTreeMap<String, TextRoleSlot<'a>>,
+    slot_configs: BTreeMap<String, serde_json::Value>,
+    tokenizers: BTreeMap<String, Tokenizer>,
+    declared_roles: BTreeSet<String>,
+    role_adapters: BTreeMap<String, Vec<String>>,
     next_id: u64,
     handles: HashMap<u64, DeviceTensorId>,
     states: HashMap<u64, StateBinding>,
     run_io_history: Vec<(u64, u64)>,
-    text_encoder: Option<TextEncoderFn<'a>>,
-    image_encoder: Option<ImageEncoderFn<'a>>,
-    image_decoder: Option<ImageDecoderFn<'a>>,
+    last_graph_output_backings: Vec<(u64, DeviceTensorId)>,
     progress_cb: Option<ProgressFn<'a>>,
+    preview_sink: Option<PreviewSinkFn<'a>>,
 }
 
 impl<'a> SessionRequestHost<'a> {
     pub fn new(session: &'a mut AuthorSession) -> Self {
-        let cancel_token = CancelToken::from_flag(Arc::clone(&session.request_spec().cancel));
+        let cancel_token = session.request_spec().cancel_token();
         Self {
             session,
             resolver: None,
@@ -1548,14 +2025,19 @@ impl<'a> SessionRequestHost<'a> {
             cancel_token,
             child_dispatcher: None,
             wait_permit: None,
+            artifacts: Arc::new(Mutex::new(ArtifactStore::new())),
+            text_roles: BTreeMap::new(),
+            slot_configs: BTreeMap::new(),
+            tokenizers: BTreeMap::new(),
+            declared_roles: BTreeSet::new(),
+            role_adapters: BTreeMap::new(),
             next_id: 1,
             handles: HashMap::new(),
             states: HashMap::new(),
             run_io_history: Vec::new(),
-            text_encoder: None,
-            image_encoder: None,
-            image_decoder: None,
+            last_graph_output_backings: Vec::new(),
             progress_cb: None,
+            preview_sink: None,
         }
     }
 
@@ -1569,27 +2051,93 @@ impl<'a> SessionRequestHost<'a> {
         self
     }
 
-    pub fn with_text_encoder<F>(mut self, f: F) -> Self
-    where
-        F: FnMut(&Prompt) -> AuthorResult<HostTensor> + 'a,
-    {
-        self.text_encoder = Some(Box::new(f));
+    pub fn with_artifact_store(mut self, store: Arc<Mutex<ArtifactStore>>) -> Self {
+        self.artifacts = store;
         self
     }
 
-    pub fn with_image_encoder<F>(mut self, f: F) -> Self
-    where
-        F: FnMut(&Image) -> AuthorResult<HostTensor> + 'a,
-    {
-        self.image_encoder = Some(Box::new(f));
+    pub fn with_text_role<E: TextEncoderRole + 'static>(
+        mut self,
+        role: impl Into<String>,
+        encoder: E,
+    ) -> Self {
+        let role = role.into();
+        self.declared_roles.insert(role.clone());
+        self.text_roles
+            .insert(role, TextRoleSlot::Shared(Arc::new(encoder)));
         self
     }
 
-    pub fn with_image_decoder<F>(mut self, f: F) -> Self
-    where
-        F: FnMut(&HostTensor) -> AuthorResult<Image> + 'a,
-    {
-        self.image_decoder = Some(Box::new(f));
+    pub fn with_text_role_arc(
+        mut self,
+        role: impl Into<String>,
+        encoder: Arc<dyn TextEncoderRole>,
+    ) -> Self {
+        let role = role.into();
+        self.declared_roles.insert(role.clone());
+        self.text_roles.insert(role, TextRoleSlot::Shared(encoder));
+        self
+    }
+
+    pub fn with_text_role_scoped<E: TextEncoderRole + 'a>(
+        mut self,
+        role: impl Into<String>,
+        encoder: E,
+    ) -> Self {
+        let role = role.into();
+        self.declared_roles.insert(role.clone());
+        self.text_roles
+            .insert(role, TextRoleSlot::Scoped(Box::new(encoder)));
+        self
+    }
+
+    pub fn with_slot_config<T: Serialize>(
+        mut self,
+        role: impl Into<String>,
+        cfg: &T,
+    ) -> AuthorResult<Self> {
+        let val = serde_json::to_value(cfg).map_err(|e| AuthorError::InvalidOp {
+            op: "SessionRequestHost::with_slot_config".into(),
+            detail: e.to_string(),
+        })?;
+        let role = role.into();
+        self.declared_roles.insert(role.clone());
+        self.slot_configs.insert(role, val);
+        Ok(self)
+    }
+
+    pub fn with_slot_config_json(
+        mut self,
+        role: impl Into<String>,
+        cfg: serde_json::Value,
+    ) -> Self {
+        let role = role.into();
+        self.declared_roles.insert(role.clone());
+        self.slot_configs.insert(role, cfg);
+        self
+    }
+
+    pub fn with_tokenizer(mut self, role: impl Into<String>, tokenizer: Tokenizer) -> Self {
+        let role = role.into();
+        self.declared_roles.insert(role.clone());
+        self.tokenizers.insert(role, tokenizer);
+        self
+    }
+
+    pub fn with_declared_role(mut self, role: impl Into<String>) -> Self {
+        self.declared_roles.insert(role.into());
+        self
+    }
+
+    pub fn with_role_adapters(
+        mut self,
+        role: impl Into<String>,
+        adapter_names: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        let role = role.into();
+        self.declared_roles.insert(role.clone());
+        self.role_adapters
+            .insert(role, adapter_names.into_iter().map(Into::into).collect());
         self
     }
 
@@ -1611,9 +2159,32 @@ impl<'a> SessionRequestHost<'a> {
         self
     }
 
+    /// Enable previews on this host by attaching an explicit preview consumer callback.
+    /// Without a preview sink, `req.preview_available()` returns `false` and `req.preview(&a)`
+    /// refuses with [`AuthorError::Unsupported`].
+    pub fn with_preview_sink<F>(mut self, f: F) -> Self
+    where
+        F: FnMut(&dyn Artifact, &ArtifactStore) -> AuthorResult<()> + 'a,
+    {
+        self.preview_sink = Some(Box::new(f));
+        self
+    }
+
+    /// Access the host-owned [`ArtifactStore`].
+    #[inline]
+    pub fn artifact_store(&self) -> &Arc<Mutex<ArtifactStore>> {
+        &self.artifacts
+    }
     /// Inspect the backing [`DeviceTensorId`] for a request handle (host/conformance use only).
     pub fn device_tensor_id(&self, handle_id: u64) -> Option<&DeviceTensorId> {
         self.handles.get(&handle_id)
+    }
+
+    /// Inspect `(backing_id, DeviceTensorId)` pairs produced by the most recent graph execution
+    /// (host/conformance telemetry only — keeps internal IDs off public `Tensor<'r>`).
+    #[inline]
+    pub fn last_graph_output_backings(&self) -> &[(u64, DeviceTensorId)] {
+        &self.last_graph_output_backings
     }
 
     /// Borrow the underlying [`AuthorSession`] (host/conformance telemetry use only).
@@ -1755,10 +2326,13 @@ impl RequestHost for SessionRequestHost<'_> {
             st.device_to_host_output_bytes_last_run,
         ));
 
+        self.last_graph_output_backings.clear();
         let mut results = Vec::with_capacity(bound_out.ordered_outputs.len());
         for item in bound_out.ordered_outputs {
             match item {
                 BoundOutputValue::Device(dev_id) => {
+                    self.last_graph_output_backings
+                        .push((dev_id.id(), dev_id.clone()));
                     results.push(self.register_device_handle(dev_id));
                 }
                 BoundOutputValue::Host(_) => {
@@ -1791,10 +2365,8 @@ impl RequestHost for SessionRequestHost<'_> {
         }
     }
 
-    fn create_noise(&mut self, seed: u64, desc: TensorDesc) -> AuthorResult<HandleRecord> {
-        let numel = desc.numel()?;
-        let vals = TorchCpuRng::manual_seed(seed).randn_f32(numel);
-        let bytes = encode_f32_slice(&vals, desc.dtype)?;
+    fn create_noise(&mut self, spec: &NoiseSpec) -> AuthorResult<HandleRecord> {
+        let (desc, bytes) = generate_noise_bytes(spec)?;
         let dev_id = self.session.import_tensor(desc, &bytes)?;
         Ok(self.register_device_handle(dev_id))
     }
@@ -1919,45 +2491,92 @@ impl RequestHost for SessionRequestHost<'_> {
         }
     }
 
-    fn encode_text_hook(&mut self, prompt: &Prompt) -> AuthorResult<HandleRecord> {
-        let f = self
-            .text_encoder
-            .as_mut()
-            .ok_or_else(|| AuthorError::InvalidOp {
-                op: "Request::encode_text".into(),
-                detail: "no text encoder slot bound on SessionRequestHost".into(),
+    fn encode_text_role(
+        &mut self,
+        role: &str,
+        spec: &TextEncode<'_>,
+    ) -> AuthorResult<EncodedHostOutput> {
+        let encoder = self
+            .text_roles
+            .get(role)
+            .ok_or_else(|| AuthorError::UnknownSlot {
+                slot: role.to_owned(),
             })?;
-        let tensor = f(prompt)?;
-        self.import_host_tensor(tensor)
+        let artifacts = self.artifacts.lock().unwrap_or_else(|e| e.into_inner());
+        encoder.as_role().encode(role, spec, &artifacts)
     }
 
-    fn encode_image_hook(&mut self, image: &Image) -> AuthorResult<HandleRecord> {
-        let f = self
-            .image_encoder
-            .as_mut()
-            .ok_or_else(|| AuthorError::InvalidOp {
-                op: "Request::encode_image".into(),
-                detail: "no image encoder slot bound on SessionRequestHost".into(),
+    fn encode_texts_role(
+        &mut self,
+        role: &str,
+        specs: &[TextEncode<'_>],
+    ) -> AuthorResult<Vec<EncodedHostOutput>> {
+        let encoder = self
+            .text_roles
+            .get(role)
+            .ok_or_else(|| AuthorError::UnknownSlot {
+                slot: role.to_owned(),
             })?;
-        let tensor = f(image)?;
-        self.import_host_tensor(tensor)
+        let artifacts = self.artifacts.lock().unwrap_or_else(|e| e.into_inner());
+        encoder.as_role().encode_batch(role, specs, &artifacts)
     }
 
-    fn decode_image_hook(&mut self, handle_id: u64) -> AuthorResult<Image> {
-        let tensor = self.readback_handle(handle_id)?;
-        let f = self
-            .image_decoder
-            .as_mut()
-            .ok_or_else(|| AuthorError::InvalidOp {
-                op: "Request::decode_image".into(),
-                detail: "no image decoder slot bound on SessionRequestHost".into(),
-            })?;
-        f(&tensor)
+    fn slot_config_json(&self, role: &str) -> AuthorResult<serde_json::Value> {
+        self.slot_configs
+            .get(role)
+            .cloned()
+            .ok_or_else(|| AuthorError::UnknownSlot {
+                slot: role.to_owned(),
+            })
+    }
+
+    fn slot_tokenizer(&self, role: &str) -> AuthorResult<Tokenizer> {
+        self.tokenizers
+            .get(role)
+            .cloned()
+            .ok_or_else(|| AuthorError::UnknownSlot {
+                slot: role.to_owned(),
+            })
+    }
+
+    fn has_role(&self, role: &str) -> bool {
+        self.declared_roles.contains(role)
+            || self.text_roles.contains_key(role)
+            || self.slot_configs.contains_key(role)
+            || self.tokenizers.contains_key(role)
+    }
+
+    fn role_adapter_names(&self, role: &str) -> AuthorResult<Vec<String>> {
+        self.role_adapters
+            .get(role)
+            .cloned()
+            .ok_or_else(|| AuthorError::UnknownSlot {
+                slot: role.to_owned(),
+            })
+    }
+
+    fn artifact_store(&self) -> AuthorResult<Arc<Mutex<ArtifactStore>>> {
+        Ok(Arc::clone(&self.artifacts))
     }
 
     fn on_progress(&mut self, step: usize, total: usize, message: &str) {
         if let Some(cb) = self.progress_cb.as_mut() {
             cb(step, total, message);
         }
+    }
+
+    fn preview_available(&self) -> bool {
+        self.preview_sink.is_some()
+    }
+
+    fn emit_preview(&mut self, artifact: &dyn Artifact) -> AuthorResult<()> {
+        let Some(sink) = self.preview_sink.as_mut() else {
+            return Err(AuthorError::Unsupported {
+                op: "Request::preview".into(),
+                detail: "preview is not available on this host".into(),
+            });
+        };
+        let store = self.artifacts.lock().unwrap_or_else(|e| e.into_inner());
+        sink(artifact, &store)
     }
 }

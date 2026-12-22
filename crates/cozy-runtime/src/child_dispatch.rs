@@ -141,7 +141,10 @@ impl ChildWaitPermit for IpcGpuReleasePermit {
             }
             GpuReleaseResponse::Refused { reason } => {
                 if reason.contains("multi-GPU") || reason.contains("unsupported") {
-                    Err(AuthorError::Unsupported(reason))
+                    Err(AuthorError::Unsupported {
+                        op: "gpu_release".into(),
+                        detail: reason,
+                    })
                 } else {
                     Err(AuthorError::ResourceExhausted(reason))
                 }
@@ -585,7 +588,10 @@ mod tests {
         let err3 = permit3
             .suspend_for_child_wait()
             .expect_err("refused release must error loudly");
-        assert!(matches!(err3, AuthorError::Unsupported(_)), "got {err3:?}");
+        assert!(
+            matches!(err3, AuthorError::Unsupported { .. }),
+            "got {err3:?}"
+        );
 
         // 4. IPC send error -> typed ResourceExhausted error.
         sink3.fail_send.store(true, Ordering::Release);

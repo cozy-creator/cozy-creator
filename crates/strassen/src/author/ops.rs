@@ -386,6 +386,22 @@ impl<'g> Ops<'g> {
         self.net.slot(role).map(Self::from_net)
     }
 
+    /// Return a scoped [`Ops`] bound to `role` with an explicit per-calculation adapter subset
+    /// built via `req.adapter_set(role, names)?` (`API-REVISION.md` A9).
+    pub fn slot_with(
+        &self,
+        role: impl AsRef<str>,
+        set: &crate::author::needs::AdapterSet,
+    ) -> AuthorResult<Ops<'g>> {
+        self.net.slot_with(role, set).map(Self::from_net)
+    }
+
+    /// Active per-calculation adapter subset bound via [`Self::slot_with`], if any.
+    #[inline]
+    pub fn active_adapter_subset(&self) -> Option<&[String]> {
+        self.net.active_adapter_subset()
+    }
+
     /// Return a child [`Ops`] with `name` appended to the dot-separated key prefix.
     pub fn sub(&self, name: impl AsRef<str>) -> Ops<'g> {
         Self::from_net(self.net.sub(name))
@@ -466,14 +482,17 @@ impl<'g> Ops<'g> {
             });
         }
         if p.bias.is_some() {
-            return Err(AuthorError::Unsupported(
-                "attention score bias tensor not yet supported on current backend".into(),
-            ));
+            return Err(AuthorError::Unsupported {
+                op: "attention".into(),
+                detail: "attention score bias tensor not yet supported on current backend".into(),
+            });
         }
         if p.key_len.is_some() {
-            return Err(AuthorError::Unsupported(
-                "dynamic runtime key_len tensor not yet supported on current backend".into(),
-            ));
+            return Err(AuthorError::Unsupported {
+                op: "attention".into(),
+                detail: "dynamic runtime key_len tensor not yet supported on current backend"
+                    .into(),
+            });
         }
         let (k, v) = if kv.len() == 1 {
             kv[0]

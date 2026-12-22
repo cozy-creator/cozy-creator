@@ -155,16 +155,20 @@ impl TryFrom<&VaeConfig> for AutoencoderKlConfig {
 
     fn try_from(v: &VaeConfig) -> AuthorResult<Self> {
         if v.has_batch_norm {
-            return Err(AuthorError::Unsupported(
-                "AutoencoderKlConfig does not support VaeConfig.has_batch_norm = true; use a batch-norm-aware VAE forward"
+            return Err(AuthorError::Unsupported {
+                op: "AutoencoderKlConfig::try_from".to_owned(),
+                detail: "AutoencoderKlConfig does not support VaeConfig.has_batch_norm = true; use a batch-norm-aware VAE forward"
                     .to_owned(),
-            ));
+            });
         }
         if v.patch_size != 1 {
-            return Err(AuthorError::Unsupported(format!(
-                "AutoencoderKlConfig does not support VaeConfig.patch_size = {} (only unpatched patch_size == 1 is supported)",
-                v.patch_size
-            )));
+            return Err(AuthorError::Unsupported {
+                op: "AutoencoderKlConfig::try_from".to_owned(),
+                detail: format!(
+                    "AutoencoderKlConfig does not support VaeConfig.patch_size = {} (only unpatched patch_size == 1 is supported)",
+                    v.patch_size
+                ),
+            });
         }
         let cfg = Self {
             in_channels: v.in_channels as usize,
@@ -586,12 +590,12 @@ mod tests {
         bn_cfg.has_batch_norm = true;
         let err_bn = AutoencoderKlConfig::try_from(&bn_cfg)
             .expect_err("has_batch_norm=true must be refused loudly");
-        assert!(matches!(err_bn, AuthorError::Unsupported(_)));
+        assert!(matches!(err_bn, AuthorError::Unsupported { .. }));
 
         let mut patch_cfg = ok_cfg;
         patch_cfg.patch_size = 2;
         let err_patch = AutoencoderKlConfig::try_from(&patch_cfg)
             .expect_err("patch_size != 1 must be refused loudly");
-        assert!(matches!(err_patch, AuthorError::Unsupported(_)));
+        assert!(matches!(err_patch, AuthorError::Unsupported { .. }));
     }
 }
