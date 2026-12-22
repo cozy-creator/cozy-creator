@@ -11331,8 +11331,8 @@ mod tests {
         assert_eq!(te.binding.snapshot, h3_path);
         assert_eq!(te.binding.store.as_deref(), Some(store_root.as_path()));
         assert_eq!(te.binding.component.as_deref(), Some("text_encoder"));
-        // No architecture is parity-qualified for native TE yet (cr-445): a request that encodes
-        // a prompt is refused with `llm_unavailable` before any GPU work.
+        // Synthetic `text_encoder` has empty `Config::new()` (no HF `config.json` / GGUF KV),
+        // so metadata-only qualification refuses it honestly with `llm_unavailable` before GPU work.
         assert!(!te.servable);
     }
 

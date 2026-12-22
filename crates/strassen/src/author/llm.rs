@@ -4162,10 +4162,13 @@ fn build_raw_tokens_with_media(
         role,
         slot_config.cloned().unwrap_or(serde_json::Value::Null),
     );
-    let pad_id = tok
+    let image_pad_id = tok
         .token_to_id("<|image_pad|>")
         .or_else(|| tok.token_to_id("<|video_pad|>"))
         .unwrap_or(0);
+    let video_pad_id = tok
+        .token_to_id("<|video_pad|>")
+        .unwrap_or(image_pad_id);
 
     let mut ids = Vec::new();
     let mut kinds = Vec::new();
@@ -4211,10 +4214,22 @@ fn build_raw_tokens_with_media(
                            media_layouts: &mut Vec<MediaLayout>,
                            next_pos: &mut i32|
      -> AuthorResult<()> {
+        let is_video = matches!(media, Media::Video { .. });
+        let pad_id = if is_video { video_pad_id } else { image_pad_id };
         let info = media_to_info(media);
         let layout = (mm.layout)(&facts, &info)?;
         let span_start = ids.len();
-        for piece in &layout.pieces {
+        for (piece_idx, piece) in layout.pieces.iter().enumerate() {
+            if is_video
+                && matches!(piece, MediaPiece::Delimiter(_))
+                && let Some(MediaPiece::Span { source, .. }) = layout.pieces.get(piece_idx + 1)
+                && source.times.len() >= 2
+            {
+                let mid = (source.times[0] + source.times[1]) * 0.5;
+                let norm_mid = if mid == 0.0 { 0.0 } else { mid };
+                let ts_label = format!("<{norm_mid:.1} seconds>");
+                push_text_seg(&ts_label, ids, kinds, positions, mt, mh, mw, next_pos);
+            }
             match piece {
                 MediaPiece::Delimiter(delims) => {
                     for &d in delims {
@@ -4260,9 +4275,11 @@ fn build_raw_tokens_with_media(
         Ok(())
     };
 
-    // If the raw prompt explicitly embeds `<|vision_start|><|image_pad|><|vision_end|>` or
-    // `<|image_pad|>` placeholders, replace them in order; otherwise prepend all media in order.
-    let marker = if spec.text.contains("<|vision_start|><|image_pad|><|vision_end|>") {
+    // If the raw prompt explicitly embeds `<__media__>`, `<|vision_start|><|image_pad|><|vision_end|>`,
+    // or `<|image_pad|>` placeholders, replace them in order; otherwise prepend all media in order.
+    let marker = if spec.text.contains("<__media__>") {
+        Some("<__media__>")
+    } else if spec.text.contains("<|vision_start|><|image_pad|><|vision_end|>") {
         Some("<|vision_start|><|image_pad|><|vision_end|>")
     } else if spec.text.contains("<|image_pad|>") {
         Some("<|image_pad|>")
