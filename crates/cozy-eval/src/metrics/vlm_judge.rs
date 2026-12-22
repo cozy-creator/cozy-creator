@@ -5,8 +5,10 @@
 //!   `ReferenceIdentity`, `ImageEdit`, and `VideoGeneration`.
 //! - Strict JSON parser that strips `<think>...</think>` reasoning blocks and Markdown code
 //!   fences cleanly before parsing, with deterministic clamping to `[0.0, 10.0]`.
-//! - Pluggable [`VlmJudgeBackend`] trait. No backend ships: the cozy-llama judge was deleted
-//!   (2026-12-22), so judge requests fail with [`VLM_JUDGE_UNAVAILABLE`] until the native judge
+//! - Pluggable [`VlmJudgeBackend`] trait with [`HttpVlmJudge`]: OpenAI-compatible HTTP
+//!   (`POST <base_url>/chat/completions`) against a separately run server such as stock
+//!   `llama-server`, vLLM or a hosted API. The `cozy run` judge on cozy-llama was deleted
+//!   (2026-12-22); other judge requests fail with [`VLM_JUDGE_UNAVAILABLE`] until the native judge
 //!   lands (cr-434).
 
 use std::collections::BTreeMap;
@@ -15,9 +17,10 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use strassen_media::{RgbImage, RoundingMode, resize_lanczos3_rgb8};
+use serde_json::{Value, json};
+use strassen_media::{RgbImage, RoundingMode, encode_png_rgb, resize_lanczos3_rgb8};
 
 use crate::manifest::{EvalItem, EvalTrack};
 use crate::metrics::video::{
@@ -206,6 +209,9 @@ pub const DEFAULT_VLM_BATCH_SIZE: usize = 8;
 /// Default max output tokens per VIEScore JSON verdict.
 pub const DEFAULT_VLM_MAX_TOKENS: u32 = 512;
 
+/// Default total attempts (initial call + retries) for transient VLM transport / JSON-parse errors.
+pub const DEFAULT_VLM_MAX_RETRIES: usize = 3;
+
 /// Exponential backoff delays (milliseconds) between VLM retry attempts (500ms, then 1500ms).
 const VLM_RETRY_BACKOFF_MS: [u64; 2] = [500, 1500];
 
@@ -272,7 +278,8 @@ pub trait VlmJudgeBackend: Send + Sync {
     /// Maximum total attempts (initial attempt + retries) for transient VLM transport or
     /// JSON-parse failures.
     ///
-    /// Defaults to `1` so deterministic mock/test backends never sleep or consume extra responses.
+    /// Defaults to `1` so deterministic mock/test backends never sleep or consume extra responses;
+    /// [`HttpVlmJudge`] overrides this to [`DEFAULT_VLM_MAX_RETRIES`] (`3`).
     fn max_retry_attempts(&self) -> usize {
         1
     }
@@ -1573,6 +1580,176 @@ impl<B: VlmJudgeBackend> VieScoreJudge<B> {
         self.judge_batch_results(batch)?
             .into_iter()
             .collect()
+    }
+}
+
+/// Deterministic judge over an OpenAI-compatible endpoint (`POST <base_url>/chat/completions`)
+/// served by a separate, unlinked process (stock `llama-server`, vLLM, hosted APIs). Sends
+/// images only, so video is judged through keyframe filmstrips.
+#[derive(Debug, Clone)]
+pub struct HttpVlmJudge {
+    label: String,
+    base_url: String,
+    model: String,
+    api_key: Option<String>,
+}
+
+impl HttpVlmJudge {
+    /// Judge with `model` at `base_url` (e.g. `http://127.0.0.1:8080/v1`).
+    pub fn new(base_url: &str, model: &str, api_key: Option<String>) -> Self {
+        let base_url = base_url.trim_end_matches('/').to_owned();
+        Self {
+            label: format!("http:{model}@{base_url}"),
+            base_url,
+            model: model.to_owned(),
+            api_key,
+        }
+    }
+}
+
+impl VlmJudgeBackend for HttpVlmJudge {
+    fn name(&self) -> &str {
+        &self.label
+    }
+
+    fn complete(&self, req: &VlmRequest) -> Result<String> {
+        let mut content = Vec::with_capacity(req.images.len() + 1);
+        for img in &req.images {
+            let png_bytes = encode_png_rgb(
+                &img.image.data,
+                img.image.width as u32,
+                img.image.height as u32,
+            )?;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes);
+            content.push(json!({
+                "type": "image_url",
+                "image_url": {
+                    "url": format!("data:image/png;base64,{b64}")
+                }
+            }));
+        }
+        content.push(json!({
+            "type": "text",
+            "text": req.prompt,
+        }));
+
+        let url = format!("{}/chat/completions", self.base_url);
+        let body = json!({
+            "model": self.model,
+            "temperature": req.temperature,
+            "max_tokens": req.max_tokens,
+            "seed": req.seed,
+            "messages": [{
+                "role": "user",
+                "content": content,
+            }],
+        });
+
+        let timeout = Duration::from_secs(120);
+        let api_key_owned = self.api_key.clone();
+        let max_attempts = DEFAULT_VLM_MAX_RETRIES;
+        let run_http = move || -> Result<String> {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| EvalError::Judge(format!("failed to create tokio runtime: {e}")))?;
+
+            rt.block_on(async move {
+                let client = reqwest::Client::builder()
+                    .timeout(timeout)
+                    .build()
+                    .map_err(|e| EvalError::Judge(format!("http client init failed: {e}")))?;
+
+                let mut last_err: Option<EvalError> = None;
+                for attempt in 0..max_attempts {
+                    if attempt > 0 {
+                        let delay_ms = VLM_RETRY_BACKOFF_MS
+                            .get(attempt - 1)
+                            .copied()
+                            .unwrap_or(1500);
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+
+                    let mut builder = client.post(&url).json(&body);
+                    if let Some(ref key) = api_key_owned
+                        && !key.is_empty()
+                    {
+                        builder = builder.bearer_auth(key);
+                    }
+
+                    let resp = match builder.send().await {
+                        Ok(r) => r,
+                        Err(e) => {
+                            last_err = Some(EvalError::Judge(format!(
+                                "HTTP VLM request to {url} failed: {e}"
+                            )));
+                            continue;
+                        }
+                    };
+                    let status = resp.status();
+                    let text = match resp.text().await {
+                        Ok(t) => t,
+                        Err(e) => {
+                            last_err = Some(EvalError::Judge(format!(
+                                "failed to read HTTP VLM body: {e}"
+                            )));
+                            continue;
+                        }
+                    };
+                    if !status.is_success() {
+                        let err = EvalError::Judge(format!(
+                            "HTTP VLM judge returned {status}: {}",
+                            truncate_chars(&text, 300)
+                        ));
+                        let retryable = status.is_server_error()
+                            || status.as_u16() == 408
+                            || status.as_u16() == 429;
+                        if retryable {
+                            last_err = Some(err);
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    let parsed: Value = match serde_json::from_str(&text) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            last_err = Some(EvalError::Judge(format!(
+                                "invalid JSON from HTTP VLM endpoint: {e}"
+                            )));
+                            continue;
+                        }
+                    };
+                    if let Some(content_text) = parsed
+                        .pointer("/choices/0/message/content")
+                        .and_then(Value::as_str)
+                    {
+                        return Ok(content_text.to_owned());
+                    }
+                    last_err = Some(EvalError::Judge(format!(
+                        "HTTP VLM response missing /choices/0/message/content: {}",
+                        truncate_chars(&text, 240)
+                    )));
+                }
+                Err(last_err.unwrap_or_else(|| {
+                    EvalError::Judge(format!(
+                        "HTTP VLM request to {url} failed after {max_attempts} attempt(s)"
+                    ))
+                }))
+            })
+        };
+
+        // Never panic if a caller invokes this synchronous trait inside an active Tokio runtime.
+        if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::spawn(run_http)
+                .join()
+                .map_err(|_| EvalError::Judge("HTTP VLM worker thread panicked".into()))?
+        } else {
+            run_http()
+        }
+    }
+
+    fn max_retry_attempts(&self) -> usize {
+        DEFAULT_VLM_MAX_RETRIES
     }
 }
 

@@ -102,6 +102,9 @@ pub(crate) struct PromptExpanderArgs {
     /// Maximum image side in pixels sent to VLM judge calls.
     #[arg(long, default_value_t = DEFAULT_VLM_MAX_SIDE)]
     vlm_max_side: usize,
+    /// Model name sent to `--vlm-url`.
+    #[arg(long, default_value = "google/gemma-4-31b-it")]
+    vlm_model: String,
     #[command(flatten)]
     native_scorers: NativeScorerArgs,
     /// Score existing cached rendered media under `--results-dir` without invoking any renders or rewrites.
@@ -215,7 +218,8 @@ impl PromptExpanderArgs {
     pub(crate) fn run(self) -> Result<ExitCode> {
         self.reject_retired_flags()?;
         // Judging is on by default: refuse before any download, rewrite or render.
-        let vlm_backend = self.vlm.connect(!(self.skip_judge || self.dry_run))?;
+        let judge = !(self.skip_judge || self.dry_run);
+        let vlm_backend = self.vlm.connect(judge, &self.vlm_model)?.filter(|_| judge);
         let (loaded_corpus, ds_dir) = self.load_corpus()?;
 
         let catalog = prompt_expander_model_catalog();

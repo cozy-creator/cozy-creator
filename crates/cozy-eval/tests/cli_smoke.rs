@@ -584,7 +584,7 @@ fn cli_list_models_and_video_dry_run_smoke() {
             1,
             "relayvsr should score only its 1 supported VSR item, skipping unsupported items"
         );
-        // No VLM judge exists, so the quality verdict is unavailable, never a pass.
+        // Without a VLM judge the quality verdict is unavailable, never a pass.
         assert_eq!(vsr_report["gate"]["verdict"], "INDETERMINATE");
         assert!(
             vsr_report["gate"]["reasons"]
@@ -606,15 +606,9 @@ fn cli_vlm_judge_requests_and_dishonest_rubric_presets_fail_loudly() {
     let bin = env!("CARGO_BIN_EXE_cozy-eval");
     let dir = tempfile::tempdir().unwrap();
 
-    // Every judge request is refused before the dataset loads (no VLM judge backend exists).
+    // cozy-llama judging and judge-by-default runs without `--vlm-url` refuse before any work.
     for argv in [
         vec!["score", "--vlm-machine", "kakeru", "--no-sheets"],
-        vec![
-            "score",
-            "--vlm-url",
-            "http://127.0.0.1:8080/v1",
-            "--no-sheets",
-        ],
         vec![
             "bench",
             "rc",

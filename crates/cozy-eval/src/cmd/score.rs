@@ -70,6 +70,9 @@ pub(crate) struct ScoreArgs {
     tracks: Option<String>,
     #[command(flatten)]
     vlm: VlmBackendArgs,
+    /// Model name sent to `--vlm-url`.
+    #[arg(long, default_value = "Qwen/Qwen2.5-VL-7B-Instruct")]
+    vlm_model: String,
     #[command(flatten)]
     native_scorers: NativeScorerArgs,
     /// Comma-separated canonical benchmark protocol graders to enable (`dpg,ocr,geneval,gedit,vbench2,all`).
@@ -358,7 +361,7 @@ impl ScoreArgs {
                 validate_target_label(&model)?;
             }
         }
-        let vlm_backend = self.vlm.connect(false)?;
+        let vlm_backend = self.vlm.connect(false, &self.vlm_model)?;
         let vlm_judge = vlm_backend.map(|b| VieScoreJudge::new(b).with_preset(parsed_vlm_preset));
         let (suite, ds_dir) = self.suite.load()?;
         let parsed_tracks = resolve_tracks_for_suite(self.tracks.as_deref(), &suite)?;

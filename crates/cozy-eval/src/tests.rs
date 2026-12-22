@@ -3478,6 +3478,75 @@ fn native_strassen_clip_end_to_end_safetensors_clip_i_and_clip_t_and_scorecard()
 }
 
 #[test]
+fn http_vlm_judge_posts_chat_completion_to_external_server() {
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    // Stand-in for a separately run OpenAI-compatible server (e.g. stock llama-server).
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1/", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut head = String::new();
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                content_length = v.trim().parse().unwrap();
+            }
+            if line == "\r\n" {
+                break;
+            }
+            head.push_str(&line);
+        }
+        let mut body = vec![0u8; content_length];
+        reader.read_exact(&mut body).unwrap();
+        let reply = r#"{"choices":[{"message":{"content":"{\"SC\": 8.5}"}}]}"#;
+        write!(
+            reader.get_mut(),
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+            reply.len()
+        )
+        .unwrap();
+        (head, String::from_utf8(body).unwrap())
+    });
+
+    let judge =
+        crate::metrics::vlm_judge::HttpVlmJudge::new(&base_url, "judge-model", Some("k".into()));
+    let req = VlmRequest {
+        prompt: "score this".to_owned(),
+        images: vec![crate::metrics::vlm_judge::VlmImage {
+            id: "out".to_owned(),
+            image: gradient_image(8, 8, 0),
+        }],
+        videos: vec![],
+        max_tokens: 64,
+        temperature: 0.0,
+        seed: 7,
+    };
+    assert_eq!(judge.complete(&req).unwrap(), r#"{"SC": 8.5}"#);
+    let (head, body) = server.join().unwrap();
+    assert!(head.starts_with("POST /v1/chat/completions "), "{head}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("authorization: bearer k"),
+        "{head}"
+    );
+    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["model"], "judge-model");
+    assert_eq!(body["seed"], 7);
+    let content = body["messages"][0]["content"].as_array().unwrap();
+    assert!(
+        content[0]["image_url"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,")
+    );
+    assert_eq!(content[1]["text"], "score this");
+}
+
+#[test]
 fn judge_batch_results_isolates_per_item_parse_failures_with_item_context() {
     struct BatchScriptedBackend(Vec<String>);
     impl VlmJudgeBackend for BatchScriptedBackend {

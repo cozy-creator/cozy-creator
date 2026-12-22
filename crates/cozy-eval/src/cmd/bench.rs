@@ -17,7 +17,7 @@ use cozy_eval::bench::{
     resolve_rc_version, score_record_if_needed, serve_reports, validate_prompt_suite_assets,
 };
 use cozy_eval::metrics::face_id::discover_face_id_weights;
-use cozy_eval::metrics::vlm_judge::{VLM_JUDGE_UNAVAILABLE, VieScoreJudge};
+use cozy_eval::metrics::vlm_judge::VieScoreJudge;
 use cozy_eval::{EvalError, Result};
 
 use super::{NativeScorerArgs, VlmBackendArgs, load_optional_face_id_scorer, parse_csv_list};
@@ -146,6 +146,11 @@ struct BenchRcArgs {
     /// Per-invocation timeout in seconds.
     #[arg(long, default_value_t = 600)]
     timeout_secs: u64,
+    #[command(flatten)]
+    vlm: VlmBackendArgs,
+    /// Model name sent to `--vlm-url`.
+    #[arg(long, default_value = "Qwen/Qwen2.5-VL-7B-Instruct")]
+    vlm_model: String,
     /// Ignore cached Cozy records and re-run Cozy jobs.
     #[arg(long)]
     refresh: bool,
@@ -332,6 +337,9 @@ struct KernelSweepArgs {
     verify_plan: bool,
     #[command(flatten)]
     vlm: VlmBackendArgs,
+    /// Model name sent to `--vlm-url`.
+    #[arg(long, default_value = "Qwen/Qwen2.5-VL-7B-Instruct")]
+    vlm_model: String,
     /// Optional output directory to generate the 5-tab HTML report immediately after the sweep.
     #[arg(long)]
     out: Option<PathBuf>,
@@ -369,6 +377,9 @@ struct BenchReportArgs {
     rescore: bool,
     #[command(flatten)]
     vlm: VlmBackendArgs,
+    /// Model name sent to `--vlm-url`.
+    #[arg(long, default_value = "Qwen/Qwen2.5-VL-7B-Instruct")]
+    vlm_model: String,
     #[command(flatten)]
     native_scorers: NativeScorerArgs,
     /// Path to native Strassen YuNet face detector `.safetensors` weights.
@@ -412,9 +423,8 @@ impl BenchArgs {
 impl BenchRcArgs {
     fn run(self) -> Result<ExitCode> {
         // The release report needs the VLM judge: refuse before any download or GPU work.
-        if !self.dry_run {
-            return Err(EvalError::Judge(VLM_JUDGE_UNAVAILABLE.into()));
-        }
+        let parsed_preset = self.vlm.parse_preset()?;
+        let vlm_backend = self.vlm.connect(!self.dry_run, &self.vlm_model)?;
 
         let all_cases = self.suite_args.load()?;
         let cases = filter_cases(all_cases, self.cases.as_deref())?;
@@ -653,7 +663,12 @@ impl BenchRcArgs {
             }
         }
 
-        let scorers = BenchScorers::none();
+        let scorers = match vlm_backend {
+            Some(backend) if !self.dry_run => {
+                BenchScorers::new(Some(VieScoreJudge::new(backend).with_preset(parsed_preset)))
+            }
+            _ => BenchScorers::none(),
+        };
 
         let cfg = BenchReportConfig {
             title: format!("Cozy Creator {version} — Release Benchmark Report"),
@@ -1094,7 +1109,7 @@ impl KernelSweepArgs {
             }
         }
         let parsed_preset = self.vlm.parse_preset()?;
-        let vlm_backend = self.vlm.connect(false)?;
+        let vlm_backend = self.vlm.connect(false, &self.vlm_model)?;
 
         let gpu_sku = normalize_gpu_id(&self.gpu);
         let profile = gpu_profile(&gpu_sku).ok_or_else(|| {
@@ -1413,7 +1428,7 @@ impl BenchReportArgs {
     fn run(self) -> Result<ExitCode> {
         self.native_scorers.validate_retired_flags()?;
         let parsed_preset = self.vlm.parse_preset()?;
-        let vlm_backend = self.vlm.connect(false)?;
+        let vlm_backend = self.vlm.connect(false, &self.vlm_model)?;
         let cache = BenchCache::open(&self.cache_dir)?;
 
         let cases = self.suite_args.load()?;
