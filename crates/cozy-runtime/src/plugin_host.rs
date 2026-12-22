@@ -50,7 +50,7 @@ use crate::server::{
 };
 use crate::warm_cache::{ConstructionWarmCache, WarmAdapterKey};
 #[cfg(any(feature = "cuda", feature = "metal"))]
-use crate::warm_cache::{SharedFlux2VaeEntry, SharedVaeKey, WarmRunner, WarmRunnerKey};
+use crate::warm_cache::{SharedVaeKey, WarmRunner, WarmRunnerKey};
 
 #[path = "native_te_adapter.rs"]
 pub mod native_te_adapter;
@@ -1245,7 +1245,7 @@ impl PluginHost {
         .with_policies(
             call.profile,
             call.attention_backend,
-            strassen::QuantPolicy::auto(),
+            strassen::adapter::QuantPolicy::auto(),
         )
         .with_invoke_meta(invoke_meta);
         if let Some(dispatcher) = child_dispatcher {
@@ -1921,7 +1921,7 @@ impl PluginHost {
             })?;
         let spec = pkg.spec();
         let meta = PluginPrepareMeta::default();
-        let hints = pkg.prepare_invocation(entrypoint, payload, &meta, Some(ctx.staged()))?;
+        let hints = pkg.prepare_invocation(entrypoint, payload, &meta, Some(ctx.staged_inputs()))?;
         let expected_hash = self
             .registry
             .operations()

@@ -5698,7 +5698,7 @@ impl ExecutorSession {
                 sidecar_path: PathBuf::new(),
                 profile: plugin_call.profile,
                 attention_backend: plugin_call.attention_backend,
-                quant_policy: strassen::QuantPolicy::auto(),
+                quant_policy: strassen::adapter::QuantPolicy::auto(),
             };
             let mut run_ctx = RunCtx::new(
                 &invoke.request_id,
@@ -6174,7 +6174,7 @@ impl ExecutorSession {
             {
                 // A prompt no native encoder can serve is refused before idle models are evicted
                 // for it (cr-445).
-                if prepared_app.call.invocation.text_pre_encode.is_some()
+                if !prepared_app.call.hints.output_meta.prompt.is_empty()
                     && self
                         .constructions
                         .get(&invoke.construction)
