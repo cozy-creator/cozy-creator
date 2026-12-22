@@ -1664,7 +1664,7 @@ impl<'a> NativeTeAdapter<'a> {
 
         let key = NativeTeCacheKey::for_source(&self.engine, source);
         let vram_cap_bytes = self.vram_cap_bytes;
-        let load_fn = || {
+        let mut load_fn = || {
             if let Some(cb) = on_stage.as_deref_mut() {
                 let stage = match self.binding.model_name.as_deref() {
                     Some(name) if !name.trim().is_empty() => {
