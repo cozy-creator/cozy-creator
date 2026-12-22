@@ -231,6 +231,16 @@ pub trait ExecBackend {
         unsupported_device_tensors("copy_device_input")
     }
 
+    fn bind_direct_device_input(
+        &mut self,
+        _val_id: ValId,
+        slice: &ArenaSlice,
+        expected_desc: &TensorDesc,
+        handle: &DeviceTensorId,
+    ) -> Result<(), ExecError> {
+        self.copy_device_input(slice, expected_desc, handle)
+    }
+
     fn retain_device_output(
         &mut self,
         _val_id: ValId,
@@ -379,7 +389,7 @@ pub(crate) fn execute_plan_inner<B: ExecBackend>(
                     });
                 }
             }
-            ExecInput::Device(handle) => {
+            ExecInput::Device(handle) | ExecInput::DeviceDirect(handle) => {
                 if is_tiled {
                     return Err(ExecError::Unsupported {
                         context: format!("ActivationStriped input {inp_val}"),
@@ -438,6 +448,13 @@ pub(crate) fn execute_plan_inner<B: ExecBackend>(
                     })?;
                     backend.copy_device_input(slice, desc, handle)?;
                 }
+                ExecInput::DeviceDirect(handle) => {
+                    let desc = graph.value_desc(inp_val).ok_or_else(|| ExecError::Backend {
+                        context: format!("input {inp_val}"),
+                        detail: "missing value descriptor".to_owned(),
+                    })?;
+                    backend.bind_direct_device_input(inp_val, slice, desc, handle)?;
+                }
             }
         }
     }
@@ -471,7 +488,7 @@ pub(crate) fn execute_plan_inner<B: ExecBackend>(
                 active_tile = Some(*tile);
                 let host: &[u8] = match inputs.get(val_id).ok_or(ExecError::MissingInput(*val_id))? {
                     ExecInput::Host(bytes) => bytes,
-                    ExecInput::Device(_) => {
+                    ExecInput::Device(_) | ExecInput::DeviceDirect(_) => {
                         return Err(ExecError::Unsupported {
                             context: format!("TileInputRead({val_id})"),
                             detail: "device-resident inputs are unsupported on ActivationStriped tiers".to_owned(),
@@ -1658,6 +1675,9 @@ impl ExecBackend for CpuRefBackend {
                                 input_descs[1].dtype,
                             )?;
                             a * s
+                        }
+                        ElementwiseOp::Softplus => {
+                            crate::exec::delta_net::stable_softplus_f32(a)
                         }
                     };
                     write_elem_f32(&mut self.arena, out_off, i, out_desc.dtype, v)?;

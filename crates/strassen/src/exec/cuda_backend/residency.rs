@@ -124,6 +124,16 @@ impl CapturedGraphCache {
         self.entries.len()
     }
 
+    pub(super) fn is_fingerprint_live(
+        &self,
+        fingerprint: GraphFingerprint,
+        lease_live: impl Fn(GraphSlotLease) -> bool,
+    ) -> bool {
+        self.entries
+            .get(&fingerprint)
+            .is_some_and(|e| lease_live(e.lease))
+    }
+
     pub(super) fn replayable_slot(
         &mut self,
         fingerprint: GraphFingerprint,

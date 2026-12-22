@@ -1,0 +1,1384 @@
+//! Real-GPU Milestones 2 & 3 Qualification + CUDA-Graph Decode Benchmark Runner for `cr-445`:
+//! - **Suite 1 (`Qwen3-VL`)**: Vision tower + 2x2 merge + DeepStack + 3-axis M-RoPE + mixed taps
+//!   (0 refs, 1 ref, 2 refs, swapped `[B, A]` vs `[A, B]`, padded last chunk, FLUX.3 Klein /
+//!   P-H3-Image / Qwen-Image-2 presets, `0 B` D2H downstream consume proof, raw F32 `.bin` dumps
+//!   for PyTorch BF16 `cos > 0.999` verification).
+//! - **Suite 2 (`Qwen3.5`)**: Hybrid Gated DeltaNet + gated full attention prefill + multi-token
+//!   decode + raw F32 logits dump for PyTorch BF16 verification + `ShiftedOwnKv` speculative
+//!   conformance (0..=4 match / bonus / rollback parity / terminal stop / grammar / fork /
+//!   `.reusable()` / optional real MTP draft head / constrained-VRAM 2-chat growth test).
+//! - **Suite 3 (`Qwen3` CUDA-Graph Decode Bench)**: Eager vs single-token captured CUDA-Graph
+//!   decode throughput on the same real checkpoint (`Qwen/Qwen3-0.6B`), asserting bit-exact greedy
+//!   token IDs and reporting `cuda_graph_captures`, `cuda_graph_replays`, warm decode tok/s,
+//!   ms/tok, H2D/D2H bytes, and NVML peak VRAM.
+//!
+//! Strict author-boundary discipline:
+//! - ALL user/model code lives inside `mod user_pkg` importing **ONLY `strassen::prelude::*` and
+//!   `strassen_llm::{qwen3, qwen3_5, qwen3_vl}`**.
+//! - Passing `--cuda` fails loudly if CUDA cannot initialize (never silently falls back to CPU).
+
+#![forbid(unsafe_code)]
+
+use std::future::{Future, IntoFuture};
+use std::path::{Path, PathBuf};
+use std::pin::pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Wake, Waker};
+use std::time::Instant;
+
+use serde::Serialize;
+use strassen::author::facade::{SessionRequestHost, with_request};
+use strassen::author::{
+    ArtifactStore, AuthorSession, CheckpointWeightStore, OperationId, RequestSpec,
+    SafetensorsMountOptions, WeightResolver,
+};
+#[cfg(feature = "cuda")]
+use strassen::engine::EngineConfig;
+use strassen::exec::{CudaExecBackend, LiveBackendConfig};
+use strassen::prelude::{DraftPolicy, GenerateOptions, Grammar, Media, Sampling};
+use strassen::tokenizer::Tokenizer;
+use strassen::{Engine, HardwareBudget, SmArch};
+use strassen_kernels::{discover_sidecar_path, loaded_sidecar_identity, pins::sha256_file};
+use strassen_llm::qwen3::Qwen3Config;
+use strassen_llm::qwen3_5::Qwen35Config;
+use strassen_llm::qwen3_vl::Qwen3VlConfig;
+
+// ============================================================================
+// Prelude-only user package module (ZERO raw backend/runtime imports!)
+// ============================================================================
+
+mod user_pkg {
+    use strassen::prelude::*;
+    use strassen_llm::{qwen3, qwen3_5, qwen3_vl};
+
+    pub(super) struct VlEncodeDump {
+        pub(super) hidden_shape: Vec<usize>,
+        pub(super) _layer_shapes: Vec<Vec<usize>>,
+        pub(super) hidden_f32: Vec<f32>,
+        pub(super) _downstream_shape: Vec<usize>,
+        pub(super) mask_u8: Vec<u8>,
+        pub(super) token_count: usize,
+    }
+
+    /// Encode text + ordered reference images with mixed taps `[BlockOut(mid), FinalNorm]` and
+    /// immediately consume `encoded.hidden` in a downstream `req.compute` BEFORE any readback!
+    pub(super) async fn vl_encode_and_consume(
+        req: &mut Request<'_>,
+        prompt: &str,
+        media: &[Media],
+        taps: Taps,
+        drop_prefix: u32,
+        pad_to: Option<u32>,
+        with_readback: bool,
+        on_after_encode: impl FnOnce(),
+    ) -> Result<VlEncodeDump> {
+        let mut spec = TextEncode::chat(&qwen3_vl::MODEL, prompt)
+            .with_media(media)
+            .with_taps(taps)
+            .with_drop_prefix(drop_prefix);
+        if let Some(p) = pad_to {
+            spec = spec.with_pad_to(p);
+        }
+        let encoded = req.encode_text("vl_encoder", &spec).await?;
+        on_after_encode();
+        let downstream = req
+            .compute(&encoded.hidden, |ops, h| {
+                ops.slot("dit")?.linear("cond_proj", h, 16)
+            })
+            .await?;
+
+        let (hidden_f32, mask_u8) = if with_readback {
+            let h = req.readback(&encoded.hidden).await?.to_f32()?;
+            let m = match encoded.mask.as_ref() {
+                Some(t) => req.readback(t).await?.bytes().to_vec(),
+                None => Vec::new(),
+            };
+            (h, m)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        Ok(VlEncodeDump {
+            hidden_shape: encoded.hidden.shape().to_vec(),
+            _layer_shapes: encoded.layers.iter().map(|t| t.shape().to_vec()).collect(),
+            hidden_f32,
+            _downstream_shape: downstream.shape().to_vec(),
+            mask_u8,
+            token_count: encoded.meta.token_count,
+        })
+    }
+
+    pub(super) async fn vl_pilot_presets_smoke(
+        req: &mut Request<'_>,
+        img: &Image,
+        num_layers: u32,
+    ) -> Result<(Vec<usize>, Vec<usize>, Vec<usize>)> {
+        let media = [Media::Image(img.clone())];
+        // 1. Qwen-Image 2.1: ordered ref image + system prompt + drop_prefix + pre-final-norm tap
+        let qi2_spec = qwen3_vl::qwen_image_2_encode(
+            "A cinematic sunrise over alpine glaciers.",
+            &media,
+            Some("Describe the scene cleanly."),
+            4,
+            num_layers,
+        );
+        let qi2 = req.encode_text("vl_encoder", &qi2_spec).await?;
+
+        // 2. FLUX.3 Klein style: multi-layer intermediate taps concatenated + padded chunk
+        let klein_taps = Taps::new(
+            (4u32..=num_layers.min(32))
+                .step_by(4)
+                .map(qwen3_vl::hf_hidden_state_to_tap)
+                .collect(),
+            LayerPack::Concat,
+        );
+        let klein_spec = TextEncode::raw(&qwen3_vl::MODEL, "Studio portrait in warm rim light.")
+            .with_taps(klein_taps)
+            .with_special(false, true)
+            .with_pad_to(32);
+        let klein = req.encode_text("vl_encoder", &klein_spec).await?;
+
+        // 3. P-H3-Image / MiniMax-H3 style: mixed intermediate BlockOut + FinalNorm + ordered ref
+        let ph3_taps = Taps::new(
+            vec![
+                Tap::BlockOut(num_layers / 4),
+                Tap::BlockOut(num_layers / 2),
+                Tap::BlockOut((num_layers * 3) / 4),
+                Tap::FinalNorm,
+            ],
+            LayerPack::Concat,
+        );
+        let ph3_spec = TextEncode::raw(&qwen3_vl::MODEL, "Reference subject walking through rain.")
+            .with_media(&media)
+            .with_taps(ph3_taps)
+            .with_special(false, true);
+        let ph3 = req.encode_text("vl_encoder", &ph3_spec).await?;
+
+        Ok((
+            qi2.hidden.shape().to_vec(),
+            klein.hidden.shape().to_vec(),
+            ph3.hidden.shape().to_vec(),
+        ))
+    }
+
+    pub(super) async fn qwen35_interleaved_two_chats(
+        req: &mut Request<'_>,
+        prompt_a: &str,
+        turn2_a: &str,
+        prompt_b: &str,
+        turn2_b: &str,
+    ) -> Result<(Vec<u32>, Vec<u32>)> {
+        let opts = GenerateOptions {
+            sampling: Sampling::Greedy,
+            max_tokens: 4,
+            draft: DraftPolicy::Off,
+            ..GenerateOptions::default()
+        };
+        let mut sa = req.session("qwen35");
+        let mut sb = req.session("qwen35");
+
+        let ta1 = req.tokenize("qwen35", prompt_a, &TokenizeOpts::default())?;
+        let tb1 = req.tokenize("qwen35", prompt_b, &TokenizeOpts::default())?;
+        let out_a1 = req.generate(&mut sa, &ta1, &qwen3_5::MODEL, &opts).await?;
+        let out_b1 = req.generate(&mut sb, &tb1, &qwen3_5::MODEL, &opts).await?;
+
+        let ta2_ext = req.tokenize("qwen35", turn2_a, &TokenizeOpts::default())?;
+        let tb2_ext = req.tokenize("qwen35", turn2_b, &TokenizeOpts::default())?;
+        let mut ta2 = ta1;
+        ta2.extend(&Tokens::from_ids(&out_a1.tokens))?;
+        ta2.extend(&ta2_ext)?;
+        let mut tb2 = tb1;
+        tb2.extend(&Tokens::from_ids(&out_b1.tokens))?;
+        tb2.extend(&tb2_ext)?;
+
+        let out_a2 = req.generate(&mut sa, &ta2, &qwen3_5::MODEL, &opts).await?;
+        let out_b2 = req.generate(&mut sb, &tb2, &qwen3_5::MODEL, &opts).await?;
+
+        let mut all_a = out_a1.tokens;
+        all_a.extend_from_slice(&out_a2.tokens);
+        let mut all_b = out_b1.tokens;
+        all_b.extend_from_slice(&out_b2.tokens);
+        Ok((all_a, all_b))
+    }
+
+    pub(super) async fn vl_multimodal_generate(
+        req: &mut Request<'_>,
+        prompt: &str,
+        img: Image,
+        max_tokens: u32,
+    ) -> Result<Generated> {
+        let media = Media::Image(img);
+        let parts = [UserPart::Media(&media), UserPart::Text(prompt)];
+        let turns = [Turn::User(&parts)];
+        let chat = Chat {
+            turns: &turns,
+            generation_prompt: true,
+            reasoning: Reasoning::Off,
+            tools: None,
+        };
+        let toks = req.template("vl_llm", &qwen3_vl::MODEL, &chat)?;
+        let mut s = req.session("vl_llm");
+        req.generate(
+            &mut s,
+            &toks,
+            &qwen3_vl::MODEL,
+            &GenerateOptions {
+                sampling: Sampling::Greedy,
+                max_tokens,
+                ..GenerateOptions::default()
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn qwen35_generate(
+        req: &mut Request<'_>,
+        prompt: &str,
+        opts: &GenerateOptions,
+        reusable: bool,
+        diagnostic_rounds: Option<Vec<Vec<u32>>>,
+    ) -> Result<(Vec<u32>, Generated, usize, usize)> {
+        let toks = req.tokenize("qwen35", prompt, &TokenizeOpts::default())?;
+        let prompt_ids = toks.ids().to_vec();
+        let mut s = if reusable {
+            req.session("qwen35").reusable()
+        } else {
+            req.session("qwen35")
+        };
+        if let Some(rounds) = diagnostic_rounds {
+            s = s.with_diagnostic_draft_rounds(rounds);
+        }
+        let out = req.generate(&mut s, &toks, &qwen3_5::MODEL, opts).await?;
+        Ok((prompt_ids, out, s.tokens().len(), s.consumed()))
+    }
+
+    pub(super) async fn qwen35_prefill_hidden_tap(
+        req: &mut Request<'_>,
+        prompt: &str,
+    ) -> Result<(Vec<u32>, Vec<usize>, Vec<f32>)> {
+        let toks = req.tokenize("qwen35", prompt, &TokenizeOpts::default())?;
+        let prompt_ids = toks.ids().to_vec();
+        let spec = TextEncode::raw(&qwen3_5::MODEL, prompt)
+            .with_special(false, false)
+            .with_taps(Taps::single(Tap::FinalNorm));
+        let enc = req.encode_text("qwen35", &spec).await?;
+        let shape = enc.hidden.shape().to_vec();
+        let vals = req.readback(&enc.hidden).await?.to_f32()?;
+        Ok((prompt_ids, shape, vals))
+    }
+
+    pub(super) async fn qwen35_fork_test(
+        req: &mut Request<'_>,
+        shared_text: &str,
+        branch_a: &str,
+        branch_b: &str,
+    ) -> Result<(Generated, Generated)> {
+        let shared = req.tokenize("qwen35", shared_text, &TokenizeOpts::default())?;
+        let ext_a = req.tokenize("qwen35", branch_a, &TokenizeOpts::default())?;
+        let ext_b = req.tokenize("qwen35", branch_b, &TokenizeOpts::default())?;
+        let opts_1 = GenerateOptions {
+            sampling: Sampling::Greedy,
+            max_tokens: 1,
+            ..GenerateOptions::default()
+        };
+        let opts_4 = GenerateOptions {
+            sampling: Sampling::Greedy,
+            max_tokens: 4,
+            ..GenerateOptions::default()
+        };
+        let mut parent = req.session("qwen35");
+        let _ = req
+            .generate(&mut parent, &shared, &qwen3_5::MODEL, &opts_1)
+            .await?;
+        let mut child = parent.fork()?;
+
+        let mut pa = shared.clone();
+        pa.extend(&ext_a)?;
+        let _ = req
+            .generate(&mut parent, &pa, &qwen3_5::MODEL, &opts_4)
+            .await?;
+
+        let mut pb = shared.clone();
+        pb.extend(&ext_b)?;
+        let child_out = req
+            .generate(&mut child, &pb, &qwen3_5::MODEL, &opts_4)
+            .await?;
+
+        let mut oracle = req.session("qwen35");
+        let _ = req
+            .generate(&mut oracle, &shared, &qwen3_5::MODEL, &opts_1)
+            .await?;
+        let oracle_out = req
+            .generate(&mut oracle, &pb, &qwen3_5::MODEL, &opts_4)
+            .await?;
+        Ok((child_out, oracle_out))
+    }
+
+    pub(super) async fn qwen3_decode_bench_run(
+        req: &mut Request<'_>,
+        prompt: &str,
+        max_tokens: u32,
+        warmup_tokens: u32,
+    ) -> Result<(Vec<u32>, Generated, f64)> {
+        let user_parts = [UserPart::Text(prompt)];
+        let turns = [
+            Turn::System("You are a concise, precise technical assistant."),
+            Turn::User(&user_parts),
+        ];
+        let chat = Chat {
+            turns: &turns,
+            generation_prompt: true,
+            reasoning: Reasoning::Off,
+            tools: None,
+        };
+        let toks = req.template("llm", &qwen3::MODEL, &chat)?;
+        let prompt_ids = toks.ids().to_vec();
+
+        // Warmup session (captures single-token decode CUDA Graph when enabled).
+        if warmup_tokens > 0 {
+            let mut s_warm = req.session("llm");
+            let _ = req
+                .generate(
+                    &mut s_warm,
+                    &toks,
+                    &qwen3::MODEL,
+                    &GenerateOptions {
+                        sampling: Sampling::Greedy,
+                        max_tokens: warmup_tokens,
+                        ..GenerateOptions::default()
+                    },
+                )
+                .await?;
+        }
+
+        // Timed run: prefill first token, then time pure decode continuation!
+        let mut s = req.session("llm");
+        let first = req
+            .generate(
+                &mut s,
+                &toks,
+                &qwen3::MODEL,
+                &GenerateOptions {
+                    sampling: Sampling::Greedy,
+                    max_tokens: 1,
+                    ..GenerateOptions::default()
+                },
+            )
+            .await?;
+        let mut all_ids = first.tokens.clone();
+        let decode_rem = max_tokens.saturating_sub(1);
+        let t0 = std::time::Instant::now();
+        let cont = if decode_rem > 0 {
+            let mut cont_ids = prompt_ids.clone();
+            cont_ids.extend_from_slice(&first.tokens);
+            let cont_toks = Tokens::from_ids(&cont_ids);
+            req.generate(
+                &mut s,
+                &cont_toks,
+                &qwen3::MODEL,
+                &GenerateOptions {
+                    sampling: Sampling::Greedy,
+                    max_tokens: decode_rem,
+                    ..GenerateOptions::default()
+                },
+            )
+            .await?
+        } else {
+            first.clone()
+        };
+        let elapsed_s = t0.elapsed().as_secs_f64();
+        if decode_rem > 0 {
+            all_ids.extend_from_slice(&cont.tokens);
+        }
+        let mut combined = cont;
+        combined.tokens = all_ids;
+        Ok((prompt_ids, combined, elapsed_s))
+    }
+}
+
+// ============================================================================
+// CLI & Infrastructure Helpers
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct CliArgs {
+    cuda: bool,
+    qwen3_vl_dir: Option<PathBuf>,
+    qwen3_5_dir: Option<PathBuf>,
+    qwen3_dir: Option<PathBuf>,
+    dump_dir: Option<PathBuf>,
+    out_json: Option<PathBuf>,
+    decode_tokens: u32,
+    vram_cap_gib: Option<f64>,
+}
+
+fn parse_cli() -> Result<CliArgs, String> {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let mut cuda = false;
+    let mut qwen3_vl_dir = None;
+    let mut qwen3_5_dir = None;
+    let mut qwen3_dir = None;
+    let mut dump_dir = None;
+    let mut out_json = None;
+    let mut decode_tokens: u32 = 64;
+    let mut vram_cap_gib = None;
+
+    let mut i = 0usize;
+    let next = |raw: &[String], idx: &mut usize, flag: &str| -> Result<String, String> {
+        *idx += 1;
+        raw.get(*idx)
+            .cloned()
+            .ok_or_else(|| format!("{flag} requires a value"))
+    };
+    while i < raw.len() {
+        match raw[i].as_str() {
+            "--cuda" => cuda = true,
+            "--qwen3-vl-dir" => qwen3_vl_dir = Some(PathBuf::from(next(&raw, &mut i, "--qwen3-vl-dir")?)),
+            "--qwen3-5-dir" => qwen3_5_dir = Some(PathBuf::from(next(&raw, &mut i, "--qwen3-5-dir")?)),
+            "--qwen3-dir" => qwen3_dir = Some(PathBuf::from(next(&raw, &mut i, "--qwen3-dir")?)),
+            "--dump-dir" => dump_dir = Some(PathBuf::from(next(&raw, &mut i, "--dump-dir")?)),
+            "--out-json" => out_json = Some(PathBuf::from(next(&raw, &mut i, "--out-json")?)),
+            "--decode-tokens" => {
+                decode_tokens = next(&raw, &mut i, "--decode-tokens")?
+                    .parse()
+                    .map_err(|e| format!("invalid --decode-tokens: {e}"))?;
+            }
+            "--vram-cap-gib" => {
+                vram_cap_gib = Some(
+                    next(&raw, &mut i, "--vram-cap-gib")?
+                        .parse()
+                        .map_err(|e| format!("invalid --vram-cap-gib: {e}"))?,
+                );
+            }
+            "--help" | "-h" => {
+                eprintln!(
+                    "Usage: cr445_m2_m3_gpu_qual [--cuda] [--qwen3-vl-dir <dir>] [--qwen3-5-dir <dir>] [--qwen3-dir <dir>] [--dump-dir <dir>] [--out-json <path>] [--decode-tokens <N>] [--vram-cap-gib <f64>]"
+                );
+                std::process::exit(0);
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+        i += 1;
+    }
+    if qwen3_vl_dir.is_none() && qwen3_5_dir.is_none() && qwen3_dir.is_none() {
+        return Err("provide at least one of --qwen3-vl-dir, --qwen3-5-dir, or --qwen3-dir".into());
+    }
+    Ok(CliArgs {
+        cuda,
+        qwen3_vl_dir,
+        qwen3_5_dir,
+        qwen3_dir,
+        dump_dir,
+        out_json,
+        decode_tokens,
+        vram_cap_gib,
+    })
+}
+
+struct ThreadWake(std::thread::Thread);
+impl Wake for ThreadWake {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+fn block_on<F: IntoFuture>(fut: F) -> F::Output {
+    let waker = Waker::from(Arc::new(ThreadWake(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = pin!(fut.into_future());
+    loop {
+        if let Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
+            return v;
+        }
+        std::thread::park();
+    }
+}
+
+fn open_engine(require_cuda: bool) -> Result<(Arc<Engine>, bool), String> {
+    if require_cuda {
+        #[cfg(feature = "cuda")]
+        {
+            let eng = Engine::cuda(EngineConfig::default())
+                .map_err(|e| format!("--cuda requested and Engine::cuda failed: {e}"))?;
+            return Ok((eng, true));
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            return Err("--cuda requested but built without --features cuda".into());
+        }
+    }
+    Ok((Engine::cpu(SmArch::Sm120), false))
+}
+
+fn build_session(
+    engine: &Arc<Engine>,
+    is_cuda: bool,
+    enable_cuda_graphs: bool,
+    store: Arc<CheckpointWeightStore>,
+    budget: HardwareBudget,
+) -> Result<AuthorSession, String> {
+    let spec = RequestSpec::new(1, OperationId::new("strassen-llm", "cr445-m2-m3-qual"), budget);
+    let cfg = LiveBackendConfig {
+        enable_cuda_graphs,
+        ..LiveBackendConfig::default()
+    };
+    let backend = if is_cuda {
+        CudaExecBackend::with_config_cuda(Arc::clone(engine), cfg)
+            .map_err(|e| format!("CUDA backend init failed: {e}"))?
+    } else {
+        CudaExecBackend::with_config(Arc::clone(engine), cfg)
+    };
+    let mut session = AuthorSession::with_backend(backend, spec);
+    session.rebind_weights(store);
+    Ok(session)
+}
+
+fn load_hf_tokenizer(dir: &Path) -> Result<Tokenizer, String> {
+    let tok_bytes = std::fs::read(dir.join("tokenizer.json"))
+        .map_err(|e| format!("read {}/tokenizer.json: {e}", dir.display()))?;
+    let mut tok = Tokenizer::from_hf_tokenizer_json(&tok_bytes)
+        .map_err(|e| format!("parse tokenizer.json: {e}"))?;
+    if let Ok(cfg_bytes) = std::fs::read(dir.join("tokenizer_config.json"))
+        && let Ok(updated) = tok.clone().with_hf_tokenizer_config_json(&cfg_bytes)
+    {
+        tok = updated;
+    }
+    Ok(tok)
+}
+
+fn sample_nvml_process_bytes(engine: &Engine) -> Option<u64> {
+    #[cfg(feature = "cuda")]
+    if engine.is_cuda() {
+        return varena::nvml_process_used_bytes(engine.device_ordinal(), std::process::id());
+    }
+    #[cfg(not(feature = "cuda"))]
+    let _ = engine;
+    None
+}
+
+fn write_f32_bin(path: &Path, vals: &[f32]) -> Result<(), String> {
+    let mut bytes = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    std::fs::write(path, &bytes).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+fn make_smooth_rgb(w: u32, h: u32, variant: u8) -> Vec<u8> {
+    let mut out = Vec::with_capacity((w * h * 3) as usize);
+    let wf = (w.saturating_sub(1)).max(1) as f32;
+    let hf = (h.saturating_sub(1)).max(1) as f32;
+    for y in 0..h {
+        let yf = (y as f32) / hf;
+        for x in 0..w {
+            let xf = (x as f32) / wf;
+            let (r, g, b) = if variant == 0 {
+                // Warm sunset sky over deep blue lake (smooth, zero modulo wrap)
+                (
+                    (230.0 * (1.0 - 0.55 * yf) + 20.0 * xf).clamp(0.0, 255.0) as u8,
+                    (110.0 * (1.0 - 0.4 * yf) + 90.0 * (1.0 - (xf - 0.5).abs() * 2.0)).clamp(0.0, 255.0) as u8,
+                    (60.0 + 180.0 * yf).clamp(0.0, 255.0) as u8,
+                )
+            } else {
+                // Cool emerald forest gradient (smooth, distinct palette from variant 0)
+                (
+                    (35.0 + 70.0 * xf).clamp(0.0, 255.0) as u8,
+                    (195.0 - 85.0 * yf + 35.0 * xf).clamp(0.0, 255.0) as u8,
+                    (170.0 * (1.0 - 0.6 * xf) + 45.0 * yf).clamp(0.0, 255.0) as u8,
+                )
+            };
+            out.push(r);
+            out.push(g);
+            out.push(b);
+        }
+    }
+    out
+}
+
+fn detect_git_sha() -> String {
+    std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_else(|| "unknown".into())
+}
+
+fn query_gpu_info() -> (String, String, Option<u64>) {
+    if let Ok(out) = std::process::Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=name,driver_version,memory.total",
+            "--format=csv,noheader,nounits",
+            "-i",
+            "0",
+        ])
+        .output()
+        && out.status.success()
+    {
+        let line = String::from_utf8_lossy(&out.stdout);
+        let parts: Vec<&str> = line.trim().split(',').map(str::trim).collect();
+        if parts.len() >= 3 {
+            return (
+                parts[0].to_owned(),
+                parts[1].to_owned(),
+                parts[2].parse().ok(),
+            );
+        }
+    }
+    ("unknown".into(), "unknown".into(), None)
+}
+
+fn resolve_budget(is_cuda: bool, total_vram_mib: Option<u64>, cap_gib: Option<f64>) -> HardwareBudget {
+    if let Some(gib) = cap_gib {
+        let cap = (gib * 1024.0 * 1024.0 * 1024.0) as u64;
+        return HardwareBudget {
+            usable_vram_bytes: cap,
+            vram_cap_bytes: Some(cap),
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+    }
+    let usable = if is_cuda {
+        let total = total_vram_mib.unwrap_or(24 * 1024) * 1024 * 1024;
+        (total * 85) / 100
+    } else {
+        8 * 1024 * 1024 * 1024
+    };
+    HardwareBudget {
+        usable_vram_bytes: usable,
+        vram_cap_bytes: None,
+        pcie_h2d_gbps: 25.0,
+        steps: 1,
+        block_compute_ms_hint: 1.0,
+    }
+}
+
+// ============================================================================
+// Suite 1: Qwen3-VL Real Checkpoint Qualification
+// ============================================================================
+
+fn run_qwen3_vl_suite(
+    engine: &Arc<Engine>,
+    is_cuda: bool,
+    budget: HardwareBudget,
+    dir: &Path,
+    dump_dir: Option<&Path>,
+) -> serde_json::Value {
+    let t0 = Instant::now();
+    let cfg_bytes = match std::fs::read(dir.join("config.json")) {
+        Ok(b) => b,
+        Err(e) => return serde_json::json!({"suite": "qwen3_vl", "status": "failed", "error": format!("read config.json: {e}")}),
+    };
+    let cfg = match Qwen3VlConfig::from_hf_config_json(&cfg_bytes) {
+        Ok(c) => c,
+        Err(e) => return serde_json::json!({"suite": "qwen3_vl", "status": "failed", "error": format!("parse config.json: {e}")}),
+    };
+    let tok = match load_hf_tokenizer(dir) {
+        Ok(t) => t,
+        Err(e) => return serde_json::json!({"suite": "qwen3_vl", "status": "failed", "error": e}),
+    };
+
+    let store = Arc::new(CheckpointWeightStore::new());
+    let enc_opts = SafetensorsMountOptions::new()
+        .with_hf_llm_aliases()
+        .without_lm_head();
+    if let Err(e) = store.mount_safetensors_dir("vl_encoder", dir, enc_opts) {
+        return serde_json::json!({"suite": "qwen3_vl", "status": "failed", "error": format!("mount vl_encoder: {e}")});
+    }
+    let llm_opts = SafetensorsMountOptions::new().with_hf_llm_aliases();
+    if let Err(e) = store.mount_safetensors_dir("vl_llm", dir, llm_opts) {
+        return serde_json::json!({"suite": "qwen3_vl", "status": "failed", "error": format!("mount vl_llm: {e}")});
+    }
+
+    // Synthetic downstream DiT linear projection (`2 * hidden_size` for 2 concatenated mixed taps).
+    let cond_w: Vec<f32> = (0..16 * cfg.hidden_size * 2)
+        .map(|i| (((i * 37 + 11) % 97) as f32 - 48.0) * 0.01)
+        .collect();
+    if let Err(e) = store.insert_bf16("dit", "cond_proj.weight", [16, cfg.hidden_size * 2], &cond_w) {
+        return serde_json::json!({"suite": "qwen3_vl", "status": "failed", "error": format!("insert dit weight: {e}")});
+    }
+
+    let artifacts = Arc::new(Mutex::new(ArtifactStore::new()));
+    // Image A: 256x256 (zero-resize exact multiple of 32 >= min_pixels);
+    // Image B: 128x128 (exercises smart_resize upscaling 128x128 -> 256x256 + PIL-matched bicubic).
+    let rgb_a = make_smooth_rgb(256, 256, 0);
+    let rgb_b = make_smooth_rgb(128, 128, 1);
+    let img_a = artifacts
+        .lock()
+        .unwrap()
+        .register_image_rgb8(256, 256, rgb_a.clone())
+        .unwrap();
+    let img_b = artifacts
+        .lock()
+        .unwrap()
+        .register_image_rgb8(128, 128, rgb_b.clone())
+        .unwrap();
+
+    if let Some(dd) = dump_dir {
+        let _ = std::fs::create_dir_all(dd);
+        let _ = std::fs::write(dd.join("qwen3_vl_img_a_256x256.rgb"), &rgb_a);
+        let _ = std::fs::write(dd.join("qwen3_vl_img_b_128x128.rgb"), &rgb_b);
+    }
+
+    let mut session = match build_session(engine, is_cuda, false, Arc::clone(&store), budget) {
+        Ok(s) => s,
+        Err(e) => return serde_json::json!({"suite": "qwen3_vl", "status": "failed", "error": e}),
+    };
+    let mut host = SessionRequestHost::new(&mut session)
+        .with_resolver(store.as_ref())
+        .with_artifact_store(Arc::clone(&artifacts))
+        .with_slot_config("vl_encoder", &cfg)
+        .unwrap()
+        .with_slot_config("vl_llm", &cfg)
+        .unwrap()
+        .with_tokenizer("vl_encoder", tok.clone())
+        .with_tokenizer("vl_llm", tok);
+
+    let mid_layer = (cfg.layers / 2) as u32;
+    let mixed_taps = strassen::prelude::Taps::new(
+        vec![
+            strassen::prelude::Tap::BlockOut(mid_layer),
+            strassen::prelude::Tap::FinalNorm,
+        ],
+        strassen::prelude::LayerPack::Concat,
+    );
+
+    // 1A. On-device 0 B D2H check between encode_text and downstream req.compute!
+    let mut d2h_after_encode_ok = false;
+    let mut d2h_during_downstream: u64 = 0;
+    let res_on_device = with_request(&mut host, |req| {
+        block_on(user_pkg::vl_encode_and_consume(
+            req,
+            "Describe the alpine lake scene.",
+            &[Media::Image(img_a.clone())],
+            mixed_taps.clone(),
+            0,
+            None,
+            false,
+            || {},
+        ))
+    });
+    if res_on_device.is_ok() {
+        let totals = host.transfer_totals();
+        d2h_during_downstream = totals.readback_bytes + totals.graph_d2h_bytes;
+        d2h_after_encode_ok = d2h_during_downstream == 0;
+    }
+
+    // 1B. Full readback suite: 0 refs, 1 ref, 2 refs [A, B], swapped [B, A], padded chunk, multimodal generate!
+    let res = with_request(&mut host, |req| {
+        let r0 = block_on(user_pkg::vl_encode_and_consume(
+            req,
+            "A sunlit alpine lake surrounded by snow-capped granite peaks.",
+            &[],
+            mixed_taps.clone(),
+            0,
+            Some(32),
+            true,
+            || {},
+        ))?;
+        let r1 = block_on(user_pkg::vl_encode_and_consume(
+            req,
+            "Describe this image concisely.",
+            &[Media::Image(img_a.clone())],
+            mixed_taps.clone(),
+            0,
+            None,
+            true,
+            || {},
+        ))?;
+        let r2_ab = block_on(user_pkg::vl_encode_and_consume(
+            req,
+            "Compare the two reference images.",
+            &[Media::Image(img_a.clone()), Media::Image(img_b.clone())],
+            mixed_taps.clone(),
+            0,
+            None,
+            true,
+            || {},
+        ))?;
+        let r2_ba = block_on(user_pkg::vl_encode_and_consume(
+            req,
+            "Compare the two reference images.",
+            &[Media::Image(img_b.clone()), Media::Image(img_a.clone())],
+            mixed_taps.clone(),
+            0,
+            None,
+            true,
+            || {},
+        ))?;
+        let pilot_shapes = block_on(user_pkg::vl_pilot_presets_smoke(
+            req,
+            &img_a,
+            cfg.layers as u32,
+        ))?;
+        let gen_out = block_on(user_pkg::vl_multimodal_generate(
+            req,
+            "What colors dominate this image? Answer in one short sentence.",
+            img_a.clone(),
+            24,
+        ))?;
+        Ok::<_, strassen::author::AuthorError>((r0, r1, r2_ab, r2_ba, pilot_shapes, gen_out))
+    });
+
+    match res {
+        Ok((r0, r1, r2_ab, r2_ba, (qi2_shape, klein_shape, ph3_shape), gen_out)) => {
+            let finite_ok = r0.hidden_f32.iter().all(|v| v.is_finite())
+                && r1.hidden_f32.iter().all(|v| v.is_finite())
+                && r2_ab.hidden_f32.iter().all(|v| v.is_finite())
+                && r2_ba.hidden_f32.iter().all(|v| v.is_finite());
+            let swapped_diff: f32 = r2_ab
+                .hidden_f32
+                .iter()
+                .zip(r2_ba.hidden_f32.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            let pad_tail_zero = r0.mask_u8.last().copied() == Some(0);
+
+            if let Some(dd) = dump_dir {
+                let _ = write_f32_bin(&dd.join("qwen3_vl_0ref_mixed.bin"), &r0.hidden_f32);
+                let _ = write_f32_bin(&dd.join("qwen3_vl_1ref_mixed.bin"), &r1.hidden_f32);
+                let _ = write_f32_bin(&dd.join("qwen3_vl_2ref_ab_mixed.bin"), &r2_ab.hidden_f32);
+                let _ = write_f32_bin(&dd.join("qwen3_vl_2ref_ba_mixed.bin"), &r2_ba.hidden_f32);
+            }
+
+            let r0_valid_unpadded = if r0.mask_u8.is_empty() {
+                r0.token_count
+            } else {
+                r0.mask_u8.iter().filter(|&&b| b != 0).count()
+            };
+            let pilots_ok = qi2_shape.last() == Some(&cfg.hidden_size)
+                && klein_shape.last() == Some(&(cfg.hidden_size * ((cfg.layers.min(32)) / 4)))
+                && ph3_shape.last() == Some(&(cfg.hidden_size * 4));
+            let passed = finite_ok
+                && swapped_diff > 1e-3
+                && pad_tail_zero
+                && d2h_after_encode_ok
+                && pilots_ok
+                && !gen_out.tokens.is_empty();
+            serde_json::json!({
+                "suite": "qwen3_vl",
+                "status": if passed { "passed" } else { "failed" },
+                "checkpoint_dir": dir.display().to_string(),
+                "elapsed_s": t0.elapsed().as_secs_f64(),
+                "mid_layer": mid_layer,
+                "zero_d2h_between_encode_and_compute": d2h_after_encode_ok,
+                "d2h_bytes_on_device_pass": d2h_during_downstream,
+                "finite_ok": finite_ok,
+                "pad_tail_mask_zero": pad_tail_zero,
+                "r0_shape": r0.hidden_shape,
+                "r0_valid_tokens": r0_valid_unpadded,
+                "r1_shape": r1.hidden_shape,
+                "r1_valid_tokens": r1.token_count,
+                "r2_ab_shape": r2_ab.hidden_shape,
+                "swapped_ref_max_abs_diff": swapped_diff,
+                "pilot_preset_shapes": {
+                    "qwen_image_2": qi2_shape,
+                    "flux3_klein": klein_shape,
+                    "p_h3_image": ph3_shape,
+                    "all_ok": pilots_ok,
+                },
+                "multimodal_gen_tokens": gen_out.tokens,
+                "multimodal_gen_text": gen_out.text,
+                "nvml_process_bytes": sample_nvml_process_bytes(engine),
+            })
+        }
+        Err(e) => serde_json::json!({
+            "suite": "qwen3_vl",
+            "status": "failed",
+            "error": e.to_string(),
+        }),
+    }
+}
+
+// ============================================================================
+// Suite 2: Qwen3.5 Real Checkpoint Qualification + ShiftedOwnKv Speculative Conformance
+// ============================================================================
+
+fn run_qwen3_5_suite(
+    engine: &Arc<Engine>,
+    is_cuda: bool,
+    budget: HardwareBudget,
+    dir: &Path,
+    dump_dir: Option<&Path>,
+) -> serde_json::Value {
+    let t0 = Instant::now();
+    let cfg_bytes = match std::fs::read(dir.join("config.json")) {
+        Ok(b) => b,
+        Err(e) => return serde_json::json!({"suite": "qwen3_5", "status": "failed", "error": format!("read config.json: {e}")}),
+    };
+    let cfg = match Qwen35Config::from_hf_config_json(&cfg_bytes) {
+        Ok(c) => c,
+        Err(e) => return serde_json::json!({"suite": "qwen3_5", "status": "failed", "error": format!("parse config.json: {e}")}),
+    };
+    let tok = match load_hf_tokenizer(dir) {
+        Ok(t) => t,
+        Err(e) => return serde_json::json!({"suite": "qwen3_5", "status": "failed", "error": e}),
+    };
+
+    let store = Arc::new(CheckpointWeightStore::new());
+    let opts = SafetensorsMountOptions::new().with_hf_llm_aliases();
+    if let Err(e) = store.mount_safetensors_dir("qwen35", dir, opts) {
+        return serde_json::json!({"suite": "qwen3_5", "status": "failed", "error": format!("mount qwen35: {e}")});
+    }
+    let has_mtp_weights = store.contains("qwen35", "mtp.eh_proj.weight")
+        || store.contains("qwen35", &format!("blk.{}.nextn.eh_proj.weight", cfg.trunk_layers));
+
+    let mut session = match build_session(engine, is_cuda, false, Arc::clone(&store), budget) {
+        Ok(s) => s,
+        Err(e) => return serde_json::json!({"suite": "qwen3_5", "status": "failed", "error": e}),
+    };
+    let mut host = SessionRequestHost::new(&mut session)
+        .with_resolver(store.as_ref())
+        .with_slot_config("qwen35", &cfg)
+        .unwrap()
+        .with_tokenizer("qwen35", tok.clone());
+
+    let prompt = "The capital of France is";
+    let res = with_request(&mut host, |req| {
+        // 2A. Prefill hidden dump for PyTorch BF16 reference (`cos > 0.999`).
+        let (tap_prompt_ids, tap_shape, tap_f32) =
+            block_on(user_pkg::qwen35_prefill_hidden_tap(req, prompt))?;
+
+        // 2B. Baseline non-speculative greedy (`DraftPolicy::Off` default).
+        let opts_off = GenerateOptions {
+            sampling: Sampling::Greedy,
+            max_tokens: 12,
+            draft: DraftPolicy::Off,
+            ..GenerateOptions::default()
+        };
+        let (prompt_ids, base_out, base_toks, base_consumed) =
+            block_on(user_pkg::qwen35_generate(req, prompt, &opts_off, true, None))?;
+
+        // 2C. Exact-cut `.reusable()` recurrent prefix hit (seed `max_tokens = 1` so `consumed == prompt.len()`).
+        let opts_seed = GenerateOptions {
+            sampling: Sampling::Greedy,
+            max_tokens: 1,
+            draft: DraftPolicy::Off,
+            ..GenerateOptions::default()
+        };
+        let _ = block_on(user_pkg::qwen35_generate(req, prompt, &opts_seed, true, None))?;
+        let ext_prompt = "The capital of France is located in";
+        let (_, reuse_out, _, _) =
+            block_on(user_pkg::qwen35_generate(req, ext_prompt, &opts_off, true, None))?;
+        let (_, fresh_ext_out, _, _) =
+            block_on(user_pkg::qwen35_generate(req, ext_prompt, &opts_off, false, None))?;
+
+        // 2D. Diagnostic `ShiftedOwnKv` match counts 0..=4 + all-accepted bonus + rollback parity!
+        let mut diag_parity = Vec::new();
+        if base_out.tokens.len() >= 6 {
+            let b = &base_out.tokens;
+            for matches in 0..=4usize {
+                let mut round = Vec::with_capacity(4);
+                for j in 0..4 {
+                    if j < matches {
+                        round.push(b[1 + j]);
+                    } else {
+                        round.push((b[1 + j] + 17) % (cfg.vocab_size as u32 - 10) + 1);
+                    }
+                }
+                let (_, diag_out, _, _) = block_on(user_pkg::qwen35_generate(
+                    req,
+                    prompt,
+                    &opts_off,
+                    false,
+                    Some(vec![round]),
+                ))?;
+                diag_parity.push((matches, diag_out.tokens == base_out.tokens));
+            }
+        }
+
+        // 2E. Optional real trained MTP draft head (`DraftPolicy::Force(3)`).
+        let mtp_real_parity = if has_mtp_weights && cfg.has_mtp_draft {
+            let opts_force = GenerateOptions {
+                sampling: Sampling::Greedy,
+                max_tokens: 12,
+                draft: DraftPolicy::Force(3),
+                ..GenerateOptions::default()
+            };
+            let (_, force_out, _, _) =
+                block_on(user_pkg::qwen35_generate(req, prompt, &opts_force, false, None))?;
+            Some(force_out.tokens == base_out.tokens)
+        } else {
+            None
+        };
+
+        // 2F. Grammar lockstep + fork isolation!
+        let paris_toks = tok.encode(" Paris");
+        let opts_gram = GenerateOptions {
+            sampling: Sampling::Greedy,
+            max_tokens: 4,
+            grammar: Some(Grammar::Tokens(paris_toks)),
+            draft: DraftPolicy::Off,
+            ..GenerateOptions::default()
+        };
+        let (_, gram_out, _, _) =
+            block_on(user_pkg::qwen35_generate(req, prompt, &opts_gram, false, None))?;
+        let (child_out, oracle_out) = block_on(user_pkg::qwen35_fork_test(
+            req,
+            "Explain mountain lakes",
+            " in summer.",
+            " in winter.",
+        ))?;
+
+        let (two_chat_unconstrained_a, two_chat_unconstrained_b) =
+            block_on(user_pkg::qwen35_interleaved_two_chats(
+                req,
+                "The capital of Japan is",
+                " and its largest port is",
+                "Water freezes at",
+                " degrees Celsius and boils at",
+            ))?;
+
+        Ok::<_, strassen::author::AuthorError>((
+            tap_prompt_ids,
+            tap_shape,
+            tap_f32,
+            prompt_ids,
+            base_out,
+            base_toks,
+            base_consumed,
+            reuse_out,
+            fresh_ext_out,
+            diag_parity,
+            mtp_real_parity,
+            gram_out,
+            child_out,
+            oracle_out,
+            two_chat_unconstrained_a,
+            two_chat_unconstrained_b,
+        ))
+    });
+
+    // Drop unconstrained session before running constrained-VRAM (4 GiB cap) interleaved 2-chat test
+    // so NVML measurement reflects ONLY the constrained session!
+    drop(host);
+    drop(session);
+
+    // 2G. Constrained-VRAM (4 GiB cap) interleaved 2-chat growth test!
+    let constrained_budget = resolve_budget(is_cuda, None, Some(4.0));
+    let constrained_two_chat = (|| -> Result<(Vec<u32>, Vec<u32>, Option<u64>), String> {
+        let mut c_session =
+            build_session(engine, is_cuda, false, Arc::clone(&store), constrained_budget)?;
+        let mut c_host = SessionRequestHost::new(&mut c_session)
+            .with_resolver(store.as_ref())
+            .with_slot_config("qwen35", &cfg)
+            .map_err(|e| e.to_string())?
+            .with_tokenizer("qwen35", tok);
+        let (ca, cb) = with_request(&mut c_host, |req| {
+            block_on(user_pkg::qwen35_interleaved_two_chats(
+                req,
+                "The capital of Japan is",
+                " and its largest port is",
+                "Water freezes at",
+                " degrees Celsius and boils at",
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+        Ok((ca, cb, sample_nvml_process_bytes(engine)))
+    })();
+
+    match res {
+        Ok((
+            tap_prompt_ids,
+            tap_shape,
+            tap_f32,
+            prompt_ids,
+            base_out,
+            base_toks,
+            base_consumed,
+            reuse_out,
+            fresh_ext_out,
+            diag_parity,
+            mtp_real_parity,
+            gram_out,
+            child_out,
+            oracle_out,
+            two_chat_unconstrained_a,
+            two_chat_unconstrained_b,
+        )) => {
+            if let Some(dd) = dump_dir {
+                let _ = std::fs::create_dir_all(dd);
+                let _ = write_f32_bin(&dd.join("qwen3_5_prefill_final_norm.bin"), &tap_f32);
+            }
+            let finite_ok = tap_f32.iter().all(|v| v.is_finite());
+            let all_diag_ok = !diag_parity.is_empty() && diag_parity.iter().all(|&(_, ok)| ok);
+            let reuse_ok = reuse_out.tokens == fresh_ext_out.tokens && reuse_out.usage.cached > 0;
+            let fork_ok = child_out.tokens == oracle_out.tokens;
+            let gram_ok = gram_out.text.contains("Paris");
+            let mtp_ok = mtp_real_parity.unwrap_or(true);
+            let (constrained_ok, constrained_nvml) = match constrained_two_chat {
+                Ok((ca, cb, nv)) => (
+                    ca == two_chat_unconstrained_a && cb == two_chat_unconstrained_b && ca.len() == 8 && cb.len() == 8,
+                    nv,
+                ),
+                Err(_) => (false, None),
+            };
+            let passed = finite_ok
+                && all_diag_ok
+                && reuse_ok
+                && fork_ok
+                && gram_ok
+                && mtp_ok
+                && constrained_ok
+                && base_toks == base_consumed + 1;
+            serde_json::json!({
+                "suite": "qwen3_5",
+                "status": if passed { "passed" } else { "failed" },
+                "checkpoint_dir": dir.display().to_string(),
+                "elapsed_s": t0.elapsed().as_secs_f64(),
+                "has_mtp_weights": has_mtp_weights,
+                "finite_ok": finite_ok,
+                "tap_prompt_ids": tap_prompt_ids,
+                "tap_shape": tap_shape,
+                "prompt_ids": prompt_ids,
+                "base_tokens": base_out.tokens,
+                "base_text": base_out.text,
+                "reuse_cached_tokens": reuse_out.usage.cached,
+                "reuse_parity_ok": reuse_ok,
+                "diagnostic_shifted_own_kv_0_to_4_parity": diag_parity,
+                "real_mtp_force_parity": mtp_real_parity,
+                "grammar_text": gram_out.text,
+                "grammar_ok": gram_ok,
+                "fork_parity_ok": fork_ok,
+                "constrained_vram_4gib_two_chat_parity_ok": constrained_ok,
+                "constrained_vram_nvml_bytes": constrained_nvml,
+                "nvml_process_bytes": sample_nvml_process_bytes(engine),
+            })
+        }
+        Err(e) => serde_json::json!({
+            "suite": "qwen3_5",
+            "status": "failed",
+            "error": e.to_string(),
+        }),
+    }
+}
+
+// ============================================================================
+// Suite 3: Qwen3 Capture-Safe Single-Token CUDA-Graph Decode Benchmark
+// ============================================================================
+
+fn run_qwen3_graph_bench_suite(
+    engine: &Arc<Engine>,
+    is_cuda: bool,
+    budget: HardwareBudget,
+    dir: &Path,
+    decode_tokens: u32,
+) -> serde_json::Value {
+    let cfg_bytes = match std::fs::read(dir.join("config.json")) {
+        Ok(b) => b,
+        Err(e) => return serde_json::json!({"suite": "qwen3_cuda_graph_decode", "status": "failed", "error": format!("read config.json: {e}")}),
+    };
+    let cfg = match Qwen3Config::from_hf_config_json(&cfg_bytes) {
+        Ok(c) => c,
+        Err(e) => return serde_json::json!({"suite": "qwen3_cuda_graph_decode", "status": "failed", "error": format!("parse config.json: {e}")}),
+    };
+    let tok = match load_hf_tokenizer(dir) {
+        Ok(t) => t,
+        Err(e) => return serde_json::json!({"suite": "qwen3_cuda_graph_decode", "status": "failed", "error": e}),
+    };
+    let store = Arc::new(CheckpointWeightStore::new());
+    if let Err(e) = store.mount_safetensors_dir(
+        "llm",
+        dir,
+        SafetensorsMountOptions::new().with_hf_llm_aliases(),
+    ) {
+        return serde_json::json!({"suite": "qwen3_cuda_graph_decode", "status": "failed", "error": format!("mount llm: {e}")});
+    }
+
+    let prompt = "Write a detailed six-step explanation of how alpine glacial lakes form, evolve across seasons, and sustain cold-water ecosystems.";
+
+    let run_mode = |enable_graphs: bool| -> Result<(Vec<u32>, String, f64, u64, u64, u64, Option<u64>), String> {
+        let mut session = build_session(engine, is_cuda, enable_graphs, Arc::clone(&store), budget)?;
+        let mut host = SessionRequestHost::new(&mut session)
+            .with_resolver(store.as_ref())
+            .with_slot_config("llm", &cfg)
+            .map_err(|e| e.to_string())?
+            .with_tokenizer("llm", tok.clone());
+        let (_pids, out, elapsed_s) = with_request(&mut host, |req| {
+            block_on(user_pkg::qwen3_decode_bench_run(req, prompt, decode_tokens, 8))
+        })
+        .map_err(|e| e.to_string())?;
+        let stats = host.session().stats().clone();
+        let nvml = sample_nvml_process_bytes(engine);
+        Ok((
+            out.tokens,
+            out.text,
+            elapsed_s,
+            stats.cuda_graph_captures,
+            stats.cuda_graph_replays,
+            stats.cuda_graph_fallbacks,
+            nvml,
+        ))
+    };
+
+    let eager = match run_mode(false) {
+        Ok(v) => v,
+        Err(e) => return serde_json::json!({"suite": "qwen3_cuda_graph_decode", "status": "failed", "error": format!("eager failed: {e}")}),
+    };
+    let graphed = match run_mode(true) {
+        Ok(v) => v,
+        Err(e) => return serde_json::json!({"suite": "qwen3_cuda_graph_decode", "status": "failed", "error": format!("graphed failed: {e}")}),
+    };
+
+    let bit_exact = eager.0 == graphed.0;
+    let timed_toks = eager.0.len().saturating_sub(1).max(1) as f64;
+    let eager_tok_s = timed_toks / eager.2.max(1e-9);
+    let graphed_tok_s = timed_toks / graphed.2.max(1e-9);
+    let speedup = graphed_tok_s / eager_tok_s.max(1e-9);
+    let graph_replayed = !is_cuda || graphed.4 > 0;
+    let passed = bit_exact && graph_replayed && graphed.0.len() >= 16;
+
+    serde_json::json!({
+        "suite": "qwen3_cuda_graph_decode",
+        "status": if passed { "passed" } else { "failed" },
+        "checkpoint_dir": dir.display().to_string(),
+        "decode_tokens_requested": decode_tokens,
+        "decode_tokens_generated": graphed.0.len(),
+        "bit_exact_eager_vs_graphed": bit_exact,
+        "eager": {
+            "decode_elapsed_s": eager.2,
+            "decode_tok_s": eager_tok_s,
+            "decode_ms_per_tok": (eager.2 * 1000.0) / timed_toks,
+            "nvml_process_bytes": eager.6,
+        },
+        "cuda_graphed": {
+            "decode_elapsed_s": graphed.2,
+            "decode_tok_s": graphed_tok_s,
+            "decode_ms_per_tok": (graphed.2 * 1000.0) / timed_toks,
+            "cuda_graph_captures": graphed.3,
+            "cuda_graph_replays": graphed.4,
+            "cuda_graph_fallbacks": graphed.5,
+            "nvml_process_bytes": graphed.6,
+        },
+        "graph_speedup_vs_eager": speedup,
+        "generated_token_ids": graphed.0,
+        "generated_text": graphed.1,
+    })
+}
+
+#[derive(Debug, Serialize)]
+struct Receipt {
+    schema_version: &'static str,
+    status: &'static str,
+    qualified: bool,
+    mode: &'static str,
+    git_sha: String,
+    gpu_sku: String,
+    driver_version: String,
+    total_vram_mib: Option<u64>,
+    sidecar_path: Option<String>,
+    sidecar_sha256: Option<String>,
+    suites: Vec<serde_json::Value>,
+}
+
+fn main() {
+    let cli = match parse_cli() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("argument error: {e}");
+            std::process::exit(2);
+        }
+    };
+    let (engine, is_cuda) = match open_engine(cli.cuda) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("init error: {e}");
+            std::process::exit(2);
+        }
+    };
+
+    let (gpu_sku, driver_version, total_vram_mib) = if is_cuda {
+        query_gpu_info()
+    } else {
+        ("cpu_smoke".into(), "none".into(), None)
+    };
+    let budget = resolve_budget(is_cuda, total_vram_mib, cli.vram_cap_gib);
+    let (sidecar_path, sidecar_sha256) = if let Some(id) = loaded_sidecar_identity() {
+        (Some(id.path.display().to_string()), Some(id.sha256))
+    } else if is_cuda {
+        let p = discover_sidecar_path(engine.arch());
+        let sha = p.as_deref().and_then(|pp| sha256_file(pp).ok());
+        (p.map(|pp| pp.display().to_string()), sha)
+    } else {
+        (None, None)
+    };
+
+    let mut suites = Vec::new();
+    if let Some(ref d) = cli.qwen3_vl_dir {
+        eprintln!("[cr445-m2-m3] Running Suite 1: Qwen3-VL ({})", d.display());
+        suites.push(run_qwen3_vl_suite(
+            &engine,
+            is_cuda,
+            budget,
+            d,
+            cli.dump_dir.as_deref(),
+        ));
+    }
+    if let Some(ref d) = cli.qwen3_5_dir {
+        eprintln!("[cr445-m2-m3] Running Suite 2: Qwen3.5 ({})", d.display());
+        suites.push(run_qwen3_5_suite(
+            &engine,
+            is_cuda,
+            budget,
+            d,
+            cli.dump_dir.as_deref(),
+        ));
+    }
+    if let Some(ref d) = cli.qwen3_dir {
+        eprintln!(
+            "[cr445-m2-m3] Running Suite 3: Qwen3 CUDA-Graph Decode Bench ({})",
+            d.display()
+        );
+        suites.push(run_qwen3_graph_bench_suite(
+            &engine,
+            is_cuda,
+            budget,
+            d,
+            cli.decode_tokens,
+        ));
+    }
+
+    let all_passed = !suites.is_empty()
+        && suites
+            .iter()
+            .all(|s| s.get("status").and_then(|v| v.as_str()) == Some("passed"));
+    let status = if all_passed && is_cuda {
+        "passed"
+    } else if all_passed {
+        "unqualified"
+    } else {
+        "failed"
+    };
+
+    let receipt = Receipt {
+        schema_version: "cr445.m2_m3_gpu_qual.v1",
+        status,
+        qualified: status == "passed",
+        mode: if is_cuda { "cuda" } else { "cpu_smoke" },
+        git_sha: detect_git_sha(),
+        gpu_sku,
+        driver_version,
+        total_vram_mib,
+        sidecar_path,
+        sidecar_sha256,
+        suites,
+    };
+
+    let json = serde_json::to_string_pretty(&receipt).unwrap();
+    if let Some(ref p) = cli.out_json {
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::write(p, &json).expect("write out-json");
+    }
+    println!("{json}");
+    if !all_passed {
+        std::process::exit(1);
+    }
+}
