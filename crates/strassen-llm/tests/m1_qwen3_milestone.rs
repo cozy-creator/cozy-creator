@@ -1235,3 +1235,301 @@ fn m1_zero_raw_backend_imports_in_strassen_llm_src() {
     }
     assert!(checked >= 2, "expected at least lib.rs and qwen3.rs");
 }
+
+// ============================================================================
+// Test 6: HuggingFace `config.json` + `tokenizer.json` + `tokenizer_config.json`
+//         + Safetensors Directory Loading with HF -> GGUF Aliasing & Headless Strip
+// ============================================================================
+
+#[test]
+fn m1_hf_config_tokenizer_and_safetensors_dir_end_to_end() {
+    use strassen::author::{SafetensorsMountOptions, WeightResolver};
+
+    // 1. Parse Qwen3-0.6B-style HF `config.json` (including `head_dim * heads != hidden_size`!).
+    let qwen3_06b_cfg = serde_json::json!({
+        "architectures": ["Qwen3ForCausalLM"],
+        "attention_bias": false,
+        "head_dim": 128,
+        "hidden_size": 1024,
+        "intermediate_size": 3072,
+        "num_attention_heads": 16,
+        "num_hidden_layers": 28,
+        "num_key_value_heads": 8,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 1_000_000.0,
+        "tie_word_embeddings": true,
+        "vocab_size": 151936
+    });
+    let parsed_06b =
+        Qwen3Config::from_hf_config_json(&serde_json::to_vec(&qwen3_06b_cfg).unwrap()).unwrap();
+    assert_eq!(parsed_06b.layers, 28);
+    assert_eq!(parsed_06b.hidden_size, 1024);
+    assert_eq!(parsed_06b.heads, 16);
+    assert_eq!(parsed_06b.kv_heads, 8);
+    assert_eq!(parsed_06b.head_dim, 128);
+    assert_eq!(parsed_06b.intermediate_size, 3072);
+    assert_eq!(parsed_06b.vocab_size, 151936);
+    assert!(parsed_06b.tie_word_embeddings);
+    assert!(!parsed_06b.qkv_bias);
+
+    // 2. Build a tiny real HuggingFace safetensors directory (`config.json`, `tokenizer.json`,
+    //    `tokenizer_config.json`, `model.safetensors`) with HF tensor keys and run BOTH headless
+    //    encode (with LM head stripped!) and templated chat generation through `user_pkg`!
+    let tiny_cfg_json = serde_json::json!({
+        "num_hidden_layers": 2,
+        "hidden_size": 16,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 4,
+        "intermediate_size": 32,
+        "vocab_size": 16,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 1_000_000.0,
+        "tie_word_embeddings": false,
+        "attention_bias": false
+    });
+    let cfg =
+        Qwen3Config::from_hf_config_json(&serde_json::to_vec(&tiny_cfg_json).unwrap()).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        serde_json::to_vec_pretty(&tiny_cfg_json).unwrap(),
+    )
+    .unwrap();
+
+    let tok_json = serde_json::json!({
+        "added_tokens": [
+            {"id": 0, "content": "<|endoftext|>", "special": true},
+            {"id": 1, "content": "<|im_start|>", "special": true},
+            {"id": 2, "content": "<|im_end|>", "special": true},
+            {"id": 3, "content": "<think>", "special": false},
+            {"id": 4, "content": "</think>", "special": false}
+        ],
+        "pre_tokenizer": {"type": "WhitespaceSplit"},
+        "decoder": {"type": "Plain"},
+        "model": {
+            "type": "Whitespace",
+            "vocab": {
+                "<|endoftext|>": 0,
+                "<|im_start|>": 1,
+                "<|im_end|>": 2,
+                "<think>": 3,
+                "</think>": 4,
+                "system": 5,
+                "user": 6,
+                "assistant": 7,
+                "alpine": 8,
+                "lake": 9,
+                "hello": 10,
+                "world": 11,
+                "a": 12,
+                "b": 13,
+                "c": 14,
+                "d": 15
+            },
+            "merges": []
+        }
+    });
+    let tok_cfg_json = serde_json::json!({
+        "bos_token": null,
+        "eos_token": "<|im_end|>",
+        "pad_token": "<|endoftext|>",
+        "chat_template": "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}"
+    });
+    let tok_bytes = serde_json::to_vec(&tok_json).unwrap();
+    let tok_cfg_bytes = serde_json::to_vec(&tok_cfg_json).unwrap();
+    std::fs::write(dir.path().join("tokenizer.json"), &tok_bytes).unwrap();
+    std::fs::write(dir.path().join("tokenizer_config.json"), &tok_cfg_bytes).unwrap();
+
+    // Serialize HF-named weights into `model.safetensors`.
+    let f32_to_le = |vals: &[f32]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    };
+    let h = cfg.hidden_size;
+    let q_dim = cfg.heads * cfg.head_dim;
+    let kv_dim = cfg.kv_heads * cfg.head_dim;
+    let inter = cfg.intermediate_size;
+
+    let mut header = serde_json::Map::new();
+    let mut payload = Vec::new();
+    let mut push_t = |name: String, shape: Vec<usize>, vals: &[f32]| {
+        let raw = f32_to_le(vals);
+        let start = payload.len();
+        payload.extend_from_slice(&raw);
+        let end = payload.len();
+        header.insert(
+            name,
+            serde_json::json!({
+                "dtype": "F32",
+                "shape": shape,
+                "data_offsets": [start, end],
+            }),
+        );
+    };
+
+    push_t(
+        "model.embed_tokens.weight".into(),
+        vec![cfg.vocab_size, h],
+        &det_weights(1, cfg.vocab_size * h, 0.05),
+    );
+    for i in 0..cfg.layers {
+        let s = i + 1;
+        push_t(
+            format!("model.layers.{i}.input_layernorm.weight"),
+            vec![h],
+            &vec![1.0; h],
+        );
+        push_t(
+            format!("model.layers.{i}.self_attn.q_proj.weight"),
+            vec![q_dim, h],
+            &det_weights(s * 11, q_dim * h, 0.03),
+        );
+        push_t(
+            format!("model.layers.{i}.self_attn.k_proj.weight"),
+            vec![kv_dim, h],
+            &det_weights(s * 13, kv_dim * h, 0.03),
+        );
+        push_t(
+            format!("model.layers.{i}.self_attn.v_proj.weight"),
+            vec![kv_dim, h],
+            &det_weights(s * 17, kv_dim * h, 0.03),
+        );
+        push_t(
+            format!("model.layers.{i}.self_attn.q_norm.weight"),
+            vec![cfg.head_dim],
+            &vec![1.0; cfg.head_dim],
+        );
+        push_t(
+            format!("model.layers.{i}.self_attn.k_norm.weight"),
+            vec![cfg.head_dim],
+            &vec![1.0; cfg.head_dim],
+        );
+        push_t(
+            format!("model.layers.{i}.self_attn.o_proj.weight"),
+            vec![h, q_dim],
+            &det_weights(s * 19, h * q_dim, 0.03),
+        );
+        push_t(
+            format!("model.layers.{i}.post_attention_layernorm.weight"),
+            vec![h],
+            &vec![1.0; h],
+        );
+        push_t(
+            format!("model.layers.{i}.mlp.gate_proj.weight"),
+            vec![inter, h],
+            &det_weights(s * 23, inter * h, 0.03),
+        );
+        push_t(
+            format!("model.layers.{i}.mlp.up_proj.weight"),
+            vec![inter, h],
+            &det_weights(s * 29, inter * h, 0.03),
+        );
+        push_t(
+            format!("model.layers.{i}.mlp.down_proj.weight"),
+            vec![h, inter],
+            &det_weights(s * 31, h * inter, 0.03),
+        );
+    }
+    push_t("model.norm.weight".into(), vec![h], &vec![1.0; h]);
+    let mut lm_head = det_weights(97, cfg.vocab_size * h, 0.04);
+    for eos_id in [0usize, 2usize] {
+        for d in 0..h {
+            lm_head[eos_id * h + d] = -0.35;
+        }
+    }
+    push_t("lm_head.weight".into(), vec![cfg.vocab_size, h], &lm_head);
+
+    let header_bytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+    let mut st_buf = Vec::with_capacity(8 + header_bytes.len() + payload.len());
+    st_buf.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+    st_buf.extend_from_slice(&header_bytes);
+    st_buf.extend_from_slice(&payload);
+    std::fs::write(dir.path().join("model.safetensors"), &st_buf).unwrap();
+
+    // Mount `"text_encoder"` WITHOUT LM head and `"llm"` WITH LM head from the exact same HF dir!
+    let store = Arc::new(CheckpointWeightStore::new());
+    store
+        .mount_safetensors_dir(
+            "text_encoder",
+            dir.path(),
+            SafetensorsMountOptions::new()
+                .with_hf_llm_aliases()
+                .without_lm_head(),
+        )
+        .unwrap();
+    store
+        .mount_safetensors_dir(
+            "llm",
+            dir.path(),
+            SafetensorsMountOptions::new().with_hf_llm_aliases(),
+        )
+        .unwrap();
+    store
+        .insert_f32(
+            "dit",
+            "cond_proj.weight",
+            [16, 32],
+            &det_weights(7, 16 * 32, 0.05),
+        )
+        .unwrap();
+
+    assert!(!store.contains("text_encoder", "output.weight"));
+    assert!(!store.contains("text_encoder", "lm_head.weight"));
+    assert!(store.contains("llm", "output.weight"));
+
+    let mut session = cpu_session(store, None);
+    let mut host = SessionRequestHost::new(&mut session)
+        .with_slot_config("text_encoder", &cfg)
+        .unwrap()
+        .with_slot_config("llm", &cfg)
+        .unwrap()
+        .with_hf_tokenizer_json("text_encoder", &tok_bytes, Some(&tok_cfg_bytes))
+        .unwrap()
+        .with_hf_tokenizer_dir("llm", dir.path())
+        .unwrap()
+        .with_declared_role("dit")
+        .with_capture_prefill_logits(true);
+
+    // Headless encode + downstream consume on HF-aliased weights with ZERO LM head!
+    let enc_out = with_request(&mut host, |req| {
+        block_on(user_pkg::encode_and_consume(req, "alpine lake", 0, 8, || {}))
+    })
+    .unwrap();
+    assert_eq!(enc_out.hidden_shape, vec![1, 8, 32]);
+    assert!(enc_out.padded_tail_zero);
+
+    // Templated chat generation + prefill logits capture + timing stats!
+    let opts = GenerateOptions {
+        sampling: Sampling::Greedy,
+        max_tokens: 4,
+        stream: Stream::Parts,
+        ..GenerateOptions::default()
+    };
+    let (generated, _, _, _, _) = with_request(&mut host, |req| {
+        block_on(async {
+            let parts = [UserPart::Text("alpine lake")];
+            let turns = [Turn::System("hello"), Turn::User(&parts)];
+            let chat = Chat {
+                turns: &turns,
+                generation_prompt: true,
+                reasoning: Reasoning::Default,
+                tools: None,
+            };
+            user_pkg::run_templated_chat(req, &chat, &opts).await
+        })
+    })
+    .unwrap();
+    assert_eq!(generated.tokens.len(), 4);
+    assert_eq!(
+        host.last_prefill_logits().map(|l| l.len()),
+        Some(cfg.vocab_size)
+    );
+    assert!(!host.executed_kernels().is_empty());
+    assert!(host.llm_stats().last_prefill_tokens > 0);
+    assert_eq!(host.llm_stats().last_decode_steps, 3);
+}

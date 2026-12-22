@@ -986,6 +986,12 @@ pub trait RequestHost {
     #[allow(private_interfaces)]
     fn record_llm_stat(&mut self, _event: LlmStatEvent) {}
 
+    fn should_capture_prefill_logits(&self) -> bool {
+        false
+    }
+
+    fn record_prefill_logits(&mut self, _logits: Vec<f32>) {}
+
     fn slot_tokenizer(&self, role: &str) -> AuthorResult<Tokenizer> {
         Err(AuthorError::UnknownSlot {
             slot: role.to_owned(),
@@ -3108,6 +3114,8 @@ pub struct SessionRequestHost<'a> {
     last_graph_output_backings: Vec<(u64, DeviceTensorId)>,
     transfer_totals: RequestTransferTotals,
     llm_stats: LlmRuntimeStats,
+    capture_prefill_logits: bool,
+    last_prefill_logits: Option<Vec<f32>>,
     fail_commit_slot: Arc<Mutex<Option<usize>>>,
     progress_cb: Option<ProgressFn<'a>>,
     preview_sink: Option<PreviewSinkFn<'a>>,
@@ -3139,6 +3147,8 @@ impl<'a> SessionRequestHost<'a> {
             last_graph_output_backings: Vec::new(),
             transfer_totals: RequestTransferTotals::default(),
             llm_stats: LlmRuntimeStats::default(),
+            capture_prefill_logits: false,
+            last_prefill_logits: None,
             fail_commit_slot: Arc::new(Mutex::new(None)),
             progress_cb: None,
             preview_sink: None,
@@ -3226,6 +3236,68 @@ impl<'a> SessionRequestHost<'a> {
         self.declared_roles.insert(role.clone());
         self.tokenizers.insert(role, tokenizer);
         self
+    }
+
+    /// Parse a HuggingFace `tokenizer.json` (plus optional `tokenizer_config.json` carrying chat
+    /// templates and explicit special token bindings) and bind it to `role`.
+    pub fn with_hf_tokenizer_json(
+        self,
+        role: impl Into<String>,
+        tokenizer_json: &[u8],
+        tokenizer_config_json: Option<&[u8]>,
+    ) -> AuthorResult<Self> {
+        let mut tok = Tokenizer::from_hf_tokenizer_json(tokenizer_json).map_err(|e| {
+            AuthorError::InvalidOp {
+                op: "SessionRequestHost::with_hf_tokenizer_json".into(),
+                detail: e.to_string(),
+            }
+        })?;
+        if let Some(cfg_bytes) = tokenizer_config_json {
+            tok = tok
+                .with_hf_tokenizer_config_json(cfg_bytes)
+                .map_err(|e| AuthorError::InvalidOp {
+                    op: "SessionRequestHost::with_hf_tokenizer_json".into(),
+                    detail: e.to_string(),
+                })?;
+        }
+        Ok(self.with_tokenizer(role, tok))
+    }
+
+    /// Load a HuggingFace tokenizer directory (`tokenizer.json`, plus optional
+    /// `tokenizer_config.json` / `chat_template.jinja`) and bind it to `role`.
+    pub fn with_hf_tokenizer_dir(
+        self,
+        role: impl Into<String>,
+        dir: &std::path::Path,
+    ) -> AuthorResult<Self> {
+        let tok = Tokenizer::from_hf_dir(dir).map_err(|e| AuthorError::InvalidOp {
+            op: "SessionRequestHost::with_hf_tokenizer_dir".into(),
+            detail: e.to_string(),
+        })?;
+        Ok(self.with_tokenizer(role, tok))
+    }
+
+    /// Opt into capturing the F32 prefill next-token logits produced by `Request::generate` for
+    /// offline parity/qualification dumps (disabled by default; host telemetry only).
+    pub fn with_capture_prefill_logits(mut self, capture: bool) -> Self {
+        self.capture_prefill_logits = capture;
+        self
+    }
+
+    /// Toggle prefill next-token logits capture on an existing host (host telemetry only).
+    pub fn set_capture_prefill_logits(&mut self, capture: bool) {
+        self.capture_prefill_logits = capture;
+    }
+
+    /// Inspect the most recently captured prefill next-token logits (`[vocab_size]` F32).
+    #[inline]
+    pub fn last_prefill_logits(&self) -> Option<&[f32]> {
+        self.last_prefill_logits.as_deref()
+    }
+
+    /// Clear any previously captured prefill next-token logits.
+    pub fn clear_last_prefill_logits(&mut self) {
+        self.last_prefill_logits = None;
     }
 
     pub fn with_declared_role(mut self, role: impl Into<String>) -> Self {
@@ -3356,6 +3428,28 @@ impl<'a> SessionRequestHost<'a> {
     #[inline]
     pub fn clear_llm_stats(&mut self) {
         self.llm_stats = LlmRuntimeStats::default();
+    }
+
+    /// Unique non-marker kernel IDs executed on the underlying [`AuthorSession`].
+    #[inline]
+    pub fn executed_kernels(&self) -> &BTreeSet<String> {
+        self.session.executed_kernels()
+    }
+
+    /// Clear recorded executed kernel IDs on the underlying [`AuthorSession`].
+    pub fn clear_executed_kernels(&mut self) {
+        self.session.clear_executed_kernels();
+    }
+
+    /// Peak planned VRAM observed across executed plans on the underlying [`AuthorSession`].
+    #[inline]
+    pub fn peak_plan_vram_bytes(&self) -> u64 {
+        self.session.peak_plan_vram_bytes()
+    }
+
+    /// Clear peak planned VRAM telemetry on the underlying [`AuthorSession`].
+    pub fn clear_peak_plan_vram_bytes(&mut self) {
+        self.session.clear_peak_plan_vram_bytes();
     }
 
     /// Explicitly drain queued dropped [`Tensor<'r>`] and [`State<'r, S>`] handles right now.
@@ -4015,7 +4109,30 @@ impl RequestHost for SessionRequestHost<'_> {
                 self.llm_stats.prefix_cache_misses =
                     self.llm_stats.prefix_cache_misses.saturating_add(1);
             }
+            LlmStatEvent::Timing {
+                prefill_us,
+                ttft_us,
+                first_visible_text_us,
+                decode_us,
+                prefill_tokens,
+                decode_steps,
+            } => {
+                self.llm_stats.last_prefill_us = prefill_us;
+                self.llm_stats.last_ttft_us = ttft_us;
+                self.llm_stats.last_first_visible_text_us = first_visible_text_us;
+                self.llm_stats.last_decode_us = decode_us;
+                self.llm_stats.last_prefill_tokens = prefill_tokens;
+                self.llm_stats.last_decode_steps = decode_steps;
+            }
         }
+    }
+
+    fn should_capture_prefill_logits(&self) -> bool {
+        self.capture_prefill_logits
+    }
+
+    fn record_prefill_logits(&mut self, logits: Vec<f32>) {
+        self.last_prefill_logits = Some(logits);
     }
 
     fn slot_tokenizer(&self, role: &str) -> AuthorResult<Tokenizer> {

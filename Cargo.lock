@@ -4441,7 +4441,12 @@ name = "strassen-llm"
 version = "0.30.0-dev"
 dependencies = [
  "serde",
+ "serde_json",
  "strassen",
+ "strassen-kernels",
+ "tempfile",
+ "tensorfs",
+ "varena",
 ]
 
 [[package]]

@@ -110,8 +110,9 @@ pub use tiling::{
 };
 pub use weights::{
     AdapterOverlay, CheckpointMount, CheckpointWeightStore, EncodedWeightMeta, EncodedWeightPart,
-    ProbeWeightResolver, apply_adapter_overlay_bytes, derive_manifest_from_graph,
-    derive_manifest_from_graphs,
+    ProbeWeightResolver, SafetensorsMountOptions, WeightKeyFilterFn, WeightKeyMapFn,
+    apply_adapter_overlay_bytes, derive_manifest_from_graph, derive_manifest_from_graphs,
+    hf_llm_to_gguf_key, is_lm_head_key,
 };
 
 #[cfg(test)]

@@ -29,6 +29,139 @@ pub struct Qwen3Config {
 }
 
 impl Qwen3Config {
+    /// Parse a standard HuggingFace `config.json` (including nested `text_config` and
+    /// `rope_parameters.rope_theta` variants) into a validated [`Qwen3Config`].
+    pub fn from_hf_config_json(bytes: &[u8]) -> Result<Self> {
+        let root: serde_json::Value =
+            serde_json::from_slice(bytes).map_err(|e| AuthorError::InvalidOp {
+                op: "qwen3::Qwen3Config::from_hf_config_json".into(),
+                detail: format!("invalid HF config.json: {e}"),
+            })?;
+        let root_obj = root.as_object().ok_or_else(|| AuthorError::InvalidOp {
+            op: "qwen3::Qwen3Config::from_hf_config_json".into(),
+            detail: "HF config.json root must be a JSON object".into(),
+        })?;
+        let cfg_obj = if root_obj.contains_key("num_hidden_layers") {
+            root_obj
+        } else if let Some(tc) = root_obj
+            .get("text_config")
+            .and_then(serde_json::Value::as_object)
+        {
+            tc
+        } else {
+            root_obj
+        };
+
+        let req_usize = |key: &str| -> Result<usize> {
+            let v = cfg_obj
+                .get(key)
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| AuthorError::InvalidOp {
+                    op: "qwen3::Qwen3Config::from_hf_config_json".into(),
+                    detail: format!("HF config.json missing positive integer '{key}'"),
+                })?;
+            usize::try_from(v).map_err(|_| AuthorError::InvalidOp {
+                op: "qwen3::Qwen3Config::from_hf_config_json".into(),
+                detail: format!("HF config.json '{key}'={v} overflows usize"),
+            })
+        };
+        let opt_usize = |key: &str| -> Result<Option<usize>> {
+            match cfg_obj.get(key) {
+                None | Some(serde_json::Value::Null) => Ok(None),
+                Some(v) => {
+                    let n = v.as_u64().ok_or_else(|| AuthorError::InvalidOp {
+                        op: "qwen3::Qwen3Config::from_hf_config_json".into(),
+                        detail: format!("HF config.json '{key}' must be a non-negative integer"),
+                    })?;
+                    usize::try_from(n).map(Some).map_err(|_| AuthorError::InvalidOp {
+                        op: "qwen3::Qwen3Config::from_hf_config_json".into(),
+                        detail: format!("HF config.json '{key}'={n} overflows usize"),
+                    })
+                }
+            }
+        };
+
+        let layers = req_usize("num_hidden_layers")?;
+        let hidden_size = req_usize("hidden_size")?;
+        let heads = req_usize("num_attention_heads")?;
+        let kv_heads = opt_usize("num_key_value_heads")?.unwrap_or(heads);
+        let head_dim = match opt_usize("head_dim")? {
+            Some(hd) => hd,
+            None => {
+                if heads == 0 || !hidden_size.is_multiple_of(heads) {
+                    return Err(AuthorError::InvalidOp {
+                        op: "qwen3::Qwen3Config::from_hf_config_json".into(),
+                        detail: format!(
+                            "HF config.json omitted 'head_dim' and hidden_size ({hidden_size}) is not divisible by num_attention_heads ({heads})"
+                        ),
+                    });
+                }
+                hidden_size / heads
+            }
+        };
+        let intermediate_size = req_usize("intermediate_size")?;
+        let vocab_size = req_usize("vocab_size")?;
+
+        let rms_norm_eps = cfg_obj
+            .get("rms_norm_eps")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(1e-6) as f32;
+
+        let rope_theta = cfg_obj
+            .get("rope_theta")
+            .and_then(serde_json::Value::as_f64)
+            .or_else(|| {
+                cfg_obj
+                    .get("rope_parameters")
+                    .and_then(|v| v.get("rope_theta"))
+                    .and_then(serde_json::Value::as_f64)
+            })
+            .or_else(|| {
+                cfg_obj
+                    .get("rope_scaling")
+                    .and_then(|v| v.get("rope_theta"))
+                    .and_then(serde_json::Value::as_f64)
+            })
+            .or_else(|| {
+                root_obj
+                    .get("rope_theta")
+                    .and_then(serde_json::Value::as_f64)
+            })
+            .unwrap_or(1_000_000.0) as f32;
+
+        let tie_word_embeddings = cfg_obj
+            .get("tie_word_embeddings")
+            .and_then(serde_json::Value::as_bool)
+            .or_else(|| {
+                root_obj
+                    .get("tie_word_embeddings")
+                    .and_then(serde_json::Value::as_bool)
+            })
+            .unwrap_or(false);
+
+        let qkv_bias = cfg_obj
+            .get("attention_bias")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+
+        let config = Self {
+            layers,
+            hidden_size,
+            heads,
+            kv_heads,
+            head_dim,
+            intermediate_size,
+            vocab_size,
+            rms_norm_eps,
+            rope_theta,
+            tie_word_embeddings,
+            fused_qkv: false,
+            qkv_bias,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
     fn validate(&self) -> Result<()> {
         if self.layers == 0
             || self.hidden_size == 0

@@ -11,9 +11,20 @@ publish.workspace = true
 name = "strassen_llm"
 path = "src/lib.rs"
 
+[features]
+default = []
+cuda = ["strassen/cuda"]
+
 [dependencies]
 serde.workspace = true
+serde_json.workspace = true
 strassen = { path = "../strassen" }
+
+[dev-dependencies]
+strassen-kernels = { workspace = true, default-features = false }
+tempfile.workspace = true
+tensorfs = { workspace = true, default-features = false }
+varena = { workspace = true }
 
 [lints]
 workspace = true

@@ -26,6 +26,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Instant;
 
 use cozytensors::sha256::Sha256;
 use serde::{Deserialize, Serialize};
@@ -1657,6 +1658,18 @@ pub struct LlmRuntimeStats {
     pub kv_grows: u64,
     pub prefix_cache_hits: u64,
     pub prefix_cache_misses: u64,
+    /// Elapsed microseconds for the most recent prefill forward step.
+    pub last_prefill_us: u64,
+    /// Elapsed microseconds from generation start to first committed token (TTFT).
+    pub last_ttft_us: u64,
+    /// Elapsed microseconds from generation start to first non-empty visible text chunk.
+    pub last_first_visible_text_us: u64,
+    /// Cumulative elapsed microseconds spent inside 1-token decode forwards in the last call.
+    pub last_decode_us: u64,
+    /// Uncached prompt suffix tokens evaluated during the most recent prefill.
+    pub last_prefill_tokens: u64,
+    /// Number of 1-token decode forward steps executed during the most recent call.
+    pub last_decode_steps: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1668,6 +1681,14 @@ pub(crate) enum LlmStatEvent {
     KvGrow,
     PrefixCacheHit,
     PrefixCacheMiss,
+    Timing {
+        prefill_us: u64,
+        ttft_us: u64,
+        first_visible_text_us: u64,
+        decode_us: u64,
+        prefill_tokens: u64,
+        decode_steps: u64,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -2379,6 +2400,20 @@ pub(crate) fn render_chat_template(
         }
     }
 
+    let template_id = match tok.chat_template() {
+        Some(tmpl) => {
+            let mut h = Sha256::new();
+            h.update(b"strassen.chat_template/1:");
+            h.update(tmpl.as_bytes());
+            let d = h.finish();
+            format!(
+                "chatml-qwen3/1:{:02x}{:02x}{:02x}{:02x}",
+                d[0], d[1], d[2], d[3]
+            )
+        }
+        None => "chatml-qwen3/1".to_owned(),
+    };
+
     let toks = Tokens::from_parts(
         ids,
         media_spans,
@@ -2387,7 +2422,7 @@ pub(crate) fn render_chat_template(
         turn_boundaries,
         Some(role.to_owned()),
         Some(tok.vocab_size()),
-        Some("chatml-qwen3/1".to_owned()),
+        Some(template_id),
         generation_prefix,
         effective_prompt,
         system_prefix_len,
@@ -4034,6 +4069,7 @@ where
     FWrap: Fn(HandleRecord, bool) -> Tensor<'r>,
 {
     let mut events_out = Vec::new();
+    let gen_t0 = Instant::now();
     let res = (|| -> AuthorResult<Generated> {
         if host.is_cancelled() {
             return Err(AuthorError::Cancelled);
@@ -4165,6 +4201,8 @@ where
         // 2. Prefill suffix `prompt[cached_len..]` in ONE call (yielding first next-token logits).
         let suffix_ids = &prompt.ids()[cached_len..];
         let suffix_pos = &prompt.positions()[cached_len..];
+        let prefill_tokens = suffix_ids.len() as u64;
+        let prefill_t0 = Instant::now();
         let mut next_logits = run_lm_forward_step(
             host,
             session,
@@ -4180,6 +4218,10 @@ where
             op: "Request::generate".into(),
             detail: "prefill produced no logits".into(),
         })?;
+        let prefill_us = prefill_t0.elapsed().as_micros() as u64;
+        if host.should_capture_prefill_logits() {
+            host.record_prefill_logits(next_logits.clone());
+        }
         // Prefill consumed ALL prompt tokens: C == H == prompt.len()!
         session.consumed = prompt.len();
         let prompt_count = prompt.len() as u32;
@@ -4193,12 +4235,25 @@ where
             matches!(opts.stream, Stream::Parts),
         );
         let mut stop_reason = StopReason::MaxTokens;
+        let mut ttft_us: Option<u64> = None;
+        let mut first_visible_text_us: Option<u64> = None;
+        let mut decode_us: u64 = 0;
+        let mut decode_steps: u64 = 0;
 
         if opts.max_tokens == 0 {
             let (text, parts, evs) = stream_acc.finish();
             events_out = evs;
             validate_final_grammar(opts.grammar.as_ref(), &text)?;
             publish_prefix_cache(host, session, model, config_digest)?;
+            let elapsed_us = gen_t0.elapsed().as_micros() as u64;
+            host.record_llm_stat(LlmStatEvent::Timing {
+                prefill_us,
+                ttft_us: elapsed_us,
+                first_visible_text_us: elapsed_us,
+                decode_us: 0,
+                prefill_tokens,
+                decode_steps: 0,
+            });
             return Ok(Generated {
                 tokens: generated_tokens,
                 text,
@@ -4243,11 +4298,18 @@ where
             generated_tokens.push(next_tok);
             session.history.push_generated_id(next_tok, TokenKind::Text);
             session.pending_token = Some(next_tok);
+            if ttft_us.is_none() {
+                ttft_us = Some(gen_t0.elapsed().as_micros() as u64);
+            }
 
             let piece_bytes = tok
                 .decode_token_bytes(next_tok)
                 .unwrap_or_else(|| tok.id_to_token(next_tok).unwrap_or("").as_bytes().to_vec());
-            if let Some(matched_stop) = stream_acc.push_bytes(&piece_bytes) {
+            let matched_stop = stream_acc.push_bytes(&piece_bytes);
+            if first_visible_text_us.is_none() && !stream_acc.visible_text.is_empty() {
+                first_visible_text_us = Some(gen_t0.elapsed().as_micros() as u64);
+            }
+            if let Some(matched_stop) = matched_stop {
                 stop_reason = StopReason::StopString(matched_stop);
                 break;
             }
@@ -4271,6 +4333,7 @@ where
                 .positions()
                 .last()
                 .unwrap_or(&(decode_cursor as i32));
+            let decode_t0 = Instant::now();
             next_logits = run_lm_forward_step(
                 host,
                 session,
@@ -4286,6 +4349,8 @@ where
                 op: "Request::generate".into(),
                 detail: "decode step produced no logits".into(),
             })?;
+            decode_us = decode_us.saturating_add(decode_t0.elapsed().as_micros() as u64);
+            decode_steps = decode_steps.saturating_add(1);
             // Pending token is now consumed into KV state: C == H!
             session.consumed = decode_cursor + 1;
             session.pending_token = None;
@@ -4293,6 +4358,21 @@ where
 
         let (text, parts, evs) = stream_acc.finish();
         events_out = evs;
+        let end_us = gen_t0.elapsed().as_micros() as u64;
+        let final_ttft = ttft_us.unwrap_or(end_us);
+        let final_first_visible = first_visible_text_us.unwrap_or(if !text.is_empty() {
+            end_us
+        } else {
+            final_ttft
+        });
+        host.record_llm_stat(LlmStatEvent::Timing {
+            prefill_us,
+            ttft_us: final_ttft,
+            first_visible_text_us: final_first_visible,
+            decode_us,
+            prefill_tokens,
+            decode_steps,
+        });
 
         // Publish materialized `C` prefix into `.reusable()` store BEFORE returning (never caches
         // logits or unconsumed pending tokens!).

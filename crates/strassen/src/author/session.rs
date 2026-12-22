@@ -10,7 +10,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -295,6 +295,8 @@ pub struct AuthorSession {
     plan_cache_hits: u64,
     plan_cache_misses: u64,
     llm_prefix_cache: LlmPrefixCache,
+    executed_kernels: BTreeSet<String>,
+    peak_plan_vram_bytes: u64,
     next_child_seq: u64,
 }
 
@@ -324,6 +326,8 @@ impl AuthorSession {
             plan_cache_hits: 0,
             plan_cache_misses: 0,
             llm_prefix_cache: LlmPrefixCache::new(DEFAULT_LLM_PREFIX_CACHE_MAX_ENTRIES),
+            executed_kernels: BTreeSet::new(),
+            peak_plan_vram_bytes: 0,
             next_child_seq: 0,
         }
     }
@@ -379,6 +383,45 @@ impl AuthorSession {
     }
     pub fn clear_plan_cache(&mut self) {
         self.plan_cache.clear();
+    }
+
+    /// Unique non-marker kernel IDs executed across plans in this session (host telemetry only).
+    #[inline]
+    pub fn executed_kernels(&self) -> &BTreeSet<String> {
+        &self.executed_kernels
+    }
+
+    /// Clear recorded executed kernel IDs (host telemetry helper).
+    pub fn clear_executed_kernels(&mut self) {
+        self.executed_kernels.clear();
+    }
+
+    /// Peak `CompiledPlan::peak_total_vram_bytes` observed across plans executed in this session.
+    #[inline]
+    pub fn peak_plan_vram_bytes(&self) -> u64 {
+        self.peak_plan_vram_bytes
+    }
+
+    /// Reset peak planned VRAM telemetry (host telemetry helper).
+    pub fn clear_peak_plan_vram_bytes(&mut self) {
+        self.peak_plan_vram_bytes = 0;
+    }
+
+    fn record_plan_telemetry(&mut self, compiled: &CompiledForward, winning_mode: ResidencyMode) {
+        if let Some(plan) = compiled
+            .ladder
+            .plans
+            .iter()
+            .find(|p| p.residency_mode == winning_mode)
+            .or_else(|| compiled.ladder.primary())
+        {
+            self.peak_plan_vram_bytes = self.peak_plan_vram_bytes.max(plan.peak_total_vram_bytes);
+            for choice in &plan.arena.kernel_choices {
+                if choice.kernel_id != "block_enter" && choice.kernel_id != "block_exit" {
+                    self.executed_kernels.insert(choice.kernel_id.clone());
+                }
+            }
+        }
     }
 
     pub fn import_tensor(
@@ -598,6 +641,7 @@ impl AuthorSession {
         let (compiled, cache_hit) = self.resolve_compiled(graph)?;
         let (exec_out, step_down) =
             OomStepDownRunner::run(&compiled.graph, &compiled.ladder, &mut self.backend, inputs)?;
+        self.record_plan_telemetry(&compiled, step_down.winning_mode);
         let st = self.backend.stats();
         let receipt = ExecReceipt {
             graph_fingerprint: compiled.graph.fingerprint,
@@ -631,6 +675,7 @@ impl AuthorSession {
             inputs,
             output_bindings,
         )?;
+        self.record_plan_telemetry(&compiled, step_down.winning_mode);
         let st = self.backend.stats();
         let receipt = ExecReceipt {
             graph_fingerprint: compiled.graph.fingerprint,

@@ -47,12 +47,14 @@ pub use author::{
     Moe, MoeKeys, NdRope, NdRopeTables, Net, NoiseKey, NoiseSpec, NoiseStream, Norm, NormKind,
     NormWeight, NtkByParts, Operation, Ops, Part, PatchGrid, Patches, Penalties, PendingChild,
     PermitReleaseGuard, Pos, Prediction, Preds, Reasoning, Request, RequestSpec, Rng, RopeAxisSpec,
-    RopeLayout, Router, RouterScore, Rows, Sampler, SamplerKind, Sampling, SegKind, Seq, SeqLayout,
-    SeqSegSpec, Session, SlotFacts, SourceRange, Step, StepInfo, StopReason, Stream, Tap, Taps,
-    TargetInfo, TextDelta, Tiled2dConfig, Tokens, Toks, Truncation, Turn, Usage, UserPart, Value,
-    WEIGHT_CONTRACT_SCHEMA_VERSION, WeightContract, WeightMeta, WeightResolver, WeightSlot,
-    check_header_fit, check_lora_fit, checked_max_abs_diff_f32, checked_max_abs_diff_tensors,
-    default_quantizable, derive_weight_contract_from_graphs, run_diffusion_loop, run_tiled_2d,
+    RopeLayout, Router, RouterScore, Rows, SafetensorsMountOptions, Sampler, SamplerKind, Sampling,
+    SegKind, Seq, SeqLayout, SeqSegSpec, Session, SlotFacts, SourceRange, Step, StepInfo,
+    StopReason, Stream, Tap, Taps, TargetInfo, TextDelta, Tiled2dConfig, Tokens, Toks, Truncation,
+    Turn, Usage, UserPart, Value, WEIGHT_CONTRACT_SCHEMA_VERSION, WeightContract,
+    WeightKeyFilterFn, WeightKeyMapFn, WeightMeta, WeightResolver, WeightSlot, check_header_fit,
+    check_lora_fit, checked_max_abs_diff_f32, checked_max_abs_diff_tensors, default_quantizable,
+    derive_weight_contract_from_graphs, hf_llm_to_gguf_key, is_lm_head_key, run_diffusion_loop,
+    run_tiled_2d,
 };
 #[doc(hidden)]
 pub use cozy_plugin_spec;
