@@ -1300,14 +1300,14 @@ impl DeviceTensorStore {
                                 update_bytes.len()
                             ),
                         })?;
+                let base_len = base.len();
                 let dst =
                     base.get_mut(dst_off..dst_off + len)
                         .ok_or_else(|| ExecError::Backend {
                             context: "in_place_write_slice_cpu_apply".to_owned(),
                             detail: format!(
-                                "destination range {dst_off}..{} out of bounds (len={})",
-                                dst_off + len,
-                                base.len()
+                                "destination range {dst_off}..{} out of bounds (len={base_len})",
+                                dst_off + len
                             ),
                         })?;
                 dst.copy_from_slice(src);

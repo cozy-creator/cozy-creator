@@ -5420,18 +5420,38 @@ impl LiveExecBackend {
                             } else if causal {
                                 let ws = Some(cuda.cublas_workspace());
                                 match q_desc.dtype {
-                                    DType::Fp16 => run_batches(|qp, kp, vp, op, bi| {
-                                        cuda.ops().cudnn_sdpa_causal_f16_with_workspace(
-                                            qp, kp, vp, op, bi, h, sq, sk, head_dim, qs, kvs, kvs,
-                                            qs, scale, ws, stream,
-                                        )
-                                    }),
-                                    DType::Bf16 => run_batches(|qp, kp, vp, op, bi| {
-                                        cuda.ops().cudnn_sdpa_causal_bf16_with_workspace(
-                                            qp, kp, vp, op, bi, h, sq, sk, head_dim, qs, kvs, kvs,
-                                            qs, scale, ws, stream,
-                                        )
-                                    }),
+                                    DType::Fp16 => run_batches_impl(
+                                        padded_multi_batch,
+                                        b,
+                                        q_p,
+                                        k_p,
+                                        v_p,
+                                        o_p,
+                                        q_b_bytes,
+                                        kv_b_bytes,
+                                        |qp, kp, vp, op, bi| {
+                                            cuda.ops().cudnn_sdpa_causal_f16_with_workspace(
+                                                qp, kp, vp, op, bi, h, sq, sk, head_dim, qs, kvs,
+                                                kvs, qs, scale, ws, stream,
+                                            )
+                                        },
+                                    ),
+                                    DType::Bf16 => run_batches_impl(
+                                        padded_multi_batch,
+                                        b,
+                                        q_p,
+                                        k_p,
+                                        v_p,
+                                        o_p,
+                                        q_b_bytes,
+                                        kv_b_bytes,
+                                        |qp, kp, vp, op, bi| {
+                                            cuda.ops().cudnn_sdpa_causal_bf16_with_workspace(
+                                                qp, kp, vp, op, bi, h, sq, sk, head_dim, qs, kvs,
+                                                kvs, qs, scale, ws, stream,
+                                            )
+                                        },
+                                    ),
                                     dt => Err(Error::Unsupported(format!(
                                         "cuDNN causal SDPA on {dt}"
                                     ))),
@@ -5439,18 +5459,38 @@ impl LiveExecBackend {
                             } else {
                                 let ws = Some(cuda.cublas_workspace());
                                 match q_desc.dtype {
-                                    DType::Fp16 => run_batches(|qp, kp, vp, op, bi| {
-                                        cuda.ops().cudnn_sdpa_f16_with_workspace(
-                                            qp, kp, vp, op, bi, h, sq, sk, head_dim, qs, kvs, kvs,
-                                            qs, scale, ws, stream,
-                                        )
-                                    }),
-                                    DType::Bf16 => run_batches(|qp, kp, vp, op, bi| {
-                                        cuda.ops().cudnn_sdpa_bf16_with_workspace(
-                                            qp, kp, vp, op, bi, h, sq, sk, head_dim, qs, kvs, kvs,
-                                            qs, scale, ws, stream,
-                                        )
-                                    }),
+                                    DType::Fp16 => run_batches_impl(
+                                        padded_multi_batch,
+                                        b,
+                                        q_p,
+                                        k_p,
+                                        v_p,
+                                        o_p,
+                                        q_b_bytes,
+                                        kv_b_bytes,
+                                        |qp, kp, vp, op, bi| {
+                                            cuda.ops().cudnn_sdpa_f16_with_workspace(
+                                                qp, kp, vp, op, bi, h, sq, sk, head_dim, qs, kvs,
+                                                kvs, qs, scale, ws, stream,
+                                            )
+                                        },
+                                    ),
+                                    DType::Bf16 => run_batches_impl(
+                                        padded_multi_batch,
+                                        b,
+                                        q_p,
+                                        k_p,
+                                        v_p,
+                                        o_p,
+                                        q_b_bytes,
+                                        kv_b_bytes,
+                                        |qp, kp, vp, op, bi| {
+                                            cuda.ops().cudnn_sdpa_bf16_with_workspace(
+                                                qp, kp, vp, op, bi, h, sq, sk, head_dim, qs, kvs,
+                                                kvs, qs, scale, ws, stream,
+                                            )
+                                        },
+                                    ),
                                     dt => Err(Error::Unsupported(format!("cuDNN SDPA on {dt}"))),
                                 }
                             }
