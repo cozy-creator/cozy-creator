@@ -15,6 +15,7 @@ use std::task::{Context, Poll, Waker};
 use crate::author::net::{AuthorError, AuthorResult};
 
 type Brand<'r> = PhantomData<fn(&'r ()) -> &'r ()>;
+type DeferredRunner<'r, T> = Box<dyn FnOnce(bool) -> AuthorResult<T> + 'r>;
 
 struct PendingStageInner<T> {
     outcome: Option<AuthorResult<T>>,
@@ -85,6 +86,7 @@ impl<T> Drop for PendingCompleter<T> {
 #[must_use = "Pending stage handle must be awaited or explicitly cancelled"]
 pub struct Pending<'r, T> {
     state: Arc<Mutex<PendingStageInner<T>>>,
+    deferred: Option<DeferredRunner<'r, T>>,
     reusable: bool,
     lineage_error: Option<String>,
     on_reusable: Option<Box<dyn FnOnce() + Send>>,
@@ -122,9 +124,33 @@ impl<'r, T> Pending<'r, T> {
                 cancelled: false,
                 cancel_hook: None,
             })),
+            deferred: None,
             reusable: false,
             lineage_error,
             on_reusable,
+            consumed: false,
+            _brand: PhantomData,
+        }
+    }
+
+    /// Construct a deferred stage handle whose execution and optional reusable-cache lookup run
+    /// when polled so `.reusable()` opt-in policy is decided before lookup and sampling progress
+    /// is emitted only on await.
+    pub(crate) fn deferred<F>(lineage_error: Option<String>, run: F) -> Self
+    where
+        F: FnOnce(bool) -> AuthorResult<T> + 'r,
+    {
+        Self {
+            state: Arc::new(Mutex::new(PendingStageInner {
+                outcome: None,
+                waker: None,
+                cancelled: false,
+                cancel_hook: None,
+            })),
+            deferred: Some(Box::new(run)),
+            reusable: false,
+            lineage_error,
+            on_reusable: None,
             consumed: false,
             _brand: PhantomData,
         }
@@ -146,6 +172,7 @@ impl<'r, T> Pending<'r, T> {
         (
             Self {
                 state: Arc::clone(&state),
+                deferred: None,
                 reusable: false,
                 lineage_error,
                 on_reusable: None,
@@ -214,6 +241,7 @@ impl<T> Drop for Pending<'_, T> {
 /// Future returned by [`Pending<'r, T>::into_future`]. Unconditionally `Unpin` for all `T`.
 pub struct PendingFuture<'r, T> {
     state: Arc<Mutex<PendingStageInner<T>>>,
+    deferred: Option<DeferredRunner<'r, T>>,
     reusable: bool,
     lineage_error: Option<String>,
     completed: bool,
@@ -228,6 +256,7 @@ impl<'r, T> IntoFuture for Pending<'r, T> {
         self.consumed = true;
         PendingFuture {
             state: Arc::clone(&self.state),
+            deferred: self.deferred.take(),
             reusable: self.reusable,
             lineage_error: self.lineage_error.take(),
             completed: false,
@@ -245,11 +274,29 @@ impl<T> Future for PendingFuture<'_, T> {
             && let Some(reason) = this.lineage_error.take()
         {
             this.completed = true;
+            this.deferred = None;
             cancel_inner(&this.state);
             return Poll::Ready(Err(AuthorError::MissingLineage {
                 op: "Pending::reusable".into(),
                 detail: reason,
             }));
+        }
+        {
+            let mut g = this.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(outcome) = g.outcome.take() {
+                this.completed = true;
+                this.deferred = None;
+                return Poll::Ready(outcome);
+            }
+            if g.cancelled {
+                this.completed = true;
+                this.deferred = None;
+                return Poll::Ready(Err(AuthorError::Cancelled));
+            }
+        }
+        if let Some(run) = this.deferred.take() {
+            this.completed = true;
+            return Poll::Ready(run(this.reusable));
         }
         let mut g = this.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(outcome) = g.outcome.take() {

@@ -1251,8 +1251,8 @@ fn consumer_2_klein_base() {
     assert!(out_guided.guided);
     assert_eq!(
         progress_steps,
-        vec![(0, 3), (1, 3), (2, 3)],
-        "3 guided intervals must commit exactly 3 times, never 6"
+        vec![(1, 3), (2, 3), (3, 3)],
+        "3 guided intervals must commit and report post-commit progress exactly 3 times, never 6"
     );
     // 3 sampling step executions + 1 final VAE decode execution == 4 total graph runs (NOT 7!).
     assert_eq!(

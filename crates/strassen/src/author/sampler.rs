@@ -376,6 +376,7 @@ impl<'g> Preds<'g> {
 #[derive(Debug, Clone)]
 pub(crate) enum ResolvedDynamicInput {
     ScalarF32(f32),
+    SeqLenI64(i64),
     Noise(NoiseSpec),
 }
 
@@ -487,7 +488,9 @@ impl StepInfo {
 
     #[inline]
     pub(crate) fn resolve_table_value(&self, name: &str) -> AuthorResult<f32> {
-        if let Some(&v) = self.tables.get(name) {
+        if !name.starts_with("__")
+            && let Some(&v) = self.tables.get(name)
+        {
             return Ok(v);
         }
         if let Some(ref sampler) = self.sampler_ctx {
@@ -501,7 +504,7 @@ impl StepInfo {
 
     #[inline]
     pub(crate) fn can_resolve_table(&self, name: &str) -> bool {
-        self.tables.contains_key(name)
+        (!name.starts_with("__") && self.tables.contains_key(name))
             || self
                 .sampler_ctx
                 .as_ref()
@@ -523,8 +526,19 @@ pub(crate) struct StepNoiseRequest {
 /// [`Step::noise`]. Preserves exact append order so the host binds handles 1-to-1 with `graph.inputs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DynamicStepInput {
-    Table { name: String },
+    Table { name: String, val_id: ValId },
     Noise(StepNoiseRequest),
+    SeqLenI64 { val_id: ValId, value: i64 },
+}
+
+impl DynamicStepInput {
+    #[inline]
+    pub(crate) fn val_id(&self) -> ValId {
+        match self {
+            Self::Table { val_id, .. } | Self::SeqLenI64 { val_id, .. } => *val_id,
+            Self::Noise(req) => req.val_id,
+        }
+    }
 }
 
 /// Host facts actually inspected during a recording through [`Step`] methods.
@@ -563,7 +577,7 @@ pub struct Step<'g> {
     sample_mode: bool,
     bind_ordinal: usize,
     facts: Rc<RefCell<StepFactReads>>,
-    dynamic_sink: Option<Rc<RefCell<Vec<ResolvedDynamicInput>>>>,
+    dynamic_sink: Option<Rc<RefCell<Vec<(ValId, ResolvedDynamicInput)>>>>,
     recorder: Option<InputRecorder<'g>>,
 }
 
@@ -620,7 +634,7 @@ impl<'g> Step<'g> {
         dt: Value<'g>,
         timestep: Value<'g>,
         bind_ordinal: usize,
-        dynamic_sink: Option<Rc<RefCell<Vec<ResolvedDynamicInput>>>>,
+        dynamic_sink: Option<Rc<RefCell<Vec<(ValId, ResolvedDynamicInput)>>>>,
         recorder: Option<InputRecorder<'g>>,
     ) -> Self {
         let guided = info.guided;
@@ -779,6 +793,18 @@ impl<'g> Step<'g> {
 
     /// Look up this step's bound scalar from a named column added via [`Sampler::with_table`].
     pub fn table(&self, name: &str) -> AuthorResult<Value<'g>> {
+        if name.is_empty() || name.starts_with("__") {
+            return Err(err_op(
+                "Step::table",
+                format!(
+                    "table name '{name}' is reserved for internal solver/guidance coefficients"
+                ),
+            ));
+        }
+        self.table_internal(name)
+    }
+
+    fn table_internal(&self, name: &str) -> AuthorResult<Value<'g>> {
         if let Some(&v) = self.tables.get(name) {
             return Ok(v);
         }
@@ -793,6 +819,7 @@ impl<'g> Step<'g> {
                 facts.dynamic_tables.insert(name.to_owned(), val.id());
                 facts.dynamic_inputs.push(DynamicStepInput::Table {
                     name: name.to_owned(),
+                    val_id: val.id(),
                 });
                 return Ok(val);
             }
@@ -810,9 +837,10 @@ impl<'g> Step<'g> {
                 facts.dynamic_tables.insert(name.to_owned(), val.id());
                 facts.dynamic_inputs.push(DynamicStepInput::Table {
                     name: name.to_owned(),
+                    val_id: val.id(),
                 });
                 sink.borrow_mut()
-                    .push(ResolvedDynamicInput::ScalarF32(scalar_val));
+                    .push((val.id(), ResolvedDynamicInput::ScalarF32(scalar_val)));
                 return Ok(val);
             }
         }
@@ -891,7 +919,8 @@ impl<'g> Step<'g> {
                 shape,
                 dtype,
             );
-            sink.borrow_mut().push(ResolvedDynamicInput::Noise(spec));
+            sink.borrow_mut()
+                .push((val.id(), ResolvedDynamicInput::Noise(spec)));
         }
         Ok(val)
     }
@@ -924,7 +953,7 @@ fn try_step_table<'g>(st: &Step<'g>, name: &str) -> AuthorResult<Option<Value<'g
         || st.sample_mode
         || (st.dynamic_sink.is_some() && st.step_info.can_resolve_table(name))
     {
-        Ok(Some(st.table(name)?))
+        Ok(Some(st.table_internal(name)?))
     } else {
         Ok(None)
     }
@@ -1501,7 +1530,7 @@ impl Sampler {
             _ => {}
         }
 
-        Ok(Self {
+        let sampler = Self {
             kind,
             predicts,
             sigma_space,
@@ -1513,7 +1542,66 @@ impl Sampler {
             schedule_offset: 0,
             tables: BTreeMap::new(),
             noise_stream: None,
-        })
+        };
+        sampler.validate_evaluated_endpoints()?;
+        Ok(sampler)
+    }
+
+    fn validate_evaluated_endpoints(&self) -> AuthorResult<()> {
+        let check_inv_alpha = matches!(self.predicts, PredictionKind::Epsilon)
+            && matches!(
+                self.schedule_space(),
+                ScheduleSpace::FlowDecreasing | ScheduleSpace::FlowIncreasing
+            );
+        let check_inv_noise_sigma = matches!(self.predicts, PredictionKind::Sample)
+            && matches!(
+                self.kind,
+                SamplerKind::Heun | SamplerKind::PiFlow { .. } | SamplerKind::Ddim { .. }
+            );
+        if !check_inv_alpha && !check_inv_noise_sigma {
+            return Ok(());
+        }
+        let total = self.num_steps();
+        for step_index in 0..total {
+            let mut stages = vec![StageSigmaKind::Primary];
+            let sigma_next = self.sigmas[step_index + 1];
+            let is_terminal = if self.increasing {
+                sigma_next >= 1.0
+            } else {
+                sigma_next <= 0.0
+            };
+            match self.kind {
+                SamplerKind::Heun if !is_terminal => stages.push(StageSigmaKind::HeunNext),
+                SamplerKind::PiFlow { substeps } => {
+                    let sub = substeps.max(1);
+                    for k in 1..sub {
+                        stages.push(StageSigmaKind::PiFlowSubstep { k, substeps: sub });
+                    }
+                }
+                _ => {}
+            }
+            for stage in stages {
+                let (s_stage, alpha, noise_sigma) = self.stage_coords(stage, step_index)?;
+                if check_inv_alpha && alpha.abs() < 1e-12 {
+                    return Err(err_op(
+                        "Sampler::new",
+                        format!(
+                            "singular evaluated endpoint at step {step_index} (sigma={s_stage}): PredictionKind::Epsilon cannot invert zero signal coefficient alpha={alpha}"
+                        ),
+                    ));
+                }
+                if check_inv_noise_sigma && noise_sigma.abs() < 1e-12 {
+                    return Err(err_op(
+                        "Sampler::new",
+                        format!(
+                            "singular evaluated endpoint at step {step_index} (sigma={s_stage}): {:?} with PredictionKind::Sample cannot invert zero noise coefficient noise_sigma={noise_sigma}",
+                            self.kind
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     #[inline]
@@ -1648,6 +1736,7 @@ impl Sampler {
                 "truncation left zero active steps",
             ));
         }
+        self.validate_evaluated_endpoints()?;
         Ok(self)
     }
 
@@ -1667,6 +1756,14 @@ impl Sampler {
 
     /// Attach a named per-step scalar table bound as data via [`Step::table`].
     pub fn with_table(mut self, name: &'static str, rows: Vec<f32>) -> AuthorResult<Self> {
+        if name.is_empty() || name.starts_with("__") {
+            return Err(err_op(
+                "Sampler::with_table",
+                format!(
+                    "table name '{name}' is reserved for internal solver/guidance coefficients (names starting with '__' are disallowed)"
+                ),
+            ));
+        }
         let n = self.num_steps();
         if (rows.len() != n && rows.len() != n + 1) || rows.iter().any(|v| !v.is_finite()) {
             return Err(err_op(
@@ -1896,17 +1993,29 @@ impl Sampler {
         let (s_stage, alpha, noise_sigma) = self.stage_coords(stage, step_index)?;
         match base_name {
             "__alpha" => Ok(alpha as f32),
-            "__inv_alpha" => Ok(if alpha.abs() < 1e-12 {
-                0.0
-            } else {
-                (1.0 / alpha) as f32
-            }),
+            "__inv_alpha" => {
+                if alpha.abs() < 1e-12 {
+                    return Err(err_op(
+                        "Sampler",
+                        format!(
+                            "singular inversion 1/alpha at stage sigma={s_stage} (alpha={alpha}): signal coefficient is zero"
+                        ),
+                    ));
+                }
+                Ok((1.0 / alpha) as f32)
+            }
             "__noise_sigma" => Ok(noise_sigma as f32),
-            "__inv_noise_sigma" => Ok(if noise_sigma.abs() < 1e-12 {
-                0.0
-            } else {
-                (1.0 / noise_sigma) as f32
-            }),
+            "__inv_noise_sigma" => {
+                if noise_sigma.abs() < 1e-12 {
+                    return Err(err_op(
+                        "Sampler",
+                        format!(
+                            "singular inversion 1/noise_sigma at stage sigma={s_stage} (noise_sigma={noise_sigma}): noise coefficient is zero"
+                        ),
+                    ));
+                }
+                Ok((1.0 / noise_sigma) as f32)
+            }
             "__one_minus_t" => Ok((1.0 - s_stage) as f32),
             "__v_x0_x_coeff" | "__v_x0_v_coeff" | "__v_eps_x_coeff" | "__v_eps_v_coeff" => {
                 let (x0_x, x0_v, eps_x, eps_v) = match self.schedule_space() {
@@ -1945,7 +2054,13 @@ impl Sampler {
 
     /// Resolve a user-attached or internal per-step scalar table value for `step_index`.
     pub(crate) fn resolve_table_value(&self, name: &str, step_index: usize) -> AuthorResult<f32> {
-        if let Some(rows) = self.tables.get(name) {
+        if !name.starts_with("__") {
+            let Some(rows) = self.tables.get(name) else {
+                return Err(err_op(
+                    "Step::table",
+                    format!("unknown sampler table '{name}'"),
+                ));
+            };
             return rows.get(step_index).copied().ok_or_else(|| {
                 err_op(
                     "Step::table",
