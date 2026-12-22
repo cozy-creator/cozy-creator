@@ -28,8 +28,6 @@ LLAMA_CPP_DIR="${LLAMA_CPP_DIR:-${REPO_ROOT}/third_party/llama.cpp}"
 
 expected_commit="$(awk '/^\[pins\.llama_cpp\]/{s=1;next} /^\[/{s=0;next} s && /^[[:space:]]*commit[[:space:]]*=/{v=$0;sub(/^[^=]*=[[:space:]]*"/,"",v);sub(/".*$/,"",v);print tolower(v);exit}' "${CRATE_DIR}/UPSTREAM-PINS.toml")"
 [[ "${expected_commit}" =~ ^[0-9a-f]{40}$ ]] || { echo "error: invalid [pins.llama_cpp].commit in UPSTREAM-PINS.toml" >&2; exit 1; }
-pin_commit="$(sed -nE 's/^[[:space:]]*commit=([0-9a-fA-F]{40})[[:space:]]*$/\1/p' "${REPO_ROOT}/crates/llm/llama.pin" | head -n 1 | tr 'A-F' 'a-f')"
-[[ "${pin_commit}" == "${expected_commit}" ]] || { echo "error: UPSTREAM-PINS.toml (${expected_commit}) != crates/llm/llama.pin (${pin_commit:-<missing>})" >&2; exit 1; }
 [[ -f "${SRC}" && -d "${LLAMA_CPP_DIR}" ]] || { echo "error: missing ${SRC} or llama.cpp checkout ${LLAMA_CPP_DIR}" >&2; exit 1; }
 LLAMA_CPP_DIR="$(cd "${LLAMA_CPP_DIR}" && pwd)"
 GGML_SRC="${LLAMA_CPP_DIR}/ggml/src"

@@ -1548,7 +1548,7 @@ export class CanvasStore {
     if (!rec?.asset) return
     this.notify(rec.localName)
 
-    if (event.outcome !== "completed" && event.outcome !== "deferred") {
+    if (event.outcome === "failed" || event.outcome === "canceled") {
       this.note(
         event.outcome === "failed"
           ? `Queued render for ${rec.localName} canceled — prompt enhancement failed.`

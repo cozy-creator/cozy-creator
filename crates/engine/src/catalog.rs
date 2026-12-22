@@ -23,7 +23,7 @@ pub(crate) struct Generation {
     pub package: String,
     pub version: String,
     pub application: String,
-    /// Native Rust executor (`cozy-runtime` / `cozy-llama`) when this generation runs with zero
+    /// Native Rust executor (`cozy-runtime`) when this generation runs with zero
     /// Python and zero `uv` (`xs-235`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_executor: Option<crate::native_executor::NativeExecutor>,
@@ -75,9 +75,7 @@ impl Generation {
     /// True when this generation's executor supports multi-GPU groups without requiring
     /// node-daemon `Hello::multi_lane` negotiation.
     pub(crate) fn supports_multi_gpu_group(&self) -> bool {
-        self.native_executor
-            .as_ref()
-            .is_none_or(crate::native_executor::NativeExecutor::supports_multi_gpu_group)
+        self.native_executor.is_none()
     }
 
     pub(crate) fn owns(&self, application: &str, package: &str) -> bool {

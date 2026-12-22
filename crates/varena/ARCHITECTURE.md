@@ -65,7 +65,7 @@ GPU Execution (same cozy-creator Cargo workspace — 1 atomic PR, zero .devXXXX 
 ┌──────────────────────────────────────────────────────────────────────────┐
 │  varena (VMM core ~5k LOC + impl FillDestination)                        │
 │   ▲                                                                      │
-│   ├─ cozy-runtime (native Rust executors: cozy-llm xs-230, cozy-dit xs-232)
+│   ├─ cozy-runtime (native Rust executors)
 │   ├─ cozy-kernels + models/cozy-model-*                                  │
 │   └─ tensorfs-py (thin legacy Python escape hatch until Python retires)  │
 └──────────────────────────────────────────────────────────────────────────┘
@@ -100,6 +100,6 @@ Instead of `tensorfs` importing `varena` to allocate `DeviceBuffer`s and run `va
   - Shrink `tensorfs-py` working-allocator surface from 47 `#[pyfunction]`s down to ≤12 coarse lifecycle primitives once `@graph_region` replaces transparent Python interception.
 
 ### Slice 3 (Single-Monorepo Execution Convergence)
-- [ ] Co-locate `cozy-kernels`, native Rust `cozy-runtime` (`cozy-llm` `xs-230`, `cozy-dit` `xs-232`), and `models/cozy-model-*` directly inside the `cozy-creator` Cargo workspace.
+- [ ] Co-locate `cozy-kernels`, native Rust `cozy-runtime`, and `models/cozy-model-*` directly inside the `cozy-creator` Cargo workspace.
 - [ ] Keep the thin Python escape hatch intact behind `executor-api` until flagship models run natively; then retire transparent `graphs/__init__.py` and `cuts.py`.
 - [ ] Gate: `cargo check --locked -j 1` across CPU-only control-plane targets compiles on Linux, macOS, and Windows with zero CUDA dependencies; modifying a `varena` API and its executor caller passes in a single monorepo PR.

@@ -2,8 +2,7 @@
 //
 // Hidden-visibility C++17 runtime shim supplying the ~25 `extern "C"` `ggml_*` and
 // `ggml_backend_buffer_*` symbols referenced by the vendored unmodified MIT `ggml-cuda`
-// kernel subset (`sk_ggml_cuda`, locked to `crates/llm/llama.pin` `b13235` @
-// `6790357d4f99d81e3ead72b4e7f64e33467d6066`).
+// kernel subset (`sk_ggml_cuda`, pinned by `UPSTREAM-PINS.toml [pins.llama_cpp]`).
 //
 // Design invariants:
 // 1. Compiled with `-fvisibility=hidden` and linked with `-Wl,-Bsymbolic -Wl,-z,defs`

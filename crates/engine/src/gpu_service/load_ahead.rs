@@ -452,8 +452,8 @@ impl Pool {
             model_key: plan.construction.clone(),
             allowed_widths: vec![1],
             is_gang_capable: false,
-            per_rank_vram_bytes: self.plan_per_rank_vram_bytes(plan, native, None),
-            concurrent_vram_bytes: plan_concurrent_vram_bytes(plan, native, None),
+            per_rank_vram_bytes: self.plan_per_rank_vram_bytes(plan, native),
+            concurrent_vram_bytes: plan_concurrent_vram_bytes(plan, native),
             per_rank_host_ram_bytes: self
                 .plan_strassen_host_ram_bytes(plan)
                 .min(self.host_budget.total_budget_bytes()),

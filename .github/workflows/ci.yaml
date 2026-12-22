@@ -160,12 +160,12 @@ jobs:
               -p cozy-inputs-derive -p cozy-codegen -p cozy-sdk -p cozy-wasm-host
               -p needs -p project-vault -p project-mount -p cozy-package
           - shard: strassen-calcifer
-            description: Strassen core/llm/model/media/components, Calcifer, cozy-llm & cozy-eval
+            description: Strassen core/llm/model/media/components, Calcifer & cozy-eval
             lib_only_label: ""
             lib_only_packages: ""
             packages: >-
               -p strassen -p strassen-llm -p strassen-components -p strassen-media -p strassen-model
-              -p calcifer -p cozy-llm -p cozy-eval
+              -p calcifer -p cozy-eval
           - shard: runtime-image
             description: image & utility model crates
             lib_only_label: cozy-runtime
@@ -232,8 +232,7 @@ jobs:
           tests=(
             "server::tests::hello_reports_loaded_sidecar_digest_even_after_on_disk_file_is_replaced"
             "server::tests::hello_reports_real_on_disk_sidecar_sha256_and_tracks_modifications"
-            "server::tests::llm_donor_reclaim_clears_varena_external_charge_for_retry_allocation"
-            "gpu_residency::tests::cuda_manager_partial_offload_varena_charge_local_headroom_and_reclaim_error_propagation"
+            "gpu_residency::tests::cuda_manager_local_headroom_and_reclaim_error_propagation"
           )
           out=$(cargo test --locked -p cozy-runtime --features cuda --lib -- --exact "${tests[@]}")
           printf '%s\n' "$out"

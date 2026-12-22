@@ -4,8 +4,7 @@
 //! Strictly `#![forbid(unsafe_code)]`:
 //! - Runs diffusion text encoding (FLUX.2, FLUX.3-Klein, Qwen-Image-2, MiniMax-H3, LTX-2.5,
 //!   MOSS-Image, Kandinsky-6, Hy-Nomas, Krea-2, Fibo-2, Ideogram-4.6, Anima, etc.) directly
-//!   in-process inside the worker's existing `Engine` GPU memory pool with ZERO
-//!   `cozy-llama` IPC.
+//!   in-process inside the worker's existing `Engine` GPU memory pool.
 //! - Supports direct loading from TensorFS `.cozytensors` [`tensorfs::store::Checkpoint`]s
 //!   (folder, store, or portable single-file) AND standalone `.gguf` files using either
 //!   `tokenizer.json` assets or embedded GGUF BPE vocabularies.
@@ -71,7 +70,7 @@ use crate::vision::{
 pub const QWEN_IMAGE_2_SYS_PREFIX: &str =
     "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n";
 
-/// Default multimodal media placeholder marker matching `crates/llm/src/vision.rs`.
+/// Default multimodal media placeholder marker (llama.cpp `mtmd` convention).
 pub const DEFAULT_MEDIA_MARKER: &str = "<__media__>";
 
 /// Tokenized prompt + binary attention mask (`1` = real token, `0` = padding).
@@ -177,7 +176,7 @@ impl StrassenTokenizerAdapter {
         ids.extend(body);
         ids.extend(eos_id);
         if ids.is_empty() {
-            // Same fallback order as cozy-llama's fallback_empty_hidden_state_tokens.
+            // Empty prompt: encode one space, else the BOS (or EOS) token.
             ids = self.tokenizer.encode_with_special_parsing(" ", false);
             if ids.is_empty() {
                 let specials = self.tokenizer.special_tokens();
@@ -517,7 +516,7 @@ impl NativeTextEncoderService {
         let comp = select_llm_component(ckpt, component)?;
         if comp.tensors.is_empty() {
             return Err(Error::Unsupported(format!(
-                "cozytensors component {:?} has 0 tensors (opaque bundled asset; requires cozy-llama)",
+                "cozytensors component {:?} has 0 tensors (opaque bundled asset; no native loader)",
                 comp.name
             )));
         }
@@ -536,12 +535,11 @@ impl NativeTextEncoderService {
     }
 
     /// Load a complete [`NativeTextEncoderService`] directly from a TensorFS `.cozytensors`
-    /// [`Checkpoint`] inside `engine`'s existing GPU memory pool (zero `cozy-llama`
-    /// IPC, zero GGUF transcoding).
+    /// [`Checkpoint`] inside `engine`'s existing GPU memory pool (zero GGUF transcoding).
     ///
     /// Returns [`Error::Unsupported`] cleanly before executing when the checkpoint's format,
-    /// architecture, or tokenizer assets are not natively eligible so callers can fall back to
-    /// `cozy-llama` safely.
+    /// architecture, or tokenizer assets are not natively eligible, so callers refuse before any
+    /// GPU work.
     pub fn from_cozytensors_checkpoint(
         engine: Arc<Engine>,
         ckpt: &Checkpoint,
@@ -552,7 +550,7 @@ impl NativeTextEncoderService {
         let comp = select_llm_component(ckpt, component)?;
         if comp.tensors.is_empty() {
             return Err(Error::Unsupported(format!(
-                "cozytensors component {:?} has 0 tensors (opaque bundled asset; requires cozy-llama)",
+                "cozytensors component {:?} has 0 tensors (opaque bundled asset; no native loader)",
                 comp.name
             )));
         }
@@ -1364,7 +1362,7 @@ impl NativeTextEncoderService {
         if vision.is_some() && real_len != token_ids.len() {
             return Err(Error::Unsupported("padded multimodal prefill".into()));
         }
-        // Match cozy-llama: truncate real input, pad its full width, then trim the prefix.
+        // Truncate real input, pad its full width, then trim the prefix.
         let mult = pad_multiple.unwrap_or(1);
         let padded_len = token_ids
             .len()
@@ -1410,7 +1408,7 @@ impl NativeTextEncoderService {
             mask
         });
 
-        // Derive per-token modality tags matching `cozy-llama` (`0` = vision, `1` = text):
+        // Derive per-token modality tags (`0` = vision, `1` = text):
         // mark all injected vision pad slots AND adjacent `<|vision_start|>`/`<|vision_end|>`
         // boundary delimiters as `0u8`, then slice identically to `drop_prefix_tokens`.
         let mut full_tags = vec![1u8; real_len];
@@ -1725,8 +1723,8 @@ impl NativeTextEncoderService {
     }
 
     /// Encode `req` returning both hidden states and per-token modality tags (`0` = vision token,
-    /// `1` = text token, length == `output.token_count` after `drop_idx` slicing), matching
-    /// `cozy-llama`'s `token_tags` contract (`LlmClientTextEncoder::encode_with_tags`, `minimax-h3`).
+    /// `1` = text token, length == `output.token_count` after `drop_idx` slicing), the
+    /// [`TextEncoderService::encode_with_tags`] contract `minimax-h3` relies on.
     pub fn encode_with_tags(
         &self,
         req: &TextEncodeRequest,

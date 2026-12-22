@@ -22,10 +22,9 @@
 #   --source          Force keyless Engine control-plane source build (`cozy machine update --source`)
 #   --ssh             Explicit SSH transport escape hatch (via `cozy machine ssh` or direct `ssh`)
 #   --local           Compile locally on this workstation and push artifacts via `cozy machine update`
-#   --remote-build    Alias: use keyless `--source` for owned dev rentals, or SSH with `--ssh`/`--release`/`--with-llama`
+#   --remote-build    Alias: use keyless `--source` for owned dev rentals, or SSH with `--ssh`/`--release`
 #   --with-engine     Also build and update the `cozy` Engine binary (triggers Engine restart)
 #   --engine-only     Build just the remote `cozy` Engine binary (works on a CPU rental)
-#   --with-llama      Also build and push `cozy-llama` (uses `--ssh` or `--local`)
 #   --debug           Build debug profile (CARGO_PROFILE_DEV_DEBUG=0) for faster link cycles
 #   --release         Build release profile (uses `--ssh` or `--local`)
 #   --cozy <BIN>      Path to `cozy` CLI binary (default: cozy on PATH)
@@ -40,7 +39,7 @@ say() { printf '%s %s\n' "$(date -Is)" "$*"; }
 die() { printf '%s dev-remote: %s\n' "$(date -Is)" "$*" >&2; exit 1; }
 
 usage() {
-    sed -n '2,32p' "$root/scripts/dev-remote.sh" | sed 's/^# \{0,1\}//'
+    sed -n '2,31p' "$root/scripts/dev-remote.sh" | sed 's/^# \{0,1\}//'
 }
 
 is_ssh_host() {
@@ -302,7 +301,6 @@ mode=once
 transport=auto
 with_engine=0
 engine_only=0
-with_llama=0
 remote_build_flag=0
 profile=
 
@@ -338,9 +336,6 @@ while (($#)); do
             with_engine=1
             engine_only=1
             ;;
-        --with-llama)
-            with_llama=1
-            ;;
         --remote-build)
             remote_build_flag=1
             ;;
@@ -375,20 +370,19 @@ if [[ $transport != ssh ]] || { [[ -z ${COZY_SSH_HOST:-} ]] && ! is_ssh_host "$m
 fi
 
 # Resolve transport selection cleanly:
-# - Explicit `--source` forces keyless Engine control plane (debug profile, no llama).
+# - Explicit `--source` forces keyless Engine control plane (debug profile).
 # - Explicit `--ssh` or an SSH host (`user@host` / `COZY_SSH_HOST`) uses SSH transport.
 # - Explicit `--local` compiles on this workstation.
 # - `auto` defaults to keyless `--source` for owned dev rentals when compatible, and falls back
 #   automatically to SSH when Engine is down/unreachable, lacks `remote_build`, or when `--release`
-#   or `--with-llama` is requested.
+#   is requested.
 if [[ $transport == source ]]; then
-    ((with_llama == 0)) || die "--with-llama requires --ssh or --local (keyless --source builds the unified cozy binary)"
     [[ ${profile:-debug} == debug ]] || die "keyless --source builds use the incremental debug profile (use --ssh or --local for --release)"
     profile=debug
 elif [[ $transport == auto ]]; then
     if [[ -n ${COZY_SSH_HOST:-} ]] || is_ssh_host "$machine"; then
         transport=ssh
-    elif ((with_llama)) || [[ $profile == release ]]; then
+    elif [[ $profile == release ]]; then
         transport=ssh
     fi
 fi
@@ -411,7 +405,6 @@ if [[ $mode == watch ]]; then
     ((remote_build_flag)) && replay+=(--remote-build)
     ((with_engine)) && replay+=(--with-engine)
     ((engine_only)) && replay+=(--engine-only)
-    ((with_llama)) && replay+=(--with-llama)
     say "watching checkout for $machine (Ctrl-C to stop)"
     exec watchexec --debounce 500ms --on-busy-update queue --shell none \
         "${watch_args[@]}" \
@@ -498,23 +491,6 @@ build_local() {
     cp "$CARGO_TARGET_DIR/$out_subdir/cozy" "$staging/cozy"
     chmod 0755 "$staging/cozy"
 
-    if ((with_llama)); then
-        say "building cozy-llama ($profile) locally"
-        mkdir -p "$staging/strassen"
-
-        local llama_features="cuda,llama"
-        if [[ $(uname -s) == Darwin ]]; then
-            llama_features="metal,llama"
-        fi
-        cargo rustc --locked "${profile_flag[@]}" --jobs "$jobs" \
-            -p cozy-llm --bin cozy-llama --features "$llama_features" -- \
-            -C 'link-arg=-Wl,--disable-new-dtags' \
-            -C 'link-arg=-Wl,-rpath,$ORIGIN' \
-            -C 'link-arg=-Wl,-rpath,$ORIGIN/../lib/cozy/strassen'
-        cp "$CARGO_TARGET_DIR/$out_subdir/cozy-llama" "$staging/strassen/cozy-llama"
-        chmod 0755 "$staging/strassen/cozy-llama"
-    fi
-
     flock -u 8
     exec 8>&-
 }
@@ -533,10 +509,10 @@ build_remote_ssh() {
 
     sync_remote_source "$machine" "$remote_src" "$remote_target" "$remote_stage"
 
-    say "compiling on $machine ($profile, engine_only=$engine_only, with_llama=$with_llama, with_engine=$with_engine)"
+    say "compiling on $machine ($profile, engine_only=$engine_only, with_engine=$with_engine)"
     local build_cmd
-    build_cmd=$(printf 'bash -s -- %q %q %q %q %q %q %q %q' \
-        "$remote_src" "$remote_target" "$remote_stage" "$out_subdir" "$profile_flag" "$with_llama" "$with_engine" "$engine_only")
+    build_cmd=$(printf 'bash -s -- %q %q %q %q %q %q %q' \
+        "$remote_src" "$remote_target" "$remote_stage" "$out_subdir" "$profile_flag" "$with_engine" "$engine_only")
     run_remote_ssh "$machine" "$build_cmd" <<'REMOTE_BUILD'
 set -euo pipefail
 src="$1"
@@ -544,9 +520,8 @@ target="$2"
 stage="$3"
 out_subdir="$4"
 profile_flag="$5"
-with_llama="$6"
-with_engine="$7"
-engine_only="$8"
+with_engine="$6"
+engine_only="$7"
 
 export PATH="$HOME/.cargo/bin:/usr/local/cargo/bin:$PATH"
 export CARGO_TARGET_DIR="$target"
@@ -574,17 +549,6 @@ fi
 cargo build --locked ${profile_flag:+$profile_flag} ${extra_features:+$extra_features} --jobs "$jobs" --package cozy --bin cozy
 cp "$target/$out_subdir/cozy" "$stage/cozy"
 chmod 0755 "$stage/cozy"
-
-if [ "$with_llama" = "1" ]; then
-    mkdir -p "$stage/strassen"
-    cargo rustc --locked ${profile_flag:+$profile_flag} --jobs "$jobs" \
-        -p cozy-llm --bin cozy-llama --features cuda,llama -- \
-        -C 'link-arg=-Wl,--disable-new-dtags' \
-        -C 'link-arg=-Wl,-rpath,$ORIGIN' \
-        -C 'link-arg=-Wl,-rpath,$ORIGIN/../lib/cozy/strassen'
-    cp "$target/$out_subdir/cozy-llama" "$stage/strassen/cozy-llama"
-    chmod 0755 "$stage/strassen/cozy-llama"
-fi
 REMOTE_BUILD
 
     say "fetching compiled artifacts from $machine (never modifying live binaries over SSH)"
@@ -610,9 +574,6 @@ fi
 
 [[ -x "$staging/cozy" ]] || die "expected built cozy binary at $staging/cozy"
 update_args=(machine update "$machine" --engine "$staging/cozy")
-if ((with_llama)); then
-    update_args+=(--strassen "$staging/strassen")
-fi
 
 say "hot-swapping $machine via: $cozy_bin ${update_args[*]}"
 if ! "$cozy_bin" "${update_args[@]}"; then

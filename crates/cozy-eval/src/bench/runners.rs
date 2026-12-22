@@ -501,6 +501,8 @@ impl CozyRunner {
                         prompt_sent = out.rewritten_prompt;
                         rewrite_s = Some(out.rewrite_s);
                     }
+                    // A named enhancer nothing can serve: never score raw prompts as this arm.
+                    Err(err) if err.to_string().contains(api::error::LlmUnavailable::CODE) => return Err(err),
                     Err(err) => {
                         eprintln!(
                             "warning: Qwen-4 rewrite failed for {}/{}: {err}",
@@ -522,6 +524,7 @@ impl CozyRunner {
                     prompt_sent = out.rewritten_prompt;
                     rewrite_s = Some(out.rewrite_s);
                 }
+                Err(err) if err.to_string().contains(api::error::LlmUnavailable::CODE) => return Err(err),
                 Err(err) => {
                     eprintln!(
                         "warning: Native PE rewrite failed for {}/{}: {err}",

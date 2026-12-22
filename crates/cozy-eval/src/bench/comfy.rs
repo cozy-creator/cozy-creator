@@ -3,7 +3,7 @@
 //! Executes ComfyUI inside its own isolated venv on a rented GPU pod via `cozy machine ssh`
 //! (zero standalone Python files in `cozy-creator`), enforcing:
 //! 1. **Idle-GPU preflight check**: runs `nvidia-smi --query-compute-apps=...` before ComfyUI
-//!    starts and aborts immediately if `> 1024 MiB` is in use (e.g. `cozy-llama` prewarm).
+//!    starts and aborts immediately if `> 1024 MiB` is in use (e.g. a resident Cozy worker).
 //! 2. **Pinned isolated dependencies**: installs pinned `torch`, `comfy-kitchen`, `comfy-aimdo`,
 //!    `huggingface_hub`, and `transformers` into `<comfy_dir>/.venv`.
 //! 3. **Full traceback capture**: never swallows `str(e)` or tracebacks — full Python tracebacks
@@ -34,7 +34,7 @@ use crate::{EvalError, Result};
 pub const DEFAULT_POD_COMFY_DIR: &str = "/var/tmp/cozy-bench-comfy";
 
 /// Maximum GPU memory (MiB) permitted in use before ComfyUI starts.
-/// Exceeding this threshold aborts immediately so residual `cozy-llama` or worker allocations
+/// Exceeding this threshold aborts immediately so residual Cozy worker allocations
 /// never corrupt ComfyUI VRAM / latency measurements.
 pub const IDLE_GPU_MAX_USED_MIB: u64 = 1024;
 
@@ -160,7 +160,7 @@ pub fn parse_nvidia_smi_compute_apps(stdout: &str) -> Vec<GpuComputeApp> {
 /// Validate that GPU memory used by active compute apps does not exceed `max_mib` (default 1024 MiB).
 ///
 /// Returns `Ok(total_used_mib)` when idle, or `Err(EvalError::Runner(...))` listing every active
-/// `pid`, `process_name`, and `used_mib` so the operator immediately sees e.g. `cozy-llama` prewarm.
+/// `pid`, `process_name`, and `used_mib` so the operator immediately sees e.g. a resident Cozy worker.
 pub fn validate_gpu_idle(
     pod_name: &str,
     apps: &[GpuComputeApp],
@@ -173,7 +173,7 @@ pub fn validate_gpu_idle(
             .map(|a| format!("pid={} process={} used={} MiB", a.pid, a.process_name, a.used_mib))
             .collect();
         return Err(EvalError::Runner(format!(
-            "FATAL PREFLIGHT: GPU on pod `{pod_name}` is not idle before ComfyUI ({total_used_mib} MiB > {max_mib} MiB limit in use): [{}]. Stop active GPU processes (e.g. cozy-llama prewarm) before running ComfyUI.",
+            "FATAL PREFLIGHT: GPU on pod `{pod_name}` is not idle before ComfyUI ({total_used_mib} MiB > {max_mib} MiB limit in use): [{}]. Stop active GPU processes (e.g. a resident Cozy worker) before running ComfyUI.",
             details.join("; ")
         )));
     }
@@ -288,7 +288,7 @@ impl ComfyRunner {
     }
 
     /// Ask Cozy to evict idle GPU residency and pause speculative `ahead` prewarm on `pod_name`
-    /// (`cozy machine evict <pod>`) so `cozy-llama` never steals VRAM during ComfyUI execution.
+    /// (`cozy machine evict <pod>`) so Cozy never holds VRAM during ComfyUI execution.
     pub fn evict_cozy_gpu(&self, pod_name: &str) {
         if self.dry_run {
             return;
@@ -2278,8 +2278,8 @@ mod tests {
         assert_eq!(apps_small[0].used_mib, 256);
         assert_eq!(validate_gpu_idle("pod-a", &apps_small, IDLE_GPU_MAX_USED_MIB).unwrap(), 384);
 
-        // 3. `cozy-llama` prewarm using 18432 MiB -> FATAL PREFLIGHT abort with exact PID/process/MiB
-        let busy = "9123, /usr/local/bin/cozy-llama, 18432 MiB\n";
+        // 3. Resident Cozy worker using 18432 MiB -> FATAL PREFLIGHT abort with exact PID/process/MiB
+        let busy = "9123, /usr/local/bin/cozy, 18432 MiB\n";
         let apps_busy = parse_nvidia_smi_compute_apps(busy);
         assert_eq!(apps_busy.len(), 1);
         let err = validate_gpu_idle("h100-pod", &apps_busy, IDLE_GPU_MAX_USED_MIB)
@@ -2287,7 +2287,10 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("FATAL PREFLIGHT"), "got: {msg}");
         assert!(msg.contains("9123"), "must report exact PID, got: {msg}");
-        assert!(msg.contains("cozy-llama"), "must report exact process name, got: {msg}");
+        assert!(
+            msg.contains("process=/usr/local/bin/cozy "),
+            "must report exact process name, got: {msg}"
+        );
         assert!(msg.contains("18432 MiB"), "must report exact MiB, got: {msg}");
 
         // 4. Multiple processes individually < 1024 MiB whose sum > 1024 MiB -> abort

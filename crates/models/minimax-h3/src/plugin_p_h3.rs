@@ -163,7 +163,7 @@ pub fn ph3_encoded_prompt(prompt: &str, edit: bool) -> String {
 }
 
 /// Build the canonical P-H3-Image Qwen3-VL-4B `[12, 18, 24, 30]` + post-final-norm (`35`)
-/// [`TextEncodeRequest`], matching `LlmHiddenStateQuery::p_h3_image_qwen3_vl` 100%.
+/// [`TextEncodeRequest`].
 pub fn p_h3_image_text_encode_request(
     prompt: &str,
     references: Vec<TextEncodeRefMedia>,

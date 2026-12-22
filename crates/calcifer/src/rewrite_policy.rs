@@ -14,13 +14,20 @@
 //! 5. `Qwen4` -> explicit generic Qwen-4 even if the tool also declares a native enhancer.
 //! 6. `Explicit(model_ref)` -> explicit user-selected VLM checkpoint.
 //!
-//! Runtime failures of a configured enhancer are NEVER silently turned into a fallback or raw run.
+//! An enhancer this build has no runtime for (Owner decision 2026-12-22: enhancers "are optional after
+//! all") is skipped on `Auto`: the run continues with the original prompt and says so. One the user
+//! named (`Native`, `Qwen4`, `Explicit`) is refused with `llm_unavailable` instead. An enhancer that
+//! runs and fails is NEVER silently turned into a fallback or raw run.
 
 use ::api::{
     calcifer::tool::{self, Tool, ToolRewriter},
-    error::{Error, Kind},
+    error::{Error, Kind, LlmUnavailable},
     model_ref::{self, ModelRef},
 };
+
+/// Said once on a run whose automatic enhancement was skipped.
+pub(crate) const SKIPPED_NOTE: &str =
+    "Prompt enhancement skipped: no enhancer is available yet; rendered with your original prompt.";
 
 /// Parsed user/node/request preference for prompt enhancement.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,6 +115,8 @@ pub(crate) enum ResolvedEnhancer {
     Disabled,
     /// Tool is not eligible for automatic prompt enhancement (non-prompt / utility / VLM / `cozy/*`).
     Ineligible,
+    /// `Auto` picked an enhancer no runtime can serve: the original prompt is sent ([`SKIPPED_NOTE`]).
+    Unavailable,
     /// Tool's declared official native prompt enhancer.
     Native(ToolRewriter),
     /// Generic Qwen-4 prompt enhancer with the tool's prompt profile.
@@ -120,7 +129,7 @@ impl ResolvedEnhancer {
     /// Human-readable enhancer label shown in UI/CLI before Render and recorded on takes.
     pub(crate) fn label(&self) -> Option<&str> {
         match self {
-            Self::Disabled | Self::Ineligible => None,
+            Self::Disabled | Self::Ineligible | Self::Unavailable => None,
             Self::Native(meta) => Some(meta.label.as_str()),
             Self::Qwen4 => Some("Qwen-4"),
             Self::Explicit(r) => Some(r.as_str()),
@@ -130,7 +139,7 @@ impl ResolvedEnhancer {
     /// Stable enhancer id (`"native"`, `"qwen4"`, or explicit ref) for cache keys and provenance.
     pub(crate) fn id(&self) -> Option<&str> {
         match self {
-            Self::Disabled | Self::Ineligible => None,
+            Self::Disabled | Self::Ineligible | Self::Unavailable => None,
             Self::Native(meta) => Some(meta.id.as_str()),
             Self::Qwen4 => Some("qwen4"),
             Self::Explicit(r) => Some(r.as_str()),
@@ -138,8 +147,46 @@ impl ResolvedEnhancer {
     }
 
     pub(crate) fn is_active(&self) -> bool {
-        !matches!(self, Self::Disabled | Self::Ineligible)
+        !matches!(self, Self::Disabled | Self::Ineligible | Self::Unavailable)
     }
+
+    /// The callable that would run this enhancer for `tool_id`; None when nothing would run.
+    fn target(&self, tool_id: &str) -> Option<String> {
+        match self {
+            Self::Disabled | Self::Ineligible | Self::Unavailable => None,
+            Self::Native(_) => {
+                let (pkg, entrypoint) = crate::rewrite::parse_tool_parts(tool_id);
+                let config = ::api::prompt_compiler::resolve_native_rewriter_config(&pkg, None, &entrypoint);
+                Some(::api::prompt_compiler::native_rewriter_target(config.as_ref()).to_owned())
+            }
+            Self::Qwen4 => Some(crate::vlm::QWEN4_ASK.to_owned()),
+            Self::Explicit(r) => Some(crate::rewrite::explicit_enhancer_target(r).to_owned()),
+        }
+    }
+
+    /// This pick, held to whether a runtime exists for it (`::api::builtins::servable`).
+    pub(crate) fn when_servable(self, choice: &EnhancementChoice, tool_id: &str) -> Result<Self, Error> {
+        let servable = self.servable(tool_id);
+        self.settle(choice, servable)
+    }
+
+    pub(crate) fn servable(&self, tool_id: &str) -> Result<(), LlmUnavailable> {
+        self.target(tool_id).map_or(Ok(()), |target| ::api::builtins::servable(&target))
+    }
+
+    fn settle(self, choice: &EnhancementChoice, servable: Result<(), LlmUnavailable>) -> Result<Self, Error> {
+        match servable {
+            Ok(()) => Ok(self),
+            Err(_) if matches!(choice, EnhancementChoice::Auto) => Ok(Self::Unavailable),
+            Err(why) => Err(unavailable(self.label().unwrap_or("prompt enhancer"), why)),
+        }
+    }
+}
+
+/// The refusal of an enhancer no runtime can serve. `Validation`: asking again changes nothing.
+pub(crate) fn unavailable(label: &str, why: LlmUnavailable) -> Error {
+    Error::new(Kind::Validation, LlmUnavailable::CODE, format!("{label} can't enhance prompts yet: {why}."))
+        .remedy("Render with your original prompt: leave the enhancer on auto, or turn it off.")
 }
 
 /// Splits a tool identifier (`[org/]pkg/fn[@release]`) into `(package, callable_name)`.
@@ -203,8 +250,19 @@ pub(crate) fn tool_capability(
     (eligible, native)
 }
 
-/// Resolves `(choice, tool)` into the concrete enhancer to run (or `Disabled` / `Ineligible`).
+/// Resolves `(choice, tool)` into the enhancer to run, or why none does: `Disabled`, `Ineligible`, or
+/// `Unavailable` on `Auto`. A named enhancer nothing can serve is refused with `llm_unavailable`.
 pub(crate) fn resolve_enhancer(
+    choice: &EnhancementChoice,
+    tool_id: &str,
+    resolved_tool: Option<&Tool>,
+    has_prompt_field_override: Option<bool>,
+) -> Result<ResolvedEnhancer, Error> {
+    pick_enhancer(choice, tool_id, resolved_tool, has_prompt_field_override)?.when_servable(choice, tool_id)
+}
+
+/// The enhancer `(choice, tool)` names, whether or not a runtime exists for it.
+pub(crate) fn pick_enhancer(
     choice: &EnhancementChoice,
     tool_id: &str,
     resolved_tool: Option<&Tool>,
@@ -268,29 +326,29 @@ mod tests {
             "ideogram-4-6/generate",
             "qwen-image-2/image",
         ] {
-            let resolved = resolve_enhancer(&EnhancementChoice::Auto, tool_id, None, None).unwrap();
+            let resolved = pick_enhancer(&EnhancementChoice::Auto, tool_id, None, None).unwrap();
             assert!(
                 matches!(resolved, ResolvedEnhancer::Native(_)),
                 "expected native enhancer for {tool_id}, got {resolved:?}"
             );
             // Explicit Qwen-4 override is honored on native-capable tools.
-            let q4 = resolve_enhancer(&EnhancementChoice::Qwen4, tool_id, None, None).unwrap();
+            let q4 = pick_enhancer(&EnhancementChoice::Qwen4, tool_id, None, None).unwrap();
             assert_eq!(q4, ResolvedEnhancer::Qwen4);
             // Opt-out disables enhancement.
-            let off = resolve_enhancer(&EnhancementChoice::Off, tool_id, None, None).unwrap();
+            let off = pick_enhancer(&EnhancementChoice::Off, tool_id, None, None).unwrap();
             assert_eq!(off, ResolvedEnhancer::Disabled);
         }
 
         // MiniMax H3 VIDEO and SDXL have no official native enhancer -> Auto falls back to Qwen-4 (cl-1428).
         for tool_id in ["minimax-h3/generate", "minimax-h3/edit", "sdxl/image"] {
-            let resolved = resolve_enhancer(&EnhancementChoice::Auto, tool_id, None, None).unwrap();
+            let resolved = pick_enhancer(&EnhancementChoice::Auto, tool_id, None, None).unwrap();
             assert_eq!(
                 resolved,
                 ResolvedEnhancer::Qwen4,
                 "expected Qwen-4 fallback for {tool_id}"
             );
             // Requesting native explicitly on a tool without one fails loudly.
-            assert!(resolve_enhancer(&EnhancementChoice::Native, tool_id, None, None).is_err());
+            assert!(pick_enhancer(&EnhancementChoice::Native, tool_id, None, None).is_err());
         }
 
         // Utility / VLM / non-prompt tools are ineligible (never recursively enhanced).
@@ -303,12 +361,40 @@ mod tests {
             "minimax-h3/quantize",
             "hunyuan-image-3/think",
         ] {
-            let resolved = resolve_enhancer(&EnhancementChoice::Auto, tool_id, None, None).unwrap();
+            let resolved = pick_enhancer(&EnhancementChoice::Auto, tool_id, None, None).unwrap();
             assert_eq!(
                 resolved,
                 ResolvedEnhancer::Ineligible,
                 "expected Ineligible for {tool_id}"
             );
+        }
+    }
+
+    #[test]
+    fn owner_decision_2026_12_22_auto_skips_an_unservable_enhancer_and_a_named_one_is_refused() {
+        // `minimax-h3-image` has a native enhancer; `sdxl` falls back to Qwen-4.
+        let named = EnhancementChoice::Explicit("qwen/qwen3.5-9b@0.2.0".to_owned());
+        for (choice, tool_id) in [
+            (EnhancementChoice::Auto, "minimax-h3-image/generate"),
+            (EnhancementChoice::Auto, "sdxl/image"),
+            (EnhancementChoice::Native, "minimax-h3-image/generate"),
+            (EnhancementChoice::Qwen4, "sdxl/image"),
+            (named, "sdxl/image"),
+        ] {
+            let picked = pick_enhancer(&choice, tool_id, None, None).unwrap();
+            assert_eq!(picked.clone().settle(&choice, Ok(())).unwrap(), picked);
+            let without = picked.clone().settle(&choice, Err(LlmUnavailable));
+            if choice == EnhancementChoice::Auto {
+                let skipped = without.clone().unwrap();
+                assert_eq!(skipped, ResolvedEnhancer::Unavailable);
+                assert!(!skipped.is_active() && skipped.id().is_none() && skipped.label().is_none());
+            } else {
+                assert_eq!(without.clone().unwrap_err().code, LlmUnavailable::CODE);
+            }
+            // The shared decision follows what the engine can run, not a list of its own.
+            let target = picked.target(tool_id).unwrap();
+            let expected = if ::api::builtins::servable(&target).is_ok() { Ok(picked) } else { without };
+            assert_eq!(resolve_enhancer(&choice, tool_id, None, None), expected);
         }
     }
 }

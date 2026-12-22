@@ -106,7 +106,7 @@ impl ModuleArtifact {
 /// either a first-party model `family` built into `cozy`, or a sandboxed `.wasm` component module.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PackageKind {
-    /// First-party model app built into `cozy` (`cozy-runtime` or `cozy-llama`), manifest-only release.
+    /// First-party model app built into `cozy` (`cozy-runtime`), manifest-only release.
     Builtin { family: String },
     /// Sandboxed `wasm32-wasip2` component package implementing `cozy:plugin@0.2.0`.
     Wasm {
@@ -833,7 +833,7 @@ pub struct PackageManifest {
     /// Minimum compatible `cozy` SemVer requirement (e.g. `">=0.29.0"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cozy: Option<String>,
-    /// First-party model family served by `cozy-runtime` / `cozy-llama` (mutually exclusive with `module`).
+    /// First-party model family served by `cozy-runtime` (mutually exclusive with `module`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub family: Option<String>,
     /// Sandboxed `.wasm` component module descriptor (mutually exclusive with `family`).

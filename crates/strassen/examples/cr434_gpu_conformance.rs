@@ -355,9 +355,15 @@ fn query_nvidia_smi_info() -> (String, String, String) {
     if let Ok(out) = std::process::Command::new("nvidia-smi").output()
         && out.status.success()
         && let Ok(text) = String::from_utf8(out.stdout)
-        && let Some(pos) = text.find("CUDA Version:")
+        && let Some((pos, label_len)) = text
+            .find("CUDA Version:")
+            .map(|p| (p, "CUDA Version:".len()))
+            .or_else(|| {
+                text.find("CUDA UMD Version:")
+                    .map(|p| (p, "CUDA UMD Version:".len()))
+            })
     {
-        let rest = &text[pos + "CUDA Version:".len()..];
+        let rest = &text[pos + label_len..];
         if let Some(ver) = rest.split_whitespace().next() {
             let clean = ver.trim_matches(|c: char| !c.is_ascii_digit() && c != '.');
             if !clean.is_empty() {
@@ -4827,8 +4833,8 @@ fn case_9_gather_and_moe(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseRece
     // so Block 0 (~12.77 MiB -> 14 MiB VMM) + Block 1 (8 MiB) + arena (2 MiB) = 24 MiB exceeds
     // the 20 MiB VRAM cap, forcing Block 0 (the 16-expert MoE) to stream nonresidency while
     // contributing a verified non-zero residual (`GEMINI-NEXT-8` §7)!
-    let up_res_w = bf16_roundtrip(&det_f32(8192 * dim, 985, 0.02));
-    let down_res_w = bf16_roundtrip(&det_f32(dim * 8192, 986, 0.006));
+    let up_res_w = bf16_roundtrip(&det_f32(8192 * dim, 985, 0.08));
+    let down_res_w = bf16_roundtrip(&det_f32(dim * 8192, 986, 0.03));
     store
         .insert_bf16("model", "blocks.1.up_res.weight", [8192, dim], &up_res_w)
         .map_err(|e| e.to_string())?;

@@ -34,7 +34,7 @@ pub(crate) struct PromptExpanderArgs {
     /// Optional 1-indexed deterministic item shard (`INDEX/TOTAL`, e.g. `1/4`) for parallel GPU pods.
     #[arg(long, value_name = "INDEX/TOTAL")]
     shard: Option<String>,
-    /// Target Cozy machine (`cozy run --on <machine>`) for rendering (and default for rewriter & VLM judge).
+    /// Target Cozy machine (`cozy run --on <machine>`) for rendering (and default for the rewriter).
     #[arg(long)]
     machine: Option<String>,
     /// Optional target model precision lane (`bf16`, `fp8`, `int8`).
@@ -176,7 +176,6 @@ impl PromptExpanderArgs {
             }
         }
         self.native_scorers.validate_retired_flags()?;
-        self.vlm.validate_retired_flags()?;
         Ok(())
     }
 
@@ -218,6 +217,9 @@ impl PromptExpanderArgs {
 
     pub(crate) fn run(self) -> Result<ExitCode> {
         self.reject_retired_flags()?;
+        // Judging is on by default: refuse before any download, rewrite or render.
+        let judge = !(self.skip_judge || self.dry_run);
+        let vlm_backend = self.vlm.connect(judge, &self.vlm_model)?.filter(|_| judge);
         let (loaded_corpus, ds_dir) = self.load_corpus()?;
 
         let catalog = prompt_expander_model_catalog();
@@ -261,18 +263,6 @@ impl PromptExpanderArgs {
                 &self.cozy_bin,
                 self.timeout,
             )?)
-        };
-
-        // Build optional VLM judge backend (defaults to `--machine` unless `--skip-judge` or `--dry-run`).
-        let vlm_backend = if self.skip_judge || self.dry_run {
-            None
-        } else {
-            self.vlm.connect(
-                PathBuf::from(&self.cozy_bin),
-                Some(proj_dir.clone()),
-                self.vlm_model,
-                self.machine.clone(),
-            )?
         };
 
         // Load optional native Strassen DINOv2-I scorer (retired PickScore/CLIP-T flags fail loudly).

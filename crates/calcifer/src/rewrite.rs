@@ -349,7 +349,7 @@ pub(crate) fn max_tokens_for(profile: &PromptProfile, supports_negative: bool) -
 }
 
 /// Splits a Cozy tool target (`[org/]package[/function][@release]`) into lowercase `(package, function)`.
-fn parse_tool_parts(tool: &str) -> (String, String) {
+pub(crate) fn parse_tool_parts(tool: &str) -> (String, String) {
     let trimmed = tool.trim();
     let without_release = trimmed.split('@').next().unwrap_or(trimmed).trim();
     let segments: Vec<&str> = without_release
@@ -1566,7 +1566,18 @@ fn replace_angle_image_mentions(
     .to_owned()
 }
 
-/// Resolves an optional `rewriter` override (`None` / `"auto"` -> native when declared else Qwen-4,
+/// The callable that runs the user-selected enhancer checkpoint `raw`.
+pub(crate) fn explicit_enhancer_target(raw: &str) -> &'static str {
+    let lower = model_ref::components(raw).0.to_ascii_lowercase();
+    if lower.contains("qwen4") || lower.contains("qwen-4") {
+        crate::vlm::QWEN4_ASK
+    } else {
+        "qwen3.5/ask"
+    }
+}
+
+/// Compiles the plan of an optional `rewriter` override; whether its enhancer can run is
+/// [`crate::rewrite_policy::resolve_enhancer`]'s answer, asked first (`None` / `"auto"` -> native when declared else Qwen-4,
 /// `"native"` -> declarative `ModelSpec` / `cozy.package/1` native plan, or explicit model ref).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_rewriter_override(
@@ -1589,11 +1600,11 @@ pub(crate) fn resolve_rewriter_override(
     use crate::rewrite_policy::{EnhancementChoice, ResolvedEnhancer};
 
     let choice = EnhancementChoice::parse(rewriter, false)?;
-    let resolved = crate::rewrite_policy::resolve_enhancer(&choice, tool, resolved_tool, Some(true))?;
+    let picked = crate::rewrite_policy::pick_enhancer(&choice, tool, resolved_tool, Some(true))?;
     let builtin_tool = ::api::builtins::tool_of(tool);
     let (pkg, entrypoint) = parse_tool_parts(tool);
 
-    let native_meta = match resolved {
+    let native_meta = match picked {
         ResolvedEnhancer::Disabled => {
             return Err(Error::new(
                 Kind::Validation,
@@ -1601,17 +1612,10 @@ pub(crate) fn resolve_rewriter_override(
                 "Prompt enhancement is turned off for this box.",
             ));
         }
-        ResolvedEnhancer::Ineligible | ResolvedEnhancer::Qwen4 => return Ok(None),
+        ResolvedEnhancer::Ineligible | ResolvedEnhancer::Unavailable | ResolvedEnhancer::Qwen4 => return Ok(None),
         ResolvedEnhancer::Explicit(raw) => {
-            let (base, _) = model_ref::components(&raw);
-            let lower = base.to_ascii_lowercase();
-            let is_qwen4 = lower.contains("qwen4") || lower.contains("qwen-4");
-            let target = if is_qwen4 {
-                "qwen4/ask"
-            } else {
-                "qwen3.5/ask"
-            };
-            let thinking = if is_qwen4 {
+            let target = explicit_enhancer_target(&raw);
+            let thinking = if target == crate::vlm::QWEN4_ASK {
                 thinking_enabled_for(default_profile)
             } else {
                 false
@@ -3386,7 +3390,7 @@ mod tests {
             .is_none()
         );
 
-        // 1. MiniMax-H3-Image PE leaves `system` empty so `cozy-llama` loads the checkpoint's
+        // 1. MiniMax-H3-Image PE leaves `system` empty so the LLM runtime loads the checkpoint's
         //    verbatim `prompt/t2i/*` & `prompt/edit/*` author assets, with top_k=20 and thinking=true.
         let mm = resolve_rewriter_override(
             Some("native"),

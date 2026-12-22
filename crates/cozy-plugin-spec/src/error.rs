@@ -4,6 +4,17 @@ use thiserror::Error;
 
 use crate::types::MediaKind;
 
+/// A request needs an LLM or LLM text encoder, and none exists: `cozy-llama` was deleted and the
+/// native path is pending (cr-445). Raised before any GPU work; never skip the encoder instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+#[error("LLM runtime removed (cozy-llama deleted 2026-12-22); native LLM path pending (cr-445)")]
+pub struct LlmUnavailable;
+
+impl LlmUnavailable {
+    /// Stable refusal code on the wire (`Outcome::code`, `api::error::Error::code`).
+    pub const CODE: &'static str = "llm_unavailable";
+}
+
 /// Error produced when deserializing, validating, or resolving a model's typed inputs.
 #[derive(Clone, Debug, PartialEq, Error)]
 pub enum SchemaError {

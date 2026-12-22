@@ -184,7 +184,7 @@ pub struct SampledVideoSchedule {
 }
 
 /// Format a video-pair midpoint timestamp using exact IEEE-754 round-half-to-even (`<{ts:.1f} seconds>`),
-/// matching `crates/llm/src/vision.rs:186-196` and Diffusers MiniMax-H3 (`encoders.py:603`).
+/// matching Diffusers MiniMax-H3 (`encoders.py:603`).
 ///
 /// At 2 fps (`dt = 0.5 s`), frame pairs `(0, 1)`, `(2, 3)`, `(4, 5)` have midpoints `0.25`, `1.25`,
 /// `2.25`, which round half-to-even to `<0.2 seconds>`, `<1.2 seconds>`, `<2.2 seconds>` (never
@@ -196,7 +196,7 @@ pub fn format_qwen3vl_timestamp(ts: f64) -> String {
 
 /// Sample conditioning frames from a reference video and compute per-pair timestamps.
 ///
-/// Exact parity with `crates/llm/src/vision.rs:208-283` and Diffusers 0.40.0
+/// Exact parity with Diffusers 0.40.0
 /// `MiniMaxH3Ref2VATextEncoderStep._sample_video_condition_frames`:
 /// - Walks `cursor = 0.0` by `stride = source_fps / sample_fps`, selecting `round_ties_even(cursor)`
 ///   while `< total_frames` and deduplicating consecutive equal indices.
@@ -280,7 +280,7 @@ pub fn sample_video_condition_frames(
 }
 
 /// Compute per-pair block timestamps directly from already-sampled video frames at `sample_fps`
-/// (or explicit per-frame timestamps when supplied), matching `crates/llm/src/vision.rs:287-345`.
+/// (or explicit per-frame timestamps when supplied).
 pub fn video_block_timestamps_from_frames(
     num_sampled_frames: usize,
     sample_fps: f64,
@@ -1291,7 +1291,7 @@ mod tests {
 
     #[test]
     fn video_sampling_and_half_even_timestamps_match_qwen3vl_spec() {
-        // IEEE-754 round-half-to-even timestamp formatting (matching crates/llm/src/vision.rs:186-196).
+        // IEEE-754 round-half-to-even timestamp formatting.
         assert_eq!(format_qwen3vl_timestamp(0.25), "<0.2 seconds>");
         assert_eq!(format_qwen3vl_timestamp(1.25), "<1.2 seconds>");
         assert_eq!(format_qwen3vl_timestamp(2.25), "<2.2 seconds>");

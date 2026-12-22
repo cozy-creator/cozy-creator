@@ -138,8 +138,7 @@ impl MossControlKind {
 }
 
 /// Build the canonical Qwen3.5-9B `FinalNorm` [`TextEncodeRequest`] for MOSS-Image with optional
-/// inline control pictures (`Picture {idx}: <__media__>` ahead of the prompt inside the user turn),
-/// matching `LlmHiddenStateQuery::moss_image_qwen35_with_pictures` 100%.
+/// inline control pictures (`Picture {idx}: <__media__>` ahead of the prompt inside the user turn).
 pub fn moss_image_text_encode_request(
     prompt: &str,
     images: Vec<TextEncodeRgbImage>,

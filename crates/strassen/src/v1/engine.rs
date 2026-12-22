@@ -2545,17 +2545,7 @@ impl Engine {
     /// Batched D2H pinned capture (Trigger 2) runs ONLY for the evicted batch, stopping as soon as
     /// `remaining_shortfall(freed_so_far) == 0`. Returning `usize::MAX` performs a full single-batch
     /// reclaim of all regions owned by this engine (identical to [`Self::reclaim_own_vmm_weights`]).
-    pub fn reclaim_own_vmm_weights_deficit(&self, remaining_shortfall: impl FnMut(usize) -> usize) -> usize {
-        self.reclaim_own_vmm_weights_deficit_with_host_capture(true, remaining_shortfall)
-    }
-
-    /// Deficit-sized VMM reclaim with explicit control over D2H pinned host capture (`false` skips
-    /// host copies on low-RAM containers before a `cozy-llama` load).
-    pub fn reclaim_own_vmm_weights_deficit_with_host_capture(
-        &self,
-        #[allow(unused_variables)] allow_host_capture: bool,
-        mut remaining_shortfall: impl FnMut(usize) -> usize,
-    ) -> usize {
+    pub fn reclaim_own_vmm_weights_deficit(&self, mut remaining_shortfall: impl FnMut(usize) -> usize) -> usize {
         let initial_shortfall = remaining_shortfall(0);
         if initial_shortfall == 0 {
             return 0;
@@ -2672,12 +2662,6 @@ impl Engine {
                         batch_candidates.iter().map(|c| c.region_id).collect();
                     let mut batch = PinnedDtoHBatch::new(Arc::clone(&cuda.driver), cuda.copy_stream);
                     for cand in batch_candidates {
-                        if !allow_host_capture {
-                            if let EvictableRegion::Baked(o) = &evictables[cand.index] && !o.has_host_buf() && !o.is_pinned_ready() {
-                                o.region.set_evict_capture_needed(false);
-                            }
-                            continue;
-                        }
                         match &evictables[cand.index] {
                             EvictableRegion::Base(bound) => {
                                 let Some(alloc_len) = bound.needs_pinned_host_capture() else {
@@ -2797,18 +2781,9 @@ impl Engine {
                         }
                     }
                     evicted_regions = evicted_regions.saturating_add(batch_ids.len());
-                    let released = cuda.varena_device
+                    cuda.varena_device
                         .reclaim_regions_on_stream(&batch_ids, true, cuda.compute_stream.as_u64())
-                        .unwrap_or(0);
-                    if !allow_host_capture {
-                        for cand in batch_candidates {
-                            if let EvictableRegion::Baked(overlay) = &evictables[cand.index] && !overlay.has_host_buf() {
-                                if !overlay.region.holds_contents() { overlay.mark_unbacked_evicted(); }
-                                else { overlay.region.set_evict_capture_needed(true); }
-                            }
-                        }
-                    }
-                    released
+                        .unwrap_or(0)
                 },
             );
             if !full_reclaim && evicted_regions > 0 {

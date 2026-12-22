@@ -34,7 +34,7 @@ pub enum MetricCostClass {
     CheapDeterministic,
     /// Lightweight local vision model (YuNet, ArcFace, CLIP/DINOv2).
     SmallModel,
-    /// Large multimodal judge or heavy neural scorer (e.g. Qwen2.5-VL-7B via `cozy-llama`).
+    /// Large multimodal judge or heavy neural scorer (e.g. a Qwen2.5-VL-7B VLM judge).
     ModelBacked,
 }
 

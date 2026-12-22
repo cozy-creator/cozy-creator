@@ -1,8 +1,6 @@
 # Varena: one authority for a process's GPU memory
 
-Varena is an original Rust `rlib` implementation against the CUDA Driver API and Metal unified
-memory, statically linked by `cozy-runtime` and `cozy-llama` (and pure-CPU `varena::ledger` by
-`cozy` and `tfs`). See [ARCHITECTURE.md](ARCHITECTURE.md) for the monorepo crate boundary.
+Varena is an original Rust `rlib` implementation against the CUDA Driver API and Metal unified memory, statically linked by `cozy-runtime` (and pure-CPU `varena::ledger` by `cozy` and `tfs`). See [ARCHITECTURE.md](ARCHITECTURE.md) for the monorepo crate boundary.
 
 ## Who decides
 
