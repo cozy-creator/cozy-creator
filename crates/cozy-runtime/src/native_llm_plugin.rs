@@ -920,9 +920,7 @@ impl LlmLogitFilter for LlguidanceLogitFilter {
 fn map_author_err(err: AuthorError) -> ModelError {
     match err {
         AuthorError::Cancelled => ModelError::Cancelled,
-        AuthorError::Backend { detail, .. }
-            if detail.to_ascii_lowercase().contains("cancelled") =>
-        {
+        AuthorError::Exec(ref e) if e.to_string().to_ascii_lowercase().contains("cancelled") => {
             ModelError::Cancelled
         }
         other => ModelError::Execution(other.to_string()),

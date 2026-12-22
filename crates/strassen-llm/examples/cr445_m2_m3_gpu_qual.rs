@@ -22,9 +22,10 @@
 use std::future::{Future, IntoFuture};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use strassen::author::facade::{SessionRequestHost, with_request};
@@ -35,7 +36,9 @@ use strassen::author::{
 #[cfg(feature = "cuda")]
 use strassen::engine::EngineConfig;
 use strassen::exec::{CudaExecBackend, LiveBackendConfig};
-use strassen::prelude::{DraftPolicy, GenerateOptions, Grammar, Media, Sampling};
+use strassen::prelude::{
+    DraftPolicy, GenerateOptions, Grammar, Media, Part, Sampling, StopReason, Stream, TextDelta,
+};
 use strassen::tokenizer::Tokenizer;
 use strassen::{Engine, HardwareBudget, SmArch};
 use strassen_kernels::{discover_sidecar_path, loaded_sidecar_identity, pins::sha256_file};
@@ -513,14 +516,23 @@ fn open_engine(require_cuda: bool) -> Result<(Arc<Engine>, bool), String> {
     Ok((Engine::cpu(SmArch::Sm120), false))
 }
 
-fn build_session(
+fn build_session_with_cancel(
     engine: &Arc<Engine>,
     is_cuda: bool,
     enable_cuda_graphs: bool,
     store: Arc<CheckpointWeightStore>,
     budget: HardwareBudget,
+    req_id: u64,
+    cancel: Option<Arc<AtomicBool>>,
 ) -> Result<AuthorSession, String> {
-    let spec = RequestSpec::new(1, OperationId::new("strassen-llm", "cr445-m2-m3-qual"), budget);
+    let mut spec = RequestSpec::new(
+        req_id,
+        OperationId::new("strassen-llm", "cr445-m2-m3-qual"),
+        budget,
+    );
+    if let Some(c) = cancel {
+        spec = spec.with_cancel(c);
+    }
     let cfg = LiveBackendConfig {
         enable_cuda_graphs,
         ..LiveBackendConfig::default()
@@ -534,6 +546,16 @@ fn build_session(
     let mut session = AuthorSession::with_backend(backend, spec);
     session.rebind_weights(store);
     Ok(session)
+}
+
+fn build_session(
+    engine: &Arc<Engine>,
+    is_cuda: bool,
+    enable_cuda_graphs: bool,
+    store: Arc<CheckpointWeightStore>,
+    budget: HardwareBudget,
+) -> Result<AuthorSession, String> {
+    build_session_with_cancel(engine, is_cuda, enable_cuda_graphs, store, budget, 1, None)
 }
 
 fn load_hf_tokenizer(dir: &Path) -> Result<Tokenizer, String> {
@@ -1035,6 +1057,34 @@ fn run_qwen3_5_suite(
                 " degrees Celsius and boils at",
             ))?;
 
+        // Single-chat reference baselines for genuinely concurrent P4.5 contention & re-admission!
+        let opts_24 = GenerateOptions {
+            sampling: Sampling::Greedy,
+            max_tokens: 24,
+            draft: DraftPolicy::Off,
+            ..GenerateOptions::default()
+        };
+        let opts_16 = GenerateOptions {
+            sampling: Sampling::Greedy,
+            max_tokens: 16,
+            draft: DraftPolicy::Off,
+            ..GenerateOptions::default()
+        };
+        let (_, base_a24, _, _) = block_on(user_pkg::qwen35_generate(
+            req,
+            "The capital of Japan is",
+            &opts_24,
+            false,
+            None,
+        ))?;
+        let (_, base_c16, _, _) = block_on(user_pkg::qwen35_generate(
+            req,
+            "Water freezes at",
+            &opts_16,
+            false,
+            None,
+        ))?;
+
         Ok::<_, strassen::author::AuthorError>((
             tap_prompt_ids,
             tap_shape,
@@ -1052,36 +1102,216 @@ fn run_qwen3_5_suite(
             oracle_out,
             two_chat_unconstrained_a,
             two_chat_unconstrained_b,
+            base_a24.tokens,
+            base_c16.tokens,
         ))
     });
 
-    // Drop unconstrained session before running constrained-VRAM (4 GiB cap) interleaved 2-chat test
-    // so NVML measurement reflects ONLY the constrained session!
+    // Drop unconstrained session before running constrained-VRAM (4 GiB cap) genuinely concurrent
+    // two-chat contention + cancellation + healthy re-admission test (Codex P4.5 / S5)!
     drop(host);
     drop(session);
 
-    // 2G. Constrained-VRAM (4 GiB cap) interleaved 2-chat growth test!
-    let constrained_budget = resolve_budget(is_cuda, None, Some(4.0));
-    let constrained_two_chat = (|| -> Result<(Vec<u32>, Vec<u32>, Option<u64>), String> {
-        let mut c_session =
-            build_session(engine, is_cuda, false, Arc::clone(&store), constrained_budget)?;
-        let mut c_host = SessionRequestHost::new(&mut c_session)
-            .with_resolver(store.as_ref())
-            .with_slot_config("qwen35", &cfg)
-            .map_err(|e| e.to_string())?
-            .with_tokenizer("qwen35", tok);
-        let (ca, cb) = with_request(&mut c_host, |req| {
-            block_on(user_pkg::qwen35_interleaved_two_chats(
-                req,
-                "The capital of Japan is",
-                " and its largest port is",
-                "Water freezes at",
-                " degrees Celsius and boils at",
-            ))
-        })
-        .map_err(|e| e.to_string())?;
-        Ok((ca, cb, sample_nvml_process_bytes(engine)))
-    })();
+    // 2G. P4.5: Two genuinely competing live chats on separate OS threads sharing ONE `Engine` /
+    // `varena` under a 4 GiB VRAM cap, with continuous 15 ms NVML high-water peak sampling,
+    // mid-decode cancellation of Thread B, and healthy re-admission of Thread C!
+    let constrained_cap_gib = 4.0_f64;
+    let constrained_budget = resolve_budget(is_cuda, None, Some(constrained_cap_gib));
+    let p4_5_report = {
+        let nvml_stop = Arc::new(AtomicBool::new(false));
+        let nvml_peak = Arc::new(AtomicU64::new(0));
+        let nvml_samples = Arc::new(AtomicU64::new(0));
+        let poll_ms: u64 = 15;
+        let engine_poll = Arc::clone(engine);
+        let stop_poll = Arc::clone(&nvml_stop);
+        let peak_poll = Arc::clone(&nvml_peak);
+        let count_poll = Arc::clone(&nvml_samples);
+        let poller = std::thread::spawn(move || {
+            while !stop_poll.load(Ordering::Relaxed) {
+                if let Some(b) = sample_nvml_process_bytes(&engine_poll) {
+                    peak_poll.fetch_max(b, Ordering::Relaxed);
+                    count_poll.fetch_add(1, Ordering::Relaxed);
+                }
+                std::thread::sleep(Duration::from_millis(poll_ms));
+            }
+        });
+
+        let barrier = Arc::new(Barrier::new(2));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let cancel_b = Arc::new(AtomicBool::new(false));
+
+        let (res_a, res_b): (Result<Vec<u32>, String>, Result<(Vec<u32>, StopReason), String>) =
+            std::thread::scope(|s| {
+                let b1 = Arc::clone(&barrier);
+                let inf1 = Arc::clone(&in_flight);
+                let max1 = Arc::clone(&max_in_flight);
+                let store1 = Arc::clone(&store);
+                let cfg1 = cfg.clone();
+                let tok1 = tok.clone();
+                let h_a = s.spawn(move || -> Result<Vec<u32>, String> {
+                    let mut sess_a = build_session_with_cancel(
+                        engine,
+                        is_cuda,
+                        false,
+                        store1.clone(),
+                        constrained_budget,
+                        101,
+                        None,
+                    )?;
+                    let inf_cb = Arc::clone(&inf1);
+                    let max_cb = Arc::clone(&max1);
+                    let mut host_a = SessionRequestHost::new(&mut sess_a)
+                        .with_resolver(store1.as_ref())
+                        .with_slot_config("qwen35", &cfg1)
+                        .map_err(|e| e.to_string())?
+                        .with_tokenizer("qwen35", tok1)
+                        .with_text_delta_cb(move |_d: &TextDelta| {
+                            let cur = inf_cb.load(Ordering::SeqCst);
+                            max_cb.fetch_max(cur, Ordering::SeqCst);
+                        });
+                    b1.wait();
+                    let cur = inf1.fetch_add(1, Ordering::SeqCst) + 1;
+                    max1.fetch_max(cur, Ordering::SeqCst);
+                    let opts_a = GenerateOptions {
+                        sampling: Sampling::Greedy,
+                        max_tokens: 24,
+                        stream: Stream::Parts,
+                        draft: DraftPolicy::Off,
+                        ..GenerateOptions::default()
+                    };
+                    let out_res = with_request(&mut host_a, |req| {
+                        block_on(user_pkg::qwen35_generate(
+                            req,
+                            "The capital of Japan is",
+                            &opts_a,
+                            false,
+                            None,
+                        ))
+                    });
+                    inf1.fetch_sub(1, Ordering::SeqCst);
+                    let (_, out, _, _) = out_res.map_err(|e| e.to_string())?;
+                    Ok(out.tokens)
+                });
+
+                let b2 = Arc::clone(&barrier);
+                let inf2 = Arc::clone(&in_flight);
+                let max2 = Arc::clone(&max_in_flight);
+                let cb_cancel = Arc::clone(&cancel_b);
+                let store2 = Arc::clone(&store);
+                let cfg2 = cfg.clone();
+                let tok2 = tok.clone();
+                let h_b = s.spawn(move || -> Result<(Vec<u32>, StopReason), String> {
+                    let mut sess_b = build_session_with_cancel(
+                        engine,
+                        is_cuda,
+                        false,
+                        store2.clone(),
+                        constrained_budget,
+                        102,
+                        Some(Arc::clone(&cb_cancel)),
+                    )?;
+                    let deltas_b = Arc::new(AtomicUsize::new(0));
+                    let deltas_b_cb = Arc::clone(&deltas_b);
+                    let inf_cb = Arc::clone(&inf2);
+                    let max_cb = Arc::clone(&max2);
+                    let cancel_trig = Arc::clone(&cb_cancel);
+                    let mut host_b = SessionRequestHost::new(&mut sess_b)
+                        .with_resolver(store2.as_ref())
+                        .with_slot_config("qwen35", &cfg2)
+                        .map_err(|e| e.to_string())?
+                        .with_tokenizer("qwen35", tok2)
+                        .with_text_delta_cb(move |d: &TextDelta| {
+                            let cur = inf_cb.load(Ordering::SeqCst);
+                            max_cb.fetch_max(cur, Ordering::SeqCst);
+                            if matches!(&d.part, Part::Text(t) if !t.is_empty())
+                                && deltas_b_cb.fetch_add(1, Ordering::SeqCst) + 1 >= 3
+                            {
+                                cancel_trig.store(true, Ordering::SeqCst);
+                            }
+                        });
+                    b2.wait();
+                    let cur = inf2.fetch_add(1, Ordering::SeqCst) + 1;
+                    max2.fetch_max(cur, Ordering::SeqCst);
+                    let opts_b = GenerateOptions {
+                        sampling: Sampling::Greedy,
+                        max_tokens: 32,
+                        stream: Stream::Parts,
+                        draft: DraftPolicy::Off,
+                        ..GenerateOptions::default()
+                    };
+                    let out_res = with_request(&mut host_b, |req| {
+                        block_on(user_pkg::qwen35_generate(
+                            req,
+                            "Explain how glaciers carve valleys over millennia:",
+                            &opts_b,
+                            false,
+                            None,
+                        ))
+                    });
+                    inf2.fetch_sub(1, Ordering::SeqCst);
+                    let (_, out, _, _) = out_res.map_err(|e| e.to_string())?;
+                    Ok((out.tokens, out.stop))
+                });
+
+                (
+                    h_a.join().unwrap_or_else(|_| Err("thread A panicked".into())),
+                    h_b.join().unwrap_or_else(|_| Err("thread B panicked".into())),
+                )
+            });
+
+        // Healthy re-admission immediately after contention & cancellation under the SAME 4 GiB cap!
+        let res_c: Result<Vec<u32>, String> = (|| {
+            let mut sess_c = build_session_with_cancel(
+                engine,
+                is_cuda,
+                false,
+                Arc::clone(&store),
+                constrained_budget,
+                103,
+                None,
+            )?;
+            let mut host_c = SessionRequestHost::new(&mut sess_c)
+                .with_resolver(store.as_ref())
+                .with_slot_config("qwen35", &cfg)
+                .map_err(|e| e.to_string())?
+                .with_tokenizer("qwen35", tok);
+            let opts_c = GenerateOptions {
+                sampling: Sampling::Greedy,
+                max_tokens: 16,
+                draft: DraftPolicy::Off,
+                ..GenerateOptions::default()
+            };
+            let (_, out, _, _) = with_request(&mut host_c, |req| {
+                block_on(user_pkg::qwen35_generate(
+                    req,
+                    "Water freezes at",
+                    &opts_c,
+                    false,
+                    None,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+            Ok(out.tokens)
+        })();
+
+        nvml_stop.store(true, Ordering::Relaxed);
+        let _ = poller.join();
+        let end_residency = sample_nvml_process_bytes(engine);
+        let peak_bytes = nvml_peak.load(Ordering::Relaxed);
+        let samples = nvml_samples.load(Ordering::Relaxed);
+        let max_conc = max_in_flight.load(Ordering::SeqCst);
+        (
+            res_a,
+            res_b,
+            res_c,
+            max_conc,
+            if peak_bytes > 0 { Some(peak_bytes) } else { end_residency },
+            end_residency,
+            samples,
+            poll_ms,
+        )
+    };
 
     match res {
         Ok((
@@ -1099,8 +1329,10 @@ fn run_qwen3_5_suite(
             gram_out,
             child_out,
             oracle_out,
-            two_chat_unconstrained_a,
-            two_chat_unconstrained_b,
+            _two_chat_unconstrained_a,
+            _two_chat_unconstrained_b,
+            base_a24_toks,
+            base_c16_toks,
         )) => {
             if let Some(dd) = dump_dir {
                 let _ = std::fs::create_dir_all(dd);
@@ -1112,13 +1344,33 @@ fn run_qwen3_5_suite(
             let fork_ok = child_out.tokens == oracle_out.tokens;
             let gram_ok = gram_out.text.contains("Paris");
             let mtp_ok = mtp_real_parity.unwrap_or(true);
-            let (constrained_ok, constrained_nvml) = match constrained_two_chat {
-                Ok((ca, cb, nv)) => (
-                    ca == two_chat_unconstrained_a && cb == two_chat_unconstrained_b && ca.len() == 8 && cb.len() == 8,
-                    nv,
-                ),
-                Err(_) => (false, None),
+            let (
+                res_a,
+                res_b,
+                res_c,
+                max_conc,
+                nvml_peak_bytes,
+                nvml_end_residency_bytes,
+                nvml_samples,
+                nvml_poll_ms,
+            ) = p4_5_report;
+            let (a_len, a_parity_ok, a_err) = match res_a {
+                Ok(toks) => (toks.len(), toks == base_a24_toks && toks.len() == 24, None),
+                Err(e) => (0, false, Some(e)),
             };
+            let (b_len, b_cancelled_ok, b_err) = match res_b {
+                Ok((toks, stop)) => (
+                    toks.len(),
+                    stop == StopReason::Cancelled && toks.len() < 32 && !toks.is_empty(),
+                    None,
+                ),
+                Err(e) => (0, false, Some(e)),
+            };
+            let (c_len, c_parity_ok, c_err) = match res_c {
+                Ok(toks) => (toks.len(), toks == base_c16_toks && toks.len() == 16, None),
+                Err(e) => (0, false, Some(e)),
+            };
+            let constrained_ok = max_conc >= 2 && a_parity_ok && b_cancelled_ok && c_parity_ok;
             let passed = finite_ok
                 && all_diag_ok
                 && reuse_ok
@@ -1147,8 +1399,27 @@ fn run_qwen3_5_suite(
                 "grammar_ok": gram_ok,
                 "fork_parity_ok": fork_ok,
                 "constrained_vram_4gib_two_chat_parity_ok": constrained_ok,
-                "constrained_vram_nvml_bytes": constrained_nvml,
-                "nvml_process_bytes": sample_nvml_process_bytes(engine),
+                "p4_5_concurrent_two_chat": {
+                    "passed": constrained_ok,
+                    "vram_cap_gib": constrained_cap_gib,
+                    "max_concurrent_in_flight": max_conc,
+                    "thread_a_tokens": a_len,
+                    "thread_a_parity_ok": a_parity_ok,
+                    "thread_a_error": a_err,
+                    "thread_b_tokens_before_cancel": b_len,
+                    "thread_b_cancelled_cleanly": b_cancelled_ok,
+                    "thread_b_error": b_err,
+                    "thread_c_readmission_tokens": c_len,
+                    "thread_c_readmission_parity_ok": c_parity_ok,
+                    "thread_c_error": c_err,
+                    "nvml_peak_bytes": nvml_peak_bytes,
+                    "nvml_end_residency_bytes": nvml_end_residency_bytes,
+                    "nvml_sample_count": nvml_samples,
+                    "nvml_poll_interval_ms": nvml_poll_ms,
+                    "nvml_source": "varena::nvml_process_used_bytes",
+                },
+                "constrained_vram_nvml_bytes": nvml_peak_bytes,
+                "nvml_process_bytes": nvml_end_residency_bytes,
             })
         }
         Err(e) => serde_json::json!({

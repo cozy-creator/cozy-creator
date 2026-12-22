@@ -6030,14 +6030,14 @@ where
         host.run_graph_fast_mixed_outputs(&recorded.graph, &fast_inputs)?;
     let expected_recurrent = recorded.history_specs.len() + recorded.gdn_specs.len();
     if dev_outs.len() != expected_recurrent {
+        let actual_len = dev_outs.len();
         for rec in dev_outs {
             host.release_handle(rec.0);
         }
         return Err(AuthorError::InvalidOp {
             op: "try_run_lm_decode_fast".into(),
             detail: format!(
-                "fast decode produced {} recurrent device outputs, expected {expected_recurrent}",
-                dev_outs.len()
+                "fast decode produced {actual_len} recurrent device outputs, expected {expected_recurrent}"
             ),
         });
     }

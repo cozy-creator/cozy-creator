@@ -2143,7 +2143,10 @@ fn p4_3_speculative_repair_failure_emits_zero_uncommitted_deltas_or_grammar_adva
         });
 
         assert!(
-            matches!(res, Err(AuthorError::Backend { .. })),
+            matches!(
+                res,
+                Err(AuthorError::InvalidOp { ref op, .. }) if op.contains("speculative_repair")
+            ),
             "stage '{fault_stage}' must surface injected repair error, got {res:?}"
         );
         // ONLY initial prefill anchor `b0` (committed in Step A before round 0) may be present!

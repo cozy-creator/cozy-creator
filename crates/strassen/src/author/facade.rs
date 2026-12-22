@@ -29,7 +29,8 @@ use crate::author::llm::{
     CachedConvHistory, CachedGdnState, CachedKvLayer, CachedPrefixEntry, Chat, DetokenizeOpts,
     FastGraphInput, GenerateOptions, Generating, LlmPrefixQuery, LlmPrefixRestored,
     LlmPrefixStoreInput, LlmRuntimeStats, LlmStatEvent, Lm, RestoredConvHistory, RestoredGdnState,
-    RestoredKvLayer, Session, Tokens, execute_encode_text, render_chat_template, start_generate,
+    RestoredKvLayer, Session, TextDelta, Tokens, execute_encode_text, render_chat_template,
+    start_generate,
 };
 use crate::author::media::{
     Artifact, ArtifactStore, Audio, AudioSpec, HostImage, ImageEncode, PixelSpec, TensorArtifact,
@@ -4944,7 +4945,7 @@ impl RequestHost for SessionRequestHost<'_> {
             && guard.is_some_and(|target| target == stage)
         {
             *guard = None;
-            return Err(AuthorError::Backend {
+            return Err(AuthorError::InvalidOp {
                 op: format!("speculative_repair({stage})"),
                 detail: format!("injected speculative repair failure at stage '{stage}'"),
             });
