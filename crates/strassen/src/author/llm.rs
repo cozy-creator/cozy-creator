@@ -860,27 +860,22 @@ pub enum Media {
 }
 
 impl Media {
-    /// Stable content digest incorporating media type, content digest, and video sampling FPS.
+    /// Stable content digest for reference lineage and conditioning/prefix cache keys.
+    ///
+    /// Preserves the exact [`Artifact::content_digest`] for images and audio, and folds `fps`
+    /// into video digests so changing video sampling FPS invalidates cached conditioning/KV.
     pub fn content_digest(&self) -> [u8; 32] {
-        let mut h = Sha256::new();
         match self {
-            Self::Image(img) => {
-                h.update(b"strassen.media.image/1:");
-                h.update(&img.content_digest());
-                h.update(&img.width().to_le_bytes());
-                h.update(&img.height().to_le_bytes());
-            }
+            Self::Image(img) => img.content_digest(),
             Self::Video { video, fps } => {
+                let mut h = Sha256::new();
                 h.update(b"strassen.media.video/1:");
                 h.update(&video.content_digest());
                 h.update(&fps.to_bits().to_le_bytes());
+                h.finish()
             }
-            Self::Audio(audio) => {
-                h.update(b"strassen.media.audio/1:");
-                h.update(&audio.content_digest());
-            }
+            Self::Audio(audio) => audio.content_digest(),
         }
-        h.finish()
     }
 }
 

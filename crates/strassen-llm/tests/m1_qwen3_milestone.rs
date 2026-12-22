@@ -21,9 +21,9 @@ use strassen::author::{
 };
 use strassen::exec::planner::VMM_PAGE_GRANULARITY_BYTES;
 use strassen::prelude::{
-    Bounded, Chat, DetokenizeOpts, DraftPolicy, GenerateOptions, Generated, Grammar, LayerPack,
-    Part, Penalties, Reasoning, Sampling, StopReason, Stream, Tap, Taps, TextDelta, TextEncode,
-    TokenizeOpts, Tokens, Turn, Usage, UserPart,
+    Bounded, Chat, DetokenizeOpts, DraftPolicy, GenerateOptions, Grammar, LayerPack, Part,
+    Penalties, Reasoning, Sampling, StopReason, Stream, Tap, Taps, TextEncode, TokenizeOpts,
+    Tokens, Turn, Usage, UserPart,
 };
 use strassen::tokenizer::Tokenizer;
 use strassen::{Engine, HardwareBudget, SmArch};
@@ -37,22 +37,22 @@ mod user_pkg {
     use strassen::prelude::*;
     use strassen_llm::qwen3;
 
-    pub struct EncodeAndConsumeOutcome {
-        pub hidden_shape: Vec<usize>,
-        pub layer_shapes: Vec<Vec<usize>>,
-        pub downstream_shape: Vec<usize>,
-        pub layer0_head: Vec<f32>,
-        pub layer1_head: Vec<f32>,
-        pub padded_tail_zero: bool,
-        pub downstream_vals: Vec<f32>,
-        pub mask_len: usize,
-        pub backend_id: String,
+    pub(super) struct EncodeAndConsumeOutcome {
+        pub(super) hidden_shape: Vec<usize>,
+        pub(super) layer_shapes: Vec<Vec<usize>>,
+        pub(super) downstream_shape: Vec<usize>,
+        pub(super) layer0_head: Vec<f32>,
+        pub(super) layer1_head: Vec<f32>,
+        pub(super) padded_tail_zero: bool,
+        pub(super) downstream_vals: Vec<f32>,
+        pub(super) mask_len: usize,
+        pub(super) backend_id: String,
     }
 
     /// Encode a prompt headlessly with `&qwen3::MODEL` (NO LM head weights in checkpoint!) into
     /// selected mixed taps `[BlockOut(0), FinalNorm]` and feed `encoded.hidden` directly into a
     /// downstream DiT projection on device.
-    pub async fn encode_and_consume(
+    pub(super) async fn encode_and_consume(
         req: &mut Request<'_>,
         prompt: &str,
         drop_prefix: u32,
@@ -112,7 +112,7 @@ mod user_pkg {
 
     /// Run a templated chat through `req.template` -> `req.session("llm").reusable()` ->
     /// `req.generate` and return the committed result, stream events, and session cursors.
-    pub async fn run_templated_chat(
+    pub(super) async fn run_templated_chat(
         req: &mut Request<'_>,
         chat: &Chat<'_>,
         opts: &GenerateOptions,
@@ -130,7 +130,7 @@ mod user_pkg {
 
     /// Tokenize text via `req.tokenize` returning checked `Tokens` and bind directly into
     /// `req.compute(&tokens, ...)` as `[n]` `I32`.
-    pub async fn ops_native_embed(req: &mut Request<'_>, text: &str) -> Result<Vec<usize>> {
+    pub(super) async fn ops_native_embed(req: &mut Request<'_>, text: &str) -> Result<Vec<usize>> {
         let toks = req.tokenize("text_encoder", text, &TokenizeOpts::default())?;
         let out = req
             .compute(&toks, |ops, ids| {
@@ -518,6 +518,8 @@ fn m1_headless_qwen3_encode_without_lm_head_and_zero_host_copy_downstream() {
             assert_eq!(pkg_out.hidden_shape, vec![1, 10, 32]);
             assert_eq!(pkg_out.layer_shapes, vec![vec![1, 10, 16], vec![1, 10, 16]]);
             assert_eq!(pkg_out.downstream_shape, vec![1, 10, 16]);
+            assert_ne!(pkg_out.layer0_head, pkg_out.layer1_head);
+            assert!(pkg_out.downstream_vals.iter().all(|v| v.is_finite()));
             assert_eq!(pkg_out.mask_len, 10);
             assert!(pkg_out.padded_tail_zero);
             assert_eq!(pkg_out.backend_id, "strassen-llm");

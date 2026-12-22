@@ -248,6 +248,12 @@ impl<'a> TextEncode<'a> {
         h.update(&(self.media.len() as u64).to_le_bytes());
         for (idx, item) in self.media.iter().enumerate() {
             h.update(&(idx as u64).to_le_bytes());
+            let kind_tag: u8 = match item {
+                Media::Image(_) => 0,
+                Media::Video { .. } => 1,
+                Media::Audio(_) => 2,
+            };
+            h.update(&[kind_tag]);
             h.update(&item.content_digest());
         }
         match self.template {
