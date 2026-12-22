@@ -255,6 +255,193 @@ pub struct Qwen3VlConfig {
 }
 
 impl Qwen3VlConfig {
+    /// Parse a standard HuggingFace Qwen3-VL `config.json` (nested `text_config` + `vision_config`
+    /// or flat text config) into a validated [`Qwen3VlConfig`].
+    pub fn from_hf_config_json(bytes: &[u8]) -> AuthorResult<Self> {
+        let root: serde_json::Value =
+            serde_json::from_slice(bytes).map_err(|e| AuthorError::InvalidOp {
+                op: "qwen3_vl::Qwen3VlConfig::from_hf_config_json".into(),
+                detail: format!("invalid HF config.json: {e}"),
+            })?;
+        let root_obj = root.as_object().ok_or_else(|| AuthorError::InvalidOp {
+            op: "qwen3_vl::Qwen3VlConfig::from_hf_config_json".into(),
+            detail: "HF config.json root must be a JSON object".into(),
+        })?;
+        let text_obj = root_obj
+            .get("text_config")
+            .and_then(serde_json::Value::as_object)
+            .unwrap_or(root_obj);
+
+        let req_usize = |obj: &serde_json::Map<String, serde_json::Value>, key: &str| -> AuthorResult<usize> {
+            let v = obj
+                .get(key)
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| AuthorError::InvalidOp {
+                    op: "qwen3_vl::Qwen3VlConfig::from_hf_config_json".into(),
+                    detail: format!("HF config.json missing integer '{key}'"),
+                })?;
+            usize::try_from(v).map_err(|_| AuthorError::InvalidOp {
+                op: "qwen3_vl::Qwen3VlConfig::from_hf_config_json".into(),
+                detail: format!("HF config.json '{key}'={v} overflows usize"),
+            })
+        };
+        let opt_usize = |obj: &serde_json::Map<String, serde_json::Value>, key: &str| -> Option<usize> {
+            obj.get(key)
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+        };
+
+        let vocab_size = req_usize(text_obj, "vocab_size")?;
+        let hidden_size = req_usize(text_obj, "hidden_size")?;
+        let layers = req_usize(text_obj, "num_hidden_layers")?;
+        let heads = req_usize(text_obj, "num_attention_heads")?;
+        let kv_heads = opt_usize(text_obj, "num_key_value_heads").unwrap_or(heads);
+        let head_dim = opt_usize(text_obj, "head_dim").unwrap_or_else(|| {
+            if heads > 0 { hidden_size / heads } else { 0 }
+        });
+        let intermediate_size = req_usize(text_obj, "intermediate_size")?;
+        let rms_norm_eps = text_obj
+            .get("rms_norm_eps")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(1e-6) as f32;
+        let rope_theta = text_obj
+            .get("rope_theta")
+            .and_then(serde_json::Value::as_f64)
+            .or_else(|| {
+                text_obj
+                    .get("rope_parameters")
+                    .and_then(|v| v.get("rope_theta"))
+                    .and_then(serde_json::Value::as_f64)
+            })
+            .or_else(|| {
+                text_obj
+                    .get("rope_scaling")
+                    .and_then(|v| v.get("rope_theta"))
+                    .and_then(serde_json::Value::as_f64)
+            })
+            .unwrap_or(5_000_000.0) as f32;
+
+        let mut mrope_sections = default_mrope_sections();
+        let mrope_arr = text_obj
+            .get("rope_scaling")
+            .and_then(|v| v.get("mrope_section"))
+            .or_else(|| {
+                text_obj
+                    .get("rope_parameters")
+                    .and_then(|v| v.get("mrope_section"))
+            })
+            .and_then(serde_json::Value::as_array);
+        if let Some(arr) = mrope_arr {
+            mrope_sections = [0, 0, 0, 0];
+            for (i, v) in arr.iter().take(4).enumerate() {
+                mrope_sections[i] = v.as_i64().unwrap_or(0) as i32;
+            }
+        }
+
+        let tie_word_embeddings = text_obj
+            .get("tie_word_embeddings")
+            .and_then(serde_json::Value::as_bool)
+            .or_else(|| {
+                root_obj
+                    .get("tie_word_embeddings")
+                    .and_then(serde_json::Value::as_bool)
+            })
+            .unwrap_or(false);
+
+        let vision = if let Some(v_obj) = root_obj
+            .get("vision_config")
+            .and_then(serde_json::Value::as_object)
+        {
+            let deepstack_visual_indexes: Vec<usize> = v_obj
+                .get("deepstack_visual_indexes")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_u64().and_then(|u| usize::try_from(u).ok()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let use_gelu_erf = v_obj
+                .get("hidden_act")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| s == "gelu");
+            let v_cfg = Qwen3VlVisionConfig {
+                in_channels: opt_usize(v_obj, "in_channels").unwrap_or(3),
+                patch_size: opt_usize(v_obj, "patch_size").unwrap_or(16),
+                temporal_patch_size: opt_usize(v_obj, "temporal_patch_size").unwrap_or(2),
+                spatial_merge_size: opt_usize(v_obj, "spatial_merge_size").unwrap_or(2),
+                hidden_size: req_usize(v_obj, "hidden_size")?,
+                out_hidden_size: opt_usize(v_obj, "out_hidden_size").unwrap_or(hidden_size),
+                depth: req_usize(v_obj, "depth")?,
+                num_heads: req_usize(v_obj, "num_heads")?,
+                intermediate_size: req_usize(v_obj, "intermediate_size")?,
+                num_position_embeddings: opt_usize(v_obj, "num_position_embeddings")
+                    .unwrap_or(2304),
+                layer_norm_eps: v_obj
+                    .get("layer_norm_eps")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(1e-6) as f32,
+                rope_theta: v_obj
+                    .get("rope_theta")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(10_000.0) as f32,
+                rope_sections: None,
+                deepstack_visual_indexes,
+                min_pixels: default_min_pixels(),
+                max_pixels: default_max_pixels(),
+                image_mean: default_image_mean(),
+                image_std: default_image_std(),
+                vision_start_token_id: root_obj
+                    .get("vision_start_token_id")
+                    .and_then(serde_json::Value::as_u64)
+                    .map_or(DEFAULT_VISION_START_ID, |v| v as u32),
+                vision_end_token_id: root_obj
+                    .get("vision_end_token_id")
+                    .and_then(serde_json::Value::as_u64)
+                    .map_or(DEFAULT_VISION_END_ID, |v| v as u32),
+                image_pad_token_id: root_obj
+                    .get("image_token_id")
+                    .and_then(serde_json::Value::as_u64)
+                    .map_or(DEFAULT_IMAGE_PAD_ID, |v| v as u32),
+                video_pad_token_id: root_obj
+                    .get("video_token_id")
+                    .and_then(serde_json::Value::as_u64)
+                    .map_or(DEFAULT_VIDEO_PAD_ID, |v| v as u32),
+                video_sample_fps: Some(DEFAULT_VIDEO_SAMPLE_FPS),
+                use_gelu_erf,
+                has_pre_ln: false,
+                has_post_ln: true,
+            };
+            v_cfg.validate()?;
+            Some(v_cfg)
+        } else {
+            None
+        };
+
+        let deepstack_layers = vision
+            .as_ref()
+            .map_or(0, |v| v.deepstack_visual_indexes.len());
+        let cfg = Self {
+            vocab_size,
+            output_vocab_size: None,
+            missing_low_vocab_ids: 0,
+            hidden_size,
+            layers,
+            heads,
+            kv_heads,
+            head_dim,
+            intermediate_size,
+            rms_norm_eps,
+            rope_theta,
+            mrope_sections,
+            tie_word_embeddings,
+            deepstack_layers,
+            vision,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
     /// Validate decoder configuration invariants before recording.
     pub fn validate(&self) -> AuthorResult<()> {
         if self.vocab_size == 0
@@ -791,39 +978,62 @@ pub fn vision_tower<'g>(o: &Ops<'g>, a: &Patches<'g>) -> AuthorResult<MediaRows<
     let merged_dim = c.merged_dim();
     let p = c.patch_size;
 
-    // 1. Dual patch convolution (`0` + `1`) on paired frames (or duplicated still image).
+    // 1. Patch embedding: HF 5D Conv3d (`v.patch_embd.weight` [hidden, 3, 2, p, p]) OR GGUF dual
+    //    Conv2d (`v.patch_embd.0` + `v.patch_embd.1`) on paired frames (or duplicated still image).
     let (f0, f1) = split_frame_pair_or_duplicate_still(o, a.data, n_pairs)?;
-    let conv0_key = if o.has_weight("v.patch_embd.0.weight") {
-        "v.patch_embd.0"
+    let e = if o
+        .weight_desc("v.patch_embd.weight")
+        .is_some_and(|d| d.shape.len() == 5)
+    {
+        let f0_shape = o.shape(f0)?;
+        let (img_h, img_w) = (f0_shape[2], f0_shape[3]);
+        let f0_5d = o.reshape(f0, [n_pairs, c.in_channels, 1, img_h, img_w])?;
+        let f1_5d = o.reshape(f1, [n_pairs, c.in_channels, 1, img_h, img_w])?;
+        let x_5d = o.concat(&[f0_5d, f1_5d], 2)?;
+        let conv3d = o.conv3d_grouped(
+            "v.patch_embd",
+            x_5d,
+            hidden,
+            [c.temporal_patch_size, p, p],
+            [c.temporal_patch_size, p, p],
+            [0, 0, 0],
+            1,
+            BiasMode::None,
+        )?;
+        o.reshape(conv3d, [n_pairs, hidden, grid_h, grid_w])?
     } else {
-        "v.patch_embd"
+        let conv0_key = if o.has_weight("v.patch_embd.0.weight") {
+            "v.patch_embd.0"
+        } else {
+            "v.patch_embd"
+        };
+        let conv1_key = if o.has_weight("v.patch_embd.1.weight") {
+            "v.patch_embd.1"
+        } else {
+            conv0_key
+        };
+        let e0 = o.conv2d_grouped(
+            conv0_key,
+            f0,
+            hidden,
+            [p, p],
+            [p, p],
+            [0, 0],
+            1,
+            BiasMode::None,
+        )?;
+        let e1 = o.conv2d_grouped(
+            conv1_key,
+            f1,
+            hidden,
+            [p, p],
+            [p, p],
+            [0, 0],
+            1,
+            BiasMode::None,
+        )?;
+        o.add(e0, e1)?
     };
-    let conv1_key = if o.has_weight("v.patch_embd.1.weight") {
-        "v.patch_embd.1"
-    } else {
-        conv0_key
-    };
-    let e0 = o.conv2d_grouped(
-        conv0_key,
-        f0,
-        hidden,
-        [p, p],
-        [p, p],
-        [0, 0],
-        1,
-        BiasMode::None,
-    )?;
-    let e1 = o.conv2d_grouped(
-        conv1_key,
-        f1,
-        hidden,
-        [p, p],
-        [p, p],
-        [0, 0],
-        1,
-        BiasMode::None,
-    )?;
-    let e = o.add(e0, e1)?;
 
     // 2. `group_2x2` + optional `patch_bias`.
     let mut x = group_2x2(o, e, n_pairs, hidden, grid_h, grid_w)?;
@@ -884,9 +1094,9 @@ pub fn vision_tower<'g>(o: &Ops<'g>, a: &Patches<'g>) -> AuthorResult<MediaRows<
             )?;
 
             let q =
-                b.rope_pos_sections(q, a.positions, head_dim, false, c.rope_theta, rope_sections)?;
+                b.rope_vision_pos(q, a.positions, head_dim / 2, c.rope_theta, rope_sections)?;
             let k =
-                b.rope_pos_sections(k, a.positions, head_dim, false, c.rope_theta, rope_sections)?;
+                b.rope_vision_pos(k, a.positions, head_dim / 2, c.rope_theta, rope_sections)?;
 
             let mut attn = Attn::new(c.num_heads, c.num_heads, head_dim);
             attn.scale = Some(1.0_f32 / (head_dim as f32).sqrt());
@@ -909,7 +1119,12 @@ pub fn vision_tower<'g>(o: &Ops<'g>, a: &Patches<'g>) -> AuthorResult<MediaRows<
         })?;
 
         if let Some(dst) = c.deepstack_target(i) {
-            let ds_scope = o.sub(format!("v.deepstack.{i}"));
+            let ds_key = if o.has_weight(&format!("v.deepstack.{i}.norm.weight")) {
+                format!("v.deepstack.{i}")
+            } else {
+                format!("v.deepstack.{dst}")
+            };
+            let ds_scope = o.sub(ds_key);
             // DeepStack merges 4 spatial patches BEFORE `deepstack_norm` (norm width = 4 * hidden).
             let merged = merge_four(o, x, n_patches, hidden)?;
             let z = ds_scope.layer_norm("norm", merged, c.layer_norm_eps, true)?;
@@ -1029,7 +1244,7 @@ pub fn forward<'g>(
             });
         }
     };
-    let mut x = o.tap("embedding", None, x0);
+    let mut x = o.tap_layer("embedding", None, x0);
     let q_dim = c.heads * c.head_dim;
     let kv_dim = c.kv_heads * c.head_dim;
     let scale = 1.0_f32 / (c.head_dim as f32).sqrt();
@@ -1099,7 +1314,7 @@ pub fn forward<'g>(
         })?;
 
         // Upstream pre-DeepStack tap `l_out-{i}` (`BlockOut(i)`).
-        x = o.tap("l_out", Some(i), x);
+        x = o.tap_layer("l_out", Some(i), x);
 
         // DeepStack residual injection ONLY at valid media positions (`t.deepstack(i)` is already
         // scattered to valid image/video token rows and strictly zero at text & padding rows!).
@@ -1110,12 +1325,12 @@ pub fn forward<'g>(
             } else {
                 ds
             };
-            x = o.tap("deepstack_out", Some(i), o.add(x, ds_3d)?);
+            x = o.tap_layer("deepstack_out", Some(i), o.add(x, ds_3d)?);
         }
     }
 
-    let x = o.tap("result_pre_norm", None, x);
-    let z = o.tap(
+    let x = o.tap_layer("result_pre_norm", None, x);
+    let z = o.tap_layer(
         "result_norm",
         None,
         o.rms_norm_weighted("output_norm", x, c.rms_norm_eps)?,

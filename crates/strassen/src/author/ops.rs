@@ -989,6 +989,8 @@ impl<'g> Ops<'g> {
         v_prefix: Option<Value<'g>>,
         prefix_len: Option<Value<'g>>,
         valid_q_len: Value<'g>,
+        kv_len_i32: Option<Value<'g>>,
+        scatter_into_prefix: bool,
         heads: usize,
         kv_heads: usize,
         head_dim: usize,
@@ -1006,6 +1008,8 @@ impl<'g> Ops<'g> {
             v_prefix,
             prefix_len,
             valid_q_len,
+            kv_len_i32,
+            scatter_into_prefix,
             heads,
             kv_heads,
             head_dim,
@@ -1014,6 +1018,22 @@ impl<'g> Ops<'g> {
             sliding_window,
             precision_override,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn delta_net_op(
+        &self,
+        name: &str,
+        q: Value<'g>,
+        k: Value<'g>,
+        v: Value<'g>,
+        gate: Value<'g>,
+        beta: Value<'g>,
+        state_in: Option<Value<'g>>,
+        valid_rows: Value<'g>,
+    ) -> AuthorResult<(Value<'g>, Value<'g>)> {
+        self.net
+            .delta_net_op(name, q, k, v, gate, beta, state_in, valid_rows)
     }
 
     // ------------------------------------------------------------------------
@@ -1456,6 +1476,18 @@ impl<'g> Ops<'g> {
         self.net
             .rope_pos_sections(x, pos, rot_dim, interleaved, theta, sections)
     }
+    /// Position-indexed 2D Vision RoPE (`GGML_ROPE_TYPE_VISION`, `rot_dim == head_dim / 2`, `cr-445` M2).
+    pub fn rope_vision_pos(
+        &self,
+        x: Value<'g>,
+        pos: Value<'g>,
+        rot_dim: usize,
+        theta: f32,
+        sections: [i32; 4],
+    ) -> AuthorResult<Value<'g>> {
+        self.net
+            .rope_vision_pos(x, pos, rot_dim, theta, sections)
+    }
     pub fn add(&self, a: Value<'g>, b: Value<'g>) -> AuthorResult<Value<'g>> {
         self.net.add(a, b)
     }
@@ -1494,6 +1526,18 @@ impl<'g> Ops<'g> {
     }
     pub fn sigmoid(&self, x: Value<'g>) -> AuthorResult<Value<'g>> {
         self.net.sigmoid(x)
+    }
+    pub fn softplus(&self, x: Value<'g>) -> AuthorResult<Value<'g>> {
+        self.net.softplus(x)
+    }
+    /// Fused HF Qwen3.5 GDN log-decay gate `-exp(clamp(a_log, -20, 20)) * softplus(alpha + dt_bias)`.
+    pub fn gdn_decay_gate(
+        &self,
+        alpha: Value<'g>,
+        a_log_key: &str,
+        dt_bias_key: &str,
+    ) -> AuthorResult<Value<'g>> {
+        self.net.gdn_decay_gate(alpha, a_log_key, dt_bias_key)
     }
     pub fn two_sigmoid(&self, x: Value<'g>) -> AuthorResult<Value<'g>> {
         self.net.two_sigmoid(x)

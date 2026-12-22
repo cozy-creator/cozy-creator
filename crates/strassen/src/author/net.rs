@@ -1556,10 +1556,28 @@ impl<'p> Net<'p> {
             &self.scoped_op_name(name),
         )?;
 
-        let weight = self.resolve_weight_checked(
-            &format!("{name}.weight"),
-            Some(&[out_channels, in_channels / groups, kernel[0], kernel[1]]),
-        )?;
+        let weight = {
+            let full = self.full_key(&format!("{name}.weight"));
+            let meta = self.sink.resolve_weight(&self.slot, &full)?;
+            let expected_4d = [out_channels, in_channels / groups, kernel[0], kernel[1]];
+            let accept_3d_conv1d = groups == in_channels
+                && groups == out_channels
+                && kernel[0] == 1
+                && meta.shape.as_deref() == Some(&[out_channels, 1, kernel[1]]);
+            if let Some(actual) = meta.shape.as_deref()
+                && actual != expected_4d
+                && !accept_3d_conv1d
+            {
+                return Err(AuthorError::WeightShapeMismatch {
+                    slot: self.slot.clone(),
+                    key: full,
+                    expected: expected_4d.to_vec(),
+                    actual: actual.to_vec(),
+                });
+            }
+            WeightRef::new(self.slot.clone(), full, meta.bytes, meta.encoding)
+                .with_adapter_subset(self.adapter_subset.clone())
+        };
         let bias = self.resolve_bias(name, out_channels, bias_mode)?;
 
         let out_shape = if is_nhwc {
@@ -2289,6 +2307,51 @@ impl<'p> Net<'p> {
     /// Elementwise Sigmoid activation `1 / (1 + exp(-x))`.
     pub fn sigmoid(&self, x: Value<'p>) -> AuthorResult<Value<'p>> {
         self.unary_ew("sigmoid", ElementwiseOp::Sigmoid, x)
+    }
+
+    /// Numerically stable Softplus activation `ln(1 + exp(x))` (`cr-445` M3 Qwen3.5 GDN).
+    pub fn softplus(&self, x: Value<'p>) -> AuthorResult<Value<'p>> {
+        self.unary_ew("softplus", ElementwiseOp::Softplus, x)
+    }
+
+    /// Fused HF Qwen3.5 GDN log-decay gate `g = -exp(clamp(a_log, -20, 20)) * softplus(alpha + dt_bias)`.
+    pub fn gdn_decay_gate(
+        &self,
+        alpha: Value<'p>,
+        a_log_key: &str,
+        dt_bias_key: &str,
+    ) -> AuthorResult<Value<'p>> {
+        let a_desc = self.desc(alpha)?;
+        let op_name = self.anon_op_name("gdn_decay_gate");
+        let num_v_heads = *a_desc.shape.last().ok_or_else(|| AuthorError::InvalidShape {
+            op: op_name.clone(),
+            detail: "gdn_decay_gate input must have rank >= 1".into(),
+        })?;
+        let resolve_1d = |key: &str| -> AuthorResult<WeightRef> {
+            let full = self.full_key(key);
+            if self.sink.contains_weight(&self.slot, &full) {
+                self.resolve_weight_checked(key, Some(&[num_v_heads]))
+            } else {
+                self.resolve_weight_checked(&format!("{key}.weight"), Some(&[num_v_heads]))
+            }
+        };
+        let a_log = resolve_1d(a_log_key)?;
+        let dt_bias = resolve_1d(dt_bias_key)?;
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::GdnDecayGate {
+                num_v_heads,
+                a_log,
+                dt_bias,
+            },
+            vec![alpha.id],
+            vec![(format!("{op_name}.out"), a_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
     }
 
     /// Elementwise `2 * sigmoid(x)` activation (DCNv2 modulation gate).
@@ -3925,6 +3988,33 @@ impl<'p> Net<'p> {
         theta: f32,
         sections: [i32; 4],
     ) -> AuthorResult<Value<'p>> {
+        self.rope_pos_inner(x, pos, rot_dim, interleaved, theta, sections, false)
+    }
+
+    /// Position-indexed 2D Vision RoPE (`GGML_ROPE_TYPE_VISION`, `rot_dim == head_dim / 2`,
+    /// `inputs = [x, pos_4d]`, `cr-445` M2 Qwen3-VL vision tower).
+    pub fn rope_vision_pos(
+        &self,
+        x: Value<'p>,
+        pos: Value<'p>,
+        rot_dim: usize,
+        theta: f32,
+        sections: [i32; 4],
+    ) -> AuthorResult<Value<'p>> {
+        self.rope_pos_inner(x, pos, rot_dim, false, theta, sections, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rope_pos_inner(
+        &self,
+        x: Value<'p>,
+        pos: Value<'p>,
+        rot_dim: usize,
+        interleaved: bool,
+        theta: f32,
+        sections: [i32; 4],
+        vision: bool,
+    ) -> AuthorResult<Value<'p>> {
         let x_desc = self.desc(x)?;
         let pos_desc = self.desc(pos)?;
         let op_name = self.anon_op_name("rope_pos");
@@ -3936,10 +4026,16 @@ impl<'p> Net<'p> {
         }
         let seq = x_desc.shape[1];
         let head_dim = x_desc.shape[3];
-        if rot_dim == 0 || rot_dim > head_dim || !rot_dim.is_multiple_of(2) {
+        if rot_dim == 0
+            || rot_dim > head_dim
+            || !rot_dim.is_multiple_of(2)
+            || (vision && rot_dim != head_dim / 2)
+        {
             return Err(AuthorError::InvalidShape {
                 op: op_name,
-                detail: format!("rope_pos invalid rot_dim={rot_dim} for head_dim={head_dim}"),
+                detail: format!(
+                    "rope_pos invalid rot_dim={rot_dim} for head_dim={head_dim} (vision={vision})"
+                ),
             });
         }
         if pos_desc.dtype != DType::I32 || (pos_desc.shape != [seq] && pos_desc.shape != [4, seq]) {
@@ -3960,6 +4056,7 @@ impl<'p> Net<'p> {
                 interleaved,
                 theta: CanonicalF32::new(theta),
                 sections,
+                vision,
             },
             vec![x.id, pos.id],
             vec![(format!("{op_name}.out"), x_desc)],
@@ -3982,6 +4079,8 @@ impl<'p> Net<'p> {
         v_prefix: Option<Value<'p>>,
         prefix_len: Option<Value<'p>>,
         valid_q_len: Value<'p>,
+        kv_len_i32: Option<Value<'p>>,
+        scatter_into_prefix: bool,
         heads: usize,
         kv_heads: usize,
         head_dim: usize,
@@ -4067,6 +4166,10 @@ impl<'p> Net<'p> {
             inputs.push(pl.id);
         }
         inputs.push(valid_q_len.id);
+        let has_kv_len = kv_len_i32.is_some();
+        if let Some(kvl) = kv_len_i32 {
+            inputs.push(kvl.id);
+        }
 
         let base_prec = precision_override
             .or(self.precision)
@@ -4083,6 +4186,8 @@ impl<'p> Net<'p> {
                 sliding_window,
                 has_prefix,
                 has_new_kv,
+                has_kv_len,
+                scatter_into_prefix,
             },
             inputs,
             vec![(format!("{op_name}.out"), q_desc)],
@@ -4091,6 +4196,97 @@ impl<'p> Net<'p> {
             &[],
         );
         Ok(self.wrap_val(outs[0]))
+    }
+
+    /// Gated DeltaNet linear-time recurrence (`cr-445` M3 Qwen3.5).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn delta_net_op(
+        &self,
+        name: &str,
+        q: Value<'p>,
+        k: Value<'p>,
+        v: Value<'p>,
+        gate: Value<'p>,
+        beta: Value<'p>,
+        state_in: Option<Value<'p>>,
+        valid_rows: Value<'p>,
+    ) -> AuthorResult<(Value<'p>, Value<'p>)> {
+        let q_desc = self.desc(q)?;
+        let k_desc = self.desc(k)?;
+        let v_desc = self.desc(v)?;
+        let g_desc = self.desc(gate)?;
+        let b_desc = self.desc(beta)?;
+        let op_name = self.scoped_op_name(name);
+        if q_desc.shape.len() != 4 || v_desc.shape.len() != 4 || q_desc.shape != k_desc.shape {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!(
+                    "delta_net requires 4D q/k/v with q==k, got q={:?} k={:?} v={:?}",
+                    q_desc.shape, k_desc.shape, v_desc.shape
+                ),
+            });
+        }
+        let [batch, seq, num_k_heads, head_dim] = [
+            q_desc.shape[0],
+            q_desc.shape[1],
+            q_desc.shape[2],
+            q_desc.shape[3],
+        ];
+        let num_v_heads = v_desc.shape[2];
+        if batch != 1
+            || v_desc.shape[0] != batch
+            || v_desc.shape[1] != seq
+            || v_desc.shape[3] != head_dim
+            || num_k_heads == 0
+            || num_v_heads == 0
+            || !num_v_heads.is_multiple_of(num_k_heads)
+            || g_desc.shape != [batch, seq, num_v_heads]
+            || b_desc.shape != [batch, seq, num_v_heads]
+        {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!(
+                    "delta_net incompatible shapes q={:?} v={:?} gate={:?} beta={:?}",
+                    q_desc.shape, v_desc.shape, g_desc.shape, b_desc.shape
+                ),
+            });
+        }
+        let state_desc = TensorDesc::contiguous(vec![batch, num_v_heads, head_dim, head_dim], DType::F32);
+        let mut inputs = vec![q.id, k.id, v.id, gate.id, beta.id];
+        let has_state_in = state_in.is_some();
+        if let Some(st) = state_in {
+            let sd = self.desc(st)?;
+            if sd.shape != state_desc.shape || sd.dtype != DType::F32 {
+                return Err(AuthorError::InvalidShape {
+                    op: op_name,
+                    detail: format!(
+                        "delta_net state_in {:?} {} != expected {:?} F32",
+                        sd.shape, sd.dtype, state_desc.shape
+                    ),
+                });
+            }
+            inputs.push(st.id);
+        }
+        inputs.push(valid_rows.id);
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::DeltaNet {
+                num_k_heads,
+                num_v_heads,
+                head_dim,
+                has_state_in,
+            },
+            inputs,
+            vec![
+                (format!("{op_name}.out"), v_desc),
+                (format!("{op_name}.state"), state_desc),
+            ],
+            prec,
+            &[],
+            &[],
+        );
+        Ok((self.wrap_val(outs[0]), self.wrap_val(outs[1])))
     }
 
     /// Sinusoidal timestep embedding (`review-5400-delta` §4 #10, spec §1 `TimeEmbed::FLUX`).

@@ -2208,6 +2208,44 @@ impl DeviceBuf {
             .map_err(varena_bridge::map_varena_err)
     }
 
+    /// Asynchronously upload `src[src_offset..src_offset + len]` from a caller-owned
+    /// [`PinnedHostBuf`] into `self[byte_offset..]` on `stream` with zero stream synchronization.
+    /// Caller MUST synchronize `stream` (e.g. after `launch_graph`) before mutating or dropping `src`.
+    pub fn upload_at_from_pinned_async(
+        &self,
+        byte_offset: usize,
+        src: &PinnedHostBuf,
+        src_offset: usize,
+        len: usize,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if byte_offset.checked_add(len).is_none_or(|e| e > self.bytes)
+            || src_offset.checked_add(len).is_none_or(|e| e > src.len())
+            || stream.raw().is_null()
+        {
+            return Err(Error::Kernel(
+                "DeviceBuf::upload_at_from_pinned_async invalid bounds or stream".into(),
+            ));
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        if stream.as_u64() != self.stream {
+            self.record_stream(stream)?;
+        }
+        // SAFETY: Bounds and non-null stream verified above; `src` is page-locked host memory
+        // (`CU_MEMHOSTALLOC_PORTABLE`) kept alive and unmodified until `stream` completes.
+        unsafe {
+            self.driver.memcpy_htod_async(
+                self.ptr + byte_offset as u64,
+                src.as_ptr().add(src_offset).cast(),
+                len,
+                stream.raw(),
+            )?;
+        }
+        Ok(())
+    }
+
     /// Async H2D DMA (`cuMemcpyHtoDAsync_v2`) of `src[..len]` into `self[byte_offset..]` on
     /// `stream`, fenced by `done_event` inside a safe [`PinnedH2DTransfer`] guard (`cr-429`).
     pub fn upload_pinned_async(&self, byte_offset: usize, src: PinnedHostBuf, len: usize, stream: StreamHandle, done_event: SyncEvent) -> Result<PinnedH2DTransfer> {

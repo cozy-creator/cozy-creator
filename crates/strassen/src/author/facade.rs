@@ -26,8 +26,9 @@ use crate::author::child::{
 };
 use crate::author::host_tensor::HostTensor;
 use crate::author::llm::{
-    CachedKvLayer, CachedPrefixEntry, Chat, DetokenizeOpts, GenerateOptions, Generating,
-    LlmPrefixQuery, LlmPrefixRestored, LlmPrefixStoreInput, LlmRuntimeStats, LlmStatEvent, Lm,
+    CachedConvHistory, CachedGdnState, CachedKvLayer, CachedPrefixEntry, Chat, DetokenizeOpts,
+    FastGraphInput, GenerateOptions, Generating, LlmPrefixQuery, LlmPrefixRestored,
+    LlmPrefixStoreInput, LlmRuntimeStats, LlmStatEvent, Lm, RestoredConvHistory, RestoredGdnState,
     RestoredKvLayer, Session, Tokens, execute_encode_text, execute_generate, render_chat_template,
 };
 use crate::author::media::{
@@ -1058,6 +1059,23 @@ pub trait RequestHost {
         graph: &OpGraph,
         input_handles: &[u64],
     ) -> AuthorResult<Vec<HandleRecord>>;
+    fn is_cuda_host(&self) -> bool {
+        false
+    }
+    fn is_handle_unaliased(&self, _handle_id: u64, _max_refs: usize) -> bool {
+        false
+    }
+    #[allow(private_interfaces)]
+    fn run_graph_fast_host_outputs(
+        &mut self,
+        _graph: &OpGraph,
+        _inputs: &[FastGraphInput<'_>],
+    ) -> AuthorResult<Vec<Vec<u8>>> {
+        Err(AuthorError::Unsupported {
+            op: "RequestHost::run_graph_fast_host_outputs".into(),
+            detail: "fast host-output execution not supported on this RequestHost".into(),
+        })
+    }
     fn import_host_tensor(&mut self, tensor: HostTensor) -> AuthorResult<HandleRecord>;
     fn readback_handle(&mut self, handle_id: u64) -> AuthorResult<HostTensor>;
     fn release_handle(&mut self, handle_id: u64);
@@ -4566,6 +4584,86 @@ impl RequestHost for SessionRequestHost<'_> {
         Ok(results)
     }
 
+    fn is_cuda_host(&self) -> bool {
+        self.session.target().is_cuda()
+    }
+
+    fn is_handle_unaliased(&self, handle_id: u64, max_refs: usize) -> bool {
+        let Some(dev_id) = self.handles.get(&handle_id) else {
+            return false;
+        };
+        self.session
+            .tensor_store()
+            .refcount(dev_id)
+            .is_ok_and(|rc| rc <= max_refs)
+    }
+
+    #[allow(private_interfaces)]
+    fn run_graph_fast_host_outputs(
+        &mut self,
+        graph: &OpGraph,
+        inputs: &[FastGraphInput<'_>],
+    ) -> AuthorResult<Vec<Vec<u8>>> {
+        if let Some(err) = self.wait_permit_error() {
+            return Err(err);
+        }
+        self.reclaim_dropped_handles();
+        if inputs.len() != graph.inputs.len() {
+            return Err(AuthorError::InvalidOp {
+                op: "SessionRequestHost::run_graph_fast_host_outputs".into(),
+                detail: format!(
+                    "expected {} inputs, got {}",
+                    graph.inputs.len(),
+                    inputs.len()
+                ),
+            });
+        }
+        let mut input_map: BTreeMap<ValId, ExecInput<'_>> = BTreeMap::new();
+        for (&val_id, inp) in graph.inputs.iter().zip(inputs) {
+            let exec_in = match inp {
+                FastGraphInput::Host(bytes) => ExecInput::Host(bytes),
+                FastGraphInput::Device(hid) => {
+                    ExecInput::Device(self.lookup_device("run_graph_fast_host_outputs", *hid)?.clone())
+                }
+                FastGraphInput::DeviceDirect(hid) => ExecInput::DeviceDirect(
+                    self.lookup_device("run_graph_fast_host_outputs", *hid)?.clone(),
+                ),
+            };
+            input_map.insert(val_id, exec_in);
+        }
+        let mut output_bindings = BTreeMap::new();
+        for out_val in graph.unique_outputs() {
+            output_bindings.insert(out_val, ExecOutputBinding::Host);
+        }
+        let (bound_out, _) =
+            self.session
+                .execute_graph_with_bindings(graph, &input_map, &output_bindings)?;
+        let st = self.session.stats();
+        let h2d = st.host_to_device_input_bytes_last_run;
+        let d2h = st.device_to_host_output_bytes_last_run;
+        self.run_io_history.push((h2d, d2h));
+        self.transfer_totals.graph_h2d_bytes =
+            self.transfer_totals.graph_h2d_bytes.saturating_add(h2d);
+        self.transfer_totals.graph_d2h_bytes =
+            self.transfer_totals.graph_d2h_bytes.saturating_add(d2h);
+        self.transfer_totals.host_sync_count =
+            self.transfer_totals.host_sync_count.saturating_add(1);
+
+        let mut results = Vec::with_capacity(bound_out.ordered_outputs.len());
+        for item in bound_out.ordered_outputs {
+            match item {
+                BoundOutputValue::Host(bytes) => results.push(bytes),
+                BoundOutputValue::Device(_) => {
+                    return Err(AuthorError::InvalidOp {
+                        op: "SessionRequestHost::run_graph_fast_host_outputs".into(),
+                        detail: "unexpected device output for Host output binding".into(),
+                    });
+                }
+            }
+        }
+        Ok(results)
+    }
+
     fn import_host_tensor(&mut self, tensor: HostTensor) -> AuthorResult<HandleRecord> {
         self.reclaim_dropped_handles();
         let byte_len = tensor.bytes().len() as u64;
@@ -4899,12 +4997,16 @@ impl RequestHost for SessionRequestHost<'_> {
         query: &LlmPrefixQuery,
     ) -> AuthorResult<Option<LlmPrefixRestored>> {
         self.reclaim_dropped_handles();
-        let Some((matched_len, cached_layers)) = self.session.lookup_llm_prefix(query) else {
+        let Some(hit) = self.session.lookup_llm_prefix(query) else {
             return Ok(None);
         };
-        let mut restored = Vec::with_capacity(cached_layers.len());
-        let mut retained = Vec::with_capacity(cached_layers.len() * 2);
-        for cl in cached_layers {
+        let mut restored = Vec::with_capacity(hit.layers.len());
+        let mut restored_conv = Vec::with_capacity(hit.conv_histories.len());
+        let mut restored_gdn = Vec::with_capacity(hit.gdn_states.len());
+        let mut retained = Vec::with_capacity(
+            hit.layers.len() * 2 + hit.conv_histories.len() + hit.gdn_states.len(),
+        );
+        for cl in hit.layers {
             if let Err(e) = self.session.retain_tensor(&cl.k_dev) {
                 for r in retained {
                     let _ = self.session.release_tensor(&r);
@@ -4932,9 +5034,40 @@ impl RequestHost for SessionRequestHost<'_> {
                 cache: cl.cache,
             });
         }
+        for ch in hit.conv_histories {
+            if let Err(e) = self.session.retain_tensor(&ch.dev) {
+                for r in retained {
+                    let _ = self.session.release_tensor(&r);
+                }
+                return Err(e);
+            }
+            retained.push(ch.dev.clone());
+            let rec = self.register_device_handle(ch.dev);
+            restored_conv.push(RestoredConvHistory {
+                layer: ch.layer,
+                name: ch.name,
+                rec,
+            });
+        }
+        for gs in hit.gdn_states {
+            if let Err(e) = self.session.retain_tensor(&gs.dev) {
+                for r in retained {
+                    let _ = self.session.release_tensor(&r);
+                }
+                return Err(e);
+            }
+            retained.push(gs.dev.clone());
+            let rec = self.register_device_handle(gs.dev);
+            restored_gdn.push(RestoredGdnState {
+                layer: gs.layer,
+                rec,
+            });
+        }
         Ok(Some(LlmPrefixRestored {
-            matched_len,
+            matched_len: hit.matched_len,
             layers: restored,
+            conv_histories: restored_conv,
+            gdn_states: restored_gdn,
         }))
     }
 
@@ -4942,7 +5075,11 @@ impl RequestHost for SessionRequestHost<'_> {
     fn llm_prefix_store(&mut self, input: LlmPrefixStoreInput) -> AuthorResult<()> {
         self.reclaim_dropped_handles();
         let mut cached_layers = Vec::with_capacity(input.layers.len());
-        let mut retained = Vec::with_capacity(input.layers.len() * 2);
+        let mut cached_conv = Vec::with_capacity(input.conv_histories.len());
+        let mut cached_gdn = Vec::with_capacity(input.gdn_states.len());
+        let mut retained = Vec::with_capacity(
+            input.layers.len() * 2 + input.conv_histories.len() + input.gdn_states.len(),
+        );
         for l in input.layers {
             let k_dev = match self.lookup_device("llm_prefix_store(k)", l.k_handle) {
                 Ok(d) => d.clone(),
@@ -4987,6 +5124,51 @@ impl RequestHost for SessionRequestHost<'_> {
                 cache: l.cache,
             });
         }
+        for ch in input.conv_histories {
+            let dev = match self.lookup_device("llm_prefix_store(conv)", ch.handle) {
+                Ok(d) => d.clone(),
+                Err(e) => {
+                    for r in retained {
+                        let _ = self.session.release_tensor(&r);
+                    }
+                    return Err(e);
+                }
+            };
+            if let Err(e) = self.session.retain_tensor(&dev) {
+                for r in retained {
+                    let _ = self.session.release_tensor(&r);
+                }
+                return Err(e);
+            }
+            retained.push(dev.clone());
+            cached_conv.push(CachedConvHistory {
+                layer: ch.layer,
+                name: ch.name,
+                dev,
+            });
+        }
+        for gs in input.gdn_states {
+            let dev = match self.lookup_device("llm_prefix_store(gdn)", gs.handle) {
+                Ok(d) => d.clone(),
+                Err(e) => {
+                    for r in retained {
+                        let _ = self.session.release_tensor(&r);
+                    }
+                    return Err(e);
+                }
+            };
+            if let Err(e) = self.session.retain_tensor(&dev) {
+                for r in retained {
+                    let _ = self.session.release_tensor(&r);
+                }
+                return Err(e);
+            }
+            retained.push(dev.clone());
+            cached_gdn.push(CachedGdnState {
+                layer: gs.layer,
+                dev,
+            });
+        }
         self.session.store_llm_prefix(CachedPrefixEntry {
             role: input.role,
             model_ptr: input.model_ptr,
@@ -5000,6 +5182,8 @@ impl RequestHost for SessionRequestHost<'_> {
             kinds: input.kinds,
             media_digests: input.media_digests,
             layers: cached_layers,
+            conv_histories: cached_conv,
+            gdn_states: cached_gdn,
             last_used_seq: 0,
         });
         Ok(())

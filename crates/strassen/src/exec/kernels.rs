@@ -667,11 +667,15 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     cpu("cpu_ref_rope_pos", OpTag::RopePos, EXACT),
     KernelRow { supports_gqa: true, ..cpu("cpu_ref_kv_attention", OpTag::KvAttention, EXACT) },
     KernelRow { supports_gqa: true, ..cpu("cpu_ref_kv_attention_causal", OpTag::KvAttention, exact_sparsity(Sparsity::Causal)) },
+    cpu("cpu_ref_delta_net", OpTag::DeltaNet, EXACT),
+    cpu("cpu_ref_gdn_decay_gate", OpTag::GdnDecayGate, EXACT),
     KernelRow { activation: DTypeMask::ANY, ..backend("cuda_backend::embedding", OpTag::Embedding, EncodingMatch::DenseFloat) },
     KernelRow { activation: DTypeMask::ANY, capture_safe: false, ..backend("cuda_backend::gather_rows", OpTag::GatherRows, NO_W) },
     backend("cuda_backend::rope_pos", OpTag::RopePos, NO_W),
     KernelRow { activation: HALF, layouts: LayoutMask::BSHD, supports_gqa: true, capture_safe: false, workspace: WorkspaceRule::Prepared { query: "kv_attention_workspace_bytes" }, ..backend("cuda_backend::kv_attention", OpTag::KvAttention, NO_W) },
     KernelRow { activation: HALF, layouts: LayoutMask::BSHD, supports_gqa: true, effects: exact_sparsity(Sparsity::Causal), capture_safe: false, workspace: WorkspaceRule::Prepared { query: "kv_attention_workspace_bytes" }, ..backend("cuda_backend::kv_attention_causal", OpTag::KvAttention, NO_W) },
+    KernelRow { activation: DTypeMask::FLOAT, capture_safe: false, workspace: WorkspaceRule::Prepared { query: "delta_net_workspace_bytes" }, ..backend("cuda_backend::delta_net", OpTag::DeltaNet, NO_W) },
+    KernelRow { activation: DTypeMask::FLOAT, workspace: WorkspaceRule::Prepared { query: "gdn_decay_gate_workspace_bytes" }, ..backend("cuda_backend::gdn_decay_gate", OpTag::GdnDecayGate, EncodingMatch::DenseFloat) },
     cpu("cpu_ref_timestep_embedding", OpTag::TimestepEmbedding, EXACT),
     KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_tap", OpTag::Tap, EXACT) },
 ];
@@ -815,6 +819,47 @@ pub fn select_kernel_from_table(
         WorkspaceRule::Zero => (Some(0), None),
         WorkspaceRule::Prepared { query } => (None, Some(query.to_owned())),
     };
+    let capture_safe = if chosen.kernel_id == "cuda_backend::gather_rows" {
+        match (&node.op, input_descs.first(), input_descs.get(1)) {
+            (OpKind::GatherRows { axis }, Some(x_d), Some(idx_d)) => {
+                let outer: usize = x_d.shape[..*axis].iter().product();
+                outer == 1
+                    && idx_d.dtype == DType::I32
+                    && matches!(x_d.dtype, DType::Bf16 | DType::Fp16 | DType::F32)
+            }
+            _ => false,
+        }
+    } else if matches!(
+        chosen.kernel_id,
+        "cuda_backend::kv_attention" | "cuda_backend::kv_attention_causal"
+    ) {
+        match (&node.op, input_descs.first(), input_descs.get(3)) {
+            (
+                OpKind::KvAttention {
+                    head_dim,
+                    sliding_window: None,
+                    has_prefix: true,
+                    has_new_kv: true,
+                    has_kv_len: true,
+                    scatter_into_prefix: true,
+                    ..
+                },
+                Some(q_d),
+                Some(kp_d),
+            ) => {
+                q_d.shape.len() == 4
+                    && kp_d.shape.len() == 4
+                    && q_d.shape[0] == 1
+                    && q_d.shape[1] == 1
+                    && kp_d.shape[1].is_multiple_of(128)
+                    && matches!(*head_dim, 64 | 128 | 256)
+                    && matches!(q_d.dtype, DType::Bf16 | DType::Fp16)
+            }
+            _ => false,
+        }
+    } else {
+        chosen.capture_safe
+    };
     Ok(KernelChoice {
         node_id: node.id,
         kernel_id: chosen.kernel_id.to_owned(),
@@ -823,7 +868,7 @@ pub fn select_kernel_from_table(
         effects: chosen.effects,
         workspace_bytes,
         workspace_query,
-        capture_safe: chosen.capture_safe,
+        capture_safe,
     })
 }
 

@@ -676,7 +676,7 @@ impl AuthorSession {
     pub(crate) fn lookup_llm_prefix(
         &mut self,
         query: &LlmPrefixQuery,
-    ) -> Option<(usize, Vec<CachedKvLayer>)> {
+    ) -> Option<crate::author::llm::CachedPrefixHit> {
         self.llm_prefix_cache.lookup_best(query)
     }
 

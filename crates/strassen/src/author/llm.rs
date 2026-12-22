@@ -44,10 +44,19 @@ use crate::author::text::{
     Encoded, ImageSpan, LayerPack, Overflow, Tap, Template, TextEncode, TextMeta, TokenKind,
 };
 use crate::exec::graph::{
-    AttentionMask, CanonicalF32, DType, Layout, OpGraph, PrecisionReq, TensorDesc,
+    AttentionMask, CanonicalF32, DType, Layout, OpGraph, PrecisionReq, TensorDesc, WeightEncoding,
 };
 use crate::exec::tensor_store::DeviceTensorId;
+use crate::toolkit::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
 use crate::tokenizer::Tokenizer;
+use crate::v1::adapter::{f16_bits_to_f32, f32_to_f16_bits};
+
+/// Mixed host/device/direct-VA graph input passed to `RequestHost::run_graph_fast_host_outputs`.
+pub(crate) enum FastGraphInput<'a> {
+    Host(&'a [u8]),
+    Device(u64),
+    DeviceDirect(u64),
+}
 
 type Brand<'a> = PhantomData<fn(&'a ()) -> &'a ()>;
 
@@ -329,6 +338,8 @@ pub struct Toks<'g> {
     ids: Value<'g>,
     seq_len: usize,
     media_primary: Option<Value<'g>>,
+    vis_gather_idx: Option<Value<'g>>,
+    text_mask: Option<Value<'g>>,
     deepstack: BTreeMap<usize, Value<'g>>,
     window_requests: std::cell::RefCell<Vec<(usize, u32, Value<'g>)>>,
     recorder: crate::author::net::InputRecorder<'g>,
@@ -347,6 +358,30 @@ impl<'g> Toks<'g> {
             ids,
             seq_len,
             media_primary,
+            vis_gather_idx: None,
+            text_mask: None,
+            deepstack,
+            window_requests: std::cell::RefCell::new(Vec::new()),
+            recorder,
+            _brand: PhantomData,
+        }
+    }
+
+    pub(crate) fn new_with_media(
+        ids: Value<'g>,
+        seq_len: usize,
+        media_primary: Option<Value<'g>>,
+        vis_gather_idx: Option<Value<'g>>,
+        text_mask: Option<Value<'g>>,
+        deepstack: BTreeMap<usize, Value<'g>>,
+        recorder: crate::author::net::InputRecorder<'g>,
+    ) -> Self {
+        Self {
+            ids,
+            seq_len,
+            media_primary,
+            vis_gather_idx,
+            text_mask,
             deepstack,
             window_requests: std::cell::RefCell::new(Vec::new()),
             recorder,
@@ -380,7 +415,7 @@ impl<'g> Toks<'g> {
     }
 
     /// Gather logical rows from `table`, scaling text rows by `text_scale` and splicing media rows
-    /// unscaled when present.
+    /// unscaled (replacing vision placeholder rows) when present.
     pub fn embed(&self, ops: &Ops<'g>, table: &str, text_scale: f32) -> AuthorResult<Value<'g>> {
         let mut emb = ops.embedding(table, self.ids)?;
         if (text_scale - 1.0).abs() > f32::EPSILON {
@@ -388,9 +423,17 @@ impl<'g> Toks<'g> {
         }
         if let Some(media) = self.media_primary {
             let emb_desc = ops.desc(emb)?;
-            let media_desc = ops.desc(media)?;
-            if emb_desc.shape == media_desc.shape && emb_desc.dtype == media_desc.dtype {
-                emb = ops.add(emb, media)?;
+            if let (Some(vis_idx), Some(text_mask)) = (self.vis_gather_idx, self.text_mask) {
+                let padded = ops.pad(media, &[(1, 0), (0, 0)])?;
+                let scattered = ops.gather_rows(padded, vis_idx, 0)?;
+                let mask_exp = ops.expand(text_mask, &emb_desc.shape)?;
+                let masked_emb = ops.mul(emb, mask_exp)?;
+                emb = ops.add(masked_emb, scattered)?;
+            } else {
+                let media_desc = ops.desc(media)?;
+                if emb_desc.shape == media_desc.shape && emb_desc.dtype == media_desc.dtype {
+                    emb = ops.add(emb, media)?;
+                }
             }
         }
         Ok(emb)
@@ -495,7 +538,6 @@ pub(crate) struct RecordedKvLayerSpec {
     pub(crate) cache: Cache,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub(crate) struct RecordedHistorySpec {
     pub(crate) layer: usize,
@@ -505,12 +547,21 @@ pub(crate) struct RecordedHistorySpec {
     pub(crate) dtype: DType,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct RecordedGdnSpec {
+    pub(crate) layer: usize,
+    pub(crate) num_v_heads: usize,
+    pub(crate) head_dim: usize,
+}
+
 /// Recording-scoped transactional KV & recurrent state handle passed into [`ForwardFn`].
 pub struct Kv<'g> {
     stateless: bool,
     kv_cap: usize,
     prefix_len: Option<Value<'g>>,
     valid_q_len: Value<'g>,
+    kv_len_i32: Option<Value<'g>>,
+    scatter_into_prefix: bool,
     recorder: crate::author::net::InputRecorder<'g>,
     /// Owner layer -> `(k_prefix_val, v_prefix_val)` already bound into this recording.
     bound_prefix: BTreeMap<usize, (Value<'g>, Value<'g>, RecordedKvLayerSpec)>,
@@ -520,6 +571,8 @@ pub struct Kv<'g> {
     new_kv_outputs: Vec<(usize, Value<'g>, Value<'g>, RecordedKvLayerSpec)>,
     /// Ordered rolling history state declarations (`kv.history`).
     history_outputs: Vec<(RecordedHistorySpec, Value<'g>)>,
+    /// Ordered Gated DeltaNet recurrent state outputs (`kv.delta_net`).
+    gdn_outputs: Vec<(RecordedGdnSpec, Value<'g>)>,
     _brand: Brand<'g>,
 }
 
@@ -536,11 +589,38 @@ impl<'g> Kv<'g> {
             kv_cap,
             prefix_len,
             valid_q_len,
+            kv_len_i32: None,
+            scatter_into_prefix: false,
             recorder,
             bound_prefix: BTreeMap::new(),
             shared_links: BTreeMap::new(),
             new_kv_outputs: Vec::new(),
             history_outputs: Vec::new(),
+            gdn_outputs: Vec::new(),
+            _brand: PhantomData,
+        }
+    }
+
+    pub(crate) fn new_direct_decode(
+        kv_cap: usize,
+        prefix_len: Value<'g>,
+        valid_q_len: Value<'g>,
+        kv_len_i32: Value<'g>,
+        recorder: crate::author::net::InputRecorder<'g>,
+    ) -> Self {
+        Self {
+            stateless: false,
+            kv_cap,
+            prefix_len: Some(prefix_len),
+            valid_q_len,
+            kv_len_i32: Some(kv_len_i32),
+            scatter_into_prefix: true,
+            recorder,
+            bound_prefix: BTreeMap::new(),
+            shared_links: BTreeMap::new(),
+            new_kv_outputs: Vec::new(),
+            history_outputs: Vec::new(),
+            gdn_outputs: Vec::new(),
             _brand: PhantomData,
         }
     }
@@ -635,6 +715,8 @@ impl<'g> Kv<'g> {
                     Some(v_pre),
                     Some(pl),
                     self.valid_q_len,
+                    None,
+                    false,
                     p.heads,
                     p.kv_heads,
                     p.head_dim,
@@ -667,6 +749,8 @@ impl<'g> Kv<'g> {
                         None,
                         None,
                         self.valid_q_len,
+                        None,
+                        false,
                         p.heads,
                         p.kv_heads,
                         p.head_dim,
@@ -711,7 +795,9 @@ impl<'g> Kv<'g> {
                         self.bound_prefix.insert(layer, (kp, vp, spec.clone()));
                         (kp, vp)
                     };
-                    self.new_kv_outputs.push((layer, k, v, spec));
+                    if !self.scatter_into_prefix {
+                        self.new_kv_outputs.push((layer, k, v, spec));
+                    }
                     let pl = self.prefix_len.ok_or_else(|| AuthorError::InvalidOp {
                         op: "Kv::attend".into(),
                         detail: "stateful Kv::attend missing prefix_len scalar".into(),
@@ -725,6 +811,8 @@ impl<'g> Kv<'g> {
                         Some(v_pre),
                         Some(pl),
                         self.valid_q_len,
+                        self.kv_len_i32,
+                        self.scatter_into_prefix,
                         p.heads,
                         p.kv_heads,
                         p.head_dim,
@@ -799,7 +887,11 @@ impl<'g> Kv<'g> {
         let vd = ops.desc(i.v)?;
         let gd = ops.desc(i.gate)?;
         let bd = ops.desc(i.beta)?;
-        if qd.shape != kd.shape || vd.shape.len() != qd.shape.len() || gd.shape != bd.shape {
+        if qd.shape != kd.shape
+            || vd.shape.len() != 4
+            || qd.shape.len() != 4
+            || gd.shape != bd.shape
+        {
             return Err(AuthorError::InvalidShape {
                 op: "Kv::delta_net".into(),
                 detail: format!(
@@ -808,12 +900,39 @@ impl<'g> Kv<'g> {
                 ),
             });
         }
-        Err(AuthorError::Unsupported {
-            op: "Kv::delta_net".into(),
-            detail: format!(
-                "Gated DeltaNet recurrent op on layer {layer} lands in cr-445 Milestone 3 (Qwen3.5)"
-            ),
-        })
+        let batch = vd.shape[0];
+        let num_v_heads = vd.shape[2];
+        let head_dim = vd.shape[3];
+        if self.stateless {
+            let (y, _st) =
+                ops.delta_net_op("gdn", i.q, i.k, i.v, i.gate, i.beta, None, self.valid_q_len)?;
+            Ok(y)
+        } else {
+            let state_desc =
+                TensorDesc::contiguous(vec![batch, num_v_heads, head_dim, head_dim], DType::F32);
+            let state_in = self
+                .recorder
+                .add_input(&format!("gdn_state_{layer}"), state_desc);
+            let (y, state_out) = ops.delta_net_op(
+                "gdn",
+                i.q,
+                i.k,
+                i.v,
+                i.gate,
+                i.beta,
+                Some(state_in),
+                self.valid_q_len,
+            )?;
+            self.gdn_outputs.push((
+                RecordedGdnSpec {
+                    layer,
+                    num_v_heads,
+                    head_dim,
+                },
+                state_out,
+            ));
+            Ok(y)
+        }
     }
 
     /// Strided named row append returning `[cap, d]` rows and bound valid count (Qwen4 QSA).
@@ -834,19 +953,26 @@ impl<'g> Kv<'g> {
         })
     }
 
+    #[allow(clippy::type_complexity)]
     pub(crate) fn into_recorded(
         self,
     ) -> (
         Vec<RecordedKvLayerSpec>,
         Vec<(usize, Value<'g>, Value<'g>, RecordedKvLayerSpec)>,
         Vec<(RecordedHistorySpec, Value<'g>)>,
+        Vec<(RecordedGdnSpec, Value<'g>)>,
     ) {
         let prefix_specs = self
             .bound_prefix
             .into_values()
             .map(|(_, _, spec)| spec)
             .collect();
-        (prefix_specs, self.new_kv_outputs, self.history_outputs)
+        (
+            prefix_specs,
+            self.new_kv_outputs,
+            self.history_outputs,
+            self.gdn_outputs,
+        )
     }
 }
 
@@ -900,8 +1026,14 @@ pub struct MediaSpan {
 pub struct Tokens {
     ids: Vec<u32>,
     media_spans: Vec<MediaSpan>,
+    media_layouts: Vec<MediaLayout>,
     kinds: Vec<TokenKind>,
     positions: Vec<i32>,
+    /// Optional 4-axis M-RoPE positions `[4 * len]` (`[T..., H..., W..., 0...]`) when multimodal
+    /// media spans are present (Qwen3-VL / Qwen3.5).
+    mrope_positions: Option<Vec<i32>>,
+    /// Next logical M-RoPE position coordinate after the current sequence (`max(T, H, W) + 1`).
+    next_mrope_pos: i32,
     turn_boundaries: Vec<usize>,
     role: Option<String>,
     vocab_size: Option<usize>,
@@ -918,8 +1050,11 @@ impl Tokens {
         Self {
             ids: ids.to_vec(),
             media_spans: Vec::new(),
+            media_layouts: Vec::new(),
             kinds: vec![TokenKind::Text; n],
             positions: (0..n as i32).collect(),
+            mrope_positions: None,
+            next_mrope_pos: n as i32,
             turn_boundaries: Vec::new(),
             role: None,
             vocab_size: None,
@@ -944,11 +1079,15 @@ impl Tokens {
         effective_prompt: String,
         system_prefix_len: usize,
     ) -> Self {
+        let next_mrope_pos = positions.last().map_or(0, |&p| p + 1);
         Self {
             ids,
             media_spans,
+            media_layouts: Vec::new(),
             kinds,
             positions,
+            mrope_positions: None,
+            next_mrope_pos,
             turn_boundaries,
             role,
             vocab_size,
@@ -957,6 +1096,33 @@ impl Tokens {
             effective_prompt,
             system_prefix_len,
         }
+    }
+
+    pub(crate) fn with_media_mrope(
+        mut self,
+        media_layouts: Vec<MediaLayout>,
+        mrope_positions: Option<Vec<i32>>,
+        next_mrope_pos: i32,
+    ) -> Self {
+        self.media_layouts = media_layouts;
+        self.mrope_positions = mrope_positions;
+        self.next_mrope_pos = next_mrope_pos;
+        self
+    }
+
+    #[inline]
+    pub(crate) fn media_layouts(&self) -> &[MediaLayout] {
+        &self.media_layouts
+    }
+
+    #[inline]
+    pub(crate) fn mrope_positions(&self) -> Option<&[i32]> {
+        self.mrope_positions.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn next_mrope_pos(&self) -> i32 {
+        self.next_mrope_pos
     }
 
     #[inline]
@@ -1044,11 +1210,28 @@ impl Tokens {
                 }
             }
         }
-        let next_pos = self.positions.last().map_or(0, |&p| p + 1);
+        let next_pos = self.next_mrope_pos;
         for (offset, &id) in ids.iter().enumerate() {
+            let p = next_pos + offset as i32;
             self.ids.push(id);
             self.kinds.push(TokenKind::Text);
-            self.positions.push(next_pos + offset as i32);
+            self.positions.push(p);
+        }
+        self.next_mrope_pos = next_pos + ids.len() as i32;
+        if let Some(ref mut mr) = self.mrope_positions {
+            let old_len = self.ids.len() - ids.len();
+            let new_len = self.ids.len();
+            let mut rebuilt = vec![0i32; 4 * new_len];
+            for ax in 0..4 {
+                rebuilt[ax * new_len..ax * new_len + old_len]
+                    .copy_from_slice(&mr[ax * old_len..(ax + 1) * old_len]);
+                if ax < 3 {
+                    for (offset, _) in ids.iter().enumerate() {
+                        rebuilt[ax * new_len + old_len + offset] = next_pos + offset as i32;
+                    }
+                }
+            }
+            *mr = rebuilt;
         }
         Ok(())
     }
@@ -1098,6 +1281,33 @@ impl Tokens {
                 digest: span.digest,
             });
         }
+        self.media_layouts.extend(other.media_layouts.iter().cloned());
+        self.next_mrope_pos = pos_offset + other.next_mrope_pos;
+        if self.mrope_positions.is_some() || other.mrope_positions.is_some() {
+            let new_len = self.ids.len();
+            let other_len = other.ids.len();
+            let mut rebuilt = vec![0i32; 4 * new_len];
+            for ax in 0..3 {
+                if let Some(ref mr) = self.mrope_positions {
+                    rebuilt[ax * new_len..ax * new_len + base_idx]
+                        .copy_from_slice(&mr[ax * base_idx..(ax + 1) * base_idx]);
+                } else {
+                    rebuilt[ax * new_len..ax * new_len + base_idx]
+                        .copy_from_slice(&self.positions[..base_idx]);
+                }
+                if let Some(ref omr) = other.mrope_positions {
+                    for j in 0..other_len {
+                        rebuilt[ax * new_len + base_idx + j] =
+                            omr[ax * other_len + j] + pos_offset;
+                    }
+                } else {
+                    for j in 0..other_len {
+                        rebuilt[ax * new_len + base_idx + j] = other.positions[j] + pos_offset;
+                    }
+                }
+            }
+            self.mrope_positions = Some(rebuilt);
+        }
         for &b in &other.turn_boundaries {
             self.turn_boundaries.push(base_idx + b);
         }
@@ -1105,16 +1315,31 @@ impl Tokens {
     }
 
     pub(crate) fn push_generated_id(&mut self, id: u32, kind: TokenKind) {
-        let next_pos = self.positions.last().map_or(0, |&p| p + 1);
+        let next_pos = self.next_mrope_pos;
+        let old_len = self.ids.len();
         self.ids.push(id);
         self.kinds.push(kind);
         self.positions.push(next_pos);
+        self.next_mrope_pos = next_pos + 1;
+        if let Some(ref mut mr) = self.mrope_positions {
+            let new_len = old_len + 1;
+            let mut rebuilt = vec![0i32; 4 * new_len];
+            for ax in 0..4 {
+                rebuilt[ax * new_len..ax * new_len + old_len]
+                    .copy_from_slice(&mr[ax * old_len..(ax + 1) * old_len]);
+                if ax < 3 {
+                    rebuilt[ax * new_len + old_len] = next_pos;
+                }
+            }
+            *mr = rebuilt;
+        }
     }
 
     pub(crate) fn truncate_preserving_media(&mut self, max_len: usize) -> AuthorResult<()> {
         if self.ids.len() <= max_len {
             return Ok(());
         }
+        let old_len = self.ids.len();
         for span in &self.media_spans {
             if span.start < max_len && span.start + span.len > max_len {
                 return Err(AuthorError::InvalidOp {
@@ -1130,8 +1355,23 @@ impl Tokens {
         self.ids.truncate(max_len);
         self.kinds.truncate(max_len);
         self.positions.truncate(max_len);
-        self.media_spans.retain(|s| s.start + s.len <= max_len);
+        if let Some(ref mut mr) = self.mrope_positions {
+            let mut rebuilt = vec![0i32; 4 * max_len];
+            for ax in 0..4 {
+                rebuilt[ax * max_len..(ax + 1) * max_len]
+                    .copy_from_slice(&mr[ax * old_len..ax * old_len + max_len]);
+            }
+            *mr = rebuilt;
+        }
+        let keep_spans = self
+            .media_spans
+            .iter()
+            .filter(|s| s.start + s.len <= max_len)
+            .count();
+        self.media_spans.truncate(keep_spans);
+        self.media_layouts.truncate(keep_spans);
         self.turn_boundaries.retain(|&b| b <= max_len);
+        self.next_mrope_pos = self.positions.last().map_or(0, |&p| p + 1);
         Ok(())
     }
 }
@@ -1249,13 +1489,15 @@ pub enum Grammar {
     Tokens(Vec<u32>),
 }
 
-/// Speculative drafting policy (`Off` default; `Auto` stays disabled until measured faster).
+/// Speculative drafting policy (`Off` default; `Auto` stays disabled until measured faster;
+/// `Force(k)` is a diagnostic control forcing `k` draft proposals per round).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DraftPolicy {
     #[default]
     Off,
     Auto,
+    Force(u32),
 }
 
 /// Event streaming policy on [`GenerateOptions`].
@@ -1420,6 +1662,9 @@ pub(crate) struct LmBucketKey {
     pub(crate) needs_logits: bool,
     pub(crate) all_hidden: bool,
     pub(crate) stateless: bool,
+    pub(crate) direct_decode: bool,
+    pub(crate) mrope_4d: bool,
+    pub(crate) is_draft: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1427,14 +1672,17 @@ pub(crate) struct RecordedLmGraph {
     pub(crate) graph: OpGraph,
     pub(crate) prefix_specs: Vec<RecordedKvLayerSpec>,
     pub(crate) new_kv_specs: Vec<RecordedKvLayerSpec>,
+    pub(crate) history_specs: Vec<RecordedHistorySpec>,
+    pub(crate) gdn_specs: Vec<RecordedGdnSpec>,
     pub(crate) has_logits: bool,
     pub(crate) has_hidden: bool,
+    pub(crate) logits_dtype: Option<DType>,
 }
 
-/// Request-scoped, transactional LLM KV session (`f0fb08ccc` §4).
+/// Request-scoped, transactional LLM KV & recurrent session (`f0fb08ccc` §4).
 ///
 /// Tracks two cursors:
-/// - `consumed` (`C`): logical rows materialized into target KV state.
+/// - `consumed` (`C`): logical rows materialized into target KV/recurrent state.
 /// - `history` (`H`): canonical committed tokens (`H == C` or `H == C + 1` with one pending token).
 ///
 /// Intentionally NOT `Clone` — use [`Self::fork`] for copy-on-write branching or
@@ -1450,6 +1698,12 @@ pub struct Session<'r> {
     pub(crate) history: Tokens,
     pub(crate) pending_token: Option<u32>,
     pub(crate) kv_layers: Vec<KvLayerState<'r>>,
+    pub(crate) conv_histories: BTreeMap<(usize, &'static str), Tensor<'r>>,
+    pub(crate) gdn_states: BTreeMap<usize, Tensor<'r>>,
+    pub(crate) draft_kv_layers: Vec<KvLayerState<'r>>,
+    pub(crate) draft_consumed: usize,
+    pub(crate) last_target_carry: Option<Tensor<'r>>,
+    pub(crate) diagnostic_draft_rounds: VecDeque<Vec<u32>>,
     pub(crate) recorded_buckets: HashMap<LmBucketKey, RecordedLmGraph>,
     pub(crate) rng_branch: u64,
     pub(crate) state_drop_queue: Arc<Mutex<Vec<u64>>>,
@@ -1475,11 +1729,24 @@ impl<'r> Session<'r> {
             history: Tokens::from_ids(&[]),
             pending_token: None,
             kv_layers: Vec::new(),
+            conv_histories: BTreeMap::new(),
+            gdn_states: BTreeMap::new(),
+            draft_kv_layers: Vec::new(),
+            draft_consumed: 0,
+            last_target_carry: None,
+            diagnostic_draft_rounds: VecDeque::new(),
             recorded_buckets: HashMap::new(),
             rng_branch: 0,
             state_drop_queue,
             _brand: PhantomData,
         }
+    }
+
+    /// Diagnostic control supplying deterministic forced draft proposal rounds (0..=k match
+    /// conformance testing without enabling `DraftPolicy::Auto`).
+    pub fn with_diagnostic_draft_rounds(mut self, rounds: Vec<Vec<u32>>) -> Self {
+        self.diagnostic_draft_rounds = VecDeque::from(rounds);
+        self
     }
 
     /// Opt this session into reading and publishing materialized prefixes in the §6 memoization
@@ -1530,6 +1797,24 @@ impl<'r> Session<'r> {
                 state_drop_queue: Arc::clone(&self.state_drop_queue),
             })
             .collect();
+        let forked_draft = self
+            .draft_kv_layers
+            .iter()
+            .map(|l| KvLayerState {
+                layer: l.layer,
+                k: l.k.clone(),
+                v: l.v.clone(),
+                cap: l.cap,
+                kv_heads: l.kv_heads,
+                head_dim: l.head_dim,
+                dtype: l.dtype,
+                cache: l.cache,
+                k_slot_id: None,
+                v_slot_id: None,
+                version: 0,
+                state_drop_queue: Arc::clone(&self.state_drop_queue),
+            })
+            .collect();
         Ok(Session {
             role: self.role.clone(),
             request_id: self.request_id,
@@ -1541,6 +1826,12 @@ impl<'r> Session<'r> {
             history: self.history.clone(),
             pending_token: self.pending_token,
             kv_layers: forked_layers,
+            conv_histories: self.conv_histories.clone(),
+            gdn_states: self.gdn_states.clone(),
+            draft_kv_layers: forked_draft,
+            draft_consumed: self.draft_consumed,
+            last_target_carry: self.last_target_carry.clone(),
+            diagnostic_draft_rounds: VecDeque::new(),
             recorded_buckets: self.recorded_buckets.clone(),
             rng_branch: branch,
             state_drop_queue: Arc::clone(&self.state_drop_queue),
@@ -1720,9 +2011,24 @@ pub(crate) struct RestoredKvLayer {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct RestoredConvHistory {
+    pub(crate) layer: usize,
+    pub(crate) name: &'static str,
+    pub(crate) rec: HandleRecord,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RestoredGdnState {
+    pub(crate) layer: usize,
+    pub(crate) rec: HandleRecord,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct LlmPrefixRestored {
     pub(crate) matched_len: usize,
     pub(crate) layers: Vec<RestoredKvLayer>,
+    pub(crate) conv_histories: Vec<RestoredConvHistory>,
+    pub(crate) gdn_states: Vec<RestoredGdnState>,
 }
 
 #[derive(Debug, Clone)]
@@ -1735,6 +2041,19 @@ pub(crate) struct StoreKvLayerInput {
     pub(crate) head_dim: usize,
     pub(crate) dtype: DType,
     pub(crate) cache: Cache,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StoreConvHistoryInput {
+    pub(crate) layer: usize,
+    pub(crate) name: &'static str,
+    pub(crate) handle: u64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StoreGdnStateInput {
+    pub(crate) layer: usize,
+    pub(crate) handle: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -1751,6 +2070,8 @@ pub(crate) struct LlmPrefixStoreInput {
     pub(crate) kinds: Vec<TokenKind>,
     pub(crate) media_digests: Vec<[u8; 32]>,
     pub(crate) layers: Vec<StoreKvLayerInput>,
+    pub(crate) conv_histories: Vec<StoreConvHistoryInput>,
+    pub(crate) gdn_states: Vec<StoreGdnStateInput>,
 }
 
 #[derive(Debug, Clone)]
@@ -1763,6 +2084,27 @@ pub(crate) struct CachedKvLayer {
     pub(crate) head_dim: usize,
     pub(crate) dtype: DType,
     pub(crate) cache: Cache,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedConvHistory {
+    pub(crate) layer: usize,
+    pub(crate) name: &'static str,
+    pub(crate) dev: DeviceTensorId,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedGdnState {
+    pub(crate) layer: usize,
+    pub(crate) dev: DeviceTensorId,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedPrefixHit {
+    pub(crate) matched_len: usize,
+    pub(crate) layers: Vec<CachedKvLayer>,
+    pub(crate) conv_histories: Vec<CachedConvHistory>,
+    pub(crate) gdn_states: Vec<CachedGdnState>,
 }
 
 #[derive(Debug, Clone)]
@@ -1779,11 +2121,13 @@ pub(crate) struct CachedPrefixEntry {
     pub(crate) kinds: Vec<TokenKind>,
     pub(crate) media_digests: Vec<[u8; 32]>,
     pub(crate) layers: Vec<CachedKvLayer>,
+    pub(crate) conv_histories: Vec<CachedConvHistory>,
+    pub(crate) gdn_states: Vec<CachedGdnState>,
     pub(crate) last_used_seq: u64,
 }
 
 /// Bounded LRU prefix cache owned by [`crate::author::AuthorSession`] storing materialized
-/// device-resident KV prefixes (NEVER logits!).
+/// device-resident KV & coupled recurrent prefixes (NEVER logits!).
 pub(crate) struct LlmPrefixCache {
     max_entries: usize,
     access_seq: u64,
@@ -1799,10 +2143,7 @@ impl LlmPrefixCache {
         }
     }
 
-    pub(crate) fn lookup_best(
-        &mut self,
-        query: &LlmPrefixQuery,
-    ) -> Option<(usize, Vec<CachedKvLayer>)> {
+    pub(crate) fn lookup_best(&mut self, query: &LlmPrefixQuery) -> Option<CachedPrefixHit> {
         let mut best_idx: Option<usize> = None;
         let mut best_lcp = 0usize;
         for (idx, entry) in self.entries.iter().enumerate() {
@@ -1815,7 +2156,6 @@ impl LlmPrefixCache {
             {
                 continue;
             }
-            // Match exact ordered media digests over the common prefix.
             if entry.media_digests != query.media_digests {
                 continue;
             }
@@ -1831,6 +2171,12 @@ impl LlmPrefixCache {
             {
                 lcp += 1;
             }
+            // Recurrent/GDN states are ONLY valid at the exact consumed boundary where they were
+            // stored (cannot rewind a recurrent matrix backwards by slicing!).
+            let has_recurrent = !entry.conv_histories.is_empty() || !entry.gdn_states.is_empty();
+            if has_recurrent && (lcp != entry.consumed || lcp >= query.tokens.len()) {
+                continue;
+            }
             if lcp > best_lcp {
                 best_lcp = lcp;
                 best_idx = Some(idx);
@@ -1842,23 +2188,37 @@ impl LlmPrefixCache {
         }
         self.access_seq = self.access_seq.wrapping_add(1);
         self.entries[idx].last_used_seq = self.access_seq;
-        Some((best_lcp, self.entries[idx].layers.clone()))
+        Some(CachedPrefixHit {
+            matched_len: best_lcp,
+            layers: self.entries[idx].layers.clone(),
+            conv_histories: self.entries[idx].conv_histories.clone(),
+            gdn_states: self.entries[idx].gdn_states.clone(),
+        })
+    }
+
+    fn entry_release_ids(entry: CachedPrefixEntry, out: &mut Vec<DeviceTensorId>) {
+        for l in entry.layers {
+            out.push(l.k_dev);
+            out.push(l.v_dev);
+        }
+        for ch in entry.conv_histories {
+            out.push(ch.dev);
+        }
+        for gs in entry.gdn_states {
+            out.push(gs.dev);
+        }
     }
 
     /// Insert a new prefix entry, returning any evicted `DeviceTensorId`s for release.
     pub(crate) fn insert(&mut self, mut entry: CachedPrefixEntry) -> Vec<DeviceTensorId> {
         let mut to_release = Vec::new();
         if self.max_entries == 0 {
-            for l in entry.layers {
-                to_release.push(l.k_dev);
-                to_release.push(l.v_dev);
-            }
+            Self::entry_release_ids(entry, &mut to_release);
             return to_release;
         }
         self.access_seq = self.access_seq.wrapping_add(1);
         entry.last_used_seq = self.access_seq;
 
-        // Replace an identical materialized prefix entry if present.
         if let Some(pos) = self.entries.iter().position(|e| {
             e.role == entry.role
                 && e.model_ptr == entry.model_ptr
@@ -1871,10 +2231,7 @@ impl LlmPrefixCache {
                 && e.media_digests == entry.media_digests
         }) {
             let old = self.entries.remove(pos);
-            for l in old.layers {
-                to_release.push(l.k_dev);
-                to_release.push(l.v_dev);
-            }
+            Self::entry_release_ids(old, &mut to_release);
         }
 
         while self.entries.len() >= self.max_entries {
@@ -1885,10 +2242,7 @@ impl LlmPrefixCache {
                 .min_by_key(|(_, e)| e.last_used_seq)
             {
                 let old = self.entries.remove(evict_idx);
-                for l in old.layers {
-                    to_release.push(l.k_dev);
-                    to_release.push(l.v_dev);
-                }
+                Self::entry_release_ids(old, &mut to_release);
             } else {
                 break;
             }
@@ -1901,10 +2255,7 @@ impl LlmPrefixCache {
     pub(crate) fn drain_all(&mut self) -> Vec<DeviceTensorId> {
         let mut to_release = Vec::new();
         for entry in self.entries.drain(..) {
-            for l in entry.layers {
-                to_release.push(l.k_dev);
-                to_release.push(l.v_dev);
-            }
+            Self::entry_release_ids(entry, &mut to_release);
         }
         to_release
     }
@@ -1987,11 +2338,26 @@ pub(crate) fn render_chat_template(
     let mut ids = Vec::new();
     let mut kinds = Vec::new();
     let mut positions = Vec::new();
+    let mut mrope_t: Vec<i32> = Vec::new();
+    let mut mrope_h: Vec<i32> = Vec::new();
+    let mut mrope_w: Vec<i32> = Vec::new();
     let mut media_spans = Vec::new();
+    let mut media_layouts = Vec::new();
     let mut turn_boundaries = Vec::new();
     let mut next_pos = 0i32;
     let mut effective_prompt = String::new();
     let mut system_prefix_len = 0usize;
+
+    let sync_text_mrope = |positions: &[i32],
+                           mt: &mut Vec<i32>,
+                           mh: &mut Vec<i32>,
+                           mw: &mut Vec<i32>| {
+        for &p in &positions[mt.len()..] {
+            mt.push(p);
+            mh.push(p);
+            mw.push(p);
+        }
+    };
 
     for (turn_idx, turn) in chat.turns.iter().enumerate() {
         match turn {
@@ -2094,6 +2460,7 @@ pub(crate) fn render_chat_template(
                                     ),
                                 });
                             };
+                            sync_text_mrope(&positions, &mut mrope_t, &mut mrope_h, &mut mrope_w);
                             let facts = SlotFacts::new(
                                 role,
                                 slot_config.cloned().unwrap_or(serde_json::Value::Null),
@@ -2109,21 +2476,39 @@ pub(crate) fn render_chat_template(
                                             ids.push(d);
                                             kinds.push(TokenKind::Special);
                                             positions.push(next_pos);
+                                            mrope_t.push(next_pos);
+                                            mrope_h.push(next_pos);
+                                            mrope_w.push(next_pos);
                                             next_pos += 1;
                                         }
                                     }
-                                    MediaPiece::Span { rows, .. } => {
+                                    MediaPiece::Span {
+                                        positions: mp,
+                                        rows,
+                                        ..
+                                    } => {
                                         let pad_id = tok
                                             .token_to_id("<|image_pad|>")
                                             .or_else(|| tok.token_to_id("<|video_pad|>"))
                                             .unwrap_or(0);
-                                        for _ in 0..*rows {
+                                        let r_count = *rows as usize;
+                                        for r in 0..r_count {
+                                            let dt = mp.temporal.get(r).copied().unwrap_or(0);
+                                            let dh = mp.height.get(r).copied().unwrap_or(0);
+                                            let dw = mp.width.get(r).copied().unwrap_or(0);
                                             ids.push(pad_id);
                                             kinds.push(TokenKind::Vision);
-                                            positions.push(next_pos);
-                                            next_pos += 1;
+                                            positions.push(next_pos + dt);
+                                            mrope_t.push(next_pos + dt);
+                                            mrope_h.push(next_pos + dh);
+                                            mrope_w.push(next_pos + dw);
                                         }
-                                        total_span_rows += *rows as usize;
+                                        let span_advance = mp.dims[0]
+                                            .max(mp.dims[1])
+                                            .max(mp.dims[2])
+                                            .max(1) as i32;
+                                        next_pos += span_advance;
+                                        total_span_rows += r_count;
                                     }
                                 }
                             }
@@ -2135,6 +2520,7 @@ pub(crate) fn render_chat_template(
                                 len: ids.len() - span_start,
                                 digest: media.content_digest(),
                             });
+                            media_layouts.push(layout);
                             effective_prompt.push_str(&format!("<|media:{total_span_rows}|>"));
                         }
                     }
@@ -2416,6 +2802,19 @@ pub(crate) fn render_chat_template(
         None => "chatml-qwen3/1".to_owned(),
     };
 
+    sync_text_mrope(&positions, &mut mrope_t, &mut mrope_h, &mut mrope_w);
+    let mrope_positions = if !media_spans.is_empty() {
+        let n = ids.len();
+        let mut flat = Vec::with_capacity(4 * n);
+        flat.extend_from_slice(&mrope_t);
+        flat.extend_from_slice(&mrope_h);
+        flat.extend_from_slice(&mrope_w);
+        flat.resize(4 * n, 0);
+        Some(flat)
+    } else {
+        None
+    };
+
     let toks = Tokens::from_parts(
         ids,
         media_spans,
@@ -2428,7 +2827,8 @@ pub(crate) fn render_chat_template(
         generation_prefix,
         effective_prompt,
         system_prefix_len,
-    );
+    )
+    .with_media_mrope(media_layouts, mrope_positions, next_pos);
     toks.validate_vocab(tok.vocab_size())?;
     Ok(toks)
 }
@@ -3078,6 +3478,879 @@ fn resolve_tap_value<'g>(
     })
 }
 
+fn f32_to_dtype_bytes(vals: &[f32], dtype: DType) -> AuthorResult<Vec<u8>> {
+    match dtype {
+        DType::F32 => {
+            let mut out = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(out)
+        }
+        DType::Bf16 => {
+            let mut out = Vec::with_capacity(vals.len() * 2);
+            for &v in vals {
+                out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+            }
+            Ok(out)
+        }
+        DType::Fp16 => {
+            let mut out = Vec::with_capacity(vals.len() * 2);
+            for &v in vals {
+                out.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+            }
+            Ok(out)
+        }
+        other => Err(AuthorError::Unsupported {
+            op: "llm::f32_to_dtype_bytes".into(),
+            detail: format!("unsupported float activation dtype {other}"),
+        }),
+    }
+}
+
+fn dtype_bytes_to_f32(bytes: &[u8], dtype: DType) -> AuthorResult<Vec<f32>> {
+    match dtype {
+        DType::F32 => {
+            if !bytes.len().is_multiple_of(4) {
+                return Err(AuthorError::InvalidShape {
+                    op: "llm::dtype_bytes_to_f32".into(),
+                    detail: format!("F32 byte len {} not divisible by 4", bytes.len()),
+                });
+            }
+            Ok(bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect())
+        }
+        DType::Bf16 => {
+            if !bytes.len().is_multiple_of(2) {
+                return Err(AuthorError::InvalidShape {
+                    op: "llm::dtype_bytes_to_f32".into(),
+                    detail: format!("BF16 byte len {} not divisible by 2", bytes.len()),
+                });
+            }
+            Ok(bytes
+                .chunks_exact(2)
+                .map(|c| bf16_bits_to_f32(u16::from_le_bytes(c.try_into().unwrap())))
+                .collect())
+        }
+        DType::Fp16 => {
+            if !bytes.len().is_multiple_of(2) {
+                return Err(AuthorError::InvalidShape {
+                    op: "llm::dtype_bytes_to_f32".into(),
+                    detail: format!("FP16 byte len {} not divisible by 2", bytes.len()),
+                });
+            }
+            Ok(bytes
+                .chunks_exact(2)
+                .map(|c| f16_bits_to_f32(u16::from_le_bytes(c.try_into().unwrap())))
+                .collect())
+        }
+        other => Err(AuthorError::Unsupported {
+            op: "llm::dtype_bytes_to_f32".into(),
+            detail: format!("unsupported logits dtype {other}"),
+        }),
+    }
+}
+
+fn probe_slot_activation_dtype(host: &dyn RequestHost, role: &str) -> DType {
+    let resolver = host.weight_resolver();
+    for key in [
+        "token_embd.weight",
+        "v.patch_embd.weight",
+        "v.patch_embd.0.weight",
+    ] {
+        if let Ok(meta) = resolver.resolve(role, key) {
+            return match meta.encoding {
+                WeightEncoding::F32 => DType::F32,
+                WeightEncoding::F16 => DType::Fp16,
+                WeightEncoding::Bf16 => DType::Bf16,
+                _ => DType::Bf16,
+            };
+        }
+    }
+    DType::Bf16
+}
+
+/// Catmull-Rom cubic kernel (`a = -0.5`, matching `PIL.Image.BICUBIC` / PyTorch bicubic).
+#[inline]
+fn cubic_weight(x: f64) -> f64 {
+    let ax = x.abs();
+    if ax < 1.0 {
+        (1.5 * ax - 2.5) * ax * ax + 1.0
+    } else if ax < 2.0 {
+        ((-0.5 * ax + 2.5) * ax - 4.0) * ax + 2.0
+    } else {
+        0.0
+    }
+}
+
+/// Separable bicubic RGB8 resize + `(px / 255.0 - mean) / std` normalization into `[3, out_h, out_w]` F32.
+fn resize_rgb8_bicubic_nchw_f32(
+    rgb8: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    mean: [f32; 3],
+    std: [f32; 3],
+) -> AuthorResult<Vec<f32>> {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || rgb8.len() < src_w * src_h * 3 {
+        return Err(AuthorError::InvalidShape {
+            op: "llm::resize_rgb8_bicubic".into(),
+            detail: format!(
+                "invalid image dims src={}x{} dst={}x{} bytes={}",
+                src_w,
+                src_h,
+                dst_w,
+                dst_h,
+                rgb8.len()
+            ),
+        });
+    }
+    let sample_1d = |src_len: usize, dst_len: usize| -> Vec<Vec<(usize, f64)>> {
+        let scale = (src_len as f64) / (dst_len as f64);
+        let support = if scale > 1.0 { 2.0 * scale } else { 2.0 };
+        let inv_scale = if scale > 1.0 { 1.0 / scale } else { 1.0 };
+        let mut table = Vec::with_capacity(dst_len);
+        for d in 0..dst_len {
+            let center = (d as f64 + 0.5) * scale - 0.5;
+            let lo = (center - support).floor() as isize;
+            let hi = (center + support).ceil() as isize;
+            let mut taps = Vec::new();
+            let mut sum = 0.0_f64;
+            for i in lo..=hi {
+                let w = cubic_weight((i as f64 - center) * inv_scale);
+                if w != 0.0 {
+                    let clamped = i.clamp(0, (src_len as isize) - 1) as usize;
+                    taps.push((clamped, w));
+                    sum += w;
+                }
+            }
+            if sum != 0.0 {
+                for (_, w) in &mut taps {
+                    *w /= sum;
+                }
+            }
+            table.push(taps);
+        }
+        table
+    };
+
+    let x_taps = sample_1d(src_w, dst_w);
+    let y_taps = sample_1d(src_h, dst_h);
+
+    // Horizontal pass: [src_h, dst_w, 3]
+    let mut tmp = vec![0.0_f64; src_h * dst_w * 3];
+    for sy in 0..src_h {
+        let row_base = sy * src_w * 3;
+        for (dx, taps) in x_taps.iter().enumerate() {
+            let mut acc = [0.0_f64; 3];
+            for &(sx, w) in taps {
+                let p = row_base + sx * 3;
+                acc[0] += f64::from(rgb8[p]) * w;
+                acc[1] += f64::from(rgb8[p + 1]) * w;
+                acc[2] += f64::from(rgb8[p + 2]) * w;
+            }
+            let out_p = (sy * dst_w + dx) * 3;
+            tmp[out_p] = acc[0];
+            tmp[out_p + 1] = acc[1];
+            tmp[out_p + 2] = acc[2];
+        }
+    }
+
+    // Vertical pass + rescale/normalize into NCHW [3, dst_h, dst_w]
+    let plane = dst_h * dst_w;
+    let mut out = vec![0.0_f32; 3 * plane];
+    for (dy, taps) in y_taps.iter().enumerate() {
+        for dx in 0..dst_w {
+            let mut acc = [0.0_f64; 3];
+            for &(sy, w) in taps {
+                let p = (sy * dst_w + dx) * 3;
+                acc[0] += tmp[p] * w;
+                acc[1] += tmp[p + 1] * w;
+                acc[2] += tmp[p + 2] * w;
+            }
+            let dst_idx = dy * dst_w + dx;
+            for c in 0..3 {
+                let px = (acc[c] / 255.0).clamp(0.0, 1.0) as f32;
+                out[c * plane + dst_idx] = (px - mean[c]) / std[c];
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn build_vision_tower_positions_4d(grid: PatchGrid, merge_size: u32) -> AuthorResult<Vec<i32>> {
+    if grid.temporal == 0
+        || grid.height == 0
+        || grid.width == 0
+        || merge_size == 0
+        || !grid.height.is_multiple_of(merge_size)
+        || !grid.width.is_multiple_of(merge_size)
+    {
+        return Err(AuthorError::InvalidShape {
+            op: "llm::build_vision_tower_positions_4d".into(),
+            detail: format!("invalid PatchGrid {grid:?} for merge_size={merge_size}"),
+        });
+    }
+    let hm = grid.height / merge_size;
+    let wm = grid.width / merge_size;
+    let n_patches = (grid.temporal * grid.height * grid.width) as usize;
+    let mut ys = Vec::with_capacity(n_patches);
+    let mut xs = Vec::with_capacity(n_patches);
+    for _t in 0..grid.temporal {
+        for bh in 0..hm {
+            for bw in 0..wm {
+                for mh in 0..merge_size {
+                    for mw in 0..merge_size {
+                        ys.push((bh * merge_size + mh) as i32);
+                        xs.push((bw * merge_size + mw) as i32);
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(4 * n_patches);
+    out.extend_from_slice(&ys);
+    out.extend_from_slice(&xs);
+    out.extend_from_slice(&ys);
+    out.extend_from_slice(&xs);
+    Ok(out)
+}
+
+/// Device-resident vision tower outputs ready to be spliced into a text backbone graph with 0 D2H!
+struct EncodedMediaDevice {
+    primary_handle: u64,
+    primary_desc: TensorDesc,
+    deepstack: BTreeMap<usize, (u64, TensorDesc)>,
+    vis_gather_idx: Vec<i32>,
+    text_mask_bytes: Vec<u8>,
+    act_dtype: DType,
+}
+
+impl EncodedMediaDevice {
+    fn release_all(self, host: &mut (dyn RequestHost + '_)) {
+        host.release_handle(self.primary_handle);
+        for (_, (hid, _)) in self.deepstack {
+            host.release_handle(hid);
+        }
+    }
+}
+
+/// Concatenate a non-empty list of device-resident `[rows_i, hidden]` handles along axis 0 on device
+/// (ZERO host round-trips!). Releases input handles when concatenating > 1 handle.
+fn concat_device_rows_axis0(
+    host: &mut (dyn RequestHost + '_),
+    role: &str,
+    items: Vec<(u64, TensorDesc)>,
+) -> AuthorResult<(u64, TensorDesc)> {
+    if items.is_empty() {
+        return Err(AuthorError::InvalidOp {
+            op: "llm::concat_device_rows_axis0".into(),
+            detail: "cannot concatenate 0 media tensors".into(),
+        });
+    }
+    if items.len() == 1 {
+        return Ok(items.into_iter().next().expect("len == 1"));
+    }
+    let names: Vec<String> = (0..items.len()).map(|i| format!("vis_{i}")).collect();
+    let descs: Vec<(&str, TensorDesc)> = names
+        .iter()
+        .zip(items.iter())
+        .map(|(n, (_, d))| (n.as_str(), d.clone()))
+        .collect();
+    let slot_configs_owned = host.slot_configs_map().cloned();
+    let graph = Ops::record_multi_with_context(
+        role,
+        host.ulysses_rank(),
+        &descs,
+        host.weight_resolver(),
+        slot_configs_owned.as_ref(),
+        |ops, vals| Ok(vec![ops.concat(vals, 0)?]),
+    )?;
+    let in_handles: Vec<u64> = items.iter().map(|&(h, _)| h).collect();
+    let outs_res = host.run_graph_handles(&graph, &in_handles);
+    for h in in_handles {
+        host.release_handle(h);
+    }
+    let outs = outs_res?;
+    let rec = outs.into_iter().next().ok_or_else(|| AuthorError::InvalidOp {
+        op: "llm::concat_device_rows_axis0".into(),
+        detail: "concat graph produced 0 outputs".into(),
+    })?;
+    Ok((rec.0, rec.1))
+}
+
+fn video_frame_to_rgb8(ht: &HostTensor) -> AuthorResult<(Vec<u8>, usize, usize)> {
+    let shape = &ht.desc().shape;
+    let (h, w, is_chw) = match shape.as_slice() {
+        &[3, h, w] => (h, w, true),
+        &[h, w, 3] => (h, w, false),
+        &[1, 3, h, w] => (h, w, true),
+        other => {
+            return Err(AuthorError::InvalidShape {
+                op: "llm::video_frame_to_rgb8".into(),
+                detail: format!("unexpected video frame shape {other:?}"),
+            });
+        }
+    };
+    let mut rgb8 = vec![0u8; h * w * 3];
+    if ht.desc().dtype == DType::U8 {
+        let raw = ht.bytes();
+        if is_chw {
+            for y in 0..h {
+                for x in 0..w {
+                    for c in 0..3 {
+                        rgb8[(y * w + x) * 3 + c] = raw[c * h * w + y * w + x];
+                    }
+                }
+            }
+        } else {
+            rgb8.copy_from_slice(&raw[..h * w * 3]);
+        }
+        return Ok((rgb8, w, h));
+    }
+    let vals = ht.to_f32()?;
+    let max_v = vals.iter().copied().fold(0.0_f32, f32::max);
+    let min_v = vals.iter().copied().fold(0.0_f32, f32::min);
+    let to_u8 = |v: f32| -> u8 {
+        let scaled = if min_v < -0.01 {
+            (v * 0.5 + 0.5) * 255.0
+        } else if max_v <= 1.5 {
+            v * 255.0
+        } else {
+            v
+        };
+        scaled.clamp(0.0, 255.0).round() as u8
+    };
+    if is_chw {
+        for y in 0..h {
+            for x in 0..w {
+                for c in 0..3 {
+                    rgb8[(y * w + x) * 3 + c] = to_u8(vals[c * h * w + y * w + x]);
+                }
+            }
+        }
+    } else {
+        for i in 0..h * w * 3 {
+            rgb8[i] = to_u8(vals[i]);
+        }
+    }
+    Ok((rgb8, w, h))
+}
+
+/// Encode all multimodal spans in `tokens[start_tok..end_tok]` through `model.media` on device
+/// with ZERO D2H transfers, returning device-resident `primary` & `deepstack` handles plus
+/// row-scatter indices and text mask aligned to `start_tok..end_tok`.
+fn encode_media_spans_on_device(
+    host: &mut (dyn RequestHost + '_),
+    role: &str,
+    model: &'static Lm,
+    tokens: &Tokens,
+    start_tok: usize,
+    end_tok: usize,
+) -> AuthorResult<Option<EncodedMediaDevice>> {
+    let slice_kinds = &tokens.kinds()[start_tok..end_tok];
+    let total_vis_rows = slice_kinds
+        .iter()
+        .filter(|&&k| k == TokenKind::Vision)
+        .count();
+    if total_vis_rows == 0 {
+        return Ok(None);
+    }
+    let Some(mm) = model.media else {
+        return Err(AuthorError::Unsupported {
+            op: "llm::encode_media_spans_on_device".into(),
+            detail: format!("role '{role}' has vision tokens but model.media is None"),
+        });
+    };
+    let act_dtype = probe_slot_activation_dtype(host, role);
+    let store_arc = host.artifact_store()?;
+    let slot_configs_owned = host.slot_configs_map().cloned();
+
+    let mut primary_parts: Vec<(u64, TensorDesc)> = Vec::new();
+    let mut ds_parts: BTreeMap<usize, Vec<(u64, TensorDesc)>> = BTreeMap::new();
+
+    let release_parts = |host: &mut (dyn RequestHost + '_),
+                         prim: &[(u64, TensorDesc)],
+                         ds: &BTreeMap<usize, Vec<(u64, TensorDesc)>>| {
+        for &(h, _) in prim {
+            host.release_handle(h);
+        }
+        for list in ds.values() {
+            for &(h, _) in list {
+                host.release_handle(h);
+            }
+        }
+    };
+
+    for (span_idx, span) in tokens.media_spans().iter().enumerate() {
+        if span.start + span.len <= start_tok || span.start >= end_tok {
+            continue;
+        }
+        let layout = tokens.media_layouts().get(span_idx).ok_or_else(|| {
+            AuthorError::InvalidOp {
+                op: "llm::encode_media_spans_on_device".into(),
+                detail: format!("missing resolved MediaLayout for media span {span_idx}"),
+            }
+        })?;
+
+        // Collect all `MediaPiece::Span` descriptors in this media item.
+        let mut piece_spans = Vec::new();
+        for piece in &layout.pieces {
+            if let MediaPiece::Span {
+                source, transform, ..
+            } = piece
+            {
+                piece_spans.push((source, transform));
+            }
+        }
+        if piece_spans.is_empty() {
+            continue;
+        }
+        let first_tf = piece_spans[0].1;
+        let out_w = first_tf.width as usize;
+        let out_h = first_tf.height as usize;
+        let patch_sz = first_tf.patch_size as usize;
+        let merge_sz = first_tf.merge_size;
+        let n_pairs = piece_spans.len();
+        let grid = PatchGrid {
+            temporal: n_pairs as u32,
+            height: (out_h / patch_sz) as u32,
+            width: (out_w / patch_sz) as u32,
+        };
+        let n_patches = (grid.temporal * grid.height * grid.width) as usize;
+
+        // Decode & resize frames under ArtifactStore lock, then drop lock before GPU execution.
+        let (frame_shape, frame_f32): (Vec<usize>, Vec<f32>) = match &span.media {
+            Media::Image(img) => {
+                let rgb8 = {
+                    let store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    store.resolve_image(img)?.to_rgb8()?
+                };
+                let nchw = resize_rgb8_bicubic_nchw_f32(
+                    &rgb8,
+                    img.width() as usize,
+                    img.height() as usize,
+                    out_w,
+                    out_h,
+                    first_tf.mean,
+                    first_tf.std,
+                )?;
+                (vec![1, 3, out_h, out_w], nchw)
+            }
+            Media::Video { video, .. } => {
+                let spool = {
+                    let store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    let (_info, spool, _audio, _hb) = store.resolve_video(video)?;
+                    spool
+                };
+                let mut all_frames = Vec::with_capacity(n_pairs * 2 * 3 * out_h * out_w);
+                for (src, tf) in &piece_spans {
+                    let f0 = src.start as usize;
+                    let f1 = src.end.saturating_sub(1) as usize;
+                    for fi in [f0, f1] {
+                        let ht = spool.read_frame(fi)?;
+                        let (rgb8, fw, fh) = video_frame_to_rgb8(&ht)?;
+                        let nchw = resize_rgb8_bicubic_nchw_f32(
+                            &rgb8, fw, fh, out_w, out_h, tf.mean, tf.std,
+                        )?;
+                        all_frames.extend_from_slice(&nchw);
+                    }
+                }
+                (vec![n_pairs * 2, 3, out_h, out_w], all_frames)
+            }
+            Media::Audio(_) => {
+                release_parts(host, &primary_parts, &ds_parts);
+                return Err(AuthorError::Unsupported {
+                    op: "llm::encode_media_spans_on_device".into(),
+                    detail: "Audio media encoding is not supported by Qwen3-VL vision tower".into(),
+                });
+            }
+        };
+
+        let frame_bytes = f32_to_dtype_bytes(&frame_f32, act_dtype)?;
+        let tower_pos = build_vision_tower_positions_4d(grid, merge_sz)?;
+
+        let mut ds_targets: Vec<usize> = Vec::new();
+        let vis_descs = [
+            (
+                "vis_pixels",
+                TensorDesc::new(frame_shape.clone(), act_dtype, Layout::Nchw),
+            ),
+            (
+                "vis_pos",
+                TensorDesc::contiguous(vec![4, n_patches], DType::I32),
+            ),
+        ];
+        let vis_seq_layout = SeqLayout::new().seg("vision", n_patches, SegKind::Dense);
+        let vis_graph = match Ops::record_multi_with_context(
+            role,
+            host.ulysses_rank(),
+            &vis_descs,
+            host.weight_resolver(),
+            slot_configs_owned.as_ref(),
+            |ops, vals| {
+                let valid_seq = ops.seq(&vis_seq_layout);
+                let patches = Patches {
+                    data: vals[0],
+                    positions: vals[1],
+                    grid,
+                    valid: valid_seq,
+                };
+                let rows = (mm.encode)(ops, &patches)?;
+                let mut outs = Vec::with_capacity(1 + rows.deepstack.len());
+                outs.push(rows.primary);
+                for (dst_layer, ds_val) in rows.deepstack {
+                    ds_targets.push(dst_layer);
+                    outs.push(ds_val);
+                }
+                Ok(outs)
+            },
+        ) {
+            Ok(g) => g,
+            Err(e) => {
+                release_parts(host, &primary_parts, &ds_parts);
+                return Err(e);
+            }
+        };
+        host.record_llm_stat(LlmStatEvent::GraphRecorded);
+
+        let pix_ht = HostTensor::from_raw(
+            TensorDesc::new(frame_shape, act_dtype, Layout::Nchw),
+            frame_bytes,
+        )?;
+        let pix_rec = match host.import_host_tensor(pix_ht) {
+            Ok(r) => r,
+            Err(e) => {
+                release_parts(host, &primary_parts, &ds_parts);
+                return Err(e);
+            }
+        };
+        let pos_rec = match import_i32_vec(host, vec![4, n_patches], &tower_pos) {
+            Ok(r) => r,
+            Err(e) => {
+                host.release_handle(pix_rec.0);
+                release_parts(host, &primary_parts, &ds_parts);
+                return Err(e);
+            }
+        };
+        let vis_outs_res = host.run_graph_handles(&vis_graph, &[pix_rec.0, pos_rec.0]);
+        host.release_handle(pix_rec.0);
+        host.release_handle(pos_rec.0);
+        let mut vis_outs = match vis_outs_res {
+            Ok(o) => o,
+            Err(e) => {
+                release_parts(host, &primary_parts, &ds_parts);
+                return Err(e);
+            }
+        };
+        if vis_outs.is_empty() {
+            release_parts(host, &primary_parts, &ds_parts);
+            return Err(AuthorError::InvalidOp {
+                op: "llm::encode_media_spans_on_device".into(),
+                detail: "vision tower produced 0 outputs".into(),
+            });
+        }
+        let p_rec = vis_outs.remove(0);
+        primary_parts.push((p_rec.0, p_rec.1));
+        for (dst_layer, ds_rec) in ds_targets.into_iter().zip(vis_outs.into_iter()) {
+            ds_parts
+                .entry(dst_layer)
+                .or_default()
+                .push((ds_rec.0, ds_rec.1));
+        }
+    }
+
+    let (primary_handle, primary_desc) = concat_device_rows_axis0(host, role, primary_parts)?;
+    let mut deepstack = BTreeMap::new();
+    for (dst_layer, parts) in ds_parts {
+        match concat_device_rows_axis0(host, role, parts) {
+            Ok(pair) => {
+                deepstack.insert(dst_layer, pair);
+            }
+            Err(e) => {
+                host.release_handle(primary_handle);
+                for (_, (h, _)) in deepstack {
+                    host.release_handle(h);
+                }
+                return Err(e);
+            }
+        }
+    }
+
+    // Build scatter indices (`0` for non-vision -> prepended zero row; `1 + vis_idx` for vision)
+    // and `text_mask` (`1.0` for non-vision, `0.0` for vision).
+    let seq_len = end_tok - start_tok;
+    let mut vis_gather_idx = Vec::with_capacity(seq_len);
+    let mut text_mask_f32 = Vec::with_capacity(seq_len);
+    let mut vis_cursor = 0i32;
+    for &k in slice_kinds {
+        if k == TokenKind::Vision {
+            vis_cursor += 1;
+            vis_gather_idx.push(vis_cursor);
+            text_mask_f32.push(0.0_f32);
+        } else {
+            vis_gather_idx.push(0);
+            text_mask_f32.push(1.0_f32);
+        }
+    }
+    let text_mask_bytes = f32_to_dtype_bytes(&text_mask_f32, act_dtype)?;
+
+    Ok(Some(EncodedMediaDevice {
+        primary_handle,
+        primary_desc,
+        deepstack,
+        vis_gather_idx,
+        text_mask_bytes,
+        act_dtype,
+    }))
+}
+
+fn build_raw_tokens_with_media(
+    role: &str,
+    model: &'static Lm,
+    tok: &Tokenizer,
+    slot_config: Option<&serde_json::Value>,
+    spec: &TextEncode<'_>,
+) -> AuthorResult<Tokens> {
+    let Some(mm) = model.media else {
+        return Err(AuthorError::Unsupported {
+            op: "Request::encode_text".into(),
+            detail: format!("role '{role}' model has no MediaModel tower to accept media"),
+        });
+    };
+    let facts = SlotFacts::new(
+        role,
+        slot_config.cloned().unwrap_or(serde_json::Value::Null),
+    );
+    let pad_id = tok
+        .token_to_id("<|image_pad|>")
+        .or_else(|| tok.token_to_id("<|video_pad|>"))
+        .unwrap_or(0);
+
+    let mut ids = Vec::new();
+    let mut kinds = Vec::new();
+    let mut positions = Vec::new();
+    let mut mrope_t = Vec::new();
+    let mut mrope_h = Vec::new();
+    let mut mrope_w = Vec::new();
+    let mut media_spans = Vec::new();
+    let mut media_layouts = Vec::new();
+    let mut next_pos = 0i32;
+
+    let push_text_seg = |seg: &str,
+                         ids: &mut Vec<u32>,
+                         kinds: &mut Vec<TokenKind>,
+                         positions: &mut Vec<i32>,
+                         mt: &mut Vec<i32>,
+                         mh: &mut Vec<i32>,
+                         mw: &mut Vec<i32>,
+                         next_pos: &mut i32| {
+        if seg.is_empty() {
+            return;
+        }
+        for id in tok.encode_with_special_parsing(seg, spec.special.parse_special) {
+            ids.push(id);
+            kinds.push(TokenKind::Text);
+            positions.push(*next_pos);
+            mt.push(*next_pos);
+            mh.push(*next_pos);
+            mw.push(*next_pos);
+            *next_pos += 1;
+        }
+    };
+
+    let push_media_item = |media: &Media,
+                           media_index: usize,
+                           ids: &mut Vec<u32>,
+                           kinds: &mut Vec<TokenKind>,
+                           positions: &mut Vec<i32>,
+                           mt: &mut Vec<i32>,
+                           mh: &mut Vec<i32>,
+                           mw: &mut Vec<i32>,
+                           media_spans: &mut Vec<MediaSpan>,
+                           media_layouts: &mut Vec<MediaLayout>,
+                           next_pos: &mut i32|
+     -> AuthorResult<()> {
+        let info = media_to_info(media);
+        let layout = (mm.layout)(&facts, &info)?;
+        let span_start = ids.len();
+        for piece in &layout.pieces {
+            match piece {
+                MediaPiece::Delimiter(delims) => {
+                    for &d in delims {
+                        ids.push(d);
+                        kinds.push(TokenKind::Special);
+                        positions.push(*next_pos);
+                        mt.push(*next_pos);
+                        mh.push(*next_pos);
+                        mw.push(*next_pos);
+                        *next_pos += 1;
+                    }
+                }
+                MediaPiece::Span {
+                    positions: mp,
+                    rows,
+                    ..
+                } => {
+                    let r_count = *rows as usize;
+                    for r in 0..r_count {
+                        let dt = mp.temporal.get(r).copied().unwrap_or(0);
+                        let dh = mp.height.get(r).copied().unwrap_or(0);
+                        let dw = mp.width.get(r).copied().unwrap_or(0);
+                        ids.push(pad_id);
+                        kinds.push(TokenKind::Vision);
+                        positions.push(*next_pos + dt);
+                        mt.push(*next_pos + dt);
+                        mh.push(*next_pos + dh);
+                        mw.push(*next_pos + dw);
+                    }
+                    let adv = mp.dims[0].max(mp.dims[1]).max(mp.dims[2]).max(1) as i32;
+                    *next_pos += adv;
+                }
+            }
+        }
+        media_spans.push(MediaSpan {
+            media_index,
+            media: media.clone(),
+            start: span_start,
+            len: ids.len() - span_start,
+            digest: media.content_digest(),
+        });
+        media_layouts.push(layout);
+        Ok(())
+    };
+
+    // If the raw prompt explicitly embeds `<|vision_start|><|image_pad|><|vision_end|>` or
+    // `<|image_pad|>` placeholders, replace them in order; otherwise prepend all media in order.
+    let marker = if spec.text.contains("<|vision_start|><|image_pad|><|vision_end|>") {
+        Some("<|vision_start|><|image_pad|><|vision_end|>")
+    } else if spec.text.contains("<|image_pad|>") {
+        Some("<|image_pad|>")
+    } else {
+        None
+    };
+
+    if let Some(m) = marker {
+        let mut rest = spec.text;
+        let mut m_idx = 0usize;
+        while let Some(pos) = rest.find(m) {
+            push_text_seg(
+                &rest[..pos],
+                &mut ids,
+                &mut kinds,
+                &mut positions,
+                &mut mrope_t,
+                &mut mrope_h,
+                &mut mrope_w,
+                &mut next_pos,
+            );
+            if let Some(media) = spec.media.get(m_idx) {
+                push_media_item(
+                    media,
+                    m_idx,
+                    &mut ids,
+                    &mut kinds,
+                    &mut positions,
+                    &mut mrope_t,
+                    &mut mrope_h,
+                    &mut mrope_w,
+                    &mut media_spans,
+                    &mut media_layouts,
+                    &mut next_pos,
+                )?;
+                m_idx += 1;
+            }
+            rest = &rest[pos + m.len()..];
+        }
+        push_text_seg(
+            rest,
+            &mut ids,
+            &mut kinds,
+            &mut positions,
+            &mut mrope_t,
+            &mut mrope_h,
+            &mut mrope_w,
+            &mut next_pos,
+        );
+        while let Some(media) = spec.media.get(m_idx) {
+            push_media_item(
+                media,
+                m_idx,
+                &mut ids,
+                &mut kinds,
+                &mut positions,
+                &mut mrope_t,
+                &mut mrope_h,
+                &mut mrope_w,
+                &mut media_spans,
+                &mut media_layouts,
+                &mut next_pos,
+            )?;
+            m_idx += 1;
+        }
+    } else {
+        for (idx, media) in spec.media.iter().enumerate() {
+            push_media_item(
+                media,
+                idx,
+                &mut ids,
+                &mut kinds,
+                &mut positions,
+                &mut mrope_t,
+                &mut mrope_h,
+                &mut mrope_w,
+                &mut media_spans,
+                &mut media_layouts,
+                &mut next_pos,
+            )?;
+        }
+        push_text_seg(
+            spec.text,
+            &mut ids,
+            &mut kinds,
+            &mut positions,
+            &mut mrope_t,
+            &mut mrope_h,
+            &mut mrope_w,
+            &mut next_pos,
+        );
+    }
+
+    if ids.is_empty() {
+        ids.push(0);
+        kinds.push(TokenKind::Text);
+        positions.push(0);
+        mrope_t.push(0);
+        mrope_h.push(0);
+        mrope_w.push(0);
+        next_pos = 1;
+    }
+    let n = ids.len();
+    let mut mrope_flat = Vec::with_capacity(4 * n);
+    mrope_flat.extend_from_slice(&mrope_t);
+    mrope_flat.extend_from_slice(&mrope_h);
+    mrope_flat.extend_from_slice(&mrope_w);
+    mrope_flat.resize(4 * n, 0);
+
+    Ok(Tokens::from_parts(
+        ids,
+        media_spans,
+        kinds,
+        positions,
+        Vec::new(),
+        Some(role.to_owned()),
+        Some(tok.vocab_size()),
+        None,
+        String::new(),
+        spec.text.to_owned(),
+        0,
+    )
+    .with_media_mrope(media_layouts, Some(mrope_flat), next_pos))
+}
+
 // ============================================================================
 // Headless On-Device `execute_encode_text` (`f0fb08ccc` §4)
 // ============================================================================
@@ -3103,8 +4376,11 @@ where
     let tok = host.slot_tokenizer(role)?;
     let cfg_json = host.slot_config_json(role).ok();
 
-    // 1. Build checked `Tokens` via template or raw tokenization.
+    // 1. Build checked `Tokens` via template or raw tokenization (with ordered multimodal layout).
     let mut tokens = match spec.template {
+        Template::Raw if !spec.media.is_empty() => {
+            build_raw_tokens_with_media(role, spec.model, &tok, cfg_json.as_ref(), spec)?
+        }
         Template::Raw => {
             let mut raw_ids =
                 tok.encode_with_special_parsing(spec.text, spec.special.parse_special);
@@ -3207,43 +4483,90 @@ where
     let kept_len = valid_len - effective_drop;
     let out_len = spec.pad_to.map_or(kept_len, |p| (p as usize).max(kept_len));
 
+    // 2b. Run multimodal vision tower on device when media spans are present (0 D2H!).
+    let encoded_media =
+        encode_media_spans_on_device(host, role, spec.model, &tokens, 0, valid_len)?;
+    let use_mrope_4d = tokens.mrope_positions().is_some();
+
     // 3. Record `spec.model.forward` with `needs_logits == false` (ZERO LM head weight lookup!).
-    let base_descs = [
-        (
-            "tok_ids",
-            TensorDesc::contiguous(vec![valid_len], DType::I32),
-        ),
-        (
-            "pos_ids",
-            TensorDesc::contiguous(vec![valid_len], DType::I32),
-        ),
-        ("out_rows", TensorDesc::contiguous(vec![1], DType::I32)),
-        (
-            "ordinal",
-            TensorDesc::contiguous(vec![valid_len], DType::I32),
-        ),
-        (
-            "valid_q_len",
-            TensorDesc::contiguous(Vec::new(), DType::I64),
-        ),
+    let pos_shape = if use_mrope_4d {
+        vec![4, valid_len]
+    } else {
+        vec![valid_len]
+    };
+    let mut base_names: Vec<String> = vec![
+        "tok_ids".into(),
+        "pos_ids".into(),
+        "out_rows".into(),
+        "ordinal".into(),
+        "valid_q_len".into(),
     ];
+    let mut base_descs_owned: Vec<TensorDesc> = vec![
+        TensorDesc::contiguous(vec![valid_len], DType::I32),
+        TensorDesc::contiguous(pos_shape.clone(), DType::I32),
+        TensorDesc::contiguous(vec![1], DType::I32),
+        TensorDesc::contiguous(vec![valid_len], DType::I32),
+        TensorDesc::contiguous(Vec::new(), DType::I64),
+    ];
+    let mut ds_layers_order: Vec<usize> = Vec::new();
+    if let Some(ref em) = encoded_media {
+        base_names.push("media_primary".into());
+        base_descs_owned.push(em.primary_desc.clone());
+        base_names.push("vis_gather_idx".into());
+        base_descs_owned.push(TensorDesc::contiguous(vec![valid_len], DType::I32));
+        base_names.push("text_mask".into());
+        base_descs_owned.push(TensorDesc::contiguous(vec![valid_len, 1], em.act_dtype));
+        for (&dst_layer, (_, desc)) in &em.deepstack {
+            base_names.push(format!("media_ds_{dst_layer}"));
+            base_descs_owned.push(desc.clone());
+            ds_layers_order.push(dst_layer);
+        }
+    }
+    let base_descs: Vec<(&str, TensorDesc)> = base_names
+        .iter()
+        .zip(base_descs_owned.iter())
+        .map(|(n, d)| (n.as_str(), d.clone()))
+        .collect();
+
     let mut window_reqs: Vec<(usize, u32)> = Vec::new();
     let seq_layout = SeqLayout::new().seg("text", valid_len, SegKind::Causal);
     let slot_configs_owned = host.slot_configs_map().cloned();
-    let graph = Ops::record_multi_with_context(
+    let graph_res = Ops::record_multi_with_context(
         role,
         host.ulysses_rank(),
         &base_descs,
         host.weight_resolver(),
         slot_configs_owned.as_ref(),
         |ops, vals| {
-            let toks = Toks::new(
-                vals[0],
-                valid_len,
-                None,
-                BTreeMap::new(),
-                ops.input_recorder(),
-            );
+            let toks = if encoded_media.is_some() {
+                let media_primary = vals[5];
+                let vis_idx = vals[6];
+                let text_mask = vals[7];
+                let mut ds_map = BTreeMap::new();
+                for (k, &dst_layer) in ds_layers_order.iter().enumerate() {
+                    let raw_ds = vals[8 + k];
+                    let padded_ds = ops.pad(raw_ds, &[(1, 0), (0, 0)])?;
+                    let scattered_ds = ops.gather_rows(padded_ds, vis_idx, 0)?;
+                    ds_map.insert(dst_layer, scattered_ds);
+                }
+                Toks::new_with_media(
+                    vals[0],
+                    valid_len,
+                    Some(media_primary),
+                    Some(vis_idx),
+                    Some(text_mask),
+                    ds_map,
+                    ops.input_recorder(),
+                )
+            } else {
+                Toks::new(
+                    vals[0],
+                    valid_len,
+                    None,
+                    BTreeMap::new(),
+                    ops.input_recorder(),
+                )
+            };
             let causal_seq = ops.seq(&seq_layout);
             let pos = Pos::new(
                 vals[1], vals[2], vals[3],
@@ -3303,21 +4626,33 @@ where
             outs.extend(selected_layers);
             Ok(outs)
         },
-    )?;
+    );
+    let graph = match graph_res {
+        Ok(g) => g,
+        Err(e) => {
+            if let Some(em) = encoded_media {
+                em.release_all(host);
+            }
+            return Err(e);
+        }
+    };
     host.record_llm_stat(LlmStatEvent::GraphRecorded);
 
-    // 4. Bind small input arrays and execute ONCE on device (0 D2H readbacks!).
+    // 4. Bind small input arrays + device-resident vision handles and execute ONCE on device (0 D2H!).
     let ids_i32: Vec<i32> = tokens.ids().iter().map(|&id| id as i32).collect();
-    let pos_i32: Vec<i32> = tokens.positions().to_vec();
+    let pos_i32: Vec<i32> = match tokens.mrope_positions() {
+        Some(mr) => mr.to_vec(),
+        None => tokens.positions().to_vec(),
+    };
     let out_rows_i32 = vec![(valid_len - 1) as i32];
     let ord_i32: Vec<i32> = (0..valid_len as i32).collect();
 
     let mut ephemeral = Vec::new();
-    let mut in_handles = Vec::with_capacity(5 + window_reqs.len());
+    let mut in_handles = Vec::with_capacity(base_descs.len() + window_reqs.len());
     let prep_res: AuthorResult<()> = (|| {
         for (shape, data) in [
             (vec![valid_len], ids_i32.as_slice()),
-            (vec![valid_len], pos_i32.as_slice()),
+            (pos_shape, pos_i32.as_slice()),
             (vec![1], out_rows_i32.as_slice()),
             (vec![valid_len], ord_i32.as_slice()),
         ] {
@@ -3328,6 +4663,22 @@ where
         let (vql_hid, _, _) = host.create_scalar_i64(valid_len as i64)?;
         ephemeral.push(vql_hid);
         in_handles.push(vql_hid);
+        if let Some(ref em) = encoded_media {
+            in_handles.push(em.primary_handle);
+            let (vg_hid, _, _) = import_i32_vec(host, vec![valid_len], &em.vis_gather_idx)?;
+            ephemeral.push(vg_hid);
+            in_handles.push(vg_hid);
+            let tm_ht = HostTensor::from_raw(
+                TensorDesc::contiguous(vec![valid_len, 1], em.act_dtype),
+                em.text_mask_bytes.clone(),
+            )?;
+            let (tm_hid, _, _) = host.import_host_tensor(tm_ht)?;
+            ephemeral.push(tm_hid);
+            in_handles.push(tm_hid);
+            for &dst_layer in &ds_layers_order {
+                in_handles.push(em.deepstack[&dst_layer].0);
+            }
+        }
         for &(k, _media_id) in &window_reqs {
             let mut win = vec![-1i32; valid_len * k];
             for r in 0..valid_len {
@@ -3347,12 +4698,18 @@ where
         for eh in ephemeral {
             host.release_handle(eh);
         }
+        if let Some(em) = encoded_media {
+            em.release_all(host);
+        }
         return Err(err);
     }
 
     let outs_res = host.run_graph_handles(&graph, &in_handles);
     for eh in ephemeral {
         host.release_handle(eh);
+    }
+    if let Some(em) = encoded_media {
+        em.release_all(host);
     }
     let mut outs = outs_res?;
     if outs.is_empty() {
@@ -3707,7 +5064,94 @@ where
     Ok(())
 }
 
-/// Record or retrieve the cached `OpGraph` for `(role, model, seq_len, kv_cap, out_len)`.
+/// Ensure all recurrent conv histories & Gated DeltaNet state buffers exist on `session`.
+fn ensure_recurrent_states_ready<'r, FWrap>(
+    host: &mut (dyn RequestHost + '_),
+    session: &mut Session<'r>,
+    history_specs: &[RecordedHistorySpec],
+    gdn_specs: &[RecordedGdnSpec],
+    wrap_tensor: &FWrap,
+) -> AuthorResult<()>
+where
+    FWrap: Fn(HandleRecord, Option<[u8; 32]>) -> Tensor<'r>,
+{
+    for hs in history_specs {
+        let key = (hs.layer, hs.name);
+        if !session.conv_histories.contains_key(&key) {
+            let desc = TensorDesc::contiguous(hs.row_shape.clone(), hs.dtype);
+            let rec = host.create_zeros(desc)?;
+            session.conv_histories.insert(key, wrap_tensor(rec, None));
+        }
+    }
+    for gs in gdn_specs {
+        if !session.gdn_states.contains_key(&gs.layer) {
+            let desc = TensorDesc::contiguous(vec![1, gs.num_v_heads, gs.head_dim, gs.head_dim], DType::F32);
+            let rec = host.create_zeros(desc)?;
+            session.gdn_states.insert(gs.layer, wrap_tensor(rec, None));
+        }
+    }
+    Ok(())
+}
+
+/// Detach any aliased KV layer buffers on `session` via copy-on-write ONCE so subsequent
+/// capture-safe direct single-token decode steps can scatter directly into `session.kv_layers`
+/// with zero full-KV copies and zero aliasing of sibling forks or prefix-cache entries!
+fn detach_kv_layers_cow<'r, FWrap>(
+    host: &mut (dyn RequestHost + '_),
+    session: &mut Session<'r>,
+    wrap_tensor: &FWrap,
+) -> AuthorResult<()>
+where
+    FWrap: Fn(HandleRecord, Option<[u8; 32]>) -> Tensor<'r>,
+{
+    let mut detached_any = false;
+    for l in &mut session.kv_layers {
+        let k_unique = l.k.interest_count() == 1 && host.is_handle_unaliased(l.k.handle_id(), 2);
+        let v_unique = l.v.interest_count() == 1 && host.is_handle_unaliased(l.v.handle_id(), 2);
+        if k_unique && v_unique {
+            continue;
+        }
+        detached_any = true;
+        let desc = TensorDesc::new(
+            vec![1, l.cap, l.kv_heads, l.head_dim],
+            l.dtype,
+            Layout::Bshd,
+        );
+        let nk = wrap_tensor(host.create_zeros(desc.clone())?, None);
+        let nv = wrap_tensor(host.create_zeros(desc)?, None);
+        let (nk_sid, _, _) = host.create_state(nk.handle_id())?;
+        let (nv_sid, _, _) = match host.create_state(nv.handle_id()) {
+            Ok(r) => r,
+            Err(e) => {
+                host.drop_state(nk_sid);
+                return Err(e);
+            }
+        };
+        let _ = host.in_place_write_slice(nk_sid, 0, l.k.handle_id(), &[0, 0, 0, 0])?;
+        let _ = host.in_place_write_slice(nv_sid, 0, l.v.handle_id(), &[0, 0, 0, 0])?;
+        let vs = host.commit_state_group(
+            &[(nk_sid, 0, nk.handle_id()), (nv_sid, 0, nv.handle_id())],
+            None,
+        )?;
+        if let Some(old_k) = l.k_slot_id.take() {
+            host.drop_state(old_k);
+        }
+        if let Some(old_v) = l.v_slot_id.take() {
+            host.drop_state(old_v);
+        }
+        l.k = nk;
+        l.v = nv;
+        l.k_slot_id = Some(nk_sid);
+        l.v_slot_id = Some(nv_sid);
+        l.version = vs[0];
+    }
+    if detached_any {
+        host.record_llm_stat(LlmStatEvent::CowKvWrite);
+    }
+    Ok(())
+}
+
+/// Record or retrieve the cached `OpGraph` for `(role, model, seq_len, kv_cap, out_len, ...)`.
 #[allow(clippy::too_many_arguments)]
 fn get_or_record_lm_step(
     host: &mut (dyn RequestHost + '_),
@@ -3718,8 +5162,13 @@ fn get_or_record_lm_step(
     kv_cap: usize,
     out_len: usize,
     needs_logits: bool,
+    all_hidden: bool,
+    direct_decode: bool,
+    mrope_4d: bool,
+    media: Option<&EncodedMediaDevice>,
 ) -> AuthorResult<RecordedLmGraph> {
     let (weights_revision, adapter_digest) = host.weights_revision();
+    let cacheable = media.is_none();
     let key = LmBucketKey {
         role: session.role.clone(),
         model_ptr: model.semantic_id(),
@@ -3730,34 +5179,76 @@ fn get_or_record_lm_step(
         kv_cap,
         out_len,
         needs_logits,
-        all_hidden: false,
+        all_hidden,
         stateless: false,
+        direct_decode,
+        mrope_4d,
+        is_draft: false,
     };
-    if let Some(cached) = session.recorded_buckets.get(&key) {
+    if cacheable && let Some(cached) = session.recorded_buckets.get(&key) {
         host.record_llm_stat(LlmStatEvent::GraphReused);
         return Ok(cached.clone());
     }
 
-    let base_descs = [
-        ("tok_ids", TensorDesc::contiguous(vec![seq_len], DType::I32)),
-        ("pos_ids", TensorDesc::contiguous(vec![seq_len], DType::I32)),
-        (
-            "out_rows",
-            TensorDesc::contiguous(vec![out_len], DType::I32),
-        ),
-        ("ordinal", TensorDesc::contiguous(vec![seq_len], DType::I32)),
-        ("prefix_len", TensorDesc::contiguous(Vec::new(), DType::I64)),
-        (
-            "valid_q_len",
-            TensorDesc::contiguous(Vec::new(), DType::I64),
-        ),
+    let pos_shape = if mrope_4d {
+        vec![4, seq_len]
+    } else {
+        vec![seq_len]
+    };
+    let mut base_names: Vec<String> = vec![
+        "tok_ids".into(),
+        "pos_ids".into(),
+        "out_rows".into(),
+        "ordinal".into(),
+        "prefix_len".into(),
+        "valid_q_len".into(),
     ];
+    let mut base_descs_owned: Vec<TensorDesc> = vec![
+        TensorDesc::contiguous(vec![seq_len], DType::I32),
+        TensorDesc::contiguous(pos_shape, DType::I32),
+        TensorDesc::contiguous(vec![out_len], DType::I32),
+        TensorDesc::contiguous(vec![seq_len], DType::I32),
+        TensorDesc::contiguous(Vec::new(), DType::I64),
+        TensorDesc::contiguous(Vec::new(), DType::I64),
+    ];
+    let kv_len_idx = if direct_decode {
+        let idx = base_names.len();
+        base_names.push("kv_total_len".into());
+        base_descs_owned.push(TensorDesc::contiguous(vec![1], DType::I32));
+        Some(idx)
+    } else {
+        None
+    };
+    let media_base_idx = base_names.len();
+    let mut ds_layers_order: Vec<usize> = Vec::new();
+    if let Some(em) = media {
+        base_names.push("media_primary".into());
+        base_descs_owned.push(em.primary_desc.clone());
+        base_names.push("vis_gather_idx".into());
+        base_descs_owned.push(TensorDesc::contiguous(vec![seq_len], DType::I32));
+        base_names.push("text_mask".into());
+        base_descs_owned.push(TensorDesc::contiguous(vec![seq_len, 1], em.act_dtype));
+        for (&dst_layer, (_, desc)) in &em.deepstack {
+            base_names.push(format!("media_ds_{dst_layer}"));
+            base_descs_owned.push(desc.clone());
+            ds_layers_order.push(dst_layer);
+        }
+    }
+    let base_descs: Vec<(&str, TensorDesc)> = base_names
+        .iter()
+        .zip(base_descs_owned.iter())
+        .map(|(n, d)| (n.as_str(), d.clone()))
+        .collect();
+
     let seq_layout = SeqLayout::new().seg("text", seq_len, SegKind::Causal);
     let slot_configs_owned = host.slot_configs_map().cloned();
     let mut prefix_specs = Vec::new();
     let mut new_kv_specs = Vec::new();
+    let mut history_specs = Vec::new();
+    let mut gdn_specs = Vec::new();
     let mut has_logits = false;
     let mut has_hidden = false;
+    let mut logits_dtype = None;
 
     let graph = Ops::record_multi_with_context(
         &session.role,
@@ -3766,26 +5257,52 @@ fn get_or_record_lm_step(
         host.weight_resolver(),
         slot_configs_owned.as_ref(),
         |ops, vals| {
-            let toks = Toks::new(
-                vals[0],
-                seq_len,
-                None,
-                BTreeMap::new(),
-                ops.input_recorder(),
-            );
+            let toks = if media.is_some() {
+                let media_primary = vals[media_base_idx];
+                let vis_idx = vals[media_base_idx + 1];
+                let text_mask = vals[media_base_idx + 2];
+                let mut ds_map = BTreeMap::new();
+                for (k, &dst_layer) in ds_layers_order.iter().enumerate() {
+                    let raw_ds = vals[media_base_idx + 3 + k];
+                    let padded_ds = ops.pad(raw_ds, &[(1, 0), (0, 0)])?;
+                    let scattered_ds = ops.gather_rows(padded_ds, vis_idx, 0)?;
+                    ds_map.insert(dst_layer, scattered_ds);
+                }
+                Toks::new_with_media(
+                    vals[0],
+                    seq_len,
+                    Some(media_primary),
+                    Some(vis_idx),
+                    Some(text_mask),
+                    ds_map,
+                    ops.input_recorder(),
+                )
+            } else {
+                Toks::new(
+                    vals[0],
+                    seq_len,
+                    None,
+                    BTreeMap::new(),
+                    ops.input_recorder(),
+                )
+            };
             let causal_seq = ops.seq(&seq_layout);
             let pos = Pos::new(
                 vals[1],
                 vals[2],
                 vals[3],
                 needs_logits,
-                false,
+                all_hidden,
                 causal_seq,
                 causal_seq,
             );
-            let mut kv = Kv::new(false, kv_cap, Some(vals[4]), vals[5], ops.input_recorder());
+            let mut kv = if let Some(kvl_i) = kv_len_idx {
+                Kv::new_direct_decode(kv_cap, vals[4], vals[5], vals[kvl_i], ops.input_recorder())
+            } else {
+                Kv::new(false, kv_cap, Some(vals[4]), vals[5], ops.input_recorder())
+            };
             let lm_out = (model.forward)(ops, &toks, &pos, &mut kv)?;
-            let (ps, nkv, _hists) = kv.into_recorded();
+            let (ps, nkv, hists, gdns) = kv.into_recorded();
             prefix_specs = ps;
             let mut outs = Vec::new();
             if needs_logits {
@@ -3794,10 +5311,11 @@ fn get_or_record_lm_step(
                     detail: "Lm::forward returned logits = None when Pos::needs_logits() == true"
                         .into(),
                 })?;
+                logits_dtype = Some(ops.dtype(l)?);
                 has_logits = true;
                 outs.push(l);
             }
-            if let Some(h) = lm_out.hidden {
+            if !direct_decode && let Some(h) = lm_out.hidden {
                 has_hidden = true;
                 outs.push(h);
             }
@@ -3805,6 +5323,14 @@ fn get_or_record_lm_step(
                 new_kv_specs.push(spec);
                 outs.push(k_val);
                 outs.push(v_val);
+            }
+            for (hspec, hval) in hists {
+                history_specs.push(hspec);
+                outs.push(hval);
+            }
+            for (gspec, gval) in gdns {
+                gdn_specs.push(gspec);
+                outs.push(gval);
             }
             Ok(outs)
         },
@@ -3814,17 +5340,180 @@ fn get_or_record_lm_step(
         graph,
         prefix_specs,
         new_kv_specs,
+        history_specs,
+        gdn_specs,
         has_logits,
         has_hidden,
+        logits_dtype,
     };
-    session.recorded_buckets.insert(key, recorded.clone());
+    if cacheable {
+        session.recorded_buckets.insert(key, recorded.clone());
+    }
     host.record_llm_stat(LlmStatEvent::GraphRecorded);
     Ok(recorded)
 }
 
-/// Run one recorded prefill or decode forward step (`seq_len` input tokens starting at `cursor`),
-/// committing the newly produced KV rows into `session.kv_layers` and returning the last-row F32
-/// logits vector when `needs_logits == true`.
+/// Capture-safe, zero-per-token-alloc, zero-full-KV-copy single-token CUDA Graph decode step!
+///
+/// Eligible when running on CUDA with pure-KV layers (`conv_histories` & `gdn_states` empty),
+/// `kv_cap % 128 == 0`, `head_dim in {64, 128, 256}`, `BF16/FP16` KV, and unaliased KV buffers.
+#[allow(clippy::too_many_arguments)]
+fn try_run_lm_decode_fast<'r, FWrap>(
+    host: &mut (dyn RequestHost + '_),
+    session: &mut Session<'r>,
+    model: &'static Lm,
+    config_digest: [u8; 32],
+    token_id: u32,
+    pos_val: i32,
+    mrope_4d: bool,
+    cursor: usize,
+    wrap_tensor: &FWrap,
+) -> AuthorResult<Option<Vec<f32>>>
+where
+    FWrap: Fn(HandleRecord, Option<[u8; 32]>) -> Tensor<'r>,
+{
+    if !host.is_cuda_host()
+        || session.kv_layers.is_empty()
+        || !session.conv_histories.is_empty()
+        || !session.gdn_states.is_empty()
+    {
+        return Ok(None);
+    }
+    let all_eligible = session.kv_layers.iter().all(|l| {
+        matches!(l.cache, Cache::Full)
+            && matches!(l.head_dim, 64 | 128 | 256)
+            && matches!(l.dtype, DType::Bf16 | DType::Fp16)
+    });
+    if !all_eligible {
+        return Ok(None);
+    }
+
+    let needed_cap = kv_bucket_capacity(cursor + 1);
+    let current_cap = session.kv_layers.first().map_or(needed_cap, |l| l.cap);
+    let target_cap = current_cap.max(needed_cap);
+    if !target_cap.is_multiple_of(128) {
+        return Ok(None);
+    }
+
+    let recorded = get_or_record_lm_step(
+        host,
+        session,
+        model,
+        config_digest,
+        1,
+        target_cap,
+        1,
+        true,
+        false,
+        true,
+        mrope_4d,
+        None,
+    )?;
+
+    // If the model turned out to emit recurrent/history ops, fall back cleanly to general step.
+    if !recorded.history_specs.is_empty()
+        || !recorded.gdn_specs.is_empty()
+        || !recorded.new_kv_specs.is_empty()
+        || !recorded.has_logits
+    {
+        return Ok(None);
+    }
+
+    ensure_kv_layers_ready(
+        host,
+        session,
+        &recorded.prefix_specs,
+        target_cap,
+        wrap_tensor,
+    )?;
+    // Guarantee every KV buffer is unaliased (detaching COW once after fork/prefix-restore) so
+    // in-place device scatter at `cursor >= consumed` never mutates sibling/cached prefixes!
+    detach_kv_layers_cow(host, session, wrap_tensor)?;
+
+    let tok_bytes = (token_id as i32).to_le_bytes();
+    let pos_1d = pos_val.to_le_bytes();
+    let mut pos_4d = [0u8; 16];
+    pos_4d[0..4].copy_from_slice(&pos_1d);
+    pos_4d[4..8].copy_from_slice(&pos_1d);
+    pos_4d[8..12].copy_from_slice(&pos_1d);
+    let out_row_bytes = 0i32.to_le_bytes();
+    let ord_bytes = (cursor as i32).to_le_bytes();
+    let pl_bytes = (cursor as i64).to_le_bytes();
+    let vq_bytes = 1i64.to_le_bytes();
+    let kv_len_bytes = ((cursor + 1) as i32).to_le_bytes();
+
+    let mut fast_inputs = Vec::with_capacity(recorded.graph.inputs.len());
+    fast_inputs.push(FastGraphInput::Host(&tok_bytes));
+    fast_inputs.push(FastGraphInput::Host(if mrope_4d {
+        &pos_4d
+    } else {
+        &pos_1d
+    }));
+    fast_inputs.push(FastGraphInput::Host(&out_row_bytes));
+    fast_inputs.push(FastGraphInput::Host(&ord_bytes));
+    fast_inputs.push(FastGraphInput::Host(&pl_bytes));
+    fast_inputs.push(FastGraphInput::Host(&vq_bytes));
+    fast_inputs.push(FastGraphInput::Host(&kv_len_bytes));
+
+    for &vid in &recorded.graph.inputs[7..] {
+        let name = recorded
+            .graph
+            .values
+            .get(vid.index())
+            .map(|v| v.name.as_str())
+            .unwrap_or("");
+        if let Some(rest) = name.strip_prefix("kv_k_") {
+            let layer_idx: usize = rest.parse().map_err(|_| AuthorError::InvalidOp {
+                op: "try_run_lm_decode_fast".into(),
+                detail: format!("malformed KV input name '{name}'"),
+            })?;
+            let l = session
+                .kv_layers
+                .iter()
+                .find(|l| l.layer == layer_idx)
+                .ok_or_else(|| AuthorError::InvalidOp {
+                    op: "try_run_lm_decode_fast".into(),
+                    detail: format!("missing KV layer {layer_idx}"),
+                })?;
+            fast_inputs.push(FastGraphInput::DeviceDirect(l.k.handle_id()));
+        } else if let Some(rest) = name.strip_prefix("kv_v_") {
+            let layer_idx: usize = rest.parse().map_err(|_| AuthorError::InvalidOp {
+                op: "try_run_lm_decode_fast".into(),
+                detail: format!("malformed KV input name '{name}'"),
+            })?;
+            let l = session
+                .kv_layers
+                .iter()
+                .find(|l| l.layer == layer_idx)
+                .ok_or_else(|| AuthorError::InvalidOp {
+                    op: "try_run_lm_decode_fast".into(),
+                    detail: format!("missing KV layer {layer_idx}"),
+                })?;
+            fast_inputs.push(FastGraphInput::DeviceDirect(l.v.handle_id()));
+        } else {
+            return Ok(None);
+        }
+    }
+
+    let host_outs = host.run_graph_fast_host_outputs(&recorded.graph, &fast_inputs)?;
+    let logits_bytes = host_outs.into_iter().next().ok_or_else(|| AuthorError::InvalidOp {
+        op: "try_run_lm_decode_fast".into(),
+        detail: "fast decode graph produced 0 outputs".into(),
+    })?;
+    let logits_dt = recorded.logits_dtype.unwrap_or(DType::Bf16);
+    let logits_f32 = dtype_bytes_to_f32(&logits_bytes, logits_dt)?;
+    host.record_llm_stat(LlmStatEvent::InPlaceKvWrite);
+    Ok(Some(logits_f32))
+}
+
+struct LmStepOutput<'r> {
+    logits: Option<Vec<f32>>,
+    hidden: Option<Tensor<'r>>,
+}
+
+/// Run one recorded prefill, decode, or speculative verification forward step (`seq_len` input
+/// tokens starting at `cursor`), committing KV + recurrent conv/GDN states cleanly and returning
+/// F32 logits (for `out_rows`) plus optional device-resident hidden carry tensor!
 #[allow(clippy::too_many_arguments)]
 fn run_lm_forward_step<'r, FWrap>(
     host: &mut (dyn RequestHost + '_),
@@ -3833,10 +5522,16 @@ fn run_lm_forward_step<'r, FWrap>(
     config_digest: [u8; 32],
     token_ids: &[u32],
     positions: &[i32],
+    mrope_4d: bool,
     cursor: usize,
+    out_rows: &[i32],
+    valid_rows_override: Option<usize>,
     needs_logits: bool,
+    all_hidden: bool,
+    keep_hidden: bool,
+    media: Option<&EncodedMediaDevice>,
     wrap_tensor: &FWrap,
-) -> AuthorResult<Option<Vec<f32>>>
+) -> AuthorResult<LmStepOutput<'r>>
 where
     FWrap: Fn(HandleRecord, Option<[u8; 32]>) -> Tensor<'r>,
 {
@@ -3847,6 +5542,7 @@ where
             detail: "cannot evaluate 0 tokens".into(),
         });
     }
+    let valid_rows = valid_rows_override.unwrap_or(seq_len).min(seq_len);
     let needed_cap = kv_bucket_capacity(cursor + seq_len);
     let current_cap = session.kv_layers.first().map_or(needed_cap, |l| l.cap);
     let target_cap = current_cap.max(needed_cap);
@@ -3858,8 +5554,12 @@ where
         config_digest,
         seq_len,
         target_cap,
-        1,
+        out_rows.len().max(1),
         needs_logits,
+        all_hidden,
+        false,
+        mrope_4d,
+        media,
     )?;
 
     ensure_kv_layers_ready(
@@ -3869,20 +5569,42 @@ where
         target_cap,
         wrap_tensor,
     )?;
+    ensure_recurrent_states_ready(
+        host,
+        session,
+        &recorded.history_specs,
+        &recorded.gdn_specs,
+        wrap_tensor,
+    )?;
 
-    // Build exact input handles matching `recorded.graph.inputs` order:
-    // [tok_ids, pos_ids, out_rows, ordinal, prefix_len, valid_q_len, (dynamic windows/kv_k/kv_v...)]
     let ids_i32: Vec<i32> = token_ids.iter().map(|&id| id as i32).collect();
-    let out_rows_i32 = vec![(seq_len - 1) as i32];
-    let ord_i32: Vec<i32> = (cursor as i32..(cursor + seq_len) as i32).collect();
+    let pos_shape = if mrope_4d {
+        vec![4, seq_len]
+    } else {
+        vec![seq_len]
+    };
+    let eff_out_rows: Vec<i32> = if out_rows.is_empty() {
+        vec![(valid_rows.saturating_sub(1)) as i32]
+    } else {
+        out_rows.to_vec()
+    };
+    let ord_i32: Vec<i32> = (0..seq_len)
+        .map(|i| {
+            if i < valid_rows {
+                (cursor + i) as i32
+            } else {
+                -1
+            }
+        })
+        .collect();
 
     let mut ephemeral = Vec::new();
     let mut in_handles = Vec::with_capacity(recorded.graph.inputs.len());
     let bind_res: AuthorResult<()> = (|| {
         for (shape, data) in [
             (vec![seq_len], ids_i32.as_slice()),
-            (vec![seq_len], positions),
-            (vec![1], out_rows_i32.as_slice()),
+            (pos_shape, positions),
+            (vec![eff_out_rows.len()], eff_out_rows.as_slice()),
             (vec![seq_len], ord_i32.as_slice()),
         ] {
             let (hid, _, _) = import_i32_vec(host, shape, data)?;
@@ -3892,12 +5614,31 @@ where
         let (pl_hid, _, _) = host.create_scalar_i64(cursor as i64)?;
         ephemeral.push(pl_hid);
         in_handles.push(pl_hid);
-        let (vq_hid, _, _) = host.create_scalar_i64(seq_len as i64)?;
+        let (vq_hid, _, _) = host.create_scalar_i64(valid_rows as i64)?;
         ephemeral.push(vq_hid);
         in_handles.push(vq_hid);
 
-        // Bind any dynamically appended inputs in exact order of `recorded.graph.inputs[6..]`.
-        for &vid in &recorded.graph.inputs[6..] {
+        let mut dyn_start = 6usize;
+        if let Some(em) = media {
+            in_handles.push(em.primary_handle);
+            let (vg_hid, _, _) = import_i32_vec(host, vec![seq_len], &em.vis_gather_idx)?;
+            ephemeral.push(vg_hid);
+            in_handles.push(vg_hid);
+            let tm_ht = HostTensor::from_raw(
+                TensorDesc::contiguous(vec![seq_len, 1], em.act_dtype),
+                em.text_mask_bytes.clone(),
+            )?;
+            let (tm_hid, _, _) = host.import_host_tensor(tm_ht)?;
+            ephemeral.push(tm_hid);
+            in_handles.push(tm_hid);
+            for (_, &(ds_hid, _)) in &em.deepstack {
+                in_handles.push(ds_hid);
+            }
+            dyn_start += 3 + em.deepstack.len();
+        }
+
+        // Bind any dynamically appended inputs in exact order of `recorded.graph.inputs[dyn_start..]`.
+        for &vid in &recorded.graph.inputs[dyn_start..] {
             let name = recorded
                 .graph
                 .values
@@ -3932,6 +5673,38 @@ where
                         detail: format!("missing KV layer {layer_idx}"),
                     })?;
                 in_handles.push(l.v.handle_id());
+            } else if let Some(rest) = name.strip_prefix("hist_") {
+                let (layer_str, hist_name) =
+                    rest.split_once('_').ok_or_else(|| AuthorError::InvalidOp {
+                        op: "run_lm_forward_step".into(),
+                        detail: format!("malformed conv history input name '{name}'"),
+                    })?;
+                let layer_idx: usize = layer_str.parse().map_err(|_| AuthorError::InvalidOp {
+                    op: "run_lm_forward_step".into(),
+                    detail: format!("malformed conv history layer '{name}'"),
+                })?;
+                let t = session
+                    .conv_histories
+                    .iter()
+                    .find(|&(&(l, n), _)| l == layer_idx && n == hist_name)
+                    .map(|(_, t)| t)
+                    .ok_or_else(|| AuthorError::InvalidOp {
+                        op: "run_lm_forward_step".into(),
+                        detail: format!("missing conv history state ({layer_idx}, '{hist_name}')"),
+                    })?;
+                in_handles.push(t.handle_id());
+            } else if let Some(rest) = name.strip_prefix("gdn_state_") {
+                let layer_idx: usize = rest.parse().map_err(|_| AuthorError::InvalidOp {
+                    op: "run_lm_forward_step".into(),
+                    detail: format!("malformed GDN state input name '{name}'"),
+                })?;
+                let t = session.gdn_states.get(&layer_idx).ok_or_else(|| {
+                    AuthorError::InvalidOp {
+                        op: "run_lm_forward_step".into(),
+                        detail: format!("missing GDN state for layer {layer_idx}"),
+                    }
+                })?;
+                in_handles.push(t.handle_id());
             } else if let Some(rest) = name.strip_prefix("tok_window_") {
                 let k: usize = rest
                     .split('_')
@@ -3977,7 +5750,7 @@ where
     }
     let outs = outs_res?;
 
-    // Unpack outputs: [logits?, hidden?, new_k_0, new_v_0, ...].
+    // Unpack outputs: [logits?, hidden?, new_k_0, new_v_0, ..., hist_0, ..., gdn_0, ...].
     let mut out_cursor = 0usize;
     let logits_hid = if recorded.has_logits {
         let h = outs[out_cursor].0;
@@ -3986,10 +5759,10 @@ where
     } else {
         None
     };
-    let hidden_hid = if recorded.has_hidden {
-        let h = outs[out_cursor].0;
+    let hidden_rec = if recorded.has_hidden {
+        let rec = outs[out_cursor].clone();
         out_cursor += 1;
-        Some(h)
+        Some(rec)
     } else {
         None
     };
@@ -4002,7 +5775,21 @@ where
         new_kv.push((spec.layer, k_hid, v_hid));
     }
 
-    // Readback logits BEFORE releasing handles, and commit KV rows atomically!
+    let mut new_hists = Vec::with_capacity(recorded.history_specs.len());
+    for hspec in &recorded.history_specs {
+        let rec = outs[out_cursor].clone();
+        out_cursor += 1;
+        new_hists.push(((hspec.layer, hspec.name), rec));
+    }
+
+    let mut new_gdns = Vec::with_capacity(recorded.gdn_specs.len());
+    for gspec in &recorded.gdn_specs {
+        let rec = outs[out_cursor].clone();
+        out_cursor += 1;
+        new_gdns.push((gspec.layer, rec));
+    }
+
+    // Readback logits BEFORE releasing handles, and commit KV + recurrent states atomically!
     let logits_f32 = match logits_hid {
         Some(lhid) => {
             let ht = host.readback_handle(lhid)?;
@@ -4013,21 +5800,329 @@ where
 
     let commit_res = commit_kv_append(host, session, cursor, &new_kv, wrap_tensor);
 
-    // Release temporary step outputs (logits, hidden, new_k/new_v slices).
+    // Release temporary step outputs (logits, unused hidden, new_k/new_v slices).
     if let Some(h) = logits_hid {
         host.release_handle(h);
     }
-    if let Some(h) = hidden_hid {
-        host.release_handle(h);
-    }
+    let hidden_out = match hidden_rec {
+        Some(rec) if keep_hidden => Some(wrap_tensor(rec, None)),
+        Some(rec) => {
+            host.release_handle(rec.0);
+            None
+        }
+        None => None,
+    };
     for &(_, kh, vh) in &new_kv {
         host.release_handle(kh);
         host.release_handle(vh);
     }
+
+    if let Err(e) = commit_res {
+        for (_, rec) in new_hists {
+            host.release_handle(rec.0);
+        }
+        for (_, rec) in new_gdns {
+            host.release_handle(rec.0);
+        }
+        host.reclaim_dropped_handles();
+        return Err(e);
+    }
+
+    // Commit updated conv histories & GDN recurrent matrices (immutable device handles, zero copy!).
+    for (key, rec) in new_hists {
+        session.conv_histories.insert(key, wrap_tensor(rec, None));
+    }
+    for (layer, rec) in new_gdns {
+        session.gdn_states.insert(layer, wrap_tensor(rec, None));
+    }
     host.reclaim_dropped_handles();
 
-    commit_res?;
-    Ok(logits_f32)
+    Ok(LmStepOutput {
+        logits: logits_f32,
+        hidden: hidden_out,
+    })
+}
+
+/// Run one private `ShiftedOwnKv` NextN MTP draft forward step (`draft.run`), using
+/// `session.draft_kv_layers` (isolated from target KV!) and `h_prev` carry tensor.
+#[allow(clippy::too_many_arguments)]
+fn run_draft_forward_step<'r, FWrap>(
+    host: &mut (dyn RequestHost + '_),
+    session: &mut Session<'r>,
+    model: &'static Lm,
+    draft_fn: DraftFn,
+    config_digest: [u8; 32],
+    token_ids: &[u32],
+    positions: &[i32],
+    h_prev: &Tensor<'r>,
+    draft_cursor: usize,
+    needs_logits: bool,
+    wrap_tensor: &FWrap,
+) -> AuthorResult<LmStepOutput<'r>>
+where
+    FWrap: Fn(HandleRecord, Option<[u8; 32]>) -> Tensor<'r>,
+{
+    let seq_len = token_ids.len();
+    let needed_cap = kv_bucket_capacity(draft_cursor + seq_len);
+    let current_cap = session.draft_kv_layers.first().map_or(needed_cap, |l| l.cap);
+    let target_cap = current_cap.max(needed_cap);
+    let (weights_revision, adapter_digest) = host.weights_revision();
+    let h_desc = h_prev.desc().clone();
+
+    let key = LmBucketKey {
+        role: session.role.clone(),
+        model_ptr: model.semantic_id(),
+        config_digest,
+        weights_revision,
+        adapter_digest,
+        seq_len,
+        kv_cap: target_cap,
+        out_len: 1,
+        needs_logits,
+        all_hidden: false,
+        stateless: false,
+        direct_decode: false,
+        mrope_4d: false,
+        is_draft: true,
+    };
+
+    let recorded = if let Some(cached) = session.recorded_buckets.get(&key) {
+        host.record_llm_stat(LlmStatEvent::GraphReused);
+        cached.clone()
+    } else {
+        let base_descs = [
+            ("tok_ids", TensorDesc::contiguous(vec![seq_len], DType::I32)),
+            ("pos_ids", TensorDesc::contiguous(vec![seq_len], DType::I32)),
+            ("out_rows", TensorDesc::contiguous(vec![1], DType::I32)),
+            ("ordinal", TensorDesc::contiguous(vec![seq_len], DType::I32)),
+            ("prefix_len", TensorDesc::contiguous(Vec::new(), DType::I64)),
+            (
+                "valid_q_len",
+                TensorDesc::contiguous(Vec::new(), DType::I64),
+            ),
+            ("h_prev", h_desc),
+        ];
+        let seq_layout = SeqLayout::new().seg("draft", seq_len, SegKind::Causal);
+        let slot_configs_owned = host.slot_configs_map().cloned();
+        let mut prefix_specs = Vec::new();
+        let mut new_kv_specs = Vec::new();
+        let mut has_logits = false;
+        let mut has_hidden = false;
+        let mut logits_dtype = None;
+        let graph = Ops::record_multi_with_context(
+            &session.role,
+            host.ulysses_rank(),
+            &base_descs,
+            host.weight_resolver(),
+            slot_configs_owned.as_ref(),
+            |ops, vals| {
+                let toks = Toks::new(
+                    vals[0],
+                    seq_len,
+                    None,
+                    BTreeMap::new(),
+                    ops.input_recorder(),
+                );
+                let causal_seq = ops.seq(&seq_layout);
+                let pos = Pos::new(
+                    vals[1],
+                    vals[2],
+                    vals[3],
+                    needs_logits,
+                    false,
+                    causal_seq,
+                    causal_seq,
+                );
+                let mut kv = Kv::new(false, target_cap, Some(vals[4]), vals[5], ops.input_recorder());
+                let out = draft_fn(ops, &toks, vals[6], &pos, &mut kv)?;
+                let (ps, nkv, _, _) = kv.into_recorded();
+                prefix_specs = ps;
+                let mut outs = Vec::new();
+                if needs_logits {
+                    let l = out.logits.ok_or_else(|| AuthorError::InvalidOp {
+                        op: "run_draft_forward_step".into(),
+                        detail: "DraftFn returned logits = None when needs_logits == true".into(),
+                    })?;
+                    logits_dtype = Some(ops.dtype(l)?);
+                    has_logits = true;
+                    outs.push(l);
+                }
+                if let Some(h) = out.hidden {
+                    has_hidden = true;
+                    outs.push(h);
+                }
+                for (_layer, k_val, v_val, spec) in nkv {
+                    new_kv_specs.push(spec);
+                    outs.push(k_val);
+                    outs.push(v_val);
+                }
+                Ok(outs)
+            },
+        )?;
+        let rec = RecordedLmGraph {
+            graph,
+            prefix_specs,
+            new_kv_specs,
+            history_specs: Vec::new(),
+            gdn_specs: Vec::new(),
+            has_logits,
+            has_hidden,
+            logits_dtype,
+        };
+        session.recorded_buckets.insert(key, rec.clone());
+        host.record_llm_stat(LlmStatEvent::GraphRecorded);
+        rec
+    };
+
+    // Temporarily swap `draft_kv_layers` into `kv_layers` to reuse `ensure_kv_layers_ready` &
+    // `commit_kv_append` cleanly with zero duplication!
+    std::mem::swap(&mut session.kv_layers, &mut session.draft_kv_layers);
+    let step_res = (|| -> AuthorResult<LmStepOutput<'r>> {
+        ensure_kv_layers_ready(
+            host,
+            session,
+            &recorded.prefix_specs,
+            target_cap,
+            wrap_tensor,
+        )?;
+        let ids_i32: Vec<i32> = token_ids.iter().map(|&id| id as i32).collect();
+        let out_rows_i32 = vec![(seq_len - 1) as i32];
+        let ord_i32: Vec<i32> = (draft_cursor as i32..(draft_cursor + seq_len) as i32).collect();
+        let mut ephemeral = Vec::new();
+        let mut in_handles = Vec::with_capacity(recorded.graph.inputs.len());
+        let bind_res: AuthorResult<()> = (|| {
+            for (shape, data) in [
+                (vec![seq_len], ids_i32.as_slice()),
+                (vec![seq_len], positions),
+                (vec![1], out_rows_i32.as_slice()),
+                (vec![seq_len], ord_i32.as_slice()),
+            ] {
+                let (hid, _, _) = import_i32_vec(host, shape, data)?;
+                ephemeral.push(hid);
+                in_handles.push(hid);
+            }
+            let (pl_hid, _, _) = host.create_scalar_i64(draft_cursor as i64)?;
+            ephemeral.push(pl_hid);
+            in_handles.push(pl_hid);
+            let (vq_hid, _, _) = host.create_scalar_i64(seq_len as i64)?;
+            ephemeral.push(vq_hid);
+            in_handles.push(vq_hid);
+            in_handles.push(h_prev.handle_id());
+            for &vid in &recorded.graph.inputs[7..] {
+                let name = recorded
+                    .graph
+                    .values
+                    .get(vid.index())
+                    .map(|v| v.name.as_str())
+                    .unwrap_or("");
+                if let Some(rest) = name.strip_prefix("kv_k_") {
+                    let layer_idx: usize = rest.parse().unwrap_or(0);
+                    let l = session
+                        .kv_layers
+                        .iter()
+                        .find(|l| l.layer == layer_idx)
+                        .ok_or_else(|| AuthorError::InvalidOp {
+                            op: "run_draft_forward_step".into(),
+                            detail: format!("missing draft KV layer {layer_idx}"),
+                        })?;
+                    in_handles.push(l.k.handle_id());
+                } else if let Some(rest) = name.strip_prefix("kv_v_") {
+                    let layer_idx: usize = rest.parse().unwrap_or(0);
+                    let l = session
+                        .kv_layers
+                        .iter()
+                        .find(|l| l.layer == layer_idx)
+                        .ok_or_else(|| AuthorError::InvalidOp {
+                            op: "run_draft_forward_step".into(),
+                            detail: format!("missing draft KV layer {layer_idx}"),
+                        })?;
+                    in_handles.push(l.v.handle_id());
+                }
+            }
+            Ok(())
+        })();
+        if let Err(err) = bind_res {
+            for eh in ephemeral {
+                host.release_handle(eh);
+            }
+            return Err(err);
+        }
+        let outs_res = host.run_graph_handles(&recorded.graph, &in_handles);
+        for eh in ephemeral {
+            host.release_handle(eh);
+        }
+        let outs = outs_res?;
+        let mut oc = 0usize;
+        let logits_hid = if recorded.has_logits {
+            let h = outs[oc].0;
+            oc += 1;
+            Some(h)
+        } else {
+            None
+        };
+        let hidden_rec = if recorded.has_hidden {
+            let r = outs[oc].clone();
+            oc += 1;
+            Some(r)
+        } else {
+            None
+        };
+        let mut new_kv = Vec::with_capacity(recorded.new_kv_specs.len());
+        for spec in &recorded.new_kv_specs {
+            new_kv.push((spec.layer, outs[oc].0, outs[oc + 1].0));
+            oc += 2;
+        }
+        let logits_f32 = match logits_hid {
+            Some(h) => Some(host.readback_handle(h)?.to_f32()?),
+            None => None,
+        };
+        let commit_res = commit_kv_append(host, session, draft_cursor, &new_kv, wrap_tensor);
+        if let Some(h) = logits_hid {
+            host.release_handle(h);
+        }
+        for &(_, kh, vh) in &new_kv {
+            host.release_handle(kh);
+            host.release_handle(vh);
+        }
+        let hidden = hidden_rec.map(|r| wrap_tensor(r, None));
+        host.reclaim_dropped_handles();
+        commit_res?;
+        Ok(LmStepOutput {
+            logits: logits_f32,
+            hidden,
+        })
+    })();
+    std::mem::swap(&mut session.kv_layers, &mut session.draft_kv_layers);
+    step_res
+}
+
+/// Slice row `[row_idx..row_idx+1]` along axis 1 of a `[1, seq, hidden]` device carry tensor on device.
+fn slice_hidden_row_on_device<'r, FWrap>(
+    host: &mut (dyn RequestHost + '_),
+    role: &str,
+    hidden: &Tensor<'r>,
+    row_idx: usize,
+    wrap_tensor: &FWrap,
+) -> AuthorResult<Tensor<'r>>
+where
+    FWrap: Fn(HandleRecord, Option<[u8; 32]>) -> Tensor<'r>,
+{
+    let desc = hidden.desc().clone();
+    let seq_axis = if desc.shape.len() >= 3 { 1 } else { 0 };
+    if desc.shape[seq_axis] == 1 && row_idx == 0 {
+        return Ok(hidden.clone());
+    }
+    let slot_configs_owned = host.slot_configs_map().cloned();
+    let graph = Ops::record_multi_with_context(
+        role,
+        host.ulysses_rank(),
+        &[("h", desc)],
+        host.weight_resolver(),
+        slot_configs_owned.as_ref(),
+        |ops, vals| Ok(vec![ops.slice(vals[0], seq_axis, row_idx, 1)?]),
+    )?;
+    let outs = host.run_graph_handles(&graph, &[hidden.handle_id()])?;
+    Ok(wrap_tensor(outs.into_iter().next().expect("1 out"), None))
 }
 
 fn publish_prefix_cache(
@@ -4036,7 +6131,10 @@ fn publish_prefix_cache(
     model: &'static Lm,
     config_digest: [u8; 32],
 ) -> AuthorResult<()> {
-    if !session.reusable || session.consumed == 0 || session.kv_layers.is_empty() {
+    if !session.reusable
+        || session.consumed == 0
+        || (session.kv_layers.is_empty() && session.gdn_states.is_empty())
+    {
         return Ok(());
     }
     let (weights_revision, adapter_digest) = host.weights_revision();
@@ -4055,6 +6153,23 @@ fn publish_prefix_cache(
             cache: l.cache,
         })
         .collect();
+    let conv_histories = session
+        .conv_histories
+        .iter()
+        .map(|(&(layer, name), t)| StoreConvHistoryInput {
+            layer,
+            name,
+            handle: t.handle_id(),
+        })
+        .collect();
+    let gdn_states = session
+        .gdn_states
+        .iter()
+        .map(|(&layer, t)| StoreGdnStateInput {
+            layer,
+            handle: t.handle_id(),
+        })
+        .collect();
     host.llm_prefix_store(LlmPrefixStoreInput {
         role: session.role.clone(),
         model_ptr: model.semantic_id(),
@@ -4068,10 +6183,13 @@ fn publish_prefix_cache(
         kinds: session.history.kinds()[..c].to_vec(),
         media_digests: session.history.media_digests(),
         layers,
+        conv_histories,
+        gdn_states,
     })
 }
 
-/// Lockstep native LLM generation engine backing `Request::generate` (`f0fb08ccc` §4).
+/// Lockstep + `ShiftedOwnKv` MTP speculative native LLM generation engine backing
+/// `Request::generate` (`f0fb08ccc` §4).
 pub(crate) fn execute_generate<'r, FWrap>(
     host: &mut (dyn RequestHost + '_),
     session: &mut Session<'r>,
@@ -4121,7 +6239,6 @@ where
         session.model_ptr = Some(model_ptr);
         session.config_digest = Some(config_digest);
 
-        // Pre-validate JSON Schema syntax before running any compute.
         if let Some(Grammar::JsonSchema(schema_str)) = &opts.grammar {
             let _: serde_json::Value =
                 serde_json::from_str(schema_str).map_err(|e| AuthorError::InvalidOp {
@@ -4130,7 +6247,6 @@ where
                 })?;
         }
 
-        // Determine EOS control token IDs from tokenizer metadata.
         let mut eos_ids: Vec<u32> = Vec::new();
         if let Some((_, id)) = tok.special_tokens().eos {
             eos_ids.push(id);
@@ -4143,7 +6259,7 @@ where
             }
         }
 
-        // 1. Resolve longest reusable prefix (session's own materialized KV OR `.reusable()` store).
+        // 1. Resolve longest reusable prefix (session's own materialized state OR `.reusable()` store).
         let mut cached_len = 0usize;
         if session.consumed > 0 {
             let max_cmp = session
@@ -4158,10 +6274,25 @@ where
             {
                 lcp += 1;
             }
-            // Full prefix match has NO saved logits -> keep at most `prompt.len() - 1` so final
-            // token is re-evaluated to yield exact next-token logits!
-            cached_len = lcp.min(prompt.len().saturating_sub(1));
-            session.consumed = cached_len;
+            let has_recurrent =
+                !session.conv_histories.is_empty() || !session.gdn_states.is_empty();
+            if has_recurrent {
+                // Recurrent states cannot be rewound by slicing: only exact prefix match is legal!
+                if lcp == session.consumed && lcp < prompt.len() {
+                    cached_len = lcp;
+                } else {
+                    cached_len = 0;
+                    session.consumed = 0;
+                    session.conv_histories.clear();
+                    session.gdn_states.clear();
+                    session.draft_kv_layers.clear();
+                    session.draft_consumed = 0;
+                    session.last_target_carry = None;
+                }
+            } else {
+                cached_len = lcp.min(prompt.len().saturating_sub(1));
+                session.consumed = cached_len;
+            }
         } else if session.reusable {
             let (weights_revision, adapter_digest) = host.weights_revision();
             let query = LlmPrefixQuery {
@@ -4177,7 +6308,6 @@ where
                 media_digests: prompt.media_digests(),
             };
             if let Some(restored) = host.llm_prefix_lookup(&query)? {
-                // Full prefix hit without saved logits MUST replay at least the final token!
                 let restore_len = restored.matched_len.min(prompt.len().saturating_sub(1));
                 if restore_len > 0 {
                     session.kv_layers = restored
@@ -4198,6 +6328,16 @@ where
                             state_drop_queue: Arc::clone(&session.state_drop_queue),
                         })
                         .collect();
+                    session.conv_histories = restored
+                        .conv_histories
+                        .into_iter()
+                        .map(|ch| ((ch.layer, ch.name), wrap_tensor(ch.rec, None)))
+                        .collect();
+                    session.gdn_states = restored
+                        .gdn_states
+                        .into_iter()
+                        .map(|gs| (gs.layer, wrap_tensor(gs.rec, None)))
+                        .collect();
                     session.consumed = restore_len;
                     cached_len = restore_len;
                     host.record_llm_stat(LlmStatEvent::PrefixCacheHit);
@@ -4209,27 +6349,81 @@ where
             }
         }
 
-        // Sync committed history to the prompt prefix through `cached_len` before prefill suffix.
         session.history = prompt.clone();
         session.pending_token = None;
 
-        // 2. Prefill suffix `prompt[cached_len..]` in ONE call (yielding first next-token logits).
+        // Owner decision (2026-12-22): Keep `DraftPolicy::Auto` OFF by default until proven faster;
+        // forced draft (`DraftPolicy::Force(k)` / `diagnostic_draft_rounds`) is diagnostic-only!
+        // Under grammar constraints, stay strictly lockstep (`LLM-API-REVIEW-CODEX.md`).
+        let force_draft_k: usize = if opts.grammar.is_some() {
+            0
+        } else {
+            match opts.draft {
+                DraftPolicy::Force(k) => k as usize,
+                DraftPolicy::Off | DraftPolicy::Auto => 0,
+            }
+        };
+        let use_speculative =
+            opts.grammar.is_none() && (force_draft_k > 0 || !session.diagnostic_draft_rounds.is_empty());
+        let real_shifted_draft: Option<DraftFn> = if force_draft_k > 0
+            && session.diagnostic_draft_rounds.is_empty()
+            && let Some(Draft {
+                run,
+                mode: DraftMode::ShiftedOwnKv,
+            }) = model.draft
+        {
+            Some(run)
+        } else {
+            None
+        };
+
+        // 2. Prefill suffix `prompt[cached_len..]` in ONE call (with multimodal vision tower if present!).
         let suffix_ids = &prompt.ids()[cached_len..];
-        let suffix_pos = &prompt.positions()[cached_len..];
-        let prefill_tokens = suffix_ids.len() as u64;
+        let suffix_len = suffix_ids.len();
+        let prompt_has_mrope = prompt.mrope_positions().is_some();
+        let suffix_pos: Vec<i32> = if let Some(mr) = prompt.mrope_positions() {
+            let full_n = prompt.len();
+            let mut sub = Vec::with_capacity(4 * suffix_len);
+            for ax in 0..4 {
+                sub.extend_from_slice(&mr[ax * full_n + cached_len..ax * full_n + full_n]);
+            }
+            sub
+        } else {
+            prompt.positions()[cached_len..].to_vec()
+        };
+        let encoded_media = encode_media_spans_on_device(
+            host,
+            &session.role,
+            model,
+            prompt,
+            cached_len,
+            prompt.len(),
+        )?;
+
+        let prefill_tokens = suffix_len as u64;
         let prefill_t0 = Instant::now();
-        let mut next_logits = run_lm_forward_step(
+        let prefill_out_res = run_lm_forward_step(
             host,
             session,
             model,
             config_digest,
             suffix_ids,
-            suffix_pos,
+            &suffix_pos,
+            prompt_has_mrope,
             cached_len,
+            &[(suffix_len - 1) as i32],
+            None,
             true,
+            real_shifted_draft.is_some(),
+            real_shifted_draft.is_some(),
+            encoded_media.as_ref(),
             &wrap_tensor,
-        )?
-        .ok_or_else(|| AuthorError::InvalidOp {
+        );
+        if let Some(em) = encoded_media {
+            em.release_all(host);
+        }
+        let prefill_out = prefill_out_res?;
+        let mut next_logits = prefill_out.logits.ok_or_else(|| AuthorError::InvalidOp {
             op: "Request::generate".into(),
             detail: "prefill produced no logits".into(),
         })?;
@@ -4237,13 +6431,23 @@ where
         if host.should_capture_prefill_logits() {
             host.record_prefill_logits(next_logits.clone());
         }
-        // Prefill consumed ALL prompt tokens: C == H == prompt.len()!
+        if let Some(h_all) = prefill_out.hidden {
+            let last_carry = slice_hidden_row_on_device(
+                host,
+                &session.role,
+                &h_all,
+                suffix_len - 1,
+                &wrap_tensor,
+            )?;
+            session.last_target_carry = Some(last_carry);
+        }
         session.consumed = prompt.len();
         let prompt_count = prompt.len() as u32;
 
-        // 3. Lockstep decode loop tracking two cursors: consumed `C` vs committed `H` (`H == C + 1`
-        //    whenever a sampled token is pending consumption!).
+        // 3. Decode loop: lockstep fast CUDA-Graph path OR `ShiftedOwnKv` speculative verify/repair!
         let mut generated_tokens: Vec<u32> = Vec::new();
+        let mut drafted_total: u32 = 0;
+        let mut accepted_total: u32 = 0;
         let mut stream_acc = StreamAccumulator::new(
             prompt.generation_prefix(),
             opts.stop.as_slice().to_vec(),
@@ -4284,91 +6488,457 @@ where
             });
         }
 
-        for step_idx in 0..opts.max_tokens {
-            if host.is_cancelled() {
-                stop_reason = StopReason::Cancelled;
-                break;
-            }
-            let next_tok = select_next_token(
+        let max_tok = opts.max_tokens as usize;
+
+        if use_speculative {
+            // Two-cursor `ShiftedOwnKv` speculative loop:
+            // Step A: commit initial prediction `a` from prefill (`H == C + 1`, `a` pending).
+            let mut pending_anchor: Option<u32> = None;
+            let first_tok = select_next_token(
                 &mut next_logits,
                 session.history.ids(),
                 opts,
                 &tok,
                 &stream_acc.visible_text,
                 session.rng_branch,
-                u64::from(step_idx),
+                0,
             )?;
-
-            // Check explicit `stop_tokens` and tokenizer EOS BEFORE emitting visible text.
-            if opts.stop_tokens.as_slice().contains(&next_tok) {
-                stop_reason = StopReason::StopToken(next_tok);
-                break;
-            }
-            if eos_ids.contains(&next_tok) {
+            if opts.stop_tokens.as_slice().contains(&first_tok) {
+                stop_reason = StopReason::StopToken(first_tok);
+            } else if eos_ids.contains(&first_tok) {
                 stop_reason = StopReason::Eos;
-                break;
-            }
-
-            // Commit sampled token into `H` (now H == C + 1; `next_tok` is pending consumption!).
-            generated_tokens.push(next_tok);
-            session.history.push_generated_id(next_tok, TokenKind::Text);
-            session.pending_token = Some(next_tok);
-            if ttft_us.is_none() {
+            } else {
+                generated_tokens.push(first_tok);
+                session.history.push_generated_id(first_tok, TokenKind::Text);
+                session.pending_token = Some(first_tok);
                 ttft_us = Some(gen_t0.elapsed().as_micros() as u64);
+                let piece_bytes = tok.decode_token_bytes(first_tok).unwrap_or_else(|| {
+                    tok.id_to_token(first_tok).unwrap_or("").as_bytes().to_vec()
+                });
+                let matched_stop = stream_acc.push_bytes(&piece_bytes);
+                if first_visible_text_us.is_none() && !stream_acc.visible_text.is_empty() {
+                    first_visible_text_us = Some(gen_t0.elapsed().as_micros() as u64);
+                }
+                if let Some(s) = matched_stop {
+                    stop_reason = StopReason::StopString(s);
+                } else if generated_tokens.len() >= max_tok {
+                    stop_reason = StopReason::MaxTokens;
+                } else {
+                    pending_anchor = Some(first_tok);
+                }
             }
 
-            let piece_bytes = tok
-                .decode_token_bytes(next_tok)
-                .unwrap_or_else(|| tok.id_to_token(next_tok).unwrap_or("").as_bytes().to_vec());
-            let matched_stop = stream_acc.push_bytes(&piece_bytes);
-            if first_visible_text_us.is_none() && !stream_acc.visible_text.is_empty() {
-                first_visible_text_us = Some(gen_t0.elapsed().as_micros() as u64);
-            }
-            if let Some(matched_stop) = matched_stop {
-                stop_reason = StopReason::StopString(matched_stop);
-                break;
-            }
+            // Step B: speculative verify / rollback / draft-repair rounds!
+            while let Some(anchor) = pending_anchor.take() {
+                if host.is_cancelled() {
+                    stop_reason = StopReason::Cancelled;
+                    break;
+                }
+                let remaining_budget = max_tok.saturating_sub(generated_tokens.len());
+                if remaining_budget == 0 {
+                    stop_reason = StopReason::MaxTokens;
+                    break;
+                }
 
-            // If we hit `max_tokens`, do NOT run an unnecessary extra forward! Leave `next_tok`
-            // as the single pending token (`H == C + 1`) cleanly matching the two-cursor contract.
-            if step_idx + 1 >= opts.max_tokens {
-                stop_reason = StopReason::MaxTokens;
-                break;
-            }
+                // Obtain `k` draft proposals (either diagnostic forced proposals OR real `ShiftedOwnKv` draft).
+                let proposals: Vec<u32> = if let Some(forced) = session.diagnostic_draft_rounds.pop_front() {
+                    forced.into_iter().take(remaining_budget).collect()
+                } else if let Some(draft_fn) = real_shifted_draft {
+                    let k = force_draft_k.min(remaining_budget);
+                    let mut props = Vec::with_capacity(k);
+                    if let Some(mut cur_carry) = session.last_target_carry.clone() {
+                        let mut cur_tok = anchor;
+                        let mut d_pos = *session.history.positions().last().unwrap_or(&(session.consumed as i32));
+                        let mut d_cur = session.draft_consumed;
+                        for j in 0..k {
+                            let d_out = run_draft_forward_step(
+                                host,
+                                session,
+                                model,
+                                draft_fn,
+                                config_digest,
+                                &[cur_tok],
+                                &[d_pos],
+                                &cur_carry,
+                                d_cur,
+                                true,
+                                &wrap_tensor,
+                            )?;
+                            d_cur += 1;
+                            d_pos += 1;
+                            let mut d_logits = d_out.logits.unwrap_or_default();
+                            let d_tok = select_next_token(
+                                &mut d_logits,
+                                session.history.ids(),
+                                opts,
+                                &tok,
+                                &stream_acc.visible_text,
+                                session.rng_branch,
+                                (generated_tokens.len() + j) as u64,
+                            )?;
+                            props.push(d_tok);
+                            cur_tok = d_tok;
+                            if let Some(h_next) = d_out.hidden {
+                                cur_carry = h_next;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    props
+                } else {
+                    Vec::new()
+                };
 
-            if host.is_cancelled() {
-                stop_reason = StopReason::Cancelled;
-                break;
-            }
+                let k = proposals.len();
+                drafted_total = drafted_total.saturating_add(k as u32);
 
-            // Consume the pending token in ONE 1-token forward step (0 per-token re-records!).
-            let decode_cursor = session.consumed;
-            let decode_pos = *session
-                .history
-                .positions()
-                .last()
-                .unwrap_or(&(decode_cursor as i32));
-            let decode_t0 = Instant::now();
-            next_logits = run_lm_forward_step(
-                host,
-                session,
-                model,
-                config_digest,
-                &[next_tok],
-                &[decode_pos],
-                decode_cursor,
-                true,
-                &wrap_tensor,
-            )?
-            .ok_or_else(|| AuthorError::InvalidOp {
-                op: "Request::generate".into(),
-                detail: "decode step produced no logits".into(),
-            })?;
-            decode_us = decode_us.saturating_add(decode_t0.elapsed().as_micros() as u64);
-            decode_steps = decode_steps.saturating_add(1);
-            // Pending token is now consumed into KV state: C == H!
-            session.consumed = decode_cursor + 1;
-            session.pending_token = None;
+                // Snapshot pre-round recurrent states (`conv_histories` & `gdn_states`) for exact
+                // rollback if `m < k` (pure KV rollback simply resets `session.consumed`).
+                let pre_c = session.consumed;
+                let has_recurrent =
+                    !session.conv_histories.is_empty() || !session.gdn_states.is_empty();
+                let saved_conv = if has_recurrent && k > 0 {
+                    Some(session.conv_histories.clone())
+                } else {
+                    None
+                };
+                let saved_gdn = if has_recurrent && k > 0 {
+                    Some(session.gdn_states.clone())
+                } else {
+                    None
+                };
+
+                // Target evaluates `[anchor, d1, ..., dk]` in ONE batched verify forward!
+                let mut verify_ids = Vec::with_capacity(1 + k);
+                verify_ids.push(anchor);
+                verify_ids.extend_from_slice(&proposals);
+                let base_pos = *session.history.positions().last().unwrap_or(&(pre_c as i32));
+                let verify_pos_1d: Vec<i32> = (0..=k).map(|j| base_pos + j as i32).collect();
+                let verify_pos: Vec<i32> = if prompt_has_mrope {
+                    let mut p4 = Vec::with_capacity(4 * (1 + k));
+                    for _ in 0..3 {
+                        p4.extend_from_slice(&verify_pos_1d);
+                    }
+                    p4.resize(4 * (1 + k), 0);
+                    p4
+                } else {
+                    verify_pos_1d.clone()
+                };
+                let out_rows: Vec<i32> = (0..=k as i32).collect();
+
+                let decode_t0 = Instant::now();
+                let verify_out = run_lm_forward_step(
+                    host,
+                    session,
+                    model,
+                    config_digest,
+                    &verify_ids,
+                    &verify_pos,
+                    prompt_has_mrope,
+                    pre_c,
+                    &out_rows,
+                    None,
+                    true,
+                    real_shifted_draft.is_some(),
+                    real_shifted_draft.is_some(),
+                    None,
+                    &wrap_tensor,
+                )?;
+                decode_us = decode_us.saturating_add(decode_t0.elapsed().as_micros() as u64);
+                decode_steps = decode_steps.saturating_add(1);
+
+                let all_logits = verify_out.logits.ok_or_else(|| AuthorError::InvalidOp {
+                    op: "Request::generate(speculative)".into(),
+                    detail: "verify forward produced no logits".into(),
+                })?;
+                let vocab = all_logits.len() / (1 + k);
+
+                // Compare row `j` target sample vs `proposals[j]` for `j = 0..k`.
+                let mut matched = 0usize;
+                let mut correction_or_bonus: Option<u32> = None;
+                let mut terminated_on_match = false;
+
+                for j in 0..k {
+                    let mut row_logits = all_logits[j * vocab..(j + 1) * vocab].to_vec();
+                    let target_tok = select_next_token(
+                        &mut row_logits,
+                        session.history.ids(),
+                        opts,
+                        &tok,
+                        &stream_acc.visible_text,
+                        session.rng_branch,
+                        generated_tokens.len() as u64,
+                    )?;
+                    if target_tok == proposals[j] {
+                        // Accepted proposal `proposals[j]`! Check terminal rules BEFORE next row!
+                        if opts.stop_tokens.as_slice().contains(&target_tok) {
+                            stop_reason = StopReason::StopToken(target_tok);
+                            terminated_on_match = true;
+                            break;
+                        }
+                        if eos_ids.contains(&target_tok) {
+                            stop_reason = StopReason::Eos;
+                            terminated_on_match = true;
+                            break;
+                        }
+                        matched += 1;
+                        accepted_total = accepted_total.saturating_add(1);
+                        generated_tokens.push(target_tok);
+                        session.history.push_generated_id(target_tok, TokenKind::Text);
+                        let piece_bytes = tok.decode_token_bytes(target_tok).unwrap_or_else(|| {
+                            tok.id_to_token(target_tok)
+                                .unwrap_or("")
+                                .as_bytes()
+                                .to_vec()
+                        });
+                        if let Some(s) = stream_acc.push_bytes(&piece_bytes) {
+                            stop_reason = StopReason::StopString(s);
+                            terminated_on_match = true;
+                            break;
+                        }
+                        if generated_tokens.len() >= max_tok {
+                            stop_reason = StopReason::MaxTokens;
+                            terminated_on_match = true;
+                            break;
+                        }
+                    } else {
+                        // First mismatch at `j`: target chooses correction `target_tok`!
+                        correction_or_bonus = Some(target_tok);
+                        break;
+                    }
+                }
+
+                // All `k` proposals accepted without terminating -> sample bonus from row `k`!
+                if !terminated_on_match && matched == k {
+                    let mut bonus_logits = all_logits[k * vocab..(k + 1) * vocab].to_vec();
+                    let bonus_tok = select_next_token(
+                        &mut bonus_logits,
+                        session.history.ids(),
+                        opts,
+                        &tok,
+                        &stream_acc.visible_text,
+                        session.rng_branch,
+                        generated_tokens.len() as u64,
+                    )?;
+                    correction_or_bonus = Some(bonus_tok);
+                }
+
+                // Target publishes EXACTLY `consumed_in_round = 1 + matched` rows `[anchor, d1..dm]`!
+                let consumed_in_round = 1 + matched;
+                if consumed_in_round < 1 + k {
+                    // Roll back KV cursor and replay ONLY the accepted `consumed_in_round` rows on
+                    // recurrent layers so GDN & conv history are BIT-EXACT with non-speculative replay!
+                    if let (Some(conv_pre), Some(gdn_pre)) = (saved_conv, saved_gdn) {
+                        session.conv_histories = conv_pre;
+                        session.gdn_states = gdn_pre;
+                        let accepted_ids = &verify_ids[..consumed_in_round];
+                        let accepted_pos: Vec<i32> = if prompt_has_mrope {
+                            let mut p4 = Vec::with_capacity(4 * consumed_in_round);
+                            for _ in 0..3 {
+                                p4.extend_from_slice(&verify_pos_1d[..consumed_in_round]);
+                            }
+                            p4.resize(4 * consumed_in_round, 0);
+                            p4
+                        } else {
+                            verify_pos_1d[..consumed_in_round].to_vec()
+                        };
+                        let _ = run_lm_forward_step(
+                            host,
+                            session,
+                            model,
+                            config_digest,
+                            accepted_ids,
+                            &accepted_pos,
+                            prompt_has_mrope,
+                            pre_c,
+                            &[(consumed_in_round - 1) as i32],
+                            Some(consumed_in_round),
+                            false,
+                            false,
+                            false,
+                            None,
+                            &wrap_tensor,
+                        )?;
+                    }
+                }
+                session.consumed = pre_c + consumed_in_round;
+
+                // Repair private `ShiftedOwnKv` draft KV through `consumed_in_round` using true
+                // verified target carries `h_target[0..consumed_in_round]`!
+                if let (Some(draft_fn), Some(h_verify)) = (real_shifted_draft, verify_out.hidden) {
+                    let mut repair_cur = session.draft_consumed;
+                    let mut prev_carry = session.last_target_carry.clone();
+                    for r in 0..consumed_in_round {
+                        if let Some(ref pc) = prev_carry {
+                            let _ = run_draft_forward_step(
+                                host,
+                                session,
+                                model,
+                                draft_fn,
+                                config_digest,
+                                &[verify_ids[r]],
+                                &[verify_pos_1d[r]],
+                                pc,
+                                repair_cur,
+                                false,
+                                &wrap_tensor,
+                            )?;
+                            repair_cur += 1;
+                        }
+                        prev_carry = Some(slice_hidden_row_on_device(
+                            host,
+                            &session.role,
+                            &h_verify,
+                            r,
+                            &wrap_tensor,
+                        )?);
+                    }
+                    session.draft_consumed = repair_cur;
+                    session.last_target_carry = prev_carry;
+                }
+
+                // Commit correction or bonus token (ONLY if we didn't terminate on a matched token!).
+                if terminated_on_match {
+                    session.pending_token = None;
+                    break;
+                }
+                if let Some(next_tok) = correction_or_bonus {
+                    if opts.stop_tokens.as_slice().contains(&next_tok) {
+                        stop_reason = StopReason::StopToken(next_tok);
+                        session.pending_token = None;
+                        break;
+                    }
+                    if eos_ids.contains(&next_tok) {
+                        stop_reason = StopReason::Eos;
+                        session.pending_token = None;
+                        break;
+                    }
+                    generated_tokens.push(next_tok);
+                    session.history.push_generated_id(next_tok, TokenKind::Text);
+                    session.pending_token = Some(next_tok);
+                    let piece_bytes = tok.decode_token_bytes(next_tok).unwrap_or_else(|| {
+                        tok.id_to_token(next_tok).unwrap_or("").as_bytes().to_vec()
+                    });
+                    if let Some(s) = stream_acc.push_bytes(&piece_bytes) {
+                        stop_reason = StopReason::StopString(s);
+                        break;
+                    }
+                    if generated_tokens.len() >= max_tok {
+                        stop_reason = StopReason::MaxTokens;
+                        break;
+                    }
+                    pending_anchor = Some(next_tok);
+                }
+            }
+        } else {
+            // Standard lockstep decode loop (uses capture-safe `try_run_lm_decode_fast` on CUDA!).
+            for step_idx in 0..opts.max_tokens {
+                if host.is_cancelled() {
+                    stop_reason = StopReason::Cancelled;
+                    break;
+                }
+                let next_tok = select_next_token(
+                    &mut next_logits,
+                    session.history.ids(),
+                    opts,
+                    &tok,
+                    &stream_acc.visible_text,
+                    session.rng_branch,
+                    u64::from(step_idx),
+                )?;
+
+                if opts.stop_tokens.as_slice().contains(&next_tok) {
+                    stop_reason = StopReason::StopToken(next_tok);
+                    break;
+                }
+                if eos_ids.contains(&next_tok) {
+                    stop_reason = StopReason::Eos;
+                    break;
+                }
+
+                generated_tokens.push(next_tok);
+                session.history.push_generated_id(next_tok, TokenKind::Text);
+                session.pending_token = Some(next_tok);
+                if ttft_us.is_none() {
+                    ttft_us = Some(gen_t0.elapsed().as_micros() as u64);
+                }
+
+                let piece_bytes = tok.decode_token_bytes(next_tok).unwrap_or_else(|| {
+                    tok.id_to_token(next_tok).unwrap_or("").as_bytes().to_vec()
+                });
+                let matched_stop = stream_acc.push_bytes(&piece_bytes);
+                if first_visible_text_us.is_none() && !stream_acc.visible_text.is_empty() {
+                    first_visible_text_us = Some(gen_t0.elapsed().as_micros() as u64);
+                }
+                if let Some(matched_stop) = matched_stop {
+                    stop_reason = StopReason::StopString(matched_stop);
+                    break;
+                }
+
+                if step_idx + 1 >= opts.max_tokens {
+                    stop_reason = StopReason::MaxTokens;
+                    break;
+                }
+                if host.is_cancelled() {
+                    stop_reason = StopReason::Cancelled;
+                    break;
+                }
+
+                let decode_cursor = session.consumed;
+                let decode_pos = *session
+                    .history
+                    .positions()
+                    .last()
+                    .unwrap_or(&(decode_cursor as i32));
+                let decode_t0 = Instant::now();
+                let fast_logits = try_run_lm_decode_fast(
+                    host,
+                    session,
+                    model,
+                    config_digest,
+                    next_tok,
+                    decode_pos,
+                    prompt_has_mrope,
+                    decode_cursor,
+                    &wrap_tensor,
+                )?;
+                next_logits = if let Some(fl) = fast_logits {
+                    fl
+                } else {
+                    let dec_pos_slice: Vec<i32> = if prompt_has_mrope {
+                        vec![decode_pos, decode_pos, decode_pos, 0]
+                    } else {
+                        vec![decode_pos]
+                    };
+                    run_lm_forward_step(
+                        host,
+                        session,
+                        model,
+                        config_digest,
+                        &[next_tok],
+                        &dec_pos_slice,
+                        prompt_has_mrope,
+                        decode_cursor,
+                        &[0],
+                        None,
+                        true,
+                        false,
+                        false,
+                        None,
+                        &wrap_tensor,
+                    )?
+                    .logits
+                    .ok_or_else(|| AuthorError::InvalidOp {
+                        op: "Request::generate".into(),
+                        detail: "decode step produced no logits".into(),
+                    })?
+                };
+                decode_us = decode_us.saturating_add(decode_t0.elapsed().as_micros() as u64);
+                decode_steps = decode_steps.saturating_add(1);
+                session.consumed = decode_cursor + 1;
+                session.pending_token = None;
+            }
         }
 
         let (text, parts, evs) = stream_acc.finish();
@@ -4389,11 +6959,8 @@ where
             decode_steps,
         });
 
-        // Publish materialized `C` prefix into `.reusable()` store BEFORE returning (never caches
-        // logits or unconsumed pending tokens!).
         publish_prefix_cache(host, session, model, config_digest)?;
 
-        // Never publish an incomplete/malformed structured JSON answer as valid!
         if !matches!(stop_reason, StopReason::Cancelled) {
             validate_final_grammar(opts.grammar.as_ref(), &text)?;
         }
@@ -4403,8 +6970,8 @@ where
                 prompt: prompt_count,
                 cached: cached_len as u32,
                 generated: generated_tokens.len() as u32,
-                drafted: 0,
-                accepted: 0,
+                drafted: drafted_total,
+                accepted: accepted_total,
             },
             tokens: generated_tokens,
             text,
