@@ -76,6 +76,7 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         | "cuda_backend::ggml_q8_0_embedding"
         | "cuda_backend::ggml_q4k_embedding" => (OpTag::Embedding, ANY),
         "cuda_backend::gather_rows" => (OpTag::GatherRows, ANY),
+        "cuda_backend::argmax" => (OpTag::Argmax, DENSE),
         "cuda_backend::rope_pos" => (OpTag::RopePos, DENSE),
         "cuda_backend::kv_attention" | "cuda_backend::kv_attention_causal" => {
             (OpTag::KvAttention, HALF)
@@ -1958,6 +1959,18 @@ fn check_operands(
             let mut expect = ins[0].shape.clone();
             expect[*axis] = ins[1].shape[0];
             shaped(outs[0], Some(&expect), ins[0].dtype, "gather_rows output")
+        }
+        OpKind::Argmax => {
+            arity(ins, outs, 1, 1)?;
+            ensure(
+                matches!(ins[0].dtype, DType::F32 | DType::Bf16 | DType::Fp16),
+                || format!("argmax input must be F32/BF16/FP16, got {}", ins[0].dtype),
+            )?;
+            ensure(
+                ins[0].numel().is_ok_and(|n| n > 0 && n <= i32::MAX as usize),
+                || format!("argmax input shape {:?} has invalid numel", ins[0].shape),
+            )?;
+            shaped(outs[0], Some(&[1]), DType::I32, "argmax output")
         }
         OpKind::RopePos {
             head_dim,

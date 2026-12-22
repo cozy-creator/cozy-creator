@@ -10,7 +10,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -436,6 +436,7 @@ pub struct AuthorSession {
     plan_cache_misses: u64,
     llm_prefix_cache: LlmPrefixCache,
     executed_kernels: BTreeSet<String>,
+    recorded_telemetry_plans: HashSet<(GraphFingerprint, ResidencyMode)>,
     peak_plan_vram_bytes: u64,
     reusable_cache: BoundedReusableCache,
     reusable_cache_hits: u64,
@@ -470,6 +471,7 @@ impl AuthorSession {
             plan_cache_misses: 0,
             llm_prefix_cache: LlmPrefixCache::new(DEFAULT_LLM_PREFIX_CACHE_MAX_ENTRIES),
             executed_kernels: BTreeSet::new(),
+            recorded_telemetry_plans: HashSet::new(),
             peak_plan_vram_bytes: 0,
             reusable_cache: BoundedReusableCache::new(
                 DEFAULT_REUSABLE_CACHE_MAX_ENTRIES,
@@ -541,6 +543,7 @@ impl AuthorSession {
     }
     pub fn clear_plan_cache(&mut self) {
         self.plan_cache.clear();
+        self.recorded_telemetry_plans.clear();
     }
     #[inline]
     pub fn reusable_cache_entries(&self) -> usize {
@@ -609,6 +612,7 @@ impl AuthorSession {
     /// Clear recorded executed kernel IDs (host telemetry helper).
     pub fn clear_executed_kernels(&mut self) {
         self.executed_kernels.clear();
+        self.recorded_telemetry_plans.clear();
     }
 
     /// Peak `CompiledPlan::peak_total_vram_bytes` observed across plans executed in this session.
@@ -620,9 +624,14 @@ impl AuthorSession {
     /// Reset peak planned VRAM telemetry (host telemetry helper).
     pub fn clear_peak_plan_vram_bytes(&mut self) {
         self.peak_plan_vram_bytes = 0;
+        self.recorded_telemetry_plans.clear();
     }
 
     fn record_plan_telemetry(&mut self, compiled: &CompiledForward, winning_mode: ResidencyMode) {
+        let key = (compiled.graph.fingerprint, winning_mode);
+        if !self.recorded_telemetry_plans.insert(key) {
+            return;
+        }
         if let Some(plan) = compiled
             .ladder
             .plans
@@ -762,6 +771,7 @@ impl AuthorSession {
         let (rev, digest) = (store.revision(), store.adapter_digest());
         if !same || rev != self.bound_store_revision {
             self.plan_cache.clear();
+            self.recorded_telemetry_plans.clear();
             self.clear_llm_prefix_cache();
         }
         if !same || rev != self.bound_store_revision || digest != self.bound_adapter_digest {
@@ -919,6 +929,28 @@ impl AuthorSession {
             step_down,
         };
         Ok((bound_out, receipt))
+    }
+
+    /// Zero-allocation warm CUDA Graph single-token decode fast path: replays the exact last
+    /// captured single-output plan directly without rebuilding `BTreeMap` bindings, re-cloning
+    /// `DeviceTensorId`s, or touching the LRU plan cache (`cr-445`).
+    pub(crate) fn try_replay_warm_decode_graph(
+        &mut self,
+        fingerprint: GraphFingerprint,
+        host_inputs: &[&[u8]],
+        direct_handles: &[&DeviceTensorId],
+    ) -> AuthorResult<Option<Vec<u8>>> {
+        if self.spec.is_cancelled() {
+            return Err(AuthorError::Cancelled);
+        }
+        self.sync_store_if_mutated();
+        let out = self
+            .backend
+            .try_replay_warm_decode_graph(fingerprint, host_inputs, direct_handles)?;
+        if out.is_some() {
+            self.plan_cache_hits = self.plan_cache_hits.saturating_add(1);
+        }
+        Ok(out)
     }
 }
 

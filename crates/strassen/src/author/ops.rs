@@ -1452,6 +1452,10 @@ impl<'g> Ops<'g> {
     ) -> AuthorResult<Value<'g>> {
         self.net.gather_rows(x, indices, axis)
     }
+    /// Device-side greedy argmax over 1-row float logits -> `[1]` `I32` token ID (`cr-445`).
+    pub(crate) fn argmax(&self, x: Value<'g>) -> AuthorResult<Value<'g>> {
+        self.net.argmax(x)
+    }
     /// Position-indexed RoPE / NeoX (`inputs = [x, pos]`, `f0fb08ccc` §4/§5).
     pub fn rope_pos(
         &self,
