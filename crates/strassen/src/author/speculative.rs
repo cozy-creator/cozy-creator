@@ -1058,16 +1058,17 @@ impl ShiftedOwnKvState {
 
         // Open coupled tentative rounds on every recurrent layer (rollback any opened if one fails).
         let mut opened = 0usize;
-        for layer in &mut self.recurrent_layers {
-            match layer.begin_round() {
+        for idx in 0..self.recurrent_layers.len() {
+            match self.recurrent_layers[idx].begin_round() {
                 Ok(c) if c == self.consumed_rows => opened += 1,
                 Ok(c) => {
+                    let layer_idx = self.recurrent_layers[idx].layer_idx;
                     for prev in &mut self.recurrent_layers[..opened] {
                         let _ = prev.abort_round();
                     }
                     return Err(SpeculativeError::InvalidConfig(format!(
-                        "recurrent layer {} cursor {c} != session consumed_rows {}",
-                        layer.layer_idx, self.consumed_rows
+                        "recurrent layer {layer_idx} cursor {c} != session consumed_rows {}",
+                        self.consumed_rows
                     )));
                 }
                 Err(err) => {

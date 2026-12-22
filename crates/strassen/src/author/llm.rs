@@ -3779,7 +3779,14 @@ fn concat_device_rows_axis0(
         op: "llm::concat_device_rows_axis0".into(),
         detail: "concat graph produced 0 outputs".into(),
     })?;
-    Ok((rec.0, rec.1))
+    let out_desc = graph
+        .value_desc(graph.outputs[0])
+        .cloned()
+        .ok_or_else(|| AuthorError::InvalidOp {
+            op: "llm::concat_device_rows_axis0".into(),
+            detail: "missing concat output descriptor".into(),
+        })?;
+    Ok((rec.0, out_desc))
 }
 
 fn video_frame_to_rgb8(ht: &HostTensor) -> AuthorResult<(Vec<u8>, usize, usize)> {
@@ -4054,12 +4061,26 @@ fn encode_media_spans_on_device(
             });
         }
         let p_rec = vis_outs.remove(0);
-        primary_parts.push((p_rec.0, p_rec.1));
-        for (dst_layer, ds_rec) in ds_targets.into_iter().zip(vis_outs.into_iter()) {
+        let p_desc = vis_graph
+            .value_desc(vis_graph.outputs[0])
+            .cloned()
+            .ok_or_else(|| AuthorError::InvalidOp {
+                op: "llm::encode_media_spans_on_device".into(),
+                detail: "missing primary vision output descriptor".into(),
+            })?;
+        primary_parts.push((p_rec.0, p_desc));
+        for (idx, (dst_layer, ds_rec)) in ds_targets.into_iter().zip(vis_outs.into_iter()).enumerate() {
+            let ds_desc = vis_graph
+                .value_desc(vis_graph.outputs[1 + idx])
+                .cloned()
+                .ok_or_else(|| AuthorError::InvalidOp {
+                    op: "llm::encode_media_spans_on_device".into(),
+                    detail: "missing deepstack vision output descriptor".into(),
+                })?;
             ds_parts
                 .entry(dst_layer)
                 .or_default()
-                .push((ds_rec.0, ds_rec.1));
+                .push((ds_rec.0, ds_desc));
         }
     }
 

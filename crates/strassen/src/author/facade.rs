@@ -4585,7 +4585,7 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn is_cuda_host(&self) -> bool {
-        self.session.target().is_cuda()
+        self.session.target().is_cuda
     }
 
     fn is_handle_unaliased(&self, handle_id: u64, max_refs: usize) -> bool {

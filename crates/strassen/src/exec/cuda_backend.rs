@@ -76,7 +76,7 @@ use crate::cuda_ffi::{
     SyncEvent,
 };
 use crate::exec::delta_net::{
-    DeltaNetBatchInputs, DeltaNetSpec, RowMask, delta_net_step_f32, stable_softplus_f32,
+    DeltaNetBatchInputs, DeltaNetSpec, RowMask, delta_net_forward_f32, stable_softplus_f32,
 };
 #[cfg(feature = "cuda")]
 use crate::exec::delta_net::DeltaNetCudaPlan;
@@ -3012,7 +3012,8 @@ impl ExecBackend for LiveExecBackend {
             const SCALAR_STAGING_CAP: usize = 64 * 1024;
             if len > 0 && len <= 4096 {
                 if state.scalar_staging.is_none()
-                    && let Ok(pinned) = cuda.driver_arc().alloc_pinned_host_zeroed(SCALAR_STAGING_CAP)
+                    && let Ok(pinned) =
+                        PinnedHostBuf::alloc_zeroed(cuda.driver_arc(), SCALAR_STAGING_CAP)
                 {
                     state.scalar_staging = Some(pinned);
                 }
@@ -9906,7 +9907,7 @@ impl LiveExecBackend {
                         .map_err(|e| map_strassen_err(&node.name, 0, e))?;
                     zp
                 };
-                let spec = DeltaNetSpec::new(*num_k_heads, *num_v_heads, *head_dim).map_err(|e| {
+                let spec = DeltaNetSpec::new(*num_k_heads, *num_v_heads, *head_dim, 1).map_err(|e| {
                     ExecError::Backend {
                         context: node.name.clone(),
                         detail: e.to_string(),
@@ -14974,7 +14975,7 @@ impl LiveExecBackend {
                 } else {
                     vec![0.0_f32; state_numel]
                 };
-                let spec = DeltaNetSpec::new(*num_k_heads, *num_v_heads, *head_dim).map_err(|e| {
+                let spec = DeltaNetSpec::new(*num_k_heads, *num_v_heads, *head_dim, 1).map_err(|e| {
                     ExecError::Backend {
                         context: node.name.clone(),
                         detail: e.to_string(),
@@ -14984,19 +14985,16 @@ impl LiveExecBackend {
                     q: &q_vec,
                     k: &k_vec,
                     v: &v_vec,
-                    gate: &g_vec,
+                    g: &g_vec,
                     beta: &b_vec,
                     bucket_rows: seq,
+                    mask: RowMask::ValidPrefix(valid_rows),
                 };
-                let y_vec = delta_net_step_f32(
-                    &spec,
-                    &mut state_vec,
-                    &batch_in,
-                    RowMask::ValidPrefix(valid_rows),
-                )
-                .map_err(|e| ExecError::Backend {
-                    context: node.name.clone(),
-                    detail: e.to_string(),
+                let y_vec = delta_net_forward_f32(&mut state_vec, &spec, &batch_in).map_err(|e| {
+                    ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: e.to_string(),
+                    }
                 })?;
                 let y_off = output_slices[0].1.offset as usize;
                 for (i, &val) in y_vec.iter().enumerate() {
