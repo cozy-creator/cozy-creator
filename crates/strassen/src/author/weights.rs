@@ -25,9 +25,9 @@ use crate::author::host_tensor::HostTensor;
 use crate::author::net::{AuthorError, AuthorResult, WeightMeta, WeightResolver, WeightSlot};
 use crate::author::pipeline::{decode_f32_slice, encode_f32_slice};
 use crate::exec::adapter_cache::{
-    BakedWeightCache, BakedWeightKey, DenseWeightSpec, EngineDenseLoraGpuBaker,
-    bake_int8_convrot_weight_bytes, bake_weight_bytes, compute_adapter_stack_digest,
-    next_source_instance_id,
+    BakedWeightCache, BakedWeightKey, DenseWeightSpec, EngineDenseLoraGpuBaker, NVFP4_BLOCK,
+    bake_fp8_rowwise_weight_bytes, bake_int8_convrot_weight_bytes, bake_nvfp4_weight_bytes,
+    bake_weight_bytes, compute_adapter_stack_digest, next_source_instance_id,
 };
 #[cfg(feature = "cuda")]
 use crate::exec::adapter_cache::{
@@ -501,6 +501,36 @@ pub fn apply_adapter_overlay_bytes(
         .map(|(b, _)| b)
         .map_err(AuthorError::Exec);
     }
+    if encoding == WeightEncoding::Fp8 {
+        if !is_lora_bakeable_encoding(encoding, Some(&[out_f, in_f]), base_bytes.len() as u64) {
+            return Err(AuthorError::InvalidOp {
+                op: format!("adapter_overlay({module_key})"),
+                detail: format!(
+                    "fp8.rowwise LoRA overlay requires non-zero shape and canonical packed byte length (got [{out_f}, {in_f}], {} B)",
+                    base_bytes.len()
+                ),
+            });
+        }
+        return bake_fp8_rowwise_weight_bytes(
+            loras, module_key, base_bytes, out_f, in_f, None, None,
+        )
+        .map(|(b, _)| b)
+        .map_err(AuthorError::Exec);
+    }
+    if encoding == WeightEncoding::NvFp4 {
+        if !is_lora_bakeable_encoding(encoding, Some(&[out_f, in_f]), base_bytes.len() as u64) {
+            return Err(AuthorError::InvalidOp {
+                op: format!("adapter_overlay({module_key})"),
+                detail: format!(
+                    "nvfp4 LoRA overlay requires in_features % {NVFP4_BLOCK} == 0 and canonical packed byte length (got [{out_f}, {in_f}], {} B)",
+                    base_bytes.len()
+                ),
+            });
+        }
+        return bake_nvfp4_weight_bytes(loras, module_key, base_bytes, out_f, in_f, None, None)
+            .map(|(b, _)| b)
+            .map_err(AuthorError::Exec);
+    }
     if !is_dense_encoding(encoding) {
         return Err(AuthorError::InvalidOp {
             op: format!("adapter_overlay({module_key})"),
@@ -544,16 +574,30 @@ fn is_lora_bakeable_encoding(
     if is_dense_encoding(encoding) {
         return true;
     }
-    if encoding == WeightEncoding::Int8
-        && let Some(&[n, k]) = shape
-        && n > 0
-        && k > 0
-        && k.is_multiple_of(INT8_ROTATION as usize)
-        && let Some(layout) = WeightEncoding::Int8.quant_layout(&[n, k])
-    {
-        return layout.bytes == bytes;
+    let Some(&[n, k]) = shape else {
+        return false;
+    };
+    if n == 0 || k == 0 {
+        return false;
     }
-    false
+    match encoding {
+        WeightEncoding::Int8 => {
+            k.is_multiple_of(INT8_ROTATION as usize)
+                && WeightEncoding::Int8
+                    .quant_layout(&[n, k])
+                    .is_some_and(|layout| layout.bytes == bytes)
+        }
+        WeightEncoding::Fp8 => WeightEncoding::Fp8
+            .quant_layout(&[n, k])
+            .is_some_and(|layout| layout.bytes == bytes),
+        WeightEncoding::NvFp4 => {
+            k.is_multiple_of(NVFP4_BLOCK)
+                && WeightEncoding::NvFp4
+                    .quant_layout(&[n, k])
+                    .is_some_and(|layout| layout.bytes == bytes)
+        }
+        _ => false,
+    }
 }
 
 /// Filter `adapters` down to an optional `ops.slot_with(role, &set)` subset (`A11`).
@@ -769,19 +813,46 @@ fn validate_overlay(st: &StoreState, overlay: &AdapterOverlay) -> AuthorResult<(
             }));
         }
         #[cfg(feature = "cuda")]
-        if is_cuda_bake
-            && entry.meta.encoding == WeightEncoding::Int8
-            && let Some(eng) = st.bake_engine.as_deref()
-            && eng
-                .cuda_inner()
-                .is_ok_and(|c| !c.ops().has_lora_bake_int8_convrot())
-        {
-            return Err(AuthorError::Exec(ExecError::Unsupported {
-                context: format!("CheckpointWeightStore::set_adapters({slot}:{key})"),
-                detail: format!(
-                    "loaded CUDA kernel sidecar does not export lora_bake_int8_hadamard for '{slot}:{key}'"
-                ),
-            }));
+        if is_cuda_bake && let Some(eng) = st.bake_engine.as_deref() {
+            match entry.meta.encoding {
+                WeightEncoding::Int8
+                    if eng
+                        .cuda_inner()
+                        .is_ok_and(|c| !c.ops().has_lora_bake_int8_convrot()) =>
+                {
+                    return Err(AuthorError::Exec(ExecError::Unsupported {
+                        context: format!("CheckpointWeightStore::set_adapters({slot}:{key})"),
+                        detail: format!(
+                            "loaded CUDA kernel sidecar does not export lora_bake_int8_hadamard for '{slot}:{key}'"
+                        ),
+                    }));
+                }
+                WeightEncoding::Fp8
+                    if eng
+                        .cuda_inner()
+                        .is_ok_and(|c| !c.ops().has_lora_bake_fp8_rowwise()) =>
+                {
+                    return Err(AuthorError::Exec(ExecError::Unsupported {
+                        context: format!("CheckpointWeightStore::set_adapters({slot}:{key})"),
+                        detail: format!(
+                            "loaded CUDA kernel sidecar does not export lora_bake_fp8_rowwise for '{slot}:{key}'"
+                        ),
+                    }));
+                }
+                WeightEncoding::NvFp4
+                    if eng
+                        .cuda_inner()
+                        .is_ok_and(|c| !c.ops().has_lora_bake_nvfp4()) =>
+                {
+                    return Err(AuthorError::Exec(ExecError::Unsupported {
+                        context: format!("CheckpointWeightStore::set_adapters({slot}:{key})"),
+                        detail: format!(
+                            "loaded CUDA kernel sidecar does not export lora_bake_nvfp4 for '{slot}:{key}'"
+                        ),
+                    }));
+                }
+                _ => {}
+            }
         }
         if let Some(ref shape) = entry.meta.shape {
             for d in &deltas {
@@ -1862,11 +1933,19 @@ impl CheckpointWeightStore {
                                         max_scratch_req.raw_bytes.max(raw_b);
                                 }
                             }
-                            WeightEncoding::Int8 => {
+                            WeightEncoding::Int8 | WeightEncoding::Fp8 => {
                                 let packed_b = usize::try_from(entry.meta.bytes).unwrap_or(0);
                                 max_scratch_req.raw_bytes = max_scratch_req.raw_bytes.max(packed_b);
                                 max_scratch_req.dst_packed_bytes =
                                     max_scratch_req.dst_packed_bytes.max(packed_b);
+                            }
+                            WeightEncoding::NvFp4 => {
+                                let packed_b = usize::try_from(entry.meta.bytes).unwrap_or(0);
+                                max_scratch_req.raw_bytes = max_scratch_req.raw_bytes.max(packed_b);
+                                max_scratch_req.dst_packed_bytes =
+                                    max_scratch_req.dst_packed_bytes.max(packed_b);
+                                max_scratch_req.amax_scratch_bytes =
+                                    max_scratch_req.amax_scratch_bytes.max(256);
                             }
                             _ => {}
                         }

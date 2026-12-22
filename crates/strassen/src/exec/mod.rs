@@ -26,8 +26,11 @@ pub mod ulysses;
 pub use adapter_cache::{
     BakedWeightCache, BakedWeightCacheStats, BakedWeightKey, DEFAULT_BAKED_WEIGHT_CACHE_BYTES,
     DenseLoraGpuBakeHook, DenseWeightSpec, EngineDenseLoraGpuBaker, bake_dense_weight_bytes,
-    bake_int8_convrot_weight_bytes, bake_weight_bytes, compute_adapter_stack_digest,
-    compute_lora_set_digest, next_source_instance_id,
+    bake_fp8_rowwise_weight_bytes, bake_int8_convrot_weight_bytes, bake_nvfp4_weight_bytes,
+    bake_weight_bytes, compute_adapter_stack_digest, compute_lora_set_digest,
+    decode_fp8_rowwise_packed, decode_int8_convrot_packed, decode_nvfp4_packed,
+    encode_fp8_rowwise_packed, encode_int8_convrot_packed, encode_nvfp4_packed,
+    next_source_instance_id,
 };
 pub use cancel::with_request_cancellation;
 pub use check::{AliasHazard, CheckError, CheckReceipt, verify_schedule};
