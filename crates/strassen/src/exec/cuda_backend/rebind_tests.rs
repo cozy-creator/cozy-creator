@@ -131,7 +131,7 @@ fn rebind_invalidates_staged_offsets_but_reuses_the_ring() {
         WeightRef::new("model", "projection.weight", 4, WeightEncoding::F32),
         WeightRef::new("model", "projection.bias", 4, WeightEncoding::F32),
     ];
-    let cap = usize::try_from(staged_weights_bytes(&weights)).unwrap();
+    let cap = usize::try_from(staged_weights_bytes(&weights).unwrap()).unwrap();
     backend.cpu_staged.insert(
         slot.slot,
         CpuStagedSlot {
