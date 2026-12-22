@@ -2059,6 +2059,7 @@ mod tests {
             attn_policy: AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Fast, SmArch::Sm120),
             outlier_key_blocks: vec![false; 3],
             sequence_parallel: true,
+            ff_stripes: 1,
         };
         let g = Ops::record(
             &[

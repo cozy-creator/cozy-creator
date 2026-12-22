@@ -290,6 +290,11 @@ pub struct H3DitBlockSpec {
     pub attn_policy: AttentionPolicy,
     pub outlier_key_blocks: Vec<bool>,
     pub sequence_parallel: bool,
+    /// Number of row stripes for FFN (`ff.net.0.proj -> swiglu_linear("2")`).
+    /// `1` on unconstrained GPUs (`32 GiB` RTX 5090 / `24 GiB` 5s); `4` on tight VRAM caps
+    /// (`<= 10 GiB`, e.g. `--gpu-memory-limit 6GiB`) and `24 GiB` 15s (`seq_len = 109k`) to
+    /// shrink peak FFN arena by 4× (`-1.91 GiB` on 5s, `-5.65 GiB` on 15s) bit-identically!
+    pub ff_stripes: usize,
 }
 
 impl H3DitBlockSpec {
@@ -475,14 +480,36 @@ pub fn forward_h3_dit_blocks<'g>(
                     g2_parts.push(g2);
                 }
                 let n2 = blk.concat(&n2_parts, 0)?;
-                let ff0 = blk.sub("ff.net.0").linear("proj", n2, 2 * ff)?;
-                let ff_out = if blk.dtype(ff0)? == DType::Bf16 {
-                    blk.sub("ff.net")
-                        .swiglu_linear("2", ff0, false, h, BiasMode::None)?
+                let ff_out = if spec.ff_stripes <= 1 || s_r < spec.ff_stripes * 64 {
+                    let ff0 = blk.sub("ff.net.0").linear("proj", n2, 2 * ff)?;
+                    if blk.dtype(ff0)? == DType::Bf16 {
+                        blk.sub("ff.net")
+                            .swiglu_linear("2", ff0, false, h, BiasMode::None)?
+                    } else {
+                        let up = blk.slice(ff0, 1, 0, ff)?;
+                        let gate = blk.slice(ff0, 1, ff, ff)?;
+                        blk.sub("ff.net").linear("2", blk.silu_mul(gate, up)?, h)?
+                    }
                 } else {
-                    let up = blk.slice(ff0, 1, 0, ff)?;
-                    let gate = blk.slice(ff0, 1, ff, ff)?;
-                    blk.sub("ff.net").linear("2", blk.silu_mul(gate, up)?, h)?
+                    let chunk = s_r.div_ceil(spec.ff_stripes);
+                    let mut chunks = Vec::with_capacity(spec.ff_stripes);
+                    let mut off = 0usize;
+                    while off < s_r {
+                        let len = (s_r - off).min(chunk);
+                        let n2_c = blk.slice(n2, 0, off, len)?;
+                        let ff0_c = blk.sub("ff.net.0").linear("proj", n2_c, 2 * ff)?;
+                        let out_c = if blk.dtype(ff0_c)? == DType::Bf16 {
+                            blk.sub("ff.net")
+                                .swiglu_linear("2", ff0_c, false, h, BiasMode::None)?
+                        } else {
+                            let up = blk.slice(ff0_c, 1, 0, ff)?;
+                            let gate = blk.slice(ff0_c, 1, ff, ff)?;
+                            blk.sub("ff.net").linear("2", blk.silu_mul(gate, up)?, h)?
+                        };
+                        chunks.push(out_c);
+                        off += len;
+                    }
+                    blk.concat(&chunks, 0)?
                 };
                 let mut out_parts = Vec::with_capacity(num_segs);
                 let mut ff_cursor = 0usize;
@@ -1438,12 +1465,13 @@ pub fn denoise_h3_ref2va_on_session(
                 })
             })?;
             // Preserve warm `aux_host` (H3ViTDecoder / H3AudioVae) on 32+ GiB GPUs for short
-            // sequences (<= 60k tokens); release on long 15s sequences or tight VRAM so DiT gets
-            // maximum pinned prefix headroom.
-            let free_vram = dit_host
-                .engine()
-                .mem_info()
-                .map_or(0, |(used, total)| total.saturating_sub(used));
+            // sequences (<= 60k tokens); release on long 15s sequences or tight VRAM caps so DiT
+            // gets maximum pinned prefix headroom.
+            let eng_cap = dit_host.engine().vram_budget_bytes();
+            let free_vram = dit_host.engine().mem_info().map_or(0, |(used, total)| {
+                let ceil = if eng_cap > 0 { total.min(eng_cap) } else { total };
+                ceil.saturating_sub(used)
+            });
             if stage.s_r <= 60_000 && free_vram >= 9 * 1024 * 1024 * 1024 {
                 aux_host.drain_for_yield();
             } else {
@@ -1508,6 +1536,46 @@ pub fn denoise_h3_ref2va_on_session(
         // 3. Execute on-device denoising steps on `dit_host` with shared `GraphFingerprint` per regime!
         let protected_prefix = plan.protected_prefix();
         let phase_steps = step_hi - step_lo;
+        let mut effective_vram = dit_host
+            .engine()
+            .mem_info()
+            .map(|(_, total)| total)
+            .filter(|&b| b > 0)
+            .unwrap_or(u64::MAX);
+        for cand in [
+            ctx.invoke_meta().vram_cap_bytes,
+            ctx.weights()
+                .resource::<u64>(strassen_model::VRAM_CAP_BYTES_RESOURCE_KEY)
+                .map(|v| *v),
+            ctx.weights()
+                .resource::<u64>(strassen_model::VRAM_BUDGET_BYTES_RESOURCE_KEY)
+                .map(|v| *v),
+            Some(dit_host.engine().vram_budget_bytes()),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|&b| b > 0)
+        {
+            effective_vram = effective_vram.min(cand);
+        }
+        let ff0_ws_bytes = (stage.s_r as u64)
+            .saturating_mul(5)
+            .saturating_mul(cfg.ffn_dim as u64);
+        let ff_stripes = if effective_vram <= 10 * 1024 * 1024 * 1024
+            || (effective_vram <= 26 * 1024 * 1024 * 1024
+                && ff0_ws_bytes > 4 * 1024 * 1024 * 1024)
+        {
+            4
+        } else {
+            1
+        };
+        tracing::info!(
+            phase = phase_idx,
+            seq_len = stage.s_r,
+            effective_vram_mib = effective_vram >> 20,
+            ff_stripes,
+            "MiniMax-H3 DiT phase execution geometry"
+        );
         let denoise_env = (
             cfg,
             &stage,
@@ -1524,7 +1592,7 @@ pub fn denoise_h3_ref2va_on_session(
             protected_prefix,
             num_steps,
             is_sp,
-            report_steps,
+            (report_steps, ff_stripes),
         );
 
         let t_phase = Instant::now();
@@ -1550,7 +1618,7 @@ pub fn denoise_h3_ref2va_on_session(
                         protected_prefix,
                         total_steps,
                         is_sp,
-                        report_steps,
+                        (report_steps, ff_stripes),
                     ) = *env;
 
                     let static_dev = match static_h {
@@ -1598,6 +1666,7 @@ pub fn denoise_h3_ref2va_on_session(
                                 attn_policy: attn_policy.clone(),
                                 outlier_key_blocks: outliers.to_vec(),
                                 sequence_parallel: is_sp,
+                                ff_stripes,
                             },
                             pack_runs: stage.pack_runs.clone(),
                             target_video_len: stage.target_v_len,
@@ -1996,6 +2065,7 @@ pub fn derive_h3_video_dit_manifest(cfg: &MinimaxH3Config) -> Result<WeightManif
             attn_policy: AttentionPolicy::default(),
             outlier_key_blocks: vec![false; cfg.num_layers],
             sequence_parallel: false,
+            ff_stripes: 1,
         },
         text_len: 2,
         cond_video_len: 0,

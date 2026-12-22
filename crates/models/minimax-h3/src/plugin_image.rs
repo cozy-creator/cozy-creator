@@ -775,6 +775,7 @@ impl MinimaxH3ImagePlugin {
                                 attn_policy: attn_policy.clone(),
                                 outlier_key_blocks: outliers.clone(),
                                 sequence_parallel: false,
+                                ff_stripes: 1,
                             };
                             let hd_ref = head_devs.get(step_idx).map(|(w, b)| (w, b));
                             let step_inputs = (

@@ -775,12 +775,6 @@ impl HostAuthorSession {
         self
     }
 
-    /// Snapshot live backend residency, DMA, and CUDA Graph / Graphlet telemetry.
-    #[inline]
-    pub fn backend_stats(&self) -> &strassen::exec::LiveBackendStats {
-        self.session.backend().stats()
-    }
-
     /// Borrow the underlying [`CheckpointWeightStore`].
     #[inline]
     pub fn store(&self) -> &Arc<CheckpointWeightStore> {

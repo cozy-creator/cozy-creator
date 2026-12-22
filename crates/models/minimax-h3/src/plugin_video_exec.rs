@@ -1878,6 +1878,14 @@ fn encode_audio_condition_on_session(
     Ok(normalize_and_pack_stereo_audio_latents(cfg, &raw_2ct, ticks))
 }
 
+fn effective_free_vram_bytes(engine: &Engine) -> u64 {
+    let cap = engine.vram_budget_bytes();
+    engine.mem_info().map_or(0, |(used, total)| {
+        let ceiling = if cap > 0 { total.min(cap) } else { total };
+        ceiling.saturating_sub(used)
+    })
+}
+
 fn decode_audio_stereo_on_session(
     aux_host: &mut HostAuthorSession,
     ctx: &mut RunCtx<'_>,
@@ -1910,10 +1918,7 @@ fn decode_audio_stereo_on_session(
             req.readback(&out_dev).await?.to_f32()
         })
     })?;
-    let free_after_audio = aux_host
-        .engine()
-        .mem_info()
-        .map_or(0, |(used, total)| total.saturating_sub(used));
+    let free_after_audio = effective_free_vram_bytes(aux_host.engine());
     if free_after_audio >= 6 * 1024 * 1024 * 1024 {
         aux_host.drain_for_yield();
     } else {
@@ -1944,11 +1949,7 @@ fn decode_h3_video_with_canonical_tiling_and_oom_retry<S: Send>(
     let pix_h = latent_shape[3].saturating_mul(dec_cfg.patch_size_s.max(1));
     let pix_w = latent_shape[4].saturating_mul(dec_cfg.patch_size_s.max(1));
 
-    let query_free = || -> u64 {
-        engine
-            .mem_info()
-            .map_or(0, |(used, total)| total.saturating_sub(used))
-    };
+    let query_free = || -> u64 { effective_free_vram_bytes(&engine) };
     let mut free_vram = query_free();
     let plan = select_h3_video_decode_tiling(&dec_cfg, pix_h, pix_w, free_vram);
     let needed_bytes =
@@ -2021,10 +2022,7 @@ fn decode_h3_video_with_canonical_tiling_and_oom_retry<S: Send>(
                 })
             })
         });
-        let free_after_vae = aux
-            .engine()
-            .mem_info()
-            .map_or(0, |(used, total)| total.saturating_sub(used));
+        let free_after_vae = effective_free_vram_bytes(aux.engine());
         if free_after_vae >= 6 * 1024 * 1024 * 1024 {
             aux.drain_for_yield();
         } else {
@@ -4081,10 +4079,7 @@ fn run_latent_resizer_pass_on_session(
             req.readback(&y_dev).await
         })
     })?;
-    let free_after_audio = aux_host
-        .engine()
-        .mem_info()
-        .map_or(0, |(used, total)| total.saturating_sub(used));
+    let free_after_audio = effective_free_vram_bytes(aux_host.engine());
     if free_after_audio >= 6 * 1024 * 1024 * 1024 {
         aux_host.drain_for_yield();
     } else {
