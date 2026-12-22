@@ -918,43 +918,6 @@ impl CheckpointWeightStore {
             .clone()
     }
 
-    /// Atomically replace the entire named adapter stack after validating every overlay against
-    /// every mounted weight (`AUDIT.md` #4: zero partial mutation on failure).
-    pub fn set_adapter_stack(&self, stack: Vec<(String, AdapterOverlay)>) -> AuthorResult<u64> {
-        let mut new_stack = Vec::with_capacity(stack.len());
-        {
-            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
-            for (name, overlay) in stack {
-                if overlay.is_empty() {
-                    continue;
-                }
-                validate_overlay_against_store(&st, &overlay)?;
-                new_stack.push((name, overlay));
-            }
-        }
-        let new_digest = stack_digest(&new_stack);
-        let new_digest_256 = stack_digest_256(&new_stack);
-        let old = {
-            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
-            let prev = std::mem::replace(&mut st.adapters, new_stack);
-            let prev_256 = std::mem::replace(&mut st.adapter_digest_256, new_digest_256);
-            st.prepared_streaming_window = None;
-            (prev, prev_256)
-        };
-        let prev_digest = self.adapter_digest.swap(new_digest, Ordering::AcqRel);
-        if prev_digest != new_digest {
-            self.lora_epoch.fetch_add(1, Ordering::AcqRel);
-        }
-        if let Err(err) = self.prebake_all_if_fit() {
-            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
-            st.adapters = old.0;
-            st.adapter_digest_256 = old.1;
-            self.adapter_digest.store(prev_digest, Ordering::Release);
-            return Err(err);
-        }
-        Ok(new_digest)
-    }
-
     pub fn with_strict_slots(mut self, strict: bool) -> Self {
         self.strict_slots = strict;
         self

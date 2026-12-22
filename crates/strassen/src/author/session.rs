@@ -458,28 +458,6 @@ impl BoundedReusableCache {
         self.lru.clear();
         self.current_bytes = 0;
     }
-
-    /// Evict ONLY compiled plans whose `used_slots` intersect `changed_slots` (`AUDIT.md` #3:
-    /// mounting a VAE or vocoder must not invalidate an unchanged DiT plan!).
-    fn invalidate_slots(&mut self, changed_slots: &BTreeSet<String>) {
-        if changed_slots.is_empty() {
-            return;
-        }
-        let keys_to_remove: Vec<ExecutableKey> = self
-            .entries
-            .iter()
-            .filter_map(|(k, (compiled, _, _))| {
-                compiled
-                    .used_slots
-                    .iter()
-                    .any(|s| changed_slots.contains(s))
-                    .then_some(*k)
-            })
-            .collect();
-        for k in keys_to_remove {
-            self.remove_key(&k);
-        }
-    }
 }
 
 /// Worker/host-owned execution session backing [`ComputeHost`] and [`crate::author::Request`].

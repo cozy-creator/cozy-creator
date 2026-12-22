@@ -588,18 +588,18 @@ impl Calls {
             .ok_or(("child_call_refused", "machine is stopping".into()))?;
         let (application, entrypoint, files, expected_schema_hash) =
             parent.callable(&call.module, &call.export)?;
-        if !call.schema_hash.is_empty()
-            && let Some(expected) = expected_schema_hash.as_deref()
-            && !expected.is_empty()
-            && call.schema_hash != expected
-        {
-            return Err((
-                "schema_mismatch",
-                format!(
-                    "{}.{}: caller schema_hash {} does not match callee schema_hash {expected}",
-                    call.module, call.export, call.schema_hash
-                ),
-            ));
+        if !call.schema_hash.is_empty() {
+            if let Some(expected) = expected_schema_hash.as_deref() {
+                if !expected.is_empty() && call.schema_hash != expected {
+                    return Err((
+                        "schema_mismatch",
+                        format!(
+                            "{}.{}: caller schema_hash {} does not match callee schema_hash {expected}",
+                            call.module, call.export, call.schema_hash
+                        ),
+                    ));
+                }
+            }
         }
         let callable = (call.module.clone(), call.export.clone());
         if parent.pure && !parent.pure_callables.contains(&callable) {
