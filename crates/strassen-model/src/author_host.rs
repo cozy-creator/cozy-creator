@@ -603,6 +603,7 @@ impl HostAuthorSession {
             default_slot: WeightSlot::DEFAULT.to_owned(),
             text_encoder_roles,
             custom_text_roles: BTreeMap::new(),
+            native_text_encoders: BTreeMap::new(),
             slot_configs: BTreeMap::new(),
             tokenizers: BTreeMap::new(),
             declared_roles: BTreeSet::new(),

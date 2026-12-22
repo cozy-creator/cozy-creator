@@ -39,8 +39,8 @@ use strassen_media::fit::SizeRule;
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8};
 use strassen_model::diffusion::{
     STAGE_DECODING, STAGE_DENOISING, STAGE_ENCODING_PROMPT, STAGE_LOADING_TEXT_ENCODER,
-    SupportedPolicies, detect_component_quant_lane, planar_f32_neg1_pos1_to_rgba8,
-    rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1,
+    SupportedPolicies, detect_component_quant_lane, planar_bf16_neg1_pos1_to_rgba8,
+    planar_f32_neg1_pos1_to_rgba8, rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1,
 };
 use strassen_model::media::probe_staged_image_dims;
 use strassen_model::output::{ImageTaps, emit_rgba8_image_with_taps};
@@ -75,49 +75,24 @@ const VAE_SLOT: &str = "vae";
 const TE_SLOT: &str = "text_encoder";
 
 #[derive(Debug, Clone)]
-struct PreparedReference {
-    key: String,
-    media: StagedMedia,
-    is_edit: bool,
-    placement_box: Option<[f64; 4]>,
-}
+struct PreparedReference { key: String, media: StagedMedia, is_edit: bool, placement_box: Option<[f64; 4]> }
 
 #[derive(Debug, Clone)]
 struct NormalizedFlux3Request {
-    entrypoint: String,
-    prompt_text: String,
-    negative_prompt: String,
-    width: u32,
-    height: u32,
-    aspect_ratio: Option<String>,
-    megapixels: Option<f64>,
-    explicit_dimensions: bool,
-    steps: usize,
-    guidance_scale: f32,
-    seed: u64,
-    num_images: u32,
-    turbo: bool,
-    upscale: bool,
-    denoise: f64,
-    prompt_drafting: bool,
-    has_edit_target: bool,
-    references: Vec<PreparedReference>,
-    init_image: Option<StagedMedia>,
-    regions: Vec<Flux3Region>,
-    output_format: ImageFormat,
-    adjustments: Vec<Value>,
+    entrypoint: String, prompt_text: String, negative_prompt: String,
+    width: u32, height: u32, aspect_ratio: Option<String>, megapixels: Option<f64>,
+    explicit_dimensions: bool, steps: usize, guidance_scale: f32, seed: u64, num_images: u32,
+    turbo: bool, upscale: bool, denoise: f64, prompt_drafting: bool, has_edit_target: bool,
+    references: Vec<PreparedReference>, init_image: Option<StagedMedia>, regions: Vec<Flux3Region>,
+    output_format: ImageFormat, adjustments: Vec<Value>,
 }
 
 impl NormalizedFlux3Request {
-    fn has_placed_references(&self) -> bool {
-        self.references.iter().any(|r| r.placement_box.is_some())
-    }
-
+    fn has_placed_references(&self) -> bool { self.references.iter().any(|r| r.placement_box.is_some()) }
     fn effective_prompt(&self) -> String {
-        let boxes: Vec<Option<[f64; 4]>> = self.references.iter().map(|r| r.placement_box).collect();
+        let boxes: Vec<_> = self.references.iter().map(|r| r.placement_box).collect();
         resolve_flux3_effective_prompt(&self.prompt_text, &boxes, !self.references.is_empty(), &self.regions)
     }
-
     fn conditioning_ref_count(&self) -> u32 {
         (self.references.len() + usize::from(self.upscale && self.references.is_empty() && self.init_image.is_some())) as u32
     }
@@ -127,30 +102,20 @@ fn format_klein_chat_prompt(prompt: &str) -> String {
     format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n")
 }
 
-/// Canonical Qwen3-VL-4B [`TextEncodeRequest`] for FLUX.3 Klein (layers `[4..=32]`,
-/// `pad_multiple = 80`, `max_tokens = 4096`, `max_layer = 32`).
+/// Canonical Qwen3-VL-4B [`TextEncodeRequest`] for FLUX.3 Klein (layers `[4..=32]`, `pad_multiple = 80`).
 pub fn flux3_klein_text_encode_request(prompt: &str, expected_hidden_dim: Option<usize>) -> TextEncodeRequest {
     let mut req = TextEncodeRequest::new(format_klein_chat_prompt(prompt), FLUX3_MAX_TEXT_TOKENS)
         .with_layer_indices(FLUX3_TEXT_LAYERS.iter().map(|&l| l as i32).collect())
-        .with_pad_multiple(FLUX3_PAD_MULTIPLE)
-        .with_max_layer(FLUX3_TEXT_MAX_LAYER)
-        .with_hf_hidden_state_index(true)
-        .with_concat_layers(true)
-        .with_chat_template_tokens(false, true);
-    if let Some(dim) = expected_hidden_dim {
-        req = req.with_expected_hidden_dim(dim);
-    }
+        .with_pad_multiple(FLUX3_PAD_MULTIPLE).with_max_layer(FLUX3_TEXT_MAX_LAYER)
+        .with_hf_hidden_state_index(true).with_concat_layers(true).with_chat_template_tokens(false, true);
+    if let Some(dim) = expected_hidden_dim { req = req.with_expected_hidden_dim(dim); }
     req
 }
 
 #[derive(Default)]
 struct RenderOptions {
-    init_image: Option<StagedMedia>,
-    width_opt: Option<u32>,
-    height_opt: Option<u32>,
-    turbo: bool,
-    upscale: bool,
-    denoise_opt: Option<f64>,
+    init_image: Option<StagedMedia>, width_opt: Option<u32>, height_opt: Option<u32>,
+    turbo: bool, upscale: bool, denoise_opt: Option<f64>,
 }
 
 fn finalize_normalized_request(
@@ -167,144 +132,84 @@ fn finalize_normalized_request(
             prompt.references.len()
         )));
     }
-    let mut references: Vec<PreparedReference> = prompt
-        .references
-        .into_iter()
-        .enumerate()
-        .map(|(i, r)| PreparedReference {
-            key: r.name,
-            media: r.media,
-            placement_box: None,
-            is_edit: i == 0 && has_edit,
-        })
+    let mut references: Vec<PreparedReference> = prompt.references.into_iter().enumerate()
+        .map(|(i, r)| PreparedReference { key: r.name, media: r.media, placement_box: None, is_edit: i == 0 && has_edit })
         .collect();
     for (k, raw_coords) in fields.boxes {
-        let norm_box = parse_flux3_normalized_box_slice(&raw_coords, &format!("boxes.{k}"))
-            .map_err(ModelError::InvalidInput)?;
-        let idx = references
-            .iter()
-            .position(|r| !r.key.is_empty() && r.key == k)
+        let norm_box = parse_flux3_normalized_box_slice(&raw_coords, &format!("boxes.{k}")).map_err(ModelError::InvalidInput)?;
+        let idx = references.iter().position(|r| !r.key.is_empty() && r.key == k)
             .or_else(|| k.strip_prefix("ref_image_").and_then(|s| s.parse::<usize>().ok()).filter(|&i| i < references.len()))
             .or_else(|| k.strip_prefix("image_").and_then(|s| s.parse::<usize>().ok()).and_then(|n| n.checked_sub(1)).filter(|&i| i < references.len()))
             .ok_or_else(|| ModelError::InvalidInput(format!("FLUX.3 Klein `boxes` key {k:?} does not match any reference image")))?;
         references[idx].placement_box = Some(norm_box);
     }
 
-    let regions = match fields.regions {
-        Some(raw) => parse_flux3_regions(&raw).map_err(ModelError::InvalidInput)?,
-        None => Vec::new(),
-    };
+    let regions = match fields.regions { Some(raw) => parse_flux3_regions(&raw).map_err(ModelError::InvalidInput)?, None => Vec::new() };
     let denoise = denoise_strength(opts.denoise_opt)?.unwrap_or(if opts.upscale { FLUX3_UPSCALE_DEFAULT_DENOISE } else { 1.0 });
     let (rw, rh) = fields.aspect_ratio.as_ref().map_or((1, 1), |ar: &AspectRatio| {
         ((ar.width_part() * 1000.0).round().max(1.0) as u32, (ar.height_part() * 1000.0).round().max(1.0) as u32)
     });
-    let (ar_w, ar_h) = resolve_flux3_klein_size(rw, rh, fields.megapixels.unwrap_or(DEFAULT_IMAGE_MEGAPIXELS))
-        .map_err(ModelError::InvalidInput)?;
+    let (ar_w, ar_h) = resolve_flux3_klein_size(rw, rh, fields.megapixels.unwrap_or(DEFAULT_IMAGE_MEGAPIXELS)).map_err(ModelError::InvalidInput)?;
 
     let mut adjustments = Vec::new();
     let explicit_dimensions = opts.width_opt.is_some() || opts.height_opt.is_some() || fields.aspect_ratio.is_some();
     let (width, height) = if opts.width_opt.is_some() || opts.height_opt.is_some() {
         let (req_w, req_h) = (u64::from(opts.width_opt.unwrap_or(ar_w)), u64::from(opts.height_opt.unwrap_or(ar_h)));
-        if req_w == 0 || req_h == 0 {
-            return Err(ModelError::InvalidInput("`width` and `height` must be positive integers".into()));
-        }
+        if req_w == 0 || req_h == 0 { return Err(ModelError::InvalidInput("`width` and `height` must be positive integers".into())); }
         let (sw, sh, warning) = SizeRule::new(FLUX3_PATCH_PX, FLUX3_MIN_SIDE, FLUX3_MAX_SIDE).snap_explicit_size(req_w, req_h);
         if let Some(msg) = warning {
-            adjustments.push(json!({
-                "field": "size", "kind": "adjusted", "requested": format!("{req_w}x{req_h}"),
-                "applied": format!("{sw}x{sh}"), "reason": msg, "source": "handler",
-            }));
+            adjustments.push(json!({"field": "size", "kind": "adjusted", "requested": format!("{req_w}x{req_h}"), "applied": format!("{sw}x{sh}"), "reason": msg, "source": "handler"}));
         }
         (sw, sh)
-    } else {
-        (ar_w, ar_h)
-    };
+    } else { (ar_w, ar_h) };
 
     Ok(NormalizedFlux3Request {
-        entrypoint: entrypoint.to_owned(),
-        prompt_text: prompt.text,
-        negative_prompt: fields.negative_prompt.unwrap_or_default(),
-        width,
-        height,
-        aspect_ratio: fields.aspect_ratio.map(|a| a.as_str().to_owned()),
-        megapixels: fields.megapixels,
-        explicit_dimensions,
-        steps: bounded_steps(fields.steps, default_steps(&meta.variant_name, opts.turbo), FLUX3_BASE_MAX_STEPS as i64)?,
+        entrypoint: entrypoint.to_owned(), prompt_text: prompt.text, negative_prompt: fields.negative_prompt.unwrap_or_default(),
+        width, height, aspect_ratio: fields.aspect_ratio.map(|a| a.as_str().to_owned()), megapixels: fields.megapixels,
+        explicit_dimensions, steps: bounded_steps(fields.steps, default_steps(&meta.variant_name, opts.turbo), FLUX3_BASE_MAX_STEPS as i64)?,
         guidance_scale: image_guidance(fields.guidance, default_guidance(&meta.variant_name, opts.turbo))?,
-        seed: fields.seed.unwrap_or(42),
-        num_images: 1,
-        turbo: opts.turbo,
-        upscale: opts.upscale,
-        denoise,
-        prompt_drafting: fields.prompt_drafting,
-        has_edit_target: !opts.upscale && references.first().is_some_and(|r| r.is_edit),
-        references,
-        init_image: opts.init_image,
-        regions,
-        output_format: ImageFormat::Webp,
-        adjustments,
+        seed: fields.seed.unwrap_or(42), num_images: 1, turbo: opts.turbo, upscale: opts.upscale, denoise,
+        prompt_drafting: fields.prompt_drafting, has_edit_target: !opts.upscale && references.first().is_some_and(|r| r.is_edit),
+        references, init_image: opts.init_image, regions, output_format: ImageFormat::Webp, adjustments,
     })
 }
 
 fn estimate_reference_tokens(width: u32, height: u32, ref_count: u32) -> u32 {
     if ref_count == 0 { return 0; }
-    u64::from(width.div_ceil(FLUX3_PATCH_PX))
-        .saturating_mul(u64::from(height.div_ceil(FLUX3_PATCH_PX)))
-        .saturating_mul(u64::from(ref_count))
-        .min(u64::from(u32::MAX)) as u32
+    u64::from(width.div_ceil(FLUX3_PATCH_PX)).saturating_mul(u64::from(height.div_ceil(FLUX3_PATCH_PX)))
+        .saturating_mul(u64::from(ref_count)).min(u64::from(u32::MAX)) as u32
 }
 
 fn build_prepared_invocation(req: NormalizedFlux3Request, meta: &PrepareMeta) -> PreparedInvocation {
     let mut features = BTreeMap::from([
-        ("width".into(), Value::from(req.width)),
-        ("height".into(), Value::from(req.height)),
-        ("steps".into(), Value::from(req.steps)),
-        ("guidance_scale".into(), Value::from(req.guidance_scale)),
-        ("seed".into(), Value::from(req.seed)),
-        ("num_images".into(), Value::from(req.num_images)),
-        ("turbo".into(), Value::from(req.turbo)),
-        ("block_count".into(), Value::from(meta.block_count)),
+        ("width".into(), Value::from(req.width)), ("height".into(), Value::from(req.height)),
+        ("steps".into(), Value::from(req.steps)), ("guidance_scale".into(), Value::from(req.guidance_scale)),
+        ("seed".into(), Value::from(req.seed)), ("num_images".into(), Value::from(req.num_images)),
+        ("turbo".into(), Value::from(req.turbo)), ("block_count".into(), Value::from(meta.block_count)),
         ("prompt_drafting".into(), Value::from(req.prompt_drafting)),
         ("output_format".into(), Value::from(req.output_format.as_str())),
         ("reference_count".into(), Value::from(req.references.len())),
     ]);
     if let Some(ref ar) = req.aspect_ratio { features.insert("aspect_ratio".into(), Value::from(ar.as_str())); }
     if let Some(ref mode) = meta.residency_mode { features.insert("residency_mode".into(), mode.clone()); }
-    if req.upscale {
-        features.insert("upscale".into(), Value::from(true));
-        features.insert("denoise".into(), Value::from(req.denoise));
-    }
+    if req.upscale { features.insert("upscale".into(), Value::from(true)); features.insert("denoise".into(), Value::from(req.denoise)); }
     if req.has_edit_target { features.insert("edit_preserve".into(), Value::from(true)); }
-
-    let geometry = DenoiseGeometry::image(req.width, req.height)
-        .with_text_tokens(DEFAULT_TEXT_TOKEN_BUDGET)
+    let geometry = DenoiseGeometry::image(req.width, req.height).with_text_tokens(DEFAULT_TEXT_TOKEN_BUDGET)
         .with_reference_tokens(estimate_reference_tokens(req.width, req.height, req.conditioning_ref_count()));
     let (entrypoint, adjustments, turbo) = (req.entrypoint.clone(), req.adjustments.clone(), req.turbo);
     PreparedInvocation {
         entrypoint, request: Box::new(req), features, geometry: Some(geometry), adjustments,
-        text_pre_encode: None, turbo, variant_override: None, lora_activations: BTreeMap::new(),
-        session_key_tags: BTreeMap::new(),
+        text_pre_encode: None, turbo, variant_override: None, lora_activations: BTreeMap::new(), session_key_tags: BTreeMap::new(),
     }
 }
 
-// ============================================================================
-// Resident Warm `Flux3KleinSession`
-// ============================================================================
-
-/// Resident warm session for FLUX.3 Klein backed directly by [`HostAuthorSession`] and
-/// [`CheckpointWeightStore`].
+/// Resident warm session for FLUX.3 Klein backed directly by [`HostAuthorSession`] and [`CheckpointWeightStore`].
 pub struct Flux3KleinSession {
-    pub config: Flux3KleinConfig,
-    pub vae_config: AutoencoderKlConfig,
-    pub quant_lane: QuantLane,
-    pub native_te_mounted: bool,
-    pub host: HostAuthorSession,
+    pub config: Flux3KleinConfig, pub vae_config: AutoencoderKlConfig,
+    pub quant_lane: QuantLane, pub native_te_mounted: bool, pub host: HostAuthorSession,
 }
 
-impl Flux3KleinSession {
-    #[inline]
-    pub fn host(&self) -> &HostAuthorSession { &self.host }
-}
+impl Flux3KleinSession { #[inline] pub fn host(&self) -> &HostAuthorSession { &self.host } }
 
 impl ModelSession for Flux3KleinSession {
     fn engines(&self) -> Vec<Arc<Engine>> { vec![Arc::clone(self.host.engine())] }
@@ -313,52 +218,31 @@ impl ModelSession for Flux3KleinSession {
     fn as_any_mut(&mut self) -> &mut dyn Any { self }
 }
 
-// ============================================================================
-// On-Device Request Execution (`Request<'r>`)
-// ============================================================================
-
 struct RunEnv<'a> {
-    req: &'a NormalizedFlux3Request,
-    dit_cfg: &'a Flux3KleinConfig,
-    vae_cfg: &'a AutoencoderKlConfig,
-    alpha: f64,
-    native_te_mounted: bool,
-    effective_prompt: &'a str,
-    effective_w: u32,
-    effective_h: u32,
-    rows: u32,
-    cols: u32,
-    decoded_refs: &'a [(u32, u32, Vec<u8>)],
-    init_decoded: Option<&'a (u32, u32, Vec<u8>)>,
+    req: &'a NormalizedFlux3Request, dit_cfg: &'a Flux3KleinConfig, vae_cfg: &'a AutoencoderKlConfig,
+    alpha: f64, use_int8_attn: bool, native_te_mounted: bool, effective_prompt: &'a str,
+    effective_w: u32, effective_h: u32, rows: u32, cols: u32,
+    decoded_refs: &'a [(u32, u32, Vec<u8>)], init_decoded: Option<&'a (u32, u32, Vec<u8>)>,
     single_ref_crop_box: Option<(u32, u32, u32, u32)>,
 }
 
 async fn encode_klein_prompt<'r>(
-    req: &mut Request<'r>,
-    prompt: &str,
-    native_te_mounted: bool,
-    expected_dim: usize,
+    req: &mut Request<'r>, prompt: &str, native_te_mounted: bool, expected_dim: usize,
 ) -> AuthorResult<(Tensor<'r>, usize)> {
     let formatted = format_klein_chat_prompt(prompt);
     let pad_to = if native_te_mounted {
-        let toks = req.tokenize(
-            TE_SLOT,
-            &formatted,
-            &TokenizeOpts { add_special_tokens: false, parse_special: true, max_tokens: Some(FLUX3_MAX_TEXT_TOKENS), pad_to: None },
-        )?;
+        let toks = req.tokenize(TE_SLOT, &formatted, &TokenizeOpts {
+            add_special_tokens: false, parse_special: true, max_tokens: Some(FLUX3_MAX_TEXT_TOKENS), pad_to: None,
+        })?;
         Some(padded_text_token_len(toks.len()) as u32)
-    } else {
-        Some(FLUX3_PAD_MULTIPLE as u32)
-    };
+    } else { Some(FLUX3_PAD_MULTIPLE as u32) };
     let encoded = req.encode_text(TE_SLOT, &flux3_klein_encode(&formatted, pad_to)).await?;
     let seq = match encoded.hidden.shape() {
         &[s, d] | &[1, s, d] if d == expected_dim && s > 0 && s <= FLUX3_MAX_TEXT_TOKENS => s,
-        other => {
-            return Err(AuthorError::InvalidShape {
-                op: "flux3_klein::encode_prompt".into(),
-                detail: format!("expected [S, {expected_dim}] or [1, S, {expected_dim}], got {other:?}"),
-            });
-        }
+        other => return Err(AuthorError::InvalidShape {
+            op: "flux3_klein::encode_prompt".into(),
+            detail: format!("expected [S, {expected_dim}] or [1, S, {expected_dim}], got {other:?}"),
+        }),
     };
     Ok((encoded.hidden, seq))
 }
@@ -407,15 +291,9 @@ async fn execute_klein_request<'r>(
     let total_cond_refs = env.decoded_refs.len() + usize::from(upscale_canvas_rgb.is_some());
     for (w, h, rgb) in env.decoded_refs {
         let (prep_rgb, pw, ph) = if patch_px == FLUX3_PATCH_PX {
-            if total_cond_refs <= 1 {
-                let p = prepare_single_reference_rgb(rgb, *w, *h)?;
-                (p.rgb8, p.width, p.height)
-            } else {
-                prepare_multi_reference_rgb(rgb, *w, *h)?
-            }
-        } else {
-            (rgb.clone(), *w, *h)
-        };
+            if total_cond_refs <= 1 { let p = prepare_single_reference_rgb(rgb, *w, *h)?; (p.rgb8, p.width, p.height) }
+            else { prepare_multi_reference_rgb(rgb, *w, *h)? }
+        } else { (rgb.clone(), *w, *h) };
         ref_tensors.push(encode_flux2_rgb_adaptive(req, rgb_to_bf16_nchw_host(&prep_rgb, pw, ph)?, VAE_SLOT, env.vae_cfg).await?);
         ref_grids.push((ph / patch_px, pw / patch_px));
     }
@@ -423,33 +301,20 @@ async fn execute_klein_request<'r>(
         ref_tensors.push(encode_flux2_rgb_adaptive(req, rgb_to_bf16_nchw_host(canvas_rgb, env.effective_w, env.effective_h)?, VAE_SLOT, env.vae_cfg).await?);
         ref_grids.push((env.rows, env.cols));
     }
-    let ref_latents = match ref_tensors.len() {
-        0 => None,
-        1 => ref_tensors.pop(),
-        _ => Some(req.compute(&ref_tensors, |ops, ts| ops.concat(&ts, 0)).await?),
-    };
+    let ref_latents = match ref_tensors.len() { 0 => None, 1 => ref_tensors.pop(), _ => Some(req.compute(&ref_tensors, |ops, ts| ops.concat(&ts, 0)).await?) };
     let total_ref_tokens: usize = ref_grids.iter().map(|&(r, c)| (r as usize) * (c as usize)).sum();
 
     let start_latent = if env.req.denoise < 1.0 && let Some(&(sw, sh, ref rgb)) = env.init_decoded {
-        let canvas = match upscale_canvas_rgb {
-            Some(ref up) => up.clone(),
-            None => resize_to_canvas_author(rgb, sw, sh, env.effective_w, env.effective_h)?,
-        };
+        let canvas = match upscale_canvas_rgb { Some(ref up) => up.clone(), None => resize_to_canvas_author(rgb, sw, sh, env.effective_w, env.effective_h)? };
         Some(encode_flux2_rgb_adaptive(req, rgb_to_bf16_nchw_host(&canvas, env.effective_w, env.effective_h)?, VAE_SLOT, env.vae_cfg).await?)
-    } else {
-        None
-    };
+    } else { None };
 
-    // 3. Flow-matching Euler sampler + 4D interleaved `NdRope` tables + pre-uploaded timesteps.
     let mut sampler = Sampler::new(SamplerKind::Euler, Grid::flow_match_shifted(env.req.steps.max(1), env.alpha)?, PredictionKind::Velocity)?;
-    if start_latent.is_some() {
-        sampler = sampler.truncated(Truncation::InsertSigma(env.req.denoise as f32))?;
-    }
+    if start_latent.is_some() { sampler = sampler.truncated(Truncation::InsertSigma(env.req.denoise as f32))?; }
     let steps: Vec<_> = sampler.steps().collect();
 
     let pos_rope = flux3_rope_tables(env.rows, env.cols, pos_seq, &ref_grids, cfg)?;
-    let cos_pos = req.import(pos_rope.cos_host_tensor(DType::F32)?).await?;
-    let sin_pos = req.import(pos_rope.sin_host_tensor(DType::F32)?).await?;
+    let (cos_pos, sin_pos) = (req.import(pos_rope.cos_host_tensor(DType::F32)?).await?, req.import(pos_rope.sin_host_tensor(DType::F32)?).await?);
     let neg_rope = match neg_pair.as_ref() {
         Some((_, n_seq)) if *n_seq != pos_seq => {
             let nr = flux3_rope_tables(env.rows, env.cols, *n_seq, &ref_grids, cfg)?;
@@ -464,39 +329,26 @@ async fn execute_klein_request<'r>(
     let mut t_target_sins = Vec::with_capacity(if cfg.flow_map { steps.len() } else { 0 });
     for st in &steps {
         t_sins.push(req.import(timestep_sinusoidal_host_tensor(st.sigma(), cfg.timestep_channels)?).await?);
-        if cfg.flow_map {
-            t_target_sins.push(req.import(timestep_sinusoidal_host_tensor(st.sigma_next(), cfg.timestep_channels)?).await?);
-        }
+        if cfg.flow_map { t_target_sins.push(req.import(timestep_sinusoidal_host_tensor(st.sigma_next(), cfg.timestep_channels)?).await?); }
     }
 
-    // 4. For Base (`flow_map = false`), precompute & `.reusable()`-cache conditions ONCE on device.
     let cached_base = if !cfg.flow_map {
-        let pos_cond = req
-            .compute_many(&(&t_zero, &pos_embeds, &cos_pos, &sin_pos, &ref_latents), |ops, (tz, pe, cp, sp, rl)| {
-                let ref_in = match rl {
-                    Some(r) => Some((r, ops.slice(cp, 0, img_tokens + pos_seq, total_ref_tokens)?, ops.slice(sp, 0, img_tokens + pos_seq, total_ref_tokens)?)),
-                    None => None,
-                };
-                flux3_klein_conditions_forward(ops, cfg, tz, pe, ops.slice(cp, 0, img_tokens, pos_seq)?, ops.slice(sp, 0, img_tokens, pos_seq)?, ref_in)
-            })
-            .reusable()
-            .await?;
+        let pos_cond = req.compute_many(&(&t_zero, &pos_embeds, &cos_pos, &sin_pos, &ref_latents), |ops, (tz, pe, cp, sp, rl)| {
+            let ref_in = match rl {
+                Some(r) => Some((r, ops.slice(cp, 0, img_tokens + pos_seq, total_ref_tokens)?, ops.slice(sp, 0, img_tokens + pos_seq, total_ref_tokens)?)),
+                None => None,
+            };
+            flux3_klein_conditions_forward(ops, cfg, tz, pe, ops.slice(cp, 0, img_tokens, pos_seq)?, ops.slice(sp, 0, img_tokens, pos_seq)?, ref_in, env.use_int8_attn)
+        }).reusable().await?;
         let ref_cached = (pos_cond.len() >= 4).then(|| (pos_cond[2].clone(), pos_cond[3].clone()));
         let neg_cached = if let (Some((neg_emb, neg_seq)), Some((cn, sn))) = (neg_pair.as_ref(), neg_rope.as_ref()) {
-            let neg_outs = req
-                .compute_many(&(&t_zero, neg_emb, cn, sn), |ops, (tz, ne, cn_v, sn_v)| {
-                    flux3_klein_conditions_forward(ops, cfg, tz, ne, ops.slice(cn_v, 0, img_tokens, *neg_seq)?, ops.slice(sn_v, 0, img_tokens, *neg_seq)?, None)
-                })
-                .reusable()
-                .await?;
+            let neg_outs = req.compute_many(&(&t_zero, neg_emb, cn, sn), |ops, (tz, ne, cn_v, sn_v)| {
+                flux3_klein_conditions_forward(ops, cfg, tz, ne, ops.slice(cn_v, 0, img_tokens, *neg_seq)?, ops.slice(sn_v, 0, img_tokens, *neg_seq)?, None, env.use_int8_attn)
+            }).reusable().await?;
             Some((neg_outs[0].clone(), neg_outs[1].clone()))
-        } else {
-            None
-        };
+        } else { None };
         Some((pos_cond[0].clone(), pos_cond[1].clone(), ref_cached, neg_cached))
-    } else {
-        None
-    };
+    } else { None };
 
     // 5. On-device FP32 denoising loop (1 compile, 1 CUDA Graph capture, N-1 fast-path replays!).
     let num_images = env.req.num_images.max(1);
@@ -526,14 +378,8 @@ async fn execute_klein_request<'r>(
                     &(step_info.clone(), &t_sins[step_idx], pth, pmt, &cos_pos, &sin_pos, ref_cached, &neg_bundle),
                     |ops, x_f32, (st, t_sin, pth, pmt, cp, sp, rc, nb)| {
                         let x_bf16 = ops.cast(x_f32, DType::Bf16)?;
-                        let cond_v = flux3_klein_cached_step_forward(ops, cfg, x_bf16, t_sin, pth, pmt, cp, sp, rc)?;
-                        let vel = if let Some((nh, nm, cn, sn)) = nb {
-                            let uncond_v = flux3_klein_cached_step_forward(ops, cfg, x_bf16, t_sin, nh, nm, cn, sn, rc)?;
-                            let (c32, u32) = (ops.cast(cond_v, DType::F32)?, ops.cast(uncond_v, DType::F32)?);
-                            ops.add(u32, ops.scale(ops.subtract(c32, u32)?, guidance)?)?
-                        } else {
-                            cond_v
-                        };
+                        let neg_arg = nb.map(|(nh, nm, cn, sn)| (nh, nm, cn, sn, guidance));
+                        let vel = flux3_klein_cached_step_forward(ops, cfg, x_bf16, t_sin, pth, pmt, cp, sp, rc, neg_arg, env.use_int8_attn)?;
                         Ok(sampler.step_op(ops, &st, x_f32, Prediction::Velocity(vel), &[])?.0)
                     },
                 ).await?;
@@ -543,7 +389,7 @@ async fn execute_klein_request<'r>(
                     &mut latent_state,
                     &(step_info.clone(), &t_sins[step_idx], &t_zero, &pos_embeds, &cos_pos, &sin_pos, &t_tgt, &ref_latents),
                     |ops, x_f32, (st, t_sin, tz, pe, cp, sp, tt, rl)| {
-                        let vel = flux3_klein_forward(ops, cfg, ops.cast(x_f32, DType::Bf16)?, pe, t_sin, tz, cp, sp, tt, rl)?;
+                        let vel = flux3_klein_forward(ops, cfg, ops.cast(x_f32, DType::Bf16)?, pe, t_sin, tz, cp, sp, tt, rl, env.use_int8_attn)?;
                         Ok(sampler.step_op(ops, &st, x_f32, Prediction::Velocity(vel), &[])?.0)
                     },
                 ).await?;
@@ -558,15 +404,19 @@ async fn execute_klein_request<'r>(
         // 6. On-device unified `AutoencoderKLFlux2` decode (untiled-first, adaptive tile_map on OOM).
         req.stage(STAGE_DECODING);
         let rgb_dev = decode_flux2_tokens_adaptive(req, &final_latent, env.rows as usize, env.cols as usize, VAE_SLOT, env.vae_cfg).await?;
-        let rgb_f32 = req.readback(&rgb_dev).await?.to_f32()?;
-        let rgba_full = planar_f32_neg1_pos1_to_rgba8(&rgb_f32, env.vae_cfg.out_channels, env.effective_w, env.effective_h)
-            .map_err(|e| AuthorError::InvalidOp { op: "flux3_klein::decode".into(), detail: e.to_string() })?;
-        let (rgba, out_w, out_h) = if let Some((l, t, cw, ch)) = env.single_ref_crop_box
-            && cw > 0 && ch > 0 && l.saturating_add(cw) <= env.effective_w && t.saturating_add(ch) <= env.effective_h
-        {
-            (crop_rgba8(&rgba_full, env.effective_w, l, t, cw, ch), cw, ch)
+        let rgb_host = req.readback(&rgb_dev).await?;
+        let rgba_full = if rgb_host.desc().dtype == DType::Bf16 {
+            planar_bf16_neg1_pos1_to_rgba8(rgb_host.bytes(), env.vae_cfg.out_channels, env.effective_w, env.effective_h)
         } else {
-            (rgba_full, env.effective_w, env.effective_h)
+            let rgb_f32 = rgb_host.to_f32()?;
+            planar_f32_neg1_pos1_to_rgba8(&rgb_f32, env.vae_cfg.out_channels, env.effective_w, env.effective_h)
+        }
+        .map_err(|e| AuthorError::InvalidOp { op: "flux3_klein::decode".into(), detail: e.to_string() })?;
+        let (rgba, out_w, out_h) = match env.single_ref_crop_box {
+            Some((l, t, cw, ch)) if cw > 0 && ch > 0 && l + cw <= env.effective_w && t + ch <= env.effective_h => {
+                (crop_rgba8(&rgba_full, env.effective_w, l, t, cw, ch), cw, ch)
+            }
+            _ => (rgba_full, env.effective_w, env.effective_h),
         };
         decoded_images.push((rgba, out_w, out_h, img_seed));
     }
@@ -637,7 +487,8 @@ impl Flux3KleinPlugin {
 
         let effective_prompt = req.effective_prompt();
         let env = RunEnv {
-            req: &req, dit_cfg: &dit_cfg, vae_cfg: &vae_cfg, alpha: self.alpha, native_te_mounted,
+            req: &req, dit_cfg: &dit_cfg, vae_cfg: &vae_cfg, alpha: self.alpha,
+            use_int8_attn: quant_lane == QuantLane::Int8ConvRot, native_te_mounted,
             effective_prompt: &effective_prompt, effective_w, effective_h,
             rows: effective_h / patch_px, cols: effective_w / patch_px,
             decoded_refs: &decoded_refs, init_decoded: init_decoded.as_ref(), single_ref_crop_box,
@@ -716,36 +567,11 @@ impl ModelPlugin for Flux3KleinPlugin {
             .checkpoint(TE_SLOT)
             .or_else(|| weights.checkpoint_by_leaf(TE_SLOT))
             .and_then(|te_ckpt| {
-                let Some((cfg_bytes, tok)) = mount_hf_llm_checkpoint_slot(&store, TE_SLOT, te_ckpt) else {
-                    tracing::warn!(
-                        components = ?te_ckpt.components().iter().map(|c| &c.name).collect::<Vec<_>>(),
-                        "mount_hf_llm_checkpoint_slot returned None for FLUX.3 Klein text_encoder"
-                    );
-                    return None;
-                };
-                match Qwen3VlConfig::from_hf_config_json(&cfg_bytes) {
-                    Ok(mut te_cfg) => {
-                        te_cfg.layers = te_cfg.layers.min(FLUX3_TEXT_MAX_LAYER);
-                        match te_cfg.validate() {
-                            Ok(()) => {
-                                tracing::info!(
-                                    layers = te_cfg.layers,
-                                    hidden_size = te_cfg.hidden_size,
-                                    "FLUX.3 Klein mounted native strassen_llm::qwen3_vl text encoder"
-                                );
-                                Some((te_cfg, tok))
-                            }
-                            Err(e) => {
-                                tracing::warn!(error = %e, "FLUX.3 Klein Qwen3VlConfig::validate failed");
-                                None
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "FLUX.3 Klein Qwen3VlConfig::from_hf_config_json failed");
-                        None
-                    }
-                }
+                let (cfg_bytes, tok) = mount_hf_llm_checkpoint_slot(&store, TE_SLOT, te_ckpt)?;
+                let mut te_cfg = Qwen3VlConfig::from_hf_config_json(&cfg_bytes).ok()?;
+                te_cfg.layers = te_cfg.layers.min(FLUX3_TEXT_MAX_LAYER);
+                te_cfg.validate().ok()?;
+                Some((te_cfg, tok))
             });
 
         let mut host = HostAuthorSession::open_for_session(engine, weights, store)?;

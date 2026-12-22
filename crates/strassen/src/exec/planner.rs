@@ -209,9 +209,42 @@ fn allocate_arena_from_byte_lens(
         }
     }
     // Graph outputs remain live past the final node so callers can read them after TerminalJoin.
+    let graph_outputs: std::collections::BTreeSet<ValId> = graph.outputs.iter().copied().collect();
     for &out in &graph.outputs {
         let entry = intervals.entry(out).or_insert((0, num_nodes));
         entry.1 = num_nodes;
+    }
+
+    // Preserve source liveness through zero-copy Reshape and in-place QkNormRope consumers when
+    // outputs are internal so the CUDA backend can alias them with zero D2D copies while keeping
+    // the verifier's non-overlapping arena layout intact.
+    if target != ExecTarget::CpuRef {
+        for node in graph.nodes.iter().rev() {
+            match &node.op {
+                OpKind::Reshape { .. } => {
+                    if let (Some(&inp), Some(&out)) = (node.inputs.first(), node.outputs.first())
+                        && !graph_outputs.contains(&out)
+                        && let Some(&(_, out_end)) = intervals.get(&out)
+                        && let Some(in_iv) = intervals.get_mut(&inp)
+                    {
+                        in_iv.1 = in_iv.1.max(out_end);
+                    }
+                }
+                OpKind::QkNormRope { .. } => {
+                    for slot in 0..2 {
+                        if let (Some(&inp), Some(&out)) =
+                            (node.inputs.get(slot), node.outputs.get(slot))
+                            && !graph_outputs.contains(&out)
+                            && let Some(&(_, out_end)) = intervals.get(&out)
+                            && let Some(in_iv) = intervals.get_mut(&inp)
+                        {
+                            in_iv.1 = in_iv.1.max(out_end);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     // 2. Collect all allocation requests (values + non-zero per-op workspaces).

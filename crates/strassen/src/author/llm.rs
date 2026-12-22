@@ -4542,11 +4542,22 @@ where
         encode_media_spans_on_device(host, role, spec.model, &tokens, 0, valid_len)?;
     let use_mrope_4d = tokens.mrope_positions().is_some();
 
+    // When `pad_to` is requested for a text-only causal encode (`effective_drop == 0`), run the
+    // causal LM at fixed `graph_len = out_len` and zero padded rows (`valid_len..out_len`) via a
+    // device mask input. Causal attention guarantees rows `0..valid_len` are bit-identical while
+    // every prompt with `valid_len <= out_len` reuses ONE compiled plan and captured CUDA Graph!
+    let pad_in_graph = spec.pad_to.is_some()
+        && encoded_media.is_none()
+        && effective_drop == 0
+        && !use_mrope_4d
+        && valid_len <= out_len;
+    let graph_len = if pad_in_graph { out_len } else { valid_len };
+
     // 3. Record `spec.model.forward` with `needs_logits == false` (ZERO LM head weight lookup!).
     let pos_shape = if use_mrope_4d {
-        vec![4, valid_len]
+        vec![4, graph_len]
     } else {
-        vec![valid_len]
+        vec![graph_len]
     };
     let mut base_names: Vec<String> = vec![
         "tok_ids".into(),
@@ -4556,20 +4567,24 @@ where
         "valid_q_len".into(),
     ];
     let mut base_descs_owned: Vec<TensorDesc> = vec![
-        TensorDesc::contiguous(vec![valid_len], DType::I32),
+        TensorDesc::contiguous(vec![graph_len], DType::I32),
         TensorDesc::contiguous(pos_shape.clone(), DType::I32),
         TensorDesc::contiguous(vec![1], DType::I32),
-        TensorDesc::contiguous(vec![valid_len], DType::I32),
+        TensorDesc::contiguous(vec![graph_len], DType::I32),
         TensorDesc::contiguous(Vec::new(), DType::I64),
     ];
+    if pad_in_graph {
+        base_names.push("valid_row_mask".into());
+        base_descs_owned.push(TensorDesc::contiguous(vec![graph_len, 1], DType::F32));
+    }
     let mut ds_layers_order: Vec<usize> = Vec::new();
     if let Some(ref em) = encoded_media {
         base_names.push("media_primary".into());
         base_descs_owned.push(em.primary_desc.clone());
         base_names.push("vis_gather_idx".into());
-        base_descs_owned.push(TensorDesc::contiguous(vec![valid_len], DType::I32));
+        base_descs_owned.push(TensorDesc::contiguous(vec![graph_len], DType::I32));
         base_names.push("text_mask".into());
-        base_descs_owned.push(TensorDesc::contiguous(vec![valid_len, 1], em.act_dtype));
+        base_descs_owned.push(TensorDesc::contiguous(vec![graph_len, 1], em.act_dtype));
         for (&dst_layer, (_, desc)) in &em.deepstack {
             base_names.push(format!("media_ds_{dst_layer}"));
             base_descs_owned.push(desc.clone());
@@ -4583,7 +4598,7 @@ where
         .collect();
 
     let mut window_reqs: Vec<(usize, u32)> = Vec::new();
-    let seq_layout = SeqLayout::new().seg("text", valid_len, SegKind::Causal);
+    let seq_layout = SeqLayout::new().seg("text", graph_len, SegKind::Causal);
     let slot_configs_owned = host.slot_configs_map().cloned();
     let graph_res = Ops::record_multi_with_context(
         role,
@@ -4605,7 +4620,7 @@ where
                 }
                 Toks::new_with_media(
                     vals[0],
-                    valid_len,
+                    graph_len,
                     Some(media_primary),
                     Some(vis_idx),
                     Some(text_mask),
@@ -4615,7 +4630,7 @@ where
             } else {
                 Toks::new(
                     vals[0],
-                    valid_len,
+                    graph_len,
                     None,
                     BTreeMap::new(),
                     ops.input_recorder(),
@@ -4639,17 +4654,42 @@ where
             window_reqs = toks.window_requests();
             let recorded = ops.recorded_taps();
             let mut selected_layers = Vec::with_capacity(spec.taps.ordered.len());
+            let mut cached_row_mask: Option<(Vec<usize>, DType, Value<'_>)> = None;
             for tap in &spec.taps.ordered {
                 let mut v = resolve_tap_value(tap, &recorded)?;
                 let desc = ops.desc(v)?;
                 let seq_axis = if desc.shape.len() >= 3 { 1 } else { 0 };
-                if effective_drop > 0 {
-                    v = ops.slice(v, seq_axis, effective_drop, kept_len)?;
-                }
-                if out_len > kept_len {
-                    let mut pads = vec![(0usize, 0usize); desc.shape.len()];
-                    pads[seq_axis] = (0, out_len - kept_len);
-                    v = ops.pad(v, &pads)?;
+                if pad_in_graph {
+                    let mask_val = match cached_row_mask.as_ref() {
+                        Some((s, dt, mv)) if *s == desc.shape && *dt == desc.dtype => *mv,
+                        _ => {
+                            let cast_m = if desc.dtype == DType::F32 {
+                                vals[5]
+                            } else {
+                                ops.cast(vals[5], desc.dtype)?
+                            };
+                            let reshaped_m = if desc.shape.len() >= 3 {
+                                let mut m_shape = vec![1usize; desc.shape.len()];
+                                m_shape[seq_axis] = graph_len;
+                                ops.reshape(cast_m, m_shape)?
+                            } else {
+                                cast_m
+                            };
+                            let exp_m = ops.expand(reshaped_m, &desc.shape)?;
+                            cached_row_mask = Some((desc.shape.clone(), desc.dtype, exp_m));
+                            exp_m
+                        }
+                    };
+                    v = ops.mul(v, mask_val)?;
+                } else {
+                    if effective_drop > 0 {
+                        v = ops.slice(v, seq_axis, effective_drop, kept_len)?;
+                    }
+                    if out_len > kept_len {
+                        let mut pads = vec![(0usize, 0usize); desc.shape.len()];
+                        pads[seq_axis] = (0, out_len - kept_len);
+                        v = ops.pad(v, &pads)?;
+                    }
                 }
                 selected_layers.push(v);
             }
@@ -4693,37 +4733,59 @@ where
     host.record_llm_stat(LlmStatEvent::GraphRecorded);
 
     // 4. Bind small input arrays + device-resident vision handles and execute ONCE on device (0 D2H!).
-    let ids_i32: Vec<i32> = tokens.ids().iter().map(|&id| id as i32).collect();
-    let pos_i32: Vec<i32> = match tokens.mrope_positions() {
+    let mut ids_i32: Vec<i32> = tokens.ids().iter().map(|&id| id as i32).collect();
+    let mut pos_i32: Vec<i32> = match tokens.mrope_positions() {
         Some(mr) => mr.to_vec(),
         None => tokens.positions().to_vec(),
     };
+    if pad_in_graph && graph_len > valid_len {
+        let pad_tok = ids_i32.last().copied().unwrap_or(0);
+        ids_i32.resize(graph_len, pad_tok);
+        let next_pos_start = pos_i32.last().copied().map_or(0, |p| p + 1);
+        for k in 0..(graph_len - valid_len) {
+            pos_i32.push(next_pos_start + k as i32);
+        }
+    }
     let out_rows_i32 = vec![(valid_len - 1) as i32];
-    let ord_i32: Vec<i32> = (0..valid_len as i32).collect();
+    let ord_i32: Vec<i32> = (0..graph_len as i32).collect();
 
     let mut ephemeral = Vec::new();
     let mut in_handles = Vec::with_capacity(base_descs.len() + window_reqs.len());
     let prep_res: AuthorResult<()> = (|| {
         for (shape, data) in [
-            (vec![valid_len], ids_i32.as_slice()),
+            (vec![graph_len], ids_i32.as_slice()),
             (pos_shape, pos_i32.as_slice()),
             (vec![1], out_rows_i32.as_slice()),
-            (vec![valid_len], ord_i32.as_slice()),
+            (vec![graph_len], ord_i32.as_slice()),
         ] {
             let (hid, _, _) = import_i32_vec(host, shape, data)?;
             ephemeral.push(hid);
             in_handles.push(hid);
         }
-        let (vql_hid, _, _) = host.create_scalar_i64(valid_len as i64)?;
+        let (vql_hid, _, _) = host.create_scalar_i64(graph_len as i64)?;
         ephemeral.push(vql_hid);
         in_handles.push(vql_hid);
+        if pad_in_graph {
+            let mut mask_bytes = Vec::with_capacity(graph_len * 4);
+            for r in 0..graph_len {
+                let v: f32 = if r < valid_len { 1.0 } else { 0.0 };
+                mask_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            let m_ht = HostTensor::from_raw(
+                TensorDesc::contiguous(vec![graph_len, 1], DType::F32),
+                mask_bytes,
+            )?;
+            let (m_hid, _, _) = host.import_host_tensor(m_ht)?;
+            ephemeral.push(m_hid);
+            in_handles.push(m_hid);
+        }
         if let Some(ref em) = encoded_media {
             in_handles.push(em.primary_handle);
-            let (vg_hid, _, _) = import_i32_vec(host, vec![valid_len], &em.vis_gather_idx)?;
+            let (vg_hid, _, _) = import_i32_vec(host, vec![graph_len], &em.vis_gather_idx)?;
             ephemeral.push(vg_hid);
             in_handles.push(vg_hid);
             let tm_ht = HostTensor::from_raw(
-                TensorDesc::contiguous(vec![valid_len, 1], em.act_dtype),
+                TensorDesc::contiguous(vec![graph_len, 1], em.act_dtype),
                 em.text_mask_bytes.clone(),
             )?;
             let (tm_hid, _, _) = host.import_host_tensor(tm_ht)?;
@@ -4734,15 +4796,15 @@ where
             }
         }
         for &(k, _media_id) in &window_reqs {
-            let mut win = vec![-1i32; valid_len * k];
-            for r in 0..valid_len {
+            let mut win = vec![-1i32; graph_len * k];
+            for r in 0..graph_len {
                 for j in 0..k {
                     if r >= j {
                         win[r * k + j] = ids_i32[r - j];
                     }
                 }
             }
-            let (whid, _, _) = import_i32_vec(host, vec![valid_len, k], &win)?;
+            let (whid, _, _) = import_i32_vec(host, vec![graph_len, k], &win)?;
             ephemeral.push(whid);
             in_handles.push(whid);
         }

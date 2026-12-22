@@ -47,62 +47,45 @@ pub fn reference_canvas(width: u32, height: u32) -> strassen::Result<((u32, u32)
 
 /// Prepared single reference image (`rgb8`, `canvas_w`, `canvas_h`, optional crop box).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PreparedSingleReference {
-    pub rgb8: Vec<u8>,
-    pub width: u32,
-    pub height: u32,
-    pub crop_box: Option<(u32, u32, u32, u32)>,
-}
+pub struct PreparedSingleReference { pub rgb8: Vec<u8>, pub width: u32, pub height: u32, pub crop_box: Option<(u32, u32, u32, u32)> }
 
-/// Prepare a lone reference image: Lanczos downscale to fit <= 4 MiP / 4096 px, then reflect or
-/// symmetric pad to its 16 px canvas.
 pub fn prepare_single_reference_rgb(rgb8: &[u8], width: u32, height: u32) -> strassen::Result<PreparedSingleReference> {
     let expected = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(3))
         .ok_or_else(|| strassen::Error::Config("reference image dimensions overflow".into()))?;
     if rgb8.len() != expected {
-        return Err(strassen::Error::Config(format!("RGB8 buffer length {} != expected {expected} for {width}x{height}x3", rgb8.len())));
+        return Err(strassen::Error::Config(format!("RGB8 buffer length {} != expected {expected}", rgb8.len())));
     }
     let ((fit_w, fit_h), (canvas_w, canvas_h)) = reference_canvas(width, height)?;
     let fitted = if fit_w != width || fit_h != height {
         resize_lanczos3_rgb8(rgb8, width as usize, height as usize, fit_w as usize, fit_h as usize, RoundingMode::HalfAwayFromZero)
             .map_err(|e| strassen::Error::Config(e.to_string()))?
-    } else {
-        rgb8.to_vec()
-    };
+    } else { rgb8.to_vec() };
     if canvas_w == fit_w && canvas_h == fit_h {
         return Ok(PreparedSingleReference { rgb8: fitted, width: canvas_w, height: canvas_h, crop_box: None });
     }
     let (left, top) = ((canvas_w - fit_w) / 2, (canvas_h - fit_h) / 2);
     let mode = if fit_w.min(fit_h) > FLUX3_PATCH_PX { PadMode::Reflect } else { PadMode::Symmetric };
-    let padded = pad_rgb8(&fitted, (fit_w, fit_h), (canvas_w, canvas_h), (left, top), mode)
-        .map_err(|e| strassen::Error::Config(e.to_string()))?;
+    let padded = pad_rgb8(&fitted, (fit_w, fit_h), (canvas_w, canvas_h), (left, top), mode).map_err(|e| strassen::Error::Config(e.to_string()))?;
     Ok(PreparedSingleReference { rgb8: padded, width: canvas_w, height: canvas_h, crop_box: Some((left, top, left + fit_w, top + fit_h)) })
 }
 
-/// Prepare one of several references: downscale under 1 MP, then centre-crop to the 16 px grid.
 pub fn prepare_multi_reference_rgb(rgb8: &[u8], width: u32, height: u32) -> strassen::Result<(Vec<u8>, u32, u32)> {
     let expected = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(3))
         .ok_or_else(|| strassen::Error::Config("reference image dimensions overflow".into()))?;
     if width == 0 || height == 0 || rgb8.len() != expected {
-        return Err(strassen::Error::Config(format!("invalid RGB8 multi-reference input: {width}x{height}, {} bytes", rgb8.len())));
+        return Err(strassen::Error::Config(format!("invalid RGB8 multi-reference input: {width}x{height}")));
     }
     let (mut w, mut h, mut buf) = (width, height, rgb8.to_vec());
     if u64::from(w) * u64::from(h) > FLUX3_MULTI_REFERENCE_MAX_PIXELS {
         let scale = (FLUX3_MULTI_REFERENCE_MAX_PIXELS as f64 / (f64::from(w) * f64::from(h))).sqrt();
         let (nw, nh) = (((f64::from(w) * scale) as u32).max(FLUX3_PATCH_PX), ((f64::from(h) * scale) as u32).max(FLUX3_PATCH_PX));
-        buf = resize_lanczos3_rgb8(&buf, w as usize, h as usize, nw as usize, nh as usize, RoundingMode::HalfAwayFromZero)
-            .map_err(|e| strassen::Error::Config(e.to_string()))?;
+        buf = resize_lanczos3_rgb8(&buf, w as usize, h as usize, nw as usize, nh as usize, RoundingMode::HalfAwayFromZero).map_err(|e| strassen::Error::Config(e.to_string()))?;
         (w, h) = (nw, nh);
     }
     let (crop_w, crop_h) = ((w / FLUX3_PATCH_PX) * FLUX3_PATCH_PX, (h / FLUX3_PATCH_PX) * FLUX3_PATCH_PX);
-    if crop_w == 0 || crop_h == 0 {
-        return Err(strassen::Error::Config(format!("multi-reference image {width}x{height} smaller than patch stride {FLUX3_PATCH_PX}")));
-    }
-    if crop_w == w && crop_h == h {
-        return Ok((buf, w, h));
-    }
-    let cropped = center_crop_rgb_u8(&buf, w, h, crop_w, crop_h).map_err(|e| strassen::Error::Config(e.to_string()))?;
-    Ok((cropped, crop_w, crop_h))
+    if crop_w == 0 || crop_h == 0 { return Err(strassen::Error::Config("multi-reference image smaller than patch stride".into())); }
+    if crop_w == w && crop_h == h { return Ok((buf, w, h)); }
+    Ok((center_crop_rgb_u8(&buf, w, h, crop_w, crop_h).map_err(|e| strassen::Error::Config(e.to_string()))?, crop_w, crop_h))
 }
 
 /// Convert normalized `[x0, y0, x1, y1]` in `[0, 1]` to `[y_min, x_min, y_max, x_max]` on `0..=1000`.
@@ -345,19 +328,14 @@ pub fn parse_flux3_regions(raw_regions: &[Value]) -> std::result::Result<Vec<Flu
 
 /// Build FLUX.3 Klein's 0-1000 layout table rows (`flux_3_klein/__init__.py::layout_rows`).
 pub fn build_flux3_layout_rows(
-    reference_boxes: &[Option<[f64; 4]>],
-    has_pictures: bool,
-    regions: &[Flux3Region],
+    reference_boxes: &[Option<[f64; 4]>], has_pictures: bool, regions: &[Flux3Region],
 ) -> Vec<Map<String, Value>> {
     let mut rows = Vec::new();
     for (i, box_xyxy) in reference_boxes.iter().enumerate().filter_map(|(i, b)| b.map(|v| (i, v))) {
         let grid = Value::Array(canvas_box(box_xyxy).into_iter().map(Value::from).collect());
         rows.push(Map::from_iter([
-            ("id".into(), Value::String(format!("obj_{}", rows.len() + 1))),
-            ("from".into(), Value::String(format!("ref_image_{i}"))),
-            ("src_bbox".into(), Value::Null),
-            ("tgt_bbox".into(), grid),
-            ("desc".into(), Value::String(String::new())),
+            ("id".into(), Value::String(format!("obj_{}", rows.len() + 1))), ("from".into(), Value::String(format!("ref_image_{i}"))),
+            ("src_bbox".into(), Value::Null), ("tgt_bbox".into(), grid), ("desc".into(), Value::String(String::new())),
         ]));
     }
     for region in regions {
@@ -369,39 +347,22 @@ pub fn build_flux3_layout_rows(
         let id = Value::String(format!("obj_{}", rows.len() + 1));
         if has_pictures {
             rows.push(Map::from_iter([
-                ("id".into(), id),
-                ("from".into(), Value::String("target".into())),
-                ("src_bbox".into(), Value::Null),
-                ("tgt_bbox".into(), grid),
-                ("desc".into(), Value::String(desc)),
+                ("id".into(), id), ("from".into(), Value::String("target".into())),
+                ("src_bbox".into(), Value::Null), ("tgt_bbox".into(), grid), ("desc".into(), Value::String(desc)),
             ]));
         } else {
-            rows.push(Map::from_iter([
-                ("id".into(), id),
-                ("bbox".into(), grid),
-                ("desc".into(), Value::String(desc)),
-            ]));
+            rows.push(Map::from_iter([("id".into(), id), ("bbox".into(), grid), ("desc".into(), Value::String(desc))]));
         }
     }
     rows
 }
 
-/// Compile any `boxes`/`regions` layout rows into FLUX.3 Klein's 0-1000 JSON layout caption.
 pub fn resolve_flux3_effective_prompt(
-    prompt: &str,
-    reference_boxes: &[Option<[f64; 4]>],
-    has_pictures: bool,
-    regions: &[Flux3Region],
+    prompt: &str, reference_boxes: &[Option<[f64; 4]>], has_pictures: bool, regions: &[Flux3Region],
 ) -> String {
     let layout_rows = build_flux3_layout_rows(reference_boxes, has_pictures, regions);
-    if layout_rows.is_empty() {
-        return prompt.to_owned();
-    }
-    if detect_layout_table(prompt).is_some() {
-        reconcile_layout_table(prompt, &layout_rows)
-    } else {
-        with_layout_table(prompt, &layout_rows)
-    }
+    if layout_rows.is_empty() { return prompt.to_owned(); }
+    if detect_layout_table(prompt).is_some() { reconcile_layout_table(prompt, &layout_rows) } else { with_layout_table(prompt, &layout_rows) }
 }
 
 /// Fit an aspect ratio `(aspect_w, aspect_h)` to `target_megapixels` (binary MiP) on the 32 px grid.
