@@ -992,9 +992,9 @@ fn resolve_step_attention_policy(
         };
     let int8_attn_supported = matches!(head_dim, 64 | 128 | 256);
     let allowed_backends: &'static [AttentionBackend] = if int8_attn_supported {
-        &[AttentionBackend::FlashAttn, AttentionBackend::Int8Mma]
+        &[AttentionBackend::FlashAttention, AttentionBackend::Int8Mma]
     } else {
-        &[AttentionBackend::FlashAttn]
+        &[AttentionBackend::FlashAttention]
     };
     let supported = SupportedPolicies {
         workload: ModelWorkload::ImageDit,
@@ -1011,7 +1011,7 @@ fn resolve_step_attention_policy(
 
     let use_int8 = match ctx.attention_backend() {
         Some(AttentionBackend::Int8Mma) => int8_attn_supported,
-        Some(AttentionBackend::FlashAttn) => false,
+        Some(AttentionBackend::FlashAttention) => false,
         _ => {
             int8_attn_supported
                 && table.backend == AttentionBackend::Int8Mma
@@ -1674,6 +1674,7 @@ impl QwenImage2Plugin {
                 if let Some(ref lf) = img.final_latent_f32 {
                     ctx.tap_f32("latent.final", None, vec![target_len, in_c], lf);
                 }
+                let tap_shape = [target_len, in_c];
                 ctx.emit_standard_diffusion_taps(&StandardDiffusionTaps {
                     prompt_embeds: run_out.text_meta.hidden_states_f32.as_deref().map(|vals| {
                         FloatTapView {
@@ -1683,12 +1684,12 @@ impl QwenImage2Plugin {
                         }
                     }),
                     init_noise: img.init_noise_f32.as_deref().map(|vals| FloatTapView {
-                        shape: &[target_len, in_c],
+                        shape: &tap_shape,
                         values: vals,
                         step: Some(0),
                     }),
                     final_latent: img.final_latent_f32.as_deref().map(|vals| FloatTapView {
-                        shape: &[target_len, in_c],
+                        shape: &tap_shape,
                         values: vals,
                         step: None,
                     }),
