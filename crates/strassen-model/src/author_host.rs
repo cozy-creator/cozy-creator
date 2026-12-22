@@ -1508,20 +1508,23 @@ impl HostAuthorSession {
             .rebind_weights(Arc::clone(&self.store));
     }
 
-    /// Inspect `ctx.weights()` for a bound text-encoder checkpoint (TensorFS `.cozytensors` or
-    /// standalone `.gguf`) on `role` (or an embedded `"text_encoder"` component on any bound
-    /// checkpoint) and mount it natively when it uses a qualified `strassen-llm` architecture
-    /// (`Qwen3`, `Qwen3-VL`, or `Qwen3.5`).
+    /// Inspect `weights` for a bound text-encoder checkpoint (TensorFS `.cozytensors` or
+    /// standalone `.gguf`) on `role` (or by leaf name / embedded `"text_encoder"` component) and
+    /// mount it natively when it uses a qualified `strassen-llm` architecture (`Qwen3`,
+    /// `Qwen3-VL`, or `Qwen3.5`).
     ///
     /// Returns `Ok(None)` cleanly when no text-encoder checkpoint is bound or its architecture is
     /// not natively qualified (leaving the legacy host bridge untouched).
-    pub fn try_mount_native_text_encoder_from_ctx(
+    pub fn try_mount_native_text_encoder_from_weights(
         &mut self,
-        ctx: &RunCtx<'_>,
+        weights: &WeightSlots,
         role: &str,
     ) -> Result<Option<MountedNativeLlm>> {
-        if let Some(ck) = ctx.weights().checkpoint(role) {
-            let comp = ctx.weights().component_name(role);
+        if let Some(ck) = weights
+            .checkpoint(role)
+            .or_else(|| weights.checkpoint_by_leaf(role))
+        {
+            let comp = weights.component_name(role);
             if inspect_cozytensors_te_arch(ck, comp)
                 .ok()
                 .and_then(|a| a.to_native_llm())
@@ -1532,7 +1535,7 @@ impl HostAuthorSession {
                 return Ok(Some(mounted));
             }
         }
-        if let Some(path) = ctx.weights().path(role)
+        if let Some(path) = weights.path(role)
             && path.is_file()
             && path
                 .extension()
@@ -1547,7 +1550,7 @@ impl HostAuthorSession {
             return Ok(Some(mounted));
         }
         // Fallback: unified checkpoint (e.g. `anima`) carrying an embedded `text_encoder` component.
-        for (_, ck) in ctx.weights().checkpoints() {
+        for (_, ck) in weights.checkpoints() {
             if ck.header().component("text_encoder").is_some()
                 && inspect_cozytensors_te_arch(ck, Some("text_encoder"))
                     .ok()
@@ -1563,6 +1566,16 @@ impl HostAuthorSession {
             }
         }
         Ok(None)
+    }
+
+    /// Inspect `ctx.weights()` for a bound text-encoder checkpoint and mount it natively onto
+    /// `role` when qualified (delegates to [`Self::try_mount_native_text_encoder_from_weights`]).
+    pub fn try_mount_native_text_encoder_from_ctx(
+        &mut self,
+        ctx: &RunCtx<'_>,
+        role: &str,
+    ) -> Result<Option<MountedNativeLlm>> {
+        self.try_mount_native_text_encoder_from_weights(ctx.weights(), role)
     }
 
     /// True if `role` is bound to a mounted native on-device `strassen-llm` text encoder.
