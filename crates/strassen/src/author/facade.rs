@@ -25,6 +25,11 @@ use crate::author::child::{
     spawn_via_dispatcher,
 };
 use crate::author::host_tensor::HostTensor;
+use crate::author::llm::{
+    CachedKvLayer, CachedPrefixEntry, Chat, DetokenizeOpts, GenerateOptions, Generating,
+    LlmPrefixQuery, LlmPrefixRestored, LlmPrefixStoreInput, LlmRuntimeStats, LlmStatEvent, Lm,
+    RestoredKvLayer, Session, Tokens, execute_encode_text, execute_generate, render_chat_template,
+};
 use crate::author::media::{
     Artifact, ArtifactStore, Audio, AudioSpec, HostImage, ImageEncode, PixelSpec, TensorArtifact,
     TensorSpace, Text, Video, VideoReader, VideoSpec, VideoWriter, host_tensor_to_image,
@@ -43,7 +48,7 @@ use crate::author::sampler::{
     ResolvedDynamicInput, Sampler, Step, StepFactReads, StepInfo,
 };
 use crate::author::session::{AuthorSession, ReusableCachedOutputs, ReusableResultKey};
-use crate::author::text::{Encoded, EncodedHostOutput, TextEncode, TextEncoderRole};
+use crate::author::text::{Encoded, EncodedHostOutput, TextEncode, TextEncoderRole, TokenKind};
 use crate::author::tile::{
     Accum, Region, TilePlan, accumulate_nd_tile_f64, normalize_nd_tiles,
     tile_inv_weight_sum_nd_f32, tile_window_nd_f32,
@@ -256,6 +261,35 @@ fn lineage_for_scalar_i64(v: i64) -> [u8; 32] {
     h.finish()
 }
 
+fn lineage_for_tokens_i32(ids: &[i32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"strassen.lineage.tokens_i32/1:");
+    h.update(&(ids.len() as u64).to_le_bytes());
+    for &id in ids {
+        h.update(&id.to_le_bytes());
+    }
+    h.finish()
+}
+
+pub(crate) fn lineage_for_llm_encoded(
+    cond_digest: &[u8; 32],
+    graph_fp: [u64; 4],
+    weight_ctx: (u64, u64, [u8; 32]),
+    output_tag: &str,
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"strassen.lineage.llm_encoded/1:");
+    h.update(cond_digest);
+    for w in &graph_fp {
+        h.update(&w.to_le_bytes());
+    }
+    h.update(&weight_ctx.0.to_le_bytes());
+    h.update(&weight_ctx.1.to_le_bytes());
+    h.update(&weight_ctx.2);
+    h.update(output_tag.as_bytes());
+    h.finish()
+}
+
 fn lineage_for_compute_output(key: &ReusableResultKey, output_idx: usize) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(b"strassen.lineage.compute/1:");
@@ -450,6 +484,7 @@ pub mod __bindings_private {
         Tensor(super::Tensor<'r>),
         ScalarF32(f32),
         ScalarI64(i64),
+        TokensI32(Vec<i32>),
     }
 
     /// Cursor over recording-local input [`Value<'g>`]s during [`super::Bindings::bind_values`].
@@ -717,6 +752,37 @@ impl<'r> Bindings<'r> for i64 {
         Err(AuthorError::InvalidOp {
             op: "State".into(),
             detail: "State requires owned Tensor bindings, not scalar i64 inputs".into(),
+        })
+    }
+}
+
+impl Sealed for Tokens {}
+impl<'r> Bindings<'r> for Tokens {
+    type Values<'g> = Value<'g>;
+    type Ownership = NotOwned;
+    type Conditioning = PlainKind;
+    fn is_owned_binding() -> bool {
+        false
+    }
+    fn collect_inputs(&self, out: &mut Vec<BoundInput<'r>>) {
+        out.push(BoundInput::TokensI32(
+            self.ids().iter().map(|&id| id as i32).collect(),
+        ));
+    }
+    fn bind_values<'g>(&self, ctx: &mut BindContext<'g>) -> Value<'g> {
+        ctx.next_value()
+    }
+    fn collect_values<'g>(values: Value<'g>, out: &mut Vec<Value<'g>>) {
+        out.push(values);
+    }
+    fn rebuild_from_tensors(
+        &self,
+        _tensors: &[Tensor<'r>],
+        _cursor: &mut usize,
+    ) -> AuthorResult<Self> {
+        Err(AuthorError::InvalidOp {
+            op: "State".into(),
+            detail: "State requires owned Tensor bindings, not Tokens data inputs".into(),
         })
     }
 }
@@ -1110,6 +1176,40 @@ pub trait RequestHost {
         })
     }
 
+    fn slot_configs_map(&self) -> Option<&BTreeMap<String, serde_json::Value>> {
+        None
+    }
+
+    fn has_text_encoder_role(&self, _role: &str) -> bool {
+        false
+    }
+
+    fn weights_revision(&self) -> (u64, u64) {
+        (0, 0)
+    }
+
+    #[allow(private_interfaces)]
+    fn llm_prefix_lookup(
+        &mut self,
+        _query: &LlmPrefixQuery,
+    ) -> AuthorResult<Option<LlmPrefixRestored>> {
+        Ok(None)
+    }
+
+    #[allow(private_interfaces)]
+    fn llm_prefix_store(&mut self, _input: LlmPrefixStoreInput) -> AuthorResult<()> {
+        Ok(())
+    }
+
+    #[allow(private_interfaces)]
+    fn record_llm_stat(&mut self, _event: LlmStatEvent) {}
+
+    fn should_capture_prefill_logits(&self) -> bool {
+        false
+    }
+
+    fn record_prefill_logits(&mut self, _logits: Vec<f32>) {}
+
     fn slot_tokenizer(&self, role: &str) -> AuthorResult<Tokenizer> {
         Err(AuthorError::UnknownSlot {
             slot: role.to_owned(),
@@ -1237,24 +1337,37 @@ impl SampleRecordedCase {
 
 impl<'r> Request<'r> {
     #[inline]
-    fn wrap_tensor(
-        &self,
+    fn wrap_tensor_raw(
+        request_id: u64,
+        request_nonce: u64,
+        drop_queue: &Arc<Mutex<Vec<u64>>>,
         (handle_id, backing_id, desc): HandleRecord,
         lineage_digest: Option<[u8; 32]>,
     ) -> Tensor<'r> {
         Tensor {
-            request_id: self.request_id,
-            request_nonce: self.request_nonce,
+            request_id,
+            request_nonce,
             handle_id,
             backing_id,
             lineage_digest,
             desc,
             drop_guard: Arc::new(TensorDropGuard {
                 handle_id,
-                drop_queue: Arc::clone(&self.drop_queue),
+                drop_queue: Arc::clone(drop_queue),
             }),
             _brand: PhantomData,
         }
+    }
+
+    #[inline]
+    fn wrap_tensor(&self, rec: HandleRecord, lineage_digest: Option<[u8; 32]>) -> Tensor<'r> {
+        Self::wrap_tensor_raw(
+            self.request_id,
+            self.request_nonce,
+            &self.drop_queue,
+            rec,
+            lineage_digest,
+        )
     }
 
     fn check_tensor(&self, op: &str, t: &Tensor<'r>) -> AuthorResult<()> {
@@ -1292,10 +1405,11 @@ impl<'r> Request<'r> {
         for item in items {
             match item {
                 BoundInput::Tensor(t) => tensors.push(t),
-                BoundInput::ScalarF32(_) | BoundInput::ScalarI64(_) => {
+                BoundInput::ScalarF32(_) | BoundInput::ScalarI64(_) | BoundInput::TokensI32(_) => {
                     return Err(AuthorError::InvalidOp {
                         op: op.into(),
-                        detail: "State requires owned Tensor bindings, not scalar data".into(),
+                        detail: "State requires owned Tensor bindings, not scalar or token data"
+                            .into(),
                     });
                 }
             }
@@ -1361,6 +1475,7 @@ impl<'r> Request<'r> {
             BoundInput::Tensor(t) => t.desc.clone(),
             BoundInput::ScalarF32(_) => TensorDesc::contiguous(Vec::new(), DType::F32),
             BoundInput::ScalarI64(_) => TensorDesc::contiguous(Vec::new(), DType::I64),
+            BoundInput::TokensI32(ids) => TensorDesc::contiguous(vec![ids.len()], DType::I32),
         }
     }
 
@@ -1392,6 +1507,39 @@ impl<'r> Request<'r> {
                 BoundInput::ScalarI64(v) => {
                     let scalar_res = self.host.borrow_mut().create_scalar_i64(*v);
                     match scalar_res {
+                        Ok((hid, _, _)) => {
+                            ephemeral.push(hid);
+                            handles.push(hid);
+                        }
+                        Err(e) => {
+                            let mut h = self.host.borrow_mut();
+                            for eh in ephemeral {
+                                h.release_handle(eh);
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+                BoundInput::TokensI32(ids) => {
+                    let mut bytes = Vec::with_capacity(ids.len() * 4);
+                    for &id in ids {
+                        bytes.extend_from_slice(&id.to_le_bytes());
+                    }
+                    let ht = match HostTensor::from_raw(
+                        TensorDesc::contiguous(vec![ids.len()], DType::I32),
+                        bytes,
+                    ) {
+                        Ok(ht) => ht,
+                        Err(e) => {
+                            let mut h = self.host.borrow_mut();
+                            for eh in ephemeral {
+                                h.release_handle(eh);
+                            }
+                            return Err(e);
+                        }
+                    };
+                    let imp_res = self.host.borrow_mut().import_host_tensor(ht);
+                    match imp_res {
                         Ok((hid, _, _)) => {
                             ephemeral.push(hid);
                             handles.push(hid);
@@ -1678,14 +1826,11 @@ impl<'r> Request<'r> {
         Ok(AdapterSet::new(role.to_owned(), selected))
     }
 
-    /// Tokenize `text` with `role`'s bound tokenizer into an `I64` `[1, seq]` [`HostTensor`]
-    /// for Ops-native encoders (`API-REVISION.md` A10).
-    pub fn tokenize(
-        &self,
-        role: &str,
-        text: &str,
-        opts: &TokenizeOpts,
-    ) -> AuthorResult<HostTensor> {
+    /// Tokenize `text` with `role`'s bound tokenizer into checked [`Tokens`] (`f0fb08ccc` §4).
+    ///
+    /// `Tokens` implements [`Bindings`] (binding its token IDs as an `[n]` `I32` `Value<'g>`) so
+    /// Ops-native encoders (CLIP, T5) consume it directly in `req.compute(&tokens, ...)`.
+    pub fn tokenize(&self, role: &str, text: &str, opts: &TokenizeOpts) -> AuthorResult<Tokens> {
         self.check_cancelled()?;
         let tok = self.host.borrow().slot_tokenizer(role)?;
         let mut ids: Vec<u32> = if opts.add_special_tokens && opts.parse_special {
@@ -1719,18 +1864,104 @@ impl<'r> Request<'r> {
         {
             ids.resize(pad_to, 0);
         }
-        let mut bytes = Vec::with_capacity(ids.len() * 8);
-        for id in &ids {
-            bytes.extend_from_slice(&i64::from(*id).to_le_bytes());
-        }
-        HostTensor::from_raw(
-            TensorDesc::contiguous(vec![1, ids.len()], DType::I64),
-            bytes,
+        let n = ids.len();
+        Ok(Tokens::from_parts(
+            ids,
+            Vec::new(),
+            vec![TokenKind::Text; n],
+            (0..n as i32).collect(),
+            Vec::new(),
+            Some(role.to_owned()),
+            Some(tok.vocab_size()),
+            None,
+            String::new(),
+            text.to_owned(),
+            0,
+        ))
+    }
+
+    /// Apply `role`'s chat template and tokenize ordered turns/media into checked [`Tokens`]
+    /// (`f0fb08ccc` §4).
+    pub fn template(
+        &self,
+        role: &str,
+        model: &'static Lm,
+        chat: &Chat<'_>,
+    ) -> AuthorResult<Tokens> {
+        self.check_cancelled()?;
+        let (tok, cfg) = {
+            let h = self.host.borrow();
+            (h.slot_tokenizer(role)?, h.slot_config_json(role).ok())
+        };
+        render_chat_template(role, model, &tok, cfg.as_ref(), chat)
+    }
+
+    /// Detokenize token IDs with `role`'s bound tokenizer (`f0fb08ccc` §4).
+    pub fn detokenize(
+        &self,
+        role: &str,
+        ids: &[u32],
+        opts: &DetokenizeOpts,
+    ) -> AuthorResult<String> {
+        self.check_cancelled()?;
+        let tok = self.host.borrow().slot_tokenizer(role)?;
+        Ok(tok.decode(ids, opts.skip_special_tokens))
+    }
+
+    /// Open a request-scoped LLM KV [`Session<'r>`] bound to `role` (`f0fb08ccc` §4).
+    pub fn session(&mut self, role: &str) -> Session<'r> {
+        Session::new(
+            role,
+            self.request_id,
+            self.request_nonce,
+            Arc::clone(&self.state_drop_queue),
         )
     }
 
-    /// Encode text + ordered reference images through declared LLM-class encoder `role`
-    /// (`API-REVISION.md` A10, `cr-444` Spec #2).
+    /// Execute lockstep native LLM generation over `s` using `model` and `opts`, returning an
+    /// eager [`Generating<'s>`] handle that borrows `s` (NOT `req`) (`f0fb08ccc` §4).
+    pub fn generate<'s>(
+        &mut self,
+        s: &'s mut Session<'r>,
+        prompt: &Tokens,
+        model: &'static Lm,
+        opts: &GenerateOptions,
+    ) -> Generating<'s> {
+        if s.request_nonce != self.request_nonce || s.request_id != self.request_id {
+            return Generating::ready(
+                Err(AuthorError::InvalidOp {
+                    op: "Request::generate".into(),
+                    detail: "Session handle belongs to a different request".into(),
+                }),
+                Vec::new(),
+            );
+        }
+        let req_id = self.request_id;
+        let req_nonce = self.request_nonce;
+        let drop_queue = Arc::clone(&self.drop_queue);
+        let (outcome, events) = {
+            let mut h = self.host.borrow_mut();
+            h.reclaim_dropped_handles();
+            execute_generate(
+                &mut **h,
+                s,
+                prompt,
+                model,
+                opts,
+                move |rec, lineage_digest| {
+                    Self::wrap_tensor_raw(req_id, req_nonce, &drop_queue, rec, lineage_digest)
+                },
+            )
+        };
+        Generating::ready(outcome, events)
+    }
+
+    /// Encode text + ordered multimodal media through `spec.model` bound to `role` under this
+    /// request's grant (`f0fb08ccc` §4, `cr-445`).
+    ///
+    /// Runs `spec.model.forward` headlessly (`Pos::needs_logits() == false`) directly on device
+    /// through the shared `AuthorSession` (`Engine` + `varena`) unless a host test-double
+    /// `TextEncoderRole` override is explicitly bound on `role`.
     pub fn encode_text(&mut self, role: &str, spec: &TextEncode<'_>) -> Pending<'r, Encoded<'r>> {
         let res = (|| {
             self.check_cancelled()?;
@@ -1740,17 +1971,29 @@ impl<'r> Request<'r> {
                     detail: "text encoder role name must be non-empty".into(),
                 });
             }
-            let out = {
+            let has_override = self.host.borrow().has_text_encoder_role(role);
+            if has_override {
+                let out = {
+                    let mut h = self.host.borrow_mut();
+                    h.reclaim_dropped_handles();
+                    h.encode_text_role(role, spec)?
+                };
+                self.import_encoded_host_output(out)
+            } else {
+                let req_id = self.request_id;
+                let req_nonce = self.request_nonce;
+                let drop_queue = Arc::clone(&self.drop_queue);
                 let mut h = self.host.borrow_mut();
                 h.reclaim_dropped_handles();
-                h.encode_text_role(role, spec)?
-            };
-            self.import_encoded_host_output(out)
+                execute_encode_text(&mut **h, role, spec, move |rec, lineage_digest| {
+                    Self::wrap_tensor_raw(req_id, req_nonce, &drop_queue, rec, lineage_digest)
+                })
+            }
         })();
         Pending::ready(res)
     }
 
-    /// Encode a batch of prompts in one text-encoder session window (`API-REVISION.md` A10).
+    /// Encode a batch of prompts in one text-encoder session window (`f0fb08ccc` §4).
     pub fn encode_texts(
         &mut self,
         role: &str,
@@ -1764,16 +2007,43 @@ impl<'r> Request<'r> {
                     detail: "text encoder role name must be non-empty".into(),
                 });
             }
-            let outs = {
+            let has_override = self.host.borrow().has_text_encoder_role(role);
+            if has_override {
+                let outs = {
+                    let mut h = self.host.borrow_mut();
+                    h.reclaim_dropped_handles();
+                    h.encode_texts_role(role, specs)?
+                };
+                let mut encoded = Vec::with_capacity(outs.len());
+                for out in outs {
+                    encoded.push(self.import_encoded_host_output(out)?);
+                }
+                Ok(encoded)
+            } else {
+                let req_id = self.request_id;
+                let req_nonce = self.request_nonce;
+                let drop_queue = Arc::clone(&self.drop_queue);
                 let mut h = self.host.borrow_mut();
                 h.reclaim_dropped_handles();
-                h.encode_texts_role(role, specs)?
-            };
-            let mut encoded = Vec::with_capacity(outs.len());
-            for out in outs {
-                encoded.push(self.import_encoded_host_output(out)?);
+                let mut encoded = Vec::with_capacity(specs.len());
+                for spec in specs {
+                    encoded.push(execute_encode_text(
+                        &mut **h,
+                        role,
+                        spec,
+                        |rec, lineage_digest| {
+                            Self::wrap_tensor_raw(
+                                req_id,
+                                req_nonce,
+                                &drop_queue,
+                                rec,
+                                lineage_digest,
+                            )
+                        },
+                    )?);
+                }
+                Ok(encoded)
             }
-            Ok(encoded)
         })();
         Pending::ready(res)
     }
@@ -1991,6 +2261,7 @@ impl<'r> Request<'r> {
                     BoundInput::Tensor(t) => t.lineage_digest(),
                     BoundInput::ScalarF32(v) => Some(lineage_for_scalar_f32(*v)),
                     BoundInput::ScalarI64(v) => Some(lineage_for_scalar_i64(*v)),
+                    BoundInput::TokensI32(ids) => Some(lineage_for_tokens_i32(ids)),
                 })
                 .collect();
             if input_lineage.is_none() {
@@ -2008,11 +2279,12 @@ impl<'r> Request<'r> {
             let dynamic_sink = Rc::new(RefCell::new(Vec::<ResolvedDynamicInput>::new()));
             let graph = {
                 let h = self.host.borrow();
-                Ops::record_multi_with_slot_and_rank(
+                Ops::record_multi_with_context(
                     h.default_weight_slot(),
                     h.ulysses_rank(),
                     &descs,
                     h.weight_resolver(),
+                    h.slot_configs_map(),
                     |ops, vals| {
                         let mut ctx = BindContext::new(
                             vals,
@@ -2116,6 +2388,7 @@ impl<'r> Request<'r> {
                     BoundInput::Tensor(t) => t.lineage_digest(),
                     BoundInput::ScalarF32(v) => Some(lineage_for_scalar_f32(*v)),
                     BoundInput::ScalarI64(v) => Some(lineage_for_scalar_i64(*v)),
+                    BoundInput::TokensI32(ids) => Some(lineage_for_tokens_i32(ids)),
                 })
                 .collect();
             if input_lineage.is_none() {
@@ -2133,11 +2406,12 @@ impl<'r> Request<'r> {
             let dynamic_sink = Rc::new(RefCell::new(Vec::<ResolvedDynamicInput>::new()));
             let graph = {
                 let h = self.host.borrow();
-                Ops::record_multi_with_slot_and_rank(
+                Ops::record_multi_with_context(
                     h.default_weight_slot(),
                     h.ulysses_rank(),
                     &descs,
                     h.weight_resolver(),
+                    h.slot_configs_map(),
                     |ops, vals| {
                         let mut ctx = BindContext::new(
                             vals,
@@ -2565,7 +2839,7 @@ impl<'r> Request<'r> {
         }
         if bound_inputs.iter().any(|b| match b {
             BoundInput::Tensor(t) => state_backing_ids.contains(&t.backing_id()),
-            BoundInput::ScalarF32(_) | BoundInput::ScalarI64(_) => false,
+            BoundInput::ScalarF32(_) | BoundInput::ScalarI64(_) | BoundInput::TokensI32(_) => false,
         }) {
             return Ok(None);
         }
@@ -2770,11 +3044,12 @@ impl<'r> Request<'r> {
         let dynamic_sink = Rc::new(RefCell::new(Vec::<ResolvedDynamicInput>::new()));
         let graph = {
             let h = self.host.borrow();
-            Ops::record_multi_with_slot_and_rank(
+            Ops::record_multi_with_context(
                 h.default_weight_slot(),
                 h.ulysses_rank(),
                 &descs,
                 h.weight_resolver(),
+                h.slot_configs_map(),
                 |ops, vals| {
                     let mut ctx = BindContext::new(
                         vals,
@@ -3207,11 +3482,12 @@ impl<'r> Request<'r> {
                         let guidance_for_rec = guidance_spec.as_ref().map(|(g, _)| *g);
                         let graph = {
                             let h = self.host.borrow();
-                            Ops::record_multi_with_slot_and_rank(
+                            Ops::record_multi_with_context(
                                 h.default_weight_slot(),
                                 h.ulysses_rank(),
                                 &descs,
                                 h.weight_resolver(),
+                                h.slot_configs_map(),
                                 |ops, vals| {
                                     let x_val = vals[0];
                                     let hist_vals = &vals[1..1 + hist_len];
@@ -3614,6 +3890,9 @@ pub struct SessionRequestHost<'a> {
     run_io_history: Vec<(u64, u64)>,
     last_graph_output_backings: Vec<(u64, DeviceTensorId)>,
     transfer_totals: RequestTransferTotals,
+    llm_stats: LlmRuntimeStats,
+    capture_prefill_logits: bool,
+    last_prefill_logits: Option<Vec<f32>>,
     fail_commit_slot: Arc<Mutex<Option<usize>>>,
     progress_cb: Option<ProgressFn<'a>>,
     preview_sink: Option<PreviewSinkFn<'a>>,
@@ -3646,6 +3925,9 @@ impl<'a> SessionRequestHost<'a> {
             run_io_history: Vec::new(),
             last_graph_output_backings: Vec::new(),
             transfer_totals: RequestTransferTotals::default(),
+            llm_stats: LlmRuntimeStats::default(),
+            capture_prefill_logits: false,
+            last_prefill_logits: None,
             fail_commit_slot: Arc::new(Mutex::new(None)),
             progress_cb: None,
             preview_sink: None,
@@ -3734,6 +4016,68 @@ impl<'a> SessionRequestHost<'a> {
         self.declared_roles.insert(role.clone());
         self.tokenizers.insert(role, tokenizer);
         self
+    }
+
+    /// Parse a HuggingFace `tokenizer.json` (plus optional `tokenizer_config.json` carrying chat
+    /// templates and explicit special token bindings) and bind it to `role`.
+    pub fn with_hf_tokenizer_json(
+        self,
+        role: impl Into<String>,
+        tokenizer_json: &[u8],
+        tokenizer_config_json: Option<&[u8]>,
+    ) -> AuthorResult<Self> {
+        let mut tok = Tokenizer::from_hf_tokenizer_json(tokenizer_json).map_err(|e| {
+            AuthorError::InvalidOp {
+                op: "SessionRequestHost::with_hf_tokenizer_json".into(),
+                detail: e.to_string(),
+            }
+        })?;
+        if let Some(cfg_bytes) = tokenizer_config_json {
+            tok = tok
+                .with_hf_tokenizer_config_json(cfg_bytes)
+                .map_err(|e| AuthorError::InvalidOp {
+                    op: "SessionRequestHost::with_hf_tokenizer_json".into(),
+                    detail: e.to_string(),
+                })?;
+        }
+        Ok(self.with_tokenizer(role, tok))
+    }
+
+    /// Load a HuggingFace tokenizer directory (`tokenizer.json`, plus optional
+    /// `tokenizer_config.json` / `chat_template.jinja`) and bind it to `role`.
+    pub fn with_hf_tokenizer_dir(
+        self,
+        role: impl Into<String>,
+        dir: &std::path::Path,
+    ) -> AuthorResult<Self> {
+        let tok = Tokenizer::from_hf_dir(dir).map_err(|e| AuthorError::InvalidOp {
+            op: "SessionRequestHost::with_hf_tokenizer_dir".into(),
+            detail: e.to_string(),
+        })?;
+        Ok(self.with_tokenizer(role, tok))
+    }
+
+    /// Opt into capturing the F32 prefill next-token logits produced by `Request::generate` for
+    /// offline parity/qualification dumps (disabled by default; host telemetry only).
+    pub fn with_capture_prefill_logits(mut self, capture: bool) -> Self {
+        self.capture_prefill_logits = capture;
+        self
+    }
+
+    /// Toggle prefill next-token logits capture on an existing host (host telemetry only).
+    pub fn set_capture_prefill_logits(&mut self, capture: bool) {
+        self.capture_prefill_logits = capture;
+    }
+
+    /// Inspect the most recently captured prefill next-token logits (`[vocab_size]` F32).
+    #[inline]
+    pub fn last_prefill_logits(&self) -> Option<&[f32]> {
+        self.last_prefill_logits.as_deref()
+    }
+
+    /// Clear any previously captured prefill next-token logits.
+    pub fn clear_last_prefill_logits(&mut self) {
+        self.last_prefill_logits = None;
     }
 
     pub fn with_declared_role(mut self, role: impl Into<String>) -> Self {
@@ -3885,6 +4229,41 @@ impl<'a> SessionRequestHost<'a> {
     #[inline]
     pub fn clear_transfer_totals(&mut self) {
         self.transfer_totals = RequestTransferTotals::default();
+    }
+
+    /// Native LLM execution counters (recordings, reuses, in-place KV writes, COW detaches,
+    /// bucket grows, and `.reusable()` prefix cache hits/misses — host telemetry only).
+    #[inline]
+    pub fn llm_stats(&self) -> LlmRuntimeStats {
+        self.llm_stats
+    }
+
+    /// Reset native LLM execution counters (conformance/measurement helper).
+    #[inline]
+    pub fn clear_llm_stats(&mut self) {
+        self.llm_stats = LlmRuntimeStats::default();
+    }
+
+    /// Unique non-marker kernel IDs executed on the underlying [`AuthorSession`].
+    #[inline]
+    pub fn executed_kernels(&self) -> &BTreeSet<String> {
+        self.session.executed_kernels()
+    }
+
+    /// Clear recorded executed kernel IDs on the underlying [`AuthorSession`].
+    pub fn clear_executed_kernels(&mut self) {
+        self.session.clear_executed_kernels();
+    }
+
+    /// Peak planned VRAM observed across executed plans on the underlying [`AuthorSession`].
+    #[inline]
+    pub fn peak_plan_vram_bytes(&self) -> u64 {
+        self.session.peak_plan_vram_bytes()
+    }
+
+    /// Clear peak planned VRAM telemetry on the underlying [`AuthorSession`].
+    pub fn clear_peak_plan_vram_bytes(&mut self) {
+        self.session.clear_peak_plan_vram_bytes();
     }
 
     /// Explicitly drain queued dropped [`Tensor<'r>`] and [`State<'r, S>`] handles right now.
@@ -4230,17 +4609,7 @@ impl RequestHost for SessionRequestHost<'_> {
 
     fn create_zeros(&mut self, desc: TensorDesc) -> AuthorResult<HandleRecord> {
         self.reclaim_dropped_handles();
-        let byte_len =
-            usize::try_from(desc.byte_len()?).map_err(|_| AuthorError::InvalidShape {
-                op: "create_zeros".into(),
-                detail: "byte length overflows usize".into(),
-            })?;
-        let zeros = vec![0u8; byte_len];
-        let dev_id = self.session.import_tensor(desc, &zeros)?;
-        self.transfer_totals.import_bytes = self
-            .transfer_totals
-            .import_bytes
-            .saturating_add(byte_len as u64);
+        let dev_id = self.session.alloc_zeroed_tensor(desc)?;
         Ok(self.register_device_handle(dev_id))
     }
 
@@ -4510,6 +4879,183 @@ impl RequestHost for SessionRequestHost<'_> {
             .ok_or_else(|| AuthorError::UnknownSlot {
                 slot: role.to_owned(),
             })
+    }
+
+    fn slot_configs_map(&self) -> Option<&BTreeMap<String, serde_json::Value>> {
+        Some(&self.slot_configs)
+    }
+
+    fn has_text_encoder_role(&self, role: &str) -> bool {
+        self.text_roles.contains_key(role)
+    }
+
+    fn weights_revision(&self) -> (u64, u64) {
+        self.session.weights_revision_pair()
+    }
+
+    #[allow(private_interfaces)]
+    fn llm_prefix_lookup(
+        &mut self,
+        query: &LlmPrefixQuery,
+    ) -> AuthorResult<Option<LlmPrefixRestored>> {
+        self.reclaim_dropped_handles();
+        let Some((matched_len, cached_layers)) = self.session.lookup_llm_prefix(query) else {
+            return Ok(None);
+        };
+        let mut restored = Vec::with_capacity(cached_layers.len());
+        let mut retained = Vec::with_capacity(cached_layers.len() * 2);
+        for cl in cached_layers {
+            if let Err(e) = self.session.retain_tensor(&cl.k_dev) {
+                for r in retained {
+                    let _ = self.session.release_tensor(&r);
+                }
+                return Err(e);
+            }
+            retained.push(cl.k_dev.clone());
+            if let Err(e) = self.session.retain_tensor(&cl.v_dev) {
+                for r in retained {
+                    let _ = self.session.release_tensor(&r);
+                }
+                return Err(e);
+            }
+            retained.push(cl.v_dev.clone());
+            let k_rec = self.register_device_handle(cl.k_dev);
+            let v_rec = self.register_device_handle(cl.v_dev);
+            restored.push(RestoredKvLayer {
+                layer: cl.layer,
+                k_rec,
+                v_rec,
+                cap: cl.cap,
+                kv_heads: cl.kv_heads,
+                head_dim: cl.head_dim,
+                dtype: cl.dtype,
+                cache: cl.cache,
+            });
+        }
+        Ok(Some(LlmPrefixRestored {
+            matched_len,
+            layers: restored,
+        }))
+    }
+
+    #[allow(private_interfaces)]
+    fn llm_prefix_store(&mut self, input: LlmPrefixStoreInput) -> AuthorResult<()> {
+        self.reclaim_dropped_handles();
+        let mut cached_layers = Vec::with_capacity(input.layers.len());
+        let mut retained = Vec::with_capacity(input.layers.len() * 2);
+        for l in input.layers {
+            let k_dev = match self.lookup_device("llm_prefix_store(k)", l.k_handle) {
+                Ok(d) => d.clone(),
+                Err(e) => {
+                    for r in retained {
+                        let _ = self.session.release_tensor(&r);
+                    }
+                    return Err(e);
+                }
+            };
+            let v_dev = match self.lookup_device("llm_prefix_store(v)", l.v_handle) {
+                Ok(d) => d.clone(),
+                Err(e) => {
+                    for r in retained {
+                        let _ = self.session.release_tensor(&r);
+                    }
+                    return Err(e);
+                }
+            };
+            if let Err(e) = self.session.retain_tensor(&k_dev) {
+                for r in retained {
+                    let _ = self.session.release_tensor(&r);
+                }
+                return Err(e);
+            }
+            retained.push(k_dev.clone());
+            if let Err(e) = self.session.retain_tensor(&v_dev) {
+                for r in retained {
+                    let _ = self.session.release_tensor(&r);
+                }
+                return Err(e);
+            }
+            retained.push(v_dev.clone());
+            cached_layers.push(CachedKvLayer {
+                layer: l.layer,
+                k_dev,
+                v_dev,
+                cap: l.cap,
+                kv_heads: l.kv_heads,
+                head_dim: l.head_dim,
+                dtype: l.dtype,
+                cache: l.cache,
+            });
+        }
+        self.session.store_llm_prefix(CachedPrefixEntry {
+            role: input.role,
+            model_ptr: input.model_ptr,
+            config_digest: input.config_digest,
+            weights_revision: input.weights_revision,
+            adapter_digest: input.adapter_digest,
+            template_id: input.template_id,
+            consumed: input.consumed,
+            tokens: input.tokens,
+            positions: input.positions,
+            kinds: input.kinds,
+            media_digests: input.media_digests,
+            layers: cached_layers,
+            last_used_seq: 0,
+        });
+        Ok(())
+    }
+
+    #[allow(private_interfaces)]
+    fn record_llm_stat(&mut self, event: LlmStatEvent) {
+        match event {
+            LlmStatEvent::GraphRecorded => {
+                self.llm_stats.graph_recordings = self.llm_stats.graph_recordings.saturating_add(1);
+            }
+            LlmStatEvent::GraphReused => {
+                self.llm_stats.graph_reuses = self.llm_stats.graph_reuses.saturating_add(1);
+            }
+            LlmStatEvent::InPlaceKvWrite => {
+                self.llm_stats.in_place_kv_writes =
+                    self.llm_stats.in_place_kv_writes.saturating_add(1);
+            }
+            LlmStatEvent::CowKvWrite => {
+                self.llm_stats.cow_kv_writes = self.llm_stats.cow_kv_writes.saturating_add(1);
+            }
+            LlmStatEvent::KvGrow => {
+                self.llm_stats.kv_grows = self.llm_stats.kv_grows.saturating_add(1);
+            }
+            LlmStatEvent::PrefixCacheHit => {
+                self.llm_stats.prefix_cache_hits =
+                    self.llm_stats.prefix_cache_hits.saturating_add(1);
+            }
+            LlmStatEvent::PrefixCacheMiss => {
+                self.llm_stats.prefix_cache_misses =
+                    self.llm_stats.prefix_cache_misses.saturating_add(1);
+            }
+            LlmStatEvent::Timing {
+                prefill_us,
+                ttft_us,
+                first_visible_text_us,
+                decode_us,
+                prefill_tokens,
+                decode_steps,
+            } => {
+                self.llm_stats.last_prefill_us = prefill_us;
+                self.llm_stats.last_ttft_us = ttft_us;
+                self.llm_stats.last_first_visible_text_us = first_visible_text_us;
+                self.llm_stats.last_decode_us = decode_us;
+                self.llm_stats.last_prefill_tokens = prefill_tokens;
+                self.llm_stats.last_decode_steps = decode_steps;
+            }
+        }
+    }
+
+    fn should_capture_prefill_logits(&self) -> bool {
+        self.capture_prefill_logits
+    }
+
+    fn record_prefill_logits(&mut self, logits: Vec<f32>) {
+        self.last_prefill_logits = Some(logits);
     }
 
     fn slot_tokenizer(&self, role: &str) -> AuthorResult<Tokenizer> {

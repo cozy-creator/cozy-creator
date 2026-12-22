@@ -11,12 +11,14 @@
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 
 use serde::{Deserialize, Serialize};
 
+use crate::author::needs::SlotConfig;
 use crate::author::net::{
     AuthorError, AuthorResult, BiasMode, Index, InputRecorder, Net, RecordedSeq, RecordedSeqSeg,
     Value, WeightResolver, WeightSlot,
@@ -404,7 +406,7 @@ pub enum Approx {
     },
 }
 
-/// Unified paper-port attention specification (`A13`).
+/// Unified paper-port attention specification (`A13`, `f0fb08ccc` §5).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Attn<'g> {
     pub heads: usize,
@@ -415,6 +417,8 @@ pub struct Attn<'g> {
     pub segments: Option<(Seq<'g>, Seq<'g>)>,
     pub key_len: Option<Value<'g>>,
     pub bias: Option<Bias<'g>>,
+    pub query_rows: Option<Value<'g>>,
+    pub select: Option<Value<'g>>,
     pub approx: Approx,
 }
 
@@ -429,6 +433,8 @@ impl<'g> Attn<'g> {
             segments: None,
             key_len: None,
             bias: None,
+            query_rows: None,
+            select: None,
             approx: Approx::Exact,
         }
     }
@@ -587,11 +593,28 @@ impl<'g> Ops<'g> {
     where
         F: for<'a> FnOnce(&Ops<'a>, &[Value<'a>]) -> AuthorResult<Vec<Value<'a>>>,
     {
-        Net::record_multi_with_slot_and_rank(
+        Self::record_multi_with_context(default_slot, ulysses_rank, input_descs, resolver, None, f)
+    }
+
+    /// Record a multi-output `forward(ops, inputs)` with explicit slot, Ulysses rank topology,
+    /// and validated per-slot JSON configurations (`Ops::config::<C>()`).
+    pub(crate) fn record_multi_with_context<F>(
+        default_slot: impl Into<String>,
+        ulysses_rank: UlyssesRankConfig,
+        input_descs: &[(&str, TensorDesc)],
+        resolver: &dyn WeightResolver,
+        slot_configs: Option<&BTreeMap<String, serde_json::Value>>,
+        f: F,
+    ) -> AuthorResult<OpGraph>
+    where
+        F: for<'a> FnOnce(&Ops<'a>, &[Value<'a>]) -> AuthorResult<Vec<Value<'a>>>,
+    {
+        Net::record_multi_with_context(
             default_slot,
             ulysses_rank,
             input_descs,
             resolver,
+            slot_configs,
             |net, vals| {
                 // Borrow `net` via zero-cost sub("") copy referencing the same interior-mutable sink.
                 let ops = Ops::from_net(net.sub(""));
@@ -619,6 +642,20 @@ impl<'g> Ops<'g> {
     #[inline]
     pub fn active_adapter_subset(&self) -> Option<&[String]> {
         self.net.active_adapter_subset()
+    }
+
+    /// Read the scoped role's validated typed configuration (`SlotConfig`) (`f0fb08ccc` §4).
+    pub fn config<C: SlotConfig>(&self) -> AuthorResult<C> {
+        self.net.config::<C>()
+    }
+
+    /// Mark an upstream named tap site (live ONLY when selected in requested `Taps`) (`f0fb08ccc` §4).
+    pub fn tap_layer(&self, name: &'static str, layer: Option<usize>, v: Value<'g>) -> Value<'g> {
+        self.net.tap_layer(name, layer, v)
+    }
+
+    pub(crate) fn recorded_taps(&self) -> Vec<(&'static str, Option<usize>, Value<'g>)> {
+        self.net.recorded_taps()
     }
 
     /// Return a child [`Ops`] with `name` appended to the dot-separated key prefix.
@@ -717,6 +754,20 @@ impl<'g> Ops<'g> {
                     "attention q expects 4D [B, S, H, D], got {:?}",
                     q_desc.shape
                 ),
+            });
+        }
+        if p.query_rows.is_some() {
+            return Err(AuthorError::Unsupported {
+                op: "attention".into(),
+                detail: "attention query_rows subsetting not yet supported on current backend"
+                    .into(),
+            });
+        }
+        if p.select.is_some() {
+            return Err(AuthorError::Unsupported {
+                op: "attention".into(),
+                detail: "sparse attention select indices not yet supported on current backend"
+                    .into(),
             });
         }
         let batch = q_desc.shape[0];
@@ -924,6 +975,44 @@ impl<'g> Ops<'g> {
             prec_override,
             &extra_inputs,
             Some(attn_extra),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn kv_attention(
+        &self,
+        name: &str,
+        q: Value<'g>,
+        k_new: Option<Value<'g>>,
+        v_new: Option<Value<'g>>,
+        k_prefix: Option<Value<'g>>,
+        v_prefix: Option<Value<'g>>,
+        prefix_len: Option<Value<'g>>,
+        valid_q_len: Value<'g>,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        mask: AttentionMask,
+        scale: Option<CanonicalF32>,
+        sliding_window: Option<u32>,
+        precision_override: Option<PrecisionReq>,
+    ) -> AuthorResult<Value<'g>> {
+        self.net.kv_attention(
+            name,
+            q,
+            k_new,
+            v_new,
+            k_prefix,
+            v_prefix,
+            prefix_len,
+            valid_q_len,
+            heads,
+            kv_heads,
+            head_dim,
+            mask,
+            scale,
+            sliding_window,
+            precision_override,
         )
     }
 
@@ -1328,6 +1417,44 @@ impl<'g> Ops<'g> {
         theta: f32,
     ) -> AuthorResult<Value<'g>> {
         self.net.rope(x, cos, sin, interleaved, theta)
+    }
+    /// Logical token embedding gather `table[ids]` (`f0fb08ccc` §4/§5).
+    pub fn embedding(&self, table: &str, ids: Value<'g>) -> AuthorResult<Value<'g>> {
+        self.net.embedding(table, ids)
+    }
+    /// Indexed row gather along `axis` (`inputs = [x, indices]`, `f0fb08ccc` §4/§5).
+    pub fn gather_rows(
+        &self,
+        x: Value<'g>,
+        indices: Value<'g>,
+        axis: usize,
+    ) -> AuthorResult<Value<'g>> {
+        self.net.gather_rows(x, indices, axis)
+    }
+    /// Position-indexed RoPE / NeoX (`inputs = [x, pos]`, `f0fb08ccc` §4/§5).
+    pub fn rope_pos(
+        &self,
+        x: Value<'g>,
+        pos: Value<'g>,
+        rot_dim: usize,
+        interleaved: bool,
+        theta: f32,
+    ) -> AuthorResult<Value<'g>> {
+        self.net
+            .rope_pos_sections(x, pos, rot_dim, interleaved, theta, [0, 0, 0, 0])
+    }
+    /// Position-indexed M-RoPE / IM-RoPE with explicit axis sections (`f0fb08ccc` §4/§5).
+    pub fn rope_pos_sections(
+        &self,
+        x: Value<'g>,
+        pos: Value<'g>,
+        rot_dim: usize,
+        interleaved: bool,
+        theta: f32,
+        sections: [i32; 4],
+    ) -> AuthorResult<Value<'g>> {
+        self.net
+            .rope_pos_sections(x, pos, rot_dim, interleaved, theta, sections)
     }
     pub fn add(&self, a: Value<'g>, b: Value<'g>) -> AuthorResult<Value<'g>> {
         self.net.add(a, b)

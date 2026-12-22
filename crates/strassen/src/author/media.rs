@@ -2285,6 +2285,8 @@ pub enum Enhance {
     Resolved {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        negative_prompt: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         canvas: Option<Canvas>,
         lineage: CallId,
     },
@@ -2365,10 +2367,22 @@ impl Prompt {
     ) -> Self {
         self.enhance = Enhance::Resolved {
             text: text.into(),
+            negative_prompt: None,
             canvas,
             lineage,
         };
         self
+    }
+
+    /// Optional negative prompt emitted by an enhancer (`Enhance::Resolved`), if any.
+    #[inline]
+    pub fn negative_prompt_hint(&self) -> Option<&str> {
+        match &self.enhance {
+            Enhance::Resolved {
+                negative_prompt, ..
+            } => negative_prompt.as_deref(),
+            Enhance::Auto | Enhance::Off => None,
+        }
     }
 
     /// Effective prompt text (resolved enhanced text when [`Enhance::Resolved`], else raw `text`).

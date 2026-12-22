@@ -350,6 +350,7 @@ pub struct Tokenizer {
     max_input_chars_per_word: usize,
     byte_fallback: bool,
     default_max_length: Option<usize>,
+    chat_template: Option<String>,
     byte_encoder: [char; 256],
     byte_decoder: HashMap<char, u8>,
 }
@@ -359,6 +360,125 @@ impl Tokenizer {
     pub fn from_file(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path)?;
         Self::from_json_str(&raw)
+    }
+
+    /// Parse a HuggingFace `tokenizer.json` document from UTF-8 bytes.
+    pub fn from_hf_tokenizer_json(bytes: &[u8]) -> Result<Self> {
+        Self::from_json_bytes(bytes)
+    }
+
+    /// Load a HuggingFace tokenizer directory containing `tokenizer.json`, plus optional
+    /// `tokenizer_config.json` and `chat_template.jinja`.
+    pub fn from_hf_dir(dir: &Path) -> Result<Self> {
+        let tok_path = dir.join("tokenizer.json");
+        let raw = fs::read(&tok_path)?;
+        let mut tok = Self::from_hf_tokenizer_json(&raw)?;
+        let cfg_path = dir.join("tokenizer_config.json");
+        if cfg_path.is_file() {
+            let cfg_bytes = fs::read(&cfg_path)?;
+            tok = tok.with_hf_tokenizer_config_json(&cfg_bytes)?;
+        }
+        if tok.chat_template.is_none() {
+            let jinja_path = dir.join("chat_template.jinja");
+            if jinja_path.is_file() {
+                let tmpl = fs::read_to_string(&jinja_path)?;
+                if !tmpl.trim().is_empty() {
+                    tok.chat_template = Some(tmpl);
+                }
+            }
+        }
+        Ok(tok)
+    }
+
+    /// Apply HuggingFace `tokenizer_config.json` metadata (chat template and explicit
+    /// BOS/EOS/PAD/UNK/special token declarations) to an already-parsed [`Tokenizer`].
+    pub fn with_hf_tokenizer_config_json(mut self, bytes: &[u8]) -> Result<Self> {
+        let s = std::str::from_utf8(bytes)
+            .map_err(|e| Error::Config(format!("tokenizer_config.json is not valid UTF-8: {e}")))?;
+        let root: Value = serde_json::from_str(s)?;
+        let Some(obj) = root.as_object() else {
+            return Err(Error::Config(
+                "tokenizer_config.json must be a JSON object".into(),
+            ));
+        };
+
+        if let Some(ct_val) = obj.get("chat_template") {
+            match ct_val {
+                Value::String(tmpl) if !tmpl.trim().is_empty() => {
+                    self.chat_template = Some(tmpl.clone());
+                }
+                Value::Array(items) => {
+                    let chosen = items
+                        .iter()
+                        .find(|item| {
+                            item.get("name").and_then(Value::as_str) == Some("default")
+                        })
+                        .or_else(|| items.first())
+                        .and_then(|item| item.get("template").and_then(Value::as_str))
+                        .filter(|t| !t.trim().is_empty());
+                    if let Some(tmpl) = chosen {
+                        self.chat_template = Some(tmpl.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let extract_token_str = |key: &str| -> Option<String> {
+            match obj.get(key)? {
+                Value::String(t) if !t.is_empty() => Some(t.clone()),
+                Value::Object(m) => m
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_owned),
+                _ => None,
+            }
+        };
+
+        for (key, slot) in [
+            ("bos_token", &mut self.special.bos),
+            ("eos_token", &mut self.special.eos),
+            ("pad_token", &mut self.special.pad),
+            ("unk_token", &mut self.special.unk),
+        ] {
+            if let Some(tok_str) = extract_token_str(key)
+                && let Some(&id) = self.vocab.get(&tok_str)
+            {
+                *slot = Some((tok_str, id));
+                self.special_token_ids.insert(id);
+            }
+        }
+
+        if let Some(decoder) = obj.get("added_tokens_decoder").and_then(Value::as_object) {
+            for (id_str, entry) in decoder {
+                if let Some(content) = entry.get("content").and_then(Value::as_str)
+                    && let Ok(id) = id_str.parse::<u32>()
+                {
+                    let is_special = entry
+                        .get("special")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if is_special && self.id_to_token.get(&id).map(String::as_str) == Some(content) {
+                        self.special_token_ids.insert(id);
+                    }
+                }
+            }
+        }
+
+        Ok(self)
+    }
+
+    /// Return the attached HuggingFace `tokenizer_config.json` / `chat_template.jinja` / GGUF
+    /// chat template string, if present.
+    pub fn chat_template(&self) -> Option<&str> {
+        self.chat_template.as_deref()
+    }
+
+    /// Attach or override the tokenizer's chat template string.
+    pub fn with_chat_template(mut self, template: impl Into<String>) -> Self {
+        self.chat_template = Some(template.into());
+        self
     }
 
     /// Parse a HuggingFace `tokenizer.json` document from UTF-8 bytes.
@@ -665,6 +785,7 @@ impl Tokenizer {
             max_input_chars_per_word,
             byte_fallback,
             default_max_length,
+            chat_template: None,
             byte_encoder,
             byte_decoder,
         })
@@ -988,6 +1109,7 @@ impl Tokenizer {
             max_input_chars_per_word: DEFAULT_MAX_INPUT_CHARS_PER_WORD,
             byte_fallback,
             default_max_length: None,
+            chat_template: meta.chat_template.clone(),
             byte_encoder,
             byte_decoder,
         })
@@ -1037,6 +1159,7 @@ impl Tokenizer {
             max_input_chars_per_word: DEFAULT_MAX_INPUT_CHARS_PER_WORD,
             byte_fallback: false,
             default_max_length: None,
+            chat_template: None,
             byte_encoder,
             byte_decoder,
         }
@@ -4254,5 +4377,45 @@ mod tests {
         assert_eq!((tok.decode_token_bytes(1).as_deref(), tok.decode_token_bytes(2).as_deref(), tok.decode_bytes(&[1, 2, 0], true), tok.decode_bytes(&[1, 2, 0], false), tok.is_special_token(0), tok.is_special_token(1)), (Some(&rocket[..2]), Some(&rocket[2..]), rocket.to_vec(), [rocket, b"<|im_end|>"].concat(), true, false));
         let spm = Tokenizer::from_gguf_metadata(&GgufTokenizerMetadata { model: "gemma4".into(), tokens: vec!["<eos>".into(), "▁hi".into(), "<0xC3>".into(), "<0xA9>".into()], token_types: vec![3, 1, 6, 6], eos_token_id: Some(0), add_space_prefix: Some(true), ..GgufTokenizerMetadata::default() }).unwrap();
         assert_eq!((spm.decode_token_bytes(1).as_deref(), spm.decode_token_bytes(2).as_deref(), spm.decode_token_bytes(3).as_deref(), spm.decode_bytes(&[1, 2, 3, 0], true)), (Some(b" hi".as_slice()), Some(&[0xC3][..]), Some(&[0xA9][..]), "hié".as_bytes().to_vec()));
+    }
+
+    #[test]
+    fn hf_tokenizer_json_and_tokenizer_config_wire_chat_template_and_specials() {
+        let tok_json = serde_json::json!({
+            "added_tokens": [
+                {"id": 0, "content": "<|endoftext|>", "special": true},
+                {"id": 1, "content": "<|im_start|>", "special": true},
+                {"id": 2, "content": "<|im_end|>", "special": true}
+            ],
+            "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false},
+            "decoder": {"type": "ByteLevel"},
+            "model": {
+                "type": "BPE",
+                "vocab": {
+                    "<|endoftext|>": 0,
+                    "<|im_start|>": 1,
+                    "<|im_end|>": 2,
+                    "hi": 3
+                },
+                "merges": []
+            }
+        });
+        let cfg_json = serde_json::json!({
+            "bos_token": null,
+            "eos_token": {"content": "<|im_end|>"},
+            "pad_token": "<|endoftext|>",
+            "chat_template": "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}"
+        });
+        let tok = Tokenizer::from_hf_tokenizer_json(&serde_json::to_vec(&tok_json).unwrap())
+            .unwrap()
+            .with_hf_tokenizer_config_json(&serde_json::to_vec(&cfg_json).unwrap())
+            .unwrap();
+        assert_eq!(tok.special_tokens().eos, Some(("<|im_end|>".to_owned(), 2)));
+        assert_eq!(
+            tok.special_tokens().pad,
+            Some(("<|endoftext|>".to_owned(), 0))
+        );
+        assert!(tok.chat_template().unwrap().contains("<|im_start|>"));
+        assert!(tok.is_special_token(2));
     }
 }

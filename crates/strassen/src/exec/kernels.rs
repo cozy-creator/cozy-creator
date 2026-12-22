@@ -1,8 +1,8 @@
 //! Pure `const` kernel dispatch table and per-op precision/SM selection (`strassen::exec::kernels`).
 //!
-//! Every CUDA row names a real slot in `crates/strassen-kernels/kernels.toml` or cuBLASLt, with the
-//! SM list, activation dtypes, head dims and workspace arguments the registry declares
-//! (`every_kernel_row_matches_kernels_toml` cross-checks them), or is an explicit
+//! Every CUDA row names a real slot in `crates/strassen-kernels/csrc/include/strassen_kernels_abi.h`
+//! or cuBLASLt, with the SM list, activation dtypes, head dims and workspace arguments the header
+//! declares (`every_kernel_row_matches_abi_header` cross-checks them), or is an explicit
 //! `KernelSource::Backend` row for an op `CudaExecBackend` still lowers itself. Library workspaces
 //! are never guessed: they stay unresolved until preparation runs the vendor query (D18), and
 //! planning refuses while any workspace is unresolved.
@@ -49,7 +49,7 @@ impl ExecTarget {
         Self::CpuRef,
     ];
 
-    /// Canonical string identifier (matches the `sm` entries in `kernels.toml`).
+    /// Canonical string identifier (matches the `sm` entries in `strassen_kernels_abi.h`).
     #[inline]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -128,7 +128,7 @@ impl SmMask {
             | Self::SM121.0,
     );
     pub const ALL: Self = Self(Self::ALL_CUDA.0 | Self::CPU_REF.0);
-    /// `kernels.toml` SM list of the INT8 `mma.sync` kernels (no INT8 tensor cores on sm103).
+    /// `strassen_kernels_abi.h` SM list of the INT8 `mma.sync` kernels (no INT8 tensor cores on sm103).
     pub const INT8_MMA: Self = Self(Self::ALL_CUDA.0 & !Self::SM103.0);
     /// `kernels.toml` SM list of `gemm_fp8_tma`.
     pub const FP8_TMA: Self =
@@ -228,7 +228,7 @@ impl EncodingMatch {
     }
 }
 
-/// Head-dimension constraint for attention kernels, taken from `kernels.toml` `head_dims`.
+/// Head-dimension constraint for attention kernels, taken from `strassen_kernels_abi.h` `head_dims`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HeadDimConstraint {
     Any,
@@ -245,9 +245,7 @@ impl HeadDimConstraint {
             (Self::OneOf(dims), Some(actual)) => {
                 i32::try_from(actual).is_ok_and(|d| dims.contains(&d))
             }
-            (Self::Max(hi), Some(actual)) => {
-                i32::try_from(actual).is_ok_and(|d| d > 0 && d <= hi)
-            }
+            (Self::Max(hi), Some(actual)) => i32::try_from(actual).is_ok_and(|d| d > 0 && d <= hi),
             (Self::Range { min, max }, Some(actual)) => {
                 i32::try_from(actual).is_ok_and(|d| d >= min && d <= max)
             }
@@ -282,7 +280,7 @@ impl HeadDimConstraint {
 pub enum WorkspaceRule {
     /// The kernel takes no workspace argument.
     Zero,
-    /// Exact bytes come from `query` (a `kernels.toml` `*_workspace_bytes` slot or the cuBLASLt
+    /// Exact bytes come from `query` (a `strassen_kernels_abi.h` `*_workspace_bytes` slot or the cuBLASLt
     /// heuristic) run during preparation; unknown at selection time.
     Prepared { query: &'static str },
 }
@@ -290,7 +288,7 @@ pub enum WorkspaceRule {
 /// Where a [`KernelRow`]'s implementation lives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KernelSource {
-    /// `kernels.toml` sidecar slot named by `kernel_id`.
+    /// `strassen_kernels_abi.h` sidecar slot named by `kernel_id`.
     Sidecar,
     /// cuBLASLt `cublasLtMatmul` from the system library.
     CublasLt,
@@ -452,7 +450,7 @@ const BASE: KernelRow = KernelRow {
     priority: 10,
 };
 
-/// `kernels.toml` row for every CUDA SM, weight encoding matching its activation dtype.
+/// `strassen_kernels_abi.h` row for every CUDA SM, weight encoding matching its activation dtype.
 #[rustfmt::skip]
 const fn sidecar(kernel_id: &'static str, op_tag: OpTag, activation: DTypeMask, encoding: EncodingMatch, workspace: WorkspaceRule) -> KernelRow {
     KernelRow { kernel_id, op_tag, activation, encoding, workspace, ..BASE }
@@ -664,6 +662,16 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_shard_sequence", OpTag::ShardSequence, EXACT) },
     KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_gather_sequence", OpTag::GatherSequence, EXACT) },
     cpu("cpu_ref_moe", OpTag::Moe, EXACT),
+    KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_embedding", OpTag::Embedding, EXACT) },
+    KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_gather_rows", OpTag::GatherRows, EXACT) },
+    cpu("cpu_ref_rope_pos", OpTag::RopePos, EXACT),
+    KernelRow { supports_gqa: true, ..cpu("cpu_ref_kv_attention", OpTag::KvAttention, EXACT) },
+    KernelRow { supports_gqa: true, ..cpu("cpu_ref_kv_attention_causal", OpTag::KvAttention, exact_sparsity(Sparsity::Causal)) },
+    KernelRow { activation: DTypeMask::ANY, ..backend("cuda_backend::embedding", OpTag::Embedding, EncodingMatch::DenseFloat) },
+    KernelRow { activation: DTypeMask::ANY, capture_safe: false, ..backend("cuda_backend::gather_rows", OpTag::GatherRows, NO_W) },
+    backend("cuda_backend::rope_pos", OpTag::RopePos, NO_W),
+    KernelRow { activation: HALF, layouts: LayoutMask::BSHD, supports_gqa: true, capture_safe: false, workspace: WorkspaceRule::Prepared { query: "kv_attention_workspace_bytes" }, ..backend("cuda_backend::kv_attention", OpTag::KvAttention, NO_W) },
+    KernelRow { activation: HALF, layouts: LayoutMask::BSHD, supports_gqa: true, effects: exact_sparsity(Sparsity::Causal), capture_safe: false, workspace: WorkspaceRule::Prepared { query: "kv_attention_workspace_bytes" }, ..backend("cuda_backend::kv_attention_causal", OpTag::KvAttention, NO_W) },
     cpu("cpu_ref_timestep_embedding", OpTag::TimestepEmbedding, EXACT),
     KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_tap", OpTag::Tap, EXACT) },
 ];
@@ -697,19 +705,31 @@ pub fn select_kernel_from_table(
         OpKind::Attention(params) | OpKind::MaskedAttention { params, .. } => {
             Some(params.head_dim)
         }
-        OpKind::RoPE { head_dim, .. } | OpKind::QkNormRope { head_dim, .. } => Some(*head_dim),
+        OpKind::KvAttention { head_dim, .. } => Some(*head_dim),
+        OpKind::RoPE { head_dim, .. }
+        | OpKind::QkNormRope { head_dim, .. }
+        | OpKind::RopePos { head_dim, .. } => Some(*head_dim),
         _ => None,
     };
     let is_gqa = matches!(
         &node.op,
         OpKind::Attention(params) | OpKind::MaskedAttention { params, .. }
             if params.kv_heads != params.heads
+    ) || matches!(
+        &node.op,
+        OpKind::KvAttention {
+            heads, kv_heads, ..
+        } if kv_heads != heads
     );
 
     // Enforce attention mask sparsity strictly alongside the site's precision requirement.
     let effective_req = match &node.op {
         OpKind::Attention(params) | OpKind::MaskedAttention { params, .. } => {
             let mask_sparsity = params.mask.required_sparsity().mask();
+            req.with_sparsity(req.allowed_sparsity.intersect(mask_sparsity))
+        }
+        OpKind::KvAttention { mask, .. } => {
+            let mask_sparsity = mask.required_sparsity().mask();
             req.with_sparsity(req.allowed_sparsity.intersect(mask_sparsity))
         }
         // Raw H2D weight transfer moves encoded bytes verbatim; its fidelity matches the payload.
@@ -815,7 +835,9 @@ pub fn resolve_workspaces(
     mut query: impl FnMut(&OpNode, &KernelChoice) -> Result<u64, PlanError>,
 ) -> Result<(), PlanError> {
     for choice in choices.iter_mut().filter(|c| c.workspace_bytes.is_none()) {
-        if super::cancel::requested() { return Err(PlanError::Cancelled); }
+        if super::cancel::requested() {
+            return Err(PlanError::Cancelled);
+        }
         let node = graph.node(choice.node_id).ok_or_else(|| {
             PlanError::InvalidGraph(format!("kernel choice for unknown node {}", choice.node_id))
         })?;
@@ -840,7 +862,9 @@ pub fn select_kernels_for_graph_with_table(
 ) -> Result<Vec<KernelChoice>, PlanError> {
     let mut choices = Vec::with_capacity(graph.nodes.len());
     for node in &graph.nodes {
-        if super::cancel::requested() { return Err(PlanError::Cancelled); }
+        if super::cancel::requested() {
+            return Err(PlanError::Cancelled);
+        }
         let mut input_descs = Vec::with_capacity(node.inputs.len());
         for &val_id in &node.inputs {
             let desc = graph.value_desc(val_id).ok_or_else(|| {
@@ -882,7 +906,12 @@ mod tests {
     use crate::exec::graph::{AttentionMask, AttentionParams, GraphBuilder, OperandQuantMask};
     use crate::exec::planner::{HardwareBudget, compile_plan_ladder, compile_plan_ladder_prepared};
 
-    const KERNELS_TOML: &str = include_str!("../../../strassen-kernels/kernels.toml");
+    const KERNELS_ABI_HEADER: &str =
+        include_str!("../../../strassen-kernels/csrc/include/strassen_kernels_abi.h");
+
+    const ALL_CUDA_SMS: &[&str] = &[
+        "sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121",
+    ];
 
     #[derive(Default)]
     struct Entry {
@@ -896,54 +925,90 @@ mod tests {
         first_arg: Option<String>,
     }
 
-    fn toml_list(line: &str) -> Vec<String> {
-        let rhs = line.split_once('=').map_or("", |(_, r)| r).trim();
-        let inner = rhs.trim_start_matches('[').trim_end_matches(']');
-        inner
-            .split(',')
-            .map(|s| s.trim().trim_matches('"').to_owned())
+    fn attr_str<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {
+        let needle = format!("{key} = \"");
+        let mut search_from = 0usize;
+        while let Some(rel) = attrs[search_from..].find(&needle) {
+            let pos = search_from + rel;
+            let boundary_ok = pos == 0
+                || attrs.as_bytes()[pos - 1].is_ascii_whitespace()
+                || attrs.as_bytes()[pos - 1] == b',';
+            if boundary_ok {
+                let start = pos + needle.len();
+                let end = attrs[start..].find('"')?;
+                return Some(&attrs[start..start + end]);
+            }
+            search_from = pos + 1;
+        }
+        None
+    }
+
+    fn csv(raw: &str) -> Vec<String> {
+        raw.split(',')
+            .map(str::trim)
             .filter(|s| !s.is_empty())
+            .map(str::to_owned)
             .collect()
     }
 
-    /// `[[kernel]]` entries of `kernels.toml` by name.
+    /// `STRASSEN_KERNEL(...)` + prototype entries of `strassen_kernels_abi.h` by name.
     fn registry() -> BTreeMap<String, Entry> {
         let mut out = BTreeMap::new();
-        for chunk in KERNELS_TOML.split("[[kernel]]").skip(1) {
-            let (mut name, mut e) = (None, Entry::default());
-            for line in chunk
-                .split("\n[[")
-                .next()
-                .unwrap_or(chunk)
-                .lines()
-                .map(str::trim)
-            {
-                match line.split_once(" = ").map(|(k, _)| k) {
-                    Some("name") => name = toml_list(line).pop(),
-                    Some("sm") => e.sm = toml_list(line),
-                    Some("domain") => e.domain = toml_list(line),
-                    Some("unit") => e.unit = toml_list(line).pop().unwrap_or_default(),
-                    Some("head_dims") => {
-                        e.head_dims = toml_list(line).iter().map(|d| d.parse().unwrap()).collect();
+        let mut lines = KERNELS_ABI_HEADER.lines().map(str::trim);
+        while let Some(line) = lines.next() {
+            let Some(rest) = line.strip_prefix("STRASSEN_KERNEL(") else {
+                continue;
+            };
+            let attrs = rest.strip_suffix(')').unwrap_or(rest);
+            let proto = lines
+                .find(|l| !l.is_empty())
+                .expect("STRASSEN_KERNEL must be followed by a prototype");
+            let lp = proto.find('(').expect("prototype missing `(`");
+            let rp = proto.rfind(')').expect("prototype missing `)`");
+            let name = proto[..lp]
+                .split_whitespace()
+                .last()
+                .expect("prototype missing function name")
+                .to_owned();
+            let params_raw = proto[lp + 1..rp].trim();
+            let mut e = Entry {
+                sm: match attr_str(attrs, "sm") {
+                    None | Some("all") => ALL_CUDA_SMS.iter().map(|s| (*s).to_owned()).collect(),
+                    Some(raw) => csv(raw),
+                },
+                domain: attr_str(attrs, "domain").map(csv).unwrap_or_default(),
+                head_dims: attr_str(attrs, "head_dims")
+                    .map(|raw| csv(raw).into_iter().map(|d| d.parse().unwrap()).collect())
+                    .unwrap_or_default(),
+                takes_workspace: false,
+                unit: attr_str(attrs, "unit").unwrap_or_default().to_owned(),
+                first_arg: None,
+            };
+            if !params_raw.is_empty() && params_raw != "void" {
+                for (idx, param) in params_raw.split(',').enumerate() {
+                    let p = param.trim();
+                    let name_start = p
+                        .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .map_or(0, |i| i + 1);
+                    let pname = &p[name_start..];
+                    let pty = p[..name_start].trim();
+                    if pname == "workspace_bytes" {
+                        e.takes_workspace = true;
                     }
-                    _ if line.starts_with("[\"") => {
-                        e.takes_workspace |= line.starts_with("[\"workspace_bytes\"");
-                        e.first_arg.get_or_insert_with(|| {
-                            toml_list(&format!("= {}", line.trim_end_matches(','))).remove(1)
-                        });
+                    if idx == 0 {
+                        e.first_arg = Some(pty.to_owned());
                     }
-                    _ => {}
                 }
             }
-            out.insert(name.expect("[[kernel]] without name"), e);
+            out.insert(name, e);
         }
         out
     }
 
     #[test]
-    fn every_kernel_row_matches_kernels_toml() {
+    fn every_kernel_row_matches_abi_header() {
         let reg = registry();
-        assert!(reg.len() > 200, "kernels.toml parse");
+        assert!(reg.len() > 200, "strassen_kernels_abi.h parse");
         let dtypes = [
             DType::Bf16,
             DType::Fp16,
@@ -959,14 +1024,14 @@ mod tests {
                 KernelSource::Sidecar => {
                     let e = reg
                         .get(id)
-                        .unwrap_or_else(|| panic!("'{id}' is not in kernels.toml"));
+                        .unwrap_or_else(|| panic!("'{id}' is not in strassen_kernels_abi.h"));
                     for &t in ExecTarget::ALL.iter().filter(|&&t| row.sm_mask.contains(t)) {
                         assert!(e.sm.iter().any(|s| s == t.as_str()), "'{id}' claims {t}");
                     }
                     // `domain` names input dtypes (bf16/f16/f32) and/or the quantized format the
                     // kernel computes in. A quantizing kernel must say so in its effects. When the
                     // domain names no input dtype, the row declares exactly one, checked against
-                    // the typed first argument or, behind `*const c_void`, the kernel source.
+                    // the typed first argument or, behind `const void*`, the kernel source.
                     let has = |tag: &str| e.domain.iter().any(|d| d == tag);
                     let quantizes: Vec<OperandQuant> = [
                         ("int8", OperandQuant::Int8),
@@ -1013,7 +1078,7 @@ mod tests {
                             panic!("'{id}' must declare one input dtype, got {inputs:?}");
                         };
                         match (input.first_arg.as_deref(), dt) {
-                            (Some("*const c_void"), _) => {
+                            (Some("const void*"), _) => {
                                 let c_type = match dt {
                                     DType::Bf16 => "__nv_bfloat16",
                                     DType::Fp16 => "__half",
@@ -1029,7 +1094,8 @@ mod tests {
                                 let reads = src.contains(&format!("const {c_type}*"));
                                 assert!(reads, "'{id}': {path} never reads const {c_type}*");
                             }
-                            (Some("*const i8"), DType::I8) | (Some("*const f32"), DType::F32) => {}
+                            (Some("const int8_t*"), DType::I8)
+                            | (Some("const float*"), DType::F32) => {}
                             (arg, _) => panic!("'{id}' first argument {arg:?} does not take {dt}"),
                         }
                     }
@@ -1056,7 +1122,10 @@ mod tests {
                         }
                         WorkspaceRule::Prepared { query } => {
                             assert!(e.takes_workspace, "'{id}' takes no workspace");
-                            assert!(reg.contains_key(query), "'{query}' is not in kernels.toml");
+                            assert!(
+                                reg.contains_key(query),
+                                "'{query}' is not in strassen_kernels_abi.h"
+                            );
                         }
                     }
                 }

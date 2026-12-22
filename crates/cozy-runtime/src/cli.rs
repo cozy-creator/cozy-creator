@@ -239,6 +239,8 @@ fn run_check_sidecar_abi(
             "schema_hash": schema_hash,
             "built_sm": built_sm,
             "sha256": info.sha256,
+            "kernel_count": info.manifest.kernel_count,
+            "active_kernel_count": info.manifest.active_kernel_count,
             "status": "ok",
         });
         println!("{}", serde_json::to_string(&payload)?);

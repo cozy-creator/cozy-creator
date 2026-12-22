@@ -5,11 +5,15 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Component as PathComponent, Path, PathBuf};
 #[cfg(feature = "cuda")]
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
+use serde::Deserialize;
 use tensorfs::ExecLayout;
 use tensorfs::format::{
     Body, Dtype as CozyDtype, Location, Metadata, Part, Tensor as CozyTensor, Value as CozyValue,
@@ -42,6 +46,110 @@ use crate::v1::weights::{BlockGroupManifest, ExpectedWeight, WeightManifest};
 
 const INT8_ROTATION: u64 = 256;
 const CONVERSION_POLICY_NONE: u8 = 0;
+const MAX_SAFETENSORS_HEADER_BYTES: u64 = 100 * 1024 * 1024;
+
+/// Logical weight key mapper mapping a raw checkpoint tensor key to an optional logical alias
+/// (e.g. HuggingFace LLM keys -> canonical GGUF logical names).
+pub type WeightKeyMapFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+/// Weight key filter predicate controlling which checkpoint tensors are mounted into a slot
+/// (e.g. excluding LM head weights for headless text-encoder mounts).
+pub type WeightKeyFilterFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+const WEIGHT_LEAF_SUFFIXES: &[&str] = &[
+    ".weight.scale_2",
+    ".weight.scale",
+    ".weight",
+    ".bias",
+    ".scale_2",
+    ".scale",
+];
+
+fn split_weight_suffix(key: &str) -> (&str, &str) {
+    for &suffix in WEIGHT_LEAF_SUFFIXES {
+        if let Some(stem) = key.strip_suffix(suffix) {
+            return (stem, suffix);
+        }
+    }
+    (key, "")
+}
+
+fn strip_hf_llm_prefixes(mut stem: &str) -> (&str, bool) {
+    let mut stripped = false;
+    loop {
+        if let Some(rest) = stem
+            .strip_prefix("text_encoder.")
+            .or_else(|| stem.strip_prefix("language_model."))
+            .or_else(|| stem.strip_prefix("model."))
+        {
+            stem = rest;
+            stripped = true;
+        } else {
+            break;
+        }
+    }
+    (stem, stripped)
+}
+
+/// Map a HuggingFace / TensorHub LLM tensor key (optionally prefixed with `text_encoder.`,
+/// `language_model.`, `model.language_model.`, or `model.`) to its canonical GGUF logical key
+/// (`token_embd`, `blk.{i}.attn_norm`, `blk.{i}.attn_q/k/v/qkv`, `blk.{i}.attn_q_norm/k_norm`,
+/// `blk.{i}.attn_output`, `blk.{i}.ffn_norm/gate/up/down/gate_up`, `output_norm`, `output`),
+/// preserving `.weight`, `.bias`, `.scale`, and `.scale_2` suffixes.
+pub fn hf_llm_to_gguf_key(raw: &str) -> Option<String> {
+    let (stem, suffix) = split_weight_suffix(raw);
+    let (core, stripped) = strip_hf_llm_prefixes(stem);
+
+    let mapped_stem = match core {
+        "embed_tokens" => "token_embd".to_owned(),
+        "norm" => "output_norm".to_owned(),
+        "lm_head" => "output".to_owned(),
+        _ => {
+            if let Some(after_layers) = core.strip_prefix("layers.") {
+                let (layer_idx, sub) = after_layers.split_once('.')?;
+                if layer_idx.is_empty() || !layer_idx.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                let mapped_sub = match sub {
+                    "input_layernorm" => "attn_norm",
+                    "self_attn.q_proj" => "attn_q",
+                    "self_attn.k_proj" => "attn_k",
+                    "self_attn.v_proj" => "attn_v",
+                    "self_attn.qkv_proj" => "attn_qkv",
+                    "self_attn.q_norm" => "attn_q_norm",
+                    "self_attn.k_norm" => "attn_k_norm",
+                    "self_attn.o_proj" => "attn_output",
+                    "post_attention_layernorm" => "ffn_norm",
+                    "mlp.gate_proj" => "ffn_gate",
+                    "mlp.up_proj" => "ffn_up",
+                    "mlp.down_proj" => "ffn_down",
+                    "mlp.gate_up_proj" => "ffn_gate_up",
+                    _ => return None,
+                };
+                format!("blk.{layer_idx}.{mapped_sub}")
+            } else if stripped
+                && (core.starts_with("blk.")
+                    || matches!(core, "token_embd" | "output_norm" | "output"))
+            {
+                core.to_owned()
+            } else {
+                return None;
+            }
+        }
+    };
+
+    let mapped = format!("{mapped_stem}{suffix}");
+    (mapped != raw).then_some(mapped)
+}
+
+/// Return `true` when `key` identifies an LM head tensor (`lm_head.*` or `output.*`, with optional
+/// `text_encoder.` / `language_model.` / `model.` prefixes). Does NOT match `output_norm.*` or
+/// `blk.{i}.attn_output.*`.
+pub fn is_lm_head_key(key: &str) -> bool {
+    let (stem, _) = split_weight_suffix(key);
+    let (core, _) = strip_hf_llm_prefixes(stem);
+    matches!(core, "lm_head" | "output")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncodedWeightPart {
@@ -60,13 +168,18 @@ pub struct EncodedWeightMeta {
 
 /// Mount descriptor binding one component of a TensorFS [`Checkpoint`] into a logical weight slot.
 ///
-/// Prefix remapping and host-side dense dtype conversions are intentionally disallowed here
-/// (`review-5400-author` S15): foreign names and dtypes must be normalized at import time.
+/// Host-side dense dtype conversions are intentionally disallowed here (`review-5400-author` S15):
+/// stored encodings and `Body::Encoded` quantized parts are preserved verbatim without CPU
+/// re-encoding. Optional read-only logical key aliasing (`with_key_map` / `with_hf_llm_aliases`)
+/// and key filtering (`with_key_filter` / `without_lm_head`) map foreign key schemas (such as
+/// HuggingFace LLM checkpoints) onto canonical model logical names with zero byte duplication.
 #[derive(Clone)]
 pub struct CheckpointMount {
     pub slot: String,
     pub checkpoint: Arc<Checkpoint>,
     pub component: String,
+    key_map: Option<WeightKeyMapFn>,
+    key_filter: Option<WeightKeyFilterFn>,
 }
 
 impl CheckpointMount {
@@ -79,7 +192,92 @@ impl CheckpointMount {
             slot: slot.into(),
             checkpoint,
             component: component.into(),
+            key_map: None,
+            key_filter: None,
         }
+    }
+
+    /// Attach a read-only logical key alias mapper preserving all `Body::Encoded` quantized parts
+    /// and companion `.scale` / `.scale_2` tensors.
+    pub fn with_key_map<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&str) -> Option<String> + Send + Sync + 'static,
+    {
+        self.key_map = Some(match self.key_map.take() {
+            Some(prev) => Arc::new(move |k| prev(k).or_else(|| f(k))),
+            None => Arc::new(f),
+        });
+        self
+    }
+
+    /// Alias HuggingFace / TensorHub LLM tensor keys (`model.embed_tokens.weight`,
+    /// `model.layers.{i}.*`, `model.norm.weight`, `lm_head.weight`, with optional
+    /// `text_encoder.` / `language_model.` / `model.language_model.` prefixes) to canonical GGUF
+    /// logical names while preserving `Body::Encoded` parts and `.scale` companions.
+    pub fn with_hf_llm_aliases(self) -> Self {
+        self.with_key_map(hf_llm_to_gguf_key)
+    }
+
+    /// Attach a key filter predicate; tensors failing the predicate on either raw or mapped key
+    /// are omitted from the mounted slot.
+    pub fn with_key_filter<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&str) -> bool + Send + Sync + 'static,
+    {
+        self.key_filter = Some(match self.key_filter.take() {
+            Some(prev) => Arc::new(move |k| prev(k) && f(k)),
+            None => Arc::new(f),
+        });
+        self
+    }
+
+    /// Exclude all LM head weights (`lm_head.*`, `output.*`) from this mount to guarantee headless
+    /// text-encoder execution cannot touch LM head weights.
+    pub fn without_lm_head(self) -> Self {
+        self.with_key_filter(|k| !is_lm_head_key(k))
+    }
+}
+
+/// Mount options for local HuggingFace `.safetensors` directories and shard sets.
+#[derive(Clone, Default)]
+pub struct SafetensorsMountOptions {
+    key_map: Option<WeightKeyMapFn>,
+    key_filter: Option<WeightKeyFilterFn>,
+}
+
+impl SafetensorsMountOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_key_map<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&str) -> Option<String> + Send + Sync + 'static,
+    {
+        self.key_map = Some(match self.key_map.take() {
+            Some(prev) => Arc::new(move |k| prev(k).or_else(|| f(k))),
+            None => Arc::new(f),
+        });
+        self
+    }
+
+    pub fn with_hf_llm_aliases(self) -> Self {
+        self.with_key_map(hf_llm_to_gguf_key)
+    }
+
+    pub fn with_key_filter<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&str) -> bool + Send + Sync + 'static,
+    {
+        self.key_filter = Some(match self.key_filter.take() {
+            Some(prev) => Arc::new(move |k| prev(k) && f(k)),
+            None => Arc::new(f),
+        });
+        self
+    }
+
+    pub fn without_lm_head(self) -> Self {
+        self.with_key_filter(|k| !is_lm_head_key(k))
     }
 }
 
@@ -346,6 +544,11 @@ enum EntrySource {
         parts: Vec<PackedPartPlan>,
         total_bytes: usize,
     },
+    FileSlice {
+        path: Arc<PathBuf>,
+        offset: u64,
+        length: usize,
+    },
 }
 
 #[derive(Clone)]
@@ -537,6 +740,33 @@ fn load_raw_entry(entry: &WeightEntry, ctx: &str) -> Result<Vec<u8>, ExecError> 
             }
             Ok(packed)
         }
+        EntrySource::FileSlice {
+            path,
+            offset,
+            length,
+        } => {
+            let mut file = File::open(path.as_ref()).map_err(|e| ExecError::Backend {
+                context: ctx.into(),
+                detail: format!("open safetensors shard '{}': {e}", path.display()),
+            })?;
+            file.seek(SeekFrom::Start(*offset))
+                .map_err(|e| ExecError::Backend {
+                    context: ctx.into(),
+                    detail: format!(
+                        "seek safetensors shard '{}' to offset {offset}: {e}",
+                        path.display()
+                    ),
+                })?;
+            let mut buf = vec![0u8; *length];
+            file.read_exact(&mut buf).map_err(|e| ExecError::Backend {
+                context: ctx.into(),
+                detail: format!(
+                    "read {length} B at offset {offset} from '{}': {e}",
+                    path.display()
+                ),
+            })?;
+            Ok(buf)
+        }
     }
 }
 
@@ -623,10 +853,32 @@ impl CheckpointWeightStore {
                 })?;
         let mut prepared = Vec::new();
         for t in &comp.tensors {
+            if let Some(ref filter) = mount.key_filter
+                && !filter(&t.key)
+            {
+                continue;
+            }
             let Some((entry, companions)) = build_checkpoint_entry(&mount.checkpoint, t)? else {
                 continue;
             };
-            for (idx, logical) in map_logical_keys(comp, &t.key).into_iter().enumerate() {
+            let mut logical_keys = map_logical_keys(comp, &t.key);
+            if let Some(ref mapper) = mount.key_map {
+                let base_keys = logical_keys.clone();
+                for k in &base_keys {
+                    if let Some(mapped) = mapper(k)
+                        && !logical_keys.contains(&mapped)
+                    {
+                        logical_keys.push(mapped);
+                    }
+                }
+            }
+            if let Some(ref filter) = mount.key_filter {
+                logical_keys.retain(|k| filter(k));
+                if logical_keys.is_empty() {
+                    continue;
+                }
+            }
+            for (idx, logical) in logical_keys.into_iter().enumerate() {
                 for (suffix, c) in &companions {
                     prepared.push((format!("{logical}{suffix}"), c.clone(), false));
                 }
@@ -650,6 +902,141 @@ impl CheckpointWeightStore {
             self.prebake_all_if_fit()?;
         }
         Ok(self)
+    }
+
+    /// Mount a local HuggingFace `.safetensors` directory (`model.safetensors.index.json`,
+    /// `model.safetensors`, or sorted `*.safetensors` shards) lazily into `slot`, reading ONLY
+    /// shard headers at mount time and loading exact tensor byte slices on demand.
+    pub fn mount_safetensors_dir(
+        &self,
+        slot: impl Into<String>,
+        dir: impl AsRef<Path>,
+        opts: SafetensorsMountOptions,
+    ) -> AuthorResult<usize> {
+        let dir = dir.as_ref();
+        let shards = discover_safetensors_shards(dir)?;
+        self.mount_safetensors_files(slot, shards, opts)
+    }
+
+    /// Mount an explicit list of local HuggingFace `.safetensors` shard files lazily into `slot`.
+    pub fn mount_safetensors_files<I, P>(
+        &self,
+        slot: impl Into<String>,
+        paths: I,
+        opts: SafetensorsMountOptions,
+    ) -> AuthorResult<usize>
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<Path>,
+    {
+        let slot = slot.into();
+        let mut seen_raw_keys = BTreeSet::new();
+        let mut prepared = Vec::new();
+        let mut mounted_tensors = 0usize;
+        let mut shard_count = 0usize;
+
+        for path_ref in paths {
+            shard_count += 1;
+            let path = Arc::new(path_ref.as_ref().to_path_buf());
+            let entries = parse_safetensors_file_headers(&path)?;
+            for parsed in entries {
+                if !seen_raw_keys.insert(parsed.key.clone()) {
+                    return Err(AuthorError::InvalidOp {
+                        op: "CheckpointWeightStore::mount_safetensors_files".into(),
+                        detail: format!(
+                            "duplicate safetensors key '{}' in shard '{}'",
+                            parsed.key,
+                            path.display()
+                        ),
+                    });
+                }
+                if let Some(ref filter) = opts.key_filter
+                    && !filter(&parsed.key)
+                {
+                    continue;
+                }
+                let mut logical_keys = vec![parsed.key.clone()];
+                if let Some(ref mapper) = opts.key_map
+                    && let Some(mapped) = mapper(&parsed.key)
+                    && !logical_keys.contains(&mapped)
+                {
+                    logical_keys.push(mapped);
+                }
+                if let Some(ref filter) = opts.key_filter {
+                    logical_keys.retain(|k| filter(k));
+                    if logical_keys.is_empty() {
+                        continue;
+                    }
+                }
+                let entry = WeightEntry {
+                    meta: WeightMeta::new(parsed.length as u64, parsed.encoding)
+                        .with_shape(parsed.shape),
+                    source: EntrySource::FileSlice {
+                        path: Arc::clone(&path),
+                        offset: parsed.offset,
+                        length: parsed.length,
+                    },
+                    encoded_meta: None,
+                };
+                mounted_tensors += 1;
+                for (idx, logical) in logical_keys.into_iter().enumerate() {
+                    prepared.push((logical, entry.clone(), idx == 0));
+                }
+            }
+        }
+
+        if shard_count == 0 {
+            return Err(AuthorError::InvalidOp {
+                op: "CheckpointWeightStore::mount_safetensors_files".into(),
+                detail: "no safetensors shard files provided".into(),
+            });
+        }
+
+        let (has_adapters, cache) = {
+            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+            st.slots.insert(slot.clone());
+            for (key, entry, overwrite) in prepared {
+                let k = (slot.clone(), key);
+                if overwrite || !st.entries.contains_key(&k) {
+                    st.entries.insert(k, entry);
+                }
+            }
+            self.revision.fetch_add(1, Ordering::AcqRel);
+            (!st.adapters.is_empty(), Arc::clone(&st.baked_cache))
+        };
+        cache.invalidate_source(self.source_id);
+        if has_adapters {
+            self.prebake_all_if_fit()?;
+        }
+        Ok(mounted_tensors)
+    }
+
+    /// Return a histogram of registered [`WeightEncoding`]s for `slot` (host diagnostics only).
+    pub fn slot_weight_encodings(&self, slot: &str) -> BTreeMap<WeightEncoding, usize> {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let mut counts = BTreeMap::new();
+        for ((s, k), entry) in st.overrides.iter().chain(
+            st.entries
+                .iter()
+                .filter(|(k, _)| !st.overrides.contains_key(*k)),
+        ) {
+            if s == slot && !k.ends_with(".scale") && !k.ends_with(".scale_2") {
+                *counts.entry(entry.meta.encoding).or_insert(0) += 1;
+            }
+        }
+        counts
+    }
+
+    /// Return the total number of keys registered under `slot`.
+    pub fn slot_key_count(&self, slot: &str) -> usize {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let mut keys = BTreeSet::new();
+        for (s, k) in st.entries.keys().chain(st.overrides.keys()) {
+            if s == slot {
+                keys.insert(k.as_str());
+            }
+        }
+        keys.len()
     }
 
     pub fn insert_bytes(
@@ -1732,6 +2119,264 @@ fn widen_scale_to_f32(
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct SafetensorsIndexFile {
+    weight_map: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct SafetensorsHeaderEntry {
+    dtype: String,
+    shape: Vec<u64>,
+    data_offsets: [u64; 2],
+}
+
+struct ParsedSafetensorsSlice {
+    key: String,
+    shape: Vec<usize>,
+    encoding: WeightEncoding,
+    offset: u64,
+    length: usize,
+}
+
+fn parse_safetensors_encoding(raw: &str) -> Option<(WeightEncoding, usize)> {
+    match raw {
+        "F32" => Some((WeightEncoding::F32, 4)),
+        "BF16" => Some((WeightEncoding::Bf16, 2)),
+        "F16" => Some((WeightEncoding::F16, 2)),
+        "F8_E4M3" => Some((WeightEncoding::Fp8, 1)),
+        "I8" => Some((WeightEncoding::Int8, 1)),
+        _ => None,
+    }
+}
+
+fn discover_safetensors_shards(dir: &Path) -> AuthorResult<Vec<PathBuf>> {
+    if !dir.is_dir() {
+        return Err(AuthorError::InvalidOp {
+            op: "CheckpointWeightStore::mount_safetensors_dir".into(),
+            detail: format!("safetensors directory does not exist: '{}'", dir.display()),
+        });
+    }
+    let index_path = dir.join("model.safetensors.index.json");
+    if index_path.is_file() {
+        let raw = std::fs::read_to_string(&index_path).map_err(|e| AuthorError::InvalidOp {
+            op: "CheckpointWeightStore::mount_safetensors_dir".into(),
+            detail: format!("read '{}': {e}", index_path.display()),
+        })?;
+        let index: SafetensorsIndexFile =
+            serde_json::from_str(&raw).map_err(|e| AuthorError::InvalidOp {
+                op: "CheckpointWeightStore::mount_safetensors_dir".into(),
+                detail: format!("parse '{}': {e}", index_path.display()),
+            })?;
+        let mut unique_rel = BTreeSet::new();
+        for shard_name in index.weight_map.values() {
+            let rel = Path::new(shard_name);
+            if shard_name.is_empty()
+                || !rel
+                    .components()
+                    .all(|c| matches!(c, PathComponent::Normal(_)))
+            {
+                return Err(AuthorError::InvalidOp {
+                    op: "CheckpointWeightStore::mount_safetensors_dir".into(),
+                    detail: format!(
+                        "unsafe shard path '{shard_name}' in '{}'",
+                        index_path.display()
+                    ),
+                });
+            }
+            unique_rel.insert(shard_name.clone());
+        }
+        if unique_rel.is_empty() {
+            return Err(AuthorError::InvalidOp {
+                op: "CheckpointWeightStore::mount_safetensors_dir".into(),
+                detail: format!("empty weight_map in '{}'", index_path.display()),
+            });
+        }
+        let mut shards = Vec::with_capacity(unique_rel.len());
+        for rel in unique_rel {
+            let p = dir.join(&rel);
+            if !p.is_file() {
+                return Err(AuthorError::InvalidOp {
+                    op: "CheckpointWeightStore::mount_safetensors_dir".into(),
+                    detail: format!("missing shard '{}' listed in index", p.display()),
+                });
+            }
+            shards.push(p);
+        }
+        return Ok(shards);
+    }
+
+    let single = dir.join("model.safetensors");
+    if single.is_file() {
+        return Ok(vec![single]);
+    }
+
+    let mut shards = Vec::new();
+    let entries = std::fs::read_dir(dir).map_err(|e| AuthorError::InvalidOp {
+        op: "CheckpointWeightStore::mount_safetensors_dir".into(),
+        detail: format!("read directory '{}': {e}", dir.display()),
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|e| AuthorError::InvalidOp {
+            op: "CheckpointWeightStore::mount_safetensors_dir".into(),
+            detail: format!("scan directory '{}': {e}", dir.display()),
+        })?;
+        let p = entry.path();
+        if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("safetensors") {
+            shards.push(p);
+        }
+    }
+    shards.sort();
+    if shards.is_empty() {
+        return Err(AuthorError::InvalidOp {
+            op: "CheckpointWeightStore::mount_safetensors_dir".into(),
+            detail: format!("no .safetensors files found in '{}'", dir.display()),
+        });
+    }
+    Ok(shards)
+}
+
+fn parse_safetensors_file_headers(path: &Path) -> AuthorResult<Vec<ParsedSafetensorsSlice>> {
+    let op = || format!("CheckpointWeightStore::mount_safetensors('{}')", path.display());
+    let mut file = File::open(path).map_err(|e| AuthorError::InvalidOp {
+        op: op(),
+        detail: format!("open shard: {e}"),
+    })?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| AuthorError::InvalidOp {
+            op: op(),
+            detail: format!("stat shard: {e}"),
+        })?
+        .len();
+    if file_len < 8 {
+        return Err(AuthorError::InvalidOp {
+            op: op(),
+            detail: format!("truncated safetensors file ({file_len} bytes)"),
+        });
+    }
+    let mut len_buf = [0u8; 8];
+    file.read_exact(&mut len_buf)
+        .map_err(|e| AuthorError::InvalidOp {
+            op: op(),
+            detail: format!("read header length: {e}"),
+        })?;
+    let header_len = u64::from_le_bytes(len_buf);
+    if header_len == 0 || header_len > MAX_SAFETENSORS_HEADER_BYTES {
+        return Err(AuthorError::InvalidOp {
+            op: op(),
+            detail: format!(
+                "safetensors header length {header_len} out of bounds (1..={MAX_SAFETENSORS_HEADER_BYTES})"
+            ),
+        });
+    }
+    let data_start = 8u64.checked_add(header_len).ok_or_else(|| AuthorError::InvalidOp {
+        op: op(),
+        detail: "safetensors header length overflow".into(),
+    })?;
+    if data_start > file_len {
+        return Err(AuthorError::InvalidOp {
+            op: op(),
+            detail: format!("safetensors header ({data_start} B) exceeds file size ({file_len} B)"),
+        });
+    }
+    let header_len_usize = usize::try_from(header_len).map_err(|_| AuthorError::InvalidOp {
+        op: op(),
+        detail: "safetensors header length exceeds usize".into(),
+    })?;
+    let mut header_bytes = vec![0u8; header_len_usize];
+    file.read_exact(&mut header_bytes)
+        .map_err(|e| AuthorError::InvalidOp {
+            op: op(),
+            detail: format!("read safetensors header: {e}"),
+        })?;
+    let header_str = std::str::from_utf8(&header_bytes).map_err(|e| AuthorError::InvalidOp {
+        op: op(),
+        detail: format!("safetensors header invalid UTF-8: {e}"),
+    })?;
+    let mut doc: BTreeMap<String, serde_json::Value> =
+        serde_json::from_str(header_str).map_err(|e| AuthorError::InvalidOp {
+            op: op(),
+            detail: format!("safetensors header invalid JSON object: {e}"),
+        })?;
+    doc.remove("__metadata__");
+
+    let data_len = file_len - data_start;
+    let mut spans: Vec<(u64, u64, String)> = Vec::with_capacity(doc.len());
+    let mut parsed = Vec::with_capacity(doc.len());
+
+    for (key, value) in doc {
+        let entry: SafetensorsHeaderEntry =
+            serde_json::from_value(value).map_err(|e| AuthorError::InvalidOp {
+                op: op(),
+                detail: format!("tensor '{key}': invalid header entry: {e}"),
+            })?;
+        let [start, end] = entry.data_offsets;
+        if start > end || end > data_len {
+            return Err(AuthorError::InvalidOp {
+                op: op(),
+                detail: format!(
+                    "tensor '{key}': invalid data_offsets [{start}, {end}] for payload {data_len} B"
+                ),
+            });
+        }
+        spans.push((start, end, key.clone()));
+        let Some((encoding, elem_bytes)) = parse_safetensors_encoding(&entry.dtype) else {
+            continue;
+        };
+        let mut shape = Vec::with_capacity(entry.shape.len());
+        for &d in &entry.shape {
+            let dim = usize::try_from(d).map_err(|_| AuthorError::InvalidOp {
+                op: op(),
+                detail: format!("tensor '{key}': dimension {d} overflows usize"),
+            })?;
+            shape.push(dim);
+        }
+        let expected_bytes = shape
+            .iter()
+            .try_fold(elem_bytes, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| AuthorError::InvalidOp {
+                op: op(),
+                detail: format!("tensor '{key}': shape {shape:?} byte size overflows usize"),
+            })?;
+        let span_len = end - start;
+        if span_len != expected_bytes as u64 {
+            return Err(AuthorError::InvalidOp {
+                op: op(),
+                detail: format!(
+                    "tensor '{key}': data_offsets span {span_len} B != expected {expected_bytes} B for shape {shape:?} ({})",
+                    entry.dtype
+                ),
+            });
+        }
+        let abs_offset = data_start
+            .checked_add(start)
+            .ok_or_else(|| AuthorError::InvalidOp {
+                op: op(),
+                detail: format!("tensor '{key}': file offset overflow"),
+            })?;
+        parsed.push(ParsedSafetensorsSlice {
+            key,
+            shape,
+            encoding,
+            offset: abs_offset,
+            length: expected_bytes,
+        });
+    }
+
+    spans.sort_unstable_by_key(|s| (s.0, s.1));
+    if let Some(pair) = spans.windows(2).find(|w| w[0].1 > w[1].0) {
+        return Err(AuthorError::InvalidOp {
+            op: op(),
+            detail: format!(
+                "overlapping data_offsets: '{}' [{}..{}] overlaps '{}' [{}..{}]",
+                pair[0].2, pair[0].0, pair[0].1, pair[1].2, pair[1].0, pair[1].1
+            ),
+        });
+    }
+    Ok(parsed)
+}
+
 fn map_logical_keys(comp: &tensorfs::format::Component, raw: &str) -> Vec<String> {
     let mut out = Vec::with_capacity(3);
     let mut push = |k: String| {
@@ -2084,6 +2729,11 @@ fn collect_op_weights<'a>(
                 .map(|d| d.shape.clone())
                 .unwrap_or_default(),
         )),
+        OpKind::Embedding {
+            vocab_size,
+            embed_dim,
+            weight,
+        } => out.push((weight, vec![*vocab_size, *embed_dim])),
         OpKind::ScaleSoftmaxRows { scales: Some(s) } => {
             out.push((s, vec![in0().get(1).copied().unwrap_or(0), 1, 1]))
         }
@@ -2702,5 +3352,306 @@ mod tests {
             q.set_adapters(dora),
             Err(AuthorError::Exec(ExecError::Unsupported { .. }))
         ));
+    }
+
+    fn build_test_safetensors(tensors: &[(&str, &str, &[usize], &[u8])]) -> Vec<u8> {
+        let mut header = serde_json::Map::new();
+        header.insert("__metadata__".into(), serde_json::json!({ "format": "pt" }));
+        let mut payload = Vec::new();
+        for &(name, dtype, shape, raw) in tensors {
+            let start = payload.len();
+            payload.extend_from_slice(raw);
+            let end = payload.len();
+            header.insert(
+                name.to_owned(),
+                serde_json::json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [start, end],
+                }),
+            );
+        }
+        let header_bytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+        let mut out = Vec::with_capacity(8 + header_bytes.len() + payload.len());
+        out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&header_bytes);
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    #[test]
+    fn hf_llm_key_aliasing_and_lm_head_filter_handle_all_prefixes_and_suffixes() {
+        assert_eq!(
+            hf_llm_to_gguf_key("model.embed_tokens.weight").as_deref(),
+            Some("token_embd.weight")
+        );
+        assert_eq!(
+            hf_llm_to_gguf_key("text_encoder.model.embed_tokens.weight").as_deref(),
+            Some("token_embd.weight")
+        );
+        assert_eq!(
+            hf_llm_to_gguf_key("model.language_model.layers.12.self_attn.q_proj.weight")
+                .as_deref(),
+            Some("blk.12.attn_q.weight")
+        );
+        assert_eq!(
+            hf_llm_to_gguf_key("language_model.model.layers.3.self_attn.q_norm.weight").as_deref(),
+            Some("blk.3.attn_q_norm.weight")
+        );
+        assert_eq!(
+            hf_llm_to_gguf_key("model.layers.0.self_attn.k_proj.bias").as_deref(),
+            Some("blk.0.attn_k.bias")
+        );
+        assert_eq!(
+            hf_llm_to_gguf_key("model.layers.0.self_attn.v_proj.weight.scale").as_deref(),
+            Some("blk.0.attn_v.weight.scale")
+        );
+        assert_eq!(
+            hf_llm_to_gguf_key("model.layers.0.self_attn.o_proj.weight").as_deref(),
+            Some("blk.0.attn_output.weight")
+        );
+        assert_eq!(
+            hf_llm_to_gguf_key("model.layers.0.input_layernorm.weight").as_deref(),
+            Some("blk.0.attn_norm.weight")
+        );
+        assert_eq!(
+            hf_llm_to_gguf_key("model.layers.0.post_attention_layernorm.weight").as_deref(),
+            Some("blk.0.ffn_norm.weight")
+        );
+        assert_eq!(
+            hf_llm_to_gguf_key("model.layers.0.mlp.gate_proj.weight").as_deref(),
+            Some("blk.0.ffn_gate.weight")
+        );
+        assert_eq!(
+            hf_llm_to_gguf_key("model.layers.0.mlp.up_proj.weight").as_deref(),
+            Some("blk.0.ffn_up.weight")
+        );
+        assert_eq!(
+            hf_llm_to_gguf_key("model.layers.0.mlp.down_proj.weight").as_deref(),
+            Some("blk.0.ffn_down.weight")
+        );
+        assert_eq!(
+            hf_llm_to_gguf_key("model.norm.weight").as_deref(),
+            Some("output_norm.weight")
+        );
+        assert_eq!(
+            hf_llm_to_gguf_key("lm_head.weight").as_deref(),
+            Some("output.weight")
+        );
+        assert_eq!(
+            hf_llm_to_gguf_key("text_encoder.lm_head.weight").as_deref(),
+            Some("output.weight")
+        );
+        assert_eq!(hf_llm_to_gguf_key("blk.0.attn_q.weight"), None);
+        assert_eq!(hf_llm_to_gguf_key("visual.blocks.0.attn.qkv.weight"), None);
+
+        assert!(is_lm_head_key("lm_head.weight"));
+        assert!(is_lm_head_key("model.lm_head.weight"));
+        assert!(is_lm_head_key("text_encoder.lm_head.weight"));
+        assert!(is_lm_head_key("output.weight"));
+        assert!(is_lm_head_key("output.bias"));
+        assert!(is_lm_head_key("output.weight.scale"));
+        assert!(!is_lm_head_key("output_norm.weight"));
+        assert!(!is_lm_head_key("blk.0.attn_output.weight"));
+        assert!(!is_lm_head_key("model.norm.weight"));
+    }
+
+    #[test]
+    fn tensorfs_mount_with_hf_aliases_preserves_int8_convrot_and_strips_lm_head() {
+        use tensorfs::format::{ClassRef, Component, Encoding, Header};
+        use tensorfs::store::Store;
+
+        let dir = tempfile::tempdir().unwrap();
+        let tfs = Store::shared(dir.path()).unwrap();
+
+        let (n, k) = (4usize, 256usize);
+        let q_bytes = vec![7u8; n * k];
+        let mut scale_bytes = Vec::with_capacity(n * 4);
+        for i in 0..n {
+            scale_bytes.extend_from_slice(&((i + 1) as f32 * 0.25).to_le_bytes());
+        }
+        let lm_bytes = vec![0u8; n * 4];
+        let mut chunk = Vec::new();
+        let q_off = chunk.len() as u64;
+        chunk.extend_from_slice(&q_bytes);
+        while !chunk.len().is_multiple_of(4096) {
+            chunk.push(0);
+        }
+        let s_off = chunk.len() as u64;
+        chunk.extend_from_slice(&scale_bytes);
+        while !chunk.len().is_multiple_of(4096) {
+            chunk.push(0);
+        }
+        let lm_off = chunk.len() as u64;
+        chunk.extend_from_slice(&lm_bytes);
+        let chunk_ref = tfs.put_bytes(&chunk).unwrap();
+
+        let q_tensor = CozyTensor {
+            key: "text_encoder.model.layers.0.self_attn.q_proj.weight".into(),
+            dtype: CozyDtype::BF16,
+            shape: vec![n as u64, k as u64],
+            body: Body::Encoded {
+                encoding: Encoding::int8_convrot(256),
+                parts: vec![
+                    Part {
+                        role: "weight".into(),
+                        dtype: CozyDtype::I8,
+                        shape: vec![n as u64, k as u64],
+                        chunk: 0,
+                        offset: q_off,
+                        length: q_bytes.len() as u64,
+                    },
+                    Part {
+                        role: "scale".into(),
+                        dtype: CozyDtype::F32,
+                        shape: vec![n as u64],
+                        chunk: 0,
+                        offset: s_off,
+                        length: scale_bytes.len() as u64,
+                    },
+                ],
+            },
+        };
+        let lm_tensor = CozyTensor {
+            key: "text_encoder.lm_head.weight".into(),
+            dtype: CozyDtype::F32,
+            shape: vec![n as u64, 1],
+            body: Body::Data(Location {
+                chunk: 0,
+                offset: lm_off,
+                length: lm_bytes.len() as u64,
+            }),
+        };
+        let comp = Component {
+            name: "text_encoder".into(),
+            class: ClassRef::new("test", "1", "Qwen3"),
+            config: Default::default(),
+            tensors: vec![q_tensor, lm_tensor],
+            ..Default::default()
+        };
+        let hdr = Header::new(vec![chunk_ref], None, vec![comp], BTreeMap::new()).unwrap();
+        let hdr_ref = tfs.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+        let ck = Arc::new(tfs.checkpoint(&hdr_ref).unwrap());
+
+        let store = CheckpointWeightStore::new();
+        store
+            .mount(
+                CheckpointMount::new("te", ck, "text_encoder")
+                    .with_hf_llm_aliases()
+                    .without_lm_head(),
+            )
+            .unwrap();
+
+        let meta = store.resolve("te", "blk.0.attn_q.weight").unwrap();
+        assert_eq!(meta.encoding, WeightEncoding::Int8);
+        assert_eq!(meta.shape, Some(vec![n, k]));
+        assert_eq!(
+            store
+                .encoded_meta("te", "blk.0.attn_q.weight")
+                .map(|m| m.scheme),
+            Some("int8.convrot".to_owned())
+        );
+        assert!(store.contains("te", "blk.0.attn_q.weight.scale"));
+        let scale_raw = store
+            .load_weight_bytes("te", "blk.0.attn_q.weight.scale")
+            .unwrap();
+        assert_eq!(scale_raw, scale_bytes);
+        let packed = store.load_weight_bytes("te", "blk.0.attn_q.weight").unwrap();
+        assert_eq!(packed.len() as u64, meta.bytes);
+        assert!(!store.contains("te", "output.weight"));
+        assert!(!store.contains("te", "text_encoder.lm_head.weight"));
+    }
+
+    #[test]
+    fn safetensors_dir_mounts_single_and_sharded_with_hf_aliases_and_lm_head_strip() {
+        let emb_bytes = encode_f32_slice(&[1.0, 2.0, 3.0, 4.0], DType::Bf16).unwrap();
+        let norm_bytes = encode_f32_slice(&[1.0, 1.0], DType::Bf16).unwrap();
+        let lm_bytes = encode_f32_slice(&[0.5, -0.5, 0.25, -0.25], DType::Bf16).unwrap();
+
+        // 1. Single `model.safetensors`.
+        let single_dir = tempfile::tempdir().unwrap();
+        let single_buf = build_test_safetensors(&[
+            ("model.embed_tokens.weight", "BF16", &[2, 2], &emb_bytes),
+            ("model.norm.weight", "BF16", &[2], &norm_bytes),
+            ("lm_head.weight", "BF16", &[2, 2], &lm_bytes),
+        ]);
+        std::fs::write(single_dir.path().join("model.safetensors"), &single_buf).unwrap();
+
+        let store_full = CheckpointWeightStore::new();
+        let count_full = store_full
+            .mount_safetensors_dir(
+                "llm",
+                single_dir.path(),
+                SafetensorsMountOptions::new().with_hf_llm_aliases(),
+            )
+            .unwrap();
+        assert_eq!(count_full, 3);
+        assert_eq!(
+            store_full
+                .load_weight_bytes("llm", "token_embd.weight")
+                .unwrap(),
+            emb_bytes
+        );
+        assert_eq!(
+            store_full
+                .load_weight_bytes("llm", "output_norm.weight")
+                .unwrap(),
+            norm_bytes
+        );
+        assert_eq!(
+            store_full.load_weight_bytes("llm", "output.weight").unwrap(),
+            lm_bytes
+        );
+
+        // 2. Sharded `model.safetensors.index.json` with `.without_lm_head()`.
+        let sharded_dir = tempfile::tempdir().unwrap();
+        let s1 = build_test_safetensors(&[(
+            "model.embed_tokens.weight",
+            "BF16",
+            &[2, 2],
+            &emb_bytes,
+        )]);
+        let s2 = build_test_safetensors(&[
+            ("model.norm.weight", "BF16", &[2], &norm_bytes),
+            ("lm_head.weight", "BF16", &[2, 2], &lm_bytes),
+        ]);
+        std::fs::write(
+            sharded_dir.path().join("model-00001-of-00002.safetensors"),
+            &s1,
+        )
+        .unwrap();
+        std::fs::write(
+            sharded_dir.path().join("model-00002-of-00002.safetensors"),
+            &s2,
+        )
+        .unwrap();
+        let idx = serde_json::json!({
+            "weight_map": {
+                "model.embed_tokens.weight": "model-00001-of-00002.safetensors",
+                "model.norm.weight": "model-00002-of-00002.safetensors",
+                "lm_head.weight": "model-00002-of-00002.safetensors"
+            }
+        });
+        std::fs::write(
+            sharded_dir.path().join("model.safetensors.index.json"),
+            serde_json::to_vec_pretty(&idx).unwrap(),
+        )
+        .unwrap();
+
+        let store_headless = CheckpointWeightStore::new();
+        let count_headless = store_headless
+            .mount_safetensors_dir(
+                "text_encoder",
+                sharded_dir.path(),
+                SafetensorsMountOptions::new()
+                    .with_hf_llm_aliases()
+                    .without_lm_head(),
+            )
+            .unwrap();
+        assert_eq!(count_headless, 2);
+        assert!(store_headless.contains("text_encoder", "token_embd.weight"));
+        assert!(store_headless.contains("text_encoder", "output_norm.weight"));
+        assert!(!store_headless.contains("text_encoder", "output.weight"));
+        assert!(!store_headless.contains("text_encoder", "lm_head.weight"));
     }
 }

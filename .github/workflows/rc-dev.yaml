@@ -119,14 +119,14 @@ jobs:
           build=
           deps=$(closure cozy)
           if moved cozy $deps crates/cozy-runtime crates/strassen crates/strassen-kernels crates/models crates/calcifer crates/engine web; then build=cozy; fi
-          sidecar_abi_version="$(cargo run --quiet --manifest-path crates/strassen-kernels/codegen/Cargo.toml -- --spec crates/strassen-kernels/kernels.toml --print-abi-version)"
+          sidecar_abi_version="$(cargo run --quiet --manifest-path crates/strassen-kernels/codegen/Cargo.toml -- --spec crates/strassen-kernels/csrc/include/strassen_kernels_abi.h --print-abi-version)"
           if [ -z "$sidecar_abi_version" ]; then
-            echo "::error::failed to extract abi_version from crates/strassen-kernels/kernels.toml"
+            echo "::error::failed to extract abi_version from crates/strassen-kernels/csrc/include/strassen_kernels_abi.h"
             exit 1
           fi
           header_abi_version="$(sed -nE 's/^[[:space:]]*#define[[:space:]]+SIDECAR_ABI_VERSION[[:space:]]+([0-9]+)u?.*$/\1/p' crates/strassen-kernels/csrc/include/export.h | head -1)"
           if [ "$header_abi_version" != "$sidecar_abi_version" ]; then
-            echo "::error::SIDECAR_ABI_VERSION mismatch: kernels.toml=${sidecar_abi_version} vs export.h=${header_abi_version}"
+            echo "::error::SIDECAR_ABI_VERSION mismatch: strassen_kernels_abi.h=${sidecar_abi_version} vs export.h=${header_abi_version}"
             exit 1
           fi
           ver_re="${VER//./\\.}"

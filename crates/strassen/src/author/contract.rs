@@ -524,6 +524,11 @@ fn node_weights<'a>(g: &OpGraph, n: &'a OpNode) -> AuthorResult<Vec<NodeWeight<'
             let s = d.ok_or_else(|| inv_op(&n.name, "bad out"))?.shape.clone();
             vec![(refs[0], s, true, false)]
         }
+        Embedding {
+            vocab_size,
+            embed_dim,
+            weight,
+        } => vec![(weight, vec![*vocab_size, *embed_dim], false, false)],
         Moe {
             experts,
             in_features,

@@ -173,7 +173,9 @@ pub enum GraphError {
         expected: u64,
         got: u64,
     },
-    #[error("empty precision intersection on field '{field}': no kernel can satisfy both constraints")]
+    #[error(
+        "empty precision intersection on field '{field}': no kernel can satisfy both constraints"
+    )]
     EmptyPrecisionIntersection { field: &'static str },
     #[error("invalid Ulysses rank config: rank={rank} for world_size={world_size}")]
     InvalidUlyssesRank { rank: usize, world_size: usize },
@@ -212,10 +214,12 @@ impl TensorDesc {
     pub fn numel(&self) -> Result<usize, GraphError> {
         let mut total: usize = 1;
         for &dim in &self.shape {
-            total = total.checked_mul(dim).ok_or_else(|| GraphError::InvalidTensor {
-                context: format!("shape {:?}", self.shape),
-                reason: "element count overflows usize".to_owned(),
-            })?;
+            total = total
+                .checked_mul(dim)
+                .ok_or_else(|| GraphError::InvalidTensor {
+                    context: format!("shape {:?}", self.shape),
+                    reason: "element count overflows usize".to_owned(),
+                })?;
         }
         Ok(total)
     }
@@ -757,7 +761,11 @@ impl fmt::Display for PrecisionMismatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::OperandQuant { kernel, allowed } => {
-                write!(f, "operand_quant={kernel:?} not in allowed mask 0x{:02x}", allowed.0)
+                write!(
+                    f,
+                    "operand_quant={kernel:?} not in allowed mask 0x{:02x}",
+                    allowed.0
+                )
             }
             Self::WeightFidelity { kernel, allowed } => {
                 write!(
@@ -774,13 +782,23 @@ impl fmt::Display for PrecisionMismatch {
                 )
             }
             Self::Approximation { kernel } => {
-                write!(f, "approximation={kernel:?} disallowed (exact math required)")
+                write!(
+                    f,
+                    "approximation={kernel:?} disallowed (exact math required)"
+                )
             }
             Self::Sparsity { kernel, allowed } => {
-                write!(f, "sparsity={kernel:?} not in allowed mask 0x{:02x}", allowed.0)
+                write!(
+                    f,
+                    "sparsity={kernel:?} not in allowed mask 0x{:02x}",
+                    allowed.0
+                )
             }
             Self::Determinism { kernel } => {
-                write!(f, "determinism={kernel:?} disallowed (deterministic kernel required)")
+                write!(
+                    f,
+                    "determinism={kernel:?} disallowed (deterministic kernel required)"
+                )
             }
         }
     }
@@ -936,7 +954,10 @@ impl PrecisionReq {
                 allowed: self.allowed_operand_quant,
             });
         }
-        if !self.allowed_weight_fidelity.contains(effects.weight_fidelity) {
+        if !self
+            .allowed_weight_fidelity
+            .contains(effects.weight_fidelity)
+        {
             mismatches.push(PrecisionMismatch::WeightFidelity {
                 kernel: effects.weight_fidelity,
                 allowed: self.allowed_weight_fidelity,
@@ -1249,6 +1270,10 @@ pub enum OpTag {
     ShardSequence,
     GatherSequence,
     Moe,
+    Embedding,
+    GatherRows,
+    RopePos,
+    KvAttention,
     TimestepEmbedding,
     Tap,
 }
@@ -1305,6 +1330,10 @@ impl OpTag {
         Self::ShardSequence,
         Self::GatherSequence,
         Self::Moe,
+        Self::Embedding,
+        Self::GatherRows,
+        Self::RopePos,
+        Self::KvAttention,
         Self::TimestepEmbedding,
         Self::Tap,
     ];
@@ -1361,6 +1390,10 @@ impl OpTag {
             Self::ShardSequence => "shard_sequence",
             Self::GatherSequence => "gather_sequence",
             Self::Moe => "moe",
+            Self::Embedding => "embedding",
+            Self::GatherRows => "gather_rows",
+            Self::RopePos => "rope_pos",
+            Self::KvAttention => "kv_attention",
             Self::TimestepEmbedding => "timestep_embedding",
             Self::Tap => "tap",
         }
@@ -1648,6 +1681,35 @@ pub enum OpKind {
         expert_weights: Vec<MoeExpertWeights>,
         shared_weights: Vec<MoeExpertWeights>,
     },
+    /// Logical token embedding row gather from a named checkpoint table (`cr-445`).
+    Embedding {
+        vocab_size: usize,
+        embed_dim: usize,
+        weight: WeightRef,
+    },
+    /// Indexed row gather along `axis` (`inputs = [x, indices]`, `cr-445`).
+    GatherRows {
+        axis: usize,
+    },
+    /// Position-indexed RoPE / NeoX / M-RoPE (`inputs = [x, pos]`, `cr-445`).
+    RopePos {
+        head_dim: usize,
+        rot_dim: usize,
+        interleaved: bool,
+        theta: CanonicalF32,
+        sections: [i32; 4],
+    },
+    /// Cached / variable-length causal or sliding-window attention (`cr-445`).
+    KvAttention {
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        mask: AttentionMask,
+        scale: Option<CanonicalF32>,
+        sliding_window: Option<u32>,
+        has_prefix: bool,
+        has_new_kv: bool,
+    },
     /// Sinusoidal timestep embedding (`API-REVISION.md` §3, spec §1 `TimeEmbed::FLUX`).
     TimestepEmbedding {
         dim: usize,
@@ -1716,6 +1778,10 @@ impl OpKind {
             Self::ShardSequence { .. } => OpTag::ShardSequence,
             Self::GatherSequence { .. } => OpTag::GatherSequence,
             Self::Moe { .. } => OpTag::Moe,
+            Self::Embedding { .. } => OpTag::Embedding,
+            Self::GatherRows { .. } => OpTag::GatherRows,
+            Self::RopePos { .. } => OpTag::RopePos,
+            Self::KvAttention { .. } => OpTag::KvAttention,
             Self::TimestepEmbedding { .. } => OpTag::TimestepEmbedding,
             Self::Tap { .. } => OpTag::Tap,
         }
@@ -1734,6 +1800,7 @@ impl OpKind {
             | Self::Conv3d { weight, .. }
             | Self::WeightH2D { weight, .. }
             | Self::WeightConst { weight }
+            | Self::Embedding { weight, .. }
             | Self::BatchNorm2d { weight, .. }
             | Self::DeformConv2d { weight, .. } => Some(weight),
             Self::ScaleSoftmaxRows { scales } => scales.as_ref(),
@@ -1780,6 +1847,9 @@ impl OpKind {
             | Self::ScaleBy
             | Self::ShardSequence { .. }
             | Self::GatherSequence { .. }
+            | Self::GatherRows { .. }
+            | Self::RopePos { .. }
+            | Self::KvAttention { .. }
             | Self::TimestepEmbedding { .. }
             | Self::Tap { .. } => None,
         }
@@ -1850,7 +1920,9 @@ impl OpKind {
                 out.push(q_weight);
                 out.push(k_weight);
             }
-            Self::WeightH2D { weight, .. } | Self::WeightConst { weight } => out.push(weight),
+            Self::WeightH2D { weight, .. }
+            | Self::WeightConst { weight }
+            | Self::Embedding { weight, .. } => out.push(weight),
             Self::Moe {
                 router_weight,
                 router_bias,
@@ -1904,6 +1976,9 @@ impl OpKind {
             | Self::ScaleBy
             | Self::ShardSequence { .. }
             | Self::GatherSequence { .. }
+            | Self::GatherRows { .. }
+            | Self::RopePos { .. }
+            | Self::KvAttention { .. }
             | Self::TimestepEmbedding { .. }
             | Self::Tap { .. } => {}
         }
@@ -1968,7 +2043,11 @@ impl OpKind {
             | Self::MulSpatialGate
             | Self::BmmNT
             | Self::ScaleSoftmaxRows { .. }
-            | Self::AimGateFuse { .. } => false,
+            | Self::AimGateFuse { .. }
+            | Self::Embedding { .. }
+            | Self::GatherRows { .. }
+            | Self::RopePos { .. }
+            | Self::KvAttention { .. } => false,
         }
     }
 }
@@ -2670,6 +2749,72 @@ impl CanonicalHasher {
                     self.write_weight_ref(&ew.down_proj);
                 }
             }
+            OpKind::Embedding {
+                vocab_size,
+                embed_dim,
+                weight,
+            } => {
+                self.write_usize(*vocab_size);
+                self.write_usize(*embed_dim);
+                self.write_weight_ref(weight);
+            }
+            OpKind::GatherRows { axis } => {
+                self.write_usize(*axis);
+            }
+            OpKind::RopePos {
+                head_dim,
+                rot_dim,
+                interleaved,
+                theta,
+                sections,
+            } => {
+                self.write_usize(*head_dim);
+                self.write_usize(*rot_dim);
+                self.write_u8(u8::from(*interleaved));
+                self.write_u32(theta.to_bits());
+                for &s in sections {
+                    self.write_u32(s as u32);
+                }
+            }
+            OpKind::KvAttention {
+                heads,
+                kv_heads,
+                head_dim,
+                mask,
+                scale,
+                sliding_window,
+                has_prefix,
+                has_new_kv,
+            } => {
+                self.write_usize(*heads);
+                self.write_usize(*kv_heads);
+                self.write_usize(*head_dim);
+                match mask {
+                    AttentionMask::Dense => self.write_u8(1),
+                    AttentionMask::Causal => self.write_u8(2),
+                    AttentionMask::BlockSparse { block_size } => {
+                        self.write_u8(3);
+                        self.write_usize(*block_size);
+                    }
+                    AttentionMask::RowBias => self.write_u8(4),
+                }
+                match scale {
+                    Some(s) => {
+                        self.write_u8(1);
+                        self.write_u32(s.to_bits());
+                    }
+                    None => self.write_u8(0),
+                }
+                match sliding_window {
+                    Some(w) => {
+                        self.write_u8(1);
+                        self.write_u32(*w);
+                    }
+                    None => self.write_u8(0),
+                }
+                self.write_u8(u8::from(*has_prefix));
+                self.write_u8(u8::from(*has_new_kv));
+            }
             OpKind::TimestepEmbedding {
                 dim,
                 scale,
@@ -2768,7 +2913,10 @@ impl OpGraph {
     /// One physical transfer per value, in first-return order.
     pub(crate) fn unique_outputs(&self) -> impl Iterator<Item = ValId> + '_ {
         let mut seen = BTreeSet::new();
-        self.outputs.iter().copied().filter(move |id| seen.insert(*id))
+        self.outputs
+            .iter()
+            .copied()
+            .filter(move |id| seen.insert(*id))
     }
 
     /// Look up the [`TensorDesc`] of a recorded value.
@@ -2930,7 +3078,9 @@ impl GraphBuilder {
         if let Some(node) = self.nodes.get_mut(node_id.index()) {
             node.sequence_parallel = enabled;
         } else {
-            self.record_error(format!("unknown node {node_id} for set_node_sequence_parallel"));
+            self.record_error(format!(
+                "unknown node {node_id} for set_node_sequence_parallel"
+            ));
         }
     }
 
@@ -2966,7 +3116,12 @@ impl GraphBuilder {
         }
     }
 
-    fn alloc_value(&mut self, name: impl Into<String>, desc: TensorDesc, producer: Option<NodeId>) -> ValId {
+    fn alloc_value(
+        &mut self,
+        name: impl Into<String>,
+        desc: TensorDesc,
+        producer: Option<NodeId>,
+    ) -> ValId {
         if let Err(err) = desc.byte_len() {
             self.record_error(err.to_string());
         }

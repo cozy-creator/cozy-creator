@@ -24,7 +24,7 @@ const BF16_F32: &[DType] = &[DType::Bf16, DType::F32];
 const ANY: &[DType] = &[];
 
 /// Op and activation dtypes each CUDA kernel id runs: one entry per CUDA `KERNEL_TABLE` row the
-/// backend implements (`kernels.toml` names, cuBLASLt, or `cuda_backend::` lowerings). Every other
+/// backend implements (`strassen_kernels_abi.h` names, cuBLASLt, or `cuda_backend::` lowerings). Every other
 /// id (block-sparse attention) is refused.
 fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType])> {
     Some(match kernel_id {
@@ -50,9 +50,9 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         | "cudnn_sdpa_bf16"
         | "cudnn_sdpa_causal_bf16"
         | "cuda_backend::single_head_sdpa_tiled_bf16" => (OpTag::Attention, BF16),
-        "cudnn_sdpa_f16"
-        | "cudnn_sdpa_causal_f16"
-        | "cuda_backend::single_head_sdpa_tiled_f16" => (OpTag::Attention, FP16),
+        "cudnn_sdpa_f16" | "cudnn_sdpa_causal_f16" | "cuda_backend::single_head_sdpa_tiled_f16" => {
+            (OpTag::Attention, FP16)
+        }
         "cuda_backend::rope" => (OpTag::RoPE, BF16),
         "qk_norm_rope_bf16" => (OpTag::QkNormRope, BF16),
         "cuda_backend::silu_mul" => (OpTag::SiluMul, DENSE),
@@ -69,6 +69,12 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "cuda_backend::shard_sequence" => (OpTag::ShardSequence, ANY),
         "cuda_backend::gather_sequence" => (OpTag::GatherSequence, ANY),
         "cuda_backend::moe" => (OpTag::Moe, DENSE),
+        "cuda_backend::embedding" => (OpTag::Embedding, ANY),
+        "cuda_backend::gather_rows" => (OpTag::GatherRows, ANY),
+        "cuda_backend::rope_pos" => (OpTag::RopePos, DENSE),
+        "cuda_backend::kv_attention" | "cuda_backend::kv_attention_causal" => {
+            (OpTag::KvAttention, HALF)
+        }
         "cuda_backend::masked_sdpa_dense"
         | "cuda_backend::masked_sdpa_causal"
         | "cuda_backend::masked_sdpa_block" => (OpTag::MaskedAttention, DENSE),
@@ -118,12 +124,10 @@ pub(crate) fn bind_cuda_plan_with_ulysses(
     plan: &CompiledPlan,
     prepared_rank: UlyssesRankConfig,
 ) -> Result<(), ExecError> {
-    prepared_rank
-        .validate()
-        .map_err(|e| ExecError::Backend {
-            context: "bind_cuda_plan(ulysses)".to_owned(),
-            detail: e.to_string(),
-        })?;
+    prepared_rank.validate().map_err(|e| ExecError::Backend {
+        context: "bind_cuda_plan(ulysses)".to_owned(),
+        detail: e.to_string(),
+    })?;
     for op in &plan.schedule {
         let ScheduleOp::ComputeNode {
             node_id,
@@ -178,7 +182,9 @@ pub(crate) fn validate_mod_param_shape(
         .last()
         .ok_or_else(|| "compound op input must have rank >= 1".to_owned())?;
     if dim == 0 || x_shape.contains(&0) {
-        return Err(format!("compound op input {x_shape:?} has a zero dimension"));
+        return Err(format!(
+            "compound op input {x_shape:?} has a zero dimension"
+        ));
     }
     let x_numel = prod(x_shape).ok_or_else(|| "compound op input numel overflow".to_owned())?;
     let rows = x_numel / dim;
@@ -189,11 +195,14 @@ pub(crate) fn validate_mod_param_shape(
     if param_shape == x_shape {
         return Ok(ModBroadcast::Full { rows });
     }
-    let is_per_batch_2d = param_shape.len() == 2 && param_shape[0] == batch && param_shape[1] == dim;
+    let is_per_batch_2d =
+        param_shape.len() == 2 && param_shape[0] == batch && param_shape[1] == dim;
     let is_per_batch_nd = param_shape.len() == x_shape.len()
         && param_shape[0] == batch
         && param_shape[param_shape.len() - 1] == dim
-        && param_shape[1..param_shape.len() - 1].iter().all(|&d| d == 1);
+        && param_shape[1..param_shape.len() - 1]
+            .iter()
+            .all(|&d| d == 1);
     let is_per_batch_1d = batch == 1 && param_shape.len() == 1 && param_shape[0] == dim;
     if is_per_batch_2d || is_per_batch_nd || is_per_batch_1d {
         return Ok(ModBroadcast::PerBatch {
@@ -693,7 +702,9 @@ fn check_operands(
                 })?;
                 ensure(
                     shift_opt.is_some() && !*zero_centered && scale.dtype == x.dtype,
-                    || "modulate_linear_int8 fused path requires BF16 shift/scale and plain norm weight".to_owned(),
+                    || {
+                        "modulate_linear_int8 fused path requires BF16 shift/scale and plain norm weight".to_owned()
+                    },
                 )?;
                 check_quant_weight(
                     kernel_id,
@@ -714,7 +725,9 @@ fn check_operands(
             same(ins[0], ins[1], "gate_residual y vs x")?;
             same(ins[0], outs[0], "gate_residual output")?;
             let dim = *ins[0].shape.last().ok_or("rank-0 input")?;
-            ensure(dim > 0, || "gate_residual input has zero last dim".to_owned())?;
+            ensure(dim > 0, || {
+                "gate_residual input has zero last dim".to_owned()
+            })?;
             ensure(valid_mod_param_dtype(ins[0].dtype, ins[2].dtype), || {
                 format!(
                     "gate_residual gate dtype {} incompatible with activation {}",
@@ -731,7 +744,24 @@ fn check_operands(
             })
         }
         OpKind::Attention(p) => {
-            arity(ins, outs, 3, 1)?;
+            ensure(matches!(ins.len(), 3 | 4) && outs.len() == 1, || {
+                format!(
+                    "attention expects 3 or 4 inputs and 1 output, got {} and {}",
+                    ins.len(),
+                    outs.len()
+                )
+            })?;
+            if let Some(klen) = ins.get(3) {
+                ensure(
+                    klen.dtype == DType::I64 && klen.numel().ok() == Some(1),
+                    || {
+                        format!(
+                            "attention key_len must be 1-element I64, got {:?} {}",
+                            klen.shape, klen.dtype
+                        )
+                    },
+                )?;
+            }
             let [b, _, h, hd] = bshd(ins[0], "q")?;
             let [kb, _, kh, khd] = bshd(ins[1], "k")?;
             same(ins[1], ins[2], "v vs k")?;
@@ -740,7 +770,9 @@ fn check_operands(
                 "q and k/v dtypes differ".to_owned()
             })?;
             ensure(
-                p.heads > 0 && p.kv_heads > 0 && (h, kh, hd, kb, khd) == (p.heads, p.kv_heads, p.head_dim, b, hd),
+                p.heads > 0
+                    && p.kv_heads > 0
+                    && (h, kh, hd, kb, khd) == (p.heads, p.kv_heads, p.head_dim, b, hd),
                 || {
                     format!(
                         "q {:?} / k {:?} disagree with {p:?}",
@@ -771,12 +803,15 @@ fn check_operands(
                 "cuda_backend::single_head_sdpa_tiled_bf16"
                     | "cuda_backend::single_head_sdpa_tiled_f16"
             ) {
-                ensure(p.heads == 1 && p.kv_heads == 1 && p.mask == AttentionMask::Dense, || {
-                    format!(
-                        "{kernel_id} requires single-head dense attention (h=1, kv_h=1, Dense) for head_dim={hd}, got h={}, kv_h={}, mask={:?}",
-                        p.heads, p.kv_heads, p.mask
-                    )
-                })?;
+                ensure(
+                    p.heads == 1 && p.kv_heads == 1 && p.mask == AttentionMask::Dense,
+                    || {
+                        format!(
+                            "{kernel_id} requires single-head dense attention (h=1, kv_h=1, Dense) for head_dim={hd}, got h={}, kv_h={}, mask={:?}",
+                            p.heads, p.kv_heads, p.mask
+                        )
+                    },
+                )?;
                 ensure(hd > 256 && hd <= 4096, || {
                     format!("head_dim {hd} outside {kernel_id} range (256, 4096]")
                 })?;
@@ -798,7 +833,11 @@ fn check_operands(
                 ensure(
                     kernel_id != "attention_int8_mma"
                         || (has_workspace && matches!(hd, 64 | 128 | 256)),
-                    || format!("int8 attention needs a workspace and head_dim 64/128/256, got {hd}"),
+                    || {
+                        format!(
+                            "int8 attention needs a workspace and head_dim 64/128/256, got {hd}"
+                        )
+                    },
                 )?;
             }
             if node.sequence_parallel && ulysses_rank.is_distributed() {
@@ -806,7 +845,8 @@ fn check_operands(
                     format!("Ulysses sequence-parallel attention requires batch=1, got {b}")
                 })?;
                 ensure(
-                    ins[0].dtype.byte_size() == 2 && matches!(ins[0].dtype, DType::Bf16 | DType::Fp16),
+                    ins[0].dtype.byte_size() == 2
+                        && matches!(ins[0].dtype, DType::Bf16 | DType::Fp16),
                     || {
                         format!(
                             "Ulysses sequence-parallel attention requires BF16 or FP16, got {}",
@@ -820,9 +860,9 @@ fn check_operands(
                         p.heads, p.kv_heads
                     )
                 })?;
-                let (gq, gkv) = node
-                    .ulysses_meta
-                    .map_or((None, None), |m| (Some(m.global_seq_q), Some(m.global_seq_kv)));
+                let (gq, gkv) = node.ulysses_meta.map_or((None, None), |m| {
+                    (Some(m.global_seq_q), Some(m.global_seq_kv))
+                });
                 UlyssesShardPlan::from_local_attention_with_global(
                     ulysses_rank,
                     ins[0].shape[1],
@@ -1135,10 +1175,12 @@ fn check_operands(
             ensure(
                 ins[1].numel().ok() == Some(1)
                     && (ins[1].dtype == ins[0].dtype || ins[1].dtype == DType::F32),
-                || format!(
-                    "scale_by scalar must be 1-element float matching activation or F32, got {:?} {} for {}",
-                    ins[1].shape, ins[1].dtype, ins[0].dtype
-                ),
+                || {
+                    format!(
+                        "scale_by scalar must be 1-element float matching activation or F32, got {:?} {} for {}",
+                        ins[1].shape, ins[1].dtype, ins[0].dtype
+                    )
+                },
             )?;
             ensure(has_workspace, || "scale_by needs a workspace".to_owned())
         }
@@ -1164,10 +1206,12 @@ fn check_operands(
                     && *global_len > 0
                     && x.shape[*axis] >= *global_len
                     && y.shape[*axis] == expected_out,
-                || format!(
-                    "shard_sequence axis={axis} global_len={global_len} world_size={ws} incompatible with {:?} -> {:?}",
-                    x.shape, y.shape
-                ),
+                || {
+                    format!(
+                        "shard_sequence axis={axis} global_len={global_len} world_size={ws} incompatible with {:?} -> {:?}",
+                        x.shape, y.shape
+                    )
+                },
             )
         }
         OpKind::GatherSequence { axis, global_len } => {
@@ -1192,10 +1236,12 @@ fn check_operands(
                     && *global_len > 0
                     && x.shape[*axis] >= expected_in
                     && y.shape[*axis] == *global_len,
-                || format!(
-                    "gather_sequence axis={axis} global_len={global_len} world_size={ws} incompatible with {:?} -> {:?}",
-                    x.shape, y.shape
-                ),
+                || {
+                    format!(
+                        "gather_sequence axis={axis} global_len={global_len} world_size={ws} incompatible with {:?} -> {:?}",
+                        x.shape, y.shape
+                    )
+                },
             )
         }
         OpKind::Moe {
@@ -1224,9 +1270,11 @@ fn check_operands(
                     && *hidden > 0
                     && expert_weights.len() == *experts
                     && shared_weights.len() == *shared,
-                || format!(
-                    "invalid moe geometry experts={experts}, top_k={top_k}, in_features={in_features}, hidden={hidden}, dim={dim}"
-                ),
+                || {
+                    format!(
+                        "invalid moe geometry experts={experts}, top_k={top_k}, in_features={in_features}, hidden={hidden}, dim={dim}"
+                    )
+                },
             )?;
             ensure(has_workspace, || "moe needs a workspace".to_owned())?;
             check_weight(router_weight, router.dtype, experts * dim)?;
@@ -1670,12 +1718,15 @@ fn check_operands(
                     )
                 },
             )?;
-            ensure(*axis < ins[0].shape.len() && *len <= ins[0].shape[*axis], || {
-                format!(
-                    "slice_at axis={axis} len={len} out of bounds for {:?}",
-                    ins[0].shape
-                )
-            })?;
+            ensure(
+                *axis < ins[0].shape.len() && *len <= ins[0].shape[*axis],
+                || {
+                    format!(
+                        "slice_at axis={axis} len={len} out of bounds for {:?}",
+                        ins[0].shape
+                    )
+                },
+            )?;
             let mut expect = ins[0].shape.clone();
             expect[*axis] = *len;
             shaped(outs[0], Some(&expect), ins[0].dtype, "slice_at output")
@@ -1700,9 +1751,10 @@ fn check_operands(
             let rank = base.shape.len();
             let mut sliced = vec![false; rank];
             for (&ax, &st) in axes.iter().zip(const_starts.iter()) {
-                ensure(ax < rank && !std::mem::replace(&mut sliced[ax], true), || {
-                    format!("write_slice invalid or duplicate axis {ax} for rank {rank}")
-                })?;
+                ensure(
+                    ax < rank && !std::mem::replace(&mut sliced[ax], true),
+                    || format!("write_slice invalid or duplicate axis {ax} for rank {rank}"),
+                )?;
                 ensure(update.shape[ax] <= base.shape[ax], || {
                     format!(
                         "write_slice update axis {ax} len {} > base {}",
@@ -1744,6 +1796,147 @@ fn check_operands(
                 )?;
             }
             Ok(())
+        }
+        OpKind::Embedding {
+            vocab_size,
+            embed_dim,
+            weight,
+        } => {
+            arity(ins, outs, 1, 1)?;
+            ensure(ins[0].dtype == DType::I32, || {
+                format!("embedding ids must be I32, got {}", ins[0].dtype)
+            })?;
+            let mut expect = ins[0].shape.clone();
+            expect.push(*embed_dim);
+            ensure(outs[0].shape == expect, || {
+                format!(
+                    "embedding output shape {:?} != expected {expect:?}",
+                    outs[0].shape
+                )
+            })?;
+            check_weight(weight, outs[0].dtype, vocab_size * embed_dim)
+        }
+        OpKind::GatherRows { axis } => {
+            arity(ins, outs, 2, 1)?;
+            ensure(*axis < ins[0].shape.len(), || {
+                format!(
+                    "gather_rows axis {axis} out of bounds for {:?}",
+                    ins[0].shape
+                )
+            })?;
+            ensure(
+                ins[1].shape.len() == 1 && matches!(ins[1].dtype, DType::I32 | DType::I64),
+                || {
+                    format!(
+                        "gather_rows indices must be 1D I32/I64, got {:?} {}",
+                        ins[1].shape, ins[1].dtype
+                    )
+                },
+            )?;
+            let mut expect = ins[0].shape.clone();
+            expect[*axis] = ins[1].shape[0];
+            shaped(outs[0], Some(&expect), ins[0].dtype, "gather_rows output")
+        }
+        OpKind::RopePos {
+            head_dim, rot_dim, ..
+        } => {
+            arity(ins, outs, 2, 1)?;
+            let [_, s, _, hd] = bshd(ins[0], "x")?;
+            same(ins[0], outs[0], "rope_pos output")?;
+            ensure(
+                hd == *head_dim && *rot_dim <= hd && rot_dim % 2 == 0,
+                || format!("rope_pos invalid head_dim={head_dim}, rot_dim={rot_dim}, x_hd={hd}"),
+            )?;
+            ensure(
+                ins[1].dtype == DType::I32 && (ins[1].shape == [s] || ins[1].shape == [4, s]),
+                || {
+                    format!(
+                        "rope_pos pos must be I32 [{s}] or [4, {s}], got {:?} {}",
+                        ins[1].shape, ins[1].dtype
+                    )
+                },
+            )
+        }
+        OpKind::KvAttention {
+            heads,
+            kv_heads,
+            head_dim,
+            mask,
+            sliding_window,
+            has_prefix,
+            has_new_kv,
+            ..
+        } => {
+            ensure(sliding_window.is_none(), || {
+                "CUDA kv_attention sliding_window is not yet supported on this backend".to_owned()
+            })?;
+            let expected_ins = match (*has_prefix, *has_new_kv) {
+                (false, true) => 4,
+                (true, true) => 7,
+                (true, false) => 5,
+                (false, false) => {
+                    return Err("kv_attention requires prefix KV or new KV".to_owned());
+                }
+            };
+            arity(ins, outs, expected_ins, 1)?;
+            let [b, _, h, hd] = bshd(ins[0], "q")?;
+            same(ins[0], outs[0], "kv_attention output vs q")?;
+            ensure(
+                *heads > 0
+                    && *kv_heads > 0
+                    && heads.is_multiple_of(*kv_heads)
+                    && (h, hd) == (*heads, *head_dim)
+                    && hd <= 256,
+                || {
+                    format!(
+                        "kv_attention q {:?} disagrees with heads={heads}, kv_heads={kv_heads}, head_dim={head_dim}",
+                        ins[0].shape
+                    )
+                },
+            )?;
+            let causal = kernel_id.contains("causal");
+            ensure(
+                matches!(
+                    (*mask, causal),
+                    (AttentionMask::Dense, false) | (AttentionMask::Causal, true)
+                ),
+                || format!("kv_attention mask {mask:?} does not match kernel '{kernel_id}'"),
+            )?;
+            if *has_new_kv {
+                let [kb, _, kh, khd] = bshd(ins[1], "k_new")?;
+                same(ins[1], ins[2], "v_new vs k_new")?;
+                ensure(
+                    (kb, kh, khd) == (b, *kv_heads, hd) && ins[1].dtype == ins[0].dtype,
+                    || "kv_attention k_new incompatible with q".to_owned(),
+                )?;
+            }
+            if *has_prefix {
+                let off = if *has_new_kv { 3 } else { 1 };
+                let [pb, _, ph, phd] = bshd(ins[off], "k_prefix")?;
+                same(ins[off], ins[off + 1], "v_prefix vs k_prefix")?;
+                ensure(
+                    (pb, ph, phd) == (b, *kv_heads, hd) && ins[off].dtype == ins[0].dtype,
+                    || "kv_attention k_prefix incompatible with q".to_owned(),
+                )?;
+                let plen = ins[off + 2];
+                let qlen = ins[off + 3];
+                ensure(
+                    plen.dtype == DType::I64
+                        && plen.numel().ok() == Some(1)
+                        && qlen.dtype == DType::I64
+                        && qlen.numel().ok() == Some(1),
+                    || "kv_attention prefix_len and valid_q_len must be 1-element I64".to_owned(),
+                )?;
+            } else {
+                let qlen = ins[3];
+                ensure(
+                    qlen.dtype == DType::I64 && qlen.numel().ok() == Some(1),
+                    || "kv_attention valid_q_len must be 1-element I64".to_owned(),
+                )?;
+            }
+            ensure(has_workspace, || {
+                "kv_attention requires a prepared workspace".to_owned()
+            })
         }
         // Slice and concat bounds are refused at record time by `Net`; markers and transfers
         // touch no operands.
@@ -1909,7 +2102,10 @@ mod tests {
         })
         .unwrap();
         let gqa_plan = plan_on_sm120(&g).unwrap();
-        assert_eq!(gqa_plan.arena.kernel_choices[0].kernel_id, "cudnn_sdpa_bf16");
+        assert_eq!(
+            gqa_plan.arena.kernel_choices[0].kernel_id,
+            "cudnn_sdpa_bf16"
+        );
         bind_cuda_plan(&g, &gqa_plan).expect("valid native GQA binds to cudnn_sdpa_bf16");
 
         let bad_gqa = [
@@ -2129,7 +2325,8 @@ mod tests {
     #[test]
     fn bind_accepts_compound_ops_encoding_dispatch_and_vision_binds() {
         let mut r = MemoryWeightResolver::new();
-        r.insert_bf16("model", "bf16_proj.weight", vec![16, 256]).unwrap();
+        r.insert_bf16("model", "bf16_proj.weight", vec![16, 256])
+            .unwrap();
         r.insert(
             "model",
             "int8_proj.weight",
@@ -2138,12 +2335,15 @@ mod tests {
         );
         r.insert_f32("model", "slope", vec![1, 4, 1, 1]).unwrap();
         for leaf in ["weight", "bias", "running_mean", "running_var"] {
-            r.insert_f32("model", format!("bn.{leaf}"), vec![4]).unwrap();
+            r.insert_f32("model", format!("bn.{leaf}"), vec![4])
+                .unwrap();
         }
         r.insert_f32("model", "bad_bn.weight", vec![4]).unwrap();
         r.insert_bf16("model", "bad_bn.bias", vec![4]).unwrap();
-        r.insert_f32("model", "bad_bn.running_mean", vec![4]).unwrap();
-        r.insert_f32("model", "bad_bn.running_var", vec![4]).unwrap();
+        r.insert_f32("model", "bad_bn.running_mean", vec![4])
+            .unwrap();
+        r.insert_f32("model", "bad_bn.running_var", vec![4])
+            .unwrap();
         r.insert_f32("model", "attn_scale", vec![2, 1, 1]).unwrap();
 
         // Compound F32 modulate + gate_residual + pad + upsample_nearest_2x + BF16/INT8 modulate_linear.
@@ -2153,15 +2353,34 @@ mod tests {
                 ("sh", bf16(&[2, 256])),
                 ("sc", bf16(&[2, 256])),
                 ("g", bf16(&[2, 256])),
-                ("img", TensorDesc::new(vec![1, 4, 8, 8], DType::Bf16, Layout::Nchw)),
+                (
+                    "img",
+                    TensorDesc::new(vec![1, 4, 8, 8], DType::Bf16, Layout::Nchw),
+                ),
             ],
             &r,
             |net, xs| {
                 let m = net.modulate(xs[0], xs[1], xs[2], 1e-6, NormKind::RmsNorm)?;
                 let g1 = net.gate_residual(xs[0], m, xs[3], GateMode::Tanh)?;
                 let g2 = net.gate_residual(g1, m, xs[3], GateMode::Sigmoid)?;
-                let p_bf16 = net.modulate_linear_with_norm(g2, xs[1], xs[2], "bf16_proj", 16, 1e-6, NormKind::LayerNorm)?;
-                let p_int8 = net.modulate_linear_with_norm(g2, xs[1], xs[2], "int8_proj", 16, 1e-6, NormKind::RmsNorm)?;
+                let p_bf16 = net.modulate_linear_with_norm(
+                    g2,
+                    xs[1],
+                    xs[2],
+                    "bf16_proj",
+                    16,
+                    1e-6,
+                    NormKind::LayerNorm,
+                )?;
+                let p_int8 = net.modulate_linear_with_norm(
+                    g2,
+                    xs[1],
+                    xs[2],
+                    "int8_proj",
+                    16,
+                    1e-6,
+                    NormKind::RmsNorm,
+                )?;
                 let _ = net.add(p_bf16, p_int8)?;
                 let padded = net.pad(xs[4], &[(0, 0), (0, 0), (1, 1), (2, 2)])?;
                 net.upsample_nearest_2x(padded)
@@ -2169,7 +2388,12 @@ mod tests {
         )
         .unwrap();
         let plan = plan_on_sm120(&g).unwrap();
-        let ids: Vec<&str> = plan.arena.kernel_choices.iter().map(|c| c.kernel_id.as_str()).collect();
+        let ids: Vec<&str> = plan
+            .arena
+            .kernel_choices
+            .iter()
+            .map(|c| c.kernel_id.as_str())
+            .collect();
         assert!(ids.contains(&"cuda_backend::modulate"));
         assert!(ids.contains(&"cuda_backend::gate_residual"));
         assert!(ids.contains(&"cuda_backend::modulate_linear"));
@@ -2180,9 +2404,23 @@ mod tests {
 
         // INT8 modulate_linear with LayerNorm is refused at bind (rms_norm_adaln_quantize_int8 is RMSNorm-only).
         let bad_ln_int8 = Net::record(
-            &[("x", bf16(&[1, 4, 256])), ("sh", bf16(&[1, 256])), ("sc", bf16(&[1, 256]))],
+            &[
+                ("x", bf16(&[1, 4, 256])),
+                ("sh", bf16(&[1, 256])),
+                ("sc", bf16(&[1, 256])),
+            ],
             &r,
-            |net, xs| net.modulate_linear_with_norm(xs[0], xs[1], xs[2], "int8_proj", 16, 1e-6, NormKind::LayerNorm),
+            |net, xs| {
+                net.modulate_linear_with_norm(
+                    xs[0],
+                    xs[1],
+                    xs[2],
+                    "int8_proj",
+                    16,
+                    1e-6,
+                    NormKind::LayerNorm,
+                )
+            },
         )
         .unwrap();
         assert!(refusal(&bad_ln_int8).contains("RmsNorm"));
@@ -2192,7 +2430,12 @@ mod tests {
         let f32_gate = TensorDesc::new(vec![1, 1, 8, 8], DType::F32, Layout::Nchw);
         let f32_q = TensorDesc::contiguous(vec![1, 2, 4, 8], DType::F32);
         let vis = Net::record(
-            &[("img", f32_nchw.clone()), ("gate", f32_gate), ("q", f32_q.clone()), ("k", f32_q)],
+            &[
+                ("img", f32_nchw.clone()),
+                ("gate", f32_gate),
+                ("q", f32_q.clone()),
+                ("k", f32_q),
+            ],
             &r,
             |net, xs| {
                 let _w = net.weight_tensor("slope", &[1, 4, 1, 1], DType::F32)?;
@@ -2305,7 +2548,11 @@ mod tests {
 
         // #5365 Must-Fix #2: k == 0 must be refused before Ready (prevents host SIGFPE in
         // `quantize_activations.cu`), and n % 8 != 0 must be refused for INT8 & FP8 GEMMs.
-        for enc in [WeightEncoding::Int8, WeightEncoding::Fp8, WeightEncoding::NvFp4] {
+        for enc in [
+            WeightEncoding::Int8,
+            WeightEncoding::Fp8,
+            WeightEncoding::NvFp4,
+        ] {
             let zero_k = refusal(&linear_graph(&quant_resolver(enc, 64, 0), 64, 0));
             assert!(zero_k.contains("non-zero"), "{enc} k=0: {zero_k}");
             let zero_n = refusal(&linear_graph(&quant_resolver(enc, 0, 256), 0, 256));
