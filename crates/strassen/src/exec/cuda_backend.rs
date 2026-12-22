@@ -17564,7 +17564,7 @@ mod cr444_runtime_safety_tests {
         );
 
         let mut be = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
-        be.bind_weight_source(Arc::clone(&store));
+        be.bind_weight_source(store);
         let token_ids = [2i32, 0, 3];
         let id_bytes: Vec<u8> = token_ids.iter().flat_map(|i| i.to_le_bytes()).collect();
         let out = execute_plan(&g, &plan, &mut be, &BTreeMap::from([(g.inputs[0], id_bytes)]))
@@ -17638,7 +17638,7 @@ mod cr444_runtime_safety_tests {
             .remove(0);
         assert_eq!(p4.arena.kernel_choices[0].kernel_id, "cpu_ref_ggml_q4k_linear");
         let mut be4 = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
-        be4.bind_weight_source(Arc::clone(&q4_store));
+        be4.bind_weight_source(q4_store);
         let x_vals: Vec<f32> = (0..512).map(|i| ((i % 29) as f32 - 14.0) * 0.05).collect();
         let x_bytes: Vec<u8> = x_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
         let out4 = execute_plan(&g4, &p4, &mut be4, &BTreeMap::from([(g4.inputs[0], x_bytes)]))
