@@ -21,7 +21,7 @@
 
 use std::future::{Future, IntoFuture};
 use std::pin::pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::Thread;
 
@@ -209,15 +209,15 @@ use strassen::author::{
     Artifact, ArtifactStore, AuthorError, AuthorResult, AuthorSession, CancelToken,
     CheckpointWeightStore, ChildDispatcher, ChildEvent, Dpm2mState, EncodedHostOutput, HostTensor,
     OperationId, OperationOutputKind, OperationRegistry, PendingChild, RequestSpec,
-    TextEncoderRole, TextMeta, UniPcState,
+    TextEncoderRole, TextMeta, UniPcState, checked_max_abs_diff_f32,
 };
 use strassen::exec::ExecError;
 use strassen::prelude::{
-    Accum, AudioSpec, Canvas, Children, DType, Grid, Guidance, Guided, HostImage, Image,
-    ImageEncode, Index, Interval, Loras, NoiseKey, NoiseSpec, NoiseStream, Operation, PixelSpec,
-    Prediction, PredictionKind, Preds, Prompt, RationalFps, Region, Rng, Sampler, SamplerKind,
-    SigmaSpace, TensorDesc, TensorSpace, TextEncode, Tile, TilePlan, TokenizeOpts, Truncation,
-    VideoSpec, Window,
+    Accum, Attn, AudioSpec, Bias, Canvas, Children, DType, Grid, Guidance, Guided, HostImage,
+    Image, ImageEncode, Index, Interval, Layout, Loras, NoiseKey, NoiseSpec, NoiseStream,
+    Operation, PixelSpec, Prediction, PredictionKind, Preds, Prompt, RationalFps, Region, Rng,
+    Sampler, SamplerKind, SegKind, SeqLayout, SigmaSpace, TensorDesc, TensorSpace, TextEncode,
+    Tile, TilePlan, TimeEmbed, TokenizeOpts, Truncation, VideoSpec, Window,
 };
 use strassen::tokenizer::Tokenizer;
 use strassen::{Engine, HardwareBudget, SmArch};
@@ -470,8 +470,9 @@ fn sealed_entrypoint_registry_describe_needs_and_dispatch() {
     let store = make_identity_store(&["key.weight"], 4);
     let mut session = cpu_session(store);
     let mut host = SessionRequestHost::new(&mut session);
+    let tok = host.dispatch_token();
     let echoed = with_request(&mut host, |req| {
-        block_on(reg.dispatch_typed(sample_pkg::ECHO_NUM, req, 41u32))
+        block_on(reg.dispatch_typed(&tok, sample_pkg::ECHO_NUM, req, 41u32))
     })
     .expect("sealed dispatch must execute echo_num");
     assert_eq!(echoed, 42);
@@ -2195,4 +2196,599 @@ fn a6_and_a10_sample_epsilon_v_sample_karras_vp_increasing_and_noise_refusal() {
             );
         }
     }
+}
+
+#[test]
+fn delta_d3_joint_kv_and_unpartitioned_kv_never_drop_tokens() {
+    let store = Arc::new(CheckpointWeightStore::new());
+    let mut session = cpu_session(store);
+    let mut host = SessionRequestHost::new(&mut session);
+
+    let (joint_out, cross_out) = with_request(&mut host, |req| {
+        block_on(async {
+            // 1. Joint K/V: sharded image Q/K/V (valid=3, padded=4) + unpartitioned text K/V (len=5).
+            //    Total valid K/V = 3 + 5 = 8. Put large distinctive values in the 5 text keys so
+            //    dropping them would visibly fail the numerical assertion.
+            let img_seq = SeqLayout::new().seg("img", 3, SegKind::Dense);
+            let q_img = req
+                .import(
+                    HostTensor::from_f32(&[1.0_f32; 1 * 4 * 1 * 2], [1, 4, 1, 2])?
+                        .with_layout(Layout::Bshd),
+                )
+                .await?;
+            let k_img = req
+                .import(
+                    HostTensor::from_f32(&[0.0_f32; 1 * 4 * 1 * 2], [1, 4, 1, 2])?
+                        .with_layout(Layout::Bshd),
+                )
+                .await?;
+            let v_img = req
+                .import(
+                    HostTensor::from_f32(&[1.0_f32; 1 * 4 * 1 * 2], [1, 4, 1, 2])?
+                        .with_layout(Layout::Bshd),
+                )
+                .await?;
+            let k_txt = req
+                .import(
+                    HostTensor::from_f32(&[20.0_f32; 1 * 5 * 1 * 2], [1, 5, 1, 2])?
+                        .with_layout(Layout::Bshd),
+                )
+                .await?;
+            let v_txt = req
+                .import(
+                    HostTensor::from_f32(&[100.0_f32; 1 * 5 * 1 * 2], [1, 5, 1, 2])?
+                        .with_layout(Layout::Bshd),
+                )
+                .await?;
+
+            let joint = req
+                .compute(
+                    &(
+                        &q_img,
+                        &k_img,
+                        &v_img,
+                        &k_txt,
+                        &v_txt,
+                        img_seq.clone(),
+                    ),
+                    |ops, (q, ki, vi, kt, vt, seq)| {
+                        let qs = ops.shard_sequence(q, 1, seq)?;
+                        let kis = ops.shard_sequence(ki, 1, seq)?;
+                        let vis = ops.shard_sequence(vi, 1, seq)?;
+                        let out = ops.attention(qs, &[(kis, vis), (kt, vt)], &Attn::new(1, 1, 2))?;
+                        ops.gather_sequence(out)
+                    },
+                )
+                .await?;
+            let joint_vals = req.readback(&joint).await?.to_f32()?;
+
+            // 2. Unpartitioned K/V (len=5) LONGER than sharded Q (valid=2, padded=4):
+            //    Put the dominant key at position 4 (beyond Q's length 2) so clamping K/V to Q's
+            //    length would completely drop key 4!
+            let q_seq = SeqLayout::new().seg("q", 2, SegKind::Dense);
+            let mut k_long = vec![0.0_f32; 1 * 5 * 1 * 2];
+            k_long[4 * 2] = 30.0;
+            k_long[4 * 2 + 1] = 30.0;
+            let mut v_long = vec![1.0_f32; 1 * 5 * 1 * 2];
+            v_long[4 * 2] = 500.0;
+            v_long[4 * 2 + 1] = 500.0;
+            let kl_t = req
+                .import(HostTensor::from_f32(&k_long, [1, 5, 1, 2])?.with_layout(Layout::Bshd))
+                .await?;
+            let vl_t = req
+                .import(HostTensor::from_f32(&v_long, [1, 5, 1, 2])?.with_layout(Layout::Bshd))
+                .await?;
+            let cross = req
+                .compute(&(&q_img, &kl_t, &vl_t, q_seq), |ops, (q, k, v, seq)| {
+                    let qs = ops.shard_sequence(q, 1, seq)?;
+                    let out = ops.attention(qs, &[(k, v)], &Attn::new(1, 1, 2))?;
+                    ops.gather_sequence(out)
+                })
+                .await?;
+            let cross_vals = req.readback(&cross).await?.to_f32()?;
+            Ok::<_, AuthorError>((joint_vals, cross_vals))
+        })
+    })
+    .unwrap();
+
+    // All 3 valid image query tokens must attend overwhelmingly to the 5 text keys (value ~100.0).
+    for tok in 0..3 {
+        assert!(
+            (joint_out[tok * 2] - 100.0).abs() < 1e-2,
+            "joint K/V token {tok} dropped text keys: got {}",
+            joint_out[tok * 2]
+        );
+    }
+    // Both valid query tokens must attend overwhelmingly to key 4 (value ~500.0, beyond Q len=2).
+    for tok in 0..2 {
+        assert!(
+            (cross_out[tok * 2] - 500.0).abs() < 1e-2,
+            "unpartitioned K/V token {tok} was wrongly clamped to Q length: got {}",
+            cross_out[tok * 2]
+        );
+    }
+}
+
+#[test]
+fn delta_d3_seq_segments_key_len_bias_and_data_bound_seq_values() {
+    let store = Arc::new(CheckpointWeightStore::new());
+    let mut session = cpu_session(store);
+    let mut host = SessionRequestHost::new(&mut session);
+
+    let (iso_v, causal_v, block_v, keylen_v, key_bias_v, seg_bias_v) =
+        with_request(&mut host, |req| {
+            block_on(async {
+                let qk = req
+                    .import(
+                        HostTensor::from_f32(&[1.0_f32; 1 * 4 * 1 * 2], [1, 4, 1, 2])?
+                            .with_layout(Layout::Bshd),
+                    )
+                    .await?;
+                let v = req
+                    .import(
+                        HostTensor::from_f32(
+                            &[10.0, 0.0, 20.0, 0.0, 100.0, 0.0, 200.0, 0.0],
+                            [1, 4, 1, 2],
+                        )?
+                        .with_layout(Layout::Bshd),
+                    )
+                    .await?;
+
+                // 1. Isolated segments + unknown segment name check.
+                let iso_seq = SeqLayout::new()
+                    .seg("seg_a", 2, SegKind::Isolated)
+                    .seg("seg_b", 2, SegKind::Isolated);
+                let iso = req
+                    .compute(&(&qk, &v, iso_seq), |ops, (q, vv, seq)| {
+                        assert!(seq.seg_len_value("missing").is_err());
+                        let _tot = seq.total_len_value();
+                        let _a = seq.seg_len_value("seg_a")?;
+                        let mut cfg = Attn::new(1, 1, 2);
+                        cfg.scale = Some(1.0);
+                        cfg.segments = Some((seq, seq));
+                        ops.attention(q, &[(q, vv)], &cfg)
+                    })
+                    .await?;
+
+                // 2. Causal segment.
+                let causal_seq = SeqLayout::new().seg("toks", 4, SegKind::Causal);
+                let causal = req
+                    .compute(&(&qk, &v, causal_seq), |ops, (q, vv, seq)| {
+                        let mut cfg = Attn::new(1, 1, 2);
+                        cfg.scale = Some(1.0);
+                        cfg.segments = Some((seq, seq));
+                        ops.attention(q, &[(q, vv)], &cfg)
+                    })
+                    .await?;
+
+                // 3. Block segments: full within block + sees prior segments.
+                let block_seq = SeqLayout::new()
+                    .seg("b0", 2, SegKind::Block)
+                    .seg("b1", 2, SegKind::Block);
+                let block = req
+                    .compute(&(&qk, &v, block_seq), |ops, (q, vv, seq)| {
+                        let mut cfg = Attn::new(1, 1, 2);
+                        cfg.scale = Some(1.0);
+                        cfg.segments = Some((seq, seq));
+                        ops.attention(q, &[(q, vv)], &cfg)
+                    })
+                    .await?;
+
+                // 4. Data-bound `seq.seg_len_value("seg_a")` passed as `Attn.key_len` masks keys 2..4!
+                let kl_seq = SeqLayout::new()
+                    .seg("seg_a", 2, SegKind::Dense)
+                    .seg("seg_b", 2, SegKind::Dense);
+                let keylen = req
+                    .compute(&(&qk, &v, kl_seq), |ops, (q, vv, seq)| {
+                        let mut cfg = Attn::new(1, 1, 2);
+                        cfg.scale = Some(1.0);
+                        cfg.key_len = Some(seq.seg_len_value("seg_a")?);
+                        ops.attention(q, &[(q, vv)], &cfg)
+                    })
+                    .await?;
+
+                // 5. `Bias::Key` shifts score heavily onto key 3 (value 200).
+                let kb = req
+                    .import(HostTensor::from_f32(&[0.0, 0.0, 0.0, 50.0], [4])?)
+                    .await?;
+                let key_bias = req
+                    .compute(&(&qk, &v, &kb), |ops, (q, vv, b)| {
+                        let mut cfg = Attn::new(1, 1, 2);
+                        cfg.scale = Some(1.0);
+                        cfg.bias = Some(Bias::Key(b));
+                        ops.attention(q, &[(q, vv)], &cfg)
+                    })
+                    .await?;
+
+                // 6. `Bias::Segment` boosts seg 0 -> seg 1 and seg 1 -> seg 0.
+                let dense_seq = SeqLayout::new()
+                    .seg("s0", 2, SegKind::Dense)
+                    .seg("s1", 2, SegKind::Dense);
+                let sb = req
+                    .import(HostTensor::from_f32(&[0.0, 50.0, 50.0, 0.0], [2, 2])?)
+                    .await?;
+                let seg_bias = req
+                    .compute(&(&qk, &v, &sb, dense_seq), |ops, (q, vv, b, seq)| {
+                        let mut cfg = Attn::new(1, 1, 2);
+                        cfg.scale = Some(1.0);
+                        cfg.segments = Some((seq, seq));
+                        cfg.bias = Some(Bias::Segment(b));
+                        ops.attention(q, &[(q, vv)], &cfg)
+                    })
+                    .await?;
+
+                Ok::<_, AuthorError>((
+                    req.readback(&iso).await?.to_f32()?,
+                    req.readback(&causal).await?.to_f32()?,
+                    req.readback(&block).await?.to_f32()?,
+                    req.readback(&keylen).await?.to_f32()?,
+                    req.readback(&key_bias).await?.to_f32()?,
+                    req.readback(&seg_bias).await?.to_f32()?,
+                ))
+            })
+        })
+        .unwrap();
+
+    assert!((iso_v[0] - 15.0).abs() < 1e-4 && (iso_v[4] - 150.0).abs() < 1e-4);
+    assert!((causal_v[0] - 10.0).abs() < 1e-4 && (causal_v[2] - 15.0).abs() < 1e-4);
+    assert!((causal_v[4] - (130.0 / 3.0)).abs() < 1e-4);
+    assert!((block_v[0] - 15.0).abs() < 1e-4 && (block_v[4] - 82.5).abs() < 1e-4);
+    assert!((keylen_v[0] - 15.0).abs() < 1e-4 && (keylen_v[6] - 15.0).abs() < 1e-4);
+    assert!((key_bias_v[0] - 200.0).abs() < 1e-3);
+    assert!((seg_bias_v[0] - 150.0).abs() < 1e-3 && (seg_bias_v[4] - 15.0).abs() < 1e-3);
+}
+
+#[test]
+fn delta_d3_video_streaming_budget_append_and_on_demand_frames() {
+    let store = Arc::new(CheckpointWeightStore::new());
+    let mut session = cpu_session(store);
+    let budget = varena::PinnedHostBudget::with_limit(256);
+    let mut host = SessionRequestHost::new(&mut session)
+        .with_host_budget(Arc::clone(&budget))
+        .with_video_chunk_bytes(128);
+
+    let (video, win_vals) = with_request(&mut host, |req| {
+        block_on(async {
+            let spec = VideoSpec::mp4(2, 2, RationalFps::new(24, 1));
+            let mut writer = req.video_writer(&spec)?;
+
+            // Oversized single device frame (1024 B > 256 B budget) fails with ResourceExhausted.
+            let big = req
+                .import(HostTensor::from_f32(&vec![1.0_f32; 256], [1, 4, 8, 8])?)
+                .await?;
+            let err = writer
+                .append(&big)
+                .expect_err("over-budget frame must fail with ResourceExhausted");
+            assert!(matches!(err, AuthorError::ResourceExhausted(_)));
+
+            // Stream 6 x 64 B frames (384 B > 256 B budget) using `writer.append(&t)` directly
+            // without borrowing `&mut Request`, plus `req.video_append` delegation.
+            for i in 0..6usize {
+                let frame = req
+                    .import(HostTensor::from_f32(&vec![(i + 1) as f32; 16], [1, 4, 2, 2])?)
+                    .await?;
+                if i % 2 == 0 {
+                    writer.append(&frame)?;
+                } else {
+                    req.video_append(&mut writer, &frame)?;
+                }
+                assert!(budget.used_bytes() <= 128);
+            }
+            let video = writer.finish().await?;
+            assert_eq!(budget.used_bytes(), 0);
+
+            // On-demand `VideoReader::frames(2..5)` reads ONLY the 3-frame window (192 B <= 256 B).
+            let mut reader = req.open_video(&video).await?;
+            let win_tensor = reader.frames(2..5).await?;
+            assert_eq!(win_tensor.shape(), &[3, 4, 2, 2]);
+            assert_eq!(budget.used_bytes(), 0);
+            let win_vals = req.readback(&win_tensor).await?.to_f32()?;
+            Ok::<_, AuthorError>((video, win_vals))
+        })
+    })
+    .unwrap();
+
+    assert_eq!(video.frame_count(), 6);
+    let vid_json = serde_json::to_value(&video).unwrap();
+    let hex = vid_json["content_digest"].as_str().unwrap();
+    assert_eq!(hex.len(), 64);
+    assert!(hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    assert_eq!(&win_vals[0..16], &vec![3.0_f32; 16]);
+    assert_eq!(&win_vals[16..32], &vec![4.0_f32; 16]);
+    assert_eq!(&win_vals[32..48], &vec![5.0_f32; 16]);
+}
+
+#[test]
+fn delta_d3_nd_device_tile_map_zero_readback_and_f64_accum() {
+    let store = Arc::new(CheckpointWeightStore::new());
+    let mut session = cpu_session(store);
+    let mut host = SessionRequestHost::new(&mut session);
+
+    // 1. 2D + 3D Accum::F32 run 100% device-resident with ZERO host readback bytes!
+    let data_2d: Vec<f32> = (0..16).map(|i| (i + 1) as f32).collect();
+    let plan_2d = TilePlan::new(
+        "2d_overlap",
+        vec![
+            Tile::new(
+                Region::rect_2d(0, 0, 3, 4),
+                Region::rect_2d(0, 0, 3, 4),
+                Window::Ramp,
+            ),
+            Tile::new(
+                Region::rect_2d(1, 0, 3, 4),
+                Region::rect_2d(1, 0, 3, 4),
+                Window::Ramp,
+            ),
+        ],
+        Accum::F32,
+    );
+    let data_3d: Vec<f32> = (0..32).map(|i| (i + 1) as f32).collect();
+    let plan_3d_f32 = TilePlan::new(
+        "3d_video_f32",
+        vec![
+            Tile::new(
+                Region::rect_3d(0, 0, 0, 3, 2, 2),
+                Region::rect_3d(0, 0, 0, 3, 2, 2),
+                Window::Ramp,
+            ),
+            Tile::new(
+                Region::rect_3d(1, 0, 0, 3, 2, 2),
+                Region::rect_3d(1, 0, 0, 3, 2, 2),
+                Window::Ramp,
+            ),
+        ],
+        Accum::F32,
+    );
+    let plan_3d_f64 = TilePlan::new("3d_video_f64", plan_3d_f32.tiles.clone(), Accum::F64);
+
+    host.clear_transfer_totals();
+    with_request(&mut host, |req| {
+        block_on(async {
+            let x2 = req
+                .import(HostTensor::from_f32(&data_2d, [1, 1, 4, 4])?.with_layout(Layout::Nchw))
+                .await?;
+            let _y2 = req
+                .tile_map(&x2, &plan_2d, |ops, tile| ops.scale(tile, 2.0))
+                .await?;
+            let x3 = req
+                .import(HostTensor::from_f32(&data_3d, [1, 2, 4, 2, 2])?)
+                .await?;
+            let _y3 = req
+                .tile_map(&x3, &plan_3d_f32, |ops, tile| ops.scale(tile, 3.0))
+                .await?;
+            Ok::<_, AuthorError>(())
+        })
+    })
+    .unwrap();
+    assert_eq!(
+        host.transfer_totals().readback_bytes,
+        0,
+        "2D and 3D Accum::F32 tile_map must stay 100% device-resident with 0 B readback"
+    );
+
+    // 2. Verify numerical exactness for 2D F32, 3D F32, and 3D F64 accumulation!
+    let (got_2d, got_3d_f32, got_3d_f64) = with_request(&mut host, |req| {
+        block_on(async {
+            let x2 = req
+                .import(HostTensor::from_f32(&data_2d, [1, 1, 4, 4])?.with_layout(Layout::Nchw))
+                .await?;
+            let y2 = req
+                .tile_map(&x2, &plan_2d, |ops, tile| ops.scale(tile, 2.0))
+                .await?;
+            let x3 = req
+                .import(HostTensor::from_f32(&data_3d, [1, 2, 4, 2, 2])?)
+                .await?;
+            let y3_f32 = req
+                .tile_map(&x3, &plan_3d_f32, |ops, tile| ops.scale(tile, 3.0))
+                .await?;
+            let y3_f64 = req
+                .tile_map(&x3, &plan_3d_f64, |ops, tile| ops.scale(tile, 3.0))
+                .await?;
+            Ok::<_, AuthorError>((
+                req.readback(&y2).await?.to_f32()?,
+                req.readback(&y3_f32).await?.to_f32()?,
+                req.readback(&y3_f64).await?.to_f32()?,
+            ))
+        })
+    })
+    .unwrap();
+    for (i, &v) in got_2d.iter().enumerate() {
+        assert!((v - data_2d[i] * 2.0).abs() < 1e-4, "2D idx {i}: {v}");
+    }
+    for (i, &v) in got_3d_f32.iter().enumerate() {
+        assert!((v - data_3d[i] * 3.0).abs() < 1e-4, "3D F32 idx {i}: {v}");
+        assert!(
+            (got_3d_f64[i] - data_3d[i] * 3.0).abs() < 1e-4,
+            "3D F64 idx {i}"
+        );
+    }
+}
+
+#[test]
+fn delta_d3_timestep_embedding_taps_and_poisoned_reacquire() {
+    use strassen::author::child::{ChildWaitPermit, PermitReleaseGuard};
+    use strassen::diffusion::{SinusoidalTimestepConfig, sinusoidal_timestep_embedding_f32};
+
+    let store = Arc::new(CheckpointWeightStore::new());
+    let mut session = cpu_session(store);
+
+    // 1. Ops::timestep_embedding matches FLUX + SinFirst + Qwen conventions, and disabled Ops::tap /
+    //    Request::tap incur 0 B host readback!
+    {
+        let mut host = SessionRequestHost::new(&mut session);
+        with_request(&mut host, |req| {
+            block_on(async {
+                let t = req.import(HostTensor::from_f32(&[0.25_f32], [1])?).await?;
+                let flux = req
+                    .compute(&t, |ops, tv| {
+                        let emb = ops.timestep_embedding(tv, 16, TimeEmbed::FLUX)?;
+                        ops.tap("flux_emb", emb)
+                    })
+                    .await?;
+                req.tap("flux_after", &flux)?;
+                let _sin_first = req
+                    .compute(&t, |ops, tv| {
+                        ops.timestep_embedding(tv, 16, TimeEmbed::SIN_FIRST)
+                    })
+                    .await?;
+                let _qwen = req
+                    .compute(&t, |ops, tv| {
+                        ops.timestep_embedding(tv, 16, TimeEmbed::QWEN)
+                    })
+                    .await?;
+                Ok::<_, AuthorError>(())
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            host.transfer_totals().readback_bytes,
+            0,
+            "disabled Ops::tap and Request::tap must perform 0 B host readback"
+        );
+
+        let (flux_vals, sin_vals, qwen_vals) = with_request(&mut host, |req| {
+            block_on(async {
+                let t = req.import(HostTensor::from_f32(&[0.25_f32], [1])?).await?;
+                let f = req
+                    .compute(&t, |ops, tv| ops.timestep_embedding(tv, 16, TimeEmbed::FLUX))
+                    .await?;
+                let s = req
+                    .compute(&t, |ops, tv| {
+                        ops.timestep_embedding(tv, 16, TimeEmbed::SIN_FIRST)
+                    })
+                    .await?;
+                let q = req
+                    .compute(&t, |ops, tv| ops.timestep_embedding(tv, 16, TimeEmbed::QWEN))
+                    .await?;
+                Ok::<_, AuthorError>((
+                    req.readback(&f).await?.to_f32()?,
+                    req.readback(&s).await?.to_f32()?,
+                    req.readback(&q).await?.to_f32()?,
+                ))
+            })
+        })
+        .unwrap();
+        let ref_flux =
+            sinusoidal_timestep_embedding_f32(&[0.25_f32], 16, SinusoidalTimestepConfig::scaled_1000_f64())
+                .unwrap();
+        let ref_qwen = sinusoidal_timestep_embedding_f32(
+            &[0.25_f32],
+            16,
+            SinusoidalTimestepConfig::scaled_1000_bf16_f64(),
+        )
+        .unwrap();
+        assert!(checked_max_abs_diff_f32(&flux_vals, &ref_flux).unwrap() < 1e-5);
+        assert!(checked_max_abs_diff_f32(&qwen_vals, &ref_qwen).unwrap() < 1e-5);
+        // SinFirst swaps the two halves relative to unscaled CosFirst.
+        let ref_cos =
+            sinusoidal_timestep_embedding_f32(&[0.25_f32], 16, SinusoidalTimestepConfig::unscaled_f64())
+                .unwrap();
+        assert!(checked_max_abs_diff_f32(&sin_vals[..8], &ref_cos[8..]).unwrap() < 1e-5);
+        assert!(checked_max_abs_diff_f32(&sin_vals[8..], &ref_cos[..8]).unwrap() < 1e-5);
+    }
+
+    // 2. Enabled TapSink captures BOTH in-graph Ops::tap AND between-graph Request::tap!
+    {
+        let captured: Arc<Mutex<Vec<(String, Vec<usize>, Vec<f32>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let cap_cb = Arc::clone(&captured);
+        let mut host = SessionRequestHost::new(&mut session).with_tap_sink(Arc::new(
+            move |name, desc, bytes| {
+                let vals: Vec<f32> = bytes
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                cap_cb
+                    .lock()
+                    .unwrap()
+                    .push((name.to_owned(), desc.shape.clone(), vals));
+            },
+        ));
+        with_request(&mut host, |req| {
+            block_on(async {
+                let x = req.import(HostTensor::from_f32(&[1.0, 2.0], [1, 2])?).await?;
+                let y = req
+                    .compute(&x, |ops, xv| {
+                        let s = ops.scale(xv, 3.0)?;
+                        ops.tap("in_graph", s)
+                    })
+                    .await?;
+                req.tap("after_graph", &y)
+            })
+        })
+        .unwrap();
+        let taps = captured.lock().unwrap();
+        assert_eq!(taps.len(), 2);
+        assert_eq!(taps[0], ("in_graph".into(), vec![1, 2], vec![3.0, 6.0]));
+        assert_eq!(taps[1], ("after_graph".into(), vec![1, 2], vec![3.0, 6.0]));
+    }
+
+    // 3. Poisoned wait permit (`reacquire_error() == Some(...)`) blocks subsequent `req.compute`!
+    struct PoisonedPermit;
+    impl ChildWaitPermit for PoisonedPermit {
+        fn suspend_for_child_wait(&self) -> AuthorResult<PermitReleaseGuard> {
+            Ok(PermitReleaseGuard::new(|| {}))
+        }
+        fn reacquire_error(&self) -> Option<AuthorError> {
+            Some(AuthorError::ChildDispatch {
+                code: "gpu_reacquire_failed".into(),
+                detail: "GPU grant lost after child wait".into(),
+            })
+        }
+    }
+    {
+        let mut host = SessionRequestHost::new(&mut session)
+            .with_wait_permit(Arc::new(PoisonedPermit));
+        let err = with_request(&mut host, |req| {
+            block_on(async {
+                let x = req.import(HostTensor::from_f32(&[1.0, 2.0], [1, 2])?).await?;
+                req.compute(&x, |ops, xv| ops.scale(xv, 2.0)).await
+            })
+        })
+        .expect_err("poisoned GPU reacquire permit must refuse subsequent compute");
+        assert!(
+            matches!(err, AuthorError::ChildDispatch { ref code, .. } if code == "gpu_reacquire_failed"),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    // 4. `#[entrypoint(enhance = ...)]` is purely optional descriptive metadata — dispatching an
+    //    entrypoint that declares `enhance = ...` runs ONLY the entrypoint body with zero implicit
+    //    call-service enhancement (`5187cc69d`).
+    mod enhance_probe_pkg {
+        use strassen::prelude::*;
+
+        #[entrypoint(package = "enhance-probe")]
+        async fn stub_enhancer(_req: &mut Request<'_>, s: String) -> Result<String> {
+            Ok(format!("SHOULD_NOT_RUN:{s}"))
+        }
+
+        #[entrypoint(package = "enhance-probe", enhance = STUB_ENHANCER)]
+        async fn echo_prompt(_req: &mut Request<'_>, p: Prompt) -> Result<String> {
+            Ok(p.effective().to_owned())
+        }
+    }
+
+    assert_eq!(
+        enhance_probe_pkg::echo_prompt_descriptor().enhance,
+        Some(enhance_probe_pkg::STUB_ENHANCER.id())
+    );
+    let mut reg = OperationRegistry::new();
+    reg.register(&enhance_probe_pkg::ECHO_PROMPT_REGISTRATION)
+        .unwrap();
+    let mut enh_session = cpu_session(Arc::new(CheckpointWeightStore::new()));
+    let mut enh_host = SessionRequestHost::new(&mut enh_session);
+    // Notice NO ChildDispatcher is bound and `Prompt::from_text` defaults to `Enhance::Auto` —
+    // dispatch MUST execute `echo_prompt` verbatim with zero implicit enhancer call!
+    let tok = enh_host.dispatch_token();
+    let echoed = with_request(&mut enh_host, |req| {
+        block_on(reg.dispatch_typed(
+            &tok,
+            enhance_probe_pkg::ECHO_PROMPT,
+            req,
+            Prompt::from_text("raw prompt"),
+        ))
+    })
+    .expect("entrypoint(enhance = ...) must be purely descriptive without implicit enhancer call");
+    assert_eq!(echoed, "raw prompt");
 }

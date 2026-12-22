@@ -43,11 +43,12 @@ pub use author::{
     Mod, Moe, MoeKeys, NdRope, NdRopeTables, Net, NoiseKey, NoiseSpec, NoiseStream, Norm, NormKind,
     NormWeight, NtkByParts, Operation, Ops, PendingChild, PermitReleaseGuard, Prediction,
     PredictionKind, Preds, Request, RequestSpec, Rng, RopeAxisSpec, RopeLayout, Router,
-    RouterScore, Rows, Sampler, SamplerKind, SegKind, Seq, SeqLayout, SeqSegSpec, SigmaSpace, Step,
-    StepInfo, TargetInfo, Tiled2dConfig, Truncation, Value, WEIGHT_CONTRACT_SCHEMA_VERSION,
-    WeightContract, WeightMeta, WeightResolver, WeightSlot, check_header_fit, check_lora_fit,
-    checked_max_abs_diff_f32, checked_max_abs_diff_tensors, default_quantizable,
-    derive_weight_contract_from_graphs, run_diffusion_loop, run_tiled_2d,
+    RouterScore, Rows, Sampler, SamplerKind, SegKind, Seq, SeqLayout, SeqSegSpec,
+    SharedChildWaitPermit, SigmaSpace, Step, StepInfo, TargetInfo, Tiled2dConfig, TimeEmbed,
+    TimeEmbedOrder, Truncation, Value, WEIGHT_CONTRACT_SCHEMA_VERSION, WeightContract, WeightMeta,
+    WeightResolver, WeightSlot, check_header_fit, check_lora_fit, checked_max_abs_diff_f32,
+    checked_max_abs_diff_tensors, default_quantizable, derive_weight_contract_from_graphs,
+    run_diffusion_loop, run_tiled_2d,
 };
 #[doc(hidden)]
 pub use cozy_plugin_spec;
@@ -73,7 +74,7 @@ pub use exec::{
     CompiledPlan, CudaExecBackend, DenseLoraGpuBakeHook, DenseWeightSpec, EngineDenseLoraGpuBaker,
     ExecInput, ExecOutputBinding, ExecTarget, GraphBuilder, HardwareBudget, LiveBackendConfig,
     LiveBackendStats, OomStepDownRunner, OpGraph, PinnedDmaConfig, PlanLadder, ResidencyMode,
-    SliceUndoRegion, StateSlot, StateSlotId, execute_plan_with_bindings,
+    SliceUndoRegion, StateSlot, StateSlotId, TapSink, execute_plan_with_bindings,
 };
 pub use toolkit::{
     VMM_PAGE_GRANULARITY_BYTES, diffusion, graph_cache, noise, quant_cache, round_up_vmm_page,

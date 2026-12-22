@@ -216,16 +216,13 @@ mod consumer_klein_base {
         branch_seq: Seq<'g>,
     ) -> Result<Value<'g>> {
         let dit = ops.slot("dit")?;
+        let text_len = dit.shape(branch_text)?[1];
         let q = dit.reshape(dit.linear("q_proj", x, 4)?, [1, 4, 1, 4])?;
-        let k = dit.reshape(
-            dit.linear("k_proj", branch_text, 4)?,
-            [1, branch_seq.len(), 1, 4],
-        )?;
-        let v = dit.reshape(
-            dit.linear("v_proj", branch_text, 4)?,
-            [1, branch_seq.len(), 1, 4],
-        )?;
-        let attn = dit.attention(q, &[(k, v)], &Attn::new(1, 1, 4))?;
+        let k = dit.reshape(dit.linear("k_proj", branch_text, 4)?, [1, text_len, 1, 4])?;
+        let v = dit.reshape(dit.linear("v_proj", branch_text, 4)?, [1, text_len, 1, 4])?;
+        let mut attn_cfg = Attn::new(1, 1, 4);
+        attn_cfg.key_len = Some(branch_seq.total_len_value());
+        let attn = dit.attention(q, &[(k, v)], &attn_cfg)?;
         let flat = dit.reshape(attn, [1, 4, 4])?;
         dit.add(x, flat)
     }
@@ -940,8 +937,9 @@ fn consumer_1_qwen_image_edit() {
         let mut host = SessionRequestHost::new(session)
             .with_artifact_store(Arc::clone(&artifacts))
             .with_text_role("text_encoder", QwenTestTextEncoder { include_mask });
+        let tok = host.dispatch_token();
         with_request(&mut host, |req| {
-            block_on(reg.dispatch_typed(consumer_qwen_image_edit::EDIT, req, input))
+            block_on(reg.dispatch_typed(&tok, consumer_qwen_image_edit::EDIT, req, input))
         })
     };
 
@@ -1121,8 +1119,10 @@ fn consumer_2_klein_base() {
         let mut host = SessionRequestHost::new(&mut session)
             .with_artifact_store(Arc::clone(&artifacts))
             .with_text_role("text_encoder", KleinVariableLengthTextEncoder);
+        let tok = host.dispatch_token();
         with_request(&mut host, |req| {
             block_on(reg.dispatch_typed(
+                &tok,
                 consumer_klein_base::GENERATE,
                 req,
                 consumer_klein_base::KleinInput {
@@ -1157,8 +1157,10 @@ fn consumer_2_klein_base() {
                     progress_steps.push((step, total));
                 }
             });
+        let tok = host.dispatch_token();
         let out = with_request(&mut host, |req| {
             block_on(reg.dispatch_typed(
+                &tok,
                 consumer_klein_base::GENERATE,
                 req,
                 consumer_klein_base::KleinInput {
@@ -1204,8 +1206,9 @@ fn consumer_2_klein_base() {
     // 3. Negative control: nonterminal Heun one-slope `step_op` fails BEFORE recording!
     {
         let mut host = SessionRequestHost::new(&mut session);
+        let tok = host.dispatch_token();
         let err = with_request(&mut host, |req| {
-            block_on(reg.dispatch_typed(consumer_klein_base::REJECT_HEUN_ONE_SLOPE, req, 19u64))
+            block_on(reg.dispatch_typed(&tok, consumer_klein_base::REJECT_HEUN_ONE_SLOPE, req, 19u64))
         })
         .expect_err("nonterminal Heun one-slope step_op must fail");
         assert!(matches!(err, AuthorError::InvalidOp { .. }));
@@ -1253,8 +1256,10 @@ fn consumer_3_coupled_av() {
     let baseline = {
         let mut host =
             SessionRequestHost::new(&mut session).with_artifact_store(Arc::clone(&artifacts));
+        let tok = host.dispatch_token();
         with_request(&mut host, |req| {
             block_on(reg.dispatch_typed(
+                &tok,
                 consumer_coupled_av::GENERATE_AV,
                 req,
                 consumer_coupled_av::CoupledAvInput {
@@ -1279,8 +1284,10 @@ fn consumer_3_coupled_av() {
         let mut host =
             SessionRequestHost::new(&mut session).with_artifact_store(Arc::clone(&artifacts));
         host.fail_next_commit_on_slot(1);
+        let tok = host.dispatch_token();
         with_request(&mut host, |req| {
             block_on(reg.dispatch_typed(
+                &tok,
                 consumer_coupled_av::GENERATE_AV,
                 req,
                 consumer_coupled_av::CoupledAvInput {
@@ -1304,8 +1311,10 @@ fn consumer_3_coupled_av() {
     {
         let mut host =
             SessionRequestHost::new(&mut session).with_artifact_store(Arc::clone(&artifacts));
+        let tok = host.dispatch_token();
         let out15 = with_request(&mut host, |req| {
             block_on(reg.dispatch_typed(
+                &tok,
                 consumer_coupled_av::GENERATE_AV,
                 req,
                 consumer_coupled_av::CoupledAvInput {
@@ -1342,8 +1351,10 @@ fn consumer_3_coupled_av() {
     {
         let mut host =
             SessionRequestHost::new(&mut session).with_artifact_store(Arc::clone(&artifacts));
+        let tok = host.dispatch_token();
         let err = with_request(&mut host, |req| {
             block_on(reg.dispatch_typed(
+                &tok,
                 consumer_coupled_av::GENERATE_AV,
                 req,
                 consumer_coupled_av::CoupledAvInput {
@@ -1363,8 +1374,10 @@ fn consumer_3_coupled_av() {
     {
         let mut host =
             SessionRequestHost::new(&mut session).with_artifact_store(Arc::clone(&artifacts));
+        let tok = host.dispatch_token();
         let reused = with_request(&mut host, |req| {
             block_on(reg.dispatch_typed(
+                &tok,
                 consumer_coupled_av::GENERATE_AV,
                 req,
                 consumer_coupled_av::CoupledAvInput {
@@ -1521,8 +1534,10 @@ fn consumer_4_workflow_only() {
         let mut host = SessionRequestHost::new(&mut session)
             .with_artifact_store(Arc::clone(&artifacts))
             .with_child_dispatcher(disp_1);
+        let tok = host.dispatch_token();
         with_request(&mut host, |req| {
             block_on(reg.dispatch_typed(
+                &tok,
                 consumer_workflow_only::RUN_WORKFLOW,
                 req,
                 consumer_workflow_only::WorkflowInput {
@@ -1558,8 +1573,10 @@ fn consumer_4_workflow_only() {
         let mut host = SessionRequestHost::new(&mut session)
             .with_artifact_store(Arc::clone(&artifacts))
             .with_child_dispatcher(disp_cancel);
+        let tok = host.dispatch_token();
         with_request(&mut host, |req| {
             block_on(reg.dispatch_typed(
+                &tok,
                 consumer_workflow_only::RUN_WORKFLOW,
                 req,
                 consumer_workflow_only::WorkflowInput {
@@ -1648,8 +1665,10 @@ fn consumer_4_workflow_only() {
             .with_artifact_store(Arc::clone(&artifacts))
             .with_child_dispatcher(Arc::new(GrantAcquiringDispatcher(Arc::clone(&gpu_grant))))
             .with_wait_permit(Arc::new(RealPermit(Arc::clone(&gpu_grant))));
+        let tok = host.dispatch_token();
         let out_wait = with_request(&mut host, |req| {
             block_on(reg.dispatch_typed(
+                &tok,
                 consumer_workflow_only::RUN_WORKFLOW,
                 req,
                 consumer_workflow_only::WorkflowInput {
@@ -1921,9 +1940,11 @@ fn consumer_5_routed_stateful() {
         );
         // Arm commit failure on the tentative `write_slice` state cache update!
         host.fail_next_commit_on_slot(0);
+        let tok = host.dispatch_token();
 
         let out = with_request(&mut host, |req| {
             block_on(reg.dispatch_typed(
+                &tok,
                 consumer_routed_stateful::STEP_ROUTED,
                 req,
                 consumer_routed_stateful::RoutedInput {

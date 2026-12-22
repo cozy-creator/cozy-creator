@@ -40,7 +40,7 @@ pub use crate::exec::graph::{FfnAct, GateMode, Moe, MoeKeys, NormKind, Router, R
 pub use child::{
     CancelToken, Child, ChildByteGrant, ChildCompleter, ChildDispatcher, ChildEvent, ChildEvents,
     ChildFuture, ChildRawOutcome, ChildWaitPermit, Children, NextChildEvent, NextCompleted,
-    Operation, PendingChild, PermitReleaseGuard, spawn_via_dispatcher,
+    Operation, PendingChild, PermitReleaseGuard, SharedChildWaitPermit, spawn_via_dispatcher,
 };
 pub use contract::{
     ContractBuilder, ContractWeight, FitMismatch, FitReport, WEIGHT_CONTRACT_SCHEMA_VERSION,
@@ -67,7 +67,7 @@ pub use net::{
 pub use noise::{NoiseKey, NoiseSpec, NoiseStream, Rng};
 pub use ops::{
     Approx, Attn, Bias, Buckets, Causal, Mod, Norm, NormWeight, Ops, Rows, SegKind, Seq, SeqLayout,
-    SeqSegSpec,
+    SeqSegSpec, TimeEmbed, TimeEmbedOrder,
 };
 pub use pending::{Pending, PendingCompleter, PendingFuture};
 pub use pipeline::compile_plan_for;

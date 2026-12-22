@@ -9,21 +9,71 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::marker::PhantomData;
 use std::ops::Deref;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cozy_plugin_spec::{InputFieldSchema, MediaKind, SchemaError, StagedInputs};
 use cozytensors::sha256::{Sha256, digest as sha256_digest, hex as sha256_hex};
 use serde::{Deserialize, Deserializer, Serialize};
+use varena::{PinnedHostBudget, PinnedHostReservation, global_pinned_host_budget};
 
+use crate::author::facade::{SharedHost, Tensor};
 use crate::author::host_tensor::HostTensor;
 use crate::author::net::{AuthorError, AuthorResult};
 use crate::author::pending::Pending;
 use crate::exec::graph::{DType, Layout, TensorDesc};
 
 type Brand<'r> = PhantomData<fn(&'r ()) -> &'r ()>;
+
+/// Default streaming video chunk flush threshold (64 MiB) keeping host RAM bounded across long
+/// video writes (`review-5400-delta` A13).
+pub const DEFAULT_VIDEO_CHUNK_BYTES: usize = 64 * 1024 * 1024;
+
+static NEXT_VIDEO_SPOOL_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Serde adapter encoding SHA-256 `content_digest: [u8; 32]` as a 64-character lowercase hex
+/// string (never a 32-element JSON number array) (`review-5400-delta` A14).
+mod serde_hex_digest {
+    use cozytensors::sha256::hex as sha256_hex;
+    use serde::{Deserializer, Serializer, de};
+
+    pub(super) fn serialize<S: Serializer>(digest: &[u8; 32], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&sha256_hex(digest))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 32], D::Error> {
+        struct DigestVisitor;
+        impl<'de> de::Visitor<'de> for DigestVisitor {
+            type Value = [u8; 32];
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(
+                    "a 64-character hex SHA-256 string (optionally prefixed with 'sha256:')",
+                )
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<[u8; 32], E> {
+                let hex = v.strip_prefix("sha256:").unwrap_or(v);
+                if hex.len() != 64 {
+                    return Err(E::invalid_length(hex.len(), &"64 hex chars"));
+                }
+                let mut out = [0u8; 32];
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).map_err(|_| {
+                        E::custom(format!("invalid hex in content_digest at byte {i}"))
+                    })?;
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_str(DigestVisitor)
+    }
+}
 
 // ============================================================================
 // Canvas, Bounded<T, N>, ErrorInfo, Outcome<T>
@@ -376,6 +426,7 @@ pub enum ArtifactKind {
 pub struct ArtifactRef {
     pub artifact_id: String,
     pub media_type: String,
+    #[serde(with = "serde_hex_digest")]
     pub content_digest: [u8; 32],
     pub byte_len: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -447,6 +498,7 @@ pub struct Image {
     media_type: String,
     width: u32,
     height: u32,
+    #[serde(with = "serde_hex_digest")]
     content_digest: [u8; 32],
     byte_len: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -587,6 +639,7 @@ pub struct Mask {
     media_type: String,
     width: u32,
     height: u32,
+    #[serde(with = "serde_hex_digest")]
     content_digest: [u8; 32],
     byte_len: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -703,6 +756,7 @@ pub struct Video {
     frame_count: u32,
     duration_ms: u64,
     has_audio: bool,
+    #[serde(with = "serde_hex_digest")]
     content_digest: [u8; 32],
     byte_len: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -828,6 +882,7 @@ pub struct Audio {
     sample_rate: u32,
     channels: u16,
     duration_ms: u64,
+    #[serde(with = "serde_hex_digest")]
     content_digest: [u8; 32],
     byte_len: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -930,6 +985,7 @@ pub struct Text {
     artifact_id: String,
     media_type: String,
     char_len: usize,
+    #[serde(with = "serde_hex_digest")]
     content_digest: [u8; 32],
     byte_len: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1050,6 +1106,7 @@ pub struct TensorArtifact {
     artifact_id: String,
     space_tag: String,
     desc: TensorDesc,
+    #[serde(with = "serde_hex_digest")]
     content_digest: [u8; 32],
     byte_len: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1605,23 +1662,253 @@ impl AudioSpec {
     }
 }
 
-/// Windowed host video reader returned by `req.open_video(&video)` (`API-REVISION.md` A11).
+#[derive(Debug, Clone)]
+struct VideoFrameEntry {
+    offset: u64,
+    byte_len: usize,
+    desc: TensorDesc,
+}
+
+/// On-disk frame spool backing [`VideoReader`] and [`VideoWriter`] so long videos NEVER hold all
+/// decoded frames in host RAM (`review-5400-delta` A13).
+#[derive(Debug)]
+pub(crate) struct VideoSpool {
+    path: PathBuf,
+    entries: Vec<VideoFrameEntry>,
+    total_bytes: u64,
+}
+
+impl Drop for VideoSpool {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl VideoSpool {
+    fn create_empty_file() -> AuthorResult<(PathBuf, File)> {
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let seq = NEXT_VIDEO_SPOOL_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("cozy-strassen-video-{pid}-{seq}.spool"));
+            match OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .read(true)
+                .open(&path)
+            {
+                Ok(file) => return Ok((path, file)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(AuthorError::InvalidOp {
+                        op: "VideoSpool::create".into(),
+                        detail: format!("failed to create video spool {}: {e}", path.display()),
+                    });
+                }
+            }
+        }
+        Err(AuthorError::InvalidOp {
+            op: "VideoSpool::create".into(),
+            detail: "exhausted unique temp file names for video spool".into(),
+        })
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    pub(crate) fn window_byte_len(&self, range: std::ops::Range<usize>) -> AuthorResult<usize> {
+        if range.start > range.end || range.end > self.entries.len() {
+            return Err(AuthorError::InvalidShape {
+                op: "VideoReader::frames".into(),
+                detail: format!(
+                    "frame range {:?} out of bounds for {} frames",
+                    range,
+                    self.entries.len()
+                ),
+            });
+        }
+        let mut total = 0usize;
+        for entry in &self.entries[range] {
+            total = total
+                .checked_add(entry.byte_len)
+                .ok_or_else(|| AuthorError::InvalidShape {
+                    op: "VideoReader::frames".into(),
+                    detail: "video window byte size overflow".into(),
+                })?;
+        }
+        Ok(total)
+    }
+
+    pub(crate) fn read_frame(&self, index: usize) -> AuthorResult<HostTensor> {
+        let entry = self
+            .entries
+            .get(index)
+            .ok_or_else(|| AuthorError::InvalidShape {
+                op: "VideoReader::frame".into(),
+                detail: format!(
+                    "frame index {index} out of bounds for {} frames",
+                    self.entries.len()
+                ),
+            })?;
+        let mut file = File::open(&self.path).map_err(|e| AuthorError::InvalidOp {
+            op: "VideoReader::frame".into(),
+            detail: format!("failed to open video spool: {e}"),
+        })?;
+        file.seek(SeekFrom::Start(entry.offset))
+            .map_err(|e| AuthorError::InvalidOp {
+                op: "VideoReader::frame".into(),
+                detail: format!("failed to seek video spool: {e}"),
+            })?;
+        let mut buf = vec![0u8; entry.byte_len];
+        file.read_exact(&mut buf)
+            .map_err(|e| AuthorError::InvalidOp {
+                op: "VideoReader::frame".into(),
+                detail: format!("failed to read video spool frame {index}: {e}"),
+            })?;
+        HostTensor::from_raw(entry.desc.clone(), buf)
+    }
+
+    pub(crate) fn read_window(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> AuthorResult<Vec<HostTensor>> {
+        if range.start > range.end || range.end > self.entries.len() {
+            return Err(AuthorError::InvalidShape {
+                op: "VideoReader::frames_window".into(),
+                detail: format!(
+                    "frame range {:?} out of bounds for {} frames",
+                    range,
+                    self.entries.len()
+                ),
+            });
+        }
+        if range.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut file = File::open(&self.path).map_err(|e| AuthorError::InvalidOp {
+            op: "VideoReader::frames_window".into(),
+            detail: format!("failed to open video spool: {e}"),
+        })?;
+        file.seek(SeekFrom::Start(self.entries[range.start].offset))
+            .map_err(|e| AuthorError::InvalidOp {
+                op: "VideoReader::frames_window".into(),
+                detail: format!("failed to seek video spool: {e}"),
+            })?;
+        let mut out = Vec::with_capacity(range.len());
+        for (i, entry) in self.entries[range].iter().enumerate() {
+            let mut buf = vec![0u8; entry.byte_len];
+            file.read_exact(&mut buf)
+                .map_err(|e| AuthorError::InvalidOp {
+                    op: "VideoReader::frames_window".into(),
+                    detail: format!("failed to read video spool window frame {i}: {e}"),
+                })?;
+            out.push(HostTensor::from_raw(entry.desc.clone(), buf)?);
+        }
+        Ok(out)
+    }
+
+    /// Read ONLY `range` from disk into a single contiguous stacked [`HostTensor`] without
+    /// loading frames outside `range` into memory (`review-5400-delta` A13).
+    pub(crate) fn read_window_stacked(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> AuthorResult<HostTensor> {
+        let total_bytes = self.window_byte_len(range.clone())?;
+        if range.is_empty() {
+            return Err(AuthorError::InvalidShape {
+                op: "VideoReader::frames".into(),
+                detail: "frame range must be non-empty".into(),
+            });
+        }
+        let first_desc = &self.entries[range.start].desc;
+        for entry in &self.entries[range.clone()] {
+            if entry.desc != *first_desc {
+                return Err(AuthorError::InvalidShape {
+                    op: "VideoReader::frames".into(),
+                    detail: format!(
+                        "heterogeneous frame descriptors in video window: {:?} vs {:?}",
+                        first_desc, entry.desc
+                    ),
+                });
+            }
+        }
+        let t = range.len();
+        let (stacked_shape, stacked_layout) = match first_desc.shape.as_slice() {
+            [1, c, h, w] => (vec![t, *c, *h, *w], Layout::Nchw),
+            [c, h, w] => (vec![t, *c, *h, *w], Layout::Nchw),
+            other => {
+                let mut s = Vec::with_capacity(other.len() + 1);
+                s.push(t);
+                s.extend_from_slice(other);
+                (s, Layout::Contiguous)
+            }
+        };
+        let mut file = File::open(&self.path).map_err(|e| AuthorError::InvalidOp {
+            op: "VideoReader::frames".into(),
+            detail: format!("failed to open video spool: {e}"),
+        })?;
+        file.seek(SeekFrom::Start(self.entries[range.start].offset))
+            .map_err(|e| AuthorError::InvalidOp {
+                op: "VideoReader::frames".into(),
+                detail: format!("failed to seek video spool: {e}"),
+            })?;
+        let mut buf = vec![0u8; total_bytes];
+        file.read_exact(&mut buf)
+            .map_err(|e| AuthorError::InvalidOp {
+                op: "VideoReader::frames".into(),
+                detail: format!("failed to read video spool window {:?}: {e}", range),
+            })?;
+        HostTensor::from_raw(
+            TensorDesc::new(stacked_shape, first_desc.dtype, stacked_layout),
+            buf,
+        )
+    }
+}
+
+/// Windowed host video reader returned by `req.open_video(&video)` (`API-REVISION.md` A11,
+/// `review-5400-delta` A13).
 ///
+/// Backed by an indexed [`VideoSpool`] on disk so zero decoded frames are retained in RAM;
+/// [`Self::frames`] reads ONLY the requested window on demand under `varena::PinnedHostBudget`.
 /// Borrows NO `&mut Request<'r>` so callers can read frame windows alongside `req.advance` /
 /// `req.compute` calls.
 pub struct VideoReader<'r> {
+    request_nonce: u64,
     info: VideoInfo,
-    frames: Arc<Vec<HostTensor>>,
+    spool: Arc<VideoSpool>,
     audio: Option<Audio>,
+    host_budget: Arc<PinnedHostBudget>,
+    host: Option<SharedHost<'r>>,
     _brand: Brand<'r>,
 }
 
 impl<'r> VideoReader<'r> {
-    pub(crate) fn new(info: VideoInfo, frames: Arc<Vec<HostTensor>>, audio: Option<Audio>) -> Self {
+    pub(crate) fn new(
+        request_nonce: u64,
+        info: VideoInfo,
+        spool: Arc<VideoSpool>,
+        audio: Option<Audio>,
+        host_budget: Arc<PinnedHostBudget>,
+        host: Option<SharedHost<'r>>,
+    ) -> Self {
         Self {
+            request_nonce,
             info,
-            frames,
+            spool,
             audio,
+            host_budget,
+            host,
             _brand: PhantomData,
         }
     }
@@ -1633,12 +1920,12 @@ impl<'r> VideoReader<'r> {
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.frames.len()
+        self.spool.len()
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.frames.is_empty()
+        self.spool.is_empty()
     }
 
     #[inline]
@@ -1646,51 +1933,152 @@ impl<'r> VideoReader<'r> {
         self.audio.as_ref()
     }
 
-    /// Read one host frame by index without decoding the full clip into memory.
+    /// Read one host frame by index on demand without loading the full clip into memory.
     pub fn frame(&self, index: usize) -> AuthorResult<HostTensor> {
-        self.frames
-            .get(index)
-            .cloned()
-            .ok_or_else(|| AuthorError::InvalidShape {
-                op: "VideoReader::frame".into(),
-                detail: format!(
-                    "frame index {index} out of bounds for {} frames",
-                    self.frames.len()
-                ),
-            })
+        self.spool.read_frame(index)
     }
 
-    /// Read a contiguous frame window `[range.start..range.end]` as host frames.
+    /// Read a contiguous frame window `[range.start..range.end]` as host frames on demand.
     pub fn frames_window(&self, range: std::ops::Range<usize>) -> AuthorResult<Vec<HostTensor>> {
-        if range.start > range.end || range.end > self.frames.len() {
-            return Err(AuthorError::InvalidShape {
-                op: "VideoReader::frames_window".into(),
-                detail: format!(
-                    "frame range {:?} out of bounds for {} frames",
-                    range,
-                    self.frames.len()
-                ),
-            });
-        }
-        Ok(self.frames[range].to_vec())
+        self.spool.read_window(range)
+    }
+
+    /// Read ONLY `range` from disk on demand under `varena::PinnedHostBudget` and upload the
+    /// stacked window tensor `[T, C, H, W]` onto the request's compute device
+    /// (`review-5400-delta` A13).
+    pub fn frames(&mut self, range: std::ops::Range<usize>) -> Pending<'r, Tensor<'r>> {
+        let res = (|| {
+            let host = self.host.as_ref().ok_or_else(|| AuthorError::InvalidOp {
+                op: "VideoReader::frames".into(),
+                detail: "VideoReader was opened without a RequestHost; use frames_window for host access".into(),
+            })?;
+            let window_bytes = self.spool.window_byte_len(range.clone())?;
+            let _resv = self.host_budget.try_reserve(window_bytes).ok_or_else(|| {
+                AuthorError::ResourceExhausted(format!(
+                    "VideoReader::frames({range:?}) requires {window_bytes} B host RAM, exceeding remaining PinnedHostBudget ({} B / {} B)",
+                    self.host_budget.remaining_bytes(),
+                    self.host_budget.limit_bytes(),
+                ))
+            })?;
+            let stacked = self.spool.read_window_stacked(range)?;
+            let lin = crate::author::facade::lineage_for_host_tensor(
+                "video.frames",
+                &stacked,
+                None,
+            );
+            let (rec, req_id, drop_queue) = {
+                let mut h = host.borrow_mut();
+                h.reclaim_dropped_handles();
+                let rec = h.import_host_tensor(stacked)?;
+                let req_id = h.request_id();
+                let dq = h.drop_queue();
+                (rec, req_id, dq)
+            };
+            Ok(Tensor::from_handle_record(
+                rec,
+                req_id,
+                self.request_nonce,
+                drop_queue,
+                Some(lin),
+            ))
+        })();
+        Pending::ready(res)
     }
 }
 
 struct VideoWriterInner {
     spec: VideoSpec,
-    frames: Vec<HostTensor>,
+    host_budget: Arc<PinnedHostBudget>,
+    chunk_flush_bytes: usize,
+    chunk_frames: Vec<HostTensor>,
+    chunk_reservations: Vec<PinnedHostReservation>,
+    buffered_bytes: usize,
+    spool_path: Option<PathBuf>,
+    spool_file: Option<File>,
+    spooled_entries: Vec<VideoFrameEntry>,
+    spooled_offset: u64,
+    hasher: Sha256,
+    total_bytes: u64,
+    frame_count: u32,
     audio: Option<Audio>,
     finished: bool,
 }
 
-/// Streaming video writer returned by `req.video_writer(&spec)` (`API-REVISION.md` A11).
+impl Drop for VideoWriterInner {
+    fn drop(&mut self) {
+        self.chunk_frames.clear();
+        self.chunk_reservations.clear();
+        self.spool_file.take();
+        if let Some(path) = self.spool_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl VideoWriterInner {
+    fn ensure_spool(&mut self) -> AuthorResult<&mut File> {
+        if self.spool_file.is_none() {
+            let (path, file) = VideoSpool::create_empty_file()?;
+            self.spool_path = Some(path);
+            self.spool_file = Some(file);
+        }
+        Ok(self.spool_file.as_mut().expect("spool file initialized"))
+    }
+
+    fn flush_chunk(&mut self) -> AuthorResult<()> {
+        if self.chunk_frames.is_empty() {
+            return Ok(());
+        }
+        let frames = std::mem::take(&mut self.chunk_frames);
+        let reservations = std::mem::take(&mut self.chunk_reservations);
+        self.buffered_bytes = 0;
+        let write_res = (|| -> AuthorResult<()> {
+            let file = self.ensure_spool()?;
+            for frame in &frames {
+                let bytes = frame.bytes();
+                file.write_all(bytes).map_err(|e| AuthorError::InvalidOp {
+                    op: "VideoWriter::flush_chunk".into(),
+                    detail: format!("failed to write video spool chunk: {e}"),
+                })?;
+                let offset = self.spooled_offset;
+                self.spooled_offset = self
+                    .spooled_offset
+                    .checked_add(bytes.len() as u64)
+                    .ok_or_else(|| AuthorError::InvalidShape {
+                        op: "VideoWriter::flush_chunk".into(),
+                        detail: "video spool offset overflow".into(),
+                    })?;
+                self.spooled_entries.push(VideoFrameEntry {
+                    offset,
+                    byte_len: bytes.len(),
+                    desc: frame.desc().clone(),
+                });
+            }
+            file.flush().map_err(|e| AuthorError::InvalidOp {
+                op: "VideoWriter::flush_chunk".into(),
+                detail: format!("failed to flush video spool: {e}"),
+            })?;
+            Ok(())
+        })();
+        // Release chunk host RAM and PinnedHostBudget reservations immediately upon flush.
+        drop(frames);
+        drop(reservations);
+        write_res
+    }
+}
+
+/// Streaming video writer returned by `req.video_writer(&spec)` (`API-REVISION.md` A11,
+/// `review-5400-delta` A13).
 ///
-/// Borrows NO `&mut Request<'r>`; frames can be appended from `Request::video_append` or host
-/// buffers while the GPU runs, then finalized into an immutable [`Video`] artifact via `finish()`.
+/// Charges buffered frame bytes against `varena::PinnedHostBudget`, flushes bounded chunks to a
+/// disk-backed [`VideoSpool`] (rejecting with [`AuthorError::ResourceExhausted`] if the budget is
+/// exceeded), and borrows NO `&mut Request<'r>` so callers can call `writer.append(&frame)?`
+/// between `req.compute` stages.
 pub struct VideoWriter<'r> {
     request_nonce: u64,
     inner: Arc<Mutex<VideoWriterInner>>,
     store: Arc<Mutex<ArtifactStore>>,
+    host: Option<SharedHost<'r>>,
     _brand: Brand<'r>,
 }
 
@@ -1699,17 +2087,38 @@ impl<'r> VideoWriter<'r> {
         request_nonce: u64,
         spec: VideoSpec,
         store: Arc<Mutex<ArtifactStore>>,
+        host: Option<SharedHost<'r>>,
     ) -> Self {
+        let (host_budget, chunk_flush_bytes) = {
+            let s = store.lock().unwrap_or_else(|e| e.into_inner());
+            (Arc::clone(&s.host_budget), s.video_chunk_bytes)
+        };
         let audio = spec.audio.clone();
+        let mut hasher = Sha256::new();
+        hasher.update(spec.media_type.as_bytes());
+        hasher.update(&spec.width.to_le_bytes());
+        hasher.update(&spec.height.to_le_bytes());
         Self {
             request_nonce,
             inner: Arc::new(Mutex::new(VideoWriterInner {
                 spec,
-                frames: Vec::new(),
+                host_budget,
+                chunk_flush_bytes: chunk_flush_bytes.max(1),
+                chunk_frames: Vec::new(),
+                chunk_reservations: Vec::new(),
+                buffered_bytes: 0,
+                spool_path: None,
+                spool_file: None,
+                spooled_entries: Vec::new(),
+                spooled_offset: 0,
+                hasher,
+                total_bytes: 0,
+                frame_count: 0,
                 audio,
                 finished: false,
             })),
             store,
+            host,
             _brand: PhantomData,
         }
     }
@@ -1717,6 +2126,15 @@ impl<'r> VideoWriter<'r> {
     #[inline]
     pub(crate) fn request_nonce(&self) -> u64 {
         self.request_nonce
+    }
+
+    /// Currently buffered (unflushed) host bytes held by this writer against `PinnedHostBudget`.
+    #[inline]
+    pub fn buffered_bytes(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .buffered_bytes
     }
 
     /// Attach or replace the muxed/passthrough audio track before `finish()`.
@@ -1732,7 +2150,31 @@ impl<'r> VideoWriter<'r> {
         Ok(())
     }
 
-    /// Append a host frame tensor directly.
+    /// Append a device [`Tensor<'r>`] frame directly without borrowing `&mut Request<'r>`
+    /// (`review-5400-delta` A13).
+    pub fn append(&mut self, frame: &Tensor<'r>) -> AuthorResult<()> {
+        if frame.request_nonce() != self.request_nonce {
+            return Err(AuthorError::InvalidOp {
+                op: "VideoWriter::append".into(),
+                detail: "frame tensor belongs to a different request".into(),
+            });
+        }
+        let host = self.host.as_ref().ok_or_else(|| AuthorError::InvalidOp {
+            op: "VideoWriter::append".into(),
+            detail:
+                "VideoWriter was created without a RequestHost; use append_host for host frames"
+                    .into(),
+        })?;
+        let host_frame = {
+            let mut h = host.borrow_mut();
+            h.reclaim_dropped_handles();
+            h.readback_handle(frame.handle_id())?
+        };
+        self.append_host(host_frame)
+    }
+
+    /// Append a host frame tensor directly, charging `varena::PinnedHostBudget` and flushing
+    /// bounded chunks to disk so host RAM never grows unboundedly (`review-5400-delta` A13).
     pub fn append_host(&mut self, frame: HostTensor) -> AuthorResult<()> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.finished {
@@ -1741,12 +2183,42 @@ impl<'r> VideoWriter<'r> {
                 detail: "cannot append frames after VideoWriter::finish".into(),
             });
         }
-        g.frames.push(frame);
+        let frame_bytes = frame.byte_len();
+        let resv = match g.host_budget.try_reserve(frame_bytes) {
+            Some(r) => r,
+            None => {
+                if !g.chunk_frames.is_empty() {
+                    g.flush_chunk()?;
+                }
+                g.host_budget.try_reserve(frame_bytes).ok_or_else(|| {
+                    AuthorError::ResourceExhausted(format!(
+                        "VideoWriter frame ({frame_bytes} B) exceeds remaining PinnedHostBudget ({} B / {} B)",
+                        g.host_budget.remaining_bytes(),
+                        g.host_budget.limit_bytes(),
+                    ))
+                })?
+            }
+        };
+        g.hasher.update(frame.bytes());
+        g.total_bytes = g.total_bytes.saturating_add(frame_bytes as u64);
+        g.frame_count = g
+            .frame_count
+            .checked_add(1)
+            .ok_or_else(|| AuthorError::InvalidShape {
+                op: "VideoWriter::append_host".into(),
+                detail: "video frame count overflow".into(),
+            })?;
+        g.buffered_bytes = g.buffered_bytes.saturating_add(frame_bytes);
+        g.chunk_frames.push(frame);
+        g.chunk_reservations.push(resv);
+        if g.buffered_bytes >= g.chunk_flush_bytes {
+            g.flush_chunk()?;
+        }
         Ok(())
     }
 
     /// Finalize the streamed video into an immutable [`Video`] artifact handle stored in the host
-    /// artifact store.
+    /// artifact store (flushing any trailing buffered chunk and releasing all host reservations).
     pub fn finish(self) -> Pending<'r, Video> {
         let res = (|| {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1756,13 +2228,32 @@ impl<'r> VideoWriter<'r> {
                     detail: "VideoWriter already finished".into(),
                 });
             }
+            g.flush_chunk()?;
             g.finished = true;
-            let frames = std::mem::take(&mut g.frames);
+            // Ensure an empty-frame video still has a valid empty spool file.
+            if g.spool_path.is_none() {
+                let (path, file) = VideoSpool::create_empty_file()?;
+                g.spool_path = Some(path);
+                g.spool_file = Some(file);
+            }
+            g.spool_file.take();
+            let path = g.spool_path.take().expect("video spool path initialized");
+            let entries = std::mem::take(&mut g.spooled_entries);
+            let total_bytes = g.total_bytes;
             let audio = g.audio.take();
             let spec = g.spec.clone();
+            if let Some(ref a) = audio {
+                g.hasher.update(&a.content_digest());
+            }
+            let digest = std::mem::replace(&mut g.hasher, Sha256::new()).finish();
             drop(g);
+            let spool = VideoSpool {
+                path,
+                entries,
+                total_bytes,
+            };
             let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-            store.register_video(&spec, frames, audio)
+            store.register_video_spool(&spec, spool, digest, audio)
         })();
         Pending::ready(res)
     }
@@ -1776,10 +2267,14 @@ impl<'r> VideoWriter<'r> {
 pub type CallId = u64;
 
 /// Prompt enhancement policy / resolution state (`API-REVISION.md` A18).
+///
+/// Note: `#[entrypoint(enhance = ...)]` is purely optional descriptive metadata (`5187cc69d`);
+/// no implicit call-service enhancement runs automatically. Workflows that want prompt enhancement
+/// invoke an enhancer explicitly via `req.call(...)` and stamp [`Enhance::Resolved`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum Enhance {
-    /// Let the call service run the operation's declared `#[entrypoint(enhance = ...)]` child.
+    /// Caller permits explicit prompt enhancement by the workflow (zero implicit server magic).
     #[default]
     Auto,
     /// Disable prompt enhancement; pass `Prompt::text` verbatim.
@@ -1962,7 +2457,7 @@ enum StoredPayload {
     Tensor(HostTensor),
     Video {
         info: VideoInfo,
-        frames: Arc<Vec<HostTensor>>,
+        spool: Arc<VideoSpool>,
         audio: Option<Audio>,
     },
     Audio(HostTensor),
@@ -1983,15 +2478,56 @@ static NEXT_ARTIFACT_SEQ: AtomicU64 = AtomicU64::new(1);
 /// `HostAuthorSession` (NEVER exported in `strassen::prelude`).
 ///
 /// Owns raw media and tensor artifact bytes behind content-addressed handles and byte grants so
-/// public entrypoints and child calls carry only lightweight immutable handles.
-#[derive(Debug, Default)]
+/// public entrypoints and child calls carry only lightweight immutable handles. Video streams are
+/// spooled to disk in bounded chunks charged against `varena::PinnedHostBudget`.
+#[derive(Debug)]
 pub struct ArtifactStore {
     entries: BTreeMap<String, StoredEntry>,
+    host_budget: Arc<PinnedHostBudget>,
+    video_chunk_bytes: usize,
+}
+
+impl Default for ArtifactStore {
+    fn default() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            host_budget: global_pinned_host_budget(),
+            video_chunk_bytes: DEFAULT_VIDEO_CHUNK_BYTES,
+        }
+    }
 }
 
 impl ArtifactStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Override the `varena::PinnedHostBudget` enforced on streaming video writes and reads.
+    pub fn with_host_budget(mut self, host_budget: Arc<PinnedHostBudget>) -> Self {
+        self.host_budget = host_budget;
+        self
+    }
+
+    /// Override the streaming video chunk flush threshold (bytes buffered before flushing to spool).
+    pub fn with_video_chunk_bytes(mut self, chunk_bytes: usize) -> Self {
+        self.video_chunk_bytes = chunk_bytes.max(1);
+        self
+    }
+
+    /// Update the `varena::PinnedHostBudget` on an existing store.
+    pub fn set_host_budget(&mut self, host_budget: Arc<PinnedHostBudget>) {
+        self.host_budget = host_budget;
+    }
+
+    /// Update the streaming video chunk flush threshold on an existing store.
+    pub fn set_video_chunk_bytes(&mut self, chunk_bytes: usize) {
+        self.video_chunk_bytes = chunk_bytes.max(1);
+    }
+
+    /// Access the active `varena::PinnedHostBudget`.
+    #[inline]
+    pub fn host_budget(&self) -> &Arc<PinnedHostBudget> {
+        &self.host_budget
     }
 
     fn next_id(prefix: &str, digest: &[u8; 32]) -> (String, String) {
@@ -2140,27 +2676,15 @@ impl ArtifactStore {
         TensorArtifact::from_handle(id, space.tag, desc, digest, byte_len, Some(grant))
     }
 
-    /// Register streamed video frames + optional audio as an immutable [`Video`] artifact.
-    pub fn register_video(
+    fn register_video_spool(
         &mut self,
         spec: &VideoSpec,
-        frames: Vec<HostTensor>,
+        spool: VideoSpool,
+        digest: [u8; 32],
         audio: Option<Audio>,
     ) -> AuthorResult<Video> {
-        let mut h = Sha256::new();
-        h.update(spec.media_type.as_bytes());
-        h.update(&spec.width.to_le_bytes());
-        h.update(&spec.height.to_le_bytes());
-        let mut byte_len = 0u64;
-        for f in &frames {
-            h.update(f.bytes());
-            byte_len = byte_len.saturating_add(f.byte_len() as u64);
-        }
-        if let Some(ref a) = audio {
-            h.update(&a.content_digest());
-        }
-        let digest = h.finish();
-        let frame_count = frames.len() as u32;
+        let frame_count = spool.len() as u32;
+        let byte_len = spool.total_bytes();
         let duration_ms = if spec.fps.num > 0 {
             (u64::from(frame_count) * u64::from(spec.fps.den) * 1000) / u64::from(spec.fps.num)
         } else {
@@ -2183,7 +2707,7 @@ impl ArtifactStore {
                 byte_grant: grant.clone(),
                 payload: StoredPayload::Video {
                     info,
-                    frames: Arc::new(frames),
+                    spool: Arc::new(spool),
                     audio: audio.clone(),
                 },
             },
@@ -2201,6 +2725,52 @@ impl ArtifactStore {
             byte_len,
             Some(grant),
         )
+    }
+
+    /// Register streamed video frames + optional audio as a disk-spooled immutable [`Video`]
+    /// artifact (retaining zero decoded frames in host RAM).
+    pub fn register_video(
+        &mut self,
+        spec: &VideoSpec,
+        frames: Vec<HostTensor>,
+        audio: Option<Audio>,
+    ) -> AuthorResult<Video> {
+        let (path, mut file) = VideoSpool::create_empty_file()?;
+        let mut h = Sha256::new();
+        h.update(spec.media_type.as_bytes());
+        h.update(&spec.width.to_le_bytes());
+        h.update(&spec.height.to_le_bytes());
+        let mut entries = Vec::with_capacity(frames.len());
+        let mut offset = 0u64;
+        for f in &frames {
+            let bytes = f.bytes();
+            h.update(bytes);
+            file.write_all(bytes).map_err(|e| AuthorError::InvalidOp {
+                op: "ArtifactStore::register_video".into(),
+                detail: format!("failed to spool video frame: {e}"),
+            })?;
+            entries.push(VideoFrameEntry {
+                offset,
+                byte_len: bytes.len(),
+                desc: f.desc().clone(),
+            });
+            offset = offset.saturating_add(bytes.len() as u64);
+        }
+        file.flush().map_err(|e| AuthorError::InvalidOp {
+            op: "ArtifactStore::register_video".into(),
+            detail: format!("failed to flush video spool: {e}"),
+        })?;
+        drop(file);
+        if let Some(ref a) = audio {
+            h.update(&a.content_digest());
+        }
+        let digest = h.finish();
+        let spool = VideoSpool {
+            path,
+            entries,
+            total_bytes: offset,
+        };
+        self.register_video_spool(spec, spool, digest, audio)
     }
 
     /// Register a waveform [`HostTensor`] as an immutable [`Audio`] artifact.
@@ -2346,18 +2916,24 @@ impl ArtifactStore {
         }
     }
 
-    /// Resolve a verified [`Video`] artifact into `(VideoInfo, frames, optional_audio)`.
-    pub fn resolve_video(
+    /// Resolve a verified [`Video`] artifact into `(VideoInfo, spool, optional_audio, host_budget)`.
+    pub(crate) fn resolve_video(
         &self,
         video: &Video,
-    ) -> AuthorResult<(VideoInfo, Arc<Vec<HostTensor>>, Option<Audio>)> {
+    ) -> AuthorResult<(
+        VideoInfo,
+        Arc<VideoSpool>,
+        Option<Audio>,
+        Arc<PinnedHostBudget>,
+    )> {
         let entry = self.verify_entry("ArtifactStore::resolve_video", video)?;
         match &entry.payload {
-            StoredPayload::Video {
-                info,
-                frames,
-                audio,
-            } => Ok((info.clone(), Arc::clone(frames), audio.clone())),
+            StoredPayload::Video { info, spool, audio } => Ok((
+                info.clone(),
+                Arc::clone(spool),
+                audio.clone(),
+                Arc::clone(&self.host_budget),
+            )),
             _ => Err(AuthorError::InvalidOp {
                 op: "ArtifactStore::resolve_video".into(),
                 detail: format!("artifact '{}' is not a video", video.artifact_id()),
@@ -2530,5 +3106,141 @@ fn encode_host_image(host: &HostImage, enc: &ImageEncode) -> AuthorResult<Vec<u8
                 detail: e.to_string(),
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::author::pending::block_on;
+
+    #[test]
+    fn artifact_handles_serialize_content_digest_as_64_lowercase_hex_string() {
+        let digest = [0x0au8; 32];
+        let expected_hex = sha256_hex(&digest);
+        assert_eq!(expected_hex.len(), 64);
+
+        let img = Image::from_handle(
+            "img-hex-1",
+            "image/png",
+            16,
+            12,
+            digest,
+            123,
+            Some("grant:img:1".into()),
+        )
+        .unwrap();
+        let img_json = serde_json::to_value(&img).unwrap();
+        assert_eq!(img_json["content_digest"], expected_hex);
+        assert_eq!(serde_json::from_value::<Image>(img_json).unwrap(), img);
+
+        let vid = Video::from_handle(
+            "vid-hex-1",
+            "video/mp4",
+            32,
+            24,
+            RationalFps::new(24, 1),
+            10,
+            416,
+            false,
+            digest,
+            4096,
+            None,
+        )
+        .unwrap();
+        let vid_json = serde_json::to_value(&vid).unwrap();
+        assert_eq!(vid_json["content_digest"], expected_hex);
+        assert_eq!(serde_json::from_value::<Video>(vid_json).unwrap(), vid);
+
+        let aud = Audio::from_handle(
+            "aud-hex-1",
+            "audio/wav",
+            48_000,
+            2,
+            1000,
+            digest,
+            96_000,
+            None,
+        )
+        .unwrap();
+        let aud_json = serde_json::to_value(&aud).unwrap();
+        assert_eq!(aud_json["content_digest"], expected_hex);
+        assert_eq!(serde_json::from_value::<Audio>(aud_json).unwrap(), aud);
+
+        let mask = Mask::from_handle("mask-hex-1", "image/png", 8, 8, digest, 64, None).unwrap();
+        let mask_json = serde_json::to_value(&mask).unwrap();
+        assert_eq!(mask_json["content_digest"], expected_hex);
+        assert_eq!(serde_json::from_value::<Mask>(mask_json).unwrap(), mask);
+
+        let ta = TensorArtifact::from_handle(
+            "ten-hex-1",
+            "test/latent@1",
+            TensorDesc::contiguous(vec![1, 4], DType::F32),
+            digest,
+            16,
+            None,
+        )
+        .unwrap();
+        let ta_json = serde_json::to_value(&ta).unwrap();
+        assert_eq!(ta_json["content_digest"], expected_hex);
+        assert_eq!(
+            serde_json::from_value::<TensorArtifact>(ta_json).unwrap(),
+            ta
+        );
+    }
+
+    #[test]
+    fn video_writer_enforces_pinned_host_budget_and_streams_chunks_to_spool() {
+        let budget = PinnedHostBudget::with_limit(256);
+        let store = Arc::new(Mutex::new(
+            ArtifactStore::new()
+                .with_host_budget(Arc::clone(&budget))
+                .with_video_chunk_bytes(128),
+        ));
+        let spec = VideoSpec::mp4(2, 2, RationalFps::new(24, 1));
+
+        // 1. A single frame exceeding the budget (1024 B > 256 B) is rejected with ResourceExhausted.
+        let mut w_oom = VideoWriter::new(1, spec.clone(), Arc::clone(&store), None);
+        let huge = HostTensor::from_f32(&vec![1.0_f32; 256], [1, 4, 8, 8]).unwrap();
+        let err = w_oom
+            .append_host(huge)
+            .expect_err("frame exceeding PinnedHostBudget must fail with ResourceExhausted");
+        assert!(
+            matches!(err, AuthorError::ResourceExhausted(_)),
+            "expected ResourceExhausted, got {err:?}"
+        );
+        drop(w_oom);
+        assert_eq!(budget.used_bytes(), 0);
+
+        // 2. Streaming 10 x 64 B frames (640 B > 256 B budget) succeeds via bounded chunk flushes.
+        let mut w = VideoWriter::new(1, spec, Arc::clone(&store), None);
+        for i in 0..10usize {
+            // [1, 4, 2, 2] F32 = 16 * 4 = 64 bytes per frame.
+            let frame = HostTensor::from_f32(&vec![(i + 1) as f32; 16], [1, 4, 2, 2]).unwrap();
+            w.append_host(frame).unwrap();
+            assert!(
+                budget.used_bytes() <= 128,
+                "buffered host bytes {} must stay bounded by chunk threshold",
+                budget.used_bytes()
+            );
+        }
+        let video = block_on(w.finish()).unwrap();
+        assert_eq!(video.frame_count(), 10);
+        assert_eq!(
+            budget.used_bytes(),
+            0,
+            "finish() must release all host budget"
+        );
+
+        // 3. On-demand spool reads recover exact frames without holding full clip in RAM.
+        let (info, spool, audio, hb) = store.lock().unwrap().resolve_video(&video).unwrap();
+        let reader = VideoReader::new(1, info, spool, audio, hb, None);
+        assert_eq!(reader.len(), 10);
+        let f7 = reader.frame(7).unwrap().to_f32().unwrap();
+        assert_eq!(f7, vec![8.0_f32; 16]);
+        let win = reader.frames_window(2..5).unwrap();
+        assert_eq!(win.len(), 3);
+        assert_eq!(win[0].to_f32().unwrap(), vec![3.0_f32; 16]);
+        assert_eq!(win[2].to_f32().unwrap(), vec![5.0_f32; 16]);
     }
 }

@@ -37,7 +37,8 @@ pub use cost_profile::{
     MIN_H2D_GBPS, default_cost_profile_path,
 };
 pub use cuda_backend::{
-    CudaExecBackend, LiveBackendConfig, LiveBackendStats, LiveExecBackend, WeightByteSource,
+    CudaExecBackend, LiveBackendConfig, LiveBackendStats, LiveExecBackend, TapSink,
+    WeightByteSource,
 };
 pub use cuda_bind::bind_cuda_plan;
 pub use dma_stage::{
@@ -50,13 +51,13 @@ pub use executor::{
     StepDownAttempt, StepDownOutcome, StepDownReceipt, execute_plan, execute_plan_with_bindings,
 };
 pub use graph::{
-    Accumulation, AccumulationMask, Approximation, AttentionMask, AttentionParams, BlockId,
-    BlockSummary, CanonicalF32, Determinism, ElementwiseOp, GateMode, GraphBuilder, GraphError,
-    GraphFingerprint, NodeId, NormKind, OpGraph, OpKind, OpNode, OpTag, OperandQuant,
-    OperandQuantMask, PrecisionEffects, PrecisionMismatch, PrecisionReq, QUANT_PART_ALIGN,
-    QuantLayout, QuantPart, SlotId, Sparsity, SparsityMask, StateDecl, StateId, StateKind,
-    StateUse, TensorDesc, ValId, ValueInfo, WeightEncoding, WeightFidelity, WeightFidelityMask,
-    WeightRef, staged_weights_bytes,
+    Accumulation, AccumulationMask, Approximation, AttentionMask, AttentionParams, AttnBiasKind,
+    AttnExtraMeta, AttnSegKind, BlockId, BlockSummary, CanonicalF32, Determinism, ElementwiseOp,
+    GateMode, GraphBuilder, GraphError, GraphFingerprint, NodeId, NormKind, OpGraph, OpKind,
+    OpNode, OpTag, OperandQuant, OperandQuantMask, PrecisionEffects, PrecisionMismatch,
+    PrecisionReq, QUANT_PART_ALIGN, QuantLayout, QuantPart, SlotId, Sparsity, SparsityMask,
+    StateDecl, StateId, StateKind, StateUse, TensorDesc, ValId, ValueInfo, WeightEncoding,
+    WeightFidelity, WeightFidelityMask, WeightRef, staged_weights_bytes,
 };
 pub use graphlets::{
     DEFAULT_GRAPHLET_CACHE_CAP, GraphletKey, ScheduleSegment, digest_pinned_vas,

@@ -151,6 +151,33 @@
 //!     Step::from_values(ops, info, v, v, v, v)
 //! }
 //! ```
+//!
+//! 17. `no_registry_dispatch_bypass` — ordinary model packages cannot construct an
+//!     `OperationRegistry` and dispatch another package's registration without a host `DispatchToken`
+//!     (`review-5400-delta` §2 #4 & §4 #11):
+//! ```compile_fail
+//! mod pkg {
+//!     use strassen::prelude::*;
+//!     #[entrypoint(package = "probe")]
+//!     async fn echo(_req: &mut Request<'_>, n: u32) -> Result<u32> {
+//!         Ok(n + 1)
+//!     }
+//! }
+//! async fn bypass(req: &mut strassen::prelude::Request<'_>) -> strassen::prelude::Result<u32> {
+//!     let mut reg = strassen::author::OperationRegistry::new();
+//!     reg.register(&pkg::ECHO_REGISTRATION)?;
+//!     reg.dispatch_typed(pkg::ECHO, req, 41).await
+//! }
+//! ```
+//!
+//! 18. `seq_no_raw_host_len` — [`Seq`] exposes bound runtime values (`total_len_value` /
+//!     `seg_len_value`), NOT raw host `usize` `.len()` (`review-5400-delta` §4 #8):
+//! ```compile_fail
+//! use strassen::prelude::*;
+//! fn bad<'g>(seq: Seq<'g>) -> usize {
+//!     seq.len()
+//! }
+//! ```
 
 #![forbid(unsafe_code)]
 
@@ -176,7 +203,7 @@ pub use crate::author::net::{AuthorError, AuthorResult, BiasMode, Index, Value, 
 pub use crate::author::noise::{NoiseKey, NoiseSpec, NoiseStream, Rng};
 pub use crate::author::ops::{
     Approx, Attn, Bias, Buckets, Causal, Mod, Norm, NormWeight, Ops, Rows, SegKind, Seq, SeqLayout,
-    SeqSegSpec,
+    SeqSegSpec, TimeEmbed, TimeEmbedOrder,
 };
 pub use crate::author::pending::{Pending, PendingFuture};
 pub use crate::author::registry::{MediaRoleSpec, OperationDescriptor, OperationOutputKind};

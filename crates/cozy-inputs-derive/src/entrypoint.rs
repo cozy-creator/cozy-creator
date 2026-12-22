@@ -1,6 +1,9 @@
 //! `#[entrypoint]` attribute macro generating typed `Operation<I, O>`, real schema-derived
 //! `OperationDescriptor`, and host-sealed `OperationRegistration` without emitting any public
 //! `<name>_invoke` bypass (`cr-434` §1 & §3, `cr-444` Spec #1, `API-REVISION.md` A8/A14/A18).
+//!
+//! `#[entrypoint(enhance = ...)]` is purely optional, descriptive metadata advertised in
+//! `OperationDescriptor::enhance` (never triggers implicit call-service enhancement per `5187cc69d`).
 
 use std::collections::BTreeSet;
 

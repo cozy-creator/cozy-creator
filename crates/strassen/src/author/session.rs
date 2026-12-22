@@ -477,6 +477,15 @@ impl AuthorSession {
         self.next_child_seq = 0;
     }
 
+    /// Mint a host-only [`crate::author::registry::DispatchToken`] for sealed
+    /// `OperationRegistry::dispatch` invocation (never exposed in `strassen::prelude` or
+    /// obtainable from `&mut Request<'_>`).
+    #[doc(hidden)]
+    #[inline]
+    pub fn dispatch_token(&self) -> crate::author::registry::DispatchToken {
+        crate::author::registry::DispatchToken::new()
+    }
+
     #[inline]
     pub fn target(&self) -> TargetInfo {
         TargetInfo::from_backend(&self.backend)

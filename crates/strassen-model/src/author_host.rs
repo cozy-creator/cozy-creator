@@ -678,11 +678,21 @@ impl HostAuthorSession {
         expected_schema_hash: Option<u64>,
         payload: serde_json::Value,
     ) -> Result<serde_json::Value> {
+        let token = self.session.dispatch_token();
         self.run_request_with(
             ctx,
             1,
-            &(registry, package, name, expected_schema_hash, payload),
-            |req, (reg, pkg, op, hash, body)| reg.dispatch(pkg, op, *hash, req, body.clone()),
+            &(
+                registry,
+                token,
+                package,
+                name,
+                expected_schema_hash,
+                payload,
+            ),
+            |req, (reg, tok, pkg, op, hash, body)| {
+                reg.dispatch(tok, pkg, op, *hash, req, body.clone())
+            },
         )
     }
 

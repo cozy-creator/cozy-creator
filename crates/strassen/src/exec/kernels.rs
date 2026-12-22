@@ -580,6 +580,9 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     KernelRow { supports_gqa: true, ..cpu("cpu_ref_attention", OpTag::Attention, EXACT) },
     KernelRow { supports_gqa: true, ..cpu("cpu_ref_attention_causal", OpTag::Attention, exact_sparsity(Sparsity::Causal)) },
     KernelRow { supports_gqa: true, ..cpu("cpu_ref_attention_block_sparse", OpTag::Attention, exact_sparsity(Sparsity::BlockSparse)) },
+    KernelRow { supports_gqa: true, ..cpu("cpu_ref_masked_attention", OpTag::MaskedAttention, EXACT) },
+    KernelRow { supports_gqa: true, ..cpu("cpu_ref_masked_attention_causal", OpTag::MaskedAttention, exact_sparsity(Sparsity::Causal)) },
+    KernelRow { supports_gqa: true, ..cpu("cpu_ref_masked_attention_block_sparse", OpTag::MaskedAttention, exact_sparsity(Sparsity::BlockSparse)) },
     cpu("cpu_ref_rope", OpTag::RoPE, EXACT),
     cpu("cpu_ref_qk_norm_rope", OpTag::QkNormRope, EXACT),
     cpu("cpu_ref_silu_mul", OpTag::SiluMul, EXACT),
@@ -602,6 +605,11 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     KernelRow { activation: DTypeMask::ANY, ..backend("cuda_backend::shard_sequence", OpTag::ShardSequence, NO_W) },
     KernelRow { activation: DTypeMask::ANY, capture_safe: false, ..backend("cuda_backend::gather_sequence", OpTag::GatherSequence, NO_W) },
     KernelRow { workspace: WorkspaceRule::Prepared { query: "moe_workspace_bytes" }, capture_safe: false, ..backend("cuda_backend::moe", OpTag::Moe, EncodingMatch::DenseFloat) },
+    KernelRow { kernel_id: "cuda_backend::masked_sdpa_dense", source: KernelSource::Backend, op_tag: OpTag::MaskedAttention, activation: DTypeMask::FLOAT, layouts: LayoutMask::BSHD, supports_gqa: true, capture_safe: false, effects: EXACT, workspace: WorkspaceRule::Prepared { query: "masked_sdpa_workspace_bytes" }, priority: 30, ..BASE },
+    KernelRow { kernel_id: "cuda_backend::masked_sdpa_causal", source: KernelSource::Backend, op_tag: OpTag::MaskedAttention, activation: DTypeMask::FLOAT, layouts: LayoutMask::BSHD, supports_gqa: true, capture_safe: false, effects: exact_sparsity(Sparsity::Causal), workspace: WorkspaceRule::Prepared { query: "masked_sdpa_workspace_bytes" }, priority: 30, ..BASE },
+    KernelRow { kernel_id: "cuda_backend::masked_sdpa_block", source: KernelSource::Backend, op_tag: OpTag::MaskedAttention, activation: DTypeMask::FLOAT, layouts: LayoutMask::BSHD, supports_gqa: true, capture_safe: false, effects: exact_sparsity(Sparsity::BlockSparse), workspace: WorkspaceRule::Prepared { query: "masked_sdpa_workspace_bytes" }, priority: 30, ..BASE },
+    KernelRow { capture_safe: false, ..backend("cuda_backend::timestep_embedding", OpTag::TimestepEmbedding, NO_W) },
+    KernelRow { activation: DTypeMask::ANY, capture_safe: false, ..backend("cuda_backend::tap", OpTag::Tap, NO_W) },
     backend("cuda_backend::rope", OpTag::RoPE, NO_W),
     KernelRow { workspace: WorkspaceRule::Prepared { query: "modulate_workspace_bytes" }, ..backend("cuda_backend::modulate", OpTag::Modulate, EncodingMatch::DenseFloat) },
     KernelRow { workspace: CUBLASLT_WORKSPACE, ..backend("cuda_backend::modulate_linear", OpTag::ModulateLinear, EncodingMatch::DenseFloat) },
@@ -656,6 +664,8 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_shard_sequence", OpTag::ShardSequence, EXACT) },
     KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_gather_sequence", OpTag::GatherSequence, EXACT) },
     cpu("cpu_ref_moe", OpTag::Moe, EXACT),
+    cpu("cpu_ref_timestep_embedding", OpTag::TimestepEmbedding, EXACT),
+    KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_tap", OpTag::Tap, EXACT) },
 ];
 
 /// Select one kernel from [`KERNEL_TABLE`] for `node` on `target`, enforcing every independent
@@ -684,15 +694,21 @@ pub fn select_kernel_from_table(
     // Dtype and layout come from the primary input; auxiliary inputs (RoPE cos/sin tables) differ.
     let primary = input_descs.first();
     let head_dim = match &node.op {
-        OpKind::Attention(params) => Some(params.head_dim),
+        OpKind::Attention(params) | OpKind::MaskedAttention { params, .. } => {
+            Some(params.head_dim)
+        }
         OpKind::RoPE { head_dim, .. } | OpKind::QkNormRope { head_dim, .. } => Some(*head_dim),
         _ => None,
     };
-    let is_gqa = matches!(&node.op, OpKind::Attention(params) if params.kv_heads != params.heads);
+    let is_gqa = matches!(
+        &node.op,
+        OpKind::Attention(params) | OpKind::MaskedAttention { params, .. }
+            if params.kv_heads != params.heads
+    );
 
     // Enforce attention mask sparsity strictly alongside the site's precision requirement.
     let effective_req = match &node.op {
-        OpKind::Attention(params) => {
+        OpKind::Attention(params) | OpKind::MaskedAttention { params, .. } => {
             let mask_sparsity = params.mask.required_sparsity().mask();
             req.with_sparsity(req.allowed_sparsity.intersect(mask_sparsity))
         }
