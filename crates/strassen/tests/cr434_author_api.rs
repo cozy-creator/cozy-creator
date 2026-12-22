@@ -176,12 +176,11 @@ mod sample_pkg {
         a: Generate,
         b: Generate,
     ) -> Result<(Vec<Tensor<'r>>, TensorArtifact)> {
-        let refs = r
+        let refs = r.reusable()
             .compute_many(&input, |ops, x| {
                 let y = ops.linear("key", x, 4)?;
                 Ok(vec![y, y])
             })
-            .reusable()
             .await?;
         let first = r.spawn(GENERATE, a);
         let second = r.spawn(GENERATE, b);
@@ -652,9 +651,8 @@ fn heun_cfg_resident_zero_io_spill_restore_and_coupled_state() {
             let v_err = state.version();
             let final_t = state.finish();
             // Mutable State output lacks pure cross-request lineage -> `.reusable()` fails cleanly!
-            let reuse_err = req
+            let reuse_err = req.reusable()
                 .compute(&final_t, |ops, v| ops.scale(v, 1.0))
-                .reusable()
                 .await
                 .unwrap_err();
             assert!(matches!(reuse_err, AuthorError::MissingLineage { .. }));
@@ -876,6 +874,7 @@ fn noise_streams_tile_map_media_handles_config_roles_and_request_spec_cancel() {
         shift: 3.0,
     };
     let mut host = SessionRequestHost::new(&mut session)
+        .with_host_budget(varena::PinnedHostBudget::with_limit(1024))
         .with_text_role("text_encoder", StubTextRole)
         .with_slot_config("dit", &cfg)
         .unwrap()
@@ -931,12 +930,11 @@ fn noise_streams_tile_map_media_handles_config_roles_and_request_spec_cancel() {
             // A10: role-scoped TextEncode + ordered reference swap invalidation!
             let ab = [Media::Image(img_a.clone()), Media::Image(img_b.clone())];
             let ba = [Media::Image(img_b.clone()), Media::Image(img_a.clone())];
-            let e_ab = req
+            let e_ab = req.reusable()
                 .encode_text(
                     "text_encoder",
                     &TextEncode::chat(&sample_pkg::STUB_LM, "hi").with_media(&ab),
                 )
-                .reusable()
                 .await?;
             let e_ba = req
                 .encode_text(
@@ -1661,9 +1659,8 @@ fn pending_reusable_caches_identical_inputs_and_invalidates_on_input_or_adapter_
         with_request(&mut host, |req| {
             block_on(async {
                 let x = req.import(HostTensor::from_f32(&[4.0], [1, 1])?).await?;
-                let y = req
+                let y = req.reusable()
                     .compute(&x, |ops, v| ops.linear("proj", v, 1))
-                    .reusable()
                     .await?;
                 req.readback(&y).await
             })
@@ -1684,9 +1681,8 @@ fn pending_reusable_caches_identical_inputs_and_invalidates_on_input_or_adapter_
         with_request(&mut host, |req| {
             block_on(async {
                 let x = req.import(HostTensor::from_f32(&[4.0], [1, 1])?).await?;
-                let y = req
+                let y = req.reusable()
                     .compute(&x, |ops, v| ops.linear("proj", v, 1))
-                    .reusable()
                     .await?;
                 req.readback(&y).await
             })
@@ -1709,9 +1705,8 @@ fn pending_reusable_caches_identical_inputs_and_invalidates_on_input_or_adapter_
         with_request(&mut host, |req| {
             block_on(async {
                 let x = req.import(HostTensor::from_f32(&[5.0], [1, 1])?).await?;
-                let y = req
+                let y = req.reusable()
                     .compute(&x, |ops, v| ops.linear("proj", v, 1))
-                    .reusable()
                     .await?;
                 req.readback(&y).await
             })
@@ -1736,9 +1731,8 @@ fn pending_reusable_caches_identical_inputs_and_invalidates_on_input_or_adapter_
         with_request(&mut host, |req| {
             block_on(async {
                 let x = req.import(HostTensor::from_f32(&[4.0], [1, 1])?).await?;
-                let y = req
+                let y = req.reusable()
                     .compute(&x, |ops, v| ops.linear("proj", v, 1))
-                    .reusable()
                     .await?;
                 req.readback(&y).await
             })

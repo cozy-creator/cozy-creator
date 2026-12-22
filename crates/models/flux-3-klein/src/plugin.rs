@@ -241,7 +241,7 @@ async fn encode_klein_prompt<'r>(
         })?;
         Some(padded_text_token_len(toks.len()) as u32)
     } else { Some(FLUX3_PAD_MULTIPLE as u32) };
-    let encoded = req.encode_text(TE_SLOT, &flux3_klein_encode(&formatted, pad_to)).reusable().await?;
+    let encoded = req.reusable().encode_text(TE_SLOT, &flux3_klein_encode(&formatted, pad_to)).await?;
     let seq = match encoded.hidden.shape() {
         &[s, d] | &[1, s, d] if d == expected_dim && s > 0 && s <= FLUX3_MAX_TEXT_TOKENS => s,
         other => return Err(AuthorError::InvalidShape {
@@ -353,25 +353,25 @@ async fn execute_klein_request<'r>(
     }
 
     let cached_base = if !cfg.flow_map {
-        let pos_cond = req.compute_many(&(&t_zero, &pos_embeds, &cos_pos, &sin_pos, &ref_latents), |ops, (tz, pe, cp, sp, rl)| {
+        let pos_cond = req.reusable().compute_many(&(&t_zero, &pos_embeds, &cos_pos, &sin_pos, &ref_latents), |ops, (tz, pe, cp, sp, rl)| {
             let ref_in = match rl {
                 Some(r) => Some((r, ops.slice(cp, 0, img_tokens + pos_seq, total_ref_tokens)?, ops.slice(sp, 0, img_tokens + pos_seq, total_ref_tokens)?)),
                 None => None,
             };
             flux3_klein_conditions_forward(ops, cfg, tz, pe, ops.slice(cp, 0, img_tokens, pos_seq)?, ops.slice(sp, 0, img_tokens, pos_seq)?, ref_in, env.use_int8_attn)
-        }).reusable().await?;
+        }).await?;
         let ref_cached = (pos_cond.len() >= 4).then(|| (pos_cond[2].clone(), pos_cond[3].clone()));
         let neg_cached = if let (Some((neg_emb, neg_seq)), Some((cn, sn))) = (neg_pair.as_ref(), neg_rope.as_ref()) {
-            let neg_outs = req.compute_many(&(&t_zero, neg_emb, cn, sn), |ops, (tz, ne, cn_v, sn_v)| {
+            let neg_outs = req.reusable().compute_many(&(&t_zero, neg_emb, cn, sn), |ops, (tz, ne, cn_v, sn_v)| {
                 flux3_klein_conditions_forward(ops, cfg, tz, ne, ops.slice(cn_v, 0, img_tokens, *neg_seq)?, ops.slice(sn_v, 0, img_tokens, *neg_seq)?, None, env.use_int8_attn)
-            }).reusable().await?;
+            }).await?;
             Some((neg_outs[0].clone(), neg_outs[1].clone()))
         } else { None };
         Some((pos_cond[0].clone(), pos_cond[1].clone(), ref_cached, neg_cached))
     } else { None };
 
     let turbo_txt_in = if cfg.flow_map {
-        Some(req.compute(&pos_embeds, |ops, pe| flux3_klein_project_text(ops, cfg, pe)).reusable().await?)
+        Some(req.reusable().compute(&pos_embeds, |ops, pe| flux3_klein_project_text(ops, cfg, pe)).await?)
     } else { None };
 
     // 5. On-device FP32 denoising loop (1 compile, 1 CUDA Graph capture, N-1 fast-path replays!).

@@ -1,4 +1,4 @@
-//! Strassen Author API semantics audit controls (10 verbatim Codex controls from
+//! Strassen Author API semantics audit controls (10 Codex controls migrated to pre-submit opt-in from
 //! `reports/strassen-author-audit-2026-12-22/semantics.rs` + targeted regression checks).
 //!
 //! Covers:
@@ -61,7 +61,7 @@ fn session() -> AuthorSession {
 }
 
 // ============================================================================
-// 10 Verbatim Codex Audit Controls (`semantics.rs`)
+// 10 Codex Audit Controls (`semantics.rs`)
 // ============================================================================
 
 #[test]
@@ -73,11 +73,10 @@ fn unmarked_call_bypasses_prior_cache() {
         with_request(&mut host, |r| {
             ready(async {
                 let x = r.import(HostTensor::from_f32(&[2.], [1, 1])?).await?;
-                let pending = r.compute(&x, |ops, v| ops.scale(v, 3.));
                 let y = if i == 1 {
-                    pending.reusable().await?
+                    r.reusable().compute(&x, |ops, v| ops.scale(v, 3.)).await?
                 } else {
-                    pending.await?
+                    r.compute(&x, |ops, v| ops.scale(v, 3.)).await?
                 };
                 assert_eq!(r.readback(&y).await?.to_f32()?, [6.]);
                 Ok::<_, AuthorError>(())
@@ -96,6 +95,7 @@ fn unmarked_call_bypasses_prior_cache() {
         0,
         "no cache lookup on the unmarked second request"
     );
+    assert_eq!(s.reusable_cache_misses(), 1, "only the initial opt-in may miss");
 }
 
 #[test]
@@ -105,7 +105,7 @@ fn updated_state_does_not_hit_old_content() {
     with_request(&mut host, |r| {
         ready(async {
             let x = r.import(HostTensor::from_f32(&[2., 3.], [2, 1])?).await?;
-            let y = r.compute(&x, |ops, v| ops.scale(v, 2.)).reusable().await?;
+            let y = r.reusable().compute(&x, |ops, v| ops.scale(v, 2.)).await?;
             assert_eq!(r.readback(&y).await?.to_f32()?, [4., 6.]);
             drop(y);
             let row = r.import(HostTensor::from_f32(&[11.], [1, 1])?).await?;
@@ -118,8 +118,8 @@ fn updated_state_does_not_hit_old_content() {
             let actual = r.readback(&changed).await?.to_f32()?;
             assert_eq!(actual, [2., 11.]);
             let res = r
-                .compute(&changed, |ops, v| ops.scale(v, 2.))
                 .reusable()
+                .compute(&changed, |ops, v| ops.scale(v, 2.))
                 .await;
             if let Err(AuthorError::MissingLineage { .. }) = &res {
                 return Ok(());
@@ -152,7 +152,7 @@ fn different_tile_math_has_different_identity() {
                 let t = r.tile_map(&x, &plan, |ops, v| ops.scale(v, k)).await?;
                 let seen = r.readback(&t).await?.to_f32()?;
                 assert_eq!(seen, [k, 2. * k, 3. * k, 4. * k]);
-                let res = r.compute(&t, |ops, v| ops.scale(v, 10.)).reusable().await;
+                let res = r.reusable().compute(&t, |ops, v| ops.scale(v, 10.)).await;
                 if let Err(AuthorError::MissingLineage { .. }) = &res {
                     return Ok(());
                 }
@@ -389,7 +389,9 @@ fn regression_extra_edge_cases_across_all_nine_fixes() {
                 let mut st = r.state(x).await?;
                 let snap0 = st.snapshot();
                 assert!(matches!(
-                    r.compute(&snap0, |ops, v| ops.scale(v, 2.)).reusable().await,
+                    r.reusable()
+                        .compute(&snap0, |ops, v| ops.scale(v, 2.))
+                        .await,
                     Err(AuthorError::MissingLineage { .. })
                 ));
                 drop(snap0);
@@ -411,10 +413,20 @@ fn regression_extra_edge_cases_across_all_nine_fixes() {
                     vec![Tile::new(q.clone(), q, Window::None)],
                     Accum::F64,
                 );
-                let t2 = r.tile_map(&img, &plan_f64, |ops, v| ops.scale(v, 2.)).await?;
-                let t3 = r.tile_map(&img, &plan_f64, |ops, v| ops.scale(v, 3.)).await?;
-                let r2 = r.compute(&t2, |ops, v| ops.scale(v, 10.)).reusable().await?;
-                let r3 = r.compute(&t3, |ops, v| ops.scale(v, 10.)).reusable().await?;
+                let t2 = r
+                    .tile_map(&img, &plan_f64, |ops, v| ops.scale(v, 2.))
+                    .await?;
+                let t3 = r
+                    .tile_map(&img, &plan_f64, |ops, v| ops.scale(v, 3.))
+                    .await?;
+                let r2 = r
+                    .reusable()
+                    .compute(&t2, |ops, v| ops.scale(v, 10.))
+                    .await?;
+                let r3 = r
+                    .reusable()
+                    .compute(&t3, |ops, v| ops.scale(v, 10.))
+                    .await?;
                 assert_eq!(r.readback(&r2).await?.to_f32()?, [20., 40., 60., 80.]);
                 assert_eq!(r.readback(&r3).await?.to_f32()?, [30., 60., 90., 120.]);
 
@@ -536,9 +548,10 @@ fn regression_extra_edge_cases_across_all_nine_fixes() {
                 );
 
                 // P1-4: seg_len_value inside zero-input compute AND interleaved with Step::table.
-                let layout = SeqLayout::new()
-                    .seg("txt", 3, SegKind::Causal)
-                    .seg("img", 5, SegKind::Dense);
+                let layout =
+                    SeqLayout::new()
+                        .seg("txt", 3, SegKind::Causal)
+                        .seg("img", 5, SegKind::Dense);
                 let seg_out = r
                     .compute(&(), |o, _| o.seq(&layout).seg_len_value("img"))
                     .await?;
@@ -558,4 +571,28 @@ fn regression_extra_edge_cases_across_all_nine_fixes() {
         .unwrap();
     }
     assert_eq!(*events.borrow(), vec![(1, 2), (2, 2)]);
+}
+
+#[test]
+fn inline_worker_submits_before_reverse_joins_and_unpolled_drop() {
+    let mut s = session();
+    let mut host = SessionRequestHost::new(&mut s);
+    with_request(&mut host, |r| {
+        ready(async {
+            let x = r.import(HostTensor::from_f32(&[2.], [1, 1])?).await?;
+            let first = r.compute(&x, |ops, v| ops.scale(v, 3.));
+            let second = r.compute_many(&x, |ops, v| Ok(vec![ops.scale(v, 4.)?]));
+            let abandoned = r.compute(&x, |ops, v| ops.scale(v, 5.));
+            drop(abandoned);
+            let ys = second.await?;
+            let y = first.await?;
+            assert_eq!(r.readback(&ys[0]).await?.to_f32()?, [8.]);
+            assert_eq!(r.readback(&y).await?.to_f32()?, [6.]);
+            Ok::<_, AuthorError>(())
+        })
+    })
+    .unwrap();
+    // This CPU host always executes submitted work inline. A dropped result must
+    // not erase a submission that has already reached the worker.
+    assert_eq!(host.run_io_history().len(), 3);
 }

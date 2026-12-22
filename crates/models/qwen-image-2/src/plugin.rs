@@ -725,10 +725,10 @@ async fn run_qwen2_request<'a, 'r>(
         (env.native_te_drop_prefix, formatted_native.as_deref())
     {
         let te_spec = qwen_image_2_raw_encode(formatted, &env.media_handles, drop_prefix, 0);
-        req.encode_text("text_encoder", &te_spec).reusable().await?
+        req.reusable().encode_text("text_encoder", &te_spec).await?
     } else {
         let te_spec = qwen_image_2_encode(&env.prompt_text, &env.media_handles, None, 0, 0);
-        req.encode_text("text_encoder", &te_spec).reusable().await?
+        req.reusable().encode_text("text_encoder", &te_spec).await?
     };
     let te_ms = t_req0.elapsed().as_secs_f64() * 1000.0;
     let expected_ctx_dim = env.cfg.context_in_dim as usize;
