@@ -4062,6 +4062,9 @@ fn shift_plan_activation_slices(plan: &CompiledPlan, delta: u64) -> CompiledPlan
             }
         }
     }
+    for seg in &mut shifted.segment_opts {
+        seg.plan.shift_slices(delta);
+    }
     shifted
 }
 

@@ -29,14 +29,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::exec::graph::{
-    BlockId, GraphFingerprint, NodeId, OpGraph, OpKind, SlotId, StateId, TensorDesc, ValId,
-    WeightEncoding, WeightRef, staged_weights_bytes,
+    BlockId, GateMode, GraphFingerprint, NodeId, OpGraph, OpKind, SlotId, StateId, TensorDesc,
+    ValId, WeightEncoding, WeightRef, staged_weights_bytes,
 };
 use crate::exec::kernels::{ExecTarget, select_kernel};
 use crate::exec::planner::{
     ArenaSlice, CompiledPlan, EventId, ResidencyMode, RowTile, ScheduleOp, SlotRef, StreamKind,
     VMM_PAGE_GRANULARITY_BYTES, VmmHandleRole, tiled_tensor_desc,
 };
+use crate::exec::schedule_opt::act_quant_layout;
 use crate::exec::ulysses::plan_graph_ulysses;
 
 /// Classification of an overlapping arena byte-range hazard.
@@ -200,6 +201,8 @@ pub enum CheckError {
         actual_version: u64,
         detail: String,
     },
+    #[error("invalid planner schedule optimization at {context}: {detail}")]
+    InvalidScheduleOpt { context: String, detail: String },
 }
 
 /// Proof receipt emitted when [`verify_schedule`] succeeds.
@@ -375,6 +378,8 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
     let mut ring_slot_backing: BTreeMap<SlotId, u64> = BTreeMap::new();
     let mut ulysses_comm_backing: u64 = 0;
     let mut has_ulysses_comm_res = false;
+    let mut quant_act_scratch_backing: u64 = 0;
+    let mut has_quant_act_scratch_res = false;
 
     for res in &plan.vmm_reservations {
         if !seen_handles.insert(res.handle_id) {
@@ -438,7 +443,24 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                 has_ulysses_comm_res = true;
                 ulysses_comm_backing = res.aligned_bytes;
             }
+            VmmHandleRole::QuantActScratch => {
+                if has_quant_act_scratch_res {
+                    return Err(CheckError::InvalidVmmReservation {
+                        context: "duplicate QuantActScratch reservation".to_owned(),
+                    });
+                }
+                has_quant_act_scratch_res = true;
+                quant_act_scratch_backing = res.aligned_bytes;
+            }
         }
+    }
+
+    if plan.quant_act_scratch_bytes > quant_act_scratch_backing {
+        return Err(CheckError::BackingOutOfBounds {
+            context: "plan.quant_act_scratch_bytes".to_owned(),
+            required_bytes: plan.quant_act_scratch_bytes,
+            reservation_bytes: quant_act_scratch_backing,
+        });
     }
 
     // Verify per-rank Ulysses SP NCCL comm scratch fits inside its UlyssesCommScratch reservation.
@@ -1796,6 +1818,16 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
         }
     }
 
+    // 10. Verify planner-owned CUDA `segment_opts` invariants (`GEMINI-NEXT-9` §3.3–§3.4).
+    verify_segment_opts(
+        graph,
+        plan,
+        arena_backing_bytes,
+        quant_act_scratch_backing,
+        &graph_input_set,
+        &graph_output_set,
+    )?;
+
     Ok(CheckReceipt {
         compute_ops_checked: compute_ops.len(),
         copy_ops_checked: copy_ops.len(),
@@ -1803,6 +1835,265 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
         slots_verified: copy_slots.len(),
         peak_verified_arena_bytes,
     })
+}
+
+fn verify_segment_opts(
+    graph: &OpGraph,
+    plan: &CompiledPlan,
+    arena_backing_bytes: u64,
+    quant_act_scratch_backing: u64,
+    graph_inputs: &BTreeSet<ValId>,
+    graph_outputs: &BTreeSet<ValId>,
+) -> Result<(), CheckError> {
+    let mut seen_ranges: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut consumers: BTreeMap<ValId, Vec<usize>> = BTreeMap::new();
+    for (idx, op) in plan.schedule.iter().enumerate() {
+        if let ScheduleOp::ComputeNode { node_id, .. } = op
+            && let Some(node) = graph.node(*node_id)
+        {
+            for &v in &node.inputs {
+                consumers.entry(v).or_default().push(idx);
+            }
+        }
+    }
+
+    for seg in &plan.segment_opts {
+        let seg_ctx = format!("segment_opts[{}..{})", seg.start_op, seg.end_op);
+        if seg.start_op >= seg.end_op || seg.end_op > plan.schedule.len() {
+            return Err(CheckError::InvalidScheduleOpt {
+                context: seg_ctx,
+                detail: format!("invalid range for schedule len {}", plan.schedule.len()),
+            });
+        }
+        if !seen_ranges.insert((seg.start_op, seg.end_op)) {
+            return Err(CheckError::InvalidScheduleOpt {
+                context: seg_ctx,
+                detail: "duplicate segment range".to_owned(),
+            });
+        }
+        let opt = &seg.plan;
+        let in_seg = |i: usize| i >= seg.start_op && i < seg.end_op;
+        let node_at = |i: usize| -> Result<&crate::exec::graph::OpNode, CheckError> {
+            if !in_seg(i) {
+                return Err(CheckError::InvalidScheduleOpt {
+                    context: seg_ctx.clone(),
+                    detail: format!("op index {i} outside segment range"),
+                });
+            }
+            let ScheduleOp::ComputeNode { node_id, .. } = &plan.schedule[i] else {
+                return Err(CheckError::InvalidScheduleOpt {
+                    context: seg_ctx.clone(),
+                    detail: format!("op index {i} is not a ComputeNode"),
+                });
+            };
+            graph.node(*node_id).ok_or_else(|| CheckError::InvalidScheduleOpt {
+                context: seg_ctx.clone(),
+                detail: format!("missing graph node {node_id}"),
+            })
+        };
+
+        // Check every alias slice is backed and never aliases a graph output or graph input.
+        for (&val, slice) in &opt.alias_slice {
+            if graph_outputs.contains(&val) || graph_inputs.contains(&val) {
+                return Err(CheckError::InvalidScheduleOpt {
+                    context: format!("{seg_ctx}.alias_slice[{val}]"),
+                    detail: "must not alias a graph input or graph output".to_owned(),
+                });
+            }
+            let _ = check_slice_in_backing(
+                slice,
+                arena_backing_bytes,
+                &format!("{seg_ctx}.alias_slice[{val}]"),
+            )?;
+        }
+
+        // Check Pass B (`fused_mod_quant`) fits in `quant_act_scratch_backing`.
+        for (&op_i, _target_val) in &opt.fused_mod_quant {
+            let node = node_at(op_i)?;
+            if !matches!(node.op, OpKind::Modulate { .. }) {
+                return Err(CheckError::InvalidScheduleOpt {
+                    context: format!("{seg_ctx}.fused_mod_quant[{op_i}]"),
+                    detail: "op is not Modulate".to_owned(),
+                });
+            }
+            let Some(x_d) = node.inputs.first().and_then(|&v| graph.value_desc(v)) else {
+                return Err(CheckError::InvalidScheduleOpt {
+                    context: format!("{seg_ctx}.fused_mod_quant[{op_i}]"),
+                    detail: "missing x descriptor".to_owned(),
+                });
+            };
+            let dim = *x_d.shape.last().unwrap_or(&0);
+            let rows = x_d.numel().unwrap_or(0) / dim.max(1);
+            let need = act_quant_layout(rows, dim).map_or(u64::MAX, |(_, n)| n);
+            if need > quant_act_scratch_backing {
+                return Err(CheckError::BackingOutOfBounds {
+                    context: format!("{seg_ctx}.fused_mod_quant[{op_i}]"),
+                    required_bytes: need,
+                    reservation_bytes: quant_act_scratch_backing,
+                });
+            }
+        }
+
+        // Check Pass B2 (`fused_act_prologues`) never collides with Pass A/B/C or skip_ops.
+        for (&op_i, spec) in &opt.fused_act_prologues {
+            let node = node_at(op_i)?;
+            if !matches!(node.op, OpKind::Modulate { .. } | OpKind::SiluMul) {
+                return Err(CheckError::InvalidScheduleOpt {
+                    context: format!("{seg_ctx}.fused_act_prologues[{op_i}]"),
+                    detail: "op is not Modulate or SiluMul".to_owned(),
+                });
+            }
+            if opt.fused_mod_quant.contains_key(&op_i) || opt.skip_ops.contains(&op_i) {
+                return Err(CheckError::InvalidScheduleOpt {
+                    context: format!("{seg_ctx}.fused_act_prologues[{op_i}]"),
+                    detail: "conflicts with fused_mod_quant or skip_ops".to_owned(),
+                });
+            }
+            let _ = check_slice_in_backing(
+                &spec.out_slice,
+                arena_backing_bytes,
+                &format!("{seg_ctx}.fused_act_prologues[{op_i}].out"),
+            )?;
+            for &(_, s) in &spec.input_vals {
+                let _ = check_slice_in_backing(
+                    &s,
+                    arena_backing_bytes,
+                    &format!("{seg_ctx}.fused_act_prologues[{op_i}].in"),
+                )?;
+            }
+            for &c_op in &spec.consumer_ops {
+                let _ = node_at(c_op)?;
+                if opt.split_linear_in.contains_key(&c_op)
+                    || opt.swiglu_linear_out.contains_key(&c_op)
+                    || opt.fused_mod_quant.contains_key(&c_op)
+                    || opt.fused_gn_silu.contains_key(&c_op)
+                    || opt.skip_ops.contains(&c_op)
+                {
+                    return Err(CheckError::InvalidScheduleOpt {
+                        context: format!("{seg_ctx}.fused_act_prologues[{op_i}]"),
+                        detail: format!("consumer op {c_op} collides with another fused/skipped pass"),
+                    });
+                }
+            }
+        }
+
+        // Check Pass A/C slices fit in arena backing.
+        for (&op_i, slice) in &opt.fused_gn_silu {
+            let _ = node_at(op_i)?;
+            let _ = check_slice_in_backing(
+                slice,
+                arena_backing_bytes,
+                &format!("{seg_ctx}.fused_gn_silu[{op_i}]"),
+            )?;
+        }
+        for &op_i in opt.split_linear_in.keys() {
+            let _ = node_at(op_i)?;
+        }
+        for (&op_i, (h_slice, _, _)) in &opt.swiglu_linear_out {
+            let _ = node_at(op_i)?;
+            let _ = check_slice_in_backing(
+                h_slice,
+                arena_backing_bytes,
+                &format!("{seg_ctx}.swiglu_linear_out[{op_i}]"),
+            )?;
+        }
+
+        // Check Pass E segmented broadcasts: slices backed and exact row-count match on every consumer.
+        for (&val, segs) in &opt.segmented_broadcast {
+            let total_rows: usize = segs.iter().map(|s| s.rows).sum();
+            for s in segs {
+                let _ = check_slice_in_backing(
+                    &s.src_slice,
+                    arena_backing_bytes,
+                    &format!("{seg_ctx}.segmented_broadcast[{val}]"),
+                )?;
+            }
+            if let Some(cs) = consumers.get(&val) {
+                for &c_op in cs {
+                    let cn = node_at(c_op)?;
+                    if opt.fused_mod_quant.contains_key(&c_op)
+                        || matches!(cn.op, OpKind::GateResidual { mode: GateMode::Linear })
+                    {
+                        let x_d = cn.inputs.first().and_then(|&xv| graph.value_desc(xv));
+                        let dim = x_d.and_then(|d| d.shape.last().copied()).unwrap_or(0);
+                        let x_rows = x_d.and_then(|d| d.numel().ok()).unwrap_or(0) / dim.max(1);
+                        if x_rows != total_rows {
+                            return Err(CheckError::InvalidScheduleOpt {
+                                context: format!("{seg_ctx}.segmented_broadcast[{val}]"),
+                                detail: format!(
+                                    "consumer op {c_op} has x_rows={x_rows} != seg total_rows={total_rows}"
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Check every skipped op is a legally skippable op kind and every skipped Expand feeds
+        // ONLY segmented-broadcast Concat consumers.
+        for &skip_i in &opt.skip_ops {
+            let node = node_at(skip_i)?;
+            match &node.op {
+                OpKind::Slice { .. }
+                | OpKind::SiluMul
+                | OpKind::Reshape { .. }
+                | OpKind::Elementwise(crate::exec::graph::ElementwiseOp::Silu)
+                | OpKind::Concat { axis: 0 } => {}
+                OpKind::Expand { .. } => {
+                    let out_v = node.outputs[0];
+                    let valid_expand_skip = consumers.get(&out_v).is_some_and(|cs| {
+                        !cs.is_empty()
+                            && cs.iter().all(|&c_op| {
+                                node_at(c_op).ok().is_some_and(|cn| {
+                                    matches!(cn.op, OpKind::Concat { axis: 0 })
+                                        && cn
+                                            .outputs
+                                            .first()
+                                            .is_some_and(|ov| opt.segmented_broadcast.contains_key(ov))
+                                })
+                            })
+                    });
+                    if !valid_expand_skip {
+                        return Err(CheckError::InvalidScheduleOpt {
+                            context: format!("{seg_ctx}.skip_ops[{skip_i}]"),
+                            detail: "skipped Expand has non-segmented-Concat consumer".to_owned(),
+                        });
+                    }
+                }
+                other => {
+                    return Err(CheckError::InvalidScheduleOpt {
+                        context: format!("{seg_ctx}.skip_ops[{skip_i}]"),
+                        detail: format!("op {:?} is not legally skippable", other.tag()),
+                    });
+                }
+            }
+        }
+
+        // Check in-place QkNormRope never overwrites a graph input or graph output.
+        for idx in seg.start_op..seg.end_op {
+            if let ScheduleOp::ComputeNode { node_id, .. } = &plan.schedule[idx]
+                && let Some(node) = graph.node(*node_id)
+                && matches!(node.op, OpKind::QkNormRope { .. })
+            {
+                for slot in 0..2 {
+                    if let (Some(&in_v), Some(&out_v)) =
+                        (node.inputs.get(slot), node.outputs.get(slot))
+                        && opt.alias_slice.contains_key(&out_v)
+                        && (graph_inputs.contains(&in_v) || graph_outputs.contains(&in_v))
+                    {
+                        return Err(CheckError::InvalidScheduleOpt {
+                            context: format!("{seg_ctx}.qk_norm_rope[{idx}]"),
+                            detail: format!(
+                                "in-place QkNormRope would overwrite graph input/output {in_v}"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
