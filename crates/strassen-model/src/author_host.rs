@@ -17,6 +17,7 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread::Thread;
 
 use cozy_plugin_spec::ImageFormat;
+use serde::Serialize;
 use strassen::Engine;
 use strassen::adapter::{LoraAdapter, LoraSet};
 use strassen::author::facade::{SessionRequestHost, with_request};
