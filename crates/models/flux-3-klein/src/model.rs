@@ -1,541 +1,319 @@
 //! Pure FLUX.3 Image Klein DiT mathematics (`Flux3Transformer2DModel`, 359/357 zero-bias tensors,
-//! 43 uniform parallel blocks) authored directly on `strassen::author::Net`.
+//! 43 uniform parallel blocks) authored strictly on `strassen::prelude::*` (`Ops<'g>`, `Value<'g>`,
+//! `Mod`, `Norm::LAYER`, `Rows`, `Attn`, `NdRope`).
 //!
-//! One single forward definition drives:
-//! - Weight binding validation & `DitArchitecture` manifest/block-group derivation,
-//! - Kernel selection, liveness arena layout, 4-regime residency planning, schedule verification,
-//! - Live CPU & CUDA execution via `strassen::exec::CudaExecBackend` + `OomStepDownRunner`.
+//! Uses exact F32 AdaLN (`ops.modulate`), exact F32 gated residuals (`ops.gate_residual`),
+//! zero-copy `Rows::PerBatch` modulation for mode blocks, single-op `ops.expand` modulation for
+//! multi-segment single blocks, consecutive Q/K/V projections for INT8 Hadamard-quantize reuse,
+//! and single-source manifest derivation via `derive_manifest_from_graph`.
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
-
-use strassen::author::{
-    AuthorResult, MemoryWeightResolver, Net, Value, WeightMeta, WeightResolver, encode_f32_slice,
-};
+use strassen::author::{ProbeWeightResolver, WeightResolver, derive_manifest_from_graph};
 use strassen::diffusion::{SinusoidalTimestepConfig, sinusoidal_timestep_embedding_bf16};
-use strassen::DType;
-use strassen::exec::{
-    AttentionMask, AttentionParams, LiveExecBackend, OpGraph, OpKind, TensorDesc, WeightEncoding,
-};
+use strassen::exec::{OpGraph, OperandQuantMask, PrecisionReq};
 use strassen::kernels::QuantLane;
-use strassen::models::{BlockGroupKind, BlockGroupSpec, ExpectedTensor};
-use strassen::toolkit::diffusion::bf16_bits_to_f32;
-use strassen_components::rope::{
-    flux3_4d_positions, flux3_image_positions, flux3_reference_positions, flux3_text_positions,
-};
+use strassen::models::{BlockGroupSpec, ExpectedTensor};
+use strassen::prelude::*;
+use strassen_components::rope::flux3_4d_positions;
 
 use crate::config::{FLUX3_IMAGE_ROPE_SCALE, Flux3KleinConfig, flux3_klein_tensor_lane};
 
-// ============================================================================
-// 4D Interleaved RoPE Position IDs, Pure-Rust Cos/Sin Tables & Timestep Sinusoid
-// ============================================================================
-
-/// 4D RoPE position IDs `(0, 0.5 * r, 0.5 * c, 0)` for the target image token grid.
-pub fn image_position_ids(rows: u32, cols: u32) -> Vec<[f32; 4]> {
-    flux3_image_positions(rows, cols, FLUX3_IMAGE_ROPE_SCALE)
-}
-
-/// 4D RoPE position IDs `(0, 0.5 * r, 0.5 * c, -(1 + ref_idx))` for reference `ref_idx`.
-pub fn reference_position_ids(rows: u32, cols: u32, ref_idx: usize) -> Vec<[f32; 4]> {
-    flux3_reference_positions(rows, cols, ref_idx, FLUX3_IMAGE_ROPE_SCALE)
-}
-
-/// 4D RoPE position IDs `(0, 0, 0, k)` for text tokens `0..length`.
-pub fn text_position_ids(length: usize) -> Vec<[f32; 4]> {
-    flux3_text_positions(length)
-}
-
-/// Joint 4D RoPE coordinates in `[image, text, ref_0, ref_1, ...]` order.
-pub fn joint_position_ids(
+/// Exact 4D interleaved RoPE `(cos, sin)` tables in `[image, text, ref_0, ref_1, ...]` order.
+pub fn flux3_rope_tables(
     img_rows: u32,
     img_cols: u32,
     txt_tokens: usize,
     ref_grids: &[(u32, u32)],
-) -> Vec<Vec<f32>> {
-    flux3_4d_positions(img_rows, img_cols, txt_tokens, ref_grids, FLUX3_IMAGE_ROPE_SCALE)
+    cfg: &Flux3KleinConfig,
+) -> Result<NdRopeTables> {
+    let axes = cfg.axes_dims_rope.map(|d| RopeAxisSpec::new(d, cfg.rope_theta));
+    let coords = flux3_4d_positions(img_rows, img_cols, txt_tokens, ref_grids, FLUX3_IMAGE_ROPE_SCALE);
+    NdRope::tables(&axes, &coords, RopeLayout::Interleaved)
 }
 
-/// Exact FP32 `[seq, head_dim / 2]` `(cos, sin)` tables matching `RopeTable::from_nd_axes`.
-pub fn compute_nd_rope_tables_f32(
-    positions: &[Vec<f32>],
-    axes_dims: &[usize; 4],
-    theta: f64,
-) -> strassen::Result<(Vec<f32>, Vec<f32>)> {
-    if !theta.is_finite() || theta <= 0.0 {
-        return Err(strassen::Error::Config(format!("4D RoPE theta ({theta}) must be finite and positive")));
-    }
-    for (ax, &d) in axes_dims.iter().enumerate() {
-        if d == 0 || !d.is_multiple_of(2) {
-            return Err(strassen::Error::Config(format!("4D RoPE axis {ax} dim ({d}) must be even and non-zero")));
-        }
-    }
-    let half = axes_dims.iter().sum::<usize>() / 2;
-    let freqs: Vec<Vec<f64>> = axes_dims
-        .iter()
-        .map(|&d| (0..d / 2).map(|i| 1.0 / theta.powf((2 * i) as f64 / d as f64)).collect())
-        .collect();
-    let (mut cos_vals, mut sin_vals) = (Vec::with_capacity(positions.len() * half), Vec::with_capacity(positions.len() * half));
-    for (tok, pos) in positions.iter().enumerate() {
-        if pos.len() != 4 {
-            return Err(strassen::Error::Config(format!("4D RoPE token {tok} has {} coords != 4", pos.len())));
-        }
-        for (ax, &coord) in pos.iter().enumerate() {
-            let p = f64::from(coord);
-            for &freq in &freqs[ax] {
-                let a = p * freq;
-                cos_vals.push(a.cos() as f32);
-                sin_vals.push(a.sin() as f32);
-            }
-        }
-    }
-    Ok((cos_vals, sin_vals))
+/// Diffusers `Timesteps(dim, flip_sin_to_cos=True, downscale_freq_shift=0)` as `[1, dim]` BF16 [`HostTensor`].
+pub fn timestep_sinusoidal_host_tensor(value: f32, dim: usize) -> Result<HostTensor> {
+    let bf16 = sinusoidal_timestep_embedding_bf16(&[value], dim, SinusoidalTimestepConfig::scaled_1000_bf16_f64())?;
+    HostTensor::from_raw(TensorDesc::contiguous(vec![1, dim], DType::Bf16), bf16)
 }
-
-/// Compute and encode FP32 `(cos_bytes, sin_bytes)` ready for `LiveExecBackend` graph inputs.
-pub fn encode_rope_tables_f32(
-    positions: &[Vec<f32>],
-    axes_dims: &[usize; 4],
-    theta: f64,
-) -> strassen::Result<(Vec<u8>, Vec<u8>)> {
-    let (cos, sin) = compute_nd_rope_tables_f32(positions, axes_dims, theta)?;
-    Ok((
-        encode_f32_slice(&cos, DType::F32).map_err(|e| strassen::Error::Config(e.to_string()))?,
-        encode_f32_slice(&sin, DType::F32).map_err(|e| strassen::Error::Config(e.to_string()))?,
-    ))
-}
-
-/// Diffusers `Timesteps(dim, flip_sin_to_cos=True, downscale_freq_shift=0)` matching `klein.py::_embed`.
-pub fn timestep_sinusoidal_bf16(value: f32, dim: usize) -> strassen::Result<Vec<u8>> {
-    sinusoidal_timestep_embedding_bf16(&[value], dim, SinusoidalTimestepConfig::scaled_1000_bf16_f64())
-}
-
-/// Encode FLUX.3 Klein's sinusoidal timestep embedding into `dtype` (`Bf16`, `Fp16`, or `F32`).
-pub fn timestep_sinusoidal_bytes(value: f32, dim: usize, dtype: DType) -> strassen::Result<Vec<u8>> {
-    let bf16 = timestep_sinusoidal_bf16(value, dim)?;
-    if dtype == DType::Bf16 {
-        return Ok(bf16);
-    }
-    let vals: Vec<f32> = bf16
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&p| bf16_bits_to_f32(u16::from_le_bytes(p)))
-        .collect();
-    encode_f32_slice(&vals, dtype).map_err(|e| strassen::Error::Config(e.to_string()))
-}
-
-// ============================================================================
-// Pure FLUX.3 Klein Forward Mathematics on `strassen::author::Net`
-// ============================================================================
 
 #[derive(Clone, Copy)]
-struct ModTriple<'p> {
-    shift: Value<'p>,
-    scale: Value<'p>,
-    gate: Value<'p>,
-}
+struct ModTriple<'g> { shift: Value<'g>, scale: Value<'g>, gate: Value<'g>, rows: Rows<'g> }
 
-/// Replicate a `[1, D]` row `count` times along axis 0 via O(log2(count)) `concat` so every
-/// elementwise op operates on exact matching `[count, D]` operands on both CPU and CUDA.
-fn broadcast_rows<'p>(net: &Net<'p>, row: Value<'p>, count: usize) -> AuthorResult<Value<'p>> {
-    if count <= 1 {
-        return Ok(row);
-    }
-    let (mut parts, mut cur, mut rem) = (Vec::new(), row, count);
-    while rem > 0 {
-        if rem & 1 == 1 {
-            parts.push(cur);
-        }
-        rem >>= 1;
-        if rem > 0 {
-            cur = net.concat(&[cur, cur], 0)?;
-        }
-    }
-    if parts.len() == 1 { Ok(parts[0]) } else { net.concat(&parts, 0) }
-}
-
-fn expand_mod<'p>(net: &Net<'p>, mod_row: Value<'p>, d: usize, seq: usize) -> AuthorResult<ModTriple<'p>> {
+fn slice_mod<'g>(ops: &Ops<'g>, mod_row: Value<'g>, d: usize) -> Result<ModTriple<'g>> {
     Ok(ModTriple {
-        shift: broadcast_rows(net, net.slice(mod_row, 1, 0, d)?, seq)?,
-        scale: broadcast_rows(net, net.slice(mod_row, 1, d, d)?, seq)?,
-        gate: broadcast_rows(net, net.slice(mod_row, 1, 2 * d, d)?, seq)?,
+        shift: ops.slice(mod_row, 1, 0, d)?, scale: ops.slice(mod_row, 1, d, d)?,
+        gate: ops.slice(mod_row, 1, 2 * d, d)?, rows: Rows::PerBatch,
     })
 }
 
-fn concat_mods<'p>(net: &Net<'p>, triples: &[ModTriple<'p>]) -> AuthorResult<ModTriple<'p>> {
-    if triples.len() == 1 {
-        return Ok(triples[0]);
-    }
-    let shifts: Vec<_> = triples.iter().map(|t| t.shift).collect();
-    let scales: Vec<_> = triples.iter().map(|t| t.scale).collect();
-    let gates: Vec<_> = triples.iter().map(|t| t.gate).collect();
+fn expand_mod<'g>(ops: &Ops<'g>, mod_row: Value<'g>, d: usize, seq: usize) -> Result<ModTriple<'g>> {
+    let m = slice_mod(ops, mod_row, d)?;
     Ok(ModTriple {
-        shift: net.concat(&shifts, 0)?,
-        scale: net.concat(&scales, 0)?,
-        gate: net.concat(&gates, 0)?,
+        shift: ops.expand(m.shift, &[seq, d])?, scale: ops.expand(m.scale, &[seq, d])?,
+        gate: ops.expand(m.gate, &[seq, d])?, rows: Rows::Full,
     })
 }
 
-fn embed_timestep<'p>(
-    net: &Net<'p>,
-    t_sin: Value<'p>,
-    t_target_sin: Option<Value<'p>>,
-    d: usize,
-) -> AuthorResult<Value<'p>> {
-    let ts = net.sub("timestep_embedder");
+fn concat_mods<'g>(ops: &Ops<'g>, triples: &[ModTriple<'g>]) -> Result<ModTriple<'g>> {
+    if triples.len() == 1 { return Ok(triples[0]); }
+    let (sh, sc, gt): (Vec<_>, Vec<_>, Vec<_>) = (
+        triples.iter().map(|t| t.shift).collect(),
+        triples.iter().map(|t| t.scale).collect(),
+        triples.iter().map(|t| t.gate).collect(),
+    );
+    Ok(ModTriple { shift: ops.concat(&sh, 0)?, scale: ops.concat(&sc, 0)?, gate: ops.concat(&gt, 0)?, rows: Rows::Full })
+}
+
+fn normalize_text_2d<'g>(ops: &Ops<'g>, text_embeds: Value<'g>) -> Result<Value<'g>> {
+    match ops.shape(text_embeds)?.as_slice() {
+        &[1, s, d] => ops.reshape(text_embeds, [s, d]),
+        &[_, _] => Ok(text_embeds),
+        other => Err(AuthorError::InvalidShape { op: "flux3_klein_text_embeds".into(), detail: format!("expected [S, D] or [1, S, D], got {other:?}") }),
+    }
+}
+
+fn embed_timestep<'g>(ops: &Ops<'g>, t_sin: Value<'g>, t_target_sin: Option<Value<'g>>, d: usize) -> Result<Value<'g>> {
+    let ts = ops.sub("timestep_embedder");
     let mut temb = ts.linear("linear_2", ts.silu(ts.linear("linear_1", t_sin, d)?)?, d)?;
     if let Some(t_target) = t_target_sin {
-        let tt = net.sub("target_timestep_embedder");
-        let target = tt.linear("linear_2", tt.silu(tt.linear("linear_1", t_target, d)?)?, d)?;
-        temb = net.add(temb, target)?;
+        let tt = ops.sub("target_timestep_embedder");
+        temb = ops.add(temb, tt.linear("linear_2", tt.silu(tt.linear("linear_1", t_target, d)?)?, d)?)?;
     }
-    net.silu(temb)
+    ops.silu(temb)
 }
 
 /// Uniform FLUX.3 Klein parallel block (`KleinBlock`, 8 zero-bias weights):
-/// `normed = (1 + scale) * LN_no_affine(x) + shift`; parallel Attention (FP32 Q/K RMSNorm + 4D
-/// interleaved RoPE) + parallel SwiGLU (`gate_first=true`); `x + gate * (attn_out + ff_out)`.
-fn klein_parallel_block<'p>(
-    blk: &Net<'p>,
-    x: Value<'p>,
-    mod3: ModTriple<'p>,
-    cos: Value<'p>,
-    sin: Value<'p>,
-    cfg: &Flux3KleinConfig,
-) -> AuthorResult<Value<'p>> {
-    let seq = blk.shape(x)?[0];
+/// exact F32 AdaLN (`ops.modulate`), consecutive Q/K/V linears (enabling 1× INT8 Hadamard-quantize
+/// reuse across Q/K/V), FP32 Q/K RMSNorm + 4D interleaved RoPE, parallel SwiGLU (`gate_first=true`),
+/// and exact F32 gated residual (`ops.gate_residual`).
+#[allow(clippy::too_many_arguments)]
+fn klein_parallel_block<'g>(
+    blk: &Ops<'g>, x: Value<'g>, mod3: ModTriple<'g>, cos: Value<'g>, sin: Value<'g>,
+    batch: usize, use_int8_attn: bool, cfg: &Flux3KleinConfig,
+) -> Result<Value<'g>> {
+    let total_rows = blk.shape(x)?[0];
+    let seq = total_rows / batch;
     let (d, h, hd, ff) = (cfg.dim, cfg.num_heads, cfg.head_dim, cfg.ff_inner_dim());
-
-    let ln_x = blk.layer_norm("norm", x, cfg.eps, false)?;
-    let normed = blk.add(blk.add(ln_x, blk.mul(ln_x, mod3.scale)?)?, mod3.shift)?;
-
+    let adaln = Mod { shift: Some(mod3.shift), scale: mod3.scale, rows: mod3.rows };
+    let normed = if matches!(mod3.rows, Rows::PerBatch) {
+        blk.reshape(blk.modulate(blk.reshape(x, [batch, seq, d])?, &adaln, Norm::LAYER, cfg.eps)?, [total_rows, d])?
+    } else {
+        blk.modulate(x, &adaln, Norm::LAYER, cfg.eps)?
+    };
     let attn = blk.sub("attn");
-    let q = attn.reshape(attn.linear("to_q", normed, d)?, [1, seq, h, hd])?;
-    let k = attn.reshape(attn.linear("to_k", normed, d)?, [1, seq, h, hd])?;
-    let v = attn.reshape(attn.linear("to_v", normed, d)?, [1, seq, h, hd])?;
-    let (q, k) = attn.qk_norm_rope(q, k, cos, sin, cfg.eps)?;
-    let attended = attn.attention(
-        q,
-        k,
-        v,
-        AttentionParams { heads: h, kv_heads: h, head_dim: hd, mask: AttentionMask::Dense, scale: None },
-    )?;
-    let attn_out = attn.sub("to_out").linear("0", attn.reshape(attended, [seq, d])?, d)?;
-
+    let (q_lin, k_lin, v_lin) = (attn.linear("to_q", normed, d)?, attn.linear("to_k", normed, d)?, attn.linear("to_v", normed, d)?);
     let ffn = blk.sub("ff");
     let h_ff = ffn.linear("linear_in", normed, 2 * ff)?;
-    let ff_act = ffn.silu_mul(ffn.slice(h_ff, 1, 0, ff)?, ffn.slice(h_ff, 1, ff, ff)?)?;
-    let ff_out = ffn.linear("linear_out", ff_act, d)?;
-
-    blk.add(x, blk.mul(mod3.gate, blk.add(attn_out, ff_out)?)?)
+    let ff_out = ffn.linear("linear_out", ffn.silu_mul(ffn.slice(h_ff, 1, 0, ff)?, ffn.slice(h_ff, 1, ff, ff)?)?, d)?;
+    let (q, k, v) = (attn.reshape(q_lin, [batch, seq, h, hd])?, attn.reshape(k_lin, [batch, seq, h, hd])?, attn.reshape(v_lin, [batch, seq, h, hd])?);
+    let (q, k) = attn.qk_norm_rope(q, k, cos, sin, cfg.eps)?;
+    let attended = if use_int8_attn && seq >= 128 {
+        let mut attn_p = Attn::new(h, h, hd);
+        attn_p.approx = Approx::MayApproximate { protect_layers: false, protect_steps: false };
+        attn.with_precision(PrecisionReq::exact_dense().with_operand_quant(OperandQuantMask::INT8)).attention(q, &[(k, v)], &attn_p)?
+    } else {
+        attn.attention(q, &[(k, v)], &Attn::new(h, h, hd))?
+    };
+    let combined = blk.add(attn.sub("to_out").linear("0", attn.reshape(attended, [total_rows, d])?, d)?, ff_out)?;
+    if matches!(mod3.rows, Rows::PerBatch) {
+        blk.reshape(blk.gate_residual(blk.reshape(x, [batch, seq, d])?, blk.reshape(combined, [batch, seq, d])?, mod3.gate, mod3.rows, GateMode::Linear)?, [total_rows, d])
+    } else {
+        blk.gate_residual(x, combined, mod3.gate, mod3.rows, GateMode::Linear)
+    }
 }
 
-fn run_mode_blocks<'p>(
-    net: &Net<'p>,
-    collection: &str,
-    mut h: Value<'p>,
-    mod_row: Value<'p>,
-    cos: Value<'p>,
-    sin: Value<'p>,
-    cfg: &Flux3KleinConfig,
-) -> AuthorResult<Value<'p>> {
-    let seq = net.shape(h)?[0];
-    let mod3 = expand_mod(net, mod_row, cfg.dim, seq)?;
+#[allow(clippy::too_many_arguments)]
+fn run_mode_blocks<'g>(
+    ops: &Ops<'g>, collection: &str, mut h: Value<'g>, mod_row: Value<'g>,
+    cos: Value<'g>, sin: Value<'g>, use_int8_attn: bool, cfg: &Flux3KleinConfig,
+) -> Result<Value<'g>> {
+    let mod3 = slice_mod(ops, mod_row, cfg.dim)?;
     for idx in 0..cfg.num_mode_blocks {
-        h = net.block(idx, collection, |blk| klein_parallel_block(blk, h, mod3, cos, sin, cfg))?;
+        h = ops.block(idx, collection, |blk| klein_parallel_block(blk, h, mod3, cos, sin, 1, use_int8_attn, cfg))?;
     }
     Ok(h)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_joint_blocks_and_head<'p>(
-    net: &Net<'p>,
-    img_h: Value<'p>,
-    txt_h: Value<'p>,
-    ref_pair: Option<(Value<'p>, Value<'p>)>,
-    single_mod_img: Value<'p>,
-    single_mod_txt: Value<'p>,
-    mod_final: Value<'p>,
-    cos_joint: Value<'p>,
-    sin_joint: Value<'p>,
-    cfg: &Flux3KleinConfig,
-) -> AuthorResult<Value<'p>> {
-    let d = cfg.dim;
-    let img_tokens = net.shape(img_h)?[0];
-    let txt_tokens = net.shape(txt_h)?[0];
-    let img_m = expand_mod(net, single_mod_img, d, img_tokens)?;
-    let txt_m = expand_mod(net, single_mod_txt, d, txt_tokens)?;
-
-    let (mut joint, joint_mod) = if let Some((ref_h, single_mod_ref)) = ref_pair {
-        let ref_m = expand_mod(net, single_mod_ref, d, net.shape(ref_h)?[0])?;
-        (net.concat(&[img_h, txt_h, ref_h], 0)?, concat_mods(net, &[img_m, txt_m, ref_m])?)
+fn build_joint_inputs<'g>(
+    ops: &Ops<'g>, img_h: Value<'g>, txt_h: Value<'g>, ref_pair: Option<(Value<'g>, Value<'g>)>,
+    single_mod_img: Value<'g>, single_mod_txt: Value<'g>, d: usize,
+) -> Result<(Value<'g>, ModTriple<'g>)> {
+    let (img_m, txt_m) = (expand_mod(ops, single_mod_img, d, ops.shape(img_h)?[0])?, expand_mod(ops, single_mod_txt, d, ops.shape(txt_h)?[0])?);
+    if let Some((ref_h, single_mod_ref)) = ref_pair {
+        let ref_m = expand_mod(ops, single_mod_ref, d, ops.shape(ref_h)?[0])?;
+        Ok((ops.concat(&[img_h, txt_h, ref_h], 0)?, concat_mods(ops, &[img_m, txt_m, ref_m])?))
     } else {
-        (net.concat(&[img_h, txt_h], 0)?, concat_mods(net, &[img_m, txt_m])?)
-    };
-
-    for idx in 0..cfg.num_single_blocks {
-        joint = net.block(idx, "single_transformer_blocks", |blk| {
-            klein_parallel_block(blk, joint, joint_mod, cos_joint, sin_joint, cfg)
-        })?;
+        Ok((ops.concat(&[img_h, txt_h], 0)?, concat_mods(ops, &[img_m, txt_m])?))
     }
-
-    // Diffusers `AdaLayerNormContinuous` order is `(scale, shift)`.
-    let target_img = net.slice(joint, 0, 0, img_tokens)?;
-    let final_scale = broadcast_rows(net, net.slice(mod_final, 1, 0, d)?, img_tokens)?;
-    let final_shift = broadcast_rows(net, net.slice(mod_final, 1, d, d)?, img_tokens)?;
-    let ln_out = net.layer_norm("norm_out_ln", target_img, cfg.eps, false)?;
-    let modulated = net.add(net.add(ln_out, net.mul(ln_out, final_scale)?)?, final_shift)?;
-    net.linear("proj_out", modulated, cfg.out_channels)
 }
 
-/// Complete single-recording FLUX.3 Klein DiT forward (`mode_blocks.image`, optional
-/// `mode_blocks.image_cond`, `txt_mode_blocks`, `single_transformer_blocks`, and final head).
 #[allow(clippy::too_many_arguments)]
-pub fn flux3_klein_forward<'p>(
-    net: &Net<'p>,
-    cfg: &Flux3KleinConfig,
-    latent: Value<'p>,
-    text_embeds: Value<'p>,
-    t_sin: Value<'p>,
-    t_zero_sin: Value<'p>,
-    cos_joint: Value<'p>,
-    sin_joint: Value<'p>,
-    t_target_sin: Option<Value<'p>>,
-    ref_latents: Option<Value<'p>>,
-) -> AuthorResult<Value<'p>> {
+fn run_joint_blocks_and_head<'g>(
+    ops: &Ops<'g>, img_h: Value<'g>, txt_h: Value<'g>, ref_pair: Option<(Value<'g>, Value<'g>)>,
+    single_mod_img: Value<'g>, single_mod_txt: Value<'g>, mod_final: Value<'g>,
+    cos_joint: Value<'g>, sin_joint: Value<'g>, use_int8_attn: bool, cfg: &Flux3KleinConfig,
+) -> Result<Value<'g>> {
+    let (d, img_tokens) = (cfg.dim, ops.shape(img_h)?[0]);
+    let (mut joint, joint_mod) = build_joint_inputs(ops, img_h, txt_h, ref_pair, single_mod_img, single_mod_txt, d)?;
+    for idx in 0..cfg.num_single_blocks {
+        joint = ops.block(idx, "single_transformer_blocks", |blk| {
+            klein_parallel_block(blk, joint, joint_mod, cos_joint, sin_joint, 1, use_int8_attn, cfg)
+        })?;
+    }
+    let target_img = ops.reshape(ops.slice(joint, 0, 0, img_tokens)?, [1, img_tokens, d])?;
+    let final_mod = Mod { scale: ops.slice(mod_final, 1, 0, d)?, shift: Some(ops.slice(mod_final, 1, d, d)?), rows: Rows::PerBatch };
+    ops.linear("proj_out", ops.reshape(ops.modulate(target_img, &final_mod, Norm::LAYER, cfg.eps)?, [img_tokens, d])?, cfg.out_channels)
+}
+
+/// Pre-project `[S, joint_attention_dim]` text encoder hidden states once via `context_embedder`
+/// (`[S, dim]`) so multi-step distilled (`flow_map`) denoising does not re-read 126 MB of
+/// `context_embedder` weights on every step.
+pub fn flux3_klein_project_text<'g>(
+    ops: &Ops<'g>, cfg: &Flux3KleinConfig, text_embeds: Value<'g>,
+) -> Result<Value<'g>> {
+    ops.linear("context_embedder", normalize_text_2d(ops, text_embeds)?, cfg.dim)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn flux3_klein_forward<'g>(
+    ops: &Ops<'g>, cfg: &Flux3KleinConfig, latent: Value<'g>, text_embeds: Value<'g>,
+    t_sin: Value<'g>, t_zero_sin: Value<'g>, cos_joint: Value<'g>, sin_joint: Value<'g>,
+    t_target_sin: Option<Value<'g>>, ref_latents: Option<Value<'g>>, use_int8_attn: bool,
+) -> Result<Value<'g>> {
+    let txt_in = flux3_klein_project_text(ops, cfg, text_embeds)?;
+    flux3_klein_forward_preprojected(ops, cfg, latent, txt_in, t_sin, t_zero_sin, cos_joint, sin_joint, t_target_sin, ref_latents, use_int8_attn)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn flux3_klein_forward_preprojected<'g>(
+    ops: &Ops<'g>, cfg: &Flux3KleinConfig, latent: Value<'g>, txt_in: Value<'g>,
+    t_sin: Value<'g>, t_zero_sin: Value<'g>, cos_joint: Value<'g>, sin_joint: Value<'g>,
+    t_target_sin: Option<Value<'g>>, ref_latents: Option<Value<'g>>, use_int8_attn: bool,
+) -> Result<Value<'g>> {
     let d = cfg.dim;
-    let img_tokens = net.shape(latent)?[0];
-    let txt_tokens = net.shape(text_embeds)?[0];
+    let (img_tokens, txt_tokens) = (ops.shape(latent)?[0], ops.shape(txt_in)?[0]);
 
-    let img_act = embed_timestep(net, t_sin, t_target_sin, d)?;
-    let early_mod_img = net.sub("early_stream_modulations.image").linear("linear", img_act, 3 * d)?;
-    let single_mod_img = net.sub("single_stream_modulations.image").linear("linear", img_act, 3 * d)?;
-    let mod_final = net.sub("norm_out").linear("linear", img_act, 2 * d)?;
-    let img_in = net.sub("x_embedders").linear("image", latent, d)?;
+    let img_act = embed_timestep(ops, t_sin, t_target_sin, d)?;
+    let early_mod_img = ops.sub("early_stream_modulations.image").linear("linear", img_act, 3 * d)?;
+    let single_mod_img = ops.sub("single_stream_modulations.image").linear("linear", img_act, 3 * d)?;
+    let mod_final = ops.sub("norm_out").linear("linear", img_act, 2 * d)?;
+    let img_in = ops.sub("x_embedders").linear("image", latent, d)?;
 
-    let cond_act = embed_timestep(net, t_zero_sin, t_target_sin, d)?;
-    let early_mod_txt = net.sub("early_stream_modulations.txt").linear("linear", cond_act, 3 * d)?;
-    let single_mod_txt = net.sub("single_stream_modulations.txt").linear("linear", cond_act, 3 * d)?;
-    let txt_in = net.linear("context_embedder", text_embeds, d)?;
+    let cond_act = embed_timestep(ops, t_zero_sin, t_target_sin, d)?;
+    let early_mod_txt = ops.sub("early_stream_modulations.txt").linear("linear", cond_act, 3 * d)?;
+    let single_mod_txt = ops.sub("single_stream_modulations.txt").linear("linear", cond_act, 3 * d)?;
 
     let ref_pre = match ref_latents {
-        Some(ref_lat) => Some((
-            net.sub("x_embedders").linear("image_cond", ref_lat, d)?,
-            net.sub("early_stream_modulations.image_cond").linear("linear", cond_act, 3 * d)?,
-            net.sub("single_stream_modulations.image_cond").linear("linear", cond_act, 3 * d)?,
-            net.shape(ref_lat)?[0],
+        Some(rl) => Some((
+            ops.sub("x_embedders").linear("image_cond", rl, d)?,
+            ops.sub("early_stream_modulations.image_cond").linear("linear", cond_act, 3 * d)?,
+            ops.sub("single_stream_modulations.image_cond").linear("linear", cond_act, 3 * d)?,
+            ops.shape(rl)?[0],
         )),
         None => None,
     };
 
-    let img_h = run_mode_blocks(
-        net,
-        "mode_blocks.image",
-        img_in,
-        early_mod_img,
-        net.slice(cos_joint, 0, 0, img_tokens)?,
-        net.slice(sin_joint, 0, 0, img_tokens)?,
-        cfg,
-    )?;
+    let img_h = run_mode_blocks(ops, "mode_blocks.image", img_in, early_mod_img, ops.slice(cos_joint, 0, 0, img_tokens)?, ops.slice(sin_joint, 0, 0, img_tokens)?, use_int8_attn, cfg)?;
     let ref_pair = match ref_pre {
-        Some((ref_in, early_mod_ref, single_mod_ref, ref_tokens)) => {
-            let start = img_tokens + txt_tokens;
-            let ref_h = run_mode_blocks(
-                net,
-                "mode_blocks.image_cond",
-                ref_in,
-                early_mod_ref,
-                net.slice(cos_joint, 0, start, ref_tokens)?,
-                net.slice(sin_joint, 0, start, ref_tokens)?,
-                cfg,
-            )?;
-            Some((ref_h, single_mod_ref))
+        Some((ref_in, em, sm, rt)) => {
+            let s = img_tokens + txt_tokens;
+            Some((run_mode_blocks(ops, "mode_blocks.image_cond", ref_in, em, ops.slice(cos_joint, 0, s, rt)?, ops.slice(sin_joint, 0, s, rt)?, use_int8_attn, cfg)?, sm))
         }
         None => None,
     };
-    let txt_h = run_mode_blocks(
-        net,
-        "txt_mode_blocks",
-        txt_in,
-        early_mod_txt,
-        net.slice(cos_joint, 0, img_tokens, txt_tokens)?,
-        net.slice(sin_joint, 0, img_tokens, txt_tokens)?,
-        cfg,
-    )?;
-
-    run_joint_blocks_and_head(
-        net, img_h, txt_h, ref_pair, single_mod_img, single_mod_txt, mod_final, cos_joint, sin_joint, cfg,
-    )
+    let txt_h = run_mode_blocks(ops, "txt_mode_blocks", txt_in, early_mod_txt, ops.slice(cos_joint, 0, img_tokens, txt_tokens)?, ops.slice(sin_joint, 0, img_tokens, txt_tokens)?, use_int8_attn, cfg)?;
+    run_joint_blocks_and_head(ops, img_h, txt_h, ref_pair, single_mod_img, single_mod_txt, mod_final, cos_joint, sin_joint, use_int8_attn, cfg)
 }
 
-/// Base (`flow_map = false`) condition-caching precompute pass at `t = 0.0`.
 #[allow(clippy::too_many_arguments)]
-pub fn flux3_klein_conditions_forward<'p>(
-    net: &Net<'p>,
-    cfg: &Flux3KleinConfig,
-    t_zero_sin: Value<'p>,
-    text_embeds: Value<'p>,
-    cos_txt: Value<'p>,
-    sin_txt: Value<'p>,
-    ref_inputs: Option<(Value<'p>, Value<'p>, Value<'p>)>,
-) -> AuthorResult<Vec<Value<'p>>> {
+pub fn flux3_klein_conditions_forward<'g>(
+    ops: &Ops<'g>, cfg: &Flux3KleinConfig, t_zero_sin: Value<'g>, text_embeds: Value<'g>,
+    cos_txt: Value<'g>, sin_txt: Value<'g>, ref_inputs: Option<(Value<'g>, Value<'g>, Value<'g>)>, use_int8_attn: bool,
+) -> Result<Vec<Value<'g>>> {
     let d = cfg.dim;
-    let cond_act = embed_timestep(net, t_zero_sin, None, d)?;
-    let early_mod_txt = net.sub("early_stream_modulations.txt").linear("linear", cond_act, 3 * d)?;
-    let single_mod_txt = net.sub("single_stream_modulations.txt").linear("linear", cond_act, 3 * d)?;
-    let txt_in = net.linear("context_embedder", text_embeds, d)?;
-
+    let text_embeds = normalize_text_2d(ops, text_embeds)?;
+    let cond_act = embed_timestep(ops, t_zero_sin, None, d)?;
+    let early_mod_txt = ops.sub("early_stream_modulations.txt").linear("linear", cond_act, 3 * d)?;
+    let single_mod_txt = ops.sub("single_stream_modulations.txt").linear("linear", cond_act, 3 * d)?;
+    let txt_in = ops.linear("context_embedder", text_embeds, d)?;
     let ref_out = match ref_inputs {
-        Some((ref_lat, cos_ref, sin_ref)) => {
-            let early_mod_ref = net.sub("early_stream_modulations.image_cond").linear("linear", cond_act, 3 * d)?;
-            let single_mod_ref = net.sub("single_stream_modulations.image_cond").linear("linear", cond_act, 3 * d)?;
-            let ref_in = net.sub("x_embedders").linear("image_cond", ref_lat, d)?;
-            let ref_h = run_mode_blocks(net, "mode_blocks.image_cond", ref_in, early_mod_ref, cos_ref, sin_ref, cfg)?;
-            Some((ref_h, single_mod_ref))
+        Some((rl, cr, sr)) => {
+            let em = ops.sub("early_stream_modulations.image_cond").linear("linear", cond_act, 3 * d)?;
+            let sm = ops.sub("single_stream_modulations.image_cond").linear("linear", cond_act, 3 * d)?;
+            Some((run_mode_blocks(ops, "mode_blocks.image_cond", ops.sub("x_embedders").linear("image_cond", rl, d)?, em, cr, sr, use_int8_attn, cfg)?, sm))
         }
         None => None,
     };
-    let txt_h = run_mode_blocks(net, "txt_mode_blocks", txt_in, early_mod_txt, cos_txt, sin_txt, cfg)?;
-
-    let mut outs = vec![txt_h, single_mod_txt];
-    if let Some((ref_h, single_mod_ref)) = ref_out {
-        outs.extend([ref_h, single_mod_ref]);
-    }
+    let mut outs = vec![run_mode_blocks(ops, "txt_mode_blocks", txt_in, early_mod_txt, cos_txt, sin_txt, use_int8_attn, cfg)?, single_mod_txt];
+    if let Some((rh, sm)) = ref_out { outs.extend([rh, sm]); }
     Ok(outs)
 }
 
-/// Base (`flow_map = false`) cached-condition denoising step forward (`mode_blocks.image` +
-/// `single_transformer_blocks` + head).
 #[allow(clippy::too_many_arguments)]
-pub fn flux3_klein_cached_step_forward<'p>(
-    net: &Net<'p>,
-    cfg: &Flux3KleinConfig,
-    latent: Value<'p>,
-    t_sin: Value<'p>,
-    txt_hidden: Value<'p>,
-    single_mod_txt: Value<'p>,
-    cos_joint: Value<'p>,
-    sin_joint: Value<'p>,
-    ref_cached: Option<(Value<'p>, Value<'p>)>,
-) -> AuthorResult<Value<'p>> {
-    let d = cfg.dim;
-    let img_tokens = net.shape(latent)?[0];
-    let img_act = embed_timestep(net, t_sin, None, d)?;
-    let early_mod_img = net.sub("early_stream_modulations.image").linear("linear", img_act, 3 * d)?;
-    let single_mod_img = net.sub("single_stream_modulations.image").linear("linear", img_act, 3 * d)?;
-    let mod_final = net.sub("norm_out").linear("linear", img_act, 2 * d)?;
-    let img_in = net.sub("x_embedders").linear("image", latent, d)?;
-    let img_h = run_mode_blocks(
-        net,
-        "mode_blocks.image",
-        img_in,
-        early_mod_img,
-        net.slice(cos_joint, 0, 0, img_tokens)?,
-        net.slice(sin_joint, 0, 0, img_tokens)?,
-        cfg,
-    )?;
-    run_joint_blocks_and_head(
-        net, img_h, txt_hidden, ref_cached, single_mod_img, single_mod_txt, mod_final, cos_joint, sin_joint, cfg,
-    )
+pub fn flux3_klein_cached_step_forward<'g>(
+    ops: &Ops<'g>, cfg: &Flux3KleinConfig, latent: Value<'g>, t_sin: Value<'g>,
+    txt_hidden: Value<'g>, single_mod_txt: Value<'g>, cos_joint: Value<'g>, sin_joint: Value<'g>,
+    ref_cached: Option<(Value<'g>, Value<'g>)>, neg_branch: Option<(Value<'g>, Value<'g>, Value<'g>, Value<'g>, f32)>,
+    use_int8_attn: bool,
+) -> Result<Value<'g>> {
+    let (d, img_tokens) = (cfg.dim, ops.shape(latent)?[0]);
+    let img_act = embed_timestep(ops, t_sin, None, d)?;
+    let early_mod_img = ops.sub("early_stream_modulations.image").linear("linear", img_act, 3 * d)?;
+    let single_mod_img = ops.sub("single_stream_modulations.image").linear("linear", img_act, 3 * d)?;
+    let mod_final = ops.sub("norm_out").linear("linear", img_act, 2 * d)?;
+    let img_in = ops.sub("x_embedders").linear("image", latent, d)?;
+    let img_h = run_mode_blocks(ops, "mode_blocks.image", img_in, early_mod_img, ops.slice(cos_joint, 0, 0, img_tokens)?, ops.slice(sin_joint, 0, 0, img_tokens)?, use_int8_attn, cfg)?;
+
+    let Some((neg_txt, neg_mod_txt, cos_neg, sin_neg, guidance)) = neg_branch else {
+        return run_joint_blocks_and_head(ops, img_h, txt_hidden, ref_cached, single_mod_img, single_mod_txt, mod_final, cos_joint, sin_joint, use_int8_attn, cfg);
+    };
+    let (cond_v, uncond_v) = if ops.shape(txt_hidden)?[0] == ops.shape(neg_txt)?[0] {
+        let (cond_j, cond_m) = build_joint_inputs(ops, img_h, txt_hidden, ref_cached, single_mod_img, single_mod_txt, d)?;
+        let (uncond_j, uncond_m) = build_joint_inputs(ops, img_h, neg_txt, ref_cached, single_mod_img, neg_mod_txt, d)?;
+        let joint_seq = ops.shape(cond_j)?[0];
+        let mut joint2 = ops.concat(&[cond_j, uncond_j], 0)?;
+        let joint_mod2 = concat_mods(ops, &[cond_m, uncond_m])?;
+        for idx in 0..cfg.num_single_blocks {
+            joint2 = ops.block(idx, "single_transformer_blocks", |blk| klein_parallel_block(blk, joint2, joint_mod2, cos_joint, sin_joint, 2, use_int8_attn, cfg))?;
+        }
+        let both_img = ops.reshape(ops.concat(&[ops.slice(joint2, 0, 0, img_tokens)?, ops.slice(joint2, 0, joint_seq, img_tokens)?], 0)?, [2, img_tokens, d])?;
+        let final_mod = Mod {
+            scale: ops.expand(ops.slice(mod_final, 1, 0, d)?, &[2, d])?,
+            shift: Some(ops.expand(ops.slice(mod_final, 1, d, d)?, &[2, d])?),
+            rows: Rows::PerBatch,
+        };
+        let both_v = ops.linear("proj_out", ops.reshape(ops.modulate(both_img, &final_mod, Norm::LAYER, cfg.eps)?, [2 * img_tokens, d])?, cfg.out_channels)?;
+        (ops.slice(both_v, 0, 0, img_tokens)?, ops.slice(both_v, 0, img_tokens, img_tokens)?)
+    } else {
+        (
+            run_joint_blocks_and_head(ops, img_h, txt_hidden, ref_cached, single_mod_img, single_mod_txt, mod_final, cos_joint, sin_joint, use_int8_attn, cfg)?,
+            run_joint_blocks_and_head(ops, img_h, neg_txt, ref_cached, single_mod_img, neg_mod_txt, mod_final, cos_neg, sin_neg, use_int8_attn, cfg)?,
+        )
+    };
+    let (c32, u32) = (ops.cast(cond_v, DType::F32)?, ops.cast(uncond_v, DType::F32)?);
+    ops.add(u32, ops.scale(ops.subtract(c32, u32)?, guidance)?)
 }
 
-// ============================================================================
-// Graph Recorders, Single-Source Manifest Derivation & Synthetic Weights
-// ============================================================================
-
-/// Record [`flux3_klein_forward`] into an immutable [`OpGraph`].
-pub fn record_flux3_klein_graph(
-    cfg: &Flux3KleinConfig,
-    img_tokens: usize,
-    txt_tokens: usize,
-    ref_tokens: usize,
-    dtype: DType,
-    resolver: &dyn WeightResolver,
-) -> AuthorResult<OpGraph> {
-    let (s_total, half_hd) = (img_tokens + txt_tokens + ref_tokens, cfg.head_dim / 2);
-    let mut descs = vec![
-        ("latent", TensorDesc::contiguous(vec![img_tokens, cfg.in_channels], dtype)),
-        ("text_embeds", TensorDesc::contiguous(vec![txt_tokens, cfg.joint_attention_dim], dtype)),
-        ("t_sin", TensorDesc::contiguous(vec![1, cfg.timestep_channels], dtype)),
-        ("t_zero_sin", TensorDesc::contiguous(vec![1, cfg.timestep_channels], dtype)),
-        ("cos_joint", TensorDesc::contiguous(vec![s_total, half_hd], DType::F32)),
-        ("sin_joint", TensorDesc::contiguous(vec![s_total, half_hd], DType::F32)),
-    ];
-    if cfg.flow_map {
-        descs.push(("t_target_sin", TensorDesc::contiguous(vec![1, cfg.timestep_channels], dtype)));
-    }
-    if ref_tokens > 0 {
-        descs.push(("ref_latents", TensorDesc::contiguous(vec![ref_tokens, cfg.cond_in_channels], dtype)));
-    }
-    Net::record(&descs, resolver, |net, ins| {
-        let mut cursor = 6usize;
-        let t_target = cfg.flow_map.then(|| { let v = ins[cursor]; cursor += 1; v });
-        let ref_lat = (ref_tokens > 0).then(|| ins[cursor]);
-        flux3_klein_forward(net, cfg, ins[0], ins[1], ins[2], ins[3], ins[4], ins[5], t_target, ref_lat)
-    })
-}
-
-/// Record [`flux3_klein_conditions_forward`] into a multi-output [`OpGraph`].
-pub fn record_flux3_conditions_graph(
-    cfg: &Flux3KleinConfig,
-    txt_tokens: usize,
-    ref_tokens: usize,
-    dtype: DType,
-    resolver: &dyn WeightResolver,
-) -> AuthorResult<OpGraph> {
+fn record_manifest_graph(cfg: &Flux3KleinConfig, resolver: &dyn WeightResolver) -> Result<OpGraph> {
     let half_hd = cfg.head_dim / 2;
     let mut descs = vec![
-        ("t_zero_sin", TensorDesc::contiguous(vec![1, cfg.timestep_channels], dtype)),
-        ("text_embeds", TensorDesc::contiguous(vec![txt_tokens, cfg.joint_attention_dim], dtype)),
-        ("cos_txt", TensorDesc::contiguous(vec![txt_tokens, half_hd], DType::F32)),
-        ("sin_txt", TensorDesc::contiguous(vec![txt_tokens, half_hd], DType::F32)),
+        ("latent", TensorDesc::contiguous(vec![1, cfg.in_channels], DType::Bf16)),
+        ("text_embeds", TensorDesc::contiguous(vec![1, cfg.joint_attention_dim], DType::Bf16)),
+        ("t_sin", TensorDesc::contiguous(vec![1, cfg.timestep_channels], DType::Bf16)),
+        ("t_zero_sin", TensorDesc::contiguous(vec![1, cfg.timestep_channels], DType::Bf16)),
+        ("cos_joint", TensorDesc::contiguous(vec![3, half_hd], DType::F32)),
+        ("sin_joint", TensorDesc::contiguous(vec![3, half_hd], DType::F32)),
     ];
-    if ref_tokens > 0 {
-        descs.push(("ref_latents", TensorDesc::contiguous(vec![ref_tokens, cfg.cond_in_channels], dtype)));
-        descs.push(("cos_ref", TensorDesc::contiguous(vec![ref_tokens, half_hd], DType::F32)));
-        descs.push(("sin_ref", TensorDesc::contiguous(vec![ref_tokens, half_hd], DType::F32)));
+    if cfg.flow_map {
+        descs.push(("t_target_sin", TensorDesc::contiguous(vec![1, cfg.timestep_channels], DType::Bf16)));
     }
-    Net::record_multi(&descs, resolver, |net, ins| {
-        let refs = (ref_tokens > 0).then(|| (ins[4], ins[5], ins[6]));
-        flux3_klein_conditions_forward(net, cfg, ins[0], ins[1], ins[2], ins[3], refs)
+    descs.push(("ref_latents", TensorDesc::contiguous(vec![1, cfg.cond_in_channels], DType::Bf16)));
+    Ops::record(&descs, resolver, |ops, ins| {
+        let (t_target, ref_lat) = if cfg.flow_map { (Some(ins[6]), Some(ins[7])) } else { (None, Some(ins[6])) };
+        flux3_klein_forward(ops, cfg, ins[0], ins[1], ins[2], ins[3], ins[4], ins[5], t_target, ref_lat, false)
     })
-}
-
-/// Record [`flux3_klein_cached_step_forward`] into an immutable [`OpGraph`].
-pub fn record_flux3_cached_step_graph(
-    cfg: &Flux3KleinConfig,
-    img_tokens: usize,
-    txt_tokens: usize,
-    ref_tokens: usize,
-    dtype: DType,
-    resolver: &dyn WeightResolver,
-) -> AuthorResult<OpGraph> {
-    let (s_total, half_hd, d) = (img_tokens + txt_tokens + ref_tokens, cfg.head_dim / 2, cfg.dim);
-    let mut descs = vec![
-        ("latent", TensorDesc::contiguous(vec![img_tokens, cfg.in_channels], dtype)),
-        ("t_sin", TensorDesc::contiguous(vec![1, cfg.timestep_channels], dtype)),
-        ("txt_hidden", TensorDesc::contiguous(vec![txt_tokens, d], dtype)),
-        ("single_mod_txt", TensorDesc::contiguous(vec![1, 3 * d], dtype)),
-        ("cos_joint", TensorDesc::contiguous(vec![s_total, half_hd], DType::F32)),
-        ("sin_joint", TensorDesc::contiguous(vec![s_total, half_hd], DType::F32)),
-    ];
-    if ref_tokens > 0 {
-        descs.push(("ref_hidden", TensorDesc::contiguous(vec![ref_tokens, d], dtype)));
-        descs.push(("single_mod_ref", TensorDesc::contiguous(vec![1, 3 * d], dtype)));
-    }
-    Net::record(&descs, resolver, |net, ins| {
-        let refs = (ref_tokens > 0).then(|| (ins[6], ins[7]));
-        flux3_klein_cached_step_forward(net, cfg, ins[0], ins[1], ins[2], ins[3], ins[4], ins[5], refs)
-    })
-}
-
-struct ManifestProbeResolver;
-impl WeightResolver for ManifestProbeResolver {
-    fn resolve(&self, _slot: &str, _key: &str) -> AuthorResult<WeightMeta> {
-        Ok(WeightMeta::new(2, WeightEncoding::Bf16))
-    }
-    fn contains(&self, _slot: &str, _key: &str) -> bool { true }
 }
 
 /// Derive `(ExpectedTensor, BlockGroupSpec)` directly from ONE recording of [`flux3_klein_forward`].
@@ -543,98 +321,49 @@ pub fn derive_manifest_from_author_forward(
     cfg: &Flux3KleinConfig,
 ) -> strassen::Result<(Vec<ExpectedTensor>, Vec<BlockGroupSpec>)> {
     cfg.validate()?;
-    let graph = record_flux3_klein_graph(cfg, 1, 1, 1, DType::Bf16, &ManifestProbeResolver)
+    let graph = record_manifest_graph(cfg, &ProbeWeightResolver)
         .map_err(|e| strassen::Error::Config(e.to_string()))?;
-
-    let (mut shapes, mut keys, mut seen) = (BTreeMap::new(), Vec::new(), BTreeSet::new());
-    let mut record = |key: &str, shape: Vec<u64>| {
-        if seen.insert(key.to_owned()) {
-            keys.push(key.to_owned());
-            shapes.insert(key.to_owned(), shape);
-        }
-    };
-    for node in &graph.nodes {
-        match &node.op {
-            OpKind::Linear { in_features, out_features, weight, .. } => {
-                record(&weight.key, vec![*out_features as u64, *in_features as u64]);
-            }
-            OpKind::QkNormRope { head_dim, q_weight, k_weight, .. } => {
-                record(&q_weight.key, vec![*head_dim as u64]);
-                record(&k_weight.key, vec![*head_dim as u64]);
-            }
-            _ => {}
-        }
-    }
-
-    let expected_tensors = keys
-        .into_iter()
-        .map(|key| ExpectedTensor {
-            shape: shapes.remove(&key).expect("shape recorded"),
-            quantizable: flux3_klein_tensor_lane(QuantLane::Int8ConvRot, &key) != QuantLane::Bf16,
-            optional: false,
-            key,
-        })
-        .collect();
-
-    let mut block_groups = Vec::with_capacity(1 + graph.blocks.len());
-    block_groups.push(BlockGroupSpec {
-        name: "pinned_shared".to_owned(),
-        kind: BlockGroupKind::PinnedShared,
-        tensor_keys: graph.pinned_weights.iter().map(|w| w.key.clone()).collect(),
-        stage_only: false,
-    });
-    for blk in &graph.blocks {
-        block_groups.push(BlockGroupSpec {
-            name: blk.name.strip_prefix("model:").unwrap_or(&blk.name).to_owned(),
-            kind: BlockGroupKind::StreamedBlock,
-            tensor_keys: blk.weights.iter().map(|w| w.key.clone()).collect(),
-            stage_only: false,
-        });
-    }
-    Ok((expected_tensors, block_groups))
+    let manifest = derive_manifest_from_graph(&graph, |key| {
+        flux3_klein_tensor_lane(QuantLane::Int8ConvRot, key) != QuantLane::Bf16
+    })
+    .map_err(|e| strassen::Error::Config(e.to_string()))?;
+    Ok((manifest.to_expected_tensors(), manifest.to_block_group_specs()))
 }
 
-/// Deterministic synthetic weight values for one declared tensor index/key.
-pub(crate) fn synthetic_tensor_values(key: &str, t_idx: usize, numel: usize, seed: u64) -> Vec<f32> {
-    let is_norm = key.contains(".norm_");
-    (0..numel)
-        .map(|i| {
-            if is_norm {
-                1.0 + (((seed as usize + t_idx * 17 + i * 7) % 19) as f32 - 9.0) * 0.01
-            } else {
-                let h = seed
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add((t_idx as u64 + 1).wrapping_mul(1442695040888963407))
-                    .wrapping_add((i as u64).wrapping_mul(2654435761));
-                (((h >> 16) % 199) as f32 - 99.0) * 0.0025
-            }
-        })
-        .collect()
-}
-
-/// Populate deterministic synthetic weights for [`flux3_klein_forward`] into `resolver` + `backend`.
-pub fn populate_synthetic_klein_weights(
-    cfg: &Flux3KleinConfig,
-    seed: u64,
-    dtype: DType,
-    backend: &mut LiveExecBackend,
-) -> strassen::Result<MemoryWeightResolver> {
-    let (tensors, _) = derive_manifest_from_author_forward(cfg)?;
-    let encoding = match dtype {
-        DType::F32 => WeightEncoding::F32,
-        DType::Fp16 => WeightEncoding::F16,
-        DType::Bf16 => WeightEncoding::Bf16,
-        other => return Err(strassen::Error::Config(format!("unsupported synthetic dtype {other}"))),
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use strassen::author::MemoryWeightResolver;
+    use strassen::exec::{
+        ExecTarget, HardwareBudget, WeightEncoding, bind_cuda_plan, compile_plan_ladder_prepared,
     };
-    let mut resolver = MemoryWeightResolver::new();
-    for (t_idx, exp) in tensors.iter().enumerate() {
-        let shape: Vec<usize> = exp.shape.iter().map(|&d| d as usize).collect();
-        let vals = synthetic_tensor_values(&exp.key, t_idx, shape.iter().product(), seed);
-        resolver
-            .insert_shaped("model", &exp.key, shape, encoding)
-            .map_err(|e| strassen::Error::Config(e.to_string()))?;
-        let bytes = encode_f32_slice(&vals, dtype).map_err(|e| strassen::Error::Config(e.to_string()))?;
-        backend.insert_weight_bytes("model", &exp.key, bytes);
+
+    #[test]
+    fn flux3_klein_forward_binds_cleanly_on_sm120_bf16_and_int8() {
+        let cfg = Flux3KleinConfig {
+            dim: 256, num_heads: 2, head_dim: 128, mlp_ratio: 1.0,
+            in_channels: 128, cond_in_channels: 128, out_channels: 128,
+            joint_attention_dim: 256, timestep_channels: 256,
+            num_mode_blocks: 1, num_single_blocks: 1, eps: 1e-6,
+            rope_theta: 10_000.0, axes_dims_rope: [32, 32, 32, 32], flow_map: true,
+        };
+        let (tensors, _) = derive_manifest_from_author_forward(&cfg).unwrap();
+        let budget = HardwareBudget {
+            usable_vram_bytes: 1 << 30, vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0,
+        };
+        for use_int8 in [false, true] {
+            let mut r = MemoryWeightResolver::new();
+            for t in &tensors {
+                let shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
+                let enc = if use_int8 && t.quantizable { WeightEncoding::Int8 } else { WeightEncoding::Bf16 };
+                r.insert_shaped("model", &t.key, shape, enc).unwrap();
+            }
+            let g = record_manifest_graph(&cfg, &r).unwrap();
+            let ladder = compile_plan_ladder_prepared(&g, ExecTarget::Sm120, &budget, |_, _| Ok(1 << 20)).unwrap();
+            for plan in &ladder.plans {
+                bind_cuda_plan(&g, plan).unwrap();
+            }
+        }
     }
-    Ok(resolver)
 }

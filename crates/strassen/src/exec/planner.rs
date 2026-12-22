@@ -209,9 +209,90 @@ fn allocate_arena_from_byte_lens(
         }
     }
     // Graph outputs remain live past the final node so callers can read them after TerminalJoin.
+    let graph_outputs: std::collections::BTreeSet<ValId> = graph.outputs.iter().copied().collect();
     for &out in &graph.outputs {
         let entry = intervals.entry(out).or_insert((0, num_nodes));
         entry.1 = num_nodes;
+    }
+
+    // Preserve source liveness through zero-copy Reshape and in-place QkNormRope consumers when
+    // outputs are internal so the CUDA backend can alias them with zero D2D copies while keeping
+    // the verifier's non-overlapping arena layout intact.
+    if target != ExecTarget::CpuRef {
+        for node in graph.nodes.iter().rev() {
+            match &node.op {
+                OpKind::Reshape { .. } => {
+                    if let (Some(&inp), Some(&out)) = (node.inputs.first(), node.outputs.first())
+                        && !graph_outputs.contains(&out)
+                        && let Some(&(_, out_end)) = intervals.get(&out)
+                        && let Some(in_iv) = intervals.get_mut(&inp)
+                    {
+                        in_iv.1 = in_iv.1.max(out_end);
+                    }
+                }
+                OpKind::QkNormRope { .. } => {
+                    for slot in 0..2 {
+                        if let (Some(&inp), Some(&out)) =
+                            (node.inputs.get(slot), node.outputs.get(slot))
+                            && !graph_outputs.contains(&out)
+                            && let Some(&(_, out_end)) = intervals.get(&out)
+                            && let Some(in_iv) = intervals.get_mut(&inp)
+                        {
+                            in_iv.1 = in_iv.1.max(out_end);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Preserve tiny `[1, D]` source slices feeding `Expand -> Concat(axis=0)` segmented
+        // modulation broadcasts so the CUDA backend can skip materializing `[S, D]` copies and
+        // stream segment modulations directly from L1 cache.
+        let mut tiny_expand_srcs: std::collections::BTreeMap<ValId, Vec<ValId>> =
+            std::collections::BTreeMap::new();
+        for node in &graph.nodes {
+            match &node.op {
+                OpKind::Expand { target_shape: shape }
+                    if shape.len() == 2
+                        && node.inputs.len() == 1
+                        && node.outputs.len() == 1
+                        && !graph_outputs.contains(&node.outputs[0]) =>
+                {
+                    let (inp, out) = (node.inputs[0], node.outputs[0]);
+                    if let Some(d) = graph.value_desc(inp)
+                        && d.dtype == crate::exec::graph::DType::Bf16
+                        && d.shape.len() == 2
+                        && d.shape[0] == 1
+                        && d.shape[1] == shape[1]
+                    {
+                        tiny_expand_srcs.insert(out, vec![inp]);
+                    }
+                }
+                OpKind::Concat { axis: 0 }
+                    if !node.inputs.is_empty()
+                        && node.outputs.len() == 1
+                        && !graph_outputs.contains(&node.outputs[0]) =>
+                {
+                    if node.inputs.iter().all(|v| tiny_expand_srcs.contains_key(v)) {
+                        let mut srcs = Vec::new();
+                        for v in &node.inputs {
+                            srcs.extend_from_slice(&tiny_expand_srcs[v]);
+                        }
+                        tiny_expand_srcs.insert(node.outputs[0], srcs);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (val, srcs) in tiny_expand_srcs {
+            if let Some(&(_, end)) = intervals.get(&val) {
+                for src in srcs {
+                    if let Some(iv) = intervals.get_mut(&src) {
+                        iv.1 = iv.1.max(end);
+                    }
+                }
+            }
+        }
     }
 
     // 2. Collect all allocation requests (values + non-zero per-op workspaces).
