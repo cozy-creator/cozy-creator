@@ -10,11 +10,12 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::author::llm::{CachedKvLayer, CachedPrefixEntry, LlmPrefixCache, LlmPrefixQuery};
 use crate::author::net::{AuthorError, AuthorResult};
 use crate::author::pipeline::{ComputeHost, ComputeOutcome, RequestSpec, compile_plan_for};
 use crate::author::weights::{AdapterOverlay, CheckpointWeightStore};
@@ -280,6 +281,9 @@ impl BoundedPlanCache {
     }
 }
 
+/// Default maximum materialized LLM prefixes retained in [`AuthorSession`]'s bounded LRU cache.
+pub const DEFAULT_LLM_PREFIX_CACHE_MAX_ENTRIES: usize = 32;
+
 /// Content-addressed key for engine-owned `.reusable()` cross-request result caching (`A15`, `cr-434` Q5).
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -430,6 +434,9 @@ pub struct AuthorSession {
     plan_cache: BoundedPlanCache,
     plan_cache_hits: u64,
     plan_cache_misses: u64,
+    llm_prefix_cache: LlmPrefixCache,
+    executed_kernels: BTreeSet<String>,
+    peak_plan_vram_bytes: u64,
     reusable_cache: BoundedReusableCache,
     reusable_cache_hits: u64,
     reusable_cache_misses: u64,
@@ -461,6 +468,9 @@ impl AuthorSession {
             ),
             plan_cache_hits: 0,
             plan_cache_misses: 0,
+            llm_prefix_cache: LlmPrefixCache::new(DEFAULT_LLM_PREFIX_CACHE_MAX_ENTRIES),
+            executed_kernels: BTreeSet::new(),
+            peak_plan_vram_bytes: 0,
             reusable_cache: BoundedReusableCache::new(
                 DEFAULT_REUSABLE_CACHE_MAX_ENTRIES,
                 DEFAULT_REUSABLE_CACHE_MAX_BYTES,
@@ -590,12 +600,55 @@ impl AuthorSession {
         self.reusable_cache.insert(key, outputs);
     }
 
+    /// Unique non-marker kernel IDs executed across plans in this session (host telemetry only).
+    #[inline]
+    pub fn executed_kernels(&self) -> &BTreeSet<String> {
+        &self.executed_kernels
+    }
+
+    /// Clear recorded executed kernel IDs (host telemetry helper).
+    pub fn clear_executed_kernels(&mut self) {
+        self.executed_kernels.clear();
+    }
+
+    /// Peak `CompiledPlan::peak_total_vram_bytes` observed across plans executed in this session.
+    #[inline]
+    pub fn peak_plan_vram_bytes(&self) -> u64 {
+        self.peak_plan_vram_bytes
+    }
+
+    /// Reset peak planned VRAM telemetry (host telemetry helper).
+    pub fn clear_peak_plan_vram_bytes(&mut self) {
+        self.peak_plan_vram_bytes = 0;
+    }
+
+    fn record_plan_telemetry(&mut self, compiled: &CompiledForward, winning_mode: ResidencyMode) {
+        if let Some(plan) = compiled
+            .ladder
+            .plans
+            .iter()
+            .find(|p| p.residency_mode == winning_mode)
+            .or_else(|| compiled.ladder.primary())
+        {
+            self.peak_plan_vram_bytes = self.peak_plan_vram_bytes.max(plan.peak_total_vram_bytes);
+            for choice in &plan.arena.kernel_choices {
+                if choice.kernel_id != "block_enter" && choice.kernel_id != "block_exit" {
+                    self.executed_kernels.insert(choice.kernel_id.clone());
+                }
+            }
+        }
+    }
+
     pub fn import_tensor(
         &mut self,
         desc: TensorDesc,
         bytes: &[u8],
     ) -> AuthorResult<DeviceTensorId> {
         Ok(self.backend.import_tensor(desc, bytes)?)
+    }
+
+    pub fn alloc_zeroed_tensor(&mut self, desc: TensorDesc) -> AuthorResult<DeviceTensorId> {
+        Ok(self.backend.alloc_zeroed_tensor(desc)?)
     }
 
     pub fn readback_tensor(&mut self, handle: &DeviceTensorId) -> AuthorResult<Vec<u8>> {
@@ -611,8 +664,34 @@ impl AuthorSession {
     }
 
     pub fn invalidate_tensor_generation(&mut self) -> u64 {
+        self.clear_llm_prefix_cache();
         self.reusable_cache.clear();
         self.backend.invalidate_tensor_generation()
+    }
+
+    pub(crate) fn weights_revision_pair(&self) -> (u64, u64) {
+        (self.bound_store_revision, self.bound_adapter_digest)
+    }
+
+    pub(crate) fn lookup_llm_prefix(
+        &mut self,
+        query: &LlmPrefixQuery,
+    ) -> Option<(usize, Vec<CachedKvLayer>)> {
+        self.llm_prefix_cache.lookup_best(query)
+    }
+
+    pub(crate) fn store_llm_prefix(&mut self, entry: CachedPrefixEntry) {
+        let evicted = self.llm_prefix_cache.insert(entry);
+        for dev in evicted {
+            let _ = self.backend.release_tensor(&dev);
+        }
+    }
+
+    pub fn clear_llm_prefix_cache(&mut self) {
+        let evicted = self.llm_prefix_cache.drain_all();
+        for dev in evicted {
+            let _ = self.backend.release_tensor(&dev);
+        }
     }
 
     pub fn create_state(&mut self, initial: DeviceTensorId) -> AuthorResult<StateSlotId> {
@@ -683,6 +762,7 @@ impl AuthorSession {
         let (rev, digest) = (store.revision(), store.adapter_digest());
         if !same || rev != self.bound_store_revision {
             self.plan_cache.clear();
+            self.clear_llm_prefix_cache();
         }
         if !same || rev != self.bound_store_revision || digest != self.bound_adapter_digest {
             self.reusable_cache.clear();
@@ -721,6 +801,7 @@ impl AuthorSession {
 
     /// Drain in-flight work and release ephemeral arena and staging buffers (also evicts pinned weights).
     pub fn drain_ephemeral(&mut self) {
+        self.clear_llm_prefix_cache();
         self.reusable_cache.clear();
         self.backend.drain_and_release_ephemeral();
     }
@@ -784,6 +865,7 @@ impl AuthorSession {
         let (compiled, cache_hit) = self.resolve_compiled(graph)?;
         let (exec_out, step_down) =
             OomStepDownRunner::run(&compiled.graph, &compiled.ladder, &mut self.backend, inputs)?;
+        self.record_plan_telemetry(&compiled, step_down.winning_mode);
         let st = self.backend.stats();
         let receipt = ExecReceipt {
             graph_fingerprint: compiled.graph.fingerprint,
@@ -817,6 +899,7 @@ impl AuthorSession {
             inputs,
             output_bindings,
         )?;
+        self.record_plan_telemetry(&compiled, step_down.winning_mode);
         let st = self.backend.stats();
         let receipt = ExecReceipt {
             graph_fingerprint: compiled.graph.fingerprint,
@@ -829,6 +912,12 @@ impl AuthorSession {
             step_down,
         };
         Ok((bound_out, receipt))
+    }
+}
+
+impl Drop for AuthorSession {
+    fn drop(&mut self) {
+        self.clear_llm_prefix_cache();
     }
 }
 

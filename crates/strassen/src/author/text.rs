@@ -1,8 +1,9 @@
-//! Structured role-scoped text & multimodal conditioning (`TextEncode<'a>`, `Encoded<'r>`,
-//! `TextMeta`, `TextEncoderRole`) (`API-REVISION.md` A10, `cr-444` Spec #2).
+//! Structured role-scoped text & multimodal conditioning (`Tap`, `Taps`, `TextEncode<'a>`,
+//! `Encoded<'r>`, `TextMeta`, `TextEncoderRole`) (`API-REVISION.md` A10, `f0fb08ccc` §4).
 //!
-//! Preserves exact ordered reference handles, attention masks, image-position spans/masks,
-//! pooled outputs, and multi-layer hidden states. Strictly `#![forbid(unsafe_code)]`.
+//! Preserves linked `&'static Lm` models, ordered multimodal `Media` inputs, mixed ordered `Taps`,
+//! attention masks, image-position spans/masks, pooled outputs, and multi-layer hidden states.
+//! Strictly `#![forbid(unsafe_code)]`.
 
 #![forbid(unsafe_code)]
 
@@ -11,7 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::author::facade::Tensor;
 use crate::author::host_tensor::HostTensor;
-use crate::author::media::{ArtifactStore, Image};
+use crate::author::llm::{Lm, Media};
+use crate::author::media::ArtifactStore;
 use crate::author::net::AuthorResult;
 
 /// Chat / prompt template convention for [`TextEncode`] (`API-REVISION.md` A10).
@@ -34,14 +36,65 @@ pub enum LayerPack {
     Interleaved,
 }
 
-/// Requested hidden-state extraction taps (`API-REVISION.md` A10).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Taps {
-    Final,
-    FinalNorm,
+/// One upstream hidden-state tap site (`f0fb08ccc` §4).
+///
+/// Uses zero-based block indices (`BlockOut(i)` = upstream `l_out` at `i`, `AfterMedia(i)` =
+/// post-DeepStack output at `i`, `PreFinalNorm` = input of final norm, `FinalNorm` = output of
+/// final norm, `Named(name, layer)` = explicit upstream `ops.tap` site).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Tap {
+    Embedding,
+    BlockOut(u32),
+    AfterMedia(u32),
     PreFinalNorm,
-    Layers { ids: Vec<i32>, pack: LayerPack },
+    FinalNorm,
+    Named(&'static str, Option<u32>),
+}
+
+/// Nonempty, ordered, mixed hidden-state tap selection & packing rule (`f0fb08ccc` §4).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Taps {
+    pub ordered: Vec<Tap>,
+    pub pack: LayerPack,
+}
+
+impl Taps {
+    /// Construct an ordered mixed tap list with explicit packing rule.
+    pub fn new(ordered: Vec<Tap>, pack: LayerPack) -> Self {
+        Self { ordered, pack }
+    }
+
+    /// Select a single tap site.
+    pub fn single(tap: Tap) -> Self {
+        Self {
+            ordered: vec![tap],
+            pack: LayerPack::Concat,
+        }
+    }
+
+    /// Select only [`Tap::FinalNorm`].
+    pub fn final_norm() -> Self {
+        Self::single(Tap::FinalNorm)
+    }
+
+    /// Select only [`Tap::PreFinalNorm`].
+    pub fn pre_final_norm() -> Self {
+        Self::single(Tap::PreFinalNorm)
+    }
+
+    /// Select an ordered list of zero-based block outputs (`Tap::BlockOut(i)`).
+    pub fn layers(ids: impl IntoIterator<Item = u32>, pack: LayerPack) -> Self {
+        Self {
+            ordered: ids.into_iter().map(Tap::BlockOut).collect(),
+            pack,
+        }
+    }
+}
+
+impl Default for Taps {
+    fn default() -> Self {
+        Self::final_norm()
+    }
 }
 
 /// Special-token tokenization flags (`API-REVISION.md` A10).
@@ -70,11 +123,12 @@ pub enum Overflow {
 }
 
 /// Package-declared text/multimodal encoding specification passed to
-/// `req.encode_text(role, &spec)` (`API-REVISION.md` A10, `cr-444` Spec #2).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `req.encode_text(role, &spec)` (`f0fb08ccc` §4, `cr-445`).
+#[derive(Debug, Clone, PartialEq)]
 pub struct TextEncode<'a> {
+    pub model: &'static Lm,
     pub text: &'a str,
-    pub images: &'a [Image],
+    pub media: &'a [Media],
     pub template: Template<'a>,
     pub taps: Taps,
     pub special: SpecialTokens,
@@ -85,16 +139,17 @@ pub struct TextEncode<'a> {
 }
 
 impl<'a> TextEncode<'a> {
-    /// Construct a chat-templated encoding request with default taps and no reference images.
-    pub const fn chat(text: &'a str) -> Self {
+    /// Construct a chat-templated encoding request with default `FinalNorm` tap and no media.
+    pub fn chat(model: &'static Lm, text: &'a str) -> Self {
         Self {
+            model,
             text,
-            images: &[],
+            media: &[],
             template: Template::Chat {
                 system: None,
                 drop_system: false,
             },
-            taps: Taps::Final,
+            taps: Taps::final_norm(),
             special: SpecialTokens {
                 add_special: true,
                 parse_special: false,
@@ -107,12 +162,13 @@ impl<'a> TextEncode<'a> {
     }
 
     /// Construct a raw (non-chat-templated) encoding request.
-    pub const fn raw(text: &'a str) -> Self {
+    pub fn raw(model: &'static Lm, text: &'a str) -> Self {
         Self {
+            model,
             text,
-            images: &[],
+            media: &[],
             template: Template::Raw,
-            taps: Taps::Final,
+            taps: Taps::final_norm(),
             special: SpecialTokens {
                 add_special: true,
                 parse_special: false,
@@ -124,12 +180,12 @@ impl<'a> TextEncode<'a> {
         }
     }
 
-    pub const fn with_images(mut self, images: &'a [Image]) -> Self {
-        self.images = images;
+    pub fn with_media(mut self, media: &'a [Media]) -> Self {
+        self.media = media;
         self
     }
 
-    pub const fn with_system(mut self, system: &'a str, drop_system: bool) -> Self {
+    pub fn with_system(mut self, system: &'a str, drop_system: bool) -> Self {
         self.template = Template::Chat {
             system: Some(system),
             drop_system,
@@ -142,7 +198,7 @@ impl<'a> TextEncode<'a> {
         self
     }
 
-    pub const fn with_special(mut self, add_special: bool, parse_special: bool) -> Self {
+    pub fn with_special(mut self, add_special: bool, parse_special: bool) -> Self {
         self.special = SpecialTokens {
             add_special,
             parse_special,
@@ -150,50 +206,55 @@ impl<'a> TextEncode<'a> {
         self
     }
 
-    pub const fn with_drop_prefix(mut self, drop_prefix: u32) -> Self {
+    pub fn with_drop_prefix(mut self, drop_prefix: u32) -> Self {
         self.drop_prefix = drop_prefix;
         self
     }
 
-    pub const fn with_pad_to(mut self, pad_to: u32) -> Self {
+    pub fn with_pad_to(mut self, pad_to: u32) -> Self {
         self.pad_to = Some(pad_to);
         self
     }
 
-    pub const fn with_max_tokens(mut self, max_tokens: u32) -> Self {
+    pub fn with_max_tokens(mut self, max_tokens: u32) -> Self {
         self.max_tokens = Some(max_tokens);
         self
     }
 
-    pub const fn with_overflow(mut self, overflow: Overflow) -> Self {
+    pub fn with_overflow(mut self, overflow: Overflow) -> Self {
         self.overflow = overflow;
         self
     }
 
-    /// Exact ordered content digests of all attached reference images.
-    /// Swapping `images[0]` and `images[1]` changes both `reference_digests()` and
+    /// Exact ordered content digests of all attached reference media items.
+    /// Swapping `media[0]` and `media[1]` changes both `reference_digests()` and
     /// `conditioning_digest(...)` (`cr-444` Spec #2).
     pub fn reference_digests(&self) -> Vec<[u8; 32]> {
-        self.images.iter().map(Image::content_digest).collect()
+        self.media.iter().map(Media::content_digest).collect()
     }
 
-    /// Canonical SHA-256 conditioning cache key over role, backend identity, text, ordered
-    /// references, template, taps, special tokens, padding, and overflow policy.
+    /// Canonical SHA-256 conditioning cache key over role, model identity, backend identity, text,
+    /// ordered media, template, ordered taps, special tokens, padding, and overflow policy.
     pub fn conditioning_digest(&self, role: &str, backend_id: &str) -> [u8; 32] {
         let mut h = Sha256::new();
-        h.update(b"strassen.text_encode/1:");
+        h.update(b"strassen.text_encode/2:");
+        h.update(&(self.model.semantic_id() as u64).to_le_bytes());
         h.update(&(role.len() as u64).to_le_bytes());
         h.update(role.as_bytes());
         h.update(&(backend_id.len() as u64).to_le_bytes());
         h.update(backend_id.as_bytes());
         h.update(&(self.text.len() as u64).to_le_bytes());
         h.update(self.text.as_bytes());
-        h.update(&(self.images.len() as u64).to_le_bytes());
-        for (idx, img) in self.images.iter().enumerate() {
+        h.update(&(self.media.len() as u64).to_le_bytes());
+        for (idx, item) in self.media.iter().enumerate() {
             h.update(&(idx as u64).to_le_bytes());
-            h.update(&img.content_digest());
-            h.update(&img.width().to_le_bytes());
-            h.update(&img.height().to_le_bytes());
+            let kind_tag: u8 = match item {
+                Media::Image(_) => 0,
+                Media::Video { .. } => 1,
+                Media::Audio(_) => 2,
+            };
+            h.update(&[kind_tag]);
+            h.update(&item.content_digest());
         }
         match self.template {
             Template::Raw => h.update(&[0u8]),
@@ -210,15 +271,32 @@ impl<'a> TextEncode<'a> {
                 }
             }
         }
-        match &self.taps {
-            Taps::Final => h.update(&[0u8]),
-            Taps::FinalNorm => h.update(&[1u8]),
-            Taps::PreFinalNorm => h.update(&[2u8]),
-            Taps::Layers { ids, pack } => {
-                h.update(&[3u8, *pack as u8]);
-                h.update(&(ids.len() as u64).to_le_bytes());
-                for &id in ids {
-                    h.update(&id.to_le_bytes());
+        h.update(&[self.taps.pack as u8]);
+        h.update(&(self.taps.ordered.len() as u64).to_le_bytes());
+        for tap in &self.taps.ordered {
+            match tap {
+                Tap::Embedding => h.update(&[0u8]),
+                Tap::BlockOut(i) => {
+                    h.update(&[1u8]);
+                    h.update(&i.to_le_bytes());
+                }
+                Tap::AfterMedia(i) => {
+                    h.update(&[2u8]);
+                    h.update(&i.to_le_bytes());
+                }
+                Tap::PreFinalNorm => h.update(&[3u8]),
+                Tap::FinalNorm => h.update(&[4u8]),
+                Tap::Named(name, layer) => {
+                    h.update(&[5u8]);
+                    h.update(&(name.len() as u64).to_le_bytes());
+                    h.update(name.as_bytes());
+                    match layer {
+                        Some(l) => {
+                            h.update(&[1u8]);
+                            h.update(&l.to_le_bytes());
+                        }
+                        None => h.update(&[0u8]),
+                    }
                 }
             }
         }
@@ -321,13 +399,16 @@ pub struct EncodedHostOutput {
     pub meta: TextMeta,
 }
 
-/// Host-side role-bound text/multimodal encoder service backing `Request::encode_text` &
-/// `Request::encode_texts` (NEVER exported in `strassen::prelude`).
+/// Host-side role-bound text/multimodal encoder test-double seam backing legacy mock tests in
+/// `SessionRequestHost` (NEVER exported in `strassen::prelude`).
+///
+/// Real native LLM encoders execute directly on device through `TextEncode::model` on the active
+/// `Request<'r>` / `AuthorSession` without implementing this trait.
 pub trait TextEncoderRole: Send + Sync {
-    /// Canonical backend identity included in conditioning cache keys & receipts (e.g. `"cozy-llama"`, `"strassen-llm"`).
+    /// Canonical backend identity included in conditioning cache keys & receipts.
     fn backend_id(&self) -> &str;
 
-    /// Encode a single prompt + ordered reference handles into structured host tensors & metadata.
+    /// Encode a single prompt + ordered media handles into structured host tensors & metadata.
     fn encode(
         &self,
         role: &str,

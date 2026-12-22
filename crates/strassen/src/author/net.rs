@@ -17,6 +17,7 @@ use std::marker::PhantomData;
 
 use serde::{Deserialize, Serialize};
 
+use crate::author::needs::SlotConfig;
 use crate::exec::check::CheckError;
 use crate::exec::executor::ExecError;
 use crate::exec::graph::{
@@ -424,6 +425,7 @@ struct RecordInner {
     builder: GraphBuilder,
     value_descs: Vec<TensorDesc>,
     partitioned: BTreeMap<ValId, PartitionInfo>,
+    taps: Vec<(&'static str, Option<usize>, ValId)>,
     recorded_seqs: Vec<RecordedSeq>,
     next_anon_op: usize,
 }
@@ -436,6 +438,7 @@ impl RecordInner {
             builder,
             value_descs: Vec::new(),
             partitioned: BTreeMap::new(),
+            taps: Vec::new(),
             recorded_seqs: Vec::new(),
             next_anon_op: 0,
         }
@@ -448,6 +451,9 @@ trait RecordSink {
     fn resolve_weight(&self, slot: &str, key: &str) -> AuthorResult<WeightMeta>;
     fn contains_weight(&self, slot: &str, key: &str) -> bool;
     fn has_slot(&self, slot: &str) -> bool;
+    fn slot_config_json(&self, slot: &str) -> AuthorResult<serde_json::Value>;
+    fn record_tap(&self, name: &'static str, layer: Option<usize>, id: ValId);
+    fn recorded_taps(&self) -> Vec<(&'static str, Option<usize>, ValId)>;
     fn value_desc(&self, id: ValId) -> AuthorResult<TensorDesc>;
     fn value_partition(&self, id: ValId) -> Option<PartitionInfo>;
     fn mark_partition(&self, id: ValId, info: PartitionInfo);
@@ -480,6 +486,7 @@ trait RecordSink {
 
 struct RecordState<'r> {
     resolver: &'r dyn WeightResolver,
+    slot_configs: Option<&'r BTreeMap<String, serde_json::Value>>,
     inner: RefCell<RecordInner>,
 }
 
@@ -494,6 +501,23 @@ impl RecordSink for RecordState<'_> {
 
     fn has_slot(&self, slot: &str) -> bool {
         self.resolver.has_slot(slot)
+    }
+
+    fn slot_config_json(&self, slot: &str) -> AuthorResult<serde_json::Value> {
+        self.slot_configs
+            .and_then(|m| m.get(slot))
+            .cloned()
+            .ok_or_else(|| AuthorError::UnknownSlot {
+                slot: slot.to_owned(),
+            })
+    }
+
+    fn record_tap(&self, name: &'static str, layer: Option<usize>, id: ValId) {
+        self.inner.borrow_mut().taps.push((name, layer, id));
+    }
+
+    fn recorded_taps(&self) -> Vec<(&'static str, Option<usize>, ValId)> {
+        self.inner.borrow().taps.clone()
     }
 
     fn value_desc(&self, id: ValId) -> AuthorResult<TensorDesc> {
@@ -804,8 +828,25 @@ impl<'p> Net<'p> {
     where
         F: for<'a> FnOnce(&Net<'a>, &[Value<'a>]) -> AuthorResult<Vec<Value<'a>>>,
     {
+        Self::record_multi_with_context(default_slot, ulysses_rank, input_descs, resolver, None, f)
+    }
+
+    /// Record a multi-output `forward(net, inputs)` with explicit slot, Ulysses rank topology,
+    /// and validated per-slot JSON configurations (`Ops::config::<C>()`).
+    pub(crate) fn record_multi_with_context<F>(
+        default_slot: impl Into<String>,
+        ulysses_rank: UlyssesRankConfig,
+        input_descs: &[(&str, TensorDesc)],
+        resolver: &dyn WeightResolver,
+        slot_configs: Option<&BTreeMap<String, serde_json::Value>>,
+        f: F,
+    ) -> AuthorResult<OpGraph>
+    where
+        F: for<'a> FnOnce(&Net<'a>, &[Value<'a>]) -> AuthorResult<Vec<Value<'a>>>,
+    {
         let state = RecordState {
             resolver,
+            slot_configs,
             inner: RefCell::new(RecordInner::new(ulysses_rank)),
         };
 
@@ -924,6 +965,30 @@ impl<'p> Net<'p> {
     #[inline]
     pub fn active_adapter_subset(&self) -> Option<&[String]> {
         self.adapter_subset.as_deref()
+    }
+
+    /// Read the scoped role's validated typed configuration (`SlotConfig`) during recording.
+    pub fn config<C: SlotConfig>(&self) -> AuthorResult<C> {
+        let raw = self.sink.slot_config_json(&self.slot)?;
+        serde_json::from_value(raw).map_err(|e| AuthorError::InvalidOp {
+            op: "Ops::config".into(),
+            detail: format!("slot '{}' config decode failed: {e}", self.slot),
+        })
+    }
+
+    /// Register a named upstream tap site (live only when selected by caller `Taps`).
+    pub fn tap_layer(&self, name: &'static str, layer: Option<usize>, v: Value<'p>) -> Value<'p> {
+        self.sink.record_tap(name, layer, v.id);
+        v
+    }
+
+    /// Inspect all taps recorded so far in this recording.
+    pub(crate) fn recorded_taps(&self) -> Vec<(&'static str, Option<usize>, Value<'p>)> {
+        self.sink
+            .recorded_taps()
+            .into_iter()
+            .map(|(n, l, id)| (n, l, self.wrap_val(id)))
+            .collect()
     }
 
     /// Return a child [`Net`] with `name` appended to the dot-separated key prefix.
@@ -3559,7 +3624,8 @@ impl<'p> Net<'p> {
         if self.sink.value_partition(x.id).is_some() {
             return Err(AuthorError::InvalidOp {
                 op: op_name,
-                detail: "value is already sequence-partitioned; call gather_sequence first".to_owned(),
+                detail: "value is already sequence-partitioned; call gather_sequence first"
+                    .to_owned(),
             });
         }
         let rank_cfg = self.sink.ulysses_rank();
@@ -3736,6 +3802,297 @@ impl<'p> Net<'p> {
         Ok(self.wrap_val(outs[0]))
     }
 
+    /// Logical embedding lookup `table[ids]` (`cr-445`).
+    pub fn embedding(&self, table: &str, ids: Value<'p>) -> AuthorResult<Value<'p>> {
+        let ids_desc = self.desc(ids)?;
+        let op_name = self.scoped_op_name(table);
+        if !matches!(ids_desc.dtype, DType::I32 | DType::I64) {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!("embedding ids must be I32 or I64, got {}", ids_desc.dtype),
+            });
+        }
+        let weight_key = {
+            let suffixed = format!("{table}.weight");
+            if self.has_weight(&suffixed) {
+                suffixed
+            } else if self.has_weight(table) {
+                table.to_owned()
+            } else {
+                suffixed
+            }
+        };
+        let full = self.full_key(&weight_key);
+        let meta = self.sink.resolve_weight(&self.slot, &full)?;
+        let shape = meta
+            .shape
+            .as_deref()
+            .ok_or_else(|| AuthorError::InvalidShape {
+                op: op_name.clone(),
+                detail: format!("embedding weight '{full}' missing shape metadata"),
+            })?;
+        if shape.len() != 2 || shape[0] == 0 || shape[1] == 0 {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!("embedding weight '{full}' must be 2D [vocab, dim], got {shape:?}"),
+            });
+        }
+        let (vocab_size, embed_dim) = (shape[0], shape[1]);
+        let weight = WeightRef::new(self.slot.clone(), full, meta.bytes, meta.encoding);
+        let out_dtype = match meta.encoding {
+            WeightEncoding::F32 => DType::F32,
+            WeightEncoding::F16 => DType::Fp16,
+            WeightEncoding::Bf16
+            | WeightEncoding::Int8
+            | WeightEncoding::Fp8
+            | WeightEncoding::NvFp4
+            | WeightEncoding::GgmlQ8_0
+            | WeightEncoding::GgmlQ4K => DType::Bf16,
+        };
+        let mut out_shape = ids_desc.shape.clone();
+        out_shape.push(embed_dim);
+        let out_desc = TensorDesc::contiguous(out_shape, out_dtype);
+        let prec = self
+            .precision
+            .unwrap_or_else(|| PrecisionReq::for_weight_encoding(meta.encoding));
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::Embedding {
+                vocab_size,
+                embed_dim,
+                weight,
+            },
+            vec![ids.id],
+            vec![(format!("{op_name}.out"), out_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// Indexed row gather along `axis` (`inputs = [x, indices]`, `cr-445`).
+    pub fn gather_rows(
+        &self,
+        x: Value<'p>,
+        indices: Value<'p>,
+        axis: usize,
+    ) -> AuthorResult<Value<'p>> {
+        let x_desc = self.desc(x)?;
+        let idx_desc = self.desc(indices)?;
+        let op_name = self.anon_op_name("gather_rows");
+        if axis >= x_desc.shape.len() {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!(
+                    "gather_rows axis {axis} out of bounds for {:?}",
+                    x_desc.shape
+                ),
+            });
+        }
+        if idx_desc.shape.len() != 1 || !matches!(idx_desc.dtype, DType::I32 | DType::I64) {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!(
+                    "gather_rows indices must be 1D I32/I64, got {:?} {}",
+                    idx_desc.shape, idx_desc.dtype
+                ),
+            });
+        }
+        let mut out_shape = x_desc.shape.clone();
+        out_shape[axis] = idx_desc.shape[0];
+        let out_desc = TensorDesc::new(out_shape, x_desc.dtype, x_desc.layout);
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::GatherRows { axis },
+            vec![x.id, indices.id],
+            vec![(format!("{op_name}.out"), out_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// Position-indexed RoPE / NeoX / M-RoPE (`inputs = [x, pos]`, `cr-445`).
+    pub fn rope_pos_sections(
+        &self,
+        x: Value<'p>,
+        pos: Value<'p>,
+        rot_dim: usize,
+        interleaved: bool,
+        theta: f32,
+        sections: [i32; 4],
+    ) -> AuthorResult<Value<'p>> {
+        let x_desc = self.desc(x)?;
+        let pos_desc = self.desc(pos)?;
+        let op_name = self.anon_op_name("rope_pos");
+        if x_desc.shape.len() != 4 {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!("rope_pos requires 4D [B, S, H, D], got {:?}", x_desc.shape),
+            });
+        }
+        let seq = x_desc.shape[1];
+        let head_dim = x_desc.shape[3];
+        if rot_dim == 0 || rot_dim > head_dim || !rot_dim.is_multiple_of(2) {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!("rope_pos invalid rot_dim={rot_dim} for head_dim={head_dim}"),
+            });
+        }
+        if pos_desc.dtype != DType::I32 || (pos_desc.shape != [seq] && pos_desc.shape != [4, seq]) {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!(
+                    "rope_pos pos must be I32 [{seq}] or [4, {seq}], got {:?} {}",
+                    pos_desc.shape, pos_desc.dtype
+                ),
+            });
+        }
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::RopePos {
+                head_dim,
+                rot_dim,
+                interleaved,
+                theta: CanonicalF32::new(theta),
+                sections,
+            },
+            vec![x.id, pos.id],
+            vec![(format!("{op_name}.out"), x_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// Cached / variable-length causal or sliding-window attention (`cr-445`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn kv_attention(
+        &self,
+        name: &str,
+        q: Value<'p>,
+        k_new: Option<Value<'p>>,
+        v_new: Option<Value<'p>>,
+        k_prefix: Option<Value<'p>>,
+        v_prefix: Option<Value<'p>>,
+        prefix_len: Option<Value<'p>>,
+        valid_q_len: Value<'p>,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        mask: crate::exec::graph::AttentionMask,
+        scale: Option<CanonicalF32>,
+        sliding_window: Option<u32>,
+        precision_override: Option<PrecisionReq>,
+    ) -> AuthorResult<Value<'p>> {
+        let q_desc = self.desc(q)?;
+        let op_name = self.scoped_op_name(name);
+        if q_desc.shape.len() != 4 || q_desc.shape[2] != heads || q_desc.shape[3] != head_dim {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!(
+                    "kv_attention q {:?} disagrees with heads={heads}, head_dim={head_dim}",
+                    q_desc.shape
+                ),
+            });
+        }
+        if kv_heads == 0 || !heads.is_multiple_of(kv_heads) {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!("kv_attention heads={heads} not divisible by kv_heads={kv_heads}"),
+            });
+        }
+        let has_new_kv = k_new.is_some() && v_new.is_some();
+        let has_prefix = k_prefix.is_some() && v_prefix.is_some();
+        if k_new.is_some() != v_new.is_some()
+            || k_prefix.is_some() != v_prefix.is_some()
+            || (!has_new_kv && !has_prefix)
+        {
+            return Err(AuthorError::InvalidOp {
+                op: op_name,
+                detail: "kv_attention requires valid (k, v) pairs for new and/or prefix KV".into(),
+            });
+        }
+        let mut inputs = vec![q.id];
+        if let (Some(kn), Some(vn)) = (k_new, v_new) {
+            let kn_d = self.desc(kn)?;
+            let vn_d = self.desc(vn)?;
+            if kn_d.shape.len() != 4
+                || kn_d.shape[2] != kv_heads
+                || kn_d.shape[3] != head_dim
+                || vn_d.shape != kn_d.shape
+                || kn_d.dtype != q_desc.dtype
+                || vn_d.dtype != q_desc.dtype
+            {
+                return Err(AuthorError::InvalidShape {
+                    op: op_name,
+                    detail: format!(
+                        "kv_attention new KV {:?}/{:?} incompatible with q {:?}",
+                        kn_d.shape, vn_d.shape, q_desc.shape
+                    ),
+                });
+            }
+            inputs.push(kn.id);
+            inputs.push(vn.id);
+        }
+        if let (Some(kp), Some(vp)) = (k_prefix, v_prefix) {
+            let kp_d = self.desc(kp)?;
+            let vp_d = self.desc(vp)?;
+            if kp_d.shape.len() != 4
+                || kp_d.shape[2] != kv_heads
+                || kp_d.shape[3] != head_dim
+                || vp_d.shape != kp_d.shape
+                || kp_d.dtype != q_desc.dtype
+                || vp_d.dtype != q_desc.dtype
+            {
+                return Err(AuthorError::InvalidShape {
+                    op: op_name,
+                    detail: format!(
+                        "kv_attention prefix KV {:?}/{:?} incompatible with q {:?}",
+                        kp_d.shape, vp_d.shape, q_desc.shape
+                    ),
+                });
+            }
+            let pl = prefix_len.ok_or_else(|| AuthorError::InvalidOp {
+                op: op_name.clone(),
+                detail: "kv_attention with prefix KV requires prefix_len scalar".into(),
+            })?;
+            inputs.push(kp.id);
+            inputs.push(vp.id);
+            inputs.push(pl.id);
+        }
+        inputs.push(valid_q_len.id);
+
+        let base_prec = precision_override
+            .or(self.precision)
+            .unwrap_or_else(PrecisionReq::exact_dense);
+        let prec = base_prec.with_sparsity(mask.required_sparsity().mask());
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::KvAttention {
+                heads,
+                kv_heads,
+                head_dim,
+                mask,
+                scale,
+                sliding_window,
+                has_prefix,
+                has_new_kv,
+            },
+            inputs,
+            vec![(format!("{op_name}.out"), q_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
     /// Sinusoidal timestep embedding (`review-5400-delta` §4 #10, spec §1 `TimeEmbed::FLUX`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn timestep_embedding(
@@ -3877,11 +4234,7 @@ impl<'p> Net<'p> {
             expert_weights.push(resolve_expert(&prefix)?);
         }
         let mut shared_weights = Vec::with_capacity(m.shared);
-        let shared_base = m
-            .keys
-            .shared_prefix
-            .as_deref()
-            .unwrap_or("shared_experts");
+        let shared_base = m.keys.shared_prefix.as_deref().unwrap_or("shared_experts");
         for s in 0..m.shared {
             let prefix = if m.shared == 1
                 && !scoped.has_weight(&format!("{shared_base}.0.{}.weight", m.keys.up_proj))
@@ -4115,10 +4468,7 @@ fn validate_mod_shape_and_dtype(
         if p.shape.last() != Some(&dim) {
             return Err(AuthorError::InvalidShape {
                 op: op_name.to_owned(),
-                detail: format!(
-                    "modulate {label} trailing dim {:?} != {dim}",
-                    p.shape
-                ),
+                detail: format!("modulate {label} trailing dim {:?} != {dim}", p.shape),
             });
         }
         let p_rows = p.numel()? / dim.max(1);

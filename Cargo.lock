@@ -4416,6 +4416,19 @@ name = "strassen-kernels-codegen"
 version = "0.1.0"
 
 [[package]]
+name = "strassen-llm"
+version = "0.30.0-dev"
+dependencies = [
+ "serde",
+ "serde_json",
+ "strassen",
+ "strassen-kernels",
+ "tempfile",
+ "tensorfs",
+ "varena",
+]
+
+[[package]]
 name = "strassen-media"
 version = "0.30.0-dev"
 dependencies = [
