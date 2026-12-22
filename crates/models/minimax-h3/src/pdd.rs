@@ -407,15 +407,26 @@ impl AdalnTableLayout {
                 "model modulation tables refuse non-finite timestep {timestep}"
             )));
         }
-        self.timestep_to_row
-            .get(&f32_canonical_bits(timestep))
-            .copied()
-            .ok_or_else(|| {
-                MinimaxH3Error::Schedule(format!(
-                    "model modulation tables do not cover requested timestep {timestep} ({})",
-                    format_f32_hex(timestep).unwrap_or_default()
-                ))
-            })
+        if let Some(&idx) = self.timestep_to_row.get(&f32_canonical_bits(timestep)) {
+            return Ok(idx);
+        }
+        // PyTorch-baked `adaln-pruned` checkpoints (e.g. `minimaxai/minimax-h3@1.0.0-rc.8` int8
+        // 25/30/40/50-step schedules) can differ from Rust `1.0_f32 - sigma` by up to ~1.8e-7
+        // (1-3 ULPs of `sigma` near 1.0) while genuinely uncovered step counts sit >= 1e-3 away.
+        const ADALN_TIMESTEP_ROUNDING_TOL: f32 = 1e-6;
+        let mut best: Option<(f32, usize)> = None;
+        for (idx, &t) in self.timesteps.iter().enumerate() {
+            let diff = (t - timestep).abs();
+            if diff <= ADALN_TIMESTEP_ROUNDING_TOL && best.is_none_or(|(b_diff, _)| diff < b_diff) {
+                best = Some((diff, idx));
+            }
+        }
+        best.map(|(_, idx)| idx).ok_or_else(|| {
+            MinimaxH3Error::Schedule(format!(
+                "model modulation tables do not cover requested timestep {timestep} ({})",
+                format_f32_hex(timestep).unwrap_or_default()
+            ))
+        })
     }
 
     pub fn lookup_block_row(&self, timestep: f32, token_tag: u8) -> Result<usize> {
@@ -424,13 +435,40 @@ impl AdalnTableLayout {
                 "packed rows contain modality tag {token_tag} outside canonical 0/1/2 set"
             )));
         }
-        let t_row = self.lookup_timestep_row(timestep)?;
-        self.table_index[t_row][usize::from(token_tag)].ok_or_else(|| {
-            MinimaxH3Error::Schedule(format!(
-                "model modulation tables do not cover (timestep={timestep}, modality={} [tag={token_tag}])",
-                MODALITIES[usize::from(token_tag)]
-            ))
-        })
+        if !timestep.is_finite() {
+            return Err(MinimaxH3Error::Schedule(format!(
+                "model modulation tables refuse non-finite timestep {timestep}"
+            )));
+        }
+        let tag_idx = usize::from(token_tag);
+        if let Some(&t_row) = self.timestep_to_row.get(&f32_canonical_bits(timestep))
+            && let Some(row) = self.table_index[t_row][tag_idx]
+        {
+            return Ok(row);
+        }
+        // Check nearest row within float32 `1.0 - sigma` rounding tolerance that covers `token_tag`
+        // (handles both 1-3 ULP schedule drift and split-ULP rows like `0x1.000000p-2` vs
+        // `0x1.000004p-2` where video/text and audio landed 5.96e-8 apart during offline baking).
+        const ADALN_TIMESTEP_ROUNDING_TOL: f32 = 1e-6;
+        let mut best: Option<(f32, usize)> = None;
+        for (t_row, &t) in self.timesteps.iter().enumerate() {
+            let diff = (t - timestep).abs();
+            if diff <= ADALN_TIMESTEP_ROUNDING_TOL
+                && let Some(row) = self.table_index[t_row][tag_idx]
+                && best.is_none_or(|(b_diff, _)| diff < b_diff)
+            {
+                best = Some((diff, row));
+            }
+        }
+        if let Some((_, row)) = best {
+            return Ok(row);
+        }
+        // Preserve exact distinction between missing timestep vs missing modality for callers.
+        let _ = self.lookup_timestep_row(timestep)?;
+        Err(MinimaxH3Error::Schedule(format!(
+            "model modulation tables do not cover (timestep={timestep}, modality={} [tag={token_tag}])",
+            MODALITIES[tag_idx]
+        )))
     }
 
     pub fn require_schedule(&self, video_timesteps: &[f32], audio_timesteps: &[f32]) -> Result<()> {
@@ -985,4 +1023,45 @@ pub fn pdd8_site_paths(config: &MinimaxH3Config) -> Vec<String> {
         }
     }
     sites
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaln_table_lookup_tolerates_f32_schedule_rounding_and_refuses_uncovered() {
+        // Reproduces the exact `minimaxai/minimax-h3@1.0.0-rc.8` int8 30-step mismatch where
+        // PyTorch-baked `adaln_tables` store `0x1.642c800000000p-4` while Rust `1.0 - sigma`
+        // produces `0x1.642ca00000000p-4` (diff = 1.192e-7), plus split-ULP `0.25` rows where
+        // `0x1.000004p-2` has video/text and `0x1.000000p-2` (`5.96e-8` away) has audio.
+        let t_ckpt = parse_f32_hex("0x1.642c800000000p-4").unwrap();
+        let t_rust = parse_f32_hex("0x1.642ca00000000p-4").unwrap();
+        let t_qtr_a = parse_f32_hex("0x1.0000000000000p-2").unwrap();
+        let t_qtr_vt = parse_f32_hex("0x1.0000040000000p-2").unwrap();
+
+        let layout = AdalnTableLayout::new(
+            vec![t_ckpt, t_qtr_a, t_qtr_vt],
+            vec![
+                (0, H3_VIDEO_TAG),
+                (0, H3_TEXT_TAG),
+                (1, H3_AUDIO_TAG),
+                (2, H3_VIDEO_TAG),
+                (2, H3_TEXT_TAG),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(layout.lookup_timestep_row(t_ckpt).unwrap(), 0);
+        assert_eq!(layout.lookup_timestep_row(t_rust).unwrap(), 0);
+        assert_eq!(layout.lookup_block_row(t_rust, H3_VIDEO_TAG).unwrap(), 0);
+        assert_eq!(layout.lookup_block_row(t_rust, H3_TEXT_TAG).unwrap(), 1);
+        // Split-ULP modality resolution: exact `t_qtr_vt` lacks audio, nearby `t_qtr_a` (5.96e-8) has it.
+        assert_eq!(layout.lookup_block_row(t_qtr_vt, H3_AUDIO_TAG).unwrap(), 2);
+        // Genuinely missing modality at `t_ckpt` still fails loudly.
+        assert!(layout.lookup_block_row(t_ckpt, H3_AUDIO_TAG).is_err());
+        // Genuinely uncovered timestep (e.g. 12-step schedule, >1e-3 away) still fails loudly.
+        assert!(layout.lookup_timestep_row(0.090_f32).is_err());
+        assert!(layout.lookup_block_row(0.090_f32, H3_VIDEO_TAG).is_err());
+    }
 }
