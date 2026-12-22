@@ -3515,13 +3515,13 @@ fn apply_grammar_mask(
                     // without emitting trailing prose after `}` / `]` / `"`.
                     let mut any_allowed = false;
                     let mut mask = vec![false; logits.len()];
-                    for id in [tok.eos_token_id(), tok.eot_token_id()].into_iter().flatten() {
-                        if let Some(slot) = mask.get_mut(id as usize) {
-                            *slot = true;
-                            any_allowed = true;
-                        }
+                    if let Some((_, id)) = tok.special_tokens().eos
+                        && let Some(slot) = mask.get_mut(id as usize)
+                    {
+                        *slot = true;
+                        any_allowed = true;
                     }
-                    for stop_tok in ["<|im_end|>", "<|endoftext|>", "<|eot_id|>"] {
+                    for stop_tok in ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "</s>"] {
                         if let Some(id) = tok.token_to_id(stop_tok)
                             && let Some(slot) = mask.get_mut(id as usize)
                         {
