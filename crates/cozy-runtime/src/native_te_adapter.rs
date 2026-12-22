@@ -615,12 +615,16 @@ fn resolve_te_hardware_budget(engine: &Engine, vram_cap_bytes: Option<u64>) -> H
 /// Stateless-per-request in-process text encoder powered by [`strassen_llm`] (`qwen3`,
 /// `qwen3_vl`, `qwen3_5`) executing inside `engine`'s `varena` pool via [`AuthorSession`] +
 /// [`LiveExecBackend`] (`cr-445`).
+///
+/// Field drop order is safety-critical: `_reclaim_guard` unregisters first, `session` drops next
+/// so all `DeviceBuf`s release while the CUDA context is live, and `engine` drops last.
 pub struct StrassenNativeTeService {
-    engine: Arc<Engine>,
+    _reclaim_guard: Option<varena::HookGuard>,
+    session: Arc<Mutex<AuthorSession>>,
     mounted: MountedNativeLlm,
     store: Arc<CheckpointWeightStore>,
-    session: Mutex<AuthorSession>,
     vram_cap_bytes: Option<u64>,
+    engine: Arc<Engine>,
 }
 
 impl std::fmt::Debug for StrassenNativeTeService {
@@ -686,13 +690,54 @@ impl StrassenNativeTeService {
         let spec = RequestSpec::new(1, OperationId::new("strassen-llm", "native-te"), budget);
         let mut session = AuthorSession::with_backend(backend, spec);
         session.rebind_weights(Arc::clone(&store));
+        let session = Arc::new(Mutex::new(session));
+
+        // Register a `HookPriority::WarmCache` reclaim hook on `varena::GpuMemoryManager` so any
+        // downstream DiT or VAE encountering VRAM pressure automatically evicts resident pinned
+        // TE weights (`DeviceBuf`s in `varena::PersistentPool`) before `varena` can ever OOM.
+        let reclaim_guard = if engine.is_cuda() {
+            let dev = engine.device_ordinal();
+            varena::GpuMemoryManager::get(dev).map(|mgr| {
+                let weak_sess = Arc::downgrade(&session);
+                let arch_name = mounted.arch.as_str();
+                mgr.register_hook(Arc::new(varena::FnReclaimHook::new(
+                    format!("gpu{dev}:native_te_{arch_name}"),
+                    varena::HookPriority::WarmCache,
+                    move |_| {
+                        let Some(sess_arc) = weak_sess.upgrade() else {
+                            return 0;
+                        };
+                        let Ok(mut sess) = sess_arc.try_lock() else {
+                            return 0;
+                        };
+                        let pinned_before = sess.backend().resident_pinned_bytes() as usize;
+                        let arena_before = sess.backend().allocated_arena_bytes();
+                        let before = pinned_before.saturating_add(arena_before);
+                        if before == 0 {
+                            return 0;
+                        }
+                        sess.drain_ephemeral();
+                        tracing::info!(
+                            device = dev,
+                            arch = arch_name,
+                            freed_mib = before / (1024 * 1024),
+                            "varena WarmCache hook evicted pinned native TE weights"
+                        );
+                        before
+                    },
+                )))
+            })
+        } else {
+            None
+        };
 
         Ok(Self {
-            engine,
+            _reclaim_guard: reclaim_guard,
+            session,
             mounted,
             store,
-            session: Mutex::new(session),
             vram_cap_bytes,
+            engine,
         })
     }
 
@@ -1130,11 +1175,14 @@ impl StrassenNativeTeService {
             return;
         };
         let free = total.saturating_sub(used);
-        // If TE weights are large relative to GPU VRAM (e.g. 25 GiB Qwen3-VL-32B or 16 GiB
-        // Qwen3-VL-8B on a 24–32 GiB GPU), or a VRAM cap is active, or free VRAM dropped below
-        // half of total GPU memory, unpin TE weights immediately so DiT + VAE never OOM!
+        // If TE weights are significant relative to GPU VRAM (e.g. 9+ GiB Qwen3-VL-8B or 25+ GiB
+        // Qwen3-VL-32B on a 24–32 GiB GPU), or a VRAM cap is active, or free VRAM dropped below
+        // half of total GPU memory, unpin TE weights immediately so DiT prefix-pinning and VAE
+        // decode get full VRAM headroom without thrashing or OOM! Smaller TEs remain warm for
+        // back-to-back CFG prompts and are still auto-evicted on demand by our `varena` WarmCache
+        // reclaim hook if any downstream DiT/VAE encounters VRAM pressure.
         let should_unpin_te = self.vram_cap_bytes.is_some()
-            || self.mounted.approx_weight_bytes > total / 3
+            || self.mounted.approx_weight_bytes > total / 5
             || free < total / 2;
         if should_unpin_te {
             let had_pinned = sess.backend().resident_pinned_weight_count();
