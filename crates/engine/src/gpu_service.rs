@@ -649,6 +649,7 @@ impl Member {
 struct StandaloneWorker {
     env: String,
     generation: String,
+    start: usize,
     degree: u32,
     lease_incarnation: u64,
     started: bool,
@@ -5548,6 +5549,7 @@ impl Pool {
         Ok(StandaloneWorker {
             env: plan.executor.clone(),
             generation: plan.generation.clone(),
+            start,
             degree,
             lease_incarnation,
             started: false,
