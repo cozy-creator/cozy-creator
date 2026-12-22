@@ -1057,7 +1057,8 @@ fn control_session_scratch_settled_on_error_and_cancel_keeping_pinned_weights() 
         let cancelled = with_request(&mut host, |req| {
             block_on(async {
                 let x = req.import(HostTensor::from_f32(&[1.0; 4], [1, 4])?).await?;
-                req.compute(&x, |ops, v| ops.linear("proj", v, 4)).await
+                let _ = req.compute(&x, |ops, v| ops.linear("proj", v, 4)).await?;
+                Ok::<(), AuthorError>(())
             })
         });
         assert!(matches!(cancelled, Err(AuthorError::Cancelled)));
