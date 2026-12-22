@@ -19,6 +19,7 @@
 pub mod child;
 pub mod contract;
 pub mod facade;
+pub mod gguf;
 pub mod host_tensor;
 pub mod llm;
 pub mod media;
@@ -48,6 +49,7 @@ pub use contract::{
     WeightContract, check_header_fit, check_lora_fit, default_quantizable,
     derive_weight_contract_from_graphs,
 };
+pub use gguf::{GgufMetadata, GgufMountOptions, GgufValue};
 pub use host_tensor::{
     HostTensor, checked_max_abs_diff_f32, checked_max_abs_diff_tensors, decode_graph_outputs,
     validate_graph_inputs, validate_graph_inputs_map,
