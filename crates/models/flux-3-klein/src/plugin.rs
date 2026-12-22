@@ -1190,7 +1190,7 @@ impl Flux3KleinPlugin {
                 req.output_format,
                 Some(img_seed),
                 Some(effective_prompt.clone()),
-                ImageTaps::None,
+                ImageTaps::Every,
             )?);
         }
 
