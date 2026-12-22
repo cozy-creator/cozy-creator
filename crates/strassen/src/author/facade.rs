@@ -28,6 +28,7 @@ use crate::author::sampler::{
     apply_guidance_f32,
 };
 use crate::author::session::AuthorSession;
+use crate::exec::dma_stage::{StagePrefetchPolicy, StagePrefetchQueue};
 use crate::exec::graph::{DType, Layout, OpGraph, TensorDesc, ValId};
 use crate::exec::tensor_store::{
     BoundOutputValue, DeviceTensorId, ExecInput, ExecOutputBinding, StateSlotId,
@@ -1487,6 +1488,7 @@ impl<'r> Request<'r> {
 type TextEncoderFn<'a> = Box<dyn FnMut(&Prompt) -> AuthorResult<HostTensor> + 'a>;
 type ImageEncoderFn<'a> = Box<dyn FnMut(&Image) -> AuthorResult<HostTensor> + 'a>;
 type ImageDecoderFn<'a> = Box<dyn FnMut(&HostTensor) -> AuthorResult<Image> + 'a>;
+type ProgressFn<'a> = Box<dyn FnMut(usize, usize, &str) + 'a>;
 
 struct StateBinding {
     slot_id: StateSlotId,
@@ -1511,6 +1513,8 @@ pub struct SessionRequestHost<'a> {
     text_encoder: Option<TextEncoderFn<'a>>,
     image_encoder: Option<ImageEncoderFn<'a>>,
     image_decoder: Option<ImageDecoderFn<'a>>,
+    progress_cb: Option<ProgressFn<'a>>,
+    encode_prefetch: Option<(StagePrefetchQueue, StagePrefetchPolicy)>,
 }
 
 impl<'a> SessionRequestHost<'a> {
@@ -1531,6 +1535,8 @@ impl<'a> SessionRequestHost<'a> {
             text_encoder: None,
             image_encoder: None,
             image_decoder: None,
+            progress_cb: None,
+            encode_prefetch: None,
         }
     }
 
@@ -1575,6 +1581,25 @@ impl<'a> SessionRequestHost<'a> {
 
     pub fn with_wait_permit(mut self, permit: Arc<dyn ChildWaitPermit>) -> Self {
         self.wait_permit = Some(permit);
+        self
+    }
+
+    pub fn with_progress_cb<F>(mut self, f: F) -> Self
+    where
+        F: FnMut(usize, usize, &str) + 'a,
+    {
+        self.progress_cb = Some(Box::new(f));
+        self
+    }
+
+    /// Attach a [`StagePrefetchQueue`] drained onto `copy_stream` via `PinnedDmaRing` when
+    /// `Request::encode_text` runs so upcoming DiT prefix weights overlap prompt encoding.
+    pub fn with_prefetch_on_encode(
+        mut self,
+        queue: StagePrefetchQueue,
+        policy: StagePrefetchPolicy,
+    ) -> Self {
+        self.encode_prefetch = Some((queue, policy));
         self
     }
 
@@ -1884,13 +1909,22 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn encode_text_hook(&mut self, prompt: &Prompt) -> AuthorResult<HandleRecord> {
-        let f = self
-            .text_encoder
-            .as_mut()
-            .ok_or_else(|| AuthorError::InvalidOp {
+        if self.text_encoder.is_none() {
+            return Err(AuthorError::InvalidOp {
                 op: "Request::encode_text".into(),
                 detail: "no text encoder slot bound on SessionRequestHost".into(),
-            })?;
+            });
+        }
+        if let Some((ref mut queue, policy)) = self.encode_prefetch
+            && !queue.is_empty()
+        {
+            let cancel = Arc::clone(&self.session.request_spec().cancel);
+            let _ = self
+                .session
+                .backend_mut()
+                .prefetch_pinned_weights(queue, policy, Some(cancel.as_ref()));
+        }
+        let f = self.text_encoder.as_mut().expect("checked above");
         let tensor = f(prompt)?;
         self.import_host_tensor(tensor)
     }
@@ -1917,5 +1951,11 @@ impl RequestHost for SessionRequestHost<'_> {
                 detail: "no image decoder slot bound on SessionRequestHost".into(),
             })?;
         f(&tensor)
+    }
+
+    fn on_progress(&mut self, step: usize, total: usize, message: &str) {
+        if let Some(cb) = self.progress_cb.as_mut() {
+            cb(step, total, message);
+        }
     }
 }

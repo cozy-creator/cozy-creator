@@ -26,6 +26,7 @@
 #![deny(unreachable_pub)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+pub mod audio_dsp;
 pub mod bigvgan;
 pub mod budgets;
 pub mod clip;
@@ -37,6 +38,7 @@ pub mod media;
 pub mod rope;
 pub mod vae;
 pub mod vision;
+pub mod vision_net;
 
 /// Crate-wide result alias unified with [`strassen::Result`].
 pub type Result<T> = strassen::Result<T>;

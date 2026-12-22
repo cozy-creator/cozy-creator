@@ -12,6 +12,7 @@
 //!   (`AutoencoderKLHunyuanVideo`, 248 tensors).
 //! - [`dcae`]: Apache/MIT `DC-AE-V` (`dc-ae-v-1.0-f32t4c32`, 340 tensors, `Hy-Nomas`).
 
+pub mod audio_net;
 pub mod autoencoder_kl;
 pub mod autoencoder_kl_net;
 pub mod dcae;
@@ -80,6 +81,10 @@ impl std::fmt::Debug for SharedFlux2VaeHandle {
     }
 }
 
+pub use audio_net::{
+    AudioCausalityAxis, AudioVaeNetConfig, AudioVaeNormKind, audio_latents_patchify,
+    audio_latents_unpatchify, audio_vae_decode, audio_vae_encode, audio_vae_encode_moments,
+};
 pub use autoencoder_kl::{
     DecodedFlux2Image, EncodedReferences, Flux2Vae, ReferencePrepPlan, VaeConfig, VaeDecoder,
     VaeDecoderModel, VaeEncoder, VaeEncoderModel, VaeExpectedTensor, VaeTileConfig, VaeVariant,

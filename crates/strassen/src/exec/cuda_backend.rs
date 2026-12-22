@@ -24,12 +24,14 @@ mod pinned;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "cuda")]
 use crate::exec::check::verify_schedule;
+use crate::exec::cost_profile::{CostProfileStore, GpuSkuKey, H2dTransferKind, RunCostTracker};
 #[cfg(feature = "cuda")]
 use crate::exec::cuda_bind::bind_cuda_plan;
 #[cfg(feature = "cuda")]
@@ -47,11 +49,10 @@ use crate::exec::tensor_store::{
     BoundExecOutput, DeviceTensorId, DeviceTensorStore, ExecInput, ExecOutputBinding, StateSlot,
     StateSlotId,
 };
-#[cfg(any(feature = "cuda", test))]
-use crate::exec::graph::GraphFingerprint;
 use crate::exec::graph::{
-    AttentionMask, DType, ElementwiseOp, GateMode, Layout, NodeId, NormKind, OpGraph, OpKind,
-    OpNode, SlotId, TensorDesc, ValId, WeightEncoding, WeightRef,
+    AttentionMask, DType, ElementwiseOp, GateMode, GraphFingerprint, Layout, NodeId, NormKind,
+    OpGraph, OpKind, OpNode, QUANT_PART_ALIGN, SlotId, TensorDesc, ValId, WeightEncoding,
+    WeightRef, staged_weights_bytes,
 };
 #[cfg(feature = "cuda")]
 use crate::exec::graphlets::{
@@ -61,7 +62,8 @@ use crate::exec::graphlets::{
 };
 use crate::exec::kernels::{ExecTarget, KernelChoice, PlanError};
 use crate::exec::planner::{
-    ArenaSlice, CompiledPlan, EventId, ResidencyMode, ScheduleOp, SlotRef, VmmHandleRole,
+    ArenaSlice, CompiledPlan, EventId, HardwareBudget, ResidencyMode, ScheduleOp, SlotRef,
+    VmmHandleRole,
 };
 use crate::exec::ulysses::UlyssesRankConfig;
 #[cfg(feature = "cuda")]
@@ -445,6 +447,7 @@ pub struct LiveExecBackend {
     cuda_state: Option<CudaExecState>,
     tensor_store: DeviceTensorStore,
     allocations_at_ready: u64,
+    cost_tracker: RunCostTracker,
     /// Optional one-shot mid-run OOM injection for deterministic step-down verification.
     pub inject_oom_once_at_node: Option<NodeId>,
     /// Optional one-shot unplanned-allocation injection (negative control).
@@ -499,6 +502,7 @@ impl LiveExecBackend {
             cuda_state,
             tensor_store: DeviceTensorStore::new(),
             allocations_at_ready: 0,
+            cost_tracker: RunCostTracker::default(),
             inject_oom_once_at_node: None,
             inject_unplanned_alloc_at_node: None,
             engine,
@@ -804,6 +808,35 @@ impl LiveExecBackend {
     #[inline]
     pub fn stats(&self) -> &LiveBackendStats {
         &self.stats
+    }
+
+    /// Latest EMA-smoothed sustained H2D bandwidth in GB/s (`[1.0, 128.0]`).
+    pub fn measured_h2d_gbps(&self) -> Option<f64> {
+        self.cost_tracker.measured_h2d_gbps()
+    }
+
+    /// Measured compute wall-clock duration in milliseconds for the most recently completed run.
+    pub fn last_run_compute_ms(&self) -> Option<f64> {
+        self.cost_tracker.last_run_compute_ms
+    }
+
+    /// Bind a persistent [`CostProfileStore`] + [`GpuSkuKey`] for automatic measured feedback.
+    pub fn apply_cost_profile(&mut self, sku: GpuSkuKey, store: Arc<Mutex<CostProfileStore>>) {
+        self.cost_tracker.bound = Some((sku, store));
+    }
+
+    /// Calibrate `base` with this backend's attached [`CostProfileStore`] and live measurements.
+    pub fn calibrate_budget(
+        &self,
+        fp: Option<GraphFingerprint>,
+        base: HardwareBudget,
+    ) -> HardwareBudget {
+        self.cost_tracker.calibrate(fp, base)
+    }
+
+    /// Atomically flush the attached [`CostProfileStore`] to disk (`Ok(())` when unbound/in-memory).
+    pub fn flush_cost_profile(&self) -> std::io::Result<()> {
+        self.cost_tracker.flush()
     }
 
     /// Publish a new source version. Rebind even the same provider after changing
@@ -1246,6 +1279,7 @@ impl LiveExecBackend {
             }
         }
 
+        let compute_t0 = Instant::now();
         if let Some(slot_idx) = replay_slot {
             let cuda = self
                 .engine
@@ -1372,11 +1406,13 @@ impl LiveExecBackend {
             }
         }
 
+        let compute_elapsed = compute_t0.elapsed();
         let allocs_after = self.allocations_since_ready();
         let unplanned = allocs_after.saturating_sub(allocs_before);
         if unplanned > 0 {
             return Err(ExecError::UnplannedAllocation { count: unplanned });
         }
+        self.cost_tracker.finish_run(Some(compute_elapsed));
 
         let (host_outputs, device_outputs, ordered_outputs) =
             export_bound_outputs(graph, plan, self, output_bindings, None, build_ordered)?;
@@ -1469,6 +1505,7 @@ impl LiveExecBackend {
                     }
                 },
                 ScheduleSegment::ComputeRun { seg_idx, start_op, end_op, capture_safe, used_ring_slots, used_pinned_keys } => {
+                    self.cost_tracker.mark_compute_start();
                     if !capture_safe || (end_op - start_op) < 2 {
                         self.run_schedule_compute_range(graph, plan, start_op, end_op)?;
                     } else {
@@ -1480,6 +1517,7 @@ impl LiveExecBackend {
 
         if !saw_terminal_join {
             self.engine.cuda_inner().and_then(|c| c.sync_compute_stream()).map_err(|e| map_strassen_err("cuda_graphlet_final_sync", 0, e))?;
+            self.cost_tracker.finish_run(None);
         }
         let unplanned = self.allocations_since_ready().saturating_sub(allocs_before);
         if unplanned > 0 {
@@ -1704,13 +1742,20 @@ fn ring_slot_reservations(plan: &CompiledPlan) -> Result<BTreeMap<SlotId, usize>
         }
     }
     for op in &plan.schedule {
-        if let ScheduleOp::WeightH2D { slot, bytes, .. } = op
-            && slots.get(&slot.slot).is_none_or(|&cap| *bytes > cap as u64)
+        if let ScheduleOp::WeightH2D {
+            slot,
+            weights,
+            bytes,
+            ..
+        } = op
         {
-            return Err(ExecError::Backend {
-                context: format!("weight transfer into {slot}"),
-                detail: format!("{bytes} B does not fit a RingSlot reservation"),
-            });
+            let needed = staged_weights_bytes(weights).unwrap_or(u64::MAX).max(*bytes);
+            if slots.get(&slot.slot).is_none_or(|&cap| needed > cap as u64) {
+                return Err(ExecError::Backend {
+                    context: format!("weight transfer into {slot}"),
+                    detail: format!("{needed} B (staged) does not fit a RingSlot reservation"),
+                });
+            }
         }
     }
     Ok(slots)
@@ -1766,6 +1811,84 @@ mod reservation_tests {
         plan.vmm_reservations
             .retain(|r| r.role != VmmHandleRole::ActivationArena);
         assert!(arena_reservation(&plan).is_err());
+    }
+
+    /// #5365 Must-Fix #1: a streamed 2 MiB block containing non-256B-aligned weights (128 B norm +
+    /// 2,097,024 B linear = exact 2,097,152 B payload) requires 2,097,280 B staged after 256 B
+    /// per-weight alignment. Planner must reserve 4 MiB for the RingSlot (while keeping
+    /// `bytes_moved_per_step` as raw payload bytes), and `prepare()` + `weight_h2d()` must execute
+    /// cleanly with zero `UnplannedAllocation`.
+    #[test]
+    fn streamed_2mib_block_with_non_256b_weights_reserves_aligned_ring_slot() {
+        const TWO_MIB: u64 = 2 * 1024 * 1024;
+        let mut r = MemoryWeightResolver::new();
+        for i in 0..3 {
+            // 64 BF16 elements = 128 B (not 256B-aligned).
+            r.insert_bf16("model", format!("blocks.{i}.norm.weight"), vec![64])
+                .unwrap();
+            // [16383, 64] BF16 = 2,097,024 B -> block payload = exact 2,097,152 B (2 MiB),
+            // staged = 256 + 2,097,024 = 2,097,280 B (> 2 MiB).
+            r.insert_bf16("model", format!("blocks.{i}.proj.weight"), vec![16383, 64])
+                .unwrap();
+        }
+        let x = TensorDesc::contiguous(vec![1, 64], DType::Bf16);
+        let g = Net::record(&[("x", x)], &r, |net, xs| {
+            let mut h = xs[0];
+            for i in 0..3 {
+                h = net.block(i, "blocks", |b| {
+                    let n = b.rms_norm_weighted("norm", h, 1e-6)?;
+                    let y = b.linear("proj", n, 16383)?;
+                    b.slice(y, 1, 0, 64)
+                })?;
+            }
+            Ok(h)
+        })
+        .unwrap();
+        assert_eq!(g.blocks.len(), 3);
+        for blk in &g.blocks {
+            assert_eq!(blk.weight_bytes, TWO_MIB);
+            assert_eq!(blk.staged_weight_bytes(), Some(TWO_MIB + 128));
+        }
+
+        // Cap below 3 × 4 MiB so streaming tiers are emitted.
+        let budget = HardwareBudget {
+            usable_vram_bytes: 12 << 20,
+            vram_cap_bytes: Some(12 << 20),
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let ladder = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget).unwrap();
+        let streamed = ladder
+            .plans
+            .iter()
+            .find(|p| {
+                p.schedule
+                    .iter()
+                    .any(|op| matches!(op, ScheduleOp::WeightH2D { .. }))
+            })
+            .expect("a streamed tier");
+        // Payload accounting remains exact unpadded bytes.
+        assert_eq!(streamed.bytes_moved_per_step % TWO_MIB, 0);
+        // Every RingSlot reservation must be >= 4 MiB (rounded up from 2,097,280 B).
+        let slots = ring_slot_reservations(streamed).expect("aligned ring slot reservation fits");
+        assert!(!slots.is_empty());
+        assert!(slots.values().all(|&cap| cap as u64 >= 4 * 1024 * 1024));
+
+        // Execute end-to-end on LiveExecBackend: prepare() + weight_h2d() succeed with 0 unplanned allocs!
+        let mut backend = LiveExecBackend::new(Engine::cpu(crate::kernels::SmArch::Sm120));
+        for i in 0..3 {
+            backend.insert_weight_bytes("model", format!("blocks.{i}.norm.weight"), vec![0u8; 128]);
+            backend.insert_weight_bytes(
+                "model",
+                format!("blocks.{i}.proj.weight"),
+                vec![0u8; 16383 * 64 * 2],
+            );
+        }
+        let inputs = BTreeMap::from([(g.inputs[0], vec![0u8; 64 * 2])]);
+        let out = execute_plan(&g, streamed, &mut backend, &inputs)
+            .expect("streamed 2 MiB block with 128B weight must not overflow RingSlot");
+        assert_eq!(out.allocations_during_run, 0);
     }
 }
 
@@ -2113,6 +2236,8 @@ impl ExecBackend for LiveExecBackend {
         self.stats.prepare_count = self.stats.prepare_count.saturating_add(1);
         self.stats.pinned_bytes_uploaded_last_run = 0;
         self.stats.streamed_bytes_h2d_last_run = 0;
+        self.cost_tracker
+            .begin_plan(plan.graph_fingerprint, graph.blocks.len());
 
         // Collect all required pinned weights (non-block pinned + pinned prefix blocks 0..K).
         let mut required_pinned: BTreeMap<WeightKey, WeightRef> = BTreeMap::new();
@@ -2129,17 +2254,29 @@ impl ExecBackend for LiveExecBackend {
             }
         }
 
-        // Compute required max capacity per streaming/staging slot from the verified schedule.
+        // Compute required max capacity per streaming/staging slot from the verified schedule,
+        // matching `weight_h2d`'s 256-byte per-weight staging alignment (`#5365` Must-Fix #1).
         let mut slot_max_bytes: BTreeMap<SlotId, usize> = BTreeMap::new();
         for op in &plan.schedule {
             if let ScheduleOp::WeightH2D { slot, weights, .. } = op {
-                let mut payload_len: usize = 0;
+                let mut staged_len: usize = 0;
                 for w in weights {
-                    payload_len = payload_len.saturating_add(self.host_weight_len_hint(w));
+                    staged_len = staged_len
+                        .checked_next_multiple_of(QUANT_PART_ALIGN as usize)
+                        .ok_or_else(|| ExecError::Backend {
+                            context: format!("prepare({slot})"),
+                            detail: "aligned staging slot length overflows usize".to_owned(),
+                        })?;
+                    staged_len = staged_len
+                        .checked_add(self.host_weight_len_hint(w))
+                        .ok_or_else(|| ExecError::Backend {
+                            context: format!("prepare({slot})"),
+                            detail: "staging slot length overflows usize".to_owned(),
+                        })?;
                 }
                 let entry = slot_max_bytes.entry(slot.slot).or_insert(0);
-                if payload_len > *entry {
-                    *entry = payload_len;
+                if staged_len > *entry {
+                    *entry = staged_len;
                 }
             }
         }
@@ -2403,22 +2540,36 @@ impl ExecBackend for LiveExecBackend {
             let staged = state.staged.get_mut(&slot.slot).ok_or_else(|| ExecError::Backend { context: format!("weight_h2d({slot})"), detail: "CUDA staging slot was not pre-allocated in prepare()".to_owned() })?;
             staged.offsets.clear();
             let (mut cursor, mut total_bytes) = (0usize, 0u64);
+            let mut h2d_kind = H2dTransferKind::Unknown;
+            let h2d_t0 = Instant::now();
             for w in weights {
                 let payload = load_weight_for_dma(&self.host_weights, self.weight_source.as_deref(), &w.slot, &w.key)?;
                 let len = payload.as_slice().len();
                 if len as u64 != w.bytes {
                     return Err(ExecError::ByteLengthMismatch { context: format!("streamed weight '{}'", w.key), expected: usize::try_from(w.bytes).unwrap_or(usize::MAX), actual: len });
                 }
+                // Kernels load weights (quantized parts included) with 16-byte vector reads.
+                cursor = cursor.next_multiple_of(QUANT_PART_ALIGN as usize);
                 let end = cursor + len;
                 if end > staged.capacity_bytes { return Err(ExecError::UnplannedAllocation { count: 1 }); }
-                if len > 0 { self.stats.record_dma_outcome(dma_ring.upload_bytes(&staged.buf, cursor, payload.as_slice(), None)?); }
+                if len > 0 {
+                    let out = dma_ring.upload_bytes(&staged.buf, cursor, payload.as_slice(), None)?;
+                    if out.pinned_ring_bytes > 0 || out.zero_copy_bytes > 0 {
+                        h2d_kind = H2dTransferKind::Pinned;
+                    } else if out.fallback_bytes > 0 && h2d_kind == H2dTransferKind::Unknown {
+                        h2d_kind = H2dTransferKind::Pageable;
+                    }
+                    self.stats.record_dma_outcome(out);
+                }
                 staged.offsets.insert((w.slot.clone(), w.key.clone()), (cursor, len));
                 cursor = end;
                 total_bytes = total_bytes.saturating_add(len as u64);
             }
+            let h2d_elapsed = h2d_t0.elapsed();
             staged.generation = slot.generation;
             self.stats.streamed_bytes_h2d_last_run = self.stats.streamed_bytes_h2d_last_run.saturating_add(total_bytes);
             self.stats.streamed_bytes_h2d_total = self.stats.streamed_bytes_h2d_total.saturating_add(total_bytes);
+            self.cost_tracker.record_h2d(total_bytes, h2d_elapsed, h2d_kind);
             return Ok(());
         }
 
@@ -2446,18 +2597,18 @@ impl ExecBackend for LiveExecBackend {
             })?;
         staged.offsets.clear();
         let mut cursor = 0usize;
+        let h2d_t0 = Instant::now();
         for (key, data) in payloads {
+            cursor = cursor.next_multiple_of(QUANT_PART_ALIGN as usize);
             let end = cursor + data.len();
             if end > staged.capacity_bytes {
-                self.stats.total_device_allocations =
-                    self.stats.total_device_allocations.saturating_add(1);
-                staged.storage.resize(end, 0);
-                staged.capacity_bytes = end;
+                return Err(ExecError::UnplannedAllocation { count: 1 });
             }
             staged.storage[cursor..end].copy_from_slice(&data);
             staged.offsets.insert(key, (cursor, data.len()));
             cursor = end;
         }
+        let h2d_elapsed = h2d_t0.elapsed();
         staged.generation = slot.generation;
         self.stats.streamed_bytes_h2d_last_run = self
             .stats
@@ -2467,6 +2618,8 @@ impl ExecBackend for LiveExecBackend {
             .stats
             .streamed_bytes_h2d_total
             .saturating_add(total_bytes);
+        self.cost_tracker
+            .record_h2d(total_bytes, h2d_elapsed, H2dTransferKind::Unknown);
         Ok(())
     }
 
@@ -2552,6 +2705,7 @@ impl ExecBackend for LiveExecBackend {
         ) {
             return Ok(());
         }
+        self.cost_tracker.mark_compute_start();
 
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
@@ -2648,6 +2802,7 @@ impl ExecBackend for LiveExecBackend {
             }
             cuda.sync_compute_stream()
                 .map_err(|e| map_strassen_err("terminal_join_sync", 0, e))?;
+            self.cost_tracker.finish_run(None);
             return Ok(());
         }
         for &ev in drain_events {
@@ -2658,6 +2813,7 @@ impl ExecBackend for LiveExecBackend {
                 });
             }
         }
+        self.cost_tracker.finish_run(None);
         Ok(())
     }
 
@@ -2667,6 +2823,14 @@ impl ExecBackend for LiveExecBackend {
 
     fn drain_ephemeral_keep_pinned(&mut self) {
         self.drain_ephemeral_internal(false);
+    }
+
+    fn calibrate_budget(
+        &self,
+        fp: Option<GraphFingerprint>,
+        base: HardwareBudget,
+    ) -> HardwareBudget {
+        LiveExecBackend::calibrate_budget(self, fp, base)
     }
 
     fn begin_run_telemetry(&mut self) {
@@ -2851,6 +3015,7 @@ impl LiveExecBackend {
         }
         self.cpu_ready_events.clear();
         self.cpu_free_events.clear();
+        self.cost_tracker.clear_in_flight();
         self.inject_oom_once_at_node = None;
         self.stats.resident_pinned_bytes = self.resident_pinned_bytes();
         self.stats.captured_graph_count = 0;
@@ -3064,6 +3229,17 @@ impl LiveExecBackend {
                     .checked_add(scales_bytes)
                     .ok_or_else(|| refuse("int8 modulate_linear workspace overflow".to_owned()))?;
                 Ok(total)
+            }
+            // The quantized activation `quantize_int8_hadamard` / `quantize_fp8_rowwise` writes.
+            (
+                "quantize_int8_hadamard" | "quantize_fp8_rowwise",
+                OpKind::Linear { in_features, .. },
+            ) => {
+                let rows = input(0, 1)?.numel().map_err(|e| refuse(e.to_string()))?
+                    / (*in_features).max(1);
+                act_quant_layout(rows, *in_features)
+                    .map(|(_, total)| total)
+                    .ok_or_else(|| Error::Config("quantized activation size overflows".into()))
             }
             ("gate_residual_workspace_bytes", OpKind::GateResidual { mode }) => {
                 if *mode != GateMode::Sigmoid {
@@ -3322,6 +3498,28 @@ impl LiveExecBackend {
             .engine
             .cuda_inner()
             .map_err(|e| map_strassen_err("prepare_cuda", plan.peak_total_vram_bytes, e))?;
+        // Quantized GEMMs are optional sidecar builds: a missing one is refused before Ready.
+        for op in &plan.schedule {
+            let ScheduleOp::ComputeNode {
+                node_id, kernel_id, ..
+            } = op
+            else {
+                continue;
+            };
+            let built = match kernel_id.as_str() {
+                "gemm_int8_mma" => cuda.ops().has_int8_convrot(),
+                "gemm_fp8_tma" => cuda.ops().has_fp8_gemm(),
+                "gemm_nvfp4" => cuda.ops().has_nvfp4(),
+                _ => true,
+            };
+            if !built {
+                return Err(ExecError::KernelRefused {
+                    node: format!("{node_id}"),
+                    kernel_id: kernel_id.clone(),
+                    detail: "the loaded kernel sidecar does not export it".to_owned(),
+                });
+            }
+        }
         if plan
             .arena
             .kernel_choices
@@ -3457,6 +3655,8 @@ impl LiveExecBackend {
             .map(|(k, w)| (k.clone(), w.bytes))
             .collect();
         let mut uploaded_bytes: u64 = 0;
+        let mut uploaded_elapsed = std::time::Duration::ZERO;
+        let mut uploaded_kind = H2dTransferKind::Unknown;
         let host_weights = &self.host_weights;
         let weight_source = self.weight_source.as_deref();
         let engine = &self.engine;
@@ -3485,7 +3685,14 @@ impl LiveExecBackend {
                 buf.record_stream(compute_stream)
                     .map_err(|e| map_strassen_err("prepare_cuda_pinned_stream", 0, e))?;
                 if !data.is_empty() {
+                    let t0 = Instant::now();
                     let out = dma_ring.upload_bytes(&buf, 0, data, None)?;
+                    uploaded_elapsed = uploaded_elapsed.saturating_add(t0.elapsed());
+                    if out.pinned_ring_bytes > 0 || out.zero_copy_bytes > 0 {
+                        uploaded_kind = H2dTransferKind::Pinned;
+                    } else if out.fallback_bytes > 0 && uploaded_kind == H2dTransferKind::Unknown {
+                        uploaded_kind = H2dTransferKind::Pageable;
+                    }
                     stats.record_dma_outcome(out);
                 }
                 uploaded_bytes = uploaded_bytes.saturating_add(data.len() as u64);
@@ -3504,6 +3711,8 @@ impl LiveExecBackend {
             .stats
             .pinned_bytes_uploaded_total
             .saturating_add(uploaded_bytes);
+        self.cost_tracker
+            .record_h2d(uploaded_bytes, uploaded_elapsed, uploaded_kind);
         fence_res?;
         for (key, (buf, alloc_bytes)) in pending? {
             state.pinned.insert(key, buf, alloc_bytes);
@@ -3846,6 +4055,25 @@ impl LiveExecBackend {
                     Some(b) => Some(resolve_cuda_weight_ptr(state, b, weight_slot)?),
                     None => None,
                 };
+                if matches!(kernel_id, "gemm_int8_mma" | "gemm_fp8_tma" | "gemm_nvfp4") {
+                    let ws = match workspace_slice {
+                        Some(s) => Some((ptr_of(s)?, s.len)),
+                        None => None,
+                    };
+                    return dispatch_cuda_quant_linear(
+                        cuda,
+                        kernel_id,
+                        weight,
+                        in_desc.dtype,
+                        [x_ptr, w_ptr, out_ptr],
+                        b_ptr,
+                        [rows, *out_features, *in_features],
+                        ws,
+                        self.engine.sm_count(),
+                        stream,
+                    )
+                    .map_err(|e| map_strassen_err(&node.name, 0, e));
+                }
                 dispatch_cuda_linear(
                     cuda,
                     in_desc.dtype,
@@ -6004,6 +6232,115 @@ fn effective_attn_dims(
         Ok((sp.local_head_count, sp.local_kv_head_count, sp.padded_seq_len, sp.padded_kv_seq_len))
     } else {
         Ok((p.heads, p.kv_heads, q.shape[1], k.shape[1]))
+    }
+}
+
+/// An int8 or fp8 linear's workspace: the quantized activation `[m, k]` (one byte each), then its
+/// F32 row scales. Returns `(scale offset, total bytes)`.
+#[cfg(feature = "cuda")]
+fn act_quant_layout(m: usize, k: usize) -> Option<(u64, u64)> {
+    let q = (m as u64)
+        .checked_mul(k as u64)?
+        .checked_next_multiple_of(QUANT_PART_ALIGN)?;
+    Some((q, q.checked_add((m as u64).checked_mul(4)?)?))
+}
+
+/// `gemm_int8_mma`, `gemm_fp8_tma` or `gemm_nvfp4` over a weight packed per
+/// [`WeightEncoding::quant_layout`]. Int8 and fp8 first quantize `x` per row into `ws`, as the
+/// v1 `linear_int8_best` / `linear_fp8` did; the GEMM's own scratch is the engine's workspace.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn dispatch_cuda_quant_linear(
+    cuda: &CudaEngineInner,
+    kernel_id: &str,
+    weight: &WeightRef,
+    dtype: DType,
+    [x, w_base, out]: [CuDevicePtr; 3],
+    bias: Option<CuDevicePtr>,
+    [m, n, k]: [usize; 3],
+    ws: Option<(CuDevicePtr, u64)>,
+    sms: i32,
+    stream: crate::cuda_ffi::StreamHandle,
+) -> Result<(), Error> {
+    let fail = |detail: String| Error::Config(format!("{kernel_id} '{}': {detail}", weight.key));
+    let layout = weight
+        .encoding
+        .quant_layout(&[n, k])
+        .ok_or_else(|| fail(format!("{} has no [{n}, {k}] layout", weight.encoding)))?;
+    let part = |role: &str| {
+        layout
+            .offset(role)
+            .map(|off| w_base + off)
+            .ok_or_else(|| fail(format!("{} has no '{role}' part", weight.encoding)))
+    };
+    if dtype != DType::Bf16 {
+        return Err(fail(format!("reads bf16 activations, got {dtype}")));
+    }
+    // BF16 in and out: the kernels' `x_half` / `out_half` flags select FP16.
+    let half = false;
+    let dim = |v: usize| i32::try_from(v).map_err(|_| fail(format!("{v} exceeds i32")));
+    let (mi, ni, ki) = (dim(m)?, dim(n)?, dim(k)?);
+    let ops = cuda.ops();
+    if kernel_id == "gemm_nvfp4" {
+        let (w, scale, scale_2) = (part("weight")?, part("scale")?, part("scale_2")?);
+        return ops.nvfp4_gemm(
+            x, half, w, scale, scale_2, bias, out, half, mi, ni, ki, stream,
+        );
+    }
+    let (scales_at, need) =
+        act_quant_layout(m, k).ok_or_else(|| fail("activation size overflows".into()))?;
+    let (q, scales) = match ws {
+        Some((ptr, len)) if len >= need => (ptr, ptr + scales_at),
+        _ => return Err(fail(format!("needs a {need} B workspace, got {ws:?}"))),
+    };
+    let (w, w_scale) = (part("weight")?, part("scale")?);
+    let gemm_ws = cuda.cublas_workspace();
+    // Auto tile selection, as `DEFAULT_AUTO_GEMM_CONFIG`.
+    let config = -1;
+    match kernel_id {
+        "gemm_int8_mma" => {
+            ops.int8_rotate_quantize(x, q, scales, mi, ki, None, stream)?;
+            ops.int8_mma_sync_gemm_with_bias(
+                q,
+                w,
+                scales,
+                w_scale,
+                bias,
+                out,
+                i64::from(ni),
+                half,
+                mi,
+                ni,
+                ki,
+                sms,
+                config,
+                gemm_ws,
+                stream,
+            )
+        }
+        "gemm_fp8_tma" => {
+            ops.fp8_quantize(x, half, q, scales, mi, ki, None, stream)?;
+            ops.fp8_gemm(
+                q,
+                w,
+                scales,
+                w_scale,
+                bias,
+                out,
+                i64::from(ni),
+                half,
+                mi,
+                ni,
+                ki,
+                sms,
+                config,
+                gemm_ws,
+                stream,
+            )
+        }
+        other => Err(Error::Unsupported(format!(
+            "{other} is not a quantized linear kernel"
+        ))),
     }
 }
 

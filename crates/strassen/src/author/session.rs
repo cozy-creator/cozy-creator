@@ -161,8 +161,15 @@ impl AuthorSession {
     }
 
     pub fn with_config(engine: Arc<Engine>, config: LiveBackendConfig, spec: RequestSpec) -> Self {
+        Self::with_backend(CudaExecBackend::with_config(engine, config), spec)
+    }
+
+    /// Construct an [`AuthorSession`] wrapping a pre-configured [`CudaExecBackend`]
+    /// (for example one constructed with `LiveExecBackend::with_config_cuda`, attached
+    /// `ProcessGroup`, `PinnedDmaConfig`, and `CostProfileStore`).
+    pub fn with_backend(backend: CudaExecBackend, spec: RequestSpec) -> Self {
         Self {
-            backend: CudaExecBackend::with_config(engine, config),
+            backend,
             spec,
             weights: None,
             bound_store_revision: 0,
@@ -319,9 +326,15 @@ impl AuthorSession {
         Ok(res)
     }
 
-    /// Drain in-flight work and release ephemeral arena and staging buffers.
+    /// Drain in-flight work and release ephemeral arena and staging buffers (also evicts pinned weights).
     pub fn drain_ephemeral(&mut self) {
         self.backend.drain_and_release_ephemeral();
+    }
+
+    /// Drain in-flight work and release ephemeral arena/staging/prefetch buffers while keeping
+    /// shared immutable pinned weights warm (`cr-434` §6 rule 6).
+    pub fn drain_ephemeral_keep_pinned(&mut self) {
+        self.backend.drain_ephemeral_keep_pinned();
     }
 
     fn require_store(&self, op: &str) -> AuthorResult<Arc<CheckpointWeightStore>> {

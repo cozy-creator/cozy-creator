@@ -17,6 +17,7 @@
 #![forbid(unsafe_code)]
 
 pub mod child;
+pub mod contract;
 pub mod facade;
 pub mod host_tensor;
 pub mod net;
@@ -32,6 +33,11 @@ pub use child::{
     CancelToken, Child, ChildCompleter, ChildDispatcher, ChildFuture, ChildRawOutcome,
     ChildWaitPermit, Children, NextCompleted, Operation, PendingChild, PermitReleaseGuard,
     spawn_via_dispatcher,
+};
+pub use contract::{
+    ContractBuilder, ContractWeight, FitMismatch, FitReport, WEIGHT_CONTRACT_SCHEMA_VERSION,
+    WeightContract, check_header_fit, check_lora_fit, default_quantizable,
+    derive_weight_contract_from_graphs,
 };
 pub use host_tensor::{
     HostTensor, decode_graph_outputs, validate_graph_inputs, validate_graph_inputs_map,

@@ -9,6 +9,7 @@
 pub mod adapter_cache;
 mod cancel;
 pub mod check;
+pub mod cost_profile;
 pub mod cuda_backend;
 mod cuda_bind;
 pub mod dma_stage;
@@ -27,6 +28,12 @@ pub use adapter_cache::{
 };
 pub use cancel::with_request_cancellation;
 pub use check::{AliasHazard, CheckError, CheckReceipt, verify_schedule};
+pub use cost_profile::{
+    BlockCostEntry, COST_PROFILE_SCHEMA_VERSION, CostProfileSource, CostProfileStore,
+    DEFAULT_BLOCK_GROUP, DEFAULT_EMA_ALPHA, GpuCostProfile, GpuSkuKey, H2dTransferKind,
+    MAX_BLOCK_COMPUTE_MS, MAX_CACHED_FINGERPRINTS, MAX_H2D_GBPS, MIN_BLOCK_COMPUTE_MS,
+    MIN_H2D_GBPS, default_cost_profile_path,
+};
 pub use cuda_backend::{
     CudaExecBackend, LiveBackendConfig, LiveBackendStats, LiveExecBackend, WeightByteSource,
 };
@@ -49,9 +56,10 @@ pub use graph::{
     Accumulation, AccumulationMask, Approximation, AttentionMask, AttentionParams, BlockId,
     BlockSummary, CanonicalF32, Determinism, ElementwiseOp, GateMode, GraphBuilder, GraphError,
     GraphFingerprint, NodeId, NormKind, OpGraph, OpKind, OpNode, OpTag, OperandQuant,
-    OperandQuantMask, PrecisionEffects, PrecisionMismatch, PrecisionReq, SlotId, Sparsity,
-    SparsityMask, StateDecl, StateId, StateKind, StateUse, TensorDesc, ValId, ValueInfo,
-    WeightEncoding, WeightFidelity, WeightFidelityMask, WeightRef,
+    OperandQuantMask, PrecisionEffects, PrecisionMismatch, PrecisionReq, QUANT_PART_ALIGN,
+    QuantLayout, QuantPart, SlotId, Sparsity, SparsityMask, StateDecl, StateId, StateKind,
+    StateUse, TensorDesc, ValId, ValueInfo, WeightEncoding, WeightFidelity, WeightFidelityMask,
+    WeightRef, staged_weights_bytes,
 };
 pub use graphlets::{
     DEFAULT_GRAPHLET_CACHE_CAP, GraphletKey, ScheduleSegment, digest_pinned_vas,

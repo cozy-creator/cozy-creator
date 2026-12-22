@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
 
+pub mod assets;
 mod error;
 mod output;
 mod spec;
@@ -20,6 +21,10 @@ extern crate self as cozy_plugin_spec;
 
 pub use cozy_inputs_derive::ModelInputs;
 
+pub use crate::assets::{
+    AssetEntry, AssetError, MEDIA_TYPE_JSON, MEDIA_TYPE_TEXT, PackageAssetBundle, json_asset,
+    text_asset,
+};
 pub use crate::error::SchemaError;
 pub use crate::output::{
     AudioArtifact, ImageArtifact, ModelOutput, OutputArtifact, OutputKind, TextArtifact,

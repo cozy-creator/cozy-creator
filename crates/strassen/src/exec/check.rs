@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::exec::graph::{
     BlockId, GraphFingerprint, NodeId, OpGraph, OpKind, SlotId, StateId, TensorDesc, ValId,
-    WeightEncoding, WeightRef,
+    WeightEncoding, WeightRef, staged_weights_bytes,
 };
 use crate::exec::kernels::{ExecTarget, select_kernel};
 use crate::exec::planner::{
@@ -630,13 +630,15 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                     });
                 }
 
-                // Verify ring/staging slot VMM reservation covers this H2D transfer.
-                if *bytes > 0 {
+                // Verify ring/staging slot VMM reservation covers this H2D transfer including the
+                // 256-byte per-weight staging alignment applied by `weight_h2d` (`#5365` MF1).
+                let staged_required = staged_weights_bytes(weights).unwrap_or(u64::MAX).max(*bytes);
+                if staged_required > 0 {
                     let backed = ring_slot_backing.get(&slot.slot).copied().unwrap_or(0);
-                    if *bytes > backed {
+                    if staged_required > backed {
                         return Err(CheckError::BackingOutOfBounds {
                             context: format!("WeightH2D into {slot}"),
-                            required_bytes: *bytes,
+                            required_bytes: staged_required,
                             reservation_bytes: backed,
                         });
                     }

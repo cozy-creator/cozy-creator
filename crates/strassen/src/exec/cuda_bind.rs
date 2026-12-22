@@ -39,6 +39,7 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "cublaslt_matmul_bf16" => (OpTag::Linear, BF16),
         "cublaslt_matmul_f16" => (OpTag::Linear, FP16),
         "cublaslt_matmul_f32" => (OpTag::Linear, F32),
+        "gemm_int8_mma" | "gemm_fp8_tma" | "gemm_nvfp4" => (OpTag::Linear, BF16),
         "cuda_backend::modulate" => (OpTag::Modulate, HALF),
         "cuda_backend::modulate_linear" => (OpTag::ModulateLinear, HALF),
         "cuda_backend::modulate_linear_int8" => (OpTag::ModulateLinear, BF16),
@@ -210,6 +211,64 @@ fn check_weight(w: &WeightRef, act: DType, elements: usize) -> Result<(), String
     })
 }
 
+/// The weight encoding a quantized GEMM reads.
+fn quant_gemm_encoding(kernel_id: &str) -> Option<WeightEncoding> {
+    match kernel_id {
+        "gemm_int8_mma" => Some(WeightEncoding::Int8),
+        "gemm_fp8_tma" => Some(WeightEncoding::Fp8),
+        "gemm_nvfp4" => Some(WeightEncoding::NvFp4),
+        _ => None,
+    }
+}
+
+/// A quantized GEMM reads `w` (`[n, k]`) packed per [`WeightEncoding::quant_layout`]: its label
+/// must be the kernel's encoding, its declared bytes that layout's, `(rows, n, k)` strictly
+/// non-zero (avoiding host SIGFPE in `quantize_activations.cu`), `n % 8 == 0` for `Int8`/`Fp8`
+/// CUTLASS epilogues (`AlignC = 8` / `AlignmentD = 8`), and `k` within the kernel's block size.
+fn check_quant_weight(
+    kernel_id: &str,
+    enc: WeightEncoding,
+    w: &WeightRef,
+    rows: u64,
+    n: usize,
+    k: usize,
+    has_workspace: bool,
+) -> Result<(), String> {
+    ensure(w.encoding == enc, || {
+        format!(
+            "weight '{}' is {}; {kernel_id} reads {enc}",
+            w.key, w.encoding
+        )
+    })?;
+    ensure(rows > 0 && n > 0 && k > 0, || {
+        format!("{kernel_id} requires non-zero rows/n/k, got rows={rows}, n={n}, k={k}")
+    })?;
+    if matches!(enc, WeightEncoding::Int8 | WeightEncoding::Fp8) {
+        ensure(n.is_multiple_of(8), || {
+            format!("{kernel_id} requires n a multiple of 8, got {n}")
+        })?;
+    }
+    let expected = enc.device_bytes(&[n, k]);
+    ensure(expected == Some(w.bytes), || {
+        format!(
+            "weight '{}' declares {} B; {enc} [{n}, {k}] with its scales needs {expected:?} B",
+            w.key, w.bytes
+        )
+    })?;
+    // int8 rotates the activation in 256-wide Hadamard blocks; fp8 and nvfp4 read 16-wide blocks.
+    let (align, max_k) = match enc {
+        WeightEncoding::Int8 => (256, 32_768),
+        WeightEncoding::Fp8 => (16, 32_768),
+        _ => (16, i32::MAX as usize),
+    };
+    ensure(k.is_multiple_of(align) && k <= max_k, || {
+        format!("{kernel_id} needs k a multiple of {align} up to {max_k}, got {k}")
+    })?;
+    ensure(has_workspace || enc == WeightEncoding::NvFp4, || {
+        format!("{kernel_id} needs a workspace for the quantized activation")
+    })
+}
+
 fn check_weights(ws: &[Option<&WeightRef>], act: DType, elements: usize) -> Result<(), String> {
     ws.iter()
         .flatten()
@@ -254,13 +313,10 @@ fn check_rope_tables(tables: &[&TensorDesc], seq: usize, head_dim: usize) -> Res
     Ok(())
 }
 
-/// Packed byte length of an `int8.convrot` `[n, k]` weight (row-major `i8` payload padded to
-/// 256 B followed by `n` F32 row scales).
+/// Packed byte length of an `int8.convrot` `[n, k]` weight (canonical [`WeightEncoding::device_bytes`]).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn int8_convrot_packed_bytes(out_features: usize, in_features: usize) -> Option<u64> {
-    let w = (out_features as u64)
-        .checked_mul(in_features as u64)?
-        .checked_next_multiple_of(256)?;
-    w.checked_add((out_features as u64).checked_mul(4)?)
+    WeightEncoding::Int8.device_bytes(&[out_features, in_features])
 }
 fn dims<const N: usize>(d: &TensorDesc, what: &str) -> Result<[usize; N], String> {
     d.shape
@@ -432,7 +488,18 @@ fn check_operands(
                     )
                 },
             )?;
-            check_weight(weight, x.dtype, in_features * out_features)?;
+            match quant_gemm_encoding(kernel_id) {
+                Some(enc) => check_quant_weight(
+                    kernel_id,
+                    enc,
+                    weight,
+                    rows,
+                    *out_features,
+                    *in_features,
+                    has_workspace,
+                )?,
+                None => check_weight(weight, x.dtype, in_features * out_features)?,
+            }
             check_weights(&[bias.as_ref()], x.dtype, *out_features)
         }
         OpKind::ModulateLinear {
@@ -477,20 +544,15 @@ fn check_operands(
                 ensure(*norm_kind == NormKind::RmsNorm, || {
                     "rms_norm_adaln_quantize_int8 requires NormKind::RmsNorm".to_owned()
                 })?;
-                ensure(weight.encoding == WeightEncoding::Int8, || {
-                    format!("modulate_linear_int8 reads int8 weight, got {}", weight.encoding)
-                })?;
-                ensure(
-                    in_features.is_multiple_of(256) && *in_features <= 32_768,
-                    || format!("modulate_linear_int8 requires k multiple of 256 <= 32768, got {in_features}"),
+                check_quant_weight(
+                    kernel_id,
+                    WeightEncoding::Int8,
+                    weight,
+                    rows,
+                    *out_features,
+                    *in_features,
+                    has_workspace,
                 )?;
-                let expected = int8_convrot_packed_bytes(*out_features, *in_features);
-                ensure(expected == Some(weight.bytes), || {
-                    format!(
-                        "weight '{}' declares {} B; int8 [{out_features}, {in_features}] with scales needs {expected:?} B",
-                        weight.key, weight.bytes
-                    )
-                })?;
             } else {
                 check_weight(weight, x.dtype, in_features * out_features)?;
             }
@@ -1166,9 +1228,9 @@ mod tests {
     use crate::author::{AuthorResult, BiasMode, MemoryWeightResolver, Net, Value};
     use crate::exec::graph::AttentionParams;
     use crate::exec::kernels::{ExecTarget, PlanError};
-    use crate::exec::planner::{HardwareBudget, compile_plan_ladder_prepared};
+    use crate::exec::planner::{HardwareBudget, PlanLadder, compile_plan_ladder_prepared};
 
-    fn plan_on_sm120(graph: &OpGraph) -> Result<CompiledPlan, PlanError> {
+    fn ladder_on(graph: &OpGraph, target: ExecTarget) -> Result<PlanLadder, PlanError> {
         let budget = HardwareBudget {
             usable_vram_bytes: 1 << 30,
             vram_cap_bytes: None,
@@ -1177,8 +1239,11 @@ mod tests {
             block_compute_ms_hint: 1.0,
         };
         // The real workspace queries need a GPU; any resolved size exercises binding.
-        let ladder =
-            compile_plan_ladder_prepared(graph, ExecTarget::Sm120, &budget, |_, _| Ok(1 << 20))?;
+        compile_plan_ladder_prepared(graph, target, &budget, |_, _| Ok(1 << 20))
+    }
+
+    fn plan_on_sm120(graph: &OpGraph) -> Result<CompiledPlan, PlanError> {
+        let ladder = ladder_on(graph, ExecTarget::Sm120)?;
         Ok(ladder.primary().expect("tier 0").clone())
     }
 
@@ -1265,11 +1330,18 @@ mod tests {
         .unwrap();
         assert!(refusal(&g).contains("broadcast"));
 
+        // No NVFP4 kernel before Blackwell: refused at planning, before Ready.
         let g = Net::record(&[("x", bf16(&[2, 32]))], &r, |net, x| {
             net.linear("q4", x[0], 16)
         })
         .unwrap();
-        assert!(plan_refusal(&g).contains("NvFp4"));
+        assert!(matches!(
+            ladder_on(&g, ExecTarget::Sm89),
+            Err(PlanError::KernelSelectionRefused {
+                encoding: Some(WeightEncoding::NvFp4),
+                ..
+            })
+        ));
 
         let qkv = |v: TensorDesc| {
             [
@@ -1587,5 +1659,147 @@ mod tests {
         })
         .unwrap();
         assert!(refusal(&bad_bn).contains("bad_bn.bias"));
+    }
+
+    fn quant_resolver(enc: WeightEncoding, n: usize, k: usize) -> MemoryWeightResolver {
+        let mut r = MemoryWeightResolver::new();
+        r.insert_shaped("model", "w.weight", vec![n, k], enc)
+            .unwrap();
+        r
+    }
+
+    fn linear_graph(r: &MemoryWeightResolver, n: usize, k: usize) -> OpGraph {
+        Net::record(&[("x", bf16(&[2, 8, k]))], r, |net, x| {
+            net.linear("w", x[0], n)
+        })
+        .unwrap()
+    }
+
+    fn compute_kernel(plan: &CompiledPlan) -> &str {
+        plan.schedule
+            .iter()
+            .find_map(|op| match op {
+                ScheduleOp::ComputeNode { kernel_id, .. } => Some(kernel_id.as_str()),
+                _ => None,
+            })
+            .expect("a compute node")
+    }
+
+    /// Each quantized lane plans onto its own `kernels.toml` GEMM and binds with its packed
+    /// weight. Before, planning refused every quantized linear on every GPU.
+    #[test]
+    fn quantized_linears_bind_on_their_own_kernel() {
+        let (n, k) = (64, 256);
+        for (enc, kernel) in [
+            (WeightEncoding::Int8, "gemm_int8_mma"),
+            (WeightEncoding::Fp8, "gemm_fp8_tma"),
+            (WeightEncoding::NvFp4, "gemm_nvfp4"),
+        ] {
+            let g = linear_graph(&quant_resolver(enc, n, k), n, k);
+            let plan = plan_on_sm120(&g).unwrap_or_else(|e| panic!("{enc} plans on sm_120: {e}"));
+            assert_eq!(compute_kernel(&plan), kernel);
+            bind_cuda_plan(&g, &plan).unwrap_or_else(|e| panic!("{enc} binds: {e}"));
+        }
+        // NVFP4 handles arbitrary non-multiple-of-8 scalar tails (`n = 12`).
+        let nvfp4_tail = linear_graph(&quant_resolver(WeightEncoding::NvFp4, 12, 256), 12, 256);
+        bind_on_sm120(&nvfp4_tail).expect("nvfp4 allows arbitrary n > 0");
+        // sm_103 has no INT8 tensor cores: refused at planning, before Ready.
+        let int8 = linear_graph(&quant_resolver(WeightEncoding::Int8, n, k), n, k);
+        assert!(matches!(
+            ladder_on(&int8, ExecTarget::Sm103),
+            Err(PlanError::KernelSelectionRefused { .. })
+        ));
+    }
+
+    /// #5310 MF1 + #5365 Must-Fix #2: mislabelled quantized weights, `k = 0`, `n = 0`, and
+    /// `n % 8 != 0` for INT8/FP8 CUTLASS GEMMs are refused at bind before Ready.
+    #[test]
+    fn bind_refuses_a_mislabelled_quantized_weight() {
+        let (n, k) = (64, 256);
+        let mut decoded = MemoryWeightResolver::new();
+        decoded.insert(
+            "model",
+            "w.weight",
+            (n * k * 2) as u64,
+            WeightEncoding::Int8,
+        );
+        let detail = refusal(&linear_graph(&decoded, n, k));
+        assert!(detail.contains("needs Some(16640) B"), "{detail}");
+
+        let int8_plan = plan_on_sm120(&linear_graph(
+            &quant_resolver(WeightEncoding::Int8, n, k),
+            n,
+            k,
+        ))
+        .expect("int8 plans on sm_120");
+        let bf16_graph = linear_graph(&quant_resolver(WeightEncoding::Bf16, n, k), n, k);
+        match bind_cuda_plan(&bf16_graph, &int8_plan) {
+            Err(ExecError::KernelRefused { detail, .. }) => {
+                assert!(detail.contains("gemm_int8_mma reads int8"), "{detail}")
+            }
+            other => panic!("expected KernelRefused, got {other:?}"),
+        }
+
+        // The int8 activation is rotated in 256-wide blocks.
+        let detail = refusal(&linear_graph(
+            &quant_resolver(WeightEncoding::Int8, n, 128),
+            n,
+            128,
+        ));
+        assert!(detail.contains("multiple of 256"), "{detail}");
+
+        // #5365 Must-Fix #2: k == 0 must be refused before Ready (prevents host SIGFPE in
+        // `quantize_activations.cu`), and n % 8 != 0 must be refused for INT8 & FP8 GEMMs.
+        for enc in [WeightEncoding::Int8, WeightEncoding::Fp8, WeightEncoding::NvFp4] {
+            let zero_k = refusal(&linear_graph(&quant_resolver(enc, 64, 0), 64, 0));
+            assert!(zero_k.contains("non-zero"), "{enc} k=0: {zero_k}");
+            let zero_n = refusal(&linear_graph(&quant_resolver(enc, 0, 256), 0, 256));
+            assert!(zero_n.contains("non-zero"), "{enc} n=0: {zero_n}");
+        }
+        for enc in [WeightEncoding::Int8, WeightEncoding::Fp8] {
+            let bad_n = refusal(&linear_graph(&quant_resolver(enc, 12, 256), 12, 256));
+            assert!(bad_n.contains("multiple of 8"), "{enc} n=12: {bad_n}");
+        }
+    }
+
+    /// The planner streams a quantized weight at its packed size, scales included; it used to
+    /// count `n * k` bytes for int8.
+    #[test]
+    fn planner_streams_quantized_weights_at_their_packed_size() {
+        let (n, k) = (256, 256);
+        let packed: u64 = 256 * 256 + 256 * 4;
+        assert_eq!(WeightEncoding::Int8.device_bytes(&[n, k]), Some(packed));
+        let mut r = MemoryWeightResolver::new();
+        for i in 0..3 {
+            r.insert_shaped(
+                "model",
+                format!("blocks.{i}.lin.weight"),
+                vec![n, k],
+                WeightEncoding::Int8,
+            )
+            .unwrap();
+        }
+        let g = Net::record(&[("x", bf16(&[8, k]))], &r, |net, x| {
+            let mut h = x[0];
+            for i in 0..3 {
+                h = net.block(i, "blocks", |b| b.linear("lin", h, n))?;
+            }
+            Ok(h)
+        })
+        .unwrap();
+        assert_eq!(g.blocks.len(), 3);
+        assert!(g.blocks.iter().all(|b| b.weight_bytes == packed));
+        let ladder = ladder_on(&g, ExecTarget::Sm120).expect("plans on sm_120");
+        let streamed = ladder
+            .plans
+            .iter()
+            .find(|p| p.bytes_moved_per_step > 0)
+            .expect("a streaming tier");
+        assert_eq!(streamed.bytes_moved_per_step, 3 * packed);
+        for op in &streamed.schedule {
+            if let ScheduleOp::WeightH2D { bytes, .. } = op {
+                assert_eq!(*bytes, packed);
+            }
+        }
     }
 }

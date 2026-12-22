@@ -1005,7 +1005,15 @@ pub fn plan_residency_ladder_with_policy(
     let mut block_vmm_bytes = Vec::with_capacity(graph.blocks.len());
     let mut largest_single_block_vmm: u64 = 0;
     for b in &graph.blocks {
-        let aligned = round_vmm_window(b.weight_bytes)?;
+        // Account for the 256-byte per-weight staging alignment applied by `weight_h2d` when
+        // sizing `RingSlot` and block VMM reservations (`#5365` Must-Fix #1), while keeping
+        // `bytes_moved_per_step` equal to raw payload bytes (`b.weight_bytes`).
+        let staged = b.staged_weight_bytes().ok_or_else(|| {
+            PlanError::ArithmeticOverflow {
+                context: format!("staged weight bytes for block {}", b.id),
+            }
+        })?;
+        let aligned = round_vmm_window(staged)?;
         block_vmm_bytes.push(aligned);
         if aligned > largest_single_block_vmm {
             largest_single_block_vmm = aligned;

@@ -33,10 +33,11 @@ use strassen::author::{
 };
 #[cfg(feature = "cuda")]
 use strassen::engine::EngineConfig;
-use strassen::exec::graph::{AttentionMask, AttentionParams, GateMode, NormKind};
+use strassen::exec::graph::{AttentionMask, AttentionParams, GateMode, NormKind, WeightEncoding};
 use strassen::exec::{
-    ExecBackend, ExecError, LiveBackendConfig, LiveExecBackend, MAX_PINNED_DMA_STAGE_BYTES,
-    PinnedDmaConfig, ResidencyMode, WeightByteSource,
+    ExecBackend, ExecError, ExecTarget, LiveBackendConfig, LiveExecBackend,
+    MAX_PINNED_DMA_STAGE_BYTES, PinnedDmaConfig, ResidencyMode, ScheduleOp, WeightByteSource,
+    bind_cuda_plan, compile_plan_ladder_prepared,
 };
 use strassen::prelude::{
     Children, DType, Guidance, Image, Layout, Operation, Ops, Sampler, SamplerKind, TensorDesc,
@@ -1512,6 +1513,238 @@ fn check_8_async_spawn_permit_and_clean_teardown(
     }))
 }
 
+// ============================================================================
+// Check 9: Native INT8 / FP8 / NVFP4 quantized linears (gemm_int8_mma on CUDA)
+// ============================================================================
+
+/// Exact regular Hadamard `H4 ⊗ H4 ⊗ H4 ⊗ H4 / 16` matching `quantize_int8_hadamard`
+/// (`crates/strassen-kernels/csrc/custom/quantize_activations.cu`): symmetric and orthogonal
+/// (`R^T = R`, `R * R^T = I_256`).
+fn hadamard256_regular_inplace(v: &mut [f32]) {
+    assert!(v.len().is_multiple_of(256));
+    for group in v.chunks_exact_mut(256) {
+        for stride in [1usize, 4, 16, 64] {
+            let span = stride * 4;
+            for block in (0..256).step_by(span) {
+                for offset in 0..stride {
+                    let i0 = block + offset;
+                    let i1 = i0 + stride;
+                    let i2 = i0 + 2 * stride;
+                    let i3 = i0 + 3 * stride;
+                    let (a, b, c, d) = (group[i0], group[i1], group[i2], group[i3]);
+                    let s = (a + b) + (c + d);
+                    group[i0] = s - 2.0 * d;
+                    group[i1] = s - 2.0 * c;
+                    group[i2] = s - 2.0 * b;
+                    group[i3] = s - 2.0 * a;
+                }
+            }
+        }
+        for x in group.iter_mut() {
+            *x *= 0.0625;
+        }
+    }
+}
+
+fn check_9_native_int8_fp8_nvfp4_linears(
+    engine: &Arc<Engine>,
+    is_cuda: bool,
+) -> Result<serde_json::Value, String> {
+    let (m, n, k) = (16usize, 256usize, 256usize);
+
+    // 1. Verify all 3 native quantized linear lanes plan & bind on sm_120 (before Ready).
+    let mut bound_kernels = Vec::new();
+    for (enc, expected_kernel) in [
+        (WeightEncoding::Int8, "gemm_int8_mma"),
+        (WeightEncoding::Fp8, "gemm_fp8_tma"),
+        (WeightEncoding::NvFp4, "gemm_nvfp4"),
+    ] {
+        let mut r = MemoryWeightResolver::new();
+        r.insert_shaped("model", "proj.weight", vec![n, k], enc)
+            .map_err(|e| e.to_string())?;
+        let g = Ops::record(
+            &[("x", TensorDesc::contiguous(vec![m, k], DType::Bf16))],
+            &r,
+            |ops, xs| ops.linear("proj", xs[0], n),
+        )
+        .map_err(|e| e.to_string())?;
+        let plan = compile_plan_ladder_prepared(
+            &g,
+            ExecTarget::Sm120,
+            &default_budget(256 << 20),
+            |_, _| Ok(1 << 20),
+        )
+        .map_err(|e| format!("{enc} plan failed: {e}"))?
+        .primary()
+        .ok_or_else(|| format!("{enc} empty plan ladder"))?
+        .clone();
+        let chosen = plan
+            .schedule
+            .iter()
+            .find_map(|op| match op {
+                ScheduleOp::ComputeNode { kernel_id, .. } => Some(kernel_id.as_str()),
+                _ => None,
+            })
+            .ok_or_else(|| format!("{enc} missing compute node"))?;
+        if chosen != expected_kernel {
+            return Err(format!("{enc} planned {chosen}, expected {expected_kernel}"));
+        }
+        bind_cuda_plan(&g, &plan).map_err(|e| format!("{enc} bind failed: {e}"))?;
+        bound_kernels.push(chosen.to_owned());
+    }
+
+    if !is_cuda {
+        return Ok(serde_json::json!({
+            "cuda_executed": false,
+            "bound_kernels": bound_kernels,
+        }));
+    }
+
+    // 2. Construct packed INT8 ConvRot weight [n=256, k=256] matching `WeightEncoding::quant_layout`.
+    let w_logical = det_f32(n * k, 901, 0.25);
+    let mut w_q = vec![0i8; n * k];
+    let mut w_scale = vec![0.0_f32; n];
+    for row in 0..n {
+        let mut w_rot = w_logical[row * k..(row + 1) * k].to_vec();
+        hadamard256_regular_inplace(&mut w_rot);
+        let amax = w_rot.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+        let scale = (amax / 127.0).max(1e-12);
+        w_scale[row] = scale;
+        let inv = 1.0_f32 / scale;
+        for col in 0..k {
+            w_q[row * k + col] = (w_rot[col] * inv).clamp(-127.0, 127.0).round_ties_even() as i8;
+        }
+    }
+
+    let layout = WeightEncoding::Int8
+        .quant_layout(&[n, k])
+        .ok_or("missing Int8 quant_layout")?;
+    let w_off = layout.offset("weight").ok_or("missing weight part")? as usize;
+    let s_off = layout.offset("scale").ok_or("missing scale part")? as usize;
+    let mut packed = vec![0u8; layout.bytes as usize];
+    for (i, &q) in w_q.iter().enumerate() {
+        packed[w_off + i] = q as u8;
+    }
+    for (i, &s) in w_scale.iter().enumerate() {
+        packed[s_off + i * 4..s_off + (i + 1) * 4].copy_from_slice(&s.to_le_bytes());
+    }
+
+    // Serve packed INT8 weight natively via CheckpointWeightStore (zero CPU dequantization).
+    let store = Arc::new(CheckpointWeightStore::new());
+    store
+        .insert_bytes("model", "proj.weight", [n, k], WeightEncoding::Int8, packed)
+        .map_err(|e| e.to_string())?;
+
+    let graph = Ops::record(
+        &[("x", TensorDesc::contiguous(vec![m, k], DType::Bf16))],
+        store.as_ref(),
+        |ops, xs| ops.linear("proj", xs[0], n),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut backend = LiveExecBackend::with_config_cuda(
+        Arc::clone(engine),
+        LiveBackendConfig {
+            enable_cuda_graphs: true,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    backend.bind_weight_source(store);
+
+    let plan = compile_plan_for(&graph, &backend, &default_budget(256 << 20))
+        .map_err(|e| e.to_string())?
+        .primary()
+        .ok_or("empty INT8 plan ladder")?
+        .clone();
+    let chosen_kernel = plan
+        .schedule
+        .iter()
+        .find_map(|op| match op {
+            ScheduleOp::ComputeNode { kernel_id, .. } => Some(kernel_id.as_str()),
+            _ => None,
+        })
+        .ok_or("missing INT8 compute node")?;
+    if chosen_kernel != "gemm_int8_mma" {
+        return Err(format!(
+            "expected gemm_int8_mma on CUDA, planned {chosen_kernel}"
+        ));
+    }
+
+    let x_bf16 = bf16_roundtrip(&det_f32(m * k, 902, 0.5));
+    let x_bytes = encode_f32_slice(&x_bf16, DType::Bf16).map_err(|e| e.to_string())?;
+    let inputs = BTreeMap::from([(graph.inputs[0], x_bytes)]);
+
+    let out1 = backend
+        .execute_plan_with_graph_capture(&graph, &plan, &inputs)
+        .map_err(|e| e.to_string())?;
+    let out2 = backend
+        .execute_plan_with_graph_capture(&graph, &plan, &inputs)
+        .map_err(|e| e.to_string())?;
+    if out1.allocations_during_run != 0 || out2.allocations_during_run != 0 {
+        return Err(format!(
+            "INT8 linear performed unplanned allocations after Ready: run1={}, run2={}",
+            out1.allocations_during_run, out2.allocations_during_run
+        ));
+    }
+
+    let got1 = decode_f32_slice(&out1.outputs[&graph.outputs[0]], DType::Bf16)
+        .map_err(|e| e.to_string())?;
+    let got2 = decode_f32_slice(&out2.outputs[&graph.outputs[0]], DType::Bf16)
+        .map_err(|e| e.to_string())?;
+    let replay_diff = max_abs_diff_f32(&got1, &got2);
+    if replay_diff != 0.0 {
+        return Err(format!(
+            "INT8 linear capture vs replay mismatch: {replay_diff}"
+        ));
+    }
+
+    // 3. Analytical INT8 ConvRot reference (exact quantized activation + i32 dot + row scales)
+    //    and logical FP32 `x @ W^T` reference (verifying Hadamard cancellation R * R^T = I).
+    let mut ref_int8 = vec![0.0_f32; m * n];
+    let mut ref_logical = vec![0.0_f32; m * n];
+    for row in 0..m {
+        let mut x_rot = x_bf16[row * k..(row + 1) * k].to_vec();
+        hadamard256_regular_inplace(&mut x_rot);
+        let amax = x_rot.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+        let x_scale = (amax / 127.0).max(1e-12);
+        let inv = 1.0_f32 / x_scale;
+        let x_q: Vec<i8> = x_rot
+            .iter()
+            .map(|&v| (v * inv).clamp(-127.0, 127.0).round_ties_even() as i8)
+            .collect();
+        for col in 0..n {
+            let mut acc_i32 = 0i32;
+            let mut acc_f64 = 0.0_f64;
+            for t in 0..k {
+                acc_i32 += i32::from(x_q[t]) * i32::from(w_q[col * k + t]);
+                acc_f64 += f64::from(x_bf16[row * k + t]) * f64::from(w_logical[col * k + t]);
+            }
+            ref_int8[row * n + col] = (acc_i32 as f32) * x_scale * w_scale[col];
+            ref_logical[row * n + col] = acc_f64 as f32;
+        }
+    }
+
+    let max_diff_int8 = max_abs_diff_f32(&got1, &ref_int8);
+    let max_diff_logical = max_abs_diff_f32(&got1, &ref_logical);
+    if max_diff_int8 > 0.05 || max_diff_logical > 0.25 {
+        return Err(format!(
+            "INT8 ConvRot GEMM numerical mismatch: vs_analytical_int8={max_diff_int8}, vs_logical_fp32={max_diff_logical}"
+        ));
+    }
+
+    Ok(serde_json::json!({
+        "cuda_executed": true,
+        "kernel_id": chosen_kernel,
+        "bound_kernels": bound_kernels,
+        "allocations_since_ready_run1": out1.allocations_during_run,
+        "allocations_since_ready_run2": out2.allocations_during_run,
+        "max_abs_diff_vs_analytical_int8": max_diff_int8,
+        "max_abs_diff_vs_logical_fp32": max_diff_logical,
+        "max_abs_diff_capture_vs_replay": replay_diff,
+    }))
+}
+
 fn run_check(
     name: &'static str,
     f: impl FnOnce() -> Result<serde_json::Value, String>,
@@ -1566,6 +1799,9 @@ fn main() {
         }),
         run_check("7_pinned_dma_throughput", || {
             check_7_pinned_dma_throughput(&engine, is_cuda)
+        }),
+        run_check("9_native_int8_fp8_nvfp4_linears", || {
+            check_9_native_int8_fp8_nvfp4_linears(&engine, is_cuda)
         }),
     ];
     // Release the primary Engine before Check 8 so #5369 teardown drops the sole Arc<Engine>.

@@ -35,22 +35,25 @@ pub mod toolkit;
 pub use author::{
     AdapterOverlay, AuthorError, AuthorResult, AuthorSession, CancelToken, CheckpointMount,
     CheckpointWeightStore, Child, ChildDispatcher, ChildWaitPermit, Children, CompiledForward,
-    ComputeHost, DiffusionRunConfig, ExecReceipt, GateMode, Guidance, HostTensor, LocalComputeHost,
-    MemoryWeightResolver, NdRope, NdRopeTables, Net, NormKind, NtkByParts, Operation, Ops,
-    PendingChild, PermitReleaseGuard, Request, RequestSpec, RopeAxisSpec, RopeLayout, Sampler,
-    SamplerKind, StepBranch, StepInfo, TargetInfo, Tiled2dConfig, Value, WeightMeta,
-    WeightResolver, WeightSlot, run_diffusion_loop, run_tiled_2d,
+    ComputeHost, ContractBuilder, ContractWeight, DiffusionRunConfig, ExecReceipt, FitMismatch,
+    FitReport, GateMode, Guidance, HostTensor, LocalComputeHost, MemoryWeightResolver, NdRope,
+    NdRopeTables, Net, NormKind, NtkByParts, Operation, Ops, PendingChild, PermitReleaseGuard,
+    Request, RequestSpec, RopeAxisSpec, RopeLayout, Sampler, SamplerKind, StepBranch, StepInfo,
+    TargetInfo, Tiled2dConfig, Value, WEIGHT_CONTRACT_SCHEMA_VERSION, WeightContract, WeightMeta,
+    WeightResolver, WeightSlot, check_header_fit, check_lora_fit, default_quantizable,
+    derive_weight_contract_from_graphs, run_diffusion_loop, run_tiled_2d,
 };
 #[doc(hidden)]
 pub use cozy_plugin_spec;
 pub use exec::{
-    BakedWeightCache, BakedWeightCacheStats, BakedWeightKey, BoundExecOutput, BoundOutputValue,
-    CachedLoraWeightSource, CompiledPlan, CudaExecBackend, DenseLoraGpuBakeHook, DenseWeightSpec,
-    DeviceTensorId, DeviceTensorStore, EngineDenseLoraGpuBaker, ExecInput, ExecOutputBinding,
-    ExecTarget, GraphBuilder, HardwareBudget, LiveBackendConfig, LiveBackendStats, LiveExecBackend,
-    OomStepDownRunner, OpGraph, PinnedDmaConfig, PinnedDmaRing, PlanLadder, ResidencyMode,
-    StagePrefetchItem, StagePrefetchPolicy, StagePrefetchQueue, StagePrefetchReport, StateSlot,
-    StateSlotId, execute_plan_with_bindings,
+    BakedWeightCache, BakedWeightCacheStats, BakedWeightKey, BlockCostEntry, BoundExecOutput,
+    BoundOutputValue, CachedLoraWeightSource, CompiledPlan, CostProfileSource, CostProfileStore,
+    CudaExecBackend, DenseLoraGpuBakeHook, DenseWeightSpec, DeviceTensorId, DeviceTensorStore,
+    EngineDenseLoraGpuBaker, ExecInput, ExecOutputBinding, ExecTarget, GpuCostProfile, GpuSkuKey,
+    GraphBuilder, H2dTransferKind, HardwareBudget, LiveBackendConfig, LiveBackendStats,
+    LiveExecBackend, OomStepDownRunner, OpGraph, PinnedDmaConfig, PinnedDmaRing, PlanLadder,
+    ResidencyMode, StagePrefetchItem, StagePrefetchPolicy, StagePrefetchQueue, StagePrefetchReport,
+    StateSlot, StateSlotId, default_cost_profile_path, execute_plan_with_bindings,
 };
 pub use toolkit::{
     VMM_PAGE_GRANULARITY_BYTES, diffusion, graph_cache, noise, quant_cache, round_up_vmm_page,

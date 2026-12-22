@@ -18,12 +18,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::exec::check::{CheckError, CheckReceipt, verify_schedule};
 use crate::exec::graph::{
-    DType, ElementwiseOp, NodeId, OpGraph, OpKind, OpNode, SlotId, TensorDesc, ValId, WeightRef,
+    DType, ElementwiseOp, GraphFingerprint, NodeId, OpGraph, OpKind, OpNode, SlotId, TensorDesc,
+    ValId, WeightRef,
 };
 use crate::exec::kernels::{ExecTarget, KernelChoice, PlanError};
 use crate::exec::planner::{
-    ArenaSlice, CompiledPlan, EventId, PlanLadder, ResidencyMode, RowTile, ScheduleOp, SlotRef,
-    tiled_tensor_desc,
+    ArenaSlice, CompiledPlan, EventId, HardwareBudget, PlanLadder, ResidencyMode, RowTile,
+    ScheduleOp, SlotRef, tiled_tensor_desc,
 };
 use crate::exec::tensor_store::{
     BoundExecOutput, BoundOutputValue, DeviceTensorId, ExecInput, ExecOutputBinding,
@@ -178,6 +179,15 @@ pub trait ExecBackend {
     /// shared immutable weights). Defaults to [`Self::drain_and_release_ephemeral`].
     fn drain_ephemeral_keep_pinned(&mut self) {
         self.drain_and_release_ephemeral();
+    }
+
+    /// Calibrate `base` with any per-GPU measured cost feedback bound to this backend (`cr-431`).
+    fn calibrate_budget(
+        &self,
+        _fp: Option<GraphFingerprint>,
+        base: HardwareBudget,
+    ) -> HardwareBudget {
+        base
     }
 
     fn begin_run_telemetry(&mut self) {}

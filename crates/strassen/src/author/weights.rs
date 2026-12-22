@@ -17,19 +17,25 @@ use tensorfs::store::Checkpoint;
 use crate::author::host_tensor::HostTensor;
 use crate::author::net::{AuthorError, AuthorResult, WeightMeta, WeightResolver, WeightSlot};
 use crate::author::pipeline::{decode_f32_slice, encode_f32_slice};
+use crate::exec::adapter_cache::{
+    BakedWeightCache, BakedWeightKey, DenseWeightSpec, EngineDenseLoraGpuBaker,
+    bake_dense_weight_bytes,
+};
 use crate::exec::cuda_backend::WeightByteSource;
 use crate::exec::executor::ExecError;
-use crate::exec::graph::{DType, OpGraph, OpKind, OpNode, TensorDesc, WeightEncoding, WeightRef};
+use crate::exec::graph::{
+    DType, OpGraph, OpKind, OpNode, TensorDesc, WeightEncoding, WeightRef,
+};
 use crate::kernels::QuantLane;
 use crate::models::BlockGroupKind;
 use crate::raw_weights::{canonical_component_tensor_key, strip_base_layer_alias_key};
 use crate::tensor::DimVec;
 use crate::toolkit::diffusion::bf16_bits_to_f32;
-use crate::v1::adapter::{LoraSet, f16_bits_to_f32};
+use crate::v1::adapter::{LoraEpochDigest, LoraSet, f16_bits_to_f32};
+use crate::v1::engine::Engine;
 use crate::v1::weights::{BlockGroupManifest, ExpectedWeight, WeightManifest};
 
 const INT8_ROTATION: u64 = 256;
-const QUANT_PART_ALIGN: u64 = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncodedWeightPart { pub role: String, pub dtype: String, pub shape: Vec<u64>, pub length: u64 }
@@ -157,6 +163,8 @@ struct StoreState {
     entries: BTreeMap<(String, String), WeightEntry>,
     overrides: BTreeMap<(String, String), WeightEntry>,
     adapters: Vec<(String, AdapterOverlay)>,
+    baked_cache: Option<Arc<BakedWeightCache>>,
+    bake_engine: Option<Arc<Engine>>,
 }
 
 impl StoreState {
@@ -319,6 +327,9 @@ impl CheckpointWeightStore {
         let digest = stack_digest(&active);
         st.adapters = active;
         self.adapter_digest.store(digest, Ordering::Release);
+        if let Some(cache) = &st.baked_cache {
+            cache.retain_epoch(LoraEpochDigest([digest, self.revision.load(Ordering::Acquire), 0, 0]));
+        }
         Ok(digest)
     }
 
@@ -331,6 +342,9 @@ impl CheckpointWeightStore {
         else { st.adapters.push((name, ov)); }
         let digest = stack_digest(&st.adapters);
         self.adapter_digest.store(digest, Ordering::Release);
+        if let Some(cache) = &st.baked_cache {
+            cache.retain_epoch(LoraEpochDigest([digest, self.revision.load(Ordering::Acquire), 0, 0]));
+        }
         Ok(digest)
     }
 
@@ -340,15 +354,31 @@ impl CheckpointWeightStore {
         st.adapters.retain(|(n, _)| n != name);
         let digest = stack_digest(&st.adapters);
         self.adapter_digest.store(digest, Ordering::Release);
+        if let Some(cache) = &st.baked_cache {
+            cache.retain_epoch(LoraEpochDigest([digest, self.revision.load(Ordering::Acquire), 0, 0]));
+        }
         (st.adapters.len() != before, digest)
     }
 
     pub fn adapter_names(&self) -> Vec<String> { self.state.read().unwrap_or_else(|e| e.into_inner()).adapters.iter().map(|(n, _)| n.clone()).collect() }
     pub fn clear_adapters(&self) -> u64 {
         let digest = stack_digest(&[]);
-        self.state.write().unwrap_or_else(|e| e.into_inner()).adapters.clear();
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+        st.adapters.clear();
         self.adapter_digest.store(digest, Ordering::Release);
+        if let Some(cache) = &st.baked_cache {
+            cache.clear();
+        }
         digest
+    }
+
+    /// Attach a bounded [`BakedWeightCache`] (and optional CUDA [`Engine`] for GPU-accelerated
+    /// dense LoRA baking via [`EngineDenseLoraGpuBaker`]) so adapted weights never re-bake on
+    /// every streamed load (`cr-430`).
+    pub fn attach_baked_cache(&self, cache: Arc<BakedWeightCache>, engine: Option<Arc<Engine>>) {
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+        st.baked_cache = Some(cache);
+        st.bake_engine = engine;
     }
     #[inline] pub fn adapter_digest(&self) -> u64 { self.adapter_digest.load(Ordering::Acquire) }
     #[inline] pub fn revision(&self) -> u64 { self.revision.load(Ordering::Acquire) }
@@ -375,46 +405,85 @@ impl WeightResolver for Arc<CheckpointWeightStore> {
 
 impl WeightByteSource for CheckpointWeightStore {
     fn load_weight_bytes(&self, slot: &str, key: &str) -> Result<Vec<u8>, ExecError> {
-        let (entry, adapters) = {
+        let (entry, adapters, baked_cache, bake_engine, epoch) = {
             let st = self.state.read().unwrap_or_else(|e| e.into_inner());
             let entry = st.get(slot, key).cloned().ok_or_else(|| ExecError::MissingWeight { slot: slot.to_owned(), key: key.to_owned() })?;
-            (entry, st.adapters.clone())
+            let epoch = LoraEpochDigest([self.adapter_digest.load(Ordering::Acquire), self.revision.load(Ordering::Acquire), 0, 0]);
+            (entry, st.adapters.clone(), st.baked_cache.clone(), st.bake_engine.clone(), epoch)
         };
         let ctx = format!("{slot}:{key}");
-        let mut bytes = match entry.source {
-            EntrySource::Inline(b) => b,
-            EntrySource::RawLocation { checkpoint, location } => read_location(&checkpoint, location, &ctx)?,
-            EntrySource::DensePlain { checkpoint, location, src_dtype, target_dtype } => {
-                let raw = read_location(&checkpoint, location, &ctx)?;
-                match target_dtype {
-                    Some(dst) if dst != src_dtype => {
-                        let vals = decode_f32_slice(&raw, src_dtype).map_err(|e| ExecError::Backend { context: ctx.clone(), detail: e.to_string() })?;
-                        encode_f32_slice(&vals, dst).map_err(|e| ExecError::Backend { context: ctx.clone(), detail: e.to_string() })?
+        let module_key = key.strip_suffix(".weight");
+        let has_matching_delta = module_key.is_some_and(|mk| {
+            adapters.iter().any(|(_, ov)| {
+                !ov.is_empty() && ov.applies_to_slot(slot) && !ov.loras.deltas_for(mk).is_empty()
+            })
+        });
+        let load_raw = || -> Result<Vec<u8>, ExecError> {
+            match &entry.source {
+                EntrySource::Inline(b) => Ok(b.clone()),
+                EntrySource::RawLocation { checkpoint, location } => read_location(checkpoint, *location, &ctx),
+                EntrySource::DensePlain { checkpoint, location, src_dtype, target_dtype } => {
+                    let raw = read_location(checkpoint, *location, &ctx)?;
+                    match target_dtype {
+                        Some(dst) if dst != src_dtype => {
+                            let vals = decode_f32_slice(&raw, *src_dtype).map_err(|e| ExecError::Backend { context: ctx.clone(), detail: e.to_string() })?;
+                            encode_f32_slice(&vals, *dst).map_err(|e| ExecError::Backend { context: ctx.clone(), detail: e.to_string() })
+                        }
+                        _ => Ok(raw),
                     }
-                    _ => raw,
                 }
-            }
-            EntrySource::PackedEncoded { checkpoint, parts, total_bytes } => {
-                let mut packed = vec![0u8; total_bytes];
-                for p in &parts {
-                    let raw = read_location(&checkpoint, p.location, &format!("{ctx}({})", p.role))?;
-                    let dst = &mut packed[p.offset..p.offset + p.dst_bytes];
-                    if p.widen_to_f32 { widen_scale_to_f32(&raw, &p.src_dtype, dst, &ctx)?; }
-                    else if raw.len() != p.dst_bytes { return Err(ExecError::ByteLengthMismatch { context: format!("{ctx}({})", p.role), expected: p.dst_bytes, actual: raw.len() }); }
-                    else { dst.copy_from_slice(&raw); }
+                EntrySource::PackedEncoded { checkpoint, parts, total_bytes } => {
+                    let mut packed = vec![0u8; *total_bytes];
+                    for p in parts {
+                        let raw = read_location(checkpoint, p.location, &format!("{ctx}({})", p.role))?;
+                        let dst = &mut packed[p.offset..p.offset + p.dst_bytes];
+                        if p.widen_to_f32 { widen_scale_to_f32(&raw, &p.src_dtype, dst, &ctx)?; }
+                        else if raw.len() != p.dst_bytes { return Err(ExecError::ByteLengthMismatch { context: format!("{ctx}({})", p.role), expected: p.dst_bytes, actual: raw.len() }); }
+                        else { dst.copy_from_slice(&raw); }
+                    }
+                    Ok(packed)
                 }
-                packed
             }
         };
-        if !adapters.is_empty() && let Some(module_key) = key.strip_suffix(".weight") {
-            for (_, ov) in &adapters {
-                if !ov.is_empty() && ov.applies_to_slot(slot) {
-                    bytes = apply_adapter_overlay_bytes(module_key, &bytes, entry.meta.encoding, &ov.loras)
-                        .map_err(|e| ExecError::Backend { context: ctx.clone(), detail: e.to_string() })?;
-                }
-            }
+        if !has_matching_delta {
+            return load_raw();
         }
-        Ok(bytes)
+        let mk = module_key.expect("checked above");
+        let bake_all = || -> Result<(Vec<u8>, bool), ExecError> {
+            let mut bytes = load_raw()?;
+            let mut any_gpu = false;
+            for (_, ov) in &adapters {
+                if ov.is_empty() || !ov.applies_to_slot(slot) {
+                    continue;
+                }
+                let deltas = ov.loras.deltas_for(mk);
+                if deltas.is_empty() {
+                    continue;
+                }
+                let spec = DenseWeightSpec::new(
+                    entry.meta.encoding,
+                    deltas[0].out_features,
+                    deltas[0].in_features,
+                );
+                let (next, used_gpu) = bake_dense_weight_bytes(
+                    &ov.loras,
+                    mk,
+                    &bytes,
+                    spec,
+                    bake_engine.as_deref(),
+                    Some(&EngineDenseLoraGpuBaker),
+                )?;
+                bytes = next;
+                any_gpu |= used_gpu;
+            }
+            Ok((bytes, any_gpu))
+        };
+        if let Some(cache) = baked_cache {
+            let arc = cache.get_or_bake(BakedWeightKey::new(slot, key, epoch), bake_all)?;
+            Ok((*arc).clone())
+        } else {
+            Ok(bake_all()?.0)
+        }
     }
 }
 
@@ -487,7 +556,7 @@ fn build_checkpoint_entry(ck: &Arc<Checkpoint>, t: &CozyTensor, target_dtype: Op
             };
             if let Some(extra) = parts.iter().find(|p| !allowed.contains(&p.role.as_str())) { return Err(refuse(format!("{w_enc} part '{}' unsupported", extra.role))); }
             let &[n, k] = shape.as_slice() else { return Err(refuse(format!("quantized weight requires [n, k], got {shape:?}"))); };
-            let (packed_parts, total_bytes) = plan_packed_parts(t, w_enc, n as u64, k as u64, &refuse)?;
+            let (packed_parts, total_bytes) = plan_packed_parts(t, w_enc, n, k, &refuse)?;
             let encoded_meta = EncodedWeightMeta {
                 scheme: encoding.scheme.clone(), params: encoding.params.clone(),
                 parts: parts.iter().map(|p| EncodedWeightPart { role: p.role.clone(), dtype: p.dtype.to_string(), shape: p.shape.clone(), length: p.length }).collect(),
@@ -500,26 +569,27 @@ fn build_checkpoint_entry(ck: &Arc<Checkpoint>, t: &CozyTensor, target_dtype: Op
     }
 }
 
-fn plan_packed_parts(t: &CozyTensor, w_enc: WeightEncoding, n: u64, k: u64, refuse: &impl Fn(String) -> AuthorError) -> AuthorResult<(Vec<PackedPartPlan>, usize)> {
-    let mul = |a: u64, b: u64| a.checked_mul(b).ok_or_else(|| refuse("packed size overflow".into()));
-    let specs: Vec<(&'static str, u64, bool)> = match w_enc {
-        WeightEncoding::Int8 | WeightEncoding::Fp8 => vec![("weight", mul(n, k)?, false), ("scale", mul(n, 4)?, true)],
-        WeightEncoding::NvFp4 => vec![("weight", mul(n, k.div_ceil(2))?, false), ("scale", mul(n, k.div_ceil(16))?, false), ("scale_2", 4, true)],
-        _ => return Err(refuse(format!("unexpected quantized encoding {w_enc}"))),
-    };
-    let (mut cur, mut out) = (0u64, Vec::with_capacity(specs.len()));
-    for (role, dst_len, widen_to_f32) in specs {
-        let p = t.part(role).ok_or_else(|| refuse(format!("missing encoded part '{role}'")))?;
-        let offset = cur.checked_next_multiple_of(QUANT_PART_ALIGN).ok_or_else(|| refuse("offset overflow".into()))?;
-        cur = offset.checked_add(dst_len).ok_or_else(|| refuse("size overflow".into()))?;
+fn plan_packed_parts(t: &CozyTensor, w_enc: WeightEncoding, n: usize, k: usize, refuse: &impl Fn(String) -> AuthorError) -> AuthorResult<(Vec<PackedPartPlan>, usize)> {
+    let layout = w_enc
+        .quant_layout(&[n, k])
+        .ok_or_else(|| refuse(format!("no canonical {w_enc} device layout for [{n}, {k}]")))?;
+    let mut out = Vec::with_capacity(layout.parts().len());
+    for part in layout.parts() {
+        let p = t.part(part.role).ok_or_else(|| refuse(format!("missing encoded part '{}'", part.role)))?;
+        let widen_to_f32 = matches!(
+            (w_enc, part.role),
+            (WeightEncoding::Int8 | WeightEncoding::Fp8, "scale") | (WeightEncoding::NvFp4, "scale_2")
+        );
         out.push(PackedPartPlan {
-            role, location: p.at(), src_dtype: p.dtype.clone(), widen_to_f32,
-            offset: usize::try_from(offset).map_err(|_| refuse("offset exceeds usize".into()))?,
-            dst_bytes: usize::try_from(dst_len).map_err(|_| refuse("part exceeds usize".into()))?,
+            role: part.role,
+            location: p.at(),
+            src_dtype: p.dtype.clone(),
+            widen_to_f32,
+            offset: usize::try_from(part.offset).map_err(|_| refuse("offset exceeds usize".into()))?,
+            dst_bytes: usize::try_from(part.bytes).map_err(|_| refuse("part exceeds usize".into()))?,
         });
     }
-    let total = cur.checked_next_multiple_of(QUANT_PART_ALIGN).ok_or_else(|| refuse("total overflow".into()))?;
-    Ok((out, usize::try_from(total).map_err(|_| refuse("total exceeds usize".into()))?))
+    Ok((out, usize::try_from(layout.bytes).map_err(|_| refuse("total exceeds usize".into()))?))
 }
 
 fn companion_part_entry(ck: &Arc<Checkpoint>, p: &Part) -> Option<WeightEntry> {
@@ -547,9 +617,19 @@ pub fn derive_manifest_from_graph(graph: &OpGraph, is_quantizable: impl Fn(&str)
 fn collect_op_weights<'a>(graph: &'a OpGraph, node: &'a OpNode, out: &mut Vec<(&'a WeightRef, Vec<usize>)>) {
     let in0 = || node.inputs.first().and_then(|&id| graph.value_desc(id)).map(|d| d.shape.as_slice()).unwrap_or(&[]);
     match &node.op {
-        OpKind::Linear { in_features, out_features, weight, bias } | OpKind::ModulateLinear { in_features, out_features, weight, bias, .. } => {
+        OpKind::Linear { in_features, out_features, weight, bias } => {
             out.push((weight, vec![*out_features, *in_features]));
             if let Some(b) = bias { out.push((b, vec![*out_features])); }
+        }
+        OpKind::ModulateLinear { in_features, out_features, norm_weight, weight, bias, .. } => {
+            if let Some(nw) = norm_weight { out.push((nw, vec![*in_features])); }
+            out.push((weight, vec![*out_features, *in_features]));
+            if let Some(b) = bias { out.push((b, vec![*out_features])); }
+        }
+        OpKind::Modulate { weight, bias, .. } => {
+            let d = in0().last().copied().unwrap_or(0);
+            if let Some(w) = weight { out.push((w, vec![d])); }
+            if let Some(b) = bias { out.push((b, vec![d])); }
         }
         OpKind::RmsNorm { weight: Some(w), .. } => out.push((w, vec![in0().last().copied().unwrap_or(0)])),
         OpKind::LayerNorm { weight, bias, .. } => { let d = in0().last().copied().unwrap_or(0); if let Some(w) = weight { out.push((w, vec![d])); } if let Some(b) = bias { out.push((b, vec![d])); } }

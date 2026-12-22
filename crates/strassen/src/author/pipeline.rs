@@ -42,10 +42,11 @@ pub fn compile_plan_for<B: ExecBackend>(
     backend: &B,
     hw_budget: &HardwareBudget,
 ) -> Result<PlanLadder, PlanError> {
+    let calibrated = backend.calibrate_budget(Some(graph.fingerprint), *hw_budget);
     compile_plan_ladder_prepared(
         graph,
         backend.target(),
-        hw_budget,
+        &calibrated,
         |node: &OpNode, choice: &KernelChoice| backend.workspace_bytes(graph, node, choice),
     )
 }
