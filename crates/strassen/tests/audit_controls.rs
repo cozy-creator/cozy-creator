@@ -333,6 +333,7 @@ fn p2_9_sample_reports_completed_intervals_one_to_total() {
         }))
         .unwrap();
     });
+    drop(host);
     assert_eq!(seen, vec![(1, 3), (2, 3), (3, 3)]);
 }
 
