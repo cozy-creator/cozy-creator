@@ -1041,8 +1041,7 @@ impl Runs {
                     .find(|d| d.name == "cozy-runtime")
                     .map(|d| d.version)
                     .unwrap_or_default(),
-                // Why this environment does not run the machine's own SDK; empty when it does.
-                warning: record.sdk_fallback,
+                warning: String::new(),
                 hub: installed.hub,
             });
         }

@@ -5,10 +5,8 @@
 //! entries no environment links, settled logs, memoized stages, update downloads, unused
 //! generations (then the uv entries only they linked), compiled kernels, only when they alone
 //! lift it, and last, once the store evicted what it may, a run's held outputs (`Objects::make_room`). Garbage goes every sweep once
-//! idle: a run's result copies once nothing reads them, a generation
-//! whose build failed, an editable environment no generation names, a Runtime pair neither
-//! selected nor kept to roll back to, an unbound environment on a PyTorch base no longer active,
-//! then that base once no environment links it. Only bytes an unlink frees on the measured filesystem count:
+//! idle: a run's result copies once nothing reads them and a generation whose build failed.
+//! Only bytes an unlink frees on the measured filesystem count:
 //! single-link files this process does not hold open, on that filesystem. Optional cache
 //! writes are skipped on a low disk. Never evicted: result copies a client hasn't read (durable
 //! outputs), an output a run is using or was read within `IDLE`, the same TTL for the rest,
@@ -166,8 +164,6 @@ pub(crate) struct Caches<'a> {
 pub(crate) enum Kind {
     Staging,
     Object,
-    Editable,
-    Pair,
     Result,
     Log,
     Memo,
@@ -184,8 +180,6 @@ impl Kind {
             Kind::Result => "result copies",
             Kind::Log => "logs",
             Kind::Memo => "memoized stages",
-            Kind::Editable => "editable environments no generation names",
-            Kind::Pair => "Runtime pairs no longer selected",
             Kind::Update => "update downloads",
             Kind::Generation => "package environments",
             Kind::Kernel => "kernel caches",
@@ -358,8 +352,7 @@ fn releasable(path: &Path, filesystem: u64, open: &HashSet<FileId>) -> Option<u6
     }
 }
 
-/// Kernel entries of every namespace no live process holds, each with its namespace's lock:
-/// one compiled kernel (a `triton` or `flash-attn4` entry) or one generation's torch kernels.
+/// Kernel entries of every namespace no live process holds, each with its namespace's lock.
 /// A namespace is locked only while it is read, and again around each entry's removal.
 fn kernel_entries(caches: &KernelCaches) -> Vec<(PathBuf, PathBuf)> {
     let mut entries = vec![];
@@ -381,16 +374,7 @@ fn kernel_entries(caches: &KernelCaches) -> Vec<(PathBuf, PathBuf)> {
             .flatten()
             .flatten()
         {
-            match child.file_name().to_str() {
-                Some("triton" | "flash-attn4") => entries.extend(
-                    fs::read_dir(child.path())
-                        .into_iter()
-                        .flatten()
-                        .flatten()
-                        .map(|e| (e.path(), guard.clone())),
-                ),
-                _ => entries.push((child.path(), guard.clone())),
-            }
+            entries.push((child.path(), guard.clone()));
         }
     }
     entries
@@ -470,8 +454,7 @@ pub(crate) fn sweep(caches: &Caches) -> io::Result<Swept> {
         }
     }
     // Garbage once idle, each sweep: a generation whose build failed or was cut short (no
-    // record, its build lock free), an editable environment no generation names, a Runtime pair
-    // neither selected nor kept to roll back to.
+    // record, its build lock free).
     let mut garbage = |kind, path: &Path, used| {
         let bytes = releasable(path, filesystem, &open).unwrap_or(0);
         if unused_for(used, IDLE) && remove(path) {
@@ -480,12 +463,10 @@ pub(crate) fn sweep(caches: &Caches) -> io::Result<Swept> {
     };
     let generations = caches.catalog.root();
     let engine_dir = generations.parent().unwrap_or(generations);
-    let mut named = HashSet::new();
     // Generations unbound by any installation, unfinished run or configured package: a
     // resolve touches `.hold`, and a holder's shared lock on it refuses collection.
     for entry in fs::read_dir(generations)?.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        named.extend(fs::read_link(entry.path().join("env")).ok().and_then(|env| durable::canonical(&env).ok()));
         if name.starts_with(".collect-") {
             remove(&entry.path()); // an interrupted collection
         } else if name.len() == 32
@@ -503,24 +484,6 @@ pub(crate) fn sweep(caches: &Caches) -> io::Result<Swept> {
                 lock => lock,
             };
             garbage(Kind::Generation, &entry.path(), modified(&entry.path()));
-        }
-    }
-    let homes = fs::read_dir(engine_dir.join("editable")).into_iter().flatten().flatten();
-    let homes = homes.flat_map(|actor| fs::read_dir(actor.path()).into_iter().flatten().flatten());
-    for env in homes.flat_map(|home| fs::read_dir(home.path()).into_iter().flatten().flatten()) {
-        let unnamed = durable::canonical(&env.path()).is_ok_and(|path| !named.contains(&path));
-        // Projects' own generations name these too, and a closed project's are unseen here: one unnamed here goes
-        // as a generation does, past its TTL or least recently installed on a low disk (cl-984).
-        if env.file_name().to_string_lossy().starts_with("env-") && unnamed {
-            add(Kind::Editable, env.path(), modified(&env.path()), None);
-        }
-    }
-    let kept = crate::machine::update::kept_pairs(engine_dir);
-    for pair in fs::read_dir(engine_dir.join("sdk")).into_iter().flatten().flatten() {
-        let name = pair.file_name();
-        if name.to_string_lossy().starts_with("candidate-") && !kept.iter().any(|k| k.file_name() == Some(&name)) {
-            // A pair being staged is written to throughout.
-            garbage(Kind::Pair, &pair.path(), last_use(&pair.path()));
         }
     }
     // An update's staged and downloaded files: a dev build sent again, a release fetched again.
@@ -776,15 +739,11 @@ pub(crate) fn measure_usage(
 ) {
     let (reclaimable, store) = (store.room().map_or(0, |room| room_freed(&room, letting)), store.root());
     let generations = engine.join("generations");
-    let editable = engine.join("editable");
     let changed = ENVIRONMENTS_CHANGED.load(std::sync::atomic::Ordering::Acquire);
     let kept = (*ENVIRONMENTS.lock().unwrap()).filter(|(at, ..)| *at == changed).map(|(_, environments, runtime)| (environments, runtime));
     let (environments, runtime) = kept.unwrap_or_else(|| {
         let named = |e: &fs::DirEntry| !e.file_name().to_string_lossy().starts_with('.');
-        let mut environments: u64 = fs::read_dir(&generations).into_iter().flatten().flatten().filter(named).map(|g| own(&g.path())).sum();
-        let homes = fs::read_dir(&editable).into_iter().flatten().flatten().flat_map(|a| fs::read_dir(a.path()).into_iter().flatten().flatten());
-        let envs = homes.flat_map(|home| fs::read_dir(home.path()).into_iter().flatten().flatten()).filter(|e| e.file_name().to_string_lossy().starts_with("env-"));
-        environments += envs.map(|env| own(&env.path())).sum::<u64>();
+        let environments: u64 = fs::read_dir(&generations).into_iter().flatten().flatten().filter(named).map(|g| own(&g.path())).sum();
         let runtime = 0;
         // Kept at the count it began at: a change while it walked is walked again.
         *ENVIRONMENTS.lock().unwrap() = Some((changed, environments, runtime));

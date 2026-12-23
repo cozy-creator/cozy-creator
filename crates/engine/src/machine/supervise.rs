@@ -638,7 +638,7 @@ mod tests {
             "rollback" if count < 3 => {
                 if count == 1 {
                     let status = super::super::update::Status { state: "starting".into(), ..Default::default() };
-                    let pending = serde_json::json!({"status": status, "sdk_before": null, "binary": null});
+                    let pending = serde_json::json!({"status": status, "binary": null});
                     std::fs::write(paths.update("pending.json"), serde_json::to_vec(&pending).unwrap()).unwrap();
                 }
                 std::process::exit(7);

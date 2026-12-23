@@ -7806,8 +7806,6 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
             });
             (read, format!("{}/{function}@{}", release.package, release.release), models, gpu)
         }
-        // Local code: as its machine's estimate names it; one that builds models wants a GPU.
-        Some(v1::Source::Local(local)) => (None, format!("{}/{function}", local.manifest), vec![], !row.spec.models.is_empty()),
         _ => (None, row.target.clone(), vec![], false),
     };
     let cost = match read.as_ref() {

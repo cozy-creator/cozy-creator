@@ -227,7 +227,6 @@ struct StrassenPending {
 #[derive(Serialize, Deserialize)]
 struct Pending {
     status: Status,
-    sdk_before: Option<PathBuf>,
     /// A binary activation's launch path, whose `.cozy-previous` a rollback renames back.
     #[serde(default)]
     binary: Option<PathBuf>,
@@ -267,7 +266,7 @@ const DEV: &str = "binary-dev";
 pub(crate) enum Recovered {
     /// There was none.
     Nothing,
-    /// Links (and a binary) were restored; this image starts its service.
+    /// The previous binary (and Strassen files) were restored; this image starts its service.
     Restored,
     /// The binary at this launch path is not this image's and was selected: exec it.
     Exec(PathBuf),
@@ -371,13 +370,10 @@ impl Paths {
             }
         }
     }
-    fn current_sdk_link(&self) -> PathBuf {
-        self.engine.join("sdk/current")
-    }
 }
 
-/// Restores what a failed activation replaced: the SDK link, and a binary activation's previous
-/// binary, renamed back over the launch path.
+/// Restores what a failed activation replaced: a binary activation's previous binary (renamed
+/// back over the launch path) and any backed-up Strassen files.
 pub(crate) fn rollback_pending(paths: &Paths, cause: &str) -> io::Result<Recovered> {
     let Some(pending) = read_pending(paths)? else {
         return Ok(Recovered::Nothing);
@@ -385,10 +381,9 @@ pub(crate) fn rollback_pending(paths: &Paths, cause: &str) -> io::Result<Recover
     let mut status = latest(paths, pending.status)?;
     status.error = cause.into();
     status.enter("rolled_back");
-    // Persist the decision before changing the link. A crash during rollback then resumes
+    // Persist the decision before restoring files. A crash during rollback then resumes
     // rollback, even when the candidate had already published its starting marker.
     write_json(&paths.update("status.json"), &status)?;
-    relink(&paths.current_sdk_link(), pending.sdk_before.as_deref())?;
     if let Some(launch) = &pending.binary {
         // Gone once renamed: a rollback resumed after this step finds the launch path restored.
         match fs::rename(super::binary::previous(launch), launch) {
@@ -451,13 +446,6 @@ pub(crate) fn recover_activation(paths: &Paths) -> io::Result<Recovered> {
             rollback_pending(paths, &format!("machine_restarted: cozy {VERSION} does not know update state {state}"))
         }
     }
-}
-
-/// The Runtime pairs under `engine`'s `sdk/` the machine may run again: the selected one and,
-/// while an activation is pending, the one it rolls back to. Any other is never used again.
-pub(crate) fn kept_pairs(engine: &Path) -> Vec<PathBuf> {
-    let pending: Option<Pending> = fs::read(engine.join("update/pending.json")).ok().and_then(|raw| serde_json::from_slice(&raw).ok());
-    fs::read_link(engine.join("sdk/current")).ok().into_iter().chain(pending.and_then(|p| p.sdk_before)).collect()
 }
 
 fn read_pending(paths: &Paths) -> io::Result<Option<Pending>> {
@@ -804,7 +792,6 @@ impl Updates {
         };
         let pending = Pending {
             status: status.clone(),
-            sdk_before: previous_link(&self.paths.current_sdk_link())?,
             binary: Some(launch.to_path_buf()),
             dev: false,
             manual_engine: false,
@@ -1504,7 +1491,6 @@ impl Updates {
         };
         let pending = Pending {
             status: self.state.lock().unwrap().status.clone().unwrap_or_default(),
-            sdk_before: previous_link(&self.paths.current_sdk_link())?,
             binary: binary.as_ref().map(|b| b.launch.clone()),
             dev: binary.as_ref().is_some_and(|b| b.dev),
             manual_engine: binary.as_ref().is_some_and(|b| b.dev),
@@ -2235,52 +2221,6 @@ fn restore_strassen_backups(backups: &[StrassenBackup]) -> io::Result<()> {
     }
 }
 
-/// Reads the current target of symlink `link`, or `None` if it does not exist.
-fn previous_link(link: &Path) -> io::Result<Option<PathBuf>> {
-    match fs::read_link(link) {
-        Ok(target) => Ok(Some(target)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-/// Points `link` at `target` atomically, or removes it. Windows renames nothing over a directory
-/// link, so there the old link goes first; a crash between leaves no link, and the pending
-/// activation's recovery links it again.
-pub(crate) fn relink(link: &Path, target: Option<&Path>) -> io::Result<()> {
-    let Some(target) = target else {
-        return match unlink(link) {
-            Ok(()) => Ok(platform::durable::sync_dir(link.parent().expect("link has a parent"))?),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e),
-        };
-    };
-    let dir = link
-        .parent()
-        .ok_or_else(|| invalid("a link needs a directory"))?;
-    fs::create_dir_all(dir)?;
-    // The first activation creates the link's directory. Its entry must survive with the link.
-    platform::durable::sync_dir(dir.parent().ok_or_else(|| invalid("a link directory needs a parent"))?)?;
-    let temp = dir.join(format!(".link-{}", hex(&super::identity::random::<8>()?)));
-    platform::durable::symlink(target, &temp)?;
-    #[cfg(windows)]
-    match unlink(link) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-        _ => {}
-    }
-    fs::rename(&temp, link)?;
-    Ok(platform::durable::sync_dir(dir)?)
-}
-
-/// Removes the link itself, never its target: a Windows directory link is a directory entry.
-fn unlink(link: &Path) -> io::Result<()> {
-    #[cfg(windows)]
-    if std::os::windows::fs::FileTypeExt::is_symlink_dir(&fs::symlink_metadata(link)?.file_type()) {
-        return fs::remove_dir(link);
-    }
-    fs::remove_file(link)
-}
-
 /// Commit requested machine settings together through the shared `api::config::set_key` writer,
 /// preserving other fields/comments (`cl-1380`). Zero removes `machine.gpu_memory_limit`.
 fn write_machine_settings(path: &Path, limit: Option<u64>, mode: Option<api::config::MachineMode>) -> io::Result<()> {
@@ -2635,7 +2575,6 @@ mod tests {
                 state: "starting".into(),
                 ..Default::default()
             },
-            sdk_before: None,
             binary: None,
             dev: false,
             manual_engine: false,
@@ -2685,7 +2624,6 @@ mod tests {
                 state: "starting".into(),
                 ..Default::default()
             },
-            sdk_before: None,
             binary: Some(fake_launch),
             dev: false,
             manual_engine: false,
@@ -2895,7 +2833,6 @@ mod tests {
         boot_status.enter("starting");
         let pending = Pending {
             status: boot_status.clone(),
-            sdk_before: None,
             binary: Some(fake_launch),
             dev: false,
             manual_engine: false,
@@ -3016,7 +2953,7 @@ mod tests {
         let mut boot_status = Status { operation: "op-boot-blocked".into(), ..Default::default() };
         boot_status.enter("preparing");
         let pending = Pending {
-            status: boot_status.clone(), sdk_before: None, binary: None, dev: false,
+            status: boot_status.clone(), binary: None, dev: false,
             manual_engine: false, manual_strassen: false, strassen: None,
         };
         write_json(&paths.update("status.json"), &boot_status).unwrap();
@@ -3037,5 +2974,18 @@ mod tests {
         assert!(read_json::<Vec<Queued>>(&paths.update("queued.json")).unwrap_or_default().is_empty());
         let (code, msg) = updates.request(noop_cozy_request("op-after-blocked"), |_| panic!("exit")).expect_err("refused");
         assert!(code == 409 && msg.starts_with("update_commit_blocked:"));
+    }
+
+    #[test]
+    fn legacy_pending_json_with_sdk_before_deserializes() {
+        let raw = serde_json::json!({
+            "status": Status { operation: "op-legacy".into(), state: "starting".into(), ..Default::default() },
+            "sdk_before": null,
+            "binary": null,
+            "dev": false,
+        });
+        let pending: Pending = serde_json::from_value(raw).expect("legacy pending.json must deserialize");
+        assert_eq!(pending.status.operation, "op-legacy");
+        assert!(pending.binary.is_none());
     }
 }

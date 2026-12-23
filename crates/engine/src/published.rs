@@ -1655,20 +1655,14 @@ impl Publisher {
                 "package": request.package,
                 "version": release,
                 "application": application,
-                "python": "",
                 "native_executor": native,
                 "dependencies": [
                     {"name": native.kind_str(), "version": env!("CARGO_PKG_VERSION")},
                     {"name": "tensorfs", "version": tensorfs::VERSION},
                 ],
                 "interface": card.interface,
-                "sdk": "wasm",
-                "sdk_fallback": "",
-                "runtime_build": "",
                 "environment": identity,
                 "source_digest": source_digest,
-                "callees": [],
-                "closures": {},
             });
             publish_generation(&gen_dir, &record)?;
         }
@@ -3093,20 +3087,14 @@ pub(crate) fn publish_native_generation(
         "package": package,
         "version": release,
         "application": application,
-        "python": "",
         "native_executor": native,
         "dependencies": [
             {"name": native.kind_str(), "version": env!("CARGO_PKG_VERSION")},
             {"name": "tensorfs", "version": tensorfs::VERSION},
         ],
         "interface": effective_interface,
-        "sdk": "native",
-        "sdk_fallback": "",
-        "runtime_build": "",
         "environment": identity,
         "source_digest": source_digest,
-        "callees": [],
-        "closures": {},
     });
     publish_generation(&dir, &record)
 }

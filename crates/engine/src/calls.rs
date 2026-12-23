@@ -1326,17 +1326,16 @@ pub(crate) fn observe(engine: &Engine, pool: &crate::gpu_service::Pool, id: &str
 /// invocable of the environment declared `memoize=True`.
 fn pure_callables(generation: &crate::catalog::Generation) -> std::collections::HashSet<(String, String)> {
     let mut set = std::collections::HashSet::new();
-    for iface in std::iter::once(&generation.interface).chain(generation.callees.iter().map(|c| &c.interface)) {
-        let pkg = iface.get("package").and_then(Value::as_str);
-        for entry in api::interface::entrypoints(iface) {
-            if !api::interface::memoized(entry) {
-                continue;
-            }
-            if let Some((module, export)) = api::interface::callable(entry) {
-                set.insert((module.into(), export.into()));
-                if let Some(pkg) = pkg.filter(|p| !p.is_empty() && *p != module) {
-                    set.insert((pkg.into(), export.into()));
-                }
+    let iface = &generation.interface;
+    let pkg = iface.get("package").and_then(Value::as_str);
+    for entry in api::interface::entrypoints(iface) {
+        if !api::interface::memoized(entry) {
+            continue;
+        }
+        if let Some((module, export)) = api::interface::callable(entry) {
+            set.insert((module.into(), export.into()));
+            if let Some(pkg) = pkg.filter(|p| !p.is_empty() && *p != module) {
+                set.insert((pkg.into(), export.into()));
             }
         }
     }
@@ -1375,12 +1374,10 @@ fn invocables(
             .map(|(app, iface)| (app.as_str(), iface, true))
             .collect()
     } else {
-        std::iter::once((application, own, false))
-            .chain(std::iter::once((generation.application.as_str(), &generation.interface, false)))
-            .chain(generation.callees.iter().map(|c| {
-                (c.application.as_str(), &c.interface, c.package == crate::catalog::BUILTIN_PACKAGE)
-            }))
-            .collect()
+        vec![
+            (application, own, false),
+            (generation.application.as_str(), &generation.interface, false),
+        ]
     };
     let mut runtime_registry: Option<Option<Arc<api::registry::Registry>>> = None;
     for (owner, interface, builtin) in apps {
@@ -1885,10 +1882,6 @@ mod wasm_invocable_tests {
             dependencies: vec![],
             interface: own_iface.clone(),
             source_digest: String::new(),
-            callees: vec![],
-            closures: std::collections::BTreeMap::new(),
-            sdk_fallback: String::new(),
-            runtime_build: String::new(),
             environment: String::new(),
         };
 
@@ -2400,39 +2393,22 @@ mod wasm_invocable_tests {
         perms.set_mode(0o755);
         std::fs::set_permissions(&script, perms).unwrap();
 
-        // 1. Native Strassen generation calling built-in `_/flux.3-klein/image` whose raw manifest
-        //    has no pre-stamped `schema_hash`: `invocables` resolves the real `--describe` hash!
+        // 1. Native Strassen generation (`_/flux.3-klein`) whose raw manifest has no pre-stamped
+        //    `schema_hash`: `invocables` resolves the real `--describe` hash!
         let klein = api::builtins::find("flux.3-klein").expect("flux.3-klein builtin");
         let raw_klein_iface = klein.spec.to_package_manifest_json();
-        let own_iface = json!({
-            "format": "cozy.package/1",
-            "package": "acme/my-workflow",
-            "release": "0.1.0",
-            "functions": []
-        });
         let native_gen = crate::catalog::Generation {
             identity: "gen-native-test".into(),
-            package: "acme/my-workflow".into(),
-            version: "0.1.0".into(),
-            application: "my_workflow:app".into(),
+            package: klein.package.into(),
+            version: klein.release.into(),
+            application: klein.application.into(),
             native_executor: Some(crate::native_executor::NativeExecutor::Strassen(script.clone())),
             dependencies: vec![],
-            interface: own_iface.clone(),
+            interface: raw_klein_iface.clone(),
             source_digest: String::new(),
-            callees: vec![crate::catalog::Callee {
-                distribution: "flux.3-klein".into(),
-                version: klein.release.into(),
-                application: klein.application.into(),
-                interface: raw_klein_iface,
-                source_digest: String::new(),
-                package: klein.package.into(),
-            }],
-            closures: std::collections::BTreeMap::new(),
-            sdk_fallback: String::new(),
-            runtime_build: String::new(),
             environment: String::new(),
         };
-        let (_, native_callables) = invocables(&native_gen, "my_workflow:app", &own_iface);
+        let (_, native_callables) = invocables(&native_gen, klein.application, &raw_klein_iface);
         let (_, _, _, resolved_klein_hash) = native_callables
             .get(&("_/flux.3-klein".into(), "image".into()))
             .and_then(Option::as_ref)
@@ -2463,6 +2439,12 @@ mod wasm_invocable_tests {
         assert_eq!(mismatch.0, "schema_mismatch");
 
         // 2. Wasm generation calling built-in `_/qwen-image-2/generate`: resolves `--describe` hash too!
+        let own_iface = json!({
+            "format": "cozy.package/1",
+            "package": "acme/my-wasm",
+            "release": "0.1.0",
+            "functions": []
+        });
         let wasm_gen = crate::catalog::Generation {
             identity: "gen-wasm-test".into(),
             package: "acme/my-wasm".into(),
@@ -2478,10 +2460,6 @@ mod wasm_invocable_tests {
             dependencies: vec![],
             interface: own_iface.clone(),
             source_digest: String::new(),
-            callees: vec![],
-            closures: std::collections::BTreeMap::new(),
-            sdk_fallback: String::new(),
-            runtime_build: String::new(),
             environment: String::new(),
         };
         let (_, wasm_callables) = invocables(&wasm_gen, "my_wasm:app", &own_iface);

@@ -21,20 +21,14 @@ pub(crate) enum Memo {
 /// What keys a memoized function's code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Basis {
-    /// Its own package's function: its module and the modules of its package it imports.
-    Closure,
-    /// Its package's whole source, which a closure could not be read for.
+    /// Its package's whole source.
     Package,
-    /// Another package's function: the operation identity its source declares.
-    Identity,
 }
 
 impl Basis {
     pub(crate) fn name(self) -> &'static str {
         match self {
-            Basis::Closure => "closure",
             Basis::Package => "package",
-            Basis::Identity => "identity",
         }
     }
 }
@@ -116,30 +110,13 @@ pub(crate) fn models(plan: Option<&Plan>, choices: &[ModelChoice]) -> Value {
 }
 
 /// A memoized function's operation identity, the same on every machine, with the module and the
-/// export: the root's own function by its package and the code closure this machine's Runtime
-/// read from its source, a callee's by its package and the identity this machine read from its
-/// installed source, else its package's files. The root's own description is its caller's, so
-/// only this machine's reading keys it. A package with none of these memoizes nothing.
+/// export: keyed by the package's source digest. A package without one memoizes nothing.
 pub(crate) fn operation(generation: &Generation, application: &str, invocable: &Value) -> Option<(String, Basis)> {
+    if !(application.is_empty() || application == generation.application) {
+        return None;
+    }
     let (module, export) = (invocable["module"].as_str()?, invocable["export"].as_str()?);
-    let identity = invocable["operation_identity"].as_str().filter(|identity| {
-        identity
-            .strip_prefix("sha256:")
-            .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
-    });
-    let (base, basis) = match application.is_empty() || application == generation.application {
-        true => match generation.closures.get(&format!("{module}:{export}")) {
-            Some(closure) => (format!("{}\0{closure}", generation.package), Basis::Closure),
-            None => (generation.source_digest.clone(), Basis::Package),
-        },
-        false => {
-            let callee = generation.callees.iter().find(|c| c.application == application)?;
-            match identity {
-                Some(identity) => (format!("{}\0{identity}", callee.package), Basis::Identity),
-                None => (callee.source_digest.clone(), Basis::Package),
-            }
-        }
-    };
+    let base = &generation.source_digest;
     let operation = format!("sha256:{}", sha256::hex_digest(format!("{base}\0{module}\0{export}").as_bytes()));
-    (!base.is_empty()).then_some((operation, basis))
+    (!base.is_empty()).then_some((operation, Basis::Package))
 }
