@@ -1,31 +1,29 @@
-//! Pure `strassen::author::Net` Dual Aggregation Transformer v2 (`DAT2`) forward math and
-//! `run_tiled_2d` / `LiveExecBackend` (`CudaExecBackend`) runner.
+//! Pure `strassen::prelude::Ops<'g>` Dual Aggregation Transformer v2 (`DAT2`) forward math,
+//! declarative `CheckpointWeightStore` mounting, aligned `TilePlan` construction (`ALIGN = 32`,
+//! `edge = overlap * scale`, `Accum::F64`), and pure-media resize/alpha helpers.
 //!
 //! Matches `spandrel`'s `DAT` (`architectures/DAT/__arch/DAT.py`) and `upscale-models`
 //! (`packages@origin/release/0.28.0`) with zero duplicated tiling, arena, VMM, or session
 //! plumbing:
 //! - `conv_first` (3×3, pad 1) + `before_RG.1` (`LayerNorm(1e-5)`)
-//! - Residual Groups (`layers.{rg_idx}` as `net.block` regions): alternating even `DSTB`
+//! - Residual Groups (`layers.{rg_idx}` as `ops.block` regions): alternating even `DSTB`
 //!   (`AdaptiveSpatialAttention`: dual orthogonal windows, cyclic shift & `-100.0` mask,
 //!   `DynamicPosBias`, AIM) and odd `DCTB` (`AdaptiveChannelAttention`: L2-normalized channel
 //!   attention scaled by `temperature` and swapped AIM), followed by `SGFN` and `1conv`/`3conv`
 //! - `norm` + `conv_after_body` + residual skip + `PixelShuffle` / `PixelShuffleDirect` head.
+
+#![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 use strassen::author::{
-    AuthorError, AuthorResult, BiasMode, MemoryWeightResolver, Net, Tiled2dConfig, Tiled2dOutcome,
-    Value, WeightSlot, decode_f32_slice, encode_f32_slice, run_tiled_2d,
+    CheckpointMount, CheckpointWeightStore, decode_f32_slice, encode_f32_slice,
 };
-use strassen::exec::{
-    CudaExecBackend, ExecBackend, ExecError, HardwareBudget, LiveExecBackend, OomStepDownRunner,
-    TensorDesc, WeightByteSource, WeightEncoding,
-};
-use strassen::model::{NoopCallbacks, RunCallbacks};
-use strassen::weights::WeightLoader;
-use strassen::{DType, Engine, Error, Layout, Result};
+use strassen::exec::WeightEncoding;
+use strassen::prelude::*;
+use strassen::{Error, Result};
 use strassen_media::resize::RoundingMode;
 use tensorfs::format::Dtype as CozyDtype;
 use tensorfs::store::Checkpoint;
@@ -45,6 +43,9 @@ pub const TILE: usize = 512;
 /// Overlap between adjacent tiles in input pixels (`upscale_models/model.py`).
 pub const OVERLAP: usize = 32;
 
+/// Spatial tile alignment matching canonical DAT2 `split_size = (8, 32)` (`upscale_models/model.py`).
+pub const ALIGN: usize = 32;
+
 /// Minimum spatial side supported by DAT (`SizeRequirements(minimum=16)`).
 pub const MIN_SIDE: usize = 16;
 
@@ -52,17 +53,17 @@ pub const MIN_SIDE: usize = 16;
 pub const DAT_RGB_MEAN: [f32; 3] = [0.4488, 0.4371, 0.4040];
 
 // ============================================================================
-// Pure `strassen::author::Net` DAT-2 Forward Graph
+// Pure `strassen::prelude::Ops<'g>` DAT-2 Forward Graph
 // ============================================================================
 
-fn nchw_to_blc<'p>(net: &Net<'p>, x: Value<'p>) -> AuthorResult<Value<'p>> {
-    let [b, c, h, w] = shape4(net, x, "nchw_to_blc")?;
-    let flat = net.reshape(x, [b, c, h * w])?;
-    net.permute(flat, &[0, 2, 1])
+fn nchw_to_blc<'g>(ops: &Ops<'g>, x: Value<'g>) -> AuthorResult<Value<'g>> {
+    let [b, c, h, w] = shape4(ops, x, "nchw_to_blc")?;
+    let flat = ops.reshape(x, [b, c, h * w])?;
+    ops.permute(flat, &[0, 2, 1])
 }
 
-fn blc_to_nchw<'p>(net: &Net<'p>, x: Value<'p>, h: usize, w: usize) -> AuthorResult<Value<'p>> {
-    let s = net.shape(x)?;
+fn blc_to_nchw<'g>(ops: &Ops<'g>, x: Value<'g>, h: usize, w: usize) -> AuthorResult<Value<'g>> {
+    let s = ops.shape(x)?;
     if s.len() != 3 || s[1] != h * w {
         return Err(AuthorError::InvalidShape {
             op: "blc_to_nchw".to_owned(),
@@ -70,12 +71,12 @@ fn blc_to_nchw<'p>(net: &Net<'p>, x: Value<'p>, h: usize, w: usize) -> AuthorRes
         });
     }
     let [b, _, c] = [s[0], s[1], s[2]];
-    let tr = net.permute(x, &[0, 2, 1])?;
-    net.reshape(tr, [b, c, h, w])
+    let tr = ops.permute(x, &[0, 2, 1])?;
+    ops.reshape(tr, [b, c, h, w])
 }
 
-fn shape4<'p>(net: &Net<'p>, x: Value<'p>, op: &str) -> AuthorResult<[usize; 4]> {
-    let s = net.shape(x)?;
+fn shape4<'g>(ops: &Ops<'g>, x: Value<'g>, op: &str) -> AuthorResult<[usize; 4]> {
+    let s = ops.shape(x)?;
     if s.len() != 4 {
         return Err(AuthorError::InvalidShape {
             op: op.to_owned(),
@@ -85,12 +86,12 @@ fn shape4<'p>(net: &Net<'p>, x: Value<'p>, op: &str) -> AuthorResult<[usize; 4]>
     Ok([s[0], s[1], s[2], s[3]])
 }
 
-fn dynamic_pos_bias_forward<'p>(
-    pos: &Net<'p>,
-    rpe_biases: Value<'p>,
+fn dynamic_pos_bias_forward<'g>(
+    pos: &Ops<'g>,
+    rpe_biases: Value<'g>,
     pos_dim: usize,
     num_heads: usize,
-) -> AuthorResult<Value<'p>> {
+) -> AuthorResult<Value<'g>> {
     let h = pos.linear_bias("pos_proj", rpe_biases, pos_dim)?;
     let h = pos.relu(pos.layer_norm("pos1.0", h, LAYER_NORM_EPS, true)?)?;
     let h = pos.linear_bias("pos1.2", h, pos_dim)?;
@@ -101,9 +102,9 @@ fn dynamic_pos_bias_forward<'p>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn spatial_branch_forward<'p>(
-    branch: &Net<'p>,
-    qkv_blc: Value<'p>,
+fn spatial_branch_forward<'g>(
+    branch: &Ops<'g>,
+    qkv_blc: Value<'g>,
     batch: usize,
     h: usize,
     w: usize,
@@ -115,7 +116,7 @@ fn spatial_branch_forward<'p>(
     shift_w: usize,
     dim: usize,
     num_heads: usize,
-) -> AuthorResult<Value<'p>> {
+) -> AuthorResult<Value<'g>> {
     let pos_dim = (dim / 4) / 4;
     let head_dim = dim / num_heads;
     let num_rpe = (2 * h_sp - 1) * (2 * w_sp - 1);
@@ -140,12 +141,12 @@ fn spatial_branch_forward<'p>(
     branch.window_unpartition_unshift(attn_win, batch, h, w, ph, pw, h_sp, w_sp, shift_h, shift_w)
 }
 
-fn aim_dwconv<'p>(
-    attn: &Net<'p>,
-    v_nchw: Value<'p>,
+fn aim_dwconv<'g>(
+    attn: &Ops<'g>,
+    v_nchw: Value<'g>,
     dim: usize,
     abs_var: bool,
-) -> AuthorResult<Value<'p>> {
+) -> AuthorResult<Value<'g>> {
     let h = attn.conv2d_grouped(
         "dwconv.0",
         v_nchw,
@@ -160,12 +161,12 @@ fn aim_dwconv<'p>(
     attn.gelu_erf(h)
 }
 
-fn aim_channel_interaction<'p>(
-    attn: &Net<'p>,
-    x_nchw: Value<'p>,
+fn aim_channel_interaction<'g>(
+    attn: &Ops<'g>,
+    x_nchw: Value<'g>,
     dim: usize,
     abs_var: bool,
-) -> AuthorResult<Value<'p>> {
+) -> AuthorResult<Value<'g>> {
     let mid = dim / 8;
     let h = attn.adaptive_avg_pool2d_1x1(x_nchw)?;
     let h = attn.conv2d("channel_interaction.1", h, mid, [1, 1], [1, 1], [0, 0])?;
@@ -174,12 +175,12 @@ fn aim_channel_interaction<'p>(
     attn.conv2d("channel_interaction.4", h, dim, [1, 1], [1, 1], [0, 0])
 }
 
-fn aim_spatial_interaction<'p>(
-    attn: &Net<'p>,
-    x_nchw: Value<'p>,
+fn aim_spatial_interaction<'g>(
+    attn: &Ops<'g>,
+    x_nchw: Value<'g>,
     dim: usize,
     abs_var: bool,
-) -> AuthorResult<Value<'p>> {
+) -> AuthorResult<Value<'g>> {
     let mid = dim / 16;
     let h = attn.conv2d("spatial_interaction.0", x_nchw, mid, [1, 1], [1, 1], [0, 0])?;
     let h = attn.batch_norm_2d("spatial_interaction.1", h, BATCH_NORM_EPS, abs_var)?;
@@ -187,12 +188,12 @@ fn aim_spatial_interaction<'p>(
     attn.conv2d("spatial_interaction.3", h, 1, [1, 1], [1, 1], [0, 0])
 }
 
-fn linear_qkv<'p>(
-    attn: &Net<'p>,
-    x: Value<'p>,
+fn linear_qkv<'g>(
+    attn: &Ops<'g>,
+    x: Value<'g>,
     out_features: usize,
     qkv_bias: bool,
-) -> AuthorResult<Value<'p>> {
+) -> AuthorResult<Value<'g>> {
     if qkv_bias {
         attn.linear_bias("qkv", x, out_features)
     } else {
@@ -201,9 +202,9 @@ fn linear_qkv<'p>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn adaptive_spatial_attention_forward<'p>(
-    attn: &Net<'p>,
-    x: Value<'p>,
+fn adaptive_spatial_attention_forward<'g>(
+    attn: &Ops<'g>,
+    x: Value<'g>,
     cfg: &Dat2Config,
     rg_idx: usize,
     b_idx: usize,
@@ -211,7 +212,7 @@ fn adaptive_spatial_attention_forward<'p>(
     h: usize,
     w: usize,
     abs_var: bool,
-) -> AuthorResult<Value<'p>> {
+) -> AuthorResult<Value<'g>> {
     let l = h * w;
     let c = cfg.embed_dim;
     let half_c = c / 2;
@@ -277,16 +278,16 @@ fn adaptive_spatial_attention_forward<'p>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn adaptive_channel_attention_forward<'p>(
-    attn: &Net<'p>,
-    x: Value<'p>,
+fn adaptive_channel_attention_forward<'g>(
+    attn: &Ops<'g>,
+    x: Value<'g>,
     cfg: &Dat2Config,
     rg_idx: usize,
     batch: usize,
     h: usize,
     w: usize,
     abs_var: bool,
-) -> AuthorResult<Value<'p>> {
+) -> AuthorResult<Value<'g>> {
     let n = h * w;
     let c = cfg.embed_dim;
     let nh = cfg.num_heads[rg_idx];
@@ -320,14 +321,14 @@ fn adaptive_channel_attention_forward<'p>(
     attn.linear_bias("proj", merged, c)
 }
 
-fn sgfn_forward<'p>(
-    ffn: &Net<'p>,
-    x: Value<'p>,
+fn sgfn_forward<'g>(
+    ffn: &Ops<'g>,
+    x: Value<'g>,
     dim: usize,
     hidden_dim: usize,
     h: usize,
     w: usize,
-) -> AuthorResult<Value<'p>> {
+) -> AuthorResult<Value<'g>> {
     let half = hidden_dim / 2;
     let h_fc = ffn.gelu_erf(ffn.linear_bias("fc1", x, hidden_dim)?)?;
     let x1 = ffn.slice(h_fc, 2, 0, half)?;
@@ -349,17 +350,17 @@ fn sgfn_forward<'p>(
     ffn.linear_bias("fc2", gated, dim)
 }
 
-fn resi_conv_forward<'p>(
-    net: &Net<'p>,
+fn resi_conv_forward<'g>(
+    ops: &Ops<'g>,
     name: &str,
-    x_nchw: Value<'p>,
+    x_nchw: Value<'g>,
     dim: usize,
     kind: ResiConnection,
-) -> AuthorResult<Value<'p>> {
+) -> AuthorResult<Value<'g>> {
     match kind {
-        ResiConnection::OneConv => net.conv2d(name, x_nchw, dim, [3, 3], [1, 1], [1, 1]),
+        ResiConnection::OneConv => ops.conv2d(name, x_nchw, dim, [3, 3], [1, 1], [1, 1]),
         ResiConnection::ThreeConv => {
-            let sub = net.sub(name);
+            let sub = ops.sub(name);
             let mid = dim / 4;
             let h = sub.leaky_relu(sub.conv2d("0", x_nchw, mid, [3, 3], [1, 1], [1, 1])?, 0.2)?;
             let h = sub.leaky_relu(sub.conv2d("2", h, mid, [1, 1], [1, 1], [0, 0])?, 0.2)?;
@@ -368,19 +369,19 @@ fn resi_conv_forward<'p>(
     }
 }
 
-fn upsample_head_forward<'p>(
-    net: &Net<'p>,
-    x_nchw: Value<'p>,
+fn upsample_head_forward<'g>(
+    ops: &Ops<'g>,
+    x_nchw: Value<'g>,
     cfg: &Dat2Config,
-) -> AuthorResult<Value<'p>> {
+) -> AuthorResult<Value<'g>> {
     match cfg.upsampler {
         Upsampler::PixelShuffle => {
             let nf = cfg.num_feat;
-            let mut h = net.leaky_relu(
-                net.conv2d("conv_before_upsample.0", x_nchw, nf, [3, 3], [1, 1], [1, 1])?,
+            let mut h = ops.leaky_relu(
+                ops.conv2d("conv_before_upsample.0", x_nchw, nf, [3, 3], [1, 1], [1, 1])?,
                 0.01,
             )?;
-            let up = net.sub("upsample");
+            let up = ops.sub("upsample");
             if cfg.scale.is_power_of_two() {
                 let num_stages = cfg.scale.trailing_zeros() as usize;
                 for k in 0..num_stages {
@@ -396,27 +397,27 @@ fn upsample_head_forward<'p>(
                     detail: format!("DAT2 PixelShuffle unsupported scale {}", cfg.scale),
                 });
             }
-            net.conv2d("conv_last", h, cfg.in_chans, [3, 3], [1, 1], [1, 1])
+            ops.conv2d("conv_last", h, cfg.in_chans, [3, 3], [1, 1], [1, 1])
         }
         Upsampler::PixelShuffleDirect => {
             let out_c = cfg.scale * cfg.scale * cfg.in_chans;
-            let h = net.conv2d("upsample.0", x_nchw, out_c, [3, 3], [1, 1], [1, 1])?;
-            net.pixel_shuffle_2d(h, cfg.scale)
+            let h = ops.conv2d("upsample.0", x_nchw, out_c, [3, 3], [1, 1], [1, 1])?;
+            ops.pixel_shuffle_2d(h, cfg.scale)
         }
     }
 }
 
-/// Complete strict-FP32 DAT2 forward graph recorded into `strassen::author::Net`.
+/// Complete strict-FP32 DAT2 forward graph recorded into `strassen::prelude::Ops<'g>`.
 ///
 /// Expects mean-subtracted / `img_range`-scaled `[B, in_chans, H, W]` NCHW `DType::F32` input
 /// and returns `[B, in_chans, H * scale, W * scale]` NCHW `DType::F32`.
-pub fn dat2_forward<'p>(
-    net: &Net<'p>,
-    x: Value<'p>,
+pub fn dat2_forward<'g>(
+    ops: &Ops<'g>,
+    x: Value<'g>,
     cfg: &Dat2Config,
     abs_var: bool,
-) -> AuthorResult<Value<'p>> {
-    let [batch, c_in, h, w] = shape4(net, x, "dat2_forward")?;
+) -> AuthorResult<Value<'g>> {
+    let [batch, c_in, h, w] = shape4(ops, x, "dat2_forward")?;
     if c_in != cfg.in_chans {
         return Err(AuthorError::InvalidShape {
             op: "dat2_forward".to_owned(),
@@ -427,13 +428,13 @@ pub fn dat2_forward<'p>(
     let hidden_dim = cfg.ffn_hidden_dim();
 
     // 1. Shallow feature extraction
-    let feat = net.conv2d("conv_first", x, dim, [3, 3], [1, 1], [1, 1])?;
+    let feat = ops.conv2d("conv_first", x, dim, [3, 3], [1, 1], [1, 1])?;
 
     // 2. Deep feature extraction (each ResidualGroup is a planner block region!)
-    let mut body = net.layer_norm("before_RG.1", nchw_to_blc(net, feat)?, LAYER_NORM_EPS, true)?;
+    let mut body = ops.layer_norm("before_RG.1", nchw_to_blc(ops, feat)?, LAYER_NORM_EPS, true)?;
     for rg_idx in 0..cfg.num_layers() {
         let rg_in = body;
-        body = net.block(rg_idx, "layers", |rg| {
+        body = ops.block(rg_idx, "layers", |rg| {
             let mut cur = rg_in;
             for b_idx in 0..cfg.depth[rg_idx] {
                 let blk = rg.sub(format!("blocks.{b_idx}"));
@@ -478,26 +479,26 @@ pub fn dat2_forward<'p>(
         })?;
     }
 
-    body = net.layer_norm("norm", body, LAYER_NORM_EPS, true)?;
+    body = ops.layer_norm("norm", body, LAYER_NORM_EPS, true)?;
     let after = resi_conv_forward(
-        net,
+        ops,
         "conv_after_body",
-        blc_to_nchw(net, body, h, w)?,
+        blc_to_nchw(ops, body, h, w)?,
         dim,
         cfg.resi_connection,
     )?;
-    let deep = net.add(feat, after)?;
+    let deep = ops.add(feat, after)?;
 
     // 3. Reconstruction head
-    upsample_head_forward(net, deep, cfg)
+    upsample_head_forward(ops, deep, cfg)
 }
 
 // ============================================================================
-// Checkpoint / Synthetic Weight Binding & `Dat2Model` Runner
+// Declarative `CheckpointWeightStore` Mounting, Tiling Plan & Normalization
 // ============================================================================
 
 /// Build canonical DAT `rpe_biases` mother-set `[(2*h_sp - 1) * (2*w_sp - 1), 2]`.
-pub(crate) fn build_rpe_biases(h_sp: usize, w_sp: usize) -> Vec<f32> {
+pub fn build_rpe_biases(h_sp: usize, w_sp: usize) -> Vec<f32> {
     let nh = 2 * h_sp - 1;
     let nw = 2 * w_sp - 1;
     let mut out = Vec::with_capacity(nh * nw * 2);
@@ -510,75 +511,6 @@ pub(crate) fn build_rpe_biases(h_sp: usize, w_sp: usize) -> Vec<f32> {
     out
 }
 
-/// Live TensorFS checkpoint weight reader converting F16/BF16/F32 weights to strict FP32 on load
-/// (works identically on CPU and CUDA with zero backend `#[cfg]` gates!).
-struct CheckpointF32WeightSource {
-    checkpoint: Arc<Checkpoint>,
-    component: String,
-    key_prefix: String,
-    dtypes: BTreeMap<String, CozyDtype>,
-}
-
-impl WeightByteSource for CheckpointF32WeightSource {
-    fn load_weight_bytes(&self, _slot: &str, key: &str) -> std::result::Result<Vec<u8>, ExecError> {
-        let full_key = if self.key_prefix.is_empty() {
-            key.to_owned()
-        } else {
-            format!("{}{key}", self.key_prefix)
-        };
-        let raw = self
-            .checkpoint
-            .read(&self.component, &full_key)
-            .map_err(|e| ExecError::Backend {
-                context: format!("checkpoint read {full_key}"),
-                detail: e.to_string(),
-            })?;
-        let src_dt = self.dtypes.get(key).cloned().unwrap_or(CozyDtype::F32);
-        match src_dt {
-            CozyDtype::F32 => Ok(raw),
-            CozyDtype::BF16 => {
-                let vals = decode_f32_slice(&raw, DType::Bf16).map_err(|e| ExecError::Backend {
-                    context: format!("decode BF16 {full_key}"),
-                    detail: e.to_string(),
-                })?;
-                encode_f32_slice(&vals, DType::F32).map_err(|e| ExecError::Backend {
-                    context: format!("encode F32 {full_key}"),
-                    detail: e.to_string(),
-                })
-            }
-            CozyDtype::F16 => {
-                let vals = decode_f32_slice(&raw, DType::Fp16).map_err(|e| ExecError::Backend {
-                    context: format!("decode F16 {full_key}"),
-                    detail: e.to_string(),
-                })?;
-                encode_f32_slice(&vals, DType::F32).map_err(|e| ExecError::Backend {
-                    context: format!("encode F32 {full_key}"),
-                    detail: e.to_string(),
-                })
-            }
-            other => Err(ExecError::Backend {
-                context: format!("checkpoint dtype {full_key}"),
-                detail: format!("unsupported DAT2 weight dtype {other:?}"),
-            }),
-        }
-    }
-}
-
-fn hardware_budget_for_engine(engine: &Engine, vram_cap_bytes: Option<u64>) -> HardwareBudget {
-    let usable_vram_bytes = match engine.mem_info() {
-        Some((used, total)) if total > used => total - used,
-        Some((_, total)) if total > 0 => total,
-        _ => 16 * 1024 * 1024 * 1024,
-    };
-    HardwareBudget {
-        usable_vram_bytes,
-        vram_cap_bytes,
-        pcie_h2d_gbps: 25.0,
-        steps: 1,
-        block_compute_ms_hint: 5.0,
-    }
-}
-
 fn map_author_err(err: AuthorError) -> Error {
     match err {
         AuthorError::Cancelled => Error::Cancelled,
@@ -587,376 +519,223 @@ fn map_author_err(err: AuthorError) -> Error {
     }
 }
 
-/// Complete strict-FP32 DAT2 super-resolution model on `strassen::author` + `CudaExecBackend`.
-pub struct Dat2Model {
-    config: Dat2Config,
-    resolver: MemoryWeightResolver,
-    backend: CudaExecBackend,
-    rpe_last: Option<[f32; 2]>,
-    abs_var: bool,
+fn decode_checkpoint_f32(raw: &[u8], src_dt: &CozyDtype, full_key: &str) -> Result<Vec<f32>> {
+    match src_dt {
+        CozyDtype::F32 => decode_f32_slice(raw, DType::F32).map_err(map_author_err),
+        CozyDtype::BF16 => decode_f32_slice(raw, DType::Bf16).map_err(map_author_err),
+        CozyDtype::F16 => decode_f32_slice(raw, DType::Fp16).map_err(map_author_err),
+        other => Err(Error::Config(format!(
+            "unsupported DAT2 weight dtype {other:?} for {full_key}"
+        ))),
+    }
 }
 
-impl Dat2Model {
-    /// Load a live TensorFS `cozytensors/1` DAT2 checkpoint onto `engine` (CPU or CUDA) with
-    /// zero manual VMM/graph/session plumbing.
-    pub fn from_checkpoint(
-        engine: Arc<Engine>,
-        checkpoint: Arc<Checkpoint>,
-        component: &str,
-        key_prefix: &str,
-        config: Dat2Config,
-    ) -> Result<Self> {
-        config.validate()?;
-        let comp = checkpoint.header().component(component).ok_or_else(|| {
+fn is_eval_unused_dat2_key(key: &str) -> bool {
+    key.ends_with(".relative_position_index")
+        || key.ends_with(".num_batches_tracked")
+        || key.contains(".attn_mask_")
+}
+
+/// Mount a TensorFS `cozytensors/1` DAT2 checkpoint component onto `store` under `slot` with
+/// **0 B GPU VRAM at mount**:
+/// - Strips `key_prefix` (e.g. `"model."`) and filters eval-unused buffers.
+/// - Strictly verifies `layers.0.blocks.0.attn.attns.0.rpe_biases[-1] + 1 == split_size`,
+///   rejecting transposed spatial attention windows loudly.
+/// - Zero-copy lazy mount for FP32 checkpoints; converts F16/BF16 weights to strict FP32 once
+///   into `store` overrides so upstream FP32/FP16/BF16 checkpoints all execute cleanly.
+pub fn mount_dat2_checkpoint(
+    store: &CheckpointWeightStore,
+    slot: &str,
+    checkpoint: Arc<Checkpoint>,
+    component: &str,
+    key_prefix: &str,
+    cfg: &Dat2Config,
+) -> Result<()> {
+    cfg.validate()?;
+    let specs = cfg.weight_specs()?;
+    let comp = checkpoint.header().component(component).ok_or_else(|| {
+        Error::Weights(format!(
+            "upscale-dat2 checkpoint missing component {component:?}"
+        ))
+    })?;
+
+    let mut src_tensors: BTreeMap<&str, (&str, &CozyDtype)> = BTreeMap::new();
+    for t in &comp.tensors {
+        let bare = if !key_prefix.is_empty() {
+            t.key.strip_prefix(key_prefix).unwrap_or(t.key.as_str())
+        } else {
+            t.key.as_str()
+        };
+        src_tensors.insert(bare, (t.key.as_str(), &t.dtype));
+    }
+
+    // Strict `rpe_biases` last-element verification rejecting transposed windows loudly.
+    let rpe_bare = "layers.0.blocks.0.attn.attns.0.rpe_biases";
+    let &(rpe_full, rpe_dt) = src_tensors.get(rpe_bare).ok_or_else(|| {
+        Error::Weights(format!(
+            "upscale-dat2 checkpoint component {component:?} missing required {rpe_bare:?}"
+        ))
+    })?;
+    let rpe_raw = checkpoint.read(component, rpe_full).map_err(|e| {
+        Error::Weights(format!("read upscale-dat2 {component}:{rpe_full}: {e}"))
+    })?;
+    let rpe_vals = decode_checkpoint_f32(&rpe_raw, rpe_dt, rpe_full)?;
+    if rpe_vals.len() < 2 {
+        return Err(Error::Config(
+            "DAT2 rpe_biases buffer has fewer than 2 elements".into(),
+        ));
+    }
+    let rpe_last = [rpe_vals[rpe_vals.len() - 2], rpe_vals[rpe_vals.len() - 1]];
+    cfg.verify_rpe_biases_last(rpe_last)?;
+
+    let mut mount = CheckpointMount::new(slot, Arc::clone(&checkpoint), component)
+        .with_key_filter(|k| !is_eval_unused_dat2_key(k));
+    if !key_prefix.is_empty() {
+        let owned_prefix = key_prefix.to_owned();
+        mount = mount.with_key_map(move |k| k.strip_prefix(&owned_prefix).map(str::to_owned));
+    }
+    store.mount(mount).map_err(map_author_err)?;
+
+    for (key, shape, dst_dt) in specs {
+        if dst_dt != DType::F32 {
+            continue;
+        }
+        let &(full_key, src_dt) = src_tensors.get(key.as_str()).ok_or_else(|| {
             Error::Weights(format!(
-                "upscale-dat2 checkpoint missing component {component:?}"
+                "upscale-dat2 checkpoint component {component:?} missing required weight {key:?}"
             ))
         })?;
-        let mut resolver = MemoryWeightResolver::new();
-        let mut dtypes = BTreeMap::new();
-        for t in &comp.tensors {
-            let bare = if !key_prefix.is_empty() {
-                t.key.strip_prefix(key_prefix).unwrap_or(t.key.as_str())
-            } else {
-                t.key.as_str()
-            };
-            if matches!(t.dtype, CozyDtype::F32 | CozyDtype::BF16 | CozyDtype::F16) {
-                let shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
-                resolver
-                    .insert_shaped(WeightSlot::DEFAULT, bare, shape, WeightEncoding::F32)
-                    .map_err(map_author_err)?;
-                dtypes.insert(bare.to_owned(), t.dtype.clone());
-            }
+        if matches!(src_dt, CozyDtype::F32) {
+            continue;
         }
-
-        let source = Arc::new(CheckpointF32WeightSource {
-            checkpoint,
-            component: component.to_owned(),
-            key_prefix: key_prefix.to_owned(),
-            dtypes,
-        });
-
-        // Read `layers.0.blocks.0.attn.attns.0.rpe_biases` last row for strict window verification.
-        let rpe_bytes = source
-            .load_weight_bytes(WeightSlot::DEFAULT, "layers.0.blocks.0.attn.attns.0.rpe_biases")
-            .map_err(|e| Error::Weights(e.to_string()))?;
-        let rpe_vals = decode_f32_slice(&rpe_bytes, DType::F32).map_err(map_author_err)?;
-        if rpe_vals.len() < 2 {
-            return Err(Error::Config(
-                "DAT2 rpe_biases buffer has fewer than 2 elements".into(),
-            ));
-        }
-        let rpe_last = [rpe_vals[rpe_vals.len() - 2], rpe_vals[rpe_vals.len() - 1]];
-        config.verify_rpe_biases_last(rpe_last)?;
-
-        let mut backend = LiveExecBackend::new(engine);
-        backend.bind_weight_source(source);
-        Ok(Self {
-            config,
-            resolver,
-            backend,
-            rpe_last: Some(rpe_last),
-            abs_var: false,
-        })
-    }
-
-    /// Construct a [`Dat2Model`] from an explicit [`MemoryWeightResolver`] and [`LiveExecBackend`].
-    pub fn from_resolver_and_backend(
-        config: Dat2Config,
-        resolver: MemoryWeightResolver,
-        backend: CudaExecBackend,
-        rpe_last: Option<[f32; 2]>,
-        abs_var: bool,
-    ) -> Result<Self> {
-        config.validate()?;
-        Ok(Self {
-            config,
-            resolver,
-            backend,
-            rpe_last,
-            abs_var,
-        })
-    }
-
-    /// Construct a deterministic synthetic [`Dat2Model`] on `engine` for fast offline tests.
-    pub fn synthetic(engine: Arc<Engine>, config: Dat2Config, seed: u64) -> Result<Self> {
-        let specs = config.weight_specs()?;
-        let mut resolver = MemoryWeightResolver::new();
-        let mut backend = LiveExecBackend::new(engine);
-        for (idx, (key, shape, dtype)) in specs.into_iter().enumerate() {
-            if dtype != DType::F32 {
-                continue;
-            }
-            let numel: usize = shape.iter().product();
-            let vals: Vec<f32> = if key.ends_with(".rpe_biases") {
-                let (h_sp, w_sp) = if key.contains(".attns.0.") {
-                    config.split_size
-                } else {
-                    (config.split_size.1, config.split_size.0)
-                };
-                build_rpe_biases(h_sp, w_sp)
-            } else if key.ends_with(".running_var") || key.ends_with(".temperature") {
-                vec![1.0_f32; numel]
-            } else {
-                let s = seed.wrapping_mul(6364136223846793005).wrapping_add(idx as u64);
-                (0..numel)
-                    .map(|i| {
-                        let h = s.wrapping_add((i as u64).wrapping_mul(1442695040888963407));
-                        let bucket = ((h >> 16) % 97) as f32 - 48.0;
-                        bucket * 0.005
-                    })
-                    .collect()
-            };
-            resolver
-                .insert_f32(WeightSlot::DEFAULT, &key, shape)
-                .map_err(map_author_err)?;
-            backend.insert_weight_f32(WeightSlot::DEFAULT, &key, &vals);
-        }
-        Ok(Self {
-            config,
-            resolver,
-            backend,
-            rpe_last: None,
-            abs_var: true,
-        })
-    }
-
-    /// Register all DAT2 weights onto a legacy [`WeightLoader`] (manifest/test compatibility)
-    /// and construct a synthetic `strassen::author` [`Dat2Model`].
-    pub fn from_loader(wl: &WeightLoader, config: Dat2Config) -> Result<Self> {
-        let specs = config.weight_specs()?;
-        wl.pinned_group("upscale_dat2", |g| {
-            for (key, shape, dtype) in &specs {
-                let _ = g.tensor_dtype(key, shape.as_slice(), *dtype)?;
-            }
-            Ok(())
+        let raw = checkpoint.read(component, full_key).map_err(|e| {
+            Error::Weights(format!("read upscale-dat2 weight {component}:{full_key}: {e}"))
         })?;
-        let seed = wl.synthetic_seed().unwrap_or(42);
-        let engine = Engine::cpu(wl.target_arch());
-        Self::synthetic(engine, config, seed)
-    }
-
-    #[inline]
-    pub fn config(&self) -> &Dat2Config {
-        &self.config
-    }
-
-    #[inline]
-    pub fn resolver(&self) -> &MemoryWeightResolver {
-        &self.resolver
-    }
-
-    #[inline]
-    pub fn backend(&self) -> &CudaExecBackend {
-        &self.backend
-    }
-
-    #[inline]
-    pub fn backend_mut(&mut self) -> &mut CudaExecBackend {
-        &mut self.backend
-    }
-
-    /// Release ephemeral arena/staging buffers via `ExecBackend::drain_and_release_ephemeral`.
-    pub fn drain_ephemeral(&mut self) {
-        self.backend.drain_and_release_ephemeral();
-    }
-
-    /// Strictly verify stored `layers.0.blocks.0.attn.attns.0.rpe_biases[-1] + 1 == split_size`.
-    pub fn verify_rpe_biases(&self) -> Result<()> {
-        if let Some(last) = self.rpe_last {
-            self.config.verify_rpe_biases_last(last)?;
-        }
-        Ok(())
-    }
-
-    fn channel_mean(&self) -> Vec<f32> {
-        if self.config.in_chans == 3 {
-            DAT_RGB_MEAN.to_vec()
-        } else {
-            vec![0.0_f32; self.config.in_chans]
-        }
-    }
-
-    fn normalize_nchw(&self, raw: &[f32], h: usize, w: usize) -> Vec<f32> {
-        let c = self.config.in_chans;
-        let hw = h * w;
-        let mean = self.channel_mean();
-        let img_range = self.config.img_range;
-        let mut out = raw.to_vec();
-        for ci in 0..c {
-            let m_c = mean[ci];
-            for v in &mut out[ci * hw..(ci + 1) * hw] {
-                *v = (*v - m_c) * img_range;
-            }
-        }
-        out
-    }
-
-    fn denormalize_nchw(&self, raw: &mut [f32], oh: usize, ow: usize) {
-        let c = self.config.in_chans;
-        let ohw = oh * ow;
-        let mean = self.channel_mean();
-        let inv_range = 1.0 / self.config.img_range;
-        for ci in 0..c {
-            let m_c = mean[ci];
-            for v in &mut raw[ci * ohw..(ci + 1) * ohw] {
-                *v = *v * inv_range + m_c;
-            }
-        }
-    }
-
-    /// Single-tile strict-FP32 forward pass on NCHW `[in_chans, H, W]` -> `[in_chans, H*s, W*s]`.
-    pub fn forward_nchw(
-        &mut self,
-        raw_nchw: &[f32],
-        h: usize,
-        w: usize,
-        vram_cap: Option<u64>,
-    ) -> Result<Vec<f32>> {
-        self.verify_rpe_biases()?;
-        let c = self.config.in_chans;
-        if h == 0 || w == 0 || raw_nchw.len() != c * h * w {
-            return Err(Error::Config(format!(
-                "Dat2Model::forward_nchw invalid shape [{c}, {h}, {w}] for len {}",
-                raw_nchw.len()
-            )));
-        }
-        let norm = self.normalize_nchw(raw_nchw, h, w);
-        let in_desc = TensorDesc::new(vec![1, c, h, w], DType::F32, Layout::Nchw);
-        let cfg = &self.config;
-        let abs_var = self.abs_var;
-        let graph = Net::record(&[("image", in_desc)], &self.resolver, |net, ins| {
-            dat2_forward(net, ins[0], cfg, abs_var)
-        })
-        .map_err(map_author_err)?;
-
-        let budget = hardware_budget_for_engine(self.backend.engine(), vram_cap);
-        let ladder =
-            strassen::author::compile_plan_for(&graph, &self.backend, &budget).map_err(|e| Error::Runtime(e.to_string()))?;
-        let mut inputs = BTreeMap::new();
-        inputs.insert(
-            graph.inputs[0],
-            encode_f32_slice(&norm, DType::F32).map_err(map_author_err)?,
-        );
-        let (exec_out, _receipt) = OomStepDownRunner::run(&graph, &ladder, &mut self.backend, &inputs)
-            .map_err(|e| Error::Runtime(e.to_string()))?;
-        let mut out = decode_f32_slice(&exec_out.outputs[&graph.outputs[0]], DType::F32)
+        let vals = decode_checkpoint_f32(&raw, src_dt, full_key)?;
+        let converted = encode_f32_slice(&vals, DType::F32).map_err(map_author_err)?;
+        store
+            .insert_bytes(slot, key, shape, WeightEncoding::F32, converted)
             .map_err(map_author_err)?;
-        self.denormalize_nchw(&mut out, h * self.config.scale, w * self.config.scale);
-        Ok(out)
     }
 
-    /// Overlap-tiled FP32 forward pass powered strictly by [`strassen::author::run_tiled_2d`]!
-    ///
-    /// Applies DAT2 min-16 replicate padding, channel mean/range normalization, delegates the full
-    /// tile grid, linear feather seam blending, plan caching, OOM step-down + automatic tile
-    /// halving, cancellation, and progress callbacks to `run_tiled_2d`, then denormalizes & crops.
-    #[allow(clippy::too_many_arguments)]
-    pub fn forward_tiled_nchw(
-        &mut self,
-        raw_nchw: &[f32],
-        orig_h: usize,
-        orig_w: usize,
-        tile: usize,
-        overlap: usize,
-        vram_cap: Option<u64>,
-        callbacks: &mut dyn RunCallbacks,
-    ) -> Result<Tiled2dOutcome> {
-        self.verify_rpe_biases()?;
-        let c = self.config.in_chans;
-        if orig_h == 0 || orig_w == 0 || raw_nchw.len() != c * orig_h * orig_w {
-            return Err(Error::Config(format!(
-                "Dat2Model::forward_tiled_nchw invalid shape [{c}, {orig_h}, {orig_w}] for len {}",
-                raw_nchw.len()
-            )));
+    Ok(())
+}
+
+/// Populate deterministic synthetic FP32 DAT2 weights into `store` under `slot` for offline CPU
+/// tests and opt-in CUDA parity controls.
+pub fn populate_synthetic_dat2_weights(
+    store: &CheckpointWeightStore,
+    slot: &str,
+    cfg: &Dat2Config,
+    seed: u64,
+) -> Result<()> {
+    let specs = cfg.weight_specs()?;
+    for (idx, (key, shape, dtype)) in specs.into_iter().enumerate() {
+        if dtype != DType::F32 {
+            continue;
         }
-        if tile <= overlap {
-            return Err(Error::Config(format!(
-                "Dat2Model::forward_tiled_nchw requires tile ({tile}) > overlap ({overlap})"
-            )));
-        }
-
-        let (padded, ph, pw) = replicate_pad_min16(raw_nchw, c, orig_h, orig_w)?;
-        let norm_padded = self.normalize_nchw(&padded, ph, pw);
-        let budget = hardware_budget_for_engine(self.backend.engine(), vram_cap);
-        let tiled_cfg = Tiled2dConfig::new(tile, tile, overlap, overlap, budget)
-            .with_scale_factor(self.config.scale)
-            .with_min_tile_size(MIN_SIDE.min(tile))
-            .with_dtype(DType::F32);
-
-        let cfg = &self.config;
-        let abs_var = self.abs_var;
-        let mut outcome = run_tiled_2d(
-            &norm_padded,
-            c,
-            ph,
-            pw,
-            c,
-            &tiled_cfg,
-            &self.resolver,
-            &mut self.backend,
-            callbacks,
-            |net, tile_x| dat2_forward(net, tile_x, cfg, abs_var),
-        )
-        .map_err(map_author_err)?;
-
-        let full_oh = outcome.out_height;
-        let full_ow = outcome.out_width;
-        self.denormalize_nchw(&mut outcome.output, full_oh, full_ow);
-
-        let crop_oh = orig_h * self.config.scale;
-        let crop_ow = orig_w * self.config.scale;
-        if crop_oh != full_oh || crop_ow != full_ow {
-            let mut cropped = vec![0.0_f32; c * crop_oh * crop_ow];
-            for ci in 0..c {
-                let src_plane = &outcome.output[ci * full_oh * full_ow..(ci + 1) * full_oh * full_ow];
-                let dst_plane = &mut cropped[ci * crop_oh * crop_ow..(ci + 1) * crop_oh * crop_ow];
-                for r in 0..crop_oh {
-                    dst_plane[r * crop_ow..(r + 1) * crop_ow]
-                        .copy_from_slice(&src_plane[r * full_ow..r * full_ow + crop_ow]);
-                }
-            }
-            outcome.output = cropped;
-            outcome.out_height = crop_oh;
-            outcome.out_width = crop_ow;
-        }
-        Ok(outcome)
+        let numel: usize = shape.iter().product();
+        let vals: Vec<f32> = if key.ends_with(".rpe_biases") {
+            let (h_sp, w_sp) = if key.contains(".attns.0.") {
+                cfg.split_size
+            } else {
+                (cfg.split_size.1, cfg.split_size.0)
+            };
+            build_rpe_biases(h_sp, w_sp)
+        } else if key.ends_with(".running_var") || key.ends_with(".temperature") {
+            vec![1.0_f32; numel]
+        } else {
+            let s = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(idx as u64);
+            (0..numel)
+                .map(|i| {
+                    let h = s.wrapping_add((i as u64).wrapping_mul(1442695040888963407));
+                    let bucket = ((h >> 16) % 97) as f32 - 48.0;
+                    bucket * 0.005
+                })
+                .collect()
+        };
+        store
+            .insert_f32(slot, &key, shape, &vals)
+            .map_err(map_author_err)?;
     }
+    Ok(())
+}
 
-    /// Upscale a packed RGB8 image by `config.scale` using `strassen::author::run_tiled_2d`.
-    pub fn upscale_rgb8_tiled(
-        &mut self,
-        input: &RgbImage,
-        tile: usize,
-        overlap: usize,
-        vram_cap: Option<u64>,
-        callbacks: &mut dyn RunCallbacks,
-    ) -> Result<RgbImage> {
-        if self.config.in_chans != 3 {
-            return Err(Error::Config(format!(
-                "upscale_rgb8_tiled requires 3-channel DAT2 model, got in_chans={}",
-                self.config.in_chans
-            )));
+/// Build DAT2's declarative [`TilePlan`] over a padded `[H, W]` image using `plan_tile_axis`
+/// aligned to [`ALIGN`] (`32`), explicit overlap open-ramp width `edge = overlap * scale`, and
+/// strict [`Accum::F64`] accumulation.
+pub fn dat2_tile_plan(
+    padded_h: usize,
+    padded_w: usize,
+    tile: usize,
+    overlap: usize,
+    scale: usize,
+) -> AuthorResult<TilePlan> {
+    TilePlan::grid_2d_aligned(
+        "dat2_upscale",
+        padded_h,
+        padded_w,
+        tile,
+        overlap,
+        ALIGN,
+        scale,
+        Window::Ramp,
+        Accum::F64,
+    )
+}
+
+/// Subtract DAT channel mean and scale by `cfg.img_range` on an NCHW `[C, H, W]` `f32` buffer.
+pub fn normalize_nchw_f32(raw: &[f32], h: usize, w: usize, cfg: &Dat2Config) -> Vec<f32> {
+    let c = cfg.in_chans;
+    let hw = h * w;
+    let img_range = cfg.img_range;
+    let mut out = raw.to_vec();
+    for ci in 0..c {
+        let m_c = if c == 3 { DAT_RGB_MEAN[ci] } else { 0.0 };
+        for v in &mut out[ci * hw..(ci + 1) * hw] {
+            *v = (*v - m_c) * img_range;
         }
-        let nchw = rgb8_to_nchw_f32(&input.data, input.width, input.height)?;
-        let out = self.forward_tiled_nchw(
-            &nchw,
-            input.height,
-            input.width,
-            tile,
-            overlap,
-            vram_cap,
-            callbacks,
-        )?;
-        let rgb = nchw_f32_to_rgb8(&out.output, out.out_width, out.out_height)?;
-        RgbImage::new(out.out_width, out.out_height, rgb)
     }
+    out
+}
 
-    /// Convenience helper using default `TILE`/`OVERLAP` and no-op callbacks.
-    pub fn upscale_rgb8(&mut self, input: &RgbImage) -> Result<RgbImage> {
-        let mut noop = NoopCallbacks::new();
-        self.upscale_rgb8_tiled(input, TILE, OVERLAP, None, &mut noop)
+/// Invert DAT channel mean / `img_range` normalization in place on an NCHW `[C, OH, OW]` buffer.
+pub fn denormalize_nchw_f32(raw: &mut [f32], oh: usize, ow: usize, cfg: &Dat2Config) {
+    let c = cfg.in_chans;
+    let ohw = oh * ow;
+    let inv_range = 1.0 / cfg.img_range;
+    for ci in 0..c {
+        let m_c = if c == 3 { DAT_RGB_MEAN[ci] } else { 0.0 };
+        for v in &mut raw[ci * ohw..(ci + 1) * ohw] {
+            *v = *v * inv_range + m_c;
+        }
     }
+}
+
+/// Crop an NCHW `[C, full_h, full_w]` buffer to `[C, crop_h, crop_w]` anchored at `(0, 0)`.
+pub fn crop_nchw_f32(
+    src: &[f32],
+    channels: usize,
+    full_h: usize,
+    full_w: usize,
+    crop_h: usize,
+    crop_w: usize,
+) -> Vec<f32> {
+    if crop_h == full_h && crop_w == full_w {
+        return src.to_vec();
+    }
+    let mut cropped = vec![0.0_f32; channels * crop_h * crop_w];
+    for ci in 0..channels {
+        let src_plane = &src[ci * full_h * full_w..(ci + 1) * full_h * full_w];
+        let dst_plane = &mut cropped[ci * crop_h * crop_w..(ci + 1) * crop_h * crop_w];
+        for r in 0..crop_h {
+            dst_plane[r * crop_w..(r + 1) * crop_w]
+                .copy_from_slice(&src_plane[r * full_w..r * full_w + crop_w]);
+        }
+    }
+    cropped
 }
 
 // ============================================================================

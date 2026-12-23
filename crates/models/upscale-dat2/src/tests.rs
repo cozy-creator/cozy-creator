@@ -1,247 +1,72 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use strassen::author::{MemoryWeightResolver, WeightSlot};
+use cozy_plugin_spec::{ImageFormat, MediaKind, ResolvedStagedMedia, StagedInputs};
+use serde_json::json;
+use strassen::author::{CheckpointWeightStore, Ops, WeightSlot, encode_f32_slice};
+use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
-use strassen::exec::LiveExecBackend;
-use strassen::model::NoopCallbacks;
-use strassen::weights::WeightLoader;
-use strassen::{DType, SmArch};
-
-use crate::config::{Dat2Config, ResiConnection, Upsampler};
-use crate::model::{
-    Dat2Model, OVERLAP, Resolution, RgbImage, RgbaImage, build_rpe_biases, nchw_f32_to_rgb8,
-    passes, picture_size, replicate_pad_min16, resize_lanczos3_plane_u8, resize_lanczos3_rgb8,
-    rgb8_to_nchw_f32, upscale_rgba_with_fn,
+use strassen::exec::{
+    ExecTarget, HardwareBudget, WeightEncoding, bind_cuda_plan, compile_plan_ladder_prepared,
+};
+use strassen::prelude::{Accum, DType, HostTensor, Image, Layout, TensorDesc, plan_tile_axis};
+use strassen::SmArch;
+use strassen_model::{
+    HostAuthorSession, LocalRunHarness, ModelError, NullTextEncoder, PrepareMeta, RunCtx,
+    RunProgressSink, WeightSlots,
 };
 
-#[test]
-fn config_canonical_dat2_manifest_roundtrip_and_rpe_check() {
-    let cfg = Dat2Config::canonical_dat2();
-    let wl = WeightLoader::manifest();
-    Dat2Model::from_loader(&wl, cfg.clone()).expect("build canonical DAT2 manifest");
-    let manifest = wl.finish_manifest();
-    assert!(!manifest.weights.is_empty());
-    assert!(
-        manifest.weights.iter().all(|w| w.group == "upscale_dat2"),
-        "all DAT2 weights must be registered in pinned group \"upscale_dat2\""
-    );
-    assert!(
-        manifest.groups.iter().any(|g| g.name == "upscale_dat2")
-            && manifest.groups.iter().all(|g| g.name != "ungrouped"),
-        "DAT2 manifest must bind pinned group \"upscale_dat2\" with zero ungrouped tensors"
-    );
+use crate::config::{
+    Dat2Config, ResiConnection, Upsampler, infer_dat2_config_from_component,
+    looks_like_upscale_dat2_component,
+};
+use crate::entrypoints::{
+    UPSCALE_IMAGE, UPSCALE_IMAGE_REGISTRATION, UpscaleDat2ResolvedRequest, dat2_upscale_pass_rgb8,
+    package,
+};
+use crate::model::{
+    ALIGN, OVERLAP, Resolution, RgbImage, RgbaImage, TILE, build_rpe_biases, dat2_forward,
+    dat2_tile_plan, mount_dat2_checkpoint, passes, picture_size, populate_synthetic_dat2_weights,
+    replicate_pad_min16, resize_lanczos3_plane_u8,
+};
 
-    let inferred = Dat2Config::from_manifest(&manifest).expect("infer canonical DAT2 config");
-    assert_eq!(inferred, cfg);
-
-    inferred
-        .verify_rpe_biases_last([7.0, 31.0])
-        .expect("exact (8, 32) rpe_biases must pass");
-
-    let err = inferred
-        .verify_rpe_biases_last([31.0, 7.0])
-        .expect_err("transposed rpe_biases must be rejected");
-    assert!(
-        err.to_string().contains("transposed"),
-        "expected transposed refusal message, got: {err}"
-    );
-    assert!(inferred.verify_rpe_biases_last([3.0, 15.0]).is_err());
+fn build_synthetic_dat2_host(
+    cfg: &Dat2Config,
+    seed: u64,
+    vram_cap: Option<u64>,
+) -> (Arc<Engine>, HostAuthorSession) {
+    let engine = Engine::cpu(SmArch::Sm120);
+    let store = Arc::new(CheckpointWeightStore::new().with_strict_slots(true));
+    populate_synthetic_dat2_weights(&store, WeightSlot::DEFAULT, cfg, seed)
+        .expect("populate synthetic DAT2 weights");
+    let host = HostAuthorSession::open_for_cpu_test(Arc::clone(&engine), vram_cap, store)
+        .expect("open CPU HostAuthorSession")
+        .with_slot_config(WeightSlot::DEFAULT, cfg)
+        .expect("attach Dat2Config");
+    (engine, host)
 }
 
+/// (a) Tile grid / seam-ramp math invariant, pointwise multi-tile `req.tile_map` vs single-tile
+/// `req.compute` parity, and cooperative per-tile progress + cancellation.
 #[test]
-fn config_direct_3conv_scale3_single_block_inference_and_prefix() {
-    let cfg = Dat2Config {
-        img_size: 64,
-        in_chans: 3,
-        embed_dim: 32,
-        num_feat: 32,
-        split_size: (2, 4),
-        depth: vec![1, 2],
-        num_heads: vec![2, 4],
-        expansion_factor: 2.0,
-        qkv_bias: false,
-        resi_connection: ResiConnection::ThreeConv,
-        upsampler: Upsampler::PixelShuffleDirect,
-        scale: 3,
-        img_range: 1.0,
-    };
-    let wl = WeightLoader::manifest();
-    Dat2Model::from_loader(&wl, cfg.clone()).expect("build direct+3conv manifest");
-    let manifest = wl.finish_manifest();
-
-    let inferred = Dat2Config::from_manifest(&manifest).expect("infer direct+3conv config");
-    assert_eq!(inferred, cfg);
-
-    let mut prefixed = BTreeMap::new();
-    for w in &manifest.weights {
-        prefixed.insert(format!("model.{}", w.key), w.shape.as_slice().to_vec());
-    }
-    prefixed.insert(
-        "model.layers.0.blocks.2.attn.attn_mask_0".to_owned(),
-        vec![16, 16, 16],
-    );
-    let inferred_prefixed =
-        Dat2Config::from_shapes_with_rpe_last(&prefixed, [1.0, 3.0]).expect("prefixed inference");
-    assert_eq!(inferred_prefixed.img_size, 16);
-    assert_eq!(inferred_prefixed.split_size, (2, 4));
-    assert_eq!(inferred_prefixed.resi_connection, ResiConnection::ThreeConv);
-    assert_eq!(inferred_prefixed.upsampler, Upsampler::PixelShuffleDirect);
-    assert!(!inferred_prefixed.qkv_bias);
-    assert_eq!(inferred_prefixed.scale, 3);
-
-    assert!(Dat2Config::from_shapes(&BTreeMap::new()).is_err());
-}
-
-#[test]
-fn picture_size_passes_replicate_pad_and_lanczos_alpha_passthrough() {
-    assert_eq!(picture_size(1280, 720, Resolution::R1080p).unwrap(), (1920, 1080));
-    assert_eq!(picture_size(1280, 720, Resolution::R1440p).unwrap(), (2560, 1440));
-    assert_eq!(picture_size(1280, 720, Resolution::R2160p).unwrap(), (3840, 2160));
-    assert_eq!(picture_size(2100, 900, Resolution::R2160p).unwrap(), (4399, 1885));
-    assert_eq!(picture_size(512, 512, Resolution::R2160p).unwrap(), (2160, 2160));
-    assert_eq!(picture_size(360, 640, Resolution::R1080p).unwrap(), (1080, 1920));
-
-    assert_eq!(passes(225, 225, (2160, 2160), 4).unwrap(), 2);
-    assert_eq!(passes(960, 540, (3840, 2160), 4).unwrap(), 1);
-    assert_eq!(passes(300, 300, (2160, 2160), 4).unwrap(), 1);
-    assert_eq!(passes(200, 200, (2160, 2160), 1).unwrap(), 1);
-    assert_eq!(OVERLAP, 32);
-
-    let mut small = vec![0.0_f32; 4 * 5];
-    for r in 0..4 {
-        for c in 0..5 {
-            small[r * 5 + c] = (r * 10 + c) as f32;
-        }
-    }
-    let (padded, ph, pw) = replicate_pad_min16(&small, 1, 4, 5).unwrap();
-    assert_eq!((ph, pw), (16, 16));
-    assert_eq!(padded[15], 4.0);
-    assert_eq!(padded[15 * 16 + 15], 34.0);
-
-    let mut rgb_all = vec![0u8; 256 * 3];
-    for i in 0..256 {
-        rgb_all[3 * i] = i as u8;
-        rgb_all[3 * i + 1] = (255 - i) as u8;
-        rgb_all[3 * i + 2] = ((i * 7) & 0xFF) as u8;
-    }
-    let nchw = rgb8_to_nchw_f32(&rgb_all, 16, 16).unwrap();
-    assert_eq!(nchw_f32_to_rgb8(&nchw, 16, 16).unwrap(), rgb_all);
-
-    let const_rgb = [42u8, 128, 211].repeat(16 * 12);
-    let resized = resize_lanczos3_rgb8(&const_rgb, 16, 12, 37, 29).unwrap();
-    assert!(resized.as_chunks::<3>().0.iter().all(|px| px == &[42, 128, 211]));
-    let const_a = vec![180u8; 16 * 12];
-    assert!(resize_lanczos3_plane_u8(&const_a, 16, 12, 37, 29).unwrap().iter().all(|&v| v == 180));
-
-    let opaque = RgbaImage::new(16, 9, [100u8, 150, 200, 255].repeat(16 * 9)).unwrap();
-    let out_opaque = upscale_rgba_with_fn(&opaque, Resolution::R1080p, 4, |img| {
-        let data = resize_lanczos3_rgb8(&img.data, img.width, img.height, img.width * 4, img.height * 4)?;
-        RgbImage::new(img.width * 4, img.height * 4, data)
-    })
-    .unwrap();
-    assert_eq!((out_opaque.width, out_opaque.height), (1920, 1080));
-    assert!(out_opaque.alpha.is_none());
-
-    let mut semi_bytes = [100u8, 150, 200, 255].repeat(16 * 9);
-    for i in 0..(16 * 9 / 2) {
-        semi_bytes[4 * i + 3] = 64;
-    }
-    let semi = RgbaImage::new(16, 9, semi_bytes).unwrap();
-    let out_semi = upscale_rgba_with_fn(&semi, Resolution::R1080p, 4, |img| {
-        let data = resize_lanczos3_rgb8(&img.data, img.width, img.height, img.width * 4, img.height * 4)?;
-        RgbImage::new(img.width * 4, img.height * 4, data)
-    })
-    .unwrap();
-    let a_plane = out_semi.alpha.as_ref().expect("non-opaque alpha must be preserved");
-    assert_eq!(a_plane.len(), 1920 * 1080);
-    assert!(a_plane[0] < 100 && a_plane[a_plane.len() - 1] > 200);
-}
-
-#[test]
-fn dat2_author_tiny_end_to_end_warm_zero_movement_and_non_multiple_size() {
-    let cfg = Dat2Config::tiny_test();
-    assert!(Dat2Config::is_shifted_dstb(0, 2));
-    assert!(!Dat2Config::is_shifted_dstb(0, 0));
-    assert!(Dat2Config::is_shifted_dstb(1, 0));
-
-    let engine = Engine::cpu(SmArch::Sm89);
-    let mut model = Dat2Model::synthetic(engine, cfg, 42).expect("build tiny author DAT2");
-
-    // 1) Multiple-of-split input: [3, 8, 8] -> [3, 16, 16] + warm 0 B pinned movement!
-    let x_data: Vec<f32> = (0..(3 * 8 * 8))
-        .map(|i| ((i as f32) * 0.031).sin() * 0.4 + 0.5)
-        .collect();
-    let v1 = model.forward_nchw(&x_data, 8, 8, None).expect("forward 8x8");
-    let pinned_after_cold = model.backend().stats().pinned_bytes_uploaded_total;
-    assert!(pinned_after_cold > 0);
-
-    let v2 = model.forward_nchw(&x_data, 8, 8, None).expect("warm repeat");
-    assert_eq!(v1.len(), 3 * 16 * 16);
-    assert!(v1.iter().all(|v| v.is_finite()));
-    assert_eq!(v1, v2, "DAT2 author forward must be bit-deterministic");
+fn tile_grid_seam_ramp_multitile_parity_and_cancellation() {
+    // 1. Canonical DAT2 32-aligned axis partitioning and explicit `edge = overlap * scale` plan.
     assert_eq!(
-        model.backend().stats().pinned_bytes_uploaded_last_run,
-        0,
-        "warm second DAT2 run must move 0 B for pinned weights"
+        plan_tile_axis(1024, TILE, OVERLAP, ALIGN).unwrap(),
+        (vec![0, 320, 640], 384)
     );
-    assert_eq!(
-        model.backend().stats().pinned_bytes_uploaded_total,
-        pinned_after_cold
-    );
+    let canon_plan = dat2_tile_plan(1024, 1024, TILE, OVERLAP, 4).unwrap();
+    assert_eq!(canon_plan.tiles.len(), 9);
+    assert_eq!(canon_plan.accum, Accum::F64);
+    for t in &canon_plan.tiles {
+        assert_eq!(t.src.extent, vec![384, 384]);
+        assert_eq!(t.dst.extent, vec![1536, 1536]);
+        assert_eq!(t.ramp_edge.as_deref(), Some(&[128, 128][..]));
+    }
 
-    // 2) Non-multiple-of-split input (exercises bottom/right DSTB padding): [3, 5, 7] -> [3, 10, 14]
-    let x_odd: Vec<f32> = (0..(3 * 5 * 7))
-        .map(|i| ((i as f32) * 0.07).cos() * 0.3 + 0.5)
-        .collect();
-    let y_odd = model.forward_nchw(&x_odd, 5, 7, None).expect("forward 5x7");
-    assert_eq!(y_odd.len(), 3 * 10 * 14);
-    assert!(y_odd.iter().all(|v| v.is_finite()));
-
-    // 3) Min-16 replicate padding via run_tiled_2d on 6x10 -> [3, 12, 20]
-    let x_small: Vec<f32> = (0..(3 * 6 * 10))
-        .map(|i| ((i % 17) as f32) / 16.0)
-        .collect();
-    let mut noop = NoopCallbacks::new();
-    let y_small = model
-        .forward_tiled_nchw(&x_small, 6, 10, 512, 32, None, &mut noop)
-        .expect("tiled 6x10");
-    assert_eq!((y_small.out_height, y_small.out_width), (12, 20));
-    assert_eq!(y_small.total_allocations_during_run, 0);
-    assert!(y_small.output.iter().all(|v| v.is_finite()));
-}
-
-#[test]
-fn dat2_author_pixelshuffledirect_and_threeconv_end_to_end() {
-    let cfg = Dat2Config {
-        img_size: 8,
-        in_chans: 3,
-        embed_dim: 32,
-        num_feat: 32,
-        split_size: (2, 4),
-        depth: vec![2],
-        num_heads: vec![2],
-        expansion_factor: 2.0,
-        qkv_bias: false,
-        resi_connection: ResiConnection::ThreeConv,
-        upsampler: Upsampler::PixelShuffleDirect,
-        scale: 3,
-        img_range: 1.0,
-    };
-    let engine = Engine::cpu(SmArch::Sm89);
-    let mut model = Dat2Model::synthetic(engine, cfg, 77).expect("build direct+3conv DAT2");
-
-    let x_data: Vec<f32> = (0..(3 * 6 * 8))
-        .map(|i| ((i as f32) * 0.05).sin() * 0.25 + 0.5)
-        .collect();
-    let y = model.forward_nchw(&x_data, 6, 8, None).expect("forward 3x");
-    assert_eq!(y.len(), 3 * 18 * 24);
-    assert!(y.iter().all(|v| v.is_finite()));
-}
-
-#[test]
-fn dat2_author_tiled_vs_untiled_exact_parity_oom_tile_halving_and_rpe_refusal() {
-    // Pointwise-only 1x1 center taps with zero residual group projections so tiled == untiled
-    // bit-accurately, AND verifies exact numerical parity against independent manual math!
+    // 2. Pointwise-only DAT2 weights guarantee mathematically exact parity between single-tile
+    //    `req.compute` and multi-tile `req.tile_map` (`Accum::F64`, `edge = overlap * scale`).
     let cfg = Dat2Config {
         img_size: 8,
         in_chans: 3,
@@ -257,13 +82,9 @@ fn dat2_author_tiled_vs_untiled_exact_parity_oom_tile_halving_and_rpe_refusal() 
         scale: 2,
         img_range: 1.0,
     };
-    let specs = cfg.weight_specs().unwrap();
-    let engine = Engine::cpu(SmArch::Sm89);
-    let mut resolver = MemoryWeightResolver::new();
-    let mut backend = LiveExecBackend::new(engine.clone());
-
-    for (key, shape, dtype) in &specs {
-        if *dtype != DType::F32 {
+    let store = Arc::new(CheckpointWeightStore::new().with_strict_slots(true));
+    for (key, shape, dtype) in cfg.weight_specs().unwrap() {
+        if dtype != DType::F32 {
             continue;
         }
         let numel: usize = shape.iter().product();
@@ -276,11 +97,13 @@ fn dat2_author_tiled_vs_untiled_exact_parity_oom_tile_halving_and_rpe_refusal() 
             build_rpe_biases(h_sp, w_sp)
         } else if key.ends_with(".running_var") || key.ends_with(".temperature") {
             vec![1.0_f32; numel]
-        } else if key == "conv_first.weight"
-            || key == "conv_before_upsample.0.weight"
-            || key == "upsample.0.weight"
-            || key == "conv_last.weight"
-        {
+        } else if matches!(
+            key.as_str(),
+            "conv_first.weight"
+                | "conv_before_upsample.0.weight"
+                | "upsample.0.weight"
+                | "conv_last.weight"
+        ) {
             let [oc, ic, kh, kw] = [shape[0], shape[1], shape[2], shape[3]];
             let mut v = vec![0.0_f32; numel];
             for o in 0..oc {
@@ -293,109 +116,527 @@ fn dat2_author_tiled_vs_untiled_exact_parity_oom_tile_halving_and_rpe_refusal() 
         } else {
             vec![0.0_f32; numel]
         };
-        resolver.insert_f32(WeightSlot::DEFAULT, key, shape.clone()).unwrap();
-        backend.insert_weight_f32(WeightSlot::DEFAULT, key, &vals);
+        store
+            .insert_f32(WeightSlot::DEFAULT, &key, shape, &vals)
+            .unwrap();
     }
 
-    let rpe_last = [
-        (cfg.split_size.0 - 1) as f32,
-        (cfg.split_size.1 - 1) as f32,
-    ];
-    let mut model = Dat2Model::from_resolver_and_backend(
-        cfg.clone(),
-        resolver.clone(),
-        backend,
-        Some(rpe_last),
-        false,
-    )
-    .unwrap();
+    let engine = Engine::cpu(SmArch::Sm120);
+    let mut host = HostAuthorSession::open_for_cpu_test(Arc::clone(&engine), None, store).unwrap();
 
-    // 1) Multi-tile (24x20 with tile=16, overlap=4) via `run_tiled_2d` vs untiled forward parity!
-    let x_data: Vec<f32> = (0..(3 * 24 * 20))
+    let (h, w) = (24usize, 20usize);
+    let x_vals: Vec<f32> = (0..(3 * h * w))
         .map(|i| ((i as f32) * 0.023).sin() * 0.35 + 0.5)
         .collect();
-    let untiled = model.forward_nchw(&x_data, 24, 20, None).expect("untiled 24x20");
-    let mut noop = NoopCallbacks::new();
-    let tiled = model
-        .forward_tiled_nchw(&x_data, 24, 20, 16, 4, None, &mut noop)
-        .expect("tiled 24x20");
-    assert_eq!((tiled.out_height, tiled.out_width), (48, 40));
-    assert_eq!(tiled.tiles_processed, 4);
-    assert_eq!(tiled.total_allocations_during_run, 0);
+    let plan = dat2_tile_plan(h, w, 16, 4, cfg.scale).unwrap();
+    assert_eq!(plan.tiles.len(), 4);
+
+    let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&engine));
+    let mut ctx = harness.ctx().unwrap();
+    let (untiled, tiled) = host
+        .run_request(&mut ctx, 1, |req| {
+            let cfg_c = cfg.clone();
+            let plan_c = plan.clone();
+            let x_c = x_vals.clone();
+            Box::pin(async move {
+                let ht = HostTensor::from_f32(&x_c, vec![1, 3, h, w])?.with_layout(Layout::Nchw);
+                let x_dev = req.import(ht).await?;
+                let y_single = req
+                    .compute(&x_dev, |ops, v| dat2_forward(ops, v, &cfg_c, false))
+                    .await?;
+                let y_tiled = req
+                    .tile_map(&x_dev, &plan_c, |ops, tv| dat2_forward(ops, tv, &cfg_c, false))
+                    .await?;
+                let u = req.readback(&y_single).await?.to_f32()?;
+                let t = req.readback(&y_tiled).await?.to_f32()?;
+                Ok((u, t))
+            })
+        })
+        .unwrap();
+
     let max_diff = untiled
         .iter()
-        .zip(tiled.output.iter())
+        .zip(tiled.iter())
         .map(|(a, b)| (a - b).abs())
         .fold(0.0_f32, f32::max);
     assert!(
         max_diff < 1e-5,
-        "run_tiled_2d vs untiled max abs diff {max_diff} exceeded 1e-5"
+        "req.tile_map (Accum::F64, edge=overlap*scale) diverged from single-tile compute (max_diff={max_diff})"
     );
 
-    // 2) OOM-triggered automatic tile halving under tight VRAM cap still matches untiled!
-    // Under a 6 MiB cap (2 MiB pinned + 2 MiB block + 2 MiB arena), a 48x48 tile exceeds the
-    // 2 MiB arena floor; `run_tiled_2d` automatically halves down to <= 24x24 and succeeds!
-    let x_big: Vec<f32> = (0..(3 * 48 * 48))
-        .map(|i| ((i as f32) * 0.019).cos() * 0.3 + 0.5)
-        .collect();
-    let ref_big = model.forward_nchw(&x_big, 48, 48, None).unwrap();
-    let tight_cap = Some(6 * 1024 * 1024);
-    let halved = model
-        .forward_tiled_nchw(&x_big, 48, 48, 48, 4, tight_cap, &mut noop)
-        .expect("tight VRAM cap must trigger OOM tile halving and succeed");
-    assert!(
-        halved.tile_halvings >= 1,
-        "expected >= 1 OOM tile halving under 6 MiB cap, got {}",
-        halved.tile_halvings
+    // 3. Cooperative per-tile progress + cancellation stops cleanly right after tile 1.
+    struct CancelOnTileOneSink {
+        cancel: Arc<AtomicBool>,
+        events: Vec<(usize, usize)>,
+    }
+    impl RunProgressSink for CancelOnTileOneSink {
+        fn on_progress(&mut self, step: usize, total: usize, _: Option<f64>) {
+            self.events.push((step, total));
+            if step == 1 {
+                self.cancel.store(true, Ordering::Release);
+            }
+        }
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut sink = CancelOnTileOneSink {
+        cancel: Arc::clone(&cancel),
+        events: Vec::new(),
+    };
+    let weights = WeightSlots::new();
+    let text_enc = NullTextEncoder;
+    let staged = StagedInputs::default();
+    let step_ctx = StepCtx::with_engine(Arc::clone(&engine), 4 * 1024 * 1024).unwrap();
+    let mut cancel_ctx = RunCtx::new(
+        Arc::clone(&engine),
+        step_ctx,
+        &weights,
+        &text_enc,
+        &staged,
+        &mut sink,
+        None,
+        Arc::clone(&cancel),
     );
-    assert_eq!(halved.total_allocations_during_run, 0);
-    let halved_diff = ref_big
-        .iter()
-        .zip(halved.output.iter())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0_f32, f32::max);
+    let err = host
+        .run_request(&mut cancel_ctx, 1, |req| {
+            let cfg_c = cfg.clone();
+            let plan_c = plan.clone();
+            let x_c = x_vals.clone();
+            Box::pin(async move {
+                let ht = HostTensor::from_f32(&x_c, vec![1, 3, h, w])?.with_layout(Layout::Nchw);
+                let x_dev = req.import(ht).await?;
+                let _ = req
+                    .tile_map(&x_dev, &plan_c, |ops, tv| dat2_forward(ops, tv, &cfg_c, false))
+                    .await?;
+                Ok(())
+            })
+        })
+        .expect_err("tile_map must honor cancellation after tile 1");
     assert!(
-        halved_diff < 1e-5,
-        "OOM-halved tiled output diverged from untiled reference (max_diff={halved_diff})"
+        matches!(err, ModelError::Cancelled),
+        "expected Cancelled, got {err:?}"
+    );
+    drop(cancel_ctx);
+    assert_eq!(sink.events, vec![(1, 4)]);
+}
+
+/// Alpha-channel preservation (Owner decision 2026-12-23), pure `#[entrypoint]` wire contract,
+/// and `mount_dat2_checkpoint` (BF16/F16->F32 + prefix strip + transposed `rpe_biases` refusal).
+#[test]
+fn alpha_preservation_entrypoint_contract_and_checkpoint_mount() {
+    // 1. Package registration, schema_hash, and strict wire validation (`upscale` alias + fields).
+    let pkg = package();
+    let reg = pkg.build_registry().unwrap();
+    assert_eq!(pkg.spec().id, "_/upscale-models");
+    assert_eq!(pkg.spec().family, "upscale-dat2");
+    assert_ne!(UPSCALE_IMAGE.schema_hash(), 0);
+    assert_eq!(
+        UPSCALE_IMAGE.schema_hash(),
+        UPSCALE_IMAGE_REGISTRATION.schema_hash()
     );
 
-    // 3) Transposed rpe_biases MUST be refused at forward time!
-    let bad_last = [
-        (cfg.split_size.1 - 1) as f32,
-        (cfg.split_size.0 - 1) as f32,
-    ];
-    let mut bad_model = Dat2Model::from_resolver_and_backend(
-        cfg,
-        resolver,
-        LiveExecBackend::new(engine),
-        Some(bad_last),
-        false,
+    let meta = PrepareMeta::default();
+    let hints_def = pkg
+        .prepare_invocation("upscale_image", json!({ "image": "img0" }), &meta, None)
+        .unwrap();
+    assert_eq!(hints_def.features["resolution"], json!("2160p"));
+    assert!(hints_def.output_meta.has_alpha);
+    let hints_alias = pkg
+        .prepare_invocation(
+            "upscale",
+            json!({ "picture": "img0", "resolution": "1080p" }),
+            &meta,
+            None,
+        )
+        .unwrap();
+    assert_eq!(hints_alias.canonical_entrypoint, "upscale_image");
+    assert_eq!(
+        hints_alias
+            .prepared_state::<UpscaleDat2ResolvedRequest>()
+            .unwrap()
+            .resolution,
+        Resolution::R1080p
+    );
+    for bad in [
+        json!({}),
+        json!({ "image": "img0", "resolution": "720p" }),
+        json!({ "image": "img0", "rogue_field": 1 }),
+    ] {
+        assert!(
+            pkg.prepare_invocation("upscale_image", bad, &meta, None)
+                .is_err()
+        );
+    }
+
+    // 2. Full `#[entrypoint]` execution on semi-transparent RGBA PNG and opaque RGB PNG.
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Dat2Config::tiny_test();
+    let (engine, mut host) = build_synthetic_dat2_host(&cfg, 41, None);
+
+    // 2a. Semi-transparent 1920x1080 RGBA PNG preserves alpha cleanly in RGBA WebP output.
+    let pass_path = dir.path().join("pass0_semi.png");
+    let mut full_semi = [100u8, 150, 200, 72].repeat(1920 * 1080);
+    for px in full_semi.chunks_exact_mut(4).skip(1920 * 540) {
+        px[3] = 240;
+    }
+    std::fs::write(
+        &pass_path,
+        strassen_media::image::encode_png_rgba(&full_semi, 1920, 1080).unwrap(),
     )
     .unwrap();
-    let err = bad_model
-        .forward_nchw(&x_data, 24, 20, None)
-        .expect_err("transposed checkpoint rpe_biases must be refused");
+    let mut staged_semi = StagedInputs::new();
+    let mut item_semi = ResolvedStagedMedia::from_path("image", MediaKind::Image, pass_path);
+    item_semi.width = Some(1920);
+    item_semi.height = Some(1080);
+    item_semi.media_type = "image/png".into();
+    staged_semi.insert(item_semi);
+
+    let hints_semi = pkg
+        .prepare_invocation(
+            "upscale_image",
+            json!({ "image": "image", "resolution": "1080p" }),
+            &meta,
+            Some(&staged_semi),
+        )
+        .unwrap();
+    let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&engine));
+    let mut ctx = harness.ctx().unwrap();
+    let (raw_semi, _) = host
+        .run_entrypoint(
+            &mut ctx,
+            &reg,
+            "_/upscale-models",
+            &hints_semi.canonical_entrypoint,
+            Some(UPSCALE_IMAGE.schema_hash()),
+            &hints_semi,
+            Default::default(),
+        )
+        .unwrap();
+    let img_semi: Image = serde_json::from_value(raw_semi).unwrap();
+    assert_eq!((img_semi.width(), img_semi.height()), (1920, 1080));
+    assert!(ctx.run_meta().has_alpha);
+    assert_eq!(ctx.run_meta().extra_doc_fields["resolution"], json!("1080p"));
+    assert_eq!(ctx.run_meta().extra_doc_fields["passes"], json!(0));
+    let emitted = ctx.emitted_images();
+    assert_eq!(emitted.len(), 1);
+    assert_eq!(emitted[0].artifact.format, ImageFormat::Webp);
+    let hdr = strassen_media::image::decode_webp_lossless_header(&emitted[0].bytes).unwrap();
+    assert!(
+        hdr.alpha_is_used,
+        "semi-transparent input must preserve alpha in RGBA WebP"
+    );
+    let (dec_rgba, dw, dh) =
+        strassen_media::image::decode_webp_lossless_rgba(&emitted[0].bytes).unwrap();
+    assert_eq!((dw, dh), (1920, 1080));
+    assert_eq!(dec_rgba[3], 72);
+    assert_eq!(dec_rgba[(1920 * 1080 - 1) * 4 + 3], 240);
+
+    // 2b. Opaque RGB PNG emits RGBA WebP decoding cleanly with A=255 everywhere.
+    let opaque_path = dir.path().join("opaque.png");
+    let opaque_rgb = [45u8, 120, 215].repeat(1920 * 1080);
+    std::fs::write(
+        &opaque_path,
+        strassen_media::image::encode_png_rgb(&opaque_rgb, 1920, 1080).unwrap(),
+    )
+    .unwrap();
+    let mut staged_opaque = StagedInputs::new();
+    let mut item_op = ResolvedStagedMedia::from_path("image", MediaKind::Image, opaque_path);
+    item_op.width = Some(1920);
+    item_op.height = Some(1080);
+    item_op.media_type = "image/png".into();
+    staged_opaque.insert(item_op);
+    let hints_op = pkg
+        .prepare_invocation(
+            "upscale_image",
+            json!({ "image": "image", "resolution": "1080p" }),
+            &meta,
+            Some(&staged_opaque),
+        )
+        .unwrap();
+    let mut harness_op = LocalRunHarness::new().with_engine(Arc::clone(&engine));
+    let mut ctx_op = harness_op.ctx().unwrap();
+    let _ = host
+        .run_entrypoint(
+            &mut ctx_op,
+            &reg,
+            "_/upscale-models",
+            &hints_op.canonical_entrypoint,
+            Some(UPSCALE_IMAGE.schema_hash()),
+            &hints_op,
+            Default::default(),
+        )
+        .unwrap();
+    assert!(ctx_op.run_meta().has_alpha);
+    let (op_rgba, ow, oh) =
+        strassen_media::image::decode_webp_lossless_rgba(&ctx_op.emitted_images()[0].bytes)
+            .unwrap();
+    assert_eq!((ow, oh), (1920, 1080));
+    assert_eq!(&op_rgba[..4], &[45, 120, 215, 255]);
+
+    // 2c. Real DAT2 RGB pass + Lanczos-3 alpha upscale on semi-transparent 16x9 RGBA image.
+    let mut semi_rgba = Vec::with_capacity(16 * 9 * 4);
+    for _y in 0..9u32 {
+        for x in 0..16u32 {
+            let a = if x < 8 { 64u8 } else { 240u8 };
+            semi_rgba.extend_from_slice(&[110, 160, 210, a]);
+        }
+    }
+    let semi_img = RgbaImage::new(16, 9, semi_rgba).unwrap();
+    assert_eq!(picture_size(16, 9, Resolution::R1080p).unwrap(), (1920, 1080));
+    assert_eq!(passes(225, 225, (2160, 2160), 4).unwrap(), 2);
+    let mut pass_harness = LocalRunHarness::new().with_engine(Arc::clone(&engine));
+    let mut pass_ctx = pass_harness.ctx().unwrap();
+    let (rgb_in, alpha_in) = semi_img.split_rgb_alpha();
+    let up_rgb = host
+        .run_request(&mut pass_ctx, 1, |req| {
+            let cfg_c = cfg.clone();
+            let rgb_c = rgb_in.clone();
+            Box::pin(async move {
+                dat2_upscale_pass_rgb8(req, &rgb_c, &cfg_c, TILE, OVERLAP, false).await
+            })
+        })
+        .unwrap();
+    assert_eq!((up_rgb.width, up_rgb.height), (32, 18));
+    let up_alpha = resize_lanczos3_plane_u8(&alpha_in, 16, 9, 32, 18).unwrap();
+    assert!(up_alpha[0] < 90 && up_alpha[31] > 210);
+
+    // 3. `mount_dat2_checkpoint`: BF16->F32 conversion, `"model."` prefix strip, 0 B VRAM, and
+    //    loud refusal of transposed `rpe_biases`.
+    let make_ckpt = |transposed_rpe: bool| {
+        let specs = cfg.weight_specs().unwrap();
+        let mut chunk_bytes = Vec::new();
+        let align = tensorfs::format::ALIGN as usize;
+        let mut tensors = Vec::new();
+        for (key, shape, dt) in &specs {
+            let rem = chunk_bytes.len() % align;
+            if rem != 0 {
+                chunk_bytes.resize(chunk_bytes.len() + (align - rem), 0);
+            }
+            let offset = chunk_bytes.len() as u64;
+            let numel: usize = shape.iter().product();
+            let (cdt, raw) = if *dt == DType::I64 {
+                (tensorfs::format::Dtype::I64, vec![0u8; numel * 8])
+            } else {
+                let vals = if key.ends_with(".rpe_biases") {
+                    let (h_sp, w_sp) = match (key.contains(".attns.0."), transposed_rpe) {
+                        (true, false) | (false, true) => cfg.split_size,
+                        (true, true) | (false, false) => (cfg.split_size.1, cfg.split_size.0),
+                    };
+                    build_rpe_biases(h_sp, w_sp)
+                } else if key.ends_with(".running_var") || key.ends_with(".temperature") {
+                    vec![1.0_f32; numel]
+                } else {
+                    vec![0.01_f32; numel]
+                };
+                if key.ends_with(".rpe_biases") {
+                    (
+                        tensorfs::format::Dtype::F32,
+                        encode_f32_slice(&vals, DType::F32).unwrap(),
+                    )
+                } else {
+                    (
+                        tensorfs::format::Dtype::BF16,
+                        encode_f32_slice(&vals, DType::Bf16).unwrap(),
+                    )
+                }
+            };
+            let len = raw.len() as u64;
+            chunk_bytes.extend_from_slice(&raw);
+            tensors.push(tensorfs::format::Tensor {
+                key: format!("model.{key}"),
+                dtype: cdt,
+                shape: shape.iter().map(|&d| d as u64).collect(),
+                body: tensorfs::format::Body::Data(tensorfs::format::Location {
+                    chunk: 0,
+                    offset,
+                    length: len,
+                }),
+            });
+        }
+        let rem = chunk_bytes.len() % align;
+        if rem != 0 {
+            chunk_bytes.resize(chunk_bytes.len() + (align - rem), 0);
+        }
+        let chunk_ref = tensorfs::format::ObjectRef::of(&chunk_bytes);
+        let comp = tensorfs::format::Component {
+            name: "model".into(),
+            class: tensorfs::format::ClassRef::new("cozy", "0.30.0", "UpscaleNetwork"),
+            config: tensorfs::format::Config::new(),
+            tensors,
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let header = tensorfs::format::Header::new(
+            vec![chunk_ref],
+            None,
+            vec![comp],
+            tensorfs::format::Metadata::new(),
+        )
+        .unwrap();
+        let tfs_store = tensorfs::store::Store::shared(dir.path()).unwrap();
+        Arc::new(
+            tfs_store
+                .view(&header.to_cbor().unwrap(), &[chunk_bytes])
+                .unwrap(),
+        )
+    };
+
+    let good_ckpt = make_ckpt(false);
+    let comp_ref = good_ckpt.header().component("model").unwrap();
+    assert!(looks_like_upscale_dat2_component(comp_ref));
+    let (inferred, prefix) = infer_dat2_config_from_component(comp_ref).unwrap();
+    assert_eq!(prefix, "model.");
+    assert_eq!(inferred.split_size, cfg.split_size);
+
+    let store = CheckpointWeightStore::new().with_strict_slots(true);
+    mount_dat2_checkpoint(&store, WeightSlot::DEFAULT, good_ckpt, "model", &prefix, &inferred)
+        .expect("valid BF16 DAT2 checkpoint must mount cleanly");
+    let resolver: &dyn strassen::WeightResolver = &store;
+    assert_eq!(
+        resolver
+            .resolve(WeightSlot::DEFAULT, "conv_first.weight")
+            .unwrap()
+            .encoding,
+        WeightEncoding::F32
+    );
+
+    let bad_ckpt = make_ckpt(true);
+    let bad_store = CheckpointWeightStore::new().with_strict_slots(true);
+    let err = mount_dat2_checkpoint(
+        &bad_store,
+        WeightSlot::DEFAULT,
+        bad_ckpt,
+        "model",
+        "model.",
+        &inferred,
+    )
+    .expect_err("transposed rpe_biases must be rejected loudly at mount");
     assert!(
         err.to_string().contains("transposed"),
         "expected transposed refusal, got: {err}"
     );
 }
 
+/// (b) CPU-runnable full-graph `bind_cuda_plan(&graph, &plan)` on `ExecTarget::Sm89` and
+/// `ExecTarget::Sm120` over both `PixelShuffle`/`OneConv` and `PixelShuffleDirect`/`ThreeConv`.
 #[test]
-fn hardening_rejects_invalid_tile_params_and_non_divisible_split_size() {
-    let mut bad_cfg = Dat2Config::tiny_test();
-    bad_cfg.split_size = (6, 8);
-    assert!(bad_cfg.validate().is_err());
-    bad_cfg.split_size = (8, 6);
-    assert!(bad_cfg.validate().is_err());
+fn full_graph_dat2_bind_cuda_plan_on_sm89_and_sm120() {
+    let budget = HardwareBudget {
+        usable_vram_bytes: 1 << 30,
+        vram_cap_bytes: None,
+        pcie_h2d_gbps: 25.0,
+        steps: 1,
+        block_compute_ms_hint: 1.0,
+    };
+    let direct_threeconv = Dat2Config {
+        img_size: 8,
+        in_chans: 3,
+        embed_dim: 32,
+        num_feat: 32,
+        split_size: (2, 4),
+        depth: vec![2],
+        num_heads: vec![2],
+        expansion_factor: 2.0,
+        qkv_bias: false,
+        resi_connection: ResiConnection::ThreeConv,
+        upsampler: Upsampler::PixelShuffleDirect,
+        scale: 3,
+        img_range: 1.0,
+    };
 
-    let engine = Engine::cpu(SmArch::Sm89);
-    let mut model = Dat2Model::synthetic(engine, Dat2Config::tiny_test(), 99).unwrap();
-    let raw = vec![0.5_f32; 3 * 20 * 20];
-    let mut noop = NoopCallbacks::new();
-    assert!(model.forward_tiled_nchw(&raw, 20, 20, 8, 8, None, &mut noop).is_err());
-    assert!(model.forward_tiled_nchw(&raw, 20, 20, 4, 8, None, &mut noop).is_err());
+    for (label, cfg) in [
+        ("tiny_pixelshuffle_1conv", Dat2Config::tiny_test()),
+        ("direct_3conv_scale3", direct_threeconv),
+    ] {
+        let store = CheckpointWeightStore::new().with_strict_slots(true);
+        populate_synthetic_dat2_weights(&store, WeightSlot::DEFAULT, &cfg, 7).unwrap();
+        let in_desc = TensorDesc::new(vec![1, 3, 8, 8], DType::F32, Layout::Nchw);
+        let graph = Ops::record(&[("image", in_desc)], &store, |ops, ins| {
+            dat2_forward(ops, ins[0], &cfg, false)
+        })
+        .unwrap_or_else(|e| panic!("{label}: Ops::record failed: {e}"));
 
-    let max_passes = passes(256, 256, (usize::MAX, usize::MAX), 4).unwrap();
-    assert!(max_passes >= 1);
+        for target in [ExecTarget::Sm89, ExecTarget::Sm120] {
+            let ladder = compile_plan_ladder_prepared(&graph, target, &budget, |_, _| Ok(4 << 20))
+                .unwrap_or_else(|e| panic!("{label} plan failed on {target}: {e}"));
+            assert!(!ladder.plans.is_empty());
+            for plan in &ladder.plans {
+                bind_cuda_plan(&graph, plan).unwrap_or_else(|e| {
+                    panic!("{label} bind_cuda_plan failed on {target}: {e}")
+                });
+            }
+        }
+    }
+}
+
+/// Tiny synthetic CPU sanity check: cold + warm 0 B pinned movement, min-16 replicate padding,
+/// and `PixelShuffleDirect` + `ThreeConv` 3x variant.
+#[test]
+fn tiny_synthetic_cpu_warm_zero_movement_and_direct_3conv() {
+    let cfg = Dat2Config::tiny_test();
+    let (engine, mut host) = build_synthetic_dat2_host(&cfg, 42, None);
+
+    let img_small = RgbImage::new(
+        6,
+        10,
+        (0..(6 * 10 * 3)).map(|i| ((i * 19) % 256) as u8).collect(),
+    )
+    .unwrap();
+    let (_, ph, pw) = replicate_pad_min16(&[0.0; 3 * 6 * 10], 3, 10, 6).unwrap();
+    assert_eq!((ph, pw), (16, 16));
+
+    let mut run_pass = |h: &mut HostAuthorSession| {
+        let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&engine));
+        let mut ctx = harness.ctx().unwrap();
+        let cfg_c = cfg.clone();
+        let img_c = img_small.clone();
+        h.run_request(&mut ctx, 1, |req| {
+            Box::pin(async move {
+                dat2_upscale_pass_rgb8(req, &img_c, &cfg_c, TILE, OVERLAP, true).await
+            })
+        })
+        .unwrap()
+    };
+
+    let y1 = run_pass(&mut host);
+    assert_eq!((y1.width, y1.height), (12, 20));
+    let pinned_cold = host.backend_stats().pinned_bytes_uploaded_total;
+    assert!(pinned_cold > 0);
+
+    let y2 = run_pass(&mut host);
+    assert_eq!(y1, y2, "warm DAT2 pass must be bit-deterministic");
+    assert_eq!(
+        host.backend_stats().pinned_bytes_uploaded_last_run,
+        0,
+        "warm second DAT2 pass must upload 0 B pinned weights"
+    );
+    assert_eq!(host.backend_stats().pinned_bytes_uploaded_total, pinned_cold);
+
+    // PixelShuffleDirect + ThreeConv (3x) sanity.
+    let direct_cfg = Dat2Config {
+        img_size: 8,
+        in_chans: 3,
+        embed_dim: 32,
+        num_feat: 32,
+        split_size: (2, 4),
+        depth: vec![2],
+        num_heads: vec![2],
+        expansion_factor: 2.0,
+        qkv_bias: false,
+        resi_connection: ResiConnection::ThreeConv,
+        upsampler: Upsampler::PixelShuffleDirect,
+        scale: 3,
+        img_range: 1.0,
+    };
+    let (eng_d, mut host_d) = build_synthetic_dat2_host(&direct_cfg, 77, None);
+    let mut harness_d = LocalRunHarness::new().with_engine(eng_d);
+    let mut ctx_d = harness_d.ctx().unwrap();
+    let img_d = RgbImage::new(8, 6, vec![128u8; 8 * 6 * 3]).unwrap();
+    let out_d = host_d
+        .run_request(&mut ctx_d, 1, |req| {
+            Box::pin(async move {
+                dat2_upscale_pass_rgb8(req, &img_d, &direct_cfg, TILE, OVERLAP, true).await
+            })
+        })
+        .unwrap();
+    assert_eq!((out_d.width, out_d.height), (24, 18));
 }

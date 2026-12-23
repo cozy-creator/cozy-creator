@@ -242,7 +242,9 @@ pub use crate::author::text::{
     Encoded, ImageSpan, LayerPack, Overflow, SpecialTokens, Tap, Taps, Template, TextEncode,
     TextMeta, TokenKind,
 };
-pub use crate::author::tile::{Accum, Blend, Region, Tile, TilePlan, TilePolicy, Window};
+pub use crate::author::tile::{
+    Accum, Blend, Region, Tile, TilePlan, TilePolicy, Window, plan_tile_axis,
+};
 pub use crate::exec::graph::{
     DType, FfnAct, GateMode, Layout, Moe, MoeKeys, NormKind, PrecisionReq, Router, RouterScore,
     TensorDesc,

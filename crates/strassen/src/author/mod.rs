@@ -111,7 +111,7 @@ pub use text::{
     Encoded, EncodedHostOutput, ImageSpan, LayerPack, Overflow, SpecialTokens, Tap, Taps, Template,
     TextEncode, TextEncoderRole, TextMeta, TokenKind,
 };
-pub use tile::{Accum, Blend, Region, Tile, TilePlan, TilePolicy, Window};
+pub use tile::{Accum, Blend, Region, Tile, TilePlan, TilePolicy, Window, plan_tile_axis};
 pub use tiling::{
     TileGrid2d, TileGrid3d, TileRect2d, TileRect3d, accumulate_tile_nchw_f32,
     extract_tile_nchw_f32, feather_ramp_1d, feather_weights_2d, feather_weights_3d,

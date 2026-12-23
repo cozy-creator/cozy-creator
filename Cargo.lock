@@ -915,6 +915,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "upscale-dat2",
  "varena",
  "wat",
 ]
@@ -2505,6 +2506,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6877bb514081ee2a7ff5ef9de3281f14a4dd4bceac4c09388074a6b5df8a139a"
 
 [[package]]
+name = "minimal-lexical"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
+
+[[package]]
 name = "minimax-h3"
 version = "0.30.0-dev"
 dependencies = [
@@ -2525,12 +2532,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
 ]
-
-[[package]]
-name = "minimal-lexical"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 
 [[package]]
 name = "miniz_oxide"
@@ -4019,6 +4020,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
+name = "steppe-h3-video"
+version = "0.30.0-dev"
+dependencies = [
+ "cozy-plugin-spec",
+ "serde",
+ "serde_json",
+ "strassen",
+ "strassen-model",
+ "tensorfs",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "str0m"
 version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4037,19 +4051,6 @@ dependencies = [
  "subtle",
  "time",
  "tracing",
-]
-
-[[package]]
-name = "steppe-h3-video"
-version = "0.30.0-dev"
-dependencies = [
- "cozy-plugin-spec",
- "serde",
- "serde_json",
- "strassen",
- "strassen-model",
- "tensorfs",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4726,6 +4727,21 @@ name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
+
+[[package]]
+name = "upscale-dat2"
+version = "0.30.0-dev"
+dependencies = [
+ "cozy-model-catalog",
+ "cozy-plugin-spec",
+ "serde",
+ "serde_json",
+ "strassen",
+ "strassen-media",
+ "strassen-model",
+ "tempfile",
+ "tensorfs",
+]
 
 [[package]]
 name = "url"
