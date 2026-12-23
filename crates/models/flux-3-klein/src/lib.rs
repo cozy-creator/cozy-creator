@@ -28,8 +28,8 @@ pub use config::{
 pub use entrypoints::{
     Flux3GenerateInputs, Flux3GenerateInputsFields, GENERATE, GENERATE_REGISTRATION,
     GENERATE_TURBO, GENERATE_TURBO_REGISTRATION, IMAGE, IMAGE_REGISTRATION, KleinResolvedLayout,
-    KleinResolvedRef, UPSCALE, UPSCALE_REGISTRATION, flux3_klein_text_encode_request,
-    format_klein_chat_prompt, package, prepared_reference_dims,
+    KleinResolvedRef, UPSCALE, UPSCALE_REGISTRATION, flux3_klein_latent_noise_spec,
+    flux3_klein_text_encode_request, format_klein_chat_prompt, package, prepared_reference_dims,
 };
 pub use layout::{
     Flux3Region, LAYOUT_CANVAS_SCALE, PreparedSingleReference, build_flux3_layout_rows,

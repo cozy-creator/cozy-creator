@@ -61,8 +61,10 @@ use crate::exec::planner::{
 };
 #[cfg(feature = "cuda")]
 use crate::exec::schedule_opt::{
-    FusedActPrologueKind, FusedActPrologueSpec, ScheduleOptPlan, SegmentedSlice, act_quant_layout,
+    FusedActPrologueKind, FusedActPrologueSpec, SegmentedSlice, act_quant_layout,
 };
+#[cfg(any(feature = "cuda", test))]
+use crate::exec::schedule_opt::ScheduleOptPlan;
 use crate::exec::tensor_store::{
     BoundExecOutput, DeviceTensorId, DeviceTensorStore, ExecInput, ExecOutputBinding, StateSlot,
     StateSlotId,
@@ -7513,6 +7515,163 @@ struct DecodeFusionPlan {
     fused_sigmoid_gate: BTreeMap<usize, FusedSigmoidGatePlan>,
 }
 
+#[cfg(any(feature = "cuda", test))]
+fn is_scratch_in_ptr_consumer(op: &OpKind) -> bool {
+    matches!(
+        op,
+        OpKind::RmsNorm { .. }
+            | OpKind::Linear { .. }
+            | OpKind::SiluMul
+            | OpKind::Elementwise(_)
+            | OpKind::GatherRows { .. }
+            | OpKind::Cast { .. }
+            | OpKind::Reshape { .. }
+            | OpKind::Slice { .. }
+            | OpKind::Concat { .. }
+            | OpKind::Expand { .. }
+            | OpKind::Permute { .. }
+            | OpKind::GdnDecayGate { .. }
+            | OpKind::RopePos { .. }
+            | OpKind::KvAttention { .. }
+            | OpKind::Argmax
+    )
+}
+
+#[cfg(any(feature = "cuda", test))]
+struct ZeroCopyReshapeAliases {
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    origin: BTreeMap<ValId, ValId>,
+    children: BTreeMap<ValId, Vec<ValId>>,
+    ops: BTreeSet<usize>,
+}
+
+/// Reconstruct zero-copy `Reshape`/`Expand`/`Permute` alias families produced by planner Pass D.
+///
+/// Explicitly excludes Pass-D `OpKind::Slice` ops (whose `alias_slice` points into an offset
+/// sub-range of the producer's arena buffer) and any other skipped ops (Pass A/B/C/E). Tracking
+/// `ops` alongside `origin`/`children` lets Pass F1 distinguish tracked identity aliases from
+/// planner-removed `Slice` or broadcast-eliminated ops whose consumers still read the arena.
+#[cfg(any(feature = "cuda", test))]
+fn collect_zero_copy_reshape_aliases(
+    graph: &OpGraph,
+    plan: &CompiledPlan,
+    start_op: usize,
+    end_op: usize,
+    base: &ScheduleOptPlan,
+) -> ZeroCopyReshapeAliases {
+    let mut origin: BTreeMap<ValId, ValId> = BTreeMap::new();
+    let mut children: BTreeMap<ValId, Vec<ValId>> = BTreeMap::new();
+    let mut ops: BTreeSet<usize> = BTreeSet::new();
+    for idx in start_op..end_op {
+        if !base.skip_ops.contains(&idx) {
+            continue;
+        }
+        let Some(ScheduleOp::ComputeNode {
+            node_id,
+            input_slices,
+            output_slices,
+            ..
+        }) = plan.schedule.get(idx)
+        else {
+            continue;
+        };
+        let Some(node) = graph.node(*node_id) else {
+            continue;
+        };
+        if matches!(
+            node.op,
+            OpKind::Reshape { .. } | OpKind::Expand { .. } | OpKind::Permute { .. }
+        ) && input_slices.len() == 1
+            && output_slices.len() == 1
+            && base.alias_slice.contains_key(&output_slices[0].0)
+        {
+            let (in_val, out_val) = (input_slices[0].0, output_slices[0].0);
+            let root = origin.get(&in_val).copied().unwrap_or(in_val);
+            origin.insert(out_val, root);
+            children.entry(root).or_default().push(out_val);
+            ops.insert(idx);
+        }
+    }
+    ZeroCopyReshapeAliases {
+        origin,
+        children,
+        ops,
+    }
+}
+
+/// Verify that every consumer of a sibling-`Linear` output `out_val` (and its Pass-D zero-copy
+/// `Reshape`/`Expand`/`Permute` aliases) can safely read from `fused_out_scratch`, returning
+/// `(aliases, max_last_use)` or `None` if sibling-`Linear` fusion must be refused.
+///
+/// Any skipped consumer outside `reshape_aliases.ops` (e.g. a Pass-D removed `OpKind::Slice`,
+/// a Pass-E segmented-broadcast `Expand`/`Concat`, or a Pass-A/B/C/F0/F3 skipped op) is NOT
+/// re-pointed into `scratch_val_ptrs` and still expects the producer's arena buffer, so fusion
+/// is refused rather than letting downstream ops read unwritten arena memory.
+#[cfg(any(feature = "cuda", test))]
+#[allow(clippy::too_many_arguments)]
+fn sibling_linear_output_consumers_max_use(
+    graph: &OpGraph,
+    plan: &CompiledPlan,
+    start_op: usize,
+    end_op: usize,
+    base: &ScheduleOptPlan,
+    skip_ops: &BTreeSet<usize>,
+    reshape_aliases: &ZeroCopyReshapeAliases,
+    consumers: &BTreeMap<ValId, Vec<usize>>,
+    last_use: &BTreeMap<ValId, usize>,
+    graph_outputs: &BTreeSet<ValId>,
+    out_val: ValId,
+    initial_max_lu: usize,
+) -> Option<(Vec<ValId>, usize)> {
+    if graph_outputs.contains(&out_val) {
+        return None;
+    }
+    let aliases = reshape_aliases
+        .children
+        .get(&out_val)
+        .cloned()
+        .unwrap_or_default();
+    let mut max_lu = initial_max_lu;
+    for &v_chk in std::iter::once(&out_val).chain(aliases.iter()) {
+        if graph_outputs.contains(&v_chk) {
+            return None;
+        }
+        if let Some(&lu) = last_use.get(&v_chk) {
+            max_lu = max_lu.max(lu);
+        }
+        if let Some(cs) = consumers.get(&v_chk) {
+            for &c_op in cs {
+                if reshape_aliases.ops.contains(&c_op) {
+                    continue;
+                }
+                if skip_ops.contains(&c_op) {
+                    return None;
+                }
+                if c_op < start_op
+                    || c_op >= end_op
+                    || base.fused_mod_quant.contains_key(&c_op)
+                    || base.fused_act_prologues.contains_key(&c_op)
+                    || base.fused_gn_silu.contains_key(&c_op)
+                    || base.split_linear_in.contains_key(&c_op)
+                    || base.swiglu_linear_out.contains_key(&c_op)
+                {
+                    return None;
+                }
+                let Some(ScheduleOp::ComputeNode { node_id, .. }) = plan.schedule.get(c_op) else {
+                    return None;
+                };
+                if !graph
+                    .node(*node_id)
+                    .is_some_and(|cn| is_scratch_in_ptr_consumer(&cn.op))
+                {
+                    return None;
+                }
+            }
+        }
+    }
+    Some((aliases, max_lu))
+}
+
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 fn analyze_cuda_decode_fusions(
@@ -7621,54 +7780,16 @@ fn analyze_cuda_decode_fusions(
     };
 
     // Reconstruct zero-copy Reshape/Expand/Permute alias families produced by planner Pass D.
-    let mut reshape_alias_origin: BTreeMap<ValId, ValId> = BTreeMap::new();
-    let mut reshape_alias_children: BTreeMap<ValId, Vec<ValId>> = BTreeMap::new();
-    for idx in start_op..end_op {
-        if base.skip_ops.contains(&idx)
-            && let Some((node, _, ins, outs, _)) = get_compute(idx)
-            && matches!(
-                node.op,
-                OpKind::Reshape { .. } | OpKind::Expand { .. } | OpKind::Permute { .. }
-            )
-            && ins.len() == 1
-            && outs.len() == 1
-            && base.alias_slice.contains_key(&outs[0].0)
-        {
-            let (in_val, out_val) = (ins[0].0, outs[0].0);
-            let origin = reshape_alias_origin.get(&in_val).copied().unwrap_or(in_val);
-            reshape_alias_origin.insert(out_val, origin);
-            reshape_alias_children
-                .entry(origin)
-                .or_default()
-                .push(out_val);
-        }
-    }
+    let reshape_aliases =
+        collect_zero_copy_reshape_aliases(graph, plan, start_op, end_op, base);
+    let reshape_alias_origin = &reshape_aliases.origin;
+    let reshape_alias_children = &reshape_aliases.children;
 
     // Track intervals `[start_op, end_op]` where `fused_out_scratch` is live so Pass F3b and
     // Pass F1 never collide inside `fused_out_scratch`.
     let mut fused_scratch_spans: Vec<(usize, usize)> = Vec::new();
     let scratch_span_free = |spans: &[(usize, usize)], s: usize, e: usize| -> bool {
         spans.iter().all(|&(a, b)| e < a || b < s)
-    };
-    let is_in_ptr_consumer = |op: &OpKind| -> bool {
-        matches!(
-            op,
-            OpKind::RmsNorm { .. }
-                | OpKind::Linear { .. }
-                | OpKind::SiluMul
-                | OpKind::Elementwise(_)
-                | OpKind::GatherRows { .. }
-                | OpKind::Cast { .. }
-                | OpKind::Reshape { .. }
-                | OpKind::Slice { .. }
-                | OpKind::Concat { .. }
-                | OpKind::Expand { .. }
-                | OpKind::Permute { .. }
-                | OpKind::GdnDecayGate { .. }
-                | OpKind::RopePos { .. }
-                | OpKind::KvAttention { .. }
-                | OpKind::Argmax
-        )
     };
     let get_weight_slot = |idx: usize| -> Option<SlotRef> {
         if let Some(ScheduleOp::ComputeNode { weight_slot, .. }) = plan.schedule.get(idx) {
@@ -8070,53 +8191,24 @@ fn analyze_cuda_decode_fusions(
                 expected_next_ptr = w_ptr.saturating_add(weight.bytes);
 
                 let out_val = outs[0].0;
-                if graph_outputs.contains(&out_val) {
+                let Some((aliases, next_max_lu)) = sibling_linear_output_consumers_max_use(
+                    graph,
+                    plan,
+                    start_op,
+                    end_op,
+                    base,
+                    &opt.skip_ops,
+                    &reshape_aliases,
+                    &consumers,
+                    &last_use,
+                    &graph_outputs,
+                    out_val,
+                    max_lu,
+                ) else {
                     all_ok = false;
                     break;
-                }
-                let aliases = reshape_alias_children
-                    .get(&out_val)
-                    .cloned()
-                    .unwrap_or_default();
-                let mut vals_to_check = Vec::with_capacity(1 + aliases.len());
-                vals_to_check.push(out_val);
-                vals_to_check.extend_from_slice(&aliases);
-                for &v_chk in &vals_to_check {
-                    if graph_outputs.contains(&v_chk) {
-                        all_ok = false;
-                        break;
-                    }
-                    if let Some(&lu) = last_use.get(&v_chk) {
-                        max_lu = max_lu.max(lu);
-                    }
-                    if let Some(cs) = consumers.get(&v_chk) {
-                        for &c_op in cs {
-                            if opt.skip_ops.contains(&c_op) {
-                                continue;
-                            }
-                            if !in_range(c_op)
-                                || base.fused_mod_quant.contains_key(&c_op)
-                                || base.fused_act_prologues.contains_key(&c_op)
-                                || base.fused_gn_silu.contains_key(&c_op)
-                                || base.split_linear_in.contains_key(&c_op)
-                                || base.swiglu_linear_out.contains_key(&c_op)
-                            {
-                                all_ok = false;
-                                break;
-                            }
-                            if !get_compute(c_op).is_some_and(|(cn, _, _, _, _)| is_in_ptr_consumer(&cn.op)) {
-                                all_ok = false;
-                                break;
-                            }
-                        }
-                    }
-                    if !all_ok {
-                        break;
-                    }
-                }
-                if !all_ok {
-                    break;
-                }
+                };
+                max_lu = next_max_lu;
                 let byte_off = (total_out * eb) as u64;
                 total_out = total_out.saturating_add(*out_features);
                 outputs_meta.push((out_val, aliases, byte_off));
@@ -30117,6 +30209,432 @@ mod cr444_runtime_safety_tests {
             "smaller-grant reused Q output diverged from fresh execution"
         );
         eprintln!("[pass] smaller-grant packed-slab eviction & reuse verified on live CUDA");
+    }
+
+    /// `GEMINI-NEXT-11` §2 #1 (CPU invariant): Pass F1 sibling-`Linear` fusion writes only into
+    /// `fused_out_scratch` and re-points only `Reshape`/`Expand`/`Permute` identity aliases, NOT
+    /// planner-removed Pass-D `OpKind::Slice` ops. Refusing fusion whenever any consumer is a
+    /// skipped op outside `reshape_aliases.ops` prevents Klein BF16 modulations (`early_mod_img`,
+    /// `single_mod_img`, `mod_final`) from reading unwritten arena memory while preserving
+    /// Pass-D `Reshape`-aliased sibling-`Linear` fusion.
+    #[test]
+    fn g11_sibling_linear_fusion_refuses_pass_d_removed_slice_and_allows_reshape_alias() {
+        const D: usize = 256; // 256 * 2B = 512B (multiple of 256B -> Pass D removes every Slice)
+        let mut r = MemoryWeightResolver::new();
+        r.insert_bf16("model", "early_mod.weight", vec![3 * D, D])
+            .unwrap();
+        r.insert_bf16("model", "single_mod.weight", vec![3 * D, D])
+            .unwrap();
+        r.insert_bf16("model", "final_mod.weight", vec![2 * D, D])
+            .unwrap();
+        r.insert_bf16("model", "q.weight", vec![D, D]).unwrap();
+        r.insert_bf16("model", "k.weight", vec![D, D]).unwrap();
+
+        let temb_desc = TensorDesc::contiguous(vec![1, D], DType::Bf16);
+        // `seq = 32` ensures hidden-state buffers (`32 * D`) are larger than the `[1, 3*D]`
+        // modulation rows (matching Klein where `img_tokens >> 3`), so the arena allocator does
+        // not reuse modulation slots early and Pass D removes every contiguous Slice.
+        let x_desc = TensorDesc::contiguous(vec![1, 32, D], DType::Bf16);
+
+        // Graph 1: Klein-style 3 sibling BF16 linears whose outputs are sliced (directly and
+        // through a Pass-D Reshape) into Modulate / GateResidual / Add.
+        let mut lin_outs = Vec::new();
+        let g_sliced = Net::record(
+            &[("temb", temb_desc.clone()), ("x", x_desc.clone())],
+            &r,
+            |net, xs| {
+                let (temb, x) = (xs[0], xs[1]);
+                let early = net.linear("early_mod", temb, 3 * D)?;
+                let single = net.linear("single_mod", temb, 3 * D)?;
+                let final_m = net.linear("final_mod", temb, 2 * D)?;
+                lin_outs.extend([early.id(), single.id(), final_m.id()]);
+
+                let sh0 = net.slice(early, 1, 0, D)?;
+                let sc0 = net.slice(early, 1, D, D)?;
+                let h0 = net.modulate(x, sh0, sc0, 1e-6, NormKind::LayerNorm)?;
+                let gt0 = net.slice(early, 1, 2 * D, D)?;
+                let h1 = net.gate_residual(x, h0, gt0, GateMode::Linear)?;
+
+                // Also test `Linear -> Reshape (Pass D) -> Slice (Pass D) -> Add (in_ptr consumer)`:
+                // even when the downstream op supports `scratch_val_ptrs`, the removed Slice does not!
+                // Slicing `s1_c` after `s1_sum` keeps `single_3d` live across `s1_sum`, and keeping
+                // `h1` live into the final residual `add` prevents the 16 KB output from coalescing
+                // over the 4 KB modulation slots, so Pass D removes all 8 Slice ops cleanly.
+                let single_3d = net.reshape(single, [1, 1, 3 * D])?;
+                let s1_a = net.slice(single_3d, 2, 0, D)?;
+                let s1_b = net.slice(single_3d, 2, D, D)?;
+                let s1_sum = net.add(s1_a, s1_b)?;
+                let s1_c = net.slice(single_3d, 2, 2 * D, D)?;
+                let h2 = net.modulate(h1, s1_sum, s1_c, 1e-6, NormKind::LayerNorm)?;
+
+                let sc2 = net.slice(final_m, 1, 0, D)?;
+                let sh2 = net.slice(final_m, 1, D, D)?;
+                let h3 = net.modulate(h2, sh2, sc2, 1e-6, NormKind::LayerNorm)?;
+                net.add(h3, h1)
+            },
+        )
+        .unwrap();
+
+        let budget = HardwareBudget {
+            usable_vram_bytes: 512 * 1024 * 1024,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 20.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let plan_sliced = crate::exec::planner::compile_plan_ladder_prepared(
+            &g_sliced,
+            ExecTarget::Sm89,
+            &budget,
+            |_, _| Ok(0),
+        )
+        .unwrap()
+        .plans
+        .remove(0);
+        let seg = &plan_sliced.segment_opts[0];
+        let base = &seg.plan;
+
+        // Confirm Planner Pass D actually removed contiguous 256B-aligned Slice ops for EVERY
+        // sibling linear (`early`, `single` via `single_3d`, and `final_m`) into `base.skip_ops`
+        // + `base.alias_slice`.
+        let mut removed_per_origin: BTreeMap<ValId, usize> = BTreeMap::new();
+        for idx in seg.start_op..seg.end_op {
+            let Some(ScheduleOp::ComputeNode {
+                node_id,
+                input_slices,
+                output_slices,
+                ..
+            }) = plan_sliced.schedule.get(idx)
+            else {
+                continue;
+            };
+            if base.skip_ops.contains(&idx)
+                && g_sliced
+                    .node(*node_id)
+                    .is_some_and(|n| matches!(n.op, OpKind::Slice { .. }))
+                && base.alias_slice.contains_key(&output_slices[0].0)
+            {
+                let in_val = input_slices[0].0;
+                *removed_per_origin.entry(in_val).or_default() += 1;
+            }
+        }
+        let reshape_aliases = collect_zero_copy_reshape_aliases(
+            &g_sliced,
+            &plan_sliced,
+            seg.start_op,
+            seg.end_op,
+            base,
+        );
+        for (i, &out_val) in lin_outs.iter().enumerate() {
+            let removed_for_lin: usize = std::iter::once(&out_val)
+                .chain(
+                    reshape_aliases
+                        .children
+                        .get(&out_val)
+                        .into_iter()
+                        .flatten(),
+                )
+                .map(|v| removed_per_origin.get(v).copied().unwrap_or(0))
+                .sum();
+            assert!(
+                removed_for_lin >= 2,
+                "expected Planner Pass D to remove >=2 Slice ops for sibling linear #{i} ({out_val:?}), got {removed_for_lin}"
+            );
+        }
+
+        let build_use_maps = |g: &OpGraph, p: &CompiledPlan| {
+            let graph_outputs: BTreeSet<ValId> = g.outputs.iter().copied().collect();
+            let mut consumers: BTreeMap<ValId, Vec<usize>> = BTreeMap::new();
+            let mut last_use: BTreeMap<ValId, usize> = BTreeMap::new();
+            for (idx, op) in p.schedule.iter().enumerate() {
+                if let ScheduleOp::ComputeNode { node_id, .. } = op
+                    && let Some(node) = g.node(*node_id)
+                {
+                    for &v in &node.inputs {
+                        consumers.entry(v).or_default().push(idx);
+                        last_use
+                            .entry(v)
+                            .and_modify(|e| *e = (*e).max(idx))
+                            .or_insert(idx);
+                    }
+                    for &v in &node.outputs {
+                        if graph_outputs.contains(&v) {
+                            last_use.insert(v, p.schedule.len());
+                        }
+                    }
+                }
+            }
+            (graph_outputs, consumers, last_use)
+        };
+
+        let (graph_outputs, consumers, last_use) = build_use_maps(&g_sliced, &plan_sliced);
+        for (i, &out_val) in lin_outs.iter().enumerate() {
+            assert!(
+                sibling_linear_output_consumers_max_use(
+                    &g_sliced,
+                    &plan_sliced,
+                    seg.start_op,
+                    seg.end_op,
+                    base,
+                    &base.skip_ops,
+                    &reshape_aliases,
+                    &consumers,
+                    &last_use,
+                    &graph_outputs,
+                    out_val,
+                    0,
+                )
+                .is_none(),
+                "sibling linear #{i} ({out_val:?}) feeds Pass-D removed Slice ops and MUST refuse scratch fusion"
+            );
+        }
+
+        // Graph 2 (control): unsliced sibling BF16 linears feeding Pass-D removed Reshape -> Add
+        // MUST remain eligible for sibling-Linear scratch fusion.
+        let mut qk_outs = Vec::new();
+        let g_reshape = Net::record(&[("temb", temb_desc)], &r, |net, xs| {
+            let q = net.linear("q", xs[0], D)?;
+            let k = net.linear("k", xs[0], D)?;
+            let qr = net.reshape(q, [1, 1, D])?;
+            let kr = net.reshape(k, [1, 1, D])?;
+            qk_outs.push((q.id(), qr.id()));
+            qk_outs.push((k.id(), kr.id()));
+            net.add(qr, kr)
+        })
+        .unwrap();
+        let plan_reshape = crate::exec::planner::compile_plan_ladder_prepared(
+            &g_reshape,
+            ExecTarget::Sm89,
+            &budget,
+            |_, _| Ok(0),
+        )
+        .unwrap()
+        .plans
+        .remove(0);
+        let seg_r = &plan_reshape.segment_opts[0];
+        let base_r = &seg_r.plan;
+        let (go_r, cons_r, lu_r) = build_use_maps(&g_reshape, &plan_reshape);
+        let ra_r = collect_zero_copy_reshape_aliases(
+            &g_reshape,
+            &plan_reshape,
+            seg_r.start_op,
+            seg_r.end_op,
+            base_r,
+        );
+        assert_eq!(
+            ra_r.ops.len(),
+            2,
+            "expected Pass D to track both zero-copy Reshape ops"
+        );
+        for &(out_val, alias_val) in &qk_outs {
+            let (aliases, _) = sibling_linear_output_consumers_max_use(
+                &g_reshape,
+                &plan_reshape,
+                seg_r.start_op,
+                seg_r.end_op,
+                base_r,
+                &base_r.skip_ops,
+                &ra_r,
+                &cons_r,
+                &lu_r,
+                &go_r,
+                out_val,
+                0,
+            )
+            .expect("Pass-D Reshape-aliased sibling linear feeding Add must remain eligible");
+            assert_eq!(aliases, vec![alias_val]);
+        }
+    }
+
+    /// `GEMINI-NEXT-11` §2 #1 (live CUDA numerical parity): reproduces the exact FLUX.3 Klein BF16
+    /// modulation pattern where 3 sibling `Linear` weights (`early_mod`, `single_mod`, `final_mod`)
+    /// pack contiguously in one `FullResident` VRAM slab and all 8 `Slice` consumers are removed by
+    /// Planner Pass D. Verifies CUDA eager + graph replay outputs match the unfused CPU reference.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn g11_cuda_klein_bf16_sliced_sibling_linears_match_unfused_reference() {
+        let _cuda_guard = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(engine) = Engine::cuda(crate::EngineConfig::default()) else {
+            eprintln!(
+                "[skip] g11_cuda_klein_bf16_sliced_sibling_linears_match_unfused_reference: no CUDA GPU"
+            );
+            return;
+        };
+        const D: usize = 256;
+        let mk_bf16_mat = |rows: usize, cols: usize, seed: usize| -> Vec<u8> {
+            (0..(rows * cols))
+                .flat_map(|i| {
+                    let v = ((((i.wrapping_mul(37) + seed * 53) % 31) as f32) - 15.0) * 0.015;
+                    f32_to_bf16_bits(v).to_le_bytes()
+                })
+                .collect()
+        };
+        let store = Arc::new(CheckpointWeightStore::new());
+        for (name, rows, seed) in [
+            ("early_mod.weight", 3 * D, 1),
+            ("single_mod.weight", 3 * D, 2),
+            ("final_mod.weight", 2 * D, 3),
+        ] {
+            store
+                .insert_bytes(
+                    "model",
+                    name,
+                    vec![rows, D],
+                    WeightEncoding::Bf16,
+                    mk_bf16_mat(rows, D, seed),
+                )
+                .unwrap();
+        }
+
+        let temb_desc = TensorDesc::contiguous(vec![1, D], DType::Bf16);
+        let x_desc = TensorDesc::contiguous(vec![1, 32, D], DType::Bf16);
+        let g = Net::record(
+            &[("temb", temb_desc), ("x", x_desc)],
+            store.as_ref(),
+            |net, xs| {
+                let (temb, x) = (xs[0], xs[1]);
+                let early = net.linear("early_mod", temb, 3 * D)?;
+                let single = net.linear("single_mod", temb, 3 * D)?;
+                let final_m = net.linear("final_mod", temb, 2 * D)?;
+
+                let sh0 = net.slice(early, 1, 0, D)?;
+                let sc0 = net.slice(early, 1, D, D)?;
+                let h0 = net.modulate(x, sh0, sc0, 1e-6, NormKind::LayerNorm)?;
+                let gt0 = net.slice(early, 1, 2 * D, D)?;
+                let h1 = net.gate_residual(x, h0, gt0, GateMode::Linear)?;
+
+                let sh1 = net.slice(single, 1, 0, D)?;
+                let sc1 = net.slice(single, 1, D, D)?;
+                let h2 = net.modulate(h1, sh1, sc1, 1e-6, NormKind::LayerNorm)?;
+                let gt1 = net.slice(single, 1, 2 * D, D)?;
+                let h3 = net.gate_residual(h1, h2, gt1, GateMode::Linear)?;
+
+                let sc2 = net.slice(final_m, 1, 0, D)?;
+                let sh2 = net.slice(final_m, 1, D, D)?;
+                let h4 = net.modulate(h3, sh2, sc2, 1e-6, NormKind::LayerNorm)?;
+                net.add(h4, h1)
+            },
+        )
+        .unwrap();
+
+        let budget = HardwareBudget {
+            usable_vram_bytes: 512 * 1024 * 1024,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 20.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let temb_bytes: Vec<u8> = (0..D)
+            .flat_map(|i| f32_to_bf16_bits(((i % 17) as f32 - 8.0) * 0.125).to_le_bytes())
+            .collect();
+        let x_bytes: Vec<u8> = (0..(32 * D))
+            .flat_map(|i| f32_to_bf16_bits(((i % 19) as f32 - 9.0) * 0.1).to_le_bytes())
+            .collect();
+        let inputs = BTreeMap::from([(g.inputs[0], temb_bytes), (g.inputs[1], x_bytes)]);
+
+        // Unfused CPU reference.
+        let mut cpu_be = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
+        cpu_be.bind_weight_source(Arc::clone(&store) as Arc<dyn WeightByteSource>);
+        let cpu_plan = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget)
+            .unwrap()
+            .plans
+            .remove(0);
+        let cpu_out = execute_plan(&g, &cpu_plan, &mut cpu_be, &inputs).unwrap();
+        let ref_bytes = &cpu_out.outputs[&g.outputs[0]];
+
+        // Live CUDA execution with graph capture + replay under FullResident (contiguous slab).
+        let mut cuda_be = LiveExecBackend::with_config(
+            Arc::clone(&engine),
+            LiveBackendConfig {
+                enable_cuda_graphs: true,
+                ..LiveBackendConfig::default()
+            },
+        );
+        cuda_be.bind_weight_source(Arc::clone(&store) as Arc<dyn WeightByteSource>);
+        let cuda_plan = compile_plan_for(&g, &cuda_be, &budget)
+            .unwrap()
+            .plans
+            .remove(0);
+        // Confirm Planner Pass D actually removed contiguous Slice ops on the live CUDA plan.
+        let seg = &cuda_plan.segment_opts[0];
+        let removed_slices = (seg.start_op..seg.end_op)
+            .filter(|&idx| {
+                seg.plan.skip_ops.contains(&idx)
+                    && matches!(
+                        cuda_plan.schedule.get(idx),
+                        Some(ScheduleOp::ComputeNode { node_id, output_slices, .. })
+                            if g.node(*node_id)
+                                .is_some_and(|n| matches!(n.op, OpKind::Slice { .. }))
+                                && seg.plan.alias_slice.contains_key(&output_slices[0].0)
+                    )
+            })
+            .count();
+        assert!(
+            removed_slices >= 6,
+            "expected Planner Pass D to remove >=6 contiguous 256B-aligned Slice ops, got {removed_slices}"
+        );
+        let out_run1 = cuda_be
+            .execute_plan_with_graph_capture(&g, &cuda_plan, &inputs)
+            .unwrap();
+        let out_run2 = cuda_be
+            .execute_plan_with_graph_capture(&g, &cuda_plan, &inputs)
+            .unwrap();
+
+        // Confirm the exact bug trigger held: all 3 weights sit strictly back-to-back in one slab.
+        {
+            let st = cuda_be.cuda_state.as_ref().unwrap();
+            let e_buf = st
+                .pinned
+                .get(&("model".to_owned(), "early_mod.weight".to_owned()))
+                .unwrap();
+            let s_buf = st
+                .pinned
+                .get(&("model".to_owned(), "single_mod.weight".to_owned()))
+                .unwrap();
+            let f_buf = st
+                .pinned
+                .get(&("model".to_owned(), "final_mod.weight".to_owned()))
+                .unwrap();
+            assert!(
+                Arc::ptr_eq(&e_buf.buf, &s_buf.buf) && Arc::ptr_eq(&e_buf.buf, &f_buf.buf),
+                "expected [early_mod, single_mod, final_mod] to share one contiguous slab DeviceBuf"
+            );
+            assert_eq!(e_buf.ptr() + ((3 * D * D * 2) as u64), s_buf.ptr());
+            assert_eq!(s_buf.ptr() + ((3 * D * D * 2) as u64), f_buf.ptr());
+        }
+
+        let gpu_bytes1 = &out_run1.outputs[&g.outputs[0]];
+        let gpu_bytes2 = &out_run2.outputs[&g.outputs[0]];
+        assert_eq!(
+            gpu_bytes1, gpu_bytes2,
+            "CUDA graph capture vs replay diverged"
+        );
+        assert_eq!(gpu_bytes1.len(), ref_bytes.len());
+
+        let mut max_abs_diff = 0.0_f32;
+        let mut max_ref_abs = 0.0_f32;
+        for (i, (gb, rb)) in gpu_bytes1
+            .chunks_exact(2)
+            .zip(ref_bytes.chunks_exact(2))
+            .enumerate()
+        {
+            let gv = bf16_bits_to_f32(u16::from_le_bytes([gb[0], gb[1]]));
+            let rv = bf16_bits_to_f32(u16::from_le_bytes([rb[0], rb[1]]));
+            assert!(
+                gv.is_finite() && rv.is_finite(),
+                "non-finite element at index {i}: gpu={gv}, cpu={rv}"
+            );
+            max_abs_diff = max_abs_diff.max((gv - rv).abs());
+            max_ref_abs = max_ref_abs.max(rv.abs());
+        }
+        assert!(max_ref_abs > 0.5, "expected non-trivial reference signal");
+        assert!(
+            max_abs_diff < 5e-2,
+            "CUDA sliced sibling-linear output diverged from unfused CPU reference: max_abs_diff={max_abs_diff}"
+        );
+        eprintln!(
+            "[pass] Klein BF16 sliced sibling-linear CUDA output matched unfused CPU reference (max_abs_diff={max_abs_diff:.5})"
+        );
     }
 
     /// `cr-454` Blocker #4: live CUDA test verifying dense Q8_0 `SiluMul(Linear(gate, x),

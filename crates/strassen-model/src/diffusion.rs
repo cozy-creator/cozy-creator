@@ -18,7 +18,7 @@ use strassen::adapter::{
 };
 use strassen::diffusion::f32_to_bf16_bits;
 use strassen::noise::Noise;
-use strassen::{DType, QuantLane, StepYieldLoopGuard};
+use strassen::{DType, NoiseKey, NoiseSpec, QuantLane, Rng, StepYieldLoopGuard};
 use strassen_media::image::{
     composite_rgba8_over_white, f32_chw_to_rgb_u8, f32_chw_to_rgba_u8, nchw_f32_to_rgb8,
     rgb8_to_nchw_f32, rgb8_to_nchw_neg1_1, rgb8_to_rgba8, rgba8_to_nchw_neg1_1,
@@ -318,6 +318,38 @@ pub fn reference_conditioned_noise_stream(domain: &str, ref_digests: &[String]) 
     h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     h ^= h >> 31;
     ((h as u32) ^ ((h >> 32) as u32)) | 1
+}
+
+/// Build a [`Rng::TorchCpu`] [`NoiseSpec`] whose stream is `0` when `ref_digests` is empty
+/// (bit-identical to `NoiseSpec::torch_cpu(seed, shape, dtype)` for 0-reference T2I) and a
+/// deterministic non-zero stream from [`reference_conditioned_noise_stream`] when conditioning on
+/// one or more ordered reference images.
+pub fn reference_conditioned_torch_cpu_noise(
+    seed: u64,
+    domain: &str,
+    ref_digests: &[String],
+    shape: impl Into<Vec<usize>>,
+    dtype: DType,
+) -> NoiseSpec {
+    let stream = reference_conditioned_noise_stream(domain, ref_digests);
+    NoiseSpec::new(Rng::TorchCpu, NoiseKey::new(seed, stream, 0), shape, dtype)
+}
+
+/// Derive a deterministic `u64` seed for models that draw through a seed-only RNG.
+///
+/// Returns `seed` unchanged when `ref_digests` is empty (0-reference T2I bit-identical) and mixes
+/// `(seed, reference_conditioned_noise_stream(domain, ref_digests))` via SplitMix64 avalanche when
+/// `!ref_digests.is_empty()` so same-seed edits never reuse the source image's initial noise.
+pub fn reference_conditioned_seed(seed: u64, domain: &str, ref_digests: &[String]) -> u64 {
+    let stream = reference_conditioned_noise_stream(domain, ref_digests);
+    if stream == 0 {
+        return seed;
+    }
+    let mut z = (seed ^ u64::from(stream).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        .wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
 }
 
 /// Validate `ctx.attention_backend()`, `ctx.quant_policy()`, and `ctx.profile()` against
@@ -1260,6 +1292,213 @@ impl RunCtx<'_> {
     }
 }
 
+// ============================================================================
+// Shared `#[entrypoint]` Diffusion Plumbing (`GEMINI-NEXT-11` §6 / `cr-455`)
+// ============================================================================
+
+/// Pack RGB8 (`src_channels = 3`) or RGBA8 (`src_channels = 4`) pixel bytes into a
+/// `[1, dst_channels, H, W]` BF16 NCHW [`strassen::prelude::HostTensor`] normalized to `[-1, 1]`.
+pub fn bytes_to_vae_bf16_nchw(
+    pixels: &[u8],
+    src_channels: usize,
+    dst_channels: usize,
+    w: u32,
+    h: u32,
+    op: &str,
+) -> strassen::prelude::Result<strassen::prelude::HostTensor> {
+    let bytes = rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1(pixels, src_channels, dst_channels, w, h)
+        .map_err(|e| strassen::prelude::AuthorError::InvalidOp {
+            op: op.to_owned(),
+            detail: e.to_string(),
+        })?;
+    strassen::prelude::HostTensor::from_raw(
+        strassen::prelude::TensorDesc::new(
+            vec![1, dst_channels, h as usize, w as usize],
+            DType::Bf16,
+            strassen::Layout::Nchw,
+        ),
+        bytes,
+    )
+}
+
+/// Cover-crop resize RGB8 pixels to `(dst_w, dst_h)`, cloning unchanged if dimensions already match.
+pub fn resize_rgb8_to_canvas(
+    rgb: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    rounding: RoundingMode,
+    op: &str,
+) -> strassen::prelude::Result<Vec<u8>> {
+    if src_w == dst_w && src_h == dst_h {
+        return Ok(rgb.to_vec());
+    }
+    resize_cover_crop_rgb8(
+        rgb,
+        src_w as usize,
+        src_h as usize,
+        dst_w as usize,
+        dst_h as usize,
+        rounding,
+    )
+    .map_err(|e| strassen::prelude::AuthorError::InvalidOp {
+        op: op.to_owned(),
+        detail: e.to_string(),
+    })
+}
+
+/// Cover-crop resize an RGBA8 reference into `(resized_rgba8, resized_white_composited_rgb8)`
+/// for dual VAE + VLM reference conditioning.
+pub fn resize_rgba8_and_white_rgb8(
+    rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    rounding: RoundingMode,
+    op: &str,
+) -> strassen::prelude::Result<(Vec<u8>, Vec<u8>)> {
+    let rgb_over_white = composite_rgba8_over_white(rgba);
+    if src_w == dst_w && src_h == dst_h {
+        return Ok((rgba.to_vec(), rgb_over_white));
+    }
+    let r_rgba = resize_cover_crop_rgba8(
+        rgba,
+        src_w as usize,
+        src_h as usize,
+        dst_w as usize,
+        dst_h as usize,
+        rounding,
+    )
+    .map_err(|e| strassen::prelude::AuthorError::InvalidOp {
+        op: format!("{op}::resize_rgba"),
+        detail: e.to_string(),
+    })?;
+    let r_rgb = resize_cover_crop_rgb8(
+        &rgb_over_white,
+        src_w as usize,
+        src_h as usize,
+        dst_w as usize,
+        dst_h as usize,
+        rounding,
+    )
+    .map_err(|e| strassen::prelude::AuthorError::InvalidOp {
+        op: format!("{op}::resize_rgb"),
+        detail: e.to_string(),
+    })?;
+    Ok((r_rgba, r_rgb))
+}
+
+/// Emit `STAGE_ENCODING_PROMPT` when `te_slot` has a mounted native tokenizer, else
+/// `STAGE_LOADING_TEXT_ENCODER`, and return whether the native TE is active.
+pub fn enter_text_encode_stage(req: &mut strassen::prelude::Request<'_>, te_slot: &str) -> bool {
+    let has_native_te = req.tokenizer(te_slot).is_ok();
+    req.stage(if has_native_te {
+        STAGE_ENCODING_PROMPT
+    } else {
+        STAGE_LOADING_TEXT_ENCODER
+    });
+    has_native_te
+}
+
+/// Validate a text-encoder hidden tensor has shape `[S, expected_dim]` or `[1, S, expected_dim]`
+/// with `S > 0` (and `S <= max_tokens` if set), returning `S`.
+pub fn validate_text_hidden_seq(
+    hidden: &strassen::prelude::Tensor<'_>,
+    expected_dim: usize,
+    max_tokens: Option<usize>,
+    op: &str,
+) -> strassen::prelude::Result<usize> {
+    match hidden.shape() {
+        &[s, d] | &[1, s, d]
+            if d == expected_dim && s > 0 && max_tokens.is_none_or(|m| s <= m) =>
+        {
+            Ok(s)
+        }
+        other => Err(strassen::prelude::AuthorError::InvalidShape {
+            op: op.to_owned(),
+            detail: format!("expected [S>0, {expected_dim}] or [1, S>0, {expected_dim}], got {other:?}"),
+        }),
+    }
+}
+
+/// Upload an [`strassen::prelude::NdRopeTables`] `(cos, sin)` pair onto device in `dtype`.
+pub async fn import_rope_pair<'r>(
+    req: &mut strassen::prelude::Request<'r>,
+    rope: &strassen::prelude::NdRopeTables,
+    dtype: DType,
+) -> strassen::prelude::Result<(strassen::prelude::Tensor<'r>, strassen::prelude::Tensor<'r>)> {
+    let cos = req.import(rope.cos_host_tensor(dtype)?).await?;
+    let sin = req.import(rope.sin_host_tensor(dtype)?).await?;
+    Ok((cos, sin))
+}
+
+/// Concatenate 0, 1, or N optional reference latent tensors along `axis` on device.
+pub async fn concat_optional_tensors<'r>(
+    req: &mut strassen::prelude::Request<'r>,
+    mut tensors: Vec<strassen::prelude::Tensor<'r>>,
+    axis: usize,
+) -> strassen::prelude::Result<Option<strassen::prelude::Tensor<'r>>> {
+    match tensors.len() {
+        0 => Ok(None),
+        1 => Ok(tensors.pop()),
+        _ => Ok(Some(req.compute(&tensors, |ops, ts| ops.concat(&ts, axis)).await?)),
+    }
+}
+
+/// Convert a decoded `[1, out_channels, H, W]` BF16/F32 [`strassen::prelude::HostTensor`] in
+/// `[-1, 1]` into packed RGBA8 bytes.
+pub fn decoded_host_tensor_to_rgba8(
+    host: &strassen::prelude::HostTensor,
+    out_channels: usize,
+    width: u32,
+    height: u32,
+    op: &str,
+) -> strassen::prelude::Result<Vec<u8>> {
+    let res = if host.desc().dtype == DType::Bf16 {
+        planar_bf16_neg1_pos1_to_rgba8(host.bytes(), out_channels, width, height)
+    } else {
+        let f32s = host.to_f32()?;
+        planar_f32_neg1_pos1_to_rgba8(&f32s, out_channels, width, height)
+    };
+    res.map_err(|e| strassen::prelude::AuthorError::InvalidOp {
+        op: op.to_owned(),
+        detail: e.to_string(),
+    })
+}
+
+/// Optionally crop RGBA8 pixels to `(left, top, crop_w, crop_h)` and encode as WebP / RGBA WebP.
+pub async fn finish_rgba8_webp_output(
+    req: &mut strassen::prelude::Request<'_>,
+    rgba_full: Vec<u8>,
+    width: u32,
+    height: u32,
+    crop_box: Option<(u32, u32, u32, u32)>,
+    transparent: bool,
+) -> strassen::prelude::Result<strassen::prelude::Image> {
+    let (rgba, out_w, out_h) = match crop_box {
+        Some((l, t, cw, ch)) if cw > 0 && ch > 0 && l + cw <= width && t + ch <= height => {
+            let (sw, lu, tu, cwu, chu) =
+                (width as usize, l as usize, t as usize, cw as usize, ch as usize);
+            let mut out = Vec::with_capacity(cwu * chu * 4);
+            for y in tu..(tu + chu) {
+                let start = (y * sw + lu) * 4;
+                out.extend_from_slice(&rgba_full[start..start + cwu * 4]);
+            }
+            (out, cw, ch)
+        }
+        _ => (rgba_full, width, height),
+    };
+    let enc = if transparent {
+        strassen::prelude::ImageEncode::rgba_webp()
+    } else {
+        strassen::prelude::ImageEncode::webp()
+    };
+    let host_image = strassen::prelude::HostImage::from_rgba8(out_w, out_h, rgba)?;
+    req.image_from_host(host_image, &enc).await
+}
+
 // ---- Targeted Unit Tests (Owner Rule #2: Sensitive Contracts Only) ----
 
 #[cfg(test)]
@@ -1393,5 +1632,63 @@ mod tests {
             ),
             (32, 32, Some((0, 8, 32, 24)), true)
         );
+    }
+
+    #[test]
+    fn reference_conditioned_noise_helpers_isolate_edits_and_preserve_t2i() {
+        let dom = "test-edit.i2i-noise-stream/1:";
+        // 0-ref T2I -> stream 0 (bit-identical to NoiseSpec::torch_cpu) and unchanged seed.
+        assert_eq!(reference_conditioned_noise_stream(dom, &[]), 0);
+        assert_eq!(
+            reference_conditioned_torch_cpu_noise(42, dom, &[], [16, 64], DType::F32),
+            NoiseSpec::torch_cpu(42, [16, 64], DType::F32)
+        );
+        assert_eq!(reference_conditioned_seed(42, dom, &[]), 42);
+
+        // 1-ref edit -> non-zero deterministic stream & distinct seed per digest.
+        let ref_a = vec!["sha256:aaaa1111".to_owned()];
+        let ref_b = vec!["sha256:bbbb2222".to_owned()];
+        let s_a1 = reference_conditioned_noise_stream(dom, &ref_a);
+        let s_a2 = reference_conditioned_noise_stream(dom, &ref_a);
+        let s_b = reference_conditioned_noise_stream(dom, &ref_b);
+        assert_ne!(s_a1, 0);
+        assert_eq!(s_a1 & 1, 1);
+        assert_eq!(s_a1, s_a2);
+        assert_ne!(s_a1, s_b);
+        assert_eq!(
+            reference_conditioned_torch_cpu_noise(42, dom, &ref_a, [16, 64], DType::F32).key,
+            NoiseKey::new(42, s_a1, 0)
+        );
+        let seed_a1 = reference_conditioned_seed(42, dom, &ref_a);
+        assert_eq!(seed_a1, reference_conditioned_seed(42, dom, &ref_a));
+        assert_ne!(seed_a1, 42);
+        assert_ne!(seed_a1, reference_conditioned_seed(42, dom, &ref_b));
+
+        // Reversed reference order -> distinct stream & seed.
+        let ab = vec!["sha256:aaaa".to_owned(), "sha256:bbbb".to_owned()];
+        let ba = vec!["sha256:bbbb".to_owned(), "sha256:aaaa".to_owned()];
+        assert_ne!(
+            reference_conditioned_noise_stream(dom, &ab),
+            reference_conditioned_noise_stream(dom, &ba)
+        );
+        assert_ne!(
+            reference_conditioned_seed(42, dom, &ab),
+            reference_conditioned_seed(42, dom, &ba)
+        );
+
+        // `staged_media_digest` prefers pre-populated `ResolvedStagedMedia.sha256` without disk I/O.
+        let mut staged = cozy_plugin_spec::StagedInputs::new();
+        let mut item = cozy_plugin_spec::ResolvedStagedMedia::from_path(
+            "img0",
+            cozy_plugin_spec::MediaKind::Image,
+            std::path::PathBuf::from("/nonexistent/never-read.png"),
+        );
+        item.sha256 = Some("ABCD1234".to_owned());
+        staged.insert(item);
+        let mut media = StagedMedia::from_wire_value("ref", serde_json::json!("img0")).unwrap();
+        media
+            .resolve("ref", cozy_plugin_spec::MediaKind::Image, &staged)
+            .unwrap();
+        assert_eq!(crate::media::staged_media_digest(&media), "sha256:abcd1234");
     }
 }

@@ -2647,7 +2647,7 @@ impl ExecutorSession {
         ];
         for cand in candidates.into_iter().flatten() {
             if let Some(pkg) = self.plugin_host.registry().resolve(cand)
-                && pkg.mount_plan.is_none()
+                && pkg.is_weightless()
             {
                 return Some(pkg.spec().id.to_owned());
             }

@@ -21,7 +21,11 @@ use strassen::adapter::{InferenceProfile, LoraSet, ModelWorkload};
 use strassen::author::CheckpointWeightStore;
 use strassen::author::registry::{OperationRegistration, OperationRegistry};
 
-use crate::ctx::RunArtifactMeta;
+use crate::boundary::{
+    BoundaryWirePolicy, PreparedBoundaryState, PreparedInput, TypedInput, TypedPrepareCtx,
+    decode_boundary_request, resolve_boundary_staged,
+};
+use crate::ctx::{BoundReferenceRecord, RunArtifactMeta};
 use crate::error::{ModelError, Result};
 use crate::text_encoder::TextEncodeRequest;
 use crate::weights::WeightSlots;
@@ -64,6 +68,37 @@ impl WarmSessionKeySpec {
         self.extra_flags.insert(key.into(), value.into());
         self
     }
+
+    /// Derive a standard warm-session cache key from `(primary, vae, text_encoder)` checkpoint
+    /// SHA-256 digests bound in `weights` (`cr-455`).
+    pub fn from_image_dit_weights(weights: &WeightSlots) -> Option<Self> {
+        let primary = weights
+            .checkpoint("transformer")
+            .or_else(|| weights.checkpoint("model"))
+            .or_else(|| weights.checkpoint("primary"))?;
+        let vae = weights
+            .checkpoint("vae")
+            .filter(|ck| ck.header().component("vae").is_some())
+            .or_else(|| {
+                primary
+                    .header()
+                    .component("vae")
+                    .is_some()
+                    .then_some(primary)
+            })
+            .or_else(|| weights.checkpoint("vae"));
+        let mut spec = Self::new().with_primary_sha(primary.id().sha256.clone());
+        if let Some(v) = vae {
+            spec = spec.with_vae_tag(v.id().sha256.clone());
+        }
+        if let Some(te) = weights
+            .checkpoint("text_encoder")
+            .or_else(|| weights.checkpoint_by_leaf("text_encoder"))
+        {
+            spec = spec.with_flag("text_encoder", te.id().sha256.clone());
+        }
+        Some(spec)
+    }
 }
 
 /// Declarative companion checkpoint slot discovered from active bound checkpoints by component
@@ -90,6 +125,19 @@ pub type CustomSlotMountFn = Arc<
         + Sync,
 >;
 
+/// Pure checkpoint-component config extractor executed once per warm session (`cr-455`).
+pub type SlotConfigExtractFn =
+    Arc<dyn Fn(&tensorfs::store::Checkpoint, &str) -> Result<Value> + Send + Sync>;
+
+/// Declarative VAE kind for [`EntrypointMountPlan::image_dit`] (`cr-455`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageDitVaeKind {
+    /// Unified `AutoencoderKLFlux2` (`SlotMountKind::Flux2Vae`).
+    Flux2,
+    /// Unified `AutoencoderKLQwenImage21` (`SlotMountKind::QwenImageVae`).
+    QwenImage,
+}
+
 /// Declarative slot mount kind executed by the host inside [`crate::HostAuthorSession`].
 #[derive(Clone)]
 pub enum SlotMountKind {
@@ -102,7 +150,7 @@ pub enum SlotMountKind {
         /// Optional pure config-JSON validator run at mount time.
         validate_config_json: Option<fn(&Value) -> Result<()>>,
         /// Optional pure config-JSON transform producing the JSON stored for `req.config(slot)`.
-        extract_slot_config: Option<fn(&tensorfs::store::Checkpoint, &str) -> Result<Value>>,
+        extract_slot_config: Option<SlotConfigExtractFn>,
     },
     /// Mount an `AutoencoderKL` / `AutoencoderKLFlux2` checkpoint via `strassen-components`
     /// `mount_autoencoder_kl_checkpoint`, storing its `AutoencoderKlNetConfig` for `req.config`.
@@ -172,6 +220,87 @@ pub struct EntrypointMountPlan {
     pub concurrent_llm_worker: bool,
 }
 
+impl EntrypointMountPlan {
+    /// Declarative builder for a standard Image DiT + VAE + optional native Qwen3/Qwen3-VL text
+    /// encoder package (`flux-3-klein`, `qwen-image-2`, etc.) — zero copy-pasted slot mount or
+    /// JSON config serialization boilerplate in model crates (`cr-455`).
+    pub fn image_dit<C, E>(
+        vae_kind: ImageDitVaeKind,
+        extract_dit_config: fn(&tensorfs::format::Component) -> std::result::Result<C, E>,
+        te_max_layers: Option<usize>,
+        te_fallback_template: Option<fn() -> TextEncodeRequest>,
+    ) -> Self
+    where
+        C: serde::Serialize + 'static,
+        E: std::fmt::Display + 'static,
+    {
+        let extract_slot_config: SlotConfigExtractFn = Arc::new(move |ckpt, comp_name| {
+            let comp = ckpt.component(comp_name).map_err(|e| {
+                ModelError::Weights(format!("missing `{comp_name}` component: {e}"))
+            })?;
+            let cfg = extract_dit_config(comp).map_err(|e| ModelError::Weights(e.to_string()))?;
+            serde_json::to_value(&cfg).map_err(|e| ModelError::Weights(e.to_string()))
+        });
+        let vae_mount = match vae_kind {
+            ImageDitVaeKind::Flux2 => SlotMountKind::Flux2Vae {
+                preferred_components: vec!["vae".into()],
+                fallback_from_primary: true,
+            },
+            ImageDitVaeKind::QwenImage => SlotMountKind::QwenImageVae {
+                preferred_components: vec!["vae".into()],
+                fallback_from_primary: true,
+            },
+        };
+        Self {
+            default_slot: "model".into(),
+            slots: vec![
+                EntrypointSlotMount {
+                    slot_name: "model".into(),
+                    weight_slot: "transformer".into(),
+                    fallback_weight_slots: vec!["model".into()],
+                    required: true,
+                    kind: SlotMountKind::CheckpointComponent {
+                        preferred_components: vec!["transformer".into(), "model".into()],
+                        allow_fallback_component: false,
+                        validate_config_json: None,
+                        extract_slot_config: Some(extract_slot_config),
+                    },
+                },
+                EntrypointSlotMount {
+                    slot_name: "vae".into(),
+                    weight_slot: "vae".into(),
+                    fallback_weight_slots: vec!["transformer".into(), "model".into()],
+                    required: true,
+                    kind: vae_mount,
+                },
+                EntrypointSlotMount {
+                    slot_name: "text_encoder".into(),
+                    weight_slot: "text_encoder".into(),
+                    fallback_weight_slots: Vec::new(),
+                    required: false,
+                    kind: SlotMountKind::NativeTextEncoder {
+                        max_layers: te_max_layers,
+                        fallback_template: te_fallback_template,
+                    },
+                },
+            ],
+            extra_slot_configs: BTreeMap::new(),
+            extra_resources: BTreeMap::new(),
+            declared_roles: vec!["model".into(), "vae".into(), "text_encoder".into()],
+            warm_key: None,
+            primary_quant_slot: Some(("transformer".into(), Some("transformer".into()))),
+            text_encode_template: None,
+            concurrent_llm_worker: false,
+        }
+    }
+
+    /// Attach a warm-session key derived automatically from `(primary, vae, text_encoder)` SHAs.
+    pub fn with_image_dit_warm_key(mut self, weights: &WeightSlots) -> Self {
+        self.warm_key = WarmSessionKeySpec::from_image_dit_weights(weights);
+        self
+    }
+}
+
 /// Request-scoped custom adapter bundle resolved by [`EntrypointPackage::resolve_request_adapters`]
 /// (e.g. MiniMax-H3 PDD-8 Turbo, Plate, ORB360, or Regenerate-2K overlays + companion tables).
 pub struct ResolvedRequestAdapters {
@@ -202,6 +331,32 @@ pub struct StagedMediaRegistration {
     pub artifact_id: String,
     pub path: PathBuf,
     pub media_type: String,
+}
+
+impl StagedMediaRegistration {
+    /// Build a [`StagedMediaRegistration`] and canonical `"sha256:..."` digest from an
+    /// already-resolved staged image, reusing Engine's precomputed `sha256` with zero disk I/O.
+    pub fn from_staged_image(
+        artifact_id: impl Into<String>,
+        media: &cozy_plugin_spec::StagedMedia,
+    ) -> Result<(Self, String)> {
+        let path = crate::media::staged_image_path(media)?.to_path_buf();
+        let digest = crate::media::staged_media_digest(media);
+        let media_type = media
+            .resolved()
+            .map(|r| r.media_type.as_str())
+            .filter(|m| m.starts_with("image/"))
+            .unwrap_or("image/png")
+            .to_owned();
+        Ok((
+            Self {
+                artifact_id: artifact_id.into(),
+                path,
+                media_type,
+            },
+            digest,
+        ))
+    }
 }
 
 /// Staged input video file + sampling parameters to decode with real source FPS and per-frame
@@ -243,14 +398,23 @@ pub struct EntrypointPrepareHints {
     /// Staged input image files to bind into `ArtifactStore` for this invocation (cleaned up via
     /// RAII guard on completion/error/cancel).
     pub staged_media: Vec<StagedMediaRegistration>,
+    /// Optional precomputed `"sha256:<hex>"` digests (`artifact_id -> digest`) from Engine's
+    /// `ResolvedStagedMedia` so staging never re-reads or re-hashes files on disk (`cr-455`).
+    pub staged_media_digests: BTreeMap<String, String>,
     /// Optional Lanczos3 max-edge resize applied to `staged_media` images when staging (e.g. VLM `max_edge`).
     pub staged_image_max_edge: Option<u32>,
     /// Staged input video files to decode with exact `frame_times` into `ArtifactStore` (cleaned up
     /// via RAII guard on completion/error/cancel).
     pub staged_videos: Vec<StagedVideoRegistration>,
-    /// Per-request immutable resolved configs injected into `req.config::<T>(key)` (e.g. Klein's
-    /// resolved staged layout geometry used for BOTH admission and execution!).
+    /// Per-request immutable resolved configs injected into `req.config::<T>(key)` (legacy JSON
+    /// path retained ONLY for `minimax-h3` until Track C migrates it to `prepared_resources`).
     pub resolved_slot_configs: BTreeMap<String, Value>,
+    /// Typed per-request immutable state objects injected directly into `req.host_resource::<T>`
+    /// / `req.prepared::<T>()` with ZERO JSON round-trip (`cr-455`).
+    pub prepared_resources: BTreeMap<String, Arc<dyn Any + Send + Sync>>,
+    /// Already-decoded, staged-resolved concrete `#[entrypoint]` input passed straight into
+    /// `OperationRegistry::dispatch_decoded` with ZERO JSON re-parsing (`cr-455`).
+    pub decoded_input: PreparedInput,
     /// Initial structured output metadata (prompt, seed, format, single_image_result, etc.).
     pub output_meta: RunArtifactMeta,
 }
@@ -271,12 +435,145 @@ impl EntrypointPrepareHints {
             steps_hint: 1,
             default_profile: InferenceProfile::Quality,
             staged_media: Vec::new(),
+            staged_media_digests: BTreeMap::new(),
             staged_image_max_edge: None,
             staged_videos: Vec::new(),
             resolved_slot_configs: BTreeMap::new(),
+            prepared_resources: BTreeMap::new(),
+            decoded_input: PreparedInput::default(),
             output_meta: RunArtifactMeta::default(),
         }
     }
+
+    /// Construct hints inside a pure-Rust typed prepare callback — ZERO raw `serde_json::Value`!
+    pub fn typed(canonical_entrypoint: impl Into<String>) -> Self {
+        Self::new(canonical_entrypoint, Value::Null)
+    }
+
+    /// Attach a typed prepared state object retrieved inside `#[entrypoint]` via
+    /// `req.prepared::<T>()` with ZERO JSON serialization or deserialization (`cr-455`).
+    pub fn with_prepared_state<T: Any + Send + Sync + 'static>(mut self, state: T) -> Self {
+        self.set_prepared_state(state);
+        self
+    }
+
+    /// Set the typed per-request prepared state retrieved via `req.prepared::<T>()`.
+    pub fn set_prepared_state<T: Any + Send + Sync + 'static>(&mut self, state: T) {
+        self.prepared_resources.insert(
+            strassen::author::PREPARED_STATE_RESOURCE_KEY.to_owned(),
+            Arc::new(state),
+        );
+    }
+
+    /// Inspect the attached typed prepared state (for tests and mount-plan inspection).
+    pub fn prepared_state<T: Any + Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.prepared_resources
+            .get(strassen::author::PREPARED_STATE_RESOURCE_KEY)
+            .and_then(|res| Arc::clone(res).downcast::<T>().ok())
+    }
+
+    /// Set a scheduling feature without requiring model crates to import `serde_json::Value`.
+    pub fn set_feature(&mut self, key: impl Into<String>, value: impl Into<Value>) {
+        self.features.insert(key.into(), value.into());
+    }
+
+    /// Move out the already-decoded, staged-resolved concrete `#[entrypoint]` input for
+    /// zero-reparse dispatch through `OperationRegistry::dispatch_decoded`.
+    pub fn take_decoded_input(&self) -> Option<Box<dyn Any + Send + Sync>> {
+        self.decoded_input.take()
+    }
+
+    /// Construct complete Image DiT [`EntrypointPrepareHints`] (features, [`DenoiseGeometry`],
+    /// `staged_media`, `output_meta`, and typed `prepared_state`) from a declarative
+    /// [`ImageDitPrepareSummary`] — eliminating copy-pasted feature maps and JSON round-trips
+    /// across Image DiT crates (`GEMINI-NEXT-11` §6 / `cr-455`).
+    pub fn from_image_dit_summary<S: Any + Send + Sync + 'static>(
+        ctx: &TypedPrepareCtx<'_>,
+        summary: ImageDitPrepareSummary,
+        prepared_state: S,
+    ) -> Self {
+        let mut hints = Self::typed(ctx.entrypoint).with_prepared_state(prepared_state);
+        hints.set_feature("width", summary.width);
+        hints.set_feature("height", summary.height);
+        hints.set_feature("steps", summary.steps);
+        if let Some(g) = summary.guidance_scale {
+            hints.set_feature("guidance_scale", g);
+        }
+        hints.set_feature("seed", summary.seed);
+        hints.set_feature("num_images", 1u32);
+        hints.set_feature("turbo", summary.turbo);
+        hints.set_feature("block_count", ctx.meta.block_count);
+        if let Some(pd) = summary.prompt_drafting {
+            hints.set_feature("prompt_drafting", pd);
+        }
+        hints.set_feature("output_format", cozy_plugin_spec::ImageFormat::Webp.as_str());
+        hints.set_feature("reference_count", summary.reference_count);
+        if let Some(ref ar) = summary.aspect_ratio {
+            hints.set_feature("aspect_ratio", ar.as_str());
+        }
+        if let Some(ref mode) = ctx.meta.residency_mode {
+            hints.set_feature("residency_mode", mode.clone());
+        }
+        if let Some(denoise) = summary.upscale_denoise {
+            hints.set_feature("upscale", true);
+            hints.set_feature("denoise", denoise);
+        }
+        if summary.edit_preserve {
+            hints.set_feature("edit_preserve", true);
+        }
+        if summary.transparent {
+            hints.set_feature("transparent", true);
+        }
+
+        hints.geometry = Some(
+            DenoiseGeometry::image(summary.width, summary.height)
+                .with_text_tokens(summary.text_tokens)
+                .with_reference_tokens(summary.reference_tokens),
+        );
+        hints.adjustments = summary.adjustments.clone();
+        hints.turbo = summary.turbo;
+        hints.steps_hint = summary.steps.max(1);
+        hints.staged_media = summary.staged_media;
+        hints.staged_media_digests = summary.staged_media_digests;
+        hints.output_meta.prompt = summary.prompt;
+        hints.output_meta.width = summary.width;
+        hints.output_meta.height = summary.height;
+        hints.output_meta.seed = summary.seed;
+        hints.output_meta.format = cozy_plugin_spec::ImageFormat::Webp;
+        hints.output_meta.has_alpha = summary.transparent;
+        hints.output_meta.single_image_result = true;
+        hints.output_meta.references = summary.bound_references;
+        hints.output_meta.adjustments = summary.adjustments;
+        hints.output_meta.echo_input("steps", summary.steps);
+        if let Some(g) = summary.guidance_scale {
+            hints.output_meta.echo_input("guidance", g);
+        }
+        hints
+    }
+}
+
+/// Declarative Image DiT prepare summary converted directly into [`EntrypointPrepareHints`]
+/// via [`EntrypointPrepareHints::from_image_dit_summary`] (`GEMINI-NEXT-11` §6 / `cr-455`).
+pub struct ImageDitPrepareSummary {
+    pub prompt: String,
+    pub width: u32,
+    pub height: u32,
+    pub steps: usize,
+    pub seed: u64,
+    pub turbo: bool,
+    pub text_tokens: u32,
+    pub reference_tokens: u32,
+    pub reference_count: usize,
+    pub aspect_ratio: Option<String>,
+    pub guidance_scale: Option<f32>,
+    pub prompt_drafting: Option<bool>,
+    pub upscale_denoise: Option<f64>,
+    pub edit_preserve: bool,
+    pub transparent: bool,
+    pub adjustments: Vec<Value>,
+    pub staged_media: Vec<StagedMediaRegistration>,
+    pub staged_media_digests: BTreeMap<String, String>,
+    pub bound_references: Vec<BoundReferenceRecord>,
 }
 
 /// Declarative Strassen `#[entrypoint]` package descriptor registered directly with `cozy-runtime`.
@@ -379,5 +676,519 @@ impl EntrypointPackage {
             f(hints, weights)?;
         }
         Ok(())
+    }
+}
+
+/// Type-erased pure-Rust prepare callback bound to one `#[entrypoint]` operation (`cr-455`).
+pub type TypedPrepareFn = Arc<
+    dyn Fn(&TypedInput<'_>, &TypedPrepareCtx<'_>) -> Result<EntrypointPrepareHints> + Send + Sync,
+>;
+
+/// Declarative mount plan callback on [`TypedEntrypointPackage`].
+pub type MountPlanFn =
+    Arc<dyn Fn(&WeightSlots, &EntrypointPrepareHints) -> Result<EntrypointMountPlan> + Send + Sync>;
+
+/// Canonical typed `#[entrypoint]` package contract (`Owner decision 2026-12-22`, `cr-455`).
+///
+/// `cozy-runtime` / `strassen-model` owns 100% of request JSON parsing, normalization,
+/// `BoundaryOverrides` extraction, single-pass `ModelInputs` decoding, and in-place `StagedInputs`
+/// resolution. Model crates provide ONLY pure typed Rust callbacks
+/// `fn(&Input, &TypedPrepareCtx<'_>) -> Result<EntrypointPrepareHints>` and declarative mount plans.
+pub struct TypedEntrypointPackage {
+    pub spec: &'static ModelSpec,
+    pub companion_specs: &'static [&'static ModelSpec],
+    pub companion_slots: &'static [CompanionSlotSpec],
+    pub entrypoints: Vec<&'static OperationRegistration>,
+    pub prepare_hooks: BTreeMap<(&'static str, &'static str), TypedPrepareFn>,
+    pub workload: Option<ModelWorkload>,
+    pub wire_policy: BoundaryWirePolicy,
+    pub select_spec: Option<fn(&PrepareMeta) -> &'static ModelSpec>,
+    pub resolve_alias:
+        Option<fn(application: &str, entrypoint: &str, payload: &Value) -> Option<&'static str>>,
+    pub wire_fields: Option<fn(entrypoint: &str) -> Option<&'static [InputFieldSpec]>>,
+    pub mount_plan: Option<MountPlanFn>,
+    pub validate_before_load: Option<fn(&EntrypointPrepareHints, &WeightSlots) -> Result<()>>,
+    pub is_excluded_adapter_slot: Option<fn(&str) -> bool>,
+    pub resolve_request_adapters: Option<ResolveRequestAdaptersFn>,
+}
+
+impl TypedEntrypointPackage {
+    pub fn new(spec: &'static ModelSpec) -> Self {
+        Self {
+            spec,
+            companion_specs: &[],
+            companion_slots: &[],
+            entrypoints: Vec::new(),
+            prepare_hooks: BTreeMap::new(),
+            workload: None,
+            wire_policy: BoundaryWirePolicy::strict(),
+            select_spec: None,
+            resolve_alias: None,
+            wire_fields: None,
+            mount_plan: None,
+            validate_before_load: None,
+            is_excluded_adapter_slot: None,
+            resolve_request_adapters: None,
+        }
+    }
+
+    pub fn with_companion_specs(mut self, specs: &'static [&'static ModelSpec]) -> Self {
+        self.companion_specs = specs;
+        self
+    }
+
+    pub fn with_companion_slots(mut self, slots: &'static [CompanionSlotSpec]) -> Self {
+        self.companion_slots = slots;
+        self
+    }
+
+    /// Register one `#[entrypoint]` operation paired with its pure-Rust typed prepare callback
+    /// `fn(&I, &TypedPrepareCtx<'_>) -> Result<EntrypointPrepareHints>` (zero raw JSON!).
+    pub fn with_entrypoint<I: 'static>(
+        mut self,
+        reg: &'static OperationRegistration,
+        prepare: fn(&I, &TypedPrepareCtx<'_>) -> Result<EntrypointPrepareHints>,
+    ) -> Self {
+        self.entrypoints.push(reg);
+        let hook: TypedPrepareFn = Arc::new(move |input, ctx| prepare(input.downcast_ref::<I>()?, ctx));
+        self.prepare_hooks.insert((reg.package, reg.name), hook);
+        self
+    }
+
+    /// Register one `#[entrypoint]` operation using runtime default preparation hints.
+    pub fn with_default_entrypoint(mut self, reg: &'static OperationRegistration) -> Self {
+        self.entrypoints.push(reg);
+        self
+    }
+
+    pub fn with_workload(mut self, workload: ModelWorkload) -> Self {
+        self.workload = Some(workload);
+        self
+    }
+
+    pub fn with_wire_policy(mut self, policy: BoundaryWirePolicy) -> Self {
+        self.wire_policy = policy;
+        self
+    }
+
+    pub fn with_select_spec(mut self, f: fn(&PrepareMeta) -> &'static ModelSpec) -> Self {
+        self.select_spec = Some(f);
+        self
+    }
+
+    pub fn with_resolve_alias(
+        mut self,
+        f: fn(application: &str, entrypoint: &str, payload: &Value) -> Option<&'static str>,
+    ) -> Self {
+        self.resolve_alias = Some(f);
+        self
+    }
+
+    pub fn with_wire_fields(
+        mut self,
+        f: fn(entrypoint: &str) -> Option<&'static [InputFieldSpec]>,
+    ) -> Self {
+        self.wire_fields = Some(f);
+        self
+    }
+
+    pub fn with_mount_plan<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&WeightSlots, &EntrypointPrepareHints) -> Result<EntrypointMountPlan>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.mount_plan = Some(Arc::new(f));
+        self
+    }
+
+    pub fn with_validate_before_load(
+        mut self,
+        f: fn(&EntrypointPrepareHints, &WeightSlots) -> Result<()>,
+    ) -> Self {
+        self.validate_before_load = Some(f);
+        self
+    }
+
+    pub fn with_is_excluded_adapter_slot(mut self, f: fn(&str) -> bool) -> Self {
+        self.is_excluded_adapter_slot = Some(f);
+        self
+    }
+
+    pub fn with_resolve_request_adapters(mut self, f: ResolveRequestAdaptersFn) -> Self {
+        self.resolve_request_adapters = Some(f);
+        self
+    }
+
+    #[inline]
+    pub fn spec(&self) -> &'static ModelSpec {
+        self.spec
+    }
+
+    #[inline]
+    pub fn parallel_degrees(&self) -> &'static [usize] {
+        self.spec.parallel_degrees
+    }
+
+    #[inline]
+    pub fn is_weightless(&self) -> bool {
+        self.mount_plan.is_none()
+    }
+
+    pub fn wire_fields_for_entrypoint(&self, entrypoint: &str) -> Option<&'static [InputFieldSpec]> {
+        if let Some(f) = self.wire_fields {
+            return f(entrypoint);
+        }
+        self.spec.entrypoint(entrypoint).map(|ep| ep.fields)
+    }
+
+    pub fn resolve_entrypoint_alias(
+        &self,
+        application: &str,
+        entrypoint: &str,
+        payload: &Value,
+    ) -> Option<&'static str> {
+        self.resolve_alias
+            .and_then(|f| f(application, entrypoint, payload))
+    }
+
+    pub fn is_excluded_adapter_slot(&self, slot_name: &str) -> bool {
+        self.is_excluded_adapter_slot
+            .is_some_and(|f| f(slot_name))
+    }
+
+    pub fn find_registration(&self, entrypoint: &str) -> Option<&'static OperationRegistration> {
+        self.entrypoints
+            .iter()
+            .copied()
+            .find(|reg| reg.name == entrypoint)
+    }
+
+    pub fn find_registration_for(
+        &self,
+        package: &str,
+        entrypoint: &str,
+    ) -> Option<&'static OperationRegistration> {
+        self.entrypoints
+            .iter()
+            .copied()
+            .find(|reg| reg.package == package && reg.name == entrypoint)
+    }
+
+    pub fn build_registry(&self) -> Result<OperationRegistry> {
+        let mut reg = OperationRegistry::new();
+        for &entry in &self.entrypoints {
+            reg.register(entry)
+                .map_err(|e| ModelError::Execution(format!("register {}: {e}", entry.name)))?;
+        }
+        Ok(reg)
+    }
+
+    fn resolve_target_spec_and_registration(
+        &self,
+        entrypoint: &str,
+        meta: &PrepareMeta,
+    ) -> Result<(&'static ModelSpec, &'static OperationRegistration)> {
+        let spec = self.select_spec.map_or(self.spec, |f| f(meta));
+        let trimmed = entrypoint.trim();
+        let reg = if trimmed.is_empty() {
+            spec.entrypoints
+                .iter()
+                .find_map(|ep| self.find_registration_for(spec.id, ep.name))
+                .or_else(|| {
+                    self.entrypoints
+                        .iter()
+                        .copied()
+                        .find(|r| r.package == spec.id)
+                })
+                .ok_or_else(|| {
+                    ModelError::InvalidInput(format!(
+                        "package `{}` has no default entrypoint registered",
+                        spec.id
+                    ))
+                })?
+        } else {
+            self.find_registration_for(spec.id, trimmed).ok_or_else(|| {
+                ModelError::InvalidInput(format!(
+                    "package `{}` does not support entrypoint `{trimmed}`",
+                    spec.id
+                ))
+            })?
+        };
+        Ok((spec, reg))
+    }
+
+    fn run_typed_prepare(
+        &self,
+        state: &PreparedBoundaryState,
+        is_staged: bool,
+    ) -> Result<EntrypointPrepareHints> {
+        let ctx = TypedPrepareCtx {
+            target_package: state.spec.id,
+            entrypoint: &state.canonical_entrypoint,
+            meta: &state.meta,
+            overrides: &state.overrides,
+            is_staged,
+        };
+        let mut hints = match self
+            .prepare_hooks
+            .get(&(state.registration.package, state.registration.name))
+        {
+            Some(hook) => state
+                .decoded_input
+                .with_ref(|any| hook(&TypedInput::new(any), &ctx))?,
+            None => EntrypointPrepareHints::typed(state.registration.name),
+        };
+        if hints.target_package.is_none() {
+            hints.target_package = Some(state.spec.id);
+        }
+        hints.decoded_input = state.decoded_input.clone();
+        Ok(hints)
+    }
+
+    /// Stage 1 (`PrepareRequest`): decode wire JSON ONCE into typed `ModelInputs` and run the
+    /// pure-Rust typed prepare callback with `ctx.is_staged = false` (`cr-455`).
+    pub fn begin_prepare(
+        &self,
+        entrypoint: &str,
+        payload: Value,
+        meta: &PrepareMeta,
+    ) -> Result<(PreparedBoundaryState, EntrypointPrepareHints)> {
+        let (spec, reg) = self.resolve_target_spec_and_registration(entrypoint, meta)?;
+        let state = decode_boundary_request(spec, reg, self.wire_policy, payload, meta)?;
+        let hints = self.run_typed_prepare(&state, false)?;
+        Ok((state, hints))
+    }
+
+    /// Stage 2 (`Invoke`): resolve staged media IN PLACE on the already-decoded `ModelInputs`
+    /// (**zero JSON re-parsing!**) and re-run the pure-Rust typed prepare callback with
+    /// `ctx.is_staged = true` (`cr-455`).
+    pub fn resolve_staged_prepare(
+        &self,
+        state: &mut PreparedBoundaryState,
+        staged: &StagedInputs,
+    ) -> Result<EntrypointPrepareHints> {
+        resolve_boundary_staged(state, staged)?;
+        self.run_typed_prepare(state, true)
+    }
+
+    /// One-shot convenience wrapper (used by tests and standalone `invoke_entrypoint`) decoding
+    /// ONCE and optionally resolving staged inputs in-place.
+    pub fn prepare_invocation(
+        &self,
+        entrypoint: &str,
+        payload: Value,
+        meta: &PrepareMeta,
+        staged: Option<&StagedInputs>,
+    ) -> Result<EntrypointPrepareHints> {
+        let (mut state, hints) = self.begin_prepare(entrypoint, payload, meta)?;
+        match staged {
+            Some(staged_in) => self.resolve_staged_prepare(&mut state, staged_in),
+            None => Ok(hints),
+        }
+    }
+
+    pub fn build_mount_plan(
+        &self,
+        weights: &WeightSlots,
+        hints: &EntrypointPrepareHints,
+    ) -> Result<Option<EntrypointMountPlan>> {
+        match &self.mount_plan {
+            Some(f) => f(weights, hints).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub fn validate_before_load(
+        &self,
+        hints: &EntrypointPrepareHints,
+        weights: &WeightSlots,
+    ) -> Result<()> {
+        if let Some(f) = self.validate_before_load {
+            f(hints, weights)?;
+        }
+        Ok(())
+    }
+}
+
+/// Unified runtime registration handle bridging [`TypedEntrypointPackage`] (canonical `cr-455`
+/// zero-JSON path) and legacy raw [`EntrypointPackage`] (retained temporarily ONLY for
+/// `minimax-h3` until Track C converts it).
+pub enum RegisteredPackage {
+    Typed(TypedEntrypointPackage),
+    LegacyRaw(EntrypointPackage),
+}
+
+impl From<TypedEntrypointPackage> for RegisteredPackage {
+    fn from(pkg: TypedEntrypointPackage) -> Self {
+        Self::Typed(pkg)
+    }
+}
+
+impl From<EntrypointPackage> for RegisteredPackage {
+    fn from(pkg: EntrypointPackage) -> Self {
+        Self::LegacyRaw(pkg)
+    }
+}
+
+impl RegisteredPackage {
+    #[inline]
+    pub fn spec(&self) -> &'static ModelSpec {
+        match self {
+            Self::Typed(p) => p.spec(),
+            Self::LegacyRaw(p) => p.spec(),
+        }
+    }
+
+    #[inline]
+    pub fn companion_specs(&self) -> &'static [&'static ModelSpec] {
+        match self {
+            Self::Typed(p) => p.companion_specs,
+            Self::LegacyRaw(p) => p.companion_specs,
+        }
+    }
+
+    #[inline]
+    pub fn companion_slots(&self) -> &'static [CompanionSlotSpec] {
+        match self {
+            Self::Typed(p) => p.companion_slots,
+            Self::LegacyRaw(p) => p.companion_slots,
+        }
+    }
+
+    #[inline]
+    pub fn entrypoints(&self) -> &[&'static OperationRegistration] {
+        match self {
+            Self::Typed(p) => &p.entrypoints,
+            Self::LegacyRaw(p) => p.entrypoints,
+        }
+    }
+
+    #[inline]
+    pub fn workload(&self) -> Option<ModelWorkload> {
+        match self {
+            Self::Typed(p) => p.workload,
+            Self::LegacyRaw(p) => p.workload,
+        }
+    }
+
+    #[inline]
+    pub fn parallel_degrees(&self) -> &'static [usize] {
+        self.spec().parallel_degrees
+    }
+
+    #[inline]
+    pub fn is_weightless(&self) -> bool {
+        match self {
+            Self::Typed(p) => p.is_weightless(),
+            Self::LegacyRaw(p) => p.mount_plan.is_none(),
+        }
+    }
+
+    pub fn wire_fields_for_entrypoint(&self, entrypoint: &str) -> Option<&'static [InputFieldSpec]> {
+        match self {
+            Self::Typed(p) => p.wire_fields_for_entrypoint(entrypoint),
+            Self::LegacyRaw(p) => p.wire_fields_for_entrypoint(entrypoint),
+        }
+    }
+
+    pub fn resolve_entrypoint_alias(
+        &self,
+        application: &str,
+        entrypoint: &str,
+        payload: &Value,
+    ) -> Option<&'static str> {
+        match self {
+            Self::Typed(p) => p.resolve_entrypoint_alias(application, entrypoint, payload),
+            Self::LegacyRaw(p) => p.resolve_entrypoint_alias(application, entrypoint, payload),
+        }
+    }
+
+    pub fn is_excluded_adapter_slot(&self, slot_name: &str) -> bool {
+        match self {
+            Self::Typed(p) => p.is_excluded_adapter_slot(slot_name),
+            Self::LegacyRaw(p) => p.is_excluded_adapter_slot(slot_name),
+        }
+    }
+
+    pub fn find_registration(&self, entrypoint: &str) -> Option<&'static OperationRegistration> {
+        match self {
+            Self::Typed(p) => p.find_registration(entrypoint),
+            Self::LegacyRaw(p) => p.find_registration(entrypoint),
+        }
+    }
+
+    pub fn resolve_request_adapters(&self) -> Option<ResolveRequestAdaptersFn> {
+        match self {
+            Self::Typed(p) => p.resolve_request_adapters,
+            Self::LegacyRaw(p) => p.resolve_request_adapters,
+        }
+    }
+
+    pub fn begin_prepare(
+        &self,
+        entrypoint: &str,
+        payload: Value,
+        meta: &PrepareMeta,
+    ) -> Result<(Option<PreparedBoundaryState>, EntrypointPrepareHints)> {
+        match self {
+            Self::Typed(p) => {
+                let (state, hints) = p.begin_prepare(entrypoint, payload, meta)?;
+                Ok((Some(state), hints))
+            }
+            Self::LegacyRaw(p) => {
+                let hints = p.prepare_invocation(entrypoint, payload, meta, None)?;
+                Ok((None, hints))
+            }
+        }
+    }
+
+    pub fn resolve_staged_prepare(
+        &self,
+        state: &mut PreparedBoundaryState,
+        staged: &StagedInputs,
+    ) -> Result<EntrypointPrepareHints> {
+        match self {
+            Self::Typed(p) => p.resolve_staged_prepare(state, staged),
+            Self::LegacyRaw(_) => Err(ModelError::Execution(
+                "resolve_staged_prepare called on legacy raw package".into(),
+            )),
+        }
+    }
+
+    pub fn prepare_invocation(
+        &self,
+        entrypoint: &str,
+        payload: Value,
+        meta: &PrepareMeta,
+        staged: Option<&StagedInputs>,
+    ) -> Result<EntrypointPrepareHints> {
+        match self {
+            Self::Typed(p) => p.prepare_invocation(entrypoint, payload, meta, staged),
+            Self::LegacyRaw(p) => p.prepare_invocation(entrypoint, payload, meta, staged),
+        }
+    }
+
+    pub fn build_mount_plan(
+        &self,
+        weights: &WeightSlots,
+        hints: &EntrypointPrepareHints,
+    ) -> Result<Option<EntrypointMountPlan>> {
+        match self {
+            Self::Typed(p) => p.build_mount_plan(weights, hints),
+            Self::LegacyRaw(p) => p.build_mount_plan(weights, hints),
+        }
+    }
+
+    pub fn validate_before_load(
+        &self,
+        hints: &EntrypointPrepareHints,
+        weights: &WeightSlots,
+    ) -> Result<()> {
+        match self {
+            Self::Typed(p) => p.validate_before_load(hints, weights),
+            Self::LegacyRaw(p) => p.validate_before_load(hints, weights),
+        }
     }
 }

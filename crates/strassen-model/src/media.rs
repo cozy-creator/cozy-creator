@@ -99,6 +99,44 @@ fn digest(path: &Path) -> Result<String> {
     Ok(format!("sha256:{}", tensorfs::sha256::hex(&hash.finish())))
 }
 
+/// Return the canonical `sha256:<hex>` content digest of a resolved [`StagedMedia`] asset.
+///
+/// Reuses `ResolvedStagedMedia.sha256` when staging already hashed the file (zero extra disk I/O),
+/// and falls back to hashing the backing file on disk when `sha256` was not pre-populated.
+pub fn staged_media_digest(media: &StagedMedia) -> String {
+    let Some(resolved) = media.resolved() else {
+        return String::new();
+    };
+    if let Some(raw) = resolved
+        .sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let lower = raw.to_ascii_lowercase();
+        let hex = lower.strip_prefix("sha256:").unwrap_or(&lower);
+        return format!("sha256:{hex}");
+    }
+    resolved
+        .path()
+        .and_then(|p| digest(p).ok())
+        .unwrap_or_default()
+}
+
+/// Decode a `"sha256:<64 hex>"` or bare 64-character hex string into raw 32-byte SHA-256 digest bytes.
+pub fn parse_sha256_bytes(raw: &str) -> Option<[u8; 32]> {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix("sha256:").unwrap_or(trimmed);
+    if hex.len() != 64 || !hex.is_ascii() {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
 pub fn decode_staged_image_rgb(media: &StagedMedia) -> Result<(u32, u32, Vec<u8>, String)> {
     let path = staged_image_path(media)?;
     let (w, h, rgb) = decode_image_file_rgb(path)?;
