@@ -105,11 +105,6 @@ jobs:
           found=$(git grep -cE 'PR_SET_PDEATHSIG|set_parent_process_death_signal' -- 'crates/*.rs' || true)
           [ "$found" = 'crates/platform/src/process/linux.rs:2' ] \
             || { echo "::error::a parent-death signal armed outside platform::process::die_with_parent:"; echo "$found"; exit 1; }
-      - name: Verify xs-254 env/timer registrations
-        run: |
-          set -euo pipefail
-          python3 scripts/ci/check-timers-and-env.py --check
-          python3 -m unittest scripts/ci/test_check_timers_and_env.py
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
@@ -131,6 +126,11 @@ jobs:
         run: scripts/web-types.sh
       - name: Verify typed SDK codegen stubs
         run: bash scripts/codegen.sh --check
+      - name: Verify xs-254 env/timer registrations
+        run: |
+          set -euo pipefail
+          cargo run --locked -p cozy-codegen --bin check-timers-and-env -- --check
+          cargo test --locked -p cozy-codegen --lib timers_and_env
       - name: Check Rust workspace (default features)
         run: cargo check --workspace --locked
       - name: Check Rust workspace (CUDA feature gates — no nvcc required)
