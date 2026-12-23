@@ -1,24 +1,32 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use cozy_plugin_spec::{ImageFormat, MediaKind, ResolvedStagedMedia, StagedInputs};
+use serde_json::json;
 use strassen::author::{
-    BiasMode, MemoryWeightResolver, Net, WeightSlot, decode_f32_slice, encode_f32_slice,
+    BiasMode, CheckpointWeightStore, MemoryWeightResolver, Ops, WeightSlot, decode_f32_slice,
+    encode_f32_slice,
 };
 use strassen::engine::Engine;
 use strassen::exec::{
     ExecBackend, HardwareBudget, LiveExecBackend, OomStepDownRunner, TensorDesc,
     compile_plan_ladder,
 };
-use strassen::tensor::DType;
-use strassen::{Error, Layout, SmArch};
+use strassen::prelude::{DType, Image, Layout, Value};
+use strassen::{Error, SmArch};
+use strassen_model::{HostAuthorSession, LocalRunHarness, PrepareMeta, WeightSlots};
 
 use crate::config::{
     BiRefNetConfig, DecChannelsInter, DecoderAttention, MulScaleInput, SqueezeBlock,
+    infer_birefnet_config_from_component, looks_like_birefnet_component,
+};
+use crate::entrypoints::{
+    BiRefNetResolvedRequest, REMOVE_BACKGROUND, REMOVE_BACKGROUND_REGISTRATION, package,
 };
 use crate::model::{
-    AlphaMatte, BiRefNet, RgbImage, RgbaImage, composite_on_rgb, composite_on_white,
-    composite_rgba_cutout, image2patches_split, preprocess_rgb_imagenet, remove_background,
-    remove_background_with_fn,
+    AlphaMatte, RgbImage, RgbaImage, birefnet_alpha_forward, composite_on_rgb, composite_on_white,
+    composite_rgba_cutout, image2patches_split, mount_birefnet_checkpoint,
+    populate_synthetic_birefnet_weights, preprocess_rgb_imagenet, remove_background_with_fn,
 };
 
 fn default_budget() -> HardwareBudget {
@@ -40,59 +48,68 @@ fn run_single_graph<F>(
     forward: F,
 ) -> Vec<f32>
 where
-    F: for<'p> FnOnce(&Net<'p>, &[strassen::author::Value<'p>]) -> strassen::author::AuthorResult<strassen::author::Value<'p>>,
+    F: for<'g> FnOnce(&Ops<'g>, &[Value<'g>]) -> strassen::author::AuthorResult<Value<'g>>,
 {
-    let graph = Net::record(input_descs, resolver, forward).expect("record graph");
+    let graph = Ops::record(input_descs, resolver, forward).expect("record graph");
     let ladder = compile_plan_ladder(&graph, backend.target(), &default_budget())
         .expect("compile plan ladder");
     let mut inputs = BTreeMap::new();
     for (&val_id, &(vals, dt)) in graph.inputs.iter().zip(input_vals.iter()) {
         inputs.insert(val_id, encode_f32_slice(vals, dt).unwrap());
     }
-    let (exec_out, _receipt) = OomStepDownRunner::run(&graph, &ladder, backend, &inputs)
-        .expect("execute graph");
+    let (exec_out, _receipt) =
+        OomStepDownRunner::run(&graph, &ladder, backend, &inputs).expect("execute graph");
     assert_eq!(exec_out.allocations_during_run, 0);
     decode_f32_slice(&exec_out.outputs[&graph.outputs[0]], out_dtype).unwrap()
 }
 
+fn build_synthetic_birefnet_host(
+    cfg: &BiRefNetConfig,
+    seed: u64,
+    vram_cap: Option<u64>,
+) -> (Arc<Engine>, HostAuthorSession) {
+    let engine = Engine::cpu(SmArch::Sm120);
+    let store = Arc::new(CheckpointWeightStore::new().with_strict_slots(true));
+    populate_synthetic_birefnet_weights(&store, WeightSlot::DEFAULT, cfg, seed)
+        .expect("populate synthetic BiRefNet weights");
+    let host = HostAuthorSession::open_for_cpu_test(Arc::clone(&engine), vram_cap, store)
+        .expect("open CPU HostAuthorSession")
+        .with_slot_config(WeightSlot::DEFAULT, cfg)
+        .expect("attach BiRefNetConfig");
+    (engine, host)
+}
+
 #[test]
-fn canonical_swin_l_manifest_keys_and_eval_unused_audit() {
+fn canonical_swin_l_weight_specs_and_eval_unused_audit() {
     let cfg = BiRefNetConfig::canonical_swin_l();
-    cfg.validate().expect("canonical Swin-L config must be valid");
+    cfg.validate()
+        .expect("canonical Swin-L config must be valid");
     assert_eq!(cfg.backbone_stage_dims().unwrap(), [192, 384, 768, 1536]);
     assert_eq!(cfg.lateral_channels().unwrap(), [3072, 1536, 768, 384]);
     assert_eq!(cfg.cxt_channels().unwrap(), vec![384, 768, 1536]);
     assert_eq!(cfg.squeeze_in_channels().unwrap(), 5760);
 
-    let manifest = cfg
-        .canonical_manifest()
-        .expect("build canonical Swin-L BiRefNet manifest");
-    assert!(!manifest.weights.is_empty());
-    assert!(
-        manifest.weights.iter().all(|w| w.group == "birefnet"),
-        "all BiRefNet weights must be registered in pinned group \"birefnet\" (never \"ungrouped\")"
-    );
-    assert!(
-        manifest.groups.iter().any(|g| g.name == "birefnet")
-            && manifest.groups.iter().all(|g| g.name != "ungrouped"),
-        "BiRefNet manifest must bind pinned group \"birefnet\" with zero ungrouped tensors"
-    );
+    let specs = cfg
+        .weight_specs()
+        .expect("build canonical Swin-L BiRefNet weight specs");
+    assert!(!specs.is_empty());
 
-    let shapes: BTreeMap<&str, &[usize]> = manifest
-        .weights
+    let shapes: BTreeMap<&str, &[usize]> = specs
         .iter()
-        .map(|w| (w.key.as_str(), w.shape.as_slice()))
+        .map(|(k, shape, _)| (k.as_str(), shape.as_slice()))
         .collect();
-    let dtypes: BTreeMap<&str, DType> = manifest
-        .weights
+    let dtypes: BTreeMap<&str, DType> = specs
         .iter()
-        .map(|w| (w.key.as_str(), w.dtype))
+        .map(|(k, _, dt)| (k.as_str(), *dt))
         .collect();
 
     // Verify BF16 weights on Conv2d/Linear/LayerNorm and FP32 on BatchNorm/RPB.
     assert_eq!(dtypes.get("bb.patch_embed.proj.weight"), Some(&DType::Bf16));
     assert_eq!(dtypes.get("bb.patch_embed.norm.weight"), Some(&DType::Bf16));
-    assert_eq!(dtypes.get("bb.layers.0.blocks.0.attn.qkv.weight"), Some(&DType::Bf16));
+    assert_eq!(
+        dtypes.get("bb.layers.0.blocks.0.attn.qkv.weight"),
+        Some(&DType::Bf16)
+    );
     assert_eq!(
         dtypes.get("bb.layers.0.blocks.0.attn.relative_position_bias_table"),
         Some(&DType::F32)
@@ -101,12 +118,21 @@ fn canonical_swin_l_manifest_keys_and_eval_unused_audit() {
         dtypes.get("squeeze_module.0.dec_att.aspp_deforms.1.atrous_conv.regular_conv.weight"),
         Some(&DType::Bf16)
     );
-    assert_eq!(dtypes.get("squeeze_module.0.bn_in.running_var"), Some(&DType::F32));
+    assert_eq!(
+        dtypes.get("squeeze_module.0.bn_in.running_var"),
+        Some(&DType::F32)
+    );
     assert_eq!(dtypes.get("decoder.conv_out1.0.weight"), Some(&DType::Bf16));
 
     // Backbone (Swin-L: depths=[2, 2, 18, 2], heads=[6, 12, 24, 48], window=12)
-    assert_eq!(shapes.get("bb.patch_embed.proj.weight"), Some(&[192, 3, 4, 4].as_slice()));
-    assert_eq!(shapes.get("bb.patch_embed.norm.weight"), Some(&[192].as_slice()));
+    assert_eq!(
+        shapes.get("bb.patch_embed.proj.weight"),
+        Some(&[192, 3, 4, 4].as_slice())
+    );
+    assert_eq!(
+        shapes.get("bb.patch_embed.norm.weight"),
+        Some(&[192].as_slice())
+    );
     assert_eq!(
         shapes.get("bb.layers.0.blocks.0.attn.relative_position_bias_table"),
         Some(&[529, 6].as_slice())
@@ -172,16 +198,46 @@ fn canonical_swin_l_manifest_keys_and_eval_unused_audit() {
     );
 
     // Decoder SimpleConvs (ipt_blk5..1)
-    assert_eq!(shapes.get("decoder.ipt_blk5.conv1.weight"), Some(&[64, 3072, 3, 3].as_slice()));
-    assert_eq!(shapes.get("decoder.ipt_blk5.conv_out.weight"), Some(&[384, 64, 3, 3].as_slice()));
-    assert_eq!(shapes.get("decoder.ipt_blk4.conv1.weight"), Some(&[64, 768, 3, 3].as_slice()));
-    assert_eq!(shapes.get("decoder.ipt_blk4.conv_out.weight"), Some(&[384, 64, 3, 3].as_slice()));
-    assert_eq!(shapes.get("decoder.ipt_blk3.conv1.weight"), Some(&[64, 192, 3, 3].as_slice()));
-    assert_eq!(shapes.get("decoder.ipt_blk3.conv_out.weight"), Some(&[192, 64, 3, 3].as_slice()));
-    assert_eq!(shapes.get("decoder.ipt_blk2.conv1.weight"), Some(&[64, 48, 3, 3].as_slice()));
-    assert_eq!(shapes.get("decoder.ipt_blk2.conv_out.weight"), Some(&[96, 64, 3, 3].as_slice()));
-    assert_eq!(shapes.get("decoder.ipt_blk1.conv1.weight"), Some(&[64, 3, 3, 3].as_slice()));
-    assert_eq!(shapes.get("decoder.ipt_blk1.conv_out.weight"), Some(&[48, 64, 3, 3].as_slice()));
+    assert_eq!(
+        shapes.get("decoder.ipt_blk5.conv1.weight"),
+        Some(&[64, 3072, 3, 3].as_slice())
+    );
+    assert_eq!(
+        shapes.get("decoder.ipt_blk5.conv_out.weight"),
+        Some(&[384, 64, 3, 3].as_slice())
+    );
+    assert_eq!(
+        shapes.get("decoder.ipt_blk4.conv1.weight"),
+        Some(&[64, 768, 3, 3].as_slice())
+    );
+    assert_eq!(
+        shapes.get("decoder.ipt_blk4.conv_out.weight"),
+        Some(&[384, 64, 3, 3].as_slice())
+    );
+    assert_eq!(
+        shapes.get("decoder.ipt_blk3.conv1.weight"),
+        Some(&[64, 192, 3, 3].as_slice())
+    );
+    assert_eq!(
+        shapes.get("decoder.ipt_blk3.conv_out.weight"),
+        Some(&[192, 64, 3, 3].as_slice())
+    );
+    assert_eq!(
+        shapes.get("decoder.ipt_blk2.conv1.weight"),
+        Some(&[64, 48, 3, 3].as_slice())
+    );
+    assert_eq!(
+        shapes.get("decoder.ipt_blk2.conv_out.weight"),
+        Some(&[96, 64, 3, 3].as_slice())
+    );
+    assert_eq!(
+        shapes.get("decoder.ipt_blk1.conv1.weight"),
+        Some(&[64, 3, 3, 3].as_slice())
+    );
+    assert_eq!(
+        shapes.get("decoder.ipt_blk1.conv_out.weight"),
+        Some(&[48, 64, 3, 3].as_slice())
+    );
 
     // Decoder blocks, laterals, gdt attention gates, and final conv_out1
     assert_eq!(
@@ -212,12 +268,21 @@ fn canonical_swin_l_manifest_keys_and_eval_unused_audit() {
         shapes.get("decoder.lateral_block2.conv.weight"),
         Some(&[384, 384, 1, 1].as_slice())
     );
-    assert_eq!(shapes.get("decoder.gdt_convs_4.0.weight"), Some(&[16, 1536, 3, 3].as_slice()));
-    assert_eq!(shapes.get("decoder.gdt_convs_attn_4.0.weight"), Some(&[1, 16, 1, 1].as_slice()));
-    assert_eq!(shapes.get("decoder.conv_out1.0.weight"), Some(&[1, 240, 1, 1].as_slice()));
+    assert_eq!(
+        shapes.get("decoder.gdt_convs_4.0.weight"),
+        Some(&[16, 1536, 3, 3].as_slice())
+    );
+    assert_eq!(
+        shapes.get("decoder.gdt_convs_attn_4.0.weight"),
+        Some(&[1, 16, 1, 1].as_slice())
+    );
+    assert_eq!(
+        shapes.get("decoder.conv_out1.0.weight"),
+        Some(&[1, 240, 1, 1].as_slice())
+    );
     assert_eq!(shapes.get("decoder.conv_out1.0.bias"), Some(&[1].as_slice()));
 
-    // Eval-unused training heads MUST NOT be required in the eval manifest.
+    // Eval-unused training heads MUST NOT be required in the eval spec.
     let unused = cfg.eval_unused_training_keys();
     assert_eq!(unused.len(), 12);
     for k in &unused {
@@ -226,11 +291,7 @@ fn canonical_swin_l_manifest_keys_and_eval_unused_audit() {
     }
 
     // Simulated full checkpoint audits cleanly; unexpected key fails loudly.
-    let mut ckpt_keys: Vec<String> = manifest
-        .weights
-        .iter()
-        .map(|w| format!("model.{}", w.key))
-        .collect();
+    let mut ckpt_keys: Vec<String> = specs.iter().map(|(k, _, _)| format!("model.{k}")).collect();
     for k in &unused {
         ckpt_keys.push(format!("model.{k}"));
     }
@@ -241,7 +302,7 @@ fn canonical_swin_l_manifest_keys_and_eval_unused_audit() {
         .audit_checkpoint_keys(ckpt_keys.iter().map(String::as_str))
         .expect("audit clean checkpoint");
     assert!(audit.is_clean(), "expected clean audit, got {audit:?}");
-    assert_eq!(audit.matched_required, manifest.weights.len());
+    assert_eq!(audit.matched_required, specs.len());
     assert_eq!(audit.skipped_eval_unused.len(), unused.len() + 2);
 
     ckpt_keys.push("model.bogus_unknown.weight".to_owned());
@@ -283,8 +344,8 @@ fn deform_conv2d_zero_offset_matches_standard_conv2d_and_modulation() {
             &[("x", x_desc.clone())],
             &[(&input_vals, DType::F32)],
             DType::F32,
-            |net, ins| {
-                net.conv2d_grouped(
+            |ops, ins| {
+                ops.conv2d_grouped(
                     "conv",
                     ins[0],
                     c_out,
@@ -317,8 +378,8 @@ fn deform_conv2d_zero_offset_matches_standard_conv2d_and_modulation() {
                 (&unit_mask, DType::F32),
             ],
             DType::F32,
-            |net, ins| {
-                net.deform_conv2d(
+            |ops, ins| {
+                ops.deform_conv2d(
                     "conv",
                     ins[0],
                     ins[1],
@@ -352,8 +413,8 @@ fn deform_conv2d_zero_offset_matches_standard_conv2d_and_modulation() {
                 (&half_mask, DType::F32),
             ],
             DType::F32,
-            |net, ins| {
-                net.deform_conv2d(
+            |ops, ins| {
+                ops.deform_conv2d(
                     "conv",
                     ins[0],
                     ins[1],
@@ -416,8 +477,8 @@ fn deform_conv2d_fractional_offset_bilinear_oob_and_grouped_dilated_exact() {
             (&mask, DType::F32),
         ],
         DType::F32,
-        |net, ins| {
-            net.deform_conv2d(
+        |ops, ins| {
+            ops.deform_conv2d(
                 "d",
                 ins[0],
                 ins[1],
@@ -447,7 +508,9 @@ fn deform_conv2d_fractional_offset_bilinear_oob_and_grouped_dilated_exact() {
 
     // Grouped dilated deform_conv2d (groups=2, dilation=[2, 2]) exact match against direct sum.
     let x_vals: Vec<f32> = (0..(4 * 6 * 6)).map(|i| (i as f32) * 0.05 - 1.0).collect();
-    let w_vals: Vec<f32> = (0..(4 * 2 * 3 * 3)).map(|i| ((i as f32) * 0.3).sin()).collect();
+    let w_vals: Vec<f32> = (0..(4 * 2 * 3 * 3))
+        .map(|i| ((i as f32) * 0.3).sin())
+        .collect();
     let zero_off = vec![0.0f32; 2 * 9 * 6 * 6];
     let mut res_g = MemoryWeightResolver::new();
     res_g
@@ -464,8 +527,8 @@ fn deform_conv2d_fractional_offset_bilinear_oob_and_grouped_dilated_exact() {
         ],
         &[(&x_vals, DType::F32), (&zero_off, DType::F32)],
         DType::F32,
-        |net, ins| {
-            net.deform_conv2d(
+        |ops, ins| {
+            ops.deform_conv2d(
                 "g",
                 ins[0],
                 ins[1],
@@ -480,7 +543,6 @@ fn deform_conv2d_fractional_offset_bilinear_oob_and_grouped_dilated_exact() {
             )
         },
     );
-    // Independent direct reference for groups=2, dilation=(2,2), pad=(2,2).
     for oc in 0..4usize {
         let g = oc / 2;
         for oy in 0..6isize {
@@ -526,10 +588,13 @@ fn image2patches_split_matches_einops_ordering() {
     let got = run_single_graph(
         &mut backend,
         &resolver,
-        &[("img", TensorDesc::new(vec![1, 1, 4, 4], DType::F32, Layout::Nchw))],
+        &[(
+            "img",
+            TensorDesc::new(vec![1, 1, 4, 4], DType::F32, Layout::Nchw),
+        )],
         &[(&vals, DType::F32)],
         DType::F32,
-        |net, ins| image2patches_split(net, ins[0], 2, 2),
+        |ops, ins| image2patches_split(ops, ins[0], 2, 2),
     );
     assert_eq!(
         got,
@@ -543,11 +608,9 @@ fn image2patches_split_matches_einops_ordering() {
 }
 
 #[test]
-fn tiny_synthetic_birefnet_end_to_end_warm_cache_zero_movement_and_oom_step_down() {
+fn tiny_synthetic_birefnet_warm_cache_zero_movement_and_oom_step_down() {
     let cfg = BiRefNetConfig::tiny_test();
-    let engine = Engine::cpu(SmArch::Sm90);
-    let mut model = BiRefNet::synthetic(Arc::clone(&engine), cfg.clone(), 42)
-        .expect("build tiny synthetic author BiRefNet");
+    let (engine, mut host) = build_synthetic_birefnet_host(&cfg, 42, None);
 
     // Non-square 24x18 RGB8 test image
     let (width, height) = (24usize, 18usize);
@@ -560,60 +623,61 @@ fn tiny_synthetic_birefnet_end_to_end_warm_cache_zero_movement_and_oom_step_down
         }
     }
     let img = RgbImage::new(width, height, rgb_bytes).unwrap();
+    let nchw =
+        preprocess_rgb_imagenet(&img, cfg.input_size, cfg.imagenet_mean, cfg.imagenet_std).unwrap();
+    let nchw_bf16 = encode_f32_slice(&nchw, DType::Bf16).unwrap();
 
-    let out1 = remove_background(&mut model, &img, None).expect("remove_background run 1");
-    let pinned_after_cold = model.backend().stats().pinned_bytes_uploaded_total;
+    let mut run_alpha = |h: &mut HostAuthorSession| -> Vec<f32> {
+        let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&engine));
+        let mut ctx = harness.ctx().unwrap();
+        let cfg_run = cfg.clone();
+        let bytes = nchw_bf16.clone();
+        h.run_request(&mut ctx, 1, move |req| {
+            Box::pin(async move {
+                let ht = strassen::prelude::HostTensor::from_raw(
+                    TensorDesc::new(
+                        vec![1, 3, cfg_run.input_size, cfg_run.input_size],
+                        DType::Bf16,
+                        Layout::Nchw,
+                    ),
+                    bytes,
+                )?;
+                let x = req.import(ht).await?;
+                let y = req
+                    .compute(&x, |ops, v| birefnet_alpha_forward(ops, v, &cfg_run, false))
+                    .await?;
+                req.readback(&y).await
+            })
+        })
+        .unwrap()
+        .to_f32()
+        .unwrap()
+    };
+
+    let alpha1 = run_alpha(&mut host);
+    let pinned_after_cold = host.backend_stats().pinned_bytes_uploaded_total;
     assert!(pinned_after_cold > 0);
-    assert_eq!(model.host().cached_plan_count(), 1);
+    assert_eq!(alpha1.len(), cfg.input_size * cfg.input_size);
+    assert!(alpha1.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
 
-    let out2 = model
-        .remove_background(&img, None)
-        .expect("remove_background run 2");
-
-    assert_eq!(out1, out2);
+    let alpha2 = run_alpha(&mut host);
+    assert_eq!(alpha1, alpha2);
     assert_eq!(
-        model.backend().stats().pinned_bytes_uploaded_last_run,
+        host.backend_stats().pinned_bytes_uploaded_last_run,
         0,
         "warm second BiRefNet run must move 0 B for pinned weights"
     );
     assert_eq!(
-        model.backend().stats().pinned_bytes_uploaded_total,
+        host.backend_stats().pinned_bytes_uploaded_total,
         pinned_after_cold
     );
-    assert_eq!(out1.alpha.width, width);
-    assert_eq!(out1.alpha.height, height);
-    for (i, &p) in out1.alpha.alpha_f32.iter().enumerate() {
-        assert!(p.is_finite() && (0.0..=1.0).contains(&p), "invalid alpha[{i}]={p}");
-        let a = out1.alpha.alpha_u8[i];
-        assert_eq!(out1.rgba_cutout.data[4 * i], img.data[3 * i]);
-        assert_eq!(out1.rgba_cutout.data[4 * i + 1], img.data[3 * i + 1]);
-        assert_eq!(out1.rgba_cutout.data[4 * i + 2], img.data[3 * i + 2]);
-        assert_eq!(out1.rgba_cutout.data[4 * i + 3], a);
-        for c in 0..3 {
-            let fg = u32::from(img.data[3 * i + c]);
-            let au = u32::from(a);
-            let exp_white = ((fg * au + 255 * (255 - au) + 127) / 255) as u8;
-            assert_eq!(out1.white_composite.data[3 * i + c], exp_white);
-        }
-    }
 
-    // Verify warm Request::compute cache hit + 0 allocations during run + OOM step-down parity!
-    let nchw = preprocess_rgb_imagenet(&img, cfg.input_size, cfg.imagenet_mean, cfg.imagenet_std)
-        .unwrap();
-    let (alpha_warm, warm_outcome) = model
-        .forward_alpha_nchw(&nchw, cfg.input_size, cfg.input_size, None)
-        .unwrap();
-    assert!(warm_outcome.cache_hit);
-    assert_eq!(warm_outcome.exec.allocations_during_run, 0);
-
-    // Tight VRAM cap forces lower residency tier (PartialResidentPin/DoubleBuffered/SingleSlot)
-    // and must match FullResident output identically!
-    let (alpha_tight, tight_outcome) = model
-        .forward_alpha_nchw(&nchw, cfg.input_size, cfg.input_size, Some(10 * 1024 * 1024))
-        .expect("tight 10 MiB cap must succeed via streamed residency tier");
-    assert_eq!(tight_outcome.exec.allocations_during_run, 0);
+    // Tight 10 MiB VRAM cap forces streamed residency tier and matches FullResident bit-for-bit.
+    let (_eng2, mut host_tight) =
+        build_synthetic_birefnet_host(&cfg, 42, Some(10 * 1024 * 1024));
+    let alpha_tight = run_alpha(&mut host_tight);
     assert_eq!(
-        alpha_warm, alpha_tight,
+        alpha1, alpha_tight,
         "streamed residency tier must match FullResident bit-for-bit"
     );
 }
@@ -631,15 +695,430 @@ fn alternate_config_variants_adap_add_aspp_squeeze_run_cleanly() {
     cfg.cxt_num = 1;
     cfg.validate().expect("alternate config valid");
 
-    let engine = Engine::cpu(SmArch::Sm90);
-    let mut model = BiRefNet::synthetic(engine, cfg, 7).expect("build alternate BiRefNet");
-    let x = vec![0.25f32; 3 * 32 * 32];
-    let (vals, outcome) = model
-        .forward_alpha_nchw(&x, 32, 32, None)
-        .expect("alternate forward_alpha");
-    assert_eq!(vals.len(), 32 * 32);
-    assert_eq!(outcome.exec.allocations_during_run, 0);
-    assert!(vals.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+    let (engine, mut host) = build_synthetic_birefnet_host(&cfg, 7, None);
+    let x_vals = vec![0.25f32; 3 * 32 * 32];
+    let x_bf16 = encode_f32_slice(&x_vals, DType::Bf16).unwrap();
+
+    let mut harness = LocalRunHarness::new().with_engine(engine);
+    let mut ctx = harness.ctx().unwrap();
+    let out = host
+        .run_request(&mut ctx, 1, |req| {
+            Box::pin(async move {
+                let ht = strassen::prelude::HostTensor::from_raw(
+                    TensorDesc::new(vec![1, 3, 32, 32], DType::Bf16, Layout::Nchw),
+                    x_bf16,
+                )?;
+                let x = req.import(ht).await?;
+                let y = req
+                    .compute(&x, |ops, v| birefnet_alpha_forward(ops, v, &cfg, false))
+                    .await?;
+                req.readback(&y).await
+            })
+        })
+        .expect("alternate forward_alpha")
+        .to_f32()
+        .unwrap();
+    assert_eq!(out.len(), 32 * 32);
+    assert!(out.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+}
+
+#[test]
+fn birefnet_typed_entrypoint_registration_wire_validation_and_graph_fingerprint() {
+    let pkg = package();
+    let reg = pkg.build_registry().unwrap();
+    let spec = pkg.spec();
+    assert_eq!(spec.id, "_/birefnet");
+    assert_eq!(spec.family, "bi-ref-net");
+
+    let entry = pkg
+        .find_registration("remove_background")
+        .expect("remove_background registration");
+    assert_ne!(entry.schema_hash(), 0);
+    assert_eq!(
+        REMOVE_BACKGROUND.schema_hash(),
+        REMOVE_BACKGROUND_REGISTRATION.schema_hash()
+    );
+    assert!(reg.describe("_/birefnet", "remove_background").is_some());
+
+    // GraphFingerprint determinism via Ops::record.
+    let cfg = BiRefNetConfig::tiny_test();
+    let store = CheckpointWeightStore::new();
+    populate_synthetic_birefnet_weights(&store, WeightSlot::DEFAULT, &cfg, 1).unwrap();
+    let in32 = TensorDesc::new(vec![1, 3, 32, 32], DType::Bf16, Layout::Nchw);
+    let in64 = TensorDesc::new(vec![1, 3, 64, 64], DType::Bf16, Layout::Nchw);
+    let g1 = Ops::record(&[("image", in32.clone())], &store, |ops, ins| {
+        birefnet_alpha_forward(ops, ins[0], &cfg, false)
+    })
+    .unwrap();
+    let g2 = Ops::record(&[("image", in32)], &store, |ops, ins| {
+        birefnet_alpha_forward(ops, ins[0], &cfg, false)
+    })
+    .unwrap();
+    let g3 = Ops::record(&[("image", in64)], &store, |ops, ins| {
+        birefnet_alpha_forward(ops, ins[0], &cfg, false)
+    })
+    .unwrap();
+    assert_eq!(g1.fingerprint, g2.fingerprint);
+    assert_ne!(g1.fingerprint, g3.fingerprint);
+
+    // Valid wire requests (including catalog aliases `picture`/`input`/`mode` and `cutout` ep).
+    let meta = PrepareMeta::default();
+    let hints = pkg
+        .prepare_invocation(
+            "cutout",
+            json!({ "picture": "img0", "mode": "rgba", "output_format": "png" }),
+            &meta,
+            None,
+        )
+        .expect("cutout alias + picture/mode aliases must succeed");
+    assert_eq!(hints.canonical_entrypoint, "remove_background");
+    assert!(hints.output_meta.has_alpha);
+    assert_eq!(hints.output_meta.format, ImageFormat::Png);
+    assert!(hints.decoded_input.is_present());
+    let resolved = hints
+        .prepared_state::<BiRefNetResolvedRequest>()
+        .expect("typed BiRefNetResolvedRequest attached");
+    assert_eq!(resolved.output_mode.as_str(), "rgba");
+    assert_eq!(resolved.output_format, ImageFormat::Png);
+
+    // Missing image, unknown fields, and invalid choices fail loudly.
+    assert!(
+        pkg.prepare_invocation("remove_background", json!({}), &meta, None)
+            .is_err()
+    );
+    for bad in [
+        json!({ "image": "img0", "rogue_param": true }),
+        json!({ "image": "img0", "white_background": false }),
+        json!({ "image": "img0", "background_rgb": [255, 0, 0] }),
+        json!({ "image": "img0", "output_mode": "invalid_mode" }),
+        json!({ "image": "img0", "output_format": "jpeg" }),
+    ] {
+        assert!(
+            pkg.prepare_invocation("remove_background", bad, &meta, None)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn birefnet_entrypoint_rgba_png_rgba_webp_white_default_and_mask_modes() {
+    let dir = tempfile::tempdir().unwrap();
+    let img_path = dir.path().join("in.png");
+    let (w, h) = (24u32, 18u32);
+    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            rgb.push(((x * 9 + 40) % 256) as u8);
+            rgb.push(((y * 11 + 60) % 256) as u8);
+            rgb.push((((x + y) * 7 + 80) % 256) as u8);
+        }
+    }
+    std::fs::write(
+        &img_path,
+        strassen_media::image::encode_png_rgb(&rgb, w, h).unwrap(),
+    )
+    .unwrap();
+
+    let cfg = BiRefNetConfig::tiny_test();
+    let (engine, mut host) = build_synthetic_birefnet_host(&cfg, 73, None);
+    let pkg = package();
+    let reg = pkg.build_registry().unwrap();
+
+    let make_staged = || {
+        let mut staged = StagedInputs::new();
+        let mut item =
+            ResolvedStagedMedia::from_path("image", MediaKind::Image, img_path.clone());
+        item.width = Some(w);
+        item.height = Some(h);
+        item.media_type = "image/png".into();
+        staged.insert(item);
+        staged
+    };
+
+    // 1. RGBA PNG preserves 4-channel RGBA (color_type == 6) + exact original (24, 18) dims.
+    let hints_png = pkg
+        .prepare_invocation(
+            "remove_background",
+            json!({ "image": "image", "output_mode": "rgba", "output_format": "png" }),
+            &PrepareMeta::default(),
+            Some(&make_staged()),
+        )
+        .unwrap();
+    let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&engine));
+    let mut ctx = harness.ctx().unwrap();
+    let (raw_png, _) = host
+        .run_entrypoint(
+            &mut ctx,
+            &reg,
+            "_/birefnet",
+            &hints_png.canonical_entrypoint,
+            Some(REMOVE_BACKGROUND.schema_hash()),
+            &hints_png,
+            Default::default(),
+        )
+        .unwrap();
+    let img_png: Image = serde_json::from_value(raw_png).unwrap();
+    assert_eq!((img_png.width(), img_png.height()), (w, h));
+    assert!(ctx.run_meta().has_alpha);
+    assert!(ctx.run_meta().single_image_result);
+    assert_eq!(ctx.run_meta().extra_doc_fields["output_mode"], json!("rgba"));
+    let emitted_png = ctx.emitted_images();
+    assert_eq!(emitted_png.len(), 1);
+    assert_eq!(emitted_png[0].artifact.format, ImageFormat::Png);
+    assert_eq!(&emitted_png[0].bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+    assert_eq!(emitted_png[0].bytes[25], 6, "emitted PNG must be 4-channel RGBA (color_type=6)");
+
+    // 2. RGBA WebP preserves 4-channel alpha + identical pixel RGBA values to RGBA PNG.
+    let hints_webp = pkg
+        .prepare_invocation(
+            "remove_background",
+            json!({ "image": "image", "output_mode": "rgba", "output_format": "webp" }),
+            &PrepareMeta::default(),
+            Some(&make_staged()),
+        )
+        .unwrap();
+    let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&engine));
+    let mut ctx = harness.ctx().unwrap();
+    let (raw_webp, _) = host
+        .run_entrypoint(
+            &mut ctx,
+            &reg,
+            "_/birefnet",
+            &hints_webp.canonical_entrypoint,
+            Some(REMOVE_BACKGROUND.schema_hash()),
+            &hints_webp,
+            Default::default(),
+        )
+        .unwrap();
+    let img_webp: Image = serde_json::from_value(raw_webp).unwrap();
+    assert_eq!((img_webp.width(), img_webp.height()), (w, h));
+    assert!(ctx.run_meta().has_alpha);
+    let emitted_webp = ctx.emitted_images();
+    assert_eq!(emitted_webp[0].artifact.format, ImageFormat::Webp);
+    assert_eq!(&emitted_webp[0].bytes[..4], b"RIFF");
+    assert_eq!(&emitted_webp[0].bytes[8..12], b"WEBP");
+    let hdr = strassen_media::image::decode_webp_lossless_header(&emitted_webp[0].bytes).unwrap();
+    assert!(hdr.alpha_is_used, "RGBA WebP must set alpha_is_used=true");
+    let (decoded_rgba, dw, dh) =
+        strassen_media::image::decode_webp_lossless_rgba(&emitted_webp[0].bytes).unwrap();
+    assert_eq!((dw, dh), (w, h));
+    // Verify original RGB pixels are preserved intact alongside predicted alpha.
+    for i in 0..(w as usize * h as usize) {
+        assert_eq!(decoded_rgba[4 * i], rgb[3 * i]);
+        assert_eq!(decoded_rgba[4 * i + 1], rgb[3 * i + 1]);
+        assert_eq!(decoded_rgba[4 * i + 2], rgb[3 * i + 2]);
+    }
+
+    // 3. Omitted defaults match catalog (`white` + `webp`, opaque).
+    let hints_def = pkg
+        .prepare_invocation(
+            "remove_background",
+            json!({ "image": "image" }),
+            &PrepareMeta::default(),
+            Some(&make_staged()),
+        )
+        .unwrap();
+    let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&engine));
+    let mut ctx = harness.ctx().unwrap();
+    let _ = host
+        .run_entrypoint(
+            &mut ctx,
+            &reg,
+            "_/birefnet",
+            &hints_def.canonical_entrypoint,
+            Some(REMOVE_BACKGROUND.schema_hash()),
+            &hints_def,
+            Default::default(),
+        )
+        .unwrap();
+    assert!(!ctx.run_meta().has_alpha);
+    assert_eq!(ctx.run_meta().format, ImageFormat::Webp);
+    assert_eq!(ctx.run_meta().extra_doc_fields["output_mode"], json!("white"));
+    let emitted_def = ctx.emitted_images();
+    let hdr_def = strassen_media::image::decode_webp_lossless_header(&emitted_def[0].bytes).unwrap();
+    assert!(!hdr_def.alpha_is_used);
+    let (white_rgba, _, _) =
+        strassen_media::image::decode_webp_lossless_rgba(&emitted_def[0].bytes).unwrap();
+    for i in 0..(w as usize * h as usize) {
+        let a = u32::from(decoded_rgba[4 * i + 3]);
+        for c in 0..3 {
+            let fg = u32::from(rgb[3 * i + c]);
+            let exp_white = ((fg * a + 255 * (255 - a) + 127) / 255) as u8;
+            assert_eq!(white_rgba[4 * i + c], exp_white);
+        }
+    }
+
+    // 4. Mask mode emits crisp [a, a, a] grayscale matte matching the RGBA alpha channel.
+    let hints_mask = pkg
+        .prepare_invocation(
+            "remove_background",
+            json!({ "image": "image", "output_mode": "mask", "output_format": "webp" }),
+            &PrepareMeta::default(),
+            Some(&make_staged()),
+        )
+        .unwrap();
+    let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&engine));
+    let mut ctx = harness.ctx().unwrap();
+    let _ = host
+        .run_entrypoint(
+            &mut ctx,
+            &reg,
+            "_/birefnet",
+            &hints_mask.canonical_entrypoint,
+            Some(REMOVE_BACKGROUND.schema_hash()),
+            &hints_mask,
+            Default::default(),
+        )
+        .unwrap();
+    assert!(!ctx.run_meta().has_alpha);
+    assert_eq!(ctx.run_meta().extra_doc_fields["output_mode"], json!("mask"));
+    let emitted_mask = ctx.emitted_images();
+    let (mask_rgba, _, _) =
+        strassen_media::image::decode_webp_lossless_rgba(&emitted_mask[0].bytes).unwrap();
+    for i in 0..(w as usize * h as usize) {
+        let a = decoded_rgba[4 * i + 3];
+        assert_eq!(&mask_rgba[4 * i..4 * i + 3], &[a, a, a]);
+    }
+}
+
+#[test]
+fn mount_birefnet_checkpoint_converts_f32_weights_strips_prefix_and_open_for_session_refuses_cpu() {
+    let cfg = BiRefNetConfig::tiny_test();
+    let specs = cfg.weight_specs().unwrap();
+
+    // Build an in-memory TensorFS checkpoint with F32 weights, `"model."` prefix, and an
+    // eval-unused training head key to exercise prefix stripping + F32->BF16 conversion + filtering.
+    let mut chunk_bytes = Vec::new();
+    let align = tensorfs::format::ALIGN as usize;
+    let mut tensors = Vec::new();
+    for (idx, (key, shape, _target_dt)) in specs.iter().enumerate() {
+        let rem = chunk_bytes.len() % align;
+        if rem != 0 {
+            chunk_bytes.resize(chunk_bytes.len() + (align - rem), 0);
+        }
+        let offset = chunk_bytes.len() as u64;
+        let numel: usize = shape.iter().product();
+        let vals: Vec<f32> = if key.ends_with(".running_var") {
+            vec![1.0_f32; numel]
+        } else {
+            vec![((idx % 11) as f32 - 5.0) * 0.01; numel]
+        };
+        let raw = encode_f32_slice(&vals, DType::F32).unwrap();
+        let len = raw.len() as u64;
+        chunk_bytes.extend_from_slice(&raw);
+        tensors.push(tensorfs::format::Tensor {
+            key: format!("model.{key}"),
+            dtype: tensorfs::format::Dtype::F32,
+            shape: shape.iter().map(|&d| d as u64).collect(),
+            body: tensorfs::format::Body::Data(tensorfs::format::Location {
+                chunk: 0,
+                offset,
+                length: len,
+            }),
+        });
+    }
+    // Add an eval-unused training key that must be cleanly ignored during mount.
+    {
+        let rem = chunk_bytes.len() % align;
+        if rem != 0 {
+            chunk_bytes.resize(chunk_bytes.len() + (align - rem), 0);
+        }
+        let offset = chunk_bytes.len() as u64;
+        let raw = encode_f32_slice(&[0.0f32; 4], DType::F32).unwrap();
+        let len = raw.len() as u64;
+        chunk_bytes.extend_from_slice(&raw);
+        tensors.push(tensorfs::format::Tensor {
+            key: "model.decoder.conv_ms_spvn_4.bias".into(),
+            dtype: tensorfs::format::Dtype::F32,
+            shape: vec![4],
+            body: tensorfs::format::Body::Data(tensorfs::format::Location {
+                chunk: 0,
+                offset,
+                length: len,
+            }),
+        });
+    }
+    let rem = chunk_bytes.len() % align;
+    if rem != 0 {
+        chunk_bytes.resize(chunk_bytes.len() + (align - rem), 0);
+    }
+    let chunk_ref = tensorfs::format::ObjectRef::of(&chunk_bytes);
+    let comp = tensorfs::format::Component {
+        name: "model".into(),
+        class: tensorfs::format::ClassRef::new("cozy", "0.30.0", "BiRefNet"),
+        config: tensorfs::format::Config::new(),
+        tensors,
+        assets: BTreeMap::new(),
+        config_file: None,
+    };
+    let header = tensorfs::format::Header::new(
+        vec![chunk_ref],
+        None,
+        vec![comp],
+        tensorfs::format::Metadata::new(),
+    )
+    .unwrap();
+    let header_cbor = header.to_cbor().unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let tfs_store = tensorfs::store::Store::shared(tmp.path()).unwrap();
+    let ckpt = Arc::new(tfs_store.view(&header_cbor, &[chunk_bytes]).unwrap());
+
+    let comp_ref = ckpt.header().component("model").unwrap();
+    assert!(looks_like_birefnet_component(comp_ref));
+    let (inferred_cfg, prefix) = infer_birefnet_config_from_component(comp_ref).unwrap();
+    assert_eq!(prefix, "model.");
+    assert_eq!(inferred_cfg.embed_dim, cfg.embed_dim);
+    assert_eq!(inferred_cfg.depths, cfg.depths);
+    assert_eq!(inferred_cfg.num_heads, cfg.num_heads);
+    assert_eq!(inferred_cfg.window_size, cfg.window_size);
+
+    let store = Arc::new(CheckpointWeightStore::new().with_strict_slots(true));
+    mount_birefnet_checkpoint(
+        &store,
+        WeightSlot::DEFAULT,
+        Arc::clone(&ckpt),
+        "model",
+        &prefix,
+        &inferred_cfg,
+    )
+    .expect("mount F32 BiRefNet checkpoint");
+
+    // Verify Conv2d weights were converted to BF16 and BatchNorm/RPB stayed F32.
+    let resolver: &dyn strassen::WeightResolver = store.as_ref();
+    assert_eq!(
+        resolver
+            .resolve(WeightSlot::DEFAULT, "bb.patch_embed.proj.weight")
+            .unwrap()
+            .encoding,
+        strassen::exec::WeightEncoding::Bf16
+    );
+    assert_eq!(
+        resolver
+            .resolve(WeightSlot::DEFAULT, "squeeze_module.0.bn_in.running_var")
+            .unwrap()
+            .encoding,
+        strassen::exec::WeightEncoding::F32
+    );
+    assert!(
+        resolver
+            .resolve(WeightSlot::DEFAULT, "decoder.conv_ms_spvn_4.bias")
+            .is_err(),
+        "eval-unused training head must be filtered out on mount"
+    );
+
+    // Production GPU session path (`HostAuthorSession::open_for_session`) MUST refuse CPU engines
+    // loudly instead of silently executing scalar CPU fallback kernels (#5306 MF5a).
+    let cpu_engine = Engine::cpu(SmArch::Sm120);
+    let mut slots = WeightSlots::new();
+    slots.insert_checkpoint("model", ckpt, None);
+    let err = HostAuthorSession::open_for_session(cpu_engine, &slots, store)
+        .err()
+        .expect("HostAuthorSession::open_for_session must refuse non-CUDA engines");
+    assert!(
+        err.to_string().to_ascii_lowercase().contains("cuda"),
+        "expected CUDA-required refusal, got: {err}"
+    );
 }
 
 #[test]
@@ -759,9 +1238,18 @@ fn negative_config_and_shape_validation_returns_config_errors() {
     ));
 
     assert!(matches!(RgbImage::new(0, 4, vec![]), Err(Error::Config(_))));
-    assert!(matches!(RgbImage::new(2, 2, vec![0; 5]), Err(Error::Config(_))));
-    assert!(matches!(RgbaImage::new(2, 2, vec![0; 15]), Err(Error::Config(_))));
-    assert!(matches!(AlphaMatte::from_f32(2, 2, vec![0.5; 3]), Err(Error::Config(_))));
+    assert!(matches!(
+        RgbImage::new(2, 2, vec![0; 5]),
+        Err(Error::Config(_))
+    ));
+    assert!(matches!(
+        RgbaImage::new(2, 2, vec![0; 15]),
+        Err(Error::Config(_))
+    ));
+    assert!(matches!(
+        AlphaMatte::from_f32(2, 2, vec![0.5; 3]),
+        Err(Error::Config(_))
+    ));
     let valid_img = RgbImage::new(2, 2, vec![128; 12]).unwrap();
     assert!(matches!(
         preprocess_rgb_imagenet(&valid_img, 0, [0.0; 3], [1.0; 3]),
@@ -780,14 +1268,19 @@ fn pad_2d_and_shifted_window_attention_ops_execute_cleanly() {
     let resolver = MemoryWeightResolver::new();
 
     // Odd 5x7 input padded to 8x8 via Pad2d produces exact zero padding on bottom/right.
-    let img_vals: Vec<f32> = (0..(3 * 5 * 7)).map(|i| ((i as f32) * 0.07).cos()).collect();
+    let img_vals: Vec<f32> = (0..(3 * 5 * 7))
+        .map(|i| ((i as f32) * 0.07).cos())
+        .collect();
     let padded = run_single_graph(
         &mut backend,
         &resolver,
-        &[("x", TensorDesc::new(vec![1, 3, 5, 7], DType::Bf16, Layout::Nchw))],
+        &[(
+            "x",
+            TensorDesc::new(vec![1, 3, 5, 7], DType::Bf16, Layout::Nchw),
+        )],
         &[(&img_vals, DType::Bf16)],
         DType::Bf16,
-        |net, ins| net.pad_2d(ins[0], 3, 1),
+        |ops, ins| ops.pad_2d(ins[0], 3, 1),
     );
     assert_eq!(padded.len(), 3 * 8 * 8);
     assert_eq!(padded[7], 0.0); // right pad col
@@ -806,7 +1299,7 @@ fn pad_2d_and_shifted_window_attention_ops_execute_cleanly() {
         &[("qkv", qkv_desc.clone()), ("rpb", rpb_desc.clone())],
         &[(&qkv, DType::Bf16), (&rpb, DType::F32)],
         DType::Bf16,
-        |net, ins| net.window_attention(ins[0], Some(ins[1]), 2, 2, 2, 4, 4, 0, 0, 0.5),
+        |ops, ins| ops.window_attention(ins[0], Some(ins[1]), 2, 2, 2, 4, 4, 0, 0, 0.5),
     );
     let out_shifted = run_single_graph(
         &mut backend,
@@ -814,7 +1307,7 @@ fn pad_2d_and_shifted_window_attention_ops_execute_cleanly() {
         &[("qkv", qkv_desc), ("rpb", rpb_desc)],
         &[(&qkv, DType::Bf16), (&rpb, DType::F32)],
         DType::Bf16,
-        |net, ins| net.window_attention(ins[0], Some(ins[1]), 2, 2, 2, 4, 4, 1, 1, 0.5),
+        |ops, ins| ops.window_attention(ins[0], Some(ins[1]), 2, 2, 2, 4, 4, 1, 1, 0.5),
     );
     assert_eq!(out_unshifted.len(), 4 * 4 * 8);
     assert!(out_unshifted.iter().all(|v| v.is_finite()));

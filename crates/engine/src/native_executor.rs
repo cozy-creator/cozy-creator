@@ -820,14 +820,19 @@ mod tests {
             "cozy": ">=99.0.0"
         });
 
-        // 1. Unified multi-call `cozy` routes migrated Strassen models (`_/flux.3-klein`,
-        //    `_/qwen-image-2`, `_/minimax-h3`) and servable native LLMs (`_/qwen3`, `_/qwen3.5`)
-        //    to Strassen, while unmigrated Strassen models removed during `#5423` (`cr-446` /
-        //    GEMINI-NEXT-11: `_/birefnet`, `_/flux-2`, `_/anima`, `_/ltx-2.5`) refuse early with
-        //    `model_unmigrated` and unimplemented LLMs (`_/qwen4`) refuse with `llm_unavailable`.
+        // 1. Unified multi-call `cozy` routes migrated Strassen models (`_/birefnet`,
+        //    `_/flux.3-klein`, `_/qwen-image-2`, `_/minimax-h3`) and servable native LLMs
+        //    (`_/qwen3`, `_/qwen3.5`) to Strassen, while unmigrated Strassen models removed during
+        //    `#5423` (`cr-446` / GEMINI-NEXT-11: `_/flux-2`, `_/anima`, `_/ltx-2.5`) refuse early
+        //    with `model_unmigrated` and unimplemented LLMs (`_/qwen4`) refuse with
+        //    `llm_unavailable`.
         let unified = NativeDiscovery {
             runtime_bin: Ok(Some(ResolvedRuntime::multi_call(cozy.clone()))),
         };
+        assert_eq!(
+            unified.select_for_manifest("_/birefnet", &birefnet_manifest).unwrap(),
+            NativeExecutor::StrassenMultiCall(cozy.clone())
+        );
         assert_eq!(
             unified.select_for_manifest("_/flux.3-klein", &klein_manifest).unwrap(),
             NativeExecutor::StrassenMultiCall(cozy.clone())
@@ -849,7 +854,6 @@ mod tests {
             NativeExecutor::StrassenMultiCall(cozy.clone())
         );
         for (pkg, manifest) in [
-            ("_/birefnet", &birefnet_manifest),
             ("_/flux-2", &flux2_manifest),
             ("_/anima", &anima_manifest),
             ("_/ltx-2.5", &ltx_manifest),
@@ -897,6 +901,10 @@ mod tests {
         );
         assert_eq!(
             missing.select_for_manifest("_/birefnet", &birefnet_manifest).unwrap_err().code,
+            "native_executor_missing"
+        );
+        assert_eq!(
+            missing.select_for_manifest("_/flux-2", &flux2_manifest).unwrap_err().code,
             api::builtins::BuiltinUnavailable::UNMIGRATED_CODE
         );
         assert_eq!(

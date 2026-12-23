@@ -48,6 +48,7 @@ impl BuiltinRuntime {
 /// omitted so Calcifer and Engine refuse them upfront before renting a GPU or downloading weights.
 /// Re-add each model here as its `#[entrypoint]` port lands.
 pub const SERVABLE_STRASSEN_PACKAGES: &[&str] = &[
+    "_/birefnet",
     "_/flux.3-klein",
     "_/qwen-image-2",
     "_/minimax-h3",
@@ -1647,9 +1648,11 @@ mod tests {
             .collect();
         actual_servable.sort_unstable();
         assert_eq!(actual_servable, expected_servable);
-        assert_eq!(actual_servable.len(), 8);
+        assert_eq!(actual_servable.len(), 9);
 
         for target in [
+            "_/birefnet",
+            "birefnet/remove_background",
             "_/flux.3-klein",
             "flux.3-klein/image",
             "flux-3-klein/generate",
@@ -1676,8 +1679,6 @@ mod tests {
         // Unmigrated Strassen models removed during `#5423` (`cr-446` / GEMINI-NEXT-11) must
         // refuse upfront with `model_unmigrated` before renting a GPU or downloading weights.
         for (target, expected_pkg) in [
-            ("_/birefnet", "_/birefnet"),
-            ("birefnet/remove_background", "_/birefnet"),
             ("_/sdxl", "_/sdxl"),
             ("sdxl/image", "_/sdxl"),
             ("_/flux-2", "_/flux-2"),
