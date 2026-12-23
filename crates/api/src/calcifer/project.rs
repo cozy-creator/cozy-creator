@@ -1797,6 +1797,10 @@ pub struct VaultChanged {
     /// write log until that program closes (xs-220).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<String>,
+    /// The machines whose synced copy still opens with the passphrase, recovery secret or keys this change replaced, until its
+    /// next sync.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stale_copies: Vec<String>,
 }
 
 /// A private vault-operation stream. Progress counts copied bytes and completed files, not an estimated percentage.
@@ -1827,6 +1831,19 @@ pub struct VaultSyncRequest {
     pub machine: String,
 }
 
+/// What a synced copy opens with, beside this project's own passphrase and recovery secret.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VaultCopyKeys {
+    /// The same.
+    Current,
+    /// Ones this project has replaced since: the next sync updates the copy.
+    Outdated,
+    /// Ones this project never had, or had before Cozy kept track. Another device may have set them later than this one set its
+    /// own, so a sync leaves them.
+    Different,
+}
+
 /// `POST /v1/projects/{id}/vault/sync` response.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1847,6 +1864,9 @@ pub struct VaultSyncResult {
     pub remote_bytes: u64,
     pub remote_quota_bytes: u64,
     pub synced_at_ms: i64,
+    /// What the copy opens with now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys: Option<VaultCopyKeys>,
 }
 
 /// Per-peer sync cursor and remote usage summary reported by `GET /v1/projects/{id}/vault/status`.
@@ -1864,6 +1884,9 @@ pub struct VaultPeerSyncState {
     pub remote_quota_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_error: Option<String>,
+    /// What the copy opens with, as the machine or else the last sync said; none when neither did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys: Option<VaultCopyKeys>,
 }
 
 /// `GET /v1/projects/{id}/vault/status` response: local vs remote encrypted vault sync state.

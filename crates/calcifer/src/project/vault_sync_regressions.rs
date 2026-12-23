@@ -140,6 +140,12 @@ impl Fixture {
     }
 
     async fn serve(&self) -> (reqwest::RequestBuilder, tokio::task::JoinHandle<()>) {
+        let (_, url, task) = self.controller().await;
+        (reqwest::Client::new().post(format!("{url}/v1/vaults/clone")), task)
+    }
+
+    /// Calcifer's own project routes, with this fixture's peer paired as `nas`.
+    async fn controller(&self) -> (Arc<crate::api::Api>, String, tokio::task::JoinHandle<()>) {
         use crate::store::{Endpoint, MachineRow};
         use api::calcifer::{MachineKind, MachineState};
         let home = platform::paths::Home::under(&self.home.path().join("controller"));
@@ -173,11 +179,11 @@ impl Fixture {
             })
             .unwrap();
         let api = crate::api::Api::new(calcifer, machines, "clone-test");
-        let routes = crate::project::routes(&api).with_state(api);
+        let routes = crate::project::routes(&api).with_state(api.clone());
         let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/v1/vaults/clone", listen.local_addr().unwrap());
+        let url = format!("http://{}", listen.local_addr().unwrap());
         let task = tokio::spawn(async move { axum::serve(listen, routes).await.unwrap() });
-        (reqwest::Client::new().post(url), task)
+        (api, url, task)
     }
 }
 
@@ -1330,3 +1336,6 @@ fn per_version_incremental_delta_is_o1_on_large_take_history() {
         "toggling discarded on 1 of 40 takes must produce O(1) Automerge delta (got {delta_bytes} bytes vs {full_bytes} full)"
     );
 }
+
+#[path = "vault_keybag_sync_tests.rs"]
+mod keybag;

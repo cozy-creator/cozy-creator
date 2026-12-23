@@ -359,6 +359,20 @@ impl Keybag {
         }
     }
 
+    /// Names this keybag's project key and its two wrapped copies: a new passphrase or recovery secret changes it, the route
+    /// code doesn't.
+    pub fn wraps_digest(&self) -> Result<String> {
+        let wraps = (
+            &self.project_id,
+            self.generation,
+            &self.key_id,
+            &self.passphrase_envelope,
+            &self.recovery_envelope,
+        );
+        let bytes = serde_json::to_vec(&wraps).map_err(|_| Error::Format("cannot serialize keybag"))?;
+        Ok(hex::encode(Sha256::digest(bytes)))
+    }
+
     /// Keep `code` as the project's public route code.
     pub fn set_code(&mut self, code: &str) -> Result<()> {
         if code.len() > 64 || !code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
@@ -481,7 +495,8 @@ impl Keybag {
     }
 
     /// Replace only the passphrase slot. This does not re-encrypt files or revoke copied
-    /// older keybags/credentials; actual key compromise requires a fresh generation.
+    /// older keybags/credentials; actual key compromise requires a fresh generation. A synced
+    /// copy takes the replacement at its next sync.
     pub fn change_passphrase(
         &mut self,
         secret: &ProjectSecret,
