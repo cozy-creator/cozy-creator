@@ -35,7 +35,6 @@ members = [
     "crates/strassen-components",
     "crates/strassen-kernels",
     "crates/strassen-kernels/codegen",
-    "crates/strassen-llm",
     "crates/strassen-media",
     "crates/strassen-model",
     "crates/tensorfs",
@@ -75,7 +74,6 @@ project-mount = { path = "crates/project-mount" }
 engine = { path = "crates/engine" }
 strassen-components = { path = "crates/strassen-components" }
 strassen-kernels = { path = "crates/strassen-kernels", default-features = false }
-strassen-llm = { path = "crates/strassen-llm" }
 strassen-media = { path = "crates/strassen-media" }
 strassen-model = { path = "crates/strassen-model" }
 # Without `net` unless a member asks for it: api needs only the format.

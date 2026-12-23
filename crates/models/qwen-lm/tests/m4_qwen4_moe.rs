@@ -12,7 +12,7 @@
 //! - Headless `encode_text` HC stream-mean taps & optional `ShiftedOwnKv` MTP speculative decode
 //!
 //! Strict author-boundary discipline: `mod user_pkg` imports **ONLY `strassen::prelude::*` and
-//! `strassen_llm::qwen4`**.
+//! `qwen_lm::qwen4`**.
 
 #![forbid(unsafe_code)]
 
@@ -29,7 +29,7 @@ use strassen::prelude::{
 };
 use strassen::tokenizer::Tokenizer;
 use strassen::{Engine, HardwareBudget, SmArch};
-use strassen_llm::qwen4::{Qwen4Config, Qwen4PleConfig, Qwen4QsaConfig};
+use qwen_lm::qwen4::{Qwen4Config, Qwen4PleConfig, Qwen4QsaConfig};
 
 // ============================================================================
 // Prelude-Only User Package Module (proves ZERO backend/scheduler leaks!)
@@ -37,7 +37,7 @@ use strassen_llm::qwen4::{Qwen4Config, Qwen4PleConfig, Qwen4QsaConfig};
 
 mod user_pkg {
     use strassen::prelude::*;
-    use strassen_llm::qwen4;
+    use qwen_lm::qwen4;
 
     pub(super) async fn run_generate_ids(
         req: &mut Request<'_>,

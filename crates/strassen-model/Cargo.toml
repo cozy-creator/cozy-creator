@@ -13,7 +13,7 @@ path = "src/lib.rs"
 
 [features]
 default = []
-cuda = ["strassen/cuda", "strassen-components/cuda", "strassen-llm/cuda"]
+cuda = ["strassen/cuda", "strassen-components/cuda"]
 metal = ["strassen/metal", "strassen-components/metal"]
 
 [dependencies]
@@ -22,7 +22,6 @@ serde.workspace = true
 serde_json.workspace = true
 strassen = { path = "../strassen" }
 strassen-components.workspace = true
-strassen-llm = { workspace = true }
 strassen-media.workspace = true
 tensorfs = { workspace = true, default-features = false }
 tempfile.workspace = true

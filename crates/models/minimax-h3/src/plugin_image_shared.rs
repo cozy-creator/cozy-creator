@@ -210,7 +210,7 @@ pub(crate) async fn encode_qwen3_vl_prompt<'r>(
     expected_hidden_dim: usize,
     op: &str,
 ) -> AuthorResult<(Tensor<'r>, usize, Vec<u8>)> {
-    let te_spec = TextEncode::raw(&strassen_llm::qwen3_vl::MODEL, formatted_prompt)
+    let te_spec = TextEncode::raw(&qwen_lm::qwen3_vl::MODEL, formatted_prompt)
         .with_media(media_items)
         .with_taps(taps)
         .with_special(false, true);

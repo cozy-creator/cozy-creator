@@ -147,6 +147,9 @@ pub struct TypedPrepareCtx<'a> {
     /// `true` once `Invoke` staged inputs have been resolved in-place onto `&Input`;
     /// `false` during `PrepareRequest`.
     pub is_staged: bool,
+    /// Optional staged inputs map (populated when `is_staged == true`) for dynamic batch/history
+    /// payloads (`prompts: Vec<Value>`, `messages: Vec<Value>`) carrying nested image/video refs.
+    pub staged: Option<&'a StagedInputs>,
 }
 
 /// Live decoded boundary state retained between `PrepareRequest` and `Invoke` so staged media

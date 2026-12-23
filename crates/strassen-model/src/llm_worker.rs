@@ -49,7 +49,7 @@ use crate::entrypoint_pkg::{
     StagedVideoRegistration,
 };
 use crate::error::{ModelError, Result};
-use crate::native_llm::MountedNativeLlm;
+use crate::native_llm::{DEFAULT_VIDEO_SAMPLE_FPS, LLM_RUNTIME_RESOURCE_KEY, MountedNativeLlm};
 use crate::weights::{VRAM_CAP_BYTES_RESOURCE_KEY, WeightSlots};
 
 const WORKER_LORA_ADAPTER_NAME: &str = "__worker_llm_loras__";
@@ -346,6 +346,7 @@ impl WorkerLlmHost {
             plan.default_slot.clone()
         };
         let mut slot_configs = BTreeMap::new();
+        let mut session_resources: BTreeMap<String, Arc<dyn Any + Send + Sync>> = BTreeMap::new();
         let mut tokenizers = BTreeMap::new();
         let mut declared_roles = BTreeSet::new();
         let mut native_llm_slot: Option<(String, MountedNativeLlm)> = None;
@@ -369,7 +370,7 @@ impl WorkerLlmHost {
                         }
                         continue;
                     };
-                    let (mounted, llm_meta) = mount_native_llm_checkpoint_slot(
+                    let (mounted, runtime, llm_meta) = mount_native_llm_checkpoint_slot(
                         &store,
                         &slot.slot_name,
                         ckpt,
@@ -380,6 +381,8 @@ impl WorkerLlmHost {
                     declared_roles.insert("llm_meta".to_owned());
                     slot_configs.insert(slot.slot_name.clone(), mounted.config_json.clone());
                     slot_configs.insert("llm_meta".to_owned(), llm_meta);
+                    session_resources
+                        .insert(LLM_RUNTIME_RESOURCE_KEY.to_owned(), Arc::new(runtime));
                     tokenizers.insert(slot.slot_name.clone(), mounted.tokenizer.clone());
                     native_llm_slot = Some((slot.slot_name.clone(), mounted));
                 }
@@ -395,6 +398,9 @@ impl WorkerLlmHost {
             declared_roles.insert(k.clone());
             slot_configs.insert(k.clone(), v.clone());
         }
+        for (k, res) in &plan.extra_resources {
+            session_resources.insert(k.clone(), Arc::clone(res));
+        }
         for r in &plan.declared_roles {
             declared_roles.insert(r.clone());
         }
@@ -406,6 +412,7 @@ impl WorkerLlmHost {
             baked_cache,
             default_slot,
             slot_configs,
+            session_resources,
             tokenizers,
             declared_roles,
             native_llm_slot,
@@ -435,6 +442,7 @@ impl WorkerLlmHost {
             baked_cache,
             default_slot.into(),
             slot_configs,
+            BTreeMap::new(),
             tokenizers,
             declared_roles,
             native_llm_slot,
@@ -449,6 +457,7 @@ impl WorkerLlmHost {
         baked_cache: Arc<BakedWeightCache>,
         default_slot: String,
         slot_configs: BTreeMap<String, Value>,
+        session_resources: BTreeMap<String, Arc<dyn Any + Send + Sync>>,
         tokenizers: BTreeMap<String, Tokenizer>,
         declared_roles: BTreeSet<String>,
         native_llm_slot: Option<(String, MountedNativeLlm)>,
@@ -541,6 +550,7 @@ impl WorkerLlmHost {
                     baked_cache,
                     default_slot,
                     slot_configs,
+                    session_resources,
                     tokenizers,
                     declared_roles,
                     native_llm_slot,
@@ -744,6 +754,7 @@ struct WorkerLoopState {
     baked_cache: Arc<BakedWeightCache>,
     default_slot: String,
     slot_configs: BTreeMap<String, Value>,
+    session_resources: BTreeMap<String, Arc<dyn Any + Send + Sync>>,
     tokenizers: BTreeMap<String, Tokenizer>,
     declared_roles: BTreeSet<String>,
     native_llm_slot: Option<(String, MountedNativeLlm)>,
@@ -775,7 +786,12 @@ impl WorkerLoopState {
             .and_then(|v| v.get("vision_sample_fps"))
             .and_then(Value::as_f64)
             .filter(|&f| f.is_finite() && f > 0.0)
-            .unwrap_or(strassen_llm::qwen3_vl::DEFAULT_VIDEO_SAMPLE_FPS)
+            .or_else(|| {
+                self.native_llm_slot
+                    .as_ref()
+                    .map(|(_, m)| m.effective_video_sample_fps())
+            })
+            .unwrap_or(DEFAULT_VIDEO_SAMPLE_FPS)
     }
 
     fn sync_loras(&mut self, session: &mut AuthorSession, loras: &Arc<LoraSet>) -> Result<()> {
@@ -795,7 +811,7 @@ impl WorkerLoopState {
             Arc::new(canonicalize_llm_lora_set(
                 &self.store,
                 llm_slot,
-                mounted.arch.as_str(),
+                mounted,
                 loras,
             )?)
         } else {
@@ -1120,6 +1136,9 @@ fn run_worker_loop(
                 .with_default_slot(state.default_slot.clone());
             for (k, v) in &state.slot_configs {
                 host = host.with_slot_config_json(k, v.clone());
+            }
+            for (k, res) in &state.session_resources {
+                host = host.with_host_resource_any(k.clone(), Arc::clone(res));
             }
             for (k, t) in &state.tokenizers {
                 host = host.with_tokenizer(k, t.clone());

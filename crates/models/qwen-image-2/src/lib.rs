@@ -1,5 +1,5 @@
 //! Qwen-Image 2.1 (`QwenImage21Transformer2DModel`) 4 MP DiT authored purely on
-//! `strassen::prelude::*` `#[entrypoint]` + `req.sample` + `Ops<'g>`, `strassen_llm::qwen3_vl`,
+//! `strassen::prelude::*` `#[entrypoint]` + `req.sample` + `Ops<'g>`, `qwen_lm::qwen3_vl`,
 //! and unified `strassen_components::vae::qwen_image_net` with ZERO `ModelPlugin` / `ModelSession`.
 
 #![forbid(unsafe_code)]
@@ -15,9 +15,11 @@ pub mod pdd;
 pub use entrypoints::{
     GENERATE, GENERATE_REGISTRATION, GENERATE_TURBO, GENERATE_TURBO_REGISTRATION, IMAGE,
     IMAGE_REGISTRATION, QWEN2_MAX_REFERENCES, QWEN2_UPSCALE_MAX_EXTRA_REFERENCES,
-    Qwen2ResolvedLayout, Qwen2ResolvedRef, UPSCALE, UPSCALE_REGISTRATION,
-    calculate_qwen2_reference_dimensions, default_steps, estimate_qwen2_text_tokens, package,
-    qwen_image_2_text_encode_request, qwen2_latent_noise_spec, resolve_qwen_image_2_size,
+    QWEN_IMAGE_2_SYS_PREFIX, Qwen2ResolvedLayout, Qwen2ResolvedRef, UPSCALE, UPSCALE_REGISTRATION,
+    calculate_qwen2_reference_dimensions, default_steps, estimate_qwen2_text_tokens,
+    format_qwen_image_2_prompt, package, qwen_image_2_encode, qwen_image_2_raw_encode,
+    qwen_image_2_taps, qwen_image_2_text_encode_request, qwen2_latent_noise_spec,
+    resolve_qwen_image_2_size,
 };
 pub use model::{forward_prefix, forward_step};
 pub use pdd::{

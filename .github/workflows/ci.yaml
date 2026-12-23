@@ -164,7 +164,7 @@ jobs:
             lib_only_label: ""
             lib_only_packages: ""
             packages: >-
-              -p strassen -p strassen-llm -p strassen-components -p strassen-media -p strassen-model
+              -p strassen -p strassen-components -p strassen-media -p strassen-model
               -p calcifer -p cozy-eval
           - shard: runtime-image
             description: image & utility model crates

@@ -59,7 +59,8 @@ pub use plugin_image::{
     MinimaxH3ImageInputs, NormalizedMinimaxH3ImageRequest, image_package,
 };
 pub use plugin_p_h3::{
-    NormalizedPH3ImageRequest, PH3ImageGenerateInputs, p_h3_image_package,
+    NormalizedPH3ImageRequest, PH3ImageGenerateInputs, p_h3_image_encode, p_h3_image_package,
+    p_h3_image_taps,
 };
 pub use plugin_video_exec::MinimaxH3Checkpoints;
 pub use plugin_video_req::{
@@ -74,12 +75,13 @@ pub use continuation::{
 };
 pub use image_h3::{
     H3_IMAGE_DEFAULT_MEGAPIXELS, H3_IMAGE_DEFAULT_REF, H3_IMAGE_GRID, H3_IMAGE_MAX_PICTURES,
-    H3_IMAGE_NOISE_AUG, H3_IMAGE_SIGMAS, H3_IMAGE_STEPS, H3ImagePackedLayout, H3ImageRngDraws,
-    MinimaxH3ImageConfig, MinimaxH3ImageModel, bound_short_edge, build_h3_image_packed_layout,
-    draw_h3_image_rng, forward_h3_image_dit_step, h3_image_adaln_table_layout,
-    h3_image_dit_weight_manifest, h3_image_sigmas_f32, h3_image_step_timesteps,
-    h3_image_timesteps, looks_like_minimax_h3_image_component, pack_h3_image_latents,
-    reference_latent_grid, unpatchify_h3_image_rows,
+    H3_IMAGE_NOISE_AUG, H3_IMAGE_SIGMAS, H3_IMAGE_STEPS, H3ImagePackedLayout, H3ImagePeAssets,
+    H3ImagePePromptLoader, H3ImageRngDraws, MinimaxH3ImageConfig, MinimaxH3ImageModel,
+    bound_short_edge, build_h3_image_packed_layout, draw_h3_image_rng, forward_h3_image_dit_step,
+    h3_image_adaln_table_layout, h3_image_dit_weight_manifest, h3_image_sigmas_f32,
+    h3_image_step_timesteps, h3_image_timesteps, load_checkpoint_h3_image_pe_assets,
+    looks_like_minimax_h3_image_component, pack_h3_image_latents, reference_latent_grid,
+    register_global_llm_prompt_loaders, register_llm_prompt_loaders, unpatchify_h3_image_rows,
 };
 pub use orbit::{
     ORBIT_DURATION_S, ORBIT_GENERATED_FRAMES, ORBIT_KEYFRAME_INTERVAL, ORBIT_LOOP_FRAMES,

@@ -118,6 +118,7 @@ impl PluginRegistry {
 
     /// Construct the default built-in registry of migrated `#[entrypoint]` packages.
     pub fn default_builtin() -> Self {
+        crate::ensure_builtin_llm_architectures_registered();
         let mut reg = Self::new();
         reg.register_package(birefnet::package())
             .expect("built-in birefnet EntrypointPackage registration must never collide");
@@ -131,8 +132,12 @@ impl PluginRegistry {
             .expect("built-in minimax_h3_image EntrypointPackage registration must never collide");
         reg.register_package(minimax_h3::p_h3_image_package())
             .expect("built-in p_h3_image EntrypointPackage registration must never collide");
-        reg.register_package(qwen_lm::package())
-            .expect("built-in qwen_lm EntrypointPackage registration must never collide");
+        reg.register_package(qwen_lm::qwen3_5_package())
+            .expect("built-in qwen3.5 EntrypointPackage registration must never collide");
+        reg.register_package(qwen_lm::qwen3_package())
+            .expect("built-in qwen3 EntrypointPackage registration must never collide");
+        reg.register_package(qwen_lm::qwen4_package())
+            .expect("built-in qwen4 EntrypointPackage registration must never collide");
         reg
     }
 
@@ -159,14 +164,23 @@ impl PluginRegistry {
             });
         }
 
-        let mut keys = Vec::with_capacity(4 + spec.aliases.len() * 2);
+        let mut keys = Vec::with_capacity(6 + spec.aliases.len() * 2);
+        let mut shared_family_keys = Vec::new();
         let mut push_spec_keys = |s: &'static ModelSpec| {
             let is_cross_package_workflow = s.entrypoints.iter().any(|ep| !ep.calls.is_empty());
             keys.push(s.id.to_owned());
             keys.push(normalize_lookup_key(s.id));
+            if !s.application.trim().is_empty() {
+                keys.push(s.application.trim().to_owned());
+            }
             if !is_cross_package_workflow && !s.family.trim().is_empty() {
-                keys.push(s.family.trim().to_owned());
-                keys.push(normalize_lookup_key(s.family));
+                let fam = s.family.trim();
+                if s.runtime == cozy_plugin_spec::RuntimeKind::NativeLlm && fam == "llm" {
+                    shared_family_keys.push(fam.to_owned());
+                } else {
+                    keys.push(fam.to_owned());
+                    keys.push(normalize_lookup_key(fam));
+                }
             }
             for &alias in s.aliases {
                 keys.push(alias.to_owned());
@@ -179,6 +193,8 @@ impl PluginRegistry {
         }
         keys.sort();
         keys.dedup();
+        shared_family_keys.sort();
+        shared_family_keys.dedup();
 
         for key in &keys {
             if let Some(&existing) = self.lookup.get(key) {
@@ -215,6 +231,9 @@ impl PluginRegistry {
         }
         for key in keys {
             self.lookup.insert(key, spec.id);
+        }
+        for key in shared_family_keys {
+            self.lookup.entry(key).or_insert(spec.id);
         }
         self.by_canonical_id.insert(spec.id, package);
         Ok(())
@@ -859,12 +878,13 @@ fn resolve_llm_within(
     ckpt: &tensorfs::store::Checkpoint,
     requested: &[&str],
 ) -> LlmResolveOutcome {
+    crate::ensure_builtin_llm_architectures_registered();
     if requested.is_empty() {
         return match strassen_model::native_llm::check_generative_llm_checkpoint_header(ckpt, None)
         {
-            Ok((arch, comp_name)) => LlmResolveOutcome::Matched(ResolvedCheckpoint::non_dit(
+            Ok((spec, comp_name)) => LlmResolveOutcome::Matched(ResolvedCheckpoint::non_dit(
                 "llm",
-                format!("{}:{comp_name}", arch.as_str()),
+                format!("{}:{comp_name}", spec.id()),
                 comp_name,
             )),
             Err(llm_err) => {
@@ -880,10 +900,10 @@ fn resolve_llm_within(
     let mut first_llm_err: Option<Error> = None;
     for &name in requested {
         match strassen_model::native_llm::check_generative_llm_checkpoint_header(ckpt, Some(name)) {
-            Ok((arch, comp_name)) => {
+            Ok((spec, comp_name)) => {
                 return LlmResolveOutcome::Matched(ResolvedCheckpoint::non_dit(
                     "llm",
-                    format!("{}:{comp_name}", arch.as_str()),
+                    format!("{}:{comp_name}", spec.id()),
                     comp_name,
                 ));
             }
@@ -3588,7 +3608,7 @@ mod tests {
         assert_eq!(dit_bundle.component_name(), "transformer");
 
         // 5. `insert_primary_binding_weights` forwards `Some("prompt_upsampler")` into `WeightSlots`
-        //    so `qwen_lm::package().validate_before_load` validates `prompt_upsampler` instead of
+        //    so `qwen_lm::qwen3_5_package().validate_before_load` validates `prompt_upsampler` instead of
         //    falling back to encode-only `text_encoder`.
         let empty_unbound = BTreeMap::new();
         let empty_sources = BTreeMap::new();
@@ -3623,7 +3643,7 @@ mod tests {
         insert_primary_binding_weights(&mut load_weights, &bind_with_comp, &ck, false);
         assert_eq!(load_weights.component_name("model"), Some("prompt_upsampler"));
         assert_eq!(load_weights.component_name("primary"), Some("prompt_upsampler"));
-        let qwen_pkg = qwen_lm::package();
+        let qwen_pkg = qwen_lm::qwen3_5_package();
         let hints = EntrypointPrepareHints::new("ask", json!({}));
         qwen_pkg
             .validate_before_load(&hints, &load_weights)

@@ -17,7 +17,7 @@ use strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET;
 use strassen_components::vae::autoencoder_kl_net::{
     AutoencoderKlConfig, decode_flux2_tokens_adaptive, encode_flux2_rgb_adaptive,
 };
-use strassen_llm::qwen3_vl::flux3_klein_encode;
+use qwen_lm::qwen3_vl::{self, hf_hidden_state_to_tap};
 use strassen_media::edit_frame::EditFrame;
 use strassen_media::edit_preserve::SourceImage;
 use strassen_media::resize::RoundingMode;
@@ -64,6 +64,27 @@ const DIT_SLOT: &str = "model";
 const VAE_SLOT: &str = "vae";
 const TE_SLOT: &str = "text_encoder";
 const FLUX3_KLEIN_I2I_NOISE_DOMAIN: &str = "flux-3-klein.i2i-noise-stream/1:";
+
+/// Canonical FLUX.3 Klein Qwen3-VL-4B tap selection: HF `hidden_states[4..=32 step 4]`
+/// (`BlockOut(3), BlockOut(7), ..., BlockOut(31)`), concatenated.
+pub fn flux3_klein_taps() -> Taps {
+    let ordered = (4u32..=32).step_by(4).map(hf_hidden_state_to_tap).collect();
+    Taps::new(ordered, LayerPack::Concat)
+}
+
+/// Build a canonical FLUX.3 Klein [`TextEncode`] specification (`layers 4..=32 step 4`,
+/// `pad_to` multiple of 80, `max_tokens = 4096`).
+pub fn flux3_klein_encode<'a>(prompt: &'a str, pad_to: Option<u32>) -> TextEncode<'a> {
+    let mut enc = TextEncode::raw(&qwen3_vl::MODEL, prompt)
+        .with_taps(flux3_klein_taps())
+        .with_special(false, true)
+        .with_max_tokens(4096)
+        .with_overflow(Overflow::Truncate);
+    if let Some(pad) = pad_to {
+        enc = enc.with_pad_to(pad);
+    }
+    enc
+}
 
 /// Derive FLUX.3 Klein's initial latent [`NoiseSpec`].
 ///
@@ -242,7 +263,7 @@ async fn run_klein_entrypoint<'r>(
     let (rows, cols) = (layout.height / patch_px, layout.width / patch_px);
     let img_tokens = (rows as usize) * (cols as usize);
 
-    // 1. Prompt encoding (native on-device `strassen_llm::qwen3_vl` or host TE bridge).
+    // 1. Prompt encoding (native on-device `qwen_lm::qwen3_vl` or host TE bridge).
     let _ = enter_text_encode_stage(req, TE_SLOT);
     let (pos_embeds, pos_seq) =
         encode_klein_prompt(req, &layout.effective_prompt, cfg.joint_attention_dim).await?;
@@ -1144,5 +1165,24 @@ mod tests {
         assert!(prep_crop.edit_source.is_none());
         let crop_px = &prep_crop.rgb[(64 * 64 + 32) * 3..(64 * 64 + 32) * 3 + 3];
         assert!(crop_px[1] > 200 && crop_px[0] < 40 && crop_px[2] < 40, "cropped center band should be green: {crop_px:?}");
+    }
+
+    #[test]
+    fn flux3_klein_taps_match_hf_hidden_states_4_to_32_step_4() {
+        let klein = flux3_klein_taps();
+        assert_eq!(klein.pack, LayerPack::Concat);
+        assert_eq!(
+            klein.ordered,
+            vec![
+                Tap::BlockOut(3),
+                Tap::BlockOut(7),
+                Tap::BlockOut(11),
+                Tap::BlockOut(15),
+                Tap::BlockOut(19),
+                Tap::BlockOut(23),
+                Tap::BlockOut(27),
+                Tap::BlockOut(31),
+            ]
+        );
     }
 }

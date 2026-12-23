@@ -2,9 +2,9 @@
 //!
 //! Architecture invariants (`cr-402`, `cr-419`, `cr-420`, `Owner decision 2026-12-22`):
 //! - Strictly `#![forbid(unsafe_code)]` and `#![deny(unreachable_pub)]`.
-//! - Depends ONLY on `cozy-plugin-spec`, `strassen`, `strassen-components`, `strassen-llm`,
+//! - Depends ONLY on `cozy-plugin-spec`, `strassen`, `strassen-components`,
 //!   `strassen-media`, `varena`, `serde`, `serde_json`, and `thiserror` — **ZERO `cozy-runtime`
-//!   dependency!**
+//!   or model-crate dependency!**
 //! - Exposes declarative [`EntrypointPackage`], [`HostAuthorSession`], [`RunCtx`],
 //!   [`TextEncoderService`], and [`WeightSlots`]. Legacy `ModelPlugin` and `ModelSession` are
 //!   hard-cut deleted.
@@ -20,6 +20,8 @@ pub mod diffusion;
 pub mod entrypoint_pkg;
 pub mod error;
 pub mod geometry;
+pub mod llm_arch;
+pub mod llm_entrypoint;
 pub mod llm_worker;
 pub mod media;
 pub mod native_llm;
@@ -64,6 +66,23 @@ pub use crate::entrypoint_pkg::{
     MountPlanFn, PrepareMeta, RegisteredPackage, ResolveRequestAdaptersFn,
     ResolvedRequestAdapters, SlotConfigExtractFn, SlotMountKind, StagedMediaRegistration,
     StagedVideoRegistration, TypedEntrypointPackage, TypedPrepareFn, WarmSessionKeySpec,
+};
+pub use crate::llm_arch::{
+    CheckpointPromptAssetLoader, CheckpointTurnFormatter, CozytensorsConfigCtx,
+    DEFAULT_VIDEO_SAMPLE_FPS, DetectedTeArch, GgufConfigCtx, LLM_RUNTIME_RESOURCE_KEY,
+    LlmArchRegistry, LlmArchSpec, LlmSamplingDefaults, LlmWeightKeyMap, MountedArchFacts,
+    MountedLlmRuntime, ParsedLlmConfig, register_global_llm_arch, register_global_llm_archs,
+    register_global_prompt_asset_loader, with_global_llm_arch_registry,
+};
+pub use crate::llm_entrypoint::{
+    BatchCompletionSummary, DEFAULT_CAPTION_PROMPT, DEFAULT_LLM_MODEL_SLOT, DEFAULT_MAX_TOKENS,
+    LLM_META_SLOT, LLM_PLAN_SLOT, LlmAskRequest, LlmPromptTurnRequest, LlmResolvedPlan,
+    LlmSlotMeta, MEDIA_MARKER, PlanMessage, PlanPart, PlanRole, TextBatchOutput, TextOutput,
+    VideoSamplingParams, aggregate_finish_reason, build_llm_ask_plan, build_llm_mount_plan,
+    build_llm_prompt_turn_plan, finalize_llm_hints, llm_package, opened, parse_draft_policy,
+    placed, prepare_llm_ask_hints, prepare_llm_prompt_turn_hints, run_llm_batch_entrypoint,
+    run_llm_plan, run_llm_text_entrypoint, stop_reason_wire, summarize_batch_completion,
+    usage_wire_json, user_message, validate_llm_before_load,
 };
 pub use crate::llm_worker::{
     LlmWorkerJob, LlmWorkerOutcome, WorkerLlmHost, WorkerReclaimReport,

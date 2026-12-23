@@ -1,7 +1,7 @@
 //! FLUX.3 Image Klein DiT (`Flux3Transformer2DModel` — 359/357 zero-bias tensors, 43 uniform
 //! parallel blocks: 5×3 mode blocks + 28 single blocks, F32 AdaLN + gated residual, 4D
 //! interleaved `NdRope`, `Sampler` Euler flow-matching + `flow_map`, unified `AutoencoderKLFlux2`,
-//! and native `strassen_llm::qwen3_vl`) authored purely on `strassen::prelude::*` `#[entrypoint]`
+//! and native `qwen_lm::qwen3_vl`) authored purely on `strassen::prelude::*` `#[entrypoint]`
 //! + `req.sample` with ZERO `ModelPlugin` / `ModelSession` boilerplate.
 
 #![forbid(unsafe_code)]
@@ -28,8 +28,9 @@ pub use config::{
 pub use entrypoints::{
     Flux3GenerateInputs, Flux3GenerateInputsFields, GENERATE, GENERATE_REGISTRATION,
     GENERATE_TURBO, GENERATE_TURBO_REGISTRATION, IMAGE, IMAGE_REGISTRATION, KleinResolvedLayout,
-    KleinResolvedRef, UPSCALE, UPSCALE_REGISTRATION, flux3_klein_latent_noise_spec,
-    flux3_klein_text_encode_request, format_klein_chat_prompt, package, prepared_reference_dims,
+    KleinResolvedRef, UPSCALE, UPSCALE_REGISTRATION, flux3_klein_encode,
+    flux3_klein_latent_noise_spec, flux3_klein_taps, flux3_klein_text_encode_request,
+    format_klein_chat_prompt, package, prepared_reference_dims,
 };
 pub use layout::{
     FLUX3_CANVAS, Flux3Region, LAYOUT_CANVAS_SCALE, PreparedSingleReference,

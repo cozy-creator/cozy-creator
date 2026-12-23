@@ -8,7 +8,7 @@
 //!
 //! Strict author-boundary discipline:
 //! - ALL model/inference code lives inside `mod user_pkg` importing **ONLY `strassen::prelude::*`
-//!   and `strassen_llm::{qwen3, qwen3_5}`**.
+//!   and `qwen_lm::{qwen3, qwen3_5}`**.
 
 #![forbid(unsafe_code)]
 
@@ -34,8 +34,8 @@ use strassen::prelude::TextDelta;
 use strassen::tokenizer::Tokenizer;
 use strassen::{Engine, HardwareBudget, SmArch};
 use strassen_kernels::{discover_sidecar_path, loaded_sidecar_identity, pins::sha256_file};
-use strassen_llm::qwen3::Qwen3Config;
-use strassen_llm::qwen3_5::Qwen35Config;
+use qwen_lm::qwen3::Qwen3Config;
+use qwen_lm::qwen3_5::Qwen35Config;
 use tensorfs::store::{Checkpoint, ReadOnlyStore};
 
 // ============================================================================
@@ -45,7 +45,7 @@ use tensorfs::store::{Checkpoint, ReadOnlyStore};
 mod user_pkg {
     use std::time::Instant;
     use strassen::prelude::*;
-    use strassen_llm::{qwen3, qwen3_5};
+    use qwen_lm::{qwen3, qwen3_5};
 
     #[derive(Clone, Copy)]
     pub(super) enum Arch {

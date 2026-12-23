@@ -14,7 +14,7 @@
 //!
 //! Strict author-boundary discipline:
 //! - ALL user/model code lives inside `mod user_pkg` importing **ONLY `strassen::prelude::*` and
-//!   `strassen_llm::{qwen3, qwen3_5, qwen3_vl}`**.
+//!   `qwen_lm::{qwen3, qwen3_5, qwen3_vl}`**.
 //! - Passing `--cuda` fails loudly if CUDA cannot initialize (never silently falls back to CPU).
 
 #![forbid(unsafe_code)]
@@ -42,9 +42,9 @@ use strassen::prelude::{
 use strassen::tokenizer::Tokenizer;
 use strassen::{Engine, HardwareBudget, SmArch};
 use strassen_kernels::{discover_sidecar_path, loaded_sidecar_identity, pins::sha256_file};
-use strassen_llm::qwen3::Qwen3Config;
-use strassen_llm::qwen3_5::Qwen35Config;
-use strassen_llm::qwen3_vl::Qwen3VlConfig;
+use qwen_lm::qwen3::Qwen3Config;
+use qwen_lm::qwen3_5::Qwen35Config;
+use qwen_lm::qwen3_vl::Qwen3VlConfig;
 
 // ============================================================================
 // Prelude-only user package module (ZERO raw backend/runtime imports!)
@@ -52,7 +52,7 @@ use strassen_llm::qwen3_vl::Qwen3VlConfig;
 
 mod user_pkg {
     use strassen::prelude::*;
-    use strassen_llm::{qwen3, qwen3_5, qwen3_vl};
+    use qwen_lm::{qwen3, qwen3_5, qwen3_vl};
 
     pub(super) struct VlEncodeDump {
         pub(super) hidden_shape: Vec<usize>,
@@ -118,13 +118,17 @@ mod user_pkg {
     ) -> Result<(Vec<usize>, Vec<usize>, Vec<usize>)> {
         let media = [Media::Image(img.clone())];
         // 1. Qwen-Image 2.1: ordered ref image + system prompt + drop_prefix + pre-final-norm tap
-        let qi2_spec = qwen3_vl::qwen_image_2_encode(
-            "A cinematic sunrise over alpine glaciers.",
-            &media,
-            Some("Describe the scene cleanly."),
-            4,
-            num_layers,
-        );
+        let qi2_taps = if num_layers == 0 {
+            Taps::pre_final_norm()
+        } else {
+            Taps::single(Tap::BlockOut(num_layers - 1))
+        };
+        let qi2_spec = TextEncode::chat(&qwen3_vl::MODEL, "A cinematic sunrise over alpine glaciers.")
+            .with_media(&media)
+            .with_system("Describe the scene cleanly.", true)
+            .with_taps(qi2_taps)
+            .with_special(false, true)
+            .with_drop_prefix(4);
         let qi2 = req.encode_text("vl_encoder", &qi2_spec).await?;
 
         // 2. FLUX.3 Klein style: multi-layer intermediate taps concatenated + padded chunk

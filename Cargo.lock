@@ -905,7 +905,6 @@ dependencies = [
  "serde_json",
  "strassen",
  "strassen-components",
- "strassen-llm",
  "strassen-media",
  "strassen-model",
  "tempfile",
@@ -1699,11 +1698,11 @@ version = "0.30.0-dev"
 dependencies = [
  "cozy-model-catalog",
  "cozy-plugin-spec",
+ "qwen-lm",
  "serde",
  "serde_json",
  "strassen",
  "strassen-components",
- "strassen-llm",
  "strassen-media",
  "strassen-model",
  "tempfile",
@@ -2505,19 +2504,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6877bb514081ee2a7ff5ef9de3281f14a4dd4bceac4c09388074a6b5df8a139a"
 
 [[package]]
+name = "minimal-lexical"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
+
+[[package]]
 name = "minimax-h3"
 version = "0.30.0-dev"
 dependencies = [
  "base64",
  "cozy-model-catalog",
  "cozy-plugin-spec",
+ "qwen-lm",
  "rayon",
  "serde",
  "serde_json",
  "steppe-h3-video",
  "strassen",
  "strassen-components",
- "strassen-llm",
  "strassen-media",
  "strassen-model",
  "tempfile",
@@ -2525,12 +2530,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
 ]
-
-[[package]]
-name = "minimal-lexical"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 
 [[package]]
 name = "miniz_oxide"
@@ -3084,11 +3083,11 @@ version = "0.30.0-dev"
 dependencies = [
  "cozy-model-catalog",
  "cozy-plugin-spec",
+ "qwen-lm",
  "serde",
  "serde_json",
  "strassen",
  "strassen-components",
- "strassen-llm",
  "strassen-media",
  "strassen-model",
  "tempfile",
@@ -3106,9 +3105,12 @@ dependencies = [
  "serde",
  "serde_json",
  "strassen",
- "strassen-llm",
+ "strassen-kernels",
  "strassen-model",
+ "tempfile",
+ "tensorfs",
  "tracing",
+ "varena",
 ]
 
 [[package]]
@@ -4019,6 +4021,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
+name = "steppe-h3-video"
+version = "0.30.0-dev"
+dependencies = [
+ "cozy-plugin-spec",
+ "serde",
+ "serde_json",
+ "strassen",
+ "strassen-model",
+ "tensorfs",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "str0m"
 version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4037,19 +4052,6 @@ dependencies = [
  "subtle",
  "time",
  "tracing",
-]
-
-[[package]]
-name = "steppe-h3-video"
-version = "0.30.0-dev"
-dependencies = [
- "cozy-plugin-spec",
- "serde",
- "serde_json",
- "strassen",
- "strassen-model",
- "tensorfs",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4128,19 +4130,6 @@ name = "strassen-kernels-codegen"
 version = "0.1.0"
 
 [[package]]
-name = "strassen-llm"
-version = "0.30.0-dev"
-dependencies = [
- "serde",
- "serde_json",
- "strassen",
- "strassen-kernels",
- "tempfile",
- "tensorfs",
- "varena",
-]
-
-[[package]]
 name = "strassen-media"
 version = "0.30.0-dev"
 dependencies = [
@@ -4163,7 +4152,6 @@ dependencies = [
  "strassen",
  "strassen-components",
  "strassen-kernels",
- "strassen-llm",
  "strassen-media",
  "tempfile",
  "tensorfs",
