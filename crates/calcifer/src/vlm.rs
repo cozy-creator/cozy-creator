@@ -235,9 +235,28 @@ impl VlmBackend {
 
 pub(crate) use ::api::think::strip_think_blocks;
 
+/// Completed VLM response text plus wire stop metadata (`finish_reason`) from the run result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ChatCompletion {
+    /// Raw model text before `<think>` stripping so prompt enhancers can reject unclosed reasoning
+    /// blocks or unwrap structured official upsampler envelopes before validation.
+    pub(crate) raw_text: String,
+    /// Wire `finish_reason` reported by the LLM runtime (`"stop"`, `"length"`, `"capacity"`, ...).
+    pub(crate) finish_reason: Option<String>,
+}
+
 /// Asks the VLM and returns its whole answer, its thinking stripped.
 pub(crate) async fn complete_chat(backend: &VlmBackend, req: ChatRequest) -> Result<String, Error> {
     ask(backend, req).await?.answer().await
+}
+
+/// Asks the VLM and returns both raw text and `finish_reason` so callers can reject truncated
+/// (`finish_reason == "length"`) or unclosed-`<think>` completions cleanly.
+pub(crate) async fn complete_chat_detailed(
+    backend: &VlmBackend,
+    req: ChatRequest,
+) -> Result<ChatCompletion, Error> {
+    ask(backend, req).await?.complete().await
 }
 
 async fn ask(backend: &VlmBackend, req: ChatRequest) -> Result<Asked, Error> {
@@ -397,8 +416,8 @@ struct Asked {
 }
 
 impl Asked {
-    /// Its answer, as its run's result holds it: words said on the way may be of an attempt that was lost.
-    async fn answer(mut self) -> Result<String, Error> {
+    /// Completed raw response text + `finish_reason` from the settled run result.
+    async fn complete(mut self) -> Result<ChatCompletion, Error> {
         while !is_terminal_status(self.run.status) {
             let received = tokio::select! {
                 received = self.tail.recv() => received,
@@ -440,8 +459,18 @@ impl Asked {
                 said.unwrap_or_else(|| "VLM run failed on machine.".to_owned()),
             ));
         }
-        let text = extract_qwen_result_text(self.run.result.as_ref()).unwrap_or_default();
-        Ok(strip_think_blocks(&text).trim().to_owned())
+        let raw_text = extract_qwen_result_text(self.run.result.as_ref()).unwrap_or_default();
+        let finish_reason = extract_qwen_finish_reason(self.run.result.as_ref());
+        Ok(ChatCompletion {
+            raw_text,
+            finish_reason,
+        })
+    }
+
+    /// Its answer, as its run's result holds it: words said on the way may be of an attempt that was lost.
+    async fn answer(self) -> Result<String, Error> {
+        let done = self.complete().await?;
+        Ok(strip_think_blocks(&done.raw_text).trim().to_owned())
     }
 
     fn record(&self) -> Option<Run> {
@@ -462,6 +491,16 @@ pub(crate) fn extract_qwen_result_text(result: Option<&Value>) -> Option<String>
         return Some(first.to_owned());
     }
     obj.get("text").and_then(Value::as_str).map(str::to_owned)
+}
+
+pub(crate) fn extract_qwen_finish_reason(result: Option<&Value>) -> Option<String> {
+    result?
+        .as_object()?
+        .get("finish_reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1393,5 +1432,21 @@ mod tests {
         req.max_edge = None;
         let omitted = build_vlm_input("qwen4/ask", vec!["sha256:1111".into()], &req);
         assert_eq!(omitted.get("max_edge"), None);
+    }
+
+    #[test]
+    fn extract_qwen_finish_reason_reads_wire_stop_reason() {
+        let len = json!({"texts": ["The target"], "finish_reason": "length"});
+        assert_eq!(
+            extract_qwen_finish_reason(Some(&len)).as_deref(),
+            Some("length")
+        );
+        let stop = json!({"texts": ["Done."], "finish_reason": "stop"});
+        assert_eq!(
+            extract_qwen_finish_reason(Some(&stop)).as_deref(),
+            Some("stop")
+        );
+        let absent = json!({"texts": ["Done."]});
+        assert_eq!(extract_qwen_finish_reason(Some(&absent)), None);
     }
 }

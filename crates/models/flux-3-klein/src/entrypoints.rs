@@ -505,7 +505,7 @@ async fn run_klein_entrypoint<'r>(
     req.set_output_meta("steps", serde_json::json!(layout.steps));
     req.set_output_meta("guidance", serde_json::json!(layout.guidance_scale));
     finish_rgba8_webp_output(
-        req, rgba_full, layout.width, layout.height, layout.single_ref_crop_box, false,
+        req, rgba_full, layout.width, layout.height, layout.single_ref_crop_box,
     )
     .await
 }
@@ -1165,6 +1165,30 @@ mod tests {
         assert!(prep_crop.edit_source.is_none());
         let crop_px = &prep_crop.rgb[(64 * 64 + 32) * 3..(64 * 64 + 32) * 3 + 3];
         assert!(crop_px[1] > 200 && crop_px[0] < 40 && crop_px[2] < 40, "cropped center band should be green: {crop_px:?}");
+
+        // 5. Transparent RGBA `HostImage` adapts cleanly at FLUX.3 Klein's 3-channel boundary
+        //    (composites over white; transparent garbage RGB never leaks dark/green halos).
+        let mut rgba_in = Vec::with_capacity((sw * sh * 4) as usize);
+        for _y in 0..sh {
+            for x in 0..sw {
+                if x < 32 {
+                    rgba_in.extend_from_slice(&[240, 20, 20, 255]);
+                } else {
+                    rgba_in.extend_from_slice(&[0, 255, 0, 0]);
+                }
+            }
+        }
+        let host_rgba = HostImage::from_rgba8(sw, sh, rgba_in).unwrap();
+        let rgb_boundary = host_rgba.to_rgb8().unwrap();
+        let prep_alpha = prepare_klein_reference_rgb(
+            &rgb_boundary, (sw, sh), 0, &test_layout, None, 1, FLUX3_PATCH_PX,
+        )
+        .unwrap();
+        assert_eq!(prep_alpha.rgb.len(), (prep_alpha.width * prep_alpha.height * 3) as usize);
+        let left_px = &prep_alpha.rgb[(((prep_alpha.height / 2) * prep_alpha.width + 4) * 3) as usize..][..3];
+        let right_px = &prep_alpha.rgb[(((prep_alpha.height / 2) * prep_alpha.width + prep_alpha.width - 4) * 3) as usize..][..3];
+        assert!(left_px[0] > 220 && left_px[1] < 40 && left_px[2] < 40, "opaque red subject drifted: {left_px:?}");
+        assert!(right_px[0] > 245 && right_px[1] > 245 && right_px[2] > 245, "transparent bg must composite white: {right_px:?}");
     }
 
     #[test]

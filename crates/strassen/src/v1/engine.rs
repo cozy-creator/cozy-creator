@@ -7500,9 +7500,10 @@ impl ProcessGroup {
         )?;
         let (_, ref ws) = rank_state.workspaces[ws_idx];
         let t0 = (self.rank == 0).then(std::time::Instant::now);
-        let res = ws.ulysses_execute_with_local_sdpa(
+        let res = ws.ulysses_execute_with_local_sdpa_with_ops(
             &rt,
             Some(&comm),
+            Some(cuda.ops()),
             q_seq_va,
             k_seq_va,
             v_seq_va,

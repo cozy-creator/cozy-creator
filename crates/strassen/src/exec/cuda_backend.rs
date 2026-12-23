@@ -31769,7 +31769,8 @@ mod qwen4_primitives_tests {
             }
         }
 
-        // Three small blocks exercise streaming without a large CPU fixture.
+        // Build a 3-block streaming graph (64 KiB/block payload with a 6 MiB VRAM cap so the
+        // 2 MiB-granule planner emits FullDoubleBuffered WeightH2D ops: 4 MiB floor <= 6 MiB < 8 MiB).
         let mut r = MemoryWeightResolver::new();
         let mut raw_bytes = Vec::new();
         let mut offsets = BTreeMap::new();
@@ -31810,11 +31811,11 @@ mod qwen4_primitives_tests {
         })
         .unwrap();
 
-        // The planner reserves one VMM page for activations and one for a streamed block.
-        let cap = 2 * crate::exec::planner::VMM_PAGE_GRANULARITY_BYTES;
+        // Force streaming tier via tight budget respecting the 2 MiB VMM alignment granule
+        // (2 MiB activation arena + 2×2 MiB ring slots = 6 MiB < 8 MiB FullResident, >= 4 MiB floor).
         let budget = HardwareBudget {
-            usable_vram_bytes: cap,
-            vram_cap_bytes: Some(cap),
+            usable_vram_bytes: 6 << 20,
+            vram_cap_bytes: Some(6 << 20),
             pcie_h2d_gbps: 25.0,
             steps: 3,
             block_compute_ms_hint: 1.0,

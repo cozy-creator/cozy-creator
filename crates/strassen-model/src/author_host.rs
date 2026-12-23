@@ -38,9 +38,9 @@ use strassen::prelude::{DType, HostImage, Image, Images, Part, RationalFps, Requ
 use strassen::tokenizer::Tokenizer;
 use strassen_components::vae::autoencoder_kl_net::mount_autoencoder_kl_slot;
 use strassen_components::vae::{QwenImage21VaeConfig, mount_qwen_image_vae_bf16};
-use strassen_media::image::{decode_image_file_rgb, decode_image_file_rgba};
+use strassen_media::image::decode_image_file_rgba;
 use strassen_media::mux::Mp4Reader;
-use strassen_media::resize::{RoundingMode, resize_lanczos3_rgb8};
+use strassen_media::resize::fit_resize_rgba8_lanczos;
 
 use crate::ctx::{EmittedSidecar, PreviewFrame, RunCtx, RunProgressSink};
 use crate::entrypoint_pkg::{
@@ -121,36 +121,9 @@ pub(crate) fn map_author_error(err: AuthorError) -> ModelError {
     }
 }
 
-pub(crate) fn fit_resize_rgb8_lanczos(
-    rgb: Vec<u8>,
-    w: u32,
-    h: u32,
-    max_edge: u32,
-) -> Result<(u32, u32, Vec<u8>)> {
-    let longest = w.max(h);
-    if max_edge == 0 || longest <= max_edge {
-        return Ok((w, h, rgb));
-    }
-    let scale = f64::from(max_edge) / f64::from(longest);
-    let dw = (f64::from(w) * scale).round().max(1.0) as u32;
-    let dh = (f64::from(h) * scale).round().max(1.0) as u32;
-    if (dw, dh) == (w, h) {
-        return Ok((w, h, rgb));
-    }
-    let resized = resize_lanczos3_rgb8(
-        &rgb,
-        w as usize,
-        h as usize,
-        dw as usize,
-        dh as usize,
-        RoundingMode::TiesToEven,
-    )
-    .map_err(|e| ModelError::Execution(format!("resize staged image to {dw}x{dh}: {e}")))?;
-    Ok((dw, dh, resized))
-}
-
-/// Stage declared images (with optional Lanczos3 max-edge resize) and videos (with real `ffprobe`
-/// source FPS + per-frame `frame_times`) into the caller-owned artifact store.
+/// Stage declared images as RGBA8 (with optional premultiplied-alpha Lanczos3 max-edge resize)
+/// and videos (with real `ffprobe` source FPS + per-frame `frame_times`) into the caller-owned
+/// artifact store.
 pub(crate) fn stage_entrypoint_media_into_store(
     artifacts: &Arc<Mutex<ArtifactStore>>,
     images: &[StagedMediaRegistration],
@@ -169,37 +142,27 @@ pub(crate) fn stage_entrypoint_media_into_store(
                 .get(&staged.artifact_id)
                 .and_then(|s| crate::media::parse_sha256_bytes(s))
         };
-        let (host_img, precomputed_digest) = if let Some(lim) = image_max_edge {
-            let (width, height, rgb) = decode_image_file_rgb(&staged.path).map_err(|e| {
-                ModelError::Execution(format!(
-                    "decode staged image `{}` ({}): {e}",
-                    staged.artifact_id,
-                    staged.path.display()
-                ))
-            })?;
-            let (width, height, rgb, digest) = if width.max(height) > lim {
-                let (dw, dh, resized) = fit_resize_rgb8_lanczos(rgb, width, height, lim)?;
+        let (width, height, rgba) = decode_image_file_rgba(&staged.path).map_err(|e| {
+            ModelError::Execution(format!(
+                "decode staged image `{}` ({}): {e}",
+                staged.artifact_id,
+                staged.path.display()
+            ))
+        })?;
+        let (width, height, rgba, precomputed_digest) = match image_max_edge {
+            Some(lim) if lim > 0 && width.max(height) > lim => {
+                let (dw, dh, resized) =
+                    fit_resize_rgba8_lanczos(rgba, width, height, lim).map_err(|e| {
+                        ModelError::Execution(format!(
+                            "resize staged image `{}` to max_edge={lim}: {e}",
+                            staged.artifact_id
+                        ))
+                    })?;
                 (dw, dh, resized, None)
-            } else {
-                (width, height, rgb, lookup_digest())
-            };
-            (
-                HostImage::from_rgb8(width, height, rgb).map_err(map_author_error)?,
-                digest,
-            )
-        } else {
-            let (width, height, rgba) = decode_image_file_rgba(&staged.path).map_err(|e| {
-                ModelError::Execution(format!(
-                    "decode staged image `{}` ({}): {e}",
-                    staged.artifact_id,
-                    staged.path.display()
-                ))
-            })?;
-            (
-                HostImage::from_rgba8(width, height, rgba).map_err(map_author_error)?,
-                lookup_digest(),
-            )
+            }
+            _ => (width, height, rgba, lookup_digest()),
         };
+        let host_img = HostImage::from_rgba8(width, height, rgba).map_err(map_author_error)?;
         artifacts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -4096,5 +4059,62 @@ mod tests {
 
         isolated_pool.clear();
         assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn stage_entrypoint_media_preserves_rgba_and_alpha_under_max_edge() {
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("alpha.png");
+        let mut rgba = Vec::with_capacity(16 * 8 * 4);
+        for _y in 0..8 {
+            for x in 0..16 {
+                if x < 8 {
+                    rgba.extend_from_slice(&[255, 0, 0, 255]);
+                } else {
+                    rgba.extend_from_slice(&[0, 0, 0, 0]);
+                }
+            }
+        }
+        std::fs::write(
+            &img_path,
+            strassen_media::image::encode_png_rgba(&rgba, 16, 8).unwrap(),
+        )
+        .unwrap();
+
+        let store = Arc::new(Mutex::new(ArtifactStore::new()));
+        let staged = vec![StagedMediaRegistration {
+            artifact_id: "img0".into(),
+            path: img_path,
+            media_type: "image/png".into(),
+        }];
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        stage_entrypoint_media_into_store(
+            &store,
+            &staged,
+            &BTreeMap::new(),
+            Some(8),
+            &[],
+            2.0,
+            &cancel,
+        )
+        .unwrap();
+
+        let guard = store.lock().unwrap();
+        let handle = guard.get_image_handle("img0").unwrap();
+        let host = guard.resolve_image(&handle).unwrap();
+        assert_eq!(host.size(), [8, 4]);
+        assert_eq!(host.format(), strassen::prelude::HostPixelFormat::Rgba8);
+        let mut saw_opaque = false;
+        let mut saw_transparent = false;
+        for px in host.bytes().chunks_exact(4) {
+            if px[3] > 0 {
+                saw_opaque = true;
+                assert!(px[0] >= 250 && px[1] == 0 && px[2] == 0, "dark fringe in {px:?}");
+            } else {
+                saw_transparent = true;
+                assert_eq!(px, &[0u8, 0, 0, 0][..]);
+            }
+        }
+        assert!(saw_opaque && saw_transparent);
     }
 }

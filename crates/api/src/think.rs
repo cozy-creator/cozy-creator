@@ -6,6 +6,38 @@ const THINK_CLOSE: &str = "</think>";
 const CHANNEL_OPEN: &str = "<|channel>";
 const CHANNEL_CLOSE: &str = "<channel|>";
 
+/// Returns `true` when `raw` opens a `<think>` or Gemma-4 `<|channel>` reasoning block that is
+/// never closed by a matching `</think>` / `<channel|>` before EOF. Pre-opened closing tags (e.g.
+/// `reasoning</think>answer`) are treated as properly closed.
+pub fn has_unclosed_think_block(raw: &str) -> bool {
+    let mut rest = raw;
+    let mut open_close_tag: Option<&'static str> = None;
+    loop {
+        if let Some(close_tag) = open_close_tag {
+            let Some((close_idx, close_len)) = find_first_tag(rest, &[close_tag]) else {
+                return true;
+            };
+            open_close_tag = None;
+            rest = &rest[close_idx + close_len..];
+            continue;
+        }
+        let open_match = find_first_tag(rest, &[THINK_OPEN, CHANNEL_OPEN]);
+        let close_match = find_first_tag(rest, &[THINK_CLOSE, CHANNEL_CLOSE]);
+        if let Some((close_idx, close_len)) = close_match
+            && open_match.is_none_or(|(open_idx, _)| close_idx < open_idx)
+        {
+            rest = &rest[close_idx + close_len..];
+            continue;
+        }
+        let Some((open_idx, open_len)) = open_match else {
+            return false;
+        };
+        let is_think = rest[open_idx..open_idx + open_len].eq_ignore_ascii_case(THINK_OPEN);
+        open_close_tag = Some(if is_think { THINK_CLOSE } else { CHANNEL_CLOSE });
+        rest = &rest[open_idx + open_len..];
+    }
+}
+
 /// Strips `<think>...</think>` and Gemma-4 `<|channel>...<channel|>` reasoning blocks (including
 /// unmatched closing tags from pre-opened thinking templates and unclosed opening blocks) so
 /// reasoning never leaks into parsed VLM outputs.
@@ -66,7 +98,19 @@ fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::strip_think_blocks;
+    use super::{has_unclosed_think_block, strip_think_blocks};
+
+    #[test]
+    fn has_unclosed_think_block_distinguishes_closed_preopened_and_unclosed() {
+        assert!(!has_unclosed_think_block("A red fox crossing a bridge."));
+        assert!(!has_unclosed_think_block("<think>plan</think>\n\nA red fox."));
+        assert!(!has_unclosed_think_block("pre-opened plan\n</think>\n\nA red fox."));
+        assert!(!has_unclosed_think_block("<|channel>thought\nstep<channel|>\n\nA wide shot."));
+        assert!(has_unclosed_think_block("<think>still reasoning with no close"));
+        assert!(has_unclosed_think_block("Visible prefix <think>leaked reasoning"));
+        assert!(has_unclosed_think_block("<think>ok</think> visible <THINK>unclosed"));
+        assert!(has_unclosed_think_block("<|channel>thought\nunclosed channel"));
+    }
 
     #[test]
     fn strip_think_blocks_handles_think_channel_preopened_unclosed_and_mentions() {

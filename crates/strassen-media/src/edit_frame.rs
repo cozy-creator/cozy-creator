@@ -1243,4 +1243,42 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn prepare_edit_frame_rgba8_preserves_alpha_across_identity_crop_and_outpaint() {
+        // 32x32 RGBA: left half opaque red `(255, 0, 0, 255)`, right half transparent `(0, 0, 0, 0)`.
+        let mut src = Vec::with_capacity(32 * 32 * 4);
+        for _y in 0..32 {
+            for x in 0..32 {
+                if x < 16 {
+                    src.extend_from_slice(&[255, 0, 0, 255]);
+                } else {
+                    src.extend_from_slice(&[0, 0, 0, 0]);
+                }
+            }
+        }
+
+        // Identity downscale preserves alpha with zero dark-fringe bleeding.
+        let id = prepare_edit_frame_rgba8(&src, 32, 32, &EditFrame::identity(), 16, 16).unwrap();
+        assert_eq!(id.len(), 16 * 16 * 4);
+        for px in id.chunks_exact(4) {
+            if px[3] > 0 {
+                assert!(px[0] >= 250 && px[1] == 0 && px[2] == 0, "dark fringe in {px:?}");
+            } else {
+                assert_eq!(px, &[0, 0, 0, 0]);
+            }
+        }
+
+        // Pure crop on the transparent half stays transparent.
+        let crop_r = EditFrame { x: 0.5, y: 0.0, w: 0.5, h: 1.0 };
+        let cropped = prepare_edit_frame_rgba8(&src, 32, 32, &crop_r, 16, 16).unwrap();
+        assert!(cropped.chunks_exact(4).all(|px| px == [0, 0, 0, 0]));
+
+        // Outpaint to 64x32 preserves left opaque red edge & extends transparent right edge cleanly.
+        let out_f = EditFrame { x: -0.5, y: 0.0, w: 2.0, h: 1.0 };
+        let out = prepare_edit_frame_rgba8(&src, 32, 32, &out_f, 64, 32).unwrap();
+        assert_eq!(&out[(16 * 64 + 16) * 4..(16 * 64 + 16) * 4 + 4], &[255, 0, 0, 255]);
+        assert_eq!(&out[(16 * 64 + 47) * 4..(16 * 64 + 47) * 4 + 4], &[0, 0, 0, 0]);
+        assert_eq!(&out[(16 * 64 + 60) * 4..(16 * 64 + 60) * 4 + 4], &[0, 0, 0, 0]);
+    }
 }

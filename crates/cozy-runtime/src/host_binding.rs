@@ -175,7 +175,8 @@ impl AppBinding<'_> {
     }
 
     /// Select active `(dit, vae)` checkpoints (`"model"` when `turbo == true`, `"full"` when
-    /// `turbo == false`, plus unbound explicit-VAE fallback to `active_dit`'s bundled `"vae"`).
+    /// `turbo == false`, plus unbound explicit-VAE fallback to `active_dit`'s bundled `"vae"` /
+    /// `"vae_decoder"`).
     pub fn select_dit_and_vae(&self, turbo: bool) -> (Arc<Checkpoint>, Option<Arc<Checkpoint>>) {
         let find_bound = |leaf: &str| -> Option<Arc<Checkpoint>> {
             self.active_slots()
@@ -194,6 +195,9 @@ impl AppBinding<'_> {
                 .unwrap_or_else(|| Arc::clone(&self.primary_checkpoint))
         };
 
+        let active_dit_has_bundled_vae = active_dit.header().component("vae").is_some()
+            || active_dit.header().component("vae_decoder").is_some();
+
         let active_vae = if self.vae_explicit {
             let explicit_bound = self
                 .active_slots()
@@ -203,12 +207,9 @@ impl AppBinding<'_> {
                 })
                 .map(|(_, ck)| Arc::clone(ck));
             explicit_bound
-                .or_else(|| {
-                    (active_dit.header().component("vae").is_some())
-                        .then(|| Arc::clone(&active_dit))
-                })
+                .or_else(|| active_dit_has_bundled_vae.then(|| Arc::clone(&active_dit)))
                 .or_else(|| self.vae_checkpoint.clone())
-        } else if active_dit.header().component("vae").is_some() {
+        } else if active_dit_has_bundled_vae {
             Some(Arc::clone(&active_dit))
         } else {
             self.vae_checkpoint.clone()
@@ -722,5 +723,141 @@ mod tests {
         assert!(!binding_qualified_unbound.is_slot_leaf_unbound("vae"));
         assert!(!binding_qualified_unbound.is_slot_leaf_unbound("model"));
         assert!(!binding_qualified_unbound.is_slot_unbound("upsampler"));
+    }
+
+    #[test]
+    fn app_binding_select_dit_and_vae_recognizes_bundled_vae_decoder() {
+        use tensorfs::format::{
+            Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata,
+            Tensor as TfsTensor,
+        };
+        use tensorfs::store::Store;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::shared(dir.path().join("store")).unwrap();
+        let make_ckpt = |tag: &[u8], comps: &[&str]| -> Arc<Checkpoint> {
+            let obj = store.put_bytes(tag).unwrap();
+            let comp_list = comps
+                .iter()
+                .map(|&name| Component {
+                    name: name.into(),
+                    class: ClassRef::new("test", "1", name),
+                    config: Config::default(),
+                    tensors: vec![TfsTensor {
+                        key: "w".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![1],
+                        body: Body::Data(Location {
+                            chunk: 0,
+                            offset: 0,
+                            length: 2,
+                        }),
+                    }],
+                    assets: BTreeMap::new(),
+                    ..Default::default()
+                })
+                .collect();
+            let header = Header::new(vec![obj], None, comp_list, Metadata::new()).unwrap();
+            let href = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+            Arc::new(store.checkpoint_by_digest(&href.sha256).unwrap())
+        };
+
+        let dit_bundled_dec =
+            make_ckpt(b"dit-with-vae-decoder-only", &["transformer", "vae_decoder"]);
+        let stale_fallback_vae = make_ckpt(b"stale-fallback-vae", &["vae_decoder"]);
+        let companion_vae = make_ckpt(b"companion-bf16-vae", &["vae"]);
+        let companion_vae_dec = make_ckpt(b"companion-bf16-vae-decoder", &["vae_decoder"]);
+
+        let empty_sources = BTreeMap::new();
+        let empty_unbound = BTreeMap::new();
+        let make_binding = |vae_explicit: bool,
+                            slots: Vec<(&'static str, Arc<Checkpoint>)>,
+                            unbound: BTreeSet<String>| AppBinding {
+            family: "minimax-h3-image",
+            variant_name: "test",
+            primary_checkpoint: Arc::clone(&dit_bundled_dec),
+            primary_component: None,
+            vae_checkpoint: Some(Arc::clone(&stale_fallback_vae)),
+            vae_explicit,
+            text_connector_checkpoint: None,
+            audio_vae_checkpoint: None,
+            vocoder_checkpoint: None,
+            connectors_checkpoint: None,
+            latent_upsampler_checkpoint: None,
+            pdd8_checkpoint: None,
+            regenerate_lora_checkpoint: None,
+            flash_vsr_checkpoint: None,
+            slots,
+            slot_components: BTreeMap::new(),
+            slot_store_paths: BTreeMap::new(),
+            unbound_slots: unbound,
+            invoke_unbound: &empty_unbound,
+            tokenizer: None,
+            tokenizer_2: None,
+            store_root: None,
+            invoke_sources: &empty_sources,
+            invoke_store: None,
+            object_fetcher: None,
+        };
+
+        // 1. Non-explicit branch: bundled `vae_decoder` on `active_dit` is selected over `self.vae_checkpoint`.
+        let non_explicit = make_binding(
+            false,
+            vec![("image.models.model", Arc::clone(&dit_bundled_dec))],
+            BTreeSet::new(),
+        );
+        let (dit, vae) = non_explicit.select_dit_and_vae(true);
+        assert_eq!(dit.id().sha256, dit_bundled_dec.id().sha256);
+        assert_eq!(
+            vae.unwrap().id().sha256,
+            dit_bundled_dec.id().sha256,
+            "vae_explicit == false must pick active_dit's bundled vae_decoder"
+        );
+
+        // 2. Explicit branch with unbound VAE slot falls back to `active_dit`'s bundled `vae_decoder`.
+        for (slot_key, unbound_key) in [
+            ("image.models.vae", "image.models.vae"),
+            ("image.models.vae", "vae"),
+            ("image.models.vae_decoder", "image.models.vae_decoder"),
+            ("image.models.vae_decoder", "vae_decoder"),
+        ] {
+            let binding_unbound = make_binding(
+                true,
+                vec![
+                    ("image.models.model", Arc::clone(&dit_bundled_dec)),
+                    (slot_key, Arc::clone(&companion_vae)),
+                ],
+                BTreeSet::from([unbound_key.to_owned()]),
+            );
+            let (dit, vae) = binding_unbound.select_dit_and_vae(true);
+            assert_eq!(dit.id().sha256, dit_bundled_dec.id().sha256);
+            assert_eq!(
+                vae.unwrap().id().sha256,
+                dit_bundled_dec.id().sha256,
+                "unbound {unbound_key} must fall back to active_dit's bundled vae_decoder"
+            );
+        }
+
+        // 3. Active bound companion `vae` or `vae_decoder` still overrides `active_dit`.
+        for (slot_key, companion) in [
+            ("image.models.vae", &companion_vae),
+            ("image.models.vae_decoder", &companion_vae_dec),
+        ] {
+            let binding_bound = make_binding(
+                true,
+                vec![
+                    ("image.models.model", Arc::clone(&dit_bundled_dec)),
+                    (slot_key, Arc::clone(companion)),
+                ],
+                BTreeSet::new(),
+            );
+            let (dit, vae) = binding_bound.select_dit_and_vae(true);
+            assert_eq!(dit.id().sha256, dit_bundled_dec.id().sha256);
+            assert_eq!(
+                vae.unwrap().id().sha256,
+                companion.id().sha256,
+                "active bound {slot_key} companion must override active_dit's bundled vae_decoder"
+            );
+        }
     }
 }
