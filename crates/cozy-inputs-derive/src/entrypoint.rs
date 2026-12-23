@@ -256,34 +256,13 @@ pub(crate) fn expand_entrypoint(args: EntrypointArgs, func: ItemFn) -> syn::Resu
         #[allow(dead_code)]
         #func
 
-        /// Wire-schema compatibility hash derived from declared wire fields, types, required flags,
-        /// defaults, media roles, output kind, and ranks (invariant under Rust-only type renames).
+        /// Wire-schema compatibility hash derived from the single generated descriptor
+        /// (`#desc_ident().schema_hash`), guaranteeing `Operation`, `OperationRegistration`,
+        /// and `OperationDescriptor` can never diverge (`Codex #5423` items 1 & 2).
         #[doc(hidden)]
         #[allow(dead_code, non_snake_case)]
         fn #hash_fn_ident() -> u64 {
-            #[allow(unused_imports)]
-            use #strassen_path::__private::{
-                FallbackOutputSchema as _,
-                FallbackPayloadSchema as _,
-                KnownOutputSchema as _,
-                ModelInputsPayloadSchema as _,
-                PrimitivePayloadSchema as _,
-            };
-            let __in_probe = #strassen_path::__private::PayloadSchemaProbe::<#input_ty>(
-                ::core::marker::PhantomData,
-            );
-            let __out_probe = #strassen_path::__private::OutputSchemaProbe::<#output_ty>(
-                ::core::marker::PhantomData,
-            );
-            #strassen_path::__private::compute_wire_schema_hash(
-                #pkg_expr,
-                #op_name,
-                &(&&&__in_probe).input_schema(),
-                (&&__out_probe).output_kind(),
-                &(&&&__in_probe).media_roles(),
-                &(&&&__in_probe).defaults(),
-                #ranks_slice,
-            )
+            #desc_ident().schema_hash
         }
 
         /// Wire input encoder supporting `ModelInputs::to_wire_value` (zero caller `serde` dep)
@@ -311,8 +290,8 @@ pub(crate) fn expand_entrypoint(args: EntrypointArgs, func: ItemFn) -> syn::Resu
         fn #output_sel_fn_ident() -> ::core::option::Option<&'static str> {
             #[allow(unused_imports)]
             use #strassen_path::__private::{
-                FallbackOutputSchema as _,
-                KnownOutputSchema as _,
+                ModelInputsOutputSchema as _,
+                WireSchemaOutputProbe as _,
             };
             let __out_probe = #strassen_path::__private::OutputSchemaProbe::<#output_ty>(
                 ::core::marker::PhantomData,
@@ -332,15 +311,17 @@ pub(crate) fn expand_entrypoint(args: EntrypointArgs, func: ItemFn) -> syn::Resu
             );
 
         /// Real schema-derived operation descriptor emitted by `#[entrypoint]` (`cr-444` Spec #1).
+        ///
+        /// Both `#input_ty` and `#output_ty` MUST provide an exact representable wire schema
+        /// (`ModelInputs` or `WireSchema`); unrepresentable fallback structs fail at compile time.
         #[allow(dead_code, unreachable_pub)]
         pub fn #desc_ident() -> #strassen_path::prelude::OperationDescriptor {
             #[allow(unused_imports)]
             use #strassen_path::__private::{
-                FallbackOutputSchema as _,
-                FallbackPayloadSchema as _,
-                KnownOutputSchema as _,
+                ModelInputsOutputSchema as _,
                 ModelInputsPayloadSchema as _,
-                PrimitivePayloadSchema as _,
+                WireSchemaOutputProbe as _,
+                WireSchemaPayloadProbe as _,
             };
             let __in_probe = #strassen_path::__private::PayloadSchemaProbe::<#input_ty>(
                 ::core::marker::PhantomData,
@@ -348,15 +329,19 @@ pub(crate) fn expand_entrypoint(args: EntrypointArgs, func: ItemFn) -> syn::Resu
             let __out_probe = #strassen_path::__private::OutputSchemaProbe::<#output_ty>(
                 ::core::marker::PhantomData,
             );
-            let __input_schema = (&&&__in_probe).input_schema();
+            let __input_schema = (&&__in_probe).input_schema();
             let __output_kind = (&&__out_probe).output_kind();
-            let __media_roles = (&&&__in_probe).media_roles();
-            let __defaults = (&&&__in_probe).defaults();
+            let __output_schema = (&&__out_probe).output_schema();
+            let __output_selector = (&&__out_probe).output_selector();
+            let __media_roles = (&&__in_probe).media_roles();
+            let __defaults = (&&__in_probe).defaults();
             let __schema_hash = #strassen_path::__private::compute_wire_schema_hash(
                 #pkg_expr,
                 #op_name,
                 &__input_schema,
                 __output_kind,
+                &__output_schema,
+                __output_selector,
                 &__media_roles,
                 &__defaults,
                 #ranks_slice,
@@ -364,10 +349,12 @@ pub(crate) fn expand_entrypoint(args: EntrypointArgs, func: ItemFn) -> syn::Resu
             #strassen_path::prelude::OperationDescriptor {
                 package: #pkg_expr,
                 name: #op_name,
-                summary: (&&&__in_probe).summary(),
+                summary: (&&__in_probe).summary(),
                 schema_hash: __schema_hash,
                 input_schema: __input_schema,
                 output_kind: __output_kind,
+                output_schema: __output_schema,
+                output_selector: __output_selector,
                 media_roles: __media_roles,
                 defaults: __defaults,
                 ranks: #ranks_slice,

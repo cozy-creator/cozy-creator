@@ -242,8 +242,8 @@ async fn encode_klein_prompt<'r>(
         Err(_) => Some(FLUX3_PAD_MULTIPLE as u32),
     };
     let encoded = req
-        .encode_text(TE_SLOT, &flux3_klein_encode(&formatted, pad_to))
         .reusable()
+        .encode_text(TE_SLOT, &flux3_klein_encode(&formatted, pad_to))
         .await?;
     let seq = match encoded.hidden.shape() {
         &[s, d] | &[1, s, d] if d == expected_dim && s > 0 && s <= FLUX3_MAX_TEXT_TOKENS => s,
@@ -417,8 +417,8 @@ async fn run_klein_entrypoint<'r>(req: &mut Request<'r>, layout: &KleinResolvedL
     req.stage(STAGE_DENOISING);
     let final_latent = if cfg.flow_map {
         let txt_in = req
-            .compute(&pos_embeds, |ops, pe| flux3_klein_project_text(ops, &cfg, pe))
             .reusable()
+            .compute(&pos_embeds, |ops, pe| flux3_klein_project_text(ops, &cfg, pe))
             .await?;
         let cond = (&t_zero, &txt_in, &cos_pos, &sin_pos, &ref_latents);
         req.sample(init_f32, &sampler, &cond, |ops, x_f32, st, (tz, ti, cp, sp, rl)| {
@@ -431,6 +431,7 @@ async fn run_klein_entrypoint<'r>(req: &mut Request<'r>, layout: &KleinResolvedL
         .await?
     } else {
         let pos_cond = req
+            .reusable()
             .compute_many(&(&t_zero, &pos_embeds, &cos_pos, &sin_pos, &ref_latents), |ops, (tz, pe, cp, sp, rl)| {
                 let ref_in = match rl {
                     Some(r) => Some((
@@ -444,19 +445,18 @@ async fn run_klein_entrypoint<'r>(req: &mut Request<'r>, layout: &KleinResolvedL
                     ops, &cfg, tz, pe, ops.slice(cp, 0, img_tokens, pos_seq)?, ops.slice(sp, 0, img_tokens, pos_seq)?, ref_in, use_int8_attn,
                 )
             })
-            .reusable()
             .await?;
         let ref_cached = (pos_cond.len() >= 4).then(|| (pos_cond[2].clone(), pos_cond[3].clone()));
         let pos_branch = (pos_cond[0].clone(), pos_cond[1].clone(), cos_pos.clone(), sin_pos.clone(), ref_cached.clone());
 
         if let (Some((neg_emb, neg_seq)), Some((cn, sn))) = (neg_pair.as_ref(), neg_rope.as_ref()) {
             let neg_outs = req
+                .reusable()
                 .compute_many(&(&t_zero, neg_emb, cn, sn), |ops, (tz, ne, cn_v, sn_v)| {
                     flux3_klein_conditions_forward(
                         ops, &cfg, tz, ne, ops.slice(cn_v, 0, img_tokens, *neg_seq)?, ops.slice(sn_v, 0, img_tokens, *neg_seq)?, None, use_int8_attn,
                     )
                 })
-                .reusable()
                 .await?;
             let neg_branch = (neg_outs[0].clone(), neg_outs[1].clone(), cn.clone(), sn.clone(), ref_cached);
             let guided = Guided::new(pos_branch, neg_branch, Guidance::Cfg { scale: layout.guidance_scale });

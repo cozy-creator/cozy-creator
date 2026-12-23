@@ -2596,6 +2596,11 @@ impl ArtifactStore {
         &self.host_budget
     }
 
+    /// Snapshot all currently registered artifact IDs (used by host RAII cleanup guards).
+    pub fn snapshot_ids(&self) -> std::collections::BTreeSet<String> {
+        self.entries.keys().cloned().collect()
+    }
+
     /// Total heap bytes currently retained across all stored image/tensor/audio/text artifacts.
     pub fn retained_bytes(&self) -> usize {
         self.entries
@@ -2609,12 +2614,7 @@ impl ArtifactStore {
             .fold(0usize, usize::saturating_add)
     }
 
-    /// Snapshot all currently registered artifact IDs (used by host RAII cleanup guards).
-    pub fn snapshot_ids(&self) -> std::collections::BTreeSet<String> {
-        self.entries.keys().cloned().collect()
-    }
-
-    /// Remove an artifact entry by ID, releasing its host buffer or video spool immediately.
+    /// Remove and drop a request-scoped artifact by ID, freeing its raw & encoded host bytes.
     pub fn remove(&mut self, artifact_id: &str) -> bool {
         self.entries.remove(artifact_id).is_some()
     }
@@ -2710,7 +2710,6 @@ impl ArtifactStore {
             Some(entry.byte_grant.clone()),
         )
     }
-
     fn next_id(prefix: &str, digest: &[u8; 32]) -> (String, String) {
         let seq = NEXT_ARTIFACT_SEQ.fetch_add(1, Ordering::Relaxed);
         let short = &sha256_hex(digest)[..16];

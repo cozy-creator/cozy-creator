@@ -190,6 +190,16 @@ impl PluginRegistry {
                 .register(entry)
                 .map_err(|e| PluginHostError::Model(ModelError::Execution(e.to_string())))?;
         }
+        if let Err(err) = crate::describe::verify_spec_matches_operations(spec, &self.operations) {
+            return Err(PluginHostError::Model(ModelError::Execution(err)));
+        }
+        for &comp in package.companion_specs {
+            if let Err(err) =
+                crate::describe::verify_spec_matches_operations(comp, &self.operations)
+            {
+                return Err(PluginHostError::Model(ModelError::Execution(err)));
+            }
+        }
         for key in keys {
             self.lookup.insert(key, spec.id);
         }
@@ -720,12 +730,20 @@ impl WarmEntrypointSession {
         self.host.demote();
     }
 
-    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+    #[cfg_attr(
+        not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))),
+        allow(dead_code)
+    )]
     pub(crate) fn has_mapped_gpu_weights(&self) -> Option<bool> {
         Some(self.host.has_mapped_gpu_weights())
     }
 
-    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+    /// Resident GPU weight bytes currently held by this session on `dev` (covering both
+    /// `LiveExecBackend` pinned weight tensors and `Engine` VMM weight regions).
+    #[cfg_attr(
+        not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))),
+        allow(dead_code)
+    )]
     pub(crate) fn resident_weight_vram_bytes(&self, dev: i32) -> u64 {
         let eng = self.host.engine();
         if eng.device_ordinal() != dev {
@@ -734,6 +752,14 @@ impl WarmEntrypointSession {
         self.host
             .resident_pinned_bytes()
             .saturating_add(eng.vmm_weight_vram_bytes())
+    }
+
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+    pub(crate) fn take_vram_telemetry(
+        &mut self,
+        request_id: &str,
+    ) -> Option<(strassen_model::RequestVramTelemetry, Option<u64>)> {
+        self.host.take_vram_telemetry_for_request(request_id)
     }
 }
 
@@ -1828,6 +1854,10 @@ impl PluginHost {
                 let empty_staged = PluginStagedInputs::new();
                 let tap_recorder = strassen_model::TapRecorder::disabled();
                 let active_loras = Arc::clone(&lease.active_loras);
+                let vram_monitor = strassen_model::VramHighWaterMonitor::start(
+                    Arc::clone(&primary_engine),
+                    strassen_model::DEFAULT_VRAM_SAMPLING_INTERVAL_MS,
+                );
                 let mut plugin_ctx = PluginRunCtx::new(
                     Arc::clone(&primary_engine),
                     step_ctx,
@@ -1839,6 +1869,7 @@ impl PluginHost {
                     yield_gate,
                     Arc::clone(&cancel_token),
                 )
+                .with_vram_monitor(&vram_monitor)
                 .with_work_dir(work_dir.path().to_path_buf())
                 .with_loras(active_loras)
                 .with_policies(
@@ -1873,27 +1904,6 @@ impl PluginHost {
                                 use_int8_attention,
                             )
                         });
-                if run_res.is_ok() {
-                    let vram = lease.host.last_request_vram_telemetry();
-                    let st = lease.host.backend_stats();
-                    tracing::info!(
-                        package = spec.id,
-                        entrypoint = %call.hints.canonical_entrypoint,
-                        cuda_graph_captures = st.cuda_graph_captures,
-                        cuda_graph_replays = st.cuda_graph_replays,
-                        cuda_graph_fallbacks = st.cuda_graph_fallbacks,
-                        pinned_dma_bytes = st.pinned_dma_bytes_total,
-                        pinned_uploaded_last = st.pinned_bytes_uploaded_last_run,
-                        resident_pinned_bytes = st.resident_pinned_bytes,
-                        peak_vram_bytes = vram.peak_vram_bytes,
-                        peak_plan_vram_bytes = vram.peak_plan_vram_bytes,
-                        end_residency_bytes = vram.end_residency_bytes,
-                        vram_cap_bytes = vram.vram_cap_bytes,
-                        vram_samples = vram.sample_count,
-                        vram_source = vram.sample_source,
-                        "EntrypointHost request telemetry"
-                    );
-                }
 
                 let mut meta = plugin_ctx.run_meta().clone();
                 let emitted_images = plugin_ctx.take_emitted_images();

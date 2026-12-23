@@ -39,7 +39,8 @@ pub use crate::adapters::{
     load_pdd_overlay_from_checkpoint, load_peft_lora_from_checkpoint, read_pdd_plan,
 };
 pub use crate::author_host::{
-    HostAuthorSession, RequestVramTelemetry, mount_hf_llm_checkpoint_slot,
+    DEFAULT_VRAM_SAMPLING_INTERVAL_MS, HostAuthorSession, RequestVramTelemetry,
+    VramHighWaterMonitor, mount_hf_llm_checkpoint_slot,
 };
 pub use crate::ctx::{
     BinaryPacketReader, BinaryPacketWriter, BoundReferenceRecord, EmittedImage, EmittedSidecar,

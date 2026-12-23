@@ -620,10 +620,10 @@ async fn run_qwen2_entrypoint<'r>(
             .len() as u32;
         let formatted = format_qwen_image_2_prompt(&layout.effective_prompt, media_handles.len());
         let te_spec = qwen_image_2_raw_encode(&formatted, &media_handles, drop_prefix, 0);
-        req.encode_text(TE_SLOT, &te_spec).reusable().await?
+        req.reusable().encode_text(TE_SLOT, &te_spec).await?
     } else {
         let te_spec = qwen_image_2_encode(&layout.effective_prompt, &media_handles, None, 0, 0);
-        req.encode_text(TE_SLOT, &te_spec).reusable().await?
+        req.reusable().encode_text(TE_SLOT, &te_spec).await?
     };
     let te_ms = t_te0.elapsed().as_secs_f64() * 1000.0;
     req.tap("text.hidden", &encoded.hidden)?;

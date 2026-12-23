@@ -299,16 +299,17 @@ pub(crate) fn compute_write_slice_runs(
     Ok(runs)
 }
 
-/// Two-phase transactional run applier (`A15`):
+/// Two-phase transactional run applier (`A15` / `cr-447`):
 /// 1. Saves EVERY overwritten run into the undo buffer BEFORE modifying any destination bytes.
-/// 2. Applies each run; if run `idx` returns `Err`, immediately restores runs `0..=idx` in reverse
-///    order from the saved undo buffer before returning the original `Err`.
+/// 2. Applies each run; if run `idx` returns `Err`, immediately attempts EVERY rollback across
+///    `0..=idx` in reverse order and surfaces `lost(err, rollback_failure)` if any restore fails.
 fn apply_write_slice_runs_transactional<C, E>(
     ctx: &mut C,
     runs: &[(usize, usize, usize)],
     mut save_run: impl FnMut(&mut C, usize, usize, usize, usize) -> Result<(), E>,
     mut apply_run: impl FnMut(&mut C, usize, usize, usize, usize) -> Result<(), E>,
     mut restore_run: impl FnMut(&mut C, usize, usize, usize) -> Result<(), E>,
+    lost: impl FnOnce(E, E) -> E,
 ) -> Result<(), E> {
     let mut cursor = 0usize;
     let mut saved_offsets = Vec::with_capacity(runs.len());
@@ -319,13 +320,32 @@ fn apply_write_slice_runs_transactional<C, E>(
     }
     for (idx, &(dst_off, src_off, len)) in runs.iter().enumerate() {
         if let Err(err) = apply_run(ctx, idx, dst_off, src_off, len) {
+            let mut rollback_failure = None;
             for &(r_dst, r_undo, r_len) in saved_offsets[..=idx].iter().rev() {
-                let _ = restore_run(ctx, r_dst, r_undo, r_len);
+                if let Err(failure) = restore_run(ctx, r_dst, r_undo, r_len) {
+                    rollback_failure.get_or_insert(failure);
+                }
             }
-            return Err(err);
+            return Err(match rollback_failure {
+                Some(failure) => lost(err, failure),
+                None => err,
+            });
         }
     }
     Ok(())
+}
+
+fn failed_slice_restore(
+    target: &DeviceTensorId,
+    original: ExecError,
+    rollback: ExecError,
+) -> ExecError {
+    ExecError::ValueLost {
+        tensor_id: target.id,
+        handle_generation: target.generation,
+        live_generation: target.generation,
+        reason: format!("{original}. Slice rollback failed: {rollback}"),
+    }
 }
 
 enum TensorBacking {
@@ -1350,6 +1370,7 @@ impl DeviceTensorStore {
                 }
                 Ok(())
             },
+            |original, rollback| failed_slice_restore(&prior.current, original, rollback),
         )?;
         Ok(Some(SliceUndoRegion {
             slot_id,
@@ -1469,6 +1490,7 @@ impl DeviceTensorStore {
                 cuda.dtod_async(base_ptr + dst_off as u64, undo_ptr + undo_off as u64, len)
                     .map_err(|e| map_cuda_store_err("in_place_write_slice_rollback", len as u64, e))
             },
+            |original, rollback| failed_slice_restore(&prior.current, original, rollback),
         )?;
         Ok(Some(SliceUndoRegion {
             slot_id,
@@ -1879,6 +1901,7 @@ mod tests {
                 base[dst_off..dst_off + len].copy_from_slice(&u[undo_off..undo_off + len]);
                 Ok(())
             },
+            |_, _| panic!("restoring the saved CPU runs must succeed"),
         )
         .expect_err("mid-write failure must propagate Err");
         assert_eq!(err, "injected mid-write driver error on run 1");
