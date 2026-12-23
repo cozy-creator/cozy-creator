@@ -925,6 +925,17 @@ fn count_retained_layers(store: &CheckpointWeightStore, slot: &str, declared: us
     if n == 0 { declared } else { n }
 }
 
+/// Verify that physical NextN / MTP draft-head weights exist in `store` under `slot`
+/// (either GGUF `blk.{retained}.nextn.{enorm,eh_proj}.weight` or HF-aliased
+/// `mtp.{enorm,eh_proj}.weight`), so configs declaring `mtp_num_hidden_layers > 0`
+/// whose MTP weights were stripped never claim `has_mtp_draft = true`.
+fn has_mtp_draft_weights(store: &CheckpointWeightStore, slot: &str, retained: usize) -> bool {
+    (store.contains(slot, &format!("blk.{retained}.nextn.enorm.weight"))
+        && store.contains(slot, &format!("blk.{retained}.nextn.eh_proj.weight")))
+        || (store.contains(slot, "mtp.enorm.weight")
+            && store.contains(slot, "mtp.eh_proj.weight"))
+}
+
 /// Mount a TensorFS `.cozytensors` text-encoder checkpoint into `store` under `slot` with
 /// HF↔GGUF aliases, optional headless LM-head stripping, typed `strassen-llm` slot config, and
 /// resolved tokenizer (`cr-445`).
@@ -1076,6 +1087,7 @@ pub fn mount_cozytensors_llm_into_store(
             if cfg.layer_is_recurrent.len() > retained {
                 cfg.layer_is_recurrent.truncate(retained);
             }
+            cfg.has_mtp_draft = cfg.has_mtp_draft && has_mtp_draft_weights(store, slot, retained);
             if let Some(ref mut v) = cfg.vision {
                 apply_qwen3vl_preprocessor_overrides(ckpt, comp, v);
                 sync_vision_token_ids_from_tokenizer(v, &tokenizer);
@@ -1401,6 +1413,7 @@ pub fn mount_gguf_llm_into_store(
             if cfg.layer_is_recurrent.len() > retained {
                 cfg.layer_is_recurrent.truncate(retained);
             }
+            cfg.has_mtp_draft = cfg.has_mtp_draft && has_mtp_draft_weights(store, slot, retained);
             if cfg.vision.is_none()
                 && let Some(ref mm) = mm_meta
             {
@@ -2059,5 +2072,134 @@ mod tests {
         assert_eq!(vision.max_pixels, 1_003_520);
         assert_eq!(vision.image_mean, [0.4, 0.4, 0.4]);
         assert_eq!(vision.image_std, [0.2, 0.2, 0.2]);
+    }
+
+    #[test]
+    fn qwen35_has_mtp_draft_requires_physical_mtp_weights() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::shared(dir.path()).unwrap();
+        let chunk_ref = store
+            .put_bytes(&vec![0u8; (16 * tensorfs::format::ALIGN) as usize])
+            .unwrap();
+        let tok_ref = put_wordlevel_tokenizer_json(&store, "hello");
+        let cfg: Config = json!({
+            "architectures": ["Qwen3_5ForConditionalGeneration"],
+            "model_type": "qwen3_5",
+            "text_config": {
+                "model_type": "qwen3_5_text",
+                "vocab_size": 1024,
+                "hidden_size": 512,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "intermediate_size": 1024,
+                "full_attention_interval": 2,
+                "linear_conv_kernel_dim": 4,
+                "linear_num_key_heads": 2,
+                "linear_num_value_heads": 4,
+                "linear_key_head_dim": 128,
+                "mtp_num_hidden_layers": 1
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        let mount_with_tensors = |keys: &[&str]| -> (CheckpointWeightStore, MountedNativeLlm) {
+            let tensors: Vec<Tensor> = keys
+                .iter()
+                .enumerate()
+                .map(|(idx, key)| make_dummy_tensor(key, idx as u64))
+                .collect();
+            let hdr = Header::new(
+                vec![chunk_ref.clone()],
+                None,
+                vec![Component {
+                    name: "prompt_upsampler".into(),
+                    class: ClassRef::new("transformers", "5", "Qwen3_5ForConditionalGeneration"),
+                    config: cfg.clone(),
+                    tensors,
+                    assets: BTreeMap::from([("tokenizer.json".into(), tok_ref.clone())]),
+                    config_file: None,
+                }],
+                Metadata::new(),
+            )
+            .unwrap();
+            let href = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+            let ck = Arc::new(store.checkpoint(&href).unwrap());
+            let wstore = CheckpointWeightStore::new();
+            let mounted = mount_cozytensors_llm_into_store(
+                &wstore,
+                "model",
+                &ck,
+                Some("prompt_upsampler"),
+                false,
+            )
+            .expect("mount Qwen3.5 checkpoint");
+            (wstore, mounted)
+        };
+
+        // 1. Config declares `mtp_num_hidden_layers: 1` but MTP weights were stripped
+        //    (e.g. `prunaai/p-h3-image:prompt_upsampler`) -> `has_mtp_draft` must be `false`.
+        let (ws_stripped, stripped) = mount_with_tensors(&[
+            "model.language_model.embed_tokens.weight",
+            "model.language_model.layers.0.input_layernorm.weight",
+            "model.language_model.layers.1.input_layernorm.weight",
+            "lm_head.weight",
+        ]);
+        assert_eq!(stripped.retained_layers, 2);
+        assert_eq!(
+            stripped.config_json.get("has_mtp_draft").and_then(Json::as_bool),
+            Some(false)
+        );
+        assert!(!has_mtp_draft_weights(&ws_stripped, "model", 2));
+
+        // 2. Partial MTP weights (missing `eh_proj` / `mtp.fc.weight`) -> `has_mtp_draft` stays `false`.
+        let (ws_partial, partial) = mount_with_tensors(&[
+            "model.language_model.embed_tokens.weight",
+            "model.language_model.layers.0.input_layernorm.weight",
+            "model.language_model.layers.1.input_layernorm.weight",
+            "lm_head.weight",
+            "mtp.pre_fc_norm_embedding.weight",
+        ]);
+        assert_eq!(
+            partial.config_json.get("has_mtp_draft").and_then(Json::as_bool),
+            Some(false)
+        );
+        assert!(!has_mtp_draft_weights(&ws_partial, "model", 2));
+
+        // 3. Real HF Qwen3.5 MTP weights (`mtp.pre_fc_norm_embedding.weight` + `mtp.fc.weight`,
+        //    aliased to `mtp.enorm.weight` + `mtp.eh_proj.weight`) -> `has_mtp_draft` stays `true`.
+        let (ws_hf_mtp, hf_mtp) = mount_with_tensors(&[
+            "model.language_model.embed_tokens.weight",
+            "model.language_model.layers.0.input_layernorm.weight",
+            "model.language_model.layers.1.input_layernorm.weight",
+            "lm_head.weight",
+            "mtp.pre_fc_norm_embedding.weight",
+            "mtp.fc.weight",
+        ]);
+        assert_eq!(
+            hf_mtp.config_json.get("has_mtp_draft").and_then(Json::as_bool),
+            Some(true)
+        );
+        assert!(has_mtp_draft_weights(&ws_hf_mtp, "model", 2));
+
+        // 4. GGUF NextN MTP weights at `blk.{retained}.nextn.{enorm,eh_proj}.weight` -> `has_mtp_draft` stays `true`.
+        let (ws_gguf_mtp, gguf_mtp) = mount_with_tensors(&[
+            "token_embd.weight",
+            "blk.0.attn_norm.weight",
+            "blk.1.attn_norm.weight",
+            "output.weight",
+            "blk.2.nextn.enorm.weight",
+            "blk.2.nextn.eh_proj.weight",
+        ]);
+        assert_eq!(gguf_mtp.retained_layers, 2);
+        assert_eq!(
+            gguf_mtp.config_json.get("has_mtp_draft").and_then(Json::as_bool),
+            Some(true)
+        );
+        assert!(has_mtp_draft_weights(&ws_gguf_mtp, "model", 2));
+        assert!(!has_mtp_draft_weights(&ws_gguf_mtp, "model", 3));
     }
 }
