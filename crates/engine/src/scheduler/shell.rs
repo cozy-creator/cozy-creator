@@ -63,6 +63,11 @@ pub(crate) struct GpuOccupancy {
     pub(crate) spawn_fault_reason: Option<String>,
     /// True when a failed spawn on this GPU is eligible for bounded-backoff demand recovery.
     pub(crate) spawn_retryable: bool,
+    /// True when the worker exited deterministically during startup/registration (`EndedBeforeStart`)
+    /// rather than experiencing lost GPU hardware or a transient OS spawn error (`cr-454`).
+    pub(crate) spawn_init_error: bool,
+    /// Retained startup stderr tail from a deterministic worker initialization failure (`cr-454`).
+    pub(crate) spawn_stderr_tail: Option<String>,
     pub(crate) busy: bool,
     pub(crate) job_id: Option<JobId>,
     pub(crate) root_key: Option<RootKey>,
@@ -638,7 +643,15 @@ const SPAWN_RETRY_BASE_MS: u64 = 250;
 const SPAWN_RETRY_MAX_MS: u64 = 8_000;
 /// Maximum consecutive retryable spawn attempts while queued jobs wait on backoff before failing them.
 const MAX_QUEUED_SPAWN_RETRIES: u32 = 2;
-struct SpawnFailureState { reason: String, next_incarnation: u64, consecutive_failures: u32, last_failed_at: Tick, retryable: bool }
+struct SpawnFailureState {
+    reason: String,
+    next_incarnation: u64,
+    consecutive_failures: u32,
+    last_failed_at: Tick,
+    retryable: bool,
+    init_error: bool,
+    stderr_tail: Option<String>,
+}
 impl SpawnFailureState {
     fn backoff_ms(&self) -> u64 { (SPAWN_RETRY_BASE_MS << self.consecutive_failures.saturating_sub(1).min(5)).min(SPAWN_RETRY_MAX_MS) }
 }
@@ -1370,8 +1383,15 @@ impl Reactor {
         let doomed: Vec<_> = self.pending_jobs.iter().filter(|(_, p)| (p.min_width as usize) > servable).map(|(id, p)| (*id, p.min_width)).collect();
         if doomed.is_empty() { return; }
         let detail: String = self.spawn_failures.iter().map(|(g, s)| format!("{g}: {}", s.reason)).collect::<Vec<_>>().join("; ");
+        let all_init_errors = !self.spawn_failures.is_empty()
+            && self.spawn_failures.values().all(|s| s.init_error);
         for (job_id, min_w) in doomed {
-            self.apply_event(CoreEvent::PlanFailed { job_id, reason: format!("no live GPU can serve width {min_w} (worker spawn failed: {detail})") });
+            let reason = if all_init_errors {
+                format!("worker initialization failed: {detail}")
+            } else {
+                format!("no live GPU can serve width {min_w} (worker spawn failed: {detail})")
+            };
+            self.apply_event(CoreEvent::PlanFailed { job_id, reason });
         }
     }
 
@@ -1850,11 +1870,22 @@ impl Reactor {
                         (false, false, None)
                     }
                 };
-                let (spawn_fault_reason, spawn_retryable) = if self.spawning_gpus.contains(&info.gpu) {
-                    (None, false)
-                } else {
-                    self.spawn_failures.get(&info.gpu).map_or((None, false), |sf| (Some(sf.reason.clone()), sf.retryable))
-                };
+                let (spawn_fault_reason, spawn_retryable, spawn_init_error, spawn_stderr_tail) =
+                    if self.spawning_gpus.contains(&info.gpu) {
+                        (None, false, false, None)
+                    } else {
+                        self.spawn_failures.get(&info.gpu).map_or(
+                            (None, false, false, None),
+                            |sf| {
+                                (
+                                    Some(sf.reason.clone()),
+                                    sf.retryable,
+                                    sf.init_error,
+                                    sf.stderr_tail.clone(),
+                                )
+                            },
+                        )
+                    };
                 let meta = job_id
                     .and_then(|jid| self.active_jobs.get(&jid))
                     .map(|a| &a.meta);
@@ -1877,6 +1908,8 @@ impl Reactor {
                     out_of_service,
                     spawn_fault_reason,
                     spawn_retryable,
+                    spawn_init_error,
+                    spawn_stderr_tail,
                     busy,
                     job_id,
                     root_key: meta.and_then(|m| m.root_key.clone()),
@@ -2391,12 +2424,25 @@ impl Reactor {
         }
     }
 
-    fn record_spawn_failure(&mut self, gpu: PhysicalGpuId, incarnation: u64, reason: String, retryable: bool) {
+    fn record_spawn_failure(
+        &mut self,
+        gpu: PhysicalGpuId,
+        incarnation: u64,
+        reason: String,
+        retryable: bool,
+        init_error: bool,
+        stderr_tail: Option<String>,
+    ) {
         let prev = self.spawn_failures.get(&gpu).map_or(0, |s| s.consecutive_failures);
         let consecutive_failures = prev.saturating_add(1);
         let state = SpawnFailureState {
-            reason: reason.clone(), next_incarnation: incarnation.saturating_add(1).max(1),
-            consecutive_failures, last_failed_at: self.now_tick(), retryable,
+            reason: reason.clone(),
+            next_incarnation: incarnation.saturating_add(1).max(1),
+            consecutive_failures,
+            last_failed_at: self.now_tick(),
+            retryable,
+            init_error,
+            stderr_tail,
         };
         let backoff_ms = state.backoff_ms();
         self.spawn_failures.insert(gpu.clone(), state);
@@ -2467,7 +2513,7 @@ impl Reactor {
                         gpu: gpu.clone(),
                         incarnation,
                     });
-                    self.record_spawn_failure(gpu, incarnation, reason, false);
+                    self.record_spawn_failure(gpu, incarnation, reason, false, true, None);
                     return;
                 }
                 let was_spawn_fault = self.spawn_failures.remove(&gpu).is_some();
@@ -2554,9 +2600,24 @@ impl Reactor {
                 }
             }
             Err(err) => {
-                let reason = format!("permanent worker spawn failed: {err}");
-                tracing::error!(%gpu, incarnation, "{reason}");
-                self.record_spawn_failure(gpu, incarnation, reason, true);
+                if let Some(ended) = err
+                    .get_ref()
+                    .and_then(|inner| inner.downcast_ref::<device_executor::EndedBeforeStart>())
+                {
+                    let deterministic = ended.is_deterministic_init_failure();
+                    let reason = if deterministic {
+                        format!("worker initialization failed: {ended}")
+                    } else {
+                        format!("permanent worker spawn failed: {ended}")
+                    };
+                    let stderr_tail = (!ended.stderr_tail.is_empty()).then(|| ended.stderr_tail.clone());
+                    tracing::error!(%gpu, incarnation, deterministic, stderr = ?stderr_tail, "{reason}");
+                    self.record_spawn_failure(gpu, incarnation, reason, !deterministic, deterministic, stderr_tail);
+                } else {
+                    let reason = format!("permanent worker spawn failed: {err}");
+                    tracing::error!(%gpu, incarnation, "{reason}");
+                    self.record_spawn_failure(gpu, incarnation, reason, true, false, None);
+                }
             }
         }
     }

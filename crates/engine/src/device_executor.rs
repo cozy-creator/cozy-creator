@@ -640,6 +640,14 @@ pub(crate) struct EndedBeforeStart {
     pub status: ExitStatus,
     pub stderr_tail: String,
 }
+impl EndedBeforeStart {
+    /// True only for a normal non-zero exit (panic, registration failure, broken environment).
+    /// Signal termination (`status.code().is_none()` on Unix, e.g. kernel OOM killer `SIGKILL`)
+    /// stays retryable so a transient kill never permanently takes a GPU out of service (`cr-454`).
+    pub(crate) fn is_deterministic_init_failure(&self) -> bool {
+        matches!(self.status.code(), Some(code) if code != 0)
+    }
+}
 impl std::fmt::Display for EndedBeforeStart {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let detail = self
@@ -1088,7 +1096,23 @@ impl DeviceExecutor {
         };
         end_channel_at_exit(executor.exact.try_clone()?, executor.stream.try_clone()?)?;
         let _ = executor.cancellation.line.set(executor.line());
-        let hello = executor.command(&Command::Hello, &mut Baseline)?;
+        let hello = match executor.command(&Command::Hello, &mut Baseline) {
+            Ok(hello) => hello,
+            Err(err) => {
+                if channel_lost(&err) || executor.exact.ended() {
+                    // Reap the exiting child and retain its `stderr.log` so startup panics after
+                    // socket connect still surface as deterministic `EndedBeforeStart` instead of
+                    // bare `Connection reset by peer` (`cr-454`).
+                    let status = unready.ended().unwrap_or_else(|_| exit_status(1));
+                    let stderr_tail = tail(&executor.root.join("stderr.log"));
+                    return Err(io::Error::other(EndedBeforeStart {
+                        status,
+                        stderr_tail,
+                    }));
+                }
+                return Err(err);
+            }
+        };
         let (mismatched, unreported) = config.seal.mismatches(&hello.hello.sealed);
         if !unreported.is_empty() {
             tracing::warn!("executor {pid} (Runtime {}) does not report sealed names {unreported:?}: it is older than this machine", hello.hello.runtime_version);

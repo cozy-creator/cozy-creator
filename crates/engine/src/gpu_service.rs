@@ -4436,6 +4436,45 @@ impl Pool {
         }
     }
 
+    /// When `width` GPUs cannot be served specifically because permanent worker initialization
+    /// exited deterministically (e.g. static package/registry startup panic), return
+    /// `(human_message, retained_stderr_tail)` so callers fail immediately with
+    /// `"worker_init_failed"` instead of misclassifying as lost GPU hardware (`gpu_lost`) and
+    /// retrying 3× (`cr-454`).
+    pub(crate) fn worker_init_failure(&self, width: usize) -> Option<(String, String)> {
+        let occ = self.scheduler.gpu_occupancy();
+        let mut healthy = 0usize;
+        let mut init_errors: Vec<(String, Option<String>)> = Vec::new();
+        let hw_out = self.out_of_service();
+        for o in &occ {
+            let d = o.ordinal as usize;
+            if o.spawn_init_error && !hw_out.contains_key(&d) {
+                let reason = o
+                    .spawn_fault_reason
+                    .clone()
+                    .unwrap_or_else(|| "worker initialization failed".to_owned());
+                init_errors.push((format!("GPU {}: {reason}", self.index(d)), o.spawn_stderr_tail.clone()));
+            } else if !o.out_of_service && !hw_out.contains_key(&d) {
+                healthy += 1;
+            }
+        }
+        if init_errors.is_empty() || width <= healthy {
+            return None;
+        }
+        let why = init_errors
+            .iter()
+            .map(|(m, _)| m.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
+        let stderr_tail = init_errors
+            .into_iter()
+            .filter_map(|(_, tail)| tail)
+            .filter(|t| !t.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n---\n");
+        Some((format!("Model worker failed to initialize ({why})."), stderr_tail))
+    }
+
     /// Check whether `width` GPUs are servable; retry transient spawn failures once after backoff (`P1-7`).
     fn unservable_after_demand_recovery(&self, width: usize) -> Option<String> {
         let why = self.unservable(None, width)?;
@@ -4459,6 +4498,11 @@ impl Pool {
     ) -> io::Result<Option<JobId>> {
         plan.bind_native_executor(held.record.native_executor.as_ref())?;
         if record.invocation.parent.is_empty() && record.invocation.gpus > 0 {
+            if let Some((why, stderr_tail)) = self.worker_init_failure(record.invocation.gpus as usize) {
+                keep_lifecycle_triage(engine, &record.id, 0, "worker_init_failed", &why, &stderr_tail, &why);
+                engine.fail_unstarted(&record.id, "worker_init_failed", why)?;
+                return Ok(None);
+            }
             if let Some(why) = self.unservable_after_demand_recovery(record.invocation.gpus as usize) {
                 engine.fail_unstarted(&record.id, "gpu_lost", why)?;
                 return Ok(None);
@@ -4469,6 +4513,11 @@ impl Pool {
             }
         }
         let min_width = spec.allowed_widths.iter().copied().min().unwrap_or(1) as usize;
+        if let Some((why, stderr_tail)) = self.worker_init_failure(min_width) {
+            keep_lifecycle_triage(engine, &record.id, 0, "worker_init_failed", &why, &stderr_tail, &why);
+            engine.fail_unstarted(&record.id, "worker_init_failed", why)?;
+            return Ok(None);
+        }
         if let Some(why) = self.unservable_after_demand_recovery(min_width) {
             engine.fail_unstarted(&record.id, "gpu_lost", why)?;
             return Ok(None);
@@ -4546,7 +4595,22 @@ impl Pool {
                             .get(&run_id)
                             .is_ok_and(|rec| !rec.state.terminal() && rec.cancel_actor.is_none())
                         {
-                            let code = if reason.contains("no live GPU") {
+                            let code = if reason.contains("worker initialization failed") {
+                                let stderr_tail = pool
+                                    .worker_init_failure(1)
+                                    .map(|(_, t)| t)
+                                    .unwrap_or_default();
+                                keep_lifecycle_triage(
+                                    &engine_cb,
+                                    &run_id,
+                                    0,
+                                    "worker_init_failed",
+                                    &reason,
+                                    &stderr_tail,
+                                    &reason,
+                                );
+                                "worker_init_failed"
+                            } else if reason.contains("no live GPU") {
                                 "gpu_lost"
                             } else if reason.contains("insufficient host RAM") {
                                 "insufficient_host_ram"
@@ -9875,6 +9939,152 @@ if __name__ == "__main__":
         assert!(cmds.iter().any(|c| matches!(c, crate::scheduler::types::Command::MintNcclUniqueId { gang_gpus, .. } if gang_gpus.len() == 2)));
         pool.stop().expect("stop pool");
         drop((child, standalone_child));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cr454_deterministic_worker_init_panic_fails_as_worker_init_failed_with_stderr_without_retry() {
+        use crate::scheduler::shell::{SpawnedWorker, WorkerSpawner};
+        use std::{os::unix::process::ExitStatusExt, sync::atomic::{AtomicU64, AtomicUsize}};
+
+        const PANIC_STDERR: &str = "thread 'main' panicked at crates/cozy-runtime/src/plugin_host.rs:125:14:\nbuilt-in qwen_lm EntrypointPackage registration must never collide: describe/dispatch mismatch";
+        struct InitPanicSpawner {
+            inc: AtomicU64,
+            spawns: Arc<AtomicUsize>,
+        }
+        impl WorkerSpawner for InitPanicSpawner {
+            fn next_incarnation(&self, _: &PhysicalGpuId, min: u64) -> io::Result<u64> {
+                Ok(self.inc.fetch_add(1, Ordering::AcqRel).saturating_add(1).max(min))
+            }
+            fn spawn_worker(&self, _: &PhysicalGpuId, _: u32, _: u64, _: bool) -> io::Result<Option<SpawnedWorker>> {
+                self.spawns.fetch_add(1, Ordering::AcqRel);
+                Err(io::Error::other(device_executor::EndedBeforeStart {
+                    status: std::process::ExitStatus::from_raw(101 << 8),
+                    stderr_tail: PANIC_STDERR.to_owned(),
+                }))
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::storage::open(&dir.path().join("store")).expect("store");
+        let mut cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0" })).unwrap();
+        cfg.inventory = vec![crate::machine::receipt::Gpu {
+            device_index: 0, device_name: "Mock GPU 0".into(), device_uuid: "GPU-init-0".into(),
+            driver_version: "570.0".into(), memory_bytes: 24 << 30, pci_bus_id: "0000:01:00.0".into(), compute_cap: "8.9".into(), memory_class: "discrete".into(),
+        }];
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let spawner = Arc::new(InitPanicSpawner { inc: AtomicU64::new(0), spawns: Arc::clone(&spawns) });
+        let pool = Pool::new_with_spawner(&dir.path().join("pool"), cfg, store.clone(), Some(spawner as Arc<dyn WorkerSpawner>)).expect("pool");
+        let engine = Engine::open(&dir.path().join("exec"), store.clone()).expect("engine");
+        let bin = dir.path().join("stub-runtime");
+        fs::write(&bin, b"stub").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let gens_dir = dir.path().join("gens");
+        let iface = serde_json::json!({"format": "cozy.package.interface/1", "application": "demo:app", "entrypoints": [{"name": "ask", "models": []}]});
+        crate::published::publish_native_generation(&gens_dir, "44444444444444444444444444444444", "_/demo", "0.30.0", &iface, "sha256:demo", &crate::native_executor::NativeExecutor::StrassenMultiCall(bin)).unwrap();
+        let catalog = crate::catalog::Catalog::new(&gens_dir).unwrap();
+        let held = catalog.resolve("44444444444444444444444444444444").unwrap();
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(4);
+        while Instant::now() < deadline && pool.worker_init_failure(1).is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(pool.worker_init_failure(1).is_some(), "expected worker_init_failure after EndedBeforeStart");
+        assert!(!pool.scheduler().gpu_occupancy()[0].spawn_retryable, "deterministic init panic must not be retryable");
+
+        let rec = engine.accept_runs("u", vec![crate::journal::Accepting {
+            id: "run-init-panic", digest: "sha256:run-init-panic",
+            invocation: crate::journal::Invocation { package: "_/demo".into(), entrypoint: "ask".into(), gpus: 1, ..Default::default() },
+            objects: &[], spec: b"{}",
+        }], false).unwrap().into_iter().next().unwrap().unwrap().0;
+        let mut plan = Plan { id: "p-init".into(), construction: "c-init".into(), executor: String::new(), executor_binary: None, installation: "m".into(), generation: held.record.identity.clone(), entrypoint: "ask".into(), slots: vec![], sources: vec![], unbound: BTreeMap::new(), degree: 1 };
+        plan.bind_native_executor(held.record.native_executor.as_ref()).unwrap();
+        let rec = engine.bind_prepared(&rec.id, rec.invocation.clone(), &plan.id, Default::default(), None).unwrap();
+        let spec = pool.build_job_spec(&engine, &rec, &held, &plan);
+        let submitted = pool.submit_gpu_run(&engine, &rec, catalog.resolve("44444444444444444444444444444444").unwrap(), plan, spec, None).unwrap();
+        assert!(submitted.is_none(), "deterministic init failure must fail immediately on submit");
+
+        let failed = engine.get(&rec.id).unwrap();
+        assert_eq!(failed.state, State::Failed);
+        let fj: serde_json::Value = serde_json::from_str(failed.failure.as_deref().expect("failure")).unwrap();
+        assert_eq!(fj["code"].as_str(), Some("worker_init_failed"), "must NOT be misclassified as gpu_lost: {fj}");
+        assert!(fj["message"].as_str().is_some_and(|m| m.contains("plugin_host.rs:125")), "expected panic line in failure message: {fj}");
+        assert_eq!(spawns.load(Ordering::Acquire), 1, "deterministic init panic must NOT retry spawning");
+
+        let (_, triage_bytes) = engine
+            .triage(&failed.id)
+            .expect("read triage")
+            .expect("lifecycle triage recorded");
+        let triage_json: serde_json::Value = serde_json::from_slice(&triage_bytes).unwrap();
+        assert!(
+            triage_json["executor"]["stderr_tail"].as_str().is_some_and(|s| s.contains("describe/dispatch mismatch")),
+            "expected full panic stderr retained in triage: {triage_json}"
+        );
+        pool.stop().expect("stop pool");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cr454_signal_killed_worker_before_start_stays_retryable_and_recovers() {
+        use crate::scheduler::shell::{SpawnedWorker, WorkerSpawner};
+        use std::{os::unix::process::ExitStatusExt, sync::atomic::{AtomicU64, AtomicUsize}};
+
+        struct SigkillThenOkSpawner {
+            inc: AtomicU64,
+            spawns: Arc<AtomicUsize>,
+        }
+        impl WorkerSpawner for SigkillThenOkSpawner {
+            fn next_incarnation(&self, _: &PhysicalGpuId, min: u64) -> io::Result<u64> {
+                Ok(self.inc.fetch_add(1, Ordering::AcqRel).saturating_add(1).max(min))
+            }
+            fn spawn_worker(&self, _: &PhysicalGpuId, _: u32, _: u64, _: bool) -> io::Result<Option<SpawnedWorker>> {
+                let n = self.spawns.fetch_add(1, Ordering::AcqRel);
+                if n == 0 {
+                    // Wait status `9` = killed by SIGKILL (no normal exit code -> `status.code().is_none()`).
+                    Err(io::Error::other(device_executor::EndedBeforeStart {
+                        status: std::process::ExitStatus::from_raw(9),
+                        stderr_tail: String::new(),
+                    }))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::storage::open(&dir.path().join("store")).expect("store");
+        let mut cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0" })).unwrap();
+        cfg.inventory = vec![crate::machine::receipt::Gpu {
+            device_index: 0, device_name: "Mock GPU 0".into(), device_uuid: "GPU-sig-0".into(),
+            driver_version: "570.0".into(), memory_bytes: 24 << 30, pci_bus_id: "0000:01:00.0".into(), compute_cap: "8.9".into(), memory_class: "discrete".into(),
+        }];
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let spawner = Arc::new(SigkillThenOkSpawner { inc: AtomicU64::new(0), spawns: Arc::clone(&spawns) });
+        let pool = Pool::new_with_spawner(&dir.path().join("pool"), cfg, store, Some(spawner as Arc<dyn WorkerSpawner>)).expect("pool");
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(4);
+        while Instant::now() < deadline
+            && !pool.scheduler().gpu_occupancy().first().is_some_and(|o| o.out_of_service && o.spawn_retryable)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let occ = &pool.scheduler().gpu_occupancy()[0];
+        assert!(occ.out_of_service && occ.spawn_retryable, "signal death (SIGKILL) before Hello must stay retryable: {occ:?}");
+        assert!(!occ.spawn_init_error, "signal death must NOT be marked deterministic init error: {occ:?}");
+        assert!(pool.worker_init_failure(1).is_none(), "signal death must NOT report worker_init_failed");
+
+        // Trigger recovery after transient SIGKILL -> second spawn succeeds and restores GPU!
+        let deadline = Instant::now() + std::time::Duration::from_secs(4);
+        while Instant::now() < deadline
+            && pool.scheduler().gpu_occupancy().first().is_some_and(|o| o.out_of_service)
+        {
+            let _ = pool.scheduler().try_respawn_failed_workers();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let recovered = &pool.scheduler().gpu_occupancy()[0];
+        assert!(!recovered.out_of_service, "GPU must recover after signal death respawn: {recovered:?}");
+        assert!(spawns.load(Ordering::Acquire) >= 2, "expected retry spawn after SIGKILL");
+        pool.stop().expect("stop pool");
     }
 
 }

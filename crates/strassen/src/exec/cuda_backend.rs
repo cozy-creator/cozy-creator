@@ -1019,6 +1019,9 @@ pub struct LiveExecBackend {
     pub inject_oom_once_at_node: Option<NodeId>,
     /// Optional one-shot unplanned-allocation injection (negative control).
     pub inject_unplanned_alloc_at_node: Option<NodeId>,
+    /// Handle IDs of active `ExecInput::DeviceDirect` inputs for the current graph step so
+    /// `enforce_persistent_host_ram_tier` never evicts an in-place mutated state buffer mid-step.
+    active_direct_input_ids: BTreeSet<u64>,
     /// Retain non-required pinned weights & high-water arena across multi-stage plans on the same
     /// session (e.g. `forward_prefix` -> `forward_step` -> `vae_decode`) whenever VRAM budget fits.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
@@ -1083,6 +1086,7 @@ impl LiveExecBackend {
             cost_tracker: RunCostTracker::default(),
             inject_oom_once_at_node: None,
             inject_unplanned_alloc_at_node: None,
+            active_direct_input_ids: BTreeSet::new(),
             retain_pinned_within_budget: false,
             engine,
         }
@@ -1323,7 +1327,11 @@ impl LiveExecBackend {
         }
         let candidates = self
             .tensor_store
-            .evict_lru_to_host_ram_candidates(tier_plan.bytes_to_move_to_host_ram, protected_ids);
+            .evict_lru_to_host_ram_candidates_excluding(
+                tier_plan.bytes_to_move_to_host_ram,
+                protected_ids,
+                &self.active_direct_input_ids,
+            );
         for handle in candidates {
             #[cfg(feature = "cuda")]
             let moved = if self.engine.is_cuda() {
@@ -1472,6 +1480,37 @@ impl LiveExecBackend {
             return self.tensor_store.restore_undo_region_cuda(cuda, undo);
         }
         self.tensor_store.restore_undo_region_cpu(undo)
+    }
+
+    /// Initialize an unpublished destination tensor from `src` at `axis_starts` with validated
+    /// bounds, supporting all `CudaDevice`/`HostRamTier`/`CpuResident` combinations and zero undo
+    /// allocation (`cr-454`).
+    pub fn write_slice_unpublished(
+        &mut self,
+        dst: &DeviceTensorId,
+        src: &DeviceTensorId,
+        axis_starts: &[usize],
+        max_unaliased_refs: usize,
+    ) -> Result<(), ExecError> {
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda() {
+            let exec_engine = Arc::clone(&self.engine);
+            let cuda = exec_engine
+                .cuda_inner()
+                .map_err(|e| map_strassen_err("write_slice_unpublished", src.byte_len(), e))?;
+            cuda.bind_thread_context()
+                .map_err(|e| map_strassen_err("write_slice_unpublished_ctx", 0, e))?;
+            let _exec_guard = cuda.lock_exec_stream();
+            return self.tensor_store.write_slice_unpublished_cuda(
+                cuda,
+                dst,
+                src,
+                axis_starts,
+                max_unaliased_refs,
+            );
+        }
+        self.tensor_store
+            .write_slice_unpublished_cpu(dst, src, axis_starts, max_unaliased_refs)
     }
 
     pub fn copy_device_bytes(
@@ -2530,8 +2569,17 @@ impl LiveExecBackend {
         };
         self.validate_bound_inputs(graph, plan, inputs)?;
         self.begin_run_telemetry();
-        self.prepare(graph, plan)?;
-        self.prepare_device_outputs(graph, plan, output_bindings)?;
+        self.active_direct_input_ids.clear();
+        for inp in inputs.values() {
+            if let ExecInput::DeviceDirect(handle) = inp {
+                self.active_direct_input_ids.insert(handle.id());
+            }
+        }
+        let prep_res = self
+            .prepare(graph, plan)
+            .and_then(|()| self.prepare_device_outputs(graph, plan, output_bindings));
+        self.active_direct_input_ids.clear();
+        prep_res?;
 
         // Sample Ready baseline BEFORE any input copy so the witness covers inputs -> export (`review-5400-exec` S4).
         let allocs_before = self.allocations_since_ready();
@@ -2883,8 +2931,17 @@ impl LiveExecBackend {
         self.validate_bound_inputs(graph, plan, inputs)?;
         self.begin_run_telemetry();
         let t_prep = Instant::now();
-        self.prepare(graph, plan)?;
-        self.prepare_device_outputs(graph, plan, output_bindings)?;
+        self.active_direct_input_ids.clear();
+        for inp in inputs.values() {
+            if let ExecInput::DeviceDirect(handle) = inp {
+                self.active_direct_input_ids.insert(handle.id());
+            }
+        }
+        let prep_res = self
+            .prepare(graph, plan)
+            .and_then(|()| self.prepare_device_outputs(graph, plan, output_bindings));
+        self.active_direct_input_ids.clear();
+        prep_res?;
         let prepare_ms = t_prep.elapsed().as_secs_f64() * 1000.0;
         let cap_before = self.stats.cuda_graphlet_captures;
         let rep_before = self.stats.cuda_graphlet_replays;
@@ -5586,6 +5643,17 @@ impl LiveExecBackend {
                 .map_err(|e| map_strassen_err(&node.name, 0, e))?
                 + layout.dst_f32_off
         };
+
+        // `strassen_ggml_mmvq` rejects dense (`ids == nullptr`) SwiGLU fusion for `ncols_dst != 1`
+        // (`ggml_cuda_bridge.cu:1464`); Pass F3 admits only `m == 1` here (`m > 8` uses MMQ above).
+        if m != 1 {
+            return Err(ExecError::Backend {
+                context: node.name.clone(),
+                detail: format!(
+                    "fused dense GGML MMVQ SwiGLU requires M == 1 (got M = {m}); multi-row M = 2..=8 must run unfused"
+                ),
+            });
+        }
 
         let launch = GgmlMmvqLaunch {
             vx: up_w_ptr,
@@ -30567,5 +30635,444 @@ mod cr444_runtime_safety_tests {
         eprintln!(
             "[pass] Klein BF16 sliced sibling-linear CUDA output matched unfused CPU reference (max_abs_diff={max_abs_diff:.5})"
         );
+    }
+
+    /// `cr-454` Blocker #4: live CUDA test verifying dense Q8_0 `SiluMul(Linear(gate, x),
+    /// Linear(up, x))` succeeds and matches F32 reference for EVERY width `M = 1..=8` (fused MMVQ
+    /// at `M = 1`, unfused MMVQ at `M = 2..=8`) plus `M = 9` and `M = 16` (fused MMQ).
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cr454_cuda_dense_ggml_swiglu_widths_1_to_8_and_mmq() {
+        let _cuda_guard = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(engine) = Engine::cuda(crate::EngineConfig::default()) else {
+            eprintln!("[skip] cr454_cuda_dense_ggml_swiglu_widths_1_to_8_and_mmq: no CUDA GPU");
+            return;
+        };
+        const K: usize = 256;
+        const N: usize = 128;
+
+        // Exact IEEE-754 binary16 power-of-two scales (bit-exact without external half crate).
+        const F16_SCALES: [(u16, f32); 4] = [
+            (0x2000, 0.007_812_5), // 2^-7
+            (0x2400, 0.015_625),   // 2^-6
+            (0x2800, 0.031_25),    // 2^-5
+            (0x2600, 0.023_437_5), // 1.5 * 2^-6
+        ];
+
+        let make_q8_0_matrix = |seed: usize| -> (Vec<u8>, Vec<f32>) {
+            let mut raw = Vec::with_capacity(N * (K / 32) * 34);
+            let mut deq = vec![0.0_f32; N * K];
+            for r in 0..N {
+                for b in 0..(K / 32) {
+                    let (d_bits, d_val) = F16_SCALES[(r + b + seed) % F16_SCALES.len()];
+                    raw.extend_from_slice(&d_bits.to_le_bytes());
+                    for j in 0..32 {
+                        let q = (((r * 13 + b * 7 + j * 5 + seed * 11) % 31) as i32 - 15) as i8;
+                        raw.push(q as u8);
+                        deq[r * K + b * 32 + j] = (q as f32) * d_val;
+                    }
+                }
+            }
+            (raw, deq)
+        };
+
+        let (gate_raw, gate_f32) = make_q8_0_matrix(1);
+        let (up_raw, up_f32) = make_q8_0_matrix(2);
+
+        let store = Arc::new(CheckpointWeightStore::new());
+        store
+            .insert_bytes("model", "ffn_gate.weight", vec![N, K], WeightEncoding::GgmlQ8_0, gate_raw)
+            .unwrap();
+        store
+            .insert_bytes("model", "ffn_up.weight", vec![N, K], WeightEncoding::GgmlQ8_0, up_raw)
+            .unwrap();
+
+        let mut be = LiveExecBackend::with_config(
+            Arc::clone(&engine),
+            LiveBackendConfig {
+                enable_cuda_graphs: false,
+                ..LiveBackendConfig::default()
+            },
+        );
+        be.bind_weight_source(Arc::clone(&store) as Arc<dyn WeightByteSource>);
+        let budget = HardwareBudget {
+            usable_vram_bytes: 512 * 1024 * 1024,
+            vram_cap_bytes: Some(512 * 1024 * 1024),
+            pcie_h2d_gbps: 20.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+
+        for m in [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 16] {
+            let x_desc = TensorDesc::contiguous(vec![m, K], DType::Bf16);
+            let graph = Net::record(&[("x", x_desc)], store.as_ref(), |net, xs| {
+                let g = net.linear("ffn_gate", xs[0], N)?;
+                let u = net.linear("ffn_up", xs[0], N)?;
+                net.silu_mul(g, u)
+            })
+            .expect("valid swiglu graph");
+            let plan = compile_plan_for(&graph, &be, &budget)
+                .expect("plan compiles")
+                .plans
+                .remove(0);
+
+            let mut x_f32 = vec![0.0_f32; m * K];
+            let mut x_bytes = Vec::with_capacity(m * K * 2);
+            for row in 0..m {
+                for col in 0..K {
+                    let v = (((row * 29 + col * 7) % 41) as f32 - 20.0) * 0.05;
+                    let bits = f32_to_bf16_bits(v);
+                    x_f32[row * K + col] = bf16_bits_to_f32(bits);
+                    x_bytes.extend_from_slice(&bits.to_le_bytes());
+                }
+            }
+            let inputs = BTreeMap::from([(graph.inputs[0], x_bytes)]);
+            let out = be
+                .execute_plan_with_graph_capture(&graph, &plan, &inputs)
+                .unwrap_or_else(|e| panic!("dense Q8_0 SwiGLU failed at M={m}: {e}"));
+            let y_raw = &out.outputs[&graph.outputs[0]];
+            assert_eq!(y_raw.len(), m * N * 2);
+
+            let mut max_abs = 0.0_f32;
+            let mut dot = 0.0_f64;
+            let mut norm_got = 0.0_f64;
+            let mut norm_ref = 0.0_f64;
+            for row in 0..m {
+                for col in 0..N {
+                    let mut g_acc = 0.0_f32;
+                    let mut u_acc = 0.0_f32;
+                    for kk in 0..K {
+                        let xv = x_f32[row * K + kk];
+                        g_acc += xv * gate_f32[col * K + kk];
+                        u_acc += xv * up_f32[col * K + kk];
+                    }
+                    let silu_g = g_acc / (1.0 + (-g_acc).exp());
+                    let ref_y = silu_g * u_acc;
+                    let idx = (row * N + col) * 2;
+                    let got_y = bf16_bits_to_f32(u16::from_le_bytes([y_raw[idx], y_raw[idx + 1]]));
+                    max_abs = max_abs.max((got_y - ref_y).abs());
+                    dot += (got_y as f64) * (ref_y as f64);
+                    norm_got += (got_y as f64) * (got_y as f64);
+                    norm_ref += (ref_y as f64) * (ref_y as f64);
+                }
+            }
+            let cosine = if norm_got > 0.0 && norm_ref > 0.0 {
+                dot / (norm_got.sqrt() * norm_ref.sqrt())
+            } else {
+                1.0
+            };
+            eprintln!("  [swiglu M={m:2}] max_abs={max_abs:.6} cosine={cosine:.6}");
+            assert!(
+                max_abs < 0.25 && cosine > 0.999,
+                "dense Q8_0 SwiGLU M={m} exceeded numerical tolerance: max_abs={max_abs} cosine={cosine}"
+            );
+        }
+        eprintln!("[pass] dense Q8_0 SwiGLU widths 1..=8 + 9/16 verified on live CUDA");
+    }
+
+    /// `cr-454` Blocker #1 regression guard: a Qwen3.5-style Q8_0 block (zero-center RMSNorm ->
+    /// sibling Q8_0 projections + residual -> zero-center RMSNorm -> Q8_0 SwiGLU + down + residual
+    /// -> final zero-center RMSNorm -> Q8_0 LM head) split into a prefix chunk followed by a short
+    /// `M = 2..=8` suffix chunk MUST produce the exact same last-row argmax token and tight logit
+    /// parity as prefilling the exact same sequence in one single chunk (`M = 16`).
+    ///
+    /// This directly exercises the `#5424` failure modes that produced `0/4` wrong first tokens
+    /// (`!` / `, blue` / `特`) on Qwen3.5-9B Q8_0: `cached_ggml_q8_1` scratch reuse across MMQ
+    /// (`M >= 9`) -> MMVQ (`M = 2..8`), zero-center RMSNorm on `f32_val_ptrs`, and dense SwiGLU
+    /// `M = 2..8` handling.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cr454_cuda_m2_to_8_suffix_matches_single_chunk_prefill() {
+        let _cuda_guard = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(engine) = Engine::cuda(crate::EngineConfig::default()) else {
+            eprintln!("[skip] cr454_cuda_m2_to_8_suffix_matches_single_chunk_prefill: no CUDA GPU");
+            return;
+        };
+        const TOTAL_M: usize = 16;
+        const D: usize = 256;
+        const FFN: usize = 256;
+        const VOCAB: usize = 128;
+
+        const F16_SCALES: [(u16, f32); 4] = [
+            (0x2000, 0.007_812_5),
+            (0x2400, 0.015_625),
+            (0x2800, 0.031_25),
+            (0x2600, 0.023_437_5),
+        ];
+        let make_q8 = |rows: usize, cols: usize, seed: usize| -> Vec<u8> {
+            let mut raw = Vec::with_capacity(rows * (cols / 32) * 34);
+            for r in 0..rows {
+                for b in 0..(cols / 32) {
+                    let (d_bits, _) = F16_SCALES[(r + b + seed) % F16_SCALES.len()];
+                    raw.extend_from_slice(&d_bits.to_le_bytes());
+                    for j in 0..32 {
+                        let q = (((r * 17 + b * 11 + j * 5 + seed * 13) % 31) as i32 - 15) as i8;
+                        raw.push(q as u8);
+                    }
+                }
+            }
+            raw
+        };
+        let make_bf16_norm = |dim: usize, seed: usize| -> Vec<u8> {
+            let mut raw = Vec::with_capacity(dim * 2);
+            for i in 0..dim {
+                let v = (((i * 7 + seed * 3) % 19) as f32 - 9.0) * 0.03;
+                raw.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+            }
+            raw
+        };
+
+        let store = Arc::new(CheckpointWeightStore::new());
+        store.insert_bytes("model", "norm1.weight", vec![D], WeightEncoding::Bf16, make_bf16_norm(D, 1)).unwrap();
+        store.insert_bytes("model", "proj_a.weight", vec![D, D], WeightEncoding::GgmlQ8_0, make_q8(D, D, 1)).unwrap();
+        store.insert_bytes("model", "proj_b.weight", vec![D, D], WeightEncoding::GgmlQ8_0, make_q8(D, D, 2)).unwrap();
+        store.insert_bytes("model", "norm2.weight", vec![D], WeightEncoding::Bf16, make_bf16_norm(D, 2)).unwrap();
+        store.insert_bytes("model", "ffn_gate.weight", vec![FFN, D], WeightEncoding::GgmlQ8_0, make_q8(FFN, D, 3)).unwrap();
+        store.insert_bytes("model", "ffn_up.weight", vec![FFN, D], WeightEncoding::GgmlQ8_0, make_q8(FFN, D, 4)).unwrap();
+        store.insert_bytes("model", "ffn_down.weight", vec![D, FFN], WeightEncoding::GgmlQ8_0, make_q8(D, FFN, 5)).unwrap();
+        store.insert_bytes("model", "final_norm.weight", vec![D], WeightEncoding::Bf16, make_bf16_norm(D, 3)).unwrap();
+        store.insert_bytes("model", "lm_head.weight", vec![VOCAB, D], WeightEncoding::GgmlQ8_0, make_q8(VOCAB, D, 6)).unwrap();
+
+        let mut be = LiveExecBackend::with_config(
+            Arc::clone(&engine),
+            LiveBackendConfig {
+                enable_cuda_graphs: false,
+                ..LiveBackendConfig::default()
+            },
+        );
+        be.bind_weight_source(Arc::clone(&store) as Arc<dyn WeightByteSource>);
+        let budget = HardwareBudget {
+            usable_vram_bytes: 512 * 1024 * 1024,
+            vram_cap_bytes: Some(512 * 1024 * 1024),
+            pcie_h2d_gbps: 20.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+
+        let record_block = |m: usize| {
+            let x_desc = TensorDesc::contiguous(vec![m, D], DType::Bf16);
+            Net::record(&[("x", x_desc)], store.as_ref(), |net, xs| {
+                let x = xs[0];
+                let n1 = net.rms_norm_zero_centered("norm1", x, 1e-6)?;
+                let pa = net.linear("proj_a", n1, D)?;
+                let pb = net.linear("proj_b", n1, D)?;
+                let h1 = net.add(x, net.add(pa, pb)?)?;
+                let n2 = net.rms_norm_zero_centered("norm2", h1, 1e-6)?;
+                let g = net.linear("ffn_gate", n2, FFN)?;
+                let u = net.linear("ffn_up", n2, FFN)?;
+                let act = net.silu_mul(g, u)?;
+                let down = net.linear("ffn_down", act, D)?;
+                let h2 = net.add(h1, down)?;
+                let nf = net.rms_norm_zero_centered("final_norm", h2, 1e-6)?;
+                net.linear("lm_head", nf, VOCAB)
+            })
+            .expect("valid Qwen3.5-style Q8_0 block graph")
+        };
+
+        let mut full_x = Vec::with_capacity(TOTAL_M * D * 2);
+        for row in 0..TOTAL_M {
+            for col in 0..D {
+                let v = (((row * 31 + col * 11 + 3) % 47) as f32 - 23.0) * 0.04;
+                full_x.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+            }
+        }
+        let decode_last_row = |raw: &[u8], rows: usize| -> Vec<f32> {
+            assert_eq!(raw.len(), rows * VOCAB * 2);
+            let start = (rows - 1) * VOCAB * 2;
+            (0..VOCAB)
+                .map(|c| {
+                    let i = start + c * 2;
+                    bf16_bits_to_f32(u16::from_le_bytes([raw[i], raw[i + 1]]))
+                })
+                .collect()
+        };
+        let argmax = |v: &[f32]| -> usize {
+            v.iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                .map(|(i, _)| i)
+                .unwrap()
+        };
+
+        // Reference: single-chunk prefill of all `TOTAL_M = 16` rows.
+        let ref_graph = record_block(TOTAL_M);
+        let ref_plan = compile_plan_for(&ref_graph, &be, &budget).unwrap().plans.remove(0);
+        let ref_out = be
+            .execute_plan_with_graph_capture(&ref_graph, &ref_plan, &BTreeMap::from([(ref_graph.inputs[0], full_x.clone())]))
+            .expect("single-chunk prefill must succeed");
+        let ref_logits = decode_last_row(&ref_out.outputs[&ref_graph.outputs[0]], TOTAL_M);
+        let ref_tok = argmax(&ref_logits);
+
+        // Split prefill: prefix `TOTAL_M - suffix_m` followed by short suffix `suffix_m in 2..=8`.
+        for suffix_m in 2usize..=8 {
+            let prefix_m = TOTAL_M - suffix_m;
+            let pre_graph = record_block(prefix_m);
+            let pre_plan = compile_plan_for(&pre_graph, &be, &budget).unwrap().plans.remove(0);
+            let pre_bytes = full_x[..prefix_m * D * 2].to_vec();
+            let _ = be
+                .execute_plan_with_graph_capture(&pre_graph, &pre_plan, &BTreeMap::from([(pre_graph.inputs[0], pre_bytes)]))
+                .unwrap_or_else(|e| panic!("prefix chunk M={prefix_m} failed: {e}"));
+
+            let suf_graph = record_block(suffix_m);
+            let suf_plan = compile_plan_for(&suf_graph, &be, &budget).unwrap().plans.remove(0);
+            let suf_bytes = full_x[prefix_m * D * 2..].to_vec();
+            let suf_out = be
+                .execute_plan_with_graph_capture(&suf_graph, &suf_plan, &BTreeMap::from([(suf_graph.inputs[0], suf_bytes)]))
+                .unwrap_or_else(|e| panic!("suffix chunk M={suffix_m} failed: {e}"));
+            let suf_logits = decode_last_row(&suf_out.outputs[&suf_graph.outputs[0]], suffix_m);
+            let suf_tok = argmax(&suf_logits);
+
+            let mut max_abs = 0.0_f32;
+            let (mut dot, mut na, mut nb) = (0.0_f64, 0.0_f64, 0.0_f64);
+            for (a, b) in ref_logits.iter().zip(suf_logits.iter()) {
+                max_abs = max_abs.max((a - b).abs());
+                dot += (*a as f64) * (*b as f64);
+                na += (*a as f64) * (*a as f64);
+                nb += (*b as f64) * (*b as f64);
+            }
+            let cosine = if na > 0.0 && nb > 0.0 { dot / (na.sqrt() * nb.sqrt()) } else { 1.0 };
+            eprintln!("  [chunked prefix={prefix_m:2} + suffix={suffix_m}] ref_tok={ref_tok} suf_tok={suf_tok} max_abs={max_abs:.6} cosine={cosine:.6}");
+            assert_eq!(
+                suf_tok, ref_tok,
+                "M={suffix_m} suffix chunk diverged on argmax first token vs single-chunk M={TOTAL_M} prefill"
+            );
+            assert!(
+                max_abs < 0.5 && cosine > 0.999,
+                "M={suffix_m} suffix logits drifted vs single-chunk prefill: max_abs={max_abs} cosine={cosine}"
+            );
+        }
+        eprintln!("[pass] M=2..=8 suffix chunk matches single-chunk prefill argmax + logits on live CUDA");
+    }
+
+    /// `cr-454` Blocker #2: verify unpublished KV copy + transactional in-place slice writes
+    /// succeed across all `CudaDevice` / `HostRamTier` combinations under tight VRAM caps, report
+    /// explicit aliasing vs backing diagnostics, and retain transactional undo on rollback.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cr454_cuda_host_ram_tier_kv_copy_and_transactional_undo() {
+        let _cuda_guard = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(engine) = Engine::cuda(crate::EngineConfig::default()) else {
+            eprintln!("[skip] cr454_cuda_host_ram_tier_kv_copy_and_transactional_undo: no CUDA GPU");
+            return;
+        };
+        let mut be = LiveExecBackend::with_config(
+            Arc::clone(&engine),
+            LiveBackendConfig {
+                // Tight cap: 1 KiB fits on device, 4 KiB forces HostRamTier in `alloc_zeroed_tensor`.
+                oom_limit_bytes: Some(2048),
+                ..LiveBackendConfig::default()
+            },
+        );
+
+        let kv_desc_host = TensorDesc::contiguous(vec![1, 4, 2, 128], DType::Bf16); // 2048B -> fits? 4*2*128*2 = 2048B
+        let kv_desc_big = TensorDesc::contiguous(vec![1, 8, 2, 128], DType::Bf16); // 4096B > 2048B -> HostRamTier!
+        let row_desc = TensorDesc::contiguous(vec![1, 1, 2, 128], DType::Bf16); // 512B -> CudaDevice!
+
+        // 1. Source on CudaDevice, fresh unpublished destination on HostRamTier (simulating 8 GiB cap).
+        let src_bytes: Vec<u8> = (0..2048u32).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+        let src_dev = be.import_tensor(kv_desc_host.clone(), &src_bytes).unwrap();
+        let dst_host = be.alloc_zeroed_tensor(kv_desc_big.clone()).unwrap();
+        assert!(be.tensor_store.is_in_host_ram_tier(&dst_host).unwrap());
+        be.write_slice_unpublished(&dst_host, &src_dev, &[0, 0, 0, 0], 1)
+            .expect("unpublished copy CudaDevice -> HostRamTier must succeed");
+        let got = be.readback_tensor(&dst_host).unwrap();
+        assert_eq!(&got[..2048], src_bytes.as_slice());
+        assert!(got[2048..].iter().all(|&b| b == 0));
+
+        // 2. Append a CudaDevice row into HostRamTier state slot via transactional in-place write + undo!
+        let row_bytes: Vec<u8> = (0..512u32).map(|i| ((i * 11 + 5) % 241) as u8).collect();
+        let row_dev = be.import_tensor(row_desc.clone(), &row_bytes).unwrap();
+        let slot = be.create_state(dst_host.clone()).unwrap();
+        let _ = be.retain_tensor(&dst_host).unwrap();
+        let undo = be
+            .in_place_write_slice(slot, 0, &row_dev, &[0, 4, 0, 0], 2)
+            .expect("in_place_write_slice CudaDevice -> HostRamTier must not error")
+            .expect("unaliased HostRamTier slot must not falsely decline as aliased");
+        let after_write = be.readback_tensor(&dst_host).unwrap();
+        assert_eq!(&after_write[2048..2560], row_bytes.as_slice());
+
+        // Restore undo must roll back row 4 cleanly to zeros while preserving rows 0..4.
+        be.restore_undo_region(undo)
+            .expect("restore_undo_region on HostRamTier must succeed");
+        let after_undo = be.readback_tensor(&dst_host).unwrap();
+        assert_eq!(&after_undo[..2048], src_bytes.as_slice());
+        assert!(after_undo[2048..].iter().all(|&b| b == 0));
+
+        // 2b. Partial-write K-success / V-failure rollback on host-backed KV pair + recurrent state:
+        // K succeeds in-place on HostRamTier, then V fails (out-of-bounds/dtype mismatch), and K's
+        // undo restores exact prior K bytes while V stays untouched.
+        let v_host = be.alloc_zeroed_tensor(kv_desc_big.clone()).unwrap();
+        assert!(be.tensor_store.is_in_host_ram_tier(&v_host).unwrap());
+        let v_slot = be.create_state(v_host.clone()).unwrap();
+        let _ = be.retain_tensor(&v_host).unwrap();
+        let k_undo = be
+            .in_place_write_slice(slot, 0, &row_dev, &[0, 4, 0, 0], 2)
+            .unwrap()
+            .expect("K host-backed write succeeds");
+        // V fails out-of-bounds at row 8 (cap=8); caller rolls back K via k_undo.
+        let v_err = match be.in_place_write_slice(v_slot, 0, &row_dev, &[0, 8, 0, 0], 2) {
+            Err(e) => e,
+            Ok(_) => panic!("out-of-bounds V write must fail"),
+        };
+        assert!(
+            v_err.to_string().contains("bounds") || v_err.to_string().contains("exceeds"),
+            "expected range bounds error on V, got: {v_err}"
+        );
+        be.restore_undo_region(k_undo)
+            .expect("K rollback after V failure must restore exact prior bytes");
+        let k_after_kv_rollback = be.readback_tensor(&dst_host).unwrap();
+        assert_eq!(&k_after_kv_rollback[..2048], src_bytes.as_slice());
+        assert!(k_after_kv_rollback[2048..].iter().all(|&b| b == 0));
+        assert!(be.readback_tensor(&v_host).unwrap().iter().all(|&b| b == 0));
+
+        // 2c. Host-backed recurrent state (GDN/conv) unpublished copy + transactional rollback.
+        let rec_desc = TensorDesc::contiguous(vec![1, 4, 16, 16], DType::F32); // 4096B > 2048B -> HostRamTier
+        let rec_bytes: Vec<u8> = (0..4096u32).map(|i| ((i * 13 + 9) % 239) as u8).collect();
+        let rec_src = be
+            .tensor_store
+            .insert_host_ram_tier(rec_desc.clone(), rec_bytes.clone())
+            .unwrap();
+        let rec_dst = be.alloc_zeroed_tensor(rec_desc.clone()).unwrap();
+        assert!(be.tensor_store.is_in_host_ram_tier(&rec_dst).unwrap());
+        be.write_slice_unpublished(&rec_dst, &rec_src, &[0, 0, 0, 0], 1)
+            .expect("unpublished recurrent state copy HostRamTier -> HostRamTier must succeed");
+        assert_eq!(be.readback_tensor(&rec_dst).unwrap(), rec_bytes);
+        let rec_slot = be.create_state(rec_dst.clone()).unwrap();
+        let _ = be.retain_tensor(&rec_dst).unwrap();
+        let rec_patch = vec![0xA5u8; 4096];
+        let rec_upd = be
+            .tensor_store
+            .insert_host_ram_tier(rec_desc, rec_patch.clone())
+            .unwrap();
+        let rec_undo = be
+            .in_place_write_slice(rec_slot, 0, &rec_upd, &[0, 0, 0, 0], 2)
+            .unwrap()
+            .expect("recurrent state host-backed write succeeds");
+        assert_eq!(be.readback_tensor(&rec_dst).unwrap(), rec_patch);
+        be.restore_undo_region(rec_undo)
+            .expect("recurrent state rollback restores original bytes");
+        assert_eq!(be.readback_tensor(&rec_dst).unwrap(), rec_bytes);
+
+        // 3. Aliased destination must fail with explicit refcount & backing diagnostics.
+        let _ = be.retain_tensor(&dst_host).unwrap();
+        let alias_err = be
+            .write_slice_unpublished(&dst_host, &src_dev, &[0, 0, 0, 0], 2)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            alias_err.contains("refcount=") && alias_err.contains("dst_backing=HostRamTier"),
+            "expected refcount + backing diagnostic, got: {alias_err}"
+        );
+
+        // 4. Reverse direction: HostRamTier -> CudaDevice unpublished copy.
+        let dst_small_dev = be.alloc_zeroed_tensor(row_desc.clone()).unwrap();
+        let src_host_row = be
+            .tensor_store
+            .insert_host_ram_tier(row_desc, row_bytes.clone())
+            .unwrap();
+        be.write_slice_unpublished(&dst_small_dev, &src_host_row, &[0, 0, 0, 0], 1)
+            .expect("unpublished copy HostRamTier -> CudaDevice must succeed");
+        assert_eq!(be.readback_tensor(&dst_small_dev).unwrap(), row_bytes);
+        eprintln!("[pass] HostRamTier <-> CudaDevice KV copy + transactional undo verified on live CUDA");
     }
 }
