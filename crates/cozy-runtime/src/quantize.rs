@@ -1044,13 +1044,17 @@ mod tests {
                 serde_json::from_slice(&read_frame(&mut engine_stream).unwrap().unwrap()).unwrap();
             assert_eq!(hello["ok"], true);
 
-            // 2. Start (loads embedded `flux_2:app` interface with `dev_int8` + `klein_int8`)
+            // FLUX.2 is a catalog package without a built-in runtime registration.
+            // Supply its real interface, including both dev_int8 and klein_int8 recipes.
+            let package_interface = tmp.path().join("flux2.json");
+            let manifest = cozy_model_catalog::models::flux_2::SPEC.to_package_manifest_json();
+            std::fs::write(&package_interface, serde_json::to_vec(&manifest).unwrap()).unwrap();
             write_frame(
                 &mut engine_stream,
                 &Command::Start(Start {
                     devices: String::new(),
                     application: "flux_2:app".into(),
-                    package_interface: Default::default(),
+                    package_interface,
                     call_interfaces: vec![],
                     constructions: vec![],
                     memo: None,
