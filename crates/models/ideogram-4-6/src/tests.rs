@@ -28,6 +28,7 @@ use strassen_model::{
 };
 use tensorfs::format::{Body, ClassRef, Component, Dtype, Location, Tensor as TfsTensor};
 
+use crate::config::is_quantizable_block_linear;
 use crate::{
     IDEOGRAM46_DEFAULT_ALPHA, IDEOGRAM46_DEFAULT_MU, IDEOGRAM46_DEFAULT_STD,
     IDEOGRAM46_DEFAULT_STEPS, IDEOGRAM46_EXPECTED_TRANSFORMER_FUSED_TENSORS,
@@ -41,7 +42,7 @@ use crate::{
     flux2_tokens_to_ideogram46_ref_f32, ideogram46_compute_mrope_cos_sin,
     ideogram46_encode_mrope_cos_sin_f32, ideogram46_format_prompt, ideogram46_patchify_ref_norm_f32,
     ideogram46_sequence_position_ids, ideogram46_sinusoidal_embedding_bytes,
-    ideogram46_sinusoidal_embedding_f32, ideogram46_tensor_lane, ideogram46_tokens_to_flux2_bf16,
+    ideogram46_sinusoidal_embedding_f32, ideogram46_tokens_to_flux2_bf16,
     ideogram46_unpatchify_denorm_f32, looks_like_ideogram46_component, ndtri_f64,
     populate_synthetic_ideogram46_weights, record_ideogram46_conditioning_graph,
     record_ideogram46_final_layer_graph, record_ideogram46_full_graph,
@@ -174,27 +175,12 @@ fn manifest_bijection_529_split_and_461_fused() {
     });
     assert!(!looks_like_ideogram46_component(&ideogram4_comp));
 
-    // Quantization lanes: block attention & FFN weights quantize; embedders/norms/adaln stay BF16.
-    assert_eq!(
-        ideogram46_tensor_lane(QuantLane::Int8ConvRot, "layers.0.attention.to_q.weight"),
-        QuantLane::Int8ConvRot
-    );
-    assert_eq!(
-        ideogram46_tensor_lane(QuantLane::Int8ConvRot, "layers.0.attention.qkv.weight"),
-        QuantLane::Int8ConvRot
-    );
-    assert_eq!(
-        ideogram46_tensor_lane(QuantLane::Fp8Rowwise, "layers.33.feed_forward.w2.weight"),
-        QuantLane::Fp8Rowwise
-    );
-    assert_eq!(
-        ideogram46_tensor_lane(QuantLane::Int8ConvRot, "layers.0.adaln_modulation.weight"),
-        QuantLane::Bf16
-    );
-    assert_eq!(
-        ideogram46_tensor_lane(QuantLane::Int8ConvRot, "final_layer.linear.weight"),
-        QuantLane::Bf16
-    );
+    // Quantizable block linear weights: attention & FFN weights quantize; embedders/norms/adaln stay BF16.
+    assert!(is_quantizable_block_linear("layers.0.attention.to_q.weight"));
+    assert!(is_quantizable_block_linear("layers.0.attention.qkv.weight"));
+    assert!(is_quantizable_block_linear("layers.33.feed_forward.w2.weight"));
+    assert!(!is_quantizable_block_linear("layers.0.adaln_modulation.weight"));
+    assert!(!is_quantizable_block_linear("final_layer.linear.weight"));
 }
 
 #[test]

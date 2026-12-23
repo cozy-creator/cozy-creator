@@ -794,8 +794,8 @@ mod tests {
     use crate::conditioner::derive_conditioner_manifest_from_author_forward;
     use crate::config::{
         ANIMA_CONDITIONER_EXPECTED_TENSORS, ANIMA_DIT_EXPECTED_TENSORS, ANIMA_VAE_EXPECTED_TENSORS,
-        AnimaConfig, AnimaModel, AnimaTextConditionerConfig, anima_quantizable_for_lane,
-        anima_vae_config,
+        AnimaConfig, AnimaModel, AnimaTextConditionerConfig, anima_vae_config,
+        is_quantizable_block_linear,
     };
     use crate::model::{
         compute_cosmos_3d_rope_cos_sin, derive_cosmos_manifest_from_author_forward,
@@ -905,26 +905,16 @@ mod tests {
         assert_eq!(arch.component_name(), "transformer");
         assert_eq!(arch.expected_tensors().len(), ANIMA_DIT_EXPECTED_TENSORS);
 
-        assert!(anima_quantizable_for_lane(
+        assert!(is_quantizable_block_linear(
             "transformer_blocks.0.attn1.to_q.weight",
-            QuantLane::Int8ConvRot
         ));
-        assert!(anima_quantizable_for_lane(
+        assert!(is_quantizable_block_linear(
             "transformer_blocks.27.ff.net.2.weight",
-            QuantLane::Int8ConvRot
         ));
-        assert!(!anima_quantizable_for_lane(
+        assert!(!is_quantizable_block_linear(
             "transformer_blocks.0.norm1.linear_1.weight",
-            QuantLane::Int8ConvRot
         ));
-        assert!(anima_quantizable_for_lane(
-            "transformer_blocks.0.norm1.linear_1.weight",
-            QuantLane::Fp8Rowwise
-        ));
-        assert!(!anima_quantizable_for_lane(
-            "patch_embed.proj.weight",
-            QuantLane::Fp8Rowwise
-        ));
+        assert!(!is_quantizable_block_linear("patch_embed.proj.weight"));
     }
 
     #[test]

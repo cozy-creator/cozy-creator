@@ -31,7 +31,7 @@ pub use crate::config::{
     FLUX2_UPSCALE_DEFAULT_DENOISE, Flux2AuthorRecipe, Flux2BlockGroup, Flux2BlockGroupKind,
     Flux2Config, Flux2Error, Flux2ExpectedTensor, Flux2Model, Flux2Regime, Flux2SamplingPlan,
     Flux2Variant, Result, bake_flux2_lora_into_bf16_weights, flux2_author_recipe, flux2_schedule,
-    flux2_tensor_is_quantizable, flux2_tensor_lane, gaussian_latent_bf16,
+    flux2_tensor_is_quantizable, gaussian_latent_bf16,
     load_flux2_turbo_lora_from_checkpoint, looks_like_flux2_component, reference_time_index,
     resolve_sampling_plan, truncate_schedule_for_denoise, validate_turbo_lora_target,
 };

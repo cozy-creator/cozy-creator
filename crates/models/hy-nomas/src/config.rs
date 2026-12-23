@@ -638,25 +638,6 @@ pub fn hy_nomas_format_qwen_prompt(
     )
 }
 
-/// Resolve the quantization lane for a Hy-Nomas tensor key.
-///
-/// Mirrors `tencent/Hy-Nomas/DiT/distilled_int8`: `action_modules.*`, `img_in.*`,
-/// `extrinsics_embedding_camctrl.*`, `c2ws_hidden_states_layer*`, and norms remain unquantized
-/// BF16 while large `double_blocks.*` / `txt_in.*` / `final_layer.*` GEMMs accept quantized lanes.
-pub fn hy_nomas_tensor_lane(requested: QuantLane, key: &str) -> QuantLane {
-    if key.starts_with("action_modules.")
-        || key.starts_with("img_in.")
-        || key.starts_with("extrinsics_embedding_camctrl")
-        || key.starts_with("c2ws_hidden_states_layer")
-        || key.ends_with(".bias")
-        || key.contains("_norm.")
-        || key.contains(".norm")
-    {
-        return QuantLane::Bf16;
-    }
-    requested
-}
-
 /// Resolve Hy-Nomas canvas dimensions from an optional `aspect_ratio` or `first_frame` via
 /// [`strassen_media::fit::video_canvas`] (`cr-357`).
 pub fn resolve_hy_nomas_canvas(

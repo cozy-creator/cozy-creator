@@ -61,7 +61,7 @@ pub use config::{
     estimate_hy_nomas_memory_breakdown,
     estimate_hy_nomas_resident_weight_floor_bytes, hy_nomas_decoder_working_bytes,
     hy_nomas_distilled_sigmas, hy_nomas_format_json_prompt, hy_nomas_format_qwen_prompt,
-    hy_nomas_persistent_kv_gpu_bytes, hy_nomas_persistent_kv_host_bytes, hy_nomas_tensor_lane,
+    hy_nomas_persistent_kv_gpu_bytes, hy_nomas_persistent_kv_host_bytes,
     looks_like_hy_nomas_component, plan_hy_nomas_kv_admission, resolve_hy_nomas_canvas,
 };
 pub use dcae_v::{DcaeV, DcaeVConfig, DcaeVDecoder, DcaeVEncoder, DcaeVTileConfig};

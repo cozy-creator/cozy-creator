@@ -5,7 +5,6 @@ use strassen_components::vae::qwen_image::{
     QWEN_IMAGE_RGB_EXPECTED_VAE_TENSORS, QwenImage21VaeConfig,
 };
 use serde::{Deserialize, Serialize};
-use strassen::kernels::QuantLane;
 use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen::{Error, Result};
 use strassen_components::manifest::ComponentInspector;
@@ -349,16 +348,10 @@ impl AnimaConfig {
     }
 }
 
-/// Exact quant-lane membership rule matching `packages/anima/anima/__init__.py:305-329`.
-///
-/// - `int8.convrot`: only `transformer_blocks.*.attn[12].to_[qkv].weight`,
-///   `transformer_blocks.*.attn[12].to_out.0.weight`, and `transformer_blocks.*.ff.net.*weight`.
-///   AdaLN modulations, embeddings, `proj_out`, and `text_conditioner` stay BF16.
-/// - `fp8.rowwise`: block-aligned rank-2 weights of `transformer` (everything except 1D norms
-///   and the unaligned 68-col `patch_embed.proj.weight`).
-pub fn anima_quantizable_for_lane(tensor_key: &str, lane: QuantLane) -> bool {
+/// Whether an Anima DiT tensor key is a quantizable core transformer-block linear weight.
+pub(crate) fn is_quantizable_block_linear(tensor_key: &str) -> bool {
     let bare = tensor_key.strip_prefix("transformer.").unwrap_or(tensor_key);
-    let is_block_core_linear = bare.starts_with("transformer_blocks.")
+    bare.starts_with("transformer_blocks.")
         && (bare.ends_with(".attn1.to_q.weight")
             || bare.ends_with(".attn1.to_k.weight")
             || bare.ends_with(".attn1.to_v.weight")
@@ -368,29 +361,7 @@ pub fn anima_quantizable_for_lane(tensor_key: &str, lane: QuantLane) -> bool {
             || bare.ends_with(".attn2.to_v.weight")
             || bare.ends_with(".attn2.to_out.0.weight")
             || bare.ends_with(".ff.net.0.proj.weight")
-            || bare.ends_with(".ff.net.2.weight"));
-    match lane {
-        QuantLane::Int8ConvRot | QuantLane::W4A8ConvRot => is_block_core_linear,
-        QuantLane::Fp8Rowwise => {
-            is_block_core_linear
-                || (bare.starts_with("transformer_blocks.")
-                    && (bare.ends_with(".norm1.linear_1.weight")
-                        || bare.ends_with(".norm1.linear_2.weight")
-                        || bare.ends_with(".norm2.linear_1.weight")
-                        || bare.ends_with(".norm2.linear_2.weight")
-                        || bare.ends_with(".norm3.linear_1.weight")
-                        || bare.ends_with(".norm3.linear_2.weight")))
-                || matches!(
-                    bare,
-                    "norm_out.linear_1.weight"
-                        | "norm_out.linear_2.weight"
-                        | "proj_out.weight"
-                        | "time_embed.t_embedder.linear_1.weight"
-                        | "time_embed.t_embedder.linear_2.weight"
-                )
-        }
-        _ => false,
-    }
+            || bare.ends_with(".ff.net.2.weight"))
 }
 
 /// Exact structural hyperparameters of `AnimaTextConditioner` (118 tensors).

@@ -40,7 +40,8 @@ use crate::config::{
     FIBO2_TEXT_UNIQUE_LAYER_OUT_INDICES, Fibo2Config, Fibo2DenoiseConditioning,
     Fibo2GenerateParams, Fibo2Model, Fibo2TextBundles, bucket_fibo2_text_len,
     fibo2_cfg_euler_step_f32, fibo2_hires_base_size, fibo2_hires_pass2_plan, fibo2_resolution_mu,
-    fibo2_sigmas, fibo2_tensor_lane, looks_like_fibo2_component, verify_manifest_bijection,
+    fibo2_sigmas, is_quantizable_block_linear, looks_like_fibo2_component,
+    verify_manifest_bijection,
 };
 use crate::model::{
     FIBO2_TEXT_PAD_LOGIT_BIAS, Fibo2StepSpec, compute_fibo2_image_rope_tables_f32,
@@ -117,35 +118,13 @@ fn component_detection_and_quant_lane_rules_match_fibo2_recipes() {
     let inferred = Fibo2Model::from_component(&comp).expect("infer from canonical tensors");
     assert_eq!(inferred.config, Fibo2Config::dev());
 
-    // Quantization lanes per packages/fibo-2/fibo_2/quantize.py
-    assert_eq!(
-        fibo2_tensor_lane(QuantLane::Int8ConvRot, "layers.0.attention.to_q.weight"),
-        QuantLane::Int8ConvRot
-    );
-    assert_eq!(
-        fibo2_tensor_lane(QuantLane::Int8ConvRot, "layers.0.feed_forward.w1.weight"),
-        QuantLane::Int8ConvRot
-    );
-    assert_eq!(
-        fibo2_tensor_lane(QuantLane::Int8ConvRot, "layers.0.feed_forward.w2.weight"),
-        QuantLane::Bf16
-    );
-    assert_eq!(
-        fibo2_tensor_lane(QuantLane::Nvfp4, "layers.0.feed_forward.w2.weight"),
-        QuantLane::Nvfp4
-    );
-    assert_eq!(
-        fibo2_tensor_lane(QuantLane::Nvfp4, "noise_refiner.0.feed_forward.w2.weight"),
-        QuantLane::Bf16
-    );
-    assert_eq!(
-        fibo2_tensor_lane(QuantLane::Nvfp4, "noise_refiner.0.attention.to_q.weight"),
-        QuantLane::Int8ConvRot
-    );
-    assert_eq!(
-        fibo2_tensor_lane(QuantLane::Fp8Rowwise, "x_embedder.weight"),
-        QuantLane::Bf16
-    );
+    // Quantizable block linear weights (including main-layer `feed_forward.w2.weight` for NVFP4).
+    assert!(is_quantizable_block_linear("layers.0.attention.to_q.weight"));
+    assert!(is_quantizable_block_linear("layers.0.feed_forward.w1.weight"));
+    assert!(is_quantizable_block_linear("layers.0.feed_forward.w2.weight"));
+    assert!(!is_quantizable_block_linear("noise_refiner.0.feed_forward.w2.weight"));
+    assert!(is_quantizable_block_linear("noise_refiner.0.attention.to_q.weight"));
+    assert!(!is_quantizable_block_linear("x_embedder.weight"));
 }
 
 #[test]

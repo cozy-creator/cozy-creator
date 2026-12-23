@@ -11,12 +11,11 @@
 
 use strassen::author::{WeightMeta, WeightResolver, derive_manifest_from_graphs};
 use strassen::exec::WeightEncoding;
-use strassen::kernels::QuantLane;
 use strassen::prelude::*;
 use strassen::weights::WeightManifest;
 
 use crate::pdd::QWEN2_PDD_SLOT;
-use crate::{PrefixScatterRun, PrefixSegment, QwenImage2Config, qwen2_tensor_lane};
+use crate::{PrefixScatterRun, PrefixSegment, QwenImage2Config, is_quantizable_block_linear};
 
 #[derive(Clone, Copy)]
 struct BlockMods<'g> {
@@ -390,7 +389,9 @@ pub(crate) fn derive_manifest(cfg: &QwenImage2Config) -> AuthorResult<WeightMani
         forward_step(ops, i[0], i[1], i[2], i[3], &i[4..], cfg, None, &DenseAttention::default())
     })?;
 
-    derive_manifest_from_graphs(&[&prefix_g, &step_g], Some(WeightSlot::DEFAULT), |k| {
-        qwen2_tensor_lane(QuantLane::Int8ConvRot, k) != QuantLane::Bf16
-    })
+    derive_manifest_from_graphs(
+        &[&prefix_g, &step_g],
+        Some(WeightSlot::DEFAULT),
+        is_quantizable_block_linear,
+    )
 }

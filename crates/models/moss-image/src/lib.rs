@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 pub use config::{
     MOSS_DEFAULT_SHIFT, MOSS_DEFAULT_TRAIN_TIMESTEPS, MOSS_DEFAULT_TRAINING_SHIFT,
     ManifestBijectionReport, MossImageConfig, MossImageModel, MossSnappedSampler,
-    MossSnappedSchedule, looks_like_moss_image_component, moss_snapped_schedule, moss_tensor_lane,
+    MossSnappedSchedule, looks_like_moss_image_component, moss_snapped_schedule,
 };
 pub use model::{
     MossEndpoint, MossRefKv, MossStepSpec, MossVae, compute_moss_rope_tables_f32,

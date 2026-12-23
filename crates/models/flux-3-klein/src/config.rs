@@ -4,7 +4,6 @@
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
-use strassen::kernels::QuantLane;
 use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen_components::manifest::ComponentInspector;
 use tensorfs::format::Component;
@@ -181,29 +180,16 @@ pub fn looks_like_flux3_klein_component(component: &Component) -> bool {
         && insp.has_tensor("single_transformer_blocks.0.attn.to_q.weight")
 }
 
-/// FLUX.3 Klein quantization expert policy (`quantize.py`).
-pub fn flux3_klein_tensor_lane(checkpoint_lane: QuantLane, key: &str) -> QuantLane {
-    if matches!(checkpoint_lane, QuantLane::Bf16 | QuantLane::Fp16) {
-        return checkpoint_lane;
-    }
-    if (key.starts_with("mode_blocks.")
+/// Whether a FLUX.3 Klein tensor key is a quantizable linear weight.
+pub(crate) fn is_quantizable_block_linear(key: &str) -> bool {
+    ((key.starts_with("mode_blocks.")
         || key.starts_with("txt_mode_blocks.")
         || key.starts_with("single_transformer_blocks."))
-        && !key.contains(".norm_")
-    {
-        return checkpoint_lane;
-    }
-    if key.starts_with("early_stream_modulations.")
+        && !key.contains(".norm_"))
+        || key.starts_with("early_stream_modulations.")
         || key.starts_with("single_stream_modulations.")
         || key == "context_embedder.weight"
         || key == "norm_out.linear.weight"
-    {
-        return match checkpoint_lane {
-            QuantLane::Nvfp4 | QuantLane::SvdqNvfp4 | QuantLane::W4A8ConvRot => QuantLane::Int8ConvRot,
-            other => other,
-        };
-    }
-    QuantLane::Bf16
 }
 
 pub fn default_steps(variant: &str, turbo: bool) -> usize {

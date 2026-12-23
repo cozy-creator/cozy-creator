@@ -19,7 +19,7 @@ use strassen::exec::{
     TensorDesc, VMM_PAGE_GRANULARITY_BYTES, WeightEncoding,
 };
 use strassen::noise::Noise;
-use strassen::{DType, DitArchitecture, QuantLane, SmArch, StepYieldGate, YieldWaitOutcome};
+use strassen::{DType, DitArchitecture, SmArch, StepYieldGate, YieldWaitOutcome};
 use strassen_components::vae::autoencoder_kl::{VaeConfig, VaeVariant};
 use strassen_model::{
     ErasedModelPlugin, LocalRunHarness, ModelError, ModelPlugin, PrepareMeta, TextEncodeOutput,
@@ -30,8 +30,8 @@ use tensorfs::format::{
 };
 
 use crate::config::{
-    MossImageConfig, MossImageModel, MossSnappedSampler, looks_like_moss_image_component,
-    moss_tensor_lane,
+    MossImageConfig, MossImageModel, MossSnappedSampler, is_quantizable_block_linear,
+    looks_like_moss_image_component,
 };
 use crate::model::{
     MossStepSpec, compute_moss_rope_tables_f32, encode_moss_rope_tables_f32, moss_image_positions,
@@ -137,12 +137,12 @@ fn moss_json_463_tensor_manifest_exact_bijection() {
     let quantizable_count = expected.iter().filter(|t| t.quantizable).count();
     assert_eq!(quantizable_count, 42 * 6);
     for t in &expected {
-        let lane = moss_tensor_lane(QuantLane::Int8ConvRot, &t.key);
-        if t.quantizable {
-            assert_eq!(lane, QuantLane::Int8ConvRot, "expected quantizable {}", t.key);
-        } else {
-            assert_eq!(lane, QuantLane::Bf16, "expected BF16-only {}", t.key);
-        }
+        assert_eq!(
+            t.quantizable,
+            is_quantizable_block_linear(&t.key),
+            "quantizable mismatch on {}",
+            t.key
+        );
     }
 
     assert_eq!(model.family(), "moss-image");

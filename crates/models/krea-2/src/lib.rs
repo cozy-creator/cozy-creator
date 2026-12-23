@@ -29,7 +29,7 @@ pub use config::{
     KREA2_TEXT_MAX_LAYER, KREA2_TEXT_SELECT_LAYERS, KREA2_TURBO_DEFAULT_GUIDANCE,
     KREA2_TURBO_DEFAULT_STEPS, KREA2_VAE_SCALE_FACTOR, Krea2BuiltinAdapter, Krea2Config,
     Krea2GenerateParams, Krea2Model, Krea2ShiftSchedule, Krea2Vae, Krea2Variant, krea_cfg_combine,
-    krea2_calculate_shift, krea2_schedule, krea2_tensor_lane, krea2_vae_config,
+    krea2_calculate_shift, krea2_schedule, krea2_vae_config,
     looks_like_krea2_component, verify_manifest_bijection,
 };
 pub use model::{

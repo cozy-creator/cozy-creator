@@ -55,7 +55,7 @@ use crate::plugin::NormalizedFlux2Request;
 use crate::{
     FLUX2_NORM_EPS, FLUX2_TURBO_DEFAULT_STEPS, FLUX2_TURBO_SIGMAS, FLUX2_UPSCALE_DEFAULT_DENOISE,
     Flux2Config, Flux2Model, Flux2Plugin, Flux2Regime, Flux2Session, Flux2Variant, UPSCALE_PROMPT,
-    flux2_author_recipe, flux2_schedule, flux2_tensor_lane, flux2_text_encode_request,
+    flux2_author_recipe, flux2_schedule, flux2_text_encode_request,
     gaussian_latent_bf16, grid_position_ids, noise_start_latent_bf16,
     noise_start_latent_f32_to_bf16, reference_time_index, resolve_flux2_effective_sampling,
     resolve_sampling_plan, text_position_ids, truncate_schedule_for_denoise,
@@ -129,35 +129,6 @@ fn flux2_dev_keys_and_shapes_match_tensorfs_family_100_percent() {
     assert_eq!(groups.len(), 1 + 8 + 48);
     let grouped_count: usize = groups.iter().map(|g| g.tensor_keys.len()).sum();
     assert_eq!(grouped_count, 331);
-}
-
-#[test]
-fn flux2_quantize_policy_matches_packages_flux2_rules() {
-    assert_eq!(flux2_tensor_lane(QuantLane::Nvfp4, "x_embedder.weight"), QuantLane::Bf16);
-    assert_eq!(
-        flux2_tensor_lane(QuantLane::Int8ConvRot, "double_stream_modulation_img.linear.weight"),
-        QuantLane::Bf16
-    );
-    assert_eq!(
-        flux2_tensor_lane(QuantLane::Nvfp4, "transformer_blocks.0.attn.norm_q.weight"),
-        QuantLane::Bf16
-    );
-    assert_eq!(
-        flux2_tensor_lane(QuantLane::Nvfp4, "transformer_blocks.3.attn.add_q_proj.weight"),
-        QuantLane::Int8ConvRot
-    );
-    assert_eq!(
-        flux2_tensor_lane(QuantLane::Nvfp4, "transformer_blocks.3.attn.to_add_out.weight"),
-        QuantLane::Int8ConvRot
-    );
-    assert_eq!(
-        flux2_tensor_lane(QuantLane::Nvfp4, "transformer_blocks.3.attn.to_q.weight"),
-        QuantLane::Nvfp4
-    );
-    assert_eq!(
-        flux2_tensor_lane(QuantLane::Nvfp4, "single_transformer_blocks.12.attn.to_qkv_mlp_proj.weight"),
-        QuantLane::Nvfp4
-    );
 }
 
 #[test]
@@ -281,7 +252,14 @@ fn resolves_flux2_across_bf16_int8_fp8_and_nvfp4_with_256b_alignment() {
         let mut cursor = 0u64;
         let mut tensors = Vec::new();
         for exp in model.expected_tensors() {
-            let eff = flux2_tensor_lane(lane, &exp.key);
+            let is_block_linear = (exp.key.starts_with("transformer_blocks.")
+                || exp.key.starts_with("single_transformer_blocks."))
+                && !exp.key.contains(".norm_");
+            let eff = if is_block_linear {
+                lane
+            } else {
+                QuantLane::Bf16
+            };
             let tensor = match eff {
                 QuantLane::Bf16 | QuantLane::Fp16 => {
                     cursor = align_chunk(cursor);
