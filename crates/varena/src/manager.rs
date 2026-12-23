@@ -1552,17 +1552,16 @@ impl GpuMemoryManager {
         self.set_upcoming_region_order(&[]);
     }
 
-    /// Partition an ordered block sequence `regions` into a permanently resident
-    /// [`PinClass::LoopPrefix`] prefix (`0..K`) and ring-streamed [`PinClass::StreamTail`] tail
-    /// (`K..N`) against `budget_bytes` (reserving 1 streaming slot when `total > budget_bytes`).
+    /// Request that an ordered block sequence `regions` keep a [`PinClass::LoopPrefix`] prefix
+    /// (`0..K`) resident and stream a [`PinClass::StreamTail`] tail (`K..N`) within
+    /// `budget_bytes` (reserving 1 streaming slot when `total > budget_bytes`).
     ///
     /// - If `sum(regions) <= budget_bytes`, ALL regions `0..N` are classified `LoopPrefix`
     ///   (`full_resident = true`, `streamed_count = 0`).
-    /// - Otherwise, pins the maximum prefix `0..K` such that
-    ///   `sum(0..K) + max(K..N) <= budget_bytes`, classifying `K..N` as `StreamTail`.
-    /// - Persists directly on the [`WeightRegion`]s (independent of whether a [`LoopPlan`] is
-    ///   currently armed) so Belady-optimal prefix retention survives warmup, CUDA Graph capture,
-    ///   and warm Request #2 after downstream VAE decode.
+    /// - Otherwise, the largest prefix `0..K` such that `sum(0..K) + max(K..N) <= budget_bytes`.
+    /// - A request, not an override: varena stays the authority. A [`LoopPlan`] activation that
+    ///   finds the phase over its live budget recomputes the classes, and reclaim may still evict
+    ///   the prefix under pressure.
     pub fn pin_loop_prefix(&self, regions: &[RegionId], budget_bytes: usize) -> PrefixPinSummary {
         self.pin_loop_prefix_with_stream_slots(regions, budget_bytes, 1)
     }
@@ -1589,25 +1588,12 @@ impl GpuMemoryManager {
             }
             out
         };
-        let group_id = next_id();
-        self.apply_loop_prefix_inner(group_id, &resolved, budget_bytes, stream_slots, true)
-    }
-
-    /// Convenience variant of [`Self::pin_loop_prefix`] deriving `budget_bytes` automatically from
-    /// this manager's current `usable_capacity_bytes() - reserve_activation_bytes`.
-    pub fn pin_loop_prefix_auto(
-        &self,
-        regions: &[RegionId],
-        reserve_activation_bytes: usize,
-    ) -> PrefixPinSummary {
-        let budget = self
-            .usable_capacity_bytes()
-            .saturating_sub(reserve_activation_bytes);
-        self.pin_loop_prefix(regions, budget)
+        self.apply_loop_prefix_auto(next_id(), &resolved, budget_bytes, stream_slots)
     }
 
     /// Compute live weight budget available for automatic `LoopPlan` prefix partitioning:
-    /// `usable_capacity_bytes - scratch - persistent - other_resident_high_or_prefix_weights`.
+    /// `usable_capacity_bytes - scratch - persistent - other_resident_high_weights`. Other
+    /// constructions' prefixes are idle cache that yields to this phase, so are not subtracted.
     pub(crate) fn auto_prefix_weight_budget_for(&self, phase_regions: &[Arc<WeightRegion>]) -> usize {
         let phase_ids: HashSet<RegionId> = phase_regions.iter().map(|r| r.id()).collect();
         let other_protected_bytes: usize = {
@@ -1615,11 +1601,7 @@ impl GpuMemoryManager {
             st.regions
                 .values()
                 .filter_map(Weak::upgrade)
-                .filter(|r| {
-                    !phase_ids.contains(&r.id())
-                        && r.holds_contents()
-                        && (r.is_high() || r.pin_class() == PinClass::LoopPrefix)
-                })
+                .filter(|r| !phase_ids.contains(&r.id()) && r.holds_contents() && r.is_high())
                 .map(|r| r.rounded_bytes())
                 .fold(0usize, usize::saturating_add)
         };
@@ -1637,17 +1619,6 @@ impl GpuMemoryManager {
         regions: &[Arc<WeightRegion>],
         budget_bytes: usize,
         stream_slots: usize,
-    ) -> PrefixPinSummary {
-        self.apply_loop_prefix_inner(group_id, regions, budget_bytes, stream_slots, false)
-    }
-
-    fn apply_loop_prefix_inner(
-        &self,
-        group_id: u64,
-        regions: &[Arc<WeightRegion>],
-        budget_bytes: usize,
-        stream_slots: usize,
-        explicit: bool,
     ) -> PrefixPinSummary {
         let n = regions.len();
         if n == 0 {
@@ -1667,6 +1638,9 @@ impl GpuMemoryManager {
                     suffix_max[i] = suffix_max[i + 1].max(sizes[i]);
                 }
                 // Find maximum prefix `k < n` where `prefix_sum + slots * suffix_max[k] <= budget_bytes`.
+                // `suffix_max` shrinks as `k` grows, so a longer prefix can fit after a shorter one
+                // does not (a large shared region ahead of small blocks): scan until the prefix
+                // alone exceeds the budget.
                 let mut prefix_sum = 0usize;
                 let mut best_k = 0usize;
                 let mut best_prefix_bytes = 0usize;
@@ -1677,10 +1651,11 @@ impl GpuMemoryManager {
                         best_k = k;
                         best_prefix_bytes = prefix_sum;
                         best_window = window;
-                    } else {
-                        break;
                     }
                     prefix_sum = prefix_sum.saturating_add(sizes[k]);
+                    if prefix_sum > budget_bytes {
+                        break;
+                    }
                 }
                 (
                     best_k,
@@ -1697,21 +1672,12 @@ impl GpuMemoryManager {
             } else {
                 PinClass::StreamTail
             };
-            if explicit {
-                reg.set_pin_class(class);
-                reg.set_loop_order(Some(LoopOrderTag {
-                    group_id,
-                    index: idx,
-                    total: n,
-                }));
-            } else {
-                reg.set_pin_class_auto(class);
-                reg.set_loop_order_if_unset(LoopOrderTag {
-                    group_id,
-                    index: idx,
-                    total: n,
-                });
-            }
+            reg.set_pin_class_auto(class);
+            reg.set_loop_order_if_unset(LoopOrderTag {
+                group_id,
+                index: idx,
+                total: n,
+            });
         }
 
         PrefixPinSummary {
@@ -3196,6 +3162,8 @@ impl GpuMemoryManager {
     ///      last-resort emergency!). Cross-model switches and explicit `reclaim()` evict other
     ///      groups' `LoopPrefix` back-to-front (highest `loop_index` first so `0, 1, 2...` stay
     ///      resident longest).
+    /// - Classes rank only for the live working set: regions in the active plan's phase or in the
+    ///   requestor's loop group. Every other region ranks as `Evictable` (idle cache).
     fn pick_next_weight_victim(
         &self,
         skipped: &BTreeSet<u64>,
@@ -3281,8 +3249,26 @@ impl GpuMemoryManager {
                 continue;
             }
             let high = reg.is_high();
+            let in_plan = plan_info.as_ref().is_some_and(|(plan, phase_idx, _)| {
+                plan.position_of(*phase_idx, reg.id()).is_some()
+            });
+            let same_group = requestor.is_some_and(|req| {
+                let same_explicit_group = req.loop_group_id.is_some()
+                    && loop_order.is_some_and(|o| Some(o.group_id) == req.loop_group_id);
+                let manual_tail_vs_prefix = req.pin_class == PinClass::StreamTail
+                    && req.loop_group_id.is_none()
+                    && loop_order.is_none();
+                same_explicit_group || manual_tail_vs_prefix
+            });
+            // Idle or queued constructions keep their blocks resident, but as reclaimable cache:
+            // only the live working set (active plan, or the requestor's loop) ranks by class.
+            let class = if in_plan || same_group {
+                pin_class
+            } else {
+                PinClass::Evictable
+            };
 
-            match pin_class {
+            match class {
                 PinClass::StreamTail => {
                     let dist_opt = plan_info
                         .as_ref()
@@ -3310,14 +3296,6 @@ impl GpuMemoryManager {
                     }
                 }
                 PinClass::LoopPrefix => {
-                    let same_group = requestor.is_some_and(|req| {
-                        let same_explicit_group = req.loop_group_id.is_some()
-                            && loop_order.is_some_and(|o| Some(o.group_id) == req.loop_group_id);
-                        let manual_tail_vs_prefix = req.pin_class == PinClass::StreamTail
-                            && req.loop_group_id.is_none()
-                            && loop_order.is_none();
-                        same_explicit_group || manual_tail_vs_prefix
-                    });
                     if same_group && !allow_same_group_prefix {
                         continue;
                     }

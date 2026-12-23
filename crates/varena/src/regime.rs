@@ -205,6 +205,10 @@ pub fn check_physical_fit_against(
 /// Stored directly on each region so Belady-optimal prefix retention and tail ring eviction
 /// remain active even when no `LoopPlan` is armed (for example during warmup, CUDA Graph capture,
 /// or warm Request #2 after downstream VAE decode).
+///
+/// A class ranks only while its region is in the live working set: the active plan's phase or
+/// the loop group of the region requesting memory. Other regions are idle cache: they stay
+/// resident until something live needs the room, then go first, by LRU.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum PinClass {

@@ -2113,19 +2113,14 @@ impl ExecutorSession {
             }
             #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
             if let Some(primary_decision) = decisions.first() {
-                let act_bytes = if matches!(
-                    primary_decision.residency_mode,
-                    strassen::exec::ResidencyMode::ActivationStriped { .. }
-                ) {
-                    primary_decision.min_activation_bytes
-                } else {
-                    primary_decision.peak_activation_bytes
-                };
+                let act_bytes = primary_decision.activation_reservation_bytes();
+                let weight_bytes = primary_decision.weight_reservation_bytes();
                 if let Err(err) = self.relieve_vram_pressure_for_invoke(
                     &invoke.construction,
                     &target_devs,
                     primary_decision.varena_regime,
                     act_bytes,
+                    weight_bytes,
                     primary_decision.tail_ring_slots.max(1),
                 ) {
                     clear_cancel_flag(&self.cancelled_ids, &req_id);
@@ -5436,6 +5431,7 @@ impl ExecutorSession {
         devs: &[i32],
         regime: varena::ExecutionRegime,
         admitted_activation_bytes: u64,
+        admitted_weight_bytes: u64,
         admitted_stream_slots: usize,
     ) -> varena::Result<()> {
         let Some(&dev) = devs.first() else {
@@ -5566,10 +5562,10 @@ impl ExecutorSession {
             }
             if let Some(mgr) = varena::GpuMemoryManager::get(d) {
                 mgr.set_upcoming_region_order(&dev_regions);
-                if let Some(pin_summary) = crate::gpu_residency::apply_live_loop_prefix_pinning(
+                if let Some(pin_summary) = crate::gpu_residency::request_live_loop_prefix(
                     &mgr,
                     &dev_regions,
-                    admitted_activation_bytes,
+                    admitted_weight_bytes,
                     admitted_stream_slots,
                 ) {
                     tracing::debug!(
@@ -5578,7 +5574,7 @@ impl ExecutorSession {
                         pinned_regions = pin_summary.pinned_count,
                         streamed_regions = pin_summary.streamed_count,
                         full_resident = pin_summary.full_resident,
-                        "varena::pin_loop_prefix applied for live invoke"
+                        "varena prefix requested for live invoke"
                     );
                 }
             }
@@ -6789,14 +6785,8 @@ impl ExecutorSession {
                 .first()
                 .expect("non-empty target_devs produces at least one LiveAdmissionDecision");
             let primary_regime = primary_decision.varena_regime;
-            let primary_activation_bytes = if matches!(
-                primary_decision.residency_mode,
-                strassen::exec::ResidencyMode::ActivationStriped { .. }
-            ) {
-                primary_decision.min_activation_bytes
-            } else {
-                primary_decision.peak_activation_bytes
-            };
+            let primary_activation_bytes = primary_decision.activation_reservation_bytes();
+            let primary_weight_bytes = primary_decision.weight_reservation_bytes();
             let primary_stream_slots = primary_decision.tail_ring_slots.max(1);
             tracing::debug!(
                 construction = %invoke.construction,
@@ -6812,6 +6802,7 @@ impl ExecutorSession {
             Some((
                 primary_regime,
                 primary_activation_bytes,
+                primary_weight_bytes,
                 primary_stream_slots,
                 gang_guard,
             ))
@@ -6844,6 +6835,7 @@ impl ExecutorSession {
             if let Some((
                 admitted_regime,
                 admitted_activation_bytes,
+                admitted_weight_bytes,
                 admitted_stream_slots,
                 gang_guard,
             )) = admitted_regime_and_guard
@@ -6870,6 +6862,7 @@ impl ExecutorSession {
                     &target_devs,
                     admitted_regime,
                     admitted_activation_bytes,
+                    admitted_weight_bytes,
                     admitted_stream_slots,
                 ) {
                     for &d in &target_devs {

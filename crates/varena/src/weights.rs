@@ -726,11 +726,6 @@ impl WeightRegion {
         }
     }
 
-    pub(crate) fn set_loop_order(&self, order: Option<LoopOrderTag>) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.loop_order = order;
-    }
-
     pub(crate) fn set_loop_order_if_unset(&self, order: LoopOrderTag) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.loop_order.is_none() || !self.pin_class_explicit.load(Ordering::Acquire) {
@@ -2173,7 +2168,7 @@ impl LoopPlan {
     /// Activate phase `name` on this plan's [`GpuMemoryManager`].
     ///
     /// If the phase exceeds currently available weight capacity and its regions have not been
-    /// explicitly classified via [`GpuMemoryManager::pin_loop_prefix`] / [`WeightRegion::set_pin_class`],
+    /// explicitly classified via [`WeightRegion::set_pin_class`] (prefix requests are not),
     /// automatically applies persistent `LoopPrefix` / `StreamTail` residency classes so Belady
     /// prefix retention persists even if the plan is later deactivated during warmup/capture.
     pub fn activate(self: &Arc<Self>, name: &str) -> Result<()> {

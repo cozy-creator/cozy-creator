@@ -181,6 +181,27 @@ pub struct LiveAdmissionDecision {
     pub min_activation_bytes: u64,
 }
 
+impl LiveAdmissionDecision {
+    /// Activation bytes the admitted plan reserves: its minimum when striped, else its peak.
+    pub fn activation_reservation_bytes(&self) -> u64 {
+        if matches!(
+            self.residency_mode,
+            strassen::exec::ResidencyMode::ActivationStriped { .. }
+        ) {
+            self.min_activation_bytes
+        } else {
+            self.peak_activation_bytes
+        }
+    }
+
+    /// Weight bytes the admitted plan reserves (pinned regions, resident prefix and stream slots):
+    /// the budget of the prefix requested from varena.
+    pub fn weight_reservation_bytes(&self) -> u64 {
+        self.peak_total_vram_bytes
+            .saturating_sub(self.activation_reservation_bytes())
+    }
+}
+
 /// Upfront admission refusal emitted when device capacity is unknown/zero or the true minimum
 /// viable memory floor (`pinned + largest_block + min_activation`) exceeds available VRAM.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1155,26 +1176,26 @@ pub(crate) fn pinned_host_backing_available_for_vmm(
                 .is_ok_and(|total| varena::global_pinned_host_budget().limit_bytes() >= total))
 }
 
-/// Apply persistent `varena::PinClass::LoopPrefix` / `StreamTail` classification to an ordered
-/// block region sequence on `mgr`, reserving `activation_reserve_bytes` and `stream_slots`
-/// concurrent ring slots (`#5263`, Owner decision 2026-12-21).
+/// Ask varena to keep a `LoopPrefix` of the ordered region sequence resident within the admitted
+/// plan's weight reservation (`LiveAdmissionDecision::weight_reservation_bytes`), streaming the
+/// tail through `stream_slots` ring slots. varena stays the authority: it may re-decide the
+/// prefix from live state and reclaim it under pressure.
 #[cfg(feature = "cuda")]
 #[cfg_attr(
     not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
     allow(dead_code)
 )]
-pub(crate) fn apply_live_loop_prefix_pinning(
+pub(crate) fn request_live_loop_prefix(
     mgr: &varena::GpuMemoryManager,
     regions: &[varena::RegionId],
-    activation_reserve_bytes: u64,
+    weight_reservation_bytes: u64,
     stream_slots: usize,
 ) -> Option<varena::PrefixPinSummary> {
     if regions.is_empty() {
         return None;
     }
-    let reserve = usize::try_from(activation_reserve_bytes).unwrap_or(usize::MAX);
-    let weight_budget = mgr.usable_capacity_bytes().saturating_sub(reserve);
-    Some(mgr.pin_loop_prefix_with_stream_slots(regions, weight_budget, stream_slots.max(1)))
+    let budget = usize::try_from(weight_reservation_bytes).unwrap_or(usize::MAX);
+    Some(mgr.pin_loop_prefix_with_stream_slots(regions, budget, stream_slots.max(1)))
 }
 
 #[cfg(test)]
@@ -1450,9 +1471,8 @@ mod tests {
             0
         );
 
-        // 3. `apply_live_loop_prefix_pinning` wires `varena::GpuMemoryManager::pin_loop_prefix_with_stream_slots`
-        //    to classify the maximum fitting prefix `0..K` as persistent `LoopPrefix` and tail
-        //    `K..N` as `StreamTail` after subtracting `activation_reserve_bytes`.
+        // 3. `request_live_loop_prefix` asks varena for the largest prefix `0..K` that fits the
+        //    admitted plan's weight reservation, streaming `K..N`.
         struct NoopWeightSource;
         impl varena::Source for NoopWeightSource {
             fn fill(
@@ -1476,13 +1496,13 @@ mod tests {
             );
         }
         let ids: Vec<varena::RegionId> = regs.iter().map(|r| r.id()).collect();
-        // Usable = 24 MiB, activation_reserve = 8 MiB -> weight budget = 16 MiB (exact fit for 8x2 MiB).
-        let full_pin = apply_live_loop_prefix_pinning(&pin_mgr, &ids, 8 * MIB, 2)
+        // A 16 MiB weight reservation fits all 8x2 MiB blocks.
+        let full_pin = request_live_loop_prefix(&pin_mgr, &ids, 16 * MIB, 2)
             .expect("non-empty region list returns PrefixPinSummary");
         assert!(full_pin.full_resident && full_pin.pinned_count == 8 && full_pin.streamed_count == 0);
-        // Reserve 12 MiB activations -> weight budget = 12 MiB with 2 stream slots -> 4 pinned + 4 tail!
-        let partial_pin = apply_live_loop_prefix_pinning(&pin_mgr, &ids, 12 * MIB, 2)
-            .expect("partial prefix pin");
+        // A 12 MiB weight reservation with 2 stream slots -> 4 pinned + 4 tail.
+        let partial_pin =
+            request_live_loop_prefix(&pin_mgr, &ids, 12 * MIB, 2).expect("partial prefix pin");
         assert!(!partial_pin.full_resident);
         assert_eq!(partial_pin.pinned_count, 4);
         assert_eq!(partial_pin.streamed_count, 4);
@@ -1545,5 +1565,49 @@ mod tests {
         );
         drop(guard);
         assert_eq!(dev_6g.snapshot().reserved_vram_bytes, 0);
+    }
+
+    #[test]
+    fn prefix_request_budget_is_the_admitted_plans_weight_reservation() {
+        // #5295 requested `usable - activation estimate`; for a striped plan (a quarter of the
+        // estimate) that pinned most of the blocks the plan streams.
+        let dev = Arc::new(GpuDeviceResidency::new(-1, 6 * GIB));
+        let spec = |peak_activation_bytes, min_activation_bytes| LiveAdmissionSpec {
+            total_weight_bytes: GIB + 30 * 200 * MIB,
+            pinned_weight_bytes: GIB,
+            block_vmm_bytes: vec![200 * MIB; 30],
+            peak_activation_bytes,
+            min_activation_bytes,
+            steps: 8,
+        };
+
+        let striped = dev
+            .evaluate_live_admission(&spec(5632 * MIB, 1280 * MIB), &BTreeSet::new())
+            .expect("striped floor fits");
+        assert!(matches!(
+            striped.residency_mode,
+            strassen::exec::ResidencyMode::ActivationStriped { .. }
+        ));
+        assert_eq!(striped.activation_reservation_bytes(), 1280 * MIB);
+        assert_eq!(striped.weight_reservation_bytes(), GIB + 200 * MIB);
+
+        let partial = dev
+            .evaluate_live_admission(&spec(GIB, 512 * MIB), &BTreeSet::new())
+            .expect("partial prefix fits");
+        let strassen::exec::ResidencyMode::PartialResidentPin {
+            pinned_prefix_blocks,
+            tail_ring_slots,
+        } = partial.residency_mode
+        else {
+            panic!(
+                "expected PartialResidentPin, got {:?}",
+                partial.residency_mode
+            );
+        };
+        assert_eq!(partial.activation_reservation_bytes(), GIB);
+        assert_eq!(
+            partial.weight_reservation_bytes(),
+            GIB + (pinned_prefix_blocks + tail_ring_slots) as u64 * 200 * MIB
+        );
     }
 }
