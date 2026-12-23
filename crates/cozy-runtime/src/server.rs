@@ -2911,6 +2911,15 @@ impl ExecutorSession {
             }
             Command::AttachSharedWeightSlab(cmd) => Ok(Some(self.on_attach_shared_weight_slab(cmd))),
             Command::DetachSharedWeightSlab(cmd) => Ok(Some(self.on_detach_shared_weight_slab(cmd))),
+            Command::StageExpandRank(cmd) => {
+                write_frame(&mut *writer, &Frame { event: Some(Event::ExpandRankStaged), request_id: cmd.request_id, stamp: Some(cmd.stamp), expand_ready: Some(false), detail: "elastic_gang_not_yet_wired".into(), ..Frame::default() })?;
+                Ok(None)
+            }
+            Command::CancelExpandStage(_) => Ok(None),
+            Command::ReconfigGang(cmd) => {
+                if !cmd.detach { write_frame(&mut *writer, &Frame { event: Some(Event::GangReconfigRejected), request_id: cmd.request_id, stamp: Some(cmd.stamp), detail: "elastic_gang_not_yet_wired".into(), ..Frame::default() })?; }
+                Ok(None)
+            }
         }
     }
 

@@ -1336,7 +1336,11 @@ impl DeviceExecutor {
                     | Event::AckYielded
                     | Event::AckNotYieldable
                     | Event::LenderRestored
-                    | Event::GangResumed,
+                    | Event::GangResumed
+                    | Event::ExpandRankStaged
+                    | Event::GangReconfigStopped
+                    | Event::GangReconfigResumed
+                    | Event::GangReconfigRejected,
                 ) => {
                     if frame.malformed.is_empty() {
                         services.event(&frame);
@@ -1666,6 +1670,10 @@ fn decode_frame(bytes: &[u8]) -> io::Result<Frame> {
         Some("ack_not_yieldable") => Some(Event::AckNotYieldable),
         Some("lender_restored") => Some(Event::LenderRestored),
         Some("gang_resumed") => Some(Event::GangResumed),
+        Some("expand_rank_staged") => Some(Event::ExpandRankStaged),
+        Some("gang_reconfig_stopped") => Some(Event::GangReconfigStopped),
+        Some("gang_reconfig_resumed") => Some(Event::GangReconfigResumed),
+        Some("gang_reconfig_rejected") => Some(Event::GangReconfigRejected),
         _ => None,
     };
     let seq = fields.get("seq").and_then(Value::as_u64);
@@ -1698,7 +1706,11 @@ fn decode_frame(bytes: &[u8]) -> io::Result<Frame> {
                 | Event::AckYielded
                 | Event::AckNotYieldable
                 | Event::LenderRestored
-                | Event::GangResumed,
+                | Event::GangResumed
+                | Event::ExpandRankStaged
+                | Event::GangReconfigStopped
+                | Event::GangReconfigResumed
+                | Event::GangReconfigRejected,
             ),
             _,
         ) => Ok(Frame {

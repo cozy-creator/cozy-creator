@@ -125,7 +125,7 @@ impl Core {
                     if borrower_vram > 0 { r.total_vram >= need && avail >= need } else { r.total_vram >= SHARED_INTERACTIVE_MIN_GPU_BYTES && avail >= SHARED_INTERACTIVE_MIN_AVAIL_BYTES }
                 };
                 r.is_live() && self.can_borrow_gpu(spec, g) && vram_ok && !self.coresident_by_gpu.contains_key(g)
-                    && matches!(&r.state, GpuState::Busy { job_id, gang_gpus, phase } if gang_gpus.len() == 1 && !phase.is_peak() && self.running.get(job_id).is_some_and(|run| run.priority.scheduling_class().is_non_interactive() && run.canceling.is_none() && run.standalone_on_gpu.is_none() && !self.running_has_parked_gpu_ancestor(*job_id)))
+                    && matches!(&r.state, GpuState::Busy { job_id, gang_gpus, phase } if gang_gpus.len() == 1 && !phase.is_peak() && !self.elastic_reconfigs.contains_key(job_id) && self.running.get(job_id).is_some_and(|run| run.priority.scheduling_class().is_non_interactive() && run.canceling.is_none() && run.standalone_on_gpu.is_none() && !self.running_has_parked_gpu_ancestor(*job_id)))
             }).max_by_key(|g| { let r = &self.gpus[g]; (spec.preferred_gpus.contains(g), !spec.model_key.is_empty() && r.warm_models.contains(&spec.model_key), r.ordinal) }) {
                 if let Some(e) = self.queued.remove(&spec.id) { self.record_commit_fairness(&e.spec); self.dispatch_job_with_mode(at, e.spec, vec![gpu], None, DispatchMode::Tier1Coresident, cmds); return true; }
             }
@@ -144,7 +144,7 @@ impl Core {
         // require `total_vram >= borrower_vram` so undersized GPUs (e.g. 8 GiB on a mixed 8+48 GiB
         // node) are never suspended for oversized borrowers (`B5`), and preserve `B1` safety.
         let victim = self.running.iter().filter_map(|(&vid, run)| {
-            if !run.priority.scheduling_class().is_non_interactive() || run.canceling.is_some() || run.standalone_on_gpu.is_some() || self.running_has_parked_gpu_ancestor(vid) || run.is_not_yieldable(at) || self.preemptions.contains_key(&vid) || run.gang_gpus.len() != 1 { return None; }
+            if !run.priority.scheduling_class().is_non_interactive() || run.canceling.is_some() || run.standalone_on_gpu.is_some() || self.running_has_parked_gpu_ancestor(vid) || run.is_not_yieldable(at) || self.preemptions.contains_key(&vid) || self.elastic_reconfigs.contains_key(&vid) || run.gang_gpus.len() != 1 { return None; }
             let lg = run.gang_gpus[0].clone();
             if !self.can_borrow_gpu(spec, &lg) || !self.host_ram_fits_with_victim_yield(spec, vid) { return None; }
             if self.gpus.get(&lg)?.total_vram < borrower_vram || self.coresident_by_gpu.contains_key(&lg) { return None; }
