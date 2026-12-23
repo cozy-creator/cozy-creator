@@ -4146,3 +4146,36 @@ fn persistent_small_alloc_prefers_partially_live_slab_over_idle_slab() {
     assert_eq!(mgr.trim_fast().unwrap(), 2 * MIB);
     assert_eq!(backend.allocated_bytes(), 0);
 }
+
+#[test]
+fn warm_reclaim_checks_physical_progress_between_sessions() {
+    for (target, pending) in [(MIB, false), (3 * MIB, false), (MIB, true), (3 * MIB, true)] {
+        let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+        backend.set_events_start_pending(pending);
+        let ptr = mgr.alloc_persistent(2 * MIB, 1).unwrap();
+        let owner = Arc::clone(&mgr);
+        let _first = mgr.register_hook(Arc::new(FnReclaimHook::new(
+            "first",
+            HookPriority::WarmCache,
+            move |_| {
+                owner.free_persistent(ptr, 1).unwrap();
+                0 // Only the pool can confirm that this backing was released.
+            },
+        )));
+        let seen = Arc::new(AtomicUsize::new(0));
+        let request = Arc::clone(&seen);
+        let _second = mgr.register_hook(Arc::new(FnReclaimHook::new(
+            "second",
+            HookPriority::WarmCache,
+            move |bytes| {
+                request.store(bytes, Ordering::Relaxed);
+                0
+            },
+        )));
+        let report = mgr.reclaim(target).unwrap();
+        assert_eq!(seen.load(Ordering::Relaxed), target.saturating_sub(2 * MIB));
+        assert_eq!(report.reclaimed_bytes, 2 * MIB);
+        assert_eq!(backend.allocated_bytes(), 0);
+    }
+}

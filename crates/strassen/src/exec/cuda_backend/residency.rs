@@ -18,6 +18,9 @@ pub(super) type WeightKey = (String, String);
 /// Only compared during one eviction while all original allocations are alive.
 /// An independently owned buffer has no siblings to retire.
 pub(super) trait PinnedAllocation {
+    fn owners(&self) -> usize {
+        1
+    }
     fn shared_owner(&self) -> Option<usize> {
         None
     }
@@ -27,6 +30,9 @@ impl PinnedAllocation for Vec<u8> {}
 
 #[cfg(any(feature = "cuda", test))]
 impl<T> PinnedAllocation for std::sync::Arc<T> {
+    fn owners(&self) -> usize {
+        Self::strong_count(self)
+    }
     fn shared_owner(&self) -> Option<usize> {
         (Self::strong_count(self) > 1).then(|| Self::as_ptr(self) as usize)
     }
@@ -102,6 +108,62 @@ impl<V: PinnedAllocation> PinnedWeightCache<V> {
             }
         }
         removed.into_iter().collect()
+    }
+
+    /// Pick whole allocations, coldest first. Rank a slab by its hottest sibling.
+    /// Collect while all references are still alive, before invalidating the graph cache.
+    pub(super) fn idle_victims(
+        &self,
+        target: u64,
+        last_use: impl Fn(&WeightKey) -> u64,
+    ) -> BTreeSet<WeightKey> {
+        if target == 0 {
+            return BTreeSet::new();
+        }
+        #[derive(Default)]
+        struct Group<'a> {
+            keys: Vec<&'a WeightKey>,
+            owners: usize,
+            touched: u64,
+            bytes: u64,
+        }
+        let mut groups = Vec::<Group<'_>>::new();
+        let mut shared = BTreeMap::new();
+        for (key, entry) in &self.entries {
+            let index = match entry.buf.shared_owner() {
+                Some(id) => *shared.entry(id).or_insert(groups.len()),
+                None => groups.len(),
+            };
+            if index == groups.len() {
+                groups.push(Group::default());
+            }
+            let g = &mut groups[index];
+            g.keys.push(key);
+            g.owners = g.owners.max(entry.buf.owners());
+            g.touched = g.touched.max(last_use(key));
+            g.bytes = g.bytes.saturating_add(entry.bytes);
+        }
+        // A separate borrower still pins this allocation. Removing cache entries
+        // would cause a reload without releasing the physical slab.
+        groups.retain(|g| g.owners == g.keys.len());
+        groups.sort_by_key(|g| (g.touched, g.bytes));
+        let mut need = target;
+        let mut removed = BTreeSet::new();
+        for cohort in groups.chunk_by(|a, b| a.touched == b.touched) {
+            let mut left = cohort;
+            while need > 0 && !left.is_empty() {
+                // Smallest adequate victim, otherwise take the largest remaining.
+                let i = left.partition_point(|g| g.bytes < need).min(left.len() - 1);
+                let g = &left[i];
+                removed.extend(g.keys.iter().copied().cloned());
+                need = need.saturating_sub(g.bytes);
+                left = &left[..i];
+            }
+            if need == 0 {
+                break;
+            }
+        }
+        removed
     }
 
     pub(super) fn clear(&mut self) {
@@ -218,6 +280,14 @@ impl CapturedGraphCache {
         evicted
     }
 
+    pub(super) fn last_touch_of(&self, key: &WeightKey) -> u64 {
+        self.entries.values()
+            .filter(|g| g.pinned_vas.contains_key(key))
+            .map(|g| g.last_touch)
+            .max()
+            .unwrap_or_default()
+    }
+
     pub(super) fn retire_referencing_keys(
         &mut self,
         evicted_keys: &BTreeSet<WeightKey>,
@@ -284,6 +354,27 @@ mod tests {
         // A subsequent prepare can reload Q alone into the smaller grant.
         cache.insert(wkey("q"), Arc::new(vec![0_u8; 256]), 256);
         assert_eq!(cache.total_bytes(), 512);
+    }
+
+    #[test]
+    fn idle_trim_respects_hot_siblings_and_external_borrowers() {
+        let mut cache = PinnedWeightCache::new();
+        let slab = Arc::new(());
+        cache.insert(wkey("k"), Arc::clone(&slab), 2);
+        cache.insert(wkey("q"), Arc::clone(&slab), 3);
+        cache.insert(wkey("v"), Arc::new(()), 4);
+        cache.insert(wkey("cold"), Arc::new(()), 2);
+        let last_use = |key: &WeightKey| if key.1 == "q" { 9 } else { 0 };
+        assert!(cache.idle_victims(0, last_use).is_empty());
+        assert_eq!(cache.idle_victims(2, last_use), BTreeSet::from([wkey("cold")]));
+        assert_eq!(cache.idle_victims(4, last_use), BTreeSet::from([wkey("v")]));
+        assert_eq!(cache.idle_victims(u64::MAX, last_use),
+            BTreeSet::from([wkey("cold"), wkey("v")]));
+        drop(slab);
+        assert_eq!(cache.idle_victims(5, last_use),
+            BTreeSet::from([wkey("cold"), wkey("v")]));
+        let victims = cache.idle_victims(7, last_use);
+        assert!(victims.contains(&wkey("q")) && victims.contains(&wkey("k")));
     }
 
     #[test]

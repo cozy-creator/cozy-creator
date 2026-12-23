@@ -615,6 +615,10 @@ struct PinnedWeightBuf {
 
 #[cfg(feature = "cuda")]
 impl residency::PinnedAllocation for PinnedWeightBuf {
+    fn owners(&self) -> usize {
+        Arc::strong_count(&self.buf)
+    }
+
     fn shared_owner(&self) -> Option<usize> {
         self.buf.shared_owner()
     }
@@ -861,6 +865,59 @@ struct CudaExecState {
 
 #[cfg(feature = "cuda")]
 impl CudaExecState {
+    // A session lock excludes execution. A plan may own several independent scratch
+    // allocations, so a small shortage need not evict the arena or any weights.
+    fn idle_scratch_bytes(&self) -> usize {
+        let mut bytes = 0usize;
+        for buf in [
+            self.kv_meta_scratch.as_ref(),
+            self.fused_out_scratch.as_ref(),
+            self.quant_act_scratch.as_ref(),
+            self.f32_decode_scratch.as_ref().map(|s| &s.buf),
+            self.arena.as_ref(),
+        ].into_iter().flatten() {
+            bytes = bytes.saturating_add(buf.bytes());
+        }
+        for s in self.staged.values() {
+            bytes = bytes.saturating_add(s.buf.bytes());
+        }
+        for (buf, _) in self.prepared_outputs.values() {
+            bytes = bytes.saturating_add(buf.bytes());
+        }
+        bytes
+    }
+
+    // Graphs and stream dependencies must already be retired. These sizes only
+    // bound victim selection. Physical credit belongs to the manager's pool.
+    fn trim_scratch(&mut self, mut need: usize) {
+        self.prepared_outputs.retain(|_, (buf, _)| {
+            if need == 0 { return true; }
+            need = need.saturating_sub(buf.bytes());
+            false
+        });
+        self.staged.retain(|_, s| {
+            if need == 0 { return true; }
+            need = need.saturating_sub(s.buf.bytes());
+            false
+        });
+        for slot in [
+            &mut self.kv_meta_scratch,
+            &mut self.fused_out_scratch,
+            &mut self.quant_act_scratch,
+        ] {
+            if need == 0 { return; }
+            if let Some(buf) = slot.take() {
+                need = need.saturating_sub(buf.bytes());
+            }
+        }
+        if need > 0 && let Some(s) = self.f32_decode_scratch.take() {
+            need = need.saturating_sub(s.buf.bytes());
+        }
+        if need > 0 {
+            self.arena = None;
+        }
+    }
+
     fn new() -> Self {
         Self {
             dma_ring: None,
@@ -1179,7 +1236,7 @@ impl LiveExecBackend {
                 return;
             }
         }
-        self.drain_ephemeral_internal(false);
+        self.drain_ephemeral_internal(false, usize::MAX);
     }
 
     /// Toggle strict CUDA execution enforcement (`MF10`).
@@ -1936,6 +1993,16 @@ impl LiveExecBackend {
         #[cfg(feature = "cuda")]
         if let Some(state) = &self.cuda_state {
             return state.arena.as_ref().map_or(0, DeviceBuf::bytes);
+        }
+        self.cpu_arena.len()
+    }
+
+    /// Scratch currently owned by this backend, including independent staging
+    /// slots and transient prepared outputs. Excludes any pinned weight slab.
+    pub fn idle_scratch_bytes(&self) -> usize {
+        #[cfg(feature = "cuda")]
+        if let Some(state) = &self.cuda_state {
+            return state.idle_scratch_bytes();
         }
         self.cpu_arena.len()
     }
@@ -9155,11 +9222,11 @@ impl ExecBackend for LiveExecBackend {
     }
 
     fn drain_and_release_ephemeral(&mut self) {
-        self.drain_ephemeral_internal(true);
+        self.drain_ephemeral_internal(true, usize::MAX);
     }
 
     fn drain_ephemeral_keep_pinned(&mut self) {
-        self.drain_ephemeral_internal(false);
+        self.drain_ephemeral_internal(false, usize::MAX);
     }
 
     fn calibrate_budget(
@@ -9751,7 +9818,17 @@ impl LiveExecBackend {
         Ok(handle)
     }
 
-    fn drain_ephemeral_internal(&mut self, clear_pinned: bool) {
+    /// Retire idle execution storage, limiting victim selection to the requested
+    /// shortage. Only the manager can credit bytes once the fences have completed.
+    pub fn reclaim_idle_storage(&mut self, target: usize) {
+        if target > 0 {
+            self.drain_ephemeral_internal(true, target);
+        }
+    }
+
+    fn drain_ephemeral_internal(&mut self, clear_pinned: bool, target: usize) {
+        let before_pinned = self.resident_pinned_bytes();
+        let before_count = self.resident_pinned_weight_count();
         self.declined_captures.clear();
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
@@ -9769,19 +9846,22 @@ impl LiveExecBackend {
                 state.import_staging_cursor = 0;
             }
             if let Some(state) = self.cuda_state.as_mut() {
+                let victims = if clear_pinned && target != usize::MAX {
+                    let shortfall = target.saturating_sub(state.idle_scratch_bytes());
+                    state.pinned.idle_victims(shortfall as u64, |key| {
+                        state.captured_plans.last_touch_of(key)
+                    })
+                } else {
+                    BTreeSet::new()
+                };
                 retire_graphs(&self.engine, state, true);
                 state.prepared_exec_generation =
                     state.prepared_exec_generation.wrapping_add(1).max(1);
                 state.last_residency_mode = None;
                 state.events.clear();
-                state.staged.clear();
-                state.prepared_outputs.clear();
+                state.trim_scratch(target);
                 state.alloc_witness = None;
-                state.arena = None;
-                state.quant_act_scratch = None;
-                state.kv_meta_scratch = None;
-                state.fused_out_scratch = None;
-                state.f32_decode_scratch = None;
+                state.cached_quant_act = None;
                 state.parallel_fork_event = None;
                 state.parallel_join_event = None;
                 state.scratch_val_ptrs.clear();
@@ -9795,8 +9875,12 @@ impl LiveExecBackend {
                 if let Ok(mut guard) = state.cached_ggml_f32_act.lock() {
                     *guard = None;
                 }
-                if clear_pinned {
+                if clear_pinned && target == usize::MAX {
                     state.pinned.clear();
+                    state.pinned_epoch = state.pinned_epoch.wrapping_add(1);
+                    state.warm_graph_fast_paths.clear();
+                } else if !victims.is_empty() {
+                    state.pinned.retain(|key| !victims.contains(key));
                     state.pinned_epoch = state.pinned_epoch.wrapping_add(1);
                     state.warm_graph_fast_paths.clear();
                 }
@@ -9809,11 +9893,21 @@ impl LiveExecBackend {
         {
             pg.clear_workspaces();
         }
+        let shortfall = target.saturating_sub(self.cpu_arena.len());
         self.cpu_arena.clear();
         self.cpu_prepared_outputs.clear();
         self.cpu_staged.clear();
-        if clear_pinned {
+        if clear_pinned && target == usize::MAX {
             self.cpu_pinned.clear();
+        } else if clear_pinned && self.cpu_pinned.len() > 0 {
+            let victims = self.cpu_pinned.idle_victims(shortfall as u64, |_| 0);
+            self.cpu_pinned.retain(|key| !victims.contains(key));
+        }
+        if target != usize::MAX {
+            self.stats.pinned_bytes_evicted_total = self.stats.pinned_bytes_evicted_total
+                .saturating_add(before_pinned.saturating_sub(self.resident_pinned_bytes()));
+            self.stats.pinned_weights_evicted_total = self.stats.pinned_weights_evicted_total
+                .saturating_add(before_count.saturating_sub(self.resident_pinned_weight_count()) as u64);
         }
         self.cpu_ready_events.clear();
         self.cpu_free_events.clear();

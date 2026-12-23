@@ -1150,6 +1150,7 @@ fn image_format_from_media_type(media_type: &str) -> ImageFormat {
 }
 
 fn reclaim_idle_session(
+    target: usize,
     session: &Mutex<AuthorSession>,
     pinned: &AtomicU64,
     arena: &AtomicU64,
@@ -1159,13 +1160,17 @@ fn reclaim_idle_session(
         return 0;
     };
     let before = (sess.backend().resident_pinned_bytes() as usize)
-        .saturating_add(sess.backend().allocated_arena_bytes());
-    if before > 0 {
-        sess.drain_ephemeral();
+        .saturating_add(sess.backend().idle_scratch_bytes());
+    if before > 0 && target > 0 {
+        if target == usize::MAX {
+            sess.drain_ephemeral();
+        } else {
+            sess.backend_mut().reclaim_idle_storage(target);
+        }
     }
     pinned.store(sess.backend().resident_pinned_bytes(), Ordering::Release);
     arena.store(
-        sess.backend().allocated_arena_bytes() as u64,
+        sess.backend().idle_scratch_bytes() as u64,
         Ordering::Release,
     );
     // DeviceBuf drops enqueue stream-fenced PersistentPool retirements. Varena credits
@@ -1192,11 +1197,11 @@ fn register_host_session_reclaim_hook(
                 .load(Ordering::Acquire)
                 .saturating_add(arena_for_est.load(Ordering::Acquire)) as usize
         },
-        move |_target_bytes| {
+        move |target_bytes| {
             let Some(sess_arc) = weak_sess.upgrade() else {
                 return 0;
             };
-            reclaim_idle_session(&sess_arc, &pinned_for_reclaim, &arena_for_reclaim)
+            reclaim_idle_session(target_bytes, &sess_arc, &pinned_for_reclaim, &arena_for_reclaim)
         },
     )
 }
@@ -1217,7 +1222,7 @@ pub struct HostAuthorSession {
     session: Arc<Mutex<AuthorSession>>,
     engine: Arc<Engine>,
     resident_pinned_bytes_atomic: Arc<AtomicU64>,
-    resident_arena_bytes_atomic: Arc<AtomicU64>,
+    resident_scratch_bytes_atomic: Arc<AtomicU64>,
     last_executed_kernels: BTreeSet<String>,
     last_request_spec: RequestSpec,
     last_vram_telemetry: RequestVramTelemetry,
@@ -1249,8 +1254,8 @@ impl HostAuthorSession {
     fn sync_residency_atomics_locked(&self, sess: &AuthorSession) {
         self.resident_pinned_bytes_atomic
             .store(sess.backend().resident_pinned_bytes(), Ordering::Release);
-        self.resident_arena_bytes_atomic.store(
-            sess.backend().allocated_arena_bytes() as u64,
+        self.resident_scratch_bytes_atomic.store(
+            sess.backend().idle_scratch_bytes() as u64,
             Ordering::Release,
         );
     }
@@ -1266,7 +1271,7 @@ impl HostAuthorSession {
         session.rebind_weights(Arc::clone(&store));
         let pinned_atomic = Arc::new(AtomicU64::new(session.backend().resident_pinned_bytes()));
         let arena_atomic = Arc::new(AtomicU64::new(
-            session.backend().allocated_arena_bytes() as u64,
+            session.backend().idle_scratch_bytes() as u64,
         ));
         let session = Arc::new(Mutex::new(session));
         let reclaim_guard =
@@ -1278,7 +1283,7 @@ impl HostAuthorSession {
             session,
             engine,
             resident_pinned_bytes_atomic: pinned_atomic,
-            resident_arena_bytes_atomic: arena_atomic,
+            resident_scratch_bytes_atomic: arena_atomic,
             last_executed_kernels: BTreeSet::new(),
             last_request_spec: spec,
             last_vram_telemetry: RequestVramTelemetry::default(),
@@ -1397,11 +1402,11 @@ impl HostAuthorSession {
         self.last_executed_kernels.clone()
     }
 
-    /// Last settled residency, including the activation arena (lock-free atomic view).
+    /// Last settled residency, including scratch and staging (lock-free atomic view).
     #[inline]
     pub fn resident_gpu_bytes(&self) -> u64 {
         self.resident_pinned_bytes()
-            .saturating_add(self.resident_arena_bytes_atomic.load(Ordering::Acquire))
+            .saturating_add(self.resident_scratch_bytes_atomic.load(Ordering::Acquire))
     }
 
     /// Resident pinned GPU weight bytes currently held by this session (lock-free atomic view).
@@ -3164,9 +3169,10 @@ mod tests {
         );
         let reclaim = || {
             reclaim_idle_session(
+                usize::MAX,
                 &host.session,
                 &host.resident_pinned_bytes_atomic,
-                &host.resident_arena_bytes_atomic,
+                &host.resident_scratch_bytes_atomic,
             )
         };
         let busy = host.session.lock().unwrap();

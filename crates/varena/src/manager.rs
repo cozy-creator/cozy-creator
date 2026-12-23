@@ -2934,21 +2934,33 @@ impl GpuMemoryManager {
             }
         }
 
-        // Step B (STRICTLY OFF-LOCK): release warm ephemera (LoRA cache / cuDNN scratch / VAE).
-        if freed < target_bytes {
-            let rem = target_bytes.saturating_sub(freed);
-            let hook_freed = self.run_hooks_off_lock(HookPriority::WarmCache, rem, protect);
-            freed = freed.saturating_add(hook_freed);
-            if hook_freed > 0 {
-                self.refresh_device_ceiling();
+        // Warm hooks queue persistent frees. Poll after each idle owner, rather
+        // than asking every session to release the same bytes before one poll.
+        // Pending fences limit the next request but never count as physical
+        // progress. Rung 4 reconciles them with its existing off-lock waits.
+        let pending_before = self.persistent_stats().pending_fence_bytes;
+        let mut queued = 0;
+        for hook in self.hooks.snapshot(HookPriority::WarmCache) {
+            let rem = target_bytes.saturating_sub(freed).saturating_sub(queued);
+            if rem == 0 {
+                break;
             }
-
-            // Step C: non-blocking poll of any stream-fenced PersistentPool frees released by
-            // WarmCache hooks (e.g. cuDNN scratch) so already-completed slabs unmap immediately
-            // without any whole-device `ctx_synchronize()`.
+            if is_hook_owner_protected(hook.owner_id(), protect) {
+                continue;
+            }
+            let direct = {
+                let _hook_scope = ReclaimHookScopeGuard::enter();
+                hook.reclaim(rem)
+            };
+            if direct > 0 {
+                self.refresh_device_ceiling();
+                freed = freed.saturating_add(direct);
+            }
             let (pool_freed, pool_err) = {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                self.poll_persistent_locked(&mut st, excluded_streams)
+                let res = self.poll_persistent_locked(&mut st, excluded_streams);
+                queued = st.persistent.stats().pending_fence_bytes.saturating_sub(pending_before);
+                res
             };
             if pool_freed > 0 {
                 self.account_persistent_sub(pool_freed);
