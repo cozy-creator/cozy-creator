@@ -25,9 +25,9 @@ use crate::author::host_tensor::HostTensor;
 use crate::author::net::{AuthorError, AuthorResult, WeightMeta, WeightResolver, WeightSlot};
 use crate::author::pipeline::{decode_f32_slice, encode_f32_slice};
 use crate::exec::adapter_cache::{
-    BakedWeightCache, BakedWeightKey, DenseWeightSpec, EngineDenseLoraGpuBaker,
-    bake_int8_convrot_weight_bytes, bake_weight_bytes, compute_adapter_stack_digest,
-    next_source_instance_id,
+    BakedWeightCache, BakedWeightKey, DenseWeightSpec, EngineDenseLoraGpuBaker, NVFP4_BLOCK,
+    bake_fp8_rowwise_weight_bytes, bake_int8_convrot_weight_bytes, bake_nvfp4_weight_bytes,
+    bake_quantized_stack, bake_weight_bytes, compute_adapter_stack_digest, next_source_instance_id,
 };
 #[cfg(feature = "cuda")]
 use crate::exec::adapter_cache::{
@@ -501,6 +501,36 @@ pub fn apply_adapter_overlay_bytes(
         .map(|(b, _)| b)
         .map_err(AuthorError::Exec);
     }
+    if encoding == WeightEncoding::Fp8 {
+        if !is_lora_bakeable_encoding(encoding, Some(&[out_f, in_f]), base_bytes.len() as u64) {
+            return Err(AuthorError::InvalidOp {
+                op: format!("adapter_overlay({module_key})"),
+                detail: format!(
+                    "fp8.rowwise LoRA overlay requires non-zero shape and canonical packed byte length (got [{out_f}, {in_f}], {} B)",
+                    base_bytes.len()
+                ),
+            });
+        }
+        return bake_fp8_rowwise_weight_bytes(
+            loras, module_key, base_bytes, out_f, in_f, None, None,
+        )
+        .map(|(b, _)| b)
+        .map_err(AuthorError::Exec);
+    }
+    if encoding == WeightEncoding::NvFp4 {
+        if !is_lora_bakeable_encoding(encoding, Some(&[out_f, in_f]), base_bytes.len() as u64) {
+            return Err(AuthorError::InvalidOp {
+                op: format!("adapter_overlay({module_key})"),
+                detail: format!(
+                    "nvfp4 LoRA overlay requires in_features % {NVFP4_BLOCK} == 0 and canonical packed byte length (got [{out_f}, {in_f}], {} B)",
+                    base_bytes.len()
+                ),
+            });
+        }
+        return bake_nvfp4_weight_bytes(loras, module_key, base_bytes, out_f, in_f, None, None)
+            .map(|(b, _)| b)
+            .map_err(AuthorError::Exec);
+    }
     if !is_dense_encoding(encoding) {
         return Err(AuthorError::InvalidOp {
             op: format!("adapter_overlay({module_key})"),
@@ -544,16 +574,30 @@ fn is_lora_bakeable_encoding(
     if is_dense_encoding(encoding) {
         return true;
     }
-    if encoding == WeightEncoding::Int8
-        && let Some(&[n, k]) = shape
-        && n > 0
-        && k > 0
-        && k.is_multiple_of(INT8_ROTATION as usize)
-        && let Some(layout) = WeightEncoding::Int8.quant_layout(&[n, k])
-    {
-        return layout.bytes == bytes;
+    let Some(&[n, k]) = shape else {
+        return false;
+    };
+    if n == 0 || k == 0 {
+        return false;
     }
-    false
+    match encoding {
+        WeightEncoding::Int8 => {
+            k.is_multiple_of(INT8_ROTATION as usize)
+                && WeightEncoding::Int8
+                    .quant_layout(&[n, k])
+                    .is_some_and(|layout| layout.bytes == bytes)
+        }
+        WeightEncoding::Fp8 => WeightEncoding::Fp8
+            .quant_layout(&[n, k])
+            .is_some_and(|layout| layout.bytes == bytes),
+        WeightEncoding::NvFp4 => {
+            k.is_multiple_of(NVFP4_BLOCK)
+                && WeightEncoding::NvFp4
+                    .quant_layout(&[n, k])
+                    .is_some_and(|layout| layout.bytes == bytes)
+        }
+        _ => false,
+    }
 }
 
 /// Filter `adapters` down to an optional `ops.slot_with(role, &set)` subset (`A11`).
@@ -769,20 +813,59 @@ fn validate_overlay(st: &StoreState, overlay: &AdapterOverlay) -> AuthorResult<(
                 ),
             }));
         }
-        #[cfg(feature = "cuda")]
-        if is_cuda_bake
-            && entry.meta.encoding == WeightEncoding::Int8
-            && let Some(eng) = st.bake_engine.as_deref()
-            && eng
-                .cuda_inner()
-                .is_ok_and(|c| !c.ops().has_lora_bake_int8_convrot())
+        if matches!(entry.meta.encoding, WeightEncoding::Fp8 | WeightEncoding::NvFp4)
+            && deltas.iter().any(|d| d.dora_magnitude.is_some())
         {
             return Err(AuthorError::Exec(ExecError::Unsupported {
                 context: format!("CheckpointWeightStore::set_adapters({slot}:{key})"),
                 detail: format!(
-                    "loaded CUDA kernel sidecar does not export lora_bake_int8_hadamard for '{slot}:{key}'"
+                    "{}DoRA baking for '{slot}:{key}' ({}) is unsupported before Ready",
+                    if is_cuda_bake { "CUDA GPU " } else { "" },
+                    entry.meta.encoding,
                 ),
             }));
+        }
+        #[cfg(feature = "cuda")]
+        if is_cuda_bake && let Some(eng) = st.bake_engine.as_deref() {
+            match entry.meta.encoding {
+                WeightEncoding::Int8
+                    if eng
+                        .cuda_inner()
+                        .is_ok_and(|c| !c.ops().has_lora_bake_int8_convrot()) =>
+                {
+                    return Err(AuthorError::Exec(ExecError::Unsupported {
+                        context: format!("CheckpointWeightStore::set_adapters({slot}:{key})"),
+                        detail: format!(
+                            "loaded CUDA kernel sidecar does not export lora_bake_int8_hadamard for '{slot}:{key}'"
+                        ),
+                    }));
+                }
+                WeightEncoding::Fp8
+                    if eng
+                        .cuda_inner()
+                        .is_ok_and(|c| !c.ops().has_lora_bake_fp8_rowwise()) =>
+                {
+                    return Err(AuthorError::Exec(ExecError::Unsupported {
+                        context: format!("CheckpointWeightStore::set_adapters({slot}:{key})"),
+                        detail: format!(
+                            "loaded CUDA kernel sidecar does not export lora_bake_fp8_rowwise for '{slot}:{key}'"
+                        ),
+                    }));
+                }
+                WeightEncoding::NvFp4
+                    if eng
+                        .cuda_inner()
+                        .is_ok_and(|c| !c.ops().has_lora_bake_nvfp4()) =>
+                {
+                    return Err(AuthorError::Exec(ExecError::Unsupported {
+                        context: format!("CheckpointWeightStore::set_adapters({slot}:{key})"),
+                        detail: format!(
+                            "loaded CUDA kernel sidecar does not export lora_bake_nvfp4 for '{slot}:{key}'"
+                        ),
+                    }));
+                }
+                _ => {}
+            }
         }
         if let Some(ref shape) = entry.meta.shape {
             for d in &deltas {
@@ -1974,13 +2057,30 @@ impl CheckpointWeightStore {
                         ),
                     });
                 }
+                #[cfg(feature = "cuda")]
+                let mut refit_rank = 0usize;
                 for ov in &matching_overlays {
                     #[cfg(feature = "cuda")]
                     if is_cuda_bake {
                         let deltas = ov.loras.deltas_for(mk);
                         let out_f = deltas[0].out_features;
                         let in_f = deltas[0].in_features;
-                        let total_rank: usize = deltas.iter().map(|d| d.rank).sum();
+                        // A single scale refit needs the combined rank across
+                        // overlays. Other lanes reuse the buffers per overlay.
+                        let refit = matches!(
+                            entry.meta.encoding,
+                            WeightEncoding::Fp8 | WeightEncoding::NvFp4
+                        );
+                        let initial = if refit { refit_rank } else { 0 };
+                        let total_rank = deltas.iter().try_fold(initial, |rank, d| {
+                            rank.checked_add(d.rank).ok_or_else(|| ExecError::Unsupported {
+                                context: format!("prepare_adapters({}:{})", w.slot, w.key),
+                                detail: "stacked adapter rank overflow".into(),
+                            })
+                        })?;
+                        if refit {
+                            refit_rank = total_rank;
+                        }
                         let up_b = out_f.saturating_mul(total_rank).saturating_mul(4);
                         let down_b = total_rank.saturating_mul(in_f).saturating_mul(4);
                         max_scratch_req.up_bytes = max_scratch_req.up_bytes.max(up_b);
@@ -1999,11 +2099,19 @@ impl CheckpointWeightStore {
                                         max_scratch_req.raw_bytes.max(raw_b);
                                 }
                             }
-                            WeightEncoding::Int8 => {
+                            WeightEncoding::Int8 | WeightEncoding::Fp8 => {
                                 let packed_b = usize::try_from(entry.meta.bytes).unwrap_or(0);
                                 max_scratch_req.raw_bytes = max_scratch_req.raw_bytes.max(packed_b);
                                 max_scratch_req.dst_packed_bytes =
                                     max_scratch_req.dst_packed_bytes.max(packed_b);
+                            }
+                            WeightEncoding::NvFp4 => {
+                                let packed_b = usize::try_from(entry.meta.bytes).unwrap_or(0);
+                                max_scratch_req.raw_bytes = max_scratch_req.raw_bytes.max(packed_b);
+                                max_scratch_req.dst_packed_bytes =
+                                    max_scratch_req.dst_packed_bytes.max(packed_b);
+                                max_scratch_req.amax_scratch_bytes =
+                                    max_scratch_req.amax_scratch_bytes.max(256);
                             }
                             _ => {}
                         }
@@ -2154,6 +2262,28 @@ fn bake_entry_with_adapters(
     scratch_ref: BakeScratchRef<'_>,
 ) -> Result<(Vec<u8>, bool), ExecError> {
     let mut bytes = load_raw_entry(entry, ctx)?;
+    if matches!(entry.meta.encoding, WeightEncoding::Fp8 | WeightEncoding::NvFp4) {
+        // The caller already resolved this weight's named subset. Gather only
+        // the active factors for this slot and key, without copying matrices.
+        let deltas: Vec<_> = adapters
+            .iter()
+            .filter(|(_, ov)| ov.applies_to_slot(slot))
+            .flat_map(|(_, ov)| ov.loras.deltas_for(mk))
+            .collect();
+        #[cfg(feature = "cuda")]
+        let scratch = scratch_ref
+            .cuda_scratch
+            .map(|sc| sc.lock().unwrap_or_else(|e| e.into_inner()));
+        return bake_quantized_stack(
+            entry.meta.encoding,
+            &deltas,
+            mk,
+            &bytes,
+            bake_engine,
+            #[cfg(feature = "cuda")]
+            scratch.as_deref(),
+        );
+    }
     let mut any_gpu = false;
     for (_, ov) in adapters {
         if ov.is_empty() || !ov.applies_to_slot(slot) {
@@ -4180,5 +4310,234 @@ mod tests {
             ws.load_weight_bytes("te", "blk.0.ffn_gate.weight").unwrap(),
             raw_chunk[ALIGN as usize..ALIGN as usize + 288]
         );
+    }
+
+    #[test]
+    fn checkpoint_weight_store_bakes_fp8_and_nvfp4_lora_with_cache_and_still_refuses_ggml() {
+        use crate::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
+        use crate::exec::adapter_cache::{
+            BakedWeightCache, decode_fp8_rowwise_packed, decode_nvfp4_packed,
+            encode_fp8_rowwise_packed, encode_nvfp4_packed,
+        };
+
+        let (n, k, rank) = (16usize, 64usize, 4usize);
+        let base_w: Vec<f32> = (0..n * k)
+            .map(|i| (((i * 37 + 11) % 101) as f32 - 50.0) * 0.01)
+            .collect();
+        let down: Vec<f32> = (0..rank * k)
+            .map(|i| (((i * 19 + 5) % 41) as f32 - 20.0) * 0.015)
+            .collect();
+        let up: Vec<f32> = (0..n * rank)
+            .map(|i| (((i * 23 + 7) % 43) as f32 - 21.0) * 0.015)
+            .collect();
+
+        let fp8_base = encode_fp8_rowwise_packed(&base_w, n, k).unwrap();
+        let nvfp4_base = encode_nvfp4_packed(&base_w, n, k).unwrap();
+
+        let delta = LoraLayerDelta::new(
+            "proj",
+            k,
+            n,
+            rank,
+            8.0,
+            down,
+            up,
+            None,
+            LoraFormat::StandardLora,
+        )
+        .unwrap();
+        let lora = Arc::new(LoraSet::empty().with_adapter(LoraAdapter::from_layers(
+            "quant_lora",
+            LoraFormat::StandardLora,
+            0.5,
+            vec![delta],
+        )));
+
+        for (enc, base_bytes) in [
+            (WeightEncoding::Fp8, fp8_base),
+            (WeightEncoding::NvFp4, nvfp4_base),
+        ] {
+            let store = CheckpointWeightStore::new();
+            let cache = Arc::new(BakedWeightCache::new(16 << 20));
+            store.attach_baked_cache(Arc::clone(&cache), None);
+            store
+                .insert_bytes("model", "proj.weight", [n, k], enc, base_bytes.clone())
+                .unwrap();
+
+            let digest = store
+                .set_adapters(AdapterOverlay::from_lora_set(Arc::clone(&lora)))
+                .unwrap_or_else(|e| panic!("{enc} set_adapters should succeed: {e}"));
+            assert_ne!(digest, 0);
+
+            let baked = store.load_weight_bytes("model", "proj.weight").unwrap();
+            assert_eq!(baked.len(), base_bytes.len());
+            assert_ne!(baked, base_bytes, "{enc} baked weight must differ from base");
+
+            // Decode and ensure all values remain finite.
+            let decoded = match enc {
+                WeightEncoding::Fp8 => decode_fp8_rowwise_packed(&baked, n, k).unwrap(),
+                WeightEncoding::NvFp4 => decode_nvfp4_packed(&baked, n, k).unwrap(),
+                _ => unreachable!(),
+            };
+            assert!(decoded.iter().all(|v| v.is_finite()));
+
+            // Clearing adapters restores exact base bytes.
+            store.clear_adapters();
+            assert_eq!(
+                store.load_weight_bytes("model", "proj.weight").unwrap(),
+                base_bytes
+            );
+        }
+
+        // GGML remains honestly refused before Ready when targeted by a LoRA.
+        let ggml_store = CheckpointWeightStore::new();
+        ggml_store
+            .insert_bytes("model", "proj.weight", [n, k], WeightEncoding::GgmlQ8_0, vec![0u8; n * (k / 32) * 34])
+            .unwrap();
+        let err = ggml_store
+            .set_adapters(AdapterOverlay::from_lora_set(lora))
+            .expect_err("GGML LoRA must still be refused");
+        assert!(
+            err.to_string().contains("ggml_q8_0"),
+            "expected ggml refusal, got {err}"
+        );
+    }
+
+    #[test]
+    fn opposing_named_fp8_nvfp4_loras_preserve_small_coeff_and_subset_isolation() {
+        use crate::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
+        use crate::exec::adapter_cache::{
+            BakedWeightCache, decode_fp8_rowwise_packed, decode_nvfp4_packed,
+            encode_fp8_rowwise_packed, encode_nvfp4_packed,
+        };
+
+        let (n, k) = (16usize, 64usize);
+        // Codex #5420 item #1 adversarial control: base row 0 = [1/64, 0, ...], with opposing
+        // rank-1 unit deltas on column 1 from separately named overlays "pos" (+1) and "neg" (-1).
+        // Repeated per-overlay quantization would scale row 0 to amax=1.0 and erase col 0 (1/64 -> 0);
+        // grouped single-refit baking sums +1 + -1 = 0 before quantizing and preserves 1/64!
+        let mut base_w = vec![0.0_f32; n * k];
+        base_w[0] = 1.0 / 64.0;
+        for row in 1..n {
+            base_w[row * k] = 0.0625;
+        }
+        let mut down_pos = vec![0.0_f32; k];
+        down_pos[1] = 1.0;
+        let mut down_neg = vec![0.0_f32; k];
+        down_neg[1] = -1.0;
+        let mut up_row0 = vec![0.0_f32; n];
+        up_row0[0] = 1.0;
+
+        let make_overlay = |name: &str, down: Vec<f32>| {
+            let d = LoraLayerDelta::new(
+                "proj",
+                k,
+                n,
+                1,
+                1.0,
+                down,
+                up_row0.clone(),
+                None,
+                LoraFormat::StandardLora,
+            )
+            .unwrap();
+            AdapterOverlay::from_lora_set(Arc::new(LoraSet::empty().with_adapter(
+                LoraAdapter::from_layers(name, LoraFormat::StandardLora, 1.0, vec![d]),
+            )))
+            .with_slot("model")
+        };
+
+        let dora_delta = LoraLayerDelta::new(
+            "proj",
+            k,
+            n,
+            1,
+            1.0,
+            down_pos.clone(),
+            up_row0.clone(),
+            Some(vec![1.0_f32; n]),
+            LoraFormat::Dora,
+        )
+        .unwrap();
+        let dora_overlay = AdapterOverlay::from_lora_set(Arc::new(LoraSet::empty().with_adapter(
+            LoraAdapter::from_layers("dora_bad", LoraFormat::Dora, 1.0, vec![dora_delta]),
+        )))
+        .with_slot("model");
+
+        for enc in [WeightEncoding::Fp8, WeightEncoding::NvFp4] {
+            let base_bytes = match enc {
+                WeightEncoding::Fp8 => encode_fp8_rowwise_packed(&base_w, n, k).unwrap(),
+                WeightEncoding::NvFp4 => encode_nvfp4_packed(&base_w, n, k).unwrap(),
+                _ => unreachable!(),
+            };
+            let aux_base = base_bytes.clone();
+            let store = CheckpointWeightStore::new();
+            let cache = Arc::new(BakedWeightCache::new(16 << 20));
+            store.attach_baked_cache(Arc::clone(&cache), None);
+            store
+                .insert_bytes("model", "proj.weight", [n, k], enc, base_bytes.clone())
+                .unwrap();
+            store
+                .insert_bytes("aux", "proj.weight", [n, k], enc, aux_base.clone())
+                .unwrap();
+
+            store
+                .push_adapter("pos", make_overlay("pos", down_pos.clone()))
+                .unwrap();
+            let digest_both = store
+                .push_adapter("neg", make_overlay("neg", down_neg.clone()))
+                .unwrap();
+
+            // 1. Full opposing stack ("pos" + "neg"): single refit preserves col 0 = 1/64, col 1 = 0!
+            let full_bytes = store.load_weight_bytes("model", "proj.weight").unwrap();
+            let full_dec = match enc {
+                WeightEncoding::Fp8 => decode_fp8_rowwise_packed(&full_bytes, n, k).unwrap(),
+                WeightEncoding::NvFp4 => decode_nvfp4_packed(&full_bytes, n, k).unwrap(),
+                _ => unreachable!(),
+            };
+            assert!(
+                (full_dec[0] - 1.0 / 64.0).abs() < 1e-4,
+                "{enc}: opposing named LoRAs erased col 0 (got {}, expected {})",
+                full_dec[0],
+                1.0 / 64.0
+            );
+            assert!(
+                full_dec[1].abs() < 1e-4,
+                "{enc}: opposing named LoRAs left residual on col 1 (got {})",
+                full_dec[1]
+            );
+
+            // 2. Disjoint slot "aux" stays untouched by overlays targeting "model".
+            assert_eq!(
+                store.load_weight_bytes("aux", "proj.weight").unwrap(),
+                aux_base
+            );
+
+            // 3. Subset selection ("pos" only) applies +1.0 on col 1 cleanly.
+            let pos_ref = WeightRef::new("model", "proj.weight", base_bytes.len() as u64, enc)
+                .with_adapter_subset(Some(vec!["pos".to_owned()]));
+            store.prepare_adapters_for_refs(&[pos_ref.clone()]).unwrap();
+            let pos_bytes = store.load_weight_bytes_for_ref(&pos_ref).unwrap();
+            let pos_dec = match enc {
+                WeightEncoding::Fp8 => decode_fp8_rowwise_packed(&pos_bytes, n, k).unwrap(),
+                WeightEncoding::NvFp4 => decode_nvfp4_packed(&pos_bytes, n, k).unwrap(),
+                _ => unreachable!(),
+            };
+            assert!(
+                (pos_dec[1] - 1.0).abs() < 0.05,
+                "{enc}: pos-only subset expected ~1.0 on col 1, got {}",
+                pos_dec[1]
+            );
+
+            // 4. DoRA refusal preserves active stack digest without mutation.
+            let err = store
+                .push_adapter("dora_bad", dora_overlay.clone())
+                .expect_err("DoRA on FP8/NVFP4 must refuse");
+            assert!(
+                matches!(err, AuthorError::Exec(ExecError::Unsupported { .. })),
+                "{enc}: expected ExecError::Unsupported for DoRA, got {err:?}"
+            );
+            assert_eq!(store.adapter_digest(), digest_both);
+        }
     }
 }
