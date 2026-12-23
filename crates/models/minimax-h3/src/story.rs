@@ -62,8 +62,6 @@ pub const KEEP_LOOK_RETENTION: &str = "fully_preserved - keep the look shown in 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StoryReferenceKind {
-    /// A picture whose content the caller has not classified.
-    Image,
     Character,
     Prop,
     Background,
@@ -79,7 +77,7 @@ impl StoryReferenceKind {
     #[inline]
     pub const fn ref_kind(self) -> RefKind {
         match self {
-            Self::Image | Self::Character | Self::Prop | Self::Background | Self::WorldState => RefKind::Image,
+            Self::Character | Self::Prop | Self::Background | Self::WorldState => RefKind::Image,
             Self::Audio => RefKind::Audio,
             Self::Video | Self::AnchorVideo => RefKind::Video,
         }
@@ -88,7 +86,7 @@ impl StoryReferenceKind {
     #[inline]
     pub const fn slot_kind(self) -> &'static str {
         match self {
-            Self::Image | Self::Character | Self::Prop | Self::Background | Self::WorldState => "picture",
+            Self::Character | Self::Prop | Self::Background | Self::WorldState => "picture",
             Self::Audio => "audio",
             Self::Video | Self::AnchorVideo => "video",
         }
@@ -97,7 +95,6 @@ impl StoryReferenceKind {
     #[inline]
     pub const fn role_name(self) -> &'static str {
         match self {
-            Self::Image => "subject",
             Self::Character => "character",
             Self::Prop => "prop",
             Self::Background => "background",
@@ -113,8 +110,7 @@ impl StoryReferenceKind {
             return Self::WorldState;
         }
         match asset_type.trim().to_ascii_lowercase().as_str() {
-            "" => Self::Image,
-            "character" | "person" => Self::Character,
+            "" | "character" | "person" => Self::Character,
             "prop" | "object" => Self::Prop,
             "environment" | "background" | "scene" | "location" | "set" => Self::Background,
             _ => Self::WorldState,
@@ -1143,3 +1139,4 @@ fn starts_with_base_audio_header(text: &str) -> bool {
         .and_then(|l| parse_section_line(l.strip_suffix('\r').unwrap_or(l)))
         .is_some_and(|p| matches!(p.canonical, "overall_soundscape" | "non_diegetic_music"))
 }
+
