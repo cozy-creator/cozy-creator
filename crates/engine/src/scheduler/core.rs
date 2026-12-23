@@ -788,6 +788,31 @@ impl Core {
         if widths.is_empty() {
             return None;
         }
+        // Only the waiting parent's observed RAM and its shared slab are
+        // unavoidable. An unrelated active job or idle cache can still retire.
+        // Count a slab shared by parent and child once, as in host_ram_fits_on_gpus.
+        if self.host_budget_limit_bytes > 0 {
+            let observed = self.gpus.get(&sp.gpu).filter(|r| r.nvml_free.is_some()).map_or(0, |r| r.host_used);
+            let child_key = slab_key_for(spec);
+            let mut retained = observed;
+            let mut child_slab = spec.shared_slab_bytes;
+            if let Some(parent_key) = self.running.get(&caller).and_then(|r| r.slab_id.as_ref()) {
+                if let Some((bytes, _)) = self.shared_slabs.get(parent_key) {
+                    retained = retained.saturating_add(*bytes);
+                    if child_key.as_ref() == Some(parent_key) {
+                        child_slab = 0;
+                    }
+                }
+            }
+            let min_width = widths.iter().copied().min().unwrap_or(1);
+            let need = spec.per_rank_host_ram_bytes.saturating_mul(u64::from(min_width)).saturating_add(child_slab);
+            if retained.saturating_add(need) > self.host_budget_limit_bytes {
+                return Some(format!(
+                    "insufficient host RAM while parent is parked: parent retains {retained} B, child needs {need} B, budget {} B",
+                    self.host_budget_limit_bytes
+                ));
+            }
+        }
         if !widths.contains(&1) {
             let capable: Vec<_> = self
                 .gpus
