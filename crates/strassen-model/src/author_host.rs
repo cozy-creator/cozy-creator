@@ -43,7 +43,7 @@ use strassen_media::image::{decode_image_file_rgb, decode_image_file_rgba};
 use strassen_media::mux::Mp4Reader;
 use strassen_media::resize::{RoundingMode, resize_lanczos3_rgb8};
 
-use crate::ctx::{EmittedSidecar, RunCtx, RunProgressSink};
+use crate::ctx::{EmittedSidecar, PreviewFrame, RunCtx, RunProgressSink};
 use crate::entrypoint_pkg::{
     EntrypointMountPlan, EntrypointPrepareHints, SlotMountKind, StagedMediaRegistration,
     StagedVideoRegistration,
@@ -54,8 +54,6 @@ use crate::native_llm::{
     inspect_cozytensors_te_arch, inspect_gguf_te_arch, load_checkpoint_system_prompt,
     mount_cozytensors_llm_into_store, mount_gguf_llm_into_store,
 };
-use crate::oracle::TapSample;
-use crate::preview::PreviewFrame;
 use crate::text_encoder::{
     TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest, TextEncodeRgbImage,
     TextEncodeVideoClip, TextEncoderService,
@@ -880,63 +878,6 @@ impl TextEncoderRole for RunCtxTextEncoderRole<'_, '_, '_> {
             .map(|(spec, out)| text_output_to_encoded_host(role, &self.backend_id, spec, out, None))
             .collect()
     }
-}
-
-/// Mount a HuggingFace-style `.cozytensors` LLM / VLM text-encoder component into `store` under
-/// `slot` (with HF LLM aliases and without `lm_head`), returning `(config_json_bytes, Tokenizer)`
-/// when the checkpoint carries an extractable transformer component, `config.json`, and
-/// `tokenizer.json`.
-pub fn mount_hf_llm_checkpoint_slot(
-    store: &CheckpointWeightStore,
-    slot: &str,
-    ckpt: &Arc<tensorfs::store::Checkpoint>,
-) -> Option<(Vec<u8>, Tokenizer)> {
-    let comp = ckpt
-        .header()
-        .component(slot)
-        .or_else(|| ckpt.header().component("text_encoder"))
-        .or_else(|| ckpt.header().component("model"))
-        .or_else(|| {
-            ckpt.components().iter().find(|c| {
-                c.tensors
-                    .iter()
-                    .any(|t| t.key.contains("layers.0.") || t.key.contains("blk.0."))
-            })
-        })?;
-    let cfg_bytes = comp
-        .assets
-        .keys()
-        .find(|k| *k == "config.json" || k.ends_with("/config.json"))
-        .and_then(|k| ckpt.asset(&comp.name, k).ok())
-        .or_else(|| serde_json::to_vec(&comp.config).ok())?;
-    let mut tok_bytes = None;
-    let mut tok_cfg_bytes = None;
-    for c in std::iter::once(comp).chain(ckpt.components().iter().filter(|c| c.name != comp.name)) {
-        for key in c.assets.keys() {
-            if tok_bytes.is_none()
-                && (key == "tokenizer.json" || key.ends_with("/tokenizer.json"))
-            {
-                tok_bytes = ckpt.asset(&c.name, key).ok();
-            }
-            if tok_cfg_bytes.is_none()
-                && (key == "tokenizer_config.json" || key.ends_with("/tokenizer_config.json"))
-            {
-                tok_cfg_bytes = ckpt.asset(&c.name, key).ok();
-            }
-        }
-    }
-    let mut tok = Tokenizer::from_hf_tokenizer_json(&tok_bytes?).ok()?;
-    if let Some(ref cfg_b) = tok_cfg_bytes {
-        tok = tok.with_hf_tokenizer_config_json(cfg_b).ok()?;
-    }
-    store
-        .mount(
-            CheckpointMount::new(slot, Arc::clone(ckpt), &comp.name)
-                .with_hf_llm_aliases()
-                .without_lm_head(),
-        )
-        .ok()?;
-    Some((cfg_bytes, tok))
 }
 
 /// Default background high-water VRAM polling interval (`S5`, 50 ms).
@@ -2573,7 +2514,6 @@ impl HostAuthorSession {
         let profile = ctx.profile();
         let attention_backend = ctx.attention_backend();
         let work_dir = ctx.work_dir().map(Path::to_path_buf);
-        let tap_enabled = ctx.tap_enabled();
         let vram_reliever = ctx.vram_reliever();
         let bound_weight_slots: Vec<String> = ctx
             .weights()
@@ -2625,7 +2565,6 @@ impl HostAuthorSession {
                 VramHighWaterMonitor::start(Arc::clone(&engine), DEFAULT_VRAM_SAMPLING_INTERVAL_MS);
             &local_monitor
         };
-        let collected_taps: Arc<Mutex<Vec<TapSample>>> = Arc::new(Mutex::new(Vec::new()));
 
         let (res, req_meta, peak_plan_vram_bytes, executed_kernels, end_resident_pinned) = {
             let mut sess_guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
@@ -2739,14 +2678,6 @@ impl HostAuthorSession {
                     }
                 });
             }
-            if tap_enabled {
-                let taps = Arc::clone(&collected_taps);
-                host = host.with_tap_f32_cb(move |name, step, shape, values| {
-                    if let Ok(mut g) = taps.lock() {
-                        g.push(TapSample::from_f32_slice(name, step, shape, "F32", values));
-                    }
-                });
-            }
             if let Some(gate) = yield_gate {
                 host = host.with_yield_gate(gate);
             }
@@ -2838,11 +2769,6 @@ impl HostAuthorSession {
             (out, collected, plan_peak, kernels, pinned_end)
         };
 
-        if let Ok(mut taps) = collected_taps.lock() {
-            for sample in taps.drain(..) {
-                ctx.tap_recorder_mut().record(sample, None);
-            }
-        }
         if adapter_switched && res.is_err() {
             self.active_adapter_fingerprint = Some([0u8; 32]);
         }
@@ -3641,7 +3567,6 @@ mod tests {
             &te,
             &staged,
             &mut sink,
-            crate::oracle::TapRecorder::disabled(),
             None,
             cancel,
         );

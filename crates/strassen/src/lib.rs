@@ -75,7 +75,7 @@ pub mod __private {
         ModelInputsInputEncode, ModelInputsOutputSchema, ModelInputsPayloadSchema,
         ModelInputsResolveStaged, OperationRegistration, OutputSchemaProbe, PayloadSchemaProbe,
         UnitInputDecode, UnitInputDecodeSchema, UnitInputEncode, WireSchemaOutputProbe,
-        WireSchemaPayloadProbe, compute_wire_schema_hash, fnv1a_entrypoint_hash,
+        WireSchemaPayloadProbe, compute_wire_schema_hash,
     };
 }
 
@@ -90,12 +90,10 @@ pub use toolkit::{
     VMM_PAGE_GRANULARITY_BYTES, diffusion, graph_cache, noise, quant_cache, round_up_vmm_page,
 };
 pub use v1::{
-    adapter, chunking, ctx, custom_kernel, engine, graph, model, nn, stepcache, telemetry, tensor,
-    weights, yield_gate,
+    adapter, ctx, engine, graph, model, nn, telemetry, tensor, weights, yield_gate,
 };
 
 pub use crate::ctx::StepCtx;
-pub use crate::custom_kernel::{CustomKernelFormat, CustomKernelModule, KernelArg, LaunchConfig};
 pub use crate::engine::{Engine, EngineConfig};
 pub use crate::graph::{RegimeStepGraphCache, StepGraph, StepGraphStats, io_tensors_sig};
 pub use crate::internal::kernels::{QuantLane, SmArch};

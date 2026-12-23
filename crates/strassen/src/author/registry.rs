@@ -170,44 +170,6 @@ pub fn compute_wire_schema_hash(
     if h == 0 { 1 } else { h }
 }
 
-/// Compile-time deterministic FNV-1a 64-bit schema hash helper.
-#[doc(hidden)]
-pub const fn fnv1a_entrypoint_hash(
-    package: &str,
-    name: &str,
-    input_sig: &str,
-    output_sig: &str,
-    ranks: &[usize],
-) -> u64 {
-    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
-
-    const fn mix_bytes(mut h: u64, bytes: &[u8]) -> u64 {
-        let mut i = 0usize;
-        while i < bytes.len() {
-            h ^= bytes[i] as u64;
-            h = h.wrapping_mul(PRIME);
-            i += 1;
-        }
-        h ^= 0xff;
-        h.wrapping_mul(PRIME)
-    }
-
-    let mut h = OFFSET;
-    h = mix_bytes(h, b"strassen.entrypoint/1");
-    h = mix_bytes(h, package.as_bytes());
-    h = mix_bytes(h, name.as_bytes());
-    h = mix_bytes(h, input_sig.as_bytes());
-    h = mix_bytes(h, output_sig.as_bytes());
-    let mut i = 0usize;
-    while i < ranks.len() {
-        let bytes = (ranks[i] as u64).to_le_bytes();
-        h = mix_bytes(h, &bytes);
-        i += 1;
-    }
-    if h == 0 { 1 } else { h }
-}
-
 /// Top-level output kind advertised by an [`OperationDescriptor`] (`cr-444` Spec #1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -1332,13 +1332,8 @@ fn check_operands(
             })?;
             same(ins[0], outs[0], "clamp output")
         }
-        OpKind::Elementwise(_) | OpKind::AllToAll { .. } => {
+        OpKind::Elementwise(_) => {
             arity(ins, outs, 1, 1)?;
-            if let OpKind::AllToAll { world_size, .. } = node.op {
-                ensure(world_size <= 1, || {
-                    format!("all_to_all over {world_size} GPUs")
-                })?;
-            }
             same(ins[0], outs[0], "output")
         }
         OpKind::QuickGelu => {

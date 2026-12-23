@@ -26,15 +26,12 @@
 #![forbid(unsafe_code)]
 
 pub mod adapter;
-pub mod chunking;
 pub mod ctx;
-pub mod custom_kernel;
 pub(crate) mod dist;
 pub mod engine;
 pub mod graph;
 pub mod model;
 pub mod nn;
-pub mod stepcache;
 pub mod telemetry;
 pub mod tensor;
 pub mod weights;

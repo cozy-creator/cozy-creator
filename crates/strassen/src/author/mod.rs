@@ -33,7 +33,6 @@ pub mod registry;
 pub mod rope;
 pub mod sampler;
 pub mod session;
-pub mod speculative;
 pub mod text;
 pub mod tile;
 pub mod tiling;
@@ -121,14 +120,6 @@ pub use weights::{
     ProbeWeightResolver, SafetensorsMountOptions, WeightKeyFilterFn, WeightKeyMapFn,
     apply_adapter_overlay_bytes, derive_manifest_from_graph, derive_manifest_from_graphs,
     hf_llm_to_gguf_key, is_lm_head_key,
-};
-
-pub use speculative::{
-    DiagnosticDraftOverride, DraftRepairEntry, DraftRepairPlan, PrefixCheckpoint,
-    PrefixRestorePlan, RoundPublishReceipt, ShiftedDraftCheckpoint, ShiftedDraftPlane,
-    ShiftedOwnKvState, SpecDraftPolicy, SpeculativeError, SpeculativeResult, SpeculativeRound,
-    SpeculativeStopReason, SpeculativeUsage, StopStringBuffer, VerifyBatchInput, VerifyPolicy,
-    plan_prefix_restore,
 };
 
 #[cfg(test)]

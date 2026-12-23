@@ -56,7 +56,7 @@ use crate::warm_cache::{
     ConstructionWarmCache, WarmDemoteOutcome, WarmResidency, component_weights_fingerprint,
 };
 #[cfg(any(feature = "cuda", feature = "metal"))]
-use crate::warm_cache::{SharedFlux2VaeCache, WarmRunner};
+use crate::warm_cache::WarmRunner;
 use cozy_wasm_host::{
     CancelSignal, CompiledPlugin, EventSink, HostError, LlmRequest, LlmResponse,
     MAX_RESULT_JSON_BYTES, PluginHostBackend, PluginInvokeContext, WIT_PLUGIN_CONTRACT_VERSION,
@@ -1641,11 +1641,8 @@ pub struct ExecutorSession {
     cancelled_ids: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
     yield_registry: Arc<ActiveYieldRegistry>,
     prewarm: Arc<BackgroundPrewarmCoordinator>,
-    #[cfg(any(feature = "cuda", feature = "metal"))]
-    shared_flux2_vae: SharedFlux2VaeCache,
     /// Single authoritative per-GPU memory coordinator tracking model weight pools and
-    /// registered ephemeral/cache pools (`VmmScratchPool`, `SharedFlux2VaeCache`, cuDNN/graph
-    /// mempools).
+    /// registered ephemeral/cache pools (`VmmScratchPool`, cuDNN/graph mempools).
     vram_authority: Arc<GpuMemoryAuthority>,
     /// Option B per-GPU pure-executor worker state (`cl-1443`, `cl-1444`, `cl-1445`).
     worker_state: Arc<WorkerState>,
@@ -1655,7 +1652,7 @@ pub struct ExecutorSession {
     #[cfg(feature = "cuda")]
     loaded_sidecar: Mutex<Option<Arc<strassen::internal::kernels::abi::KernelSidecarBundle>>>,
     #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-    reclaim_hooks: BTreeMap<i32, Vec<varena::HookGuard>>,
+    reclaim_hooks: BTreeSet<i32>,
     answer_rx: Option<mpsc::Receiver<Answer>>,
     active_fetcher: Arc<SwappableObjectFetcher>,
     stage_memo_settings: Option<executor_api::MemoSettings>,
@@ -1703,12 +1700,6 @@ impl Drop for ExecutorSession {
         if !any_poisoned {
             let _ = self.worker_state.abort_all_nccl_comms("session_shutdown");
         }
-        #[cfg(any(feature = "cuda", feature = "metal"))]
-        if !any_poisoned {
-            for dev in self.shared_flux2_vae.clear() {
-                reclaim_gpu_idle(dev);
-            }
-        }
     }
 }
 
@@ -1742,8 +1733,6 @@ impl ExecutorSession {
             root: config.root.clone(),
         };
         let vram_authority = worker_state.vram_authority();
-        #[cfg(any(feature = "cuda", feature = "metal"))]
-        let shared_flux2_vae = worker_state.shared_flux2_vae();
         let prepared = Arc::new(Mutex::new(PreparedState::default()));
         let prepared_for_forget = Arc::clone(&prepared);
         worker_state.register_forget_hook(Arc::new(move |project: &str| {
@@ -1777,14 +1766,12 @@ impl ExecutorSession {
             cancelled_ids: Arc::new(Mutex::new(BTreeMap::new())),
             yield_registry: Arc::new(ActiveYieldRegistry::default()),
             prewarm: Arc::new(BackgroundPrewarmCoordinator::new(prewarm_ctx)),
-            #[cfg(any(feature = "cuda", feature = "metal"))]
-            shared_flux2_vae,
             vram_authority,
             worker_state,
             #[cfg(feature = "cuda")]
             loaded_sidecar: Mutex::new(None),
             #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-            reclaim_hooks: BTreeMap::new(),
+            reclaim_hooks: BTreeSet::new(),
             answer_rx: None,
             active_fetcher,
             stage_memo_settings: None,
@@ -2480,7 +2467,7 @@ impl ExecutorSession {
             }
             self.vram_authority
                 .set_host_ram_budget_bytes(self.effective_host_ram_budget_bytes());
-            self.reclaim_hooks.retain(|dev, _| devs.contains(dev));
+            self.reclaim_hooks.retain(|dev| devs.contains(dev));
             let single_dev = devs.len() == 1;
             for device in devs {
                 // Query THIS GPU's own physical VRAM (never falling back to GPU 0's capacity on
@@ -2491,17 +2478,13 @@ impl ExecutorSession {
                 let ctx = self.vram_authority.get_or_create_device(device, phys_vram);
                 record_device_uuid_on_ctx(&ctx, device, &self.worker_state, single_dev);
                 ctx.set_software_vram_cap(self.vram_cap_bytes);
-                if self.reclaim_hooks.contains_key(&device) {
+                if self.reclaim_hooks.contains(&device) {
                     continue;
                 }
                 if let Ok(mgr) = varena::GpuMemoryManager::open(device) {
                     mgr.set_vram_cap(self.vram_cap_bytes.and_then(|c| usize::try_from(c).ok()));
                     strassen::internal::cuda_ffi::ensure_cudnn_reclaim_hook_registered(&mgr);
-                    let vae_guard = crate::gpu_residency::register_shared_vae_reclaim_hook(
-                        &mgr,
-                        self.shared_flux2_vae.clone(),
-                    );
-                    self.reclaim_hooks.insert(device, vec![vae_guard]);
+                    self.reclaim_hooks.insert(device);
                 }
             }
         }
@@ -5430,7 +5413,7 @@ impl ExecutorSession {
     /// Single-authority pre-invoke VRAM relief: delegates Strassen weight/scratch reclamation to
     /// `varena::GpuMemoryManager::ensure_free_vram` (exact aligned shortfall, Rungs 1–4, zero
     /// manual sibling loops), falling back to external/non-varena caches (idle Ulysses follower
-    /// cache, `shared_flux2_vae`) ONLY if live free VRAM remains short.
+    /// cache) ONLY if live free VRAM remains short.
     #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
     fn relieve_vram_pressure_for_invoke(
         &mut self,
@@ -5585,7 +5568,6 @@ impl ExecutorSession {
                 }
             }
         }
-        let shared_flux2_vae = self.shared_flux2_vae.clone();
         let relieved = run_pre_invoke_vram_relief(
             live_free,
             active_required,
@@ -5607,16 +5589,6 @@ impl ExecutorSession {
                 )
             },
             || {},
-            || {
-                if shared_flux2_vae.count_on_device(dev) > 0 {
-                    for entry in shared_flux2_vae.take_device(dev) {
-                        let _ = entry.engine.release_ephemeral_buffers_reporting();
-                        let _ = entry.engine.reclaim_own_vmm_weights();
-                        drop(entry);
-                    }
-                    let _ = crate::gpu_residency::trim_gpu_fast(dev);
-                }
-            },
         )?;
         if relieved {
             self.enforce_host_ram_budget_excluding(Some(incoming_name));
@@ -5691,15 +5663,8 @@ impl ExecutorSession {
         #[cfg(any(feature = "cuda", feature = "metal"))]
         if !poisoned {
             if !has_active_gpu {
-                if session_devs.is_empty() {
-                    for dev in self.shared_flux2_vae.clear() {
-                        reclaim_gpu_idle(dev);
-                    }
-                } else {
-                    for &dev in &session_devs {
-                        let _ = self.shared_flux2_vae.clear_device(dev);
-                        reclaim_gpu_idle(dev);
-                    }
+                for &dev in &session_devs {
+                    reclaim_gpu_idle(dev);
                 }
             } else {
                 for &dev in &session_devs {
@@ -5873,18 +5838,11 @@ impl ExecutorSession {
             #[cfg(any(feature = "cuda", feature = "metal"))]
             if !self.has_active_gpu_construction() && !self.is_cuda_poisoned() {
                 let candidate_devs: Vec<i32> = if self.devices.trim().is_empty() {
-                    let mut devs: Vec<i32> = self
-                        .vram_authority
+                    self.vram_authority
                         .device_contexts()
                         .into_iter()
                         .map(|ctx| ctx.gpu_id())
-                        .collect();
-                    for dev in self.shared_flux2_vae.visit_all(|_| {}) {
-                        if !devs.contains(&dev) {
-                            devs.push(dev);
-                        }
-                    }
-                    devs
+                        .collect()
                 } else {
                     session_devs.clone()
                 };
@@ -5894,7 +5852,6 @@ impl ExecutorSession {
                         .device(dev)
                         .is_none_or(|ctx| ctx.snapshot().gpu_model_count == 0)
                     {
-                        let _ = self.shared_flux2_vae.clear_device(dev);
                         reclaim_gpu_idle(dev);
                     }
                 }
@@ -7129,10 +7086,6 @@ impl ExecutorSession {
             if let Some(permit) = dispatcher.wait_permit() {
                 run_ctx = run_ctx.with_wait_permit(permit);
             }
-        }
-        #[cfg(any(feature = "cuda", feature = "metal"))]
-        {
-            run_ctx = run_ctx.with_shared_flux2_vae(&self.shared_flux2_vae);
         }
         let plugin_id = plugin_call.plugin_id;
         let app_res = self
@@ -8464,7 +8417,6 @@ fn run_pre_invoke_vram_relief(
     mut query_free: impl FnMut() -> Option<u64>,
     mut varena_ensure_free: impl FnMut(u64) -> varena::Result<u64>,
     mut demote_ulysses_follower: impl FnMut(),
-    mut clear_shared_flux2_vae: impl FnMut(),
 ) -> varena::Result<bool> {
     if initial_free >= required_free {
         return Ok(false);
@@ -8475,9 +8427,6 @@ fn run_pre_invoke_vram_relief(
         return Ok(varena_freed > 0);
     }
     demote_ulysses_follower();
-    if still_short() {
-        clear_shared_flux2_vae();
-    }
     Ok(true)
 }
 
@@ -14330,7 +14279,6 @@ mod tests {
                     Ok(if satisfy_at == "varena" { 8 * gib } else { 0 })
                 },
                 || record("ulysses"),
-                || record("vae"),
             )
             .expect("successful pre-invoke relief must return Ok");
             (relieved, steps.into_inner())
@@ -14338,7 +14286,7 @@ mod tests {
         assert_eq!(run(12 * gib, "none"), (false, vec![]));
         assert_eq!(run(4 * gib, "varena"), (true, vec!["varena"]));
         assert_eq!(run(4 * gib, "ulysses"), (true, vec!["varena", "ulysses"]));
-        assert_eq!(run(4 * gib, "none"), (true, vec!["varena", "ulysses", "vae"]));
+        assert_eq!(run(4 * gib, "none"), (true, vec!["varena", "ulysses"]));
 
         // S3 follow-up: reclaim errors MUST propagate cleanly as Err instead of collapsing into Ok(0).
         let err = run_pre_invoke_vram_relief(
@@ -14346,7 +14294,6 @@ mod tests {
             12 * gib,
             || Some(4 * gib),
             |_| Err(varena::Error::Poisoned("sticky fault".into())),
-            || panic!("fallback must not run after fatal varena error"),
             || panic!("fallback must not run after fatal varena error"),
         )
         .expect_err("varena error must propagate out of pre-invoke relief");

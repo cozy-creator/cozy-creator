@@ -9,7 +9,7 @@
 //!     where rank-0 mints `ncclUniqueId` on `Command::MintNcclUniqueId` and every rank initializes
 //!     via `Command::InitNcclComm` or aborts via `Command::AbortNcclComm`.
 //!   - Dynamic `host_ram_credit_bytes` granted by `Engine::NodeScheduler` (never static `RAM/N`!).
-//!   - Local `GpuMemoryAuthority`, `StageMemoCache`, `shared_flux2_vae`, poison tracking, and
+//!   - Local `GpuMemoryAuthority`, `StageMemoCache`, poison tracking, and
 //!     project-scope forget hooks.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -291,8 +291,6 @@ pub struct WorkerState {
     worker_incarnation: AtomicU64,
     vram_authority: Arc<GpuMemoryAuthority>,
     stage_memo_cache: Arc<StageMemoCache>,
-    #[cfg(any(feature = "cuda", feature = "metal"))]
-    shared_flux2_vae: crate::warm_cache::SharedFlux2VaeCache,
     nccl_comms: NcclCommTable,
     shared_slabs: Arc<WorkerSharedSlabTable>,
     /// Explicit scheduler-issued host-RAM credit (`None` = absent/legacy no-override;
@@ -336,8 +334,6 @@ impl WorkerState {
             worker_incarnation: AtomicU64::new(initial_worker_incarnation()),
             vram_authority,
             stage_memo_cache,
-            #[cfg(any(feature = "cuda", feature = "metal"))]
-            shared_flux2_vae: crate::warm_cache::SharedFlux2VaeCache::default(),
             nccl_comms: NcclCommTable::new(),
             shared_slabs: Arc::new(WorkerSharedSlabTable::new()),
             host_ram_credit_bytes: Mutex::new(None),
@@ -505,11 +501,6 @@ impl WorkerState {
         {
             0
         }
-    }
-
-    #[cfg(any(feature = "cuda", feature = "metal"))]
-    pub(crate) fn shared_flux2_vae(&self) -> crate::warm_cache::SharedFlux2VaeCache {
-        self.shared_flux2_vae.clone()
     }
 
     pub fn register_forget_hook(&self, hook: ForgetProjectHook) {

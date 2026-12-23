@@ -4,8 +4,6 @@
 
 #![forbid(unsafe_code)]
 
-mod image_collection;
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,10 +22,18 @@ use strassen::engine::ProcessGroup;
 use strassen::{Engine, StepCtx, StepYieldGate};
 
 use crate::error::{ModelError, Result};
-use crate::oracle::{OracleReport, TapRecorder, TapSample};
-use crate::preview::PreviewFrame;
 use crate::text_encoder::{NullTextEncoder, TextEncodeOutput, TextEncodeRequest, TextEncoderService};
 use crate::weights::WeightSlots;
+
+/// One RGB8 live denoising preview frame emitted during host execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewFrame {
+    pub step: usize,
+    pub total_steps: usize,
+    pub width: u32,
+    pub height: u32,
+    pub rgb8: Vec<u8>,
+}
 
 /// Host callback sink for progress reporting and live RGB preview frames.
 pub trait RunProgressSink: Send {
@@ -346,7 +352,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// Model-author execution context exposing Strassen engine, weights, warm session, text encoder,
-/// parity taps, progress/preview hooks, artifact collector, Tier-2 preemption yield gate, and
+/// progress/preview hooks, artifact collector, Tier-2 preemption yield gate, and
 /// cancellation token.
 pub struct RunCtx<'a> {
     engine: Arc<Engine>,
@@ -355,7 +361,6 @@ pub struct RunCtx<'a> {
     text_encoder: &'a dyn TextEncoderService,
     staged_inputs: &'a StagedInputs,
     sink: &'a mut dyn RunProgressSink,
-    tap_recorder: TapRecorder,
     yield_gate: Option<Arc<StepYieldGate>>,
     cancel: Arc<AtomicBool>,
     cancel_token: CancelToken,
@@ -390,7 +395,6 @@ impl<'a> RunCtx<'a> {
         text_encoder: &'a dyn TextEncoderService,
         staged_inputs: &'a StagedInputs,
         sink: &'a mut dyn RunProgressSink,
-        tap_recorder: TapRecorder,
         yield_gate: Option<Arc<StepYieldGate>>,
         cancel: Arc<AtomicBool>,
     ) -> Self {
@@ -402,7 +406,6 @@ impl<'a> RunCtx<'a> {
             text_encoder,
             staged_inputs,
             sink,
-            tap_recorder,
             yield_gate,
             cancel,
             cancel_token,
@@ -721,41 +724,6 @@ impl<'a> RunCtx<'a> {
         self.sink.wants_previews()
     }
 
-    /// 0 ns atomic fast-path check whether parity tap recording is enabled (`cr-420`).
-    #[inline]
-    pub fn tap_enabled(&self) -> bool {
-        self.tap_recorder.is_enabled()
-    }
-
-    /// Record a parity oracle tap sample (`cr-420`). Zero-cost no-op when disabled.
-    #[inline]
-    pub fn tap(&mut self, name: &str, stats: TapSample) {
-        self.tap_recorder.record(stats, Some(name));
-    }
-
-    /// Convenience helper to record a float slice tap directly when enabled.
-    #[inline]
-    pub fn tap_f32(&mut self, name: &str, step: Option<usize>, shape: Vec<usize>, values: &[f32]) {
-        self.tap_recorder.record_f32(name, step, shape, values);
-    }
-
-    /// Access the underlying [`TapRecorder`].
-    #[inline]
-    pub fn tap_recorder(&self) -> &TapRecorder {
-        &self.tap_recorder
-    }
-
-    /// Mutably access the underlying [`TapRecorder`].
-    #[inline]
-    pub fn tap_recorder_mut(&mut self) -> &mut TapRecorder {
-        &mut self.tap_recorder
-    }
-
-    /// Export a finalized [`OracleReport`] from recorded taps.
-    pub fn oracle_report(&self, model_id: &str, lane: &str, seed: u64) -> OracleReport {
-        self.tap_recorder.to_report(model_id, lane, seed)
-    }
-
     /// Notify the progress sink that execution has entered `stage` (e.g. `"denoising"`, `"decoding"`).
     pub fn set_stage(&mut self, stage: &str) {
         self.sink.on_stage(stage);
@@ -821,12 +789,8 @@ impl<'a> RunCtx<'a> {
             seed,
             prompt,
             byte_len,
-            sha256: Some(sha256.clone()),
+            sha256: Some(sha256),
         };
-        if self.tap_recorder.is_enabled() && idx == 0 {
-            self.tap_recorder
-                .set_output_digest(format!("sha256:{sha256}"));
-        }
         self.emitted_images.push(EmittedImage {
             artifact: artifact.clone(),
             bytes,
@@ -881,12 +845,8 @@ impl<'a> RunCtx<'a> {
             seed,
             prompt,
             byte_len,
-            sha256: Some(sha256.clone()),
+            sha256: Some(sha256),
         };
-        if self.tap_recorder.is_enabled() && idx == 0 {
-            self.tap_recorder
-                .set_output_digest(format!("sha256:{sha256}"));
-        }
         self.emitted_videos.push(EmittedVideo {
             artifact: artifact.clone(),
             bytes,
@@ -964,7 +924,6 @@ pub struct LocalRunHarness {
     pub text_encoder: Box<dyn TextEncoderService>,
     pub staged_inputs: StagedInputs,
     pub sink: RecordingProgressSink,
-    pub tap_recorder: TapRecorder,
     pub yield_gate: Option<Arc<StepYieldGate>>,
     pub cancel: Arc<AtomicBool>,
     pub child_dispatcher: Option<Arc<dyn ChildDispatcher>>,
@@ -988,7 +947,6 @@ impl LocalRunHarness {
             text_encoder: Box::new(NullTextEncoder),
             staged_inputs: StagedInputs::default(),
             sink: RecordingProgressSink::default(),
-            tap_recorder: TapRecorder::disabled(),
             yield_gate: None,
             cancel: Arc::new(AtomicBool::new(false)),
             child_dispatcher: None,
@@ -1017,11 +975,6 @@ impl LocalRunHarness {
     pub fn with_child_dispatcher(mut self, d: Arc<dyn ChildDispatcher>) -> Self { self.child_dispatcher = Some(d); self }
     pub fn with_wait_permit(mut self, p: Arc<dyn ChildWaitPermit>) -> Self { self.wait_permit = Some(p); self }
 
-    pub fn with_taps_enabled(mut self) -> Self {
-        self.tap_recorder = TapRecorder::enabled();
-        self
-    }
-
     pub fn with_staged_inputs(mut self, staged: StagedInputs) -> Self {
         self.staged_inputs = staged;
         self
@@ -1042,7 +995,6 @@ impl LocalRunHarness {
             self.text_encoder.as_ref(),
             &self.staged_inputs,
             &mut self.sink,
-            self.tap_recorder.clone(),
             self.yield_gate.clone(),
             Arc::clone(&self.cancel),
         )

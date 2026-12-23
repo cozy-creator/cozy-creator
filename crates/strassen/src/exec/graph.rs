@@ -1276,7 +1276,6 @@ pub enum OpTag {
     Concat,
     Pad,
     UpsampleNearest2x,
-    AllToAll,
     WeightH2D,
     BlockEnter,
     BlockExit,
@@ -1343,7 +1342,6 @@ impl OpTag {
         Self::Concat,
         Self::Pad,
         Self::UpsampleNearest2x,
-        Self::AllToAll,
         Self::WeightH2D,
         Self::BlockEnter,
         Self::BlockExit,
@@ -1410,7 +1408,6 @@ impl OpTag {
             Self::Concat => "concat",
             Self::Pad => "pad",
             Self::UpsampleNearest2x => "upsample_nearest_2x",
-            Self::AllToAll => "all_to_all",
             Self::WeightH2D => "weight_h2d",
             Self::BlockEnter => "block_enter",
             Self::BlockExit => "block_exit",
@@ -1611,12 +1608,6 @@ pub enum OpKind {
     },
     /// 2x nearest-neighbor spatial upsampling on NCHW `[B, C, H, W] -> [B, C, 2*H, 2*W]`.
     UpsampleNearest2x,
-    AllToAll {
-        world_size: usize,
-        scatter_axis: usize,
-        gather_axis: usize,
-        comm_gen: u64,
-    },
     WeightH2D {
         weight: WeightRef,
         slot: SlotId,
@@ -1894,7 +1885,6 @@ impl OpKind {
             Self::Concat { .. } => OpTag::Concat,
             Self::Pad { .. } => OpTag::Pad,
             Self::UpsampleNearest2x => OpTag::UpsampleNearest2x,
-            Self::AllToAll { .. } => OpTag::AllToAll,
             Self::WeightH2D { .. } => OpTag::WeightH2D,
             Self::BlockEnter(_) => OpTag::BlockEnter,
             Self::BlockExit(_) => OpTag::BlockExit,
@@ -1983,7 +1973,6 @@ impl OpKind {
             | Self::Concat { .. }
             | Self::Pad { .. }
             | Self::UpsampleNearest2x
-            | Self::AllToAll { .. }
             | Self::BlockEnter(_)
             | Self::BlockExit(_)
             | Self::Permute { .. }
@@ -2131,7 +2120,6 @@ impl OpKind {
             | Self::Concat { .. }
             | Self::Pad { .. }
             | Self::UpsampleNearest2x
-            | Self::AllToAll { .. }
             | Self::BlockEnter(_)
             | Self::BlockExit(_)
             | Self::Permute { .. }
@@ -2204,7 +2192,6 @@ impl OpKind {
             | Self::Concat { .. }
             | Self::Pad { .. }
             | Self::UpsampleNearest2x
-            | Self::AllToAll { .. }
             | Self::Expand { .. }
             | Self::ShardSequence { .. }
             | Self::GatherSequence { .. }
@@ -2790,17 +2777,6 @@ impl CanonicalHasher {
                 }
             }
             OpKind::UpsampleNearest2x => {}
-            OpKind::AllToAll {
-                world_size,
-                scatter_axis,
-                gather_axis,
-                comm_gen,
-            } => {
-                self.write_usize(*world_size);
-                self.write_usize(*scatter_axis);
-                self.write_usize(*gather_axis);
-                self.write_u64(*comm_gen);
-            }
             OpKind::WeightH2D {
                 weight,
                 slot,

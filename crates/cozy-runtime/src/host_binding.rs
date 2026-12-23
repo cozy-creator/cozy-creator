@@ -19,8 +19,6 @@ use tensorfs::store::{Checkpoint, ObjectFetcher};
 use crate::media_io::{ImageFormat, StagedInputError};
 use crate::plugin_host::TeBinding;
 use crate::server::{GeneratedImage, OutputSchema};
-#[cfg(any(feature = "cuda", feature = "metal"))]
-use crate::warm_cache::SharedFlux2VaeCache;
 
 // ============================================================================
 // Host Envelope & Engine System Fields
@@ -254,8 +252,6 @@ pub struct RunCtx<'a> {
     writer: &'a mut (dyn Write + Send),
     warnings: Vec<Value>,
     policies: RunPolicies,
-    #[cfg(any(feature = "cuda", feature = "metal"))]
-    shared_flux2_vae: Option<&'a SharedFlux2VaeCache>,
     target_devices: &'a [i32],
     process_group: Option<Arc<strassen::engine::ProcessGroup>>,
     te_binding: Option<&'a TeBinding>,
@@ -278,8 +274,6 @@ impl<'a> RunCtx<'a> {
             writer,
             warnings: Vec::new(),
             policies,
-            #[cfg(any(feature = "cuda", feature = "metal"))]
-            shared_flux2_vae: None,
             target_devices: &[],
             process_group: None,
             te_binding: None,
@@ -300,12 +294,6 @@ impl<'a> RunCtx<'a> {
 
     pub fn with_scratch_base(mut self, base: &'a Path) -> Self {
         self.scratch_base = Some(base);
-        self
-    }
-
-    #[cfg(any(feature = "cuda", feature = "metal"))]
-    pub(crate) fn with_shared_flux2_vae(mut self, cache: &'a SharedFlux2VaeCache) -> Self {
-        self.shared_flux2_vae = Some(cache);
         self
     }
 
@@ -336,12 +324,6 @@ impl<'a> RunCtx<'a> {
     #[inline]
     pub fn policies(&self) -> &RunPolicies {
         &self.policies
-    }
-
-    #[cfg(any(feature = "cuda", feature = "metal"))]
-    #[inline]
-    pub(crate) fn shared_flux2_vae(&self) -> Option<&'a SharedFlux2VaeCache> {
-        self.shared_flux2_vae
     }
 
     #[inline]

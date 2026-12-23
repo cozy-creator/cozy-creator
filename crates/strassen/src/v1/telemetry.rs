@@ -922,14 +922,6 @@ pub(crate) fn inc_graph_invalidation(n: u64) {
 pub(crate) fn inc_graph_capture_fallback() {
     bump_counter(|c| &c.graph_capture_fallbacks, 1);
 }
-#[inline]
-pub(crate) fn inc_stepcache_hit() {
-    bump_counter(|c| &c.stepcache_hits, 1);
-}
-#[inline]
-pub(crate) fn inc_stepcache_miss() {
-    bump_counter(|c| &c.stepcache_misses, 1);
-}
 /// Record admitted Stage-2 `planned_kernel_counts` in the active telemetry scope (`B1`).
 pub fn record_planned_kernel_counts(counts: &BTreeMap<String, usize>) {
     if counts.is_empty() { return; }

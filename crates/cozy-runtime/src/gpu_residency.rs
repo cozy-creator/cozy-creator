@@ -3,7 +3,7 @@
 //!
 //! **Single VRAM authority (`var-043`):** `varena::GpuMemoryManager` is the sole authority for
 //! VRAM budgets, 2 MiB VMM allocations, `ReclaimHook`s (cuDNN scratch, `cuDeviceGraphMemTrim`,
-//! engine `GraphCache`, `SharedFlux2VaeCache`), and the 4-rung
+//! engine `GraphCache`), and the 4-rung
 //! `reclaim()` ladder. This module holds ONLY node-wide multi-GPU model residency metadata
 //! (for `TePlacementRouter`, `Map` replies, and multi-GPU Ulysses gang reservations) and thin
 //! calls straight into `varena::GpuMemoryManager`.
@@ -1175,34 +1175,6 @@ pub(crate) fn apply_live_loop_prefix_pinning(
     let reserve = usize::try_from(activation_reserve_bytes).unwrap_or(usize::MAX);
     let weight_budget = mgr.usable_capacity_bytes().saturating_sub(reserve);
     Some(mgr.pin_loop_prefix_with_stream_slots(regions, weight_budget, stream_slots.max(1)))
-}
-
-/// Register a `HookPriority::WarmCache` `varena::ReclaimHook` for `SharedFlux2VaeCache` on
-/// `gpu_id`'s `GpuMemoryManager` so Rung 2 automatically evicts cached VAE weights on pressure.
-#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-pub(crate) fn register_shared_vae_reclaim_hook(
-    mgr: &Arc<varena::GpuMemoryManager>,
-    cache: crate::warm_cache::SharedFlux2VaeCache,
-) -> varena::HookGuard {
-    let gpu_id = mgr.device_ordinal();
-    mgr.register_hook(Arc::new(varena::FnReclaimHook::new(
-        format!("gpu{gpu_id}:shared_flux2_vae"),
-        varena::HookPriority::WarmCache,
-        move |_| {
-            let entries = cache.take_device(gpu_id);
-            let mut freed = 0usize;
-            for entry in entries {
-                // Only credit synchronous non-PersistentPool VMM unmaps; dropped DeviceBufs
-                // enqueue stream-fenced PersistentPool retirements that varena credits once
-                // their retirement fences complete.
-                let ephem = entry.engine.release_ephemeral_buffers_from_reclaim_hook() as usize;
-                let vmm = entry.engine.reclaim_own_vmm_weights();
-                freed = freed.saturating_add(ephem).saturating_add(vmm);
-                drop(entry);
-            }
-            freed
-        },
-    )))
 }
 
 #[cfg(test)]

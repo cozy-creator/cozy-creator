@@ -9,7 +9,7 @@
 //! - Explicit valid-row masking ([`RowMask`]: valid prefix or per-row ordinals `>= 0`):
 //!   **zero execution padding ever mutates `S` or the convolution history window**.
 //! - Recoverable pre-round state snapshots + bounded replay logs ([`DeltaNetState`],
-//!   [`ConvHistoryState`], [`RecurrentLayerState`]) supporting `checkpoint()`, `restore()`,
+//!   [`ConvHistoryState`]) supporting `checkpoint()`, `restore()`,
 //!   `rollback_to(consumed_rows)`, and O(1) copy-on-write `fork()` so speculative rejection
 //!   replays ONLY the kept valid inputs and produces bit-exact equivalence to serial execution.
 //! - CUDA dispatch parameter builders targeting unmodified upstream `ggml/src/ggml-cuda/`
@@ -70,8 +70,6 @@ pub enum DeltaNetError {
         state_desc: String,
         checkpoint_desc: String,
     },
-    #[error("coupled recurrent layer cursor mismatch: conv={conv_rows}, delta_net={delta_rows}")]
-    CoupledCursorMismatch { conv_rows: usize, delta_rows: usize },
     #[error("CUDA dispatch refused: {0}")]
     CudaDispatchRefused(String),
 }
@@ -1178,147 +1176,6 @@ pub fn causal_depthwise_conv1d_f32(
 }
 
 // ============================================================================
-// Coupled Recurrent Layer State (`ConvHistoryState` + `DeltaNetState`)
-// ============================================================================
-
-/// Immutable coupled checkpoint for one Qwen3.5 GDN layer (convolution history + recurrent matrix).
-#[derive(Debug, Clone, PartialEq)]
-pub struct RecurrentLayerCheckpoint {
-    pub layer_idx: usize,
-    pub consumed_rows: usize,
-    pub conv: ConvHistoryCheckpoint,
-    pub delta_net: DeltaNetCheckpoint,
-}
-
-/// Coupled Qwen3.5 GDN recurrent layer state enforcing identical logical `consumed_rows` across
-/// both [`ConvHistoryState`] and [`DeltaNetState`] at every commit, rollback, checkpoint, and fork.
-#[derive(Debug, Clone)]
-pub struct RecurrentLayerState {
-    pub layer_idx: usize,
-    pub conv: ConvHistoryState,
-    pub delta_net: DeltaNetState,
-}
-
-impl RecurrentLayerState {
-    /// Allocate a fresh coupled recurrent layer state at `consumed_rows == 0`.
-    pub fn new(
-        layer_idx: usize,
-        conv_spec: ConvHistorySpec,
-        delta_spec: DeltaNetSpec,
-    ) -> DeltaNetResult<Self> {
-        Ok(Self {
-            layer_idx,
-            conv: ConvHistoryState::new(conv_spec)?,
-            delta_net: DeltaNetState::new(delta_spec)?,
-        })
-    }
-
-    /// Restore from a coupled [`RecurrentLayerCheckpoint`].
-    pub fn restore(cp: &RecurrentLayerCheckpoint) -> DeltaNetResult<Self> {
-        if cp.conv.consumed_rows != cp.delta_net.consumed_rows
-            || cp.conv.consumed_rows != cp.consumed_rows
-        {
-            return Err(DeltaNetError::CoupledCursorMismatch {
-                conv_rows: cp.conv.consumed_rows,
-                delta_rows: cp.delta_net.consumed_rows,
-            });
-        }
-        Ok(Self {
-            layer_idx: cp.layer_idx,
-            conv: ConvHistoryState::restore(&cp.conv)?,
-            delta_net: DeltaNetState::restore(&cp.delta_net)?,
-        })
-    }
-
-    /// Verified logical consumed row count shared by both sub-states.
-    pub fn consumed_rows(&self) -> DeltaNetResult<usize> {
-        let c = self.conv.consumed_rows();
-        let d = self.delta_net.consumed_rows();
-        if c != d {
-            return Err(DeltaNetError::CoupledCursorMismatch {
-                conv_rows: c,
-                delta_rows: d,
-            });
-        }
-        Ok(c)
-    }
-
-    /// Begin a coupled tentative round on both convolution history and DeltaNet state.
-    pub fn begin_round(&mut self) -> DeltaNetResult<usize> {
-        let _ = self.consumed_rows()?;
-        let c = self.conv.begin_round()?;
-        match self.delta_net.begin_round() {
-            Ok(d) if d == c => Ok(c),
-            Ok(d) => {
-                let _ = self.conv.abort_round();
-                Err(DeltaNetError::CoupledCursorMismatch {
-                    conv_rows: c,
-                    delta_rows: d,
-                })
-            }
-            Err(err) => {
-                let _ = self.conv.abort_round();
-                Err(err)
-            }
-        }
-    }
-
-    /// Commit `keep_valid_in_round` valid rows atomically across both sub-states.
-    pub fn commit_round(&mut self, keep_valid_in_round: usize) -> DeltaNetResult<usize> {
-        let c = self.conv.commit_round(keep_valid_in_round)?;
-        let d = self.delta_net.commit_round(keep_valid_in_round)?;
-        if c != d {
-            return Err(DeltaNetError::CoupledCursorMismatch {
-                conv_rows: c,
-                delta_rows: d,
-            });
-        }
-        Ok(c)
-    }
-
-    /// Abort the active tentative round atomically across both sub-states.
-    pub fn abort_round(&mut self) -> DeltaNetResult<usize> {
-        let c = self.conv.abort_round()?;
-        let d = self.delta_net.abort_round()?;
-        if c != d {
-            return Err(DeltaNetError::CoupledCursorMismatch {
-                conv_rows: c,
-                delta_rows: d,
-            });
-        }
-        Ok(c)
-    }
-
-    /// Roll back both sub-states atomically to `target_consumed_rows`.
-    pub fn rollback_to(&mut self, target_consumed_rows: usize) -> DeltaNetResult<()> {
-        self.conv.rollback_to(target_consumed_rows)?;
-        self.delta_net.rollback_to(target_consumed_rows)?;
-        Ok(())
-    }
-
-    /// Capture an immutable coupled checkpoint at the committed cursor.
-    pub fn checkpoint(&self) -> DeltaNetResult<RecurrentLayerCheckpoint> {
-        let consumed_rows = self.consumed_rows()?;
-        Ok(RecurrentLayerCheckpoint {
-            layer_idx: self.layer_idx,
-            consumed_rows,
-            conv: self.conv.checkpoint()?,
-            delta_net: self.delta_net.checkpoint()?,
-        })
-    }
-
-    /// Copy-on-write fork of this coupled recurrent layer state.
-    pub fn fork(&self) -> DeltaNetResult<Self> {
-        let _ = self.consumed_rows()?;
-        Ok(Self {
-            layer_idx: self.layer_idx,
-            conv: self.conv.fork()?,
-            delta_net: self.delta_net.fork()?,
-        })
-    }
-}
-
-// ============================================================================
 // CUDA Dispatch Plan & Launch Builders (`ggml_gdn` + `ggml_ssm_conv`)
 // ============================================================================
 
@@ -1764,9 +1621,9 @@ mod tests {
         let conv_w = deterministic_vec(77, channels * 4, 0.1);
 
         // Unpadded exact 13-row reference.
-        let mut ref_layer = RecurrentLayerState::new(0, conv_spec, delta_spec).unwrap();
-        let ref_conv = ref_layer
-            .conv
+        let mut ref_conv_st = ConvHistoryState::new(conv_spec).unwrap();
+        let mut ref_gdn_st = DeltaNetState::new(delta_spec).unwrap();
+        let ref_conv = ref_conv_st
             .apply_conv1d_committed(
                 &raw16[..13 * channels],
                 &conv_w,
@@ -1775,8 +1632,7 @@ mod tests {
                 true,
             )
             .unwrap();
-        let ref_gdn = ref_layer
-            .delta_net
+        let ref_gdn = ref_gdn_st
             .apply_committed(&DeltaNetBatchInputs {
                 q: &q16[..13 * delta_spec.key_width()],
                 k: &k16[..13 * delta_spec.key_width()],
@@ -1789,13 +1645,12 @@ mod tests {
             .unwrap();
 
         // Padded 16-row bucket with nonzero garbage/NaN-free values in rows 13..16 and ValidPrefix(13).
-        let mut pad_layer = RecurrentLayerState::new(0, conv_spec, delta_spec).unwrap();
-        let pad_conv = pad_layer
-            .conv
+        let mut pad_conv_st = ConvHistoryState::new(conv_spec).unwrap();
+        let mut pad_gdn_st = DeltaNetState::new(delta_spec).unwrap();
+        let pad_conv = pad_conv_st
             .apply_conv1d_committed(&raw16, &conv_w, 16, RowMask::ValidPrefix(13), true)
             .unwrap();
-        let pad_gdn = pad_layer
-            .delta_net
+        let pad_gdn = pad_gdn_st
             .apply_committed(&DeltaNetBatchInputs {
                 q: &q16,
                 k: &k16,
@@ -1809,13 +1664,12 @@ mod tests {
 
         // Also test via explicit ordinals [0..13, -1, -1, -1].
         let ordinals = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, -1, -1, -1];
-        let mut ord_layer = RecurrentLayerState::new(0, conv_spec, delta_spec).unwrap();
-        let _ = ord_layer
-            .conv
+        let mut ord_conv_st = ConvHistoryState::new(conv_spec).unwrap();
+        let mut ord_gdn_st = DeltaNetState::new(delta_spec).unwrap();
+        let _ = ord_conv_st
             .apply_conv1d_committed(&raw16, &conv_w, 16, RowMask::Ordinals(&ordinals), true)
             .unwrap();
-        let _ = ord_layer
-            .delta_net
+        let _ = ord_gdn_st
             .apply_committed(&DeltaNetBatchInputs {
                 q: &q16,
                 k: &k16,
@@ -1827,21 +1681,18 @@ mod tests {
             })
             .unwrap();
 
-        assert_eq!(ref_layer.consumed_rows().unwrap(), 13);
-        assert_eq!(pad_layer.consumed_rows().unwrap(), 13);
-        assert_eq!(ord_layer.consumed_rows().unwrap(), 13);
+        assert_eq!(ref_conv_st.consumed_rows(), 13);
+        assert_eq!(ref_gdn_st.consumed_rows(), 13);
+        assert_eq!(pad_conv_st.consumed_rows(), 13);
+        assert_eq!(pad_gdn_st.consumed_rows(), 13);
+        assert_eq!(ord_conv_st.consumed_rows(), 13);
+        assert_eq!(ord_gdn_st.consumed_rows(), 13);
 
         // Bit-exact recurrent matrix S and convolution history window!
-        assert_eq!(
-            pad_layer.delta_net.state_slice(),
-            ref_layer.delta_net.state_slice()
-        );
-        assert_eq!(
-            ord_layer.delta_net.state_slice(),
-            ref_layer.delta_net.state_slice()
-        );
-        assert_eq!(pad_layer.conv.window_slice(), ref_layer.conv.window_slice());
-        assert_eq!(ord_layer.conv.window_slice(), ref_layer.conv.window_slice());
+        assert_eq!(pad_gdn_st.state_slice(), ref_gdn_st.state_slice());
+        assert_eq!(ord_gdn_st.state_slice(), ref_gdn_st.state_slice());
+        assert_eq!(pad_conv_st.window_slice(), ref_conv_st.window_slice());
+        assert_eq!(ord_conv_st.window_slice(), ref_conv_st.window_slice());
 
         // Outputs on rows 0..13 match bit-for-bit; padded rows 13..16 are strictly zeroed.
         assert_eq!(&pad_conv[..13 * channels], &ref_conv[..]);
@@ -1870,8 +1721,9 @@ mod tests {
         let hv = delta_spec.num_v_heads;
 
         // Build base state after 13 prompt rows.
-        let mut base = RecurrentLayerState::new(0, conv_spec, delta_spec).unwrap();
-        base.conv
+        let mut base_conv = ConvHistoryState::new(conv_spec).unwrap();
+        let mut base_gdn = DeltaNetState::new(delta_spec).unwrap();
+        base_conv
             .apply_conv1d_committed(
                 &raw18[..13 * channels],
                 &conv_w,
@@ -1880,7 +1732,7 @@ mod tests {
                 true,
             )
             .unwrap();
-        base.delta_net
+        base_gdn
             .apply_committed(&DeltaNetBatchInputs {
                 q: &q18[..13 * kw],
                 k: &k18[..13 * kw],
@@ -1891,16 +1743,18 @@ mod tests {
                 mask: RowMask::ValidPrefix(13),
             })
             .unwrap();
-        let pre_round_cp = base.checkpoint().unwrap();
+        let pre_conv_cp = base_conv.checkpoint().unwrap();
+        let pre_gdn_cp = base_gdn.checkpoint().unwrap();
 
         // Test abort (keep 0) and every acceptance count j in 0..=4 (keep 1 + j rows: 1..=5).
         for keep_in_round in 0..=5usize {
-            let mut spec_state = RecurrentLayerState::restore(&pre_round_cp).unwrap();
-            assert_eq!(spec_state.begin_round().unwrap(), 13);
+            let mut spec_conv = ConvHistoryState::restore(&pre_conv_cp).unwrap();
+            let mut spec_gdn = DeltaNetState::restore(&pre_gdn_cp).unwrap();
+            assert_eq!(spec_conv.begin_round().unwrap(), 13);
+            assert_eq!(spec_gdn.begin_round().unwrap(), 13);
 
             // Tentatively consume all 5 rows [a, d1, d2, d3, d4].
-            spec_state
-                .conv
+            spec_conv
                 .apply_conv1d_tentative(
                     &raw18[13 * channels..18 * channels],
                     &conv_w,
@@ -1909,8 +1763,7 @@ mod tests {
                     true,
                 )
                 .unwrap();
-            spec_state
-                .delta_net
+            spec_gdn
                 .apply_tentative(&DeltaNetBatchInputs {
                     q: &q18[13 * kw..18 * kw],
                     k: &k18[13 * kw..18 * kw],
@@ -1924,29 +1777,36 @@ mod tests {
 
             // Cannot checkpoint or fork while uncommitted tentative round is active.
             assert!(matches!(
-                spec_state.checkpoint(),
+                spec_conv.checkpoint(),
                 Err(DeltaNetError::UncommittedTentativeRound { .. })
             ));
             assert!(matches!(
-                spec_state.fork(),
+                spec_gdn.checkpoint(),
+                Err(DeltaNetError::UncommittedTentativeRound { .. })
+            ));
+            assert!(matches!(
+                spec_conv.fork(),
+                Err(DeltaNetError::UncommittedTentativeRound { .. })
+            ));
+            assert!(matches!(
+                spec_gdn.fork(),
                 Err(DeltaNetError::UncommittedTentativeRound { .. })
             ));
 
             if keep_in_round == 0 {
-                assert_eq!(spec_state.abort_round().unwrap(), 13);
+                assert_eq!(spec_conv.abort_round().unwrap(), 13);
+                assert_eq!(spec_gdn.abort_round().unwrap(), 13);
             } else {
-                assert_eq!(
-                    spec_state.commit_round(keep_in_round).unwrap(),
-                    13 + keep_in_round
-                );
+                assert_eq!(spec_conv.commit_round(keep_in_round).unwrap(), 13 + keep_in_round);
+                assert_eq!(spec_gdn.commit_round(keep_in_round).unwrap(), 13 + keep_in_round);
             }
 
             // Build independent serial oracle over exact `13 + keep_in_round` tokens one by one.
             let total_kept = 13 + keep_in_round;
-            let mut serial = RecurrentLayerState::new(0, conv_spec, delta_spec).unwrap();
+            let mut serial_conv = ConvHistoryState::new(conv_spec).unwrap();
+            let mut serial_gdn = DeltaNetState::new(delta_spec).unwrap();
             for t in 0..total_kept {
-                serial
-                    .conv
+                serial_conv
                     .apply_conv1d_committed(
                         &raw18[t * channels..(t + 1) * channels],
                         &conv_w,
@@ -1955,8 +1815,7 @@ mod tests {
                         true,
                     )
                     .unwrap();
-                serial
-                    .delta_net
+                serial_gdn
                     .apply_committed(&DeltaNetBatchInputs {
                         q: &q18[t * kw..(t + 1) * kw],
                         k: &k18[t * kw..(t + 1) * kw],
@@ -1969,15 +1828,16 @@ mod tests {
                     .unwrap();
             }
 
-            assert_eq!(spec_state.consumed_rows().unwrap(), total_kept);
+            assert_eq!(spec_conv.consumed_rows(), total_kept);
+            assert_eq!(spec_gdn.consumed_rows(), total_kept);
             assert_eq!(
-                spec_state.conv.window_slice(),
-                serial.conv.window_slice(),
+                spec_conv.window_slice(),
+                serial_conv.window_slice(),
                 "conv history must be bit-exact to serial replay for keep_in_round={keep_in_round}"
             );
             assert_eq!(
-                spec_state.delta_net.state_slice(),
-                serial.delta_net.state_slice(),
+                spec_gdn.state_slice(),
+                serial_gdn.state_slice(),
                 "GDN state S must be bit-exact to serial replay for keep_in_round={keep_in_round}"
             );
         }
@@ -1996,9 +1856,9 @@ mod tests {
         let vw = delta_spec.value_width();
         let hv = delta_spec.num_v_heads;
 
-        let mut parent = RecurrentLayerState::new(0, conv_spec, delta_spec).unwrap();
-        parent
-            .conv
+        let mut parent_conv = ConvHistoryState::new(conv_spec).unwrap();
+        let mut parent_gdn = DeltaNetState::new(delta_spec).unwrap();
+        parent_conv
             .apply_conv1d_committed(
                 &raw[..4 * channels],
                 &conv_w,
@@ -2007,8 +1867,7 @@ mod tests {
                 true,
             )
             .unwrap();
-        parent
-            .delta_net
+        parent_gdn
             .apply_committed(&DeltaNetBatchInputs {
                 q: &q[..4 * kw],
                 k: &k[..4 * kw],
@@ -2020,13 +1879,13 @@ mod tests {
             })
             .unwrap();
 
-        let mut child = parent.fork().unwrap();
-        let snap_s = parent.delta_net.state_slice().to_vec();
-        let snap_w = parent.conv.window_slice().to_vec();
+        let mut child_conv = parent_conv.fork().unwrap();
+        let mut child_gdn = parent_gdn.fork().unwrap();
+        let snap_s = parent_gdn.state_slice().to_vec();
+        let snap_w = parent_conv.window_slice().to_vec();
 
-        // Advance child with row 4 and parent with row 5 — neither may mutate the other.
-        child
-            .conv
+        // Advance child with row 4 — parent must remain untouched.
+        child_conv
             .apply_conv1d_committed(
                 &raw[4 * channels..5 * channels],
                 &conv_w,
@@ -2035,8 +1894,7 @@ mod tests {
                 true,
             )
             .unwrap();
-        child
-            .delta_net
+        child_gdn
             .apply_committed(&DeltaNetBatchInputs {
                 q: &q[4 * kw..5 * kw],
                 k: &k[4 * kw..5 * kw],
@@ -2048,14 +1906,12 @@ mod tests {
             })
             .unwrap();
 
-        assert_eq!(parent.consumed_rows().unwrap(), 4);
-        assert_eq!(parent.delta_net.state_slice(), snap_s.as_slice());
-        assert_eq!(parent.conv.window_slice(), snap_w.as_slice());
-        assert_ne!(
-            child.delta_net.state_slice(),
-            parent.delta_net.state_slice()
-        );
-        assert_ne!(child.conv.window_slice(), parent.conv.window_slice());
+        assert_eq!(parent_conv.consumed_rows(), 4);
+        assert_eq!(parent_gdn.consumed_rows(), 4);
+        assert_eq!(parent_gdn.state_slice(), snap_s.as_slice());
+        assert_eq!(parent_conv.window_slice(), snap_w.as_slice());
+        assert_ne!(child_gdn.state_slice(), parent_gdn.state_slice());
+        assert_ne!(child_conv.window_slice(), parent_conv.window_slice());
     }
 
     #[test]

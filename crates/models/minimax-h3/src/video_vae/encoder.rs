@@ -744,7 +744,6 @@ mod tests {
                 harness.text_encoder.as_ref(),
                 &harness.staged_inputs,
                 &mut sink,
-                harness.tap_recorder.clone(),
                 harness.yield_gate.clone(),
                 Arc::clone(&harness.cancel),
             );

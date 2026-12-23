@@ -6,9 +6,8 @@
 //!   `strassen-media`, `varena`, `serde`, `serde_json`, and `thiserror` — **ZERO `cozy-runtime`
 //!   dependency!**
 //! - Exposes declarative [`EntrypointPackage`], [`HostAuthorSession`], [`RunCtx`],
-//!   [`DenoiseLoop`], fixed-VA [`SlotPool`], [`LatentRgbPreviewer`], [`TextEncoderService`],
-//!   [`WeightSlots`], and the `cr-420` parity oracle ([`TapRecorder`], [`OracleReport`],
-//!   [`compare_against_oracle`]). Legacy `ModelPlugin` and `ModelSession` are hard-cut deleted.
+//!   [`TextEncoderService`], and [`WeightSlots`]. Legacy `ModelPlugin` and `ModelSession` are
+//!   hard-cut deleted.
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
@@ -17,7 +16,6 @@ pub mod adapters;
 pub mod author_host;
 pub mod boundary;
 pub mod ctx;
-pub mod denoise;
 pub mod diffusion;
 pub mod entrypoint_pkg;
 pub mod error;
@@ -25,13 +23,8 @@ pub mod geometry;
 pub mod llm_worker;
 pub mod media;
 pub mod native_llm;
-pub mod oracle;
-pub mod output;
 pub mod prepare;
-pub mod preview;
-pub mod session;
 pub mod text_encoder;
-pub mod vram;
 pub mod weights;
 
 pub use crate::adapters::{
@@ -42,32 +35,22 @@ pub use crate::adapters::{
 };
 pub use crate::author_host::{
     DEFAULT_VRAM_SAMPLING_INTERVAL_MS, HostAuthorSession, RequestVramTelemetry,
-    VramHighWaterMonitor, mount_hf_llm_checkpoint_slot,
+    VramHighWaterMonitor,
 };
 pub use crate::ctx::{
     BinaryPacketReader, BinaryPacketWriter, BoundReferenceRecord, EmittedImage, EmittedSidecar,
-    EmittedVideo, InvokeMeta, LocalRunHarness, LoraLoader, NoopProgressSink, RecordingProgressSink,
-    RunArtifactMeta, RunCtx, RunProgressSink, UlyssesContext, VramReliever,
-};
-pub use crate::denoise::{
-    DenoiseConfig, DenoiseLoop, DenoiseStats, DenoiseStep, DenoiseStepOutput, SlotPool,
+    EmittedVideo, InvokeMeta, LocalRunHarness, LoraLoader, NoopProgressSink, PreviewFrame,
+    RecordingProgressSink, RunArtifactMeta, RunCtx, RunProgressSink, UlyssesContext, VramReliever,
 };
 pub use crate::diffusion::{
-    DecodedImagePixels, DecodedRgbTapView, FloatTapView, ImageTaps, PreparedReferenceImage,
-    ReferenceFitMode, ReferencePrepSpec, STAGE_DECODING, STAGE_DENOISING, STAGE_ENCODING_PROMPT,
-    STAGE_LOADING_TEXT_ENCODER, StagedPromptEncoding, StandardDiffusionTaps, SupportedPolicies,
-    TAP_DECODED_RGB, TAP_FINAL_LATENT, TAP_INIT_NOISE, TAP_PROMPT_EMBEDS, bytes_to_vae_bf16_nchw,
-    check_step_yield_and_cancel, compute_aspect_snapped_size, concat_optional_tensors,
-    decoded_host_tensor_to_rgba8, detect_component_quant_lane, emit_standard_diffusion_taps,
-    encode_image_artifact, encode_prompt_pair_with_stages, encode_prompt_with_stages,
-    enter_sampler_yield_scope, enter_text_encode_stage, finish_rgba8_webp_output, import_rope_pair,
-    init_latent_noise_bf16_f32, init_latent_noise_f32, planar_f32_neg1_pos1_to_rgb8,
-    planar_f32_neg1_pos1_to_rgba8, planar_f32_zero_one_to_rgb8, prepare_reference_image,
-    prepare_reference_pixels, reference_conditioned_noise_stream, reference_conditioned_seed,
+    STAGE_DECODING, STAGE_DENOISING, STAGE_ENCODING_PROMPT, STAGE_LOADING_TEXT_ENCODER,
+    SupportedPolicies, bytes_to_vae_bf16_nchw, compute_aspect_snapped_size,
+    concat_optional_tensors, decoded_host_tensor_to_rgba8, detect_component_quant_lane,
+    enter_text_encode_stage, finish_rgba8_webp_output, import_rope_pair,
+    planar_f32_neg1_pos1_to_rgba8, reference_conditioned_noise_stream, reference_conditioned_seed,
     reference_conditioned_torch_cpu_noise, resize_rgb8_to_canvas, resize_rgba8_and_white_rgb8,
-    rgb_bytes_to_planar_f32_neg1_pos1, rgb_bytes_to_planar_f32_zero_one,
-    rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1, rgba_bytes_to_planar_f32_neg1_pos1,
-    validate_author_request_policy, validate_quant_policy, validate_text_hidden_seq,
+    rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1, validate_author_request_policy,
+    validate_quant_policy, validate_text_hidden_seq,
 };
 pub use crate::boundary::{
     BoundaryOverrides, BoundaryWirePolicy, PreparedBoundaryState, PreparedInput, TypedInput,
@@ -85,29 +68,14 @@ pub use crate::llm_worker::{
 };
 pub use crate::error::{ModelError, Result};
 pub use crate::geometry::{CanvasSizeSpec, apply_primary_edit_frame_rgb};
-pub use crate::media::{
-    DeferredStagedMedia, collect_prompt_and_direct_refs, decode_staged_image_rgb,
-    parse_sha256_bytes, staged_media_digest,
-};
-pub use crate::oracle::{
-    DEFAULT_TAP_SKETCH_LEN, OracleComparison, OracleMismatchError, OracleReport, TapDelta,
-    TapRecorder, TapSample, compare_against_oracle,
-};
-pub use crate::output::{
-    MuxedVideo, WorkDirGuard, emit_rgb8_image, emit_rgba8_image, finalize_video_output,
-    mux_rgb8_mp4,
-};
+pub use crate::media::{parse_sha256_bytes, staged_media_digest};
 pub use crate::prepare::{
     check_retired_fields, normalize_reference_maps, normalize_request_for_spec,
-    parse_inputs_for_spec,
 };
-pub use crate::preview::{LatentRgbPreviewer, PreviewFrame};
-pub use crate::session::GraphSessionState;
 pub use crate::text_encoder::{
     ChatTemplate, NullTextEncoder, TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest,
     TextEncodeRgbImage, TextEncodeVideoClip, TextEncoderService, encode_text_bf16,
 };
-pub use crate::vram::run_vae_with_oom_retry;
 pub use crate::weights::{
     ACTIVE_LORA_SLOTS_RESOURCE_KEY, ADAPTER_SLOTS_RESOURCE_KEY, AdapterCheckpointSlot,
     BoundWeightSlot, INVOKE_UNBOUND_RESOURCE_KEY, LoadedAdapterSlot, QUANT_POLICY_RESOURCE_KEY,

@@ -16,7 +16,6 @@
 //! (`Command::Release`), demoting residency to host RAM (`Command::Map(Level::Ram)`), or dropping
 //! `LoadedConstruction` clears the slot deterministically with zero `unsafe` code.
 
-use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -280,185 +279,6 @@ impl SharedVaeKey {
         format!("{}:{}", self.weights_fingerprint, self.config_fingerprint)
     }
 }
-
-/// Thread-safe, zero-`unsafe` shared component cache keyed by [`SharedVaeKey`]
-/// (`(device, component_weights_fingerprint)`).
-///
-/// Initialization closures run *outside* the mutex lock so multi-hundred-MiB GPU uploads never
-/// hold the cache lock, and [`Self::clear`] drops cached entries outside the lock before
-/// returning distinct GPU device ordinals for `varena::reclaim_idle`.
-pub struct SharedComponentCache<V> {
-    inner: Arc<Mutex<HashMap<SharedVaeKey, V>>>,
-}
-
-impl<V> Clone for SharedComponentCache<V> {
-    fn clone(&self) -> Self {
-        Self {
-            inner: Arc::clone(&self.inner),
-        }
-    }
-}
-
-impl<V> Default for SharedComponentCache<V> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<V> SharedComponentCache<V> {
-    pub fn new() -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(HashMap::new())),
-        }
-    }
-
-    pub fn len(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    pub fn contains(&self, key: &SharedVaeKey) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(key)
-    }
-
-    pub fn get(&self, key: &SharedVaeKey) -> Option<V>
-    where
-        V: Clone,
-    {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(key)
-            .cloned()
-    }
-
-    /// Fetch the cached entry for `key`, or build it via `init()` outside the lock and insert it.
-    /// Returns `(value, cache_hit)`.
-    pub fn get_or_try_insert_with<E>(
-        &self,
-        key: SharedVaeKey,
-        init: impl FnOnce() -> std::result::Result<V, E>,
-    ) -> std::result::Result<(V, bool), E>
-    where
-        V: Clone,
-    {
-        if let Some(existing) = self.get(&key) {
-            return Ok((existing, true));
-        }
-        let built = init()?;
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = guard.get(&key) {
-            return Ok((existing.clone(), true));
-        }
-        guard.insert(key, built.clone());
-        Ok((built, false))
-    }
-
-    /// Run `f` on every currently cached entry (e.g. to release non-`varena` GPU scratch slabs
-    /// during `Map(Level::Ram)`), returning the distinct GPU device ordinals visited.
-    pub fn visit_all(&self, mut f: impl FnMut(&V)) -> Vec<i32> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut devices = Vec::new();
-        for (k, v) in guard.iter() {
-            f(v);
-            if !devices.contains(&k.device) {
-                devices.push(k.device);
-            }
-        }
-        devices
-    }
-
-    /// Count cached entries resident on a specific GPU device ordinal.
-    pub fn count_on_device(&self, device: i32) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .filter(|k| k.device == device)
-            .count()
-    }
-
-    /// Run `f` on every cached entry belonging strictly to `device` (leaving other GPUs untouched).
-    pub fn visit_device(&self, device: i32, mut f: impl FnMut(&V)) -> usize {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut count = 0usize;
-        for (k, v) in guard.iter() {
-            if k.device == device {
-                f(v);
-                count += 1;
-            }
-        }
-        count
-    }
-
-    /// Pop and return ONLY cached entries belonging to `device` under the mutex lock, releasing
-    /// the lock before the caller runs any GPU/CUDA sync, `varena` reclaim, or drop work.
-    pub fn take_device(&self, device: i32) -> Vec<V> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let keys: Vec<SharedVaeKey> = guard
-            .keys()
-            .filter(|k| k.device == device)
-            .cloned()
-            .collect();
-        let mut out = Vec::with_capacity(keys.len());
-        for k in keys {
-            if let Some(v) = guard.remove(&k) {
-                out.push(v);
-            }
-        }
-        out
-    }
-
-    /// Evict and drop ONLY cached entries belonging to `device` outside the mutex lock, leaving
-    /// entries on all other physical GPUs untouched. Returns the number of entries evicted.
-    pub fn clear_device(&self, device: i32) -> usize {
-        let evicted = self.take_device(device);
-        let count = evicted.len();
-        drop(evicted);
-        count
-    }
-
-    /// Evict and drop all cached entries outside the mutex lock, returning distinct GPU device
-    /// ordinals that held entries.
-    pub fn clear(&self) -> Vec<i32> {
-        let evicted = {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *guard)
-        };
-        let mut devices = Vec::new();
-        for k in evicted.keys() {
-            if !devices.contains(&k.device) {
-                devices.push(k.device);
-            }
-        }
-        drop(evicted);
-        devices
-    }
-}
-
-/// Resident shared `Flux2Vae` entry paired with its owning `Engine` (shared across `flux-2`,
-/// `fibo-2`, and `flux-3-klein` when their `"vae"` weight-tensor fingerprints match).
-///
-/// Field declaration order is safety-critical: `vae` drops BEFORE `engine`.
-#[cfg(any(feature = "cuda", feature = "metal"))]
-#[derive(Clone)]
-pub(crate) struct SharedFlux2VaeEntry {
-    pub(crate) vae: std::sync::Arc<strassen_components::vae::autoencoder_kl::Flux2Vae>,
-    pub(crate) engine: std::sync::Arc<strassen::engine::Engine>,
-}
-
-/// Process-wide shared `Flux2Vae` cache keyed by `(device, vae_weights_fingerprint)`.
-#[cfg(any(feature = "cuda", feature = "metal"))]
-pub(crate) type SharedFlux2VaeCache = SharedComponentCache<SharedFlux2VaeEntry>;
 
 /// Canonical fingerprint of one active adapter / LoRA entry (used to track hot-swapped runtime
 /// `LoraSet` state on immutable-base warm runners, and in [`WarmRunnerKey::baked_adapters`] ONLY
@@ -1844,7 +1664,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_component_cache_reuses_identical_vae_weight_hash_across_different_checkpoints() {
+    fn shared_vae_key_matches_identical_vae_weights_and_config_across_checkpoints() {
         use std::collections::BTreeMap;
         use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, Tensor};
         use tensorfs::store::Store;
@@ -1916,124 +1736,11 @@ mod tests {
             key_flux2, key_other,
             "distinct VAE weights must produce a distinct SharedVaeKey"
         );
-
-        let drops = Arc::new(AtomicUsize::new(0));
-        let builds = Arc::new(AtomicUsize::new(0));
-        let cache: SharedComponentCache<Arc<DropTracker>> = SharedComponentCache::new();
-
-        // First access (flux-2) builds once.
-        let (v1, hit1) = cache
-            .get_or_try_insert_with(key_flux2.clone(), || -> Result<_, ()> {
-                builds.fetch_add(1, Ordering::SeqCst);
-                Ok(Arc::new(DropTracker {
-                    id: 1,
-                    drops: Arc::clone(&drops),
-                }))
-            })
-            .unwrap();
-        assert!(!hit1);
-        assert_eq!(builds.load(Ordering::SeqCst), 1);
-
-        // Second access (fibo-2 with different header SHA, same VAE weights + config) hits!
-        let (v2, hit2) = cache
-            .get_or_try_insert_with(key_fibo2, || -> Result<_, ()> {
-                builds.fetch_add(1, Ordering::SeqCst);
-                Ok(Arc::new(DropTracker {
-                    id: 2,
-                    drops: Arc::clone(&drops),
-                }))
-            })
-            .unwrap();
-        assert!(hit2);
-        assert!(Arc::ptr_eq(&v1, &v2));
-        assert_eq!(builds.load(Ordering::SeqCst), 1);
-
-        // Same weights with different VaeConfig scalar MUST miss!
-        let (_v_cfg, hit_cfg) = cache
-            .get_or_try_insert_with(key_diff_cfg, || -> Result<_, ()> {
-                builds.fetch_add(1, Ordering::SeqCst);
-                Ok(Arc::new(DropTracker {
-                    id: 5,
-                    drops: Arc::clone(&drops),
-                }))
-            })
-            .unwrap();
-        assert!(!hit_cfg);
-
-        // Different device or different weights misses and allocates separately.
-        let (_v3, hit3) = cache
-            .get_or_try_insert_with(
-                SharedVaeKey::from_flux2_vae_checkpoint(1, &flux2_ck),
-                || -> Result<_, ()> {
-                    builds.fetch_add(1, Ordering::SeqCst);
-                    Ok(Arc::new(DropTracker {
-                        id: 3,
-                        drops: Arc::clone(&drops),
-                    }))
-                },
-            )
-            .unwrap();
-        assert!(!hit3);
-        let (_v4, hit4) = cache
-            .get_or_try_insert_with(key_other, || -> Result<_, ()> {
-                builds.fetch_add(1, Ordering::SeqCst);
-                Ok(Arc::new(DropTracker {
-                    id: 4,
-                    drops: Arc::clone(&drops),
-                }))
-            })
-            .unwrap();
-        assert!(!hit4);
-        assert_eq!(cache.len(), 4);
-
-        drop((v1, v2, _v_cfg, _v3, _v4));
-        assert_eq!(drops.load(Ordering::SeqCst), 0);
-        let devs = cache.clear();
-        assert!(devs.contains(&0) && devs.contains(&1));
-        assert!(cache.is_empty());
-        assert_eq!(drops.load(Ordering::SeqCst), 4);
-    }
-
-    #[test]
-    fn shared_component_cache_clear_device_isolates_multi_gpu_entries() {
-        let drops = Arc::new(AtomicUsize::new(0));
-        let cache: SharedComponentCache<Arc<DropTracker>> = SharedComponentCache::new();
-        let k0 = SharedVaeKey::new(0, "w0", "c0");
-        let k1 = SharedVaeKey::new(1, "w1", "c1");
-        let _ = cache
-            .get_or_try_insert_with(k0.clone(), || -> Result<_, ()> {
-                Ok(Arc::new(DropTracker {
-                    id: 0,
-                    drops: Arc::clone(&drops),
-                }))
-            })
-            .unwrap();
-        let _ = cache
-            .get_or_try_insert_with(k1.clone(), || -> Result<_, ()> {
-                Ok(Arc::new(DropTracker {
-                    id: 1,
-                    drops: Arc::clone(&drops),
-                }))
-            })
-            .unwrap();
-        assert_eq!(cache.count_on_device(0), 1);
-        assert_eq!(cache.count_on_device(1), 1);
-
-        // Clearing GPU 0 must drop ONLY GPU 0's entry and leave GPU 1 untouched!
-        assert_eq!(cache.clear_device(0), 1);
-        assert_eq!(cache.count_on_device(0), 0);
-        assert_eq!(cache.count_on_device(1), 1);
-        assert!(cache.contains(&k1));
-        assert_eq!(drops.load(Ordering::SeqCst), 1);
-
-        // `take_device(1)` pops GPU 1 entries and RELEASES the cache mutex before caller drops them:
-        // verify a re-entrant `cache.len()` inside a drop hook cannot deadlock!
-        let taken = cache.take_device(1);
-        assert_eq!(taken.len(), 1);
-        assert_eq!(cache.len(), 0);
-        assert_eq!(drops.load(Ordering::SeqCst), 1, "not dropped yet while caller holds taken Vec");
-        drop(taken);
-        assert_eq!(drops.load(Ordering::SeqCst), 2);
+        assert_ne!(
+            key_flux2,
+            SharedVaeKey::from_flux2_vae_checkpoint(1, &flux2_ck),
+            "different GPU ordinal must produce a distinct SharedVaeKey"
+        );
     }
 
     #[test]
