@@ -320,6 +320,13 @@ fn accessible_unsaved_outputs(runs: &Runs, actor: VerifiedActor) -> u64 {
 
 async fn held_now(identity: &Arc<MachineIdentity>, runs: &Arc<Runs>, actor: VerifiedActor) -> Result<Held, Error> {
     let store = identity.store.clone();
+    let identity_limit = {
+        let physical_min = identity.gpus.iter().map(|g| g.memory_bytes).filter(|&b| b > 0).min();
+        identity
+            .gpu_memory_limit
+            .filter(|&l| l > 0 && physical_min.is_none_or(|phys| l < phys))
+            .unwrap_or(0)
+    };
     blocking(runs, move |runs| {
         let service = &runs.service;
         let machine = service.publisher().map(|publisher| publisher.machine().clone());
@@ -364,7 +371,11 @@ async fn held_now(identity: &Arc<MachineIdentity>, runs: &Arc<Runs>, actor: Veri
                 }
             })
             .collect();
-        let mut times = service.engine.all_run_times(api::estimate::HISTORY).map_err(problem)?;
+        let memory_limit_bytes = service
+            .pool()
+            .map(|pool| pool.memory_limit_bytes())
+            .unwrap_or(identity_limit);
+        let mut times = service.engine.all_run_times(api::estimate::HISTORY, memory_limit_bytes).map_err(problem)?;
         // What each function's newest run here read, and of it what isn't here now (cl-967).
         for (function, read) in service.engine.function_reads().map_err(problem)? {
             let said = crate::access::said(&service.engine.store, &read, machine.as_ref());
