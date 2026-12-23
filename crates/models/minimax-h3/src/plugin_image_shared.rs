@@ -205,7 +205,7 @@ pub(crate) fn build_edit_preserve_source(
 pub(crate) async fn encode_qwen3_vl_prompt<'r>(
     req: &mut Request<'r>,
     formatted_prompt: &str,
-    media_items: &[Media<'r>],
+    media_items: &[Media],
     taps: Taps,
     expected_hidden_dim: usize,
     op: &str,
