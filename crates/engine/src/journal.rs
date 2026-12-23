@@ -162,6 +162,9 @@ pub(crate) struct ExecutorFacts {
     pub engine_version: String,
     #[serde(default)]
     pub engine_commit: Option<String>,
+    /// Active effective per-GPU memory limit in bytes (`0`: uncapped) when this attempt ran.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub memory_limit_bytes: u64,
 }
 
 /// The software that actually served one attempt, not the machine's current installation.
@@ -184,7 +187,13 @@ impl ExecutorFacts {
             pid, runtime_version, tensorfs_version,
             engine_version: ::api::VERSION.into(),
             engine_commit: Some(api::COMMIT.to_owned()),
+            memory_limit_bytes: 0,
         }
+    }
+
+    pub(crate) fn with_memory_limit(mut self, memory_limit_bytes: u64) -> Self {
+        self.memory_limit_bytes = memory_limit_bytes;
+        self
     }
 
     pub(crate) fn software(&self, attempt_ordinal: u32) -> SoftwareFacts {
@@ -839,7 +848,7 @@ fn init_schema(connection: &Connection) -> io::Result<String> {
             CREATE TABLE IF NOT EXISTS run_objects(execution INTEGER NOT NULL REFERENCES executions(id),sha256 TEXT NOT NULL,length INTEGER NOT NULL,PRIMARY KEY(execution,sha256));
             CREATE INDEX IF NOT EXISTS run_objects_digest ON run_objects(sha256);
             CREATE TABLE IF NOT EXISTS run_specs(execution INTEGER PRIMARY KEY REFERENCES executions(id),spec BLOB NOT NULL);
-            CREATE TABLE IF NOT EXISTS root_times(execution INTEGER PRIMARY KEY REFERENCES executions(id),function TEXT NOT NULL,width INTEGER NOT NULL,size TEXT NOT NULL,ms INTEGER NOT NULL,load_ms INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS root_times(execution INTEGER PRIMARY KEY REFERENCES executions(id),function TEXT NOT NULL,width INTEGER NOT NULL,size TEXT NOT NULL,ms INTEGER NOT NULL,load_ms INTEGER NOT NULL,memory_limit_bytes INTEGER NOT NULL DEFAULT 0);
             CREATE INDEX IF NOT EXISTS root_times_function ON root_times(function,execution);
             CREATE TABLE IF NOT EXISTS cold_times(execution INTEGER PRIMARY KEY REFERENCES executions(id));
             CREATE TABLE IF NOT EXISTS function_reads(function TEXT NOT NULL,checkpoint TEXT NOT NULL,model TEXT NOT NULL,components TEXT NOT NULL,bytes INTEGER NOT NULL,PRIMARY KEY(function,checkpoint));
@@ -855,6 +864,7 @@ fn init_schema(connection: &Connection) -> io::Result<String> {
             CREATE UNIQUE INDEX IF NOT EXISTS executions_actor_submission ON executions(actor,submission_id) WHERE actor IS NOT NULL;
             CREATE INDEX IF NOT EXISTS executions_actor_order ON executions(actor,id) WHERE actor IS NOT NULL; COMMIT;").map_err(db_error)?;
     crate::project_objects::ensure_objects_client_sealed_column(connection)?;
+    ensure_root_times_memory_limit_column(connection)?;
     let existing: Option<String> = connection
         .query_row(
             "SELECT value FROM machine_metadata WHERE key='workspace_id'",
@@ -3397,9 +3407,18 @@ impl Journal {
         let ran = Ran::of(tx, record)?;
         let size = encoded(&record.size.clone().unwrap_or_else(|| api::machine::JobSize::of(&invocation.input)))?;
         let function = function_key(&invocation.package, &invocation.entrypoint);
-        // Its first call here: its plan compiled as it ran, so its time is the cold one (cl-967).
+        let memory_limit_bytes = record
+            .executor
+            .as_ref()
+            .map_or(0, |e| e.memory_limit_bytes)
+            .min(i64::MAX as u64) as i64;
+        // Its first call here under this memory-limit regime: its plan compiled as it ran, so its time is the cold one (cl-967, cl-1452).
         let cold = tx
-            .query_row("SELECT 1 FROM root_times WHERE function=?1 AND execution<>?2 LIMIT 1", params![function, record.id], |_| Ok(()))
+            .query_row(
+                "SELECT 1 FROM root_times WHERE function=?1 AND memory_limit_bytes=?2 AND execution<>?3 LIMIT 1",
+                params![function, memory_limit_bytes, record.id],
+                |_| Ok(()),
+            )
             .optional()
             .map_err(db_error)?
             .is_none();
@@ -3407,20 +3426,22 @@ impl Journal {
             tx.execute("INSERT OR REPLACE INTO cold_times(execution) VALUES(?1)", params![record.id]).map_err(db_error)?;
         }
         tx.execute(
-            "INSERT OR REPLACE INTO root_times(execution,function,width,size,ms,load_ms) VALUES(?1,?2,?3,?4,?5,?6)",
-            params![record.id, function, record.width, size, ran.compute_ms as i64, ran.load_ms as i64],
+            "INSERT OR REPLACE INTO root_times(execution,function,width,size,ms,load_ms,memory_limit_bytes) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![record.id, function, record.width, size, ran.compute_ms as i64, ran.load_ms as i64, memory_limit_bytes],
         )
         .map_err(db_error)?;
         Ok(())
     }
 
-    /// The newest `limit` times of `function` here (`function_key`), newest first.
-    pub(crate) fn run_times(&self, function: &str, limit: usize) -> io::Result<Vec<RunTime>> {
+    /// The newest `limit` times of `function` here (`function_key`) under the matching
+    /// `memory_limit_bytes` regime (`0`: uncapped), newest first (`cl-1452`).
+    pub(crate) fn run_times(&self, function: &str, limit: usize, memory_limit_bytes: u64) -> io::Result<Vec<RunTime>> {
+        let cap = memory_limit_bytes.min(i64::MAX as u64) as i64;
         let mut statement = self.connection
-            .prepare("SELECT r.width,r.size,r.ms,r.load_ms,c.execution IS NOT NULL FROM root_times r LEFT JOIN cold_times c ON c.execution=r.execution WHERE r.function=?1 ORDER BY r.execution DESC LIMIT ?2")
+            .prepare("SELECT r.width,r.size,r.ms,r.load_ms,c.execution IS NOT NULL FROM root_times r LEFT JOIN cold_times c ON c.execution=r.execution WHERE r.function=?1 AND r.memory_limit_bytes=?2 ORDER BY r.execution DESC LIMIT ?3")
             .map_err(db_error)?;
         let rows = statement
-            .query_map(params![function, limit.min(i64::MAX as usize) as i64], |row| {
+            .query_map(params![function, cap, limit.min(i64::MAX as usize) as i64], |row| {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?, row.get::<_, i64>(3)?, row.get::<_, bool>(4)?))
             })
             .map_err(db_error)?;
@@ -3463,13 +3484,15 @@ impl Journal {
         .collect()
     }
 
-    /// Each timed function's newest `limit` times here, newest first (`StatusFrame::times`).
-    pub(crate) fn all_run_times(&self, limit: usize) -> io::Result<Vec<api::machine::Timed>> {
+    /// Each timed function's newest `limit` times here under `memory_limit_bytes` (`0`: uncapped),
+    /// newest first (`StatusFrame::times`, `cl-1452`).
+    pub(crate) fn all_run_times(&self, limit: usize, memory_limit_bytes: u64) -> io::Result<Vec<api::machine::Timed>> {
+        let cap = memory_limit_bytes.min(i64::MAX as u64) as i64;
         let mut statement = self.connection
-            .prepare("SELECT r.function,r.width,r.size,r.ms,r.load_ms,c.execution IS NOT NULL FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY function ORDER BY execution DESC) AS n FROM root_times) r LEFT JOIN cold_times c ON c.execution=r.execution WHERE r.n <= ?1 ORDER BY r.function, r.execution DESC")
+            .prepare("SELECT r.function,r.width,r.size,r.ms,r.load_ms,c.execution IS NOT NULL FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY function ORDER BY execution DESC) AS n FROM root_times WHERE memory_limit_bytes=?1) r LEFT JOIN cold_times c ON c.execution=r.execution WHERE r.n <= ?2 ORDER BY r.function, r.execution DESC")
             .map_err(db_error)?;
         let rows = statement
-            .query_map(params![limit.min(i64::MAX as usize) as i64], |row| {
+            .query_map(params![cap, limit.min(i64::MAX as usize) as i64], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?, row.get::<_, i64>(3)?, row.get::<_, i64>(4)?, row.get::<_, bool>(5)?))
             })
             .map_err(db_error)?;
@@ -4312,6 +4335,30 @@ fn is_zero(value: &u32) -> bool {
     *value == 0
 }
 
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
+/// Ensures pre-existing `root_times` tables carry the additive `memory_limit_bytes` column so
+/// uncapped (`0`) and VRAM-capped duration histories stay isolated (`cl-1452`).
+fn ensure_root_times_memory_limit_column(conn: &Connection) -> io::Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(root_times)").map_err(db_error)?;
+    let mut rows = stmt.query([]).map_err(db_error)?;
+    while let Some(row) = rows.next().map_err(db_error)? {
+        if row.get::<_, String>(1).ok().as_deref() == Some("memory_limit_bytes") {
+            return Ok(());
+        }
+    }
+    drop(rows);
+    drop(stmt);
+    conn.execute(
+        "ALTER TABLE root_times ADD COLUMN memory_limit_bytes INTEGER NOT NULL DEFAULT 0",
+        [],
+    )
+    .map_err(db_error)?;
+    Ok(())
+}
+
 /// Temporarily adjusts `PRAGMA synchronous` on a live connection and unconditionally restores it on
 /// drop (even if the body panics).
 struct SynchronousGuard<'a> {
@@ -4634,5 +4681,87 @@ mod synchronous_guard_tests {
             journal.installation("actor-1", alias).unwrap(),
             Some(replaced)
         );
+    }
+
+    #[test]
+    fn root_times_isolates_uncapped_and_gpu_memory_limit_regimes() {
+        const CAP_6G: u64 = 6 << 30;
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::open(&dir.path().join("journal")).unwrap();
+        let make_exec = |id: &str, key: &str, ms: u64, cap: u64| Execution {
+            id: id.into(),
+            idempotency_key: key.into(),
+            invocation: Invocation {
+                package: "_/qwen-image-2".into(),
+                entrypoint: "edit".into(),
+                degree: 1,
+                ..Invocation::default()
+            },
+            submission: None,
+            state: State::Completed,
+            revision: 1,
+            accepted_at_ms: 1_000,
+            finished_at_ms: 1_000 + ms,
+            acceptance_boot_id: String::new(),
+            revision_ceiling: 1,
+            attempt: 1,
+            waiting_reason: None,
+            waiting: None,
+            place: None,
+            process: None,
+            cancel_actor: None,
+            canceled_before_acceptance: false,
+            completed_units: 40,
+            progress: None,
+            progress_at_ms: 0,
+            running_revision: 1,
+            starting_at_ms: 1_000,
+            started_at_ms: 1_000,
+            executed_ms: ms,
+            width: 1,
+            fetched: None,
+            needs: None,
+            size: None,
+            executor: Some(ExecutorFacts::observed(1, "1".into(), "1".into()).with_memory_limit(cap)),
+            result: None,
+            pending_completion: None,
+            failure: None,
+            memo: CallMemo::default(),
+        };
+
+        // 1. Uncapped run finishes in 12s -> visible for uncapped (0), invisible under 6 GiB cap.
+        let uncapped = make_exec("1", "k-uncapped", 12_000, 0);
+        {
+            let tx = journal.connection.transaction().unwrap();
+            tx.execute(
+                "INSERT INTO executions(id,idempotency_key,invocation,record,state,updated_ms) VALUES(1,'k-uncapped','{}','{}','completed',0)",
+                [],
+            ).unwrap();
+            Journal::timed(&tx, &uncapped).unwrap();
+            tx.commit().unwrap();
+        }
+        let fn_key = function_key("_/qwen-image-2", "edit");
+        assert_eq!(journal.run_times(&fn_key, 5, 0).unwrap().len(), 1);
+        assert!(journal.run_times(&fn_key, 5, CAP_6G).unwrap().is_empty());
+        assert!(journal.all_run_times(5, CAP_6G).unwrap().is_empty());
+
+        // 2. Capped 6 GiB run finishes in 200s -> recorded as cold for 6 GiB and isolated from uncapped.
+        let capped = make_exec("2", "k-capped-6g", 200_000, CAP_6G);
+        {
+            let tx = journal.connection.transaction().unwrap();
+            tx.execute(
+                "INSERT INTO executions(id,idempotency_key,invocation,record,state,updated_ms) VALUES(2,'k-capped-6g','{}','{}','completed',0)",
+                [],
+            ).unwrap();
+            Journal::timed(&tx, &capped).unwrap();
+            tx.commit().unwrap();
+        }
+        let times_6g = journal.run_times(&fn_key, 5, CAP_6G).unwrap();
+        assert_eq!(times_6g.len(), 1);
+        assert_eq!(times_6g[0].ms, 200_000.0);
+        assert!(times_6g[0].cold);
+        let times_uncapped = journal.run_times(&fn_key, 5, 0).unwrap();
+        assert_eq!(times_uncapped.len(), 1);
+        assert_eq!(times_uncapped[0].ms, 12_000.0);
     }
 }

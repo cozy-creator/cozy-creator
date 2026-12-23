@@ -1005,6 +1005,12 @@ pub(crate) struct Seen {
     timed: Option<Option<(u64, f64)>>,
     stage: (String, u64),
     overall: f64,
+    /// Set once observed elapsed time or counted stage pace outgrows the historical whole-run
+    /// estimate, invalidating any high-water mark derived from the stale prior (`cl-1452`).
+    prior_unreliable: bool,
+    /// Set once a counted stage reaches completion (`done >= 1.0`), distinguishing post-work
+    /// epilogue stages (e.g. `decoding`) from pre-work stages (e.g. `encoding prompt`).
+    counted_stage_done: bool,
 }
 
 /// The overall share short of the run's end: only its end is done.
@@ -1012,34 +1018,108 @@ const OVERALL_UNDER: f64 = 0.99;
 
 impl Seen {
     /// Run `id`'s overall share (Paul 11-09, 2a): its time running over its whole time here
-    /// (`estimate::whole_ms`, worked out once), never falling; None without an estimate. A run
-    /// slower than its history (a longer input the estimate can't see) is timed by its own pace
-    /// instead, once its stage says how far it is: the time to that stage's start plus the stage's
-    /// time so far over its share done.
-    fn overall(&mut self, engine: &Engine, id: &str, frame: &Frame) -> Option<f64> {
+    /// (`estimate::whole_ms`, worked out once under the active VRAM limit regime), never falling
+    /// while the prior holds; None without an applicable estimate. When elapsed time or live
+    /// counted stage pace outgrows the prior (`cl-1452`), any stale near-complete high-water mark
+    /// is discarded in favor of live remaining steps (or None until pace is measured, so Calcifer
+    /// prefers counted stage progress over false 99%).
+    fn overall(
+        &mut self,
+        engine: &Engine,
+        pool: &crate::gpu_service::Pool,
+        id: &str,
+        frame: &Frame,
+        steady_ms: Option<f64>,
+    ) -> Option<f64> {
         if self.timed.is_none() {
             let record = engine.get(id).ok().filter(|record| record.started_at_ms > 0)?;
             // A retried attempt goes on from the share its run watched.
             let shown = record.progress.as_deref().and_then(|p| serde_json::from_str::<Value>(p).ok());
             self.overall = shown.and_then(|p| p["overall_fraction"].as_f64()).unwrap_or(0.0);
-            let whole = crate::estimate::whole_ms(engine, &record).ok().flatten().filter(|ms| *ms > 0.0);
+            let whole = crate::estimate::whole_ms(engine, &record, pool.memory_limit_bytes())
+                .ok()
+                .flatten()
+                .filter(|ms| *ms > 0.0);
             self.timed = Some(whole.map(|whole| (record.started_at_ms, whole)));
         }
         let (started, whole) = self.timed.flatten()?;
         let now = (crate::machine::lifecycle::now_ms() as u64).max(started);
+        self.overall_at(started, whole, now, frame, steady_ms)
+    }
+
+    fn overall_at(
+        &mut self,
+        started: u64,
+        prior_whole: f64,
+        now: u64,
+        frame: &Frame,
+        steady_ms: Option<f64>,
+    ) -> Option<f64> {
+        let now = now.max(started);
         if self.stage.0 != frame.stage {
             self.stage = (frame.stage.clone(), now);
         }
-        // A decode's tokens are no share of their cap: it may stop at any count.
-        let done = match (frame.position, frame.total) {
-            (Some(position), Some(total)) if total > 0 && frame.unit != api::calcifer::TOKENS => Some(position as f64 / total as f64),
-            _ => frame.stage_fraction,
+        let elapsed = (now - started) as f64;
+        // A decode's tokens are no share of their cap; byte transfers are tracked separately.
+        let counted_units = frame.unit != api::calcifer::TOKENS && frame.unit != BYTES;
+        let step_counts = match (frame.position, frame.total) {
+            (Some(position), Some(total)) if total > 0 && counted_units => Some((position, total)),
+            _ => None,
         };
-        let paced = done
-            .filter(|done| *done > 0.0)
-            .map(|done| (self.stage.1 - started) as f64 + (now - self.stage.1) as f64 / done.min(1.0));
-        let whole = paced.map_or(whole, |paced| whole.max(paced));
-        self.overall = self.overall.max(((now - started) as f64 / whole).min(OVERALL_UNDER));
+        let done = match step_counts {
+            Some((position, total)) => Some((position as f64 / total as f64).clamp(0.0, 1.0)),
+            None if counted_units => frame.stage_fraction.filter(|f| f.is_finite() && *f >= 0.0).map(|f| f.min(1.0)),
+            None => None,
+        };
+        let stage_incomplete = step_counts.is_some_and(|(pos, total)| pos < total)
+            || done.is_some_and(|d| d < 1.0);
+        if stage_incomplete {
+            self.counted_stage_done = false;
+        } else if step_counts.is_some_and(|(pos, total)| pos >= total) || done.is_some_and(|d| d >= 1.0) {
+            self.counted_stage_done = true;
+        }
+        // Projected total duration from live counted stage pace: prefer steady step pace, else
+        // reported step_ms, else stage wall time once elapsed.
+        let paced = if let Some((position, total)) = step_counts.filter(|(pos, total)| pos < total) {
+            let pace_ms = steady_ms
+                .filter(|ms| ms.is_finite() && *ms > 0.0)
+                .or_else(|| (self.steps.0 == frame.stage).then(|| steady(&self.steps.2)).flatten())
+                .or_else(|| frame.step_ms.filter(|ms| ms.is_finite() && *ms > 0.0))
+                .or_else(|| (position > 0 && now > self.stage.1).then(|| (now - self.stage.1) as f64 / position as f64));
+            pace_ms.map(|pace| elapsed + (total - position) as f64 * pace)
+        } else {
+            done.filter(|d| *d > 0.0 && *d < 1.0 && now > self.stage.1)
+                .map(|d| (self.stage.1 - started) as f64 + (now - self.stage.1) as f64 / d)
+        };
+        let exceeded = paced.is_some_and(|p| p > prior_whole)
+            || (elapsed >= prior_whole && (stage_incomplete || !self.counted_stage_done));
+        if exceeded && !self.prior_unreliable {
+            self.prior_unreliable = true;
+            self.overall = 0.0;
+        }
+        if self.prior_unreliable {
+            if stage_incomplete {
+                let Some(projected) = paced.filter(|p| p.is_finite() && *p > 0.0) else {
+                    return None;
+                };
+                let frac = (elapsed / projected).min(OVERALL_UNDER);
+                if self.overall >= OVERALL_UNDER {
+                    self.overall = 0.0;
+                }
+                self.overall = self.overall.max(frac);
+                return Some(self.overall);
+            }
+            if !self.counted_stage_done {
+                return None;
+            }
+        }
+        let whole = paced.map_or(prior_whole, |paced| prior_whole.max(paced));
+        let frac = (elapsed / whole).min(OVERALL_UNDER);
+        if stage_incomplete && self.overall >= OVERALL_UNDER && frac < OVERALL_UNDER {
+            self.overall = frac;
+        } else {
+            self.overall = self.overall.max(frac);
+        }
         Some(self.overall)
     }
 }
@@ -1098,12 +1178,10 @@ pub(crate) fn observe(engine: &Engine, pool: &crate::gpu_service::Pool, id: &str
             payload["phase"] = val;
         }
     }
-    if let Some(overall) = seen.overall(engine, id, frame) {
-        payload["overall_fraction"] = overall.into();
-    }
     if let Some(preview) = engine.preview_number(id) {
         payload["preview"] = preview.into();
     }
+    let mut steady_ms = None;
     let call = frame.call_request.as_deref().filter(|call| !call.is_empty());
     match (call, frame.position, frame.step_ms.filter(|ms| *ms > 0.0)) {
         (Some(call), ..) => {
@@ -1111,6 +1189,10 @@ pub(crate) fn observe(engine: &Engine, pool: &crate::gpu_service::Pool, id: &str
             for (name, value) in measured.as_ref().and_then(Value::as_object).into_iter().flatten() {
                 payload[name] = value.clone();
             }
+            steady_ms = payload
+                .get("step_steady_ms")
+                .and_then(Value::as_f64)
+                .filter(|ms| ms.is_finite() && *ms > 0.0);
         }
         (None, Some(position), Some(ms)) => {
             // A step of its loop, or a token (not a load's bytes, which come timed too): past its loads, so a stage may read beside
@@ -1129,11 +1211,15 @@ pub(crate) fn observe(engine: &Engine, pool: &crate::gpu_service::Pool, id: &str
                 }
             }
             *last = position;
-            if let Some(steady) = steady(after_first) {
-                payload["step_steady_ms"] = steady.into();
+            if let Some(s) = steady(after_first) {
+                steady_ms = Some(s);
+                payload["step_steady_ms"] = s.into();
             }
         }
         _ => {}
+    }
+    if let Some(overall) = seen.overall(engine, pool, id, frame, steady_ms) {
+        payload["overall_fraction"] = overall.into();
     }
     let _ = engine.observe_progress(id, seen.completed, payload.to_string());
 }
@@ -2049,5 +2135,67 @@ mod wasm_invocable_tests {
         assert_eq!(wasm_wrong.code, "schema_mismatch");
 
         calls.stop(&service.engine);
+    }
+
+    #[test]
+    fn overall_progress_recovers_from_stale_prior_across_denoise_decode() {
+        let step_frame = |stage: &str, pos: Option<u64>, total: Option<u64>, frac: Option<f64>, step_ms: Option<f64>| Frame {
+            stage: stage.into(),
+            position: pos,
+            total,
+            stage_fraction: frac,
+            step_ms,
+            ..Frame::default()
+        };
+
+        // 1. Stale 12s uncapped prior vs 200s 40-step capped run (`cl-1452`):
+        // pre-denoise overrun must not latch 0.99 across steps 1/40 and 20/40.
+        let mut stale = Seen::default();
+        let started = 1_000_000u64;
+        let prior_12s = 12_000.0;
+        // Encoding prompt exceeds 12s prior -> None instead of latching 0.99.
+        assert_eq!(
+            stale.overall_at(started, prior_12s, started + 15_000, &step_frame("encoding prompt", None, None, None, None), None),
+            None
+        );
+        // Step 1/40 arrives immediately upon entering denoising with 4.5s step_ms -> ~10%, NOT 99%.
+        let s1 = stale
+            .overall_at(started, prior_12s, started + 19_500, &step_frame("denoising", Some(1), Some(40), Some(0.025), Some(4_500.0)), None)
+            .expect("step 1/40 paced overall");
+        assert!(s1 > 0.05 && s1 < 0.25, "step 1/40 overall should reflect remaining 39 steps, got {s1}");
+        // Step 20/40 at 4.5s steady -> ~54%, NOT 99%.
+        let s20 = stale
+            .overall_at(started, prior_12s, started + 105_000, &step_frame("denoising", Some(20), Some(40), Some(0.5), Some(4_500.0)), Some(4_500.0))
+            .expect("step 20/40 paced overall");
+        assert!(s20 > 0.45 && s20 < 0.70, "step 20/40 overall should reflect remaining 20 steps, got {s20}");
+        // Step 40/40 completes denoising; decode epilogue remains < 1.0 (separate from terminal output publication).
+        let s40 = stale
+            .overall_at(started, prior_12s, started + 195_000, &step_frame("denoising", Some(40), Some(40), Some(1.0), Some(4_500.0)), Some(4_500.0))
+            .expect("step 40/40 overall");
+        assert_eq!(s40, OVERALL_UNDER);
+        let decode = stale
+            .overall_at(started, prior_12s, started + 199_000, &step_frame("decoding", None, None, None, None), None)
+            .expect("decode epilogue overall");
+        assert_eq!(decode, OVERALL_UNDER);
+
+        // 2. Stale prior when step 1/40 arrives without step_ms at stage entry -> omits overall_fraction
+        //    so Calcifer falls back to counted stage progress (0.025) instead of 0.99.
+        let mut unmeasured = Seen::default();
+        assert_eq!(
+            unmeasured.overall_at(started, prior_12s, started + 15_000, &step_frame("denoising", Some(1), Some(40), Some(0.025), None), None),
+            None
+        );
+
+        // 3. Healthy accurate prior (100s) preserves separate stage vs overall semantics across 1/40, 20/40, 40/40, decode.
+        let mut healthy = Seen::default();
+        let prior_100s = 100_000.0;
+        let h1 = healthy.overall_at(started, prior_100s, started + 12_000, &step_frame("denoising", Some(1), Some(40), Some(0.025), Some(2_000.0)), None).unwrap();
+        let h20 = healthy.overall_at(started, prior_100s, started + 50_000, &step_frame("denoising", Some(20), Some(40), Some(0.5), Some(2_000.0)), Some(2_000.0)).unwrap();
+        let h40 = healthy.overall_at(started, prior_100s, started + 90_000, &step_frame("denoising", Some(40), Some(40), Some(1.0), Some(2_000.0)), Some(2_000.0)).unwrap();
+        let hdec = healthy.overall_at(started, prior_100s, started + 95_000, &step_frame("decoding", None, None, None, None), None).unwrap();
+        assert!((h1 - 0.12).abs() < 1e-6);
+        assert!((h20 - 0.50).abs() < 1e-6);
+        assert!((h40 - 0.90).abs() < 1e-6);
+        assert!((hdec - 0.95).abs() < 1e-6);
     }
 }

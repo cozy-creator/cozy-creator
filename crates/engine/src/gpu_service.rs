@@ -1964,6 +1964,24 @@ impl Pool {
     fn remove_resident_vram_for_pid(&self, pid: u32, which: &[String]) {
         self.resident_accounting.lock().unwrap().retain(|k, e| !(e.pid == Some(pid) && which.iter().any(|c| c == &k.construction)));
     }
+    /// Effective per-GPU VRAM limit in bytes (`0` when uncapped or at/above physical VRAM).
+    pub(crate) fn memory_limit_bytes(&self) -> u64 {
+        let Some(limit) = self.config.gpu_memory_limit.filter(|&l| l > 0) else {
+            return 0;
+        };
+        let physical_min = self
+            .config
+            .inventory
+            .iter()
+            .map(|g| g.memory_bytes)
+            .filter(|&b| b > 0)
+            .min();
+        match physical_min {
+            Some(phys) if limit >= phys => 0,
+            _ => limit,
+        }
+    }
+
     fn tracked_resident_bytes_on(&self, ordinal: usize, pid: Option<u32>) -> u64 {
         self.resident_accounting.lock().unwrap().iter()
             .filter(|(k, e)| k.start == ordinal && pid.is_none_or(|p| e.pid.is_none_or(|ep| ep == p)))
@@ -4368,7 +4386,7 @@ impl Pool {
         } else {
             JobPriority::Normal
         };
-        let estimated_one_gpu_ms = crate::estimate::whole_ms(engine, record)
+        let estimated_one_gpu_ms = crate::estimate::whole_ms(engine, record, self.memory_limit_bytes())
             .ok()
             .flatten()
             .filter(|ms| ms.is_finite() && *ms > 0.0)
@@ -4680,7 +4698,8 @@ impl Pool {
             primary_pid,
             hello.runtime_version.clone(),
             hello.tensorfs_version.clone(),
-        );
+        )
+        .with_memory_limit(self.memory_limit_bytes());
         if !engine.authorize_managed(id, Some(facts))? {
             grant.finish(false, "canceled before running");
             engine.returned_managed(id, &birth)?;
@@ -5362,7 +5381,8 @@ impl Pool {
             worker.executor.birth.pid,
             worker.executor.hello.runtime_version.clone(),
             worker.executor.hello.tensorfs_version.clone(),
-        );
+        )
+        .with_memory_limit(self.memory_limit_bytes());
         if !engine.authorize_managed(id, Some(facts))? {
             if let Some(cancel) = cancellation.lock().unwrap().as_ref() {
                 cancel.disable();
@@ -7446,6 +7466,10 @@ pub(crate) fn record_measurements(engine: &Engine, id: &str, plan: &Plan, reply:
     let weights = run.as_ref().and_then(|run| run.needs);
     // Its size by its function's own variables (cl-1286): what `cozy package benchmarks` makes its row's request of.
     let size = run.as_ref().and_then(|run| run.size.clone());
+    let memory_limit_bytes = run
+        .as_ref()
+        .and_then(|run| run.executor.as_ref())
+        .map_or(0, |executor| executor.memory_limit_bytes);
     let software = run.and_then(|run| run.executor.map(|executor| executor.software(run.attempt)));
     let mut measurements = measured(plan, reply, software, call_memory(reply, driver));
     if let Some(weights) = weights {
@@ -7453,6 +7477,9 @@ pub(crate) fn record_measurements(engine: &Engine, id: &str, plan: &Plan, reply:
     }
     if let Some(size) = size {
         measurements["size"] = serde_json::json!(size);
+    }
+    if memory_limit_bytes > 0 {
+        measurements["memory_limit_bytes"] = serde_json::json!(memory_limit_bytes);
     }
     let recorded = serde_json::to_vec(&measurements)
         .map_err(io::Error::other)

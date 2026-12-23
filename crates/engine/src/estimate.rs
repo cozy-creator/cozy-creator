@@ -25,13 +25,14 @@ fn held_width(record: &Execution) -> u32 {
     }
 }
 
-/// A started run's whole time here at its width, from its function's runs (`estimate::time`); None when none of it ran here
-/// (Paul 11-09, 2a: the overall bar is the machine's).
-pub(crate) fn whole_ms(engine: &Engine, record: &Execution) -> io::Result<Option<f64>> {
+/// A started run's whole time here at its width under `memory_limit_bytes` (`0`: uncapped), from
+/// its function's runs (`estimate::time`); None when none of it ran here under that cap regime
+/// (Paul 11-09, 2a: the overall bar is the machine's; `cl-1452`).
+pub(crate) fn whole_ms(engine: &Engine, record: &Execution, memory_limit_bytes: u64) -> io::Result<Option<f64>> {
     let invocation = &record.invocation;
     let runs = match invocation.package.is_empty() {
         true => vec![],
-        false => engine.run_times(&function_key(&invocation.package, &invocation.entrypoint), HISTORY)?,
+        false => engine.run_times(&function_key(&invocation.package, &invocation.entrypoint), HISTORY, memory_limit_bytes)?,
     };
     // A started run is its function's first call here when none ran before it (cold), else a later one (warm); its size as its
     // record keeps it, as its runs here are kept. This machine knows no release's rows, so its runs scale in proportion.
@@ -318,11 +319,12 @@ pub(crate) fn widths(
     scopes: &[Option<String>],
 ) -> io::Result<HashMap<RunKey, Start>> {
     let roots = roots_in_scopes(service, scopes)?;
+    let memory_limit_bytes = pool.memory_limit_bytes();
     let mut times: HashMap<String, Vec<api::machine::TimedRun>> = HashMap::new();
     for root in roots.iter().filter(|root| !root.queued.function.is_empty()) {
         if !times.contains_key(&root.queued.function) {
             let runs = crate::sealed_vault::within_scope_opt(root.scope.as_deref(), || {
-                service.engine.run_times(&root.queued.function, HISTORY)
+                service.engine.run_times(&root.queued.function, HISTORY, memory_limit_bytes)
             });
             if let Ok(runs) = runs {
                 times.insert(root.queued.function.clone(), runs);
