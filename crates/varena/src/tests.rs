@@ -3768,3 +3768,31 @@ fn sync_pending_persistent_fences_unmaps_slabs_without_running_rung2_or_rung3() 
         assert_eq!(backend.allocated_bytes(), 2 * MIB);
     }
 }
+
+/// The public CUDA API does not expose whether a repeated address was remapped.
+/// Count actual backend operations across complete fresh batches of K and V.
+#[test]
+fn persistent_reuses_fenced_batches_without_hiding_physical_charge() {
+    for (len, slabs) in [(MIB, 36), (MIB + MIB / 2, 72), (4 * MIB, 144)] {
+        let backend = Arc::new(MockBackend::new(0, 1024 * MIB, 0));
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+        let physical = slabs * SLAB_GRANULARITY;
+        for stream in [1, 2, 3] {
+            let batch: std::collections::HashSet<_> = (0..72)
+                .map(|_| mgr.alloc_persistent(len, stream).unwrap())
+                .collect();
+            assert_eq!(batch.len(), 72, "each live tensor needs a distinct slot");
+            assert_eq!(mgr.persistent_stats().live_bytes, 72 * len);
+            assert_eq!(mgr.tracked_resident_bytes(), physical);
+            assert_eq!(backend.total_map_calls(), slabs, "allocation size {len}");
+            assert_eq!(backend.total_unmap_calls(), 0);
+            for ptr in batch {
+                mgr.free_persistent(ptr, stream).unwrap();
+            }
+        }
+        assert_eq!(mgr.trim_fast().unwrap(), physical);
+        assert_eq!(backend.total_unmap_calls(), slabs);
+        assert_eq!(mgr.tracked_resident_bytes(), 0);
+        assert_eq!(backend.allocated_bytes(), 0);
+    }
+}

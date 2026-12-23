@@ -562,14 +562,15 @@ impl<'a> PersistentWaitGuard<'a> {
         let waited_ids: HashSet<u64> = self.entries.iter().map(|e| e.pending_id).collect();
         let (pool_freed, mut finish_err, dropped_events) = {
             let mut st = self.manager.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.persistent.reconcile_pending_waits(
-                &self.manager.backend,
+            let (err, dropped) = st.persistent.reconcile_pending_waits(
                 &waited_ids,
                 synced_ids,
                 failed_ids,
                 self.excluded_streams,
                 |va, len| self.manager.is_va_range_nccl_pinned(va, len),
-            )
+            );
+            let (freed, trim_err) = self.manager.trim_idle_locked(&mut st);
+            (freed, err.or(trim_err), dropped)
         };
         if finish_err.is_none() {
             'outer: for entry in &self.entries {
@@ -1148,8 +1149,17 @@ impl GpuMemoryManager {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let normalized = cap_bytes.filter(|&c| c > 0);
         if st.vram_cap_bytes != normalized {
+            let shrinking = normalized.unwrap_or(usize::MAX) < st.vram_cap_bytes.unwrap_or(usize::MAX);
             st.vram_cap_bytes = normalized;
             self.room_epoch.fetch_add(1, Ordering::AcqRel);
+            if shrinking {
+                let (freed, err) = self.trim_idle_locked(&mut st);
+                self.account_persistent_sub(freed);
+                if let Some(err) = err {
+                    drop(st);
+                    self.mark_poisoned(&err);
+                }
+            }
         }
     }
 
@@ -1408,10 +1418,14 @@ impl GpuMemoryManager {
     /// `min(total_vram_bytes - unaccounted_external_bytes, vram_cap) - safety_slack`.
     #[inline]
     pub fn effective_ceiling_bytes(&self) -> usize {
+        self.effective_ceiling_for_cap(self.vram_cap_bytes())
+    }
+
+    fn effective_ceiling_for_cap(&self, cap_bytes: Option<usize>) -> usize {
         let available_device = self
             .total_vram_bytes
             .saturating_sub(self.unaccounted_external_bytes.load(Ordering::Acquire));
-        let capped = match self.vram_cap_bytes() {
+        let capped = match cap_bytes {
             Some(cap) => available_device.min(cap),
             None => available_device,
         };
@@ -2049,19 +2063,28 @@ impl GpuMemoryManager {
     // 2 MiB PersistentPool API (replaces legacy 16 MiB `working.rs`)
     // -----------------------------------------------------------------------
 
-    /// Allocate `bytes` from the 2 MiB VMM [`PersistentPool`].
-    ///
-    /// - Small (`<= 1 MiB`): served from existing 2 MiB size-classed slabs (zero driver calls,
-    ///   capture-safe if a free slot exists) or a fresh 2 MiB VMM slab.
-    /// - Large (`> 1 MiB`): dedicated VMM range backed by exact 2 MiB physical handles.
-    /// - Capture checks are scoped strictly to `stream` (`var-048`): while stream A captures,
-    ///   stream B allocates cleanly without [`Error::CaptureMap`].
+    fn trim_idle_locked(&self, st: &mut ManagerState) -> (usize, Option<Error>) {
+        st.persistent.trim_idle(&self.backend, |va, len| {
+            self.is_va_range_nccl_pinned(va, len)
+        })
+    }
+
     fn poll_persistent_locked(
         &self,
         st: &mut ManagerState,
         excluded_streams: &HashSet<u64>,
     ) -> (usize, Option<Error>) {
-        let res = st.persistent.poll_and_unmap_free(
+        let err = self.complete_persistent_locked(st, excluded_streams);
+        let (freed, trim_err) = self.trim_idle_locked(st);
+        (freed, err.or(trim_err))
+    }
+
+    fn complete_persistent_locked(
+        &self,
+        st: &mut ManagerState,
+        excluded_streams: &HashSet<u64>,
+    ) -> Option<Error> {
+        let res = st.persistent.poll_fences(
             &self.backend,
             excluded_streams,
             |s| self.is_stream_capturing_live(s),
@@ -2083,6 +2106,8 @@ impl GpuMemoryManager {
             .unwrap_or(0)
     }
 
+    /// Allocate uninitialized storage. A retired address is never evidence of valid contents.
+    /// The normal caller must initialize its new logical allocation before reading it.
     pub fn alloc_persistent(&self, bytes: usize, stream: u64) -> Result<u64> {
         if bytes == 0 {
             return Ok(0);
@@ -2093,32 +2118,22 @@ impl GpuMemoryManager {
             .entry((self.device_ordinal(), stream))
             .or_insert(0) += 1;
         self.check_not_poisoned()?;
-        let excluded_streams = self.capturing_stream_set();
-        // Fast path: reuse a free slot in an existing 2 MiB small slab (zero driver calls).
-        {
+        let try_reuse = |st: &mut ManagerState, allow_idle| {
+            // Already charged to persistent_mapped_bytes. Check for a shrunken ceiling,
+            // including reservations and external charges, without recursively locking state.
+            if self.total_accounted_bytes() > self.effective_ceiling_for_cap(st.vram_cap_bytes) {
+                return None;
+            }
+            st.persistent.try_alloc_mapped(bytes, allow_idle, |va, len| {
+                self.is_va_range_nccl_pinned(va, len)
+            })
+        };
+        let phys_bytes = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ptr) = st.persistent.try_alloc_small_fast(bytes) {
+            let allow_idle = !self.is_stream_capturing(stream) && !is_in_reclaim_hook();
+            if let Some(ptr) = try_reuse(&mut st, allow_idle) {
                 return Ok(ptr);
             }
-            // Try Rung-1 zero-sync event poll on small slabs if THIS stream is not capturing.
-            if !self.is_stream_capturing(stream) {
-                let (pool_freed, fence_err) = self.poll_persistent_locked(&mut st, &excluded_streams);
-                if pool_freed > 0 {
-                    self.account_persistent_sub(pool_freed);
-                }
-                if let Some(err) = fence_err {
-                    drop(st);
-                    self.mark_poisoned(&err);
-                    return Err(err);
-                }
-                if let Some(ptr) = st.persistent.try_alloc_small_fast(bytes) {
-                    return Ok(ptr);
-                }
-            }
-        }
-
-        let phys_bytes = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.persistent.physical_bytes_for_new(bytes)?
         };
         if self.is_stream_capturing(stream) {
@@ -2134,6 +2149,27 @@ impl GpuMemoryManager {
 
         // Coordinate with `enter_capture(stream)` to close any TOCTOU window (`var-048`).
         let _vmm_guard = self.begin_stream_vmm_op(stream, phys_bytes)?;
+
+        // Poll on a miss, then try the completed mappings before returning them to CUDA.
+        // On a hit the pool can only shrink or stay flat. Never grow it while holding
+        // unused mappings for other shapes. Explicit reclaim and flush always trim.
+        {
+            let excluded = self.capturing_stream_set();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let fence_err = self.complete_persistent_locked(&mut st, &excluded);
+            if fence_err.is_none()
+                && let Some(ptr) = try_reuse(&mut st, true)
+            {
+                return Ok(ptr);
+            }
+            let (freed, trim_err) = self.trim_idle_locked(&mut st);
+            self.account_persistent_sub(freed);
+            if let Some(err) = fence_err.or(trim_err) {
+                drop(st);
+                self.mark_poisoned(&err);
+                return Err(err);
+            }
+        }
 
         // Reserve the ENTIRE multi-slab physical delta atomically upfront against `--vram-cap`
         // + committed + pending + external VRAM bytes so multi-page or concurrent allocations can

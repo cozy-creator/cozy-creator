@@ -2,13 +2,11 @@
 //!
 //! Eliminates 16 MiB chunk stranding completely:
 //! - **Small allocations (`<= 1 MiB`)**: size-classed 2 MiB VMM slabs (`4 KiB .. 1 MiB`).
-//!   Each slab holds ONE 2 MiB VMM physical handle + VA range; as soon as all slots in a slab
-//!   are free and their stream fences have completed, that exact 2 MiB physical handle is unmapped
-//!   and released back to CUDA.
+//!   Each slab holds one physical handle and a VA range.
 //! - **Large allocations (`> 1 MiB`, i.e. `>= 2 MiB` physical)**: dedicated VMM VA reservation
-//!   backed by exact 2 MiB physical handles (`align_up(bytes, 2 MiB)`). Freeing a large
-//!   allocation unmaps and releases every single 2 MiB physical handle as soon as its stream
-//!   fence completes.
+//!   backed by exact 2 MiB physical handles (`align_up(bytes, 2 MiB)`).
+//! - A completed retirement may satisfy the next compatible allocation. Empty backing is
+//!   charged until trim, pressure, or a miss returns it to CUDA before expanding the pool.
 //! - **Stream-fenced `drop_on_stream(ptr, stream)`**: records a `CUevent` on `stream` (plus any
 //!   extra streams registered via `record_stream(ptr, stream)`) so Rung 1 polls non-blockingly
 //!   and Rung 2 synchronizes pending events strictly **off-lock** before unmapping!
@@ -254,6 +252,14 @@ pub struct PersistentPoolStats {
     pub mapped_bytes: usize,
     /// Bytes currently held by live caller allocations.
     pub live_bytes: usize,
+    /// Fully idle mapped slabs and dedicated ranges, still included in `mapped_bytes`.
+    pub idle_mapped_bytes: usize,
+    /// Reuses of an empty slab or dedicated range without a new driver mapping.
+    pub mapping_reuses: u64,
+    /// Physical handles installed since creation, counting each granule once.
+    pub maps: u64,
+    /// Physical handles unmapped since creation.
+    pub unmaps: u64,
     /// Bytes waiting on pending stream fence events before unmapping.
     pub pending_fence_bytes: usize,
     /// Bytes permanently quarantined due to CUDA fence errors (never recycled or unmapped).
@@ -281,6 +287,11 @@ pub(crate) struct PersistentPool {
     slabs_by_class: [Vec<u64>; SIZE_CLASSES.len()],
     live_small: HashMap<u64, LiveSmallAlloc>,
     live_large: HashMap<u64, LiveLargeAlloc>,
+    /// Fenced VA and handles only. Never retain a prior owner's stream set or logical length.
+    idle_large: Vec<(u64, Vec<u64>)>,
+    mapping_reuses: u64,
+    maps: u64,
+    unmaps: u64,
     pending: Vec<PendingFree>,
     quarantined: Vec<QuarantinedAlloc>,
     mapped_bytes: usize,
@@ -297,6 +308,10 @@ impl PersistentPool {
             slabs_by_class: std::array::from_fn(|_| Vec::new()),
             live_small: HashMap::new(),
             live_large: HashMap::new(),
+            idle_large: Vec::new(),
+            mapping_reuses: 0,
+            maps: 0,
+            unmaps: 0,
             pending: Vec::new(),
             quarantined: Vec::new(),
             mapped_bytes: 0,
@@ -323,6 +338,12 @@ impl PersistentPool {
         PersistentPoolStats {
             mapped_bytes: self.mapped_bytes,
             live_bytes: self.live_bytes,
+            idle_mapped_bytes: (self.slabs.values().filter(|s| s.is_completely_free()).count()
+                + self.idle_large.iter().map(|(_, handles)| handles.len()).sum::<usize>())
+                * self.granularity,
+            mapping_reuses: self.mapping_reuses,
+            maps: self.maps,
+            unmaps: self.unmaps,
             pending_fence_bytes,
             quarantined_bytes,
             quarantined_count: self.quarantined.len(),
@@ -335,16 +356,49 @@ impl PersistentPool {
         self.mapped_bytes
     }
 
-    /// Try to satisfy a small allocation (`<= 1 MiB`) from an existing 2 MiB slab with a free slot
-    /// (zero driver calls — safe even during CUDA graph capture!).
-    pub(crate) fn try_alloc_small_fast(&mut self, bytes: usize) -> Option<u64> {
+    /// Hand off only completed backing, under the same lock as allocation and trim. During
+    /// capture preserve the original fast path for free slots in a partially live slab.
+    pub(crate) fn try_alloc_mapped(
+        &mut self,
+        bytes: usize,
+        allow_idle: bool,
+        is_nccl_pinned: impl Fn(u64, usize) -> bool,
+    ) -> Option<u64> {
         let req = bytes.max(ALLOC_ALIGN);
-        let class_idx = size_class_index(req)?;
+        let Some(class_idx) = size_class_index(req) else {
+            if !allow_idle || self.idle_large.is_empty() {
+                return None;
+            }
+            let physical_bytes = align_up(req, self.granularity).ok()?;
+            let i = self.idle_large.iter().rposition(|(va, handles)| {
+                handles.len() * self.granularity == physical_bytes
+                    && !is_nccl_pinned(*va, physical_bytes)
+            })?;
+            let (va, handles) = self.idle_large.swap_remove(i);
+            self.live_large.insert(
+                va,
+                LiveLargeAlloc {
+                    va,
+                    physical_bytes,
+                    requested_bytes: req,
+                    handles,
+                    extra_streams: Vec::new(),
+                },
+            );
+            self.live_bytes += req;
+            self.mapping_reuses += 1;
+            return Some(va);
+        };
         let slab_ids = &self.slabs_by_class[class_idx];
         for &slab_id in slab_ids {
             if let Some(slab) = self.slabs.get_mut(&slab_id)
+                && (allow_idle || !slab.is_completely_free())
+                && !is_nccl_pinned(slab.va, slab.physical_bytes)
                 && let Some(slot_idx) = slab.free_slots.pop()
             {
+                if slab.outstanding_slots == 0 {
+                    self.mapping_reuses += 1;
+                }
                 slab.outstanding_slots += 1;
                 let ptr = slab.va + (slot_idx * slab.slot_size) as u64;
                 self.live_small.insert(
@@ -412,6 +466,7 @@ impl PersistentPool {
         self.slabs.insert(slab_id, slab);
         self.slabs_by_class[class_idx].push(slab_id);
         self.mapped_bytes = self.mapped_bytes.saturating_add(slab_bytes);
+        self.maps += 1;
         self.live_small.insert(
             va,
             LiveSmallAlloc {
@@ -447,6 +502,7 @@ impl PersistentPool {
             }
         }
         self.mapped_bytes = self.mapped_bytes.saturating_add(physical_bytes);
+        self.maps += handles.len() as u64;
         self.live_bytes = self.live_bytes.saturating_add(bytes);
         self.live_large.insert(
             va,
@@ -678,28 +734,25 @@ impl PersistentPool {
         }
     }
 
-    /// **Rung 1 (zero-sync)**: flush any post-capture deferred frees, poll every pending event
-    /// non-blockingly, recycle completed slots, and unmap empty 2 MiB slabs / completed large
-    /// ranges (skipping NCCL-pinned VA ranges, capturing streams, or retirements with an active
-    /// off-lock waiter in flight).
-    pub(crate) fn poll_and_unmap_free(
+    /// Poll fences without changing physical accounting. Only an allocation may reuse the
+    /// resulting empty mappings. A pressure poll follows this immediately with `trim_idle`.
+    pub(crate) fn poll_fences(
         &mut self,
         backend: &Arc<dyn VmmBackend>,
         excluded_streams: &HashSet<u64>,
         is_stream_capturing: impl Fn(u64) -> bool,
         is_nccl_pinned: impl Fn(u64, usize) -> bool,
-    ) -> (usize, Option<Error>) {
+    ) -> Option<Error> {
         let err0 = self.flush_deferred_fences(backend, &is_stream_capturing);
         let empty = HashSet::new();
-        let (freed, err1, _dropped) = self.reconcile_pending_waits(
-            backend,
+        let (err1, _dropped) = self.reconcile_pending_waits(
             &empty,
             &empty,
             &empty,
             excluded_streams,
             is_nccl_pinned,
         );
-        (freed, err0.or(err1))
+        err0.or(err1)
     }
 
     /// **Rung 4 (step A, under lock)**: select pending retirements covering up to `target_bytes`
@@ -785,21 +838,19 @@ impl PersistentPool {
     ///   wins over any prior or concurrent `completed` poll.
     /// - Never finalizes, recycles, or unmaps any retirement while `waiters_in_flight > 0` or
     ///   once `failed == true`.
-    /// - Returns `(freed_bytes, first_err, dropped_events)` so callers can drop drained
+    /// - Returns `(first_err, dropped_events)` so callers can drop drained
     ///   `TrackedEvent`s off-lock.
     pub(crate) fn reconcile_pending_waits(
         &mut self,
-        backend: &Arc<dyn VmmBackend>,
         waited_ids: &HashSet<u64>,
         synced_ids: &HashSet<u64>,
         failed_ids: &HashSet<u64>,
         excluded_streams: &HashSet<u64>,
         is_nccl_pinned: impl Fn(u64, usize) -> bool,
-    ) -> (usize, Option<Error>, Vec<Arc<TrackedEvent>>) {
+    ) -> (Option<Error>, Vec<Arc<TrackedEvent>>) {
         let pending = std::mem::take(&mut self.pending);
         let mut remaining = Vec::with_capacity(pending.len());
         let mut dropped_events = Vec::new();
-        let mut freed = 0usize;
         let mut first_err: Option<Error> = None;
 
         for mut entry in pending {
@@ -872,7 +923,7 @@ impl PersistentPool {
                 if Self::is_kind_nccl_pinned(&self.slabs, &entry.kind, &is_nccl_pinned) {
                     remaining.push(entry);
                 } else {
-                    freed = freed.saturating_add(self.finalize_pending_kind(backend, entry.kind));
+                    self.finalize_pending_kind(entry.kind);
                 }
             } else {
                 if entry.waiters_in_flight == 0 {
@@ -890,41 +941,62 @@ impl PersistentPool {
             }
         }
         self.pending = remaining;
-        freed = freed.saturating_add(self.unmap_empty_small_slabs(backend, &is_nccl_pinned));
-        (freed, first_err, dropped_events)
+        (first_err, dropped_events)
     }
 
-    fn finalize_pending_kind(&mut self, backend: &Arc<dyn VmmBackend>, kind: PendingKind) -> usize {
+    fn finalize_pending_kind(&mut self, kind: PendingKind) {
         match kind {
             PendingKind::Small { slab_id, slot_idx } => {
                 if let Some(slab) = self.slabs.get_mut(&slab_id) {
                     slab.outstanding_slots = slab.outstanding_slots.saturating_sub(1);
                     slab.free_slots.push(slot_idx);
                 }
-                0
             }
-            PendingKind::Large {
-                va,
-                physical_bytes,
-                handles,
-            } => {
-                let gran = self.granularity;
-                for (idx, h) in handles.into_iter().enumerate() {
-                    let _ = backend.unmap(va + (idx * gran) as u64, gran);
-                    let _ = backend.release_physical(h);
-                }
-                let _ = backend.free_va(va, physical_bytes);
-                self.mapped_bytes = self.mapped_bytes.saturating_sub(physical_bytes);
-                physical_bytes
-            }
+            PendingKind::Large { va, handles, .. } => self.idle_large.push((va, handles)),
         }
     }
 
-    fn unmap_empty_small_slabs(
+    /// Never return partially released backing to the pool or grant fictitious capacity.
+    fn release_idle_range(
         &mut self,
         backend: &Arc<dyn VmmBackend>,
-        is_nccl_pinned: &impl Fn(u64, usize) -> bool,
-    ) -> usize {
+        va: u64,
+        handles: Vec<u64>,
+    ) -> Result<()> {
+        let bytes = handles.len() * self.granularity;
+        let release = || {
+            for (idx, &h) in handles.iter().enumerate() {
+                backend.unmap(va + (idx * self.granularity) as u64, self.granularity)?;
+                backend.release_physical(h)?;
+            }
+            backend.free_va(va, bytes)
+        };
+        if let Err(err) = release() {
+            self.quarantine(PendingKind::Large { va, physical_bytes: bytes, handles });
+            return Err(err);
+        }
+        self.mapped_bytes -= bytes;
+        self.unmaps += handles.len() as u64;
+        Ok(())
+    }
+
+    pub(crate) fn trim_idle(
+        &mut self,
+        backend: &Arc<dyn VmmBackend>,
+        is_nccl_pinned: impl Fn(u64, usize) -> bool,
+    ) -> (usize, Option<Error>) {
+        let before = self.mapped_bytes;
+        let mut first_err = None;
+        for i in (0..self.idle_large.len()).rev() {
+            let (va, handles) = &self.idle_large[i];
+            if is_nccl_pinned(*va, handles.len() * self.granularity) {
+                continue;
+            }
+            let (va, handles) = self.idle_large.swap_remove(i);
+            if let Err(err) = self.release_idle_range(backend, va, handles) {
+                first_err.get_or_insert(err);
+            }
+        }
         let empty_ids: Vec<(u64, usize)> = self
             .slabs
             .iter()
@@ -933,17 +1005,14 @@ impl PersistentPool {
             })
             .map(|(&id, s)| (id, s.class_idx))
             .collect();
-        let mut freed = 0usize;
         for (id, class_idx) in empty_ids {
             if let Some(slab) = self.slabs.remove(&id) {
                 self.slabs_by_class[class_idx].retain(|&sid| sid != id);
-                let _ = backend.unmap(slab.va, slab.physical_bytes);
-                let _ = backend.release_physical(slab.handle);
-                let _ = backend.free_va(slab.va, slab.physical_bytes);
-                self.mapped_bytes = self.mapped_bytes.saturating_sub(slab.physical_bytes);
-                freed = freed.saturating_add(slab.physical_bytes);
+                if let Err(err) = self.release_idle_range(backend, slab.va, vec![slab.handle]) {
+                    first_err.get_or_insert(err);
+                }
             }
         }
-        freed
+        (before - self.mapped_bytes, first_err)
     }
 }
