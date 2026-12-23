@@ -183,10 +183,18 @@ pub fn hf_llm_to_gguf_key(raw: &str) -> Option<String> {
         return (mapped != raw).then_some(mapped);
     }
 
-    // 3. Text backbone (`embed_tokens`, `layers.{i}.*` including Qwen3.5 `linear_attn.*`, `norm`, `lm_head`).
+    // 3. Text backbone (`embed_tokens`, `layers.{i}.*` including Qwen3.5 `linear_attn.*` and
+    //    Qwen4Exp `hc_*`/`indexer.*`/`ple.*`/MoE, `norm`, `output_hc_*`, `lm_head`).
     let mapped_stem = match core {
         "embed_tokens" => "token_embd".to_owned(),
+        "embed_tokens_per_layer" | "engram_embd" | "ple_embed" => {
+            "per_layer_token_embd".to_owned()
+        }
+        "per_layer_token_embd_scale" => return Some("per_layer_token_embd.scale".to_owned()),
         "norm" => "output_norm".to_owned(),
+        "output_hc.norm" => "output_hc_norm".to_owned(),
+        "output_hc.down" => "output_hc_down".to_owned(),
+        "output_hc.up" => "output_hc_up".to_owned(),
         "lm_head" => "output".to_owned(),
         _ => {
             if let Some(after_layers) = core.strip_prefix("layers.") {
@@ -208,7 +216,39 @@ pub fn hf_llm_to_gguf_key(raw: &str) -> Option<String> {
                     "mlp.up_proj" => "ffn_up",
                     "mlp.down_proj" => "ffn_down",
                     "mlp.gate_up_proj" => "ffn_gate_up",
-                    // Qwen3.5 Gated DeltaNet (`linear_attn.*`)
+                    // MoE & shared expert projections (Qwen3.5-MoE / Qwen4Exp)
+                    "mlp.gate" => "ffn_gate_inp",
+                    "mlp.experts.gate_proj" => "ffn_gate_exps",
+                    "mlp.experts.up_proj" => "ffn_up_exps",
+                    "mlp.experts.down_proj" => "ffn_down_exps",
+                    "mlp.shared_expert.gate_proj" => "ffn_gate_shexp",
+                    "mlp.shared_expert.up_proj" => "ffn_up_shexp",
+                    "mlp.shared_expert.down_proj" => "ffn_down_shexp",
+                    "mlp.shared_expert_gate" => "ffn_gate_inp_shexp",
+                    // Qwen4Exp Hyper-Connections (`hc_attn`, `hc_ffn`)
+                    "hc_attn.norm" => "hc_attn_norm",
+                    "hc_attn.down_inject" => "hc_attn_down_inject",
+                    "hc_attn.down" => "hc_attn_down",
+                    "hc_attn.inject" => "hc_attn_inject",
+                    "hc_attn.up" => "hc_attn_up",
+                    "hc_ffn.norm" => "hc_ffn_norm",
+                    "hc_ffn.down_inject" => "hc_ffn_down_inject",
+                    "hc_ffn.down" => "hc_ffn_down",
+                    "hc_ffn.inject" => "hc_ffn_inject",
+                    "hc_ffn.up" => "hc_ffn_up",
+                    // Qwen4Exp QSA indexer
+                    "self_attn.indexer_q_proj" | "self_attn.indexer.q_proj" => "indexer.q_proj",
+                    "self_attn.indexer_k_proj" | "self_attn.indexer.k_proj" => "indexer.k_proj",
+                    "self_attn.indexer_q_norm" | "self_attn.indexer.q_norm" => "indexer.q_norm",
+                    "self_attn.indexer_k_norm" | "self_attn.indexer.k_norm" => "indexer.k_norm",
+                    // Qwen4Exp Per-Layer Embedding (PLE)
+                    "ple.key" => "ple_key",
+                    "ple.value" => "ple_value",
+                    "ple.norm_key" => "ple_norm_key",
+                    "ple.norm_query" => "ple_norm_query",
+                    "ple.norm_conv" => "ple_norm_conv",
+                    "ple.conv1d" => "ple_conv1d",
+                    // Qwen3.5 / Qwen4 Gated DeltaNet (`linear_attn.*`)
                     "linear_attn.in_proj_qkv" => "attn_qkv",
                     "linear_attn.in_proj_z" => "attn_gate",
                     "linear_attn.in_proj_qkvz" => "attn_qkvz",
@@ -225,7 +265,16 @@ pub fn hf_llm_to_gguf_key(raw: &str) -> Option<String> {
                 format!("blk.{layer_idx}.{mapped_sub}")
             } else if stripped
                 && (core.starts_with("blk.")
-                    || matches!(core, "token_embd" | "output_norm" | "output"))
+                    || matches!(
+                        core,
+                        "token_embd"
+                            | "output_norm"
+                            | "output"
+                            | "output_hc_norm"
+                            | "output_hc_down"
+                            | "output_hc_up"
+                            | "per_layer_token_embd"
+                    ))
             {
                 core.to_owned()
             } else {
@@ -2967,6 +3016,240 @@ impl WeightResolver for CheckpointWeightStore {
                 .slots
                 .contains(slot)
     }
+
+    fn load_weight_rows_f32(
+        &self,
+        slot: &str,
+        key: &str,
+        row_indices: &[usize],
+        cols: usize,
+    ) -> AuthorResult<Vec<f32>> {
+        let entry = {
+            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+            st.get(slot, key).cloned().ok_or_else(|| AuthorError::MissingWeight {
+                slot: slot.to_owned(),
+                key: key.to_owned(),
+            })?
+        };
+        if cols == 0 {
+            return Err(AuthorError::InvalidShape {
+                op: "load_weight_rows_f32".into(),
+                detail: format!("'{slot}:{key}' requested cols=0"),
+            });
+        }
+        let enc = entry.meta.encoding;
+        let row_bytes = usize::try_from(enc.device_bytes(&[1, cols]).ok_or_else(|| {
+            AuthorError::Unsupported {
+                op: "load_weight_rows_f32".into(),
+                detail: format!("'{slot}:{key}' unsupported encoding {enc} for row width {cols}"),
+            }
+        })?)
+        .map_err(|_| AuthorError::InvalidShape {
+            op: "load_weight_rows_f32".into(),
+            detail: format!("'{slot}:{key}' row_bytes overflow"),
+        })?;
+        let total_rows = (entry.meta.bytes / (row_bytes as u64).max(1)) as usize;
+        let mut out = vec![0.0_f32; row_indices.len() * cols];
+        if row_indices.is_empty() {
+            return Ok(out);
+        }
+        let mut raw_row = vec![0u8; row_bytes];
+        let read_subrange = |off: u64, dst: &mut [u8]| -> AuthorResult<()> {
+            match &entry.source {
+                EntrySource::Inline(buf) => {
+                    let s = usize::try_from(off).map_err(|_| AuthorError::InvalidShape {
+                        op: "load_weight_rows_f32".into(),
+                        detail: "inline row offset overflow".into(),
+                    })?;
+                    let e = s + dst.len();
+                    let slice = buf.get(s..e).ok_or_else(|| AuthorError::InvalidShape {
+                        op: "load_weight_rows_f32".into(),
+                        detail: format!("'{slot}:{key}' row range {s}..{e} out of {} B", buf.len()),
+                    })?;
+                    dst.copy_from_slice(slice);
+                    Ok(())
+                }
+                EntrySource::FileSlice {
+                    path,
+                    file,
+                    offset,
+                    length,
+                } => {
+                    if off + (dst.len() as u64) > *length as u64 {
+                        return Err(AuthorError::InvalidShape {
+                            op: "load_weight_rows_f32".into(),
+                            detail: format!("'{slot}:{key}' row offset {off} out of {length} B"),
+                        });
+                    }
+                    read_file_exact_at(file, path, *offset + off, dst)
+                }
+                EntrySource::RawLocation {
+                    checkpoint,
+                    location,
+                } => {
+                    if off + (dst.len() as u64) > location.length {
+                        return Err(AuthorError::InvalidShape {
+                            op: "load_weight_rows_f32".into(),
+                            detail: format!(
+                                "'{slot}:{key}' row offset {off} out of {} B",
+                                location.length
+                            ),
+                        });
+                    }
+                    let spans = checkpoint.header().spans(location);
+                    let mut span_base = 0u64;
+                    let mut filled = 0usize;
+                    let target_end = off + (dst.len() as u64);
+                    for span in spans {
+                        let span_end = span_base + span.length;
+                        if span_end > off && span_base < target_end {
+                            let local_start = off.saturating_sub(span_base);
+                            let take = (span_end.min(target_end) - (span_base + local_start)) as usize;
+                            let cache_key = (checkpoint.id().sha256.clone(), span.chunk);
+                            let file = {
+                                let cached = self
+                                    .chunk_file_cache
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .get(&cache_key)
+                                    .cloned();
+                                if let Some(f) = cached {
+                                    f
+                                } else {
+                                    let path = checkpoint.chunk_path(span.chunk);
+                                    let f = File::open(&path).map_err(|e| AuthorError::InvalidOp {
+                                        op: "load_weight_rows_f32".into(),
+                                        detail: format!("open chunk '{}': {e}", path.display()),
+                                    })?;
+                                    let arc_f = Arc::new(f);
+                                    self.chunk_file_cache
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .entry(cache_key)
+                                        .or_insert_with(|| Arc::clone(&arc_f));
+                                    arc_f
+                                }
+                            };
+                            let path = checkpoint.chunk_path(span.chunk);
+                            read_file_exact_at(
+                                &file,
+                                &path,
+                                span.start + local_start,
+                                &mut dst[filled..filled + take],
+                            )?;
+                            filled += take;
+                            if filled == dst.len() {
+                                break;
+                            }
+                        }
+                        span_base = span_end;
+                    }
+                    if filled != dst.len() {
+                        return Err(AuthorError::InvalidOp {
+                            op: "load_weight_rows_f32".into(),
+                            detail: format!(
+                                "'{slot}:{key}' short multi-chunk read ({filled}/{} B)",
+                                dst.len()
+                            ),
+                        });
+                    }
+                    Ok(())
+                }
+                EntrySource::PackedEncoded { .. } => Err(AuthorError::Unsupported {
+                    op: "load_weight_rows_f32".into(),
+                    detail: format!("'{slot}:{key}' PackedEncoded not supported for host row gather"),
+                }),
+            }
+        };
+
+        for (i, &row_idx) in row_indices.iter().enumerate() {
+            if row_idx >= total_rows {
+                return Err(AuthorError::InvalidShape {
+                    op: "load_weight_rows_f32".into(),
+                    detail: format!(
+                        "'{slot}:{key}' row index {row_idx} >= table rows {total_rows}"
+                    ),
+                });
+            }
+            let off = (row_idx as u64) * (row_bytes as u64);
+            read_subrange(off, &mut raw_row)?;
+            let dst_row = &mut out[i * cols..(i + 1) * cols];
+            match enc {
+                WeightEncoding::F32 => {
+                    for (d, c) in dst_row.iter_mut().zip(raw_row.chunks_exact(4)) {
+                        *d = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    }
+                }
+                WeightEncoding::Bf16 => {
+                    for (d, c) in dst_row.iter_mut().zip(raw_row.chunks_exact(2)) {
+                        *d = bf16_bits_to_f32(u16::from_le_bytes([c[0], c[1]]));
+                    }
+                }
+                WeightEncoding::F16 => {
+                    for (d, c) in dst_row.iter_mut().zip(raw_row.chunks_exact(2)) {
+                        *d = f16_bits_to_f32(u16::from_le_bytes([c[0], c[1]]));
+                    }
+                }
+                e if e.is_ggml() => {
+                    crate::exec::cuda_backend::dequantize_ggml_row_f32_pub(
+                        e, &raw_row, cols, dst_row,
+                    )
+                    .map_err(|err| AuthorError::InvalidOp {
+                        op: "load_weight_rows_f32".into(),
+                        detail: err.to_string(),
+                    })?;
+                }
+                other => {
+                    return Err(AuthorError::Unsupported {
+                        op: "load_weight_rows_f32".into(),
+                        detail: format!("'{slot}:{key}' unsupported row gather encoding {other}"),
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn load_weight_scalar_f32(&self, slot: &str, key: &str) -> AuthorResult<Option<f32>> {
+        if !self.contains(slot, key) {
+            return Ok(None);
+        }
+        let rows = self.load_weight_rows_f32(slot, key, &[0], 1)?;
+        Ok(rows.first().copied())
+    }
+}
+
+fn read_file_exact_at(
+    file: &File,
+    path: &Path,
+    offset: u64,
+    dst: &mut [u8],
+) -> AuthorResult<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(dst, offset).map_err(|e| AuthorError::InvalidOp {
+            op: "load_weight_rows_f32".into(),
+            detail: format!("read {} B at offset {offset} from '{}': {e}", dst.len(), path.display()),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = file.try_clone().map_err(|e| AuthorError::InvalidOp {
+            op: "load_weight_rows_f32".into(),
+            detail: format!("clone '{}': {e}", path.display()),
+        })?;
+        f.seek(SeekFrom::Start(offset))
+            .map_err(|e| AuthorError::InvalidOp {
+                op: "load_weight_rows_f32".into(),
+                detail: format!("seek '{}' to {offset}: {e}", path.display()),
+            })?;
+        f.read_exact(dst).map_err(|e| AuthorError::InvalidOp {
+            op: "load_weight_rows_f32".into(),
+            detail: format!("read {} B from '{}': {e}", dst.len(), path.display()),
+        })
+    }
 }
 
 impl WeightResolver for Arc<CheckpointWeightStore> {
@@ -2978,6 +3261,18 @@ impl WeightResolver for Arc<CheckpointWeightStore> {
     }
     fn has_slot(&self, slot: &str) -> bool {
         (**self).has_slot(slot)
+    }
+    fn load_weight_rows_f32(
+        &self,
+        slot: &str,
+        key: &str,
+        row_indices: &[usize],
+        cols: usize,
+    ) -> AuthorResult<Vec<f32>> {
+        (**self).load_weight_rows_f32(slot, key, row_indices, cols)
+    }
+    fn load_weight_scalar_f32(&self, slot: &str, key: &str) -> AuthorResult<Option<f32>> {
+        (**self).load_weight_scalar_f32(slot, key)
     }
 }
 
@@ -2997,7 +3292,11 @@ impl WeightByteSource for CheckpointWeightStore {
                 | WeightEncoding::Fp8
                 | WeightEncoding::NvFp4
                 | WeightEncoding::GgmlQ8_0
+                | WeightEncoding::GgmlQ5_0
+                | WeightEncoding::GgmlQ5_1
                 | WeightEncoding::GgmlQ4K
+                | WeightEncoding::GgmlQ5K
+                | WeightEncoding::GgmlQ6K
         )
     }
 
@@ -3631,13 +3930,11 @@ fn build_checkpoint_entry(
             if let ExecLayout::Ggml(quant) = layout {
                 let w_enc = match quant {
                     GgmlQuant::Q8_0 => WeightEncoding::GgmlQ8_0,
+                    GgmlQuant::Q5_0 => WeightEncoding::GgmlQ5_0,
+                    GgmlQuant::Q5_1 => WeightEncoding::GgmlQ5_1,
                     GgmlQuant::Q4K => WeightEncoding::GgmlQ4K,
-                    other => {
-                        return Err(refuse(format!(
-                            "encoded layout Ggml({other:?}) ({}) has no native exec kernel",
-                            encoding.scheme
-                        )));
-                    }
+                    GgmlQuant::Q5K => WeightEncoding::GgmlQ5K,
+                    GgmlQuant::Q6K => WeightEncoding::GgmlQ6K,
                 };
                 let blocks = t
                     .part("blocks")
@@ -4027,12 +4324,20 @@ fn collect_op_weights<'a>(
             router_weight,
             router_bias,
             expert_weights,
+            packed_experts,
             shared_weights,
             ..
         } => {
             out.push((router_weight, vec![*experts, *in_features]));
             if let Some(b) = router_bias {
                 out.push((b, vec![*experts]));
+            }
+            if let Some(pe) = packed_experts {
+                if let Some(g) = &pe.gate_proj {
+                    out.push((g, vec![*experts, *hidden, *in_features]));
+                }
+                out.push((&pe.up_proj, vec![*experts, *hidden, *in_features]));
+                out.push((&pe.down_proj, vec![*experts, *in_features, *hidden]));
             }
             for ew in expert_weights.iter().chain(shared_weights.iter()) {
                 if let Some(g) = &ew.gate_proj {
@@ -4041,6 +4346,13 @@ fn collect_op_weights<'a>(
                 out.push((&ew.up_proj, vec![*hidden, *in_features]));
                 out.push((&ew.down_proj, vec![*in_features, *hidden]));
             }
+        }
+        OpKind::QsaIndexMask {
+            idx_dim,
+            k_norm_weight,
+            ..
+        } => {
+            out.push((k_norm_weight, vec![*idx_dim]));
         }
         _ => {}
     }

@@ -41,9 +41,12 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "cublaslt_matmul_f32" => (OpTag::Linear, F32),
         "cublaslt_matmul_fp8" => (OpTag::Linear, BF16),
         "gemm_int8_mma" | "gemm_fp8_tma" | "gemm_nvfp4" => (OpTag::Linear, BF16),
-        "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q4k_linear" => {
-            (OpTag::Linear, DENSE)
-        }
+        "cuda_backend::ggml_q8_0_linear"
+        | "cuda_backend::ggml_q5_0_linear"
+        | "cuda_backend::ggml_q5_1_linear"
+        | "cuda_backend::ggml_q4k_linear"
+        | "cuda_backend::ggml_q5k_linear"
+        | "cuda_backend::ggml_q6k_linear" => (OpTag::Linear, DENSE),
         "cuda_backend::modulate" => (OpTag::Modulate, DENSE),
         "cuda_backend::modulate_linear" => (OpTag::ModulateLinear, DENSE),
         "cuda_backend::modulate_linear_int8" => (OpTag::ModulateLinear, BF16),
@@ -73,10 +76,20 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "cuda_backend::scale_by" => (OpTag::ScaleBy, DENSE),
         "cuda_backend::shard_sequence" => (OpTag::ShardSequence, ANY),
         "cuda_backend::gather_sequence" => (OpTag::GatherSequence, ANY),
-        "cuda_backend::moe" => (OpTag::Moe, DENSE),
+        "cuda_backend::moe"
+        | "cuda_backend::ggml_q8_0_moe"
+        | "cuda_backend::ggml_q5_0_moe"
+        | "cuda_backend::ggml_q5_1_moe"
+        | "cuda_backend::ggml_q4k_moe"
+        | "cuda_backend::ggml_q5k_moe"
+        | "cuda_backend::ggml_q6k_moe" => (OpTag::Moe, DENSE),
         "cuda_backend::embedding"
         | "cuda_backend::ggml_q8_0_embedding"
-        | "cuda_backend::ggml_q4k_embedding" => (OpTag::Embedding, ANY),
+        | "cuda_backend::ggml_q5_0_embedding"
+        | "cuda_backend::ggml_q5_1_embedding"
+        | "cuda_backend::ggml_q4k_embedding"
+        | "cuda_backend::ggml_q5k_embedding"
+        | "cuda_backend::ggml_q6k_embedding" => (OpTag::Embedding, ANY),
         "cuda_backend::gather_rows" => (OpTag::GatherRows, ANY),
         "cuda_backend::argmax" => (OpTag::Argmax, DENSE),
         "cuda_backend::rope_pos" => (OpTag::RopePos, DENSE),
@@ -85,6 +98,8 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         }
         "cuda_backend::delta_net" => (OpTag::DeltaNet, DENSE),
         "cuda_backend::gdn_decay_gate" => (OpTag::GdnDecayGate, DENSE),
+        "cuda_backend::ple_gate_value" => (OpTag::PleGateValue, DENSE),
+        "cuda_backend::qsa_index_mask" => (OpTag::QsaIndexMask, DENSE),
         "cuda_backend::masked_sdpa_dense"
         | "cuda_backend::masked_sdpa_causal"
         | "cuda_backend::masked_sdpa_block" => (OpTag::MaskedAttention, DENSE),
@@ -353,20 +368,53 @@ fn check_dense_float_weight(w: &WeightRef, elements: usize) -> Result<(), String
     })
 }
 
-/// The GGML block-quantized weight encoding a GGML linear/embedding kernel reads.
+/// Validate any dense float weight (`F32` / `BF16` / `F16`) regardless of activation dtype.
+fn check_weight_any_dense(w: &WeightRef, elements: usize) -> Result<(), String> {
+    let elem = match w.encoding {
+        WeightEncoding::Bf16 | WeightEncoding::F16 => 2u64,
+        WeightEncoding::F32 => 4u64,
+        other => {
+            return Err(format!(
+                "weight '{}' has non-dense encoding {other}; expected dense float",
+                w.key
+            ));
+        }
+    };
+    let expected = (elements as u64).checked_mul(elem);
+    ensure(expected == Some(w.bytes), || {
+        format!(
+            "weight '{}' declares {} B; its shape needs {expected:?} B",
+            w.key, w.bytes
+        )
+    })
+}
+
+/// The GGML block-quantized weight encoding a GGML linear/embedding/moe kernel reads.
 fn ggml_kernel_encoding(kernel_id: &str) -> Option<WeightEncoding> {
     match kernel_id {
-        "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q8_0_embedding" => {
-            Some(WeightEncoding::GgmlQ8_0)
-        }
-        "cuda_backend::ggml_q4k_linear" | "cuda_backend::ggml_q4k_embedding" => {
-            Some(WeightEncoding::GgmlQ4K)
-        }
+        "cuda_backend::ggml_q8_0_linear"
+        | "cuda_backend::ggml_q8_0_embedding"
+        | "cuda_backend::ggml_q8_0_moe" => Some(WeightEncoding::GgmlQ8_0),
+        "cuda_backend::ggml_q5_0_linear"
+        | "cuda_backend::ggml_q5_0_embedding"
+        | "cuda_backend::ggml_q5_0_moe" => Some(WeightEncoding::GgmlQ5_0),
+        "cuda_backend::ggml_q5_1_linear"
+        | "cuda_backend::ggml_q5_1_embedding"
+        | "cuda_backend::ggml_q5_1_moe" => Some(WeightEncoding::GgmlQ5_1),
+        "cuda_backend::ggml_q4k_linear"
+        | "cuda_backend::ggml_q4k_embedding"
+        | "cuda_backend::ggml_q4k_moe" => Some(WeightEncoding::GgmlQ4K),
+        "cuda_backend::ggml_q5k_linear"
+        | "cuda_backend::ggml_q5k_embedding"
+        | "cuda_backend::ggml_q5k_moe" => Some(WeightEncoding::GgmlQ5K),
+        "cuda_backend::ggml_q6k_linear"
+        | "cuda_backend::ggml_q6k_embedding"
+        | "cuda_backend::ggml_q6k_moe" => Some(WeightEncoding::GgmlQ6K),
         _ => None,
     }
 }
 
-/// Validate a GGML block-quantized `[rows_w, cols_w]` (`Q8_0` or `Q4_K`) weight tensor.
+/// Validate a GGML block-quantized `[rows_w, cols_w]` weight tensor (`Q8_0`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K`).
 fn check_ggml_weight(
     kernel_id: &str,
     enc: WeightEncoding,
@@ -384,8 +432,8 @@ fn check_ggml_weight(
         format!("{kernel_id} requires non-zero weight shape, got [{rows_w}, {cols_w}]")
     })?;
     let block = match enc {
-        WeightEncoding::GgmlQ8_0 => 32usize,
-        WeightEncoding::GgmlQ4K => 256usize,
+        WeightEncoding::GgmlQ8_0 | WeightEncoding::GgmlQ5_0 | WeightEncoding::GgmlQ5_1 => 32usize,
+        WeightEncoding::GgmlQ4K | WeightEncoding::GgmlQ5K | WeightEncoding::GgmlQ6K => 256usize,
         other => return Err(format!("{kernel_id} unexpected GGML encoding {other}")),
     };
     ensure(cols_w.is_multiple_of(block), || {
@@ -1446,12 +1494,17 @@ fn check_operands(
             router_weight,
             router_bias,
             expert_weights,
+            packed_experts,
             shared_weights,
             ..
         } => {
             arity(ins, outs, 1, 1)?;
             same(ins[0], outs[0], "moe output")?;
             let dim = *ins[0].shape.last().ok_or("moe input rank 0")?;
+            let experts_ok = match packed_experts {
+                Some(_) => expert_weights.is_empty(),
+                None => expert_weights.len() == *experts,
+            };
             ensure(
                 ins[0].shape.len() >= 2
                     && dim > 0
@@ -1460,7 +1513,7 @@ fn check_operands(
                     && *top_k > 0
                     && *top_k <= *experts
                     && *hidden > 0
-                    && expert_weights.len() == *experts
+                    && experts_ok
                     && shared_weights.len() == *shared,
                 || {
                     format!(
@@ -1469,9 +1522,26 @@ fn check_operands(
                 },
             )?;
             ensure(has_workspace, || "moe needs a workspace".to_owned())?;
-            check_weight(router_weight, router.dtype, experts * dim)?;
+            check_weight_any_dense(router_weight, experts * dim)?;
             if let Some(rb) = router_bias {
-                check_weight(rb, router.dtype, *experts)?;
+                check_weight_any_dense(rb, *experts)?;
+            }
+            if let Some(pe) = packed_experts {
+                let check_packed_mat = |w: &WeightRef, rows_per_exp: usize, cols: usize| {
+                    let total_rows = experts
+                        .checked_mul(rows_per_exp)
+                        .ok_or_else(|| "moe packed expert rows overflow".to_owned())?;
+                    if w.encoding.is_ggml() {
+                        check_ggml_weight(kernel_id, w.encoding, w, total_rows, cols)
+                    } else {
+                        check_weight(w, ins[0].dtype, total_rows * cols)
+                    }
+                };
+                if let Some(g) = &pe.gate_proj {
+                    check_packed_mat(g, *hidden, dim)?;
+                }
+                check_packed_mat(&pe.up_proj, *hidden, dim)?;
+                check_packed_mat(&pe.down_proj, dim, *hidden)?;
             }
             for ew in expert_weights.iter().chain(shared_weights.iter()) {
                 if let Some(g) = &ew.gate_proj {
@@ -1480,6 +1550,7 @@ fn check_operands(
                 check_weight(&ew.up_proj, ins[0].dtype, hidden * dim)?;
                 check_weight(&ew.down_proj, ins[0].dtype, dim * hidden)?;
             }
+            let _ = router;
             Ok(())
         }
         OpKind::Cast { target } => {
@@ -1944,7 +2015,7 @@ fn check_operands(
                 padded >= eff_k && (padded - eff_k) / *stride + 1 == l_out,
                 || format!("conv1d output len {l_out} disagrees with padded={padded}, eff_k={eff_k}, stride={stride}"),
             )?;
-            check_weight(weight, DType::F32, out_channels * (in_channels / groups) * kernel)?;
+            check_weight_any_dense(weight, out_channels * (in_channels / groups) * kernel)?;
             check_weights(&[bias.as_ref()], DType::F32, *out_channels)
         }
         OpKind::ConvTranspose1d {
@@ -2225,6 +2296,7 @@ fn check_operands(
             has_new_kv,
             has_kv_len,
             has_scatter_pos,
+            has_mask_bias,
             ..
         } => {
             ensure(sliding_window.is_none(), || {
@@ -2238,8 +2310,10 @@ fn check_operands(
                     return Err("kv_attention requires prefix KV or new KV".to_owned());
                 }
             };
-            let expected_ins =
-                base_ins + usize::from(*has_kv_len) + usize::from(*has_scatter_pos);
+            let expected_ins = base_ins
+                + usize::from(*has_kv_len)
+                + usize::from(*has_scatter_pos)
+                + usize::from(*has_mask_bias);
             arity(ins, outs, expected_ins, 1)?;
             let [b, seq_q, h, hd] = bshd(ins[0], "q")?;
             same(ins[0], outs[0], "kv_attention output vs q")?;
@@ -2308,6 +2382,21 @@ fn check_operands(
                 ensure(
                     sp.dtype == DType::I32 && sp.numel().ok() == Some(seq_q),
                     || format!("kv_attention scatter_pos must be {seq_q}-element I32"),
+                )?;
+            }
+            if *has_mask_bias {
+                let mb = ins[base_ins + usize::from(*has_kv_len) + usize::from(*has_scatter_pos)];
+                ensure(
+                    mb.shape.len() == 2
+                        && mb.shape[0] == seq_q
+                        && mb.shape[1] > 0
+                        && matches!(mb.dtype, DType::F32 | DType::Fp16 | DType::Bf16),
+                    || {
+                        format!(
+                            "kv_attention mask_bias must be 2D [{seq_q}, stride] float, got {:?} {}",
+                            mb.shape, mb.dtype
+                        )
+                    },
                 )?;
             }
             ensure(has_workspace, || {
@@ -2414,6 +2503,130 @@ fn check_operands(
                     )
                 },
             )
+        }
+        OpKind::PleGateValue => {
+            arity(ins, outs, 3, 1)?;
+            same(ins[0], ins[1], "ple_gate_value query vs key")?;
+            same(ins[0], outs[0], "ple_gate_value output vs key")?;
+            let [t, hc, d] = dims::<3>(ins[0], "ple_gate_value key")?;
+            let [vt, vd] = dims::<2>(ins[2], "ple_gate_value value")?;
+            ensure(
+                t > 0 && hc > 0 && d > 0 && vt == t && vd == d && ins[2].dtype == ins[0].dtype,
+                || {
+                    format!(
+                        "ple_gate_value incompatible shapes key={:?} value={:?}",
+                        ins[0].shape, ins[2].shape
+                    )
+                },
+            )?;
+            ensure(has_workspace, || {
+                "ple_gate_value requires prepared workspace".to_owned()
+            })
+        }
+        OpKind::QsaIndexMask {
+            n_idx_heads,
+            idx_dim,
+            kpool,
+            top_k_blocks,
+            k_norm_weight,
+            has_cache,
+            in_place_cache,
+            has_scatter_pos,
+            ..
+        } => {
+            let expected_ins = if *has_cache {
+                7 + usize::from(*has_scatter_pos)
+            } else {
+                4
+            };
+            let expected_outs = if *has_cache && !*in_place_cache { 3 } else { 1 };
+            arity(ins, outs, expected_ins, expected_outs)?;
+            let iq = ins[0];
+            let seq_q = if iq.shape.len() == 4 && iq.shape[0] == 1 {
+                ensure(iq.shape[2] == *n_idx_heads && iq.shape[3] == *idx_dim, || {
+                    format!("qsa_index_mask idx_q {:?} mismatch", iq.shape)
+                })?;
+                iq.shape[1]
+            } else if iq.shape.len() == 3 {
+                ensure(iq.shape[1] == *n_idx_heads && iq.shape[2] == *idx_dim, || {
+                    format!("qsa_index_mask idx_q {:?} mismatch", iq.shape)
+                })?;
+                iq.shape[0]
+            } else {
+                return Err(format!("qsa_index_mask idx_q must be 3D or 4D, got {:?}", iq.shape));
+            };
+            ensure(
+                seq_q > 0 && *n_idx_heads > 0 && *idx_dim > 0 && *kpool > 0 && *top_k_blocks > 0,
+                || "qsa_index_mask dimensions must be > 0".to_owned(),
+            )?;
+            let ik = ins[1];
+            ensure(
+                ik.shape == [seq_q, *idx_dim] && ik.dtype == iq.dtype,
+                || format!("qsa_index_mask idx_k_raw {:?} mismatch", ik.shape),
+            )?;
+            let pos = ins[2];
+            ensure(
+                pos.dtype == DType::I32
+                    && (pos.shape == [seq_q] || pos.shape == [4, seq_q]),
+                || format!("qsa_index_mask pos_ids {:?} invalid", pos.shape),
+            )?;
+            if *has_cache {
+                ensure(
+                    ins[3].dtype == DType::I64
+                        && ins[3].numel().ok() == Some(1)
+                        && ins[4].dtype == DType::I64
+                        && ins[4].numel().ok() == Some(1),
+                    || "qsa_index_mask prefix_len/valid_q_len must be scalar I64".to_owned(),
+                )?;
+                let kc = ins[5];
+                let pk = ins[6];
+                ensure(
+                    kc.dtype == DType::F32
+                        && pk.dtype == DType::F32
+                        && kc.shape.len() == 2
+                        && pk.shape.len() == 2
+                        && kc.shape[1] == *idx_dim
+                        && pk.shape[1] == *idx_dim
+                        && kc.shape[0] >= *kpool
+                        && pk.shape[0] == kc.shape[0] / *kpool,
+                    || {
+                        format!(
+                            "qsa_index_mask caches invalid: key_cache={:?} pooled={:?}",
+                            kc.shape, pk.shape
+                        )
+                    },
+                )?;
+                if *has_scatter_pos {
+                    let sp = ins[7];
+                    ensure(
+                        sp.dtype == DType::I32 && sp.numel().ok() == Some(seq_q),
+                        || format!("qsa_index_mask scatter_pos must be {seq_q}-element I32"),
+                    )?;
+                }
+                ensure(
+                    outs[0].shape == [seq_q, kc.shape[0]]
+                        && matches!(outs[0].dtype, DType::F32 | DType::Fp16 | DType::Bf16),
+                    || format!("qsa_index_mask mask output {:?} invalid", outs[0].shape),
+                )?;
+                if !*in_place_cache {
+                    same(kc, outs[1], "qsa_index_mask key_cache_out")?;
+                    same(pk, outs[2], "qsa_index_mask pooled_keys_out")?;
+                }
+            } else {
+                ensure(
+                    ins[3].dtype == DType::I64 && ins[3].numel().ok() == Some(1),
+                    || "qsa_index_mask valid_q_len must be scalar I64".to_owned(),
+                )?;
+                ensure(
+                    outs[0].shape == [seq_q, seq_q]
+                        && matches!(outs[0].dtype, DType::F32 | DType::Fp16 | DType::Bf16),
+                    || format!("qsa_index_mask stateless mask {:?} invalid", outs[0].shape),
+                )?;
+            }
+            check_weight_any_dense(k_norm_weight, *idx_dim)?;
+            ensure(has_workspace, || {
+                "qsa_index_mask requires prepared workspace".to_owned()
+            })
         }
         // Slice and concat bounds are refused at record time by `Net`; markers and transfers
         // touch no operands.

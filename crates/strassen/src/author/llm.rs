@@ -275,6 +275,127 @@ pub struct DeltaNet<'g> {
     pub beta: Value<'g>,
 }
 
+/// Host-resident n-gram Per-Layer Embedding specification for [`Toks::ple_embed`] (`Qwen4Exp`).
+///
+/// Row lookups run via random-access host `pread` (`WeightResolver::load_weight_rows_f32`),
+/// keeping multi-GB n-gram tables (e.g. Qwen4-35B-A3B's 14.08 GB `Q5_0` table) completely out of
+/// GPU VRAM while streaming only `[seq_len, n_heads * embd_dim]` activations (`~4 KB/token`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PleEmbedSpec {
+    pub table: String,
+    pub scale_key: Option<String>,
+    pub ngram_size: usize,
+    pub heads_per_ngram: usize,
+    pub embd_dim: usize,
+    pub eos_token_id: u32,
+    pub layer_multipliers: Vec<u64>,
+    pub head_offsets: Vec<u64>,
+    pub head_vocab_sizes: Vec<u64>,
+    pub dtype: DType,
+}
+
+impl PleEmbedSpec {
+    #[inline]
+    pub fn num_heads(&self) -> usize {
+        self.ngram_size.saturating_sub(1) * self.heads_per_ngram
+    }
+
+    #[inline]
+    pub fn concat_dim(&self) -> usize {
+        self.num_heads() * self.embd_dim
+    }
+}
+
+/// Exact 64-bit unsigned prime-multiplier n-gram hash matching upstream `llama.cpp`
+/// `qwen4exp.cpp:1465-1492`: current EOS does NOT erase own context, while any earlier EOS
+/// or missing predecessor cuts all older slots to `eos_token_id`.
+pub fn ple_ngram_hash_exact_u64(
+    window: &[u32],
+    ngram_size: usize,
+    heads_per_ngram: usize,
+    eos_token_id: u32,
+    layer_multipliers: &[u64],
+    head_offsets: &[u64],
+    head_vocab_sizes: &[u64],
+) -> Vec<usize> {
+    let n_heads = ngram_size.saturating_sub(1) * heads_per_ngram;
+    if n_heads == 0
+        || window.is_empty()
+        || layer_multipliers.len() < ngram_size
+        || head_offsets.len() < n_heads
+        || head_vocab_sizes.len() < n_heads
+    {
+        return vec![0; n_heads];
+    }
+    let mut ctx = vec![eos_token_id; ngram_size];
+    ctx[0] = *window.last().expect("window non-empty");
+    let mut cut = false;
+    for s in 1..ngram_size {
+        if !cut {
+            if s >= window.len() {
+                cut = true;
+            } else {
+                let t = window[window.len() - 1 - s];
+                if t == eos_token_id {
+                    cut = true;
+                } else {
+                    ctx[s] = t;
+                }
+            }
+        }
+        if cut {
+            ctx[s] = eos_token_id;
+        }
+    }
+    let mut out = vec![0usize; n_heads];
+    for n in 2..=ngram_size {
+        let mut mixed = u64::from(ctx[0]).wrapping_mul(layer_multipliers[0]);
+        for j in 1..n {
+            mixed ^= u64::from(ctx[j]).wrapping_mul(layer_multipliers[j]);
+        }
+        let base = (n - 2) * heads_per_ngram;
+        for g in 0..heads_per_ngram {
+            let h_i = base + g;
+            let vocab = head_vocab_sizes[h_i].max(1);
+            out[h_i] = (mixed % vocab + head_offsets[h_i]) as usize;
+        }
+    }
+    out
+}
+
+/// Input operands and geometry for [`Kv::qsa_mask`] (Qwen4Exp QSA sparse lightning indexer).
+#[derive(Debug, Clone, Copy)]
+pub struct QsaSpec<'g> {
+    pub idx_q: Value<'g>,
+    pub idx_k_raw: Value<'g>,
+    pub pos_ids: Value<'g>,
+    pub k_norm_weight: &'g str,
+    pub n_idx_heads: usize,
+    pub idx_dim: usize,
+    pub kpool: usize,
+    pub top_k_blocks: usize,
+    pub rope_dim: usize,
+    pub rope_interleaved: bool,
+    pub rope_theta: f32,
+    pub mrope_sections: [i32; 4],
+    pub eps: f32,
+    pub zero_centered_k_norm: bool,
+    pub mask_dtype: DType,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RecordedPleEmbedSpec {
+    pub(crate) name: String,
+    pub(crate) spec: PleEmbedSpec,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecordedQsaSpec {
+    pub(crate) layer: usize,
+    pub(crate) idx_dim: usize,
+    pub(crate) kpool: usize,
+}
+
 // ============================================================================
 // Media Layout & Vision Tower Types (`f0fb08ccc` §4)
 // ============================================================================
@@ -417,6 +538,7 @@ pub struct Toks<'g> {
     text_mask: Option<Value<'g>>,
     deepstack: BTreeMap<usize, Value<'g>>,
     window_requests: std::cell::RefCell<Vec<(usize, u32, Value<'g>)>>,
+    ple_requests: std::cell::RefCell<Vec<(RecordedPleEmbedSpec, Value<'g>)>>,
     recorder: crate::author::net::InputRecorder<'g>,
     _brand: Brand<'g>,
 }
@@ -437,6 +559,7 @@ impl<'g> Toks<'g> {
             text_mask: None,
             deepstack,
             window_requests: std::cell::RefCell::new(Vec::new()),
+            ple_requests: std::cell::RefCell::new(Vec::new()),
             recorder,
             _brand: PhantomData,
         }
@@ -459,6 +582,7 @@ impl<'g> Toks<'g> {
             text_mask,
             deepstack,
             window_requests: std::cell::RefCell::new(Vec::new()),
+            ple_requests: std::cell::RefCell::new(Vec::new()),
             recorder,
             _brand: PhantomData,
         }
@@ -514,6 +638,38 @@ impl<'g> Toks<'g> {
         Ok(emb)
     }
 
+    /// Host-resident multi-head n-gram Per-Layer Embedding lookup (`[n, num_heads * embd_dim]`).
+    ///
+    /// Keeps the backing table on host storage (0 B GPU VRAM) and streams only the gathered rows
+    /// for the current step as a dynamic graph input.
+    pub fn ple_embed(&self, spec: &PleEmbedSpec) -> AuthorResult<Value<'g>> {
+        let concat_dim = spec.concat_dim();
+        if concat_dim == 0 {
+            return Err(AuthorError::InvalidShape {
+                op: "Toks::ple_embed".into(),
+                detail: "PLE concat_dim must be > 0".into(),
+            });
+        }
+        let mut reqs = self.ple_requests.borrow_mut();
+        if let Some((_, v)) = reqs.iter().find(|(s, _)| s.spec == *spec) {
+            return Ok(*v);
+        }
+        let idx = reqs.len();
+        let name = format!("ple_emb_{idx}");
+        let v = self.recorder.add_input(
+            &name,
+            TensorDesc::contiguous(vec![self.seq_len, concat_dim], spec.dtype),
+        );
+        reqs.push((
+            RecordedPleEmbedSpec {
+                name,
+                spec: spec.clone(),
+            },
+            v,
+        ));
+        Ok(v)
+    }
+
     /// Optional DeepStack residual tensor targeting layer `i` (Qwen3-VL).
     #[inline]
     pub fn deepstack(&self, i: usize) -> Option<Value<'g>> {
@@ -525,6 +681,14 @@ impl<'g> Toks<'g> {
             .borrow()
             .iter()
             .map(|&(k, mid, _)| (k, mid))
+            .collect()
+    }
+
+    pub(crate) fn ple_requests(&self) -> Vec<RecordedPleEmbedSpec> {
+        self.ple_requests
+            .borrow()
+            .iter()
+            .map(|(spec, _)| spec.clone())
             .collect()
     }
 }
@@ -651,6 +815,8 @@ pub struct Kv<'g> {
     history_outputs: Vec<(RecordedHistorySpec, Value<'g>)>,
     /// Ordered Gated DeltaNet recurrent state outputs (`kv.delta_net`).
     gdn_outputs: Vec<(RecordedGdnSpec, Value<'g>)>,
+    /// Ordered QSA sparse indexer cache specs + optional updated outputs (`kv.qsa_mask`).
+    qsa_outputs: Vec<(RecordedQsaSpec, Option<(Value<'g>, Value<'g>)>)>,
     _brand: Brand<'g>,
 }
 
@@ -677,6 +843,7 @@ impl<'g> Kv<'g> {
             new_kv_outputs: Vec::new(),
             history_outputs: Vec::new(),
             gdn_outputs: Vec::new(),
+            qsa_outputs: Vec::new(),
             _brand: PhantomData,
         }
     }
@@ -705,6 +872,7 @@ impl<'g> Kv<'g> {
             new_kv_outputs: Vec::new(),
             history_outputs: Vec::new(),
             gdn_outputs: Vec::new(),
+            qsa_outputs: Vec::new(),
             _brand: PhantomData,
         }
     }
@@ -739,12 +907,33 @@ impl<'g> Kv<'g> {
         kv: Option<(Value<'g>, Value<'g>)>,
         p: &Attn<'g>,
     ) -> AuthorResult<Value<'g>> {
-        if p.bias.is_some() {
-            return Err(AuthorError::Unsupported {
-                op: "Kv::attend".into(),
-                detail: "attention score bias tensor not yet supported in Kv::attend".into(),
-            });
-        }
+        self.attend_with_dense_threshold(ops, layer, cache, q, kv, p, 0)
+    }
+
+    /// Attend `q` over cached prefix + optional new `(k, v)` with an optional additive mask bias
+    /// (`p.bias = Some(Bias::Key(mask))`) and dense-causal shortcut threshold `mask_dense_up_to`
+    /// (for Qwen4 QSA, `(top_k_blocks + 1) * kpool - 1`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attend_with_dense_threshold(
+        &mut self,
+        ops: &Ops<'g>,
+        layer: usize,
+        cache: Cache,
+        q: Value<'g>,
+        kv: Option<(Value<'g>, Value<'g>)>,
+        p: &Attn<'g>,
+        mask_dense_up_to: usize,
+    ) -> AuthorResult<Value<'g>> {
+        let mask_bias = match p.bias {
+            None => None,
+            Some(crate::author::ops::Bias::Key(v)) => Some(v),
+            Some(crate::author::ops::Bias::Segment(_)) => {
+                return Err(AuthorError::Unsupported {
+                    op: "Kv::attend".into(),
+                    detail: "Bias::Segment is not supported in Kv::attend".into(),
+                });
+            }
+        };
         if p.query_rows.is_some() {
             return Err(AuthorError::Unsupported {
                 op: "Kv::attend".into(),
@@ -811,6 +1000,8 @@ impl<'g> Kv<'g> {
                     mask,
                     p.scale.map(CanonicalF32::new),
                     None,
+                    mask_bias,
+                    mask_dense_up_to,
                     prec_override,
                 )
             }
@@ -846,6 +1037,8 @@ impl<'g> Kv<'g> {
                         mask,
                         p.scale.map(CanonicalF32::new),
                         sliding_window,
+                        mask_bias,
+                        mask_dense_up_to,
                         prec_override,
                     )
                 } else {
@@ -909,6 +1102,8 @@ impl<'g> Kv<'g> {
                         mask,
                         p.scale.map(CanonicalF32::new),
                         sliding_window,
+                        mask_bias,
+                        mask_dense_up_to,
                         prec_override,
                     )
                 }
@@ -1069,6 +1264,99 @@ impl<'g> Kv<'g> {
         }
     }
 
+    /// Qwen4Exp QSA sparse lightning-indexer cache update + additive top-k attention mask builder.
+    pub fn qsa_mask(
+        &mut self,
+        ops: &Ops<'g>,
+        layer: usize,
+        spec: &QsaSpec<'g>,
+    ) -> AuthorResult<Value<'g>> {
+        if spec.kpool == 0 || spec.idx_dim == 0 || spec.n_idx_heads == 0 || spec.top_k_blocks == 0
+        {
+            return Err(AuthorError::InvalidShape {
+                op: "Kv::qsa_mask".into(),
+                detail: format!(
+                    "layer {layer} invalid QSA dims heads={}, idx_dim={}, kpool={}, top_k_blocks={}",
+                    spec.n_idx_heads, spec.idx_dim, spec.kpool, spec.top_k_blocks
+                ),
+            });
+        }
+        if self.stateless {
+            let (mask, _) = ops.qsa_index_mask(
+                "qsa_mask",
+                spec.idx_q,
+                spec.idx_k_raw,
+                spec.pos_ids,
+                None,
+                self.valid_q_len,
+                None,
+                None,
+                None,
+                spec.k_norm_weight,
+                spec.n_idx_heads,
+                spec.idx_dim,
+                spec.kpool,
+                spec.top_k_blocks,
+                spec.rope_dim,
+                spec.rope_interleaved,
+                spec.rope_theta,
+                spec.mrope_sections,
+                spec.eps,
+                spec.zero_centered_k_norm,
+                false,
+                spec.mask_dtype,
+            )?;
+            Ok(mask)
+        } else {
+            let max_pools = (self.kv_cap / spec.kpool).max(1);
+            let kc_in = self.recorder.add_input(
+                &format!("qsa_kc_{layer}"),
+                TensorDesc::contiguous(vec![self.kv_cap, spec.idx_dim], DType::F32),
+            );
+            let pk_in = self.recorder.add_input(
+                &format!("qsa_pk_{layer}"),
+                TensorDesc::contiguous(vec![max_pools, spec.idx_dim], DType::F32),
+            );
+            let pl = self.prefix_len.ok_or_else(|| AuthorError::InvalidOp {
+                op: "Kv::qsa_mask".into(),
+                detail: "stateful Kv::qsa_mask missing prefix_len scalar".into(),
+            })?;
+            let (mask, updated) = ops.qsa_index_mask(
+                "qsa_mask",
+                spec.idx_q,
+                spec.idx_k_raw,
+                spec.pos_ids,
+                Some(pl),
+                self.valid_q_len,
+                Some(kc_in),
+                Some(pk_in),
+                self.scatter_pos,
+                spec.k_norm_weight,
+                spec.n_idx_heads,
+                spec.idx_dim,
+                spec.kpool,
+                spec.top_k_blocks,
+                spec.rope_dim,
+                spec.rope_interleaved,
+                spec.rope_theta,
+                spec.mrope_sections,
+                spec.eps,
+                spec.zero_centered_k_norm,
+                self.scatter_into_prefix,
+                spec.mask_dtype,
+            )?;
+            self.qsa_outputs.push((
+                RecordedQsaSpec {
+                    layer,
+                    idx_dim: spec.idx_dim,
+                    kpool: spec.kpool,
+                },
+                updated,
+            ));
+            Ok(mask)
+        }
+    }
+
     /// Strided named row append returning `[cap, d]` rows and bound valid count (Qwen4 QSA).
     pub fn rows(
         &mut self,
@@ -1082,7 +1370,7 @@ impl<'g> Kv<'g> {
         Err(AuthorError::Unsupported {
             op: "Kv::rows".into(),
             detail: format!(
-                "strided Kv::rows(layer={layer}, name={name:?}, stride={stride}) lands with Qwen4 QSA"
+                "strided Kv::rows(layer={layer}, name={name:?}, stride={stride}) — use Kv::qsa_mask for Qwen4 QSA"
             ),
         })
     }
@@ -1095,6 +1383,7 @@ impl<'g> Kv<'g> {
         Vec<(usize, Value<'g>, Value<'g>, RecordedKvLayerSpec)>,
         Vec<(RecordedHistorySpec, Value<'g>)>,
         Vec<(RecordedGdnSpec, Value<'g>)>,
+        Vec<(RecordedQsaSpec, Option<(Value<'g>, Value<'g>)>)>,
     ) {
         let prefix_specs = self
             .bound_prefix
@@ -1106,6 +1395,7 @@ impl<'g> Kv<'g> {
             self.new_kv_outputs,
             self.history_outputs,
             self.gdn_outputs,
+            self.qsa_outputs,
         )
     }
 }
@@ -1861,12 +2151,23 @@ pub(crate) struct LmBucketKey {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct QsaLayerState<'r> {
+    pub(crate) key_cache: Tensor<'r>,
+    pub(crate) pooled_keys: Tensor<'r>,
+    pub(crate) cap: usize,
+    pub(crate) idx_dim: usize,
+    pub(crate) kpool: usize,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct RecordedLmGraph {
     pub(crate) graph: OpGraph,
     pub(crate) prefix_specs: Vec<RecordedKvLayerSpec>,
     pub(crate) new_kv_specs: Vec<RecordedKvLayerSpec>,
     pub(crate) history_specs: Vec<RecordedHistorySpec>,
     pub(crate) gdn_specs: Vec<RecordedGdnSpec>,
+    pub(crate) qsa_specs: Vec<RecordedQsaSpec>,
+    pub(crate) ple_specs: Vec<RecordedPleEmbedSpec>,
     pub(crate) has_logits: bool,
     pub(crate) has_hidden: bool,
     pub(crate) logits_dtype: Option<DType>,
@@ -1898,9 +2199,11 @@ pub struct Session<'r> {
     pub(crate) kv_layers: Vec<KvLayerState<'r>>,
     pub(crate) conv_histories: BTreeMap<(usize, &'static str), Tensor<'r>>,
     pub(crate) gdn_states: BTreeMap<usize, Tensor<'r>>,
+    pub(crate) qsa_states: BTreeMap<usize, QsaLayerState<'r>>,
     pub(crate) spec_conv_snaps: BTreeMap<(usize, &'static str), Tensor<'r>>,
     pub(crate) spec_gdn_snaps: BTreeMap<usize, Tensor<'r>>,
     pub(crate) draft_kv_layers: Vec<KvLayerState<'r>>,
+    pub(crate) draft_qsa_states: BTreeMap<usize, QsaLayerState<'r>>,
     pub(crate) draft_consumed: usize,
     pub(crate) last_target_carry: Option<Tensor<'r>>,
     pub(crate) diagnostic_draft_rounds: VecDeque<Vec<u32>>,
@@ -1933,9 +2236,11 @@ impl<'r> Session<'r> {
             kv_layers: Vec::new(),
             conv_histories: BTreeMap::new(),
             gdn_states: BTreeMap::new(),
+            qsa_states: BTreeMap::new(),
             spec_conv_snaps: BTreeMap::new(),
             spec_gdn_snaps: BTreeMap::new(),
             draft_kv_layers: Vec::new(),
+            draft_qsa_states: BTreeMap::new(),
             draft_consumed: 0,
             last_target_carry: None,
             diagnostic_draft_rounds: VecDeque::new(),
@@ -1993,10 +2298,12 @@ impl<'r> Session<'r> {
         self.kv_layers.clear();
         self.conv_histories.clear();
         self.gdn_states.clear();
+        self.qsa_states.clear();
         self.spec_conv_snaps.clear();
         self.spec_gdn_snaps.clear();
         self.draft_consumed = 0;
         self.draft_kv_layers.clear();
+        self.draft_qsa_states.clear();
         self.last_target_carry = None;
     }
 
@@ -2065,9 +2372,11 @@ impl<'r> Session<'r> {
             kv_layers: forked_layers,
             conv_histories: self.conv_histories.clone(),
             gdn_states: self.gdn_states.clone(),
+            qsa_states: self.qsa_states.clone(),
             spec_conv_snaps: BTreeMap::new(),
             spec_gdn_snaps: BTreeMap::new(),
             draft_kv_layers: forked_draft,
+            draft_qsa_states: self.draft_qsa_states.clone(),
             draft_consumed: self.draft_consumed,
             last_target_carry: self.last_target_carry.clone(),
             diagnostic_draft_rounds: VecDeque::new(),
@@ -5933,6 +6242,7 @@ where
         .collect();
 
     let mut window_reqs: Vec<(usize, u32)> = Vec::new();
+    let mut ple_reqs: Vec<RecordedPleEmbedSpec> = Vec::new();
     let seq_layout = SeqLayout::new().seg("text", graph_len, SegKind::Causal);
     let slot_configs_owned = host.slot_configs_map().cloned();
     let graph_res = Ops::record_multi_with_context(
@@ -5987,6 +6297,7 @@ where
                 });
             }
             window_reqs = toks.window_requests();
+            ple_reqs = toks.ple_requests();
             let recorded = ops.recorded_taps();
             let mut selected_layers = Vec::with_capacity(spec.taps.ordered.len());
             let mut cached_row_mask: Option<(Vec<usize>, DType, Value<'_>)> = None;
@@ -6085,7 +6396,7 @@ where
     let ord_i32: Vec<i32> = (0..graph_len as i32).collect();
 
     let mut ephemeral = Vec::new();
-    let mut in_handles = Vec::with_capacity(base_descs.len() + window_reqs.len());
+    let mut in_handles = Vec::with_capacity(base_descs.len() + window_reqs.len() + ple_reqs.len());
     let prep_res: AuthorResult<()> = (|| {
         for (shape, data) in [
             (vec![graph_len], ids_i32.as_slice()),
@@ -6130,18 +6441,53 @@ where
                 in_handles.push(em.deepstack[&dst_layer].0);
             }
         }
-        for &(k, _media_id) in &window_reqs {
-            let mut win = vec![-1i32; graph_len * k];
-            for r in 0..graph_len {
-                for j in 0..k {
-                    if r >= j {
-                        win[r * k + j] = ids_i32[r - j];
+        for &vid in &graph.inputs[base_descs.len()..] {
+            let name = graph
+                .values
+                .get(vid.index())
+                .map(|v| v.name.as_str())
+                .unwrap_or("");
+            if let Some(rest) = name.strip_prefix("tok_window_") {
+                let k: usize = rest
+                    .split('_')
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(1);
+                let mut win = vec![-1i32; graph_len * k];
+                for r in 0..graph_len {
+                    for j in 0..k {
+                        if r >= j {
+                            win[r * k + j] = ids_i32[r - j];
+                        }
                     }
                 }
+                let (whid, _, _) = import_i32_vec(host, vec![graph_len, k], &win)?;
+                ephemeral.push(whid);
+                in_handles.push(whid);
+            } else if let Some(ps) = ple_reqs.iter().find(|p| p.name == name) {
+                let tok_u32: Vec<u32> = ids_i32.iter().map(|&x| x.max(0) as u32).collect();
+                let raw = gather_ple_embed_bytes(
+                    host.weight_resolver(),
+                    role,
+                    &ps.spec,
+                    &[],
+                    0,
+                    &tok_u32,
+                    valid_len,
+                )?;
+                let ht = HostTensor::from_raw(
+                    TensorDesc::contiguous(vec![graph_len, ps.spec.concat_dim()], ps.spec.dtype),
+                    raw,
+                )?;
+                let (phid, _, _) = host.import_host_tensor(ht)?;
+                ephemeral.push(phid);
+                in_handles.push(phid);
+            } else {
+                return Err(AuthorError::InvalidOp {
+                    op: "Request::encode_text".into(),
+                    detail: format!("unexpected dynamic encode_text input '{name}'"),
+                });
             }
-            let (whid, _, _) = import_i32_vec(host, vec![graph_len, k], &win)?;
-            ephemeral.push(whid);
-            in_handles.push(whid);
         }
         Ok(())
     })();
@@ -6494,6 +6840,179 @@ where
     Ok(())
 }
 
+/// Host-resident PLE n-gram table lookup (0 B GPU VRAM): computes exact 64-bit prime n-gram
+/// row indices over `history_ids[..cursor] ++ token_ids`, gathers only the needed rows via
+/// `WeightResolver::load_weight_rows_f32`, applies optional scalar scale, and packs into
+/// `[seq_len, n_heads * embd_dim]` bytes of `spec.dtype`.
+fn gather_ple_embed_bytes(
+    resolver: &dyn crate::author::net::WeightResolver,
+    role: &str,
+    spec: &PleEmbedSpec,
+    history_ids: &[u32],
+    cursor: usize,
+    token_ids: &[u32],
+    valid_rows: usize,
+) -> AuthorResult<Vec<u8>> {
+    let seq_len = token_ids.len();
+    let n_heads = spec.num_heads();
+    let concat_dim = spec.concat_dim();
+    let tail_keep = spec.ngram_size.saturating_sub(1);
+    let prefix_len = cursor.min(history_ids.len());
+    let tail_start = prefix_len.saturating_sub(tail_keep);
+    let mut scratch = history_ids[tail_start..prefix_len].to_vec();
+    let mut flat_rows: Vec<usize> = Vec::with_capacity(seq_len * n_heads);
+    for (idx, &tok) in token_ids.iter().enumerate() {
+        let eff_tok = if idx < valid_rows {
+            tok
+        } else {
+            spec.eos_token_id
+        };
+        scratch.push(eff_tok);
+        let rows = ple_ngram_hash_exact_u64(
+            &scratch,
+            spec.ngram_size,
+            spec.heads_per_ngram,
+            spec.eos_token_id,
+            &spec.layer_multipliers,
+            &spec.head_offsets,
+            &spec.head_vocab_sizes,
+        );
+        flat_rows.extend_from_slice(&rows);
+    }
+    let mut vals = resolver.load_weight_rows_f32(role, &spec.table, &flat_rows, spec.embd_dim)?;
+    if vals.len() != seq_len * concat_dim {
+        return Err(AuthorError::InvalidShape {
+            op: "Toks::ple_embed".into(),
+            detail: format!(
+                "PLE table '{}' returned {} elems for seq_len={seq_len}, concat_dim={concat_dim}",
+                spec.table,
+                vals.len()
+            ),
+        });
+    }
+    if let Some(scale_key) = spec.scale_key.as_deref()
+        && let Some(scale) = resolver.load_weight_scalar_f32(role, scale_key)?
+        && (scale - 1.0_f32).abs() > 1e-7
+    {
+        for v in &mut vals {
+            *v *= scale;
+        }
+    }
+    if valid_rows < seq_len {
+        vals[valid_rows * concat_dim..].fill(0.0);
+    }
+    f32_to_dtype_bytes(&vals, spec.dtype)
+}
+
+/// Ensure all QSA indexer key caches & pooled-key caches exist on `session` with `cap >= needed_cap`.
+fn ensure_qsa_states_ready<'r, FWrap>(
+    host: &mut (dyn RequestHost + '_),
+    session: &mut Session<'r>,
+    qsa_specs: &[RecordedQsaSpec],
+    needed_cap: usize,
+    wrap_tensor: &FWrap,
+) -> AuthorResult<()>
+where
+    FWrap: Fn(HandleRecord, Option<[u8; 32]>) -> Tensor<'r>,
+{
+    for qs in qsa_specs {
+        let max_pools = (needed_cap / qs.kpool.max(1)).max(1);
+        match session.qsa_states.get_mut(&qs.layer) {
+            None => {
+                let kc_rec = host
+                    .create_zeros(TensorDesc::contiguous(vec![needed_cap, qs.idx_dim], DType::F32))?;
+                let pk_rec = match host
+                    .create_zeros(TensorDesc::contiguous(vec![max_pools, qs.idx_dim], DType::F32))
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        host.release_handle(kc_rec.0);
+                        return Err(e);
+                    }
+                };
+                session.qsa_states.insert(
+                    qs.layer,
+                    QsaLayerState {
+                        key_cache: wrap_tensor(kc_rec, None),
+                        pooled_keys: wrap_tensor(pk_rec, None),
+                        cap: needed_cap,
+                        idx_dim: qs.idx_dim,
+                        kpool: qs.kpool,
+                    },
+                );
+            }
+            Some(st) if st.cap < needed_cap => {
+                let new_kc = wrap_tensor(
+                    host.create_zeros(TensorDesc::contiguous(
+                        vec![needed_cap, qs.idx_dim],
+                        DType::F32,
+                    ))?,
+                    None,
+                );
+                let new_pk = wrap_tensor(
+                    host.create_zeros(TensorDesc::contiguous(
+                        vec![max_pools, qs.idx_dim],
+                        DType::F32,
+                    ))?,
+                    None,
+                );
+                let old_kc_bytes = st.cap * qs.idx_dim * 4;
+                let old_pk_bytes = (st.cap / qs.kpool.max(1)).max(1) * qs.idx_dim * 4;
+                host.copy_device_bytes(
+                    new_kc.handle_id(),
+                    0,
+                    st.key_cache.handle_id(),
+                    0,
+                    old_kc_bytes,
+                )?;
+                host.copy_device_bytes(
+                    new_pk.handle_id(),
+                    0,
+                    st.pooled_keys.handle_id(),
+                    0,
+                    old_pk_bytes,
+                )?;
+                st.key_cache = new_kc;
+                st.pooled_keys = new_pk;
+                st.cap = needed_cap;
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Detach any aliased QSA indexer buffers via copy-on-write ONCE before in-place `DeviceDirect`
+/// decode or prefill writes.
+fn detach_qsa_states_cow<'r, FWrap>(
+    host: &mut (dyn RequestHost + '_),
+    session: &mut Session<'r>,
+    wrap_tensor: &FWrap,
+) -> AuthorResult<()>
+where
+    FWrap: Fn(HandleRecord, Option<[u8; 32]>) -> Tensor<'r>,
+{
+    let mut detach_one = |t: &mut Tensor<'r>| -> AuthorResult<()> {
+        if t.interest_count() == 1 && host.is_handle_unaliased(t.handle_id(), 1) {
+            return Ok(());
+        }
+        let desc = t.desc().clone();
+        let bytes = usize::try_from(desc.byte_len()?).map_err(|_| AuthorError::InvalidShape {
+            op: "detach_qsa_states_cow".into(),
+            detail: "QSA cache byte length overflows usize".into(),
+        })?;
+        let fresh = wrap_tensor(host.create_zeros(desc)?, None);
+        host.copy_device_bytes(fresh.handle_id(), 0, t.handle_id(), 0, bytes)?;
+        *t = fresh;
+        Ok(())
+    };
+    for st in session.qsa_states.values_mut() {
+        detach_one(&mut st.key_cache)?;
+        detach_one(&mut st.pooled_keys)?;
+    }
+    Ok(())
+}
+
 /// Ensure all recurrent conv histories & Gated DeltaNet state buffers exist on `session`.
 fn ensure_recurrent_states_ready<'r, FWrap>(
     host: &mut (dyn RequestHost + '_),
@@ -6688,6 +7207,8 @@ fn get_or_record_lm_step(
     let mut new_kv_specs = Vec::new();
     let mut history_specs = Vec::new();
     let mut gdn_specs = Vec::new();
+    let mut qsa_specs = Vec::new();
+    let mut ple_specs = Vec::new();
     let mut has_logits = false;
     let mut has_hidden = false;
     let mut logits_dtype = None;
@@ -6753,7 +7274,8 @@ fn get_or_record_lm_step(
                 Kv::new(false, kv_cap, Some(vals[4]), vals[5], ops.input_recorder())
             };
             let lm_out = (model.forward)(ops, &toks, &pos, &mut kv)?;
-            let (ps, nkv, hists, gdns) = kv.into_recorded();
+            ple_specs = toks.ple_requests();
+            let (ps, nkv, hists, gdns, qsas) = kv.into_recorded();
             prefix_specs = ps;
             let mut outs = Vec::new();
             if needs_logits {
@@ -6794,6 +7316,15 @@ fn get_or_record_lm_step(
                     outs.push(gval);
                 }
             }
+            for (qspec, qpair) in qsas {
+                qsa_specs.push(qspec);
+                if !direct_decode
+                    && let Some((kc_out, pk_out)) = qpair
+                {
+                    outs.push(kc_out);
+                    outs.push(pk_out);
+                }
+            }
             Ok(outs)
         },
     )?;
@@ -6804,6 +7335,8 @@ fn get_or_record_lm_step(
         new_kv_specs,
         history_specs,
         gdn_specs,
+        qsa_specs,
+        ple_specs,
         has_logits,
         has_hidden,
         logits_dtype,
@@ -6838,6 +7371,7 @@ struct WarmDecodeBindCache {
     kv_cap: usize,
     kv_handles: Vec<u64>,
     recurrent_out_handles: Vec<u64>,
+    ple_specs: Vec<RecordedPleEmbedSpec>,
     logits_dtype: DType,
     logits_vocab_len: usize,
     argmax: bool,
@@ -7046,7 +7580,7 @@ where
     let kv_len_bytes = ((cursor + 1) as i32).to_le_bytes();
     let pos_slice: &[u8] = if mrope_4d { &pos_4d } else { &pos_1d };
 
-    // Ultra-fast warm replay for pure-KV and unaliased hybrid recurrent models: zero
+    // Ultra-fast warm replay for pure-KV and unaliased hybrid recurrent/QSA/PLE models: zero
     // HashMap/BTreeMap/OpGraph/String rebuilds and zero per-token recurrent DeviceBuf churn!
     let recurrent_unaliased = session
         .conv_histories
@@ -7055,24 +7589,47 @@ where
         && session
             .gdn_states
             .values()
-            .all(|t| t.interest_count() == 1 && host.is_handle_unaliased(t.handle_id(), 1));
+            .all(|t| t.interest_count() == 1 && host.is_handle_unaliased(t.handle_id(), 1))
+        && session.qsa_states.values().all(|q| {
+            q.key_cache.interest_count() == 1
+                && host.is_handle_unaliased(q.key_cache.handle_id(), 1)
+                && q.pooled_keys.interest_count() == 1
+                && host.is_handle_unaliased(q.pooled_keys.handle_id(), 1)
+        });
     if recurrent_unaliased
         && let Some(cache) = warm_cache.as_ref()
         && cache.argmax == use_argmax
         && cursor + 1 <= cache.kv_cap
         && cache.recurrent_out_handles.is_empty()
         && cache.kv_handles.len()
-            == session.kv_layers.len() * 2 + session.conv_histories.len() + session.gdn_states.len()
+            == session.kv_layers.len() * 2
+                + session.conv_histories.len()
+                + session.gdn_states.len()
+                + session.qsa_states.len() * 2
     {
-        let host_inputs: [&[u8]; 7] = [
-            &tok_bytes,
-            pos_slice,
-            &out_row_bytes,
-            &ord_bytes,
-            &pl_bytes,
-            &vq_bytes,
-            &kv_len_bytes,
-        ];
+        let mut ple_bufs: Vec<Vec<u8>> = Vec::with_capacity(cache.ple_specs.len());
+        for ps in &cache.ple_specs {
+            ple_bufs.push(gather_ple_embed_bytes(
+                host.weight_resolver(),
+                &session.role,
+                &ps.spec,
+                session.history.ids(),
+                cursor,
+                &[token_id],
+                1,
+            )?);
+        }
+        let mut host_inputs: Vec<&[u8]> = Vec::with_capacity(7 + ple_bufs.len());
+        host_inputs.push(&tok_bytes);
+        host_inputs.push(pos_slice);
+        host_inputs.push(&out_row_bytes);
+        host_inputs.push(&ord_bytes);
+        host_inputs.push(&pl_bytes);
+        host_inputs.push(&vq_bytes);
+        host_inputs.push(&kv_len_bytes);
+        for b in &ple_bufs {
+            host_inputs.push(b.as_slice());
+        }
         let replay = host
             .try_replay_warm_decode_graph(
                 cache.fingerprint,
@@ -7167,13 +7724,21 @@ where
         &recorded.gdn_specs,
         wrap_tensor,
     )?;
-    // Guarantee every KV & recurrent buffer is unaliased (detaching COW once after fork or
+    ensure_qsa_states_ready(
+        host,
+        session,
+        &recorded.qsa_specs,
+        target_cap,
+        wrap_tensor,
+    )?;
+    // Guarantee every KV, recurrent, & QSA buffer is unaliased (detaching COW once after fork or
     // prefix-restore) so in-place `DeviceDirect` writes never mutate sibling/cached prefixes!
     detach_kv_layers_cow(host, session, wrap_tensor)?;
     detach_recurrent_states_cow(host, session, wrap_tensor)?;
+    detach_qsa_states_cow(host, session, wrap_tensor)?;
 
-    // In-place `DeviceDirect` decode mutates KV & recurrent state buffers directly on GPU; if any
-    // buffer was placed on `HostRamTier` under a tight VRAM cap, fall back cleanly to the
+    // In-place `DeviceDirect` decode mutates KV, recurrent, & QSA state buffers directly on GPU;
+    // if any buffer was placed on `HostRamTier` under a tight VRAM cap, fall back cleanly to the
     // non-direct path so updates are committed explicitly into host-RAM tier rather than dropped.
     let all_direct_cuda_resident = session.kv_layers.iter().all(|l| {
         host.is_handle_cuda_resident(l.k.handle_id())
@@ -7185,10 +7750,27 @@ where
         && session
             .gdn_states
             .values()
-            .all(|t| host.is_handle_cuda_resident(t.handle_id()));
+            .all(|t| host.is_handle_cuda_resident(t.handle_id()))
+        && session.qsa_states.values().all(|q| {
+            host.is_handle_cuda_resident(q.key_cache.handle_id())
+                && host.is_handle_cuda_resident(q.pooled_keys.handle_id())
+        });
     if !all_direct_cuda_resident {
         *warm_cache = None;
         return Ok(None);
+    }
+
+    let mut ple_bufs: Vec<Vec<u8>> = Vec::with_capacity(recorded.ple_specs.len());
+    for ps in &recorded.ple_specs {
+        ple_bufs.push(gather_ple_embed_bytes(
+            host.weight_resolver(),
+            &session.role,
+            &ps.spec,
+            session.history.ids(),
+            cursor,
+            &[token_id],
+            1,
+        )?);
     }
 
     let mut fast_inputs = Vec::with_capacity(recorded.graph.inputs.len());
@@ -7201,6 +7783,7 @@ where
     fast_inputs.push(FastGraphInput::Host(&kv_len_bytes));
 
     let mut direct_handles = Vec::with_capacity(recorded.graph.inputs.len().saturating_sub(7));
+    let mut ple_ordered_specs = Vec::with_capacity(recorded.ple_specs.len());
     for &vid in &recorded.graph.inputs[7..] {
         let name = recorded
             .graph
@@ -7275,14 +7858,46 @@ where
             let hid = t.handle_id();
             direct_handles.push(hid);
             fast_inputs.push(FastGraphInput::DeviceDirect(hid));
+        } else if let Some(rest) = name.strip_prefix("qsa_kc_") {
+            let layer_idx: usize = rest.parse().map_err(|_| AuthorError::InvalidOp {
+                op: "try_run_lm_decode_fast".into(),
+                detail: format!("malformed QSA key_cache input name '{name}'"),
+            })?;
+            let q = session.qsa_states.get(&layer_idx).ok_or_else(|| {
+                AuthorError::InvalidOp {
+                    op: "try_run_lm_decode_fast".into(),
+                    detail: format!("missing QSA state for layer {layer_idx}"),
+                }
+            })?;
+            let hid = q.key_cache.handle_id();
+            direct_handles.push(hid);
+            fast_inputs.push(FastGraphInput::DeviceDirect(hid));
+        } else if let Some(rest) = name.strip_prefix("qsa_pk_") {
+            let layer_idx: usize = rest.parse().map_err(|_| AuthorError::InvalidOp {
+                op: "try_run_lm_decode_fast".into(),
+                detail: format!("malformed QSA pooled_keys input name '{name}'"),
+            })?;
+            let q = session.qsa_states.get(&layer_idx).ok_or_else(|| {
+                AuthorError::InvalidOp {
+                    op: "try_run_lm_decode_fast".into(),
+                    detail: format!("missing QSA state for layer {layer_idx}"),
+                }
+            })?;
+            let hid = q.pooled_keys.handle_id();
+            direct_handles.push(hid);
+            fast_inputs.push(FastGraphInput::DeviceDirect(hid));
+        } else if let Some(pidx) = recorded.ple_specs.iter().position(|p| p.name == name) {
+            ple_ordered_specs.push(recorded.ple_specs[pidx].clone());
+            fast_inputs.push(FastGraphInput::Host(ple_bufs[pidx].as_slice()));
         } else {
             *warm_cache = None;
             return Ok(None);
         }
     }
 
-    let has_recurrent_direct =
-        !session.conv_histories.is_empty() || !session.gdn_states.is_empty();
+    let has_recurrent_direct = !session.conv_histories.is_empty()
+        || !session.gdn_states.is_empty()
+        || !session.qsa_states.is_empty();
     let (out_bytes, dev_outs) =
         match host.run_graph_fast_mixed_outputs(&recorded.graph, &fast_inputs) {
             Ok(res) => res,
@@ -7338,6 +7953,7 @@ where
         kv_cap: target_cap,
         kv_handles: direct_handles,
         recurrent_out_handles: Vec::new(),
+        ple_specs: ple_ordered_specs,
         logits_dtype: logits_dt,
         logits_vocab_len: recorded.logits_vocab_len,
         argmax: use_argmax,
@@ -7452,6 +8068,9 @@ where
                     || name.starts_with("kv_v_")
                     || name.starts_with("hist_")
                     || name.starts_with("gdn_state_")
+                    || name.starts_with("qsa_kc_")
+                    || name.starts_with("qsa_pk_")
+                    || name.starts_with("ple_emb_")
                     || name.starts_with("conv_snap_")
                     || name.starts_with("gdn_snap_")
             });
@@ -7470,6 +8089,13 @@ where
                 &recorded.gdn_specs,
                 wrap_tensor,
             )?;
+            ensure_qsa_states_ready(
+                host,
+                session,
+                &recorded.qsa_specs,
+                target_cap,
+                wrap_tensor,
+            )?;
             if snapshot_steps {
                 ensure_spec_snaps_ready(
                     host,
@@ -7482,6 +8108,7 @@ where
             }
             detach_kv_layers_cow(host, session, wrap_tensor)?;
             detach_recurrent_states_cow(host, session, wrap_tensor)?;
+            detach_qsa_states_cow(host, session, wrap_tensor)?;
 
             let all_direct_cuda_resident = session.kv_layers.iter().all(|l| {
                 host.is_handle_cuda_resident(l.k.handle_id())
@@ -7494,6 +8121,10 @@ where
                     .gdn_states
                     .values()
                     .all(|t| host.is_handle_cuda_resident(t.handle_id()))
+                && session.qsa_states.values().all(|q| {
+                    host.is_handle_cuda_resident(q.key_cache.handle_id())
+                        && host.is_handle_cuda_resident(q.pooled_keys.handle_id())
+                })
                 && (!snapshot_steps
                     || (session
                         .spec_conv_snaps
@@ -7514,6 +8145,18 @@ where
             let pl_bytes = (cursor as i64).to_le_bytes();
             let vq_bytes = (valid_rows as i64).to_le_bytes();
             let kv_len_bytes = ((cursor + valid_rows) as i32).to_le_bytes();
+            let mut ple_bufs: Vec<Vec<u8>> = Vec::with_capacity(recorded.ple_specs.len());
+            for ps in &recorded.ple_specs {
+                ple_bufs.push(gather_ple_embed_bytes(
+                    host.weight_resolver(),
+                    &session.role,
+                    &ps.spec,
+                    session.history.ids(),
+                    cursor,
+                    token_ids,
+                    valid_rows,
+                )?);
+            }
 
             let mut fast_inputs = Vec::with_capacity(recorded.graph.inputs.len());
             fast_inputs.push(FastGraphInput::Host(&ids_bytes));
@@ -7592,6 +8235,32 @@ where
                         }
                     })?;
                     fast_inputs.push(FastGraphInput::DeviceDirect(t.handle_id()));
+                } else if let Some(rest) = name.strip_prefix("qsa_kc_") {
+                    let layer_idx: usize = rest.parse().map_err(|_| AuthorError::InvalidOp {
+                        op: "run_lm_forward_step".into(),
+                        detail: format!("malformed QSA key_cache input name '{name}'"),
+                    })?;
+                    let q = session.qsa_states.get(&layer_idx).ok_or_else(|| {
+                        AuthorError::InvalidOp {
+                            op: "run_lm_forward_step".into(),
+                            detail: format!("missing QSA state for layer {layer_idx}"),
+                        }
+                    })?;
+                    fast_inputs.push(FastGraphInput::DeviceDirect(q.key_cache.handle_id()));
+                } else if let Some(rest) = name.strip_prefix("qsa_pk_") {
+                    let layer_idx: usize = rest.parse().map_err(|_| AuthorError::InvalidOp {
+                        op: "run_lm_forward_step".into(),
+                        detail: format!("malformed QSA pooled_keys input name '{name}'"),
+                    })?;
+                    let q = session.qsa_states.get(&layer_idx).ok_or_else(|| {
+                        AuthorError::InvalidOp {
+                            op: "run_lm_forward_step".into(),
+                            detail: format!("missing QSA state for layer {layer_idx}"),
+                        }
+                    })?;
+                    fast_inputs.push(FastGraphInput::DeviceDirect(q.pooled_keys.handle_id()));
+                } else if let Some(pidx) = recorded.ple_specs.iter().position(|p| p.name == name) {
+                    fast_inputs.push(FastGraphInput::Host(ple_bufs[pidx].as_slice()));
                 } else if let Some(rest) = name.strip_prefix("conv_snap_") {
                     let (layer_str, hist_name) =
                         rest.split_once('_').ok_or_else(|| AuthorError::InvalidOp {
@@ -7719,6 +8388,13 @@ where
         &recorded.gdn_specs,
         wrap_tensor,
     )?;
+    ensure_qsa_states_ready(
+        host,
+        session,
+        &recorded.qsa_specs,
+        target_cap,
+        wrap_tensor,
+    )?;
 
     let ids_i32: Vec<i32> = token_ids.iter().map(|&id| id as i32).collect();
     let pos_shape = if mrope_4d {
@@ -7843,6 +8519,47 @@ where
                     }
                 })?;
                 in_handles.push(t.handle_id());
+            } else if let Some(rest) = name.strip_prefix("qsa_kc_") {
+                let layer_idx: usize = rest.parse().map_err(|_| AuthorError::InvalidOp {
+                    op: "run_lm_forward_step".into(),
+                    detail: format!("malformed QSA key_cache input name '{name}'"),
+                })?;
+                let q = session.qsa_states.get(&layer_idx).ok_or_else(|| {
+                    AuthorError::InvalidOp {
+                        op: "run_lm_forward_step".into(),
+                        detail: format!("missing QSA state for layer {layer_idx}"),
+                    }
+                })?;
+                in_handles.push(q.key_cache.handle_id());
+            } else if let Some(rest) = name.strip_prefix("qsa_pk_") {
+                let layer_idx: usize = rest.parse().map_err(|_| AuthorError::InvalidOp {
+                    op: "run_lm_forward_step".into(),
+                    detail: format!("malformed QSA pooled_keys input name '{name}'"),
+                })?;
+                let q = session.qsa_states.get(&layer_idx).ok_or_else(|| {
+                    AuthorError::InvalidOp {
+                        op: "run_lm_forward_step".into(),
+                        detail: format!("missing QSA state for layer {layer_idx}"),
+                    }
+                })?;
+                in_handles.push(q.pooled_keys.handle_id());
+            } else if let Some(ps) = recorded.ple_specs.iter().find(|p| p.name == name) {
+                let raw = gather_ple_embed_bytes(
+                    host.weight_resolver(),
+                    &session.role,
+                    &ps.spec,
+                    session.history.ids(),
+                    cursor,
+                    token_ids,
+                    valid_rows,
+                )?;
+                let ht = HostTensor::from_raw(
+                    TensorDesc::contiguous(vec![seq_len, ps.spec.concat_dim()], ps.spec.dtype),
+                    raw,
+                )?;
+                let (phid, _, _) = host.import_host_tensor(ht)?;
+                ephemeral.push(phid);
+                in_handles.push(phid);
             } else if let Some(rest) = name.strip_prefix("tok_window_") {
                 let k: usize = rest
                     .split('_')
@@ -7927,6 +8644,14 @@ where
         new_gdns.push((gspec.layer, rec));
     }
 
+    let mut new_qsas = Vec::with_capacity(recorded.qsa_specs.len());
+    for qspec in &recorded.qsa_specs {
+        let kc_rec = outs[out_cursor].clone();
+        let pk_rec = outs[out_cursor + 1].clone();
+        out_cursor += 2;
+        new_qsas.push((qspec.clone(), kc_rec, pk_rec));
+    }
+
     // Readback logits BEFORE releasing handles, and commit KV + recurrent states atomically!
     let logits_f32 = match logits_hid {
         Some(lhid) => {
@@ -7962,16 +8687,32 @@ where
         for (_, rec) in new_gdns {
             host.release_handle(rec.0);
         }
+        for (_, kc_rec, pk_rec) in new_qsas {
+            host.release_handle(kc_rec.0);
+            host.release_handle(pk_rec.0);
+        }
         host.reclaim_dropped_handles();
         return Err(e);
     }
 
-    // Commit updated conv histories & GDN recurrent matrices (immutable device handles, zero copy!).
+    // Commit updated conv histories, GDN matrices, & QSA caches (immutable device handles, zero copy!).
     for (key, rec) in new_hists {
         session.conv_histories.insert(key, wrap_tensor(rec, None));
     }
     for (layer, rec) in new_gdns {
         session.gdn_states.insert(layer, wrap_tensor(rec, None));
+    }
+    for (qspec, kc_rec, pk_rec) in new_qsas {
+        session.qsa_states.insert(
+            qspec.layer,
+            QsaLayerState {
+                key_cache: wrap_tensor(kc_rec, None),
+                pooled_keys: wrap_tensor(pk_rec, None),
+                cap: target_cap,
+                idx_dim: qspec.idx_dim,
+                kpool: qspec.kpool,
+            },
+        );
     }
     host.reclaim_dropped_handles();
 
@@ -8020,6 +8761,9 @@ where
             && matches!(l.dtype, DType::Bf16 | DType::Fp16)
             && host.is_handle_cuda_resident(l.k.handle_id())
             && host.is_handle_cuda_resident(l.v.handle_id())
+    }) && session.draft_qsa_states.values().all(|q| {
+        host.is_handle_cuda_resident(q.key_cache.handle_id())
+            && host.is_handle_cuda_resident(q.pooled_keys.handle_id())
     });
     let direct_draft = host.is_cuda_host() && target_cap.is_multiple_of(128) && draft_kv_ok;
     let eff_argmax = direct_draft && needs_logits && use_argmax;
@@ -8075,6 +8819,7 @@ where
         let slot_configs_owned = host.slot_configs_map().cloned();
         let mut prefix_specs = Vec::new();
         let mut new_kv_specs = Vec::new();
+        let mut qsa_specs = Vec::new();
         let mut has_logits = false;
         let mut has_hidden = false;
         let mut logits_dtype = None;
@@ -8117,7 +8862,7 @@ where
                     Kv::new(false, target_cap, Some(vals[4]), vals[5], ops.input_recorder())
                 };
                 let out = draft_fn(ops, &toks, vals[h_prev_idx], &pos, &mut kv)?;
-                let (ps, nkv, _, _) = kv.into_recorded();
+                let (ps, nkv, _, _, qsas) = kv.into_recorded();
                 prefix_specs = ps;
                 let mut outs = Vec::new();
                 if needs_logits {
@@ -8145,6 +8890,15 @@ where
                     outs.push(k_val);
                     outs.push(v_val);
                 }
+                for (qspec, qpair) in qsas {
+                    qsa_specs.push(qspec);
+                    if !direct_draft
+                        && let Some((kc_out, pk_out)) = qpair
+                    {
+                        outs.push(kc_out);
+                        outs.push(pk_out);
+                    }
+                }
                 Ok(outs)
             },
         )?;
@@ -8154,6 +8908,8 @@ where
             new_kv_specs,
             history_specs: Vec::new(),
             gdn_specs: Vec::new(),
+            qsa_specs,
+            ple_specs: Vec::new(),
             has_logits,
             has_hidden,
             logits_dtype,
@@ -8165,14 +8921,22 @@ where
         rec
     };
 
-    // Temporarily swap `draft_kv_layers` into `kv_layers` to reuse `ensure_kv_layers_ready`,
-    // `detach_kv_layers_cow`, and `commit_kv_append` cleanly with zero duplication!
+    // Temporarily swap `draft_kv_layers` & `draft_qsa_states` into `kv_layers` / `qsa_states`
+    // to reuse `ensure_*_ready`, `detach_*_cow`, and `commit_kv_append` with zero duplication!
     std::mem::swap(&mut session.kv_layers, &mut session.draft_kv_layers);
+    std::mem::swap(&mut session.qsa_states, &mut session.draft_qsa_states);
     let step_res = (|| -> AuthorResult<LmStepOutput<'r>> {
         ensure_kv_layers_ready(
             host,
             session,
             &recorded.prefix_specs,
+            target_cap,
+            wrap_tensor,
+        )?;
+        ensure_qsa_states_ready(
+            host,
+            session,
+            &recorded.qsa_specs,
             target_cap,
             wrap_tensor,
         )?;
@@ -8182,6 +8946,7 @@ where
 
         if direct_draft && recorded.new_kv_specs.is_empty() {
             detach_kv_layers_cow(host, session, wrap_tensor)?;
+            detach_qsa_states_cow(host, session, wrap_tensor)?;
             let ids_bytes = pack_i32_le_bytes(&ids_i32);
             let pos_bytes = pack_i32_le_bytes(positions);
             let out_row_bytes = pack_i32_le_bytes(&out_rows_i32);
@@ -8228,6 +8993,24 @@ where
                             detail: format!("missing draft KV layer {layer_idx}"),
                         })?;
                     fast_inputs.push(FastGraphInput::DeviceDirect(l.v.handle_id()));
+                } else if let Some(rest) = name.strip_prefix("qsa_kc_") {
+                    let layer_idx: usize = rest.parse().unwrap_or(0);
+                    let q = session.qsa_states.get(&layer_idx).ok_or_else(|| {
+                        AuthorError::InvalidOp {
+                            op: "run_draft_forward_step".into(),
+                            detail: format!("missing draft QSA state {layer_idx}"),
+                        }
+                    })?;
+                    fast_inputs.push(FastGraphInput::DeviceDirect(q.key_cache.handle_id()));
+                } else if let Some(rest) = name.strip_prefix("qsa_pk_") {
+                    let layer_idx: usize = rest.parse().unwrap_or(0);
+                    let q = session.qsa_states.get(&layer_idx).ok_or_else(|| {
+                        AuthorError::InvalidOp {
+                            op: "run_draft_forward_step".into(),
+                            detail: format!("missing draft QSA state {layer_idx}"),
+                        }
+                    })?;
+                    fast_inputs.push(FastGraphInput::DeviceDirect(q.pooled_keys.handle_id()));
                 }
             }
             let (out_bytes, mut dev_outs) = host.run_graph_fast_mixed_outputs_with_capture(
@@ -8311,6 +9094,24 @@ where
                             detail: format!("missing draft KV layer {layer_idx}"),
                         })?;
                     in_handles.push(l.v.handle_id());
+                } else if let Some(rest) = name.strip_prefix("qsa_kc_") {
+                    let layer_idx: usize = rest.parse().unwrap_or(0);
+                    let q = session.qsa_states.get(&layer_idx).ok_or_else(|| {
+                        AuthorError::InvalidOp {
+                            op: "run_draft_forward_step".into(),
+                            detail: format!("missing draft QSA state {layer_idx}"),
+                        }
+                    })?;
+                    in_handles.push(q.key_cache.handle_id());
+                } else if let Some(rest) = name.strip_prefix("qsa_pk_") {
+                    let layer_idx: usize = rest.parse().unwrap_or(0);
+                    let q = session.qsa_states.get(&layer_idx).ok_or_else(|| {
+                        AuthorError::InvalidOp {
+                            op: "run_draft_forward_step".into(),
+                            detail: format!("missing draft QSA state {layer_idx}"),
+                        }
+                    })?;
+                    in_handles.push(q.pooled_keys.handle_id());
                 }
             }
             Ok(())
@@ -8346,6 +9147,11 @@ where
             new_kv.push((spec.layer, outs[oc].0, outs[oc + 1].0));
             oc += 2;
         }
+        let mut new_qsas = Vec::with_capacity(recorded.qsa_specs.len());
+        for qspec in &recorded.qsa_specs {
+            new_qsas.push((qspec.clone(), outs[oc].clone(), outs[oc + 1].clone()));
+            oc += 2;
+        }
         let logits_f32 = match logits_hid {
             Some(h) => Some(host.readback_handle(h)?.to_f32()?),
             None => None,
@@ -8359,8 +9165,27 @@ where
             host.release_handle(vh);
         }
         let hidden = hidden_rec.map(|r| wrap_tensor(r, None));
+        if let Err(e) = commit_res {
+            for (_, kc_rec, pk_rec) in new_qsas {
+                host.release_handle(kc_rec.0);
+                host.release_handle(pk_rec.0);
+            }
+            host.reclaim_dropped_handles();
+            return Err(e);
+        }
+        for (qspec, kc_rec, pk_rec) in new_qsas {
+            session.qsa_states.insert(
+                qspec.layer,
+                QsaLayerState {
+                    key_cache: wrap_tensor(kc_rec, None),
+                    pooled_keys: wrap_tensor(pk_rec, None),
+                    cap: target_cap,
+                    idx_dim: qspec.idx_dim,
+                    kpool: qspec.kpool,
+                },
+            );
+        }
         host.reclaim_dropped_handles();
-        commit_res?;
         Ok(LmStepOutput {
             logits: logits_f32,
             argmax_tokens: None,
@@ -8369,6 +9194,7 @@ where
         })
     })();
     std::mem::swap(&mut session.kv_layers, &mut session.draft_kv_layers);
+    std::mem::swap(&mut session.qsa_states, &mut session.draft_qsa_states);
     step_res
 }
 
@@ -8503,7 +9329,7 @@ fn prefix_input(
             cache: l.cache,
         })
         .collect();
-    let conv_histories = session
+    let mut conv_histories: Vec<StoreConvHistoryInput> = session
         .conv_histories
         .iter()
         .map(|(&(layer, name), t)| StoreConvHistoryInput {
@@ -8512,6 +9338,18 @@ fn prefix_input(
             handle: t.handle_id(),
         })
         .collect();
+    for (&layer, qsa) in &session.qsa_states {
+        conv_histories.push(StoreConvHistoryInput {
+            layer,
+            name: "__qsa_kc",
+            handle: qsa.key_cache.handle_id(),
+        });
+        conv_histories.push(StoreConvHistoryInput {
+            layer,
+            name: "__qsa_pk",
+            handle: qsa.pooled_keys.handle_id(),
+        });
+    }
     let gdn_states = session
         .gdn_states
         .iter()
@@ -8632,9 +9470,17 @@ fn session_has_spilled_handles(host: &dyn RequestHost, session: &Session<'_>) ->
             .gdn_states
             .values()
             .any(|t| host.is_handle_host_spilled(t.handle_id()))
+        || session.qsa_states.values().any(|q| {
+            host.is_handle_host_spilled(q.key_cache.handle_id())
+                || host.is_handle_host_spilled(q.pooled_keys.handle_id())
+        })
         || session.draft_kv_layers.iter().any(|l| {
             host.is_handle_host_spilled(l.k.handle_id())
                 || host.is_handle_host_spilled(l.v.handle_id())
+        })
+        || session.draft_qsa_states.values().any(|q| {
+            host.is_handle_host_spilled(q.key_cache.handle_id())
+                || host.is_handle_host_spilled(q.pooled_keys.handle_id())
         })
 }
 
@@ -8690,6 +9536,10 @@ fn config_has_recurrent_layers(cfg_json: &serde_json::Value) -> bool {
         obj.contains_key("delta_net_k_heads")
             || obj.contains_key("linear_num_key_heads")
             || obj.contains_key("conv_kernel")
+            || obj.contains_key("ple_layer_ids")
+            || obj.contains_key("ple")
+            || obj.contains_key("hc_count")
+            || obj.contains_key("qsa_kpool")
             || obj
                 .get("layer_is_recurrent")
                 .and_then(serde_json::Value::as_array)
@@ -9167,6 +10017,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             self.session.kv_layers.clear();
                             self.session.conv_histories.clear();
                             self.session.gdn_states.clear();
+                            self.session.qsa_states.clear();
                         }
                         if real_shifted_draft.is_none()
                             || cached_len == 0
@@ -9174,6 +10025,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                 && self.session.draft_consumed != cached_len)
                         {
                             self.session.draft_kv_layers.clear();
+                            self.session.draft_qsa_states.clear();
                             self.session.draft_consumed = 0;
                             self.session.last_target_carry = None;
                         }
@@ -9217,11 +10069,38 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                         ),
                                     })
                                     .collect();
-                                self.session.conv_histories = restored
-                                    .conv_histories
-                                    .into_iter()
-                                    .map(|ch| ((ch.layer, ch.name), wrap_tensor(ch.rec, None)))
-                                    .collect();
+                                let mut qsa_kc_map: BTreeMap<usize, Tensor<'r>> = BTreeMap::new();
+                                let mut qsa_pk_map: BTreeMap<usize, Tensor<'r>> = BTreeMap::new();
+                                self.session.conv_histories.clear();
+                                for ch in restored.conv_histories {
+                                    let t = wrap_tensor(ch.rec, None);
+                                    if ch.name == "__qsa_kc" {
+                                        qsa_kc_map.insert(ch.layer, t);
+                                    } else if ch.name == "__qsa_pk" {
+                                        qsa_pk_map.insert(ch.layer, t);
+                                    } else {
+                                        self.session.conv_histories.insert((ch.layer, ch.name), t);
+                                    }
+                                }
+                                self.session.qsa_states.clear();
+                                for (layer, kc) in qsa_kc_map {
+                                    if let Some(pk) = qsa_pk_map.remove(&layer) {
+                                        let kc_sh = kc.desc().shape.clone();
+                                        let pk_sh = pk.desc().shape.clone();
+                                        if kc_sh.len() == 2 && pk_sh.len() == 2 && pk_sh[0] > 0 {
+                                            self.session.qsa_states.insert(
+                                                layer,
+                                                QsaLayerState {
+                                                    cap: kc_sh[0],
+                                                    idx_dim: kc_sh[1],
+                                                    kpool: (kc_sh[0] / pk_sh[0]).max(1),
+                                                    key_cache: kc,
+                                                    pooled_keys: pk,
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
                                 self.session.gdn_states = restored
                                     .gdn_states
                                     .into_iter()
@@ -9426,6 +10305,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             auto_controller = None;
                             real_shifted_draft = None;
                             self.session.draft_kv_layers.clear();
+                            self.session.draft_qsa_states.clear();
                             self.session.draft_consumed = 0;
                             self.session.last_target_carry = None;
                         }
@@ -10596,6 +11476,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     Ok(None) => {
                         if let Some(pending_tok) = switch_to_lockstep {
                             self.session.draft_kv_layers.clear();
+                            self.session.draft_qsa_states.clear();
                             self.session.draft_consumed = 0;
                             self.session.last_target_carry = None;
                             self.session.spec_conv_snaps.clear();

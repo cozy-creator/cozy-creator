@@ -1,21 +1,23 @@
-//! Pure `#[entrypoint]` native LLM/VLM operations for `_/qwen3.5` and `_/qwen3`.
+//! Pure `#[entrypoint]` native LLM/VLM operations for `_/qwen3.5`, `_/qwen3`, and `_/qwen4`.
 //!
 //! Zero `ModelPlugin`, zero `ModelSession`, zero `unsafe`, zero direct hardware or scheduler
 //! access: every operation executes through `strassen::prelude::*` (`Request::{template, session,
-//! generate, staged_image, staged_video}`) and `strassen_llm::{qwen3, qwen3_vl, qwen3_5}`.
+//! generate, staged_image, staged_video}`) and `strassen_llm::{qwen3, qwen3_vl, qwen3_5, qwen4}`.
 
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
 
-use cozy_model_catalog::models::{qwen3, qwen3_5};
+use cozy_model_catalog::models::{qwen3, qwen3_5, qwen4};
 use cozy_plugin_spec::{
     MediaKind, ModelInputs, PromptInput, StagedInputs, StagedMedia,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use strassen::prelude::*;
-use strassen_llm::{qwen3 as qwen3_lm, qwen3_5 as qwen35_lm, qwen3_vl as qwen3vl_lm};
+use strassen_llm::{
+    qwen3 as qwen3_lm, qwen3_5 as qwen35_lm, qwen3_vl as qwen3vl_lm, qwen4 as qwen4_lm,
+};
 use strassen_model::entrypoint_pkg::{
     EntrypointMountPlan, EntrypointPackage, EntrypointPrepareHints, EntrypointSlotMount,
     PrepareMeta, SlotMountKind, StagedMediaRegistration, StagedVideoRegistration,
@@ -188,6 +190,36 @@ pub mod qwen3_ops {
     }
 }
 
+pub mod qwen4_ops {
+    use super::*;
+
+    #[entrypoint(package = "_/qwen4")]
+    async fn ask(req: &mut Request<'_>, input: qwen4::AskInput) -> Result<TextBatchOutput> {
+        let plan = resolve_or_build_qwen4_ask(req, input)?;
+        let texts = run_llm_plan(req, &plan).await?;
+        Ok(TextBatchOutput { texts })
+    }
+
+    #[entrypoint(package = "_/qwen4")]
+    async fn caption(
+        req: &mut Request<'_>,
+        input: qwen4::CaptionInput,
+    ) -> Result<TextBatchOutput> {
+        let plan = resolve_or_build_qwen4_caption(req, input)?;
+        let texts = run_llm_plan(req, &plan).await?;
+        Ok(TextBatchOutput { texts })
+    }
+
+    #[entrypoint(package = "_/qwen4")]
+    async fn write(req: &mut Request<'_>, input: qwen4::WriteInput) -> Result<TextOutput> {
+        let plan = resolve_or_build_qwen4_write(req, input)?;
+        let mut texts = run_llm_plan(req, &plan).await?;
+        Ok(TextOutput {
+            text: texts.pop().unwrap_or_default(),
+        })
+    }
+}
+
 // ============================================================================
 // Pure Strassen Author Execution (`Request::{template, session, generate}`)
 // ============================================================================
@@ -197,6 +229,7 @@ fn select_lm_model(arch: &str) -> Result<&'static Lm> {
         "qwen3" => Ok(&qwen3_lm::MODEL),
         "qwen3_vl" => Ok(&qwen3vl_lm::MODEL),
         "qwen3_5" => Ok(&qwen35_lm::MODEL),
+        "qwen4" => Ok(&qwen4_lm::MODEL),
         other => Err(AuthorError::Unsupported {
             op: "qwen_lm::select_lm_model".into(),
             detail: format!("model architecture `{other}` is not supported by native Strassen LLM"),
@@ -1291,9 +1324,161 @@ fn resolve_or_build_qwen3_write(
     })
 }
 
-fn is_qwen3_app(application: &str) -> bool {
-    let lc = application.trim().to_ascii_lowercase();
-    lc == "qwen3:app" || lc == "_/qwen3" || lc == "qwen3"
+fn resolve_or_build_qwen4_ask(
+    req: &Request<'_>,
+    input: qwen4::AskInput,
+) -> Result<LlmResolvedPlan> {
+    if let Ok(plan) = req.config::<LlmResolvedPlan>(LLM_PLAN_SLOT) {
+        return Ok(plan);
+    }
+    let f = input.into_fields();
+    let mut imgs = Vec::new();
+    let mut vids = Vec::new();
+    let turns = build_ask_turns(
+        f.prompt,
+        f.images,
+        f.videos,
+        f.prompts,
+        Vec::new(),
+        None,
+        false,
+        None,
+        VideoSamplingParams::default(),
+        &mut imgs,
+        &mut vids,
+    )
+    .map_err(|e| AuthorError::InvalidOp {
+        op: "qwen4/ask".into(),
+        detail: e.to_string(),
+    })?;
+    Ok(LlmResolvedPlan {
+        system: f.system,
+        turns,
+        batch_output: true,
+        thinking: f.thinking,
+        reasoning_effort: None,
+        max_tokens: f.max_tokens.clamp(0, 32768) as u32,
+        temperature: f.temperature as f32,
+        top_p: f.top_p as f32,
+        top_k: f.top_k.unwrap_or(0).max(0) as u32,
+        seed: f.seed,
+        presence_penalty: f.presence_penalty as f32,
+        stop: f.stop,
+        schema: f.schema,
+        draft_policy: DraftPolicy::Auto,
+    })
+}
+
+fn resolve_or_build_qwen4_caption(
+    req: &Request<'_>,
+    input: qwen4::CaptionInput,
+) -> Result<LlmResolvedPlan> {
+    if let Ok(plan) = req.config::<LlmResolvedPlan>(LLM_PLAN_SLOT) {
+        return Ok(plan);
+    }
+    let f = input.into_fields();
+    let mut imgs = Vec::new();
+    let mut vids = Vec::new();
+    let turns = build_ask_turns(
+        f.prompt,
+        f.images,
+        f.videos,
+        f.prompts,
+        Vec::new(),
+        None,
+        true,
+        None,
+        VideoSamplingParams::default(),
+        &mut imgs,
+        &mut vids,
+    )
+    .map_err(|e| AuthorError::InvalidOp {
+        op: "qwen4/caption".into(),
+        detail: e.to_string(),
+    })?;
+    Ok(LlmResolvedPlan {
+        system: f.system,
+        turns,
+        batch_output: true,
+        thinking: f.thinking,
+        reasoning_effort: None,
+        max_tokens: f.max_tokens.clamp(0, 32768) as u32,
+        temperature: f.temperature as f32,
+        top_p: f.top_p as f32,
+        top_k: 0,
+        seed: f.seed,
+        presence_penalty: f.presence_penalty as f32,
+        stop: f.stop,
+        schema: None,
+        draft_policy: DraftPolicy::Auto,
+    })
+}
+
+fn resolve_or_build_qwen4_write(
+    req: &Request<'_>,
+    input: qwen4::WriteInput,
+) -> Result<LlmResolvedPlan> {
+    if let Ok(plan) = req.config::<LlmResolvedPlan>(LLM_PLAN_SLOT) {
+        return Ok(plan);
+    }
+    let f = input.into_fields();
+    let mut imgs = Vec::new();
+    let mut vids = Vec::new();
+    let turn = build_prompt_input_turn(f.prompt, false, None, &mut imgs, &mut vids).map_err(
+        |e| AuthorError::InvalidOp {
+            op: "qwen4/write".into(),
+            detail: e.to_string(),
+        },
+    )?;
+    Ok(LlmResolvedPlan {
+        system: f.system,
+        turns: vec![turn],
+        batch_output: false,
+        thinking: f.thinking,
+        reasoning_effort: None,
+        max_tokens: f.max_tokens.clamp(0, 32768) as u32,
+        temperature: f.temperature as f32,
+        top_p: f.top_p as f32,
+        top_k: 0,
+        seed: f.seed.unwrap_or(0),
+        presence_penalty: f.presence_penalty as f32,
+        stop: Vec::new(),
+        schema: None,
+        draft_policy: DraftPolicy::Auto,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TargetQwenPackage {
+    Qwen3,
+    Qwen35,
+    Qwen4,
+}
+
+impl TargetQwenPackage {
+    fn from_application(application: &str) -> Self {
+        let lc = application.trim().to_ascii_lowercase();
+        if lc == "qwen3:app" || lc == "_/qwen3" || lc == "qwen3" {
+            Self::Qwen3
+        } else if lc == "qwen4:app"
+            || lc == "_/qwen4"
+            || lc == "qwen4"
+            || lc == "_/qwen-4"
+            || lc == "qwen-4"
+        {
+            Self::Qwen4
+        } else {
+            Self::Qwen35
+        }
+    }
+
+    const fn package_id(self) -> &'static str {
+        match self {
+            Self::Qwen3 => "_/qwen3",
+            Self::Qwen35 => "_/qwen3.5",
+            Self::Qwen4 => "_/qwen4",
+        }
+    }
 }
 
 fn prepare_llm_invocation(
@@ -1302,8 +1487,8 @@ fn prepare_llm_invocation(
     meta: &PrepareMeta,
     staged: Option<&StagedInputs>,
 ) -> std::result::Result<EntrypointPrepareHints, ModelError> {
-    let qwen3_pkg = is_qwen3_app(&meta.application);
-    let target_pkg = if qwen3_pkg { "_/qwen3" } else { "_/qwen3.5" };
+    let target = TargetQwenPackage::from_application(&meta.application);
+    let target_pkg = target.package_id();
     let canonical_ep = match entrypoint.trim() {
         "" | "ask" => "ask",
         "caption" => "caption",
@@ -1333,8 +1518,8 @@ fn prepare_llm_invocation(
     let mut staged_videos = Vec::new();
     let mut image_max_edge: Option<u32> = None;
 
-    let plan: LlmResolvedPlan = match (qwen3_pkg, canonical_ep) {
-        (false, "ask") => {
+    let plan: LlmResolvedPlan = match (target, canonical_ep) {
+        (TargetQwenPackage::Qwen35, "ask") => {
             let parsed = qwen3_5::AskInput::from_wire_value(payload.clone())?;
             let f = parsed.into_fields();
             let draft_policy = parse_draft_policy(f.draft_policy.as_deref())?;
@@ -1381,7 +1566,7 @@ fn prepare_llm_invocation(
                 draft_policy,
             }
         }
-        (false, "caption") => {
+        (TargetQwenPackage::Qwen35, "caption") => {
             let parsed = qwen3_5::CaptionInput::from_wire_value(payload.clone())?;
             let f = parsed.into_fields();
             let draft_policy = parse_draft_policy(f.draft_policy.as_deref())?;
@@ -1428,7 +1613,7 @@ fn prepare_llm_invocation(
                 draft_policy,
             }
         }
-        (false, "write") => {
+        (TargetQwenPackage::Qwen35, "write") => {
             let parsed = qwen3_5::WriteInput::from_wire_value(payload.clone())?;
             let f = parsed.into_fields();
             let draft_policy = parse_draft_policy(f.draft_policy.as_deref())?;
@@ -1456,7 +1641,126 @@ fn prepare_llm_invocation(
                 draft_policy,
             }
         }
-        (true, "ask") => {
+        (TargetQwenPackage::Qwen4, "ask") => {
+            let parsed = qwen4::AskInput::from_wire_value(payload.clone())?;
+            let f = parsed.into_fields();
+            let vparams = VideoSamplingParams {
+                fps: f.fps,
+                min_frames: f.min_frames.map(|v| v as usize),
+                max_frames: f.max_frames.map(|v| v as usize),
+                max_edge: f.max_edge.map(|v| v as u32),
+                video_end: f.video_end,
+            };
+            image_max_edge = vparams.max_edge;
+            let turns = build_ask_turns(
+                f.prompt,
+                f.images,
+                f.videos,
+                f.prompts,
+                msg_history,
+                msg_user,
+                false,
+                staged,
+                vparams,
+                &mut staged_images,
+                &mut staged_videos,
+            )?;
+            let system = if !f.system.trim().is_empty() {
+                f.system
+            } else {
+                msg_sys.unwrap_or_default()
+            };
+            LlmResolvedPlan {
+                system,
+                turns,
+                batch_output: true,
+                thinking: f.thinking,
+                reasoning_effort: None,
+                max_tokens: f.max_tokens.clamp(0, 32768) as u32,
+                temperature: f.temperature as f32,
+                top_p: f.top_p as f32,
+                top_k: f.top_k.unwrap_or(0).max(0) as u32,
+                seed: f.seed,
+                presence_penalty: f.presence_penalty as f32,
+                stop: f.stop,
+                schema: f.schema,
+                draft_policy: DraftPolicy::Auto,
+            }
+        }
+        (TargetQwenPackage::Qwen4, "caption") => {
+            let parsed = qwen4::CaptionInput::from_wire_value(payload.clone())?;
+            let f = parsed.into_fields();
+            let vparams = VideoSamplingParams {
+                fps: f.fps,
+                min_frames: f.min_frames.map(|v| v as usize),
+                max_frames: f.max_frames.map(|v| v as usize),
+                max_edge: f.max_edge.map(|v| v as u32),
+                video_end: f.video_end,
+            };
+            image_max_edge = vparams.max_edge;
+            let turns = build_ask_turns(
+                f.prompt,
+                f.images,
+                f.videos,
+                f.prompts,
+                msg_history,
+                msg_user,
+                true,
+                staged,
+                vparams,
+                &mut staged_images,
+                &mut staged_videos,
+            )?;
+            let system = if !f.system.trim().is_empty() {
+                f.system
+            } else {
+                msg_sys.unwrap_or_default()
+            };
+            LlmResolvedPlan {
+                system,
+                turns,
+                batch_output: true,
+                thinking: f.thinking,
+                reasoning_effort: None,
+                max_tokens: f.max_tokens.clamp(0, 32768) as u32,
+                temperature: f.temperature as f32,
+                top_p: f.top_p as f32,
+                top_k: 0,
+                seed: f.seed,
+                presence_penalty: f.presence_penalty as f32,
+                stop: f.stop,
+                schema: None,
+                draft_policy: DraftPolicy::Auto,
+            }
+        }
+        (TargetQwenPackage::Qwen4, "write") => {
+            let parsed = qwen4::WriteInput::from_wire_value(payload.clone())?;
+            let f = parsed.into_fields();
+            let turn = build_prompt_input_turn(
+                f.prompt,
+                false,
+                staged,
+                &mut staged_images,
+                &mut staged_videos,
+            )?;
+            LlmResolvedPlan {
+                system: f.system,
+                turns: vec![turn],
+                batch_output: false,
+                thinking: f.thinking,
+                reasoning_effort: None,
+                max_tokens: f.max_tokens.clamp(0, 32768) as u32,
+                temperature: f.temperature as f32,
+                top_p: f.top_p as f32,
+                top_k: 0,
+                seed: f.seed.unwrap_or(0),
+                presence_penalty: f.presence_penalty as f32,
+                stop: Vec::new(),
+                schema: None,
+                draft_policy: DraftPolicy::Auto,
+            }
+        }
+        (TargetQwenPackage::Qwen3, "ask") => {
             let parsed = qwen3::AskInput::from_wire_value(payload.clone())?;
             let f = parsed.into_fields();
             let draft_policy = parse_draft_policy(f.draft_policy.as_deref())?;
@@ -1503,7 +1807,7 @@ fn prepare_llm_invocation(
                 draft_policy,
             }
         }
-        (true, "caption") => {
+        (TargetQwenPackage::Qwen3, "caption") => {
             let parsed = qwen3::CaptionInput::from_wire_value(payload.clone())?;
             let f = parsed.into_fields();
             let draft_policy = parse_draft_policy(f.draft_policy.as_deref())?;
@@ -1531,7 +1835,7 @@ fn prepare_llm_invocation(
                 draft_policy,
             }
         }
-        (true, "write") => {
+        (TargetQwenPackage::Qwen3, "write") => {
             let parsed = qwen3::WriteInput::from_wire_value(payload.clone())?;
             let f = parsed.into_fields();
             let draft_policy = parse_draft_policy(f.draft_policy.as_deref())?;
@@ -1623,12 +1927,13 @@ fn build_llm_mount_plan(
     })
 }
 
-/// Declarative [`EntrypointPackage`] registering the native Strassen LLM operations (`_/qwen3.5`
-/// and `_/qwen3`: `ask`, `caption`, `write`) with ZERO `ModelPlugin` and ZERO `ModelSession`.
+/// Declarative [`EntrypointPackage`] registering the native Strassen LLM operations (`_/qwen3.5`,
+/// `_/qwen3`, and `_/qwen4`: `ask`, `caption`, `write`) with ZERO `ModelPlugin` and ZERO
+/// `ModelSession`.
 pub fn package() -> EntrypointPackage {
     EntrypointPackage {
         spec: &qwen3_5::SPEC,
-        companion_specs: &[&qwen3::SPEC],
+        companion_specs: &[&qwen3::SPEC, &qwen4::SPEC],
         companion_slots: &[],
         entrypoints: &[
             &qwen3_5_ops::ASK_REGISTRATION,
@@ -1637,6 +1942,9 @@ pub fn package() -> EntrypointPackage {
             &qwen3_ops::ASK_REGISTRATION,
             &qwen3_ops::CAPTION_REGISTRATION,
             &qwen3_ops::WRITE_REGISTRATION,
+            &qwen4_ops::ASK_REGISTRATION,
+            &qwen4_ops::CAPTION_REGISTRATION,
+            &qwen4_ops::WRITE_REGISTRATION,
         ],
         workload: None,
         resolve_alias: None,
@@ -1654,12 +1962,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn qwen_lm_package_registers_six_pure_entrypoint_ops_and_targets_both_packages() {
+    fn qwen_lm_package_registers_nine_pure_entrypoint_ops_and_targets_all_packages() {
         let pkg = package();
         assert_eq!(pkg.spec.id, "_/qwen3.5");
-        assert_eq!(pkg.companion_specs.len(), 1);
+        assert_eq!(pkg.companion_specs.len(), 2);
         assert_eq!(pkg.companion_specs[0].id, "_/qwen3");
-        assert_eq!(pkg.entrypoints.len(), 6);
+        assert_eq!(pkg.companion_specs[1].id, "_/qwen4");
+        assert_eq!(pkg.entrypoints.len(), 9);
+        assert!(select_lm_model("qwen4").is_ok());
+
+        let meta_4 = PrepareMeta {
+            application: "qwen4:app".into(),
+            ..Default::default()
+        };
+        let hints_q4 = pkg
+            .prepare_invocation(
+                "ask",
+                json!({
+                    "system": "Be concise.",
+                    "prompt": "Summarize Qwen4 MoE.",
+                    "max_tokens": 64,
+                    "temperature": 0.0
+                }),
+                &meta_4,
+                None,
+            )
+            .expect("qwen4 ask prepare succeeds");
+        assert_eq!(hints_q4.target_package, Some("_/qwen4"));
+        assert_eq!(hints_q4.output_meta.text_output_field.as_deref(), Some("texts"));
+        let cap_q4 = pkg
+            .prepare_invocation("caption", json!({ "prompt": "Describe." }), &meta_4, None)
+            .expect("qwen4 caption prepares");
+        assert_eq!(cap_q4.target_package, Some("_/qwen4"));
+        assert_eq!(cap_q4.output_meta.text_output_field.as_deref(), Some("texts"));
+        let write_q4 = pkg
+            .prepare_invocation("write", json!({ "prompt": "Draft a tagline." }), &meta_4, None)
+            .expect("qwen4 write prepares");
+        assert_eq!(write_q4.target_package, Some("_/qwen4"));
+        assert_eq!(write_q4.output_meta.text_output_field.as_deref(), Some("text"));
 
         let meta_35 = PrepareMeta {
             application: "qwen3_5:app".into(),
@@ -2110,8 +2450,12 @@ mod tests {
             application: "qwen3:app".into(),
             ..Default::default()
         };
+        let meta_4 = PrepareMeta {
+            application: "qwen4:app".into(),
+            ..Default::default()
+        };
 
-        // Omitted `draft_policy` defaults to `DraftPolicy::Auto` across all 6 entrypoints.
+        // Omitted `draft_policy` defaults to `DraftPolicy::Auto` across all 9 entrypoints.
         for (meta, ep) in [
             (&meta_35, "ask"),
             (&meta_35, "caption"),
@@ -2119,6 +2463,9 @@ mod tests {
             (&meta_3, "ask"),
             (&meta_3, "caption"),
             (&meta_3, "write"),
+            (&meta_4, "ask"),
+            (&meta_4, "caption"),
+            (&meta_4, "write"),
         ] {
             let hints = pkg
                 .prepare_invocation(ep, json!({ "prompt": "Hello" }), meta, None)

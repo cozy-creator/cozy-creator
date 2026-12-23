@@ -1952,9 +1952,11 @@ impl ExecBackend for CpuRefBackend {
                 router_weight,
                 router_bias,
                 expert_weights,
+                packed_experts,
                 shared_weights,
                 ..
             } => {
+                use crate::exec::cuda_backend::{dequantize_ggml_row_f32_pub, ggml_cpu_row_bytes_pub};
                 use crate::exec::graph::{FfnAct, MoeExpertWeights, RouterScore};
                 let router_score = &router.score;
                 let renormalize = &router.renorm;
@@ -1986,61 +1988,84 @@ impl ExecBackend for CpuRefBackend {
                     )),
                     None => None,
                 };
-                let run_ffn = |ew: &MoeExpertWeights, x_tok: &[f32]| -> Result<Vec<f32>, ExecError> {
+                let dot_row = |w_ref: &crate::exec::graph::WeightRef,
+                               w_bytes: &[u8],
+                               row_idx: usize,
+                               cols: usize,
+                               x_vec: &[f32]|
+                 -> Result<f32, ExecError> {
+                    if w_ref.encoding.is_ggml() {
+                        let rb = ggml_cpu_row_bytes_pub(w_ref.encoding, cols)?;
+                        let start = row_idx * rb;
+                        let mut row_f32 = vec![0.0_f32; cols];
+                        dequantize_ggml_row_f32_pub(
+                            w_ref.encoding,
+                            &w_bytes[start..start + rb],
+                            cols,
+                            &mut row_f32,
+                        )?;
+                        let mut acc = 0.0_f32;
+                        for (k, &xv) in x_vec.iter().enumerate() {
+                            acc += xv * row_f32[k];
+                        }
+                        Ok(acc)
+                    } else {
+                        let w_dt = weight_dtype(w_ref)?;
+                        let w_row = row_idx * cols;
+                        let mut acc = 0.0_f32;
+                        for (k, &xv) in x_vec.iter().enumerate() {
+                            acc += xv * read_elem_f32(w_bytes, 0, w_row + k, w_dt)?;
+                        }
+                        Ok(acc)
+                    }
+                };
+                let run_ffn = |ew: &MoeExpertWeights,
+                               expert_offset: usize,
+                               x_tok: &[f32]|
+                 -> Result<Vec<f32>, ExecError> {
                     let up_b = resolve_weight_slice(
                         &self.pinned_weights,
                         &self.staged_slots,
                         &ew.up_proj,
                         weight_slot,
                     )?;
-                    let up_dt = weight_dtype(&ew.up_proj)?;
                     let dn_b = resolve_weight_slice(
                         &self.pinned_weights,
                         &self.staged_slots,
                         &ew.down_proj,
                         weight_slot,
                     )?;
-                    let dn_dt = weight_dtype(&ew.down_proj)?;
-                    let gate_pair = match &ew.gate_proj {
+                    let gate_b = match &ew.gate_proj {
                         Some(gw) => Some((
+                            gw,
                             resolve_weight_slice(
                                 &self.pinned_weights,
                                 &self.staged_slots,
                                 gw,
                                 weight_slot,
                             )?,
-                            weight_dtype(gw)?,
                         )),
                         None => None,
                     };
                     let mut mid = vec![0.0_f32; *hidden];
+                    let up_row_base = expert_offset * (*hidden);
                     for h in 0..*hidden {
-                        let w_row = h * *in_features;
-                        let mut up_v = 0.0_f32;
-                        for (k, &xv) in x_tok.iter().enumerate() {
-                            up_v += xv * read_elem_f32(up_b, 0, w_row + k, up_dt)?;
-                        }
+                        let up_v = dot_row(&ew.up_proj, up_b, up_row_base + h, *in_features, x_tok)?;
                         mid[h] = match act {
                             FfnAct::SwiGlu => {
-                                let (gb, gdt) = gate_pair.ok_or_else(|| ExecError::Backend {
+                                let (gw, gb) = gate_b.ok_or_else(|| ExecError::Backend {
                                     context: node.name.clone(),
                                     detail: "SwiGlu expert missing gate_proj".to_owned(),
                                 })?;
-                                let mut gv = 0.0_f32;
-                                for (k, &xv) in x_tok.iter().enumerate() {
-                                    gv += xv * read_elem_f32(gb, 0, w_row + k, gdt)?;
-                                }
+                                let gv = dot_row(gw, gb, up_row_base + h, *in_features, x_tok)?;
                                 (gv / (1.0_f32 + (-gv).exp())) * up_v
                             }
                             FfnAct::GeGlu => {
-                                let (gb, gdt) = gate_pair.ok_or_else(|| ExecError::Backend {
+                                let (gw, gb) = gate_b.ok_or_else(|| ExecError::Backend {
                                     context: node.name.clone(),
                                     detail: "GeGlu expert missing gate_proj".to_owned(),
                                 })?;
-                                let mut gv = 0.0_f32;
-                                for (k, &xv) in x_tok.iter().enumerate() {
-                                    gv += xv * read_elem_f32(gb, 0, w_row + k, gdt)?;
-                                }
+                                let gv = dot_row(gw, gb, up_row_base + h, *in_features, x_tok)?;
                                 gelu_erf(gv) * up_v
                             }
                             FfnAct::Silu => up_v / (1.0_f32 + (-up_v).exp()),
@@ -2059,13 +2084,9 @@ impl ExecBackend for CpuRefBackend {
                         };
                     }
                     let mut out_tok = vec![0.0_f32; *in_features];
+                    let dn_row_base = expert_offset * (*in_features);
                     for (o, dst) in out_tok.iter_mut().enumerate() {
-                        let w_row = o * *hidden;
-                        let mut acc = 0.0_f32;
-                        for (h, &mv) in mid.iter().enumerate() {
-                            acc += mv * read_elem_f32(dn_b, 0, w_row + h, dn_dt)?;
-                        }
-                        *dst = acc;
+                        *dst = dot_row(&ew.down_proj, dn_b, dn_row_base + o, *hidden, &mid)?;
                     }
                     Ok(out_tok)
                 };
@@ -2131,13 +2152,16 @@ impl ExecBackend for CpuRefBackend {
                     }
                     let acc_slice = &mut out_all[base..base + *in_features];
                     for &(e, w) in &chosen {
-                        let e_out = run_ffn(&expert_weights[e], &x_tok)?;
+                        let e_out = match packed_experts {
+                            Some(pe) => run_ffn(pe, e, &x_tok)?,
+                            None => run_ffn(&expert_weights[e], 0, &x_tok)?,
+                        };
                         for (dst, &v) in acc_slice.iter_mut().zip(e_out.iter()) {
                             *dst += w * v;
                         }
                     }
                     for sw in shared_weights {
-                        let s_out = run_ffn(sw, &x_tok)?;
+                        let s_out = run_ffn(sw, 0, &x_tok)?;
                         for (dst, &v) in acc_slice.iter_mut().zip(s_out.iter()) {
                             *dst += v;
                         }
@@ -2145,6 +2169,41 @@ impl ExecBackend for CpuRefBackend {
                 }
                 for (i, &val) in out_all.iter().enumerate() {
                     write_elem_f32(&mut self.arena, out_off, i, out_desc.dtype, val)?;
+                }
+                Ok(())
+            }
+            OpKind::PleGateValue => {
+                let k_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let [nt, hc, d] = [k_desc.shape[0], k_desc.shape[1], k_desc.shape[2]];
+                let k_off = input_slices[0].1.offset as usize;
+                let q_off = input_slices[1].1.offset as usize;
+                let v_off = input_slices[2].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                let inv_sd = 1.0_f32 / (d as f32).sqrt();
+                for t in 0..nt {
+                    for h in 0..hc {
+                        let b = (t * hc + h) * d;
+                        let mut dot = 0.0_f32;
+                        for c in 0..d {
+                            let kv = read_elem_f32(&self.arena, k_off, b + c, k_desc.dtype)?;
+                            let qv = read_elem_f32(&self.arena, q_off, b + c, k_desc.dtype)?;
+                            dot = kv.mul_add(qv, dot);
+                        }
+                        let s = dot * inv_sd;
+                        let sgn = if s > 0.0 {
+                            1.0_f32
+                        } else if s < 0.0 {
+                            -1.0_f32
+                        } else {
+                            0.0_f32
+                        };
+                        let gate = 1.0_f32 / (1.0_f32 + (-(sgn * s.abs().max(1e-6_f32).sqrt())).exp());
+                        for c in 0..d {
+                            let vv = read_elem_f32(&self.arena, v_off, t * d + c, k_desc.dtype)?;
+                            write_elem_f32(&mut self.arena, out_off, b + c, out_desc.dtype, vv * gate)?;
+                        }
+                    }
                 }
                 Ok(())
             }

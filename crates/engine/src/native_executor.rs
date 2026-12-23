@@ -812,6 +812,7 @@ mod tests {
         let ltx_manifest = api::builtins::find("_/ltx-2.5").unwrap().interface_value();
         let qwen3_manifest = api::builtins::find("_/qwen3").unwrap().interface_value();
         let qwen35_manifest = api::builtins::find("_/qwen3.5").unwrap().interface_value();
+        let qwen36_manifest = api::builtins::find("_/qwen3.6").unwrap().interface_value();
         let qwen4_manifest = api::builtins::find("_/qwen4").unwrap().interface_value();
         let legacy_manifest = serde_json::json!({"format": "cozy.package.interface/1", "entrypoints": []});
         let future_cozy = serde_json::json!({
@@ -822,9 +823,9 @@ mod tests {
 
         // 1. Unified multi-call `cozy` routes migrated Strassen models (`_/birefnet`,
         //    `_/flux.3-klein`, `_/qwen-image-2`, `_/minimax-h3`) and servable native LLMs
-        //    (`_/qwen3`, `_/qwen3.5`) to Strassen, while unmigrated Strassen models removed during
-        //    `#5423` (`cr-446` / GEMINI-NEXT-11: `_/flux-2`, `_/anima`, `_/ltx-2.5`) refuse early
-        //    with `model_unmigrated` and unimplemented LLMs (`_/qwen4`) refuse with
+        //    (`_/qwen3`, `_/qwen3.5`, `_/qwen4`) to Strassen, while unmigrated Strassen models
+        //    removed during `#5423` (`cr-446` / GEMINI-NEXT-11: `_/flux-2`, `_/anima`, `_/ltx-2.5`)
+        //    refuse early with `model_unmigrated` and unimplemented LLMs (`_/qwen3.6`) refuse with
         //    `llm_unavailable`.
         let unified = NativeDiscovery {
             runtime_bin: Ok(Some(ResolvedRuntime::multi_call(cozy.clone()))),
@@ -853,6 +854,10 @@ mod tests {
             unified.select_for_manifest("_/qwen3.5", &qwen35_manifest).unwrap(),
             NativeExecutor::StrassenMultiCall(cozy.clone())
         );
+        assert_eq!(
+            unified.select_for_manifest("_/qwen4", &qwen4_manifest).unwrap(),
+            NativeExecutor::StrassenMultiCall(cozy.clone())
+        );
         for (pkg, manifest) in [
             ("_/flux-2", &flux2_manifest),
             ("_/anima", &anima_manifest),
@@ -872,7 +877,7 @@ mod tests {
             NativeExecutor::StrassenMultiCall(cozy.clone())
         );
         assert_eq!(
-            unified.select_for_manifest("_/qwen4", &qwen4_manifest).unwrap_err().code,
+            unified.select_for_manifest("_/qwen3.6", &qwen36_manifest).unwrap_err().code,
             api::error::LlmUnavailable::CODE
         );
         assert_eq!(
@@ -909,6 +914,10 @@ mod tests {
         );
         assert_eq!(
             missing.select_for_manifest("_/qwen4", &qwen4_manifest).unwrap_err().code,
+            "native_executor_missing"
+        );
+        assert_eq!(
+            missing.select_for_manifest("_/qwen3.6", &qwen36_manifest).unwrap_err().code,
             api::error::LlmUnavailable::CODE
         );
     }

@@ -2615,13 +2615,13 @@ mod tests {
 
         // Unimplemented native LLMs keep refusing upfront with `llm_unavailable`.
         let llm_ask = RunRequest {
-            target: "qwen4/ask".into(),
+            target: "qwen3.6/ask".into(),
             on: vec![On::New(None)],
             ..Default::default()
         };
         let llm_err = priced(&api, llm_ask)
             .await
-            .expect_err("qwen4/ask on --on new must refuse upfront");
+            .expect_err("qwen3.6/ask on --on new must refuse upfront");
         assert_eq!(llm_err.kind, Kind::Validation);
         assert_eq!(llm_err.code, LlmUnavailable::CODE);
 

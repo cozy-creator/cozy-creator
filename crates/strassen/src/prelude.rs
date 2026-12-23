@@ -209,8 +209,9 @@ pub use crate::author::llm::{
     GenerateOptions, Generated, Generating, GeneratingFuture, Grammar, Kv, KvRows, KvView, Lm,
     LmOut, Media, MediaAttention, MediaFn, MediaInfo, MediaKind, MediaLayout, MediaLayoutFn,
     MediaModel, MediaPiece, MediaPositions, MediaRows, MediaSpan, MediaTransform, Part, PatchGrid,
-    Patches, Penalties, Pos, Reasoning, Sampling, Session, SlotFacts, SourceRange, StopReason,
-    Stream, TextDelta, Tokens, Toks, Turn, Usage, UserPart,
+    Patches, Penalties, PleEmbedSpec, Pos, QsaSpec, Reasoning, Sampling, Session, SlotFacts,
+    SourceRange, StopReason, Stream, TextDelta, Tokens, Toks, Turn, Usage, UserPart,
+    ple_ngram_hash_exact_u64,
 };
 pub use crate::author::media::{
     AlphaMode, Artifact, ArtifactKind, ArtifactRef, Audio, AudioSpec, Bounded, CallId, Canvas,

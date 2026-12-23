@@ -447,15 +447,15 @@ fn ggml_type_traits(id: u32) -> Option<(&'static str, u64, u64, Option<WeightEnc
         1 => ("F16", 1, 2, Some(WeightEncoding::F16)),
         2 => ("Q4_0", 32, 18, None),
         3 => ("Q4_1", 32, 20, None),
-        6 => ("Q5_0", 32, 22, None),
-        7 => ("Q5_1", 32, 24, None),
+        6 => ("Q5_0", 32, 22, Some(WeightEncoding::GgmlQ5_0)),
+        7 => ("Q5_1", 32, 24, Some(WeightEncoding::GgmlQ5_1)),
         8 => ("Q8_0", 32, 34, Some(WeightEncoding::GgmlQ8_0)),
         9 => ("Q8_1", 32, 36, None),
         10 => ("Q2_K", 256, 84, None),
         11 => ("Q3_K", 256, 110, None),
         12 => ("Q4_K", 256, 144, Some(WeightEncoding::GgmlQ4K)),
-        13 => ("Q5_K", 256, 176, None),
-        14 => ("Q6_K", 256, 210, None),
+        13 => ("Q5_K", 256, 176, Some(WeightEncoding::GgmlQ5K)),
+        14 => ("Q6_K", 256, 210, Some(WeightEncoding::GgmlQ6K)),
         15 => ("Q8_K", 256, 292, None),
         16 => ("IQ2_XXS", 256, 66, None),
         17 => ("IQ2_XS", 256, 74, None),
@@ -538,8 +538,13 @@ fn should_keep_array_key(key: &str) -> bool {
         || key.ends_with(".attention.head_count")
         || key.ends_with(".attention.sliding_window_pattern")
         || key.ends_with(".attention.recurrent_layers")
+        || key.ends_with(".attention.compress_ratios")
         || key.ends_with(".feed_forward_length")
         || key.ends_with(".expert_feed_forward_length")
+        || key.ends_with(".ple.layers")
+        || key.ends_with(".ple.layer_multipliers")
+        || key.ends_with(".ple.head_offsets")
+        || key.ends_with(".ple.head_vocab_sizes")
         || key.starts_with("clip.vision.")
         || key.starts_with("comfy.gguf.orig_shape.")
 }
@@ -1223,8 +1228,10 @@ mod tests {
         }
         // F32 norm [32] => 128 bytes.
         let norm_bytes: Vec<u8> = (0..32u32).flat_map(|i| (i as f32).to_le_bytes()).collect();
-        // Q6_K output.weight [vocab=4, hidden=256] => ne=[256, 4], 4 * 210 = 840 bytes.
-        let q6k_lm_head = vec![0x5Au8; 4 * 210];
+        // Q6_K [out=2, in=256] => ne=[256, 2], 2 * 210 = 420 bytes (supported natively for Qwen4/Qwen3.5).
+        let q6k_bytes = vec![0x5Au8; 2 * 210];
+        // Q3_K output.weight [vocab=4, hidden=256] => ne=[256, 4], 4 * 110 = 440 bytes (unsupported if not filtered!).
+        let q3k_lm_head = vec![0x3Cu8; 4 * 110];
 
         let blob = build_test_gguf(
             3,
@@ -1268,23 +1275,29 @@ mod tests {
                     bytes: q4k_bytes.clone(),
                 },
                 TestTensor {
+                    name: "blk.0.ffn_down.weight",
+                    ne: &[256, 2],
+                    ggml_type: 14, // Q6_K (natively supported!)
+                    bytes: q6k_bytes.clone(),
+                },
+                TestTensor {
                     name: "output.weight",
                     ne: &[256, 4],
-                    ggml_type: 14, // Q6_K (unsupported if not filtered!)
-                    bytes: q6k_lm_head,
+                    ggml_type: 11, // Q3_K (unsupported if not filtered!)
+                    bytes: q3k_lm_head,
                 },
             ],
         );
         std::fs::write(&path, &blob).unwrap();
 
-        // Full mount MUST fail loudly on unsupported Q6_K output.weight.
+        // Full mount MUST fail loudly on unsupported Q3_K output.weight.
         let store_full = CheckpointWeightStore::new();
         let err = store_full
             .mount_gguf_file("llm", &path, GgufMountOptions::new())
             .unwrap_err();
         assert!(
-            err.to_string().contains("Q6_K"),
-            "expected loud Q6_K refusal, got: {err}"
+            err.to_string().contains("Q3_K"),
+            "expected loud Q3_K refusal, got: {err}"
         );
 
         // Headless mount with `without_lm_head()` filters output.weight cleanly and mounts Q8_0/Q4_K/F32 lazily!
@@ -1326,6 +1339,16 @@ mod tests {
                 .load_weight_bytes("te", "blk.0.ffn_gate.weight")
                 .unwrap(),
             q4k_bytes
+        );
+
+        let q6k_meta = store_te.resolve("te", "blk.0.ffn_down.weight").unwrap();
+        assert_eq!(q6k_meta.encoding, WeightEncoding::GgmlQ6K);
+        assert_eq!(q6k_meta.shape.as_deref(), Some(&[2, 256][..]));
+        assert_eq!(
+            store_te
+                .load_weight_bytes("te", "blk.0.ffn_down.weight")
+                .unwrap(),
+            q6k_bytes
         );
 
         let norm_meta = store_te.resolve("te", "blk.0.attn_norm.weight").unwrap();

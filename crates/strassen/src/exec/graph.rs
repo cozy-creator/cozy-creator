@@ -265,7 +265,11 @@ pub enum WeightEncoding {
     Fp8,
     NvFp4,
     GgmlQ8_0,
+    GgmlQ5_0,
+    GgmlQ5_1,
     GgmlQ4K,
+    GgmlQ5K,
+    GgmlQ6K,
 }
 
 impl WeightEncoding {
@@ -278,7 +282,11 @@ impl WeightEncoding {
         Self::Fp8,
         Self::NvFp4,
         Self::GgmlQ8_0,
+        Self::GgmlQ5_0,
+        Self::GgmlQ5_1,
         Self::GgmlQ4K,
+        Self::GgmlQ5K,
+        Self::GgmlQ6K,
     ];
 
     /// Canonical wire/diagnostic string.
@@ -292,7 +300,11 @@ impl WeightEncoding {
             Self::Fp8 => "fp8",
             Self::NvFp4 => "nvfp4",
             Self::GgmlQ8_0 => "ggml_q8_0",
+            Self::GgmlQ5_0 => "ggml_q5_0",
+            Self::GgmlQ5_1 => "ggml_q5_1",
             Self::GgmlQ4K => "ggml_q4k",
+            Self::GgmlQ5K => "ggml_q5k",
+            Self::GgmlQ6K => "ggml_q6k",
         }
     }
 
@@ -305,7 +317,11 @@ impl WeightEncoding {
             Self::Fp8 => WeightFidelity::Fp8,
             Self::NvFp4 => WeightFidelity::NvFp4,
             Self::GgmlQ8_0 => WeightFidelity::GgmlQ8_0,
+            Self::GgmlQ5_0 => WeightFidelity::GgmlQ5_0,
+            Self::GgmlQ5_1 => WeightFidelity::GgmlQ5_1,
             Self::GgmlQ4K => WeightFidelity::GgmlQ4K,
+            Self::GgmlQ5K => WeightFidelity::GgmlQ5K,
+            Self::GgmlQ6K => WeightFidelity::GgmlQ6K,
         }
     }
 
@@ -315,10 +331,18 @@ impl WeightEncoding {
         matches!(self, Self::Bf16 | Self::F16 | Self::F32)
     }
 
-    /// Native GGML block-quantized encoding (`ggml_q8_0` or `ggml_q4k`).
+    /// Native GGML block-quantized encoding (`Q8_0`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, or `Q6_K`).
     #[inline]
     pub const fn is_ggml(self) -> bool {
-        matches!(self, Self::GgmlQ8_0 | Self::GgmlQ4K)
+        matches!(
+            self,
+            Self::GgmlQ8_0
+                | Self::GgmlQ5_0
+                | Self::GgmlQ5_1
+                | Self::GgmlQ4K
+                | Self::GgmlQ5K
+                | Self::GgmlQ6K
+        )
     }
 
     /// Device layout of a quantized `[n, k]` linear weight, the `cozytensors` parts its GEMM reads:
@@ -367,7 +391,11 @@ impl WeightEncoding {
             Self::Bf16 | Self::F16 => numel.checked_mul(2),
             Self::Int8 | Self::Fp8 | Self::NvFp4 => self.quant_layout(shape).map(|l| l.bytes),
             Self::GgmlQ8_0 => numel.div_ceil(32).checked_mul(34),
+            Self::GgmlQ5_0 => numel.div_ceil(32).checked_mul(22),
+            Self::GgmlQ5_1 => numel.div_ceil(32).checked_mul(24),
             Self::GgmlQ4K => numel.div_ceil(256).checked_mul(144),
+            Self::GgmlQ5K => numel.div_ceil(256).checked_mul(176),
+            Self::GgmlQ6K => numel.div_ceil(256).checked_mul(210),
         }
     }
 }
@@ -547,7 +575,11 @@ pub enum WeightFidelity {
     Int8,
     NvFp4,
     GgmlQ8_0,
+    GgmlQ5_0,
+    GgmlQ5_1,
     GgmlQ4K,
+    GgmlQ5K,
+    GgmlQ6K,
 }
 
 impl WeightFidelity {
@@ -559,14 +591,18 @@ impl WeightFidelity {
             Self::Int8 => WeightFidelityMask::INT8,
             Self::NvFp4 => WeightFidelityMask::NVFP4,
             Self::GgmlQ8_0 => WeightFidelityMask::GGML_Q8_0,
+            Self::GgmlQ5_0 => WeightFidelityMask::GGML_Q5_0,
+            Self::GgmlQ5_1 => WeightFidelityMask::GGML_Q5_1,
             Self::GgmlQ4K => WeightFidelityMask::GGML_Q4K,
+            Self::GgmlQ5K => WeightFidelityMask::GGML_Q5K,
+            Self::GgmlQ6K => WeightFidelityMask::GGML_Q6K,
         }
     }
 }
 
 /// Bitmask of allowed [`WeightFidelity`] effects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct WeightFidelityMask(u8);
+pub struct WeightFidelityMask(u16);
 
 impl WeightFidelityMask {
     pub const EXACT: Self = Self(1 << 0);
@@ -575,7 +611,11 @@ impl WeightFidelityMask {
     pub const NVFP4: Self = Self(1 << 3);
     pub const GGML_Q8_0: Self = Self(1 << 4);
     pub const GGML_Q4K: Self = Self(1 << 5);
-    pub const ANY: Self = Self(0b0011_1111);
+    pub const GGML_Q5_0: Self = Self(1 << 6);
+    pub const GGML_Q5_1: Self = Self(1 << 7);
+    pub const GGML_Q5K: Self = Self(1 << 8);
+    pub const GGML_Q6K: Self = Self(1 << 9);
+    pub const ANY: Self = Self(0x03FF);
 
     #[inline]
     pub const fn union(self, other: Self) -> Self {
@@ -863,14 +903,21 @@ impl PrecisionReq {
             WeightEncoding::Int8 => OperandQuantMask::FULL.union(OperandQuantMask::INT8),
             WeightEncoding::Fp8 => OperandQuantMask::FULL.union(OperandQuantMask::FP8),
             WeightEncoding::NvFp4 => OperandQuantMask::FULL.union(OperandQuantMask::NVFP4),
-            WeightEncoding::GgmlQ8_0 | WeightEncoding::GgmlQ4K => {
-                OperandQuantMask::FULL.union(OperandQuantMask::INT8)
-            }
+            WeightEncoding::GgmlQ8_0
+            | WeightEncoding::GgmlQ5_0
+            | WeightEncoding::GgmlQ5_1
+            | WeightEncoding::GgmlQ4K
+            | WeightEncoding::GgmlQ5K
+            | WeightEncoding::GgmlQ6K => OperandQuantMask::FULL.union(OperandQuantMask::INT8),
         };
         let allowed_accumulation = match encoding {
-            WeightEncoding::Int8 | WeightEncoding::GgmlQ8_0 | WeightEncoding::GgmlQ4K => {
-                AccumulationMask::F32_OR_I32
-            }
+            WeightEncoding::Int8
+            | WeightEncoding::GgmlQ8_0
+            | WeightEncoding::GgmlQ5_0
+            | WeightEncoding::GgmlQ5_1
+            | WeightEncoding::GgmlQ4K
+            | WeightEncoding::GgmlQ5K
+            | WeightEncoding::GgmlQ6K => AccumulationMask::F32_OR_I32,
             _ => AccumulationMask::F32,
         };
         Self {
@@ -1167,6 +1214,11 @@ pub struct MoeKeys {
     pub gate_proj: String,
     pub up_proj: String,
     pub down_proj: String,
+    /// When `true`, routed experts are stored as 3 packed 3D `[experts, out, in]` tensors
+    /// (`{gate_proj}.weight`, `{up_proj}.weight`, `{down_proj}.weight`) rather than `experts`
+    /// separate `{expert_prefix}.{e}.{proj}.weight` tensors (GGUF Qwen4 / Qwen3.5-MoE layout).
+    #[serde(default)]
+    pub packed_experts: bool,
 }
 
 impl Default for MoeKeys {
@@ -1178,6 +1230,7 @@ impl Default for MoeKeys {
             gate_proj: "gate_proj".to_owned(),
             up_proj: "up_proj".to_owned(),
             down_proj: "down_proj".to_owned(),
+            packed_experts: false,
         }
     }
 }
@@ -1308,6 +1361,8 @@ pub enum OpTag {
     KvAttention,
     DeltaNet,
     GdnDecayGate,
+    PleGateValue,
+    QsaIndexMask,
     TimestepEmbedding,
     Tap,
     Conv1d,
@@ -1374,6 +1429,8 @@ impl OpTag {
         Self::KvAttention,
         Self::DeltaNet,
         Self::GdnDecayGate,
+        Self::PleGateValue,
+        Self::QsaIndexMask,
         Self::TimestepEmbedding,
         Self::Tap,
         Self::Conv1d,
@@ -1440,6 +1497,8 @@ impl OpTag {
             Self::KvAttention => "kv_attention",
             Self::DeltaNet => "delta_net",
             Self::GdnDecayGate => "gdn_decay_gate",
+            Self::PleGateValue => "ple_gate_value",
+            Self::QsaIndexMask => "qsa_index_mask",
             Self::TimestepEmbedding => "timestep_embedding",
             Self::Tap => "tap",
             Self::Conv1d => "conv1d",
@@ -1744,6 +1803,9 @@ pub enum OpKind {
         router_weight: WeightRef,
         router_bias: Option<WeightRef>,
         expert_weights: Vec<MoeExpertWeights>,
+        /// Optional packed 3D `[experts, out, in]` routed expert weights (GGUF MoE layout).
+        #[serde(default)]
+        packed_experts: Option<MoeExpertWeights>,
         shared_weights: Vec<MoeExpertWeights>,
     },
     /// Logical token embedding row gather from a named checkpoint table (`cr-445`).
@@ -1784,6 +1846,14 @@ pub enum OpKind {
         scatter_into_prefix: bool,
         #[serde(default)]
         has_scatter_pos: bool,
+        /// Optional additive attention mask bias `[seq_q, mask_stride]` appended as final input
+        /// (e.g. Qwen4 QSA sparse mask `0.0 / -inf`).
+        #[serde(default)]
+        has_mask_bias: bool,
+        /// When `has_mask_bias` is true and `mask == Causal`, key counts `<= mask_dense_up_to`
+        /// are guaranteed dense-causal so prefill may use fast cuDNN causal SDPA directly.
+        #[serde(default)]
+        mask_dense_up_to: usize,
     },
     /// Gated DeltaNet linear-time recurrence (`inputs = [q, k, v, gate, beta, (state_in?), valid_rows, (state_snap?)]`,
     /// `outputs = [y, state_out]`, `cr-445` M3 Qwen3.5).
@@ -1803,6 +1873,29 @@ pub enum OpKind {
         num_v_heads: usize,
         a_log: WeightRef,
         dt_bias: WeightRef,
+    },
+    /// Qwen4Exp PLE signed-sqrt dot gate applied to broadcast value:
+    /// `s = dot(key[t,h], query[t,h]) / sqrt(d)`, `gate = sigmoid(sign(s) * sqrt(max(|s|, 1e-6)))`,
+    /// `out[t,h,c] = value[t,c] * gate` (`inputs = [key, query, value]`, `outputs = [out]`).
+    PleGateValue,
+    /// Qwen4Exp QSA sparse lightning-indexer cache update + top-k additive mask builder.
+    QsaIndexMask {
+        n_idx_heads: usize,
+        idx_dim: usize,
+        kpool: usize,
+        top_k_blocks: usize,
+        rope_dim: usize,
+        rope_interleaved: bool,
+        rope_theta: CanonicalF32,
+        mrope_sections: [i32; 4],
+        eps: CanonicalF32,
+        zero_centered_k_norm: bool,
+        k_norm_weight: WeightRef,
+        has_cache: bool,
+        #[serde(default)]
+        in_place_cache: bool,
+        #[serde(default)]
+        has_scatter_pos: bool,
     },
     /// Sinusoidal timestep embedding (`API-REVISION.md` §3, spec §1 `TimeEmbed::FLUX`).
     TimestepEmbedding {
@@ -1917,6 +2010,8 @@ impl OpKind {
             Self::KvAttention { .. } => OpTag::KvAttention,
             Self::DeltaNet { .. } => OpTag::DeltaNet,
             Self::GdnDecayGate { .. } => OpTag::GdnDecayGate,
+            Self::PleGateValue => OpTag::PleGateValue,
+            Self::QsaIndexMask { .. } => OpTag::QsaIndexMask,
             Self::TimestepEmbedding { .. } => OpTag::TimestepEmbedding,
             Self::Tap { .. } => OpTag::Tap,
             Self::Conv1d { .. } => OpTag::Conv1d,
@@ -1949,14 +2044,17 @@ impl OpKind {
             Self::KaiserSincResample1d { filter, .. } => Some(filter),
             Self::ScaleSoftmaxRows { scales } => scales.as_ref(),
             Self::GdnDecayGate { a_log, .. } => Some(a_log),
+            Self::QsaIndexMask { k_norm_weight, .. } => Some(k_norm_weight),
             Self::QkNormRope { q_weight, .. } => Some(q_weight),
             Self::Moe {
                 expert_weights,
+                packed_experts,
                 router_weight,
                 ..
-            } => expert_weights
-                .first()
+            } => packed_experts
+                .as_ref()
                 .map(|e| &e.up_proj)
+                .or_else(|| expert_weights.first().map(|e| &e.up_proj))
                 .or(Some(router_weight)),
             Self::Attention(_)
             | Self::MaskedAttention { .. }
@@ -1997,6 +2095,7 @@ impl OpKind {
             | Self::RopePos { .. }
             | Self::KvAttention { .. }
             | Self::DeltaNet { .. }
+            | Self::PleGateValue
             | Self::TimestepEmbedding { .. }
             | Self::Tap { .. } => None,
         }
@@ -2083,6 +2182,9 @@ impl OpKind {
                 out.push(a_log);
                 out.push(dt_bias);
             }
+            Self::QsaIndexMask { k_norm_weight, .. } => {
+                out.push(k_norm_weight);
+            }
             Self::WeightH2D { weight, .. }
             | Self::WeightConst { weight }
             | Self::Embedding { weight, .. } => out.push(weight),
@@ -2090,6 +2192,7 @@ impl OpKind {
                 router_weight,
                 router_bias,
                 expert_weights,
+                packed_experts,
                 shared_weights,
                 ..
             } => {
@@ -2097,7 +2200,11 @@ impl OpKind {
                 if let Some(b) = router_bias {
                     out.push(b);
                 }
-                for ew in expert_weights.iter().chain(shared_weights.iter()) {
+                for ew in packed_experts
+                    .iter()
+                    .chain(expert_weights.iter())
+                    .chain(shared_weights.iter())
+                {
                     if let Some(g) = &ew.gate_proj {
                         out.push(g);
                     }
@@ -2144,6 +2251,7 @@ impl OpKind {
             | Self::RopePos { .. }
             | Self::KvAttention { .. }
             | Self::DeltaNet { .. }
+            | Self::PleGateValue
             | Self::TimestepEmbedding { .. }
             | Self::Tap { .. } => {}
         }
@@ -2217,6 +2325,8 @@ impl OpKind {
             | Self::KvAttention { .. }
             | Self::DeltaNet { .. }
             | Self::GdnDecayGate { .. }
+            | Self::PleGateValue
+            | Self::QsaIndexMask { .. }
             | Self::Conv1d { .. }
             | Self::ConvTranspose1d { .. }
             | Self::Snake1d { .. }
@@ -2358,6 +2468,10 @@ impl CanonicalHasher {
         self.write_bytes(&[v]);
     }
 
+    fn write_u16(&mut self, v: u16) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
     fn write_u32(&mut self, v: u32) {
         self.write_bytes(&v.to_le_bytes());
     }
@@ -2418,7 +2532,7 @@ impl CanonicalHasher {
 
     fn write_precision_req(&mut self, p: &PrecisionReq) {
         self.write_u8(p.allowed_operand_quant.0);
-        self.write_u8(p.allowed_weight_fidelity.0);
+        self.write_u16(p.allowed_weight_fidelity.0);
         self.write_u8(p.allowed_accumulation.0);
         self.write_u8(u8::from(p.allow_fast_math));
         self.write_u8(p.allowed_sparsity.0);
@@ -2930,6 +3044,7 @@ impl CanonicalHasher {
                 router_weight,
                 router_bias,
                 expert_weights,
+                packed_experts,
                 shared_weights,
             } => {
                 self.write_usize(*experts);
@@ -2959,6 +3074,12 @@ impl CanonicalHasher {
                     self.write_opt_weight(ew.gate_proj.as_ref());
                     self.write_weight_ref(&ew.up_proj);
                     self.write_weight_ref(&ew.down_proj);
+                }
+                if let Some(pe) = packed_experts {
+                    self.write_u8(1);
+                    self.write_opt_weight(pe.gate_proj.as_ref());
+                    self.write_weight_ref(&pe.up_proj);
+                    self.write_weight_ref(&pe.down_proj);
                 }
                 self.write_usize(shared_weights.len());
                 for ew in shared_weights {
@@ -3009,6 +3130,8 @@ impl CanonicalHasher {
                 has_kv_len,
                 scatter_into_prefix,
                 has_scatter_pos,
+                has_mask_bias,
+                mask_dense_up_to,
             } => {
                 self.write_usize(*heads);
                 self.write_usize(*kv_heads);
@@ -3053,6 +3176,10 @@ impl CanonicalHasher {
                 if *has_scatter_pos {
                     self.write_u8(1);
                 }
+                if *has_mask_bias {
+                    self.write_u8(2);
+                    self.write_usize(*mask_dense_up_to);
+                }
             }
             OpKind::DeltaNet {
                 num_k_heads,
@@ -3081,6 +3208,38 @@ impl CanonicalHasher {
                 self.write_usize(*num_v_heads);
                 self.write_weight_ref(a_log);
                 self.write_weight_ref(dt_bias);
+            }
+            OpKind::PleGateValue => {}
+            OpKind::QsaIndexMask {
+                n_idx_heads,
+                idx_dim,
+                kpool,
+                top_k_blocks,
+                rope_dim,
+                rope_interleaved,
+                rope_theta,
+                mrope_sections,
+                eps,
+                zero_centered_k_norm,
+                k_norm_weight,
+                has_cache,
+                in_place_cache,
+                has_scatter_pos,
+            } => {
+                for &v in &[*n_idx_heads, *idx_dim, *kpool, *top_k_blocks, *rope_dim] {
+                    self.write_usize(v);
+                }
+                self.write_u8(u8::from(*rope_interleaved));
+                self.write_u32(rope_theta.to_bits());
+                for &s in mrope_sections {
+                    self.write_u32(s as u32);
+                }
+                self.write_u32(eps.to_bits());
+                self.write_u8(u8::from(*zero_centered_k_norm));
+                self.write_weight_ref(k_norm_weight);
+                self.write_u8(u8::from(*has_cache));
+                self.write_u8(u8::from(*in_place_cache));
+                self.write_u8(u8::from(*has_scatter_pos));
             }
             OpKind::TimestepEmbedding {
                 dim,

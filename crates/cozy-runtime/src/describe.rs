@@ -336,6 +336,7 @@ mod tests {
             ("_/qwen-image-2", &["generate", "generate_turbo", "image", "upscale"][..]),
             ("_/qwen3.5", &["ask", "caption", "write"][..]),
             ("_/qwen3", &["ask", "caption", "write"][..]),
+            ("_/qwen4", &["ask", "caption", "write"][..]),
         ] {
             let pkg_doc = packages
                 .iter()

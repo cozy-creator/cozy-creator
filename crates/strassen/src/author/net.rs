@@ -213,6 +213,26 @@ pub trait WeightResolver {
     fn has_slot(&self, _slot: &str) -> bool {
         true
     }
+
+    /// Read selected rows `[row_indices.len(), cols]` from a weight table into F32 on host without
+    /// staging the full table into VRAM or RAM (used by host-resident PLE tables).
+    fn load_weight_rows_f32(
+        &self,
+        slot: &str,
+        key: &str,
+        _row_indices: &[usize],
+        _cols: usize,
+    ) -> AuthorResult<Vec<f32>> {
+        Err(AuthorError::Unsupported {
+            op: "WeightResolver::load_weight_rows_f32".into(),
+            detail: format!("host row gather not implemented for '{slot}:{key}'"),
+        })
+    }
+
+    /// Optional single-element scalar F32 weight read (e.g. `per_layer_token_embd.scale`).
+    fn load_weight_scalar_f32(&self, _slot: &str, _key: &str) -> AuthorResult<Option<f32>> {
+        Ok(None)
+    }
 }
 
 /// In-memory [`WeightResolver`] of registered weight metadata.
@@ -994,7 +1014,11 @@ impl<'p> Net<'p> {
             WeightEncoding::Bf16
             | WeightEncoding::NvFp4
             | WeightEncoding::GgmlQ8_0
-            | WeightEncoding::GgmlQ4K => DType::Bf16,
+            | WeightEncoding::GgmlQ5_0
+            | WeightEncoding::GgmlQ5_1
+            | WeightEncoding::GgmlQ4K
+            | WeightEncoding::GgmlQ5K
+            | WeightEncoding::GgmlQ6K => DType::Bf16,
             WeightEncoding::F16 => DType::Fp16,
             WeightEncoding::F32 => DType::F32,
             WeightEncoding::Int8 => DType::I8,
@@ -1304,7 +1328,15 @@ impl<'p> Net<'p> {
                 op: self.scoped_op_name(name),
                 detail: "linear requires rank >= 1 input".to_owned(),
             })?;
-        let weight = self.resolve_weight_checked(weight_key, Some(&[out_features, in_features]))?;
+        let weight = if out_features == 1
+            && self
+                .weight_desc(weight_key)
+                .is_some_and(|d| d.shape == [in_features])
+        {
+            self.resolve_weight_checked(weight_key, Some(&[in_features]))?
+        } else {
+            self.resolve_weight_checked(weight_key, Some(&[out_features, in_features]))?
+        };
         let bias = bias_key
             .map(|bk| self.resolve_weight_checked(bk, Some(&[out_features])))
             .transpose()?;
@@ -1326,10 +1358,16 @@ impl<'p> Net<'p> {
                 op: self.scoped_op_name(name),
                 detail: "linear requires rank >= 1 input".to_owned(),
             })?;
-        let weight = self.resolve_weight_checked(
-            &format!("{name}.weight"),
-            Some(&[out_features, in_features]),
-        )?;
+        let w_key = format!("{name}.weight");
+        let weight = if out_features == 1
+            && self
+                .weight_desc(&w_key)
+                .is_some_and(|d| d.shape == [in_features])
+        {
+            self.resolve_weight_checked(&w_key, Some(&[in_features]))?
+        } else {
+            self.resolve_weight_checked(&w_key, Some(&[out_features, in_features]))?
+        };
         let bias = self.resolve_bias(name, out_features, bias_mode)?;
         self.push_linear(name, x, x_desc, in_features, out_features, weight, bias)
     }
@@ -1349,7 +1387,25 @@ impl<'p> Net<'p> {
         if let Some(last) = out_shape.last_mut() {
             *last = out_features;
         }
-        let out_desc = TensorDesc::new(out_shape, x_desc.dtype, x_desc.layout);
+        // Dense F32 linear weights (e.g. Qwen4 `ffn_gate_inp_shexp.weight` in GGUF) pair with
+        // `cublaslt_matmul_f32` (F32 activations), so upcast BF16/FP16 activations and downcast
+        // the linear output back to `x_desc.dtype`.
+        let cast_f32_linear = weight.encoding == WeightEncoding::F32
+            && x_desc.dtype != DType::F32
+            && bias
+                .as_ref()
+                .is_none_or(|b| b.encoding == WeightEncoding::F32);
+        let x_in = if cast_f32_linear {
+            self.cast(x, DType::F32)?
+        } else {
+            x
+        };
+        let compute_dtype = if cast_f32_linear {
+            DType::F32
+        } else {
+            x_desc.dtype
+        };
+        let out_desc = TensorDesc::new(out_shape, compute_dtype, x_desc.layout);
         let prec = self
             .precision
             .unwrap_or_else(|| PrecisionReq::for_weight_encoding(weight.encoding));
@@ -1362,13 +1418,18 @@ impl<'p> Net<'p> {
                 weight,
                 bias,
             },
-            vec![x.id],
+            vec![x_in.id],
             vec![(format!("{op_name}.out"), out_desc)],
             prec,
             &[],
             &[],
         );
-        Ok(self.wrap_val(outs[0]))
+        let y = self.wrap_val(outs[0]);
+        if cast_f32_linear {
+            self.cast(y, x_desc.dtype)
+        } else {
+            Ok(y)
+        }
     }
 
     /// Affine-less RMSNorm (`weight = None`).
@@ -4534,7 +4595,11 @@ impl<'p> Net<'p> {
             | WeightEncoding::Fp8
             | WeightEncoding::NvFp4
             | WeightEncoding::GgmlQ8_0
-            | WeightEncoding::GgmlQ4K => DType::Bf16,
+            | WeightEncoding::GgmlQ5_0
+            | WeightEncoding::GgmlQ5_1
+            | WeightEncoding::GgmlQ4K
+            | WeightEncoding::GgmlQ5K
+            | WeightEncoding::GgmlQ6K => DType::Bf16,
         };
         let mut out_shape = ids_desc.shape.clone();
         out_shape.push(embed_dim);
@@ -4745,6 +4810,8 @@ impl<'p> Net<'p> {
         mask: crate::exec::graph::AttentionMask,
         scale: Option<CanonicalF32>,
         sliding_window: Option<u32>,
+        mask_bias: Option<Value<'p>>,
+        mask_dense_up_to: usize,
         precision_override: Option<PrecisionReq>,
     ) -> AuthorResult<Value<'p>> {
         let q_desc = self.desc(q)?;
@@ -4832,6 +4899,20 @@ impl<'p> Net<'p> {
         if let Some(sp) = scatter_pos {
             inputs.push(sp.id);
         }
+        let has_mask_bias = mask_bias.is_some();
+        if let Some(mb) = mask_bias {
+            let mb_d = self.desc(mb)?;
+            if mb_d.shape.len() != 2 || mb_d.shape[0] != q_desc.shape[1] {
+                return Err(AuthorError::InvalidShape {
+                    op: op_name,
+                    detail: format!(
+                        "kv_attention mask_bias {:?} must be [{}, stride]",
+                        mb_d.shape, q_desc.shape[1]
+                    ),
+                });
+            }
+            inputs.push(mb.id);
+        }
 
         let base_prec = precision_override
             .or(self.precision)
@@ -4851,6 +4932,8 @@ impl<'p> Net<'p> {
                 has_kv_len,
                 scatter_into_prefix,
                 has_scatter_pos,
+                has_mask_bias,
+                mask_dense_up_to,
             },
             inputs,
             vec![(format!("{op_name}.out"), q_desc)],
@@ -4970,6 +5053,188 @@ impl<'p> Net<'p> {
             &[],
         );
         Ok((self.wrap_val(outs[0]), self.wrap_val(outs[1])))
+    }
+
+    /// Qwen4Exp PLE signed-sqrt dot gate applied to broadcast value:
+    /// `out[t, h, c] = value[t, c] * sigmoid(sign(s) * sqrt(max(|s|, 1e-6)))`,
+    /// where `s = dot(key[t, h], query[t, h]) / sqrt(d)`.
+    pub fn ple_gate_value(
+        &self,
+        key: Value<'p>,
+        query: Value<'p>,
+        value: Value<'p>,
+    ) -> AuthorResult<Value<'p>> {
+        let kd = self.desc(key)?;
+        let qd = self.desc(query)?;
+        let vd = self.desc(value)?;
+        let op_name = self.anon_op_name("ple_gate_value");
+        if kd.shape.len() != 3
+            || qd.shape != kd.shape
+            || vd.shape.len() != 2
+            || vd.shape[0] != kd.shape[0]
+            || vd.shape[1] != kd.shape[2]
+            || qd.dtype != kd.dtype
+            || vd.dtype != kd.dtype
+        {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!(
+                    "ple_gate_value expects [T, hc, d] key/query and [T, d] value of matching dtype, got key={:?} {} query={:?} {} value={:?} {}",
+                    kd.shape, kd.dtype, qd.shape, qd.dtype, vd.shape, vd.dtype
+                ),
+            });
+        }
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::PleGateValue,
+            vec![key.id, query.id, value.id],
+            vec![(format!("{op_name}.out"), kd)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// Qwen4Exp QSA sparse lightning-indexer cache update + top-k additive mask builder.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qsa_index_mask(
+        &self,
+        name: &str,
+        idx_q: Value<'p>,
+        idx_k_raw: Value<'p>,
+        pos_ids: Value<'p>,
+        prefix_len: Option<Value<'p>>,
+        valid_q_len: Value<'p>,
+        key_cache: Option<Value<'p>>,
+        pooled_keys: Option<Value<'p>>,
+        scatter_pos: Option<Value<'p>>,
+        k_norm_key: &str,
+        n_idx_heads: usize,
+        idx_dim: usize,
+        kpool: usize,
+        top_k_blocks: usize,
+        rope_dim: usize,
+        rope_interleaved: bool,
+        rope_theta: f32,
+        mrope_sections: [i32; 4],
+        eps: f32,
+        zero_centered_k_norm: bool,
+        in_place_cache: bool,
+        mask_dtype: DType,
+    ) -> AuthorResult<(Value<'p>, Option<(Value<'p>, Value<'p>)>)> {
+        let iq_d = self.desc(idx_q)?;
+        let ik_d = self.desc(idx_k_raw)?;
+        let op_name = self.scoped_op_name(name);
+        let seq_q = if iq_d.shape.len() == 4 && iq_d.shape[0] == 1 {
+            if iq_d.shape[2] != n_idx_heads || iq_d.shape[3] != idx_dim {
+                return Err(AuthorError::InvalidShape {
+                    op: op_name,
+                    detail: format!(
+                        "qsa_index_mask idx_q {:?} disagrees with ({n_idx_heads}, {idx_dim})",
+                        iq_d.shape
+                    ),
+                });
+            }
+            iq_d.shape[1]
+        } else if iq_d.shape.len() == 3 {
+            if iq_d.shape[1] != n_idx_heads || iq_d.shape[2] != idx_dim {
+                return Err(AuthorError::InvalidShape {
+                    op: op_name,
+                    detail: format!(
+                        "qsa_index_mask idx_q {:?} disagrees with ({n_idx_heads}, {idx_dim})",
+                        iq_d.shape
+                    ),
+                });
+            }
+            iq_d.shape[0]
+        } else {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!("qsa_index_mask idx_q must be 3D or 4D, got {:?}", iq_d.shape),
+            });
+        };
+        if ik_d.shape != [seq_q, idx_dim] || ik_d.dtype != iq_d.dtype {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!(
+                    "qsa_index_mask idx_k_raw {:?} {} incompatible with idx_q",
+                    ik_d.shape, ik_d.dtype
+                ),
+            });
+        }
+        let k_norm_weight = self.resolve_weight_checked(k_norm_key, Some(&[idx_dim]))?;
+        let has_cache = key_cache.is_some() && pooled_keys.is_some();
+        let has_scatter_pos = scatter_pos.is_some();
+        let mut inputs = vec![idx_q.id, idx_k_raw.id, pos_ids.id];
+        let (out_descs, returns_cache_outs) = if has_cache {
+            let pl = prefix_len.ok_or_else(|| AuthorError::InvalidOp {
+                op: op_name.clone(),
+                detail: "stateful qsa_index_mask requires prefix_len".into(),
+            })?;
+            let kc = key_cache.expect("checked");
+            let pk = pooled_keys.expect("checked");
+            let kc_d = self.desc(kc)?;
+            let pk_d = self.desc(pk)?;
+            inputs.push(pl.id);
+            inputs.push(valid_q_len.id);
+            inputs.push(kc.id);
+            inputs.push(pk.id);
+            if let Some(sp) = scatter_pos {
+                inputs.push(sp.id);
+            }
+            let mask_desc = TensorDesc::contiguous(vec![seq_q, kc_d.shape[0]], mask_dtype);
+            if in_place_cache {
+                (vec![(format!("{op_name}.mask"), mask_desc)], false)
+            } else {
+                (
+                    vec![
+                        (format!("{op_name}.mask"), mask_desc),
+                        (format!("{op_name}.key_cache"), kc_d),
+                        (format!("{op_name}.pooled_keys"), pk_d),
+                    ],
+                    true,
+                )
+            }
+        } else {
+            inputs.push(valid_q_len.id);
+            let mask_desc = TensorDesc::contiguous(vec![seq_q, seq_q], mask_dtype);
+            (vec![(format!("{op_name}.mask"), mask_desc)], false)
+        };
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let outs = self.sink.push_op(
+            op_name,
+            OpKind::QsaIndexMask {
+                n_idx_heads,
+                idx_dim,
+                kpool,
+                top_k_blocks,
+                rope_dim,
+                rope_interleaved,
+                rope_theta: CanonicalF32::new(rope_theta),
+                mrope_sections,
+                eps: CanonicalF32::new(eps),
+                zero_centered_k_norm,
+                k_norm_weight,
+                has_cache,
+                in_place_cache,
+                has_scatter_pos,
+            },
+            inputs,
+            out_descs,
+            prec,
+            &[],
+            &[],
+        );
+        if returns_cache_outs {
+            Ok((
+                self.wrap_val(outs[0]),
+                Some((self.wrap_val(outs[1]), self.wrap_val(outs[2]))),
+            ))
+        } else {
+            Ok((self.wrap_val(outs[0]), None))
+        }
     }
 
     /// Sinusoidal timestep embedding (`review-5400-delta` §4 #10, spec §1 `TimeEmbed::FLUX`).
@@ -5107,11 +5372,39 @@ impl<'p> Net<'p> {
                 down_proj,
             })
         };
-        let mut expert_weights = Vec::with_capacity(m.experts);
-        for e in 0..m.experts {
-            let prefix = format!("{}.{e}", m.keys.expert_prefix);
-            expert_weights.push(resolve_expert(&prefix)?);
-        }
+        let (expert_weights, packed_experts) = if m.keys.packed_experts {
+            let gate_proj = if needs_gate {
+                Some(scoped.resolve_weight_checked(
+                    &format!("{}.weight", m.keys.gate_proj),
+                    Some(&[m.experts, m.hidden, in_features]),
+                )?)
+            } else {
+                None
+            };
+            let up_proj = scoped.resolve_weight_checked(
+                &format!("{}.weight", m.keys.up_proj),
+                Some(&[m.experts, m.hidden, in_features]),
+            )?;
+            let down_proj = scoped.resolve_weight_checked(
+                &format!("{}.weight", m.keys.down_proj),
+                Some(&[m.experts, in_features, m.hidden]),
+            )?;
+            (
+                Vec::new(),
+                Some(MoeExpertWeights {
+                    gate_proj,
+                    up_proj,
+                    down_proj,
+                }),
+            )
+        } else {
+            let mut ew = Vec::with_capacity(m.experts);
+            for e in 0..m.experts {
+                let prefix = format!("{}.{e}", m.keys.expert_prefix);
+                ew.push(resolve_expert(&prefix)?);
+            }
+            (ew, None)
+        };
         let mut shared_weights = Vec::with_capacity(m.shared);
         let shared_base = m.keys.shared_prefix.as_deref().unwrap_or("shared_experts");
         for s in 0..m.shared {
@@ -5124,9 +5417,10 @@ impl<'p> Net<'p> {
             };
             shared_weights.push(resolve_expert(&prefix)?);
         }
-        let primary_enc = expert_weights
-            .first()
+        let primary_enc = packed_experts
+            .as_ref()
             .map(|e| e.up_proj.encoding)
+            .or_else(|| expert_weights.first().map(|e| e.up_proj.encoding))
             .unwrap_or(router_weight.encoding);
         let prec = self
             .precision
@@ -5144,6 +5438,7 @@ impl<'p> Net<'p> {
                 router_weight,
                 router_bias,
                 expert_weights,
+                packed_experts,
                 shared_weights,
             },
             vec![x.id],
