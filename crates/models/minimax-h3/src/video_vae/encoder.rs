@@ -8,10 +8,14 @@ use serde::{Deserialize, Serialize};
 use strassen::author::BiasMode;
 use strassen::prelude::*;
 
+use strassen_media::tiling::{
+    CausalTemporalEncodePlan as TemporalEncodePlan, LatentStats, TileGridPlan, concat_axis_f32,
+    round_trip_f16_slice, sample_posterior_f32, slice_axis_f32, stitch_tiles_f32,
+};
+
 use crate::video_vae::tiling::{
     CLIP_LENGTH, CONDITION_POSTERIOR_SEED, DEFAULT_LATENT_CHANNELS, H3_VIDEO_LATENTS_MEAN,
-    H3_VIDEO_LATENTS_STD, LatentStats, MIN_OVERLAP, TILE_SIZE, TemporalEncodePlan, TileGridPlan,
-    concat_axis_f32, round_trip_f16_slice, sample_posterior_f32, slice_axis_f32, stitch_tiles_f32,
+    H3_VIDEO_LATENTS_STD, MIN_OVERLAP, TILE_SIZE,
 };
 use crate::{MinimaxH3Error, Result};
 
@@ -103,7 +107,7 @@ impl H3VaeEncoderConfig {
     }
 
     pub fn latent_stats(&self) -> Result<LatentStats> {
-        LatentStats::new(self.latents_mean.clone(), self.latents_std.clone())
+        LatentStats::new(self.latents_mean.clone(), self.latents_std.clone()).map_err(Into::into)
     }
 }
 

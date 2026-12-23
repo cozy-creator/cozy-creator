@@ -28,9 +28,10 @@ pub use tiling::{
     TEMPORAL_WINDOW_TOKENS, TILE_SIZE, TOKEN_DROP, TOKEN_OVERLAP, TOKENS_CHUNK_SIZE,
     TemporalDecodePlan, TemporalEncodePlan, TemporalWindow, TileGridPlan, TilePlan, blend_f32,
     concat_axis_f32, denormalize_bf16_ncthw_bytes_to_rgb8_frames, denormalize_ncthw_to_rgb8_frames,
-    f16_bits_to_f32, f32_to_f16_bits, linear_blend_weights, normalize_rgb8_frames_to_ncthw,
-    round_trip_f16_f32, round_trip_f16_slice, sample_posterior_f32, slice_axis_f32, split_tiles,
-    split_tiles_with, stitch_tiles_f32,
+    f16_bits_to_f32, f32_to_f16_bits, h3_video_latent_stats, linear_blend_weights,
+    normalize_rgb8_frames_to_ncthw, round_trip_f16_f32, round_trip_f16_slice,
+    sample_posterior_f32, slice_axis_f32, split_tiles, split_tiles_with,
+    stitch_batched_tiles_16bit_to_ncthw_f32, stitch_tiles_f32,
 };
 
 use crate::{MinimaxH3Error, Result};
@@ -120,5 +121,48 @@ mod tests {
             .map(|w| (w.key.clone(), w.shape.as_slice().to_vec()))
             .collect();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn lifted_strassen_media_f16_and_posterior_match_fixture_bit_exact() {
+        for bits in 0..=u16::MAX {
+            let a = strassen_media::tiling::f16_bits_to_f32(bits);
+            let b = strassen_components::fixture::f16_bits_to_f32(bits);
+            assert_eq!(a.to_bits(), b.to_bits(), "f16_bits_to_f32 mismatch at 0x{bits:04x}");
+        }
+        for v in [
+            0.0_f32,
+            -0.0,
+            1.0,
+            -1.0,
+            0.5,
+            65504.0,
+            65520.0,
+            1e-7,
+            6.103_515_6e-5,
+            3.051_757_8e-5,
+            -0.123_456_79,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ] {
+            let a = strassen_media::tiling::f32_to_f16_bits(v);
+            let b = strassen_components::fixture::f32_to_f16_bits(v);
+            assert_eq!(a, b, "f32_to_f16_bits mismatch at {v:?}");
+        }
+
+        let moments: Vec<f32> = (0..2 * 4 * 5).map(|i| (i as f32) * 0.11 - 2.0).collect();
+        let lifted = sample_posterior_f32(&moments, 1, 4, 5, CONDITION_POSTERIOR_SEED).unwrap();
+        let mut rng = tiling::DeterministicNormalRng::new(CONDITION_POSTERIOR_SEED);
+        let plane = 4 * 5;
+        for i in 0..plane {
+            let expected =
+                moments[i] + (0.5 * moments[plane + i].clamp(-30.0, 20.0)).exp() * rng.next_f32();
+            assert_eq!(lifted[i].to_bits(), expected.to_bits(), "posterior mismatch at {i}");
+        }
+
+        let rgb = vec![12u8, 128, 240, 255, 0, 64];
+        let ncthw = normalize_rgb8_frames_to_ncthw(&rgb, 1, 1, 2).unwrap();
+        assert_eq!(denormalize_ncthw_to_rgb8_frames(&ncthw, 1, 1, 2).unwrap(), rgb);
     }
 }
