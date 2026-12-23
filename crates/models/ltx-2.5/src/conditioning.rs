@@ -158,11 +158,6 @@ pub fn read_ic_lora_metadata_from_safetensors(bytes: &[u8]) -> Ltx25IcLoraMetada
 /// `Component`'s config JSON.
 pub fn read_ic_lora_metadata_from_component(component: &Component) -> Ltx25IcLoraMetadata {
     let mut meta = Ltx25IcLoraMetadata::default();
-    let Ok(cfg) =
-        serde_json::from_slice::<serde_json::Value>(&tensorfs::format::config_json(&component.config))
-    else {
-        return meta;
-    };
     let search_obj = |obj: &serde_json::Map<String, serde_json::Value>, m: &mut Ltx25IcLoraMetadata| {
         if let Some(v) = obj
             .get("reference_downscale_factor")
@@ -177,11 +172,13 @@ pub fn read_ic_lora_metadata_from_component(component: &Component) -> Ltx25IcLor
             m.reference_temporal_scale_factor = v;
         }
     };
-    if let Some(obj) = cfg.as_object() {
-        search_obj(obj, &mut meta);
-        if let Some(sub) = obj.get("__metadata__").and_then(serde_json::Value::as_object) {
-            search_obj(sub, &mut meta);
-        }
+    search_obj(&component.config, &mut meta);
+    if let Some(sub) = component
+        .config
+        .get("__metadata__")
+        .and_then(serde_json::Value::as_object)
+    {
+        search_obj(sub, &mut meta);
     }
     meta
 }

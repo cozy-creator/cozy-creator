@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use serde::de::{self, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, DeserializeOwned, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// A metadata or scheme param value: no null, integers only.
@@ -145,3 +145,120 @@ pub type ConfigValue = serde_json::Value;
 
 /// A structured config: `config.json` as parsed JSON, never a file.
 pub type Config = serde_json::Map<String, ConfigValue>;
+
+/// Borrowing deserializer over a parsed [`Config`] map with full JSON-object semantics
+/// (`Option<T>` and newtype wrappers behave identically to deserializing `Value::Object`).
+struct ConfigMapDeserializer<'de>(&'de Config);
+
+impl<'de> Deserializer<'de> for ConfigMapDeserializer<'de> {
+    type Error = serde_json::Error;
+
+    fn deserialize_any<V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.0.deserialize_any(visitor)
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        visitor.visit_some(self)
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.0.deserialize_enum(name, variants, visitor)
+    }
+
+    fn deserialize_ignored_any<V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.0.deserialize_ignored_any(visitor)
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf unit unit_struct seq tuple tuple_struct map struct identifier
+    }
+}
+
+/// Deserialize a parsed [`Config`] map directly into `T`, without serializing to JSON text via
+/// [`super::config_json`] and reparsing.
+pub fn deserialize_config<T: DeserializeOwned>(
+    config: &Config,
+) -> Result<T, serde_json::Error> {
+    T::deserialize(ConfigMapDeserializer(config))
+}
+
+/// Wrap a parsed [`Config`] map as a [`ConfigValue::Object`] without JSON text round-tripping.
+pub fn config_value(config: &Config) -> ConfigValue {
+    ConfigValue::Object(config.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::config_json;
+
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct SampleConfig {
+        dim: usize,
+        eps: f64,
+        flag: bool,
+        name: String,
+    }
+
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct WrappedConfig(SampleConfig);
+
+    #[test]
+    fn deserialize_config_and_config_value_match_json_without_roundtrip() {
+        let mut cfg = Config::new();
+        cfg.insert("dim".into(), serde_json::json!(3072));
+        cfg.insert("eps".into(), serde_json::json!(1e-6));
+        cfg.insert("flag".into(), serde_json::json!(true));
+        cfg.insert("name".into(), serde_json::json!("demo"));
+
+        let legacy: ConfigValue = serde_json::from_slice(&config_json(&cfg)).unwrap();
+        assert_eq!(config_value(&cfg), legacy);
+        assert_eq!(deserialize_config::<ConfigValue>(&cfg).unwrap(), legacy);
+
+        let expected = SampleConfig {
+            dim: 3072,
+            eps: 1e-6,
+            flag: true,
+            name: "demo".into(),
+        };
+        assert_eq!(deserialize_config::<SampleConfig>(&cfg).unwrap(), expected);
+        assert_eq!(
+            deserialize_config::<Option<SampleConfig>>(&cfg).unwrap(),
+            Some(expected)
+        );
+        assert_eq!(
+            deserialize_config::<WrappedConfig>(&cfg).unwrap().0.dim,
+            3072
+        );
+
+        #[derive(Debug, Deserialize)]
+        struct MissingRequired {
+            #[allow(dead_code)]
+            absent_field: usize,
+        }
+        assert!(deserialize_config::<MissingRequired>(&cfg).is_err());
+    }
+}

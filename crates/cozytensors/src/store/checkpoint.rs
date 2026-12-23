@@ -7,15 +7,106 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use super::{fail, file as file_layout, folder, invalid, Error, ReadOnlyStore, Result};
 use crate::direct::read_file_exact_at;
+use crate::exec_layout::ExecLayout;
 use crate::format::{
     self, decode, is_header, Body, Component, Header, Location, ObjectRef, PartBytes, Pipeline,
     TableIndex, Tensor, Value as FormatValue, CHUNKS_DIR, TABLE_INDEX_PATH,
 };
 use crate::sha256::{hex as sha256_hex, Sha256};
+
+/// Cached single-pass validated metadata for one [`Component`] in an opened [`Checkpoint`]
+/// (`tfs-323`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedComponentMeta {
+    /// Dominant canonical [`ExecLayout`] across all tensors in this component.
+    ///
+    /// Priority matches Cozy runtime lane selection:
+    /// `SvdqNvfp4 > Nvfp4 > W4a8ConvRot > Fp8Rowwise > Fp8Tensorwise > Int8ConvRot > Ggml(_)
+    /// > Plain(F8) > Plain(I8) > Plain(F16) > Plain(BF16) > Plain(F32) > Plain(other)`.
+    pub dominant_layout: ExecLayout,
+    /// Total stored byte length across every tensor payload/part in this component.
+    pub stored_bytes: u64,
+    /// Number of tensors in this component.
+    pub tensor_count: usize,
+    /// Validated canonical [`ExecLayout`] per tensor in exact `component.tensors` order.
+    pub tensor_layouts: Vec<ExecLayout>,
+}
+
+/// Cached single-pass canonical validation summary across every component of an opened
+/// [`Checkpoint`] (`tfs-323`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedCheckpointMeta {
+    /// Per-component validated metadata keyed by component name.
+    pub components: BTreeMap<String, ValidatedComponentMeta>,
+    /// Sum of [`ValidatedComponentMeta::stored_bytes`] across all components.
+    pub total_stored_bytes: u64,
+}
+
+fn dominant_layout_rank(layout: &ExecLayout) -> u8 {
+    match layout {
+        ExecLayout::SvdqNvfp4 => 12,
+        ExecLayout::Nvfp4 => 11,
+        ExecLayout::W4a8ConvRot => 10,
+        ExecLayout::Fp8Rowwise => 9,
+        ExecLayout::Fp8Tensorwise => 8,
+        ExecLayout::Int8ConvRot => 7,
+        ExecLayout::Ggml(_) => 6,
+        ExecLayout::Plain(format::Dtype::F8_E4M3 | format::Dtype::F8_E5M2) => 5,
+        ExecLayout::Plain(format::Dtype::I8) => 4,
+        ExecLayout::Plain(format::Dtype::F16) => 3,
+        ExecLayout::Plain(format::Dtype::BF16) => 2,
+        ExecLayout::Plain(format::Dtype::F32) => 1,
+        ExecLayout::Plain(_) => 0,
+    }
+}
+
+impl ValidatedCheckpointMeta {
+    fn build(header: &Header) -> format::Result<Self> {
+        let mut components = BTreeMap::new();
+        let mut total_stored_bytes = 0u64;
+        for comp in header.components() {
+            let mut tensor_layouts = Vec::with_capacity(comp.tensors.len());
+            let mut stored_bytes = 0u64;
+            let mut best: Option<(u8, ExecLayout)> = None;
+            for tensor in &comp.tensors {
+                let layout = ExecLayout::validate_canonical(tensor)?;
+                let rank = dominant_layout_rank(&layout);
+                if best.as_ref().is_none_or(|(best_rank, _)| rank > *best_rank) {
+                    best = Some((rank, layout.clone()));
+                }
+                let bytes = match &tensor.body {
+                    Body::Data(loc) => loc.length,
+                    Body::Encoded { parts, .. } => parts
+                        .iter()
+                        .fold(0u64, |acc, part| acc.saturating_add(part.length)),
+                };
+                stored_bytes = stored_bytes.saturating_add(bytes);
+                tensor_layouts.push(layout);
+            }
+            let dominant_layout = best
+                .map(|(_, layout)| layout)
+                .unwrap_or(ExecLayout::Plain(format::Dtype::BF16));
+            total_stored_bytes = total_stored_bytes.saturating_add(stored_bytes);
+            components.insert(
+                comp.name.clone(),
+                ValidatedComponentMeta {
+                    dominant_layout,
+                    stored_bytes,
+                    tensor_count: comp.tensors.len(),
+                    tensor_layouts,
+                },
+            );
+        }
+        Ok(Self {
+            components,
+            total_stored_bytes,
+        })
+    }
+}
 
 /// Fetches missing components or objects for a read-only [`Checkpoint`] on demand when a local
 /// read hits [`Error::Absent`].
@@ -109,6 +200,9 @@ pub struct Checkpoint {
     header: Arc<Header>,
     repo_files: Arc<BTreeMap<String, ObjectRef>>,
     fetcher: Option<FetcherSlot>,
+    /// Single-pass canonical [`ExecLayout`] validation + per-component dominant layout and stored
+    /// byte totals, cached once across this handle and all clones (`tfs-323`).
+    validated: Arc<OnceLock<format::Result<ValidatedCheckpointMeta>>>,
 }
 
 impl Checkpoint {
@@ -124,11 +218,19 @@ impl Checkpoint {
             header: Arc::new(header),
             repo_files: Arc::new(repo_files),
             fetcher: None,
+            validated: Arc::new(OnceLock::new()),
         }
     }
 
     pub(crate) fn from_memory(store: ReadOnlyStore, id: ObjectRef, header: Header, own: BTreeMap<String, Arc<[u8]>>) -> Self {
-        Self { backing: Backing::Memory { store, own: Arc::new(own) }, id, header: Arc::new(header), repo_files: Arc::new(BTreeMap::new()), fetcher: None }
+        Self {
+            backing: Backing::Memory { store, own: Arc::new(own) },
+            id,
+            header: Arc::new(header),
+            repo_files: Arc::new(BTreeMap::new()),
+            fetcher: None,
+            validated: Arc::new(OnceLock::new()),
+        }
     }
 
     /// Consume this validated checkpoint handle and return its parsed `(id, header, repo_files)`.
@@ -175,8 +277,7 @@ impl Checkpoint {
                 ),
             ));
         }
-        crate::ExecLayout::validate_header(&parsed)?;
-        Ok(Self {
+        let ck = Self {
             backing: Backing::Folder {
                 dir: folder_dir,
                 cache,
@@ -185,7 +286,10 @@ impl Checkpoint {
             header: Arc::new(parsed),
             repo_files: Arc::new(BTreeMap::new()),
             fetcher: None,
-        })
+            validated: Arc::new(OnceLock::new()),
+        };
+        ck.validate_canonical()?;
+        Ok(ck)
     }
 
     /// Open a complete portable `.cozytensors` file (spec §11) directly read-only without copying
@@ -202,12 +306,11 @@ impl Checkpoint {
                 ),
             ));
         }
-        crate::ExecLayout::validate_header(&parsed)?;
         let mut offsets = BTreeMap::new();
         for (start, obj) in entries {
             offsets.entry(obj.sha256).or_insert((start, obj.length));
         }
-        Ok(Self {
+        let ck = Self {
             backing: Backing::PortableFile {
                 path: path.to_path_buf(),
                 offsets: Arc::new(offsets),
@@ -216,7 +319,10 @@ impl Checkpoint {
             header: Arc::new(parsed),
             repo_files: Arc::new(BTreeMap::new()),
             fetcher: None,
-        })
+            validated: Arc::new(OnceLock::new()),
+        };
+        ck.validate_canonical()?;
+        Ok(ck)
     }
 
     pub fn id(&self) -> &ObjectRef {
@@ -251,13 +357,48 @@ impl Checkpoint {
         &self.repo_files
     }
 
-    /// Strictly validate every tensor in this checkpoint against [`crate::ExecLayout::validate_header`].
+    /// Strictly validate every tensor in this checkpoint against [`crate::ExecLayout::validate_canonical`]
+    /// at most once per opened checkpoint (and all clones), caching per-component dominant layouts
+    /// and stored byte totals in a [`OnceLock`] (`tfs-315`, `tfs-316`, `tfs-323`).
     ///
     /// Loudly refuses non-canonical wire encodings (such as ComfyUI NVFP4 `high_first` /
-    /// `cublas_128x4` or reciprocal `divide`) on open before binding to GPU kernels (`tfs-315`, `tfs-316`).
+    /// `cublas_128x4` or reciprocal `divide`) on open before binding to GPU kernels.
     pub fn validate_canonical(&self) -> Result<()> {
-        crate::ExecLayout::validate_header(&self.header)?;
-        Ok(())
+        self.validated_meta().map(|_| ())
+    }
+
+    /// Return the single-pass cached [`ValidatedCheckpointMeta`] for this checkpoint, scanning all
+    /// tensors at most once across this handle and all clones (`tfs-323`).
+    pub fn validated_meta(&self) -> Result<&ValidatedCheckpointMeta> {
+        let cached = self
+            .validated
+            .get_or_init(|| ValidatedCheckpointMeta::build(&self.header));
+        match cached {
+            Ok(meta) => Ok(meta),
+            Err(err) => Err(err.clone().into()),
+        }
+    }
+
+    /// Return the single-pass cached [`ValidatedComponentMeta`] for `component` (`tfs-323`).
+    pub fn component_meta(&self, component: &str) -> Result<&ValidatedComponentMeta> {
+        let meta = self.validated_meta()?;
+        meta.components
+            .get(component)
+            .ok_or_else(|| format::Error::Invalid(format!("no component {component:?}")).into())
+    }
+
+    /// Return the single-pass cached canonical [`ExecLayout`] for `(component, key)` in O(1)
+    /// after open-time validation (`tfs-323`).
+    pub fn tensor_layout(&self, component: &str, key: &str) -> Result<&ExecLayout> {
+        let meta = self.validated_meta()?;
+        let (_, ti) = self
+            .header
+            .position(component, key)
+            .ok_or_else(|| format::Error::Invalid(format!("no tensor {component}/{key}")))?;
+        meta.components
+            .get(component)
+            .and_then(|c| c.tensor_layouts.get(ti))
+            .ok_or_else(|| format::Error::Invalid(format!("no tensor {component}/{key}")).into())
     }
 
     /// Resolve the on-disk path of chunk `index` (for `Store` and `Folder` backings).
@@ -1202,6 +1343,156 @@ mod tests {
         for ck in [ro.checkpoint_unvalidated(&hdr_ref).unwrap(), ro.at_checkpoint_unvalidated(&tree_ref).unwrap(), ro.checkpoint_by_digest_unvalidated(&hdr_ref.sha256).unwrap(), ro.checkpoint_by_digest_unvalidated(&tree_ref.sha256).unwrap(), ro.view_unvalidated(&hdr_bytes, &[]).unwrap()] {
             assert_eq!(ck.read("model", "mx.weight").unwrap().len(), 2 * 32 * 4);
             assert!(ck.validate_canonical().unwrap_err().to_string().contains("ggml.q4_0"));
+            assert!(ck.validate_canonical().unwrap_err().to_string().contains("ggml.q4_0"));
         }
+    }
+
+    #[test]
+    fn validated_meta_caches_dominant_layout_and_stored_bytes_once_across_clones() {
+        use crate::format::{Encoding, GlobalScale, NibbleOrder, Part, ScaleLayout};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store_root = dir.path().join("meta-store");
+        std::fs::create_dir_all(&store_root).unwrap();
+        std::fs::write(store_root.join("format"), format!("{STORE_FORMAT_STR}\n")).unwrap();
+
+        let chunk = vec![0u8; 32 * 1024];
+        let chunk_ref = write_blob(&store_root, &chunk);
+
+        let dit = Component {
+            name: "transformer".into(),
+            class: ClassRef::new("cozy", "1", "ToyDit"),
+            config: Config::new(),
+            tensors: vec![
+                Tensor {
+                    key: "norm.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![64],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: 0,
+                        length: 128,
+                    }),
+                },
+                Tensor {
+                    key: "attn.to_q.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![64, 64],
+                    body: Body::Encoded {
+                        encoding: Encoding::int8_convrot(16),
+                        parts: vec![
+                            Part {
+                                role: "weight".into(),
+                                dtype: Dtype::I8,
+                                shape: vec![64, 64],
+                                chunk: 0,
+                                offset: 4096,
+                                length: 4096,
+                            },
+                            Part {
+                                role: "scale".into(),
+                                dtype: Dtype::F32,
+                                shape: vec![64],
+                                chunk: 0,
+                                offset: 8192,
+                                length: 256,
+                            },
+                        ],
+                    },
+                },
+                Tensor {
+                    key: "ff.proj.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![64, 64],
+                    body: Body::Encoded {
+                        encoding: Encoding::nvfp4(
+                            GlobalScale::Multiply,
+                            NibbleOrder::LowFirst,
+                            ScaleLayout::RowMajor,
+                        ),
+                        parts: vec![
+                            Part {
+                                role: "weight".into(),
+                                dtype: Dtype::F4,
+                                shape: vec![64, 64],
+                                chunk: 0,
+                                offset: 12288,
+                                length: 2048,
+                            },
+                            Part {
+                                role: "scale".into(),
+                                dtype: Dtype::F8_E4M3,
+                                shape: vec![64, 4],
+                                chunk: 0,
+                                offset: 16384,
+                                length: 256,
+                            },
+                            Part {
+                                role: "scale_2".into(),
+                                dtype: Dtype::F32,
+                                shape: vec![1],
+                                chunk: 0,
+                                offset: 20480,
+                                length: 4,
+                            },
+                        ],
+                    },
+                },
+            ],
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let audio = Component {
+            name: "audio_vae".into(),
+            class: ClassRef::new("cozy", "1", "ToyAudio"),
+            config: Config::new(),
+            tensors: vec![Tensor {
+                key: "conv.weight".into(),
+                dtype: Dtype::F32,
+                shape: vec![8],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: 24576,
+                    length: 32,
+                }),
+            }],
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let header = Header::new(vec![chunk_ref], None, vec![dit, audio], Metadata::new()).unwrap();
+        let hdr_ref = write_blob(&store_root, &header.to_cbor().unwrap());
+
+        let ro = ReadOnlyStore::open(&store_root).unwrap();
+        let ck = ro.checkpoint(&hdr_ref).unwrap();
+        let ck_clone = ck.clone();
+
+        let meta1 = ck.validated_meta().unwrap();
+        let meta2 = ck_clone.validated_meta().unwrap();
+        assert!(
+            std::ptr::eq(meta1, meta2),
+            "cloned Checkpoint must share the same OnceLock-cached ValidatedCheckpointMeta"
+        );
+
+        let dit_meta = ck.component_meta("transformer").unwrap();
+        assert_eq!(dit_meta.dominant_layout, ExecLayout::Nvfp4);
+        assert_eq!(dit_meta.tensor_count, 3);
+        assert_eq!(dit_meta.stored_bytes, 128 + 4096 + 256 + 2048 + 256 + 4);
+        assert_eq!(
+            ck.tensor_layout("transformer", "norm.weight").unwrap(),
+            &ExecLayout::Plain(Dtype::BF16)
+        );
+        assert_eq!(
+            ck.tensor_layout("transformer", "attn.to_q.weight").unwrap(),
+            &ExecLayout::Int8ConvRot
+        );
+        assert_eq!(
+            ck.tensor_layout("transformer", "ff.proj.weight").unwrap(),
+            &ExecLayout::Nvfp4
+        );
+
+        let audio_meta = ck.component_meta("audio_vae").unwrap();
+        assert_eq!(audio_meta.dominant_layout, ExecLayout::Plain(Dtype::F32));
+        assert_eq!(audio_meta.stored_bytes, 32);
+        assert_eq!(meta1.total_stored_bytes, dit_meta.stored_bytes + 32);
     }
 }

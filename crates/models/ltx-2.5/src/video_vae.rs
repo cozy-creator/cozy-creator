@@ -690,9 +690,9 @@ impl Ltx25VideoVaeConfig {
     /// components still produce the exact 170-tensor LTX-2.5 geometry).
     pub fn from_component(component: &Component) -> Result<Self> {
         let mut cfg = Self::ltx25();
-        let json: serde_json::Value =
-            serde_json::from_slice(&tensorfs::format::config_json(&component.config))
-                .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+        let json: serde_json::Value = component
+            .config_as()
+            .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
 
         let get_usize = |k: &str| json.get(k).and_then(serde_json::Value::as_u64).map(|v| v as usize);
         let get_f32 = |k: &str| json.get(k).and_then(serde_json::Value::as_f64).map(|v| v as f32);
@@ -739,9 +739,11 @@ impl Ltx25VideoVaeConfig {
             let mut dec_conv_in_out: Option<usize> = None;
 
             for t in &component.tensors {
-                if t.key == "latents_mean" && t.shape.len() == 1 {
+                let key = strassen::weights::canonical_component_tensor_key(component, &t.key);
+                let key = key.as_ref();
+                if key == "latents_mean" && t.shape.len() == 1 {
                     cfg.latent_channels = t.shape[0] as usize;
-                } else if t.key == "encoder.conv_in.conv.weight" && t.shape.len() == 5 {
+                } else if key == "encoder.conv_in.conv.weight" && t.shape.len() == 5 {
                     cfg.latent_channels = t.shape[0] as usize;
                     let patched = t.shape[1] as usize;
                     if patched.is_multiple_of(cfg.in_channels) {
@@ -751,9 +753,9 @@ impl Ltx25VideoVaeConfig {
                             cfg.patch_size = p;
                         }
                     }
-                } else if t.key == "decoder.conv_in.conv.weight" && t.shape.len() == 5 {
+                } else if key == "decoder.conv_in.conv.weight" && t.shape.len() == 5 {
                     dec_conv_in_out = Some(t.shape[0] as usize);
-                } else if let Some(rest) = t.key.strip_prefix("encoder.down_blocks.") {
+                } else if let Some(rest) = key.strip_prefix("encoder.down_blocks.") {
                     if let Some((idx_s, tail)) = rest.split_once('.')
                         && let Ok(idx) = idx_s.parse::<usize>()
                     {
@@ -770,14 +772,14 @@ impl Ltx25VideoVaeConfig {
                             enc_ds_conv_out.insert(idx, t.shape[0] as usize);
                         }
                     }
-                } else if let Some(rest) = t.key.strip_prefix("encoder.mid_block.resnets.") {
+                } else if let Some(rest) = key.strip_prefix("encoder.mid_block.resnets.") {
                     if let Some((r_idx_s, r_name)) = rest.split_once('.')
                         && let Ok(r_idx) = r_idx_s.parse::<usize>()
                         && r_name == "conv1.conv.weight"
                     {
                         enc_mid_res_count = enc_mid_res_count.max(r_idx + 1);
                     }
-                } else if let Some(rest) = t.key.strip_prefix("decoder.up_blocks.") {
+                } else if let Some(rest) = key.strip_prefix("decoder.up_blocks.") {
                     if let Some((idx_s, tail)) = rest.split_once('.')
                         && let Ok(idx) = idx_s.parse::<usize>()
                     {
@@ -794,7 +796,7 @@ impl Ltx25VideoVaeConfig {
                             dec_us_conv_shape.insert(idx, (t.shape[0] as usize, t.shape[1] as usize));
                         }
                     }
-                } else if let Some(rest) = t.key.strip_prefix("decoder.mid_block.resnets.")
+                } else if let Some(rest) = key.strip_prefix("decoder.mid_block.resnets.")
                     && let Some((r_idx_s, r_name)) = rest.split_once('.')
                     && let Ok(r_idx) = r_idx_s.parse::<usize>()
                     && r_name == "conv1.conv.weight"
@@ -812,7 +814,10 @@ impl Ltx25VideoVaeConfig {
                 let enc_mid_ch = component
                     .tensors
                     .iter()
-                    .find(|t| t.key == "encoder.mid_block.resnets.0.conv1.conv.weight")
+                    .find(|t| {
+                        strassen::weights::canonical_component_tensor_key(component, &t.key)
+                            == "encoder.mid_block.resnets.0.conv1.conv.weight"
+                    })
                     .and_then(|t| t.shape.first().copied())
                     .map(|v| v as usize)
                     .unwrap_or(1024);
@@ -998,7 +1003,12 @@ impl Ltx25VideoVaeConfig {
 
 /// Returns `true` if `component` looks like an LTX-2.5 `AutoencoderKLLTX2Video` checkpoint component.
 pub fn looks_like_ltx25_video_vae_component(component: &Component) -> bool {
-    let has = |k: &str| component.tensors.iter().any(|t| t.key == k);
+    let has = |k: &str| {
+        component
+            .tensors
+            .iter()
+            .any(|t| strassen::weights::canonical_component_tensor_key(component, &t.key) == k)
+    };
     has("latents_mean")
         && has("latents_std")
         && has("encoder.conv_in.conv.weight")
