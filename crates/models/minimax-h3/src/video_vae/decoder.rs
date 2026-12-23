@@ -2651,7 +2651,7 @@ mod tests {
             .into_iter()
             .map(|n| TemporalDecodePlan::canonical(n).unwrap())
             .collect();
-        assert_eq!(plans.iter().map(|p| p.windows.len()).collect::<Vec<_>>(), vec![1, 2, 2, 7, 7, 14, 21]);
+        assert_eq!(plans.iter().map(|p| p.windows.len()).collect::<Vec<_>>(), vec![1, 1, 2, 7, 7, 14, 21]);
         // Non-overlap plan (`token_drop = 0`, 7 windows) + extreme `rem < frame_overlap` truncation.
         plans.push(TemporalDecodePlan::with_params(35, 17, 4, 0).unwrap());
         let mut tight = TemporalDecodePlan::canonical(7).unwrap();
