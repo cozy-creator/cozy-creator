@@ -2489,11 +2489,11 @@ fn synth_minimax_h3_dit_config(comp: &Component, is_image_only: bool) -> Config 
 
 fn synth_p_h3_text_connector_config(comp: &Component) -> Config {
     let mut out = comp.config.clone();
-    out.entry("text_layers".into())
+    out.entry("text_layers")
         .or_insert_with(|| json!([12, 18, 24, 30, 35]));
-    out.entry("text_hidden_size".into())
+    out.entry("text_hidden_size")
         .or_insert_with(|| json!(2560));
-    out.entry("out_channels".into())
+    out.entry("out_channels")
         .or_insert_with(|| json!(5120));
     out
 }
@@ -2572,27 +2572,27 @@ fn synth_h3_video_vae_config(comp: &Component) -> Config {
 
 fn synth_h3_audio_vae_config(comp: &Component) -> Config {
     let mut out = comp.config.clone();
-    out.entry("sampling_rate".into()).or_insert_with(|| json!(32000));
-    out.entry("encoder_dim".into()).or_insert_with(|| json!(64));
-    out.entry("encoder_rates".into())
+    out.entry("sampling_rate").or_insert_with(|| json!(32000));
+    out.entry("encoder_dim").or_insert_with(|| json!(64));
+    out.entry("encoder_rates")
         .or_insert_with(|| json!([2, 4, 4, 5, 5]));
-    out.entry("latent_dim".into()).or_insert_with(|| json!(2048));
-    out.entry("latent_channels".into()).or_insert_with(|| json!(32));
-    out.entry("num_attention_heads".into())
+    out.entry("latent_dim").or_insert_with(|| json!(2048));
+    out.entry("latent_channels").or_insert_with(|| json!(32));
+    out.entry("num_attention_heads")
         .or_insert_with(|| json!(8));
-    out.entry("mlp_ratio".into()).or_insert_with(|| json!(2));
-    out.entry("decoder_dim".into()).or_insert_with(|| json!(1024));
-    out.entry("decoder_rates".into())
+    out.entry("mlp_ratio").or_insert_with(|| json!(2));
+    out.entry("decoder_dim").or_insert_with(|| json!(1024));
+    out.entry("decoder_rates")
         .or_insert_with(|| json!([5, 5, 2, 2, 2, 2, 2]));
-    out.entry("decoder_kernel_sizes".into())
+    out.entry("decoder_kernel_sizes")
         .or_insert_with(|| json!([9, 9, 4, 4, 4, 4, 4]));
-    out.entry("resblock_kernel_sizes".into())
+    out.entry("resblock_kernel_sizes")
         .or_insert_with(|| json!([3, 7, 11]));
-    out.entry("resblock_dilation_sizes".into())
+    out.entry("resblock_dilation_sizes")
         .or_insert_with(|| json!([[1, 3, 5], [1, 3, 5], [1, 3, 5]]));
-    out.entry("activation_upsample_ratio".into())
+    out.entry("activation_upsample_ratio")
         .or_insert_with(|| json!(2));
-    out.entry("activation_kernel_size".into())
+    out.entry("activation_kernel_size")
         .or_insert_with(|| json!(12));
     out
 }
@@ -2871,10 +2871,10 @@ fn synth_qwen3_vl_vision_config(comp: &Component) -> Config {
         .map(|t| (normalize_key_for_arch(COZY_ARCH_QWEN3_VL_VISION, &t.key), t.shape.clone()))
         .collect();
     if let Some(d) = count_indexed(&shapes, "v.blk.") {
-        out.entry("depth".into()).or_insert_with(|| json!(d));
+        out.entry("depth").or_insert_with(|| json!(d));
     }
     if let Some(s) = shapes.get("v.post_ln.weight").filter(|s| s.len() == 1) {
-        out.entry("hidden_size".into())
+        out.entry("hidden_size")
             .or_insert_with(|| json!(s[0]));
     }
     out
@@ -2922,13 +2922,13 @@ fn synth_autoencoder_kl_config(comp: &Component) -> Config {
     let shapes = shape_map(comp);
     let mut out = comp.config.clone();
     if let Some(s) = shapes.get("encoder.conv_in.weight").filter(|s| s.len() >= 2) {
-        out.entry("in_channels".into()).or_insert_with(|| json!(s[1]));
+        out.entry("in_channels").or_insert_with(|| json!(s[1]));
     }
     if let Some(s) = shapes.get("decoder.conv_out.weight").filter(|s| s.len() >= 2) {
-        out.entry("out_channels".into()).or_insert_with(|| json!(s[0]));
+        out.entry("out_channels").or_insert_with(|| json!(s[0]));
     }
     if let Some(s) = shapes.get("decoder.conv_in.weight").filter(|s| s.len() >= 2) {
-        out.entry("latent_channels".into())
+        out.entry("latent_channels")
             .or_insert_with(|| json!(s[1]));
     }
     out
