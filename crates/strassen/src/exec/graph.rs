@@ -1022,17 +1022,33 @@ pub enum AttentionMask {
     Dense,
     Causal,
     BlockSparse { block_size: usize },
+    SolBlockSparse {
+        block_size: usize,
+        sink_tokens: usize,
+        tau: CanonicalF32,
+    },
     RowBias,
 }
 
 impl AttentionMask {
+    /// NVIDIA Sol 64×64 dynamic block-sparse INT8 attention with `sink_tokens` exact prefix tokens
+    /// and sparsity threshold `tau` (MiniMax-H3 default: `tau = 1.0`).
+    #[inline]
+    pub fn sol_block_sparse(sink_tokens: usize, tau: f32) -> Self {
+        Self::SolBlockSparse {
+            block_size: 64,
+            sink_tokens,
+            tau: CanonicalF32::new(tau),
+        }
+    }
+
     /// Required [`Sparsity`] effect class for this attention mask.
     #[inline]
     pub const fn required_sparsity(self) -> Sparsity {
         match self {
             Self::Dense | Self::RowBias => Sparsity::Dense,
             Self::Causal => Sparsity::Causal,
-            Self::BlockSparse { .. } => Sparsity::BlockSparse,
+            Self::BlockSparse { .. } | Self::SolBlockSparse { .. } => Sparsity::BlockSparse,
         }
     }
 }
@@ -1295,6 +1311,10 @@ pub enum OpTag {
     GdnDecayGate,
     TimestepEmbedding,
     Tap,
+    Conv1d,
+    ConvTranspose1d,
+    Snake1d,
+    KaiserSincResample1d,
 }
 
 impl OpTag {
@@ -1358,6 +1378,10 @@ impl OpTag {
         Self::GdnDecayGate,
         Self::TimestepEmbedding,
         Self::Tap,
+        Self::Conv1d,
+        Self::ConvTranspose1d,
+        Self::Snake1d,
+        Self::KaiserSincResample1d,
     ];
 
     #[inline]
@@ -1421,6 +1445,10 @@ impl OpTag {
             Self::GdnDecayGate => "gdn_decay_gate",
             Self::TimestepEmbedding => "timestep_embedding",
             Self::Tap => "tap",
+            Self::Conv1d => "conv1d",
+            Self::ConvTranspose1d => "conv_transpose1d",
+            Self::Snake1d => "snake1d",
+            Self::KaiserSincResample1d => "kaiser_sinc_resample1d",
         }
     }
 }
@@ -1510,6 +1538,21 @@ pub enum OpKind {
     },
     /// Explicit fused composite: `silu(gate) * up` (SwiGLU / gated MLP activation).
     SiluMul,
+    /// Fused packed SwiGLU on `[..., 2 * D] -> [..., D]` without materializing split copies:
+    /// `gate_first = true` computes `silu(x[..D]) * x[D..]`; `false` computes `silu(x[D..]) * x[..D]`.
+    SwiGluPacked {
+        gate_first: bool,
+    },
+    /// Fused packed SwiGLU + linear (`[..., 2 * K] -> [..., N]`) directly feeding
+    /// `CozyInt8Prologue::ACT_SWIGLU` -> `rotate_quantize_prologue` + `gemm_int8_mma` /
+    /// `gemm_fp8_tma` with ZERO materialized `[..., K]` BF16 activation buffer!
+    SwiGluLinear {
+        in_features: usize,
+        out_features: usize,
+        gate_first: bool,
+        weight: WeightRef,
+        bias: Option<WeightRef>,
+    },
     Conv2d {
         in_channels: usize,
         out_channels: usize,
@@ -1771,6 +1814,45 @@ pub enum OpKind {
     Tap {
         name: String,
     },
+    /// Strict-FP32 1D convolution (`[B, C_in, L] -> [B, C_out, L_out]`, `pad_mode`: 0=zero, 1=replicate, 2=reflect).
+    Conv1d {
+        in_channels: usize,
+        out_channels: usize,
+        kernel: usize,
+        stride: usize,
+        pad_left: usize,
+        pad_right: usize,
+        dilation: usize,
+        groups: usize,
+        pad_mode: u8,
+        weight: WeightRef,
+        bias: Option<WeightRef>,
+    },
+    /// Strict-FP32 1D transposed convolution (`[B, C_in, L] -> [B, C_out, L_out]`).
+    ConvTranspose1d {
+        in_channels: usize,
+        out_channels: usize,
+        kernel: usize,
+        stride: usize,
+        padding: usize,
+        output_padding: usize,
+        dilation: usize,
+        groups: usize,
+        weight: WeightRef,
+        bias: Option<WeightRef>,
+    },
+    /// Strict-FP32 channel-wise Snake1d (`beta: None`) or BigVGAN SnakeBeta (`beta: Some`) on `[B, C, L]`.
+    Snake1d {
+        alpha_logscale: bool,
+        alpha: WeightRef,
+        beta: Option<WeightRef>,
+    },
+    /// Strict-FP32 anti-aliased Kaiser-sinc 1D upsample/downsample on `[B, C, L]` with `[1, 1, K]` filter.
+    KaiserSincResample1d {
+        ratio: usize,
+        upsample: bool,
+        filter: WeightRef,
+    },
 }
 
 impl OpKind {
@@ -1780,7 +1862,7 @@ impl OpKind {
             Self::RmsNorm { .. } => OpTag::RmsNorm,
             Self::LayerNorm { .. } => OpTag::LayerNorm,
             Self::GroupNorm { .. } => OpTag::GroupNorm,
-            Self::Linear { .. } => OpTag::Linear,
+            Self::Linear { .. } | Self::SwiGluLinear { .. } => OpTag::Linear,
             Self::Attention(_) => OpTag::Attention,
             Self::MaskedAttention { .. } => OpTag::MaskedAttention,
             Self::RoPE { .. } => OpTag::RoPE,
@@ -1788,7 +1870,7 @@ impl OpKind {
             Self::Modulate { .. } => OpTag::Modulate,
             Self::ModulateLinear { .. } => OpTag::ModulateLinear,
             Self::GateResidual { .. } => OpTag::GateResidual,
-            Self::SiluMul => OpTag::SiluMul,
+            Self::SiluMul | Self::SwiGluPacked { .. } => OpTag::SiluMul,
             Self::Conv2d { .. } => OpTag::Conv2d,
             Self::Conv3d { .. } => OpTag::Conv3d,
             Self::Elementwise(_) => OpTag::Elementwise,
@@ -1835,6 +1917,10 @@ impl OpKind {
             Self::GdnDecayGate { .. } => OpTag::GdnDecayGate,
             Self::TimestepEmbedding { .. } => OpTag::TimestepEmbedding,
             Self::Tap { .. } => OpTag::Tap,
+            Self::Conv1d { .. } => OpTag::Conv1d,
+            Self::ConvTranspose1d { .. } => OpTag::ConvTranspose1d,
+            Self::Snake1d { .. } => OpTag::Snake1d,
+            Self::KaiserSincResample1d { .. } => OpTag::KaiserSincResample1d,
         }
     }
 
@@ -1846,14 +1932,19 @@ impl OpKind {
             | Self::GroupNorm { weight, .. }
             | Self::Modulate { weight, .. } => weight.as_ref(),
             Self::Linear { weight, .. }
+            | Self::SwiGluLinear { weight, .. }
             | Self::ModulateLinear { weight, .. }
             | Self::Conv2d { weight, .. }
             | Self::Conv3d { weight, .. }
+            | Self::Conv1d { weight, .. }
+            | Self::ConvTranspose1d { weight, .. }
             | Self::WeightH2D { weight, .. }
             | Self::WeightConst { weight }
             | Self::Embedding { weight, .. }
             | Self::BatchNorm2d { weight, .. }
             | Self::DeformConv2d { weight, .. } => Some(weight),
+            Self::Snake1d { alpha, .. } => Some(alpha),
+            Self::KaiserSincResample1d { filter, .. } => Some(filter),
             Self::ScaleSoftmaxRows { scales } => scales.as_ref(),
             Self::GdnDecayGate { a_log, .. } => Some(a_log),
             Self::QkNormRope { q_weight, .. } => Some(q_weight),
@@ -1870,6 +1961,7 @@ impl OpKind {
             | Self::RoPE { .. }
             | Self::GateResidual { .. }
             | Self::SiluMul
+            | Self::SwiGluPacked { .. }
             | Self::Elementwise(_)
             | Self::Cast { .. }
             | Self::Reshape { .. }
@@ -1943,13 +2035,25 @@ impl OpKind {
                 }
             }
             Self::Linear { weight, bias, .. }
+            | Self::SwiGluLinear { weight, bias, .. }
             | Self::Conv2d { weight, bias, .. }
             | Self::Conv3d { weight, bias, .. }
+            | Self::Conv1d { weight, bias, .. }
+            | Self::ConvTranspose1d { weight, bias, .. }
             | Self::DeformConv2d { weight, bias, .. } => {
                 out.push(weight);
                 if let Some(b) = bias {
                     out.push(b);
                 }
+            }
+            Self::Snake1d { alpha, beta, .. } => {
+                out.push(alpha);
+                if let Some(b) = beta {
+                    out.push(b);
+                }
+            }
+            Self::KaiserSincResample1d { filter, .. } => {
+                out.push(filter);
             }
             Self::BatchNorm2d {
                 weight,
@@ -2005,6 +2109,7 @@ impl OpKind {
             | Self::RoPE { .. }
             | Self::GateResidual { .. }
             | Self::SiluMul
+            | Self::SwiGluPacked { .. }
             | Self::Elementwise(_)
             | Self::Cast { .. }
             | Self::Reshape { .. }
@@ -2060,8 +2165,10 @@ impl OpKind {
             | Self::QkNormRope { .. }
             | Self::Modulate { .. }
             | Self::ModulateLinear { .. }
+            | Self::SwiGluLinear { .. }
             | Self::GateResidual { .. }
             | Self::SiluMul
+            | Self::SwiGluPacked { .. }
             | Self::Elementwise(_)
             | Self::QuickGelu
             | Self::ScaleBy
@@ -2110,7 +2217,11 @@ impl OpKind {
             | Self::RopePos { .. }
             | Self::KvAttention { .. }
             | Self::DeltaNet { .. }
-            | Self::GdnDecayGate { .. } => false,
+            | Self::GdnDecayGate { .. }
+            | Self::Conv1d { .. }
+            | Self::ConvTranspose1d { .. }
+            | Self::Snake1d { .. }
+            | Self::KaiserSincResample1d { .. } => false,
         }
     }
 }
@@ -2367,6 +2478,16 @@ impl CanonicalHasher {
                         self.write_usize(block_size);
                     }
                     AttentionMask::RowBias => self.write_u8(4),
+                    AttentionMask::SolBlockSparse {
+                        block_size,
+                        sink_tokens,
+                        tau,
+                    } => {
+                        self.write_u8(5);
+                        self.write_usize(block_size);
+                        self.write_usize(sink_tokens);
+                        self.write_u32(tau.to_bits());
+                    }
                 }
                 match p.scale {
                     Some(s) => {
@@ -2388,6 +2509,16 @@ impl CanonicalHasher {
                         self.write_usize(block_size);
                     }
                     AttentionMask::RowBias => self.write_u8(4),
+                    AttentionMask::SolBlockSparse {
+                        block_size,
+                        sink_tokens,
+                        tau,
+                    } => {
+                        self.write_u8(5);
+                        self.write_usize(block_size);
+                        self.write_usize(sink_tokens);
+                        self.write_u32(tau.to_bits());
+                    }
                 }
                 match p.scale {
                     Some(s) => {
@@ -2507,6 +2638,22 @@ impl CanonicalHasher {
                 });
             }
             OpKind::SiluMul => {}
+            OpKind::SwiGluPacked { gate_first } => {
+                self.write_u8(u8::from(*gate_first));
+            }
+            OpKind::SwiGluLinear {
+                in_features,
+                out_features,
+                gate_first,
+                weight,
+                bias,
+            } => {
+                self.write_usize(*in_features);
+                self.write_usize(*out_features);
+                self.write_u8(u8::from(*gate_first));
+                self.write_weight_ref(weight);
+                self.write_opt_weight(bias.as_ref());
+            }
             OpKind::Conv2d {
                 in_channels,
                 out_channels,
@@ -2866,6 +3013,16 @@ impl CanonicalHasher {
                         self.write_usize(*block_size);
                     }
                     AttentionMask::RowBias => self.write_u8(4),
+                    AttentionMask::SolBlockSparse {
+                        block_size,
+                        sink_tokens,
+                        tau,
+                    } => {
+                        self.write_u8(5);
+                        self.write_usize(*block_size);
+                        self.write_usize(*sink_tokens);
+                        self.write_u32(tau.to_bits());
+                    }
                 }
                 match scale {
                     Some(s) => {
@@ -2923,6 +3080,80 @@ impl CanonicalHasher {
             }
             OpKind::Tap { name } => {
                 self.write_str(name);
+            }
+            OpKind::Conv1d {
+                in_channels,
+                out_channels,
+                kernel,
+                stride,
+                pad_left,
+                pad_right,
+                dilation,
+                groups,
+                pad_mode,
+                weight,
+                bias,
+            } => {
+                for &v in &[
+                    *in_channels,
+                    *out_channels,
+                    *kernel,
+                    *stride,
+                    *pad_left,
+                    *pad_right,
+                    *dilation,
+                    *groups,
+                ] {
+                    self.write_usize(v);
+                }
+                self.write_u8(*pad_mode);
+                self.write_weight_ref(weight);
+                self.write_opt_weight(bias.as_ref());
+            }
+            OpKind::ConvTranspose1d {
+                in_channels,
+                out_channels,
+                kernel,
+                stride,
+                padding,
+                output_padding,
+                dilation,
+                groups,
+                weight,
+                bias,
+            } => {
+                for &v in &[
+                    *in_channels,
+                    *out_channels,
+                    *kernel,
+                    *stride,
+                    *padding,
+                    *output_padding,
+                    *dilation,
+                    *groups,
+                ] {
+                    self.write_usize(v);
+                }
+                self.write_weight_ref(weight);
+                self.write_opt_weight(bias.as_ref());
+            }
+            OpKind::Snake1d {
+                alpha_logscale,
+                alpha,
+                beta,
+            } => {
+                self.write_u8(u8::from(*alpha_logscale));
+                self.write_weight_ref(alpha);
+                self.write_opt_weight(beta.as_ref());
+            }
+            OpKind::KaiserSincResample1d {
+                ratio,
+                upsample,
+                filter,
+            } => {
+                self.write_usize(*ratio);
+                self.write_u8(u8::from(*upsample));
+                self.write_weight_ref(filter);
             }
         }
     }

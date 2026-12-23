@@ -68,7 +68,8 @@ pub use media::{
     AlphaMode, Artifact, ArtifactKind, ArtifactRef, ArtifactStore, Audio, AudioSpec, Bounded,
     CallId, Canvas, Enhance, ErrorInfo, HostImage, HostPixelFormat, Image, ImageChannels,
     ImageCodec, ImageEncode, Images, Mask, Outcome, PixelRange, PixelSpec, Prompt, RationalFps,
-    TensorArtifact, TensorSpace, Text, Video, VideoInfo, VideoReader, VideoSpec, VideoWriter,
+    SidecarArtifactSpec, TensorArtifact, TensorSpace, Text, Video, VideoInfo, VideoReader,
+    VideoSpec, VideoWriter,
 };
 pub use needs::{
     AdapterRef, AdapterSet, AdapterUse, Loras, Needs, RoleNeed, SlotConfig, TokenizeOpts,

@@ -213,40 +213,76 @@ fn allocate_arena_from_byte_lens(
         }
     }
     // Graph outputs remain live past the final node so callers can read them after TerminalJoin.
+    let graph_inputs: std::collections::BTreeSet<ValId> = graph.inputs.iter().copied().collect();
     let graph_outputs: std::collections::BTreeSet<ValId> = graph.outputs.iter().copied().collect();
     for &out in &graph.outputs {
         let entry = intervals.entry(out).or_insert((0, num_nodes));
         entry.1 = num_nodes;
     }
 
-    // Preserve source liveness through zero-copy Reshape and in-place QkNormRope consumers when
-    // outputs are internal so the CUDA backend can alias them with zero D2D copies while keeping
-    // the verifier's non-overlapping arena layout intact.
+    // Zero-byte arena aliasing for read-only `Reshape` views and last-use in-place `QkNormRope`
+    // outputs on GPU targets (`check.rs` verifies both invariants soundly). Eliminates up to
+    // 3.84 GiB of duplicate `[S, H]` Q/K/V/SDPA buffers on 15s video graphs while preserving
+    // zero-copy execution and exact lifetime safety.
+    let mut alias_of: BTreeMap<ValId, ValId> = BTreeMap::new();
+    let resolve_alias_root = |mut v: ValId, map: &BTreeMap<ValId, ValId>| -> ValId {
+        while let Some(&p) = map.get(&v) {
+            v = p;
+        }
+        v
+    };
     if target != ExecTarget::CpuRef {
-        for node in graph.nodes.iter().rev() {
-            match &node.op {
-                OpKind::Reshape { .. } => {
-                    if let (Some(&inp), Some(&out)) = (node.inputs.first(), node.outputs.first())
-                        && !graph_outputs.contains(&out)
-                        && let Some(&(_, out_end)) = intervals.get(&out)
-                        && let Some(in_iv) = intervals.get_mut(&inp)
-                    {
-                        in_iv.1 = in_iv.1.max(out_end);
+        // Pass 1: Zero-byte read-only `Reshape` view aliases (forward order). Never alias a
+        // direct `graph.inputs` root (which may be bound via `ExecInput::DeviceDirect`).
+        for node in &graph.nodes {
+            if let OpKind::Reshape { .. } = &node.op
+                && let (Some(&inp), Some(&out)) = (node.inputs.first(), node.outputs.first())
+                && !graph_outputs.contains(&out)
+                && !graph_inputs.contains(&out)
+            {
+                let root = resolve_alias_root(inp, &alias_of);
+                if root != out
+                    && !graph_inputs.contains(&root)
+                    && value_byte_lens.get(&out).copied() == value_byte_lens.get(&root).copied()
+                    && let Some(&(_, out_end)) = intervals.get(&out)
+                {
+                    alias_of.insert(out, root);
+                    if let Some(root_iv) = intervals.get_mut(&root) {
+                        root_iv.1 = root_iv.1.max(out_end);
                     }
                 }
-                OpKind::QkNormRope { .. } => {
+            }
+        }
+        // Pass 2: Last-use in-place `QkNormRope` aliases (safe iff root and all its Reshape views
+        // have no readers past `idx`, root is not a graph input, and Q/K roots are distinct).
+        for (idx, node) in graph.nodes.iter().enumerate() {
+            if let OpKind::QkNormRope { .. } = &node.op
+                && node.inputs.len() >= 2
+                && node.outputs.len() >= 2
+            {
+                let r0 = resolve_alias_root(node.inputs[0], &alias_of);
+                let r1 = resolve_alias_root(node.inputs[1], &alias_of);
+                if r0 != r1 {
                     for slot in 0..2 {
-                        if let (Some(&inp), Some(&out)) =
-                            (node.inputs.get(slot), node.outputs.get(slot))
+                        let root = if slot == 0 { r0 } else { r1 };
+                        let out = node.outputs[slot];
+                        if !graph_inputs.contains(&root)
+                            && !graph_outputs.contains(&root)
+                            && !graph_outputs.contains(&node.inputs[slot])
                             && !graph_outputs.contains(&out)
+                            && !alias_of.contains_key(&out)
+                            && value_byte_lens.get(&out).copied()
+                                == value_byte_lens.get(&root).copied()
+                            && intervals.get(&root).is_some_and(|&(_, end)| end <= idx)
                             && let Some(&(_, out_end)) = intervals.get(&out)
-                            && let Some(in_iv) = intervals.get_mut(&inp)
                         {
-                            in_iv.1 = in_iv.1.max(out_end);
+                            alias_of.insert(out, root);
+                            if let Some(root_iv) = intervals.get_mut(&root) {
+                                root_iv.1 = root_iv.1.max(out_end);
+                            }
                         }
                     }
                 }
-                _ => {}
             }
         }
         // Preserve tiny `[1, D]` source slices feeding `Expand -> Concat(axis=0)` segmented
@@ -291,7 +327,8 @@ fn allocate_arena_from_byte_lens(
         for (val, srcs) in tiny_expand_srcs {
             if let Some(&(_, end)) = intervals.get(&val) {
                 for src in srcs {
-                    if let Some(iv) = intervals.get_mut(&src) {
+                    let root = resolve_alias_root(src, &alias_of);
+                    if let Some(iv) = intervals.get_mut(&root) {
                         iv.1 = iv.1.max(end);
                     }
                 }
@@ -304,6 +341,9 @@ fn allocate_arena_from_byte_lens(
     let mut peak_workspace_bytes: u64 = 0;
 
     for val in &graph.values {
+        if alias_of.contains_key(&val.id) {
+            continue;
+        }
         let len = value_byte_lens.get(&val.id).copied().ok_or_else(|| {
             PlanError::InvalidGraph(format!("missing byte length for value {}", val.id))
         })?;
@@ -335,11 +375,13 @@ fn allocate_arena_from_byte_lens(
         }
     }
 
-    // Order deterministically: earliest birth first, then largest size first for low fragmentation.
+    // Order deterministically: largest buffers FIRST (classic decreasing-size interval packing)
+    // so multi-GiB attention workspaces and FFN intermediates pack tightly at the base of the
+    // arena instead of being fragmented by scattered 6 KiB modulation slices.
     items.sort_by(|a, b| {
-        a.first_def
-            .cmp(&b.first_def)
-            .then_with(|| b.len.cmp(&a.len))
+        b.len
+            .cmp(&a.len)
+            .then_with(|| a.first_def.cmp(&b.first_def))
             .then_with(|| a.last_use.cmp(&b.last_use))
     });
 
@@ -426,6 +468,26 @@ fn allocate_arena_from_byte_lens(
                 workspace_slices.insert(node_id, slice);
             }
         }
+    }
+
+    // Materialize exact `(offset, len)` slices for zero-byte aliased `Reshape` / in-place
+    // `QkNormRope` outputs from their allocated roots.
+    for &alias_val in alias_of.keys() {
+        let root = resolve_alias_root(alias_val, &alias_of);
+        let root_sl = value_slices.get(&root).copied().ok_or_else(|| {
+            PlanError::InvalidGraph(format!("missing root slice {root} for alias {alias_val}"))
+        })?;
+        let (first_def, last_use) = intervals.get(&alias_val).copied().unwrap_or((0, 0));
+        value_slices.insert(
+            alias_val,
+            ArenaSlice {
+                offset: root_sl.offset,
+                len: root_sl.len,
+                align: root_sl.align,
+                first_def,
+                last_use,
+            },
+        );
     }
 
     let vmm_window_bytes = round_vmm_window(total_arena_bytes)?;
@@ -731,7 +793,9 @@ pub fn op_is_physically_row_stripeable(op: &OpKind) -> bool {
         OpKind::RmsNorm { .. }
         | OpKind::LayerNorm { .. }
         | OpKind::Linear { .. }
+        | OpKind::SwiGluLinear { .. }
         | OpKind::SiluMul
+        | OpKind::SwiGluPacked { .. }
         | OpKind::Cast { .. }
         | OpKind::WeightH2D { .. }
         | OpKind::BlockEnter(_)
@@ -903,6 +967,26 @@ pub fn plan_persistent_tensor_host_ram_tier(
         effective_cap_bytes,
         bytes_to_move_to_host_ram,
         remaining_persistent_vram_budget,
+    }
+}
+
+/// Recommend FFN row-stripe count (`1`, `2`, or `4`) from a resolved [`HardwareBudget`] and
+/// unstriped FFN activation working set (`rows * 5 * ffn_dim`) so model runners never hard-code
+/// VRAM thresholds locally.
+pub fn recommend_ffn_row_stripes(budget: &HardwareBudget, rows: usize, ffn_dim: usize) -> usize {
+    let cap = budget.effective_cap_bytes();
+    let ffn_ws_bytes = (rows as u64)
+        .saturating_mul(5)
+        .saturating_mul(ffn_dim as u64);
+    if cap == 0 || ffn_ws_bytes == 0 {
+        return 1;
+    }
+    if ffn_ws_bytes.saturating_mul(5) > cap {
+        4
+    } else if ffn_ws_bytes.saturating_mul(7) > cap {
+        2
+    } else {
+        1
     }
 }
 
@@ -1387,6 +1471,20 @@ pub fn plan_residency_ladder_with_policy(
         Ok(Some(peak_total))
     };
 
+    if arena.vmm_window_bytes > 2 * 1024 * 1024 * 1024 {
+        let block_sum: u64 = block_vmm_bytes.iter().sum();
+        tracing::info!(
+            num_blocks,
+            cap_mib = cap >> 20,
+            arena_vmm_mib = arena.vmm_window_bytes >> 20,
+            peak_act_mib = arena.peak_activation_bytes >> 20,
+            peak_ws_mib = arena.peak_workspace_bytes >> 20,
+            pinned_non_block_mib = pinned_non_block_vmm >> 20,
+            block_sum_mib = block_sum >> 20,
+            fixed_extra_mib = fixed_extra_vmm >> 20,
+            "strassen::planner ladder VRAM breakdown"
+        );
+    }
     // Tier 1: FullResident (0 B/step, 0 B warm-to-warm).
     let full_resident_peak = if policy.allow_full_resident {
         try_push_tier(ResidencyMode::FullResident, num_blocks, 0, arena, None)?
@@ -1401,23 +1499,35 @@ pub fn plan_residency_ladder_with_policy(
         let block_budget = cap - base_fixed_unstriped;
         let max_k = find_max_pinned_prefix(&block_vmm_bytes, block_budget, 2)?;
         if let Some(full_peak) = full_resident_peak {
-            // FullResident already fits; emit a strictly smaller step-down rung so runtime OOM
-            // under external pressure steps down cleanly without LRU thrashing.
+            // FullResident already fits; emit BOTH a high-pinning (~80%) AND a mid-pinning (~50%)
+            // step-down rung so runtime OOM under tight VRAM pins the maximum prefix that fits
+            // instead of dropping straight to 50% and leaving multi-GiB idle VRAM.
             if num_blocks >= 4 {
-                let stepdown_k = (num_blocks / 2).clamp(1, num_blocks - 3).min(max_k);
                 let mut pushed_partial = false;
-                if stepdown_k >= 1 && stepdown_k + 2 < num_blocks {
-                    pushed_partial = try_push_tier(
-                        ResidencyMode::PartialResidentPin {
-                            pinned_prefix_blocks: stepdown_k,
-                            tail_ring_slots: 2,
-                        },
-                        stepdown_k,
-                        2,
-                        arena,
-                        None,
-                    )?
-                    .is_some();
+                let high_k = ((num_blocks * 4) / 5).clamp(1, num_blocks - 3).min(max_k);
+                let mid_k = (num_blocks / 2).clamp(1, num_blocks - 3).min(max_k);
+                let mut prev_k: Option<usize> = None;
+                for stepdown_k in [high_k, mid_k] {
+                    if prev_k == Some(stepdown_k) {
+                        continue;
+                    }
+                    if stepdown_k >= 1 && stepdown_k + 2 < num_blocks {
+                        if try_push_tier(
+                            ResidencyMode::PartialResidentPin {
+                                pinned_prefix_blocks: stepdown_k,
+                                tail_ring_slots: 2,
+                            },
+                            stepdown_k,
+                            2,
+                            arena,
+                            None,
+                        )?
+                        .is_some()
+                        {
+                            pushed_partial = true;
+                            prev_k = Some(stepdown_k);
+                        }
+                    }
                 }
                 if !pushed_partial && full_peak > base_fixed_unstriped {
                     // For nonmonotonic sequences where `num_blocks / 2` lands before a giant block,
@@ -1439,16 +1549,33 @@ pub fn plan_residency_ladder_with_policy(
                 }
             }
         } else if max_k >= 1 && num_blocks - max_k >= 2 {
-            let _ = try_push_tier(
-                ResidencyMode::PartialResidentPin {
-                    pinned_prefix_blocks: max_k,
-                    tail_ring_slots: 2,
-                },
-                max_k,
-                2,
-                arena,
-                None,
-            )?;
+            // Emit max_k plus stepped-down partial-pin rungs (~80% and ~50% of max_k) so a tight
+            // runtime OOM steps down smoothly by a few blocks instead of collapsing straight to
+            // `FullDoubleBuffered` (0 pinned blocks).
+            let mut prev_k: Option<usize> = None;
+            let k_80 = ((max_k * 4) / 5).max(1);
+            let k_50 = (max_k / 2).max(1);
+            for cand_k in [max_k, k_80, k_50] {
+                if prev_k == Some(cand_k) {
+                    continue;
+                }
+                if cand_k >= 1 && num_blocks - cand_k >= 2 {
+                    if try_push_tier(
+                        ResidencyMode::PartialResidentPin {
+                            pinned_prefix_blocks: cand_k,
+                            tail_ring_slots: 2,
+                        },
+                        cand_k,
+                        2,
+                        arena,
+                        None,
+                    )?
+                    .is_some()
+                    {
+                        prev_k = Some(cand_k);
+                    }
+                }
+            }
         }
     }
 

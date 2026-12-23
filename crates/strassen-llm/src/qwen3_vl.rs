@@ -94,6 +94,39 @@ pub struct Qwen3VlVisionConfig {
 }
 
 impl Qwen3VlVisionConfig {
+    /// Canonical default Qwen3-VL layout config (16×16 patch, 2×2 merge, 65,536..16,777,216 px)
+    /// for callers computing layout sizing (`vl_layout_with_config`) before a checkpoint is mounted.
+    pub fn default_layout_config() -> Self {
+        Self {
+            in_channels: default_in_channels(),
+            patch_size: default_patch_size(),
+            temporal_patch_size: default_temporal_patch_size(),
+            spatial_merge_size: default_spatial_merge_size(),
+            hidden_size: 1152,
+            out_hidden_size: 5120,
+            depth: 27,
+            num_heads: 16,
+            intermediate_size: 4304,
+            num_position_embeddings: default_num_position_embeddings(),
+            layer_norm_eps: default_eps(),
+            rope_theta: default_vision_rope_theta(),
+            rope_sections: None,
+            deepstack_visual_indexes: Vec::new(),
+            min_pixels: default_min_pixels(),
+            max_pixels: default_max_pixels(),
+            image_mean: default_image_mean(),
+            image_std: default_image_std(),
+            vision_start_token_id: default_vision_start_id(),
+            vision_end_token_id: default_vision_end_id(),
+            image_pad_token_id: default_image_pad_id(),
+            video_pad_token_id: default_video_pad_id(),
+            video_sample_fps: None,
+            use_gelu_erf: false,
+            has_pre_ln: false,
+            has_post_ln: true,
+        }
+    }
+
     /// Validate all structural geometry invariants before recording or media layout.
     pub fn validate(&self) -> AuthorResult<()> {
         if self.in_channels != 3
@@ -642,7 +675,7 @@ pub fn sample_video_pairs(m: &MediaInfo, sample_fps: f64) -> AuthorResult<Vec<Vi
         });
     }
 
-    let (mut indices, mut times): (Vec<u32>, Vec<f64>) = if !m.frame_times.is_empty() {
+    if !m.frame_times.is_empty() {
         if m.frame_times.len() != m.frames as usize {
             return Err(AuthorError::InvalidOp {
                 op: "qwen3_vl::sample_video_pairs".into(),
@@ -661,19 +694,17 @@ pub fn sample_video_pairs(m: &MediaInfo, sample_fps: f64) -> AuthorResult<Vec<Vi
                 });
             }
         }
-        ((0..m.frames).collect(), m.frame_times.clone())
-    } else {
-        let source_fps = f64::from(m.fps);
-        let eff_sample_fps = m
-            .sample_fps
-            .map(f64::from)
-            .filter(|&f| f.is_finite() && f > 0.0)
-            .unwrap_or(sample_fps);
-        if !source_fps.is_finite()
-            || source_fps <= 0.0
-            || !eff_sample_fps.is_finite()
-            || eff_sample_fps <= 0.0
-        {
+    }
+
+    let source_fps = f64::from(m.fps);
+    let eff_sample_fps = m
+        .sample_fps
+        .map(f64::from)
+        .filter(|&f| f.is_finite() && f > 0.0)
+        .unwrap_or(sample_fps);
+    let (mut indices, mut times): (Vec<u32>, Vec<f64>) = if source_fps.is_finite() && source_fps > 0.0
+    {
+        if !eff_sample_fps.is_finite() || eff_sample_fps <= 0.0 {
             return Err(AuthorError::InvalidOp {
                 op: "qwen3_vl::sample_video_pairs".into(),
                 detail: format!("invalid video fps source={source_fps} sample={eff_sample_fps}"),
@@ -699,13 +730,26 @@ pub fn sample_video_pairs(m: &MediaInfo, sample_fps: f64) -> AuthorResult<Vec<Vi
         if idx_out.is_empty() {
             idx_out.push(0);
         }
-        // Compute true clip timestamps from each sampled frame's index and real source FPS
-        // (NEVER assuming uniform sample_fps spacing when source_fps/sample_fps is fractional).
+        // Compute true clip timestamps from explicit VFR `frame_times` (when provided) or from
+        // each sampled frame's index and real source FPS.
         let ts_out: Vec<f64> = idx_out
             .iter()
-            .map(|&idx| f64::from(idx) / source_fps)
+            .map(|&idx| {
+                m.frame_times
+                    .get(idx as usize)
+                    .copied()
+                    .unwrap_or_else(|| f64::from(idx) / source_fps)
+            })
             .collect();
         (idx_out, ts_out)
+    } else if !m.frame_times.is_empty() {
+        // Pre-sampled frames supplied with explicit timestamps and no source rate.
+        ((0..m.frames).collect(), m.frame_times.clone())
+    } else {
+        return Err(AuthorError::InvalidOp {
+            op: "qwen3_vl::sample_video_pairs".into(),
+            detail: format!("invalid video fps source={source_fps} sample={sample_fps}"),
+        });
     };
 
     // Short final pair repeats its last frame & timestamp (`LLM-API-REVIEW-CODEX.md` [C]).
@@ -874,7 +918,12 @@ pub fn vl_layout_with_config(c: &Qwen3VlVisionConfig, m: &MediaInfo) -> AuthorRe
             let merged_w = grid_w / (c.spatial_merge_size as u32);
             let rows_per_pair = merged_h * merged_w;
 
-            let pairs = sample_video_pairs(m, c.effective_video_fps())?;
+            let target_sample_fps = m
+                .sample_fps
+                .map(f64::from)
+                .filter(|fps| fps.is_finite() && *fps > 0.0)
+                .unwrap_or_else(|| c.effective_video_fps());
+            let pairs = sample_video_pairs(m, target_sample_fps)?;
             let transform = MediaTransform {
                 width: out_w,
                 height: out_h,
@@ -885,6 +934,10 @@ pub fn vl_layout_with_config(c: &Qwen3VlVisionConfig, m: &MediaInfo) -> AuthorRe
                 merge_size: c.spatial_merge_size as u32,
             };
 
+            // Each temporal pair is wrapped in its own `<t seconds><|vision_start|>...<|vision_end|>`
+            // block (`grid_thw = [1, grid_h, grid_w]`), so its relative temporal offset inside the
+            // block is always `0` (matching HF Qwen3-VL `get_rope_index`; outer `next_pos` already
+            // advances across pairs and timestamp tokens).
             let mut pieces = Vec::with_capacity(pairs.len() * 3);
             for pair in &pairs {
                 pieces.push(MediaPiece::Delimiter(vec![c.vision_start_token_id]));
@@ -1053,30 +1106,34 @@ pub fn vision_tower<'g>(o: &Ops<'g>, a: &Patches<'g>) -> AuthorResult<MediaRows<
         )?;
         o.reshape(conv3d, [n_pairs, hidden, grid_h, grid_w])?
     } else {
-        let conv0_key = if o.has_weight("v.patch_embd.0.weight") {
-            "v.patch_embd.0"
+        // Support both stock llama.cpp b13235 (`v.patch_embd.weight` + `v.patch_embd.weight.1`)
+        // and normalized (`v.patch_embd.0.weight` + `v.patch_embd.1.weight`) split temporal patch
+        // kernels, and REJECT an incomplete pair rather than silently reusing kernel 0 twice!
+        let conv0_weight = if o.has_weight("v.patch_embd.0.weight") {
+            "v.patch_embd.0.weight"
+        } else if o.has_weight("v.patch_embd.weight.0") {
+            "v.patch_embd.weight.0"
         } else if o.has_weight("v.patch_embd.weight") {
-            "v.patch_embd"
+            "v.patch_embd.weight"
         } else {
-            return Err(AuthorError::InvalidOp {
-                op: "qwen3_vl::vision_tower".into(),
-                detail: "missing vision patch embedding kernel (`v.patch_embd.weight` or `v.patch_embd.0.weight`)".into(),
+            return Err(AuthorError::MissingWeight {
+                slot: o.slot_name().to_owned(),
+                key: "v.patch_embd.weight (or v.patch_embd.0.weight)".to_owned(),
             });
         };
-        // Require the matching second temporal kernel for split 4D Conv2d checkpoints (normalized
-        // from stock `llama.cpp b13235` `v.patch_embd.weight.1` -> `v.patch_embd.1.weight` at
-        // import); refuse an incomplete pair loudly instead of silently applying kernel 0 twice!
-        if !o.has_weight("v.patch_embd.1.weight") {
-            return Err(AuthorError::InvalidOp {
-                op: "qwen3_vl::vision_tower".into(),
-                detail: format!(
-                    "incomplete split 4D vision patch embedding pair: found `{conv0_key}.weight` but missing second temporal kernel `v.patch_embd.1.weight` (alias of `v.patch_embd.weight.1`)"
-                ),
+        let conv1_weight = if o.has_weight("v.patch_embd.weight.1") {
+            "v.patch_embd.weight.1"
+        } else if o.has_weight("v.patch_embd.1.weight") {
+            "v.patch_embd.1.weight"
+        } else {
+            return Err(AuthorError::MissingWeight {
+                slot: o.slot_name().to_owned(),
+                key: "v.patch_embd.1.weight (incomplete split 4D vision patch embedding pair; alias of v.patch_embd.weight.1)".to_owned(),
             });
-        }
-        let conv1_key = "v.patch_embd.1";
-        let e0 = o.conv2d_grouped(
-            conv0_key,
+        };
+        let e0 = o.conv2d_grouped_with_weight_key(
+            "v.patch_embd.0",
+            conv0_weight,
             f0,
             hidden,
             [p, p],
@@ -1085,8 +1142,9 @@ pub fn vision_tower<'g>(o: &Ops<'g>, a: &Patches<'g>) -> AuthorResult<MediaRows<
             1,
             BiasMode::None,
         )?;
-        let e1 = o.conv2d_grouped(
-            conv1_key,
+        let e1 = o.conv2d_grouped_with_weight_key(
+            "v.patch_embd.1",
+            conv1_weight,
             f1,
             hidden,
             [p, p],
@@ -1745,7 +1803,43 @@ mod tests {
             other => panic!("expected Span, got {other:?}"),
         }
 
-        // Short video clip with 3 sampled frames (odd!) -> repeats final frame into 2 pairs.
+        // Exact 1-second clip: 24 frames @ 24 fps sampled at 2 fps -> indices [0, 12], 1 pair,
+        // actual timestamps [0.0, 0.5], midpoint 0.25 -> "<0.2 seconds>", matching merged rows.
+        let clip_24 = MediaInfo {
+            kind: MediaKind::Video,
+            width: 128,
+            height: 128,
+            frames: 24,
+            fps: 24.0,
+            sample_fps: Some(2.0),
+            frame_times: (0..24).map(|i| (i as f64) / 24.0).collect(),
+            samples: 0,
+            sample_rate: 0,
+            channels: 3,
+        };
+        let pairs_24 = sample_video_pairs(&clip_24, 2.0).unwrap();
+        assert_eq!(pairs_24.len(), 1);
+        assert_eq!((pairs_24[0].frame_0, pairs_24[0].frame_1), (0, 12));
+        assert!((pairs_24[0].time_0 - 0.0).abs() < 1e-12);
+        assert!((pairs_24[0].time_1 - 0.5).abs() < 1e-12);
+        assert_eq!(pairs_24[0].formatted_timestamp, "<0.2 seconds>");
+        let vlayout_24 = vl_layout_with_config(&cfg, &clip_24).unwrap();
+        assert_eq!(vlayout_24.pieces.len(), 3);
+        let rows_24: u32 = vlayout_24
+            .pieces
+            .iter()
+            .filter_map(|p| match p {
+                MediaPiece::Span { rows, positions, .. } => {
+                    assert!(positions.temporal.iter().all(|&t| t == 0));
+                    Some(*rows)
+                }
+                _ => None,
+            })
+            .sum();
+        assert_eq!(rows_24, (128 / 32) * (128 / 32));
+
+        // Partial final pair: 25 frames @ 24 fps sampled at 2 fps -> [0, 12] + [24, 24] (2 pairs),
+        // with relative temporal offset == 0 on BOTH pairs (no extra +g_idx drift).
         let clip = MediaInfo {
             kind: MediaKind::Video,
             width: 128,
@@ -1753,7 +1847,7 @@ mod tests {
             frames: 25,
             fps: 24.0,
             sample_fps: Some(2.0),
-            frame_times: vec![],
+            frame_times: (0..25).map(|i| (i as f64) / 24.0).collect(),
             samples: 0,
             sample_rate: 0,
             channels: 3,
@@ -1763,15 +1857,19 @@ mod tests {
         assert_eq!((pairs[0].frame_0, pairs[0].frame_1), (0, 12));
         assert_eq!(pairs[0].formatted_timestamp, "<0.2 seconds>");
         assert_eq!((pairs[1].frame_0, pairs[1].frame_1), (24, 24));
+        assert!((pairs[1].time_0 - 1.0).abs() < 1e-12);
+        assert!((pairs[1].time_1 - 1.0).abs() < 1e-12);
         assert_eq!(pairs[1].formatted_timestamp, "<1.0 seconds>");
 
         let vlayout = vl_layout_with_config(&cfg, &clip).unwrap();
         assert_eq!(vlayout.pieces.len(), 6); // 2 pairs x (start, span, end)
         for piece in &vlayout.pieces {
-            if let MediaPiece::Span { positions, .. } = piece {
+            if let MediaPiece::Span { positions, rows, .. } = piece {
+                assert_eq!(*rows, 16);
                 assert!(
                     positions.temporal.iter().all(|&t| t == 0),
-                    "per-pair relative M-RoPE temporal offset must be 0 (no extra +g_idx drift)"
+                    "each video pair block must use relative temporal offset 0, got {:?}",
+                    positions.temporal
                 );
             }
         }
@@ -1809,6 +1907,27 @@ mod tests {
             })
             .unwrap();
         assert!(last_span.temporal.iter().all(|&t| t == 0));
+
+        // Explicit VFR actual timestamps preserved under target sample_fps subsampling.
+        let mut vfr_times: Vec<f64> = (0..24).map(|i| (i as f64) / 24.0).collect();
+        vfr_times[12] = 0.62;
+        let clip_vfr = MediaInfo {
+            kind: MediaKind::Video,
+            width: 128,
+            height: 128,
+            frames: 24,
+            fps: 24.0,
+            sample_fps: Some(2.0),
+            frame_times: vfr_times,
+            samples: 0,
+            sample_rate: 0,
+            channels: 3,
+        };
+        let pairs_vfr = sample_video_pairs(&clip_vfr, 2.0).unwrap();
+        assert_eq!(pairs_vfr.len(), 1);
+        assert_eq!((pairs_vfr[0].frame_0, pairs_vfr[0].frame_1), (0, 12));
+        assert!((pairs_vfr[0].time_1 - 0.62).abs() < 1e-12);
+        assert_eq!(pairs_vfr[0].formatted_timestamp, "<0.3 seconds>");
     }
 
     #[test]

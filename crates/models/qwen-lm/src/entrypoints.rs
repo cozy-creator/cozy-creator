@@ -1313,9 +1313,11 @@ fn build_llm_mount_plan(
             kind: SlotMountKind::NativeLlm,
         }],
         extra_slot_configs: BTreeMap::new(),
+        extra_resources: BTreeMap::new(),
         declared_roles: vec![MODEL_SLOT.to_owned(), LLM_META_SLOT.to_owned()],
         warm_key: None,
         primary_quant_slot: None,
+        text_encode_template: None,
         concurrent_llm_worker: true,
     })
 }
@@ -1342,6 +1344,7 @@ pub fn package() -> EntrypointPackage {
         mount_plan: Some(build_llm_mount_plan),
         validate_before_load: Some(validate_llm_before_load),
         is_excluded_adapter_slot: None,
+        resolve_request_adapters: None,
     }
 }
 

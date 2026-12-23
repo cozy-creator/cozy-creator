@@ -1582,7 +1582,27 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                     if end > peak_verified_arena_bytes {
                         peak_verified_arena_bytes = end;
                     }
+                    let is_readonly_reshape_alias = matches!(node.op, OpKind::Reshape { .. })
+                        && input_slices.first().is_some_and(|(_, in_s)| {
+                            in_s.offset == out_slice.offset && in_s.len == out_slice.len
+                        });
+                    let is_inplace_qknorm_alias = matches!(node.op, OpKind::QkNormRope { .. })
+                        && i < 2
+                        && input_slices.get(i).is_some_and(|(_, in_s)| {
+                            in_s.offset == out_slice.offset && in_s.len == out_slice.len
+                        });
                     for (&live_val, live_slice) in &live_slices {
+                        let exact_same_slice =
+                            live_slice.offset == out_slice.offset && live_slice.len == out_slice.len;
+                        if is_readonly_reshape_alias && exact_same_slice {
+                            continue;
+                        }
+                        if is_inplace_qknorm_alias
+                            && exact_same_slice
+                            && last_use_compute_pos.get(&live_val).copied().unwrap_or(0) <= c_pos
+                        {
+                            continue;
+                        }
                         check_no_overlap(
                             AliasHazard::War,
                             &ctx,
@@ -2012,7 +2032,13 @@ fn verify_segment_opts(
                 for &c_op in cs {
                     let cn = node_at(c_op)?;
                     if opt.fused_mod_quant.contains_key(&c_op)
-                        || matches!(cn.op, OpKind::GateResidual { mode: GateMode::Linear })
+                        || matches!(
+                            cn.op,
+                            OpKind::Modulate { .. }
+                                | OpKind::GateResidual {
+                                    mode: GateMode::Linear
+                                }
+                        )
                     {
                         let x_d = cn.inputs.first().and_then(|&xv| graph.value_desc(xv));
                         let dim = x_d.and_then(|d| d.shape.last().copied()).unwrap_or(0);
