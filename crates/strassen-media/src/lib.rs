@@ -82,7 +82,10 @@ pub use edit_preserve::{
     keep_unchanged_with_config, preserve_unchanged_rgb8, preserve_unchanged_rgb8_masked,
     preserve_unchanged_rgba8_masked,
 };
-pub use fit::{SizeRule, VideoCanvasRule, cover, video_canvas};
+pub use fit::{
+    DeliveredFrameSlicer, FrameGrid, SizeRule, VideoCanvasRule, clamp_aspect_dims, cover,
+    resample_frame_count_at_fps, sample_uniform_video_frames, scaled_grid_size, video_canvas,
+};
 pub use image::{
     ImageFormat, ImageHeader, ImageOutputFormat, MAX_IMAGE_FILE_BYTES, MAX_IMAGE_PIXELS,
     PixelIntegrityStats, PixelLayout, RgbImage, RgbaImage, WEBP_VP8L_MAX_DIMENSION, WebpHeader,
