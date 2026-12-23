@@ -39,7 +39,7 @@ use strassen_model::entrypoint_pkg::{
 use strassen_model::prepare::normalize_request_for_spec;
 use strassen_model::{
     BoundReferenceRecord, ModelError, Result as ModelResult, TextEncodeRefMedia, TextEncodeRequest,
-    WeightSlots,
+    WeightSlots, reference_conditioned_seed, staged_media_digest,
 };
 use tensorfs::store::Checkpoint;
 
@@ -71,6 +71,7 @@ const VAE_DECODER_SLOT: &str = "vae_decoder";
 const TE_SLOT: &str = "text_encoder";
 const H3_IMAGE_LAYOUT_SLOT: &str = "h3_image_layout";
 const H3_IMAGE_META_RESOURCE_KEY: &str = "minimax_h3_image:session_meta";
+const MINIMAX_H3_IMAGE_I2I_NOISE_DOMAIN: &str = "minimax-h3-image.i2i-noise-stream/1:";
 
 pub const MINIMAX_H3_IMAGE_PARALLEL_DEGREES: &[usize] =
     cozy_model_catalog::models::minimax_h3_image::SPEC.parallel_degrees;
@@ -216,12 +217,10 @@ pub(crate) fn resolve_prepared_image_refs(
     let mut bound = Vec::with_capacity(references.len());
     for r in references {
         let path = strassen_model::media::staged_image_path(&r.media)?.to_path_buf();
-        let digest = r
-            .media
-            .resolved()
-            .and_then(|m| m.sha256.as_deref())
-            .map(|h| format!("sha256:{h}"))
-            .unwrap_or_else(|| r.media.id().to_owned());
+        let digest = match staged_media_digest(&r.media) {
+            d if !d.is_empty() => d,
+            _ => r.media.id().to_owned(),
+        };
         bound.push(BoundReferenceRecord {
             digest: digest.clone(),
             role: if r.is_edit { "edit" } else { "reference" }.to_owned(),
@@ -761,7 +760,13 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
     })?;
 
     req.check_cancelled()?;
-    let mut rng = DeterministicNormalRng::new(layout.seed);
+    let ref_digests: Vec<String> = layout.references.iter().map(|r| r.digest.clone()).collect();
+    let effective_seed = reference_conditioned_seed(
+        layout.seed,
+        MINIMAX_H3_IMAGE_I2I_NOISE_DOMAIN,
+        &ref_digests,
+    );
+    let mut rng = DeterministicNormalRng::new(effective_seed);
     let draws = draw_h3_image_rng(&mut rng, &ref_raw_grids, target_lat_h, target_lat_w).map_err(
         |e| AuthorError::InvalidOp {
             op: "draw_h3_image_rng".into(),

@@ -39,7 +39,7 @@ use strassen_media::image::composite_rgba8_over_white;
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8, resize_cover_crop_rgba8};
 use strassen_model::diffusion::{
     STAGE_DECODING, STAGE_DENOISING, STAGE_ENCODING_PROMPT, STAGE_LOADING_TEXT_ENCODER,
-    compute_aspect_snapped_size, reference_conditioned_noise_stream,
+    compute_aspect_snapped_size, reference_conditioned_torch_cpu_noise,
     rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1,
 };
 use strassen_model::entrypoint_pkg::{
@@ -48,7 +48,7 @@ use strassen_model::entrypoint_pkg::{
 };
 use strassen_model::media::{
     probe_staged_image_dims, renumber_promoted_angle_ref_labels, shift_angle_ref_labels,
-    staged_image_path, take_edit_references,
+    staged_image_path, staged_media_digest, take_edit_references,
 };
 use strassen_model::prepare::{normalize_request_for_spec, positive_steps, take_wire_field};
 use strassen_model::{BoundReferenceRecord, ModelError, PddPlan, TextEncodeRefMedia, TextEncodeRequest, WeightSlots};
@@ -207,17 +207,17 @@ pub fn qwen_image_2_text_encode_request(
 ///   matching `torch.randn((1, 1, C, H, W), seed).view(1, C, H*W).transpose(1, 2)` bit-for-bit.
 /// - **Reference editing / multi-ref (`!ref_digests.is_empty()`):** deterministic non-zero stream
 ///   (`| 1`) hashed from ordered reference content digests via
-///   [`reference_conditioned_noise_stream`], preventing rectified-flow same-noise self-resonance.
+///   [`reference_conditioned_torch_cpu_noise`], preventing rectified-flow same-noise self-resonance.
 pub fn qwen2_latent_noise_spec(
     seed: u64,
     target_len: usize,
     channels: usize,
     ref_digests: &[String],
 ) -> NoiseSpec {
-    let stream = reference_conditioned_noise_stream(QWEN2_I2I_NOISE_DOMAIN, ref_digests);
-    NoiseSpec::new(
-        Rng::TorchCpu,
-        NoiseKey::new(seed, stream, 0),
+    reference_conditioned_torch_cpu_noise(
+        seed,
+        QWEN2_I2I_NOISE_DOMAIN,
+        ref_digests,
         [1, target_len, channels],
         DType::F32,
     )
@@ -879,17 +879,6 @@ struct BuiltLayout {
     has_outpaint: bool,
 }
 
-fn digest_file(path: &std::path::Path) -> String {
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return String::new();
-    };
-    let mut hash = tensorfs::sha256::Sha256::new();
-    if std::io::copy(&mut file, &mut hash).is_err() {
-        return String::new();
-    }
-    format!("sha256:{}", tensorfs::sha256::hex(&hash.finish()))
-}
-
 fn resolve_ref_dims(
     upscale: bool,
     has_edit_target: bool,
@@ -1032,7 +1021,7 @@ fn build_resolved_layout(
         let mut digest = String::new();
         if staged.is_some() {
             let path = staged_image_path(media)?.to_path_buf();
-            digest = digest_file(&path);
+            digest = staged_media_digest(media);
             staged_media.push(StagedMediaRegistration {
                 artifact_id: art_id.clone(),
                 path,

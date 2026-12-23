@@ -38,6 +38,7 @@ use strassen_model::entrypoint_pkg::{
 use strassen_model::prepare::normalize_request_for_spec;
 use strassen_model::{
     ModelError, Result as ModelResult, TextEncodeRefMedia, TextEncodeRequest, WeightSlots,
+    reference_conditioned_seed,
 };
 use tensorfs::store::Checkpoint;
 
@@ -78,6 +79,7 @@ const VAE_DECODER_SLOT: &str = "vae_decoder";
 const TE_SLOT: &str = "text_encoder";
 const PH3_LAYOUT_SLOT: &str = "ph3_image_layout";
 const PH3_META_RESOURCE_KEY: &str = "p_h3_image:session_meta";
+const PH3_IMAGE_I2I_NOISE_DOMAIN: &str = "p-h3-image.i2i-noise-stream/1:";
 
 pub const TAP_PH3_TEXT_HIDDEN: &str = "text.hidden";
 pub const TAP_PH3_LATENT_FINAL: &str = "latent.final";
@@ -901,7 +903,13 @@ async fn run_ph3_entrypoint<'r>(
     })?;
 
     req.check_cancelled()?;
-    let mut rng = DeterministicNormalRng::new(layout.seed);
+    let ref_digests: Vec<String> = layout.references.iter().map(|r| r.digest.clone()).collect();
+    let effective_seed = reference_conditioned_seed(
+        layout.seed,
+        PH3_IMAGE_I2I_NOISE_DOMAIN,
+        &ref_digests,
+    );
+    let mut rng = DeterministicNormalRng::new(effective_seed);
     let draws = draw_ph3_image_rng(&mut rng, &ref_grids, target_lat_h, target_lat_w).map_err(
         |e| AuthorError::InvalidOp {
             op: "draw_ph3_image_rng".into(),

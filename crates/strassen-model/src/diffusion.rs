@@ -18,7 +18,7 @@ use strassen::adapter::{
 };
 use strassen::diffusion::f32_to_bf16_bits;
 use strassen::noise::Noise;
-use strassen::{DType, QuantLane, StepYieldLoopGuard};
+use strassen::{DType, NoiseKey, NoiseSpec, QuantLane, Rng, StepYieldLoopGuard};
 use strassen_media::image::{
     composite_rgba8_over_white, f32_chw_to_rgb_u8, f32_chw_to_rgba_u8, nchw_f32_to_rgb8,
     rgb8_to_nchw_f32, rgb8_to_nchw_neg1_1, rgb8_to_rgba8, rgba8_to_nchw_neg1_1,
@@ -318,6 +318,38 @@ pub fn reference_conditioned_noise_stream(domain: &str, ref_digests: &[String]) 
     h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     h ^= h >> 31;
     ((h as u32) ^ ((h >> 32) as u32)) | 1
+}
+
+/// Build a [`Rng::TorchCpu`] [`NoiseSpec`] whose stream is `0` when `ref_digests` is empty
+/// (bit-identical to `NoiseSpec::torch_cpu(seed, shape, dtype)` for 0-reference T2I) and a
+/// deterministic non-zero stream from [`reference_conditioned_noise_stream`] when conditioning on
+/// one or more ordered reference images.
+pub fn reference_conditioned_torch_cpu_noise(
+    seed: u64,
+    domain: &str,
+    ref_digests: &[String],
+    shape: impl Into<Vec<usize>>,
+    dtype: DType,
+) -> NoiseSpec {
+    let stream = reference_conditioned_noise_stream(domain, ref_digests);
+    NoiseSpec::new(Rng::TorchCpu, NoiseKey::new(seed, stream, 0), shape, dtype)
+}
+
+/// Derive a deterministic `u64` seed for models that draw through a seed-only RNG.
+///
+/// Returns `seed` unchanged when `ref_digests` is empty (0-reference T2I bit-identical) and mixes
+/// `(seed, reference_conditioned_noise_stream(domain, ref_digests))` via SplitMix64 avalanche when
+/// `!ref_digests.is_empty()` so same-seed edits never reuse the source image's initial noise.
+pub fn reference_conditioned_seed(seed: u64, domain: &str, ref_digests: &[String]) -> u64 {
+    let stream = reference_conditioned_noise_stream(domain, ref_digests);
+    if stream == 0 {
+        return seed;
+    }
+    let mut z = (seed ^ u64::from(stream).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        .wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
 }
 
 /// Validate `ctx.attention_backend()`, `ctx.quant_policy()`, and `ctx.profile()` against
@@ -1393,5 +1425,63 @@ mod tests {
             ),
             (32, 32, Some((0, 8, 32, 24)), true)
         );
+    }
+
+    #[test]
+    fn reference_conditioned_noise_helpers_isolate_edits_and_preserve_t2i() {
+        let dom = "test-edit.i2i-noise-stream/1:";
+        // 0-ref T2I -> stream 0 (bit-identical to NoiseSpec::torch_cpu) and unchanged seed.
+        assert_eq!(reference_conditioned_noise_stream(dom, &[]), 0);
+        assert_eq!(
+            reference_conditioned_torch_cpu_noise(42, dom, &[], [16, 64], DType::F32),
+            NoiseSpec::torch_cpu(42, [16, 64], DType::F32)
+        );
+        assert_eq!(reference_conditioned_seed(42, dom, &[]), 42);
+
+        // 1-ref edit -> non-zero deterministic stream & distinct seed per digest.
+        let ref_a = vec!["sha256:aaaa1111".to_owned()];
+        let ref_b = vec!["sha256:bbbb2222".to_owned()];
+        let s_a1 = reference_conditioned_noise_stream(dom, &ref_a);
+        let s_a2 = reference_conditioned_noise_stream(dom, &ref_a);
+        let s_b = reference_conditioned_noise_stream(dom, &ref_b);
+        assert_ne!(s_a1, 0);
+        assert_eq!(s_a1 & 1, 1);
+        assert_eq!(s_a1, s_a2);
+        assert_ne!(s_a1, s_b);
+        assert_eq!(
+            reference_conditioned_torch_cpu_noise(42, dom, &ref_a, [16, 64], DType::F32).key,
+            NoiseKey::new(42, s_a1, 0)
+        );
+        let seed_a1 = reference_conditioned_seed(42, dom, &ref_a);
+        assert_eq!(seed_a1, reference_conditioned_seed(42, dom, &ref_a));
+        assert_ne!(seed_a1, 42);
+        assert_ne!(seed_a1, reference_conditioned_seed(42, dom, &ref_b));
+
+        // Reversed reference order -> distinct stream & seed.
+        let ab = vec!["sha256:aaaa".to_owned(), "sha256:bbbb".to_owned()];
+        let ba = vec!["sha256:bbbb".to_owned(), "sha256:aaaa".to_owned()];
+        assert_ne!(
+            reference_conditioned_noise_stream(dom, &ab),
+            reference_conditioned_noise_stream(dom, &ba)
+        );
+        assert_ne!(
+            reference_conditioned_seed(42, dom, &ab),
+            reference_conditioned_seed(42, dom, &ba)
+        );
+
+        // `staged_media_digest` prefers pre-populated `ResolvedStagedMedia.sha256` without disk I/O.
+        let mut staged = cozy_plugin_spec::StagedInputs::new();
+        let mut item = cozy_plugin_spec::ResolvedStagedMedia::from_path(
+            "img0",
+            cozy_plugin_spec::MediaKind::Image,
+            std::path::PathBuf::from("/nonexistent/never-read.png"),
+        );
+        item.sha256 = Some("ABCD1234".to_owned());
+        staged.insert(item);
+        let mut media = StagedMedia::from_wire_value("ref", serde_json::json!("img0")).unwrap();
+        media
+            .resolve("ref", cozy_plugin_spec::MediaKind::Image, &staged)
+            .unwrap();
+        assert_eq!(crate::media::staged_media_digest(&media), "sha256:abcd1234");
     }
 }
