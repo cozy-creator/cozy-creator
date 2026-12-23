@@ -59,7 +59,8 @@ pub use dma_stage::{
     PinnedDmaRing,
 };
 pub use executor::{
-    CpuFaultInjector, CpuRefBackend, ExecBackend, ExecError, ExecOutput, OomStepDownRunner,
+    CompiledPlanCache, CompiledPlanCacheStats, CompiledPlanKey, CpuFaultInjector, CpuRefBackend,
+    DEFAULT_COMPILED_PLAN_CACHE_CAP, ExecBackend, ExecError, ExecOutput, OomStepDownRunner,
     StepDownAttempt, StepDownOutcome, StepDownReceipt, execute_plan, execute_plan_with_bindings,
 };
 pub use graph::{

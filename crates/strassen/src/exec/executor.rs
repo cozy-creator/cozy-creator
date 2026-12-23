@@ -12,7 +12,9 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -24,7 +26,7 @@ use crate::exec::graph::{
 use crate::exec::kernels::{ExecTarget, KernelChoice, PlanError};
 use crate::exec::planner::{
     ArenaSlice, CompiledPlan, EventId, HardwareBudget, PlanLadder, ResidencyMode, RowTile,
-    ScheduleOp, SlotRef, tiled_tensor_desc,
+    ScheduleOp, SlotRef, VMM_PAGE_GRANULARITY_BYTES, tiled_tensor_desc,
 };
 use crate::exec::tensor_store::{
     BoundExecOutput, BoundOutputValue, DeviceTensorId, ExecInput, ExecOutputBinding,
@@ -90,6 +92,264 @@ pub enum ExecError {
     InvalidTensorBinding { context: String, detail: String },
     #[error("unsupported execution configuration at {context}: {detail}")]
     Unsupported { context: String, detail: String },
+}
+
+/// Default maximum number of compiled plans retained in [`CompiledPlanCache`].
+pub const DEFAULT_COMPILED_PLAN_CACHE_CAP: usize = 64;
+
+const PLAN_KEY_FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const PLAN_KEY_FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+struct PlanKeyFnv64(u64);
+
+impl PlanKeyFnv64 {
+    #[inline]
+    fn new() -> Self {
+        Self(PLAN_KEY_FNV_OFFSET)
+    }
+}
+
+impl Hasher for PlanKeyFnv64 {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(PLAN_KEY_FNV_PRIME);
+        }
+        self.0 = h;
+    }
+}
+
+#[inline]
+fn quantize_budget_vmm(bytes: u64) -> u64 {
+    if bytes < VMM_PAGE_GRANULARITY_BYTES {
+        bytes
+    } else {
+        bytes & !(VMM_PAGE_GRANULARITY_BYTES - 1)
+    }
+}
+
+/// Complete structural lookup key for [`CompiledPlanCache`] (`cr-469` Phase 2).
+///
+/// Keyed by recorded [`GraphFingerprint`] (encoding exact shapes/sequence length, ops, and
+/// weights), [`ExecTarget`], Ulysses `world_size`, attention-policy digest (dense vs block-sparse
+/// / Sol / causal masks & precision contracts), and quantized memory budget class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CompiledPlanKey {
+    pub graph_fingerprint: GraphFingerprint,
+    pub target: ExecTarget,
+    pub world_size: usize,
+    pub attention_policy_digest: u64,
+    pub mem_budget_class: u64,
+}
+
+impl CompiledPlanKey {
+    /// Compute a discrete VMM-page-aligned memory budget class from `budget`.
+    pub fn mem_budget_class_for(budget: &HardwareBudget) -> u64 {
+        let mut h = PlanKeyFnv64::new();
+        quantize_budget_vmm(budget.usable_vram_bytes).hash(&mut h);
+        budget.vram_cap_bytes.map(quantize_budget_vmm).hash(&mut h);
+        quantize_budget_vmm(budget.effective_cap_bytes()).hash(&mut h);
+        h.finish()
+    }
+
+    /// Derive a deterministic structural digest of every attention site's mask, sparsity,
+    /// precision contract, and sequence-parallel flag in `graph`.
+    pub fn attention_policy_digest_for_graph(graph: &OpGraph) -> u64 {
+        let mut h = PlanKeyFnv64::new();
+        for node in &graph.nodes {
+            match &node.op {
+                OpKind::Attention(params) => {
+                    0u8.hash(&mut h);
+                    node.id.0.hash(&mut h);
+                    node.sequence_parallel.hash(&mut h);
+                    params.hash(&mut h);
+                    node.precision.hash(&mut h);
+                }
+                OpKind::MaskedAttention { params, .. } => {
+                    1u8.hash(&mut h);
+                    node.id.0.hash(&mut h);
+                    node.sequence_parallel.hash(&mut h);
+                    params.hash(&mut h);
+                    node.precision.hash(&mut h);
+                }
+                _ => {}
+            }
+        }
+        h.finish()
+    }
+
+    /// Build a [`CompiledPlanKey`] directly from `(graph, target, budget)`, extracting
+    /// `world_size` and the attention-policy digest from `graph`.
+    pub fn from_graph(graph: &OpGraph, target: ExecTarget, budget: &HardwareBudget) -> Self {
+        Self::from_graph_with_attention_policy(
+            graph,
+            target,
+            budget,
+            Self::attention_policy_digest_for_graph(graph),
+        )
+    }
+
+    /// Build a [`CompiledPlanKey`] with an explicit caller-supplied `attention_policy_digest`.
+    pub fn from_graph_with_attention_policy(
+        graph: &OpGraph,
+        target: ExecTarget,
+        budget: &HardwareBudget,
+        attention_policy_digest: u64,
+    ) -> Self {
+        Self {
+            graph_fingerprint: graph.fingerprint,
+            target,
+            world_size: graph.ulysses_rank.world_size,
+            attention_policy_digest,
+            mem_budget_class: Self::mem_budget_class_for(budget),
+        }
+    }
+}
+
+/// Telemetry counters for [`CompiledPlanCache`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompiledPlanCacheStats {
+    pub capacity: usize,
+    pub len: usize,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+}
+
+/// Bounded LRU cache of immutable `Arc<CompiledPlan>`s keyed by [`CompiledPlanKey`] (`cr-469`).
+///
+/// Warm executions of identical `(seq_len, world_size, sparse_mode, target, mem_budget_class)`
+/// reuse the already-compiled `Arc<CompiledPlan>` in O(log N) (`< 1 ms`) instead of recompiling
+/// the full residency schedule on every run.
+#[derive(Debug)]
+pub struct CompiledPlanCache {
+    capacity: usize,
+    tick: u64,
+    entries: HashMap<CompiledPlanKey, (Arc<CompiledPlan>, u64)>,
+    lru: BTreeMap<u64, CompiledPlanKey>,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+}
+
+impl Default for CompiledPlanCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_COMPILED_PLAN_CACHE_CAP)
+    }
+}
+
+impl CompiledPlanCache {
+    /// Create a bounded LRU cache retaining at most `capacity` compiled plans.
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            tick: 0,
+            entries: HashMap::with_capacity(capacity.min(DEFAULT_COMPILED_PLAN_CACHE_CAP)),
+            lru: BTreeMap::new(),
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+        }
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub fn stats(&self) -> CompiledPlanCacheStats {
+        CompiledPlanCacheStats {
+            capacity: self.capacity,
+            len: self.entries.len(),
+            hits: self.hits,
+            misses: self.misses,
+            evictions: self.evictions,
+        }
+    }
+
+    #[inline]
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    /// Look up `key`, promoting it to most-recently-used on hit.
+    pub fn get(&mut self, key: &CompiledPlanKey) -> Option<Arc<CompiledPlan>> {
+        let Some(&(_, old_tick)) = self.entries.get(key) else {
+            self.misses = self.misses.saturating_add(1);
+            return None;
+        };
+        let new_tick = self.next_tick();
+        self.lru.remove(&old_tick);
+        self.lru.insert(new_tick, *key);
+        let entry = self.entries.get_mut(key).expect("entry checked above");
+        entry.1 = new_tick;
+        self.hits = self.hits.saturating_add(1);
+        Some(Arc::clone(&entry.0))
+    }
+
+    /// Insert `plan` under `key`, evicting the least-recently-used entry if at capacity.
+    pub fn insert(&mut self, key: CompiledPlanKey, plan: Arc<CompiledPlan>) {
+        if self.capacity == 0 {
+            return;
+        }
+        if let Some((_, old_tick)) = self.entries.remove(&key) {
+            self.lru.remove(&old_tick);
+        }
+        while self.entries.len() >= self.capacity {
+            let Some((&oldest_tick, _)) = self.lru.iter().next() else {
+                break;
+            };
+            if let Some(evicted_key) = self.lru.remove(&oldest_tick) {
+                self.entries.remove(&evicted_key);
+                self.evictions = self.evictions.saturating_add(1);
+            }
+        }
+        let tick = self.next_tick();
+        self.lru.insert(tick, key);
+        self.entries.insert(key, (plan, tick));
+    }
+
+    /// Look up `key` or compile via `compile()`, returning `(plan, cache_hit)`.
+    pub fn get_or_compile<F>(
+        &mut self,
+        key: CompiledPlanKey,
+        compile: F,
+    ) -> Result<(Arc<CompiledPlan>, bool), PlanError>
+    where
+        F: FnOnce() -> Result<CompiledPlan, PlanError>,
+    {
+        if let Some(hit) = self.get(&key) {
+            return Ok((hit, true));
+        }
+        let compiled = Arc::new(compile()?);
+        self.insert(key, Arc::clone(&compiled));
+        Ok((compiled, false))
+    }
+
+    /// Evict all cached compiled plans.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.lru.clear();
+    }
 }
 
 /// Output bytes and execution receipt returned by [`execute_plan`].
@@ -4255,5 +4515,147 @@ mod tests {
         OomStepDownRunner::run_with_bindings(&graph, &ladder, &mut probe, &bound_in, &BTreeMap::new())
             .unwrap();
         assert_eq!(probe.captures, 2, "run_with_bindings must opt into capture");
+    }
+
+    #[test]
+    fn compiled_plan_cache_hits_invalidates_on_shape_world_size_sparse_and_evicts_lru() {
+        use crate::exec::ulysses::UlyssesRankConfig;
+
+        let build_attn_graph = |seq: usize, ws: usize, sparse: bool| {
+            let mut gb = GraphBuilder::new();
+            gb.set_ulysses_rank(UlyssesRankConfig::new(0, ws).unwrap());
+            let heads = 56usize;
+            let hd = 64usize;
+            let d = TensorDesc::contiguous(vec![1, seq / ws, heads, hd], DType::Bf16);
+            let (q, k, v) = (gb.input("q", d.clone()), gb.input("k", d.clone()), gb.input("v", d));
+            let mask = if sparse {
+                AttentionMask::sol_block_sparse(128, 1.0)
+            } else {
+                AttentionMask::Dense
+            };
+            let prec = if sparse {
+                PrecisionReq::exact_dense()
+                    .with_sparsity(SparsityMask::DENSE.union(SparsityMask::BLOCK_SPARSE))
+            } else {
+                PrecisionReq::exact_dense()
+            };
+            let o = if ws > 1 {
+                gb.attention_sequence_parallel(
+                    "sp_attn",
+                    q,
+                    k,
+                    v,
+                    AttentionParams {
+                        heads,
+                        kv_heads: heads,
+                        head_dim: hd,
+                        mask,
+                        scale: None,
+                    },
+                    prec,
+                    &[],
+                    &[],
+                )
+            } else {
+                gb.attention(
+                    "attn",
+                    q,
+                    k,
+                    v,
+                    AttentionParams {
+                        heads,
+                        kv_heads: heads,
+                        head_dim: hd,
+                        mask,
+                        scale: None,
+                    },
+                    prec,
+                    &[],
+                    &[],
+                )
+            };
+            gb.mark_output(o);
+            gb.finish().unwrap()
+        };
+
+        let budget_80g = HardwareBudget {
+            usable_vram_bytes: 80 << 30,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 8,
+            block_compute_ms_hint: 1.0,
+        };
+        let budget_24g = HardwareBudget {
+            usable_vram_bytes: 24 << 30,
+            ..budget_80g
+        };
+
+        let g_dense_w4 = build_attn_graph(256, 4, false);
+        let g_sparse_w4 = build_attn_graph(256, 4, true);
+        let g_dense_w4_long = build_attn_graph(512, 4, false);
+        let g_dense_w8 = build_attn_graph(256, 8, false);
+
+        let k_dense_w4 = CompiledPlanKey::from_graph(&g_dense_w4, ExecTarget::CpuRef, &budget_80g);
+        let k_sparse_w4 = CompiledPlanKey::from_graph(&g_sparse_w4, ExecTarget::CpuRef, &budget_80g);
+        let k_long_w4 =
+            CompiledPlanKey::from_graph(&g_dense_w4_long, ExecTarget::CpuRef, &budget_80g);
+        let k_dense_w8 = CompiledPlanKey::from_graph(&g_dense_w8, ExecTarget::CpuRef, &budget_80g);
+        let k_dense_w4_24g =
+            CompiledPlanKey::from_graph(&g_dense_w4, ExecTarget::CpuRef, &budget_24g);
+
+        assert_ne!(k_dense_w4, k_sparse_w4, "dense vs sparse must produce distinct cache keys");
+        assert_ne!(
+            k_dense_w4.attention_policy_digest, k_sparse_w4.attention_policy_digest,
+            "dense vs sparse attention_policy_digest must differ"
+        );
+        assert_ne!(k_dense_w4, k_long_w4, "seq_len change must invalidate cache key");
+        assert_ne!(k_dense_w4, k_dense_w8, "world_size change must invalidate cache key");
+        assert_ne!(k_dense_w4.world_size, k_dense_w8.world_size);
+        assert_ne!(k_dense_w4, k_dense_w4_24g, "mem_budget_class change must invalidate cache key");
+
+        // Bounded capacity = 2 LRU cache: compile dense + sparse, verify warm hit returns exact
+        // Arc without recompiling, then verify LRU eviction keeps the most recently used entry.
+        let mut cache = CompiledPlanCache::new(2);
+        let mut compile_calls = 0usize;
+        let compile_primary = |g: &OpGraph, b: &HardwareBudget, calls: &mut usize| {
+            *calls += 1;
+            compile_plan_ladder(g, ExecTarget::CpuRef, b)
+                .map(|mut l| l.plans.remove(0))
+        };
+
+        let (p_dense_1, hit1) = cache
+            .get_or_compile(k_dense_w4, || compile_primary(&g_dense_w4, &budget_80g, &mut compile_calls))
+            .unwrap();
+        assert!(!hit1);
+        assert_eq!(compile_calls, 1);
+
+        let (p_sparse_1, hit2) = cache
+            .get_or_compile(k_sparse_w4, || compile_primary(&g_sparse_w4, &budget_80g, &mut compile_calls))
+            .unwrap();
+        assert!(!hit2);
+        assert_eq!(compile_calls, 2);
+
+        // Warm hit on dense promotes `k_dense_w4` to MRU (making `k_sparse_w4` LRU).
+        let (p_dense_2, hit3) = cache
+            .get_or_compile(k_dense_w4, || unreachable!("warm dense hit must not recompile"))
+            .unwrap();
+        assert!(hit3);
+        assert!(Arc::ptr_eq(&p_dense_1, &p_dense_2));
+        assert_eq!(compile_calls, 2);
+
+        // Inserting a 3rd distinct key (`seq_len = 512`) must evict LRU (`k_sparse_w4`), keeping
+        // `k_dense_w4` warm and capping `len() == 2`.
+        let (_p_long, hit4) = cache
+            .get_or_compile(k_long_w4, || compile_primary(&g_dense_w4_long, &budget_80g, &mut compile_calls))
+            .unwrap();
+        assert!(!hit4);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.stats().evictions, 1);
+        assert!(cache.get(&k_dense_w4).is_some(), "MRU dense plan must survive LRU eviction");
+        assert!(
+            cache.get(&k_sparse_w4).is_none(),
+            "LRU sparse plan must be evicted when capacity=2 is exceeded"
+        );
+        assert!(Arc::strong_count(&p_sparse_1) == 1);
     }
 }

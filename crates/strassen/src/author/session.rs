@@ -37,8 +37,11 @@ use crate::v1::engine::Engine;
 
 /// Default maximum compiled plans retained in [`AuthorSession`]'s bounded LRU cache.
 pub const DEFAULT_PLAN_CACHE_MAX_ENTRIES: usize = 64;
-/// Default maximum estimated host metadata bytes retained in [`AuthorSession`]'s plan cache (16 MiB).
-pub const DEFAULT_PLAN_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Default maximum estimated host metadata bytes retained in [`AuthorSession`]'s plan cache
+/// (128 MiB — keeps Rank-0 / single-GPU multi-phase plans such as 50-block Dense DiT + 50-block
+/// Sparse DiT + 36-block Video VAE + Audio VAE simultaneously warm across clip lengths without
+/// thrashing ~2.5–3.2 s of CPU plan recompilation on every warm 8-step video, `cr-469` Phase 2).
+pub const DEFAULT_PLAN_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
 /// Default maximum `.reusable()` result entries retained in [`AuthorSession`]'s bounded cache (`A15`).
 pub const DEFAULT_REUSABLE_CACHE_MAX_ENTRIES: usize = 32;
 /// Default maximum payload bytes retained in [`AuthorSession`]'s `.reusable()` cache (128 MiB, `A15`).
@@ -2330,5 +2333,36 @@ mod tests {
             "resumed state must accumulate 1.0 + 2*2.0 = 5.0 across yield boundary, got {:?}",
             &out[..4]
         );
+    }
+
+    #[test]
+    fn default_plan_cache_retains_rank0_multi_phase_dense_sparse_and_vae_without_thrashing() {
+        // Regression test (`cr-469` Phase 2): under the old 16 MiB default cap, Rank 0 / W=1
+        // running 50-block Dense DiT + 50-block Sparse DiT + 36-block Video VAE + Audio VAE
+        // evicted Dense/Sparse on every request, forcing ~2.5-3.2 s CPU recompilation on warm runs.
+        assert!(
+            DEFAULT_PLAN_CACHE_MAX_BYTES >= 128 * 1024 * 1024,
+            "default plan cache byte cap must fit multi-phase DiT + VAE plans concurrently"
+        );
+        let mut s = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 8));
+        s.rebind_weights(Arc::new(CheckpointWeightStore::new()));
+        let phases = [1.0_f32, 2.0, 3.0, 4.0]; // Dense DiT, Sparse DiT, Video VAE, Audio VAE
+        for round in 0..2 {
+            let mut h = SessionRequestHost::new(&mut s);
+            with_request(&mut h, |r| {
+                for &scale in &phases {
+                    let x = ready(r.import(HostTensor::from_f32(&[1.0], [1]).unwrap())).unwrap();
+                    let _ = ready(r.compute(&x, |ops, t| ops.scale(t, scale))).unwrap();
+                }
+            });
+            if round == 0 {
+                assert_eq!(s.plan_cache_misses(), 4);
+                assert_eq!(s.plan_cache_hits(), 0);
+            } else {
+                assert_eq!(s.plan_cache_misses(), 4, "warm round must have 0 plan cache misses");
+                assert_eq!(s.plan_cache_hits(), 4, "warm round must hit all 4 cached phases");
+            }
+        }
+        assert_eq!(s.cached_plan_count(), 4);
     }
 }
