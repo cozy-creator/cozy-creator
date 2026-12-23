@@ -377,10 +377,9 @@ fn validate_tensor_encoding(tensor: &Tensor) -> Result<Enc, String> {
         return Err("cols not divisible by rotation_size".into());
     }
     match encoding.scheme.as_str() {
-        "fp8.tensorwise" => Ok(Enc::Fp8),
         "int8.rowwise" | "int8.tensorwise" => Ok(Enc::Int8),
         _ => match ExecLayout::validate_canonical(tensor).map_err(|e| e.to_string())? {
-            ExecLayout::Fp8Rowwise => Ok(Enc::Fp8),
+            ExecLayout::Fp8Rowwise | ExecLayout::Fp8Tensorwise => Ok(Enc::Fp8),
             ExecLayout::Int8ConvRot | ExecLayout::W4a8ConvRot => Ok(Enc::Int8),
             ExecLayout::Nvfp4 | ExecLayout::SvdqNvfp4 => Ok(Enc::NvFp4),
             ExecLayout::Ggml(GgmlQuant::Q8_0) => Ok(Enc::GgmlQ8_0),

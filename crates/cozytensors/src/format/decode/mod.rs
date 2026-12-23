@@ -351,6 +351,27 @@ pub fn planned<R>(
     })
 }
 
+/// Validate the physical metadata of an encoded tensor before loading any bytes.
+/// A plain tensor has no codec. Its location is checked by the header reader.
+pub fn check_tensor_metadata(tensor: &super::Tensor) -> Result<()> {
+    let super::Body::Encoded { encoding, parts } = &tensor.body else {
+        return Ok(());
+    };
+    let metadata = parts
+        .iter()
+        .map(|p| {
+            let len = usize::try_from(p.length).map_err(|_| {
+                Error::Decode(format!("tensor {:?}: part {:?} is too large for this host", tensor.key, p.role))
+            })?;
+            Ok(PartMetadata { role: &p.role, dtype: &p.dtype, shape: &p.shape, len })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    check_metadata(&tensor.dtype, &tensor.shape, encoding, &metadata).map_err(|err| match err {
+        Error::Decode(message) => Error::Decode(format!("tensor {:?}: {message}", tensor.key)),
+        other => other,
+    })
+}
+
 /// Metadata preflight using the existing registry; no data is read or device initialized.
 pub fn check_metadata(
     dtype: &Dtype,
