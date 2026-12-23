@@ -1493,3 +1493,168 @@ fn cli_ev025_pruned_subcommands_abort_early_flags_and_bench_rc_with_comfyui_dry_
     assert!(stdout.contains("cozy_runs=1 comfyui_runs=1"), "stdout:\n{stdout}");
     assert!(out_dir.join("index.html").is_file());
 }
+
+#[test]
+fn cli_bench_rc_no_vlm_conflicts_and_native_scorer_coverage() {
+    use cozy_eval::bench::{BenchCache, CozyRunner, CozyRunnerConfig, PromptCase, find_model_spec};
+    use serde_json::{Value, json};
+
+    let bin = env!("CARGO_BIN_EXE_cozy-eval");
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. `bench rc` exposes `--no-vlm` and the same native weight options as `bench report`.
+    for sub in ["rc", "report"] {
+        let help = Command::new(bin).args(["bench", sub, "--help"]).output().unwrap();
+        assert!(help.status.success());
+        let text = String::from_utf8_lossy(&help.stdout);
+        for flag in ["--yunet-model", "--arcface-model", "--face-id-dir", "--clip-vision-model", "--dinov2-weights"] {
+            assert!(text.contains(flag), "bench {sub} missing {flag}");
+        }
+        if sub == "rc" {
+            assert!(text.contains("--no-vlm"), "bench rc missing --no-vlm");
+        }
+    }
+
+    // 2. `--no-vlm` is mutually exclusive with explicit VLM flags on `VlmBackendArgs` / `BenchRcArgs`.
+    for conflict in [
+        vec!["--vlm-url", "http://127.0.0.1:8080/v1"],
+        vec!["--vlm-api-key", "secret"],
+        vec!["--vlm-model", "qwen"],
+        vec!["--vlm-preset", "viescore"],
+        vec!["--vlm-batch-size", "2"],
+    ] {
+        let out = Command::new(bin)
+            .args(["bench", "rc", "--machine", "pod", "--version", "0.30.0-rc.1", "--no-vlm", "--dry-run"])
+            .args(&conflict)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "--no-vlm accepted {conflict:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("--no-vlm") && err.contains(conflict[0]), "{err}");
+    }
+
+    // 3. Invalid/empty native weight flags fail before touching cache or remote work.
+    let empty_file = dir.path().join("empty.safetensors");
+    std::fs::write(&empty_file, []).unwrap();
+    for (flag, val, expected) in [
+        ("--yunet-model", empty_file.to_str().unwrap(), "requires --arcface-model"),
+        ("--arcface-model", empty_file.to_str().unwrap(), "requires --yunet-model"),
+        ("--face-id-dir", dir.path().join("missing-dir").to_str().unwrap(), "does not exist"),
+        ("--dinov2-weights", empty_file.to_str().unwrap(), "non-empty"),
+        ("--clip-text-model", empty_file.to_str().unwrap(), "retired"),
+    ] {
+        let out = Command::new(bin)
+            .current_dir(dir.path())
+            .args(["bench", "rc", "--machine", "pod", "--version", "0.30.0-rc.1", "--no-vlm", "--cache-dir", "no-cache", flag, val])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "bench rc accepted {flag}={val}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains(expected));
+        assert!(!dir.path().join("no-cache").exists());
+    }
+
+    // 4. Pre-populate a cached edit record and verify `bench rc --no-vlm` + `bench report`
+    //    compute deterministic SSIM + native DINOv2-I and record transparent `scoring` coverage.
+    let cache_dir = dir.path().join("cache");
+    let cache = BenchCache::open(&cache_dir).unwrap();
+    let make_png = |seed: u8| {
+        let mut rgb = vec![0u8; 24 * 24 * 3];
+        for (i, px) in rgb.chunks_exact_mut(3).enumerate() {
+            px[0] = seed.wrapping_add((i % 199) as u8);
+            px[1] = seed.wrapping_add(((i * 5) % 199) as u8);
+            px[2] = seed.wrapping_add(((i * 11) % 199) as u8);
+        }
+        strassen_media::encode_png_rgb(&rgb, 24, 24).unwrap()
+    };
+    let (ref_sha, ref_blob) = cache.put_blob_bytes(&make_png(20), "png").unwrap();
+    let (out_sha, out_blob) = cache.put_blob_bytes(&make_png(90), "png").unwrap();
+    let ref_abs = cache.blob_abs_path(&ref_blob);
+    let suite_path = dir.path().join("suite.json");
+    let case: PromptCase = serde_json::from_value(json!({
+        "id": "edit", "title": "Edit fixture", "category": "edit",
+        "prompt": "recolor background", "ref_paths": [ref_abs.to_str().unwrap()],
+        "seed": 42, "width": 24, "height": 24
+    }))
+    .unwrap();
+    std::fs::write(&suite_path, serde_json::to_string(&[&case]).unwrap()).unwrap();
+
+    let model = find_model_spec("flux-2").unwrap();
+    let runner = CozyRunner::new(CozyRunnerConfig {
+        cozy_version: "0.30.0-rc.1".into(),
+        gpu_sku: Some("h100-sxm5-80gb".into()),
+        dry_run: true,
+        ..Default::default()
+    });
+    let mut rec = runner.run_case(&cache, &model, &case, "raw", None).unwrap();
+    rec.status = "ok".into();
+    rec.output_blob = Some(out_blob);
+    rec.output_sha256 = Some(out_sha);
+    rec.ref_paths = vec![ref_blob];
+    rec.ref_sha256s = vec![ref_sha];
+    rec.metadata.insert("observed_steps".into(), json!(model.default_steps));
+    cache.put_record(&rec).unwrap();
+
+    let dino_weights = dir.path().join("dinov2_tiny.safetensors");
+    write_tiny_dinov2_safetensors_for_cli(&dino_weights);
+
+    let read_scoring = |out_dir: &std::path::Path| -> Value {
+        let doc: Value = serde_json::from_slice(&std::fs::read(out_dir.join("report-data.json")).unwrap()).unwrap();
+        doc["scoring"].clone()
+    };
+
+    // 4a. `bench rc --no-vlm --dry-run` skips scoring without loading weights.
+    let dry_out = dir.path().join("rep_dry");
+    let dry = Command::new(bin)
+        .args(["bench", "rc", "--machine", "unused", "--version", "0.30.0-rc.1", "--gpu", "h100-sxm5-80gb",
+            "--suite", suite_path.to_str().unwrap(), "--models", "flux-2", "--cases", "edit",
+            "--cache-dir", cache_dir.to_str().unwrap(), "--out", dry_out.to_str().unwrap(),
+            "--cozy-bin", dir.path().join("no-cozy").to_str().unwrap(),
+            "--no-vlm", "--dry-run", "--face-id-dir", "./missing"])
+        .output()
+        .unwrap();
+    assert!(dry.status.success(), "{}", String::from_utf8_lossy(&dry.stderr));
+    let dry_sc = read_scoring(&dry_out);
+    assert_eq!(dry_sc["skipped"], true);
+    assert_eq!(dry_sc["vlm_enabled"], false);
+    assert_eq!(dry_sc["ssim"], json!({"configured": false, "measured_records": 0}));
+    assert_eq!(dry_sc["face_id"], json!({"configured": false, "measured_records": 0}));
+
+    // 4b. `bench report` without native weights records SSIM only (`vlm_enabled: false`, no fake FaceID/DINOv2).
+    let rep_ssim = dir.path().join("rep_ssim");
+    let ssim_run = Command::new(bin)
+        .args(["bench", "report", "--suite", suite_path.to_str().unwrap(),
+            "--cache-dir", cache_dir.to_str().unwrap(), "--out", rep_ssim.to_str().unwrap(),
+            "--current-version", "0.30.0-rc.1"])
+        .output()
+        .unwrap();
+    assert!(ssim_run.status.success(), "{}", String::from_utf8_lossy(&ssim_run.stderr));
+    let ssim_sc = read_scoring(&rep_ssim);
+    assert_eq!(ssim_sc["skipped"], false);
+    assert_eq!(ssim_sc["vlm_enabled"], false);
+    assert_eq!(ssim_sc["native_device"], Value::Null);
+    assert_eq!(ssim_sc["native_input_sha256s"], json!([]));
+    assert_eq!(ssim_sc["ssim"], json!({"configured": true, "measured_records": 1}));
+    assert_eq!(ssim_sc["face_id"], json!({"configured": false, "measured_records": 0}));
+    assert_eq!(ssim_sc["dinov2_i"], json!({"configured": false, "measured_records": 0}));
+
+    // 4c. Live (non-dry-run) `bench rc --no-vlm --dinov2-weights` hits cache, skips VLM, and runs SSIM + DINOv2-I.
+    let rep_rc = dir.path().join("rep_rc_no_vlm");
+    let rc_run = Command::new(bin)
+        .args(["bench", "rc", "--machine", "unused", "--version", "0.30.0-rc.1", "--gpu", "h100-sxm5-80gb",
+            "--suite", suite_path.to_str().unwrap(), "--models", "flux-2", "--cases", "edit",
+            "--cache-dir", cache_dir.to_str().unwrap(), "--out", rep_rc.to_str().unwrap(),
+            "--cozy-bin", dir.path().join("no-cozy").to_str().unwrap(),
+            "--no-vlm", "--dinov2-weights", dino_weights.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(rc_run.status.success(), "{}", String::from_utf8_lossy(&rc_run.stderr));
+    let rc_sc = read_scoring(&rep_rc);
+    assert_eq!(rc_sc["skipped"], false);
+    assert_eq!(rc_sc["vlm_enabled"], false);
+    assert!(rc_sc["native_device"].is_string(), "{rc_sc}");
+    assert_eq!(rc_sc["native_input_sha256s"].as_array().unwrap().len(), 1);
+    assert_eq!(rc_sc["ssim"], json!({"configured": true, "measured_records": 1}));
+    assert_eq!(rc_sc["dinov2_i"], json!({"configured": true, "measured_records": 1}));
+    assert_eq!(rc_sc["face_id"], json!({"configured": false, "measured_records": 0}));
+    assert_eq!(rc_sc["clip_i"], json!({"configured": false, "measured_records": 0}));
+}
