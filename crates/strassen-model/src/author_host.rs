@@ -2480,15 +2480,6 @@ impl HostAuthorSession {
         self.last_vram_telemetry
     }
 
-    /// Current GPU bytes held by this session's backend (`resident_pinned + allocated_arena`).
-    #[inline]
-    pub fn resident_gpu_bytes(&self) -> u64 {
-        let sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
-        sess.backend()
-            .resident_pinned_bytes()
-            .saturating_add(sess.backend().allocated_arena_bytes() as u64)
-    }
-
     /// Snapshot of live backend execution telemetry (CUDA Graph captures/replays, DMA bytes, allocs).
     pub fn backend_stats(&self) -> strassen::exec::LiveBackendStats {
         self.session
