@@ -1265,7 +1265,7 @@ impl StrassenNativeTeService {
             return Err(ModelError::Strassen(Error::Unsupported(format!(
                 "multimodal request ({} media items) has no native vision tower on `{}`",
                 media_items.len(),
-                self.mounted.arch.as_str()
+                self.mounted.arch_id
             ))));
         }
 
