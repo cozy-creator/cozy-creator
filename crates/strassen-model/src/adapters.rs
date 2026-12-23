@@ -476,8 +476,7 @@ pub fn load_composed_checkpoint_loras(
     struct ComposedRef {
         #[serde(rename = "ref", default)]
         reference: String,
-        #[serde(default)]
-        scale: f64,
+        strength: f64,
         #[serde(default)]
         component: String,
         #[serde(default)]
@@ -530,7 +529,7 @@ pub fn load_composed_checkpoint_loras(
             } else {
                 ad.reference.clone()
             };
-            ordered_aliases.push((alias, label, ad.pdd, ad.scale as f32));
+            ordered_aliases.push((alias, label, ad.pdd, ad.strength as f32));
         }
     }
     for alias in layers_by_alias.keys() {
@@ -567,7 +566,7 @@ pub fn load_composed_checkpoint_loras(
     }
 
     let mut out = Vec::with_capacity(ordered_aliases.len());
-    for (alias, label, explicit_pdd, adapter_scale) in ordered_aliases {
+    for (alias, label, explicit_pdd, adapter_strength) in ordered_aliases {
         let is_pdd = explicit_pdd || pdd_alias.as_deref() == Some(alias.as_str());
         let Some(entries) = layers_by_alias.get(&alias) else {
             continue;
@@ -624,8 +623,8 @@ pub fn load_composed_checkpoint_loras(
             } else {
                 LoraFormat::StandardLora
             };
-            let eff_alpha = if adapter_scale.abs() > 1e-12 {
-                (entry.alpha * entry.strength / f64::from(adapter_scale)) as f32
+            let eff_alpha = if adapter_strength.abs() > 1e-12 {
+                (entry.alpha * entry.strength / f64::from(adapter_strength)) as f32
             } else {
                 entry.alpha as f32
             };
@@ -639,8 +638,8 @@ pub fn load_composed_checkpoint_loras(
             } else {
                 LoraFormat::StandardLora
             };
-            let strength = if adapter_scale.is_finite() && adapter_scale != 0.0 {
-                adapter_scale
+            let strength = if adapter_strength.is_finite() && adapter_strength != 0.0 {
+                adapter_strength
             } else {
                 1.0
             };
@@ -995,5 +994,88 @@ mod tests {
         assert_eq!(set.deltas_for("proj_a")[0].effective_scale, 8.0);
         // `proj_b` uses I32 scalar tensor alpha=8 -> 0.5 * 8 / 1 = 4.0
         assert_eq!(set.deltas_for("proj_b")[0].effective_scale, 4.0);
+    }
+
+    #[test]
+    fn composed_view_requires_adapter_strength_and_rejects_retired_scale() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = tensorfs::store::Store::shared(dir.path()).unwrap();
+        let mut chunk = vec![0u8; 4096 * 2];
+        for (i, v) in [1.0f32, 2.0].into_iter().enumerate() {
+            chunk[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in [3.0f32, 4.0].into_iter().enumerate() {
+            chunk[4096 + i * 4..4096 + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let obj = store.put_bytes(&chunk).unwrap();
+        let make_ck = |graph: Value| {
+            let graph_obj = store
+                .put_bytes(&serde_json::to_vec(&graph).unwrap())
+                .unwrap();
+            let mut assets = BTreeMap::new();
+            assets.insert(COMPOSED_ADAPTER_GRAPH_ASSET.to_owned(), graph_obj);
+            let comp = Component {
+                name: "transformer".into(),
+                class: ClassRef::new("cozy", "1", "Transformer"),
+                config: Config::new(),
+                tensors: vec![
+                    Tensor {
+                        key: "proj_a.lora_A.adapter_0.weight".into(),
+                        shape: vec![1, 2],
+                        dtype: Dtype::F32,
+                        body: Body::Data(Location {
+                            chunk: 0,
+                            offset: 0,
+                            length: 8,
+                        }),
+                    },
+                    Tensor {
+                        key: "proj_a.lora_B.adapter_0.weight".into(),
+                        shape: vec![2, 1],
+                        dtype: Dtype::F32,
+                        body: Body::Data(Location {
+                            chunk: 0,
+                            offset: 4096,
+                            length: 8,
+                        }),
+                    },
+                ],
+                assets,
+                ..Default::default()
+            };
+            let header =
+                Header::new(vec![obj.clone()], None, vec![comp], Metadata::new()).unwrap();
+            let id = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+            Arc::new(store.checkpoint_by_digest(&id.sha256).unwrap())
+        };
+
+        let layer = serde_json::json!({
+            "component": "transformer",
+            "target": "proj_a",
+            "adapter": "adapter_0",
+            "rank": 1,
+            "alpha": 2.0,
+            "strength": 0.75
+        });
+
+        // Current graph with `strength` loads cleanly.
+        let ok_ck = make_ck(serde_json::json!({
+            "adapters": [{"ref": "a/look@0.1.0", "strength": 0.75, "component": "transformer"}],
+            "layers": [layer.clone()]
+        }));
+        let loaded = load_composed_checkpoint_loras(&ok_ck, "transformer", false).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert!((loaded[0].adapter.strength - 0.75).abs() < 1e-6);
+
+        // Legacy graph with `scale` (missing `strength`) fails loudly instead of defaulting to 0.0.
+        let bad_ck = make_ck(serde_json::json!({
+            "adapters": [{"ref": "a/look@0.1.0", "scale": 0.75, "component": "transformer"}],
+            "layers": [layer]
+        }));
+        let err = load_composed_checkpoint_loras(&bad_ck, "transformer", false).unwrap_err();
+        assert!(
+            err.to_string().contains("strength"),
+            "missing `strength` must fail loudly, got: {err}"
+        );
     }
 }

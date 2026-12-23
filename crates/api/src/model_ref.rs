@@ -258,7 +258,7 @@ impl ModelRef {
             release: named.release,
             lane: named.lane,
             manifest: named.manifest,
-            scale: strength.to_owned(),
+            strength: strength.to_owned(),
             source: named.source,
             ..Default::default()
         }

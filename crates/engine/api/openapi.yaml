@@ -1040,12 +1040,12 @@ components:
         model: {type: string}
         profiles: {type: array, items: {type: string}}
         release: {type: string}
-        scale: {type: string, description: Canonical decimal; empty means 1.}
         source:
           type: string
           description: >-
             A provider source (`civitai://<version>`, `hf://…`) made here and normalized at ingest, under
             these reviewed `profiles` (none: the one its headers select); never with `model`.
+        strength: {type: string, description: Canonical decimal; empty means its recommended strength, else 1.}
     Adjustment:
       type: object
       description: One request field served other than as sent.
