@@ -66,7 +66,8 @@ pub use host_slab_pool::{
     widen_scale_slice_to_f32,
 };
 pub use executor::{
-    CpuFaultInjector, CpuRefBackend, ExecBackend, ExecError, ExecOutput, OomStepDownRunner,
+    CompiledPlanCache, CompiledPlanCacheStats, CompiledPlanKey, CpuFaultInjector, CpuRefBackend,
+    DEFAULT_COMPILED_PLAN_CACHE_CAP, ExecBackend, ExecError, ExecOutput, OomStepDownRunner,
     StepDownAttempt, StepDownOutcome, StepDownReceipt, execute_plan, execute_plan_with_bindings,
 };
 pub use graph::{
