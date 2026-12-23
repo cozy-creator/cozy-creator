@@ -385,13 +385,15 @@ mod tests {
         let exact = prepare_single_reference_rgba(&prep_sym.rgba8, 64, 64).unwrap();
         assert_eq!((exact.crop_box, exact.rgba8), (None, prep_sym.rgba8));
 
-        // 2. Multi-ref center-crop (40x36 -> 32x32) & premultiplied downscale (1040x1040 -> 1024x1024, zero dark fringe).
+        // 2. Multi-ref center-crop (40x36 -> 32x32) & premultiplied downscale (1040x1040 -> 1008x1008, zero dark fringe).
         let (crop_rgba, cw, ch) = prepare_multi_reference_rgba(&src_pad, 40, 36).unwrap();
         assert_eq!((cw, ch), (32, 32));
         assert_eq!((&crop_rgba[(16 * 32 + 4) * 4..][..4], crop_rgba[(16 * 32 + 28) * 4 + 3]), (&[255u8, 0, 0, 255][..], 0));
         let (down, dw, dh) = prepare_multi_reference_rgba(&half_split(1040, 1040, [0, 0, 0, 0]), 1040, 1040).unwrap();
-        assert_eq!((dw, dh), (1024, 1024));
-        for px in down[(512 * 1024) * 4..(513 * 1024) * 4].chunks_exact(4) {
+        assert_eq!((dw, dh), prepared_reference_dims(1040, 1040, 2).unwrap());
+        assert_eq!((dw, dh), (1008, 1008));
+        let mid_row = (dh as usize / 2) * dw as usize * 4;
+        for px in down[mid_row..mid_row + dw as usize * 4].chunks_exact(4) {
             if px[3] > 0 {
                 assert!(px[0] >= 250 && px[1] == 0 && px[2] == 0, "dark fringe in {px:?}");
             } else {
