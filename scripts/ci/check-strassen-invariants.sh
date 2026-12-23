@@ -144,7 +144,6 @@ allowed_scripts_py=(
   scripts/ci/check-timers-and-env.py
   scripts/ci/test_check_timers_and_env.py
   scripts/oracle-parity.py
-  scripts/prepare-securefs.py
   scripts/restart-calcifer-when-idle.py
 )
 

@@ -118,7 +118,7 @@ if [[ ${1:-} != --once ]]; then
     vite || page=(--watch web)
     exec watchexec --debounce 500ms --on-busy-update queue --shell none \
         --watch crates "${page[@]}" --watch scripts/dev-local.sh \
-        --watch scripts/prepare-securefs.py --watch scripts/restart-calcifer-when-idle.py \
+        --watch scripts/prepare-securefs.sh --watch scripts/restart-calcifer-when-idle.py \
         --watch Cargo.toml --watch Cargo.lock --watch rust-toolchain.toml \
         --ignore '**/target/**' --ignore '**/node_modules/**' --ignore '**/dist/**' \
         --ignore '**/__pycache__/**' --ignore '**/*.pyc' \
@@ -134,7 +134,7 @@ printf '\n%s building local Cozy from %s\n' "$(date -Is)" "$root"
 # preparation script reuses the verified archive on subsequent incremental builds.
 host_target=$(rustc -vV | sed -n 's/^host: //p')
 export COZY_SECUREFS_ARCHIVE
-COZY_SECUREFS_ARCHIVE=$(python3 scripts/prepare-securefs.py \
+COZY_SECUREFS_ARCHIVE=$(bash scripts/prepare-securefs.sh \
     --target "$host_target" --out-dir "$CARGO_TARGET_DIR/vault-helper")
 export COZY_SECUREFS_REQUIRED=1
 

@@ -191,7 +191,7 @@ jobs:
           [ -e /dev/fuse ] || { echo "::error::/dev/fuse is unavailable on runner"; exit 1; }
           command -v fusermount3 >/dev/null 2>&1 || command -v fusermount >/dev/null 2>&1 \
             || { echo "::error::fusermount/fusermount3 unavailable on runner"; exit 1; }
-          python3 scripts/prepare-securefs.py --target x86_64-unknown-linux-gnu --out-dir "$GITHUB_WORKSPACE/.vault-helper" --github-env "$GITHUB_ENV"
+          bash scripts/prepare-securefs.sh --target x86_64-unknown-linux-gnu --out-dir "$GITHUB_WORKSPACE/.vault-helper" --github-env "$GITHUB_ENV"
       - name: Resolve candidate cozy binary and build cozy-journeys
         id: bin
         env:
@@ -329,7 +329,7 @@ jobs:
           [ -e /dev/fuse ] || { echo "::error::/dev/fuse is unavailable on runner"; exit 1; }
           command -v fusermount3 >/dev/null 2>&1 || command -v fusermount >/dev/null 2>&1 \
             || { echo "::error::fusermount/fusermount3 unavailable on runner"; exit 1; }
-          python3 scripts/prepare-securefs.py --target x86_64-unknown-linux-gnu --out-dir "$GITHUB_WORKSPACE/.vault-helper" --github-env "$GITHUB_ENV"
+          bash scripts/prepare-securefs.sh --target x86_64-unknown-linux-gnu --out-dir "$GITHUB_WORKSPACE/.vault-helper" --github-env "$GITHUB_ENV"
       - name: Resolve candidate cozy binary
         id: bin
         env:
@@ -500,7 +500,7 @@ jobs:
           [ -e /dev/fuse ] || { echo "::error::/dev/fuse is unavailable on runner; refusing to rent paid GPU pod"; exit 1; }
           command -v fusermount3 >/dev/null 2>&1 || command -v fusermount >/dev/null 2>&1 \
             || { echo "::error::fusermount/fusermount3 unavailable on runner; refusing to rent paid GPU pod"; exit 1; }
-          python3 scripts/prepare-securefs.py --target x86_64-unknown-linux-gnu --out-dir "$GITHUB_WORKSPACE/.vault-helper" --github-env "$GITHUB_ENV"
+          bash scripts/prepare-securefs.sh --target x86_64-unknown-linux-gnu --out-dir "$GITHUB_WORKSPACE/.vault-helper" --github-env "$GITHUB_ENV"
       - name: Resolve candidate cozy binary (and optional Strassen sidecar) and build journey harnesses
         id: bin
         env:

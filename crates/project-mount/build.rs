@@ -18,7 +18,7 @@ fn main() {
     let Some(archive) = env::var_os("COZY_SECUREFS_ARCHIVE") else {
         assert!(
             env::var_os("COZY_SECUREFS_REQUIRED").is_none(),
-            "release builds require scripts/prepare-securefs.py and COZY_SECUREFS_ARCHIVE"
+            "release builds require scripts/prepare-securefs.sh and COZY_SECUREFS_ARCHIVE"
         );
         fs::write(output.join("securefs.zip"), []).expect("write empty helper marker");
         return;
