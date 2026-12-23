@@ -535,7 +535,7 @@ pub fn ph3_image_adaln_table_layout() -> Result<AdalnTableLayout> {
             }
         }
     }
-    AdalnTableLayout::new(timesteps, block_keys)
+    Ok(AdalnTableLayout::new(timesteps, block_keys)?)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
