@@ -2124,8 +2124,12 @@ impl PluginHost {
                 let requested_adapters = crate::lora_slots::transformer_adapter_keys(&lora_slots);
                 if lease.active_adapters != requested_adapters {
                     let t_swap = Instant::now();
-                    let (combined, pdd_bundle) =
-                        crate::lora_slots::load_model_adapter_bundle(spec.title, &lora_slots)?;
+                    let (combined, pdd_bundle) = crate::lora_slots::load_model_adapter_bundle(
+                        spec.title,
+                        &lora_slots,
+                        lease.host.store().as_ref(),
+                        &mount_plan.default_slot,
+                    )?;
                     let has_pdd = pdd_bundle.is_some();
                     let pdd_slices = match pdd_bundle.as_ref() {
                         Some((heads, _)) => (strassen_model::PDD_SLOT, "pdd_head", Some(heads)),
