@@ -219,6 +219,7 @@ pub use crate::author::media::{
     Images, Mask, Outcome, PixelRange, PixelSpec, Prompt, RationalFps, SidecarArtifactSpec,
     TensorArtifact, TensorSpace, Text, Video, VideoInfo, VideoReader, VideoSpec, VideoWriter,
 };
+pub use crate::author::multi_stream::{MultiStreamSampler, StreamUpdateSchedule};
 pub use crate::author::needs::{
     AdapterRef, AdapterSet, AdapterUse, Loras, Needs, RoleNeed, SlotConfig, TokenizeOpts,
 };
