@@ -37,7 +37,7 @@ use crate::author::facade::{
 };
 use crate::exec::ExecError;
 use crate::author::host_tensor::HostTensor;
-use crate::author::json_schema::{JsonSchema, Refused};
+use crate::author::json_schema::{self, JsonSchema, Refused};
 use crate::author::media::{Artifact, Audio, Bounded, Image, Video};
 use crate::author::needs::SlotConfig;
 use crate::author::net::{AuthorError, AuthorResult, Value};
@@ -47,6 +47,7 @@ use crate::author::session::ReusableResultKey;
 use crate::author::text::{
     Encoded, ImageSpan, LayerPack, Overflow, Tap, Template, TextEncode, TextMeta, TokenKind,
 };
+use crate::author::tool_calls::{self, CALL, CALL_END, CallForm, CallReader, Calls, Function, Tools};
 use crate::exec::graph::{
     AttentionMask, CanonicalF32, DType, GraphFingerprint, Layout, OpGraph, PrecisionReq,
     TensorDesc, WeightEncoding,
@@ -1489,6 +1490,8 @@ pub struct Tokens {
     generation_prefix: String,
     effective_prompt: String,
     system_prefix_len: usize,
+    /// The functions it offers the model.
+    calls: Option<Arc<Calls>>,
 }
 
 impl Tokens {
@@ -1510,6 +1513,7 @@ impl Tokens {
             generation_prefix: String::new(),
             effective_prompt: String::new(),
             system_prefix_len: 0,
+            calls: None,
         }
     }
 
@@ -1543,6 +1547,7 @@ impl Tokens {
             generation_prefix,
             effective_prompt,
             system_prefix_len,
+            calls: None,
         }
     }
 
@@ -1886,7 +1891,8 @@ pub enum Turn<'a> {
     System(&'a str),
     User(&'a [UserPart<'a>]),
     Assistant(&'a [Part]),
-    Tool { id: &'a str, content: &'a str },
+    /// What the call `id` returned.
+    Tool { id: &'a str, content: &'a [UserPart<'a>] },
 }
 
 /// Model-dependent reasoning / thinking mode (`f0fb08ccc` §4).
@@ -1924,7 +1930,7 @@ pub struct Chat<'a> {
     pub turns: &'a [Turn<'a>],
     pub generation_prompt: bool,
     pub reasoning: Reasoning,
-    pub tools: Option<&'a str>,
+    pub tools: Option<&'a Tools>,
 }
 
 /// Options for `req.detokenize(role, ids, opts)`.
@@ -1985,6 +1991,9 @@ pub enum Grammar {
     Lark(String),
     Regex(String),
     Tokens(Vec<u32>),
+    /// The calls [`Chat::tools`] lets the model make, in an answer that may have to fit this schema. `generate` sets it
+    /// itself for a prompt that offers functions.
+    Calls(Option<String>),
 }
 
 /// Speculative drafting policy (`Off` default on raw [`GenerateOptions`]; `Auto` enables adaptive
@@ -3237,6 +3246,8 @@ struct TemplateDialect {
     /// Qwen4 uses compact `<think>...</think>` with no surrounding newlines; Qwen3/3.5/3.8 use
     /// `<think>\n...\n</think>\n\n`.
     compact_thinking: bool,
+    /// How it writes functions and calls to them, if it does.
+    calls: Option<CallForm>,
 }
 
 impl TemplateDialect {
@@ -3273,6 +3284,7 @@ impl TemplateDialect {
             opens_thinking,
             closes_thinking,
             compact_thinking,
+            calls: template.map_or(Some(CallForm::Json), CallForm::of),
         }
     }
 
@@ -3298,7 +3310,7 @@ impl TemplateDialect {
 
 /// A prompt being rendered. Neighbouring words are joined before they are encoded, so their tokens
 /// are those of the whole rendered string; only [`Self::control`] can write a control token.
-struct PromptBuilder<'t> {
+pub(crate) struct PromptBuilder<'t> {
     tok: &'t Tokenizer,
     ids: Vec<u32>,
     kinds: Vec<TokenKind>,
@@ -3311,11 +3323,11 @@ struct PromptBuilder<'t> {
     media_spans: Vec<MediaSpan>,
     media_layouts: Vec<MediaLayout>,
     unencoded: String,
-    rendered: String,
+    pub(crate) rendered: String,
 }
 
 impl<'t> PromptBuilder<'t> {
-    fn new(tok: &'t Tokenizer) -> Self {
+    pub(crate) fn new(tok: &'t Tokenizer) -> Self {
         Self {
             tok,
             ids: Vec::new(),
@@ -3344,13 +3356,13 @@ impl<'t> PromptBuilder<'t> {
     }
 
     /// Words, which can never become a control token whatever they say.
-    fn text(&mut self, s: &str) {
+    pub(crate) fn text(&mut self, s: &str) {
         self.unencoded.push_str(s);
         self.rendered.push_str(s);
     }
 
     /// The tokens written so far, every pending word encoded.
-    fn len(&mut self) -> usize {
+    pub(crate) fn len(&mut self) -> usize {
         if !self.unencoded.is_empty() {
             let words = std::mem::take(&mut self.unencoded);
             for id in self.tok.encode_with_special_parsing(&words, false) {
@@ -3360,7 +3372,7 @@ impl<'t> PromptBuilder<'t> {
         self.ids.len()
     }
 
-    fn control(&mut self, s: &str) {
+    pub(crate) fn control(&mut self, s: &str) {
         self.len();
         self.rendered.push_str(s);
         if let Some(id) = self.tok.token_to_id(s) {
@@ -3373,15 +3385,19 @@ impl<'t> PromptBuilder<'t> {
     }
 
     /// Open a turn, at a place a later prompt can be resumed from.
-    fn open(&mut self, role: &str) {
+    pub(crate) fn open(&mut self, role: &str) {
+        self.open_bare(role);
+        self.text("\n");
+    }
+
+    pub(crate) fn open_bare(&mut self, role: &str) {
         let at = self.len();
         self.turn_boundaries.push(at);
         self.control("<|im_start|>");
         self.text(role);
-        self.text("\n");
     }
 
-    fn close(&mut self) {
+    pub(crate) fn close(&mut self) {
         self.control("<|im_end|>");
         self.text("\n");
     }
@@ -3465,15 +3481,24 @@ pub(crate) fn render_chat_template(
     slot_config: Option<&serde_json::Value>,
     chat: &Chat<'_>,
 ) -> AuthorResult<Tokens> {
-    let tools = chat.tools.map(str::trim).filter(|t| !t.is_empty());
-    if let Some(tools) = tools {
-        let _: serde_json::Value =
-            serde_json::from_str(tools).map_err(|e| AuthorError::InvalidOp {
-                op: "Request::template".into(),
-                detail: format!("invalid tools JSON: {e}"),
-            })?;
-    }
     let dialect = TemplateDialect::of(tok.chat_template());
+    let tools = chat.tools.filter(|tools| !tools.functions.is_empty());
+    let calls_used = chat.turns.iter().any(|turn| match turn {
+        Turn::Tool { .. } => true,
+        Turn::Assistant(parts) => parts.iter().any(|part| matches!(part, Part::ToolCall { .. })),
+        _ => false,
+    });
+    let form = match dialect.calls {
+        None if tools.is_some() || calls_used => {
+            return Err(AuthorError::Unsupported {
+                op: "Request::template".into(),
+                detail: format!("role '{role}': this checkpoint's chat template has no functions"),
+            });
+        }
+        form => form.unwrap_or(CallForm::Json),
+    };
+    let calls = tools.map(|tools| Calls::new(tools, form)).transpose()?;
+    let functions = tools.map(|tools| tools.functions.as_slice());
     let trimmed = |s: &'_ str| -> String {
         if dialect.trims { s.trim().to_owned() } else { s.to_owned() }
     };
@@ -3481,6 +3506,35 @@ pub(crate) fn render_chat_template(
     let last_user_idx = chat.turns.iter().rposition(|t| matches!(t, Turn::User(_)));
     let mut out = PromptBuilder::new(tok);
     let mut system_prefix_len = 0usize;
+    let results = results_in_order(chat.turns, form);
+    let write_parts = |out: &mut PromptBuilder<'_>, parts: &[UserPart<'_>]| -> AuthorResult<()> {
+        for (i, part) in parts.iter().enumerate() {
+            match part {
+                UserPart::Text(txt) => {
+                    let mut txt: &str = txt;
+                    if dialect.trims && i == 0 {
+                        txt = txt.trim_start();
+                    }
+                    if dialect.trims && i + 1 == parts.len() {
+                        txt = txt.trim_end();
+                    }
+                    out.text(txt);
+                }
+                UserPart::Media(media) => {
+                    let Some(mm) = model.media else {
+                        return Err(AuthorError::Unsupported {
+                            op: "Request::template".into(),
+                            detail: format!("role '{role}' model has no MediaModel tower to accept multimodal input"),
+                        });
+                    };
+                    let facts = SlotFacts::new(role, slot_config.cloned().unwrap_or(serde_json::Value::Null));
+                    let layout = (mm.layout)(&facts, &media_to_info(media))?;
+                    out.media(media, layout);
+                }
+            }
+        }
+        Ok(())
+    };
 
     if dialect.effort_style == EffortStyle::CompactTurn {
         // Qwen4 emits a dedicated effort system turn first (`Reasoning effort is set to ...`),
@@ -3488,15 +3542,18 @@ pub(crate) fn render_chat_template(
         out.control("<|im_start|>");
         out.text("system\n");
         out.text(effort);
-        if let Some(tools) = tools {
-            out.text(&format!("\n<tools>\n{tools}\n</tools>"));
+        if let Some(functions) = functions {
+            out.len();
+            out.text("\n\n");
+            out.len();
+            form.write_functions(functions, &mut out);
         }
         out.close();
         system_prefix_len = out.len();
-    } else if !effort.is_empty() && !matches!(chat.turns.first(), Some(Turn::System(_))) {
+    } else if (functions.is_some() || !effort.is_empty()) && !matches!(chat.turns.first(), Some(Turn::System(_))) {
         out.control("<|im_start|>");
         out.text("system\n");
-        out.text(effort);
+        write_system(form, effort, functions, "", &mut out);
         out.close();
         system_prefix_len = out.len();
     }
@@ -3506,20 +3563,10 @@ pub(crate) fn render_chat_template(
                 out.control("<|im_start|>");
                 out.text("system\n");
                 let sys = trimmed(sys);
-                if dialect.effort_style == EffortStyle::Verbose
-                    && turn_idx == 0
-                    && !effort.is_empty()
-                {
-                    out.text(effort);
-                    if !sys.is_empty() {
-                        out.text("\n\n");
-                    }
-                }
-                out.text(&sys);
-                if dialect.effort_style != EffortStyle::CompactTurn
-                    && let Some(tools) = tools
-                {
-                    out.text(&format!("\n<tools>\n{tools}\n</tools>"));
+                if dialect.effort_style != EffortStyle::CompactTurn && turn_idx == 0 {
+                    write_system(form, effort, functions, &sys, &mut out);
+                } else {
+                    out.text(&sys);
                 }
                 out.close();
                 if turn_idx == 0 {
@@ -3528,36 +3575,7 @@ pub(crate) fn render_chat_template(
             }
             Turn::User(parts) => {
                 out.open("user");
-                for (i, part) in parts.iter().enumerate() {
-                    match part {
-                        UserPart::Text(txt) => {
-                            let mut txt: &str = txt;
-                            if dialect.trims && i == 0 {
-                                txt = txt.trim_start();
-                            }
-                            if dialect.trims && i + 1 == parts.len() {
-                                txt = txt.trim_end();
-                            }
-                            out.text(txt);
-                        }
-                        UserPart::Media(media) => {
-                            let Some(mm) = model.media else {
-                                return Err(AuthorError::Unsupported {
-                                    op: "Request::template".into(),
-                                    detail: format!(
-                                        "role '{role}' model has no MediaModel tower to accept multimodal input"
-                                    ),
-                                });
-                            };
-                            let facts = SlotFacts::new(
-                                role,
-                                slot_config.cloned().unwrap_or(serde_json::Value::Null),
-                            );
-                            let layout = (mm.layout)(&facts, &media_to_info(media))?;
-                            out.media(media, layout);
-                        }
-                    }
-                }
+                write_parts(&mut out, parts)?;
                 out.close();
             }
             Turn::Assistant(parts) => {
@@ -3576,30 +3594,32 @@ pub(crate) fn render_chat_template(
                 {
                     out.thinking(thought, dialect.compact_thinking);
                 }
+                let (mut words, mut made) = (false, 0);
                 for part in *parts {
                     match part {
                         Part::Thinking(_) => {}
+                        Part::Text(txt) if txt.trim().is_empty() && (dialect.trims || dialect.compact_thinking) => {}
                         Part::Text(txt) => {
+                            words |= !txt.is_empty();
                             if dialect.trims || dialect.compact_thinking {
                                 out.text(txt.trim());
                             } else {
                                 out.text(txt);
                             }
                         }
-                        Part::ToolCall { id, name, arguments } => out.text(&format!(
-                            "<tool_call>\n{{\"id\":{},\"name\":{},\"arguments\":{}}}\n</tool_call>\n",
-                            serde_json::to_string(id).unwrap_or_else(|_| "\"\"".into()),
-                            serde_json::to_string(name).unwrap_or_else(|_| "\"\"".into()),
-                            arguments
-                        )),
+                        Part::ToolCall { name, arguments, .. } => {
+                            form.write_call(made, words, name, arguments, &mut out)?;
+                            made += 1;
+                        }
                     }
                 }
                 out.close();
             }
-            Turn::Tool { id, content } => {
-                out.open("user");
-                out.text(&format!("<tool_response id=\"{id}\">\n{content}\n</tool_response>"));
-                out.close();
+            Turn::Tool { .. } => {
+                let is_result = |at: usize| matches!(chat.turns.get(at), Some(Turn::Tool { .. }));
+                form.open_result(turn_idx == 0 || !is_result(turn_idx - 1), &mut out);
+                write_parts(&mut out, results[turn_idx])?;
+                form.close_result(!is_result(turn_idx + 1), &mut out);
             }
         }
     }
@@ -3661,7 +3681,69 @@ pub(crate) fn render_chat_template(
     )
     .with_media_mrope(out.media_layouts, mrope_positions, out.next_pos);
     toks.validate_vocab(tok.vocab_size())?;
-    Ok(toks)
+    Ok(Tokens { calls: calls.map(Arc::new), ..toks })
+}
+
+/// What a system turn says: the effort, what the app says and `functions`, in the order its template has them.
+fn write_system(form: CallForm, effort: &str, functions: Option<&[Function]>, says: &str, out: &mut PromptBuilder<'_>) {
+    out.text(effort);
+    let apart = |out: &mut PromptBuilder<'_>, before: bool| if before { out.text("\n\n") };
+    if let Some(functions) = functions.filter(|_| form.before_system()) {
+        apart(out, !effort.is_empty());
+        form.write_functions(functions, out);
+        apart(out, !says.is_empty());
+        out.text(says);
+    } else {
+        apart(out, !effort.is_empty() && !says.is_empty());
+        out.text(says);
+        if let Some(functions) = functions {
+            apart(out, !(effort.is_empty() && says.is_empty()));
+            form.write_functions(functions, out);
+        }
+    }
+}
+
+/// What each [`Turn::Tool`] holds. Qwen4 has results in the order of the calls before them, if each is one of theirs.
+fn results_in_order<'a>(turns: &[Turn<'a>], form: CallForm) -> Vec<&'a [UserPart<'a>]> {
+    let mut results: Vec<&'a [UserPart<'a>]> = turns
+        .iter()
+        .map(|turn| match turn {
+            Turn::Tool { content, .. } => *content,
+            _ => &[],
+        })
+        .collect();
+    if form != CallForm::Qwen4 {
+        return results;
+    }
+    let mut calls: Vec<&str> = Vec::new();
+    let mut at = 0;
+    while at < turns.len() {
+        if let Turn::Assistant(parts) = &turns[at] {
+            calls = parts.iter().filter_map(|part| if let Part::ToolCall { id, .. } = part { Some(id.as_str()) } else { None }).collect();
+        }
+        let ids: Vec<&str> = turns[at..].iter().map_while(|turn| if let Turn::Tool { id, .. } = turn { Some(*id) } else { None }).collect();
+        let places: Option<Vec<usize>> = ids.iter().map(|id| calls.iter().position(|call| call == id)).collect();
+        if let Some(places) = places {
+            let mut run: Vec<_> = places.into_iter().zip(results[at..].iter().copied()).collect();
+            run.sort_by_key(|(place, _)| *place);
+            results[at..].iter_mut().zip(run).for_each(|(result, (_, content))| *result = content);
+        }
+        at += ids.len().max(1);
+    }
+    results
+}
+
+/// `opts`, held to the calls `prompt` lets the model make.
+fn with_calls(opts: &GenerateOptions, prompt: &Tokens) -> GenerateOptions {
+    let mut opts = opts.clone();
+    if let Some(calls) = &prompt.calls {
+        opts.grammar = match opts.grammar.take() {
+            None if calls.held() => Some(Grammar::Calls(None)),
+            Some(Grammar::JsonSchema(answer)) => Some(Grammar::Calls(Some(answer))),
+            other => other,
+        };
+    }
+    opts
 }
 
 fn media_to_info(media: &Media) -> MediaInfo {
@@ -3815,7 +3897,8 @@ fn validate_grammar_request(grammar: Option<&Grammar>, vocab_size: usize) -> Aut
             }
             Ok(())
         }
-        Grammar::JsonSchema(schema) => read_json_schema(schema).map(drop),
+        Grammar::JsonSchema(schema) | Grammar::Calls(Some(schema)) => read_json_schema(schema).map(drop),
+        Grammar::Calls(None) => Ok(()),
         Grammar::Regex(_) => Err(AuthorError::Unsupported {
             op: "Request::generate(Grammar::Regex)".into(),
             detail: "Grammar::Regex constrained decoding is not implemented in Strassen LLM; refusing before generation".into(),
@@ -3868,7 +3951,7 @@ fn apply_grammar_mask(
             Ok(())
         }
         // A thought is free, but the answer comes after it.
-        Grammar::JsonSchema(_) if stream.in_thinking => {
+        Grammar::JsonSchema(_) | Grammar::Calls(_) if stream.in_thinking => {
             for id in end_token_ids(tok) {
                 if let Some(logit) = logits.get_mut(id as usize) {
                     *logit = f32::NEG_INFINITY;
@@ -3876,7 +3959,18 @@ fn apply_grammar_mask(
             }
             Ok(())
         }
-        Grammar::JsonSchema(schema) => keep_to_schema(logits, &read_json_schema(schema)?, tok, stream, most),
+        Grammar::JsonSchema(schema) => {
+            let schema = read_json_schema(schema)?;
+            keep_to(logits, Held::Schema(schema.begin()), tok, stream, most)
+        }
+        Grammar::Calls(answer) => {
+            let answer = answer.as_deref().map(read_json_schema).transpose()?;
+            let calls = stream.calls.as_ref().map(|reader| &*reader.calls).ok_or_else(|| AuthorError::InvalidOp {
+                op: "Grammar::Calls".into(),
+                detail: "the prompt offers no functions".into(),
+            })?;
+            keep_to(logits, Held::Calls(calls.begin(answer.as_ref())), tok, stream, most)
+        }
         Grammar::Regex(_) => Err(AuthorError::Unsupported {
             op: "Grammar::Regex".into(),
             detail: "Grammar::Regex constrained decoding is not implemented in Strassen LLM".into(),
@@ -3908,28 +4002,52 @@ fn end_token_ids(tok: &Tokenizer) -> Vec<u32> {
     ids
 }
 
+/// What an answer is held to, and how far it got.
+enum Held<'s> {
+    Schema(json_schema::Reading<'s>),
+    Calls(tool_calls::Reading<'s>),
+}
+
+impl Held<'_> {
+    /// `tags`: `bytes` may hold the tags of a call.
+    fn with(&self, bytes: &[u8], tags: bool) -> Option<Self> {
+        Some(match self {
+            Self::Schema(read) => Self::Schema(read.with(bytes)?),
+            Self::Calls(read) => Self::Calls(read.with(bytes, tags)?),
+        })
+    }
+
+    fn complete(&self) -> bool {
+        match self {
+            Self::Schema(read) => read.complete(),
+            Self::Calls(read) => read.complete(),
+        }
+    }
+}
+
 /// Leaves the `most` likeliest tokens (0: all) after which an answer that fits is still possible.
-fn keep_to_schema(
+fn keep_to(
     logits: &mut [f32],
-    schema: &JsonSchema,
+    held: Held<'_>,
     tok: &Tokenizer,
     stream: &StreamAccumulator,
     most: usize,
 ) -> AuthorResult<()> {
     /// Past these, a token matters only if none of them is legal.
     const LIKELY: usize = 1024;
-    let refuse = |detail: &str| AuthorError::InvalidOp {
-        op: "Grammar::JsonSchema".into(),
-        detail: detail.into(),
+    let (op, tags) = match held {
+        Held::Schema(_) => ("Grammar::JsonSchema", [None, None]),
+        Held::Calls(_) => ("Grammar::Calls", [CALL, CALL_END].map(|tag| tok.token_to_id(tag))),
     };
+    let refuse = |detail: &str| AuthorError::InvalidOp { op: op.into(), detail: detail.into() };
     let written = stream.written();
-    let read = schema.begin().with(&written).ok_or_else(|| refuse("the answer no longer fits its schema"))?;
+    let read = held.with(&written, true).ok_or_else(|| refuse("the answer no longer fits its schema"))?;
     let ends = end_token_ids(tok);
     // The newlines after a thought aren't kept, so they make no room for more blanks.
     let skips = stream.skip_newlines && written.is_empty();
-    let fits = |bytes: &[u8]| {
+    let fits = |bytes: &[u8], tags: bool| {
         let skipped = if skips { bytes.iter().take_while(|&&byte| byte == b'\n').count() } else { 0 };
-        read.with(&bytes[skipped..]).is_some()
+        read.with(&bytes[skipped..], tags).is_some()
     };
     // Qwen3's template leaves it to the model to begin its thought.
     let thinks = tok.token_to_id("<think>").filter(|_| stream.allow_thinking_open && written.is_empty());
@@ -3940,8 +4058,9 @@ fn keep_to_schema(
         if ends.contains(id) {
             return read.complete();
         }
-        !tok.is_special_token(*id)
-            && tok.decode_token_bytes(*id).is_some_and(|b| !b.is_empty() && fits(&b))
+        let tag = tags.contains(&Some(*id));
+        (tag || !tok.is_special_token(*id))
+            && tok.decode_token_bytes(*id).is_some_and(|b| !b.is_empty() && fits(&b, tag || tags[0].is_none()))
     };
     let mut ids: Vec<u32> = (0..logits.len() as u32).filter(|&id| logits[id as usize].is_finite()).collect();
     let falling = |a: &u32, b: &u32| logits[*b as usize].total_cmp(&logits[*a as usize]).then(a.cmp(b));
@@ -3982,7 +4101,11 @@ fn validate_final_grammar(grammar: Option<&Grammar>, visible_text: &str) -> Auth
             };
             Err(AuthorError::InvalidOp { op: "Grammar::JsonSchema".into(), detail: detail.into() })
         }
-        Grammar::Tokens(_) => Ok(()),
+        // Calls aren't part of `visible_text`, but one that was cut short is.
+        Grammar::Calls(Some(schema)) if !matches!(visible_text.trim(), "") && !visible_text.trim().starts_with(CALL) => {
+            validate_final_grammar(Some(&Grammar::JsonSchema(schema.clone())), visible_text)
+        }
+        Grammar::Tokens(_) | Grammar::Calls(_) => Ok(()),
         Grammar::Regex(_) => Err(AuthorError::Unsupported {
             op: "Grammar::Regex".into(),
             detail: "Grammar::Regex constrained decoding is not implemented in Strassen LLM".into(),
@@ -4388,6 +4511,8 @@ struct StreamAccumulator {
     parts: Vec<Part>,
     visible_text: String,
     next_seq: u64,
+    /// Reads calls out of the answer, where the prompt offers functions.
+    calls: Option<CallReader>,
 }
 
 impl StreamAccumulator {
@@ -4408,12 +4533,14 @@ impl StreamAccumulator {
             parts: Vec::new(),
             visible_text: String::new(),
             next_seq: 0,
+            calls: None,
         }
     }
 
-    /// The answer's bytes so far, those held back included, as they'll be kept.
+    /// The answer's bytes so far, those held back and its calls included, as they'll be kept.
     fn written(&self) -> Vec<u8> {
-        let mut written = [self.visible_text.as_bytes(), self.holdback.as_bytes(), &self.utf8_pending].concat();
+        let said = self.calls.as_ref().map_or(&self.visible_text, |calls| &calls.written);
+        let mut written = [said.as_bytes(), self.holdback.as_bytes(), &self.utf8_pending].concat();
         if self.skip_newlines {
             let skipped = written.iter().take_while(|&&byte| byte == b'\n').count();
             written.drain(..skipped);
@@ -4436,45 +4563,45 @@ impl StreamAccumulator {
             return;
         }
         self.skip_newlines = false;
-        if !is_thinking {
-            if !chunk.trim().is_empty() {
-                self.allow_thinking_open = false;
-            }
-            self.visible_text.push_str(chunk);
+        if is_thinking {
+            return self.emit_part(Part::Thinking(chunk.to_owned()), host);
         }
-        let (part_index, byte_offset) = match self.parts.last_mut() {
-            Some(Part::Thinking(s)) if is_thinking => {
-                let off = s.len();
-                s.push_str(chunk);
-                (self.parts.len() - 1, off)
-            }
-            Some(Part::Text(s)) if !is_thinking => {
-                let off = s.len();
-                s.push_str(chunk);
-                (self.parts.len() - 1, off)
+        if !chunk.trim().is_empty() {
+            self.allow_thinking_open = false;
+        }
+        match self.calls.as_mut().map(|calls| calls.read(chunk)) {
+            Some(heard) => self.emit_parts(heard, host),
+            None => self.emit_part(Part::Text(chunk.to_owned()), host),
+        }
+    }
+
+    fn emit_parts(&mut self, parts: Vec<Part>, mut host: Option<&mut (dyn RequestHost + '_)>) {
+        for part in parts {
+            self.emit_part(part, host.as_deref_mut());
+        }
+    }
+
+    fn emit_part(&mut self, part: Part, host: Option<&mut (dyn RequestHost + '_)>) {
+        if let Part::Text(words) = &part {
+            self.visible_text.push_str(words);
+        }
+        let byte_offset = match (self.parts.last_mut(), &part) {
+            (Some(Part::Thinking(all)), Part::Thinking(more)) | (Some(Part::Text(all)), Part::Text(more)) => {
+                all.push_str(more);
+                all.len() - more.len()
             }
             _ => {
-                let idx = self.parts.len();
-                if is_thinking {
-                    self.parts.push(Part::Thinking(chunk.to_owned()));
-                } else {
-                    self.parts.push(Part::Text(chunk.to_owned()));
-                }
-                (idx, 0)
+                self.parts.push(part.clone());
+                0
             }
         };
         if self.emit_events {
-            let delta_part = if is_thinking {
-                Part::Thinking(chunk.to_owned())
-            } else {
-                Part::Text(chunk.to_owned())
-            };
             let delta = TextDelta {
                 item: self.item,
-                part_index,
+                part_index: self.parts.len() - 1,
                 seq: self.next_seq,
                 byte_offset,
-                part: delta_part,
+                part,
             };
             if let Some(h) = host {
                 h.emit_text_delta(&delta);
@@ -4603,7 +4730,10 @@ impl StreamAccumulator {
         }
         if !self.holdback.is_empty() {
             let tail = std::mem::take(&mut self.holdback);
-            self.emit_parsed(&tail, Some(host));
+            self.emit_parsed(&tail, Some(&mut *host));
+        }
+        if let Some(mut calls) = self.calls.take() {
+            self.emit_parts(calls.finish(), Some(host));
         }
         self.drain_new_events(out_events);
         (self.visible_text, self.parts)
@@ -9421,6 +9551,7 @@ pub(crate) fn start_generate<'s, 'r>(
     opts: &GenerateOptions,
 ) -> Generating<'s, 'r> {
     let gen_t0 = Instant::now();
+    let opts = &with_calls(opts, prompt);
     let upfront: AuthorResult<(Tokenizer, [u8; 32], Option<usize>, bool, bool)> = (|| {
         let mut h_ref = host.borrow_mut();
         let h: &mut (dyn RequestHost + '_) = &mut **h_ref;
@@ -10181,6 +10312,10 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         self.opts.stop.as_slice().to_vec(),
                         matches!(self.opts.stream, Stream::Parts),
                     );
+                    let stream_acc = StreamAccumulator {
+                        calls: self.prompt.calls.clone().map(CallReader::new),
+                        ..stream_acc
+                    };
                     // About half of the tokens there is room for are kept for ending the thought and the answer.
                     let room = max_ctx
                         .map_or(usize::MAX, |limit| limit.saturating_sub(self.prompt.len()))
@@ -12705,7 +12840,7 @@ Reasoning effort is set to xhigh. Please think carefully through the task
         let schema = read_json_schema(r#"{"type": "object"}"#).unwrap();
         let kept = |stream: &StreamAccumulator| {
             let mut logits = vec![1.0; words.len()];
-            keep_to_schema(&mut logits, &schema, &tok, stream, 0).unwrap();
+            keep_to(&mut logits, Held::Schema(schema.begin()), &tok, stream, 0).unwrap();
             words.into_iter().enumerate().filter(|(id, _)| logits[*id].is_finite()).map(|(_, word)| word).collect::<Vec<_>>()
         };
         // A stop string that begins with a newline has the stream hold newlines back.

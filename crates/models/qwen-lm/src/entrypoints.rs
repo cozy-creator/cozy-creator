@@ -57,6 +57,7 @@ fn qwen35_ask_req(i: &qwen3_5::AskInput) -> LlmAskRequest<'_> {
         stop: &i.stop,
         video: video_params!(i),
         schema: i.schema.as_ref(),
+        tools: i.tools.as_ref(),
         draft_policy: i.draft_policy.as_deref(),
         batch_output: true,
     }
@@ -81,6 +82,7 @@ fn qwen35_caption_req(i: &qwen3_5::CaptionInput) -> LlmAskRequest<'_> {
         stop: &i.stop,
         video: video_params!(i),
         schema: None,
+        tools: None,
         draft_policy: i.draft_policy.as_deref(),
         batch_output: true,
     }
@@ -100,6 +102,7 @@ fn qwen35_write_req(i: &qwen3_5::WriteInput) -> LlmPromptTurnRequest<'_> {
         seed: i.seed,
         presence_penalty: i.presence_penalty,
         schema: i.schema.as_ref(),
+        tools: i.tools.as_ref(),
         draft_policy: i.draft_policy.as_deref(),
     }
 }
@@ -123,6 +126,7 @@ fn qwen3_ask_req(i: &qwen3::AskInput) -> LlmAskRequest<'_> {
         stop: &i.stop,
         video: video_params!(i),
         schema: i.schema.as_ref(),
+        tools: i.tools.as_ref(),
         draft_policy: i.draft_policy.as_deref(),
         batch_output: true,
     }
@@ -142,6 +146,7 @@ fn qwen3_caption_req(i: &qwen3::CaptionInput) -> LlmPromptTurnRequest<'_> {
         seed: i.seed,
         presence_penalty: i.presence_penalty,
         schema: None,
+        tools: None,
         draft_policy: i.draft_policy.as_deref(),
     }
 }
@@ -160,6 +165,7 @@ fn qwen3_write_req(i: &qwen3::WriteInput) -> LlmPromptTurnRequest<'_> {
         seed: i.seed,
         presence_penalty: i.presence_penalty,
         schema: i.schema.as_ref(),
+        tools: i.tools.as_ref(),
         draft_policy: i.draft_policy.as_deref(),
     }
 }
@@ -183,6 +189,7 @@ fn qwen4_ask_req(i: &qwen4::AskInput) -> LlmAskRequest<'_> {
         stop: &i.stop,
         video: video_params!(i),
         schema: i.schema.as_ref(),
+        tools: i.tools.as_ref(),
         draft_policy: i.draft_policy.as_deref(),
         batch_output: true,
     }
@@ -207,6 +214,7 @@ fn qwen4_caption_req(i: &qwen4::CaptionInput) -> LlmAskRequest<'_> {
         stop: &i.stop,
         video: video_params!(i),
         schema: None,
+        tools: None,
         draft_policy: i.draft_policy.as_deref(),
         batch_output: true,
     }
@@ -226,6 +234,7 @@ fn qwen4_write_req(i: &qwen4::WriteInput) -> LlmPromptTurnRequest<'_> {
         seed: i.seed,
         presence_penalty: i.presence_penalty,
         schema: i.schema.as_ref(),
+        tools: i.tools.as_ref(),
         draft_policy: i.draft_policy.as_deref(),
     }
 }

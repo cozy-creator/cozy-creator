@@ -320,7 +320,7 @@ mod user_pkg {
             Turn::Assistant(&a1),
             Turn::Tool {
                 id: "t1",
-                content: "verified",
+                content: &[UserPart::Text("verified")],
             },
         ];
         let p_t1 = req.template(

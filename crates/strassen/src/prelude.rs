@@ -213,6 +213,7 @@ pub use crate::author::llm::{
     SourceRange, StopReason, Stream, TextDelta, Tokens, Toks, Turn, Usage, UserPart,
     ple_ngram_hash_exact_u64,
 };
+pub use crate::author::{Function, ToolChoice, Tools};
 pub use crate::author::media::{
     AlphaMode, Artifact, ArtifactKind, ArtifactRef, Audio, AudioSpec, Bounded, CallId, Canvas,
     Enhance, ErrorInfo, HostImage, HostPixelFormat, Image, ImageChannels, ImageCodec, ImageEncode,

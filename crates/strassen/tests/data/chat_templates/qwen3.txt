@@ -1,0 +1,51 @@
+<|im_start|>system
+You are brief.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "get_weather", "description": "The weather in a city, <now>.", "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer", "minimum": 1}, "tiny": {"type": "number", "default": 1e-05}}, "required": ["city"], "additionalProperties": false}}}
+{"type": "function", "function": {"name": "now", "parameters": {"type": "object", "properties": {}}}}
+</tools>
+
+For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:
+<tool_call>
+{"name": <function-name>, "arguments": <args-json-object>}
+</tool_call><|im_end|>
+<|im_start|>user
+Weather in Zürich?<|im_end|>
+<|im_start|>assistant
+Let me look.
+<tool_call>
+{"name": "get_weather", "arguments": {"city": "Zürich \"old\"\ntown", "days": 3, "tiny": 1e-05, "big": 1e+16, "exact": true, "none": null, "list": [1, "a", {"b": false}]}}
+</tool_call>
+<tool_call>
+{"name": "now", "arguments": {}}
+</tool_call><|im_end|>
+<|im_start|>user
+<tool_response>
+12:00
+</tool_response>
+<tool_response>
+{"sky": "<clear>"}
+</tool_response><|im_end|>
+<|im_start|>assistant
+It's clear.<|im_end|>
+<|im_start|>user
+And tomorrow?<|im_end|>
+<|im_start|>assistant
+<think>
+Once more.
+</think>
+
+<tool_call>
+{"name": "get_weather", "arguments": {"city": "Zürich"}}
+</tool_call><|im_end|>
+<|im_start|>user
+<tool_response>
+rain
+</tool_response><|im_end|>
+<|im_start|>assistant

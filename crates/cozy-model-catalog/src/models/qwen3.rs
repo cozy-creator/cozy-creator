@@ -16,9 +16,11 @@ pub struct AskInput {
     pub videos: Vec<StagedMedia>,
     #[cozy(default, max_length = 64, type_json = "{\"list\":{\"fields\":[{\"constraints\":{\"max_length\":1048576,\"min_length\":1},\"name\":\"text\",\"type\":\"str\"},{\"constraints\":{\"max_length\":16},\"default\":[],\"name\":\"images\",\"type\":{\"list\":{\"asset\":\"image\"}},\"wire\":\"optional\"},{\"constraints\":{\"max_length\":16},\"default\":[],\"name\":\"videos\",\"type\":{\"list\":{\"asset\":\"video\"}},\"wire\":\"optional\"}]}}")]
     pub prompts: Vec<Value>,
-    /// The whole conversation so far, oldest first, ending with a `user` turn. Send it again with each new turn.
+    /// The whole conversation so far, oldest first, ending with a `user` turn, or with a `tool` turn for each function the turn
+    /// before called. Send it again with each new turn.
     /// An `assistant` turn's `thinking` is what it thought before `text`; each model keeps or drops it as its own template does.
-    #[cozy(default, max_length = 4096, type_json = "{\"list\":{\"fields\":[{\"name\":\"role\",\"type\":{\"literal\":[\"system\",\"user\",\"assistant\"]}},{\"constraints\":{\"max_length\":1048576},\"default\":\"\",\"name\":\"text\",\"type\":\"str\",\"wire\":\"optional\"},{\"constraints\":{\"max_length\":1048576},\"default\":\"\",\"name\":\"thinking\",\"type\":\"str\",\"wire\":\"optional\"},{\"constraints\":{\"max_length\":16},\"default\":[],\"name\":\"images\",\"type\":{\"list\":{\"asset\":\"image\"}},\"wire\":\"optional\"},{\"constraints\":{\"max_length\":16},\"default\":[],\"name\":\"videos\",\"type\":{\"list\":{\"asset\":\"video\"}},\"wire\":\"optional\"}]}}")]
+    /// Its `calls` are those in the result's `items`; a `tool` turn's `text` is what the one whose id is `call` returned.
+    #[cozy(default, max_length = 4096, type_json = "{\"list\":{\"fields\":[{\"name\":\"role\",\"type\":{\"literal\":[\"system\",\"user\",\"assistant\",\"tool\"]}},{\"constraints\":{\"max_length\":1048576},\"default\":\"\",\"name\":\"text\",\"type\":\"str\",\"wire\":\"optional\"},{\"constraints\":{\"max_length\":1048576},\"default\":\"\",\"name\":\"thinking\",\"type\":\"str\",\"wire\":\"optional\"},{\"default\":[],\"name\":\"calls\",\"type\":{\"list\":{\"fields\":[{\"name\":\"id\",\"type\":\"str\"},{\"name\":\"name\",\"type\":\"str\"},{\"constraints\":{\"max_length\":1048576},\"name\":\"arguments\",\"type\":\"str\"}]}},\"wire\":\"optional\"},{\"default\":\"\",\"name\":\"call\",\"type\":\"str\",\"wire\":\"optional\"},{\"constraints\":{\"max_length\":16},\"default\":[],\"name\":\"images\",\"type\":{\"list\":{\"asset\":\"image\"}},\"wire\":\"optional\"},{\"constraints\":{\"max_length\":16},\"default\":[],\"name\":\"videos\",\"type\":{\"list\":{\"asset\":\"video\"}},\"wire\":\"optional\"}]}}")]
     pub messages: Vec<Value>,
     #[cozy(default = "", max_length = 1048576)]
     pub system: String,
@@ -52,6 +54,10 @@ pub struct AskInput {
     pub video_end: Option<f64>,
     #[cozy(type_json = "{\"union\":[{\"map\":{\"key\":\"str\",\"value\":\"any\"}},\"null\"]}")]
     pub schema: Option<Value>,
+    /// Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice":
+    /// "auto" | "none" | "required", "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here.
+    #[cozy(type_json = "{\"union\":[{\"map\":{\"key\":\"str\",\"value\":\"any\"}},\"null\"]}")]
+    pub tools: Option<Value>,
     #[cozy(advanced)]
     pub draft_policy: Option<String>,
 }
@@ -90,7 +96,8 @@ pub struct WriteInput {
     #[cozy(staged_media(image, video), default)]
     pub prompt: PromptInput,
     /// What was said before `prompt`, oldest first: each earlier question as its prompt was, and its answer. Send it again with each new one.
-    #[cozy(default, max_length = 4096, hidden, type_json = "{\"list\":{\"fields\":[{\"name\":\"role\",\"type\":{\"literal\":[\"system\",\"user\",\"assistant\"]}},{\"default\":\"\",\"name\":\"text\",\"type\":{\"prompt\":{\"kinds\":[\"image\",\"video\"]}},\"wire\":\"optional\"},{\"constraints\":{\"max_length\":1048576},\"default\":\"\",\"name\":\"thinking\",\"type\":\"str\",\"wire\":\"optional\"}]}}")]
+    /// `calls` and `tool` turns are as in `ask`; where one is the last, `prompt` may say nothing.
+    #[cozy(default, max_length = 4096, hidden, type_json = "{\"list\":{\"fields\":[{\"name\":\"role\",\"type\":{\"literal\":[\"system\",\"user\",\"assistant\",\"tool\"]}},{\"default\":\"\",\"name\":\"text\",\"type\":{\"prompt\":{\"kinds\":[\"image\",\"video\"]}},\"wire\":\"optional\"},{\"constraints\":{\"max_length\":1048576},\"default\":\"\",\"name\":\"thinking\",\"type\":\"str\",\"wire\":\"optional\"},{\"default\":[],\"name\":\"calls\",\"type\":{\"list\":{\"fields\":[{\"name\":\"id\",\"type\":\"str\"},{\"name\":\"name\",\"type\":\"str\"},{\"constraints\":{\"max_length\":1048576},\"name\":\"arguments\",\"type\":\"str\"}]}},\"wire\":\"optional\"},{\"default\":\"\",\"name\":\"call\",\"type\":\"str\",\"wire\":\"optional\"}]}}")]
     pub messages: Vec<Value>,
     #[cozy(default = false, advanced)]
     pub thinking: bool,
@@ -113,6 +120,10 @@ pub struct WriteInput {
     pub seed: Option<u64>,
     #[cozy(hidden, type_json = "{\"union\":[{\"map\":{\"key\":\"str\",\"value\":\"any\"}},\"null\"]}")]
     pub schema: Option<Value>,
+    /// Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice":
+    /// "auto" | "none" | "required", "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here.
+    #[cozy(hidden, type_json = "{\"union\":[{\"map\":{\"key\":\"str\",\"value\":\"any\"}},\"null\"]}")]
+    pub tools: Option<Value>,
     #[cozy(hidden)]
     pub draft_policy: Option<String>,
 }

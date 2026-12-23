@@ -53,10 +53,101 @@ impl JsonSchema {
 
     /// Before the first byte.
     pub(crate) fn begin(&self) -> Reading<'_> {
-        Reading {
-            root: &self.0,
-            ways: vec![Way { stack: vec![Part::Value(&self.0)], lines: 0, spaces: 0 }],
+        self.begin_at(&self.0)
+    }
+
+    /// Before the first byte of a value of `rules`, which are part of this schema.
+    pub(crate) fn begin_at<'s>(&'s self, rules: &'s Value) -> Reading<'s> {
+        Reading { root: &self.0, ways: vec![Way { stack: vec![Part::Value(rules)], lines: 0, spaces: 0 }] }
+    }
+
+    /// The rules of its objects, if one set of them is all it allows.
+    pub(crate) fn object(&self) -> Option<&Value> {
+        match choices(&self.0, &self.0).as_slice() {
+            &[rules] if types(rules).eq(["object"]) && spellings(&self.0, rules).is_none() => Some(rules),
+            _ => None,
         }
+    }
+
+    /// The strings `rules` allow, which may be the only thing they do.
+    pub(crate) fn strings(&self, rules: &Value) -> Strings {
+        let mut listed = Vec::new();
+        for rules in choices(&self.0, rules).into_iter().filter(|rules| types(rules).any(|kind| kind == "string")) {
+            let Some(all) = listed_values(&self.0, rules) else {
+                let limit = |key: &str| rules.get(key).and_then(Value::as_u64);
+                return Strings::Any { least: limit("minLength").unwrap_or(0), most: limit("maxLength").unwrap_or(u64::MAX) };
+            };
+            listed.extend(all.into_iter().filter_map(Value::as_str).map(str::to_owned));
+        }
+        Strings::These(listed)
+    }
+}
+
+pub(crate) enum Strings {
+    /// Any of `least` to `most` characters.
+    Any { least: u64, most: u64 },
+    These(Vec<String>),
+}
+
+/// What `text`, a string without its quotes or else JSON, is as the property `name` of an object of `root`. Any schema
+/// will do, one that can't be followed too; what doesn't fit it stays the words it is.
+pub(crate) fn unquoted(root: &Value, name: &str, text: &str) -> Value {
+    let rules = choices(root, root).into_iter().find_map(|rules| {
+        let named = rules.get("properties").and_then(|named| named.get(name));
+        named.or_else(|| rules.get("additionalProperties").filter(|rules| rules.is_object()))
+    });
+    let mut kinds = Vec::new();
+    if let Some(rules) = rules {
+        kinds_of(root, rules, 0, &mut kinds);
+    }
+    let words = Value::from(text);
+    let json = match text.trim() {
+        "True" => Some(true.into()),
+        "False" => Some(false.into()),
+        "None" => Some(Value::Null),
+        json => serde_json::from_str::<Value>(json).ok(),
+    };
+    let whole = |value: &Value| value.as_f64().filter(|n| value.is_f64() && n.fract() == 0.0 && n.abs() < COARSE);
+    let json = json.map(|json| match whole(&json) {
+        Some(n) if kinds.contains(&"integer") && !kinds.contains(&"number") => (n as i64).into(),
+        _ => json,
+    });
+    let may_be = |value: &Value| kinds.is_empty() || kinds.iter().any(|kind| is_a(value, kind));
+    let fit = |value: &&Value| may_be(value) && rules.is_none_or(|rules| fits(root, rules, value));
+    let null = json.as_ref().filter(|json| json.is_null());
+    let first = if kinds.iter().find(|kind| **kind != "null") == Some(&"string") { null } else { json.as_ref() };
+    let best = [first, Some(&words), json.as_ref()].into_iter().flatten().find(fit);
+    best.or(first.filter(|value| may_be(value))).unwrap_or(&words).clone()
+}
+
+/// The kinds of value `rules` name, in their order; none if they don't say.
+fn kinds_of<'s>(root: &'s Value, rules: &'s Value, depth: u8, kinds: &mut Vec<&'s str>) {
+    const DEEPEST: u8 = 8;
+    if depth > DEEPEST {
+        return;
+    }
+    let inner = |kinds: &mut Vec<&'s str>| {
+        let target = rules.get("$ref").and_then(|to| referred(root, to));
+        let any = ["anyOf", "oneOf", "allOf"].iter().filter_map(|key| rules.get(*key)?.as_array()).flatten();
+        target.into_iter().chain(any).for_each(|rules| kinds_of(root, rules, depth + 1, kinds));
+    };
+    let listed = rules.get("enum").and_then(Value::as_array).into_iter().flatten().chain(rules.get("const"));
+    if rules.get("type").is_some() {
+        kinds.extend(types(rules));
+    } else if rules.get("properties").is_some() {
+        kinds.push("object");
+    } else if rules.get("items").is_some() {
+        kinds.push("array");
+    } else {
+        inner(kinds);
+        kinds.extend(listed.map(|value| match value {
+            Value::Null => "null",
+            Value::Bool(_) => "boolean",
+            Value::Number(_) => "number",
+            Value::String(_) => "string",
+            Value::Array(_) => "array",
+            Value::Object(_) => "object",
+        }));
     }
 }
 
@@ -302,18 +393,17 @@ enum Next {
 impl<'s> Reading<'s> {
     /// With `bytes` added, or `None` if no answer that fits goes on like that.
     pub(crate) fn with(&self, bytes: &[u8]) -> Option<Self> {
-        let mut now = self.ways.clone();
-        for &byte in bytes {
-            let mut next: Vec<Way<'s>> = Vec::with_capacity(now.len());
-            for way in now {
-                self.step(way, byte, &mut next);
-            }
-            if next.is_empty() {
-                return None;
-            }
-            now = next;
+        bytes.iter().try_fold(self.clone(), |reading, &byte| reading.then(byte))
+    }
+
+    pub(crate) fn then(mut self, byte: u8) -> Option<Self> {
+        let now = std::mem::take(&mut self.ways);
+        let mut next = Vec::with_capacity(now.len());
+        for way in now {
+            self.step(way, byte, &mut next);
         }
-        Some(Self { root: self.root, ways: now })
+        self.ways = next;
+        (!self.ways.is_empty()).then_some(self)
     }
 
     /// Whether the answer may end here.
@@ -429,8 +519,7 @@ impl<'s> Reading<'s> {
             Part::Object { rules, seen, next } => {
                 let (part, next) = match (next, byte) {
                     (Next::First | Next::CommaOrEnd, b'}') => {
-                        let least = rules.get("minProperties").and_then(Value::as_u64).unwrap_or(0);
-                        if missing(rules, &seen) == 0 && seen.len() as u64 >= least {
+                        if may_end(rules, &seen) {
                             keep(out, way);
                         }
                         return;
@@ -538,10 +627,14 @@ fn is_a(value: &Value, kind: &str) -> bool {
 }
 
 /// The only values `rules` allow, if they list them: those that meet every other rule too.
-fn spellings(root: &Value, rules: &Value) -> Option<Vec<String>> {
+fn listed_values<'s>(root: &Value, rules: &'s Value) -> Option<Vec<&'s Value>> {
     let one = rules.get("const").map(std::slice::from_ref);
     let all = one.or_else(|| rules.get("enum").and_then(Value::as_array).map(Vec::as_slice))?;
-    Some(all.iter().filter(|value| fits(root, rules, value)).map(Value::to_string).collect())
+    Some(all.iter().filter(|value| fits(root, rules, value)).collect())
+}
+
+fn spellings(root: &Value, rules: &Value) -> Option<Vec<String>> {
+    Some(listed_values(root, rules)?.into_iter().map(Value::to_string).collect())
 }
 
 /// Whether `value`, whole, meets every rule.
@@ -593,8 +686,25 @@ fn compare(a: &Number, b: &Number) -> Ordering {
     place(a).partial_cmp(&place(b)).unwrap_or(Ordering::Equal)
 }
 
+/// Whether an object with the properties `seen` may have another whose name begins like `begins`.
+pub(crate) fn may_have_another(rules: &Value, seen: &[String], begins: &str) -> bool {
+    (others(rules).is_some() && has_room(rules, seen))
+        || names(rules).any(|name| name.starts_with(begins) && !seen.iter().any(|s| s == name) && room_for(rules, seen, name))
+}
+
+/// The rules of the property `name`, if an object with the properties `seen` may have it.
+pub(crate) fn another<'s>(rules: &'s Value, seen: &[String], name: &str) -> Option<&'s Value> {
+    property(rules, name).filter(|_| !seen.iter().any(|s| s == name) && room_for(rules, seen, name))
+}
+
+/// Whether an object may end with the properties `seen`.
+pub(crate) fn may_end(rules: &Value, seen: &[String]) -> bool {
+    let least = rules.get("minProperties").and_then(Value::as_u64).unwrap_or(0);
+    missing(rules, seen) == 0 && seen.len() as u64 >= least
+}
+
 /// Every property the schema names.
-fn names(rules: &Value) -> impl Iterator<Item = &str> {
+pub(crate) fn names(rules: &Value) -> impl Iterator<Item = &str> {
     let named = rules.get("properties").and_then(Value::as_object);
     let unlisted = move |name: &&str| !named.is_some_and(|named| named.contains_key(*name));
     named.into_iter().flat_map(Map::keys).map(String::as_str).chain(required(rules).filter(unlisted))
@@ -620,7 +730,7 @@ fn others(rules: &Value) -> Option<&Value> {
     }
 }
 
-fn property<'s>(rules: &'s Value, name: &str) -> Option<&'s Value> {
+pub(crate) fn property<'s>(rules: &'s Value, name: &str) -> Option<&'s Value> {
     let named = rules.get("properties").and_then(|named| named.get(name));
     named.or_else(|| others(rules)).or_else(|| required(rules).any(|r| r == name).then_some(&ANYTHING))
 }
