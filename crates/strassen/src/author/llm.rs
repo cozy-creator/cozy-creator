@@ -2064,6 +2064,12 @@ impl<'s, 'r> Generating<'s, 'r> {
         }
     }
 
+    /// Advance generation by AT MOST ONE incremental step (prefill or 1 decode / verification
+    /// step). Returns `true` if more steps remain, or `false` once a terminal outcome is ready.
+    pub fn step_one(&mut self) -> bool {
+        self.advance_one_step()
+    }
+
     fn advance_one_step(&mut self) -> bool {
         if self.outcome.is_some() {
             return false;
@@ -2134,18 +2140,24 @@ impl<'s, 'r> IntoFuture for Generating<'s, 'r> {
 impl Future for GeneratingFuture<'_, '_> {
     type Output = AuthorResult<Generated>;
 
-    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        while this.inner.outcome.is_none() && this.inner.runner.is_some() {
+        // Cooperative worker-driven execution: advance AT MOST ONE step per poll so multiple
+        // concurrent generations sharing one worker & memory budget interleave fairly (DESIGN.md).
+        if this.inner.outcome.is_none() && this.inner.runner.is_some() {
             this.inner.advance_one_step();
         }
-        let out = this.inner.outcome.take().unwrap_or_else(|| {
-            Err(AuthorError::InvalidOp {
+        if let Some(out) = this.inner.outcome.take() {
+            Poll::Ready(out)
+        } else if this.inner.runner.is_some() {
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        } else {
+            Poll::Ready(Err(AuthorError::InvalidOp {
                 op: "Generating::poll".into(),
                 detail: "Generating future polled after completion".into(),
-            })
-        });
-        Poll::Ready(out)
+            }))
+        }
     }
 }
 
@@ -2209,6 +2221,7 @@ pub(crate) struct PrefixMediaSpan {
 
 /// Borrowed prefix candidate validated uniformly across active `Session` and `.reusable()` cache.
 pub(crate) struct PrefixCandidate<'a> {
+    pub(crate) authority_scope: Option<&'a str>,
     pub(crate) role: &'a str,
     pub(crate) model_ptr: usize,
     pub(crate) config_digest: [u8; 32],
@@ -2228,8 +2241,8 @@ pub(crate) struct PrefixCandidate<'a> {
 /// prefix-cache lookup (`cr-445` / Codex P2).
 ///
 /// Validates:
-/// 1. Full binding identity (`role`, `model_ptr`, `config_digest`, `weights_revision`,
-///    `adapter_digest`, `template_id`).
+/// 1. Explicit authority scope isolation (`authority_scope`) plus full binding identity (`role`,
+///    `model_ptr`, `config_digest`, `weights_revision`, `adapter_digest`, `template_id`).
 /// 2. Full ordered token IDs, 1D positions, 4D M-RoPE positions, and `TokenKind`s.
 /// 3. Full ordered media spans (`start`, `len`, content `digest`, and resolved `MediaLayout`),
 ///    capping the match strictly BEFORE the first differing media span and never splitting a span.
@@ -2238,7 +2251,8 @@ pub(crate) fn validate_reusable_prefix(
     cached: &PrefixCandidate<'_>,
     query: &PrefixCandidate<'_>,
 ) -> usize {
-    if cached.role != query.role
+    if cached.authority_scope != query.authority_scope
+        || cached.role != query.role
         || cached.model_ptr != query.model_ptr
         || cached.config_digest != query.config_digest
         || cached.weights_revision != query.weights_revision
@@ -2271,7 +2285,12 @@ pub(crate) fn validate_reusable_prefix(
                     mr[3 * total_len + idx],
                 ]
             } else {
-                [positions[idx], positions[idx], positions[idx], 0]
+                [
+                    positions[idx],
+                    positions[idx],
+                    positions[idx],
+                    positions[idx],
+                ]
             }
         };
 
@@ -2333,6 +2352,7 @@ pub(crate) fn validate_reusable_prefix(
 
 #[derive(Debug, Clone)]
 pub(crate) struct LlmPrefixQuery {
+    pub(crate) authority_scope: Option<String>,
     pub(crate) role: String,
     pub(crate) model_ptr: usize,
     pub(crate) config_digest: [u8; 32],
@@ -2406,6 +2426,7 @@ pub(crate) struct StoreGdnStateInput {
 
 #[derive(Debug, Clone)]
 pub(crate) struct LlmPrefixStoreInput {
+    pub(crate) authority_scope: Option<String>,
     pub(crate) role: String,
     pub(crate) model_ptr: usize,
     pub(crate) config_digest: [u8; 32],
@@ -2458,6 +2479,7 @@ pub(crate) struct CachedPrefixHit {
 
 #[derive(Debug, Clone)]
 pub(crate) struct CachedPrefixEntry {
+    pub(crate) authority_scope: Option<String>,
     pub(crate) role: String,
     pub(crate) model_ptr: usize,
     pub(crate) config_digest: [u8; 32],
@@ -2495,6 +2517,7 @@ impl LlmPrefixCache {
 
     pub(crate) fn lookup_best(&mut self, query: &LlmPrefixQuery) -> Option<CachedPrefixHit> {
         let query_cand = PrefixCandidate {
+            authority_scope: query.authority_scope.as_deref(),
             role: &query.role,
             model_ptr: query.model_ptr,
             config_digest: query.config_digest,
@@ -2514,6 +2537,7 @@ impl LlmPrefixCache {
         for (idx, entry) in self.entries.iter().enumerate() {
             let has_recurrent = !entry.conv_histories.is_empty() || !entry.gdn_states.is_empty();
             let cached_cand = PrefixCandidate {
+                authority_scope: entry.authority_scope.as_deref(),
                 role: &entry.role,
                 model_ptr: entry.model_ptr,
                 config_digest: entry.config_digest,
@@ -2572,7 +2596,8 @@ impl LlmPrefixCache {
         entry.last_used_seq = self.access_seq;
 
         if let Some(pos) = self.entries.iter().position(|e| {
-            e.role == entry.role
+            e.authority_scope == entry.authority_scope
+                && e.role == entry.role
                 && e.model_ptr == entry.model_ptr
                 && e.config_digest == entry.config_digest
                 && e.weights_revision == entry.weights_revision
@@ -2612,6 +2637,34 @@ impl LlmPrefixCache {
             Self::entry_release_ids(entry, &mut to_release);
         }
         to_release
+    }
+
+    /// Remove all entries scoped to `project` (exact scope match or `"project:<project>:..."`)
+    /// and return `(removed_count, device_ids_to_release)`.
+    pub(crate) fn forget_scope(&mut self, project: &str) -> (usize, Vec<DeviceTensorId>) {
+        let trimmed = project.trim();
+        if trimmed.is_empty() {
+            return (0, Vec::new());
+        }
+        let prefix = format!("project:{trimmed}:");
+        let mut to_release = Vec::new();
+        let mut kept = Vec::with_capacity(self.entries.len());
+        let mut removed = 0usize;
+        for entry in self.entries.drain(..) {
+            let matches = entry.authority_scope.as_deref().is_some_and(|scope| {
+                scope == trimmed
+                    || scope == format!("project:{trimmed}")
+                    || scope.starts_with(&prefix)
+            });
+            if matches {
+                removed += 1;
+                Self::entry_release_ids(entry, &mut to_release);
+            } else {
+                kept.push(entry);
+            }
+        }
+        self.entries = kept;
+        (removed, to_release)
     }
 }
 
@@ -3403,32 +3456,86 @@ fn apply_grammar_mask(
             }
             Ok(())
         }
-        Grammar::JsonSchema(_) => {
-            // Restrict the first visible non-whitespace token to valid JSON openers once outside
-            // any `<think>` block (full per-token enforcement is wired via `LlmLogitFilter`).
-            if !in_thinking && generated_so_far.trim().is_empty() {
-                let mut any_allowed = false;
-                let mut mask = vec![false; logits.len()];
-                for (id, slot) in mask.iter_mut().enumerate() {
-                    if let Some(bytes) = tok.decode_token_bytes(id as u32)
-                        && let Ok(piece) = std::str::from_utf8(&bytes)
+        Grammar::JsonSchema(schema_str) => {
+            if !in_thinking {
+                let trimmed_so_far = generated_so_far.trim();
+                if trimmed_so_far.is_empty() {
+                    // Restrict the first visible non-whitespace token to valid JSON openers
+                    // matching the schema's declared root `"type"` (when present).
+                    let schema_val = serde_json::from_str::<serde_json::Value>(schema_str).ok();
+                    let allowed_opener = |b: u8| -> bool {
+                        let Some(ty) = schema_val.as_ref().and_then(|s| s.get("type")) else {
+                            return matches!(
+                                b,
+                                b'{' | b'[' | b'"' | b't' | b'f' | b'n' | b'-' | b'0'..=b'9'
+                            );
+                        };
+                        let matches_ty = |t: &str| match t {
+                            "object" => b == b'{',
+                            "array" => b == b'[',
+                            "string" => b == b'"',
+                            "boolean" => b == b't' || b == b'f',
+                            "null" => b == b'n',
+                            "integer" | "number" => b == b'-' || b.is_ascii_digit(),
+                            _ => false,
+                        };
+                        match ty {
+                            serde_json::Value::String(s) => matches_ty(s),
+                            serde_json::Value::Array(arr) => {
+                                arr.iter().filter_map(serde_json::Value::as_str).any(matches_ty)
+                            }
+                            _ => true,
+                        }
+                    };
+                    let mut any_allowed = false;
+                    let mut mask = vec![false; logits.len()];
+                    for (id, slot) in mask.iter_mut().enumerate() {
+                        if let Some(bytes) = tok.decode_token_bytes(id as u32)
+                            && let Ok(piece) = std::str::from_utf8(&bytes)
+                        {
+                            let trimmed = piece.trim_start();
+                            if trimmed.is_empty()
+                                || trimmed.as_bytes().first().copied().is_some_and(allowed_opener)
+                            {
+                                *slot = true;
+                                any_allowed = true;
+                            }
+                        }
+                    }
+                    if any_allowed {
+                        for (i, slot) in logits.iter_mut().enumerate() {
+                            if !mask[i] {
+                                *slot = f32::NEG_INFINITY;
+                            }
+                        }
+                    }
+                } else if matches!(trimmed_so_far.as_bytes().first(), Some(b'{' | b'[' | b'"'))
+                    && serde_json::from_str::<serde_json::Value>(trimmed_so_far).is_ok()
+                {
+                    // Root JSON container/string is already syntactically complete: allow ONLY
+                    // EOS/control stop tokens or trailing whitespace so the model stops cleanly
+                    // without emitting trailing prose after `}` / `]` / `"`.
+                    let mut any_allowed = false;
+                    let mut mask = vec![false; logits.len()];
+                    if let Some((_, id)) = tok.special_tokens().eos
+                        && let Some(slot) = mask.get_mut(id as usize)
                     {
-                        let trimmed = piece.trim_start();
-                        if trimmed.is_empty()
-                            || matches!(
-                                trimmed.as_bytes().first(),
-                                Some(b'{' | b'[' | b'"' | b't' | b'f' | b'n' | b'-' | b'0'..=b'9')
-                            )
+                        *slot = true;
+                        any_allowed = true;
+                    }
+                    for stop_tok in ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "</s>"] {
+                        if let Some(id) = tok.token_to_id(stop_tok)
+                            && let Some(slot) = mask.get_mut(id as usize)
                         {
                             *slot = true;
                             any_allowed = true;
                         }
                     }
-                }
-                if any_allowed {
-                    for (i, slot) in logits.iter_mut().enumerate() {
-                        if !mask[i] {
-                            *slot = f32::NEG_INFINITY;
+                    if any_allowed {
+                        for (i, slot) in logits.iter_mut().enumerate() {
+                            if !mask[i] {
+                                *slot = f32::NEG_INFINITY;
+                            }
                         }
                     }
                 }
@@ -3940,6 +4047,7 @@ fn longest_partial_suffix(buf: &str, markers: &[&str]) -> usize {
 
 #[derive(Clone)]
 struct StreamAccumulator {
+    item: usize,
     in_thinking: bool,
     /// True ONLY at turn start (before any non-whitespace visible text has been emitted and when
     /// thinking was not already closed by `generation_prefix`, i.e. `Reasoning::Off`). Once any
@@ -3957,11 +4065,12 @@ struct StreamAccumulator {
 }
 
 impl StreamAccumulator {
-    fn new(generation_prefix: &str, stop_strings: Vec<String>, emit_events: bool) -> Self {
+    fn new(item: usize, generation_prefix: &str, stop_strings: Vec<String>, emit_events: bool) -> Self {
         let already_closed = generation_prefix.contains("</think>");
         let in_thinking = generation_prefix.contains("<think>") && !already_closed;
         let allow_thinking_open = !in_thinking && !already_closed;
         Self {
+            item,
             in_thinking,
             allow_thinking_open,
             utf8_pending: Vec::new(),
@@ -4022,7 +4131,7 @@ impl StreamAccumulator {
                 Part::Text(chunk.to_owned())
             };
             let delta = TextDelta {
-                item: 0,
+                item: self.item,
                 part_index,
                 seq: self.next_seq,
                 byte_offset,
@@ -7271,11 +7380,13 @@ fn publish_prefixes<'s, 'r: 's>(
     model: &'static Lm,
     config_digest: [u8; 32],
 ) -> AuthorResult<()> {
+    let authority_scope = host.authority_scope().map(str::to_owned);
+    let weights_rev = host.weights_revision();
     let entries: Vec<_> = sessions
         .filter(|s| {
             s.reusable && s.consumed > 0 && !(s.kv_layers.is_empty() && s.gdn_states.is_empty())
         })
-        .map(|s| prefix_input(s, model, config_digest, host.weights_revision()))
+        .map(|s| prefix_input(s, authority_scope.clone(), model, config_digest, weights_rev))
         .collect();
     if !entries.is_empty() {
         host.llm_prefix_store(entries)?;
@@ -7285,6 +7396,7 @@ fn publish_prefixes<'s, 'r: 's>(
 
 fn prefix_input(
     session: &Session<'_>,
+    authority_scope: Option<String>,
     model: &'static Lm,
     config_digest: [u8; 32],
     (weights_revision, adapter_digest): (u64, u64),
@@ -7322,6 +7434,7 @@ fn prefix_input(
         })
         .collect();
     LlmPrefixStoreInput {
+        authority_scope,
         role: session.role.clone(),
         model_ptr: model.semantic_id(),
         config_digest,
@@ -7639,6 +7752,8 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
             decode_steps: st.decode_steps,
         });
 
+        // Validate required final grammar BEFORE publishing to the reusable prefix cache so a
+        // failed request NEVER leaks cached rows into `LlmPrefixCache` (Codex review #1)!
         if !matches!(stop_reason, StopReason::Cancelled) {
             validate_final_grammar(opts.grammar.as_ref(), &text)?;
         }
@@ -7751,13 +7866,15 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     let mut previous = std::mem::replace(self.session, candidate);
 
                     let run_init_tx = || -> AuthorResult<Option<Generated>> {
+                    let active_scope = host.authority_scope().map(str::to_owned);
 
                     // 1. Resolve longest valid reusable prefix via the ONE unified validator
-                    //    (`validate_reusable_prefix`) checking binding identity, ordered tokens,
-                    //    1D + 4D M-RoPE positions, kinds, and full ordered media spans & layouts
-                    //    (`cr-445` / Codex P2)!
+                    //    (`validate_reusable_prefix`) checking authority scope, binding identity,
+                    //    ordered tokens, 1D + 4D M-RoPE positions, kinds, and full ordered media
+                    //    spans & layouts!
                     let query_media_spans = self.prompt.prefix_media_spans();
                     let query_cand = PrefixCandidate {
+                        authority_scope: active_scope.as_deref(),
                         role: &self.session.role,
                         model_ptr,
                         config_digest,
@@ -7780,6 +7897,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             || !self.session.gdn_states.is_empty();
                         let cached_media_spans = self.session.history.prefix_media_spans();
                         let cached_cand = PrefixCandidate {
+                            authority_scope: active_scope.as_deref(),
                             role: &self.session.role,
                             model_ptr: self.session.model_ptr.unwrap_or(usize::MAX),
                             config_digest: self.session.config_digest.unwrap_or([0u8; 32]),
@@ -7821,6 +7939,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         self.session.consumed = cached_len;
                     } else if self.session.reusable && real_shifted_draft.is_none() {
                         let query = LlmPrefixQuery {
+                            authority_scope: active_scope.clone(),
                             role: self.session.role.clone(),
                             model_ptr,
                             config_digest,
@@ -8059,6 +8178,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     let prompt_count = self.prompt.len() as u32;
 
                     let stream_acc = StreamAccumulator::new(
+                        host.active_stream_item(),
                         self.prompt.generation_prefix(),
                         self.opts.stop.as_slice().to_vec(),
                         matches!(self.opts.stream, Stream::Parts),

@@ -19,6 +19,39 @@ use tensorfs::store::{Error as StoreError, ObjectFetcher, Result as StoreResult}
 /// Frame-level writer sink shared between the main command loop and `IpcObjectFetcher`.
 pub(crate) trait FrameSink: Send + Sync {
     fn send_frame(&self, value: &Value) -> io::Result<()>;
+    /// Write pre-framed length-prefixed wire bytes atomically under the shared stream lock.
+    fn write_raw_framed(&self, bytes: &[u8]) -> io::Result<()> {
+        if bytes.len() >= 4 {
+            let val: Value = serde_json::from_slice(&bytes[4..])
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            self.send_frame(&val)
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "truncated frame bytes",
+            ))
+        }
+    }
+}
+
+/// `Write + Send` adapter backed by an [`Arc<dyn FrameSink>`] for concurrent LLM invoke threads
+/// writing complete length-prefixed `executor_api::write_frame` packets atomically over one
+/// shared IPC socket.
+pub(crate) struct FrameSinkWriter(pub(crate) Arc<dyn FrameSink>);
+
+impl Write for FrameSinkWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write_raw_framed(buf)?;
+        Ok(buf.len())
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        self.0.write_raw_framed(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Thread-safe shared IPC stream writer ensuring progress frames, child-call requests, and
@@ -51,6 +84,12 @@ impl<W: Write + Send> FrameSink for SharedWriter<W> {
     fn send_frame(&self, value: &Value) -> io::Result<()> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         write_frame(&mut *guard, value)
+    }
+
+    fn write_raw_framed(&self, bytes: &[u8]) -> io::Result<()> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.write_all(bytes)?;
+        guard.flush()
     }
 }
 

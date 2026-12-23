@@ -1369,3 +1369,125 @@ pub fn mount_gguf_llm_into_store(
         approx_weight_bytes,
     })
 }
+
+/// Optional checkpoint-bundled default system prompt (`system_prompt.txt`) read from checkpoint
+/// assets (zero weight I/O).
+pub fn load_checkpoint_system_prompt(ckpt: &Checkpoint) -> Option<String> {
+    for comp in ckpt.header().components() {
+        for name in ["system_prompt.txt", "processor/system_prompt.txt"] {
+            if let Ok(bytes) = ckpt.asset(&comp.name, name)
+                && let Ok(text) = std::str::from_utf8(&bytes)
+            {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Detect an encode-only checkpoint (e.g. a unified diffusion text encoder lacking an LM head)
+/// before any GPU work, returning a clear user-facing explanation with zero tracker IDs.
+pub fn check_generative_llm_checkpoint_header(
+    ckpt: &Checkpoint,
+    component: Option<&str>,
+) -> Result<(NativeLlmArch, String)> {
+    let comp = select_llm_component(ckpt, component)?;
+    if comp.tensors.is_empty() {
+        return Err(Error::Unsupported(format!(
+            "checkpoint component `{}` contains 0 weight tensors",
+            comp.name
+        )));
+    }
+    let has_lm_head = comp.tensors.iter().any(|t| is_lm_head_key(&t.key));
+    let raw_cfg = resolve_cozytensors_raw_config(ckpt, comp)?;
+    let tied = raw_cfg
+        .get("tie_word_embeddings")
+        .and_then(Json::as_bool)
+        .or_else(|| {
+            raw_cfg
+                .get("text_config")
+                .and_then(|tc| tc.get("tie_word_embeddings"))
+                .and_then(Json::as_bool)
+        })
+        .unwrap_or(false);
+    let detected = inspect_cozytensors_llm_arch(ckpt, Some(&comp.name))?;
+    if !has_lm_head && !tied {
+        return Err(Error::Config(format!(
+            "checkpoint component `{}` ({}) is encode-only (missing lm_head weights and tie_word_embeddings is false) and cannot be used for generative chat",
+            comp.name,
+            detected.as_str()
+        )));
+    }
+    let arch = detected.to_native_llm().ok_or_else(|| {
+        Error::Unsupported(format!(
+            "model architecture `{}` is not yet supported by the native LLM runtime",
+            detected.as_str()
+        ))
+    })?;
+    Ok((arch, comp.name.clone()))
+}
+
+fn parse_llm_layer_index(key: &str) -> Option<usize> {
+    for marker in [".layers.", "layers.", "blk."] {
+        if let Some(pos) = key.find(marker) {
+            let rest = &key[pos + marker.len()..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty()
+                && let Ok(idx) = digits.parse::<usize>()
+            {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+fn tensor_stored_bytes(t: &tensorfs::format::Tensor) -> u64 {
+    let loc_bytes: u64 = t
+        .locations()
+        .into_iter()
+        .map(|(_, at)| at.length)
+        .sum();
+    match &t.body {
+        Body::Data(_) => loc_bytes.max(t.dtype.byte_len(&t.shape).unwrap_or(0)),
+        Body::Encoded { .. } => loc_bytes,
+    }
+}
+
+/// Compute exact physical `(total_stored_bytes, pinned_bytes, block_bytes)` directly from an LLM
+/// checkpoint header's tensors (`layers.<N>.` / `blk.<N>.`), guaranteeing 100% total coverage
+/// (`pinned_bytes + block_bytes.sum() == total_stored_bytes`).
+///
+/// Unknown block layout (`block_bytes.is_empty()`) reports `pinned_bytes == total_stored_bytes` so
+/// an unknown layout can NEVER authorize `FullResident` under a tighter VRAM budget.
+pub fn extract_llm_block_layout(
+    header: &tensorfs::format::Header,
+    component: &str,
+) -> Option<(u64, u64, Vec<u64>)> {
+    let comp = header.component(component)?;
+    if comp.tensors.is_empty() {
+        return None;
+    }
+    let mut by_layer: std::collections::BTreeMap<usize, u64> = std::collections::BTreeMap::new();
+    let mut pinned: u64 = 0;
+    let mut total: u64 = 0;
+    for t in &comp.tensors {
+        let bytes = tensor_stored_bytes(t);
+        total = total.saturating_add(bytes);
+        if let Some(layer_idx) = parse_llm_layer_index(&t.key) {
+            let entry = by_layer.entry(layer_idx).or_insert(0);
+            *entry = entry.saturating_add(bytes);
+        } else {
+            pinned = pinned.saturating_add(bytes);
+        }
+    }
+    let blocks: Vec<u64> = by_layer.into_values().collect();
+    if blocks.is_empty() {
+        Some((total, total, Vec::new()))
+    } else {
+        Some((total, pinned, blocks))
+    }
+}

@@ -2567,6 +2567,7 @@ enum StoredPayload {
         info: VideoInfo,
         spool: Arc<VideoSpool>,
         audio: Option<Audio>,
+        frame_times_secs: Vec<f64>,
     },
     Audio(HostTensor),
     Text(String),
@@ -2898,12 +2899,14 @@ impl ArtifactStore {
         TensorArtifact::from_handle(id, space.tag, desc, digest, byte_len, Some(grant))
     }
 
-    fn register_video_spool(
+    fn register_video_spool_with_id(
         &mut self,
+        explicit_id: Option<String>,
         spec: &VideoSpec,
         spool: VideoSpool,
         digest: [u8; 32],
         audio: Option<Audio>,
+        frame_times_secs: Vec<f64>,
     ) -> AuthorResult<Video> {
         let frame_count = spool.len() as u32;
         let byte_len = spool.total_bytes();
@@ -2920,7 +2923,14 @@ impl ArtifactStore {
             duration_ms,
             has_audio: audio.is_some(),
         };
-        let (id, grant) = Self::next_id("vid", &digest);
+        let (id, grant) = match explicit_id {
+            Some(id) => {
+                validate_artifact_id("ArtifactStore::register_staged_video_with_id", &id)?;
+                let grant = format!("grant:staged:{id}");
+                (id, grant)
+            }
+            None => Self::next_id("vid", &digest),
+        };
         self.entries.insert(
             id.clone(),
             StoredEntry {
@@ -2931,10 +2941,11 @@ impl ArtifactStore {
                     info,
                     spool: Arc::new(spool),
                     audio: audio.clone(),
+                    frame_times_secs: frame_times_secs.clone(),
                 },
             },
         );
-        Video::from_handle(
+        let video = Video::from_handle(
             id,
             spec.media_type.clone(),
             spec.width,
@@ -2946,7 +2957,22 @@ impl ArtifactStore {
             digest,
             byte_len,
             Some(grant),
-        )
+        )?;
+        if frame_times_secs.is_empty() {
+            Ok(video)
+        } else {
+            video.with_frame_times_secs(&frame_times_secs)
+        }
+    }
+
+    fn register_video_spool(
+        &mut self,
+        spec: &VideoSpec,
+        spool: VideoSpool,
+        digest: [u8; 32],
+        audio: Option<Audio>,
+    ) -> AuthorResult<Video> {
+        self.register_video_spool_with_id(None, spec, spool, digest, audio, Vec::new())
     }
 
     /// Register streamed video frames + optional audio as a disk-spooled immutable [`Video`]
@@ -3030,7 +3056,132 @@ impl ArtifactStore {
             entries,
             total_bytes: offset,
         };
-        let video = self.register_video_spool(spec, spool, digest, audio)?;
+        self.register_video_spool_with_id(
+            None,
+            spec,
+            spool,
+            digest,
+            audio,
+            frame_times_secs.to_vec(),
+        )
+    }
+
+    /// Register host-staged video frames + explicit per-frame timestamps (seconds) under an
+    /// explicit `artifact_id` so `#[entrypoint]` code can open it via `req.staged_video(id)?`.
+    pub fn register_staged_video_with_id(
+        &mut self,
+        artifact_id: impl Into<String>,
+        spec: &VideoSpec,
+        frames: Vec<HostTensor>,
+        frame_times_secs: &[f64],
+        audio: Option<Audio>,
+    ) -> AuthorResult<Video> {
+        let id = artifact_id.into();
+        if !frame_times_secs.is_empty() && frame_times_secs.len() != frames.len() {
+            return Err(AuthorError::InvalidOp {
+                op: "ArtifactStore::register_staged_video_with_id".into(),
+                detail: format!(
+                    "frame_times len {} != frames len {}",
+                    frame_times_secs.len(),
+                    frames.len()
+                ),
+            });
+        }
+        let mut frame_times_us = Vec::with_capacity(frame_times_secs.len());
+        for (i, &t) in frame_times_secs.iter().enumerate() {
+            if !t.is_finite() || t < 0.0 {
+                return Err(AuthorError::InvalidOp {
+                    op: "ArtifactStore::register_staged_video_with_id".into(),
+                    detail: format!("non-finite or negative frame_times[{i}]={t}"),
+                });
+            }
+            frame_times_us.push((t * 1_000_000.0).round() as u64);
+        }
+        let (path, mut file) = VideoSpool::create_empty_file()?;
+        let mut h = Sha256::new();
+        h.update(spec.media_type.as_bytes());
+        h.update(&spec.width.to_le_bytes());
+        h.update(&spec.height.to_le_bytes());
+        h.update(&spec.fps.num.to_le_bytes());
+        h.update(&spec.fps.den.to_le_bytes());
+        for &us in &frame_times_us {
+            h.update(&us.to_le_bytes());
+        }
+        let mut entries = Vec::with_capacity(frames.len());
+        let mut offset = 0u64;
+        for f in &frames {
+            let bytes = f.bytes();
+            h.update(bytes);
+            file.write_all(bytes).map_err(|e| AuthorError::InvalidOp {
+                op: "ArtifactStore::register_staged_video_with_id".into(),
+                detail: format!("failed to spool video frame: {e}"),
+            })?;
+            entries.push(VideoFrameEntry {
+                offset,
+                byte_len: bytes.len(),
+                desc: f.desc().clone(),
+            });
+            offset = offset.saturating_add(bytes.len() as u64);
+        }
+        file.flush().map_err(|e| AuthorError::InvalidOp {
+            op: "ArtifactStore::register_staged_video_with_id".into(),
+            detail: format!("failed to flush video spool: {e}"),
+        })?;
+        drop(file);
+        if let Some(ref a) = audio {
+            h.update(&a.content_digest());
+        }
+        let digest = h.finish();
+        let spool = VideoSpool {
+            path,
+            entries,
+            total_bytes: offset,
+        };
+        self.register_video_spool_with_id(
+            Some(id),
+            spec,
+            spool,
+            digest,
+            audio,
+            frame_times_secs.to_vec(),
+        )
+    }
+
+    /// Look up a registered video artifact by ID and reconstruct its immutable [`Video`] handle
+    /// including preserved per-frame timestamps.
+    pub fn get_video_handle(&self, artifact_id: &str) -> AuthorResult<Video> {
+        let entry = self
+            .entries
+            .get(artifact_id)
+            .ok_or_else(|| AuthorError::InvalidOp {
+                op: "ArtifactStore::get_video_handle".into(),
+                detail: format!("unknown staged video artifact '{artifact_id}'"),
+            })?;
+        let StoredPayload::Video {
+            info,
+            spool,
+            frame_times_secs,
+            ..
+        } = &entry.payload
+        else {
+            return Err(AuthorError::InvalidOp {
+                op: "ArtifactStore::get_video_handle".into(),
+                detail: format!("artifact '{artifact_id}' is not a video"),
+            });
+        };
+        let video = Video::from_handle(
+            artifact_id.to_owned(),
+            entry.media_type.clone(),
+            info.width,
+            info.height,
+            info.fps,
+            info.frame_count,
+            info.duration_ms,
+            info.has_audio,
+            entry.content_digest,
+            spool.total_bytes(),
+            Some(entry.byte_grant.clone()),
+        )?;
         if frame_times_secs.is_empty() {
             Ok(video)
         } else {
@@ -3193,7 +3344,7 @@ impl ArtifactStore {
     )> {
         let entry = self.verify_entry("ArtifactStore::resolve_video", video)?;
         match &entry.payload {
-            StoredPayload::Video { info, spool, audio } => Ok((
+            StoredPayload::Video { info, spool, audio, .. } => Ok((
                 info.clone(),
                 Arc::clone(spool),
                 audio.clone(),
