@@ -2534,6 +2534,7 @@ class Qwen3AskRequest(TypedDict, total=False):
     max_edge: int | None
     video_end: float | None
     schema: Mapping[str, JsonValue] | None
+    draft_policy: str | None
 
 
 class Qwen3CaptionRequest(TypedDict, total=False):
@@ -2549,6 +2550,7 @@ class Qwen3CaptionRequest(TypedDict, total=False):
     top_k: int
     presence_penalty: float
     seed: int | None
+    draft_policy: str | None
 
 
 class Qwen3QuantizeRequest(TypedDict, total=False):
@@ -2573,6 +2575,7 @@ class Qwen3WriteRequest(TypedDict, total=False):
     top_k: int
     presence_penalty: float
     seed: int | None
+    draft_policy: str | None
 
 
 class Qwen35AskPromptsItem(TypedDict, total=False):
@@ -2603,6 +2606,7 @@ class Qwen35AskRequest(TypedDict, total=False):
     max_edge: int | None
     video_end: float | None
     schema: Mapping[str, JsonValue] | None
+    draft_policy: str | None
 
 
 class Qwen35CaptionPromptsItem(TypedDict, total=False):
@@ -2631,6 +2635,7 @@ class Qwen35CaptionRequest(TypedDict, total=False):
     max_frames: int | None
     max_edge: int | None
     video_end: float | None
+    draft_policy: str | None
 
 
 class Qwen35QuantizeRequest(TypedDict, total=False):
@@ -2653,6 +2658,7 @@ class Qwen35WriteRequest(TypedDict, total=False):
     top_p: float
     presence_penalty: float
     seed: int | None
+    draft_policy: str | None
 
 
 class Qwen36AskPromptsItem(TypedDict, total=False):
