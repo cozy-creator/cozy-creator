@@ -2,11 +2,12 @@
 
 Engine is the Rust library crate embedded in the `cozy` binary (`cozy machine serve` on a pod,
 and in-process inside `cozy calcifer` locally) that owns the machine API, execution journal,
-scheduling and executor supervision. It uses embedded TensorFS to make selected
-model weights and metadata available to Runtime and to fill, retain and release shared CPU weight buffers.
-Python cozy-runtime executors run package code, construct models and use their own TensorFS
-weight plane for GPU transfers and mappings. TensorFS is a library on both sides, with no
-separate daemon.
+scheduling and executor supervision. It uses embedded TensorFS (`StoreWriter`) to make selected
+model weights and metadata available to Runtime and to coordinate durable read-only worker leases
+and host memory budgets. Native Rust `cozy-runtime` executors (`cozy __cozy_runtime` for built-in
+Strassen/LLM packages and sandboxed `.wasm` plugins via `cozy-wasm-host`) construct models,
+manage GPU memory through `varena::GpuMemoryManager`, and open verified checkpoints read-only
+through embedded TensorFS. TensorFS is a library on both sides, with no separate daemon.
 
 - Architecture and module owners: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - Links TensorFS from this workspace (`crates/tensorfs`).

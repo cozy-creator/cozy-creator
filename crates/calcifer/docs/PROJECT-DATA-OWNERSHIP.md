@@ -6,9 +6,9 @@ Required by Paul, 2026-11-11. This is the implementation contract for the active
 
 Paul, 2026-11-13 (cl-984): "1. project data is private 2. models / packages installed are machine-specific (not project
 specific)". A project keeps its own data: its page state, run history, input and output files, and a run's scratch, encrypted
-where the project is; locking hides it, deleting removes it. Installed packages (one environment per package release, local
-code's by its lock), PyTorch, uv's cache and Pythons, models, LoRAs and Hub weights are the machine's, shared by every project.
-One Engine engine serves every project: its executors take any project's runs, each run's inputs and outputs in its
+where the project is; locking hides it, deleting removes it. Installed packages (built-in Strassen/LLM runtimes and installed
+`.wasm` packages), Strassen kernel sidecars, models, LoRAs and Hub weights are the machine's, shared by every project.
+One Engine serves every project: its executors take any project's runs, each run's inputs and outputs in its
 project's spool and store. Engine's journal keeps a project run's row with its payloads in the project, and its object
 bookkeeping (uploads, uses, run objects, held memos) in `.vault-machine/objects.sqlite3`.
 
@@ -16,7 +16,7 @@ Paul, 2026-11-15: once an encrypted project is locked "there is no traces of it 
 no temp files leftover, no records of the prompts or the runs, etc." At lock, Engine retires every machine journal row of the
 project's runs and every row its scope keyed, and Calcifer's index keeps only an opaque handle and the folder, so a list can offer
 Unlock. The list names it by the id and code in its own plaintext keybag (cl-1171), and the handle never leaves Calcifer; unlocking
-registers it again from its own project.db. The containment shard's lock scans prove it (`e2e/cli/containment`).
+registers it again from its own project.db. The `J1` encrypted-vault journey's lock scans prove it (`crates/cozy-journeys`).
 
 
 All project data that Cozy stores automatically belongs in the project's directory. For an encrypted project, durable contents belong inside its encrypted filesystem. This includes run identities and history, inputs, outputs, logs and errors, retry records, derived caches, source, execution scratch, browser project preferences and private execution bookkeeping. An encrypted outside journal or a hash-only outside execution index is still a violation.
@@ -25,7 +25,7 @@ Calcifer may retain a project reference consisting of its opaque identity, locat
 
 Project ownership is explicit before any submission or storage write. A locked, unknown or unavailable project must refuse; it cannot fall through to global maintenance state. Every run is a project's (cl-1028): one asked in no project is refused `not_in_a_project` before anything is done. Calcifer's jobs (installs, downloads, uploads, quantizations, updates, removals of machine-wide things) are no project's runs: state.db keeps one while it goes and as its machine's newest of its job type (install, download, upload, …) and outcome (completed, failed, canceled), with an ended machine for its 90 days, never as history. Runs in flight are read at start from each plaintext project's own project.db; nothing about them is kept outside it. Project run numbers are scoped to the project, while existing opaque run identities remain stable.
 
-Code in no project is not project data (cl-990): a checkout installed, described or quantized from outside any project is a machine-wide package, as a Hub package is, through Calcifer's jobs and the machine's stores; calling it is a run, which needs a project (`cozy new <folder>`, then `cozy run ./<pkg>/<fn>` there). From a project, local code is that project's. Calcifer's tools for a project's code (Python install, describe, lock) run the same on Linux, macOS and Windows: their stdio, caches and scratch in the project's view, their processes ended before each returns.
+Code in no project is not project data (cl-990): a local `cozy.package/1` checkout installed, described or quantized from outside any project is a machine-wide package, as a Hub package is, through Calcifer's jobs and the machine's stores; calling it is a run, which needs a project (`cozy new <folder>`, then `cozy run ./<pkg>/<fn>` there). From a project, local package code is that project's. Calcifer's operations on a project's local packages run the same on Linux, macOS and Windows: their caches and scratch live in the project's view, and no process outlives the operation.
 
 Choosing a remote machine or renting one retains the existing remote processing flow and creates a working copy on that machine. Local canonical history, staged inputs, downloaded outputs and local caches remain project-owned. The local mounted path and proof token are never sent to the remote worker. Provider storage and erasure are outside this local containment guarantee; no protected remote workspace is implied.
 
@@ -37,7 +37,7 @@ Local worker health verifies project identity, migrated journal/object storage a
 - Keep live routing and view caches in memory only. Do not persist a second run index, operation tombstone, request replay, project usage record or mixed project log globally.
 - On lock or deletion, stop admission, quiesce the project's work and readers, commit its own history, close all owned processes/mappings/database handles, retire live views and then close the encrypted filesystem. Failed cleanup is a failure or pending state, never a successful lock/deletion receipt.
 - Resume project work after restart only through its authorized project storage. A closed project contributes only its permitted reference entry. Moving/copying a project carries its complete retained history.
-- Require a verified project owner for every managed execution journal payload, input and output object and scratch path before accepting or uploading private data. This is a storage ownership contract, not an OS sandbox for arbitrary Python code.
+- Require a verified project owner for every managed execution journal payload, input and output object and scratch path before accepting or uploading private data. This is a storage ownership contract, not a host OS sandbox for untrusted native processes (third-party packages execute inside the sandboxed `cozy-wasm-host` WebAssembly runtime).
 - Global diagnostics must contain no project/run identifiers, paths, payloads, source errors or arbitrary tool output. Retain project diagnostics through that project's storage or a transient authorized response.
 - Project HTTP responses are non-cacheable, including ordinary project media, errors, ranges and replays. Application browser state must not persist project data outside the project. Browser history/profile ownership is an explicit policy decision, not something JavaScript can silently erase.
 

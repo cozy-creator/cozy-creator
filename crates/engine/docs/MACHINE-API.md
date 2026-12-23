@@ -72,9 +72,8 @@ warning each). A model-only upload's lane labels the commit it makes.
   [What a machine and a package can reach](#what-a-machine-and-a-package-can-reach). The machine
   keeps the newest per signer and Hub, in memory only, and reads models through TensorFS's
   distribution `Endpoint` under it: runs, warm-set members, prefetches and calls alike. Each
-  executor given it on a Load or Invoke hears of every newer one (`capability`, see
-  [DEVICE-EXECUTOR.md](DEVICE-EXECUTOR.md)), so a call that outlives one still reads and
-  uploads. It presents it only to that Hub's origin. A refused capability ends the run
+  executor given it on a Load or Invoke hears of every newer one (`capability` over the
+  executor control seam), so a call that outlives one still reads and uploads. It presents it only to that Hub's origin. A refused capability ends the run
   `hub_credential_refused`, naming its expiry. If the machine restarts before
   preparation completes, the run prepares again from its spec, which the machine keeps less its
   access; one that came with access waits as `needs_access` (no job to the idle clock) until its
@@ -92,17 +91,17 @@ warning each). A model-only upload's lane labels the commit it makes.
   (a publish, yank or new lane) makes the preparations held under the old one again. There is no
   forget verb.
 - **List** is deleted. Status shows live runs; history is the CLI's own records plus a run's events.
-- **Update** is a run of `kind: update`. It stages and verifies a software cohort, activates it at
+- **Update** is a run of `kind: update`. It stages and verifies a software update, activates it at
   measured idle and keeps the known-good install for rollback. The rental keeps its downloaded
-  weights; progress and outcome come with the run. The payload is `{runtime, tensorfs}`: a
-  published version, or a wheel file name whose bytes an input binds to an uploaded object. A
-  client that loses the stream across the restart follows the events again after its cursor.
-  A pair the machine already runs succeeds unchanged at once. An update submitted while another
-  runs is queued (`queued`), never refused: it starts when that one ends, after its restart too.
-  Wheels stage at any time. Cancel ends an update before it
-  activates (`canceled`, candidate removed, admission reopened); once activating it is refused
-  `cancel_unavailable`. Published wheels land through the store as package files do: a download
-  that stops moving fails on its measured stillness.
+  weights; progress and outcome come with the run. The payload carries `{engine, strassen, source,
+  cozy, gpu_memory_limit, mode}`: a published `cozy` release version/tag, a staged dev `cozy` binary
+  or Strassen kernel sidecar bundle uploaded as an input object, a dev source archive (on dev engines),
+  or machine settings. A client that loses the stream across the restart follows the events again
+  after its cursor. A target the machine already runs succeeds unchanged at once. An update submitted
+  while another runs is queued (`queued`), never refused: it starts when that one ends, after its
+  restart too. Artifacts stage at any time. Cancel ends an update before it activates (`canceled`,
+  candidate removed, admission reopened); once activating it is refused `cancel_unavailable`.
+  Published releases land through the store with stillness detection.
 - **Memo, derived retention, forget and prune** become one self-managing cache: TTL plus low-disk
   eviction, delivered entries first, and no verbs.
 - **Memo** is the machine's own: a memoized function's success, run directly or as a call, is

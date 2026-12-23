@@ -2,8 +2,7 @@
 
 Create a client, perform an operation, then use the checkpoint, component or byte data
 it returns. This guide covers the application-facing Rust API by task. The
-[Python API](../../tensorfs-py/API.md) and [file-format specification](../spec/cozytensors.md)
-are separate documents.
+[file-format specification](../spec/cozytensors.md) is a separate document.
 
 - [Create a client and read a model](#rust-create-a-client-and-read-a-model)
 - [Write, convert and publish](#rust-write-convert-and-publish)
@@ -55,8 +54,8 @@ A borrowed component follows Rust's ordinary borrow rules. Clone the `Component`
 must outlive the parent checkpoint; owned child handles retain their source and data holds.
 
 A model's commit is resolved by its endpoint: a release (none: the newest) and, in it, the lane
-asked (`lane="int8"`, Rust: `Open.lane`), else the one the endpoint picks for `gpus=["8.9"]`
-(omitted: the visible GPUs; `[]`: the CPU). `"me/model@sha256:<hex>"` names a commit by id.
+asked (`Open.lane`, e.g. `"int8"`), else the one the endpoint picks for `Open.gpus` (e.g. `["8.9"]`;
+omitted: the visible GPUs; `[]`: the CPU). `"me/model@sha256:<hex>"` names a commit by id.
 
 ## Rust: write, convert and publish
 
@@ -217,13 +216,13 @@ typed errors rather than being classified as corruption.
 A `Component` provides `name()`, `cls()`, `config()`, `config_file()`, `tensors()` and
 `assets()` metadata views. `config_file()` is the file name the config exports as
 (`config.json` unless the writer named another, such as `scheduler_config.json`). Its
-`read(key)` returns the tensor as stored, as Python's `decode=False`: `Read::Plain(Vec<u8>)`,
+`read(key)` returns the tensor as stored: `Read::Plain(Vec<u8>)`,
 or `Read::Encoded { dtype, shape, encoding, parts }` with the logical dtype and shape and
 each stored part's bytes by role. `read_decoded(key)` returns logical bytes in the tensor's
-dtype, as `decode=True`. `asset(name)` returns `Vec<u8>`.
+dtype. `asset(name)` returns `Vec<u8>`.
 
 `read_into(key, &mut out, &ReadInto { role, decode, offset })` fills `out` from byte
-`offset`, as Python's `read_into`. A plain tensor gives its data. A `role` selects that stored
+`offset`. A plain tensor gives its data. A `role` selects that stored
 part, and `decode: true` an encoded tensor's logical bytes. An encoded tensor with neither
 returns `Invalid` naming its roles. A role with `decode` is also `Invalid`.
 
