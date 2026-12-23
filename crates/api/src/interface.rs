@@ -549,6 +549,9 @@ pub struct Interface {
     pub module: Option<ModuleArtifact>,
     /// Named prompting profile sets keyed by set name -> dialect (`xs-251`).
     pub prompting: BTreeMap<String, PromptProfileSet>,
+    /// Plain-text Markdown prompting style guide (`PROMPT_GUIDE.md`, `cl-1454`); TensorHub release
+    /// cards may override the built-in guide via `prompt_guide`.
+    pub prompt_guide: Option<String>,
     /// Package-wide retired fields that fail loudly before warn-and-drop (Owner Rule #2).
     pub retired_fields: BTreeMap<String, String>,
 }
@@ -923,6 +926,12 @@ impl Interface {
                 .get("module")
                 .and_then(|v| serde_json::from_value::<ModuleArtifact>(v.clone()).ok()),
             prompting: crate::package_manifest::extract_prompting(document),
+            prompt_guide: document
+                .get("prompt_guide")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
             retired_fields: document
                 .get("retired_fields")
                 .and_then(|v| serde_json::from_value::<BTreeMap<String, String>>(v.clone()).ok())

@@ -179,6 +179,7 @@ const FLUX3_KLEIN_SPEC: ModelSpec = ModelSpec {
         supports_negative: true,
     },
     prompting_profiles: &[],
+    prompt_guide: None,
     recipes: &[],
     retired_fields: FLUX3_KLEIN_RETIRED,
 };

@@ -1,15 +1,19 @@
 //! Project HTTP endpoints backed by the shared fast VLM client (`crate::vlm`):
 //! - `GET /v1/projects/{id}/assets/{name}/prompt-context` (saved prompt inputs, no VLM)
 //! - `POST /v1/projects/{id}/assets/{name}/caption` (per-asset VLM auto-description, `#4408` Phase 3)
+//! - `POST /v1/projects/{id}/assets/{name}/enhance` (memoized CRDT-backed prompt enhancement, `cl-1454`)
 //!
 //! Also provides project mention/image context helpers shared by the `cozy/auto` router.
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path as FsPath, PathBuf},
     sync::Arc,
 };
 
-use ::api::error::{Error, Kind};
+use ::api::{
+    canonical_prompt::EnhancerMode,
+    error::{Error, Kind},
+};
 use axum::{
     Json,
     body::Bytes,
@@ -23,6 +27,7 @@ use tokio::sync::watch;
 use super::{Doc, binder, folder, format, graph, thumbs, vault};
 use crate::{
     api::{Api, Refusal, parse},
+    enhance::{EnhanceOutcome, EnhanceRequest, compile_project_prompt},
     router::RouteMention,
     vlm::{self, ChatRequest, VlmBackend, VlmImage},
 };
@@ -414,6 +419,7 @@ pub(super) async fn caption_asset(
         system,
         user,
         images: vec![image],
+        max_edge: None,
         max_tokens: CAPTION_MAX_TOKENS,
         temperature: 0.25,
         top_p: None,
@@ -461,6 +467,304 @@ pub(super) async fn caption_asset(
     }
 
     Ok(Json(payload))
+}
+
+#[derive(Default, Deserialize)]
+struct EnhanceAssetRequest {
+    /// Optional mode override (`"qwen4"`, `"official"`, `"off"`); defaults to global Settings.
+    #[serde(default)]
+    mode: Option<String>,
+    /// True for background blur/idle pre-enhancement (Speculative priority, never rents a GPU).
+    #[serde(default)]
+    speculative: bool,
+    /// Bypass cache and overwrite manual edits when explicitly refreshing.
+    #[serde(default)]
+    force: bool,
+}
+
+fn resolve_tool_interface(
+    api: &Api,
+    tool_id: &str,
+) -> Option<(String, String, String, ::api::interface::Interface)> {
+    let parsed = ::api::target::Published::parse(tool_id).ok()?;
+    let (pkg, title, iface) = if let Some(builtin) = ::api::builtins::find(&parsed.package) {
+        (
+            builtin.package.to_owned(),
+            builtin.spec.title.to_owned(),
+            builtin.interface(),
+        )
+    } else if let Some((_release, iface)) = api.packages.interface_of(&parsed.package) {
+        let title = ::api::calcifer::tool::title(&parsed.package, "");
+        (parsed.package.clone(), title, iface)
+    } else {
+        return None;
+    };
+    let ep_name = parsed
+        .function
+        .or_else(|| iface.callables.first().map(|c| c.name.clone()))?;
+    if !iface.callables.iter().any(|c| c.name == ep_name) {
+        return None;
+    }
+    Some((pkg, title, ep_name, iface))
+}
+
+/// Atomically persists an enhanced prompt into project CRDT state under `enhanced[model_key]`,
+/// guarding against overwriting newer prompt edits (`expected_basis`) or manual user edits.
+pub(super) fn persist_enhanced_prompt(
+    folder: &folder::Folder,
+    canonical_name: &str,
+    model_key: &str,
+    expected_basis: Option<&str>,
+    entry: format::EnhancedPrompt,
+    overwrite_manual: bool,
+) -> Result<bool, Error> {
+    if model_key.trim().is_empty() {
+        return Ok(false);
+    }
+    let name_owned = canonical_name.to_owned();
+    let key_owned = model_key.to_owned();
+    let expected = expected_basis.map(str::to_owned);
+    folder.act(move || {
+        let doc = Doc::load(folder)?;
+        let lock = folder.lock()?;
+        let stand = doc.stand(&lock);
+        let Some(idx) = doc.find(&name_owned) else {
+            return Ok(false);
+        };
+        if let Some(ref want) = expected
+            && stand[idx].basis.as_deref() != Some(want.as_str())
+        {
+            return Ok(false);
+        }
+        let mut map = doc.assets[idx].enhanced.clone();
+        if !overwrite_manual
+            && map
+                .get(&key_owned)
+                .is_some_and(|cur| cur.manual == Some(true) && cur.basis == entry.basis)
+        {
+            return Ok(false);
+        }
+        map.insert(key_owned, entry);
+        folder.edit(|written| {
+            written
+                .set(
+                    &name_owned,
+                    &Map::from_iter([(format::ENHANCED.to_owned(), format::enhanced_to_value(&map))]),
+                )
+                .map(drop)
+        })?;
+        Ok(true)
+    })
+}
+
+/// `POST /v1/projects/{id}/assets/{name}/enhance`: compiles Layer 1 canonical prompt JSON,
+/// runs memoized Layer 2 enhancement (`Qwen-4` + `PROMPT_GUIDE.md` or model's `Official`
+/// enhancer), persists the result + input fingerprint into project CRDT state, and returns it.
+pub(super) async fn enhance_asset(
+    State(api): State<Arc<Api>>,
+    Path((id, name)): Path<(String, String)>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<Value>, Refusal> {
+    let raw_body = body?;
+    let asked: EnhanceAssetRequest = if raw_body.iter().all(u8::is_ascii_whitespace) {
+        EnhanceAssetRequest::default()
+    } else {
+        parse(&raw_body)?
+    };
+
+    let project = api.projects.get(&api, &id)?;
+    let prepared = {
+        let _access = vault::admit_root(project.folder_root())
+            .await
+            .map_err(Refusal)?;
+        project.require_view().map_err(Refusal)?;
+
+        let doc = Doc::load(&project.folder).map_err(Refusal)?;
+        let lock = project.folder.lock().map_err(Refusal)?;
+        let stand = doc.stand(&lock);
+
+        let i = doc.find(&name).ok_or_else(|| {
+            Refusal(Error::new(
+                Kind::NotFound,
+                "asset_unknown",
+                format!("There's no box called {name} in this project."),
+            ))
+        })?;
+        let asset = &doc.assets[i];
+        let canonical_name = asset.name.clone();
+
+        let mode = asked
+            .mode
+            .as_deref()
+            .and_then(EnhancerMode::parse_lenient)
+            .or_else(|| asset.rewriter.as_deref().and_then(EnhancerMode::parse_lenient))
+            .unwrap_or_else(|| api.machines.prompt_enhancer());
+        if mode == EnhancerMode::Off {
+            return Ok(Json(json!({ "status": "off" })));
+        }
+
+        let Some(tool_id) = asset.tool.as_deref().filter(|t| !t.trim().is_empty()) else {
+            return Ok(Json(json!({ "status": "skipped", "note": "No tool selected on this box." })));
+        };
+        if ::api::calcifer::tool::is_auto(tool_id)
+            || tool_id == ::api::calcifer::tool::EDIT
+            || asset.kind == format::TEXT
+        {
+            return Ok(Json(json!({ "status": "off" })));
+        }
+        let Some((package, title, entrypoint, iface)) =
+            resolve_tool_interface(&api, tool_id)
+        else {
+            return Ok(Json(json!({
+                "status": "skipped",
+                "note": format!("Tool schema for {tool_id} is not available locally.")
+            })));
+        };
+        let callable = iface
+            .callables
+            .iter()
+            .find(|c| c.name == entrypoint)
+            .expect("resolved entrypoint exists on interface");
+
+        let model_key = asset
+            .active_model_key()
+            .unwrap_or_else(|| format::model_key(tool_id, asset.made.get("models")));
+        let current_basis = stand[i].basis.clone();
+
+        if !asked.force
+            && let Some(existing) = doc.enhanced_in_force(i, &stand)
+            && (existing.manual == Some(true)
+                || existing.rewriter.as_deref() == Some(mode.as_str()))
+        {
+            return Ok(Json(json!({
+                "status": "cached",
+                "model_key": model_key,
+                "prompt": existing.prompt_non_empty().unwrap_or_default(),
+                "rewriter": existing.rewriter,
+                "rewriter_label": existing.rewriter_label,
+                "manual": existing.manual == Some(true),
+                "reused": true,
+                "timing_ms": 0,
+            })));
+        }
+
+        let fields = doc.inputs_of(i);
+        let reserved = callable
+            .tool
+            .as_ref()
+            .map(|t| t.reserved.clone())
+            .unwrap_or_default();
+        let gone = BTreeSet::new();
+        let call = binder::Call {
+            name: &canonical_name,
+            tool: tool_id,
+            package: &package,
+            title: &title,
+            callable,
+            fields: &fields,
+            reserved: &reserved,
+            doc: &doc,
+            own: Some(i),
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            enhanced: None,
+        };
+        let Some(canonical) = compile_project_prompt(&call).map_err(Refusal)? else {
+            return Ok(Json(json!({ "status": "skipped", "note": "Write a prompt first." })));
+        };
+
+        let made = asset.made.clone();
+        (
+            canonical_name,
+            mode,
+            package,
+            entrypoint,
+            iface,
+            model_key,
+            current_basis,
+            canonical,
+            made,
+        )
+    };
+    let (
+        canonical_name,
+        mode,
+        package,
+        entrypoint,
+        iface,
+        model_key,
+        current_basis,
+        canonical,
+        made,
+    ) = prepared;
+    let callable = iface
+        .callables
+        .iter()
+        .find(|c| c.name == entrypoint)
+        .expect("resolved entrypoint exists on interface");
+
+    let hub = api.machines.hubs.default_origin();
+    let cancel = Some(project_cancel_signal(&api, &project.root));
+
+    let outcome = api
+        .enhancer
+        .enhance_canonical(
+            &api,
+            EnhanceRequest {
+                package: &package,
+                entrypoint: &entrypoint,
+                model_target: &model_key,
+                callable,
+                interface: Some(&iface),
+                made: &made,
+                canonical: &canonical,
+                mode,
+                project_id: Some(&project.id),
+                on: Vec::new(),
+                hub,
+                agreed: None,
+                speculative: asked.speculative,
+                force: asked.force,
+                hard_fail: false,
+                cancel,
+            },
+        )
+        .await
+        .map_err(Refusal)?;
+
+    match outcome {
+        EnhanceOutcome::Off => Ok(Json(json!({ "status": "off" }))),
+        EnhanceOutcome::Skipped { note } => Ok(Json(json!({
+            "status": "skipped",
+            "model_key": model_key,
+            "note": note,
+        }))),
+        EnhanceOutcome::Enhanced(res) => {
+            if let Ok(_access) = vault::admit_root(project.folder_root()).await {
+                let entry = res.to_crdt_entry(current_basis.clone());
+                let _ = persist_enhanced_prompt(
+                    &project.folder,
+                    &canonical_name,
+                    &model_key,
+                    current_basis.as_deref(),
+                    entry,
+                    asked.force,
+                );
+            }
+            Ok(Json(json!({
+                "status": "enhanced",
+                "model_key": model_key,
+                "prompt": res.prompt,
+                "rewriter": res.rewriter,
+                "rewriter_label": res.rewriter_label,
+                "reused": res.reused,
+                "timing_ms": res.timing_ms,
+            })))
+        }
+    }
 }
 
 /// Builds digest-only [`VlmImage`] references for `image_targets`.
@@ -867,5 +1171,166 @@ mod tests {
         assert_eq!(e_slots.get("hero copy"), Some(&0));
         assert_eq!(e_slots.get("hero"), Some(&1));
         assert_eq!(e_slots.get("cat"), Some(&2));
+    }
+
+    #[test]
+    fn layer1_compiles_cozy_edit_and_reference_mentions_into_canonical_json_with_promoted_slot1() {
+        let dir = tempfile::tempdir().unwrap();
+        let files_dir = dir.path().join(folder::FILES);
+        std::fs::create_dir_all(&files_dir).unwrap();
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+
+        let photo_hex = "1".repeat(64);
+        let ref1_hex = "2".repeat(64);
+        let ref2_hex = "3".repeat(64);
+        let photo_sha = format!("sha256:{photo_hex}");
+        let ref1_sha = format!("sha256:{ref1_hex}");
+        let ref2_sha = format!("sha256:{ref2_hex}");
+
+        let mut lock = Lock::default();
+        for (name, sha, hex) in [
+            ("Photo", &photo_sha, &photo_hex),
+            ("Ref1", &ref1_sha, &ref1_hex),
+            ("Ref2", &ref2_sha, &ref2_hex),
+        ] {
+            std::fs::write(files_dir.join(format!("{hex}.png")), png).unwrap();
+            lock.files.insert(
+                sha.clone(),
+                File {
+                    sha256: sha.clone(),
+                    path: format!("files/{hex}.png"),
+                    here: true,
+                    ..Default::default()
+                },
+            );
+            lock.asset_mut(name, "image").versions.push(Version {
+                number: 1,
+                files: Files::from([("image".to_owned(), sha.clone())]),
+                ..Default::default()
+            });
+        }
+
+        let make_written = |tool: &str, prompt: &str| Written {
+            head: vec![],
+            boxes: vec![
+                Boxed {
+                    id: "photo-id".into(),
+                    name: "Photo".into(),
+                    fields: vec![("node_kind".into(), json!("image"))],
+                    at: None,
+                },
+                Boxed {
+                    id: "ref1-id".into(),
+                    name: "Ref1".into(),
+                    fields: vec![("node_kind".into(), json!("image"))],
+                    at: None,
+                },
+                Boxed {
+                    id: "ref2-id".into(),
+                    name: "Ref2".into(),
+                    fields: vec![("node_kind".into(), json!("image"))],
+                    at: None,
+                },
+                Boxed {
+                    id: "shot-id".into(),
+                    name: "Shot".into(),
+                    fields: vec![
+                        ("node_kind".into(), json!("image")),
+                        ("tool".into(), json!(tool)),
+                        ("prompt".into(), json!(prompt)),
+                    ],
+                    at: None,
+                },
+            ],
+        };
+
+        // 1. MiniMax-H3-Image: `<Edit:Photo> swap person-1 with <Ref1> and person-2 with <Ref2>`
+        let folder = Folder::at(dir.path());
+        let written = make_written(
+            "minimax-h3-image/generate",
+            "<Edit:Photo> swap person-1 with <Ref1> and person-2 with <Ref2>",
+        );
+        let doc = Doc::of(&folder, &written, &lock).unwrap();
+        let stand = doc.stand(&lock);
+        let builtin = ::api::builtins::find("minimax-h3-image").unwrap();
+        let iface = builtin.interface();
+        let callable = iface.callables.iter().find(|c| c.name == "generate").unwrap();
+        let fields = doc.inputs_of(3);
+        let gone = BTreeSet::new();
+        let call = binder::Call {
+            name: "Shot",
+            tool: "minimax-h3-image/generate",
+            package: builtin.package,
+            title: builtin.spec.title,
+            callable,
+            fields: &fields,
+            reserved: &[],
+            doc: &doc,
+            own: Some(3),
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            enhanced: None,
+        };
+        let compiled = compile_project_prompt(&call).unwrap().unwrap();
+        assert_eq!(
+            compiled.prompt,
+            "<Picture 1> swap person-1 with <Picture 2> and person-2 with <Picture 3>"
+        );
+        assert_eq!(compiled.media.len(), 3);
+        assert_eq!(compiled.media[0].slot, 1);
+        assert_eq!(compiled.media[0].role, "edit");
+        assert_eq!(compiled.media[0].kind, "image");
+        assert_eq!(compiled.media[0].label, "<Picture 1>");
+        assert_eq!(compiled.media[0].asset, photo_sha);
+        assert_eq!(compiled.media[1].slot, 2);
+        assert_eq!(compiled.media[1].role, "reference");
+        assert_eq!(compiled.media[1].label, "<Picture 2>");
+        assert_eq!(compiled.media[1].asset, ref1_sha);
+        assert_eq!(compiled.media[2].slot, 3);
+        assert_eq!(compiled.media[2].role, "reference");
+        assert_eq!(compiled.media[2].label, "<Picture 3>");
+        assert_eq!(compiled.media[2].asset, ref2_sha);
+
+        // 2. Out-of-order edit promotion on Qwen-Image 2.1 (`<image{n}>` labels):
+        let written_qwen = make_written(
+            "qwen-image-2/generate",
+            "Swap <Ref1> and <Ref2> into <Edit:Photo>",
+        );
+        let doc_qwen = Doc::of(&folder, &written_qwen, &lock).unwrap();
+        let stand_qwen = doc_qwen.stand(&lock);
+        let qwen = ::api::builtins::find("qwen-image-2").unwrap();
+        let qwen_iface = qwen.interface();
+        let qwen_callable = qwen_iface
+            .callables
+            .iter()
+            .find(|c| c.name == "generate")
+            .unwrap();
+        let qwen_fields = doc_qwen.inputs_of(3);
+        let qwen_call = binder::Call {
+            name: "Shot",
+            tool: "qwen-image-2/generate",
+            package: qwen.package,
+            title: qwen.spec.title,
+            callable: qwen_callable,
+            fields: &qwen_fields,
+            reserved: &[],
+            doc: &doc_qwen,
+            own: Some(3),
+            lock: &lock,
+            stand: &stand_qwen,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            enhanced: None,
+        };
+        let compiled_qwen = compile_project_prompt(&qwen_call).unwrap().unwrap();
+        assert_eq!(compiled_qwen.prompt, "Swap <image2> and <image3> into <image1>");
+        assert_eq!(compiled_qwen.media[0].slot, 1);
+        assert_eq!(compiled_qwen.media[0].role, "edit");
+        assert_eq!(compiled_qwen.media[0].label, "<image1>");
+        assert_eq!(compiled_qwen.media[0].asset, photo_sha);
     }
 }

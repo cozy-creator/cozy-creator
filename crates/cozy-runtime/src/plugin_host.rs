@@ -2741,6 +2741,7 @@ mod tests {
             supports_negative: false,
         },
         prompting_profiles: &[],
+        prompt_guide: None,
         recipes: &[],
         retired_fields: &[],
     };

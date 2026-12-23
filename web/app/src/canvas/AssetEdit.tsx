@@ -6,10 +6,12 @@ import { Icon } from "../ui/Icon"
 import { say } from "../ui/notes"
 import { useSignal } from "../ui/signal"
 import type { CanvasStore, NodeRecord } from "./CanvasStore"
+import { isAutoTool } from "./autoRoute"
 import { carriedAt, carriedFile, LET_GO } from "./carry"
 import { ClipRange } from "./ClipRange"
 import { useCanvasStore, useElement } from "./context"
 import { atDefault, fieldsOf, fieldWords, fullRows, mainText, newRow, optionWord, timedList, totalOf, WANTED } from "./controls"
+import { EnhancedPromptDrawer } from "./EnhancedPromptDrawer"
 import { type AnchoredMenuPlacement, computeAnchoredMenuPlacement, mediaRefKey, projectMediaCandidates } from "./mediaPicker"
 import { sortChoiceOptions } from "./fieldOptions"
 import { Answer, Thumb, useWords } from "./Media"
@@ -94,6 +96,7 @@ function Reset({ field, bound }: { field: ToolField; bound: Bound }) {
 function TextField({ name, field, bound, view, place, label, focus, named, block, framed }: Drawn) {
   const store = useCanvasStore()
   const tools = useSignal(store.tools)
+  const [blurTick, setBlurTick] = useState(0)
   // In the frame its pictures are the frame's (Backdrop); elsewhere, small beside it.
   const sections = Boolean(useContext(Sections))
   const inFrame = sections || Boolean(framed)
@@ -102,22 +105,33 @@ function TextField({ name, field, bound, view, place, label, focus, named, block
   const allFields = view.asset ? fieldsOf(view.asset, tools) : []
   const mainField = place === field.field && view.asset ? mainText(allFields)?.field : undefined
   const isPrimaryPrompt = Boolean(mainField && place === mainField)
+  const showEnhancedDrawer = Boolean(
+    isPrimaryPrompt &&
+      view.asset?.tool &&
+      !isAutoTool(view.asset.tool) &&
+      view.asset.tool !== "cozy/edit" &&
+      view.asset.kind !== "text",
+  )
   const submit = field.type === "prompt" || isPrimaryPrompt ? () => store.run(name) : undefined
   const text = (
-    <MentionText
-      key={store.activeDraftIdOf(name) ?? "live"}
-      asset={name}
-      place={place}
-      field={field}
-      value={value}
-      label={label}
-      missing={missing}
-      focus={focus}
-      thumbs={!inFrame}
-      onDraft={bound.draft}
-      onSave={bound.save}
-      onSubmit={submit}
-    />
+    <>
+      <MentionText
+        key={store.activeDraftIdOf(name) ?? "live"}
+        asset={name}
+        place={place}
+        field={field}
+        value={value}
+        label={label}
+        missing={missing}
+        focus={focus}
+        thumbs={!inFrame}
+        onDraft={bound.draft}
+        onSave={bound.save}
+        onBlur={showEnhancedDrawer ? () => setBlurTick((n) => n + 1) : undefined}
+        onSubmit={submit}
+      />
+      {showEnhancedDrawer && <EnhancedPromptDrawer name={name} view={view} prompt={value} blurTick={blurTick} />}
+    </>
   )
   if (named)
     return (

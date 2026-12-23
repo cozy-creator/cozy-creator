@@ -285,6 +285,7 @@ pub const SPEC: ModelSpec = ModelSpec {
         supports_negative: true,
     },
     prompting_profiles: PROMPTING_PROFILES,
+    prompt_guide: None,
     recipes: RECIPES,
     retired_fields: RETIRED_FIELDS,
 };

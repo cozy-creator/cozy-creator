@@ -950,7 +950,7 @@ fn tool_of(package: &str, release: &str, interface: &Interface, callable: &Calla
     })
 }
 
-fn resolve_native_rewriter_config(
+pub fn resolve_native_rewriter_config(
     package: &str,
     iface: Option<&Interface>,
     entrypoint: &str,

@@ -9,13 +9,14 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::Duration,
 };
 
 use api::{
     calcifer::{ConfigSetRequest, ConfigSetResponse, Kind, Settings},
+    canonical_prompt::EnhancerMode,
     config,
     error::{Error, Kind as ErrorKind},
     machine::{self as v1, JobSize},
@@ -44,9 +45,26 @@ const HELD: usize = 256;
 /// From a batch's first report to its sending.
 const WAIT: Duration = Duration::from_secs(600);
 
+fn encode_enhancer(mode: EnhancerMode) -> u8 {
+    match mode {
+        EnhancerMode::Qwen4 => 0,
+        EnhancerMode::Official => 1,
+        EnhancerMode::Off => 2,
+    }
+}
+
+fn decode_enhancer(code: u8) -> EnhancerMode {
+    match code {
+        1 => EnhancerMode::Official,
+        2 => EnhancerMode::Off,
+        _ => EnhancerMode::Qwen4,
+    }
+}
+
 /// Whether reports are sent, the install ID they go under, and those waiting.
 pub(crate) struct Reports {
     send: AtomicBool,
+    prompt_enhancer: AtomicU8,
     hub: config::Origin,
     /// Its own connections: none a signed-in call used.
     http: reqwest::Client,
@@ -67,12 +85,14 @@ struct Waiting {
 impl Reports {
     pub(crate) fn new(config: &config::Config, home: &Home) -> Self {
         let send = config.calcifer.send_performance_data.unwrap_or(true);
+        let prompt_enhancer = config.calcifer.prompt_enhancer.unwrap_or_default();
         let id_path = home.calcifer().join("report-id");
         if !send {
             let _ = std::fs::remove_file(&id_path);
         }
         Self {
             send: AtomicBool::new(send),
+            prompt_enhancer: AtomicU8::new(encode_enhancer(prompt_enhancer)),
             hub: config.hub_url.clone(),
             http: ::api::hub::http(None).expect("the webpki roots alone"),
             wait: config.calcifer.report_seconds.map_or(WAIT, |s| Duration::from_secs(s.into())),
@@ -106,9 +126,15 @@ impl Reports {
 }
 
 impl Machines {
+    /// Current global prompt enhancement mode (`calcifer.prompt_enhancer`).
+    pub(crate) fn prompt_enhancer(&self) -> EnhancerMode {
+        decode_enhancer(self.reports.prompt_enhancer.load(Ordering::Relaxed))
+    }
+
     pub(crate) fn settings(&self) -> Settings {
         let (dev, use_ssh) = *lock(&self.dev_ssh);
         let send_performance_data = self.reports.send.load(Ordering::Relaxed);
+        let prompt_enhancer = self.prompt_enhancer();
         let mut cfg = std::fs::read_to_string(self.home.config())
             .ok()
             .and_then(|text| config::Config::parse(&text, &self.home.config().display().to_string()).ok())
@@ -117,11 +143,13 @@ impl Machines {
         cfg.dev = dev;
         cfg.calcifer.use_ssh = use_ssh;
         cfg.calcifer.send_performance_data = Some(send_performance_data);
+        cfg.calcifer.prompt_enhancer = Some(prompt_enhancer);
         let entries = config::list_entries(&self.home, &cfg, false);
         Settings {
             send_performance_data,
             dev,
             use_ssh,
+            prompt_enhancer: prompt_enhancer.as_str().to_owned(),
             entries,
         }
     }
@@ -130,12 +158,33 @@ impl Machines {
     /// waits is dropped and the install ID deleted.
     pub(crate) fn change_settings(&self, settings: &Settings) -> Result<Settings, Error> {
         config::validate_dev_ssh(settings.dev, settings.use_ssh)?;
+        let next_enhancer = if settings.prompt_enhancer.trim().is_empty() {
+            None
+        } else {
+            let parsed = EnhancerMode::parse_strict(&settings.prompt_enhancer).ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Usage,
+                    "config_invalid",
+                    format!(
+                        "`prompt_enhancer`: expected \"qwen4\", \"official\", or \"off\" (got {:?})",
+                        settings.prompt_enhancer
+                    ),
+                )
+            })?;
+            Some(parsed)
+        };
         config::set_calcifer_settings(
             &self.home,
             settings.send_performance_data,
             settings.dev,
             settings.use_ssh,
         )?;
+        if let Some(mode) = next_enhancer {
+            config::set_prompt_enhancer(&self.home, mode)?;
+            self.reports
+                .prompt_enhancer
+                .store(encode_enhancer(mode), Ordering::Relaxed);
+        }
         self.reports.send.store(settings.send_performance_data, Ordering::Relaxed);
         *lock(&self.dev_ssh) = (settings.dev, settings.use_ssh);
         if !settings.send_performance_data {
@@ -157,6 +206,13 @@ impl Machines {
                     *lock(&self.reports.waiting) = Waiting::default();
                     self.reports.forget();
                 }
+                applied_live = true;
+            }
+            "calcifer.prompt_enhancer" => {
+                let mode = parsed.calcifer.prompt_enhancer.unwrap_or_default();
+                self.reports
+                    .prompt_enhancer
+                    .store(encode_enhancer(mode), Ordering::Relaxed);
                 applied_live = true;
             }
             "dev" | "calcifer.use_ssh" => {

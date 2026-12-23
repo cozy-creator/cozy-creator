@@ -374,8 +374,13 @@ mod tests {
     fn minimax_h3_image_pe_and_ideogram_4_6_magic_prompt_match_upstream_specs() {
         use cozy_plugin_spec::{NativeSystemPrompt, NativeUserFormat};
 
+        // Live RTX 4090 qualification (`kyouko`, 2026-12-23): temperature 0.6 + max_tokens 6144
+        // with thinking enabled avoids empty post-`</think>` completions seen at temperature 1.0.
         let mm = models::minimax_h3_image::SPEC.prompting.native_rewriter.expect("minimax native_rewriter");
-        assert_eq!((mm.top_k, mm.temperature, mm.top_p, mm.thinking), (Some(20), 1.0, Some(0.95), Some(true)));
+        assert_eq!(
+            (mm.top_k, mm.temperature, mm.max_tokens, mm.top_p, mm.thinking),
+            (Some(20), 0.6, 6144, Some(0.95), Some(true))
+        );
         assert_eq!(mm.stop, &["<|im_end|>", "<|endoftext|>"]);
         // Empty static system delegates verbatim author prompts (`prompt/t2i/*`, `prompt/edit/*`)
         // to the `minimaxai/minimax-h3-image-pe` checkpoint in the LLM runtime (zero paraphrases).
@@ -383,6 +388,22 @@ mod tests {
         assert_eq!(mm.system_i2i, NativeSystemPrompt::Static(""));
         assert_eq!(mm.user_t2i, NativeUserFormat::PlainDraft);
         assert!(matches!(mm.user_i2i, NativeUserFormat::OptionalAspectPrefix { .. }));
+
+        // Live RTX 4090 qualification (`kyouko`, 2026-12-23): thinking disabled + temperature 0.4 +
+        // 2048 token budget prevents 93s endless reasoning loops and emits valid JSON in ~10.8s.
+        let qwen2 = models::qwen_image_2::SPEC
+            .prompting
+            .native_rewriter
+            .expect("qwen-image-2 native_rewriter");
+        assert_eq!(
+            (
+                qwen2.temperature,
+                qwen2.max_tokens,
+                qwen2.edit_max_tokens,
+                qwen2.thinking
+            ),
+            (0.4, 2048, Some(2048), Some(false))
+        );
 
         let ideo = models::ideogram_4_6::SPEC.prompting.native_rewriter.expect("ideogram native_rewriter");
         assert_eq!((ideo.top_k, ideo.temperature, ideo.top_p), (Some(20), 0.7, Some(0.8)));
@@ -636,5 +657,35 @@ mod tests {
         }
         let k6 = models::kandinsky_6::GenerateInput::from_wire_value(json!({"guidance": 4.0})).expect("kandinsky-6 takes `guidance`");
         assert_eq!(k6.guidance, Some(4.0));
+    }
+
+    #[test]
+    fn prompt_guide_markdown_is_exported_in_package_manifests_for_core_models() {
+        let required: &[(&str, &[&str])] = &[
+            ("_/flux.3-klein", &["image 1", "image 2"]),
+            ("_/qwen-image-2", &["<image1>", "<image2>"]),
+            ("_/minimax-h3", &["subject_definitions:", "retention_analysis:"]),
+            ("_/minimax-h3-image", &["<Picture 1>", "<Subject 1>", "role: \"edit\""]),
+            ("_/p-h3-image", &["Edit <Picture 1>.", "<Picture 2>"]),
+        ];
+        for &(id, expected_tokens) in required {
+            let spec = find_spec(id).unwrap_or_else(|| panic!("missing catalog spec for {id}"));
+            let guide = spec
+                .prompt_guide
+                .unwrap_or_else(|| panic!("{id} must export prompt_guide from PROMPT_GUIDE*.md"));
+            assert!(!guide.trim().is_empty(), "{id} prompt_guide must be non-empty");
+            let manifest = spec.to_package_manifest_json();
+            let emitted = manifest
+                .get("prompt_guide")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| panic!("{id} cozy.package/1 manifest missing `prompt_guide`"));
+            assert_eq!(emitted, guide.trim());
+            for token in expected_tokens {
+                assert!(
+                    emitted.contains(token),
+                    "{id} prompt_guide missing required token {token:?}"
+                );
+            }
+        }
     }
 }

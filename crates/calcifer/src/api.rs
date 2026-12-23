@@ -77,6 +77,8 @@ pub(crate) struct Api {
     pub(crate) releases: crate::runs::target::Releases,
     /// Cached Hub model discovery tags kept across restarts (`kept-model-tags.json`).
     pub(crate) model_tags: crate::hub::ModelTags,
+    /// Memoized two-layer prompt enhancer service (`cl-1454`).
+    pub(crate) enhancer: crate::enhance::EnhancerService,
     /// Locally installed `.wasm` packages under `~/.cozy/packages/<sha256>/`.
     pub(crate) packages: Arc<crate::packages_store::PackagesStore>,
     /// In-memory map from detached workflow id to the machine name running it.
@@ -166,6 +168,7 @@ impl Api {
             projects: Default::default(),
             releases: Default::default(),
             model_tags,
+            enhancer: Default::default(),
             packages: Arc::new(crate::packages_store::PackagesStore::new(packages_dir)),
             workflow_machines: Mutex::new(HashMap::new()),
             codes: Default::default(),

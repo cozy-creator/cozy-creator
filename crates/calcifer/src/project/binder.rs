@@ -477,7 +477,7 @@ pub(crate) fn foreseen(call: &Call) -> Map<String, Value> {
 
 /// Identifies a tool's declared primary positive prompt field: first non-negative `Type::Prompt(_)`,
 /// else first `Type::Str` matching `prompt`.
-fn primary_prompt_field(callable: &Callable) -> Option<&str> {
+pub(crate) fn primary_prompt_field(callable: &Callable) -> Option<&str> {
     let fields = &callable.request.fields;
     fields
         .iter()

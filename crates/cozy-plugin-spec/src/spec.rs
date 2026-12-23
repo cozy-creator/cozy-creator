@@ -1105,6 +1105,9 @@ pub struct ModelSpec {
     pub prompting: PromptingSpec,
     /// Rich multi-dialect prompting profile sets emitted verbatim into `cozy.package/1` JSON.
     pub prompting_profiles: &'static [PromptProfileSetSpec],
+    /// Plain-text Markdown prompting style guide (`PROMPT_GUIDE.md`) emitted into `cozy.package/1`
+    /// JSON (`prompt_guide`) for Qwen-4 prompt enhancement (`cl-1454`).
+    pub prompt_guide: Option<&'static str>,
     /// Declarative quantization recipes emitted into `cozy.package/1` JSON.
     pub recipes: &'static [RecipeSpec],
     pub retired_fields: &'static [RetiredFieldSpec],
@@ -1205,6 +1208,10 @@ impl ModelSpec {
 
         if let Some(prompting) = self.emit_prompting_json() {
             root.insert("prompting".into(), prompting);
+        }
+
+        if let Some(guide) = self.prompt_guide.map(str::trim).filter(|g| !g.is_empty()) {
+            root.insert("prompt_guide".into(), Value::String(guide.to_owned()));
         }
 
         if !self.recipes.is_empty() {

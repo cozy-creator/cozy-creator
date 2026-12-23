@@ -243,7 +243,7 @@ pub(super) fn enhanced_map(value: Option<&Value>) -> Result<BTreeMap<String, Enh
     Ok(out)
 }
 
-pub(super) fn enhanced_to_value(map: &BTreeMap<String, EnhancedPrompt>) -> Value {
+pub(crate) fn enhanced_to_value(map: &BTreeMap<String, EnhancedPrompt>) -> Value {
     let obj: Map<String, Value> = map
         .iter()
         .filter(|(_, ep)| !ep.is_empty() || ep.active)

@@ -91,6 +91,9 @@ pub(crate) struct ChatRequest {
     pub(crate) system: String,
     pub(crate) user: String,
     pub(crate) images: Vec<VlmImage>,
+    /// Optional longest-edge cap (pixels) passed as `max_edge` to vision-capable VLM targets
+    /// (`qwen4/ask`, `qwen3.5/ask`) to avoid blowing up vision token counts on multi-megapixel inputs.
+    pub(crate) max_edge: Option<u32>,
     pub(crate) max_tokens: u32,
     pub(crate) temperature: f32,
     pub(crate) top_p: Option<f32>,
@@ -114,6 +117,7 @@ impl fmt::Debug for ChatRequest {
             .field("system_len", &self.system.len())
             .field("user_len", &self.user.len())
             .field("images", &self.images.len())
+            .field("max_edge", &self.max_edge)
             .field("max_tokens", &self.max_tokens)
             .field("temperature", &self.temperature)
             .field("top_p", &self.top_p)
@@ -849,6 +853,65 @@ fn reconcile_run_snapshot(st: &mut CalciferRunStreamState) {
     }
 }
 
+fn target_declares_field(target: &str, field: &str) -> bool {
+    let trimmed = target.trim().strip_prefix("_/").unwrap_or(target.trim());
+    let Some((package, function)) = trimmed.split_once('/') else {
+        return false;
+    };
+    let Some(card) = ::api::builtins::find(package).map(|b| b.interface()) else {
+        return false;
+    };
+    card.callables
+        .into_iter()
+        .find(|callable| callable.name == function)
+        .is_some_and(|callable| callable.request.fields.iter().any(|f| f.name == field))
+}
+
+fn build_vlm_input(
+    target: &str,
+    image_digests: Vec<String>,
+    req: &ChatRequest,
+) -> Map<String, Value> {
+    let mut input = Map::new();
+    input.insert("prompt".into(), Value::String(req.user.clone()));
+    if !req.system.trim().is_empty() {
+        input.insert("system".into(), Value::String(req.system.clone()));
+    }
+    if !image_digests.is_empty() {
+        input.insert(
+            "images".into(),
+            Value::Array(image_digests.into_iter().map(Value::String).collect()),
+        );
+    }
+    if let Some(max_edge) = req.max_edge
+        && target_declares_field(target, "max_edge")
+    {
+        input.insert("max_edge".into(), Value::from(max_edge));
+    }
+    input.insert("thinking".into(), Value::Bool(req.thinking));
+    input.insert("max_tokens".into(), Value::from(req.max_tokens));
+    input.insert(
+        "temperature".into(),
+        Value::from(f64::from(req.temperature)),
+    );
+    if let Some(top_p) = req.top_p {
+        input.insert("top_p".into(), Value::from(f64::from(top_p)));
+    }
+    if let Some(top_k) = req.top_k {
+        input.insert("top_k".into(), Value::from(top_k));
+    }
+    if let Some(pp) = req.presence_penalty {
+        input.insert("presence_penalty".into(), Value::from(f64::from(pp)));
+    }
+    if !req.stop.is_empty() {
+        input.insert(
+            "stop".into(),
+            Value::Array(req.stop.iter().cloned().map(Value::String).collect()),
+        );
+    }
+    input
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn stream_calcifer_run(
     api: &Arc<Api>,
@@ -887,38 +950,7 @@ async fn stream_calcifer_run(
         }
     }
 
-    let mut input = Map::new();
-    input.insert("prompt".into(), Value::String(req.user));
-    if !req.system.trim().is_empty() {
-        input.insert("system".into(), Value::String(req.system));
-    }
-    if !image_digests.is_empty() {
-        input.insert(
-            "images".into(),
-            Value::Array(image_digests.into_iter().map(Value::String).collect()),
-        );
-    }
-    input.insert("thinking".into(), Value::Bool(req.thinking));
-    input.insert("max_tokens".into(), Value::from(req.max_tokens));
-    input.insert(
-        "temperature".into(),
-        Value::from(f64::from(req.temperature)),
-    );
-    if let Some(top_p) = req.top_p {
-        input.insert("top_p".into(), Value::from(f64::from(top_p)));
-    }
-    if let Some(top_k) = req.top_k {
-        input.insert("top_k".into(), Value::from(top_k));
-    }
-    if let Some(pp) = req.presence_penalty {
-        input.insert("presence_penalty".into(), Value::from(f64::from(pp)));
-    }
-    if !req.stop.is_empty() {
-        input.insert(
-            "stop".into(),
-            Value::Array(req.stop.into_iter().map(Value::String).collect()),
-        );
-    }
+    let input = build_vlm_input(target, image_digests, &req);
 
     let mut effective_on: Vec<On> = if req.allow_rent {
         on.to_vec()
@@ -1704,5 +1736,39 @@ mod tests {
         assert_eq!(err.kind, Kind::Unavailable);
         assert_eq!(err.code, "vlm_run_failed");
         assert!(err.message.contains("Lost Calcifer event stream"));
+    }
+
+    #[test]
+    fn build_vlm_input_serializes_max_edge_for_supported_targets_only() {
+        let mut req = ChatRequest {
+            system: "guide".into(),
+            user: "enhance this".into(),
+            images: Vec::new(),
+            max_edge: Some(1024),
+            max_tokens: 1024,
+            temperature: 0.35,
+            top_p: Some(0.9),
+            top_k: Some(40),
+            presence_penalty: None,
+            thinking: false,
+            stop: Vec::new(),
+            priority: ::api::machine::RequestPriority::Interactive,
+            allow_rent: true,
+            cancel: None,
+        };
+
+        let q4 = build_vlm_input("qwen4/ask", vec!["sha256:1111".into()], &req);
+        assert_eq!(q4.get("max_edge"), Some(&json!(1024)));
+
+        let q35 = build_vlm_input("qwen3.5/ask", vec!["sha256:1111".into()], &req);
+        assert_eq!(q35.get("max_edge"), Some(&json!(1024)));
+
+        // Non-Qwen targets without a `max_edge` field (e.g. `hunyuan-image-3/think`) omit it.
+        let hy = build_vlm_input("hunyuan-image-3/think", vec!["sha256:1111".into()], &req);
+        assert_eq!(hy.get("max_edge"), None);
+
+        req.max_edge = None;
+        let omitted = build_vlm_input("qwen4/ask", vec!["sha256:1111".into()], &req);
+        assert_eq!(omitted.get("max_edge"), None);
     }
 }

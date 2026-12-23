@@ -132,7 +132,7 @@ impl Package {
         Some(callable)
     }
 
-    fn interface(&self) -> Interface {
+    pub(crate) fn interface(&self) -> Interface {
         Interface::parse(&self.document).unwrap_or_default()
     }
 
