@@ -4019,7 +4019,12 @@ index?: string | null,
  * The machines whose synced copy still opens with the passphrase, recovery secret or keys this change replaced, until its
  * next sync.
  */
-stale_copies?: Array<string>, };
+stale_copies?: Array<string>,
+/**
+ * What an unlock says when it moved a copy from an earlier storage change out beside the project, for the person to check
+ * and delete.
+ */
+kept?: string | null, };
 
 /**
  * A private vault-operation stream. Progress counts copied bytes and completed files, not an estimated percentage.
