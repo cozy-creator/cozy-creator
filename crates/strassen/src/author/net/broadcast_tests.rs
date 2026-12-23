@@ -80,7 +80,7 @@ fn explicit_rows_and_scalar_scale_use_matching_operands_on_cpu() {
     )
     .unwrap();
     assert_eq!(graph.nodes.len(), 5);
-    assert!(matches!(graph.nodes[0].op, OpKind::Concat { axis: 0 }));
+    assert!(matches!(graph.nodes[0].op, OpKind::Concat { axis: 0, .. }));
     assert!(matches!(
         graph.nodes[1].op,
         OpKind::Elementwise(ElementwiseOp::Scale(_))
@@ -250,4 +250,107 @@ fn direct_cpu_dispatch_refuses_mismatched_views_before_reading() {
     }
     check(&mut crate::exec::CpuRefBackend::new());
     check(&mut LiveExecBackend::new(Engine::cpu(SmArch::Sm89)));
+}
+
+#[test]
+fn scale_by_accepts_one_element_scalar_and_rejects_malformed_operands() {
+    use crate::exec::{CheckError, ExecError};
+
+    fn check_backend(backend: &mut impl ExecBackend) {
+        let full = desc(&[2, 3]);
+        // High-level Net::scale_by (matching F32 dtype and Bf16 x F32 scalar).
+        let graph = Net::record(
+            &[("x", full.clone()), ("s", desc(&[1]))],
+            &MemoryWeightResolver::new(),
+            |net, inputs| net.scale_by(inputs[0], inputs[1]),
+        )
+        .unwrap();
+        let ladder = compile_plan_ladder(&graph, backend.target(), &budget()).unwrap();
+        let inputs = BTreeMap::from([
+            (
+                graph.inputs[0],
+                encode_f32_slice(&[1., 2., 3., 4., 5., 6.], DType::F32).unwrap(),
+            ),
+            (graph.inputs[1], encode_f32_slice(&[2.5], DType::F32).unwrap()),
+        ]);
+        let out = execute_plan(&graph, ladder.primary().unwrap(), backend, &inputs).unwrap();
+        let got = decode_f32_slice(&out.outputs[&graph.outputs[0]], DType::F32).unwrap();
+        assert_eq!(got, [2.5, 5.0, 7.5, 10.0, 12.5, 15.0]);
+
+        // Lower-level ScaleBy accepts 1-element scalars ([1] and []) of matching dtype.
+        for scalar_shape in [&[1][..], &[][..]] {
+            assert_eq!(
+                lower_binary(
+                    backend,
+                    ElementwiseOp::ScaleBy,
+                    &[full.clone(), desc(scalar_shape)],
+                    full.clone(),
+                )
+                .unwrap(),
+                [3., 6., 9., 12., 15., 18.]
+            );
+        }
+
+        // Rejects non-scalar RHS, mismatched scalar dtype, wrong output shape, and wrong arity.
+        for (bad_inputs, bad_output) in [
+            (vec![full.clone(), desc(&[2])], full.clone()),
+            (vec![full.clone(), desc(&[2, 1])], full.clone()),
+            (vec![full.clone(), full.clone()], full.clone()),
+            (
+                vec![full.clone(), TensorDesc::contiguous([1], DType::Bf16)],
+                full.clone(),
+            ),
+            (vec![full.clone(), desc(&[1])], desc(&[6])),
+            (vec![full.clone()], full.clone()),
+            (vec![full.clone(), desc(&[1]), desc(&[1])], full.clone()),
+        ] {
+            let got = lower_binary(backend, ElementwiseOp::ScaleBy, &bad_inputs, bad_output.clone());
+            assert!(
+                matches!(
+                    &got,
+                    Err(ExecError::CheckFailed(CheckError::InvalidNodeBinding { detail, .. }))
+                    if detail.contains("ScaleBy")
+                ),
+                "ScaleBy accepted {bad_inputs:?} -> {bad_output:?} or returned wrong error: {got:?}"
+            );
+        }
+
+        // Direct CPU dispatch checks the scalar's 1-element slice bounds separately from x's slice.
+        let plan = ladder.primary().unwrap();
+        backend.prepare(&graph, plan).unwrap();
+        let x_slice = (graph.inputs[0], plan.arena.value_slices[&graph.inputs[0]]);
+        let s_slice = (graph.inputs[1], plan.arena.value_slices[&graph.inputs[1]]);
+        let y_slice = (graph.outputs[0], plan.arena.value_slices[&graph.outputs[0]]);
+        let scalar_desc = desc(&[1]);
+        let mut short_s = s_slice;
+        short_s.1.len -= 1;
+        assert!(matches!(
+            backend.execute_node(
+                &graph.nodes[0],
+                "cpu_ref_elementwise",
+                &[&full, &scalar_desc],
+                &[x_slice, short_s],
+                &[&full],
+                &[y_slice],
+                None,
+                None,
+            ),
+            Err(ExecError::Backend { detail, .. }) if detail.contains("slice")
+        ));
+        backend
+            .execute_node(
+                &graph.nodes[0],
+                "cpu_ref_elementwise",
+                &[&full, &scalar_desc],
+                &[x_slice, s_slice],
+                &[&full],
+                &[y_slice],
+                None,
+                None,
+            )
+            .unwrap();
+    }
+
+    check_backend(&mut crate::exec::CpuRefBackend::new());
+    check_backend(&mut LiveExecBackend::new(Engine::cpu(SmArch::Sm89)));
 }

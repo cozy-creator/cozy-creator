@@ -49,11 +49,14 @@ use crate::v1::nn::ggml::{GGML_MMVQ_MAX_BATCH_SIZE, GgmlType};
 pub(super) fn check_elementwise<'a>(
     node_id: NodeId,
     op: ElementwiseOp,
-    inputs: impl ExactSizeIterator<Item = Option<&'a TensorDesc>>,
+    mut inputs: impl ExactSizeIterator<Item = Option<&'a TensorDesc>>,
     mut outputs: impl ExactSizeIterator<Item = Option<&'a TensorDesc>>,
 ) -> Result<(), CheckError> {
     let expected = match op {
-        ElementwiseOp::Add | ElementwiseOp::Sub | ElementwiseOp::Mul => 2,
+        ElementwiseOp::Add
+        | ElementwiseOp::Sub
+        | ElementwiseOp::Mul
+        | ElementwiseOp::ScaleBy => 2,
         _ => 1,
     };
     let fail = |detail: &str| CheckError::InvalidNodeBinding {
@@ -64,6 +67,17 @@ pub(super) fn check_elementwise<'a>(
         return Err(fail("has the wrong number of operands"));
     }
     let out = outputs.next().flatten().ok_or_else(|| fail("missing output"))?;
+    if matches!(op, ElementwiseOp::ScaleBy) {
+        let x = inputs.next().flatten().ok_or_else(|| fail("missing input"))?;
+        let s = inputs.next().flatten().ok_or_else(|| fail("missing input"))?;
+        if x.shape != out.shape || x.dtype != out.dtype {
+            return Err(fail("requires equal input and output shapes and dtypes"));
+        }
+        if s.numel().ok() != Some(1) || s.dtype != out.dtype {
+            return Err(fail("requires a 1-element scalar of matching dtype"));
+        }
+        return Ok(());
+    }
     for input in inputs {
         let desc = input.ok_or_else(|| fail("missing input"))?;
         if desc.shape != out.shape || desc.dtype != out.dtype {

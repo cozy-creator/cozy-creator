@@ -2583,8 +2583,8 @@ impl<'p> Net<'p> {
     }
 
     /// Elementwise addition `a + b` requires matching shapes and dtypes.
-    /// There is no implicit broadcasting. For example, to add one row to two
-    /// rows, pass `net.concat(&[row, row], 0)?` so the planner sees the expansion.
+    /// There is no implicit broadcasting. Expand operands explicitly with [`Self::expand`]
+    /// or [`Self::concat`] so the planner sees the expansion.
     pub fn add(&self, a: Value<'p>, b: Value<'p>) -> AuthorResult<Value<'p>> {
         self.binary_ew("add", ElementwiseOp::Add, a, b)
     }
@@ -5668,7 +5668,7 @@ impl<'p> Net<'p> {
         // element counts cannot establish which axes a caller intends to repeat.
         if a_desc.shape != b_desc.shape || a_desc.dtype != b_desc.dtype {
             let hint = if a_desc.shape != b_desc.shape {
-                "For row operations, expand the row explicitly with Net::concat."
+                "Expand operands explicitly with Net::expand or Net::concat."
             } else {
                 "Use Net::cast for an explicit dtype conversion."
             };

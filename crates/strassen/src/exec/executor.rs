@@ -1280,24 +1280,31 @@ pub(super) fn cpu_elementwise_len(
         context: node.name.clone(),
         detail: detail.to_owned(),
     };
-    let output = outputs[0];
-    let len = output.byte_len().map_err(|_| invalid("invalid elementwise byte length"))?;
-    for (ids, slices, count) in [
-        (&node.inputs, input_slices, inputs.len()),
-        (&node.outputs, output_slices, outputs.len()),
+    for (ids, descs, slices) in [
+        (&node.inputs, inputs, input_slices),
+        (&node.outputs, outputs, output_slices),
     ] {
-        if ids.len() != count || slices.len() != count {
+        if ids.len() != descs.len() || slices.len() != descs.len() {
             return Err(invalid("wrong elementwise slice count"));
         }
-        for (&expected, &(id, slice)) in ids.iter().zip(slices) {
-            if id != expected || slice.len != len
-                || slice.offset.checked_add(len).is_none_or(|end| end > arena_bytes as u64)
+        for ((&expected, desc), &(id, slice)) in ids.iter().zip(descs).zip(slices) {
+            let len = desc
+                .byte_len()
+                .map_err(|_| invalid("invalid elementwise byte length"))?;
+            if id != expected
+                || slice.len != len
+                || slice
+                    .offset
+                    .checked_add(len)
+                    .is_none_or(|end| end > arena_bytes as u64)
             {
                 return Err(invalid("invalid elementwise slice"));
             }
         }
     }
-    output.numel().map_err(|_| invalid("invalid elementwise count"))
+    outputs[0]
+        .numel()
+        .map_err(|_| invalid("invalid elementwise count"))
 }
 
 impl ExecBackend for CpuRefBackend {
