@@ -295,12 +295,14 @@ pub struct MediaInfo {
     pub width: u32,
     pub height: u32,
     pub frames: u32,
-    /// Underlying source video frame rate (frames per second).
+    /// Underlying source video frame rate in frames per second (`0.0` for non-video or pre-sampled
+    /// clips without a source rate).
     pub fps: f32,
     /// Optional target sampling rate requested by `Media::Video { fps }` (separate from source
     /// `fps` so 5-minute 24 fps clips sampled at 2 fps preserve real timestamps up to ~300s).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_fps: Option<f32>,
+    /// Actual per-frame source timestamps in seconds (`len == frames` when populated).
     pub frame_times: Vec<f64>,
     pub samples: u64,
     pub sample_rate: u32,
@@ -755,6 +757,9 @@ impl<'g> Kv<'g> {
         let prec_override = match p.approx {
             Approx::Exact => Some(PrecisionReq::exact_dense()),
             Approx::MayApproximate { .. } => None,
+            Approx::Int8Dense | Approx::SolBlockSparse { .. } => {
+                Some(PrecisionReq::exact_dense().with_operand_quant(crate::exec::OperandQuantMask::INT8))
+            }
         };
         match (cache, kv) {
             (Cache::Shared(src), None) => {
@@ -1072,9 +1077,9 @@ pub enum Media {
 impl Media {
     /// Stable content digest for reference lineage and conditioning/prefix cache keys.
     ///
-    /// Preserves the exact [`Artifact::content_digest`] for images and audio, and folds `fps`
-    /// and any explicit `frame_times` into video digests so changing video timing invalidates
-    /// cached conditioning/KV.
+    /// Preserves the exact [`Artifact::content_digest`] for images and audio, and folds source
+    /// FPS, target sampling `fps`, and any explicit `frame_times` into video digests so changing
+    /// video sampling or timestamps invalidates cached conditioning/KV.
     pub fn content_digest(&self) -> [u8; 32] {
         match self {
             Self::Image(img) => img.content_digest(),
@@ -1086,6 +1091,8 @@ impl Media {
                 let mut h = Sha256::new();
                 h.update(b"strassen.media.video/2:");
                 h.update(&video.content_digest());
+                h.update(&video.fps().num.to_le_bytes());
+                h.update(&video.fps().den.to_le_bytes());
                 h.update(&fps.to_bits().to_le_bytes());
                 h.update(&(frame_times.len() as u64).to_le_bytes());
                 for &t in frame_times {
@@ -3231,7 +3238,13 @@ fn media_to_info(media: &Media) -> MediaInfo {
             fps,
             frame_times,
         } => {
-            let source_fps = video.fps().as_f64() as f32;
+            let v_fps = video.fps();
+            let source_fps_f64 = if v_fps.num > 0 && v_fps.den > 0 {
+                f64::from(v_fps.num) / f64::from(v_fps.den)
+            } else {
+                0.0
+            };
+            let source_fps = source_fps_f64 as f32;
             let requested_sample_fps = (*fps > 0.0 && fps.is_finite()).then_some(*fps);
             let effective_times = if !frame_times.is_empty() {
                 frame_times.clone()
@@ -4678,16 +4691,29 @@ fn encode_media_spans_on_device(
         let out_h = first_tf.height as usize;
         let patch_sz = first_tf.patch_size as usize;
         let merge_sz = first_tf.merge_size;
-        let n_pairs = piece_spans.len();
+        // Encode each temporal frame pair independently (`temporal = 1`) so vision self-attention
+        // NEVER crosses between separate video frame pairs (exact Hugging Face Qwen3-VL parity).
         let grid = PatchGrid {
-            temporal: n_pairs as u32,
+            temporal: 1,
             height: (out_h / patch_sz) as u32,
             width: (out_w / patch_sz) as u32,
         };
-        let n_patches = (grid.temporal * grid.height * grid.width) as usize;
+        let n_patches = (grid.height * grid.width) as usize;
 
-        // Decode & resize frames under ArtifactStore lock, then drop lock before GPU execution.
-        let (frame_shape, frame_f32): (Vec<usize>, Vec<f32>) = match &span.media {
+        // Prepare lightweight frame source without retaining all expanded F32 pair buffers
+        // simultaneously (`LLM-REVIEW.md` layout sizing) and report progress per pair so long
+        // Ref2VA clips never trip the worker's 240s watchdog (`#5415` review).
+        enum VisionPairSource {
+            Still {
+                shape: Vec<usize>,
+                nchw: Option<Vec<f32>>,
+            },
+            Video {
+                spool: Arc<crate::author::media::VideoSpool>,
+                pairs: Vec<(usize, usize, [f32; 3], [f32; 3])>,
+            },
+        }
+        let mut pair_source = match &span.media {
             Media::Image(img) => {
                 let rgb8 = {
                     let store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
@@ -4702,7 +4728,10 @@ fn encode_media_spans_on_device(
                     first_tf.mean,
                     first_tf.std,
                 )?;
-                (vec![1, 3, out_h, out_w], nchw)
+                VisionPairSource::Still {
+                    shape: vec![1, 3, out_h, out_w],
+                    nchw: Some(nchw),
+                }
             }
             Media::Video { video, .. } => {
                 let spool = {
@@ -4710,20 +4739,18 @@ fn encode_media_spans_on_device(
                     let (_info, spool, _audio, _hb) = store.resolve_video(video)?;
                     spool
                 };
-                let mut all_frames = Vec::with_capacity(n_pairs * 2 * 3 * out_h * out_w);
-                for (src, tf) in &piece_spans {
-                    let f0 = src.start as usize;
-                    let f1 = src.end.saturating_sub(1) as usize;
-                    for fi in [f0, f1] {
-                        let ht = spool.read_frame(fi)?;
-                        let (rgb8, fw, fh) = video_frame_to_rgb8(&ht)?;
-                        let nchw = resize_rgb8_bicubic_nchw_f32(
-                            &rgb8, fw, fh, out_w, out_h, tf.mean, tf.std,
-                        )?;
-                        all_frames.extend_from_slice(&nchw);
-                    }
-                }
-                (vec![n_pairs * 2, 3, out_h, out_w], all_frames)
+                let pairs = piece_spans
+                    .iter()
+                    .map(|(src, tf)| {
+                        (
+                            src.start as usize,
+                            src.end.saturating_sub(1) as usize,
+                            tf.mean,
+                            tf.std,
+                        )
+                    })
+                    .collect();
+                VisionPairSource::Video { spool, pairs }
             }
             Media::Audio(_) => {
                 release_parts(host, &primary_parts, &ds_parts);
@@ -4734,14 +4761,17 @@ fn encode_media_spans_on_device(
             }
         };
 
-        let frame_bytes = f32_to_dtype_bytes(&frame_f32, act_dtype)?;
         let tower_pos = build_vision_tower_positions_4d(grid, merge_sz)?;
+        let (batch_frame_shape, total_pairs) = match &pair_source {
+            VisionPairSource::Still { shape, .. } => (shape.clone(), 1usize),
+            VisionPairSource::Video { pairs, .. } => (vec![2, 3, out_h, out_w], pairs.len()),
+        };
 
         let mut ds_targets: Vec<usize> = Vec::new();
         let vis_descs = [
             (
                 "vis_pixels",
-                TensorDesc::new(frame_shape.clone(), act_dtype, Layout::Nchw),
+                TensorDesc::new(batch_frame_shape.clone(), act_dtype, Layout::Nchw),
             ),
             (
                 "vis_pos",
@@ -4792,64 +4822,152 @@ fn encode_media_spans_on_device(
         };
         host.record_llm_stat(LlmStatEvent::GraphRecorded);
 
-        let pix_ht = HostTensor::from_raw(
-            TensorDesc::new(frame_shape, act_dtype, Layout::Nchw),
-            frame_bytes,
-        )?;
-        let pix_rec = match host.import_host_tensor(pix_ht) {
-            Ok(r) => r,
-            Err(e) => {
-                release_parts(host, &primary_parts, &ds_parts);
-                return Err(e);
-            }
-        };
         let pos_rec = match import_i32_vec(host, vec![4, n_patches], &tower_pos) {
             Ok(r) => r,
             Err(e) => {
-                host.release_handle(pix_rec.0);
                 release_parts(host, &primary_parts, &ds_parts);
                 return Err(e);
             }
         };
-        let vis_outs_res = host.run_graph_handles(&vis_graph, &[pix_rec.0, pos_rec.0]);
-        host.release_handle(pix_rec.0);
-        host.release_handle(pos_rec.0);
-        let mut vis_outs = match vis_outs_res {
-            Ok(o) => o,
-            Err(e) => {
+
+        for pair_idx in 0..total_pairs {
+            if host.is_cancelled() {
+                host.release_handle(pos_rec.0);
                 release_parts(host, &primary_parts, &ds_parts);
-                return Err(e);
+                return Err(AuthorError::Cancelled);
             }
-        };
-        if vis_outs.is_empty() {
-            release_parts(host, &primary_parts, &ds_parts);
-            return Err(AuthorError::InvalidOp {
-                op: "llm::encode_media_spans_on_device".into(),
-                detail: "vision tower produced 0 outputs".into(),
-            });
-        }
-        let p_rec = vis_outs.remove(0);
-        let p_desc = vis_graph
-            .value_desc(vis_graph.outputs[0])
-            .cloned()
-            .ok_or_else(|| AuthorError::InvalidOp {
-                op: "llm::encode_media_spans_on_device".into(),
-                detail: "missing primary vision output descriptor".into(),
-            })?;
-        primary_parts.push((p_rec.0, p_desc));
-        for (idx, (dst_layer, ds_rec)) in ds_targets.into_iter().zip(vis_outs.into_iter()).enumerate() {
-            let ds_desc = vis_graph
-                .value_desc(vis_graph.outputs[1 + idx])
-                .cloned()
-                .ok_or_else(|| AuthorError::InvalidOp {
+            if total_pairs > 1 {
+                let stage_msg = format!(
+                    "encoding reference video ({}/{})",
+                    pair_idx + 1,
+                    total_pairs
+                );
+                host.on_stage(&stage_msg);
+                host.on_progress(pair_idx + 1, total_pairs, "encoding reference video");
+            }
+            let (frame_shape, frame_f32) = match &mut pair_source {
+                VisionPairSource::Still { shape, nchw } => (
+                    shape.clone(),
+                    nchw.take().unwrap_or_default(),
+                ),
+                VisionPairSource::Video { spool, pairs } => {
+                    let (f0, f1, mean, std) = pairs[pair_idx];
+                    let mut pair_frames = Vec::with_capacity(2 * 3 * out_h * out_w);
+                    for fi in [f0, f1] {
+                        let ht = match spool.read_frame(fi) {
+                            Ok(h) => h,
+                            Err(e) => {
+                                host.release_handle(pos_rec.0);
+                                release_parts(host, &primary_parts, &ds_parts);
+                                return Err(e);
+                            }
+                        };
+                        let (rgb8, fw, fh) = match video_frame_to_rgb8(&ht) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                host.release_handle(pos_rec.0);
+                                release_parts(host, &primary_parts, &ds_parts);
+                                return Err(e);
+                            }
+                        };
+                        let nchw = match resize_rgb8_bicubic_nchw_f32(
+                            &rgb8, fw, fh, out_w, out_h, mean, std,
+                        ) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                host.release_handle(pos_rec.0);
+                                release_parts(host, &primary_parts, &ds_parts);
+                                return Err(e);
+                            }
+                        };
+                        pair_frames.extend_from_slice(&nchw);
+                    }
+                    (vec![2, 3, out_h, out_w], pair_frames)
+                }
+            };
+            let frame_bytes = match f32_to_dtype_bytes(&frame_f32, act_dtype) {
+                Ok(b) => b,
+                Err(e) => {
+                    host.release_handle(pos_rec.0);
+                    release_parts(host, &primary_parts, &ds_parts);
+                    return Err(e);
+                }
+            };
+            drop(frame_f32);
+            let pix_ht = match HostTensor::from_raw(
+                TensorDesc::new(frame_shape, act_dtype, Layout::Nchw),
+                frame_bytes,
+            ) {
+                Ok(h) => h,
+                Err(e) => {
+                    host.release_handle(pos_rec.0);
+                    release_parts(host, &primary_parts, &ds_parts);
+                    return Err(e);
+                }
+            };
+            let pix_rec = match host.import_host_tensor(pix_ht) {
+                Ok(r) => r,
+                Err(e) => {
+                    host.release_handle(pos_rec.0);
+                    release_parts(host, &primary_parts, &ds_parts);
+                    return Err(e);
+                }
+            };
+            let vis_outs_res = host.run_graph_handles(&vis_graph, &[pix_rec.0, pos_rec.0]);
+            host.release_handle(pix_rec.0);
+            let mut vis_outs = match vis_outs_res {
+                Ok(o) => o,
+                Err(e) => {
+                    host.release_handle(pos_rec.0);
+                    release_parts(host, &primary_parts, &ds_parts);
+                    return Err(e);
+                }
+            };
+            if vis_outs.is_empty() {
+                host.release_handle(pos_rec.0);
+                release_parts(host, &primary_parts, &ds_parts);
+                return Err(AuthorError::InvalidOp {
                     op: "llm::encode_media_spans_on_device".into(),
-                    detail: "missing deepstack vision output descriptor".into(),
-                })?;
-            ds_parts
-                .entry(dst_layer)
-                .or_default()
-                .push((ds_rec.0, ds_desc));
+                    detail: "vision tower produced 0 outputs".into(),
+                });
+            }
+            let p_rec = vis_outs.remove(0);
+            let p_desc = match vis_graph.value_desc(vis_graph.outputs[0]).cloned() {
+                Some(d) => d,
+                None => {
+                    host.release_handle(p_rec.0);
+                    for r in vis_outs {
+                        host.release_handle(r.0);
+                    }
+                    host.release_handle(pos_rec.0);
+                    release_parts(host, &primary_parts, &ds_parts);
+                    return Err(AuthorError::InvalidOp {
+                        op: "llm::encode_media_spans_on_device".into(),
+                        detail: "missing primary vision output descriptor".into(),
+                    });
+                }
+            };
+            primary_parts.push((p_rec.0, p_desc));
+            for (idx, (&dst_layer, ds_rec)) in ds_targets.iter().zip(vis_outs.into_iter()).enumerate() {
+                let ds_desc = match vis_graph.value_desc(vis_graph.outputs[1 + idx]).cloned() {
+                    Some(d) => d,
+                    None => {
+                        host.release_handle(ds_rec.0);
+                        host.release_handle(pos_rec.0);
+                        release_parts(host, &primary_parts, &ds_parts);
+                        return Err(AuthorError::InvalidOp {
+                            op: "llm::encode_media_spans_on_device".into(),
+                            detail: "missing deepstack vision output descriptor".into(),
+                        });
+                    }
+                };
+                ds_parts
+                    .entry(dst_layer)
+                    .or_default()
+                    .push((ds_rec.0, ds_desc));
+            }
         }
+        host.release_handle(pos_rec.0);
     }
 
     let (primary_handle, primary_desc) = concat_device_rows_axis0(host, role, primary_parts)?;
@@ -8909,5 +9027,241 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod video_encoding_tests {
+    use super::*;
+    use crate::author::media::{ArtifactStore, RationalFps, VideoSpec};
+    use crate::author::net::MemoryWeightResolver;
+    use crate::exec::graph::TensorDesc;
+
+    #[test]
+    fn media_to_info_preserves_video_source_fps_timestamps_and_separate_sample_fps() {
+        let mut store = ArtifactStore::new();
+        let spec = VideoSpec::mp4(32, 32, RationalFps::new(24_000, 1000));
+        let frames: Vec<HostTensor> = (0..25)
+            .map(|i| {
+                HostTensor::from_raw(
+                    TensorDesc::contiguous(vec![32, 32, 3], DType::U8),
+                    vec![(i as u8).saturating_mul(10); 32 * 32 * 3],
+                )
+                .unwrap()
+            })
+            .collect();
+        let video = store.register_video(&spec, frames, None).unwrap();
+        let explicit_ts: Vec<f64> = (0..25).map(|i| f64::from(i) / 24.0).collect();
+        let media = Media::Video {
+            video,
+            fps: 2.0,
+            frame_times: explicit_ts.clone(),
+        };
+        let info = media_to_info(&media);
+        assert_eq!(info.kind, MediaKind::Video);
+        assert_eq!(info.frames, 25);
+        assert!((info.fps - 24.0).abs() < 1e-4, "source fps must be 24.0, got {}", info.fps);
+        assert_eq!(info.sample_fps, Some(2.0), "target sample_fps must stay separate");
+        assert_eq!(info.frame_times, explicit_ts);
+    }
+
+    #[test]
+    fn video_vision_encoding_isolates_frame_pairs_with_zero_cross_pair_attention() {
+        use std::sync::{Arc, Mutex};
+
+        use crate::author::facade::SessionRequestHost;
+        use crate::author::ops::Attn;
+        use crate::author::pipeline::RequestSpec;
+        use crate::author::session::AuthorSession;
+        use crate::{Engine, SmArch};
+
+        fn dummy_forward<'g>(
+            _o: &Ops<'g>,
+            _t: &Toks<'g>,
+            _p: &Pos<'g>,
+            _kv: &mut Kv<'g>,
+        ) -> AuthorResult<LmOut<'g>> {
+            Err(AuthorError::Unsupported {
+                op: "dummy_forward".into(),
+                detail: "not invoked by vision-only isolation test".into(),
+            })
+        }
+
+        // Mock MediaFn that runs real dense self-attention across ALL patches in one `Patches`
+        // invocation (`grid.temporal` pairs). If multiple video pairs were encoded in a single
+        // sequence, changing pair 1's pixels would contaminate pair 0's output via attention;
+        // with per-pair isolation (`grid.temporal == 1`), pair 0's output is bit-exact invariant
+        // to pair 1!
+        fn cross_patch_attn_pair<'g>(o: &Ops<'g>, a: &Patches<'g>) -> AuthorResult<MediaRows<'g>> {
+            assert_eq!(
+                a.grid.temporal, 1,
+                "each video frame pair must be encoded independently with grid.temporal == 1"
+            );
+            // `[2, 3, 16, 16]` -> `[1, 4, 1, 384]` dense self-attention across all patches in call -> `[1, 4]`
+            let flat = o.reshape(a.data, [1, 4, 1, 384])?;
+            let attn = o.attention(flat, &[(flat, flat)], &Attn::new(1, 1, 384))?;
+            let attn_flat = o.reshape(attn, [1536])?;
+            let first4 = o.slice(attn_flat, 0, 0, 4)?;
+            let row = o.reshape(first4, [1, 4])?;
+            Ok(MediaRows {
+                primary: row,
+                deepstack: Vec::new(),
+            })
+        }
+
+        fn two_pair_layout(_f: &SlotFacts, _m: &MediaInfo) -> AuthorResult<MediaLayout> {
+            let tf = MediaTransform {
+                width: 16,
+                height: 16,
+                mean: [0.0; 3],
+                std: [1.0; 3],
+                patch_size: 8,
+                temporal_patch_size: 2,
+                merge_size: 2,
+            };
+            let pos = MediaPositions {
+                dims: [1, 1, 1],
+                temporal: vec![0],
+                height: vec![0],
+                width: vec![0],
+            };
+            Ok(MediaLayout {
+                pieces: vec![
+                    MediaPiece::Delimiter(vec![1]),
+                    MediaPiece::Span {
+                        source: SourceRange {
+                            start: 0,
+                            end: 13,
+                            times: vec![0.0, 0.5],
+                        },
+                        transform: tf.clone(),
+                        positions: pos.clone(),
+                        rows: 1,
+                    },
+                    MediaPiece::Delimiter(vec![2]),
+                    MediaPiece::Delimiter(vec![1]),
+                    MediaPiece::Span {
+                        source: SourceRange {
+                            start: 24,
+                            end: 25,
+                            times: vec![1.0, 1.0],
+                        },
+                        transform: tf,
+                        positions: pos,
+                        rows: 1,
+                    },
+                    MediaPiece::Delimiter(vec![2]),
+                ],
+            })
+        }
+
+        static TEST_LM: Lm = Lm {
+            forward: dummy_forward,
+            media: Some(MediaModel {
+                layout: two_pair_layout,
+                encode: cross_patch_attn_pair,
+            }),
+            draft: None,
+        };
+
+        let encode_with_pair1 = |pair1_val: u8| -> Vec<f32> {
+            let mut store = ArtifactStore::new();
+            let spec = VideoSpec::mp4(16, 16, RationalFps::new(24_000, 1000));
+            let mut frames = Vec::with_capacity(25);
+            for i in 0..25 {
+                let v = if i < 16 { 64u8 } else { pair1_val };
+                frames.push(
+                    HostTensor::from_raw(
+                        TensorDesc::contiguous(vec![16, 16, 3], DType::U8),
+                        vec![v; 16 * 16 * 3],
+                    )
+                    .unwrap(),
+                );
+            }
+            let video = store.register_video(&spec, frames, None).unwrap();
+            let media = Media::Video {
+                video,
+                fps: 2.0,
+                frame_times: (0..25).map(|i| f64::from(i) / 24.0).collect(),
+            };
+            let layout = two_pair_layout(
+                &SlotFacts::new("v", serde_json::json!({})),
+                &media_to_info(&media),
+            )
+            .unwrap();
+            let span = MediaSpan {
+                media_index: 0,
+                media,
+                start: 0,
+                len: 6,
+                digest: [0u8; 32],
+            };
+            let tokens = Tokens::from_parts(
+                vec![1, 10, 2, 1, 10, 2],
+                vec![span],
+                vec![
+                    TokenKind::Special,
+                    TokenKind::Vision,
+                    TokenKind::Special,
+                    TokenKind::Special,
+                    TokenKind::Vision,
+                    TokenKind::Special,
+                ],
+                vec![0, 1, 2, 3, 4, 5],
+                Vec::new(),
+                Some("v".to_owned()),
+                None,
+                None,
+                String::new(),
+                String::new(),
+                0,
+            )
+            .with_media_mrope(vec![layout], None, 6);
+
+            let engine = Engine::cpu(SmArch::Sm89);
+            let spec_req = RequestSpec::new(
+                1,
+                crate::author::pipeline::OperationId::new("test", "vision_isolation"),
+                crate::exec::HardwareBudget {
+                    usable_vram_bytes: 1 << 30,
+                    vram_cap_bytes: None,
+                    pcie_h2d_gbps: 25.0,
+                    steps: 1,
+                    block_compute_ms_hint: 1.0,
+                },
+            );
+            let mut session = AuthorSession::new(engine, spec_req);
+            let resolver = MemoryWeightResolver::new();
+            let mut host = SessionRequestHost::new(&mut session)
+                .with_resolver(&resolver)
+                .with_artifact_store(Arc::new(Mutex::new(store)));
+            let encoded = encode_media_spans_on_device(&mut host, "v", &TEST_LM, &tokens, 0, 6)
+                .unwrap()
+                .expect("expected encoded media");
+            let out = host
+                .readback_handle(encoded.primary_handle)
+                .unwrap()
+                .to_f32()
+                .unwrap();
+            encoded.release_all(&mut host);
+            out
+        };
+
+        let out_dark = encode_with_pair1(0);
+        let out_bright = encode_with_pair1(255);
+        // Primary tensor has 3 rows: [zero_pad_row, pair0_row, pair1_row] x 4 cols = 12 floats
+        // OR 2 rows [pair0_row, pair1_row] x 4 cols = 8 floats; check pair 0 invariant & pair 1 differs!
+        assert_eq!(out_dark.len(), out_bright.len());
+        assert_eq!(out_dark.len(), 8, "expected 2 pairs x 4 features");
+        assert_eq!(
+            &out_dark[0..4],
+            &out_bright[0..4],
+            "pair 0 vision encoding must be 100% isolated from pair 1 pixels"
+        );
+        assert_ne!(
+            &out_dark[4..8],
+            &out_bright[4..8],
+            "pair 1 vision encoding must reflect pair 1's own pixels"
+        );
     }
 }

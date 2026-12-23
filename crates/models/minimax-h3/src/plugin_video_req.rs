@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use cozy_plugin_spec::{
     InputFieldSpec, MediaKind, ResolvedStagedMedia, SchemaError, StagedInputs,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use steppe_h3_video::{
     SpatialTilingConfig as SteppeSpatialTilingConfig, SteppeMode, SteppeUpscaleMode,
@@ -119,7 +119,7 @@ pub(crate) fn lookup_staged_path(staged: &StagedInputs, key: &str) -> Option<Pat
 
 /// Input media source accepted in MiniMax-H3 requests (staged Engine asset input, or internal
 /// in-memory buffers for Orbit orchestration and tests — never parsed from untrusted JSON).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum MediaSource {
     /// Unresolved reference parsed during `PrepareRequest` before `Invoke.inputs` arrives.
     Ref { field: String, value: String },
@@ -284,7 +284,7 @@ impl MediaSource {
 }
 
 /// Ordered reference entry in a parsed [`MinimaxH3Request`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct H3ReferenceInput {
     pub kind: RefKind,
     pub source: MediaSource,
@@ -293,7 +293,7 @@ pub struct H3ReferenceInput {
 }
 
 /// User or plate LoRA adapter descriptor from a MiniMax-H3 request.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct H3LoraRequest {
     pub name: String,
     pub path: Option<PathBuf>,
@@ -303,7 +303,7 @@ pub struct H3LoraRequest {
 }
 
 /// Continuation (`AVContext` v3) request parameters.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContinuationRequest {
     pub source: MediaSource,
     pub carry_frames: u32,
@@ -311,7 +311,7 @@ pub struct ContinuationRequest {
 }
 
 /// Retake (`[start_s, end_s]`) request parameters.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RetakeRequest {
     pub start_s: f64,
     pub end_s: f64,
@@ -320,7 +320,7 @@ pub struct RetakeRequest {
 }
 
 /// Validated `minimax-h3/generate` `pickup` continuation (`{ take: { file, latents, own }, out_frame }`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PickupRequest {
     pub take_video: Option<MediaSource>,
     pub latents: Option<MediaSource>,
@@ -330,7 +330,7 @@ pub struct PickupRequest {
 }
 
 /// Normalized, validated MiniMax-H3 video+audio generation request.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MinimaxH3Request {
     pub prompt: String,
     /// Prompt after exact-case plate trigger injection (identical to `prompt` if `plate` is `None`).
@@ -2417,7 +2417,7 @@ pub fn snap_regenerate_strength(raw: f64) -> std::result::Result<(f64, Option<St
 }
 
 /// Validated `minimax-h3/upscale` (NVIDIA Open-H3-Regenerate-2K) request.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MinimaxH3UpscaleRequest {
     pub video: MediaSource,
     pub latents: Option<MediaSource>,
@@ -2697,7 +2697,7 @@ pub fn resolve_orbit_subject_canvas(subject_w: u32, subject_h: u32) -> CanvasSiz
 }
 
 /// Validated `orbit` turntable request parsed during `PrepareRequest` / `Invoke`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OrbitRequest {
     pub subject: MediaSource,
     pub subject_mention: String,
@@ -3052,7 +3052,7 @@ pub fn build_orbit_h3_request(
 // ============================================================================
 
 /// Unified typed request enum prepared by `MinimaxH3Plugin::prepare`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum MinimaxH3PreparedRequest {
     Standard(Box<MinimaxH3Request>),
     Upscale(Box<MinimaxH3UpscaleRequest>),
@@ -3108,7 +3108,7 @@ impl MinimaxH3PreparedRequest {
     }
 }
 
-/// Build a Qwen3-VL `l_out-49` [`TextEncodeRequest`].
+/// Build a Qwen3-VL `l_out-49` [`TextEncodeRequest`] matching `LlmHiddenStateQuery::minimax_h3_qwen3_vl`.
 pub fn build_minimax_h3_qwen3vl_text_request(
     prompt: impl Into<String>,
     qwen3vl_mode: &str,

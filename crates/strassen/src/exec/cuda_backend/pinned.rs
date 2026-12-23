@@ -13,20 +13,36 @@ pub(super) fn stage_missing<Host: AsRef<[u8]>, Device>(
     mut load: impl FnMut(&Key) -> Result<Host, ExecError>,
     mut upload_sync: impl FnMut(&Key, &[u8]) -> Result<Device, ExecError>,
 ) -> Result<Vec<(Key, Device)>, ExecError> {
+    stage_missing_payloads(
+        missing,
+        |key| load(key),
+        |h| h.as_ref().len(),
+        |key, h| upload_sync(key, h.as_ref()),
+    )
+}
+
+/// Generic single-weight-at-a-time staging that supports zero-alloc payloads (e.g.
+/// `LoadedWeightBytes::FileSlice` streamed directly via `pread` into `PinnedDmaRing`).
+pub(super) fn stage_missing_payloads<Host, Device>(
+    missing: &[(Key, u64)],
+    mut load: impl FnMut(&Key) -> Result<Host, ExecError>,
+    mut payload_len: impl FnMut(&Host) -> usize,
+    mut upload_sync: impl FnMut(&Key, &Host) -> Result<Device, ExecError>,
+) -> Result<Vec<(Key, Device)>, ExecError> {
     // Pending devices stay private until every miss succeeds. On any error,
     // dropping this vec releases all new allocations through their stream.
     let mut pending = Vec::with_capacity(missing.len());
     for (key, declared) in missing {
         let data = load(key)?;
-        let data = data.as_ref();
-        if data.len() as u64 != *declared {
+        let len = payload_len(&data);
+        if len as u64 != *declared {
             return Err(ExecError::ByteLengthMismatch {
                 context: format!("pinned weight '{}'", key.1),
                 expected: usize::try_from(*declared).unwrap_or(usize::MAX),
-                actual: data.len(),
+                actual: len,
             });
         }
-        let buf = upload_sync(key, data)?;
+        let buf = upload_sync(key, &data)?;
         pending.push((key.clone(), buf));
         // The synchronous upload completed. Drop this payload before loading the next.
     }

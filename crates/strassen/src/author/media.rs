@@ -768,6 +768,34 @@ pub struct Video {
 }
 
 impl Video {
+    /// Sentinel `artifact_id` returned by Ulysses follower ranks (`rank > 0`) in pure
+    /// `#[entrypoint] -> Result<Video>` operations so the host emits zero video bytes and reports
+    /// `FollowerCompleted`.
+    pub const FOLLOWER_NOOP_ID: &'static str = "__follower_noop__";
+
+    /// Construct the zero-byte Ulysses follower sentinel [`Video`] handle.
+    pub fn follower_noop() -> Self {
+        Self {
+            artifact_id: Self::FOLLOWER_NOOP_ID.to_owned(),
+            media_type: "video/mp4".to_owned(),
+            width: 0,
+            height: 0,
+            fps: RationalFps::new(1, 1),
+            frame_count: 0,
+            duration_ms: 0,
+            has_audio: false,
+            content_digest: [0u8; 32],
+            byte_len: 0,
+            byte_grant: None,
+        }
+    }
+
+    /// Returns `true` if this handle is the zero-byte Ulysses follower sentinel.
+    #[inline]
+    pub fn is_follower_noop(&self) -> bool {
+        self.artifact_id == Self::FOLLOWER_NOOP_ID
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn from_handle(
         artifact_id: impl Into<String>,
@@ -2552,6 +2580,19 @@ impl InputFieldSchema for Prompt {
     }
 }
 
+/// Sidecar binary artifact (e.g. `AVContext` v3 `.safetensors`) emitted alongside a primary
+/// `#[entrypoint]` output artifact.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SidecarArtifactSpec {
+    pub output_id: String,
+    pub ref_name: String,
+    pub spool_filename: String,
+    pub kind: String,
+    pub media_type: String,
+    pub bytes: Vec<u8>,
+    pub extra_fields: BTreeMap<String, serde_json::Value>,
+}
+
 // ============================================================================
 // Host-Side Immutable Artifact Store (NEVER exported in `strassen::prelude`)
 // ============================================================================
@@ -2567,6 +2608,21 @@ enum StoredPayload {
         info: VideoInfo,
         spool: Arc<VideoSpool>,
         audio: Option<Audio>,
+    },
+    EncodedVideo {
+        bytes: Vec<u8>,
+        width: u32,
+        height: u32,
+        fps: RationalFps,
+        frame_count: u32,
+        has_audio: bool,
+    },
+    VideoRgb8Frames {
+        width: u32,
+        height: u32,
+        fps: RationalFps,
+        frames: Vec<Vec<u8>>,
+        has_audio: bool,
     },
     Audio(HostTensor),
     Text(String),
@@ -2643,7 +2699,7 @@ impl ArtifactStore {
         self.entries.keys().cloned().collect()
     }
 
-    /// Total heap bytes currently retained across all stored image/tensor/audio/text artifacts.
+    /// Total heap bytes currently retained across all stored artifacts.
     pub fn retained_bytes(&self) -> usize {
         self.entries
             .values()
@@ -2651,12 +2707,16 @@ impl ArtifactStore {
                 StoredPayload::Image { host, encoded } => host.bytes().len() + encoded.len(),
                 StoredPayload::Tensor(t) | StoredPayload::Audio(t) => t.bytes().len(),
                 StoredPayload::Text(s) => s.len(),
+                StoredPayload::EncodedVideo { bytes, .. } => bytes.len(),
+                StoredPayload::VideoRgb8Frames { frames, .. } => {
+                    frames.iter().map(Vec::len).sum()
+                }
                 StoredPayload::Video { .. } => 0,
             })
             .fold(0usize, usize::saturating_add)
     }
 
-    /// Remove and drop a request-scoped artifact by ID, freeing its raw & encoded host bytes.
+    /// Remove and drop a request-scoped artifact by ID, freeing its raw & encoded host bytes or video spool immediately.
     pub fn remove(&mut self, artifact_id: &str) -> bool {
         self.entries.remove(artifact_id).is_some()
     }
@@ -3038,6 +3098,126 @@ impl ArtifactStore {
         }
     }
 
+    /// Register pre-encoded container video bytes (e.g. BT.709 H.264+AAC MP4) as an immutable
+    /// [`Video`] artifact handle ready for `#[entrypoint]` return and host spool emission.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_encoded_video(
+        &mut self,
+        bytes: Vec<u8>,
+        media_type: impl Into<String>,
+        width: u32,
+        height: u32,
+        fps: RationalFps,
+        frame_count: u32,
+        has_audio: bool,
+    ) -> AuthorResult<Video> {
+        let media_type = media_type.into();
+        let digest = sha256_digest(&bytes);
+        let byte_len = bytes.len() as u64;
+        let duration_ms = if fps.num > 0 {
+            ((u64::from(frame_count) * u64::from(fps.den)) * 1000) / u64::from(fps.num)
+        } else {
+            0
+        };
+        let (id, grant) = Self::next_id("vid", &digest);
+        self.entries.insert(
+            id.clone(),
+            StoredEntry {
+                media_type: media_type.clone(),
+                content_digest: digest,
+                byte_grant: grant.clone(),
+                payload: StoredPayload::EncodedVideo {
+                    bytes,
+                    width,
+                    height,
+                    fps,
+                    frame_count,
+                    has_audio,
+                },
+            },
+        );
+        Video::from_handle(
+            id,
+            media_type,
+            width,
+            height,
+            fps,
+            frame_count,
+            duration_ms,
+            has_audio,
+            digest,
+            byte_len,
+            Some(grant),
+        )
+    }
+
+    /// Register RGB8 reference video frames for multimodal conditioning (`Media::Video`).
+    pub fn register_video_rgb8_frames(
+        &mut self,
+        width: u32,
+        height: u32,
+        fps: RationalFps,
+        frames: Vec<Vec<u8>>,
+        has_audio: bool,
+    ) -> AuthorResult<Video> {
+        let frame_count = frames.len() as u32;
+        let mut h = Sha256::new();
+        h.update(b"video_rgb8_frames");
+        h.update(&width.to_le_bytes());
+        h.update(&height.to_le_bytes());
+        let mut total_bytes = 0u64;
+        for f in &frames {
+            h.update(f);
+            total_bytes = total_bytes.saturating_add(f.len() as u64);
+        }
+        let digest = h.finish();
+        let duration_ms = if fps.num > 0 {
+            ((u64::from(frame_count) * u64::from(fps.den)) * 1000) / u64::from(fps.num)
+        } else {
+            0
+        };
+        let (id, grant) = Self::next_id("vidf", &digest);
+        self.entries.insert(
+            id.clone(),
+            StoredEntry {
+                media_type: "video/x-raw-rgb8".to_owned(),
+                content_digest: digest,
+                byte_grant: grant.clone(),
+                payload: StoredPayload::VideoRgb8Frames {
+                    width,
+                    height,
+                    fps,
+                    frames,
+                    has_audio,
+                },
+            },
+        );
+        Video::from_handle(
+            id,
+            "video/x-raw-rgb8",
+            width,
+            height,
+            fps,
+            frame_count,
+            duration_ms,
+            has_audio,
+            digest,
+            total_bytes,
+            Some(grant),
+        )
+    }
+
+    /// Register a lightweight audio reference marker handle (`Media::Audio`) for multimodal prompts.
+    pub fn register_audio_placeholder(
+        &mut self,
+        sample_rate: u32,
+        channels: u16,
+    ) -> AuthorResult<Audio> {
+        let spec = AudioSpec::wav(sample_rate.max(1), channels.max(1));
+        let wave = HostTensor::from_f32(&[0.0], [1, usize::from(channels.max(1))])?;
+        self.register_audio(&spec, wave)
+    }
+
     /// Register a waveform [`HostTensor`] as an immutable [`Audio`] artifact.
     pub fn register_audio(&mut self, spec: &AudioSpec, wave: HostTensor) -> AuthorResult<Audio> {
         let numel = wave.numel()?;
@@ -3177,6 +3357,47 @@ impl ArtifactStore {
             _ => Err(AuthorError::InvalidOp {
                 op: "ArtifactStore::resolve_tensor".into(),
                 detail: format!("artifact '{}' is not a tensor", artifact.artifact_id()),
+            }),
+        }
+    }
+
+    /// Resolve raw encoded container bytes of a verified [`Video`] artifact registered via
+    /// [`Self::register_encoded_video`].
+    pub fn resolve_video_encoded_bytes(&self, video: &Video) -> AuthorResult<&[u8]> {
+        let entry = self.verify_entry("ArtifactStore::resolve_video_encoded_bytes", video)?;
+        match &entry.payload {
+            StoredPayload::EncodedVideo { bytes, .. } => Ok(bytes.as_slice()),
+            _ => Err(AuthorError::InvalidOp {
+                op: "ArtifactStore::resolve_video_encoded_bytes".into(),
+                detail: format!(
+                    "artifact '{}' does not carry encoded video container bytes",
+                    video.artifact_id()
+                ),
+            }),
+        }
+    }
+
+    /// Resolve RGB8 video frames registered via [`Self::register_video_rgb8_frames`] for multimodal
+    /// `Media::Video` conditioning.
+    pub fn resolve_video_rgb8_frames(
+        &self,
+        video: &Video,
+    ) -> AuthorResult<(u32, u32, RationalFps, Vec<Vec<u8>>, bool)> {
+        let entry = self.verify_entry("ArtifactStore::resolve_video_rgb8_frames", video)?;
+        match &entry.payload {
+            StoredPayload::VideoRgb8Frames {
+                width,
+                height,
+                fps,
+                frames,
+                has_audio,
+            } => Ok((*width, *height, *fps, frames.clone(), *has_audio)),
+            _ => Err(AuthorError::InvalidOp {
+                op: "ArtifactStore::resolve_video_rgb8_frames".into(),
+                detail: format!(
+                    "artifact '{}' does not carry RGB8 reference video frames",
+                    video.artifact_id()
+                ),
             }),
         }
     }

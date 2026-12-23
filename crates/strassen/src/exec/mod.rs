@@ -89,7 +89,7 @@ pub use planner::{
     VMM_PAGE_GRANULARITY_BYTES, VmmHandleRole, VmmReservation, align_up_checked,
     aligned_offset_from_base, allocate_arena, allocate_arena_with_base, compile_plan_ladder,
     compile_plan_ladder_prepared, plan_persistent_tensor_host_ram_tier, plan_residency_ladder,
-    round_vmm_window,
+    recommend_ffn_row_stripes, round_vmm_window,
 };
 pub use schedule_opt::{
     FusedActPrologueKind, FusedActPrologueSpec, ScheduleOptPlan, SegmentOptEntry, SegmentedSlice,

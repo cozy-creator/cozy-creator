@@ -9,9 +9,11 @@
 
 #![forbid(unsafe_code)]
 
+use std::any::Any;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::marker::PhantomData;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -34,8 +36,9 @@ use crate::author::llm::{
     start_generate,
 };
 use crate::author::media::{
-    Artifact, ArtifactStore, Audio, AudioSpec, HostImage, ImageEncode, PixelSpec, TensorArtifact,
-    TensorSpace, Text, Video, VideoReader, VideoSpec, VideoWriter, host_tensor_to_image,
+    Artifact, ArtifactStore, Audio, AudioSpec, HostImage, ImageEncode, PixelSpec, RationalFps,
+    SidecarArtifactSpec, TensorArtifact, TensorSpace, Text, Video, VideoReader, VideoSpec,
+    VideoWriter, host_tensor_to_image,
 };
 use crate::author::needs::{AdapterSet, SlotConfig, TokenizeOpts};
 use crate::author::net::{
@@ -1513,6 +1516,87 @@ pub trait RequestHost {
     }
 
     fn set_output_meta(&mut self, _key: &str, _value: serde_json::Value) {}
+
+    fn set_video_meta(&mut self, _key: &str, _value: serde_json::Value) {}
+
+    fn set_model_override(&mut self, _model: &str) {}
+
+    fn push_warning(&mut self, _warning: serde_json::Value) {}
+
+    fn emit_sidecar(&mut self, _sidecar: SidecarArtifactSpec) {}
+
+    fn on_stage_phase(&mut self, stage: &str, _phase: &str) {
+        self.on_stage(stage);
+    }
+
+    fn on_progress_sigma(&mut self, step: usize, total: usize, _sigma: Option<f64>) {
+        self.on_progress(step, total, "");
+    }
+
+    fn emit_tap_f32(&mut self, name: &str, _step: Option<usize>, shape: Vec<usize>, values: &[f32]) {
+        if let Ok(ht) = HostTensor::from_f32(values, shape) {
+            let _ = self.emit_tap(name, &ht);
+        }
+    }
+
+    fn sm_arch(&self) -> crate::SmArch {
+        crate::SmArch::Sm120
+    }
+
+    fn inference_profile(&self) -> crate::adapter::InferenceProfile {
+        crate::adapter::InferenceProfile::Quality
+    }
+
+    fn attention_backend(&self) -> Option<crate::adapter::AttentionBackend> {
+        None
+    }
+
+    fn vram_budget_bytes(&self) -> u64 {
+        0
+    }
+
+    fn free_vram_bytes(&self) -> u64 {
+        0
+    }
+
+    fn recommend_ffn_row_stripes(&self, _rows: usize, _ffn_dim: usize) -> usize {
+        1
+    }
+
+    fn release_ephemera(&mut self) {}
+
+    fn relieve_vram_for_decode(&mut self, _min_free_bytes: u64, _force_aggressive: bool) {}
+
+    fn work_dir(&self) -> Option<PathBuf> {
+        None
+    }
+
+    fn read_weight_f32(&self, slot: &str, key: &str) -> AuthorResult<Vec<f32>> {
+        Err(AuthorError::MissingWeight {
+            slot: slot.to_owned(),
+            key: key.to_owned(),
+        })
+    }
+
+    fn has_weight(&self, slot: &str, key: &str) -> bool {
+        self.weight_resolver().contains(slot, key)
+    }
+
+    fn host_resource_any(&self, _key: &str) -> Option<Arc<dyn Any + Send + Sync>> {
+        None
+    }
+
+    fn ulysses_broadcast_bytes(&mut self, rank0_payload: Option<&[u8]>) -> AuthorResult<Vec<u8>> {
+        Ok(rank0_payload.unwrap_or(&[]).to_vec())
+    }
+
+    fn ulysses_gather_bytes_ragged(
+        &mut self,
+        local_payload: &[u8],
+        _rank_byte_counts: &[usize],
+    ) -> AuthorResult<Option<Vec<u8>>> {
+        Ok(Some(local_payload.to_vec()))
+    }
 }
 
 /// Host-supplied lifetime-branded request capability (`cr-434` §4, `API-REVISION.md` A4–A19).
@@ -1804,6 +1888,215 @@ impl<'r> Request<'r> {
     /// Attach structured JSON output metadata to the active request receipt.
     pub fn set_output_meta(&mut self, key: impl AsRef<str>, value: serde_json::Value) {
         self.host.borrow_mut().set_output_meta(key.as_ref(), value);
+    }
+
+    /// Attach structured JSON metadata to the primary emitted video artifact.
+    pub fn set_video_meta(&mut self, key: impl AsRef<str>, value: serde_json::Value) {
+        self.host.borrow_mut().set_video_meta(key.as_ref(), value);
+    }
+
+    /// Override the recorded active variant/model identifier on the output receipt.
+    pub fn set_model_override(&mut self, model: impl AsRef<str>) {
+        self.host.borrow_mut().set_model_override(model.as_ref());
+    }
+
+    /// Record a non-fatal structured warning on the output receipt.
+    pub fn warn(&mut self, warning: serde_json::Value) {
+        self.host.borrow_mut().push_warning(warning);
+    }
+
+    /// Emit a named binary sidecar artifact (e.g. `AVContext` v3 `.safetensors`) alongside the
+    /// primary `#[entrypoint]` output artifact.
+    pub fn emit_sidecar(&mut self, sidecar: SidecarArtifactSpec) {
+        self.host.borrow_mut().emit_sidecar(sidecar);
+    }
+
+    /// Register pre-encoded container video bytes (e.g. BT.709 H.264+AAC MP4) in the host
+    /// artifact store and return its immutable [`Video`] handle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn video_from_encoded(
+        &mut self,
+        bytes: Vec<u8>,
+        media_type: impl Into<String>,
+        width: u32,
+        height: u32,
+        fps: RationalFps,
+        frame_count: u32,
+        has_audio: bool,
+    ) -> AuthorResult<Video> {
+        self.check_cancelled()?;
+        let store_arc = self.host.borrow().artifact_store()?;
+        let mut store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
+        store.register_encoded_video(bytes, media_type, width, height, fps, frame_count, has_audio)
+    }
+
+    /// Zero-byte [`Video`] sentinel returned by Ulysses follower ranks (`rank > 0`).
+    #[inline]
+    pub fn follower_video(&self) -> Video {
+        Video::follower_noop()
+    }
+
+    /// Register decoded RGB8 image bytes in the host artifact store for multimodal `Media::Image`.
+    pub fn register_image_rgb8(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgb: Vec<u8>,
+    ) -> AuthorResult<Image> {
+        self.check_cancelled()?;
+        let store_arc = self.host.borrow().artifact_store()?;
+        let mut store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
+        store.register_image_rgb8(width, height, rgb)
+    }
+
+    /// Register decoded RGB8 video frames in the host artifact store for multimodal `Media::Video`.
+    pub fn register_video_frames_rgb8(
+        &mut self,
+        width: u32,
+        height: u32,
+        fps: RationalFps,
+        frames: Vec<Vec<u8>>,
+        has_audio: bool,
+    ) -> AuthorResult<Video> {
+        self.check_cancelled()?;
+        let store_arc = self.host.borrow().artifact_store()?;
+        let mut store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
+        store.register_video_rgb8_frames(width, height, fps, frames, has_audio)
+    }
+
+    /// Register a lightweight audio reference marker handle for multimodal `Media::Audio`.
+    pub fn register_audio_placeholder(
+        &mut self,
+        sample_rate: u32,
+        channels: u16,
+    ) -> AuthorResult<Audio> {
+        self.check_cancelled()?;
+        let store_arc = self.host.borrow().artifact_store()?;
+        let mut store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
+        store.register_audio_placeholder(sample_rate, channels)
+    }
+
+    /// Active GPU SM architecture for model attention/kernel policy selection.
+    #[inline]
+    pub fn sm_arch(&self) -> crate::SmArch {
+        self.host.borrow().sm_arch()
+    }
+
+    /// Active validated request inference profile (`Fast` / `Quality` / `Exact`).
+    #[inline]
+    pub fn inference_profile(&self) -> crate::adapter::InferenceProfile {
+        self.host.borrow().inference_profile()
+    }
+
+    /// Active validated attention backend override, if specified on the request.
+    #[inline]
+    pub fn attention_backend(&self) -> Option<crate::adapter::AttentionBackend> {
+        self.host.borrow().attention_backend()
+    }
+
+    /// Configured effective VRAM budget in bytes (`0` when unbounded/CPU).
+    #[inline]
+    pub fn vram_budget_bytes(&self) -> u64 {
+        self.host.borrow().vram_budget_bytes()
+    }
+
+    /// Live free GPU VRAM bytes bounded by active cap (`0` on CPU).
+    #[inline]
+    pub fn free_vram_bytes(&self) -> u64 {
+        self.host.borrow().free_vram_bytes()
+    }
+
+    /// Consult the planner's [`crate::exec::recommend_ffn_row_stripes`] using the active request's
+    /// real `HardwareBudget` (zero hard-coded VRAM thresholds in model code).
+    #[inline]
+    pub fn recommend_ffn_row_stripes(&self, rows: usize, ffn_dim: usize) -> usize {
+        self.host.borrow().recommend_ffn_row_stripes(rows, ffn_dim)
+    }
+
+    /// Release ephemeral activation arena / workspace buffers while keeping warm pinned weights.
+    pub fn release_ephemera(&mut self) {
+        self.host.borrow_mut().release_ephemera();
+    }
+
+    /// Relieve GPU VRAM ahead of tiled VAE decode or on a typed OOM decode retry.
+    pub fn relieve_vram_for_decode(&mut self, min_free_bytes: u64, force_aggressive: bool) {
+        self.host
+            .borrow_mut()
+            .relieve_vram_for_decode(min_free_bytes, force_aggressive);
+    }
+
+    /// Request-scoped scratch directory for streaming media muxing / temp files.
+    #[inline]
+    pub fn work_dir(&self) -> Option<PathBuf> {
+        self.host.borrow().work_dir()
+    }
+
+    /// Read a small dense float weight vector from `(slot, key)` on the bound store.
+    pub fn read_weight_f32(&self, slot: &str, key: &str) -> AuthorResult<Vec<f32>> {
+        self.host.borrow().read_weight_f32(slot, key)
+    }
+
+    /// Returns `true` if `(slot, key)` exists on the bound weight store.
+    #[inline]
+    pub fn has_weight(&self, slot: &str, key: &str) -> bool {
+        self.host.borrow().has_weight(slot, key)
+    }
+
+    /// Look up a typed host-owned immutable session/request resource by key.
+    pub fn host_resource<T: Any + Send + Sync + 'static>(&self, key: &str) -> Option<Arc<T>> {
+        self.host
+            .borrow()
+            .host_resource_any(key)
+            .and_then(|any| any.downcast::<T>().ok())
+    }
+
+    /// Active Ulysses distributed rank configuration (`world_size == 1` on single GPU).
+    #[inline]
+    pub fn ulysses_rank(&self) -> UlyssesRankConfig {
+        self.host.borrow().ulysses_rank()
+    }
+
+    /// Broadcast an opaque host byte packet from rank 0 to all Ulysses ranks.
+    pub fn ulysses_broadcast_bytes(&mut self, rank0_payload: Option<&[u8]>) -> AuthorResult<Vec<u8>> {
+        self.check_cancelled()?;
+        self.host.borrow_mut().ulysses_broadcast_bytes(rank0_payload)
+    }
+
+    /// Gather ragged host byte slices from all Ulysses ranks onto rank 0.
+    pub fn ulysses_gather_bytes_ragged(
+        &mut self,
+        local_payload: &[u8],
+        rank_byte_counts: &[usize],
+    ) -> AuthorResult<Option<Vec<u8>>> {
+        self.check_cancelled()?;
+        self.host
+            .borrow_mut()
+            .ulysses_gather_bytes_ragged(local_payload, rank_byte_counts)
+    }
+
+    /// Emit a stage update annotated with a runtime phase hint (e.g. `"decoding"`, `"peak_decode"`).
+    pub fn stage_phase(&mut self, stage: &str, phase: &str) {
+        self.host.borrow_mut().on_stage_phase(stage, phase);
+    }
+
+    /// Report step progress with optional diffusion sigma telemetry.
+    pub fn progress_with_sigma(&mut self, step: usize, total: usize, sigma: Option<f64>) {
+        self.host
+            .borrow_mut()
+            .on_progress_sigma(step, total, sigma);
+    }
+
+    /// Returns `true` when host activation tapping is enabled for this request.
+    #[inline]
+    pub fn tap_enabled(&self) -> bool {
+        self.host.borrow().tap_enabled()
+    }
+
+    /// Emit a host-side F32 activation tap (no-op when `tap_enabled()` is `false`).
+    pub fn tap_host_f32(&mut self, name: &str, step: Option<usize>, shape: Vec<usize>, values: &[f32]) {
+        if self.host.borrow().tap_enabled() {
+            self.host.borrow_mut().emit_tap_f32(name, step, shape, values);
+        }
     }
 
     /// Look up an already-staged input media [`Image`] handle by artifact ID from the host
@@ -4326,9 +4619,14 @@ fn resolve_sample_table(
 // ============================================================================
 
 type StageFn<'a> = Box<dyn FnMut(&str) + 'a>;
+type StagePhaseFn<'a> = Box<dyn FnMut(&str, &str) + 'a>;
 type ProgressFn<'a> = Box<dyn FnMut(usize, usize, &str) + 'a>;
+type ProgressSigmaFn<'a> = Box<dyn FnMut(usize, usize, Option<f64>) + 'a>;
 type PreviewSinkFn<'a> = Box<dyn FnMut(&dyn Artifact, &ArtifactStore) -> AuthorResult<()> + 'a>;
 type TextDeltaFn<'a> = Box<dyn FnMut(&TextDelta) + 'a>;
+type RelieveVramFn<'a> = Box<dyn FnMut(u64, bool) + 'a>;
+type ReleaseEphemeraFn<'a> = Box<dyn FnMut() + 'a>;
+type TapF32Fn<'a> = Box<dyn FnMut(&str, Option<usize>, Vec<usize>, &[f32]) + 'a>;
 
 /// Host-side per-step logit filter & state machine (e.g. `llguidance` constrained JSON Schema
 /// decoding) attached to [`SessionRequestHost::with_logit_filter`] without coupling `strassen`
@@ -4397,13 +4695,26 @@ pub struct SessionRequestHost<'a> {
     fail_restore_undo: Arc<Mutex<Option<usize>>>,
     restore_undo_calls: Arc<AtomicUsize>,
     stage_cb: Option<StageFn<'a>>,
+    stage_phase_cb: Option<StagePhaseFn<'a>>,
     progress_cb: Option<ProgressFn<'a>>,
+    progress_sigma_cb: Option<ProgressSigmaFn<'a>>,
     preview_sink: Option<PreviewSinkFn<'a>>,
     text_delta_cb: Option<TextDeltaFn<'a>>,
     logit_filter: Option<Box<dyn LlmLogitFilter + 'a>>,
     tap_sink: Option<TapSink>,
+    tap_f32_cb: Option<TapF32Fn<'a>>,
     use_int8_attention: bool,
+    inference_profile: crate::adapter::InferenceProfile,
+    attention_backend: Option<crate::adapter::AttentionBackend>,
+    work_dir: Option<PathBuf>,
+    host_resources: BTreeMap<String, Arc<dyn Any + Send + Sync>>,
+    relieve_vram_cb: Option<RelieveVramFn<'a>>,
+    release_ephemera_cb: Option<ReleaseEphemeraFn<'a>>,
     output_meta: BTreeMap<String, serde_json::Value>,
+    video_meta: BTreeMap<String, serde_json::Value>,
+    model_override: Option<String>,
+    warnings: Vec<serde_json::Value>,
+    sidecars: Vec<SidecarArtifactSpec>,
 }
 
 impl<'a> SessionRequestHost<'a> {
@@ -4445,13 +4756,26 @@ impl<'a> SessionRequestHost<'a> {
             fail_restore_undo: Arc::new(Mutex::new(None)),
             restore_undo_calls: Arc::new(AtomicUsize::new(0)),
             stage_cb: None,
+            stage_phase_cb: None,
             progress_cb: None,
+            progress_sigma_cb: None,
             preview_sink: None,
             text_delta_cb: None,
             logit_filter: None,
             tap_sink: None,
+            tap_f32_cb: None,
             use_int8_attention: false,
+            inference_profile: crate::adapter::InferenceProfile::Quality,
+            attention_backend: None,
+            work_dir: None,
+            host_resources: BTreeMap::new(),
+            relieve_vram_cb: None,
+            release_ephemera_cb: None,
             output_meta: BTreeMap::new(),
+            video_meta: BTreeMap::new(),
+            model_override: None,
+            warnings: Vec::new(),
+            sidecars: Vec::new(),
         }
     }
 
@@ -4661,6 +4985,89 @@ impl<'a> SessionRequestHost<'a> {
     /// Take structured output metadata recorded by the entrypoint via [`Request::set_output_meta`].
     pub fn take_output_meta(&mut self) -> BTreeMap<String, serde_json::Value> {
         std::mem::take(&mut self.output_meta)
+    }
+
+    pub fn take_video_meta(&mut self) -> BTreeMap<String, serde_json::Value> {
+        std::mem::take(&mut self.video_meta)
+    }
+
+    pub fn take_model_override(&mut self) -> Option<String> {
+        self.model_override.take()
+    }
+
+    pub fn take_warnings(&mut self) -> Vec<serde_json::Value> {
+        std::mem::take(&mut self.warnings)
+    }
+
+    pub fn take_sidecars(&mut self) -> Vec<SidecarArtifactSpec> {
+        std::mem::take(&mut self.sidecars)
+    }
+
+    pub fn with_inference_profile(mut self, profile: crate::adapter::InferenceProfile) -> Self {
+        self.inference_profile = profile;
+        self
+    }
+
+    pub fn with_attention_backend(
+        mut self,
+        backend: Option<crate::adapter::AttentionBackend>,
+    ) -> Self {
+        self.attention_backend = backend;
+        self
+    }
+
+    pub fn with_work_dir(mut self, dir: PathBuf) -> Self {
+        self.work_dir = Some(dir);
+        self
+    }
+
+    pub fn with_host_resource_any(
+        mut self,
+        key: impl Into<String>,
+        res: Arc<dyn Any + Send + Sync>,
+    ) -> Self {
+        self.host_resources.insert(key.into(), res);
+        self
+    }
+
+    pub fn with_stage_phase_cb<F>(mut self, f: F) -> Self
+    where
+        F: FnMut(&str, &str) + 'a,
+    {
+        self.stage_phase_cb = Some(Box::new(f));
+        self
+    }
+
+    pub fn with_progress_sigma_cb<F>(mut self, f: F) -> Self
+    where
+        F: FnMut(usize, usize, Option<f64>) + 'a,
+    {
+        self.progress_sigma_cb = Some(Box::new(f));
+        self
+    }
+
+    pub fn with_tap_f32_cb<F>(mut self, f: F) -> Self
+    where
+        F: FnMut(&str, Option<usize>, Vec<usize>, &[f32]) + 'a,
+    {
+        self.tap_f32_cb = Some(Box::new(f));
+        self
+    }
+
+    pub fn with_relieve_vram_cb<F>(mut self, f: F) -> Self
+    where
+        F: FnMut(u64, bool) + 'a,
+    {
+        self.relieve_vram_cb = Some(Box::new(f));
+        self
+    }
+
+    pub fn with_release_ephemera_cb<F>(mut self, f: F) -> Self
+    where
+        F: FnMut() + 'a,
+    {
+        self.release_ephemera_cb = Some(Box::new(f));
+        self
     }
 
     /// Enable opt-in activation tapping for both in-graph [`Ops::tap`] and between-graph
@@ -6204,7 +6611,7 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn tap_enabled(&self) -> bool {
-        self.tap_sink.is_some()
+        self.tap_sink.is_some() || self.tap_f32_cb.is_some()
     }
 
     fn emit_tap(&mut self, name: &str, tensor: &HostTensor) -> AuthorResult<()> {
@@ -6214,11 +6621,156 @@ impl RequestHost for SessionRequestHost<'_> {
         Ok(())
     }
 
+    fn emit_tap_f32(&mut self, name: &str, step: Option<usize>, shape: Vec<usize>, values: &[f32]) {
+        if let Some(cb) = self.tap_f32_cb.as_mut() {
+            cb(name, step, shape, values);
+        } else if let Some(sink) = self.tap_sink.as_ref()
+            && let Ok(ht) = HostTensor::from_f32(values, shape)
+        {
+            sink(name, ht.desc(), ht.bytes());
+        }
+    }
+
+    fn on_stage_phase(&mut self, stage: &str, phase: &str) {
+        if let Some(cb) = self.stage_phase_cb.as_mut() {
+            cb(stage, phase);
+        } else if let Some(cb) = self.stage_cb.as_mut() {
+            cb(stage);
+        }
+    }
+
+    fn on_progress_sigma(&mut self, step: usize, total: usize, sigma: Option<f64>) {
+        if let Some(cb) = self.progress_sigma_cb.as_mut() {
+            cb(step, total, sigma);
+        } else if let Some(cb) = self.progress_cb.as_mut() {
+            cb(step, total, "");
+        }
+    }
+
     fn use_int8_attention(&self) -> bool {
         self.use_int8_attention
     }
 
     fn set_output_meta(&mut self, key: &str, value: serde_json::Value) {
         self.output_meta.insert(key.to_owned(), value);
+    }
+
+    fn set_video_meta(&mut self, key: &str, value: serde_json::Value) {
+        self.video_meta.insert(key.to_owned(), value);
+    }
+
+    fn set_model_override(&mut self, model: &str) {
+        self.model_override = Some(model.to_owned());
+    }
+
+    fn push_warning(&mut self, warning: serde_json::Value) {
+        self.warnings.push(warning);
+    }
+
+    fn emit_sidecar(&mut self, sidecar: SidecarArtifactSpec) {
+        self.sidecars.push(sidecar);
+    }
+
+    fn sm_arch(&self) -> crate::SmArch {
+        self.session.backend().engine().arch()
+    }
+
+    fn inference_profile(&self) -> crate::adapter::InferenceProfile {
+        self.inference_profile
+    }
+
+    fn attention_backend(&self) -> Option<crate::adapter::AttentionBackend> {
+        self.attention_backend
+    }
+
+    fn vram_budget_bytes(&self) -> u64 {
+        self.session.backend().engine().vram_budget_bytes()
+    }
+
+    fn free_vram_bytes(&self) -> u64 {
+        let eng = self.session.backend().engine();
+        let cap = eng.vram_budget_bytes();
+        eng.mem_info().map_or(0, |(used, total)| {
+            let ceiling = if cap > 0 { total.min(cap) } else { total };
+            ceiling.saturating_sub(used)
+        })
+    }
+
+    fn recommend_ffn_row_stripes(&self, rows: usize, ffn_dim: usize) -> usize {
+        crate::exec::recommend_ffn_row_stripes(
+            &self.session.request_spec().hw_budget,
+            rows,
+            ffn_dim,
+        )
+    }
+
+    fn release_ephemera(&mut self) {
+        self.session.drain_ephemeral_keep_pinned();
+        let _ = self.session.backend().engine().trim_device_graph_mempool();
+        if let Some(cb) = self.release_ephemera_cb.as_mut() {
+            cb();
+        }
+    }
+
+    fn relieve_vram_for_decode(&mut self, min_free_bytes: u64, force_aggressive: bool) {
+        if force_aggressive {
+            self.session.drain_ephemeral();
+        } else {
+            self.session.drain_ephemeral_keep_pinned();
+        }
+        let _ = self.session.backend().engine().trim_device_graph_mempool();
+        if let Some(cb) = self.relieve_vram_cb.as_mut() {
+            cb(min_free_bytes, force_aggressive);
+        }
+    }
+
+    fn work_dir(&self) -> Option<PathBuf> {
+        self.work_dir.clone()
+    }
+
+    fn read_weight_f32(&self, slot: &str, key: &str) -> AuthorResult<Vec<f32>> {
+        let Some(store) = self.session.weight_store() else {
+            return Err(AuthorError::MissingWeight {
+                slot: slot.to_owned(),
+                key: key.to_owned(),
+            });
+        };
+        store.read_f32(slot, key)
+    }
+
+    fn has_weight(&self, slot: &str, key: &str) -> bool {
+        self.weight_resolver().contains(slot, key)
+    }
+
+    fn host_resource_any(&self, key: &str) -> Option<Arc<dyn Any + Send + Sync>> {
+        self.host_resources.get(key).cloned()
+    }
+
+    fn ulysses_broadcast_bytes(&mut self, rank0_payload: Option<&[u8]>) -> AuthorResult<Vec<u8>> {
+        let Some(pg) = self.session.backend().process_group().cloned() else {
+            return Ok(rank0_payload.unwrap_or(&[]).to_vec());
+        };
+        if !pg.is_distributed() {
+            return Ok(rank0_payload.unwrap_or(&[]).to_vec());
+        }
+        let eng = Arc::clone(self.session.backend().engine());
+        pg.broadcast_host_bytes(&eng, rank0_payload)
+            .map_err(AuthorError::Strassen)
+    }
+
+    fn ulysses_gather_bytes_ragged(
+        &mut self,
+        local_payload: &[u8],
+        rank_byte_counts: &[usize],
+    ) -> AuthorResult<Option<Vec<u8>>> {
+        let Some(pg) = self.session.backend().process_group().cloned() else {
+            return Ok(Some(local_payload.to_vec()));
+        };
+        if !pg.is_distributed() {
+            return Ok(Some(local_payload.to_vec()));
+        }
+        let eng = Arc::clone(self.session.backend().engine());
+        pg.gather_host_bytes_ragged(&eng, local_payload, rank_byte_counts)
+            .map_err(AuthorError::Strassen)
     }
 }

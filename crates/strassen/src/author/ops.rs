@@ -25,7 +25,8 @@ use crate::author::net::{
 };
 use crate::exec::graph::{
     AttentionMask, AttentionParams, AttnBiasKind, AttnExtraMeta, AttnSegKind, CanonicalF32, DType,
-    GateMode, Layout, Moe, NormKind, OpGraph, PrecisionReq, TensorDesc,
+    GateMode, Layout, Moe, NormKind, OpGraph, OperandQuantMask, PrecisionReq, TensorDesc,
+    WeightEncoding,
 };
 use crate::exec::ulysses::UlyssesRankConfig;
 
@@ -404,6 +405,24 @@ pub enum Approx {
         protect_layers: bool,
         protect_steps: bool,
     },
+    /// Dense INT8 MMA attention (`attention_int8_mma`, BF16 activations/output).
+    Int8Dense,
+    /// NVIDIA Sol 64×64 dynamic block-sparse INT8 attention (`block_sparse_attention_int8_mma`).
+    SolBlockSparse {
+        sink_tokens: usize,
+        tau_bits: u32,
+    },
+}
+
+impl Approx {
+    /// Construct [`Approx::SolBlockSparse`] with `sink_tokens` exact prefix tokens and threshold `tau`.
+    #[inline]
+    pub const fn sol_block_sparse(sink_tokens: usize, tau: f32) -> Self {
+        Self::SolBlockSparse {
+            sink_tokens,
+            tau_bits: tau.to_bits(),
+        }
+    }
 }
 
 /// Unified paper-port attention specification (`A13`, `f0fb08ccc` §5).
@@ -420,6 +439,9 @@ pub struct Attn<'g> {
     pub query_rows: Option<Value<'g>>,
     pub select: Option<Value<'g>>,
     pub approx: Approx,
+    /// Explicit global unpadded sequence length for pre-sharded Ulysses Sequence Parallelism
+    /// (`None` on single-GPU or when inputs are partitioned in-graph via `shard_sequence`).
+    pub sequence_parallel_global_seq: Option<usize>,
 }
 
 impl<'g> Attn<'g> {
@@ -436,7 +458,20 @@ impl<'g> Attn<'g> {
             query_rows: None,
             select: None,
             approx: Approx::Exact,
+            sequence_parallel_global_seq: None,
         }
+    }
+
+    #[inline]
+    pub const fn with_approx(mut self, approx: Approx) -> Self {
+        self.approx = approx;
+        self
+    }
+
+    #[inline]
+    pub const fn with_sequence_parallel(mut self, global_seq: usize) -> Self {
+        self.sequence_parallel_global_seq = Some(global_seq);
+        self
     }
 }
 
@@ -720,6 +755,17 @@ impl<'g> Ops<'g> {
     pub fn weight_desc(&self, key: &str) -> Option<TensorDesc> {
         self.net.weight_desc(key)
     }
+    pub fn weight_encoding(&self, local_key: &str) -> AuthorResult<WeightEncoding> {
+        self.net.weight_encoding(local_key)
+    }
+    pub fn weight_tensor_cast(
+        &self,
+        local_key: &str,
+        shape: &[usize],
+        target_dtype: DType,
+    ) -> AuthorResult<Value<'g>> {
+        self.net.weight_tensor_cast(local_key, shape, target_dtype)
+    }
 
     // ------------------------------------------------------------------------
     // A13 · Unified Attention (multi-source K/V, automatic SP + true Seq lengths)
@@ -826,9 +872,8 @@ impl<'g> Ops<'g> {
         let q_part = self.net.value_partition(q).filter(|pt| pt.axis == 1);
         let q_valid = q_part.map_or(q_desc.shape[1], |pt| pt.global_len);
         // Only enable cross-rank Ulysses All-to-All when both Q and K/V participate in sequence
-        // sharding; when Q is sharded and K/V is unpartitioned (replicated), every rank already
-        // owns the complete K/V sequence for its local query slice.
-        let sp = q_part.is_some() && any_kv_part;
+        // sharding (either via in-graph `shard_sequence` or explicit pre-sharded Ulysses mode).
+        let sp = (q_part.is_some() && any_kv_part) || p.sequence_parallel_global_seq.is_some();
 
         let (global_seq_q, global_seq_kv, q_segments, k_segments) = match p.segments {
             Some((q_seq, kv_seq)) => (
@@ -838,7 +883,9 @@ impl<'g> Ops<'g> {
                 kv_seq.host_segments(),
             ),
             None => {
-                if q_part.is_some() || any_kv_part || sum_kv_valid != k_desc.shape[1] {
+                if let Some(gseq) = p.sequence_parallel_global_seq {
+                    (Some(gseq), Some(gseq), Vec::new(), Vec::new())
+                } else if q_part.is_some() || any_kv_part || sum_kv_valid != k_desc.shape[1] {
                     (Some(q_valid), Some(sum_kv_valid), Vec::new(), Vec::new())
                 } else {
                     (None, None, Vec::new(), Vec::new())
@@ -948,10 +995,13 @@ impl<'g> Ops<'g> {
             key_len_input,
             bias_input,
         };
-        let mask = match p.causal {
-            Causal::None => AttentionMask::Dense,
-            Causal::BottomRight => AttentionMask::Causal,
-            Causal::Block(block_size) => AttentionMask::BlockSparse { block_size },
+        let mask = match (p.causal, p.approx) {
+            (Causal::None, Approx::SolBlockSparse { sink_tokens, tau_bits }) => {
+                AttentionMask::sol_block_sparse(sink_tokens, f32::from_bits(tau_bits))
+            }
+            (Causal::None, _) => AttentionMask::Dense,
+            (Causal::BottomRight, _) => AttentionMask::Causal,
+            (Causal::Block(block_size), _) => AttentionMask::BlockSparse { block_size },
         };
         let params = AttentionParams {
             heads: p.heads,
@@ -963,6 +1013,9 @@ impl<'g> Ops<'g> {
         let prec_override = match p.approx {
             Approx::Exact => Some(PrecisionReq::exact_dense()),
             Approx::MayApproximate { .. } => None,
+            Approx::Int8Dense | Approx::SolBlockSparse { .. } => {
+                Some(PrecisionReq::exact_dense().with_operand_quant(OperandQuantMask::INT8))
+            }
         };
         self.net.attention_ext(
             "attn",
@@ -1211,7 +1264,7 @@ impl<'g> Ops<'g> {
         )
     }
 
-    /// Fused AdaLN modulation + Linear projection (`A16`).
+    /// Fused AdaLN modulation + Linear projection (`A16`, optional bias).
     pub fn modulate_linear(
         &self,
         key: &str,
@@ -1220,6 +1273,34 @@ impl<'g> Ops<'g> {
         norm: Norm,
         eps: f32,
         out_features: usize,
+    ) -> AuthorResult<Value<'g>> {
+        self.modulate_linear_with_bias(key, x, m, norm, eps, out_features, BiasMode::Optional)
+    }
+
+    /// Fused AdaLN modulation + bias-free Linear projection (`A16`, `BiasMode::None`).
+    /// Prevents `ProbeWeightResolver` from emitting phantom `.bias` tensors during manifest derivation.
+    pub fn modulate_linear_no_bias(
+        &self,
+        key: &str,
+        x: Value<'g>,
+        m: &Mod<'g>,
+        norm: Norm,
+        eps: f32,
+        out_features: usize,
+    ) -> AuthorResult<Value<'g>> {
+        self.modulate_linear_with_bias(key, x, m, norm, eps, out_features, BiasMode::None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn modulate_linear_with_bias(
+        &self,
+        key: &str,
+        x: Value<'g>,
+        m: &Mod<'g>,
+        norm: Norm,
+        eps: f32,
+        out_features: usize,
+        bias_mode: BiasMode,
     ) -> AuthorResult<Value<'g>> {
         self.validate_rows_rule("modulate_linear", x, m.scale, m.rows, false)?;
         if let Some(sh) = m.shift {
@@ -1240,6 +1321,7 @@ impl<'g> Ops<'g> {
             norm.kind,
             norm_weight_key,
             zero_centered,
+            bias_mode,
         )
     }
 
@@ -1344,6 +1426,11 @@ impl<'g> Ops<'g> {
             .conv2d(name, x, out_channels, kernel, stride, padding)
     }
     #[allow(clippy::too_many_arguments)]
+    /// Active weight slot name for this recording scope.
+    pub fn slot_name(&self) -> &str {
+        self.net.slot_name()
+    }
+
     pub fn conv2d_grouped(
         &self,
         name: &str,
@@ -1357,6 +1444,32 @@ impl<'g> Ops<'g> {
     ) -> AuthorResult<Value<'g>> {
         self.net.conv2d_grouped(
             name,
+            x,
+            out_channels,
+            kernel,
+            stride,
+            padding,
+            groups,
+            bias_mode,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv2d_grouped_with_weight_key(
+        &self,
+        name: &str,
+        weight_key: &str,
+        x: Value<'g>,
+        out_channels: usize,
+        kernel: [usize; 2],
+        stride: [usize; 2],
+        padding: [usize; 2],
+        groups: usize,
+        bias_mode: BiasMode,
+    ) -> AuthorResult<Value<'g>> {
+        self.net.conv2d_grouped_with_weight_key(
+            name,
+            weight_key,
             x,
             out_channels,
             kernel,
@@ -1428,6 +1541,20 @@ impl<'g> Ops<'g> {
     }
     pub fn silu_mul(&self, gate: Value<'g>, up: Value<'g>) -> AuthorResult<Value<'g>> {
         self.net.silu_mul(gate, up)
+    }
+    pub fn swiglu_packed(&self, proj: Value<'g>, gate_first: bool) -> AuthorResult<Value<'g>> {
+        self.net.swiglu_packed(proj, gate_first)
+    }
+    pub fn swiglu_linear(
+        &self,
+        name: &str,
+        proj: Value<'g>,
+        gate_first: bool,
+        out_features: usize,
+        bias_mode: BiasMode,
+    ) -> AuthorResult<Value<'g>> {
+        self.net
+            .swiglu_linear(name, proj, gate_first, out_features, bias_mode)
     }
     pub fn rope(
         &self,
@@ -1725,6 +1852,97 @@ impl<'g> Ops<'g> {
     ) -> AuthorResult<Value<'g>> {
         self.net
             .aim_gate_fuse(attened_blc, conv_nchw, c_map, s_map, swapped)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv1d(
+        &self,
+        name: &str,
+        x: Value<'g>,
+        out_channels: usize,
+        kernel: usize,
+        stride: usize,
+        pad_left: usize,
+        pad_right: usize,
+        dilation: usize,
+        groups: usize,
+        pad_mode: u8,
+        bias_mode: BiasMode,
+    ) -> AuthorResult<Value<'g>> {
+        self.net.conv1d(
+            name,
+            x,
+            out_channels,
+            kernel,
+            stride,
+            pad_left,
+            pad_right,
+            dilation,
+            groups,
+            pad_mode,
+            bias_mode,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv_transpose1d(
+        &self,
+        name: &str,
+        x: Value<'g>,
+        out_channels: usize,
+        kernel: usize,
+        stride: usize,
+        padding: usize,
+        output_padding: usize,
+        dilation: usize,
+        groups: usize,
+        bias_mode: BiasMode,
+    ) -> AuthorResult<Value<'g>> {
+        self.net.conv_transpose1d(
+            name,
+            x,
+            out_channels,
+            kernel,
+            stride,
+            padding,
+            output_padding,
+            dilation,
+            groups,
+            bias_mode,
+        )
+    }
+    pub fn snake1d(
+        &self,
+        name: &str,
+        x: Value<'g>,
+        alpha_key: &str,
+        alpha_shape: &[usize],
+        alpha_logscale: bool,
+    ) -> AuthorResult<Value<'g>> {
+        self.net
+            .snake1d(name, x, alpha_key, alpha_shape, alpha_logscale)
+    }
+    pub fn snake_beta(
+        &self,
+        name: &str,
+        x: Value<'g>,
+        alpha_key: &str,
+        beta_key: &str,
+        param_shape: &[usize],
+        alpha_logscale: bool,
+    ) -> AuthorResult<Value<'g>> {
+        self.net
+            .snake_beta(name, x, alpha_key, beta_key, param_shape, alpha_logscale)
+    }
+    pub fn kaiser_sinc_resample1d(
+        &self,
+        name: &str,
+        x: Value<'g>,
+        filter_key: &str,
+        filter_len: usize,
+        ratio: usize,
+        upsample: bool,
+    ) -> AuthorResult<Value<'g>> {
+        self.net
+            .kaiser_sinc_resample1d(name, x, filter_key, filter_len, ratio, upsample)
     }
     pub fn cast(&self, x: Value<'g>, target: DType) -> AuthorResult<Value<'g>> {
         self.net.cast(x, target)

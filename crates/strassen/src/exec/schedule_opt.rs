@@ -1239,7 +1239,20 @@ pub fn plan_schedule_opt_range(
                     let Some((cn, _, _, c_outs, _)) = get_compute(op_c) else {
                         return false;
                     };
-                    if opt.fused_mod_quant.contains_key(&op_c) {
+                    let is_seg_modulate = opt.fused_mod_quant.contains_key(&op_c)
+                        || (!opt.fused_act_prologues.contains_key(&op_c)
+                            && matches!(
+                                cn.op,
+                                OpKind::Modulate {
+                                    norm_kind: NormKind::LayerNorm | NormKind::RmsNorm,
+                                    zero_centered: false,
+                                    weight: None,
+                                    bias: None,
+                                    ..
+                                }
+                            )
+                            && cn.inputs.len() == 3);
+                    if is_seg_modulate {
                         // Guard #3: `x` must not be `v`, and `x_rows` MUST equal `seg_total_rows`!
                         if cn.inputs.first() == Some(&v) {
                             return false;

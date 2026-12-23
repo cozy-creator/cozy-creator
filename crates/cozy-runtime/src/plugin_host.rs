@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
@@ -121,6 +122,12 @@ impl PluginRegistry {
             .expect("built-in flux_3_klein EntrypointPackage registration must never collide");
         reg.register_package(qwen_image_2::package())
             .expect("built-in qwen_image_2 EntrypointPackage registration must never collide");
+        reg.register_package(minimax_h3::video_package())
+            .expect("built-in minimax_h3 EntrypointPackage registration must never collide");
+        reg.register_package(minimax_h3::image_package())
+            .expect("built-in minimax_h3_image EntrypointPackage registration must never collide");
+        reg.register_package(minimax_h3::p_h3_image_package())
+            .expect("built-in p_h3_image EntrypointPackage registration must never collide");
         reg
     }
 
@@ -488,6 +495,29 @@ fn transformer_loader(source: TransformerSource<'_>) -> Option<TransformerLoader
         qwen_image_2::looks_like_qwen_image_2_component,
         qwen_image_2::QwenImage2Model
     );
+    if let TransformerSource::Package(spec) = source {
+        if spec.id == models::minimax_h3::SPEC.id {
+            return Some(|comp| {
+                let model = minimax_h3::MinimaxH3Model::from_component(comp)
+                    .map_err(|e| Error::Config(e.to_string()))?;
+                Ok(Box::new(model))
+            });
+        }
+        if spec.id == models::minimax_h3_image::SPEC.id {
+            return Some(|comp| {
+                let model = minimax_h3::MinimaxH3ImageModel::from_component(comp)
+                    .map_err(|e| Error::Config(e.to_string()))?;
+                Ok(Box::new(model))
+            });
+        }
+        if spec.id == models::p_h3_image::SPEC.id {
+            return Some(|comp| {
+                let model = minimax_h3::PH3ImageModel::from_component(comp)
+                    .map_err(|e| Error::Config(e.to_string()))?;
+                Ok(Box::new(model))
+            });
+        }
+    }
     None
 }
 
@@ -615,9 +645,32 @@ impl DeclaredTransformer {
     }
 }
 
-fn try_resolve_dit_component(comp: &Component) -> Result<Option<Box<dyn DitArchitecture>>> {
+fn try_resolve_dit_component(
+    comp: &Component,
+    header: &Header,
+) -> Result<Option<Box<dyn DitArchitecture>>> {
     if let Some(load) = transformer_loader(TransformerSource::Inspect(comp)) {
         return load(comp).map(Some);
+    }
+    if minimax_h3::looks_like_minimax_h3_component(comp) {
+        let has_ph3_connector = header
+            .components()
+            .iter()
+            .any(minimax_h3::looks_like_ph3_text_connector_component);
+        let has_audio_vae = header.component("audio_vae").is_some();
+        if has_ph3_connector && !has_audio_vae {
+            let model = minimax_h3::PH3ImageModel::from_component(comp)
+                .map_err(|e| Error::Config(e.to_string()))?;
+            return Ok(Some(Box::new(model)));
+        }
+        let model = minimax_h3::MinimaxH3Model::from_component(comp)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        return Ok(Some(Box::new(model)));
+    }
+    if minimax_h3::looks_like_minimax_h3_image_component(comp) {
+        let model = minimax_h3::MinimaxH3ImageModel::from_component(comp)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        return Ok(Some(Box::new(model)));
     }
     Ok(None)
 }
@@ -626,13 +679,13 @@ fn try_resolve_dit_component(comp: &Component) -> Result<Option<Box<dyn DitArchi
 pub fn resolve_architecture(header: &Header) -> Result<Box<dyn DitArchitecture>> {
     for name in ["transformer", "model"] {
         if let Some(comp) = header.component(name)
-            && let Some(arch) = try_resolve_dit_component(comp)?
+            && let Some(arch) = try_resolve_dit_component(comp, header)?
         {
             return Ok(arch);
         }
     }
     for comp in header.components() {
-        if let Some(arch) = try_resolve_dit_component(comp)? {
+        if let Some(arch) = try_resolve_dit_component(comp, header)? {
             return Ok(arch);
         }
     }
@@ -693,6 +746,10 @@ pub struct WarmEntrypointSession {
     active_adapters: Vec<WarmAdapterKey>,
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     active_loras: Arc<LoraSet>,
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+    custom_adapter_fingerprint: Option<Vec<String>>,
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+    custom_adapter_resources: BTreeMap<String, Arc<dyn Any + Send + Sync>>,
 }
 
 impl WarmEntrypointSession {
@@ -702,6 +759,8 @@ impl WarmEntrypointSession {
             host,
             active_adapters: Vec::new(),
             active_loras: LoraSet::empty_arc(),
+            custom_adapter_fingerprint: None,
+            custom_adapter_resources: BTreeMap::new(),
         }
     }
 
@@ -1749,34 +1808,54 @@ impl PluginHost {
                 Arc::new(active_lora_slot_names),
             );
 
-            let requested_adapters = crate::lora_slots::transformer_adapter_keys(&lora_slots);
-            if lease.active_adapters != requested_adapters {
+            if let Some(resolve_custom) = pkg.resolve_request_adapters {
                 let t_swap = Instant::now();
-                let (combined, pdd_bundle) =
-                    crate::lora_slots::load_model_adapter_bundle(spec.title, &lora_slots)?;
-                let has_pdd = pdd_bundle.is_some();
-                let pdd_slices = match pdd_bundle.as_ref() {
-                    Some((heads, _)) => (strassen_model::PDD_SLOT, "pdd_head", Some(heads)),
-                    None => (strassen_model::PDD_SLOT, "pdd_head", None),
-                };
-                let pdd_cfg = pdd_bundle.as_ref().map(|(_, cfg)| cfg.clone());
-                lease
-                    .host
-                    .sync_loras_with_dim0_slices(
-                        &combined,
-                        Some(pdd_slices),
-                        Some((strassen_model::PDD_SLOT, pdd_cfg)),
-                    )
-                    .map_err(model_error_to_strassen)?;
-                lease.active_adapters = requested_adapters;
-                lease.active_loras = combined;
-                tracing::info!(
-                    package = spec.id,
-                    lora_slots = lora_slots.len(),
-                    has_pdd,
-                    swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
-                    "EntrypointHost updated runtime LoraSet/DoRA/PDD atomically on warm session (0 base reload)"
-                );
+                if let Some(resolved) = resolve_custom(
+                    &call.hints,
+                    &run_weights,
+                    lease.custom_adapter_fingerprint.as_deref(),
+                )
+                .map_err(model_error_to_strassen)?
+                {
+                    lease.custom_adapter_fingerprint = Some(resolved.fingerprint);
+                    lease.active_loras = resolved.loras;
+                    lease.custom_adapter_resources = resolved.resources;
+                    tracing::info!(
+                        package = spec.id,
+                        swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+                        "EntrypointHost updated custom request adapter stack on warm session (0 base reload)"
+                    );
+                }
+            } else {
+                let requested_adapters = crate::lora_slots::transformer_adapter_keys(&lora_slots);
+                if lease.active_adapters != requested_adapters {
+                    let t_swap = Instant::now();
+                    let (combined, pdd_bundle) =
+                        crate::lora_slots::load_model_adapter_bundle(spec.title, &lora_slots)?;
+                    let has_pdd = pdd_bundle.is_some();
+                    let pdd_slices = match pdd_bundle.as_ref() {
+                        Some((heads, _)) => (strassen_model::PDD_SLOT, "pdd_head", Some(heads)),
+                        None => (strassen_model::PDD_SLOT, "pdd_head", None),
+                    };
+                    let pdd_cfg = pdd_bundle.as_ref().map(|(_, cfg)| cfg.clone());
+                    lease
+                        .host
+                        .sync_loras_with_dim0_slices(
+                            &combined,
+                            Some(pdd_slices),
+                            Some((strassen_model::PDD_SLOT, pdd_cfg)),
+                        )
+                        .map_err(model_error_to_strassen)?;
+                    lease.active_adapters = requested_adapters;
+                    lease.active_loras = combined;
+                    tracing::info!(
+                        package = spec.id,
+                        lora_slots = lora_slots.len(),
+                        has_pdd,
+                        swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+                        "EntrypointHost updated runtime LoraSet/DoRA/PDD atomically on warm session (0 base reload)"
+                    );
+                }
             }
 
             let primary_engine = Arc::clone(lease.host.engine());
@@ -1817,11 +1896,18 @@ impl PluginHost {
             let child_dispatcher = run_ctx.child_dispatcher().cloned();
             let wait_permit = run_ctx.wait_permit().cloned();
             let yield_gate = crate::server::active_yield_gate(&request_id);
-            let expected_hash = self
-                .registry
-                .operations()
-                .get(spec.id, &call.hints.canonical_entrypoint)
-                .map(|r| r.schema_hash());
+            let (op_pkg, expected_hash) = pkg
+                .find_registration(&call.hints.canonical_entrypoint)
+                .map(|r| (r.package, Some(r.schema_hash())))
+                .unwrap_or_else(|| {
+                    (
+                        spec.id,
+                        self.registry
+                            .operations()
+                            .get(spec.id, &call.hints.canonical_entrypoint)
+                            .map(|r| r.schema_hash()),
+                    )
+                });
 
             // Honor requested attention precision independently of weight quantization (`S4`).
             let use_int8_attention = match call.attention_backend {
@@ -1891,17 +1977,19 @@ impl PluginHost {
                 }
 
                 // Enforce full request policy validation BEFORE executing the entrypoint (`S4`).
+                let extra_resources = lease.custom_adapter_resources.clone();
                 let run_res =
                     validate_author_request_policy(&plugin_ctx, spec.title, &supported_policies)
                         .and_then(|()| {
-                            lease.host.run_entrypoint(
+                            lease.host.run_entrypoint_with_resources(
                                 &mut plugin_ctx,
                                 self.registry.operations(),
-                                spec.id,
+                                op_pkg,
                                 &call.hints.canonical_entrypoint,
                                 expected_hash,
                                 &call.hints,
                                 use_int8_attention,
+                                &extra_resources,
                             )
                         });
 
@@ -1987,21 +2075,28 @@ impl PluginHost {
         let spec = pkg.spec();
         let meta = PluginPrepareMeta::default();
         let hints = pkg.prepare_invocation(entrypoint, payload, &meta, Some(ctx.staged_inputs()))?;
-        let expected_hash = self
-            .registry
-            .operations()
-            .get(spec.id, &hints.canonical_entrypoint)
-            .map(|r| r.schema_hash());
+        let (op_pkg, expected_hash) = pkg
+            .find_registration(&hints.canonical_entrypoint)
+            .map(|r| (r.package, Some(r.schema_hash())))
+            .unwrap_or_else(|| {
+                (
+                    spec.id,
+                    self.registry
+                        .operations()
+                        .get(spec.id, &hints.canonical_entrypoint)
+                        .map(|r| r.schema_hash()),
+                )
+            });
         if expected_hash.is_none() {
             return Err(PluginHostError::UnsupportedEntrypoint {
-                id: spec.id.to_owned(),
+                id: op_pkg.to_owned(),
                 entrypoint: hints.canonical_entrypoint,
             });
         }
         let (out, _) = host.run_entrypoint(
             ctx,
             self.registry.operations(),
-            spec.id,
+            op_pkg,
             &hints.canonical_entrypoint,
             expected_hash,
             &hints,
@@ -2282,6 +2377,7 @@ mod tests {
             mount_plan: None,
             validate_before_load: None,
             is_excluded_adapter_slot: None,
+            resolve_request_adapters: None,
         }
     }
 
@@ -2343,6 +2439,39 @@ mod tests {
                     .get("_/qwen-image-2", op)
                     .is_some(),
                 "missing built-in qwen-image-2 #[entrypoint] {op}"
+            );
+        }
+        for family in [
+            "minimax-h3",
+            "_/minimax-h3",
+            "orbit",
+            "_/orbit",
+            "minimax-h3-image",
+            "_/minimax-h3-image",
+            "p-h3-image",
+            "_/p-h3-image",
+        ] {
+            assert!(
+                host.registry().contains(family),
+                "missing built-in MiniMax-H3 package `{family}`"
+            );
+        }
+        for (pkg, op) in [
+            ("_/minimax-h3", "generate"),
+            ("_/minimax-h3", "edit"),
+            ("_/minimax-h3", "retake"),
+            ("_/minimax-h3", "upscale"),
+            ("_/minimax-h3", "fl2va_segment"),
+            ("_/minimax-h3", "ref2va_segment"),
+            ("_/minimax-h3", "regenerate_shot"),
+            ("_/orbit", "orbit"),
+            ("_/minimax-h3-image", "generate"),
+            ("_/p-h3-image", "generate"),
+            ("_/p-h3-image", "upscale"),
+        ] {
+            assert!(
+                host.registry().operations().get(pkg, op).is_some(),
+                "missing built-in #[entrypoint] {pkg}.{op}"
             );
         }
 

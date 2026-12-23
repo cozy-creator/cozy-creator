@@ -1373,9 +1373,11 @@ fn qwen2_mount_plan(
             },
         ],
         extra_slot_configs: BTreeMap::new(),
+        extra_resources: BTreeMap::new(),
         declared_roles: vec![DIT_SLOT.into(), VAE_SLOT.into(), TE_SLOT.into()],
         warm_key,
         primary_quant_slot: Some(("transformer".into(), Some("transformer".into()))),
+        text_encode_template: None,
     })
 }
 
@@ -1399,6 +1401,7 @@ pub fn package() -> EntrypointPackage {
         mount_plan: Some(qwen2_mount_plan),
         validate_before_load: None,
         is_excluded_adapter_slot: None,
+        resolve_request_adapters: None,
     }
 }
 
