@@ -1646,17 +1646,13 @@ impl Runs {
         }
         if !spec.warm {
             if let Some(entry) = declared {
-                let ignored = inputs::validate_and_strip_request_with_interface(
+                inputs::validate_and_normalize_request_with_interface(
                     Some(&interface),
                     entry,
                     Some(&installation.package),
                     &mut spec.input,
                     &spec.inputs,
                 )?;
-                let target = format!("{}/{}", installation.package, spec.entrypoint);
-                if let Some(warning) = inputs::unknown_fields_warning(&target, &ignored) {
-                    self.warn(id, "unknown_field", &warning);
-                }
             }
         }
         let generation = self.service.catalog.resolve(&installation.generation)?;

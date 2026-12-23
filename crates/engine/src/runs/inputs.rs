@@ -1,14 +1,16 @@
-//! Request-input allowlist enforcement, retired-field refusal, alias folding, and undeclared-field
-//! stripping at engine admission (`cr-359`, `N6`).
+//! Request-input allowlist enforcement, retired-field refusal, alias folding, and fail-fast
+//! undeclared-field rejection at engine admission (`cr-359`, `N6`, `Owner decision 2026-12-22 /
+//! cr-455 / cl-1453`).
 //!
 //! Refuses any retired input field declared by the callable/package interface (or built-in catalog)
 //! loudly with `option_retired` and an actionable remedy instead of silently dropping it. Folds
-//! declared field aliases (e.g. H3 `duration` -> `duration_s`) before validation and stripping.
-//! Checks every file-typed position declared by a callable's interface (`Asset`, `Media`,
-//! `Prompt` references, `Pickup`, `Tree`, recursively through `Struct`, `List`, `Map`, `Union`)
-//! against the run's staged `inputs` (`RunSpec.inputs`). Any non-empty value that does not name a
-//! staged input by field key or `sha256:` digest is refused with `input_not_staged` before any
-//! executor sees the run. Remaining undeclared fields are dropped with an `unknown_field` warning.
+//! declared field aliases (e.g. H3 `duration` -> `duration_s`) before validation. Rejects any
+//! remaining undeclared top-level or nested field with `invalid_request` before weights are
+//! downloaded or GPU capacity is reserved. Checks every file-typed position declared by a
+//! callable's interface (`Asset`, `Media`, `Prompt` references, `Pickup`, `Tree`, recursively
+//! through `Struct`, `List`, `Map`, `Union`) against the run's staged `inputs` (`RunSpec.inputs`).
+//! Any non-empty value that does not name a staged input by field key or `sha256:` digest is
+//! refused with `input_not_staged` before any executor sees the run.
 
 use std::collections::BTreeSet;
 
@@ -21,9 +23,9 @@ use crate::{journal::InputFile, objects::Refused};
 /// Refusal code emitted when a caller sends a retired request field (matching `calcifer::runs::bind`).
 pub(super) const OPTION_RETIRED_CODE: &str = "option_retired";
 
-/// Top-level request fields accepted across callables beside their declared interface
-/// (matching `calcifer::runs::bind`). None of these can open a file path.
-const SYSTEM_FIELDS: &[&str] = &["lora_mode", "edit_frame"];
+/// Top-level host/runtime envelope fields accepted across callables beside their declared
+/// interface (matching `calcifer::runs::bind`). None of these can open a file path.
+const SYSTEM_FIELDS: &[&str] = api::calcifer::tool::RUNTIME_ENVELOPE_FIELDS;
 
 /// Standard metadata keys permitted inside a `Type::Media` wire object beside its declared `extras`.
 const MEDIA_OBJECT_KEYS: &[&str] = &["type", "file", "description", "metadata"];
@@ -31,16 +33,23 @@ const MEDIA_OBJECT_KEYS: &[&str] = &["type", "file", "description", "metadata"];
 /// Standard keys permitted inside a `Type::Prompt` object.
 const PROMPT_OBJECT_KEYS: &[&str] = &["text", "references"];
 
-/// Standard keys permitted inside a `Type::Prompt` reference item object.
+/// Standard keys permitted inside a `Type::Prompt` reference item object (matching
+/// `cozy-plugin-spec::PromptInput` and `calcifer::runs::bind`).
 const PROMPT_REF_KEYS: &[&str] = &[
     "key",
     "name",
     "id",
+    "label",
     "type",
+    "kind",
     "file",
     "image",
+    "media",
+    "asset",
+    "ref",
     "description",
     "role",
+    "box",
     "asset_type",
     "metadata",
 ];
@@ -202,9 +211,191 @@ fn fold_request_aliases(schema: &Struct, obj: &mut Map<String, Value>) -> Result
     Ok(())
 }
 
-/// Validate retired fields, declared aliases, and all file-typed fields in `input` against
-/// `entry`'s declared interface (and optional package-level `interface` / `package` name) without
-/// mutating `input` (used synchronously in `Runs::draft` / `Runs::admit`).
+fn format_target(interface: Option<&Value>, entry: &Value, package: Option<&str>) -> Option<String> {
+    let ep_name = api::interface::name(entry).unwrap_or_default().trim();
+    let iface_pkg = interface
+        .and_then(|doc| doc.get("package").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let primary_pkg = package.map(str::trim).filter(|s| !s.is_empty()).or(iface_pkg);
+    match (primary_pkg, ep_name) {
+        (Some(p), ep) if !ep.is_empty() => Some(format!("{p}/{ep}")),
+        (Some(p), _) => Some(p.to_owned()),
+        (None, ep) if !ep.is_empty() => Some(ep.to_owned()),
+        _ => None,
+    }
+}
+
+fn refuse_unknown_top_level(
+    target: Option<&str>,
+    entry: &Value,
+    schema: &Struct,
+    unknown: &[String],
+) -> Refused {
+    let single_image = api::calcifer::tool::is_single_image_result_json(entry);
+    let label = target.unwrap_or("this operation");
+    let mut parts = Vec::new();
+    let mut other = Vec::new();
+    for name in unknown {
+        if single_image && matches!(name.as_str(), "num_images" | "batch_size") {
+            parts.push(format!(
+                "unexpected field `{name}`: {label} outputs a single image and does not accept `{name}` (invoke the operation once per image instead)"
+            ));
+        } else {
+            other.push(name.as_str());
+        }
+    }
+    if !other.is_empty() {
+        let valid: Vec<&str> = schema.fields.iter().map(|f| f.name.as_str()).collect();
+        let unexpected = if other.len() == 1 {
+            format!("unexpected field `{}`", other[0])
+        } else {
+            format!(
+                "unexpected fields: {}",
+                other
+                    .iter()
+                    .map(|k| format!("`{k}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        let suffix = if valid.is_empty() {
+            format!(" ({label} accepts no request fields)")
+        } else {
+            format!(" (valid fields: {})", valid.join(", "))
+        };
+        parts.push(format!("{unexpected}{suffix}"));
+    }
+    let message = match target {
+        Some(t) => format!("{t}: {}", parts.join("; ")),
+        None => parts.join("; "),
+    };
+    Refused {
+        code: "invalid_request",
+        message,
+        locked: None,
+    }
+}
+
+fn refuse_unknown_nested(path: &str, key: &str, valid: &[&str]) -> Refused {
+    let message = if valid.is_empty() {
+        format!("{path}.{key}: unexpected field")
+    } else {
+        format!("{path}.{key}: unexpected field (valid fields: {})", valid.join(", "))
+    };
+    Refused {
+        code: "invalid_request",
+        message,
+        locked: None,
+    }
+}
+
+fn validate_envelope_fields(schema: &Struct, obj: &Map<String, Value>) -> Result<(), Refused> {
+    let invalid = |message: String| Refused {
+        code: "invalid_request",
+        message,
+        locked: None,
+    };
+    for (name, value) in obj {
+        if schema.fields.iter().any(|f| f.name == *name) {
+            continue;
+        }
+        match name.as_str() {
+            "lora_mode" => {
+                api::calcifer::tool::validate_lora_mode_value(value).map_err(invalid)?;
+            }
+            "profile" => {
+                api::calcifer::tool::validate_profile_value(value).map_err(invalid)?;
+            }
+            "attention_backend" | "attention_kernel" => {
+                api::calcifer::tool::validate_attention_backend_value(name, value)
+                    .map_err(invalid)?;
+            }
+            "edit_frame" => {
+                if !value.is_null() {
+                    let Some(frame) = value.as_object() else {
+                        return Err(invalid(
+                            "`edit_frame` must be an object with numeric `x`, `y`, `w`, and `h` fields.".to_owned(),
+                        ));
+                    };
+                    let mut unexpected: Vec<&str> = frame
+                        .keys()
+                        .map(String::as_str)
+                        .filter(|k| !matches!(*k, "x" | "y" | "w" | "h"))
+                        .collect();
+                    unexpected.sort_unstable();
+                    if !unexpected.is_empty() {
+                        return Err(invalid(format!(
+                            "`edit_frame` has unexpected field(s) {} (valid fields: x, y, w, h).",
+                            unexpected.join(", ")
+                        )));
+                    }
+                    for key in ["x", "y", "w", "h"] {
+                        if !frame
+                            .get(key)
+                            .and_then(Value::as_f64)
+                            .is_some_and(f64::is_finite)
+                        {
+                            return Err(invalid(format!(
+                                "`edit_frame.{key}` must be a finite number."
+                            )));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_request_obj(
+    interface: Option<&Value>,
+    entry: &Value,
+    package: Option<&str>,
+    obj: &mut Map<String, Value>,
+    inputs: &[InputFile],
+) -> Result<(), Refused> {
+    let schema = parse_request_schema(entry)?;
+    let declared = schema.as_ref().map_or(&[][..], |s| s.fields.as_slice());
+    check_retired_fields(interface, entry, package, declared, obj)?;
+    let Some(schema) = schema else {
+        return Ok(());
+    };
+    fold_request_aliases(&schema, obj)?;
+    let mut unknown: Vec<String> = obj
+        .keys()
+        .filter(|name| {
+            !schema.fields.iter().any(|f| f.name == **name)
+                && !SYSTEM_FIELDS.contains(&name.as_str())
+        })
+        .cloned()
+        .collect();
+    if !unknown.is_empty() {
+        unknown.sort();
+        let target = format_target(interface, entry, package);
+        return Err(refuse_unknown_top_level(
+            target.as_deref(),
+            entry,
+            &schema,
+            &unknown,
+        ));
+    }
+    validate_envelope_fields(&schema, obj)?;
+    let staged = build_staged_set(inputs);
+    for field in &schema.fields {
+        if let Some(val) = obj.get_mut(&field.name) {
+            check_value(&field.ty, val, &field.name, &staged)?;
+        } else if let Type::Prompt(spec) = field.ty.plain() {
+            check_prompt_min_references(spec, None, &field.name)?;
+        }
+    }
+    Ok(())
+}
+
+/// Validate retired fields, declared aliases, strict schema allowlists, and all file-typed fields
+/// in `input` against `entry`'s declared interface (and optional package-level `interface` /
+/// `package` name) without mutating `input` (used synchronously in `Runs::draft` / `Runs::admit`).
 pub(super) fn validate_request_inputs_with_interface(
     interface: Option<&Value>,
     entry: &Value,
@@ -215,27 +406,11 @@ pub(super) fn validate_request_inputs_with_interface(
     let Some(obj) = input.as_object() else {
         return Ok(());
     };
-    let schema = parse_request_schema(entry)?;
-    let declared = schema.as_ref().map_or(&[][..], |s| s.fields.as_slice());
-    check_retired_fields(interface, entry, package, declared, obj)?;
-    let Some(schema) = schema else {
-        return Ok(());
-    };
-    let mut folded = obj.clone();
-    fold_request_aliases(&schema, &mut folded)?;
-    let staged = build_staged_set(inputs);
-    let mut ignored = Vec::new();
-    for field in &schema.fields {
-        if let Some(val) = folded.get_mut(&field.name) {
-            check_value(&field.ty, val, &field.name, &staged, false, &mut ignored)?;
-        } else if let Type::Prompt(spec) = field.ty.plain() {
-            check_prompt_min_references(spec, None, &field.name)?;
-        }
-    }
-    Ok(())
+    let mut working = obj.clone();
+    validate_request_obj(interface, entry, package, &mut working, inputs)
 }
 
-/// Validate all file-typed fields in `input` against `entry`'s declared interface and `inputs`
+/// Validate all fields and file-typed inputs against `entry`'s declared interface and `inputs`
 /// without mutating `input`.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn validate_request_inputs(
@@ -247,71 +422,29 @@ pub(super) fn validate_request_inputs(
 }
 
 /// Refuse retired fields loudly (`option_retired`), fold declared field aliases onto their
-/// canonical names, validate all file-typed fields in `input` against `entry`'s declared interface
-/// and `inputs`, and strip remaining undeclared fields from `input` for warning output.
-pub(super) fn validate_and_strip_request_with_interface(
+/// canonical names, fail fast on any undeclared top-level or nested field (`invalid_request`),
+/// and validate all file-typed fields in `input` against `entry`'s declared interface and `inputs`.
+pub(super) fn validate_and_normalize_request_with_interface(
     interface: Option<&Value>,
     entry: &Value,
     package: Option<&str>,
     input: &mut Value,
     inputs: &[InputFile],
-) -> Result<Vec<String>, Refused> {
+) -> Result<(), Refused> {
     let Some(obj) = input.as_object_mut() else {
-        return Ok(Vec::new());
+        return Ok(());
     };
-    let schema = parse_request_schema(entry)?;
-    let declared = schema.as_ref().map_or(&[][..], |s| s.fields.as_slice());
-    check_retired_fields(interface, entry, package, declared, obj)?;
-    let Some(schema) = schema else {
-        return Ok(Vec::new());
-    };
-    fold_request_aliases(&schema, obj)?;
-    let staged = build_staged_set(inputs);
-    let mut ignored = Vec::new();
-
-    for field in &schema.fields {
-        if let Some(val) = obj.get_mut(&field.name) {
-            check_value(&field.ty, val, &field.name, &staged, true, &mut ignored)?;
-        } else if let Type::Prompt(spec) = field.ty.plain() {
-            check_prompt_min_references(spec, None, &field.name)?;
-        }
-    }
-
-    obj.retain(|name, _| {
-        if schema.fields.iter().any(|f| f.name == *name) || SYSTEM_FIELDS.contains(&name.as_str()) {
-            true
-        } else {
-            ignored.push(name.clone());
-            false
-        }
-    });
-
-    ignored.sort();
-    ignored.dedup();
-    Ok(ignored)
+    validate_request_obj(interface, entry, package, obj, inputs)
 }
 
-/// Validate all file-typed fields in `input` against `entry`'s declared interface and `inputs`,
-/// and strip any undeclared fields from `input`, returning their dotted paths for warning output.
+/// Validate and normalize `input` against `entry`'s declared interface and `inputs`.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn validate_and_strip_request(
+pub(super) fn validate_and_normalize_request(
     entry: &Value,
     input: &mut Value,
     inputs: &[InputFile],
-) -> Result<Vec<String>, Refused> {
-    validate_and_strip_request_with_interface(None, entry, None, input, inputs)
-}
-
-/// Format the unknown-field warning string for dropped undeclared fields.
-pub(super) fn unknown_fields_warning(target: &str, ignored: &[String]) -> Option<String> {
-    if ignored.is_empty() {
-        return None;
-    }
-    let noun = if ignored.len() == 1 { "field" } else { "fields" };
-    Some(format!(
-        "Cozy ignored the {noun} {}, which {target} doesn't have",
-        ignored.join(", ")
-    ))
+) -> Result<(), Refused> {
+    validate_and_normalize_request_with_interface(None, entry, None, input, inputs)
 }
 
 fn holds_file(ty: &Type) -> bool {
@@ -358,8 +491,6 @@ fn check_value(
     value: &mut Value,
     path: &str,
     staged: &BTreeSet<String>,
-    strip: bool,
-    ignored: &mut Vec<String>,
 ) -> Result<(), Refused> {
     if value.is_null() {
         if let Type::Prompt(spec) = ty {
@@ -380,6 +511,21 @@ fn check_value(
                         return Err(not_staged(&format!("{path}.{key}")));
                     }
                 }
+                let mut valid: Vec<&str> = MEDIA_OBJECT_KEYS.to_vec();
+                for field in &extras.fields {
+                    if !valid.contains(&field.name.as_str()) {
+                        valid.push(field.name.as_str());
+                    }
+                }
+                let mut unknown: Vec<&str> = obj
+                    .keys()
+                    .map(String::as_str)
+                    .filter(|k| !valid.contains(k))
+                    .collect();
+                unknown.sort_unstable();
+                if let Some(first) = unknown.first() {
+                    return Err(refuse_unknown_nested(path, first, &valid));
+                }
                 match obj.get("file") {
                     None | Some(Value::Null) => {}
                     Some(Value::String(s)) => check_staged_string(s, &format!("{path}.file"), staged)?,
@@ -387,27 +533,8 @@ fn check_value(
                 }
                 for field in &extras.fields {
                     if let Some(v) = obj.get_mut(&field.name) {
-                        check_value(
-                            &field.ty,
-                            v,
-                            &format!("{path}.{}", field.name),
-                            staged,
-                            strip,
-                            ignored,
-                        )?;
+                        check_value(&field.ty, v, &format!("{path}.{}", field.name), staged)?;
                     }
-                }
-                if strip {
-                    obj.retain(|k, _| {
-                        if MEDIA_OBJECT_KEYS.contains(&k.as_str())
-                            || extras.fields.iter().any(|f| f.name == *k)
-                        {
-                            true
-                        } else {
-                            ignored.push(format!("{path}.{k}"));
-                            false
-                        }
-                    });
                 }
                 Ok(())
             }
@@ -416,18 +543,17 @@ fn check_value(
         Type::Prompt(spec) => match value {
             Value::String(_) => check_prompt_min_references(spec, Some(value), path),
             Value::Object(obj) => {
-                if let Some(refs_val) = obj.get_mut("references") {
-                    check_prompt_references(refs_val, &format!("{path}.references"), staged, strip, ignored)?;
+                let mut unknown: Vec<&str> = obj
+                    .keys()
+                    .map(String::as_str)
+                    .filter(|k| !PROMPT_OBJECT_KEYS.contains(k))
+                    .collect();
+                unknown.sort_unstable();
+                if let Some(first) = unknown.first() {
+                    return Err(refuse_unknown_nested(path, first, PROMPT_OBJECT_KEYS));
                 }
-                if strip {
-                    obj.retain(|k, _| {
-                        if PROMPT_OBJECT_KEYS.contains(&k.as_str()) {
-                            true
-                        } else {
-                            ignored.push(format!("{path}.{k}"));
-                            false
-                        }
-                    });
+                if let Some(refs_val) = obj.get_mut("references") {
+                    check_prompt_references(refs_val, &format!("{path}.references"), staged)?;
                 }
                 check_prompt_min_references(spec, Some(value), path)
             }
@@ -435,10 +561,19 @@ fn check_value(
         },
         Type::Str => {
             // Calcifer may pass a structured prompt object `{text, references}` into a `Type::Str`
-            // field (cl-944). Still enforce staged references if present.
+            // field (cl-944). Still enforce staged references and prompt keys if present.
             if let Value::Object(obj) = value {
+                let mut unknown: Vec<&str> = obj
+                    .keys()
+                    .map(String::as_str)
+                    .filter(|k| !PROMPT_OBJECT_KEYS.contains(k))
+                    .collect();
+                unknown.sort_unstable();
+                if let Some(first) = unknown.first() {
+                    return Err(refuse_unknown_nested(path, first, PROMPT_OBJECT_KEYS));
+                }
                 if let Some(refs_val) = obj.get_mut("references") {
-                    check_prompt_references(refs_val, &format!("{path}.references"), staged, strip, ignored)?;
+                    check_prompt_references(refs_val, &format!("{path}.references"), staged)?;
                 }
             }
             Ok(())
@@ -447,27 +582,25 @@ fn check_value(
             let Value::Object(obj) = value else {
                 return Ok(());
             };
-            for field in &members.fields {
-                if let Some(v) = obj.get_mut(&field.name) {
-                    check_value(
-                        &field.ty,
-                        v,
-                        &format!("{path}.{}", field.name),
-                        staged,
-                        strip,
-                        ignored,
-                    )?;
+            let mut valid: Vec<&str> = members.fields.iter().map(|f| f.name.as_str()).collect();
+            if let Some(tag) = members.tag_field.as_deref() {
+                if !valid.contains(&tag) {
+                    valid.push(tag);
                 }
             }
-            if strip {
-                obj.retain(|k, _| {
-                    if members.fields.iter().any(|f| f.name == *k) {
-                        true
-                    } else {
-                        ignored.push(format!("{path}.{k}"));
-                        false
-                    }
-                });
+            let mut unknown: Vec<&str> = obj
+                .keys()
+                .map(String::as_str)
+                .filter(|k| !valid.contains(k))
+                .collect();
+            unknown.sort_unstable();
+            if let Some(first) = unknown.first() {
+                return Err(refuse_unknown_nested(path, first, &valid));
+            }
+            for field in &members.fields {
+                if let Some(v) = obj.get_mut(&field.name) {
+                    check_value(&field.ty, v, &format!("{path}.{}", field.name), staged)?;
+                }
             }
             Ok(())
         }
@@ -476,7 +609,7 @@ fn check_value(
                 return Ok(());
             };
             for (idx, item) in items.iter_mut().enumerate() {
-                check_value(item_ty, item, &format!("{path}.{idx}"), staged, strip, ignored)?;
+                check_value(item_ty, item, &format!("{path}.{idx}"), staged)?;
             }
             Ok(())
         }
@@ -485,7 +618,7 @@ fn check_value(
                 return Ok(());
             };
             for (k, v) in map.iter_mut() {
-                check_value(val_ty, v, &format!("{path}.{k}"), staged, strip, ignored)?;
+                check_value(val_ty, v, &format!("{path}.{k}"), staged)?;
             }
             Ok(())
         }
@@ -498,19 +631,32 @@ fn check_value(
                     if let Some(branch) = branches.iter().find(|b| {
                         matches!(b, Type::Struct(s) | Type::Pickup(s) if s.tag.as_ref().and_then(Value::as_str) == Some(tag_val))
                     }) {
-                        return check_value(branch, value, path, staged, strip, ignored);
+                        return check_value(branch, value, path, staged);
                     }
                 }
             }
-            if branches.iter().any(|b| non_file_branch_matches(b, value)) {
-                // Non-file branch matched; if it's a struct/list/map, strip undeclared fields if requested.
-                if strip {
-                    if let Some(branch) = branches
-                        .iter()
-                        .find(|b| !holds_file(b) && non_file_branch_matches(b, value))
-                    {
-                        check_value(branch, value, path, staged, strip, ignored)?;
+            let non_file_branches: Vec<&Type> = branches
+                .iter()
+                .filter(|b| !holds_file(b) && non_file_branch_matches(b, value))
+                .collect();
+            if !non_file_branches.is_empty() {
+                let mut first_err = None;
+                for branch in non_file_branches {
+                    let mut trial = value.clone();
+                    match check_value(branch, &mut trial, path, staged) {
+                        Ok(()) => {
+                            *value = trial;
+                            return Ok(());
+                        }
+                        Err(err) => {
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        }
                     }
+                }
+                if let Some(err) = first_err {
+                    return Err(err);
                 }
                 return Ok(());
             }
@@ -519,16 +665,14 @@ fn check_value(
                 return Ok(());
             }
             if file_branches.len() == 1 {
-                return check_value(file_branches[0], value, path, staged, strip, ignored);
+                return check_value(file_branches[0], value, path, staged);
             }
             let mut first_err = None;
             for branch in file_branches {
                 let mut trial = value.clone();
-                let mut trial_ignored = Vec::new();
-                match check_value(branch, &mut trial, path, staged, strip, &mut trial_ignored) {
+                match check_value(branch, &mut trial, path, staged) {
                     Ok(()) => {
                         *value = trial;
-                        ignored.extend(trial_ignored);
                         return Ok(());
                     }
                     Err(err) => {
@@ -596,20 +740,18 @@ fn check_prompt_references(
     refs_val: &mut Value,
     path: &str,
     staged: &BTreeSet<String>,
-    strip: bool,
-    ignored: &mut Vec<String>,
 ) -> Result<(), Refused> {
     match refs_val {
         Value::Null => Ok(()),
         Value::Array(arr) => {
             for (i, item) in arr.iter_mut().enumerate() {
-                check_prompt_ref_item(item, &format!("{path}.{i}"), staged, strip, ignored)?;
+                check_prompt_ref_item(item, &format!("{path}.{i}"), staged)?;
             }
             Ok(())
         }
         Value::Object(map) => {
             for (k, item) in map.iter_mut() {
-                check_prompt_ref_item(item, &format!("{path}.{k}"), staged, strip, ignored)?;
+                check_prompt_ref_item(item, &format!("{path}.{k}"), staged)?;
             }
             Ok(())
         }
@@ -621,8 +763,6 @@ fn check_prompt_ref_item(
     item: &mut Value,
     path: &str,
     staged: &BTreeSet<String>,
-    strip: bool,
-    ignored: &mut Vec<String>,
 ) -> Result<(), Refused> {
     match item {
         Value::Null => Ok(()),
@@ -648,15 +788,14 @@ fn check_prompt_ref_item(
                     }
                 }
             }
-            if strip {
-                obj.retain(|k, _| {
-                    if PROMPT_REF_KEYS.contains(&k.as_str()) {
-                        true
-                    } else {
-                        ignored.push(format!("{path}.{k}"));
-                        false
-                    }
-                });
+            let mut unknown: Vec<&str> = obj
+                .keys()
+                .map(String::as_str)
+                .filter(|k| !PROMPT_REF_KEYS.contains(k))
+                .collect();
+            unknown.sort_unstable();
+            if let Some(first) = unknown.first() {
+                return Err(refuse_unknown_nested(path, first, PROMPT_REF_KEYS));
             }
             Ok(())
         }
@@ -695,31 +834,43 @@ mod tests {
 
         // Raw worker path refused.
         let mut raw_payload = json!({"image": "/etc/passwd"});
-        let err = validate_and_strip_request(&entry, &mut raw_payload, &[]).unwrap_err();
+        let err = validate_and_normalize_request(&entry, &mut raw_payload, &[]).unwrap_err();
         assert_eq!(err.code, "input_not_staged");
         assert!(err.message.contains("image names no file sent with this run"));
 
         // Unstaged sha256 digest refused even when another input is staged.
         let other_digest = format!("sha256:{}", "b".repeat(64));
         let mut unstaged_digest = json!({"image": other_digest});
-        let err = validate_and_strip_request(&entry, &mut unstaged_digest, &staged).unwrap_err();
+        let err = validate_and_normalize_request(&entry, &mut unstaged_digest, &staged).unwrap_err();
         assert_eq!(err.code, "input_not_staged");
 
         // Inline object smuggled into an Asset field refused.
         let mut obj_payload = json!({"image": {"path": "/etc/passwd"}});
-        let err = validate_and_strip_request(&entry, &mut obj_payload, &staged).unwrap_err();
+        let err = validate_and_normalize_request(&entry, &mut obj_payload, &staged).unwrap_err();
         assert_eq!(err.code, "input_not_staged");
 
-        // Staged digest accepted, and undeclared hidden_states_path dropped with warning list.
-        let mut ok_payload = json!({
+        // Owner decision (2026-12-22) / cr-455 / cl-1453: undeclared field `hidden_states_path`
+        // fails fast with `invalid_request` instead of being silently dropped with a warning.
+        let mut bad_unknown = json!({
             "image": staged[0].digest,
             "hidden_states_path": "/etc/passwd",
             "lora_mode": "bake"
         });
-        let ignored = validate_and_strip_request(&entry, &mut ok_payload, &staged).unwrap();
-        assert_eq!(ignored, vec!["hidden_states_path".to_owned()]);
-        assert!(ok_payload.get("hidden_states_path").is_none());
+        let err = validate_request_inputs(&entry, &bad_unknown, &staged).unwrap_err();
+        assert_eq!(err.code, "invalid_request");
+        assert!(err.message.contains("hidden_states_path"), "{}", err.message);
+        let err_norm = validate_and_normalize_request(&entry, &mut bad_unknown, &staged).unwrap_err();
+        assert_eq!(err_norm.code, "invalid_request");
+
+        // Staged digest and valid runtime envelope fields (`lora_mode`, `profile`) pass cleanly.
+        let mut ok_payload = json!({
+            "image": staged[0].digest,
+            "lora_mode": "bake",
+            "profile": "fast"
+        });
+        validate_and_normalize_request(&entry, &mut ok_payload, &staged).unwrap();
         assert_eq!(ok_payload["lora_mode"], json!("bake"));
+        assert_eq!(ok_payload["profile"], json!("fast"));
         assert_eq!(ok_payload["image"], json!(staged[0].digest));
     }
 
@@ -757,29 +908,35 @@ mod tests {
             },
             "dataset": tree.digest
         });
-        let ignored = validate_and_strip_request(&entry, &mut ok, &staged).unwrap();
-        assert!(ignored.is_empty());
+        validate_and_normalize_request(&entry, &mut ok, &staged).unwrap();
 
         // Raw path inside pickup.take.latents refused.
         let mut bad_pickup = ok.clone();
         bad_pickup["pickup"]["take"]["latents"] = json!("/tmp/secret.safetensors");
-        let err = validate_and_strip_request(&entry, &mut bad_pickup, &staged).unwrap_err();
+        let err = validate_and_normalize_request(&entry, &mut bad_pickup, &staged).unwrap_err();
         assert_eq!(err.code, "input_not_staged");
         assert!(err.message.contains("pickup.take.latents"));
 
         // Raw path inside prompt.references[0].file refused.
         let mut bad_prompt = ok.clone();
         bad_prompt["prompt"]["references"][0]["file"] = json!("/etc/passwd");
-        let err = validate_and_strip_request(&entry, &mut bad_prompt, &staged).unwrap_err();
+        let err = validate_and_normalize_request(&entry, &mut bad_prompt, &staged).unwrap_err();
         assert_eq!(err.code, "input_not_staged");
         assert!(err.message.contains("prompt.references.0.file"));
 
         // Raw path inside tree refused.
         let mut bad_tree = ok.clone();
         bad_tree["dataset"] = json!("/etc");
-        let err = validate_and_strip_request(&entry, &mut bad_tree, &staged).unwrap_err();
+        let err = validate_and_normalize_request(&entry, &mut bad_tree, &staged).unwrap_err();
         assert_eq!(err.code, "input_not_staged");
         assert!(err.message.contains("dataset"));
+
+        // Nested undeclared key inside pickup / prompt / media fails fast (`cr-455`).
+        let mut bad_nested = ok.clone();
+        bad_nested["pickup"]["bogus_key"] = json!(true);
+        let err = validate_request_inputs(&entry, &bad_nested, &staged).unwrap_err();
+        assert_eq!(err.code, "invalid_request");
+        assert!(err.message.contains("pickup.bogus_key"), "{}", err.message);
     }
 
     #[test]
@@ -797,24 +954,24 @@ mod tests {
             let err = validate_request_inputs(entry, &bad, &[]).unwrap_err();
             assert_eq!(err.code, "invalid_request", "payload={bad}");
             assert!(err.message.contains("requires at least 1 image reference"), "{}", err.message);
-            assert_eq!(validate_and_strip_request(entry, &mut bad.clone(), &[]).unwrap_err().code, "invalid_request");
+            assert_eq!(validate_and_normalize_request(entry, &mut bad.clone(), &[]).unwrap_err().code, "invalid_request");
         }
         let img = sample_input("prompt.references.0.file", 'e');
         let mut valid = json!({"prompt": {"text": "Turn <hero>", "references": [{"key": "hero", "type": "image", "file": img.digest}]}});
         validate_request_inputs(entry, &valid, std::slice::from_ref(&img)).unwrap();
-        assert!(validate_and_strip_request(entry, &mut valid, &[img]).unwrap().is_empty());
+        validate_and_normalize_request(entry, &mut valid, &[img]).unwrap();
     }
 
     #[test]
     fn queued_kandinsky_must_never_drop_old_guidance() {
         let iface = api::builtins::find("kandinsky-6").unwrap().interface_value();
         let entry = api::interface::entrypoint(&iface, "generate").unwrap();
-        let check = |p: &mut Value| validate_and_strip_request_with_interface(Some(&iface), entry, None, p, &[]);
+        let check = |p: &mut Value| validate_and_normalize_request_with_interface(Some(&iface), entry, None, p, &[]);
         let mut old = json!({"guidance_scale": 4.0});
         assert_eq!(check(&mut old).unwrap_err().code, OPTION_RETIRED_CODE);
         assert_eq!(old["guidance_scale"], 4.0);
         let mut new = json!({"guidance": 4.0});
-        assert!(check(&mut new).unwrap().is_empty());
+        check(&mut new).unwrap();
         assert_eq!(new["guidance"], 4.0);
     }
 
@@ -828,7 +985,7 @@ mod tests {
             json!({"prompt": "lighthouse", "keep_unchanged": true}),
         ] {
             let e_draft = validate_request_inputs_with_interface(Some(&qwen_iface), qwen_entry, Some("_/qwen-image-2"), &payload, &[]).unwrap_err();
-            let e_prep = validate_and_strip_request_with_interface(Some(&qwen_iface), qwen_entry, Some("_/qwen-image-2"), &mut payload, &[]).unwrap_err();
+            let e_prep = validate_and_normalize_request_with_interface(Some(&qwen_iface), qwen_entry, Some("_/qwen-image-2"), &mut payload, &[]).unwrap_err();
             assert_eq!((e_draft.code, e_prep.code), (OPTION_RETIRED_CODE, OPTION_RETIRED_CODE));
             assert!(e_prep.message.contains("prompt"), "{}", e_prep.message);
         }
@@ -847,7 +1004,7 @@ mod tests {
             ] {
                 let mut payload = json!({ k: v });
                 let e_draft = validate_request_inputs_with_interface(Some(&h3_iface), h3_entry, Some("_/minimax-h3"), &payload, &[]).unwrap_err();
-                let e_prep = validate_and_strip_request_with_interface(Some(&h3_iface), h3_entry, Some("_/minimax-h3"), &mut payload, &[]).unwrap_err();
+                let e_prep = validate_and_normalize_request_with_interface(Some(&h3_iface), h3_entry, Some("_/minimax-h3"), &mut payload, &[]).unwrap_err();
                 assert_eq!((e_draft.code, e_prep.code), (OPTION_RETIRED_CODE, OPTION_RETIRED_CODE), "key={k} ep={ep}");
                 if matches!(k, "summary" | "beats" | "soundscape" | "music") {
                     assert!(e_prep.message.contains("prompt") && e_prep.message.contains("duration_s"), "{}", e_prep.message);
@@ -862,27 +1019,72 @@ mod tests {
             "functions": [{ "name": "run", "request": { "fields": [{ "name": "prompt", "type": "str" }] } }]
         });
         let custom_entry = api::interface::entrypoint(&custom_iface, "run").expect("custom run");
-        let err = validate_and_strip_request_with_interface(Some(&custom_iface), custom_entry, Some("acme/demo"), &mut json!({"legacy_prompt": "hi"}), &[]).unwrap_err();
+        let err = validate_and_normalize_request_with_interface(Some(&custom_iface), custom_entry, Some("acme/demo"), &mut json!({"legacy_prompt": "hi"}), &[]).unwrap_err();
         assert_eq!(err.code, OPTION_RETIRED_CODE);
         assert!(err.message.contains("legacy_prompt"), "{}", err.message);
     }
 
     #[test]
-    fn folds_declared_aliases_like_h3_duration_at_engine_admission_without_warning() {
+    fn folds_declared_aliases_and_fails_fast_on_unknown_fields_at_engine_admission() {
         let h3_iface = api::builtins::find("minimax-h3").expect("minimax-h3").interface_value();
         let h3_entry = api::interface::entrypoint(&h3_iface, "generate").expect("h3 generate");
 
-        let mut payload = json!({"prompt": "ocean waves at dusk", "duration": 10.0, "bogus_extra": 123});
+        // Owner decision (2026-12-22) / cr-455 / cl-1453: unknown field `bogus_extra` fails fast
+        // synchronously at admission (`draft`) AND in `prepare`, rather than being stripped.
+        let mut with_bogus = json!({"prompt": "ocean waves at dusk", "duration": 10.0, "bogus_extra": 123});
+        let err_draft = validate_request_inputs_with_interface(Some(&h3_iface), h3_entry, Some("_/minimax-h3"), &with_bogus, &[]).unwrap_err();
+        let err_prep = validate_and_normalize_request_with_interface(Some(&h3_iface), h3_entry, Some("_/minimax-h3"), &mut with_bogus, &[]).unwrap_err();
+        assert_eq!((err_draft.code, err_prep.code), ("invalid_request", "invalid_request"));
+        assert!(err_draft.message.contains("bogus_extra"), "{}", err_draft.message);
+
+        // Declared alias `duration` folds onto `duration_s` cleanly.
+        let mut payload = json!({"prompt": "ocean waves at dusk", "duration": 10.0});
         validate_request_inputs_with_interface(Some(&h3_iface), h3_entry, Some("_/minimax-h3"), &payload, &[]).expect("draft ok");
-        let ignored = validate_and_strip_request_with_interface(Some(&h3_iface), h3_entry, Some("_/minimax-h3"), &mut payload, &[]).expect("prepare ok");
-        assert_eq!(ignored, vec!["bogus_extra".to_owned()]);
+        validate_and_normalize_request_with_interface(Some(&h3_iface), h3_entry, Some("_/minimax-h3"), &mut payload, &[]).expect("prepare ok");
         assert_eq!(payload["duration_s"], json!(10.0));
-        assert!(payload.get("duration").is_none() && payload.get("bogus_extra").is_none());
+        assert!(payload.get("duration").is_none());
 
         // Exact canonical spelling wins when both `duration_s` and `duration` are sent.
         let mut both = json!({"prompt": "ocean waves", "duration_s": 12.0, "duration": 6.0});
-        assert!(validate_and_strip_request_with_interface(Some(&h3_iface), h3_entry, Some("_/minimax-h3"), &mut both, &[]).expect("both ok").is_empty());
+        validate_and_normalize_request_with_interface(Some(&h3_iface), h3_entry, Some("_/minimax-h3"), &mut both, &[]).expect("both ok");
         assert_eq!(both["duration_s"], json!(12.0));
         assert!(both.get("duration").is_none());
+    }
+
+    #[test]
+    fn cl1453_engine_admission_refuses_single_image_num_images_and_batch_size() {
+        let klein_iface = api::builtins::find("flux-3-klein").expect("flux-3-klein").interface_value();
+        let klein_entry = api::interface::entrypoint(&klein_iface, "generate").expect("klein generate");
+        for (k, v) in [
+            ("num_images", json!(2)),
+            ("num_images", json!(0)),
+            ("num_images", Value::Null),
+            ("batch_size", json!(2)),
+        ] {
+            let mut payload = json!({"prompt": "a red fox", k: v});
+            let err_draft = validate_request_inputs_with_interface(
+                Some(&klein_iface),
+                klein_entry,
+                Some("_/flux.3-klein"),
+                &payload,
+                &[],
+            )
+            .unwrap_err();
+            let err_prep = validate_and_normalize_request_with_interface(
+                Some(&klein_iface),
+                klein_entry,
+                Some("_/flux.3-klein"),
+                &mut payload,
+                &[],
+            )
+            .unwrap_err();
+            assert_eq!((err_draft.code, err_prep.code), ("invalid_request", "invalid_request"));
+            assert!(
+                err_draft.message.contains("outputs a single image")
+                    && err_draft.message.contains(k),
+                "{}",
+                err_draft.message
+            );
+        }
     }
 }

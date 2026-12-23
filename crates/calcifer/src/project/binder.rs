@@ -228,6 +228,18 @@ pub(crate) fn validate_edit_frame_value(call_name: &str, value: &Value) -> Resul
             "{call_name}: `edit_frame` must be an object with numeric `x`, `y`, `w`, and `h` fields."
         )));
     };
+    let mut unexpected: Vec<&str> = obj
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !matches!(*k, "x" | "y" | "w" | "h"))
+        .collect();
+    unexpected.sort_unstable();
+    if !unexpected.is_empty() {
+        return Err(invalid(format!(
+            "{call_name}: `edit_frame` has unexpected field(s) {} (valid fields: x, y, w, h).",
+            unexpected.join(", ")
+        )));
+    }
     let read_num = |key: &str| -> Result<f64, Error> {
         let Some(v) = obj.get(key).and_then(Value::as_f64).filter(|n| n.is_finite()) else {
             return Err(invalid(format!(
@@ -272,15 +284,20 @@ pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
     if call.pickup.is_some() && !declared.fields.iter().any(|field| matches!(field.ty.plain(), Type::Pickup(_))) {
         binder.warn(format!("{}: {} can't pick up from a take, so it renders the whole thing.", call.name, call.tool));
     }
+    let mut unknown_direct: Vec<String> = Vec::new();
     for written in call.fields.keys().filter(|written| {
-        !PLATFORM.contains(&written.as_str()) && written.as_str() != EDIT_FRAME_FIELD
+        let key = written.as_str();
+        let skip_platform = call.own.is_some() && PLATFORM.contains(&key);
+        !skip_platform && !api::calcifer::tool::RUNTIME_ENVELOPE_FIELDS.contains(&key)
     }) {
+        let lower = written.to_ascii_lowercase();
         if let Some(reason) = call
             .callable
             .retired_fields
             .get(written)
+            .or_else(|| call.callable.retired_fields.get(&lower))
             .cloned()
-            .or_else(|| retired_option_reason(call.package, written))
+            .or_else(|| retired_option_reason(call.package, &lower))
         {
             // Existing saved canvas boxes may still have a retired boolean toggle
             // (`keep_unchanged` / `snapback` / `diff_snapback` / `face_identity`) persisted from
@@ -288,18 +305,33 @@ pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
             // but NEVER silently drop retired prompt/schema fields (`instructions`, `summary`,
             // `beats`, `soundscape`, `music`, etc.) — fail loudly instead.
             let is_legacy_toggle = matches!(
-                written.as_str(),
+                lower.as_str(),
                 "keep_unchanged" | "snapback" | "diff_snapback" | "face_identity"
             );
             if call.own.is_none() || !is_legacy_toggle {
                 return Err(Error::new(Kind::Usage, "option_retired", format!("{}: {reason}", call.name))
-                    .remedy(api::calcifer::tool::retired_option_remedy(written)));
+                    .remedy(api::calcifer::tool::retired_option_remedy(&lower)));
             }
             continue;
         }
         if declared.fields.iter().all(|field| field.name != **written) {
-            binder.warn(format!("{}: {} has no input {written}, so Cozy ignored it.", call.name, call.tool));
+            if call.own.is_none() {
+                // Owner decision (2026-12-22 / cr-455 / cl-1453): direct `cozy run` calls fail
+                // fast on undeclared fields instead of silently warning and dropping them.
+                unknown_direct.push(written.clone());
+            } else {
+                binder.warn(format!("{}: {} has no input {written}, so Cozy ignored it.", call.name, call.tool));
+            }
         }
+    }
+    if !unknown_direct.is_empty() {
+        unknown_direct.sort();
+        return Err(crate::runs::bind::refuse_unknown_fields(
+            call.name,
+            None,
+            call.callable,
+            &unknown_direct,
+        ));
     }
     if !binder.malformed_edits.is_empty() {
         let said: Vec<String> = binder.malformed_edits.iter().map(|raw| format!("<{raw}>")).collect();
@@ -738,6 +770,16 @@ impl<'a> Binder<'a> {
             let normalized = validate_edit_frame_value(call.name, value)?;
             self.bound.payload.insert(EDIT_FRAME_FIELD.to_owned(), normalized);
         }
+        if call.own.is_none() {
+            for &env_key in api::calcifer::tool::RUNTIME_ENVELOPE_FIELDS {
+                if env_key != EDIT_FRAME_FIELD
+                    && !self.bound.payload.contains_key(env_key)
+                    && let Some(value) = call.fields.get(env_key)
+                {
+                    self.bound.payload.insert(env_key.to_owned(), value.clone());
+                }
+            }
+        }
         Ok(())
     }
 
@@ -858,6 +900,15 @@ impl<'a> Binder<'a> {
                     if let Some(value) = self.typed(&format!("{at}.{key}"), &pointer(ptr, key), &field.ty, value)? {
                         out.insert(key.clone(), value);
                     }
+                }
+                None if self.call.own.is_none() => {
+                    let valid: Vec<&str> = members.fields.iter().map(|f| f.name.as_str()).collect();
+                    return Err(crate::runs::bind::refuse_nested_unknown_field(
+                        self.call.name,
+                        at,
+                        key,
+                        &valid,
+                    ));
                 }
                 None => self.warn(format!("{}'s {at}: {} has no {key}, so Cozy ignored it.", self.call.name, self.call.tool)),
             }
@@ -1707,6 +1758,24 @@ impl<'a> Binder<'a> {
                 _ => None,
             });
             let Some(kind) = kind else {
+                if self.call.own.is_none() {
+                    if crate::runs::bind::is_disallowed_locator_key(key) {
+                        out.insert(key.clone(), value.clone());
+                        continue;
+                    }
+                    let mut valid: Vec<&str> = vec!["type", "file", "description", "metadata"];
+                    for extra in &extras.fields {
+                        if !valid.contains(&extra.name.as_str()) {
+                            valid.push(extra.name.as_str());
+                        }
+                    }
+                    return Err(crate::runs::bind::refuse_nested_unknown_field(
+                        self.call.name,
+                        at,
+                        key,
+                        &valid,
+                    ));
+                }
                 self.warn(format!("{}'s {at}: {} takes no file called {key} with it, so Cozy ignored it.", self.call.name, self.call.tool));
                 continue;
             };
@@ -1729,6 +1798,15 @@ impl<'a> Binder<'a> {
         let out_frame = written.get("out_frame").and_then(Value::as_u64).and_then(|frame| u32::try_from(frame).ok());
         let (Some(take), Some(out_frame)) = (written.get("take"), out_frame) else { return Err(malformed()) };
         for key in written.keys().filter(|key| !members.fields.iter().any(|member| member.name == **key)) {
+            if self.call.own.is_none() {
+                let valid: Vec<&str> = members.fields.iter().map(|f| f.name.as_str()).collect();
+                return Err(crate::runs::bind::refuse_nested_unknown_field(
+                    self.call.name,
+                    at,
+                    key,
+                    &valid,
+                ));
+            }
             self.warn(format!("{}'s {at}: {} has no {key}, so Cozy ignored it.", self.call.name, self.call.tool));
         }
         self.pickup(field, ptr, members, take, out_frame)
@@ -4761,5 +4839,88 @@ mod tests {
             .expect_err("retired prompt/multi-beat field must fail loudly even on project box");
             assert_eq!(err.code, "option_retired", "{tool}.{retired}: {err:?}");
         }
+    }
+
+    #[test]
+    fn direct_project_run_fails_fast_on_unknown_fields_and_preserves_runtime_envelope() {
+        // Owner decision (2026-12-22) / cr-455 / cl-1453: every real `cozy run` binds through a
+        // project (`own: None`); undeclared top-level and nested fields MUST fail fast instead of
+        // being silently stripped with a warning, while runtime envelope fields pass cleanly.
+        let dir = tempfile::tempdir().unwrap();
+        let lock = Lock::default();
+        let doc = Doc::of(&Folder::at(dir.path()), &Written { head: vec![], boxes: vec![] }, &lock).unwrap();
+        let stand = vec![];
+        let gone = BTreeSet::new();
+        let klein_iface = api::builtins::find("flux-3-klein").unwrap().interface();
+        let klein_gen = klein_iface.callables.iter().find(|c| c.name == "generate").unwrap();
+
+        for (payload, needle) in [
+            (json!({"prompt": "a red fox", "num_images": 2}), "outputs a single image"),
+            (json!({"prompt": "a red fox", "batch_size": 2}), "outputs a single image"),
+            (json!({"prompt": "a red fox", "fps": 24}), "fps"),
+            (
+                json!({"prompt": "a red fox", "regions": [{"box": [0, 0, 1, 1], "prompt": "sky", "bogus": 1}]}),
+                "regions.0.bogus",
+            ),
+        ] {
+            let fields: Map<String, Value> = serde_json::from_value(payload).unwrap();
+            let err = bind(&Call {
+                name: "_/flux.3-klein/generate",
+                tool: "_/flux.3-klein/generate",
+                package: "_/flux.3-klein",
+                title: "FLUX.3 Klein",
+                callable: klein_gen,
+                fields: &fields,
+                reserved: &[],
+                doc: &doc,
+                own: None,
+                lock: &lock,
+                stand: &stand,
+                gone: &gone,
+                pickup: None,
+                inline: &[],
+                enhanced: None,
+            })
+            .unwrap_err();
+            assert_eq!(err.kind, Kind::Validation);
+            assert_eq!(err.code, "request_payload_invalid");
+            assert!(err.message.contains(needle), "expected {needle} in {}", err.message);
+        }
+
+        // Valid runtime envelope fields (`profile`, `lora_mode`, `attention_backend`, `edit_frame`)
+        // pass through `own: None` cleanly without emitting unknown-input warnings.
+        let ok_fields: Map<String, Value> = serde_json::from_value(json!({
+            "prompt": "a red fox",
+            "seed": 0,
+            "profile": "fast",
+            "lora_mode": "bake",
+            "attention_backend": "cudnn",
+            "edit_frame": {"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0}
+        }))
+        .unwrap();
+        let bound = bind(&Call {
+            name: "_/flux.3-klein/generate",
+            tool: "_/flux.3-klein/generate",
+            package: "_/flux.3-klein",
+            title: "FLUX.3 Klein",
+            callable: klein_gen,
+            fields: &ok_fields,
+            reserved: &[],
+            doc: &doc,
+            own: None,
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            enhanced: None,
+        })
+        .unwrap();
+        assert!(bound.warnings.is_empty(), "unexpected warnings: {:?}", bound.warnings);
+        assert_eq!(bound.payload["seed"], json!(0));
+        assert_eq!(bound.payload["profile"], json!("fast"));
+        assert_eq!(bound.payload["lora_mode"], json!("bake"));
+        assert_eq!(bound.payload["attention_backend"], json!("cudnn"));
+        assert_eq!(bound.payload["edit_frame"], json!({"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0}));
     }
 }

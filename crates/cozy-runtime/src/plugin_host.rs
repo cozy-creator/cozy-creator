@@ -1302,23 +1302,37 @@ impl PluginHost {
         } else {
             effective_entrypoint
         };
-        if let Some(ep_fields) = pkg
+        let ep_fields = pkg
             .wire_fields_for_entrypoint(ep_lookup)
             .or_else(|| spec.entrypoint(ep_lookup).map(|ep| ep.fields))
             .or_else(|| {
                 pkg.companion_specs
                     .iter()
                     .find_map(|cs| cs.entrypoint(ep_lookup).map(|ep| ep.fields))
-            })
-        {
-            for &env_field in &["edit_frame", "lora_mode", "face_identity"] {
-                if ep_fields
+            });
+        let ep_declares = |name: &str| {
+            ep_fields.is_some_and(|fields| {
+                fields
                     .iter()
-                    .any(|f| f.name == env_field || f.aliases.contains(&env_field))
-                {
-                    consumed_host_fields.push(env_field);
-                }
+                    .any(|f| f.name == name || f.aliases.contains(&name))
+            })
+        };
+        // Owner decision (2026-12-22 / cr-455): refuse retired universal/package fields loudly
+        // before any host-envelope stripping, and validate host-consumed `lora_mode`.
+        for (key, value) in obj {
+            let lower = key.to_ascii_lowercase();
+            if !ep_declares(key)
+                && let Some(reason) = api::calcifer::tool::retired_option_reason(spec.id, &lower)
+            {
+                let remedy = api::calcifer::tool::retired_option_remedy(&lower);
+                return Err(format!("option_retired: {reason} {remedy}"));
             }
+            if key == "lora_mode" && !ep_declares("lora_mode") && !value.is_null() {
+                api::calcifer::tool::validate_lora_mode_value(value)?;
+            }
+        }
+        if ep_declares("lora_mode") {
+            consumed_host_fields.push("lora_mode");
         }
         let (mut sanitized, mut adjustments) = strip_unconsumed_host_fields_with_adjustments(
             &normalized,
@@ -1330,6 +1344,11 @@ impl PluginHost {
             map.remove("profile");
             map.remove("attention_backend");
             map.remove("attention_kernel");
+            // Strip an explicitly-null `edit_frame` when the entrypoint does not declare it, while
+            // letting any non-null undeclared `edit_frame` reach strict schema validation and fail fast.
+            if !ep_declares("edit_frame") && map.get("edit_frame").is_some_and(Value::is_null) {
+                map.remove("edit_frame");
+            }
         }
 
         let prepare_meta = PluginPrepareMeta {
@@ -2891,5 +2910,98 @@ mod tests {
         assert_eq!((geom.width, geom.height), (512, 512));
         assert_eq!(geom.reference_tokens, 16_384);
         assert_eq!(call.hints.staged_media.len(), 1);
+    }
+
+    #[test]
+    fn prepare_request_enforces_strict_host_envelope_and_refuses_unknown_and_retired_fields() {
+        // Owner decision (2026-12-22) / cr-455 / cl-1453: `PluginHost::prepare_request` handles
+        // only genuine runtime envelope keys (`profile`, `attention_backend`, `attention_kernel`,
+        // `lora_mode`) and refuses retired fields (`face_identity`), invalid envelope values,
+        // undeclared non-null `edit_frame`, and arbitrary unknown model fields loudly.
+        let host = PluginHost::default_builtin();
+        let klein_meta = HostPrepareMeta {
+            application: "flux_3_klein:app",
+            variant_name: "flux3-klein-9b-base",
+            block_count: 28,
+            residency_mode: None,
+            output_schema: Some(&OutputSchema::Single("image".into())),
+            encode_only: false,
+        };
+
+        // 1. Retired `face_identity` is NOT silently stripped — fails loudly with `option_retired`.
+        let err_face = host
+            .prepare_request(
+                "flux3-klein",
+                "generate",
+                &json!({"prompt": "portrait", "face_identity": "refine"}),
+                &klein_meta,
+            )
+            .err()
+            .expect("face_identity must fail loudly");
+        assert!(err_face.contains("option_retired"), "got: {err_face}");
+
+        // 2. Arbitrary unknown keys (`fps`, `bogus_key`), unsupported `num_images=2`, invalid
+        //    `lora_mode`, invalid `profile`, retired `attention_backend`, and non-null undeclared
+        //    `edit_frame` all fail fast.
+        for bad in [
+            json!({"prompt": "fox", "fps": 24}),
+            json!({"prompt": "fox", "bogus_key": "x"}),
+            json!({"prompt": "fox", "num_images": 2}),
+            json!({"prompt": "fox", "lora_mode": "invalid"}),
+            json!({"prompt": "fox", "profile": "bogus"}),
+            json!({"prompt": "fox", "attention_backend": "flash-attn3-fp8"}),
+            json!({"prompt": "fox", "edit_frame": {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}}),
+        ] {
+            assert!(
+                host.prepare_request("flux3-klein", "generate", &bad, &klein_meta)
+                    .is_err(),
+                "expected fail-fast refusal for payload={bad}"
+            );
+        }
+
+        // 3. Genuine host envelope keys (`profile`, `attention_backend`, `lora_mode`) and null
+        //    `edit_frame` pass cleanly on `flux3-klein/generate`.
+        let ok = host
+            .prepare_request(
+                "flux3-klein",
+                "generate",
+                &json!({
+                    "prompt": "a red fox",
+                    "seed": 0,
+                    "profile": "fast",
+                    "attention_backend": "flash-attention",
+                    "lora_mode": "bake",
+                    "edit_frame": null
+                }),
+                &klein_meta,
+            )
+            .expect("valid host envelope must pass");
+        assert_eq!(ok.profile, strassen::adapter::InferenceProfile::Fast);
+        assert_eq!(
+            ok.attention_backend,
+            Some(strassen::adapter::AttentionBackend::FlashAttention)
+        );
+
+        // 4. Declared `edit_frame` on edit-capable `qwen-image-2/generate` still passes cleanly.
+        let qwen_meta = HostPrepareMeta {
+            application: "qwen_image_2:app",
+            variant_name: "qwen-image-2.1",
+            block_count: 60,
+            residency_mode: None,
+            output_schema: Some(&OutputSchema::Single("image".into())),
+            encode_only: false,
+        };
+        host.prepare_request(
+            "qwen-image-2",
+            "generate",
+            &json!({
+                "prompt": "extend sky",
+                "edit_frame": {"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0},
+                "profile": "quality",
+                "lora_mode": "per_step"
+            }),
+            &qwen_meta,
+        )
+        .expect("declared edit_frame on qwen-image-2 must pass");
     }
 }

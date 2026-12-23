@@ -26,16 +26,18 @@ use crate::warm_cache::SharedFlux2VaeCache;
 // Host Envelope & Engine System Fields
 // ============================================================================
 
-/// Host-injected attention-kernel pin fields (`ExecutorSession::apply_attention_kernel_pin`) and
-/// Engine `SYSTEM_FIELDS` (`crates/engine/src/runs/inputs.rs`) that the host or Engine may forward
-/// alongside any callable's request payload.
+/// Genuine host-consumed envelope fields (`ExecutorSession::apply_attention_kernel_pin` and
+/// `lora_mode`) that the host or Engine may forward alongside any callable's request payload.
+///
+/// Owner decision (2026-12-22 / `cr-455` / `cl-1453`): retired options (such as `face_identity`),
+/// model-specific fields not declared by an entrypoint (such as non-null `edit_frame` on a
+/// non-edit entrypoint), and arbitrary unknown keys are NEVER silently stripped here — they must
+/// fail fast with explicit refusals.
 pub const HOST_ENVELOPE_FIELDS: &[&str] = &[
     "profile",
     "attention_backend",
     "attention_kernel",
     "lora_mode",
-    "edit_frame",
-    "face_identity",
 ];
 
 /// Return a shallow copy of `payload` with unconsumed [`HOST_ENVELOPE_FIELDS`] stripped while

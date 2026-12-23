@@ -2,10 +2,11 @@
 //! model choices and a conversion's destination.
 //!
 //! Typing is the interface's, never how a token looks: `steps=20` is an int because `steps` is
-//! declared int. Types and required fields are strict, and every problem is named in one refusal.
-//! An undeclared field, at any depth, is dropped with one warning and never refuses a run. A value
-//! over a limit is no refusal either (Paul, 11-03): Runtime clamps a number and cuts text and lists,
-//! each with an adjustment row, and a list of files is cut here, before its files go.
+//! declared int. Types, required fields, declared ranges, and field allowlists are strict: any
+//! undeclared field at top level or inside nested objects fails fast with `request_payload_invalid`
+//! before weight resolution or GPU dispatch (`Owner decision 2026-12-22 / cr-455 / cl-1453`,
+//! superseding `xs-078` silent drop). Retired fields fail loudly first with `option_retired`.
+//! File-list limits (`cut_file_lists` / `cut_assets`) still apply to attached files before transfer.
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
@@ -333,10 +334,15 @@ pub(crate) async fn bind(
         return Err(usage("reference_unbound", "A run's own named references require a project.")
             .remedy("Run from a project or send a structured prompt containing its references."));
     }
-    let mut ignored = validate(target, release, callable, &mut binder.document)?;
+    let dropped_choices = std::mem::take(&mut binder.choices.dropped);
+    let ignored = validate_with_dropped(
+        target,
+        release,
+        callable,
+        &mut binder.document,
+        &dropped_choices,
+    )?;
     validate_staged_files(callable, &binder.document, &files)?;
-    ignored.extend(std::mem::take(&mut binder.choices.dropped));
-    ignored.sort();
     let replaced = std::mem::take(&mut binder.choices.replaced);
     binder.notes.extend(replaced.into_iter().map(|message| Note { level: api::calcifer::NoteLevel::Warning, message }));
     Ok(Bound {
@@ -1846,7 +1852,7 @@ pub(super) fn scalar(ty: &Type, raw: &str) -> Option<Value> {
             // A branch with an unambiguous JSON spelling wins over a text branch.
             if let Ok(parsed) = serde_json::from_str::<Value>(raw)
                 && !parsed.is_string()
-                && scalars().any(|b| check(b, &mut parsed.clone(), "", &mut vec![]).is_empty())
+                && scalars().any(|b| check(b, &mut parsed.clone(), "").is_empty())
             {
                 return Some(match parsed {
                     Value::Number(_) => scalars()
@@ -1858,7 +1864,7 @@ pub(super) fn scalar(ty: &Type, raw: &str) -> Option<Value> {
             // `True` for a bool|null, `20.0` for an int|null: text is text wherever a text branch takes it.
             scalars()
                 .filter(|b| text(b) || matches!(b, Type::Literal(_)))
-                .find_map(|b| scalar(b, raw).filter(|v| check(b, &mut v.clone(), "", &mut vec![]).is_empty()))
+                .find_map(|b| scalar(b, raw).filter(|v| check(b, &mut v.clone(), "").is_empty()))
                 .or_else(|| scalars().find_map(|b| scalar(b, raw)))
         }
         Type::List(_) | Type::Map(_) | Type::Struct(_) | Type::Asset(_) | Type::Media { .. } | Type::Pickup(_) | Type::Model => None,
@@ -1942,18 +1948,129 @@ fn document_has_edit_role(document: &Map<String, Value>) -> bool {
     false
 }
 
-/// Validates the payload against the request, dropping undeclared fields at any depth. Answers
-/// the dropped paths; refuses with each problem at its path (five, then how many more), the
-/// release it was checked against, and the dropped paths as a warning.
+fn describe_next_command(target: &str, release: Option<&str>) -> String {
+    match release {
+        Some(release) => format!("cozy run {target}@{release} --describe"),
+        None => format!("cozy run {target} --describe"),
+    }
+}
+
+fn format_unknown_top_level_problems(
+    target: &str,
+    callable: &Callable,
+    unknown: &[String],
+) -> Vec<String> {
+    let single_image = api::calcifer::tool::is_single_image_result(&callable.result);
+    let mut lines = Vec::new();
+    let mut other = Vec::new();
+    for name in unknown {
+        if single_image && matches!(name.as_str(), "num_images" | "batch_size") {
+            lines.push(format!(
+                "unexpected field `{name}`: {target} outputs a single image and does not accept `{name}` (invoke the operation once per image instead)"
+            ));
+        } else {
+            other.push(name.as_str());
+        }
+    }
+    if !other.is_empty() {
+        let valid: Vec<&str> = callable
+            .request
+            .fields
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        let unexpected = if other.len() == 1 {
+            format!("unexpected field `{}`", other[0])
+        } else {
+            format!(
+                "unexpected fields: {}",
+                other
+                    .iter()
+                    .map(|k| format!("`{k}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        let suffix = if valid.is_empty() {
+            format!(" ({target} accepts no request fields)")
+        } else {
+            format!(" (valid fields: {})", valid.join(", "))
+        };
+        lines.push(format!("{unexpected}{suffix}"));
+    }
+    lines
+}
+
+/// Fail-fast refusal for undeclared top-level fields (`Owner decision 2026-12-22 / cr-455 / cl-1453`).
+pub(crate) fn refuse_unknown_fields(
+    target: &str,
+    release: Option<&str>,
+    callable: &Callable,
+    unknown: &[String],
+) -> Error {
+    let package = target
+        .rsplit_once('/')
+        .map_or(target, |(package, _)| package);
+    let problems = format_unknown_top_level_problems(target, callable, unknown);
+    let mut lines = vec![match release {
+        Some(release) => {
+            format!("{target} can't take these inputs (checked against {package} {release}):")
+        }
+        None => format!("{target} can't take these inputs:"),
+    }];
+    lines.extend(problems.iter().take(5).map(|p| format!("  {p}")));
+    if problems.len() > 5 {
+        lines.push(format!("  and {} more", problems.len() - 5));
+    }
+    invalid("request_payload_invalid", lines.join("\n"))
+        .next(describe_next_command(target, release))
+}
+
+/// Fail-fast refusal for an undeclared field inside a nested object (`Owner decision 2026-12-22 / cr-455`).
+pub(crate) fn refuse_nested_unknown_field(
+    target: &str,
+    path: &str,
+    key: &str,
+    valid_fields: &[&str],
+) -> Error {
+    let detail = if valid_fields.is_empty() {
+        format!("{path}.{key}: unexpected field")
+    } else {
+        format!(
+            "{path}.{key}: unexpected field (valid fields: {})",
+            valid_fields.join(", ")
+        )
+    };
+    invalid(
+        "request_payload_invalid",
+        format!("{target} can't take these inputs:\n  {detail}"),
+    )
+    .next(describe_next_command(target, None))
+}
+
+/// Validates the payload strictly against the request schema (`Owner decision 2026-12-22 / cr-455 /
+/// cl-1453`). Refuses retired fields first (`option_retired`), validates documented host/runtime
+/// envelope controls, and fails fast with `request_payload_invalid` on any undeclared field at
+/// top level or inside nested objects, missing required field, or invalid type/range.
 fn validate(
     target: &str,
     release: Option<&str>,
     callable: &Callable,
     document: &mut Map<String, Value>,
 ) -> Result<Vec<String>, Error> {
-    let mut ignored = Vec::new();
+    validate_with_dropped(target, release, callable, document, &[])
+}
+
+fn validate_with_dropped(
+    target: &str,
+    release: Option<&str>,
+    callable: &Callable,
+    document: &mut Map<String, Value>,
+    extra_unknown: &[String],
+) -> Result<Vec<String>, Error> {
     let mut problems = Vec::new();
     let mut missing = Vec::new();
+    let mut unknown_top = Vec::new();
     let package = target
         .rsplit_once('/')
         .map_or(target, |(package, _)| package);
@@ -1966,41 +2083,52 @@ fn validate(
         .remedy(api::calcifer::tool::INSTRUCTION_EDIT_UNSUPPORTED_REMEDY));
     }
     for name in document.keys() {
+        let lower = name.to_ascii_lowercase();
         if let Some(reason) = callable
             .retired_fields
             .get(name)
+            .or_else(|| callable.retired_fields.get(&lower))
             .cloned()
-            .or_else(|| crate::project::binder::retired_option_reason(package, name))
+            .or_else(|| crate::project::binder::retired_option_reason(package, &lower))
         {
             return Err(
                 Error::new(Kind::Usage, "option_retired", format!("{target}: {reason}"))
-                    .remedy(api::calcifer::tool::retired_option_remedy(name)),
+                    .remedy(api::calcifer::tool::retired_option_remedy(&lower)),
             );
         }
     }
-    document.retain(|name, value| {
+    for (name, value) in document.iter_mut() {
         if callable.field(name).is_some() {
-            return true;
+            continue;
         }
-        if name == LORA_MODE {
-            if !matches!(value.as_str(), Some("bake" | "per_step")) {
-                problems.push(format!("{LORA_MODE} must be \"bake\" or \"per_step\""));
+        match name.as_str() {
+            LORA_MODE => {
+                if let Err(msg) = api::calcifer::tool::validate_lora_mode_value(value) {
+                    problems.push(msg);
+                }
             }
-            return true;
+            crate::project::binder::EDIT_FRAME_FIELD => {
+                if !value.is_null() {
+                    match crate::project::binder::validate_edit_frame_value(target, value) {
+                        Ok(normalized) => *value = normalized,
+                        Err(err) => problems.push(err.message.clone()),
+                    }
+                }
+            }
+            "profile" => {
+                if let Err(msg) = api::calcifer::tool::validate_profile_value(value) {
+                    problems.push(msg);
+                }
+            }
+            "attention_backend" | "attention_kernel" => {
+                if let Err(msg) = api::calcifer::tool::validate_attention_backend_value(name, value)
+                {
+                    problems.push(msg);
+                }
+            }
+            _ => unknown_top.push(name.clone()),
         }
-        if name == crate::project::binder::EDIT_FRAME_FIELD {
-            if value.is_null() {
-                return true;
-            }
-            match crate::project::binder::validate_edit_frame_value(target, value) {
-                Ok(normalized) => *value = normalized,
-                Err(err) => problems.push(err.message.clone()),
-            }
-            return true;
-        }
-        ignored.push(name.clone());
-        false
-    });
+    }
     for field in &callable.request.fields {
         match document.get_mut(&field.name) {
             None if field.wire == Wire::Required => missing.push(describe::signature(field)),
@@ -2011,10 +2139,12 @@ fn validate(
                     problems.push(format!("{err}."));
                 }
             }
-            Some(value) => problems.extend(check_field(field, value, &field.name, &mut ignored)),
+            Some(value) => problems.extend(check_field(field, value, &field.name)),
         }
     }
     if problems.is_empty()
+        && unknown_top.is_empty()
+        && extra_unknown.is_empty()
         && let Some(value) = document.get_mut(crate::project::binder::EDIT_FRAME_FIELD)
         && !value.is_null()
     {
@@ -2023,7 +2153,16 @@ fn validate(
             Err(err) => problems.push(err.message.clone()),
         }
     }
-    ignored.sort();
+    unknown_top.sort();
+    problems.extend(format_unknown_top_level_problems(target, callable, &unknown_top));
+    if !extra_unknown.is_empty() {
+        let mut extras: Vec<&str> = extra_unknown.iter().map(String::as_str).collect();
+        extras.sort_unstable();
+        extras.dedup();
+        for path in extras {
+            problems.push(format!("unexpected field `{path}`"));
+        }
+    }
     if !missing.is_empty() {
         problems.insert(
             0,
@@ -2031,7 +2170,7 @@ fn validate(
         );
     }
     if problems.is_empty() {
-        return Ok(ignored);
+        return Ok(Vec::new());
     }
     let mut lines = vec![match release {
         Some(release) => {
@@ -2048,13 +2187,36 @@ fn validate(
     if problems.len() > 5 {
         lines.push(format!("  and {} more", problems.len() - 5));
     }
-    lines.extend(ignored_warning(target, &ignored).map(|w| format!("warning: {w}")));
     let refusal = invalid("request_payload_invalid", lines.join("\n"));
-    Err(match release {
-        Some(release) => refusal.next(format!("cozy run {target}@{release} --describe")),
-        None => refusal,
-    })
+    Err(refusal.next(describe_next_command(target, release)))
 }
+
+/// Standard metadata keys permitted inside a `Type::Media` wire object beside its declared `extras`.
+const MEDIA_OBJECT_KEYS: &[&str] = &["type", "file", "description", "metadata"];
+
+/// Standard keys permitted inside a `Type::Prompt` object.
+const PROMPT_OBJECT_KEYS: &[&str] = &["text", "references"];
+
+/// Standard keys permitted inside a `Type::Prompt` reference item object (matching
+/// `cozy-plugin-spec::PromptInput` and `engine::runs::inputs`).
+const PROMPT_REF_KEYS: &[&str] = &[
+    "key",
+    "name",
+    "id",
+    "label",
+    "type",
+    "kind",
+    "file",
+    "image",
+    "media",
+    "asset",
+    "ref",
+    "description",
+    "role",
+    "box",
+    "asset_type",
+    "metadata",
+];
 
 /// Disallowed inline / raw-path locator keys that must never smuggle unstaged paths or payloads
 /// inside `Media` or `Prompt` reference objects (mirrors `engine::runs::inputs`).
@@ -2070,6 +2232,10 @@ const DISALLOWED_LOCATOR_KEYS: &[&str] = &[
     "sha256",
     "digest",
 ];
+
+pub(crate) fn is_disallowed_locator_key(key: &str) -> bool {
+    DISALLOWED_LOCATOR_KEYS.contains(&key)
+}
 
 /// Validates every file-typed position in `document` (including structured `Prompt` references)
 /// against the run's attached `files` at submit time, before placement (`cl-1421`).
@@ -2362,13 +2528,8 @@ fn ignored_warning(target: &str, ignored: &[String]) -> Option<String> {
     })
 }
 
-fn check_field(
-    field: &Field,
-    value: &mut Value,
-    path: &str,
-    ignored: &mut Vec<String>,
-) -> Vec<String> {
-    let problems = check(&field.ty, value, path, ignored);
+fn check_field(field: &Field, value: &mut Value, path: &str) -> Vec<String> {
+    let problems = check(&field.ty, value, path);
     match problems.is_empty() {
         true => bounds(&field.constraints, value, path)
             .err()
@@ -2380,9 +2541,9 @@ fn check_field(
 
 /// Checks `value` against `ty`: each problem at its path, every failing item and member. A union
 /// no branch takes answers for its closest branch, the one the value's shape is (then the one
-/// with fewest problems), never just that it matched none. Undeclared struct members are
-/// dropped into `ignored`.
-fn check(ty: &Type, value: &mut Value, path: &str, ignored: &mut Vec<String>) -> Vec<String> {
+/// with fewest problems), never just that it matched none. Any undeclared nested field is reported
+/// as a validation problem (`Owner decision 2026-12-22 / cr-455`).
+fn check(ty: &Type, value: &mut Value, path: &str) -> Vec<String> {
     if let Some(spelled) = respelled(ty, value) {
         *value = spelled;
     }
@@ -2401,41 +2562,151 @@ fn check(ty: &Type, value: &mut Value, path: &str, ignored: &mut Vec<String>) ->
         (Type::Seed, Value::Number(n)) if n.is_u64() => vec![],
         // Structured prompts can also arrive directly, bypassing the project's mention binder.
         (Type::Prompt(spec), Value::Object(prompt)) => {
-            let refs: Vec<_> = match prompt.get("references") {
+            let mut problems = Vec::new();
+            let mut unknown_keys: Vec<&str> = prompt
+                .keys()
+                .map(String::as_str)
+                .filter(|k| !PROMPT_OBJECT_KEYS.contains(k))
+                .collect();
+            unknown_keys.sort_unstable();
+            for key in unknown_keys {
+                problems.push(format!(
+                    "{path}.{key}: unexpected field (valid fields: {})",
+                    PROMPT_OBJECT_KEYS.join(", ")
+                ));
+            }
+            if let Some(text) = prompt.get("text")
+                && !text.is_null()
+                && !text.is_string()
+            {
+                problems.push(format!("{path}.text must be a string."));
+            }
+            let refs: Vec<(String, &Value)> = match prompt.get("references") {
                 None | Some(Value::Null) => Vec::new(),
-                Some(Value::Array(items)) => items.iter().collect(),
-                Some(Value::Object(items)) => items.values().collect(),
-                _ => return vec![format!("{path}.references must be a list or a map of attachments.")],
+                Some(Value::Array(items)) => items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, item)| (format!("{path}.references.{i}"), item))
+                    .collect(),
+                Some(Value::Object(items)) => items
+                    .iter()
+                    .map(|(k, item)| (format!("{path}.references.{k}"), item))
+                    .collect(),
+                _ => {
+                    problems.push(format!(
+                        "{path}.references must be a list or a map of attachments."
+                    ));
+                    return problems;
+                }
             };
             if let Some(max) = spec.max && refs.len() > max {
-                return vec![format!("{path} takes at most {max} references, got {}.", refs.len())];
+                problems.push(format!("{path} takes at most {max} references, got {}.", refs.len()));
             }
             let mut matching_media = 0usize;
-            for item in refs {
+            for (ref_path, item) in refs {
                 if item.is_null() {
                     continue;
                 }
+                if let Some(ref_obj) = item.as_object() {
+                    let mut unknown_ref: Vec<&str> = ref_obj
+                        .keys()
+                        .map(String::as_str)
+                        .filter(|k| {
+                            !PROMPT_REF_KEYS.contains(k) && !DISALLOWED_LOCATOR_KEYS.contains(k)
+                        })
+                        .collect();
+                    unknown_ref.sort_unstable();
+                    for key in unknown_ref {
+                        problems.push(format!(
+                            "{ref_path}.{key}: unexpected field in prompt reference"
+                        ));
+                    }
+                }
                 let kind = item.get("type").and_then(Value::as_str).unwrap_or("image");
                 if !spec.kinds().iter().any(|t| t == kind || (t == "file" && MEDIA.contains(&kind))) {
-                    return vec![format!("{path} does not accept {kind} references.")];
+                    problems.push(format!("{path} does not accept {kind} references."));
+                    continue;
                 }
                 if !kind.eq_ignore_ascii_case("text") {
                     matching_media += 1;
                 }
             }
             if let Some(err) = spec.min_references_error(path, matching_media) {
-                return vec![format!("{err}.")];
+                problems.push(format!("{err}."));
             }
-            vec![]
+            problems
         }
         (Type::Prompt(spec), Value::String(_)) => {
             spec.min_references_error(path, 0)
                 .map(|err| vec![format!("{err}.")])
                 .unwrap_or_default()
         }
-        (Type::Media { .. } | Type::Pickup(_), Value::Object(_)) => vec![],
+        (Type::Media { extras, .. }, Value::Object(object)) => {
+            let mut problems = Vec::new();
+            let mut valid: Vec<&str> = MEDIA_OBJECT_KEYS.to_vec();
+            for field in &extras.fields {
+                if !valid.contains(&field.name.as_str()) {
+                    valid.push(field.name.as_str());
+                }
+            }
+            let mut unknown: Vec<&str> = object
+                .keys()
+                .map(String::as_str)
+                .filter(|k| !valid.contains(k) && !DISALLOWED_LOCATOR_KEYS.contains(k))
+                .collect();
+            unknown.sort_unstable();
+            for key in unknown {
+                problems.push(format!(
+                    "{path}.{key}: unexpected field (valid fields: {})",
+                    valid.join(", ")
+                ));
+            }
+            for field in &extras.fields {
+                if let Some(v) = object.get_mut(&field.name) {
+                    problems.extend(check_field(field, v, &format!("{path}.{}", field.name)));
+                }
+            }
+            problems
+        }
+        (Type::Pickup(members), Value::Object(object)) => {
+            let mut problems = Vec::new();
+            let valid: Vec<&str> = members.fields.iter().map(|f| f.name.as_str()).collect();
+            let mut unknown: Vec<&str> = object
+                .keys()
+                .map(String::as_str)
+                .filter(|k| !valid.contains(k))
+                .collect();
+            unknown.sort_unstable();
+            for key in unknown {
+                problems.push(format!(
+                    "{path}.{key}: unexpected field (valid fields: {})",
+                    valid.join(", ")
+                ));
+            }
+            for field in &members.fields {
+                if let Some(v) = object.get_mut(&field.name) {
+                    problems.extend(check_field(field, v, &format!("{path}.{}", field.name)));
+                }
+            }
+            problems
+        }
         // A prompt where only words go: the Runtime takes its text and leaves its files out, saying so (cl-944).
-        (Type::Str, Value::Object(prompt)) if prompt.get("text").is_some_and(Value::is_string) => vec![],
+        (Type::Str, Value::Object(prompt)) if prompt.get("text").is_some_and(Value::is_string) => {
+            let mut problems = Vec::new();
+            let mut unknown: Vec<&str> = prompt
+                .keys()
+                .map(String::as_str)
+                .filter(|k| !PROMPT_OBJECT_KEYS.contains(k))
+                .collect();
+            unknown.sort_unstable();
+            for key in unknown {
+                problems.push(format!(
+                    "{path}.{key}: unexpected field (valid fields: {})",
+                    PROMPT_OBJECT_KEYS.join(", ")
+                ));
+            }
+            problems
+        }
         (Type::Literal(members), value)
             if members.iter().any(|m| same(m, value))
                 || numbers(members, value)
@@ -2460,7 +2731,7 @@ fn check(ty: &Type, value: &mut Value, path: &str, ignored: &mut Vec<String>) ->
             },
             value,
         ) => {
-            let mut closest: Option<(u8, Vec<String>, Vec<String>)> = None;
+            let mut closest: Option<(u8, Vec<String>)> = None;
             // The branch of the value's own kind first: 20 for str|int stays a number.
             let mut branches: Vec<&Type> = branches.iter().collect();
             branches.sort_by_key(|branch| std::cmp::Reverse(shape(branch, value)));
@@ -2474,26 +2745,22 @@ fn check(ty: &Type, value: &mut Value, path: &str, ignored: &mut Vec<String>) ->
                     }
                     _ => branch.clone(),
                 };
-                let (mut tried, mut dropped) = (value.clone(), Vec::new());
-                let problems = check(&branch, &mut tried, path, &mut dropped);
+                let mut tried = value.clone();
+                let problems = check(&branch, &mut tried, path);
                 if problems.is_empty() {
                     *value = tried;
-                    ignored.extend(dropped);
                     return vec![];
                 }
                 let shape = shape(&branch, value);
-                let closer = closest.as_ref().is_none_or(|(best, kept, _)| {
+                let closer = closest.as_ref().is_none_or(|(best, kept)| {
                     shape > *best || shape == *best && problems.len() < kept.len()
                 });
                 if shape > 0 && closer {
-                    closest = Some((shape, problems, dropped));
+                    closest = Some((shape, problems));
                 }
             }
             match closest {
-                Some((_, problems, dropped)) => {
-                    ignored.extend(dropped);
-                    problems
-                }
+                Some((_, problems)) => problems,
                 None => vec![format!(
                     "{path}: {} is not {}",
                     shown(value),
@@ -2504,14 +2771,14 @@ fn check(ty: &Type, value: &mut Value, path: &str, ignored: &mut Vec<String>) ->
         (Type::List(item), Value::Array(values)) => {
             let mut problems = vec![];
             for (i, value) in values.iter_mut().enumerate() {
-                problems.extend(check(item, value, &format!("{path}[{i}]"), ignored));
+                problems.extend(check(item, value, &format!("{path}[{i}]")));
             }
             problems
         }
         (Type::Map(item), Value::Object(values)) => {
             let mut problems = vec![];
             for (key, value) in values.iter_mut() {
-                problems.extend(check(item, value, &format!("{path}.{key}"), ignored));
+                problems.extend(check(item, value, &format!("{path}.{key}")));
             }
             problems
         }
@@ -2522,22 +2789,35 @@ fn check(ty: &Type, value: &mut Value, path: &str, ignored: &mut Vec<String>) ->
             {
                 return vec![format!("{path} has an absent or other {tag}")];
             }
-            object.retain(|name, _| {
-                let keep = s.fields.iter().any(|f| &f.name == name)
-                    || s.tag_field.as_deref() == Some(name);
-                if !keep {
-                    ignored.push(format!("{path}.{name}"));
-                }
-                keep
-            });
             let mut problems = vec![];
+            let mut allowed: Vec<&str> = s.fields.iter().map(|f| f.name.as_str()).collect();
+            if let Some(tag) = s.tag_field.as_deref()
+                && !allowed.contains(&tag)
+            {
+                allowed.push(tag);
+            }
+            let mut unknown: Vec<&str> = object
+                .keys()
+                .map(String::as_str)
+                .filter(|name| !allowed.contains(name))
+                .collect();
+            unknown.sort_unstable();
+            for name in unknown {
+                if allowed.is_empty() {
+                    problems.push(format!("{path}.{name}: unexpected field"));
+                } else {
+                    problems.push(format!(
+                        "{path}.{name}: unexpected field (valid fields: {})",
+                        allowed.join(", ")
+                    ));
+                }
+            }
             for field in &s.fields {
                 match object.get_mut(&field.name) {
                     Some(value) => problems.extend(check_field(
                         field,
                         value,
                         &format!("{path}.{}", field.name),
-                        ignored,
                     )),
                     None if field.wire == Wire::Required => {
                         problems.push(format!("{path} is missing {}, which is required", field.name));
@@ -2602,8 +2882,38 @@ fn shown(value: &Value) -> String {
     }
 }
 
-/// What no value here can make good: too few. Over a limit goes on to Runtime, which clamps it.
+/// Enforces declared minimum-length and numeric range constraints strictly (`Owner decision
+/// 2026-12-22 / cr-455`) before weight resolution or GPU dispatch.
 fn bounds(c: &Constraints, value: &Value, path: &str) -> Result<(), String> {
+    if let Value::Number(n) = value {
+        let Some(v) = n.as_f64() else {
+            return Ok(());
+        };
+        if !v.is_finite() {
+            return Err(format!("{path}: {n} must be a finite number"));
+        }
+        if let Some(gt) = c.gt
+            && v <= gt
+        {
+            return Err(format!("{path}: {n} must be greater than {gt}"));
+        }
+        if let Some(ge) = c.ge
+            && v < ge
+        {
+            return Err(format!("{path}: {n} must be at least {ge}"));
+        }
+        if let Some(lt) = c.lt
+            && v >= lt
+        {
+            return Err(format!("{path}: {n} must be less than {lt}"));
+        }
+        if let Some(le) = c.le
+            && v > le
+        {
+            return Err(format!("{path}: {n} must be at most {le}"));
+        }
+        return Ok(());
+    }
     let (length, unit) = match value {
         Value::String(s) => (s.chars().count() as u64, "characters"),
         Value::Array(a) => (a.len() as u64, "items"),
