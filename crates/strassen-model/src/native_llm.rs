@@ -363,6 +363,52 @@ fn validate_cozytensors_component_encodings(comp: &CozyComponent, headless: bool
     Ok(())
 }
 
+/// Flatten TensorFS v3 GGUF metadata JSON (`{"version": 3, "kv": [[key, type_tag, value], ...]}`)
+/// into a flat `{ key: value }` JSON map, unwrapping typed GGUF array payloads
+/// `["array", [elem_type, items]]` -> `items`. Already-flat JSON objects pass through unchanged.
+fn normalize_gguf_kv_json(val: Json) -> Json {
+    let Json::Object(mut obj) = val else {
+        return val;
+    };
+    let Some(Json::Array(kv_entries)) = obj.get("kv") else {
+        return Json::Object(obj);
+    };
+    let mut flat = serde_json::Map::with_capacity(kv_entries.len());
+    for entry in kv_entries {
+        let Some(tuple) = entry.as_array() else {
+            continue;
+        };
+        if tuple.len() < 3 {
+            continue;
+        }
+        let Some(key) = tuple[0].as_str() else {
+            continue;
+        };
+        let ty = tuple[1].as_str().unwrap_or("");
+        let raw_val = &tuple[2];
+        let unpacked = if ty == "array"
+            && let Some(arr_pair) = raw_val.as_array()
+            && arr_pair.len() == 2
+            && arr_pair[0].is_string()
+            && arr_pair[1].is_array()
+        {
+            arr_pair[1].clone()
+        } else {
+            raw_val.clone()
+        };
+        flat.insert(key.to_owned(), unpacked);
+    }
+    if flat.is_empty() {
+        return Json::Object(obj);
+    }
+    // Preserve any non-envelope top-level fields if present alongside `kv`.
+    obj.remove("kv");
+    for (k, v) in obj {
+        flat.entry(k).or_insert(v);
+    }
+    Json::Object(flat)
+}
+
 /// Resolve raw JSON config document (HF `config.json`, component config metadata, or GGUF KV JSON)
 /// from a TensorFS `.cozytensors` checkpoint without reading any weight tensors.
 fn resolve_cozytensors_raw_config(ckpt: &Checkpoint, comp: &CozyComponent) -> Result<Json> {
@@ -376,16 +422,18 @@ fn resolve_cozytensors_raw_config(ckpt: &Checkpoint, comp: &CozyComponent) -> Re
         None
     };
     if let Some(bytes) = direct_bytes {
-        return serde_json::from_slice(&bytes)
-            .map_err(|e| Error::Config(format!("invalid component config.json: {e}")));
+        let val: Json = serde_json::from_slice(&bytes)
+            .map_err(|e| Error::Config(format!("invalid component config.json: {e}")))?;
+        return Ok(normalize_gguf_kv_json(val));
     }
 
     if !comp.config.is_empty() {
         let cfg_bytes = config_json(&comp.config);
-        if let Ok(val) = serde_json::from_slice::<Json>(&cfg_bytes)
-            && DetectedTeArch::from_config_json(&val).is_some()
-        {
-            return Ok(val);
+        if let Ok(val) = serde_json::from_slice::<Json>(&cfg_bytes) {
+            let val = normalize_gguf_kv_json(val);
+            if DetectedTeArch::from_config_json(&val).is_some() {
+                return Ok(val);
+            }
         }
     }
 
@@ -399,7 +447,7 @@ fn resolve_cozytensors_raw_config(ckpt: &Checkpoint, comp: &CozyComponent) -> Re
             && let Ok(bytes) = ckpt.asset(&comp.name, asset_name)
             && let Ok(val) = serde_json::from_slice::<Json>(&bytes)
         {
-            return Ok(val);
+            return Ok(normalize_gguf_kv_json(val));
         }
     }
 
@@ -2774,5 +2822,66 @@ mod tests {
         assert!(tensorfs::precision::is_cpu_resident_tensor("per_layer_token_embd.weight"));
         assert!(!tensorfs::precision::is_cpu_resident_tensor("token_embd.weight"));
         assert!(!tensorfs::precision::is_cpu_resident_tensor("blk.0.ffn_up_exps.weight"));
+    }
+
+    #[test]
+    fn normalize_gguf_kv_json_unwraps_tensorfs_v3_kv_array_envelope() {
+        // Exact wire shape shipped in `openuncensored/qwen4-35b-a3b-uncensored@0.2.0`
+        // (`Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf.json` & `mmproj-...gguf.json`).
+        let v3_model = json!({
+            "version": 3,
+            "kv": [
+                ["general.architecture", "string", "qwen4exp"],
+                ["qwen4exp.block_count", "u32", 40],
+                ["qwen4exp.embedding_length", "u32", 2048],
+                ["qwen4exp.attention.head_count", "u32", 16],
+                ["qwen4exp.attention.head_count_kv", "u32", 2],
+                ["qwen4exp.attention.key_length", "u32", 256],
+                ["qwen4exp.rope.dimension_count", "u32", 64],
+                ["qwen4exp.rope.dimension_sections", "array", ["i32", [11, 11, 10, 0]]],
+                ["qwen4exp.rope.freq_base", "f32", 10000000.0],
+                ["qwen4exp.attention.layer_norm_rms_epsilon", "f32", 1e-6],
+                ["qwen4exp.expert_count", "u32", 256],
+                ["qwen4exp.expert_used_count", "u32", 8],
+                ["qwen4exp.expert_feed_forward_length", "u32", 512],
+                ["qwen4exp.expert_shared_feed_forward_length", "u32", 512],
+                ["qwen4exp.hyper_connection.count", "u32", 4],
+                ["qwen4exp.hyper_connection.low_rank", "u32", 256],
+                ["qwen4exp.ple.layers", "array", ["i32", [1]]],
+                ["tokenizer.ggml.tokens", "array", ["string", ["<|endoftext|>", "hello"]]],
+                ["tokenizer.ggml.eos_token_id", "u32", 248044]
+            ]
+        });
+        let flat = normalize_gguf_kv_json(v3_model);
+        assert_eq!(DetectedTeArch::from_config_json(&flat), Some(DetectedTeArch::Qwen4Exp));
+        assert_eq!(flat["qwen4exp.rope.dimension_sections"], json!([11, 11, 10, 0]));
+        assert_eq!(flat["qwen4exp.ple.layers"], json!([1]));
+        assert_eq!(flat["tokenizer.ggml.tokens"], json!(["<|endoftext|>", "hello"]));
+        let hf = gguf_kv_json_to_hf_json(&flat).expect("v3 GGUF KV converts cleanly to HF JSON");
+        assert_eq!(hf["num_hidden_layers"], json!(40));
+        assert_eq!(hf["num_experts"], json!(256));
+
+        let v3_mmproj = json!({
+            "version": 3,
+            "kv": [
+                ["general.architecture", "string", "clip"],
+                ["clip.projector_type", "string", "qwen3vl_merger"],
+                ["clip.vision.block_count", "u32", 27],
+                ["clip.vision.embedding_length", "u32", 1152],
+                ["clip.vision.attention.head_count", "u32", 16],
+                ["clip.vision.feed_forward_length", "u32", 4304],
+                ["clip.vision.projection_dim", "u32", 2048],
+                ["clip.vision.patch_size", "u32", 16],
+                ["clip.vision.spatial_merge_size", "u32", 2],
+                ["clip.vision.image_mean", "array", ["f32", [0.5, 0.5, 0.5]]],
+                ["clip.vision.image_std", "array", ["f32", [0.5, 0.5, 0.5]]]
+            ]
+        });
+        let flat_mm = normalize_gguf_kv_json(v3_mmproj);
+        let store = CheckpointWeightStore::new();
+        let vis = build_qwen3vl_vision_config_from_mmproj_json(&store, "model", &flat_mm, 2048)
+            .expect("v3 mmproj GGUF KV parses into Qwen3VlVisionConfig");
+        assert_eq!(vis.depth, 27);
+        assert_eq!(vis.out_hidden_size, 2048);
     }
 }
