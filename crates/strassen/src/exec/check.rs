@@ -29,16 +29,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::exec::graph::{
-    BlockId, GateMode, GraphFingerprint, NodeId, OpGraph, OpKind, SlotId, StateId, TensorDesc,
-    ValId, WeightEncoding, WeightRef, staged_weights_bytes,
+    BlockId, DType, ElementwiseOp, GateMode, GraphFingerprint, NodeId, OpGraph, OpKind, OpNode,
+    SlotId, StateId, TensorDesc, ValId, WeightEncoding, WeightRef, staged_weights_bytes,
 };
 use crate::exec::kernels::{ExecTarget, select_kernel};
 use crate::exec::planner::{
     ArenaSlice, CompiledPlan, EventId, ResidencyMode, RowTile, ScheduleOp, SlotRef, StreamKind,
     VMM_PAGE_GRANULARITY_BYTES, VmmHandleRole, tiled_tensor_desc,
 };
-use crate::exec::schedule_opt::act_quant_layout;
+use crate::exec::schedule_opt::{
+    F32DecodeSlot, ScheduleOptPlan, act_quant_layout, collect_zero_copy_reshape_aliases,
+    ggml_weight_encoding_type, is_scratch_in_ptr_consumer, ranges_overlap, weight_dense_dtype,
+};
 use crate::exec::ulysses::plan_graph_ulysses;
+use crate::v1::nn::ggml::{GGML_MMVQ_MAX_BATCH_SIZE, GgmlType};
 
 /// Classification of an overlapping arena byte-range hazard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -2131,7 +2135,1798 @@ fn verify_segment_opts(
                 }
             }
         }
+
+        // Verify planner-owned CUDA decode fusions (`GEMINI-NEXT-11` §2 #2).
+        verify_decode_fusions(
+            graph,
+            plan,
+            seg.start_op,
+            seg.end_op,
+            &seg_ctx,
+            opt,
+            arena_backing_bytes,
+            graph_inputs,
+            graph_outputs,
+            &consumers,
+        )?;
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_decode_fusions(
+    graph: &OpGraph,
+    plan: &CompiledPlan,
+    start_op: usize,
+    end_op: usize,
+    seg_ctx: &str,
+    opt: &ScheduleOptPlan,
+    arena_backing_bytes: u64,
+    graph_inputs: &BTreeSet<ValId>,
+    graph_outputs: &BTreeSet<ValId>,
+    consumers: &BTreeMap<ValId, Vec<usize>>,
+) -> Result<(), CheckError> {
+    let df = &opt.decode_fusions;
+    if df.is_empty() {
+        return Ok(());
+    }
+
+    let in_seg = |i: usize| i >= start_op && i < end_op;
+    let err = |sub: &str, detail: String| CheckError::InvalidScheduleOpt {
+        context: format!("{seg_ctx}.decode_fusions.{sub}"),
+        detail,
+    };
+
+    #[allow(clippy::type_complexity)]
+    let compute_at = |i: usize,
+                      sub: &str|
+     -> Result<
+        (
+            &OpNode,
+            &str,
+            &[(ValId, ArenaSlice)],
+            &[(ValId, ArenaSlice)],
+            Option<&ArenaSlice>,
+            Option<SlotRef>,
+        ),
+        CheckError,
+    > {
+        if !in_seg(i) {
+            return Err(err(sub, format!("op index {i} outside segment range")));
+        }
+        let ScheduleOp::ComputeNode {
+            node_id,
+            kernel_id,
+            input_slices,
+            output_slices,
+            workspace_slice,
+            weight_slot,
+            ..
+        } = &plan.schedule[i]
+        else {
+            return Err(err(sub, format!("op index {i} is not a ComputeNode")));
+        };
+        let node = graph
+            .node(*node_id)
+            .ok_or_else(|| err(sub, format!("missing graph node {node_id}")))?;
+        Ok((
+            node,
+            kernel_id.as_str(),
+            input_slices.as_slice(),
+            output_slices.as_slice(),
+            workspace_slice.as_ref(),
+            *weight_slot,
+        ))
+    };
+
+    let mut producer: BTreeMap<ValId, usize> = BTreeMap::new();
+    let mut last_use: BTreeMap<ValId, usize> = BTreeMap::new();
+    for (idx, op) in plan.schedule.iter().enumerate() {
+        if let ScheduleOp::ComputeNode { node_id, .. } = op
+            && let Some(node) = graph.node(*node_id)
+        {
+            for &v in &node.inputs {
+                last_use
+                    .entry(v)
+                    .and_modify(|e| *e = (*e).max(idx))
+                    .or_insert(idx);
+            }
+            for &v in &node.outputs {
+                producer.insert(v, idx);
+                if graph_outputs.contains(&v) {
+                    last_use.insert(v, plan.schedule.len());
+                }
+            }
+        }
+    }
+
+    let slice_overlaps_base_writes = |slice: ArenaSlice, op_idx: usize| -> bool {
+        if opt.skip_ops.contains(&op_idx)
+            || opt.fused_mod_quant.contains_key(&op_idx)
+            || opt.fused_act_prologues.contains_key(&op_idx)
+        {
+            return false;
+        }
+        let Ok((_, _, _, outs, ws, _)) = compute_at(op_idx, "clobber") else {
+            return false;
+        };
+        if let Some(&gn_out) = opt.fused_gn_silu.get(&op_idx) {
+            return ranges_overlap(slice.offset, slice.len, gn_out.offset, gn_out.len);
+        }
+        if outs
+            .iter()
+            .any(|(_, os)| ranges_overlap(slice.offset, slice.len, os.offset, os.len))
+        {
+            return true;
+        }
+        ws.is_some_and(|w| ranges_overlap(slice.offset, slice.len, w.offset, w.len))
+    };
+
+    // 1. Validate every `df.skip_ops` entry is inside segment, is a ComputeNode, and is strictly
+    //    disjoint from base `opt.skip_ops` and base fused anchors.
+    for &sk in &df.skip_ops {
+        let _ = compute_at(sk, &format!("skip_ops[{sk}]"))?;
+        if opt.skip_ops.contains(&sk) {
+            return Err(err(
+                &format!("skip_ops[{sk}]"),
+                "decode fusion skip_ops must be disjoint from base ScheduleOptPlan.skip_ops"
+                    .to_owned(),
+            ));
+        }
+        if opt.fused_mod_quant.contains_key(&sk)
+            || opt.fused_act_prologues.contains_key(&sk)
+            || opt.fused_gn_silu.contains_key(&sk)
+            || opt.split_linear_in.contains_key(&sk)
+            || opt.swiglu_linear_out.contains_key(&sk)
+        {
+            return Err(err(
+                &format!("skip_ops[{sk}]"),
+                "decode fusion skip collides with a base Pass A/B/B2/C anchor op".to_owned(),
+            ));
+        }
+    }
+
+    let reshape_aliases =
+        collect_zero_copy_reshape_aliases(graph, &plan.schedule, start_op, end_op, opt);
+
+    // Pre-collect decode-skipped ops belonging to passes that explicitly consume
+    // `scratch_val_ptrs` / `f32_val_ptrs`, so Pass F1 consumer verification can distinguish them
+    // from arbitrary skipped ops (and ALWAYS reject Pass-D removed `Slice`s in `opt.skip_ops`).
+    let mut scratch_safe_decode_skips: BTreeSet<usize> = BTreeSet::new();
+    for p in df.fused_ssm_conv.values() {
+        scratch_safe_decode_skips.extend(p.skipped_ops.iter().copied());
+    }
+    for p in df.fused_gdn_decay_beta.values() {
+        scratch_safe_decode_skips.extend(p.skipped_ops.iter().copied());
+    }
+    for p in df.f32_full_attn.values() {
+        if let Some(g) = &p.gated {
+            scratch_safe_decode_skips.insert(g.op_sig);
+        }
+    }
+    for p in df.f32_gdn_layers.values() {
+        scratch_safe_decode_skips.extend(p.skipped_ops.iter().copied());
+    }
+    for p in df.fused_sigmoid_gate.values() {
+        scratch_safe_decode_skips.insert(p.op_sig);
+    }
+    for p in df.parallel_qk_attn.values() {
+        scratch_safe_decode_skips.extend([p.op_qn, p.op_kn, p.op_qr, p.op_kr]);
+    }
+
+    let mut owned_skips: BTreeSet<usize> = BTreeSet::new();
+    let mut claimed_anchors: BTreeSet<usize> = BTreeSet::new();
+    let mut claim_anchor = |op_i: usize, sub: &str| -> Result<(), CheckError> {
+        if opt.skip_ops.contains(&op_i) || df.skip_ops.contains(&op_i) {
+            return Err(err(
+                sub,
+                format!("anchor op {op_i} is also present in skip_ops"),
+            ));
+        }
+        if opt.fused_mod_quant.contains_key(&op_i)
+            || opt.fused_act_prologues.contains_key(&op_i)
+            || opt.fused_gn_silu.contains_key(&op_i)
+            || opt.split_linear_in.contains_key(&op_i)
+            || opt.swiglu_linear_out.contains_key(&op_i)
+        {
+            return Err(err(
+                sub,
+                format!("anchor op {op_i} collides with a base Pass A/B/B2/C fusion"),
+            ));
+        }
+        if !claimed_anchors.insert(op_i) {
+            return Err(err(
+                sub,
+                format!("anchor op {op_i} claimed by multiple decode fusions"),
+            ));
+        }
+        Ok(())
+    };
+    let mut claim_skip = |sk: usize, sub: &str| -> Result<(), CheckError> {
+        if !df.skip_ops.contains(&sk) {
+            return Err(err(
+                sub,
+                format!("fusion skipped op {sk} is missing from decode_fusions.skip_ops"),
+            ));
+        }
+        if !owned_skips.insert(sk) {
+            return Err(err(
+                sub,
+                format!("skipped op {sk} is claimed by multiple decode fusions"),
+            ));
+        }
+        Ok(())
+    };
+
+    let mut fused_scratch_spans: Vec<(usize, usize, String)> = Vec::new();
+    let mut f32_lin_spans: Vec<(usize, usize, String)> = Vec::new();
+    let mut all_f32_slots: BTreeMap<ValId, F32DecodeSlot> = BTreeMap::new();
+
+    // 2. Pass F0 (`fused_linear_argmax`).
+    for (&op_lin, la) in &df.fused_linear_argmax {
+        let sub = format!("fused_linear_argmax[{op_lin}]");
+        claim_anchor(op_lin, &sub)?;
+        let (n_lin, k_lin, ins_lin, outs_lin, _, _) = compute_at(op_lin, &sub)?;
+        let OpKind::Linear {
+            in_features,
+            out_features,
+            bias: None,
+            ..
+        } = &n_lin.op
+        else {
+            return Err(err(&sub, "anchor is not Linear(bias: None)".to_owned()));
+        };
+        if !matches!(
+            k_lin,
+            "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q4k_linear"
+        ) {
+            return Err(err(&sub, format!("anchor kernel {k_lin} is not GGML")));
+        }
+        let in_d = graph
+            .value_desc(ins_lin[0].0)
+            .ok_or_else(|| err(&sub, "missing Linear input desc".to_owned()))?;
+        if !matches!(in_d.dtype, DType::Bf16 | DType::F32)
+            || in_d.numel().unwrap_or(0) / (*in_features).max(1) != 1
+        {
+            return Err(err(
+                &sub,
+                "Linear input must be M == 1 BF16 or F32".to_owned(),
+            ));
+        }
+        if la.vocab != *out_features {
+            return Err(err(
+                &sub,
+                format!("vocab {} != out_features {}", la.vocab, out_features),
+            ));
+        }
+        let logits_val = outs_lin[0].0;
+        if graph_outputs.contains(&logits_val) {
+            return Err(err(&sub, "logits output is a graph output".to_owned()));
+        }
+        if la.argmax_op != op_lin + 1 {
+            return Err(err(
+                &sub,
+                format!("argmax_op {} != op_lin + 1 ({})", la.argmax_op, op_lin + 1),
+            ));
+        }
+        if consumers.get(&logits_val).map(Vec::as_slice) != Some(&[la.argmax_op]) {
+            return Err(err(
+                &sub,
+                "logits must have sole consumer argmax_op".to_owned(),
+            ));
+        }
+        let (n_am, _, _, _, _, _) = compute_at(la.argmax_op, &sub)?;
+        if !matches!(n_am.op, OpKind::Argmax) {
+            return Err(err(&sub, "argmax_op is not OpKind::Argmax".to_owned()));
+        }
+        claim_skip(la.argmax_op, &sub)?;
+        let _ = check_slice_in_backing(
+            &la.argmax_out_slice,
+            arena_backing_bytes,
+            &format!("{seg_ctx}.decode_fusions.{sub}.out"),
+        )?;
+        let _ = check_slice_in_backing(
+            &la.argmax_ws_slice,
+            arena_backing_bytes,
+            &format!("{seg_ctx}.decode_fusions.{sub}.ws"),
+        )?;
+        let max_blocks = la.vocab.div_ceil(2048).clamp(1, 1024);
+        let need_ws = ((la.vocab * 4) as u64)
+            .next_multiple_of(256)
+            .saturating_add(
+                ((max_blocks * 4) as u64)
+                    .next_multiple_of(256)
+                    .saturating_mul(2),
+            );
+        if la.argmax_ws_slice.len < need_ws {
+            return Err(err(
+                &sub,
+                format!(
+                    "argmax_ws_slice len {} < required {need_ws}",
+                    la.argmax_ws_slice.len
+                ),
+            ));
+        }
+        let q8_need = (GgmlType::q8_1_row_bytes(*in_features) as u64).next_multiple_of(256);
+        if la.required_quant_scratch_bytes < q8_need {
+            return Err(err(
+                &sub,
+                format!(
+                    "required_quant_scratch_bytes {} < {q8_need}",
+                    la.required_quant_scratch_bytes
+                ),
+            ));
+        }
+    }
+
+    // 3. Pass F3 / F3b (`fused_ggml_swiglu`).
+    let mut ggml_swiglu_consumers_of: BTreeMap<ValId, Vec<usize>> = BTreeMap::new();
+    for (&op_silu, sw) in &df.fused_ggml_swiglu {
+        let sub = format!("fused_ggml_swiglu[{op_silu}]");
+        claim_anchor(op_silu, &sub)?;
+        let (n_silu, _, _, outs_silu, _, _) = compute_at(op_silu, &sub)?;
+        if !matches!(n_silu.op, OpKind::SiluMul) || n_silu.inputs.len() != 2 {
+            return Err(err(&sub, "anchor is not 2-input SiluMul".to_owned()));
+        }
+        let (gate_val, up_val) = (n_silu.inputs[0], n_silu.inputs[1]);
+        if graph_outputs.contains(&gate_val)
+            || graph_outputs.contains(&up_val)
+            || consumers.get(&gate_val).map(Vec::as_slice) != Some(&[op_silu])
+            || consumers.get(&up_val).map(Vec::as_slice) != Some(&[op_silu])
+        {
+            return Err(err(
+                &sub,
+                "gate/up values must be non-output single-consumer inputs to SiluMul".to_owned(),
+            ));
+        }
+        if sw.op_gate == sw.op_up
+            || producer.get(&gate_val) != Some(&sw.op_gate)
+            || producer.get(&up_val) != Some(&sw.op_up)
+        {
+            return Err(err(
+                &sub,
+                "op_gate / op_up do not match producers of SiluMul inputs".to_owned(),
+            ));
+        }
+        claim_skip(sw.op_gate, &sub)?;
+        claim_skip(sw.op_up, &sub)?;
+        let min_op = sw.op_gate.min(sw.op_up);
+        if min_op >= op_silu
+            || !(min_op..op_silu)
+                .all(|m| m == sw.op_gate || m == sw.op_up || opt.skip_ops.contains(&m))
+        {
+            return Err(err(
+                &sub,
+                "unexpected active op between op_gate/op_up and op_silu".to_owned(),
+            ));
+        }
+        let (n_g, k_g, ins_g, _, _, _) = compute_at(sw.op_gate, &sub)?;
+        let (n_u, k_u, ins_u, _, _, _) = compute_at(sw.op_up, &sub)?;
+        let (
+            OpKind::Linear {
+                in_features: kg,
+                out_features: ng,
+                weight: wg,
+                bias: None,
+            },
+            OpKind::Linear {
+                in_features: ku,
+                out_features: nu,
+                weight: wu,
+                bias: None,
+            },
+        ) = (&n_g.op, &n_u.op)
+        else {
+            return Err(err(
+                &sub,
+                "op_gate and op_up must be Linear(bias: None)".to_owned(),
+            ));
+        };
+        if !matches!(
+            k_g,
+            "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q4k_linear"
+        ) || k_g != k_u
+            || *kg != sw.k
+            || *ku != sw.k
+            || *ng != sw.n
+            || *nu != sw.n
+            || wg != &sw.gate_weight
+            || wu != &sw.up_weight
+            || ins_g[0].0 != sw.x_val
+            || ins_u[0].0 != sw.x_val
+        {
+            return Err(err(
+                &sub,
+                "op_gate/op_up geometry, weights, kernel, or input mismatch".to_owned(),
+            ));
+        }
+        let Some(wt) = ggml_weight_encoding_type(wg.encoding) else {
+            return Err(err(&sub, "unsupported GGML weight encoding".to_owned()));
+        };
+        let x_d = graph
+            .value_desc(sw.x_val)
+            .ok_or_else(|| err(&sub, "missing x_val desc".to_owned()))?;
+        if !matches!(x_d.dtype, DType::Bf16 | DType::F32)
+            || x_d.dtype != sw.x_dtype
+            || x_d.numel().unwrap_or(0) / sw.k.max(1) != sw.m
+        {
+            return Err(err(&sub, "x_val dtype or row count mismatch".to_owned()));
+        }
+        let _ = check_slice_in_backing(
+            &sw.x_slice,
+            arena_backing_bytes,
+            &format!("{seg_ctx}.decode_fusions.{sub}.x"),
+        )?;
+        let silu_out_val = outs_silu[0].0;
+        let silu_out_sl = opt
+            .alias_slice
+            .get(&silu_out_val)
+            .copied()
+            .unwrap_or(outs_silu[0].1);
+        let f32_need = ((sw.m * sw.n * 4) as u64).next_multiple_of(256);
+        if let Some(ws) = sw.gate_ws_slice {
+            let _ = check_slice_in_backing(
+                &ws,
+                arena_backing_bytes,
+                &format!("{seg_ctx}.decode_fusions.{sub}.ws"),
+            )?;
+            if ranges_overlap(ws.offset, ws.len, silu_out_sl.offset, silu_out_sl.len) {
+                return Err(err(
+                    &sub,
+                    "gate_ws_slice overlaps silu_out_sl (in-place F32->BF16 cast race)".to_owned(),
+                ));
+            }
+            if ranges_overlap(ws.offset, ws.len, sw.x_slice.offset, sw.x_slice.len) {
+                return Err(err(
+                    &sub,
+                    "gate_ws_slice overlaps x_slice".to_owned(),
+                ));
+            }
+            if ws.len < f32_need {
+                return Err(err(
+                    &sub,
+                    format!("gate_ws_slice len {} < f32_need {f32_need}", ws.len),
+                ));
+            }
+        }
+        if sw.m == 1 {
+            if sw.requires_mmq_fusion {
+                return Err(err(&sub, "m == 1 must not set requires_mmq_fusion".to_owned()));
+            }
+        } else if sw.m > GGML_MMVQ_MAX_BATCH_SIZE {
+            if !sw.requires_mmq_fusion
+                || !wt.is_mmq_fusion_supported()
+                || sw.gate_ws_slice.is_none()
+            {
+                return Err(err(
+                    &sub,
+                    "m > GGML_MMVQ_MAX_BATCH_SIZE requires MMQ fusion support and gate_ws_slice"
+                        .to_owned(),
+                ));
+            }
+        } else {
+            return Err(err(
+                &sub,
+                format!("unsupported SwiGLU batch m={} (must be 1 or >8)", sw.m),
+            ));
+        }
+        if sw.direct_f32_to_next_down {
+            if sw.m != 1
+                || graph_outputs.contains(&silu_out_val)
+                || sw.down_op != Some(op_silu + 1)
+                || sw.required_fused_scratch_bytes < f32_need
+            {
+                return Err(err(
+                    &sub,
+                    "invalid direct_f32_to_next_down precondition".to_owned(),
+                ));
+            }
+            let op_dn = op_silu + 1;
+            if consumers.get(&silu_out_val).map(Vec::as_slice) != Some(&[op_dn]) {
+                return Err(err(
+                    &sub,
+                    "direct_f32_to_next_down silu output must feed only op_silu + 1".to_owned(),
+                ));
+            }
+            let (n_dn, k_dn, _, _, _, _) = compute_at(op_dn, &sub)?;
+            if !matches!(
+                k_dn,
+                "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q4k_linear"
+            ) || !matches!(&n_dn.op, OpKind::Linear { in_features, .. } if *in_features == sw.n)
+            {
+                return Err(err(
+                    &sub,
+                    "direct_f32_to_next_down consumer is not matching GGML Linear".to_owned(),
+                ));
+            }
+            fused_scratch_spans.push((op_silu, op_dn, sub.clone()));
+        } else if !sw.silu_out_is_f32 && sw.gate_ws_slice.is_none() {
+            return Err(err(
+                &sub,
+                "non-direct non-F32 SwiGLU requires disjoint gate_ws_slice".to_owned(),
+            ));
+        }
+        ggml_swiglu_consumers_of
+            .entry(sw.x_val)
+            .or_default()
+            .push(op_silu);
+    }
+
+    // 4. Pass F1 (`fused_sibling_linear`) — explicitly enforces `#5470` Klein BF16 slice safety!
+    for (&first_op, sib) in &df.fused_sibling_linear {
+        let sub = format!("fused_sibling_linear[{first_op}]");
+        claim_anchor(first_op, &sub)?;
+        if plan.residency_mode != ResidencyMode::FullResident {
+            return Err(err(
+                &sub,
+                "fused_sibling_linear requires ResidencyMode::FullResident".to_owned(),
+            ));
+        }
+        if !(2..=4).contains(&sib.members.len()) {
+            return Err(err(
+                &sub,
+                format!("invalid sibling group size {}", sib.members.len()),
+            ));
+        }
+        if sib.members[0].op_idx != first_op {
+            return Err(err(
+                &sub,
+                format!(
+                    "members[0].op_idx {} != anchor {first_op}",
+                    sib.members[0].op_idx
+                ),
+            ));
+        }
+        if !matches!(sib.dtype, DType::Bf16 | DType::Fp16)
+            || sib.is_ggml != sib.weight_enc.is_ggml()
+        {
+            return Err(err(&sub, "invalid sibling dtype or is_ggml flag".to_owned()));
+        }
+        let eb = sib.dtype.byte_size();
+        let mut prev_op: Option<usize> = None;
+        let mut running_out = 0usize;
+        let mut seen_wkeys: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut member_ops_set: BTreeSet<usize> = BTreeSet::new();
+        for (mi, m) in sib.members.iter().enumerate() {
+            if prev_op.is_some_and(|p| m.op_idx <= p) {
+                return Err(err(&sub, "member op_idx list is not strictly increasing".to_owned()));
+            }
+            prev_op = Some(m.op_idx);
+            member_ops_set.insert(m.op_idx);
+            if mi > 0 {
+                claim_skip(m.op_idx, &sub)?;
+            }
+            let (node, k_id, ins, outs, _, w_slot) = compute_at(m.op_idx, &sub)?;
+            let OpKind::Linear {
+                in_features,
+                out_features,
+                weight,
+                bias: None,
+            } = &node.op
+            else {
+                return Err(err(
+                    &sub,
+                    format!("member {} op {} is not Linear(bias: None)", mi, m.op_idx),
+                ));
+            };
+            if !matches!(
+                k_id,
+                "cublaslt_matmul_bf16"
+                    | "cublaslt_matmul_f16"
+                    | "cuda_backend::ggml_q8_0_linear"
+                    | "cuda_backend::ggml_q4k_linear"
+            ) || w_slot.is_some()
+                || weight.bytes == 0
+                || !weight.bytes.is_multiple_of(256)
+                || *in_features != sib.in_features
+                || *out_features != m.out_features
+                || weight != &m.weight
+                || weight.encoding != sib.weight_enc
+                || ins[0].0 != sib.in_val
+                || outs[0].0 != m.out_val
+            {
+                return Err(err(
+                    &sub,
+                    format!(
+                        "member {} op {} violates sibling Linear geometry/slab preconditions",
+                        mi, m.op_idx
+                    ),
+                ));
+            }
+            if !seen_wkeys.insert(weight.scoped_cache_key()) {
+                return Err(err(
+                    &sub,
+                    format!("duplicate weight key {:?} in sibling group", weight.key),
+                ));
+            }
+            let (Some(in_d), Some(out_d)) =
+                (graph.value_desc(ins[0].0), graph.value_desc(outs[0].0))
+            else {
+                return Err(err(&sub, "missing sibling Linear value descriptor".to_owned()));
+            };
+            if in_d.dtype != sib.dtype
+                || out_d.dtype != sib.dtype
+                || in_d.numel().unwrap_or(0) / sib.in_features.max(1) != 1
+            {
+                return Err(err(
+                    &sub,
+                    "sibling Linear input/output must be M == 1 matching dtype".to_owned(),
+                ));
+            }
+            let expected_off = (running_out * eb) as u64;
+            if m.byte_off != expected_off {
+                return Err(err(
+                    &sub,
+                    format!(
+                        "member {} byte_off {} != expected {expected_off}",
+                        mi, m.byte_off
+                    ),
+                ));
+            }
+            running_out = running_out.saturating_add(*out_features);
+
+            // CRITICAL `#5470` INVARIANT: verify exact Pass-D Reshape/Expand/Permute aliases and
+            // reject ANY skipped consumer outside `reshape_aliases.ops` (e.g. Pass-D removed Slice)!
+            let expected_aliases = reshape_aliases
+                .children
+                .get(&m.out_val)
+                .cloned()
+                .unwrap_or_default();
+            if m.aliases != expected_aliases {
+                return Err(err(
+                    &sub,
+                    format!(
+                        "member {} aliases {:?} do not match Pass-D identity aliases {:?}",
+                        mi, m.aliases, expected_aliases
+                    ),
+                ));
+            }
+            for &v_chk in std::iter::once(&m.out_val).chain(m.aliases.iter()) {
+                if graph_outputs.contains(&v_chk) {
+                    return Err(err(
+                        &sub,
+                        format!("sibling output/alias {v_chk} is a graph output"),
+                    ));
+                }
+                if let Some(&lu) = last_use.get(&v_chk)
+                    && lu > sib.max_last_use
+                {
+                    return Err(err(
+                        &sub,
+                        format!(
+                            "sibling output/alias {v_chk} last_use {lu} exceeds max_last_use {}",
+                            sib.max_last_use
+                        ),
+                    ));
+                }
+                if let Some(cs) = consumers.get(&v_chk) {
+                    for &c_op in cs {
+                        if reshape_aliases.ops.contains(&c_op) {
+                            continue;
+                        }
+                        if opt.skip_ops.contains(&c_op) {
+                            return Err(err(
+                                &sub,
+                                format!(
+                                    "sibling output {v_chk} feeds base-skipped op {c_op} outside zero-copy Reshape/Expand/Permute aliases (e.g. Pass-D removed Slice)"
+                                ),
+                            ));
+                        }
+                        if df.skip_ops.contains(&c_op) {
+                            if !scratch_safe_decode_skips.contains(&c_op) {
+                                return Err(err(
+                                    &sub,
+                                    format!(
+                                        "sibling output {v_chk} feeds decode-skipped op {c_op} without scratch redirect"
+                                    ),
+                                ));
+                            }
+                            continue;
+                        }
+                        if !in_seg(c_op)
+                            || opt.fused_mod_quant.contains_key(&c_op)
+                            || opt.fused_act_prologues.contains_key(&c_op)
+                            || opt.fused_gn_silu.contains_key(&c_op)
+                            || opt.split_linear_in.contains_key(&c_op)
+                            || opt.swiglu_linear_out.contains_key(&c_op)
+                        {
+                            return Err(err(
+                                &sub,
+                                format!(
+                                    "sibling output {v_chk} feeds incompatible consumer op {c_op}"
+                                ),
+                            ));
+                        }
+                        let (cn, _, _, _, _, _) = compute_at(c_op, &sub)?;
+                        if !is_scratch_in_ptr_consumer(&cn.op) {
+                            return Err(err(
+                                &sub,
+                                format!(
+                                    "sibling output {v_chk} consumer op {c_op} ({:?}) does not support scratch_val_ptrs",
+                                    cn.op.tag()
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if running_out != sib.total_out {
+            return Err(err(
+                &sub,
+                format!("total_out {} != sum of members {running_out}", sib.total_out),
+            ));
+        }
+        let last_op = sib.members.last().unwrap().op_idx;
+        if sib.max_last_use < last_op || sib.max_last_use >= end_op {
+            return Err(err(
+                &sub,
+                format!(
+                    "max_last_use {} out of range [{last_op}, {end_op})",
+                    sib.max_last_use
+                ),
+            ));
+        }
+        let (_, _, ins0, _, _, _) = compute_at(first_op, &sub)?;
+        let in_slice = opt.alias_slice.get(&sib.in_val).copied().unwrap_or(ins0[0].1);
+        for mid in (first_op + 1)..last_op {
+            if !member_ops_set.contains(&mid) && slice_overlaps_base_writes(in_slice, mid) {
+                return Err(err(
+                    &sub,
+                    format!("intervening op {mid} clobbers sibling input slice"),
+                ));
+            }
+        }
+        let expected_act_aligned = ((sib.total_out * eb) as u64).next_multiple_of(256);
+        let f32_tmp = if sib.is_ggml {
+            ((sib.total_out * 4) as u64).next_multiple_of(256)
+        } else {
+            0
+        };
+        let min_req = expected_act_aligned.saturating_add(f32_tmp);
+        if sib.act_out_aligned_bytes != expected_act_aligned
+            || sib.required_fused_scratch_bytes < min_req
+        {
+            return Err(err(
+                &sub,
+                format!(
+                    "invalid sibling scratch sizing (aligned={}, req={}, expected>={min_req})",
+                    sib.act_out_aligned_bytes, sib.required_fused_scratch_bytes
+                ),
+            ));
+        }
+        fused_scratch_spans.push((first_op, sib.max_last_use, sub));
+    }
+
+    // 5. Verify ALL `fused_out_scratch` live spans (Pass F1 + Pass F3b) are pairwise disjoint!
+    fused_scratch_spans.sort_by_key(|&(s, e, _)| (s, e));
+    for pair in fused_scratch_spans.windows(2) {
+        let (s0, e0, ref ctx0) = pair[0];
+        let (s1, e1, ref ctx1) = pair[1];
+        if e0 >= s1 {
+            return Err(err(
+                "fused_out_scratch",
+                format!(
+                    "overlapping fused_out_scratch spans: {ctx0} [{s0}..={e0}] overlaps {ctx1} [{s1}..={e1}]"
+                ),
+            ));
+        }
+    }
+
+    // 6. Pass F2 (`fused_rmsnorm_q8_1`).
+    let mut all_skips_union = opt.skip_ops.clone();
+    all_skips_union.extend(df.skip_ops.iter().copied());
+    for (&op_norm, rn) in &df.fused_rmsnorm_q8_1 {
+        let sub = format!("fused_rmsnorm_q8_1[{op_norm}]");
+        claim_anchor(op_norm, &sub)?;
+        let (n_norm, _, ins_n, outs_n, _, _) = compute_at(op_norm, &sub)?;
+        let OpKind::RmsNorm { weight, .. } = &n_norm.op else {
+            return Err(err(&sub, "anchor is not RmsNorm".to_owned()));
+        };
+        if let Some(w) = weight
+            && weight_dense_dtype(w).and_then(GgmlType::from_dtype).is_none()
+        {
+            return Err(err(&sub, "unsupported RmsNorm weight dtype".to_owned()));
+        }
+        let in_d = graph
+            .value_desc(ins_n[0].0)
+            .ok_or_else(|| err(&sub, "missing RmsNorm input desc".to_owned()))?;
+        let dim = *in_d.shape.last().unwrap_or(&0);
+        let rows = in_d.numel().unwrap_or(0) / dim.max(1);
+        if !matches!(in_d.dtype, DType::Bf16 | DType::F32)
+            || dim == 0
+            || dim != rn.dim
+            || rows == 0
+            || rows != rn.rows
+            || rows > GGML_MMVQ_MAX_BATCH_SIZE
+        {
+            return Err(err(&sub, "RmsNorm shape/dtype/batch mismatch".to_owned()));
+        }
+        if outs_n[0].0 != rn.norm_out_val || graph_outputs.contains(&rn.norm_out_val) {
+            return Err(err(
+                &sub,
+                "norm_out_val mismatch or is a graph output".to_owned(),
+            ));
+        }
+        let q8_need = ((rows * GgmlType::q8_1_row_bytes(dim)) as u64).next_multiple_of(256);
+        if rn.required_quant_scratch_bytes < q8_need {
+            return Err(err(
+                &sub,
+                format!(
+                    "required_quant_scratch_bytes {} < {q8_need}",
+                    rn.required_quant_scratch_bytes
+                ),
+            ));
+        }
+        let mut own_ops: BTreeSet<usize> = BTreeSet::new();
+        let mut span_end = op_norm;
+        if let Some(raw_cons) = consumers.get(&rn.norm_out_val) {
+            for &c_op in raw_cons {
+                if all_skips_union.contains(&c_op) {
+                    let is_swiglu_member = ggml_swiglu_consumers_of
+                        .get(&rn.norm_out_val)
+                        .is_some_and(|sws| {
+                            sws.iter().any(|sw_op| {
+                                df.fused_ggml_swiglu
+                                    .get(sw_op)
+                                    .is_some_and(|sw| sw.op_gate == c_op || sw.op_up == c_op)
+                            })
+                        });
+                    let is_sib_ggml_member = df.fused_sibling_linear.values().any(|s| {
+                        s.is_ggml
+                            && s.in_features == dim
+                            && s.in_val == rn.norm_out_val
+                            && s.members[1..].iter().any(|m| m.op_idx == c_op)
+                    });
+                    if is_swiglu_member || is_sib_ggml_member {
+                        continue;
+                    }
+                    return Err(err(
+                        &sub,
+                        format!(
+                            "fused_rmsnorm_q8_1 output feeds skipped op {c_op} outside GGML SwiGLU/sibling-Linear consumers"
+                        ),
+                    ));
+                }
+                if !in_seg(c_op) {
+                    return Err(err(
+                        &sub,
+                        format!("consumer {c_op} outside segment"),
+                    ));
+                }
+                if let Some(sib) = df
+                    .fused_sibling_linear
+                    .get(&c_op)
+                    .filter(|s| s.is_ggml && s.in_features == dim)
+                {
+                    for m in &sib.members {
+                        own_ops.insert(m.op_idx);
+                        span_end = span_end.max(m.op_idx);
+                    }
+                    continue;
+                }
+                let (cn, ck, _, _, _, _) = compute_at(c_op, &sub)?;
+                if matches!(
+                    ck,
+                    "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q4k_linear"
+                ) && cn.inputs.first() == Some(&rn.norm_out_val)
+                    && matches!(&cn.op, OpKind::Linear { in_features, .. } if *in_features == dim)
+                {
+                    own_ops.insert(c_op);
+                    span_end = span_end.max(c_op);
+                } else {
+                    return Err(err(
+                        &sub,
+                        format!("non-GGML or mismatched consumer {c_op}"),
+                    ));
+                }
+            }
+        }
+        if let Some(sw_ops) = ggml_swiglu_consumers_of.get(&rn.norm_out_val) {
+            for &sw_op in sw_ops {
+                own_ops.insert(sw_op);
+                span_end = span_end.max(sw_op);
+            }
+        }
+        if own_ops.is_empty() {
+            return Err(err(&sub, "fused_rmsnorm_q8_1 has no GGML consumers".to_owned()));
+        }
+        for mid in (op_norm + 1)..=span_end {
+            if all_skips_union.contains(&mid) || own_ops.contains(&mid) {
+                continue;
+            }
+            if opt.fused_mod_quant.contains_key(&mid)
+                || opt.fused_act_prologues.contains_key(&mid)
+                || opt.swiglu_linear_out.contains_key(&mid)
+                || df.fused_rmsnorm_q8_1.contains_key(&mid)
+                || df.fused_ggml_swiglu.contains_key(&mid)
+                || df.fused_sibling_linear.get(&mid).is_some_and(|s| s.is_ggml)
+                || compute_at(mid, &sub).is_ok_and(|(_, ck, _, _, _, _)| {
+                    matches!(
+                        ck,
+                        "gemm_int8_mma"
+                            | "gemm_fp8_tma"
+                            | "cuda_backend::ggml_q8_0_linear"
+                            | "cuda_backend::ggml_q4k_linear"
+                    )
+                })
+            {
+                return Err(err(
+                    &sub,
+                    format!("intervening op {mid} clobbers quant_act_scratch before last consumer {span_end}"),
+                ));
+            }
+        }
+    }
+
+    // 7. Pass F_SSM_CONV (`fused_ssm_conv`).
+    for (&op_silu, cp) in &df.fused_ssm_conv {
+        let sub = format!("fused_ssm_conv[{op_silu}]");
+        claim_anchor(op_silu, &sub)?;
+        let (n_silu, _, _, _, _, _) = compute_at(op_silu, &sub)?;
+        if !matches!(n_silu.op, OpKind::Elementwise(ElementwiseOp::Silu)) {
+            return Err(err(&sub, "anchor is not Silu".to_owned()));
+        }
+        if !(cp.op_cat < cp.op_conv && cp.op_conv < op_silu) {
+            return Err(err(
+                &sub,
+                format!(
+                    "invalid ordering op_cat={} op_conv={} op_silu={op_silu}",
+                    cp.op_cat, cp.op_conv
+                ),
+            ));
+        }
+        let (n_cat, _, _, _, _, _) = compute_at(cp.op_cat, &sub)?;
+        if !matches!(n_cat.op, OpKind::Concat { .. }) {
+            return Err(err(&sub, "op_cat is not Concat".to_owned()));
+        }
+        let (n_pi, _, _, _, _, _) = compute_at(cp.op_perm_in, &sub)?;
+        if !matches!(&n_pi.op, OpKind::Permute { dims } if dims.as_slice() == [0, 2, 1]) {
+            return Err(err(&sub, "op_perm_in is not Permute([0, 2, 1])".to_owned()));
+        }
+        let (n_conv, _, _, _, _, _) = compute_at(cp.op_conv, &sub)?;
+        if !matches!(
+            &n_conv.op,
+            OpKind::Conv2d {
+                in_channels,
+                out_channels,
+                kernel: [1, 4],
+                stride: [1, 1],
+                padding: [0, 0],
+                groups,
+                bias: None,
+                ..
+            } if *in_channels == cp.channels
+                && *out_channels == cp.channels
+                && *groups == cp.channels
+                && cp.channels >= 128
+                && cp.channels.is_multiple_of(128)
+        ) {
+            return Err(err(
+                &sub,
+                "op_conv does not match depthwise K=[1,4] Conv2d preconditions".to_owned(),
+            ));
+        }
+        if let Some(op_sl) = cp.op_slice_next {
+            let (n_sl, _, _, _, _, _) = compute_at(op_sl, &sub)?;
+            if !matches!(&n_sl.op, OpKind::Slice { start, len: 3, .. } if *start == cp.seq_len) {
+                return Err(err(&sub, "op_slice_next is not matching tail Slice".to_owned()));
+            }
+        }
+        let _ = check_slice_in_backing(
+            &cp.hist_in_slice,
+            arena_backing_bytes,
+            &format!("{seg_ctx}.decode_fusions.{sub}.hist_in"),
+        )?;
+        let _ = check_slice_in_backing(
+            &cp.raw_slice,
+            arena_backing_bytes,
+            &format!("{seg_ctx}.decode_fusions.{sub}.raw"),
+        )?;
+        if let Some(ho) = cp.hist_out_slice {
+            let _ = check_slice_in_backing(
+                &ho,
+                arena_backing_bytes,
+                &format!("{seg_ctx}.decode_fusions.{sub}.hist_out"),
+            )?;
+        }
+        if let Some((_, sn)) = cp.snap_out {
+            let _ = check_slice_in_backing(
+                &sn,
+                arena_backing_bytes,
+                &format!("{seg_ctx}.decode_fusions.{sub}.snap_out"),
+            )?;
+        }
+        for &dv in &cp.requires_direct_inputs {
+            if !graph_inputs.contains(&dv) {
+                return Err(err(
+                    &sub,
+                    format!("requires_direct_inputs value {dv} is not a graph input"),
+                ));
+            }
+        }
+        if let Some(sop) = cp.depends_on_sibling_op
+            && !df.fused_sibling_linear.contains_key(&sop)
+        {
+            return Err(err(
+                &sub,
+                format!("depends_on_sibling_op {sop} missing from fused_sibling_linear"),
+            ));
+        }
+        let sk_set: BTreeSet<usize> = cp.skipped_ops.iter().copied().collect();
+        for &req_sk in [cp.op_cat, cp.op_perm_in, cp.op_conv]
+            .iter()
+            .chain(cp.op_slice_next.iter())
+        {
+            if !sk_set.contains(&req_sk) && !opt.skip_ops.contains(&req_sk) {
+                return Err(err(
+                    &sub,
+                    format!("required conv op {req_sk} not in skipped_ops"),
+                ));
+            }
+        }
+        for &sk in &cp.skipped_ops {
+            let (ns, _, _, _, _, _) = compute_at(sk, &sub)?;
+            if !matches!(
+                ns.op,
+                OpKind::Concat { .. }
+                    | OpKind::Permute { .. }
+                    | OpKind::Conv2d { .. }
+                    | OpKind::Reshape { .. }
+                    | OpKind::Cast { .. }
+                    | OpKind::Slice { .. }
+            ) {
+                return Err(err(
+                    &sub,
+                    format!("conv skipped op {sk} has illegal kind {:?}", ns.op.tag()),
+                ));
+            }
+            claim_skip(sk, &sub)?;
+        }
+    }
+
+    // 8. Pass F_GDN_DECAY (`fused_gdn_decay_beta`).
+    for (&op_dec, dp) in &df.fused_gdn_decay_beta {
+        let sub = format!("fused_gdn_decay_beta[{op_dec}]");
+        claim_anchor(op_dec, &sub)?;
+        let (n_dec, _, _, _, _, _) = compute_at(op_dec, &sub)?;
+        let valid_anchor = if dp.a_log_from_neg_ssm_a {
+            matches!(n_dec.op, OpKind::Elementwise(ElementwiseOp::Mul))
+        } else {
+            matches!(n_dec.op, OpKind::GdnDecayGate { .. })
+        };
+        if !valid_anchor {
+            return Err(err(
+                &sub,
+                "anchor op kind does not match a_log_from_neg_ssm_a".to_owned(),
+            ));
+        }
+        let _ = check_slice_in_backing(
+            &dp.alpha_slice,
+            arena_backing_bytes,
+            &format!("{seg_ctx}.decode_fusions.{sub}.alpha"),
+        )?;
+        let _ = check_slice_in_backing(
+            &dp.gate_out_slice,
+            arena_backing_bytes,
+            &format!("{seg_ctx}.decode_fusions.{sub}.gate_out"),
+        )?;
+        if let Some(bs) = dp.beta_in_slice {
+            let _ = check_slice_in_backing(
+                &bs,
+                arena_backing_bytes,
+                &format!("{seg_ctx}.decode_fusions.{sub}.beta_in"),
+            )?;
+        }
+        if let Some(bs) = dp.beta_out_slice {
+            let _ = check_slice_in_backing(
+                &bs,
+                arena_backing_bytes,
+                &format!("{seg_ctx}.decode_fusions.{sub}.beta_out"),
+            )?;
+        }
+        for &dv in &dp.requires_direct_inputs {
+            if !graph_inputs.contains(&dv) {
+                return Err(err(
+                    &sub,
+                    format!("requires_direct_inputs value {dv} is not a graph input"),
+                ));
+            }
+        }
+        for &sop in &dp.depends_on_sibling_ops {
+            if !df.fused_sibling_linear.contains_key(&sop) {
+                return Err(err(
+                    &sub,
+                    format!("depends_on_sibling_ops {sop} missing from fused_sibling_linear"),
+                ));
+            }
+        }
+        let min_attn = ((dp.rows * dp.num_v_heads * 4) as u64)
+            .next_multiple_of(256)
+            .saturating_mul(4);
+        if dp.required_f32_attn_bytes < min_attn {
+            return Err(err(
+                &sub,
+                format!(
+                    "required_f32_attn_bytes {} < {min_attn}",
+                    dp.required_f32_attn_bytes
+                ),
+            ));
+        }
+        for &sk in &dp.skipped_ops {
+            let (ns, _, _, _, _, _) = compute_at(sk, &sub)?;
+            if !matches!(
+                ns.op,
+                OpKind::Elementwise(
+                    ElementwiseOp::Sigmoid | ElementwiseOp::Add | ElementwiseOp::Softplus
+                ) | OpKind::WeightConst { .. }
+                    | OpKind::Expand { .. }
+            ) {
+                return Err(err(
+                    &sub,
+                    format!("decay skipped op {sk} has illegal kind {:?}", ns.op.tag()),
+                ));
+            }
+            claim_skip(sk, &sub)?;
+        }
+    }
+
+    // 9. Pass F6a (`f32_full_attn`).
+    for (&op_qkv, fa) in &df.f32_full_attn {
+        let sub = format!("f32_full_attn[{op_qkv}]");
+        if fa.op_qkv != op_qkv {
+            return Err(err(&sub, "key != op_qkv".to_owned()));
+        }
+        let Some(sib) = df.fused_sibling_linear.get(&op_qkv) else {
+            return Err(err(
+                &sub,
+                "op_qkv missing from fused_sibling_linear".to_owned(),
+            ));
+        };
+        if !sib.is_ggml || sib.members.len() != 3 || !sib.keep_f32 {
+            return Err(err(
+                &sub,
+                "op_qkv sibling linear must be 3-way GGML with keep_f32".to_owned(),
+            ));
+        }
+        let (n_qn, _, _, _, _, _) = compute_at(fa.op_qn, &sub)?;
+        let (n_kn, _, _, _, _, _) = compute_at(fa.op_kn, &sub)?;
+        let (n_qr, _, _, _, _, _) = compute_at(fa.op_qr, &sub)?;
+        let (n_kr, _, _, _, _, _) = compute_at(fa.op_kr, &sub)?;
+        let (n_attn, _, _, _, _, _) = compute_at(fa.op_attn, &sub)?;
+        let (n_o, k_o, _, _, _, _) = compute_at(fa.op_o, &sub)?;
+        if !matches!(n_qn.op, OpKind::RmsNorm { .. })
+            || !matches!(n_kn.op, OpKind::RmsNorm { .. })
+            || !matches!(n_qr.op, OpKind::RopePos { .. })
+            || !matches!(n_kr.op, OpKind::RopePos { .. })
+            || !matches!(
+                n_attn.op,
+                OpKind::KvAttention {
+                    sliding_window: None,
+                    has_prefix: true,
+                    has_new_kv: true,
+                    has_kv_len: true,
+                    scatter_into_prefix: true,
+                    ..
+                }
+            )
+            || !matches!(
+                k_o,
+                "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q4k_linear"
+            )
+            || !matches!(n_o.op, OpKind::Linear { bias: None, .. })
+        {
+            return Err(err(&sub, "F32 full-attn chain op kind mismatch".to_owned()));
+        }
+        if !(op_qkv < fa.op_qn
+            && fa.op_qn < fa.op_qr
+            && fa.op_qr < fa.op_attn
+            && op_qkv < fa.op_kn
+            && fa.op_kn < fa.op_kr
+            && fa.op_kr < fa.op_attn
+            && fa.op_attn < fa.op_o)
+        {
+            return Err(err(&sub, "F32 full-attn op ordering violated".to_owned()));
+        }
+        if let Some(g) = &fa.gated {
+            let (n_sq, _, _, _, _, _) = compute_at(g.op_sq, &sub)?;
+            let (n_sg, _, _, _, _, _) = compute_at(g.op_sg, &sub)?;
+            let (n_sig, _, _, _, _, _) = compute_at(g.op_sig, &sub)?;
+            let (n_mul, _, _, _, _, _) = compute_at(g.op_mul, &sub)?;
+            if !matches!(n_sq.op, OpKind::Slice { axis: 3, start: 0, len: 1 })
+                || !matches!(n_sg.op, OpKind::Slice { axis: 3, start: 1, len: 1 })
+                || !matches!(n_sig.op, OpKind::Elementwise(ElementwiseOp::Sigmoid))
+                || !matches!(n_mul.op, OpKind::Elementwise(ElementwiseOp::Mul))
+                || !(op_qkv < g.op_sq
+                    && g.op_sq < fa.op_qn
+                    && op_qkv < g.op_sg
+                    && g.op_sg < fa.op_attn
+                    && g.op_sig < g.op_mul
+                    && fa.op_attn < g.op_mul
+                    && g.op_mul < fa.op_o)
+            {
+                return Err(err(&sub, "gated F32 full-attn chain mismatch".to_owned()));
+            }
+            claim_anchor(g.op_mul, &sub)?;
+            claim_skip(g.op_sig, &sub)?;
+            let _ = check_slice_in_backing(
+                &g.gate_plan.y_slice,
+                arena_backing_bytes,
+                &format!("{seg_ctx}.decode_fusions.{sub}.gate_y"),
+            )?;
+            let _ = check_slice_in_backing(
+                &g.gate_plan.gate_slice,
+                arena_backing_bytes,
+                &format!("{seg_ctx}.decode_fusions.{sub}.gate_in"),
+            )?;
+        }
+        for &(v, sl) in &fa.f32_val_slots {
+            match sl {
+                F32DecodeSlot::Res => {
+                    return Err(err(
+                        &sub,
+                        format!("F32 full-attn must not write Res slot for {v}"),
+                    ));
+                }
+                F32DecodeSlot::Lin(off) if off >= fa.required_f32_lin_bytes => {
+                    return Err(err(
+                        &sub,
+                        format!("Lin slot offset {off} exceeds required_f32_lin_bytes"),
+                    ));
+                }
+                F32DecodeSlot::Attn(off) if off >= fa.required_f32_attn_bytes => {
+                    return Err(err(
+                        &sub,
+                        format!("Attn slot offset {off} exceeds required_f32_attn_bytes"),
+                    ));
+                }
+                _ => {}
+            }
+            all_f32_slots.insert(v, sl);
+        }
+        f32_lin_spans.push((fa.lin_span.0, fa.lin_span.1, sub));
+    }
+
+    // 10. Pass F_GDN_F32 (`f32_gdn_layers`).
+    for (&op_gdn, gdn) in &df.f32_gdn_layers {
+        let sub = format!("f32_gdn_layers[{op_gdn}]");
+        if gdn.op_gdn != op_gdn {
+            return Err(err(&sub, "key != op_gdn".to_owned()));
+        }
+        let Some(sib) = df.fused_sibling_linear.get(&gdn.op_sib) else {
+            return Err(err(
+                &sub,
+                "op_sib missing from fused_sibling_linear".to_owned(),
+            ));
+        };
+        if !sib.keep_f32 || !matches!(sib.members.len(), 2 | 4) {
+            return Err(err(
+                &sub,
+                "op_sib must be 2- or 4-way sibling linear with keep_f32".to_owned(),
+            ));
+        }
+        let Some(cp) = df.fused_ssm_conv.get(&gdn.op_conv_silu) else {
+            return Err(err(
+                &sub,
+                "op_conv_silu missing from fused_ssm_conv".to_owned(),
+            ));
+        };
+        if cp.seq_len != 1 {
+            return Err(err(&sub, "F_GDN_F32 requires conv seq_len == 1".to_owned()));
+        }
+        let Some(dp) = df.fused_gdn_decay_beta.get(&gdn.op_decay) else {
+            return Err(err(
+                &sub,
+                "op_decay missing from fused_gdn_decay_beta".to_owned(),
+            ));
+        };
+        if dp.rows != 1 {
+            return Err(err(&sub, "F_GDN_F32 requires decay rows == 1".to_owned()));
+        }
+        let (n_gdn, _, _, _, _, _) = compute_at(op_gdn, &sub)?;
+        let (n_ymul, _, _, _, _, _) = compute_at(gdn.op_ymul, &sub)?;
+        let (n_so, _, _, _, _, _) = compute_at(gdn.op_ssm_out, &sub)?;
+        if !matches!(
+            n_gdn.op,
+            OpKind::DeltaNet {
+                has_state_in: true,
+                ..
+            }
+        ) || !matches!(n_ymul.op, OpKind::Elementwise(ElementwiseOp::Mul))
+            || !matches!(n_so.op, OpKind::Linear { bias: None, .. })
+        {
+            return Err(err(&sub, "GDN F32 anchor op kind mismatch".to_owned()));
+        }
+        if !(gdn.op_sib < gdn.op_conv_silu
+            && gdn.op_conv_silu < gdn.op_l2_anchor
+            && gdn.op_l2_anchor < op_gdn
+            && op_gdn < gdn.op_ymul
+            && gdn.op_ymul < gdn.op_ssm_out)
+        {
+            return Err(err(&sub, "GDN F32 op ordering violated".to_owned()));
+        }
+        claim_anchor(gdn.op_l2_anchor, &sub)?;
+        claim_anchor(gdn.op_ymul, &sub)?;
+        let hist_need = gdn
+            .hist_tmp_attn_off
+            .saturating_add((3 * cp.channels * 4) as u64);
+        if hist_need > gdn.required_f32_attn_bytes {
+            return Err(err(
+                &sub,
+                format!(
+                    "hist_tmp_attn_off + hist ({hist_need}) exceeds required_f32_attn_bytes ({})",
+                    gdn.required_f32_attn_bytes
+                ),
+            ));
+        }
+        for &sk in &gdn.skipped_ops {
+            let (ns, _, _, _, _, _) = compute_at(sk, &sub)?;
+            if !matches!(
+                ns.op,
+                OpKind::Slice { .. }
+                    | OpKind::RmsNorm { .. }
+                    | OpKind::Elementwise(
+                        ElementwiseOp::Scale(_) | ElementwiseOp::Silu | ElementwiseOp::Mul
+                    )
+                    | OpKind::WeightConst { .. }
+                    | OpKind::Expand { .. }
+                    | OpKind::Reshape { .. }
+            ) {
+                return Err(err(
+                    &sub,
+                    format!("GDN skipped op {sk} has illegal kind {:?}", ns.op.tag()),
+                ));
+            }
+            claim_skip(sk, &sub)?;
+        }
+        for &(v, sl) in &gdn.f32_val_slots {
+            match sl {
+                F32DecodeSlot::Res => {
+                    return Err(err(
+                        &sub,
+                        format!("GDN F32 must not write Res slot for {v}"),
+                    ));
+                }
+                F32DecodeSlot::Lin(off) if off >= gdn.required_f32_lin_bytes => {
+                    return Err(err(
+                        &sub,
+                        format!("Lin slot offset {off} exceeds required_f32_lin_bytes"),
+                    ));
+                }
+                F32DecodeSlot::Attn(off) if off >= gdn.required_f32_attn_bytes => {
+                    return Err(err(
+                        &sub,
+                        format!("Attn slot offset {off} exceeds required_f32_attn_bytes"),
+                    ));
+                }
+                _ => {}
+            }
+            all_f32_slots.insert(v, sl);
+        }
+        f32_lin_spans.push((gdn.lin_span.0, gdn.lin_span.1, sub));
+    }
+
+    // 11. Pass F_SIGMOID_GATE (`fused_sigmoid_gate`).
+    for (&op_mul, sg) in &df.fused_sigmoid_gate {
+        let sub = format!("fused_sigmoid_gate[{op_mul}]");
+        claim_anchor(op_mul, &sub)?;
+        let (n_mul, _, _, outs_mul, _, _) = compute_at(op_mul, &sub)?;
+        if !matches!(n_mul.op, OpKind::Elementwise(ElementwiseOp::Mul)) {
+            return Err(err(&sub, "anchor is not Mul".to_owned()));
+        }
+        if sg.op_sig >= op_mul {
+            return Err(err(&sub, "op_sig must precede op_mul".to_owned()));
+        }
+        let (n_sig, _, _, _, _, _) = compute_at(sg.op_sig, &sub)?;
+        if !matches!(n_sig.op, OpKind::Elementwise(ElementwiseOp::Sigmoid)) {
+            return Err(err(&sub, "op_sig is not Sigmoid".to_owned()));
+        }
+        claim_skip(sg.op_sig, &sub)?;
+        let _ = check_slice_in_backing(
+            &sg.y_slice,
+            arena_backing_bytes,
+            &format!("{seg_ctx}.decode_fusions.{sub}.y"),
+        )?;
+        let _ = check_slice_in_backing(
+            &sg.gate_slice,
+            arena_backing_bytes,
+            &format!("{seg_ctx}.decode_fusions.{sub}.gate"),
+        )?;
+        let out_sl = opt
+            .alias_slice
+            .get(&outs_mul[0].0)
+            .copied()
+            .unwrap_or(outs_mul[0].1);
+        let partial_overlap = (out_sl.offset != sg.gate_slice.offset
+            && ranges_overlap(
+                out_sl.offset,
+                out_sl.len,
+                sg.gate_slice.offset,
+                sg.gate_slice.len,
+            ))
+            || (out_sl.offset != sg.y_slice.offset
+                && ranges_overlap(out_sl.offset, out_sl.len, sg.y_slice.offset, sg.y_slice.len));
+        if partial_overlap {
+            return Err(err(
+                &sub,
+                "output slice partially overlaps y_slice or gate_slice".to_owned(),
+            ));
+        }
+        for mid in (sg.op_sig + 1)..op_mul {
+            if opt.skip_ops.contains(&mid) {
+                continue;
+            }
+            if df.fused_sibling_linear.contains_key(&mid)
+                || df.fused_ggml_swiglu.contains_key(&mid)
+                || slice_overlaps_base_writes(sg.gate_slice, mid)
+            {
+                return Err(err(
+                    &sub,
+                    format!("intervening op {mid} clobbers sigmoid gate_slice"),
+                ));
+            }
+        }
+    }
+
+    // 12. Pairwise disjointness of `f32_decode_scratch.lin` spans from F6a and F_GDN_F32.
+    f32_lin_spans.sort_by_key(|&(s, e, _)| (s, e));
+    for pair in f32_lin_spans.windows(2) {
+        let (s0, e0, ref ctx0) = pair[0];
+        let (s1, e1, ref ctx1) = pair[1];
+        if e0 > s1 {
+            return Err(err(
+                "f32_lin_scratch",
+                format!(
+                    "overlapping f32_decode_scratch.lin spans: {ctx0} [{s0}..{e0}) overlaps {ctx1} [{s1}..{e1})"
+                ),
+            ));
+        }
+    }
+
+    // 13. Pass F6b (`f32_residual_chain`).
+    if let Some(chain) = &df.f32_residual_chain {
+        let sub = "f32_residual_chain";
+        let (n_emb, _, _, _, _, _) = compute_at(chain.op_emb, sub)?;
+        if !matches!(n_emb.op, OpKind::Embedding { .. }) {
+            return Err(err(sub, "op_emb is not Embedding".to_owned()));
+        }
+        let (n_fn, _, _, outs_fn, _, _) = compute_at(chain.op_first_norm, sub)?;
+        if !matches!(n_fn.op, OpKind::RmsNorm { .. })
+            || outs_fn[0].0 != chain.first_norm_out_val
+            || chain.steps.is_empty()
+        {
+            return Err(err(
+                sub,
+                "invalid op_first_norm or empty residual chain".to_owned(),
+            ));
+        }
+        let q8_need = (GgmlType::q8_1_row_bytes(chain.hidden_dim) as u64).next_multiple_of(256);
+        if chain.required_quant_scratch_bytes < q8_need
+            || chain.required_f32_bytes < (chain.hidden_dim * 4) as u64
+        {
+            return Err(err(sub, "insufficient F6b scratch sizing".to_owned()));
+        }
+        let last_idx = chain.steps.len() - 1;
+        for (si, st) in chain.steps.iter().enumerate() {
+            let step_sub = format!("f32_residual_chain.step[{si}]");
+            claim_anchor(st.op_add, &step_sub)?;
+            claim_skip(st.op_norm, &step_sub)?;
+            if !(st.op_sub < st.op_add && st.op_add < st.op_norm) {
+                return Err(err(&step_sub, "step ordering violated".to_owned()));
+            }
+            let (n_sub, k_sub, _, _, _, _) = compute_at(st.op_sub, &step_sub)?;
+            let (n_add, _, _, _, _, _) = compute_at(st.op_add, &step_sub)?;
+            let (n_norm, _, _, _, _, _) = compute_at(st.op_norm, &step_sub)?;
+            if !matches!(
+                k_sub,
+                "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q4k_linear"
+            ) || !matches!(
+                &n_sub.op,
+                OpKind::Linear { out_features, bias: None, .. } if *out_features == chain.hidden_dim
+            ) || !matches!(n_add.op, OpKind::Elementwise(ElementwiseOp::Add))
+                || !matches!(n_norm.op, OpKind::RmsNorm { .. })
+            {
+                return Err(err(&step_sub, "step op kinds/dims mismatch".to_owned()));
+            }
+            if st.plan.write_norm_to_attn != (si == last_idx) {
+                return Err(err(
+                    &step_sub,
+                    "write_norm_to_attn must be true iff final residual step".to_owned(),
+                ));
+            }
+            if df.fused_rmsnorm_q8_1.contains_key(&st.op_norm) {
+                return Err(err(
+                    &step_sub,
+                    "step op_norm must not remain in fused_rmsnorm_q8_1".to_owned(),
+                ));
+            }
+            // Verify step's sublayer `Lin` interval does not overlap any F6a / F_GDN_F32 `Lin` span!
+            for &(s, e, ref owner) in &f32_lin_spans {
+                if !(st.op_add <= s || st.op_sub >= e) {
+                    return Err(err(
+                        &step_sub,
+                        format!(
+                            "residual sublayer [{}, {}) collides with {owner} Lin span [{s}, {e})",
+                            st.op_sub, st.op_add
+                        ),
+                    ));
+                }
+            }
+            for &(v, sl) in &st.f32_val_slots {
+                all_f32_slots.insert(v, sl);
+            }
+        }
+    }
+
+    // 14. Pass F5 (`fused_add_rmsnorm_bf16`).
+    for (&op_add, ar) in &df.fused_add_rmsnorm_bf16 {
+        let sub = format!("fused_add_rmsnorm_bf16[{op_add}]");
+        claim_anchor(op_add, &sub)?;
+        let (n_add, _, ins_add, outs_add, _, _) = compute_at(op_add, &sub)?;
+        if !matches!(n_add.op, OpKind::Elementwise(ElementwiseOp::Add)) || ins_add.len() < 2 {
+            return Err(err(&sub, "anchor is not 2-input Add".to_owned()));
+        }
+        let add_d = graph
+            .value_desc(outs_add[0].0)
+            .ok_or_else(|| err(&sub, "missing Add output desc".to_owned()))?;
+        if add_d.dtype != DType::Bf16 {
+            return Err(err(&sub, "Add output must be BF16".to_owned()));
+        }
+        if ar.op_norm <= op_add {
+            return Err(err(&sub, "op_norm must follow op_add".to_owned()));
+        }
+        for mid in (op_add + 1)..ar.op_norm {
+            if opt.skip_ops.contains(&mid) {
+                continue;
+            }
+            let (nm, _, _, _, _, _) = compute_at(mid, &sub)?;
+            if !matches!(nm.op, OpKind::BlockEnter(_) | OpKind::BlockExit(_)) {
+                return Err(err(
+                    &sub,
+                    format!("illegal op {mid} ({:?}) between Add and RmsNorm", nm.op.tag()),
+                ));
+            }
+        }
+        let (n_norm, _, _, _, _, _) = compute_at(ar.op_norm, &sub)?;
+        if !matches!(n_norm.op, OpKind::RmsNorm { .. }) {
+            return Err(err(&sub, "op_norm is not RmsNorm".to_owned()));
+        }
+        claim_skip(ar.op_norm, &sub)?;
+        let _ = check_slice_in_backing(
+            &ar.norm_out_slice,
+            arena_backing_bytes,
+            &format!("{seg_ctx}.decode_fusions.{sub}.norm_out"),
+        )?;
+        let res_sl = opt
+            .alias_slice
+            .get(&ins_add[0].0)
+            .copied()
+            .unwrap_or(ins_add[0].1);
+        let x_sl = opt
+            .alias_slice
+            .get(&ins_add[1].0)
+            .copied()
+            .unwrap_or(ins_add[1].1);
+        let u_sl = outs_add[0].1;
+        let dim = *add_d.shape.last().unwrap_or(&1);
+        let rows = add_d.numel().unwrap_or(0) / dim.max(1);
+        let norm_races_inputs = rows > 1
+            && ((ranges_overlap(
+                ar.norm_out_slice.offset,
+                ar.norm_out_slice.len,
+                res_sl.offset,
+                res_sl.len,
+            ) && ar.norm_out_slice.offset != res_sl.offset)
+                || (ranges_overlap(
+                    ar.norm_out_slice.offset,
+                    ar.norm_out_slice.len,
+                    x_sl.offset,
+                    x_sl.len,
+                ) && ar.norm_out_slice.offset != x_sl.offset));
+        if ranges_overlap(ar.norm_out_slice.offset, ar.norm_out_slice.len, u_sl.offset, u_sl.len)
+            || ranges_overlap(u_sl.offset, u_sl.len, res_sl.offset, res_sl.len)
+            || ranges_overlap(u_sl.offset, u_sl.len, x_sl.offset, x_sl.len)
+            || norm_races_inputs
+        {
+            return Err(err(
+                &sub,
+                "Add+RmsNorm output/residual slice overlap hazard".to_owned(),
+            ));
+        }
+    }
+
+    // 15. Pass F7 (`parallel_qk_attn`).
+    for (&op_attn, pqk) in &df.parallel_qk_attn {
+        let sub = format!("parallel_qk_attn[{op_attn}]");
+        claim_anchor(op_attn, &sub)?;
+        if plan.residency_mode != ResidencyMode::FullResident {
+            return Err(err(
+                &sub,
+                "parallel_qk_attn requires ResidencyMode::FullResident".to_owned(),
+            ));
+        }
+        let has_copy_op = (start_op..end_op).any(|i| {
+            matches!(
+                plan.schedule.get(i),
+                Some(
+                    ScheduleOp::WeightH2D { .. }
+                        | ScheduleOp::SignalCopyReady { .. }
+                        | ScheduleOp::WaitCopyReady { .. }
+                        | ScheduleOp::SignalCopyFree { .. }
+                        | ScheduleOp::WaitCopyFree { .. }
+                )
+            )
+        });
+        if has_copy_op {
+            return Err(err(
+                &sub,
+                "parallel_qk_attn forbidden when segment contains copy-stream ops".to_owned(),
+            ));
+        }
+        let (n_attn, _, ins_attn, _, _, _) = compute_at(op_attn, &sub)?;
+        if !matches!(
+            n_attn.op,
+            OpKind::KvAttention {
+                sliding_window: None,
+                has_prefix: true,
+                has_new_kv: true,
+                has_kv_len: true,
+                scatter_into_prefix: true,
+                ..
+            }
+        ) {
+            return Err(err(
+                &sub,
+                "anchor is not scatter-into-prefix KvAttention".to_owned(),
+            ));
+        }
+        let (n_qn, _, ins_qn, outs_qn, _, _) = compute_at(pqk.op_qn, &sub)?;
+        let (n_kn, _, ins_kn, outs_kn, _, _) = compute_at(pqk.op_kn, &sub)?;
+        let (n_qr, _, _, outs_qr, _, _) = compute_at(pqk.op_qr, &sub)?;
+        let (n_kr, _, _, outs_kr, _, _) = compute_at(pqk.op_kr, &sub)?;
+        if !matches!(n_qn.op, OpKind::RmsNorm { .. })
+            || !matches!(n_kn.op, OpKind::RmsNorm { .. })
+            || !matches!(n_qr.op, OpKind::RopePos { .. })
+            || !matches!(n_kr.op, OpKind::RopePos { .. })
+            || !(pqk.op_qn < pqk.op_qr && pqk.op_qr < op_attn)
+            || !(pqk.op_kn < pqk.op_kr && pqk.op_kr < op_attn)
+        {
+            return Err(err(
+                &sub,
+                "parallel QK op kinds or ordering violated".to_owned(),
+            ));
+        }
+        claim_skip(pqk.op_qn, &sub)?;
+        claim_skip(pqk.op_kn, &sub)?;
+        claim_skip(pqk.op_qr, &sub)?;
+        claim_skip(pqk.op_kr, &sub)?;
+        for &dv in &pqk.requires_direct_inputs_for_disjoint {
+            if !graph_inputs.contains(&dv) {
+                return Err(err(
+                    &sub,
+                    format!("requires_direct_inputs_for_disjoint {dv} is not a graph input"),
+                ));
+            }
+        }
+        if let Some(f6a_op) = pqk.requires_f32_full_attn_op
+            && !df.f32_full_attn.contains_key(&f6a_op)
+        {
+            return Err(err(
+                &sub,
+                format!("requires_f32_full_attn_op {f6a_op} missing from f32_full_attn"),
+            ));
+        }
+        if let Some(sib_op) = pqk.requires_non_f32_sibling_op
+            && !df
+                .fused_sibling_linear
+                .get(&sib_op)
+                .is_some_and(|s| !s.keep_f32)
+        {
+            return Err(err(
+                &sub,
+                format!("requires_non_f32_sibling_op {sib_op} invalid"),
+            ));
+        }
+        if pqk.inplace_qk_in_scratch {
+            let Some(sib_op) = pqk.inplace_sibling_op else {
+                return Err(err(
+                    &sub,
+                    "inplace_qk_in_scratch requires inplace_sibling_op".to_owned(),
+                ));
+            };
+            if !df
+                .fused_sibling_linear
+                .get(&sib_op)
+                .is_some_and(|s| !s.keep_f32)
+            {
+                return Err(err(
+                    &sub,
+                    format!("inplace_sibling_op {sib_op} is not a non-F32 sibling linear"),
+                ));
+            }
+        }
+        // Verify Q-branch vs K+V-branch memory disjointness.
+        let (qn_out, kn_out) = (outs_qn[0].0, outs_kn[0].0);
+        let (qr_out, kr_out, v_val) = (outs_qr[0].0, outs_kr[0].0, ins_attn[2].0);
+        if pqk.requires_f32_full_attn_op.is_some()
+            && all_f32_slots.contains_key(&qn_out)
+            && all_f32_slots.contains_key(&kn_out)
+        {
+            if all_f32_slots.get(&qn_out) == all_f32_slots.get(&kn_out)
+                || all_f32_slots.get(&qn_out) == all_f32_slots.get(&v_val)
+            {
+                return Err(err(
+                    &sub,
+                    "parallel QK F32 slots collide between Q and K/V branches".to_owned(),
+                ));
+            }
+        } else {
+            let arena_sl = |v: ValId, s: ArenaSlice| -> ArenaSlice {
+                opt.alias_slice.get(&v).copied().unwrap_or(s)
+            };
+            let q_writes = [arena_sl(qn_out, outs_qn[0].1), arena_sl(qr_out, outs_qr[0].1)];
+            let k_writes = [arena_sl(kn_out, outs_kn[0].1), arena_sl(kr_out, outs_kr[0].1)];
+            for &qw in &q_writes {
+                for &kw in &k_writes {
+                    if ranges_overlap(qw.offset, qw.len, kw.offset, kw.len) {
+                        return Err(err(
+                            &sub,
+                            "parallel QK write slices overlap between compute_stream and copy_stream".to_owned(),
+                        ));
+                    }
+                }
+            }
+            let is_excluded_read = |v: ValId| -> bool {
+                pqk.requires_direct_inputs_for_disjoint.contains(&v)
+                    || pqk.requires_non_f32_sibling_op.is_some_and(|sop| {
+                        df.fused_sibling_linear.get(&sop).is_some_and(|s| {
+                            s.members
+                                .iter()
+                                .any(|m| m.out_val == v || m.aliases.contains(&v))
+                        })
+                    })
+            };
+            let q_reads = [(ins_qn[0].0, arena_sl(ins_qn[0].0, ins_qn[0].1))];
+            let k_reads = [
+                (ins_kn[0].0, arena_sl(ins_kn[0].0, ins_kn[0].1)),
+                (v_val, arena_sl(v_val, ins_attn[2].1)),
+            ];
+            for &qw in &q_writes {
+                for &(rv, rsl) in &k_reads {
+                    if !is_excluded_read(rv)
+                        && ranges_overlap(qw.offset, qw.len, rsl.offset, rsl.len)
+                    {
+                        return Err(err(
+                            &sub,
+                            format!("Q branch write overlaps K/V read slice {rv}"),
+                        ));
+                    }
+                }
+            }
+            for &kw in &k_writes {
+                for &(rv, rsl) in &q_reads {
+                    if !is_excluded_read(rv)
+                        && ranges_overlap(kw.offset, kw.len, rsl.offset, rsl.len)
+                    {
+                        return Err(err(
+                            &sub,
+                            format!("K branch write overlaps Q read slice {rv}"),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // 16. Exact skip accounting: ZERO orphan or unowned ops in `decode_fusions.skip_ops`!
+    if owned_skips != df.skip_ops {
+        let orphans: Vec<usize> = df.skip_ops.difference(&owned_skips).copied().collect();
+        return Err(err(
+            "skip_ops",
+            format!("unowned orphan op(s) in decode_fusions.skip_ops: {orphans:?}"),
+        ));
+    }
+
     Ok(())
 }
 

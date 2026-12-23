@@ -271,6 +271,23 @@ pub fn digest_plan_layout(plan: &CompiledPlan, exec_generation: u64) -> [u8; 32]
         mix_u64(&mut state, seg.plan.split_linear_in.len() as u64);
         mix_u64(&mut state, seg.plan.swiglu_linear_out.len() as u64);
         mix_u64(&mut state, seg.plan.segmented_broadcast.len() as u64);
+        let df = &seg.plan.decode_fusions;
+        mix_u64(&mut state, df.skip_ops.len() as u64);
+        for &s in &df.skip_ops {
+            mix_u64(&mut state, s as u64);
+        }
+        mix_u64(&mut state, df.fused_linear_argmax.len() as u64);
+        mix_u64(&mut state, df.fused_add_rmsnorm_bf16.len() as u64);
+        mix_u64(&mut state, df.fused_ggml_swiglu.len() as u64);
+        mix_u64(&mut state, df.fused_sibling_linear.len() as u64);
+        mix_u64(&mut state, df.fused_rmsnorm_q8_1.len() as u64);
+        mix_u64(&mut state, df.fused_ssm_conv.len() as u64);
+        mix_u64(&mut state, df.fused_gdn_decay_beta.len() as u64);
+        mix_u64(&mut state, df.f32_full_attn.len() as u64);
+        mix_u64(&mut state, df.f32_gdn_layers.len() as u64);
+        mix_u64(&mut state, df.fused_sigmoid_gate.len() as u64);
+        mix_u64(&mut state, u64::from(df.f32_residual_chain.is_some()));
+        mix_u64(&mut state, df.parallel_qk_attn.len() as u64);
     }
 
     mix_u64(&mut state, plan.arena.value_slices.len() as u64);

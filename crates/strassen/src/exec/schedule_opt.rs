@@ -17,7 +17,20 @@ use crate::exec::graph::{
     QUANT_PART_ALIGN, ValId, WeightEncoding,
 };
 use crate::exec::kernels::ExecTarget;
-use crate::exec::planner::{ArenaLayout, ArenaSlice, ScheduleOp};
+use crate::exec::planner::{ArenaLayout, ArenaSlice, ResidencyMode, ScheduleOp};
+
+mod decode;
+pub use decode::{
+    DecodeFusionPlan, DecodeScratchPlan, F32DecodeSlot, F32FullAttnPlan, F32GatedAttnSpec,
+    F32GdnLayerPlan, F32ResidualChainPlan, F32ResidualStepPlan, FusedAddRmsNormPlan,
+    FusedAddRmsNormQ81Plan, FusedGdnDecayBetaPlan, FusedGdnOutGatePlan, FusedGdnQkL2Plan,
+    FusedGgmlSwigluPlan, FusedLinearArgmaxPlan, FusedRmsNormQ81Plan, FusedSiblingLinearMember,
+    FusedSiblingLinearPlan, FusedSigmoidGatePlan, FusedSsmConvPlan, ParallelQkAttnPlan,
+    ZeroCopyReshapeAliases, collect_zero_copy_reshape_aliases,
+    estimate_full_resident_decode_scratch, is_scratch_in_ptr_consumer, plan_decode_fusions,
+    sibling_linear_output_consumers_max_use,
+};
+pub(crate) use decode::{ggml_weight_encoding_type, weight_dense_dtype};
 
 /// An int8 or fp8 linear's activation quantization workspace: quantized `[m, k]` (1 B/elem)
 /// aligned up to [`QUANT_PART_ALIGN`], followed by `m` F32 row scales.
@@ -121,6 +134,11 @@ pub struct ScheduleOptPlan {
     pub split_linear_in: BTreeMap<usize, usize>,
     pub swiglu_linear_out: BTreeMap<usize, (ArenaSlice, usize, usize)>,
     pub segmented_broadcast: BTreeMap<ValId, Vec<SegmentedSlice>>,
+    /// Planner-owned CUDA decode fusion plan (Passes F0–F7, F_SSM_CONV, F_GDN_DECAY,
+    /// F_GDN_F32, F_SIGMOID_GATE), verified statically by `check::verify_schedule`
+    /// (`GEMINI-NEXT-11` §2 #2).
+    #[serde(default)]
+    pub decode_fusions: DecodeFusionPlan,
 }
 
 impl ScheduleOptPlan {
@@ -133,6 +151,7 @@ impl ScheduleOptPlan {
             && self.split_linear_in.is_empty()
             && self.swiglu_linear_out.is_empty()
             && self.segmented_broadcast.is_empty()
+            && self.decode_fusions.is_empty()
     }
 
     /// Shift all recorded activation arena offsets by `delta` (used when shifting a plan's
@@ -158,6 +177,7 @@ impl ScheduleOptPlan {
                 seg.src_slice.offset = seg.src_slice.offset.saturating_add(delta);
             }
         }
+        self.decode_fusions.shift_slices(delta);
     }
 }
 
@@ -171,18 +191,40 @@ pub struct SegmentOptEntry {
 }
 
 /// Compute the planner-owned [`ScheduleOptPlan`] for the contiguous schedule range
-/// `[start_op..end_op)`.
+/// `[start_op..end_op)` assuming [`ResidencyMode::FullResident`].
+pub fn plan_schedule_opt_range(
+    graph: &OpGraph,
+    schedule: &[ScheduleOp],
+    start_op: usize,
+    end_op: usize,
+    quant_scratch_bytes: u64,
+) -> ScheduleOptPlan {
+    plan_schedule_opt_range_for_mode(
+        graph,
+        schedule,
+        ResidencyMode::FullResident,
+        start_op,
+        end_op,
+        quant_scratch_bytes,
+    )
+}
+
+/// Compute the planner-owned [`ScheduleOptPlan`] (Passes A–E + decode fusions F0–F7) for the
+/// contiguous schedule range `[start_op..end_op)` under `residency_mode`.
 ///
-/// Covers Passes A, B, C, D, B2 (`fused_act_prologues`), and E with full soundness guards for:
+/// Covers Passes A, B, C, D, B2 (`fused_act_prologues`), E, and decode fusions F0–F7 with full
+/// soundness guards for:
 /// 1. Request (`graph.inputs`) tensors passed directly to `Modulate` or any fused op;
 /// 2. Scale-only (`inputs.len() == 2`) `Modulate` feeding a merged SwiGLU (`split_linear_in`);
 /// 3. Pass E when segment rows and `x` rows differ;
 /// 4. Non-concat `Expand` whose consumer is a Pass-D-aliased `Reshape`/`Slice` (never skipped);
 /// 5. In-place `QkNormRope` when the input is also a graph output, graph input, or overlaps
-///    any live graph output / peer input.
-pub fn plan_schedule_opt_range(
+///    any live graph output / peer input;
+/// 6. Sibling-`Linear` scratch fusion refusing Pass-D removed `Slice` consumers (`#5470`).
+pub fn plan_schedule_opt_range_for_mode(
     graph: &OpGraph,
     schedule: &[ScheduleOp],
+    residency_mode: ResidencyMode,
     start_op: usize,
     end_op: usize,
     quant_scratch_bytes: u64,
@@ -1477,6 +1519,18 @@ pub fn plan_schedule_opt_range(
         }
     }
 
+    // Passes F0–F7 / F_SSM_CONV / F_GDN_DECAY / F_GDN_F32 / F_SIGMOID_GATE:
+    // Planned BEFORE `check::verify_schedule` (`GEMINI-NEXT-11` §2 #2).
+    opt.decode_fusions = plan_decode_fusions(
+        graph,
+        schedule,
+        residency_mode,
+        start_op,
+        end_op,
+        &opt,
+        quant_scratch_bytes,
+    );
+
     opt
 }
 
@@ -1530,11 +1584,47 @@ mod tests {
                 {
                     return Ok(need);
                 }
+                if choice.workspace_query.as_deref() == Some("ggml_linear_workspace_bytes")
+                    && let OpKind::Linear {
+                        in_features,
+                        out_features,
+                        ..
+                    } = &node.op
+                    && let Some(d) = node.inputs.first().and_then(|&v| graph.value_desc(v))
+                    && let Ok(n) = d.numel()
+                {
+                    let m = n / (*in_features).max(1);
+                    let f32_need = ((m * (*out_features) * 4) as u64).next_multiple_of(256);
+                    let q8_need =
+                        ((m * crate::v1::nn::ggml::GgmlType::q8_1_row_bytes(*in_features)) as u64)
+                            .next_multiple_of(256);
+                    return Ok(f32_need.saturating_add(q8_need).saturating_add(4096));
+                }
+                if choice.workspace_query.as_deref() == Some("argmax_workspace_bytes")
+                    && let Some(d) = node.inputs.first().and_then(|&v| graph.value_desc(v))
+                    && let Ok(vocab) = d.numel()
+                {
+                    let max_blocks = vocab.div_ceil(2048).clamp(1, 1024);
+                    return Ok(((vocab * 4) as u64)
+                        .next_multiple_of(256)
+                        .saturating_add(
+                            ((max_blocks * 4) as u64)
+                                .next_multiple_of(256)
+                                .saturating_mul(2),
+                        ));
+                }
                 Ok(0)
             },
         )
         .expect("compile CUDA plan ladder");
         ladder.primary().expect("primary plan").clone()
+    }
+
+    fn ggml_q8_0_weight(slot: &str, key: &str, out_f: usize, in_f: usize) -> WeightRef {
+        let bytes = WeightEncoding::GgmlQ8_0
+            .device_bytes(&[out_f, in_f])
+            .expect("q8_0 bytes");
+        WeightRef::new(slot, key, bytes, WeightEncoding::GgmlQ8_0)
     }
 
     fn push_scale_only_modulate(
@@ -2017,5 +2107,253 @@ mod tests {
         bad_skip.segment_opts[0].plan.skip_ops.insert(1);
         let err2 = verify_schedule(&graph, &bad_skip).expect_err("illegal skip_op");
         assert!(matches!(err2, CheckError::InvalidScheduleOpt { .. }), "got {err2:?}");
+    }
+
+    /// `GEMINI-NEXT-11` §2 #2: Planner plans decode fusions (Pass F1 sibling Linear, Pass F3/F3b
+    /// GGML SwiGLU, Pass F0 Linear->Argmax, Pass F5 BF16 Add+RmsNorm, Pass F_SIGMOID_GATE)
+    /// BEFORE `verify_schedule`, and `check.rs::verify_schedule` explicitly rejects tampered
+    /// decode fusions (Pass-D sliced sibling Linear `#5470`, overlapping `fused_out_scratch`
+    /// spans, orphan `decode_fusions.skip_ops`, overlapping SwiGLU workspace, and overlapping F5
+    /// output/residual slices).
+    #[test]
+    fn planner_owned_decode_fusions_verify_and_reject_tampered_invariants() {
+        const D: usize = 256;
+
+        // 1. Sibling BF16 linears feeding Pass-D removed Slices (Klein `#5470` pattern):
+        //    planner MUST refuse Pass F1, AND injecting a tampered F1 plan MUST be rejected by
+        //    `verify_schedule`!
+        let mut gb_sliced = GraphBuilder::new();
+        let temb = gb_sliced.input("temb", TensorDesc::contiguous(vec![1, D], DType::Bf16));
+        let x = gb_sliced.input("x", TensorDesc::contiguous(vec![1, 32, D], DType::Bf16));
+        let w_e = bf16_weight("dit", "early.weight", 2 * D * D);
+        let w_s = bf16_weight("dit", "single.weight", 2 * D * D);
+        let early = gb_sliced.linear("early", temb, D, 2 * D, w_e.clone(), None, PrecisionReq::default());
+        let single = gb_sliced.linear("single", temb, D, 2 * D, w_s.clone(), None, PrecisionReq::default());
+        let sh0 = push_slice(&mut gb_sliced, "sh0", early, 1, 0, D, vec![1, D]);
+        let sc0 = push_slice(&mut gb_sliced, "sc0", early, 1, D, D, vec![1, D]);
+        let h0 = gb_sliced.modulate("m0", x, sh0, sc0, 1e-6, NormKind::LayerNorm, None, None, PrecisionReq::default());
+        let sh1 = push_slice(&mut gb_sliced, "sh1", single, 1, 0, D, vec![1, D]);
+        let sc1 = push_slice(&mut gb_sliced, "sc1", single, 1, D, D, vec![1, D]);
+        let h1 = gb_sliced.modulate("m1", h0, sh1, sc1, 1e-6, NormKind::LayerNorm, None, None, PrecisionReq::default());
+        gb_sliced.mark_output(h1);
+        let g_sliced = gb_sliced.finish().expect("finish sliced graph");
+        let plan_sliced = compile_cuda_plan(&g_sliced);
+        verify_schedule(&g_sliced, &plan_sliced).expect("clean sliced plan verifies");
+        assert!(
+            plan_sliced.segment_opts[0]
+                .plan
+                .decode_fusions
+                .fused_sibling_linear
+                .is_empty(),
+            "planner Pass F1 must refuse sibling-Linear fusion when outputs feed Pass-D removed Slices"
+        );
+
+        // Tamper `#5470`: inject a fake FusedSiblingLinearPlan over ops [0, 1] despite their
+        // Pass-D removed Slice consumers -> `verify_schedule` MUST reject it!
+        let mut tampered_klein = plan_sliced.clone();
+        let df_k = &mut tampered_klein.segment_opts[0].plan.decode_fusions;
+        df_k.skip_ops.insert(1);
+        df_k.fused_sibling_linear.insert(
+            0,
+            FusedSiblingLinearPlan {
+                in_val: temb,
+                in_features: D,
+                total_out: 4 * D,
+                dtype: DType::Bf16,
+                weight_enc: WeightEncoding::Bf16,
+                is_ggml: false,
+                keep_f32: false,
+                act_out_aligned_bytes: ((4 * D * 2) as u64).next_multiple_of(256),
+                required_fused_scratch_bytes: ((4 * D * 2) as u64).next_multiple_of(256),
+                max_last_use: 7,
+                members: vec![
+                    FusedSiblingLinearMember {
+                        op_idx: 0,
+                        out_val: early,
+                        aliases: Vec::new(),
+                        out_features: 2 * D,
+                        byte_off: 0,
+                        weight: w_e,
+                    },
+                    FusedSiblingLinearMember {
+                        op_idx: 1,
+                        out_val: single,
+                        aliases: Vec::new(),
+                        out_features: 2 * D,
+                        byte_off: (2 * D * 2) as u64,
+                        weight: w_s,
+                    },
+                ],
+            },
+        );
+        let err_klein = verify_schedule(&g_sliced, &tampered_klein)
+            .expect_err("verify_schedule MUST reject sibling-Linear fusion feeding Pass-D removed Slice");
+        assert!(
+            matches!(err_klein, CheckError::InvalidScheduleOpt { .. }),
+            "expected InvalidScheduleOpt for #5470 tampered sibling linear, got {err_klein:?}"
+        );
+
+        // 2. Clean LLM-style decode graph exercising Pass F1 (sibling Linear with Pass-D Reshape),
+        //    Pass F5 (BF16 Add + RmsNorm), Pass F_SIGMOID_GATE (Mul + Sigmoid), Pass F3/F3b
+        //    (GGML SwiGLU -> ffn_down), and Pass F0 (GGML Linear -> Argmax).
+        let mut gb = GraphBuilder::new();
+        let x0 = gb.input("x0", TensorDesc::contiguous(vec![1, D], DType::Bf16));
+        let res = gb.input("res", TensorDesc::contiguous(vec![1, D], DType::Bf16));
+        let w_norm = bf16_weight("llm", "norm.weight", D);
+        let u = push_add(&mut gb, "res_add", res, x0, vec![1, D]);
+        let h_norm = gb.rms_norm("norm", u, 1e-6, Some(w_norm), PrecisionReq::default());
+
+        // Sibling BF16 projections with Pass-D Reshape aliases feeding Sigmoid + Mul (F_SIGMOID_GATE).
+        let w_a = bf16_weight("llm", "proj_a.weight", D * D);
+        let w_b = bf16_weight("llm", "proj_b.weight", D * D);
+        let pa = gb.linear("proj_a", h_norm, D, D, w_a, None, PrecisionReq::default());
+        let pb = gb.linear("proj_b", h_norm, D, D, w_b, None, PrecisionReq::default());
+        let pa_r = push_reshape(&mut gb, "pa_r", pa, vec![1, 1, D]);
+        let pb_r = push_reshape(&mut gb, "pb_r", pb, vec![1, 1, D]);
+        let sig = gb.push_op(
+            "gate_sig",
+            OpKind::Elementwise(ElementwiseOp::Sigmoid),
+            vec![pb_r],
+            vec![("gate_sig.out".to_owned(), TensorDesc::contiguous(vec![1, 1, D], DType::Bf16))],
+            PrecisionReq::default(),
+            &[],
+            &[],
+        )[0];
+        let gated = gb.push_op(
+            "gate_mul",
+            OpKind::Elementwise(ElementwiseOp::Mul),
+            vec![pa_r, sig],
+            vec![("gate_mul.out".to_owned(), TensorDesc::contiguous(vec![1, 1, D], DType::Bf16))],
+            PrecisionReq::default(),
+            &[],
+            &[],
+        )[0];
+        let gated_2d = push_reshape(&mut gb, "gated_2d", gated, vec![1, D]);
+
+        // GGML Q8_0 SwiGLU -> ffn_down -> lm_head -> Argmax.
+        let w_gate = ggml_q8_0_weight("llm", "ffn_gate.weight", D, D);
+        let w_up = ggml_q8_0_weight("llm", "ffn_up.weight", D, D);
+        let w_down = ggml_q8_0_weight("llm", "ffn_down.weight", D, D);
+        let w_lm = ggml_q8_0_weight("llm", "lm_head.weight", D, D);
+        let g_out = gb.linear(
+            "ffn_gate",
+            gated_2d,
+            D,
+            D,
+            w_gate,
+            None,
+            PrecisionReq::for_weight_encoding(WeightEncoding::GgmlQ8_0),
+        );
+        let u_out = gb.linear(
+            "ffn_up",
+            gated_2d,
+            D,
+            D,
+            w_up,
+            None,
+            PrecisionReq::for_weight_encoding(WeightEncoding::GgmlQ8_0),
+        );
+        let sw = gb.silu_mul("swiglu", g_out, u_out, PrecisionReq::default());
+        let dn = gb.linear(
+            "ffn_down",
+            sw,
+            D,
+            D,
+            w_down,
+            None,
+            PrecisionReq::for_weight_encoding(WeightEncoding::GgmlQ8_0),
+        );
+        let logits = gb.linear(
+            "lm_head",
+            dn,
+            D,
+            D,
+            w_lm,
+            None,
+            PrecisionReq::for_weight_encoding(WeightEncoding::GgmlQ8_0),
+        );
+        let tok = gb.push_op(
+            "argmax",
+            OpKind::Argmax,
+            vec![logits],
+            vec![("tok".to_owned(), TensorDesc::contiguous(vec![1], DType::I32))],
+            PrecisionReq::default(),
+            &[],
+            &[],
+        )[0];
+        gb.mark_output(tok);
+        let graph = gb.finish().expect("finish decode graph");
+
+        let plan = compile_cuda_plan(&graph);
+        verify_schedule(&graph, &plan).expect("planner-owned decode fusions must verify cleanly");
+        let df = &plan.segment_opts[0].plan.decode_fusions;
+        assert_eq!(df.fused_add_rmsnorm_bf16.len(), 1, "Pass F5 Add+RmsNorm planned");
+        assert_eq!(df.fused_sibling_linear.len(), 1, "Pass F1 sibling Linear planned");
+        assert_eq!(df.fused_sigmoid_gate.len(), 1, "Pass F_SIGMOID_GATE planned");
+        assert_eq!(df.fused_ggml_swiglu.len(), 1, "Pass F3/F3b GGML SwiGLU planned");
+        assert!(
+            df.fused_ggml_swiglu.values().next().unwrap().direct_f32_to_next_down,
+            "Pass F3b direct_f32_to_next_down planned"
+        );
+        assert_eq!(df.fused_linear_argmax.len(), 1, "Pass F0 Linear->Argmax planned");
+
+        // Negative control A: orphan op injected into `decode_fusions.skip_ops` -> rejected!
+        let mut orphan_skip = plan.clone();
+        orphan_skip.segment_opts[0]
+            .plan
+            .decode_fusions
+            .skip_ops
+            .insert(0);
+        let err_a = verify_schedule(&graph, &orphan_skip)
+            .expect_err("orphan op in decode_fusions.skip_ops must fail");
+        assert!(matches!(err_a, CheckError::InvalidScheduleOpt { .. }), "got {err_a:?}");
+
+        // Negative control B: overlapping `fused_out_scratch` span (extend sibling linear's
+        // `max_last_use` into F3b SwiGLU's `[op_silu..=op_dn]` span) -> rejected!
+        let mut overlap_scratch = plan.clone();
+        let sw_op = *df.fused_ggml_swiglu.keys().next().unwrap();
+        let sib_mut = overlap_scratch.segment_opts[0]
+            .plan
+            .decode_fusions
+            .fused_sibling_linear
+            .values_mut()
+            .next()
+            .unwrap();
+        sib_mut.max_last_use = sw_op;
+        let err_b = verify_schedule(&graph, &overlap_scratch)
+            .expect_err("overlapping fused_out_scratch span must fail");
+        assert!(matches!(err_b, CheckError::InvalidScheduleOpt { .. }), "got {err_b:?}");
+
+        // Negative control C: F5 `norm_out_slice` tampered to overlap `res_add` output slice -> rejected!
+        let mut bad_f5 = plan.clone();
+        let add_out_slice = match &plan.schedule[0] {
+            ScheduleOp::ComputeNode { output_slices, .. } => output_slices[0].1,
+            _ => panic!("expected ComputeNode at op 0"),
+        };
+        bad_f5.segment_opts[0]
+            .plan
+            .decode_fusions
+            .fused_add_rmsnorm_bf16
+            .values_mut()
+            .next()
+            .unwrap()
+            .norm_out_slice = add_out_slice;
+        let err_c = verify_schedule(&graph, &bad_f5)
+            .expect_err("Pass F5 norm_out_slice overlapping u_sl must fail");
+        assert!(matches!(err_c, CheckError::InvalidScheduleOpt { .. }), "got {err_c:?}");
+
+        // Negative control D: F3 `gate_ws_slice` tampered to overlap `x_slice` -> rejected!
+        let mut bad_f3 = plan.clone();
+        let sw_mut = bad_f3.segment_opts[0]
+            .plan
+            .decode_fusions
+            .fused_ggml_swiglu
+            .values_mut()
+            .next()
+            .unwrap();
+        sw_mut.gate_ws_slice = Some(sw_mut.x_slice);
+        let err_d = verify_schedule(&graph, &bad_f3)
+            .expect_err("Pass F3 gate_ws_slice overlapping x_slice must fail");
+        assert!(matches!(err_d, CheckError::InvalidScheduleOpt { .. }), "got {err_d:?}");
     }
 }
