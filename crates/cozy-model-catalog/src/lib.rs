@@ -374,8 +374,13 @@ mod tests {
     fn minimax_h3_image_pe_and_ideogram_4_6_magic_prompt_match_upstream_specs() {
         use cozy_plugin_spec::{NativeSystemPrompt, NativeUserFormat};
 
+        // Live RTX 4090 qualification (`kyouko`, 2026-12-23): temperature 0.6 + max_tokens 6144
+        // with thinking enabled avoids empty post-`</think>` completions seen at temperature 1.0.
         let mm = models::minimax_h3_image::SPEC.prompting.native_rewriter.expect("minimax native_rewriter");
-        assert_eq!((mm.top_k, mm.temperature, mm.top_p, mm.thinking), (Some(20), 1.0, Some(0.95), Some(true)));
+        assert_eq!(
+            (mm.top_k, mm.temperature, mm.max_tokens, mm.top_p, mm.thinking),
+            (Some(20), 0.6, 6144, Some(0.95), Some(true))
+        );
         assert_eq!(mm.stop, &["<|im_end|>", "<|endoftext|>"]);
         // Empty static system delegates verbatim author prompts (`prompt/t2i/*`, `prompt/edit/*`)
         // to the `minimaxai/minimax-h3-image-pe` checkpoint in the LLM runtime (zero paraphrases).
@@ -383,6 +388,22 @@ mod tests {
         assert_eq!(mm.system_i2i, NativeSystemPrompt::Static(""));
         assert_eq!(mm.user_t2i, NativeUserFormat::PlainDraft);
         assert!(matches!(mm.user_i2i, NativeUserFormat::OptionalAspectPrefix { .. }));
+
+        // Live RTX 4090 qualification (`kyouko`, 2026-12-23): thinking disabled + temperature 0.4 +
+        // 2048 token budget prevents 93s endless reasoning loops and emits valid JSON in ~10.8s.
+        let qwen2 = models::qwen_image_2::SPEC
+            .prompting
+            .native_rewriter
+            .expect("qwen-image-2 native_rewriter");
+        assert_eq!(
+            (
+                qwen2.temperature,
+                qwen2.max_tokens,
+                qwen2.edit_max_tokens,
+                qwen2.thinking
+            ),
+            (0.4, 2048, Some(2048), Some(false))
+        );
 
         let ideo = models::ideogram_4_6::SPEC.prompting.native_rewriter.expect("ideogram native_rewriter");
         assert_eq!((ideo.top_k, ideo.temperature, ideo.top_p), (Some(20), 0.7, Some(0.8)));

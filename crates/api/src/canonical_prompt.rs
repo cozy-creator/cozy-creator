@@ -341,8 +341,15 @@ fn contains_label(haystack: &str, label: &str) -> bool {
     if label.starts_with('<') && label.ends_with('>') {
         return haystack.contains(label);
     }
+    if contains_word_ci(haystack, label) {
+        return true;
+    }
+    ordinal_image_alias(label).is_some_and(|alias| contains_word_ci(haystack, alias))
+}
+
+fn contains_word_ci(haystack: &str, needle: &str) -> bool {
     let hay_bytes = haystack.as_bytes();
-    let needle_bytes = label.as_bytes();
+    let needle_bytes = needle.as_bytes();
     if needle_bytes.is_empty() || needle_bytes.len() > hay_bytes.len() {
         return false;
     }
@@ -358,6 +365,31 @@ fn contains_label(haystack: &str, label: &str) -> bool {
         }
     }
     false
+}
+
+/// Maps plain `"image N"` labels (`N` in `1..=10`, case-insensitive) to their natural-English
+/// ordinal alias (`"first image"` .. `"tenth image"`), as emitted by FLUX.3 Klein's official
+/// prompt upsampler (`black-forest-labs/flux-3-klein-upsampler@0.2.0`).
+fn ordinal_image_alias(label: &str) -> Option<&'static str> {
+    let mut parts = label.split_ascii_whitespace();
+    let prefix = parts.next()?;
+    let num = parts.next()?;
+    if parts.next().is_some() || !prefix.eq_ignore_ascii_case("image") {
+        return None;
+    }
+    match num {
+        "1" => Some("first image"),
+        "2" => Some("second image"),
+        "3" => Some("third image"),
+        "4" => Some("fourth image"),
+        "5" => Some("fifth image"),
+        "6" => Some("sixth image"),
+        "7" => Some("seventh image"),
+        "8" => Some("eighth image"),
+        "9" => Some("ninth image"),
+        "10" => Some("tenth image"),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -483,6 +515,109 @@ mod tests {
                 "In Image 1, replace the jacket with the distressed leather coat from image 2 while keeping pose and lighting unchanged."
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn validator_accepts_natural_ordinal_aliases_for_plain_image_labels_only() {
+        let canonical = CanonicalPrompt {
+            prompt: "Edit image 1 swap person-1 with image 2 and person-2 with image 3".into(),
+            media: vec![
+                CanonicalMedia {
+                    slot: 1,
+                    role: "edit".into(),
+                    kind: "image".into(),
+                    label: "image 1".into(),
+                    asset: "sha256:1111".into(),
+                    description: None,
+                },
+                CanonicalMedia {
+                    slot: 2,
+                    role: "reference".into(),
+                    kind: "image".into(),
+                    label: "image 2".into(),
+                    asset: "sha256:2222".into(),
+                    description: None,
+                },
+                CanonicalMedia {
+                    slot: 3,
+                    role: "reference".into(),
+                    kind: "image".into(),
+                    label: "image 3".into(),
+                    asset: "sha256:3333".into(),
+                    description: None,
+                },
+            ],
+            negative_prompt: None,
+            aspect_ratio: None,
+        };
+
+        // FLUX.3 Klein's official upsampler naturally refers to "the first image",
+        // "the second image", and "the third image".
+        assert!(
+            validate_enhanced_output(
+                &canonical,
+                "In the first image, replace the woman on the left with the woman from the second image and replace the man on the right with the man from the Third Image, matching the warm cafe lighting."
+            )
+            .is_ok()
+        );
+
+        // Missing third image still fails loudly.
+        assert_eq!(
+            validate_enhanced_output(
+                &canonical,
+                "In the first image, replace the woman on the left with the woman from the second image."
+            ),
+            Err(ValidationError::MissingMediaLabel("image 3".into()))
+        );
+
+        // Word-boundary check prevents partial suffix matches like "third images".
+        assert_eq!(
+            validate_enhanced_output(
+                &canonical,
+                "Use the first image with the second image and third images combined."
+            ),
+            Err(ValidationError::MissingMediaLabel("image 3".into()))
+        );
+
+        // Strict exact matching remains enforced for `<Picture N>` and `<imageN>` tags.
+        let picture_canonical = sample_edit_prompt();
+        assert_eq!(
+            validate_enhanced_output(
+                &picture_canonical,
+                "Edit the first image using the second image and the third image."
+            ),
+            Err(ValidationError::MissingMediaLabel("<Picture 1>".into()))
+        );
+        let qwen_canonical = CanonicalPrompt {
+            prompt: "Edit <image1> with <image2>".into(),
+            media: vec![
+                CanonicalMedia {
+                    slot: 1,
+                    role: "edit".into(),
+                    kind: "image".into(),
+                    label: "<image1>".into(),
+                    asset: "sha256:1111".into(),
+                    description: None,
+                },
+                CanonicalMedia {
+                    slot: 2,
+                    role: "reference".into(),
+                    kind: "image".into(),
+                    label: "<image2>".into(),
+                    asset: "sha256:2222".into(),
+                    description: None,
+                },
+            ],
+            negative_prompt: None,
+            aspect_ratio: None,
+        };
+        assert_eq!(
+            validate_enhanced_output(
+                &qwen_canonical,
+                "Edit the first image using the second image."
+            ),
+            Err(ValidationError::MissingMediaLabel("<image1>".into()))
         );
     }
 

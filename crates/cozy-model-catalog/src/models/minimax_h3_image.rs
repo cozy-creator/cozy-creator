@@ -313,8 +313,11 @@ pub const SPEC: ModelSpec = ModelSpec {
                 prefix: "User Aspect Ratio Selection: ",
                 sep: "\n\n",
             },
-            temperature: 1.0,
-            max_tokens: 4096,
+            // Live RTX 4090 qualification (`kyouko`, 2026-12-23): `temperature: 1.0, max_tokens: 4096`
+            // produced empty output after `</think>`; `temperature: 0.6, max_tokens: 6144, thinking: Some(true)`
+            // with `max_edge: 1024` reliably emits valid `expanded_caption` JSON (~2,172 tokens).
+            temperature: 0.6,
+            max_tokens: 6144,
             top_p: Some(0.95),
             top_k: Some(20),
             presence_penalty: Some(0.0),

@@ -38,6 +38,12 @@ use crate::{
 /// Maximum cached enhanced prompts held in memory (FIFO eviction).
 const MAX_CACHE_ENTRIES: usize = 256;
 
+/// Longest-edge cap (pixels) for attached reference images sent to VLM prompt enhancers.
+/// Live RTX 4090 qualification (`kyouko`, 2026-12-23): uncapped 4 MP photos expanded to
+/// 12.8k–19.9k prompt tokens (7.5–25.7s prefill) and caused empty completions on
+/// `minimaxai/minimax-h3-image-pe`; capping at 1024 px keeps vision tokens bounded and reliable.
+const ENHANCE_IMAGE_MAX_EDGE: u32 = 1024;
+
 const DEFAULT_FALLBACK_GUIDE: &str = "\
 You are a visual prompt writer for generative image and video models.\n\
 Given a JSON request with `prompt` and optional ordered `media` slots (plus attached images in slot order 1..N),\n\
@@ -363,6 +369,7 @@ impl EnhancerService {
                     system: guide,
                     user: user_json,
                     images,
+                    max_edge: Some(ENHANCE_IMAGE_MAX_EDGE),
                     max_tokens: 1024,
                     temperature: 0.35,
                     top_p: Some(0.9),
@@ -447,6 +454,7 @@ impl EnhancerService {
                     system,
                     user,
                     images,
+                    max_edge: Some(ENHANCE_IMAGE_MAX_EDGE),
                     max_tokens: if has_images {
                         cfg.edit_max_tokens.unwrap_or(cfg.max_tokens)
                     } else {

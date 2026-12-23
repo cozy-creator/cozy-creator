@@ -419,6 +419,7 @@ pub(super) async fn caption_asset(
         system,
         user,
         images: vec![image],
+        max_edge: None,
         max_tokens: CAPTION_MAX_TOKENS,
         temperature: 0.25,
         top_p: None,

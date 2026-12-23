@@ -675,14 +675,18 @@ pub const SPEC: ModelSpec = ModelSpec {
                 template: "{draft}\n\nIf this request asks for a transparent background, or for the background to be removed with nothing put in its place, write rewritten_prompt in Qwen-Image-2.1's transparency template: \"This is an RGBA image with transparency. <description>. The image has alpha channel and the background is transparent.\", and describe no backdrop, white background or checkerboard.",
                 default_aspect_ratio: None,
             },
-            temperature: 1.0,
-            max_tokens: 16_256,
-            edit_max_tokens: Some(24_000),
+            // Live RTX 4090 qualification (`kyouko`, 2026-12-23): `thinking: Some(true), temperature: 1.0`
+            // looped in reasoning for 93.3s and exhausted `max_tokens` with empty output; disabling
+            // thinking at `temperature: 0.4` with `max_tokens: 2048` + `max_edge: 1024` yields valid
+            // JSON `rewritten_prompt` + `ratio_follow` in ~10.8s.
+            temperature: 0.4,
+            max_tokens: 2048,
+            edit_max_tokens: Some(2048),
             top_p: Some(0.95),
             top_k: Some(20),
             presence_penalty: Some(1.5),
             edit_presence_penalty: Some(0.0),
-            thinking: Some(true),
+            thinking: Some(false),
             unwrap: NativeOutputUnwrapSpec::LastJsonObject {
                 prompt_keys: &["rewritten_prompt", "rewrited_prompt", "prompt"],
                 aspect_key: Some("wh_ratio"),
