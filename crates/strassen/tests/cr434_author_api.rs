@@ -769,7 +769,7 @@ fn heun_cfg_resident_zero_io_spill_restore_and_coupled_state() {
             while let Some((slot, res)) = jobs.next_completed().await {
                 done.push((slot, res));
             }
-            let first_evt = c0_events.next().await;
+            let first_evt = c0_events.next().await.expect("child events next");
             assert!(matches!(first_evt, Some(ChildEvent::Progress { .. })));
             done
         })
