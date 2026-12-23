@@ -26,6 +26,7 @@ const ULYSSES_WIRED_FAMILIES: &[(&str, &[&str])] = &[
             "ref2va_segment",
             "edit",
             "retake",
+            "upscale",
             "regenerate_shot",
             "orbit",
         ],
@@ -199,6 +200,8 @@ mod tests {
         // 4 wired flagship models & allowed entrypoints
         assert!(lookup_parallel_capability_in(&caps, "minimax-h3", "generate").is_some());
         assert!(lookup_parallel_capability_in(&caps, "minimax-h3", "ref2va_segment").is_some());
+        assert!(lookup_parallel_capability_in(&caps, "minimax-h3", "upscale").is_some());
+        assert!(lookup_parallel_capability_in(&caps, "minimax-h3", "regenerate_shot").is_some());
         assert!(lookup_parallel_capability_in(&caps, "minimax-h3", "orbit").is_some());
         assert!(lookup_parallel_capability_in(&caps, "minimax-h3-image", "generate").is_some());
         assert!(lookup_parallel_capability_in(&caps, "ltx25", "generate").is_some());
