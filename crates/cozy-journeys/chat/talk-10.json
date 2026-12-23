@@ -1,0 +1,17 @@
+{
+  "name": "Ten turns about a trip and a book",
+  "system": "You are a friendly, practical assistant. Keep answers under 200 words unless you are asked for more.",
+  "min_prompt_tokens": 0,
+  "turns": [
+    {"say": "Hi! I'm planning a week in Portugal with my daughter Ines, who is nine. One thing to keep in mind throughout: Ines is allergic to cashews. Which two cities would you pair for a first visit, and why?", "expect": [["lisbon", "porto"]]},
+    {"say": "Ines is reading Alice's Adventures in Wonderland, and I said I'd read along and ask you about it. Here is the opening. In two or three sentences, what happens?", "passage": "rabbit-hole", "expect": [["rabbit"]]},
+    {"say": "I've booked the Lisbon to Porto train. The booking reference is QX7-4419, please remember it. What could we do with two spare hours near the station before it leaves?"},
+    {"say": "Back to the book. What was written on the label of the jar she took from the shelf as she fell?", "expect": [["orange marmalade"]]},
+    {"say": "How do I say \"Where is the bathroom, please?\" and \"The bill, please\" in European Portuguese?", "expect": [["conta"]]},
+    {"say": "I should tell someone this: I've left the spare key to our flat in the blue teapot on the kitchen shelf. Now, what should I do with the fridge before we leave for a week?"},
+    {"say": "The tea party is her favourite. What riddle does the Hatter ask?", "passage": "tea-party", "expect": [["raven"], ["desk"]]},
+    {"say": "We have 1,400 euros for seven days, and the hotel is 95 euros a night for six nights. How much is left in total after the hotel?", "expect": [["830"]]},
+    {"say": "Write me a short packing checklist for Ines as a bulleted list with exactly five items.", "shape": {"bullets": 5}},
+    {"say": "Last thing. I'm writing a note for my sister, who may have to look after Ines and the flat. From what I told you: what is Ines allergic to, what is our train booking reference, and where is the spare key?", "expect": [["cashew"], ["QX7-4419"], ["teapot"]]}
+  ]
+}

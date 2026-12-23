@@ -2,7 +2,7 @@
 //!
 //! - **J6a (`M06`, `M10`):** Captures the machine's prior GPU memory limit via RAII `GpuLimitGuard`
 //!   (restoring the exact prior limit and failing loudly if restoration fails), sets
-//!   `--gpu-memory-limit 6GiB`, runs a heavy DiT generation + interleaved 35B MoE LLM call + second
+//!   `--gpu-memory-limit 6GiB`, runs a heavy DiT generation + interleaved LLM call + second
 //!   DiT take ALL THE WAY through VAE decode, and verifies real execution + measured peak & transient
 //!   VRAM telemetry (`<= cap_bytes`, zero OOM counters) + varena fill integrity + non-blank media.
 //! - **J6b (`M07`, `M08`, `M09`, `M14`):** Aligns with single-GPU-only preemption (`#5151`,
@@ -23,7 +23,7 @@ use crate::{
         CozyRunner, DurableRenderObservation, GpuLimitGuard, HarnessConfig, JourneyError,
         ScratchProject, random_hex, validate_durable_render_idempotency, validate_run_varena_fills,
     },
-    journeys::{fetch_run_full, require_gpu_machine, resolve_take_details},
+    journeys::{fetch_run_full, require_gpu_machine, resolve_take_details, run_record},
     media::{VideoVerifyOptions, verify_image, verify_mp4},
 };
 
@@ -972,18 +972,20 @@ pub async fn run_j6a(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
             "--on",
             &machine,
             "prompt=Reply with the single word: READY",
+            "thinking:=false",
             "max_tokens=16",
             "--json",
         ],
         &scratch.path,
     )?;
     let llm_ms = llm_start.elapsed().as_millis() as u64;
-    let llm_run_ref = llm_out
+    let llm_run = run_record(&llm_out);
+    let llm_run_ref = llm_run
         .get("id")
         .and_then(Value::as_str)
         .map(str::to_owned)
         .or_else(|| {
-            llm_out
+            llm_run
                 .get("number")
                 .and_then(Value::as_u64)
                 .map(|n| n.to_string())
