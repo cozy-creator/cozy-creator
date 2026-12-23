@@ -597,7 +597,7 @@ pub struct AuthorSession {
     test_same_cuda_device_override: Option<bool>,
     plan_cache_hits: u64,
     plan_cache_misses: u64,
-    llm_prefix_cache: LlmPrefixCache,
+    pub(super) llm_prefix_cache: LlmPrefixCache,
     recorded_lm_graphs: HashMap<LmBucketKey, Arc<RecordedLmGraph>>,
     executed_kernels: BTreeSet<String>,
     recorded_telemetry_plans: HashSet<(GraphFingerprint, ResidencyMode)>,

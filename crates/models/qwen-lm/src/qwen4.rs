@@ -1462,6 +1462,8 @@ pub const MODEL: Lm = Lm {
     draft: Some(Draft {
         run: draft_forward,
         mode: DraftMode::ShiftedOwnKv,
+        // A saved prefix doesn't hold its QSA index caches.
+        auto: false,
     }),
 };
 
