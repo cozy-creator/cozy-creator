@@ -1,6 +1,6 @@
 [package]
 name = "qwen-image-2"
-description = "Qwen-Image 2.1 4MP DiT built on the Strassen Developer API (strassen::prelude, HostAuthorSession, native int8.convrot + PDD LoRA, NdRope, unified QwenImageVae)"
+description = "Qwen-Image 2.1 4MP DiT pure #[entrypoint] + req.sample package (QwenImage21Transformer2DModel, native int8.convrot + Fun-Acc PDD LoRA, 3-axis interleaved NdRope, unified QwenImage21Vae, native strassen-llm Qwen3-VL)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -33,6 +33,9 @@ strassen-model = { path = "../../strassen-model" }
 tensorfs = { workspace = true, default-features = false }
 thiserror.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true
