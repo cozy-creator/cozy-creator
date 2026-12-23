@@ -3,6 +3,7 @@
 //! host-RAM budget ledger (`host_budget.rs`).
 
 pub mod core;
+pub mod elastic;
 pub mod event_log;
 pub mod host_budget;
 pub(crate) mod leases;
@@ -11,6 +12,10 @@ pub(crate) mod shell;
 pub mod types;
 
 pub use self::core::Core;
+pub use self::elastic::{
+    EXPAND_SAFETY_MARGIN_MS, ElasticDirection, ElasticReconfigPhase, ElasticReconfigRound,
+    MAX_RECONFIGS_PER_JOB, MIN_EXPAND_REMAINING_STEPS, MIN_RECONFIG_COOLDOWN_MS,
+};
 pub use self::event_log::{
     BootBoundary, CoreSnapshot, EventRecord, MAX_WAL_EVENTS, ReplayMismatch, ReplayReport,
     SCHEDULER_WAL_FILE, SchedulerEventLog, replay_from,

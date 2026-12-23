@@ -16,10 +16,11 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use executor_api::{
-    AbortNcclComm, Answer, AttachSharedWeightSlab, Cancel, Command as WireCommand,
-    DetachSharedWeightSlab, Event as WireEvent, ForgetProject, Frame, GpuResidency, Hello,
-    InitNcclComm, Invoke, Load, MintNcclUniqueId, NcclBootstrap, PrepareRequest, Release,
-    RestoreLender, ResumeGang, Start, SuspendGang, YieldLenderVram,
+    AbortNcclComm, Answer, AttachSharedWeightSlab, Cancel, CancelExpandStage,
+    Command as WireCommand, DetachSharedWeightSlab, Event as WireEvent, ForgetProject, Frame,
+    GpuResidency, Hello, InitNcclComm, Invoke, Load, MintNcclUniqueId, NcclBootstrap,
+    PrepareRequest, ReconfigGang, Release, RestoreLender, ResumeGang, StageExpandRank, Start,
+    SuspendGang, YieldLenderVram,
 };
 use platform::ipc::LocalStream;
 
@@ -1611,7 +1612,10 @@ impl Reactor {
                     let out = (!matched.is_empty()).then(|| matched.into_iter().filter_map(|(gpu, w)| {
                         let wait_confirm = w.client.as_ref().is_some_and(|c| !c.has_blocking_rpc())
                             && !self.core.has_suspended_parent_on_gpu(gpu)
-                            && !matches!(self.core.gpu_state(gpu), Some(GpuState::Suspended { .. }));
+                            && !matches!(
+                                self.core.gpu_state(gpu),
+                                Some(GpuState::Suspended { .. } | GpuState::StagingForExpand { .. })
+                            );
                         self.begin_worker_unload(gpu, w, &constructions, wait_confirm)
                     }).collect());
                     let _ = reply.send(out);
@@ -1878,6 +1882,7 @@ impl Reactor {
                 let (out_of_service, busy, job_id) = match st {
                     Some(GpuState::Out { .. }) | None => (true, false, None),
                     Some(GpuState::Busy { job_id, .. }) => (false, true, Some(*job_id)),
+                    Some(GpuState::StagingForExpand { target_job }) => (false, true, Some(*target_job)),
                     Some(GpuState::Suspended {
                         victim_job_id,
                         borrower_job_id,
@@ -2342,6 +2347,17 @@ impl Reactor {
                     }
                     let wire = WireCommand::ResumeGang(ResumeGang { stamp, request_id: self.active_request_id(job_id), step_idx });
                     let _ = self.send_worker_wire(&gpu, worker_incarnation, &wire);
+                }
+                CoreCommand::StageExpandRank { stamp, job_id, gpu, worker_incarnation, target_gpus, target_comm_id, target_comm_gen, vram_budget_bytes, host_ram_credit_bytes, .. } => {
+                    let wire = WireCommand::StageExpandRank(StageExpandRank { stamp, request_id: self.active_request_id(job_id), target_gpus, target_comm_id, target_comm_gen, vram_budget_bytes: Some(vram_budget_bytes), host_ram_credit_bytes: Some(host_ram_credit_bytes) });
+                    if let Err(reason) = self.send_worker_wire(&gpu, worker_incarnation, &wire) { let _ = self.inbox_tx.send(InboxMsg::CoreEvent(CoreEvent::ExpandRankStaged { stamp, gpu, ready: false, detail: Some(reason) })); }
+                }
+                CoreCommand::CancelExpandStage { stamp, job_id, gpu, worker_incarnation, reason } => {
+                    let _ = self.send_worker_wire(&gpu, worker_incarnation, &WireCommand::CancelExpandStage(CancelExpandStage { stamp, request_id: self.active_request_id(job_id), reason }));
+                }
+                CoreCommand::ReconfigGang { stamp, job_id, gpu, worker_incarnation, target_gpus, new_rank, new_world_size, target_comm_id, target_comm_gen, detach } => {
+                    let wire = WireCommand::ReconfigGang(ReconfigGang { stamp, request_id: self.active_request_id(job_id), target_gpus, new_rank, new_world_size, target_comm_id, target_comm_gen, detach });
+                    if let Err(reason) = self.send_worker_wire(&gpu, worker_incarnation, &wire) { if !detach { let _ = self.inbox_tx.send(InboxMsg::CoreEvent(CoreEvent::GangReconfigRejected { stamp, gpu, reason })); } }
                 }
                 CoreCommand::ParentGpuReleaseAck { job_id, ok, detail } => {
                     if ok {
@@ -3472,6 +3488,25 @@ fn handle_worker_frame(
                     gpu: gpu.clone(),
                     step_idx,
                 }));
+            }
+            return;
+        }
+        Some(WireEvent::ExpandRankStaged) => {
+            if let Some(stamp) = frame.stamp { let _ = inbox.send(InboxMsg::CoreEvent(CoreEvent::ExpandRankStaged { stamp, gpu: gpu.clone(), ready: frame.expand_ready.unwrap_or(false), detail: (!frame.detail.is_empty()).then_some(frame.detail) })); }
+            return;
+        }
+        Some(WireEvent::GangReconfigStopped) => {
+            if let (Some(stamp), Some(step_idx)) = (frame.stamp, frame.step_idx) { let _ = inbox.send(InboxMsg::CoreEvent(CoreEvent::GangReconfigStopped { stamp, gpu: gpu.clone(), step_idx, collectives_drained: frame.collectives_drained })); }
+            return;
+        }
+        Some(WireEvent::GangReconfigResumed) => {
+            if let (Some(stamp), Some(step_idx)) = (frame.stamp, frame.step_idx) { let _ = inbox.send(InboxMsg::CoreEvent(CoreEvent::GangReconfigResumed { stamp, gpu: gpu.clone(), step_idx, new_world_size: frame.new_world_size.unwrap_or(1) })); }
+            return;
+        }
+        Some(WireEvent::GangReconfigRejected) => {
+            if let Some(stamp) = frame.stamp {
+                let reason = if !frame.detail.is_empty() { frame.detail } else { frame.not_yieldable_reason };
+                let _ = inbox.send(InboxMsg::CoreEvent(CoreEvent::GangReconfigRejected { stamp, gpu: gpu.clone(), reason }));
             }
             return;
         }

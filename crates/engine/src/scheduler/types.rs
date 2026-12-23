@@ -35,6 +35,7 @@ pub enum GpuState {
     Healthy { idle_since: Tick },
     Busy { job_id: JobId, gang_gpus: Vec<PhysicalGpuId>, phase: StagePhase },
     DrainingForGang { target_job: JobId },
+    StagingForExpand { target_job: JobId },
     Suspended { victim_job_id: JobId, lending_gpu: PhysicalGpuId, borrower_job_id: Option<JobId> },
     Out { reason: String },
 }
@@ -117,6 +118,14 @@ pub struct JobSpec {
     /// True when this job targets a native Strassen LLM construction capable of sharing one
     /// persistent worker (`WorkerLlmHost`) concurrently across multiple active chats (`cr-445`).
     #[serde(default)] pub shared_llm_model: bool,
+    /// Opt-in flag enabling elastic mid-run gang scaling (`cr-468`, defaults `false` until Phase 2/3).
+    #[serde(default)] pub elastic_gang_capable: bool,
+    /// Optional total denoising step count for elastic cost-benefit gating (`cr-468`).
+    #[serde(default)] pub total_steps: Option<u64>,
+    /// Optional override for warm (VRAM/shared-host) expand attach latency in ms (`cr-468`).
+    #[serde(default)] pub est_attach_warm_ms: Option<u64>,
+    /// Optional override for cold expand attach latency in ms (`cr-468`).
+    #[serde(default)] pub est_attach_cold_ms: Option<u64>,
 }
 impl JobSpec {
     /// Maximum optional per-rank host-RAM credit ceiling (`>= per_rank_host_ram_bytes`).
@@ -167,6 +176,11 @@ pub enum Event {
     // Voluntary single-GPU parent suspension while awaiting child runs (`cr-434` Item 5).
     ParentGpuReleased { job_id: JobId, grant_token: String },
     ParentGpuReacquireRequested { job_id: JobId, grant_token: String },
+    // Elastic mid-run gang scaling protocol events (`cr-468`).
+    ExpandRankStaged { stamp: GangControlStamp, gpu: PhysicalGpuId, ready: bool, detail: Option<String> },
+    GangReconfigStopped { stamp: GangControlStamp, gpu: PhysicalGpuId, step_idx: u64, #[serde(default = "default_true")] collectives_drained: bool },
+    GangReconfigResumed { stamp: GangControlStamp, gpu: PhysicalGpuId, step_idx: u64, new_world_size: u32 },
+    GangReconfigRejected { stamp: GangControlStamp, gpu: PhysicalGpuId, reason: String },
 }
 
 /// Pure side-effect commands emitted by [`super::Core::apply`] to the imperative shell.
@@ -184,6 +198,9 @@ pub enum Command {
     YieldLenderVram { stamp: GangControlStamp, job_id: JobId, gpu: PhysicalGpuId, worker_incarnation: u64, lending_gpu: PhysicalGpuId, step_idx: u64 },
     RestoreLender { stamp: GangControlStamp, job_id: JobId, gpu: PhysicalGpuId, worker_incarnation: u64, lending_gpu: PhysicalGpuId, host_ram_credit_bytes: u64 },
     ResumeGang { stamp: GangControlStamp, job_id: JobId, gpu: PhysicalGpuId, worker_incarnation: u64, step_idx: u64 },
+    StageExpandRank { stamp: GangControlStamp, job_id: JobId, attempt_id: AttemptId, scope_id: ScopeId, gpu: PhysicalGpuId, worker_incarnation: u64, target_gpus: Vec<PhysicalGpuId>, target_comm_id: Option<u64>, target_comm_gen: Option<u64>, vram_budget_bytes: u64, host_ram_credit_bytes: u64 },
+    CancelExpandStage { stamp: GangControlStamp, job_id: JobId, gpu: PhysicalGpuId, worker_incarnation: u64, reason: String },
+    ReconfigGang { stamp: GangControlStamp, job_id: JobId, gpu: PhysicalGpuId, worker_incarnation: u64, target_gpus: Vec<PhysicalGpuId>, new_rank: u32, new_world_size: u32, target_comm_id: Option<u64>, target_comm_gen: Option<u64>, detach: bool },
     ParentGpuReleaseAck { job_id: JobId, ok: bool, detail: String },
     ParentGpuReacquired { job_id: JobId, gpu: PhysicalGpuId, worker_incarnation: u64, grant_token: String },
     ParentGpuReacquireFailed { job_id: JobId, grant_token: String, reason: String },

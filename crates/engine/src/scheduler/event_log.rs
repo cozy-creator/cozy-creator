@@ -116,6 +116,14 @@ fn redact_event_for_wal(ev: &Event) -> Event {
         Event::AckNotYieldable { reason, .. } => {
             *reason = redact_reason_code(reason, "not_yieldable");
         }
+        Event::ExpandRankStaged { detail, .. } => {
+            if let Some(d) = detail.as_mut() {
+                *d = redact_reason_code(d, "expand_stage_failed");
+            }
+        }
+        Event::GangReconfigRejected { reason, .. } => {
+            *reason = redact_reason_code(reason, "reconfig_rejected");
+        }
         _ => {}
     }
     out
@@ -142,7 +150,10 @@ fn restore_raw_command_reasons(restore: RawReasonRestore, wal_ev: &Event, core: 
             let Event::CancelJob { reason: redacted, .. } = wal_ev else { return };
             for cmd in cmds.iter_mut() {
                 match cmd {
-                    Command::FailJob { job_id: j, reason } | Command::CancelWorkerJob { job_id: j, reason, .. } if *j == job_id && reason.as_str() == redacted.as_str() => *reason = raw_reason.clone(),
+                    Command::FailJob { job_id: j, reason }
+                    | Command::CancelWorkerJob { job_id: j, reason, .. }
+                    | Command::CancelExpandStage { job_id: j, reason, .. }
+                        if *j == job_id && reason.as_str() == redacted.as_str() => *reason = raw_reason.clone(),
                     Command::AbortNcclComm { reason, .. } if reason.as_str() == redacted.as_str() => *reason = raw_reason.clone(),
                     _ => {}
                 }
@@ -654,5 +665,35 @@ mod tests {
             let raw = std::fs::read(&path).unwrap();
             for s in sentinels { assert!(!raw.windows(s.len()).any(|w| w == s.as_bytes()), "sentinel {s:?} leaked into {}", path.display()); }
         }
+    }
+
+    #[test]
+    fn wal_replay_determinism_across_elastic_expand_and_contract_with_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join(SCHEDULER_WAL_FILE);
+        let (mut core, mut log) = (Core::new(), SchedulerEventLog::open_with_limits(Some(&db), false, 64, 3).unwrap());
+        let h3 = JobSpec { id: JobId(2), priority: JobPriority::Normal, model_key: "minimax-h3".into(), allowed_widths: vec![1, 2], is_gang_capable: true, elastic_gang_capable: true, total_steps: Some(12), per_rank_vram_bytes: 8 << 30, per_rank_host_ram_bytes: 2 << 30, shared_slab_bytes: 2 << 30, ..JobSpec::default() };
+        let mut blk = job_spec(1); blk.preferred_gpus = vec![gpu(0)];
+        for (t, ev) in [(0, boot_ev(2)), (1, reg_ev(0)), (2, reg_ev(1)), (3, Event::SubmitJob(blk)), (4, Event::SubmitJob(h3))] { log.apply_and_record(&mut core, Tick(t), ev).unwrap(); }
+        log.apply_and_record(&mut core, Tick(5), Event::JobProgress { job_id: JobId(2), gpu: gpu(1), phase: executor_api::StagePhase::Denoise, step_ms: Some(2_000), remaining_ms: Some(20_000) }).unwrap();
+        let fin = log.apply_and_record(&mut core, Tick(10), Event::JobFinished { job_id: JobId(1), ok: true, detail: String::new() }).unwrap();
+        let st0 = fin.iter().find_map(|c| match c { Command::StageExpandRank { stamp, .. } => Some(*stamp), _ => None }).expect("stage");
+        let (cid, cgen) = fin.iter().find_map(|c| match c { Command::MintNcclUniqueId { comm_id, comm_generation, .. } => Some((*comm_id, *comm_generation)), _ => None }).expect("mint");
+        log.apply_and_record(&mut core, Tick(11), Event::NcclUniqueIdMinted { comm_id: cid, comm_generation: cgen, gang_gpus: vec![gpu(0), gpu(1)], unique_id_b64: "U".into(), worker_incarnation: 1 }).unwrap();
+        for i in 0..2 { log.apply_and_record(&mut core, Tick(12 + u64::from(i)), Event::NcclCommReady { comm_id: cid, comm_generation: cgen, gang_gpus: vec![gpu(0), gpu(1)], gpu: gpu(i), worker_incarnation: 1, comm_vram_bytes: 64 << 20 }).unwrap(); }
+        let fence = log.apply_and_record(&mut core, Tick(14), Event::ExpandRankStaged { stamp: st0, gpu: gpu(0), ready: true, detail: None }).unwrap();
+        let st1 = fence.iter().find_map(|c| match c { Command::SuspendGang { stamp, .. } => Some(*stamp), _ => None }).expect("fence");
+        log.apply_and_record(&mut core, Tick(15), Event::GangReconfigStopped { stamp: st1, gpu: gpu(1), step_idx: 2, collectives_drained: true }).unwrap();
+        log.apply_and_record(&mut core, Tick(16), Event::GangReconfigResumed { stamp: st1, gpu: gpu(1), step_idx: 2, new_world_size: 2 }).unwrap();
+        log.apply_and_record(&mut core, Tick(17), Event::GangReconfigResumed { stamp: st0, gpu: gpu(0), step_idx: 2, new_world_size: 2 }).unwrap();
+        // Now trigger Contract 2 -> 1 via Interactive arrival and verify full expand+contract WAL replay.
+        let mut inter = job_spec(3); inter.priority = JobPriority::Interactive;
+        let cf = log.apply_and_record(&mut core, Tick(20), Event::SubmitJob(inter)).unwrap();
+        let cst: BTreeMap<_, _> = cf.iter().filter_map(|c| match c { Command::SuspendGang { stamp, gpu, .. } => Some((gpu.clone(), *stamp)), _ => None }).collect();
+        log.apply_and_record(&mut core, Tick(21), Event::GangReconfigStopped { stamp: cst[&gpu(1)], gpu: gpu(1), step_idx: 3, collectives_drained: true }).unwrap();
+        log.apply_and_record(&mut core, Tick(22), Event::GangReconfigStopped { stamp: cst[&gpu(0)], gpu: gpu(0), step_idx: 3, collectives_drained: true }).unwrap();
+        log.apply_and_record(&mut core, Tick(23), Event::GangReconfigResumed { stamp: cst[&gpu(1)], gpu: gpu(1), step_idx: 3, new_world_size: 1 }).unwrap();
+        let report = log.replay(None).unwrap();
+        assert_eq!((report.boot_id, report.hash_matches, report.final_state_hash, report.mismatches.len()), (1, true, core.state_hash(), 0));
     }
 }

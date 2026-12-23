@@ -298,11 +298,17 @@ pub enum Command {
     AttachSharedWeightSlab(AttachSharedWeightSlab),
     /// Detach a previously attached read-only shared host weight slab (`tfs-316`, `cl-1443`).
     DetachSharedWeightSlab(DetachSharedWeightSlab),
+    /// Pre-stage weights and warm communicator on a joining GPU before elastic expand (`cr-468`).
+    StageExpandRank(StageExpandRank),
+    /// Abort an in-flight elastic expand pre-staging request on a joining GPU (`cr-468`).
+    CancelExpandStage(CancelExpandStage),
+    /// Reconfigure gang membership at a fenced step boundary (expand or contract, `cr-468`).
+    ReconfigGang(ReconfigGang),
 }
 
 impl Command {
     /// Every `cmd` Engine sends.
-    pub const NAMES: [&'static str; 20] = [
+    pub const NAMES: [&'static str; 23] = [
         "hello",
         "start",
         "load",
@@ -323,6 +329,9 @@ impl Command {
         "resume_gang",
         "attach_shared_weight_slab",
         "detach_shared_weight_slab",
+        "stage_expand_rank",
+        "cancel_expand_stage",
+        "reconfig_gang",
     ];
 
     /// One command from its wire bytes. An unknown member is ignored and a missing one takes its
@@ -354,6 +363,9 @@ impl Command {
             "resume_gang" => Command::ResumeGang(one(fields)?),
             "attach_shared_weight_slab" => Command::AttachSharedWeightSlab(one(fields)?),
             "detach_shared_weight_slab" => Command::DetachSharedWeightSlab(one(fields)?),
+            "stage_expand_rank" => Command::StageExpandRank(one(fields)?),
+            "cancel_expand_stage" => Command::CancelExpandStage(one(fields)?),
+            "reconfig_gang" => Command::ReconfigGang(one(fields)?),
             other => return Err(format!("unknown command `{other}`")),
         })
     }
@@ -381,6 +393,9 @@ impl Command {
             Self::ResumeGang(_) => "resume_gang",
             Self::AttachSharedWeightSlab(_) => "attach_shared_weight_slab",
             Self::DetachSharedWeightSlab(_) => "detach_shared_weight_slab",
+            Self::StageExpandRank(_) => "stage_expand_rank",
+            Self::CancelExpandStage(_) => "cancel_expand_stage",
+            Self::ReconfigGang(_) => "reconfig_gang",
         }
     }
 }
@@ -671,6 +686,38 @@ pub struct ResumeGang {
     pub stamp: GangControlStamp,
     pub request_id: String,
     pub step_idx: u64,
+}
+
+/// Pre-stage weights and verify communicator readiness on a joining GPU while rank 0 continues
+/// denoising (`cr-468`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StageExpandRank {
+    pub stamp: GangControlStamp, pub request_id: String, pub target_gpus: Vec<PhysicalGpuId>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub target_comm_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub target_comm_gen: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub vram_budget_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub host_ram_credit_bytes: Option<u64>,
+}
+
+/// Abort an in-flight elastic expand pre-staging request on a joining GPU (`cr-468`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CancelExpandStage {
+    pub stamp: GangControlStamp, pub request_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")] pub reason: String,
+}
+
+/// Apply an elastic gang membership reconfiguration (expand or contract) at a fenced step
+/// boundary (`cr-468`). When `detach == true`, the worker drops out immediately.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReconfigGang {
+    pub stamp: GangControlStamp, pub request_id: String, pub target_gpus: Vec<PhysicalGpuId>,
+    pub new_rank: u32, pub new_world_size: u32,
+    #[serde(skip_serializing_if = "Option::is_none")] pub target_comm_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub target_comm_gen: Option<u64>,
+    #[serde(skip_serializing_if = "is_false")] pub detach: bool,
 }
 
 /// Run one prepared request in its own spool, with its inputs, checkpoints and output allowances.
@@ -984,6 +1031,14 @@ pub enum Event {
     LenderRestored,
     /// Step 7 of 8-step gang preemption (`cl-1445`): rank resumed denoising after committed round.
     GangResumed,
+    /// Elastic gang expand (`cr-468`): joining GPU finished (or failed) pre-staging weights/comm.
+    ExpandRankStaged,
+    /// Elastic gang reconfig (`cr-468`): active rank stopped at `step_idx` with drained collectives.
+    GangReconfigStopped,
+    /// Elastic gang reconfig (`cr-468`): surviving or joining rank resumed at `new_world_size`.
+    GangReconfigResumed,
+    /// Elastic gang reconfig (`cr-468`): cooperative refusal when a rank cannot reconfigure now.
+    GangReconfigRejected,
     #[serde(other)]
     Unknown,
 }
@@ -1369,6 +1424,12 @@ pub struct Frame {
     pub restore_ok: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registration_valid: Option<bool>,
+    /// `Event::ExpandRankStaged`: whether the joining rank is warm and ready to attach (`cr-468`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expand_ready: Option<bool>,
+    /// `Event::GangReconfigResumed`: committed post-reconfiguration world size (`cr-468`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_world_size: Option<u32>,
     /// `Event::NcclUniqueIdMinted` / `NcclCommReady` / `NcclInitFailed` / `NcclCommAborted`: communicator identity.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub comm_id: u64,
@@ -2234,6 +2295,22 @@ mod tests {
             Command::decode(&serde_json::to_vec(&resume).unwrap()).unwrap(),
             Command::ResumeGang(r) if r.stamp == stamp && r.step_idx == 12
         ));
+
+        let stage = Command::StageExpandRank(StageExpandRank { stamp, request_id: "r-42".into(), target_gpus: gang.clone(), target_comm_id: Some(91), target_comm_gen: Some(7), vram_budget_bytes: Some(16 << 30), host_ram_credit_bytes: Some(8 << 30) });
+        assert_eq!(stage.name(), "stage_expand_rank");
+        assert!(Command::NAMES.contains(&"stage_expand_rank"));
+        assert!(matches!(Command::decode(&serde_json::to_vec(&stage).unwrap()).unwrap(), Command::StageExpandRank(s) if s.stamp == stamp && s.target_gpus == gang && s.target_comm_id == Some(91)));
+        let cancel_stage = Command::CancelExpandStage(CancelExpandStage { stamp, request_id: "r-42".into(), reason: "job_canceled".into() });
+        assert!(cancel_stage.name() == "cancel_expand_stage" && Command::NAMES.contains(&"cancel_expand_stage"));
+        assert!(matches!(Command::decode(&serde_json::to_vec(&cancel_stage).unwrap()).unwrap(), Command::CancelExpandStage(c) if c.stamp == stamp && c.reason == "job_canceled"));
+        let reconfig = Command::ReconfigGang(ReconfigGang { stamp, request_id: "r-42".into(), target_gpus: gang.clone(), new_rank: 1, new_world_size: 2, target_comm_id: Some(91), target_comm_gen: Some(7), detach: false });
+        assert!(reconfig.name() == "reconfig_gang" && Command::NAMES.contains(&"reconfig_gang"));
+        assert!(matches!(Command::decode(&serde_json::to_vec(&reconfig).unwrap()).unwrap(), Command::ReconfigGang(r) if r.stamp == stamp && r.new_rank == 1 && r.new_world_size == 2 && !r.detach));
+        for (ev, ready, ws) in [(Event::ExpandRankStaged, Some(true), None), (Event::GangReconfigStopped, None, None), (Event::GangReconfigResumed, None, Some(2)), (Event::GangReconfigRejected, None, None)] {
+            let f = Frame { event: Some(ev), stamp: Some(stamp), expand_ready: ready, new_world_size: ws, step_idx: Some(5), collectives_drained: true, ..Frame::default() };
+            let dec: Frame = serde_json::from_slice(&serde_json::to_vec(&f).unwrap()).unwrap();
+            assert_eq!((dec.event, dec.stamp, dec.expand_ready, dec.new_world_size), (Some(ev), Some(stamp), ready, ws));
+        }
 
         // Invoke carries Option B fields cleanly with defaults for backward compatibility.
         let gang_invoke = Command::decode(
