@@ -36,13 +36,7 @@ use crate::exec::cost_profile::{CostProfileStore, GpuSkuKey, H2dTransferKind, Ru
 use crate::exec::cuda_bind::bind_cuda_plan_with_ulysses;
 use crate::exec::dma_stage::PinnedDmaConfig;
 #[cfg(feature = "cuda")]
-use crate::exec::dma_stage::{DmaStageSpan, DmaUploadOutcome, PinnedDmaRing};
-use crate::exec::host_slab_pool::{
-    HostSlabKey, HostWeightSlabPool, SlabAssemblyPlan, SlabInputPart, SlabTensorInput,
-    global_host_weight_slab_pool,
-};
-#[cfg(feature = "cuda")]
-use crate::exec::host_slab_pool::HostWeightSlab;
+use crate::exec::dma_stage::{DmaUploadOutcome, PinnedDmaRing};
 #[cfg(test)]
 use crate::exec::executor::execute_plan;
 use crate::exec::executor::{ExecBackend, ExecError, ExecOutput, execute_plan_inner, gelu_erf};
@@ -131,8 +125,6 @@ pub enum WeightSpan {
     },
     /// Small inline/widened byte payload (e.g., 20 KiB widened FP32 quantization scales).
     Inline(Vec<u8>),
-    /// Shared immutable inline payload (e.g. cached pre-widened FP32 quantization scales).
-    SharedInline(Arc<Vec<u8>>),
     /// Zero-filled alignment padding between packed parts.
     ZeroPad(usize),
 }
@@ -143,7 +135,6 @@ impl WeightSpan {
         match self {
             Self::FileSlice { length, .. } => *length,
             Self::Inline(v) => v.len(),
-            Self::SharedInline(v) => v.len(),
             Self::ZeroPad(n) => *n,
         }
     }
@@ -227,238 +218,10 @@ pub trait WeightByteSource: Send + Sync {
     fn serves_packed_encoding(&self, _encoding: WeightEncoding) -> bool {
         false
     }
-
-    /// Stable content identity `(checkpoint_digest, component, adapter_digest_256)` used to key
-    /// [`HostWeightSlabPool`] across sessions and model swaps (`var-051`).
-    ///
-    /// Returns `None` for anonymous or unversioned sources (which skip persistent slab caching).
-    fn weight_slab_identity(&self, _weight: &WeightRef) -> Option<(String, String, [u8; 32])> {
-        None
-    }
-}
-
-fn mix_slab_u64(state: &mut [u64; 4], v: u64) {
-    const PRIMES: [u64; 4] = [
-        0x0000_0100_0000_01b3,
-        0x0000_0100_0000_01c9,
-        0x0000_0100_0000_01df,
-        0x0000_0100_0000_01f3,
-    ];
-    for (lane, s) in state.iter_mut().enumerate() {
-        *s ^= v.wrapping_add((lane as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        *s = s
-            .wrapping_mul(PRIMES[lane])
-            .rotate_left(11 + (lane as u32) * 5);
-    }
-}
-
-fn mix_slab_bytes(state: &mut [u64; 4], bytes: &[u8]) {
-    mix_slab_u64(state, bytes.len() as u64);
-    let (chunks, rem) = bytes.as_chunks::<8>();
-    for c in chunks {
-        mix_slab_u64(state, u64::from_le_bytes(*c));
-    }
-    if !rem.is_empty() {
-        let mut tail = [0u8; 8];
-        tail[..rem.len()].copy_from_slice(rem);
-        mix_slab_u64(state, u64::from_le_bytes(tail));
-    }
-}
-
-fn finalize_slab_digest_hex(state: [u64; 4]) -> String {
-    let mut out = String::with_capacity(64);
-    for lane in state {
-        let z = (lane ^ (lane >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        let z = z ^ (z >> 31);
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{z:016x}");
-    }
-    out
-}
-
-fn single_weight_slab_key(
-    host_weights: &BTreeMap<(String, String), Vec<u8>>,
-    weight_source: Option<&dyn WeightByteSource>,
-    weight: &WeightRef,
-) -> Option<HostSlabKey> {
-    if weight.adapter_subset.is_none()
-        && host_weights.contains_key(&(weight.slot.clone(), weight.key.clone()))
-    {
-        return None;
-    }
-    let (ckpt, comp, adapter_digest) = weight_source?.weight_slab_identity(weight)?;
-    let scoped = weight.scoped_cache_key();
-    Some(HostSlabKey::for_weight(
-        ckpt,
-        comp,
-        &scoped.0,
-        &scoped.1,
-        adapter_digest,
-    ))
-}
-
-fn block_weights_slab_key(
-    host_weights: &BTreeMap<(String, String), Vec<u8>>,
-    weight_source: Option<&dyn WeightByteSource>,
-    weights: &[WeightRef],
-) -> Option<HostSlabKey> {
-    if weights.is_empty() {
-        return None;
-    }
-    let src = weight_source?;
-    let mut first_ckpt: Option<String> = None;
-    let mut first_comp: Option<String> = None;
-    let mut first_adapter: Option<[u8; 32]> = None;
-    let mut mixed_ckpt = false;
-    let mut mixed_comp = false;
-    let mut mixed_adapter = false;
-
-    let mut group_state: [u64; 4] = [
-        0xcbf2_9ce4_8422_2325,
-        0x8422_2325_cbf2_9ce4,
-        0x9e37_79b9_7f4a_7c15,
-        0xbf58_476d_1ce4_e5b9,
-    ];
-    let mut identity_state = group_state;
-    mix_slab_u64(&mut group_state, weights.len() as u64);
-
-    for w in weights {
-        if w.adapter_subset.is_none()
-            && host_weights.contains_key(&(w.slot.clone(), w.key.clone()))
-        {
-            return None;
-        }
-        let (ckpt, comp, adapter) = src.weight_slab_identity(w)?;
-        match &first_ckpt {
-            None => first_ckpt = Some(ckpt.clone()),
-            Some(c) if c != &ckpt => mixed_ckpt = true,
-            _ => {}
-        }
-        match &first_comp {
-            None => first_comp = Some(comp.clone()),
-            Some(c) if c != &comp => mixed_comp = true,
-            _ => {}
-        }
-        match first_adapter {
-            None => first_adapter = Some(adapter),
-            Some(a) if a != adapter => mixed_adapter = true,
-            _ => {}
-        }
-        let scoped = w.scoped_cache_key();
-        mix_slab_bytes(&mut group_state, scoped.0.as_bytes());
-        mix_slab_bytes(&mut group_state, scoped.1.as_bytes());
-        mix_slab_u64(&mut group_state, w.bytes);
-        mix_slab_bytes(&mut group_state, w.encoding.as_str().as_bytes());
-
-        mix_slab_bytes(&mut identity_state, ckpt.as_bytes());
-        mix_slab_bytes(&mut identity_state, comp.as_bytes());
-        mix_slab_bytes(&mut identity_state, &adapter);
-    }
-
-    let ckpt_digest = if mixed_ckpt {
-        format!("multi:{}", finalize_slab_digest_hex(identity_state))
-    } else {
-        first_ckpt?
-    };
-    let component = if mixed_comp {
-        "multi".to_owned()
-    } else {
-        first_comp?
-    };
-    let adapter_digest = if mixed_adapter {
-        let mut out = [0u8; 32];
-        for (i, &lane) in identity_state.iter().enumerate() {
-            let z = (lane ^ (lane >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            let z = z ^ (z >> 31);
-            out[i * 8..(i + 1) * 8].copy_from_slice(&z.to_le_bytes());
-        }
-        out
-    } else {
-        first_adapter?
-    };
-    Some(HostSlabKey::for_block_group(
-        ckpt_digest,
-        component,
-        finalize_slab_digest_hex(group_state),
-        adapter_digest,
-    ))
-}
-
-fn load_slab_tensor_input(
-    host_weights: &BTreeMap<(String, String), Vec<u8>>,
-    weight_source: Option<&dyn WeightByteSource>,
-    weight: &WeightRef,
-) -> Result<SlabTensorInput, ExecError> {
-    super::cancel::check()?;
-    let expected_bytes = usize::try_from(weight.bytes).map_err(|_| ExecError::Backend {
-        context: format!("host_slab_input({}:{})", weight.slot, weight.key),
-        detail: format!("weight size {} exceeds usize", weight.bytes),
-    })?;
-    let extra_zero_tail = if weight.encoding.is_ggml() {
-        GGML_WEIGHT_TAIL_BYTES as usize
-    } else {
-        0
-    };
-    let (slot, key) = weight.scoped_cache_key();
-    let parts = if weight.adapter_subset.is_none()
-        && let Some(bytes) = host_weights.get(&(weight.slot.clone(), weight.key.clone()))
-    {
-        vec![SlabInputPart::Inline(bytes.clone())]
-    } else if let Some(src) = weight_source {
-        if let Some(arc) = src.load_weight_readonly_arc_for_ref(weight)? {
-            vec![SlabInputPart::ReadonlyArc(arc)]
-        } else if let Some(spans) = src.load_weight_file_slices_for_ref(weight)? {
-            spans
-                .into_iter()
-                .map(|(file, offset, length)| SlabInputPart::FileSlice {
-                    file,
-                    offset,
-                    length,
-                })
-                .collect()
-        } else if let Some(spans) = src.load_weight_packed_spans_for_ref(weight)? {
-            spans
-                .into_iter()
-                .map(|sp| match sp {
-                    WeightSpan::FileSlice {
-                        file,
-                        offset,
-                        length,
-                    } => SlabInputPart::FileSlice {
-                        file,
-                        offset,
-                        length,
-                    },
-                    WeightSpan::Inline(v) => SlabInputPart::Inline(v),
-                    WeightSpan::SharedInline(v) => SlabInputPart::SharedInline(v),
-                    WeightSpan::ZeroPad(n) => SlabInputPart::ZeroPad(n),
-                })
-                .collect()
-        } else {
-            vec![SlabInputPart::Inline(src.load_weight_bytes_for_ref(weight)?)]
-        }
-    } else if let Some(bytes) = host_weights.get(&(weight.slot.clone(), weight.key.clone())) {
-        vec![SlabInputPart::Inline(bytes.clone())]
-    } else {
-        return Err(ExecError::MissingWeight {
-            slot: weight.slot.clone(),
-            key: weight.key.clone(),
-        });
-    };
-    Ok(SlabTensorInput {
-        slot,
-        key,
-        expected_bytes,
-        extra_zero_tail,
-        parts,
-    })
 }
 
 #[cfg(feature = "cuda")]
 enum LoadedWeightBytes {
-    PinnedSlab(Arc<HostWeightSlab>),
     ReadonlyArc(Arc<dyn AsRef<[u8]> + Send + Sync>),
     Owned(Vec<u8>),
     FileSlices {
@@ -475,7 +238,6 @@ impl LoadedWeightBytes {
     #[inline]
     fn len(&self) -> usize {
         match self {
-            Self::PinnedSlab(s) => s.byte_len(),
             Self::ReadonlyArc(a) => (**a).as_ref().len(),
             Self::Owned(v) => v.len(),
             Self::FileSlices { total_len, .. } | Self::PackedSpans { total_len, .. } => *total_len,
@@ -494,7 +256,6 @@ impl LoadedWeightBytes {
             return None;
         }
         match self {
-            Self::PinnedSlab(s) => Some(std::borrow::Cow::Borrowed(s.as_slice())),
             Self::ReadonlyArc(a) => Some(std::borrow::Cow::Borrowed((**a).as_ref())),
             Self::Owned(v) => Some(std::borrow::Cow::Borrowed(v.as_slice())),
             Self::FileSlices { spans, total_len } => {
@@ -544,10 +305,6 @@ impl LoadedWeightBytes {
                             dst_off += *length;
                         }
                         WeightSpan::Inline(v) => {
-                            buf[dst_off..dst_off + v.len()].copy_from_slice(v);
-                            dst_off += v.len();
-                        }
-                        WeightSpan::SharedInline(v) => {
                             buf[dst_off..dst_off + v.len()].copy_from_slice(v);
                             dst_off += v.len();
                         }
@@ -604,41 +361,82 @@ impl LoadedWeightBytes {
         dst_offset: usize,
     ) -> Result<DmaUploadOutcome, ExecError> {
         match self {
-            Self::PinnedSlab(s) => {
-                dma_ring.upload_pinned_slab_async(dst, dst_offset, Arc::clone(s), 0, s.byte_len(), None)
-            }
             Self::ReadonlyArc(a) => dma_ring.upload_bytes(dst, dst_offset, (**a).as_ref(), None),
             Self::Owned(v) => dma_ring.upload_bytes(dst, dst_offset, v.as_slice(), None),
             Self::FileSlices { spans, .. } => {
-                let dma_spans: Vec<DmaStageSpan<'_>> = spans
-                    .iter()
-                    .map(|(file, offset, length)| DmaStageSpan::FileSlice {
-                        file,
-                        offset: *offset,
-                        length: *length,
-                    })
-                    .collect();
-                dma_ring.upload_spans(dst, dst_offset, &dma_spans, None)
+                let mut agg = DmaUploadOutcome::default();
+                let mut off = dst_offset;
+                for (file, file_off, length) in spans {
+                    let o = dma_ring.upload_file_slice(
+                        dst,
+                        off,
+                        file.as_ref(),
+                        *file_off,
+                        *length,
+                        None,
+                    )?;
+                    if agg.kind.is_none() {
+                        agg.kind = o.kind;
+                    }
+                    agg.bytes = agg.bytes.saturating_add(o.bytes);
+                    agg.zero_copy_bytes = agg.zero_copy_bytes.saturating_add(o.zero_copy_bytes);
+                    agg.pinned_ring_bytes =
+                        agg.pinned_ring_bytes.saturating_add(o.pinned_ring_bytes);
+                    agg.fallback_bytes = agg.fallback_bytes.saturating_add(o.fallback_bytes);
+                    agg.stage_peak_bytes = agg.stage_peak_bytes.max(o.stage_peak_bytes);
+                    off += *length;
+                }
+                Ok(agg)
             }
             Self::PackedSpans { spans, .. } => {
-                let dma_spans: Vec<DmaStageSpan<'_>> = spans
-                    .iter()
-                    .map(|sp| match sp {
+                let mut agg = DmaUploadOutcome::default();
+                let mut off = dst_offset;
+                let mut merge = |o: DmaUploadOutcome| {
+                    if agg.kind.is_none() {
+                        agg.kind = o.kind;
+                    }
+                    agg.bytes = agg.bytes.saturating_add(o.bytes);
+                    agg.zero_copy_bytes = agg.zero_copy_bytes.saturating_add(o.zero_copy_bytes);
+                    agg.pinned_ring_bytes =
+                        agg.pinned_ring_bytes.saturating_add(o.pinned_ring_bytes);
+                    agg.fallback_bytes = agg.fallback_bytes.saturating_add(o.fallback_bytes);
+                    agg.stage_peak_bytes = agg.stage_peak_bytes.max(o.stage_peak_bytes);
+                };
+                for sp in spans {
+                    match sp {
                         WeightSpan::FileSlice {
                             file,
                             offset,
                             length,
-                        } => DmaStageSpan::FileSlice {
-                            file,
-                            offset: *offset,
-                            length: *length,
-                        },
-                        WeightSpan::Inline(v) => DmaStageSpan::Bytes(v.as_slice()),
-                        WeightSpan::SharedInline(v) => DmaStageSpan::Bytes(v.as_slice()),
-                        WeightSpan::ZeroPad(n) => DmaStageSpan::ZeroPad(*n),
-                    })
-                    .collect();
-                dma_ring.upload_spans(dst, dst_offset, &dma_spans, None)
+                        } => {
+                            if *length > 0 {
+                                merge(dma_ring.upload_file_slice(
+                                    dst,
+                                    off,
+                                    file.as_ref(),
+                                    *offset,
+                                    *length,
+                                    None,
+                                )?);
+                                off += *length;
+                            }
+                        }
+                        WeightSpan::Inline(v) => {
+                            if !v.is_empty() {
+                                merge(dma_ring.upload_bytes(dst, off, v.as_slice(), None)?);
+                                off += v.len();
+                            }
+                        }
+                        WeightSpan::ZeroPad(n) => {
+                            if *n > 0 {
+                                let zeros = vec![0u8; *n];
+                                merge(dma_ring.upload_bytes(dst, off, &zeros, None)?);
+                                off += *n;
+                            }
+                        }
+                    }
+                }
+                Ok(agg)
             }
         }
     }
@@ -648,7 +446,6 @@ impl LoadedWeightBytes {
 fn load_weight_for_dma_ref(
     host_weights: &BTreeMap<(String, String), Vec<u8>>,
     weight_source: Option<&dyn WeightByteSource>,
-    host_slab_pool: &HostWeightSlabPool,
     weight: &WeightRef,
 ) -> Result<LoadedWeightBytes, ExecError> {
     super::cancel::check()?;
@@ -656,11 +453,6 @@ fn load_weight_for_dma_ref(
         && let Some(bytes) = host_weights.get(&(weight.slot.clone(), weight.key.clone()))
     {
         LoadedWeightBytes::Owned(bytes.clone())
-    } else if let Some(slab_key) = single_weight_slab_key(host_weights, weight_source, weight)
-        && let Some(slab) = host_slab_pool.get(&slab_key)
-        && slab.byte_len() as u64 == weight.bytes
-    {
-        LoadedWeightBytes::PinnedSlab(slab)
     } else if let Some(src) = weight_source {
         if let Some(arc) = src.load_weight_readonly_arc_for_ref(weight)? {
             LoadedWeightBytes::ReadonlyArc(arc)
@@ -782,15 +574,6 @@ pub struct LiveBackendStats {
     /// Cumulative bytes restored from the planner-owned host-RAM tier back to VRAM (`Q1 Option-B`).
     #[serde(default)]
     pub host_ram_restored_bytes_total: u64,
-    /// Cumulative warm hits served straight from [`HostWeightSlabPool`] (`var-051`).
-    #[serde(default)]
-    pub host_slab_hits_total: u64,
-    /// Cumulative bytes served straight from [`HostWeightSlabPool`] without disk I/O (`var-051`).
-    #[serde(default)]
-    pub host_slab_hit_bytes_total: u64,
-    /// Cumulative bytes captured into [`HostWeightSlabPool`] during `demote_to_host_ram()` (`var-051`).
-    #[serde(default)]
-    pub host_slab_demote_captured_bytes_total: u64,
 }
 
 #[cfg(feature = "cuda")]
@@ -1426,8 +1209,6 @@ pub struct LiveExecBackend {
     stats: LiveBackendStats,
     host_weights: BTreeMap<(String, String), Vec<u8>>,
     weight_source: Option<Arc<dyn WeightByteSource>>,
-    host_slab_pool: Arc<HostWeightSlabPool>,
-    pinned_slab_identities: BTreeMap<WeightKey, (HostSlabKey, usize)>,
     tap_sink: Option<TapSink>,
     cpu_arena: Vec<u8>,
     cpu_prepared_outputs: BTreeMap<ValId, Vec<u8>>,
@@ -1497,8 +1278,6 @@ impl LiveExecBackend {
             stats: LiveBackendStats::default(),
             host_weights: BTreeMap::new(),
             weight_source: None,
-            host_slab_pool: Arc::clone(global_host_weight_slab_pool()),
-            pinned_slab_identities: BTreeMap::new(),
             tap_sink: None,
             cpu_arena: Vec::new(),
             cpu_prepared_outputs: BTreeMap::new(),
@@ -2060,123 +1839,6 @@ impl LiveExecBackend {
             let _ = ring.drain();
         }
     }
-
-    /// Borrow the unified [`HostWeightSlabPool`] attached to this backend (`var-051`).
-    #[inline]
-    pub fn host_slab_pool(&self) -> &Arc<HostWeightSlabPool> {
-        &self.host_slab_pool
-    }
-
-    /// Attach a custom [`HostWeightSlabPool`] (e.g. budget-isolated pool for tests).
-    pub fn set_host_slab_pool(&mut self, pool: Arc<HostWeightSlabPool>) {
-        self.host_slab_pool = pool;
-    }
-
-    /// Capture resident pinned weights into [`HostWeightSlabPool`] within
-    /// `varena::PinnedHostBudget` before freeing GPU VRAM on `WarmResidency::HostRam` demotion
-    /// (`var-051`). Returns total bytes retained/captured in host slabs.
-    pub fn demote_to_host_ram(&mut self) -> usize {
-        #[cfg(feature = "cuda")]
-        if self.engine.is_cuda() {
-            let Ok(cuda) = self.engine.cuda_inner() else {
-                return 0;
-            };
-            let _ = cuda.bind_thread_context();
-            let _ = self.engine.sync_compute();
-            let _ = self.engine.sync_copy();
-            let driver = cuda.driver_arc();
-            let context = cuda.context_handle();
-            let copy_stream = cuda.copy_stream();
-            let Some(state) = self.cuda_state.as_ref() else {
-                return 0;
-            };
-            let mut captured_new = 0usize;
-            for (wkey, (slab_key, data_bytes)) in &self.pinned_slab_identities {
-                if *data_bytes == 0 {
-                    continue;
-                }
-                let Some(pbuf) = state.pinned.get(wkey) else {
-                    continue;
-                };
-                let Ok(src_off) = usize::try_from(pbuf.offset) else {
-                    continue;
-                };
-                if src_off.saturating_add(*data_bytes) > pbuf.buf.bytes() {
-                    continue;
-                }
-                let mut offsets = BTreeMap::new();
-                offsets.insert(wkey.clone(), (0usize, *data_bytes));
-                match self.host_slab_pool.try_capture_from_device(
-                    slab_key.clone(),
-                    &pbuf.buf,
-                    src_off,
-                    *data_bytes,
-                    offsets,
-                    Arc::clone(&driver),
-                    context,
-                    copy_stream,
-                ) {
-                    Ok(Some((slab, newly_captured))) => {
-                        if newly_captured {
-                            captured_new = captured_new.saturating_add(slab.byte_len());
-                        }
-                    }
-                    Ok(None) => {
-                        if self.host_slab_pool.remaining_capacity_bytes() == 0 {
-                            break;
-                        }
-                    }
-                    Err(err) => {
-                        tracing::debug!(
-                            slot = %wkey.0,
-                            key = %wkey.1,
-                            error = %err,
-                            "demote_to_host_ram D2H capture skipped for pinned weight"
-                        );
-                    }
-                }
-            }
-            self.stats.host_slab_demote_captured_bytes_total = self
-                .stats
-                .host_slab_demote_captured_bytes_total
-                .saturating_add(captured_new as u64);
-            return captured_new;
-        }
-        let mut captured_new = 0usize;
-        for (wkey, (slab_key, data_bytes)) in &self.pinned_slab_identities {
-            if *data_bytes == 0 {
-                continue;
-            }
-            let Some(bytes) = self.cpu_pinned.get(wkey) else {
-                continue;
-            };
-            if bytes.len() != *data_bytes {
-                continue;
-            }
-            let mut offsets = BTreeMap::new();
-            offsets.insert(wkey.clone(), (0usize, *data_bytes));
-            match self
-                .host_slab_pool
-                .try_capture_host_bytes(slab_key.clone(), bytes, offsets)
-            {
-                Some((slab, newly_captured)) => {
-                    if newly_captured {
-                        captured_new = captured_new.saturating_add(slab.byte_len());
-                    }
-                }
-                None => {
-                    if self.host_slab_pool.remaining_capacity_bytes() == 0 {
-                        break;
-                    }
-                }
-            }
-        }
-        self.stats.host_slab_demote_captured_bytes_total = self
-            .stats
-            .host_slab_demote_captured_bytes_total
-            .saturating_add(captured_new as u64);
-        captured_new
-    }
     /// Access the underlying Strassen [`Engine`].
     #[inline]
     pub fn engine(&self) -> &Arc<Engine> {
@@ -2376,7 +2038,6 @@ impl LiveExecBackend {
             (None, Some(slots)) => slots.contains(&key.0) && !host_weights.contains_key(key),
             (None, None) => !host_weights.contains_key(key),
         };
-        self.pinned_slab_identities.retain(|key, _| !affected(key));
         #[cfg(feature = "cuda")]
         if let Some(state) = &mut self.cuda_state {
             let before_bytes = state.pinned.total_bytes();
@@ -9093,33 +8754,13 @@ impl ExecBackend for LiveExecBackend {
             if self.cpu_pinned.contains_key(key) {
                 continue;
             }
-            let maybe_slab_key =
-                single_weight_slab_key(&self.host_weights, self.weight_source.as_deref(), w);
-            let bytes = if let Some(ref sk) = maybe_slab_key
-                && let Some(slab) = self.host_slab_pool.get(sk)
-                && slab.byte_len() as u64 == w.bytes
-            {
-                self.stats.host_slab_hits_total = self.stats.host_slab_hits_total.saturating_add(1);
-                self.stats.host_slab_hit_bytes_total = self
-                    .stats
-                    .host_slab_hit_bytes_total
-                    .saturating_add(slab.byte_len() as u64);
-                slab.as_slice().to_vec()
-            } else {
-                self.load_host_weight_ref(w)?
-            };
+            let bytes = self.load_host_weight_ref(w)?;
             let len = bytes.len() as u64;
             uploaded_bytes = uploaded_bytes.saturating_add(len);
             self.cpu_pinned.insert(key.clone(), bytes, len);
-            if let Some(sk) = maybe_slab_key {
-                self.pinned_slab_identities
-                    .insert(key.clone(), (sk, len as usize));
-            }
             self.stats.total_device_allocations =
                 self.stats.total_device_allocations.saturating_add(1);
         }
-        self.pinned_slab_identities
-            .retain(|k, _| self.cpu_pinned.contains_key(k));
         self.stats.pinned_bytes_uploaded_last_run = uploaded_bytes;
         self.stats.pinned_bytes_uploaded_total = self
             .stats
@@ -9430,24 +9071,23 @@ impl ExecBackend for LiveExecBackend {
         weights: &[WeightRef],
         _bytes: u64,
     ) -> Result<(), ExecError> {
-        let block_key =
-            block_weights_slab_key(&self.host_weights, self.weight_source.as_deref(), weights);
-
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
             let cuda = self
                 .engine
                 .cuda_inner()
                 .map_err(|e| map_strassen_err("weight_h2d", 0, e))?;
-            let driver = cuda.driver_arc();
-            let context = cuda.context_handle();
-            let copy_stream = cuda.copy_stream();
             let state = self.cuda_state.as_mut().ok_or_else(|| ExecError::Backend {
                 context: format!("weight_h2d({slot})"),
                 detail: "CUDA state not initialized".to_owned(),
             })?;
             let dma_ring = state.dma_ring.get_or_insert_with(|| {
-                PinnedDmaRing::new(Arc::clone(&driver), context, copy_stream, self.dma_config)
+                PinnedDmaRing::new(
+                    cuda.driver_arc(),
+                    cuda.context_handle(),
+                    cuda.copy_stream(),
+                    self.dma_config,
+                )
             });
             let staged = state
                 .staged
@@ -9457,107 +9097,12 @@ impl ExecBackend for LiveExecBackend {
                     detail: "CUDA staging slot was not pre-allocated in prepare()".to_owned(),
                 })?;
             staged.offsets.clear();
-            let h2d_t0 = Instant::now();
-
-            // 1. Unified persistent HostWeightSlabPool fast path: 1 direct async H2D from pinned
-            //    RAM for the entire 256B-aligned block (0 syscalls, 0 disk I/O, 0 scale widening).
-            let cached_or_promoted = if let Some(ref bk) = block_key {
-                if let Some(hit) = self.host_slab_pool.get(bk) {
-                    Some((hit, true))
-                } else if self
-                    .host_slab_pool
-                    .record_miss_and_should_promote(bk)
-                    .1
-                {
-                    let mut inputs = Vec::with_capacity(weights.len());
-                    for w in weights {
-                        inputs.push(load_slab_tensor_input(
-                            &self.host_weights,
-                            self.weight_source.as_deref(),
-                            w,
-                        )?);
-                    }
-                    let plan = SlabAssemblyPlan::build_aligned(inputs)?;
-                    if plan.total_bytes() > staged.capacity_bytes {
-                        return Err(ExecError::UnplannedAllocation { count: 1 });
-                    }
-                    self.host_slab_pool
-                        .try_materialize_cuda(
-                            bk.clone(),
-                            &plan,
-                            Arc::clone(&driver),
-                            context,
-                            None,
-                        )?
-                        .map(|s| (s, false))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            if let Some((slab, was_hit)) = cached_or_promoted {
-                let slab_len = slab.byte_len();
-                let layout_ok = slab_len <= staged.capacity_bytes
-                    && weights.iter().all(|w| {
-                        slab.tensor_offsets()
-                            .get(&w.scoped_cache_key())
-                            .is_some_and(|&(_, l)| l as u64 == w.bytes)
-                    });
-                if layout_ok {
-                    if slab_len > 0 {
-                        let out = dma_ring.upload_pinned_slab_async(
-                            &staged.buf,
-                            0,
-                            Arc::clone(&slab),
-                            0,
-                            slab_len,
-                            None,
-                        )?;
-                        self.stats.record_dma_outcome(out);
-                    }
-                    let mut total_bytes = 0u64;
-                    for w in weights {
-                        let k = w.scoped_cache_key();
-                        let (off, len) = slab.tensor_offsets()[&k];
-                        staged.offsets.insert(k, (off, len));
-                        total_bytes = total_bytes.saturating_add(len as u64);
-                    }
-                    if was_hit {
-                        self.stats.host_slab_hits_total =
-                            self.stats.host_slab_hits_total.saturating_add(1);
-                        self.stats.host_slab_hit_bytes_total = self
-                            .stats
-                            .host_slab_hit_bytes_total
-                            .saturating_add(slab_len as u64);
-                    }
-                    let h2d_elapsed = h2d_t0.elapsed();
-                    staged.generation = slot.generation;
-                    self.stats.streamed_bytes_h2d_last_run = self
-                        .stats
-                        .streamed_bytes_h2d_last_run
-                        .saturating_add(total_bytes);
-                    self.stats.streamed_bytes_h2d_total = self
-                        .stats
-                        .streamed_bytes_h2d_total
-                        .saturating_add(total_bytes);
-                    self.cost_tracker
-                        .record_h2d(total_bytes, h2d_elapsed, H2dTransferKind::Pinned);
-                    return Ok(());
-                }
-            }
-
-            // 2. Cold first pass or budget-full streaming fallback via VFIO-safe PinnedDmaRing.
             let (mut cursor, mut total_bytes) = (0usize, 0u64);
             let mut h2d_kind = H2dTransferKind::Unknown;
+            let h2d_t0 = Instant::now();
             for w in weights {
-                let payload = load_weight_for_dma_ref(
-                    &self.host_weights,
-                    self.weight_source.as_deref(),
-                    &self.host_slab_pool,
-                    w,
-                )?;
+                let payload =
+                    load_weight_for_dma_ref(&self.host_weights, self.weight_source.as_deref(), w)?;
                 let len = payload.len();
                 if len as u64 != w.bytes {
                     return Err(ExecError::ByteLengthMismatch {
@@ -9579,7 +9124,6 @@ impl ExecBackend for LiveExecBackend {
                     return Err(ExecError::UnplannedAllocation { count: 1 });
                 }
                 if len > 0 {
-                    let is_slab_hit = matches!(payload, LoadedWeightBytes::PinnedSlab(_));
                     let out = payload.upload_via_dma(&mut *dma_ring, &staged.buf, cursor)?;
                     if out.pinned_ring_bytes > 0 || out.zero_copy_bytes > 0 {
                         h2d_kind = H2dTransferKind::Pinned;
@@ -9587,22 +9131,14 @@ impl ExecBackend for LiveExecBackend {
                         h2d_kind = H2dTransferKind::Pageable;
                     }
                     self.stats.record_dma_outcome(out);
-                    if is_slab_hit {
-                        self.stats.host_slab_hits_total =
-                            self.stats.host_slab_hits_total.saturating_add(1);
-                        self.stats.host_slab_hit_bytes_total = self
-                            .stats
-                            .host_slab_hit_bytes_total
-                            .saturating_add(len as u64);
-                    }
                 }
                 if extra_tail > 0 {
                     let tail_ptr = staged
                         .buf
                         .ptr_at(cursor + len)
                         .map_err(|e| map_strassen_err("weight_h2d_ggml_tail", 0, e))?;
-                    driver
-                        .memset_d8_on_stream(tail_ptr, 0, extra_tail, copy_stream)
+                    cuda.driver_arc()
+                        .memset_d8_on_stream(tail_ptr, 0, extra_tail, cuda.copy_stream())
                         .map_err(|e| {
                             map_strassen_err("weight_h2d_ggml_tail_zero", extra_tail as u64, e)
                         })?;
@@ -9624,92 +9160,6 @@ impl ExecBackend for LiveExecBackend {
             self.cost_tracker
                 .record_h2d(total_bytes, h2d_elapsed, h2d_kind);
             return Ok(());
-        }
-
-        // CPU execution path mirrors CUDA: hit or promote coalesced block slabs via HostWeightSlabPool.
-        let h2d_t0 = Instant::now();
-        let cpu_cap = self
-            .cpu_staged
-            .get(&slot.slot)
-            .ok_or_else(|| ExecError::Backend {
-                context: format!("weight_h2d({slot})"),
-                detail: "staging slot was not pre-allocated in prepare()".to_owned(),
-            })?
-            .capacity_bytes;
-        let cached_or_promoted = if let Some(ref bk) = block_key {
-            if let Some(hit) = self.host_slab_pool.get(bk) {
-                Some((hit, true))
-            } else if self
-                .host_slab_pool
-                .record_miss_and_should_promote(bk)
-                .1
-            {
-                let mut inputs = Vec::with_capacity(weights.len());
-                for w in weights {
-                    inputs.push(load_slab_tensor_input(
-                        &self.host_weights,
-                        self.weight_source.as_deref(),
-                        w,
-                    )?);
-                }
-                let plan = SlabAssemblyPlan::build_aligned(inputs)?;
-                if plan.total_bytes() > cpu_cap {
-                    return Err(ExecError::UnplannedAllocation { count: 1 });
-                }
-                self.host_slab_pool
-                    .try_materialize_host(bk.clone(), &plan, None)?
-                    .map(|s| (s, false))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        if let Some((slab, was_hit)) = cached_or_promoted {
-            let slab_len = slab.byte_len();
-            let layout_ok = slab_len <= cpu_cap
-                && weights.iter().all(|w| {
-                    slab.tensor_offsets()
-                        .get(&w.scoped_cache_key())
-                        .is_some_and(|&(_, l)| l as u64 == w.bytes)
-                });
-            if layout_ok {
-                let staged = self
-                    .cpu_staged
-                    .get_mut(&slot.slot)
-                    .expect("checked staged slot above");
-                staged.offsets.clear();
-                staged.storage[..slab_len].copy_from_slice(slab.as_slice());
-                let mut total_bytes = 0u64;
-                for w in weights {
-                    let k = w.scoped_cache_key();
-                    let (off, len) = slab.tensor_offsets()[&k];
-                    staged.offsets.insert(k, (off, len));
-                    total_bytes = total_bytes.saturating_add(len as u64);
-                }
-                if was_hit {
-                    self.stats.host_slab_hits_total =
-                        self.stats.host_slab_hits_total.saturating_add(1);
-                    self.stats.host_slab_hit_bytes_total = self
-                        .stats
-                        .host_slab_hit_bytes_total
-                        .saturating_add(slab_len as u64);
-                }
-                let h2d_elapsed = h2d_t0.elapsed();
-                staged.generation = slot.generation;
-                self.stats.streamed_bytes_h2d_last_run = self
-                    .stats
-                    .streamed_bytes_h2d_last_run
-                    .saturating_add(total_bytes);
-                self.stats.streamed_bytes_h2d_total = self
-                    .stats
-                    .streamed_bytes_h2d_total
-                    .saturating_add(total_bytes);
-                self.cost_tracker
-                    .record_h2d(total_bytes, h2d_elapsed, H2dTransferKind::Unknown);
-                return Ok(());
-            }
         }
 
         let mut payloads = Vec::with_capacity(weights.len());
@@ -9736,6 +9186,7 @@ impl ExecBackend for LiveExecBackend {
             })?;
         staged.offsets.clear();
         let mut cursor = 0usize;
+        let h2d_t0 = Instant::now();
         for (key, data) in payloads {
             cursor = cursor.next_multiple_of(QUANT_PART_ALIGN as usize);
             let end = cursor + data.len();
@@ -9933,7 +9384,7 @@ impl ExecBackend for LiveExecBackend {
                 .engine
                 .cuda_inner()
                 .map_err(|e| map_strassen_err("terminal_join", 0, e))?;
-            let state = self.cuda_state.as_mut().ok_or_else(|| ExecError::Backend {
+            let state = self.cuda_state.as_ref().ok_or_else(|| ExecError::Backend {
                 context: "terminal_join".to_owned(),
                 detail: "CUDA state not initialized".to_owned(),
             })?;
@@ -9945,9 +9396,6 @@ impl ExecBackend for LiveExecBackend {
             }
             cuda.sync_compute_stream()
                 .map_err(|e| map_strassen_err("terminal_join_sync", 0, e))?;
-            if let Some(ring) = state.dma_ring.as_mut() {
-                let _ = ring.drain();
-            }
             self.cost_tracker.finish_run(None);
             return Ok(());
         }
@@ -10671,11 +10119,8 @@ impl LiveExecBackend {
             if let Ok(cuda) = self.engine.cuda_inner() {
                 let _ = cuda.bind_thread_context();
             }
-            // Keep `PinnedDmaRing` persistent per GPU context across demote/drain cycles
-            // (`var-051`) — only synchronize in-flight transfers here; full teardown happens in
-            // `Drop for LiveExecBackend` and `set_pinned_dma_config`.
             if let Some(state) = self.cuda_state.as_mut()
-                && let Some(ring) = state.dma_ring.as_mut()
+                && let Some(mut ring) = state.dma_ring.take()
             {
                 let _ = ring.drain();
             }
@@ -10709,13 +10154,10 @@ impl LiveExecBackend {
                 }
                 if clear_pinned && target == usize::MAX {
                     state.pinned.clear();
-                    self.pinned_slab_identities.clear();
                     state.pinned_epoch = state.pinned_epoch.wrapping_add(1);
                     state.warm_graph_fast_paths.clear();
                 } else if !victims.is_empty() {
                     state.pinned.retain(|key| !victims.contains(key));
-                    self.pinned_slab_identities
-                        .retain(|key, _| state.pinned.contains_key(key));
                     state.pinned_epoch = state.pinned_epoch.wrapping_add(1);
                     state.warm_graph_fast_paths.clear();
                 }
@@ -10733,13 +10175,10 @@ impl LiveExecBackend {
         self.cpu_staged.clear();
         if clear_pinned && target == usize::MAX {
             self.cpu_pinned.clear();
-            self.pinned_slab_identities.clear();
         } else if let Some(victims) = cpu_victims
             && !victims.is_empty()
         {
             self.cpu_pinned.retain(|key| !victims.contains(key));
-            self.pinned_slab_identities
-                .retain(|key, _| self.cpu_pinned.contains_key(key));
         }
         if target != usize::MAX {
             self.stats.pinned_bytes_evicted_total = self
@@ -12720,7 +12159,6 @@ impl LiveExecBackend {
         let mut uploaded_kind = H2dTransferKind::Unknown;
         let host_weights = &self.host_weights;
         let weight_source = self.weight_source.as_deref();
-        let host_slab_pool = &self.host_slab_pool;
         let stats = &mut self.stats;
         let mut dma_ring = state.dma_ring.take().unwrap_or_else(|| {
             PinnedDmaRing::new(Arc::clone(&driver), context, copy_stream, self.dma_config)
@@ -12753,8 +12191,7 @@ impl LiveExecBackend {
                 for (key, expected_bytes) in members {
                     super::cancel::check()?;
                     let w = &required_pinned[key];
-                    let loaded =
-                        load_weight_for_dma_ref(host_weights, weight_source, host_slab_pool, w)?;
+                    let loaded = load_weight_for_dma_ref(host_weights, weight_source, w)?;
                     let len = loaded.len();
                     if len as u64 != *expected_bytes {
                         return Err(ExecError::ByteLengthMismatch {
@@ -12763,7 +12200,6 @@ impl LiveExecBackend {
                             actual: len,
                         });
                     }
-                    let is_slab_hit = matches!(loaded, LoadedWeightBytes::PinnedSlab(_));
                     let t0 = Instant::now();
                     let out = loaded.upload_via_dma(&mut dma_ring, &slab, off)?;
                     uploaded_elapsed = uploaded_elapsed.saturating_add(t0.elapsed());
@@ -12773,11 +12209,6 @@ impl LiveExecBackend {
                         uploaded_kind = H2dTransferKind::Pageable;
                     }
                     stats.record_dma_outcome(out);
-                    if is_slab_hit {
-                        stats.host_slab_hits_total = stats.host_slab_hits_total.saturating_add(1);
-                        stats.host_slab_hit_bytes_total =
-                            stats.host_slab_hit_bytes_total.saturating_add(len as u64);
-                    }
                     uploaded_bytes = uploaded_bytes.saturating_add(len as u64);
                     offsets.push((key.clone(), off as u64, *expected_bytes));
                     off = off.saturating_add(len);
@@ -12888,7 +12319,7 @@ impl LiveExecBackend {
                 &missing_keys,
                 |key| {
                     let w = &required_pinned[key];
-                    load_weight_for_dma_ref(host_weights, weight_source, host_slab_pool, w)
+                    load_weight_for_dma_ref(host_weights, weight_source, w)
                 },
                 LoadedWeightBytes::len,
                 |key, data| {
@@ -12916,7 +12347,6 @@ impl LiveExecBackend {
                     let mut f32_conv = None;
                     let mut gdn_a_log = None;
                     if !data.is_empty() {
-                        let is_slab_hit = matches!(data, LoadedWeightBytes::PinnedSlab(_));
                         let t0 = Instant::now();
                         let out = data.upload_via_dma(&mut dma_ring, &buf, 0)?;
                         uploaded_elapsed = uploaded_elapsed.saturating_add(t0.elapsed());
@@ -12927,13 +12357,6 @@ impl LiveExecBackend {
                             uploaded_kind = H2dTransferKind::Pageable;
                         }
                         stats.record_dma_outcome(out);
-                        if is_slab_hit {
-                            stats.host_slab_hits_total =
-                                stats.host_slab_hits_total.saturating_add(1);
-                            stats.host_slab_hit_bytes_total = stats
-                                .host_slab_hit_bytes_total
-                                .saturating_add(data.len() as u64);
-                        }
                         // Pin a lossless BF16 mirror of small F32 RMSNorm weights when EVERY
                         // element is bit-exact BF16 either directly (`raw_exact`, e.g. Qwen3
                         // GGUF) or as zero-centered `1.0_f32 + bf16(v - 1.0_f32)` (`zc_exact`,
@@ -13164,17 +12587,6 @@ impl LiveExecBackend {
             state.pinned_epoch = state.pinned_epoch.wrapping_add(1);
             state.warm_graph_fast_paths.clear();
         }
-        for (key, w) in required_pinned {
-            if state.pinned.contains_key(key)
-                && let Some(sk) = single_weight_slab_key(host_weights, weight_source, w)
-                && let Ok(len_usize) = usize::try_from(w.bytes)
-            {
-                self.pinned_slab_identities
-                    .insert(key.clone(), (sk, len_usize));
-            }
-        }
-        self.pinned_slab_identities
-            .retain(|k, _| state.pinned.contains_key(k));
         self.stats.resident_pinned_bytes = state.pinned.total_bytes();
         self.stats.captured_graph_count = state.captured_plans.len() as u64;
         if !required_pinned.is_empty() && uploaded_bytes == 0 {
@@ -31598,287 +31010,5 @@ mod qwen4_primitives_tests {
         let row0 = &mask[0..kv_cap];
         assert_eq!(row0[0], 0.0);
         assert!(row0[1].is_infinite() && row0[1].is_sign_negative());
-    }
-
-    #[test]
-    fn host_slab_pool_retains_pinned_weights_across_demote_with_zero_source_reload() {
-        use std::io::Write;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        use crate::exec::dma_stage::DmaBouncePool;
-        use crate::exec::host_slab_pool::{HostSlabPoolConfig, HostWeightSlabPool};
-
-        struct CountingFileSource {
-            file: Arc<std::fs::File>,
-            bytes: Vec<u8>,
-            digest: String,
-            byte_loads: AtomicUsize,
-            file_slice_loads: AtomicUsize,
-        }
-
-        impl WeightByteSource for CountingFileSource {
-            fn load_weight_bytes(&self, _slot: &str, _key: &str) -> Result<Vec<u8>, ExecError> {
-                self.byte_loads.fetch_add(1, Ordering::Relaxed);
-                Ok(self.bytes.clone())
-            }
-
-            fn load_weight_file_slices_for_ref(
-                &self,
-                _weight: &WeightRef,
-            ) -> Result<Option<Vec<(Arc<std::fs::File>, u64, usize)>>, ExecError> {
-                self.file_slice_loads.fetch_add(1, Ordering::Relaxed);
-                Ok(Some(vec![(Arc::clone(&self.file), 0, self.bytes.len())]))
-            }
-
-            fn weight_slab_identity(
-                &self,
-                _weight: &WeightRef,
-            ) -> Option<(String, String, [u8; 32])> {
-                Some((self.digest.clone(), "dit".to_owned(), [0u8; 32]))
-            }
-        }
-
-        let mut eye = vec![0.0_f32; 16];
-        for i in 0..4 {
-            eye[i * 4 + i] = 2.0;
-        }
-        let weight_bytes: Vec<u8> = eye.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let mut tmp = tempfile::NamedTempFile::new().expect("temp weight");
-        tmp.write_all(&weight_bytes).expect("write");
-        tmp.flush().expect("flush");
-        let file = Arc::new(tmp.reopen().expect("reopen"));
-
-        let store = Arc::new(CheckpointWeightStore::new());
-        store
-            .insert_f32("model", "proj.weight", [4, 4], &eye)
-            .unwrap();
-        let g = Net::record(
-            &[("x", TensorDesc::contiguous(vec![1, 4], DType::F32))],
-            store.as_ref(),
-            |net, xs| net.linear("proj", xs[0], 4),
-        )
-        .unwrap();
-        let budget = HardwareBudget {
-            usable_vram_bytes: 32 << 20,
-            vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
-            steps: 1,
-            block_compute_ms_hint: 1.0,
-        };
-        let plan = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget)
-            .unwrap()
-            .plans
-            .remove(0);
-
-        let host_budget = varena::PinnedHostBudget::with_limit(64 * 1024);
-        let slab_pool = Arc::new(HostWeightSlabPool::with_budget_and_bounce_pool(
-            Arc::clone(&host_budget),
-            HostSlabPoolConfig {
-                max_bytes: None,
-                promote_after_fills: 1,
-                enforce_live_admission: false,
-            },
-            Arc::new(DmaBouncePool::with_limits(2, 4, 4096)),
-        ));
-        let source = Arc::new(CountingFileSource {
-            file,
-            bytes: weight_bytes.clone(),
-            digest: "sha256-minimax-h3".to_owned(),
-            byte_loads: AtomicUsize::new(0),
-            file_slice_loads: AtomicUsize::new(0),
-        });
-
-        let mut be = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
-        be.set_host_slab_pool(Arc::clone(&slab_pool));
-        be.bind_weight_source(Arc::clone(&source) as Arc<dyn WeightByteSource>);
-
-        let x_bytes: Vec<u8> = [1.0_f32, 2.0, 3.0, 4.0]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        let inputs = BTreeMap::from([(g.inputs[0], x_bytes)]);
-
-        // 1. Cold run reads once from WeightByteSource and pins weight.
-        let out1 = execute_plan(&g, &plan, &mut be, &inputs).unwrap();
-        assert_eq!(source.byte_loads.load(Ordering::Relaxed), 1);
-        assert_eq!(be.resident_pinned_bytes(), weight_bytes.len() as u64);
-
-        // 2. Demote to host RAM: captures pinned weight into HostWeightSlabPool, then clears device residency.
-        let captured = be.demote_to_host_ram();
-        assert_eq!(captured, weight_bytes.len());
-        be.drain_and_release_ephemeral();
-        assert_eq!(be.resident_pinned_bytes(), 0);
-        assert_eq!(slab_pool.stats().demote_captures, 1);
-        assert_eq!(host_budget.used_bytes(), weight_bytes.len());
-
-        // 3. Swap back: warm reload MUST serve from HostWeightSlabPool with ZERO source reloads!
-        let out2 = execute_plan(&g, &plan, &mut be, &inputs).unwrap();
-        assert_eq!(out2.outputs[&g.outputs[0]], out1.outputs[&g.outputs[0]]);
-        assert_eq!(source.byte_loads.load(Ordering::Relaxed), 1);
-        assert_eq!(source.file_slice_loads.load(Ordering::Relaxed), 0);
-        assert!(be.stats().host_slab_hits_total >= 1);
-        assert_eq!(be.stats().host_slab_hit_bytes_total, weight_bytes.len() as u64);
-
-        slab_pool.clear();
-        assert_eq!(host_budget.used_bytes(), 0);
-    }
-
-    #[test]
-    fn host_slab_pool_promotes_streamed_blocks_on_refill_and_hits_warm_on_step3() {
-        use std::io::Write;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        use crate::MemoryWeightResolver;
-        use crate::exec::dma_stage::DmaBouncePool;
-        use crate::exec::host_slab_pool::{HostSlabPoolConfig, HostWeightSlabPool};
-
-        struct MultiBlockFileSource {
-            file: Arc<std::fs::File>,
-            offsets: BTreeMap<String, (u64, usize)>,
-            raw_bytes: Vec<u8>,
-            byte_loads: AtomicUsize,
-            file_slice_loads: AtomicUsize,
-        }
-
-        impl WeightByteSource for MultiBlockFileSource {
-            fn load_weight_bytes(&self, _slot: &str, key: &str) -> Result<Vec<u8>, ExecError> {
-                self.byte_loads.fetch_add(1, Ordering::Relaxed);
-                let &(off, len) = self.offsets.get(key).ok_or_else(|| ExecError::MissingWeight {
-                    slot: "model".to_owned(),
-                    key: key.to_owned(),
-                })?;
-                Ok(self.raw_bytes[off as usize..off as usize + len].to_vec())
-            }
-
-            fn load_weight_file_slices_for_ref(
-                &self,
-                weight: &WeightRef,
-            ) -> Result<Option<Vec<(Arc<std::fs::File>, u64, usize)>>, ExecError> {
-                self.file_slice_loads.fetch_add(1, Ordering::Relaxed);
-                let Some(&(off, len)) = self.offsets.get(&weight.key) else {
-                    return Ok(None);
-                };
-                Ok(Some(vec![(Arc::clone(&self.file), off, len)]))
-            }
-
-            fn weight_slab_identity(
-                &self,
-                _weight: &WeightRef,
-            ) -> Option<(String, String, [u8; 32])> {
-                Some(("sha256-stream-blocks".to_owned(), "dit".to_owned(), [0u8; 32]))
-            }
-        }
-
-        // Build a 3-block streaming graph (64 KiB/block payload with a 6 MiB VRAM cap so the
-        // 2 MiB-granule planner emits FullDoubleBuffered WeightH2D ops: 4 MiB floor <= 6 MiB < 8 MiB).
-        let mut r = MemoryWeightResolver::new();
-        let mut raw_bytes = Vec::new();
-        let mut offsets = BTreeMap::new();
-        for i in 0..3 {
-            let norm_k = format!("blocks.{i}.norm.weight");
-            let proj_k = format!("blocks.{i}.proj.weight");
-            r.insert_bf16("model", norm_k.clone(), vec![16]).unwrap();
-            r.insert_bf16("model", proj_k.clone(), vec![2048, 16])
-                .unwrap();
-
-            let norm_off = raw_bytes.len() as u64;
-            let norm_len = 16 * 2;
-            raw_bytes.extend(std::iter::repeat_n(0x00u8, norm_len));
-            offsets.insert(norm_k, (norm_off, norm_len));
-
-            let proj_off = raw_bytes.len() as u64;
-            let proj_len = 2048 * 16 * 2;
-            raw_bytes.extend(std::iter::repeat_n(0x00u8, proj_len));
-            offsets.insert(proj_k, (proj_off, proj_len));
-        }
-
-        let mut tmp = tempfile::NamedTempFile::new().expect("temp stream chunk");
-        tmp.write_all(&raw_bytes).expect("write");
-        tmp.flush().expect("flush");
-        let file = Arc::new(tmp.reopen().expect("reopen"));
-
-        let x = TensorDesc::contiguous(vec![1, 16], DType::Bf16);
-        let g = Net::record(&[("x", x)], &r, |net, xs| {
-            let mut h = xs[0];
-            for i in 0..3 {
-                h = net.block(i, "blocks", |b| {
-                    let n = b.rms_norm_weighted("norm", h, 1e-6)?;
-                    let y = b.linear("proj", n, 2048)?;
-                    b.slice(y, 1, 0, 16)
-                })?;
-            }
-            Ok(h)
-        })
-        .unwrap();
-
-        // Force streaming tier via tight budget respecting the 2 MiB VMM alignment granule
-        // (2 MiB activation arena + 2×2 MiB ring slots = 6 MiB < 8 MiB FullResident, >= 4 MiB floor).
-        let budget = HardwareBudget {
-            usable_vram_bytes: 6 << 20,
-            vram_cap_bytes: Some(6 << 20),
-            pcie_h2d_gbps: 25.0,
-            steps: 3,
-            block_compute_ms_hint: 1.0,
-        };
-        let ladder = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget).unwrap();
-        let streamed = ladder
-            .plans
-            .iter()
-            .find(|p| {
-                p.schedule
-                    .iter()
-                    .any(|op| matches!(op, ScheduleOp::WeightH2D { .. }))
-            })
-            .expect("streamed plan");
-        let streamed_h2d_ops = streamed
-            .schedule
-            .iter()
-            .filter(|op| matches!(op, ScheduleOp::WeightH2D { .. }))
-            .count();
-        assert!(streamed_h2d_ops > 0);
-
-        let host_budget = varena::PinnedHostBudget::with_limit(2 * 1024 * 1024);
-        let slab_pool = Arc::new(HostWeightSlabPool::with_budget_and_bounce_pool(
-            Arc::clone(&host_budget),
-            HostSlabPoolConfig {
-                max_bytes: None,
-                promote_after_fills: 1,
-                enforce_live_admission: false,
-            },
-            Arc::new(DmaBouncePool::with_limits(2, 4, 4096)),
-        ));
-        let source = Arc::new(MultiBlockFileSource {
-            file,
-            offsets,
-            raw_bytes,
-            byte_loads: AtomicUsize::new(0),
-            file_slice_loads: AtomicUsize::new(0),
-        });
-
-        let mut be = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
-        be.set_host_slab_pool(Arc::clone(&slab_pool));
-        be.bind_weight_source(Arc::clone(&source) as Arc<dyn WeightByteSource>);
-        let inputs = BTreeMap::from([(g.inputs[0], vec![0u8; 16 * 2])]);
-
-        // Step 1 (cold pass, prev_fills == 0): streams cleanly with 0 promotions.
-        let _ = execute_plan(&g, streamed, &mut be, &inputs).unwrap();
-        assert_eq!(slab_pool.stats().promotions, 0);
-
-        // Step 2 (refill, prev_fills == 1): promotes coalesced block slabs via bounce pool!
-        let _ = execute_plan(&g, streamed, &mut be, &inputs).unwrap();
-        assert_eq!(slab_pool.stats().promotions, streamed_h2d_ops as u64);
-        let loads_after_step2 =
-            source.byte_loads.load(Ordering::Relaxed) + source.file_slice_loads.load(Ordering::Relaxed);
-
-        // Step 3 (warm streaming): 100% served from HostWeightSlabPool with ZERO source reads!
-        let _ = execute_plan(&g, streamed, &mut be, &inputs).unwrap();
-        let loads_after_step3 =
-            source.byte_loads.load(Ordering::Relaxed) + source.file_slice_loads.load(Ordering::Relaxed);
-        assert_eq!(loads_after_step3, loads_after_step2);
-        assert_eq!(slab_pool.stats().hits, streamed_h2d_ops as u64);
-        assert!(be.stats().host_slab_hits_total >= streamed_h2d_ops as u64);
-
-        slab_pool.clear();
-        assert_eq!(host_budget.used_bytes(), 0);
     }
 }

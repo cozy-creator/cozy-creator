@@ -82,11 +82,9 @@ pub mod __private {
 pub use exec::{
     BakedWeightCache, BakedWeightCacheStats, BakedWeightKey, BoundExecOutput, BoundOutputValue,
     CompiledPlan, CudaExecBackend, DenseLoraGpuBakeHook, DenseWeightSpec, EngineDenseLoraGpuBaker,
-    ExecInput, ExecOutputBinding, ExecTarget, GraphBuilder, HardwareBudget, HostSlabKey,
-    HostSlabPoolConfig, HostSlabPoolStats, HostWeightSlab, HostWeightSlabPool, LiveBackendConfig,
+    ExecInput, ExecOutputBinding, ExecTarget, GraphBuilder, HardwareBudget, LiveBackendConfig,
     LiveBackendStats, OomStepDownRunner, OpGraph, PinnedDmaConfig, PlanLadder, ResidencyMode,
     SliceUndoRegion, StateSlot, StateSlotId, TapSink, execute_plan_with_bindings,
-    global_host_weight_slab_pool,
 };
 pub use toolkit::{
     VMM_PAGE_GRANULARITY_BYTES, diffusion, graph_cache, noise, quant_cache, round_up_vmm_page,
