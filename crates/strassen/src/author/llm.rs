@@ -3160,6 +3160,8 @@ struct TemplateDialect {
     opens_thinking: bool,
     /// Models that can think are told not to by an empty block; the others never see one.
     closes_thinking: bool,
+    /// A standalone effort turn and adjacent thinking delimiters (Qwen4).
+    compact_effort: bool,
 }
 
 impl TemplateDialect {
@@ -3171,10 +3173,21 @@ impl TemplateDialect {
             states_effort: has("Reasoning effort is set to"),
             opens_thinking: template.is_none() || has(r"{{- '<think>\n' }}"),
             closes_thinking: template.is_none() || has(r"<think>\n\n</think>"),
+            compact_effort: has("Reasoning effort is set to ")
+                && has("effort == 'off'")
+                && has("'<think>'") && has("'</think>'"),
         }
     }
 
     fn effort(self, reasoning: Reasoning) -> &'static str {
+        if self.compact_effort {
+            return match reasoning {
+                Reasoning::Off => "Reasoning effort is set to off.",
+                Reasoning::Low | Reasoning::Minimal => "Reasoning effort is set to low.",
+                Reasoning::XHigh => "Reasoning effort is set to xhigh.",
+                _ => "Reasoning effort is set to high.",
+            };
+        }
         match reasoning {
             Reasoning::On | Reasoning::High | Reasoning::XHigh if self.states_effort => EFFORT_XHIGH,
             Reasoning::Low | Reasoning::Minimal if self.states_effort => EFFORT_LOW,
@@ -3364,7 +3377,11 @@ pub(crate) fn render_chat_template(
     let mut out = PromptBuilder::new(tok);
     let mut system_prefix_len = 0usize;
 
-    if !effort.is_empty() && !matches!(chat.turns.first(), Some(Turn::System(_))) {
+    // In the compact template the effort is always its own system turn,
+    // including when the caller supplied a system instruction.
+    if !effort.is_empty()
+        && (dialect.compact_effort || !matches!(chat.turns.first(), Some(Turn::System(_))))
+    {
         out.control("<|im_start|>");
         out.text("system\n");
         out.text(effort);
@@ -3377,7 +3394,7 @@ pub(crate) fn render_chat_template(
                 out.control("<|im_start|>");
                 out.text("system\n");
                 let sys = trimmed(sys);
-                if turn_idx == 0 && !effort.is_empty() {
+                if turn_idx == 0 && !effort.is_empty() && !dialect.compact_effort {
                     out.text(effort);
                     if !sys.is_empty() {
                         out.text("\n\n");
@@ -3437,7 +3454,11 @@ pub(crate) fn render_chat_template(
                     .collect();
                 let thought = thought.trim();
                 let after_question = last_user_idx.is_none_or(|lu| turn_idx > lu);
-                if dialect.keeps_thinking
+                if dialect.compact_effort {
+                    out.control("<think>");
+                    out.text(thought);
+                    out.control("</think>");
+                } else if dialect.keeps_thinking
                     || (after_question && (dialect.trims || !thought.is_empty()))
                 {
                     out.thinking(thought);
@@ -3468,6 +3489,14 @@ pub(crate) fn render_chat_template(
     if chat.generation_prompt {
         out.open("assistant");
         match chat.reasoning {
+            mode if dialect.compact_effort => {
+                out.control("<think>");
+                generation_prefix.push_str("<think>");
+                if mode == Reasoning::Off {
+                    out.control("</think>");
+                    generation_prefix.push_str("</think>");
+                }
+            }
             Reasoning::Off if dialect.closes_thinking => out.thinking(""),
             Reasoning::Off | Reasoning::Default => {}
             _ if dialect.opens_thinking => {
