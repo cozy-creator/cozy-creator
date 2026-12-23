@@ -190,6 +190,79 @@ pub struct SegmentOptEntry {
     pub plan: ScheduleOptPlan,
 }
 
+/// Facts shared by every compute range of *one* concrete schedule. A value can be
+/// consumed across a copy or synchronization boundary. Its lifetime must cover the
+/// entire schedule even though fusion decisions remain local to each range.
+/// Borrow the inputs so analysis from one residency tier cannot be used with another.
+pub(super) struct ScheduleAnalysis<'a> {
+    graph: &'a OpGraph,
+    schedule: &'a [ScheduleOp],
+    graph_inputs: BTreeSet<ValId>,
+    graph_outputs: BTreeSet<ValId>,
+    producer: BTreeMap<ValId, usize>,
+    consumers: BTreeMap<ValId, Vec<usize>>,
+    last_use: BTreeMap<ValId, usize>,
+    silu_mul_inputs: BTreeSet<ValId>,
+    original_slices: BTreeMap<ValId, ArenaSlice>,
+}
+
+impl<'a> ScheduleAnalysis<'a> {
+    pub(super) fn new(graph: &'a OpGraph, schedule: &'a [ScheduleOp]) -> Self {
+        let graph_inputs: BTreeSet<_> = graph.inputs.iter().copied().collect();
+        let graph_outputs: BTreeSet<_> = graph.outputs.iter().copied().collect();
+        let mut producer = BTreeMap::new();
+        let mut consumers: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        let mut last_use = BTreeMap::new();
+        let mut silu_mul_inputs = BTreeSet::new();
+        let mut original_slices = BTreeMap::new();
+
+        for (idx, op) in schedule.iter().enumerate() {
+            let ScheduleOp::ComputeNode {
+                node_id,
+                input_slices,
+                output_slices,
+                ..
+            } = op else {
+                continue;
+            };
+            for &(value, slice) in input_slices.iter().chain(output_slices) {
+                original_slices.entry(value).or_insert(slice);
+            }
+            let Some(node) = graph.node(*node_id) else {
+                continue;
+            };
+            for &v in &node.inputs {
+                // Preserve repeated uses of an input by a single node.
+                consumers.entry(v).or_default().push(idx);
+                last_use.insert(v, idx);
+                if matches!(node.op, OpKind::SiluMul) {
+                    silu_mul_inputs.insert(v);
+                }
+            }
+            for &v in &node.outputs {
+                producer.insert(v, idx);
+            }
+        }
+        // Outputs stay live past their final internal use, including passthrough inputs.
+        for &v in &graph_outputs {
+            if producer.contains_key(&v) || graph_inputs.contains(&v) {
+                last_use.insert(v, schedule.len());
+            }
+        }
+        Self {
+            graph,
+            schedule,
+            graph_inputs,
+            graph_outputs,
+            producer,
+            consumers,
+            last_use,
+            silu_mul_inputs,
+            original_slices,
+        }
+    }
+}
+
 /// Compute the planner-owned [`ScheduleOptPlan`] for the contiguous schedule range
 /// `[start_op..end_op)` assuming [`ResidencyMode::FullResident`].
 pub fn plan_schedule_opt_range(
@@ -229,45 +302,36 @@ pub fn plan_schedule_opt_range_for_mode(
     end_op: usize,
     quant_scratch_bytes: u64,
 ) -> ScheduleOptPlan {
-    let mut opt = ScheduleOptPlan::default();
     if start_op >= end_op || end_op > schedule.len() {
-        return opt;
+        return ScheduleOptPlan::default();
     }
+    plan_analyzed_range(
+        &ScheduleAnalysis::new(graph, schedule),
+        residency_mode,
+        start_op,
+        end_op,
+        quant_scratch_bytes,
+    )
+}
 
-    let graph_inputs: BTreeSet<ValId> = graph.inputs.iter().copied().collect();
-    let graph_outputs: BTreeSet<ValId> = graph.outputs.iter().copied().collect();
-
-    let mut producer: BTreeMap<ValId, usize> = BTreeMap::new();
-    let mut consumers: BTreeMap<ValId, Vec<usize>> = BTreeMap::new();
-    let mut last_use: BTreeMap<ValId, usize> = BTreeMap::new();
-
-    // Scan the FULL schedule so cross-segment consumers (streaming graphlets under tight VRAM
-    // caps) are always accounted for and values live across segment boundaries are never skipped.
-    for (idx, op) in schedule.iter().enumerate() {
-        if let ScheduleOp::ComputeNode { node_id, .. } = op
-            && let Some(node) = graph.node(*node_id)
-        {
-            for &v in &node.inputs {
-                consumers.entry(v).or_default().push(idx);
-                last_use
-                    .entry(v)
-                    .and_modify(|e| *e = (*e).max(idx))
-                    .or_insert(idx);
-            }
-            for &v in &node.outputs {
-                producer.insert(v, idx);
-                if graph_outputs.contains(&v) {
-                    last_use.insert(v, schedule.len());
-                }
-            }
-        }
-    }
-    for &inp in &graph_inputs {
-        if graph_outputs.contains(&inp) {
-            last_use.insert(inp, schedule.len());
-        }
-    }
-
+pub(super) fn plan_analyzed_range(
+    analysis: &ScheduleAnalysis<'_>,
+    residency_mode: ResidencyMode,
+    start_op: usize,
+    end_op: usize,
+    quant_scratch_bytes: u64,
+) -> ScheduleOptPlan {
+    let graph = analysis.graph;
+    let schedule = analysis.schedule;
+    let ScheduleAnalysis {
+        graph_inputs,
+        graph_outputs,
+        producer,
+        consumers,
+        last_use,
+        ..
+    } = analysis;
+    let mut opt = ScheduleOptPlan::default();
     let in_range = |op_i: usize| op_i >= start_op && op_i < end_op;
 
     #[allow(clippy::type_complexity)]
@@ -675,25 +739,7 @@ pub fn plan_schedule_opt_range_for_mode(
     }
 
     // Pass D: Zero-copy `Reshape` / contiguous `outer == 1` `Slice` + In-place `QkNormRope`.
-    // Track every ValId's active arena slice so in-place QkNormRope checks live readers &
-    // graph outputs soundly. Never alias or mutate a `graph.inputs` value (it may be bound via
-    // `ExecInput::DeviceDirect` outside the activation arena).
-    let mut active_slice_of: BTreeMap<ValId, ArenaSlice> = BTreeMap::new();
-    for op in schedule {
-        if let ScheduleOp::ComputeNode {
-            input_slices,
-            output_slices,
-            ..
-        } = op
-        {
-            for &(v, s) in input_slices {
-                active_slice_of.entry(v).or_insert(s);
-            }
-            for &(v, s) in output_slices {
-                active_slice_of.entry(v).or_insert(s);
-            }
-        }
-    }
+    // Never alias a graph input, which may live outside the activation arena.
     for idx in start_op..end_op {
         if opt.skip_ops.contains(&idx)
             || opt.fused_mod_quant.contains_key(&idx)
@@ -729,7 +775,6 @@ pub fn plan_schedule_opt_range_for_mode(
                 });
                 if !clobbered {
                     opt.alias_slice.insert(out_val, src);
-                    active_slice_of.insert(out_val, src);
                     opt.skip_ops.insert(idx);
                 }
             }
@@ -766,7 +811,6 @@ pub fn plan_schedule_opt_range_for_mode(
                 });
                 if !clobbered {
                     opt.alias_slice.insert(out_val, src);
-                    active_slice_of.insert(out_val, src);
                     opt.skip_ops.insert(idx);
                 }
             }
@@ -816,7 +860,6 @@ pub fn plan_schedule_opt_range_for_mode(
                 });
                 if !clobbered {
                     opt.alias_slice.insert(out_val, src);
-                    active_slice_of.insert(out_val, src);
                     opt.skip_ops.insert(idx);
                 }
             }
@@ -863,7 +906,6 @@ pub fn plan_schedule_opt_range_for_mode(
                 });
                 if !clobbered {
                     opt.alias_slice.insert(out_val, src);
-                    active_slice_of.insert(out_val, src);
                     opt.skip_ops.insert(idx);
                 }
             }
@@ -883,13 +925,17 @@ pub fn plan_schedule_opt_range_for_mode(
                     if lu >= end_op {
                         continue;
                     }
+                    // Earlier aliases in this range take precedence over the immutable layout.
+                    let active_slice = |v: &ValId| {
+                        opt.alias_slice.get(v).or_else(|| analysis.original_slices.get(v))
+                    };
                     // Reject if `src` overlaps any live graph output (e.g. an upstream value
                     // aliased to `in_val` via Reshape/Slice).
                     let overlaps_graph_output = graph_outputs.iter().any(|&go| {
                         let defined_at_or_before = graph_inputs.contains(&go)
                             || producer.get(&go).is_some_and(|&p| p <= idx);
                         defined_at_or_before
-                            && active_slice_of.get(&go).is_some_and(|gs| {
+                            && active_slice(&go).is_some_and(|gs| {
                                 ranges_overlap(src.offset, src.len, gs.offset, gs.len)
                             })
                     });
@@ -901,10 +947,10 @@ pub fn plan_schedule_opt_range_for_mode(
                         if j == slot {
                             return false;
                         }
-                        let eff = active_slice_of.get(&jv).copied().unwrap_or(js);
+                        let eff = active_slice(&jv).copied().unwrap_or(js);
                         ranges_overlap(src.offset, src.len, eff.offset, eff.len)
                     }) || (slot == 1 && {
-                        let eff0 = active_slice_of.get(&outs[0].0).copied().unwrap_or(outs[0].1);
+                        let eff0 = active_slice(&outs[0].0).copied().unwrap_or(outs[0].1);
                         ranges_overlap(src.offset, src.len, eff0.offset, eff0.len)
                     });
                     if overlaps_peer {
@@ -929,7 +975,7 @@ pub fn plan_schedule_opt_range_for_mode(
                             if mv == out_val || producer.get(&mv).is_some_and(|&p| p > idx) {
                                 return false;
                             }
-                            let eff = active_slice_of.get(&mv).copied().unwrap_or(ms);
+                            let eff = active_slice(&mv).copied().unwrap_or(ms);
                             ranges_overlap(src.offset, src.len, eff.offset, eff.len)
                         })
                     });
@@ -948,7 +994,6 @@ pub fn plan_schedule_opt_range_for_mode(
                     });
                     if !clobbered {
                         opt.alias_slice.insert(out_val, src);
-                        active_slice_of.insert(out_val, src);
                     }
                 }
             }
@@ -1521,9 +1566,8 @@ pub fn plan_schedule_opt_range_for_mode(
 
     // Passes F0–F7 / F_SSM_CONV / F_GDN_DECAY / F_GDN_F32 / F_SIGMOID_GATE:
     // Planned BEFORE `check::verify_schedule` (`GEMINI-NEXT-11` §2 #2).
-    opt.decode_fusions = plan_decode_fusions(
-        graph,
-        schedule,
+    opt.decode_fusions = decode::plan_analyzed_fusions(
+        analysis,
         residency_mode,
         start_op,
         end_op,
@@ -1736,6 +1780,46 @@ mod tests {
             &[],
             &[],
         )[0]
+    }
+
+    #[test]
+    fn schedule_analysis_keeps_cross_range_readers_and_local_aliases() {
+        let mut gb = GraphBuilder::new();
+        let x = gb.input("x", TensorDesc::contiguous(vec![4, 64], DType::Bf16));
+        let sum = push_add(&mut gb, "sum", x, x, vec![4, 64]);
+        let view = push_reshape(&mut gb, "view", sum, vec![1, 4, 64]);
+        let gated = gb.silu_mul("gate", view, view, PrecisionReq::default());
+        let back = push_reshape(&mut gb, "back", gated, vec![4, 64]);
+        let out = push_add(&mut gb, "out", back, sum, vec![4, 64]);
+        gb.mark_output(x);
+        gb.mark_output(out);
+        let graph = gb.finish().unwrap();
+        let plan = compile_cuda_plan(&graph);
+        let schedule = &plan.schedule;
+        let analysis = ScheduleAnalysis::new(&graph, schedule);
+        let mode = ResidencyMode::FullResident;
+
+        assert_eq!(analysis.consumers[&view], [2, 2]);
+        assert_eq!(analysis.last_use[&sum], 4);
+        assert_eq!(analysis.last_use[&x], schedule.len());
+        assert_eq!(analysis.last_use[&out], schedule.len());
+        assert!(analysis.silu_mul_inputs.contains(&view));
+
+        // The whole range can alias the reshape. Ending before the consumer must
+        // keep it materialized, independent of the order in which ranges are planned.
+        let limited = plan_analyzed_range(&analysis, mode, 0, 2, 0);
+        assert!(!limited.skip_ops.contains(&1));
+        assert!(!limited.alias_slice.contains_key(&view));
+        let full = plan_analyzed_range(&analysis, mode, 0, 5, 0);
+        assert!(full.skip_ops.contains(&1));
+        assert_eq!(full.alias_slice[&view], analysis.original_slices[&sum]);
+        assert_eq!(plan_analyzed_range(&analysis, mode, 0, 2, 0), limited);
+        assert_eq!(plan_schedule_opt_range(&graph, schedule, 0, 5, 0), full);
+        assert_eq!(plan_schedule_opt_range(&graph, schedule, 2, 2, 0), ScheduleOptPlan::default());
+        assert_eq!(
+            plan_decode_fusions(&graph, schedule, mode, 0, schedule.len() + 1, &full, 0),
+            DecodeFusionPlan::default()
+        );
     }
 
     /// Edge Case #1 (`GEMINI-NEXT-9` §3.4):
