@@ -441,33 +441,8 @@ pub fn segment_call(
     let mut work = fill_sections(&normalize_prompt_headers(text), &[("non_diegetic_music", "N/A")]);
     let sections = parse_sections(&work);
 
-    let shots: Vec<BTreeSet<String>> = sections
-        .get("detailed_description")
-        .map(|dd| {
-            let markers = find_shot_markers(&work, dd.body_start, dd.body_end);
-            markers.iter().enumerate().map(|(i, &s)| {
-                let e = markers.get(i + 1).copied().unwrap_or(dd.body_end);
-                mentioned_indices(&work[s..e], &by_key, &by_slot)
-                    .into_iter()
-                    .map(|idx| pool[idx].name.clone())
-                    .collect()
-            }).collect()
-        })
-        .unwrap_or_default();
-
-    let mut bound = BTreeSet::new();
-    if let Some(sd) = sections.get("subject_definitions") {
-        for line in work[sd.body_start..sd.body_end].lines() {
-            let here = mentioned_indices(line, &by_key, &by_slot);
-            for &p in here.iter().filter(|&&i| pool[i].kind == StoryReferenceKind::Character) {
-                for &c in here.iter().filter(|&&i| pool[i].kind == StoryReferenceKind::Video) {
-                    bound.insert((pool[p].name.clone(), pool[c].name.clone()));
-                }
-            }
-        }
-    }
-
     let mut retained = BTreeSet::new();
+    let mut copied_audio = BTreeSet::new();
     if let Some(ra) = sections.get("retention_analysis") {
         for line in work[ra.body_start..ra.body_end].lines() {
             let trimmed = line.trim_start_matches([' ', '\t', '-', '*']);
@@ -475,7 +450,14 @@ pub fn segment_call(
                 && !trimmed[first.end..].split_once(':').is_some_and(|(_, r)| r.trim().is_empty())
                 && let Some(idx) = lookup_mention(first.inner, &by_key, &by_slot)
             {
-                retained.insert(mention_part(first.inner, &pool[idx], &by_key));
+                let part = mention_part(first.inner, &pool[idx], &by_key);
+                if part.1 == "audio"
+                    && let Some((_, value)) = trimmed[first.end..].split_once(':')
+                    && matches!(value.split_whitespace().next(), Some("fully_copy" | "partially_copy"))
+                {
+                    copied_audio.insert(part.0.clone());
+                }
+                retained.insert(part);
             }
         }
     }
@@ -486,34 +468,7 @@ pub fn segment_call(
         .map(|((k, num), idx)| ((used[idx].name.clone(), k), num))
         .collect();
     let used_names: BTreeSet<String> = used.iter().map(|r| r.name.clone()).collect();
-    let characters: Vec<&StoryReference> =
-        used.iter().filter(|r| r.kind == StoryReferenceKind::Character).collect();
-    let clips: Vec<&StoryReference> =
-        used.iter().filter(|r| r.kind == StoryReferenceKind::Video).collect();
-
-    let mut motion: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    if !editing {
-        for clip in &clips {
-            let mut cast = BTreeSet::new();
-            for shot in shots.iter().filter(|s| s.contains(&clip.name)) {
-                cast.extend(shot.iter().cloned());
-            }
-            let matched: Vec<String> = characters
-                .iter()
-                .filter(|c| cast.contains(&c.name))
-                .map(|c| c.name.clone())
-                .collect();
-            motion.insert(
-                clip.name.clone(),
-                if matched.is_empty() {
-                    characters.iter().map(|c| c.name.clone()).collect()
-                } else {
-                    matched
-                },
-            );
-        }
-    }
-
+    let has_characters = used.iter().any(|r| r.kind == StoryReferenceKind::Character);
     let voiced: BTreeMap<String, String> = used
         .iter()
         .filter_map(|r| {
@@ -540,37 +495,38 @@ pub fn segment_call(
 
     for r in used.iter().filter(|r| r.kind != StoryReferenceKind::AnchorVideo) {
         let slot = slot_of(&r.name, r.kind.slot_kind());
+        if r.kind == StoryReferenceKind::Audio || r.use_audio {
+            tasks.insert(if r.voice_owner.is_none() && copied_audio.contains(&r.name) {
+                "audio reuse"
+            } else {
+                "audio reference"
+            });
+        }
+        if r.kind == StoryReferenceKind::Video && r.use_audio
+            && !own.contains(&(r.name.clone(), "audio"))
+        {
+            let sound = slot_of(&r.name, "audio");
+            definitions.push(format!("{sound} is the synchronized audio track of {slot}."));
+        }
+        if own.contains(&(r.name.clone(), r.kind.slot_kind())) {
+            continue;
+        }
         let def_idx = definitions.len();
         if let Some(ref owner) = r.voice_owner {
             let spk = voiced.get(&r.name).map(String::as_str).unwrap_or("");
             definitions.push(format!("{slot} is the voice-timbre reference for <{owner}>{spk}."));
-            tasks.insert("audio reference");
         } else if r.kind == StoryReferenceKind::Audio {
             definitions.push(format!("{slot} is the supplied audio reference for <{}>.", r.name));
-            tasks.insert("audio reuse");
         } else if r.kind == StoryReferenceKind::Video {
-            let role = if editing { "source video" } else { "motion and camera reference" };
-            let who = motion
-                .get(&r.name)
-                .filter(|m| !m.is_empty())
-                .map(|m| format!(" for {}", join_angle_names(m)))
-                .unwrap_or_default();
+            // The same clip can supply camera motion, pacing, or a single performance.
+            // Co-occurrence in a shot says nothing about which actors should follow it.
             definitions.push(if parse_media_label(&r.name).is_some() {
-                format!("{slot} is the {role}{who}.")
+                format!("{slot} is a video reference.")
             } else {
-                format!("<{}> is the {role} in {slot}{who}.", r.name)
+                format!("<{}> is the video reference in {slot}.", r.name)
             });
-            if r.use_audio {
-                let sound = slot_of(&r.name, "audio");
-                if !own.contains(&(r.name.clone(), "audio")) {
-                    definitions.push(format!("{sound} is the synchronized audio track of {slot}."));
-                }
-                if !retained.contains(&(r.name.clone(), "audio")) {
-                    tasks.insert("audio reuse");
-                }
-            }
         } else if r.kind == StoryReferenceKind::WorldState {
-            let where_c = if characters.is_empty() {
+            let where_c = if !has_characters {
                 "where everything in it stands."
             } else {
                 "where each person and object stands."
@@ -580,7 +536,7 @@ pub fn segment_call(
                 r.name
             ));
             if !retained.contains(&(r.name.clone(), "picture")) {
-                let layout = if characters.is_empty() { "the set" } else { "characters and background" };
+                let layout = if !has_characters { "the set" } else { "characters and background" };
                 retention.push(format!(
                     "<{}>: attribute_transfer - use the layout of {layout} in {slot} as a starting point, \
                      not its exact frame, framing or moment.",
@@ -598,31 +554,10 @@ pub fn segment_call(
                 ));
             }
         } else {
-            let moves: Vec<String> = clips
-                .iter()
-                .filter(|c| {
-                    motion.get(&c.name).is_some_and(|m| m.iter().any(|n| n == &r.name))
-                        && !bound.contains(&(r.name.clone(), c.name.clone()))
-                })
-                .map(|c| {
-                    if parse_media_label(&c.name).is_some() {
-                        slot_of(&c.name, "video")
-                    } else {
-                        format!("<{}>", c.name)
-                    }
-                })
-                .collect();
-            let binding = if moves.is_empty() {
-                String::new()
-            } else {
-                format!(", whose movements come from {}", moves.join(" and "))
-            };
-            definitions.push(format!("<{}> is the {} shown in {slot}{binding}.", r.name, r.kind.role_name()));
+            definitions.push(format!("<{}> is the {} shown in {slot}.", r.name, r.kind.role_name()));
         }
 
-        if own.contains(&(r.name.clone(), r.kind.slot_kind())) {
-            definitions.remove(def_idx);
-        } else if !r.description.trim().is_empty() {
+        if !r.description.trim().is_empty() {
             definitions[def_idx].push_str(&format!(" {}\n", r.description.trim()));
         }
 
@@ -635,37 +570,21 @@ pub fn segment_call(
     }
 
     let tag = STORY_TASKS.iter().copied().filter(|t| tasks.contains(t)).collect::<Vec<_>>().join(" + ");
-    let given = parse_summary_tasks(&work);
-    if !given.is_empty() {
-        let gset: BTreeSet<String> = given.iter().map(|t| t.to_ascii_lowercase()).collect();
-        let eset: BTreeSet<String> = tasks.iter().map(|&t| t.to_owned()).collect();
-        if gset != eset {
-            warnings.push(format!(
-                "The summary's [{}] is not what its references are, so it goes as [{tag}]",
-                given.join(" + ")
-            ));
-        }
-    }
-
-    let sections_after = parse_sections(&work);
-    let has_summary = sections_after.contains_key("summary");
-    if let Some(sum) = sections_after.get("summary") {
-        if !given.is_empty()
-            && let Some((a, b)) = match_bracket_prefix(&work, sum.body_start, sum.body_end)
-        {
-            work.replace_range(a..b, &tag);
+    // A native task list is an instruction, not a guess based on attached media.
+    let summary = parse_sections(&work).get("summary").copied();
+    if let Some(sum) = summary
+        && !has_summary_tasks(&work, sum)
+    {
+        let trimmed = work[sum.body_start..sum.body_end].trim_start();
+        if trimmed.is_empty() {
+            work.insert_str(sum.body_start, &format!("\n[{tag}]"));
         } else {
-            let trimmed = work[sum.body_start..sum.body_end].trim_start();
-            if !trimmed.is_empty() {
-                work.insert_str(sum.body_end - trimmed.len(), &format!("[{tag}] "));
-            } else {
-                work.insert_str(sum.body_start, &format!("\n[{tag}]"));
-            }
+            work.insert_str(sum.body_end - trimmed.len(), &format!("[{tag}] "));
         }
     }
 
     let (defs, rets) = (definitions.join("\n"), retention.join("\n"));
-    let summary_add = if has_summary { String::new() } else { format!("[{tag}]") };
+    let summary_add = if summary.is_some() { String::new() } else { format!("[{tag}]") };
     // Per upstream `VIDEO_PROMPT_WRITING_GUIDE_base_en.md` §4.6 ("Use `N/A` only when the user
     // explicitly requests complete silence"), never synthesize `overall_soundscape:\nN/A` when
     // the prompt omits an explicit soundscape section — leave diegetic audio to prose while
@@ -756,31 +675,22 @@ fn apply_author_subject_def_edits(
             cursor += raw_line.len() + 1;
             let trimmed = line.trim_start_matches([' ', '\t', '-', '*']);
             let Some(first) = match_leading_mention(trimmed) else { continue };
+            // Native subjects need not have the same names as the supplied files.
+            // One definition can consume multiple views and a picture can be shared.
+            for token in find_mentions(line) {
+                if let Some(label) = parse_media_label(token.inner)
+                    && let Some(&idx) = by_slot.get(&label)
+                    && used_names.contains(&pool[idx].name)
+                {
+                    own.entry((pool[idx].name.clone(), label.0)).or_insert(line_end);
+                }
+            }
             let Some(ref_idx) = lookup_mention(first.inner, by_key, by_slot) else { continue };
             let r = &pool[ref_idx];
             if r.kind == StoryReferenceKind::AnchorVideo || !used_names.contains(&r.name) {
                 continue;
             }
-            let cited = if r.kind.ref_kind() != RefKind::Image {
-                true
-            } else {
-                let pics: Vec<_> = find_mentions(line)
-                    .into_iter()
-                    .filter(|t| parse_media_label(&name_key(t.inner)).is_some_and(|(k, _)| k == "picture"))
-                    .collect();
-                if pics.iter().any(|t| lookup_mention(t.inner, by_key, by_slot) == Some(ref_idx)) {
-                    true
-                } else if pics.len() == 1
-                    && parse_media_label(&name_key(first.inner)).is_none()
-                    && let Some(slot) = by_slot.iter().find_map(|(&(k, n), &i)| (k == "picture" && i == ref_idx).then_some(n))
-                {
-                    edits.push((line_start + pics[0].start, line_start + pics[0].end, format!("<Picture {slot}>")));
-                    true
-                } else {
-                    false
-                }
-            };
-            if cited {
+            if r.kind.ref_kind() != RefKind::Image {
                 own.entry(mention_part(first.inner, r, by_key)).or_insert(line_end);
             }
         }
@@ -1050,15 +960,12 @@ fn match_bracket_prefix(text: &str, start: usize, end: usize) -> Option<(usize, 
     (rest.as_bytes()[close] == b']').then_some((open + 1, open + 1 + close))
 }
 
-fn parse_summary_tasks(text: &str) -> Vec<String> {
-    let Some(sum) = parse_sections(text).get("summary").copied() else { return Vec::new() };
-    let Some((a, b)) = match_bracket_prefix(text, sum.body_start, sum.body_end) else { return Vec::new() };
-    let given: Vec<String> = text[a..b].split('+').map(|p| p.trim().to_owned()).collect();
-    if !given.is_empty() && given.iter().all(|g| STORY_TASKS.contains(&g.to_ascii_lowercase().as_str())) {
-        given
-    } else {
-        Vec::new()
-    }
+fn has_summary_tasks(text: &str, sum: SectionSpan) -> bool {
+    match_bracket_prefix(text, sum.body_start, sum.body_end).is_some_and(|(a, b)| {
+        text[a..b].split('+').all(|task| {
+            STORY_TASKS.iter().any(|t| task.trim().eq_ignore_ascii_case(t))
+        })
+    })
 }
 
 fn renumber_media_mentions(
@@ -1086,15 +993,6 @@ fn renumber_media_mentions(
     }
     out.push_str(&text[cursor..]);
     out
-}
-
-fn join_angle_names(names: &[String]) -> String {
-    let t: Vec<String> = names.iter().map(|n| format!("<{n}>")).collect();
-    match t.len() {
-        0 => String::new(),
-        1 => t[0].clone(),
-        _ => format!("{} and {}", t[..t.len() - 1].join(", "), t[t.len() - 1]),
-    }
 }
 
 fn fill_sections(text: &str, raw_additions: &[(&'static str, &str)]) -> String {
