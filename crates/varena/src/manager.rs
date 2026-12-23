@@ -3112,7 +3112,11 @@ impl GpuMemoryManager {
 
             let (pool_freed, pool_err) = {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                self.poll_persistent_locked(&mut st, excluded_streams)
+                self.poll_persistent_up_to_locked(
+                    &mut st,
+                    excluded_streams,
+                    target_bytes.saturating_sub(freed),
+                )
             };
             if pool_freed > 0 {
                 self.account_persistent_sub(pool_freed);
