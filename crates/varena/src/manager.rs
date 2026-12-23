@@ -571,7 +571,12 @@ impl<'a> PersistentWaitGuard<'a> {
                 self.excluded_streams,
                 |va, len| self.manager.is_va_range_nccl_pinned(va, len),
             );
-            let (freed, trim_err) = self.manager.trim_idle_locked(&mut st, self.target_bytes);
+            let (freed, trim_err) =
+                if err.is_none() && failed_ids.is_empty() && !self.manager.is_poisoned() {
+                    self.manager.trim_idle_locked(&mut st, self.target_bytes)
+                } else {
+                    (0, None)
+                };
             (freed, err.or(trim_err), dropped)
         };
         if finish_err.is_none() {
@@ -1155,7 +1160,7 @@ impl GpuMemoryManager {
                 normalized.unwrap_or(usize::MAX) < st.vram_cap_bytes.unwrap_or(usize::MAX);
             st.vram_cap_bytes = normalized;
             self.room_epoch.fetch_add(1, Ordering::AcqRel);
-            if shrinking {
+            if shrinking && !self.is_poisoned() && !self.is_any_stream_capturing_or_pending() {
                 let (freed, err) = self.trim_idle_locked(&mut st, usize::MAX);
                 self.account_persistent_sub(freed);
                 if let Some(err) = err {
@@ -2087,8 +2092,10 @@ impl GpuMemoryManager {
         target: usize,
     ) -> (usize, Option<Error>) {
         let err = self.complete_persistent_locked(st, excluded_streams);
-        let (freed, trim_err) = self.trim_idle_locked(st, target);
-        (freed, err.or(trim_err))
+        if err.is_some() || self.is_poisoned() {
+            return (0, err);
+        }
+        self.trim_idle_locked(st, target)
     }
 
     fn complete_persistent_locked(
@@ -2170,14 +2177,22 @@ impl GpuMemoryManager {
             let excluded = self.capturing_stream_set();
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let fence_err = self.complete_persistent_locked(&mut st, &excluded);
-            if fence_err.is_none()
-                && let Some(ptr) = try_reuse(&mut st, true)
-            {
+            if let Some(err) = fence_err {
+                drop(st);
+                self.mark_poisoned(&err);
+                return Err(err);
+            }
+            if self.is_poisoned() {
+                drop(st);
+                self.check_not_poisoned()?;
+                return Err(Error::Poisoned("sticky GPU memory manager fault".into()));
+            }
+            if let Some(ptr) = try_reuse(&mut st, true) {
                 return Ok(ptr);
             }
             let (freed, trim_err) = self.trim_idle_locked(&mut st, usize::MAX);
             self.account_persistent_sub(freed);
-            if let Some(err) = fence_err.or(trim_err) {
+            if let Some(err) = trim_err {
                 drop(st);
                 self.mark_poisoned(&err);
                 return Err(err);

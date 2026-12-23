@@ -393,36 +393,46 @@ impl PersistentPool {
                     extra_streams: Vec::new(),
                 },
             );
-            self.live_bytes += req;
+            self.live_bytes = self.live_bytes.saturating_add(req);
             self.mapping_reuses += 1;
             return Some(va);
         };
-        let slab_ids = &self.slabs_by_class[class_idx];
-        for &slab_id in slab_ids {
-            if let Some(slab) = self.slabs.get_mut(&slab_id)
-                && (allow_idle || !slab.is_completely_free())
-                && !is_nccl_pinned(slab.va, slab.physical_bytes)
-                && let Some(slot_idx) = slab.free_slots.pop()
-            {
-                if slab.outstanding_slots == 0 {
-                    self.mapping_reuses += 1;
-                }
-                slab.outstanding_slots += 1;
-                let ptr = slab.va + (slot_idx * slab.slot_size) as u64;
-                self.live_small.insert(
-                    ptr,
-                    LiveSmallAlloc {
-                        slab_id,
-                        slot_idx,
-                        requested_bytes: req,
-                        extra_streams: Vec::new(),
-                    },
-                );
-                self.live_bytes = self.live_bytes.saturating_add(req);
-                return Some(ptr);
+        let mut idle_candidate = None;
+        let mut chosen_slab_id = None;
+        for &slab_id in &self.slabs_by_class[class_idx] {
+            let Some(slab) = self.slabs.get(&slab_id) else {
+                continue;
+            };
+            if slab.free_slots.is_empty() || is_nccl_pinned(slab.va, slab.physical_bytes) {
+                continue;
+            }
+            if !slab.is_completely_free() {
+                chosen_slab_id = Some(slab_id);
+                break;
+            }
+            if allow_idle && idle_candidate.is_none() {
+                idle_candidate = Some(slab_id);
             }
         }
-        None
+        let slab_id = chosen_slab_id.or(idle_candidate)?;
+        let slab = self.slabs.get_mut(&slab_id)?;
+        let slot_idx = slab.free_slots.pop()?;
+        if slab.outstanding_slots == 0 {
+            self.mapping_reuses += 1;
+        }
+        slab.outstanding_slots += 1;
+        let ptr = slab.va + (slot_idx * slab.slot_size) as u64;
+        self.live_small.insert(
+            ptr,
+            LiveSmallAlloc {
+                slab_id,
+                slot_idx,
+                requested_bytes: req,
+                extra_streams: Vec::new(),
+            },
+        );
+        self.live_bytes = self.live_bytes.saturating_add(req);
+        Some(ptr)
     }
 
     /// Physical bytes needed to back a fresh allocation of `bytes` when fast-path misses.

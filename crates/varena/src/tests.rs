@@ -3912,3 +3912,237 @@ fn persistent_rejects_recursive_claim_of_an_already_mapped_slot() {
     assert_eq!(mgr.persistent_stats().live_bytes, MIB);
     mgr.free_persistent(ptr, 1).unwrap();
 }
+
+#[test]
+fn set_vram_cap_shrink_defers_trim_during_capture_and_while_poisoned() {
+    // Part A: shrinking `vram_cap` during active CUDA graph capture must NOT invoke
+    // `unmap`/`release_physical`/`free_va` and must NOT quarantine idle mappings; once capture
+    // ends, the idle mappings drain cleanly on the next trim.
+    {
+        let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+
+        let p1 = mgr.alloc_persistent(4 * MIB, 1).unwrap();
+        let p2 = mgr.alloc_persistent(4 * MIB, 1).unwrap();
+        let s1 = mgr.alloc_persistent(64 * 1024, 1).unwrap();
+        mgr.free_persistent(p1, 1).unwrap();
+        mgr.free_persistent(p2, 1).unwrap();
+        mgr.free_persistent(s1, 1).unwrap();
+        let live = mgr.alloc_persistent(4 * MIB, 1).unwrap();
+        let idle_large = if live == p1 { p2 } else { p1 };
+
+        assert_eq!(mgr.persistent_stats().live_bytes, 4 * MIB);
+        assert_eq!(mgr.persistent_stats().idle_mapped_bytes, 6 * MIB);
+        assert_eq!(mgr.tracked_resident_bytes(), 10 * MIB);
+        assert_eq!(backend.total_unmap_calls(), 0);
+        assert_eq!(backend.total_release_physical_calls(), 0);
+        assert_eq!(backend.total_free_va_calls(), 0);
+
+        let capture = mgr.enter_capture(7).unwrap();
+        mgr.set_vram_cap(Some(4 * MIB));
+
+        assert_eq!(mgr.vram_cap_bytes(), Some(4 * MIB));
+        assert!(!mgr.is_poisoned());
+        assert_eq!(backend.total_unmap_calls(), 0);
+        assert_eq!(backend.total_release_physical_calls(), 0);
+        assert_eq!(backend.total_free_va_calls(), 0);
+        assert_eq!(backend.allocated_bytes(), 10 * MIB);
+        assert!(backend.is_mapped(idle_large));
+        let during = mgr.persistent_stats();
+        assert_eq!(during.idle_mapped_bytes, 6 * MIB);
+        assert_eq!(during.quarantined_count, 0);
+        assert_eq!(during.quarantined_bytes, 0);
+
+        drop(capture);
+        assert_eq!(mgr.trim_fast().unwrap(), 6 * MIB);
+        assert_eq!(mgr.persistent_stats().idle_mapped_bytes, 0);
+        assert_eq!(mgr.persistent_stats().quarantined_count, 0);
+        assert_eq!(mgr.tracked_resident_bytes(), 4 * MIB);
+        assert_eq!(backend.allocated_bytes(), 4 * MIB);
+        assert_eq!(backend.total_unmap_calls(), 3);
+        assert_eq!(backend.total_release_physical_calls(), 3);
+        assert_eq!(backend.total_free_va_calls(), 2);
+
+        mgr.free_persistent(live, 1).unwrap();
+        assert_eq!(mgr.trim_fast().unwrap(), 4 * MIB);
+        assert_eq!(backend.allocated_bytes(), 0);
+    }
+
+    // Part B: shrinking `vram_cap` while poisoned must NOT invoke
+    // `unmap`/`release_physical`/`free_va` and must NOT quarantine additional idle mappings.
+    {
+        let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+
+        let p1 = mgr.alloc_persistent(4 * MIB, 1).unwrap();
+        let p2 = mgr.alloc_persistent(4 * MIB, 1).unwrap();
+        let s1 = mgr.alloc_persistent(64 * 1024, 1).unwrap();
+        mgr.free_persistent(p1, 1).unwrap();
+        mgr.free_persistent(p2, 1).unwrap();
+        mgr.free_persistent(s1, 1).unwrap();
+        let live = mgr.alloc_persistent(4 * MIB, 1).unwrap();
+        assert_eq!(mgr.persistent_stats().idle_mapped_bytes, 6 * MIB);
+
+        backend.set_fail_next_record_event(Some(Error::DeviceFault {
+            operation: "cuEventRecord",
+            code: 700,
+        }));
+        let err = mgr
+            .free_persistent(live, 1)
+            .expect_err("sticky record_event fault must fail and poison");
+        assert!(matches!(err, Error::DeviceFault { code: 700, .. }));
+        assert!(mgr.is_poisoned());
+        assert_eq!(mgr.persistent_stats().quarantined_count, 1);
+        assert_eq!(mgr.persistent_stats().quarantined_bytes, 4 * MIB);
+
+        mgr.set_vram_cap(Some(2 * MIB));
+
+        assert_eq!(mgr.vram_cap_bytes(), Some(2 * MIB));
+        assert_eq!(backend.total_unmap_calls(), 0);
+        assert_eq!(backend.total_release_physical_calls(), 0);
+        assert_eq!(backend.total_free_va_calls(), 0);
+        assert_eq!(backend.allocated_bytes(), 10 * MIB);
+        assert_eq!(mgr.persistent_stats().idle_mapped_bytes, 6 * MIB);
+        assert_eq!(mgr.persistent_stats().quarantined_count, 1);
+    }
+}
+
+#[test]
+fn sticky_fence_error_poisons_manager_without_unmapping_idle_mappings() {
+    // Part A: `alloc_persistent` fence error poisons and returns without calling `trim_idle_locked`.
+    {
+        let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+
+        let p1 = mgr.alloc_persistent(4 * MIB, 1).unwrap();
+        let p2 = mgr.alloc_persistent(4 * MIB, 1).unwrap();
+        let p3 = mgr.alloc_persistent(4 * MIB, 1).unwrap();
+        mgr.free_persistent(p1, 1).unwrap();
+        mgr.free_persistent(p2, 1).unwrap();
+        let _reused = mgr.alloc_persistent(4 * MIB, 1).unwrap();
+        assert_eq!(mgr.persistent_stats().idle_mapped_bytes, 4 * MIB);
+
+        backend.set_events_start_pending(true);
+        mgr.free_persistent(p3, 1).unwrap();
+        backend.set_fail_next_query_event(Some(Error::DeviceFault {
+            operation: "cuEventQuery",
+            code: 700,
+        }));
+
+        let err = mgr
+            .alloc_persistent(6 * MIB, 1)
+            .expect_err("sticky query_event fault must fail alloc_persistent");
+        assert!(matches!(err, Error::DeviceFault { code: 700, .. }));
+        assert!(mgr.is_poisoned());
+        assert_eq!(backend.total_unmap_calls(), 0);
+        assert_eq!(backend.total_release_physical_calls(), 0);
+        assert_eq!(backend.total_free_va_calls(), 0);
+        assert_eq!(backend.allocated_bytes(), 12 * MIB);
+        assert_eq!(mgr.persistent_stats().idle_mapped_bytes, 4 * MIB);
+        assert_eq!(mgr.persistent_stats().quarantined_count, 1);
+        assert_eq!(mgr.persistent_stats().quarantined_bytes, 4 * MIB);
+    }
+
+    // Part B: `poll_persistent_up_to_locked` (`trim_fast`) fence error skips `trim_idle_locked`.
+    {
+        let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+
+        let p1 = mgr.alloc_persistent(4 * MIB, 1).unwrap();
+        let p2 = mgr.alloc_persistent(4 * MIB, 1).unwrap();
+        let p3 = mgr.alloc_persistent(4 * MIB, 1).unwrap();
+        mgr.free_persistent(p1, 1).unwrap();
+        mgr.free_persistent(p2, 1).unwrap();
+        let _reused = mgr.alloc_persistent(4 * MIB, 1).unwrap();
+        assert_eq!(mgr.persistent_stats().idle_mapped_bytes, 4 * MIB);
+
+        backend.set_events_start_pending(true);
+        mgr.free_persistent(p3, 1).unwrap();
+        backend.set_fail_next_query_event(Some(Error::DeviceFault {
+            operation: "cuEventQuery",
+            code: 700,
+        }));
+
+        let err = mgr
+            .trim_fast()
+            .expect_err("sticky query_event fault must fail trim_fast");
+        assert!(matches!(err, Error::DeviceFault { code: 700, .. }));
+        assert!(mgr.is_poisoned());
+        assert_eq!(backend.total_unmap_calls(), 0);
+        assert_eq!(backend.total_release_physical_calls(), 0);
+        assert_eq!(backend.total_free_va_calls(), 0);
+        assert_eq!(backend.allocated_bytes(), 12 * MIB);
+        assert_eq!(mgr.persistent_stats().idle_mapped_bytes, 4 * MIB);
+        assert_eq!(mgr.persistent_stats().quarantined_count, 1);
+        assert_eq!(mgr.persistent_stats().quarantined_bytes, 4 * MIB);
+    }
+
+    // Part C: `PersistentWaitGuard::reconcile` skips `trim_idle_locked` after an off-lock sync fault
+    // even when an earlier retirement in the same batch completed into idle backing.
+    {
+        let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+        backend.set_events_start_pending(true);
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+
+        let p_ok = mgr.alloc_persistent(4 * MIB, 1).unwrap();
+        let p_fail = mgr.alloc_persistent(4 * MIB, 1).unwrap();
+        mgr.free_persistent(p_ok, 1).unwrap();
+        mgr.free_persistent(p_fail, 1).unwrap();
+
+        let weak_backend = Arc::downgrade(&backend);
+        let sync_idx = AtomicUsize::new(0);
+        backend.set_on_sync_event(move |_ev| {
+            if sync_idx.fetch_add(1, Ordering::AcqRel) == 1
+                && let Some(b) = weak_backend.upgrade()
+            {
+                b.set_fail_next_sync_event(Some(Error::DeviceFault {
+                    operation: "cuEventSynchronize",
+                    code: 700,
+                }));
+            }
+        });
+
+        let err = mgr
+            .sync_pending_persistent_fences()
+            .expect_err("sticky sync_event fault must poison without unmapping");
+        assert!(matches!(err, Error::DeviceFault { code: 700, .. }));
+        assert!(mgr.is_poisoned());
+        assert_eq!(backend.total_unmap_calls(), 0);
+        assert_eq!(backend.total_release_physical_calls(), 0);
+        assert_eq!(backend.total_free_va_calls(), 0);
+        assert_eq!(backend.allocated_bytes(), 8 * MIB);
+        assert_eq!(mgr.persistent_stats().idle_mapped_bytes, 4 * MIB);
+        assert_eq!(mgr.persistent_stats().quarantined_count, 1);
+        assert_eq!(mgr.persistent_stats().quarantined_bytes, 4 * MIB);
+    }
+}
+
+#[test]
+fn persistent_small_alloc_prefers_partially_live_slab_over_idle_slab() {
+    let backend = Arc::new(MockBackend::new(0, 16 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+
+    let a1 = mgr.alloc_persistent(MIB, 1).unwrap();
+    let a2 = mgr.alloc_persistent(MIB, 1).unwrap();
+    let b1 = mgr.alloc_persistent(MIB, 1).unwrap();
+    let b2 = mgr.alloc_persistent(MIB, 1).unwrap();
+    assert_eq!(mgr.persistent_stats().small_slab_count, 2);
+
+    // Free both slots of slab 1 (becomes completely idle) and 1 slot of slab 2 (partially live).
+    mgr.free_persistent(a1, 1).unwrap();
+    mgr.free_persistent(a2, 1).unwrap();
+    mgr.free_persistent(b1, 1).unwrap();
+
+    // Next 1 MiB alloc must prefer the free slot in partially-live slab 2 over waking idle slab 1.
+    let reused = mgr.alloc_persistent(MIB, 1).unwrap();
+    assert_eq!(reused, b1);
+    assert_eq!(mgr.persistent_stats().idle_mapped_bytes, 2 * MIB);
+    assert_eq!(mgr.persistent_stats().mapping_reuses, 0);
+    assert_eq!(mgr.trim_fast().unwrap(), 2 * MIB);
+    assert_eq!(backend.allocated_bytes(), 2 * MIB);
+
+    mgr.free_persistent(reused, 1).unwrap();
+    mgr.free_persistent(b2, 1).unwrap();
+    assert_eq!(mgr.trim_fast().unwrap(), 2 * MIB);
+    assert_eq!(backend.allocated_bytes(), 0);
+}
