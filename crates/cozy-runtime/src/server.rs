@@ -10810,27 +10810,62 @@ mod tests {
         header.to_cbor().unwrap()
     }
 
+    /// Synthetic non-Klein `transformer` component header (FLUX.2-style keys) for testing
+    /// cross-family and declared-binding weight validation without linking unmigrated crates.
+    fn build_synthetic_foreign_transformer_header_cbor() -> Vec<u8> {
+        let shape = vec![64u64, 64u64];
+        let len = Dtype::BF16.byte_len(&shape).unwrap();
+        let chunk = ObjectRef {
+            sha256: "f".repeat(64),
+            length: align_chunk(len),
+        };
+        let comp = Component {
+            name: "transformer".into(),
+            class: ClassRef::new("diffusers", "0.36.0", "Flux2Transformer2DModel"),
+            config: Config::new(),
+            tensors: vec![Tensor {
+                key: "double_blocks.0.img_attn.qkv.weight".into(),
+                dtype: Dtype::BF16,
+                shape,
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: 0,
+                    length: len,
+                }),
+            }],
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        Header::new(vec![chunk], None, vec![comp], Metadata::new())
+            .unwrap()
+            .to_cbor()
+            .unwrap()
+    }
+
     #[test]
     fn declared_checkpoint_binding_refuses_cross_family_weights() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("model.cozytensors");
+        let foreign = dir.path().join("foreign.cozytensors");
         fs::write(&path, build_synthetic_flux2_header_cbor()).unwrap();
-        for (application, component, expected_ok) in [
-            ("flux_3_klein:app", "transformer", true),
-            ("flux_3_klein:app", "vae", false),
+        fs::write(&foreign, build_synthetic_foreign_transformer_header_cbor()).unwrap();
+        for (application, component, ckpt, expected_ok) in [
+            ("flux_3_klein:app", "transformer", &path, true),
+            ("flux_3_klein:app", "vae", &path, false),
+            ("flux_3_klein:app", "transformer", &foreign, false),
         ] {
             let mut session = ExecutorSession::new(ServerConfig::default());
             let Command::Start(mut start) = sample_start_command() else { unreachable!() };
             start.application = application.into();
             assert!(session.handle_command(Command::Start(start)).unwrap().ok);
-            let Command::Load(mut load) = sample_load_command(&path) else { unreachable!() };
+            let Command::Load(mut load) = sample_load_command(ckpt) else { unreachable!() };
             let binding = &mut load.models[0];
             binding.application = application.into();
             binding.model_parameter_name = "model".into();
             binding.model_binding_path = "generate.models.model".into();
             binding.components = vec![component.into()];
             let reply = session.handle_command(Command::Load(load)).unwrap();
-            assert_eq!(reply.ok, expected_ok, "declared {application} {component}, supplied Klein weights");
+            assert_eq!(reply.ok, expected_ok, "declared {application} {component}, supplied {:?}", ckpt.file_name());
             assert_eq!(session.constructions.contains_key("c1"), expected_ok);
         }
     }
@@ -10890,7 +10925,7 @@ mod tests {
         let foreign = dir.path().join("flux.cozytensors");
         fs::write(&base, build_header_cbor_for_dit(&flux_3_klein::Flux3KleinModel::base())).unwrap();
         fs::write(&turbo, build_header_cbor_for_dit(&flux_3_klein::Flux3KleinModel::distilled())).unwrap();
-        fs::write(&foreign, build_synthetic_flux2_header_cbor()).unwrap();
+        fs::write(&foreign, build_synthetic_foreign_transformer_header_cbor()).unwrap();
         for (name, first, second) in [("full", &base, &turbo), ("model", &turbo, &base)] {
             let paths = if name == "full" { ["image.models.full", "image.models.model"] }
                 else { ["image.models.model", "image.models.full"] };
@@ -11012,8 +11047,8 @@ mod tests {
             SmArch::Sm120,
         )
         .unwrap();
-        assert_eq!(report.total_tensors, 331);
-        assert_eq!(report.block_count, 56);
+        assert_eq!(report.total_tensors, 359);
+        assert_eq!(report.block_count, 43);
         assert_eq!(report.vram_bytes, 6 * 1024 * 1024 * 1024);
         assert!(report.recommended_lookahead_depth >= 1);
         assert_eq!(report.selected_attention_kernel, "attention_cudnn");
@@ -11109,7 +11144,7 @@ mod tests {
     #[test]
     fn single_image_schema_refuses_num_images_gt_1_and_zero_max_output_bytes_maps_to_none() {
         let dir = tempfile::tempdir().unwrap();
-        let header_path = dir.path().join("flux2.cozytensors");
+        let header_path = dir.path().join("klein.cozytensors");
         fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
 
         let iface_path = dir.path().join("iface.json");
@@ -11136,7 +11171,7 @@ mod tests {
             Command::Hello,
             Command::Start(Start {
                 devices: "cuda:0".into(),
-                application: "flux-2".into(),
+                application: "flux_3_klein:app".into(),
                 package_interface: iface_path,
                 call_interfaces: vec![],
                 constructions: vec![],
@@ -11189,8 +11224,13 @@ mod tests {
         assert_eq!(frames[3].reply, "prepare_request");
         assert!(!frames[3].ok);
         assert_eq!(frames[3].code, "invalid_request");
+        assert!(
+            frames[3].detail.contains("single-image output schema"),
+            "expected single-image schema refusal, got: {}",
+            frames[3].detail
+        );
         assert_eq!(frames[4].reply, "prepare_request");
-        assert!(frames[4].ok, "num_images=1 must pass single-image schema");
+        assert!(frames[4].ok, "num_images=1 must pass single-image schema: {}", frames[4].detail);
 
         let invoke_reply = frames.last().unwrap();
         assert_eq!(invoke_reply.reply, "invoke");
@@ -12211,7 +12251,7 @@ mod tests {
             "steps": 8,
             "seed": 42
         });
-        for ep in ["generate", "generate_turbo", "image"] {
+        for ep in ["generate", "generate_turbo"] {
             let prep = prepare_plugin_for_test("flux3-klein", ep, "flux-3-klein-9b", &calcifer_payload)
                 .unwrap_or_else(|e| panic!("flux3-klein/{ep} rejected Calcifer structured prompt: {e}"));
             assert!(
@@ -12220,6 +12260,26 @@ mod tests {
                 prep.hints.output_meta.prompt
             );
         }
+        // Canvas `image` entrypoint accepts Calcifer structured prompts and strictly rejects unknown `steps`.
+        let calcifer_image_payload = json!({
+            "prompt": {
+                "references": [],
+                "text": "A red fox standing in fresh powder snow"
+            },
+            "aspect_ratio": "1:1",
+            "seed": 42
+        });
+        let img_prep = prepare_plugin_for_test("flux3-klein", "image", "flux-3-klein-9b", &calcifer_image_payload)
+            .unwrap_or_else(|e| panic!("flux3-klein/image rejected Calcifer structured prompt: {e}"));
+        assert!(
+            img_prep.hints.output_meta.prompt.contains("A red fox standing in fresh powder snow"),
+            "prompt mismatch: {:?}",
+            img_prep.hints.output_meta.prompt
+        );
+        assert!(
+            prepare_plugin_for_test("flux3-klein", "image", "flux-3-klein-9b", &calcifer_payload).is_err(),
+            "flux3-klein/image must still reject undeclared field `steps`"
+        );
         let bad = json!({ "prompt": 42 });
         assert!(prepare_plugin_for_test("flux3-klein", "generate", "flux-3-klein-9b", &bad).is_err());
     }
@@ -15044,7 +15104,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         assert_eq!(outcome.origin, "runtime");
         assert_eq!(outcome.code, "unsupported_multi_gpu");
         assert!(
-            outcome.message.contains("[0, 1]") && outcome.message.contains("flux2/generate_turbo"),
+            outcome.message.contains("[0, 1]") && outcome.message.contains("flux3-klein/generate_turbo"),
             "refusal must name devices and family/entrypoint, got: {}",
             outcome.message
         );
@@ -15299,11 +15359,42 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         let rgb = vec![128u8; 16 * 16 * 3];
         fs::write(&real_png, strassen_media::image::encode_png_rgb(&rgb, 16, 16).unwrap()).unwrap();
 
-        // 1. Passing a real worker path OR `/etc/passwd` in `image` without staging MUST fail
-        //    with `outcome.terminal == "refused"` and `outcome.code == "input_not_staged"`.
-        for (req_id, raw_ref) in [
-            ("req-raw-png", real_png.to_string_lossy().into_owned()),
-            ("req-etc-passwd", "/etc/passwd".to_owned()),
+        // 1. Passing a real worker path OR `/etc/passwd` in `prompt.references` or `upscale.image`
+        //    without staging MUST fail with `outcome.terminal == "refused"` and `outcome.code == "input_not_staged"`.
+        for (req_id, entrypoint, payload) in [
+            (
+                "req-raw-png",
+                "generate",
+                json!({
+                    "prompt": {
+                        "text": "restyle <img0>",
+                        "references": { "img0": real_png.to_string_lossy().into_owned() },
+                    },
+                    "width": 64,
+                    "height": 64,
+                    "steps": 1,
+                }),
+            ),
+            (
+                "req-etc-passwd",
+                "generate",
+                json!({
+                    "prompt": {
+                        "text": "restyle <img0>",
+                        "references": { "img0": "/etc/passwd" },
+                    },
+                    "width": 64,
+                    "height": 64,
+                    "steps": 1,
+                }),
+            ),
+            (
+                "req-upscale-etc-passwd",
+                "upscale",
+                json!({
+                    "image": "/etc/passwd",
+                }),
+            ),
         ] {
             let spool = dir.path().join(format!("spool-{req_id}"));
             let frames = round_trip_commands(
@@ -15313,21 +15404,15 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                     Command::PrepareRequest(PrepareRequest {
                         request_id: req_id.into(),
                         construction: "c1".into(),
-                        entrypoint: "generate".into(),
-                        payload: Json(json!({
-                            "prompt": "restyle",
-                            "image": raw_ref,
-                            "width": 64,
-                            "height": 64,
-                            "steps": 1,
-                        })),
+                        entrypoint: entrypoint.into(),
+                        payload: Json(payload),
                         attention_kernel: String::new(),
                         bits: 8,
                         input_metadata: BTreeMap::new(),
                         project_scope: None,
                     }),
                     Command::Invoke(Box::new(Invoke {
-                        entrypoint: "generate".into(),
+                        entrypoint: entrypoint.into(),
                         ..match sample_invoke_command(req_id, &spool) {
                             Command::Invoke(inv) => *inv,
                             _ => unreachable!(),
@@ -15369,8 +15454,10 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                     construction: "c1".into(),
                     entrypoint: "generate".into(),
                     payload: Json(json!({
-                        "prompt": "restyle",
-                        "image": digest,
+                        "prompt": {
+                            "text": "restyle <img0>",
+                            "references": { "img0": digest },
+                        },
                         "width": 64,
                         "height": 64,
                         "steps": 1,
@@ -15654,19 +15741,27 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         // Simulate two prepared requests queued on a session sharing `WorkerState`: one for
         // `proj-secret` and one for `proj-keep`.
         {
-            let call_secret =
-                prepare_plugin_for_test("flux2", "generate", "flux-2-dev", &json!({"prompt": "secret"}))
-                    .unwrap();
-            let call_keep =
-                prepare_plugin_for_test("flux2", "generate", "flux-2-dev", &json!({"prompt": "keep"}))
-                    .unwrap();
+            let call_secret = prepare_plugin_for_test(
+                "flux3-klein",
+                "generate",
+                "flux-3-klein-distilled",
+                &json!({"prompt": "secret"}),
+            )
+            .unwrap();
+            let call_keep = prepare_plugin_for_test(
+                "flux3-klein",
+                "generate",
+                "flux-3-klein-distilled",
+                &json!({"prompt": "keep"}),
+            )
+            .unwrap();
             let mut prep = child_lane.prepared.lock().unwrap();
             prep.project_scopes
                 .insert("req-secret".into(), "proj-secret".into());
             prep.apps.insert(
                 "req-secret".into(),
                 PreparedPluginEntry {
-                    construction: "flux2".into(),
+                    construction: "flux3-klein".into(),
                     call: call_secret,
                     geometry: None,
                     adjustments: Vec::new(),
@@ -15679,7 +15774,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             prep.apps.insert(
                 "req-keep".into(),
                 PreparedPluginEntry {
-                    construction: "flux2".into(),
+                    construction: "flux3-klein".into(),
                     call: call_keep,
                     geometry: None,
                     adjustments: Vec::new(),
