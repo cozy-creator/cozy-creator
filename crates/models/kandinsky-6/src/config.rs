@@ -449,9 +449,7 @@ impl Kandinsky6Config {
 
     /// Infer [`Kandinsky6Config`] from a TensorFS `transformer` [`Component`].
     pub fn from_component(component: &Component) -> Result<Self> {
-        let json: serde_json::Value =
-            serde_json::from_slice(&tensorfs::format::config_json(&component.config))
-                .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+        let json = &component.config;
 
         let get_usize = |k: &str| json.get(k).and_then(serde_json::Value::as_u64).map(|v| v as usize);
         let get_f64 = |k: &str| json.get(k).and_then(serde_json::Value::as_f64);

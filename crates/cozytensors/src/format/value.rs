@@ -197,8 +197,8 @@ impl<'de> Deserializer<'de> for ConfigMapDeserializer<'de> {
     }
 }
 
-/// Deserialize a parsed [`Config`] map directly into `T`, without serializing to JSON text via
-/// [`super::config_json`] and reparsing.
+/// Deserialize a parsed [`Config`] map directly into `T`, without serializing to JSON text and
+/// reparsing.
 pub fn deserialize_config<T: DeserializeOwned>(
     config: &Config,
 ) -> Result<T, serde_json::Error> {
@@ -213,7 +213,6 @@ pub fn config_value(config: &Config) -> ConfigValue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::format::config_json;
 
     #[derive(Debug, PartialEq, Deserialize)]
     struct SampleConfig {
@@ -234,7 +233,8 @@ mod tests {
         cfg.insert("flag".into(), serde_json::json!(true));
         cfg.insert("name".into(), serde_json::json!("demo"));
 
-        let legacy: ConfigValue = serde_json::from_slice(&config_json(&cfg)).unwrap();
+        let legacy: ConfigValue =
+            serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
         assert_eq!(config_value(&cfg), legacy);
         assert_eq!(deserialize_config::<ConfigValue>(&cfg).unwrap(), legacy);
 

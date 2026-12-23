@@ -1294,7 +1294,6 @@ pub(super) fn path(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::format::config_json;
 
     fn diffusers_component() -> Component {
         let raw = serde_json::json!({
@@ -1329,9 +1328,10 @@ mod tests {
     fn config_as_matches_json_roundtrip_and_decodes_typed_structs() {
         let comp = diffusers_component();
 
-        // Direct Value deserialization matches the legacy config_json -> from_slice round trip.
+        // Direct Value deserialization matches a JSON text round trip.
         let direct: serde_json::Value = comp.config_as().unwrap();
-        let legacy: serde_json::Value = serde_json::from_slice(&config_json(&comp.config)).unwrap();
+        let legacy: serde_json::Value =
+            serde_json::from_slice(&serde_json::to_vec(&comp.config).unwrap()).unwrap();
         assert_eq!(direct, legacy);
 
         #[derive(Debug, PartialEq, Deserialize)]

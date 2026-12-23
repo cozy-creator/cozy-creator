@@ -219,9 +219,7 @@ impl SdxlConfig {
     /// Infer exact [`SdxlConfig`] from a `tensorfs::format::Component` (`component = "unet"`).
     pub fn from_component(component: &Component) -> Result<Self> {
         let mut cfg = Self::base_1_0();
-        let json: serde_json::Value =
-            serde_json::from_slice(&tensorfs::format::config_json(&component.config))
-                .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+        let json = &component.config;
         let (mut max_tb1, mut max_tb2, mut max_tbm) = (None, None, None);
 
         for t in &component.tensors {

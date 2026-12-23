@@ -1156,8 +1156,6 @@ pub struct ReportedSoftware {
     pub runtime: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub tensorfs: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub torch: String,
 }
 
 /// The machine's GPUs: as their driver names them, how many, each one's memory and the cap the machine keeps it to.

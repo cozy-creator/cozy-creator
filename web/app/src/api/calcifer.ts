@@ -3017,9 +3017,9 @@ scope: string,
  */
 kept: Moved, leased: Moved, store: Moved, derived: Moved, stall_ms: number,
 /**
- * The most it held: pages and torch's bytes.
+ * The most it held on the device.
  */
-peak: number | null, torch_peak: number | null, compute: number | null,
+peak: number | null, compute: number | null,
 /**
  * What make_room took, by class.
  */

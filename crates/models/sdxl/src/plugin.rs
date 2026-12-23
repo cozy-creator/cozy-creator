@@ -287,12 +287,17 @@ fn parse_prediction_type_str(raw: &str) -> Option<PredictionType> {
     }
 }
 
-fn prediction_type_from_json_bytes(bytes: &[u8]) -> Option<PredictionType> {
-    let val: Value = serde_json::from_slice(bytes).ok()?;
-    val.get("prediction_type")
-        .or_else(|| val.get("modelspec.prediction_type"))
+fn prediction_type_from_config(config: &tensorfs::format::Config) -> Option<PredictionType> {
+    config
+        .get("prediction_type")
+        .or_else(|| config.get("modelspec.prediction_type"))
         .and_then(Value::as_str)
         .and_then(parse_prediction_type_str)
+}
+
+fn prediction_type_from_json_bytes(bytes: &[u8]) -> Option<PredictionType> {
+    let val: Value = serde_json::from_slice(bytes).ok()?;
+    val.as_object().and_then(prediction_type_from_config)
 }
 
 /// Detect [`PredictionType`] (`"v_prediction"` vs `"epsilon"`) from the checkpoint's
@@ -309,9 +314,7 @@ pub fn detect_sdxl_prediction_type(
             if !is_sched {
                 continue;
             }
-            if let Some(pt) =
-                prediction_type_from_json_bytes(&tensorfs::format::config_json(&comp.config))
-            {
+            if let Some(pt) = prediction_type_from_config(&comp.config) {
                 return Some(pt);
             }
             for asset_name in comp.assets.keys() {
@@ -336,8 +339,7 @@ pub fn detect_sdxl_prediction_type(
             }
         }
         if let Some(unet) = hdr.component("unet")
-            && let Some(pt) =
-                prediction_type_from_json_bytes(&tensorfs::format::config_json(&unet.config))
+            && let Some(pt) = prediction_type_from_config(&unet.config)
         {
             return Some(pt);
         }

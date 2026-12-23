@@ -67,9 +67,9 @@ fn lenient<'de, D: serde::Deserializer<'de>, T: Default + serde::de::Deserialize
     Ok(T::deserialize(serde_json::Value::deserialize(d)?).unwrap_or_default())
 }
 
-/// Its executor's memory (Engine's `call_memory`): torch's high-water marks and, under `stats`,
-/// the invoke reply's own `memory`: per GPU, Runtime's record beside its fill ceilings and
-/// torch's peak. This CLI projection reads the fields it displays, without loading an allocator.
+/// Its executor's memory (Engine's `call_memory`): driver high-water marks and, under `stats`,
+/// the invoke reply's own `memory`: per GPU, Runtime's record beside its fill ceilings.
+/// This CLI projection reads the fields it displays, without loading an allocator.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct Memory {
@@ -107,7 +107,6 @@ struct GpuMemory {
     gpu: u32,
     ceiling: Option<Ceiling>,
     stats: ResidencyStats,
-    torch_peak: Option<u64>,
 }
 
 /// TensorFS's measured fill ceilings on that GPU: host to device and disk, GB/s.
@@ -119,7 +118,7 @@ struct Ceiling {
 }
 
 /// A display projection of Runtime's memory record. Optional values stay unknown when the
-/// allocator cannot attribute them to one request (stock Torch figures are process-scoped).
+/// allocator cannot attribute them to one request.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct ResidencyStats {
@@ -498,7 +497,6 @@ fn memory(measured: &Measured) -> Vec<report::Memory> {
             derived: moved(&s.moved.derived, disk),
             stall_ms: s.stall_ns as f64 / 1e6,
             peak: measured.m.memory.driver.iter().find(|d| d.gpu == g.gpu).and_then(|d| d.peak_bytes),
-            torch_peak: g.torch_peak,
             compute: s.compute,
             evicted: taken(&s.evicted),
             leftover: s.leftover.map(|n| n.saturating_add(s.outlived.iter().flatten().map(|o| o.bytes).sum::<u64>())),
