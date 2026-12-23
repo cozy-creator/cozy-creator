@@ -1160,6 +1160,10 @@ impl PluginHost {
             .map_err(|e| e.to_string())?;
         let (profile, attention_backend) =
             crate::parse_inference_profile_and_attention_with_default(obj, hints.default_profile)?;
+        if pkg.workload == Some(ModelWorkload::ImageDit) {
+            strassen_model::diffusion::validate_dit_pin(spec.title, profile, attention_backend)
+                .map_err(|e| e.to_string())?;
+        }
         let mut features = hints.features.clone();
         features.insert("profile".into(), Value::from(profile.as_str()));
         if let Some(backend) = attention_backend {
@@ -1299,7 +1303,7 @@ impl PluginHost {
             &call.hints.canonical_entrypoint,
             expected_hash,
             &call.hints,
-            false,
+            Default::default(),
         );
         let mut meta = plugin_ctx.run_meta().clone();
         let emitted_images = plugin_ctx.take_emitted_images();
@@ -1800,15 +1804,20 @@ impl PluginHost {
                 .get(spec.id, &call.hints.canonical_entrypoint)
                 .map(|r| r.schema_hash());
 
-            // Honor requested attention precision independently of weight quantization (`S4`).
-            let use_int8_attention = match call.attention_backend {
-                Some(AttentionBackend::Int8Mma) => true,
-                Some(AttentionBackend::Auto) | None => {
-                    call.profile != InferenceProfile::Exact
-                        && primary_lane == QuantLane::Int8ConvRot
+            let arch = primary_engine.arch();
+            let mut policy = strassen::adapter::AttentionPolicy::from_table_for_lane(
+                supported_policies.workload, call.profile, arch, primary_lane,
+            );
+            if let Some(pin) = call.attention_backend.filter(|b| *b != AttentionBackend::Auto) {
+                policy = policy.with_validated_backend(pin, arch)?;
+                if supported_policies.workload == ModelWorkload::ImageDit
+                    && pin == AttentionBackend::Int8Mma
+                {
+                    // Match resolve_dit_attention_policy for an explicit dense INT8 pin.
+                    policy.outlier_layers.clear();
                 }
-                Some(_) => false,
-            };
+            }
+            let dense_attention = strassen::prelude::DenseAttention::from_policy(policy);
 
             let run_warnings: Vec<Value>;
             let exec_outcome: Result<AppOutputs> = {
@@ -1878,7 +1887,7 @@ impl PluginHost {
                                 &call.hints.canonical_entrypoint,
                                 expected_hash,
                                 &call.hints,
-                                use_int8_attention,
+                                dense_attention,
                             )
                         });
 
@@ -1982,7 +1991,7 @@ impl PluginHost {
             &hints.canonical_entrypoint,
             expected_hash,
             &hints,
-            false,
+            Default::default(),
         )?;
         Ok(out)
     }

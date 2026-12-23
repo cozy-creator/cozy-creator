@@ -115,7 +115,7 @@ fn exercise_cancellation(mut harness: LocalRunHarness) {
         "probe",
         Some(PROBE.schema_hash()),
         &hints,
-        false,
+        Default::default(),
     );
     assert!(matches!(res, Err(ModelError::Cancelled)));
     drop(ctx);
@@ -130,7 +130,7 @@ fn exercise_cancellation(mut harness: LocalRunHarness) {
             "probe",
             Some(PROBE.schema_hash()),
             &hints,
-            false,
+            Default::default(),
         )
         .unwrap();
     assert_eq!(out, json!(2));

@@ -105,13 +105,17 @@ impl SupportedPolicies {
         let base = Self {
             workload,
             active_lane: lane,
-            allowed_attention_backends: &[
-                AttentionBackend::Auto,
-                AttentionBackend::Cudnn,
-                AttentionBackend::FlashAttention,
-                AttentionBackend::Fp16Accum,
-                AttentionBackend::Int8Mma,
-            ],
+            allowed_attention_backends: if matches!(workload, ModelWorkload::ImageDit) {
+                DENSE_DIT_PINS
+            } else {
+                &[
+                    AttentionBackend::Auto,
+                    AttentionBackend::Cudnn,
+                    AttentionBackend::FlashAttention,
+                    AttentionBackend::Fp16Accum,
+                    AttentionBackend::Int8Mma,
+                ]
+            },
             allows_lossy_profile_attention: true,
             ..Self::exact_dense_bf16()
         };
@@ -207,6 +211,31 @@ pub fn validate_quant_policy(
             "quant_policy",
             format!("override {key:?} -> {lane:?} is not supported"),
         ));
+    }
+    Ok(())
+}
+
+// These are the explicit selections representable by the dense DiT recorder.
+// A backend supported elsewhere (for example in an encoder) is not a DiT pin.
+const DENSE_DIT_PINS: &[AttentionBackend] = &[
+    AttentionBackend::FlashAttention,
+    AttentionBackend::Int8Mma,
+];
+
+/// Reject incompatible caller intent during preparation, before acquiring a model lease.
+pub fn validate_dit_pin(
+    model: &str,
+    profile: InferenceProfile,
+    requested: Option<AttentionBackend>,
+) -> Result<()> {
+    let Some(pin) = requested.filter(|b| *b != AttentionBackend::Auto) else {
+        return Ok(());
+    };
+    if !DENSE_DIT_PINS.contains(&pin) {
+        return Err(unsupported_policy(model, "attention_backend", pin.as_str()));
+    }
+    if profile == InferenceProfile::Exact && pin.is_lossy() {
+        return Err(unsupported_policy(model, "attention_backend", "lossy pin conflicts with Exact"));
     }
     Ok(())
 }

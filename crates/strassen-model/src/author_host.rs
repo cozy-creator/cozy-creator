@@ -1659,7 +1659,7 @@ impl HostAuthorSession {
         entrypoint: &str,
         expected_schema_hash: Option<u64>,
         hints: &EntrypointPrepareHints,
-        use_int8_attention: bool,
+        dense_attention: strassen::prelude::DenseAttention,
     ) -> Result<(serde_json::Value, u64)> {
         let _artifact_cleanup = ArtifactCleanupGuard::arm(Arc::clone(&self.artifacts));
 
@@ -1723,7 +1723,7 @@ impl HostAuthorSession {
         let (raw_output, output_meta, peak_vram_bytes) = self.run_request_configured(
             ctx,
             hints.steps_hint.max(1),
-            use_int8_attention,
+            dense_attention,
             &hints.resolved_slot_configs,
             &(
                 registry,
@@ -1856,7 +1856,7 @@ impl HostAuthorSession {
     {
         let empty = BTreeMap::new();
         let (val, _, _) =
-            self.run_request_configured(ctx, steps_hint, false, &empty, env, f)?;
+            self.run_request_configured(ctx, steps_hint, Default::default(), &empty, env, f)?;
         Ok(val)
     }
 
@@ -1864,7 +1864,7 @@ impl HostAuthorSession {
         &mut self,
         ctx: &mut RunCtx<'_>,
         steps_hint: usize,
-        use_int8_attention: bool,
+        dense_attention: strassen::prelude::DenseAttention,
         extra_slot_configs: &BTreeMap<String, serde_json::Value>,
         env: &'env E,
         f: F,
@@ -1965,7 +1965,7 @@ impl HostAuthorSession {
             let mut host = SessionRequestHost::new(&mut sess_guard)
                 .with_default_slot(default_slot)
                 .with_artifact_store(artifacts)
-                .with_use_int8_attention(use_int8_attention)
+                .with_dense_attention(dense_attention)
                 .with_stage_cb(move |stage| {
                     vram_monitor.sample_now();
                     let mut guard = sink_ref.borrow_mut();

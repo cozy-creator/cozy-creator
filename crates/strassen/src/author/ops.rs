@@ -406,6 +406,63 @@ pub enum Approx {
     },
 }
 
+/// The request's dense self-attention selection. Pass this to each block so the
+/// host policy sees the actual sequence length and the block's local index.
+#[derive(Clone, Debug, Default)]
+pub struct DenseAttention(crate::adapter::AttentionPolicy);
+
+impl DenseAttention {
+    #[doc(hidden)]
+    pub fn from_policy(policy: crate::adapter::AttentionPolicy) -> Self {
+        Self(policy)
+    }
+
+    /// Record dense attention over BSHD inputs with matching query and KV head counts.
+    /// A precomputed reference prefix can precede the latent KV in the same operation.
+    pub fn apply<'g>(
+        &self,
+        ops: &Ops<'g>,
+        layer: usize,
+        q: Value<'g>,
+        kv: &[(Value<'g>, Value<'g>)],
+    ) -> AuthorResult<Value<'g>> {
+        use crate::adapter::AttentionBackend;
+        let shape = ops.shape(q)?;
+        let &[_, seq, heads, dim] = shape.as_slice() else {
+            return Err(AuthorError::InvalidShape {
+                op: "dense_attention".into(),
+                detail: format!("expected [batch, sequence, heads, head_dim], got {shape:?}"),
+            });
+        };
+        let mut params = Attn::new(heads, heads, dim);
+        let policy = &self.0;
+        if policy.explicit_backend
+            && policy.backend == AttentionBackend::FlashAttention
+            && (dim != 128 || ops.dtype(q)? != DType::Bf16)
+        {
+            return Err(AuthorError::Unsupported {
+                op: "dense_attention".into(),
+                detail: "flash-attention requires BF16 and head_dim=128".into(),
+            });
+        }
+        let int8 = policy.backend == AttentionBackend::Int8Mma
+            && !policy.outlier_layers.contains(&layer)
+            && seq >= policy.min_seq_len.max(128);
+        if int8 {
+            params.approx = Approx::MayApproximate {
+                protect_layers: false,
+                protect_steps: false,
+            };
+            ops.with_precision(
+                PrecisionReq::exact_dense().with_operand_quant(crate::exec::OperandQuantMask::INT8),
+            )
+            .attention(q, kv, &params)
+        } else {
+            ops.attention(q, kv, &params)
+        }
+    }
+}
+
 /// Unified paper-port attention specification (`A13`, `f0fb08ccc` §5).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Attn<'g> {

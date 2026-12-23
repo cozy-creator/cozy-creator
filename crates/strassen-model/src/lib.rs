@@ -260,7 +260,7 @@ mod tests {
                     "generate",
                     Some(GENERATE.schema_hash()),
                     &hints,
-                    false,
+                    Default::default(),
                 )
                 .expect("standalone entrypoint package must execute cleanly");
             assert_eq!(ctx.emitted_images().len(), 1);
