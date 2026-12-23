@@ -219,6 +219,67 @@ struct LoadedSlot {
     store_path: Option<PathBuf>,
 }
 
+/// Compute exact `(total_stored_bytes, pinned_bytes, block_bytes)` directly from a `cozytensors/2`
+/// header's pack-time [`tensorfs::format::GroupMeta`] table (`tfs-325` Phase 2.5), bypassing
+/// `DitArchitecture` / `CheckpointResolver::resolve` dummy `OpGraph` recording.
+///
+/// Subtracts CPU-resident tensors (e.g., Qwen4 PLE embedding tables) from `PinnedShared` so GPU
+/// VRAM admission never over-counts host-only tables.
+fn extract_v2_header_group_layout(
+    header: &tensorfs::format::Header,
+    component: &str,
+) -> Option<(u64, u64, Vec<u64>)> {
+    let groups = header.component_groups(component)?;
+    if groups.is_empty() {
+        return None;
+    }
+    let cpu_resident_bytes: u64 = header
+        .component(component)
+        .map(|comp| {
+            comp.tensors
+                .iter()
+                .filter(|t| tensorfs::precision::is_cpu_resident_tensor(&t.key))
+                .map(|t| {
+                    let loc_bytes: u64 = t.locations().into_iter().map(|(_, at)| at.length).sum();
+                    match &t.body {
+                        tensorfs::format::Body::Data(_) => {
+                            loc_bytes.max(t.dtype.byte_len(&t.shape).unwrap_or(0))
+                        }
+                        tensorfs::format::Body::Encoded { .. } => loc_bytes,
+                    }
+                })
+                .sum()
+        })
+        .unwrap_or(0);
+    let mut pinned: u64 = 0;
+    let mut total: u64 = 0;
+    let mut by_block: BTreeMap<u32, u64> = BTreeMap::new();
+    for meta in groups.values() {
+        total = total.saturating_add(meta.aligned_bytes);
+        match meta.kind {
+            tensorfs::format::GroupKind::PinnedShared
+            | tensorfs::format::GroupKind::StageOnly => {
+                pinned = pinned.saturating_add(meta.aligned_bytes);
+            }
+            tensorfs::format::GroupKind::StreamedBlock { index } => {
+                let entry = by_block.entry(index).or_insert(0);
+                *entry = entry.saturating_add(meta.aligned_bytes);
+            }
+        }
+    }
+    if cpu_resident_bytes > 0 {
+        let deduct = cpu_resident_bytes.min(pinned);
+        pinned = pinned.saturating_sub(deduct);
+        total = total.saturating_sub(deduct);
+    }
+    let blocks: Vec<u64> = by_block.into_values().collect();
+    if blocks.is_empty() {
+        Some((total, total, Vec::new()))
+    } else {
+        Some((total, pinned, blocks))
+    }
+}
+
 struct DitLoadedPlan {
     weights: ResolvedModelWeights,
     regime: varena::ExecutionRegime,
@@ -244,9 +305,13 @@ struct LoadedConstruction {
     package_interface: Option<Value>,
     model: ResolvedCheckpoint,
     dit_plan: Option<DitLoadedPlan>,
+    /// Execution regime selected directly from a `cozytensors/2` header's pack-time
+    /// `component_groups` (`tfs-325` Phase 2.5), bypassing `DitArchitecture` / `CheckpointResolver`.
+    v2_regime: Option<varena::ExecutionRegime>,
     /// Physical per-layer weight layout `(total_stored_bytes, pinned_bytes, block_bytes)` parsed
-    /// from native LLM checkpoint headers (`extract_llm_block_layout`), guaranteeing 100% total
-    /// weight coverage for VRAM regime selection and live admission (`cr-445`).
+    /// from `cozytensors/2` `component_groups` (`extract_v2_header_group_layout`) or native LLM
+    /// checkpoint headers (`extract_llm_block_layout`), guaranteeing 100% total weight coverage
+    /// for VRAM regime selection and live admission (`cr-445`, `tfs-325`).
     llm_layout: Option<(u64, u64, Vec<u64>)>,
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     primary_checkpoint: Arc<Checkpoint>,
@@ -337,6 +402,8 @@ impl LoadedConstruction {
         let mut total = 0u64;
         if let Some(plan) = &self.dit_plan {
             total = total.saturating_add(plan.weights.total_stored_bytes);
+        } else if let Some((layout_total, _, _)) = &self.llm_layout {
+            total = total.saturating_add(*layout_total);
         }
         if total == 0 {
             for slot in self.slots.values() {
@@ -541,7 +608,9 @@ impl LoadedConstruction {
     fn residency_mode_value(&self) -> Option<Value> {
         self.dit_plan
             .as_ref()
-            .map(|p| Value::String(execution_regime_name(p.regime).to_owned()))
+            .map(|p| p.regime)
+            .or(self.v2_regime)
+            .map(|regime| Value::String(execution_regime_name(regime).to_owned()))
     }
 
     /// Explicit [`RegimeWeightProfile`] for `varena::select_regime` (zero subtraction).
@@ -582,15 +651,26 @@ impl LoadedConstruction {
     /// Infer the model's hidden dimension directly from its resolved block tensor shapes
     /// (zero hardcoded model names; defaults to `3072` when no 2D block weights exist).
     fn inferred_hidden_dim(&self) -> usize {
-        let Some(plan) = self.dit_plan.as_ref() else {
-            return 3072;
-        };
         let mut dims: Vec<usize> = Vec::new();
-        if let Some(first_block) = plan.weights.blocks.first() {
-            for t in &first_block.tensors {
-                if t.logical_shape.len() == 2 {
-                    let d0 = usize::try_from(t.logical_shape[0]).unwrap_or(0);
-                    let d1 = usize::try_from(t.logical_shape[1]).unwrap_or(0);
+        if let Some(plan) = self.dit_plan.as_ref() {
+            if let Some(first_block) = plan.weights.blocks.first() {
+                for t in &first_block.tensors {
+                    if t.logical_shape.len() == 2 {
+                        let d0 = usize::try_from(t.logical_shape[0]).unwrap_or(0);
+                        let d1 = usize::try_from(t.logical_shape[1]).unwrap_or(0);
+                        let smaller = d0.min(d1);
+                        if smaller >= 512 && smaller <= 16384 {
+                            dims.push(smaller);
+                        }
+                    }
+                }
+            }
+        } else if self.primary_checkpoint.header().is_v2() {
+            let hdr = self.primary_checkpoint.header();
+            for t in hdr.group_tensors(self.model.component_name(), 1) {
+                if t.shape.len() == 2 {
+                    let d0 = usize::try_from(t.shape[0]).unwrap_or(0);
+                    let d1 = usize::try_from(t.shape[1]).unwrap_or(0);
                     let smaller = d0.min(d1);
                     if smaller >= 512 && smaller <= 16384 {
                         dims.push(smaller);
@@ -4090,56 +4170,79 @@ impl ExecutorSession {
                     .saturating_sub(crate::gpu_residency::DEFAULT_DRIVER_OVERHEAD_BYTES)
             });
         let header = primary_checkpoint.header();
-        let llm_layout = if model.family() == "llm" {
-            strassen_model::native_llm::extract_llm_block_layout(header, model.component_name())
-        } else {
-            None
-        };
-        let (dit_plan, stored_bytes, dominant_lane) = if let Some(arch) = model.as_dit() {
-            let weights = match CheckpointResolver::resolve(header, arch) {
-                Ok(w) => w,
-                Err(e) => return refusal("load", "weight_validation_failed", &e.to_string()),
+        let v2_layout = header
+            .is_v2()
+            .then(|| extract_v2_header_group_layout(header, model.component_name()))
+            .flatten();
+        let llm_layout = v2_layout.or_else(|| {
+            if model.family() == "llm" {
+                strassen_model::native_llm::extract_llm_block_layout(header, model.component_name())
+            } else {
+                None
+            }
+        });
+        let (dit_plan, v2_regime, stored_bytes, dominant_lane) =
+            if let (true, Some((total, pinned, blocks))) = (header.is_v2(), llm_layout.as_ref()) {
+                let max_block = blocks.iter().copied().max().unwrap_or(0);
+                let v2_profile = RegimeWeightProfile {
+                    total_weight_bytes: *total,
+                    pinned_weight_bytes: *pinned,
+                    max_block_bytes: max_block,
+                    tiled_activation_bytes: 0,
+                };
+                let regime =
+                    varena::select_regime(v2_profile.to_regime_input(load_usable, 0)).regime;
+                let lane = header
+                    .component(model.component_name())
+                    .map(strassen_model::detect_component_quant_lane)
+                    .unwrap_or(QuantLane::Bf16);
+                (None, Some(regime), *total, lane)
+            } else if let Some(arch) = model.as_dit() {
+                let weights = match CheckpointResolver::resolve(header, arch) {
+                    Ok(w) => w,
+                    Err(e) => return refusal("load", "weight_validation_failed", &e.to_string()),
+                };
+                let max_block = weights
+                    .blocks
+                    .iter()
+                    .map(|b| b.aligned_bytes)
+                    .max()
+                    .unwrap_or(0);
+                let dit_profile = RegimeWeightProfile {
+                    total_weight_bytes: weights.total_stored_bytes,
+                    pinned_weight_bytes: weights.pinned.aligned_bytes,
+                    max_block_bytes: max_block,
+                    tiled_activation_bytes: 0,
+                };
+                let dit_regime = varena::select_regime(dit_profile.to_regime_input(load_usable, 0));
+                let total_bytes = weights.total_stored_bytes;
+                let lane = weights.dominant_lane;
+                (
+                    Some(DitLoadedPlan {
+                        weights,
+                        regime: dit_regime.regime,
+                    }),
+                    None,
+                    total_bytes,
+                    lane,
+                )
+            } else {
+                let total_bytes = llm_layout
+                    .as_ref()
+                    .map(|(t, _, _)| *t)
+                    .unwrap_or_else(|| {
+                        header
+                            .component(model.component_name())
+                            .map(|c| {
+                                c.tensors
+                                    .iter()
+                                    .map(|t| t.dtype.byte_len(&t.shape).unwrap_or(0))
+                                    .sum::<u64>()
+                            })
+                            .unwrap_or(0)
+                    });
+                (None, None, total_bytes, QuantLane::Bf16)
             };
-            let max_block = weights
-                .blocks
-                .iter()
-                .map(|b| b.aligned_bytes)
-                .max()
-                .unwrap_or(0);
-            let dit_profile = RegimeWeightProfile {
-                total_weight_bytes: weights.total_stored_bytes,
-                pinned_weight_bytes: weights.pinned.aligned_bytes,
-                max_block_bytes: max_block,
-                tiled_activation_bytes: 0,
-            };
-            let dit_regime = varena::select_regime(dit_profile.to_regime_input(load_usable, 0));
-            let total_bytes = weights.total_stored_bytes;
-            let lane = weights.dominant_lane;
-            (
-                Some(DitLoadedPlan {
-                    weights,
-                    regime: dit_regime.regime,
-                }),
-                total_bytes,
-                lane,
-            )
-        } else {
-            let total_bytes = llm_layout
-                .as_ref()
-                .map(|(t, _, _)| *t)
-                .unwrap_or_else(|| {
-                    header
-                        .component(model.component_name())
-                        .map(|c| {
-                            c.tensors
-                                .iter()
-                                .map(|t| t.dtype.byte_len(&t.shape).unwrap_or(0))
-                                .sum::<u64>()
-                        })
-                        .unwrap_or(0)
-                });
-            (None, total_bytes, QuantLane::Bf16)
-        };
 
         let variant = model.variant_name().to_owned();
         let family = model.family();
@@ -4183,6 +4286,7 @@ impl ExecutorSession {
             package_interface: construction_interface,
             model,
             dit_plan,
+            v2_regime,
             llm_layout,
             primary_checkpoint,
             vae_checkpoint,
@@ -13433,6 +13537,7 @@ mod tests {
             package_interface: None,
             model: ResolvedCheckpoint::from_dit(Box::new(Flux3KleinModel::distilled())),
             dit_plan: None,
+            v2_regime: None,
             llm_layout: None,
             primary_checkpoint: Arc::clone(&full_ck),
             vae_checkpoint: Some(Arc::clone(&full_ck)),
@@ -14962,6 +15067,7 @@ mod tests {
             package_interface: Some(pkg_iface),
             model,
             dit_plan: None,
+            v2_regime: None,
             llm_layout: None,
             primary_checkpoint: base_dit,
             vae_checkpoint: Some(vae_ck),
