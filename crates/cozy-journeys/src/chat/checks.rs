@@ -1200,7 +1200,8 @@ impl Suite {
         Ok(())
     }
 
-    /// 11. The answers of checks 1 and 3, which draft on their own, are those without drafting.
+    /// 11. The answers of checks 1 and 3, which draft on their own, are as good as those without drafting: known answers stay right, and
+    /// words differ only where llama.cpp puts the two nearly level.
     fn mtp(&mut self, check: &mut Check) -> Done {
         let project = self.target.project("mtp")?;
         let (asked, talked) = (self.answered()?, self.repeatable()?);
