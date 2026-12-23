@@ -206,6 +206,10 @@ struct Spec {
     class: ClassRef,
     config: Config,
     config_file: Option<String>,
+    /// Open, namespaced `cozytensors/2` architecture tag (required when `format_version == V2`).
+    arch: Option<String>,
+    /// Explicit `GroupKind` overrides for `group_id`s in `cozytensors/2`.
+    group_kinds: BTreeMap<u32, format::GroupKind>,
 }
 
 /// Where a writer's objects go beyond its store: each one as it seals (or is found already held),
@@ -254,6 +258,8 @@ pub struct Writer {
     assets: BTreeMap<Name, (ObjectRef, bool)>,
     /// Model files given to `repo_file` (README, LICENSE).
     repo: BTreeMap<String, ObjectRef>,
+    /// Target header format version (`V1` = `cozytensors/1`, `V2` = `cozytensors/2`).
+    format_version: format::HeaderVersion,
     spool: File,
     spool_len: u64,
     journal: Option<File>,
@@ -316,6 +322,7 @@ impl Writer {
             conversions: Vec::new(),
             assets: BTreeMap::new(),
             repo: BTreeMap::new(),
+            format_version: base.map_or(format::HeaderVersion::V1, |b| b.header().version()),
             spool,
             spool_len: 0,
             journal,
@@ -402,17 +409,87 @@ impl Writer {
                     .and_then(|component| component.config_file.clone()),
             },
         };
-        let spec = Spec {
-            name: name.to_owned(),
-            class,
-            config,
-            config_file,
-        };
         match self.specs.iter_mut().find(|s| s.name == name) {
-            Some(s) => *s = spec,
-            None => self.specs.push(spec),
+            Some(s) => {
+                s.class = class;
+                s.config = config;
+                s.config_file = config_file;
+            }
+            None => self.specs.push(Spec {
+                name: name.to_owned(),
+                class,
+                config,
+                config_file,
+                arch: None,
+                group_kinds: BTreeMap::new(),
+            }),
         }
         Ok(self.get(name))
+    }
+
+    /// Select the header format major version written by [`Writer::commit`] (`V1` = `cozytensors/1`,
+    /// `V2` = `cozytensors/2` execution-ready 256B-aligned contiguous group slabs).
+    pub fn set_format_version(&mut self, version: format::HeaderVersion) {
+        self.format_version = version;
+    }
+
+    /// Declare the open, namespaced `cozytensors/2` architecture tag for `component` (e.g.
+    /// `"cozy.minimax_h3.dit/1"` or `"alice/my_dit/1"`).
+    pub fn set_component_arch(&mut self, component: &str, arch: impl Into<String>) -> Result<()> {
+        if !segment(component) {
+            return Err(bad(format!(
+                "component name {component:?} is not one plain path segment"
+            )));
+        }
+        let arch = arch.into();
+        if !format::is_valid_arch(&arch) {
+            return Err(bad(format!(
+                "component {component:?}: invalid cozytensors/2 arch {arch:?}"
+            )));
+        }
+        match self.specs.iter_mut().find(|s| s.name == component) {
+            Some(s) => s.arch = Some(arch),
+            None => self.specs.push(Spec {
+                name: component.to_owned(),
+                arch: Some(arch),
+                ..Spec::default()
+            }),
+        }
+        Ok(())
+    }
+
+    /// Record the [`format::GroupKind`] for `(component, group_id)` in `cozytensors/2`.
+    pub fn set_group_kind(
+        &mut self,
+        component: &str,
+        group_id: u32,
+        kind: format::GroupKind,
+    ) -> Result<()> {
+        if !segment(component) {
+            return Err(bad(format!(
+                "component name {component:?} is not one plain path segment"
+            )));
+        }
+        if !kind.matches_group_id(group_id) {
+            return Err(bad(format!(
+                "component {component:?}: group {group_id} does not match kind {kind:?}"
+            )));
+        }
+        match self.specs.iter_mut().find(|s| s.name == component) {
+            Some(s) => {
+                s.group_kinds.insert(group_id, kind);
+            }
+            None => {
+                let mut group_kinds = BTreeMap::new();
+                group_kinds.insert(group_id, kind);
+                self.specs.push(Spec {
+                    name: component.to_owned(),
+                    group_kinds,
+                    ..Spec::default()
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Component `name`, declared or not: a new one has an unknown class and an empty config
@@ -488,6 +565,9 @@ impl Writer {
     /// far: packing a model of many small tensors copies most of its bytes.
     pub fn commit_with(&mut self, progress: &dyn Fn(u64, u64)) -> Result<ObjectRef> {
         self.live()?;
+        if self.format_version == format::HeaderVersion::V2 {
+            return self.commit_v2_with(progress);
+        }
         let base = self.base.take();
         let built = self.assemble(base.as_ref());
         self.base = base;
@@ -561,8 +641,7 @@ impl Writer {
             let mut admit = self.dest.admit(self.hold.as_ref())?;
             let mut end = 0;
             for slice in slices {
-                let pad = &ZEROS[..(slice.dst_offset - end) as usize];
-                admit.write_all(pad).map_err(fail("write", &self.dir))?;
+                write_zeros(&mut admit, slice.dst_offset - end, &self.dir)?;
                 let mut spool = &self.spool;
                 spool
                     .seek(SeekFrom::Start(slice.spool_offset))
@@ -609,6 +688,217 @@ impl Writer {
                 header.set_tensor_group_id(&entry.component, &entry.key, entry.group_id)?;
             }
         }
+        self.finalize_header(header)
+    }
+
+    /// Seal a `cozytensors/2` checkpoint with mandatory `arch`, explicit `group_id` + `GroupMeta`,
+    /// 256B intra-slab alignment, 4 KiB group/chunk boundaries, and pre-zeroed 512-element GGML
+    /// row tails baked into the chunk slabs.
+    fn commit_v2_with(&mut self, progress: &dyn Fn(u64, u64)) -> Result<ObjectRef> {
+        let base = self.base.take();
+        let built = self.assemble(base.as_ref());
+        self.base = base;
+        let (mut specs, mut grouped, assets) = built?;
+        self.present()?;
+
+        for (spec, entries) in specs.iter_mut().zip(grouped.iter_mut()) {
+            match spec.arch.as_deref() {
+                Some(arch) if format::is_valid_arch(arch) => {}
+                Some(arch) => {
+                    return Err(bad(format!(
+                        "component {:?}: invalid cozytensors/2 arch {arch:?}",
+                        spec.name
+                    )));
+                }
+                None => {
+                    return Err(bad(format!(
+                        "component {:?}: cozytensors/2 requires an explicit open namespaced arch",
+                        spec.name
+                    )));
+                }
+            }
+            for entry in entries.iter_mut() {
+                let (gid, kind) = match entry.group_id {
+                    Some(gid) => {
+                        let kind = spec
+                            .group_kinds
+                            .get(&gid)
+                            .copied()
+                            .unwrap_or_else(|| layout::group_kind_for_id(gid));
+                        (gid, kind)
+                    }
+                    None => layout::default_group_for_key(&entry.key),
+                };
+                entry.group_id = Some(gid);
+                spec.group_kinds.entry(gid).or_insert(kind);
+            }
+        }
+
+        let list: Vec<(&Entry, &str, &Stored)> = grouped
+            .iter()
+            .flatten()
+            .flat_map(|e| e.parts.iter().map(move |(role, s)| (e, role.as_str(), s)))
+            .collect();
+        for (entry, _, stored) in &list {
+            if matches!(stored.at, At::Grid(_) | At::Reused(_)) {
+                return Err(bad(format!(
+                    "{}/{}: cozytensors/2 requires contiguous 256B group slab packing; Source::Reuse is not supported",
+                    entry.component, entry.key
+                )));
+            }
+        }
+
+        let items: Vec<layout::ItemV2> = list
+            .iter()
+            .map(|(e, role, s)| layout::ItemV2 {
+                component: &e.component,
+                group_id: e.group_id.expect("every v2 entry has a group_id"),
+                length: s.length,
+                zeroed_tail_bytes: ggml_part_zeroed_tail(e, role),
+            })
+            .collect();
+        let plan = layout::plan_v2(&items);
+
+        struct ChunkSlice {
+            dst_offset: u64,
+            spool_offset: u64,
+            length: u64,
+            item: usize,
+        }
+
+        let mut packs: BTreeMap<usize, Vec<ChunkSlice>> = BTreeMap::new();
+        for (i, (_, _, s)) in list.iter().enumerate() {
+            if let At::Spool(spool_base) = &s.at {
+                if s.length > 0 {
+                    let place = plan.places[i];
+                    let mut chunk_idx = place.chunk as usize;
+                    let mut dst_offset = place.offset;
+                    let mut spool_offset = *spool_base;
+                    let mut left = place.length;
+                    while left > 0 {
+                        let room = plan.chunks[chunk_idx] - dst_offset;
+                        let take = left.min(room);
+                        packs.entry(chunk_idx).or_default().push(ChunkSlice {
+                            dst_offset,
+                            spool_offset,
+                            length: take,
+                            item: i,
+                        });
+                        left -= take;
+                        spool_offset += take;
+                        chunk_idx += 1;
+                        dst_offset = 0;
+                    }
+                }
+            }
+        }
+
+        let total: u64 = packs.values().flatten().map(|slice| slice.length).sum();
+        let mut packed = 0u64;
+        progress(packed, total);
+
+        let mut chunks: Vec<ObjectRef> = Vec::with_capacity(plan.chunks.len());
+        for (chunk, &chunk_len) in plan.chunks.iter().enumerate() {
+            let mut slices = packs.remove(&chunk).unwrap_or_default();
+            slices.sort_by_key(|s| s.dst_offset);
+            let mut admit = self.dest.admit(self.hold.as_ref())?;
+            let mut end = 0u64;
+            for slice in slices {
+                write_zeros(&mut admit, slice.dst_offset - end, &self.dir)?;
+                let mut spool = &self.spool;
+                spool
+                    .seek(SeekFrom::Start(slice.spool_offset))
+                    .map_err(fail("seek", self.dir.join(SPOOL)))?;
+                let what = format!("{}/{}", list[slice.item].0.component, list[slice.item].0.key);
+                pour(&mut spool, &mut admit, slice.length, &mut self.buffer, &what)?;
+                end = slice.dst_offset + slice.length;
+                packed += slice.length;
+            }
+            if end < chunk_len {
+                write_zeros(&mut admit, chunk_len - end, &self.dir)?;
+            }
+            let object = admit.finish()?;
+            debug_assert_eq!(object.length, chunk_len);
+            chunks.push(object);
+            progress(packed, total);
+        }
+
+        let mut places = plan.places.iter();
+        let mut components_plain: Vec<Component> = Vec::with_capacity(specs.len());
+        let mut component_meta: Vec<(String, BTreeMap<u32, format::GroupMeta>, Vec<u32>)> =
+            Vec::with_capacity(specs.len());
+
+        for ((spec, entries), comp_assets) in specs.into_iter().zip(&grouped).zip(assets) {
+            let Spec {
+                name,
+                class,
+                config,
+                config_file,
+                arch,
+                group_kinds,
+            } = spec;
+            let arch = arch.expect("validated above");
+            let mut groups: BTreeMap<u32, format::GroupMeta> = BTreeMap::new();
+            let mut tensor_groups: Vec<u32> = Vec::with_capacity(entries.len());
+            let tensors: Vec<Tensor> = entries
+                .iter()
+                .map(|e| {
+                    let gid = e.group_id.expect("every v2 entry has group_id");
+                    tensor_groups.push(gid);
+                    if !groups.contains_key(&gid) {
+                        let kind = group_kinds
+                            .get(&gid)
+                            .copied()
+                            .unwrap_or_else(|| layout::group_kind_for_id(gid));
+                        let aligned_bytes = plan
+                            .group_aligned_bytes
+                            .get(&(name.clone(), gid))
+                            .copied()
+                            .unwrap_or(0);
+                        groups.insert(gid, format::GroupMeta { kind, aligned_bytes });
+                    }
+                    tensor(e, &mut places)
+                })
+                .collect();
+            components_plain.push(Component {
+                name,
+                class,
+                config,
+                tensors,
+                assets: comp_assets,
+                config_file,
+            });
+            component_meta.push((arch, groups, tensor_groups));
+        }
+
+        let mut metadata = (self.base.as_ref())
+            .map_or_else(Metadata::new, |b| b.header().metadata.clone());
+        // Retire legacy metadata["native_quantization"] and base provenance.
+        metadata.remove("native_quantization");
+        metadata.remove(crate::format::Provenance::KEY);
+        metadata.extend(self.metadata.clone());
+        if let Some(hook) = &self.before_commit {
+            hook(&mut metadata, &components_plain);
+        }
+        let v2_components: Vec<format::ComponentV2> = components_plain
+            .into_iter()
+            .zip(component_meta)
+            .map(|(component, (arch, groups, tensor_groups))| format::ComponentV2 {
+                component,
+                arch,
+                groups,
+                tensor_groups,
+            })
+            .collect();
+        let pipeline = self
+            .pipeline
+            .clone()
+            .or_else(|| self.base.as_ref()?.pipeline().cloned());
+        let header = Header::new_v2(chunks, pipeline, v2_components, metadata)?;
+        self.finalize_header(header)
+    }
+
+    fn finalize_header(&mut self, header: Header) -> Result<ObjectRef> {
         if let Dest::Upload { store, upload } = &self.dest {
             for object in header.objects() {
                 if store.reuse(object)? {
@@ -621,12 +911,18 @@ impl Writer {
         let id = match &self.dest {
             Dest::Store(store) => {
                 let id = self.admit_header(store, &header)?;
-                store.used(&id.sha256, std::iter::once(&id).chain(&objects).chain(self.repo.values()))?;
+                store.used(
+                    &id.sha256,
+                    std::iter::once(&id).chain(&objects).chain(self.repo.values()),
+                )?;
                 id
             }
             Dest::Upload { store, upload } => {
                 let id = self.admit_header(store, &header)?;
-                store.used(&id.sha256, std::iter::once(&id).chain(&objects).chain(self.repo.values()))?;
+                store.used(
+                    &id.sha256,
+                    std::iter::once(&id).chain(&objects).chain(self.repo.values()),
+                )?;
                 self.committed = Some(id.clone());
                 let tree = upload.commit(header, &self.repo).map_err(sent)?;
                 // The commit's tree is held here too: the checkpoint names it.
@@ -678,6 +974,12 @@ impl Writer {
                     class: c.class.clone(),
                     config: c.config.clone(),
                     config_file: c.config_file.clone(),
+                    arch: base.header().component_arch(&c.name).map(str::to_owned),
+                    group_kinds: base
+                        .header()
+                        .component_groups(&c.name)
+                        .map(|g| g.iter().map(|(&id, m)| (id, m.kind)).collect())
+                        .unwrap_or_default(),
                 });
                 grouped.push(entries);
                 assets.push(c.assets.clone());
@@ -686,7 +988,16 @@ impl Writer {
         let named = |specs: &[Spec], name: &str| specs.iter().position(|s| s.name == name);
         for spec in &self.specs {
             match named(&specs, &spec.name) {
-                Some(i) => specs[i] = spec.clone(),
+                Some(i) => {
+                    let prev_arch = specs[i].arch.clone();
+                    let mut merged_kinds = specs[i].group_kinds.clone();
+                    merged_kinds.extend(spec.group_kinds.iter().map(|(&k, &v)| (k, v)));
+                    specs[i] = Spec {
+                        arch: spec.arch.clone().or(prev_arch),
+                        group_kinds: merged_kinds,
+                        ..spec.clone()
+                    };
+                }
                 None => {
                     specs.push(spec.clone());
                     grouped.push(Vec::new());
@@ -1054,6 +1365,19 @@ impl Drop for Writer {
 }
 
 impl ComponentWriter<'_> {
+    /// Set the open, namespaced `cozytensors/2` architecture tag on this component.
+    pub fn set_arch(&mut self, arch: impl Into<String>) -> Result<()> {
+        self.w.set_component_arch(&self.name, arch)
+    }
+
+    /// Assign a component-local packing group AND its `cozytensors/2` [`format::GroupKind`] to
+    /// all tensors written through this handle.
+    pub fn with_group(mut self, id: u32, kind: format::GroupKind) -> Result<Self> {
+        self.w.set_group_kind(&self.name, id, kind)?;
+        self.group_id = Some(id);
+        Ok(self)
+    }
+
     /// Assign a component-local packing group to all tensors written through this
     /// handle. Reopening the component starts a fresh handle. None preserves the
     /// destination's existing group or, for a new copy, the source group.
@@ -1376,6 +1700,33 @@ fn reused(what: &str, dtype: Dtype, shape: Vec<u64>, objects: Vec<ObjectRef>) ->
         length,
         at: At::Reused(objects),
     })
+}
+
+/// Write `count` zero bytes to `dst` in bounded slices without allocating.
+fn write_zeros(dst: &mut dyn Write, mut count: u64, dir: &Path) -> Result<()> {
+    while count > 0 {
+        let take = count.min(ZEROS.len() as u64) as usize;
+        dst.write_all(&ZEROS[..take]).map_err(fail("write", dir))?;
+        count -= take as u64;
+    }
+    Ok(())
+}
+
+/// Required pre-zeroed 512-element row tail bytes for a GGML `blocks` part (0 for all other parts).
+fn ggml_part_zeroed_tail(entry: &Entry, role: &str) -> u64 {
+    if role != "blocks" {
+        return 0;
+    }
+    let Some(enc) = entry.encoding.as_ref() else {
+        return 0;
+    };
+    let Some(quant) = crate::GgmlQuant::from_scheme(&enc.scheme) else {
+        return 0;
+    };
+    let Some(&row_elements) = entry.shape.last() else {
+        return 0;
+    };
+    quant.row_tail_bytes(row_elements).unwrap_or(0)
 }
 
 /// Moves exactly `n` bytes.

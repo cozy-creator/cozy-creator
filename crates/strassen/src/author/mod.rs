@@ -23,6 +23,7 @@ pub mod gguf;
 pub mod host_tensor;
 pub mod llm;
 pub mod media;
+pub mod multi_stream;
 pub mod needs;
 pub mod net;
 pub mod noise;
@@ -70,6 +71,7 @@ pub use media::{
     SidecarArtifactSpec, TensorArtifact, TensorSpace, Text, Video, VideoInfo, VideoReader,
     VideoSpec, VideoWriter,
 };
+pub use multi_stream::{MAX_MULTI_STREAM_COUNT, MultiStreamSampler, StreamUpdateSchedule};
 pub use needs::{
     AdapterRef, AdapterSet, AdapterUse, Loras, Needs, RoleNeed, SlotConfig, TokenizeOpts,
 };

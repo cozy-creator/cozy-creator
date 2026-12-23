@@ -28,6 +28,7 @@ pub mod native_llm;
 pub mod pdd;
 pub mod prepare;
 pub mod text_encoder;
+pub mod video_sample;
 pub mod weights;
 
 pub use crate::adapters::{
@@ -115,6 +116,14 @@ pub use crate::prepare::{
 pub use crate::text_encoder::{
     ChatTemplate, NullTextEncoder, TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest,
     TextEncodeRgbImage, TextEncodeVideoClip, TextEncoderService, encode_text_bf16,
+};
+pub use crate::video_sample::{
+    UlyssesRowShardPlan, build_local_row_runs, canonical_f32_bits, center_crop_rgb8_frames,
+    decode_audio_file_stereo_f32, extract_stereo_audio_window, gather_row_runs_f32,
+    load_safetensors_5d_latents_f32, readback_tensor_bf16_bytes,
+    recover_streaming_mp4_writer_on_oom, resample_frame_indices, resolve_work_dir_on_request,
+    retry_streaming_mp4_on_typed_oom, scatter_rank_shards_f32, trim_stereo_audio_to_frames,
+    ulysses_broadcast_f32_slices, verify_mp4_mux_summary,
 };
 pub use crate::weights::{
     ACTIVE_LORA_SLOTS_RESOURCE_KEY, ADAPTER_SLOTS_RESOURCE_KEY, AdapterCheckpointSlot,

@@ -17,7 +17,7 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
@@ -32,16 +32,17 @@ use strassen::author::CheckpointWeightStore;
 use strassen::engine::Engine;
 use strassen::prelude::*;
 use strassen::{Error, Result};
-use strassen_components::fixture::convert_bytes_to_f32;
 use strassen_media::mux::{
     Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, ffmpeg_available, splice_mp4_packet_copy,
-    try_decode_wav_stereo_f32,
 };
 use strassen_model::{
-    BinaryPacketReader, BinaryPacketWriter, EntrypointPrepareHints, ModelError,
-    ResolvedRequestAdapters, Result as ModelResult, TextEncodeRefMedia, TextEncodeRgbImage,
-    VARIANT_NAME_RESOURCE_KEY, WeightSlots, load_peft_lora_from_checkpoint,
-    prefetch_checkpoint_needs,
+    BinaryPacketReader, BinaryPacketWriter, EntrypointPrepareHints, INVOKE_UNBOUND_RESOURCE_KEY,
+    ModelError, ResolvedRequestAdapters, Result as ModelResult, TextEncodeRefMedia,
+    TextEncodeRgbImage, VARIANT_NAME_RESOURCE_KEY, WeightSlots, center_crop_rgb8_frames,
+    decode_audio_file_stereo_f32, extract_stereo_audio_window, load_peft_lora_from_checkpoint,
+    load_safetensors_5d_latents_f32, prefetch_checkpoint_needs, readback_tensor_bf16_bytes,
+    recover_streaming_mp4_writer_on_oom, resample_frame_indices, resolve_work_dir_on_request,
+    trim_stereo_audio_to_frames, verify_mp4_mux_summary,
 };
 use tensorfs::sha256::{digest as sha256_digest, hex_digest};
 use tensorfs::store::Checkpoint;
@@ -112,15 +113,6 @@ use crate::{
     h3_token_tags_from_token_kinds, patchify_video_latents, unpatchify_video_latents,
     video_latent_num_frames,
 };
-
-/// Resource key for per-invoke unbound slots (`BTreeMap<String, (String, String)>`).
-pub const H3_INVOKE_UNBOUND_RESOURCE_KEY: &str = "invoke_unbound";
-/// Resource key for per-invoke source raw digests (`BTreeMap<String, String>`).
-pub const H3_INVOKE_SOURCES_DIGEST_KEY: &str = "invoke_sources_raw";
-/// Resource key for active variant fallback name (`String`).
-pub const H3_VARIANT_NAME_RESOURCE_KEY: &str = "variant_name";
-/// Resource key for `Option<u64>` VRAM cap bytes.
-pub const H3_VRAM_CAP_RESOURCE_KEY: &str = "vram_cap_bytes";
 
 pub(crate) const H3_VIDEO_META_RESOURCE_KEY: &str = "minimax_h3:session_meta";
 pub(crate) const H3_ADAPTER_BUNDLE_RESOURCE_KEY: &str = "minimax_h3:adapter_bundle";
@@ -248,7 +240,7 @@ pub fn resolve_h3_plate_lora_from_weights(
     let full = format!("edit.models.{slot}");
 
     if let Some(unbound) =
-        weights.resource::<BTreeMap<String, (String, String)>>(H3_INVOKE_UNBOUND_RESOURCE_KEY)
+        weights.resource::<BTreeMap<String, (String, String)>>(INVOKE_UNBOUND_RESOURCE_KEY)
         && let Some((code, reason)) = unbound.get(slot).or_else(|| unbound.get(&full))
     {
         return Err(Error::Weights(format!(
@@ -527,29 +519,86 @@ fn default_h3_config_for_trunk(trunk: MinimaxH3Variant) -> MinimaxH3Config {
     }
 }
 
-pub fn build_h3_adapter_stack(
-    req: &MinimaxH3Request,
-    pdd8_overlay_bytes: Option<&[u8]>,
-    adaln_layout: Option<AdalnTableLayout>,
-) -> Result<BuiltH3Adapters> {
-    build_h3_adapter_stack_with_checkpoint(req, pdd8_overlay_bytes, None, adaln_layout)
+fn load_h3_trunk_config(
+    primary_ck: &Checkpoint,
+    trunk_name: &str,
+    prefetch: bool,
+) -> ModelResult<MinimaxH3Config> {
+    let comp = primary_ck
+        .component(trunk_name)
+        .map_err(|e| ModelError::Weights(e.to_string()))?;
+    let mut cfg = MinimaxH3Config::from_component(comp)
+        .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+    if let Some(needs) = h3_trunk_need_set(primary_ck, trunk_name)? {
+        if prefetch {
+            prefetch_checkpoint_needs(primary_ck, &needs)?;
+        }
+        cfg.modulation = MinimaxH3Modulation::AdalnPruned;
+    }
+    Ok(cfg)
 }
 
-pub fn build_h3_adapter_stack_with_checkpoint(
-    req: &MinimaxH3Request,
-    pdd8_overlay_bytes: Option<&[u8]>,
-    pdd8_checkpoint: Option<&Checkpoint>,
+#[derive(Default)]
+struct LoadedPdd8OverlayMeta {
+    heads: Option<Arc<PddOutputHeads>>,
     adaln_layout: Option<AdalnTableLayout>,
-) -> Result<BuiltH3Adapters> {
-    build_h3_adapter_stack_for_trunk(
-        req,
-        req.target_trunk(),
-        None,
-        pdd8_overlay_bytes,
-        pdd8_checkpoint,
-        adaln_layout,
-        None,
-    )
+    adaln_tables: Option<Arc<AdalnPrunedHostTables>>,
+    manifest_sha256: Option<String>,
+}
+
+fn apply_pdd8_turbo_bytes_to_stack(
+    trunk: MinimaxH3Variant,
+    cfg: &MinimaxH3Config,
+    bytes: &[u8],
+    adaln_layout: Option<AdalnTableLayout>,
+    stack: &mut H3AdapterStack,
+    applied_names: &mut Vec<String>,
+) -> Result<LoadedPdd8OverlayMeta> {
+    let layout = match adaln_layout {
+        Some(l) => l,
+        None => {
+            let sched =
+                crate::pdd::Pdd8Schedule::canonical().map_err(|e| Error::Config(e.to_string()))?;
+            sched
+                .default_table_layout(false, true)
+                .map_err(|e| Error::Config(e.to_string()))?
+        }
+    };
+    let mut overlay = Pdd8TurboOverlay::from_safetensors_bytes(trunk, bytes, layout, 1.0)
+        .map_err(|e| Error::Config(format!("invalid PDD-8 Turbo overlay: {e}")))?;
+    let adaln_tables = parse_pdd8_adaln_tables_from_safetensors(
+        bytes,
+        trunk,
+        overlay.adaln_layout.clone(),
+        cfg,
+    )?;
+    let digest = hex_digest(bytes);
+    applied_names.push(overlay.lora.name.clone());
+    overlay.lora.name = format!("{}:{digest}", overlay.lora.name);
+    *stack = overlay.compose_with_stack(stack);
+    Ok(LoadedPdd8OverlayMeta {
+        heads: Some(Arc::new(overlay.heads)),
+        adaln_layout: Some(overlay.adaln_layout),
+        adaln_tables,
+        manifest_sha256: Some(format!("sha256:{digest}")),
+    })
+}
+
+fn resolve_fallback_adaln_tables(
+    primary_ck: &Checkpoint,
+    trunk_name: &str,
+    cfg: &MinimaxH3Config,
+    turbo: bool,
+    existing: Option<Arc<AdalnPrunedHostTables>>,
+) -> Result<Option<Arc<AdalnPrunedHostTables>>> {
+    if existing.is_some() {
+        return Ok(existing);
+    }
+    if turbo {
+        load_side_file_adaln_tables(primary_ck, trunk_name, "turbo", cfg)
+    } else {
+        load_base_adaln_tables_from_checkpoint(primary_ck, trunk_name, cfg)
+    }
 }
 
 pub(crate) fn build_h3_adapter_stack_for_trunk(
@@ -563,10 +612,7 @@ pub(crate) fn build_h3_adapter_stack_for_trunk(
 ) -> Result<BuiltH3Adapters> {
     let mut stack = H3AdapterStack::new();
     let mut applied_names = Vec::new();
-    let mut pdd8_heads: Option<Arc<PddOutputHeads>> = None;
-    let mut resolved_adaln_layout: Option<AdalnTableLayout> = None;
-    let mut resolved_adaln_tables: Option<Arc<AdalnPrunedHostTables>> = None;
-    let mut pdd8_manifest_sha256: Option<String> = None;
+    let mut pdd8_meta = LoadedPdd8OverlayMeta::default();
 
     if req.turbo {
         let owned_pdd8_bytes: Vec<u8>;
@@ -583,35 +629,16 @@ pub(crate) fn build_h3_adapter_stack_for_trunk(
         };
 
         if let Some(bytes) = raw_bytes {
-            let layout = match adaln_layout.or(ck_layout) {
-                Some(l) => l,
-                None => {
-                    let sched = crate::pdd::Pdd8Schedule::canonical()
-                        .map_err(|e| Error::Config(e.to_string()))?;
-                    sched
-                        .default_table_layout(false, true)
-                        .map_err(|e| Error::Config(e.to_string()))?
-                }
-            };
-            let mut overlay = Pdd8TurboOverlay::from_safetensors_bytes(trunk, bytes, layout, 1.0)
-                .map_err(|e| Error::Config(format!("invalid PDD-8 Turbo overlay: {e}")))?;
-
             let default_cfg = default_h3_config_for_trunk(trunk);
             let cfg = model_cfg.unwrap_or(&default_cfg);
-            resolved_adaln_tables = parse_pdd8_adaln_tables_from_safetensors(
-                bytes,
+            pdd8_meta = apply_pdd8_turbo_bytes_to_stack(
                 trunk,
-                overlay.adaln_layout.clone(),
                 cfg,
+                bytes,
+                adaln_layout.or(ck_layout),
+                &mut stack,
+                &mut applied_names,
             )?;
-
-            let digest = hex_digest(bytes);
-            applied_names.push(overlay.lora.name.clone());
-            overlay.lora.name = format!("{}:{digest}", overlay.lora.name);
-            pdd8_heads = Some(Arc::new(overlay.heads.clone()));
-            resolved_adaln_layout = Some(overlay.adaln_layout.clone());
-            pdd8_manifest_sha256 = Some(format!("sha256:{digest}"));
-            stack = overlay.compose_with_stack(&stack);
         }
     }
 
@@ -675,10 +702,10 @@ pub(crate) fn build_h3_adapter_stack_for_trunk(
     Ok(BuiltH3Adapters {
         stack,
         lora_set,
-        pdd8_heads,
-        adaln_layout: resolved_adaln_layout,
-        adaln_tables: resolved_adaln_tables,
-        pdd8_manifest_sha256,
+        pdd8_heads: pdd8_meta.heads,
+        adaln_layout: pdd8_meta.adaln_layout,
+        adaln_tables: pdd8_meta.adaln_tables,
+        pdd8_manifest_sha256: pdd8_meta.manifest_sha256,
         applied_names,
     })
 }
@@ -776,15 +803,7 @@ pub(crate) fn mount_h3_video_slots(
             .map_err(|e| ModelError::Weights(format!("missing `audio_vae` component: {e}")))?;
     }
 
-    let comp = primary_ck
-        .component(trunk_name)
-        .map_err(|e| ModelError::Weights(e.to_string()))?;
-    let mut cfg = MinimaxH3Config::from_component(comp)
-        .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-    if let Some(needs) = h3_trunk_need_set(primary_ck, trunk_name)? {
-        prefetch_checkpoint_needs(primary_ck, &needs)?;
-        cfg.modulation = MinimaxH3Modulation::AdalnPruned;
-    }
+    let cfg = load_h3_trunk_config(primary_ck, trunk_name, true)?;
 
     // Mount DiT + Video VAE encoder/decoder + optional Audio VAE + optional LatentResizer3D
     // onto ONE unified `CheckpointWeightStore`!
@@ -976,43 +995,23 @@ pub(crate) fn resolve_h3_request_adapters(
                 return Ok(None);
             }
 
-            let comp = primary_ck
-                .component(trunk_name)
-                .map_err(|e| ModelError::Weights(e.to_string()))?;
-            let mut cfg = MinimaxH3Config::from_component(comp)
-                .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-            if h3_trunk_need_set(primary_ck, trunk_name)?.is_some() {
-                cfg.modulation = MinimaxH3Modulation::AdalnPruned;
-            }
-            let (extracted_pdd8_bytes, extracted_adaln_layout) = if req.turbo
-                && checkpoints.pdd8_overlay_bytes.is_none()
-                && let Some(ref pdd8_ck) = checkpoints.pdd8_checkpoint
-            {
-                let (bytes, layout) = extract_pdd8_component_safetensors(pdd8_ck, effective_trunk)?;
-                (Some(bytes), layout)
-            } else {
-                (None, None)
-            };
-            let effective_pdd8_bytes = checkpoints
-                .pdd8_overlay_bytes
-                .as_deref()
-                .or(extracted_pdd8_bytes.as_deref());
+            let cfg = load_h3_trunk_config(primary_ck, trunk_name, false)?;
             let mut built = build_h3_adapter_stack_for_trunk(
                 req,
                 effective_trunk,
                 Some(&cfg),
-                effective_pdd8_bytes,
+                checkpoints.pdd8_overlay_bytes.as_deref(),
+                checkpoints.pdd8_checkpoint.as_deref(),
                 None,
-                extracted_adaln_layout,
                 plate,
             )?;
-            if !req.turbo && built.adaln_tables.is_none() {
-                built.adaln_tables =
-                    load_base_adaln_tables_from_checkpoint(primary_ck, trunk_name, &cfg)?;
-            } else if req.turbo && built.adaln_tables.is_none() {
-                built.adaln_tables =
-                    load_side_file_adaln_tables(primary_ck, trunk_name, "turbo", &cfg)?;
-            }
+            built.adaln_tables = resolve_fallback_adaln_tables(
+                primary_ck,
+                trunk_name,
+                &cfg,
+                req.turbo,
+                built.adaln_tables,
+            )?;
             if let Some(ref set) = built.lora_set
                 && set.has_dora()
             {
@@ -1066,22 +1065,10 @@ pub(crate) fn resolve_h3_request_adapters(
                 return Ok(None);
             }
 
-            let comp = primary_ck
-                .component(trunk_name)
-                .map_err(|e| ModelError::Weights(e.to_string()))?;
-            let mut cfg = MinimaxH3Config::from_component(comp)
-                .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-            if h3_trunk_need_set(primary_ck, trunk_name)?.is_some() {
-                cfg.modulation = MinimaxH3Modulation::AdalnPruned;
-            }
+            let cfg = load_h3_trunk_config(primary_ck, trunk_name, false)?;
             let mut stack = H3AdapterStack::new();
             let mut applied_names = Vec::new();
-            let mut pdd8_heads = None;
-            let mut adaln_layout = None;
-            let mut adaln_tables = None;
-            let mut pdd8_manifest_sha256 = None;
-
-            if orbit_req.turbo {
+            let mut pdd8_meta = if orbit_req.turbo {
                 let pdd8_ck = checkpoints.pdd8_checkpoint.as_ref().ok_or_else(|| {
                     ModelError::InvalidInput(
                         "minimax-h3 turbo mode requires a bound turbo_lora / PDD-8 overlay".into(),
@@ -1089,44 +1076,24 @@ pub(crate) fn resolve_h3_request_adapters(
                 })?;
                 let (bytes, ck_layout) =
                     extract_pdd8_component_safetensors(pdd8_ck, effective_trunk)?;
-                let layout = match ck_layout {
-                    Some(l) => l,
-                    None => {
-                        let sched = crate::pdd::Pdd8Schedule::canonical()
-                            .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-                        sched
-                            .default_table_layout(false, true)
-                            .map_err(|e| ModelError::InvalidInput(e.to_string()))?
-                    }
-                };
-                let mut overlay = Pdd8TurboOverlay::from_safetensors_bytes(
+                apply_pdd8_turbo_bytes_to_stack(
                     effective_trunk,
-                    &bytes,
-                    layout,
-                    1.0,
-                )
-                .map_err(|e| ModelError::InvalidInput(format!("invalid PDD-8 Turbo overlay: {e}")))?;
-                adaln_tables = parse_pdd8_adaln_tables_from_safetensors(
-                    &bytes,
-                    effective_trunk,
-                    overlay.adaln_layout.clone(),
                     &cfg,
-                )?;
-                let digest = hex_digest(&bytes);
-                applied_names.push(overlay.lora.name.clone());
-                overlay.lora.name = format!("{}:{digest}", overlay.lora.name);
-                pdd8_heads = Some(Arc::new(overlay.heads.clone()));
-                adaln_layout = Some(overlay.adaln_layout.clone());
-                pdd8_manifest_sha256 = Some(format!("sha256:{digest}"));
-                stack = overlay.compose_with_stack(&stack);
-            }
-            if !orbit_req.turbo && adaln_tables.is_none() {
-                adaln_tables =
-                    load_base_adaln_tables_from_checkpoint(primary_ck, trunk_name, &cfg)?;
-            } else if orbit_req.turbo && adaln_tables.is_none() {
-                adaln_tables =
-                    load_side_file_adaln_tables(primary_ck, trunk_name, "turbo", &cfg)?;
-            }
+                    &bytes,
+                    ck_layout,
+                    &mut stack,
+                    &mut applied_names,
+                )?
+            } else {
+                LoadedPdd8OverlayMeta::default()
+            };
+            pdd8_meta.adaln_tables = resolve_fallback_adaln_tables(
+                primary_ck,
+                trunk_name,
+                &cfg,
+                orbit_req.turbo,
+                pdd8_meta.adaln_tables,
+            )?;
 
             let mut loaded_orb = load_orb360_lora_from_checkpoint(&orb_ck)?;
             applied_names.push(loaded_orb.name.clone());
@@ -1144,10 +1111,10 @@ pub(crate) fn resolve_h3_request_adapters(
             resources.insert(
                 H3_ADAPTER_BUNDLE_RESOURCE_KEY.to_owned(),
                 Arc::new(H3RequestAdapterBundle {
-                    pdd8_heads,
-                    adaln_layout,
-                    adaln_tables,
-                    pdd8_manifest_sha256,
+                    pdd8_heads: pdd8_meta.heads,
+                    adaln_layout: pdd8_meta.adaln_layout,
+                    adaln_tables: pdd8_meta.adaln_tables,
+                    pdd8_manifest_sha256: pdd8_meta.manifest_sha256,
                     applied_names,
                     plate_adapter_receipt: None,
                 }),
@@ -1188,14 +1155,7 @@ pub(crate) fn resolve_h3_request_adapters(
                 return Ok(None);
             }
 
-            let comp = primary_ck
-                .component(trunk_name)
-                .map_err(|e| ModelError::Weights(e.to_string()))?;
-            let mut cfg = MinimaxH3Config::from_component(comp)
-                .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-            if h3_trunk_need_set(primary_ck, trunk_name)?.is_some() {
-                cfg.modulation = MinimaxH3Modulation::AdalnPruned;
-            }
+            let cfg = load_h3_trunk_config(primary_ck, trunk_name, false)?;
             let mut prebuilt_overlay = if let Some(ref reg_ck) = checkpoints.regenerate_lora {
                 let fallback_plan = Regenerate2kPlan::build(
                     2,
@@ -1455,30 +1415,65 @@ struct H3BroadcastMeta {
     schedule: H3DualSchedule,
 }
 
+fn split_plan_arrays(
+    plan: &Ref2VaPackedPlan,
+) -> (Ref2VaPackedPlan, Vec<f32>, Vec<f32>, Vec<f64>) {
+    let mut plan_hdr = plan.clone();
+    let v_lat = std::mem::take(&mut plan_hdr.video_latents);
+    let a_lat = std::mem::take(&mut plan_hdr.audio_latents);
+    let pos_ids = std::mem::take(&mut plan_hdr.position_ids);
+    let mut pos_flat = Vec::with_capacity(pos_ids.len() * 3);
+    for p in &pos_ids {
+        pos_flat.extend_from_slice(p);
+    }
+    (plan_hdr, v_lat, a_lat, pos_flat)
+}
+
+fn push_plan_arrays(
+    w: &mut BinaryPacketWriter,
+    v_lat: &[f32],
+    a_lat: &[f32],
+    pos_flat: &[f64],
+    hidden_states_bf16: &[u8],
+) {
+    w.push_f32_slice(v_lat);
+    w.push_f32_slice(a_lat);
+    w.push_f64_slice(pos_flat);
+    w.push_bytes(hidden_states_bf16);
+}
+
+fn read_plan_arrays(
+    plan_hdr: &mut Ref2VaPackedPlan,
+    r: &mut BinaryPacketReader<'_>,
+) -> ModelResult<Vec<u8>> {
+    plan_hdr.video_latents = r.next_f32_vec()?;
+    plan_hdr.audio_latents = r.next_f32_vec()?;
+    let pos_flat = r.next_f64_vec()?;
+    if !pos_flat.len().is_multiple_of(3) {
+        return Err(ModelError::Execution(
+            "H3 broadcast position_ids length not multiple of 3".into(),
+        ));
+    }
+    plan_hdr.position_ids = pos_flat
+        .chunks_exact(3)
+        .map(|c| [c[0], c[1], c[2]])
+        .collect();
+    Ok(r.next_bytes()?.to_vec())
+}
+
 fn pack_h3_broadcast_packet(
     plan: &Ref2VaPackedPlan,
     clip_rows: &ClipRows,
     schedule: &H3DualSchedule,
     hidden_states_bf16: &[u8],
 ) -> ModelResult<Vec<u8>> {
-    let mut plan_hdr = plan.clone();
-    let v_lat = std::mem::take(&mut plan_hdr.video_latents);
-    let a_lat = std::mem::take(&mut plan_hdr.audio_latents);
-    let pos_ids = std::mem::take(&mut plan_hdr.position_ids);
-    let meta = H3BroadcastMeta {
+    let (plan_hdr, v_lat, a_lat, pos_flat) = split_plan_arrays(plan);
+    let mut w = BinaryPacketWriter::new(&H3BroadcastMeta {
         plan_hdr,
         clip_rows: clip_rows.clone(),
         schedule: schedule.clone(),
-    };
-    let mut w = BinaryPacketWriter::new(&meta)?;
-    w.push_f32_slice(&v_lat);
-    w.push_f32_slice(&a_lat);
-    let mut pos_flat = Vec::with_capacity(pos_ids.len() * 3);
-    for p in &pos_ids {
-        pos_flat.extend_from_slice(p);
-    }
-    w.push_f64_slice(&pos_flat);
-    w.push_bytes(hidden_states_bf16);
+    })?;
+    push_plan_arrays(&mut w, &v_lat, &a_lat, &pos_flat, hidden_states_bf16);
     Ok(w.finish())
 }
 
@@ -1486,19 +1481,7 @@ fn unpack_h3_broadcast_packet(
     raw: &[u8],
 ) -> ModelResult<(Ref2VaPackedPlan, ClipRows, H3DualSchedule, Vec<u8>)> {
     let (mut meta, mut r) = BinaryPacketReader::open::<H3BroadcastMeta>(raw)?;
-    meta.plan_hdr.video_latents = r.next_f32_vec()?;
-    meta.plan_hdr.audio_latents = r.next_f32_vec()?;
-    let pos_flat = r.next_f64_vec()?;
-    if !pos_flat.len().is_multiple_of(3) {
-        return Err(ModelError::Execution(
-            "H3 broadcast position_ids length not multiple of 3".into(),
-        ));
-    }
-    meta.plan_hdr.position_ids = pos_flat
-        .chunks_exact(3)
-        .map(|c| [c[0], c[1], c[2]])
-        .collect();
-    let hidden_states_bf16 = r.next_bytes()?.to_vec();
+    let hidden_states_bf16 = read_plan_arrays(&mut meta.plan_hdr, &mut r)?;
     r.finish()?;
     Ok((meta.plan_hdr, meta.clip_rows, meta.schedule, hidden_states_bf16))
 }
@@ -1526,8 +1509,7 @@ enum H3UpscaleBroadcastPacket {
 }
 
 fn pack_h3_upscale_done_packet() -> ModelResult<Vec<u8>> {
-    let w = BinaryPacketWriter::new(&H3UpscaleBroadcastMeta::Done)?;
-    Ok(w.finish())
+    Ok(BinaryPacketWriter::new(&H3UpscaleBroadcastMeta::Done)?.finish())
 }
 
 fn pack_h3_upscale_denoise_packet(
@@ -1537,25 +1519,14 @@ fn pack_h3_upscale_denoise_packet(
     hidden_states_bf16: &[u8],
     outer_step: Option<(usize, usize)>,
 ) -> ModelResult<Vec<u8>> {
-    let mut plan_hdr = plan.clone();
-    let v_lat = std::mem::take(&mut plan_hdr.video_latents);
-    let a_lat = std::mem::take(&mut plan_hdr.audio_latents);
-    let pos_ids = std::mem::take(&mut plan_hdr.position_ids);
-    let meta = H3UpscaleBroadcastMeta::DenoisePass {
+    let (plan_hdr, v_lat, a_lat, pos_flat) = split_plan_arrays(plan);
+    let mut w = BinaryPacketWriter::new(&H3UpscaleBroadcastMeta::DenoisePass {
         plan_hdr,
         schedule: schedule.clone(),
         adaln_layout: adaln_layout.clone(),
         outer_step,
-    };
-    let mut w = BinaryPacketWriter::new(&meta)?;
-    w.push_f32_slice(&v_lat);
-    w.push_f32_slice(&a_lat);
-    let mut pos_flat = Vec::with_capacity(pos_ids.len() * 3);
-    for p in &pos_ids {
-        pos_flat.extend_from_slice(p);
-    }
-    w.push_f64_slice(&pos_flat);
-    w.push_bytes(hidden_states_bf16);
+    })?;
+    push_plan_arrays(&mut w, &v_lat, &a_lat, &pos_flat, hidden_states_bf16);
     Ok(w.finish())
 }
 
@@ -1572,19 +1543,7 @@ fn unpack_h3_upscale_broadcast_packet(raw: &[u8]) -> ModelResult<H3UpscaleBroadc
             adaln_layout,
             outer_step,
         } => {
-            plan_hdr.video_latents = r.next_f32_vec()?;
-            plan_hdr.audio_latents = r.next_f32_vec()?;
-            let pos_flat = r.next_f64_vec()?;
-            if !pos_flat.len().is_multiple_of(3) {
-                return Err(ModelError::Execution(
-                    "H3 upscale broadcast position_ids length not multiple of 3".into(),
-                ));
-            }
-            plan_hdr.position_ids = pos_flat
-                .chunks_exact(3)
-                .map(|c| [c[0], c[1], c[2]])
-                .collect();
-            let hidden_states_bf16 = r.next_bytes()?.to_vec();
+            let hidden_states_bf16 = read_plan_arrays(&mut plan_hdr, &mut r)?;
             r.finish()?;
             Ok(H3UpscaleBroadcastPacket::DenoisePass {
                 plan: plan_hdr,
@@ -1748,8 +1707,23 @@ fn resolve_reference_image_grid(raw_w: u32, raw_h: u32, short_edge: u32) -> Resu
     }
 }
 
-fn reference_image_vision_tokens(w: u32, h: u32) -> usize {
+fn qwen3_vl_span_tokens(media_info: &strassen::author::MediaInfo) -> Option<usize> {
     let cfg = qwen_lm::qwen3_vl::Qwen3VlVisionConfig::default_layout_config();
+    qwen_lm::qwen3_vl::vl_layout_with_config(&cfg, media_info)
+        .ok()
+        .map(|layout| {
+            layout
+                .pieces
+                .iter()
+                .map(|p| match p {
+                    strassen::author::MediaPiece::Span { rows, .. } => *rows as usize,
+                    strassen::author::MediaPiece::Delimiter(_) => 0,
+                })
+                .sum()
+        })
+}
+
+fn reference_image_vision_tokens(w: u32, h: u32) -> usize {
     let media_info = strassen::author::MediaInfo {
         kind: strassen::author::MediaKind::Image,
         width: w,
@@ -1762,27 +1736,11 @@ fn reference_image_vision_tokens(w: u32, h: u32) -> usize {
         sample_rate: 0,
         channels: 3,
     };
-    qwen_lm::qwen3_vl::vl_layout_with_config(&cfg, &media_info)
-        .map(|layout| {
-            layout
-                .pieces
-                .iter()
-                .map(|p| match p {
-                    strassen::author::MediaPiece::Span { rows, .. } => *rows as usize,
-                    strassen::author::MediaPiece::Delimiter(_) => 0,
-                })
-                .sum()
-        })
-        .unwrap_or_else(|_| ((w as usize) * (h as usize)) / (16 * 16 * 2 * 2))
+    qwen3_vl_span_tokens(&media_info)
+        .unwrap_or_else(|| ((w as usize) * (h as usize)) / (16 * 16 * 2 * 2))
 }
 
-fn reference_video_vision_tokens(
-    w: u32,
-    h: u32,
-    num_frames: usize,
-    source_fps: f64,
-) -> usize {
-    let cfg = qwen_lm::qwen3_vl::Qwen3VlVisionConfig::default_layout_config();
+fn reference_video_vision_tokens(w: u32, h: u32, num_frames: usize, source_fps: f64) -> usize {
     let media_info = strassen::author::MediaInfo {
         kind: strassen::author::MediaKind::Video,
         width: w,
@@ -1795,21 +1753,10 @@ fn reference_video_vision_tokens(
         sample_rate: 0,
         channels: 3,
     };
-    qwen_lm::qwen3_vl::vl_layout_with_config(&cfg, &media_info)
-        .map(|layout| {
-            layout
-                .pieces
-                .iter()
-                .map(|p| match p {
-                    strassen::author::MediaPiece::Span { rows, .. } => *rows as usize,
-                    strassen::author::MediaPiece::Delimiter(_) => 0,
-                })
-                .sum()
-        })
-        .unwrap_or_else(|_| {
-            let pair_count = num_frames.div_ceil(12).max(1).div_ceil(2);
-            pair_count * reference_image_vision_tokens(w, h)
-        })
+    qwen3_vl_span_tokens(&media_info).unwrap_or_else(|| {
+        let pair_count = num_frames.div_ceil(12).max(1).div_ceil(2);
+        pair_count * reference_image_vision_tokens(w, h)
+    })
 }
 
 fn resolve_reference_image_short_edge(
@@ -1869,42 +1816,6 @@ fn resolve_video_source_grid(
     }
 }
 
-fn resample_indices_to_24fps(num_frames: usize, src_fps: f64) -> Vec<usize> {
-    let target_fps = f64::from(H3_FPS);
-    if num_frames <= 1
-        || !src_fps.is_finite()
-        || src_fps <= 0.0
-        || (src_fps - target_fps).abs() <= 0.05
-    {
-        return (0..num_frames).collect();
-    }
-    let target_frames = ((num_frames as f64) / src_fps * target_fps).round().max(1.0) as usize;
-    (0..target_frames)
-        .map(|t| (((t as f64) * src_fps / target_fps).round() as usize).min(num_frames - 1))
-        .collect()
-}
-
-fn extract_context_audio_window_1s(
-    left: &[f32],
-    right: &[f32],
-    start_sample: isize,
-) -> (Vec<f32>, Vec<f32>) {
-    let win_len = H3_AUDIO_SAMPLING_RATE as usize;
-    let src_len = left.len().min(right.len()) as isize;
-    let mut out_l = vec![0.0f32; win_len];
-    let mut out_r = vec![0.0f32; win_len];
-    let copy_lo = start_sample.max(0);
-    let copy_hi = (start_sample + win_len as isize).min(src_len);
-    if copy_hi > copy_lo {
-        let dst_off = (copy_lo - start_sample) as usize;
-        let count = (copy_hi - copy_lo) as usize;
-        let src_lo = copy_lo as usize;
-        out_l[dst_off..dst_off + count].copy_from_slice(&left[src_lo..src_lo + count]);
-        out_r[dst_off..dst_off + count].copy_from_slice(&right[src_lo..src_lo + count]);
-    }
-    (out_l, out_r)
-}
-
 fn fit_video_frames_rgb8_resampled(
     raw_frames: &[u8],
     num_frames: usize,
@@ -1952,23 +1863,6 @@ fn fit_video_frames_rgb8_resampled(
     Ok(resized)
 }
 
-fn trim_audio_to_24fps_frames(
-    audio: Option<(Vec<f32>, Vec<f32>)>,
-    num_frames_24fps: usize,
-) -> Option<(Vec<f32>, Vec<f32>)> {
-    let (mut left, mut right) = audio?;
-    let max_samples = (((num_frames_24fps as f64) / f64::from(H3_FPS))
-        * f64::from(H3_AUDIO_SAMPLING_RATE))
-    .round() as usize;
-    let keep = left.len().min(right.len()).min(max_samples);
-    if keep == 0 {
-        return None;
-    }
-    left.truncate(keep);
-    right.truncate(keep);
-    Some((left, right))
-}
-
 pub(crate) fn decode_video_source(
     src: &MediaSource,
     target_width: u32,
@@ -1977,6 +1871,7 @@ pub(crate) fn decode_video_source(
     include_audio: bool,
     max_frames_24fps: Option<usize>,
 ) -> Result<DecodedRefMedia> {
+    let target_fps = f64::from(H3_FPS);
     match src {
         MediaSource::InlineVideo {
             width,
@@ -1988,7 +1883,7 @@ pub(crate) fn decode_video_source(
         } => {
             let (dst_w, dst_h) =
                 resolve_video_source_grid(*width, *height, target_width, target_height, is_guide)?;
-            let mut indices = resample_indices_to_24fps(*num_frames, *fps);
+            let mut indices = resample_frame_indices(*num_frames, *fps, target_fps);
             if let Some(max_f) = max_frames_24fps {
                 indices.truncate(max_f);
             }
@@ -2002,7 +1897,12 @@ pub(crate) fn decode_video_source(
                 is_guide,
             )?;
             let trimmed_audio = if include_audio {
-                trim_audio_to_24fps_frames(audio_stereo.clone(), resampled_frames)
+                trim_stereo_audio_to_frames(
+                    audio_stereo.clone(),
+                    resampled_frames,
+                    target_fps,
+                    H3_AUDIO_SAMPLING_RATE,
+                )
             } else {
                 None
             };
@@ -2011,7 +1911,7 @@ pub(crate) fn decode_video_source(
                 width: dst_w,
                 height: dst_h,
                 num_frames: resampled_frames,
-                fps: f64::from(H3_FPS),
+                fps: target_fps,
                 rgb_frames: resized,
                 audio_stereo: trimmed_audio,
             })
@@ -2027,12 +1927,11 @@ pub(crate) fn decode_video_source(
             let max_src_frames = max_frames_24fps.map(|max_f| {
                 if !src_fps.is_finite()
                     || src_fps <= 0.0
-                    || (src_fps - f64::from(H3_FPS)).abs() <= 0.05
+                    || (src_fps - target_fps).abs() <= 0.05
                 {
                     max_f
                 } else {
-                    (((max_f as f64) * src_fps / f64::from(H3_FPS)).ceil() as usize)
-                        .saturating_add(2)
+                    (((max_f as f64) * src_fps / target_fps).ceil() as usize).saturating_add(2)
                 }
             });
             let decoded = Mp4Reader::read_video_frames_rgb8(path, 0, max_src_frames).map_err(
@@ -2050,7 +1949,7 @@ pub(crate) fn decode_video_source(
                 target_height,
                 is_guide,
             )?;
-            let mut indices = resample_indices_to_24fps(decoded.frame_count, src_fps);
+            let mut indices = resample_frame_indices(decoded.frame_count, src_fps, target_fps);
             if let Some(max_f) = max_frames_24fps {
                 indices.truncate(max_f);
             }
@@ -2064,8 +1963,8 @@ pub(crate) fn decode_video_source(
                 is_guide,
             )?;
             let audio_stereo = if include_audio && probe.has_audio {
-                let audio_dur = max_frames_24fps
-                    .map(|_| ((resampled_frames as f64) / f64::from(H3_FPS)) + 0.1);
+                let audio_dur =
+                    max_frames_24fps.map(|_| ((resampled_frames as f64) / target_fps) + 0.1);
                 let aud = Mp4Reader::read_audio_stereo_f32(
                     path,
                     H3_AUDIO_SAMPLING_RATE,
@@ -2073,7 +1972,12 @@ pub(crate) fn decode_video_source(
                     audio_dur,
                 )
                 .map_err(|e| Error::Config(format!("Mp4Reader audio decode failed: {e}")))?;
-                trim_audio_to_24fps_frames(Some((aud.left, aud.right)), resampled_frames)
+                trim_stereo_audio_to_frames(
+                    Some((aud.left, aud.right)),
+                    resampled_frames,
+                    target_fps,
+                    H3_AUDIO_SAMPLING_RATE,
+                )
             } else {
                 None
             };
@@ -2082,7 +1986,7 @@ pub(crate) fn decode_video_source(
                 width: dst_w,
                 height: dst_h,
                 num_frames: resampled_frames,
-                fps: f64::from(H3_FPS),
+                fps: target_fps,
                 rgb_frames: resized,
                 audio_stereo,
             })
@@ -2099,19 +2003,8 @@ fn decode_audio_source(src: &MediaSource) -> Result<(Vec<f32>, Vec<f32>)> {
         MediaSource::Ref { field, value } => Err(Error::Config(format!(
             "input_not_staged: field `{field}` reference `{value}` was not staged"
         ))),
-        MediaSource::Staged(path) => {
-            let raw = fs::read(path).map_err(|e| {
-                Error::Config(format!("failed to read audio file {}: {e}", path.display()))
-            })?;
-            if let Some(wav) = try_decode_wav_stereo_f32(&raw) {
-                return Ok(wav);
-            }
-            let aud = Mp4Reader::read_audio_stereo_f32(path, H3_AUDIO_SAMPLING_RATE, None, None)
-                .map_err(|e| {
-                    Error::Config(format!("audio decode {} failed: {e}", path.display()))
-                })?;
-            Ok((aud.left, aud.right))
-        }
+        MediaSource::Staged(path) => decode_audio_file_stereo_f32(path, H3_AUDIO_SAMPLING_RATE)
+            .map_err(|e| Error::Config(e.to_string())),
         _ => Err(Error::Config(
             "audio reference must be an audio file path or inline stereo PCM".into(),
         )),
@@ -2466,41 +2359,6 @@ async fn decode_audio_stereo_on_request(
     ))
 }
 
-/// Shared single-retry driver for streaming tiled H3 video decode (sync wrapper for unit tests):
-/// - Never retries on cancellation (`AuthorError::Cancelled` or `is_cancelled(&env)`).
-/// - On typed VRAM OOM (`err.is_oom()`), runs `on_oom_drain_and_relieve`, resets caller state
-///   via `on_reset`, aborts & restarts `Mp4StreamWriter` from frame 0, and retries at most once.
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-fn retry_streaming_decode_on_typed_oom<E, S, T>(
-    env: &mut E,
-    is_cancelled: impl Fn(&E) -> bool,
-    mp4_cfg: &Mp4StreamWriterConfig,
-    mp4_writer_slot: &mut Option<Mp4StreamWriter>,
-    state: &mut S,
-    mut on_reset: impl FnMut(&mut S),
-    mut on_oom_drain_and_relieve: impl FnMut(&mut E, &AuthorError),
-    mut attempt: impl FnMut(&mut E, bool, &mut Option<Mp4StreamWriter>, &mut S) -> AuthorResult<T>,
-) -> AuthorResult<T> {
-    match attempt(env, false, mp4_writer_slot, state) {
-        Ok(v) => Ok(v),
-        Err(AuthorError::Cancelled) => Err(AuthorError::Cancelled),
-        Err(ref err) if err.is_oom() && !is_cancelled(env) => {
-            on_oom_drain_and_relieve(env, err);
-            on_reset(state);
-            drop(mp4_writer_slot.take());
-            *mp4_writer_slot = Some(Mp4StreamWriter::start(mp4_cfg.clone()).map_err(|e| {
-                AuthorError::InvalidOp {
-                    op: "Mp4StreamWriter::start".into(),
-                    detail: format!("retry failed: {e}"),
-                }
-            })?);
-            attempt(env, true, mp4_writer_slot, state)
-        }
-        Err(other) => Err(other),
-    }
-}
-
 /// Stream-decode normalized video latents on ONE unified [`Request<'_>`] with canonical
 /// `256×256` tiling, preserving pinned DiT weights whenever VRAM headroom permits (e.g. 32 GB
 /// RTX 5090), and automatically relieving VRAM + restarting `Mp4StreamWriter` on typed VRAM OOM.
@@ -2577,16 +2435,9 @@ async fn decode_h3_video_with_canonical_tiling_and_oom_retry_on_request<S>(
                 plan = ?plan,
                 "H3ViTDecoder hit VRAM OOM; relieving VRAM aggressively and retrying canonical tiled decode"
             );
-            req.relieve_vram_for_decode(min_tiled_bytes, true);
-            let retry_free = req.free_vram_bytes();
             on_reset(state);
-            drop(mp4_writer_slot.take());
-            *mp4_writer_slot = Some(Mp4StreamWriter::start(mp4_cfg.clone()).map_err(|e| {
-                AuthorError::InvalidOp {
-                    op: "Mp4StreamWriter::start".into(),
-                    detail: format!("retry failed: {e}"),
-                }
-            })?);
+            let retry_free =
+                recover_streaming_mp4_writer_on_oom(req, min_tiled_bytes, mp4_cfg, mp4_writer_slot)?;
             decode_h3_vit_video_streaming_rgb8(
                 req,
                 VAE_DECODER_SLOT,
@@ -2664,44 +2515,6 @@ impl MinimaxH3ExecOutput {
             upscale_strength: None,
             follower_completed: true,
         }
-    }
-}
-
-fn check_mux(
-    summary: &strassen_media::mux::Mp4WriteSummary,
-    frames: usize,
-    audio: bool,
-) -> AuthorResult<()> {
-    if frames == 0
-        || summary.frames_written != frames
-        || summary.has_audio != audio
-        || (audio && summary.audio_samples_written == 0)
-    {
-        return Err(AuthorError::InvalidOp {
-            op: "check_mux".into(),
-            detail: format!(
-                "incomplete H3 mux: wrote {}/{} frames and {} audio samples (audio expected: {audio})",
-                summary.frames_written, frames, summary.audio_samples_written
-            ),
-        });
-    }
-    Ok(())
-}
-
-fn resolve_work_dir_on_request(req: &Request<'_>) -> AuthorResult<(PathBuf, Option<tempfile::TempDir>)> {
-    if let Some(dir) = req.work_dir() {
-        fs::create_dir_all(&dir).map_err(|e| AuthorError::InvalidOp {
-            op: "resolve_work_dir".into(),
-            detail: e.to_string(),
-        })?;
-        Ok((dir, None))
-    } else {
-        let tmp = tempfile::tempdir().map_err(|e| AuthorError::InvalidOp {
-            op: "resolve_work_dir".into(),
-            detail: e.to_string(),
-        })?;
-        let path = tmp.path().to_path_buf();
-        Ok((path, Some(tmp)))
     }
 }
 
@@ -3095,10 +2908,11 @@ pub async fn execute_minimax_h3_on_request(
                 let end_sample = ((p_end as f64 / f64::from(H3_FPS))
                     * f64::from(H3_AUDIO_SAMPLING_RATE))
                 .round() as isize;
-                extract_context_audio_window_1s(
+                extract_stereo_audio_window(
                     l,
                     r,
                     end_sample - H3_AUDIO_SAMPLING_RATE as isize,
+                    H3_AUDIO_SAMPLING_RATE as usize,
                 )
             });
             (
@@ -3156,10 +2970,11 @@ pub async fn execute_minimax_h3_on_request(
                 let end_sample = ((end as f64 / f64::from(H3_FPS))
                     * f64::from(H3_AUDIO_SAMPLING_RATE))
                 .round() as isize;
-                extract_context_audio_window_1s(
+                extract_stereo_audio_window(
                     l,
                     r,
                     end_sample - H3_AUDIO_SAMPLING_RATE as isize,
+                    H3_AUDIO_SAMPLING_RATE as usize,
                 )
             });
             (
@@ -3210,7 +3025,12 @@ pub async fn execute_minimax_h3_on_request(
                         let start_sample = ((s_start as f64 / f64::from(H3_FPS))
                             * f64::from(H3_AUDIO_SAMPLING_RATE))
                         .round() as isize;
-                        extract_context_audio_window_1s(l, r, start_sample)
+                        extract_stereo_audio_window(
+                            l,
+                            r,
+                            start_sample,
+                            H3_AUDIO_SAMPLING_RATE as usize,
+                        )
                     });
                     (
                         None,
@@ -3340,10 +3160,13 @@ pub async fn execute_minimax_h3_on_request(
     let plate_num_frames = prep_guide.as_ref().map(|g| g.num_frames);
 
     // 4. Finalize uncached visual/audio VAE conditioning encodes on ONE unified Request!
-    let carried_context = if let Some(ctx_v3) = prep_carried_ctx {
-        Some(ctx_v3)
-    } else if let Some(ctx_vid) = prep_carried_vid {
-        let (v_shape, v_lat) = finish_visual_condition_on_request(ctx_vid.visual, &meta, req).await?;
+    async fn finish_context_video_on_request(
+        ctx_vid: PreparedContextVideo,
+        meta: &H3VideoSessionMeta,
+        a_channels: usize,
+        req: &mut Request<'_>,
+    ) -> AuthorResult<AVContext> {
+        let (v_shape, v_lat) = finish_visual_condition_on_request(ctx_vid.visual, meta, req).await?;
         let carried_audio = if let Some((ref l, ref r)) = ctx_vid.audio_pcm {
             let raw = encode_audio_condition_on_request(req, &meta.audio_cfg, l, r).await?;
             let a_data = trim_stereo_audio_latent_ticks(raw, a_channels, AUDIO_TICKS);
@@ -3354,21 +3177,25 @@ pub async fn execute_minimax_h3_on_request(
         } else {
             None
         };
-        Some(
-            AVContext::new(
-                Some(AVContextVideo {
-                    shape: v_shape,
-                    data: v_lat,
-                }),
-                carried_audio,
-                Rational::new(0, 1).expect("0/1 rational"),
-                ctx_vid.provenance,
-            )
-            .map_err(|e| AuthorError::InvalidOp {
-                op: "AVContext::new".into(),
-                detail: format!("build {} AVContext: {e}", ctx_vid.provenance),
-            })?,
+        AVContext::new(
+            Some(AVContextVideo {
+                shape: v_shape,
+                data: v_lat,
+            }),
+            carried_audio,
+            Rational::new(0, 1).expect("0/1 rational"),
+            ctx_vid.provenance,
         )
+        .map_err(|e| AuthorError::InvalidOp {
+            op: "AVContext::new".into(),
+            detail: format!("build {} AVContext: {e}", ctx_vid.provenance),
+        })
+    }
+
+    let carried_context = if let Some(ctx_v3) = prep_carried_ctx {
+        Some(ctx_v3)
+    } else if let Some(ctx_vid) = prep_carried_vid {
+        Some(finish_context_video_on_request(ctx_vid, &meta, a_channels, req).await?)
     } else {
         None
     };
@@ -3376,32 +3203,7 @@ pub async fn execute_minimax_h3_on_request(
     let suffix_context = if let Some(suf_v3) = prep_suffix_ctx {
         Some(suf_v3)
     } else if let Some(suf_vid) = prep_suffix_vid {
-        let (v_shape, v_lat) = finish_visual_condition_on_request(suf_vid.visual, &meta, req).await?;
-        let carried_audio = if let Some((ref l, ref r)) = suf_vid.audio_pcm {
-            let raw = encode_audio_condition_on_request(req, &meta.audio_cfg, l, r).await?;
-            let a_data = trim_stereo_audio_latent_ticks(raw, a_channels, AUDIO_TICKS);
-            Some(AVContextAudio {
-                shape: [a_data.len() / a_channels, a_channels],
-                data: a_data,
-            })
-        } else {
-            None
-        };
-        Some(
-            AVContext::new(
-                Some(AVContextVideo {
-                    shape: v_shape,
-                    data: v_lat,
-                }),
-                carried_audio,
-                Rational::new(0, 1).expect("0/1 rational"),
-                suf_vid.provenance,
-            )
-            .map_err(|e| AuthorError::InvalidOp {
-                op: "AVContext::new".into(),
-                detail: format!("build {} AVContext: {e}", suf_vid.provenance),
-            })?,
-        )
+        Some(finish_context_video_on_request(suf_vid, &meta, a_channels, req).await?)
     } else {
         None
     };
@@ -3651,15 +3453,7 @@ pub async fn execute_minimax_h3_on_request(
     req.stage("denoising");
     let attn_policy = eff_req.resolve_attention_policy(req.sm_arch())?;
     if is_distributed {
-        let hs_host = req.readback(&encoded_hidden).await?;
-        let hs_bf16 = if hs_host.dtype() == DType::Bf16 {
-            hs_host.bytes().to_vec()
-        } else {
-            let f32s = hs_host.to_f32()?;
-            HostTensor::from_f32_as(&f32s, hs_host.shape().to_vec(), DType::Bf16)?
-                .bytes()
-                .to_vec()
-        };
+        let hs_bf16 = readback_tensor_bf16_bytes(req, &encoded_hidden).await?;
         let pkt = pack_h3_broadcast_packet(&plan, &clip_rows, &schedule, &hs_bf16).map_err(
             |e| AuthorError::InvalidOp {
                 op: "pack_h3_broadcast_packet".into(),
@@ -3929,7 +3723,7 @@ pub async fn execute_minimax_h3_on_request(
         op: "Mp4StreamWriter::finish".into(),
         detail: e.to_string(),
     })?;
-    check_mux(&summary, delivered_video_frames as usize, true)?;
+    verify_mp4_mux_summary(&summary, delivered_video_frames as usize, true, "check_mux")?;
 
     let (final_mp4_path, final_out_num_frames) = if let Some(ref retake) = eff_req.retake
         && let Some(MediaSource::Staged(ref src_video)) = retake.source_video
@@ -4208,35 +4002,6 @@ pub fn resolve_upscale_draft_hw(
     (dh, dw)
 }
 
-fn center_crop_rgb8_frames(
-    src: &[u8],
-    num_frames: usize,
-    src_w: usize,
-    src_h: usize,
-    dst_w: usize,
-    dst_h: usize,
-) -> Vec<u8> {
-    if src_w == dst_w && src_h == dst_h {
-        let keep = num_frames * dst_w * dst_h * 3;
-        return src[..keep.min(src.len())].to_vec();
-    }
-    let top = src_h.saturating_sub(dst_h) / 2;
-    let left = src_w.saturating_sub(dst_w) / 2;
-    let src_frame_bytes = src_w * src_h * 3;
-    let mut out = Vec::with_capacity(num_frames * dst_w * dst_h * 3);
-    for f in 0..num_frames {
-        let f_base = f * src_frame_bytes;
-        if f_base + src_frame_bytes > src.len() {
-            break;
-        }
-        for y in 0..dst_h {
-            let row_start = f_base + ((top + y) * src_w + left) * 3;
-            out.extend_from_slice(&src[row_start..row_start + dst_w * 3]);
-        }
-    }
-    out
-}
-
 fn pixel_frames_for_latent_frames(latent_frames: usize) -> u32 {
     if latent_frames <= 2 {
         return 5;
@@ -4324,71 +4089,8 @@ fn load_upscale_input_latents(
     bytes: &[u8],
     expected_channels: usize,
 ) -> Result<([usize; 5], Vec<f32>, Option<String>)> {
-    if bytes.len() < 8 {
-        return Err(Error::Config(
-            "minimax-h3/upscale latents safetensors buffer too short".into(),
-        ));
-    }
-    let hdr_len = usize::try_from(u64::from_le_bytes(bytes[0..8].try_into().unwrap()))
-        .map_err(|_| Error::Config("latents safetensors header length overflow".into()))?;
-    let data_start = 8usize
-        .checked_add(hdr_len)
-        .ok_or_else(|| Error::Config("latents safetensors header offset overflow".into()))?;
-    if data_start > bytes.len() {
-        return Err(Error::Config("latents safetensors header exceeds file length".into()));
-    }
-    let hdr: serde_json::Map<String, Value> = serde_json::from_slice(&bytes[8..data_start])
-        .map_err(|e| Error::Config(format!("invalid latents safetensors header: {e}")))?;
-    let text_meta = hdr
-        .get("__metadata__")
-        .and_then(|m| m.get("text"))
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-
-    let entry = hdr
-        .get("latents")
-        .ok_or_else(|| Error::Config("latents safetensors missing `latents` tensor".into()))?;
-    let dtype = entry
-        .get("dtype")
-        .and_then(Value::as_str)
-        .ok_or_else(|| Error::Config("`latents` entry missing dtype".into()))?;
-    let shape_arr = entry
-        .get("shape")
-        .and_then(Value::as_array)
-        .ok_or_else(|| Error::Config("`latents` entry missing shape".into()))?;
-    if shape_arr.len() != 5 {
-        return Err(Error::Config(format!(
-            "expected 5D [1, {expected_channels}, T, H, W] latents, got rank {}",
-            shape_arr.len()
-        )));
-    }
-    let mut shape = [0usize; 5];
-    for (i, v) in shape_arr.iter().enumerate() {
-        shape[i] = v
-            .as_u64()
-            .and_then(|n| usize::try_from(n).ok())
-            .ok_or_else(|| Error::Config("invalid latents shape dimension".into()))?;
-    }
-    if shape[0] != 1 || shape[1] != expected_channels || shape[2] == 0 || shape[3] == 0 || shape[4] == 0 {
-        return Err(Error::Config(format!(
-            "unexpected input latents shape {shape:?} (expected [1, {expected_channels}, T>0, H>0, W>0])"
-        )));
-    }
-    let offsets = entry
-        .get("data_offsets")
-        .and_then(Value::as_array)
-        .filter(|a| a.len() == 2)
-        .ok_or_else(|| Error::Config("`latents` missing data_offsets".into()))?;
-    let s0 = offsets[0].as_u64().unwrap_or(0) as usize;
-    let s1 = offsets[1].as_u64().unwrap_or(0) as usize;
-    let data = &bytes[data_start..];
-    if s0 > s1 || s1 > data.len() {
-        return Err(Error::Config("`latents` data_offsets out of bounds".into()));
-    }
-    let vals = convert_bytes_to_f32(dtype, &data[s0..s1])
-        .map_err(|e| Error::Config(format!("failed to decode `latents` tensor: {e}")))?;
-    Ok((shape, vals, text_meta))
+    load_safetensors_5d_latents_f32(bytes, "latents", expected_channels)
+        .map_err(|e| Error::Config(e.to_string()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4658,7 +4360,7 @@ pub async fn execute_minimax_h3_upscale_on_request(
                 op: "passthrough_finish".into(),
                 detail: e.to_string(),
             })?;
-            check_mux(&summary, src.orig_frames, src.audio_stereo.is_some())?;
+            verify_mp4_mux_summary(&summary, src.orig_frames, src.audio_stereo.is_some(), "check_mux")?;
             fs::read(&passthrough_path).map_err(|e| AuthorError::InvalidOp {
                 op: "read_passthrough".into(),
                 detail: e.to_string(),
@@ -4825,25 +4527,36 @@ pub async fn execute_minimax_h3_upscale_on_request(
 
     let attn_policy = eff_req.resolve_attention_policy(req.sm_arch())?;
     let hs_bf16: Option<Vec<u8>> = if is_distributed {
-        let hs_host = req.readback(&hs_dev).await?;
-        let bytes = if hs_host.dtype() == DType::Bf16 {
-            hs_host.bytes().to_vec()
-        } else {
-            let f32s = hs_host.to_f32()?;
-            HostTensor::from_f32_as(&f32s, hs_host.shape().to_vec(), DType::Bf16)?
-                .bytes()
-                .to_vec()
-        };
-        Some(bytes)
+        Some(readback_tensor_bf16_bytes(req, &hs_dev).await?)
     } else {
         None
     };
-    let video_rows = if plan.windows.len() == 1 {
+    #[allow(clippy::too_many_arguments)]
+    async fn run_upscale_denoise_pass<'r>(
+        req: &mut Request<'r>,
+        meta: &H3VideoSessionMeta,
+        adapters: &H3RequestAdapterBundle,
+        plan: &Regenerate2kPlan,
+        token_tags: &[u8],
+        comp_wh: (u32, u32),
+        win_pix_frames: u32,
+        patch_u32: [u32; 3],
+        patch_dim: usize,
+        a_channels: usize,
+        schedule: &H3DualSchedule,
+        video_latents: Vec<f32>,
+        audio_latents: Vec<f32>,
+        hs_dev: &Tensor<'r>,
+        broadcast_hs_slice: Option<&[u8]>,
+        outer_step: Option<(usize, usize)>,
+        attn_policy: &strassen::adapter::AttentionPolicy,
+        report_steps: bool,
+    ) -> AuthorResult<Vec<f32>> {
         let mut packed_plan = Ref2VaPackedPlan::build(
-            &token_tags,
+            token_tags,
             &[],
-            comp_w,
-            comp_h,
+            comp_wh.0,
+            comp_wh.1,
             win_pix_frames,
             patch_u32,
             patch_dim,
@@ -4853,34 +4566,30 @@ pub async fn execute_minimax_h3_upscale_on_request(
             op: "Ref2VaPackedPlan::build".into(),
             detail: e.to_string(),
         })?;
-        let schedule = H3DualSchedule::regenerate_2k(&plan).map_err(|e| AuthorError::InvalidOp {
-            op: "H3DualSchedule::regenerate_2k".into(),
-            detail: e.to_string(),
-        })?;
-        packed_plan.video_latents = video_rows;
-        packed_plan.audio_latents = silent_audio_rows;
+        packed_plan.video_latents = video_latents;
+        packed_plan.audio_latents = audio_latents;
         packed_plan
-            .build_timestep_plan(&schedule)
+            .build_timestep_plan(schedule)
             .map_err(|e| AuthorError::InvalidOp {
                 op: "build_timestep_plan".into(),
                 detail: e.to_string(),
             })?;
         let adaln_src = resolve_adaln_source_on_request(
             req,
-            &meta,
+            meta,
             adapters.adaln_tables.clone(),
             Some(plan.adaln_layout.clone()),
             &packed_plan,
-            &schedule,
+            schedule,
         )
         .await?;
-        if is_distributed {
+        if let Some(hs_slice) = broadcast_hs_slice {
             let pkt = pack_h3_upscale_denoise_packet(
                 &packed_plan,
-                &schedule,
+                schedule,
                 &plan.adaln_layout,
-                hs_bf16.as_deref().unwrap_or(&[]),
-                None,
+                hs_slice,
+                outer_step,
             )
             .map_err(|e| AuthorError::InvalidOp {
                 op: "pack_h3_upscale_denoise_packet".into(),
@@ -4890,23 +4599,51 @@ pub async fn execute_minimax_h3_upscale_on_request(
         }
         let out = denoise_h3_ref2va_on_request(
             req,
-            cfg,
+            &meta.model_cfg,
             &mut packed_plan,
             None,
-            &schedule,
-            H3TextCondInput::Device(&hs_dev),
+            schedule,
+            H3TextCondInput::Device(hs_dev),
             None,
             &adaln_src,
-            &attn_policy,
+            attn_policy,
             &meta.outlier_key_blocks,
-            true,
+            report_steps,
         )
         .await?
         .ok_or_else(|| AuthorError::InvalidOp {
             op: "regenerate_2k".into(),
             detail: "Regenerate-2K rank 0 denoise returned None".into(),
         })?;
-        out.target_video_f32
+        Ok(out.target_video_f32)
+    }
+
+    let video_rows = if plan.windows.len() == 1 {
+        let schedule = H3DualSchedule::regenerate_2k(&plan).map_err(|e| AuthorError::InvalidOp {
+            op: "H3DualSchedule::regenerate_2k".into(),
+            detail: e.to_string(),
+        })?;
+        run_upscale_denoise_pass(
+            req,
+            &meta,
+            &adapters,
+            &plan,
+            &token_tags,
+            (comp_w, comp_h),
+            win_pix_frames,
+            patch_u32,
+            patch_dim,
+            a_channels,
+            &schedule,
+            video_rows,
+            silent_audio_rows,
+            &hs_dev,
+            is_distributed.then(|| hs_bf16.as_deref().unwrap_or(&[])),
+            None,
+            &attn_policy,
+            true,
+        )
+        .await?
     } else {
         let total_steps = plan.num_steps();
         let mut cur_rows = video_rows;
@@ -4921,80 +4658,40 @@ pub async fn execute_minimax_h3_upscale_on_request(
             })?;
             let mut win_outputs: Vec<Vec<f32>> = Vec::with_capacity(plan.windows.len());
             for (win_idx, win) in plan.windows.iter().enumerate() {
-                let mut packed_plan = Ref2VaPackedPlan::build(
-                    &token_tags,
-                    &[],
-                    comp_w,
-                    comp_h,
-                    win_pix_frames,
-                    patch_u32,
-                    patch_dim,
-                    a_channels,
-                )
-                .map_err(|e| AuthorError::InvalidOp {
-                    op: "Regenerate-2K window plan".into(),
-                    detail: e.to_string(),
-                })?;
                 let row_lo = win.start_frame * frame_stride;
                 let row_hi = (win.start_frame + win.num_frames) * frame_stride;
-                packed_plan.video_latents = cur_rows[row_lo..row_hi].to_vec();
-                packed_plan.audio_latents = silent_audio_rows.clone();
-                packed_plan
-                    .build_timestep_plan(&step_sched)
-                    .map_err(|e| AuthorError::InvalidOp {
-                        op: "window timestep_plan".into(),
-                        detail: e.to_string(),
-                    })?;
-                let adaln_src = resolve_adaln_source_on_request(
-                    req,
-                    &meta,
-                    adapters.adaln_tables.clone(),
-                    Some(plan.adaln_layout.clone()),
-                    &packed_plan,
-                    &step_sched,
-                )
-                .await?;
                 let outer_step =
                     (win_idx + 1 == plan.windows.len()).then_some((step_idx, total_steps));
-                if is_distributed {
-                    let hs_slice = if !sent_hs {
+                let broadcast_hs = is_distributed.then(|| {
+                    if !sent_hs {
                         sent_hs = true;
                         hs_bf16.as_deref().unwrap_or(&[])
                     } else {
                         &[]
-                    };
-                    let pkt = pack_h3_upscale_denoise_packet(
-                        &packed_plan,
-                        &step_sched,
-                        &plan.adaln_layout,
-                        hs_slice,
-                        outer_step,
-                    )
-                    .map_err(|e| AuthorError::InvalidOp {
-                        op: "pack_h3_upscale_denoise_packet".into(),
-                        detail: e.to_string(),
-                    })?;
-                    let _ = req.ulysses_broadcast_bytes(Some(&pkt))?;
-                }
-                let out = denoise_h3_ref2va_on_request(
+                    }
+                });
+                let win_out = run_upscale_denoise_pass(
                     req,
-                    cfg,
-                    &mut packed_plan,
-                    None,
+                    &meta,
+                    &adapters,
+                    &plan,
+                    &token_tags,
+                    (comp_w, comp_h),
+                    win_pix_frames,
+                    patch_u32,
+                    patch_dim,
+                    a_channels,
                     &step_sched,
-                    H3TextCondInput::Device(&hs_dev),
-                    None,
-                    &adaln_src,
+                    cur_rows[row_lo..row_hi].to_vec(),
+                    silent_audio_rows.clone(),
+                    &hs_dev,
+                    broadcast_hs,
+                    outer_step,
                     &attn_policy,
-                    &meta.outlier_key_blocks,
                     false,
                 )
-                .await?
-                .ok_or_else(|| AuthorError::InvalidOp {
-                    op: "regenerate_2k_window".into(),
-                    detail: "Regenerate-2K window rank 0 denoise returned None".into(),
-                })?;
-                win_outputs.push(out.target_video_f32);
+                .await?;
+                win_outputs.push(win_out);
             }
             let win_slices: Vec<&[f32]> = win_outputs.iter().map(Vec::as_slice).collect();
             cur_rows =
@@ -5103,7 +4800,7 @@ pub async fn execute_minimax_h3_upscale_on_request(
         op: "upscale_mp4_finish".into(),
         detail: e.to_string(),
     })?;
-    check_mux(&summary, target_frames, src.audio_stereo.is_some())?;
+    verify_mp4_mux_summary(&summary, target_frames, src.audio_stereo.is_some(), "check_mux")?;
     let mp4_bytes = fs::read(&out_mp4_path).map_err(|e| AuthorError::InvalidOp {
         op: "read_upscale_mp4".into(),
         detail: e.to_string(),
@@ -5356,7 +5053,7 @@ mod tests {
         let frame_bytes = 64 * 64 * 3;
 
         let mut cancelled_flag = false;
-        let frames_out = retry_streaming_decode_on_typed_oom(
+        let frames_out = strassen_model::retry_streaming_mp4_on_typed_oom(
             &mut cancelled_flag,
             |c| *c,
             &mp4_cfg,
@@ -5444,7 +5141,7 @@ mod tests {
             let mut attempts = 0usize;
             let mut resets = 0usize;
             let mut cancelled_flag = false;
-            let res: AuthorResult<usize> = retry_streaming_decode_on_typed_oom(
+            let res: AuthorResult<usize> = strassen_model::retry_streaming_mp4_on_typed_oom(
                 &mut cancelled_flag,
                 |c| *c,
                 &mp4_cfg,

@@ -19,6 +19,7 @@ pub mod family;
 pub mod format;
 pub mod gguf_names;
 pub mod import;
+pub mod migrate_v2;
 pub mod quantize;
 pub mod repack;
 pub mod session;
