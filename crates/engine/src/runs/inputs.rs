@@ -983,7 +983,9 @@ mod tests {
             let entry = api::interface::entrypoint(&iface, function).unwrap();
             let check = |p: &mut Value| validate_and_normalize_request_with_interface(Some(&iface), entry, None, p, &[]);
             assert_eq!(check(&mut json!({"strength": 0.5})).unwrap_err().code, OPTION_RETIRED_CODE, "{package}/{function}");
-            assert!(check(&mut json!({"denoise": 0.5})).unwrap().is_empty(), "{package}/{function}");
+            let mut new = json!({"denoise": 0.5});
+            check(&mut new).unwrap();
+            assert_eq!(new["denoise"], 0.5, "{package}/{function}");
         }
     }
 
