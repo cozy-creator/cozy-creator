@@ -16,6 +16,7 @@ import {
   absentStorageNote,
   activeMediaRun,
   deriveMediaState,
+  type ActivePlayerParams,
   type MediaPrimaryState,
   type Playhead,
 } from "./mediaViewModel"
@@ -40,6 +41,7 @@ export function revokeProjectMedia(project: string) {
 
 interface MediaPrimarySlots {
   readonly pixels?: ReactNode
+  readonly pixelsNote?: ReactNode
   readonly surface?: ReactNode
   readonly interactive?: ReactNode
 }
@@ -64,6 +66,21 @@ type MediaRendererMap = {
   ) => MediaPrimarySlots
 }
 
+const renderPlayer = (player: ActivePlayerParams, ctx: MediaRenderContext): ReactNode => (
+  <Player
+    key={JSON.stringify(player.source)}
+    field={player.field}
+    path={player.path}
+    machine={player.machine}
+    sound={player.sound}
+    seek={ctx.view.ui.seek}
+    onTime={player.field === "video" ? ctx.onVideoTime : undefined}
+    auto={player.playsOn !== undefined}
+    from={player.playsOn}
+    controller={ctx.focused && player.field === "video" ? ctx.playbackOf(player.fps) : undefined}
+  />
+)
+
 const MEDIA_RENDERERS: MediaRendererMap = {
   local_preview: (state, ctx) => ({
     pixels: (
@@ -79,6 +96,17 @@ const MEDIA_RENDERERS: MediaRendererMap = {
     ),
   }),
   glimpse: (state, ctx) => ({
+    // Keep BufferedImage mounted at the fixed slot #0 inside `.media-pixels` while an image glimpse arrives
+    // so neighbor decode caches stay warm across buffered_image -> glimpse -> buffered_image transitions.
+    pixels: state.imageBuffer ? (
+      <BufferedImage
+        sha256={null}
+        neighborPaths={state.imageBuffer.neighborPaths}
+        neighbors={state.imageBuffer.neighbors}
+        onSize={ctx.setAspect}
+        onShown={ctx.onShown}
+      />
+    ) : undefined,
     surface: (
       <Glimpse
         glimpse={state.glimpse}
@@ -88,6 +116,7 @@ const MEDIA_RENDERERS: MediaRendererMap = {
         controller={ctx.focused && state.glimpse.media === "video" ? ctx.playbackOf(FPS) : undefined}
       />
     ),
+    interactive: state.player ? renderPlayer(state.player, ctx) : undefined,
   }),
   orbit_video: (state, ctx) => ({
     interactive: (
@@ -104,23 +133,9 @@ const MEDIA_RENDERERS: MediaRendererMap = {
         onSize={ctx.setAspect}
         onShown={ctx.onShown}
       />
-    ) : state.absentNote ? (
-      <span className="media-note">{state.absentNote}</span>
     ) : undefined,
-    interactive: (
-      <Player
-        key={JSON.stringify(state.source)}
-        field={state.field}
-        path={state.path}
-        machine={state.machine}
-        sound={state.sound}
-        seek={ctx.view.ui.seek}
-        onTime={state.field === "video" ? ctx.onVideoTime : undefined}
-        auto={state.playsOn !== undefined}
-        from={state.playsOn}
-        controller={ctx.focused && state.field === "video" ? ctx.playbackOf(state.fps) : undefined}
-      />
-    ),
+    pixelsNote: !state.backdrop && state.absentNote ? <span className="media-note">{state.absentNote}</span> : undefined,
+    interactive: renderPlayer(state, ctx),
   }),
   buffered_image: (state, ctx) => ({
     pixels: (
@@ -150,20 +165,18 @@ const MEDIA_RENDERERS: MediaRendererMap = {
     pixels: <Answer words={state.words} version={state.version} writing={state.writing} />,
   }),
   absent_file: (state, ctx) => ({
-    pixels: (
-      <>
-        {state.imageBuffer && (
-          <BufferedImage
-            sha256={null}
-            neighborPaths={state.imageBuffer.neighborPaths}
-            neighbors={state.imageBuffer.neighbors}
-            onSize={ctx.setAspect}
-            onShown={ctx.onShown}
-          />
-        )}
-        <span className="media-note">{absentStorageNote(state.machine)}</span>
-      </>
-    ),
+    // BufferedImage stays directly in `slots.pixels` (matching `buffered_image`) so React preserves its
+    // decoded neighbor cache across `buffered_image <-> absent_file` take switches without remounting.
+    pixels: state.imageBuffer ? (
+      <BufferedImage
+        sha256={null}
+        neighborPaths={state.imageBuffer.neighborPaths}
+        neighbors={state.imageBuffer.neighbors}
+        onSize={ctx.setAspect}
+        onShown={ctx.onShown}
+      />
+    ) : undefined,
+    pixelsNote: <span className="media-note">{absentStorageNote(state.machine)}</span>,
   }),
   timeline_cover: (state, ctx) => ({
     pixels: <Thumb sha256={state.sha256} cardWidth={ctx.cardWidth} />,
@@ -221,7 +234,12 @@ export function Media({
     fileUrl: (projectId, path) => client.file(projectId, path),
   })
 
-  const playsOn = vm.primary.kind === "active_player" ? vm.primary.playsOn : undefined
+  const playsOn =
+    vm.primary.kind === "active_player"
+      ? vm.primary.playsOn
+      : vm.primary.kind === "glimpse"
+        ? vm.primary.player?.playsOn
+        : undefined
   useEffect(() => {
     if (playsOn !== undefined) playhead.current = null
   }, [playsOn])
@@ -247,6 +265,7 @@ export function Media({
     >
       <div className="media-pixels" data-image-reference={vm.hasImageReference ? "" : undefined}>
         {slots.pixels}
+        {slots.pixelsNote}
       </div>
       {slots.surface}
       {vm.showFullShimmer && <div className="media-making" />}

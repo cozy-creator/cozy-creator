@@ -744,7 +744,7 @@ describe("deriveMediaState: all 11 MediaPrimaryState variants", () => {
 })
 
 describe("deriveMediaState: strict precedence rules", () => {
-  it("local_preview > glimpse and buffered_image", () => {
+  it("glimpse > local_preview when a dropped image renders a watched pending take with an active glimpse", () => {
     const node = makeNode({
       asset: makeAsset({
         kind: "image",
@@ -752,22 +752,41 @@ describe("deriveMediaState: strict precedence rules", () => {
         standing: "making",
         making: [7],
         version: 1,
+        takes: [{ id: "t-pending", run: 7 }],
         prefixes: [{ number: 1, main: makeMain("image", HASH_A) }],
       }),
       render: {
         kind: "streaming",
         runNumber: 7,
         takes: [],
+        watchTakeId: "t-pending",
         glimpse: makeGlimpse({ number: 7, media: "image" }),
         canceling: false,
         suppressedTakes: EMPTY_SET,
       },
-      ui: { preview: { url: "blob:dropped", sha256: HASH_A } },
+      ui: { here: true, preview: { url: "blob:dropped", sha256: HASH_A } },
     })
-    assert.equal(derive(node).primary.kind, "local_preview")
+    const vm = derive(node)
+    assert.equal(vm.primary.kind, "glimpse")
+    assert.ok(vm.classNames.split(" ").includes("glimpsed"))
   })
 
-  it("glimpse > active_player (streaming video and arriving absent video)", () => {
+  it("local_preview > buffered_image when no glimpse is active", () => {
+    const node = makeNode({
+      asset: makeAsset({
+        kind: "image",
+        tool: IMAGE_TOOL.id,
+        version: 1,
+        prefixes: [{ number: 1, main: makeMain("image", HASH_A) }],
+      }),
+      ui: { here: true, preview: { url: "blob:dropped", sha256: HASH_A } },
+    })
+    const vm = derive(node)
+    assert.equal(vm.primary.kind, "local_preview")
+    assert.equal(vm.primary.url, "blob:dropped")
+  })
+
+  it("glimpse preserves <Player> for non-video glimpse on open video, suppresses <Player> on video glimpse, and falls back to active_player without glimpse", () => {
     const g = makeGlimpse({ number: 7, media: "image" })
     const streamingOpen = makeNode({
       asset: makeAsset({ kind: "video", tool: VIDEO_TOOL.id, standing: "making", making: [7] }),
@@ -781,7 +800,19 @@ describe("deriveMediaState: strict precedence rules", () => {
       },
       ui: { here: true },
     })
-    assert.equal(derive(streamingOpen).primary.kind, "glimpse")
+    const vmStreaming = derive(streamingOpen)
+    assert.equal(vmStreaming.primary.kind, "glimpse")
+    assert.equal(vmStreaming.primary.player?.field, "video")
+    assert.deepEqual(vmStreaming.primary.player?.machine, { project: "proj-1", run: 7, output: "video" })
+
+    const streamingNoGlimpse = makeNode({
+      asset: makeAsset({ kind: "video", tool: VIDEO_TOOL.id, standing: "making", making: [7] }),
+      render: { kind: "streaming", runNumber: 7, takes: [], canceling: false, suppressedTakes: EMPTY_SET },
+      ui: { here: true },
+    })
+    const vmNoGlimpse = derive(streamingNoGlimpse)
+    assert.equal(vmNoGlimpse.primary.kind, "active_player")
+    assert.deepEqual(vmNoGlimpse.primary.machine, { project: "proj-1", run: 7, output: "video" })
 
     const arrivingOpen = makeNode({
       asset: makeAsset({
@@ -798,7 +829,24 @@ describe("deriveMediaState: strict precedence rules", () => {
       },
       ui: { here: true },
     })
-    assert.equal(derive(arrivingOpen, { arriving: 7 }).primary.kind, "glimpse")
+    const vmArriving = derive(arrivingOpen, { arriving: 7 })
+    assert.equal(vmArriving.primary.kind, "glimpse")
+    assert.equal(vmArriving.primary.player, undefined)
+
+    // sourceOf coverage for local/absent audio
+    const localAudio = makeNode({
+      asset: makeAsset({ kind: "audio", version: 1, prefixes: [{ number: 1, main: makeMain("audio", HASH_A) }] }),
+    })
+    assert.deepEqual(sourceOf(localAudio, { ...localAudio.asset.prefixes[0].main, number: 1 }), { path: `files/${HASH_A}.wav` })
+
+    const absentAudio = makeNode({
+      asset: makeAsset({
+        kind: "audio",
+        version: 1,
+        prefixes: [{ number: 1, run: 9, main: makeMain("audio", HASH_A, { absent: true, machine: "gremmy" }) }],
+      }),
+    })
+    assert.deepEqual(sourceOf(absentAudio, { ...absentAudio.asset.prefixes[0].main, number: 1, run: 9 }), { run: 9, output: "audio" })
   })
 
   it("orbit_video > active_player when open, and falls back cleanly when closed or without projectId", () => {

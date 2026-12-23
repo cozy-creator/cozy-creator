@@ -74,25 +74,34 @@ export function activeMediaRun(view: NodeRecord, arriving?: number): number | un
   return isOnItsWay(view) ? makingRun(view) : arriving
 }
 
+/** Playback props shared by `active_player` and non-video `glimpse` states so Focus Play stays wired. */
+export interface ActivePlayerParams {
+  readonly projectId: string
+  readonly field: MediaField
+  readonly source: Source
+  readonly path?: string
+  readonly machine?: { readonly project: string; readonly run: number; readonly output: string }
+  readonly sound?: { readonly project: string; readonly sha256: string }
+  readonly playsOn?: number
+  readonly backdrop?: Shown
+  readonly backdropOpen: boolean
+  readonly absentNote?: string
+  readonly fps: number
+}
+
 /** Mutually-exclusive primary visual state for `<Media>`, in strict precedence order. */
 export type MediaPrimaryState =
-  | { readonly kind: "local_preview"; readonly url: string }
-  | { readonly kind: "glimpse"; readonly glimpse: GlimpseFrame; readonly failed: boolean; readonly open: boolean }
-  | { readonly kind: "orbit_video"; readonly path: string; readonly shown: Shown; readonly orbit: OrbitMeta }
   | {
-      readonly kind: "active_player"
-      readonly projectId: string
-      readonly field: MediaField
-      readonly source: Source
-      readonly path?: string
-      readonly machine?: { readonly project: string; readonly run: number; readonly output: string }
-      readonly sound?: { readonly project: string; readonly sha256: string }
-      readonly playsOn?: number
-      readonly backdrop?: Shown
-      readonly backdropOpen: boolean
-      readonly absentNote?: string
-      readonly fps: number
+      readonly kind: "glimpse"
+      readonly glimpse: GlimpseFrame
+      readonly failed: boolean
+      readonly open: boolean
+      readonly player?: ActivePlayerParams
+      readonly imageBuffer?: BufferedImageData
     }
+  | { readonly kind: "local_preview"; readonly url: string }
+  | { readonly kind: "orbit_video"; readonly path: string; readonly shown: Shown; readonly orbit: OrbitMeta }
+  | ({ readonly kind: "active_player" } & ActivePlayerParams)
   | {
       readonly kind: "buffered_image"
       readonly drawn: Shown | null
@@ -242,25 +251,11 @@ export function deriveMediaState(input: MediaStateInput): MediaViewModel {
   const showOrbitBadge = Boolean(orbit && here && !open && !busy)
   const hasImageReference = Boolean(isImage && shown && !isEditingWords)
 
-  // Strict mutually-exclusive primary state precedence:
-  // local_preview > glimpse > orbit_video > active_player > buffered_image > frame_picture > text_answer > absent_file > timeline_cover > blank_words > blank_empty
-  let primary: MediaPrimaryState
-  if (ownPreviewUrl) {
-    primary = { kind: "local_preview", url: ownPreviewUrl }
-  } else if (activeGlimpse) {
-    primary = {
-      kind: "glimpse",
-      glimpse: activeGlimpse,
-      failed: Boolean(asset?.failure) && !making && arriving === undefined,
-      open: isFocused,
-    }
-  } else if (orbitVideo) {
-    primary = { kind: "orbit_video", ...orbitVideo }
-  } else if (open && source && (field === "video" || field === "audio") && projectId) {
+  const buildPlayerParams = (): ActivePlayerParams | undefined => {
+    if (!open || !source || (field !== "video" && field !== "audio") || !projectId) return undefined
     const audioHere = field === "audio" ? here : null
     const isFileSource = "path" in source
-    primary = {
-      kind: "active_player",
+    return {
       projectId,
       field,
       source,
@@ -273,28 +268,54 @@ export function deriveMediaState(input: MediaStateInput): MediaViewModel {
       absentNote: isAbsentStored ? absentStorageNote(shown?.machine) : undefined,
       fps: shown?.fps ?? 24,
     }
-  } else if (imageBuffer && !isAbsentStored) {
-    primary = { kind: "buffered_image", drawn: drawnImage, ...imageBuffer }
-  } else if (here && field !== "video" && field !== "image" && field !== "text") {
-    primary = { kind: "frame_picture", shown: here, open: isFocused }
-  } else if (field === "text" && asset?.tool && (isWriting ? !isFocused : Boolean(here))) {
+  }
+
+  // Strict mutually-exclusive primary state precedence:
+  // glimpse > local_preview > orbit_video > active_player > buffered_image > frame_picture > text_answer > absent_file > timeline_cover > blank_words > blank_empty
+  let primary: MediaPrimaryState
+  if (activeGlimpse) {
+    // When a making/arriving video has an image glimpse, <Glimpse> does not attach a playback controller,
+    // so keep <Player> wired for Focus Play; suppress <Player> on video glimpses to avoid dual attach.
+    const player = activeGlimpse.media !== "video" ? buildPlayerParams() : undefined
     primary = {
-      kind: "text_answer",
-      words: writing ?? here?.text ?? "",
-      version: isWriting ? undefined : here?.number,
-      writing: isWriting,
+      kind: "glimpse",
+      glimpse: activeGlimpse,
+      failed: Boolean(asset?.failure) && !making && arriving === undefined,
+      open: isFocused,
+      ...(player ? { player } : {}),
+      ...(imageBuffer ? { imageBuffer } : {}),
     }
-  } else if (isAbsentStored) {
-    primary = { kind: "absent_file", machine: shown?.machine || undefined, imageBuffer }
-  } else if (!shown && firstClip) {
-    primary = { kind: "timeline_cover", sha256: firstClip }
-  } else if (blank && words && makingBackdrop === "none" && !isWriting) {
-    primary = { kind: "blank_words", words }
+  } else if (ownPreviewUrl) {
+    primary = { kind: "local_preview", url: ownPreviewUrl }
+  } else if (orbitVideo) {
+    primary = { kind: "orbit_video", ...orbitVideo }
   } else {
-    const emptyBlank = blank && !words
-    const note = emptyBlank ? (clips ? "Drag videos and images here" : field === "file" ? "A file" : undefined) : undefined
-    const glyph = emptyBlank && !clips && faceOf(view) === "edit" && !making && field ? GLYPHS[field] : undefined
-    primary = { kind: "blank_empty", note, glyph }
+    const playerParams = buildPlayerParams()
+    if (playerParams) {
+      primary = { kind: "active_player", ...playerParams }
+    } else if (imageBuffer && !isAbsentStored) {
+      primary = { kind: "buffered_image", drawn: drawnImage, ...imageBuffer }
+    } else if (here && field !== "video" && field !== "image" && field !== "text") {
+      primary = { kind: "frame_picture", shown: here, open: isFocused }
+    } else if (field === "text" && asset?.tool && (isWriting ? !isFocused : Boolean(here))) {
+      primary = {
+        kind: "text_answer",
+        words: writing ?? here?.text ?? "",
+        version: isWriting ? undefined : here?.number,
+        writing: isWriting,
+      }
+    } else if (isAbsentStored) {
+      primary = { kind: "absent_file", machine: shown?.machine || undefined, imageBuffer }
+    } else if (!shown && firstClip) {
+      primary = { kind: "timeline_cover", sha256: firstClip }
+    } else if (blank && words && makingBackdrop === "none" && !isWriting) {
+      primary = { kind: "blank_words", words }
+    } else {
+      const emptyBlank = blank && !words
+      const note = emptyBlank ? (clips ? "Drag videos and images here" : field === "file" ? "A file" : undefined) : undefined
+      const glyph = emptyBlank && !clips && faceOf(view) === "edit" && !making && field ? GLYPHS[field] : undefined
+      primary = { kind: "blank_empty", note, glyph }
+    }
   }
 
   const classNames = [
