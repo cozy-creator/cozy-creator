@@ -342,6 +342,52 @@ fn summarize_batch_completion(
     }
 }
 
+/// Interleave `text` segments with `media` handles at each `MEDIA_MARKER` position (1:1).
+///
+/// If `text` contains no `MEDIA_MARKER`, all media precede `text`. If `text` and `media` have
+/// mismatched counts (e.g. direct `ask` calls with literal `<__media__>` text or extra media),
+/// excess markers remain literal text and trailing media are appended rather than silently dropped.
+fn interleave_media_parts<'a, T, Out>(
+    text: &'a str,
+    media: &'a [T],
+    on_text: impl Fn(&'a str) -> Out,
+    on_media: impl Fn(&'a T) -> Out,
+) -> Vec<Out> {
+    let mut parts = Vec::with_capacity(media.len() * 2 + 1);
+    if media.is_empty() {
+        parts.push(on_text(text));
+    } else if text.contains(MEDIA_MARKER) {
+        let mut segs = text.split(MEDIA_MARKER);
+        if let Some(first) = segs.next()
+            && !first.is_empty()
+        {
+            parts.push(on_text(first));
+        }
+        let mut media_iter = media.iter();
+        for seg in segs {
+            if let Some(media_item) = media_iter.next() {
+                parts.push(on_media(media_item));
+            } else {
+                parts.push(on_text(MEDIA_MARKER));
+            }
+            if !seg.is_empty() {
+                parts.push(on_text(seg));
+            }
+        }
+        for trailing_media in media_iter {
+            parts.push(on_media(trailing_media));
+        }
+    } else {
+        for media_item in media {
+            parts.push(on_media(media_item));
+        }
+        if !text.is_empty() {
+            parts.push(on_text(text));
+        }
+    }
+    parts
+}
+
 async fn run_llm_plan(req: &mut Request<'_>, plan: &LlmResolvedPlan) -> Result<Vec<String>> {
     let meta: LlmSlotMeta = req.config(LLM_META_SLOT)?;
     let model = select_lm_model(&meta.arch)?;
@@ -426,30 +472,12 @@ async fn run_llm_plan(req: &mut Request<'_>, plan: &LlmResolvedPlan) -> Result<V
         }
 
         // Build ordered multimodal `UserPart` segments preserving exact `<__media__>` positions.
-        let mut user_parts: Vec<UserPart<'_>> = Vec::with_capacity(media_handles.len() * 2 + 1);
-        if media_handles.is_empty() {
-            user_parts.push(UserPart::Text(turn.text.as_str()));
-        } else if turn.text.contains(MEDIA_MARKER) {
-            let mut segs = turn.text.split(MEDIA_MARKER);
-            if let Some(first) = segs.next()
-                && !first.is_empty()
-            {
-                user_parts.push(UserPart::Text(first));
-            }
-            for (media_item, seg) in media_handles.iter().zip(segs) {
-                user_parts.push(UserPart::Media(media_item));
-                if !seg.is_empty() {
-                    user_parts.push(UserPart::Text(seg));
-                }
-            }
-        } else {
-            for media_item in &media_handles {
-                user_parts.push(UserPart::Media(media_item));
-            }
-            if !turn.text.is_empty() {
-                user_parts.push(UserPart::Text(turn.text.as_str()));
-            }
-        }
+        let user_parts = interleave_media_parts(
+            turn.text.as_str(),
+            media_handles.as_slice(),
+            UserPart::Text,
+            UserPart::Media,
+        );
 
         // Build full conversation turns including optional prior multi-turn history.
         let hist_user_parts: Vec<Option<[UserPart<'_>; 1]>> = turn
@@ -708,13 +736,19 @@ fn register_staged_media(
 
 fn build_prompt_input_turn(
     mut prompt: PromptInput,
-    is_caption: bool,
+    _is_caption: bool,
     staged: Option<&StagedInputs>,
     out_images: &mut Vec<StagedMediaRegistration>,
     out_videos: &mut Vec<StagedVideoRegistration>,
 ) -> std::result::Result<ResolvedTurnPlan, ModelError> {
-    let mut text = prompt.text;
-    let mut media_items = Vec::with_capacity(prompt.references.len());
+    if !prompt.references.is_empty() && prompt.text.contains(MEDIA_MARKER) {
+        return Err(ModelError::InvalidInput(format!(
+            "`prompt` must not contain `{MEDIA_MARKER}` with named references"
+        )));
+    }
+
+    let mut registered: Vec<(String, Option<ResolvedMediaItem>)> =
+        Vec::with_capacity(prompt.references.len());
     for (idx, pref) in prompt.references.iter_mut().enumerate() {
         let art_id = format!("llm_ref_{idx}");
         let field = format!("prompt.references[{idx}]");
@@ -728,29 +762,101 @@ fn build_prompt_input_turn(
             out_images,
             out_videos,
         )?;
-        let placeholder = format!("<{}>", pref.name);
-        if text.contains(&placeholder) {
-            text = text.replacen(&placeholder, MEDIA_MARKER, 1);
-        } else {
-            text = if text.is_empty() {
-                MEDIA_MARKER.to_owned()
-            } else {
-                format!("{MEDIA_MARKER}\n{text}")
-            };
-        }
-        media_items.push(item);
+        registered.push((format!("<{}>", pref.name), Some(item)));
     }
-    if text.trim().is_empty() {
-        if is_caption && !media_items.is_empty() {
-            text = DEFAULT_CAPTION_PROMPT.to_owned();
-        } else if !media_items.is_empty() {
-            text = DEFAULT_CAPTION_PROMPT.to_owned();
-        } else {
+
+    // Scan `prompt.text` left-to-right so inline `<__media__>` markers and attached media follow
+    // exact first-appearance order in the prompt text (never swapping `"Compare <b> with <a>"`
+    // when references arrive as `[a, b]`, and never duplicating a repeated mention).
+    let raw_text = prompt.text;
+    let mut cursor = 0usize;
+    let mut body = String::with_capacity(raw_text.len());
+    let mut has_non_empty_text = false;
+    let mut mentioned_media = Vec::with_capacity(registered.len());
+
+    loop {
+        let rest = &raw_text[cursor..];
+        let mut next_match: Option<(usize, usize, usize)> = None;
+        for (ref_idx, (placeholder, item)) in registered.iter().enumerate() {
+            if item.is_none() {
+                continue;
+            }
+            if let Some(rel_pos) = rest.find(placeholder.as_str()) {
+                let pat_len = placeholder.len();
+                let is_better = match next_match {
+                    None => true,
+                    Some((best_pos, best_len, _)) => {
+                        rel_pos < best_pos || (rel_pos == best_pos && pat_len > best_len)
+                    }
+                };
+                if is_better {
+                    next_match = Some((rel_pos, pat_len, ref_idx));
+                }
+            }
+        }
+        let Some((rel_pos, pat_len, ref_idx)) = next_match else {
+            break;
+        };
+        let prefix = &rest[..rel_pos];
+        if !prefix.trim().is_empty() {
+            has_non_empty_text = true;
+        }
+        body.push_str(prefix);
+        body.push_str(MEDIA_MARKER);
+        mentioned_media.push(
+            registered[ref_idx]
+                .1
+                .take()
+                .expect("unconsumed reference item"),
+        );
+        cursor += rel_pos + pat_len;
+    }
+
+    let tail = &raw_text[cursor..];
+    if !tail.trim().is_empty() {
+        has_non_empty_text = true;
+    }
+    body.push_str(tail);
+
+    // Prepend unmentioned references in their original reference list order with matching leading
+    // `<__media__>` markers so every marker aligns 1:1 with `turn.media`.
+    let mut media_items = Vec::with_capacity(registered.len());
+    let mut unmentioned_count = 0usize;
+    for (_, item) in registered {
+        if let Some(item) = item {
+            media_items.push(item);
+            unmentioned_count += 1;
+        }
+    }
+    media_items.extend(mentioned_media);
+
+    if !has_non_empty_text {
+        if media_items.is_empty() {
             return Err(ModelError::InvalidInput(
                 "requires non-empty `prompt` or media references".into(),
             ));
         }
+        if body.trim().is_empty() {
+            body = DEFAULT_CAPTION_PROMPT.to_owned();
+        } else {
+            body.push('\n');
+            body.push_str(DEFAULT_CAPTION_PROMPT);
+        }
     }
+
+    let text = if unmentioned_count == 0 {
+        body
+    } else {
+        let mut combined =
+            String::with_capacity(unmentioned_count * (MEDIA_MARKER.len() + 1) + body.len());
+        for _ in 0..unmentioned_count {
+            combined.push_str(MEDIA_MARKER);
+            combined.push('\n');
+        }
+        combined.push_str(&body);
+        combined
+    };
+
     Ok(ResolvedTurnPlan {
         text,
         media: media_items,
@@ -1620,5 +1726,308 @@ mod tests {
         assert_eq!(s3.finish_reason, "cancelled");
         assert_eq!(s3.finish_reasons, vec!["stop", "cancelled"]);
         assert_eq!(s3.items[1]["finish_reason"], json!("cancelled"));
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum TestPart<'a> {
+        Text(&'a str),
+        Media(&'a str),
+    }
+
+    fn resolved_parts<'a>(
+        hints: &'a EntrypointPrepareHints,
+        plan: &'a LlmResolvedPlan,
+    ) -> Vec<TestPart<'a>> {
+        let turn = &plan.turns[0];
+        let paths: BTreeMap<&'a str, &'a str> = hints
+            .staged_media
+            .iter()
+            .map(|m| (m.artifact_id.as_str(), m.path.to_str().unwrap()))
+            .chain(
+                hints
+                    .staged_videos
+                    .iter()
+                    .map(|v| (v.artifact_id.as_str(), v.path.to_str().unwrap())),
+            )
+            .collect();
+        interleave_media_parts(
+            turn.text.as_str(),
+            turn.media.as_slice(),
+            TestPart::Text,
+            |item| {
+                let id = match item {
+                    ResolvedMediaItem::Image { artifact_id }
+                    | ResolvedMediaItem::Video { artifact_id, .. } => artifact_id.as_str(),
+                };
+                TestPart::Media(paths.get(id).copied().unwrap_or(id))
+            },
+        )
+    }
+
+    fn test_staged_images() -> StagedInputs {
+        use std::path::PathBuf;
+        use cozy_plugin_spec::ResolvedStagedMedia;
+
+        StagedInputs::new()
+            .with(ResolvedStagedMedia::from_path(
+                "img_a",
+                MediaKind::Image,
+                PathBuf::from("a.png"),
+            ))
+            .with(ResolvedStagedMedia::from_path(
+                "img_b",
+                MediaKind::Image,
+                PathBuf::from("b.png"),
+            ))
+            .with(ResolvedStagedMedia::from_path(
+                "img_c",
+                MediaKind::Image,
+                PathBuf::from("c.png"),
+            ))
+    }
+
+    #[test]
+    fn write_aligns_reversed_and_forward_image_mentions_one_to_one() {
+        let pkg = package();
+        let staged = test_staged_images();
+        let refs = json!([
+            { "name": "a", "file": "img_a" },
+            { "name": "b", "file": "img_b" },
+        ]);
+
+        // Reversed mention order: "Compare <b> with <a>" with [a, b] must attach [b, a].
+        for app in ["qwen3_5:app", "qwen3:app"] {
+            let meta = PrepareMeta {
+                application: app.into(),
+                ..Default::default()
+            };
+            let hints = pkg
+                .prepare_invocation(
+                    "write",
+                    json!({ "prompt": { "text": "Compare <b> with <a>", "references": refs } }),
+                    &meta,
+                    Some(&staged),
+                )
+                .expect("reversed write prepare succeeds");
+            assert_eq!(hints.staged_media.len(), 2);
+            let plan: LlmResolvedPlan =
+                serde_json::from_value(hints.resolved_slot_configs[LLM_PLAN_SLOT].clone()).unwrap();
+            assert_eq!(plan.turns[0].text, "Compare <__media__> with <__media__>");
+            assert_eq!(
+                resolved_parts(&hints, &plan),
+                vec![
+                    TestPart::Text("Compare "),
+                    TestPart::Media("b.png"),
+                    TestPart::Text(" with "),
+                    TestPart::Media("a.png"),
+                ],
+                "app={app}: reversed mentions must attach [b, a] matching marker order 1:1"
+            );
+        }
+
+        // Forward mention order: "Compare <a> with <b>" with [a, b] attaches [a, b].
+        let meta_35 = PrepareMeta {
+            application: "qwen3_5:app".into(),
+            ..Default::default()
+        };
+        let fwd_hints = pkg
+            .prepare_invocation(
+                "write",
+                json!({ "prompt": { "text": "Compare <a> with <b>", "references": refs } }),
+                &meta_35,
+                Some(&staged),
+            )
+            .expect("forward write prepare succeeds");
+        let fwd_plan: LlmResolvedPlan =
+            serde_json::from_value(fwd_hints.resolved_slot_configs[LLM_PLAN_SLOT].clone()).unwrap();
+        assert_eq!(fwd_plan.turns[0].text, "Compare <__media__> with <__media__>");
+        assert_eq!(
+            resolved_parts(&fwd_hints, &fwd_plan),
+            vec![
+                TestPart::Text("Compare "),
+                TestPart::Media("a.png"),
+                TestPart::Text(" with "),
+                TestPart::Media("b.png"),
+            ]
+        );
+    }
+
+    #[test]
+    fn write_handles_repeated_and_unmentioned_references_without_duplicating_or_dropping() {
+        let pkg = package();
+        let staged = test_staged_images();
+        let meta_35 = PrepareMeta {
+            application: "qwen3_5:app".into(),
+            ..Default::default()
+        };
+
+        // Repeated mention attaches <b> once at its first appearance and keeps the later mention
+        // literal so no image is duplicated or dropped.
+        let rep_hints = pkg
+            .prepare_invocation(
+                "write",
+                json!({
+                    "prompt": {
+                        "text": "Compare <b> with <a> and <b> again",
+                        "references": [
+                            { "name": "a", "file": "img_a" },
+                            { "name": "b", "file": "img_b" },
+                        ]
+                    }
+                }),
+                &meta_35,
+                Some(&staged),
+            )
+            .expect("repeated mention prepare succeeds");
+        assert_eq!(rep_hints.staged_media.len(), 2);
+        let rep_plan: LlmResolvedPlan =
+            serde_json::from_value(rep_hints.resolved_slot_configs[LLM_PLAN_SLOT].clone()).unwrap();
+        assert_eq!(
+            rep_plan.turns[0].text,
+            "Compare <__media__> with <__media__> and <b> again"
+        );
+        assert_eq!(rep_plan.turns[0].media.len(), 2);
+        assert_eq!(
+            resolved_parts(&rep_hints, &rep_plan),
+            vec![
+                TestPart::Text("Compare "),
+                TestPart::Media("b.png"),
+                TestPart::Text(" with "),
+                TestPart::Media("a.png"),
+                TestPart::Text(" and <b> again"),
+            ]
+        );
+
+        // Trailing unmentioned reference `c` is prepended with its own marker in reference order,
+        // keeping 1:1 alignment with reversed inline mentions `[b, a]`.
+        let mix_hints = pkg
+            .prepare_invocation(
+                "write",
+                json!({
+                    "prompt": {
+                        "text": "Compare <b> with <a>",
+                        "references": [
+                            { "name": "a", "file": "img_a" },
+                            { "name": "b", "file": "img_b" },
+                            { "name": "c", "file": "img_c" },
+                        ]
+                    }
+                }),
+                &meta_35,
+                Some(&staged),
+            )
+            .expect("mixed unmentioned + reversed mentions prepare succeeds");
+        assert_eq!(mix_hints.staged_media.len(), 3);
+        let mix_plan: LlmResolvedPlan =
+            serde_json::from_value(mix_hints.resolved_slot_configs[LLM_PLAN_SLOT].clone()).unwrap();
+        assert_eq!(
+            mix_plan.turns[0].text,
+            "<__media__>\nCompare <__media__> with <__media__>"
+        );
+        assert_eq!(
+            resolved_parts(&mix_hints, &mix_plan),
+            vec![
+                TestPart::Media("c.png"),
+                TestPart::Text("\nCompare "),
+                TestPart::Media("b.png"),
+                TestPart::Text(" with "),
+                TestPart::Media("a.png"),
+            ]
+        );
+
+        // All unmentioned references keep reference order and fall back to DEFAULT_CAPTION_PROMPT
+        // when prompt text is empty (e.g. `qwen3/caption`).
+        let meta_3 = PrepareMeta {
+            application: "qwen3:app".into(),
+            ..Default::default()
+        };
+        let cap_hints = pkg
+            .prepare_invocation(
+                "caption",
+                json!({
+                    "prompt": {
+                        "text": "",
+                        "references": [
+                            { "name": "a", "file": "img_a" },
+                            { "name": "b", "file": "img_b" },
+                        ]
+                    }
+                }),
+                &meta_3,
+                Some(&staged),
+            )
+            .expect("empty-text qwen3/caption prepare succeeds");
+        let cap_plan: LlmResolvedPlan =
+            serde_json::from_value(cap_hints.resolved_slot_configs[LLM_PLAN_SLOT].clone()).unwrap();
+        let expected_tail = format!("\n{DEFAULT_CAPTION_PROMPT}");
+        assert_eq!(
+            resolved_parts(&cap_hints, &cap_plan),
+            vec![
+                TestPart::Media("a.png"),
+                TestPart::Text("\n"),
+                TestPart::Media("b.png"),
+                TestPart::Text(expected_tail.as_str()),
+            ]
+        );
+    }
+
+    #[test]
+    fn media_marker_interleaving_and_literal_marker_guard() {
+        let pkg = package();
+        let meta_35 = PrepareMeta {
+            application: "qwen3_5:app".into(),
+            ..Default::default()
+        };
+        let err = pkg
+            .prepare_invocation(
+                "write",
+                json!({
+                    "prompt": {
+                        "text": "What is <__media__> in <a>?",
+                        "references": [{ "name": "a", "file": "img_a" }]
+                    }
+                }),
+                &meta_35,
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(MEDIA_MARKER),
+            "expected literal marker refusal with named refs, got: {err}"
+        );
+
+        // Direct `ask`/`caption` interleaving never drops trailing media or trailing text on count
+        // mismatch.
+        let two = ["a", "b"];
+        assert_eq!(
+            interleave_media_parts(
+                "Look at <__media__> now",
+                two.as_slice(),
+                TestPart::Text,
+                |m| TestPart::Media(*m),
+            ),
+            vec![
+                TestPart::Text("Look at "),
+                TestPart::Media("a"),
+                TestPart::Text(" now"),
+                TestPart::Media("b"),
+            ]
+        );
+        let one = ["a"];
+        assert_eq!(
+            interleave_media_parts(
+                "Compare <__media__> and <__media__> tail",
+                one.as_slice(),
+                TestPart::Text,
+                |m| TestPart::Media(*m),
+            ),
+            vec![
+                TestPart::Text("Compare "),
+                TestPart::Media("a"),
+                TestPart::Text(" and "),
+                TestPart::Text(MEDIA_MARKER),
+                TestPart::Text(" tail"),
+            ]
+        );
     }
 }
