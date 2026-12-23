@@ -336,6 +336,32 @@ impl BakedWeightCache {
             .max_bytes
     }
 
+    /// Unused capacity plus entries the LRU can actually evict. Plan hits
+    /// are borrowed during this check, so they are charged exactly once.
+    pub(crate) fn available_for_misses(&self) -> usize {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.reap_retired();
+        let free = inner
+            .stats
+            .max_bytes
+            .saturating_sub(inner.stats.current_bytes);
+        inner
+            .entries
+            .values()
+            .filter(|(bytes, _)| Arc::strong_count(bytes) == 1)
+            .fold(free, |room, (bytes, _)| room.saturating_add(bytes.len()))
+    }
+
+    pub(crate) fn contains_all(&self, held: &[(BakedWeightKey, Arc<Vec<u8>>)]) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        held.iter().all(|(key, bytes)| {
+            inner
+                .entries
+                .get(key)
+                .is_some_and(|(v, _)| Arc::ptr_eq(bytes, v))
+        })
+    }
+
     pub fn get(&self, key: &BakedWeightKey) -> Option<Arc<Vec<u8>>> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(&(_, old_seq)) = inner.entries.get(key) else {

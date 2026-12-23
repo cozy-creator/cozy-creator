@@ -2102,7 +2102,6 @@ impl CheckpointWeightStore {
             #[cfg(feature = "cuda")]
             cuda_scratch: Arc<Mutex<PreallocatedCudaBakeScratch>>,
             work: Vec<WorkItem>,
-            total_adapted_bytes: u64,
             #[cfg(feature = "cuda")]
             max_scratch_req: CudaBakeScratchReq,
         }
@@ -2117,7 +2116,6 @@ impl CheckpointWeightStore {
             let is_cuda_bake = st.bake_engine.as_deref().is_some_and(Engine::is_cuda);
             let mut seen = BTreeSet::new();
             let mut work = Vec::new();
-            let mut total_adapted_bytes: u64 = 0;
             #[cfg(feature = "cuda")]
             let mut max_scratch_req = CudaBakeScratchReq::default();
 
@@ -2226,7 +2224,6 @@ impl CheckpointWeightStore {
                 } else {
                     stack_digest_256(&effective)
                 };
-                total_adapted_bytes = total_adapted_bytes.saturating_add(entry.meta.bytes);
                 work.push(WorkItem {
                     slot: w.slot.clone(),
                     key: w.key.clone(),
@@ -2246,7 +2243,6 @@ impl CheckpointWeightStore {
                 #[cfg(feature = "cuda")]
                 cuda_scratch: Arc::clone(&st.cuda_bake_scratch),
                 work,
-                total_adapted_bytes,
                 #[cfg(feature = "cuda")]
                 max_scratch_req,
             }
@@ -2256,52 +2252,14 @@ impl CheckpointWeightStore {
             return Ok(());
         }
 
-        // A9: First allow dynamic host-RAM-bounded cache growth for >2 GiB dense/int8 LoRA plans.
-        let mut streaming_window_mode = false;
-        let max_bytes = snap.baked_cache.max_bytes() as u64;
-        if snap.total_adapted_bytes > max_bytes {
-            let need_usize = usize::try_from(snap.total_adapted_bytes).unwrap_or(usize::MAX);
-            if !snap.baked_cache.try_grow_for_plan(need_usize) {
-                if !require_fit {
-                    // Opportunistic whole-store pre-bake defers to plan-scoped prepare_adapters_for_refs.
-                    return Ok(());
-                }
-                streaming_window_mode = true;
-            }
-        }
-
-        // Always pre-allocate ONE reusable CUDA bake scratch + pinned host staging buffer before
-        // Ready on CUDA (both full pre-bake and streaming-window modes), eliminating ~1,400
-        // per-tensor GPU alloc/free calls and pageable sync copies on cold LoRA bakes.
-        #[cfg(feature = "cuda")]
-        let use_cuda_scratch = if let Some(eng) = snap.bake_engine.as_deref()
-            && eng.is_cuda()
-        {
-            let mut sc = snap.cuda_scratch.lock().unwrap_or_else(|e| e.into_inner());
-            sc.ensure_capacity(eng, snap.max_scratch_req)?;
-            true
-        } else {
-            false
-        };
-
-        let effective_max_bytes = snap.baked_cache.max_bytes() as u64;
-        let mut prebaked_bytes: u64 = 0;
+        // Hold plan hits through publication. This prevents a miss from evicting
+        // an earlier hit and also excludes those hits from the available budget.
         let mut prepared_allowed = BTreeSet::new();
-        let scratch_ref = BakeScratchRef {
-            #[cfg(feature = "cuda")]
-            cuda_scratch: use_cuda_scratch.then_some(&snap.cuda_scratch),
-            #[cfg(not(feature = "cuda"))]
-            _phantom: std::marker::PhantomData,
-        };
-
-        let mut to_bake: Vec<(WorkItem, BakedWeightKey)> = Vec::new();
+        let mut held = Vec::new();
+        let mut to_bake = Vec::new();
+        let mut missing = 0usize;
         for item in snap.work {
             prepared_allowed.insert((item.slot.clone(), item.key.clone(), item.subset.clone()));
-            if streaming_window_mode
-                && prebaked_bytes.saturating_add(item.entry.meta.bytes) > effective_max_bytes
-            {
-                continue;
-            }
             let bkey = BakedWeightKey::new(
                 self.source_id,
                 snap.rev,
@@ -2312,12 +2270,68 @@ impl CheckpointWeightStore {
                 item.entry.meta.encoding,
                 CONVERSION_POLICY_NONE,
             );
-            prebaked_bytes = prebaked_bytes.saturating_add(item.entry.meta.bytes);
-            if snap.baked_cache.get(&bkey).is_some() {
-                continue;
+            if let Some(bytes) = snap.baked_cache.get(&bkey) {
+                held.push((bkey, bytes));
+            } else {
+                missing = missing
+                    .saturating_add(usize::try_from(item.entry.meta.bytes).unwrap_or(usize::MAX));
+                to_bake.push((item, bkey));
             }
-            to_bake.push((item, bkey));
         }
+
+        let room = snap.baked_cache.available_for_misses();
+        let maximum = snap.baked_cache.max_bytes();
+        let streaming_window_mode = missing > room
+            && !snap
+                .baked_cache
+                .try_grow_for_plan(maximum.saturating_add(missing - room));
+        if streaming_window_mode {
+            if !require_fit {
+                // Opportunistic whole-store bake defers to plan-scoped admission.
+                return Ok(());
+            }
+            held.clear();
+            let capacity = snap.baked_cache.available_for_misses();
+            for (item, _) in &to_bake {
+                let bytes = item.entry.meta.bytes;
+                if bytes <= maximum as u64 && bytes > capacity as u64 {
+                    return Err(ExecError::OutOfMemory {
+                        location: "prepare_adapters: host cache borrowers".into(),
+                        requested_bytes: bytes,
+                        available_bytes: capacity as u64,
+                    });
+                }
+            }
+            // Preserve hits in the initial window. Remaining approved entries
+            // refill on demand using the same preallocated scratch.
+            let mut remaining = room as u64;
+            to_bake.retain(|(item, _)| {
+                if item.entry.meta.bytes > remaining {
+                    return false;
+                }
+                remaining -= item.entry.meta.bytes;
+                true
+            });
+        }
+
+        #[cfg(feature = "cuda")]
+        let use_cuda_scratch = if let Some(eng) = snap.bake_engine.as_deref()
+            && eng.is_cuda()
+            && (streaming_window_mode || !to_bake.is_empty())
+        {
+            let mut sc = snap.cuda_scratch.lock().unwrap_or_else(|e| e.into_inner());
+            sc.ensure_capacity(eng, snap.max_scratch_req)?;
+            true
+        } else {
+            false
+        };
+
+        let scratch_ref = BakeScratchRef {
+            #[cfg(feature = "cuda")]
+            cuda_scratch: use_cuda_scratch.then_some(&snap.cuda_scratch),
+            #[cfg(not(feature = "cuda"))]
+            _phantom: std::marker::PhantomData,
+        };
 
         const BAKE_READ_BATCH_MAX_ITEMS: usize = 16;
         const BAKE_READ_BATCH_MAX_BYTES: u64 = 256 * 1024 * 1024;
@@ -2340,7 +2354,7 @@ impl CheckpointWeightStore {
             for ((item, bkey), raw_bytes) in slice.iter().zip(raw_batch.into_iter()) {
                 let mk = item.key.strip_suffix(".weight").expect("filtered above");
                 let ctx = format!("{}:{}", item.slot, item.key);
-                let _ = snap.baked_cache.get_or_bake_checked(
+                let payload = snap.baked_cache.get_or_bake_checked(
                     bkey.clone(),
                     || self.revision() == snap.rev && self.lora_epoch() == snap.epoch,
                     || {
@@ -2356,12 +2370,31 @@ impl CheckpointWeightStore {
                         )
                     },
                 )?;
+                if !streaming_window_mode {
+                    held.push((bkey.clone(), payload));
+                }
             }
             cursor = batch_end;
         }
 
+        if !streaming_window_mode && !snap.baked_cache.contains_all(&held) {
+            return Err(ExecError::Backend {
+                context: "prepare_adapters".into(),
+                detail: "prepared adapter binding invalidated during bake".into(),
+            });
+        }
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if self.revision() != snap.rev
+            || self.lora_epoch() != snap.epoch
+            || !Arc::ptr_eq(&st.baked_cache, &snap.baked_cache)
+        {
+            return Err(ExecError::Backend {
+                context: "prepare_adapters".into(),
+                detail: "adapter plan changed during bake".into(),
+            });
+        }
         #[cfg(feature = "cuda")]
-        if use_cuda_scratch && !streaming_window_mode {
+        if !streaming_window_mode {
             snap.cuda_scratch
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -2369,7 +2402,6 @@ impl CheckpointWeightStore {
         }
 
         if require_fit {
-            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
             if streaming_window_mode {
                 st.prepared_streaming_window = Some(PreparedStreamingWindow {
                     rev: snap.rev,
@@ -3897,6 +3929,45 @@ mod tests {
         assert!(tiny.stats().current_bytes <= 4);
         let c_err = src.load_weight_bytes("model", "c.weight").unwrap_err();
         assert!(matches!(c_err, ExecError::Unsupported { .. }));
+
+        // A nominally full-fit plan (8 B) needs the same streaming path while
+        // an unrelated live or invalidated reader still owns 4 B of the cache.
+        let keys = [
+            ("model".into(), "a.weight".into()),
+            ("model".into(), "b.weight".into()),
+        ];
+        for retire in [false, true] {
+            let cache = Arc::new(BakedWeightCache::new(8));
+            let reader = Arc::new(vec![0; 4]);
+            let key = BakedWeightKey::new(
+                0,
+                1,
+                "other",
+                "x.weight",
+                1,
+                [0; 32],
+                WeightEncoding::F32,
+                0,
+            );
+            cache.insert(key, Arc::clone(&reader));
+            if retire {
+                cache.invalidate_source(0);
+            }
+            src.attach_baked_cache(Arc::clone(&cache), None);
+            src.prepare_adapters_for_keys(&keys).unwrap();
+            for (name, expected) in [("a.weight", 11.0), ("b.weight", 21.0), ("a.weight", 11.0)] {
+                let bytes = src.load_weight_bytes("model", name).unwrap();
+                assert_eq!(f32::from_le_bytes(bytes.try_into().unwrap()), expected);
+                assert_eq!(cache.stats().current_bytes, 8);
+            }
+            drop(reader);
+            src.prepare_adapters_for_keys(&keys).unwrap();
+            let before = cache.stats().bakes;
+            for (slot, key) in &keys {
+                src.load_weight_bytes(slot, key).unwrap();
+            }
+            assert_eq!(cache.stats().bakes, before, "plan should fit after release");
+        }
     }
 
     #[test]
