@@ -637,4 +637,34 @@ mod tests {
         let k6 = models::kandinsky_6::GenerateInput::from_wire_value(json!({"guidance": 4.0})).expect("kandinsky-6 takes `guidance`");
         assert_eq!(k6.guidance, Some(4.0));
     }
+
+    #[test]
+    fn prompt_guide_markdown_is_exported_in_package_manifests_for_core_models() {
+        let required: &[(&str, &[&str])] = &[
+            ("_/flux.3-klein", &["image 1", "image 2"]),
+            ("_/qwen-image-2", &["<image1>", "<image2>"]),
+            ("_/minimax-h3", &["subject_definitions:", "retention_analysis:"]),
+            ("_/minimax-h3-image", &["<Picture 1>", "<Subject 1>", "role: \"edit\""]),
+            ("_/p-h3-image", &["Edit <Picture 1>.", "<Picture 2>"]),
+        ];
+        for &(id, expected_tokens) in required {
+            let spec = find_spec(id).unwrap_or_else(|| panic!("missing catalog spec for {id}"));
+            let guide = spec
+                .prompt_guide
+                .unwrap_or_else(|| panic!("{id} must export prompt_guide from PROMPT_GUIDE*.md"));
+            assert!(!guide.trim().is_empty(), "{id} prompt_guide must be non-empty");
+            let manifest = spec.to_package_manifest_json();
+            let emitted = manifest
+                .get("prompt_guide")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| panic!("{id} cozy.package/1 manifest missing `prompt_guide`"));
+            assert_eq!(emitted, guide.trim());
+            for token in expected_tokens {
+                assert!(
+                    emitted.contains(token),
+                    "{id} prompt_guide missing required token {token:?}"
+                );
+            }
+        }
+    }
 }

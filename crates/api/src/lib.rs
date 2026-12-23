@@ -8,6 +8,7 @@
 
 pub mod builtins;
 pub mod calcifer;
+pub mod canonical_prompt;
 pub mod choices;
 pub mod code;
 pub mod config;

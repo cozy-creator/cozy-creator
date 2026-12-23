@@ -529,6 +529,7 @@ export function MentionText({
   literal = false,
   onDraft,
   onSave,
+  onBlur,
   onSubmit,
   onCompositionChange,
 }: {
@@ -548,6 +549,7 @@ export function MentionText({
   literal?: boolean
   onDraft: (text: string) => void
   onSave: () => void
+  onBlur?: () => void
   onSubmit?: () => void
   onCompositionChange?: (composing: boolean) => void
 }) {
@@ -1624,6 +1626,7 @@ export function MentionText({
           setMenu(null)
           if (openRangeRef.current) closeOpenMention(null)
           onSave()
+          onBlur?.()
         }}
       />
       {menu &&

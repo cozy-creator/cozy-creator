@@ -271,6 +271,7 @@ pub const SPEC: ModelSpec = ModelSpec {
     canvas: None,
     prompting: PromptingSpec::NONE,
     prompting_profiles: &[],
+    prompt_guide: None,
     recipes: RECIPES,
     retired_fields: RETIRED_FIELDS,
 };

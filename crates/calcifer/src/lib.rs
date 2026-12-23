@@ -16,6 +16,7 @@ mod artifacts;
 mod coming;
 mod compute_machine;
 mod cozy;
+mod enhance;
 mod eta;
 mod events;
 mod files;

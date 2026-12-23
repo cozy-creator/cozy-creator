@@ -83,6 +83,32 @@ export function Settings() {
         <p className="muted">Applies to every model and LoRA list in Cozy.</p>
         {!client.transport.channel && (
           <>
+            <div className="row choices" role="radiogroup" aria-label="Prompt enhancement">
+              <span className="choices-label">Prompt enhancement</span>
+              {(
+                [
+                  ["qwen4", "Qwen-4 (Default)"],
+                  ["official", "Model Official"],
+                  ["off", "Off"],
+                ] as const
+              ).map(([mode, label]) => {
+                const active = (settings?.prompt_enhancer || "qwen4") === mode
+                return (
+                  <button
+                    key={mode}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    disabled={!settings}
+                    className={`tab ${active ? "on" : ""}`}
+                    onClick={() => settings && !active && changeSettings({ ...settings, prompt_enhancer: mode })}
+                  >
+                    {label}
+                  </button>
+                )
+              })}
+            </div>
+            <p className="muted">Enhances prompts with Qwen-4 using each model&apos;s prompting guide, the model&apos;s official enhancer when available, or turns enhancement off to send raw prompts.</p>
             <label className="row center">
               <input
                 type="checkbox"

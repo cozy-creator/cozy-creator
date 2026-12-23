@@ -851,6 +851,10 @@ pub struct PackageManifest {
     /// Named prompting profile sets keyed by set name -> dialect (`"default"` required).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub prompting: BTreeMap<String, PromptProfileSet>,
+    /// Plain-text Markdown prompting style guide (`PROMPT_GUIDE.md`) for Qwen-4 prompt enhancement
+    /// (`cl-1454`); TensorHub release cards may override the built-in guide here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_guide: Option<String>,
     /// Quantization recipes as data for `cozy model quantize`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recipes: Vec<Value>,

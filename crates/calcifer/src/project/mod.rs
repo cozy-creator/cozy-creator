@@ -279,6 +279,7 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/copies", post(assets::copy))
         .route("/v1/projects/{id}/assets/{name}", get(assets::read).patch(assets::patch).delete(assets::delete))
         .route("/v1/projects/{id}/assets/{name}/caption", post(vlm_routes::caption_asset))
+        .route("/v1/projects/{id}/assets/{name}/enhance", post(vlm_routes::enhance_asset))
         .route("/v1/projects/{id}/assets/{name}/prompt-context", get(vlm_routes::context::read))
         .route("/v1/projects/{id}/assets/{name}/crop", post(crop::crop_asset))
         .route("/v1/projects/{id}/read", post(assets::read_many))
@@ -6340,23 +6341,111 @@ impl Walk {
                 ),
                 None => base_fields,
             };
-            // Owner decision (2026-12-23, cl-1454 Phase 1A): legacy prompt enhancement has been
-            // hard-deleted. Renders always pass the user's Original prompt straight through cleanly.
-            let explicit_rewriter = next
-                .take
-                .as_ref()
-                .and_then(|t| t.rewriter.as_deref())
-                .map(str::trim)
-                .filter(|s| {
-                    !s.is_empty()
-                        && !matches!(
-                            s.to_ascii_lowercase().as_str(),
-                            "auto" | "default" | "off" | "raw" | "none"
-                        )
-                });
-            let inputs = doc.key_with_enhanced(i, &standing.reads, None);
             let (reserved, title) = (package.reserved(), package.title());
-            let call = binder::Call { name: &name, tool: &effective_with, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &gone, pickup: pickup.as_ref(), inline: &[], enhanced: None };
+            // Two-layer memoized prompt enhancement (cl-1454 Phase 1B):
+            // 1. If CRDT already holds a fresh enhanced prompt matching the current basis & mode
+            //    (or a manual user edit), reuse it immediately (0 ms).
+            // 2. Otherwise run memoized Layer 2 enhancement (joining any in-flight blur/idle
+            //    speculative call), persist to project CRDT state, and fall back cleanly to the
+            //    raw prompt with a brief note if unavailable.
+            let take_no_enhance = next.take.as_ref().is_some_and(|t| t.no_enhance);
+            let take_rewriter = next.take.as_ref().and_then(|t| t.rewriter.as_deref());
+            let api = self.host.api();
+            let enhancer_mode = if take_no_enhance || is_auto || asset.kind == format::TEXT {
+                ::api::canonical_prompt::EnhancerMode::Off
+            } else if let Some(raw) = take_rewriter.or(asset.rewriter.as_deref()) {
+                ::api::canonical_prompt::EnhancerMode::parse_lenient(raw)
+                    .unwrap_or_else(|| api.machines.prompt_enhancer())
+            } else {
+                api.machines.prompt_enhancer()
+            };
+            let model_key = asset
+                .active_model_key()
+                .unwrap_or_else(|| format::model_key(&effective_with, asset.made.get("models")));
+            let mut active_enhanced: Option<format::EnhancedPrompt> = None;
+            let mut enhance_note: Option<String> = None;
+            if enhancer_mode != ::api::canonical_prompt::EnhancerMode::Off
+                && binder::primary_prompt_field(&callable).is_some()
+                && !crate::enhance::is_llm_package(&package.name)
+            {
+                let iface = package.interface();
+                let eligible = ::api::builtins::find(&package.name).is_some()
+                    || iface.prompt_guide.is_some()
+                    || take_rewriter.is_some();
+                if eligible {
+                    if let Some(ep) = doc.enhanced_in_force(i, stand).filter(|ep| {
+                        ep.manual == Some(true)
+                            || ep.rewriter.as_deref() == Some(enhancer_mode.as_str())
+                    }) {
+                        active_enhanced = Some(ep.clone());
+                    } else {
+                        let raw_call = binder::Call {
+                            name: &name,
+                            tool: &effective_with,
+                            package: &package.name,
+                            title: &title,
+                            callable: &callable,
+                            fields: &fields,
+                            reserved: &reserved,
+                            doc,
+                            own: Some(i),
+                            lock,
+                            stand,
+                            gone: &gone,
+                            pickup: pickup.as_ref(),
+                            inline: &[],
+                            enhanced: None,
+                        };
+                        if let Ok(Some(canonical)) = crate::enhance::compile_project_prompt(&raw_call) {
+                            let cancel = Some(vlm_routes::project_cancel_signal(&api, &self.project.root));
+                            let outcome = api
+                                .enhancer
+                                .enhance_canonical(
+                                    &api,
+                                    crate::enhance::EnhanceRequest {
+                                        package: &package.name,
+                                        entrypoint: &maker.function,
+                                        model_target: &model_key,
+                                        callable: &callable,
+                                        interface: Some(&iface),
+                                        made: &asset.made,
+                                        canonical: &canonical,
+                                        mode: enhancer_mode,
+                                        project_id: Some(&self.project.id),
+                                        on: target.on.clone(),
+                                        hub: target.hub.clone(),
+                                        agreed: None,
+                                        speculative: false,
+                                        force: false,
+                                        hard_fail: false,
+                                        cancel,
+                                    },
+                                )
+                                .await;
+                            match outcome {
+                                Ok(crate::enhance::EnhanceOutcome::Enhanced(res)) => {
+                                    let ep = res.to_crdt_entry(standing.basis.clone());
+                                    let _ = vlm_routes::persist_enhanced_prompt(
+                                        self.folder(),
+                                        &name,
+                                        &model_key,
+                                        standing.basis.as_deref(),
+                                        ep.clone(),
+                                        false,
+                                    );
+                                    active_enhanced = Some(ep);
+                                }
+                                Ok(crate::enhance::EnhanceOutcome::Skipped { note }) => {
+                                    enhance_note = Some(note);
+                                }
+                                Ok(crate::enhance::EnhanceOutcome::Off) | Err(_) => {}
+                            }
+                        }
+                    }
+                }
+            }
+            let inputs = doc.key_with_enhanced(i, &standing.reads, active_enhanced.as_ref());
+            let call = binder::Call { name: &name, tool: &effective_with, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &gone, pickup: pickup.as_ref(), inline: &[], enhanced: active_enhanced.as_ref() };
             let mut bound = binder::bind(&call)?;
             self.cut(&mut bound, lock).await.map_err(|why| cannot(&name, why))?;
             let (mut input, mut warnings, unused) = (bound.payload, bound.warnings, bound.unused);
@@ -6434,9 +6523,9 @@ impl Walk {
                 return self.folder().update_walk(|walk| settle(&mut walk.walk));
             }
             warnings.iter().for_each(|message| self.say(Told::Warning { message: message.clone(), name: None }));
-            if explicit_rewriter.is_some() {
+            if let Some(note) = enhance_note {
                 self.say(Told::Said {
-                    message: format!("{name}: Prompt enhancement is disabled while being rebuilt (cl-1454); sending original prompt verbatim."),
+                    message: format!("{name}: {note}"),
                     name: Some(name.clone()),
                 });
             }
@@ -6455,7 +6544,17 @@ impl Walk {
                 }
                 None => (None, None),
             };
-            let version_fields = doc.authoring_fields(i);
+            let mut version_fields = doc.authoring_fields(i);
+            if let Some(ref ep) = active_enhanced
+                && !model_key.is_empty()
+            {
+                let mut enhanced_map = asset.enhanced.clone();
+                enhanced_map.insert(model_key.clone(), ep.clone());
+                version_fields.insert(
+                    format::ENHANCED.to_owned(),
+                    format::enhanced_to_value(&enhanced_map),
+                );
+            }
             let version_text = doc.text(i, false);
             // Its id is its take's, from the render that asked it (cl-945).
             let mut version = Version { id: key.clone(), inputs: inputs.clone(), warnings, text: version_text, fields: Some(version_fields), routed: routed_provenance, ..Default::default() };

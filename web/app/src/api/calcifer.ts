@@ -3453,6 +3453,10 @@ dev: boolean,
  */
 use_ssh: boolean,
 /**
+ * Global prompt enhancement mode (`"qwen4"`, `"official"`, or `"off"`).
+ */
+prompt_enhancer: string,
+/**
  * Full list of effective configuration keys known to this build (`cozy config`).
  */
 entries?: Array<ConfigEntry>, };

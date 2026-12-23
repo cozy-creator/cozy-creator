@@ -237,13 +237,19 @@ fn context(
     let fields = schema.map(|tool| tool.fields.as_slice());
     let written = asset.written.as_ref().unwrap_or(&asset.inputs);
     let (original, primary) = saved_field(written, fields, &asked.field)?;
-    if matches!(asked.source, Source::Enhanced) {
+    let stand = doc.stand(lock);
+    let enhanced_in_force = primary
+        .then(|| doc.enhanced_in_force(asset_idx, &stand))
+        .flatten();
+    if matches!(asked.source, Source::Enhanced) && enhanced_in_force.is_none() {
         return Err(Error::new(
             Kind::Validation,
             "prompt_enhanced_missing",
-            "Prompt enhancement is disabled while being rebuilt (cl-1454).",
+            "No fresh enhanced prompt is saved for this node yet.",
         ));
     }
+    let use_enhanced = matches!(asked.source, Source::Active | Source::Enhanced)
+        && enhanced_in_force.is_some();
     let manual_neg = primary
         .then(|| written.get("negative_prompt").and_then(Value::as_str))
         .flatten();
@@ -265,7 +271,6 @@ fn context(
     };
     let tags = doc.tags(asset_idx).map_or(&[][..], Vec::as_slice);
     let expanded = doc.expand_text_mentions(original, tags);
-    let stand = doc.stand(lock);
     let (mentions, image_targets, _) = collect_context_from_prompts(
         folder,
         doc,
@@ -281,15 +286,34 @@ fn context(
         .as_deref()
         .and_then(|model| cache.expert_for(hub, model));
 
+    let effective_prompt = if use_enhanced {
+        enhanced_in_force
+            .and_then(|ep| ep.prompt_non_empty())
+            .or(Some(original))
+    } else {
+        Some(original)
+    };
+    let effective_neg = if supports_negative {
+        if use_enhanced {
+            enhanced_in_force
+                .and_then(|ep| ep.negative_non_empty())
+                .or_else(|| manual_neg.filter(|s| !s.trim().is_empty()))
+        } else {
+            manual_neg.filter(|s| !s.trim().is_empty())
+        }
+    } else {
+        None
+    };
+
     let mut payload = json!({
         "rev": rev,
         "name": asset.name,
         "tool": tool_id,
-        "source": "original",
+        "source": if use_enhanced { "enhanced" } else { "original" },
         "original": { "prompt": original, "negative_prompt": manual_neg },
         "effective": ContextPrompt {
-            prompt: Some(original),
-            negative_prompt: if supports_negative { manual_neg.filter(|s| !s.trim().is_empty()) } else { None },
+            prompt: effective_prompt,
+            negative_prompt: effective_neg,
         },
         "model_key": (!private_model && !is_auto).then_some(model_key),
         "model_redacted": private_model,

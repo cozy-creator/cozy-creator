@@ -105,6 +105,8 @@ pub struct CalciferConfig {
     /// Automatically attach the local default SSH public key to every rental; requires top-level `dev = true`.
     #[serde(default)]
     pub use_ssh: bool,
+    /// Global prompt enhancement mode (`qwen4`, `official`, or `off`). Absent: `qwen4`.
+    pub prompt_enhancer: Option<crate::canonical_prompt::EnhancerMode>,
 }
 
 /// `[machine]`: this computer's machine (Engine, `cozy machine serve`), which judges these. A
@@ -366,6 +368,20 @@ pub fn read_default_ssh_public_key(user_home: &Path) -> Result<(PathBuf, String)
 /// Persist whether anonymous performance data is sent (`calcifer.send_performance_data`). Returns the previous setting.
 pub fn set_send_performance_data(home: &Home, send: bool) -> Result<Option<bool>, Error> {
     set_calcifer(home, "send_performance_data", Some(toml_edit::value(send)), |config| config.calcifer.send_performance_data)
+}
+
+/// Persist the global prompt enhancement mode (`calcifer.prompt_enhancer`).
+pub fn set_prompt_enhancer(
+    home: &Home,
+    mode: crate::canonical_prompt::EnhancerMode,
+) -> Result<(), Error> {
+    let _ = set_calcifer(
+        home,
+        "prompt_enhancer",
+        Some(toml_edit::value(mode.as_str())),
+        |config| config.calcifer.prompt_enhancer,
+    )?;
+    Ok(())
 }
 
 /// Atomically persist `dev` and `[calcifer]` settings (`send_performance_data`, `use_ssh`) while
@@ -887,6 +903,7 @@ pub const CONFIG_KEYS: &[KeySpec] = &[
     KeySpec { key: "civitai_token", secret: true, dev_only: false, applies_live: false, kind: KeyKind::Secret },
     KeySpec { key: "calcifer.port", secret: false, dev_only: false, applies_live: false, kind: KeyKind::U16 },
     KeySpec { key: "calcifer.send_performance_data", secret: false, dev_only: false, applies_live: true, kind: KeyKind::Bool },
+    KeySpec { key: "calcifer.prompt_enhancer", secret: false, dev_only: false, applies_live: true, kind: KeyKind::String },
     KeySpec { key: "calcifer.use_ssh", secret: false, dev_only: true, applies_live: true, kind: KeyKind::Bool },
     KeySpec { key: "calcifer.development_web", secret: false, dev_only: true, applies_live: false, kind: KeyKind::String },
     KeySpec { key: "calcifer.diagnostics", secret: false, dev_only: true, applies_live: false, kind: KeyKind::Bool },
@@ -915,6 +932,7 @@ pub const CONFIG_KEYS: &[KeySpec] = &[
 pub fn key_spec(key: &str) -> Option<&'static KeySpec> {
     let canonical = match key.trim() {
         "send_performance_data" => "calcifer.send_performance_data",
+        "prompt_enhancer" => "calcifer.prompt_enhancer",
         "use_ssh" => "calcifer.use_ssh",
         other => other,
     };
@@ -947,6 +965,7 @@ fn format_config_value(config: &Config, key: &str) -> String {
         "civitai_token" => if config.civitai_token.is_some() { "set".into() } else { "unset".into() },
         "calcifer.port" => config.calcifer.port.map_or_else(|| DEFAULT_CALCIFER_PORT.to_string(), |p| p.to_string()),
         "calcifer.send_performance_data" => config.calcifer.send_performance_data.unwrap_or(true).to_string(),
+        "calcifer.prompt_enhancer" => config.calcifer.prompt_enhancer.unwrap_or_default().as_str().to_owned(),
         "calcifer.use_ssh" => config.calcifer.use_ssh.to_string(),
         "calcifer.development_web" => config.calcifer.development_web.map_or_else(String::new, |a| a.to_string()),
         "calcifer.diagnostics" => config.calcifer.diagnostics.to_string(),

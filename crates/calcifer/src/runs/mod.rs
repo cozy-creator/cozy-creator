@@ -407,18 +407,6 @@ async fn request_with_priority_inner(
             Ok(Submitted { run, replay: false, notes, preparing: true, lock })
         }
         Prepared::Run { mut submit, mut notes, offers } => {
-            if let Some(raw_rewriter) = ask.rewriter.as_deref().map(str::trim)
-                && !raw_rewriter.is_empty()
-                && !matches!(
-                    raw_rewriter.to_ascii_lowercase().as_str(),
-                    "auto" | "default" | "off" | "raw" | "none"
-                )
-            {
-                notes.push(Note {
-                    level: NoteLevel::Info,
-                    message: "Prompt enhancement is disabled while being rebuilt (cl-1454); sending original prompt verbatim.".to_owned(),
-                });
-            }
             submit.spec.priority = priority;
             if let Some(auto) = auto_note {
                 notes.insert(0, auto);

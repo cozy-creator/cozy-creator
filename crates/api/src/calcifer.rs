@@ -2879,6 +2879,9 @@ pub struct Settings {
     /// Automatically attach the local default SSH public key to every rental; requires `dev = true`.
     #[serde(default)]
     pub use_ssh: bool,
+    /// Global prompt enhancement mode (`"qwen4"`, `"official"`, or `"off"`).
+    #[serde(default)]
+    pub prompt_enhancer: String,
     /// Full list of effective configuration keys known to this build (`cozy config`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entries: Vec<ConfigEntry>,

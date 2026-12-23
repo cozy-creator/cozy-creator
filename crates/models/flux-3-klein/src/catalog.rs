@@ -301,6 +301,7 @@ pub(super) const MODEL: ModelSpec = ModelSpec {
     canvas: Some(CanvasPolicy { grid: 16, min_side: 64, max_side: 4096, max_mp: 4.0, default_mp: 4.0 }),
     prompting: PROMPTING,
     prompting_profiles: PROMPTING_PROFILES,
+    prompt_guide: Some(include_str!("../PROMPT_GUIDE.md")),
     recipes: &[],
     retired_fields: RETIRED_FIELDS,
 };

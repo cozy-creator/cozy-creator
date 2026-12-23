@@ -105,6 +105,26 @@ export interface CaptionAssetResponse {
   description: string
 }
 
+/** Request payload for `POST /v1/projects/{id}/assets/{name}/enhance`. */
+export interface EnhanceAssetRequest {
+  mode?: string
+  speculative?: boolean
+  force?: boolean
+}
+
+/** Response returned from `POST /v1/projects/{id}/assets/{name}/enhance`. */
+export interface EnhanceAssetResponse {
+  status: "enhanced" | "cached" | "skipped" | "off"
+  model_key?: string
+  prompt?: string
+  rewriter?: string | null
+  rewriter_label?: string | null
+  manual?: boolean
+  reused?: boolean
+  timing_ms?: number
+  note?: string
+}
+
 /** Normalized `[0..1]` source-image crop payload for `POST /v1/projects/{id}/assets/{name}/crop`. */
 export interface CropAssetRequest {
   version?: number
@@ -738,6 +758,22 @@ export class Client {
     return this.write(
       "POST",
       `${project(id)}/assets/${encodeURIComponent(name)}/caption`,
+      body,
+      undefined,
+      { once: signal },
+    )
+  }
+
+  /** Runs memoized Layer 2 prompt enhancement (`POST /v1/projects/{id}/assets/{name}/enhance`) and persists the result into project CRDT state. */
+  enhanceAsset(
+    id: string,
+    name: string,
+    body: EnhanceAssetRequest = {},
+    signal?: AbortSignal,
+  ): Promise<EnhanceAssetResponse> {
+    return this.write(
+      "POST",
+      `${project(id)}/assets/${encodeURIComponent(name)}/enhance`,
       body,
       undefined,
       { once: signal },
