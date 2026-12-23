@@ -360,6 +360,49 @@ enum TensorBacking {
     },
 }
 
+impl TensorBacking {
+    #[inline]
+    fn kind_name(&self) -> &'static str {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::CudaDevice(_) => "CudaDevice",
+            Self::CpuResident(_) => "CpuResident",
+            Self::HostRamTier { .. } => "HostRamTier",
+        }
+    }
+}
+
+fn validate_write_slice_run_bounds(
+    runs: &[(usize, usize, usize)],
+    dst_len: usize,
+    src_len: usize,
+    context: &str,
+) -> Result<(), ExecError> {
+    for &(dst_off, src_off, len) in runs {
+        let dst_end = dst_off.checked_add(len).ok_or_else(|| ExecError::Backend {
+            context: context.to_owned(),
+            detail: format!("destination range overflow: {dst_off} + {len}"),
+        })?;
+        if dst_end > dst_len {
+            return Err(ExecError::Backend {
+                context: context.to_owned(),
+                detail: format!("destination range {dst_off}..{dst_end} out of bounds (len={dst_len})"),
+            });
+        }
+        let src_end = src_off.checked_add(len).ok_or_else(|| ExecError::Backend {
+            context: context.to_owned(),
+            detail: format!("source range overflow: {src_off} + {len}"),
+        })?;
+        if src_end > src_len {
+            return Err(ExecError::Backend {
+                context: context.to_owned(),
+                detail: format!("source range {src_off}..{src_end} out of bounds (len={src_len})"),
+            });
+        }
+    }
+    Ok(())
+}
+
 struct TensorEntry {
     generation: u64,
     desc: TensorDesc,
@@ -738,6 +781,20 @@ impl DeviceTensorStore {
         Ok(matches!(entry.backing, TensorBacking::HostRamTier { .. }))
     }
 
+    /// True when `handle` is currently backed by a live `CudaDevice` allocation (NOT host RAM).
+    pub(crate) fn is_cuda_device(&self, handle: &DeviceTensorId) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            self.lookup_entry(handle, "is_cuda_device")
+                .is_ok_and(|entry| matches!(entry.backing, TensorBacking::CudaDevice(_)))
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = handle;
+            false
+        }
+    }
+
     pub(crate) fn touch_handle(&mut self, handle: &DeviceTensorId) {
         let seq = self.next_touch();
         if let Some(entry) = self.entries.get_mut(&handle.id)
@@ -748,11 +805,13 @@ impl DeviceTensorStore {
     }
 
     /// Return coldest (LRU) currently device-resident handles covering at least `target_bytes`,
-    /// preferring tensors NOT in `protected_ids` first (`Q1 Option-B`).
-    pub(crate) fn evict_lru_to_host_ram_candidates(
+    /// preferring tensors NOT in `protected_ids` first (`Q1 Option-B`) and strictly excluding any
+    /// handle in `never_evict_ids` (such as active in-place `DeviceDirect` decode state buffers).
+    pub(crate) fn evict_lru_to_host_ram_candidates_excluding(
         &self,
         target_bytes: u64,
         protected_ids: &BTreeSet<u64>,
+        never_evict_ids: &BTreeSet<u64>,
     ) -> Vec<DeviceTensorId> {
         if target_bytes == 0 {
             return Vec::new();
@@ -761,7 +820,10 @@ impl DeviceTensorStore {
             .entries
             .iter()
             .filter_map(|(&id, e)| {
-                if matches!(e.backing, TensorBacking::HostRamTier { .. }) || e.byte_len == 0 {
+                if matches!(e.backing, TensorBacking::HostRamTier { .. })
+                    || e.byte_len == 0
+                    || never_evict_ids.contains(&id)
+                {
                     return None;
                 }
                 let is_protected = protected_ids.contains(&id);
@@ -789,6 +851,17 @@ impl DeviceTensorStore {
             picked.push(handle);
         }
         picked
+    }
+
+    /// Return coldest (LRU) currently device-resident handles covering at least `target_bytes`,
+    /// preferring tensors NOT in `protected_ids` first (`Q1 Option-B`).
+    #[allow(dead_code)]
+    pub(crate) fn evict_lru_to_host_ram_candidates(
+        &self,
+        target_bytes: u64,
+        protected_ids: &BTreeSet<u64>,
+    ) -> Vec<DeviceTensorId> {
+        self.evict_lru_to_host_ram_candidates_excluding(target_bytes, protected_ids, &BTreeSet::new())
     }
 
     /// Planner-owned eviction from CPU-resident backing into the `PinnedHostBudget`-charged
@@ -1383,18 +1456,34 @@ impl DeviceTensorStore {
         let update_bytes = {
             let upd_entry = self.lookup_entry(update, "in_place_write_slice_cpu")?;
             match &upd_entry.backing {
-                TensorBacking::CpuResident(arc) => Arc::clone(arc),
-                _ => return Ok(None),
+                TensorBacking::CpuResident(arc) | TensorBacking::HostRamTier { bytes: arc, .. } => {
+                    Arc::clone(arc)
+                }
+                #[cfg(feature = "cuda")]
+                TensorBacking::CudaDevice(_) => {
+                    return Err(ExecError::Backend {
+                        context: "in_place_write_slice_cpu".to_owned(),
+                        detail: "cannot write CudaDevice update via CPU-only slice path".to_owned(),
+                    });
+                }
             }
         };
 
         let entry = self.entries.get_mut(&prior.current.id).expect("validated");
-        let TensorBacking::CpuResident(ref mut arc) = entry.backing else {
-            return Ok(None);
+        let arc = match &mut entry.backing {
+            TensorBacking::CpuResident(arc) | TensorBacking::HostRamTier { bytes: arc, .. } => arc,
+            #[cfg(feature = "cuda")]
+            TensorBacking::CudaDevice(_) => {
+                return Err(ExecError::Backend {
+                    context: "in_place_write_slice_cpu".to_owned(),
+                    detail: "cannot write CudaDevice target via CPU-only slice path".to_owned(),
+                });
+            }
         };
         let Some(base_mut) = Arc::get_mut(arc) else {
             return Ok(None);
         };
+        validate_write_slice_run_bounds(&runs, base_mut.len(), update_bytes.len(), "in_place_write_slice_cpu")?;
         let total_undo: usize = runs.iter().map(|&(_, _, len)| len).sum();
         let mut saved = vec![0u8; total_undo];
         let mut copy_ctx = (&mut *base_mut, &mut saved);
@@ -1458,32 +1547,48 @@ impl DeviceTensorStore {
         }))
     }
 
-    /// Restore a CPU [`SliceUndoRegion`] after an aborted state group commit.
+    /// Restore a CPU or `HostRamTier` [`SliceUndoRegion`] after an aborted state group commit.
     pub fn restore_undo_region_cpu(&mut self, undo: SliceUndoRegion) -> Result<(), ExecError> {
         let Some(saved) = undo.saved_cpu else {
             return Ok(());
         };
         self.validate_handle(&undo.target, None, None, "restore_undo_region_cpu")?;
         let entry = self.entries.get_mut(&undo.target.id).expect("validated");
-        let TensorBacking::CpuResident(ref mut arc) = entry.backing else {
-            return Err(ExecError::Backend {
-                context: "restore_undo_region_cpu".to_owned(),
-                detail: "target backing is no longer CpuResident".to_owned(),
-            });
+        let arc = match &mut entry.backing {
+            TensorBacking::CpuResident(arc) | TensorBacking::HostRamTier { bytes: arc, .. } => arc,
+            #[cfg(feature = "cuda")]
+            TensorBacking::CudaDevice(_) => {
+                return Err(ExecError::Backend {
+                    context: "restore_undo_region_cpu".to_owned(),
+                    detail: "target backing is CudaDevice; requires restore_undo_region_cuda"
+                        .to_owned(),
+                });
+            }
         };
         let base_mut = Arc::make_mut(arc);
         let mut cursor = 0usize;
         for &(dst_off, _, len) in &undo.runs {
-            base_mut[dst_off..dst_off + len].copy_from_slice(&saved[cursor..cursor + len]);
+            let base_len = base_mut.len();
+            let dst = base_mut
+                .get_mut(dst_off..dst_off + len)
+                .ok_or_else(|| ExecError::Backend {
+                    context: "restore_undo_region_cpu".to_owned(),
+                    detail: format!(
+                        "restore range {dst_off}..{} out of bounds (len={base_len})",
+                        dst_off + len
+                    ),
+                })?;
+            dst.copy_from_slice(&saved[cursor..cursor + len]);
             cursor += len;
         }
         Ok(())
     }
 
-    /// CUDA counterpart of [`Self::in_place_write_slice_cpu`]: allocates undo scratch sized ONLY
-    /// to `update.byte_len()`, saves ALL overwritten runs before mutating any destination run,
-    /// and immediately restores any already-written runs from `undo_buf` if a copy/driver error
-    /// occurs halfway through writing runs (`A15`).
+    /// CUDA counterpart of [`Self::in_place_write_slice_cpu`]: supports all resident backing
+    /// combinations (`CudaDevice`, `HostRamTier`, `CpuResident`), returning `Ok(None)` strictly
+    /// when the state slot is aliased (`refcount > max_unaliased_refs`, self-alias, or shared host
+    /// `Arc`). Saves ONLY the overwritten runs for transactional rollback (`A15`) and falls back to
+    /// host-RAM undo storage if GPU undo allocation hits OOM under tight VRAM caps (`cr-454`).
     #[cfg(feature = "cuda")]
     pub(crate) fn in_place_write_slice_cuda(
         &mut self,
@@ -1526,55 +1631,273 @@ impl DeviceTensorStore {
             prior.current.desc.dtype.byte_size(),
             "in_place_write_slice_cuda",
         )?;
-        let (base_ptr, upd_ptr) = {
+        let (base_is_cuda, upd_is_cuda) = {
             let base_entry = self.lookup_entry(&prior.current, "in_place_write_slice_cuda")?;
             let upd_entry = self.lookup_entry(update, "in_place_write_slice_cuda")?;
-            match (&base_entry.backing, &upd_entry.backing) {
-                (TensorBacking::CudaDevice(b), TensorBacking::CudaDevice(u)) => (b.ptr(), u.ptr()),
-                _ => return Ok(None),
-            }
+            (
+                matches!(base_entry.backing, TensorBacking::CudaDevice(_)),
+                matches!(upd_entry.backing, TensorBacking::CudaDevice(_)),
+            )
         };
         let total_undo: usize = runs.iter().map(|&(_, _, len)| len).sum();
-        let alloc_len = if total_undo == 0 {
-            0
-        } else {
-            total_undo.max(256)
-        };
-        let undo_buf = DeviceBuf::alloc_on_stream(
-            cuda.driver_arc(),
-            cuda.device(),
-            alloc_len,
-            cuda.compute_stream(),
-        )
-        .map_err(|e| map_cuda_store_err("in_place_write_slice_undo_alloc", alloc_len as u64, e))?;
-        let undo_ptr = undo_buf.ptr();
-        let mut unit_ctx = ();
-        apply_write_slice_runs_transactional(
-            &mut unit_ctx,
-            &runs,
-            |(), _, undo_off, dst_off, len| {
-                cuda.dtod_async(undo_ptr + undo_off as u64, base_ptr + dst_off as u64, len)
-                    .map_err(|e| {
-                        map_cuda_store_err("in_place_write_slice_save_undo", len as u64, e)
-                    })
-            },
-            |(), _, dst_off, src_off, len| {
-                cuda.dtod_async(base_ptr + dst_off as u64, upd_ptr + src_off as u64, len)
-                    .map_err(|e| map_cuda_store_err("in_place_write_slice_apply", len as u64, e))
-            },
-            |(), dst_off, undo_off, len| {
-                cuda.dtod_async(base_ptr + dst_off as u64, undo_ptr + undo_off as u64, len)
-                    .map_err(|e| map_cuda_store_err("in_place_write_slice_rollback", len as u64, e))
-            },
-            |original, rollback| failed_slice_restore(&prior.current, original, rollback),
-        )?;
-        Ok(Some(SliceUndoRegion {
-            slot_id,
-            target: prior.current,
-            runs,
-            saved_cpu: None,
-            saved_cuda: Some(undo_buf),
-        }))
+        let stream = cuda.compute_stream();
+
+        match (base_is_cuda, upd_is_cuda) {
+            (false, false) => {
+                return self.in_place_write_slice_cpu(
+                    slot_id,
+                    expected_version,
+                    update,
+                    axis_starts,
+                    max_unaliased_refs,
+                );
+            }
+            (true, true) => {
+                let (base_ptr, base_len, upd_ptr, upd_len) = {
+                    let base_entry = self.lookup_entry(&prior.current, "in_place_write_slice_cuda")?;
+                    let upd_entry = self.lookup_entry(update, "in_place_write_slice_cuda")?;
+                    match (&base_entry.backing, &upd_entry.backing) {
+                        (TensorBacking::CudaDevice(b), TensorBacking::CudaDevice(u)) => {
+                            (b.ptr(), b.bytes(), u.ptr(), u.bytes())
+                        }
+                        _ => unreachable!("verified both CudaDevice"),
+                    }
+                };
+                validate_write_slice_run_bounds(
+                    &runs,
+                    base_len,
+                    upd_len,
+                    "in_place_write_slice_cuda(cuda<-cuda)",
+                )?;
+                let alloc_len = if total_undo == 0 {
+                    0
+                } else {
+                    total_undo.max(256)
+                };
+                match DeviceBuf::alloc_on_stream(
+                    cuda.driver_arc(),
+                    cuda.device(),
+                    alloc_len,
+                    stream,
+                ) {
+                    Ok(undo_buf) => {
+                        let undo_ptr = undo_buf.ptr();
+                        let mut unit_ctx = ();
+                        apply_write_slice_runs_transactional(
+                            &mut unit_ctx,
+                            &runs,
+                            |(), _, undo_off, dst_off, len| {
+                                cuda.dtod_async(undo_ptr + undo_off as u64, base_ptr + dst_off as u64, len)
+                                    .map_err(|e| {
+                                        map_cuda_store_err("in_place_write_slice_save_undo", len as u64, e)
+                                    })
+                            },
+                            |(), _, dst_off, src_off, len| {
+                                cuda.dtod_async(base_ptr + dst_off as u64, upd_ptr + src_off as u64, len)
+                                    .map_err(|e| map_cuda_store_err("in_place_write_slice_apply", len as u64, e))
+                            },
+                            |(), dst_off, undo_off, len| {
+                                cuda.dtod_async(base_ptr + dst_off as u64, undo_ptr + undo_off as u64, len)
+                                    .map_err(|e| map_cuda_store_err("in_place_write_slice_rollback", len as u64, e))
+                            },
+                            |original, rollback| failed_slice_restore(&prior.current, original, rollback),
+                        )?;
+                        Ok(Some(SliceUndoRegion {
+                            slot_id,
+                            target: prior.current,
+                            runs,
+                            saved_cpu: None,
+                            saved_cuda: Some(undo_buf),
+                        }))
+                    }
+                    Err(crate::Error::OutOfMemory(_))
+                    | Err(crate::Error::ForeignMemoryPressure { .. }) => {
+                        let base_entry = self.lookup_entry(&prior.current, "in_place_write_slice_cuda")?;
+                        let TensorBacking::CudaDevice(base_buf) = &base_entry.backing else {
+                            unreachable!("verified CudaDevice");
+                        };
+                        let mut saved = vec![0u8; total_undo];
+                        apply_write_slice_runs_transactional(
+                            &mut saved,
+                            &runs,
+                            |undo, _, undo_off, dst_off, len| {
+                                base_buf
+                                    .download_at_sync(dst_off, &mut undo[undo_off..undo_off + len], stream)
+                                    .map_err(|e| {
+                                        map_cuda_store_err("in_place_write_slice_save_undo_host", len as u64, e)
+                                    })
+                            },
+                            |_, _, dst_off, src_off, len| {
+                                cuda.dtod_async(base_ptr + dst_off as u64, upd_ptr + src_off as u64, len)
+                                    .map_err(|e| map_cuda_store_err("in_place_write_slice_apply", len as u64, e))
+                            },
+                            |undo, dst_off, undo_off, len| {
+                                base_buf
+                                    .upload_at_sync(dst_off, &undo[undo_off..undo_off + len], stream)
+                                    .map_err(|e| {
+                                        map_cuda_store_err("in_place_write_slice_rollback_host", len as u64, e)
+                                    })
+                            },
+                            |original, rollback| failed_slice_restore(&prior.current, original, rollback),
+                        )?;
+                        Ok(Some(SliceUndoRegion {
+                            slot_id,
+                            target: prior.current,
+                            runs,
+                            saved_cpu: Some(saved),
+                            saved_cuda: None,
+                        }))
+                    }
+                    Err(e) => Err(map_cuda_store_err(
+                        "in_place_write_slice_undo_alloc",
+                        alloc_len as u64,
+                        e,
+                    )),
+                }
+            }
+            (true, false) => {
+                // Destination is CudaDevice; update is HostRamTier/CpuResident.
+                let upd_bytes = {
+                    let upd_entry = self.lookup_entry(update, "in_place_write_slice_cuda")?;
+                    match &upd_entry.backing {
+                        TensorBacking::HostRamTier { bytes, .. } | TensorBacking::CpuResident(bytes) => {
+                            Arc::clone(bytes)
+                        }
+                        TensorBacking::CudaDevice(_) => unreachable!("verified host backing"),
+                    }
+                };
+                let base_entry = self.lookup_entry(&prior.current, "in_place_write_slice_cuda")?;
+                let TensorBacking::CudaDevice(base_buf) = &base_entry.backing else {
+                    unreachable!("verified CudaDevice");
+                };
+                validate_write_slice_run_bounds(
+                    &runs,
+                    base_buf.bytes(),
+                    upd_bytes.len(),
+                    "in_place_write_slice_cuda(cuda<-host)",
+                )?;
+                let mut saved = vec![0u8; total_undo];
+                apply_write_slice_runs_transactional(
+                    &mut saved,
+                    &runs,
+                    |undo, _, undo_off, dst_off, len| {
+                        base_buf
+                            .download_at_sync(dst_off, &mut undo[undo_off..undo_off + len], stream)
+                            .map_err(|e| {
+                                map_cuda_store_err("in_place_write_slice_save_undo_host", len as u64, e)
+                            })
+                    },
+                    |_, _, dst_off, src_off, len| {
+                        base_buf
+                            .upload_at_sync(dst_off, &upd_bytes[src_off..src_off + len], stream)
+                            .map_err(|e| {
+                                map_cuda_store_err("in_place_write_slice_apply_htod", len as u64, e)
+                            })
+                    },
+                    |undo, dst_off, undo_off, len| {
+                        base_buf
+                            .upload_at_sync(dst_off, &undo[undo_off..undo_off + len], stream)
+                            .map_err(|e| {
+                                map_cuda_store_err("in_place_write_slice_rollback_htod", len as u64, e)
+                            })
+                    },
+                    |original, rollback| failed_slice_restore(&prior.current, original, rollback),
+                )?;
+                Ok(Some(SliceUndoRegion {
+                    slot_id,
+                    target: prior.current,
+                    runs,
+                    saved_cpu: Some(saved),
+                    saved_cuda: None,
+                }))
+            }
+            (false, true) => {
+                // Destination is HostRamTier/CpuResident; update is CudaDevice.
+                // Check host Arc exclusivity BEFORE downloading from GPU so an aliased host buffer
+                // cleanly declines without wasting PCIe traffic.
+                let base_len = {
+                    let base_entry = self.lookup_entry(&prior.current, "in_place_write_slice_cuda")?;
+                    match &base_entry.backing {
+                        TensorBacking::HostRamTier { bytes, .. } | TensorBacking::CpuResident(bytes) => {
+                            if Arc::strong_count(bytes) > 1 {
+                                return Ok(None);
+                            }
+                            bytes.len()
+                        }
+                        TensorBacking::CudaDevice(_) => unreachable!("verified host backing"),
+                    }
+                };
+                // Download only the required source runs before mutating host destination.
+                let mut downloaded = vec![0u8; total_undo];
+                {
+                    let upd_entry = self.lookup_entry(update, "in_place_write_slice_cuda")?;
+                    let TensorBacking::CudaDevice(upd_buf) = &upd_entry.backing else {
+                        unreachable!("verified CudaDevice");
+                    };
+                    validate_write_slice_run_bounds(
+                        &runs,
+                        base_len,
+                        upd_buf.bytes(),
+                        "in_place_write_slice_cuda(host<-cuda)",
+                    )?;
+                    let mut cursor = 0usize;
+                    for &(_, src_off, len) in &runs {
+                        upd_buf
+                            .download_at_sync(src_off, &mut downloaded[cursor..cursor + len], stream)
+                            .map_err(|e| {
+                                map_cuda_store_err("in_place_write_slice_dtoh_src", len as u64, e)
+                            })?;
+                        cursor += len;
+                    }
+                }
+                let entry = self.entries.get_mut(&prior.current.id).expect("validated");
+                let arc = match &mut entry.backing {
+                    TensorBacking::HostRamTier { bytes, .. } | TensorBacking::CpuResident(bytes) => {
+                        bytes
+                    }
+                    TensorBacking::CudaDevice(_) => unreachable!("verified host backing"),
+                };
+                let Some(base_mut) = Arc::get_mut(arc) else {
+                    return Ok(None);
+                };
+                let mut saved = vec![0u8; total_undo];
+                let mut src_offsets = Vec::with_capacity(runs.len());
+                let mut cur = 0usize;
+                for &(_, _, len) in &runs {
+                    src_offsets.push(cur);
+                    cur += len;
+                }
+                let mut copy_ctx = (&mut *base_mut, &mut saved);
+                apply_write_slice_runs_transactional(
+                    &mut copy_ctx,
+                    &runs,
+                    |(base, undo), _, undo_off, dst_off, len| {
+                        undo[undo_off..undo_off + len]
+                            .copy_from_slice(&base[dst_off..dst_off + len]);
+                        Ok(())
+                    },
+                    |(base, _), idx, dst_off, _, len| {
+                        let d_off = src_offsets[idx];
+                        base[dst_off..dst_off + len]
+                            .copy_from_slice(&downloaded[d_off..d_off + len]);
+                        Ok(())
+                    },
+                    |(base, undo), dst_off, undo_off, len| {
+                        base[dst_off..dst_off + len]
+                            .copy_from_slice(&undo[undo_off..undo_off + len]);
+                        Ok(())
+                    },
+                    |original, rollback| failed_slice_restore(&prior.current, original, rollback),
+                )?;
+                Ok(Some(SliceUndoRegion {
+                    slot_id,
+                    target: prior.current,
+                    runs,
+                    saved_cpu: Some(saved),
+                    saved_cuda: None,
+                }))
+            }
+        }
     }
 
     #[cfg(feature = "cuda")]
@@ -1583,24 +1906,352 @@ impl DeviceTensorStore {
         cuda: &CudaEngineInner,
         undo: SliceUndoRegion,
     ) -> Result<(), ExecError> {
-        let Some(undo_buf) = undo.saved_cuda else {
-            return self.restore_undo_region_cpu(undo);
+        let stream = cuda.compute_stream();
+        if let Some(undo_buf) = undo.saved_cuda {
+            self.validate_handle(&undo.target, None, None, "restore_undo_region_cuda")?;
+            let entry = self.entries.get_mut(&undo.target.id).expect("validated");
+            match &mut entry.backing {
+                TensorBacking::CudaDevice(base_buf) => {
+                    let base_ptr = base_buf.ptr();
+                    let mut cursor = 0u64;
+                    for &(dst_off, _, len) in &undo.runs {
+                        cuda.dtod_async(base_ptr + dst_off as u64, undo_buf.ptr() + cursor, len)
+                            .map_err(|e| {
+                                map_cuda_store_err("restore_undo_region_cuda", len as u64, e)
+                            })?;
+                        cursor += len as u64;
+                    }
+                    return Ok(());
+                }
+                TensorBacking::HostRamTier { bytes: arc, .. } | TensorBacking::CpuResident(arc) => {
+                    let base_mut = Arc::make_mut(arc);
+                    let mut cursor = 0usize;
+                    for &(dst_off, _, len) in &undo.runs {
+                        let base_len = base_mut.len();
+                        let dst = base_mut
+                            .get_mut(dst_off..dst_off + len)
+                            .ok_or_else(|| ExecError::Backend {
+                                context: "restore_undo_region_cuda(host)".to_owned(),
+                                detail: format!(
+                                    "restore range {dst_off}..{} out of bounds (len={base_len})",
+                                    dst_off + len
+                                ),
+                            })?;
+                        undo_buf
+                            .download_at_sync(cursor, dst, stream)
+                            .map_err(|e| {
+                                map_cuda_store_err("restore_undo_region_cuda_dtoh", len as u64, e)
+                            })?;
+                        cursor += len;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        let Some(saved) = undo.saved_cpu else {
+            return Ok(());
         };
-        let entry = self.lookup_entry(&undo.target, "restore_undo_region_cuda")?;
-        let TensorBacking::CudaDevice(ref base_buf) = entry.backing else {
-            return Err(ExecError::Backend {
-                context: "restore_undo_region_cuda".to_owned(),
-                detail: "target backing is no longer CudaDevice".to_owned(),
+        self.validate_handle(&undo.target, None, None, "restore_undo_region_cuda")?;
+        let entry = self.entries.get_mut(&undo.target.id).expect("validated");
+        match &mut entry.backing {
+            TensorBacking::CudaDevice(base_buf) => {
+                let mut cursor = 0usize;
+                for &(dst_off, _, len) in &undo.runs {
+                    base_buf
+                        .upload_at_sync(dst_off, &saved[cursor..cursor + len], stream)
+                        .map_err(|e| {
+                            map_cuda_store_err("restore_undo_region_cuda_htod", len as u64, e)
+                        })?;
+                    cursor += len;
+                }
+                Ok(())
+            }
+            TensorBacking::HostRamTier { bytes: arc, .. } | TensorBacking::CpuResident(arc) => {
+                let base_mut = Arc::make_mut(arc);
+                let mut cursor = 0usize;
+                for &(dst_off, _, len) in &undo.runs {
+                    let base_len = base_mut.len();
+                    let dst = base_mut
+                        .get_mut(dst_off..dst_off + len)
+                        .ok_or_else(|| ExecError::Backend {
+                            context: "restore_undo_region_cuda(cpu_saved)".to_owned(),
+                            detail: format!(
+                                "restore range {dst_off}..{} out of bounds (len={base_len})",
+                                dst_off + len
+                            ),
+                        })?;
+                    dst.copy_from_slice(&saved[cursor..cursor + len]);
+                    cursor += len;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Initialize an unpublished, uniquely owned destination tensor from `src` at `axis_starts`
+    /// with validated source and destination ranges and ZERO undo allocation (`cr-454`).
+    ///
+    /// If the copy fails, the caller discards the unpublished destination; no published state is
+    /// modified. Any unexpected aliasing reports the exact refcount and both tensor backings.
+    pub fn write_slice_unpublished_cpu(
+        &mut self,
+        dst: &DeviceTensorId,
+        src: &DeviceTensorId,
+        axis_starts: &[usize],
+        max_unaliased_refs: usize,
+    ) -> Result<(), ExecError> {
+        self.validate_handle(dst, None, None, "write_slice_unpublished_cpu(dst)")?;
+        self.validate_handle(src, None, None, "write_slice_unpublished_cpu(src)")?;
+        let rc = self.refcount(dst)?;
+        let (dst_kind, src_kind) = (
+            self.lookup_entry(dst, "write_slice_unpublished_cpu(dst)")?.backing.kind_name(),
+            self.lookup_entry(src, "write_slice_unpublished_cpu(src)")?.backing.kind_name(),
+        );
+        if rc > max_unaliased_refs || dst.id == src.id {
+            return Err(ExecError::InvalidTensorBinding {
+                context: "write_slice_unpublished_cpu".to_owned(),
+                detail: format!(
+                    "unpublished destination handle {} aliased (refcount={rc}, max_unaliased_refs={max_unaliased_refs}, self_alias={}, dst_backing={dst_kind}, src_backing={src_kind})",
+                    dst.id,
+                    dst.id == src.id,
+                ),
+            });
+        }
+        if src.desc.dtype != dst.desc.dtype {
+            return Err(ExecError::InvalidTensorBinding {
+                context: "write_slice_unpublished_cpu".to_owned(),
+                detail: format!("source dtype {} != destination dtype {}", src.desc.dtype, dst.desc.dtype),
+            });
+        }
+        let runs = compute_write_slice_runs(
+            &dst.desc.shape,
+            &src.desc.shape,
+            axis_starts,
+            dst.desc.dtype.byte_size(),
+            "write_slice_unpublished_cpu",
+        )?;
+        let src_bytes = {
+            let s_entry = self.lookup_entry(src, "write_slice_unpublished_cpu(src)")?;
+            match &s_entry.backing {
+                TensorBacking::CpuResident(arc) | TensorBacking::HostRamTier { bytes: arc, .. } => {
+                    Arc::clone(arc)
+                }
+                #[cfg(feature = "cuda")]
+                TensorBacking::CudaDevice(_) => {
+                    return Err(ExecError::Backend {
+                        context: "write_slice_unpublished_cpu".to_owned(),
+                        detail: format!(
+                            "cannot copy CudaDevice source on CPU path (dst_backing={dst_kind}, src_backing={src_kind})"
+                        ),
+                    });
+                }
+            }
+        };
+        let d_entry = self.entries.get_mut(&dst.id).expect("validated");
+        let arc = match &mut d_entry.backing {
+            TensorBacking::CpuResident(arc) | TensorBacking::HostRamTier { bytes: arc, .. } => arc,
+            #[cfg(feature = "cuda")]
+            TensorBacking::CudaDevice(_) => {
+                return Err(ExecError::Backend {
+                    context: "write_slice_unpublished_cpu".to_owned(),
+                    detail: format!(
+                        "cannot write CudaDevice destination on CPU path (dst_backing={dst_kind}, src_backing={src_kind})"
+                    ),
+                });
+            }
+        };
+        let Some(dst_mut) = Arc::get_mut(arc) else {
+            return Err(ExecError::InvalidTensorBinding {
+                context: "write_slice_unpublished_cpu".to_owned(),
+                detail: format!(
+                    "unpublished destination handle {} host Arc is shared (strong_count={}, dst_backing={dst_kind}, src_backing={src_kind})",
+                    dst.id,
+                    Arc::strong_count(arc),
+                ),
             });
         };
-        let base_ptr = base_buf.ptr();
-        let mut cursor = 0u64;
-        for &(dst_off, _, len) in &undo.runs {
-            cuda.dtod_async(base_ptr + dst_off as u64, undo_buf.ptr() + cursor, len)
-                .map_err(|e| map_cuda_store_err("restore_undo_region_cuda", len as u64, e))?;
-            cursor += len as u64;
+        validate_write_slice_run_bounds(&runs, dst_mut.len(), src_bytes.len(), "write_slice_unpublished_cpu")?;
+        for &(dst_off, src_off, len) in &runs {
+            dst_mut[dst_off..dst_off + len].copy_from_slice(&src_bytes[src_off..src_off + len]);
         }
         Ok(())
+    }
+
+    /// CUDA counterpart of [`Self::write_slice_unpublished_cpu`]: supports all 4 combinations of
+    /// `CudaDevice` and `HostRamTier`/`CpuResident` under the active VRAM grant with zero undo
+    /// allocation and full range + backing diagnostics (`cr-454`).
+    #[cfg(feature = "cuda")]
+    pub(crate) fn write_slice_unpublished_cuda(
+        &mut self,
+        cuda: &CudaEngineInner,
+        dst: &DeviceTensorId,
+        src: &DeviceTensorId,
+        axis_starts: &[usize],
+        max_unaliased_refs: usize,
+    ) -> Result<(), ExecError> {
+        self.validate_handle(dst, None, None, "write_slice_unpublished_cuda(dst)")?;
+        self.validate_handle(src, None, None, "write_slice_unpublished_cuda(src)")?;
+        let rc = self.refcount(dst)?;
+        let (dst_kind, src_kind, dst_is_cuda, src_is_cuda) = {
+            let d = self.lookup_entry(dst, "write_slice_unpublished_cuda(dst)")?;
+            let s = self.lookup_entry(src, "write_slice_unpublished_cuda(src)")?;
+            (
+                d.backing.kind_name(),
+                s.backing.kind_name(),
+                matches!(d.backing, TensorBacking::CudaDevice(_)),
+                matches!(s.backing, TensorBacking::CudaDevice(_)),
+            )
+        };
+        if rc > max_unaliased_refs || dst.id == src.id {
+            return Err(ExecError::InvalidTensorBinding {
+                context: "write_slice_unpublished_cuda".to_owned(),
+                detail: format!(
+                    "unpublished destination handle {} aliased (refcount={rc}, max_unaliased_refs={max_unaliased_refs}, self_alias={}, dst_backing={dst_kind}, src_backing={src_kind})",
+                    dst.id,
+                    dst.id == src.id,
+                ),
+            });
+        }
+        if src.desc.dtype != dst.desc.dtype {
+            return Err(ExecError::InvalidTensorBinding {
+                context: "write_slice_unpublished_cuda".to_owned(),
+                detail: format!("source dtype {} != destination dtype {}", src.desc.dtype, dst.desc.dtype),
+            });
+        }
+        let runs = compute_write_slice_runs(
+            &dst.desc.shape,
+            &src.desc.shape,
+            axis_starts,
+            dst.desc.dtype.byte_size(),
+            "write_slice_unpublished_cuda",
+        )?;
+        let stream = cuda.compute_stream();
+
+        match (dst_is_cuda, src_is_cuda) {
+            (false, false) => {
+                self.write_slice_unpublished_cpu(dst, src, axis_starts, max_unaliased_refs)
+            }
+            (true, true) => {
+                let (dst_ptr, dst_len, src_ptr, src_len) = {
+                    let d = self.lookup_entry(dst, "write_slice_unpublished_cuda(dst)")?;
+                    let s = self.lookup_entry(src, "write_slice_unpublished_cuda(src)")?;
+                    match (&d.backing, &s.backing) {
+                        (TensorBacking::CudaDevice(db), TensorBacking::CudaDevice(sb)) => {
+                            (db.ptr(), db.bytes(), sb.ptr(), sb.bytes())
+                        }
+                        _ => unreachable!("verified both CudaDevice"),
+                    }
+                };
+                validate_write_slice_run_bounds(
+                    &runs,
+                    dst_len,
+                    src_len,
+                    "write_slice_unpublished_cuda(cuda<-cuda)",
+                )?;
+                for &(dst_off, src_off, len) in &runs {
+                    cuda.dtod_async(dst_ptr + dst_off as u64, src_ptr + src_off as u64, len)
+                        .map_err(|e| {
+                            map_cuda_store_err("write_slice_unpublished_dtod", len as u64, e)
+                        })?;
+                }
+                Ok(())
+            }
+            (true, false) => {
+                let src_bytes = {
+                    let s = self.lookup_entry(src, "write_slice_unpublished_cuda(src)")?;
+                    match &s.backing {
+                        TensorBacking::HostRamTier { bytes, .. } | TensorBacking::CpuResident(bytes) => {
+                            Arc::clone(bytes)
+                        }
+                        TensorBacking::CudaDevice(_) => unreachable!("verified host src"),
+                    }
+                };
+                let d = self.lookup_entry(dst, "write_slice_unpublished_cuda(dst)")?;
+                let TensorBacking::CudaDevice(dst_buf) = &d.backing else {
+                    unreachable!("verified CudaDevice dst");
+                };
+                validate_write_slice_run_bounds(
+                    &runs,
+                    dst_buf.bytes(),
+                    src_bytes.len(),
+                    "write_slice_unpublished_cuda(cuda<-host)",
+                )?;
+                for &(dst_off, src_off, len) in &runs {
+                    dst_buf
+                        .upload_at_sync(dst_off, &src_bytes[src_off..src_off + len], stream)
+                        .map_err(|e| {
+                            map_cuda_store_err("write_slice_unpublished_htod", len as u64, e)
+                        })?;
+                }
+                Ok(())
+            }
+            (false, true) => {
+                let (dst_len, dst_strong) = {
+                    let d = self.lookup_entry(dst, "write_slice_unpublished_cuda(dst)")?;
+                    match &d.backing {
+                        TensorBacking::HostRamTier { bytes, .. } | TensorBacking::CpuResident(bytes) => {
+                            (bytes.len(), Arc::strong_count(bytes))
+                        }
+                        TensorBacking::CudaDevice(_) => unreachable!("verified host dst"),
+                    }
+                };
+                if dst_strong > 1 {
+                    return Err(ExecError::InvalidTensorBinding {
+                        context: "write_slice_unpublished_cuda".to_owned(),
+                        detail: format!(
+                            "unpublished destination handle {} host Arc is shared (strong_count={dst_strong}, dst_backing={dst_kind}, src_backing={src_kind})",
+                            dst.id,
+                        ),
+                    });
+                }
+                let total_bytes: usize = runs.iter().map(|&(_, _, len)| len).sum();
+                let mut downloaded = vec![0u8; total_bytes];
+                {
+                    let s = self.lookup_entry(src, "write_slice_unpublished_cuda(src)")?;
+                    let TensorBacking::CudaDevice(src_buf) = &s.backing else {
+                        unreachable!("verified CudaDevice src");
+                    };
+                    validate_write_slice_run_bounds(
+                        &runs,
+                        dst_len,
+                        src_buf.bytes(),
+                        "write_slice_unpublished_cuda(host<-cuda)",
+                    )?;
+                    let mut cursor = 0usize;
+                    for &(_, src_off, len) in &runs {
+                        src_buf
+                            .download_at_sync(src_off, &mut downloaded[cursor..cursor + len], stream)
+                            .map_err(|e| {
+                                map_cuda_store_err("write_slice_unpublished_dtoh", len as u64, e)
+                            })?;
+                        cursor += len;
+                    }
+                }
+                let d_entry = self.entries.get_mut(&dst.id).expect("validated");
+                let arc = match &mut d_entry.backing {
+                    TensorBacking::HostRamTier { bytes, .. } | TensorBacking::CpuResident(bytes) => {
+                        bytes
+                    }
+                    TensorBacking::CudaDevice(_) => unreachable!("verified host dst"),
+                };
+                let Some(dst_mut) = Arc::get_mut(arc) else {
+                    return Err(ExecError::InvalidTensorBinding {
+                        context: "write_slice_unpublished_cuda".to_owned(),
+                        detail: format!(
+                            "unpublished destination handle {} host Arc became shared (dst_backing={dst_kind}, src_backing={src_kind})",
+                            dst.id,
+                        ),
+                    });
+                };
+                let mut cursor = 0usize;
+                for &(dst_off, _, len) in &runs {
+                    dst_mut[dst_off..dst_off + len]
+                        .copy_from_slice(&downloaded[cursor..cursor + len]);
+                    cursor += len;
+                }
+                Ok(())
+            }
+        }
     }
 
     pub fn copy_device_bytes_cpu(
@@ -1686,36 +2337,114 @@ impl DeviceTensorStore {
         }
         self.validate_handle(dst, None, None, "copy_device_bytes_cuda(dst)")?;
         self.validate_handle(src, None, None, "copy_device_bytes_cuda(src)")?;
-        let (dst_ptr, dst_len, src_ptr, src_len) = {
+        let (dst_is_cuda, src_is_cuda) = {
             let d_entry = self.lookup_entry(dst, "copy_device_bytes_cuda(dst)")?;
             let s_entry = self.lookup_entry(src, "copy_device_bytes_cuda(src)")?;
-            match (&d_entry.backing, &s_entry.backing) {
-                (TensorBacking::CudaDevice(db), TensorBacking::CudaDevice(sb)) => {
-                    (db.ptr(), db.bytes(), sb.ptr(), sb.bytes())
-                }
-                _ => {
-                    return self.copy_device_bytes_cpu(
-                        dst, dst_offset, src, src_offset, len_bytes,
-                    );
-                }
-            }
+            (
+                matches!(d_entry.backing, TensorBacking::CudaDevice(_)),
+                matches!(s_entry.backing, TensorBacking::CudaDevice(_)),
+            )
         };
-        if dst_offset.saturating_add(len_bytes) > dst_len
-            || src_offset.saturating_add(len_bytes) > src_len
-        {
-            return Err(ExecError::Backend {
-                context: "copy_device_bytes_cuda".to_owned(),
-                detail: format!(
-                    "out-of-bounds copy dst={dst_offset}+{len_bytes}/{dst_len} src={src_offset}+{len_bytes}/{src_len}"
-                ),
-            });
+        let stream = cuda.compute_stream();
+        match (dst_is_cuda, src_is_cuda) {
+            (false, false) => {
+                self.copy_device_bytes_cpu(dst, dst_offset, src, src_offset, len_bytes)
+            }
+            (true, true) => {
+                let (dst_ptr, dst_len, src_ptr, src_len) = {
+                    let d_entry = self.lookup_entry(dst, "copy_device_bytes_cuda(dst)")?;
+                    let s_entry = self.lookup_entry(src, "copy_device_bytes_cuda(src)")?;
+                    match (&d_entry.backing, &s_entry.backing) {
+                        (TensorBacking::CudaDevice(db), TensorBacking::CudaDevice(sb)) => {
+                            (db.ptr(), db.bytes(), sb.ptr(), sb.bytes())
+                        }
+                        _ => unreachable!("verified both CudaDevice"),
+                    }
+                };
+                if dst_offset.checked_add(len_bytes).is_none_or(|e| e > dst_len)
+                    || src_offset.checked_add(len_bytes).is_none_or(|e| e > src_len)
+                {
+                    return Err(ExecError::Backend {
+                        context: "copy_device_bytes_cuda".to_owned(),
+                        detail: format!(
+                            "out-of-bounds copy dst={dst_offset}+{len_bytes}/{dst_len} src={src_offset}+{len_bytes}/{src_len}"
+                        ),
+                    });
+                }
+                cuda.dtod_async(
+                    dst_ptr.saturating_add(dst_offset as u64),
+                    src_ptr.saturating_add(src_offset as u64),
+                    len_bytes,
+                )
+                .map_err(|e| map_cuda_store_err("copy_device_bytes_cuda", len_bytes as u64, e))
+            }
+            (true, false) => {
+                let src_bytes = {
+                    let s_entry = self.lookup_entry(src, "copy_device_bytes_cuda(src)")?;
+                    match &s_entry.backing {
+                        TensorBacking::CpuResident(arc)
+                        | TensorBacking::HostRamTier { bytes: arc, .. } => Arc::clone(arc),
+                        TensorBacking::CudaDevice(_) => unreachable!("verified host src"),
+                    }
+                };
+                let src_end = src_offset
+                    .checked_add(len_bytes)
+                    .ok_or_else(|| ExecError::Backend {
+                        context: "copy_device_bytes_cuda".to_owned(),
+                        detail: "source range overflow".to_owned(),
+                    })?;
+                let slice = src_bytes.get(src_offset..src_end).ok_or_else(|| ExecError::Backend {
+                    context: "copy_device_bytes_cuda".to_owned(),
+                    detail: format!(
+                        "source slice {src_offset}..{src_end} out of bounds {}",
+                        src_bytes.len()
+                    ),
+                })?;
+                let d_entry = self.lookup_entry(dst, "copy_device_bytes_cuda(dst)")?;
+                let TensorBacking::CudaDevice(db) = &d_entry.backing else {
+                    unreachable!("verified CudaDevice dst");
+                };
+                db.upload_at_sync(dst_offset, slice, stream)
+                    .map_err(|e| map_cuda_store_err("copy_device_bytes_cuda_htod", len_bytes as u64, e))
+            }
+            (false, true) => {
+                let mut downloaded = vec![0u8; len_bytes];
+                {
+                    let s_entry = self.lookup_entry(src, "copy_device_bytes_cuda(src)")?;
+                    let TensorBacking::CudaDevice(sb) = &s_entry.backing else {
+                        unreachable!("verified CudaDevice src");
+                    };
+                    sb.download_at_sync(src_offset, &mut downloaded, stream)
+                        .map_err(|e| {
+                            map_cuda_store_err("copy_device_bytes_cuda_dtoh", len_bytes as u64, e)
+                        })?;
+                }
+                let d_entry = self.entries.get_mut(&dst.id).expect("validated");
+                let arc = match &mut d_entry.backing {
+                    TensorBacking::CpuResident(arc)
+                    | TensorBacking::HostRamTier { bytes: arc, .. } => arc,
+                    TensorBacking::CudaDevice(_) => unreachable!("verified host dst"),
+                };
+                let base_mut = Arc::make_mut(arc);
+                let dst_end = dst_offset
+                    .checked_add(len_bytes)
+                    .ok_or_else(|| ExecError::Backend {
+                        context: "copy_device_bytes_cuda".to_owned(),
+                        detail: "destination range overflow".to_owned(),
+                    })?;
+                let base_len = base_mut.len();
+                let dst_slice = base_mut.get_mut(dst_offset..dst_end).ok_or_else(|| {
+                    ExecError::Backend {
+                        context: "copy_device_bytes_cuda".to_owned(),
+                        detail: format!(
+                            "destination slice {dst_offset}..{dst_end} out of bounds {base_len}"
+                        ),
+                    }
+                })?;
+                dst_slice.copy_from_slice(&downloaded);
+                Ok(())
+            }
         }
-        cuda.dtod_async(
-            dst_ptr.saturating_add(dst_offset as u64),
-            src_ptr.saturating_add(src_offset as u64),
-            len_bytes,
-        )
-        .map_err(|e| map_cuda_store_err("copy_device_bytes_cuda", len_bytes as u64, e))
     }
 
     pub fn abort_state(

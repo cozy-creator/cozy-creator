@@ -1234,6 +1234,9 @@ pub trait RequestHost {
     fn is_handle_unaliased(&self, _handle_id: u64, _max_refs: usize) -> bool {
         false
     }
+    fn is_handle_cuda_resident(&self, _handle_id: u64) -> bool {
+        false
+    }
     #[allow(private_interfaces)]
     fn run_graph_fast_host_outputs(
         &mut self,
@@ -1442,6 +1445,18 @@ pub trait RequestHost {
     }
     fn restore_undo_region(&mut self, _undo: SliceUndoRegion) -> AuthorResult<()> {
         Ok(())
+    }
+    fn write_slice_unpublished(
+        &mut self,
+        _dst_handle: u64,
+        _src_handle: u64,
+        _axis_starts: &[usize],
+        _max_unaliased_refs: usize,
+    ) -> AuthorResult<()> {
+        Err(AuthorError::Unsupported {
+            op: "RequestHost::write_slice_unpublished".into(),
+            detail: "unpublished slice write not implemented on this RequestHost".into(),
+        })
     }
     fn copy_device_bytes(
         &mut self,
@@ -5915,6 +5930,13 @@ impl RequestHost for SessionRequestHost<'_> {
             .is_ok_and(|rc| rc <= max_refs)
     }
 
+    fn is_handle_cuda_resident(&self, handle_id: u64) -> bool {
+        let Some(dev_id) = self.handles.get(&handle_id) else {
+            return false;
+        };
+        self.session.tensor_store().is_cuda_device(dev_id)
+    }
+
     #[allow(private_interfaces)]
     fn run_graph_fast_host_outputs(
         &mut self,
@@ -6553,6 +6575,25 @@ impl RequestHost for SessionRequestHost<'_> {
         self.session
             .restore_undo_region(undo)
             .inspect_err(|_| self.cancel_token.cancel())
+    }
+
+    fn write_slice_unpublished(
+        &mut self,
+        dst_handle: u64,
+        src_handle: u64,
+        axis_starts: &[usize],
+        max_unaliased_refs: usize,
+    ) -> AuthorResult<()> {
+        self.ensure_device_ready()?;
+        self.reclaim_dropped_handles();
+        let dst_dev = self
+            .lookup_device("write_slice_unpublished(dst)", dst_handle)?
+            .clone();
+        let src_dev = self
+            .lookup_device("write_slice_unpublished(src)", src_handle)?
+            .clone();
+        self.session
+            .write_slice_unpublished(&dst_dev, &src_dev, axis_starts, max_unaliased_refs)
     }
 
     fn copy_device_bytes(

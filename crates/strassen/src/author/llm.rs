@@ -6034,23 +6034,18 @@ where
     dst.k_slot_id = Some(ks);
     let (vs, _, _) = host.create_state(dst.v.handle_id())?;
     dst.v_slot_id = Some(vs);
-    let mut copy = |slot, handle, row| -> AuthorResult<()> {
-        if host
-            .in_place_write_slice(slot, 0, handle, &[0, row, 0, 0])?
-            .is_none()
-        {
-            return Err(AuthorError::InvalidOp {
-                op: "Session::private_kv_copy".into(),
-                detail: "fresh KV buffer unexpectedly aliased".into(),
-            });
-        }
-        Ok(())
+    // `dst` is an unpublished fresh candidate (refcount == 2: `handles` + its new `StateSlot`).
+    // Initialize it with validated source/destination ranges across both CUDA and HostRamTier
+    // backings without allocating transactional undo scratch; on any error `KvLayerState::drop`
+    // reclaims the unpublished candidate cleanly while published state remains untouched.
+    let mut copy = |dst_handle, src_handle, row| -> AuthorResult<()> {
+        host.write_slice_unpublished(dst_handle, src_handle, &[0, row, 0, 0], 2)
     };
-    copy(ks, src.k.handle_id(), 0)?;
-    copy(vs, src.v.handle_id(), 0)?;
+    copy(dst.k.handle_id(), src.k.handle_id(), 0)?;
+    copy(dst.v.handle_id(), src.v.handle_id(), 0)?;
     if let Some((row, k, v)) = append {
-        copy(ks, k, row)?;
-        copy(vs, v, row)?;
+        copy(dst.k.handle_id(), k, row)?;
+        copy(dst.v.handle_id(), v, row)?;
     }
     dst.version = host.commit_state_group(
         &[(ks, 0, dst.k.handle_id()), (vs, 0, dst.v.handle_id())],
@@ -6312,15 +6307,8 @@ where
         let desc = t.desc().clone();
         let rank = desc.shape.len();
         let fresh = wrap_tensor(host.create_zeros(desc)?, None);
-        let (sid, _, _) = host.create_state(fresh.handle_id())?;
         let zero_starts = vec![0usize; rank];
-        let write_res = (|| -> AuthorResult<()> {
-            let _ = host.in_place_write_slice(sid, 0, t.handle_id(), &zero_starts)?;
-            let _ = host.commit_state_group(&[(sid, 0, fresh.handle_id())], None)?;
-            Ok(())
-        })();
-        host.drop_state(sid);
-        write_res?;
+        host.write_slice_unpublished(fresh.handle_id(), t.handle_id(), &zero_starts, 1)?;
         *t = fresh;
         Ok(())
     };
@@ -6950,6 +6938,25 @@ where
     detach_kv_layers_cow(host, session, wrap_tensor)?;
     detach_recurrent_states_cow(host, session, wrap_tensor)?;
 
+    // In-place `DeviceDirect` decode mutates KV & recurrent state buffers directly on GPU; if any
+    // buffer was placed on `HostRamTier` under a tight VRAM cap, fall back cleanly to the
+    // non-direct path so updates are committed explicitly into host-RAM tier rather than dropped.
+    let all_direct_cuda_resident = session.kv_layers.iter().all(|l| {
+        host.is_handle_cuda_resident(l.k.handle_id())
+            && host.is_handle_cuda_resident(l.v.handle_id())
+    }) && session
+        .conv_histories
+        .values()
+        .all(|t| host.is_handle_cuda_resident(t.handle_id()))
+        && session
+            .gdn_states
+            .values()
+            .all(|t| host.is_handle_cuda_resident(t.handle_id()));
+    if !all_direct_cuda_resident {
+        *warm_cache = None;
+        return Ok(None);
+    }
+
     let mut fast_inputs = Vec::with_capacity(recorded.graph.inputs.len());
     fast_inputs.push(FastGraphInput::Host(&tok_bytes));
     fast_inputs.push(FastGraphInput::Host(pos_slice));
@@ -7236,6 +7243,28 @@ where
             detach_kv_layers_cow(host, session, wrap_tensor)?;
             detach_recurrent_states_cow(host, session, wrap_tensor)?;
 
+            let all_direct_cuda_resident = session.kv_layers.iter().all(|l| {
+                host.is_handle_cuda_resident(l.k.handle_id())
+                    && host.is_handle_cuda_resident(l.v.handle_id())
+            }) && session
+                .conv_histories
+                .values()
+                .all(|t| host.is_handle_cuda_resident(t.handle_id()))
+                && session
+                    .gdn_states
+                    .values()
+                    .all(|t| host.is_handle_cuda_resident(t.handle_id()))
+                && (!snapshot_steps
+                    || (session
+                        .spec_conv_snaps
+                        .values()
+                        .all(|t| host.is_handle_cuda_resident(t.handle_id()))
+                        && session
+                            .spec_gdn_snaps
+                            .values()
+                            .all(|t| host.is_handle_cuda_resident(t.handle_id()))));
+
+            if all_direct_cuda_resident {
             let ids_i32: Vec<i32> = token_ids.iter().map(|&id| id as i32).collect();
             let ord_i32: Vec<i32> = (0..seq_len).map(|i| (cursor + i) as i32).collect();
             let ids_bytes = pack_i32_le_bytes(&ids_i32);
@@ -7401,6 +7430,7 @@ where
                 hidden: hidden_out,
                 used_direct: true,
             });
+            }
         }
     }
 
@@ -7734,6 +7764,8 @@ where
         matches!(l.cache, Cache::Full)
             && matches!(l.head_dim, 64 | 128 | 256)
             && matches!(l.dtype, DType::Bf16 | DType::Fp16)
+            && host.is_handle_cuda_resident(l.k.handle_id())
+            && host.is_handle_cuda_resident(l.v.handle_id())
     });
     let direct_draft = host.is_cuda_host() && target_cap.is_multiple_of(128) && draft_kv_ok;
     let eff_argmax = direct_draft && needs_logits && use_argmax;

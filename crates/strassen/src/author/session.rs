@@ -846,6 +846,18 @@ impl AuthorSession {
         Ok(self.backend.restore_undo_region(undo)?)
     }
 
+    pub fn write_slice_unpublished(
+        &mut self,
+        dst: &DeviceTensorId,
+        src: &DeviceTensorId,
+        axis_starts: &[usize],
+        max_unaliased_refs: usize,
+    ) -> AuthorResult<()> {
+        Ok(self
+            .backend
+            .write_slice_unpublished(dst, src, axis_starts, max_unaliased_refs)?)
+    }
+
     pub fn copy_device_bytes(
         &mut self,
         dst: &DeviceTensorId,
