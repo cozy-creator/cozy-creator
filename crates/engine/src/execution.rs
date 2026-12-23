@@ -1315,11 +1315,11 @@ impl Engine {
         self.read_journal(|j| j.gpu_births_after(after, limit))
     }
     /// See `Journal::run_times`.
-    pub(crate) fn run_times(&self, function: &str, limit: usize) -> io::Result<Vec<crate::journal::RunTime>> {
-        self.read_journal(|j| j.run_times(function, limit))
+    pub(crate) fn run_times(&self, function: &str, limit: usize, memory_limit_bytes: u64) -> io::Result<Vec<crate::journal::RunTime>> {
+        self.read_journal(|j| j.run_times(function, limit, memory_limit_bytes))
     }
-    pub(crate) fn all_run_times(&self, limit: usize) -> io::Result<Vec<api::machine::Timed>> {
-        self.read_journal(|j| j.all_run_times(limit))
+    pub(crate) fn all_run_times(&self, limit: usize, memory_limit_bytes: u64) -> io::Result<Vec<api::machine::Timed>> {
+        self.read_journal(|j| j.all_run_times(limit, memory_limit_bytes))
     }
     pub(crate) fn record_reads(&self, function: &str, reads: &[crate::journal::FunctionRead]) -> io::Result<()> {
         self.with_journal_coalesced(|j| j.record_reads(function, reads))

@@ -43,6 +43,8 @@ pub(crate) struct Took {
     /// Its size as its machine kept it (its function's own variables, cl-1286), else as `JobSize::of` reads its input: what a quote
     /// scales it from (`like`).
     pub size: JobSize,
+    /// Effective per-GPU VRAM cap in bytes under which this run executed (`0`: uncapped, `cl-1452`).
+    pub memory_limit_bytes: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -75,6 +77,8 @@ struct Measured {
     execution: Execution,
     #[serde(default)]
     size: JobSize,
+    #[serde(default)]
+    memory_limit_bytes: u64,
 }
 
 #[derive(Deserialize, Default)]
@@ -130,7 +134,17 @@ impl Took {
             (Some((_, first)), Some(last)) => ((first.started_unix_ms - started).clamp(0.0, end - started), (end - last).max(0.0)),
             _ => (end - started, 0.0),
         };
-        Some(Took { machine: machine.into(), gpu: gpu.into(), megapixels, width: measured.execution.degree.max(1), lead_ms, stages, tail_ms, size: measured.size })
+        Some(Took {
+            machine: machine.into(),
+            gpu: gpu.into(),
+            megapixels,
+            width: measured.execution.degree.max(1),
+            lead_ms,
+            stages,
+            tail_ms,
+            size: measured.size,
+            memory_limit_bytes: measured.memory_limit_bytes,
+        })
     }
 
     pub(crate) fn total_ms(&self) -> f64 {
@@ -686,4 +700,82 @@ fn steady(stage: &str) -> (&str, bool) {
 fn left_of(expected: f64, ran: f64) -> (f64, f64) {
     let ran = ran.max(0.0);
     ((expected - ran).max(0.0), if ran > expected { expected / ran } else { 1.0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uncapped_history_does_not_seed_6gib_capped_prior_across_steps_and_decode() {
+        const CAP_6G: u64 = 6 << 30;
+        let uncapped_json = serde_json::json!({
+            "execution": { "degree": 1 },
+            "attribution": {
+                "stages": {
+                    "denoising": { "started_unix_ms": 2000.0, "ended_unix_ms": 10000.0, "total_ms": 8000.0 },
+                    "decoding": { "started_unix_ms": 10000.0, "ended_unix_ms": 12000.0, "total_ms": 2000.0 }
+                },
+                "steps": {
+                    "denoising": { "count": 40, "first_ms": 400.0, "total_ms": 8000.0, "series": [[1.0, 400.0], [2.0, 200.0], [3.0, 200.0]] }
+                }
+            }
+        })
+        .to_string();
+        let capped_json = serde_json::json!({
+            "memory_limit_bytes": CAP_6G,
+            "execution": { "degree": 1 },
+            "attribution": {
+                "stages": {
+                    "denoising": { "started_unix_ms": 20000.0, "ended_unix_ms": 200000.0, "total_ms": 180000.0 },
+                    "decoding": { "started_unix_ms": 200000.0, "ended_unix_ms": 205000.0, "total_ms": 5000.0 }
+                },
+                "steps": {
+                    "denoising": { "count": 40, "first_ms": 5000.0, "total_ms": 180000.0, "series": [[1.0, 5000.0], [2.0, 4500.0], [3.0, 4500.0]] }
+                }
+            }
+        })
+        .to_string();
+
+        let uncapped = Took::of("pod-1", "RTX 4090", 1000, 11_000, &uncapped_json, Some(1.0)).unwrap();
+        assert_eq!(uncapped.memory_limit_bytes, 0);
+
+        // Before any 6 GiB run completes, filtering history for 6 GiB yields no prior -> Clock uses live steps (`EtaBasis::Steps`).
+        let history_before = vec![uncapped.clone()];
+        let filtered_6g: Vec<Took> = history_before.iter().filter(|t| t.memory_limit_bytes == CAP_6G).cloned().collect();
+        assert!(Prior::of(&filtered_6g, "pod-1", "RTX 4090", Some(1.0)).is_none());
+
+        let mut clock = Clock::new(None);
+        clock.started(1_000.0);
+        // Step 1/40 at 4.5s/step -> ~175.5s left on Steps basis, never uncapped Machine basis.
+        let p1 = Progress { stage: "denoising".into(), completed: 1, total: 40, stage_fraction: Some(0.025), step_ms: 4500.0, ..Default::default() };
+        clock.observe(&p1, 20_500.0, 20_500.0);
+        let e1 = clock.estimate(20_500.0).unwrap();
+        assert_eq!(e1.basis, EtaBasis::Steps);
+        assert!((e1.left_ms - 39.0 * 4500.0).abs() < 1.0);
+
+        // Step 20/40 at 4.5s steady -> ~90s left on Steps basis.
+        let p20 = Progress { stage: "denoising".into(), completed: 20, total: 40, stage_fraction: Some(0.5), step_ms: 4500.0, step_steady_ms: 4500.0, ..Default::default() };
+        clock.observe(&p20, 106_000.0, 106_000.0);
+        let e20 = clock.estimate(106_000.0).unwrap();
+        assert_eq!(e20.basis, EtaBasis::Steps);
+        assert!((e20.left_ms - 20.0 * 4500.0).abs() < 1.0);
+
+        // Step 40/40 and decoding without prior: 0ms stepping left, no uncapped machine basis.
+        let p40 = Progress { stage: "denoising".into(), completed: 40, total: 40, stage_fraction: Some(1.0), step_ms: 4500.0, step_steady_ms: 4500.0, ..Default::default() };
+        clock.observe(&p40, 196_000.0, 196_000.0);
+        assert_eq!(clock.estimate(196_000.0).unwrap().left_ms, 0.0);
+
+        // After the 6 GiB run completes, warm 6 GiB runs get the 6 GiB Machine prior while uncapped remains isolated.
+        let capped = Took::of("pod-1", "RTX 4090", 1_000, 204_000, &capped_json, Some(1.0)).unwrap();
+        assert_eq!(capped.memory_limit_bytes, CAP_6G);
+        let history_after = vec![capped, uncapped];
+        let warm_6g: Vec<Took> = history_after.iter().filter(|t| t.memory_limit_bytes == CAP_6G).cloned().collect();
+        let prior_6g = Prior::of(&warm_6g, "pod-1", "RTX 4090", Some(1.0)).unwrap();
+        assert_eq!(prior_6g.basis, EtaBasis::Machine);
+        assert!(prior_6g.total_ms(Some(40)) > 150_000.0);
+        let warm_uncapped: Vec<Took> = history_after.iter().filter(|t| t.memory_limit_bytes == 0).cloned().collect();
+        let prior_uncapped = Prior::of(&warm_uncapped, "pod-1", "RTX 4090", Some(1.0)).unwrap();
+        assert!(prior_uncapped.total_ms(Some(40)) < 20_000.0);
+    }
 }

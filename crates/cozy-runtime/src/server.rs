@@ -8762,19 +8762,24 @@ pub fn send_progress_frame<W: Write + ?Sized>(
 
 /// Derive an explicit KV prefix-cache authority scope from `Invoke.project_scope`,
 /// `Invoke.scope_id`, and `Invoke.actor` so projects/tenants can NEVER cross-read cached LLM KV
-/// prefixes and `Command::ForgetProject { project }` evicts that exact scope (`cr-445`).
+/// prefixes (even when two unencrypted projects share a remote machine's client `scratch:*` vault
+/// scope — `Engine::job_scope_id` assigns each `(vault, project, actor)` tuple a distinct
+/// `ScopeId`), while preserving `Command::ForgetProject { project }` eviction (`LlmPrefixCache`
+/// matches both exact `project` and `"project:<project>:..."`).
 fn derive_authority_scope(
     project_scope: Option<&str>,
     scope_id: Option<executor_api::ScopeId>,
     actor: &str,
 ) -> Option<String> {
+    let sid = scope_id.filter(|s| s.0 != 0).map(|s| s.0);
     if let Some(proj) = project_scope.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(proj.to_owned());
+        return Some(match sid {
+            Some(s) => format!("project:{proj}:scope:{s}"),
+            None => proj.to_owned(),
+        });
     }
-    if let Some(sid) = scope_id
-        && sid.0 != 0
-    {
-        return Some(format!("scope:{}", sid.0));
+    if let Some(s) = sid {
+        return Some(format!("scope:{s}"));
     }
     let actor = actor.trim();
     if !actor.is_empty() {
@@ -16448,6 +16453,43 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             prep.project_scopes.get("req-keep").map(String::as_str),
             Some("proj-keep")
         );
+    }
+
+    #[test]
+    fn derive_authority_scope_isolates_projects_sharing_scratch_vault_and_preserves_forget_scope() {
+        let scratch = "scratch:11111111111111111111111111111111";
+        let scope_a = derive_authority_scope(Some(scratch), Some(executor_api::ScopeId(1)), "alice");
+        let scope_a_turn2 =
+            derive_authority_scope(Some(scratch), Some(executor_api::ScopeId(1)), "alice");
+        let scope_b = derive_authority_scope(Some(scratch), Some(executor_api::ScopeId(2)), "alice");
+        assert_eq!(
+            scope_a, scope_a_turn2,
+            "consecutive turns of the same project must share one authority scope"
+        );
+        assert_ne!(
+            scope_a, scope_b,
+            "distinct projects sharing a remote scratch vault scope MUST NOT share KV prefixes"
+        );
+        assert!(
+            scope_a
+                .as_deref()
+                .is_some_and(|s| s.starts_with(&format!("project:{scratch}:"))),
+            "composed authority scope must match LlmPrefixCache::forget_scope prefix format: {scope_a:?}"
+        );
+        assert_eq!(
+            derive_authority_scope(Some("proj-local"), Some(executor_api::ScopeId(0)), "alice")
+                .as_deref(),
+            Some("proj-local")
+        );
+        assert_eq!(
+            derive_authority_scope(None, Some(executor_api::ScopeId(7)), "alice").as_deref(),
+            Some("scope:7")
+        );
+        assert_eq!(
+            derive_authority_scope(None, None, "alice").as_deref(),
+            Some("actor:alice")
+        );
+        assert_eq!(derive_authority_scope(None, None, "  "), None);
     }
 
     #[test]
