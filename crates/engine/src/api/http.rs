@@ -111,6 +111,7 @@ fn routes() -> Router<Machine> {
         .route(path::PROJECT_GONE, post(project_gone))
         .route(path::PROJECT_GONE_AT, post(project_gone_at))
         .route(path::STATUS, get(status))
+        .route(path::PACKAGES, get(packages))
         .route(path::KEEPALIVE, post(keepalive))
         .route(path::EVICT, post(evict))
         .route(path::SCHEDULER_REPLAY, get(scheduler_replay))
@@ -510,6 +511,18 @@ async fn status(State(m): State<Machine>, headers: HeaderMap) -> Answer {
     let frames = super::machine_status::watch(m.identity.clone(), m.runs.clone(), caller.actor)
         .map(|frame| frame.and_then(|frame| event("status", &frame)));
     Ok(sse(m.authority(&caller), frames))
+}
+
+/// `GET /v1/packages`: every package served by this machine's runtime registry (`cr-426`).
+async fn packages(State(m): State<Machine>, headers: HeaderMap) -> Answer {
+    let caller = m.caller(&headers)?;
+    caller.machine()?;
+    let service = m.runs.service.clone();
+    let registry = tokio::task::spawn_blocking(move || service.packages())
+        .await
+        .map_err(|_| Error::internal("packages_stopped", "package registry query stopped"))?
+        .map_err(|detail| Error::unavailable("packages_unavailable", detail))?;
+    Ok(json(StatusCode::OK, registry.as_ref()))
 }
 
 /// `GET /v1/gpus` as SSE (cl-1100, cl-1191): each NVIDIA GPU's gauges (busy share, memory, power against its limit, temperature,
@@ -4674,5 +4687,158 @@ mod tests {
         let report: v1::SchedulerReplayReport = serde_json::from_slice(&axum::body::to_bytes(ok_resp.into_body(), 1 << 20).await.unwrap()).unwrap();
         assert_eq!((report.boot_id, report.hash_matches), (1, true));
         assert!(report.events_replayed >= 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn packages_route_requires_machine_cap_serves_registry_and_refreshes_on_swap() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let owner = api::machine::capability::MlDsa65Keypair::from_seed(&[0x61u8; 32]).unwrap();
+        let keys = crate::api::auth::Keys::read(
+            vec![owner.verifying_key()],
+            || Ok(crate::api::auth::HomeKeys::default()),
+            || [(0, None), (0, None)],
+        )
+        .unwrap();
+        let (mut app, runs) =
+            test_router(dir.path(), "worker-pkg-1", keys, api::config::EncryptObjects::Off);
+
+        // 1. Unauthenticated -> 401; run-scoped cap -> 403.
+        let unauth = send(
+            &mut app,
+            Request::builder()
+                .method("GET")
+                .uri("/v1/packages")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let run_cap = format!(
+            "{}{}",
+            capability::SCHEME,
+            capability::mint(
+                &owner,
+                capability::Grant {
+                    machine: "worker-pkg-1".into(),
+                    run: "run-1".into(),
+                    expires: unix_now() + 300,
+                    ..Default::default()
+                },
+            )
+        );
+        let run_scoped = send(
+            &mut app,
+            Request::builder()
+                .method("GET")
+                .uri("/v1/packages")
+                .header(header::AUTHORIZATION, run_cap)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(run_scoped.status(), StatusCode::FORBIDDEN);
+
+        // 2. Missing runtime binary -> 503 packages_unavailable (fail closed).
+        runs.service.set_builtins(crate::registry::Builtins::for_binary(
+            dir.path().join("missing-runtime"),
+            false,
+        ));
+        let missing = send(
+            &mut app,
+            Request::builder()
+                .method("GET")
+                .uri("/v1/packages")
+                .header(header::AUTHORIZATION, machine_cap(&owner, "worker-pkg-1"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(missing.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // 3. Valid binary -> 200 OK with exact digest and verified schema_hash; repeat hits cache.
+        let script = dir.path().join("mock-runtime");
+        let counter = dir.path().join("describe-count");
+        let write_script = |hash: &str| {
+            let doc = serde_json::json!({
+                "format": "cozy.describe/1",
+                "packages": [{
+                    "aliases": ["_/flux-3-klein"],
+                    "application": "flux_3_klein:app",
+                    "revision": 1,
+                    "updated_at": "2026-12-23T00:00:00Z",
+                    "interface": {
+                        "format": "cozy.package/1",
+                        "package": "_/flux.3-klein",
+                        "release": "0.1.0",
+                        "family": "flux3-klein",
+                        "functions": [{ "name": "generate", "schema_hash": hash }]
+                    }
+                }]
+            })
+            .to_string();
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\nprintf 'x' >> '{}'\nprintf '%s\\n' '{}'\n",
+                    counter.display(),
+                    doc
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        write_script("1234567890abcdef");
+        let expected_digest = crate::registry::sha256_file(&script).unwrap();
+        runs.service
+            .set_builtins(crate::registry::Builtins::for_binary(script.clone(), false));
+
+        for _ in 0..2 {
+            let resp = send(
+                &mut app,
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/packages")
+                    .header(header::AUTHORIZATION, machine_cap(&owner, "worker-pkg-1"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let reg: api::registry::Registry = serde_json::from_slice(
+                &axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap(),
+            )
+            .unwrap();
+            assert_eq!(reg.packages.len(), 1);
+            assert_eq!(reg.packages[0].source.digest(), expected_digest);
+            assert_eq!(reg.schema_hash("flux-3-klein", "generate"), Some("1234567890abcdef"));
+        }
+        assert_eq!(std::fs::read(&counter).unwrap().len(), 1);
+
+        // 4. Hot-swap binary on disk -> refreshes automatically with new digest & schema_hash.
+        write_script("fedcba0987654321");
+        let refreshed_digest = crate::registry::sha256_file(&script).unwrap();
+        assert_ne!(refreshed_digest, expected_digest);
+        let resp = send(
+            &mut app,
+            Request::builder()
+                .method("GET")
+                .uri("/v1/packages")
+                .header(header::AUTHORIZATION, machine_cap(&owner, "worker-pkg-1"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let reg: api::registry::Registry = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&counter).unwrap().len(), 2);
+        assert_eq!(reg.packages[0].source.digest(), refreshed_digest);
+        assert_eq!(reg.schema_hash("flux.3-klein", "generate"), Some("fedcba0987654321"));
     }
 }

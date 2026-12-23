@@ -5,17 +5,11 @@
 //! `llm_unavailable` until the native LLM path lands.
 
 use std::{
-    collections::BTreeMap,
     env,
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::{
-        Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::UNIX_EPOCH,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use serde::{Deserialize, Serialize};
@@ -447,117 +441,6 @@ pub(crate) fn is_executable_file(path: &Path) -> bool {
     {
         true
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct DescribeCacheKey {
-    binary: PathBuf,
-    multi_call: bool,
-    file_len: u64,
-    mtime_nanos: u128,
-}
-
-fn describe_cache_key(binary: &Path, multi_call: bool) -> Option<DescribeCacheKey> {
-    if !is_executable_file(binary) {
-        return None;
-    }
-    let meta = fs::metadata(binary).ok()?;
-    let mtime_nanos = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos());
-    Some(DescribeCacheKey {
-        binary: binary.to_path_buf(),
-        multi_call,
-        file_len: meta.len(),
-        mtime_nanos,
-    })
-}
-
-fn describe_cache() -> &'static Mutex<BTreeMap<DescribeCacheKey, BTreeMap<(String, String), String>>> {
-    static CACHE: OnceLock<Mutex<BTreeMap<DescribeCacheKey, BTreeMap<(String, String), String>>>> =
-        OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
-}
-
-/// Query `<binary> [__cozy_runtime] --describe` once per unique executable stamp and return its
-/// verified `(canonical_package, entrypoint) -> schema_hash` map (`GEMINI-NEXT-11` §4 #6).
-///
-/// Starts no GPU, reads no weights, and returns an empty map gracefully when the binary path
-/// does not exist or does not support `--describe` (e.g. unit-test stub scripts).
-pub(crate) fn describe_builtin_schema_hashes(
-    native: Option<&NativeExecutor>,
-) -> BTreeMap<(String, String), String> {
-    let target: Option<(PathBuf, bool)> = match native {
-        Some(NativeExecutor::Strassen(path)) => Some((path.clone(), false)),
-        Some(NativeExecutor::StrassenMultiCall(path)) => Some((path.clone(), true)),
-        Some(NativeExecutor::StrassenWasm {
-            binary,
-            multi_call,
-            ..
-        }) => Some((binary.clone(), *multi_call)),
-        None => NativeDiscovery::from_env()
-            .runtime_bin
-            .ok()
-            .flatten()
-            .map(|r| (r.binary, r.multi_call)),
-    };
-    let Some((binary, multi_call)) = target else {
-        return BTreeMap::new();
-    };
-    let Some(key) = describe_cache_key(&binary, multi_call) else {
-        return BTreeMap::new();
-    };
-    if let Some(cached) = describe_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
-        .cloned()
-    {
-        return cached;
-    }
-    let mut cmd = Command::new(&binary);
-    if multi_call {
-        cmd.arg(RUNTIME_SUBCOMMAND);
-    }
-    cmd.arg("--describe")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null());
-    let parsed: BTreeMap<(String, String), String> = match cmd.output() {
-        Ok(out) if out.status.success() => String::from_utf8(out.stdout)
-            .ok()
-            .and_then(|text| api::builtins::parse_describe_schema_hashes(&text).ok())
-            .map(|entries| {
-                entries
-                    .into_iter()
-                    .map(|(pkg, ep, hash)| ((pkg, ep), hash))
-                    .collect()
-            })
-            .unwrap_or_default(),
-        _ => BTreeMap::new(),
-    };
-    describe_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key, parsed.clone());
-    parsed
-}
-
-/// Populate [`api::builtins`] with verified `schema_hash` values from the discovered runtime
-/// binary via `--describe` when running outside the unified `cozy` binary startup path.
-pub(crate) fn publish_discovered_runtime_schema_hashes() -> usize {
-    if api::builtins::registered_schema_hash_count() > 0 {
-        return api::builtins::registered_schema_hash_count();
-    }
-    let entries: Vec<(String, String, String)> = describe_builtin_schema_hashes(None)
-        .into_iter()
-        .map(|((pkg, ep), hash)| (pkg, ep, hash))
-        .collect();
-    if entries.is_empty() {
-        return 0;
-    }
-    api::builtins::register_schema_hashes(entries)
 }
 
 #[cfg(test)]

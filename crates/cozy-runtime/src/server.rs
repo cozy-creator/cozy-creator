@@ -240,7 +240,7 @@ struct LoadedConstruction {
     /// unified `cozy-runtime` process per GPU lane to serve multiple distinct apps concurrently.
     application: String,
     /// Parsed `cozy.package.interface/1` document for this construction's package (if supplied on
-    /// `Load` or matched via `api::builtins::find_by_application`).
+    /// `Load` or matched via `describe::interface_for_application`).
     package_interface: Option<Value>,
     model: ResolvedCheckpoint,
     dit_plan: Option<DitLoadedPlan>,
@@ -1569,8 +1569,10 @@ impl BackgroundPrewarmCoordinator {
 }
 
 /// Resolve the per-construction `(application, package_interface)` from `Load.models` bindings
-/// (falling back to built-in package interfaces or session defaults when bindings omit them).
+/// (falling back to runtime-described built-in package interfaces or session defaults when
+/// bindings omit them).
 fn resolve_binding_app_and_interface(
+    registry: &crate::plugin_host::PluginRegistry,
     models: &[executor_api::Binding],
     fallback_app: &str,
     fallback_iface: Option<&Value>,
@@ -1590,9 +1592,8 @@ fn resolve_binding_app_and_interface(
     let package_interface = from_file
         .or_else(|| {
             (!application.is_empty())
-                .then(|| api::builtins::find_by_application(&application))
+                .then(|| crate::describe::interface_for_application(registry, &application))
                 .flatten()
-                .map(|b| b.interface_value())
         })
         .or_else(|| fallback_iface.cloned());
 
@@ -3470,8 +3471,11 @@ impl ExecutorSession {
                 }
             };
             self.package_interface = Some(doc);
-        } else if let Some(builtin) = api::builtins::find_by_application(&self.application) {
-            self.package_interface = Some(builtin.interface_value());
+        } else if let Some(iface) = crate::describe::interface_for_application(
+            self.plugin_host.registry(),
+            &self.application,
+        ) {
+            self.package_interface = Some(iface);
         }
         let wasm_path = start
             .wasm_module
@@ -3708,6 +3712,7 @@ impl ExecutorSession {
         }
 
         let (construction_application, construction_interface) = resolve_binding_app_and_interface(
+            self.plugin_host.registry(),
             &load.models,
             &self.application,
             self.package_interface.as_ref(),
@@ -9845,25 +9850,26 @@ fn send_child_cancel<W: Write>(
     )
 }
 
-/// Resolve a `call-builtin` target strictly against `api::builtins::all()`.
+/// Resolve a `call-builtin` target strictly against this runtime's registered built-in
+/// packages (`describe::default_registry()`).
 ///
 /// Accepts `<package>/<function>`, `<org>/<package>/<function>`, or `<module>:<export>`,
-/// rejecting any non-builtin or internal callable so a `.wasm` guest can never escape the
-/// built-in Strassen/LLM catalog or invoke arbitrary/self targets.
+/// rejecting any non-builtin, unmigrated, or internal callable so a `.wasm` guest can never
+/// escape the built-in Strassen/LLM registry or invoke arbitrary/self targets.
 pub fn resolve_builtin_target(target: &str) -> std::result::Result<(String, String), String> {
     let trimmed = target.trim();
     if trimmed.is_empty() {
         return Err("call-builtin target must not be empty".into());
     }
+    let registry = crate::describe::default_registry();
     if let Some((module, export)) = trimmed.split_once(':') {
         if module.is_empty() || export.is_empty() {
             return Err(format!(
                 "invalid call-builtin target {target:?}; expected `<module>:<export>`"
             ));
         }
-        for builtin in api::builtins::all() {
-            let doc = builtin.interface_value();
-            for entry in api::interface::entrypoints(&doc) {
+        for pkg in &registry.packages {
+            for entry in api::interface::entrypoints(&pkg.interface) {
                 if api::interface::internal(entry) {
                     continue;
                 }
@@ -9886,18 +9892,17 @@ pub fn resolve_builtin_target(target: &str) -> std::result::Result<(String, Stri
             ));
         }
     };
-    let Some(builtin) = api::builtins::find(&pkg) else {
+    let Some(entry) = registry.find(&pkg) else {
         return Err(format!(
             "builtin_not_found: {target:?} does not match any installed built-in Strassen/LLM package"
         ));
     };
-    let doc = builtin.interface_value();
-    for entry in api::interface::entrypoints(&doc) {
-        if api::interface::internal(entry) {
+    for func_entry in api::interface::entrypoints(&entry.interface) {
+        if api::interface::internal(func_entry) {
             continue;
         }
-        if api::interface::name(entry) == Some(func)
-            && let Some((module, export)) = api::interface::callable(entry)
+        if api::interface::name(func_entry) == Some(func)
+            && let Some((module, export)) = api::interface::callable(func_entry)
         {
             return Ok((module.to_owned(), export.to_owned()));
         }
@@ -9986,7 +9991,9 @@ fn write_text_spool_doc(
 fn is_llm_application(app: &str) -> bool {
     let t = app.trim();
     if t.is_empty() { return false; }
-    if let Some(b) = api::builtins::find_by_application(t) { return b.runtime == api::builtins::BuiltinRuntime::Llm; }
+    if let Some(entry) = crate::describe::default_registry().find_by_application(t) {
+        return entry.is_llm();
+    }
     let lc = t.to_ascii_lowercase();
     lc == "llm:app" || ["qwen3:", "qwen3_5:", "qwen3_6:", "qwen4:", "gemma4:"].iter().any(|p| lc.starts_with(p))
 }
@@ -12265,9 +12272,8 @@ mod tests {
     #[test]
     fn every_registered_builtin_accepts_only_its_own_detected_family() {
         let registry = crate::plugin_host::PluginRegistry::default_builtin();
-        let doc = api::builtins::find_by_application("flux_3_klein:app")
-            .expect("flux_3_klein:app")
-            .interface_value();
+        let doc = crate::describe::interface_for_application(&registry, "flux_3_klein:app")
+            .expect("flux_3_klein:app");
         let own = ResolvedCheckpoint::non_dit("flux3-klein", "flux3-klein", "transformer");
         assert!(foreign_weights_detail(&registry, Some(&doc), &own).is_none());
         for foreign in ["flux2", "qwen-image-2", "sdxl", "minimax-h3"] {
@@ -12285,9 +12291,8 @@ mod tests {
         }
 
         // BiRefNet accepts only `bi-ref-net` weights and refuses foreign checkpoints.
-        let biref_doc = api::builtins::find_by_application("birefnet:app")
-            .expect("birefnet:app")
-            .interface_value();
+        let biref_doc = crate::describe::interface_for_application(&registry, "birefnet:app")
+            .expect("birefnet:app");
         let biref_own = ResolvedCheckpoint::non_dit("bi-ref-net", "birefnet-swin-l", "model");
         assert!(foreign_weights_detail(&registry, Some(&biref_doc), &biref_own).is_none());
         for foreign in ["flux3-klein", "qwen-image-2", "minimax-h3", "llm"] {
@@ -12955,10 +12960,45 @@ mod tests {
             }))
             .expect("start reply");
         assert!(reply.ok);
-        assert!(
-            session.package_interface.is_some(),
-            "built-in application must fall back to embedded manifest offline"
+        let iface = session
+            .package_interface
+            .as_ref()
+            .expect("built-in application must fall back to runtime-described manifest offline");
+        // cr-426 Step B + #5469 invariant: runtime-internal lookups preserve every verified
+        // 16-hex `OperationDescriptor::schema_hash` on `package_interface`.
+        for (op, expected) in [
+            ("generate", flux_3_klein::GENERATE.schema_hash()),
+            ("generate_turbo", flux_3_klein::GENERATE_TURBO.schema_hash()),
+            ("image", flux_3_klein::IMAGE.schema_hash()),
+            ("upscale", flux_3_klein::UPSCALE.schema_hash()),
+        ] {
+            let func = iface["functions"]
+                .as_array()
+                .expect("functions")
+                .iter()
+                .find(|f| f["name"] == op)
+                .unwrap_or_else(|| panic!("missing {op} on start interface"));
+            assert_eq!(
+                func["schema_hash"].as_str(),
+                Some(format!("{expected:016x}").as_str()),
+                "on_start fallback must preserve exact 16-hex schema_hash for {op}"
+            );
+        }
+        let (_, binding_iface) = resolve_binding_app_and_interface(
+            session.plugin_host.registry(),
+            &[executor_api::Binding {
+                application: "flux_3_klein:app".into(),
+                ..Default::default()
+            }],
+            "",
+            None,
         );
+        assert_eq!(binding_iface.as_ref(), Some(iface));
+        assert!(is_llm_application("qwen3:app"));
+        assert!(is_llm_application("qwen3_5:app"));
+        assert!(is_llm_application("qwen4:app"));
+        assert!(!is_llm_application("flux_3_klein:app"));
+        assert!(!is_llm_application("birefnet:app"));
         assert_eq!(
             session.resolve_output_schema("image"),
             OutputSchema::Single("image".into())

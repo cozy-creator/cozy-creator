@@ -719,6 +719,22 @@ paths:
           description: A credential this machine does not admit
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
       security: [{}, {cozy_cap: []}]
+  /v1/packages:
+    get:
+      summary: >-
+        Every package served by this machine's runtime registry (`api::registry::Registry`, `cr-426`),
+        each stamped with its runtime binary or `.wasm` module SHA-256 digest and verified `schema_hash`es.
+      operationId: packages
+      responses:
+        '200':
+          description: The installed package registry sorted by canonical package id
+          content: {application/json: {schema: {type: object}}}
+        '401':
+          description: A credential this machine does not admit
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+        '503':
+          description: '`packages_unavailable`: the runtime binary could not be described'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
   /v1/vaults:
     get:
       summary: List encrypted project vaults held by this machine and its ciphertext storage quota (`VaultPeer` only).

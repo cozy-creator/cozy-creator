@@ -50,6 +50,7 @@ mod seam;
 pub(crate) mod sealed_vault;
 mod published;
 mod reclaim;
+mod registry;
 mod runs;
 pub mod serve;
 pub use strassen_media;
