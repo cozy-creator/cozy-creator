@@ -157,6 +157,7 @@ fn command(program: &str, root: &Path, commit: &str) -> io::Result<Command> {
         .env("HOME", home)
         .env("CARGO_TARGET_DIR", root.join("target"))
         .env("COZY_COMMIT", commit)
+        .env("COZY_GIT_SHA", commit)
         .env("CARGO_PROFILE_DEV_DEBUG", "0")
         .env("CARGO_PROFILE_DEV_STRIP", "debuginfo")
         .env("CARGO_INCREMENTAL", "1")

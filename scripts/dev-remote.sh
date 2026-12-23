@@ -46,6 +46,26 @@ is_ssh_host() {
     [[ $1 == *@* || $1 == *:* ]]
 }
 
+# Resolve the checkout's full git commit SHA so remote SSH/source builds without `.git`
+# still stamp `api::COMMIT` (`engine_commit`, `status.commit`, `+g<sha8>`) and `STRASSEN_GIT_SHA`.
+resolve_local_commit() {
+    local candidate
+    for candidate in "${COZY_COMMIT:-}" "${COZY_GIT_SHA:-}"; do
+        case "$candidate" in
+            ""|[Uu][Nn][Kk][Nn][Oo][Ww][Nn]) ;;
+            *) printf '%s\n' "$candidate"; return 0 ;;
+        esac
+    done
+    candidate=$(git -C "$root" rev-parse HEAD 2>/dev/null || true)
+    if [[ -z $candidate && -f $root/COZY_COMMIT ]]; then
+        candidate=$(tr -d '[:space:]' < "$root/COZY_COMMIT" 2>/dev/null || true)
+    fi
+    case "$candidate" in
+        ""|[Uu][Nn][Kk][Nn][Oo][Ww][Nn]) ;;
+        *) printf '%s\n' "$candidate" ;;
+    esac
+}
+
 # Run a remote command over either direct `ssh` (when COZY_SSH_HOST is set or target is user@host)
 # or `cozy machine ssh <machine>`.
 run_remote_ssh() {
@@ -96,24 +116,27 @@ sys.stdout.buffer.write(out)
 }
 
 # Sync tracked + non-ignored untracked workspace sources to `$remote_src` while preserving mtimes
-# of unchanged files so incremental Cargo builds/tests stay fast (~20s).
+# of unchanged files so incremental Cargo builds/tests stay fast (~20s). Also stamps
+# `$remote_src/COZY_COMMIT` so remote compiles without `.git` always record the real commit SHA.
 sync_remote_source() {
     local target=$1 remote_src=$2 remote_target=$3 remote_stage=$4
+    local commit
+    commit=$(resolve_local_commit)
     say "syncing checkout to $target:$remote_src over SSH"
     local sync_cmd
-    sync_cmd=$(printf 'bash -c %q _ %q %q %q' \
+    sync_cmd=$(printf 'bash -c %q _ %q %q %q %q' \
         'set -euo pipefail
-src="$1"; target="$2"; stage="$3"
+src="$1"; target="$2"; stage="$3"; commit="$4"
 mkdir -p "$src" "$target" "$stage"
 rm -rf "$stage" && mkdir -p "$stage"
 if command -v python3 >/dev/null 2>&1; then
     incoming=$(mktemp -d "${TMPDIR:-/tmp}/cozy-sync.XXXXXX")
     trap '\''rm -rf "$incoming"'\'' EXIT
     tar -xf - -C "$incoming"
-    python3 - "$incoming" "$src" <<'\''PY'\''
+    python3 - "$incoming" "$src" "$commit" <<'\''PY'\''
 import os, shutil, sys
 from pathlib import Path
-inc, dst = Path(sys.argv[1]), Path(sys.argv[2])
+inc, dst, commit = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3].strip()
 seen = set()
 written = 0
 for dirpath, _, filenames in os.walk(inc):
@@ -144,6 +167,15 @@ for dirpath, _, filenames in os.walk(inc):
         d.write_bytes(data)
         os.chmod(d, mode)
         written += 1
+if commit:
+    stamp = dst / "COZY_COMMIT"
+    stamp_bytes = commit.encode("utf-8")
+    if not (stamp.is_file() and not stamp.is_symlink() and stamp.read_bytes() == stamp_bytes):
+        if stamp.is_symlink() or stamp.exists():
+            stamp.unlink()
+        stamp.write_bytes(stamp_bytes)
+        os.chmod(stamp, 0o644)
+        written += 1
 removed = 0
 for tree in ("crates", "scripts", "e2e", "web"):
     base = dst / tree
@@ -163,8 +195,11 @@ PY
 else
     rm -rf "$src/crates"
     tar -xf - -C "$src"
+    if [ -n "$commit" ]; then
+        printf "%s" "$commit" > "$src/COZY_COMMIT"
+    fi
 fi' \
-        "$remote_src" "$remote_target" "$remote_stage")
+        "$remote_src" "$remote_target" "$remote_stage" "$commit")
     git ls-files -z --cached --others --exclude-standard \
         | filter_sync_files \
         | tar --null -T - -cf - \
@@ -258,9 +293,11 @@ run_remote_test_subcommand() {
     fi
     final_args+=("${cargo_args[@]}")
 
+    local commit
+    commit=$(resolve_local_commit)
     say "running cargo $cargo_subcmd on $target: cargo $cargo_subcmd ${final_args[*]}"
     local remote_cmd
-    remote_cmd=$(printf 'bash -s -- %q %q %q %q' "$remote_src" "$remote_target" "$cargo_subcmd" "${COZY_DEV_JOBS:-}")
+    remote_cmd=$(printf 'bash -s -- %q %q %q %q %q' "$remote_src" "$remote_target" "$cargo_subcmd" "${COZY_DEV_JOBS:-}" "$commit")
     for arg in "${final_args[@]}"; do
         remote_cmd+=" $(printf '%q' "$arg")"
     done
@@ -270,12 +307,17 @@ src="$1"
 target="$2"
 subcmd="$3"
 jobs_override="$4"
-shift 4
+commit="$5"
+shift 5
 
 export PATH="$HOME/.cargo/bin:/usr/local/cargo/bin:$PATH"
 export CARGO_TARGET_DIR="$target"
 export CARGO_PROFILE_DEV_DEBUG=0
 export CARGO_INCREMENTAL=1
+if [ -n "$commit" ]; then
+    export COZY_COMMIT="$commit"
+    export COZY_GIT_SHA="$commit"
+fi
 
 command -v cargo >/dev/null 2>&1 || {
     echo "remote pod has no cargo on PATH; install rustup first" >&2
@@ -478,6 +520,13 @@ build_local() {
     fi
     local jobs="${COZY_DEV_JOBS:-4}"
 
+    local commit
+    commit=$(resolve_local_commit)
+    if [[ -n $commit ]]; then
+        export COZY_COMMIT="$commit"
+        export COZY_GIT_SHA="$commit"
+    fi
+
     say "building unified cozy binary with embedded runtime ($profile) locally from $root"
     local host_target
     host_target=$(rustc -vV | sed -n 's/^host: //p')
@@ -509,10 +558,12 @@ build_remote_ssh() {
 
     sync_remote_source "$machine" "$remote_src" "$remote_target" "$remote_stage"
 
+    local commit
+    commit=$(resolve_local_commit)
     say "compiling on $machine ($profile, engine_only=$engine_only, with_engine=$with_engine)"
     local build_cmd
-    build_cmd=$(printf 'bash -s -- %q %q %q %q %q %q %q' \
-        "$remote_src" "$remote_target" "$remote_stage" "$out_subdir" "$profile_flag" "$with_engine" "$engine_only")
+    build_cmd=$(printf 'bash -s -- %q %q %q %q %q %q %q %q' \
+        "$remote_src" "$remote_target" "$remote_stage" "$out_subdir" "$profile_flag" "$with_engine" "$engine_only" "$commit")
     run_remote_ssh "$machine" "$build_cmd" <<'REMOTE_BUILD'
 set -euo pipefail
 src="$1"
@@ -522,11 +573,16 @@ out_subdir="$4"
 profile_flag="$5"
 with_engine="$6"
 engine_only="$7"
+commit="$8"
 
 export PATH="$HOME/.cargo/bin:/usr/local/cargo/bin:$PATH"
 export CARGO_TARGET_DIR="$target"
 export CARGO_PROFILE_DEV_DEBUG=0
 export CARGO_INCREMENTAL=1
+if [ -n "$commit" ]; then
+    export COZY_COMMIT="$commit"
+    export COZY_GIT_SHA="$commit"
+fi
 
 command -v cargo >/dev/null 2>&1 || {
     echo "remote pod has no cargo on PATH; install rustup first" >&2
