@@ -42,8 +42,8 @@ pub use cost_profile::{
     MIN_H2D_GBPS, default_cost_profile_path,
 };
 pub use cuda_backend::{
-    CudaExecBackend, LiveBackendConfig, LiveBackendStats, LiveExecBackend, TapSink,
-    WeightByteSource,
+    BackendWeightInvalidation, CudaExecBackend, LiveBackendConfig, LiveBackendStats,
+    LiveExecBackend, TapSink, WeightByteSource,
 };
 pub use cuda_bind::bind_cuda_plan;
 pub use delta_net::{

@@ -31,6 +31,7 @@ use strassen::author::{
     CheckpointWeightStore, DispatchToken, LlmRuntimeStats, OperationId, OperationRegistry,
     RequestSpec, WeightSlot,
 };
+use strassen::engine::WarmCacheReclaimGuard;
 use strassen::exec::{
     BakedWeightCache, HardwareBudget, LiveBackendConfig, LiveExecBackend, PinnedDmaConfig,
     compute_lora_set_digest,
@@ -123,6 +124,155 @@ pub struct LlmWorkerOutcome {
     pub cuda_graph_replays_delta: u64,
 }
 
+/// Exact GPU memory reclamation breakdown returned by [`WorkerLlmHost::try_reclaim_idle`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorkerReclaimReport {
+    /// Pinned weight bytes retired from `LiveExecBackend` (`before - after`).
+    pub retired_pinned_bytes: usize,
+    /// Activation arena bytes retired from `LiveExecBackend` (`before - after`).
+    pub retired_arena_bytes: usize,
+    /// Cached LLM prefix / device tensor bytes released from `DeviceTensorStore` (`before - after`).
+    pub retired_tensor_bytes: usize,
+    /// VMM weight bytes unmapped synchronously via `Engine::reclaim_own_vmm_weights*`.
+    pub reclaimed_vmm_bytes: usize,
+}
+
+impl WorkerReclaimReport {
+    /// Total bytes released across backend pinned/arena/tensor storage and VMM weight regions.
+    #[inline]
+    pub const fn total_released_bytes(&self) -> usize {
+        self.retired_pinned_bytes
+            .saturating_add(self.retired_arena_bytes)
+            .saturating_add(self.retired_tensor_bytes)
+            .saturating_add(self.reclaimed_vmm_bytes)
+    }
+
+    /// Bytes already physically unmapped outside `varena::PersistentPool` for direct crediting by
+    /// `varena::GpuMemoryManager` inside a `HookPriority::WarmCache` callback (`DeviceBuf` drops
+    /// enqueue stream-fenced `PersistentPool` retirements polled and credited by `varena` right
+    /// after the hook returns, matching `HostAuthorSession` and `var-050` proportional reclaim).
+    #[inline]
+    pub const fn direct_varena_freed_bytes(&self) -> usize {
+        self.reclaimed_vmm_bytes
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerPhase {
+    /// Parked in `cmd_rx.recv()` with zero active tasks and empty deferred queues.
+    Idle,
+    /// Executing a command, synchronizing LoRAs, admitting/polling tasks, or settling.
+    Busy,
+    /// Worker loop is exiting or has exited.
+    Closed,
+}
+
+struct WorkerReclaimGateState {
+    phase: WorkerPhase,
+    worker_thread: Option<std::thread::ThreadId>,
+    reclaim_in_flight: bool,
+}
+
+/// Deterministic idle-reclaim synchronizer between `varena`'s `WarmCache` hook and the dedicated
+/// `cozy-llm-worker` thread (ZERO wall-clock timeouts, ZERO self-deadlock, ZERO blocking on
+/// active LLM tasks).
+struct WorkerReclaimGate {
+    state: Mutex<WorkerReclaimGateState>,
+}
+
+impl WorkerReclaimGate {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(WorkerReclaimGateState {
+                phase: WorkerPhase::Busy,
+                worker_thread: None,
+                reclaim_in_flight: false,
+            }),
+        }
+    }
+
+    fn bind_worker_thread(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.worker_thread = Some(std::thread::current().id());
+        st.phase = WorkerPhase::Busy;
+    }
+
+    fn is_idle(&self) -> bool {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.phase == WorkerPhase::Idle && !st.reclaim_in_flight
+    }
+
+    fn enter_idle(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.phase != WorkerPhase::Closed {
+            st.phase = WorkerPhase::Idle;
+        }
+    }
+
+    /// Transition `Idle -> Busy`, returning `true` if a `TryReclaimIdle` command was already
+    /// pushed onto `cmd_tx` while the worker was marked `Idle`.
+    fn enter_busy(&self) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.phase != WorkerPhase::Closed {
+            st.phase = WorkerPhase::Busy;
+        }
+        st.reclaim_in_flight
+    }
+
+    fn finish_reclaim(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.reclaim_in_flight = false;
+    }
+
+    fn close(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.phase = WorkerPhase::Closed;
+        st.reclaim_in_flight = false;
+    }
+
+    fn try_reclaim_idle(
+        &self,
+        cmd_tx: &mpsc::Sender<WorkerCmd>,
+        target_bytes: usize,
+    ) -> WorkerReclaimReport {
+        if target_bytes == 0 {
+            return WorkerReclaimReport::default();
+        }
+        let caller = std::thread::current().id();
+        let reply_rx = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.worker_thread == Some(caller)
+                || st.phase != WorkerPhase::Idle
+                || st.reclaim_in_flight
+            {
+                return WorkerReclaimReport::default();
+            }
+            let (reply_tx, reply_rx) = mpsc::channel();
+            if cmd_tx
+                .send(WorkerCmd::TryReclaimIdle {
+                    target_bytes,
+                    reply_tx,
+                })
+                .is_err()
+            {
+                st.phase = WorkerPhase::Closed;
+                return WorkerReclaimReport::default();
+            }
+            st.reclaim_in_flight = true;
+            reply_rx
+        };
+        reply_rx.recv().unwrap_or_default()
+    }
+}
+
+struct WorkerGateCloseGuard(Arc<WorkerReclaimGate>);
+
+impl Drop for WorkerGateCloseGuard {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
 enum WorkerCmd {
     Submit {
         job: LlmWorkerJob,
@@ -140,7 +290,8 @@ enum WorkerCmd {
         reply_tx: mpsc::Sender<()>,
     },
     TryReclaimIdle {
-        reply_tx: mpsc::Sender<usize>,
+        target_bytes: usize,
+        reply_tx: mpsc::Sender<WorkerReclaimReport>,
     },
     Shutdown,
 }
@@ -153,13 +304,14 @@ enum WorkerCmd {
 pub struct WorkerLlmHost {
     // Drop order is safety-critical: `_reclaim_guard` unregisters BEFORE `cmd_tx`/`worker_thread`
     // shuts down so the `varena` WarmCache callback never observes a half-torn-down worker.
-    #[cfg(feature = "cuda")]
-    _reclaim_guard: Option<varena::HookGuard>,
+    _reclaim_guard: Option<WarmCacheReclaimGuard>,
     engine: Arc<Engine>,
     cmd_tx: mpsc::Sender<WorkerCmd>,
+    reclaim_gate: Arc<WorkerReclaimGate>,
     active_count: Arc<AtomicUsize>,
     resident_pinned_bytes: Arc<AtomicU64>,
     allocated_arena_bytes: Arc<AtomicU64>,
+    resident_tensor_bytes: Arc<AtomicU64>,
     worker_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -302,11 +454,15 @@ impl WorkerLlmHost {
         let active_count = Arc::new(AtomicUsize::new(0));
         let resident_pinned_bytes = Arc::new(AtomicU64::new(0));
         let allocated_arena_bytes = Arc::new(AtomicU64::new(0));
+        let resident_tensor_bytes = Arc::new(AtomicU64::new(0));
+        let reclaim_gate = Arc::new(WorkerReclaimGate::new());
 
         let w_engine = Arc::clone(&engine);
         let w_active = Arc::clone(&active_count);
         let w_pinned = Arc::clone(&resident_pinned_bytes);
         let w_arena = Arc::clone(&allocated_arena_bytes);
+        let w_tensors = Arc::clone(&resident_tensor_bytes);
+        let w_gate = Arc::clone(&reclaim_gate);
 
         let handle = std::thread::Builder::new()
             .name("cozy-llm-worker".into())
@@ -359,12 +515,16 @@ impl WorkerLlmHost {
                     Ok(session)
                 })();
 
+                let _close_guard = WorkerGateCloseGuard(Arc::clone(&w_gate));
                 let mut session = match init_backend {
                     Ok(s) => {
+                        w_gate.bind_worker_thread();
+                        w_gate.enter_idle();
                         let _ = init_tx.send(Ok(()));
                         s
                     }
                     Err(e) => {
+                        w_gate.close();
                         let _ = init_tx.send(Err(e));
                         return;
                     }
@@ -380,9 +540,11 @@ impl WorkerLlmHost {
                     declared_roles,
                     native_llm_slot,
                     active_lora_fp: Some([0u8; 32]),
+                    reclaim_gate: w_gate,
                     active_count: w_active,
                     resident_pinned_bytes: w_pinned,
                     allocated_arena_bytes: w_arena,
+                    resident_tensor_bytes: w_tensors,
                 };
                 run_worker_loop(&mut session, state, cmd_rx);
             })
@@ -402,46 +564,45 @@ impl WorkerLlmHost {
             }
         }
 
-        #[cfg(feature = "cuda")]
-        let reclaim_guard = if engine.is_cuda() {
-            let dev = engine.device_ordinal();
-            let owner_id = engine.varena_owner_id();
-            varena::GpuMemoryManager::get(dev).map(|mgr| {
-                let hook_tx = cmd_tx.clone();
-                let hook_active = Arc::clone(&active_count);
-                let mut hook = varena::FnReclaimHook::new(
-                    format!("gpu{dev}:worker_llm_host"),
-                    varena::HookPriority::WarmCache,
-                    move |_| {
-                        // Never deadlock or disrupt in-flight concurrent LLM requests!
-                        if hook_active.load(Ordering::Acquire) > 0 {
-                            return 0;
-                        }
-                        let (tx, rx) = mpsc::channel();
-                        if hook_tx.send(WorkerCmd::TryReclaimIdle { reply_tx: tx }).is_err() {
-                            return 0;
-                        }
-                        rx.recv_timeout(std::time::Duration::from_secs(2))
-                            .unwrap_or(0)
-                    },
-                );
-                if let Some(oid) = owner_id {
-                    hook = hook.with_owner_id(oid);
+        let dev = engine.device_ordinal();
+        let est_gate = Arc::clone(&reclaim_gate);
+        let est_pinned = Arc::clone(&resident_pinned_bytes);
+        let est_arena = Arc::clone(&allocated_arena_bytes);
+        let est_tensors = Arc::clone(&resident_tensor_bytes);
+        let est_engine = Arc::downgrade(&engine);
+        let hook_gate = Arc::clone(&reclaim_gate);
+        let hook_tx = cmd_tx.clone();
+        let reclaim_guard = Some(engine.register_warm_cache_reclaim_hook(
+            format!("gpu{dev}:worker_llm_host"),
+            move || {
+                if !est_gate.is_idle() {
+                    return 0;
                 }
-                mgr.register_hook(Arc::new(hook))
-            })
-        } else {
-            None
-        };
+                let vmm = est_engine
+                    .upgrade()
+                    .map_or(0, |e| e.vmm_weight_vram_bytes());
+                est_pinned
+                    .load(Ordering::Acquire)
+                    .saturating_add(est_arena.load(Ordering::Acquire))
+                    .saturating_add(est_tensors.load(Ordering::Acquire))
+                    .saturating_add(vmm) as usize
+            },
+            move |target_bytes| {
+                hook_gate
+                    .try_reclaim_idle(&hook_tx, target_bytes)
+                    .direct_varena_freed_bytes()
+            },
+        ));
 
         Ok(Self {
-            #[cfg(feature = "cuda")]
             _reclaim_guard: reclaim_guard,
             engine,
             cmd_tx,
+            reclaim_gate,
             active_count,
             resident_pinned_bytes,
             allocated_arena_bytes,
+            resident_tensor_bytes,
             worker_thread: Mutex::new(Some(handle)),
         })
     }
@@ -467,7 +628,7 @@ impl WorkerLlmHost {
     /// Live resident pinned GPU weight bytes tracked by this worker's `LiveExecBackend`.
     #[inline]
     pub fn resident_pinned_bytes(&self) -> u64 {
-        self.resident_pinned_bytes.load(Ordering::Relaxed)
+        self.resident_pinned_bytes.load(Ordering::Acquire)
     }
 
     /// Whether this worker supports host-RAM demotion (releasing GPU pinned weights & arena
@@ -479,9 +640,17 @@ impl WorkerLlmHost {
 
     /// Whether this worker currently holds mapped GPU weights or arena allocations.
     pub fn has_mapped_gpu_weights(&self) -> bool {
-        self.resident_pinned_bytes.load(Ordering::Relaxed) > 0
-            || self.allocated_arena_bytes.load(Ordering::Relaxed) > 0
+        self.resident_pinned_bytes.load(Ordering::Acquire) > 0
+            || self.allocated_arena_bytes.load(Ordering::Acquire) > 0
+            || self.resident_tensor_bytes.load(Ordering::Acquire) > 0
             || self.engine.vmm_weight_vram_bytes() > 0
+    }
+
+    /// Deterministically reclaim idle pinned weights, arena buffers, cached prefix tensors, and
+    /// VMM weights without blocking active tasks or using any wall-clock timeout.
+    pub fn try_reclaim_idle(&self, target_bytes: usize) -> WorkerReclaimReport {
+        self.reclaim_gate
+            .try_reclaim_idle(&self.cmd_tx, target_bytes)
     }
 
     /// Submit one `#[entrypoint]` LLM job to the cooperative worker and stream committed
@@ -554,10 +723,7 @@ impl WorkerLlmHost {
 
 impl Drop for WorkerLlmHost {
     fn drop(&mut self) {
-        #[cfg(feature = "cuda")]
-        {
-            self._reclaim_guard = None;
-        }
+        self._reclaim_guard = None;
         let _ = self.cmd_tx.send(WorkerCmd::Shutdown);
         if let Ok(mut guard) = self.worker_thread.lock()
             && let Some(handle) = guard.take()
@@ -577,18 +743,24 @@ struct WorkerLoopState {
     declared_roles: BTreeSet<String>,
     native_llm_slot: Option<(String, MountedNativeLlm)>,
     active_lora_fp: Option<[u8; 32]>,
+    reclaim_gate: Arc<WorkerReclaimGate>,
     active_count: Arc<AtomicUsize>,
     resident_pinned_bytes: Arc<AtomicU64>,
     allocated_arena_bytes: Arc<AtomicU64>,
+    resident_tensor_bytes: Arc<AtomicU64>,
 }
 
 impl WorkerLoopState {
     fn refresh_residency(&self, session: &AuthorSession) {
         self.resident_pinned_bytes
-            .store(session.backend().resident_pinned_bytes(), Ordering::Relaxed);
+            .store(session.backend().resident_pinned_bytes(), Ordering::Release);
         self.allocated_arena_bytes.store(
             session.backend().allocated_arena_bytes() as u64,
-            Ordering::Relaxed,
+            Ordering::Release,
+        );
+        self.resident_tensor_bytes.store(
+            session.tensor_store().resident_tensor_bytes(),
+            Ordering::Release,
         );
     }
 
@@ -709,24 +881,48 @@ fn handle_idle_cmd(
             let _ = reply_tx.send(());
             None
         }
-        WorkerCmd::TryReclaimIdle { reply_tx } => {
-            let pinned_before = session.backend().resident_pinned_bytes() as usize;
-            let arena_before = session.backend().allocated_arena_bytes();
-            let vmm_before = state.engine.vmm_weight_vram_bytes() as usize;
-            let before = pinned_before
-                .saturating_add(arena_before)
-                .saturating_add(vmm_before);
-            let freed = if before == 0 {
-                0
+        WorkerCmd::TryReclaimIdle {
+            target_bytes,
+            reply_tx,
+        } => {
+            let report = if target_bytes == 0 {
+                WorkerReclaimReport::default()
             } else {
-                session.drain_ephemeral();
-                let vmm_freed = state.engine.reclaim_own_vmm_weights();
-                pinned_before
-                    .saturating_add(arena_before)
-                    .saturating_add(vmm_freed)
+                let pinned_before = session.backend().resident_pinned_bytes() as usize;
+                let arena_before = session.backend().allocated_arena_bytes();
+                let tensors_before = session.tensor_store().resident_tensor_bytes() as usize;
+                let vmm_before = state.engine.vmm_weight_vram_bytes() as usize;
+                if pinned_before > 0 || arena_before > 0 || tensors_before > 0 {
+                    session.drain_ephemeral();
+                }
+                let pinned_after = session.backend().resident_pinned_bytes() as usize;
+                let arena_after = session.backend().allocated_arena_bytes();
+                let tensors_after = session.tensor_store().resident_tensor_bytes() as usize;
+                let retired_pinned_bytes = pinned_before.saturating_sub(pinned_after);
+                let retired_arena_bytes = arena_before.saturating_sub(arena_after);
+                let retired_tensor_bytes = tensors_before.saturating_sub(tensors_after);
+                let backend_retired = retired_pinned_bytes
+                    .saturating_add(retired_arena_bytes)
+                    .saturating_add(retired_tensor_bytes);
+                let reclaimed_vmm_bytes = if vmm_before == 0 {
+                    0
+                } else if target_bytes == usize::MAX {
+                    state.engine.reclaim_own_vmm_weights()
+                } else {
+                    state
+                        .engine
+                        .reclaim_own_vmm_weights_up_to(target_bytes.saturating_sub(backend_retired))
+                };
+                state.refresh_residency(session);
+                WorkerReclaimReport {
+                    retired_pinned_bytes,
+                    retired_arena_bytes,
+                    retired_tensor_bytes,
+                    reclaimed_vmm_bytes,
+                }
             };
-            state.refresh_residency(session);
-            let _ = reply_tx.send(freed);
+            state.reclaim_gate.finish_reclaim();
+            let _ = reply_tx.send(report);
             None
         }
         WorkerCmd::Shutdown => None,
@@ -800,6 +996,23 @@ fn admit_job<'r>(
     })
 }
 
+fn drain_pending_reclaim_before_work(
+    cmd_rx: &mpsc::Receiver<WorkerCmd>,
+    gate: &WorkerReclaimGate,
+    deferred_cmds: &mut VecDeque<WorkerCmd>,
+) {
+    while let Ok(queued) = cmd_rx.try_recv() {
+        match queued {
+            WorkerCmd::TryReclaimIdle { reply_tx, .. } => {
+                gate.finish_reclaim();
+                let _ = reply_tx.send(WorkerReclaimReport::default());
+                break;
+            }
+            other => deferred_cmds.push_back(other),
+        }
+    }
+}
+
 fn run_worker_loop(
     session: &mut AuthorSession,
     mut state: WorkerLoopState,
@@ -831,12 +1044,33 @@ fn run_worker_loop(
         let first_submit = if let Some(sub) = deferred_submits.pop_front() {
             sub
         } else {
-            match cmd_rx.recv() {
+            let next_cmd = match cmd_rx.try_recv() {
+                Ok(cmd) => Ok(cmd),
+                Err(mpsc::TryRecvError::Empty) => {
+                    state.reclaim_gate.enter_idle();
+                    cmd_rx.recv()
+                }
+                Err(mpsc::TryRecvError::Disconnected) => Err(mpsc::RecvError),
+            };
+            let pending_reclaim = state.reclaim_gate.enter_busy();
+            match next_cmd {
                 Ok(WorkerCmd::Shutdown) | Err(_) => break,
-                Ok(cmd) => match handle_idle_cmd(cmd, session, &mut state) {
-                    Some(sub) => sub,
-                    None => continue,
-                },
+                Ok(cmd) => {
+                    let is_reclaim = matches!(cmd, WorkerCmd::TryReclaimIdle { .. });
+                    match handle_idle_cmd(cmd, session, &mut state) {
+                        Some(sub) => {
+                            if pending_reclaim && !is_reclaim {
+                                drain_pending_reclaim_before_work(
+                                    &cmd_rx,
+                                    &state.reclaim_gate,
+                                    &mut deferred_cmds,
+                                );
+                            }
+                            sub
+                        }
+                        None => continue,
+                    }
+                }
             }
         };
 
@@ -845,6 +1079,10 @@ fn run_worker_loop(
         if let Err(err) = state.sync_loras(session, &first_submit.0.loras) {
             let (_, delta_tx, reply_tx) = first_submit;
             drop(delta_tx);
+            state.refresh_residency(session);
+            if deferred_cmds.is_empty() && deferred_submits.is_empty() {
+                state.reclaim_gate.enter_idle();
+            }
             let _ = reply_tx.send(Err(err));
             continue;
         }
@@ -854,6 +1092,11 @@ fn run_worker_loop(
         let engine_ref = Arc::clone(&state.engine);
         let default_vision_fps = state.default_vision_fps();
         let active_counter = Arc::clone(&state.active_count);
+        let gate_ref = Arc::clone(&state.reclaim_gate);
+        let mut final_reply: Option<(
+            mpsc::Sender<Result<LlmWorkerOutcome>>,
+            Result<LlmWorkerOutcome>,
+        )> = None;
 
         {
             let mut host = SessionRequestHost::new(session)
@@ -915,8 +1158,9 @@ fn run_worker_loop(
                                     pool.with_host_mut(|h| h.forget_llm_prefix_scope(&project));
                                 let _ = reply_tx.send(dropped);
                             }
-                            WorkerCmd::TryReclaimIdle { reply_tx } => {
-                                let _ = reply_tx.send(0);
+                            WorkerCmd::TryReclaimIdle { reply_tx, .. } => {
+                                gate_ref.finish_reclaim();
+                                let _ = reply_tx.send(WorkerReclaimReport::default());
                             }
                             other => deferred_cmds.push_back(other),
                         }
@@ -930,8 +1174,12 @@ fn run_worker_loop(
                         drop(task.delta_tx);
                         pool.with_host_mut(|h| h.reclaim_dropped_handles());
                         drop(task.artifacts);
-                        let _ = reply_tx.send(Err(ModelError::Cancelled));
                         active_counter.store(active.len(), Ordering::Release);
+                        if active.is_empty() {
+                            final_reply = Some((reply_tx, Err(ModelError::Cancelled)));
+                        } else {
+                            let _ = reply_tx.send(Err(ModelError::Cancelled));
+                        }
                         continue;
                     }
 
@@ -988,7 +1236,11 @@ fn run_worker_loop(
                                 pool.with_host_mut(|h| h.reclaim_dropped_handles());
                                 drop(task.artifacts);
                                 active_counter.store(active.len(), Ordering::Release);
-                                let _ = reply_tx.send(Err(ModelError::Cancelled));
+                                if active.is_empty() {
+                                    final_reply = Some((reply_tx, Err(ModelError::Cancelled)));
+                                } else {
+                                    let _ = reply_tx.send(Err(ModelError::Cancelled));
+                                }
                             } else {
                                 active.push_back(task);
                                 active_counter.store(active.len(), Ordering::Release);
@@ -1031,7 +1283,11 @@ fn run_worker_loop(
                                 }
                             };
                             active_counter.store(active.len(), Ordering::Release);
-                            let _ = reply_tx.send(mapped);
+                            if active.is_empty() {
+                                final_reply = Some((reply_tx, mapped));
+                            } else {
+                                let _ = reply_tx.send(mapped);
+                            }
                         }
                     }
                 }
@@ -1046,6 +1302,12 @@ fn run_worker_loop(
         }
         state.refresh_residency(session);
         state.active_count.store(0, Ordering::Release);
+        if deferred_cmds.is_empty() && deferred_submits.is_empty() {
+            state.reclaim_gate.enter_idle();
+        }
+        if let Some((reply_tx, outcome)) = final_reply {
+            let _ = reply_tx.send(outcome);
+        }
     }
 
     session.drain_ephemeral();
@@ -1059,7 +1321,7 @@ mod tests {
     use super::*;
     use cozy_plugin_spec::ModelInputs;
     use strassen::SmArch;
-    use strassen::prelude::{Request, entrypoint};
+    use strassen::prelude::{HostTensor, Request, entrypoint};
 
     #[derive(ModelInputs)]
     #[cozy(entrypoint = "coop_step", summary = "Synthetic multi-step cooperative worker test")]
@@ -1175,5 +1437,169 @@ mod tests {
             .expect("3rd task C must succeed cleanly");
         assert_eq!(out_c.raw_output["text"], "C:4");
         assert_eq!(host.active_requests(), 0);
+    }
+
+    #[derive(ModelInputs)]
+    #[cozy(
+        entrypoint = "reclaim_linear",
+        summary = "Synthetic linear-weight pinning entrypoint for deterministic reclaim tests"
+    )]
+    struct ReclaimLinearInputs {
+        #[cozy(default = 1, range(1..=64))]
+        steps: u32,
+    }
+
+    #[entrypoint(package = "_/test-reclaim-llm")]
+    async fn reclaim_linear(
+        req: &mut Request<'_>,
+        args: ReclaimLinearInputs,
+    ) -> AuthorResult<Value> {
+        let ReclaimLinearInputsFields { steps } = args.into_fields();
+        let x = req.import(HostTensor::from_f32(&[1.0_f32; 8], [1, 8])?).await?;
+        let y = req.compute(&x, |ops, v| ops.linear("proj", v, 8)).await?;
+        for _ in 1..steps {
+            req.check_cancelled()?;
+            YieldOnce(false).await;
+        }
+        let out = req.readback(&y).await?;
+        let sum: f32 = out.to_f32()?.into_iter().sum();
+        Ok(serde_json::json!({ "sum": sum }))
+    }
+
+    #[test]
+    fn worker_llm_host_reclaim_is_deterministic_reports_actual_freed_bytes_and_skips_when_busy() {
+        let engine = Engine::cpu(SmArch::Sm120);
+        let store = Arc::new(CheckpointWeightStore::new());
+        let mut eye = vec![0.0_f32; 8 * 8];
+        for i in 0..8 {
+            eye[i * 8 + i] = 1.0;
+        }
+        store
+            .insert_f32("model", "proj.weight", [8, 8], &eye)
+            .unwrap();
+        let expected_pinned_bytes = 8 * 8 * std::mem::size_of::<f32>();
+
+        let host = Arc::new(
+            WorkerLlmHost::open_mounted(
+                engine,
+                None,
+                store,
+                "model",
+                BTreeMap::new(),
+                BTreeMap::new(),
+                None,
+            )
+            .expect("open CPU WorkerLlmHost"),
+        );
+
+        let mut reg = OperationRegistry::new();
+        reg.register(&RECLAIM_LINEAR_REGISTRATION).unwrap();
+        reg.register(&COOP_STEP_REGISTRATION).unwrap();
+        let reg = Arc::new(reg);
+
+        let linear_job = |req_id: u64, steps: u32, cancel: Arc<AtomicBool>| LlmWorkerJob {
+            request_id: req_id,
+            package: "_/test-reclaim-llm".into(),
+            entrypoint: "reclaim_linear".into(),
+            expected_schema_hash: Some(RECLAIM_LINEAR_REGISTRATION.schema_hash()),
+            payload: serde_json::json!({ "steps": steps }),
+            registry: Arc::clone(&reg),
+            authority_scope: None,
+            cancel,
+            loras: LoraSet::empty_arc(),
+            staged_media: Vec::new(),
+            staged_image_max_edge: None,
+            staged_videos: Vec::new(),
+            resolved_slot_configs: BTreeMap::new(),
+        };
+
+        // 1. Execute one linear forward so the worker pins `proj.weight` (256 B).
+        let out = host
+            .submit_and_stream(linear_job(1, 1, Arc::new(AtomicBool::new(false))), |_| {})
+            .expect("reclaim_linear should succeed");
+        assert_eq!(out.raw_output["sum"].as_f64(), Some(8.0));
+        assert_eq!(host.active_requests(), 0);
+        assert_eq!(host.resident_pinned_bytes(), expected_pinned_bytes as u64);
+        assert!(host.has_mapped_gpu_weights());
+
+        // 2. Idle reclaim completes deterministically (zero sleep / zero timeout) and reports
+        //    the exact freed bytes.
+        let rep = host.try_reclaim_idle(usize::MAX);
+        assert_eq!(rep.retired_pinned_bytes, expected_pinned_bytes);
+        assert!(rep.total_released_bytes() >= expected_pinned_bytes);
+        assert_eq!(host.resident_pinned_bytes(), 0);
+        assert!(!host.has_mapped_gpu_weights());
+
+        // 3. Repeat reclaim on an already-empty worker reports 0 immediately.
+        assert_eq!(
+            host.try_reclaim_idle(usize::MAX),
+            WorkerReclaimReport::default()
+        );
+
+        // 4. Re-pin weights, verify target_bytes == 0 is a no-op.
+        host.submit_and_stream(linear_job(2, 1, Arc::new(AtomicBool::new(false))), |_| {})
+            .expect("second reclaim_linear should succeed");
+        assert_eq!(host.resident_pinned_bytes(), expected_pinned_bytes as u64);
+        assert_eq!(host.try_reclaim_idle(0), WorkerReclaimReport::default());
+        assert_eq!(host.resident_pinned_bytes(), expected_pinned_bytes as u64);
+
+        // 5. While an active task is executing, reclaim skips immediately (returns 0 without
+        //    blocking or evicting pinned weights), then succeeds immediately after cancellation.
+        let cancel_busy = Arc::new(AtomicBool::new(false));
+        let busy_job = LlmWorkerJob {
+            request_id: 3,
+            package: "_/test-coop-llm".into(),
+            entrypoint: "coop_step".into(),
+            expected_schema_hash: Some(COOP_STEP_REGISTRATION.schema_hash()),
+            payload: serde_json::json!({ "tag": "busy", "steps": 128 }),
+            registry: Arc::clone(&reg),
+            authority_scope: None,
+            cancel: Arc::clone(&cancel_busy),
+            loras: LoraSet::empty_arc(),
+            staged_media: Vec::new(),
+            staged_image_max_edge: None,
+            staged_videos: Vec::new(),
+            resolved_slot_configs: BTreeMap::new(),
+        };
+        let h_busy = Arc::clone(&host);
+        let th_busy = std::thread::spawn(move || h_busy.submit_and_stream(busy_job, |_| {}));
+        while host.active_requests() == 0 {
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            host.try_reclaim_idle(usize::MAX),
+            WorkerReclaimReport::default(),
+            "reclaim hook must skip immediately while a task is active"
+        );
+        assert!(host.active_requests() >= 1);
+        assert_eq!(host.resident_pinned_bytes(), expected_pinned_bytes as u64);
+
+        cancel_busy.store(true, Ordering::Release);
+        let busy_res = th_busy.join().unwrap();
+        assert!(matches!(busy_res, Err(ModelError::Cancelled)));
+        assert_eq!(host.active_requests(), 0);
+
+        let after_cancel = host.try_reclaim_idle(usize::MAX);
+        assert_eq!(after_cancel.retired_pinned_bytes, expected_pinned_bytes);
+        assert_eq!(host.resident_pinned_bytes(), 0);
+
+        // 6. Self-thread and disconnected-worker guards never deadlock.
+        let self_gate = WorkerReclaimGate::new();
+        let (tx, _rx) = mpsc::channel();
+        self_gate.bind_worker_thread();
+        self_gate.enter_idle();
+        assert_eq!(
+            self_gate.try_reclaim_idle(&tx, usize::MAX),
+            WorkerReclaimReport::default()
+        );
+
+        let closed_gate = WorkerReclaimGate::new();
+        let (tx2, rx2) = mpsc::channel();
+        closed_gate.enter_idle();
+        drop(rx2);
+        assert_eq!(
+            closed_gate.try_reclaim_idle(&tx2, usize::MAX),
+            WorkerReclaimReport::default()
+        );
     }
 }

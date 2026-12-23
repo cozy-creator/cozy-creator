@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeSet;
 use std::future::IntoFuture;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -22,7 +23,7 @@ use strassen::author::facade::{SessionRequestHost, with_request};
 use strassen::author::pipeline::OperationId;
 use strassen::author::registry::OperationRegistry;
 use strassen::author::weights::CheckpointWeightStore;
-use strassen::author::{AuthorSession, RequestSpec};
+use strassen::author::{AdapterOverlay, AuthorSession, RequestSpec};
 use strassen::exec::adapter_cache::bake_int8_convrot_weight_bytes;
 use strassen::exec::graph::WeightEncoding;
 use strassen::exec::planner::HardwareBudget;
@@ -938,6 +939,209 @@ fn slot_local_plan_invalidation_keeps_unchanged_slot_compiled() {
         misses_after_1 + 1,
         "mutating 'dit' slot must invalidate compiled 'dit' plan"
     );
+}
+
+#[test]
+fn slot_scoped_lora_and_turbo_invalidation_keeps_vae_and_text_encoder_resident() {
+    let store = Arc::new(CheckpointWeightStore::new());
+    store
+        .insert_f32("dit", "dit_proj.weight", [2, 2], &[1.0, 0.0, 0.0, 1.0])
+        .unwrap();
+    store
+        .insert_f32("vae", "vae_conv.weight", [2, 2], &[2.0, 0.0, 0.0, 2.0])
+        .unwrap();
+    store
+        .insert_f32(
+            "text_encoder",
+            "te_proj.weight",
+            [2, 2],
+            &[3.0, 0.0, 0.0, 3.0],
+        )
+        .unwrap();
+
+    let mut session = cpu_session();
+    session.backend_mut().set_retain_pinned_within_budget(true);
+    session.rebind_weights(Arc::clone(&store));
+
+    let run_slot = |session: &mut AuthorSession, slot: &str, layer: &str| -> (Vec<f32>, u64) {
+        let mut host = SessionRequestHost::new(session).with_default_slot(slot);
+        let out = with_request(&mut host, |req| {
+            let x = make_f32_tensor(req, vec![1, 2], &[3.0, 4.0]);
+            let y = ready(req.compute(&x, |ops, v| ops.linear(layer, v, 2))).unwrap();
+            ready(req.readback(&y)).unwrap().to_f32().unwrap()
+        });
+        let uploaded = session.backend().stats().pinned_bytes_uploaded_last_run;
+        (out, uploaded)
+    };
+
+    // Cold execute all three slots: all 3 plans cached and all 3 weights resident simultaneously.
+    assert_eq!(run_slot(&mut session, "dit", "dit_proj"), (vec![3.0, 4.0], 16));
+    assert_eq!(run_slot(&mut session, "vae", "vae_conv"), (vec![6.0, 8.0], 16));
+    assert_eq!(
+        run_slot(&mut session, "text_encoder", "te_proj"),
+        (vec![9.0, 12.0], 16)
+    );
+    assert_eq!(session.cached_plan_count(), 3);
+    assert_eq!(session.backend().resident_pinned_weight_count(), 3);
+    assert_eq!(session.backend().resident_pinned_bytes(), 48);
+
+    let make_lora = |name: &str, target: &str, up0: f32| -> Arc<LoraSet> {
+        let delta = LoraLayerDelta::new(
+            target,
+            2,
+            2,
+            1,
+            1.0,
+            vec![1.0, 0.0],
+            vec![up0, 0.0],
+            None,
+            LoraFormat::StandardLora,
+        )
+        .unwrap();
+        Arc::new(LoraSet::empty().with_adapter(LoraAdapter::from_layers(
+            name,
+            LoraFormat::StandardLora,
+            1.0,
+            vec![delta],
+        )))
+    };
+
+    // 1. Wildcard LoRA targeting "dit_proj": invalidates ONLY "dit" weights & plan!
+    let misses_before = session.plan_cache_misses();
+    let hits_before = session.plan_cache_hits();
+    session
+        .set_adapters(make_lora("dit_lora_a", "dit_proj", 1.0))
+        .unwrap();
+    let inv = session.last_weight_invalidation().clone();
+    assert_eq!(
+        inv.invalidated_slots,
+        Some(BTreeSet::from(["dit".to_owned()]))
+    );
+    assert_eq!(inv.invalidated_plans, 1);
+    assert_eq!(inv.evicted_pinned_weights, 1);
+    assert_eq!(inv.evicted_pinned_bytes, 16);
+    assert_eq!(inv.retained_pinned_weights, 2);
+    assert_eq!(inv.retained_pinned_bytes, 32);
+    assert_eq!(session.cached_plan_count(), 2);
+    assert_eq!(session.backend().resident_pinned_weight_count(), 2);
+
+    // Untouched "vae" and "text_encoder" stay hot: 0 bytes re-uploaded, 0 plan misses!
+    assert_eq!(run_slot(&mut session, "vae", "vae_conv"), (vec![6.0, 8.0], 0));
+    assert_eq!(
+        run_slot(&mut session, "text_encoder", "te_proj"),
+        (vec![9.0, 12.0], 0)
+    );
+    assert_eq!(session.plan_cache_misses(), misses_before);
+    assert_eq!(session.plan_cache_hits(), hits_before + 2);
+
+    // Re-running "dit" reloads ONLY "dit" (16 B) and produces LoRA-adapted output.
+    assert_eq!(run_slot(&mut session, "dit", "dit_proj"), (vec![6.0, 4.0], 16));
+    assert_eq!(session.backend().resident_pinned_weight_count(), 3);
+
+    // 2. Turbo + PDD swap (`set_adapter_stack_with_dim0_slices`): invalidates ONLY {"dit", "pdd"}!
+    let misses_before_turbo = session.plan_cache_misses();
+    let pdd_heads = HostTensor::from_f32(&[5.0, 0.0, 0.0, 5.0, 6.0, 0.0, 0.0, 6.0], [2, 2, 2])
+        .unwrap();
+    session
+        .set_adapter_stack_with_dim0_slices(
+            vec![(
+                "turbo".to_owned(),
+                AdapterOverlay::from_lora_set(make_lora("dit_turbo", "dit_proj", 2.0)),
+            )],
+            Some(("pdd", "pdd_head", Some(&pdd_heads))),
+        )
+        .unwrap();
+    let inv_turbo = session.last_weight_invalidation().clone();
+    assert_eq!(
+        inv_turbo.invalidated_slots,
+        Some(BTreeSet::from(["dit".to_owned(), "pdd".to_owned()]))
+    );
+    assert_eq!(inv_turbo.evicted_pinned_weights, 1);
+    assert_eq!(inv_turbo.evicted_pinned_bytes, 16);
+    assert_eq!(inv_turbo.retained_pinned_weights, 2);
+    assert_eq!(inv_turbo.retained_pinned_bytes, 32);
+    assert_eq!(run_slot(&mut session, "vae", "vae_conv"), (vec![6.0, 8.0], 0));
+    assert_eq!(
+        run_slot(&mut session, "text_encoder", "te_proj"),
+        (vec![9.0, 12.0], 0)
+    );
+    assert_eq!(session.plan_cache_misses(), misses_before_turbo);
+    assert_eq!(run_slot(&mut session, "dit", "dit_proj"), (vec![9.0, 4.0], 16));
+
+    // 3. Slot-explicit overlay `.with_slot("dit")` isolates identical weight keys across slots.
+    store
+        .insert_f32("dit", "shared_proj.weight", [2, 2], &[1.0, 0.0, 0.0, 1.0])
+        .unwrap();
+    store
+        .insert_f32("vae", "shared_proj.weight", [2, 2], &[2.0, 0.0, 0.0, 2.0])
+        .unwrap();
+    assert_eq!(
+        run_slot(&mut session, "dit", "shared_proj"),
+        (vec![3.0, 4.0], 16)
+    );
+    assert_eq!(
+        run_slot(&mut session, "vae", "shared_proj"),
+        (vec![6.0, 8.0], 16)
+    );
+    assert_eq!(
+        run_slot(&mut session, "vae", "vae_conv"),
+        (vec![6.0, 8.0], 16)
+    );
+    session
+        .push_adapter(
+            "dit_only",
+            AdapterOverlay::from_lora_set(make_lora("shared_delta", "shared_proj", 1.0))
+                .with_slot("dit"),
+        )
+        .unwrap();
+    let inv_scoped = session.last_weight_invalidation().clone();
+    assert_eq!(
+        inv_scoped.invalidated_slots,
+        Some(BTreeSet::from(["dit".to_owned()]))
+    );
+    assert_eq!(
+        run_slot(&mut session, "vae", "shared_proj"),
+        (vec![6.0, 8.0], 0),
+        "slot-explicit LoRA on 'dit' must leave identical key name in 'vae' warm and unadapted"
+    );
+    assert_eq!(run_slot(&mut session, "vae", "vae_conv"), (vec![6.0, 8.0], 0));
+    assert_eq!(
+        run_slot(&mut session, "text_encoder", "te_proj"),
+        (vec![9.0, 12.0], 0)
+    );
+    assert_eq!(
+        run_slot(&mut session, "dit", "shared_proj"),
+        (vec![6.0, 4.0], 16)
+    );
+
+    // 4. Deactivating turbo + LoRAs back to base still preserves untouched "vae" & "text_encoder".
+    session
+        .set_adapter_stack_with_dim0_slices(Vec::new(), Some(("pdd", "pdd_head", None)))
+        .unwrap();
+    let inv_clear = session.last_weight_invalidation().clone();
+    assert_eq!(
+        inv_clear.invalidated_slots,
+        Some(BTreeSet::from(["dit".to_owned(), "pdd".to_owned()]))
+    );
+    assert_eq!(run_slot(&mut session, "vae", "vae_conv"), (vec![6.0, 8.0], 0));
+    assert_eq!(
+        run_slot(&mut session, "vae", "shared_proj"),
+        (vec![6.0, 8.0], 0)
+    );
+    assert_eq!(
+        run_slot(&mut session, "text_encoder", "te_proj"),
+        (vec![9.0, 12.0], 0)
+    );
+    assert_eq!(run_slot(&mut session, "dit", "dit_proj"), (vec![3.0, 4.0], 16));
+
+    // 5. No-op rebind on an unchanged store evicts 0 weights and 0 plans.
+    let pinned_before_noop = session.backend().resident_pinned_weight_count();
+    session.rebind_weights(Arc::clone(&store));
+    let inv_noop = session.last_weight_invalidation().clone();
+    assert_eq!(inv_noop.invalidated_slots, Some(BTreeSet::new()));
+    assert_eq!(inv_noop.evicted_pinned_weights, 0);
+    assert_eq!(inv_noop.invalidated_plans, 0);
+    assert_eq!(inv_noop.retained_pinned_weights, pinned_before_noop);
 }
 
 // ============================================================================

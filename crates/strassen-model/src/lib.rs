@@ -72,7 +72,9 @@ pub use crate::entrypoint_pkg::{
     ResolvedRequestAdapters, SlotMountKind, StagedMediaRegistration, StagedVideoRegistration,
     WarmSessionKeySpec,
 };
-pub use crate::llm_worker::{LlmWorkerJob, LlmWorkerOutcome, WorkerLlmHost};
+pub use crate::llm_worker::{
+    LlmWorkerJob, LlmWorkerOutcome, WorkerLlmHost, WorkerReclaimReport,
+};
 pub use crate::error::{ModelError, Result};
 pub use crate::geometry::{CanvasSizeSpec, apply_primary_edit_frame_rgb};
 pub use crate::media::{

@@ -2111,13 +2111,24 @@ impl PluginHost {
                 )
                 .map_err(model_error_to_strassen)?
                 {
+                    lease
+                        .host
+                        .sync_loras(&resolved.loras)
+                        .map_err(model_error_to_strassen)?;
+                    let inv = lease.host.last_weight_invalidation();
                     lease.custom_adapter_fingerprint = Some(resolved.fingerprint);
                     lease.active_loras = resolved.loras;
                     lease.custom_adapter_resources = resolved.resources;
                     tracing::info!(
                         package = spec.id,
+                        invalidated_slots = ?inv.invalidated_slots,
+                        invalidated_plans = inv.invalidated_plans,
+                        evicted_pinned_weights = inv.evicted_pinned_weights,
+                        evicted_pinned_bytes = inv.evicted_pinned_bytes,
+                        retained_pinned_weights = inv.retained_pinned_weights,
+                        retained_pinned_bytes = inv.retained_pinned_bytes,
                         swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
-                        "EntrypointHost updated custom request adapter stack on warm session (0 base reload)"
+                        "EntrypointHost updated custom request adapter stack on warm session"
                     );
                 }
             } else {
@@ -2144,14 +2155,21 @@ impl PluginHost {
                             Some((strassen_model::PDD_SLOT, pdd_cfg)),
                         )
                         .map_err(model_error_to_strassen)?;
+                    let inv = lease.host.last_weight_invalidation();
                     lease.active_adapters = requested_adapters;
                     lease.active_loras = combined;
                     tracing::info!(
                         package = spec.id,
                         lora_slots = lora_slots.len(),
                         has_pdd,
+                        invalidated_slots = ?inv.invalidated_slots,
+                        invalidated_plans = inv.invalidated_plans,
+                        evicted_pinned_weights = inv.evicted_pinned_weights,
+                        evicted_pinned_bytes = inv.evicted_pinned_bytes,
+                        retained_pinned_weights = inv.retained_pinned_weights,
+                        retained_pinned_bytes = inv.retained_pinned_bytes,
                         swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
-                        "EntrypointHost updated runtime LoraSet/DoRA/PDD atomically on warm session (0 base reload)"
+                        "EntrypointHost updated runtime LoraSet/DoRA/PDD atomically on warm session"
                     );
                 }
             }

@@ -42,6 +42,24 @@ pub const DEFAULT_REUSABLE_CACHE_MAX_ENTRIES: usize = 32;
 /// Default maximum payload bytes retained in [`AuthorSession`]'s `.reusable()` cache (128 MiB, `A15`).
 pub const DEFAULT_REUSABLE_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
 
+/// Honest report of slots, compiled plans, and resident pinned weights invalidated by one
+/// [`AuthorSession::rebind_weights`] / adapter update.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeightInvalidationSummary {
+    /// Exact set of invalidated weight slots (`None` indicates an unscoped full-store rebind).
+    pub invalidated_slots: Option<BTreeSet<String>>,
+    /// Number of compiled plans evicted from the session plan cache.
+    pub invalidated_plans: usize,
+    /// Number of resident pinned weights evicted from the backend (needing reload on next use).
+    pub evicted_pinned_weights: usize,
+    /// Bytes of resident pinned weights evicted from the backend.
+    pub evicted_pinned_bytes: u64,
+    /// Number of resident pinned weights kept warm across untouched slots.
+    pub retained_pinned_weights: usize,
+    /// Bytes of resident pinned weights kept warm across untouched slots.
+    pub retained_pinned_bytes: u64,
+}
+
 /// Read-only execution target summary recorded on a [`CompiledForward`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TargetInfo {
@@ -296,17 +314,19 @@ impl BoundedPlanCache {
         }
     }
 
-    fn clear(&mut self) {
+    fn clear(&mut self) -> usize {
+        let count = self.entries.len();
         self.entries.clear();
         self.lru.clear();
         self.current_bytes = 0;
+        count
     }
 
     /// Evict ONLY compiled plans whose `used_slots` intersect `changed_slots` (`AUDIT.md` #3:
-    /// mounting a VAE or vocoder must not invalidate an unchanged DiT plan!).
-    fn invalidate_slots(&mut self, changed_slots: &BTreeSet<String>) {
+    /// mounting a VAE or vocoder or swapping a DiT LoRA must not invalidate an unchanged plan!).
+    fn invalidate_slots(&mut self, changed_slots: &BTreeSet<String>) -> Vec<ExecutableKey> {
         if changed_slots.is_empty() {
-            return;
+            return Vec::new();
         }
         let keys_to_remove: Vec<ExecutableKey> = self
             .entries
@@ -319,9 +339,10 @@ impl BoundedPlanCache {
                     .then_some(*k)
             })
             .collect();
-        for k in keys_to_remove {
-            self.remove_key(&k);
+        for k in &keys_to_remove {
+            self.remove_key(k);
         }
+        keys_to_remove
     }
 }
 
@@ -487,6 +508,8 @@ pub struct AuthorSession {
     bound_store_revision: u64,
     bound_slot_revisions: BTreeMap<String, u64>,
     bound_adapter_digest: u64,
+    bound_slot_adapter_digests: BTreeMap<String, [u8; 32]>,
+    last_weight_invalidation: WeightInvalidationSummary,
     plan_cache: BoundedPlanCache,
     /// Remembered winning `OomStepDownRunner` tier per `ExecutableKey`, paired with the free VRAM
     /// observed at step-down so higher tiers are retried automatically once memory frees up.
@@ -526,6 +549,8 @@ impl AuthorSession {
             bound_store_revision: 0,
             bound_slot_revisions: BTreeMap::new(),
             bound_adapter_digest: 0,
+            bound_slot_adapter_digests: BTreeMap::new(),
+            last_weight_invalidation: WeightInvalidationSummary::default(),
             plan_cache: BoundedPlanCache::new(
                 DEFAULT_PLAN_CACHE_MAX_ENTRIES,
                 DEFAULT_PLAN_CACHE_MAX_BYTES,
@@ -609,9 +634,14 @@ impl AuthorSession {
         self.plan_cache_misses
     }
     pub fn clear_plan_cache(&mut self) {
-        self.plan_cache.clear();
+        let _ = self.plan_cache.clear();
         self.recorded_telemetry_plans.clear();
         self.tier_floors.clear();
+    }
+    /// Honest invalidation summary from the most recent [`Self::rebind_weights`] call.
+    #[inline]
+    pub fn last_weight_invalidation(&self) -> &WeightInvalidationSummary {
+        &self.last_weight_invalidation
     }
     #[inline]
     pub fn reusable_cache_entries(&self) -> usize {
@@ -872,56 +902,128 @@ impl AuthorSession {
     }
 
     /// Bind or rebind a [`CheckpointWeightStore`], honoring `#5332` weight invalidation on
-    /// [`CudaExecBackend::bind_weight_source`] with slot-local plan invalidation (`AUDIT.md` #3)
-    /// so mounting a VAE does not invalidate an unchanged DiT plan.
+    /// [`CudaExecBackend::bind_weight_source`] with slot-local plan and weight invalidation
+    /// (`AUDIT.md` #3) so mounting a VAE or swapping a DiT LoRA / turbo overlay leaves untouched
+    /// slots (e.g. VAE and text encoder) warm and resident on GPU.
     pub fn rebind_weights(&mut self, store: Arc<CheckpointWeightStore>) {
         let same = self
             .weights
             .as_ref()
             .is_some_and(|p| Arc::ptr_eq(p, &store));
-        let (rev, digest, new_slot_revs) =
-            (store.revision(), store.adapter_digest(), store.slot_revisions());
-        let mut slot_scoped_rebind: Option<BTreeSet<String>> = None;
-        if !same {
-            self.plan_cache.clear();
+        let (rev, digest, new_slot_revs, new_slot_adapter_digests) = (
+            store.revision(),
+            store.adapter_digest(),
+            store.slot_revisions(),
+            store.slot_adapter_digests(),
+        );
+        let cloned = Arc::clone(&store);
+        let summary = if !same {
+            let invalidated_plans = self.plan_cache.clear();
             self.recorded_telemetry_plans.clear();
             self.tier_floors.clear();
             self.clear_llm_prefix_cache();
-        } else if rev != self.bound_store_revision {
-            let mut changed_slots = BTreeSet::new();
-            for (slot, &r) in &new_slot_revs {
-                if self.bound_slot_revisions.get(slot).copied() != Some(r) {
-                    changed_slots.insert(slot.clone());
-                }
-            }
-            for slot in self.bound_slot_revisions.keys() {
-                if !new_slot_revs.contains_key(slot) {
-                    changed_slots.insert(slot.clone());
-                }
-            }
-            if changed_slots.is_empty() {
-                self.plan_cache.clear();
-            } else {
-                self.plan_cache.invalidate_slots(&changed_slots);
-                if digest == self.bound_adapter_digest {
-                    slot_scoped_rebind = Some(changed_slots);
-                }
-            }
-            self.tier_floors.clear();
-            self.clear_llm_prefix_cache();
-        }
-        if !same || rev != self.bound_store_revision || digest != self.bound_adapter_digest {
             self.reusable_cache.clear();
-        }
-        let cloned = Arc::clone(&store);
-        if let Some(changed) = slot_scoped_rebind {
-            self.backend.bind_weight_source_slots(cloned, Some(&changed));
+            let inv = self.backend.bind_weight_source_slots(cloned, None);
+            WeightInvalidationSummary {
+                invalidated_slots: None,
+                invalidated_plans,
+                evicted_pinned_weights: inv.evicted_pinned_weights,
+                evicted_pinned_bytes: inv.evicted_pinned_bytes,
+                retained_pinned_weights: inv.retained_pinned_weights,
+                retained_pinned_bytes: inv.retained_pinned_bytes,
+            }
+        } else if rev == self.bound_store_revision && digest == self.bound_adapter_digest {
+            let empty = BTreeSet::new();
+            let inv = self.backend.bind_weight_source_slots(cloned, Some(&empty));
+            WeightInvalidationSummary {
+                invalidated_slots: Some(empty),
+                invalidated_plans: 0,
+                evicted_pinned_weights: inv.evicted_pinned_weights,
+                evicted_pinned_bytes: inv.evicted_pinned_bytes,
+                retained_pinned_weights: inv.retained_pinned_weights,
+                retained_pinned_bytes: inv.retained_pinned_bytes,
+            }
         } else {
-            self.backend.bind_weight_source(cloned);
+            let mut changed_slots = BTreeSet::new();
+            let mut rev_changed_without_slot = false;
+            if rev != self.bound_store_revision {
+                let mut rev_changed = BTreeSet::new();
+                for (slot, &r) in &new_slot_revs {
+                    if self.bound_slot_revisions.get(slot).copied() != Some(r) {
+                        rev_changed.insert(slot.clone());
+                    }
+                }
+                for slot in self.bound_slot_revisions.keys() {
+                    if !new_slot_revs.contains_key(slot) {
+                        rev_changed.insert(slot.clone());
+                    }
+                }
+                if rev_changed.is_empty() {
+                    rev_changed_without_slot = true;
+                } else {
+                    changed_slots.extend(rev_changed);
+                }
+            }
+            if digest != self.bound_adapter_digest {
+                for (slot, d) in &new_slot_adapter_digests {
+                    if self.bound_slot_adapter_digests.get(slot) != Some(d) {
+                        changed_slots.insert(slot.clone());
+                    }
+                }
+                for slot in self.bound_slot_adapter_digests.keys() {
+                    if !new_slot_adapter_digests.contains_key(slot) {
+                        changed_slots.insert(slot.clone());
+                    }
+                }
+            }
+            self.clear_llm_prefix_cache();
+            self.reusable_cache.clear();
+            if rev_changed_without_slot {
+                let invalidated_plans = self.plan_cache.clear();
+                self.tier_floors.clear();
+                let inv = self.backend.bind_weight_source_slots(cloned, None);
+                WeightInvalidationSummary {
+                    invalidated_slots: None,
+                    invalidated_plans,
+                    evicted_pinned_weights: inv.evicted_pinned_weights,
+                    evicted_pinned_bytes: inv.evicted_pinned_bytes,
+                    retained_pinned_weights: inv.retained_pinned_weights,
+                    retained_pinned_bytes: inv.retained_pinned_bytes,
+                }
+            } else {
+                let evicted_plan_keys = self.plan_cache.invalidate_slots(&changed_slots);
+                for k in &evicted_plan_keys {
+                    self.tier_floors.remove(k);
+                }
+                let inv = self
+                    .backend
+                    .bind_weight_source_slots(cloned, Some(&changed_slots));
+                WeightInvalidationSummary {
+                    invalidated_slots: Some(changed_slots),
+                    invalidated_plans: evicted_plan_keys.len(),
+                    evicted_pinned_weights: inv.evicted_pinned_weights,
+                    evicted_pinned_bytes: inv.evicted_pinned_bytes,
+                    retained_pinned_weights: inv.retained_pinned_weights,
+                    retained_pinned_bytes: inv.retained_pinned_bytes,
+                }
+            }
+        };
+        if summary.evicted_pinned_weights > 0 || summary.invalidated_plans > 0 {
+            tracing::debug!(
+                invalidated_slots = ?summary.invalidated_slots,
+                invalidated_plans = summary.invalidated_plans,
+                evicted_pinned_weights = summary.evicted_pinned_weights,
+                evicted_pinned_bytes = summary.evicted_pinned_bytes,
+                retained_pinned_weights = summary.retained_pinned_weights,
+                retained_pinned_bytes = summary.retained_pinned_bytes,
+                "AuthorSession::rebind_weights invalidated affected weight slots"
+            );
         }
         self.bound_store_revision = rev;
         self.bound_slot_revisions = new_slot_revs;
         self.bound_adapter_digest = digest;
+        self.bound_slot_adapter_digests = new_slot_adapter_digests;
+        self.last_weight_invalidation = summary;
         self.weights = Some(store);
     }
 
