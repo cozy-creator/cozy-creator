@@ -132,6 +132,35 @@ pub fn frame_position_grid(
     (frame_hw, w_grid)
 }
 
+/// Compute continuous FP64 `(h, w)` RoPE coordinates for a sub-rectangle `(patch_row_off,
+/// patch_col_off, ref_lat_h, ref_lat_w)` embedded inside a target canvas `(target_lat_h,
+/// target_lat_w)` (used by [`strassen_media::edit_frame::OutpaintStrategy::UnpaddedShiftedRope`]).
+pub fn subrect_frame_position_grid(
+    ref_latent_h: u32,
+    ref_latent_w: u32,
+    patch_row_off: u32,
+    patch_col_off: u32,
+    target_latent_h: u32,
+    target_latent_w: u32,
+    patch_h: u32,
+    patch_w: u32,
+) -> Vec<(f64, f64)> {
+    let sqrt_area = (f64::from(target_latent_h) * f64::from(target_latent_w)).sqrt();
+    let full_h = spatial_position_grid(target_latent_h, patch_h, sqrt_area);
+    let full_w = spatial_position_grid(target_latent_w, patch_w, sqrt_area);
+    let (rh_p, rw_p) = ((ref_latent_h / patch_h) as usize, (ref_latent_w / patch_w) as usize);
+    let (r0, c0) = (patch_row_off as usize, patch_col_off as usize);
+    let mut frame_hw = Vec::with_capacity(rh_p * rw_p);
+    for r in 0..rh_p {
+        let hv = full_h[(r0 + r).min(full_h.len().saturating_sub(1))];
+        for c in 0..rw_p {
+            let wv = full_w[(c0 + c).min(full_w.len().saturating_sub(1))];
+            frame_hw.push((hv, wv));
+        }
+    }
+    frame_hw
+}
+
 fn fill_audio_positions(
     position_ids: &mut [[f64; 3]],
     start: usize,

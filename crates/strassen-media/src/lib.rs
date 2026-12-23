@@ -70,9 +70,12 @@ pub use aspect::{
     picture_size, resolve_standard_aspect_ratio, size_at_area, size_in_range, snap_to_multiple,
 };
 pub use edit_frame::{
-    DEFAULT_EDIT_FRAME_FEATHER_PX, EditFrame, PreparedEditFrame, aspect_ratio_mismatches,
-    outpaint_paste_allowed, prepare_edit_frame, prepare_edit_frame_rgba8,
-    prepare_edit_frame_with_feather, resolve_effective_edit_frame, resolve_inherited_canvas_aspect,
+    DEFAULT_EDIT_FRAME_FEATHER_PX, EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy,
+    PreparedEditFrame, PreparedUnpaddedOutpaint, aspect_ratio_mismatches,
+    build_latent_keep_weights_f32, outpaint_paste_allowed, prepare_edit_frame,
+    prepare_edit_frame_rgba8, prepare_edit_frame_rgba8_with_fill, prepare_edit_frame_with_feather,
+    prepare_edit_frame_with_options, prepare_unpadded_outpaint_rgb,
+    prepare_unpadded_outpaint_rgba8, resolve_effective_edit_frame, resolve_inherited_canvas_aspect,
 };
 pub use edit_preserve::{
     KEEP_ALIGNED_GAIN, KEEP_BLUR_SIGMA, KEEP_CHANGED_DELTA_E, KEEP_GLOBAL_FRACTION,

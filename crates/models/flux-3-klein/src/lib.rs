@@ -26,10 +26,11 @@ pub use config::{
     looks_like_flux3_klein_component, padded_text_token_len,
 };
 pub use entrypoints::{
-    Flux3GenerateInputs, Flux3GenerateInputsFields, GENERATE, GENERATE_REGISTRATION,
-    GENERATE_TURBO, GENERATE_TURBO_REGISTRATION, IMAGE, IMAGE_REGISTRATION, KleinResolvedLayout,
-    KleinResolvedRef, UPSCALE, UPSCALE_REGISTRATION, flux3_klein_encode,
-    flux3_klein_latent_noise_spec, flux3_klein_taps, flux3_klein_text_encode_request,
+    FLUX3_KLEIN_OUTPAINT_BLEND, FLUX3_KLEIN_OUTPAINT_STRATEGY, Flux3GenerateInputs,
+    Flux3GenerateInputsFields, GENERATE, GENERATE_REGISTRATION, GENERATE_TURBO,
+    GENERATE_TURBO_REGISTRATION, IMAGE, IMAGE_REGISTRATION, KleinResolvedLayout, KleinResolvedRef,
+    UPSCALE, UPSCALE_REGISTRATION, flux3_klein_encode, flux3_klein_latent_noise_spec,
+    flux3_klein_taps, flux3_klein_text_encode_request,
     format_klein_chat_prompt, package, prepared_reference_dims,
 };
 pub use layout::{
@@ -43,5 +44,5 @@ pub use layout::{
 pub use model::{
     derive_manifest_from_author_forward, flux3_klein_cached_step_forward,
     flux3_klein_cached_step_pair, flux3_klein_conditions_forward, flux3_klein_forward,
-    flux3_rope_tables, timestep_sinusoidal_host_tensor,
+    flux3_rope_tables, flux3_rope_tables_with_offsets, timestep_sinusoidal_host_tensor,
 };

@@ -18,14 +18,16 @@ use strassen_components::vae::autoencoder_kl_net::{
     AutoencoderKlConfig, decode_flux2_tokens_adaptive, encode_flux2_rgb_adaptive,
 };
 use qwen_lm::qwen3_vl::{self, hf_hidden_state_to_tap};
-use strassen_media::edit_frame::EditFrame;
+use strassen_media::edit_frame::{
+    EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy, build_latent_keep_weights_f32,
+};
 use strassen_media::edit_preserve::SourceImage;
 use strassen_media::resize::RoundingMode;
 use strassen_model::diffusion::{
-    STAGE_DECODING, STAGE_DENOISING, bytes_to_vae_bf16_nchw, concat_optional_tensors,
-    decoded_host_tensor_to_rgba8, enter_text_encode_stage, finish_rgba8_webp_output,
-    import_rope_pair, reference_conditioned_torch_cpu_noise, resize_rgb8_to_canvas,
-    validate_text_hidden_seq,
+    STAGE_DECODING, STAGE_DENOISING, attach_flow_outpaint_tables, blend_flow_outpaint_velocity,
+    bytes_to_vae_bf16_nchw, concat_optional_tensors, decoded_host_tensor_to_rgba8,
+    enter_text_encode_stage, finish_rgba8_webp_output, import_rope_pair,
+    reference_conditioned_torch_cpu_noise, resize_rgb8_to_canvas, validate_text_hidden_seq,
 };
 use strassen_model::media::order_edit_reference;
 use strassen_model::prepare::{bounded_steps, denoise_strength, image_guidance};
@@ -34,7 +36,8 @@ use strassen_model::{
     ImageDitPrepareSummary, ImageDitRequestInput, ImageDitResolvedLayout, ImageDitVaeKind,
     ModelError, PrepareMeta, ResolvedImageRef, TextEncodeRequest, TypedEntrypointPackage,
     TypedPrepareCtx, active_primary_edit_frame, image_dit_package, plan_image_dit_geometry,
-    prepare_conditioned_edit_frame_rgb, preserve_outpaint_rgb_as_rgba8, resolve_prepared_or,
+    prepare_conditioned_edit_frame_rgb_with_fill, preserve_outpaint_rgb_as_rgba8,
+    resolve_prepared_or,
 };
 
 use crate::config::{
@@ -86,6 +89,15 @@ pub fn flux3_klein_encode<'a>(prompt: &'a str, pad_to: Option<u32>) -> TextEncod
     enc
 }
 
+/// Empirically proven FLUX.3 Klein outpaint strategy (`cl-1463`, 2026-12-23 GPU A/B):
+/// `EdgeSmear` padded canvas anchored all 4 geometries without the literal bars/picture-frames
+/// that `White` (`seam=36.6`) and `NeutralGray` echoed, paired with `LatentEarly` to eliminate
+/// studio-backdrop pixel-paste halos (`seam_ratio = 0.86–0.98`).
+pub const FLUX3_KLEIN_OUTPAINT_STRATEGY: OutpaintStrategy = OutpaintStrategy::PaddedCanvas {
+    fill: OutpaintFill::EdgeSmear,
+};
+pub const FLUX3_KLEIN_OUTPAINT_BLEND: OutpaintBlendMode = OutpaintBlendMode::LatentEarly;
+
 /// Derive FLUX.3 Klein's initial latent [`NoiseSpec`].
 ///
 /// - **Text-to-image (`ref_digests.is_empty()`):** stream `0` (`NoiseKey::new(seed, 0, 0)`),
@@ -114,6 +126,7 @@ struct PreparedKleinRef {
     width: u32,
     height: u32,
     outpaint_mask: Option<Vec<u8>>,
+    overlap_tok_rect: Option<(u32, u32, u32, u32)>,
     edit_source: Option<SourceImage>,
 }
 
@@ -135,14 +148,26 @@ fn prepare_klein_reference_rgb(
         } else {
             canvas_dims
         };
-        let framed = prepare_conditioned_edit_frame_rgb(
-            rgb, src_dims, canvas_dims, cond_dims, &ef, true, "flux3_klein",
+        let fill = match FLUX3_KLEIN_OUTPAINT_STRATEGY {
+            OutpaintStrategy::PaddedCanvas { fill } => fill,
+            _ => OutpaintFill::EdgeSmear,
+        };
+        // Fall back to post-decode pixel paste only if LatentEarly cannot run (multi-ref downscale).
+        let use_pixel_fallback = FLUX3_KLEIN_OUTPAINT_BLEND == OutpaintBlendMode::PixelPaste
+            || cond_dims != canvas_dims;
+        let framed = prepare_conditioned_edit_frame_rgb_with_fill(
+            rgb, src_dims, canvas_dims, cond_dims, &ef, use_pixel_fallback, fill, "flux3_klein",
         )?;
+        let (ox, oy, ow, oh) = framed.overlap_rect;
+        let overlap_tok_rect = framed.outpaint_mask.as_ref().map(|_| {
+            (ox / patch_px, oy / patch_px, ow.div_ceil(patch_px), oh.div_ceil(patch_px))
+        });
         return Ok(PreparedKleinRef {
             rgb: framed.cond_rgb,
             width: cond_dims.0,
             height: cond_dims.1,
             outpaint_mask: framed.outpaint_mask,
+            overlap_tok_rect,
             edit_source: framed.edit_source,
         });
     }
@@ -159,7 +184,8 @@ fn prepare_klein_reference_rgb(
         (rgb.to_vec(), src_w, src_h)
     };
     Ok(PreparedKleinRef {
-        rgb: prep_rgb, width: pw, height: ph, outpaint_mask: None, edit_source: None,
+        rgb: prep_rgb, width: pw, height: ph, outpaint_mask: None, overlap_tok_rect: None,
+        edit_source: None,
     })
 }
 
@@ -281,6 +307,8 @@ async fn run_klein_entrypoint<'r>(
     let mut ref_grids: Vec<(u32, u32)> = Vec::new();
     let mut outpaint_mask: Option<Vec<u8>> = None;
     let mut raw_edit_source: Option<SourceImage> = None;
+    let mut outpaint_overlap_tok_rect: Option<(u32, u32, u32, u32)> = None;
+    let mut primary_ref_latent: Option<(Tensor<'r>, u32, u32)> = None;
     let is_single_upscale_canvas =
         layout.upscale && layout.references.is_empty() && layout.init_artifact_id.is_some();
     let total_cond_refs = layout.references.len() + usize::from(is_single_upscale_canvas);
@@ -301,6 +329,7 @@ async fn run_klein_entrypoint<'r>(
         if prepared.outpaint_mask.is_some() {
             outpaint_mask = prepared.outpaint_mask;
             raw_edit_source = prepared.edit_source;
+            outpaint_overlap_tok_rect = prepared.overlap_tok_rect;
         }
         let ht = bytes_to_vae_bf16_nchw(
             &prepared.rgb,
@@ -310,8 +339,13 @@ async fn run_klein_entrypoint<'r>(
             prepared.height,
             "flux3_klein::vae_ref",
         )?;
-        ref_tensors.push(encode_flux2_rgb_adaptive(req, ht, VAE_SLOT, &vae_cfg).await?);
-        ref_grids.push((prepared.height / patch_px, prepared.width / patch_px));
+        let encoded_ref = encode_flux2_rgb_adaptive(req, ht, VAE_SLOT, &vae_cfg).await?;
+        let (rr, rc) = (prepared.height / patch_px, prepared.width / patch_px);
+        if idx == 0 {
+            primary_ref_latent = Some((encoded_ref.clone(), rr, rc));
+        }
+        ref_tensors.push(encoded_ref);
+        ref_grids.push((rr, rc));
     }
 
     let mut start_latent: Option<Tensor<'r>> = None;
@@ -410,6 +444,32 @@ async fn run_klein_entrypoint<'r>(
         ))?,
     };
 
+    // Rectified-flow early-step latent outpaint clamping (`FLUX3_KLEIN_OUTPAINT_BLEND`).
+    let latent_blend = if !layout.upscale
+        && FLUX3_KLEIN_OUTPAINT_BLEND == OutpaintBlendMode::LatentEarly
+        && let Some((ox, oy, ow, oh)) = outpaint_overlap_tok_rect
+        && let Some((ref ref0_t, rr, rc)) = primary_ref_latent
+        && rr == rows
+        && rc == cols
+    {
+        let z_orig_f32_vec = req.readback(ref0_t).await?.to_f32()?;
+        if z_orig_f32_vec.len() == img_tokens * cfg.in_channels {
+            let keep_w = build_latent_keep_weights_f32(rows, cols, (ox, oy, ow, oh), 1);
+            let z_orig_dev = req
+                .import(HostTensor::from_f32(&z_orig_f32_vec, vec![img_tokens, cfg.in_channels])?)
+                .await?;
+            let keep_dev = req
+                .import(HostTensor::from_f32(&keep_w, vec![img_tokens, 1])?)
+                .await?;
+            sampler = attach_flow_outpaint_tables(sampler, &steps_vec, false)?;
+            Some((z_orig_dev, init_f32.clone(), keep_dev))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     // 5. On-device FP32 denoising strictly through canonical `req.sample(...)`.
     req.stage(STAGE_DENOISING);
     let final_latent = if cfg.flow_map {
@@ -417,12 +477,20 @@ async fn run_klein_entrypoint<'r>(
             .reusable()
             .compute(&pos_embeds, |ops, pe| flux3_klein_project_text(ops, &cfg, pe))
             .await?;
-        let cond = (&t_zero, &txt_in, &cos_pos, &sin_pos, &ref_latents);
-        req.sample(init_f32, &sampler, &cond, |ops, x_f32, st, (tz, ti, cp, sp, rl)| {
-            flux3_klein_forward_preprojected(
+        let cond = (&t_zero, &txt_in, &cos_pos, &sin_pos, &ref_latents, &latent_blend);
+        req.sample(init_f32, &sampler, &cond, |ops, x_f32, st, (tz, ti, cp, sp, rl, lb)| {
+            let v = flux3_klein_forward_preprojected(
                 ops, &cfg, ops.cast(x_f32, DType::Bf16)?, ti, st.tensor("t_sin")?, tz, cp, sp,
                 Some(st.tensor("t_target_sin")?), rl, &attention,
-            )
+            )?;
+            if let Some((z0, eps0, kw)) = lb {
+                blend_flow_outpaint_velocity(
+                    ops, v, x_f32, z0, eps0, kw, st.tensor("op_w_z0")?, st.tensor("op_w_eps0")?,
+                    st.tensor("op_inv_dt")?, st.tensor("op_str")?,
+                )
+            } else {
+                Ok(v)
+            }
         })
         .await?
     } else {
@@ -449,7 +517,7 @@ async fn run_klein_entrypoint<'r>(
         let ref_cached = (pos_cond.len() >= 4).then(|| (pos_cond[2].clone(), pos_cond[3].clone()));
         let pos_branch = (
             pos_cond[0].clone(), pos_cond[1].clone(), cos_pos.clone(), sin_pos.clone(),
-            ref_cached.clone(),
+            ref_cached.clone(), latent_blend.clone(),
         );
 
         if let (Some((neg_emb, neg_seq)), Some((cn, sn))) = (neg_pair.as_ref(), neg_rope.as_ref()) {
@@ -462,22 +530,57 @@ async fn run_klein_entrypoint<'r>(
                     )
                 })
                 .await?;
-            let neg_branch =
-                (neg_outs[0].clone(), neg_outs[1].clone(), cn.clone(), sn.clone(), ref_cached);
+            let neg_branch = (
+                neg_outs[0].clone(), neg_outs[1].clone(), cn.clone(), sn.clone(), ref_cached,
+                latent_blend.clone(),
+            );
             let guided =
                 Guided::new(pos_branch, neg_branch, Guidance::Cfg { scale: layout.guidance_scale });
             req.sample(init_f32, &sampler, &guided, |ops, x_f32, st, br| {
-                flux3_klein_cached_step_pair(
-                    ops, &cfg, ops.cast(x_f32, DType::Bf16)?, st.tensor("t_sin")?, br, &attention,
-                )
+                let lb = br.cond.5;
+                let pair_br = Branches {
+                    cond: (br.cond.0, br.cond.1, br.cond.2, br.cond.3, br.cond.4),
+                    uncond: (br.uncond.0, br.uncond.1, br.uncond.2, br.uncond.3, br.uncond.4),
+                };
+                let preds = flux3_klein_cached_step_pair(
+                    ops, &cfg, ops.cast(x_f32, DType::Bf16)?, st.tensor("t_sin")?, pair_br,
+                    &attention,
+                )?;
+                if let Some((z0, eps0, kw)) = lb {
+                    let c_v = blend_flow_outpaint_velocity(
+                        ops, preds.cond, x_f32, z0, eps0, kw, st.tensor("op_w_z0")?,
+                        st.tensor("op_w_eps0")?, st.tensor("op_inv_dt")?, st.tensor("op_str")?,
+                    )?;
+                    let u_v = match preds.uncond {
+                        Some(u) => Some(blend_flow_outpaint_velocity(
+                            ops, u, x_f32, z0, eps0, kw, st.tensor("op_w_z0")?,
+                            st.tensor("op_w_eps0")?, st.tensor("op_inv_dt")?, st.tensor("op_str")?,
+                        )?),
+                        None => None,
+                    };
+                    Ok(match u_v {
+                        Some(u) => Preds::joint(c_v, u),
+                        None => Preds::cond_only(c_v),
+                    })
+                } else {
+                    Ok(preds)
+                }
             })
             .await?
         } else {
-            req.sample(init_f32, &sampler, &pos_branch, |ops, x_f32, st, (ph, pm, cp, sp, rc)| {
-                flux3_klein_cached_step_forward(
+            req.sample(init_f32, &sampler, &pos_branch, |ops, x_f32, st, (ph, pm, cp, sp, rc, lb)| {
+                let v = flux3_klein_cached_step_forward(
                     ops, &cfg, ops.cast(x_f32, DType::Bf16)?, st.tensor("t_sin")?, ph, pm, cp, sp,
                     rc, None, &attention,
-                )
+                )?;
+                if let Some((z0, eps0, kw)) = lb {
+                    blend_flow_outpaint_velocity(
+                        ops, v, x_f32, z0, eps0, kw, st.tensor("op_w_z0")?, st.tensor("op_w_eps0")?,
+                        st.tensor("op_inv_dt")?, st.tensor("op_str")?,
+                    )
+                } else {
+                    Ok(v)
+                }
             })
             .await?
         }
@@ -1147,7 +1250,23 @@ mod tests {
         assert_eq!(mask[32 * 128 + 4], 255, "left outpaint margin must be 255");
         assert_eq!(mask[32 * 128 + 123], 255, "right outpaint margin must be 255");
         assert_eq!(mask[32 * 128 + 64], 0, "center source overlap must be 0");
-        assert!(prep_out.edit_source.is_some(), "1x scale outpaint must allow masked edit_preserve");
+        // Under `cl-1463`, single-ref 1x FLUX.3 Klein outpaint uses rectified-flow `LatentEarly`
+        // (`overlap_tok_rect`) instead of pixel paste (`edit_source`), eliminating studio-backdrop
+        // paste halos; multi-ref downscaled outpaint falls back to masked `edit_preserve`.
+        assert_eq!(prep_out.overlap_tok_rect, Some((2, 0, 4, 4)));
+        assert!(prep_out.edit_source.is_none(), "single-ref LatentEarly must not double-apply edit_preserve");
+        let mut multi_fallback_layout = (*out_layout).clone();
+        multi_fallback_layout.width = 2048;
+        multi_fallback_layout.height = 1024;
+        multi_fallback_layout.rows = 64;
+        multi_fallback_layout.cols = 128;
+        let big_src = vec![120u8; 1024 * 1024 * 3];
+        let prep_multi_fallback = prepare_klein_reference_rgb(
+            &big_src, (1024, 1024), 0, &multi_fallback_layout, Some(ef_outpaint), 2, FLUX3_PATCH_PX,
+        )
+        .unwrap();
+        assert_ne!((prep_multi_fallback.width, prep_multi_fallback.height), (2048, 1024));
+        assert!(prep_multi_fallback.edit_source.is_some(), "multi-ref 1x downscaled outpaint must fall back to edit_preserve");
         let center_px = &prep_out.rgb[(32 * 128 + 64) * 3..(32 * 128 + 64) * 3 + 3];
         assert!(center_px[1] > 200 && center_px[0] < 40 && center_px[2] < 40, "center overlap should stay green: {center_px:?}");
 

@@ -18,7 +18,8 @@ use strassen::author::CheckpointWeightStore;
 use strassen::prelude::*;
 use strassen::{Error, QuantLane};
 use strassen_media::edit_frame::{
-    EditFrame, aspect_ratio_mismatches, outpaint_paste_allowed, prepare_edit_frame,
+    DEFAULT_EDIT_FRAME_FEATHER_PX, EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy,
+    aspect_ratio_mismatches, outpaint_paste_allowed, prepare_edit_frame_with_options,
     resolve_inherited_canvas_aspect,
 };
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8};
@@ -65,6 +66,16 @@ use crate::{H3_AUDIO_TAG, H3_TEXT_TAG, H3_VIDEO_TAG, MinimaxH3Config, MinimaxH3M
 
 const PH3_META_RESOURCE_KEY: &str = "p_h3_image:session_meta";
 const PH3_IMAGE_I2I_NOISE_DOMAIN: &str = "p-h3-image.i2i-noise-stream/1:";
+
+/// Empirically proven P-H3-Image outpaint strategy (`cl-1463`, 2026-12-23 GPU A/B):
+/// `EdgeSmear` avoids the literal white/gray bars that `White` (`seam=43.5`) and `NeutralGray`
+/// (`seam=7.5`) echo, while `PixelPaste`'s alignment guard preserves `G1`/`G2`/`G4`
+/// (`SSIM=0.90–0.99`) and safely refuses to paste on 4-sided zoom-out drift (preventing the
+/// double-head picture-in-picture artifact triggered by blind `LatentEarly` clamping).
+pub const PH3_IMAGE_OUTPAINT_STRATEGY: OutpaintStrategy = OutpaintStrategy::PaddedCanvas {
+    fill: OutpaintFill::EdgeSmear,
+};
+pub const PH3_IMAGE_OUTPAINT_BLEND: OutpaintBlendMode = OutpaintBlendMode::PixelPaste;
 
 pub const TAP_PH3_TEXT_HIDDEN: &str = "text.hidden";
 pub const TAP_PH3_LATENT_FINAL: &str = "latent.final";
@@ -277,11 +288,19 @@ pub fn apply_explicit_ph3_image_edit_frame(
     let Some(frame) = req.edit_frame else {
         return Ok(None);
     };
+    let fill = match PH3_IMAGE_OUTPAINT_STRATEGY {
+        OutpaintStrategy::PaddedCanvas { fill } => fill,
+        _ => OutpaintFill::EdgeSmear,
+    };
     let mut mask = None;
     if let Some((w0, h0, rgb0)) = ref_decoded.first_mut()
         && (!frame.is_identity() || aspect_ratio_mismatches(*w0, *h0, target_width, target_height))
     {
-        let p = prepare_edit_frame(rgb0, *w0, *h0, &frame, target_width, target_height).map_err(Error::Config)?;
+        let p = prepare_edit_frame_with_options(
+            rgb0, *w0, *h0, &frame, target_width, target_height, DEFAULT_EDIT_FRAME_FEATHER_PX,
+            fill,
+        )
+        .map_err(Error::Config)?;
         mask = p.mask_gray;
         (*w0, *h0, *rgb0) = (p.width, p.height, p.rgb);
     }
@@ -550,6 +569,7 @@ async fn run_ph3_entrypoint<'r>(
                 audio_rows: PH3_IMAGE_DUMMY_AUDIO_ROWS,
                 audio_dim: PH3_IMAGE_AUDIO_DIM,
             },
+            latent_outpaint: None,
         },
     )
     .await?;

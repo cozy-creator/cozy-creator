@@ -386,6 +386,14 @@ pub(crate) enum H3ImageSampleMode {
     CoupledAudio { audio_rows: usize, audio_dim: usize },
 }
 
+/// Optional rectified-flow early-step latent outpaint compositing inputs (`cl-1463`).
+pub(crate) struct H3LatentOutpaintSpec<'a> {
+    /// Clean patchified primary reference latent rows (`[target_len * patch_dim]`, `f32`).
+    pub(crate) z_orig_rows_f32: &'a [f32],
+    /// Per-token keep weights (`[target_len]`, `1.0` = interior overlap, `0.0` = margin).
+    pub(crate) keep_weights_f32: &'a [f32],
+}
+
 pub(crate) struct H3ImageSampleParams<'a> {
     pub(crate) dit_cfg: &'a MinimaxH3Config,
     pub(crate) adaln_source: &'a H3AdalnSource,
@@ -402,6 +410,7 @@ pub(crate) struct H3ImageSampleParams<'a> {
     pub(crate) attn_policy: &'a AttentionPolicy,
     pub(crate) outlier_key_blocks: &'a [bool],
     pub(crate) mode: H3ImageSampleMode,
+    pub(crate) latent_outpaint: Option<H3LatentOutpaintSpec<'a>>,
 }
 
 /// Build an increasing data-ward rectified-flow `Grid::Times` [`Sampler`] (`t = 1 - sigma`,
@@ -482,7 +491,7 @@ pub(crate) async fn sample_h3_image_dit<'r>(
                 .map_err(|e| invalid_op("pack_step_tensors", e))
         })
         .collect::<AuthorResult<Vec<_>>>()?;
-    let sampler = build_h3_times_sampler(params.sigmas, step_adalns, params.pdd_heads)?;
+    let mut sampler = build_h3_times_sampler(params.sigmas, step_adalns, params.pdd_heads)?;
 
     let (cos_f32, sin_f32) = build_h3_rope_tables(
         params.position_ids, params.dit_cfg.rope_freq_dim, params.dit_cfg.rope_theta,
@@ -516,9 +525,23 @@ pub(crate) async fn sample_h3_image_dit<'r>(
         }
     };
 
-    let cond = (&cond_dev, refined_text, &cos_dev, &sin_dev);
+    let latent_blend = if matches!(params.mode, H3ImageSampleMode::PddSingle { .. })
+        && let Some(spec) = params.latent_outpaint.as_ref()
+        && spec.z_orig_rows_f32.len() == v_elems
+        && spec.keep_weights_f32.len() == params.target_len
+    {
+        let steps_vec: Vec<StepInfo> = sampler.steps().collect();
+        sampler = strassen_model::diffusion::attach_flow_outpaint_tables(sampler, &steps_vec, true)?;
+        let z0_dev = req.import(HostTensor::from_f32(spec.z_orig_rows_f32, vec![params.target_len, patch_dim])?).await?;
+        let kw_dev = req.import(HostTensor::from_f32(spec.keep_weights_f32, vec![params.target_len, 1])?).await?;
+        Some((z0_dev, init_latent.clone(), kw_dev))
+    } else {
+        None
+    };
+
+    let cond = (&cond_dev, refined_text, &cos_dev, &sin_dev, &latent_blend);
     let final_latent = req
-        .sample(init_latent, &sampler, &cond, |ops, cur_x, st, (cond_v, txt_v, cos_v, sin_v)| {
+        .sample(init_latent, &sampler, &cond, |ops, cur_x, st, (cond_v, txt_v, cos_v, sin_v, lb)| {
             let (adaln_step, norm_out_step) = (st.tensor("adaln")?, st.tensor("norm_out")?);
             let act_dtype = ops.dtype(adaln_step)?;
             let step_idx = if params.attn_policy.backend.is_sparse() { st.index() } else { 0 };
@@ -572,14 +595,23 @@ pub(crate) async fn sample_h3_image_dit<'r>(
             )?;
 
             match params.mode {
-                H3ImageSampleMode::PddSingle { has_dynamic_heads: true } => {
-                    dynamic_linear_f32(ops, v_norm, st.tensor("pdd_head_w")?, st.tensor("pdd_head_b")?)
-                }
-                H3ImageSampleMode::PddSingle { has_dynamic_heads: false } => {
-                    let pred = linear_auto_cast(
-                        ops, &format!("pdd_proj_out.{}", st.index()), v_norm, patch_dim, BiasMode::Required,
-                    )?;
-                    cast_if_needed(ops, pred, DType::F32)
+                H3ImageSampleMode::PddSingle { has_dynamic_heads } => {
+                    let v_pred = if has_dynamic_heads {
+                        dynamic_linear_f32(ops, v_norm, st.tensor("pdd_head_w")?, st.tensor("pdd_head_b")?)?
+                    } else {
+                        let pred = linear_auto_cast(
+                            ops, &format!("pdd_proj_out.{}", st.index()), v_norm, patch_dim, BiasMode::Required,
+                        )?;
+                        cast_if_needed(ops, pred, DType::F32)?
+                    };
+                    if let Some((z0, eps0, kw)) = lb {
+                        strassen_model::diffusion::blend_flow_outpaint_velocity(
+                            ops, v_pred, v_x, z0, eps0, kw, st.tensor("op_w_z0")?,
+                            st.tensor("op_w_eps0")?, st.tensor("op_inv_dt")?, st.tensor("op_str")?,
+                        )
+                    } else {
+                        Ok(v_pred)
+                    }
                 }
                 H3ImageSampleMode::CoupledAudio { audio_rows, audio_dim } => {
                     let v_pred = cast_if_needed(
