@@ -470,6 +470,12 @@ pub enum AppOutputs {
         extra_doc_fields: BTreeMap<String, Value>,
         peak_vram_bytes: u64,
     },
+    /// Arbitrary structured JSON document returned by a pure `#[entrypoint]` operation (such as a
+    /// CPU-only multi-child workflow orchestrator).
+    Json {
+        document: Value,
+        peak_vram_bytes: u64,
+    },
     /// Option B Ulysses follower rank (`rank > 0`) completed distributed denoising cleanly without
     /// emitting spool artifacts (`cl-1444`).
     FollowerCompleted { peak_vram_bytes: u64 },
@@ -485,7 +491,8 @@ impl AppOutputs {
             | Self::GeneratedImages { peak_vram_bytes, .. }
             | Self::Video { peak_vram_bytes, .. }
             | Self::Text { peak_vram_bytes, .. }
-            | Self::TextBatch { peak_vram_bytes, .. } => *peak_vram_bytes,
+            | Self::TextBatch { peak_vram_bytes, .. }
+            | Self::Json { peak_vram_bytes, .. } => *peak_vram_bytes,
         }
     }
 

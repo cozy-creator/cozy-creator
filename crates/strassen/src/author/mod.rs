@@ -83,16 +83,16 @@ pub use ops::{
     SeqSegSpec, TimeEmbed, TimeEmbedOrder,
 };
 pub use pending::{Pending, PendingCompleter, PendingFuture};
+pub use facade::{Request, Reusable};
 pub use pipeline::compile_plan_for;
 pub use pipeline::{
     CfgMode, ComputeHost, ComputeOutcome, DenoiseIntegrator, DenoiseSchedule, DiffusionOutcome,
-    DiffusionRunConfig, LocalComputeHost, OperationId, Request, RequestSpec, StepInput,
-    Tiled2dConfig, Tiled2dOutcome, decode_f32_slice, encode_f32_slice, run_diffusion_loop,
-    run_tiled_2d,
+    DiffusionRunConfig, LocalComputeHost, OperationId, RequestSpec, StepInput, Tiled2dConfig,
+    Tiled2dOutcome, decode_f32_slice, encode_f32_slice, run_diffusion_loop, run_tiled_2d,
 };
 pub use registry::{
     DispatchToken, EntrypointInvokeFn, EntrypointNeedsFn, MediaRoleSpec, OperationDescriptor,
-    OperationOutputKind, OperationRegistration, OperationRegistry,
+    OperationOutputKind, OperationRegistration, OperationRegistry, WireSchema,
 };
 pub use rope::{NdRope, NdRopeTables, NtkByParts, RopeAxisSpec, RopeLayout};
 pub use sampler::{
@@ -1034,7 +1034,7 @@ mod tests {
         let spec = RequestSpec::new(1, OperationId::new("guided", "step"), budget);
         let mut host = LocalComputeHost::new(spec, backend)
             .with_child_dispatcher(std::sync::Arc::new(AsyncNormDispatcher));
-        let mut req = Request::new(&mut host);
+        let mut req = crate::author::pipeline::Request::new(&mut host);
 
         let out1 = req
             .compute(

@@ -1,8 +1,8 @@
-//! FLUX.3 Image Klein DiT [`Flux3KleinPlugin`] (`Flux3Transformer2DModel` — 359/357 zero-bias
-//! tensors, 43 uniform parallel blocks: 5×3 mode blocks + 28 single blocks, F32 AdaLN + gated
-//! residual, 4D interleaved `NdRope`, `Sampler` Euler flow-matching + `flow_map`, unified
-//! `AutoencoderKLFlux2`, and native `strassen_llm::qwen3_vl`) authored on `strassen::prelude::*`
-//! + `HostAuthorSession` + `CheckpointWeightStore`.
+//! FLUX.3 Image Klein DiT (`Flux3Transformer2DModel` — 359/357 zero-bias tensors, 43 uniform
+//! parallel blocks: 5×3 mode blocks + 28 single blocks, F32 AdaLN + gated residual, 4D
+//! interleaved `NdRope`, `Sampler` Euler flow-matching + `flow_map`, unified `AutoencoderKLFlux2`,
+//! and native `strassen_llm::qwen3_vl`) authored purely on `strassen::prelude::*` `#[entrypoint]`
+//! + `req.sample` with ZERO `ModelPlugin` / `ModelSession` boilerplate.
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
@@ -11,9 +11,9 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod config;
+pub mod entrypoints;
 pub mod layout;
 pub mod model;
-pub mod plugin;
 
 pub use config::{
     FLUX3_ALPHA, FLUX3_BASE_DEFAULT_GUIDANCE, FLUX3_BASE_DEFAULT_STEPS, FLUX3_BASE_MAX_STEPS,
@@ -25,6 +25,12 @@ pub use config::{
     Flux3KleinConfig, Flux3KleinModel, default_guidance, default_steps, flux3_klein_tensor_lane,
     looks_like_flux3_klein_component, padded_text_token_len,
 };
+pub use entrypoints::{
+    Flux3GenerateInputs, Flux3GenerateInputsFields, GENERATE, GENERATE_REGISTRATION,
+    GENERATE_TURBO, GENERATE_TURBO_REGISTRATION, IMAGE, IMAGE_REGISTRATION, KleinResolvedLayout,
+    KleinResolvedRef, UPSCALE, UPSCALE_REGISTRATION, flux3_klein_text_encode_request,
+    format_klein_chat_prompt, package, prepared_reference_dims,
+};
 pub use layout::{
     Flux3Region, LAYOUT_CANVAS_SCALE, PreparedSingleReference, build_flux3_layout_rows,
     canvas_box, crop_rgba8, detect_layout_table, is_finished_layout_caption,
@@ -35,10 +41,6 @@ pub use layout::{
 };
 pub use model::{
     derive_manifest_from_author_forward, flux3_klein_cached_step_forward,
-    flux3_klein_conditions_forward, flux3_klein_forward, flux3_rope_tables,
-    timestep_sinusoidal_host_tensor,
-};
-pub use plugin::{
-    Flux3GenerateInputs, Flux3GenerateInputsFields, Flux3KleinPlugin, Flux3KleinSession,
-    flux3_klein_text_encode_request,
+    flux3_klein_cached_step_pair, flux3_klein_conditions_forward, flux3_klein_forward,
+    flux3_rope_tables, timestep_sinusoidal_host_tensor,
 };

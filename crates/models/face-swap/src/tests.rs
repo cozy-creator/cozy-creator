@@ -693,35 +693,6 @@ fn face_swap_author_warm_cache_zero_allocs_and_oom_stepdown() {
     )
     .unwrap();
     assert_eq!(oom_emb, e1, "OOM step-down must be bit-identical to FullResident");
-
-    // 3. Cancellation short-circuits FaceIdentityPlugin cleanly before executing models.
-    let tmp = tempfile::tempdir().unwrap();
-    let img_path = tmp.path().join("face.png");
-    std::fs::write(&img_path, b"not-decoded-when-cancelled").unwrap();
-    let mut staged = cozy_plugin_spec::StagedInputs::new();
-    staged.insert(cozy_plugin_spec::ResolvedStagedMedia::from_path(
-        "face_img",
-        cozy_plugin_spec::MediaKind::Image,
-        img_path,
-    ));
-
-    let plugin = crate::plugin::FaceIdentityPlugin::new();
-    let mut harness = strassen_model::LocalRunHarness::new()
-        .with_engine(Engine::cpu(SmArch::Sm120))
-        .with_staged_inputs(staged);
-    harness.cancel.store(true, Ordering::Release);
-    let mut ctx = harness.ctx().unwrap();
-    let err = strassen_model::ErasedModelPlugin::run_wire(
-        &plugin,
-        &mut ctx,
-        "swap_face",
-        serde_json::json!({ "image": "face_img", "references": ["face_img"] }),
-    )
-    .unwrap_err();
-    assert!(
-        matches!(err, strassen_model::ModelError::Cancelled),
-        "expected Cancelled, got {err:?}"
-    );
 }
 
 // ============================================================================

@@ -13,6 +13,7 @@ mod bindings;
 mod codegen;
 mod entrypoint;
 mod types;
+mod wire_schema;
 
 use proc_macro::TokenStream;
 use syn::{DeriveInput, ItemFn, parse_macro_input};
@@ -22,7 +23,20 @@ use syn::{DeriveInput, ItemFn, parse_macro_input};
 #[proc_macro_derive(ModelInputs, attributes(cozy))]
 pub fn derive_model_inputs(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
-    match codegen::expand_model_inputs(input) {
+    match codegen::expand_model_inputs(input, false) {
+        Ok(tokens) => tokens.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
+/// Facade alias of `#[derive(ModelInputs)]` re-exported from `strassen::prelude::ModelInputs`.
+///
+/// Defaults its runtime path to `::strassen::__private::cozy_plugin_spec` so external model/workflow
+/// packages depending ONLY on `strassen` compile with zero extra `cozy_plugin_spec` or `serde` deps.
+#[proc_macro_derive(StrassenModelInputs, attributes(cozy))]
+pub fn derive_strassen_model_inputs(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    match codegen::expand_model_inputs(input, true) {
         Ok(tokens) => tokens.into(),
         Err(err) => err.to_compile_error().into(),
     }
@@ -34,6 +48,17 @@ pub fn derive_model_inputs(input: TokenStream) -> TokenStream {
 pub fn derive_bindings(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     match bindings::expand_bindings(input) {
+        Ok(tokens) => tokens.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
+/// Derive exact field-level [`strassen::author::registry::WireSchema`] for structured record
+/// inputs/outputs used in `#[entrypoint]` signatures (invariant under Rust struct renames).
+#[proc_macro_derive(WireSchema, attributes(wire))]
+pub fn derive_wire_schema(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    match wire_schema::expand_wire_schema(input) {
         Ok(tokens) => tokens.into(),
         Err(err) => err.to_compile_error().into(),
     }

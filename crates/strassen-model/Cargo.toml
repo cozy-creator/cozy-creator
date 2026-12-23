@@ -1,6 +1,6 @@
 [package]
 name = "strassen-model"
-description = "Acyclic model-author execution traits (ModelPlugin, RunCtx, DenoiseLoop, SlotPool, LatentRgbPreviewer, and cr-420 parity oracle) with zero cozy-runtime dependency"
+description = "Acyclic model-author execution library (EntrypointPackage, HostAuthorSession, RunCtx, DenoiseLoop, SlotPool, LatentRgbPreviewer, and cr-420 parity oracle) with zero cozy-runtime dependency"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -27,6 +27,7 @@ strassen-media.workspace = true
 tensorfs = { workspace = true, default-features = false }
 tempfile.workspace = true
 thiserror.workspace = true
+varena.workspace = true
 
 [lints]
 workspace = true

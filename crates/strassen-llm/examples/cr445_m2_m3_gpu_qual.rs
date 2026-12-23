@@ -1848,11 +1848,19 @@ fn run_qwen3_5_suite(
                 Ok(toks) => (toks.len(), toks == base_c16_toks && toks.len() == 16, None),
                 Err(e) => (0, false, Some(e)),
             };
-            let shared_grant_enforced = !is_cuda
+            let shared_cap_compliant = !is_cuda
                 || (installed_cap_bytes == Some(shared_cap_bytes as u64)
                     && varena_peak_bytes
                         .is_some_and(|p| p > 0 && p <= shared_cap_bytes as u64)
                     && varena_quarantined_bytes.unwrap_or(0) == 0);
+            let shared_pressure_verified = is_cuda
+                && shared_cap_compliant
+                && max_conc >= 2
+                && overlap_ok
+                && a_grew_past_256
+                && b_grew_past_256
+                && a_grows > 0
+                && b_grows > 0;
             let constrained_ok = max_conc >= 2
                 && overlap_ok
                 && a_grew_past_256
@@ -1860,7 +1868,7 @@ fn run_qwen3_5_suite(
                 && a_parity_ok
                 && b_cancelled_ok
                 && c_parity_ok
-                && shared_grant_enforced;
+                && shared_cap_compliant;
             let passed = finite_ok
                 && all_diag_ok
                 && reuse_ok
@@ -1873,7 +1881,8 @@ fn run_qwen3_5_suite(
             let p4_5_json = serde_json::json!({
                 "passed": constrained_ok,
                 "budget_scope": "shared_varena_grant",
-                "shared_pressure_verified": shared_grant_enforced && is_cuda,
+                "shared_cap_compliant": shared_cap_compliant,
+                "shared_pressure_verified": shared_pressure_verified,
                 "shared_vram_cap_gib": shared_cap_gib,
                 "shared_vram_cap_bytes": installed_cap_bytes,
                 "varena_usable_capacity_bytes": varena_usable_bytes,

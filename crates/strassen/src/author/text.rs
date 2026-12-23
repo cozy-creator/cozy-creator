@@ -408,6 +408,13 @@ pub trait TextEncoderRole: Send + Sync {
     /// Canonical backend identity included in conditioning cache keys & receipts.
     fn backend_id(&self) -> &str;
 
+    /// Advisory GPU VRAM footprint (bytes) needed by an external host text encoder so
+    /// `SessionRequestHost` can release idle pinned weights from the calling session before
+    /// invoking the external encoder on tight-VRAM GPUs (`0` = unknown / no pre-reclaim needed).
+    fn required_vram_bytes(&self) -> u64 {
+        0
+    }
+
     /// Encode a single prompt + ordered media handles into structured host tensors & metadata.
     fn encode(
         &self,

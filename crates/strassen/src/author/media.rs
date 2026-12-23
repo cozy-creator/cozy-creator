@@ -2588,6 +2588,11 @@ impl ArtifactStore {
         &self.host_budget
     }
 
+    /// Snapshot all currently registered artifact IDs (used by host RAII cleanup guards).
+    pub fn snapshot_ids(&self) -> std::collections::BTreeSet<String> {
+        self.entries.keys().cloned().collect()
+    }
+
     /// Total heap bytes currently retained across all stored image/tensor/audio/text artifacts.
     pub fn retained_bytes(&self) -> usize {
         self.entries
@@ -2606,6 +2611,69 @@ impl ArtifactStore {
         self.entries.remove(artifact_id).is_some()
     }
 
+    /// Register a host-staged input image under an explicit `artifact_id` without re-encoding.
+    pub fn register_staged_image_with_id(
+        &mut self,
+        artifact_id: impl Into<String>,
+        media_type: impl Into<String>,
+        host: HostImage,
+        raw_bytes: Vec<u8>,
+    ) -> AuthorResult<Image> {
+        let id = artifact_id.into();
+        validate_artifact_id("ArtifactStore::register_staged_image_with_id", &id)?;
+        let media_type = media_type.into();
+        let (w, h) = (host.width(), host.height());
+        let digest = if raw_bytes.is_empty() {
+            sha256_digest(host.bytes())
+        } else {
+            sha256_digest(&raw_bytes)
+        };
+        let byte_len = if raw_bytes.is_empty() {
+            host.bytes().len() as u64
+        } else {
+            raw_bytes.len() as u64
+        };
+        let grant = format!("grant:staged:{id}");
+        self.entries.insert(
+            id.clone(),
+            StoredEntry {
+                media_type: media_type.clone(),
+                content_digest: digest,
+                byte_grant: grant.clone(),
+                payload: StoredPayload::Image {
+                    host,
+                    encoded: raw_bytes,
+                },
+            },
+        );
+        Image::from_handle(id, media_type, w, h, digest, byte_len, Some(grant))
+    }
+
+    /// Look up a registered image artifact by ID and reconstruct its immutable [`Image`] handle.
+    pub fn get_image_handle(&self, artifact_id: &str) -> AuthorResult<Image> {
+        let entry = self
+            .entries
+            .get(artifact_id)
+            .ok_or_else(|| AuthorError::InvalidOp {
+                op: "ArtifactStore::get_image_handle".into(),
+                detail: format!("unknown staged image artifact '{artifact_id}'"),
+            })?;
+        let StoredPayload::Image { host, encoded } = &entry.payload else {
+            return Err(AuthorError::InvalidOp {
+                op: "ArtifactStore::get_image_handle".into(),
+                detail: format!("artifact '{artifact_id}' is not an image"),
+            });
+        };
+        Image::from_handle(
+            artifact_id.to_owned(),
+            entry.media_type.clone(),
+            host.width(),
+            host.height(),
+            entry.content_digest,
+            encoded.len() as u64,
+            Some(entry.byte_grant.clone()),
+        )
+    }
     fn next_id(prefix: &str, digest: &[u8; 32]) -> (String, String) {
         let seq = NEXT_ARTIFACT_SEQ.fetch_add(1, Ordering::Relaxed);
         let short = &sha256_hex(digest)[..16];

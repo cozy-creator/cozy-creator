@@ -93,6 +93,13 @@ pub trait WarmCacheValue {
     fn has_mapped_gpu_weights(&self) -> Option<bool> {
         None
     }
+
+    fn take_vram_telemetry(
+        &mut self,
+        _request_id: &str,
+    ) -> Option<(strassen_model::RequestVramTelemetry, Option<u64>)> {
+        None
+    }
 }
 
 impl WarmCacheValue for () {}
@@ -439,7 +446,7 @@ impl<V> SharedComponentCache<V> {
 #[cfg(any(feature = "cuda", feature = "metal"))]
 #[derive(Clone)]
 pub(crate) struct SharedFlux2VaeEntry {
-    pub(crate) vae: std::sync::Arc<flux_2::Flux2Vae>,
+    pub(crate) vae: std::sync::Arc<strassen_components::vae::autoencoder_kl::Flux2Vae>,
     pub(crate) engine: std::sync::Arc<strassen::engine::Engine>,
 }
 
@@ -1164,10 +1171,10 @@ impl<T> Drop for WarmRunnerCache<T> {
     }
 }
 
-/// Unified resident GPU plugin runner cached on `LoadedConstruction` under `--features cuda` or
-/// `--features metal` (`cr-410` Wave 5: 100% of models run through Strassen v1 `ModelPlugin`).
+/// Unified resident GPU `#[entrypoint]` session cached on `LoadedConstruction` under
+/// `--features cuda` or `--features metal` (`Owner decision 2026-12-22`).
 #[cfg(any(feature = "cuda", feature = "metal"))]
-pub(crate) struct WarmRunner(pub(crate) Box<crate::plugin_host::WarmPluginRunner>);
+pub(crate) struct WarmRunner(pub(crate) Box<crate::plugin_host::WarmEntrypointSession>);
 
 #[cfg(any(feature = "cuda", feature = "metal"))]
 impl WarmRunner {
@@ -1213,6 +1220,16 @@ impl WarmRunner {
     pub(crate) fn supports_host_ram_demotion(&self) -> bool {
         self.0.supports_host_ram_demotion()
     }
+
+    /// Resident GPU weight bytes currently held by this runner on `dev` (covering both
+    /// `LiveExecBackend` pinned weight tensors and `Engine` VMM weight regions).
+    #[cfg_attr(
+        not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn resident_weight_vram_bytes(&self, dev: i32) -> u64 {
+        self.0.resident_weight_vram_bytes(dev)
+    }
 }
 
 #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -1232,21 +1249,19 @@ impl WarmCacheValue for WarmRunner {
     fn has_mapped_gpu_weights(&self) -> Option<bool> {
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
         {
-            let engines = self.engines();
-            let mut any_vmm = false;
-            let mut mapped_bytes = 0u64;
-            for eng in &engines {
-                if eng.use_vmm_streaming() {
-                    any_vmm = true;
-                    mapped_bytes = mapped_bytes.saturating_add(eng.vmm_weight_vram_bytes());
-                }
-            }
-            any_vmm.then_some(mapped_bytes > 0)
+            self.0.has_mapped_gpu_weights()
         }
         #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
         {
             None
         }
+    }
+
+    fn take_vram_telemetry(
+        &mut self,
+        request_id: &str,
+    ) -> Option<(strassen_model::RequestVramTelemetry, Option<u64>)> {
+        self.0.take_vram_telemetry(request_id)
     }
 }
 
@@ -1469,14 +1484,10 @@ mod tests {
     fn per_app_warm_keys_invalidate_on_turbo_lora_strength_adapter_sha_and_quant_changes() {
         use std::collections::BTreeMap;
 
-        use minimax_h3::MinimaxH3Variant;
-        use minimax_h3::plates::H3AdapterKind;
         use tensorfs::format::{ClassRef, Component, Config, Header, Metadata};
         use tensorfs::store::Store;
 
         use crate::lora_slots::transformer_adapter_keys;
-        use minimax_h3::plugin_video_exec::minimax_h3_adapter_keys;
-        use minimax_h3::plugin_video_req::{H3LoraRequest, MinimaxH3Request};
 
         let dir = tempfile::tempdir().unwrap();
         let store = Store::shared(dir.path()).unwrap();
@@ -1497,35 +1508,33 @@ mod tests {
         let ck_a = make_dummy_ck("adapter-a");
         let ck_b = make_dummy_ck("adapter-b");
 
-        // 1. FLUX.2 (migrated Strassen v1 `ModelPlugin`): decoupled LoRAs, turbo, resolution, and
-        //    `txt_tokens` hit the resident base WarmRunnerKey (0 base reload via `Flux2Session`
-        //    `SlotPool` rebind & `set_loras`), while `transformer_adapter_keys` strictly tracks
-        //    LoRA SHA changes for <50 ms hot-swap, and variant/quant/base SHA/VAE changes still
-        //    invalidate WarmRunnerKey!
+        // 1. Decoupled LoRAs hit the resident base WarmRunnerKey while `transformer_adapter_keys`
+        //    strictly tracks LoRA SHA & strength changes for hot-swap, and variant/quant/base/VAE
+        //    changes invalidate WarmRunnerKey!
         let lora_a = vec![("turbo_lora".to_owned(), Arc::clone(&ck_a), 1.0_f32)];
+        let lora_a_half = vec![("turbo_lora".to_owned(), Arc::clone(&ck_a), 0.5_f32)];
         let lora_b = vec![("turbo_lora".to_owned(), Arc::clone(&ck_b), 1.0_f32)];
-        let f2_dev = WarmRunnerKey::new("flux2", 0, "prim", "vae", QuantPolicy::auto())
-            .with_flag("variant", "flux-2-dev");
-        let f2_diff_variant =
-            WarmRunnerKey::new("flux2", 0, "prim", "vae", QuantPolicy::auto())
-                .with_flag("variant", "flux-2-klein-9b");
-        assert_ne!(
-            f2_dev, f2_diff_variant,
-            "FLUX.2 variant change must invalidate WarmRunnerKey"
-        );
+        let k_base = WarmRunnerKey::new("flux3-klein", 0, "prim", "vae", QuantPolicy::auto())
+            .with_flag("variant", "flux3-klein-9b-base");
+        let k_turbo = WarmRunnerKey::new("flux3-klein", 0, "prim", "vae", QuantPolicy::auto())
+            .with_flag("variant", "flux3-klein-9b-distilled");
+        assert_ne!(k_base, k_turbo, "variant change must invalidate WarmRunnerKey");
         assert_ne!(
             transformer_adapter_keys(&lora_a),
             transformer_adapter_keys(&lora_b),
-            "FLUX.2 runtime adapter keys must distinguish swapped LoRA SHAs"
+            "runtime adapter keys must distinguish swapped LoRA SHAs"
+        );
+        assert_ne!(
+            transformer_adapter_keys(&lora_a),
+            transformer_adapter_keys(&lora_a_half),
+            "runtime adapter keys must distinguish strength changes"
         );
         assert_ne!(
             transformer_adapter_keys(&lora_a),
             transformer_adapter_keys(&[])
         );
 
-        // 2. Qwen-Image 2.1 (migrated ModelPlugin): resident base WarmRunnerKey is adapter-free
-        //    (turbo & LoRA hot-swap happen inside `QwenImage2Session` on the resident base runner)
-        //    while base/VAE/quant changes invalidate WarmRunnerKey.
+        // 2. Quant policy, companion checkpoint, trunk, and device changes invalidate WarmRunnerKey.
         let q_key = WarmRunnerKey::new(
             "qwen-image-2",
             0,
@@ -1544,103 +1553,12 @@ mod tests {
                 QuantPolicy::force_bf16(),
             )
         );
-
-        // 3. MiniMax-H3 & Orbit (migrated Strassen v1 `ModelPlugin`): LoRA swaps, strength tweaks,
-        //    and turbo/PDD-8 toggles hit resident base WarmRunnerKey while
-        //    `minimax_h3_adapter_keys` detects every change; trunk switches still invalidate key!
-        let lora_path = dir.path().join("orb360.safetensors");
-        fs::write(&lora_path, b"fake-orb360-weights").unwrap();
-        let mut h3_req = MinimaxH3Request::from_payload(
-            &serde_json::json!({ "prompt": "a glass sphere", "turbo": true }),
-            "generate",
-            &cozy_plugin_spec::StagedInputs::new(),
-        )
-        .unwrap();
-        h3_req.loras.push(H3LoraRequest {
-            name: "orb360".into(),
-            path: Some(lora_path.clone()),
-            model_ref: None,
-            strength: 1.0,
-            kind: H3AdapterKind::Orb360,
-        });
         let h3_k1 = WarmRunnerKey::new("minimax-h3", 0, "prim", "vvae", QuantPolicy::auto())
-            .with_flag("video_vae_comp", "video_vae")
-            .with_flag("audio_vae", "avae")
-            .with_flag("trunk_name", "transformer")
-            .with_flag("effective_trunk", "Fl2va")
-            .with_flag("requested_trunk", "Fl2va");
-        let h3_k1_dup = h3_k1.clone();
-        assert_eq!(h3_k1, h3_k1_dup);
-
-        // Changing LoRA strength changes runtime adapter keys without touching base WarmRunnerKey!
-        let mut h3_req_strength = h3_req.clone();
-        h3_req_strength.loras[0].strength = 0.65;
-        assert_ne!(
-            minimax_h3_adapter_keys(
-                MinimaxH3Variant::Fl2va,
-                Some("pdd8-sha-1"),
-                None,
-                None,
-                &h3_req
-            ),
-            minimax_h3_adapter_keys(
-                MinimaxH3Variant::Fl2va,
-                Some("pdd8-sha-1"),
-                None,
-                None,
-                &h3_req_strength
-            ),
-            "MiniMax-H3 runtime adapter keys must detect strength change"
-        );
-
-        // Flipping turbo changes runtime adapter keys without touching base WarmRunnerKey!
-        let mut h3_req_base = h3_req.clone();
-        h3_req_base.turbo = false;
-        assert_ne!(
-            minimax_h3_adapter_keys(
-                MinimaxH3Variant::Fl2va,
-                Some("pdd8-sha-1"),
-                None,
-                None,
-                &h3_req
-            ),
-            minimax_h3_adapter_keys(
-                MinimaxH3Variant::Fl2va,
-                Some("pdd8-sha-1"),
-                None,
-                None,
-                &h3_req_base
-            ),
-        );
-
-        // Changing PDD-8 checkpoint SHA changes runtime adapter keys without touching base key!
-        assert_ne!(
-            minimax_h3_adapter_keys(
-                MinimaxH3Variant::Fl2va,
-                Some("pdd8-sha-1"),
-                None,
-                None,
-                &h3_req
-            ),
-            minimax_h3_adapter_keys(
-                MinimaxH3Variant::Fl2va,
-                Some("pdd8-sha-2"),
-                None,
-                None,
-                &h3_req
-            ),
-        );
-
-        // Switching trunk (`fl2va` -> `ref2va`) MUST still invalidate base WarmRunnerKey!
+            .with_flag("trunk_name", "transformer");
         let h3_k_ref = WarmRunnerKey::new("minimax-h3", 0, "prim", "vvae", QuantPolicy::auto())
-            .with_flag("video_vae_comp", "video_vae")
-            .with_flag("audio_vae", "avae")
-            .with_flag("trunk_name", "transformer_ref")
-            .with_flag("effective_trunk", "Ref2va")
-            .with_flag("requested_trunk", "Ref2va");
-        assert_ne!(h3_k1, h3_k_ref, "MiniMax-H3 trunk change must invalidate key");
+            .with_flag("trunk_name", "transformer_ref");
+        assert_ne!(h3_k1, h3_k_ref, "trunk change must invalidate key");
 
-        // 4. Verify P-H3-Image & MiniMax-H3-Image plugin warm keys + remaining plugin key builders enforce isolation.
         assert_ne!(
             WarmRunnerKey::new("p-h3-image", 0, "p", "v", QuantPolicy::auto())
                 .with_flag("text_connector", "c1:text_connector"),

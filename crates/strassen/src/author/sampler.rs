@@ -24,6 +24,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::author::facade::{Request, Tensor};
+use crate::author::host_tensor::HostTensor;
 use crate::author::net::{AuthorError, AuthorResult, InputRecorder, Value};
 use crate::author::noise::{NoiseSpec, NoiseStream};
 use crate::author::ops::Ops;
@@ -372,10 +373,13 @@ impl<'g> Preds<'g> {
 // ============================================================================
 
 /// Resolved dynamic step input captured during a [`crate::author::facade::Bindings`] recording
-/// (`advance` / `compute`) so the host binds table scalars and per-step noise tensors BEFORE launch.
+/// (`advance` / `compute`) so the host binds table scalars, per-step tensor rows, auto sequence
+/// lengths, and per-step noise tensors BEFORE launch.
 #[derive(Debug, Clone)]
 pub(crate) enum ResolvedDynamicInput {
     ScalarF32(f32),
+    ScalarI64(i64),
+    Tensor(HostTensor),
     Noise(NoiseSpec),
 }
 
@@ -507,6 +511,32 @@ impl StepInfo {
                 .as_ref()
                 .is_some_and(|s| s.resolve_table_value(name, self.index).is_ok())
     }
+
+    #[inline]
+    pub(crate) fn tensor_table_desc(&self, name: &str) -> AuthorResult<TensorDesc> {
+        self.sampler_ctx
+            .as_ref()
+            .ok_or_else(|| {
+                err_op(
+                    "Step::tensor",
+                    format!("step tensor table '{name}' is not bound in this recording"),
+                )
+            })?
+            .tensor_table_desc(name)
+    }
+
+    #[inline]
+    pub(crate) fn resolve_tensor_table(&self, name: &str) -> AuthorResult<&HostTensor> {
+        self.sampler_ctx
+            .as_ref()
+            .ok_or_else(|| {
+                err_op(
+                    "Step::tensor",
+                    format!("step tensor table '{name}' is not bound in this recording"),
+                )
+            })?
+            .resolve_tensor_table(name, self.index)
+    }
 }
 
 /// Dynamic noise tensor requested via [`Step::noise`] during one recording.
@@ -519,12 +549,28 @@ pub(crate) struct StepNoiseRequest {
     pub(crate) val_id: ValId,
 }
 
-/// Ordered dynamic input appended to `OpGraph.inputs` during a recording via [`Step::table`] or
-/// [`Step::noise`]. Preserves exact append order so the host binds handles 1-to-1 with `graph.inputs`.
+/// Ordered dynamic input appended to `OpGraph.inputs` during a recording via [`Step::table`],
+/// [`Step::tensor`], or [`Step::noise`]. Preserves exact append order and `ValId` so the host
+/// binds handles 1-to-1 with `graph.inputs` even when interleaved with `ops.seq(&layout)` inputs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DynamicStepInput {
-    Table { name: String },
+    Table { name: String, val_id: ValId },
+    Tensor {
+        name: String,
+        desc: TensorDesc,
+        val_id: ValId,
+    },
     Noise(StepNoiseRequest),
+}
+
+impl DynamicStepInput {
+    #[inline]
+    pub(crate) fn val_id(&self) -> ValId {
+        match self {
+            Self::Table { val_id, .. } | Self::Tensor { val_id, .. } => *val_id,
+            Self::Noise(req) => req.val_id,
+        }
+    }
 }
 
 /// Host facts actually inspected during a recording through [`Step`] methods.
@@ -539,6 +585,7 @@ pub(crate) struct StepFactReads {
     pub(crate) read_terminal: bool,
     pub(crate) read_zero_init: Option<u32>,
     pub(crate) dynamic_tables: BTreeMap<String, ValId>,
+    pub(crate) dynamic_tensors: BTreeMap<String, ValId>,
     pub(crate) noise_requests: Vec<StepNoiseRequest>,
     pub(crate) dynamic_inputs: Vec<DynamicStepInput>,
 }
@@ -563,7 +610,7 @@ pub struct Step<'g> {
     sample_mode: bool,
     bind_ordinal: usize,
     facts: Rc<RefCell<StepFactReads>>,
-    dynamic_sink: Option<Rc<RefCell<Vec<ResolvedDynamicInput>>>>,
+    dynamic_sink: Option<Rc<RefCell<BTreeMap<ValId, ResolvedDynamicInput>>>>,
     recorder: Option<InputRecorder<'g>>,
 }
 
@@ -620,7 +667,7 @@ impl<'g> Step<'g> {
         dt: Value<'g>,
         timestep: Value<'g>,
         bind_ordinal: usize,
-        dynamic_sink: Option<Rc<RefCell<Vec<ResolvedDynamicInput>>>>,
+        dynamic_sink: Option<Rc<RefCell<BTreeMap<ValId, ResolvedDynamicInput>>>>,
         recorder: Option<InputRecorder<'g>>,
     ) -> Self {
         let guided = info.guided;
@@ -793,6 +840,7 @@ impl<'g> Step<'g> {
                 facts.dynamic_tables.insert(name.to_owned(), val.id());
                 facts.dynamic_inputs.push(DynamicStepInput::Table {
                     name: name.to_owned(),
+                    val_id: val.id(),
                 });
                 return Ok(val);
             }
@@ -810,15 +858,70 @@ impl<'g> Step<'g> {
                 facts.dynamic_tables.insert(name.to_owned(), val.id());
                 facts.dynamic_inputs.push(DynamicStepInput::Table {
                     name: name.to_owned(),
+                    val_id: val.id(),
                 });
                 sink.borrow_mut()
-                    .push(ResolvedDynamicInput::ScalarF32(scalar_val));
+                    .insert(val.id(), ResolvedDynamicInput::ScalarF32(scalar_val));
                 return Ok(val);
             }
         }
         Err(err_op(
             "Step::table",
             format!("step table '{name}' is not bound in this recording"),
+        ))
+    }
+
+    /// Look up this step's bound tensor row from a named column added via
+    /// [`Sampler::with_tensor_table`] (pre-uploaded ONCE before step 0 for zero-recompile CUDA
+    /// Graph replay across steps, e.g. precomputed sinusoidal timestep embeddings).
+    pub fn tensor(&self, name: &str) -> AuthorResult<Value<'g>> {
+        if let Some(rec) = self.recorder {
+            if self.sample_mode {
+                {
+                    let facts = self.facts.borrow();
+                    if let Some(&val_id) = facts.dynamic_tensors.get(name) {
+                        return Ok(Value::from_val_id(val_id));
+                    }
+                }
+                let desc = self.step_info.tensor_table_desc(name)?;
+                let mut facts = self.facts.borrow_mut();
+                let val = rec.add_input(&format!("step_tensor_{name}"), desc.clone());
+                facts.dynamic_tensors.insert(name.to_owned(), val.id());
+                facts.dynamic_inputs.push(DynamicStepInput::Tensor {
+                    name: name.to_owned(),
+                    desc,
+                    val_id: val.id(),
+                });
+                return Ok(val);
+            }
+            if let Some(ref sink) = self.dynamic_sink {
+                {
+                    let facts = self.facts.borrow();
+                    if let Some(&val_id) = facts.dynamic_tensors.get(name) {
+                        return Ok(Value::from_val_id(val_id));
+                    }
+                }
+                let host_t = self.step_info.resolve_tensor_table(name)?.clone();
+                let desc = host_t.desc().clone();
+                let mut facts = self.facts.borrow_mut();
+                let val = rec.add_input(
+                    &format!("step{}_tensor_{name}", self.bind_ordinal),
+                    desc.clone(),
+                );
+                facts.dynamic_tensors.insert(name.to_owned(), val.id());
+                facts.dynamic_inputs.push(DynamicStepInput::Tensor {
+                    name: name.to_owned(),
+                    desc,
+                    val_id: val.id(),
+                });
+                sink.borrow_mut()
+                    .insert(val.id(), ResolvedDynamicInput::Tensor(host_t));
+                return Ok(val);
+            }
+        }
+        Err(err_op(
+            "Step::tensor",
+            format!("step tensor table '{name}' is not bound in this recording"),
         ))
     }
 
@@ -891,7 +994,8 @@ impl<'g> Step<'g> {
                 shape,
                 dtype,
             );
-            sink.borrow_mut().push(ResolvedDynamicInput::Noise(spec));
+            sink.borrow_mut()
+                .insert(val.id(), ResolvedDynamicInput::Noise(spec));
         }
         Ok(val)
     }
@@ -1364,6 +1468,8 @@ pub struct Sampler {
     increasing: bool,
     schedule_offset: usize,
     tables: BTreeMap<&'static str, Vec<f32>>,
+    #[serde(skip)]
+    tensor_tables: BTreeMap<&'static str, Vec<HostTensor>>,
     noise_stream: Option<NoiseStream>,
 }
 
@@ -1501,6 +1607,33 @@ impl Sampler {
             _ => {}
         }
 
+        // Refuse singular rectified-flow epsilon evaluations where alpha == 0 (x0 = (x - sigma*eps)/alpha
+        // is mathematically undefined at sigma == 1.0 on decreasing flow or t == 0.0 on increasing flow;
+        // `AUDIT.md` P1). Velocity and Sample remain mathematically valid at sigma == 1.0.
+        if predicts == PredictionKind::Epsilon
+            && matches!(
+                (&grid, sigma_space),
+                (Grid::Sigmas { space: SigmaSpace::Flow, .. }, _) | (Grid::Times { .. }, _)
+            )
+        {
+            let num_steps = sigmas.len().saturating_sub(1);
+            for (idx, &s) in sigmas[..num_steps].iter().enumerate() {
+                let alpha = if increasing {
+                    f64::from(s)
+                } else {
+                    1.0 - f64::from(s)
+                };
+                if alpha.abs() <= 1e-7 {
+                    return Err(err_op(
+                        "Sampler::new",
+                        format!(
+                            "PredictionKind::Epsilon cannot invert zero signal coefficient (alpha={alpha:.3e}) at step {idx} (sigma={s}); start below sigma=1.0 or use PredictionKind::Velocity/Sample"
+                        ),
+                    ));
+                }
+            }
+        }
+
         Ok(Self {
             kind,
             predicts,
@@ -1512,6 +1645,7 @@ impl Sampler {
             increasing,
             schedule_offset: 0,
             tables: BTreeMap::new(),
+            tensor_tables: BTreeMap::new(),
             noise_stream: None,
         })
     }
@@ -1568,6 +1702,7 @@ impl Sampler {
                         self.model_timesteps = next_t;
                         self.vp_alphas = None;
                         self.tables.clear();
+                        self.tensor_tables.clear();
                         self.schedule_offset =
                             self.schedule_offset.saturating_add(pos.saturating_sub(1));
                     }
@@ -1621,6 +1756,7 @@ impl Sampler {
                         self.sigmas = next_s;
                         self.model_timesteps = next_t;
                         self.tables.clear();
+                        self.tensor_tables.clear();
                         self.schedule_offset =
                             self.schedule_offset.saturating_add(pos.saturating_sub(1));
                     }
@@ -1662,11 +1798,23 @@ impl Sampler {
                 *rows = rows[start..].to_vec();
             }
         }
+        for rows in self.tensor_tables.values_mut() {
+            if start < rows.len() {
+                *rows = rows[start..].to_vec();
+            }
+        }
         self.schedule_offset = self.schedule_offset.saturating_add(start);
     }
 
     /// Attach a named per-step scalar table bound as data via [`Step::table`].
+    /// Names starting with `"__"` are reserved for internal solver coefficients (`AUDIT.md` P1).
     pub fn with_table(mut self, name: &'static str, rows: Vec<f32>) -> AuthorResult<Self> {
+        if name.starts_with("__") {
+            return Err(err_op(
+                "Sampler::with_table",
+                format!("table name '{name}' uses reserved internal prefix '__'"),
+            ));
+        }
         let n = self.num_steps();
         if (rows.len() != n && rows.len() != n + 1) || rows.iter().any(|v| !v.is_finite()) {
             return Err(err_op(
@@ -1680,6 +1828,86 @@ impl Sampler {
         }
         self.tables.insert(name, rows);
         Ok(self)
+    }
+
+    /// Attach a named per-step tensor table bound as data via [`Step::tensor`].
+    /// Every row must share the exact same [`TensorDesc`]; rows are pre-uploaded ONCE before step 0
+    /// so CUDA Graph capture/replay incurs ZERO re-recording and ZERO per-step H2D.
+    pub fn with_tensor_table(
+        mut self,
+        name: &'static str,
+        rows: Vec<HostTensor>,
+    ) -> AuthorResult<Self> {
+        if name.starts_with("__") {
+            return Err(err_op(
+                "Sampler::with_tensor_table",
+                format!("tensor table name '{name}' uses reserved internal prefix '__'"),
+            ));
+        }
+        let n = self.num_steps();
+        if rows.len() != n && rows.len() != n + 1 {
+            return Err(err_op(
+                "Sampler::with_tensor_table",
+                format!(
+                    "tensor table '{name}' must have {n} or {} entries, got {}",
+                    n + 1,
+                    rows.len()
+                ),
+            ));
+        }
+        let first_desc = rows
+            .first()
+            .ok_or_else(|| err_op("Sampler::with_tensor_table", "tensor table cannot be empty"))?
+            .desc();
+        for (i, row) in rows.iter().enumerate().skip(1) {
+            if row.desc() != first_desc {
+                return Err(err_shape(
+                    "Sampler::with_tensor_table",
+                    format!(
+                        "tensor table '{name}' row {i} desc {:?} != row 0 desc {:?}",
+                        row.desc(),
+                        first_desc
+                    ),
+                ));
+            }
+        }
+        self.tensor_tables.insert(name, rows);
+        Ok(self)
+    }
+
+    pub(crate) fn tensor_table_desc(&self, name: &str) -> AuthorResult<TensorDesc> {
+        self.tensor_tables
+            .get(name)
+            .and_then(|rows| rows.first())
+            .map(|row| row.desc().clone())
+            .ok_or_else(|| {
+                err_op(
+                    "Step::tensor",
+                    format!("step tensor table '{name}' is not bound on this Sampler"),
+                )
+            })
+    }
+
+    pub(crate) fn resolve_tensor_table(
+        &self,
+        name: &str,
+        step_index: usize,
+    ) -> AuthorResult<&HostTensor> {
+        let rows = self.tensor_tables.get(name).ok_or_else(|| {
+            err_op(
+                "Step::tensor",
+                format!("step tensor table '{name}' is not bound on this Sampler"),
+            )
+        })?;
+        rows.get(step_index).ok_or_else(|| {
+            err_op(
+                "Step::tensor",
+                format!(
+                    "step index {step_index} out of bounds for tensor table '{name}' (len {})",
+                    rows.len()
+                ),
+            )
+        })
     }
 
     /// Attach a deterministic [`NoiseStream`] backing [`Step::noise`] draws during sampling.
@@ -1896,11 +2124,21 @@ impl Sampler {
         let (s_stage, alpha, noise_sigma) = self.stage_coords(stage, step_index)?;
         match base_name {
             "__alpha" => Ok(alpha as f32),
-            "__inv_alpha" => Ok(if alpha.abs() < 1e-12 {
-                0.0
-            } else {
-                (1.0 / alpha) as f32
-            }),
+            "__inv_alpha" => {
+                if alpha.abs() <= 1e-12 {
+                    if self.predicts == PredictionKind::Epsilon {
+                        return Err(err_op(
+                            "Step::table",
+                            format!(
+                                "PredictionKind::Epsilon cannot invert zero signal coefficient (alpha={alpha:.3e}) at step {step_index}"
+                            ),
+                        ));
+                    }
+                    Ok(0.0)
+                } else {
+                    Ok((1.0 / alpha) as f32)
+                }
+            }
             "__noise_sigma" => Ok(noise_sigma as f32),
             "__inv_noise_sigma" => Ok(if noise_sigma.abs() < 1e-12 {
                 0.0
@@ -1944,8 +2182,11 @@ impl Sampler {
     }
 
     /// Resolve a user-attached or internal per-step scalar table value for `step_index`.
+    /// Internal `__`-prefixed solver keys are never shadowed by user tables (`AUDIT.md` P1).
     pub(crate) fn resolve_table_value(&self, name: &str, step_index: usize) -> AuthorResult<f32> {
-        if let Some(rows) = self.tables.get(name) {
+        if !name.starts_with("__")
+            && let Some(rows) = self.tables.get(name)
+        {
             return rows.get(step_index).copied().ok_or_else(|| {
                 err_op(
                     "Step::table",
