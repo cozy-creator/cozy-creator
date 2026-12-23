@@ -15,7 +15,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use serde::{Deserialize, Serialize};
 
@@ -172,6 +172,7 @@ pub struct BakedWeightCacheStats {
     pub cpu_bakes: u64,
     pub evictions: u64,
     pub stale_rejections: u64,
+    /// Live cached payloads plus invalidated payloads still borrowed by readers.
     pub current_bytes: usize,
     pub max_bytes: usize,
     pub entries: usize,
@@ -182,6 +183,7 @@ struct CacheInner {
     dynamic_host_ceiling: Option<usize>,
     entries: HashMap<BakedWeightKey, (Arc<Vec<u8>>, u64)>,
     lru: BTreeMap<u64, BakedWeightKey>,
+    retired: Vec<(Weak<Vec<u8>>, usize)>,
     stats: BakedWeightCacheStats,
 }
 
@@ -192,6 +194,7 @@ impl CacheInner {
             dynamic_host_ceiling,
             entries: HashMap::new(),
             lru: BTreeMap::new(),
+            retired: Vec::new(),
             stats: BakedWeightCacheStats {
                 max_bytes,
                 ..Default::default()
@@ -204,38 +207,70 @@ impl CacheInner {
         self.access_seq
     }
 
+    // A DMA reader may outlive a binding change. Revoke lookup immediately
+    // without crediting memory until the last reader releases the allocation.
+    fn reap_retired(&mut self) {
+        self.retired.retain(|(weak, len)| {
+            if weak.strong_count() > 0 {
+                return true;
+            }
+            self.stats.current_bytes -= len;
+            false
+        });
+    }
+
     fn remove_key(&mut self, key: &BakedWeightKey) -> bool {
         let Some((bytes, seq)) = self.entries.remove(key) else {
             return false;
         };
         self.lru.remove(&seq);
-        self.stats.current_bytes = self.stats.current_bytes.saturating_sub(bytes.len());
+        if Arc::strong_count(&bytes) > 1 {
+            self.retired.push((Arc::downgrade(&bytes), bytes.len()));
+        } else {
+            self.stats.current_bytes -= bytes.len();
+        }
         self.stats.entries = self.entries.len();
         true
     }
 
-    fn insert(&mut self, key: BakedWeightKey, bytes: Arc<Vec<u8>>) {
+    fn insert(&mut self, key: BakedWeightKey, bytes: Arc<Vec<u8>>) -> Result<(), ExecError> {
         let len = bytes.len();
         if self.stats.max_bytes == 0 || len > self.stats.max_bytes {
-            return;
+            // Oversized individual weights are served by the existing streaming path.
+            return Ok(());
         }
+        self.reap_retired();
         self.remove_key(&key);
         while self.stats.current_bytes.saturating_add(len) > self.stats.max_bytes {
-            let Some((&oldest_seq, _)) = self.lru.iter().next() else {
-                break;
+            let victim = self
+                .lru
+                .values()
+                .find(|k| {
+                    self.entries
+                        .get(*k)
+                        .is_some_and(|(v, _)| Arc::strong_count(v) == 1)
+                })
+                .cloned();
+            let Some(victim) = victim else {
+                return Err(ExecError::OutOfMemory {
+                    location: "baked weight cache: host buffers still in use".into(),
+                    requested_bytes: len as u64,
+                    available_bytes: self
+                        .stats
+                        .max_bytes
+                        .saturating_sub(self.stats.current_bytes)
+                        as u64,
+                });
             };
-            if let Some(evicted_key) = self.lru.remove(&oldest_seq)
-                && let Some((evicted, _)) = self.entries.remove(&evicted_key)
-            {
-                self.stats.current_bytes = self.stats.current_bytes.saturating_sub(evicted.len());
-                self.stats.evictions = self.stats.evictions.saturating_add(1);
-            }
+            self.remove_key(&victim);
+            self.stats.evictions = self.stats.evictions.saturating_add(1);
         }
         let seq = self.next_seq();
         self.stats.current_bytes = self.stats.current_bytes.saturating_add(len);
         self.lru.insert(seq, key.clone());
         self.entries.insert(key, (bytes, seq));
         self.stats.entries = self.entries.len();
+        Ok(())
     }
 }
 
@@ -301,6 +336,32 @@ impl BakedWeightCache {
             .max_bytes
     }
 
+    /// Unused capacity plus entries the LRU can actually evict. Plan hits
+    /// are borrowed during this check, so they are charged exactly once.
+    pub(crate) fn available_for_misses(&self) -> usize {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.reap_retired();
+        let free = inner
+            .stats
+            .max_bytes
+            .saturating_sub(inner.stats.current_bytes);
+        inner
+            .entries
+            .values()
+            .filter(|(bytes, _)| Arc::strong_count(bytes) == 1)
+            .fold(free, |room, (bytes, _)| room.saturating_add(bytes.len()))
+    }
+
+    pub(crate) fn contains_all(&self, held: &[(BakedWeightKey, Arc<Vec<u8>>)]) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        held.iter().all(|(key, bytes)| {
+            inner
+                .entries
+                .get(key)
+                .is_some_and(|(v, _)| Arc::ptr_eq(bytes, v))
+        })
+    }
+
     pub fn get(&self, key: &BakedWeightKey) -> Option<Arc<Vec<u8>>> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(&(_, old_seq)) = inner.entries.get(key) else {
@@ -317,8 +378,10 @@ impl BakedWeightCache {
         Some(bytes)
     }
 
+    /// Offer an optional cache entry. Decline when outstanding readers occupy the budget.
     pub fn insert(&self, key: BakedWeightKey, bytes: Arc<Vec<u8>>) {
-        self.inner
+        let _ = self
+            .inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(key, bytes);
@@ -353,7 +416,12 @@ impl BakedWeightCache {
         } else {
             inner.stats.cpu_bakes = inner.stats.cpu_bakes.saturating_add(1);
         }
-        inner.insert(key, Arc::clone(&arc));
+        // Another loader may have finished this exact bake while our lock
+        // was released. Preserve its readers and avoid charging it twice.
+        if let Some((published, _)) = inner.entries.get(&key) {
+            return Ok(Arc::clone(published));
+        }
+        inner.insert(key, Arc::clone(&arc))?;
         Ok(arc)
     }
 
@@ -404,14 +472,17 @@ impl BakedWeightCache {
 
     pub fn clear(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.entries.clear();
-        inner.lru.clear();
-        inner.stats.current_bytes = 0;
-        inner.stats.entries = 0;
+        inner.reap_retired();
+        let keys: Vec<_> = inner.entries.keys().cloned().collect();
+        for key in keys {
+            inner.remove_key(&key);
+        }
     }
 
     pub fn stats(&self) -> BakedWeightCacheStats {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).stats
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.reap_retired();
+        inner.stats
     }
 }
 
