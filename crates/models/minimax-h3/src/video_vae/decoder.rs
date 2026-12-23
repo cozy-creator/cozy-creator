@@ -201,9 +201,9 @@ impl H3ViTDecoderConfig {
             H3DecoderMode::Image2d => Self::image_2d(),
             H3DecoderMode::PH3Image3d => Self::ph3_image_3d(),
         };
-        let json: serde_json::Value =
-            serde_json::from_slice(&tensorfs::format::config_json(&comp.config))
-                .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+        let json: serde_json::Value = comp
+            .config_as()
+            .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
         let get_u = |ks: &[&str]| {
             ks.iter().find_map(|k| json.get(*k).and_then(serde_json::Value::as_u64)).map(|v| v as usize)
         };

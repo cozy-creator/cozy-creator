@@ -516,9 +516,9 @@ impl QwenImage21VaeConfig {
 
     /// Infer [`QwenImage21VaeConfig`] from a `tensorfs::format::Component` (`component = "vae"`).
     pub fn from_component(component: &Component) -> Result<Self> {
-        let json: serde_json::Value =
-            serde_json::from_slice(&tensorfs::format::config_json(&component.config))
-                .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+        let json: serde_json::Value = component
+            .config_as()
+            .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
 
         let mut is_residual = false;
         let mut conv_weights_2d = true;

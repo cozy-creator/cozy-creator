@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -199,6 +200,64 @@ impl Component {
     /// The config's file name: [`Component::config_file`] or `config.json`.
     pub fn config_name(&self) -> &str {
         self.config_file.as_deref().unwrap_or(CONFIG_FILE)
+    }
+
+    /// Deserialize the component's stored config directly into `T`, without round-tripping
+    /// through JSON text.
+    pub fn config_as<T: DeserializeOwned>(&self) -> Result<T> {
+        T::deserialize(ConfigDeserializer(&self.config))
+            .map_err(|e| Error::Invalid(format!("component {:?}: config: {e}", self.name)))
+    }
+}
+
+/// Borrowing deserializer over a component's [`Config`] map with full JSON-object semantics
+/// (`Option<T>` and newtype wrappers work the same as deserializing from `Value::Object`).
+struct ConfigDeserializer<'de>(&'de Config);
+
+impl<'de> serde::Deserializer<'de> for ConfigDeserializer<'de> {
+    type Error = serde_json::Error;
+
+    fn deserialize_any<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        self.0.deserialize_any(visitor)
+    }
+
+    fn deserialize_option<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        visitor.visit_some(self)
+    }
+
+    fn deserialize_newtype_struct<V: serde::de::Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_enum<V: serde::de::Visitor<'de>>(
+        self,
+        name: &'static str,
+        variants: &'static [&'static str],
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        self.0.deserialize_enum(name, variants, visitor)
+    }
+
+    fn deserialize_ignored_any<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        self.0.deserialize_ignored_any(visitor)
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf unit unit_struct seq tuple tuple_struct map struct identifier
     }
 }
 
@@ -777,4 +836,110 @@ pub fn segment(s: &str) -> bool {
 /// One or more segments joined by `/`.
 pub(super) fn path(s: &str) -> bool {
     s.split('/').all(segment)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::config_json;
+
+    fn diffusers_component() -> Component {
+        let raw = serde_json::json!({
+            "in_channels": 16,
+            "patch_size": 2,
+            "norm_eps": 1e-06,
+            "scaling_factor": 1.0,
+            "shift": -3,
+            "use_bias": true,
+            "optional_null": null,
+            "axes_dims_rope": [16, 56, 56],
+            "nested": { "mode": "exact", "ratio": 0.5 },
+        });
+        let config = raw.as_object().cloned().unwrap();
+        let header = Header::new(
+            Vec::new(),
+            None,
+            vec![Component {
+                name: "transformer".into(),
+                class: ClassRef::new("diffusers", "0.35.1", "DiTModel"),
+                config,
+                ..Default::default()
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
+        let roundtripped = Header::from_cbor(&header.to_cbor().unwrap()).unwrap();
+        roundtripped.component("transformer").unwrap().clone()
+    }
+
+    #[test]
+    fn config_as_matches_json_roundtrip_and_decodes_typed_structs() {
+        let comp = diffusers_component();
+
+        // Direct Value deserialization matches the legacy config_json -> from_slice round trip.
+        let direct: serde_json::Value = comp.config_as().unwrap();
+        let legacy: serde_json::Value = serde_json::from_slice(&config_json(&comp.config)).unwrap();
+        assert_eq!(direct, legacy);
+
+        #[derive(Debug, PartialEq, Deserialize)]
+        struct Nested {
+            mode: String,
+            ratio: f64,
+        }
+        #[derive(Debug, PartialEq, Deserialize)]
+        struct TypedCfg {
+            in_channels: u64,
+            norm_eps: f64,
+            scaling_factor: f64,
+            shift: i64,
+            use_bias: bool,
+            optional_null: Option<String>,
+            axes_dims_rope: Vec<u64>,
+            nested: Nested,
+        }
+        #[derive(Debug, PartialEq, Deserialize)]
+        struct NewtypeCfg(TypedCfg);
+
+        let typed: TypedCfg = comp.config_as().unwrap();
+        assert_eq!(typed.in_channels, 16);
+        assert_eq!(typed.norm_eps.to_bits(), 1e-06_f64.to_bits());
+        assert_eq!(typed.scaling_factor.to_bits(), 1.0_f64.to_bits());
+        assert_eq!(typed.shift, -3);
+        assert!(typed.use_bias);
+        assert_eq!(typed.optional_null, None);
+        assert_eq!(typed.axes_dims_rope, vec![16, 56, 56]);
+        assert_eq!(typed.nested.mode, "exact");
+        assert_eq!(typed.nested.ratio.to_bits(), 0.5_f64.to_bits());
+
+        let wrapped: NewtypeCfg = comp.config_as().unwrap();
+        assert_eq!(wrapped.0, typed);
+        let optional: Option<TypedCfg> = comp.config_as().unwrap();
+        assert_eq!(optional, Some(typed));
+    }
+
+    #[test]
+    fn config_as_error_names_component() {
+        let comp = diffusers_component();
+
+        #[derive(Debug, Deserialize)]
+        struct MissingField {
+            #[allow(dead_code)]
+            required_absent: u64,
+        }
+        let err = comp.config_as::<MissingField>().unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, Error::Invalid(_)), "expected Error::Invalid, got {err:?}");
+        assert!(msg.contains("transformer"), "error should name component: {msg}");
+        assert!(msg.contains("required_absent"), "error should name missing field: {msg}");
+
+        #[derive(Debug, Deserialize)]
+        struct WrongType {
+            #[allow(dead_code)]
+            in_channels: String,
+        }
+        let err = comp.config_as::<WrongType>().unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, Error::Invalid(_)), "expected Error::Invalid, got {err:?}");
+        assert!(msg.contains("transformer"), "error should name component: {msg}");
+    }
 }

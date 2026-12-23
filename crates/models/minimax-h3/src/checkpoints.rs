@@ -16,7 +16,6 @@ use strassen_model::{
     HostLatentMemo, align_checkpoint_tensors_on_store, decode_checkpoint_tensor_f32,
     serialize_component_tensors_to_safetensors,
 };
-use tensorfs::format::config_json;
 use tensorfs::store::Checkpoint;
 
 use crate::pdd::{AdalnPrunedHostTables, AdalnTableLayout};
@@ -175,7 +174,7 @@ fn parse_pdd8_adaln_layout(
         }
     }
     if let Ok(comp) = checkpoint.component(comp_name)
-        && let Ok(cfg_val) = serde_json::from_slice::<Value>(&config_json(&comp.config))
+        && let Ok(cfg_val) = comp.config_as::<Value>()
         && json_has_adaln_layout_keys(&cfg_val)
     {
         let layout = AdalnTableLayout::from_config_json(&cfg_val).map_err(|e| {
