@@ -1087,6 +1087,7 @@ impl PackageManifest {
             "summary",
             "functions",
             "prompting",
+            "prompt_guide",
             "recipes",
             "retired_fields",
         ];
