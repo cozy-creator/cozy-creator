@@ -702,8 +702,33 @@ pub fn sample_video_pairs(m: &MediaInfo, sample_fps: f64) -> AuthorResult<Vec<Vi
         .map(f64::from)
         .filter(|&f| f.is_finite() && f > 0.0)
         .unwrap_or(sample_fps);
-    let (mut indices, mut times): (Vec<u32>, Vec<f64>) = if source_fps.is_finite() && source_fps > 0.0
+    let (mut indices, mut times): (Vec<u32>, Vec<f64>) = if !m.frame_times.is_empty()
+        && source_fps.is_finite()
+        && source_fps > 0.0
     {
+        if !eff_sample_fps.is_finite() || eff_sample_fps <= 0.0 {
+            return Err(AuthorError::InvalidOp {
+                op: "qwen3_vl::sample_video_pairs".into(),
+                detail: format!("invalid video fps source={source_fps} sample={eff_sample_fps}"),
+            });
+        }
+        // Timestamp-driven sampling: downsamples dense raw/VFR frames cleanly to `eff_sample_fps`
+        // (e.g. 24 frames @ 24 fps -> [0, 12]; 25 frames -> [0, 12] + [24, 24]) WITHOUT double-
+        // subsampling clips whose `frame_times` are already pre-sampled sparser than `1/eff_sample_fps`
+        // (e.g. 64 pre-sampled frames spanning a 300s 24-fps clip).
+        let target_dt = 1.0 / eff_sample_fps;
+        let mut idx_out = vec![0u32];
+        let mut ts_out = vec![m.frame_times[0]];
+        let mut next_t = m.frame_times[0] + target_dt;
+        for (i, &t) in m.frame_times.iter().enumerate().skip(1) {
+            if t + 1e-6 >= next_t {
+                idx_out.push(i as u32);
+                ts_out.push(t);
+                next_t = (next_t + target_dt).max(t + target_dt);
+            }
+        }
+        (idx_out, ts_out)
+    } else if source_fps.is_finite() && source_fps > 0.0 {
         if !eff_sample_fps.is_finite() || eff_sample_fps <= 0.0 {
             return Err(AuthorError::InvalidOp {
                 op: "qwen3_vl::sample_video_pairs".into(),
@@ -730,16 +755,9 @@ pub fn sample_video_pairs(m: &MediaInfo, sample_fps: f64) -> AuthorResult<Vec<Vi
         if idx_out.is_empty() {
             idx_out.push(0);
         }
-        // Compute true clip timestamps from explicit VFR `frame_times` (when provided) or from
-        // each sampled frame's index and real source FPS.
         let ts_out: Vec<f64> = idx_out
             .iter()
-            .map(|&idx| {
-                m.frame_times
-                    .get(idx as usize)
-                    .copied()
-                    .unwrap_or_else(|| f64::from(idx) / source_fps)
-            })
+            .map(|&idx| f64::from(idx) / source_fps)
             .collect();
         (idx_out, ts_out)
     } else if !m.frame_times.is_empty() {
