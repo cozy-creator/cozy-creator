@@ -13,7 +13,7 @@ export { type Playback, VideoPlayback }
 
 /** Under the player, as under any video: play, where it is of how long, a scrubber across the whole of it, volume/mute, and at its right end
  *  full screen (cl-1080), whose frame can. */
-export function Transport({ playback, frames, fps }: { playback: Playback; frames: number; fps: number }) {
+export function Transport({ playback, frames, fps, remember }: { playback: Playback; frames: number; fps: number; remember?: () => void }) {
   const frame = useSignal(playback.frame)
   const playing = useSignal(playback.playing)
   const volume = useSignal(playerVolume)
@@ -24,17 +24,23 @@ export function Transport({ playback, frames, fps }: { playback: Playback; frame
   const shownVolume = effectiveMuted ? 0 : volume
   const volumeIcon: IconName = effectiveMuted ? "volumeMute" : volume < 0.5 ? "volumeLow" : "volume"
 
-  // M toggles mute while a video transport is open, except when typing in a text field.
+  // Keep shortcuts out of text fields.
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || event.repeat) return
-      if (event.key.toLowerCase() !== "m" || typing(event.target)) return
+      if (typing(event.target)) return
+      if (remember && !event.shiftKey && event.key.toLowerCase() === "b") {
+        event.preventDefault()
+        remember()
+        return
+      }
+      if (event.key.toLowerCase() !== "m") return
       event.preventDefault()
       togglePlayerMute()
     }
     document.addEventListener("keydown", key)
     return () => document.removeEventListener("keydown", key)
-  }, [])
+  }, [remember])
 
   return (
     <div className="tl-transport canvas-control" data-playing={playing || undefined}>
@@ -45,6 +51,10 @@ export function Transport({ playback, frames, fps }: { playback: Playback; frame
         {timecode(Math.min(frame, frames), fps)} <span className="tl-of">/ {timecode(frames, fps)}</span>
       </span>
       <input className="tl-scrub" type="range" aria-label="Scrub" min={0} max={last} step={1} value={Math.min(frame, last)} disabled={!frames} onChange={(event) => playback.seek(Number(event.target.value))} />
+      {remember && <button type="button" className="tb tl-go" aria-label="Remember this view" title="Remember this view (B)" aria-keyshortcuts="b"
+        onPointerDown={event => event.preventDefault()} onClick={remember}>
+        <Icon name="picture" />
+      </button>}
       <div className="tl-audio">
         <button
           type="button"

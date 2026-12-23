@@ -3,6 +3,7 @@ import { type CSSProperties, type PointerEvent as ReactPointerEvent, useCallback
 import type { Pickup } from "../api/calcifer"
 import { machinesQuery, runResultQuery } from "../api/queries"
 import { useConnection } from "../app/Connection"
+import { say } from "../ui/notes"
 import { useSignal } from "../ui/signal"
 import { glimpseOf, isRenderAsked, type NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
@@ -52,9 +53,25 @@ export function VideoTransport({ name, view }: { name: string; view: NodeRecord 
     return () => playback.full.set(false)
   }, [playback, full])
   const track = full && <Segments name={name} view={view} inFrame />
-  if (beingMade(view)) return <>{track}<Transport playback={playback} frames={length} fps={fps} /></>
+  const remember = async () => {
+    const project = store.projectId
+    if (!project || !store.active || store.focusedName.get() !== name) return
+    const take = shown?.number === undefined ? "preview" : `take${shown.number}`
+    try {
+      const { png, frame } = await playback.capture()
+      if (!store.active || store.projectId !== project) return
+      const file = new File([png], `${name}_${take}_${frame == null ? "view" : "f" + frame}.png`, { type: "image/png" })
+      store.ports.placeFiles([file], saved => {
+        const sha256 = store.get(saved)?.asset?.sha256
+        say(`Remembered <${saved}>`, undefined, { project, picture: sha256 ? { project, sha256 } : undefined })
+      }, name)
+    } catch (error) {
+      if (store.active) say("Couldn't remember this view", error, { project })
+    }
+  }
+  if (beingMade(view)) return <>{track}<Transport playback={playback} frames={length} fps={fps} remember={remember} /></>
   if (shown?.field !== "video" || !shown.duration_ms || orbitOf(shown)) return null
-  return <>{track}<Transport playback={playback} frames={framesIn(shown.duration_ms, fps)} fps={fps} /></>
+  return <>{track}<Transport playback={playback} frames={framesIn(shown.duration_ms, fps)} fps={fps} remember={remember} /></>
 }
 
 /** Its track (Paul, 11-12; cl-965): the take's segments as spans on the time ruler every video has, the one the playhead is in marked,
