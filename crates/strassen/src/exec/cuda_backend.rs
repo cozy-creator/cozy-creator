@@ -31769,8 +31769,8 @@ mod qwen4_primitives_tests {
             }
         }
 
-        // Build a 3-block streaming graph (same pattern as streamed 2 MiB RingSlot test, scaled down
-        // to 64 KiB/block with a tight 128 KiB VRAM cap so the planner emits WeightH2D).
+        // Build a 3-block streaming graph (64 KiB/block payload with a 6 MiB VRAM cap so the
+        // 2 MiB-granule planner emits FullDoubleBuffered WeightH2D ops: 4 MiB floor <= 6 MiB < 8 MiB).
         let mut r = MemoryWeightResolver::new();
         let mut raw_bytes = Vec::new();
         let mut offsets = BTreeMap::new();
@@ -31811,10 +31811,11 @@ mod qwen4_primitives_tests {
         })
         .unwrap();
 
-        // Force streaming tier via tight budget.
+        // Force streaming tier via tight budget respecting the 2 MiB VMM alignment granule
+        // (2 MiB activation arena + 2×2 MiB ring slots = 6 MiB < 8 MiB FullResident, >= 4 MiB floor).
         let budget = HardwareBudget {
-            usable_vram_bytes: 160 * 1024,
-            vram_cap_bytes: Some(160 * 1024),
+            usable_vram_bytes: 6 << 20,
+            vram_cap_bytes: Some(6 << 20),
             pcie_h2d_gbps: 25.0,
             steps: 3,
             block_compute_ms_hint: 1.0,
