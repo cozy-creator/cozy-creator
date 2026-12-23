@@ -3890,3 +3890,25 @@ fn persistent_mixed_handoff_never_grows_while_holding_idle_mappings() {
         "teardown must release ready storage"
     );
 }
+
+#[test]
+fn persistent_rejects_recursive_claim_of_an_already_mapped_slot() {
+    let backend = Arc::new(MockBackend::new(0, 4 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_and_reserve(backend, 0);
+    let ptr = mgr.alloc_persistent(MIB, 1).unwrap(); // Leaves one slot free.
+    let owner = Arc::downgrade(&mgr);
+    let _guard = mgr.register_hook(Arc::new(FnReclaimHook::new(
+        "recursive_mapped_slot",
+        HookPriority::WarmCache,
+        move |_| {
+            assert!(matches!(
+                owner.upgrade().unwrap().alloc_persistent(MIB, 2),
+                Err(Error::Invalid(_))
+            ));
+            0
+        },
+    )));
+    mgr.reclaim(MIB).unwrap();
+    assert_eq!(mgr.persistent_stats().live_bytes, MIB);
+    mgr.free_persistent(ptr, 1).unwrap();
+}

@@ -2130,6 +2130,11 @@ impl GpuMemoryManager {
             .entry((self.device_ordinal(), stream))
             .or_insert(0) += 1;
         self.check_not_poisoned()?;
+        if is_in_reclaim_hook() {
+            return Err(Error::Invalid(
+                "recursive varena allocation inside ReclaimHook is forbidden",
+            ));
+        }
         let try_reuse = |st: &mut ManagerState, allow_idle| {
             // Already charged to persistent_mapped_bytes. Check for a shrunken ceiling,
             // including reservations and external charges, without recursively locking state.
@@ -2143,7 +2148,7 @@ impl GpuMemoryManager {
         };
         let phys_bytes = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let allow_idle = !self.is_stream_capturing(stream) && !is_in_reclaim_hook();
+            let allow_idle = !self.is_stream_capturing(stream);
             if let Some(ptr) = try_reuse(&mut st, allow_idle) {
                 return Ok(ptr);
             }
@@ -2153,11 +2158,6 @@ impl GpuMemoryManager {
             return Err(Error::CaptureMap {
                 requested_bytes: phys_bytes,
             });
-        }
-        if is_in_reclaim_hook() {
-            return Err(Error::Invalid(
-                "recursive varena allocation inside ReclaimHook is forbidden",
-            ));
         }
 
         // Coordinate with `enter_capture(stream)` to close any TOCTOU window (`var-048`).
