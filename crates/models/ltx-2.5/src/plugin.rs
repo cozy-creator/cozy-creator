@@ -1655,6 +1655,13 @@ impl Drop for Ltx25Rank0DoneGuard {
     }
 }
 
+/// Strict-FP32 companion components (`audio_vae`, `vocoder`) must preserve their native stored
+/// precision rather than forcing `QuantPolicy::force_bf16()` (`tfs-323`).
+#[cfg(any(feature = "cuda", test))]
+fn strict_f32_companion_quant_policy() -> QuantPolicy {
+    QuantPolicy::auto()
+}
+
 /// Warm resident LTX-2.5 [`ModelSession`] holding the 22B DiT pipeline plus all 5 companion
 /// sub-models (text connectors, 2× latent upsampler, 3D Video VAE, Audio VAE, BigVGAN BWE vocoder).
 ///
@@ -1744,8 +1751,12 @@ impl Ltx25Session {
                     .map_err(|e| ModelError::Weights(e.to_string()))?,
             )
             .map_err(map_ltx_err)?;
-            let avae_loader =
-                open_component_loader(&engine, &avae_ck, &avae_name, QuantPolicy::force_bf16())?;
+            let avae_loader = open_component_loader(
+                &engine,
+                &avae_ck,
+                &avae_name,
+                strict_f32_companion_quant_policy(),
+            )?;
             let audio_vae =
                 AutoencoderKLLTX2Audio::load(avae_cfg, &avae_loader).map_err(map_ltx_err)?;
 
@@ -1755,8 +1766,12 @@ impl Ltx25Session {
                     .map_err(|e| ModelError::Weights(e.to_string()))?,
             )
             .map_err(map_ltx_err)?;
-            let voc_loader =
-                open_component_loader(&engine, &voc_ck, &voc_name, QuantPolicy::force_bf16())?;
+            let voc_loader = open_component_loader(
+                &engine,
+                &voc_ck,
+                &voc_name,
+                strict_f32_companion_quant_policy(),
+            )?;
             let vocoder = LTX2VocoderWithBWE::load(voc_cfg, &voc_loader).map_err(map_ltx_err)?;
 
             Ok(Self {
@@ -3677,5 +3692,125 @@ mod tests {
                 "INT8 LTX-2.5 DiT must select Int8Mma attention on {arch:?}"
             );
         }
+    }
+
+    #[test]
+    fn ltx25_companions_support_composed_adapter_views_and_strict_f32_policy() {
+        use crate::audio_vae::{Ltx25AudioVaeConfig, looks_like_ltx25_audio_vae_component};
+        use crate::connectors::{Ltx25ConnectorsConfig, looks_like_ltx25_connectors_component};
+        use crate::upsampler::{
+            Ltx25LatentUpsamplerConfig, looks_like_ltx25_latent_upsampler_component,
+        };
+        use crate::video_vae::{Ltx25VideoVaeConfig, looks_like_ltx25_video_vae_component};
+        use crate::vocoder::{Ltx25VocoderWithBweConfig, looks_like_ltx25_vocoder_component};
+        use tensorfs::format::{
+            Body, ClassRef, Component, Config, Dtype as CozyDtype, Location, ObjectRef,
+            Tensor as CozyTensor,
+        };
+
+        assert_eq!(strict_f32_companion_quant_policy(), QuantPolicy::auto());
+        assert_ne!(strict_f32_companion_quant_policy(), QuantPolicy::force_bf16());
+
+        let composed_assets = BTreeMap::from([(
+            strassen::weights::COMPOSED_ADAPTER_GRAPH_ASSET.to_owned(),
+            ObjectRef::of(br#"{"adapters":[]}"#),
+        )]);
+        let mk_tensors = |specs: Vec<crate::Ltx25ExpectedTensor>| -> Vec<CozyTensor> {
+            specs
+                .into_iter()
+                .map(|e| {
+                    let key = e
+                        .key
+                        .strip_suffix(".weight")
+                        .map(|p| format!("{p}.base_layer.weight"))
+                        .unwrap_or(e.key);
+                    CozyTensor {
+                        key,
+                        dtype: CozyDtype::F32,
+                        shape: e.shape,
+                        body: Body::Data(Location::default()),
+                    }
+                })
+                .collect()
+        };
+
+        // 1. Video VAE composed adapter view.
+        let vvae = Component {
+            name: "vae".into(),
+            class: ClassRef::new("diffusers", "0.40.0", "AutoencoderKLLTX2Video"),
+            config: Config::new(),
+            tensors: mk_tensors(Ltx25VideoVaeConfig::ltx25().expected_tensors().unwrap()),
+            assets: composed_assets.clone(),
+            config_file: None,
+        };
+        assert!(looks_like_ltx25_video_vae_component(&vvae));
+        assert_eq!(
+            Ltx25VideoVaeConfig::from_component(&vvae).unwrap(),
+            Ltx25VideoVaeConfig::ltx25()
+        );
+
+        // 2. Audio VAE composed adapter view.
+        let avae = Component {
+            name: "audio_vae".into(),
+            class: ClassRef::new("diffusers", "0.40.0", "AutoencoderKLLTX2Audio"),
+            config: Config::new(),
+            tensors: mk_tensors(Ltx25AudioVaeConfig::ltx25().expected_tensors().unwrap()),
+            assets: composed_assets.clone(),
+            config_file: None,
+        };
+        assert!(looks_like_ltx25_audio_vae_component(&avae));
+        assert_eq!(
+            Ltx25AudioVaeConfig::from_component(&avae).unwrap(),
+            Ltx25AudioVaeConfig::ltx25()
+        );
+
+        // 3. Connectors composed adapter view.
+        let conn = Component {
+            name: "connectors".into(),
+            class: ClassRef::new("diffusers", "0.40.0", "LTX2TextConnectors"),
+            config: Config::new(),
+            tensors: mk_tensors(Ltx25ConnectorsConfig::ltx25().expected_tensors().unwrap()),
+            assets: composed_assets.clone(),
+            config_file: None,
+        };
+        assert!(looks_like_ltx25_connectors_component(&conn));
+        assert_eq!(
+            Ltx25ConnectorsConfig::from_component(&conn).unwrap(),
+            Ltx25ConnectorsConfig::ltx25()
+        );
+
+        // 4. Vocoder composed adapter view.
+        let voc = Component {
+            name: "vocoder".into(),
+            class: ClassRef::new("diffusers", "0.40.0", "LTX2VocoderWithBWE"),
+            config: Config::new(),
+            tensors: mk_tensors(Ltx25VocoderWithBweConfig::ltx25().expected_tensors().unwrap()),
+            assets: composed_assets.clone(),
+            config_file: None,
+        };
+        assert!(looks_like_ltx25_vocoder_component(&voc));
+        assert_eq!(
+            Ltx25VocoderWithBweConfig::from_component(&voc).unwrap(),
+            Ltx25VocoderWithBweConfig::ltx25()
+        );
+
+        // 5. Latent upsampler composed adapter view.
+        let up = Component {
+            name: "latent_upsampler".into(),
+            class: ClassRef::new("diffusers", "0.40.0", "LTX2LatentUpsamplerModel"),
+            config: Config::new(),
+            tensors: mk_tensors(
+                Ltx25LatentUpsamplerConfig::ltx25()
+                    .expected_tensors()
+                    .unwrap(),
+            ),
+            assets: composed_assets,
+            config_file: None,
+        };
+        assert!(looks_like_ltx25_latent_upsampler_component(&up));
+        assert_eq!(
+            Ltx25LatentUpsamplerConfig::from_component(&up).unwrap(),
+            Ltx25LatentUpsamplerConfig::ltx25()
+        );
     }
 }

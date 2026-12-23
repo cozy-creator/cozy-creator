@@ -89,9 +89,9 @@ impl Ltx25LatentUpsamplerConfig {
     /// Infer configuration from a `tensorfs` `latent_upsampler` [`Component`].
     pub fn from_component(component: &Component) -> Result<Self> {
         let mut cfg = Self::ltx25();
-        let json: serde_json::Value =
-            serde_json::from_slice(&tensorfs::format::config_json(&component.config))
-                .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+        let json: serde_json::Value = component
+            .config_as()
+            .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
 
         let get_usize = |k: &str| json.get(k).and_then(serde_json::Value::as_u64).map(|v| v as usize);
         let get_bool = |k: &str| json.get(k).and_then(serde_json::Value::as_bool);
@@ -125,10 +125,12 @@ impl Ltx25LatentUpsamplerConfig {
         let mut max_pre_blk: Option<usize> = None;
         let mut max_post_blk: Option<usize> = None;
         for t in &component.tensors {
-            if t.key == "initial_conv.weight" && t.shape.len() == 5 {
+            let key = strassen::weights::canonical_component_tensor_key(component, &t.key);
+            let key = key.as_ref();
+            if key == "initial_conv.weight" && t.shape.len() == 5 {
                 cfg.mid_channels = t.shape[0] as usize;
                 cfg.in_channels = t.shape[1] as usize;
-            } else if t.key == "upsampler.0.weight" && t.shape.len() == 4 {
+            } else if key == "upsampler.0.weight" && t.shape.len() == 4 {
                 let out_c = t.shape[0] as usize;
                 let in_c = t.shape[1] as usize;
                 if in_c > 0 && out_c.is_multiple_of(in_c) {
@@ -138,13 +140,13 @@ impl Ltx25LatentUpsamplerConfig {
                         cfg.spatial_upscale_factor = r;
                     }
                 }
-            } else if let Some(rest) = t.key.strip_prefix("res_blocks.") {
+            } else if let Some(rest) = key.strip_prefix("res_blocks.") {
                 if let Some((idx_s, _)) = rest.split_once('.')
                     && let Ok(idx) = idx_s.parse::<usize>()
                 {
                     max_pre_blk = Some(max_pre_blk.map_or(idx, |m| m.max(idx)));
                 }
-            } else if let Some(rest) = t.key.strip_prefix("post_upsample_res_blocks.")
+            } else if let Some(rest) = key.strip_prefix("post_upsample_res_blocks.")
                 && let Some((idx_s, _)) = rest.split_once('.')
                 && let Ok(idx) = idx_s.parse::<usize>()
             {
@@ -199,7 +201,12 @@ impl Ltx25LatentUpsamplerConfig {
 
 /// Returns `true` if `component` looks like an LTX-2.5 `LTX2LatentUpsamplerModel` component.
 pub fn looks_like_ltx25_latent_upsampler_component(component: &Component) -> bool {
-    let has = |k: &str| component.tensors.iter().any(|t| t.key == k);
+    let has = |k: &str| {
+        component
+            .tensors
+            .iter()
+            .any(|t| strassen::weights::canonical_component_tensor_key(component, &t.key) == k)
+    };
     has("initial_conv.weight")
         && has("initial_norm.weight")
         && has("upsampler.0.weight")

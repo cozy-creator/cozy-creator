@@ -242,9 +242,9 @@ impl Ltx25AudioVaeConfig {
     /// Infer configuration from a `tensorfs` `audio_vae` [`Component`].
     pub fn from_component(component: &Component) -> Result<Self> {
         let mut cfg = Self::ltx25();
-        let json: serde_json::Value =
-            serde_json::from_slice(&tensorfs::format::config_json(&component.config))
-                .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+        let json: serde_json::Value = component
+            .config_as()
+            .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
 
         let get_usize = |k: &str| json.get(k).and_then(serde_json::Value::as_u64).map(|v| v as usize);
         let get_u32 = |k: &str| json.get(k).and_then(serde_json::Value::as_u64).map(|v| v as u32);
@@ -318,12 +318,13 @@ impl Ltx25AudioVaeConfig {
 
         // Cross-check inferred dimensions from tensor shapes if config JSON was empty/partial.
         for t in &component.tensors {
-            if t.key == "encoder.conv_in.conv.weight" && t.shape.len() == 4 {
+            let key = strassen::weights::canonical_component_tensor_key(component, &t.key);
+            if key == "encoder.conv_in.conv.weight" && t.shape.len() == 4 {
                 cfg.base_channels = t.shape[0] as usize;
                 cfg.in_channels = t.shape[1] as usize;
-            } else if t.key == "decoder.conv_in.conv.weight" && t.shape.len() == 4 {
+            } else if key == "decoder.conv_in.conv.weight" && t.shape.len() == 4 {
                 cfg.latent_channels = t.shape[1] as usize;
-            } else if t.key == "decoder.conv_out.conv.weight" && t.shape.len() == 4 {
+            } else if key == "decoder.conv_out.conv.weight" && t.shape.len() == 4 {
                 cfg.output_channels = t.shape[0] as usize;
             }
         }
@@ -357,7 +358,12 @@ impl Ltx25AudioVaeConfig {
 
 /// Returns `true` if `component` looks like an LTX-2.5 `AutoencoderKLLTX2Audio` component.
 pub fn looks_like_ltx25_audio_vae_component(component: &Component) -> bool {
-    let has = |k: &str| component.tensors.iter().any(|t| t.key == k);
+    let has = |k: &str| {
+        component
+            .tensors
+            .iter()
+            .any(|t| strassen::weights::canonical_component_tensor_key(component, &t.key) == k)
+    };
     has("encoder.conv_in.conv.weight")
         && has("decoder.conv_in.conv.weight")
         && has("decoder.conv_out.conv.weight")

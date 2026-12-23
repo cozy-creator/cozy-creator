@@ -21,7 +21,7 @@ use strassen::prelude::{
     Accum, Approx, Attn, DType, Ops, Region, Request, Tensor, Tile, TilePlan, Window,
 };
 use strassen_media::tiling::TileGrid2d;
-use tensorfs::format::{Component, Dtype as CozyDtype};
+use tensorfs::format::{Body, Component, Dtype as CozyDtype, Location, Tensor as CozyTensor};
 use tensorfs::store::Checkpoint;
 
 use crate::fixture::{convert_bytes_to_bf16, convert_bytes_to_f32};
@@ -275,15 +275,39 @@ pub fn mount_autoencoder_kl_slot(
     store.mount(CheckpointMount::new(slot, Arc::clone(&checkpoint), &comp_name))?;
 
     // CUDA `group_norm` supports BF16/FP16 only: if a checkpoint stores non-BN VAE weights in F32,
-    // convert only those weights once at mount into BF16 overrides.
+    // batch-read all plain F32 tensors in one `read_targets_host` call and convert once at mount
+    // into BF16 overrides (`tfs-323`).
+    let mut plain_f32: Vec<(&CozyTensor, &Location, Vec<u8>)> = Vec::new();
+    let mut encoded_f32: Vec<&CozyTensor> = Vec::new();
     for t in &comp.tensors {
         if t.dtype == CozyDtype::F32 && !t.key.starts_with("bn.") {
-            let raw = checkpoint
-                .read(&comp_name, &t.key)
-                .map_err(|e| AuthorError::InvalidOp {
-                    op: "mount_autoencoder_kl_slot".into(),
-                    detail: format!("read {comp_name}.{}: {e}", t.key),
-                })?;
+            match &t.body {
+                Body::Data(loc) => {
+                    let len = usize::try_from(loc.length).map_err(|_| AuthorError::InvalidOp {
+                        op: "mount_autoencoder_kl_slot".into(),
+                        detail: format!(
+                            "tensor {comp_name}.{} length {} overflows usize",
+                            t.key, loc.length
+                        ),
+                    })?;
+                    plain_f32.push((t, loc, vec![0u8; len]));
+                }
+                Body::Encoded { .. } => encoded_f32.push(t),
+            }
+        }
+    }
+    if !plain_f32.is_empty() {
+        let mut targets: Vec<(&Location, &mut [u8])> = plain_f32
+            .iter_mut()
+            .map(|(_, loc, buf)| (*loc, buf.as_mut_slice()))
+            .collect();
+        checkpoint
+            .read_targets_host(&mut targets)
+            .map_err(|e| AuthorError::InvalidOp {
+                op: "mount_autoencoder_kl_slot".into(),
+                detail: format!("batch read {comp_name} F32 weights: {e}"),
+            })?;
+        for (t, _, raw) in plain_f32 {
             let bf16 = convert_bytes_to_bf16(t.dtype.name(), &raw).map_err(|e| {
                 AuthorError::InvalidOp {
                     op: "mount_autoencoder_kl_slot".into(),
@@ -293,6 +317,22 @@ pub fn mount_autoencoder_kl_slot(
             let shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
             store.insert_bytes(slot, &t.key, shape, WeightEncoding::Bf16, bf16)?;
         }
+    }
+    for t in encoded_f32 {
+        let raw = checkpoint
+            .read(&comp_name, &t.key)
+            .map_err(|e| AuthorError::InvalidOp {
+                op: "mount_autoencoder_kl_slot".into(),
+                detail: format!("read {comp_name}.{}: {e}", t.key),
+            })?;
+        let bf16 = convert_bytes_to_bf16(t.dtype.name(), &raw).map_err(|e| {
+            AuthorError::InvalidOp {
+                op: "mount_autoencoder_kl_slot".into(),
+                detail: format!("convert {comp_name}.{} to bf16: {e}", t.key),
+            }
+        })?;
+        let shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
+        store.insert_bytes(slot, &t.key, shape, WeightEncoding::Bf16, bf16)?;
     }
 
     if cfg.has_batch_norm {
@@ -1027,5 +1067,141 @@ mod tests {
         })
         .expect("Flux2 decode tokens records cleanly");
         check_sm120(&flux2_dec, &[1, 3, 8, 8]);
+    }
+
+    #[test]
+    fn mount_autoencoder_kl_slot_batches_plain_f32_reads_and_preserves_bf16_and_bn() {
+        use std::collections::BTreeMap;
+        use strassen::author::WeightResolver;
+        use strassen::exec::WeightByteSource;
+        use tensorfs::format::{
+            CHUNKS_DIR, ClassRef, Config, HEADER_PATH, Header, Metadata, ObjectRef,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(CHUNKS_DIR)).unwrap();
+
+        let align = tensorfs::format::ALIGN as usize;
+        let mut chunk = Vec::new();
+        let mut push_aligned = |bytes: &[u8]| -> Location {
+            let rem = chunk.len() % align;
+            if rem != 0 {
+                chunk.resize(chunk.len() + (align - rem), 0);
+            }
+            let offset = chunk.len() as u64;
+            chunk.extend_from_slice(bytes);
+            Location {
+                chunk: 0,
+                offset,
+                length: bytes.len() as u64,
+            }
+        };
+
+        let f32_a: Vec<u8> = [1.0f32, -2.5, 3.25, 0.5]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let f32_b: Vec<u8> = [0.25f32, 4.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let bf16_keep = convert_bytes_to_bf16("F32", &f32_a).unwrap();
+        let bn_mean: Vec<u8> = [0.5f32; 16].into_iter().flat_map(f32::to_le_bytes).collect();
+        let bn_var: Vec<u8> = [3.9999f32; 16]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+
+        let loc_a = push_aligned(&f32_a);
+        let loc_b = push_aligned(&f32_b);
+        let loc_bf16 = push_aligned(&bf16_keep);
+        let loc_mean = push_aligned(&bn_mean);
+        let loc_var = push_aligned(&bn_var);
+
+        let chunk_ref = ObjectRef::of(&chunk);
+        std::fs::write(dir.path().join(CHUNKS_DIR).join(&chunk_ref.sha256), &chunk).unwrap();
+
+        let mut cfg_map = Config::new();
+        cfg_map.insert("in_channels".into(), serde_json::json!(3));
+        cfg_map.insert("out_channels".into(), serde_json::json!(3));
+        cfg_map.insert("latent_channels".into(), serde_json::json!(4));
+        cfg_map.insert("block_out_channels".into(), serde_json::json!([8, 16]));
+        cfg_map.insert("layers_per_block".into(), serde_json::json!(1));
+        cfg_map.insert("norm_num_groups".into(), serde_json::json!(4));
+        cfg_map.insert("patch_size".into(), serde_json::json!(2));
+
+        let comp = Component {
+            name: "vae".into(),
+            class: ClassRef::new("diffusers", "0.35.0", "AutoencoderKLFlux2"),
+            config: cfg_map,
+            tensors: vec![
+                CozyTensor {
+                    key: "decoder.conv_out.weight".into(),
+                    dtype: CozyDtype::F32,
+                    shape: vec![4],
+                    body: Body::Data(loc_a),
+                },
+                CozyTensor {
+                    key: "decoder.conv_out.bias".into(),
+                    dtype: CozyDtype::F32,
+                    shape: vec![2],
+                    body: Body::Data(loc_b),
+                },
+                CozyTensor {
+                    key: "encoder.conv_in.weight".into(),
+                    dtype: CozyDtype::BF16,
+                    shape: vec![4],
+                    body: Body::Data(loc_bf16),
+                },
+                CozyTensor {
+                    key: "bn.running_mean".into(),
+                    dtype: CozyDtype::F32,
+                    shape: vec![16],
+                    body: Body::Data(loc_mean),
+                },
+                CozyTensor {
+                    key: "bn.running_var".into(),
+                    dtype: CozyDtype::F32,
+                    shape: vec![16],
+                    body: Body::Data(loc_var),
+                },
+            ],
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let header = Header::new(vec![chunk_ref], None, vec![comp], Metadata::new()).unwrap();
+        std::fs::write(dir.path().join(HEADER_PATH), header.to_cbor().unwrap()).unwrap();
+
+        let ck = Arc::new(Checkpoint::folder(dir.path(), None).unwrap());
+        let store = CheckpointWeightStore::new();
+        let cfg = mount_autoencoder_kl_slot(&store, "vae", ck, "vae").unwrap();
+        assert!(cfg.has_batch_norm);
+
+        // Plain F32 non-BN weights converted to BF16 overrides via batched read_targets_host.
+        assert_eq!(
+            store.resolve("vae", "decoder.conv_out.weight").unwrap().encoding,
+            WeightEncoding::Bf16
+        );
+        assert_eq!(
+            store.load_weight_bytes("vae", "decoder.conv_out.weight").unwrap(),
+            convert_bytes_to_bf16("F32", &f32_a).unwrap()
+        );
+        assert_eq!(
+            store.load_weight_bytes("vae", "decoder.conv_out.bias").unwrap(),
+            convert_bytes_to_bf16("F32", &f32_b).unwrap()
+        );
+        // BF16 weights preserved verbatim.
+        assert_eq!(
+            store.load_weight_bytes("vae", "encoder.conv_in.weight").unwrap(),
+            bf16_keep
+        );
+        // BN forward and inverse F32 overrides populated.
+        assert_eq!(
+            store.resolve("vae", "bn.inv.weight").unwrap().encoding,
+            WeightEncoding::F32
+        );
+        let inv_w = store.load_weight_bytes("vae", "bn.inv.weight").unwrap();
+        let inv_w0 = f32::from_le_bytes(inv_w[..4].try_into().unwrap());
+        assert!((inv_w0 - 2.0_f32).abs() < 1e-4, "expected sqrt(3.9999+1e-4)=2.0, got {inv_w0}");
     }
 }
