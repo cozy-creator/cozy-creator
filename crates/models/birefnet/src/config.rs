@@ -6,8 +6,7 @@
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
-use strassen::tensor::DType;
-use strassen::weights::{WeightLoader, WeightManifest};
+use strassen::prelude::DType;
 use strassen::{Error, Result};
 
 /// Default single-component checkpoint namespace (`file.safetensors:model`).
@@ -832,32 +831,15 @@ impl BiRefNetConfig {
         Ok(specs)
     }
 
-    /// Build the canonical eval [`WeightManifest`] via declarative [`Self::weight_specs`].
-    ///
-    /// Contains every eval-required backbone, squeeze, ASPPDeformable, lateral, SimpleConvs,
-    /// gradient attention, and final output weight in pinned group `"birefnet"`, and excludes
-    /// eval-unused training heads (`conv_ms_spvn_*`, `gdt_convs_pred_*`).
-    pub fn canonical_manifest(&self) -> Result<WeightManifest> {
-        let specs = self.weight_specs()?;
-        let wl = WeightLoader::manifest();
-        wl.pinned_group("birefnet", |g| {
-            for (key, shape, dtype) in &specs {
-                let _ = g.tensor_dtype(key, shape.as_slice(), *dtype)?;
-            }
-            Ok(())
-        })?;
-        Ok(wl.finish_manifest())
-    }
-
-    /// Audit a checkpoint's key list against this configuration's canonical eval manifest.
+    /// Audit a checkpoint's key list against this configuration's canonical eval weight specs.
     ///
     /// Accepts either bare keys (`"bb.patch_embed.proj.weight"`) or `"model."`-prefixed keys.
     pub fn audit_checkpoint_keys<'a>(
         &self,
         checkpoint_keys: impl IntoIterator<Item = &'a str>,
     ) -> Result<CheckpointAudit> {
-        let manifest = self.canonical_manifest()?;
-        let required: BTreeSet<String> = manifest.weights.iter().map(|w| w.key.clone()).collect();
+        let specs = self.weight_specs()?;
+        let required: BTreeSet<String> = specs.into_iter().map(|(key, _, _)| key).collect();
         let mut seen_required = BTreeSet::new();
         let mut skipped_eval_unused = Vec::new();
         let mut unexpected_keys = Vec::new();

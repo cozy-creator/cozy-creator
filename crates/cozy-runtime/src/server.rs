@@ -12304,6 +12304,24 @@ mod tests {
         ] {
             assert!(foreign_weights_detail(&registry, Some(&unknown_doc), &own).is_none());
         }
+
+        // BiRefNet accepts only `bi-ref-net` weights and refuses foreign checkpoints.
+        let biref_doc = api::builtins::find_by_application("birefnet:app")
+            .expect("birefnet:app")
+            .interface_value();
+        let biref_own = ResolvedCheckpoint::non_dit("bi-ref-net", "birefnet-swin-l", "model");
+        assert!(foreign_weights_detail(&registry, Some(&biref_doc), &biref_own).is_none());
+        for foreign in ["flux3-klein", "qwen-image-2", "minimax-h3", "llm"] {
+            let weights = ResolvedCheckpoint::non_dit(foreign, foreign, "model");
+            assert!(
+                foreign_weights_detail(&registry, Some(&biref_doc), &weights).is_some(),
+                "birefnet:app must refuse {foreign} weights"
+            );
+        }
+        assert!(
+            foreign_weights_detail(&registry, Some(&doc), &biref_own).is_some(),
+            "flux_3_klein:app must refuse bi-ref-net weights"
+        );
     }
 
     fn build_header_cbor_for_manifest(

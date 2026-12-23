@@ -119,6 +119,8 @@ impl PluginRegistry {
     /// Construct the default built-in registry of migrated `#[entrypoint]` packages.
     pub fn default_builtin() -> Self {
         let mut reg = Self::new();
+        reg.register_package(birefnet::package())
+            .expect("built-in birefnet EntrypointPackage registration must never collide");
         reg.register_package(flux_3_klein::package())
             .expect("built-in flux_3_klein EntrypointPackage registration must never collide");
         reg.register_package(qwen_image_2::package())
@@ -775,8 +777,50 @@ pub fn resolve_architecture(header: &Header) -> Result<Box<dyn DitArchitecture>>
     )))
 }
 
+fn try_resolve_non_dit_component(comp: &Component) -> Result<Option<ResolvedCheckpoint>> {
+    if birefnet::looks_like_birefnet_component(comp) {
+        let (cfg, _) = birefnet::infer_birefnet_config_from_component(comp)?;
+        let variant = if cfg.embed_dim == 192 && cfg.depths == [2, 2, 18, 2] {
+            "birefnet-swin-l"
+        } else {
+            "birefnet"
+        };
+        return Ok(Some(ResolvedCheckpoint::non_dit(
+            "bi-ref-net",
+            variant,
+            comp.name.clone(),
+        )));
+    }
+    Ok(None)
+}
+
+fn try_resolve_non_dit_header(
+    header: &Header,
+    requested: &[&str],
+) -> Result<Option<ResolvedCheckpoint>> {
+    if requested.is_empty() {
+        for comp in header.components() {
+            if let Some(resolved) = try_resolve_non_dit_component(comp)? {
+                return Ok(Some(resolved));
+            }
+        }
+        return Ok(None);
+    }
+    for &name in requested {
+        if let Some(comp) = header.component(name)
+            && let Some(resolved) = try_resolve_non_dit_component(comp)?
+        {
+            return Ok(Some(resolved));
+        }
+    }
+    Ok(None)
+}
+
 /// Identify any migrated Strassen model from a `cozytensors/1` [`Header`].
 pub fn resolve_checkpoint(header: &Header) -> Result<ResolvedCheckpoint> {
+    if let Some(resolved) = try_resolve_non_dit_header(header, &[])? {
+        return Ok(resolved);
+    }
     resolve_architecture(header).map(ResolvedCheckpoint::from_dit)
 }
 
@@ -859,7 +903,7 @@ fn resolve_llm_within(
     }
 }
 
-/// Identify any migrated Strassen model (DiT OR generative native LLM/VLM) from an opened
+/// Identify any migrated Strassen model (DiT, vision, OR generative native LLM/VLM) from an opened
 /// TensorFS [`tensorfs::store::Checkpoint`] with awareness of the binding's application family
 /// (`prefer_llm`) and explicit component selector (`components`, e.g. `["prompt_upsampler"]` on
 /// `prunaai/p-h3-image@0.2.1:prompt_upsampler`).
@@ -867,8 +911,9 @@ fn resolve_llm_within(
 /// - When `prefer_llm` is `true` AND `components` is non-empty, validates ONLY the requested
 ///   component(s) as a generative LLM first (never shadowing `:prompt_upsampler` behind a sibling
 ///   diffusion `transformer`, and never falling back from an encode-only `text_encoder` to a
-///   sibling component). If the requested component is a DiT (e.g. `["transformer"]`), resolves it
-///   as that DiT so `foreign_weights_detail` refuses with `weight_validation_failed`.
+///   sibling component). If the requested component is a DiT (e.g. `["transformer"]`) or non-DiT
+///   vision model (e.g. BiRefNet), resolves it as that family so `foreign_weights_detail` refuses
+///   with `weight_validation_failed`.
 /// - When `components` is empty, a checkpoint carrying a diffusion `transformer` still resolves to
 ///   its DiT family so foreign diffusion checkpoints passed to LLM packages without an explicit
 ///   generative component selector continue to refuse cleanly with `weight_validation_failed`.
@@ -889,6 +934,9 @@ pub fn resolve_checkpoint_for_binding(
             LlmResolveOutcome::Matched(res) => Ok(res),
             LlmResolveOutcome::ValidationError(err) => Err(err),
             LlmResolveOutcome::NotLlm => {
+                if let Some(resolved) = try_resolve_non_dit_header(ckpt.header(), &requested)? {
+                    return Ok(resolved);
+                }
                 resolve_dit_within(ckpt.header(), &requested).map(ResolvedCheckpoint::from_dit)
             }
         };
@@ -896,6 +944,9 @@ pub fn resolve_checkpoint_for_binding(
 
     if let Ok(arch) = resolve_dit_within(ckpt.header(), &requested) {
         return Ok(ResolvedCheckpoint::from_dit(arch));
+    }
+    if let Some(resolved) = try_resolve_non_dit_header(ckpt.header(), &requested)? {
+        return Ok(resolved);
     }
     match resolve_llm_within(ckpt, &requested) {
         LlmResolveOutcome::Matched(res) => Ok(res),
@@ -906,9 +957,9 @@ pub fn resolve_checkpoint_for_binding(
     }
 }
 
-/// Identify any migrated Strassen model (DiT OR generative native LLM/VLM) from an opened
-/// TensorFS [`tensorfs::store::Checkpoint`], validating LLM headers (architecture + LM head /
-/// `tie_word_embeddings`) upfront before GPU work with real user-facing error reasons.
+/// Identify any migrated Strassen model (DiT, vision, OR generative native LLM/VLM) from an opened
+/// TensorFS [`tensorfs::store::Checkpoint`], validating headers upfront before GPU work with real
+/// user-facing error reasons.
 pub fn resolve_checkpoint_for_ckpt(ckpt: &tensorfs::store::Checkpoint) -> Result<ResolvedCheckpoint> {
     resolve_checkpoint_for_binding(ckpt, false, &[])
 }
@@ -2917,6 +2968,16 @@ mod tests {
     #[test]
     fn builtin_registry_serves_flux_3_klein_and_reports_unmigrated_models_cleanly() {
         let host = PluginHost::default_builtin();
+        assert!(host.registry().contains("birefnet"));
+        assert!(host.registry().contains("_/birefnet"));
+        assert!(host.registry().contains("bi-ref-net"));
+        assert!(
+            host.registry()
+                .operations()
+                .get("_/birefnet", "remove_background")
+                .is_some(),
+            "missing built-in birefnet #[entrypoint] remove_background"
+        );
         assert!(host.registry().contains("flux3-klein"));
         assert!(host.registry().contains("_/flux.3-klein"));
         assert!(host.registry().contains("_/qwen3.5"));
@@ -3030,6 +3091,72 @@ mod tests {
         assert!(
             err.contains("model_unmigrated"),
             "expected model_unmigrated refusal, got: {err}"
+        );
+    }
+
+    #[test]
+    fn resolve_checkpoint_identifies_birefnet_and_refuses_truncated_checkpoint() {
+        use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Location, Metadata, ObjectRef, Tensor};
+
+        let make_header = |specs: &[(String, Vec<usize>, strassen::DType)]| {
+            let mut cursor = 0u64;
+            let align = tensorfs::format::ALIGN;
+            let mut tensors = Vec::with_capacity(specs.len());
+            for (key, shape, dt) in specs {
+                cursor = (cursor + align - 1) & !(align - 1);
+                let shape_u64: Vec<u64> = shape.iter().map(|&d| d as u64).collect();
+                let cdt = match dt {
+                    strassen::DType::Bf16 => Dtype::BF16,
+                    _ => Dtype::F32,
+                };
+                let len = cdt.byte_len(&shape_u64).unwrap();
+                tensors.push(Tensor {
+                    key: key.clone(),
+                    dtype: cdt,
+                    shape: shape_u64,
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: cursor,
+                        length: len,
+                    }),
+                });
+                cursor += len;
+            }
+            cursor = (cursor + align - 1) & !(align - 1);
+            let chunk = ObjectRef {
+                sha256: "b".repeat(64),
+                length: cursor,
+            };
+            let comp = Component {
+                name: "model".into(),
+                class: ClassRef::new("cozy", "0.30.0", "BiRefNet"),
+                config: Config::new(),
+                tensors,
+                assets: BTreeMap::new(),
+                config_file: None,
+            };
+            Header::new(vec![chunk], None, vec![comp], Metadata::new()).unwrap()
+        };
+
+        let specs = birefnet::BiRefNetConfig::tiny_test().weight_specs().unwrap();
+        let valid_header = make_header(&specs);
+        let resolved = resolve_checkpoint(&valid_header).expect("resolve valid BiRefNet header");
+        assert_eq!(resolved.family(), "bi-ref-net");
+        assert_eq!(resolved.component_name(), "model");
+        assert!(resolved.as_dit().is_none());
+
+        // Dropping a required non-sentinel eval tensor must fail loudly instead of silently loading.
+        let truncated_specs: Vec<_> = specs
+            .into_iter()
+            .filter(|(k, _, _)| k != "decoder.lateral_block2.conv.weight")
+            .collect();
+        let truncated_header = make_header(&truncated_specs);
+        let err = resolve_checkpoint(&truncated_header)
+            .err()
+            .expect("truncated BiRefNet checkpoint must be refused");
+        assert!(
+            err.to_string().contains("missing"),
+            "expected missing tensor error, got: {err}"
         );
     }
 

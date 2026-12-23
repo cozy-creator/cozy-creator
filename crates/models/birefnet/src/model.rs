@@ -1,25 +1,21 @@
-//! Pure `strassen::author::Net` BiRefNet architecture (`Swin-L` + `ASPPDeformable` DCNv2 +
-//! `BiRefNetDecoder`), `LocalComputeHost<CudaExecBackend>` runner, and `remove_background`
-//! preprocessing / alpha-matte / compositing pipeline.
+//! Pure `strassen::prelude::Ops<'g>` BiRefNet architecture (`Swin-L` + `ASPPDeformable` DCNv2 +
+//! `BiRefNetDecoder`), declarative `CheckpointWeightStore` mounting, and `remove_background`
+//! preprocessing / alpha-matte / compositing helpers.
 //!
-//! Matches `packages/birefnet/birefnet/upstream/birefnet.py` (`zhengpeng7/birefnet@0.1.0`) and
-//! `packages/birefnet/birefnet/model.py` with zero duplicated runtime, VMM, graph-key, or
-//! backend-conditional plumbing.
+//! Matches upstream `ZhengPeng7/BiRefNet` (`zhengpeng7/birefnet@0.1.0`) with zero duplicated
+//! runtime, VMM, graph-key, or backend-conditional plumbing.
+
+#![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use strassen::author::{
-    AuthorError, AuthorResult, BiasMode, ComputeOutcome, LocalComputeHost, MemoryWeightResolver,
-    Net, OperationId, Request, RequestSpec, Value, WeightSlot, decode_f32_slice, encode_f32_slice,
+    CheckpointMount, CheckpointWeightStore, decode_f32_slice, encode_f32_slice,
 };
-use strassen::exec::{
-    CudaExecBackend, ExecBackend, ExecError, HardwareBudget, LiveExecBackend, OomStepDownRunner,
-    TensorDesc, WeightByteSource, WeightEncoding,
-};
-use strassen::tensor::DType;
-use strassen::weights::WeightLoader;
-use strassen::{Engine, Error, Layout, Result};
+use strassen::exec::WeightEncoding;
+use strassen::prelude::*;
+use strassen::{Error, Result};
 use tensorfs::format::Dtype as CozyDtype;
 use tensorfs::store::Checkpoint;
 
@@ -29,11 +25,11 @@ const LAYER_NORM_EPS: f32 = 1e-5;
 const BATCH_NORM_EPS: f32 = 1e-5;
 
 // ============================================================================
-// Pure `strassen::author::Net` Swin-L + ASPPDeformable + BiRefNetDecoder Graph
+// Pure `strassen::prelude::Ops<'g>` Swin-L + ASPPDeformable + BiRefNetDecoder
 // ============================================================================
 
-fn shape4<'p>(net: &Net<'p>, x: Value<'p>, op: &str) -> AuthorResult<[usize; 4]> {
-    let s = net.shape(x)?;
+fn shape4<'g>(ops: &Ops<'g>, x: Value<'g>, op: &str) -> AuthorResult<[usize; 4]> {
+    let s = ops.shape(x)?;
     if s.len() != 4 {
         return Err(AuthorError::InvalidShape {
             op: op.to_owned(),
@@ -45,13 +41,13 @@ fn shape4<'p>(net: &Net<'p>, x: Value<'p>, op: &str) -> AuthorResult<[usize; 4]>
 
 /// Space-to-depth grid patch split matching `einops.rearrange`:
 /// `b c (hg h) (wg w) -> b (c hg wg) h w`, where `hg = H / ref_h`, `wg = W / ref_w`.
-pub fn image2patches_split<'p>(
-    net: &Net<'p>,
-    image: Value<'p>,
+pub fn image2patches_split<'g>(
+    ops: &Ops<'g>,
+    image: Value<'g>,
     ref_h: usize,
     ref_w: usize,
-) -> AuthorResult<Value<'p>> {
-    let [b, c, h, w] = shape4(net, image, "image2patches_split")?;
+) -> AuthorResult<Value<'g>> {
+    let [b, c, h, w] = shape4(ops, image, "image2patches_split")?;
     if ref_h == 0 || ref_w == 0 || !h.is_multiple_of(ref_h) || !w.is_multiple_of(ref_w) {
         return Err(AuthorError::InvalidShape {
             op: "image2patches_split".to_owned(),
@@ -72,16 +68,16 @@ pub fn image2patches_split<'p>(
             op: "image2patches_split".to_owned(),
             detail: "channel overflow".to_owned(),
         })?;
-    let r6 = net.reshape(image, [b, c, grid_h, ref_h, grid_w, ref_w])?;
-    let p6 = net.permute(r6, &[0, 1, 2, 4, 3, 5])?;
-    net.reshape(p6, [b, c_out, ref_h, ref_w])
+    let r6 = ops.reshape(image, [b, c, grid_h, ref_h, grid_w, ref_w])?;
+    let p6 = ops.permute(r6, &[0, 1, 2, 4, 3, 5])?;
+    ops.reshape(p6, [b, c_out, ref_h, ref_w])
 }
 
-fn patch_embed_forward<'p>(
-    pe: &Net<'p>,
-    x: Value<'p>,
+fn patch_embed_forward<'g>(
+    pe: &Ops<'g>,
+    x: Value<'g>,
     cfg: &BiRefNetConfig,
-) -> AuthorResult<(Value<'p>, usize, usize)> {
+) -> AuthorResult<(Value<'g>, usize, usize)> {
     let [b, _c, h, w] = shape4(pe, x, "PatchEmbed")?;
     let ps = cfg.patch_size;
     let pad_r = (ps - w % ps) % ps;
@@ -108,9 +104,9 @@ fn patch_embed_forward<'p>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn swin_block_forward<'p>(
-    blk: &Net<'p>,
-    x: Value<'p>,
+fn swin_block_forward<'g>(
+    blk: &Ops<'g>,
+    x: Value<'g>,
     batch: usize,
     h: usize,
     w: usize,
@@ -120,7 +116,7 @@ fn swin_block_forward<'p>(
     shift_size: usize,
     mlp_hidden: usize,
     qkv_bias: bool,
-) -> AuthorResult<Value<'p>> {
+) -> AuthorResult<Value<'g>> {
     let m = window_size;
     let hp = h + (m - h % m) % m;
     let wp = w + (m - w % m) % m;
@@ -138,7 +134,11 @@ fn swin_block_forward<'p>(
     } else {
         attn.linear("qkv", w_in, 3 * dim)?
     };
-    let rpb = attn.weight_tensor("relative_position_bias_table", &[table_rows, num_heads], DType::F32)?;
+    let rpb = attn.weight_tensor(
+        "relative_position_bias_table",
+        &[table_rows, num_heads],
+        DType::F32,
+    )?;
     let attn_win = attn.window_attention(
         qkv,
         Some(rpb),
@@ -173,14 +173,14 @@ fn swin_block_forward<'p>(
     blk.add(x1, fc2)
 }
 
-fn patch_merging_forward<'p>(
-    ds: &Net<'p>,
-    x: Value<'p>,
+fn patch_merging_forward<'g>(
+    ds: &Ops<'g>,
+    x: Value<'g>,
     batch: usize,
     h: usize,
     w: usize,
     dim: usize,
-) -> AuthorResult<(Value<'p>, usize, usize)> {
+) -> AuthorResult<(Value<'g>, usize, usize)> {
     let hp = h + (h % 2);
     let wp = w + (w % 2);
     let oh = hp / 2;
@@ -202,11 +202,11 @@ fn patch_merging_forward<'p>(
     Ok((reduced, oh, ow))
 }
 
-fn swin_forward<'p>(
-    bb: &Net<'p>,
-    x: Value<'p>,
+fn swin_forward<'g>(
+    bb: &Ops<'g>,
+    x: Value<'g>,
     cfg: &BiRefNetConfig,
-) -> AuthorResult<[Value<'p>; 4]> {
+) -> AuthorResult<[Value<'g>; 4]> {
     let [batch, _c, _h, _w] = shape4(bb, x, "SwinTransformer")?;
     let stage_dims = cfg.backbone_stage_dims().map_err(AuthorError::Strassen)?;
     let (mut cur, mut wh, mut ww) = patch_embed_forward(&bb.sub("patch_embed"), x, cfg)?;
@@ -214,15 +214,19 @@ fn swin_forward<'p>(
     let base_shift = cfg.window_size / 2;
 
     for (stage, &dim) in stage_dims.iter().enumerate() {
-        let layer_net = bb.sub(format!("layers.{stage}"));
+        let layer_ops = bb.sub(format!("layers.{stage}"));
         let depth = cfg.depths[stage];
         let num_heads = cfg.num_heads[stage];
         let mlp_hidden = ((dim as f64) * cfg.mlp_ratio) as usize;
 
         for b_idx in 0..depth {
-            let block_shift = if b_idx.is_multiple_of(2) { 0 } else { base_shift };
+            let block_shift = if b_idx.is_multiple_of(2) {
+                0
+            } else {
+                base_shift
+            };
             let blk_in = cur;
-            cur = layer_net.block(b_idx, "blocks", |blk| {
+            cur = layer_ops.block(b_idx, "blocks", |blk| {
                 swin_block_forward(
                     blk,
                     blk_in,
@@ -245,7 +249,7 @@ fn swin_forward<'p>(
 
         if stage < 3 {
             let (next_cur, next_h, next_w) =
-                patch_merging_forward(&layer_net.sub("downsample"), cur, batch, wh, ww, dim)?;
+                patch_merging_forward(&layer_ops.sub("downsample"), cur, batch, wh, ww, dim)?;
             cur = next_cur;
             wh = next_h;
             ww = next_w;
@@ -259,15 +263,15 @@ fn swin_forward<'p>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn deformable_conv2d_forward<'p>(
-    dcn: &Net<'p>,
-    x: Value<'p>,
+fn deformable_conv2d_forward<'g>(
+    dcn: &Ops<'g>,
+    x: Value<'g>,
     out_channels: usize,
     kernel_size: usize,
     stride: usize,
     padding: usize,
     bias: bool,
-) -> AuthorResult<Value<'p>> {
+) -> AuthorResult<Value<'g>> {
     let k2 = kernel_size * kernel_size;
     let offset = dcn.conv2d_grouped(
         "offset_conv",
@@ -301,20 +305,24 @@ fn deformable_conv2d_forward<'p>(
         [padding, padding],
         [1, 1],
         1,
-        if bias { BiasMode::Required } else { BiasMode::None },
+        if bias {
+            BiasMode::Required
+        } else {
+            BiasMode::None
+        },
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn aspp_module_deformable_forward<'p>(
-    sub: &Net<'p>,
-    x: Value<'p>,
+fn aspp_module_deformable_forward<'g>(
+    sub: &Ops<'g>,
+    x: Value<'g>,
     planes: usize,
     kernel_size: usize,
     padding: usize,
     use_bn: bool,
     abs_var: bool,
-) -> AuthorResult<Value<'p>> {
+) -> AuthorResult<Value<'g>> {
     let mut h = deformable_conv2d_forward(
         &sub.sub("atrous_conv"),
         x,
@@ -331,15 +339,15 @@ fn aspp_module_deformable_forward<'p>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn aspp_deformable_forward<'p>(
-    aspp: &Net<'p>,
-    x: Value<'p>,
+fn aspp_deformable_forward<'g>(
+    aspp: &Ops<'g>,
+    x: Value<'g>,
     out_channels: usize,
     mid_channels: usize,
     parallel_sizes: &[usize],
     use_bn: bool,
     abs_var: bool,
-) -> AuthorResult<Value<'p>> {
+) -> AuthorResult<Value<'g>> {
     let [_, _, target_h, target_w] = shape4(aspp, x, "ASPPDeformable")?;
     let x1 = aspp_module_deformable_forward(
         &aspp.sub("aspp1"),
@@ -366,7 +374,16 @@ fn aspp_deformable_forward<'p>(
 
     let gap = aspp.sub("global_avg_pool");
     let mut g = gap.adaptive_avg_pool2d_1x1(x)?;
-    g = gap.conv2d_grouped("1", g, mid_channels, [1, 1], [1, 1], [0, 0], 1, BiasMode::None)?;
+    g = gap.conv2d_grouped(
+        "1",
+        g,
+        mid_channels,
+        [1, 1],
+        [1, 1],
+        [0, 0],
+        1,
+        BiasMode::None,
+    )?;
     if use_bn {
         g = gap.batch_norm_2d("2", g, BATCH_NORM_EPS, abs_var)?;
     }
@@ -375,25 +392,43 @@ fn aspp_deformable_forward<'p>(
     branches.push(g);
 
     let cat = aspp.concat(&branches, 1)?;
-    let mut out = aspp.conv2d_grouped("conv1", cat, out_channels, [1, 1], [1, 1], [0, 0], 1, BiasMode::None)?;
+    let mut out = aspp.conv2d_grouped(
+        "conv1",
+        cat,
+        out_channels,
+        [1, 1],
+        [1, 1],
+        [0, 0],
+        1,
+        BiasMode::None,
+    )?;
     if use_bn {
         out = aspp.batch_norm_2d("bn1", out, BATCH_NORM_EPS, abs_var)?;
     }
     aspp.relu(out)
 }
 
-fn basic_dec_blk_forward<'p>(
-    blk: &Net<'p>,
-    x: Value<'p>,
+fn basic_dec_blk_forward<'g>(
+    blk: &Ops<'g>,
+    x: Value<'g>,
     out_channels: usize,
     cfg: &BiRefNetConfig,
     abs_var: bool,
-) -> AuthorResult<Value<'p>> {
+) -> AuthorResult<Value<'g>> {
     let [_, in_channels, _, _] = shape4(blk, x, "BasicDecBlk")?;
     let inter = cfg
         .decoder_inter_channels(in_channels)
         .map_err(AuthorError::Strassen)?;
-    let mut h = blk.conv2d_grouped("conv_in", x, inter, [3, 3], [1, 1], [1, 1], 1, BiasMode::Required)?;
+    let mut h = blk.conv2d_grouped(
+        "conv_in",
+        x,
+        inter,
+        [3, 3],
+        [1, 1],
+        [1, 1],
+        1,
+        BiasMode::Required,
+    )?;
     if cfg.use_batch_norm {
         h = blk.batch_norm_2d("bn_in", h, BATCH_NORM_EPS, abs_var)?;
     }
@@ -409,21 +444,30 @@ fn basic_dec_blk_forward<'p>(
             abs_var,
         )?;
     }
-    h = blk.conv2d_grouped("conv_out", h, out_channels, [3, 3], [1, 1], [1, 1], 1, BiasMode::Required)?;
+    h = blk.conv2d_grouped(
+        "conv_out",
+        h,
+        out_channels,
+        [3, 3],
+        [1, 1],
+        [1, 1],
+        1,
+        BiasMode::Required,
+    )?;
     if cfg.use_batch_norm {
         h = blk.batch_norm_2d("bn_out", h, BATCH_NORM_EPS, abs_var)?;
     }
     Ok(h)
 }
 
-fn inject_input_forward<'p>(
-    dec: &Net<'p>,
-    x_img: Value<'p>,
-    feat: Value<'p>,
+fn inject_input_forward<'g>(
+    dec: &Ops<'g>,
+    x_img: Value<'g>,
+    feat: Value<'g>,
     ipt_idx: usize,
     ipt_dims: &[(usize, usize); 5],
     cfg: &BiRefNetConfig,
-) -> AuthorResult<Value<'p>> {
+) -> AuthorResult<Value<'g>> {
     if !cfg.dec_ipt {
         return Ok(feat);
     }
@@ -459,18 +503,18 @@ fn inject_input_forward<'p>(
     dec.concat(&[feat, inj], 1)
 }
 
-fn gdt_gate_forward<'p>(
-    dec: &Net<'p>,
-    p: Value<'p>,
+fn gdt_gate_forward<'g>(
+    dec: &Ops<'g>,
+    p: Value<'g>,
     stage: usize,
     cfg: &BiRefNetConfig,
     abs_var: bool,
-) -> AuthorResult<Value<'p>> {
+) -> AuthorResult<Value<'g>> {
     if !cfg.out_ref {
         return Ok(p);
     }
-    let g_net = dec.sub(format!("gdt_convs_{stage}"));
-    let mut g = g_net.conv2d_grouped(
+    let g_ops = dec.sub(format!("gdt_convs_{stage}"));
+    let mut g = g_ops.conv2d_grouped(
         "0",
         p,
         cfg.gdt_channels,
@@ -481,9 +525,9 @@ fn gdt_gate_forward<'p>(
         BiasMode::Required,
     )?;
     if cfg.use_batch_norm {
-        g = g_net.batch_norm_2d("1", g, BATCH_NORM_EPS, abs_var)?;
+        g = g_ops.batch_norm_2d("1", g, BATCH_NORM_EPS, abs_var)?;
     }
-    g = g_net.relu(g)?;
+    g = g_ops.relu(g)?;
     let attn = dec.sub(format!("gdt_convs_attn_{stage}")).conv2d_grouped(
         "0",
         g,
@@ -498,13 +542,13 @@ fn gdt_gate_forward<'p>(
     dec.mul_spatial_gate(p, gate)
 }
 
-fn decoder_forward<'p>(
-    dec: &Net<'p>,
-    x_img: Value<'p>,
-    [x1, x2, x3, x4]: [Value<'p>; 4],
+fn decoder_forward<'g>(
+    dec: &Ops<'g>,
+    x_img: Value<'g>,
+    [x1, x2, x3, x4]: [Value<'g>; 4],
     cfg: &BiRefNetConfig,
     abs_var: bool,
-) -> AuthorResult<Value<'p>> {
+) -> AuthorResult<Value<'g>> {
     let ch = cfg.lateral_channels().map_err(AuthorError::Strassen)?;
     let ipt_dims = cfg.ipt_block_channels().map_err(AuthorError::Strassen)?;
     let [_, _, img_h, img_w] = shape4(dec, x_img, "BiRefNetDecoder")?;
@@ -589,13 +633,13 @@ fn decoder_forward<'p>(
 }
 
 /// Complete BiRefNet forward pass returning raw mask logits `[B, 1, H, W]` (`DType::Bf16`).
-pub fn birefnet_logits_forward<'p>(
-    net: &Net<'p>,
-    x: Value<'p>,
+pub fn birefnet_logits_forward<'g>(
+    ops: &Ops<'g>,
+    x: Value<'g>,
     cfg: &BiRefNetConfig,
     abs_var: bool,
-) -> AuthorResult<Value<'p>> {
-    let [_b, c, h, w] = shape4(net, x, "birefnet_logits_forward")?;
+) -> AuthorResult<Value<'g>> {
+    let [_b, c, h, w] = shape4(ops, x, "birefnet_logits_forward")?;
     if c != cfg.in_channels {
         return Err(AuthorError::InvalidShape {
             op: "birefnet_logits_forward".to_owned(),
@@ -610,51 +654,51 @@ pub fn birefnet_logits_forward<'p>(
         });
     }
 
-    let x_bf16 = if net.dtype(x)? == DType::Bf16 {
+    let x_bf16 = if ops.dtype(x)? == DType::Bf16 {
         x
     } else {
-        net.cast(x, DType::Bf16)?
+        ops.cast(x, DType::Bf16)?
     };
-    let bb = net.sub("bb");
+    let bb = ops.sub("bb");
     let [mut x1, mut x2, mut x3, mut x4] = swin_forward(&bb, x_bf16, cfg)?;
 
     match cfg.mul_scl_ipt {
         MulScaleInput::None => {}
         MulScaleInput::Cat | MulScaleInput::Add => {
-            let x_half = net.interpolate_2d_bilinear(x_bf16, h / 2, w / 2, true)?;
+            let x_half = ops.interpolate_2d_bilinear(x_bf16, h / 2, w / 2, true)?;
             let [x1_, x2_, x3_, x4_] = swin_forward(&bb, x_half, cfg)?;
-            let [_, _, h1, w1] = shape4(net, x1, "mul_scl.x1")?;
-            let [_, _, h2, w2] = shape4(net, x2, "mul_scl.x2")?;
-            let [_, _, h3, w3] = shape4(net, x3, "mul_scl.x3")?;
-            let [_, _, h4, w4] = shape4(net, x4, "mul_scl.x4")?;
-            let u1 = net.interpolate_2d_bilinear(x1_, h1, w1, true)?;
-            let u2 = net.interpolate_2d_bilinear(x2_, h2, w2, true)?;
-            let u3 = net.interpolate_2d_bilinear(x3_, h3, w3, true)?;
-            let u4 = net.interpolate_2d_bilinear(x4_, h4, w4, true)?;
+            let [_, _, h1, w1] = shape4(ops, x1, "mul_scl.x1")?;
+            let [_, _, h2, w2] = shape4(ops, x2, "mul_scl.x2")?;
+            let [_, _, h3, w3] = shape4(ops, x3, "mul_scl.x3")?;
+            let [_, _, h4, w4] = shape4(ops, x4, "mul_scl.x4")?;
+            let u1 = ops.interpolate_2d_bilinear(x1_, h1, w1, true)?;
+            let u2 = ops.interpolate_2d_bilinear(x2_, h2, w2, true)?;
+            let u3 = ops.interpolate_2d_bilinear(x3_, h3, w3, true)?;
+            let u4 = ops.interpolate_2d_bilinear(x4_, h4, w4, true)?;
             if cfg.mul_scl_ipt == MulScaleInput::Cat {
-                x1 = net.concat(&[x1, u1], 1)?;
-                x2 = net.concat(&[x2, u2], 1)?;
-                x3 = net.concat(&[x3, u3], 1)?;
-                x4 = net.concat(&[x4, u4], 1)?;
+                x1 = ops.concat(&[x1, u1], 1)?;
+                x2 = ops.concat(&[x2, u2], 1)?;
+                x3 = ops.concat(&[x3, u3], 1)?;
+                x4 = ops.concat(&[x4, u4], 1)?;
             } else {
-                x1 = net.add(x1, u1)?;
-                x2 = net.add(x2, u2)?;
-                x3 = net.add(x3, u3)?;
-                x4 = net.add(x4, u4)?;
+                x1 = ops.add(x1, u1)?;
+                x2 = ops.add(x2, u2)?;
+                x3 = ops.add(x3, u3)?;
+                x4 = ops.add(x4, u4)?;
             }
         }
     }
 
     if cfg.cxt_num > 0 {
-        let [_, _, h4, w4] = shape4(net, x4, "cxt.x4")?;
+        let [_, _, h4, w4] = shape4(ops, x4, "cxt.x4")?;
         let skip_sources = [x1, x2, x3];
         let start = 3 - cfg.cxt_num;
         let mut parts = Vec::with_capacity(cfg.cxt_num + 1);
         for &src in &skip_sources[start..] {
-            parts.push(net.interpolate_2d_bilinear(src, h4, w4, true)?);
+            parts.push(ops.interpolate_2d_bilinear(src, h4, w4, true)?);
         }
         parts.push(x4);
-        x4 = net.concat(&parts, 1)?;
+        x4 = ops.concat(&parts, 1)?;
     }
 
     let ch = cfg.lateral_channels().map_err(AuthorError::Strassen)?;
@@ -664,7 +708,7 @@ pub fn birefnet_logits_forward<'p>(
         SqueezeBlock::BasicDecBlk(count) => {
             for idx in 0..count {
                 let sq_in = x4;
-                x4 = net.block(idx, "squeeze_module", |blk| {
+                x4 = ops.block(idx, "squeeze_module", |blk| {
                     basic_dec_blk_forward(blk, sq_in, squeeze_out, cfg, abs_var)
                 })?;
             }
@@ -672,7 +716,7 @@ pub fn birefnet_logits_forward<'p>(
         SqueezeBlock::AsppDeformable(count) => {
             for idx in 0..count {
                 let sq_in = x4;
-                x4 = net.block(idx, "squeeze_module", |blk| {
+                x4 = ops.block(idx, "squeeze_module", |blk| {
                     aspp_deformable_forward(
                         blk,
                         sq_in,
@@ -687,104 +731,25 @@ pub fn birefnet_logits_forward<'p>(
         }
     }
 
-    decoder_forward(&net.sub("decoder"), x_bf16, [x1, x2, x3, x4], cfg, abs_var)
+    decoder_forward(&ops.sub("decoder"), x_bf16, [x1, x2, x3, x4], cfg, abs_var)
 }
 
 /// Complete BiRefNet forward pass returning `sigmoid(logits)` alpha probabilities `[B, 1, H, W]`
 /// in `[0, 1]` (`DType::F32`).
-pub fn birefnet_alpha_forward<'p>(
-    net: &Net<'p>,
-    x: Value<'p>,
+pub fn birefnet_alpha_forward<'g>(
+    ops: &Ops<'g>,
+    x: Value<'g>,
     cfg: &BiRefNetConfig,
     abs_var: bool,
-) -> AuthorResult<Value<'p>> {
-    let logits = birefnet_logits_forward(net, x, cfg, abs_var)?;
-    let logits_f32 = net.cast(logits, DType::F32)?;
-    net.sigmoid(logits_f32)
+) -> AuthorResult<Value<'g>> {
+    let logits = birefnet_logits_forward(ops, x, cfg, abs_var)?;
+    let logits_f32 = ops.cast(logits, DType::F32)?;
+    ops.sigmoid(logits_f32)
 }
 
 // ============================================================================
-// Checkpoint / Synthetic Weight Binding & `BiRefNet` Runner
+// Declarative `CheckpointWeightStore` Mounting & Synthetic Weight Helpers
 // ============================================================================
-
-struct CheckpointBiRefNetWeightSource {
-    checkpoint: Arc<Checkpoint>,
-    component: String,
-    key_prefix: String,
-    src_dtypes: BTreeMap<String, CozyDtype>,
-    target_dtypes: BTreeMap<String, DType>,
-}
-
-impl WeightByteSource for CheckpointBiRefNetWeightSource {
-    fn load_weight_bytes(&self, _slot: &str, key: &str) -> std::result::Result<Vec<u8>, ExecError> {
-        let full_key = if self.key_prefix.is_empty() {
-            key.to_owned()
-        } else {
-            format!("{}{key}", self.key_prefix)
-        };
-        let raw = self
-            .checkpoint
-            .read(&self.component, &full_key)
-            .map_err(|e| ExecError::Backend {
-                context: format!("checkpoint read {full_key}"),
-                detail: e.to_string(),
-            })?;
-        let src_dt = self.src_dtypes.get(key).cloned().unwrap_or(CozyDtype::F32);
-        let dst_dt = self.target_dtypes.get(key).copied().unwrap_or(DType::Bf16);
-        match (src_dt, dst_dt) {
-            (CozyDtype::F32, DType::F32) | (CozyDtype::BF16, DType::Bf16) => Ok(raw),
-            (CozyDtype::F32, DType::Bf16) => {
-                let vals = decode_f32_slice(&raw, DType::F32).map_err(|e| ExecError::Backend {
-                    context: format!("decode F32 {full_key}"),
-                    detail: e.to_string(),
-                })?;
-                encode_f32_slice(&vals, DType::Bf16).map_err(|e| ExecError::Backend {
-                    context: format!("encode BF16 {full_key}"),
-                    detail: e.to_string(),
-                })
-            }
-            (CozyDtype::BF16, DType::F32) => {
-                let vals = decode_f32_slice(&raw, DType::Bf16).map_err(|e| ExecError::Backend {
-                    context: format!("decode BF16 {full_key}"),
-                    detail: e.to_string(),
-                })?;
-                encode_f32_slice(&vals, DType::F32).map_err(|e| ExecError::Backend {
-                    context: format!("encode F32 {full_key}"),
-                    detail: e.to_string(),
-                })
-            }
-            (CozyDtype::F16, dt @ (DType::Bf16 | DType::F32)) => {
-                let vals = decode_f32_slice(&raw, DType::Fp16).map_err(|e| ExecError::Backend {
-                    context: format!("decode F16 {full_key}"),
-                    detail: e.to_string(),
-                })?;
-                encode_f32_slice(&vals, dt).map_err(|e| ExecError::Backend {
-                    context: format!("encode {dt} {full_key}"),
-                    detail: e.to_string(),
-                })
-            }
-            (other, dt) => Err(ExecError::Backend {
-                context: format!("checkpoint dtype {full_key}"),
-                detail: format!("unsupported BiRefNet weight conversion {other:?} -> {dt}"),
-            }),
-        }
-    }
-}
-
-fn hardware_budget_for_engine(engine: &Engine, vram_cap_bytes: Option<u64>) -> HardwareBudget {
-    let usable_vram_bytes = match engine.mem_info() {
-        Some((used, total)) if total > used => total - used,
-        Some((_, total)) if total > 0 => total,
-        _ => 16 * 1024 * 1024 * 1024,
-    };
-    HardwareBudget {
-        usable_vram_bytes,
-        vram_cap_bytes,
-        pcie_h2d_gbps: 25.0,
-        steps: 1,
-        block_compute_ms_hint: 5.0,
-    }
-}
 
 fn map_author_err(err: AuthorError) -> Error {
     match err {
@@ -794,285 +759,139 @@ fn map_author_err(err: AuthorError) -> Error {
     }
 }
 
-/// Complete eval-mode BiRefNet architecture on `strassen::author` + `LocalComputeHost<CudaExecBackend>`.
-pub struct BiRefNet {
-    pub config: BiRefNetConfig,
-    resolver: MemoryWeightResolver,
-    host: LocalComputeHost<CudaExecBackend>,
-    cached_vram_cap: Option<u64>,
-    abs_var: bool,
-}
+/// Mount a TensorFS `cozytensors/1` BiRefNet checkpoint component into `store` under `slot`.
+///
+/// - Strips `key_prefix` (e.g. `"model."`) and filters out eval-unused training heads / counters.
+/// - Zero-copy lazy mount for weights already in their canonical eval dtype (`BF16` for
+///   `Conv2d`/`Linear`/`LayerNorm`, `F32` for `BatchNorm2d`/`relative_position_bias_table`).
+/// - Converts only dtype-mismatched dense weights (`F32 <-> BF16`, `F16 -> BF16/F32`) once at
+///   mount time into `store` overrides so upstream FP32/FP16/BF16 checkpoints all execute cleanly.
+pub fn mount_birefnet_checkpoint(
+    store: &CheckpointWeightStore,
+    slot: &str,
+    checkpoint: Arc<Checkpoint>,
+    component: &str,
+    key_prefix: &str,
+    cfg: &BiRefNetConfig,
+) -> Result<()> {
+    let specs = cfg.weight_specs()?;
+    let comp = checkpoint.header().component(component).ok_or_else(|| {
+        Error::Weights(format!(
+            "birefnet checkpoint missing component {component:?}"
+        ))
+    })?;
 
-impl BiRefNet {
-    /// Load a live TensorFS `cozytensors/1` BiRefNet checkpoint onto `engine` (CPU or CUDA)
-    /// with zero backend `#[cfg]` gates or manual VMM/graph plumbing.
-    pub fn from_checkpoint(
-        engine: Arc<Engine>,
-        checkpoint: Arc<Checkpoint>,
-        component: &str,
-        key_prefix: &str,
-        config: BiRefNetConfig,
-    ) -> Result<Self> {
-        let specs = config.weight_specs()?;
-        let comp = checkpoint.header().component(component).ok_or_else(|| {
+    let mut mount = CheckpointMount::new(slot, Arc::clone(&checkpoint), component)
+        .with_key_filter(|k| !BiRefNetConfig::is_eval_unused_key(k));
+    if !key_prefix.is_empty() {
+        let owned_prefix = key_prefix.to_owned();
+        mount = mount.with_key_map(move |k| k.strip_prefix(&owned_prefix).map(str::to_owned));
+    }
+    store.mount(mount).map_err(map_author_err)?;
+
+    let mut src_tensors: BTreeMap<&str, (&str, &CozyDtype)> = BTreeMap::new();
+    for t in &comp.tensors {
+        let bare = if !key_prefix.is_empty() {
+            t.key.strip_prefix(key_prefix).unwrap_or(t.key.as_str())
+        } else {
+            t.key.as_str()
+        };
+        src_tensors.insert(bare, (t.key.as_str(), &t.dtype));
+    }
+
+    for (key, shape, dst_dt) in specs {
+        let &(full_key, src_dt) = src_tensors.get(key.as_str()).ok_or_else(|| {
             Error::Weights(format!(
-                "birefnet checkpoint missing component {component:?}"
+                "birefnet checkpoint component {component:?} missing required weight {key:?}"
             ))
         })?;
-
-        let mut src_dtypes = BTreeMap::new();
-        for t in &comp.tensors {
-            let bare = if !key_prefix.is_empty() {
-                t.key.strip_prefix(key_prefix).unwrap_or(t.key.as_str())
-            } else {
-                t.key.as_str()
-            };
-            src_dtypes.insert(bare.to_owned(), t.dtype.clone());
+        let already_matches = matches!(
+            (src_dt, dst_dt),
+            (CozyDtype::BF16, DType::Bf16) | (CozyDtype::F32, DType::F32)
+        );
+        if already_matches {
+            continue;
         }
-
-        let mut resolver = MemoryWeightResolver::new();
-        let mut target_dtypes = BTreeMap::new();
-        for (key, shape, dtype) in specs {
-            let enc = match dtype {
-                DType::Bf16 => WeightEncoding::Bf16,
-                DType::F32 => WeightEncoding::F32,
-                other => {
-                    return Err(Error::Config(format!(
-                        "BiRefNet unexpected weight dtype {other} for {key}"
-                    )));
-                }
-            };
-            resolver
-                .insert_shaped(WeightSlot::DEFAULT, &key, shape, enc)
-                .map_err(map_author_err)?;
-            target_dtypes.insert(key, dtype);
-        }
-
-        let source = Arc::new(CheckpointBiRefNetWeightSource {
-            checkpoint,
-            component: component.to_owned(),
-            key_prefix: key_prefix.to_owned(),
-            src_dtypes,
-            target_dtypes,
-        });
-        let mut backend = LiveExecBackend::new(Arc::clone(&engine));
-        backend.bind_weight_source(source);
-        Self::from_resolver_and_backend(config, resolver, backend, false)
-    }
-
-    /// Construct a [`BiRefNet`] from an explicit [`MemoryWeightResolver`] and [`LiveExecBackend`].
-    pub fn from_resolver_and_backend(
-        config: BiRefNetConfig,
-        resolver: MemoryWeightResolver,
-        backend: CudaExecBackend,
-        abs_var: bool,
-    ) -> Result<Self> {
-        config.validate()?;
-        let budget = hardware_budget_for_engine(backend.engine(), None);
-        let spec = RequestSpec::new(1, OperationId::new("birefnet", "remove_background"), budget);
-        let host = LocalComputeHost::new(spec, backend);
-        Ok(Self {
-            config,
-            resolver,
-            host,
-            cached_vram_cap: None,
-            abs_var,
-        })
-    }
-
-    /// Construct a deterministic synthetic [`BiRefNet`] on `engine` for fast offline tests.
-    pub fn synthetic(engine: Arc<Engine>, config: BiRefNetConfig, seed: u64) -> Result<Self> {
-        let specs = config.weight_specs()?;
-        let mut resolver = MemoryWeightResolver::new();
-        let mut backend = LiveExecBackend::new(engine);
-        for (idx, (key, shape, dtype)) in specs.into_iter().enumerate() {
-            let numel: usize = shape.iter().product();
-            let vals: Vec<f32> = if key.ends_with(".running_var") {
-                vec![1.0_f32; numel]
-            } else {
-                let s = seed.wrapping_mul(6364136223846793005).wrapping_add(idx as u64);
-                (0..numel)
-                    .map(|i| {
-                        let h = s.wrapping_add((i as u64).wrapping_mul(1442695040888963407));
-                        let bucket = ((h >> 16) % 97) as f32 - 48.0;
-                        bucket * 0.005
-                    })
-                    .collect()
-            };
-            match dtype {
-                DType::Bf16 => {
-                    resolver
-                        .insert_bf16(WeightSlot::DEFAULT, &key, shape)
-                        .map_err(map_author_err)?;
-                    backend.insert_weight_bf16(WeightSlot::DEFAULT, &key, &vals);
-                }
-                DType::F32 => {
-                    resolver
-                        .insert_f32(WeightSlot::DEFAULT, &key, shape)
-                        .map_err(map_author_err)?;
-                    backend.insert_weight_f32(WeightSlot::DEFAULT, &key, &vals);
-                }
-                other => {
-                    return Err(Error::Config(format!(
-                        "BiRefNet synthetic unsupported weight dtype {other}"
-                    )));
-                }
-            }
-        }
-        Self::from_resolver_and_backend(config, resolver, backend, true)
-    }
-
-    /// Register all eval weights onto a legacy [`WeightLoader`] (manifest/test compatibility)
-    /// and construct a synthetic `strassen::author` [`BiRefNet`].
-    pub fn from_loader(wl: &WeightLoader, config: BiRefNetConfig) -> Result<Self> {
-        let specs = config.weight_specs()?;
-        wl.pinned_group("birefnet", |g| {
-            for (key, shape, dtype) in &specs {
-                let _ = g.tensor_dtype(key, shape.as_slice(), *dtype)?;
-            }
-            Ok(())
+        let raw = checkpoint.read(component, full_key).map_err(|e| {
+            Error::Weights(format!("read birefnet weight {component}:{full_key}: {e}"))
         })?;
-        let seed = wl.synthetic_seed().unwrap_or(42);
-        let engine = Engine::cpu(wl.target_arch());
-        Self::synthetic(engine, config, seed)
-    }
-
-    #[inline]
-    pub fn resolver(&self) -> &MemoryWeightResolver {
-        &self.resolver
-    }
-
-    #[inline]
-    pub fn host(&self) -> &LocalComputeHost<CudaExecBackend> {
-        &self.host
-    }
-
-    #[inline]
-    pub fn backend(&self) -> &CudaExecBackend {
-        self.host.backend()
-    }
-
-    #[inline]
-    pub fn backend_mut(&mut self) -> &mut CudaExecBackend {
-        self.host.backend_mut()
-    }
-
-    /// Release ephemeral arena/staging buffers via `ExecBackend::drain_and_release_ephemeral`.
-    pub fn drain_ephemeral(&mut self) {
-        self.host.backend_mut().drain_and_release_ephemeral();
-    }
-
-    fn run_nchw_graph<F>(
-        &mut self,
-        nchw: &[f32],
-        h: usize,
-        w: usize,
-        out_dtype: DType,
-        vram_cap: Option<u64>,
-        forward: F,
-    ) -> Result<(Vec<f32>, ComputeOutcome)>
-    where
-        F: for<'p> FnOnce(&Net<'p>, Value<'p>) -> AuthorResult<Value<'p>>,
-    {
-        let c = self.config.in_channels;
-        if h == 0 || w == 0 || nchw.len() != c * h * w {
-            return Err(Error::Config(format!(
-                "BiRefNet invalid input shape [1, {c}, {h}, {w}] for len {}",
-                nchw.len()
-            )));
-        }
-        let in_desc = TensorDesc::new(vec![1, c, h, w], DType::Bf16, Layout::Nchw);
-        let in_bytes = encode_f32_slice(nchw, DType::Bf16).map_err(map_author_err)?;
-
-        let outcome = if vram_cap == self.cached_vram_cap {
-            let mut req = Request::new(&mut self.host);
-            req.compute(
-                &[("image", in_desc)],
-                &[in_bytes],
-                &self.resolver,
-                |net, ins| forward(net, ins[0]),
-            )
-            .map_err(map_author_err)?
-        } else {
-            let graph = Net::record(&[("image", in_desc)], &self.resolver, |net, ins| {
-                forward(net, ins[0])
-            })
-            .map_err(map_author_err)?;
-            let budget = hardware_budget_for_engine(self.host.backend().engine(), vram_cap);
-            let ladder = strassen::author::compile_plan_for(&graph, self.host.backend(), &budget)
-                .map_err(|e| Error::Runtime(e.to_string()))?;
-            let mut map = BTreeMap::new();
-            map.insert(graph.inputs[0], in_bytes);
-            let (exec, step_down) =
-                OomStepDownRunner::run(&graph, &ladder, self.host.backend_mut(), &map)
-                    .map_err(|e| Error::Runtime(e.to_string()))?;
-            ComputeOutcome {
-                exec,
-                step_down,
-                graph_fingerprint: graph.fingerprint,
-                cache_hit: false,
+        let vals = match src_dt {
+            CozyDtype::F32 => decode_f32_slice(&raw, DType::F32).map_err(map_author_err)?,
+            CozyDtype::BF16 => decode_f32_slice(&raw, DType::Bf16).map_err(map_author_err)?,
+            CozyDtype::F16 => decode_f32_slice(&raw, DType::Fp16).map_err(map_author_err)?,
+            other => {
+                return Err(Error::Config(format!(
+                    "unsupported BiRefNet weight dtype conversion for {full_key}: {other:?} -> {dst_dt}"
+                )));
             }
         };
-
-        let out_bytes = outcome
-            .exec
-            .outputs
-            .values()
-            .next()
-            .ok_or_else(|| Error::Runtime("BiRefNet graph returned no output".into()))?;
-        let vals = decode_f32_slice(out_bytes, out_dtype).map_err(map_author_err)?;
-        Ok((vals, outcome))
+        let (target_enc, converted) = match dst_dt {
+            DType::Bf16 => (
+                WeightEncoding::Bf16,
+                encode_f32_slice(&vals, DType::Bf16).map_err(map_author_err)?,
+            ),
+            DType::F32 => (
+                WeightEncoding::F32,
+                encode_f32_slice(&vals, DType::F32).map_err(map_author_err)?,
+            ),
+            other => {
+                return Err(Error::Config(format!(
+                    "unexpected BiRefNet target weight dtype {other} for {key}"
+                )));
+            }
+        };
+        store
+            .insert_bytes(slot, key, shape, target_enc, converted)
+            .map_err(map_author_err)?;
     }
 
-    /// Run full BiRefNet forward pass returning raw mask logits `[H * W]` (`DType::Bf16` decoded).
-    pub fn forward_logits_nchw(
-        &mut self,
-        nchw: &[f32],
-        h: usize,
-        w: usize,
-        vram_cap: Option<u64>,
-    ) -> Result<(Vec<f32>, ComputeOutcome)> {
-        let cfg = self.config.clone();
-        let abs_var = self.abs_var;
-        self.run_nchw_graph(nchw, h, w, DType::Bf16, vram_cap, move |net, x| {
-            birefnet_logits_forward(net, x, &cfg, abs_var)
-        })
-    }
+    Ok(())
+}
 
-    /// Run full BiRefNet forward pass returning `sigmoid(logits)` alpha probabilities `[H * W]`
-    /// in `[0, 1]` (`DType::F32`) plus execution/cache/step-down telemetry.
-    pub fn forward_alpha_nchw(
-        &mut self,
-        nchw: &[f32],
-        h: usize,
-        w: usize,
-        vram_cap: Option<u64>,
-    ) -> Result<(Vec<f32>, ComputeOutcome)> {
-        let cfg = self.config.clone();
-        let abs_var = self.abs_var;
-        self.run_nchw_graph(nchw, h, w, DType::F32, vram_cap, move |net, x| {
-            birefnet_alpha_forward(net, x, &cfg, abs_var)
-        })
+/// Populate deterministic synthetic BiRefNet weights into `store` under `slot` for fast offline
+/// CPU unit tests and opt-in CUDA parity controls.
+pub fn populate_synthetic_birefnet_weights(
+    store: &CheckpointWeightStore,
+    slot: &str,
+    cfg: &BiRefNetConfig,
+    seed: u64,
+) -> Result<()> {
+    let specs = cfg.weight_specs()?;
+    for (idx, (key, shape, dtype)) in specs.into_iter().enumerate() {
+        let numel: usize = shape.iter().product();
+        let vals: Vec<f32> = if key.ends_with(".running_var") {
+            vec![1.0_f32; numel]
+        } else {
+            let s = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(idx as u64);
+            (0..numel)
+                .map(|i| {
+                    let h = s.wrapping_add((i as u64).wrapping_mul(1442695040888963407));
+                    let bucket = ((h >> 16) % 97) as f32 - 48.0;
+                    bucket * 0.005
+                })
+                .collect()
+        };
+        match dtype {
+            DType::Bf16 => {
+                store
+                    .insert_bf16(slot, &key, shape, &vals)
+                    .map_err(map_author_err)?;
+            }
+            DType::F32 => {
+                store
+                    .insert_f32(slot, &key, shape, &vals)
+                    .map_err(map_author_err)?;
+            }
+            other => {
+                return Err(Error::Config(format!(
+                    "BiRefNet synthetic unsupported weight dtype {other}"
+                )));
+            }
+        }
     }
-
-    /// Predict only the resized [`AlphaMatte`] for `image` without eagerly materializing both
-    /// `rgba_cutout` and `white_composite`.
-    pub fn predict_alpha(
-        &mut self,
-        image: &RgbImage,
-        vram_cap: Option<u64>,
-    ) -> Result<AlphaMatte> {
-        predict_alpha(self, image, vram_cap)
-    }
-
-    /// Run the full `remove_background` pipeline on an [`RgbImage`].
-    pub fn remove_background(
-        &mut self,
-        image: &RgbImage,
-        vram_cap: Option<u64>,
-    ) -> Result<BackgroundRemovalOutput> {
-        remove_background(self, image, vram_cap)
-    }
+    Ok(())
 }
 
 // ============================================================================
@@ -1186,7 +1005,7 @@ impl std::ops::DerefMut for AlphaMatte {
     }
 }
 
-/// Complete output of [`remove_background`] / [`remove_background_with_fn`].
+/// Complete output of [`remove_background_with_fn`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct BackgroundRemovalOutput {
     pub alpha: AlphaMatte,
@@ -1225,7 +1044,7 @@ pub fn resize_bilinear_rgb8(image: &RgbImage, out_w: usize, out_h: usize) -> Res
 }
 
 /// Resize an [`RgbImage`] to `(input_size, input_size)`, scale to `[0, 1]`, and ImageNet-normalize
-/// into NCHW `[1, 3, input_size, input_size]` `f32` (`packages/birefnet/birefnet/model.py`).
+/// into NCHW `[1, 3, input_size, input_size]` `f32` (matching upstream `ZhengPeng7/BiRefNet`).
 pub fn preprocess_rgb_imagenet(
     image: &RgbImage,
     input_size: usize,
@@ -1293,19 +1112,6 @@ pub fn predict_alpha_with_fn(
     AlphaMatte::from_f32(image.width, image.height, resized_alpha)
 }
 
-/// Predict only the resized [`AlphaMatte`] running [`BiRefNet`] through `strassen::author`.
-pub fn predict_alpha(
-    model: &mut BiRefNet,
-    image: &RgbImage,
-    vram_cap: Option<u64>,
-) -> Result<AlphaMatte> {
-    let cfg = model.config.clone();
-    predict_alpha_with_fn(image, &cfg, |nchw, s| {
-        let (alpha, _outcome) = model.forward_alpha_nchw(nchw, s, s, vram_cap)?;
-        Ok(alpha)
-    })
-}
-
 /// End-to-end background removal pipeline parameterized by an alpha-prediction callback.
 pub fn remove_background_with_fn(
     image: &RgbImage,
@@ -1319,18 +1125,5 @@ pub fn remove_background_with_fn(
         alpha,
         rgba_cutout,
         white_composite,
-    })
-}
-
-/// High-level `remove_background` pipeline running [`BiRefNet`] through `strassen::author`.
-pub fn remove_background(
-    model: &mut BiRefNet,
-    image: &RgbImage,
-    vram_cap: Option<u64>,
-) -> Result<BackgroundRemovalOutput> {
-    let cfg = model.config.clone();
-    remove_background_with_fn(image, &cfg, |nchw, s| {
-        let (alpha, _outcome) = model.forward_alpha_nchw(nchw, s, s, vram_cap)?;
-        Ok(alpha)
     })
 }

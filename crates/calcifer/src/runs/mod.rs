@@ -2586,10 +2586,10 @@ mod tests {
         );
         let api = crate::api::Api::new(calcifer.clone(), machines.clone(), "unmigrated-refusal-test");
 
-        // Unmigrated Strassen models (e.g. `birefnet/remove_background`, `sdxl/image`, `flux-2/image`)
+        // Unmigrated Strassen models (e.g. `ltx-2.5/generate`, `sdxl/image`, `flux-2/image`)
         // refuse upfront during BOTH quoting (`POST /v1/run-quotes`) and submission (`POST /v1/runs`)
         // BEFORE renting a GPU or downloading weights (cr-446 / #5423 / GEMINI-NEXT-11).
-        for target in ["birefnet/remove_background", "sdxl/image", "flux-2/image"] {
+        for target in ["ltx-2.5/generate", "sdxl/image", "flux-2/image"] {
             let ask = RunRequest {
                 target: target.into(),
                 on: vec![On::New(None)],
