@@ -19,7 +19,7 @@ use cozy_eval::metrics::ssim::{
     CopyPasteConfig, CopyPasteReport, compute_copy_paste_report, compute_image_signal_stats,
 };
 use cozy_eval::metrics::video::{
-    DEFAULT_VIDEO_KEYFRAMES, VideoEvalConfig, compute_video_face_id_report_multi_ref,
+    DEFAULT_VIDEO_KEYFRAMES, VIDEO_IDENTITY_PROTOCOL_FRAMES, VideoEvalConfig, compute_video_face_id_report_multi_ref,
     evaluate_video_file, paired_video_psnr, save_filmstrip_png,
 };
 use cozy_eval::metrics::vlm_judge::{VieScoreJudge, VlmBatchItem, VlmBatchMedia, VlmJudgeBackend};
@@ -87,9 +87,9 @@ pub(crate) struct ScoreArgs {
     /// Directory containing `yunet*.safetensors` and `arcface*.safetensors` for auto-discovery.
     #[arg(long)]
     face_id_dir: Option<PathBuf>,
-    /// Number of evenly spaced keyframes sampled per video clip (1..=32).
-    #[arg(long, default_value_t = DEFAULT_VIDEO_KEYFRAMES)]
-    video_keyframes: usize,
+    /// Evenly spaced frames per clip (1..=32). Defaults to 16 with native FaceID and 8 otherwise.
+    #[arg(long)]
+    video_keyframes: Option<usize>,
     /// Optional path to a `NullControlReport` JSON file to apply to the release gate.
     #[arg(long)]
     null_control: Option<PathBuf>,
@@ -441,7 +441,11 @@ impl ScoreArgs {
         let registry = MetricRegistry::with_builtin_cpu_metrics();
         let cp_cfg = CopyPasteConfig::default();
         let video_cfg = VideoEvalConfig {
-            keyframe_count: self.video_keyframes.clamp(1, 32),
+            keyframe_count: self.video_keyframes.unwrap_or(if face_scorer.is_some() {
+                VIDEO_IDENTITY_PROTOCOL_FRAMES
+            } else {
+                DEFAULT_VIDEO_KEYFRAMES
+            }).clamp(1, 32),
             ..VideoEvalConfig::default()
         };
         let thresholds = GateThresholds::default();
@@ -573,18 +577,19 @@ impl ScoreArgs {
                                         &ref_imgs,
                                         scorer,
                                     );
-                                    vmetrics.face_id_consistency =
-                                        vf_report.coverage_weighted_similarity;
-                                    vmetrics.face_detection_coverage =
-                                        Some(vf_report.face_detection_coverage);
-                                    vmetrics.face_missed_frames =
-                                        Some(vf_report.missed_face_frames);
-                                    vmetrics.face_extra_frames = Some(vf_report.extra_face_frames);
-                                    if !ref_imgs.is_empty()
-                                        && let Some(first) = keyframes.first()
-                                    {
-                                        row.face_id =
-                                            Some(scorer.score_multi_ref(&ref_imgs, first));
+                                    if let Some(error) = vf_report.error {
+                                        row.protocol_errors.insert("face_id".into(), error);
+                                    } else {
+                                        vmetrics.face_detection_coverage =
+                                            Some(vf_report.face_detection_coverage);
+                                        vmetrics.face_missed_frames = Some(vf_report.missed_face_frames);
+                                        vmetrics.face_extra_frames = Some(vf_report.extra_face_frames);
+                                        if ref_imgs.is_empty() {
+                                            vmetrics.face_id_consistency =
+                                                vf_report.coverage_weighted_similarity;
+                                        } else {
+                                            row.face_id = vf_report.target;
+                                        }
                                     }
                                 }
                                 if !ref_imgs.is_empty()
@@ -868,7 +873,7 @@ impl ScoreArgs {
             protocol.vlm_preset = parsed_vlm_preset.as_str().to_owned();
         }
         protocol.face_id_backend = if face_scorer.is_some() {
-            "native-strassen-yunet-arcface-coverage-v2".to_owned()
+            format!("native-strassen-yunet-arcface-coverage-v3-{}f", video_cfg.keyframe_count)
         } else {
             "disabled".to_owned()
         };

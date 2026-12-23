@@ -42,7 +42,7 @@ use crate::metrics::ssim::{
 };
 use crate::metrics::video::{
     VIDEO_IDENTITY_PROTOCOL_FRAMES, VideoEvalConfig, VideoExtractionOutcome,
-    compute_video_face_id_report_multi_ref, extract_video_data,
+    compute_video_face_id_report_multi_ref, compute_video_motion_amplitude, extract_video_data,
 };
 use crate::metrics::vlm_judge::{VieScoreJudge, VlmBatchItem, VlmBatchMedia, VlmJudgeBackend};
 use crate::protocols::{grade_ocr_item, score_ocr_targets};
@@ -99,7 +99,7 @@ impl BenchScorers {
                 j.backend_name(), j.preset().as_str(), j.max_side(), j.max_tokens(),
                 j.supports_native_video(),
             )),
-            "face": self.face_id.is_some(),
+            "face": self.face_id.as_ref().map(|_| "reference-coverage-v3"),
             "clip": self.clip.as_ref().map(|c| c.backend_label()),
             "dino": self.dinov2.as_ref().map(|c| c.backend_label()),
             "inputs": self.native_inputs,
@@ -265,7 +265,7 @@ pub fn score_record_if_needed(
             && (!expect_ocr || (s.ocr_exact.is_some() && s.ocr_fuzzy.is_some()))
             && (!is_human_case
                 || scorers.face_id.is_none()
-                || (!is_video && !has_refs)
+                || !has_refs
                 || s.face_id.is_some()
                 || s.face_detection_coverage.is_some()
                 || s.failure_flags.iter().any(|f| f == "missing_face"))
@@ -323,17 +323,31 @@ pub fn score_record_if_needed(
             if let Ok(VideoExtractionOutcome::Extracted(vdata)) =
                 extract_video_data(&blob_path, &vcfg)
             {
-                let vf = compute_video_face_id_report_multi_ref(&vdata.keyframes, &ref_imgs, face);
-                score.face_id = vf.coverage_weighted_similarity;
-                score.face_detection_coverage = Some(vf.face_detection_coverage);
-                score.video_motion_amplitude = Some(vf.motion_amplitude);
-                if vf.is_static_video {
+                let (motion, is_static) = if ref_imgs.is_empty() {
+                    // Frame-zero consistency is not reference identity.
+                    let motion = compute_video_motion_amplitude(&vdata.keyframes)?;
+                    (motion.motion_amplitude, motion.is_static_video)
+                } else {
+                    let vf = compute_video_face_id_report_multi_ref(&vdata.keyframes, &ref_imgs, face);
+                    if let Some(reason) = vf.error {
+                        return Err(EvalError::Metric(format!("{}: {reason}", rec.cache_key)));
+                    }
+                    let target = vf.target.ok_or_else(|| {
+                        EvalError::Metric(format!("{}: missing reference FaceID", rec.cache_key))
+                    })?;
+                    score.face_id = target.similarity;
+                    if target.status == crate::metrics::face_id::FaceIdStatus::MissingFaceInOutput {
+                        score.failure_flags.push("missing_face".into());
+                    }
+                    score.face_detection_coverage = Some(vf.face_detection_coverage);
+                    if vf.sampled_frames > 0 && vf.face_detection_coverage < 0.5 {
+                        score.failure_flags.push("low_face_detection_coverage".to_owned());
+                    }
+                    (vf.motion_amplitude, vf.is_static_video)
+                };
+                score.video_motion_amplitude = Some(motion);
+                if is_static {
                     score.failure_flags.push("static_video".to_owned());
-                }
-                if vf.sampled_frames > 0 && vf.face_detection_coverage < 0.5 {
-                    score
-                        .failure_flags
-                        .push("low_face_detection_coverage".to_owned());
                 }
             }
         }
