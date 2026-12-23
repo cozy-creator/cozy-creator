@@ -7,13 +7,17 @@
 //! the model's declared official upsampler slot, validates the output invariants, and caches
 //! results by `(model_target, enhancer_mode, canonical_prompt, ordered_media_digests, guide_sha256)`.
 
-use std::fmt;
+use std::{collections::HashSet, fmt};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 
-use crate::{builtins, interface::Interface, think::strip_think_blocks};
+use crate::{
+    builtins,
+    interface::Interface,
+    think::{has_unclosed_think_block, strip_think_blocks},
+};
 
 /// Global prompt enhancement mode (`calcifer.prompt_enhancer`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -210,6 +214,8 @@ pub fn resolve_prompt_guide(package: &str, interface: Option<&Interface>) -> Opt
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ValidationError {
     Empty,
+    UnclosedThink,
+    LeakedReasoning(&'static str),
     ChatbotChatter(&'static str),
     MissingMediaLabel(String),
 }
@@ -218,6 +224,10 @@ impl fmt::Display for ValidationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Empty => f.write_str("enhancer returned empty output"),
+            Self::UnclosedThink => f.write_str("enhancer returned an unclosed <think> block"),
+            Self::LeakedReasoning(marker) => {
+                write!(f, "enhancer leaked chain-of-thought reasoning ({marker:?})")
+            }
             Self::ChatbotChatter(phrase) => {
                 write!(f, "enhancer returned chatbot/refusal chatter ({phrase:?})")
             }
@@ -280,14 +290,42 @@ const CHATTER_SUBSTRINGS: &[&str] = &[
     "i can't comply with",
 ];
 
-/// Strip `<think>...</think>` reasoning blocks, reject empty output and chatbot refusal/chatter,
-/// and verify every referenced media label from `canonical` survived cleanly.
+/// Leading chain-of-thought / scratchpad meta-analysis preambles (caught on `qwen2_e5_outpaint`).
+const COT_PREFIXES: &[&str] = &[
+    "let me carefully", "let me analyze", "let me examine", "let me inspect",
+    "let me break down", "let me think", "let's analyze", "let's carefully",
+    "let's examine", "let's break down", "first, let's", "first, let me",
+    "thinking process:", "thought process:", "edge scan:", "user instruction:",
+    "now let me compose", "let me draft:",
+];
+
+/// Line-leading scratchpad section headers that never belong in a final generative prompt.
+const COT_LINE_PREFIXES: &[&str] = &[
+    "edge scan:", "user instruction:", "thinking process:", "thought process:",
+    "now let me compose", "let me draft:",
+];
+
+/// Anywhere-in-output meta-analysis phrases that indicate leaked scratchpad monologue.
+const COT_SUBSTRINGS: &[&str] = &["let me carefully analyze", "now let me compose the rewritten"];
+
+/// Strip closed `<think>...</think>` reasoning blocks, reject unclosed reasoning blocks, empty
+/// output, leaked chain-of-thought scratchpads, and chatbot refusal/chatter, deduplicate exact
+/// repeated paragraphs, and verify every referenced media label from `canonical` survived cleanly.
 pub fn validate_enhanced_output(
     canonical: &CanonicalPrompt,
     raw: &str,
 ) -> Result<String, ValidationError> {
+    if has_unclosed_think_block(raw) {
+        return Err(ValidationError::UnclosedThink);
+    }
     let stripped = strip_think_blocks(raw);
-    let cleaned = unwrap_single_fence(stripped.trim()).trim();
+    let unwrapped = unwrap_single_fence(stripped.trim()).trim();
+    if unwrapped.is_empty() {
+        return Err(ValidationError::Empty);
+    }
+
+    let deduped = deduplicate_paragraphs(unwrapped);
+    let cleaned = strip_inline_exact_duplicate(&deduped).trim();
     if cleaned.is_empty() {
         return Err(ValidationError::Empty);
     }
@@ -301,6 +339,24 @@ pub fn validate_enhanced_output(
     for &phrase in CHATTER_SUBSTRINGS {
         if lower.contains(phrase) {
             return Err(ValidationError::ChatbotChatter(phrase));
+        }
+    }
+    for &prefix in COT_PREFIXES {
+        if lower.starts_with(prefix) {
+            return Err(ValidationError::LeakedReasoning(prefix));
+        }
+    }
+    for &phrase in COT_SUBSTRINGS {
+        if lower.contains(phrase) {
+            return Err(ValidationError::LeakedReasoning(phrase));
+        }
+    }
+    for line in lower.lines() {
+        let trimmed_line = line.trim();
+        for &marker in COT_LINE_PREFIXES {
+            if trimmed_line.starts_with(marker) {
+                return Err(ValidationError::LeakedReasoning(marker));
+            }
         }
     }
 
@@ -319,6 +375,91 @@ pub fn validate_enhanced_output(
     }
 
     Ok(cleaned.to_owned())
+}
+
+fn normalize_paragraph_key(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for word in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+/// Drops verbatim duplicated paragraphs or substantial lines (`>= 24` normalized bytes) whether
+/// separated by blank lines (`\n\n`) or a single newline (`\n`, caught live on `klein_e5_outpaint`).
+fn deduplicate_paragraphs(text: &str) -> String {
+    const MIN_DUP_LEN: usize = 24;
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out_blocks: Vec<String> = Vec::new();
+    let mut current_block: Vec<&str> = Vec::new();
+    let mut dropped_any = false;
+
+    let flush_block = |block: &mut Vec<&str>,
+                       seen: &mut HashSet<String>,
+                       out_blocks: &mut Vec<String>,
+                       dropped_any: &mut bool| {
+        if block.is_empty() {
+            return;
+        }
+        let mut kept_lines: Vec<&str> = Vec::with_capacity(block.len());
+        for line in block.drain(..) {
+            let norm = normalize_paragraph_key(line);
+            if norm.len() >= MIN_DUP_LEN && !seen.insert(norm) {
+                *dropped_any = true;
+                continue;
+            }
+            kept_lines.push(line);
+        }
+        if kept_lines.is_empty() {
+            return;
+        }
+        let joined = kept_lines.join("\n");
+        if kept_lines.len() > 1 {
+            let block_norm = normalize_paragraph_key(&joined);
+            if block_norm.len() >= MIN_DUP_LEN && !seen.insert(block_norm) {
+                *dropped_any = true;
+                return;
+            }
+        }
+        out_blocks.push(joined);
+    };
+
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            flush_block(&mut current_block, &mut seen, &mut out_blocks, &mut dropped_any);
+        } else {
+            current_block.push(line.trim_end());
+        }
+    }
+    flush_block(&mut current_block, &mut seen, &mut out_blocks, &mut dropped_any);
+
+    if !dropped_any {
+        return text.to_owned();
+    }
+    out_blocks.join("\n\n")
+}
+
+/// Trims an exact inline 2× repetition separated only by whitespace (`"<para> <para>"`).
+fn strip_inline_exact_duplicate(text: &str) -> &str {
+    let trimmed = text.trim();
+    if trimmed.len() < 48 || trimmed.contains('\n') {
+        return trimmed;
+    }
+    let mid = trimmed.len() / 2;
+    for (idx, ch) in trimmed.char_indices() {
+        if !ch.is_whitespace() || idx < 24 || idx.abs_diff(mid) > 8 {
+            continue;
+        }
+        let left = trimmed[..idx].trim();
+        let right = trimmed[idx..].trim();
+        if left.len() >= 24 && left == right {
+            return left;
+        }
+    }
+    trimmed
 }
 
 fn unwrap_single_fence(text: &str) -> &str {
@@ -679,5 +820,44 @@ mod tests {
             resolve_prompt_guide("minimax-h3-image", Some(&override_iface)).as_deref(),
             Some("# TensorHub Override Guide")
         );
+    }
+
+    fn single_edit(prompt: &str, label: &str) -> CanonicalPrompt {
+        CanonicalPrompt {
+            prompt: prompt.into(),
+            media: vec![CanonicalMedia {
+                slot: 1, role: "edit".into(), kind: "image".into(),
+                label: label.into(), asset: "sha256:1111".into(), description: None,
+            }],
+            negative_prompt: None,
+            aspect_ratio: None,
+        }
+    }
+
+    #[test]
+    fn validator_rejects_unclosed_think_and_leaked_cot_monologues() {
+        let canonical = single_edit("Extend the sides of <image1> naturally to show more trees.", "<image1>");
+        assert_eq!(validate_enhanced_output(&canonical, "<think>Still analyzing <image1>"), Err(ValidationError::UnclosedThink));
+        assert_eq!(validate_enhanced_output(&canonical, "Extend <image1>. <think>reconsider"), Err(ValidationError::UnclosedThink));
+
+        // Real-GPU `qwen2_e5_outpaint` leaked scratchpad pattern + CoT preambles.
+        let leaked_cot = "Let me carefully analyze the input image.\n\nEdge scan:\n- Left edge: wooden slats.\n\nUser instruction: \"Extend <image1>\"";
+        assert!(matches!(validate_enhanced_output(&canonical, leaked_cot), Err(ValidationError::LeakedReasoning(_))));
+        assert!(matches!(validate_enhanced_output(&canonical, "Thinking Process:\n1. Inspect <image1>."), Err(ValidationError::LeakedReasoning("thinking process:"))));
+        assert!(matches!(validate_enhanced_output(&canonical, "First, let's inspect <image1>."), Err(ValidationError::LeakedReasoning("first, let's"))));
+        assert!(matches!(validate_enhanced_output(&canonical, "Scene in <image1>.\n\nEdge scan:\n- Left: trees."), Err(ValidationError::LeakedReasoning("edge scan:"))));
+    }
+
+    #[test]
+    fn validator_deduplicates_verbatim_repeated_paragraphs_without_touching_clean_sections() {
+        let canonical = single_edit("Extend image 1 naturally to show more trees.", "image 1");
+        let para = "Extend image 1 beyond its left and right edges, continuing the scene naturally with more trees and path. Keep the original frame unchanged.";
+        assert_eq!(validate_enhanced_output(&canonical, &format!("{para}\n{para}")).unwrap(), para);
+        assert_eq!(validate_enhanced_output(&canonical, &format!("{para}\n\n{para}")).unwrap(), para);
+        assert_eq!(validate_enhanced_output(&canonical, &format!("{para} {para}")).unwrap(), para);
+
+        let t2va = CanonicalPrompt { prompt: "A street musician plays guitar.".into(), media: Vec::new(), negative_prompt: None, aspect_ratio: Some("16:9".into()) };
+        let video = "integrated_multimodal_description: [Shot 1] Wide shot of a narrow cobblestone alley at night.\n\noverall_soundscape: Steady rain and acoustic guitar.\n\nnon_diegetic_music: N/A";
+        assert_eq!(validate_enhanced_output(&t2va, video).unwrap(), video);
     }
 }

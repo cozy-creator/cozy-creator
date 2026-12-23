@@ -22,7 +22,7 @@ use ::api::{
         validate_enhanced_output,
     },
     error::{Error, Kind},
-    interface::{Callable, Interface, Type},
+    interface::{Callable, Interface, Slot, Type},
     machine::RequestPriority,
     package_manifest::{NativeOutputUnwrapConfig, NativeRewriterConfig, NativeUserFormatConfig},
 };
@@ -45,10 +45,10 @@ const MAX_CACHE_ENTRIES: usize = 256;
 const ENHANCE_IMAGE_MAX_EDGE: u32 = 1024;
 
 const DEFAULT_FALLBACK_GUIDE: &str = "\
-You format user prompts for generative image and video models.\n\
-Given a JSON request with `prompt` and optional ordered `media` slots (plus attached images in slot order 1..N),\n\
-express strictly what the user asked for in clear, direct visual prose without inventing unrequested details, styles, props, or extra constraints (unless the user explicitly asks for creative expansion).\n\
-Preserve every referenced media label from `media[].label` verbatim without dropping any attached media.\n\
+You write and format prompts for generative image and video models.\n\
+Given a JSON request with `prompt` and optional ordered `media` slots (plus attached images in slot order 1..N):\n\
+- When `media` is empty (text-to-image / text-to-video): if the user's draft is brief, expand concrete, visually helpful details (framing, lighting, atmosphere, textures, and natural environment) that fulfill the user's premise, while strictly preserving any explicit medium/style, restraint words (`minimalist`, `empty`, `clean`), and exact quoted text (never drifting stylized art into photorealism or adding clutter to minimalist scenes).\n\
+- When `media` is non-empty (image editing / multi-reference): stay strictly grounded in what is visible in the attached media plus only the changes the user requested, preserving every `media[].label` verbatim without dropping any attached media or inventing unrequested props, outfits, or text.\n\
 Output ONLY the final prompt text with no headings, markdown fences, or commentary.";
 
 /// Successful enhanced prompt result with provenance metadata.
@@ -389,7 +389,11 @@ impl EnhancerService {
                     checkpoint,
                     req.force,
                     req.hard_fail,
-                    || async move { vlm::complete_chat(&backend, chat_req).await },
+                    || async move {
+                        let done = vlm::complete_chat_detailed(&backend, chat_req).await?;
+                        check_completion_not_truncated(&done)?;
+                        Ok(done.raw_text)
+                    },
                 )
                 .await
             }
@@ -410,7 +414,13 @@ impl EnhancerService {
                 };
 
                 let has_images = !images.is_empty();
-                let Some(checkpoint) = resolve_official_checkpoint(&cfg, req.callable, req.made, has_images) else {
+                let Some(checkpoint) = resolve_official_checkpoint(
+                    req.package,
+                    &cfg,
+                    req.callable,
+                    req.made,
+                    has_images,
+                ) else {
                     let msg = format!(
                         "Official prompt enhancer slot is unavailable for {}/{}; using raw prompt.",
                         req.package, req.entrypoint
@@ -488,8 +498,16 @@ impl EnhancerService {
                     req.force,
                     req.hard_fail,
                     || async move {
-                        let raw = vlm::complete_chat(&backend, chat_req).await?;
-                        Ok(unwrap_native_output(&unwrap_cfg, &raw))
+                        let done = vlm::complete_chat_detailed(&backend, chat_req).await?;
+                        check_completion_not_truncated(&done)?;
+                        if ::api::think::has_unclosed_think_block(&done.raw_text) {
+                            return Err(Error::new(
+                                Kind::Unavailable,
+                                "enhance_invalid",
+                                "enhancer returned an unclosed <think> block",
+                            ));
+                        }
+                        Ok(unwrap_native_output(&unwrap_cfg, &done.raw_text))
                     },
                 )
                 .await
@@ -665,23 +683,88 @@ fn slot_override_ref(made: &Map<String, Value>, slot_leaf: &str) -> Option<Strin
     None
 }
 
+fn check_completion_not_truncated(completion: &vlm::ChatCompletion) -> Result<(), Error> {
+    if let Some(reason) = completion.finish_reason.as_deref()
+        && (reason.eq_ignore_ascii_case("length") || reason.eq_ignore_ascii_case("capacity"))
+    {
+        return Err(Error::new(
+            Kind::Unavailable,
+            "enhance_truncated",
+            format!("enhancer hit token limit (finish_reason={reason})"),
+        ));
+    }
+    Ok(())
+}
+
+fn append_slot_components(
+    pkg: &str,
+    slot: Option<&Slot>,
+    slot_leaf: &str,
+    checkpoint: String,
+) -> String {
+    if !::api::model_ref::components(&checkpoint).1.is_empty() {
+        return checkpoint;
+    }
+    let mut components: Vec<String> = slot
+        .map(|s| {
+            s.components
+                .iter()
+                .map(|c| c.trim().to_owned())
+                .filter(|c| !c.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if components.is_empty()
+        && let Some(bp) = ::api::builtins::find(pkg)
+    {
+        for call in bp.interface().callables {
+            if let Some(builtin_slot) = call.models.iter().find(|s| {
+                ::api::model_ref::slot_leaf(&s.param).eq_ignore_ascii_case(slot_leaf)
+                    || ::api::model_ref::slot_leaf(&s.path).eq_ignore_ascii_case(slot_leaf)
+            }) && !builtin_slot.components.is_empty()
+            {
+                components = builtin_slot
+                    .components
+                    .iter()
+                    .map(|c| c.trim().to_owned())
+                    .filter(|c| !c.is_empty())
+                    .collect();
+                break;
+            }
+        }
+    }
+    if components.is_empty() || (components.len() == 1 && components[0] == "model") {
+        return checkpoint;
+    }
+    format!("{checkpoint}:{}", components.join(","))
+}
+
 fn resolve_official_checkpoint(
+    pkg: &str,
     cfg: &NativeRewriterConfig,
     callable: &Callable,
     made: &Map<String, Value>,
     has_images: bool,
 ) -> Option<String> {
     for want in cfg.slots_for(has_images) {
+        let slot = callable.models.iter().find(|s| {
+            ::api::model_ref::slot_leaf(&s.param).eq_ignore_ascii_case(want)
+                || ::api::model_ref::slot_leaf(&s.path).eq_ignore_ascii_case(want)
+        });
         if let Some(overridden) = slot_override_ref(made, want) {
-            return Some(overridden);
+            return Some(append_slot_components(pkg, slot, want, overridden));
         }
-        if let Some(slot) = callable
-            .models
-            .iter()
-            .find(|s| ::api::model_ref::slot_leaf(&s.param).eq_ignore_ascii_case(want))
-            && let Some(default_ref) = slot.default.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        if let Some(default_ref) = slot
+            .and_then(|s| s.default.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
-            return Some(default_ref.to_owned());
+            return Some(append_slot_components(
+                pkg,
+                slot,
+                want,
+                default_ref.to_owned(),
+            ));
         }
     }
     None
@@ -1132,5 +1215,79 @@ mod tests {
             ),
             "final"
         );
+    }
+
+    #[test]
+    fn resolve_official_checkpoint_appends_ph3_prompt_upsampler_component() {
+        let resolve = |pkg: &str, ep: &str, made: &Map<String, Value>, has_images: bool| {
+            let iface = ::api::builtins::find(pkg).expect("builtin").interface();
+            let call = iface.callables.iter().find(|c| c.name == ep).expect("callable");
+            let cfg = ::api::calcifer::tool::resolve_native_rewriter_config(pkg, Some(&iface), ep)
+                .expect("native rewriter config");
+            resolve_official_checkpoint(pkg, &cfg, call, made, has_images)
+        };
+        let empty = Map::new();
+
+        for has_images in [false, true] {
+            let ckpt = resolve("p-h3-image", "generate", &empty, has_images).expect("ph3 ckpt");
+            assert_eq!(ckpt, "prunaai/p-h3-image@0.2.1:prompt_upsampler");
+            let wired = ::api::choices::wire(&[::api::choices::Choice {
+                slot: "model".into(), reference: Some(ckpt), adapters: Vec::new(),
+            }])
+            .expect("wire ph3 upsampler ref");
+            assert_eq!((wired[0].model.as_str(), wired[0].release.as_str()), ("prunaai/p-h3-image", "0.2.1"));
+            assert_eq!(wired[0].components, vec!["prompt_upsampler".to_owned()]);
+        }
+
+        // Unqualified override inherits `:prompt_upsampler`; already-qualified override is kept as-is.
+        let mut unqualified = Map::new();
+        unqualified.insert("models".into(), serde_json::json!({"expander": "prunaai/p-h3-image@0.2.2"}));
+        assert_eq!(resolve("p-h3-image", "generate", &unqualified, false).as_deref(), Some("prunaai/p-h3-image@0.2.2:prompt_upsampler"));
+        let mut qualified = Map::new();
+        qualified.insert("models".into(), serde_json::json!({"expander": "prunaai/p-h3-image@0.2.2:prompt_upsampler"}));
+        assert_eq!(resolve("p-h3-image", "generate", &qualified, false).as_deref(), Some("prunaai/p-h3-image@0.2.2:prompt_upsampler"));
+
+        // Standalone upsampler checkpoints (`components: ["model"]`) stay unqualified.
+        assert_eq!(
+            resolve("flux.3-klein", "image", &empty, false).as_deref(),
+            Some("black-forest-labs/flux-3-klein-upsampler@0.2.0")
+        );
+    }
+
+    #[tokio::test]
+    async fn truncated_length_completion_is_rejected_and_falls_back_softly() {
+        let svc = EnhancerService::default();
+        let canonical = sample_canonical();
+        let key = canonical.cache_key("minimax-h3-image/generate", EnhancerMode::Qwen4, "g");
+
+        // Reproduces `mmh3i_e3_same_person`: labels survived, but `finish_reason == "length"` truncated mid-sentence.
+        let truncated = vlm::ChatCompletion {
+            raw_text: "Edit <Picture 1> with <Picture 2> and <Picture 3>. The target".into(),
+            finish_reason: Some("length".into()),
+        };
+        assert!(check_completion_not_truncated(&truncated).is_err());
+
+        let skipped = svc
+            .enhance_with(key.clone(), &canonical, EnhancerMode::Qwen4, "Qwen-4".into(), "ckpt".into(), false, false, || async move {
+                check_completion_not_truncated(&truncated)?;
+                Ok(truncated.raw_text)
+            })
+            .await
+            .expect("truncated completion must fall back softly");
+        assert!(matches!(skipped, EnhanceOutcome::Skipped { ref note } if note.contains("finish_reason=length")));
+
+        let complete = vlm::ChatCompletion {
+            raw_text: "Edit <Picture 1> with <Picture 2> and <Picture 3> in warm afternoon light.".into(),
+            finish_reason: Some("stop".into()),
+        };
+        assert!(check_completion_not_truncated(&complete).is_ok());
+        let ok = svc
+            .enhance_with(key, &canonical, EnhancerMode::Qwen4, "Qwen-4".into(), "ckpt".into(), false, false, || async move {
+                check_completion_not_truncated(&complete)?;
+                Ok(complete.raw_text)
+            })
+            .await
+            .unwrap();
+        assert!(matches!(ok, EnhanceOutcome::Enhanced(_)));
     }
 }
