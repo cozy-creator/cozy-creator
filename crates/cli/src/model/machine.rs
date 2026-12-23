@@ -7,7 +7,7 @@ use std::process::ExitCode;
 
 use api::calcifer::{Kind as RunKind, MachineModels, Run, Status};
 use api::error::Error;
-use api::calcifer::hub::{Displayed, ModelDownload, ModelUpload, RecordedCheckpoint, job};
+use api::calcifer::hub::{Displayed, ModelDownload, ModelUpload, QuantizeLane, RecordedCheckpoint, job};
 
 use super::{Download, Upload};
 use crate::Context;
@@ -262,7 +262,7 @@ pub(crate) async fn upload(ctx: &Context, args: Upload, noun: &str) -> Result<Ex
         for lane in &args.quantize {
             let recovery = || recovery_publish_cmd(noun, &uploaded_model, args.publish.as_deref(), &checkpoints);
             let (code, written, ran_on) =
-                super::quantize::run_prepared(ctx, &source_ref, lane, prepared, quant_on.clone(), show_next)
+                super::quantize::run_prepared(ctx, &source_ref, QuantizeLane::Auto(lane.clone()), prepared, quant_on.clone(), show_next)
                     .await
                     .map_err(|err| err.next(recovery()))?;
             if let Some(machine) = ran_on {

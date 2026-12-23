@@ -611,7 +611,10 @@ hand), and one a Calcifer stopped under fails `calcifer_stopped`: asking again i
 - `cozy/model_quantize` `ModelQuantize` (quoted for published
   packages only): Calcifer picks the commit (a release's original weights, else the commit named),
   reads its header's components, matches the package's recipe for the lane and the calibration
-  models it builds, and calls the package's `quantize`. The package is `package`, or local code's `code`. Local code not yet ready
+  models it builds, and calls the package's `quantize`. Keep `"lane":"int8"` for automatic selection.
+  For `--lane int8 --recipe klein_int8`, send `"lane":{"name":"int8","recipe":"klein_int8"}`.
+  The object requires a single matching recipe and a string `recipe` input. Controllers expecting
+  a lane string reject this request, preserving the explicit choice. The package is `package`, or local code's `code`. Local code not yet ready
   answers its install (`preparing`): follow it, then send the same request under the same key.
 - `cozy/package_install` `PackageInstall`: a warm run of a
   package's environment, no weights; the Hub's newest release when none is named. Once it is in, the
