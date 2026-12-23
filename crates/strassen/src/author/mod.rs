@@ -21,6 +21,7 @@ pub mod contract;
 pub mod facade;
 pub mod gguf;
 pub mod host_tensor;
+mod json_schema;
 pub mod llm;
 pub mod media;
 pub mod multi_stream;
