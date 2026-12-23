@@ -4153,6 +4153,10 @@ fn done_fraction(progress: &Progress) -> Option<f64> {
             Some(whole)
         }
         (Some(overall), _) => Some(overall),
+        // A new cap can leave us with no applicable whole-run estimate.
+        // Finishing a named stage (e.g. step 40/40) may still leave decode
+        // and output publication. Preserve its raw stage_fraction separately.
+        (None, Some(done)) if !progress.stage.is_empty() => Some(done.min(NEAR_COMPLETE_CEILING)),
         (None, whole) => whole,
     }
 }

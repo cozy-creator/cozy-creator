@@ -320,13 +320,9 @@ fn accessible_unsaved_outputs(runs: &Runs, actor: VerifiedActor) -> u64 {
 
 async fn held_now(identity: &Arc<MachineIdentity>, runs: &Arc<Runs>, actor: VerifiedActor) -> Result<Held, Error> {
     let store = identity.store.clone();
-    let identity_limit = {
-        let physical_min = identity.gpus.iter().map(|g| g.memory_bytes).filter(|&b| b > 0).min();
-        identity
-            .gpu_memory_limit
-            .filter(|&l| l > 0 && physical_min.is_none_or(|phys| l < phys))
-            .unwrap_or(0)
-    };
+    let identity_limit = identity.gpus.iter()
+        .find_map(|g| crate::gpu_service::effective_memory_limit(identity.gpu_memory_limit, g.memory_bytes))
+        .unwrap_or(0);
     blocking(runs, move |runs| {
         let service = &runs.service;
         let machine = service.publisher().map(|publisher| publisher.machine().clone());
@@ -595,7 +591,7 @@ fn picture(
                         cc => crate::precision::Gpus::of(&[cc]).name,
                     },
                     memory_class: g.memory_class.clone(),
-                    memory_limit_bytes: identity.gpu_memory_limit.filter(|&l| l < g.memory_bytes).unwrap_or(0),
+                    memory_limit_bytes: crate::gpu_service::effective_memory_limit(identity.gpu_memory_limit, g.memory_bytes).unwrap_or(0),
                     display: drives_display(&g.device_uuid),
                     memory: memory.remove(&g.device_uuid),
                     out_of_service: out.remove(&g.device_uuid).unwrap_or_default(),
