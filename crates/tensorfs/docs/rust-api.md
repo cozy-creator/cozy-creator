@@ -142,6 +142,14 @@ its class or configuration. `ComponentWriter` supports `put(key, Dtype, shape, &
 `asset(name, bytes)`, `order(keys)` and `has(key)`. These operations return `Result`, except
 `committed`, which returns `Option<Checkpoint>`.
 
+When construction metadata specifies a packing group, use
+`let mut group = writer.component_writer("transformer")?.with_group_id(id);`.
+All puts and copies on that handle use the supplied component-local u32 group, including
+zero. Without an override, a replacement inherits the destination group, then the
+source group for a copy. Reopening the component creates a fresh handle. Group IDs survive
+ordering changes and writer journal replay. A group may span multiple physical chunks.
+Only untagged inputs use the existing name-based packing heuristic.
+
 Plain input streams are consumed by the write; `base`/`copy` reuse existing checkpoint
 content. Raw encoded-stream producers can use the low-level writer interface described
 below; normal model consumers do not need it.

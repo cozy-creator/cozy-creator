@@ -99,6 +99,9 @@ pub enum Source<'a> {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Entry {
     component: String,
+    /// Keep placement metadata with the tensor through replacement and resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    group_id: Option<u32>,
     key: String,
     dtype: Dtype,
     shape: Vec<u64>,
@@ -267,6 +270,7 @@ pub struct Writer {
 pub struct ComponentWriter<'w> {
     w: &'w mut Writer,
     name: String,
+    group_id: Option<u32>,
 }
 
 impl Writer {
@@ -417,6 +421,7 @@ impl Writer {
         ComponentWriter {
             w: self,
             name: name.to_owned(),
+            group_id: None,
         }
     }
 
@@ -499,7 +504,7 @@ impl Writer {
                 key: &e.key,
                 length: s.length,
                 standalone: matches!(s.at, At::Grid(_) | At::Reused(_)),
-                group_id: None,
+                group_id: e.group_id,
             })
             .collect();
         let plan = layout::plan(&items);
@@ -574,7 +579,7 @@ impl Writer {
         }
 
         let mut places = plan.places.iter();
-        let components: Vec<Component> = (specs.into_iter().zip(grouped).zip(assets))
+        let components: Vec<Component> = (specs.into_iter().zip(&grouped).zip(assets))
             .map(|((spec, entries), assets)| Component {
                 tensors: (entries.iter())
                     .map(|e| tensor(e, &mut places))
@@ -597,7 +602,13 @@ impl Writer {
             hook(&mut metadata, &components);
         }
         let pipeline = self.pipeline.clone().or_else(|| self.base.as_ref()?.pipeline().cloned());
-        let header = Header::new(chunks, pipeline, components, metadata)?;
+        let mut header = Header::new(chunks, pipeline, components, metadata)?;
+        // Header indexes are positional. Rebind by name after the final order is known.
+        for entry in grouped.iter().flatten() {
+            if entry.group_id.is_some() {
+                header.set_tensor_group_id(&entry.component, &entry.key, entry.group_id)?;
+            }
+        }
         if let Dest::Upload { store, upload } = &self.dest {
             for object in header.objects() {
                 if store.reuse(object)? {
@@ -827,6 +838,7 @@ impl Writer {
         }
         Ok(Entry {
             component: component.to_owned(),
+            group_id: header.tensor_group_id(component, key),
             key: key.to_owned(),
             dtype: tensor.dtype.clone(),
             shape: tensor.shape.clone(),
@@ -1042,9 +1054,23 @@ impl Drop for Writer {
 }
 
 impl ComponentWriter<'_> {
+    /// Assign a component-local packing group to all tensors written through this
+    /// handle. Reopening the component starts a fresh handle. None preserves the
+    /// destination's existing group or, for a new copy, the source group.
+    pub fn with_group_id(mut self, id: impl Into<Option<u32>>) -> Self {
+        self.group_id = id.into();
+        self
+    }
+
+    fn destination_group(&self, key: &str) -> Option<u32> {
+        self.group_id
+            .or_else(|| self.w.tensors.get(&(self.name.clone(), key.to_owned()))?.group_id)
+            .or_else(|| self.w.base.as_ref()?.header().tensor_group_id(&self.name, key))
+    }
 
     /// Writes a tensor, replacing one written before under the same key.
     pub fn put(&mut self, key: &str, dtype: &Dtype, shape: &[u64], data: Data) -> Result<()> {
+        let group_id = self.destination_group(key);
         let (w, component) = (&mut *self.w, self.name.as_str());
         w.ready(component, key)?;
         let (encoding, inputs) = match data {
@@ -1085,6 +1111,7 @@ impl ComponentWriter<'_> {
             parts.push((p.role, stored));
         }
         let entry = Entry {
+            group_id,
             component: component.to_owned(),
             key: key.to_owned(),
             dtype: dtype.clone(),
@@ -1099,6 +1126,7 @@ impl ComponentWriter<'_> {
     pub fn copy_as(&mut self, key: &str, from: &Checkpoint, from_component: &str, from_key: &str) -> Result<()> {
         self.w.ready(&self.name, key)?;
         let mut entry = self.w.adopt(from_component, from_key, from)?;
+        entry.group_id = self.destination_group(key).or(entry.group_id);
         (entry.component, entry.key) = (self.name.clone(), key.to_owned());
         let length = entry.stored().map(|p| p.length).sum();
         self.w.record(Line::Tensor(entry), length)
@@ -1450,3 +1478,6 @@ fn sweep_anonymous(writers: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod group_tests;
