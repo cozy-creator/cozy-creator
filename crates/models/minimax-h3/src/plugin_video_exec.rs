@@ -2114,6 +2114,7 @@ fn decode_audio_source(src: &MediaSource) -> Result<(Vec<f32>, Vec<f32>)> {
 
 fn decode_all_reference_media(
     references: &[H3ReferenceInput],
+    plate: Option<&DecodedRefMedia>,
     target_width: u32,
     target_height: u32,
     default_short_edge: u32,
@@ -2130,7 +2131,18 @@ fn decode_all_reference_media(
     for r in references {
         match r.kind {
             RefKind::Image => {
-                let (w, h, rgb) = decode_image_source(&r.source)?;
+                let (w, h, rgb) = if matches!(r.source, MediaSource::PlateOpening) {
+                    let guide = plate.ok_or_else(|| Error::Config("missing edit plate".into()))?;
+                    let frame = (guide.width as usize)
+                        .checked_mul(guide.height as usize)
+                        .and_then(|pixels| pixels.checked_mul(3))
+                        .and_then(|bytes| guide.rgb_frames.get(..bytes))
+                        .filter(|frame| !frame.is_empty())
+                        .ok_or_else(|| Error::Config("edit plate has no opening frame".into()))?;
+                    (guide.width, guide.height, frame.to_vec())
+                } else {
+                    decode_image_source(&r.source)?
+                };
                 raw_image_dims.push((w, h));
                 slots.push(RawRefSlot::Image { w, h, rgb });
             }
@@ -2764,8 +2776,25 @@ pub async fn execute_minimax_h3_on_request(
         InferenceProfile::Quality | InferenceProfile::Exact => H3_REFERENCE_IMAGE_SHORT_EDGE,
         _ => H3_DEFAULT_REF_IMAGE_SHORT_EDGE,
     };
+    // Only an implicit picture needs the guide before text encoding. Keep the
+    // full video out of this phase when a separate reference was supplied.
+    let decode_guide = |src: &MediaSource| {
+        let frame_cap = H3GuideWindow::resolve(eff_req.num_frames, None, false).target_frames;
+        decode_video_source(
+            src,
+            eff_req.width,
+            eff_req.height,
+            true,
+            true,
+            Some(frame_cap as usize),
+        )
+    };
+    let guide = eff_req.guide_video.as_ref().filter(|_| eff_req.retake.is_none());
+    let needs_opening = eff_req.references.iter().any(|r| matches!(r.source, MediaSource::PlateOpening));
+    let decoded_guide = guide.filter(|_| needs_opening).map(decode_guide).transpose()?;
     let decoded_refs = decode_all_reference_media(
         &eff_req.references,
+        decoded_guide.as_ref(),
         eff_req.width,
         eff_req.height,
         default_ref_short_edge,
@@ -2978,18 +3007,9 @@ pub async fn execute_minimax_h3_on_request(
         });
     }
 
-    let guide_frame_cap =
-        H3GuideWindow::resolve(eff_req.num_frames, None, false).target_frames as usize;
-    let decoded_guide = match eff_req.guide_video.as_ref() {
-        Some(src) if eff_req.retake.is_none() => Some(decode_video_source(
-            src,
-            eff_req.width,
-            eff_req.height,
-            true,
-            true,
-            Some(guide_frame_cap),
-        )?),
-        _ => None,
+    let decoded_guide = match decoded_guide {
+        Some(plate) => Some(plate),
+        None => guide.map(decode_guide).transpose()?,
     };
     let guide_window = decoded_guide.as_ref().map(|g| {
         H3GuideWindow::resolve(

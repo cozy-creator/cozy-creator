@@ -65,6 +65,8 @@ pub enum MediaSource {
     Ref { field: String, value: String },
     /// Staged path resolved once at the runtime boundary from `Invoke.inputs`.
     Staged(PathBuf),
+    /// First visible RGB frame of this edit's aligned guide. Resolved once at decode time.
+    PlateOpening,
     InlineRgb {
         width: u32,
         height: u32,
@@ -1004,7 +1006,20 @@ pub fn prepare_edit_request(
 ) -> ModelResult<MinimaxH3PreparedRequest> {
     let mode = PlateMode::parse(&input.edit)
         .map_err(|e| ModelError::InvalidInput(format!("invalid edit mode: {e}")))?;
-    let parsed_refs = parse_typed_prompt_references(&input.prompt.references);
+    let mut parsed_refs = parse_typed_prompt_references(&input.prompt.references);
+    // A plate supplies motion privately. Without a separate picture, make its
+    // opening visible to both encoders as a scene, never a fixed keyframe.
+    if !parsed_refs.iter().any(|r| r.input.kind == RefKind::Image) {
+        parsed_refs.push(ParsedStoryRef {
+            input: H3ReferenceInput {
+                kind: RefKind::Image,
+                source: MediaSource::PlateOpening,
+                has_audio: Some(false),
+            },
+            story: StoryReference::new("Plate opening", StoryReferenceKind::WorldState),
+            always_include: true,
+        });
+    }
     let bound_count = parsed_refs.len();
     let req = build_standard_h3_request(StandardH3Plan {
         prompt: input.prompt.text.clone(),
@@ -1726,6 +1741,7 @@ impl MinimaxH3UpscaleRequest {
             return s;
         }
         let id_str = match &self.video {
+            MediaSource::PlateOpening => "plate opening".to_owned(),
             MediaSource::Ref { value, .. } => value.clone(),
             MediaSource::Staged(p) => p.to_string_lossy().into_owned(),
             MediaSource::InlineVideo {
