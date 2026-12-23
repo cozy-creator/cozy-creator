@@ -127,15 +127,20 @@ impl SupportedPolicies {
 
 /// Detect the dominant native quantization lane of a `cozytensors/1` checkpoint [`tensorfs::format::Component`].
 pub fn detect_component_quant_lane(component: &tensorfs::format::Component) -> QuantLane {
-    let (mut has_nvfp4, mut has_fp8, mut has_int8, mut has_f16) = (false, false, false, false);
+    let (mut has_svdq, mut has_nvfp4, mut has_w4a8, mut has_fp8, mut has_int8, mut has_f16) =
+        (false, false, false, false, false, false);
     for t in &component.tensors {
         match &t.body {
-            tensorfs::format::Body::Encoded { .. } => match tensorfs::ExecLayout::validate_canonical(t) {
-                Ok(tensorfs::ExecLayout::Nvfp4) => has_nvfp4 = true,
-                Ok(tensorfs::ExecLayout::Fp8Rowwise) => has_fp8 = true,
-                Ok(tensorfs::ExecLayout::Int8ConvRot) => has_int8 = true,
-                _ => {}
-            },
+            tensorfs::format::Body::Encoded { .. } => {
+                match tensorfs::ExecLayout::validate_canonical(t) {
+                    Ok(tensorfs::ExecLayout::SvdqNvfp4) => has_svdq = true,
+                    Ok(tensorfs::ExecLayout::Nvfp4) => has_nvfp4 = true,
+                    Ok(tensorfs::ExecLayout::W4a8ConvRot) => has_w4a8 = true,
+                    Ok(tensorfs::ExecLayout::Fp8Rowwise) => has_fp8 = true,
+                    Ok(tensorfs::ExecLayout::Int8ConvRot) => has_int8 = true,
+                    _ => {}
+                }
+            }
             tensorfs::format::Body::Data(_) => match &t.dtype {
                 tensorfs::format::Dtype::F8_E4M3 => has_fp8 = true,
                 tensorfs::format::Dtype::I8 => has_int8 = true,
@@ -144,8 +149,12 @@ pub fn detect_component_quant_lane(component: &tensorfs::format::Component) -> Q
             },
         }
     }
-    if has_nvfp4 {
+    if has_svdq {
+        QuantLane::SvdqNvfp4
+    } else if has_nvfp4 {
         QuantLane::Nvfp4
+    } else if has_w4a8 {
+        QuantLane::W4A8ConvRot
     } else if has_fp8 {
         QuantLane::Fp8Rowwise
     } else if has_int8 {
@@ -154,6 +163,56 @@ pub fn detect_component_quant_lane(component: &tensorfs::format::Component) -> Q
         QuantLane::Fp16
     } else {
         QuantLane::Bf16
+    }
+}
+
+/// Resolve the canonical [`AttentionPolicy`] for `ModelWorkload::ImageDit` and `dit_lane`,
+/// validating any explicit backend override against `arch` loudly.
+pub fn resolve_image_attention_policy_for_lane(
+    arch: strassen::SmArch,
+    profile: InferenceProfile,
+    explicit_backend: Option<AttentionBackend>,
+    dit_lane: QuantLane,
+) -> strassen::Result<AttentionPolicy> {
+    let policy =
+        AttentionPolicy::from_table_for_lane(ModelWorkload::ImageDit, profile, arch, dit_lane);
+    match explicit_backend {
+        Some(backend) => policy.with_validated_backend(backend, arch),
+        None => Ok(policy),
+    }
+}
+
+/// Estimate reference DiT patch token count for `DenoiseGeometry` VRAM planning given the
+/// model's spatial pixel patch stride (`patch_pixels`, e.g. `16` or `32`).
+pub fn estimate_reference_tokens(
+    width: u32,
+    height: u32,
+    patch_pixels: u32,
+    ref_count: u32,
+) -> u32 {
+    if ref_count == 0 {
+        return 0;
+    }
+    let stride = patch_pixels.max(1);
+    let per_ref = (width / stride)
+        .max(1)
+        .saturating_mul((height / stride).max(1));
+    per_ref.saturating_mul(ref_count)
+}
+
+/// Returns `true` when `err` indicates a GPU out-of-memory failure eligible for staged VRAM
+/// relief or step-down retry.
+pub fn is_vram_oom_error(err: &strassen::Error) -> bool {
+    match err {
+        strassen::Error::OutOfMemory(_) => true,
+        strassen::Error::Kernel(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("out of memory")
+                || lower.contains("cuda_error_out_of_memory")
+                || lower.contains("vram cap")
+                || lower.contains("vram budget")
+        }
+        _ => false,
     }
 }
 
@@ -978,5 +1037,36 @@ mod tests {
             .resolve("ref", cozy_plugin_spec::MediaKind::Image, &staged)
             .unwrap();
         assert_eq!(crate::media::staged_media_digest(&media), "sha256:abcd1234");
+    }
+
+    #[test]
+    fn shared_attention_policy_reference_tokens_and_vram_oom_classification() {
+        assert_eq!(estimate_reference_tokens(1024, 1024, 32, 0), 0);
+        assert_eq!(estimate_reference_tokens(1024, 1024, 32, 1), 1024);
+        assert_eq!(estimate_reference_tokens(1024, 1024, 32, 3), 3072);
+        assert_eq!(estimate_reference_tokens(1024, 1024, 16, 1), 4096);
+
+        let policy = resolve_image_attention_policy_for_lane(
+            SmArch::Sm89,
+            InferenceProfile::Exact,
+            None,
+            QuantLane::Int8ConvRot,
+        )
+        .unwrap();
+        assert!(!policy.backend.is_lossy());
+
+        assert!(is_vram_oom_error(&strassen::Error::OutOfMemory(
+            "vmm full".into()
+        )));
+        assert!(is_vram_oom_error(&strassen::Error::Kernel(
+            "CUDA_ERROR_OUT_OF_MEMORY during decode".into()
+        )));
+        assert!(is_vram_oom_error(&strassen::Error::Kernel(
+            "exceeded VRAM budget".into()
+        )));
+        assert!(!is_vram_oom_error(&strassen::Error::Config(
+            "bad shape".into()
+        )));
+        assert!(!is_vram_oom_error(&strassen::Error::Cancelled));
     }
 }

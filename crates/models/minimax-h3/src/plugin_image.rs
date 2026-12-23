@@ -32,14 +32,13 @@ use strassen_model::entrypoint_pkg::{
 use strassen_model::{
     BoundReferenceRecord, BoundaryWirePolicy, ModelError, Result as ModelResult,
     TextEncodeRefMedia, TextEncodeRequest, TypedPrepareCtx, WeightSlots,
-    reference_conditioned_seed,
+    detect_component_quant_lane, estimate_reference_tokens, prefetch_checkpoint_needs,
+    reference_conditioned_seed, resolve_image_attention_policy_for_lane,
 };
 use tensorfs::store::Checkpoint;
 
 use crate::checkpoints::{
-    dominant_quant_lane_of_component, estimate_reference_tokens, h3_trunk_need_set,
-    load_side_file_adaln_tables, mount_h3_dit_on_store, mount_h3_vae_on_store,
-    prefetch_checkpoint_needs, resolve_h3_image_attention_policy_for_lane,
+    h3_trunk_need_set, load_side_file_adaln_tables, mount_h3_dit_on_store, mount_h3_vae_on_store,
 };
 use crate::image_h3::{
     H3_IMAGE_DEFAULT_MEGAPIXELS, H3_IMAGE_GRID, H3_IMAGE_MAX_PICTURES, H3_IMAGE_NOISE_AUG,
@@ -719,7 +718,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         }
     };
 
-    let attn_policy: AttentionPolicy = resolve_h3_image_attention_policy_for_lane(
+    let attn_policy: AttentionPolicy = resolve_image_attention_policy_for_lane(
         req.sm_arch(),
         req.inference_profile(),
         req.attention_backend(),
@@ -1084,6 +1083,7 @@ fn prepare_h3_image_generate(
             .with_reference_tokens(estimate_reference_tokens(
                 req.width,
                 req.height,
+                32,
                 req.references.len() as u32,
             )),
     );
@@ -1123,7 +1123,7 @@ fn mount_h3_image_slots(
         .map_err(|e| ModelError::Weights(e.to_string()))?;
     let mut cfg = MinimaxH3ImageConfig::from_component(dit_comp)
         .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-    let dit_lane = dominant_quant_lane_of_component(dit_comp);
+    let dit_lane = detect_component_quant_lane(dit_comp);
     let side_file_tables = if let Some(needs) = h3_trunk_need_set(primary_ck, "transformer")? {
         prefetch_checkpoint_needs(primary_ck, &needs)?;
         load_side_file_adaln_tables(primary_ck, "transformer", "default", &cfg.dit)?

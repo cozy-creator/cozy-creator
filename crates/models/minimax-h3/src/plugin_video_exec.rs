@@ -40,7 +40,8 @@ use strassen_media::mux::{
 use strassen_model::{
     BinaryPacketReader, BinaryPacketWriter, EntrypointPrepareHints, ModelError,
     ResolvedRequestAdapters, Result as ModelResult, TextEncodeRefMedia, TextEncodeRgbImage,
-    VARIANT_NAME_RESOURCE_KEY, WeightSlots,
+    VARIANT_NAME_RESOURCE_KEY, WeightSlots, load_peft_lora_from_checkpoint,
+    prefetch_checkpoint_needs,
 };
 use tensorfs::sha256::{digest as sha256_digest, hex_digest};
 use tensorfs::store::Checkpoint;
@@ -52,12 +53,11 @@ use crate::audio_vae::{
 };
 use crate::checkpoints::{
     H3ReferenceMemo, H3ReferenceMemoKey, LoadedRegenerate2kOverlay,
-    extract_orb360_lora_safetensors, extract_pdd8_component_safetensors,
-    fit_cover_center_crop_rgb8, h3_trunk_need_set, load_base_adaln_tables_from_checkpoint,
+    extract_pdd8_component_safetensors, h3_trunk_need_set,
+    load_base_adaln_tables_from_checkpoint, load_orb360_lora_from_checkpoint,
     load_regenerate_2k_overlay_from_checkpoint, load_side_file_adaln_tables,
-    load_standalone_peft_lora, minimax_h3_active_variant_name, mount_h3_dit_on_store,
-    mount_h3_vae_on_store, parse_pdd8_adaln_tables_from_safetensors, prefetch_checkpoint_needs,
-    resolve_effective_trunk,
+    minimax_h3_active_variant_name, mount_h3_dit_on_store, mount_h3_vae_on_store,
+    parse_pdd8_adaln_tables_from_safetensors, resolve_effective_trunk,
 };
 use crate::continuation::{
     AUDIO_TICKS, AVContext, AVContextAudio, AVContextVideo, CONTEXT_FRAMES, Carry,
@@ -465,12 +465,18 @@ impl BoundH3Plate<'_> {
     }
 
     fn push(self, stack: &mut H3AdapterStack) -> Result<()> {
-        let adapter = load_standalone_peft_lora(
+        let adapter_name = self.name();
+        let adapter = load_peft_lora_from_checkpoint(
+            &adapter_name,
             self.checkpoint,
-            "H3 edit",
-            &self.name(),
             self.mode.default_strength(),
-        )?;
+            str::to_owned,
+        )?
+        .ok_or_else(|| {
+            Error::Weights(format!(
+                "H3 edit LoRA {adapter_name:?}: checkpoint has no LoRA factors"
+            ))
+        })?;
         for target in adapter.target_modules() {
             let layer = adapter.get(target).ok_or_else(|| {
                 Error::Weights(format!("invalid H3 edit adapter target {target:?}"))
@@ -1122,10 +1128,7 @@ pub(crate) fn resolve_h3_request_adapters(
                     load_side_file_adaln_tables(primary_ck, trunk_name, "turbo", &cfg)?;
             }
 
-            let orb_bytes = extract_orb360_lora_safetensors(&orb_ck)?;
-            let mut loaded_orb =
-                load_h3_adapter_safetensors("orb360", H3AdapterKind::Orb360, &orb_bytes, 1.0)
-                    .map_err(|e| ModelError::InvalidInput(format!("invalid orb360 LoRA: {e}")))?;
+            let mut loaded_orb = load_orb360_lora_from_checkpoint(&orb_ck)?;
             applied_names.push(loaded_orb.name.clone());
             loaded_orb.adapter.name = format!("orb360:{}", orb_ck.id().sha256);
             stack.push(loaded_orb);
@@ -1716,9 +1719,11 @@ fn fit_within_ratio_and_cover_rgb8(
     if cw != src_w || ch != src_h {
         let cropped = strassen_media::resize::center_crop_rgb_u8(src, src_w, src_h, cw, ch)
             .map_err(|e| Error::Config(format!("center-crop to 4:1 aspect failed: {e}")))?;
-        Ok(fit_cover_center_crop_rgb8(&cropped, cw, ch, dst_w, dst_h))
+        strassen_media::fit::cover(&cropped, cw, ch, dst_w, dst_h)
+            .map_err(|e| Error::Media(e.to_string()))
     } else {
-        Ok(fit_cover_center_crop_rgb8(src, src_w, src_h, dst_w, dst_h))
+        strassen_media::fit::cover(src, src_w, src_h, dst_w, dst_h)
+            .map_err(|e| Error::Media(e.to_string()))
     }
 }
 
@@ -1936,7 +1941,8 @@ fn fit_video_frames_rgb8_resampled(
         }
         let slice = &raw_frames[src_idx * src_frame_len..(src_idx + 1) * src_frame_len];
         let fitted = if is_guide {
-            fit_cover_center_crop_rgb8(slice, src_w, src_h, dst_w, dst_h)
+            strassen_media::fit::cover(slice, src_w, src_h, dst_w, dst_h)
+                .map_err(|e| Error::Media(e.to_string()))?
         } else {
             fit_within_ratio_and_cover_rgb8(slice, src_w, src_h, dst_w, dst_h)?
         };
@@ -2213,7 +2219,8 @@ fn decode_and_resize_image(
         )));
     }
     let (w, h, rgb) = decode_image_source(src)?;
-    let resized = fit_cover_center_crop_rgb8(&rgb, w, h, target_w, target_h);
+    let resized = strassen_media::fit::cover(&rgb, w, h, target_w, target_h)
+        .map_err(|e| Error::Media(e.to_string()))?;
     Ok(TextEncodeRgbImage::new(target_w, target_h, resized, None))
 }
 
@@ -4478,13 +4485,19 @@ async fn encode_upscale_draft_video_on_request(
         if src.orig_width == draft_w && src.orig_height == draft_h {
             draft_rgb.extend_from_slice(slice);
         } else {
-            draft_rgb.extend_from_slice(&fit_cover_center_crop_rgb8(
-                slice,
-                src.orig_width,
-                src.orig_height,
-                draft_w,
-                draft_h,
-            ));
+            draft_rgb.extend_from_slice(
+                &strassen_media::fit::cover(
+                    slice,
+                    src.orig_width,
+                    src.orig_height,
+                    draft_w,
+                    draft_h,
+                )
+                .map_err(|e| AuthorError::InvalidOp {
+                    op: "strassen_media::fit::cover".into(),
+                    detail: e.to_string(),
+                })?,
+            );
         }
     }
     let ncthw = normalize_rgb8_frames_to_ncthw(
@@ -5520,7 +5533,7 @@ mod tests {
         let me = crate::MinimaxH3Error::Author(ae).into_model_error();
         assert!(matches!(
             me,
-            ModelError::Strassen(ref err) if crate::checkpoints::is_vram_oom_error(err)
+            ModelError::Strassen(ref err) if strassen_model::is_vram_oom_error(err)
         ));
 
         let cancel = crate::MinimaxH3Error::Author(strassen::author::AuthorError::Cancelled);
