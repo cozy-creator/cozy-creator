@@ -71,6 +71,7 @@ or `./script.py/function`: each is sent by content, so Calcifer, here or on anot
 of yours. A run is followed to its end; Ctrl-C stops following, never the run, and `cozy run watch <N>` picks
 it up again. `-o <dir>` downloads its outputs, on `cozy run` and `cozy run watch`. A video's frames are a box
 of the project mentioned with them, `clip='<match:48-144>'`, cut before it's sent.
+`cozy run qwen3.5/ask prompt='Why is the sky blue?'` asks a language model, and its answer is printed as it is written; for a conversation, send every turn so far as `messages`.
 With no `--on`, a run goes to the machine that quotes the soonest finish, and that machine chooses how many
 GPUs it uses.
 

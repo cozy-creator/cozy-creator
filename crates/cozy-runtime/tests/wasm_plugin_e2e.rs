@@ -8,6 +8,8 @@ use std::fs;
 use std::io::Write;
 use std::time::{Duration, Instant};
 
+use cozy_model_catalog::models::qwen3_5::AskInput;
+use cozy_plugin_spec::ModelInputs;
 use cozy_runtime::server::{ServerConfig, resolve_builtin_target, serve_listen_once};
 use cozy_wasm_host::WIT_PLUGIN_CONTRACT_VERSION;
 use executor_api::{
@@ -37,6 +39,13 @@ fn build_full_plugin_component() -> Vec<u8> {
     (export "call" (func (param "function" string) (param "request-json" string) (result (result string (error $err)))))
     (export "read-input" (func (param "handle" string) (result (result (list u8) (error $err)))))
     (export "write-output" (func (param "name" string) (param "mime" string) (param "bytes" (list u8)) (result (result (own $art) (error $err)))))
+    (type $llm_req_t (record
+      (field "model" (option string)) (field "system" (option string)) (field "prompt" string) (field "images" (list string))
+      (field "max-tokens" (option u32)) (field "temperature" (option f32)) (field "json-schema" (option string))))
+    (export "llm-request" (type $llm_req (eq $llm_req_t)))
+    (type $llm_resp_t (record (field "text" string) (field "model" string) (field "finish-reason" (option string))))
+    (export "llm-response" (type $llm_resp (eq $llm_resp_t)))
+    (export "llm-ask" (func (param "req" $llm_req) (result (result $llm_resp (error $err)))))
   ))
   (alias export $host "error" (type $herr))
   (alias export $host "artifact" (type $hart))
@@ -60,12 +69,14 @@ fn build_full_plugin_component() -> Vec<u8> {
   (alias export $host "call" (func $f_call))
   (alias export $host "read-input" (func $f_read))
   (alias export $host "write-output" (func $f_write))
+  (alias export $host "llm-ask" (func $f_llm))
 
   (core func $c_progress (canon lower (func $f_progress) (memory $mem)))
   (core func $c_log (canon lower (func $f_log) (memory $mem)))
   (core func $c_call (canon lower (func $f_call) (memory $mem) (realloc $realloc)))
   (core func $c_read (canon lower (func $f_read) (memory $mem) (realloc $realloc)))
   (core func $c_write (canon lower (func $f_write) (memory $mem) (realloc $realloc)))
+  (core func $c_llm (canon lower (func $f_llm) (memory $mem) (realloc $realloc)))
   (core func $c_art_drop (canon resource.drop $hart))
 
   (core instance $host_core
@@ -74,6 +85,7 @@ fn build_full_plugin_component() -> Vec<u8> {
     (export "call" (func $c_call))
     (export "read-input" (func $c_read))
     (export "write-output" (func $c_write))
+    (export "llm-ask" (func $c_llm))
     (export "art-drop" (func $c_art_drop))
   )
 
@@ -84,6 +96,7 @@ fn build_full_plugin_component() -> Vec<u8> {
     (import "host" "call" (func $call_builtin (param i32 i32 i32 i32 i32)))
     (import "host" "read-input" (func $read_input (param i32 i32 i32)))
     (import "host" "write-output" (func $write_output (param i32 i32 i32 i32 i32 i32 i32)))
+    (import "host" "llm-ask" (func $llm_ask (param i32 i32)))
     (import "host" "art-drop" (func $art_drop (param i32)))
 
     (data (i32.const 100) "preprocess")
@@ -100,6 +113,9 @@ fn build_full_plugin_component() -> Vec<u8> {
     (data (i32.const 400) "err")
     (data (i32.const 500) "{\"format\":\"cozy.package/1\",\"package\":\"acme/demo_wasm\",\"release\":\"0.2.0\",\"functions\":[]}")
     (data (i32.const 900) "../escape")
+    (data (i32.const 1000) "what is it?")
+    (data (i32.const 1020) "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    (data (i32.const 1100) "{\"type\":\"object\"}")
 
     (func (export "describe") (result i32)
       (i32.store (i32.const 4096) (i32.const 500))
@@ -135,6 +151,22 @@ fn build_full_plugin_component() -> Vec<u8> {
       (if (i32.ne (i32.load8_u (i32.const 2080)) (i32.const 0))
         (then (return (call $fail)))
       )
+
+      ;; llm-ask of no named model, with an image (its list at 3100) and a schema; what it answers is logged.
+      (i32.store (i32.const 3024) (i32.const 1000))
+      (i32.store (i32.const 3028) (i32.const 11))
+      (i32.store (i32.const 3100) (i32.const 1020))
+      (i32.store (i32.const 3104) (i32.const 71))
+      (i32.store (i32.const 3032) (i32.const 3100))
+      (i32.store (i32.const 3036) (i32.const 1))
+      (i32.store (i32.const 3056) (i32.const 1))
+      (i32.store (i32.const 3060) (i32.const 1100))
+      (i32.store (i32.const 3064) (i32.const 17))
+      (call $llm_ask (i32.const 3000) (i32.const 3200))
+      (if (i32.ne (i32.load8_u (i32.const 3200)) (i32.const 0))
+        (then (return (call $fail)))
+      )
+      (call $log (i32.const 1) (i32.load (i32.const 3204)) (i32.load (i32.const 3208)))
 
       (call $write_output (i32.const 260) (i32.const 5) (i32.const 270) (i32.const 9) (i32.const 290) (i32.const 12) (i32.const 2120))
       (if (i32.ne (i32.load8_u (i32.const 2120)) (i32.const 0))
@@ -337,19 +369,29 @@ fn wasm_ipc_full_e2e_with_progress_logs_outputs_and_child_call() {
     let mut progress_stages = Vec::new();
     let mut log_lines = Vec::new();
     let mut child_calls = Vec::new();
+    let mut asked = None;
     let invoke_reply: Frame = loop {
         let raw = read_frame(&mut client).unwrap().unwrap();
         let val: Value = serde_json::from_slice(&raw).unwrap();
         if val.get("event").and_then(Value::as_str) == Some("request") {
             let seq = val["seq"].as_u64().unwrap();
             assert_eq!(val["kind"].as_str().unwrap(), "child_call");
-            child_calls.push((
+            let (module, export) = (
                 val["module"].as_str().unwrap().to_owned(),
                 val["export"].as_str().unwrap().to_owned(),
-            ));
+            );
             let mut ans = Answer::ok(seq);
             ans.state = "completed".into();
             ans.result = json!({ "images": [{ "asset_ref": "child/0" }] }).to_string();
+            if export == "ask" {
+                let call: Value = serde_json::from_str(val["payload"].as_str().unwrap()).unwrap();
+                asked = Some(
+                    AskInput::from_wire_value(call["payload"].clone())
+                        .expect("`ask` takes what llm-ask sends"),
+                );
+                ans.result = json!({ "texts": ["{\"it\":\"a fox\"}"] }).to_string();
+            }
+            child_calls.push((module, export));
             write_frame(&mut client, &ans).unwrap();
             continue;
         }
@@ -382,9 +424,24 @@ fn wasm_ipc_full_e2e_with_progress_logs_outputs_and_child_call() {
     );
     assert_eq!(
         log_lines,
-        vec![("info".into(), "wasm plugin running".into())]
+        vec![
+            ("info".into(), "wasm plugin running".into()),
+            ("info".into(), r#"{"it":"a fox"}"#.into()),
+        ]
     );
-    assert_eq!(child_calls, vec![("sdxl".into(), "generate".into())]);
+    assert_eq!(
+        child_calls,
+        vec![
+            ("sdxl".into(), "generate".into()),
+            ("qwen3_5".into(), "ask".into())
+        ]
+    );
+    let asked = asked.expect("llm-ask reached `ask`");
+    assert_eq!(
+        (asked.prompt.as_str(), asked.images.len()),
+        ("what is it?", 1)
+    );
+    assert_eq!(asked.schema, Some(json!({ "type": "object" })));
     assert_eq!(invoke_reply.outputs.len(), 1);
     assert_eq!(invoke_reply.outputs[0].asset_ref, "attempt:ipc-req-1/image/0");
     assert_eq!(

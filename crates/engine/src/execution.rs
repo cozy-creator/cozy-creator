@@ -40,6 +40,24 @@ const PREVIEW_RUNS: usize = 1024;
 /// in its result.
 const TEXT_BYTES: usize = 8 << 20;
 
+/// What a model says of a text output: its thinking comes first, then its answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Said {
+    Thinking,
+    Answer,
+}
+
+/// A text output's words: the output, its item, and which of the two they are.
+pub(crate) type Words = (String, u32, Said);
+
+/// What was said of one, its parts one after another. `began`: the byte its newest part, `part`, begins at.
+#[derive(Default)]
+struct Told {
+    text: String,
+    part: u32,
+    began: usize,
+}
+
 /// A run's newest preview: the step it shows and its picture; `n` counts them from 1.
 pub(crate) struct Preview {
     pub n: u64,
@@ -126,6 +144,23 @@ impl Drop for Journaled<'_> {
     }
 }
 
+/// What moved so far, each a count to wait past (cl-1185).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Cursor {
+    /// What dispatch and other schedulers wait on: a run's state, a fetch settled, room freed. A progress tick is none: dispatch
+    /// logged and re-planned on each byte.
+    activity: u64,
+    /// Anything a run's record or the Status shows: every activity, progress, waiting reasons.
+    pub(crate) observed: u64,
+    /// Words, which come a hundred times a second and are in no record.
+    words: u64,
+}
+impl Cursor {
+    fn told(self) -> u64 {
+        self.observed.saturating_add(self.words)
+    }
+}
+
 pub(crate) struct Engine {
     pub root: PathBuf,
     /// True on remote/rental machines (`!lifecycle.is_local()`): encrypted-at-rest per-scope
@@ -149,12 +184,11 @@ pub(crate) struct Engine {
     pub(crate) object_custody: Mutex<()>,
     /// Each supervised attempt's stop.
     active: Mutex<HashMap<RunKey, Halt>>,
+    /// Processes whose exit is watched for.
+    watched: Mutex<HashSet<Birth>>,
     owned: Watched<HashSet<RunKey>>,
     progress: Watched<HashMap<RunKey, ProgressSnapshot>>,
-    /// Wake cursors: what dispatch and other schedulers wait on (a run's state, a fetch settled, room freed), and anything a
-    /// follower reads, observations too (progress, waiting reasons, words). An observation moves only the second (cl-1185): a
-    /// progress tick never wakes dispatch, which logged and re-planned on each byte.
-    activity: Mutex<(u64, u64)>,
+    activity: Mutex<Cursor>,
     activity_changed: Condvar,
     /// What holds a memoizable run's success for its signer (`call_memo`), once configured.
     memo: OnceLock<Weak<crate::objects::Objects>>,
@@ -166,9 +200,9 @@ pub(crate) struct Engine {
     faults: Mutex<HashMap<RunKey, crate::journal::Failure>>,
     /// Each running run's previews (cr-282), dropped at its end.
     previews: Mutex<HashMap<RunKey, Previewing>>,
-    /// Each running run's text outputs so far (xs-209), by (output, item), dropped at its end:
-    /// what its followers are told as `response.output_text.delta`.
-    texts: Mutex<HashMap<RunKey, BTreeMap<(String, u32), String>>>,
+    /// Each running run's text outputs so far (xs-209), and what it thought before them, dropped at its end:
+    /// what its followers are told as `response.output_text.delta` and `response.reasoning_text.delta`.
+    texts: Mutex<HashMap<RunKey, BTreeMap<Words, Told>>>,
     /// Per-run cooperative stop signals for in-flight on-demand `model_need` fetches (`cr-358`).
     run_stops: Mutex<HashMap<RunKey, Cancel>>,
     /// Evidence-based liveness verdict for each live run (`design/liveness.md` §2, xs-254).
@@ -365,9 +399,10 @@ impl Engine {
             reader,
             object_custody: Mutex::new(()),
             active: Mutex::new(HashMap::new()),
+            watched: Mutex::default(),
             owned: Watched::default(),
             progress: Watched::default(),
-            activity: Mutex::new((0, 0)),
+            activity: Mutex::default(),
             activity_changed: Condvar::new(),
             memo: OnceLock::new(),
             settled: OnceLock::new(),
@@ -1363,25 +1398,34 @@ impl Engine {
 
     /// In-process wake cursor, separate from durable execution/status revisions.
     pub(crate) fn activity_epoch(&self) -> u64 {
-        self.activity.lock().unwrap().0
+        self.activity.lock().unwrap().activity
     }
 
     /// Optional duration bounds observation only; it never changes execution state.
     pub(crate) fn wait_activity(&self, observed: u64, wait: Option<Duration>) -> u64 {
-        self.wait_epoch(observed, wait, |(activity, _)| activity)
+        self.wait_epoch(observed, wait, |cursor| cursor.activity)
     }
 
     /// The cursor a follower waits on: every activity, and every observation (`notify_observed`).
     pub(crate) fn observed_epoch(&self) -> u64 {
-        self.activity.lock().unwrap().1
+        self.cursor().observed
+    }
+
+    pub(crate) fn cursor(&self) -> Cursor {
+        *self.activity.lock().unwrap()
     }
 
     /// `wait_activity` for a follower: woken by observations too.
     pub(crate) fn wait_observed(&self, observed: u64, wait: Option<Duration>) -> u64 {
-        self.wait_epoch(observed, wait, |(_, any)| any)
+        self.wait_epoch(observed, wait, |cursor| cursor.observed)
     }
 
-    fn wait_epoch(&self, observed: u64, wait: Option<Duration>, of: fn((u64, u64)) -> u64) -> u64 {
+    /// `wait_observed` for a follower of a run's words: woken by them too.
+    pub(crate) fn wait_told(&self, seen: Cursor, wait: Option<Duration>) {
+        self.wait_epoch(seen.told(), wait, |cursor| cursor.told());
+    }
+
+    fn wait_epoch(&self, observed: u64, wait: Option<Duration>, of: fn(Cursor) -> u64) -> u64 {
         let epoch = self.activity.lock().unwrap();
         if of(*epoch) != observed || of(*epoch) == u64::MAX {
             return of(*epoch);
@@ -1404,17 +1448,18 @@ impl Engine {
     pub(crate) fn notify_activity(&self) {
         let mut epoch = self.activity.lock().unwrap();
         // Never wrap or reuse a wake cursor.
-        *epoch = (epoch.0.saturating_add(1), epoch.1.saturating_add(1));
+        epoch.activity = epoch.activity.saturating_add(1);
+        epoch.observed = epoch.observed.saturating_add(1);
         self.activity_changed.notify_all();
         drop(epoch);
         crate::activity::status_changed();
     }
 
-    /// What a follower reads changed, nothing a scheduler waits on (progress, a waiting reason, words): its followers and the
+    /// What a follower reads changed, nothing a scheduler waits on (progress, a waiting reason): its followers and the
     /// Status hear it; dispatch sleeps on (cl-1185).
     pub(crate) fn notify_observed(&self) {
         let mut epoch = self.activity.lock().unwrap();
-        epoch.1 = epoch.1.saturating_add(1);
+        epoch.observed = epoch.observed.saturating_add(1);
         self.activity_changed.notify_all();
         drop(epoch);
         crate::activity::status_changed();
@@ -1859,52 +1904,56 @@ impl Engine {
         if frame.delta.is_empty() || frame.output.is_empty() || !self.owned.lock().contains(&key) {
             return;
         }
-        if !frame.part_kind.is_empty() && frame.part_kind != "text" {
-            return;
-        }
+        let said = match frame.part_kind.as_str() {
+            "" | "text" => Said::Answer,
+            "thinking" => Said::Thinking,
+            _ => return,
+        };
         {
             let mut texts = self.texts.lock().unwrap();
             let outputs = texts.entry(key).or_default();
-            let total_before: usize = outputs.values().map(String::len).sum();
-            let buf = outputs.entry((frame.output.clone(), frame.index)).or_default();
+            let total_before: usize = outputs.values().map(|told| told.text.len()).sum();
+            let told = outputs
+                .entry((frame.output.clone(), frame.index, said))
+                .or_default();
+            if frame.part_index != told.part {
+                (told.part, told.began) = (frame.part_index, told.text.len());
+            }
             let slice = if frame.sequence > 0 || frame.byte_offset > 0 {
-                let off = frame.byte_offset as usize;
-                let end = off.saturating_add(frame.delta.len());
-                if end <= buf.len() {
+                // Heard already, or past words that were dropped (`TEXT_BYTES`).
+                let Some(known) = told
+                    .text
+                    .len()
+                    .checked_sub(told.began + frame.byte_offset as usize)
+                else {
                     return;
-                }
-                if off < buf.len() {
-                    let skip = buf.len() - off;
-                    if !frame.delta.is_char_boundary(skip) {
-                        return;
-                    }
-                    &frame.delta[skip..]
-                } else {
-                    frame.delta.as_str()
-                }
+                };
+                frame.delta.get(known..).unwrap_or_default()
             } else {
                 frame.delta.as_str()
             };
             if slice.is_empty() || total_before + slice.len() > TEXT_BYTES {
                 return;
             }
-            buf.push_str(slice);
+            told.text.push_str(slice);
         }
-        self.notify_observed();
+        let mut epoch = self.activity.lock().unwrap();
+        epoch.words = epoch.words.saturating_add(1);
+        self.activity_changed.notify_all();
     }
 
     /// Run `id`'s text outputs past what a follower has heard of each (`heard`, bytes): each
-    /// output, its item, its starting byte offset, and the words it hasn't heard; `heard` moves past them.
-    pub(crate) fn texts_after(&self, id: &str, heard: &mut BTreeMap<(String, u32), usize>) -> Vec<(String, u32, u64, String)> {
+    /// output, its starting byte offset, and the words it hasn't heard; `heard` moves past them.
+    pub(crate) fn texts_after(&self, id: &str, heard: &mut BTreeMap<Words, usize>) -> Vec<(Words, u64, String)> {
         let key = self.run_key(id);
         let texts = self.texts.lock().unwrap();
         let Some(outputs) = texts.get(&key) else { return vec![] };
         let mut news = vec![];
-        for (key, text) in outputs {
+        for (key, Told { text, .. }) in outputs {
             let at = heard.entry(key.clone()).or_default();
             if text.len() > *at {
                 let start = *at as u64;
-                news.push((key.0.clone(), key.1, start, text[*at..].to_owned()));
+                news.push((key.clone(), start, text[*at..].to_owned()));
                 *at = text.len();
             }
         }
@@ -1912,10 +1961,14 @@ impl Engine {
     }
 
     /// Whether run `id` has words a follower that heard `heard` hasn't.
-    pub(crate) fn texts_untold(&self, id: &str, heard: &BTreeMap<(String, u32), usize>) -> bool {
+    pub(crate) fn texts_untold(&self, id: &str, heard: &BTreeMap<Words, usize>) -> bool {
         let key = self.run_key(id);
         let texts = self.texts.lock().unwrap();
-        texts.get(&key).is_some_and(|outputs| outputs.iter().any(|(key, text)| text.len() > heard.get(key).copied().unwrap_or(0)))
+        texts.get(&key).is_some_and(|outputs| {
+            outputs
+                .iter()
+                .any(|(key, told)| told.text.len() > heard.get(key).copied().unwrap_or(0))
+        })
     }
 
     /// The downloads run `id` waits on while they arrive (`access::meter`, cl-1205), shown over its own progress with no bytes of its
@@ -2273,44 +2326,53 @@ impl Engine {
         if birth.ended()? {
             return Ok(());
         }
+        // One worker runs many runs, and each names it: one watcher each process.
+        if !self.watched.lock().unwrap().insert(birth.clone()) {
+            return Ok(());
+        }
+        let watching = self.watch_exit(&birth);
+        if !matches!(watching, Ok(true)) {
+            self.watched.lock().unwrap().remove(&birth);
+        }
+        watching.map(drop)
+    }
+
+    /// Watches for `birth`'s exit on a thread of its own; false when it has already exited. The thread doesn't keep the engine:
+    /// one shutting down waits for all that do.
+    fn watch_exit(self: &Arc<Self>, birth: &Birth) -> io::Result<bool> {
         // An exact handle (a pidfd on Linux, a kqueue on macOS), read on both sides of its
         // open so PID reuse cannot watch or reclaim a different process. A kernel exit event
         // only wakes reconciliation.
-        let Some(exact) = platform::process::Exact::open(&birth)? else {
-            // Reaped, or a leader whose exit is still tearing down (a large GPU context) with
-            // no handle yet: observe that exit by sampling instead, then wake dispatch.
-            return match birth.ended()? {
-                true => {
-                    self.notify_activity();
-                    Ok(())
-                }
-                false => self.watch_by_sampling(birth),
-            };
-        };
-        let engine = self.clone();
+        let exact = platform::process::Exact::open(birth)?;
+        // Reaped, or a leader whose exit is still tearing down (a large GPU context) with
+        // no handle yet: observe that exit by sampling instead, then wake dispatch.
+        if exact.is_none() && birth.ended()? {
+            self.notify_activity();
+            return Ok(false);
+        }
+        let (engine, birth) = (Arc::downgrade(self), birth.clone());
         std::thread::Builder::new()
-            .name(format!("orphan-{}", birth.pid))
+            .name(format!("exit-of-{}", birth.pid))
             .spawn(move || {
-                if let Err(error) = exact.wait() {
-                    tracing::warn!("orphan kernel observation: {error}");
+                match exact {
+                    Some(exact) => {
+                        if let Err(error) = exact.wait() {
+                            tracing::warn!("process exit observation: {error}");
+                        }
+                    }
+                    // The sample period is how often the exit is looked for, never a deadline.
+                    None => {
+                        while !birth.ended().unwrap_or(true) {
+                            std::thread::sleep(Duration::from_secs(1));
+                        }
+                    }
                 }
-                engine.notify_activity();
-            })?;
-        Ok(())
-    }
-
-    fn watch_by_sampling(self: &Arc<Self>, birth: Birth) -> io::Result<()> {
-        let engine = self.clone();
-        std::thread::Builder::new()
-            .name(format!("exiting-{}", birth.pid))
-            .spawn(move || {
-                // The sample period is how often the exit is looked for, never a deadline.
-                while !birth.ended().unwrap_or(true) {
-                    std::thread::sleep(Duration::from_secs(1));
+                if let Some(engine) = engine.upgrade() {
+                    engine.watched.lock().unwrap().remove(&birth);
+                    engine.notify_activity();
                 }
-                engine.notify_activity();
             })?;
-        Ok(())
+        Ok(true)
     }
 
     /// A previous machine's process has no owner channel and is never adopted: kill that
@@ -2860,6 +2922,46 @@ fn holds_project(root: &Path, project_id: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A worker counts each part's bytes from its own start: an answer said in two parts, one after a thought, is whole, and words
+    /// it says again are told once.
+    #[test]
+    fn a_part_of_an_answer_goes_on_from_the_part_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let engine = Engine::open(&dir.path().join("engine"), store).unwrap();
+        engine.owned.lock().insert(engine.run_key("r1"));
+        for (part_index, part_kind, sequence, byte_offset, delta) in [
+            (0, "text", 1, 0, "I'll look."),
+            (1, "thinking", 2, 0, "Where is it?"),
+            (2, "text", 3, 0, " It's "),
+            (2, "text", 4, 6, "here."),
+            (2, "text", 4, 6, "here."),
+        ] {
+            let frame = executor_api::TextFrame {
+                output: "text".into(),
+                delta: delta.into(),
+                part_kind: part_kind.into(),
+                part_index,
+                sequence,
+                byte_offset,
+                ..Default::default()
+            };
+            engine.observe_text("r1", &frame);
+        }
+        let told: Vec<(Said, String)> = engine
+            .texts_after("r1", &mut BTreeMap::new())
+            .into_iter()
+            .map(|((.., said), _, text)| (said, text))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                (Said::Thinking, "Where is it?".to_owned()),
+                (Said::Answer, "I'll look. It's here.".to_owned())
+            ]
+        );
+    }
 
     #[test]
     fn observe_progress_detail_preserves_units_and_advances_upload_bytes() {

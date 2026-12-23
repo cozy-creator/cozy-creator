@@ -3716,6 +3716,7 @@ fn record(conn: &Connection, row: &RunRow) -> Result<Run> {
     // Past its first attempt, why the one before stopped: a store or project.db not yet given the table has none (cl-1173).
     let retry = (row.attempt > 1).then(|| Retry {
         attempt: row.attempt,
+        replayed_reasoning: None,
         attempts: ATTEMPTS.max(row.attempt),
         why: (conn.query_row("SELECT why FROM run_retries WHERE run = ?1", [row.id.as_str()], |r| r.get::<_, String>(0)).optional())
             .ok()

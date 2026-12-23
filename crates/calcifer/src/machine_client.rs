@@ -1741,6 +1741,9 @@ fn run_events(events: impl Stream<Item = Result<sse::Event, Error>> + Send + 'st
             Ok(event) if event.event == ::api::machine::OUTPUT_TEXT_DELTA => Some(
                 parse(&event.data).map(|delta| RunEvent { sequence: 0, at_ms: 0, event: Event::OutputTextDelta(delta) }),
             ),
+            Ok(event) if event.event == ::api::machine::REASONING_TEXT_DELTA => Some(
+                parse(&event.data).map(|delta| RunEvent { sequence: 0, at_ms: 0, event: Event::ReasoningTextDelta(delta) }),
+            ),
             Ok(event) if Event::NAMES.contains(&event.event.as_str()) => Some(parse(&event.data)),
             Ok(_) => None,
             Err(e) => Some(Err(e)),

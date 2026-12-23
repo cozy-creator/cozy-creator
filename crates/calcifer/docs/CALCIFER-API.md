@@ -285,20 +285,20 @@ a spec.
   A run settled over 30 days ago has dropped `measurements` and each call's, so its `report` is gone. Nothing else
   of a run is ever dropped: its row, `result`, reason, outputs, logs and `calls` stay for good.
 - `GET /v1/runs/{id}/events` (`Last-Event-ID` or `?starting_after=`): `run.*`, `output_item.*`, `run.log`,
-  `run.call`, and the live `run.progress`, `run.waiting` and `output_text.delta`. It ends after the terminal event once every output
+  `run.call`, and the live `run.progress`, `run.waiting`, `output_text.delta` and `reasoning_text.delta`. It ends after the terminal event once every output
   has landed here or failed to.
-- Words a text output makes come as they are made (xs-209): `output_text.delta {output_index, item_id, delta}` (`item_id` the output's
+- Words a text output makes come as they are made (xs-209): `output_text.delta {attempt, output_index, item_id, delta, byte_offset}` (`item_id` the output's
   name, `<name>/<n>` a list's item), each appended to the last; a follower opening mid-run hears the words so far first. While it runs, its
   record's `text` (`[{output, index, text}]`) holds them, from memory only; its `result` holds them whole once it ends.
+- A run sent again (its machine was lost, its GPU failed) may answer in other words. Both kinds of delta say which `attempt` they are of: a later one begins every item again from byte 0, and what came before it is no part of the answer. An attempt that says the same words goes on from them under the first's number, so a follower hears nothing of it.
+- What the model thinks before it answers comes the same way as `reasoning_text.delta {attempt, output_index, item_id, delta, byte_offset}` (cr-445), its `item_id` the answer's and its offsets its own. It is only ever live: no record, `text` or `result` holds it.
 - `POST /v1/openai/responses`: OpenAI's Responses API, for programs that speak it: an SDK with base URL `http://<Calcifer>/v1/openai` (OpenAI's
   own paths, `models` and `files`, are Cozy's under `/v1`) and the bearer as its API key. One ordinary run of
   the function `model` names (`[org/]pkg/fn[@release]`, `:<checkpoint>` its model slot), in the project `metadata.project` names.
-  `input` is a string or one user message of `input_text`, `input_image` and `input_video` (`video_url`) parts, a file as a `data:` URL or
-  `file_id` (`sha256:<hex>`); `instructions` → `system`, `max_output_tokens` → `max_tokens`, `temperature`, `top_p`; `reasoning.effort`
-  `none` turns `thinking` off, any other on at that `reasoning_effort`. `stream: true` answers the Responses events as they happen
-  (`response.created` … `response.output_text.delta` … `response.completed` or `response.failed`), and a client that leaves cancels the
-  run; else the Response once it ends. `tools`, `previous_response_id`, `conversation` and `background` are refused
-  (`unsupported_parameter`); `400 project_required`, `model_reads_no_text`, `url_input_unsupported`, `conversation_unsupported`.
+  `input` is a string, one user message, or the whole conversation, oldest first and ending with the user's message. A `user` message has `input_text`, `input_image` and `input_video` (`video_url`) parts, a file as a `data:` URL or `file_id` (`sha256:<hex>`); an earlier answer is an `assistant` message (`output_text` parts), and a `reasoning` item is what was thought before the answer after it, so a response's `output` goes back in `input` as it is. Nothing is kept between requests: `previous_response_id` and `conversation` are refused (`unsupported_parameter`), as `tools` and `background` are. A conversation is the function's `messages` (`qwen3.5/ask`); a function without them refuses one (`conversation_unsupported`).
+  `instructions` → `system`, `max_output_tokens` → `max_tokens`, `temperature`, `top_p`, each the model's own when unset; `reasoning.effort` `none` turns `thinking` off, any other on at that `reasoning_effort`. Each request gets a fresh `seed`, so asking again answers anew.
+  `stream: true` answers the Responses events as they happen (`response.created` … `response.reasoning_text.delta` … `response.output_text.delta` … `response.completed`, `response.incomplete` or `response.failed`), and a client that leaves cancels the run; else the Response once it ends. What the model thinks is a `reasoning` item before its message, never in the answer. An answer cut short is `incomplete`, its `incomplete_details.reason` `max_output_tokens`, `context_length_exceeded`, or `kv_cache` when the GPU had no room for more of it (`retryable`: the same request may fit later); `usage` counts the prompt tokens it reused as `input_tokens_details.cached_tokens`. A stream whose run starts over with other words ends there, `response.failed` with `answer_restarted`, and cancels the run: words sent can't be taken back.
+  `400 project_required`, `input_empty`, `unsupported_input`, `model_reads_no_text`, `url_input_unsupported`.
 - `GET /v1/openai/models`: OpenAI's model list, `{object: list, data: [{id, object: model, created, owned_by}]}`, of the tools that write words, each
   `id` as `cozy run` and `POST /v1/openai/responses` name it (`qwen3/write`).
 - `POST /v1/runs/{id}/cancel`: `202`, or `200` when it had ended.

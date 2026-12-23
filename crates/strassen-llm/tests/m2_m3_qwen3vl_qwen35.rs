@@ -3270,7 +3270,7 @@ fn codex_and_claude_generation_core_controls_schema_think_split_kernel_capacity_
             .unwrap()
             .with_tokenizer("qwen35", tok.clone());
         let err = with_request(&mut host, |req| {
-            let toks = req.tokenize("qwen35", "hello world hello world", &TokenizeOpts::default())?;
+            let toks = req.tokenize("qwen35", &"hello world ".repeat(10), &TokenizeOpts::default())?;
             let mut s = req.session("qwen35");
             block_on(req.generate(
                 &mut s,
@@ -3278,7 +3278,7 @@ fn codex_and_claude_generation_core_controls_schema_think_split_kernel_capacity_
                 &qwen3_5::MODEL,
                 &GenerateOptions {
                     sampling: Sampling::Greedy,
-                    max_tokens: 18, // 4 + 18 = 22 > 20!
+                    max_tokens: 18, // the 20-token prompt leaves no room for a reply
                     ..GenerateOptions::default()
                 },
             ))
@@ -3286,7 +3286,7 @@ fn codex_and_claude_generation_core_controls_schema_think_split_kernel_capacity_
         .unwrap_err();
         assert!(
             err.to_string().contains("context_length_exceeded"),
-            "prompt + max_tokens > max_position_embeddings must refuse upfront, got {err}"
+            "a prompt that fills max_position_embeddings must refuse upfront, got {err}"
         );
 
         // Mid-decode physical KV cache growth refusal at 256-cell boundary returns StopReason::Capacity

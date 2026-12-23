@@ -13,9 +13,11 @@ default = ["wasm"]
 wasm = ["dep:wasmtime"]
 
 [dependencies]
+api.workspace = true
 executor-api.workspace = true
 hex.workspace = true
 platform = { workspace = true, features = ["seams-core"] }
+serde_json.workspace = true
 sha2.workspace = true
 strassen-media.workspace = true
 thiserror.workspace = true
@@ -23,7 +25,6 @@ tracing.workspace = true
 wasmtime = { version = "51.0.1", optional = true, default-features = false, features = ["cranelift", "runtime", "std", "component-model"] }
 
 [dev-dependencies]
-serde_json.workspace = true
 tempfile.workspace = true
 wat = "1.264.0"
 

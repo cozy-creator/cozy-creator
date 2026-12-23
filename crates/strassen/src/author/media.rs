@@ -337,6 +337,7 @@ impl From<&AuthorError> for ErrorInfo {
             AuthorError::Exec(_) => "exec_error",
             AuthorError::Cancelled => "cancelled",
             AuthorError::ChildCancelled { .. } => "child_cancelled",
+            AuthorError::ContextLengthExceeded { .. } => "context_length_exceeded",
             AuthorError::ResourceExhausted(_) => "resource_exhausted",
             AuthorError::ChildQueueFull { .. } => "child_queue_full",
             AuthorError::ChildDispatch { code, .. } => code.as_str(),

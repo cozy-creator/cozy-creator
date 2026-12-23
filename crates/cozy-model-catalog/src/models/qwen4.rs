@@ -6,7 +6,7 @@ use serde_json::Value;
 use crate::shared::{MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput, TEXTS_RESULT_JSON, TEXT_RESULT_JSON};
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "ask", summary = "Answer each prompt about its text, images and videos, all prompts in one pass.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
+#[cozy(entrypoint = "ask", summary = "Answer a prompt, a batch of prompts, or the next turn of a conversation, about text, images and videos.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct AskInput {
     #[cozy(default = "", max_length = 1048576)]
     pub prompt: String,
@@ -16,22 +16,25 @@ pub struct AskInput {
     pub videos: Vec<StagedMedia>,
     #[cozy(default, max_length = 64, type_json = "{\"list\":{\"fields\":[{\"constraints\":{\"max_length\":1048576,\"min_length\":1},\"name\":\"text\",\"type\":\"str\"},{\"constraints\":{\"max_length\":16},\"default\":[],\"name\":\"images\",\"type\":{\"list\":{\"asset\":\"image\"}},\"wire\":\"optional\"},{\"constraints\":{\"max_length\":16},\"default\":[],\"name\":\"videos\",\"type\":{\"list\":{\"asset\":\"video\"}},\"wire\":\"optional\"}]}}")]
     pub prompts: Vec<Value>,
+    /// The whole conversation so far, oldest first, ending with a `user` turn. Send it again with each new turn.
+    /// An `assistant` turn's `thinking` is what it thought before `text`; each model keeps or drops it as its own template does.
+    #[cozy(default, max_length = 4096, type_json = "{\"list\":{\"fields\":[{\"name\":\"role\",\"type\":{\"literal\":[\"system\",\"user\",\"assistant\"]}},{\"constraints\":{\"max_length\":1048576},\"default\":\"\",\"name\":\"text\",\"type\":\"str\",\"wire\":\"optional\"},{\"constraints\":{\"max_length\":1048576},\"default\":\"\",\"name\":\"thinking\",\"type\":\"str\",\"wire\":\"optional\"},{\"constraints\":{\"max_length\":16},\"default\":[],\"name\":\"images\",\"type\":{\"list\":{\"asset\":\"image\"}},\"wire\":\"optional\"},{\"constraints\":{\"max_length\":16},\"default\":[],\"name\":\"videos\",\"type\":{\"list\":{\"asset\":\"video\"}},\"wire\":\"optional\"}]}}")]
+    pub messages: Vec<Value>,
     #[cozy(default = "", max_length = 1048576)]
     pub system: String,
     #[cozy(default = false)]
     pub thinking: bool,
-    #[cozy(default = 1024, range(1..=32768))]
-    pub max_tokens: i64,
-    #[cozy(default = 0.0, range(0.0..=2.0))]
-    pub temperature: f64,
-    #[cozy(default = 1.0, gt = 0.0, le = 1.0)]
-    pub top_p: f64,
+    #[cozy(range(1..=32768), type_json = "{\"union\":[\"int\",\"null\"]}")]
+    pub max_tokens: Option<i64>,
+    #[cozy(range(0.0..=2.0), type_json = "{\"union\":[\"float\",\"null\"]}")]
+    pub temperature: Option<f64>,
+    #[cozy(gt = 0.0, le = 1.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
+    pub top_p: Option<f64>,
     #[cozy(ge = 0, type_json = "{\"union\":[\"int\",\"null\"]}")]
     pub top_k: Option<i64>,
-    #[cozy(default = 0, range(0..=9007199254740991), type_json = "\"int\"")]
-    pub seed: u64,
-    #[cozy(default = 0.0, range(-2.0..=2.0))]
-    pub presence_penalty: f64,
+    pub seed: Option<u64>,
+    #[cozy(range(-2.0..=2.0), type_json = "{\"union\":[\"float\",\"null\"]}")]
+    pub presence_penalty: Option<f64>,
     #[cozy(default, max_length = 32)]
     pub stop: Vec<String>,
     #[cozy(gt = 0.0, le = 30.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
@@ -46,6 +49,8 @@ pub struct AskInput {
     pub video_end: Option<f64>,
     #[cozy(type_json = "{\"union\":[{\"map\":{\"key\":\"str\",\"value\":\"any\"}},\"null\"]}")]
     pub schema: Option<Value>,
+    #[cozy(advanced)]
+    pub draft_policy: Option<String>,
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
@@ -85,6 +90,8 @@ pub struct CaptionInput {
     pub max_edge: Option<i64>,
     #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
     pub video_end: Option<f64>,
+    #[cozy(advanced)]
+    pub draft_policy: Option<String>,
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
@@ -96,16 +103,18 @@ pub struct WriteInput {
     pub thinking: bool,
     #[cozy(default = "", max_length = 1048576, advanced)]
     pub system: String,
-    #[cozy(default = 1024, range(1..=32768), advanced)]
-    pub max_tokens: i64,
-    #[cozy(default = 0.7, range(0.0..=2.0), advanced)]
-    pub temperature: f64,
-    #[cozy(default = 0.8, gt = 0.0, le = 1.0, advanced)]
-    pub top_p: f64,
-    #[cozy(default = 1.5, range(-2.0..=2.0), advanced)]
-    pub presence_penalty: f64,
+    #[cozy(range(1..=32768), advanced, type_json = "{\"union\":[\"int\",\"null\"]}")]
+    pub max_tokens: Option<i64>,
+    #[cozy(range(0.0..=2.0), advanced, type_json = "{\"union\":[\"float\",\"null\"]}")]
+    pub temperature: Option<f64>,
+    #[cozy(gt = 0.0, le = 1.0, advanced, type_json = "{\"union\":[\"float\",\"null\"]}")]
+    pub top_p: Option<f64>,
+    #[cozy(range(-2.0..=2.0), advanced, type_json = "{\"union\":[\"float\",\"null\"]}")]
+    pub presence_penalty: Option<f64>,
     #[cozy(advanced)]
     pub seed: Option<u64>,
+    #[cozy(advanced)]
+    pub draft_policy: Option<String>,
 }
 
 const ASK_SLOTS: &[SlotSpec] = &[
@@ -157,7 +166,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
     entrypoint_spec::<AskInput>(OutputKind::Text)
         .with_slots(ASK_SLOTS)
         .with_module("qwen4")
-        .with_memoize(true, &[])
+        .with_memoize(true, &["seed"])
         .with_result_json(TEXTS_RESULT_JSON),
     entrypoint_spec::<CaptionInput>(OutputKind::Text)
         .with_slots(CAPTION_SLOTS)
@@ -191,7 +200,7 @@ pub const SPEC: ModelSpec = ModelSpec {
     revision: 2,
     updated_at: "2026-12-18T00:00:00Z",
     title: "Qwen4",
-    summary: "Qwen4: single-turn questions about text, images and videos with Qwen4-35B-A3B",
+    summary: "Qwen4: questions and conversations about text, images and videos with Qwen4-35B-A3B",
     runtime: RuntimeKind::NativeLlm,
     family: "llm",
     application: "qwen4:app",

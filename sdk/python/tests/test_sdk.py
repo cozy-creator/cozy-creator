@@ -11,6 +11,15 @@ import unittest
 from typing import ClassVar
 
 import cozy
+from cozy.types import extract_structured_json
+
+
+class AnswerTests(unittest.TestCase):
+    def test_decoded_llm_json_string_stays_a_string(self) -> None:
+        self.assertEqual(extract_structured_json({"texts": ['"42"'], "json": "42"}), "42")
+
+
+ASKED = '```json\n{"passed": true, "score": 9.3, "feedback": "sharp"}\n```'
 
 
 class ScopedArtifactTests(unittest.TestCase):
@@ -126,17 +135,14 @@ class _MockCalciferHandler(http.server.BaseHTTPRequestHandler):
             with st.lock:
                 st.in_flight -= 1
 
-            if target == "qwen4/ask":
+            if target == "qwen3.5/ask":
                 self._send_json(
                     200,
                     {
                         "run": {
                             "id": f"run-{my_run}",
-                            "status": "completed",
+                            "status": "in_progress",
                             "target": target,
-                            "result": {
-                                "text": '```json\n{"passed": true, "score": 9.3, "feedback": "sharp"}\n```'
-                            },
                         }
                     },
                 )
@@ -195,6 +201,22 @@ class _MockCalciferHandler(http.server.BaseHTTPRequestHandler):
         self._send_json(404, {"error": {"code": "not_found", "message": "not found"}})
 
     def do_GET(self) -> None:
+        if self.path.startswith("/v1/projects/proj-py/runs/") and self.path.split("?")[0].endswith("/events"):
+            run = {"id": self.path.split("/")[5], "status": "completed", "target": "qwen3.5/ask", "result": {"texts": [ASKED]}}
+            # The run starts over partway, and what the second attempt said comes again, as to a client that reconnects.
+            events: list[dict[str, object]] = [
+                {"type": "output_text.delta", "attempt": attempt, "output_index": 0, "item_id": "texts/1", "delta": delta, "byte_offset": 0}
+                for attempt, delta in ((1, "It isn't"), (2, ASKED[:12]), (2, ASKED))
+            ]
+            events.append({"type": "run.completed", "sequence_number": 1, "run": run})
+            payload = "".join(f"data: {json.dumps(event)}\n\n" for event in events).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
         if self.path == "/v1/workflows":
             self._send_json(
                 200,
@@ -320,6 +342,7 @@ class CozyClientIntegrationTests(unittest.TestCase):
             # 4. ask_json parses fenced JSON and accepts ScopedArtifact directly
             verdict = client.ask_json("Grade this image", images=[runs[0].artifact])
             self.assertEqual(verdict, {"passed": True, "score": 9.3, "feedback": "sharp"})
+            self.assertEqual(client.run("qwen3.5/ask", {"prompt": "Grade it"}).streamed_text, ASKED)
 
             # 5. Typed upscale_models + RAII context manager release behavior
             self.assertEqual(

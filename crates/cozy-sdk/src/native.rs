@@ -28,7 +28,7 @@ use crate::types::{
 
 const DEFAULT_MAX_BATCH_CONCURRENCY: usize = 8;
 const MAX_PREPARE_RETRIES: usize = 5;
-const DEFAULT_LLM_TARGET: &str = "qwen4/ask";
+const DEFAULT_LLM_TARGET: &str = "qwen3.5/ask";
 
 /// Configuration for connecting a native [`crate::CozyCtx`] to Calcifer / Engine over HTTP/2.
 #[derive(Clone, Debug)]
@@ -254,6 +254,56 @@ struct RunEventWire {
     item: Option<OutputItemWire>,
     #[serde(default)]
     delta: Option<String>,
+    #[serde(default)]
+    attempt: Option<u32>,
+    #[serde(default)]
+    output_index: u32,
+    #[serde(default)]
+    item_id: String,
+    #[serde(default)]
+    byte_offset: Option<usize>,
+}
+
+/// What a run's text outputs have said: each word once, and all of them one attempt's, for a later one starts them over.
+#[derive(Debug, Default)]
+struct Said {
+    attempt: u32,
+    texts: BTreeMap<(u32, String), String>,
+}
+
+impl Said {
+    fn hear(&mut self, event: RunEventWire) {
+        let Some(delta) = event.delta else {
+            return;
+        };
+        let attempt = event.attempt.unwrap_or_default();
+        if attempt < self.attempt {
+            return;
+        }
+        if attempt > self.attempt {
+            *self = Self {
+                attempt,
+                ..Self::default()
+            };
+        }
+        if event.event_type != "output_text.delta" {
+            return;
+        }
+        let text = self
+            .texts
+            .entry((event.output_index, event.item_id))
+            .or_default();
+        let known = text
+            .len()
+            .checked_sub(event.byte_offset.unwrap_or(text.len()));
+        if let Some(new) = known.and_then(|known| delta.get(known..)) {
+            text.push_str(new);
+        }
+    }
+
+    fn text(self) -> String {
+        self.texts.into_values().collect()
+    }
 }
 
 fn encode_segment(segment: &str) -> String {
@@ -895,7 +945,7 @@ impl NativeBackend {
     ) -> Result<(RunRecordWire, String), CozyError> {
         let mut current = initial;
         let mut outputs = current.output.clone();
-        let mut streamed_text = String::new();
+        let mut said = Said::default();
         let events_path = match project {
             Some(p) => format!(
                 "/v1/projects/{}/runs/{}/events",
@@ -926,14 +976,14 @@ impl NativeBackend {
                 )
             })?;
             for frame in parser.push_bytes(&bytes) {
-                apply_run_sse_frame(&frame, &mut current, &mut outputs, &mut streamed_text)?;
+                apply_run_sse_frame(&frame, &mut current, &mut outputs, &mut said)?;
             }
         }
         for frame in parser.finish() {
-            apply_run_sse_frame(&frame, &mut current, &mut outputs, &mut streamed_text)?;
+            apply_run_sse_frame(&frame, &mut current, &mut outputs, &mut said)?;
         }
         current.output = outputs;
-        Ok((current, streamed_text))
+        Ok((current, said.text()))
     }
 
     pub(crate) async fn join_all(
@@ -1550,21 +1600,21 @@ fn apply_run_sse_frame(
     frame: &SseFrame,
     current: &mut RunRecordWire,
     outputs: &mut Vec<OutputItemWire>,
-    streamed_text: &mut String,
+    said: &mut Said,
 ) -> Result<(), CozyError> {
     if frame.data.trim().is_empty() {
         return Ok(());
     }
-    let ev: RunEventWire = serde_json::from_str(&frame.data).map_err(|e| {
+    let mut ev: RunEventWire = serde_json::from_str(&frame.data).map_err(|e| {
         CozyError::validation("invalid_sse_event", format!("malformed run SSE JSON: {e}"))
     })?;
-    if let Some(run) = ev.run {
+    if let Some(run) = ev.run.take() {
         if !run.output.is_empty() {
             *outputs = run.output.clone();
         }
         *current = run;
     }
-    if let Some(item) = ev.item {
+    if let Some(item) = ev.item.take() {
         if let Some(existing) = outputs.iter_mut().find(|o| {
             (!o.id.is_empty() && o.id == item.id) || (o.name == item.name && o.index == item.index)
         }) {
@@ -1573,11 +1623,7 @@ fn apply_run_sse_frame(
             outputs.push(item);
         }
     }
-    if ev.event_type == "output_text.delta"
-        && let Some(delta) = ev.delta
-    {
-        streamed_text.push_str(&delta);
-    }
+    said.hear(ev);
     Ok(())
 }
 

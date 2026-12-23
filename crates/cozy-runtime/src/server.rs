@@ -58,9 +58,8 @@ use crate::warm_cache::{
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::warm_cache::WarmRunner;
 use cozy_wasm_host::{
-    CancelSignal, CompiledPlugin, EventSink, HostError, LlmRequest, LlmResponse,
-    MAX_RESULT_JSON_BYTES, PluginHostBackend, PluginInvokeContext, WIT_PLUGIN_CONTRACT_VERSION,
-    WasmError, WasmHostEvent, WasmSandboxConfig,
+    CancelSignal, CompiledPlugin, EventSink, HostError, MAX_RESULT_JSON_BYTES, PluginHostBackend,
+    PluginInvokeContext, WIT_PLUGIN_CONTRACT_VERSION, WasmError, WasmHostEvent, WasmSandboxConfig,
 };
 use strassen::internal::kernels::{KernelRegistry, QuantLane, SmArch};
 use strassen::DenoiseGeometry;
@@ -4725,10 +4724,10 @@ impl ExecutorSession {
             tx: mpsc::SyncSender<HostBridgeMsg>,
             cancel_flag: Arc<AtomicBool>,
         }
-        impl BridgeBackend {
-            fn call_raw(
+        impl PluginHostBackend for BridgeBackend {
+            fn call(
                 &mut self,
-                target: &str,
+                function: &str,
                 request_json: &str,
             ) -> std::result::Result<String, HostError> {
                 if self.cancel_flag.load(Ordering::Acquire) {
@@ -4737,7 +4736,7 @@ impl ExecutorSession {
                 let (reply_tx, reply_rx) = mpsc::sync_channel(1);
                 self.tx
                     .send(HostBridgeMsg::CallBuiltin {
-                        target: target.to_owned(),
+                        target: function.to_owned(),
                         request_json: request_json.to_owned(),
                         reply_tx,
                     })
@@ -4746,69 +4745,6 @@ impl ExecutorSession {
                     .recv()
                     .map_err(|_| HostError::internal("wasm host builtin callback closed"))?
                     .map_err(|msg| HostError::new("call_failed", msg, false))
-            }
-        }
-        impl PluginHostBackend for BridgeBackend {
-            fn call(
-                &mut self,
-                function: &str,
-                request_json: &str,
-            ) -> std::result::Result<String, HostError> {
-                self.call_raw(function, request_json)
-            }
-
-            fn llm_ask(&mut self, req: LlmRequest) -> std::result::Result<LlmResponse, HostError> {
-                let target = match req.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
-                    Some(m) if m.contains('/') => m.to_owned(),
-                    Some(m) => format!("{m}/ask"),
-                    None => "_/qwen3.6/ask".to_owned(),
-                };
-                let mut payload = serde_json::Map::new();
-                payload.insert(
-                    "prompt".into(),
-                    json!({
-                        "text": req.prompt,
-                        "references": req.images,
-                    }),
-                );
-                if let Some(system) = req.system {
-                    payload.insert("system".into(), Value::String(system));
-                }
-                if let Some(max_tokens) = req.max_tokens {
-                    payload.insert("max_tokens".into(), json!(max_tokens));
-                }
-                if let Some(temperature) = req.temperature {
-                    payload.insert("temperature".into(), json!(temperature));
-                }
-                if let Some(schema) = req.json_schema {
-                    payload.insert("json_schema".into(), Value::String(schema));
-                }
-                let raw = self.call_raw(&target, &Value::Object(payload).to_string())?;
-                let parsed = serde_json::from_str::<Value>(&raw).ok();
-                let text = parsed
-                    .as_ref()
-                    .and_then(|v| {
-                        v.get("result")
-                            .and_then(|r| r.get("text"))
-                            .or_else(|| v.get("text"))
-                            .and_then(Value::as_str)
-                    })
-                    .map(str::to_owned)
-                    .unwrap_or(raw);
-                let finish_reason = parsed
-                    .as_ref()
-                    .and_then(|v| {
-                        v.get("result")
-                            .and_then(|r| r.get("finish_reason"))
-                            .or_else(|| v.get("finish_reason"))
-                            .and_then(Value::as_str)
-                    })
-                    .map(str::to_owned);
-                Ok(LlmResponse {
-                    text,
-                    model: target,
-                    finish_reason,
-                })
             }
         }
 

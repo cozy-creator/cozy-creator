@@ -1220,7 +1220,9 @@ impl AuthorSession {
     }
 
     pub(crate) fn store_llm_prefix(&mut self, entry: CachedPrefixEntry) {
-        let evicted = self.llm_prefix_cache.insert(entry);
+        let budget = self.backend.engine().vram_budget_bytes();
+        let max_bytes = if budget > 0 { budget / 2 } else { u64::MAX };
+        let evicted = self.llm_prefix_cache.insert(entry, max_bytes);
         for dev in evicted {
             let _ = self.backend.release_tensor(&dev);
         }
