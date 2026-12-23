@@ -2632,6 +2632,7 @@ class Qwen35AskRequest(TypedDict, total=False):
     messages: Sequence[Qwen35AskMessagesItem]
     system: str
     thinking: bool
+    reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None
     max_tokens: int | None
     temperature: float | None
     top_p: float | None
@@ -2663,6 +2664,7 @@ class Qwen35CaptionRequest(TypedDict, total=False):
     prompts: Sequence[Qwen35CaptionPromptsItem]
     system: str
     thinking: bool
+    reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None
     max_tokens: int
     temperature: float
     top_p: float
@@ -2691,6 +2693,7 @@ class Qwen35WriteRequest(TypedDict, total=False):
 
     prompt: PromptInput
     thinking: bool
+    reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None
     system: str
     max_tokens: int | None
     temperature: float | None
@@ -2803,6 +2806,7 @@ class Qwen4AskRequest(TypedDict, total=False):
     messages: Sequence[Qwen4AskMessagesItem]
     system: str
     thinking: bool
+    reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None
     max_tokens: int | None
     temperature: float | None
     top_p: float | None
@@ -2834,6 +2838,7 @@ class Qwen4CaptionRequest(TypedDict, total=False):
     prompts: Sequence[Qwen4CaptionPromptsItem]
     system: str
     thinking: bool
+    reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None
     max_tokens: int
     temperature: float
     top_p: float
@@ -2862,6 +2867,7 @@ class Qwen4WriteRequest(TypedDict, total=False):
 
     prompt: PromptInput
     thinking: bool
+    reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None
     system: str
     max_tokens: int | None
     temperature: float | None

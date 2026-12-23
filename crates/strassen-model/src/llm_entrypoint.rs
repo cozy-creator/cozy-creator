@@ -463,6 +463,7 @@ pub async fn run_llm_plan(
         sampling,
         penalties,
         max_tokens: plan.max_tokens,
+        thinking_limit: reasoning.thinking_limit(),
         stop: stop_bounded,
         stop_tokens: Bounded::empty(),
         grammar,
