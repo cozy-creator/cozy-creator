@@ -22,12 +22,12 @@ use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy, build_latent_keep_weights_f32,
 };
 use strassen_media::edit_preserve::SourceImage;
-use strassen_media::resize::RoundingMode;
+use strassen_media::resize::{RoundingMode, resize_cover_crop_rgba8};
 use strassen_model::diffusion::{
     STAGE_DECODING, STAGE_DENOISING, attach_flow_outpaint_tables, blend_flow_outpaint_velocity,
     bytes_to_vae_bf16_nchw, concat_optional_tensors, decoded_host_tensor_to_rgba8,
     enter_text_encode_stage, finish_rgba8_webp_output, import_rope_pair,
-    reference_conditioned_torch_cpu_noise, resize_rgb8_to_canvas, validate_text_hidden_seq,
+    reference_conditioned_torch_cpu_noise, validate_text_hidden_seq,
 };
 use strassen_model::media::order_edit_reference;
 use strassen_model::prepare::{bounded_steps, denoise_strength, image_guidance};
@@ -36,7 +36,7 @@ use strassen_model::{
     ImageDitPrepareSummary, ImageDitRequestInput, ImageDitResolvedLayout, ImageDitVaeKind,
     ModelError, PrepareMeta, ResolvedImageRef, TextEncodeRequest, TypedEntrypointPackage,
     TypedPrepareCtx, active_primary_edit_frame, image_dit_package, plan_image_dit_geometry,
-    prepare_conditioned_edit_frame_rgb_with_fill, preserve_outpaint_rgb_as_rgba8,
+    prepare_conditioned_edit_frame_rgba_with_fill, preserve_outpaint_rgba8,
     resolve_prepared_or,
 };
 
@@ -48,7 +48,7 @@ use crate::config::{
 };
 use crate::layout::{
     FLUX3_CANVAS, Flux3Region, parse_flux3_normalized_box_slice, parse_flux3_regions,
-    prepare_multi_reference_rgb, prepare_single_reference_rgb, reference_canvas,
+    prepare_multi_reference_rgba, prepare_single_reference_rgba, reference_canvas,
     resolve_flux3_effective_prompt,
 };
 pub use crate::layout::prepared_reference_dims;
@@ -122,7 +122,7 @@ pub fn flux3_klein_latent_noise_spec(
 }
 
 struct PreparedKleinRef {
-    rgb: Vec<u8>,
+    rgba: Vec<u8>,
     width: u32,
     height: u32,
     outpaint_mask: Option<Vec<u8>>,
@@ -130,8 +130,8 @@ struct PreparedKleinRef {
     edit_source: Option<SourceImage>,
 }
 
-fn prepare_klein_reference_rgb(
-    rgb: &[u8],
+fn prepare_klein_reference_rgba(
+    rgba: &[u8],
     src_dims: (u32, u32),
     idx: usize,
     layout: &KleinResolvedLayout,
@@ -155,15 +155,15 @@ fn prepare_klein_reference_rgb(
         // Fall back to post-decode pixel paste only if LatentEarly cannot run (multi-ref downscale).
         let use_pixel_fallback = FLUX3_KLEIN_OUTPAINT_BLEND == OutpaintBlendMode::PixelPaste
             || cond_dims != canvas_dims;
-        let framed = prepare_conditioned_edit_frame_rgb_with_fill(
-            rgb, src_dims, canvas_dims, cond_dims, &ef, use_pixel_fallback, fill, "flux3_klein",
+        let framed = prepare_conditioned_edit_frame_rgba_with_fill(
+            rgba, src_dims, canvas_dims, cond_dims, &ef, use_pixel_fallback, fill, "flux3_klein",
         )?;
         let (ox, oy, ow, oh) = framed.overlap_rect;
         let overlap_tok_rect = framed.outpaint_mask.as_ref().map(|_| {
             (ox / patch_px, oy / patch_px, ow.div_ceil(patch_px), oh.div_ceil(patch_px))
         });
         return Ok(PreparedKleinRef {
-            rgb: framed.cond_rgb,
+            rgba: framed.vae_rgba,
             width: cond_dims.0,
             height: cond_dims.1,
             outpaint_mask: framed.outpaint_mask,
@@ -173,18 +173,18 @@ fn prepare_klein_reference_rgb(
     }
 
     let (src_w, src_h) = src_dims;
-    let (prep_rgb, pw, ph) = if patch_px == FLUX3_PATCH_PX {
+    let (prep_rgba, pw, ph) = if patch_px == FLUX3_PATCH_PX {
         if total_cond_refs <= 1 {
-            let p = prepare_single_reference_rgb(rgb, src_w, src_h)?;
-            (p.rgb8, p.width, p.height)
+            let p = prepare_single_reference_rgba(rgba, src_w, src_h)?;
+            (p.rgba8, p.width, p.height)
         } else {
-            prepare_multi_reference_rgb(rgb, src_w, src_h)?
+            prepare_multi_reference_rgba(rgba, src_w, src_h)?
         }
     } else {
-        (rgb.to_vec(), src_w, src_h)
+        (rgba.to_vec(), src_w, src_h)
     };
     Ok(PreparedKleinRef {
-        rgb: prep_rgb, width: pw, height: ph, outpaint_mask: None, overlap_tok_rect: None,
+        rgba: prep_rgba, width: pw, height: ph, outpaint_mask: None, overlap_tok_rect: None,
         edit_source: None,
     })
 }
@@ -316,9 +316,9 @@ async fn run_klein_entrypoint<'r>(
     for (idx, r) in layout.references.iter().enumerate() {
         let img_handle = req.staged_image(&r.artifact_id)?;
         let host_img = req.open_image(&img_handle).await?;
-        let rgb = host_img.to_rgb8()?;
-        let prepared = prepare_klein_reference_rgb(
-            &rgb,
+        let rgba = host_img.to_rgba8()?;
+        let prepared = prepare_klein_reference_rgba(
+            &rgba,
             (host_img.width(), host_img.height()),
             idx,
             layout,
@@ -332,9 +332,9 @@ async fn run_klein_entrypoint<'r>(
             outpaint_overlap_tok_rect = prepared.overlap_tok_rect;
         }
         let ht = bytes_to_vae_bf16_nchw(
-            &prepared.rgb,
-            3,
-            3,
+            &prepared.rgba,
+            4,
+            vae_cfg.in_channels,
             prepared.width,
             prepared.height,
             "flux3_klein::vae_ref",
@@ -354,17 +354,26 @@ async fn run_klein_entrypoint<'r>(
     {
         let init_handle = req.staged_image(init_id)?;
         let host_img = req.open_image(&init_handle).await?;
-        let canvas_rgb = resize_rgb8_to_canvas(
-            &host_img.to_rgb8()?,
-            host_img.width(),
-            host_img.height(),
+        let init_rgba = host_img.to_rgba8()?;
+        let canvas_rgba = resize_cover_crop_rgba8(
+            &init_rgba,
+            host_img.width() as usize,
+            host_img.height() as usize,
+            layout.width as usize,
+            layout.height as usize,
+            RoundingMode::HalfAwayFromZero,
+        )
+        .map_err(|e| AuthorError::InvalidOp {
+            op: "flux3_klein::resize_canvas".into(),
+            detail: e.to_string(),
+        })?;
+        let ht = bytes_to_vae_bf16_nchw(
+            &canvas_rgba,
+            4,
+            vae_cfg.in_channels,
             layout.width,
             layout.height,
-            RoundingMode::HalfAwayFromZero,
-            "flux3_klein::resize_canvas",
-        )?;
-        let ht = bytes_to_vae_bf16_nchw(
-            &canvas_rgb, 3, 3, layout.width, layout.height, "flux3_klein::vae_init",
+            "flux3_klein::vae_init",
         )?;
         let encoded_canvas = encode_flux2_rgb_adaptive(req, ht, VAE_SLOT, &vae_cfg).await?;
         if is_single_upscale_canvas {
@@ -600,7 +609,7 @@ async fn run_klein_entrypoint<'r>(
     let rgba_full = if layout.upscale {
         rgba_full
     } else {
-        preserve_outpaint_rgb_as_rgba8(
+        preserve_outpaint_rgba8(
             rgba_full, layout.width, layout.height, outpaint_mask.as_deref(),
             raw_edit_source.as_ref(), "flux3_klein::edit_preserve",
         )?
@@ -1217,20 +1226,20 @@ mod tests {
             expected_multi_prep
         );
 
-        // 4. Pixel-level verification of `prepare_klein_reference_rgb` for pure crop and outpaint.
+        // 4. Pixel-level verification of `prepare_klein_reference_rgba` for pure crop and outpaint.
         let (sw, sh) = (64u32, 64u32);
-        let mut striped = vec![0u8; (sw * sh * 3) as usize];
+        let mut striped = vec![0u8; (sw * sh * 4) as usize];
         for y in 0..sh {
             for x in 0..sw {
-                let off = ((y * sw + x) * 3) as usize;
-                let rgb = if x < 16 {
-                    [240u8, 20, 20]
+                let off = ((y * sw + x) * 4) as usize;
+                let rgba = if x < 16 {
+                    [240u8, 20, 20, 255]
                 } else if x < 48 {
-                    [20u8, 220, 20]
+                    [20u8, 220, 20, 255]
                 } else {
-                    [20u8, 20, 240]
+                    [20u8, 20, 240, 255]
                 };
-                striped[off..off + 3].copy_from_slice(&rgb);
+                striped[off..off + 4].copy_from_slice(&rgba);
             }
         }
 
@@ -1240,7 +1249,7 @@ mod tests {
         test_layout.rows = 4;
         test_layout.cols = 8;
         let ef_outpaint = EditFrame { x: -0.5, y: 0.0, w: 2.0, h: 1.0 };
-        let prep_out = prepare_klein_reference_rgb(
+        let prep_out = prepare_klein_reference_rgba(
             &striped, (sw, sh), 0, &test_layout, Some(ef_outpaint), 1, FLUX3_PATCH_PX,
         )
         .unwrap();
@@ -1260,33 +1269,34 @@ mod tests {
         multi_fallback_layout.height = 1024;
         multi_fallback_layout.rows = 64;
         multi_fallback_layout.cols = 128;
-        let big_src = vec![120u8; 1024 * 1024 * 3];
-        let prep_multi_fallback = prepare_klein_reference_rgb(
+        let big_src = [120u8, 120, 120, 255].repeat(1024 * 1024);
+        let prep_multi_fallback = prepare_klein_reference_rgba(
             &big_src, (1024, 1024), 0, &multi_fallback_layout, Some(ef_outpaint), 2, FLUX3_PATCH_PX,
         )
         .unwrap();
         assert_ne!((prep_multi_fallback.width, prep_multi_fallback.height), (2048, 1024));
         assert!(prep_multi_fallback.edit_source.is_some(), "multi-ref 1x downscaled outpaint must fall back to edit_preserve");
-        let center_px = &prep_out.rgb[(32 * 128 + 64) * 3..(32 * 128 + 64) * 3 + 3];
-        assert!(center_px[1] > 200 && center_px[0] < 40 && center_px[2] < 40, "center overlap should stay green: {center_px:?}");
+        let center_px = &prep_out.rgba[(32 * 128 + 64) * 4..(32 * 128 + 64) * 4 + 4];
+        assert!(center_px[1] > 200 && center_px[0] < 40 && center_px[2] < 40 && center_px[3] == 255, "center overlap should stay opaque green: {center_px:?}");
 
         test_layout.width = 64;
         test_layout.height = 128;
         test_layout.rows = 8;
         test_layout.cols = 4;
         let ef_crop = EditFrame { x: 0.25, y: 0.0, w: 0.5, h: 1.0 };
-        let prep_crop = prepare_klein_reference_rgb(
+        let prep_crop = prepare_klein_reference_rgba(
             &striped, (sw, sh), 0, &test_layout, Some(ef_crop), 1, FLUX3_PATCH_PX,
         )
         .unwrap();
         assert_eq!((prep_crop.width, prep_crop.height), (64, 128));
         assert!(prep_crop.outpaint_mask.is_none());
         assert!(prep_crop.edit_source.is_none());
-        let crop_px = &prep_crop.rgb[(64 * 64 + 32) * 3..(64 * 64 + 32) * 3 + 3];
-        assert!(crop_px[1] > 200 && crop_px[0] < 40 && crop_px[2] < 40, "cropped center band should be green: {crop_px:?}");
+        let crop_px = &prep_crop.rgba[(64 * 64 + 32) * 4..(64 * 64 + 32) * 4 + 4];
+        assert!(crop_px[1] > 200 && crop_px[0] < 40 && crop_px[2] < 40 && crop_px[3] == 255, "cropped center band should be opaque green: {crop_px:?}");
 
-        // 5. Transparent RGBA `HostImage` adapts cleanly at FLUX.3 Klein's 3-channel boundary
-        //    (composites over white; transparent garbage RGB never leaks dark/green halos).
+        // 5. Transparent RGBA `HostImage` preserves alpha through RGBA reference prep, composites
+        //    over white at a 3-channel VAE boundary (no dark/green halos), and passes raw alpha
+        //    through at a 4-channel `AlphaVAE` boundary.
         let mut rgba_in = Vec::with_capacity((sw * sh * 4) as usize);
         for _y in 0..sh {
             for x in 0..sw {
@@ -1298,16 +1308,178 @@ mod tests {
             }
         }
         let host_rgba = HostImage::from_rgba8(sw, sh, rgba_in).unwrap();
-        let rgb_boundary = host_rgba.to_rgb8().unwrap();
-        let prep_alpha = prepare_klein_reference_rgb(
-            &rgb_boundary, (sw, sh), 0, &test_layout, None, 1, FLUX3_PATCH_PX,
+        let rgba_raw = host_rgba.to_rgba8().unwrap();
+        let prep_alpha = prepare_klein_reference_rgba(
+            &rgba_raw, (sw, sh), 0, &test_layout, None, 1, FLUX3_PATCH_PX,
         )
         .unwrap();
-        assert_eq!(prep_alpha.rgb.len(), (prep_alpha.width * prep_alpha.height * 3) as usize);
-        let left_px = &prep_alpha.rgb[(((prep_alpha.height / 2) * prep_alpha.width + 4) * 3) as usize..][..3];
-        let right_px = &prep_alpha.rgb[(((prep_alpha.height / 2) * prep_alpha.width + prep_alpha.width - 4) * 3) as usize..][..3];
-        assert!(left_px[0] > 220 && left_px[1] < 40 && left_px[2] < 40, "opaque red subject drifted: {left_px:?}");
-        assert!(right_px[0] > 245 && right_px[1] > 245 && right_px[2] > 245, "transparent bg must composite white: {right_px:?}");
+        assert_eq!(prep_alpha.rgba.len(), (prep_alpha.width * prep_alpha.height * 4) as usize);
+        let left_px = &prep_alpha.rgba[(((prep_alpha.height / 2) * prep_alpha.width + 4) * 4) as usize..][..4];
+        let right_px = &prep_alpha.rgba[(((prep_alpha.height / 2) * prep_alpha.width + prep_alpha.width - 4) * 4) as usize..][..4];
+        assert!(left_px[0] > 220 && left_px[1] < 40 && left_px[2] < 40 && left_px[3] == 255, "opaque red subject drifted: {left_px:?}");
+        assert_eq!(right_px[3], 0, "transparent bg must retain alpha=0 in RGBA prep: {right_px:?}");
+        let ht_3ch = bytes_to_vae_bf16_nchw(
+            &prep_alpha.rgba, 4, 3, prep_alpha.width, prep_alpha.height, "test::3ch",
+        )
+        .unwrap();
+        assert_eq!(ht_3ch.shape(), &[1, 3, prep_alpha.height as usize, prep_alpha.width as usize]);
+        let dec_3ch = decoded_host_tensor_to_rgba8(&ht_3ch, 3, prep_alpha.width, prep_alpha.height, "test::3ch_dec").unwrap();
+        let right_3ch = &dec_3ch[(((prep_alpha.height / 2) * prep_alpha.width + prep_alpha.width - 4) * 4) as usize..][..4];
+        assert!(right_3ch[0] > 245 && right_3ch[1] > 245 && right_3ch[2] > 245 && right_3ch[3] == 255, "3-ch VAE boundary must white-composite transparent bg: {right_3ch:?}");
+        let ht_4ch = bytes_to_vae_bf16_nchw(
+            &prep_alpha.rgba, 4, 4, prep_alpha.width, prep_alpha.height, "test::4ch",
+        )
+        .unwrap();
+        assert_eq!(ht_4ch.shape(), &[1, 4, prep_alpha.height as usize, prep_alpha.width as usize]);
+        let dec_4ch = decoded_host_tensor_to_rgba8(&ht_4ch, 4, prep_alpha.width, prep_alpha.height, "test::4ch_dec").unwrap();
+        let right_4ch = &dec_4ch[(((prep_alpha.height / 2) * prep_alpha.width + prep_alpha.width - 4) * 4) as usize..][..4];
+        assert_eq!(right_4ch[3], 0, "4-ch AlphaVAE boundary must preserve alpha=0: {right_4ch:?}");
+    }
+
+    #[test]
+    fn flux2_adaptive_vae_cpu_roundtrip_supports_3ch_and_4ch_alphavae() {
+        use strassen::author::CheckpointWeightStore;
+        use strassen_model::{HostAuthorSession, LocalRunHarness};
+
+        fn build_synthetic_flux2_vae(
+            channels: usize,
+            conv_out_bias: &[f32],
+        ) -> (AutoencoderKlConfig, Arc<CheckpointWeightStore>) {
+            let cfg = AutoencoderKlConfig {
+                in_channels: channels, latent_channels: 4, out_channels: channels,
+                block_out_channels: vec![4, 4], decoder_block_out_channels: None,
+                layers_per_block: 1, norm_num_groups: 4, ..AutoencoderKlConfig::flux2()
+            };
+            let store = Arc::new(CheckpointWeightStore::new());
+            let conv3 = |key: &str, oc: usize, ic: usize, val: f32, all_ic: bool| {
+                let mut w = vec![0.0_f32; oc * ic * 9];
+                for o in 0..oc {
+                    for i in 0..ic {
+                        if all_ic || o == i {
+                            w[((o * ic + i) * 3 + 1) * 3 + 1] = val * (1.0 + (o as f32) * 0.2);
+                        }
+                    }
+                }
+                store.insert_bf16(VAE_SLOT, format!("{key}.weight"), [oc, ic, 3, 3], &w).unwrap();
+                store.insert_bf16(VAE_SLOT, format!("{key}.bias"), [oc], &vec![0.0_f32; oc]).unwrap();
+            };
+            let eye = |c: usize, s: f32| -> Vec<f32> {
+                let mut w = vec![0.0_f32; c * c];
+                for i in 0..c { w[i * c + i] = s; }
+                w
+            };
+            let norm = |key: &str, c: usize| {
+                store.insert_bf16(VAE_SLOT, format!("{key}.weight"), [c], &vec![1.0_f32; c]).unwrap();
+                store.insert_bf16(VAE_SLOT, format!("{key}.bias"), [c], &vec![0.0_f32; c]).unwrap();
+            };
+            let resnet = |pfx: &str| {
+                norm(&format!("{pfx}.norm1"), 4);
+                conv3(&format!("{pfx}.conv1"), 4, 4, 0.2, false);
+                norm(&format!("{pfx}.norm2"), 4);
+                conv3(&format!("{pfx}.conv2"), 4, 4, 0.2, false);
+            };
+            let mid = |pfx: &str| {
+                resnet(&format!("{pfx}.resnets.0"));
+                norm(&format!("{pfx}.attentions.0.group_norm"), 4);
+                let attn_w = eye(4, 0.1);
+                for leaf in ["to_q", "to_k", "to_v", "to_out.0"] {
+                    store.insert_bf16(VAE_SLOT, format!("{pfx}.attentions.0.{leaf}.weight"), [4, 4], &attn_w).unwrap();
+                    store.insert_bf16(VAE_SLOT, format!("{pfx}.attentions.0.{leaf}.bias"), [4], &[0.0_f32; 4]).unwrap();
+                }
+                resnet(&format!("{pfx}.resnets.1"));
+            };
+
+            conv3("encoder.conv_in", 4, channels, 0.25, true);
+            resnet("encoder.down_blocks.0.resnets.0");
+            conv3("encoder.down_blocks.0.downsamplers.0.conv", 4, 4, 0.5, false);
+            resnet("encoder.down_blocks.1.resnets.0");
+            mid("encoder.mid_block");
+            norm("encoder.conv_norm_out", 4);
+            conv3("encoder.conv_out", 8, 4, 0.5, false);
+            store.insert_bf16(VAE_SLOT, "quant_conv.weight", [8, 8, 1, 1], &eye(8, 1.0)).unwrap();
+            store.insert_bf16(VAE_SLOT, "quant_conv.bias", [8], &[0.0_f32; 8]).unwrap();
+            store.insert_bf16(VAE_SLOT, "post_quant_conv.weight", [4, 4, 1, 1], &eye(4, 1.0)).unwrap();
+            store.insert_bf16(VAE_SLOT, "post_quant_conv.bias", [4], &[0.0_f32; 4]).unwrap();
+            conv3("decoder.conv_in", 4, 4, 0.5, false);
+            mid("decoder.mid_block");
+            for pfx in [
+                "decoder.up_blocks.0.resnets.0", "decoder.up_blocks.0.resnets.1",
+                "decoder.up_blocks.1.resnets.0", "decoder.up_blocks.1.resnets.1",
+            ] { resnet(pfx); }
+            conv3("decoder.up_blocks.0.upsamplers.0.conv", 4, 4, 0.5, false);
+            norm("decoder.conv_norm_out", 4);
+            store.insert_bf16(VAE_SLOT, "decoder.conv_out.weight", [channels, 4, 3, 3], &vec![0.0_f32; channels * 4 * 9]).unwrap();
+            store.insert_bf16(VAE_SLOT, "decoder.conv_out.bias", [channels], conv_out_bias).unwrap();
+            let packed = cfg.packed_latent_channels();
+            for pfx in ["bn", "bn.inv"] {
+                store.insert_f32(VAE_SLOT, format!("{pfx}.weight"), [packed], &vec![1.0_f32; packed]).unwrap();
+                store.insert_f32(VAE_SLOT, format!("{pfx}.bias"), [packed], &vec![0.0_f32; packed]).unwrap();
+                store.insert_f32(VAE_SLOT, format!("{pfx}.running_mean"), [packed], &vec![0.0_f32; packed]).unwrap();
+                store.insert_f32(VAE_SLOT, format!("{pfx}.running_var"), [packed], &vec![1.0_f32; packed]).unwrap();
+            }
+            (cfg, store)
+        }
+
+        let run_pair = |channels: usize, bias: &[f32], img_a: Vec<u8>, img_b: Vec<u8>| {
+            let (cfg, store) = build_synthetic_flux2_vae(channels, bias);
+            let out_c = cfg.out_channels;
+            let mut harness = LocalRunHarness::new();
+            let mut host = HostAuthorSession::open_cpu(Arc::clone(&harness.engine), store)
+                .unwrap()
+                .with_slot_config(VAE_SLOT, &cfg)
+                .unwrap();
+            let (ta, tb, dec_host) = {
+                let mut ctx = harness.ctx().unwrap();
+                host.run_request(&mut ctx, 1, move |req| {
+                    Box::pin(async move {
+                        let ht_a = bytes_to_vae_bf16_nchw(&img_a, 4, cfg.in_channels, 8, 8, "test::enc_a")?;
+                        let ht_b = bytes_to_vae_bf16_nchw(&img_b, 4, cfg.in_channels, 8, 8, "test::enc_b")?;
+                        assert_eq!(ht_a.shape(), &[1, channels, 8, 8]);
+                        let t_a = encode_flux2_rgb_adaptive(req, ht_a, VAE_SLOT, &cfg).await?;
+                        let t_b = encode_flux2_rgb_adaptive(req, ht_b, VAE_SLOT, &cfg).await?;
+                        assert_eq!(t_a.shape(), &[4, 16]);
+                        let dec = decode_flux2_tokens_adaptive(req, &t_a, 2, 2, VAE_SLOT, &cfg).await?;
+                        let va = req.readback(&t_a).await?.to_f32()?;
+                        let vb = req.readback(&t_b).await?.to_f32()?;
+                        let dh = req.readback(&dec).await?;
+                        Ok((va, vb, dh))
+                    })
+                })
+                .unwrap()
+            };
+            assert_eq!(dec_host.shape(), &[1, out_c, 8, 8]);
+            let rgba = decoded_host_tensor_to_rgba8(&dec_host, out_c, 8, 8, "test::dec").unwrap();
+            (ta, tb, rgba)
+        };
+
+        // 1. 3-channel VAE: transparent garbage-green RGBA white-composites identically to opaque
+        //    white on encode, and decodes to uniform RGBA8 with opaque A=255.
+        let (toks_tr, toks_wh, dec3) = run_pair(
+            3, &[0.5, -0.5, 0.0],
+            [0u8, 255, 0, 0].repeat(8 * 8),
+            [255u8, 255, 255, 255].repeat(8 * 8),
+        );
+        assert_eq!(toks_tr, toks_wh, "3-ch VAE must white-composite transparent pixels identically to opaque white");
+        assert!(dec3.len() == 8 * 8 * 4 && dec3.chunks_exact(4).all(|px| px == [191, 64, 128, 255]));
+
+        // 2. 4-channel AlphaVAE: encodes [1, 4, H, W] natively (alpha alters encoded tokens),
+        //    decodes native 4-ch RGBA with A=64, and `preserve_outpaint_rgba8` keeps A=64 intact.
+        let rgba_half_alpha: Vec<u8> = (0..8)
+            .flat_map(|_| (0..8).flat_map(|x| [240u8, 20, 20, if x < 4 { 255 } else { 0 }]))
+            .collect();
+        let (toks_a, toks_o, dec4) = run_pair(
+            4, &[1.0, -1.0, 0.0, -0.5],
+            rgba_half_alpha.clone(),
+            [240u8, 20, 20, 255].repeat(8 * 8),
+        );
+        assert_ne!(toks_a, toks_o, "4-ch AlphaVAE must encode alpha channel into latents");
+        assert!(dec4.len() == 8 * 8 * 4 && dec4.chunks_exact(4).all(|px| px == [255, 0, 128, 64]));
+        let edit_src = SourceImage::rgba8(8, 8, rgba_half_alpha).unwrap();
+        let preserved = preserve_outpaint_rgba8(
+            dec4, 8, 8, Some(&vec![0u8; 8 * 8]), Some(&edit_src), "flux3_klein::edit_preserve",
+        )
+        .unwrap();
+        assert!(preserved.chunks_exact(4).all(|px| px == [255, 0, 128, 64]));
     }
 
     #[test]

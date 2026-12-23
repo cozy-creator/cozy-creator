@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
 use strassen_media::resize::{
-    PadMode, RoundingMode, center_crop_rgb_u8, pad_rgb8, resize_lanczos3_rgb8,
+    PadMode, RoundingMode, center_crop_rgba_u8, pad_rgba8, resize_lanczos_rgba8_premultiplied,
 };
 use strassen_model::ImageCanvasSpec;
 
@@ -31,11 +31,11 @@ pub fn resolve_flux3_klein_size(aspect_w: u32, aspect_h: u32, target_megapixels:
     FLUX3_CANVAS.resolve_aspect_size("FLUX.3 Klein", aspect_w, aspect_h, target_megapixels).map_err(|e| e.to_string())
 }
 
-fn validate_rgb8_buffer(rgb8: &[u8], width: u32, height: u32) -> strassen::Result<()> {
-    let expected = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(3))
+fn validate_rgba8_buffer(rgba8: &[u8], width: u32, height: u32) -> strassen::Result<()> {
+    let expected = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4))
         .ok_or_else(|| strassen::Error::Config("reference image dimensions overflow".into()))?;
-    if width == 0 || height == 0 || rgb8.len() != expected {
-        return Err(strassen::Error::Config(format!("RGB8 buffer length {} != expected {expected} ({width}x{height})", rgb8.len())));
+    if width == 0 || height == 0 || rgba8.len() != expected {
+        return Err(strassen::Error::Config(format!("RGBA8 buffer length {} != expected {expected} ({width}x{height})", rgba8.len())));
     }
     Ok(())
 }
@@ -80,35 +80,35 @@ pub fn prepared_reference_dims(src_w: u32, src_h: u32, total_cond_refs: usize) -
     if total_cond_refs <= 1 { Ok(reference_canvas(src_w, src_h)?.1) } else { Ok(multi_reference_dims(src_w, src_h)?.1) }
 }
 
-/// Prepared single reference image (`rgb8`, `canvas_w`, `canvas_h`, optional crop box).
+/// Prepared single reference image (`rgba8`, `canvas_w`, `canvas_h`, optional crop box).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PreparedSingleReference { pub rgb8: Vec<u8>, pub width: u32, pub height: u32, pub crop_box: Option<(u32, u32, u32, u32)> }
+pub struct PreparedSingleReferenceRgba { pub rgba8: Vec<u8>, pub width: u32, pub height: u32, pub crop_box: Option<(u32, u32, u32, u32)> }
 
-pub fn prepare_single_reference_rgb(rgb8: &[u8], width: u32, height: u32) -> strassen::Result<PreparedSingleReference> {
-    validate_rgb8_buffer(rgb8, width, height)?;
+pub fn prepare_single_reference_rgba(rgba8: &[u8], width: u32, height: u32) -> strassen::Result<PreparedSingleReferenceRgba> {
+    validate_rgba8_buffer(rgba8, width, height)?;
     let ((fit_w, fit_h), (canvas_w, canvas_h)) = reference_canvas(width, height)?;
     let fitted = if (fit_w, fit_h) != (width, height) {
-        resize_lanczos3_rgb8(rgb8, width as usize, height as usize, fit_w as usize, fit_h as usize, RoundingMode::HalfAwayFromZero)
+        resize_lanczos_rgba8_premultiplied(rgba8, width as usize, height as usize, fit_w as usize, fit_h as usize, RoundingMode::HalfAwayFromZero)
             .map_err(|e| strassen::Error::Config(e.to_string()))?
-    } else { rgb8.to_vec() };
+    } else { rgba8.to_vec() };
     if (canvas_w, canvas_h) == (fit_w, fit_h) {
-        return Ok(PreparedSingleReference { rgb8: fitted, width: canvas_w, height: canvas_h, crop_box: None });
+        return Ok(PreparedSingleReferenceRgba { rgba8: fitted, width: canvas_w, height: canvas_h, crop_box: None });
     }
     let (left, top) = ((canvas_w - fit_w) / 2, (canvas_h - fit_h) / 2);
     let mode = if fit_w.min(fit_h) > FLUX3_PATCH_PX { PadMode::Reflect } else { PadMode::Symmetric };
-    let padded = pad_rgb8(&fitted, (fit_w, fit_h), (canvas_w, canvas_h), (left, top), mode).map_err(|e| strassen::Error::Config(e.to_string()))?;
-    Ok(PreparedSingleReference { rgb8: padded, width: canvas_w, height: canvas_h, crop_box: Some((left, top, left + fit_w, top + fit_h)) })
+    let padded = pad_rgba8(&fitted, (fit_w, fit_h), (canvas_w, canvas_h), (left, top), mode).map_err(|e| strassen::Error::Config(e.to_string()))?;
+    Ok(PreparedSingleReferenceRgba { rgba8: padded, width: canvas_w, height: canvas_h, crop_box: Some((left, top, left + fit_w, top + fit_h)) })
 }
 
-pub fn prepare_multi_reference_rgb(rgb8: &[u8], width: u32, height: u32) -> strassen::Result<(Vec<u8>, u32, u32)> {
-    validate_rgb8_buffer(rgb8, width, height)?;
+pub fn prepare_multi_reference_rgba(rgba8: &[u8], width: u32, height: u32) -> strassen::Result<(Vec<u8>, u32, u32)> {
+    validate_rgba8_buffer(rgba8, width, height)?;
     let ((scaled_w, scaled_h), (crop_w, crop_h)) = multi_reference_dims(width, height)?;
     let buf = if (scaled_w, scaled_h) != (width, height) {
-        resize_lanczos3_rgb8(rgb8, width as usize, height as usize, scaled_w as usize, scaled_h as usize, RoundingMode::HalfAwayFromZero)
+        resize_lanczos_rgba8_premultiplied(rgba8, width as usize, height as usize, scaled_w as usize, scaled_h as usize, RoundingMode::HalfAwayFromZero)
             .map_err(|e| strassen::Error::Config(e.to_string()))?
-    } else { rgb8.to_vec() };
+    } else { rgba8.to_vec() };
     if (crop_w, crop_h) == (scaled_w, scaled_h) { return Ok((buf, scaled_w, scaled_h)); }
-    Ok((center_crop_rgb_u8(&buf, scaled_w, scaled_h, crop_w, crop_h).map_err(|e| strassen::Error::Config(e.to_string()))?, crop_w, crop_h))
+    Ok((center_crop_rgba_u8(&buf, scaled_w, scaled_h, crop_w, crop_h).map_err(|e| strassen::Error::Config(e.to_string()))?, crop_w, crop_h))
 }
 
 /// Convert normalized `[x0, y0, x1, y1]` in `[0, 1]` to `[y_min, x_min, y_max, x_max]` on `0..=1000`.
@@ -363,5 +363,42 @@ mod tests {
             &rows,
         );
         assert!(merged.contains("<obj_1>") && !merged.contains("<plan_a>") && merged.contains("red fox") && merged.contains("extra_b"));
+    }
+
+    #[test]
+    fn rgba_reference_prep_preserves_alpha_without_dark_fringes() {
+        let half_split = |w: usize, h: usize, right: [u8; 4]| -> Vec<u8> {
+            (0..h).flat_map(|_| (0..w).flat_map(move |x| if x < w / 2 { [255, 0, 0, 255] } else { right })).collect()
+        };
+        // 1. Single-ref reflect pad (40x36 -> 64x64) & symmetric pad (16x16 -> 64x64) + exact pass-through.
+        let src_pad = half_split(40, 36, [0, 255, 0, 0]);
+        let prep_s = prepare_single_reference_rgba(&src_pad, 40, 36).unwrap();
+        assert_eq!((prep_s.width, prep_s.height, prep_s.crop_box), (64, 64, Some((12, 14, 52, 50))));
+        assert_eq!(&prep_s.rgba8[(32 * 64 + 16) * 4..][..4], &[255, 0, 0, 255]);
+        assert_eq!(&prep_s.rgba8[(32 * 64 + 42) * 4..][..4], &[0, 255, 0, 0]);
+        assert_eq!(&prep_s.rgba8[(32 * 64 + 4) * 4..][..4], &[255, 0, 0, 255]);
+        assert_eq!(prep_s.rgba8[(32 * 64 + 60) * 4 + 3], 0);
+
+        let small = [10u8, 20, 30, 128].repeat(16 * 16);
+        let prep_sym = prepare_single_reference_rgba(&small, 16, 16).unwrap();
+        assert!(prep_sym.width == 64 && prep_sym.height == 64 && prep_sym.rgba8.chunks_exact(4).all(|px| px == [10, 20, 30, 128]));
+        let exact = prepare_single_reference_rgba(&prep_sym.rgba8, 64, 64).unwrap();
+        assert_eq!((exact.crop_box, exact.rgba8), (None, prep_sym.rgba8));
+
+        // 2. Multi-ref center-crop (40x36 -> 32x32) & premultiplied downscale (1040x1040 -> 1024x1024, zero dark fringe).
+        let (crop_rgba, cw, ch) = prepare_multi_reference_rgba(&src_pad, 40, 36).unwrap();
+        assert_eq!((cw, ch), (32, 32));
+        assert_eq!((&crop_rgba[(16 * 32 + 4) * 4..][..4], crop_rgba[(16 * 32 + 28) * 4 + 3]), (&[255u8, 0, 0, 255][..], 0));
+        let (down, dw, dh) = prepare_multi_reference_rgba(&half_split(1040, 1040, [0, 0, 0, 0]), 1040, 1040).unwrap();
+        assert_eq!((dw, dh), (1024, 1024));
+        for px in down[(512 * 1024) * 4..(513 * 1024) * 4].chunks_exact(4) {
+            if px[3] > 0 {
+                assert!(px[0] >= 250 && px[1] == 0 && px[2] == 0, "dark fringe in {px:?}");
+            } else {
+                assert_eq!(px, [0, 0, 0, 0]);
+            }
+        }
+        assert!(prepare_single_reference_rgba(&[0u8; 4], 0, 1).is_err());
+        assert!(prepare_multi_reference_rgba(&[0u8; 3], 1, 1).is_err());
     }
 }

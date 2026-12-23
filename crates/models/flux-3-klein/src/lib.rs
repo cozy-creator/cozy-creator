@@ -34,10 +34,10 @@ pub use entrypoints::{
     format_klein_chat_prompt, package, prepared_reference_dims,
 };
 pub use layout::{
-    FLUX3_CANVAS, Flux3Region, LAYOUT_CANVAS_SCALE, PreparedSingleReference,
+    FLUX3_CANVAS, Flux3Region, LAYOUT_CANVAS_SCALE, PreparedSingleReferenceRgba,
     build_flux3_layout_rows, canvas_box, detect_layout_table, parse_flux3_normalized_box_json,
-    parse_flux3_normalized_box_slice, parse_flux3_regions, prepare_multi_reference_rgb,
-    prepare_single_reference_rgb, reconcile_layout_table, reference_canvas,
+    parse_flux3_normalized_box_slice, parse_flux3_regions, prepare_multi_reference_rgba,
+    prepare_single_reference_rgba, reconcile_layout_table, reference_canvas,
     resolve_flux3_effective_prompt, resolve_flux3_klein_size, split_layout_table, valid_box,
     with_layout_table,
 };

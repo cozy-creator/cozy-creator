@@ -137,12 +137,13 @@ pub use mux::{
 pub use rational::Rational;
 pub use resize::{
     CropRegion, PadMode, RoundingMode, bilinear_interpolate_planes_f32, center_crop_rgb_u8,
-    cover_crop_region, crop_rgb_u8, downsample_rgb8_max_pixels, fit_resize_rgba8_lanczos, pad_rgb8,
-    replicate_pad_nchw_f32, resize_area_chw_f32, resize_bicubic_interleaved_f32,
-    resize_bilinear_rgb8, resize_cover_crop_bicubic_interleaved_f32,
-    resize_cover_crop_lanczos3_chw_f32, resize_cover_crop_plane_u8, resize_cover_crop_rgb8,
-    resize_cover_crop_rgba8, resize_lanczos3_chw_f32, resize_lanczos3_plane_u8,
-    resize_lanczos3_rgb8, resize_lanczos_rgba8_premultiplied, restore_rgb_u8,
+    center_crop_rgba_u8, cover_crop_region, crop_rgb_u8, downsample_rgb8_max_pixels,
+    fit_resize_rgba8_lanczos, pad_rgb8, pad_rgba8, replicate_pad_nchw_f32, resize_area_chw_f32,
+    resize_bicubic_interleaved_f32, resize_bilinear_rgb8,
+    resize_cover_crop_bicubic_interleaved_f32, resize_cover_crop_lanczos3_chw_f32,
+    resize_cover_crop_plane_u8, resize_cover_crop_rgb8, resize_cover_crop_rgba8,
+    resize_lanczos3_chw_f32, resize_lanczos3_plane_u8, resize_lanczos3_rgb8,
+    resize_lanczos_rgba8_premultiplied, restore_rgb_u8,
 };
 pub use tiling::{
     CausalTemporalDecodePlan, CausalTemporalEncodePlan, CausalTemporalWindow, LatentStats,

@@ -1204,4 +1204,71 @@ mod tests {
         let inv_w0 = f32::from_le_bytes(inv_w[..4].try_into().unwrap());
         assert!((inv_w0 - 2.0_f32).abs() < 1e-4, "expected sqrt(3.9999+1e-4)=2.0, got {inv_w0}");
     }
+
+    #[test]
+    fn alphavae_config_infers_four_channels_from_component_and_binds_on_sm120() {
+        use std::collections::BTreeMap;
+        use tensorfs::format::{ClassRef, Config};
+
+        let mk = |key: &str, shape: Vec<u64>| CozyTensor {
+            key: key.into(),
+            dtype: CozyDtype::BF16,
+            shape,
+            body: Body::Data(Location { chunk: 0, offset: 0, length: 0 }),
+        };
+        let tensors = vec![
+            mk("encoder.conv_in.weight", vec![128, 4, 3, 3]),
+            mk("encoder.down_blocks.0.resnets.0.conv1.weight", vec![128, 128, 3, 3]),
+            mk("encoder.down_blocks.1.resnets.0.conv1.weight", vec![256, 128, 3, 3]),
+            mk("encoder.down_blocks.2.resnets.0.conv1.weight", vec![512, 256, 3, 3]),
+            mk("encoder.down_blocks.3.resnets.0.conv1.weight", vec![512, 512, 3, 3]),
+            mk("decoder.conv_in.weight", vec![512, 32, 3, 3]),
+            mk("decoder.conv_out.weight", vec![4, 128, 3, 3]),
+            mk("quant_conv.weight", vec![64, 64, 1, 1]),
+            mk("post_quant_conv.weight", vec![32, 32, 1, 1]),
+            mk("bn.running_mean", vec![128]),
+            mk("bn.running_var", vec![128]),
+        ];
+        let mut stale_cfg = Config::new();
+        stale_cfg.insert("in_channels".into(), serde_json::json!(3));
+        stale_cfg.insert("out_channels".into(), serde_json::json!(3));
+        for cfg_map in [Config::new(), stale_cfg] {
+            let comp = Component {
+                name: "vae".into(),
+                class: ClassRef::new("diffusers", "0.35.0", "AutoencoderKLFlux2"),
+                config: cfg_map,
+                tensors: tensors.clone(),
+                assets: BTreeMap::new(),
+                config_file: None,
+            };
+            let inferred = AutoencoderKlConfig::from_component(&comp).unwrap();
+            assert_eq!((inferred.in_channels, inferred.out_channels, inferred.latent_channels, inferred.patch_size), (4, 4, 32, 2));
+            assert!(inferred.has_batch_norm);
+        }
+
+        // 4-channel Flux2 encode + decode graphs record & bind cleanly on sm_120.
+        let cfg = AutoencoderKlConfig {
+            in_channels: 4, latent_channels: 4, out_channels: 4,
+            block_out_channels: vec![8, 16], decoder_block_out_channels: None,
+            layers_per_block: 1, norm_num_groups: 4, ..AutoencoderKlConfig::flux2()
+        };
+        let resolver = populate_tiny_vae(&cfg);
+        let budget = HardwareBudget {
+            usable_vram_bytes: 1 << 30, vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0,
+        };
+        let check_sm120 = |g: &strassen::OpGraph, expect: &[usize]| {
+            assert_eq!(g.value_desc(g.outputs[0]).unwrap().shape, expect);
+            let ladder = compile_plan_ladder_prepared(g, ExecTarget::Sm120, &budget, |_, _| Ok(1 << 20)).unwrap();
+            for plan in &ladder.plans {
+                bind_cuda_plan(g, plan).unwrap();
+            }
+        };
+        let rgba = TensorDesc::new(vec![1, 4, 8, 8], DType::Bf16, Layout::Nchw);
+        let enc_g = Ops::record(&[("rgba", rgba)], &resolver, |ops, xs| flux2_vae_encode_tokens(ops, xs[0], &cfg)).unwrap();
+        check_sm120(&enc_g, &[4, 16]);
+        let toks = TensorDesc::contiguous(vec![4, 16], DType::F32);
+        let dec_g = Ops::record(&[("tokens", toks)], &resolver, |ops, xs| flux2_vae_decode_tokens(ops, xs[0], 2, 2, &cfg)).unwrap();
+        check_sm120(&dec_g, &[1, 4, 8, 8]);
+    }
 }
