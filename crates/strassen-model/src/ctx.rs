@@ -164,6 +164,16 @@ impl UlyssesContext {
     pub fn broadcast_host_bytes(&self, engine: &Arc<Engine>, rank0_payload: Option<&[u8]>) -> Result<Vec<u8>> {
         Ok(self.pg.broadcast_host_bytes(engine, rank0_payload, 0)?)
     }
+
+    /// Gather uneven (possibly zero-length) host byte shards from every rank onto rank 0 over NCCL.
+    pub fn gather_host_bytes_ragged(
+        &self,
+        engine: &Arc<Engine>,
+        local_bytes: &[u8],
+        rank_byte_counts: &[usize],
+    ) -> Result<Option<Vec<u8>>> {
+        Ok(self.pg.gather_host_bytes_ragged(engine, local_bytes, rank_byte_counts, 0)?)
+    }
 }
 
 /// Safe (`#![forbid(unsafe_code)]`) framing writer `[u32 json_len][json_meta][u64 blob_len][raw_bytes]...`

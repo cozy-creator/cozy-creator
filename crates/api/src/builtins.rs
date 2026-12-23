@@ -932,10 +932,10 @@ mod tests {
                 .as_array()
                 .expect("recipes array")
                 .iter()
-                .any(|r| r["name"] == "upscaler_int8"),
-            "minimax-h3 must not declare upscaler_int8 recipe for force_bf16 Conv3d upscaler"
+                .any(|r| r["name"] == "upscaler_int8" || r["name"] == "w4a8"),
+            "minimax-h3 must not declare upscaler_int8 (force_bf16) or retired w4a8 recipes"
         );
-        assert_eq!(h3.interface().recipes.len(), 6);
+        assert_eq!(h3.interface().recipes.len(), 5);
     }
 
     #[test]

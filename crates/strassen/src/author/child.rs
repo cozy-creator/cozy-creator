@@ -271,10 +271,24 @@ pub trait ChildWaitPermit: Send + Sync {
     /// Reacquire any lazily-suspended GPU grant before performing device work (compute, H2D/D2H,
     /// tensor import/readback, or finishing a request) and surface any sticky reacquire failure.
     fn ensure_device_ready(&self) -> AuthorResult<()> {
-        if let Some(err) = self.reacquire_error() {
-            return Err(err);
+        if !self.resume_if_uncontended()? {
+            return Err(AuthorError::InvalidOp {
+                op: "device_access_while_waiting".into(),
+                detail: "parent GPU is released while another child join is pending".into(),
+            });
         }
         Ok(())
+    }
+
+    /// A completed sibling can return its host result while other joins remain
+    /// pending. Only actual device work requires an affirmative answer.
+    fn resume_if_uncontended(&self) -> AuthorResult<bool> {
+        self.reacquire_error().map_or(Ok(true), Err)
+    }
+
+    /// Host-only activity must leave deferred cleanup queued until reacquisition.
+    fn suspended(&self) -> bool {
+        false
     }
 
     /// Sticky failure recorded if a prior GPU grant reacquisition failed when dropping a
@@ -362,9 +376,17 @@ impl ChildWaitPermit for SharedChildWaitPermit {
         Ok(())
     }
 
-    fn ensure_device_ready(&self) -> AuthorResult<()> {
+    fn suspended(&self) -> bool {
+        let g = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        g.guard.as_ref().is_some_and(|guard| guard.on_resume.is_some()) || self.inner.suspended()
+    }
+
+    fn resume_if_uncontended(&self) -> AuthorResult<bool> {
         {
             let mut g = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            if g.waiters > 0 && g.guard.as_ref().is_some_and(|guard| guard.on_resume.is_some()) {
+                return self.inner.reacquire_error().map_or(Ok(false), Err);
+            }
             if g.deferred_reacquire && g.waiters == 0 {
                 g.deferred_reacquire = false;
                 // Drop the underlying guard while holding `active` so reacquire completes before
@@ -372,11 +394,7 @@ impl ChildWaitPermit for SharedChildWaitPermit {
                 let _ = g.guard.take();
             }
         }
-        self.inner.ensure_device_ready()?;
-        if let Some(err) = self.inner.reacquire_error() {
-            return Err(err);
-        }
-        Ok(())
+        self.inner.resume_if_uncontended()
     }
 
     fn reacquire_error(&self) -> Option<AuthorError> {
@@ -1030,7 +1048,7 @@ impl<'r, O: DeserializeOwned + 'r> Future for ChildFuture<'r, O> {
             this.completed = true;
             this.active_guard = None;
             if let Some(permit) = this.wait_permit.as_deref()
-                && let Err(err) = permit.ensure_device_ready()
+                && let Err(err) = permit.resume_if_uncontended()
             {
                 return Poll::Ready(Err(err));
             }
@@ -1046,7 +1064,7 @@ impl<'r, O: DeserializeOwned + 'r> Future for ChildFuture<'r, O> {
                         this.completed = true;
                         this.active_guard = None;
                         if let Some(permit) = this.wait_permit.as_deref()
-                            && let Err(err) = permit.ensure_device_ready()
+                            && let Err(err) = permit.resume_if_uncontended()
                         {
                             return Poll::Ready(Err(err));
                         }
@@ -1170,7 +1188,7 @@ impl<'r, O: DeserializeOwned + 'r> NextCompleted<'_, 'r, O> {
                 self.children.cursor = (idx + 1) % n;
                 self.active_guard = None;
                 if let Some(permit) = child.wait_permit.as_deref()
-                    && let Err(err) = permit.ensure_device_ready()
+                    && let Err(err) = permit.resume_if_uncontended()
                 {
                     return Some((idx, Err(err)));
                 }

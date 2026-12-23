@@ -31,17 +31,34 @@ const LLM_META_SLOT: &str = "llm_meta";
 const LLM_PLAN_SLOT: &str = "llm_plan";
 const MEDIA_MARKER: &str = "<__media__>";
 
-/// Declared single-text output document (`{"text": "..."}`) for `write` and `qwen3/caption`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, WireSchema)]
-pub struct TextOutput {
-    pub text: String,
+// The catalog classifies both envelopes as text. The child receives the
+// complete JSON record, so selecting its inner field would break decoding.
+macro_rules! text_record {
+    ($name:ident, $field:ident: $ty:ty) => {
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        pub struct $name {
+            pub $field: $ty,
+        }
+
+        impl WireSchema for $name {
+            fn wire_schema_json() -> Value {
+                json!({
+                    "kind": "record",
+                    "fields": [{"name": stringify!($field), "schema": <$ty>::wire_schema_json()}],
+                })
+            }
+            fn wire_output_kind() -> OperationOutputKind {
+                OperationOutputKind::Text
+            }
+            fn wire_output_selector() -> Option<&'static str> {
+                None
+            }
+        }
+    };
 }
 
-/// Declared multi-text output document (`{"texts": [...]}`) for `ask` and `qwen3.5/caption`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, WireSchema)]
-pub struct TextBatchOutput {
-    pub texts: Vec<String>,
-}
+text_record!(TextOutput, text: String);
+text_record!(TextBatchOutput, texts: Vec<String>);
 
 /// Runtime metadata injected into `req.config::<LlmSlotMeta>("llm_meta")` when mounting the LLM.
 #[derive(Debug, Clone, Deserialize)]
@@ -1313,9 +1330,11 @@ fn build_llm_mount_plan(
             kind: SlotMountKind::NativeLlm,
         }],
         extra_slot_configs: BTreeMap::new(),
+        extra_resources: BTreeMap::new(),
         declared_roles: vec![MODEL_SLOT.to_owned(), LLM_META_SLOT.to_owned()],
         warm_key: None,
         primary_quant_slot: None,
+        text_encode_template: None,
         concurrent_llm_worker: true,
     })
 }
@@ -1342,6 +1361,7 @@ pub fn package() -> EntrypointPackage {
         mount_plan: Some(build_llm_mount_plan),
         validate_before_load: Some(validate_llm_before_load),
         is_excluded_adapter_slot: None,
+        resolve_request_adapters: None,
     }
 }
 

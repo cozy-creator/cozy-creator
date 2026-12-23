@@ -374,7 +374,6 @@ impl WorkerLlmHost {
                     engine: w_engine,
                     store,
                     baked_cache,
-                    artifacts: Arc::new(Mutex::new(ArtifactStore::new())),
                     default_slot,
                     slot_configs,
                     tokenizers,
@@ -572,7 +571,6 @@ struct WorkerLoopState {
     engine: Arc<Engine>,
     store: Arc<CheckpointWeightStore>,
     baked_cache: Arc<BakedWeightCache>,
-    artifacts: Arc<Mutex<ArtifactStore>>,
     default_slot: String,
     slot_configs: BTreeMap<String, Value>,
     tokenizers: BTreeMap<String, Tokenizer>,
@@ -645,7 +643,7 @@ struct ActiveTask<'r> {
     cancel_token: CancelToken,
     delta_tx: mpsc::Sender<TextDelta>,
     reply_tx: mpsc::Sender<Result<LlmWorkerOutcome>>,
-    staged_ids: Vec<String>,
+    artifacts: Arc<Mutex<ArtifactStore>>,
     resolved_slot_configs: BTreeMap<String, Value>,
     output_meta: BTreeMap<String, Value>,
     active_stream_item: usize,
@@ -735,11 +733,9 @@ fn handle_idle_cmd(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn admit_job<'r>(
     pool: &RequestPool<'r>,
     dispatch_token: &Arc<DispatchToken>,
-    artifacts_arc: &Arc<Mutex<ArtifactStore>>,
     engine_ref: &Arc<Engine>,
     default_vision_fps: f64,
     job: LlmWorkerJob,
@@ -751,21 +747,22 @@ fn admit_job<'r>(
         let _ = reply_tx.send(Err(ModelError::Cancelled));
         return None;
     }
-    let staged_ids = match stage_entrypoint_media_into_store(
-        artifacts_arc,
+    // Input names are local to the invocation. A failed admission drops its
+    // partial store here without touching any running task or retained weights.
+    let artifacts = Arc::new(Mutex::new(ArtifactStore::new()));
+    if let Err(err) = stage_entrypoint_media_into_store(
+        &artifacts,
         &job.staged_media,
         job.staged_image_max_edge,
         &job.staged_videos,
         default_vision_fps,
         &job.cancel,
     ) {
-        Ok(ids) => ids,
-        Err(err) => {
-            drop(delta_tx);
-            let _ = reply_tx.send(Err(err));
-            return None;
-        }
-    };
+        drop(artifacts);
+        drop(delta_tx);
+        let _ = reply_tx.send(Err(err));
+        return None;
+    }
     let (p_up, p_ev, _res_b, g_cap, g_rep) =
         pool.with_host_mut(|h| h.backend_residency_counters());
     let cancel_token = CancelToken::from_flag(Arc::clone(&job.cancel));
@@ -789,7 +786,7 @@ fn admit_job<'r>(
         cancel_token,
         delta_tx,
         reply_tx,
-        staged_ids,
+        artifacts,
         resolved_slot_configs: job.resolved_slot_configs,
         output_meta: BTreeMap::new(),
         active_stream_item: 0,
@@ -856,13 +853,11 @@ fn run_worker_loop(
         let mut active_had_error = false;
         let engine_ref = Arc::clone(&state.engine);
         let default_vision_fps = state.default_vision_fps();
-        let artifacts_arc = Arc::clone(&state.artifacts);
         let active_counter = Arc::clone(&state.active_count);
 
         {
             let mut host = SessionRequestHost::new(session)
-                .with_default_slot(state.default_slot.clone())
-                .with_artifact_store(Arc::clone(&artifacts_arc));
+                .with_default_slot(state.default_slot.clone());
             for (k, v) in &state.slot_configs {
                 host = host.with_slot_config_json(k, v.clone());
             }
@@ -878,7 +873,6 @@ fn run_worker_loop(
                 if let Some(t) = admit_job(
                     pool,
                     &dispatch_token,
-                    &artifacts_arc,
                     &engine_ref,
                     default_vision_fps,
                     first_submit.0,
@@ -904,7 +898,6 @@ fn run_worker_loop(
                                     if let Some(t) = admit_job(
                                         pool,
                                         &dispatch_token,
-                                        &artifacts_arc,
                                         &engine_ref,
                                         default_vision_fps,
                                         job,
@@ -932,16 +925,11 @@ fn run_worker_loop(
 
                     // Instant cancellation check BEFORE polling this lane.
                     if task.cancel.load(Ordering::Acquire) {
-                        let staged = std::mem::take(&mut task.staged_ids);
                         let reply_tx = task.reply_tx;
                         drop(task.fut);
                         drop(task.delta_tx);
                         pool.with_host_mut(|h| h.reclaim_dropped_handles());
-                        if let Ok(mut art) = artifacts_arc.lock() {
-                            for id in &staged {
-                                art.remove(id);
-                            }
-                        }
+                        drop(task.artifacts);
                         let _ = reply_tx.send(Err(ModelError::Cancelled));
                         active_counter.store(active.len(), Ordering::Release);
                         continue;
@@ -951,6 +939,7 @@ fn run_worker_loop(
                     let mut saved_cfgs: Vec<(String, Option<Value>)> =
                         Vec::with_capacity(task.resolved_slot_configs.len());
                     pool.with_host_mut(|h| {
+                        h.swap_lane_artifacts(&mut task.artifacts);
                         h.set_lane_request_id(Some(task.request_id));
                         h.set_lane_cancel_token(task.cancel_token.clone());
                         h.set_lane_authority_scope(task.authority_scope.clone());
@@ -985,6 +974,7 @@ fn run_worker_loop(
                         task.output_meta = h.swap_lane_output_meta(BTreeMap::new());
                         task.active_stream_item = h.active_stream_item();
                         h.set_lane_request_id(None);
+                        h.swap_lane_artifacts(&mut task.artifacts);
                         h.take_lane_llm_stats()
                     });
                     accumulate_llm_stats(&mut task.llm_stats, step_stats);
@@ -992,23 +982,17 @@ fn run_worker_loop(
                     match poll_res {
                         Poll::Pending => {
                             if task.cancel.load(Ordering::Acquire) {
-                                let staged = std::mem::take(&mut task.staged_ids);
                                 let reply_tx = task.reply_tx;
                                 drop(task.fut);
                                 drop(task.delta_tx);
                                 pool.with_host_mut(|h| h.reclaim_dropped_handles());
-                                if let Ok(mut art) = artifacts_arc.lock() {
-                                    for id in &staged {
-                                        art.remove(id);
-                                    }
-                                }
+                                drop(task.artifacts);
                                 let _ = reply_tx.send(Err(ModelError::Cancelled));
                             } else {
                                 active.push_back(task);
                             }
                         }
                         Poll::Ready(res) => {
-                            let staged = std::mem::take(&mut task.staged_ids);
                             let reply_tx = task.reply_tx;
                             let output_meta = std::mem::take(&mut task.output_meta);
                             let llm_stats = task.llm_stats;
@@ -1026,11 +1010,7 @@ fn run_worker_loop(
                                     h.reclaim_dropped_handles();
                                     h.backend_residency_counters()
                                 });
-                            if let Ok(mut art) = artifacts_arc.lock() {
-                                for id in &staged {
-                                    art.remove(id);
-                                }
-                            }
+                            drop(task.artifacts);
                             let mapped = match res {
                                 Ok(raw_output) => Ok(LlmWorkerOutcome {
                                     raw_output,

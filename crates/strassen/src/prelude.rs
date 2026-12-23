@@ -215,8 +215,8 @@ pub use crate::author::llm::{
 pub use crate::author::media::{
     AlphaMode, Artifact, ArtifactKind, ArtifactRef, Audio, AudioSpec, Bounded, CallId, Canvas,
     Enhance, ErrorInfo, HostImage, HostPixelFormat, Image, ImageChannels, ImageCodec, ImageEncode,
-    Images, Mask, Outcome, PixelRange, PixelSpec, Prompt, RationalFps, TensorArtifact, TensorSpace,
-    Text, Video, VideoInfo, VideoReader, VideoSpec, VideoWriter,
+    Images, Mask, Outcome, PixelRange, PixelSpec, Prompt, RationalFps, SidecarArtifactSpec,
+    TensorArtifact, TensorSpace, Text, Video, VideoInfo, VideoReader, VideoSpec, VideoWriter,
 };
 pub use crate::author::needs::{
     AdapterRef, AdapterSet, AdapterUse, Loras, Needs, RoleNeed, SlotConfig, TokenizeOpts,

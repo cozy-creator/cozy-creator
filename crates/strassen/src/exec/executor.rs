@@ -850,7 +850,17 @@ impl OomStepDownRunner {
         backend: &mut B,
         inputs: &BTreeMap<ValId, Vec<u8>>,
     ) -> Result<(ExecOutput, StepDownReceipt), ExecError> {
-        Self::new().run_host(graph, ladder, backend, inputs)
+        Self::new().run_host_from_tier(graph, ladder, 0, backend, inputs)
+    }
+
+    pub fn run_from_tier<B: ExecBackend>(
+        graph: &OpGraph,
+        ladder: &PlanLadder,
+        start_tier: usize,
+        backend: &mut B,
+        inputs: &BTreeMap<ValId, Vec<u8>>,
+    ) -> Result<(ExecOutput, StepDownReceipt), ExecError> {
+        Self::new().run_host_from_tier(graph, ladder, start_tier, backend, inputs)
     }
 
     /// Execute `ladder` with host-only inputs and an explicit `allow_graph_capture` opt-in (`L1`).
@@ -863,7 +873,7 @@ impl OomStepDownRunner {
     ) -> Result<(ExecOutput, StepDownReceipt), ExecError> {
         Self::new()
             .with_graph_capture(allow_graph_capture)
-            .run_host(graph, ladder, backend, inputs)
+            .run_host_from_tier(graph, ladder, 0, backend, inputs)
     }
 
     /// Execute `ladder` with host-only inputs honoring `self.allow_graph_capture`.
@@ -874,6 +884,17 @@ impl OomStepDownRunner {
         backend: &mut B,
         inputs: &BTreeMap<ValId, Vec<u8>>,
     ) -> Result<(ExecOutput, StepDownReceipt), ExecError> {
+        self.run_host_from_tier(graph, ladder, 0, backend, inputs)
+    }
+
+    pub fn run_host_from_tier<B: ExecBackend>(
+        &self,
+        graph: &OpGraph,
+        ladder: &PlanLadder,
+        start_tier: usize,
+        backend: &mut B,
+        inputs: &BTreeMap<ValId, Vec<u8>>,
+    ) -> Result<(ExecOutput, StepDownReceipt), ExecError> {
         let bound_inputs: BTreeMap<ValId, ExecInput<'_>> = inputs
             .iter()
             .map(|(&val, bytes)| (val, ExecInput::Host(bytes.as_slice())))
@@ -881,6 +902,7 @@ impl OomStepDownRunner {
         let (out, receipt) = Self::run_inner(
             graph,
             ladder,
+            start_tier,
             backend,
             &bound_inputs,
             &BTreeMap::new(),
@@ -912,7 +934,22 @@ impl OomStepDownRunner {
     ) -> Result<(BoundExecOutput, StepDownReceipt), ExecError> {
         Self::new()
             .with_graph_capture(true)
-            .run_bound(graph, ladder, backend, inputs, output_bindings)
+            .run_bound_from_tier(graph, ladder, 0, backend, inputs, output_bindings)
+    }
+
+    /// Execute `ladder` starting from `start_tier` so subsequent denoising steps remember a
+    /// previously discovered lower-VRAM tier instead of OOM-thrashing Tier 0 on every step.
+    pub fn run_with_bindings_from_tier<B: ExecBackend>(
+        graph: &OpGraph,
+        ladder: &PlanLadder,
+        start_tier: usize,
+        backend: &mut B,
+        inputs: &BTreeMap<ValId, ExecInput<'_>>,
+        output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
+    ) -> Result<(BoundExecOutput, StepDownReceipt), ExecError> {
+        Self::new()
+            .with_graph_capture(true)
+            .run_bound_from_tier(graph, ladder, start_tier, backend, inputs, output_bindings)
     }
 
     /// Execute `ladder` with mixed host/device bindings honoring `self.allow_graph_capture`.
@@ -924,9 +961,22 @@ impl OomStepDownRunner {
         inputs: &BTreeMap<ValId, ExecInput<'_>>,
         output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
     ) -> Result<(BoundExecOutput, StepDownReceipt), ExecError> {
+        self.run_bound_from_tier(graph, ladder, 0, backend, inputs, output_bindings)
+    }
+
+    pub fn run_bound_from_tier<B: ExecBackend>(
+        &self,
+        graph: &OpGraph,
+        ladder: &PlanLadder,
+        start_tier: usize,
+        backend: &mut B,
+        inputs: &BTreeMap<ValId, ExecInput<'_>>,
+        output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
+    ) -> Result<(BoundExecOutput, StepDownReceipt), ExecError> {
         Self::run_inner(
             graph,
             ladder,
+            start_tier,
             backend,
             inputs,
             output_bindings,
@@ -940,6 +990,7 @@ impl OomStepDownRunner {
     fn run_inner<B: ExecBackend>(
         graph: &OpGraph,
         ladder: &PlanLadder,
+        start_tier: usize,
         backend: &mut B,
         inputs: &BTreeMap<ValId, ExecInput<'_>>,
         output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
@@ -949,8 +1000,10 @@ impl OomStepDownRunner {
     ) -> Result<(BoundExecOutput, StepDownReceipt), ExecError> {
         let mut attempts = Vec::with_capacity(ladder.plans.len());
         let mut last_oom = String::from("empty plan ladder");
+        let first_tier = start_tier.min(ladder.plans.len().saturating_sub(1));
 
-        for (tier_index, plan) in ladder.plans.iter().enumerate() {
+        for (offset, plan) in ladder.plans.iter().enumerate().skip(first_tier) {
+            let tier_index = offset;
             match backend.execute_bound_plan(
                 graph,
                 plan,
@@ -1417,7 +1470,11 @@ impl ExecBackend for CpuRefBackend {
 
         match &node.op {
             OpKind::BlockEnter(_) | OpKind::BlockExit(_) | OpKind::WeightH2D { .. } => Ok(()),
-            OpKind::RmsNorm { eps, weight } => {
+            OpKind::RmsNorm {
+                eps,
+                weight,
+                zero_centered,
+            } => {
                 let in_desc = input_descs[0];
                 let out_desc = output_descs[0];
                 let in_off = input_slices[0].1.offset as usize;
@@ -1450,7 +1507,10 @@ impl ExecBackend for CpuRefBackend {
                     for c in 0..dim {
                         let v = read_elem_f32(&self.arena, in_off, row_base + c, in_desc.dtype)?;
                         let scale = match weight_pair {
-                            Some((wb, wdt)) => read_elem_f32(wb, 0, c, wdt)?,
+                            Some((wb, wdt)) => {
+                                let raw = read_elem_f32(wb, 0, c, wdt)?;
+                                if *zero_centered { 1.0_f32 + raw } else { raw }
+                            }
                             None => 1.0_f32,
                         };
                         write_elem_f32(
@@ -1601,6 +1661,92 @@ impl ExecBackend for CpuRefBackend {
                     let u = read_elem_f32(&self.arena, up_off, i, up_desc.dtype)?;
                     let silu_g = g / (1.0_f32 + (-g).exp());
                     write_elem_f32(&mut self.arena, out_off, i, out_desc.dtype, silu_g * u)?;
+                }
+                Ok(())
+            }
+            OpKind::SwiGluPacked { gate_first } => {
+                let in_desc = input_descs[0];
+                let in_off = input_slices[0].1.offset as usize;
+                let out_desc = output_descs[0];
+                let out_off = output_slices[0].1.offset as usize;
+                let dim = *out_desc.shape.last().unwrap_or(&1);
+                let out_numel = out_desc.numel().map_err(|e| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: e.to_string(),
+                })?;
+                let rows = out_numel / dim.max(1);
+                for r in 0..rows {
+                    let in_row = r * 2 * dim;
+                    let out_row = r * dim;
+                    for c in 0..dim {
+                        let a = read_elem_f32(&self.arena, in_off, in_row + c, in_desc.dtype)?;
+                        let b = read_elem_f32(&self.arena, in_off, in_row + dim + c, in_desc.dtype)?;
+                        let (g, u) = if *gate_first { (a, b) } else { (b, a) };
+                        let silu_g = g / (1.0_f32 + (-g).exp());
+                        write_elem_f32(&mut self.arena, out_off, out_row + c, out_desc.dtype, silu_g * u)?;
+                    }
+                }
+                Ok(())
+            }
+            OpKind::SwiGluLinear {
+                in_features,
+                out_features,
+                gate_first,
+                weight,
+                bias,
+            } => {
+                let in_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let in_off = input_slices[0].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                let rows = in_desc
+                    .numel()
+                    .map_err(|e| ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: e.to_string(),
+                    })?
+                    / (2 * *in_features).max(1);
+                let w_bytes = resolve_weight_slice(
+                    &self.pinned_weights,
+                    &self.staged_slots,
+                    weight,
+                    weight_slot,
+                )?;
+                let w_dt = weight_dtype(weight)?;
+                let b_info = match bias {
+                    Some(b) => Some((
+                        resolve_weight_slice(&self.pinned_weights, &self.staged_slots, b, weight_slot)?,
+                        weight_dtype(b)?,
+                    )),
+                    None => None,
+                };
+                let mut act_row = vec![0.0f32; *in_features];
+                for r in 0..rows {
+                    let in_row = r * 2 * *in_features;
+                    for k in 0..*in_features {
+                        let a = read_elem_f32(&self.arena, in_off, in_row + k, in_desc.dtype)?;
+                        let b = read_elem_f32(
+                            &self.arena,
+                            in_off,
+                            in_row + *in_features + k,
+                            in_desc.dtype,
+                        )?;
+                        let (g, u) = if *gate_first { (a, b) } else { (b, a) };
+                        act_row[k] = (g / (1.0_f32 + (-g).exp())) * u;
+                    }
+                    let y_row = r * *out_features;
+                    for n in 0..*out_features {
+                        let mut acc = match b_info {
+                            Some((b_bytes, b_dt)) => read_elem_f32(b_bytes, 0, n, b_dt)?,
+                            None => 0.0,
+                        };
+                        let w_row = n * *in_features;
+                        for (k, &xv) in act_row.iter().enumerate() {
+                            let wv = read_elem_f32(w_bytes, 0, w_row + k, w_dt)?;
+                            acc += xv * wv;
+                        }
+                        write_elem_f32(&mut self.arena, out_off, y_row + n, out_desc.dtype, acc)?;
+                    }
                 }
                 Ok(())
             }

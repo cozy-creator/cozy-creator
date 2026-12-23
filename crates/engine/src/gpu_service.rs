@@ -1561,6 +1561,13 @@ fn gpu_request_queued(engine: &Engine, root: Option<&RootKey>) -> bool {
     false
 }
 
+/// Apply the same per-device rule when recording a run, looking up timings
+/// and publishing the cap to Calcifer. An unknown capacity cannot establish
+/// that a configured limit is redundant.
+pub(crate) fn effective_memory_limit(limit: Option<u64>, capacity: u64) -> Option<u64> {
+    limit.filter(|&bytes| bytes > 0 && (capacity == 0 || bytes < capacity))
+}
+
 impl Pool {
     pub(crate) fn new(root: &Path, config: GpuConfig, store: Arc<Store>) -> io::Result<Arc<Self>> {
         Self::new_with_spawner(root, config, store, None)
@@ -1964,22 +1971,12 @@ impl Pool {
     fn remove_resident_vram_for_pid(&self, pid: u32, which: &[String]) {
         self.resident_accounting.lock().unwrap().retain(|k, e| !(e.pid == Some(pid) && which.iter().any(|c| c == &k.construction)));
     }
-    /// Effective per-GPU VRAM limit in bytes (`0` when uncapped or at/above physical VRAM).
+    /// Timings are machine-wide. Keep them separate whenever the configured
+    /// cap constrains any GPU, even if another card is smaller than the cap.
     pub(crate) fn memory_limit_bytes(&self) -> u64 {
-        let Some(limit) = self.config.gpu_memory_limit.filter(|&l| l > 0) else {
-            return 0;
-        };
-        let physical_min = self
-            .config
-            .inventory
-            .iter()
-            .map(|g| g.memory_bytes)
-            .filter(|&b| b > 0)
-            .min();
-        match physical_min {
-            Some(phys) if limit >= phys => 0,
-            _ => limit,
-        }
+        self.config.inventory.iter()
+            .find_map(|g| effective_memory_limit(self.config.gpu_memory_limit, g.memory_bytes))
+            .unwrap_or(0)
     }
 
     fn tracked_resident_bytes_on(&self, ordinal: usize, pid: Option<u32>) -> u64 {
