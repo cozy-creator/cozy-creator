@@ -483,9 +483,9 @@ impl MinimaxH3Config {
             Self::fl2va()
         };
 
-        let json: serde_json::Value =
-            serde_json::from_slice(&tensorfs::format::config_json(&component.config))
-                .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+        let json: serde_json::Value = component
+            .config_as()
+            .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
 
         let get_u64 = |key: &str| json.get(key).and_then(serde_json::Value::as_u64);
         let get_f64 = |key: &str| json.get(key).and_then(serde_json::Value::as_f64);

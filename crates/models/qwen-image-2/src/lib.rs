@@ -137,9 +137,9 @@ impl QwenImage2Config {
 
     pub fn from_component(component: &Component) -> Result<Self> {
         let mut cfg = Self::base_21();
-        let json: serde_json::Value =
-            serde_json::from_slice(&tensorfs::format::config_json(&component.config))
-                .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+        let json: serde_json::Value = component
+            .config_as()
+            .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
         let get_u64 = |k: &str| json.get(k).and_then(serde_json::Value::as_u64);
         let (mut max_blk, mut img_h, mut img_c, mut out_c) = (None, None, None, None);
         let (mut txt_c, mut t_c, mut hd_norm, mut ratio_out) = (None, None, None, None);
