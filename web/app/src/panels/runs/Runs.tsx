@@ -44,6 +44,11 @@ function RunRow({ run, now, box }: { run: Run; now: number; box?: string }) {
           {box ? <span className="nm">{box}</span> : <span className="nm">{target(run)}</span>}
           <span className="sp" />
           <small>{statusWord(run)}</small>
+          {run.gpu_width != null && run.gpu_width > 0 && (
+            <span className="gpu-tag" title={run.gpu ?? undefined}>
+              {run.gpu_width}× GPU
+            </span>
+          )}
           {run.machine && <small>{run.machine}</small>}
           <small>{runTime(run, now)}</small>
         </span>

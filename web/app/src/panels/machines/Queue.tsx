@@ -9,18 +9,34 @@ import { Icon } from "../../ui/Icon"
 import { Bar, Section, useNow } from "../common"
 import { ordinal } from "../format"
 import { downloadWait, runName as runLabel, settled, waitWords, workWords } from "../runs/words"
-import { activeActivity, anchorOf, clientFraction, clientFrom, clientFunction, clientWords, fetchedWords, fetchesWords, fractionOf, gpuLabel, isMultiGpu, namedOf, operationName, runName, showRow, speculativeFraction, speculativeOf, type SpeculativePreload, speculativeWords, waitersWords, waitingWords, waitsOnOf } from "./activity"
+import { activeActivity, anchorOf, clientFraction, clientFrom, clientFunction, clientWords, fetchedWords, fetchesWords, fractionOf, gpuLabel, namedOf, operationName, resolvedRunGpus, runName, segmentByGpu, showRow, speculativeFraction, speculativeOf, type SpeculativePreload, speculativeWords, waitersWords, waitingWords, waitsOnOf } from "./activity"
 
 const sentence = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
 
-function GpuTag({ gpus, multiGpu }: { gpus?: readonly number[] | null; multiGpu: boolean }) {
-  const label = gpuLabel(gpus, multiGpu)
+function GpuTag({ gpus }: { gpus?: readonly number[] | null }) {
+  const label = gpuLabel(gpus)
   if (!label) return null
   return (
     <span className="gpu-tag" data-gpus={label}>
       {label}
     </span>
   )
+}
+
+type QueueItem =
+  | { kind: "operation"; key: string; operation: Operation }
+  | { kind: "run"; key: string; held: LiveRun }
+  | { kind: "client"; key: string; other: ClientRun }
+
+function queueItemGpus(item: QueueItem, machine: Machine): number[] {
+  if (item.kind === "operation") return []
+  if (item.kind === "client") {
+    return resolvedRunGpus(item.other.gpus, item.other.width, Boolean(item.other.running), machine)
+  }
+  const { held } = item
+  if (held.run?.status === "canceled") return []
+  const active = held.state === "running" || held.state === "starting"
+  return resolvedRunGpus(held.gpus, held.run?.gpu_width, active, machine)
 }
 
 /** Running first, then getting ready, then queued in line order. */
@@ -54,19 +70,18 @@ function OperationRow({ operation }: { operation: Operation }) {
   )
 }
 
-function RunRow({ held, activity, project, boxes, now, multiGpu }: { held: LiveRun; activity: Operation[]; project: string | null; boxes: Map<number, string>; now: number; multiGpu: boolean }) {
+function RunRow({ held, activity, project, boxes, now, rowGpus }: { held: LiveRun; activity: Operation[]; project: string | null; boxes: Map<number, string>; now: number; rowGpus: number[] }) {
   const to = useTo()
   const run: Run | null | undefined = held.run
   const state = held.state
   const going = state === "running"
-  const activeGpus = state === "running" || state === "starting" ? held.gpus : undefined
   if (held.locked || !run || (run.project_id && run.project_id !== project)) {
     return (
       <li className="qrow" data-queue="run" data-state={state}>
         <span className={`dot ${going ? "work" : "idle"}`} />
         <b>{held.locked ? "A locked project's run" : run ? "Another project's run" : "A run this computer has no record of"}</b>
         <span className="row-end">
-          <GpuTag gpus={activeGpus} multiGpu={multiGpu} />
+          <GpuTag gpus={rowGpus} />
           <span className="kind">{sentence(state)}</span>
         </span>
       </li>
@@ -102,7 +117,7 @@ function RunRow({ held, activity, project, boxes, now, multiGpu }: { held: LiveR
         <b title={run.target}>{runName(run, boxes)}</b>
       )}
       <span className="row-end">
-        <GpuTag gpus={state !== "queued" && !waited.length && run.status !== "canceled" ? held.gpus : undefined} multiGpu={multiGpu} />
+        <GpuTag gpus={!waited.length ? rowGpus : undefined} />
         <span className="kind">{run.project_id ? `Run ${runLabel(run)}` : "Job"}</span>
       </span>
       {going && !on && !canceling && fraction != null && <Bar fraction={fraction} />}
@@ -118,14 +133,14 @@ function RunRow({ held, activity, project, boxes, now, multiGpu }: { held: LiveR
 }
 
 /** A run another computer sent, as the machine says it (cl-1193): what it runs, from which computer, how far. */
-function ClientRow({ other, now, multiGpu }: { other: ClientRun; now: number; multiGpu: boolean }) {
+function ClientRow({ other, now, rowGpus }: { other: ClientRun; now: number; rowGpus: number[] }) {
   const fraction = clientFraction(other)
   return (
     <li className="qrow" data-queue="client" data-state={other.running ? "running" : "queued"}>
       <span className={`dot ${other.running ? "work" : "idle"}`} />
       <b title={other.function}>{clientFunction(other)}</b>
       <span className="row-end">
-        <GpuTag gpus={other.running ? other.gpus : undefined} multiGpu={multiGpu} />
+        <GpuTag gpus={rowGpus} />
         <span className="kind">{clientFrom(other)}</span>
       </span>
       {fraction !== undefined && <Bar fraction={fraction} />}
@@ -134,7 +149,7 @@ function ClientRow({ other, now, multiGpu }: { other: ClientRun; now: number; mu
   )
 }
 
-function SpeculativeQueueRow({ item, multiGpu }: { item: SpeculativePreload; multiGpu: boolean }) {
+function SpeculativeQueueRow({ item }: { item: SpeculativePreload }) {
   const fraction = speculativeFraction(item)
   return (
     <li className="qrow speculative" data-queue="speculative" data-preload={item.key}>
@@ -143,7 +158,7 @@ function SpeculativeQueueRow({ item, multiGpu }: { item: SpeculativePreload; mul
       </span>
       <b title={item.subject || item.label}>{item.label}</b>
       <span className="row-end">
-        <GpuTag gpus={item.stage === "loading" ? item.gpus : undefined} multiGpu={multiGpu} />
+        <GpuTag gpus={item.stage === "loading" ? item.gpus : undefined} />
         <span className="kind">Preload</span>
       </span>
       {fraction !== undefined && <Bar fraction={fraction} />}
@@ -152,8 +167,8 @@ function SpeculativeQueueRow({ item, multiGpu }: { item: SpeculativePreload; mul
   )
 }
 
-/** What it's doing and what waits (Paul 11-16, "it's run queue, list of jobs / operations queued up / in progress"): its downloads and
- *  installs with how far they are, then its runs in the order they go, each once. Kept by the machines' stream. */
+/** What it's doing and what waits (Paul 11-16, "it's run queue, list of jobs / operations queued up / in progress"): segmented by GPU
+ *  (per-GPU, combined when a multi-GPU job spans them, plus general queue for non-GPU-specific jobs; Owner decision 2026-12-23). */
 export function Queue({ machine, status }: { machine: Machine; status: MachineStatus }) {
   const { client, stream } = useConnection()
   const to = useTo()
@@ -168,29 +183,58 @@ export function Queue({ machine, status }: { machine: Machine; status: MachineSt
   const runs = [...(status.runs ?? [])].sort(order)
   const others = [...(status.others ?? [])].sort((a, b) => Number(Boolean(b.running)) - Number(Boolean(a.running)))
   const speculative = speculativeOf(machine, activeProject, !readable)
-  const multiGpu = isMultiGpu(machine)
   const now = useNow(runs.some((held) => held.run && !settled(held.run)) || others.length > 0)
+  const items: QueueItem[] = [
+    ...operations.map((operation): QueueItem => ({ kind: "operation", key: operation.id, operation })),
+    ...runs.map((held, at): QueueItem => ({ kind: "run", key: held.id || `locked ${at}`, held })),
+    ...others.map((other, at): QueueItem => ({ kind: "client", key: `client ${at}`, other })),
+  ]
+  const segments = segmentByGpu(machine, items, (item) => queueItemGpus(item, machine))
+  const hasGpuSegments = segments.some((segment) => segment.kind === "gpu")
+  const renderItem = (item: QueueItem) => {
+    if (item.kind === "operation") return <OperationRow key={item.key} operation={item.operation} />
+    const rowGpus = queueItemGpus(item, machine)
+    if (item.kind === "run")
+      return <RunRow key={item.key} held={item.held} activity={activity} project={activeProject} boxes={boxes} now={now} rowGpus={rowGpus} />
+    return <ClientRow key={item.key} other={item.other} now={now} rowGpus={rowGpus} />
+  }
   return (
     <Section title="Queue">
-      {operations.length || runs.length || others.length ? (
-        <ul className="queue">
-          {operations.map((operation) => (
-            <OperationRow key={operation.id} operation={operation} />
-          ))}
-          {runs.map((held, at) => (
-            <RunRow key={held.id || `locked ${at}`} held={held} activity={activity} project={activeProject} boxes={boxes} now={now} multiGpu={multiGpu} />
-          ))}
-          {others.map((other, at) => (
-            <ClientRow key={`client ${at}`} other={other} now={now} multiGpu={multiGpu} />
-          ))}
-        </ul>
+      {segments.length ? (
+        hasGpuSegments ? (
+          <div className="gpu-segments">
+            {segments.map((segment) => (
+              <div
+                key={segment.key}
+                className="gpu-segment"
+                data-segment={segment.key}
+                data-segment-kind={segment.kind}
+              >
+                <div className="gpu-segment-head">
+                  <span className="gpu-segment-label">{segment.kind === "general" ? "General queue" : segment.label}</span>
+                  {segment.detail && <span className="gpu-segment-detail">{segment.detail}</span>}
+                </div>
+                {segment.idle ? (
+                  <p className="gpu-segment-idle">
+                    <span className="dot idle" />
+                    Idle
+                  </p>
+                ) : (
+                  <ul className="queue">{segment.items.map(renderItem)}</ul>
+                )}
+              </div>
+            ))}
+          </div>
+        ) : (
+          <ul className="queue">{segments[0].items.map(renderItem)}</ul>
+        )
       ) : (
         <p className="muted">Nothing running or queued.</p>
       )}
       {speculative.length > 0 && (
         <ul className="queue queue-speculative" aria-label="Preloads">
           {speculative.map((item) => (
-            <SpeculativeQueueRow key={item.key} item={item} multiGpu={multiGpu} />
+            <SpeculativeQueueRow key={item.key} item={item} />
           ))}
         </ul>
       )}

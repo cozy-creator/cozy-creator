@@ -125,6 +125,16 @@ function NumberedRun() {
       <KV
         rows={[
           ["Machine", run.machine && <Link className="more" to={to(`machines/${encodeURIComponent(run.machine)}`)}>{run.machine}</Link>],
+          [
+            "GPU",
+            run.gpu && run.gpu_width && run.gpu_width > 0
+              ? `${run.gpu_width}× ${run.gpu}`
+              : run.gpu
+                ? run.gpu
+                : run.gpu_width && run.gpu_width > 0
+                  ? `${run.gpu_width}× GPU`
+                  : null,
+          ],
           ["Attempt", run.retry && attemptWords(run.retry).replace(/^attempt /, "")],
           ["Waiting", run.queue_position == null ? wait : `${run.queue_position === 1 ? "Next in line" : `${run.queue_position - 1} ahead of it`}${wait ? ` (${wait.charAt(0).toLowerCase()}${wait.slice(1)})` : ""}`],
           ["Time left", live && !canceling ? eta(run) : null],

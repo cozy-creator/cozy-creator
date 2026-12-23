@@ -18,15 +18,21 @@ export type Doing =
   | { kind: "hold"; key: string; words: string }
   | { kind: "boot"; key: string; words: string }
 
-/** Whether `machine` has more than one GPU (when per-run GPU badges are helpful instead of redundant; cl-1420). */
+/** Whether `machine` has more than one GPU. */
 export const isMultiGpu = (machine: Machine | undefined): boolean => (machine?.status?.gpus?.length ?? 0) > 1
 
-/** Concise label for the GPU(s) an active load or inference run occupies on a multi-GPU machine (cl-1420):
+/** Deduplicated, ascending non-negative physical GPU indices. */
+export function normalizeGpus(gpus: readonly number[] | null | undefined): number[] {
+  if (!gpus?.length) return []
+  return [...new Set(gpus)].filter((index) => Number.isInteger(index) && index >= 0).sort((a, b) => a - b)
+}
+
+/** Concise label for the GPU(s) a load, inference run, or GPU queue lane occupies:
  *  `[0]` -> `GPU 0`, `[0, 1]` -> `GPU 0–1`, `[0, 1, 2, 3]` -> `GPU 0–3`, `[0, 2]` -> `GPU 0, 2`.
- *  Hidden on single-GPU machines (`multiGpu === false`) and when no GPUs are assigned yet. */
-export function gpuLabel(gpus: readonly number[] | null | undefined, multiGpu = true): string | undefined {
-  if (!multiGpu || !gpus?.length) return undefined
-  const sorted = [...new Set(gpus)].filter((index) => Number.isInteger(index) && index >= 0).sort((a, b) => a - b)
+ *  Shown on both single-GPU and multi-GPU machines whenever GPUs are assigned (Owner decision 2026-12-23). */
+export function gpuLabel(gpus: readonly number[] | null | undefined, show = true): string | undefined {
+  if (!show) return undefined
+  const sorted = normalizeGpus(gpus)
   if (!sorted.length) return undefined
   if (sorted.length === 1) return `GPU ${sorted[0]}`
   const ranges: string[] = []
@@ -43,6 +49,163 @@ export function gpuLabel(gpus: readonly number[] | null | undefined, multiGpu = 
   }
   ranges.push(start === end ? `${start}` : `${start}\u2013${end}`)
   return `GPU ${ranges.join(", ")}`
+}
+
+/** Sorted physical GPU indices reported by `machine` (excluding out-of-service GPUs when `healthyOnly` is true). */
+export function machineGpuIndices(machine: Machine | undefined, healthyOnly = false): number[] {
+  const statusGpus = machine?.status?.gpus
+  if (statusGpus) {
+    return normalizeGpus(
+      (healthyOnly ? statusGpus.filter((gpu) => !gpu.out_of_service) : statusGpus).map((gpu) => gpu.index),
+    )
+  }
+  const rental = machine?.rental
+  if (rental && rental.gpus > 0 && rental.accelerator.toLowerCase() !== "cpu") {
+    return Array.from({ length: rental.gpus }, (_, index) => index)
+  }
+  return []
+}
+
+/** Effective physical GPU indices for a run or client job. Trusts explicit `gpus` whenever provided
+ *  (active runs or GPU-pinned queued runs), and only infers the machine's full GPU set when an active
+ *  run reports `width === machineGpus.length` on an older node that omitted explicit indices. */
+export function resolvedRunGpus(
+  gpus: readonly number[] | null | undefined,
+  width: number | null | undefined,
+  active: boolean,
+  machine: Machine | undefined,
+): number[] {
+  const explicit = normalizeGpus(gpus)
+  if (explicit.length) return explicit
+  if (!active || !width || width <= 0) return []
+  const healthy = machineGpuIndices(machine, true)
+  if (healthy.length > 0 && width === healthy.length) return healthy
+  const all = machineGpuIndices(machine, false)
+  if (all.length > 0 && width === all.length) return all
+  return []
+}
+
+/** Effective physical GPU indices occupied by (or explicitly pinned to) a `Doing` item on `machine`. */
+export function doingGpus(doing: Doing, machine: Machine | undefined): number[] {
+  if (doing.kind === "run") {
+    if (doing.run.status === "canceled") return []
+    return resolvedRunGpus(doing.gpus, doing.run.gpu_width, working(doing.run, doing.on), machine)
+  }
+  if (doing.kind === "other") {
+    return normalizeGpus(doing.gpus)
+  }
+  if (doing.kind === "client") {
+    return resolvedRunGpus(doing.other.gpus, doing.other.width, Boolean(doing.other.running), machine)
+  }
+  return []
+}
+
+/** One GPU-segmented section of a machine's dropdown or queue (`GPU 0`, `GPU 1`, `GPU 0–1`, or general `Queue`). */
+export interface GpuSegment<T> {
+  key: string
+  kind: "gpu" | "general"
+  label: string
+  detail?: string
+  gpus: number[]
+  items: T[]
+  idle: boolean
+}
+
+/** Segments a machine's activity or queue items by physical GPU placement (Owner decision 2026-12-23):
+ *  - Multi-GPU combined jobs (e.g. `[0, 1]`) form one combined lane (`GPU 0–1`) that consumes those GPUs.
+ *  - Remaining GPUs on a multi-GPU machine each get a per-GPU lane (`GPU 0`, `GPU 1`, ...); when at least
+ *    one GPU is active, unoccupied healthy GPUs are emitted with `idle: true` so free capacity is visible at a glance.
+ *  - Non-GPU-specific items (downloads, installs, holds, boots, unassigned queued runs) go into a separate `Queue` lane.
+ *  - When `items` is empty, returns `[]` so idle machines keep their clean empty state. */
+export function segmentByGpu<T>(
+  machine: Machine | undefined,
+  items: readonly T[],
+  gpusOf: (item: T) => readonly number[] | null | undefined,
+): GpuSegment<T>[] {
+  if (!items.length) return []
+
+  const grouped = new Map<string, { gpus: number[]; items: T[] }>()
+  const general: T[] = []
+
+  for (const item of items) {
+    const gpus = normalizeGpus(gpusOf(item))
+    if (!gpus.length) {
+      general.push(item)
+      continue
+    }
+    const key = gpus.join(",")
+    const existing = grouped.get(key)
+    if (existing) existing.items.push(item)
+    else grouped.set(key, { gpus, items: [item] })
+  }
+
+  const statusGpus = machine?.status?.gpus ?? []
+  const healthyIndices = machineGpuIndices(machine, true)
+  const gpuNames = new Map(statusGpus.map((gpu) => [gpu.index, gpu.name]))
+  const distinctModels = new Set(statusGpus.map((gpu) => gpu.name).filter(Boolean))
+  const heterogeneous = distinctModels.size > 1
+
+  const coveredByCombined = new Set<number>()
+  for (const { gpus } of grouped.values()) {
+    if (gpus.length > 1) {
+      for (const index of gpus) coveredByCombined.add(index)
+    }
+  }
+
+  const gpuSegments: GpuSegment<T>[] = []
+  const hasAnyGpuActivity = grouped.size > 0
+  const multiGpu = healthyIndices.length > 1 || statusGpus.length > 1
+
+  for (const [key, entry] of grouped) {
+    const label = gpuLabel(entry.gpus) ?? `GPU ${key}`
+    const detail =
+      entry.gpus.length > 1
+        ? `${entry.gpus.length} GPUs`
+        : heterogeneous
+          ? gpuNames.get(entry.gpus[0])
+          : undefined
+    gpuSegments.push({
+      key: `gpu:${key}`,
+      kind: "gpu",
+      label,
+      ...(detail ? { detail } : {}),
+      gpus: entry.gpus,
+      items: entry.items,
+      idle: false,
+    })
+  }
+
+  if (multiGpu && hasAnyGpuActivity) {
+    for (const index of healthyIndices) {
+      const singleKey = String(index)
+      if (grouped.has(singleKey) || coveredByCombined.has(index)) continue
+      const detail = heterogeneous ? gpuNames.get(index) : undefined
+      gpuSegments.push({
+        key: `gpu:${singleKey}`,
+        kind: "gpu",
+        label: `GPU ${index}`,
+        ...(detail ? { detail } : {}),
+        gpus: [index],
+        items: [],
+        idle: true,
+      })
+    }
+  }
+
+  gpuSegments.sort((a, b) => a.gpus[0] - b.gpus[0] || b.gpus.length - a.gpus.length)
+
+  const out: GpuSegment<T>[] = [...gpuSegments]
+  if (general.length) {
+    out.push({
+      key: "general",
+      kind: "general",
+      label: "Queue",
+      gpus: [],
+      items: general,
+      idle: false,
+    })
+  }
+  return out
 }
 
 /** `qwen/qwen-image-2.1-turbo`, or a Hugging Face source of it, as people say it: `Qwen Image 2.1 Turbo`. Anything else is said as it is. */
@@ -310,9 +473,10 @@ export const boxWaitWords = (kind: string) => (kind === "install" ? "Waiting for
 /** A download's or an install's row, by its id, in a list that shows it: what a run waiting on it links to (`#install-…`). */
 export const anchorOf = (id: string) => id.replace(/[^\w-]+/g, "-")
 
-/** The row of download or install `id` in the list holding `from`, scrolled to and lit a moment: where a waiting run's words lead. */
+/** The row of download or install `id` in the list or segmented group holding `from`, scrolled to and lit a moment: where a waiting run's words lead. */
 export function showRow(from: HTMLElement, id: string) {
-  const row = from.closest("ul")?.querySelector<HTMLElement>(`[data-operation="${CSS.escape(id)}"]`)
+  const scope = from.closest(".gpu-segments, .activity, .sect, ul")
+  const row = scope?.querySelector<HTMLElement>(`[data-operation="${CSS.escape(id)}"]`)
   if (!row) return
   row.scrollIntoView({ block: "nearest" })
   row.classList.remove("lit")

@@ -224,6 +224,8 @@ struct Live {
     barred: bool,
     entered: Vec<(String, i64)>,
     width: u32,
+    /// Physical machine GPU indices most recently granted to this run via live `GpuAllocation` / `RunState` events.
+    gpu_indices: Vec<u32>,
     slow_said: bool,
     slow_asked: Option<Instant>,
     /// The last wait its machine named that its log kept (`wait_said`).
@@ -2359,6 +2361,11 @@ impl Calcifer {
         }
     }
 
+    /// Physical GPU indices currently held by unsettled run `id` from live `GpuAllocation` / `RunState` events.
+    pub(crate) fn live_gpus(&self, id: &RunId) -> Vec<u32> {
+        lock(&self.live).get(id).map(|l| l.gpu_indices.clone()).unwrap_or_default()
+    }
+
     /// Real allocated GPU width for an unsettled run from live `GpuAllocation` / `RunState` events
     /// or its machine's latest `StatusFrame`.
     fn live_gpu_width(&self, run: &Run) -> Option<u32> {
@@ -3370,21 +3377,46 @@ impl Calcifer {
                     // Said typed too, from this frame alone: how many GPUs and its machine's time for them (cl-1247).
                     self.waits(id, format!("{reason}, {left}"), WaitKind::Gpus, Some(::api::calcifer::GpuWait { width: gpu.width, left_ms: gpu.left_ms }));
                     // A wait its machine can't time leaves its time left not known: never the 0 s of a first phase held (cl-1247).
-                    if let Some(clock) = lock(&self.live).get_mut(id).and_then(|live| live.clock.as_mut()) {
-                        clock.waits_for_gpus(gpu.left_ms > 0);
+                    let gpus_cleared = {
+                        let mut live = lock(&self.live);
+                        if let Some(entry) = live.get_mut(id) {
+                            if let Some(clock) = entry.clock.as_mut() {
+                                clock.waits_for_gpus(gpu.left_ms > 0);
+                            }
+                            if !entry.gpu_indices.is_empty() {
+                                entry.gpu_indices.clear();
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    };
+                    if gpus_cleared {
+                        self.machine_changed();
                     }
                 }
                 Frame::Gpu(gpu) => {
-                    {
+                    let gpus_changed = {
                         let mut live = lock(&self.live);
                         let live = live.entry(id.clone()).or_default();
+                        let mut changed = false;
                         if gpu.state == "grant" {
                             let width = if gpu.width > 0 { gpu.width } else { u32::try_from(gpu.gpus.len()).unwrap_or(0) };
                             if width > 0 { live.width = width; }
+                            if !gpu.gpus.is_empty() && live.gpu_indices != gpu.gpus {
+                                live.gpu_indices = gpu.gpus.clone();
+                                changed = true;
+                            }
                         }
                         if let Some(clock) = live.clock.as_mut() {
                             clock.has_gpus();
                         }
+                        changed
+                    };
+                    if gpus_changed {
+                        self.machine_changed();
                     }
                     self.not_waiting(id)
                 }
@@ -3431,15 +3463,29 @@ impl Calcifer {
                 }
                 Frame::State(state) => {
                     state_now.clone_from(&state.state);
-                    {
+                    let gpus_changed = {
                         let mut live = lock(&self.live);
                         let entry = live.entry(id.clone()).or_default();
                         entry.place = state.place;
-                        if let Ok(width) = u32::try_from(state.gpus.len())
-                            && width > 0
-                        {
-                            entry.width = width;
+                        if !state.gpus.is_empty() {
+                            if let Ok(width) = u32::try_from(state.gpus.len()) {
+                                entry.width = width;
+                            }
+                            if entry.gpu_indices != state.gpus {
+                                entry.gpu_indices = state.gpus.clone();
+                                true
+                            } else {
+                                false
+                            }
+                        } else if (state.state == "queued" || finished(&state.state)) && !entry.gpu_indices.is_empty() {
+                            entry.gpu_indices.clear();
+                            true
+                        } else {
+                            false
                         }
+                    };
+                    if gpus_changed {
+                        self.machine_changed();
                     }
                     if finished(&state.state) {
                         unsent.clone_from(&state.waiting);
@@ -3480,6 +3526,7 @@ impl Calcifer {
                             if let Some(live) = lock(&self.live).get_mut(id) {
                                 live.clock = None;
                                 live.width = 0;
+                                live.gpu_indices.clear();
                             }
                             self.publish(id, events);
                             return Ok(());
@@ -4579,15 +4626,29 @@ mod tests {
             id
         };
 
-        // In-progress run: exposes real live width (1 vs 2), never defaults to machine GPU count.
+        // In-progress run: exposes real live width (1 vs 2) and physical GPU indices, never defaults to machine GPU count.
         let live_id = accept_run(9, "k-live");
         let live_row = calcifer.store.run(live_id.as_str()).unwrap().unwrap();
         assert_eq!(calcifer.record(&live_row).unwrap().gpu_width, None);
-        lock(&calcifer.live).entry(live_id.clone()).or_default().width = 1;
+        assert!(calcifer.live_gpus(&live_id).is_empty());
+        {
+            let mut live = lock(&calcifer.live);
+            let entry = live.entry(live_id.clone()).or_default();
+            entry.width = 1;
+            entry.gpu_indices = vec![1];
+        }
         assert_eq!(calcifer.record(&live_row).unwrap().gpu_width, Some(1));
-        lock(&calcifer.live).entry(live_id.clone()).or_default().width = 2;
+        assert_eq!(calcifer.live_gpus(&live_id), vec![1]);
+        {
+            let mut live = lock(&calcifer.live);
+            let entry = live.entry(live_id.clone()).or_default();
+            entry.width = 2;
+            entry.gpu_indices = vec![0, 1];
+        }
         assert_eq!(calcifer.record(&live_row).unwrap().gpu_width, Some(2));
+        assert_eq!(calcifer.live_gpus(&live_id), vec![0, 1]);
         lock(&calcifer.live).remove(&live_id);
+        assert!(calcifer.live_gpus(&live_id).is_empty());
 
         // Settled runs: expose outcome.gpu_width, fallback to legacy measurements.execution.degree, or None for CPU.
         for (byte, key, outcome, expected) in [
