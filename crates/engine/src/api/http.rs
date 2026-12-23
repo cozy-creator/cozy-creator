@@ -417,7 +417,7 @@ impl Machine {
     }
 
     fn require_owner(&self, caller: &Caller, code: &'static str, message: &'static str) -> Result<(), Error> {
-        if !self.identity.authority.keys.owns(&caller.actor.public_key) {
+        if !caller.actor.owns_machine {
             return Err(Error::forbidden(code, message));
         }
         Ok(())
@@ -2595,7 +2595,7 @@ mod tests {
             crate::sealed_vault::within_scope(scope_id.to_owned(), || {
                 runs.objects.read(&crate::runs::actor_id(VerifiedActor {
                     public_key: key_a.verifying_key().actor_bytes(),
-                    owner: false,
+                    owner: false, owns_machine: false,
                 }), &ranged_digest).unwrap()
             })
             .as_deref(),
@@ -2694,6 +2694,138 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::LOCKED);
     }
 
+    /// A paired peer's run may upload what its own run made; `local/` stays its machine owner's to name and to copy.
+    #[tokio::test]
+    async fn a_peer_neither_overwrites_nor_uploads_the_owners_local_models() {
+        use tensorfs::format::{Header, Metadata, Tree};
+
+        let dir = tempfile::tempdir().unwrap();
+        let owner = api::machine::capability::MlDsa65Keypair::from_seed(&[0x51u8; 32]).unwrap();
+        let peer = api::machine::capability::MlDsa65Keypair::from_seed(&[0x52u8; 32]).unwrap();
+        let home = crate::api::auth::HomeKeys {
+            keys: vec![peer.verifying_key()],
+            tiers: [(api::machine::pair::encode_public_key(&peer.verifying_key()), api::machine::PeerTier::Compute)].into(),
+        };
+        let keys = crate::api::auth::Keys::read(
+            vec![owner.verifying_key()],
+            move || Ok(home.clone()),
+            || [(0, None); 2],
+        )
+        .unwrap();
+        let worker_id = "worker-local-models-1";
+        let (mut app, runs) = test_router(dir.path(), worker_id, keys, api::config::EncryptObjects::Off);
+        let store = runs.publisher.store().clone();
+        let put = |name: &str, weights: &[u8]| {
+            let metadata = Metadata::from([("name".to_owned(), name.into())]);
+            let weights = store.put_bytes(weights).unwrap();
+            store.put_bytes(&Header::new(vec![weights], None, vec![], metadata).unwrap().to_cbor().unwrap()).unwrap()
+        };
+        let (held, output) = (put("the owner's", b"the owner's weights"), put("a run's output", b"its own weights"));
+        let commit = crate::storage::set_local(&store, "mine", &held, &Default::default(), "").unwrap();
+
+        let choice = |model: &str, manifest: String| v1::ModelChoice {
+            parameter: "model".into(),
+            model: model.into(),
+            manifest,
+            ..Default::default()
+        };
+        let by_adapter = |model: &str, manifest: String| v1::ModelChoice {
+            adapters: vec![v1::Adapter { model: model.into(), manifest, ..Default::default() }],
+            ..choice("author/base", String::new())
+        };
+        let hub = "someone/copy";
+        // Each: what it is, its model, its destination, whether the peer is refused.
+        let cases = [
+            ("overwrites", choice("author/model", String::new()), "local/mine", true),
+            ("overwrites-url", choice("author/model", String::new()), "model://local/mine", true),
+            ("overwrites-case", choice("author/model", String::new()), "Local/mine", true),
+            ("uploads-name", choice("local/mine", String::new()), hub, true),
+            ("uploads-name-case", choice("LOCAL/mine", String::new()), hub, true),
+            ("uploads-commit", choice("", commit.id()), hub, true),
+            ("uploads-header", choice("local/other", held.id()), hub, true),
+            ("uploads-upper", choice("", format!("sha256:{}", held.sha256.to_uppercase())), hub, true),
+            ("uploads-lora", by_adapter("local/mine", String::new()), hub, true),
+            ("uploads-lora-hash", by_adapter("", held.id()), hub, true),
+            ("uploads-output", choice("local/out", output.id()), hub, false),
+            ("uploads-hub", choice("author/model", String::new()), hub, false),
+            ("reads", choice("local/mine", String::new()), "", false),
+        ];
+        for (key, by_peer) in [(&peer, true), (&owner, false)] {
+            let who = if by_peer { "peer" } else { "owner" };
+            let batch = v1::RunBatch {
+                runs: (cases.iter())
+                    .map(|(id, choice, destination, _)| v1::RunRequest {
+                        id: format!("{who}-{id}"),
+                        spec: v1::RunSpec {
+                            kind: v1::RunKind::Warm,
+                            models: vec![choice.clone()],
+                            weights_destination: (*destination).to_owned(),
+                            ..Default::default()
+                        },
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let request = Request::builder()
+                .method("POST")
+                .uri("/v1/runs/batch")
+                .header(header::AUTHORIZATION, machine_cap(key, worker_id))
+                .body(Body::from(serde_json::to_vec(&batch).unwrap()))
+                .unwrap();
+            let answer = send(&mut app, request).await;
+            assert_eq!(answer.status(), StatusCode::OK, "{who}");
+            let answer = axum::body::to_bytes(answer.into_body(), 1 << 20).await.unwrap();
+            let answer: v1::RunBatchAnswer = serde_json::from_slice(&answer).unwrap();
+            for ((id, _, _, refused), run) in cases.iter().zip(answer.runs) {
+                let code = run.refusal.map(|error| error.code.clone());
+                let expected = (by_peer && *refused).then(|| "local_model_owner_only".to_owned());
+                assert_eq!(code, expected, "{who}: {id}");
+            }
+        }
+
+        // The owner's weights under another hash are known once the request resolves; any other upload goes on to its endpoint.
+        let cut = put("cut to some of its components", b"the owner's weights");
+        let crafted = store.put_tree(&Tree::of("crafted", held.clone(), &Default::default()).unwrap()).unwrap();
+        let weights = store.put_bytes(b"the owner's weights").unwrap();
+        let as_file = store.put_tree(&Tree::of("bf16", output.clone(), &[("notes.txt".to_owned(), weights)].into()).unwrap()).unwrap();
+        let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listen.local_addr().unwrap());
+        tensorfs::fetch::declare_local([&endpoint]).unwrap();
+        let refuses = Router::new().fallback(|| async { StatusCode::FORBIDDEN });
+        let server = tokio::spawn(async move { axum::serve(listen, refuses).await.unwrap() });
+        let cases = [
+            ("cut", choice("", cut.id()), true),
+            ("crafted", choice("local/other", crafted.id()), true),
+            ("as-a-file", choice("local/other", as_file.id()), true),
+            ("own", choice("", output.id()), false),
+        ];
+        for (key, by_peer) in [(&peer, true), (&owner, false)] {
+            let actor = VerifiedActor { public_key: key.verifying_key().actor_bytes(), owner: !by_peer, owns_machine: !by_peer };
+            for (what, choice, refused) in &cases {
+                let id = format!("resolves-{by_peer}-{what}");
+                let spec = v1::RunSpec {
+                    kind: v1::RunKind::Warm,
+                    models: vec![choice.clone()],
+                    weights_destination: hub.to_owned(),
+                    lane: "bf16".into(),
+                    tensorfs: Some(v1::TensorFSOptions { endpoint: endpoint.clone(), ..Default::default() }),
+                    ..Default::default()
+                };
+                runs.accept(actor, vec![v1::RunRequest { id: id.clone(), spec }]).unwrap().remove(0).unwrap();
+                let ended = loop {
+                    let run = runs.listed_state(actor, &id).unwrap();
+                    if matches!(run.state.as_str(), "succeeded" | "failed" | "canceled") {
+                        break run;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                };
+                let expected = if by_peer && *refused { "local_model_owner_only" } else { "upload_failed" };
+                assert_eq!(ended.reason.map(|reason| reason.code).as_deref(), Some(expected), "{id}");
+            }
+        }
+        server.abort();
+    }
+
     #[tokio::test]
     async fn direct_object_delete_scoped_multi_client_download_and_client_sealed_relay() {
         let dir = tempfile::tempdir().unwrap();
@@ -2707,7 +2839,7 @@ mod tests {
         let auth_b = machine_cap(&key_b, worker_id);
         let actor_a_id = crate::runs::actor_id(VerifiedActor {
             public_key: key_a.verifying_key().actor_bytes(),
-            owner: false,
+            owner: false, owns_machine: false,
         });
         let scope_id = "scratch:22222222222222222222222222222222";
         let scope_key = [0x63u8; 32];
@@ -3168,7 +3300,7 @@ mod tests {
         let auth_b = machine_cap(&key_b, worker_id);
         let actor_a_id = crate::runs::actor_id(VerifiedActor {
             public_key: key_a.verifying_key().actor_bytes(),
-            owner: true,
+            owner: true, owns_machine: true,
         });
 
         let scratch_secret = [0x88u8; 32];
@@ -3421,7 +3553,7 @@ mod tests {
         let auth_b = machine_cap(&key_b, worker_id);
         let actor_a_id = crate::runs::actor_id(VerifiedActor {
             public_key: key_a.verifying_key().actor_bytes(),
-            owner: true,
+            owner: true, owns_machine: true,
         });
 
         let worker_spki = [0x99u8; 32];
@@ -3735,7 +3867,7 @@ mod tests {
         let auth_a = machine_cap(&key_a, worker_id);
         let actor_a_id = crate::runs::actor_id(VerifiedActor {
             public_key: key_a.verifying_key().actor_bytes(),
-            owner: true,
+            owner: true, owns_machine: true,
         });
         let keys = crate::api::auth::Keys::fixed(vec![key_a.verifying_key()]);
         let (mut app, runs) =
@@ -4200,7 +4332,7 @@ mod tests {
         let auth_b = machine_cap(&key_b, worker_id);
         let actor_a_id = crate::runs::actor_id(VerifiedActor {
             public_key: key_a.verifying_key().actor_bytes(),
-            owner: true,
+            owner: true, owns_machine: true,
         });
         let keys = crate::api::auth::Keys::fixed(vec![key_a.verifying_key(), key_b.verifying_key()]);
         let (mut app, runs) =
@@ -4473,7 +4605,7 @@ mod tests {
         let auth_a = machine_cap(&key_a, worker_id);
         let actor_a_id = crate::runs::actor_id(VerifiedActor {
             public_key: key_a.verifying_key().actor_bytes(),
-            owner: true,
+            owner: true, owns_machine: true,
         });
         let keys = crate::api::auth::Keys::fixed(vec![key_a.verifying_key()]);
         let (mut app, runs) =

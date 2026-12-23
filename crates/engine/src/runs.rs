@@ -104,6 +104,8 @@ pub(crate) struct Spec {
     pub application: String,
     /// The spec's identity (its access excluded): a resubmitted id must carry the same.
     pub digest: String,
+    /// This machine's owner sent it: its `local/` models are that sender's to upload.
+    pub by_owner: bool,
     /// The spec as sent less its access, kept in the journal while it prepares so a restart
     /// prepares it again; empty for a child run.
     pub journaled: Vec<u8>,
@@ -1166,6 +1168,7 @@ impl Runs {
                 return Err(refused("invalid_request", "a project's run's weights output stays in its project: upload it to a Hub model"));
             }
             let upload_store = folder.as_ref().map_or(own_store.as_deref().unwrap_or(publisher.store().as_ref()), |folder| &folder.store);
+            self.uploads_no_local(spec, choice, upload_store, &header, tree.as_ref())?;
             if !kept.is_empty() {
                 if folder.is_some() {
                     return Err(refused("invalid_request", "a CozyTensors folder uploads as it is; cut a model to components"));
@@ -1187,6 +1190,7 @@ impl Runs {
                 }
                 // Its header and tree only: what the composition keeps stays the Hub's objects.
                 let on = self.present(actor, id, spec, base, true, observe, stoppable)?;
+                self.uploads_no_local(spec, base, publisher.store(), &on.header, on.tree.as_ref())?;
                 let record = tensorfs_tools::import::base::Base {
                     model: base.model.clone(),
                     release: on.row["release"].as_str().unwrap_or_default().to_owned(),
@@ -1309,6 +1313,63 @@ impl Runs {
             models.push(row);
         }
         Ok(models)
+    }
+
+    /// Refuses another caller's upload of what `choice` came to, `header` and the commit `tree` (`sends_no_local`). What a source or
+    /// a sent folder made is that caller's own.
+    fn uploads_no_local(
+        &self, spec: &Spec, choice: &stored::ModelChoice, store: &tensorfs::store::Store, header: &ObjectRef, tree: Option<&ObjectRef>,
+    ) -> Result<(), Refused> {
+        match choice.source.is_empty() {
+            true => self.sends_no_local(spec, store, std::iter::once(header).chain(tree)),
+            false => Ok(()),
+        }
+    }
+
+    /// Refuses another caller's run that reads a checkpoint by its hash and uploads what it makes: the output keeps each weight it
+    /// didn't change as it was.
+    fn reads_no_local(&self, spec: &Spec) -> Result<(), Refused> {
+        let store = self.publisher.store();
+        let adapters = spec.models.iter().flat_map(|choice| &choice.adapters);
+        let read: Vec<ObjectRef> = (spec.models.iter())
+            .filter(|choice| choice.source.is_empty())
+            .filter_map(|choice| choice.manifest.as_ref().map(|manifest| tensorfs::sha256::hex(&manifest.digest)))
+            .chain(adapters.filter(|adapter| adapter.source.is_empty() && !adapter.manifest.is_empty()).map(|adapter| adapter.manifest.clone()))
+            .filter_map(|hash| crate::storage::held(store, &hash).ok())
+            .collect();
+        self.sends_no_local(spec, store, &read)
+    }
+
+    /// Refuses another caller's upload when anything that `roots` hold is weights of a `local/` model of this machine's owner,
+    /// whatever name or hash the request gave and wherever the documents list them.
+    fn sends_no_local<'a>(
+        &self, spec: &Spec, store: &tensorfs::store::Store, roots: impl IntoIterator<Item = &'a ObjectRef>,
+    ) -> Result<(), Refused> {
+        if spec.by_owner || spec.weights_destination.is_empty() {
+            return Ok(());
+        }
+        let mut roots = roots.into_iter().peekable();
+        if roots.peek().is_none() {
+            return Ok(());
+        }
+        let mut sends_local = || -> io::Result<bool> {
+            let local = crate::storage::local_objects(self.publisher.store())?;
+            for root in roots.by_ref() {
+                let sent = store.closure(root).map_err(crate::storage::io_error)?;
+                if sent.iter().any(|object| local.contains(&object.sha256)) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        match sends_local() {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(refused("local_model_owner_only", "this checkpoint holds weights of one of this machine's local/ models, which only its owner may upload")),
+            Err(error) => {
+                tracing::warn!("reading what an upload would send: {error}");
+                Err(refused("model_store", "this machine couldn't read its models"))
+            }
+        }
     }
 
     /// One warm choice made present: a Hub checkpoint downloaded (its header and tree alone when
@@ -1606,6 +1667,7 @@ impl Runs {
             })),
             Some(&stoppable.stop),
         )?;
+        self.reads_no_local(&spec)?;
         let interface: Value = serde_json::from_slice(&installation.interface)
             .map_err(|_| refused("package_interface_invalid", "The cached package metadata on this machine is corrupted. Retry the run to refresh it."))?;
         let declared = api::interface::entrypoint(&interface, &spec.entrypoint);
@@ -2608,6 +2670,8 @@ impl Runs {
             owner: context.owner,
             application: child_application,
             digest: digest.into(),
+            // It uploads no model: it has no destination.
+            by_owner: false,
             journaled: vec![],
         };
         // Both demand and prefetch overlay the call's choices on the same inherited ones. One
@@ -3089,6 +3153,13 @@ mod model_need_tests {
 
     /// The plan a run of `function` prepares, and what it warned of. It is a warm run: the same plan, without a call's staged files.
     fn prepared(runs: &Arc<Runs>, function: &str, input: Value, models: &[stored::ModelChoice]) -> Result<(Plan, String), Refused> {
+        prepared_for(runs, function, input, models, (true, ""))
+    }
+
+    /// The same by the machine's owner or another caller, uploading what it makes to `destination`.
+    fn prepared_for(
+        runs: &Arc<Runs>, function: &str, input: Value, models: &[stored::ModelChoice], (by_owner, destination): (bool, &str),
+    ) -> Result<(Plan, String), Refused> {
         static RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let run = RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let run = read::lease_tests::accept_claimed(runs, "actor", &format!("run-{run}"), run, "", 0).id;
@@ -3099,8 +3170,8 @@ mod model_need_tests {
             local_private: None, warm: true, remove: false, set: None, parent: String::new(), source: Source::Installation("held".into()),
             entrypoint: function.into(), input, inputs: vec![], models: models.to_vec(), attention_kernel: String::new(),
             attention_capture: String::new(), verify_plan: false, project_scope: None, gpus: 0, lane: String::new(),
-            priority: Default::default(), hub: None, providers: Default::default(), tensorfs: None, weights_destination: String::new(),
-            owner: String::new(), application: String::new(), digest: String::new(), journaled: vec![],
+            priority: Default::default(), hub: None, providers: Default::default(), tensorfs: None, weights_destination: destination.into(),
+            owner: String::new(), by_owner, application: String::new(), digest: String::new(), journaled: vec![],
         };
         runs.prepare("actor", &run, spec, &engine.stoppable(&run))?;
         let plan = plans().into_iter().find(|plan| !before.contains(&plan.id)).expect("a plan of its own");
@@ -3124,6 +3195,45 @@ mod model_need_tests {
                 adapted.adapters.iter().flat_map(|lora| &lora.components).map(String::as_str).collect(),
             ))
         }).collect()
+    }
+
+    /// A peer's run that uploads what it makes reads none of the owner's weights, though it names them by a hash made since.
+    #[test]
+    fn a_peers_upload_is_made_of_none_of_the_owners_local_weights() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = local_package(dir.path(), "_/minimax-h3");
+        let store = runs.publisher.store();
+        // The weights of the owner's model under another hash, as a cut or a conversion leaves them; each its own, so each run makes
+        // a plan of its own.
+        let again = |name: &str, note: &str| {
+            let mine = crate::storage::local(store, name).unwrap().unwrap();
+            let read = Header::from_cbor(&store.read(&mine.header).unwrap()).unwrap();
+            let made = Header::new(read.chunks.clone(), None, read.components().to_vec(), [("made".to_owned(), note.into())].into()).unwrap();
+            store.put_bytes(&made.to_cbor().unwrap()).unwrap()
+        };
+        let trunks = ["fl2va_segment.models.base_model", "ref2va_segment.models.base_model"];
+        let ask = |note: &str, lora: bool, caller| {
+            let mut models = vec![local_choice("text_encoder", "other", &[]), local_choice("turbo_lora", "other", &[])];
+            let made = again(if lora { "local/look" } else { "local/base" }, note);
+            models.extend(trunks.map(|slot| match lora {
+                true => {
+                    let mut choice = local_choice(slot, "base", &["look"]);
+                    (choice.adapters[0].model, choice.adapters[0].manifest) = (String::new(), made.id());
+                    choice
+                }
+                false => {
+                    let digest = crate::products::unhex(&made.sha256).unwrap();
+                    stored::ModelChoice { model: String::new(), manifest: Some(stored::Ref { digest, length: made.length }), ..local_choice(slot, "", &[]) }
+                }
+            }));
+            prepared_for(&runs, "generate", json!({}), &models, caller).map(|_| ()).map_err(|refused| (refused.code, refused.message))
+        };
+        let (peer, hub) = (false, "someone/copy");
+        for lora in [false, true] {
+            assert_eq!(ask("sent", lora, (peer, hub)).unwrap_err().0, "local_model_owner_only");
+            assert_eq!(ask("run", lora, (peer, "")), Ok(()), "it may run them");
+            assert_eq!(ask("owner", lora, (true, hub)), Ok(()), "they are the owner's");
+        }
     }
 
     #[test]

@@ -1140,7 +1140,7 @@ impl InProcessMachine {
         Self {
             identity_uri: format!("in-process://{worker_id}"),
             target: MachineRef::Hosted(live),
-            actor: VerifiedActor { public_key: actor_public_key, owner: true },
+            actor: VerifiedActor { public_key: actor_public_key, owner: true, owns_machine: true },
             private: None,
         }
     }
@@ -1157,7 +1157,7 @@ impl InProcessMachine {
         Self {
             identity_uri,
             target: MachineRef::Owned(Arc::new(LiveHost { identity, runs })),
-            actor: VerifiedActor { public_key: actor_public_key, owner: true },
+            actor: VerifiedActor { public_key: actor_public_key, owner: true, owns_machine: true },
             private: None,
         }
     }

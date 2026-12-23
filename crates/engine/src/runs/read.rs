@@ -1919,7 +1919,7 @@ pub(super) mod lease_tests {
     fn record_gpu_grant_roundtrips_through_runs_read_and_updates_root_width() {
         let dir = tempfile::tempdir().unwrap();
         let (runs, pool) = test_runs_and_pool(dir.path());
-        let actor = VerifiedActor { public_key: [0x11u8; 32], owner: true };
+        let actor = VerifiedActor { public_key: [0x11u8; 32], owner: true, owns_machine: true };
         let actor_str = actor_id(actor);
 
         // 1. Child GPU grant (1 GPU on a 2-GPU pool) updates root width and streams Event::Gpu + Outcome.gpu_width.
@@ -1968,7 +1968,7 @@ pub(super) mod lease_tests {
     fn runs_read_outcome_gpu_width_falls_back_to_measurements_and_omits_cpu() {
         let dir = tempfile::tempdir().unwrap();
         let (runs, pool) = test_runs_and_pool(dir.path());
-        let actor = VerifiedActor { public_key: [0x22u8; 32], owner: true };
+        let actor = VerifiedActor { public_key: [0x22u8; 32], owner: true, owns_machine: true };
         let actor_str = actor_id(actor);
 
         let settle_outcome = |req_id: &str, n: u64, width: u32, measured: Option<&[u8]>| -> Option<u32> {

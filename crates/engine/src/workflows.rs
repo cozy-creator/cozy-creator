@@ -2713,7 +2713,7 @@ mod tests {
     fn owner_actor() -> VerifiedActor {
         VerifiedActor {
             public_key: [7u8; 32],
-            owner: true,
+            owner: true, owns_machine: true,
         }
     }
 
@@ -3653,11 +3653,11 @@ mod tests {
 
         let actor_a = VerifiedActor {
             public_key: key_a.verifying_key().actor_bytes(),
-            owner: false,
+            owner: false, owns_machine: false,
         };
         let actor_b = VerifiedActor {
             public_key: key_b.verifying_key().actor_bytes(),
-            owner: false,
+            owner: false, owns_machine: false,
         };
 
         let img1 = b"\x89PNG\r\n\x1a\nstep1-png-bytes";
@@ -3837,11 +3837,11 @@ mod tests {
 
         let actor_a = VerifiedActor {
             public_key: key_a.verifying_key().actor_bytes(),
-            owner: false,
+            owner: false, owns_machine: false,
         };
         let actor_b = VerifiedActor {
             public_key: key_b.verifying_key().actor_bytes(),
-            owner: false,
+            owner: false, owns_machine: false,
         };
 
         let bytes = b"\x89PNG\r\n\x1a\nemit-norm";
@@ -3946,7 +3946,7 @@ mod tests {
         let (identity, runs) = test_runs_and_identity(dir.path(), worker_id, keys);
         let actor_a = VerifiedActor {
             public_key: key_a.verifying_key().actor_bytes(),
-            owner: false,
+            owner: false, owns_machine: false,
         };
 
         let final_png = b"\x89PNG\r\n\x1a\nworkflow-final-output-bytes";
@@ -4220,7 +4220,7 @@ mod tests {
         let (_identity, runs) = test_runs_and_identity_mode(dir.path(), "wf-zt-worker", keys, true);
         let actor_a = VerifiedActor {
             public_key: key_a.verifying_key().actor_bytes(),
-            owner: false,
+            owner: false, owns_machine: false,
         };
         let owner = actor_id(actor_a);
         let scope_id = "scratch:1234567890abcdef1234567890abcdef";
@@ -4400,7 +4400,7 @@ mod tests {
         assert!(!runs.service.engine.is_zero_trace());
         let actor_a = VerifiedActor {
             public_key: key_a.verifying_key().actor_bytes(),
-            owner: false,
+            owner: false, owns_machine: false,
         };
         let owner = actor_id(actor_a);
 
@@ -4574,7 +4574,7 @@ mod tests {
         let key_a = api::machine::capability::MlDsa65Keypair::from_seed(&[73u8; 32]).unwrap();
         let actor_a = VerifiedActor {
             public_key: key_a.verifying_key().actor_bytes(),
-            owner: false,
+            owner: false, owns_machine: false,
         };
         let owner = actor_id(actor_a);
         let actor_key = crate::private_io::resource_key(&owner);
@@ -4801,7 +4801,7 @@ mod tests {
         let key_a = api::machine::capability::MlDsa65Keypair::from_seed(&[75u8; 32]).unwrap();
         let actor_a = VerifiedActor {
             public_key: key_a.verifying_key().actor_bytes(),
-            owner: false,
+            owner: false, owns_machine: false,
         };
         let owner = actor_id(actor_a);
         let actor_key = crate::private_io::resource_key(&owner);
@@ -4900,7 +4900,7 @@ mod tests {
             test_runs_and_identity_mode(dir.path(), "wf-purge-wait-worker", keys, true);
         let actor_a = VerifiedActor {
             public_key: key_a.verifying_key().actor_bytes(),
-            owner: false,
+            owner: false, owns_machine: false,
         };
         let owner = actor_id(actor_a);
         let scope_id = "scratch:abcdef0123456789abcdef0123456789";

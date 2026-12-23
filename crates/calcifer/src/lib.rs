@@ -4138,9 +4138,7 @@ impl Calcifer {
     /// `spec` with the Hub access and model-source tokens minted for this send, else the run's
     /// Hub origin unless the spec names one.
     fn finish_spec(&self, run: &RunRow, spec: &mut v1::RunSpec, access: access::Access) {
-        if access.providers.is_some() {
-            spec.providers = access.providers;
-        }
+        spec.providers = access.providers;
         if access.hub.is_some() {
             spec.hub = access.hub;
         } else if spec.hub.is_none()

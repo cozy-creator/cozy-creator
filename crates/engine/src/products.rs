@@ -87,7 +87,7 @@ fn retain_with_hooks(
     Ok(native)
 }
 
-fn unhex(text: &str) -> io::Result<Vec<u8>> {
+pub(crate) fn unhex(text: &str) -> io::Result<Vec<u8>> {
     if text.len() != 64 {
         return Err(storage("digest length differs"));
     }
