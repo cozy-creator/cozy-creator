@@ -1610,6 +1610,10 @@ pub trait RequestHost {
         Ok(false)
     }
 
+    fn yield_gate(&self) -> Option<Arc<StepYieldGate>> {
+        None
+    }
+
     fn preview_available(&self) -> bool {
         false
     }
@@ -2318,6 +2322,19 @@ impl<'r> Request<'r> {
         self.host
             .borrow_mut()
             .maybe_yield_step(step_idx, total_steps)
+    }
+
+    /// Clone this request's cooperative cancellation token.
+    #[inline]
+    pub fn cancel_token(&self) -> CancelToken {
+        self.host.borrow().cancel_token()
+    }
+
+    /// Return the optional Tier-2 [`StepYieldGate`] coordinating step-boundary VRAM preemption on
+    /// this request's host.
+    #[inline]
+    pub fn yield_gate(&self) -> Option<Arc<StepYieldGate>> {
+        self.host.borrow().yield_gate()
     }
 
     /// Opt-in named activation probe for `cozy-eval` parity (`review-5400-delta` §4 #10).
@@ -7021,6 +7038,10 @@ impl RequestHost for SessionRequestHost<'_> {
             return Err(AuthorError::Cancelled);
         }
         Ok(yielded)
+    }
+
+    fn yield_gate(&self) -> Option<Arc<StepYieldGate>> {
+        self.yield_gate.as_ref().map(Arc::clone)
     }
 
     fn preview_available(&self) -> bool {

@@ -832,3 +832,112 @@ fn step_graph_base_cfg_pos_neg_warmup_capture_replay_and_invalidation() {
     assert_eq!(stats_after.invalidations, 4);
     assert_eq!(stats_after.warmups, 8);
 }
+
+#[test]
+fn upscale_with_hooks_respects_cancellation_and_yield_gate_preemption() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use strassen::{StepYieldGate, YieldWaitOutcome};
+
+    use crate::{SteppeH3VideoError, SteppeRunHooks};
+
+    let engine = Engine::cpu(SmArch::Sm120);
+    let cfg = tiny_config(true, 2, 4);
+    let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 77);
+    let model = SteppeH3VideoTransformer::load(cfg, &loader).unwrap();
+    let pipe = SteppeH3VideoPipeline::new(engine, model);
+
+    let src = deterministic_latents(24 * 2 * 4 * 4, 19);
+    let opts = SteppeUpscaleOptions::fast_4step(SteppeUpscaleMode::Spatial);
+    let baseline = pipe.upscale(&src, [1, 24, 2, 4, 4], &opts).unwrap();
+
+    // 1. Pre-entry cancellation exits immediately before step 0 without running any steps.
+    let pre_cancel = AtomicBool::new(true);
+    let mut pre_steps = 0usize;
+    let mut on_pre_step = |_: usize, _: usize, _: f64| {
+        pre_steps += 1;
+    };
+    let pre_err = pipe
+        .upscale_with_hooks(
+            &src,
+            [1, 24, 2, 4, 4],
+            &opts,
+            None,
+            SteppeRunHooks {
+                yield_gate: None,
+                cancel: Some(&pre_cancel),
+                on_step: Some(&mut on_pre_step),
+                on_tap: None,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(
+        pre_err,
+        SteppeH3VideoError::Strassen(strassen::Error::Cancelled)
+    ));
+    assert_eq!(pre_steps, 0, "pre-cancelled run must not execute any step");
+
+    // 2. Final-step cancellation (triggered during the last step callback) returns Cancelled.
+    let final_cancel = AtomicBool::new(false);
+    let mut final_steps = 0usize;
+    let mut on_final_step = |step: usize, total: usize, _: f64| {
+        final_steps += 1;
+        if step == total {
+            final_cancel.store(true, Ordering::Release);
+        }
+    };
+    let final_err = pipe
+        .upscale_with_hooks(
+            &src,
+            [1, 24, 2, 4, 4],
+            &opts,
+            None,
+            SteppeRunHooks {
+                yield_gate: None,
+                cancel: Some(&final_cancel),
+                on_step: Some(&mut on_final_step),
+                on_tap: None,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(
+        final_err,
+        SteppeH3VideoError::Strassen(strassen::Error::Cancelled)
+    ));
+    assert_eq!(final_steps, 4);
+
+    // 3. StepYieldGate preemption pauses cleanly at step 0 and produces bit-identical output.
+    let gate = StepYieldGate::new_arc();
+    let handle = gate.request_yield();
+    let waiter = std::thread::spawn(move || {
+        let outcome = handle.wait_until_yielded();
+        handle.release_yield();
+        outcome
+    });
+    let cancel_ok = AtomicBool::new(false);
+    let seen_steps = AtomicUsize::new(0);
+    let mut on_yield_step = |_: usize, _: usize, _: f64| {
+        seen_steps.fetch_add(1, Ordering::Relaxed);
+    };
+    let yielded_res = pipe
+        .upscale_with_hooks(
+            &src,
+            [1, 24, 2, 4, 4],
+            &opts,
+            None,
+            SteppeRunHooks {
+                yield_gate: Some(Arc::clone(&gate)),
+                cancel: Some(&cancel_ok),
+                on_step: Some(&mut on_yield_step),
+                on_tap: None,
+            },
+        )
+        .unwrap();
+    let outcome = waiter.join().unwrap();
+    assert!(
+        matches!(outcome, YieldWaitOutcome::Yielded { step_idx: 0, .. }),
+        "expected step-0 yield, got {outcome:?}"
+    );
+    assert_eq!(gate.stats().yield_count, 1);
+    assert_eq!(seen_steps.load(Ordering::Relaxed), 4);
+    assert_eq!(yielded_res.latents_f32, baseline.latents_f32);
+}

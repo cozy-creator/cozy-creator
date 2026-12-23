@@ -452,6 +452,7 @@ impl SteppeH3VideoPipeline {
         initial_noise: Option<&[f32]>,
         mut hooks: SteppeRunHooks<'_>,
     ) -> Result<SteppeUpscaleResult> {
+        check_steppe_cancelled(&hooks)?;
         let [batch, c, t_src, h_src, w_src] = shape;
         let cfg = self.model.config();
         if batch == 0 || c != cfg.in_channels || t_src == 0 || h_src == 0 || w_src == 0 {
@@ -533,6 +534,7 @@ impl SteppeH3VideoPipeline {
         let _yield_loop_guard = hooks.yield_gate.as_ref().map(|g| g.enter_loop());
 
         for win in &windows {
+            check_steppe_cancelled(&hooks)?;
             let t_s_win = win.src_len();
             let t_t_win = win.target_len();
 
@@ -615,12 +617,7 @@ impl SteppeH3VideoPipeline {
 
             // Rectified-flow Euler loop in FP32 latent state.
             for step_idx in 0..steps {
-                if hooks
-                    .cancel
-                    .is_some_and(|flag| flag.load(Ordering::Acquire))
-                {
-                    return Err(SteppeH3VideoError::Strassen(strassen::Error::Cancelled));
-                }
+                check_steppe_cancelled(&hooks)?;
                 let sigma = sigmas[step_idx];
                 let next_sigma = sigmas[step_idx + 1];
                 let dt = next_sigma - sigma;
@@ -653,6 +650,7 @@ impl SteppeH3VideoPipeline {
                         graph_state.as_mut(),
                     )?;
                     let v_pos = ctx.to_host_f32(&v_pos_t)?;
+                    check_steppe_cancelled(&hooks)?;
 
                     ctx.begin_step();
                     let noisy_dev_neg = match act_dtype {
@@ -722,6 +720,7 @@ impl SteppeH3VideoPipeline {
                 if let Some(ref mut on_step) = hooks.on_step {
                     on_step(global_step, total_global_steps, f64::from(sigma));
                 }
+                check_steppe_cancelled(&hooks)?;
                 if let Some(ref gate) = hooks.yield_gate
                     && global_step < total_global_steps
                 {
@@ -804,6 +803,19 @@ impl SteppeH3VideoPipeline {
             num_temporal_windows: windows.len(),
         })
     }
+}
+
+fn check_steppe_cancelled(hooks: &SteppeRunHooks<'_>) -> Result<()> {
+    if hooks
+        .cancel
+        .is_some_and(|flag| flag.load(Ordering::Acquire))
+    {
+        if let Some(ref gate) = hooks.yield_gate {
+            gate.cancel();
+        }
+        return Err(SteppeH3VideoError::Strassen(strassen::Error::Cancelled));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

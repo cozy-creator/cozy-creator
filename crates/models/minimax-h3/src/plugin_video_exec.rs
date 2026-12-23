@@ -18,6 +18,7 @@ use std::any::Any;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
@@ -1502,6 +1503,149 @@ fn unpack_h3_broadcast_packet(
     let hidden_states_bf16 = r.next_bytes()?.to_vec();
     r.finish()?;
     Ok((meta.plan_hdr, meta.clip_rows, meta.schedule, hidden_states_bf16))
+}
+
+#[derive(Serialize, Deserialize)]
+enum H3UpscaleBroadcastMeta {
+    Done,
+    DenoisePass {
+        plan_hdr: Ref2VaPackedPlan,
+        schedule: H3DualSchedule,
+        adaln_layout: AdalnTableLayout,
+        outer_step: Option<(usize, usize)>,
+    },
+}
+
+enum H3UpscaleBroadcastPacket {
+    Done,
+    DenoisePass {
+        plan: Ref2VaPackedPlan,
+        schedule: H3DualSchedule,
+        adaln_layout: AdalnTableLayout,
+        hidden_states_bf16: Vec<u8>,
+        outer_step: Option<(usize, usize)>,
+    },
+}
+
+fn pack_h3_upscale_done_packet() -> ModelResult<Vec<u8>> {
+    let w = BinaryPacketWriter::new(&H3UpscaleBroadcastMeta::Done)?;
+    Ok(w.finish())
+}
+
+fn pack_h3_upscale_denoise_packet(
+    plan: &Ref2VaPackedPlan,
+    schedule: &H3DualSchedule,
+    adaln_layout: &AdalnTableLayout,
+    hidden_states_bf16: &[u8],
+    outer_step: Option<(usize, usize)>,
+) -> ModelResult<Vec<u8>> {
+    let mut plan_hdr = plan.clone();
+    let v_lat = std::mem::take(&mut plan_hdr.video_latents);
+    let a_lat = std::mem::take(&mut plan_hdr.audio_latents);
+    let pos_ids = std::mem::take(&mut plan_hdr.position_ids);
+    let meta = H3UpscaleBroadcastMeta::DenoisePass {
+        plan_hdr,
+        schedule: schedule.clone(),
+        adaln_layout: adaln_layout.clone(),
+        outer_step,
+    };
+    let mut w = BinaryPacketWriter::new(&meta)?;
+    w.push_f32_slice(&v_lat);
+    w.push_f32_slice(&a_lat);
+    let mut pos_flat = Vec::with_capacity(pos_ids.len() * 3);
+    for p in &pos_ids {
+        pos_flat.extend_from_slice(p);
+    }
+    w.push_f64_slice(&pos_flat);
+    w.push_bytes(hidden_states_bf16);
+    Ok(w.finish())
+}
+
+fn unpack_h3_upscale_broadcast_packet(raw: &[u8]) -> ModelResult<H3UpscaleBroadcastPacket> {
+    let (meta, mut r) = BinaryPacketReader::open::<H3UpscaleBroadcastMeta>(raw)?;
+    match meta {
+        H3UpscaleBroadcastMeta::Done => {
+            r.finish()?;
+            Ok(H3UpscaleBroadcastPacket::Done)
+        }
+        H3UpscaleBroadcastMeta::DenoisePass {
+            mut plan_hdr,
+            schedule,
+            adaln_layout,
+            outer_step,
+        } => {
+            plan_hdr.video_latents = r.next_f32_vec()?;
+            plan_hdr.audio_latents = r.next_f32_vec()?;
+            let pos_flat = r.next_f64_vec()?;
+            if !pos_flat.len().is_multiple_of(3) {
+                return Err(ModelError::Execution(
+                    "H3 upscale broadcast position_ids length not multiple of 3".into(),
+                ));
+            }
+            plan_hdr.position_ids = pos_flat
+                .chunks_exact(3)
+                .map(|c| [c[0], c[1], c[2]])
+                .collect();
+            let hidden_states_bf16 = r.next_bytes()?.to_vec();
+            r.finish()?;
+            Ok(H3UpscaleBroadcastPacket::DenoisePass {
+                plan: plan_hdr,
+                schedule,
+                adaln_layout,
+                hidden_states_bf16,
+                outer_step,
+            })
+        }
+    }
+}
+
+fn run_steppe_upscale_on_request(
+    req: &mut Request<'_>,
+    steppe: &SteppeH3VideoPipeline,
+    video_ncthw_f32: &[f32],
+    shape: [usize; 5],
+    steppe_opts: &steppe_h3_video::SteppeUpscaleOptions,
+) -> AuthorResult<steppe_h3_video::SteppeUpscaleResult> {
+    req.check_cancelled()?;
+    req.stage("upscaling");
+    let yield_gate = req.yield_gate().filter(|g| g.world_size() == 1);
+    if let Some(ref gate) = yield_gate {
+        gate.clear_not_yieldable();
+    }
+    let cancel_token = req.cancel_token();
+    let cancel_flag = cancel_token.local_flag();
+    if cancel_token.is_cancelled() {
+        cancel_flag.store(true, Ordering::Release);
+        return Err(AuthorError::Cancelled);
+    }
+    let mut on_step = |step: usize, total: usize, sigma: f64| {
+        if cancel_token.is_cancelled() {
+            cancel_flag.store(true, Ordering::Release);
+        }
+        req.progress_with_sigma(step, total, Some(sigma));
+    };
+    let hooks = steppe_h3_video::SteppeRunHooks {
+        yield_gate,
+        cancel: Some(cancel_flag.as_ref()),
+        on_step: Some(&mut on_step),
+        on_tap: None,
+    };
+    let up = steppe
+        .upscale_with_hooks(video_ncthw_f32, shape, steppe_opts, None, hooks)
+        .map_err(|err| match err {
+            steppe_h3_video::SteppeH3VideoError::Strassen(Error::Cancelled) => {
+                AuthorError::Cancelled
+            }
+            steppe_h3_video::SteppeH3VideoError::Strassen(err @ Error::OutOfMemory(_)) => {
+                AuthorError::Strassen(err)
+            }
+            other => AuthorError::InvalidOp {
+                op: "SteppeH3VideoPipeline::upscale".into(),
+                detail: other.to_string(),
+            },
+        })?;
+    req.check_cancelled()?;
+    Ok(up)
 }
 
 // ============================================================================
@@ -3591,6 +3735,7 @@ pub async fn execute_minimax_h3_on_request(
         out_num_frames,
         out_fps,
     ) = if let Some(ref steppe_opts) = eff_req.steppe_upscale {
+        req.check_cancelled()?;
         let lazy_steppe = meta.steppe_upscaler.as_ref().ok_or_else(|| {
             AuthorError::MissingWeight {
                 slot: LATENT_UPSCALER_SLOT.into(),
@@ -3598,36 +3743,13 @@ pub async fn execute_minimax_h3_on_request(
             }
         })?;
         let steppe = lazy_steppe.get_or_load()?;
-        req.stage("upscaling");
-        let mut on_step = |step: usize, total: usize, sigma: f64| {
-            req.progress_with_sigma(step, total, Some(sigma));
-        };
-        let hooks = steppe_h3_video::SteppeRunHooks {
-            yield_gate: None,
-            cancel: None,
-            on_step: Some(&mut on_step),
-            on_tap: None,
-        };
-        let up = steppe
-            .upscale_with_hooks(
-                &video_ncthw_f32,
-                [1, v_channels, f_lat, h_lat, w_lat],
-                steppe_opts,
-                None,
-                hooks,
-            )
-            .map_err(|err| match err {
-                steppe_h3_video::SteppeH3VideoError::Strassen(Error::Cancelled) => {
-                    AuthorError::Cancelled
-                }
-                steppe_h3_video::SteppeH3VideoError::Strassen(err @ Error::OutOfMemory(_)) => {
-                    AuthorError::Strassen(err)
-                }
-                other => AuthorError::InvalidOp {
-                    op: "SteppeH3VideoPipeline::upscale".into(),
-                    detail: other.to_string(),
-                },
-            })?;
+        let up = run_steppe_upscale_on_request(
+            req,
+            &steppe,
+            &video_ncthw_f32,
+            [1, v_channels, f_lat, h_lat, w_lat],
+            steppe_opts,
+        )?;
         req.release_ephemera();
         req.stage_phase("decoding", "peak_decode");
         (
@@ -4382,6 +4504,66 @@ pub async fn execute_minimax_h3_upscale_on_request(
     eff_req.profile = req.inference_profile();
     eff_req.attention_backend = req.attention_backend().or(up_req.attention_backend);
 
+    let cfg = &meta.model_cfg;
+    let rank_cfg = req.ulysses_rank();
+    let is_distributed = rank_cfg.is_distributed();
+
+    // Multi-GPU Ulysses follower path: receive broadcast passes from rank 0 & participate cleanly
+    // in SP denoise (handling passthrough short-circuit, single-window, and multi-window
+    // refinement in exact lockstep with rank 0).
+    if is_distributed && rank_cfg.rank > 0 {
+        let attn_policy = eff_req.resolve_attention_policy(req.sm_arch())?;
+        let mut cached_hs_bf16: Vec<u8> = Vec::new();
+        loop {
+            let raw = req.ulysses_broadcast_bytes(None)?;
+            match unpack_h3_upscale_broadcast_packet(&raw).map_err(|e| AuthorError::InvalidOp {
+                op: "unpack_h3_upscale_broadcast_packet".into(),
+                detail: e.to_string(),
+            })? {
+                H3UpscaleBroadcastPacket::Done => break,
+                H3UpscaleBroadcastPacket::DenoisePass {
+                    mut plan,
+                    schedule,
+                    adaln_layout,
+                    hidden_states_bf16,
+                    outer_step,
+                } => {
+                    if !hidden_states_bf16.is_empty() {
+                        cached_hs_bf16 = hidden_states_bf16;
+                    }
+                    let adaln_source = resolve_adaln_source_on_request(
+                        req,
+                        &meta,
+                        adapters.adaln_tables.clone(),
+                        Some(adaln_layout),
+                        &plan,
+                        &schedule,
+                    )
+                    .await?;
+                    let _ = denoise_h3_ref2va_on_request(
+                        req,
+                        cfg,
+                        &mut plan,
+                        None,
+                        &schedule,
+                        H3TextCondInput::HostBf16(&cached_hs_bf16),
+                        None,
+                        &adaln_source,
+                        &attn_policy,
+                        &meta.outlier_key_blocks,
+                        false,
+                    )
+                    .await?;
+                    if let Some((step_idx, total_steps)) = outer_step {
+                        req.maybe_yield(step_idx, total_steps)?;
+                    }
+                }
+            }
+        }
+        req.check_cancelled()?;
+        return Ok(MinimaxH3ExecOutput::follower_completed(0));
+    }
+
     let seed = eff_req.effective_seed();
     let mut warnings = eff_req.warnings.clone();
     let src = decode_upscale_source_video(&eff_req.video)?;
@@ -4390,6 +4572,13 @@ pub async fn execute_minimax_h3_upscale_on_request(
     // 1. Short-circuit if video is already at or above requested resolution.
     let target_short = target_short_edge_for_resolution(eff_req.resolution);
     if target_short > 0 && src.orig_width.min(src.orig_height) >= target_short {
+        if is_distributed {
+            let done_pkt = pack_h3_upscale_done_packet().map_err(|e| AuthorError::InvalidOp {
+                op: "pack_h3_upscale_done_packet".into(),
+                detail: e.to_string(),
+            })?;
+            let _ = req.ulysses_broadcast_bytes(Some(&done_pkt))?;
+        }
         warnings.push(format!(
             "this video is {}x{}, already {:?}: it comes back as it is",
             src.orig_width, src.orig_height, eff_req.resolution
@@ -4467,7 +4656,6 @@ pub async fn execute_minimax_h3_upscale_on_request(
         });
     }
 
-    let cfg = &meta.model_cfg;
     let v_channels = cfg.in_channels as usize;
     let a_channels = cfg.audio_in_channels as usize;
     let patch_dim = cfg.video_patch_dim() as usize;
@@ -4598,6 +4786,20 @@ pub async fn execute_minimax_h3_upscale_on_request(
     req.stage("denoising");
 
     let attn_policy = eff_req.resolve_attention_policy(req.sm_arch())?;
+    let hs_bf16: Option<Vec<u8>> = if is_distributed {
+        let hs_host = req.readback(&hs_dev).await?;
+        let bytes = if hs_host.dtype() == DType::Bf16 {
+            hs_host.bytes().to_vec()
+        } else {
+            let f32s = hs_host.to_f32()?;
+            HostTensor::from_f32_as(&f32s, hs_host.shape().to_vec(), DType::Bf16)?
+                .bytes()
+                .to_vec()
+        };
+        Some(bytes)
+    } else {
+        None
+    };
     let video_rows = if plan.windows.len() == 1 {
         let mut packed_plan = Ref2VaPackedPlan::build(
             &token_tags,
@@ -4634,6 +4836,20 @@ pub async fn execute_minimax_h3_upscale_on_request(
             &schedule,
         )
         .await?;
+        if is_distributed {
+            let pkt = pack_h3_upscale_denoise_packet(
+                &packed_plan,
+                &schedule,
+                &plan.adaln_layout,
+                hs_bf16.as_deref().unwrap_or(&[]),
+                None,
+            )
+            .map_err(|e| AuthorError::InvalidOp {
+                op: "pack_h3_upscale_denoise_packet".into(),
+                detail: e.to_string(),
+            })?;
+            let _ = req.ulysses_broadcast_bytes(Some(&pkt))?;
+        }
         let out = denoise_h3_ref2va_on_request(
             req,
             cfg,
@@ -4650,12 +4866,13 @@ pub async fn execute_minimax_h3_upscale_on_request(
         .await?
         .ok_or_else(|| AuthorError::InvalidOp {
             op: "regenerate_2k".into(),
-            detail: "Regenerate-2K denoise returned None".into(),
+            detail: "Regenerate-2K rank 0 denoise returned None".into(),
         })?;
         out.target_video_f32
     } else {
         let total_steps = plan.num_steps();
         let mut cur_rows = video_rows;
+        let mut sent_hs = false;
         for step_idx in 0..total_steps {
             req.check_cancelled()?;
             let step_sched = H3DualSchedule::regenerate_2k_step(&plan, step_idx).map_err(|e| {
@@ -4665,7 +4882,7 @@ pub async fn execute_minimax_h3_upscale_on_request(
                 }
             })?;
             let mut win_outputs: Vec<Vec<f32>> = Vec::with_capacity(plan.windows.len());
-            for win in &plan.windows {
+            for (win_idx, win) in plan.windows.iter().enumerate() {
                 let mut packed_plan = Ref2VaPackedPlan::build(
                     &token_tags,
                     &[],
@@ -4699,6 +4916,28 @@ pub async fn execute_minimax_h3_upscale_on_request(
                     &step_sched,
                 )
                 .await?;
+                let outer_step =
+                    (win_idx + 1 == plan.windows.len()).then_some((step_idx, total_steps));
+                if is_distributed {
+                    let hs_slice = if !sent_hs {
+                        sent_hs = true;
+                        hs_bf16.as_deref().unwrap_or(&[])
+                    } else {
+                        &[]
+                    };
+                    let pkt = pack_h3_upscale_denoise_packet(
+                        &packed_plan,
+                        &step_sched,
+                        &plan.adaln_layout,
+                        hs_slice,
+                        outer_step,
+                    )
+                    .map_err(|e| AuthorError::InvalidOp {
+                        op: "pack_h3_upscale_denoise_packet".into(),
+                        detail: e.to_string(),
+                    })?;
+                    let _ = req.ulysses_broadcast_bytes(Some(&pkt))?;
+                }
                 let out = denoise_h3_ref2va_on_request(
                     req,
                     cfg,
@@ -4715,7 +4954,7 @@ pub async fn execute_minimax_h3_upscale_on_request(
                 .await?
                 .ok_or_else(|| AuthorError::InvalidOp {
                     op: "regenerate_2k_window".into(),
-                    detail: "Regenerate-2K window denoise returned None".into(),
+                    detail: "Regenerate-2K window rank 0 denoise returned None".into(),
                 })?;
                 win_outputs.push(out.target_video_f32);
             }
@@ -4727,9 +4966,18 @@ pub async fn execute_minimax_h3_upscale_on_request(
                         detail: e.to_string(),
                     })?;
             req.progress_with_sigma(step_idx + 1, total_steps, Some(f64::from(plan.sigmas[step_idx])));
+            req.maybe_yield(step_idx, total_steps)?;
         }
         cur_rows
     };
+
+    if is_distributed {
+        let done_pkt = pack_h3_upscale_done_packet().map_err(|e| AuthorError::InvalidOp {
+            op: "pack_h3_upscale_done_packet".into(),
+            detail: e.to_string(),
+        })?;
+        let _ = req.ulysses_broadcast_bytes(Some(&done_pkt))?;
+    }
 
     if let Some((bad_idx, bad_val)) = video_rows
         .iter()
@@ -5258,5 +5506,234 @@ mod tests {
         let cancel_m = crate::MinimaxH3Error::Author(strassen::author::AuthorError::Cancelled)
             .into_model_error();
         assert!(matches!(cancel_m, ModelError::Cancelled));
+    }
+
+    #[test]
+    fn upscale_broadcast_packets_round_trip_done_single_and_multi_window() {
+        let done_raw = pack_h3_upscale_done_packet().unwrap();
+        assert!(matches!(
+            unpack_h3_upscale_broadcast_packet(&done_raw).unwrap(),
+            H3UpscaleBroadcastPacket::Done
+        ));
+
+        let cfg = MinimaxH3Config::fl2va();
+        let reg_plan = Regenerate2kPlan::build(
+            2,
+            (H3_DEFAULT_HEIGHT, H3_DEFAULT_WIDTH),
+            RegenerateResolution::R768p,
+            0.7,
+            crate::regenerate::RegeneratePreset::Standard,
+        )
+        .unwrap();
+        let sched = H3DualSchedule::regenerate_2k(&reg_plan).unwrap();
+        let text_tags = vec![H3_TEXT_TAG; 4];
+        let mut packed = Ref2VaPackedPlan::build(
+            &text_tags,
+            &[],
+            256,
+            256,
+            22,
+            [
+                cfg.patch_size[0] as u32,
+                cfg.patch_size[1] as u32,
+                cfg.patch_size[2] as u32,
+            ],
+            cfg.video_patch_dim() as usize,
+            cfg.audio_in_channels as usize,
+        )
+        .unwrap();
+        packed.video_latents = vec![0.25_f32; packed.video_indices.len() * cfg.video_patch_dim() as usize];
+        packed.audio_latents = vec![-0.5_f32; packed.audio_indices.len() * cfg.audio_in_channels as usize];
+        packed.build_timestep_plan(&sched).unwrap();
+
+        let hs_bf16 = vec![0x3c_u8, 0x00, 0xbe, 0x80];
+        let raw_single = pack_h3_upscale_denoise_packet(
+            &packed,
+            &sched,
+            &reg_plan.adaln_layout,
+            &hs_bf16,
+            None,
+        )
+        .unwrap();
+        match unpack_h3_upscale_broadcast_packet(&raw_single).unwrap() {
+            H3UpscaleBroadcastPacket::DenoisePass {
+                plan,
+                schedule,
+                adaln_layout,
+                hidden_states_bf16,
+                outer_step,
+            } => {
+                assert_eq!(plan.video_latents, packed.video_latents);
+                assert_eq!(plan.audio_latents, packed.audio_latents);
+                assert_eq!(plan.position_ids, packed.position_ids);
+                assert_eq!(schedule.num_evaluations(), sched.num_evaluations());
+                assert_eq!(adaln_layout, reg_plan.adaln_layout);
+                assert_eq!(hidden_states_bf16, hs_bf16);
+                assert_eq!(outer_step, None);
+            }
+            H3UpscaleBroadcastPacket::Done => panic!("expected DenoisePass"),
+        }
+
+        let step_sched = H3DualSchedule::regenerate_2k_step(&reg_plan, 0).unwrap();
+        packed.build_timestep_plan(&step_sched).unwrap();
+        let raw_multi = pack_h3_upscale_denoise_packet(
+            &packed,
+            &step_sched,
+            &reg_plan.adaln_layout,
+            &[],
+            Some((0, reg_plan.num_steps())),
+        )
+        .unwrap();
+        match unpack_h3_upscale_broadcast_packet(&raw_multi).unwrap() {
+            H3UpscaleBroadcastPacket::DenoisePass {
+                schedule,
+                hidden_states_bf16,
+                outer_step,
+                ..
+            } => {
+                assert_eq!(schedule.num_evaluations(), 1);
+                assert!(hidden_states_bf16.is_empty());
+                assert_eq!(outer_step, Some((0, reg_plan.num_steps())));
+            }
+            H3UpscaleBroadcastPacket::Done => panic!("expected multi-window DenoisePass"),
+        }
+    }
+
+    #[test]
+    fn steppe_upscale_on_request_respects_cancel_and_yield_gate() {
+        use steppe_h3_video::{
+            SteppeH3VideoConfig, SteppeH3VideoPipeline, SteppeH3VideoTransformer,
+            SteppeUpscaleMode, SteppeUpscaleOptions,
+        };
+        use strassen::{QuantLane, SmArch, StepYieldGate, WeightLoader, YieldWaitOutcome};
+        use strassen_model::{HostAuthorSession, LocalRunHarness};
+
+        let steppe_engine = Engine::cpu(SmArch::Sm120);
+        let cfg = SteppeH3VideoConfig {
+            in_channels: 24,
+            width: 32,
+            depth: 2,
+            head_dim: 16,
+            mlp_ratio: 2,
+            condition_dim: 32,
+            frequency_dim: 16,
+            source_encoder_blocks: 1,
+            source_encoder_groups: 8,
+            spatiotemporal_every: 4,
+            window_size: 8,
+            rope_base: 100.0,
+            norm_eps: 1e-6,
+            guided: true,
+        };
+        let loader = WeightLoader::synthetic_on(Arc::clone(&steppe_engine), QuantLane::Bf16, 42);
+        let model = SteppeH3VideoTransformer::load(cfg, &loader).unwrap();
+        let pipe = SteppeH3VideoPipeline::new(steppe_engine, model);
+
+        let src: Vec<f32> = (0..(24 * 2 * 4 * 4))
+            .map(|i| ((i as f32) * 0.013).sin() * 0.5)
+            .collect();
+        let opts = SteppeUpscaleOptions::fast_4step(SteppeUpscaleMode::Spatial);
+        let baseline = pipe.upscale(&src, [1, 24, 2, 4, 4], &opts).unwrap();
+
+        // 1. Pre-request cancellation aborts immediately without executing any Steppe steps.
+        let mut harness_cancel = LocalRunHarness::new();
+        harness_cancel.cancel.store(true, Ordering::Release);
+        let mut host_cancel = HostAuthorSession::open_cpu(
+            Arc::clone(&harness_cancel.engine),
+            Arc::new(CheckpointWeightStore::new()),
+        )
+        .unwrap();
+        let env = (&pipe, &src, &opts);
+        let res_cancel = {
+            let mut ctx = harness_cancel.ctx().unwrap();
+            host_cancel.run_request_with(&mut ctx, 4, &env, |req, (p, s, o)| {
+                Box::pin(async move {
+                    run_steppe_upscale_on_request(req, p, s.as_slice(), [1, 24, 2, 4, 4], o)
+                })
+            })
+        };
+        assert!(
+            matches!(res_cancel, Err(ModelError::Cancelled)),
+            "expected Cancelled, got {res_cancel:?}"
+        );
+        assert!(
+            harness_cancel.sink.progress_events.is_empty(),
+            "pre-cancelled Steppe run must emit 0 step progress events"
+        );
+
+        // 2. Host StepYieldGate preempts Steppe at step 0 and resumes bit-identically.
+        let gate = StepYieldGate::new_arc();
+        let handle = gate.request_yield();
+        let waiter = std::thread::spawn(move || {
+            let outcome = handle.wait_until_yielded();
+            handle.release_yield();
+            outcome
+        });
+        let mut harness_yield = LocalRunHarness::new().with_yield_gate(Arc::clone(&gate));
+        let mut host_yield = HostAuthorSession::open_cpu(
+            Arc::clone(&harness_yield.engine),
+            Arc::new(CheckpointWeightStore::new()),
+        )
+        .unwrap();
+        let yielded_out = {
+            let mut ctx = harness_yield.ctx().unwrap();
+            host_yield
+                .run_request_with(&mut ctx, 4, &env, |req, (p, s, o)| {
+                    Box::pin(async move {
+                        run_steppe_upscale_on_request(req, p, s.as_slice(), [1, 24, 2, 4, 4], o)
+                    })
+                })
+                .expect("yielded Steppe run must resume and finish cleanly")
+        };
+        let outcome = waiter.join().unwrap();
+        assert!(
+            matches!(outcome, YieldWaitOutcome::Yielded { step_idx: 0, .. }),
+            "expected step-0 preemption via Request yield_gate, got {outcome:?}"
+        );
+        assert_eq!(gate.stats().yield_count, 1);
+        assert_eq!(harness_yield.sink.progress_events.len(), 4);
+        assert_eq!(yielded_out.latents_f32, baseline.latents_f32);
+
+        // 3. Cancellation while paused inside StepYieldGate wakes immediately without running
+        //    remaining steps.
+        let gate_cancel = StepYieldGate::new_arc();
+        let handle_cancel = gate_cancel.request_yield();
+        let mut harness_mid = LocalRunHarness::new().with_yield_gate(Arc::clone(&gate_cancel));
+        let mid_cancel_flag = Arc::clone(&harness_mid.cancel);
+        let gate_cancel_bg = Arc::clone(&gate_cancel);
+        let cancel_waiter = std::thread::spawn(move || {
+            let outcome = handle_cancel.wait_until_yielded();
+            mid_cancel_flag.store(true, Ordering::Release);
+            gate_cancel_bg.cancel();
+            drop(handle_cancel);
+            outcome
+        });
+        let mut host_mid = HostAuthorSession::open_cpu(
+            Arc::clone(&harness_mid.engine),
+            Arc::new(CheckpointWeightStore::new()),
+        )
+        .unwrap();
+        let mid_res = {
+            let mut ctx = harness_mid.ctx().unwrap();
+            host_mid.run_request_with(&mut ctx, 4, &env, |req, (p, s, o)| {
+                Box::pin(async move {
+                    run_steppe_upscale_on_request(req, p, s.as_slice(), [1, 24, 2, 4, 4], o)
+                })
+            })
+        };
+        let mid_outcome = cancel_waiter.join().unwrap();
+        assert!(
+            matches!(mid_outcome, YieldWaitOutcome::Yielded { step_idx: 0, .. }),
+            "expected pause at step 0 before cancellation, got {mid_outcome:?}"
+        );
+        assert!(
+            matches!(mid_res, Err(ModelError::Cancelled)),
+            "expected Cancelled during Steppe yield pause, got {mid_res:?}"
+        );
+        assert_eq!(
+            harness_mid.sink.progress_events.len(),
+            1,
+            "mid-run cancel at step 0 boundary must stop before step 2"
+        );
     }
 }

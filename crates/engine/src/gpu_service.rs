@@ -3369,6 +3369,7 @@ impl Pool {
                     | "ref2va_segment"
                     | "edit"
                     | "retake"
+                    | "upscale"
                     | "regenerate_shot"
                     | "orbit"
             ),
@@ -8675,6 +8676,48 @@ mod option_b_pool_tests {
         assert!(!pool.supports_multi_gpu_for(&held_legacy.record));
         assert_eq!(pool.widths(generate_entry, &held_legacy.record, 0), vec![1]);
         assert_eq!(pool.degree_for(generate_entry, Some(&held_legacy.record), 0), 1);
+
+        pool.stop().expect("stop pool");
+    }
+
+    #[test]
+    fn option_b_hello_probe_unlocks_minimax_h3_upscale_width_and_degree_cold() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(Store::shared(dir.path().join("store")).expect("store"));
+        let cfg_2gpu: GpuConfig =
+            serde_json::from_value(serde_json::json!({ "devices": "0,1" })).expect("2-gpu config");
+        let pool = Pool::new(&dir.path().join("pool"), cfg_2gpu, store).expect("pool");
+
+        let ulysses_bin = write_mock_cozy_runtime_with_caps(
+            dir.path(),
+            "mock-option-b-h3-upscale",
+            1,
+            r#"[{"family": "minimax-h3", "entrypoints": ["generate", "fl2va_segment", "ref2va_segment", "edit", "retake", "upscale", "regenerate_shot", "orbit"], "supported_degrees": [1, 2, 4]}]"#,
+        );
+        let h3_builtin =
+            api::builtins::find_by_application("h3:app").expect("minimax-h3 builtin");
+        let gens_dir = dir.path().join("gens");
+        crate::published::publish_native_generation(
+            &gens_dir,
+            "dddddddddddddddddddddddddddddddd",
+            "_/minimax-h3",
+            "0.17.0",
+            &h3_builtin.interface_value(),
+            "sha256:h3-upscale",
+            &crate::native_executor::NativeExecutor::Strassen(ulysses_bin),
+        )
+        .expect("publish h3");
+
+        let catalog = crate::catalog::Catalog::new(&gens_dir).expect("catalog");
+        let held = catalog.resolve("dddddddddddddddddddddddddddddddd").unwrap();
+        let upscale_entry =
+            api::interface::entrypoint(&held.record.interface, "upscale").unwrap();
+
+        // Cold-pool `degree_for` and `widths` must both resolve `upscale` directly to 2 GPUs
+        // (matching `cozy-runtime`'s `ULYSSES_WIRED_FAMILIES` advertisement).
+        assert_eq!(pool.degree_for(upscale_entry, Some(&held.record), 0), 2);
+        assert_eq!(pool.widths(upscale_entry, &held.record, 0), vec![1, 2]);
+        assert_eq!(pool.widths_cached(upscale_entry, &held.record, 0), vec![1, 2]);
 
         pool.stop().expect("stop pool");
     }
