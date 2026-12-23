@@ -316,6 +316,7 @@ impl PluginRegistry {
                     .chain(std::iter::once(primary_spec))
                     .find(|s| {
                         s.id == q
+                            || s.application == q
                             || normalize_lookup_key(s.id) == norm
                             || s.aliases
                                 .iter()
@@ -356,7 +357,14 @@ impl PluginRegistry {
                         .iter()
                         .find_map(|cs| cs.entrypoint(ep_name).map(|ep| (*cs, ep)))
                 });
-            let wire_fields = pkg.wire_fields_for_entrypoint(ep_name);
+            let wire_fields = if preferred_spec.id == primary_spec.id {
+                pkg.wire_fields_for_entrypoint(ep_name)
+            } else {
+                preferred_spec
+                    .entrypoint(ep_name)
+                    .map(|ep| ep.fields)
+                    .or_else(|| pkg.wire_fields_for_entrypoint(ep_name))
+            };
             if resolved_ep.is_none() && wire_fields.is_none() {
                 return Err(format!(
                     "manifest for package `{}` declares unknown entrypoint `{ep_name}`",
