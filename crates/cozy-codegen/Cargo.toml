@@ -1,6 +1,7 @@
 [package]
 name = "cozy-codegen"
 description = "Deterministic Rust, TypeScript, and Python typed model stub generator from cozy-model-catalog ALL_SPECS"
+default-run = "cozy-codegen"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1,5 +1,5 @@
 # xs-254 bounded wait / timeout / deadline allowlist (tracker/design/liveness.md §4 & §8).
-# Checked by scripts/ci/check-timers-and-env.py in .github/workflows/build.yaml.
+# Checked by cargo run -p cozy-codegen --bin check-timers-and-env -- --check in .github/workflows/ci.yaml.
 # Categories: a (single-call silence) | b (caller/user lifetime) | c (heartbeat lease) | d (owner ruling) | e (after evidence) | n (non-ending) | todo <issue>.
 # Format: file | item | what | value | category | reason
 crates/api/src/hub/mod.rs | http | read_timeout | STALL | a | per-call Hub HTTP read silence bound (resets on every byte)
