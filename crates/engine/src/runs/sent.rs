@@ -239,6 +239,7 @@ fn spec_of(mut spec: v1::RunSpec) -> Result<(crate::runs::Spec, Option<v1::HubAc
         attention_kernel: spec.attention_kernel,
         attention_capture: spec.attention_capture,
         verify_plan: spec.verify_plan,
+        project_scope: spec.project_scope,
         gpus: spec.gpus,
         lane: spec.lane,
         priority: spec.priority,

@@ -281,21 +281,24 @@ pub(crate) fn canonicalize_llm_lora_set(
 
     let mut canonical = LoraSet::empty();
     for adapter in loras.adapters() {
-        if adapter.layers.is_empty() {
+        if adapter.is_empty() {
             return Err(ModelError::Strassen(strassen::Error::Unsupported(format!(
                 "LLM LoRA `{}` contains 0 layer deltas; refusing to ignore empty LoRA",
                 adapter.name
             ))));
         }
         let mut unmatched = Vec::new();
-        let mut mapped_layers = Vec::with_capacity(adapter.layers.len());
-        for delta in &adapter.layers {
-            if let Some(stem) = resolve_stem(&delta.target) {
+        let mut mapped_layers = Vec::with_capacity(adapter.len());
+        for target_key in adapter.target_modules() {
+            let Some(delta) = adapter.get(target_key) else {
+                continue;
+            };
+            if let Some(stem) = resolve_stem(&delta.target_module) {
                 let mut d = delta.clone();
-                d.target = stem;
+                d.target_module = stem;
                 mapped_layers.push(d);
             } else if unmatched.len() < 8 {
-                unmatched.push(delta.target.clone());
+                unmatched.push(delta.target_module.clone());
             }
         }
         if !unmatched.is_empty() {
@@ -304,11 +307,12 @@ pub(crate) fn canonicalize_llm_lora_set(
                 adapter.name, unmatched
             ))));
         }
-        canonical.push(LoraAdapter {
-            name: adapter.name.clone(),
-            strength: adapter.strength,
-            layers: mapped_layers,
-        });
+        canonical.push(LoraAdapter::from_layers(
+            adapter.name.clone(),
+            adapter.format,
+            adapter.strength,
+            mapped_layers,
+        ));
     }
     Ok(canonical)
 }
@@ -321,19 +325,16 @@ pub(crate) fn mount_native_llm_checkpoint_slot(
     ckpt: &Arc<tensorfs::store::Checkpoint>,
     component: Option<&str>,
 ) -> Result<(MountedNativeLlm, serde_json::Value)> {
-    let (_arch, comp_name) = check_generative_llm_checkpoint_header(ckpt, component).map_err(|e| {
-        match e {
-            strassen::Error::Unsupported(detail) => {
-                tracing::warn!(%detail, "native LLM checkpoint refused before load");
+    let (_arch, comp_name) =
+        check_generative_llm_checkpoint_header(ckpt, component).map_err(|e| match e {
+            strassen::Error::Unsupported(_) => {
                 ModelError::LlmUnavailable(cozy_plugin_spec::LlmUnavailable)
             }
             other => ModelError::Strassen(other),
-        }
-    })?;
+        })?;
     let mounted = mount_cozytensors_llm_into_store(store, slot_name, ckpt, Some(&comp_name), false)
         .map_err(|e| match e {
-            strassen::Error::Unsupported(detail) => {
-                tracing::warn!(%detail, "native LLM checkpoint mount refused");
+            strassen::Error::Unsupported(_) => {
                 ModelError::LlmUnavailable(cozy_plugin_spec::LlmUnavailable)
             }
             other => ModelError::Strassen(other),
@@ -2477,6 +2478,15 @@ impl HostAuthorSession {
     #[inline]
     pub fn last_request_vram_telemetry(&self) -> RequestVramTelemetry {
         self.last_vram_telemetry
+    }
+
+    /// Current GPU bytes held by this session's backend (`resident_pinned + allocated_arena`).
+    #[inline]
+    pub fn resident_gpu_bytes(&self) -> u64 {
+        let sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        sess.backend()
+            .resident_pinned_bytes()
+            .saturating_add(sess.backend().allocated_arena_bytes() as u64)
     }
 
     /// Snapshot of live backend execution telemetry (CUDA Graph captures/replays, DMA bytes, allocs).

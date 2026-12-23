@@ -2248,12 +2248,15 @@ impl ExecutorSession {
             "cozy-llm-inv-{}",
             req_id.chars().take(16).collect::<String>()
         );
+        let thread_req_id = req_id.clone();
+        let thread_sink = Arc::clone(&sink);
         let spawn_res = std::thread::Builder::new().name(thread_name).spawn(move || {
             let _active_guard = active_llm_guard;
             let _gang_guard = gang_vram_guard;
             let _model_leases = active_model_leases;
             let _store_leases = invoke_lease_guard;
-            let _cancel_flag_guard = CancelFlagGuard::new(Arc::clone(&cancelled_ids), req_id.clone());
+            let _cancel_flag_guard =
+                CancelFlagGuard::new(Arc::clone(&cancelled_ids), thread_req_id.clone());
 
             let unbound_slots: BTreeSet<String> = invoke.unbound.keys().cloned().collect();
             let slots_view: Vec<(&str, Arc<Checkpoint>)> = owned_slots
@@ -2297,7 +2300,7 @@ impl ExecutorSession {
                 quant_policy,
             };
             let work_base = invoke.scratch.as_deref().unwrap_or(invoke.spool.as_path());
-            let mut sink_writer = FrameSinkWriter(Arc::clone(&sink));
+            let mut sink_writer = FrameSinkWriter(Arc::clone(&thread_sink));
             let mut run_ctx = RunCtx::new(
                 &invoke.request_id,
                 Arc::clone(&cancel_flag),
@@ -2320,10 +2323,12 @@ impl ExecutorSession {
                 .map_err(map_strassen_invoke_err);
             adjustments.extend(run_ctx.take_warnings());
             drop(run_ctx);
-            clear_cancel_flag(&cancelled_ids, &req_id);
+            clear_cancel_flag(&cancelled_ids, &thread_req_id);
 
             let mut frame = match app_res {
-                Ok(app_out) if app_out.is_cancelled() => cancelled_invoke_frame(&req_id, t0),
+                Ok(app_out) if app_out.is_cancelled() => {
+                    cancelled_invoke_frame(&thread_req_id, t0)
+                }
                 Ok(app_out) => {
                     let peak_vram = app_out.peak_vram_bytes().max(verified_peak_vram);
                     attach_frame_adjustments(
@@ -2344,7 +2349,7 @@ impl ExecutorSession {
                 }
                 Err(err) => invoke_error_to_frame(
                     err,
-                    req_id.clone(),
+                    thread_req_id.clone(),
                     &effective_variant_name,
                     block_count,
                     verified_peak_vram,
@@ -2353,7 +2358,7 @@ impl ExecutorSession {
                 .unwrap_or_else(|e| refusal("invoke", "internal_error", &e.to_string())),
             };
             if frame.request_id.is_empty() {
-                frame.request_id = req_id.clone();
+                frame.request_id = thread_req_id.clone();
             }
             if let Some(reason) = frame_cuda_poisoned_reason(&frame) {
                 frame.quiescent = false;
@@ -10442,6 +10447,7 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
     let prewarm_coord = session.prewarm_coordinator();
     let reader_worker_state = session.worker_state();
     let reader_demux = Arc::clone(&demux);
+    let llm_yield_sink = yield_sink.clone();
     let reader_handle = std::thread::Builder::new()
         .name("cozy-runtime-ipc-reader".into())
         .spawn(move || {
@@ -10597,9 +10603,9 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
     while let Ok(msg) = rx.recv() {
         match msg {
             ReaderMsg::Command(Command::Invoke(invoke))
-                if yield_sink.is_some() && session.is_concurrent_llm_invoke(&invoke) =>
+                if llm_yield_sink.is_some() && session.is_concurrent_llm_invoke(&invoke) =>
             {
-                let sink = Arc::clone(yield_sink.as_ref().expect("checked Some"));
+                let sink = Arc::clone(llm_yield_sink.as_ref().expect("checked Some"));
                 if let Err(err) = session.spawn_concurrent_llm_invoke(*invoke, sink) {
                     result = Err(Error::Io(err));
                     break;

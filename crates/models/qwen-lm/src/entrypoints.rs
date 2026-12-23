@@ -291,9 +291,11 @@ async fn run_llm_plan(req: &mut Request<'_>, plan: &LlmResolvedPlan) -> Result<V
                 ResolvedMediaItem::Video { artifact_id, fps } => {
                     let video = req.staged_video(artifact_id)?;
                     let sample_fps = fps.unwrap_or(meta.vision_sample_fps) as f32;
+                    let frame_times = video.frame_times_secs();
                     media_handles.push(Media::Video {
                         video,
                         fps: sample_fps,
+                        frame_times,
                     });
                 }
             }

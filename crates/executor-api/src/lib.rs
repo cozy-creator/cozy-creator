@@ -1902,6 +1902,7 @@ mod tests {
                 worker_incarnation: 1,
                 nccl_version: 23203,
                 step_yield: 1,
+                concurrent_llm: 1,
                 sidecar_schema_hash: Some("0x0123456789abcdef".into()),
                 sidecar_sha256: Some("c".repeat(64)),
                 active_leases: vec!["lease-1".into()],

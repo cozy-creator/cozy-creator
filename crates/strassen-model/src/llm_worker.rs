@@ -28,8 +28,8 @@ use strassen::adapter::LoraSet;
 use strassen::author::facade::{RequestPool, SessionRequestHost, with_request_pool};
 use strassen::author::{
     AdapterOverlay, ArtifactStore, AuthorResult, AuthorSession, CancelToken,
-    CheckpointWeightStore, LlmRuntimeStats, OperationId, OperationRegistry, RequestSpec,
-    WeightSlot,
+    CheckpointWeightStore, DispatchToken, LlmRuntimeStats, OperationId, OperationRegistry,
+    RequestSpec, WeightSlot,
 };
 use strassen::exec::{
     BakedWeightCache, HardwareBudget, LiveBackendConfig, LiveExecBackend, PinnedDmaConfig,
@@ -738,6 +738,74 @@ fn handle_idle_cmd(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn admit_job<'r>(
+    pool: &RequestPool<'r>,
+    dispatch_token: &Arc<DispatchToken>,
+    artifacts_arc: &Arc<Mutex<ArtifactStore>>,
+    engine_ref: &Arc<Engine>,
+    default_vision_fps: f64,
+    job: LlmWorkerJob,
+    delta_tx: mpsc::Sender<TextDelta>,
+    reply_tx: mpsc::Sender<Result<LlmWorkerOutcome>>,
+) -> Option<ActiveTask<'r>> {
+    if job.cancel.load(Ordering::Acquire) {
+        drop(delta_tx);
+        let _ = reply_tx.send(Err(ModelError::Cancelled));
+        return None;
+    }
+    let staged_ids = match stage_entrypoint_media_into_store(
+        artifacts_arc,
+        &job.staged_media,
+        job.staged_image_max_edge,
+        &job.staged_videos,
+        default_vision_fps,
+        &job.cancel,
+    ) {
+        Ok(ids) => ids,
+        Err(err) => {
+            drop(delta_tx);
+            let _ = reply_tx.send(Err(err));
+            return None;
+        }
+    };
+    let (p_up, p_ev, _res_b, g_cap, g_rep) =
+        pool.with_host_mut(|h| h.backend_residency_counters());
+    let cancel_token = CancelToken::from_flag(Arc::clone(&job.cancel));
+    let req_id = job.request_id.max(1);
+    let mut req = pool.mint_request(req_id);
+    let token = Arc::clone(dispatch_token);
+    let reg = Arc::clone(&job.registry);
+    let pkg = job.package;
+    let ep = job.entrypoint;
+    let hash = job.expected_schema_hash;
+    let payload = job.payload;
+    let fut: Pin<Box<dyn Future<Output = AuthorResult<Value>> + 'r>> = Box::pin(async move {
+        reg.dispatch(&token, &pkg, &ep, hash, &mut req, payload)
+            .await
+    });
+    let start_vram = engine_ref.mem_info().map_or(0, |(used, _)| used);
+    Some(ActiveTask {
+        request_id: req_id,
+        authority_scope: job.authority_scope,
+        cancel: job.cancel,
+        cancel_token,
+        delta_tx,
+        reply_tx,
+        staged_ids,
+        resolved_slot_configs: job.resolved_slot_configs,
+        output_meta: BTreeMap::new(),
+        active_stream_item: 0,
+        peak_vram_bytes: start_vram,
+        llm_stats: LlmRuntimeStats::default(),
+        pinned_uploaded_start: p_up,
+        pinned_evicted_start: p_ev,
+        graph_caps_start: g_cap,
+        graph_reps_start: g_rep,
+        fut,
+    })
+}
+
 fn run_worker_loop(
     session: &mut AuthorSession,
     mut state: WorkerLoopState,
@@ -787,7 +855,7 @@ fn run_worker_loop(
             continue;
         }
 
-        let dispatch_token = session.dispatch_token();
+        let dispatch_token = Arc::new(session.dispatch_token());
         let mut active_had_error = false;
         let engine_ref = Arc::clone(&state.engine);
         let default_vision_fps = state.default_vision_fps();
@@ -809,71 +877,18 @@ fn run_worker_loop(
                 host = host.with_declared_role(r);
             }
 
-            let admit_job = |pool: &RequestPool<'_>,
-                             job: LlmWorkerJob,
-                             delta_tx: mpsc::Sender<TextDelta>,
-                             reply_tx: mpsc::Sender<Result<LlmWorkerOutcome>>|
-             -> Option<ActiveTask<'_>> {
-                if job.cancel.load(Ordering::Acquire) {
-                    drop(delta_tx);
-                    let _ = reply_tx.send(Err(ModelError::Cancelled));
-                    return None;
-                }
-                let staged_ids = match stage_entrypoint_media_into_store(
-                    &artifacts_arc,
-                    &job.staged_media,
-                    job.staged_image_max_edge,
-                    &job.staged_videos,
-                    default_vision_fps,
-                    &job.cancel,
-                ) {
-                    Ok(ids) => ids,
-                    Err(err) => {
-                        drop(delta_tx);
-                        let _ = reply_tx.send(Err(err));
-                        return None;
-                    }
-                };
-                let (p_up, p_ev, _res_b, g_cap, g_rep) =
-                    pool.with_host_mut(|h| h.backend_residency_counters());
-                let cancel_token = CancelToken::from_flag(Arc::clone(&job.cancel));
-                let req_id = job.request_id.max(1);
-                let mut req = pool.mint_request(req_id);
-                let reg = Arc::clone(&job.registry);
-                let pkg = job.package;
-                let ep = job.entrypoint;
-                let hash = job.expected_schema_hash;
-                let payload = job.payload;
-                let fut: Pin<Box<dyn Future<Output = AuthorResult<Value>> + '_>> =
-                    Box::pin(async move {
-                        reg.dispatch(dispatch_token, &pkg, &ep, hash, &mut req, payload)
-                            .await
-                    });
-                let start_vram = engine_ref.mem_info().map_or(0, |(used, _)| used);
-                Some(ActiveTask {
-                    request_id: req_id,
-                    authority_scope: job.authority_scope,
-                    cancel: job.cancel,
-                    cancel_token,
-                    delta_tx,
-                    reply_tx,
-                    staged_ids,
-                    resolved_slot_configs: job.resolved_slot_configs,
-                    output_meta: BTreeMap::new(),
-                    active_stream_item: 0,
-                    peak_vram_bytes: start_vram,
-                    llm_stats: LlmRuntimeStats::default(),
-                    pinned_uploaded_start: p_up,
-                    pinned_evicted_start: p_ev,
-                    graph_caps_start: g_cap,
-                    graph_reps_start: g_rep,
-                    fut,
-                })
-            };
-
             with_request_pool(&mut host, |pool| {
                 let mut active: VecDeque<ActiveTask<'_>> = VecDeque::new();
-                if let Some(t) = admit_job(pool, first_submit.0, first_submit.1, first_submit.2) {
+                if let Some(t) = admit_job(
+                    pool,
+                    &dispatch_token,
+                    &artifacts_arc,
+                    &engine_ref,
+                    default_vision_fps,
+                    first_submit.0,
+                    first_submit.1,
+                    first_submit.2,
+                ) {
                     active.push_back(t);
                 }
                 active_counter.store(active.len(), Ordering::Release);
@@ -890,7 +905,16 @@ fn run_worker_loop(
                             } => {
                                 let fp = compute_lora_set_digest(&job.loras);
                                 if fp == batch_lora_fp {
-                                    if let Some(t) = admit_job(pool, job, delta_tx, reply_tx) {
+                                    if let Some(t) = admit_job(
+                                        pool,
+                                        &dispatch_token,
+                                        &artifacts_arc,
+                                        &engine_ref,
+                                        default_vision_fps,
+                                        job,
+                                        delta_tx,
+                                        reply_tx,
+                                    ) {
                                         active.push_back(t);
                                     }
                                 } else {
@@ -1102,10 +1126,9 @@ mod tests {
                 engine,
                 None,
                 store,
-                "model".into(),
+                "model",
                 BTreeMap::new(),
                 BTreeMap::new(),
-                BTreeSet::new(),
                 None,
             )
             .expect("open CPU WorkerLlmHost"),
