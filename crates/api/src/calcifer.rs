@@ -1177,7 +1177,17 @@ pub enum Event {
     /// Words a text output made, as the Responses API's `response.output_text.delta` says them (xs-209): live, appended to what came
     /// before. `item_id` is the output's name, `<name>/<n>` for a list's item `n`.
     #[serde(rename = "output_text.delta")]
-    OutputTextDelta { output_index: u32, item_id: String, delta: String },
+    OutputTextDelta {
+        output_index: u32,
+        item_id: String,
+        delta: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        part_index: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sequence: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        byte_offset: Option<u64>,
+    },
 }
 
 impl Event {

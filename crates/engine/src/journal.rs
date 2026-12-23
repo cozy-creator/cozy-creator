@@ -72,6 +72,9 @@ pub(crate) struct Invocation {
     /// Strict live StepVerifier qualification mode (`--verify-plan`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub verify_plan: bool,
+    /// Project authority scope for isolating cross-request KV prefix caches across projects (`cr-445`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_scope: Option<String>,
 }
 
 /// One file input: the declared field path, its exact bytes (sha256 and length, held in the

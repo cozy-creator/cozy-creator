@@ -860,6 +860,9 @@ pub struct RunSpec {
     /// Strict live StepVerifier qualification mode (`--verify-plan`, fails on any plan drift).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub verify_plan: bool,
+    /// Project authority scope for isolating cross-request KV prefix caches across projects (`cr-445`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_scope: Option<String>,
 }
 
 /// The caller's provider tokens, for models a run makes from a provider source.
@@ -1084,13 +1087,22 @@ pub struct OutputTextDelta {
     pub delta: String,
     /// Its place on its follower's stream, from 0.
     pub sequence_number: u64,
+    /// Starting UTF-8 byte offset of `delta` within the item's committed output text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_offset: Option<u64>,
 }
 
 impl OutputTextDelta {
     /// `delta` of output `output`'s item `index` (0: a single output; from 1, a list's).
     pub fn new(output: &str, index: u32, delta: String, sequence_number: u64) -> Self {
         let item_id = if index == 0 { output.to_owned() } else { format!("{output}/{index}") };
-        Self { kind: OUTPUT_TEXT_DELTA.into(), item_id, output_index: index.saturating_sub(1), content_index: 0, delta, sequence_number }
+        Self { kind: OUTPUT_TEXT_DELTA.into(), item_id, output_index: index.saturating_sub(1), content_index: 0, delta, sequence_number, byte_offset: None }
+    }
+
+    /// Attach the exact committed starting UTF-8 byte offset for gap-free lag recovery.
+    pub fn with_byte_offset(mut self, byte_offset: u64) -> Self {
+        self.byte_offset = Some(byte_offset);
+        self
     }
 
     /// The output and item it is of: `(name, 0)` for a single output, `(name, n)` for a list's item `n`.

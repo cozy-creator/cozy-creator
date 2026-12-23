@@ -277,6 +277,35 @@ mod tests {
             assert_eq!(hash, format!("{:016x}", caller_hash));
         }
 
+        for (pkg_id, ops) in [
+            ("_/qwen-image-2", &["generate", "generate_turbo", "image", "upscale"][..]),
+            ("_/qwen3.5", &["ask", "caption", "write"][..]),
+            ("_/qwen3", &["ask", "caption", "write"][..]),
+        ] {
+            let pkg_doc = packages
+                .iter()
+                .find(|p| p["interface"]["package"] == pkg_id)
+                .unwrap_or_else(|| panic!("{pkg_id} must be described"));
+            let funcs = pkg_doc["interface"]["functions"]
+                .as_array()
+                .expect("package functions");
+            for &op in ops {
+                let func = funcs
+                    .iter()
+                    .find(|f| f["name"] == op)
+                    .unwrap_or_else(|| panic!("missing function {pkg_id}/{op} in describe output"));
+                let hash = func["schema_hash"]
+                    .as_str()
+                    .expect("registered #[entrypoint] must stamp 16-hex schema_hash");
+                assert_eq!(hash.len(), 16, "{pkg_id}/{op} schema_hash must be 16 hex chars");
+                let reg = registry
+                    .operations()
+                    .get(pkg_id, op)
+                    .expect("registered in OperationRegistry");
+                assert_eq!(hash, format!("{:016x}", reg.schema_hash()));
+            }
+        }
+
         // Verify catalog parity for every built-in package registered in this runtime (ignoring
         // the newly stamped `schema_hash` field on registered `#[entrypoint]` functions).
         for got in packages {

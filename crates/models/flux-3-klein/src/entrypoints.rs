@@ -1076,6 +1076,7 @@ fn klein_mount_plan(
         warm_key: None,
         primary_quant_slot: Some(("transformer".into(), Some("transformer".into()))),
         text_encode_template: None,
+        concurrent_llm_worker: false,
     })
 }
 

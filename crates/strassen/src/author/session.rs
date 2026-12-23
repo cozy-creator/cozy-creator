@@ -767,6 +767,17 @@ impl AuthorSession {
         }
     }
 
+    /// Evict every cached LLM prefix entry belonging to `project` (exact scope match or
+    /// `"project:<project>:..."`), releasing their retained device tensors immediately while
+    /// leaving all other projects' cached prefixes untouched.
+    pub fn forget_llm_prefix_scope(&mut self, project: &str) -> usize {
+        let (removed, evicted) = self.llm_prefix_cache.forget_scope(project);
+        for dev in evicted {
+            let _ = self.backend.release_tensor(&dev);
+        }
+        removed
+    }
+
     pub fn create_state(&mut self, initial: DeviceTensorId) -> AuthorResult<StateSlotId> {
         Ok(self.backend.create_state(initial)?)
     }

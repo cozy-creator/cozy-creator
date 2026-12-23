@@ -810,6 +810,7 @@ fn h3_video_mount_plan(
                 .with_hf_hidden_state_index(false)
                 .with_chat_template_tokens(false, true),
         ),
+        concurrent_llm_worker: false,
     })
 }
 

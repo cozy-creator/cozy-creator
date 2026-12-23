@@ -1326,6 +1326,7 @@ fn h3_image_mount_plan(
                 .with_concat_layers(true)
                 .with_chat_template_tokens(false, true),
         ),
+        concurrent_llm_worker: false,
     })
 }
 

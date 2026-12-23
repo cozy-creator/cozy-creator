@@ -882,6 +882,7 @@ dependencies = [
  "minimax-h3",
  "platform",
  "qwen-image-2",
+ "qwen-lm",
  "serde",
  "serde_json",
  "strassen",
@@ -3074,6 +3075,20 @@ dependencies = [
  "tempfile",
  "tensorfs",
  "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
+name = "qwen-lm"
+version = "0.30.0-dev"
+dependencies = [
+ "cozy-model-catalog",
+ "cozy-plugin-spec",
+ "serde",
+ "serde_json",
+ "strassen",
+ "strassen-llm",
+ "strassen-model",
  "tracing",
 ]
 

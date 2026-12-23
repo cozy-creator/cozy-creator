@@ -24,6 +24,7 @@ members = [
     "crates/models/flux-3-klein",
     "crates/models/minimax-h3",
     "crates/models/qwen-image-2",
+    "crates/models/qwen-lm",
     "crates/models/steppe-h3-video",
     "crates/needs",
     "crates/platform",

@@ -40,6 +40,22 @@ pub trait RunProgressSink: Send {
     fn on_preview(&mut self, _frame: PreviewFrame) {}
     /// Stream incremental visible text output for a text/VLM generation field (`cr-401`).
     fn on_text_delta(&mut self, _output: &str, _index: u32, _delta: &str) {}
+    /// Stream one committed structured text delta preserving item, part, sequence, and byte offset.
+    #[allow(clippy::too_many_arguments)]
+    fn on_committed_text_delta(
+        &mut self,
+        output: &str,
+        index: u32,
+        _part_index: u32,
+        part_kind: &str,
+        _sequence: u64,
+        _byte_offset: u64,
+        delta: &str,
+    ) {
+        if part_kind.is_empty() || part_kind == "text" {
+            self.on_text_delta(output, index, delta);
+        }
+    }
     /// Whether the host currently wants live RGB previews emitted during denoising.
     fn wants_previews(&self) -> bool {
         false
@@ -282,6 +298,8 @@ pub struct InvokeMeta {
     pub request_id: Option<String>,
     pub operation_package: Option<String>,
     pub operation_name: Option<String>,
+    /// Explicit project / authority scope isolating cross-request reusable LLM KV prefixes.
+    pub authority_scope: Option<String>,
 }
 /// Content-addressed reference image provenance recorded in [`RunArtifactMeta::references`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -310,6 +328,9 @@ pub struct RunArtifactMeta {
     pub video_fields: BTreeMap<String, Value>,
     pub extra_doc_fields: BTreeMap<String, Value>,
     pub warnings: Vec<Value>,
+    /// Optional declared text output selector (`"text"` or `"texts"`) used to route committed
+    /// streaming [`strassen::prelude::TextDelta`] events onto the matching IPC output field.
+    pub text_output_field: Option<String>,
 }
 
 impl RunArtifactMeta {
