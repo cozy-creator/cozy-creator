@@ -874,6 +874,8 @@ pub(crate) mod mock {
         create_physical_calls: usize,
         total_map_calls: usize,
         total_unmap_calls: usize,
+        total_release_physical_calls: usize,
+        total_free_va_calls: usize,
         on_create_physical: Option<Arc<dyn Fn() + Send + Sync>>,
     }
 
@@ -920,6 +922,8 @@ pub(crate) mod mock {
                     create_physical_calls: 0,
                     total_map_calls: 0,
                     total_unmap_calls: 0,
+                    total_release_physical_calls: 0,
+                    total_free_va_calls: 0,
                     on_create_physical: None,
                 }),
                 on_sync_event: Mutex::new(None),
@@ -1020,6 +1024,14 @@ pub(crate) mod mock {
         pub(crate) fn total_unmap_calls(&self) -> usize {
             self.state.lock().unwrap().total_unmap_calls
         }
+
+        pub(crate) fn total_release_physical_calls(&self) -> usize {
+            self.state.lock().unwrap().total_release_physical_calls
+        }
+
+        pub(crate) fn total_free_va_calls(&self) -> usize {
+            self.state.lock().unwrap().total_free_va_calls
+        }
     }
 
     impl VmmBackend for MockBackend {
@@ -1052,6 +1064,7 @@ pub(crate) mod mock {
         fn free_va(&self, va: u64, _bytes: usize) -> Result<()> {
             let mut st = self.state.lock().unwrap();
             st.reserved_vas.remove(&va);
+            st.total_free_va_calls += 1;
             Ok(())
         }
 
@@ -1107,6 +1120,7 @@ pub(crate) mod mock {
 
         fn release_physical(&self, handle: u64) -> Result<()> {
             let mut st = self.state.lock().unwrap();
+            st.total_release_physical_calls += 1;
             if let Some(bytes) = st.physical_handles.remove(&handle) {
                 st.allocated_bytes = st.allocated_bytes.saturating_sub(bytes);
             }
