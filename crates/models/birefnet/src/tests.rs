@@ -9,8 +9,8 @@ use strassen::author::{
 };
 use strassen::engine::Engine;
 use strassen::exec::{
-    ExecBackend, HardwareBudget, LiveExecBackend, OomStepDownRunner, TensorDesc,
-    compile_plan_ladder,
+    ExecBackend, ExecTarget, HardwareBudget, LiveExecBackend, OomStepDownRunner, TensorDesc,
+    bind_cuda_plan, compile_plan_ladder, compile_plan_ladder_prepared,
 };
 use strassen::prelude::{DType, Image, Layout, Value};
 use strassen::{Error, SmArch};
@@ -1313,4 +1313,59 @@ fn pad_2d_and_shifted_window_attention_ops_execute_cleanly() {
     assert!(out_unshifted.iter().all(|v| v.is_finite()));
     assert!(out_shifted.iter().all(|v| v.is_finite()));
     assert_ne!(out_unshifted, out_shifted);
+}
+
+#[test]
+fn birefnet_full_graph_binds_cuda_plans_on_sm89_and_sm120() {
+    let canonical = BiRefNetConfig::tiny_test();
+    let mut alt = BiRefNetConfig::tiny_test();
+    alt.dec_channels_inter = DecChannelsInter::Adap;
+    alt.mul_scl_ipt = MulScaleInput::Add;
+    alt.squeeze_block = SqueezeBlock::AsppDeformable(1);
+    alt.dec_att = DecoderAttention::None;
+    alt.dec_ipt = false;
+    alt.out_ref = false;
+    alt.ms_supervision = false;
+    alt.cxt_num = 1;
+    alt.validate().expect("alternate config valid");
+
+    for (label, cfg) in [("tiny_canonical", canonical), ("tiny_alt", alt)] {
+        let store = CheckpointWeightStore::new().with_strict_slots(true);
+        populate_synthetic_birefnet_weights(&store, WeightSlot::DEFAULT, &cfg, 42)
+            .expect("populate synthetic BiRefNet weights");
+        let in_desc = TensorDesc::new(
+            vec![1, 3, cfg.input_size, cfg.input_size],
+            DType::Bf16,
+            Layout::Nchw,
+        );
+        let graph = Ops::record(&[("image", in_desc)], &store, |ops, ins| {
+            birefnet_alpha_forward(ops, ins[0], &cfg, false)
+        })
+        .unwrap_or_else(|e| panic!("record full BiRefNet graph ({label}): {e}"));
+
+        let budget = HardwareBudget {
+            usable_vram_bytes: 1 << 30,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 5.0,
+        };
+        for target in [ExecTarget::Sm89, ExecTarget::Sm120] {
+            let ladder =
+                compile_plan_ladder_prepared(&graph, target, &budget, |_, _| Ok(4 << 20))
+                    .unwrap_or_else(|e| panic!("compile_plan_ladder ({label}, {target}): {e}"));
+            assert!(
+                !ladder.plans.is_empty(),
+                "expected at least one compiled plan for {label} on {target}"
+            );
+            for plan in &ladder.plans {
+                bind_cuda_plan(&graph, plan).unwrap_or_else(|e| {
+                    panic!(
+                        "bind_cuda_plan failed for {label} on {target} ({:?}): {e}",
+                        plan.residency_mode
+                    )
+                });
+            }
+        }
+    }
 }
