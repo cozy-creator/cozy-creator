@@ -10023,4 +10023,68 @@ if __name__ == "__main__":
         pool.stop().expect("stop pool");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn cr454_signal_killed_worker_before_start_stays_retryable_and_recovers() {
+        use crate::scheduler::shell::{SpawnedWorker, WorkerSpawner};
+        use std::{os::unix::process::ExitStatusExt, sync::atomic::{AtomicU64, AtomicUsize}};
+
+        struct SigkillThenOkSpawner {
+            inc: AtomicU64,
+            spawns: Arc<AtomicUsize>,
+        }
+        impl WorkerSpawner for SigkillThenOkSpawner {
+            fn next_incarnation(&self, _: &PhysicalGpuId, min: u64) -> io::Result<u64> {
+                Ok(self.inc.fetch_add(1, Ordering::AcqRel).saturating_add(1).max(min))
+            }
+            fn spawn_worker(&self, _: &PhysicalGpuId, _: u32, _: u64, _: bool) -> io::Result<Option<SpawnedWorker>> {
+                let n = self.spawns.fetch_add(1, Ordering::AcqRel);
+                if n == 0 {
+                    // Wait status `9` = killed by SIGKILL (no normal exit code -> `status.code().is_none()`).
+                    Err(io::Error::other(device_executor::EndedBeforeStart {
+                        status: std::process::ExitStatus::from_raw(9),
+                        stderr_tail: String::new(),
+                    }))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::storage::open(&dir.path().join("store")).expect("store");
+        let mut cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0" })).unwrap();
+        cfg.inventory = vec![crate::machine::receipt::Gpu {
+            device_index: 0, device_name: "Mock GPU 0".into(), device_uuid: "GPU-sig-0".into(),
+            driver_version: "570.0".into(), memory_bytes: 24 << 30, pci_bus_id: "0000:01:00.0".into(), compute_cap: "8.9".into(), memory_class: "discrete".into(),
+        }];
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let spawner = Arc::new(SigkillThenOkSpawner { inc: AtomicU64::new(0), spawns: Arc::clone(&spawns) });
+        let pool = Pool::new_with_spawner(&dir.path().join("pool"), cfg, store, Some(spawner as Arc<dyn WorkerSpawner>)).expect("pool");
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(4);
+        while Instant::now() < deadline
+            && !pool.scheduler().gpu_occupancy().first().is_some_and(|o| o.out_of_service && o.spawn_retryable)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let occ = &pool.scheduler().gpu_occupancy()[0];
+        assert!(occ.out_of_service && occ.spawn_retryable, "signal death (SIGKILL) before Hello must stay retryable: {occ:?}");
+        assert!(!occ.spawn_init_error, "signal death must NOT be marked deterministic init error: {occ:?}");
+        assert!(pool.worker_init_failure(1).is_none(), "signal death must NOT report worker_init_failed");
+
+        // Trigger recovery after transient SIGKILL -> second spawn succeeds and restores GPU!
+        let deadline = Instant::now() + std::time::Duration::from_secs(4);
+        while Instant::now() < deadline
+            && pool.scheduler().gpu_occupancy().first().is_some_and(|o| o.out_of_service)
+        {
+            let _ = pool.scheduler().try_respawn_failed_workers();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let recovered = &pool.scheduler().gpu_occupancy()[0];
+        assert!(!recovered.out_of_service, "GPU must recover after signal death respawn: {recovered:?}");
+        assert!(spawns.load(Ordering::Acquire) >= 2, "expected retry spawn after SIGKILL");
+        pool.stop().expect("stop pool");
+    }
+
 }

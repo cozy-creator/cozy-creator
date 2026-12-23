@@ -30770,6 +30770,180 @@ mod cr444_runtime_safety_tests {
         eprintln!("[pass] dense Q8_0 SwiGLU widths 1..=8 + 9/16 verified on live CUDA");
     }
 
+    /// `cr-454` Blocker #1 regression guard: a Qwen3.5-style Q8_0 block (zero-center RMSNorm ->
+    /// sibling Q8_0 projections + residual -> zero-center RMSNorm -> Q8_0 SwiGLU + down + residual
+    /// -> final zero-center RMSNorm -> Q8_0 LM head) split into a prefix chunk followed by a short
+    /// `M = 2..=8` suffix chunk MUST produce the exact same last-row argmax token and tight logit
+    /// parity as prefilling the exact same sequence in one single chunk (`M = 16`).
+    ///
+    /// This directly exercises the `#5424` failure modes that produced `0/4` wrong first tokens
+    /// (`!` / `, blue` / `特`) on Qwen3.5-9B Q8_0: `cached_ggml_q8_1` scratch reuse across MMQ
+    /// (`M >= 9`) -> MMVQ (`M = 2..8`), zero-center RMSNorm on `f32_val_ptrs`, and dense SwiGLU
+    /// `M = 2..8` handling.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cr454_cuda_m2_to_8_suffix_matches_single_chunk_prefill() {
+        let _cuda_guard = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(engine) = Engine::cuda(crate::EngineConfig::default()) else {
+            eprintln!("[skip] cr454_cuda_m2_to_8_suffix_matches_single_chunk_prefill: no CUDA GPU");
+            return;
+        };
+        const TOTAL_M: usize = 16;
+        const D: usize = 256;
+        const FFN: usize = 256;
+        const VOCAB: usize = 128;
+
+        const F16_SCALES: [(u16, f32); 4] = [
+            (0x2000, 0.007_812_5),
+            (0x2400, 0.015_625),
+            (0x2800, 0.031_25),
+            (0x2600, 0.023_437_5),
+        ];
+        let make_q8 = |rows: usize, cols: usize, seed: usize| -> Vec<u8> {
+            let mut raw = Vec::with_capacity(rows * (cols / 32) * 34);
+            for r in 0..rows {
+                for b in 0..(cols / 32) {
+                    let (d_bits, _) = F16_SCALES[(r + b + seed) % F16_SCALES.len()];
+                    raw.extend_from_slice(&d_bits.to_le_bytes());
+                    for j in 0..32 {
+                        let q = (((r * 17 + b * 11 + j * 5 + seed * 13) % 31) as i32 - 15) as i8;
+                        raw.push(q as u8);
+                    }
+                }
+            }
+            raw
+        };
+        let make_bf16_norm = |dim: usize, seed: usize| -> Vec<u8> {
+            let mut raw = Vec::with_capacity(dim * 2);
+            for i in 0..dim {
+                let v = (((i * 7 + seed * 3) % 19) as f32 - 9.0) * 0.03;
+                raw.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+            }
+            raw
+        };
+
+        let store = Arc::new(CheckpointWeightStore::new());
+        store.insert_bytes("model", "norm1.weight", vec![D], WeightEncoding::Bf16, make_bf16_norm(D, 1)).unwrap();
+        store.insert_bytes("model", "proj_a.weight", vec![D, D], WeightEncoding::GgmlQ8_0, make_q8(D, D, 1)).unwrap();
+        store.insert_bytes("model", "proj_b.weight", vec![D, D], WeightEncoding::GgmlQ8_0, make_q8(D, D, 2)).unwrap();
+        store.insert_bytes("model", "norm2.weight", vec![D], WeightEncoding::Bf16, make_bf16_norm(D, 2)).unwrap();
+        store.insert_bytes("model", "ffn_gate.weight", vec![FFN, D], WeightEncoding::GgmlQ8_0, make_q8(FFN, D, 3)).unwrap();
+        store.insert_bytes("model", "ffn_up.weight", vec![FFN, D], WeightEncoding::GgmlQ8_0, make_q8(FFN, D, 4)).unwrap();
+        store.insert_bytes("model", "ffn_down.weight", vec![D, FFN], WeightEncoding::GgmlQ8_0, make_q8(D, FFN, 5)).unwrap();
+        store.insert_bytes("model", "final_norm.weight", vec![D], WeightEncoding::Bf16, make_bf16_norm(D, 3)).unwrap();
+        store.insert_bytes("model", "lm_head.weight", vec![VOCAB, D], WeightEncoding::GgmlQ8_0, make_q8(VOCAB, D, 6)).unwrap();
+
+        let mut be = LiveExecBackend::with_config(
+            Arc::clone(&engine),
+            LiveBackendConfig {
+                enable_cuda_graphs: false,
+                ..LiveBackendConfig::default()
+            },
+        );
+        be.bind_weight_source(Arc::clone(&store) as Arc<dyn WeightByteSource>);
+        let budget = HardwareBudget {
+            usable_vram_bytes: 512 * 1024 * 1024,
+            vram_cap_bytes: Some(512 * 1024 * 1024),
+            pcie_h2d_gbps: 20.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+
+        let record_block = |m: usize| {
+            let x_desc = TensorDesc::contiguous(vec![m, D], DType::Bf16);
+            Net::record(&[("x", x_desc)], store.as_ref(), |net, xs| {
+                let x = xs[0];
+                let n1 = net.rms_norm_zero_centered("norm1", x, 1e-6)?;
+                let pa = net.linear("proj_a", n1, D)?;
+                let pb = net.linear("proj_b", n1, D)?;
+                let h1 = net.add(x, net.add(pa, pb)?)?;
+                let n2 = net.rms_norm_zero_centered("norm2", h1, 1e-6)?;
+                let g = net.linear("ffn_gate", n2, FFN)?;
+                let u = net.linear("ffn_up", n2, FFN)?;
+                let act = net.silu_mul(g, u)?;
+                let down = net.linear("ffn_down", act, D)?;
+                let h2 = net.add(h1, down)?;
+                let nf = net.rms_norm_zero_centered("final_norm", h2, 1e-6)?;
+                net.linear("lm_head", nf, VOCAB)
+            })
+            .expect("valid Qwen3.5-style Q8_0 block graph")
+        };
+
+        let mut full_x = Vec::with_capacity(TOTAL_M * D * 2);
+        for row in 0..TOTAL_M {
+            for col in 0..D {
+                let v = (((row * 31 + col * 11 + 3) % 47) as f32 - 23.0) * 0.04;
+                full_x.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+            }
+        }
+        let decode_last_row = |raw: &[u8], rows: usize| -> Vec<f32> {
+            assert_eq!(raw.len(), rows * VOCAB * 2);
+            let start = (rows - 1) * VOCAB * 2;
+            (0..VOCAB)
+                .map(|c| {
+                    let i = start + c * 2;
+                    bf16_bits_to_f32(u16::from_le_bytes([raw[i], raw[i + 1]]))
+                })
+                .collect()
+        };
+        let argmax = |v: &[f32]| -> usize {
+            v.iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                .map(|(i, _)| i)
+                .unwrap()
+        };
+
+        // Reference: single-chunk prefill of all `TOTAL_M = 16` rows.
+        let ref_graph = record_block(TOTAL_M);
+        let ref_plan = compile_plan_for(&ref_graph, &be, &budget).unwrap().plans.remove(0);
+        let ref_out = be
+            .execute_plan_with_graph_capture(&ref_graph, &ref_plan, &BTreeMap::from([(ref_graph.inputs[0], full_x.clone())]))
+            .expect("single-chunk prefill must succeed");
+        let ref_logits = decode_last_row(&ref_out.outputs[&ref_graph.outputs[0]], TOTAL_M);
+        let ref_tok = argmax(&ref_logits);
+
+        // Split prefill: prefix `TOTAL_M - suffix_m` followed by short suffix `suffix_m in 2..=8`.
+        for suffix_m in 2usize..=8 {
+            let prefix_m = TOTAL_M - suffix_m;
+            let pre_graph = record_block(prefix_m);
+            let pre_plan = compile_plan_for(&pre_graph, &be, &budget).unwrap().plans.remove(0);
+            let pre_bytes = full_x[..prefix_m * D * 2].to_vec();
+            let _ = be
+                .execute_plan_with_graph_capture(&pre_graph, &pre_plan, &BTreeMap::from([(pre_graph.inputs[0], pre_bytes)]))
+                .unwrap_or_else(|e| panic!("prefix chunk M={prefix_m} failed: {e}"));
+
+            let suf_graph = record_block(suffix_m);
+            let suf_plan = compile_plan_for(&suf_graph, &be, &budget).unwrap().plans.remove(0);
+            let suf_bytes = full_x[prefix_m * D * 2..].to_vec();
+            let suf_out = be
+                .execute_plan_with_graph_capture(&suf_graph, &suf_plan, &BTreeMap::from([(suf_graph.inputs[0], suf_bytes)]))
+                .unwrap_or_else(|e| panic!("suffix chunk M={suffix_m} failed: {e}"));
+            let suf_logits = decode_last_row(&suf_out.outputs[&suf_graph.outputs[0]], suffix_m);
+            let suf_tok = argmax(&suf_logits);
+
+            let mut max_abs = 0.0_f32;
+            let (mut dot, mut na, mut nb) = (0.0_f64, 0.0_f64, 0.0_f64);
+            for (a, b) in ref_logits.iter().zip(suf_logits.iter()) {
+                max_abs = max_abs.max((a - b).abs());
+                dot += (*a as f64) * (*b as f64);
+                na += (*a as f64) * (*a as f64);
+                nb += (*b as f64) * (*b as f64);
+            }
+            let cosine = if na > 0.0 && nb > 0.0 { dot / (na.sqrt() * nb.sqrt()) } else { 1.0 };
+            eprintln!("  [chunked prefix={prefix_m:2} + suffix={suffix_m}] ref_tok={ref_tok} suf_tok={suf_tok} max_abs={max_abs:.6} cosine={cosine:.6}");
+            assert_eq!(
+                suf_tok, ref_tok,
+                "M={suffix_m} suffix chunk diverged on argmax first token vs single-chunk M={TOTAL_M} prefill"
+            );
+            assert!(
+                max_abs < 0.5 && cosine > 0.999,
+                "M={suffix_m} suffix logits drifted vs single-chunk prefill: max_abs={max_abs} cosine={cosine}"
+            );
+        }
+        eprintln!("[pass] M=2..=8 suffix chunk matches single-chunk prefill argmax + logits on live CUDA");
+    }
+
     /// `cr-454` Blocker #2: verify unpublished KV copy + transactional in-place slice writes
     /// succeed across all `CudaDevice` / `HostRamTier` combinations under tight VRAM caps, report
     /// explicit aliasing vs backing diagnostics, and retain transactional undo on rollback.

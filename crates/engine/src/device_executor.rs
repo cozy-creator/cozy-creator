@@ -640,6 +640,14 @@ pub(crate) struct EndedBeforeStart {
     pub status: ExitStatus,
     pub stderr_tail: String,
 }
+impl EndedBeforeStart {
+    /// True only for a normal non-zero exit (panic, registration failure, broken environment).
+    /// Signal termination (`status.code().is_none()` on Unix, e.g. kernel OOM killer `SIGKILL`)
+    /// stays retryable so a transient kill never permanently takes a GPU out of service (`cr-454`).
+    pub(crate) fn is_deterministic_init_failure(&self) -> bool {
+        matches!(self.status.code(), Some(code) if code != 0)
+    }
+}
 impl std::fmt::Display for EndedBeforeStart {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let detail = self

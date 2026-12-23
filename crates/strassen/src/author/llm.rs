@@ -7119,6 +7119,11 @@ struct LmStepOutput<'r> {
     used_direct: bool,
 }
 
+type PreRecurrentBackup<'r> = (
+    BTreeMap<(usize, &'static str), Tensor<'r>>,
+    BTreeMap<usize, Tensor<'r>>,
+);
+
 /// Run one recorded prefill, decode, or speculative verification forward step (`seq_len` input
 /// tokens starting at `cursor`), committing KV + recurrent conv/GDN states cleanly and returning
 /// F32 logits (or in-graph argmax tokens for `out_rows`) plus optional device-resident hidden carry!
@@ -7140,6 +7145,7 @@ fn run_lm_forward_step<'r, FWrap>(
     snapshot_steps: bool,
     use_argmax: bool,
     media: Option<&EncodedMediaDevice>,
+    pre_recurrent_backup: Option<&mut Option<PreRecurrentBackup<'r>>>,
     wrap_tensor: &FWrap,
 ) -> AuthorResult<LmStepOutput<'r>>
 where
@@ -7432,6 +7438,20 @@ where
             });
             }
         }
+    }
+
+    // Entering the non-direct fallback path (either `!try_direct`, `!specs_eligible`, or
+    // `!all_direct_cuda_resident` under host-RAM spill): capture pre-step conv/GDN handles BEFORE
+    // executing the forward graph so speculative rejection/cancel/error repair can ALWAYS restore
+    // exact pre-round recurrent state (`cr-454`).
+    if let Some(slot) = pre_recurrent_backup
+        && slot.is_none()
+        && (!session.conv_histories.is_empty() || !session.gdn_states.is_empty())
+    {
+        *slot = Some((
+            session.conv_histories.clone(),
+            session.gdn_states.clone(),
+        ));
     }
 
     let recorded = get_or_record_lm_step(
@@ -8912,6 +8932,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             false,
                             false,
                             encoded_media.as_ref(),
+                            None,
                             &wrap_tensor,
                         );
                         if let Some(em) = encoded_media {
@@ -8985,6 +9006,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             false,
                             false,
                             encoded_media.as_ref(),
+                            None,
                             &wrap_tensor,
                         );
                         if let Some(em) = encoded_media {
@@ -9200,6 +9222,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                         false,
                                         false,
                                         false,
+                                        None,
                                         None,
                                         &wrap_tensor,
                                     ) {
@@ -9532,17 +9555,28 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                 matches!(l.cache, Cache::Full)
                                     && matches!(l.head_dim, 64 | 128 | 256)
                                     && matches!(l.dtype, DType::Bf16 | DType::Fp16)
-                            });
-                        let saved_conv = if has_recurrent && !want_direct_verify {
-                            Some(self.session.conv_histories.clone())
-                        } else {
-                            None
-                        };
-                        let saved_gdn = if has_recurrent && !want_direct_verify {
-                            Some(self.session.gdn_states.clone())
-                        } else {
-                            None
-                        };
+                                    && host.is_handle_cuda_resident(l.k.handle_id())
+                                    && host.is_handle_cuda_resident(l.v.handle_id())
+                            })
+                            && self
+                                .session
+                                .conv_histories
+                                .values()
+                                .all(|t| host.is_handle_cuda_resident(t.handle_id()))
+                            && self
+                                .session
+                                .gdn_states
+                                .values()
+                                .all(|t| host.is_handle_cuda_resident(t.handle_id()));
+                        let mut saved_recurrent: Option<PreRecurrentBackup<'r>> =
+                            if has_recurrent && !want_direct_verify {
+                                Some((
+                                    self.session.conv_histories.clone(),
+                                    self.session.gdn_states.clone(),
+                                ))
+                            } else {
+                                None
+                            };
                         let verify_use_argmax =
                             want_direct_verify && can_use_device_argmax(&self.opts, host);
 
@@ -9588,6 +9622,11 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                 want_direct_verify && has_recurrent,
                                 verify_use_argmax,
                                 None,
+                                if has_recurrent {
+                                    Some(&mut saved_recurrent)
+                                } else {
+                                    None
+                                },
                                 &wrap_tensor,
                             )?;
                             verify_ran_direct = verify_out.used_direct;
@@ -9708,9 +9747,13 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                         "recurrent_rollback",
                                     )?;
                                     restore_spec_snaps(host, self.session, consumed_in_round)?;
-                                } else if let (Some(conv_pre), Some(gdn_pre)) =
-                                    (saved_conv.as_ref(), saved_gdn.as_ref())
-                                {
+                                } else {
+                                    let Some((conv_pre, gdn_pre)) = saved_recurrent.as_ref() else {
+                                        return Err(AuthorError::InvalidOp {
+                                            op: "Request::generate(speculative)".into(),
+                                            detail: "speculative recurrent repair requires a pre-verify conv/GDN backup when direct snapshot verify did not run".into(),
+                                        });
+                                    };
                                     self.session.conv_histories = conv_pre.clone();
                                     self.session.gdn_states = gdn_pre.clone();
                                     host.maybe_inject_speculative_repair_fault(
@@ -9738,6 +9781,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                         false,
                                         false,
                                         false,
+                                        None,
                                         None,
                                         &wrap_tensor,
                                     )?;
@@ -9842,13 +9886,9 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                 // text deltas, history, or grammar advances escape!
                                 if verify_ran_direct && has_recurrent {
                                     let _ = restore_spec_snaps(host, self.session, 0);
-                                } else {
-                                    if let Some(conv_pre) = saved_conv {
-                                        self.session.conv_histories = conv_pre;
-                                    }
-                                    if let Some(gdn_pre) = saved_gdn {
-                                        self.session.gdn_states = gdn_pre;
-                                    }
+                                } else if let Some((conv_pre, gdn_pre)) = saved_recurrent {
+                                    self.session.conv_histories = conv_pre;
+                                    self.session.gdn_states = gdn_pre;
                                 }
                                 self.session.consumed = pre_c;
                                 self.session.draft_consumed = pre_draft_c;
@@ -9874,14 +9914,16 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         // group and restore prior session cursors/recurrent state!
                         if host.is_cancelled() {
                             if verify_ran_direct && has_recurrent {
-                                let _ = restore_spec_snaps(host, self.session, 0);
-                            } else {
-                                if let Some(conv_pre) = saved_conv {
-                                    self.session.conv_histories = conv_pre;
-                                }
-                                if let Some(gdn_pre) = saved_gdn {
-                                    self.session.gdn_states = gdn_pre;
-                                }
+                                restore_spec_snaps(host, self.session, 0)?;
+                            } else if has_recurrent {
+                                let Some((conv_pre, gdn_pre)) = saved_recurrent else {
+                                    return Err(AuthorError::InvalidOp {
+                                        op: "Request::generate(speculative)".into(),
+                                        detail: "speculative cancel rollback requires a pre-verify conv/GDN backup when direct snapshot verify did not run".into(),
+                                    });
+                                };
+                                self.session.conv_histories = conv_pre;
+                                self.session.gdn_states = gdn_pre;
                             }
                             self.session.consumed = pre_c;
                             self.session.draft_consumed = pre_draft_c;
@@ -9905,13 +9947,9 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             if let Err(err) = host.on_token_committed(ct) {
                                 if verify_ran_direct && has_recurrent {
                                     let _ = restore_spec_snaps(host, self.session, 0);
-                                } else {
-                                    if let Some(conv_pre) = saved_conv {
-                                        self.session.conv_histories = conv_pre;
-                                    }
-                                    if let Some(gdn_pre) = saved_gdn {
-                                        self.session.gdn_states = gdn_pre;
-                                    }
+                                } else if let Some((conv_pre, gdn_pre)) = saved_recurrent {
+                                    self.session.conv_histories = conv_pre;
+                                    self.session.gdn_states = gdn_pre;
                                 }
                                 self.session.consumed = pre_c;
                                 self.session.draft_consumed = pre_draft_c;
