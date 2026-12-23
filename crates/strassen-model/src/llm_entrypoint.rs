@@ -441,9 +441,9 @@ pub async fn run_llm_plan(
             seed: plan.seed,
         }
     };
-    // Model-published presence penalty targets sampled prose: avoid distorting greedy answers or
-    // structured JSON schemas that must repeat syntax tokens.
-    let default_presence = if greedy || plan.schema.is_some() {
+    // The published penalty is for sampled answers: it would bend a greedy one. An answer under a
+    // schema needs it too, or a list can repeat one item to the token limit.
+    let default_presence = if greedy {
         0.0
     } else {
         published.presence_penalty
