@@ -2915,7 +2915,7 @@ mod tests {
             }),
             |r| {
                 let (tv, ta) = (ready(r.import(HostTensor::from_f32(&init_v, [2, 2]).unwrap())).unwrap(), ready(r.import(HostTensor::from_f32(&init_a, [1, 2]).unwrap())).unwrap());
-                ready(r.sample_streams(vec![tv, ta], &ms, &(), |ops, xs, _, ()| Ok(vec![Some(ops.scale(xs[0], 0.5)?), Some(ops.scale(xs[1], 0.25)?)])))
+                ready(r.sample_streams(vec![tv, ta], &ms, &(), |ops, xs, _, ()| Ok(vec![Some(ops.scale(xs[0], 0.5)?), Some(ops.scale(xs[1], 0.25)?)]))).map(|_| ())
             },
         );
         if let Some(h) = cancel_worker.lock().unwrap().take() { h.join().unwrap(); }
