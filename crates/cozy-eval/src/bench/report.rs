@@ -57,6 +57,7 @@ pub struct BenchScorers {
     clip: Option<NativeClipScorer>,
     dinov2: Option<NativeDinov2Scorer>,
     native_inputs: Vec<String>,
+    native_device: Option<&'static str>,
     // A judge backend name does not establish immutable model weights.
     // Reuse VLM results for this invocation's sweep and report only.
     judged: RefCell<BTreeMap<String, BenchEvalScore>>,
@@ -89,7 +90,11 @@ impl BenchScorers {
             .iter()
             .map(|p| BenchCache::input_digest(p))
             .collect::<Result<_>>()?;
-        self.native_inputs.push(if cuda { "cuda" } else { "cpu" }.into());
+        self.native_device = (!self.native_inputs.is_empty()
+            || self.face_id.is_some()
+            || self.clip.is_some()
+            || self.dinov2.is_some())
+        .then_some(if cuda { "cuda" } else { "cpu" });
         Ok(self)
     }
 
@@ -103,9 +108,34 @@ impl BenchScorers {
             "clip": self.clip.as_ref().map(|c| c.backend_label()),
             "dino": self.dinov2.as_ref().map(|c| c.backend_label()),
             "inputs": self.native_inputs,
+            "device": self.native_device,
             "frames": VIDEO_IDENTITY_PROTOCOL_FRAMES,
         })
         .to_string()
+    }
+
+    fn coverage(&self, scores: &BTreeMap<String, BenchEvalScore>, skipped: bool) -> Value {
+        // Count distinct scored records so missing references or detector misses never fabricate 0.
+        let metric = |configured: bool, get: fn(&BenchEvalScore) -> Option<f64>| {
+            let measured = scores
+                .values()
+                .filter_map(get)
+                .filter(|v| v.is_finite())
+                .count();
+            json!({"configured": configured, "measured_records": measured})
+        };
+        let vlm_enabled = !skipped && self.vlm_judge.is_some();
+        let native_inputs: &[String] = if skipped { &[] } else { &self.native_inputs };
+        json!({
+            "skipped": skipped,
+            "vlm_enabled": vlm_enabled,
+            "native_device": if skipped { None } else { self.native_device },
+            "native_input_sha256s": native_inputs,
+            "ssim": metric(!skipped, |s| s.ssim.or(s.target_ssim)),
+            "face_id": metric(!skipped && self.face_id.is_some(), |s| s.face_id),
+            "clip_i": metric(!skipped && self.clip.is_some(), |s| s.clip_i),
+            "dinov2_i": metric(!skipped && self.dinov2.is_some(), |s| s.dinov2_i),
+        })
     }
 }
 
@@ -1579,6 +1609,7 @@ pub fn generate_report(
         "old_version": old_version,
         "target_gpus": target_gpus,
         "kernel_settings_catalog": KERNEL_SETTINGS,
+        "scoring": scorers.coverage(&eval_by_record_key, cfg.skip_eval),
         "summary": {
             "fal_pairs": fal_rows.len(),
             "regression_cases": reg_rows.len(),
@@ -2017,6 +2048,13 @@ function renderArmCard(label, rec) {
     ? DATA.kernel_alerts.map(a => `<div class="card"><span class="badge warn">KERNEL ALERT</span> <b>${esc(a.model)}</b> (${esc(a.gpu_sku)}) — ${esc(a.message)}</div>`).join('')
     : `<div class="card"><span class="badge win">OK</span> No kernel fallback or StepGraph eager-drop alerts recorded in cached runs.</div>`;
 
+  const scoringSummary = DATA.scoring.skipped
+    ? 'Scoring skipped'
+    : `VLM judge — ${DATA.scoring.vlm_enabled ? 'on' : 'off'} · `
+      + [['SSIM', 'ssim'], ['FaceID', 'face_id'], ['CLIP-I', 'clip_i'], ['DINOv2-I', 'dinov2_i']]
+        .map(([label, key]) => `${label} — ${DATA.scoring[key].configured ? `${DATA.scoring[key].measured_records} measured` : 'off'}`)
+        .join(' · ');
+
   document.getElementById('tab-overview').innerHTML = `
     <div class="kpis">
       <div class="kpi"><div class="label">Cozy vs fal.ai Pairs</div><div class="val">${s.fal_pairs}</div></div>
@@ -2026,6 +2064,7 @@ function renderArmCard(label, rec) {
       <div class="kpi"><div class="label">Kernel Sweep Runs</div><div class="val">${s.kernel_sweep_runs || 0}</div></div>
       <div class="kpi"><div class="label">Cached Blobs / Evals</div><div class="val">${s.cache.counts.blobs} / ${s.cache.counts.eval}</div></div>
     </div>
+    <p class="sub">${esc(scoringSummary)}</p>
     <h2>Cozy vs ComfyUI Speed Matrix (Cozy / ComfyUI warm median)</h2>
     ${matrixHtml}
     <h2>Kernel Dispatch &amp; Residency Alerts</h2>
