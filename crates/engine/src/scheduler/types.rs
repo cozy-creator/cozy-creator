@@ -77,6 +77,15 @@ impl CommState {
 #[serde(rename_all = "snake_case")]
 pub enum JobPriority { Background, #[default] Normal, Interactive, Child }
 impl JobPriority {
+    /// Scheduling priority class when a job does NOT have a parked GPU parent awaiting it.
+    /// Legacy `JobPriority::Child` collapses to `Normal` so unparked workflow children never
+    /// jump ahead of interactive renders (`GEMINI-NEXT-11` §4 #4).
+    pub const fn scheduling_class(self) -> Self {
+        match self {
+            Self::Child => Self::Normal,
+            other => other,
+        }
+    }
     pub fn to_request_priority(self) -> RequestPriority {
         match self { Self::Child | Self::Interactive => RequestPriority::Interactive, Self::Normal => RequestPriority::Background, Self::Background => RequestPriority::Speculative }
     }

@@ -1382,12 +1382,17 @@ fn invocables(
             }))
             .collect()
     };
+    let mut runtime_hashes: Option<std::collections::BTreeMap<(String, String), String>> = None;
     for (owner, interface, builtin) in apps {
         let own = !is_wasm && owner == application;
         let pkg_id = interface
             .get("package")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty());
+        let builtin_pkg = pkg_id
+            .and_then(api::builtins::find)
+            .or_else(|| api::builtins::find_by_application(owner))
+            .map(|b| b.package);
         for entry in api::interface::entrypoints(interface) {
             let (Some((module, export)), Some(name)) =
                 (api::interface::callable(entry), api::interface::name(entry))
@@ -1402,7 +1407,20 @@ fn invocables(
             let schema_hash = entry
                 .get("schema_hash")
                 .and_then(Value::as_str)
-                .map(String::from);
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .or_else(|| {
+                    let pkg = builtin_pkg?;
+                    if let Some(h) = api::builtins::schema_hash(pkg, name) {
+                        return Some(h);
+                    }
+                    let hashes = runtime_hashes.get_or_insert_with(|| {
+                        crate::native_executor::describe_builtin_schema_hashes(
+                            generation.native_executor.as_ref(),
+                        )
+                    });
+                    hashes.get(&(pkg.to_owned(), name.to_owned())).cloned()
+                });
             let callee_entry = (owner.to_string(), name.to_string(), files, schema_hash);
             let key = (module.to_string(), export.to_string());
             let mut primary_inserted = false;
@@ -2337,5 +2355,147 @@ mod wasm_invocable_tests {
         assert!((h20 - 0.50).abs() < 1e-6);
         assert!((h40 - 0.90).abs() < 1e-6);
         assert!((hdec - 0.95).abs() < 1e-6);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn builtin_describe_publishes_real_schema_hash_and_validates_typed_child_call() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // GEMINI-NEXT-11 §4 #6: Built-in callees whose stored interface omits `schema_hash`
+        // resolve their real `OperationDescriptor::schema_hash` from `<runtime> --describe`
+        // inside `invocables()` so typed child calls (`Request::spawn`) pass strict validation.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("mock-cozy-describe.sh");
+        let describe_doc = json!({
+            "format": "cozy.describe/1",
+            "packages": [
+                {
+                    "interface": {
+                        "package": "_/flux.3-klein",
+                        "functions": [
+                            { "name": "image", "schema_hash": "aabbccdd11223344" }
+                        ]
+                    }
+                },
+                {
+                    "interface": {
+                        "package": "_/qwen-image-2",
+                        "functions": [
+                            { "name": "generate", "schema_hash": "5566778899aabbcc" }
+                        ]
+                    }
+                }
+            ]
+        })
+        .to_string();
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\nif [ \"$1\" = \"--describe\" ]; then\n  printf '%s\\n' '{describe_doc}'\n  exit 0\nfi\nexit 1\n"),
+        )
+        .expect("write mock describe script");
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        // 1. Native Strassen generation calling built-in `_/flux.3-klein/image` whose raw manifest
+        //    has no pre-stamped `schema_hash`: `invocables` resolves the real `--describe` hash!
+        let klein = api::builtins::find("flux.3-klein").expect("flux.3-klein builtin");
+        let raw_klein_iface = klein.spec.to_package_manifest_json();
+        let own_iface = json!({
+            "format": "cozy.package/1",
+            "package": "acme/my-workflow",
+            "release": "0.1.0",
+            "functions": []
+        });
+        let native_gen = crate::catalog::Generation {
+            identity: "gen-native-test".into(),
+            package: "acme/my-workflow".into(),
+            version: "0.1.0".into(),
+            application: "my_workflow:app".into(),
+            native_executor: Some(crate::native_executor::NativeExecutor::Strassen(script.clone())),
+            dependencies: vec![],
+            interface: own_iface.clone(),
+            source_digest: String::new(),
+            callees: vec![crate::catalog::Callee {
+                distribution: "flux.3-klein".into(),
+                version: klein.release.into(),
+                application: klein.application.into(),
+                interface: raw_klein_iface,
+                source_digest: String::new(),
+                package: klein.package.into(),
+            }],
+            closures: std::collections::BTreeMap::new(),
+            sdk_fallback: String::new(),
+            runtime_build: String::new(),
+            environment: String::new(),
+        };
+        let (_, native_callables) = invocables(&native_gen, "my_workflow:app", &own_iface);
+        let (_, _, _, resolved_klein_hash) = native_callables
+            .get(&("_/flux.3-klein".into(), "image".into()))
+            .and_then(Option::as_ref)
+            .expect("built-in callee _/flux.3-klein.image must be registered");
+        assert_eq!(
+            resolved_klein_hash.as_deref(),
+            Some("aabbccdd11223344"),
+            "built-in callee must carry exact --describe schema_hash"
+        );
+        verify_child_schema_hash(
+            "_/flux.3-klein",
+            "image",
+            true,
+            "aabbccdd11223344",
+            resolved_klein_hash.as_deref(),
+            false,
+        )
+        .expect("typed child call with matching built-in schema_hash must succeed");
+        let mismatch = verify_child_schema_hash(
+            "_/flux.3-klein",
+            "image",
+            true,
+            "deadbeefcafebabe",
+            resolved_klein_hash.as_deref(),
+            false,
+        )
+        .expect_err("typed child call with mismatched schema_hash must fail");
+        assert_eq!(mismatch.0, "schema_mismatch");
+
+        // 2. Wasm generation calling built-in `_/qwen-image-2/generate`: resolves `--describe` hash too!
+        let wasm_gen = crate::catalog::Generation {
+            identity: "gen-wasm-test".into(),
+            package: "acme/my-wasm".into(),
+            version: "0.1.0".into(),
+            application: "my_wasm:app".into(),
+            native_executor: Some(crate::native_executor::NativeExecutor::StrassenWasm {
+                binary: script,
+                multi_call: false,
+                wasm_module: dir.path().join("module.wasm"),
+                wasm_sha256: "0".repeat(64),
+                uses_custom_gpu_kernels: false,
+            }),
+            dependencies: vec![],
+            interface: own_iface.clone(),
+            source_digest: String::new(),
+            callees: vec![],
+            closures: std::collections::BTreeMap::new(),
+            sdk_fallback: String::new(),
+            runtime_build: String::new(),
+            environment: String::new(),
+        };
+        let (_, wasm_callables) = invocables(&wasm_gen, "my_wasm:app", &own_iface);
+        let (_, _, _, resolved_qwen_hash) = wasm_callables
+            .get(&("_/qwen-image-2".into(), "generate".into()))
+            .and_then(Option::as_ref)
+            .expect("wasm built-in callee _/qwen-image-2.generate must be registered");
+        assert_eq!(resolved_qwen_hash.as_deref(), Some("5566778899aabbcc"));
+        verify_child_schema_hash(
+            "_/qwen-image-2",
+            "generate",
+            true,
+            "5566778899aabbcc",
+            resolved_qwen_hash.as_deref(),
+            true,
+        )
+        .expect("typed wasm child call to built-in package must pass schema_hash validation");
     }
 }

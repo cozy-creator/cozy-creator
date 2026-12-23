@@ -3526,6 +3526,7 @@ fn execution_interface(package: &str, raw: &Value, native: Option<&crate::native
     api::interface::normalize_functions(&mut interface).map_err(|why| ("package_prepare_interface_invalid", why))?;
     if matches!(native, Some(NativeExecutor::Strassen(_) | NativeExecutor::StrassenMultiCall(_))) {
         interface = promote_native_parent_entrypoint_models(package, &interface);
+        api::builtins::stamp_interface_schema_hashes(&mut interface);
     }
     Ok(interface)
 }
