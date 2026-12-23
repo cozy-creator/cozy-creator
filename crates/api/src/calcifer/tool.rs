@@ -726,15 +726,27 @@ pub fn retired_option_reason(package_or_tool: &str, field: &str) -> Option<Strin
     let pkg = canonical_package_name(package_or_tool);
     if matches!(
         pkg.to_ascii_lowercase().as_str(),
-        "qwen-image-2" | "qwen_image_2" | "qwen-image-2-turbo" | "qwen_image_2_turbo"
-    ) && field == "keep_unchanged"
-    {
-        return Some(
-            "The `keep_unchanged` option is no longer needed on Qwen-Image 2.1. \
-             Use `<edit:name>` in your prompt to edit an image in place with automatic detail \
-             preservation, or `<name>` to use it as a reference."
-                .to_owned(),
-        );
+        "qwen-image-2"
+            | "qwen_image_2"
+            | "qwen-image2"
+            | "qwen_image2"
+            | "qwen-image-2-turbo"
+            | "qwen_image_2_turbo"
+    ) {
+        if field == "keep_unchanged" {
+            return Some(
+                "The `keep_unchanged` option is no longer needed on Qwen-Image 2.1. \
+                 Use `<edit:name>` in your prompt to edit an image in place with automatic detail \
+                 preservation, or `<name>` to use it as a reference."
+                    .to_owned(),
+            );
+        }
+        if field == "transparent" {
+            return Some(
+                "The `transparent` toggle has been removed; use `_/birefnet/remove_background` for transparent cutouts."
+                    .to_owned(),
+            );
+        }
     }
     if matches!(
         pkg.to_ascii_lowercase().as_str(),
@@ -755,6 +767,9 @@ pub fn retired_option_remedy(field: &str) -> &'static str {
     match field {
         "face_identity" => {
             "Remove `face_identity` and call `_/face-identity` (`extract_faces`, `refine_faces`, or `swap_face`) explicitly in a client workflow script."
+        }
+        "transparent" => {
+            "Remove `transparent` and use `_/birefnet/remove_background` for transparent cutouts."
         }
         "guidance_scale" => "Use `guidance` instead of `guidance_scale`.",
         "instructions" => "Use `prompt` instead of `instructions`.",
@@ -1423,7 +1438,8 @@ mod tests {
                 "request": {
                     "fields": [
                         {"name": "prompt", "type": {"prompt": {"kinds": ["image"]}}, "wire": "optional"},
-                        {"name": "keep_unchanged", "type": "bool", "wire": "optional", "default": true}
+                        {"name": "keep_unchanged", "type": "bool", "wire": "optional", "default": true},
+                        {"name": "transparent", "type": "bool", "wire": "optional", "default": false}
                     ]
                 },
                 "result": {
@@ -1439,10 +1455,20 @@ mod tests {
             "older Hub manifest must not expose retired keep_unchanged toggle: {:?}",
             tools[0].fields
         );
+        assert!(
+            tools[0].fields.iter().all(|f| f.field != "transparent"),
+            "older Hub manifest must not expose retired transparent toggle: {:?}",
+            tools[0].fields
+        );
         let reason = retired_option_reason("_/qwen-image-2@0.17.0", "keep_unchanged").unwrap();
         assert!(reason.contains("<edit:name>"));
         assert!(!reason.contains("Owner decision"));
         assert!(!reason.contains("2026-"));
+        let transparent_reason =
+            retired_option_reason("_/qwen-image-2@0.17.0", "transparent").unwrap();
+        assert!(transparent_reason.contains("birefnet"));
+        assert!(!transparent_reason.contains("Owner decision"));
+        assert!(!transparent_reason.contains("2026-"));
     }
 
     #[test]

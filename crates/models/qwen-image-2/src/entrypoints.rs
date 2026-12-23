@@ -64,9 +64,6 @@ use crate::{
 
 pub const QWEN2_MAX_REFERENCES: usize = 10;
 pub const QWEN2_UPSCALE_MAX_EXTRA_REFERENCES: usize = QWEN2_MAX_REFERENCES - 1;
-pub const QWEN2_TRANSPARENT_PROMPT_PREFIX: &str = "This is an RGBA image with transparency. ";
-pub const QWEN2_TRANSPARENT_PROMPT_SUFFIX: &str =
-    " The image has alpha channel and the background is transparent.";
 
 const DIT_SLOT: &str = "model";
 const VAE_SLOT: &str = "vae";
@@ -119,25 +116,6 @@ pub fn calculate_qwen2_reference_dimensions(width: u32, height: u32) -> strassen
         Some(QWEN2_REFERENCE_TARGET_AREA as u64), None,
     )
     .map_err(|e| Error::Config(e.to_string()))
-}
-
-pub fn wrap_qwen_image_2_transparent_prompt(prompt: &str, transparent: bool) -> String {
-    if !transparent {
-        return prompt.to_owned();
-    }
-    let trimmed = prompt.trim();
-    if trimmed.is_empty() {
-        return format!("{}{}", QWEN2_TRANSPARENT_PROMPT_PREFIX.trim_end(), QWEN2_TRANSPARENT_PROMPT_SUFFIX);
-    }
-    let has_prefix = trimmed.starts_with(QWEN2_TRANSPARENT_PROMPT_PREFIX);
-    let has_suffix = trimmed.ends_with(QWEN2_TRANSPARENT_PROMPT_SUFFIX.trim_start());
-    if has_prefix && has_suffix {
-        return trimmed.to_owned();
-    }
-    let body = if has_prefix { trimmed.to_owned() } else { format!("{QWEN2_TRANSPARENT_PROMPT_PREFIX}{trimmed}") };
-    if has_suffix { body }
-    else if body.ends_with(['.', '!', '?']) { format!("{body}{QWEN2_TRANSPARENT_PROMPT_SUFFIX}") }
-    else { format!("{body}.{QWEN2_TRANSPARENT_PROMPT_SUFFIX}") }
 }
 
 pub fn qwen_image_2_text_encode_request(
@@ -214,7 +192,6 @@ pub struct Qwen2ResolvedLayout {
     pub upscale: bool,
     pub has_edit_target: bool,
     pub edit_frame: Option<[f64; 4]>,
-    pub transparent: bool,
     pub references: Vec<Qwen2ResolvedRef>,
     pub total_ref_tokens: u32,
 }
@@ -500,7 +477,7 @@ async fn run_qwen2_entrypoint<'r>(
         "Qwen-Image 2.1 pure #[entrypoint] stage timings"
     );
     req.set_output_meta("steps", serde_json::json!(actual_steps));
-    finish_rgba8_webp_output(req, rgba, out_w, out_h, None, layout.transparent).await
+    finish_rgba8_webp_output(req, rgba, out_w, out_h, None, false).await
 }
 
 // ============================================================================
@@ -516,31 +493,30 @@ struct Qwen2PlanInput {
     upscale: bool,
     upscale_image: Option<StagedMedia>,
     edit_frame: Option<[f64; 4]>,
-    transparent: bool,
 }
 
 impl Qwen2PlanInput {
     fn from_generate(input: GenerateInput) -> Self {
-        let GenerateInputFields { prompt, aspect_ratio, megapixels, seed, edit_frame, transparent } = input.into_fields();
+        let GenerateInputFields { prompt, aspect_ratio, megapixels, seed, edit_frame } = input.into_fields();
         Self {
             prompt, aspect_ratio, megapixels: Some(megapixels), seed, turbo: false, upscale: false,
-            upscale_image: None, edit_frame: edit_frame.map(|ef| [ef.x, ef.y, ef.w, ef.h]), transparent,
+            upscale_image: None, edit_frame: edit_frame.map(|ef| [ef.x, ef.y, ef.w, ef.h]),
         }
     }
 
     fn from_turbo(input: GenerateTurboInput) -> Self {
-        let GenerateTurboInputFields { prompt, aspect_ratio, megapixels, seed, edit_frame, transparent } = input.into_fields();
+        let GenerateTurboInputFields { prompt, aspect_ratio, megapixels, seed, edit_frame } = input.into_fields();
         Self {
             prompt, aspect_ratio, megapixels: Some(megapixels), seed, turbo: true, upscale: false,
-            upscale_image: None, edit_frame: edit_frame.map(|ef| [ef.x, ef.y, ef.w, ef.h]), transparent,
+            upscale_image: None, edit_frame: edit_frame.map(|ef| [ef.x, ef.y, ef.w, ef.h]),
         }
     }
 
     fn from_image(input: ImageInput) -> Self {
-        let ImageInputFields { prompt, turbo, aspect_ratio, megapixels, seed, edit_frame, transparent } = input.into_fields();
+        let ImageInputFields { prompt, turbo, aspect_ratio, megapixels, seed, edit_frame } = input.into_fields();
         Self {
             prompt, aspect_ratio, megapixels: Some(megapixels), seed, turbo, upscale: false,
-            upscale_image: None, edit_frame: edit_frame.map(|ef| [ef.x, ef.y, ef.w, ef.h]), transparent,
+            upscale_image: None, edit_frame: edit_frame.map(|ef| [ef.x, ef.y, ef.w, ef.h]),
         }
     }
 
@@ -548,7 +524,7 @@ impl Qwen2PlanInput {
         let UpscaleInputFields { image, prompt, megapixels, seed } = input.into_fields();
         Self {
             prompt, aspect_ratio: None, megapixels: Some(megapixels), seed, turbo: true, upscale: true,
-            upscale_image: Some(image), edit_frame: None, transparent: false,
+            upscale_image: Some(image), edit_frame: None,
         }
     }
 }
@@ -620,12 +596,11 @@ fn build_qwen2_layout(
         Some(orig) => renumber_promoted_angle_ref_labels(&prompt_text, orig, prompt_ref_count),
         None => prompt_text,
     };
-    let aligned = if upscale_source_prepended && references.len() > 1 {
+    let effective_prompt = if upscale_source_prepended && references.len() > 1 {
         shift_angle_ref_labels(&renumbered, references.len() - 1)
     } else {
         renumbered
     };
-    let effective_prompt = wrap_qwen_image_2_transparent_prompt(&aligned, f.transparent);
 
     let first_media_dims = is_staged.then(|| references.iter().find_map(probe_staged_image_dims)).flatten();
     let (eff_w, eff_h) = if let Some((fw, fh)) = resolve_inherited_canvas_aspect(
@@ -672,7 +647,7 @@ fn build_qwen2_layout(
     let layout = Qwen2ResolvedLayout {
         effective_prompt: effective_prompt.clone(), width: eff_w, height: eff_h, steps, seed,
         turbo: eff_turbo, upscale: f.upscale, has_edit_target,
-        edit_frame: edit_frame.map(|ef| [ef.x, ef.y, ef.w, ef.h]), transparent: f.transparent,
+        edit_frame: edit_frame.map(|ef| [ef.x, ef.y, ef.w, ef.h]),
         references: resolved_refs, total_ref_tokens,
     };
     let summary = ImageDitPrepareSummary {
@@ -680,7 +655,7 @@ fn build_qwen2_layout(
         text_tokens, reference_tokens: total_ref_tokens, reference_count,
         aspect_ratio: f.aspect_ratio.map(|a| a.as_str().to_owned()), guidance_scale: None,
         prompt_drafting: None, upscale_denoise: None, edit_preserve: has_outpaint,
-        transparent: f.transparent, adjustments, staged_media, staged_media_digests, bound_references,
+        transparent: false, adjustments, staged_media, staged_media_digests, bound_references,
     };
     Ok((layout, summary))
 }
@@ -701,7 +676,7 @@ fn prepare_generate(input: &GenerateInput, ctx: &TypedPrepareCtx<'_>) -> strasse
     finalize_qwen2_hints(Qwen2PlanInput {
         prompt: input.prompt.clone(), aspect_ratio: input.aspect_ratio.clone(), megapixels: Some(input.megapixels),
         seed: input.seed, turbo: false, upscale: false, upscale_image: None,
-        edit_frame: input.edit_frame.as_ref().map(|ef| [ef.x, ef.y, ef.w, ef.h]), transparent: input.transparent,
+        edit_frame: input.edit_frame.as_ref().map(|ef| [ef.x, ef.y, ef.w, ef.h]),
     }, ctx)
 }
 
@@ -709,7 +684,7 @@ fn prepare_generate_turbo(input: &GenerateTurboInput, ctx: &TypedPrepareCtx<'_>)
     finalize_qwen2_hints(Qwen2PlanInput {
         prompt: input.prompt.clone(), aspect_ratio: input.aspect_ratio.clone(), megapixels: Some(input.megapixels),
         seed: input.seed, turbo: true, upscale: false, upscale_image: None,
-        edit_frame: input.edit_frame.as_ref().map(|ef| [ef.x, ef.y, ef.w, ef.h]), transparent: input.transparent,
+        edit_frame: input.edit_frame.as_ref().map(|ef| [ef.x, ef.y, ef.w, ef.h]),
     }, ctx)
 }
 
@@ -717,7 +692,7 @@ fn prepare_image(input: &ImageInput, ctx: &TypedPrepareCtx<'_>) -> strassen_mode
     finalize_qwen2_hints(Qwen2PlanInput {
         prompt: input.prompt.clone(), aspect_ratio: input.aspect_ratio.clone(), megapixels: Some(input.megapixels),
         seed: input.seed, turbo: input.turbo, upscale: false, upscale_image: None,
-        edit_frame: input.edit_frame.as_ref().map(|ef| [ef.x, ef.y, ef.w, ef.h]), transparent: input.transparent,
+        edit_frame: input.edit_frame.as_ref().map(|ef| [ef.x, ef.y, ef.w, ef.h]),
     }, ctx)
 }
 
@@ -725,7 +700,7 @@ fn prepare_upscale(input: &UpscaleInput, ctx: &TypedPrepareCtx<'_>) -> strassen_
     finalize_qwen2_hints(Qwen2PlanInput {
         prompt: input.prompt.clone(), aspect_ratio: None, megapixels: Some(input.megapixels),
         seed: input.seed, turbo: true, upscale: true, upscale_image: Some(input.image.clone()),
-        edit_frame: None, transparent: false,
+        edit_frame: None,
     }, ctx)
 }
 
@@ -878,11 +853,6 @@ mod tests {
         );
         assert!(read_pdd_plan(br#"{"pdd_num_steps":4,"pdd_sigmas":[1.0,0.0]}"#).is_err());
 
-        let wrapped = wrap_qwen_image_2_transparent_prompt("glass vase", true);
-        assert!(wrapped.starts_with(QWEN2_TRANSPARENT_PROMPT_PREFIX));
-        assert!(wrapped.ends_with(QWEN2_TRANSPARENT_PROMPT_SUFFIX.trim_start()));
-        assert_eq!(wrap_qwen_image_2_transparent_prompt(&wrapped, true), wrapped);
-
         let f0 = format_qwen_image_2_prompt("a fox", 0);
         assert_eq!(
             f0,
@@ -915,7 +885,7 @@ mod tests {
         let prep_turbo = pkg
             .prepare_invocation(
                 "generate_turbo",
-                json!({"prompt": "glass orb", "transparent": true, "width": 1024, "height": 1024}),
+                json!({"prompt": "glass orb", "width": 1024, "height": 1024}),
                 &meta,
                 None,
             )
@@ -923,7 +893,7 @@ mod tests {
         assert!(prep_turbo.turbo);
         assert_eq!(prep_turbo.lora_activations.get("turbo_lora"), Some(&1.0));
         assert_eq!(prep_turbo.features["steps"], json!(4));
-        assert!(prep_turbo.output_meta.has_alpha);
+        assert!(!prep_turbo.output_meta.has_alpha);
 
         let prep_upscale = pkg
             .prepare_invocation(
@@ -950,6 +920,29 @@ mod tests {
             )
             .is_err()
         );
+        for ep in ["generate", "generate_turbo", "image"] {
+            for val in [true, false] {
+                let err = pkg
+                    .prepare_invocation(
+                        ep,
+                        json!({"prompt": "glass orb", "transparent": val}),
+                        &meta,
+                        None,
+                    )
+                    .unwrap_err();
+                assert!(
+                    matches!(
+                        err,
+                        ModelError::Schema(cozy_plugin_spec::SchemaError::RetiredField {
+                            ref field,
+                            ref reason,
+                            ..
+                        }) if field == "transparent" && reason.contains("birefnet")
+                    ),
+                    "expected retired-field refusal for qwen-image-2/{ep} transparent={val}, got: {err:?}"
+                );
+            }
+        }
     }
 
     #[test]

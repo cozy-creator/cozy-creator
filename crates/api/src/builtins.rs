@@ -850,8 +850,10 @@ mod tests {
     fn qwen_image_2_and_ideogram_4_6_builtins_omit_retired_preserve_toggles() {
         // Owner decision (2026-12-13): hard-cut raw `keep_unchanged` (qwen-image-2) and `snapback`
         // (ideogram-4-6) toggles in favor of `<edit:name>` automatic smart pixel preservation.
+        // Owner decision (2026-12-23): remove the `transparent` toggle on qwen-image-2 and retire loudly.
         for (pkg, eps, retired_key) in [
             ("qwen-image-2", &["generate", "generate_turbo", "image"][..], "keep_unchanged"),
+            ("qwen-image-2", &["generate", "generate_turbo", "image"][..], "transparent"),
             ("ideogram-4-6", &["generate", "image"][..], "snapback"),
         ] {
             let builtin = find(pkg).unwrap_or_else(|| panic!("missing builtin {pkg}"));
@@ -1489,19 +1491,33 @@ mod tests {
         assert!(rb.field("output_mode").is_some());
         assert!(rb.field("output_format").is_some());
 
-        // 2. qwen-image-2 exposes optional `transparent: bool` on generate / generate_turbo / image.
+        // 2. Owner decision (2026-12-23): qwen-image-2 omits the removed `transparent` toggle and
+        //    registers it loudly in `retired_fields` on generate / generate_turbo / image.
         let qwen = find("qwen-image-2").expect("qwen-image-2 builtin");
         let qwen_iface = qwen.interface();
+        assert!(
+            qwen_iface
+                .retired_fields
+                .get("transparent")
+                .is_some_and(|r| r.contains("birefnet")),
+            "qwen-image-2 package must register retired `transparent` field"
+        );
         for ep_name in ["generate", "generate_turbo", "image"] {
             let ep = qwen_iface
                 .callables
                 .iter()
                 .find(|c| c.name == ep_name)
                 .unwrap_or_else(|| panic!("qwen-image-2 missing {ep_name}"));
-            let field = ep
-                .field("transparent")
-                .unwrap_or_else(|| panic!("qwen-image-2/{ep_name} missing transparent field"));
-            assert_eq!(field.default, Some(serde_json::Value::Bool(false)));
+            assert!(
+                ep.field("transparent").is_none(),
+                "qwen-image-2/{ep_name} must not expose removed transparent field"
+            );
+            assert!(
+                ep.retired_fields
+                    .get("transparent")
+                    .is_some_and(|r| r.contains("birefnet")),
+                "qwen-image-2/{ep_name} must register retired transparent field"
+            );
         }
 
         // 3. rmbg-3 builtin resolves by name/aliases/app and shares Fibo-2 family.

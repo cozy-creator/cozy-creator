@@ -2447,7 +2447,6 @@ class QwenImage2GenerateRequest(TypedDict, total=False):
     megapixels: float
     seed: int | None
     edit_frame: None | QwenImage2GenerateEditFrame
-    transparent: bool
 
 
 class QwenImage2GenerateTurboEditFrame(TypedDict, total=False):
@@ -2465,7 +2464,6 @@ class QwenImage2GenerateTurboRequest(TypedDict, total=False):
     megapixels: float
     seed: int | None
     edit_frame: None | QwenImage2GenerateTurboEditFrame
-    transparent: bool
 
 
 class QwenImage2ImageEditFrame(TypedDict, total=False):
@@ -2484,7 +2482,6 @@ class QwenImage2ImageRequest(TypedDict, total=False):
     megapixels: float
     seed: int | None
     edit_frame: None | QwenImage2ImageEditFrame
-    transparent: bool
 
 
 class QwenImage2QuantizeRequest(TypedDict, total=False):
