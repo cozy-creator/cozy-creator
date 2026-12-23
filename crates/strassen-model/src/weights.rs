@@ -3,7 +3,8 @@
 #![forbid(unsafe_code)]
 
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -398,4 +399,463 @@ pub fn load_checkpoint_tokenizer(
     Err(ModelError::Weights(format!(
         "no compatible tokenizer.json for {preferred_component} (required token {required_token:?})"
     )))
+}
+
+/// Prefetch only the TensorFS selections listed in `needs` (skipping excluded chunks)
+/// via [`Checkpoint::ensure_selection`].
+pub fn prefetch_checkpoint_needs(
+    checkpoint: &Checkpoint,
+    needs: &strassen::weights::TensorNeedSet,
+) -> Result<()> {
+    let selections = needs.to_selections();
+    if !selections.is_empty() {
+        checkpoint
+            .ensure_selection(&selections)
+            .map_err(|e| ModelError::Weights(e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Serialize a filtered/renamed subset of tensors from a TensorFS [`Checkpoint`] component into
+/// an in-memory `.safetensors` buffer, using a single batched `read_targets_host` fast path when
+/// all selected tensors are plain `Body::Data` slices and falling back to per-tensor reads for
+/// encoded tensors.
+pub fn serialize_component_tensors_to_safetensors(
+    checkpoint: &Checkpoint,
+    comp_name: &str,
+    map_key: impl Fn(&str) -> Option<String>,
+) -> strassen::Result<Vec<u8>> {
+    let comp = checkpoint.component(comp_name).map_err(|_| {
+        let avail: Vec<&str> = checkpoint
+            .components()
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        strassen::Error::Weights(format!(
+            "checkpoint is missing required `{comp_name}` component (available: {avail:?})"
+        ))
+    })?;
+
+    let mut header = BTreeMap::<String, serde_json::Value>::new();
+    let mut direct_locs: Vec<(&tensorfs::format::Location, usize)> = Vec::new();
+    let mut all_direct = true;
+    let mut cursor = 0usize;
+
+    for tensor in &comp.tensors {
+        let Some(out_key) = map_key(&tensor.key) else {
+            continue;
+        };
+        match &tensor.body {
+            tensorfs::format::Body::Data(at) => {
+                let len = usize::try_from(at.length).map_err(|_| {
+                    strassen::Error::Weights(format!(
+                        "component `{comp_name}` safetensors tensor length overflow"
+                    ))
+                })?;
+                let start = cursor;
+                cursor = cursor.checked_add(len).ok_or_else(|| {
+                    strassen::Error::Weights(format!(
+                        "component `{comp_name}` safetensors payload overflow"
+                    ))
+                })?;
+                if header
+                    .insert(
+                        out_key.clone(),
+                        serde_json::json!({
+                            "dtype": tensor.dtype.name(),
+                            "shape": tensor.shape,
+                            "data_offsets": [start, cursor],
+                        }),
+                    )
+                    .is_some()
+                {
+                    return Err(strassen::Error::Weights(format!(
+                        "duplicate mapped safetensors key `{out_key}` in component `{comp_name}`"
+                    )));
+                }
+                direct_locs.push((at, len));
+            }
+            tensorfs::format::Body::Encoded { .. } => {
+                all_direct = false;
+                break;
+            }
+        }
+    }
+
+    if all_direct && !header.is_empty() {
+        let header_bytes = serde_json::to_vec(&header)?;
+        let payload_start = 8 + header_bytes.len();
+        let mut out = vec![0u8; payload_start + cursor];
+        out[..8].copy_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        out[8..payload_start].copy_from_slice(&header_bytes);
+        let mut targets: Vec<(&tensorfs::format::Location, &mut [u8])> =
+            Vec::with_capacity(direct_locs.len());
+        let mut rem = &mut out[payload_start..];
+        for (at, len) in direct_locs {
+            let (head, tail) = rem.split_at_mut(len);
+            targets.push((at, head));
+            rem = tail;
+        }
+        checkpoint
+            .read_targets_host(&mut targets)
+            .map_err(|e| strassen::Error::Weights(format!("batched read {comp_name}: {e}")))?;
+        return Ok(out);
+    }
+
+    header.clear();
+    let mut payload = Vec::new();
+    cursor = 0usize;
+    for tensor in &comp.tensors {
+        let Some(out_key) = map_key(&tensor.key) else {
+            continue;
+        };
+        let raw = checkpoint.read(comp_name, &tensor.key).map_err(|e| {
+            strassen::Error::Weights(format!("read {comp_name}.{}: {e}", tensor.key))
+        })?;
+        let start = cursor;
+        cursor = cursor.checked_add(raw.len()).ok_or_else(|| {
+            strassen::Error::Weights(format!(
+                "component `{comp_name}` safetensors payload overflow"
+            ))
+        })?;
+        if header
+            .insert(
+                out_key.clone(),
+                serde_json::json!({
+                    "dtype": tensor.dtype.name(),
+                    "shape": tensor.shape,
+                    "data_offsets": [start, cursor],
+                }),
+            )
+            .is_some()
+        {
+            return Err(strassen::Error::Weights(format!(
+                "duplicate mapped safetensors key `{out_key}` in component `{comp_name}`"
+            )));
+        }
+        payload.extend_from_slice(&raw);
+    }
+
+    if header.is_empty() {
+        return Err(strassen::Error::Weights(format!(
+            "component `{comp_name}` contains no matching tensors for safetensors export"
+        )));
+    }
+
+    let header_bytes = serde_json::to_vec(&header)?;
+    let mut out = Vec::with_capacity(8 + header_bytes.len() + payload.len());
+    out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(&header_bytes);
+    out.extend_from_slice(&payload);
+    Ok(out)
+}
+
+/// Batch-read selected plain (`Body::Data`) tensors from `comp_name` in ONE parallel
+/// `read_targets_host` call and insert them into `store` under `slot` converted to each tensor's
+/// requested target dtype (`F32`, `F16`, or `BF16`).
+///
+/// Used after `store.mount_checkpoint(slot, ck, comp_name)` to align small 1D norms/biases or
+/// boundary tensors without bulk host-side weight conversion.
+pub fn align_checkpoint_tensors_on_store(
+    store: &strassen::author::CheckpointWeightStore,
+    slot: &str,
+    ck: &Checkpoint,
+    comp_name: &str,
+    target_dtype: impl Fn(&tensorfs::format::Tensor) -> Option<tensorfs::format::Dtype>,
+) -> strassen::Result<usize> {
+    let comp = ck
+        .component(comp_name)
+        .map_err(|e| strassen::Error::Weights(e.to_string()))?;
+    let mut batch: Vec<(
+        &tensorfs::format::Tensor,
+        tensorfs::format::Dtype,
+        tensorfs::format::Location,
+        Vec<u8>,
+    )> = Vec::new();
+    for meta in &comp.tensors {
+        let tensorfs::format::Body::Data(loc) = meta.body else {
+            continue;
+        };
+        let Some(desired_tfs) = target_dtype(meta) else {
+            continue;
+        };
+        let byte_len = usize::try_from(loc.length).map_err(|_| {
+            strassen::Error::Weights(format!("tensor {} byte len overflow", meta.key))
+        })?;
+        batch.push((meta, desired_tfs, loc, vec![0u8; byte_len]));
+    }
+    if batch.is_empty() {
+        return Ok(0);
+    }
+    let mut targets: Vec<(&tensorfs::format::Location, &mut [u8])> = batch
+        .iter_mut()
+        .map(|(_, _, loc, buf)| (&*loc, buf.as_mut_slice()))
+        .collect();
+    ck.read_targets_host(&mut targets).map_err(|e| {
+        strassen::Error::Weights(format!("batch read {comp_name} aligned tensors: {e}"))
+    })?;
+    for (meta, desired_tfs, _, raw) in &batch {
+        let (shape, vals) =
+            crate::adapters::decode_checkpoint_tensor_f32(&meta.key, &meta.dtype, &meta.shape, raw)?;
+        match desired_tfs {
+            tensorfs::format::Dtype::F32 => store.insert_f32(slot, &meta.key, shape, &vals),
+            tensorfs::format::Dtype::F16 => store.insert_f16(slot, &meta.key, shape, &vals),
+            _ => store.insert_bf16(slot, &meta.key, shape, &vals),
+        }
+        .map_err(|e| strassen::Error::Weights(e.to_string()))?;
+    }
+    Ok(batch.len())
+}
+
+/// Default maximum number of host-backed encoded latents retained by [`HostLatentMemo`].
+pub const HOST_LATENT_MEMO_MAX_ENTRIES: usize = 128;
+/// Default maximum host-RAM footprint (512 MiB; 0 bytes GPU VRAM) for [`HostLatentMemo`].
+pub const HOST_LATENT_MEMO_MAX_BYTES: usize = 512 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+struct HostLatentMemoEntry<S> {
+    shape: S,
+    data: Vec<f32>,
+    last_used: u64,
+}
+
+/// Bounded host-RAM LRU cache of normalized visual/condition latents holding **0 bytes GPU VRAM**.
+#[derive(Debug)]
+pub struct HostLatentMemo<K, S> {
+    entries: HashMap<K, HostLatentMemoEntry<S>>,
+    total_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+    clock: u64,
+    hits: u64,
+    misses: u64,
+}
+
+impl<K: Eq + Hash + Clone, S: Clone> HostLatentMemo<K, S> {
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            max_entries,
+            max_bytes,
+            clock: 0,
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    pub fn default_bounded() -> Self {
+        Self::new(HOST_LATENT_MEMO_MAX_ENTRIES, HOST_LATENT_MEMO_MAX_BYTES)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    pub fn stats(&self) -> (u64, u64) {
+        (self.hits, self.misses)
+    }
+
+    pub fn get(&mut self, key: &K) -> Option<(S, Vec<f32>)> {
+        if let Some(entry) = self.entries.get_mut(key) {
+            self.clock = self.clock.saturating_add(1);
+            entry.last_used = self.clock;
+            self.hits = self.hits.saturating_add(1);
+            Some((entry.shape.clone(), entry.data.clone()))
+        } else {
+            self.misses = self.misses.saturating_add(1);
+            None
+        }
+    }
+
+    pub fn get_if_present(&mut self, key: &K) -> Option<(S, Vec<f32>)> {
+        if let Some(entry) = self.entries.get_mut(key) {
+            self.clock = self.clock.saturating_add(1);
+            entry.last_used = self.clock;
+            self.hits = self.hits.saturating_add(1);
+            Some((entry.shape.clone(), entry.data.clone()))
+        } else {
+            None
+        }
+    }
+
+    pub fn insert(&mut self, key: K, shape: S, data: Vec<f32>) {
+        if self.max_entries == 0 || self.max_bytes == 0 {
+            return;
+        }
+        if data.iter().any(|v| !v.is_finite()) {
+            return;
+        }
+        let entry_bytes = data.len().saturating_mul(std::mem::size_of::<f32>());
+        if entry_bytes > self.max_bytes {
+            return;
+        }
+        if let Some(old) = self.entries.remove(&key) {
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(old.data.len().saturating_mul(std::mem::size_of::<f32>()));
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.max_entries
+                || self.total_bytes.saturating_add(entry_bytes) > self.max_bytes)
+        {
+            let Some(lru_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&lru_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(
+                    evicted
+                        .data
+                        .len()
+                        .saturating_mul(std::mem::size_of::<f32>()),
+                );
+            }
+        }
+        self.clock = self.clock.saturating_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
+        self.entries.insert(
+            key,
+            HostLatentMemoEntry {
+                shape,
+                data,
+                last_used: self.clock,
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use strassen::adapter::SafetensorsArchive;
+    use strassen::author::{CheckpointWeightStore, WeightResolver as _};
+    use strassen::exec::graph::WeightEncoding;
+    use tensorfs::format::{
+        Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, Tensor,
+    };
+
+    #[test]
+    fn host_latent_memo_enforces_bounds_lru_and_finite_filter() {
+        let mut memo: HostLatentMemo<&'static str, [usize; 2]> = HostLatentMemo::new(2, 16);
+        assert!(memo.is_empty());
+        // Non-finite payloads are ignored without mutating accounting.
+        memo.insert("nan", [1, 2], vec![1.0, f32::NAN]);
+        assert!(memo.is_empty());
+        // Oversized payloads (> 16 B) are ignored.
+        memo.insert("huge", [1, 5], vec![0.0; 5]);
+        assert!(memo.is_empty());
+
+        memo.insert("a", [1, 2], vec![1.0, 2.0]);
+        memo.insert("b", [1, 2], vec![3.0, 4.0]);
+        assert_eq!((memo.len(), memo.total_bytes()), (2, 16));
+        // Touch `a` so `b` becomes LRU; `get_if_present` on absent key does not bump misses.
+        assert_eq!(memo.get(&"a"), Some(([1, 2], vec![1.0, 2.0])));
+        assert_eq!(memo.get_if_present(&"missing"), None);
+        assert_eq!(memo.stats(), (1, 0));
+
+        memo.insert("c", [1, 2], vec![5.0, 6.0]);
+        assert_eq!(memo.get(&"b"), None);
+        assert_eq!(memo.get(&"a"), Some(([1, 2], vec![1.0, 2.0])));
+        assert_eq!(memo.get(&"c"), Some(([1, 2], vec![5.0, 6.0])));
+        assert_eq!(memo.stats(), (3, 1));
+    }
+
+    #[test]
+    fn serialize_align_and_prefetch_checkpoint_helpers_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = tensorfs::store::Store::shared(dir.path()).unwrap();
+        let mut chunk = vec![0u8; 4096 * 2];
+        for (i, v) in [1.5f32, -2.25].into_iter().enumerate() {
+            chunk[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in [0.5f32, 3.0].into_iter().enumerate() {
+            chunk[4096 + i * 4..4096 + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let obj = store.put_bytes(&chunk).unwrap();
+        let comp = Component {
+            name: "turbo".into(),
+            class: ClassRef::new("test", "1", "Overlay"),
+            config: Config::new(),
+            tensors: vec![
+                Tensor {
+                    key: "turbo.norm.weight".into(),
+                    shape: vec![2],
+                    dtype: Dtype::F32,
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: 0,
+                        length: 8,
+                    }),
+                },
+                Tensor {
+                    key: "turbo.skip.weight".into(),
+                    shape: vec![2],
+                    dtype: Dtype::F32,
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: 4096,
+                        length: 8,
+                    }),
+                },
+            ],
+            ..Default::default()
+        };
+        let header = Header::new(vec![obj], None, vec![comp], Metadata::new()).unwrap();
+        let id = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let ck = Arc::new(store.checkpoint_by_digest(&id.sha256).unwrap());
+
+        let st_bytes = serialize_component_tensors_to_safetensors(&ck, "turbo", |k| {
+            k.strip_prefix("turbo.")
+                .filter(|s| *s == "norm.weight")
+                .map(str::to_owned)
+        })
+        .unwrap();
+        let archive = SafetensorsArchive::from_bytes(&st_bytes).unwrap();
+        assert_eq!(archive.len(), 1);
+        assert_eq!(archive.read_f32("norm.weight").unwrap().1, vec![1.5, -2.25]);
+        assert!(serialize_component_tensors_to_safetensors(&ck, "turbo", |_| None).is_err());
+
+        let ws = CheckpointWeightStore::new();
+        ws.mount_checkpoint("model", Arc::clone(&ck), "turbo")
+            .unwrap();
+        let aligned = align_checkpoint_tensors_on_store(&ws, "model", &ck, "turbo", |meta| {
+            (meta.key == "turbo.norm.weight").then_some(Dtype::BF16)
+        })
+        .unwrap();
+        assert_eq!(aligned, 1);
+        assert_eq!(
+            ws.resolve("model", "turbo.norm.weight").unwrap().encoding,
+            WeightEncoding::Bf16
+        );
+        assert_eq!(
+            ws.resolve("model", "turbo.skip.weight").unwrap().encoding,
+            WeightEncoding::F32
+        );
+        assert_eq!(
+            ws.read_f32("model", "turbo.norm.weight").unwrap(),
+            vec![1.5, -2.25]
+        );
+
+        let needs = strassen::weights::TensorNeedSet {
+            component: "turbo".into(),
+            include_keys: Default::default(),
+            exclude_patterns: vec!["turbo.skip.*".into()],
+            include_assets: false,
+            repo_files: Default::default(),
+        };
+        prefetch_checkpoint_needs(&ck, &needs).unwrap();
+    }
 }

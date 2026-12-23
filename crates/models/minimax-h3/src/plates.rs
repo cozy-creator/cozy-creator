@@ -1964,8 +1964,7 @@ pub fn load_h3_adapter_from_checkpoint(
         let raw = checkpoint
             .read(comp_name, key)
             .map_err(|e| MinimaxH3Error::Config(format!("read {comp_name}.{key}: {e}")))?;
-        let vals = strassen_components::fixture::convert_bytes_to_f32(dtype, &raw)
-            .map_err(|e| MinimaxH3Error::Config(format!("decode {comp_name}.{key}: {e}")))?;
+        let vals = decode_float_bytes(key, dtype, &raw)?;
         Ok((shape.clone(), vals))
     };
     let read_i32 = |key: &str| -> Result<(Vec<usize>, Vec<i32>)> {

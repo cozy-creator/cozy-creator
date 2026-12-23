@@ -31,14 +31,14 @@ use strassen_model::entrypoint_pkg::{
 };
 use strassen_model::{
     BoundaryWirePolicy, ModelError, Result as ModelResult, TextEncodeRefMedia, TextEncodeRequest,
-    TypedPrepareCtx, WeightSlots, reference_conditioned_seed,
+    TypedPrepareCtx, WeightSlots, detect_component_quant_lane, estimate_reference_tokens,
+    prefetch_checkpoint_needs, reference_conditioned_seed, resolve_image_attention_policy_for_lane,
 };
 use tensorfs::store::Checkpoint;
 
 use crate::checkpoints::{
-    dominant_quant_lane_of_component, estimate_reference_tokens, h3_trunk_need_set,
-    load_base_adaln_tables_from_checkpoint, mount_h3_dit_on_store, mount_h3_vae_on_store,
-    prefetch_checkpoint_needs, resolve_h3_image_attention_policy_for_lane,
+    h3_trunk_need_set, load_base_adaln_tables_from_checkpoint, mount_h3_dit_on_store,
+    mount_h3_vae_on_store,
 };
 use crate::image_h3::unpatchify_h3_image_rows;
 use crate::p_h3_image::{
@@ -835,7 +835,7 @@ async fn run_ph3_entrypoint<'r>(
     );
     let half = dit_cfg.rotary_dim() as usize / 2;
     let h_dim = dit_cfg.hidden_size as usize;
-    let attn_policy = resolve_h3_image_attention_policy_for_lane(
+    let attn_policy = resolve_image_attention_policy_for_lane(
         req.sm_arch(),
         req.inference_profile(),
         req.attention_backend(),
@@ -1176,6 +1176,7 @@ fn finalize_ph3_hints(
             .with_reference_tokens(estimate_reference_tokens(
                 req.width,
                 req.height,
+                32,
                 req.references.len() as u32,
             )),
     );
@@ -1221,7 +1222,7 @@ fn mount_ph3_slots(
         .map_err(|e| ModelError::Weights(e.to_string()))?;
     let mut dit_cfg = MinimaxH3Config::from_component(dit_comp)
         .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-    let dit_lane = dominant_quant_lane_of_component(dit_comp);
+    let dit_lane = detect_component_quant_lane(dit_comp);
     if let Some(needs) = h3_trunk_need_set(primary_ck, "transformer")? {
         prefetch_checkpoint_needs(primary_ck, &needs)?;
         dit_cfg.modulation = MinimaxH3Modulation::AdalnPruned;

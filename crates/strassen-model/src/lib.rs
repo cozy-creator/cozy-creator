@@ -46,9 +46,10 @@ pub use crate::diffusion::{
     STAGE_DECODING, STAGE_DENOISING, STAGE_ENCODING_PROMPT, STAGE_LOADING_TEXT_ENCODER,
     SupportedPolicies, bytes_to_vae_bf16_nchw, compute_aspect_snapped_size,
     concat_optional_tensors, decoded_host_tensor_to_rgba8, detect_component_quant_lane,
-    enter_text_encode_stage, finish_rgba8_webp_output, import_rope_pair,
-    planar_f32_neg1_pos1_to_rgba8, reference_conditioned_noise_stream, reference_conditioned_seed,
-    reference_conditioned_torch_cpu_noise, resize_rgb8_to_canvas, resize_rgba8_and_white_rgb8,
+    enter_text_encode_stage, estimate_reference_tokens, finish_rgba8_webp_output, import_rope_pair,
+    is_vram_oom_error, planar_f32_neg1_pos1_to_rgba8, reference_conditioned_noise_stream,
+    reference_conditioned_seed, reference_conditioned_torch_cpu_noise, resize_rgb8_to_canvas,
+    resize_rgba8_and_white_rgb8, resolve_image_attention_policy_for_lane,
     rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1, validate_author_request_policy,
     validate_quant_policy, validate_text_hidden_seq,
 };
@@ -78,9 +79,11 @@ pub use crate::text_encoder::{
 };
 pub use crate::weights::{
     ACTIVE_LORA_SLOTS_RESOURCE_KEY, ADAPTER_SLOTS_RESOURCE_KEY, AdapterCheckpointSlot,
-    BoundWeightSlot, INVOKE_UNBOUND_RESOURCE_KEY, LoadedAdapterSlot, QUANT_POLICY_RESOURCE_KEY,
+    BoundWeightSlot, HOST_LATENT_MEMO_MAX_BYTES, HOST_LATENT_MEMO_MAX_ENTRIES, HostLatentMemo,
+    INVOKE_UNBOUND_RESOURCE_KEY, LoadedAdapterSlot, QUANT_POLICY_RESOURCE_KEY,
     VARIANT_NAME_RESOURCE_KEY, VRAM_BUDGET_BYTES_RESOURCE_KEY, VRAM_CAP_BYTES_RESOURCE_KEY,
-    WeightSlots, load_checkpoint_tokenizer, open_component_loader,
+    WeightSlots, align_checkpoint_tensors_on_store, load_checkpoint_tokenizer,
+    open_component_loader, prefetch_checkpoint_needs, serialize_component_tensors_to_safetensors,
 };
 
 #[cfg(test)]

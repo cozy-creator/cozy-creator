@@ -75,6 +75,12 @@ fn floats(dtype: &str, raw: &[u8]) -> Result<Vec<f32>> {
             .iter()
             .map(|&v| f32::from_le_bytes(v))
             .collect()),
+        "f64" | "F64" if raw.len().is_multiple_of(8) => Ok(raw
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&v| f64::from_le_bytes(v) as f32)
+            .collect()),
         "bf16" | "BF16" | "f16" | "F16" if raw.len().is_multiple_of(2) => {
             let convert = if dtype.eq_ignore_ascii_case("bf16") {
                 bf16_bits_to_f32
@@ -88,6 +94,18 @@ fn floats(dtype: &str, raw: &[u8]) -> Result<Vec<f32>> {
                 .map(|&v| convert(u16::from_le_bytes(v)))
                 .collect())
         }
+        "i32" | "I32" if raw.len().is_multiple_of(4) => Ok(raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&v| i32::from_le_bytes(v) as f32)
+            .collect()),
+        "i64" | "I64" if raw.len().is_multiple_of(8) => Ok(raw
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&v| i64::from_le_bytes(v) as f32)
+            .collect()),
         _ => Err(Error::Weights(format!(
             "invalid PEFT tensor {dtype}, {} bytes",
             raw.len()
@@ -101,6 +119,29 @@ struct Pair {
     up: Option<(Vec<u64>, Vec<f32>)>,
     alpha: Option<f32>,
     config_alpha: Option<f32>,
+    dora_mag: Option<Vec<f32>>,
+}
+
+fn component_config_alpha(ck: &Checkpoint, comp: &tensorfs::format::Component) -> Option<f32> {
+    comp.config
+        .get("lora_alpha")
+        .and_then(|v| v.as_f64())
+        .map(|a| a as f32)
+        .or_else(|| {
+            for asset_name in [
+                "adapter_config.json",
+                "transformer/adapter_config.json",
+                "model/adapter_config.json",
+            ] {
+                if let Ok(bytes) = ck.asset(&comp.name, asset_name)
+                    && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
+                    && let Some(a) = val.get("lora_alpha").and_then(Value::as_f64)
+                {
+                    return Some(a as f32);
+                }
+            }
+            None
+        })
 }
 
 /// Load one standard PEFT adapter. Specialized overlays (e.g. modules_to_save)
@@ -138,15 +179,17 @@ fn load_peft(
         return Err(Error::Weights("non-finite LoRA strength".into()));
     }
     let shared_alpha = overlay.and_then(|_| {
-        ck.components().iter().find_map(|comp| {
-            comp.config
-                .get("lora_alpha")
-                .and_then(|v| v.as_f64())
-                .map(|a| a as f32)
-        })
+        ck.components()
+            .iter()
+            .find_map(|comp| component_config_alpha(ck, comp))
     });
     let mut pairs = BTreeMap::<String, Pair>::new();
     for comp in ck.components() {
+        let comp_alpha = if overlay.is_some() {
+            shared_alpha
+        } else {
+            component_config_alpha(ck, comp)
+        };
         for tensor in &comp.tensors {
             let Some(key) = parse_lora_key(&tensor.key) else {
                 continue;
@@ -160,9 +203,9 @@ fn load_peft(
                     .get("modules")
                     .and_then(|mods| mods.get(&target))
                     .and_then(|cfg| cfg.get("alpha"))
-                    .or_else(|| comp.config.get("lora_alpha"))
                     .and_then(|v| v.as_f64())
                     .map(|a| a as f32)
+                    .or(comp_alpha)
                     .or(pair.config_alpha)
             };
             let data = ck.read(&comp.name, &tensor.key).map_err(|e| {
@@ -195,6 +238,9 @@ fn load_peft(
                 {
                     pair.alpha = Some(vals[0])
                 }
+                LoraTensorRole::DoraMagnitude if overlay.is_some() || pair.dora_mag.is_none() => {
+                    pair.dora_mag = Some(vals)
+                }
                 _ if overlay.is_some() => {}
                 _ => return Err(invalid()),
             }
@@ -204,6 +250,7 @@ fn load_peft(
         return Ok(None);
     }
     let mut layers = Vec::with_capacity(pairs.len());
+    let mut adapter_format = LoraFormat::DiffusersLora;
     for (target, pair) in pairs {
         let invalid = || {
             Error::Weights(format!(
@@ -220,6 +267,12 @@ fn load_peft(
         if !alpha.is_finite() {
             return Err(invalid());
         }
+        let layer_format = if pair.dora_mag.is_some() {
+            adapter_format = LoraFormat::Dora;
+            LoraFormat::Dora
+        } else {
+            LoraFormat::DiffusersLora
+        };
         layers.push(LoraLayerDelta::new(
             target,
             ds[1] as usize,
@@ -228,13 +281,13 @@ fn load_peft(
             alpha,
             down,
             up,
-            None,
-            LoraFormat::DiffusersLora,
+            pair.dora_mag,
+            layer_format,
         )?);
     }
     Ok(Some(LoraAdapter::from_layers(
         name,
-        LoraFormat::DiffusersLora,
+        adapter_format,
         strength,
         layers,
     )))
@@ -870,5 +923,77 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn peft_loader_supports_adapter_config_alpha_int_alpha_and_dora_magnitude() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = tensorfs::store::Store::shared(dir.path()).unwrap();
+        let mut chunk = vec![0u8; 4096 * 4];
+        // offset 0: down [1, 2] F32 = [1.0, 2.0]
+        for (i, v) in [1.0f32, 2.0].into_iter().enumerate() {
+            chunk[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        // offset 4096: up [2, 1] F32 = [3.0, 4.0]
+        for (i, v) in [3.0f32, 4.0].into_iter().enumerate() {
+            chunk[4096 + i * 4..4096 + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        // offset 8192: dora magnitude [2] F32 = [0.5, 1.5]
+        for (i, v) in [0.5f32, 1.5].into_iter().enumerate() {
+            chunk[8192 + i * 4..8192 + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        // offset 12288: I32 alpha scalar = 8
+        chunk[12288..12292].copy_from_slice(&8i32.to_le_bytes());
+        let obj = store.put_bytes(&chunk).unwrap();
+        let cfg_obj = store.put_bytes(br#"{"lora_alpha": 16}"#).unwrap();
+
+        let make_t = |key: &str, dtype: Dtype, shape: Vec<u64>, offset: u64, length: u64| Tensor {
+            key: key.into(),
+            shape,
+            dtype,
+            body: Body::Data(Location {
+                chunk: 0,
+                offset,
+                length,
+            }),
+        };
+
+        let mut assets = BTreeMap::new();
+        assets.insert("adapter_config.json".into(), cfg_obj);
+        let comp = Component {
+            name: "transformer".into(),
+            class: ClassRef::new("peft", "1", "Adapter"),
+            config: Config::new(),
+            tensors: vec![
+                make_t("proj_a.lora_A.weight", Dtype::F32, vec![1, 2], 0, 8),
+                make_t("proj_a.lora_B.weight", Dtype::F32, vec![2, 1], 4096, 8),
+                make_t(
+                    "proj_a.lora_magnitude_vector.weight",
+                    Dtype::F32,
+                    vec![2],
+                    8192,
+                    8,
+                ),
+                make_t("proj_b.lora_A.weight", Dtype::F32, vec![1, 2], 0, 8),
+                make_t("proj_b.lora_B.weight", Dtype::F32, vec![2, 1], 4096, 8),
+                make_t("proj_b.alpha", Dtype::I32, vec![1], 12288, 4),
+            ],
+            assets,
+            ..Default::default()
+        };
+        let header = Header::new(vec![obj], None, vec![comp], Metadata::new()).unwrap();
+        let id = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let ck = Arc::new(store.checkpoint_by_digest(&id.sha256).unwrap());
+
+        let lora = load_peft_lora_from_checkpoint("plate", &ck, 0.5, str::to_owned)
+            .unwrap()
+            .unwrap();
+        assert_eq!(lora.format, LoraFormat::Dora);
+        let set = LoraSet::empty().with_adapter(lora);
+        assert!(set.has_dora());
+        // `proj_a` falls back to `adapter_config.json` lora_alpha=16 -> 0.5 * 16 / 1 = 8.0
+        assert_eq!(set.deltas_for("proj_a")[0].effective_scale, 8.0);
+        // `proj_b` uses I32 scalar tensor alpha=8 -> 0.5 * 8 / 1 = 4.0
+        assert_eq!(set.deltas_for("proj_b")[0].effective_scale, 4.0);
     }
 }

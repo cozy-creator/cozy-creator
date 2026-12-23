@@ -29,7 +29,6 @@ use strassen_model::{
 };
 use tensorfs::sha256::hex_digest;
 
-use crate::checkpoints::fit_cover_center_crop_rgb8;
 use crate::continuation::{Carry, RETAKE_PREFIX_FRAMES};
 use crate::orbit::{
     ORBIT_GENERATED_FRAMES, ORBIT_LOOP_FRAMES, ORBIT_LORA_REF, OrbitLoopMode,
@@ -1956,7 +1955,8 @@ pub fn build_orbit_h3_request(
         let canvas = resolve_orbit_subject_canvas(subject_w, subject_h);
         (canvas.width, canvas.height)
     };
-    let fitted = fit_cover_center_crop_rgb8(subject_rgb, subject_w, subject_h, target_w, target_h);
+    let fitted = strassen_media::fit::cover(subject_rgb, subject_w, subject_h, target_w, target_h)
+        .map_err(|e| Error::Media(e.to_string()))?;
     MinimaxH3Request::for_orbit(
         &plan.caption,
         subject_rgb.to_vec(),
