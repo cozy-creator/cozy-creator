@@ -8397,20 +8397,26 @@ fn resolve_cpu_weight_slice<'a>(
 ) -> Result<&'a [u8], ExecError> {
     let key = weight.scoped_cache_key();
     if let Some(slot_ref) = weight_slot {
-        if let Some(slot) = staged.get(&slot_ref.slot) {
-            if slot.generation != slot_ref.generation {
-                return Err(ExecError::Backend {
-                    context: format!("staged weight '{}'", weight.key),
-                    detail: format!(
-                        "slot {} generation mismatch: live={}, requested={}",
-                        slot_ref.slot, slot.generation, slot_ref.generation
-                    ),
-                });
-            }
-            if let Some(&(off, len)) = slot.offsets.get(&key) {
-                return Ok(&slot.storage[off..off + len]);
-            }
+        let slot = staged
+            .get(&slot_ref.slot)
+            .ok_or_else(|| ExecError::Backend {
+                context: format!("staged weight '{}'", weight.key),
+                detail: format!("bound weight_slot {slot_ref} was never staged"),
+            })?;
+        if slot.generation != slot_ref.generation {
+            return Err(ExecError::Backend {
+                context: format!("staged weight '{}'", weight.key),
+                detail: format!(
+                    "slot {} generation mismatch: live={}, requested={}",
+                    slot_ref.slot, slot.generation, slot_ref.generation
+                ),
+            });
         }
+        if let Some(&(off, len)) = slot.offsets.get(&key) {
+            return Ok(&slot.storage[off..off + len]);
+        }
+        // Only companion non-staged weights (e.g. a pinned bias alongside a staged weight) live in
+        // `pinned`; explicitly staged weights are never double-registered as pinned (`#5342`).
     }
     pinned
         .get(&key)
@@ -8429,23 +8435,30 @@ fn resolve_cuda_weight_ptr(
 ) -> Result<CuDevicePtr, ExecError> {
     let key = weight.scoped_cache_key();
     if let Some(slot_ref) = weight_slot {
-        if let Some(slot) = state.staged.get(&slot_ref.slot) {
-            if slot.generation != slot_ref.generation {
-                return Err(ExecError::Backend {
-                    context: format!("cuda staged weight '{}'", weight.key),
-                    detail: format!(
-                        "slot {} generation mismatch: live={}, requested={}",
-                        slot_ref.slot, slot.generation, slot_ref.generation
-                    ),
-                });
-            }
-            if let Some(&(off, _len)) = slot.offsets.get(&key) {
-                return slot
-                    .buf
-                    .ptr_at(off)
-                    .map_err(|e| map_strassen_err("staged_weight_ptr", 0, e));
-            }
+        let slot = state
+            .staged
+            .get(&slot_ref.slot)
+            .ok_or_else(|| ExecError::Backend {
+                context: format!("cuda staged weight '{}'", weight.key),
+                detail: format!("bound weight_slot {slot_ref} was never staged"),
+            })?;
+        if slot.generation != slot_ref.generation {
+            return Err(ExecError::Backend {
+                context: format!("cuda staged weight '{}'", weight.key),
+                detail: format!(
+                    "slot {} generation mismatch: live={}, requested={}",
+                    slot_ref.slot, slot.generation, slot_ref.generation
+                ),
+            });
         }
+        if let Some(&(off, _len)) = slot.offsets.get(&key) {
+            return slot
+                .buf
+                .ptr_at(off)
+                .map_err(|e| map_strassen_err("staged_weight_ptr", 0, e));
+        }
+        // Only companion non-staged weights (e.g. a pinned bias alongside a staged weight) live in
+        // `state.pinned`; explicitly staged weights are never double-registered as pinned (`#5342`).
     }
     state
         .pinned
@@ -11462,6 +11475,29 @@ impl LiveExecBackend {
             state.last_residency_mode = Some(plan.residency_mode);
             exec_layout_changed = true;
         }
+        // 0. Free stale or unneeded `state.staged` ring buffers BEFORE cross-plan retention checks,
+        //    arena resize, and pinned weight uploads so freed ring VRAM is immediately available
+        //    across model/plan switches (e.g. StreamedRing -> FullResident or smaller ring).
+        let stale_ring_slots = state
+            .staged
+            .iter()
+            .any(|(sid, s)| slot_bytes.get(sid) != Some(&s.capacity_bytes));
+        if stale_ring_slots {
+            cuda.sync_compute_stream()
+                .map_err(|e| map_strassen_err("prepare_cuda_ring_drop_compute_sync", 0, e))?;
+            driver
+                .synchronize_stream(copy_stream)
+                .map_err(|e| map_strassen_err("prepare_cuda_ring_drop_copy_sync", 0, e))?;
+            retire_graphs(&self.engine, state, false);
+            state
+                .staged
+                .retain(|sid, s| slot_bytes.get(sid) == Some(&s.capacity_bytes));
+            exec_layout_changed = true;
+            state.prepared_exec_generation = state.prepared_exec_generation.wrapping_add(1).max(1);
+        }
+        let ring_slots_bytes: u64 = slot_bytes
+            .values()
+            .fold(0u64, |sum, &b| sum.saturating_add(b as u64));
         // The packed norm is optional. Spend only slack in the existing pinned
         // reservation, never activation or KV headroom. Count a tail per GGML tensor
         // conservatively until the final slab groups are known.
@@ -11547,6 +11583,7 @@ impl LiveExecBackend {
             && usable_budget_bytes > 0
             && pinned_plus_missing
                 .saturating_add(retained_arena_bytes)
+                .saturating_add(ring_slots_bytes)
                 .saturating_add(cur_scratch_bytes)
                 .saturating_add(CROSS_PLAN_HEADROOM_BYTES)
                 <= usable_budget_bytes;
@@ -11555,6 +11592,7 @@ impl LiveExecBackend {
                 && usable_budget_bytes > 0
                 && pinned_plus_missing
                     .saturating_add(required_arena_bytes as u64)
+                    .saturating_add(ring_slots_bytes)
                     .saturating_add(cur_scratch_bytes)
                     .saturating_add(CROSS_PLAN_HEADROOM_BYTES)
                     <= usable_budget_bytes);
@@ -11722,6 +11760,7 @@ impl LiveExecBackend {
                     .total_bytes()
                     .saturating_add(missing_bytes)
                     .saturating_add(post_arena_bytes)
+                    .saturating_add(ring_slots_bytes)
                     .saturating_add(planned_quant_scratch as u64),
             )
         } else {
@@ -12554,22 +12593,16 @@ impl LiveExecBackend {
             self.stats.warm_prepare_hits = self.stats.warm_prepare_hits.saturating_add(1);
         }
 
-        // 4. Back each RingSlot reservation at its reserved size.
-        let ring_changed = state.staged.len() != slot_bytes.len()
-            || state
-                .staged
-                .iter()
-                .any(|(sid, s)| slot_bytes.get(sid) != Some(&s.capacity_bytes));
-        if ring_changed {
+        // 4. Back each missing RingSlot reservation at its reserved size and reset retained
+        //    slots' generation/offsets (stale/mismatched slots were already dropped in step 0).
+        let ring_adding_slots = state.staged.len() != slot_bytes.len();
+        if ring_adding_slots {
             retire_graphs(&self.engine, state, false);
             exec_layout_changed = true;
         }
         if exec_layout_changed {
             state.prepared_exec_generation = state.prepared_exec_generation.wrapping_add(1).max(1);
         }
-        state
-            .staged
-            .retain(|sid, s| slot_bytes.get(sid) == Some(&s.capacity_bytes));
         for (&slot_id, &alloc_len) in &slot_bytes {
             if !state.staged.contains_key(&slot_id) {
                 let buf =

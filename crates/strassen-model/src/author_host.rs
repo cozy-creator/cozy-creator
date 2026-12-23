@@ -471,7 +471,12 @@ fn build_real_budget(
         .map(|(used, total)| total.saturating_sub(used))
         .filter(|&b| b > 0);
 
-    let raw_usable = match ctx_grant.or(engine_budget).or(live_free) {
+    let raw_usable = match [ctx_grant, engine_budget]
+        .into_iter()
+        .flatten()
+        .min()
+        .or(live_free)
+    {
         Some(bytes) => bytes,
         None if engine.is_cuda() => {
             return Err(ModelError::Execution(
@@ -3930,5 +3935,34 @@ mod tests {
         let u_6_cap =
             compute_monotonic_usable_vram(true, ws, 24 * 1024 * MIB, Some(6 * 1024 * MIB));
         assert!(u_6_cap < 6 * 1024 * MIB && u_6_cap >= 5 * 1024 * MIB);
+    }
+
+    #[test]
+    fn build_real_budget_takes_strictest_positive_bound() {
+        const MIB: u64 = 1024 * 1024;
+        let run = |ctx_grant: Option<u64>, engine_budget: u64, cap: Option<u64>| -> u64 {
+            let engine =
+                strassen::Engine::cpu_with_vram_budget(strassen::SmArch::Sm89, engine_budget);
+            let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&engine));
+            if let Some(g) = ctx_grant {
+                harness
+                    .weights
+                    .insert_resource(VRAM_BUDGET_BYTES_RESOURCE_KEY, Arc::new(g));
+            }
+            let ctx = harness.ctx().unwrap();
+            build_real_budget(&ctx, &engine, cap, 1)
+                .unwrap()
+                .usable_vram_bytes
+        };
+
+        // Strictest positive bound wins in BOTH orderings.
+        assert_eq!(run(Some(256 * MIB), 128 * MIB, None), 128 * MIB);
+        assert_eq!(run(Some(128 * MIB), 256 * MIB, None), 128 * MIB);
+        // Zero values are treated as unset, never collapsing budget to 0.
+        assert_eq!(run(Some(0), 192 * MIB, None), 192 * MIB);
+        assert_eq!(run(Some(192 * MIB), 0, None), 192 * MIB);
+        // Both unset falls back to vram_cap_bytes or CPU default.
+        assert_eq!(run(None, 0, Some(96 * MIB)), 96 * MIB);
+        assert_eq!(run(None, 0, None), CPU_TEST_DEFAULT_BUDGET_BYTES);
     }
 }

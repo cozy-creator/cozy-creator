@@ -170,3 +170,53 @@ fn rebind_invalidates_staged_offsets_but_reuses_the_ring() {
     assert_eq!(data, &(-3.0_f32).to_le_bytes());
     assert_eq!(backend.cpu_staged[&slot.slot].storage.as_ptr(), storage);
 }
+
+#[test]
+fn unstaged_bound_weight_slot_fails_loudly_even_when_pinned() {
+    let mut pinned = PinnedWeightCache::new();
+    let weight = WeightRef::new("model", "layer.weight", 4, WeightEncoding::F32);
+    let bias = WeightRef::new("model", "layer.bias", 4, WeightEncoding::F32);
+    pinned.insert(
+        weight.scoped_cache_key(),
+        2.0_f32.to_le_bytes().to_vec(),
+        4,
+    );
+    pinned.insert(bias.scoped_cache_key(), 0.5_f32.to_le_bytes().to_vec(), 4);
+
+    let mut staged = BTreeMap::new();
+    let missing_slot = SlotRef {
+        slot: SlotId(0),
+        generation: 1,
+    };
+
+    // Unstaged bound slot MUST fail with ExecError::Backend even when `pinned` contains the key.
+    let err = resolve_cpu_weight_slice(&pinned, &staged, &weight, Some(missing_slot))
+        .expect_err("unstaged bound weight_slot must fail loudly instead of falling back to pinned");
+    assert!(
+        matches!(err, ExecError::Backend { ref detail, .. } if detail.contains("was never staged")),
+        "expected unstaged slot Backend error, got: {err:?}"
+    );
+
+    // Once the bound slot IS staged at the matching generation, staged weights resolve from the
+    // slot while `#5342` companion non-staged weights (e.g. a pinned bias) still resolve from
+    // `pinned`.
+    let mut offsets = BTreeMap::new();
+    offsets.insert(weight.scoped_cache_key(), (0usize, 4usize));
+    staged.insert(
+        missing_slot.slot,
+        CpuStagedSlot {
+            generation: missing_slot.generation,
+            capacity_bytes: 4,
+            storage: 9.0_f32.to_le_bytes().to_vec(),
+            offsets,
+        },
+    );
+    assert_eq!(
+        resolve_cpu_weight_slice(&pinned, &staged, &weight, Some(missing_slot)).unwrap(),
+        &9.0_f32.to_le_bytes()
+    );
+    assert_eq!(
+        resolve_cpu_weight_slice(&pinned, &staged, &bias, Some(missing_slot)).unwrap(),
+        &0.5_f32.to_le_bytes()
+    );
+}
