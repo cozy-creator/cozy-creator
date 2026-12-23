@@ -37,7 +37,7 @@ use crate::exec::kernels::{
     ExecTarget, KernelChoice, PlanError, resolve_workspaces, select_kernels_for_graph,
 };
 use crate::exec::schedule_opt::{
-    ScheduleOptPlan, SegmentOptEntry, plan_schedule_opt_range_for_mode,
+    ScheduleAnalysis, ScheduleOptPlan, SegmentOptEntry, plan_analyzed_range,
     required_quant_act_scratch_bytes,
 };
 use crate::exec::ulysses::{UlyssesGraphPlan, plan_graph_ulysses};
@@ -1960,14 +1960,14 @@ fn build_compiled_plan(
     //    verified `CompiledPlan` equals the executed program.
     let mut segment_opts = Vec::new();
     if arena.target != ExecTarget::CpuRef && tiles.is_none() {
+        let analysis = ScheduleAnalysis::new(graph, &schedule);
         for seg in partition_schedule_slice_into_segments(graph, &schedule, &arena.kernel_choices) {
             if let ScheduleSegment::ComputeRun {
                 start_op, end_op, ..
             } = seg
             {
-                let opt = plan_schedule_opt_range_for_mode(
-                    graph,
-                    &schedule,
+                let opt = plan_analyzed_range(
+                    &analysis,
                     mode,
                     start_op,
                     end_op,
