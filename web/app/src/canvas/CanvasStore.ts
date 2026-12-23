@@ -3089,10 +3089,25 @@ export class CanvasStore {
   }
 
   /** Asks chat `name`'s `turn` again, where it was asked. */
-  askAgain(name: string, turn: Turn, words = turn.asked?.text) {
+  async askAgain(name: string, turn: Turn, words?: string) {
+    const said = words ?? (turn.asked?.cut ? await this.wordsOf(name, turn) : turn.asked?.text)
     const rec = this.get(name)
-    if (!rec || words === undefined) return
-    this.ask(name, words, turnsOf(rec).find((held) => held.id === turn.after), turn)
+    if (!rec || said === undefined) return
+    this.ask(name, said, turnsOf(rec).find((held) => held.id === turn.after), turn)
+  }
+
+  /** All of what `turn` asked: a read of the project holds only how a long question begins. */
+  async wordsOf(name: string, turn: Turn): Promise<string | undefined> {
+    const field = this.chatOf(name)?.field
+    if (!turn.asked?.cut || !field || !this.projectId) return turn.asked?.text
+    try {
+      const { versions } = await this.client.asset(this.projectId, this.servedName(name))
+      const fields = versions.find((version) => version.number === turn.number)?.fields as Record<string, unknown> | null | undefined
+      if (typeof fields?.[field] === "string") return fields[field]
+      this.note("That question isn't kept any more")
+    } catch (error) {
+      this.note("Couldn't read the whole question", error)
+    }
   }
 
   /** Stops `turn` being answered. What it said stays; with nothing said yet, its question does. */

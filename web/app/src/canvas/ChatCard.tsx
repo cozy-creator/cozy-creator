@@ -98,6 +98,7 @@ function Asked({ name, asked }: { name: string; asked: Question }) {
       ) : null}
       <p>
         {withMentions(asked.text).map((part, at) => (part.mention ? <span key={at} className="chip">{chipWords(part.text.slice(1, -1), toolFields)}</span> : part.text))}
+        {asked.cut && "…"}
       </p>
     </div>
   )
@@ -183,7 +184,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
     atEnd.current = true
     const instead = turns.find((turn) => turn.id === editing?.turn)
     compose(editing?.typed ?? "")
-    if (instead) store.askAgain(name, instead, typed)
+    if (instead) void store.askAgain(name, instead, typed)
     else store.ask(name, typed, last && !answered(last) ? turns.find((turn) => turn.id === last.after) : last)
     focusComposer()
   }
@@ -191,9 +192,11 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
     if (editing) compose(editing.typed)
     store.patchUi(name, { chat: { sent: chat?.sent, ...change } })
   }
-  const edit = (turn: Turn) => {
+  const edit = async (turn: Turn) => {
+    const words = turn.asked?.cut ? await store.wordsOf(name, turn) : turn.asked?.text
+    if (words === undefined) return
     store.patchUi(name, { chat: { ...chat, editing: { turn: turn.id, typed: editing?.typed ?? typed } } })
-    compose(turn.asked!.text)
+    compose(words)
     focusComposer()
   }
   const leaveEdit = () => {
@@ -272,11 +275,11 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
                   {turn.answer && <CopyButton text={turn.answer} title="Copy answer" />}
                   {turn.asked && (
                     <>
-                      <button type="button" className="iconb" aria-label="Edit question" title="Edit question" disabled={Boolean(live)} onClick={() => edit(turn)}><Icon name="edit" /></button>
+                      <button type="button" className="iconb" aria-label="Edit question" title="Edit question" disabled={Boolean(live)} onClick={() => void edit(turn)}><Icon name="edit" /></button>
                       <button type="button" className="iconb" aria-label="Answer again" title="Answer again" disabled={Boolean(live)} onClick={() => {
                         if (editing) leaveEdit()
                         atEnd.current = true
-                        store.askAgain(name, turn)
+                        void store.askAgain(name, turn)
                       }}><Icon name="redo" /></button>
                     </>
                   )}
