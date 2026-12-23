@@ -1,6 +1,8 @@
-//! Staged image resolution and stable prompt/reference ordering.
+//! Staged media resolution, video request validation helpers, and stable prompt/reference ordering.
 use cozy_plugin_spec::{MediaKind, PromptInput, StagedMedia};
 use std::path::Path;
+use strassen::SmArch;
+use strassen::adapter::{AttentionBackend, AttentionPolicy, InferenceProfile, ModelWorkload};
 
 use crate::{ModelError, Result};
 
@@ -260,6 +262,108 @@ pub fn shift_angle_ref_labels(prompt: &str, extra_refs: usize) -> String {
     out
 }
 
+/// Parse an optional `[width, height]` integer canvas override pair, refusing non-positive or
+/// non-2-element arrays.
+pub fn parse_positive_canvas_pair(canvas: &[i64]) -> Result<Option<(u32, u32)>> {
+    if canvas.is_empty() {
+        return Ok(None);
+    }
+    if canvas.len() != 2 || canvas[0] <= 0 || canvas[1] <= 0 {
+        return Err(ModelError::InvalidInput(format!(
+            "`canvas` must be `[width, height]` with positive integers, got {canvas:?}"
+        )));
+    }
+    let w = u32::try_from(canvas[0])
+        .map_err(|_| ModelError::InvalidInput(format!("`canvas` width {} out of range", canvas[0])))?;
+    let h = u32::try_from(canvas[1])
+        .map_err(|_| ModelError::InvalidInput(format!("`canvas` height {} out of range", canvas[1])))?;
+    Ok(Some((w, h)))
+}
+
+/// Map standard Cozy quality preset strings (`full` / `standard` / `draft`) to [`InferenceProfile`].
+pub fn parse_quality_profile(model: &str, quality: &str) -> Result<InferenceProfile> {
+    match quality.trim().to_ascii_lowercase().as_str() {
+        "" | "standard" => Ok(InferenceProfile::Fast),
+        "full" => Ok(InferenceProfile::Quality),
+        "draft" => Ok(InferenceProfile::Aggressive),
+        other => Err(ModelError::InvalidInput(format!(
+            "{model} `quality` must be full|standard|draft, got {other:?}"
+        ))),
+    }
+}
+
+/// Validate a finite half-open time range `[start_s, end_s)` with `0 <= start_s < end_s`.
+pub fn validate_time_range(label: &str, start_s: f64, end_s: f64) -> Result<()> {
+    if !start_s.is_finite() || !end_s.is_finite() || start_s < 0.0 || end_s <= start_s {
+        return Err(ModelError::InvalidInput(format!(
+            "`{label}` bounds [{start_s}, {end_s}] must be finite with 0 <= start_s < end_s"
+        )));
+    }
+    Ok(())
+}
+
+/// Resolve an [`AttentionPolicy`] from `(workload, profile, arch)` and apply an optional explicit
+/// backend override validated against `arch`.
+pub fn resolve_attention_policy_with_override(
+    workload: ModelWorkload,
+    profile: InferenceProfile,
+    arch: SmArch,
+    override_backend: Option<AttentionBackend>,
+) -> strassen::Result<AttentionPolicy> {
+    let base = AttentionPolicy::from_table(workload, profile, arch);
+    match override_backend {
+        Some(backend) => base.with_validated_backend(backend, arch),
+        None => Ok(base),
+    }
+}
+
+/// Declarative per-modality and total reference limits for multimodal video/image models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MultimodalRefLimits {
+    pub max_images: usize,
+    pub max_videos: usize,
+    pub max_audios: usize,
+    pub max_total: usize,
+    pub require_visual_with_audio: bool,
+}
+
+impl MultimodalRefLimits {
+    /// Validate `(images, videos, audios)` reference counts against these limits.
+    pub fn validate(&self, model: &str, images: usize, videos: usize, audios: usize) -> Result<()> {
+        let total = images + videos + audios;
+        if images > self.max_images {
+            return Err(ModelError::InvalidInput(format!(
+                "{model} accepts at most {} image references, got {images}",
+                self.max_images
+            )));
+        }
+        if videos > self.max_videos {
+            return Err(ModelError::InvalidInput(format!(
+                "{model} accepts at most {} video references, got {videos}",
+                self.max_videos
+            )));
+        }
+        if audios > self.max_audios {
+            return Err(ModelError::InvalidInput(format!(
+                "{model} accepts at most {} audio references, got {audios}",
+                self.max_audios
+            )));
+        }
+        if !(1..=self.max_total).contains(&total) {
+            return Err(ModelError::InvalidInput(format!(
+                "{model} needs 1..={} references, got {total}",
+                self.max_total
+            )));
+        }
+        if self.require_visual_with_audio && audios == total {
+            return Err(ModelError::InvalidInput(format!(
+                "audio-only {model} requests are refused: an audio reference must be paired with at least one image or video reference"
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -310,5 +414,34 @@ mod tests {
             staged_media_digest(&media),
             format!("sha256:{}", tensorfs::sha256::hex_digest(&png))
         );
+    }
+
+    #[test]
+    fn video_request_validation_helpers() {
+        assert_eq!(parse_positive_canvas_pair(&[]).unwrap(), None);
+        assert_eq!(parse_positive_canvas_pair(&[1344, 768]).unwrap(), Some((1344, 768)));
+        assert!(parse_positive_canvas_pair(&[0, 768]).is_err());
+        assert!(parse_positive_canvas_pair(&[1344]).is_err());
+
+        assert_eq!(parse_quality_profile("h3", "").unwrap(), InferenceProfile::Fast);
+        assert_eq!(parse_quality_profile("h3", "full").unwrap(), InferenceProfile::Quality);
+        assert_eq!(parse_quality_profile("h3", "draft").unwrap(), InferenceProfile::Aggressive);
+        assert!(parse_quality_profile("h3", "ultra").is_err());
+
+        assert!(validate_time_range("retake", 1.0, 5.0).is_ok());
+        assert!(validate_time_range("retake", 5.0, 5.0).is_err());
+        assert!(validate_time_range("retake", -0.5, 2.0).is_err());
+
+        let lim = MultimodalRefLimits {
+            max_images: 9,
+            max_videos: 3,
+            max_audios: 3,
+            max_total: 12,
+            require_visual_with_audio: true,
+        };
+        assert!(lim.validate("H3", 1, 0, 1).is_ok());
+        assert!(lim.validate("H3", 0, 0, 1).is_err());
+        assert!(lim.validate("H3", 0, 0, 0).is_err());
+        assert!(lim.validate("H3", 10, 0, 0).is_err());
     }
 }
