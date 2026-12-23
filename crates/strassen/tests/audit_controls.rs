@@ -55,7 +55,12 @@ fn cpu_session() -> AuthorSession {
         block_compute_ms_hint: 0.1,
     };
     let spec = RequestSpec::new(1, OperationId::new("audit", "control"), budget);
-    AuthorSession::new(Engine::cpu(SmArch::Sm120), spec)
+    let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), spec);
+    // Give cache tests fixed credit even on hosts whose global memory budget is zero.
+    session
+        .backend_mut()
+        .set_host_ram_tier_budget(varena::PinnedHostBudget::with_limit(1 << 20));
+    session
 }
 
 fn make_f32_tensor<'r>(req: &mut Request<'r>, shape: Vec<usize>, vals: &[f32]) -> Tensor<'r> {
@@ -1537,4 +1542,43 @@ fn int8_convrot_dora_strength_blending_matches_formula() {
         bake_int8_convrot_weight_bytes(&full_set, "proj", &base_packed, n, k, None, None).unwrap();
     assert_ne!(baked05, base_packed);
     assert_ne!(baked05, baked10);
+}
+
+#[test]
+fn reusable_snapshot_checks_unique_payload_and_host_credit_before_copy() {
+    // The consumer never requests readback. Every byte below is an optional cache transfer.
+    for (entries, limit, credit, expected) in [
+        (0, 8, 8, 0),
+        (1, 7, 8, 0),
+        (1, 8, 7, 0),
+        (1, 8, 8, 8),
+        (1, 9, 9, 8),
+    ] {
+        let mut session = cpu_session();
+        session.set_reusable_cache_limits(entries, limit);
+        let budget = varena::PinnedHostBudget::with_limit(credit);
+        session
+            .backend_mut()
+            .set_host_ram_tier_budget(Arc::clone(&budget));
+        let mut host = SessionRequestHost::new(&mut session);
+        with_request(&mut host, |req| {
+            let x = make_f32_tensor(req, vec![1], &[2.0]);
+            let ys = ready(req.reusable().compute_many(&x, |ops, v| {
+                let y = ops.scale(v, 2.0)?;
+                Ok(vec![y, ops.scale(v, 3.0)?, y])
+            }))
+            .unwrap();
+            assert_eq!(ys.len(), 3);
+        });
+        drop(host);
+        assert_eq!(
+            session.stats().device_to_host_output_bytes_last_run, expected as u64,
+            "entries={entries}, limit={limit}, credit={credit}"
+        );
+        assert_eq!(session.reusable_cache_bytes(), expected);
+        assert_eq!(budget.used_bytes(), expected);
+        assert_eq!(session.tensor_store().live_tensor_count(), 0);
+        session.clear_reusable_cache();
+        assert_eq!(budget.used_bytes(), 0);
+    }
 }

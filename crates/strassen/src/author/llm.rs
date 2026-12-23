@@ -2733,17 +2733,11 @@ impl LlmPrefixCache {
         if trimmed.is_empty() {
             return (0, Vec::new());
         }
-        let prefix = format!("project:{trimmed}:");
         let mut to_release = Vec::new();
         let mut kept = Vec::with_capacity(self.entries.len());
         let mut removed = 0usize;
         for entry in self.entries.drain(..) {
-            let matches = entry.authority_scope.as_deref().is_some_and(|scope| {
-                scope == trimmed
-                    || scope == format!("project:{trimmed}")
-                    || scope.starts_with(&prefix)
-            });
-            if matches {
+            if super::session::matches_project(entry.authority_scope.as_deref(), trimmed) {
                 removed += 1;
                 Self::entry_release_ids(entry, &mut to_release);
             } else {
@@ -5613,6 +5607,7 @@ where
     let weight_ctx = host.reusable_weight_context();
     let cache_fp = encode_text_cache_fingerprint(&cond_digest);
     let cache_key = ReusableResultKey {
+        authority_scope: host.authority_scope().map(str::to_owned),
         graph_fingerprint: cache_fp,
         input_lineage_digests: vec![cond_digest],
         weight_source_id: weight_ctx.0,

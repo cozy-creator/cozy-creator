@@ -471,6 +471,11 @@ impl DeviceTensorStore {
         }
     }
 
+    /// A reusable snapshot is independent of any host-tier source or DMA staging buffer.
+    pub(crate) fn reserve_snapshot(&self, bytes: usize) -> Option<varena::PinnedHostReservation> {
+        self.host_ram_budget.try_reserve_live(bytes)
+    }
+
     pub(crate) fn set_host_ram_budget(&mut self, budget: Arc<varena::PinnedHostBudget>) {
         self.host_ram_budget = budget;
     }

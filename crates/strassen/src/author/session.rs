@@ -353,6 +353,7 @@ pub const DEFAULT_LLM_PREFIX_CACHE_MAX_ENTRIES: usize = 32;
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ReusableResultKey {
+    pub(crate) authority_scope: Option<String>,
     pub(crate) graph_fingerprint: GraphFingerprint,
     pub(crate) input_lineage_digests: Vec<[u8; 32]>,
     pub(crate) weight_source_id: u64,
@@ -363,17 +364,10 @@ pub struct ReusableResultKey {
 /// Bounded host-backed snapshot of `.reusable()` outputs preserving multi-output aliasing (`[y, y]`).
 #[derive(Debug, Clone)]
 pub(crate) struct ReusableCachedOutputs {
+    // Keep the charge until the last borrower of these bytes has dropped.
+    pub(crate) charge: Arc<varena::PinnedHostReservation>,
     pub(crate) unique_outputs: Vec<(TensorDesc, Arc<Vec<u8>>)>,
     pub(crate) output_alias_indices: Vec<usize>,
-}
-
-impl ReusableCachedOutputs {
-    fn total_bytes(&self) -> usize {
-        self.unique_outputs
-            .iter()
-            .map(|(_, b)| b.len())
-            .fold(0usize, usize::saturating_add)
-    }
 }
 
 struct BoundedReusableCache {
@@ -383,6 +377,17 @@ struct BoundedReusableCache {
     access_seq: u64,
     entries: HashMap<ReusableResultKey, (ReusableCachedOutputs, usize, u64)>,
     lru: BTreeMap<u64, ReusableResultKey>,
+}
+
+pub(super) fn matches_project(scope: Option<&str>, project: &str) -> bool {
+    let project = project.trim();
+    !project.is_empty()
+        && scope.is_some_and(|s| {
+            s == project
+                || s.strip_prefix("project:")
+                    .and_then(|name| name.strip_prefix(project))
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+        })
 }
 
 impl BoundedReusableCache {
@@ -444,14 +449,18 @@ impl BoundedReusableCache {
         Some(entry.0.clone())
     }
 
+    fn admits(&self, bytes: usize) -> bool {
+        self.max_entries != 0 && self.max_bytes != 0 && bytes <= self.max_bytes
+    }
+
     fn insert(&mut self, key: ReusableResultKey, val: ReusableCachedOutputs) {
-        let bytes = val.total_bytes();
-        if self.max_entries == 0 || self.max_bytes == 0 || bytes > self.max_bytes {
+        let bytes = val.charge.bytes();
+        if !self.admits(bytes) {
             return;
         }
         self.remove_key(&key);
         while self.entries.len() >= self.max_entries
-            || self.current_bytes.saturating_add(bytes) > self.max_bytes
+            || self.current_bytes > self.max_bytes - bytes
         {
             if !self.evict_oldest() {
                 break;
@@ -692,13 +701,26 @@ impl AuthorSession {
         }
     }
 
+    pub(crate) fn reserve_reusable_result(
+        &self,
+        bytes: usize,
+    ) -> Option<varena::PinnedHostReservation> {
+        // A full LRU can still replace an entry. Do not evict anything until all reads succeed.
+        if !self.reusable_cache.admits(bytes) {
+            return None;
+        }
+        self.tensor_store().reserve_snapshot(bytes)
+    }
+
     pub(crate) fn insert_reusable_result(
         &mut self,
         key: ReusableResultKey,
         outputs: ReusableCachedOutputs,
     ) {
-        self.sync_store_if_mutated();
-        self.reusable_cache.insert(key, outputs);
+        let current = self.reusable_weight_context();
+        if current == (key.weight_source_id, key.weight_revision, key.adapter_digest) {
+            self.reusable_cache.insert(key, outputs);
+        }
     }
 
     pub(crate) fn lookup_recorded_lm_graph(
@@ -823,6 +845,17 @@ impl AuthorSession {
     /// `"project:<project>:..."`), releasing their retained device tensors immediately while
     /// leaving all other projects' cached prefixes untouched.
     pub fn forget_llm_prefix_scope(&mut self, project: &str) -> usize {
+        // Revoke the same authority in both caches. Preserve the public prefix count.
+        let revoked: Vec<_> = self
+            .reusable_cache
+            .entries
+            .keys()
+            .filter(|key| matches_project(key.authority_scope.as_deref(), project))
+            .cloned()
+            .collect();
+        for key in revoked {
+            self.reusable_cache.remove_key(&key);
+        }
         let (removed, evicted) = self.llm_prefix_cache.forget_scope(project);
         for dev in evicted {
             let _ = self.backend.release_tensor(&dev);
