@@ -730,7 +730,6 @@ pub struct QuantizePlanSpec {
 pub struct RecipeSpec {
     pub name: &'static str,
     pub lane: &'static str,
-    pub module: &'static str,
     pub export: &'static str,
     pub fingerprint: &'static str,
     pub calibrate: Option<&'static str>,
@@ -1760,7 +1759,6 @@ fn emit_recipe_json(recipe: &RecipeSpec) -> Value {
     let mut m = Map::new();
     m.insert("name".into(), Value::String(recipe.name.to_owned()));
     m.insert("lane".into(), Value::String(recipe.lane.to_owned()));
-    m.insert("module".into(), Value::String(recipe.module.to_owned()));
     m.insert("export".into(), Value::String(recipe.export.to_owned()));
     m.insert(
         "fingerprint".into(),

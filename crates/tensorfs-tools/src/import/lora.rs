@@ -42,37 +42,7 @@ const DIFFUSERS_CONFIG: &str = "lora_adapter_metadata";
 /// table maps them onto a model's modules.
 const KOHYA: [&str; 2] = ["lora_unet_", "lora_te"];
 
-/// A LoRA key in PEFT's spelling, or `None` for a key that is no LoRA factor, alpha or DoRA
-/// magnitude: kohya's `<m>.lora_down[.weight]` and `.lora_up[.weight]` are `<m>.lora_A.weight` and
-/// `.lora_B.weight`, its `dora_scale` `<m>.lora_magnitude_vector`, PEFT's adapter name goes
-/// (`<m>.lora_A.default.weight`), and so does `base_model.model.`.
-pub(crate) fn peft_key(key: &str) -> Option<String> {
-    peft_parts(key).map(|(module, suffix, _)| format!("{module}{suffix}"))
-}
-
-/// The module, canonical suffix and any explicit adapter name. Keep the name until
-/// normalization has verified that one projection's factors belong together.
-fn peft_parts(key: &str) -> Option<(&str, &'static str, Option<&str>)> {
-    let key = key.strip_prefix(PEFT_PREFIX).unwrap_or(key);
-    if let Some(m) = key.strip_suffix(ALPHA) {
-        return Some((m, ALPHA, None));
-    }
-    let weight = key.strip_suffix(".weight");
-    let named = weight.and_then(|k| k.rsplit_once('.')).filter(|(_, name)| !name.is_empty());
-    for (from, to) in [
-        (MAGNITUDE, MAGNITUDE), (".dora_scale", MAGNITUDE),
-        (".lora_down", A), (".lora_up", B), (".lora_A", A), (".lora_B", B),
-    ] {
-        let bare = if to == MAGNITUDE { key } else { weight.unwrap_or(key) };
-        if let Some(m) = bare.strip_suffix(from) {
-            return Some((m, to, None));
-        }
-        if let Some((m, name)) = named.and_then(|(stem, name)| stem.strip_suffix(from).map(|m| (m, name))) {
-            return Some((m, to, Some(name)));
-        }
-    }
-    None
-}
+pub(crate) use crate::family::{peft_key, peft_parts, saved, within};
 
 /// LyCORIS's adapters other than LoRA, by their factors' leaf names, and what they are called.
 const LYCORIS: [(&str, &str); 4] = [("lokr_", "LoKr"), ("hada_", "LoHa"), ("oft_", "OFT"), ("diff", "full-difference")];
@@ -101,18 +71,6 @@ pub(crate) fn unusable(group: &Group) -> Option<String> {
          modules, and none knows these"
             .to_owned()
     })
-}
-
-/// Whether `key` lies in module `name`: its path, or its last segments (as PEFT matches `modules_to_save`).
-pub(crate) fn within(key: &str, name: &str) -> bool {
-    !name.is_empty()
-        && (key.match_indices(name)).any(|(at, _)| (at == 0 || key[..at].ends_with('.')) && key[at + name.len()..].starts_with('.'))
-}
-
-/// Whether `key` lies in a whole module `config`'s `modules_to_save` names, which the adapter carries.
-pub(crate) fn saved(key: &str, config: &Config) -> bool {
-    let names = config.get(SAVED).and_then(Json::as_array).into_iter().flatten();
-    names.filter_map(Json::as_str).any(|name| within(key, name))
 }
 
 /// Ordinary tensors explicitly named by PEFT's modules_to_save belong to this adapter.

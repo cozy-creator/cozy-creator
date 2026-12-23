@@ -269,7 +269,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "int8",
         lane: "int8",
-        module: "hunyuan_image_3.quantize",
         export: "INT8",
         fingerprint: "sha256:9f0d0f8772e927848304964f3348e48c550c1fd952b97e29a8d8e6292f4a1c01",
         calibrate: None,
@@ -293,7 +292,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "nvfp4",
         lane: "nvfp4",
-        module: "hunyuan_image_3.quantize",
         export: "NVFP4",
         fingerprint: "sha256:4a90d6e095a93e6126c16465cf487779f59d7023c42a3db9d51b2c7c8949e902",
         calibrate: None,
@@ -319,7 +317,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "w4a8",
         lane: "w4a8",
-        module: "hunyuan_image_3.quantize",
         export: "W4A8",
         fingerprint: "sha256:88f4c17a65c1b299272b85f2b67c5c75a8a730b65c38b0a1a5f42228430b8303",
         calibrate: None,

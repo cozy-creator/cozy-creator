@@ -2,7 +2,7 @@
 
 use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, EstimateSpec, ModelInputs, ModelSpec, NativeMentionStyle, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
 
-use crate::shared::{EditFrame, IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QuantizeInput};
+use crate::shared::{EditFrame, GGML_DEFAULT_EXCLUDES, IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QuantizeInput};
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate", summary = "Qwen-Image-2.1, the 40-step base model.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead.", "transparent" => "The `transparent` toggle has been removed; use `_/birefnet/remove_background` for transparent cutouts."))]
@@ -554,7 +554,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "int8",
         lane: "int8",
-        module: "qwen_image_2.quantize",
         export: "INT8",
         fingerprint: "sha256:d589f0eec53010fbf2be21dc31482a181c04386d203aeeb5f4fef314e589b0d4",
         calibrate: None,
@@ -568,7 +567,7 @@ const RECIPES: &[RecipeSpec] = &[
             encoding: "int8.convrot",
             components: &["transformer", "text_encoder"],
             include: &["transformer.transformer_blocks.*.attn.to_[qkv].weight", "transformer.transformer_blocks.*.attn.to_out.0.weight", "transformer.transformer_blocks.*.img_mlp.*.weight", "text_encoder.model.language_model.layers.*.self_attn.[qkvo]_proj.weight", "text_encoder.model.language_model.layers.*.mlp.*_proj.weight"],
-            exclude: &["*visual.*", "*vision_tower.*", "*vision_model.*", "*multi_modal_projector.*", "*mm_projector.*", "*embed_vision.*", "*embed_audio.*", "*mlp.gate.weight", "*shared_expert_gate.weight", "*block_sparse_moe.gate.weight"],
+            exclude: GGML_DEFAULT_EXCLUDES,
             encodings: &[
                 ("text_encoder.*", "ggml.q8_0"),
             ],
@@ -579,7 +578,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "svdq_nvfp4",
         lane: "svdq-nvfp4",
-        module: "qwen_image_2.quantize",
         export: "SVDQ_NVFP4",
         fingerprint: "",
         calibrate: Some("qwen_image_2.quantize:calibrate"),
@@ -593,7 +591,7 @@ const RECIPES: &[RecipeSpec] = &[
             encoding: "int8.convrot",
             components: &["transformer", "text_encoder"],
             include: &["transformer.transformer_blocks.*.attn.to_[qkv].weight", "transformer.transformer_blocks.*.attn.to_out.0.weight", "transformer.transformer_blocks.*.img_mlp.*.weight", "text_encoder.model.language_model.layers.*.self_attn.[qkvo]_proj.weight", "text_encoder.model.language_model.layers.*.mlp.*_proj.weight"],
-            exclude: &["*visual.*", "*vision_tower.*", "*vision_model.*", "*multi_modal_projector.*", "*mm_projector.*", "*embed_vision.*", "*embed_audio.*", "*mlp.gate.weight", "*shared_expert_gate.weight", "*block_sparse_moe.gate.weight"],
+            exclude: GGML_DEFAULT_EXCLUDES,
             encodings: &[
                 ("text_encoder.*", "ggml.q8_0"),
                 ("transformer.*", "svdq.nvfp4"),
@@ -605,7 +603,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "w4a8",
         lane: "w4a8",
-        module: "qwen_image_2.quantize",
         export: "W4A8",
         fingerprint: "sha256:a7cd0d09bc38560b3c7d8dfc53ccb8fc7f3eeb5657b67145dd646d62aa69f62c",
         calibrate: None,
@@ -619,7 +616,7 @@ const RECIPES: &[RecipeSpec] = &[
             encoding: "int8.convrot",
             components: &["transformer", "text_encoder"],
             include: &["transformer.transformer_blocks.*.attn.to_[qkv].weight", "transformer.transformer_blocks.*.attn.to_out.0.weight", "transformer.transformer_blocks.*.img_mlp.*.weight", "text_encoder.model.language_model.layers.*.self_attn.[qkvo]_proj.weight", "text_encoder.model.language_model.layers.*.mlp.*_proj.weight"],
-            exclude: &["*visual.*", "*vision_tower.*", "*vision_model.*", "*multi_modal_projector.*", "*mm_projector.*", "*embed_vision.*", "*embed_audio.*", "*mlp.gate.weight", "*shared_expert_gate.weight", "*block_sparse_moe.gate.weight"],
+            exclude: GGML_DEFAULT_EXCLUDES,
             encodings: &[
                 ("text_encoder.*", "ggml.q8_0"),
                 ("transformer.*", "w4a8.convrot"),
