@@ -979,6 +979,13 @@ pub(crate) mod mock {
             }
         }
 
+        pub(crate) fn complete_all_pending_events(&self) {
+            let mut st = self.state.lock().unwrap();
+            for complete in st.events.values_mut() {
+                *complete = true;
+            }
+        }
+
         pub(crate) fn set_fail_next_record_event(&self, err: Option<Error>) {
             self.state.lock().unwrap().fail_next_record_event = err;
         }

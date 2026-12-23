@@ -1181,11 +1181,17 @@ impl AuthorSession {
         }
     }
 
-    pub fn clear_llm_prefix_cache(&mut self) {
+    fn clear_llm_prefix_cache_reporting(&mut self) -> bool {
+        let had_entries = !self.llm_prefix_cache.is_empty();
         let evicted = self.llm_prefix_cache.drain_all();
         for dev in evicted {
             let _ = self.backend.release_tensor(&dev);
         }
+        had_entries
+    }
+
+    pub fn clear_llm_prefix_cache(&mut self) {
+        let _ = self.clear_llm_prefix_cache_reporting();
     }
 
     /// Evict every cached LLM prefix entry belonging to `project` (exact scope match or
@@ -1468,6 +1474,49 @@ impl AuthorSession {
         self.clear_reusable_cache();
         self.tier_floors.clear();
         self.backend.drain_and_release_ephemeral();
+    }
+
+    /// Retire idle execution storage up to `target` bytes:
+    /// - For `target == usize::MAX`, performs a full [`Self::drain_ephemeral`].
+    /// - For finite `target > 0`, trims backend scratch first, clears `llm_prefix_cache` if
+    ///   `target` remains unsatisfied, evicts cold pinned weights only for the remaining
+    ///   shortfall, and clears `tier_floors` whenever prefixes or pinned weights evict.
+    ///
+    /// Only the GPU memory manager (`varena`) can credit physical slabs once retirement fences
+    /// have completed.
+    pub fn reclaim_idle_storage(&mut self, target: usize) {
+        if target == 0 {
+            return;
+        }
+        if target == usize::MAX {
+            self.drain_ephemeral();
+            return;
+        }
+        let scratch_before = self.backend.idle_scratch_bytes();
+        self.backend.reclaim_idle_scratch(target);
+        let scratch_retired = scratch_before.saturating_sub(self.backend.idle_scratch_bytes());
+        let mut remaining = target.saturating_sub(scratch_retired);
+
+        let mut prefixes_evicted = false;
+        if remaining > 0 {
+            let tensors_before = self.tensor_store().resident_tensor_bytes() as usize;
+            let had_prefixes = self.clear_llm_prefix_cache_reporting();
+            let tensors_retired = tensors_before
+                .saturating_sub(self.tensor_store().resident_tensor_bytes() as usize);
+            prefixes_evicted = had_prefixes || tensors_retired > 0;
+            remaining = remaining.saturating_sub(tensors_retired);
+        }
+
+        let mut pinned_evicted = false;
+        if remaining > 0 {
+            let pinned_before = self.backend.resident_pinned_bytes();
+            self.backend.reclaim_idle_storage(remaining);
+            pinned_evicted = self.backend.resident_pinned_bytes() < pinned_before;
+        }
+
+        if prefixes_evicted || pinned_evicted {
+            self.tier_floors.clear();
+        }
     }
 
     /// Drain in-flight work and release ephemeral arena/staging buffers while keeping shared

@@ -14,7 +14,8 @@ use crate::error::{Error, Result};
 use crate::hooks::{FnReclaimHook, HookPriority, ReclaimHook};
 use crate::host_cache::{PinnedHostBudget, compute_host_cache_limit_bytes};
 use crate::manager::{
-    AdaptiveOp, ExternalVramKind, GpuMemoryManager, ReclaimRung, RegionId, WorkingScope,
+    AdaptiveOp, ExternalVramKind, GpuMemoryManager, ReclaimProtect, ReclaimRung, RegionId,
+    WorkingScope,
 };
 use crate::regime::{
     ExecutionRegime, FALLBACK_PHYSICAL_RESERVE_BYTES, MEASURED_BASELINE_SLACK_BYTES, RegimeInput,
@@ -4145,4 +4146,249 @@ fn persistent_small_alloc_prefers_partially_live_slab_over_idle_slab() {
     mgr.free_persistent(b2, 1).unwrap();
     assert_eq!(mgr.trim_fast().unwrap(), 2 * MIB);
     assert_eq!(backend.allocated_bytes(), 0);
+}
+
+#[test]
+fn warm_reclaim_checks_physical_progress_between_sessions() {
+    for (target, pending) in [(MIB, false), (3 * MIB, false), (MIB, true), (3 * MIB, true)] {
+        let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+        backend.set_events_start_pending(pending);
+        let ptr = mgr.alloc_persistent(2 * MIB, 1).unwrap();
+        let owner = Arc::clone(&mgr);
+        let _first = mgr.register_hook(Arc::new(FnReclaimHook::new(
+            "first",
+            HookPriority::WarmCache,
+            move |_| {
+                owner.free_persistent(ptr, 1).unwrap();
+                0 // Only the pool can confirm that this backing was released.
+            },
+        )));
+        let seen = Arc::new(AtomicUsize::new(0));
+        let request = Arc::clone(&seen);
+        let _second = mgr.register_hook(Arc::new(FnReclaimHook::new(
+            "second",
+            HookPriority::WarmCache,
+            move |bytes| {
+                request.store(bytes, Ordering::Relaxed);
+                0
+            },
+        )));
+        let report = mgr.reclaim(target).unwrap();
+        assert_eq!(seen.load(Ordering::Relaxed), target.saturating_sub(2 * MIB));
+        assert_eq!(report.reclaimed_bytes, 2 * MIB);
+        assert_eq!(backend.allocated_bytes(), 0);
+    }
+}
+
+#[test]
+fn idle_small_slot_cannot_satisfy_a_physical_deficit_by_itself() {
+    struct PartialOwner {
+        mgr: Arc<GpuMemoryManager>,
+        buffers: Mutex<Vec<u64>>,
+    }
+    impl ReclaimHook for PartialOwner {
+        fn name(&self) -> &str { "partial" }
+        fn priority(&self) -> HookPriority { HookPriority::WarmCache }
+        fn reclaimable_bytes(&self) -> usize { self.buffers.lock().unwrap().len() * MIB }
+        fn reclaim(&self, _: usize) -> usize {
+            if let Some(ptr) = self.buffers.lock().unwrap().pop() {
+                self.mgr.free_persistent(ptr, 1).unwrap();
+            }
+            0
+        }
+    }
+    for pending in [false, true] {
+        let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+        backend.set_events_start_pending(pending);
+        let live = mgr.alloc_persistent(MIB, 1).unwrap();
+        let slot = mgr.alloc_persistent(MIB, 1).unwrap();
+        let slab = mgr.alloc_persistent(2 * MIB, 1).unwrap();
+        let _guard = mgr.register_hook(Arc::new(PartialOwner {
+            mgr: Arc::clone(&mgr),
+            buffers: Mutex::new(vec![slab, slot]),
+        }));
+        let report = mgr.reclaim(MIB).unwrap();
+        assert_eq!(report.reclaimed_bytes, 2 * MIB);
+        assert_eq!(backend.allocated_bytes(), 2 * MIB);
+        mgr.free_persistent(live, 1).unwrap();
+    }
+}
+
+#[test]
+fn pending_small_slot_does_not_starve_large_pending_buffer_behind_it() {
+    let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+    backend.set_events_start_pending(true);
+
+    // One partially-live 2 MiB slab (1 MiB live + 1 MiB dropped first) followed by a 4 MiB large
+    // buffer dropped in the SAME WarmCache reclaim call, mirroring CudaExecState::trim_scratch.
+    let live = mgr.alloc_persistent(MIB, 1).unwrap();
+    let slot = mgr.alloc_persistent(MIB, 1).unwrap();
+    let large = mgr.alloc_persistent(4 * MIB, 1).unwrap();
+
+    // Unpinned WeightRegion with a pending consumer fence (skipped by Rung 2; only evicted in
+    // Rung 4 Step C if persistent fence sync fails to satisfy `target`).
+    let src = Arc::new(MockWeightSource::new(0x42));
+    let cold = mgr
+        .weight_region(2 * MIB, src, Some("cold-pending-region"), None)
+        .unwrap();
+    #[allow(unsafe_code)]
+    let pin = unsafe { cold.use_on(1) }.unwrap();
+    // Attach a pending consumer fence on stream 1 so Rung 2 skips `cold`, leaving it eligible
+    // ONLY in Rung 4 Step C if persistent fence sync fails to satisfy `target`.
+    #[allow(unsafe_code)]
+    let _ = unsafe { pin.try_into_fenced_region(&[1]) }.unwrap();
+
+    let owner = Arc::clone(&mgr);
+    let dropped = Arc::new(AtomicBool::new(false));
+    let dropped_flag = Arc::clone(&dropped);
+    let _first = mgr.register_hook(Arc::new(FnReclaimHook::new(
+        "first_mixed_scratch",
+        HookPriority::WarmCache,
+        move |_| {
+            if !dropped_flag.swap(true, Ordering::AcqRel) {
+                owner.free_persistent(slot, 1).unwrap();
+                owner.free_persistent(large, 1).unwrap();
+            }
+            0
+        },
+    )));
+
+    let second_calls = Arc::new(AtomicUsize::new(0));
+    let second_calls_hook = Arc::clone(&second_calls);
+    let _second = mgr.register_hook(Arc::new(FnReclaimHook::new(
+        "second_innocent_session",
+        HookPriority::WarmCache,
+        move |_| {
+            second_calls_hook.fetch_add(1, Ordering::AcqRel);
+            0
+        },
+    )));
+
+    let report = mgr.reclaim(MIB).unwrap();
+    assert!(
+        report.reclaimed_bytes >= 2 * MIB,
+        "large pending buffer behind partially-live small slot must be synced & unmapped, got {}",
+        report.reclaimed_bytes
+    );
+    assert_eq!(report.reclaimed_bytes, 4 * MIB);
+    assert_eq!(
+        second_calls.load(Ordering::Acquire),
+        0,
+        "second WarmCache hook must not be invoked when first hook's large buffer satisfies target"
+    );
+    assert_eq!(
+        report.evicted_regions, 0,
+        "cold WeightRegion must not be evicted when pending large buffer satisfies target"
+    );
+    assert!(cold.holds_contents());
+    assert_eq!(backend.allocated_bytes(), 4 * MIB);
+    mgr.free_persistent(live, 1).unwrap();
+}
+
+#[test]
+fn warm_reclaim_watermark_handles_preexisting_completions_and_excluded_capture_drops() {
+    // (a) Pre-existing larger pending fences completing during the hook/poll window must not mask
+    //     a smaller newly-dropped pending buffer (which previously caused `pending_fence_bytes >
+    //     pending` to evaluate false and unnecessarily invoke the second WarmCache hook).
+    {
+        let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+        backend.set_events_start_pending(true);
+
+        // 3 partially-live 2 MiB slabs -> 3 MiB of pre-existing pending_fence_bytes whose
+        // completion frees 0 physical bytes.
+        let mut lives = Vec::new();
+        for _ in 0..3 {
+            let live = mgr.alloc_persistent(MIB, 1).unwrap();
+            let pending_slot = mgr.alloc_persistent(MIB, 1).unwrap();
+            mgr.free_persistent(pending_slot, 1).unwrap();
+            lives.push(live);
+        }
+        assert_eq!(mgr.persistent_stats().pending_fence_bytes, 3 * MIB);
+
+        let target_buf = mgr.alloc_persistent(2 * MIB, 1).unwrap();
+        let owner = Arc::clone(&mgr);
+        let be = Arc::clone(&backend);
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_flag = Arc::clone(&fired);
+        let _first = mgr.register_hook(Arc::new(FnReclaimHook::new(
+            "first_owner",
+            HookPriority::WarmCache,
+            move |_| {
+                if !fired_flag.swap(true, Ordering::AcqRel) {
+                    // Complete the 3 MiB of pre-existing pending slots before dropping 2 MiB so
+                    // global `pending_fence_bytes` shrinks (3 MiB -> 2 MiB).
+                    be.complete_all_pending_events();
+                    owner.free_persistent(target_buf, 1).unwrap();
+                }
+                0
+            },
+        )));
+
+        let second_calls = Arc::new(AtomicUsize::new(0));
+        let second_calls_hook = Arc::clone(&second_calls);
+        let _second = mgr.register_hook(Arc::new(FnReclaimHook::new(
+            "second_owner",
+            HookPriority::WarmCache,
+            move |_| {
+                second_calls_hook.fetch_add(1, Ordering::AcqRel);
+                0
+            },
+        )));
+
+        let report = mgr.reclaim(MIB).unwrap();
+        assert_eq!(report.reclaimed_bytes, 2 * MIB);
+        assert_eq!(
+            second_calls.load(Ordering::Acquire),
+            0,
+            "newly dropped 2 MiB pending buffer must be waited on in Rung 4 before touching second owner"
+        );
+        for live in lives {
+            mgr.free_persistent(live, 1).unwrap();
+        }
+    }
+
+    // (b) A concurrent drop on an excluded capturing stream is deferred (not waitable) and must
+    //     not falsely abort Rung 3 before reaching the next WarmCache hook on a non-capturing stream.
+    {
+        let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+        backend.set_events_start_pending(false);
+
+        let cap_buf = mgr.alloc_persistent(2 * MIB, 2).unwrap();
+        let ready_buf = mgr.alloc_persistent(2 * MIB, 1).unwrap();
+        let _cap_guard = mgr.enter_capture(2).unwrap();
+
+        let owner1 = Arc::clone(&mgr);
+        let _first = mgr.register_hook(Arc::new(FnReclaimHook::new(
+            "capturing_stream_dropper",
+            HookPriority::WarmCache,
+            move |_| {
+                owner1.free_persistent(cap_buf, 2).unwrap();
+                0
+            },
+        )));
+
+        let owner2 = Arc::clone(&mgr);
+        let _second = mgr.register_hook(Arc::new(FnReclaimHook::new(
+            "ready_stream_dropper",
+            HookPriority::WarmCache,
+            move |_| {
+                owner2.free_persistent(ready_buf, 1).unwrap();
+                0
+            },
+        )));
+
+        let report = mgr
+            .reclaim_on_stream(2 * MIB, 1, ReclaimProtect::NONE)
+            .unwrap();
+        assert_eq!(report.reclaimed_bytes, 2 * MIB);
+        assert_eq!(
+            report.rung_reached, 3,
+            "excluded capturing-stream drop must not force premature Rung 4 escalation"
+        );
+    }
 }

@@ -447,6 +447,8 @@ All runtime VRAM reclamation hooks (shared VAE, warm caches, cuDNN scratch, `Gra
 | **3** | `Rung3IdleScratchAndEphemera` | Trim idle unprotected `ScratchArena` tails (respecting thread-local `ReclaimProtectGuard`) and fire `HookPriority::WarmCache` hooks (`GraphCache`, cuDNN scratch, cuBLAS workspace, LoRA cache, shared VAE). | Graph recapture / cache warm |
 | **4** | `Rung4FenceWaitAndRetry` | Targeted waits on individual in-flight retirement fences (quarantining on any fence error) + `HookPriority::LastResort` hooks. Still never calls `ctx_synchronize()`. | Individual stream wait |
 
+A warm session retires only enough unused storage to cover the remaining request. It releases scratch first, then cached LLM prefixes, then whole cold weight allocations. A shared slab stays resident until its final owner drops it. The manager polls completed retirements between sessions. Pending fences can defer further eviction, but only confirmed physical releases count toward the grant. Explicit full drains retain their previous semantics (var-050).
+
 Every reclaim pass returns a structured `ReclaimReport` (`requested_bytes`, `reclaimed_bytes`, `rung1_bytes..rung4_bytes`, `evicted_regions`, `rung_reached`) surfaced into worker telemetry and `J6a` cap audits.
 
 ### 4.3 Hard 6 GiB VRAM Cap & Algorithmic Activation Striping

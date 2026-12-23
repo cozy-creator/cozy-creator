@@ -1150,22 +1150,29 @@ fn image_format_from_media_type(media_type: &str) -> ImageFormat {
 }
 
 fn reclaim_idle_session(
+    target: usize,
     session: &Mutex<AuthorSession>,
     pinned: &AtomicU64,
-    arena: &AtomicU64,
+    scratch: &AtomicU64,
+    tensors: &AtomicU64,
 ) -> usize {
     // Allocations on the active execution path can call us recursively.
     let Ok(mut sess) = session.try_lock() else {
         return 0;
     };
     let before = (sess.backend().resident_pinned_bytes() as usize)
-        .saturating_add(sess.backend().allocated_arena_bytes());
-    if before > 0 {
-        sess.drain_ephemeral();
+        .saturating_add(sess.backend().idle_scratch_bytes())
+        .saturating_add(sess.tensor_store().resident_tensor_bytes() as usize);
+    if before > 0 && target > 0 {
+        sess.reclaim_idle_storage(target);
     }
     pinned.store(sess.backend().resident_pinned_bytes(), Ordering::Release);
-    arena.store(
-        sess.backend().allocated_arena_bytes() as u64,
+    scratch.store(
+        sess.backend().idle_scratch_bytes() as u64,
+        Ordering::Release,
+    );
+    tensors.store(
+        sess.tensor_store().resident_tensor_bytes(),
         Ordering::Release,
     );
     // DeviceBuf drops enqueue stream-fenced PersistentPool retirements. Varena credits
@@ -1177,26 +1184,36 @@ fn register_host_session_reclaim_hook(
     engine: &Engine,
     session: &Arc<Mutex<AuthorSession>>,
     pinned_atomic: &Arc<AtomicU64>,
-    arena_atomic: &Arc<AtomicU64>,
+    scratch_atomic: &Arc<AtomicU64>,
+    tensor_atomic: &Arc<AtomicU64>,
 ) -> WarmCacheReclaimGuard {
     let dev = engine.device_ordinal();
     let weak_sess = Arc::downgrade(session);
     let pinned_for_est = Arc::clone(pinned_atomic);
-    let arena_for_est = Arc::clone(arena_atomic);
+    let scratch_for_est = Arc::clone(scratch_atomic);
+    let tensor_for_est = Arc::clone(tensor_atomic);
     let pinned_for_reclaim = Arc::clone(pinned_atomic);
-    let arena_for_reclaim = Arc::clone(arena_atomic);
+    let scratch_for_reclaim = Arc::clone(scratch_atomic);
+    let tensor_for_reclaim = Arc::clone(tensor_atomic);
     engine.register_warm_cache_reclaim_hook(
         format!("gpu{dev}:host_author_session"),
         move || {
             pinned_for_est
                 .load(Ordering::Acquire)
-                .saturating_add(arena_for_est.load(Ordering::Acquire)) as usize
+                .saturating_add(scratch_for_est.load(Ordering::Acquire))
+                .saturating_add(tensor_for_est.load(Ordering::Acquire)) as usize
         },
-        move |_target_bytes| {
+        move |target_bytes| {
             let Some(sess_arc) = weak_sess.upgrade() else {
                 return 0;
             };
-            reclaim_idle_session(&sess_arc, &pinned_for_reclaim, &arena_for_reclaim)
+            reclaim_idle_session(
+                target_bytes,
+                &sess_arc,
+                &pinned_for_reclaim,
+                &scratch_for_reclaim,
+                &tensor_for_reclaim,
+            )
         },
     )
 }
@@ -1217,7 +1234,8 @@ pub struct HostAuthorSession {
     session: Arc<Mutex<AuthorSession>>,
     engine: Arc<Engine>,
     resident_pinned_bytes_atomic: Arc<AtomicU64>,
-    resident_arena_bytes_atomic: Arc<AtomicU64>,
+    resident_scratch_bytes_atomic: Arc<AtomicU64>,
+    resident_tensor_bytes_atomic: Arc<AtomicU64>,
     last_executed_kernels: BTreeSet<String>,
     last_request_spec: RequestSpec,
     last_vram_telemetry: RequestVramTelemetry,
@@ -1249,8 +1267,12 @@ impl HostAuthorSession {
     fn sync_residency_atomics_locked(&self, sess: &AuthorSession) {
         self.resident_pinned_bytes_atomic
             .store(sess.backend().resident_pinned_bytes(), Ordering::Release);
-        self.resident_arena_bytes_atomic.store(
-            sess.backend().allocated_arena_bytes() as u64,
+        self.resident_scratch_bytes_atomic.store(
+            sess.backend().idle_scratch_bytes() as u64,
+            Ordering::Release,
+        );
+        self.resident_tensor_bytes_atomic.store(
+            sess.tensor_store().resident_tensor_bytes(),
             Ordering::Release,
         );
     }
@@ -1265,12 +1287,20 @@ impl HostAuthorSession {
         let mut session = AuthorSession::with_backend(backend, spec.clone());
         session.rebind_weights(Arc::clone(&store));
         let pinned_atomic = Arc::new(AtomicU64::new(session.backend().resident_pinned_bytes()));
-        let arena_atomic = Arc::new(AtomicU64::new(
-            session.backend().allocated_arena_bytes() as u64,
+        let scratch_atomic = Arc::new(AtomicU64::new(
+            session.backend().idle_scratch_bytes() as u64,
+        ));
+        let tensor_atomic = Arc::new(AtomicU64::new(
+            session.tensor_store().resident_tensor_bytes(),
         ));
         let session = Arc::new(Mutex::new(session));
-        let reclaim_guard =
-            register_host_session_reclaim_hook(&engine, &session, &pinned_atomic, &arena_atomic);
+        let reclaim_guard = register_host_session_reclaim_hook(
+            &engine,
+            &session,
+            &pinned_atomic,
+            &scratch_atomic,
+            &tensor_atomic,
+        );
         let mut text_encoder_roles = BTreeSet::new();
         text_encoder_roles.insert(DEFAULT_TEXT_ROLE.to_owned());
         Self {
@@ -1278,7 +1308,8 @@ impl HostAuthorSession {
             session,
             engine,
             resident_pinned_bytes_atomic: pinned_atomic,
-            resident_arena_bytes_atomic: arena_atomic,
+            resident_scratch_bytes_atomic: scratch_atomic,
+            resident_tensor_bytes_atomic: tensor_atomic,
             last_executed_kernels: BTreeSet::new(),
             last_request_spec: spec,
             last_vram_telemetry: RequestVramTelemetry::default(),
@@ -1397,11 +1428,13 @@ impl HostAuthorSession {
         self.last_executed_kernels.clone()
     }
 
-    /// Last settled residency, including the activation arena (lock-free atomic view).
+    /// Last settled residency, including scratch, staging, and cached device tensors
+    /// (lock-free atomic view).
     #[inline]
     pub fn resident_gpu_bytes(&self) -> u64 {
         self.resident_pinned_bytes()
-            .saturating_add(self.resident_arena_bytes_atomic.load(Ordering::Acquire))
+            .saturating_add(self.resident_scratch_bytes_atomic.load(Ordering::Acquire))
+            .saturating_add(self.resident_tensor_bytes_atomic.load(Ordering::Acquire))
     }
 
     /// Resident pinned GPU weight bytes currently held by this session (lock-free atomic view).
@@ -1441,10 +1474,10 @@ impl HostAuthorSession {
     /// Evict cached reusable LLM prefixes scoped to `project` while preserving other projects'
     /// prefixes and warm model weights.
     pub fn forget_project(&mut self, project: &str) -> usize {
-        self.session
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .forget_llm_prefix_scope(project)
+        let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        let dropped = sess.forget_llm_prefix_scope(project);
+        self.sync_residency_atomics_locked(&sess);
+        dropped
     }
 
     /// Release ephemeral GPU scratch buffers while preserving warm pinned weights (safe on
@@ -3078,7 +3111,10 @@ mod tests {
     use crate::text_encoder::TextEncoderService;
     use strassen::WeightResolver;
     use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
-    use strassen::prelude::{ImageEncode, Kv, Lm, LmOut, Media, Ops, Pos, TextEncode, Toks};
+    use strassen::prelude::{
+        Attn, Cache, Causal, GenerateOptions, Generated, ImageEncode, Kv, Lm, LmOut, Media, Ops,
+        Pos, TextEncode, Tokens, Toks,
+    };
 
     fn test_stub_lm_forward<'g>(
         _o: &Ops<'g>,
@@ -3164,9 +3200,11 @@ mod tests {
         );
         let reclaim = || {
             reclaim_idle_session(
+                usize::MAX,
                 &host.session,
                 &host.resident_pinned_bytes_atomic,
-                &host.resident_arena_bytes_atomic,
+                &host.resident_scratch_bytes_atomic,
+                &host.resident_tensor_bytes_atomic,
             )
         };
         let busy = host.session.lock().unwrap();
@@ -3180,6 +3218,164 @@ mod tests {
         );
         assert_eq!(host.resident_gpu_bytes(), 0);
         assert_eq!(host.resident_pinned_weight_count(), 0);
+    }
+
+    #[test]
+    fn finite_reclaim_releases_idle_llm_prefix_cache_and_tensor_store_before_pinned_weights() {
+        fn tiny_kv_lm_forward<'g>(
+            o: &Ops<'g>,
+            t: &Toks<'g>,
+            p: &Pos<'g>,
+            kv: &mut Kv<'g>,
+        ) -> AuthorResult<LmOut<'g>> {
+            let emb = t.embed(o, "token_embd", 1.0)?;
+            let seq_len = o.shape(emb)?[0];
+            let x = o.reshape(emb, [1, seq_len, 4])?;
+            let q = o.reshape(x, [1, seq_len, 1, 4])?;
+            let k = o.reshape(x, [1, seq_len, 1, 4])?;
+            let v = o.reshape(x, [1, seq_len, 1, 4])?;
+            let mut attn = Attn::new(1, 1, 4);
+            attn.causal = Causal::BottomRight;
+            let y = kv.attend(o, 0, Cache::Full, q, Some((k, v)), &attn)?;
+            let y_flat = o.reshape(y, [1, seq_len, 4])?;
+            let logits = if p.needs_logits() {
+                let selected = o.gather_rows(y_flat, p.outputs(), 1)?;
+                Some(o.linear("output", selected, 8)?)
+            } else {
+                None
+            };
+            Ok(LmOut {
+                logits,
+                hidden: None,
+            })
+        }
+
+        const TINY_KV_LM: Lm = Lm {
+            forward: tiny_kv_lm_forward,
+            media: None,
+            draft: None,
+        };
+
+        let mut harness = LocalRunHarness::new();
+        let mut ctx = harness.ctx().unwrap();
+        let store = Arc::new(CheckpointWeightStore::new());
+        store
+            .insert_f32("model", "token_embd.weight", [8, 4], &[0.25_f32; 32])
+            .unwrap();
+        store
+            .insert_f32("model", "output.weight", [8, 4], &[0.5_f32; 32])
+            .unwrap();
+        let mut host = HostAuthorSession::open_inner(&ctx, store, false)
+            .unwrap()
+            .with_slot_config("model", &serde_json::json!({}))
+            .unwrap()
+            .with_tokenizer(
+                "model",
+                Tokenizer::from_whitespace_vocab(&[
+                    "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7",
+                ]),
+            );
+
+        fn run_reusable_turn(host: &mut HostAuthorSession, ctx: &mut RunCtx<'_>) -> Generated {
+            host.run_request(ctx, 1, |req| {
+                Box::pin(async move {
+                    let mut s = req.session("model").reusable();
+                    let prompt = Tokens::from_ids(&[0, 1, 2, 3]);
+                    let opts = GenerateOptions {
+                        max_tokens: 1,
+                        ..Default::default()
+                    };
+                    req.generate(&mut s, &prompt, &TINY_KV_LM, &opts).await
+                })
+            })
+            .unwrap()
+        }
+
+        // Turn 1 populates both pinned weights (256 B) and reusable LLM KV prefix tensors in
+        // `DeviceTensorStore`.
+        let gen1 = run_reusable_turn(&mut host, &mut ctx);
+        assert_eq!(gen1.usage.cached, 0);
+        let pinned_before = host.resident_pinned_bytes();
+        let pinned_count_before = host.resident_pinned_weight_count();
+        let scratch_before = host.resident_scratch_bytes_atomic.load(Ordering::Acquire);
+        let tensors_before = host.resident_tensor_bytes_atomic.load(Ordering::Acquire);
+        assert!(pinned_before > 0 && pinned_count_before >= 2);
+        assert!(
+            tensors_before > 0,
+            "reusable LLM turn must retain KV prefix tensors in tensor_store"
+        );
+        assert_eq!(
+            host.resident_gpu_bytes(),
+            pinned_before
+                .saturating_add(scratch_before)
+                .saturating_add(tensors_before)
+        );
+
+        // Finite reclaim sized to scratch + cached KV prefix tensors releases them without
+        // stranding `tensor_store` residency or needlessly evicting pinned weights.
+        let target_prefix = scratch_before.saturating_add(tensors_before) as usize;
+        assert_eq!(
+            reclaim_idle_session(
+                target_prefix,
+                &host.session,
+                &host.resident_pinned_bytes_atomic,
+                &host.resident_scratch_bytes_atomic,
+                &host.resident_tensor_bytes_atomic,
+            ),
+            0
+        );
+        assert_eq!(host.resident_scratch_bytes_atomic.load(Ordering::Acquire), 0);
+        assert_eq!(host.resident_tensor_bytes_atomic.load(Ordering::Acquire), 0);
+        assert_eq!(
+            host.session
+                .lock()
+                .unwrap()
+                .tensor_store()
+                .resident_tensor_bytes(),
+            0,
+            "finite reclaim must release cached LLM prefix tensors from tensor_store"
+        );
+        assert_eq!(
+            host.resident_pinned_bytes(),
+            pinned_before,
+            "pinned weights must stay warm when scratch + prefix cache satisfy target"
+        );
+
+        // Turn 2 with the identical prompt misses the cleared prefix cache (`usage.cached == 0`)
+        // and repopulates `llm_prefix_cache`.
+        let gen2 = run_reusable_turn(&mut host, &mut ctx);
+        assert_eq!(
+            gen2.usage.cached, 0,
+            "finite reclaim must clear llm_prefix_cache so stale KV prefixes are not stranded"
+        );
+        let scratch2 = host.resident_scratch_bytes_atomic.load(Ordering::Acquire);
+        let tensors2 = host.resident_tensor_bytes_atomic.load(Ordering::Acquire);
+        assert!(tensors2 > 0);
+
+        // Finite reclaim exceeding scratch + prefix cache by 1 byte clears prefix tensors first
+        // and evicts ONLY the remaining shortfall from cold pinned weights (1 of 2 weights).
+        let target_spill = scratch2.saturating_add(tensors2) as usize + 1;
+        assert_eq!(
+            reclaim_idle_session(
+                target_spill,
+                &host.session,
+                &host.resident_pinned_bytes_atomic,
+                &host.resident_scratch_bytes_atomic,
+                &host.resident_tensor_bytes_atomic,
+            ),
+            0
+        );
+        assert_eq!(host.resident_tensor_bytes_atomic.load(Ordering::Acquire), 0);
+        assert_eq!(
+            host.session
+                .lock()
+                .unwrap()
+                .tensor_store()
+                .resident_tensor_bytes(),
+            0
+        );
+        assert_eq!(host.resident_pinned_weight_count(), pinned_count_before - 1);
+        assert!(host.resident_pinned_bytes() > 0 && host.resident_pinned_bytes() < pinned_before);
     }
 
     #[test]
