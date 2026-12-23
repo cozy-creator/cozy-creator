@@ -828,9 +828,7 @@ impl InProcessHost {
     /// so its open streams end immediately, and closes the remote listener if no peers or offers
     /// remain.
     pub fn unshare(&self, target: &str) -> Result<bool, InProcessError> {
-        let live = self.live().ok_or_else(|| {
-            Error::unavailable("machine_stopped", "this computer's machine is stopped")
-        })?;
+        let live = self.live().ok_or_else(crate::api::machine_stopped)?;
         let removed = live
             .identity
             .pairing
@@ -881,15 +879,9 @@ impl InProcessHost {
         req: v1::PairOfferRequest,
     ) -> Result<v1::PairOfferResponse, InProcessError> {
         if self.is_stopped() {
-            return Err(Error::unavailable(
-                "machine_stopped",
-                "this computer's machine is stopped",
-            )
-            .into());
+            return Err(crate::api::machine_stopped().into());
         }
-        let live = self.live().ok_or_else(|| {
-            Error::unavailable("machine_stopped", "this computer's machine is stopped")
-        })?;
+        let live = self.live().ok_or_else(crate::api::machine_stopped)?;
         let ttl_secs = crate::machine::pair::validate_offer_request(&req)?;
         let offer = {
             let mut remote = self
@@ -1171,9 +1163,7 @@ impl InProcessMachine {
     }
 
     fn live(&self) -> Result<Arc<LiveHost>, InProcessError> {
-        self.target.upgrade().ok_or_else(|| {
-            Error::unavailable("machine_stopped", "this computer's machine is stopped").into()
-        })
+        self.target.upgrade().ok_or_else(|| crate::api::machine_stopped().into())
     }
 
     /// Stable identifier for this in-process machine instance.

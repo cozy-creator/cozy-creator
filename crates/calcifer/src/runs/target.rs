@@ -222,7 +222,8 @@ pub(crate) async fn foreseen(api: &Arc<Api>, hub: &str, text: &str, code: Option
 /// starting nothing.
 pub(crate) async fn describe(api: &Arc<Api>, hub: &str, text: &str, code: Option<&LocalCode>, cwd: Option<&Path>, on: &On) -> Result<Target, Error> {
     let scope = match cwd { Some(path) => crate::private_io::of_path(path)?, None => crate::private_io::current() };
-    crate::private_io::context(scope, describe_scoped(api, hub, text, code, cwd, on)).await
+    // Boxed: it's large, and every caller's future would hold it, once for each place it asks.
+    crate::private_io::context(scope, Box::pin(describe_scoped(api, hub, text, code, cwd, on))).await
 }
 
 async fn describe_scoped(api: &Arc<Api>, hub: &str, text: &str, code: Option<&LocalCode>, cwd: Option<&Path>, on: &On) -> Result<Target, Error> {

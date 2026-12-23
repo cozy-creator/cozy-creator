@@ -55,7 +55,7 @@ pub(crate) struct Local {
     home: Home,
     config: config::Config,
     /// Whether this `Local` instance owns the process-global Calcifer file store writer
-    /// (`runs::files::SHARED_WRITER`). Enabled only by the serving daemon (`Machines::start_serving`)
+    /// (`runs::files::store`). Enabled only by the serving daemon (`Machines::start_serving`)
     /// so isolated/auxiliary `Machines` instances never publish or hold process-global writer state.
     attach_shared_writer: bool,
     pub(crate) starting: tokio::sync::Mutex<()>,
@@ -337,13 +337,7 @@ impl Local {
                 .map(|slot| slot.host.clone())
         };
         if let Some(host) = stale {
-            if self.attach_shared_writer
-                && let Some(writer) = host.store_writer()
-            {
-                crate::runs::files::detach_shared_writer(&writer);
-            }
-            let stopping = host.clone();
-            let _ = tokio::task::spawn_blocking(move || stopping.shutdown()).await;
+            self.stop_host(&host).await;
             let mut hosted = self.hosted.lock().unwrap_or_else(|e| e.into_inner());
             if hosted.as_ref().is_some_and(|slot| Arc::ptr_eq(&slot.host, &host)) {
                 *hosted = None;
@@ -371,6 +365,11 @@ impl Local {
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
         let (on_restart, on_idle_stop) = make_hooks(generation);
         let _booting = BootingGuard::enter(&self.booting);
+        // A run sent while the machine starts waits for its store instead of finding it taken.
+        let _taking = match self.attach_shared_writer {
+            true => tokio::task::spawn_blocking(|| crate::runs::files::Handover::begin(None)).await.ok(),
+            false => None,
+        };
         let began = Instant::now();
         let host = InProcessHost::boot_local(LocalBootOptions {
             home: self.home.clone(),
@@ -402,6 +401,16 @@ impl Local {
         Ok(StartedLocal::InProcess { endpoint, machine })
     }
 
+    /// Stops `host` on the blocking pool; its store is free again once this returns.
+    async fn stop_host(&self, host: &Arc<InProcessHost>) {
+        let (stopping, shared) = (host.clone(), self.attach_shared_writer);
+        let _ = tokio::task::spawn_blocking(move || {
+            let _giving = shared.then(|| crate::runs::files::Handover::begin(stopping.store_writer()));
+            stopping.shutdown();
+        })
+        .await;
+    }
+
     /// Shuts down the tracked in-process host asynchronously on the blocking pool, while the
     /// caller holds [`Self::starting`]. Keeps `self.hosted` populated until `host.shutdown()`
     /// finishes releasing `agent.lock`.
@@ -420,13 +429,7 @@ impl Local {
             }
         };
         if let Some(host) = host {
-            if self.attach_shared_writer
-                && let Some(writer) = host.store_writer()
-            {
-                crate::runs::files::detach_shared_writer(&writer);
-            }
-            let stopping = host.clone();
-            let _ = tokio::task::spawn_blocking(move || stopping.shutdown()).await;
+            self.stop_host(&host).await;
             let mut hosted = self.hosted.lock().unwrap_or_else(|e| e.into_inner());
             if hosted.as_ref().is_some_and(|slot| Arc::ptr_eq(&slot.host, &host)) {
                 *hosted = None;
@@ -443,11 +446,7 @@ impl Local {
             hosted.as_ref().map(|slot| slot.host.clone())
         };
         if let Some(host) = host {
-            if self.attach_shared_writer
-                && let Some(writer) = host.store_writer()
-            {
-                crate::runs::files::detach_shared_writer(&writer);
-            }
+            let _giving = self.attach_shared_writer.then(|| crate::runs::files::Handover::begin(host.store_writer()));
             host.shutdown();
             let mut hosted = self.hosted.lock().unwrap_or_else(|e| e.into_inner());
             if hosted.as_ref().is_some_and(|slot| Arc::ptr_eq(&slot.host, &host)) {
@@ -611,7 +610,7 @@ mod tests {
             .expect("host store writer");
         assert!(
             !crate::runs::files::is_shared_writer(&host_writer),
-            "isolated Machines::start must not publish its StoreWriter into process-global SHARED_WRITER"
+            "isolated Machines::start must not publish its StoreWriter into the process-global file store"
         );
         drop(host_writer);
         assert!(

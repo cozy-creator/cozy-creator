@@ -182,7 +182,7 @@ crates/engine/src/memory.rs | Running::wait_interval_or_stopped | wait_timeout_w
 crates/engine/src/process.rs | reap | elapsed_cmp | 1s | e | TERM-to-KILL grace while reaping stopped child process
 crates/engine/src/project_objects.rs | open | busy_timeout | 30s | a | per-statement SQLite busy_timeout for project object store
 crates/engine/src/published.rs | Publisher::resolve_by | elapsed_cmp | ASKED_FOR | n | published release resolution cache TTL
-crates/engine/src/published.rs | Publisher::resolve_by#2 | elapsed_cmp | ASKED_FOR | n | published release resolution cache TTL
+crates/engine/src/published.rs | keep_answer | elapsed_cmp | ASKED_FOR | n | published release resolution cache TTL
 crates/engine/src/published.rs | Publisher::structure | recv_timeout | SAY_AHEAD | n | progress cadence while resolving package structure
 crates/engine/src/published.rs | forward | elapsed_cmp | 60s | n | progress log cadence during pull forwarding
 crates/engine/src/published.rs | release_strength | elapsed_cmp | 600s | n | cache TTL for release strength metadata

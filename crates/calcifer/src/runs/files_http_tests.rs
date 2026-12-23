@@ -97,9 +97,14 @@ async fn put_request(
 
 #[test]
 fn held_put_drains_fragmented_body_and_preserves_keepalive() {
+    in_its_own_process(FIXTURE);
+}
+
+/// Runs test `name` with a home and a store of its own: both are the process's.
+fn in_its_own_process(name: &str) {
     let home = tempfile::tempdir().unwrap();
     let output = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", FIXTURE, "--nocapture"])
+        .args(["--exact", name, "--nocapture"])
         .env("COZY_HELD_PUT_WIRE_FIXTURE", home.path())
         .env("HOME", home.path())
         .env("USERPROFILE", home.path())
@@ -109,9 +114,73 @@ fn held_put_drains_fragmented_body_and_preserves_keepalive() {
     eprint!("{}", String::from_utf8_lossy(&output.stderr));
     assert!(
         output.status.success(),
-        "real held-PUT HTTP fixture failed: {}",
+        "{name} failed: {}",
         output.status
     );
+}
+
+const STALLED: &str = "runs::files::http_tests::stalled_put_wire_fixture";
+
+#[test]
+fn a_stalled_upload_never_holds_up_a_machine() {
+    in_its_own_process(STALLED);
+}
+
+/// A machine takes the store while a client is halfway through its file; the client then sends the rest, to the machine's store.
+#[tokio::test(flavor = "multi_thread")]
+async fn stalled_put_wire_fixture() {
+    let Some(home) = std::env::var_os("COZY_HELD_PUT_WIRE_FIXTURE") else {
+        return;
+    };
+    let bytes: Vec<u8> = (0..1u32 << 20).flat_map(u32::to_le_bytes).collect();
+    let (digest, half) = (Digest::of(&bytes), bytes.len() / 2);
+    let app = Router::new().route("/v1/files/{name}", routing::put(put));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut socket = BufReader::new(TcpStream::connect(address).await.unwrap());
+    let headers = format!(
+        "PUT /v1/files/{digest} HTTP/1.1\r\nHost: {address}\r\nContent-Length: {}\r\n\r\n",
+        bytes.len()
+    );
+    socket
+        .get_mut()
+        .write_all(headers.as_bytes())
+        .await
+        .unwrap();
+    socket.get_mut().write_all(&bytes[..half]).await.unwrap();
+    let begun = || {
+        UPLOADS
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|((root, _), (_, upload))| Some((root.clone(), upload.upgrade()?.held())))
+    };
+    let root = loop {
+        match begun() {
+            Some((root, held)) if held == [(0, half as u64)] => break root,
+            _ => tokio::task::yield_now().await,
+        }
+    };
+
+    assert!(root.starts_with(platform::durable::canonical(Path::new(&home)).unwrap()));
+
+    let taking = tokio::task::spawn_blocking(|| Handover::begin(None));
+    let _taking = tokio::time::timeout(std::time::Duration::from_secs(20), taking)
+        .await
+        .expect("the machine's start waited for the client")
+        .unwrap();
+    let mut machine = StoreWriter::open_exclusive(&root).unwrap();
+    machine
+        .complete_reconciliation(&BTreeSet::new(), &BTreeSet::new())
+        .unwrap();
+    attach_shared_writer(Arc::new(Mutex::new(machine)));
+
+    socket.get_mut().write_all(&bytes[half..]).await.unwrap();
+    let put = answer(&mut socket, false).await;
+    assert!(put.head.starts_with("HTTP/1.1 201 "), "{}", put.head);
+    assert_eq!(std::fs::read(held(&digest).unwrap()).unwrap(), bytes);
+    server.abort();
 }
 
 #[tokio::test]

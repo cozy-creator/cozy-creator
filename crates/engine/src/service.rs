@@ -446,6 +446,11 @@ impl Service {
             && self.reclaim_thread.lock().unwrap().is_none()
     }
 
+    /// Whether this machine is stopping, or stopped.
+    pub(crate) fn stopping(&self) -> bool {
+        *self.stopped.lock().unwrap()
+    }
+
     pub(crate) fn force_stop(&self) -> io::Result<()> {
         {
             let mut stopped = self.stopped.lock().unwrap();

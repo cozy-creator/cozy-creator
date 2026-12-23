@@ -201,6 +201,13 @@ pub trait ExecBackend {
         self.drain_and_release_ephemeral();
     }
 
+    /// Moves the longest idle tensors, none of them `in_use`, to host memory until they cover
+    /// `shortfall` (0: not known, so at most the plan's `peak`); the bytes moved. A plan whose `peak`
+    /// is past the hard limit gains nothing by it, so then none move.
+    fn release_idle_tensors(&mut self, _peak: u64, _shortfall: u64, _in_use: &BTreeSet<u64>) -> u64 {
+        0
+    }
+
     /// Calibrate `base` with any per-GPU measured cost feedback bound to this backend (`cr-431`).
     fn calibrate_budget(
         &self,
@@ -1004,14 +1011,37 @@ impl OomStepDownRunner {
 
         for (offset, plan) in ladder.plans.iter().enumerate().skip(first_tier) {
             let tier_index = offset;
-            match backend.execute_bound_plan(
-                graph,
-                plan,
-                inputs,
-                output_bindings,
-                build_ordered,
-                allow_graph_capture,
-            ) {
+            let attempt = |backend: &mut B| {
+                backend.execute_bound_plan(
+                    graph,
+                    plan,
+                    inputs,
+                    output_bindings,
+                    build_ordered,
+                    allow_graph_capture,
+                )
+            };
+            // Idle tensors cost one copy back when next read, weights one at every step: they leave
+            // before any weight does.
+            let outcome = attempt_releasing(backend, attempt, |backend, shortfall| {
+                let in_use = inputs
+                    .values()
+                    .filter_map(|input| match input {
+                        ExecInput::Host(_) => None,
+                        ExecInput::Device(handle) | ExecInput::DeviceDirect(handle) => Some(handle.id()),
+                    })
+                    .collect();
+                let outputs = output_bindings.iter().filter_map(|(id, binding)| {
+                    matches!(binding, ExecOutputBinding::Device).then_some(*id)
+                });
+                let peak = plan.peak_vram_with_surviving_outputs(graph, outputs);
+                let moved = backend.release_idle_tensors(peak, shortfall, &in_use);
+                if moved > 0 {
+                    backend.drain_ephemeral_keep_pinned();
+                }
+                moved
+            });
+            match outcome {
                 Ok(output) => {
                     attempts.push(StepDownAttempt {
                         tier_index,
@@ -1061,6 +1091,24 @@ impl OomStepDownRunner {
             attempted: attempts.len(),
             last_error: last_oom,
         })
+    }
+}
+
+/// Attempts again each time `release` frees something of what the attempt lacked: an error names the
+/// one allocation that failed, and the next may lack room too.
+fn attempt_releasing<B, T>(
+    backend: &mut B,
+    mut attempt: impl FnMut(&mut B) -> Result<T, ExecError>,
+    mut release: impl FnMut(&mut B, u64) -> u64,
+) -> Result<T, ExecError> {
+    loop {
+        let outcome = attempt(backend);
+        let Err(ExecError::OutOfMemory { requested_bytes, available_bytes, .. }) = &outcome else {
+            return outcome;
+        };
+        if release(backend, requested_bytes.saturating_sub(*available_bytes)) == 0 {
+            return outcome;
+        }
     }
 }
 
@@ -4000,6 +4048,34 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn every_allocation_that_lacks_room_releases_idle_tensors() {
+        // Each of a plan's two 64-byte allocations fails in turn, beside idle tensors of 64 bytes.
+        let run = |idle: &mut Vec<u64>, wanted: usize| {
+            let all = idle.len();
+            attempt_releasing(
+                idle,
+                |idle| match all - idle.len() {
+                    freed if freed < wanted => Err(ExecError::OutOfMemory {
+                        location: format!("allocation {freed}"),
+                        requested_bytes: 100,
+                        available_bytes: 36,
+                    }),
+                    freed => Ok(freed),
+                },
+                |idle, shortfall| {
+                    assert_eq!(shortfall, 64);
+                    idle.pop().unwrap_or(0)
+                },
+            )
+        };
+        let mut idle = vec![64; 3];
+        assert_eq!(run(&mut idle, 2), Ok(2));
+        assert_eq!(idle.len(), 1, "no more leave than were needed");
+        assert!(matches!(run(&mut idle, 2), Err(ExecError::OutOfMemory { .. })));
+        assert!(idle.is_empty());
     }
 
     #[test]
