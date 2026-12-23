@@ -2958,7 +2958,7 @@ impl GpuMemoryManager {
             }
             let (pool_freed, pool_err) = {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                let res = self.poll_persistent_locked(&mut st, excluded_streams);
+                let res = self.poll_persistent_up_to_locked(&mut st, excluded_streams, target_bytes.saturating_sub(freed));
                 queued = st.persistent.stats().pending_fence_bytes.saturating_sub(pending_before);
                 res
             };
