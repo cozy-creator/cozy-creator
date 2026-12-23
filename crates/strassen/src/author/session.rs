@@ -11,7 +11,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -353,6 +353,7 @@ pub const DEFAULT_LLM_PREFIX_CACHE_MAX_ENTRIES: usize = 32;
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ReusableResultKey {
+    pub(crate) authority_scope: Option<String>,
     pub(crate) graph_fingerprint: GraphFingerprint,
     pub(crate) input_lineage_digests: Vec<[u8; 32]>,
     pub(crate) weight_source_id: u64,
@@ -363,17 +364,10 @@ pub struct ReusableResultKey {
 /// Bounded host-backed snapshot of `.reusable()` outputs preserving multi-output aliasing (`[y, y]`).
 #[derive(Debug, Clone)]
 pub(crate) struct ReusableCachedOutputs {
+    // Keep the charge until the last borrower of these bytes has dropped.
+    pub(crate) charge: Arc<varena::PinnedHostReservation>,
     pub(crate) unique_outputs: Vec<(TensorDesc, Arc<Vec<u8>>)>,
     pub(crate) output_alias_indices: Vec<usize>,
-}
-
-impl ReusableCachedOutputs {
-    fn total_bytes(&self) -> usize {
-        self.unique_outputs
-            .iter()
-            .map(|(_, b)| b.len())
-            .fold(0usize, usize::saturating_add)
-    }
 }
 
 struct BoundedReusableCache {
@@ -383,6 +377,17 @@ struct BoundedReusableCache {
     access_seq: u64,
     entries: HashMap<ReusableResultKey, (ReusableCachedOutputs, usize, u64)>,
     lru: BTreeMap<u64, ReusableResultKey>,
+}
+
+pub(super) fn matches_project(scope: Option<&str>, project: &str) -> bool {
+    let project = project.trim();
+    !project.is_empty()
+        && scope.is_some_and(|s| {
+            s == project
+                || s.strip_prefix("project:")
+                    .and_then(|name| name.strip_prefix(project))
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+        })
 }
 
 impl BoundedReusableCache {
@@ -444,14 +449,18 @@ impl BoundedReusableCache {
         Some(entry.0.clone())
     }
 
+    fn admits(&self, bytes: usize) -> bool {
+        self.max_entries != 0 && self.max_bytes != 0 && bytes <= self.max_bytes
+    }
+
     fn insert(&mut self, key: ReusableResultKey, val: ReusableCachedOutputs) {
-        let bytes = val.total_bytes();
-        if self.max_entries == 0 || self.max_bytes == 0 || bytes > self.max_bytes {
+        let bytes = val.charge.bytes();
+        if !self.admits(bytes) {
             return;
         }
         self.remove_key(&key);
         while self.entries.len() >= self.max_entries
-            || self.current_bytes.saturating_add(bytes) > self.max_bytes
+            || self.current_bytes > self.max_bytes - bytes
         {
             if !self.evict_oldest() {
                 break;
@@ -481,6 +490,62 @@ impl BoundedReusableCache {
         self.entries.clear();
         self.lru.clear();
         self.current_bytes = 0;
+    }
+
+    fn evict_unborrowed_bytes(
+        &mut self,
+        needed_bytes: usize,
+        require_sufficient: bool,
+    ) -> (usize, Vec<ReusableCachedOutputs>) {
+        if needed_bytes == 0 {
+            return (0, Vec::new());
+        }
+        let mut victims: Vec<(u64, ReusableResultKey)> = Vec::new();
+        let mut reclaimable = 0usize;
+        for (&seq, key) in &self.lru {
+            if let Some((val, bytes, _)) = self.entries.get(key)
+                && *bytes > 0
+                && Arc::strong_count(&val.charge) == 1
+            {
+                reclaimable = reclaimable.saturating_add(*bytes);
+                victims.push((seq, key.clone()));
+                if reclaimable >= needed_bytes {
+                    break;
+                }
+            }
+        }
+        if victims.is_empty() || (require_sufficient && reclaimable < needed_bytes) {
+            return (0, Vec::new());
+        }
+        let mut evicted = Vec::with_capacity(victims.len());
+        let mut freed = 0usize;
+        for (seq, key) in victims {
+            self.lru.remove(&seq);
+            if let Some((val, bytes, _)) = self.entries.remove(&key) {
+                self.current_bytes = self.current_bytes.saturating_sub(bytes);
+                freed = freed.saturating_add(bytes);
+                evicted.push(val);
+            }
+        }
+        (freed, evicted)
+    }
+
+    fn forget_project(&mut self, project: &str) -> Vec<ReusableCachedOutputs> {
+        let revoked: Vec<_> = self
+            .entries
+            .keys()
+            .filter(|key| matches_project(key.authority_scope.as_deref(), project))
+            .cloned()
+            .collect();
+        let mut evicted = Vec::with_capacity(revoked.len());
+        for key in revoked {
+            if let Some((val, bytes, seq)) = self.entries.remove(&key) {
+                self.lru.remove(&seq);
+                self.current_bytes = self.current_bytes.saturating_sub(bytes);
+                evicted.push(val);
+            }
+        }
+        evicted
     }
 }
 
@@ -523,7 +588,8 @@ pub struct AuthorSession {
     executed_kernels: BTreeSet<String>,
     recorded_telemetry_plans: HashSet<(GraphFingerprint, ResidencyMode)>,
     peak_plan_vram_bytes: u64,
-    reusable_cache: BoundedReusableCache,
+    /// Strict leaf lock: never acquire `AuthorSession`/`DeviceTensorStore` locks while held.
+    reusable_cache: Arc<Mutex<BoundedReusableCache>>,
     reusable_cache_hits: u64,
     reusable_cache_misses: u64,
     next_child_seq: u64,
@@ -541,7 +607,23 @@ impl AuthorSession {
     /// Construct an [`AuthorSession`] wrapping a pre-configured [`CudaExecBackend`]
     /// (for example one constructed with `LiveExecBackend::with_config_cuda`, attached
     /// `ProcessGroup`, and `PinnedDmaConfig`).
-    pub fn with_backend(backend: CudaExecBackend, spec: RequestSpec) -> Self {
+    pub fn with_backend(mut backend: CudaExecBackend, spec: RequestSpec) -> Self {
+        let reusable_cache = Arc::new(Mutex::new(BoundedReusableCache::new(
+            DEFAULT_REUSABLE_CACHE_MAX_ENTRIES,
+            DEFAULT_REUSABLE_CACHE_MAX_BYTES,
+        )));
+        let reclaim_cache = Arc::downgrade(&reusable_cache);
+        backend.set_host_ram_tier_reclaim(Arc::new(move |needed_bytes| {
+            let Some(cache_arc) = reclaim_cache.upgrade() else {
+                return 0;
+            };
+            let (freed, evicted) = {
+                let mut cache = cache_arc.lock().unwrap_or_else(|e| e.into_inner());
+                cache.evict_unborrowed_bytes(needed_bytes, false)
+            };
+            drop(evicted);
+            freed
+        }));
         Self {
             backend,
             spec,
@@ -565,10 +647,7 @@ impl AuthorSession {
             executed_kernels: BTreeSet::new(),
             recorded_telemetry_plans: HashSet::new(),
             peak_plan_vram_bytes: 0,
-            reusable_cache: BoundedReusableCache::new(
-                DEFAULT_REUSABLE_CACHE_MAX_ENTRIES,
-                DEFAULT_REUSABLE_CACHE_MAX_BYTES,
-            ),
+            reusable_cache,
             reusable_cache_hits: 0,
             reusable_cache_misses: 0,
             next_child_seq: 0,
@@ -645,11 +724,17 @@ impl AuthorSession {
     }
     #[inline]
     pub fn reusable_cache_entries(&self) -> usize {
-        self.reusable_cache.len()
+        self.reusable_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
     #[inline]
     pub fn reusable_cache_bytes(&self) -> usize {
-        self.reusable_cache.current_bytes()
+        self.reusable_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current_bytes()
     }
     #[inline]
     pub fn reusable_cache_hits(&self) -> u64 {
@@ -660,10 +745,16 @@ impl AuthorSession {
         self.reusable_cache_misses
     }
     pub fn set_reusable_cache_limits(&mut self, max_entries: usize, max_bytes: usize) {
-        self.reusable_cache.set_limits(max_entries, max_bytes);
+        self.reusable_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_limits(max_entries, max_bytes);
     }
     pub fn clear_reusable_cache(&mut self) {
-        self.reusable_cache.clear();
+        self.reusable_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     pub(crate) fn reusable_weight_context(&mut self) -> (u64, u64, [u8; 32]) {
@@ -683,7 +774,12 @@ impl AuthorSession {
         key: &ReusableResultKey,
     ) -> Option<ReusableCachedOutputs> {
         self.sync_store_if_mutated();
-        if let Some(hit) = self.reusable_cache.get(key) {
+        let hit = self
+            .reusable_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key);
+        if let Some(hit) = hit {
             self.reusable_cache_hits = self.reusable_cache_hits.saturating_add(1);
             Some(hit)
         } else {
@@ -692,13 +788,64 @@ impl AuthorSession {
         }
     }
 
+    pub(crate) fn reserve_reusable_result(
+        &self,
+        bytes: usize,
+    ) -> Option<varena::PinnedHostReservation> {
+        {
+            let cache = self.reusable_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if !cache.admits(bytes) {
+                return None;
+            }
+        }
+        // Fast path: when spare host credit exists, avoid evicting anything until readback succeeds.
+        if let Some(res) = self.tensor_store().reserve_snapshot(bytes) {
+            return Some(res);
+        }
+        // Tight-budget path: evict just enough oldest unborrowed entries to prevent LRU wedge.
+        let budget = self.tensor_store().host_ram_budget();
+        loop {
+            if !self.tensor_store().snapshot_admission_allows(bytes) {
+                return None;
+            }
+            let limit = budget.limit_bytes();
+            if bytes > limit {
+                return None;
+            }
+            let deficit = budget
+                .used_bytes()
+                .saturating_add(bytes)
+                .saturating_sub(limit);
+            if deficit == 0 {
+                return self.tensor_store().reserve_snapshot(bytes);
+            }
+            let evicted = {
+                let mut cache = self.reusable_cache.lock().unwrap_or_else(|e| e.into_inner());
+                let (_, evicted) = cache.evict_unborrowed_bytes(deficit, true);
+                evicted
+            };
+            if evicted.is_empty() {
+                return None;
+            }
+            drop(evicted);
+            if let Some(res) = self.tensor_store().reserve_snapshot(bytes) {
+                return Some(res);
+            }
+        }
+    }
+
     pub(crate) fn insert_reusable_result(
         &mut self,
         key: ReusableResultKey,
         outputs: ReusableCachedOutputs,
     ) {
-        self.sync_store_if_mutated();
-        self.reusable_cache.insert(key, outputs);
+        let current = self.reusable_weight_context();
+        if current == (key.weight_source_id, key.weight_revision, key.adapter_digest) {
+            self.reusable_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, outputs);
+        }
     }
 
     pub(crate) fn lookup_recorded_lm_graph(
@@ -790,7 +937,7 @@ impl AuthorSession {
 
     pub fn invalidate_tensor_generation(&mut self) -> u64 {
         self.clear_llm_prefix_cache();
-        self.reusable_cache.clear();
+        self.clear_reusable_cache();
         self.backend.invalidate_tensor_generation()
     }
 
@@ -823,6 +970,12 @@ impl AuthorSession {
     /// `"project:<project>:..."`), releasing their retained device tensors immediately while
     /// leaving all other projects' cached prefixes untouched.
     pub fn forget_llm_prefix_scope(&mut self, project: &str) -> usize {
+        // Revoke the same authority in both caches. Preserve the public prefix count.
+        let evicted_reusable = {
+            let mut cache = self.reusable_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.forget_project(project)
+        };
+        drop(evicted_reusable);
         let (removed, evicted) = self.llm_prefix_cache.forget_scope(project);
         for dev in evicted {
             let _ = self.backend.release_tensor(&dev);
@@ -934,7 +1087,7 @@ impl AuthorSession {
             self.recorded_telemetry_plans.clear();
             self.tier_floors.clear();
             self.clear_llm_prefix_cache();
-            self.reusable_cache.clear();
+            self.clear_reusable_cache();
             let inv = self.backend.bind_weight_source_slots(cloned, None);
             WeightInvalidationSummary {
                 invalidated_slots: None,
@@ -989,7 +1142,7 @@ impl AuthorSession {
                 }
             }
             self.clear_llm_prefix_cache();
-            self.reusable_cache.clear();
+            self.clear_reusable_cache();
             if rev_changed_without_slot {
                 let invalidated_plans = self.plan_cache.clear();
                 self.tier_floors.clear();
@@ -1090,7 +1243,7 @@ impl AuthorSession {
     /// Drain in-flight work and release ephemeral arena and staging buffers (also evicts pinned weights).
     pub fn drain_ephemeral(&mut self) {
         self.clear_llm_prefix_cache();
-        self.reusable_cache.clear();
+        self.clear_reusable_cache();
         self.tier_floors.clear();
         self.backend.drain_and_release_ephemeral();
     }
@@ -1331,6 +1484,7 @@ impl AuthorSession {
 impl Drop for AuthorSession {
     fn drop(&mut self) {
         self.clear_llm_prefix_cache();
+        self.clear_reusable_cache();
     }
 }
 

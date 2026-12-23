@@ -161,6 +161,10 @@ For a composed adapter view, resolve the exact canonical tensor first. Use a bas
 
 The output lane identifies a representation. A named recipe identifies the caller's conversion choice within that lane. A release can provide conversion data via the existing manifest, and a model remains usable without it. Preserve exact pins, defaults, declared conversion outputs, supported kinds and runtime refusals. Test changes against the actual published interface and resolved canonical names.
 
+### Reusable results
+
+A marked forward may populate a host snapshot. Strassen checks the current entry and byte limits and reserves host credit for unique payloads before copying. Repeated handles preserve their output positions and share the charge. If the snapshot cannot fit, the live result is still returned. Required host-tier spills reclaim oldest unborrowed snapshots before failing, and full caches turn over oldest unborrowed snapshots when host credit is tight, so explicit readbacks and spills remain independent of this optional fill.
+
 ### 2.1 Single-Declaration Schemas (`cozy-plugin-spec` -> `ALL_SPECS` -> Multi-Language Codegen)
 
 Before Strassen v1, a single model parameter was duplicated across Rust parsers, hand-edited `crates/api/builtins/*.json`, Calcifer routes, CLI help, prompt rewriters, and external SDKs. Strassen v1 derives every surface from **one Rust type**:

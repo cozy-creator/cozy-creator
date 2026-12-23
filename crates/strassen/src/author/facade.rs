@@ -100,7 +100,14 @@ pub use crate::author::media::{Canvas, Image, Prompt};
 /// Request-wide host transfer accounting across imports, readbacks, scalar/noise uploads, and
 /// graph executions (`cr-444` Spec #4). No transfer between graphs can hide from receipts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RequestTransferTotals {
+    pub memo_attempted_bytes: u64,
+    pub memo_admitted_bytes: u64,
+    pub memo_skipped_bytes: u64,
+    pub memo_duplicate_handles: u64,
+    pub memo_d2h_bytes: u64,
+    pub memo_h2d_bytes: u64,
     pub import_bytes: u64,
     pub readback_bytes: u64,
     pub scalar_upload_bytes: u64,
@@ -114,6 +121,7 @@ impl RequestTransferTotals {
     #[inline]
     pub fn total_h2d_bytes(&self) -> u64 {
         self.import_bytes
+            .saturating_add(self.memo_h2d_bytes)
             .saturating_add(self.scalar_upload_bytes)
             .saturating_add(self.noise_upload_bytes)
             .saturating_add(self.graph_h2d_bytes)
@@ -121,7 +129,9 @@ impl RequestTransferTotals {
 
     #[inline]
     pub fn total_d2h_bytes(&self) -> u64 {
-        self.readback_bytes.saturating_add(self.graph_d2h_bytes)
+        self.readback_bytes
+            .saturating_add(self.memo_d2h_bytes)
+            .saturating_add(self.graph_d2h_bytes)
     }
 }
 
@@ -3125,6 +3135,7 @@ impl<'r> Request<'r> {
             let (weight_source_id, weight_revision, adapter_digest) =
                 self.host.borrow_mut().reusable_weight_context();
             ReusableResultKey {
+                authority_scope: self.host.borrow().authority_scope().map(str::to_owned),
                 graph_fingerprint: graph.fingerprint,
                 input_lineage_digests,
                 weight_source_id,
@@ -4916,6 +4927,7 @@ pub struct SessionRequestHost<'a> {
     in_place_write_calls: usize,
     fail_restore_undo: Arc<Mutex<Option<usize>>>,
     restore_undo_calls: Arc<AtomicUsize>,
+    cancel_reusable_snapshot_after_readback: Option<usize>,
     stage_cb: Option<StageFn<'a>>,
     stage_phase_cb: Option<StagePhaseFn<'a>>,
     progress_cb: Option<ProgressFn<'a>>,
@@ -4982,6 +4994,7 @@ impl<'a> SessionRequestHost<'a> {
             in_place_write_calls: 0,
             fail_restore_undo: Arc::new(Mutex::new(None)),
             restore_undo_calls: Arc::new(AtomicUsize::new(0)),
+            cancel_reusable_snapshot_after_readback: None,
             stage_cb: None,
             stage_phase_cb: None,
             progress_cb: None,
@@ -5460,6 +5473,14 @@ impl<'a> SessionRequestHost<'a> {
             Arc::clone(&self.restore_undo_calls),
         )
     }
+
+    /// Deterministically cancel this host's `CancelToken` immediately after reading back unique
+    /// output `readback_index` during `snapshot_reusable` (host test hook for cancellation proofs).
+    #[doc(hidden)]
+    pub fn with_cancel_reusable_snapshot_after_readback(mut self, readback_index: usize) -> Self {
+        self.cancel_reusable_snapshot_after_readback = Some(readback_index);
+        self
+    }
     /// Inspect the backing [`DeviceTensorId`] for a request handle (host/conformance use only).
     pub fn device_tensor_id(&self, handle_id: u64) -> Option<&DeviceTensorId> {
         self.handles.get(&handle_id)
@@ -5586,6 +5607,76 @@ impl<'a> SessionRequestHost<'a> {
                 "SessionRequestHost reclaimed idle session weights before external text encoder"
             );
         }
+    }
+
+    /// Preflight every handle before the first optional transfer. Handle equality includes
+    /// store, generation, descriptor and visible length, unlike a bare device address.
+    fn snapshot_reusable(&mut self, key: ReusableResultKey, hids: &[u64]) -> Option<()> {
+        if self.cancel_token.is_cancelled() {
+            return None;
+        }
+        let mut seen = HashMap::new();
+        let mut unique = Vec::new();
+        let mut output_alias_indices = Vec::with_capacity(hids.len());
+        let mut bytes = 0usize;
+        for hid in hids {
+            let dev = self.handles.get(hid)?;
+            let index = match seen.entry(dev) {
+                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    self.session
+                        .tensor_store()
+                        .validate_handle(dev, None, None, "reusable snapshot")
+                        .ok()?;
+                    bytes = bytes.checked_add(usize::try_from(dev.byte_len()).ok()?)?;
+                    let index = unique.len();
+                    unique.push(dev);
+                    entry.insert(index);
+                    index
+                }
+            };
+            output_alias_indices.push(index);
+        }
+        let totals = &mut self.transfer_totals;
+        totals.memo_attempted_bytes = totals.memo_attempted_bytes.saturating_add(bytes as u64);
+        totals.memo_duplicate_handles = totals
+            .memo_duplicate_handles
+            .saturating_add((hids.len() - unique.len()) as u64);
+        let Some(reservation) = self.session.reserve_reusable_result(bytes) else {
+            totals.memo_skipped_bytes = totals.memo_skipped_bytes.saturating_add(bytes as u64);
+            return None;
+        };
+        totals.memo_admitted_bytes = totals.memo_admitted_bytes.saturating_add(bytes as u64);
+        let charge = Arc::new(reservation);
+        let mut unique_outputs = Vec::with_capacity(unique.len());
+        for (idx, dev) in unique.into_iter().enumerate() {
+            if self.cancel_token.is_cancelled() {
+                return None;
+            }
+            let payload = self.session.readback_tensor(dev).ok()?;
+            if self.session.tensor_store().is_cuda_device(dev) {
+                totals.memo_d2h_bytes = totals.memo_d2h_bytes.saturating_add(dev.byte_len());
+                totals.host_sync_count = totals.host_sync_count.saturating_add(1);
+            }
+            if payload.len() as u64 != dev.byte_len() {
+                return None;
+            }
+            unique_outputs.push((dev.desc().clone(), Arc::new(payload)));
+            if self.cancel_reusable_snapshot_after_readback == Some(idx) {
+                self.cancel_token.cancel();
+            }
+        }
+        if !self.cancel_token.is_cancelled() {
+            self.session.insert_reusable_result(
+                key,
+                ReusableCachedOutputs {
+                    charge,
+                    unique_outputs,
+                    output_alias_indices,
+                },
+            );
+        }
+        Some(())
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -5718,6 +5809,15 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn forget_llm_prefix_scope(&mut self, project: &str) -> usize {
+        {
+            let mut queue = self
+                .reusable_commit_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            queue.retain(|(key, _)| {
+                !super::session::matches_project(key.authority_scope.as_deref(), project)
+            });
+        }
         self.session.forget_llm_prefix_scope(project)
     }
 
@@ -5830,43 +5930,8 @@ impl RequestHost for SessionRequestHost<'_> {
             .map(|mut q| std::mem::take(&mut *q))
             .unwrap_or_default();
         for (key, hids) in pending {
-            if hids.is_empty() {
-                continue;
-            }
-            let mut backing_to_unique: HashMap<u64, usize> = HashMap::new();
-            let mut unique_outputs: Vec<(TensorDesc, Arc<Vec<u8>>)> = Vec::new();
-            let mut output_alias_indices: Vec<usize> = Vec::with_capacity(hids.len());
-            let mut ok = true;
-            for hid in hids {
-                let Some(dev_id) = self.handles.get(&hid).cloned() else {
-                    ok = false;
-                    break;
-                };
-                if let Some(&u_idx) = backing_to_unique.get(&dev_id.id()) {
-                    output_alias_indices.push(u_idx);
-                    continue;
-                }
-                match self.session.readback_tensor(&dev_id) {
-                    Ok(bytes) => {
-                        let u_idx = unique_outputs.len();
-                        backing_to_unique.insert(dev_id.id(), u_idx);
-                        unique_outputs.push((dev_id.desc().clone(), Arc::new(bytes)));
-                        output_alias_indices.push(u_idx);
-                    }
-                    Err(_) => {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-            if ok {
-                self.session.insert_reusable_result(
-                    key,
-                    ReusableCachedOutputs {
-                        unique_outputs,
-                        output_alias_indices,
-                    },
-                );
+            if !hids.is_empty() && key.authority_scope == self.authority_scope {
+                let _ = self.snapshot_reusable(key, &hids);
             }
         }
     }
@@ -5883,7 +5948,14 @@ impl RequestHost for SessionRequestHost<'_> {
         let mut unique_devs: Vec<DeviceTensorId> = Vec::with_capacity(cached.unique_outputs.len());
         for (desc, bytes) in &cached.unique_outputs {
             match self.session.import_tensor(desc.clone(), bytes) {
-                Ok(dev_id) => unique_devs.push(dev_id),
+                Ok(dev_id) => {
+                    if self.session.tensor_store().is_cuda_device(&dev_id) {
+                        let totals = &mut self.transfer_totals;
+                        totals.memo_h2d_bytes =
+                            totals.memo_h2d_bytes.saturating_add(dev_id.byte_len());
+                    }
+                    unique_devs.push(dev_id);
+                }
                 Err(err) => {
                     for dev in unique_devs {
                         let _ = self.session.release_tensor(&dev);
