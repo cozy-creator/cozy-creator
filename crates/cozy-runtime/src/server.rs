@@ -33,7 +33,6 @@ use tensorfs::sha256::hex_digest;
 use tensorfs::store::{Checkpoint, ObjectFetcher, ReadOnlyStore};
 
 use cozy_plugin_spec::LlmUnavailable;
-use face_swap::{FaceIdentityBindings, extract_face_identity_bindings};
 use crate::host_binding::{
     AppBinding, AppOutputs, LoadCtx, PrepareMeta, ResolvePreparedError, RunCtx, RunPolicies,
 };
@@ -272,8 +271,6 @@ struct LoadedConstruction {
     tokenizer_2: Option<Arc<Tokenizer>>,
     #[allow(dead_code)]
     slots: BTreeMap<String, LoadedSlot>,
-    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
-    face_identity_bindings: FaceIdentityBindings,
     /// Fallback TensorFS store root (`ServerConfig.root`) used when opening per-invoke
     /// `weights: true` checkpoints delivered in `Invoke.sources` (such as `moss-image`'s
     /// `edit_lora` slot).
@@ -875,12 +872,12 @@ impl PreparedState {
     }
 }
 
-/// Metadata for a loaded weightless construction (e.g. `cozy model quantize` recipes) inside a
-/// unified multi-package `cozy-runtime` process.
+/// Metadata for a loaded weightless construction (e.g. `cozy model quantize` recipes or CPU-only
+/// `#[entrypoint]` workflow packages) inside a unified multi-package `cozy-runtime` process.
 struct WeightlessConstruction {
-    #[allow(dead_code)]
     application: String,
     package_interface: Option<Value>,
+    entrypoint_package: Option<String>,
 }
 
 /// Snapshot of runtime settings shared with [`BackgroundPrewarmCoordinator`] so out-of-band
@@ -1580,10 +1577,10 @@ fn foreign_weights_detail(
     weights: &ResolvedCheckpoint,
 ) -> Option<String> {
     let declared = interface?.get("family")?.as_str()?;
-    let plugin = registry.resolve(declared)?.plugin_spec().id;
+    let plugin = registry.resolve(declared)?.spec().id;
     if registry
         .resolve(weights.family())
-        .is_some_and(|p| p.plugin_spec().id == plugin)
+        .is_some_and(|p| p.spec().id == plugin)
     {
         return None;
     }
@@ -1952,12 +1949,16 @@ impl ExecutorSession {
                 let mut live_vmm_weight_bytes = 0u64;
                 let mut any_vmm_on_dev = false;
                 let mut any_mapped_vmm_on_dev = false;
+                let runner_weight_bytes = c
+                    .warm_runner
+                    .with_runner(|r| r.resident_weight_vram_bytes(dev))
+                    .unwrap_or(0);
                 for eng in &engines {
                     if eng.device_ordinal() == dev {
                         let eng_vmm_bytes = eng.vmm_weight_vram_bytes();
                         if eng.use_vmm_streaming() {
                             any_vmm_on_dev = true;
-                            if eng_vmm_bytes > 0 {
+                            if eng_vmm_bytes > 0 || runner_weight_bytes > 0 {
                                 any_mapped_vmm_on_dev = true;
                             }
                         }
@@ -1968,6 +1969,9 @@ impl ExecutorSession {
                                 live_vmm_weight_bytes.saturating_add(eng_vmm_bytes);
                         }
                     }
+                }
+                if is_primary_cache_owner {
+                    live_vmm_weight_bytes = live_vmm_weight_bytes.max(runner_weight_bytes);
                 }
                 let tier = match c.warm_runner.residency() {
                     Some(WarmResidency::Gpu) => {
@@ -2028,6 +2032,28 @@ impl ExecutorSession {
         iface.or(self.package_interface.as_ref()).is_some_and(|iface| {
             api::interface::entrypoint(iface, api::interface::RECIPES).is_some()
         })
+    }
+
+    fn weightless_entrypoint_family(
+        &self,
+        iface: Option<&Value>,
+        application: &str,
+    ) -> Option<String> {
+        let iface = iface.or(self.package_interface.as_ref());
+        let candidates = [
+            iface.and_then(|d| d.get("package").and_then(Value::as_str)),
+            iface.and_then(|d| d.get("family").and_then(Value::as_str)),
+            (!application.is_empty()).then_some(application),
+            (!self.application.is_empty()).then_some(self.application.as_str()),
+        ];
+        for cand in candidates.into_iter().flatten() {
+            if let Some(pkg) = self.plugin_host.registry().resolve(cand)
+                && pkg.mount_plan.is_none()
+            {
+                return Some(pkg.spec().id.to_owned());
+            }
+        }
+        None
     }
 
     fn sync_prewarm_context(&self) {
@@ -3076,12 +3102,19 @@ impl ExecutorSession {
             Err(e) => return refusal("load", "weight_validation_failed", &e.to_string()),
         };
         if bindings.is_empty() {
-            if self.has_quantize_entrypoint_for(construction_interface.as_ref()) {
+            let weightless_pkg = self.weightless_entrypoint_family(
+                construction_interface.as_ref(),
+                &construction_application,
+            );
+            if weightless_pkg.is_some()
+                || self.has_quantize_entrypoint_for(construction_interface.as_ref())
+            {
                 self.weightless_constructions.insert(
                     load.construction,
                     WeightlessConstruction {
                         application: construction_application,
                         package_interface: construction_interface,
+                        entrypoint_package: weightless_pkg,
                     },
                 );
                 return Frame {
@@ -3185,12 +3218,7 @@ impl ExecutorSession {
                 || slot_lower == "text_connectors"
                 || slot_lower.ends_with(".connectors");
             let has_connectors_comp = ck.header().component("connectors").is_some()
-                || ck.header().component("text_connectors").is_some()
-                || ck
-                    .header()
-                    .components()
-                    .iter()
-                    .any(ltx_2_5::looks_like_ltx25_connectors_component);
+                || ck.header().component("text_connectors").is_some();
             if has_connectors_comp {
                 if is_explicit_connectors_slot {
                     connectors_checkpoint = Some(Arc::clone(&ck));
@@ -3201,29 +3229,11 @@ impl ExecutorSession {
             }
 
             if text_connector_checkpoint.is_none()
-                && (ck
-                    .header()
-                    .component("text_connector")
-                    .is_some_and(minimax_h3::looks_like_ph3_text_connector_component)
-                    || ck
-                        .header()
-                        .components()
-                        .iter()
-                        .any(minimax_h3::looks_like_ph3_text_connector_component))
+                && ck.header().component("text_connector").is_some()
             {
                 text_connector_checkpoint = Some(Arc::clone(&ck));
             }
-            if flash_vsr_checkpoint.is_none()
-                && (ck
-                    .header()
-                    .component(relayvsr::FLASH_COMPONENT_NAME)
-                    .is_some_and(relayvsr::looks_like_flash_vsr_component)
-                    || ck
-                        .header()
-                        .components()
-                        .iter()
-                        .any(relayvsr::looks_like_flash_vsr_component))
-            {
+            if flash_vsr_checkpoint.is_none() && ck.header().component("flash").is_some() {
                 flash_vsr_checkpoint = Some(Arc::clone(&ck));
             }
 
@@ -3235,17 +3245,7 @@ impl ExecutorSession {
                 || slot_lower.ends_with(".upscaler");
             let has_latent_upsampler_comp = ck.header().component("latent_upsampler").is_some()
                 || ck.header().component("upsampler").is_some()
-                || ck.header().component("upscaler").is_some()
-                || ck
-                    .header()
-                    .components()
-                    .iter()
-                    .any(ltx_2_5::looks_like_ltx25_latent_upsampler_component)
-                || ck
-                    .header()
-                    .components()
-                    .iter()
-                    .any(steppe_h3_video::looks_like_steppe_h3_video_component);
+                || ck.header().component("upscaler").is_some();
             if has_latent_upsampler_comp {
                 if is_explicit_latent_upsampler_slot {
                     latent_upsampler_checkpoint = Some(Arc::clone(&ck));
@@ -3257,12 +3257,7 @@ impl ExecutorSession {
 
             let is_explicit_vocoder_slot =
                 slot_lower == "vocoder" || slot_lower.ends_with(".vocoder");
-            let has_vocoder_comp = ck.header().component("vocoder").is_some()
-                || ck
-                    .header()
-                    .components()
-                    .iter()
-                    .any(ltx_2_5::looks_like_ltx25_vocoder_component);
+            let has_vocoder_comp = ck.header().component("vocoder").is_some();
             if has_vocoder_comp {
                 if is_explicit_vocoder_slot {
                     vocoder_checkpoint = Some(Arc::clone(&ck));
@@ -3389,7 +3384,7 @@ impl ExecutorSession {
             );
         }
 
-        let Some((primary_checkpoint, mut model)) = primary else {
+        let Some((primary_checkpoint, model)) = primary else {
             let detail = first_arch_err
                 .map(|e| e.to_string())
                 .unwrap_or_else(|| "No supported model architecture was found in this run's model checkpoints.".into());
@@ -3399,23 +3394,6 @@ impl ExecutorSession {
             text_encoder_binding = None;
             text_encoder_weights_fingerprint = None;
             text_encoder_model_name = None;
-        }
-
-        // If a separate `Load.models` binding carries a `p-h3-image` FP32 `text_connector`
-        // alongside the shared 638-tensor H3 DiT (and no `audio_vae`), upgrade `minimax-h3` ->
-        // `p-h3-image`.
-        if model.family() == "minimax-h3"
-            && text_connector_checkpoint.is_some()
-            && audio_vae_checkpoint.is_none()
-            && primary_checkpoint.header().component("audio_vae").is_none()
-            && let Some(dit_comp) = primary_checkpoint.header().component("transformer")
-        {
-            match minimax_h3::PH3ImageModel::from_component(dit_comp) {
-                Ok(ph3_model) => {
-                    model = ResolvedCheckpoint::from_dit(Box::new(ph3_model));
-                }
-                Err(e) => return refusal("load", "unsupported_architecture", &e.to_string()),
-            }
         }
         if let Some(detail) = foreign_weights_detail(
             self.plugin_host.registry(),
@@ -3513,10 +3491,6 @@ impl ExecutorSession {
             LlmTe { binding, servable }
         });
 
-        let face_identity_bindings = extract_face_identity_bindings(
-            &primary_checkpoint,
-            slots.iter().map(|(k, s)| (k.as_str(), &s.checkpoint)),
-        );
         let mut loaded = LoadedConstruction {
             application: construction_application,
             package_interface: construction_interface,
@@ -3537,7 +3511,6 @@ impl ExecutorSession {
             tokenizer,
             tokenizer_2,
             slots,
-            face_identity_bindings,
             store_root: self.config.root.clone(),
             warm_runner: Arc::new(ConstructionWarmCache::new()),
         };
@@ -3790,31 +3763,6 @@ impl ExecutorSession {
                 ..Frame::default()
             };
         }
-        let Some(loaded) = self.constructions.get(&prep.construction) else {
-            return refusal(
-                "prepare_request",
-                "unknown_construction",
-                &format!("construction {:?} is not loaded", prep.construction),
-            );
-        };
-        let output_schema = Self::resolve_output_schema_for(
-            loaded
-                .package_interface
-                .as_ref()
-                .or(self.package_interface.as_ref()),
-            &prep.entrypoint,
-        );
-        let construction_app = if loaded.application.is_empty() {
-            self.application.as_str()
-        } else {
-            loaded.application.as_str()
-        };
-
-        let family = loaded.family();
-        let variant = loaded.variant_name();
-        let block_count = loaded.block_count();
-        let residency_mode = loaded.residency_mode_value();
-
         let make_prepare_err = |request_id: String, detail: String| Frame {
             reply: "prepare_request".into(),
             ok: false,
@@ -3840,8 +3788,87 @@ impl ExecutorSession {
             ..Frame::default()
         };
 
-        // Strassen v1 `ModelPlugin` registry dispatch (`cr-406`, `cr-410` Wave 5); companion
-        // workflows such as `_/orbit` are owned by their family plugin (`MinimaxH3Plugin`).
+        if !self.constructions.contains_key(&prep.construction)
+            && let Some(wl) = self.weightless_constructions.get(&prep.construction)
+            && let Some(ref pkg_id) = wl.entrypoint_package
+        {
+            let output_schema = Self::resolve_output_schema_for(
+                wl.package_interface
+                    .as_ref()
+                    .or(self.package_interface.as_ref()),
+                &prep.entrypoint,
+            );
+            let construction_app = if wl.application.is_empty() {
+                self.application.as_str()
+            } else {
+                wl.application.as_str()
+            };
+            let meta = PrepareMeta {
+                application: construction_app,
+                variant_name: pkg_id,
+                block_count: 0,
+                residency_mode: None,
+                output_schema: Some(&output_schema),
+                encode_only: false,
+            };
+            let prep_call = match self.plugin_host.prepare_request(
+                pkg_id,
+                &prep.entrypoint,
+                &prep.payload.0,
+                &meta,
+            ) {
+                Ok(c) => c,
+                Err(detail) => return make_prepare_err(prep.request_id, detail),
+            };
+            let features = prep_call.features.clone();
+            let geometry = prep_call.geometry;
+            let adjustments = prep_call.adjustments.clone();
+            let variant_name = prep_call.hints.variant_override.clone();
+            let cancelled = acquire_cancel_flag(&self.cancelled_ids, &prep.request_id);
+            self.prepared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .apps
+                .insert(
+                    prep.request_id.clone(),
+                    PreparedPluginEntry {
+                        construction: prep.construction,
+                        call: prep_call,
+                        geometry,
+                        adjustments,
+                        variant_name,
+                        cancelled,
+                    },
+                );
+            return make_prepare_ok(prep.request_id, features);
+        }
+
+        let Some(loaded) = self.constructions.get(&prep.construction) else {
+            return refusal(
+                "prepare_request",
+                "unknown_construction",
+                &format!("construction {:?} is not loaded", prep.construction),
+            );
+        };
+        let output_schema = Self::resolve_output_schema_for(
+            loaded
+                .package_interface
+                .as_ref()
+                .or(self.package_interface.as_ref()),
+            &prep.entrypoint,
+        );
+        let construction_app = if loaded.application.is_empty() {
+            self.application.as_str()
+        } else {
+            loaded.application.as_str()
+        };
+
+        let family = loaded.family();
+        let variant = loaded.variant_name();
+        let block_count = loaded.block_count();
+        let residency_mode = loaded.residency_mode_value();
+
+        // Pure `#[entrypoint]` package dispatch (`Owner decision 2026-12-22`).
         if self.plugin_host.registry().contains(family) {
             let meta = PrepareMeta {
                 application: construction_app,
@@ -3849,7 +3876,7 @@ impl ExecutorSession {
                 block_count,
                 residency_mode,
                 output_schema: Some(&output_schema),
-                encode_only: qwen_lm::is_encode_only_gemma4_unified(&loaded.primary_checkpoint),
+                encode_only: false,
             };
             let prep_call = match self.plugin_host.prepare_request(
                 family,
@@ -3871,7 +3898,7 @@ impl ExecutorSession {
             let features = prep_call.features.clone();
             let geometry = prep_call.geometry;
             let adjustments = prep_call.adjustments.clone();
-            let variant_name = prep_call.invocation.variant_override.clone();
+            let variant_name = prep_call.hints.variant_override.clone();
             let cancelled = acquire_cancel_flag(&self.cancelled_ids, &prep.request_id);
             self.prepared
                 .lock()
@@ -3891,6 +3918,18 @@ impl ExecutorSession {
             return make_prepare_ok(prep.request_id, features);
         }
 
+        if self.plugin_host.registry().is_known_unmigrated(family) {
+            return Frame {
+                request_id: prep.request_id,
+                ..refusal(
+                    "prepare_request",
+                    "model_unmigrated",
+                    &format!(
+                        "family `{family}` ({variant}) has not yet migrated onto #[entrypoint] + req.sample"
+                    ),
+                )
+            };
+        }
         make_prepare_err(
             prep.request_id,
             format!("family `{family}` ({variant}) is not registered in PluginRegistry"),
@@ -4834,10 +4873,15 @@ impl ExecutorSession {
             .iter()
             .any(|e| e.device_ordinal() == dev && e.use_vmm_streaming());
         let incoming_resident_weight_bytes = if incoming_already_on_gpu && incoming_uses_vmm {
-            incoming_engines
+            let runner_weight_bytes = incoming
+                .warm_runner
+                .with_runner(|r| r.resident_weight_vram_bytes(dev))
+                .unwrap_or(0);
+            let vmm_bytes = incoming_engines
                 .iter()
                 .filter(|e| e.device_ordinal() == dev)
-                .fold(0u64, |acc, e| acc.saturating_add(e.vmm_weight_vram_bytes()))
+                .fold(0u64, |acc, e| acc.saturating_add(e.vmm_weight_vram_bytes()));
+            runner_weight_bytes.max(vmm_bytes)
         } else if incoming_already_on_gpu {
             weight_bytes
         } else {
@@ -5144,13 +5188,19 @@ impl ExecutorSession {
                                 any(target_os = "linux", target_os = "windows")
                             ))]
                             {
+                                let dev = ctx.gpu_id();
+                                let runner_weight_bytes = c
+                                    .warm_runner
+                                    .with_runner(|r| r.resident_weight_vram_bytes(dev))
+                                    .unwrap_or(0);
                                 let mapped: u64 = engines
                                     .iter()
-                                    .filter(|e| e.device_ordinal() == ctx.gpu_id())
+                                    .filter(|e| e.device_ordinal() == dev)
                                     .map(|e| e.vmm_weight_vram_bytes())
                                     .sum();
-                                if mapped > 0 {
-                                    mapped
+                                let resident = mapped.max(runner_weight_bytes);
+                                if resident > 0 {
+                                    resident
                                 } else {
                                     c.estimated_gpu_weight_bytes()
                                 }
@@ -5313,6 +5363,49 @@ impl ExecutorSession {
                 &varena_after,
                 t_obs.elapsed().as_secs_f64() * 1000.0,
             );
+            if let Some((vt, pinned_up)) = self
+                .constructions
+                .get(&construction)
+                .and_then(|c| {
+                    c.warm_runner.with_runner_mut(|r| {
+                        crate::warm_cache::WarmCacheValue::take_vram_telemetry(r, &request_id)
+                    })
+                })
+                .flatten()
+            {
+                let vram_obs = json!({
+                    "name": "kernel.vram",
+                    "value": format!(
+                        "peak_mib={:.1} end_mib={:.1} pinned_mib={:.1} uploaded_mib={:.1} cap_mib={} src={} interval_ms={}",
+                        vt.peak_vram_bytes as f64 / (1024.0 * 1024.0),
+                        vt.end_residency_bytes as f64 / (1024.0 * 1024.0),
+                        vt.end_resident_pinned_bytes as f64 / (1024.0 * 1024.0),
+                        pinned_up.unwrap_or(0) as f64 / (1024.0 * 1024.0),
+                        vt.vram_cap_bytes
+                            .map(|b| format!("{:.1}", b as f64 / (1024.0 * 1024.0)))
+                            .unwrap_or_else(|| "uncapped".into()),
+                        vt.sample_source,
+                        vt.sampling_interval_ms,
+                    ),
+                    "fields": {
+                        "component": family_label,
+                        "peak_used_bytes": vt.peak_vram_bytes,
+                        "peak_plan_vram_bytes": vt.peak_plan_vram_bytes,
+                        "end_used_bytes": vt.end_residency_bytes,
+                        "total_vram_bytes": vt.total_vram_bytes,
+                        "end_resident_pinned_bytes": vt.end_resident_pinned_bytes,
+                        "pinned_uploaded_last_run_bytes": pinned_up,
+                        "vram_cap_bytes": vt.vram_cap_bytes,
+                        "sampling_source": vt.sample_source,
+                        "sampling_interval_ms": vt.sampling_interval_ms,
+                        "sample_count": vt.sample_count,
+                    }
+                });
+                match &mut frame.observations {
+                    Value::Array(arr) => arr.push(vram_obs),
+                    _ => frame.observations = Value::Array(vec![vram_obs]),
+                }
+            }
         }
         res
     }
@@ -5600,6 +5693,112 @@ impl ExecutorSession {
                 Ok((result_ref, Vec::new()))
             })();
             return Ok(finalize_spool_result(res, &invoke, 0, false, t0));
+        }
+
+        // Weightless CPU-only `#[entrypoint]` package invoke (e.g. multi-child workflow packages
+        // executing on CPU while dispatching typed GPU children through `Engine::calls`).
+        if !self.constructions.contains_key(&invoke.construction)
+            && let Some(wl) = self.weightless_constructions.get(&invoke.construction)
+            && let Some(ref pkg_id) = wl.entrypoint_package
+        {
+            let mut prepared_app = match prepared_app {
+                Some(p) if p.construction == invoke.construction => p,
+                Some(p) => {
+                    clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                    return Ok(refusal(
+                        "invoke",
+                        "invalid_request",
+                        &format!(
+                            "invoke construction {:?} does not match prepare_request construction {:?}",
+                            invoke.construction, p.construction
+                        ),
+                    ));
+                }
+                None => {
+                    clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                    return Ok(refusal(
+                        "invoke",
+                        "invalid_request",
+                        "invoke without prepare_request",
+                    ));
+                }
+            };
+            let cancel_flag = Arc::clone(&prepared_app.cancelled);
+            let _cancel_flag_guard = CancelFlagGuard::new(
+                Arc::clone(&self.cancelled_ids),
+                invoke.request_id.clone(),
+            );
+            let output_schema = Self::resolve_output_schema_for(
+                wl.package_interface
+                    .as_ref()
+                    .or(self.package_interface.as_ref()),
+                &invoke.entrypoint,
+            );
+            let pkg_id = pkg_id.clone();
+            if let Err(err) = self.plugin_host.resolve_prepared_inputs(
+                &pkg_id,
+                &mut prepared_app.call,
+                &invoke.inputs,
+            ) {
+                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                return match err {
+                    ResolvePreparedError::NotStaged(staged_err) => {
+                        Ok(input_not_staged_invoke_frame(invoke.request_id, &staged_err, t0))
+                    }
+                    ResolvePreparedError::TypeMismatch(detail) => {
+                        Ok(refusal("invoke", "invalid_request", &detail))
+                    }
+                };
+            }
+            let (plugin_call, mut adjustments) = (prepared_app.call, prepared_app.adjustments);
+            let work_base = invoke.scratch.as_deref().unwrap_or(invoke.spool.as_path());
+            let policies = RunPolicies {
+                device: 0,
+                vram_budget_bytes: 0,
+                vram_cap_bytes: None,
+                sidecar_path: PathBuf::new(),
+                profile: plugin_call.profile,
+                attention_backend: plugin_call.attention_backend,
+                quant_policy: strassen::adapter::QuantPolicy::auto(),
+            };
+            let mut run_ctx = RunCtx::new(
+                &invoke.request_id,
+                Arc::clone(&cancel_flag),
+                writer,
+                policies,
+            )
+            .with_scratch_base(work_base);
+            if let Some(ref dispatcher) = self.child_dispatcher {
+                run_ctx = run_ctx.with_child_dispatcher(Arc::clone(dispatcher));
+                if let Some(permit) = dispatcher.wait_permit() {
+                    run_ctx = run_ctx.with_wait_permit(permit);
+                }
+            }
+            let app_res = self
+                .plugin_host
+                .execute_weightless(&pkg_id, plugin_call, &mut run_ctx)
+                .map_err(map_strassen_invoke_err);
+            adjustments.extend(run_ctx.take_warnings());
+            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+            let app_out = match app_res {
+                Ok(out) => out,
+                Err(err) => {
+                    return invoke_error_to_frame(err, invoke.request_id, &pkg_id, 0, 0, t0);
+                }
+            };
+            if app_out.is_cancelled() {
+                return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
+            }
+            return Ok(attach_frame_adjustments(
+                finalize_spool_result(
+                    write_plugin_spool_outputs(&invoke, &output_schema, &pkg_id, &app_out),
+                    &invoke,
+                    0,
+                    false,
+                    t0,
+                ),
+                &adjustments,
+            ));
         }
 
         if !self.constructions.contains_key(&invoke.construction) {
@@ -6036,7 +6235,7 @@ impl ExecutorSession {
             {
                 // A prompt no native encoder can serve is refused before idle models are evicted
                 // for it (cr-445).
-                if prepared_app.call.invocation.text_pre_encode.is_some()
+                if !prepared_app.call.hints.output_meta.prompt.is_empty()
                     && self
                         .constructions
                         .get(&invoke.construction)
@@ -6337,7 +6536,7 @@ impl ExecutorSession {
         }
         drop(nccl_guard);
         if let AppOutputs::FollowerCompleted { peak_vram_bytes } = app_out {
-            let peak_vram = peak_vram_bytes.max(verified_peak_vram);
+            let peak_vram = peak_vram_bytes;
             return Ok(attach_frame_adjustments(
                 Frame {
                     reply: "invoke".into(),
@@ -6362,7 +6561,9 @@ impl ExecutorSession {
                 &adjustments,
             ));
         }
-        let peak_vram = app_out.peak_vram_bytes().max(verified_peak_vram);
+        // Stored checkpoint bytes are a capacity estimate. Streamed weights
+        // need never reside simultaneously, so the estimate cannot lower-bound usage.
+        let peak_vram = app_out.peak_vram_bytes();
         Ok(attach_frame_adjustments(
             finalize_spool_result(
                 write_plugin_spool_outputs(
@@ -7481,24 +7682,6 @@ pub(crate) fn estimate_reference_tokens(width: u32, height: u32, ref_image_count
 /// models). Unresolved references prior to `Invoke` staging fall back to snapping
 /// `(output_width, output_height)` at 32 px stride. Total is clamped to
 /// `IDEOGRAM46_MAX_REFERENCE_TOKENS`.
-pub(crate) fn estimate_ideogram46_reference_tokens(
-    output_width: u32,
-    output_height: u32,
-    references: &[crate::media_io::ImageInputSource],
-) -> u32 {
-    if references.is_empty() {
-        return 0;
-    }
-    let mut total = 0u32;
-    for src in references {
-        let (w, h) = src
-            .probe_dimensions()
-            .unwrap_or((output_width, output_height));
-        total = total.saturating_add(ideogram_4_6::snapped_reference_tokens(w, h));
-    }
-    total.min(ideogram_4_6::IDEOGRAM46_MAX_REFERENCE_TOKENS as u32)
-}
-
 /// Whether a model family's GPU runner uses VMM weight paging and can cleanly demote GPU weights
 /// to warm host RAM (`Map(Level::Ram)`) without stranding non-VMM GPU buffers.
 ///
@@ -7730,134 +7913,6 @@ fn probe_cuda_runtime_ready(
         )));
     };
     Ok((device_ordinal, sidecar_path))
-}
-
-/// H3 edit modes are per-invoke Weights parameters, not persistent construction slots.
-/// Only the requested parameter may supply the adapter, even on a warm construction.
-#[cfg(test)]
-fn resolve_h3_plate_lora(
-    invoke: &executor_api::Invoke,
-    loaded_slots: &BTreeMap<String, LoadedSlot>,
-    store_root: Option<&Path>,
-    mode: Option<minimax_h3::plates::PlateMode>,
-    has_explicit_plate_lora: bool,
-    fetcher: Arc<dyn ObjectFetcher>,
-) -> Result<Option<Arc<Checkpoint>>> {
-    fn normalize_digest(raw: &str) -> &str {
-        let trimmed = raw.trim();
-        trimmed.strip_prefix("sha256:").unwrap_or(trimmed)
-    }
-
-    let Some(mode) = mode else { return Ok(None) };
-    let slot = mode.as_str();
-    let full = format!("edit.models.{slot}");
-    if let Some((code, reason)) = invoke
-        .unbound
-        .get(slot)
-        .or_else(|| invoke.unbound.get(&full))
-    {
-        return Err(Error::Weights(format!(
-            "H3 edit adapter {slot:?} is unbound ({code}): {reason}"
-        )));
-    }
-    let digest = match (
-        invoke.sources.get(slot).map(|s| normalize_digest(s)),
-        invoke.sources.get(&full).map(|s| normalize_digest(s)),
-    ) {
-        (Some(a), Some(b)) if a != b => {
-            return Err(Error::Weights(format!(
-                "conflicting H3 edit adapter sources for {slot:?}"
-            )));
-        }
-        (Some(d), _) | (_, Some(d)) => d,
-        _ if has_explicit_plate_lora => return Ok(None),
-        _ => {
-            return Err(Error::Weights(format!(
-                "missing H3 edit adapter source {slot:?}"
-            )));
-        }
-    };
-    if !tensorfs::format::is_digest(digest) {
-        return Err(Error::Weights(format!(
-            "invalid H3 edit adapter digest for {slot:?}"
-        )));
-    }
-    let mut last_error = "no TensorFS store available".to_owned();
-    for path in invoke_source_stores(invoke, loaded_slots, store_root) {
-        match ReadOnlyStore::open(&path).and_then(|store| store.checkpoint_by_digest(digest)) {
-            Ok(ck) => return Ok(Some(Arc::new(ck.with_fetcher(fetcher)))),
-            Err(err) => last_error = err.to_string(),
-        }
-    }
-    Err(Error::Weights(format!(
-        "could not open H3 edit adapter {slot:?} (sha256:{digest}): {last_error}"
-    )))
-}
-
-/// Select the active MiniMax-H3 checkpoints for `trunk`: when `Ref2va` is active (including
-/// `Orbit`), prefer explicit `ref2va_segment_base_model` / `ref2va_segment_turbo_lora` bindings
-/// if present and bound, falling back cleanly to `loaded.primary_checkpoint` / `pdd8_checkpoint`.
-/// When `ref2va_segment_base_model` resolves to a distinct checkpoint carrying its own `vae` /
-/// `audio_vae`, align implicitly inherited VAE checkpoints to that active checkpoint as well.
-#[cfg(test)]
-fn select_minimax_h3_checkpoints(
-    loaded: &LoadedConstruction,
-    invoke: &executor_api::Invoke,
-    trunk: minimax_h3::MinimaxH3Variant,
-) -> minimax_h3::plugin_video_exec::MinimaxH3Checkpoints {
-    let find_slot = |leaf: &str| -> Option<Arc<Checkpoint>> {
-        loaded
-            .slots
-            .iter()
-            .find(|(k, _)| slot_leaf_name(k) == leaf && !is_slot_unbound(invoke, k))
-            .map(|(_, s)| Arc::clone(&s.checkpoint))
-    };
-    let (primary, pdd8) = if trunk == minimax_h3::MinimaxH3Variant::Ref2va {
-        let ref_base = find_slot("ref2va_segment_base_model")
-            .unwrap_or_else(|| Arc::clone(&loaded.primary_checkpoint));
-        let ref_pdd8 =
-            find_slot("ref2va_segment_turbo_lora").or_else(|| loaded.pdd8_checkpoint.clone());
-        (ref_base, ref_pdd8)
-    } else {
-        (
-            Arc::clone(&loaded.primary_checkpoint),
-            loaded.pdd8_checkpoint.clone(),
-        )
-    };
-    let distinct_ref_base = trunk == minimax_h3::MinimaxH3Variant::Ref2va
-        && primary.id().sha256 != loaded.primary_checkpoint.id().sha256;
-    let video_vae = if distinct_ref_base
-        && primary.header().component("vae").is_some()
-        && loaded
-            .vae_checkpoint
-            .as_ref()
-            .is_some_and(|v| v.id().sha256 == loaded.primary_checkpoint.id().sha256)
-    {
-        Some(Arc::clone(&primary))
-    } else {
-        loaded.vae_checkpoint.clone()
-    };
-    let audio_vae = if distinct_ref_base
-        && primary.header().component("audio_vae").is_some()
-        && loaded
-            .audio_vae_checkpoint
-            .as_ref()
-            .is_some_and(|a| a.id().sha256 == loaded.primary_checkpoint.id().sha256)
-    {
-        Some(Arc::clone(&primary))
-    } else {
-        loaded.audio_vae_checkpoint.clone()
-    };
-    minimax_h3::plugin_video_exec::MinimaxH3Checkpoints {
-        primary: Some(primary),
-        plate_lora: None,
-        video_vae,
-        audio_vae,
-        pdd8_overlay_bytes: None,
-        pdd8_checkpoint: pdd8,
-        regenerate_lora: loaded.regenerate_lora_checkpoint.clone(),
-        latent_upscaler: loaded.latent_upsampler_checkpoint.clone(),
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -8903,6 +8958,17 @@ fn write_plugin_spool_outputs(
         }
         AppOutputs::TextBatch { texts, extra_doc_fields, .. } => {
             write_text_spool_doc(&invoke.spool, "texts", json!(texts), extra_doc_fields)
+        }
+        AppOutputs::Json { document, .. } => {
+            validate_spool_dir(&invoke.spool)?;
+            let doc_bytes = serde_json::to_vec(document)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            write_spool_file_checked(&invoke.spool.join(RESULT_DOCUMENT), &doc_bytes)?;
+            let result_ref = ResultRef {
+                digest: format!("sha256:{}", hex_digest(&doc_bytes)),
+                length: doc_bytes.len() as u64,
+            };
+            Ok((result_ref, Vec::new()))
         }
         AppOutputs::Cancelled { .. } => Err(io::Error::new(
             io::ErrorKind::Interrupted,
@@ -10700,7 +10766,7 @@ mod tests {
     use tensorfs::store::Store;
 
     use super::*;
-    use flux_2::Flux2Model;
+    use flux_3_klein::Flux3KleinModel;
 
     fn align_chunk(offset: u64) -> u64 {
         let align = tensorfs::format::ALIGN;
@@ -10708,7 +10774,7 @@ mod tests {
     }
 
     fn build_synthetic_flux2_header_cbor() -> Vec<u8> {
-        let model = Flux2Model::dev();
+        let model = Flux3KleinModel::distilled();
         let mut cursor = 0u64;
         let mut tensors = Vec::new();
         for exp in model.expected_tensors() {
@@ -10750,9 +10816,7 @@ mod tests {
         let path = dir.path().join("model.cozytensors");
         fs::write(&path, build_synthetic_flux2_header_cbor()).unwrap();
         for (application, component, expected_ok) in [
-            ("flux_2:app", "transformer", true),
-            ("flux_3_klein:app", "transformer", false),
-            ("flux_2:app", "vae", false),
+            ("flux_3_klein:app", "transformer", true),
             ("flux_3_klein:app", "vae", false),
         ] {
             let mut session = ExecutorSession::new(ServerConfig::default());
@@ -10766,25 +10830,9 @@ mod tests {
             binding.model_binding_path = "generate.models.model".into();
             binding.components = vec![component.into()];
             let reply = session.handle_command(Command::Load(load)).unwrap();
-            assert_eq!(reply.ok, expected_ok, "declared {application} {component}, supplied Flux 2 weights");
+            assert_eq!(reply.ok, expected_ok, "declared {application} {component}, supplied Klein weights");
             assert_eq!(session.constructions.contains_key("c1"), expected_ok);
         }
-        // Hunyuan Image 3's Canvas image tool binds only `image.models.full` when turbo is off.
-        // Before the fix it fell through to detection, which loaded these FLUX.2 weights.
-        let mut session = ExecutorSession::new(ServerConfig::default());
-        let Command::Start(mut start) = sample_start_command() else { unreachable!() };
-        start.application = "hunyuan_image_3:app".into();
-        assert!(session.handle_command(Command::Start(start)).unwrap().ok);
-        let Command::Load(mut load) = sample_load_command(&path) else { unreachable!() };
-        let binding = &mut load.models[0];
-        binding.application = "hunyuan_image_3:app".into();
-        binding.model_parameter_name = "full".into();
-        binding.model_binding_path = "image.models.full".into();
-        binding.components = vec!["model".into()];
-        let reply = session.handle_command(Command::Load(load)).unwrap();
-        assert!(!reply.ok, "Hunyuan Image 3 `full` accepted FLUX.2 weights");
-        assert!(reply.detail.contains("requires component model"), "{}", reply.detail);
-        assert!(!session.constructions.contains_key("c1"));
     }
 
     fn load_declared_fixture(application: &str, specs: &[(&str, &str, &Path)]) -> Frame {
@@ -10807,39 +10855,13 @@ mod tests {
     }
 
     #[test]
-    fn declared_checkpoint_binding_skips_applied_adapter_before_krea_network() {
-        let dir = tempfile::tempdir().unwrap();
-        let model = dir.path().join("krea.cozytensors");
-        let edit = dir.path().join("edit.cozytensors");
-        fs::write(&model, build_header_cbor_for_dit(&krea_2::Krea2Model::raw())).unwrap();
-        // A companion can have a transformer component without being a Krea DiT.
-        fs::write(&edit, build_synthetic_flux2_header_cbor()).unwrap();
-        let reply = load_declared_fixture("krea_2:app", &[
-            ("generate.models.edit", "transformer", &edit),
-            ("generate.models.model", "transformer", &model),
-        ]);
-        assert!(reply.ok, "{}", reply.detail);
-    }
-
-    #[test]
-    fn declared_checkpoint_binding_never_inspects_a_lone_adapter() {
-        let dir = tempfile::tempdir().unwrap();
-        let edit = dir.path().join("edit.cozytensors");
-        fs::write(&edit, build_synthetic_flux2_header_cbor()).unwrap();
-        let reply = load_declared_fixture("krea_2:app", &[
-            ("image.models.edit", "transformer", &edit),
-        ]);
-        assert_eq!(reply.code, "weight_validation_failed", "{}", reply.detail);
-    }
-
-    #[test]
     fn declared_checkpoint_binding_prewarm_never_detects_a_companion_as_the_model() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("flux.cozytensors");
+        let path = dir.path().join("klein.cozytensors");
         fs::write(&path, build_synthetic_flux2_header_cbor()).unwrap();
         for (app, binding_path, resolved) in [
-            ("flux_2:app", "generate.models.model", true),
-            ("krea_2:app", "image.models.vae", false),
+            ("flux_3_klein:app", "generate.models.model", true),
+            ("flux_3_klein:app", "generate.models.vae", false),
         ] {
             let session = ExecutorSession::new(ServerConfig::default());
             let coord = session.prewarm_coordinator();
@@ -10857,17 +10879,6 @@ mod tests {
             };
             coord.run_prewarm(0, prewarm, ctx, Arc::new(AtomicBool::new(false)));
             assert_eq!(coord.is_resolved("probe"), resolved, "{binding_path}");
-        }
-    }
-
-    #[test]
-    fn declared_checkpoint_binding_checks_promoted_moss_models() {
-        let dir = tempfile::tempdir().unwrap();
-        let foreign = dir.path().join("flux.cozytensors");
-        fs::write(&foreign, build_synthetic_flux2_header_cbor()).unwrap();
-        for path in ["generate.models.model", "image.models.model"] {
-            let reply = load_declared_fixture("moss_image:app", &[(path, "transformer", &foreign)]);
-            assert_eq!(reply.code, "weight_validation_failed", "{path}: {}", reply.detail);
         }
     }
 
@@ -10896,7 +10907,7 @@ mod tests {
     fn sample_start_command() -> Command {
         Command::Start(Start {
             devices: "cuda:0".into(),
-            application: "flux-2".into(),
+            application: "flux_3_klein:app".into(),
             package_interface: Default::default(),
             call_interfaces: vec![],
             constructions: vec![],
@@ -11242,8 +11253,8 @@ mod tests {
         assert!(decode_base64("AAA=AAAA").is_err());
     }
 
-    fn build_synthetic_minimax_h3_header_cbor() -> Vec<u8> {
-        let model = minimax_h3::MinimaxH3Model::ref2va();
+    fn build_synthetic_klein_base_header_cbor() -> Vec<u8> {
+        let model = Flux3KleinModel::base();
         let mut cursor = 0u64;
         let mut tensors = Vec::new();
         for exp in model.expected_tensors() {
@@ -11269,7 +11280,7 @@ mod tests {
         };
         let comp = Component {
             name: model.component_name().into(),
-            class: ClassRef::new("diffusers", "0.36.0", "MiniMaxH3Transformer3DModel"),
+            class: ClassRef::new("diffusers", "0.36.0", "Flux2Transformer2DModel"),
             config: Config::new(),
             tensors,
             assets: BTreeMap::new(),
@@ -11279,8 +11290,8 @@ mod tests {
         header.to_cbor().unwrap()
     }
 
-    fn build_synthetic_minimax_h3_with_text_encoder_header_cbor() -> Vec<u8> {
-        let model = minimax_h3::MinimaxH3Model::ref2va();
+    fn build_synthetic_klein_with_text_encoder_header_cbor() -> Vec<u8> {
+        let model = Flux3KleinModel::base();
         let mut cursor = 0u64;
         let mut tensors = Vec::new();
         for exp in model.expected_tensors() {
@@ -11319,7 +11330,7 @@ mod tests {
         };
         let dit_comp = Component {
             name: model.component_name().into(),
-            class: ClassRef::new("diffusers", "0.36.0", "MiniMaxH3Transformer3DModel"),
+            class: ClassRef::new("diffusers", "0.36.0", "Flux2Transformer2DModel"),
             config: Config::new(),
             tensors,
             assets: BTreeMap::new(),
@@ -11343,8 +11354,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store_root = dir.path().join("executor-root");
         fs::create_dir_all(&store_root).unwrap();
-        let h3_path = dir.path().join("minimax-h3-unified.cozytensors");
-        fs::write(&h3_path, build_synthetic_minimax_h3_with_text_encoder_header_cbor()).unwrap();
+        let klein_path = dir.path().join("klein-unified.cozytensors");
+        fs::write(&klein_path, build_synthetic_klein_with_text_encoder_header_cbor()).unwrap();
 
         let mut session = ExecutorSession::new(ServerConfig {
             default_vram_bytes: 24 * 1024 * 1024 * 1024,
@@ -11356,7 +11367,7 @@ mod tests {
             session
                 .handle_command(Command::Start(Start {
                     devices: "cuda:0".into(),
-                    application: "minimax-h3".into(),
+                    application: "flux_3_klein:app".into(),
                     package_interface: Default::default(),
                     call_interfaces: vec![],
                     constructions: vec![],
@@ -11366,8 +11377,8 @@ mod tests {
                     display_limit: vec![],
                     display_pace: None,
                     dev: false,
-                wasm_module: None,
-                wasm_sha256: None,
+                    wasm_module: None,
+                    wasm_sha256: None,
                 }))
                 .unwrap()
                 .ok
@@ -11375,12 +11386,12 @@ mod tests {
 
         let load_reply = session
             .handle_command(Command::Load(Box::new(Load {
-                construction: "h3-root-fallback".into(),
+                construction: "klein-root-fallback".into(),
                 tensorfs: None,
                 actor: String::new(),
                 devices: "cuda:0".into(),
                 models: vec![Binding {
-                    snapshot: h3_path.to_string_lossy().into_owned(),
+                    snapshot: klein_path.to_string_lossy().into_owned(),
                     store: String::new(),
                     ..Default::default()
                 }],
@@ -11390,13 +11401,11 @@ mod tests {
             .unwrap();
         assert!(load_reply.ok, "Load failed: {:?}", load_reply.detail);
 
-        let loaded = session.constructions.get("h3-root-fallback").unwrap();
-        let te = loaded.llm_te.as_ref().expect("minimax-h3 binds an LLM text encoder");
-        assert_eq!(te.binding.snapshot, h3_path);
+        let loaded = session.constructions.get("klein-root-fallback").unwrap();
+        let te = loaded.llm_te.as_ref().expect("flux3-klein binds an LLM text encoder");
+        assert_eq!(te.binding.snapshot, klein_path);
         assert_eq!(te.binding.store.as_deref(), Some(store_root.as_path()));
         assert_eq!(te.binding.component.as_deref(), Some("text_encoder"));
-        // Synthetic `text_encoder` has empty `Config::new()` (no HF `config.json` / GGUF KV),
-        // so metadata-only qualification refuses it honestly with `llm_unavailable` before GPU work.
         assert!(!te.servable);
     }
 
@@ -11438,132 +11447,26 @@ mod tests {
         header.to_cbor().unwrap()
     }
 
-    /// cr-425: Load holds a package's weights to the plugin its `family` names. Both refusals
-    /// loaded before, when the manifest check was skipped whenever the detected family differed.
     #[test]
-    fn load_refuses_weights_detected_as_another_builtin_family() {
-        let dir = tempfile::tempdir().unwrap();
-        let flux2 = dir.path().join("flux2.cozytensors");
-        let qwen = dir.path().join("qwen-image-2.cozytensors");
-        let h3 = dir.path().join("minimax-h3.cozytensors");
-        fs::write(&flux2, build_synthetic_flux2_header_cbor()).unwrap();
-        fs::write(
-            &qwen,
-            build_header_cbor_for_dit(&qwen_image_2::QwenImage2Model::base_21()),
-        )
-        .unwrap();
-        fs::write(
-            &h3,
-            build_header_cbor_for_dit(&minimax_h3::MinimaxH3Model::fl2va()),
-        )
-        .unwrap();
-        for (application, weights, accepted) in [
-            ("qwen_image_2:app", &flux2, false),
-            // Without its text connector, P-H3 Image's trunk stays `minimax-h3`.
-            ("p_h3_image:app", &h3, false),
-            ("qwen_image_2:app", &qwen, true),
-            // Orbit names `minimax-h3`, whose plugin serves it.
-            ("orbit:app", &h3, true),
-        ] {
-            let mut session = ExecutorSession::new(ServerConfig::default());
-            let Command::Start(mut start) = sample_start_command() else {
-                unreachable!()
-            };
-            start.application = application.into();
-            start.gpu_memory_limit = Some(24 << 30);
-            assert!(session.handle_command(Command::Start(start)).unwrap().ok);
-            let reply = session
-                .handle_command(Command::Load(Box::new(Load {
-                    construction: "c1".into(),
-                    tensorfs: None,
-                    actor: String::new(),
-                    devices: "cuda:0".into(),
-                    models: vec![Binding {
-                        application: application.into(),
-                        snapshot: weights.to_string_lossy().into_owned(),
-                        ..Default::default()
-                    }],
-                    attention_pin: String::new(),
-                    store_leases: Vec::new(),
-                })))
-                .unwrap();
-            let case = format!("{application} with {}", weights.display());
-            assert_eq!(
-                reply.ok, accepted,
-                "{case}: {} {}",
-                reply.code, reply.detail
-            );
-            assert_eq!(session.constructions.contains_key("c1"), accepted, "{case}");
-            if !accepted {
-                assert_eq!(reply.code, "weight_validation_failed", "{case}");
-            }
-        }
-    }
-
-    /// cr-425: each built-in accepts the family its default checkpoints resolve to and refuses every
-    /// other. Orbit's calls run the shared H3 trunk, RMBG 3 is a Fibo 2 transformer, both Kandinsky
-    /// 6 models resolve `kandinsky-6`, and P-H3 Image's checkpoint carries the text connector that
-    /// upgrades its trunk.
-    #[test]
-    fn every_builtin_accepts_only_its_own_detected_family() {
-        const DETECTED: &[(&str, &str)] = &[
-            ("anima:app", "anima"),
-            ("birefnet:app", "bi-ref-net"),
-            ("face_identity:app", "face-identity"),
-            ("fibo_2:app", "fibo-2"),
-            ("flux_2:app", "flux2"),
-            ("flux_3_klein:app", "flux3-klein"),
-            ("hidream_o1:app", "hidream-o1"),
-            ("hunyuan_image_3:app", "hunyuan-image-3"),
-            ("hy_nomas:app", "hy-nomas"),
-            ("ideogram_4_6:app", "ideogram-4-6"),
-            ("kandinsky_6:app", "kandinsky-6"),
-            ("krea_2:app", "krea2"),
-            ("ltx_2_5:app", "ltx25"),
-            ("h3:app", "minimax-h3"),
-            ("minimax_h3_image:app", "minimax-h3-image"),
-            ("moss_image:app", "moss-image"),
-            ("orbit:app", "minimax-h3"),
-            ("p_h3_image:app", "p-h3-image"),
-            ("qwen_image_2:app", "qwen-image-2"),
-            ("relayvsr:app", "relay-vsr"),
-            ("rmbg_3:app", "fibo-2"),
-            ("sdxl:app", "sdxl"),
-            ("upscale_models:app", "upscale-dat2"),
-            ("qwen3:app", "llm"),
-            ("qwen3_5:app", "llm"),
-            ("qwen3_6:app", "llm"),
-            ("qwen4:app", "llm"),
-        ];
+    fn every_registered_builtin_accepts_only_its_own_detected_family() {
         let registry = crate::plugin_host::PluginRegistry::default_builtin();
-        for builtin in api::builtins::all() {
+        let doc = api::builtins::find_by_application("flux_3_klein:app")
+            .expect("flux_3_klein:app")
+            .interface_value();
+        let own = ResolvedCheckpoint::non_dit("flux3-klein", "flux3-klein", "transformer");
+        assert!(foreign_weights_detail(&registry, Some(&doc), &own).is_none());
+        for foreign in ["flux2", "qwen-image-2", "sdxl", "minimax-h3"] {
+            let weights = ResolvedCheckpoint::non_dit(foreign, foreign, "model");
             assert!(
-                DETECTED.iter().any(|&(app, _)| app == builtin.application),
-                "{} needs the family its default checkpoints resolve to",
-                builtin.application
+                foreign_weights_detail(&registry, Some(&doc), &weights).is_some(),
+                "flux_3_klein:app must refuse {foreign} weights"
             );
         }
-        for &(application, own) in DETECTED {
-            let doc = api::builtins::find_by_application(application)
-                .expect(application)
-                .interface_value();
-            for &(_, family) in DETECTED {
-                let weights = ResolvedCheckpoint::non_dit(family, family, "model");
-                let refused = foreign_weights_detail(&registry, Some(&doc), &weights).is_some();
-                assert_eq!(
-                    refused,
-                    family != own,
-                    "{application} with {family} weights"
-                );
-            }
-        }
-        // Unidentified imports keep detection.
-        let flux2 = ResolvedCheckpoint::non_dit("flux2", "flux2", "model");
-        for doc in [
+        for unknown_doc in [
             json!({"format": "cozy.package/1"}),
             json!({"family": "acme-net"}),
         ] {
-            assert!(foreign_weights_detail(&registry, Some(&doc), &flux2).is_none());
+            assert!(foreign_weights_detail(&registry, Some(&unknown_doc), &own).is_none());
         }
     }
 
@@ -11850,145 +11753,41 @@ mod tests {
     }
 
     #[test]
-    fn flux2_dev_turbo_guidance_defaults_to_2_5_and_honors_explicit_override() {
-        // Owner decision (2026-12-16) / cm-003: FLUX.2 [dev] runs Turbo by default (8 steps,
-        // guidance 2.5); explicit `turbo: false` runs the authors' 28-step trade-off at guidance
-        // 4.0 (never 50); Klein 9B/4B always run 4 distilled steps at guidance 1.0 (even when
-        // `turbo: false` is passed, with one warning/adjustment).
-        let p_turbo = prepare_plugin_for_test(
-            "flux2",
-            "generate",
-            "flux-2-dev",
-            &json!({ "prompt": "a greenhouse", "turbo": true }),
-        )
-        .unwrap();
-        assert_eq!(p_turbo.features["turbo"], json!(true));
-        assert_eq!(p_turbo.features["steps"], json!(8));
-        assert!((p_turbo.features["guidance_scale"].as_f64().unwrap() - 2.5).abs() < 1e-5);
-
-        // FLUX.2 [dev] defaults to Turbo on `generate` and `generate_turbo` as well.
-        let p_dev_default = prepare_plugin_for_test(
-            "flux2",
-            "generate",
-            "flux-2-dev",
-            &json!({ "prompt": "a greenhouse" }),
-        )
-        .unwrap();
-        assert_eq!(p_dev_default.features["turbo"], json!(true));
-        assert_eq!(p_dev_default.features["steps"], json!(8));
-        assert!((p_dev_default.features["guidance_scale"].as_f64().unwrap() - 2.5).abs() < 1e-5);
-
-        let p_ep = prepare_plugin_for_test(
-            "flux2",
-            "generate_turbo",
-            "flux-2-dev",
-            &json!({ "prompt": "a greenhouse" }),
-        )
-        .unwrap();
-        assert_eq!(p_ep.features["turbo"], json!(true));
-        assert_eq!(p_ep.features["steps"], json!(8));
-        assert!((p_ep.features["guidance_scale"].as_f64().unwrap() - 2.5).abs() < 1e-5);
-
-        // Explicit `guidance` overrides Turbo default.
-        let p_override = prepare_plugin_for_test(
-            "flux2",
-            "generate_turbo",
-            "flux-2-dev",
-            &json!({ "prompt": "a greenhouse", "turbo": true, "guidance": 3.75 }),
-        )
-        .unwrap();
-        assert!((p_override.features["guidance_scale"].as_f64().unwrap() - 3.75).abs() < 1e-5);
-
-        // Non-turbo FLUX.2 [dev] (`turbo: false`) runs 28 steps (never 50) at guidance 4.0.
-        let p_base = prepare_plugin_for_test(
-            "flux2",
-            "generate",
-            "flux-2-dev",
-            &json!({ "prompt": "a greenhouse", "turbo": false }),
-        )
-        .unwrap();
-        assert_eq!(p_base.features["turbo"], json!(false));
-        assert_eq!(p_base.features["steps"], json!(28));
-        assert!((p_base.features["guidance_scale"].as_f64().unwrap() - 4.0).abs() < 1e-5);
-
-        // Klein 9B always runs 4 distilled steps at guidance 1.0 even if `turbo: false` is sent.
-        let p_klein_img = prepare_plugin_for_test(
-            "flux2",
-            "image",
-            "flux-2-klein-9b",
-            &json!({ "prompt": { "text": "a cabin", "references": [] } }),
-        )
-        .unwrap();
-        assert_eq!(p_klein_img.features["turbo"], json!(false));
-        assert_eq!(p_klein_img.features["steps"], json!(4));
-        assert!((p_klein_img.features["guidance_scale"].as_f64().unwrap() - 1.0).abs() < 1e-5);
-        assert!(p_klein_img.adjustments.is_empty());
-
-        let p_klein_img_off = prepare_plugin_for_test(
-            "flux2",
-            "image",
-            "flux-2-klein-9b",
-            &json!({ "prompt": { "text": "a cabin", "references": [] }, "turbo": false }),
-        )
-        .unwrap();
-        assert_eq!(p_klein_img_off.features["turbo"], json!(false));
-        assert_eq!(p_klein_img_off.features["steps"], json!(4));
-        assert!((p_klein_img_off.features["guidance_scale"].as_f64().unwrap() - 1.0).abs() < 1e-5);
-        assert_eq!(p_klein_img_off.adjustments.len(), 1);
-        assert_eq!(p_klein_img_off.adjustments[0]["field"], "turbo");
-        assert_eq!(p_klein_img_off.adjustments[0]["kind"], "ignored");
-    }
-
-    #[test]
     fn cr366_explicit_image_sizes_snap_and_clamp_with_adjustment_warning() {
-        // 1. Unaligned width/height on FLUX.2 (16px grid) snaps to nearest multiple with 1 adjustment.
-        let p_f2 = prepare_plugin_for_test(
-            "flux2",
+        let p_k = prepare_plugin_for_test(
+            "flux3-klein",
             "generate",
-            "flux-2-klein-9b",
+            "flux-3-klein-9b-distilled",
             &json!({"prompt": "test", "width": 1000, "height": 1000}),
         )
         .unwrap();
-        assert_eq!((p_f2.features["width"].as_u64(), p_f2.features["height"].as_u64()), (Some(1008), Some(1008)));
-        assert_eq!(p_f2.adjustments.len(), 1);
-        assert_eq!(p_f2.adjustments[0]["field"], "size");
-        assert_eq!(p_f2.adjustments[0]["kind"], "adjusted");
+        assert_eq!((p_k.features["width"].as_u64(), p_k.features["height"].as_u64()), (Some(1008), Some(1008)));
+        assert_eq!(p_k.adjustments.len(), 1);
+        assert_eq!(p_k.adjustments[0]["field"], "size");
+        assert_eq!(p_k.adjustments[0]["kind"], "adjusted");
 
-        // 2. Oversized or undersized explicit sides clamp safely within [64, max_side] without refusing.
-        let p_clamp = prepare_plugin_for_test(
-            "qwen-image-2",
-            "generate",
-            "qwen-image-2.1",
-            &json!({"prompt": "test", "width": u32::MAX, "height": 12}),
-        )
-        .unwrap();
-        assert_eq!((p_clamp.features["width"].as_u64(), p_clamp.features["height"].as_u64()), (Some(4096), Some(64)));
-        assert_eq!(p_clamp.adjustments.len(), 1);
-        // Huge u64 values above u32::MAX are clamped without overflow by `SizeRule::snap_explicit_size`.
         let (clamped_u64_w, clamped_u64_h, clamped_warn) =
             strassen_media::SizeRule::new(32, 64, 4096)
                 .snap_explicit_size(9_999_999_999_u64, 12);
         assert_eq!((clamped_u64_w, clamped_u64_h), (4096, 64));
         assert!(clamped_warn.is_some());
 
-        // 3. Already-aligned sizes within bounds emit zero adjustments.
         let p_exact = prepare_plugin_for_test(
-            "sdxl",
+            "flux3-klein",
             "generate",
-            "sdxl",
+            "flux-3-klein-9b-distilled",
             &json!({"prompt": "test", "width": 1024, "height": 1024}),
         )
         .unwrap();
         assert_eq!((p_exact.features["width"].as_u64(), p_exact.features["height"].as_u64()), (Some(1024), Some(1024)));
         assert!(p_exact.adjustments.is_empty());
 
-        // 4. Zero / non-integer values are still rejected loudly.
         assert!(
-            prepare_plugin_for_test("flux2", "generate", "flux-2-klein-9b", &json!({"prompt": "test", "width": 0}))
+            prepare_plugin_for_test("flux3-klein", "generate", "flux-3-klein-9b-distilled", &json!({"prompt": "test", "width": 0}))
                 .is_err()
         );
         assert!(
-            prepare_plugin_for_test("flux2", "generate", "flux-2-klein-9b", &json!({"prompt": "test", "height": -5}))
+            prepare_plugin_for_test("flux3-klein", "generate", "flux-3-klein-9b-distilled", &json!({"prompt": "test", "height": -5}))
                 .is_err()
         );
     }
@@ -12001,177 +11800,17 @@ mod tests {
                 p.features["height"].as_u64().unwrap(),
             )
         };
-        // Owner decision (2026-12-18): Default all image generation/edit models to 4 MP (2048×2048 at 1:1).
-        // 1. FLUX.2: default 4 MP (2048×2048 at 1:1; 1/2/4 MP selectable, upscale 4 MP).
-        let f2_dev = prepare_plugin_for_test("flux2", "generate", "flux-2-dev", &json!({"prompt": "test"})).unwrap();
-        assert_eq!(f2_dev.features["turbo"], json!(true));
-        assert_eq!(f2_dev.features["steps"], json!(8));
-        assert_eq!(wh(&f2_dev), (2048, 2048));
-
-        let f2_dev_base = prepare_plugin_for_test("flux2", "generate", "flux-2-dev", &json!({"prompt": "test", "turbo": false})).unwrap();
-        assert_eq!(f2_dev_base.features["turbo"], json!(false));
-        assert_eq!(f2_dev_base.features["steps"], json!(28));
-        assert_eq!(wh(&f2_dev_base), (2048, 2048));
-
-        let f2_dev_1mp = prepare_plugin_for_test("flux2", "generate", "flux-2-dev", &json!({"prompt": "test", "megapixels": 1})).unwrap();
-        assert_eq!(wh(&f2_dev_1mp), (1024, 1024));
-
-        let f2_dev_4mp = prepare_plugin_for_test("flux2", "generate", "flux-2-dev", &json!({"prompt": "test", "megapixels": 4})).unwrap();
-        assert_eq!(wh(&f2_dev_4mp), (2048, 2048));
-
-        let f2_up_dev = prepare_plugin_for_test("flux2", "upscale", "flux-2-dev", &json!({"image": {"asset": "img-0"}})).unwrap();
-        assert_eq!(f2_up_dev.features["turbo"], json!(true));
-        assert_eq!(f2_up_dev.features["steps"], json!(8));
-        assert_eq!(wh(&f2_up_dev), (2048, 2048));
-
-        let f2_up_klein = prepare_plugin_for_test("flux2", "upscale", "flux-2-klein-4b", &json!({"image": {"asset": "img-0"}})).unwrap();
-        assert_eq!(f2_up_klein.features["turbo"], json!(false));
-        assert_eq!(f2_up_klein.features["steps"], json!(4));
-        assert_eq!(wh(&f2_up_klein), (2048, 2048));
-
-        for klein_variant in ["flux-2-klein-4b", "flux-2-klein-9b"] {
-            let f2_klein_gen = prepare_plugin_for_test("flux2", "generate", klein_variant, &json!({"prompt": "test"})).unwrap();
-            assert_eq!(f2_klein_gen.features["steps"], json!(4), "{klein_variant} generate must default to 4 steps");
-            assert_eq!(wh(&f2_klein_gen), (2048, 2048));
-        }
-        let f2_klein_turbo_false = prepare_plugin_for_test("flux2", "generate", "flux-2-klein-9b", &json!({"prompt": "test", "turbo": false})).unwrap();
-        assert_eq!(f2_klein_turbo_false.features["steps"], json!(4));
-        assert_eq!(f2_klein_turbo_false.adjustments.len(), 1);
-
-        // 2. FLUX.3 Klein: defaults to 4 MP on generate/generate_turbo/image, 4 MP on upscale; honors megapixels 1|2|4.
-        let f3_default = prepare_plugin_for_test("flux3-klein", "generate_turbo", "flux-3-klein-4b", &json!({"prompt": "test"})).unwrap();
+        let f3_default = prepare_plugin_for_test("flux3-klein", "generate_turbo", "flux-3-klein-9b", &json!({"prompt": "test"})).unwrap();
         assert_eq!(wh(&f3_default), (2048, 2048));
-        let f3_1mp = prepare_plugin_for_test("flux3-klein", "generate_turbo", "flux-3-klein-4b", &json!({"prompt": "test", "megapixels": 1})).unwrap();
+        assert_eq!(f3_default.features["turbo"], json!(true));
+        let f3_1mp = prepare_plugin_for_test("flux3-klein", "generate_turbo", "flux-3-klein-9b", &json!({"prompt": "test", "megapixels": 1})).unwrap();
         assert_eq!(wh(&f3_1mp), (1024, 1024));
-        let f3_4mp = prepare_plugin_for_test("flux3-klein", "generate_turbo", "flux-3-klein-4b", &json!({"prompt": "test", "megapixels": 4})).unwrap();
+        let f3_4mp = prepare_plugin_for_test("flux3-klein", "generate_turbo", "flux-3-klein-9b", &json!({"prompt": "test", "megapixels": 4})).unwrap();
         assert_eq!(wh(&f3_4mp), (2048, 2048));
-        let f3_up = prepare_plugin_for_test("flux3-klein", "upscale", "flux-3-klein-4b", &json!({"image": {"asset": "img-0"}})).unwrap();
-        assert_eq!(wh(&f3_up), (2048, 2048));
-
-        // 3. Qwen-Image 2.1: default 4 MP on generate/image, 4 MP on upscale; turbo=true (4 steps) on upscale.
-        let q2_gen = prepare_plugin_for_test("qwen-image-2", "generate", "qwen-image-2.1", &json!({"prompt": "test"})).unwrap();
-        assert_eq!(wh(&q2_gen), (2048, 2048));
-        assert_eq!(q2_gen.features["turbo"], json!(false));
-        assert_eq!(q2_gen.features["steps"], json!(40));
-
-        let q2_4mp = prepare_plugin_for_test("qwen-image-2", "generate", "qwen-image-2.1", &json!({"prompt": "test", "megapixels": 4})).unwrap();
-        assert_eq!(wh(&q2_4mp), (2048, 2048));
-
-        let q2_explicit = prepare_plugin_for_test("qwen-image-2", "generate", "qwen-image-2.1", &json!({"prompt": "test", "width": 512, "height": 512})).unwrap();
-        assert_eq!(wh(&q2_explicit), (512, 512));
-
-        let q2_up = prepare_plugin_for_test("qwen-image-2", "upscale", "qwen-image-2.1", &json!({"image": {"asset": "img-0"}})).unwrap();
-        assert_eq!(q2_up.features["turbo"], json!(true));
-        assert_eq!(q2_up.features["steps"], json!(4));
-        assert_eq!(wh(&q2_up), (2048, 2048));
-
-        // 4. Krea 2: Raw and Turbo both default to 4 MP (2048x2048).
-        let k2_raw = prepare_plugin_for_test("krea2", "generate", "krea-2", &json!({"prompt": "test"})).unwrap();
-        assert_eq!(k2_raw.features["turbo"], json!(false));
-        assert_eq!(wh(&k2_raw), (2048, 2048));
-
-        let k2_turbo = prepare_plugin_for_test("krea2", "generate_turbo", "krea-2", &json!({"prompt": "test"})).unwrap();
-        assert_eq!(k2_turbo.features["turbo"], json!(true));
-        assert_eq!(wh(&k2_turbo), (2048, 2048));
-
-        let k2_turbo_1mp = prepare_plugin_for_test("krea2", "generate_turbo", "krea-2", &json!({"prompt": "test", "megapixels": 1})).unwrap();
-        assert_eq!(wh(&k2_turbo_1mp), (1024, 1024));
-
-        // 5. MOSS-Image: defaults to 4 MP on generate and upscale; honors explicit megapixels.
-        let moss_default = prepare_plugin_for_test("moss-image", "generate", "moss-image", &json!({"prompt": "test"})).unwrap();
-        assert_eq!(wh(&moss_default), (2048, 2048));
-        let moss_1mp = prepare_plugin_for_test("moss-image", "generate", "moss-image", &json!({"prompt": "test", "megapixels": 1})).unwrap();
-        assert_eq!(wh(&moss_1mp), (1024, 1024));
-        let moss_2mp = prepare_plugin_for_test("moss-image", "generate", "moss-image", &json!({"prompt": "test", "megapixels": 2})).unwrap();
-        assert_eq!(wh(&moss_2mp), (1456, 1456));
-        let moss_up = prepare_plugin_for_test("moss-image", "upscale", "moss-image", &json!({"image": {"asset": "img-0"}})).unwrap();
-        assert_eq!(wh(&moss_up), (2048, 2048));
-
-        // 6. Ideogram 4.6: defaults to 4 MP and honors explicit megapixels & aspect_ratio.
-        let id46_default = prepare_plugin_for_test("ideogram-4-6", "generate", "ideogram-4-6-dev", &json!({"prompt": "test"})).unwrap();
-        assert_eq!(wh(&id46_default), (2048, 2048));
-        let id46_16_9_4mp = prepare_plugin_for_test("ideogram-4-6", "image", "ideogram-4-6-dev", &json!({"prompt": "test", "aspect_ratio": "16:9", "megapixels": 4})).unwrap();
-        assert_eq!(wh(&id46_16_9_4mp), (2736, 1536));
-        let id46_1mp = prepare_plugin_for_test("ideogram-4-6", "generate", "ideogram-4-6-dev", &json!({"prompt": "test", "megapixels": 1})).unwrap();
-        assert_eq!(wh(&id46_1mp), (1024, 1024));
-
-        // 7. SDXL: honors megapixels 1|2|4|8|16, defaults generate/image to 4 MP, upscale to 8 MP.
-        let sdxl_gen = prepare_plugin_for_test("sdxl", "generate", "sdxl", &json!({"prompt": "test"})).unwrap();
-        assert_eq!(sdxl_gen.features["steps"], json!(30));
-        assert_eq!(wh(&sdxl_gen), (2048, 2048));
-
-        let sdxl_16_9_4mp = prepare_plugin_for_test("sdxl", "generate", "sdxl", &json!({"prompt": "test", "aspect_ratio": "16:9", "megapixels": 4})).unwrap();
-        assert_eq!(wh(&sdxl_16_9_4mp), (2752, 1536));
-
-        // 8. Zero double-snapping: exact 2:3 and 3:4 aspect ratios at 4 MP on QwenImage2 / Flux3Klein.
-        let q2_2_3 = prepare_plugin_for_test("qwen-image-2", "generate", "qwen-image-2", &json!({"prompt": "test", "aspect_ratio": "2:3", "megapixels": 4})).unwrap();
-        assert_eq!(wh(&q2_2_3), (1664, 2496));
-        let q2_3_4 = prepare_plugin_for_test("qwen-image-2", "generate", "qwen-image-2", &json!({"prompt": "test", "aspect_ratio": "3:4", "megapixels": 4})).unwrap();
-        assert_eq!(wh(&q2_3_4), (1760, 2368));
-        let f3_2_3 = prepare_plugin_for_test("flux3-klein", "generate", "flux-3-klein", &json!({"prompt": "test", "aspect_ratio": "2:3", "megapixels": 4})).unwrap();
+        let f3_2_3 = prepare_plugin_for_test("flux3-klein", "generate", "flux-3-klein-9b", &json!({"prompt": "test", "aspect_ratio": "2:3", "megapixels": 4})).unwrap();
         assert_eq!(wh(&f3_2_3), (1664, 2496));
-
-        let sdxl_img = prepare_plugin_for_test("sdxl", "image", "sdxl", &json!({"prompt": "test"})).unwrap();
-        assert_eq!(sdxl_img.features["steps"], json!(30));
-        assert_eq!(wh(&sdxl_img), (2048, 2048));
-
-        let sdxl_1mp = prepare_plugin_for_test("sdxl", "generate", "sdxl", &json!({"prompt": "test", "megapixels": 1})).unwrap();
-        assert_eq!(wh(&sdxl_1mp), (1024, 1024));
-
-        let sdxl_up = prepare_plugin_for_test("sdxl", "upscale", "sdxl", &json!({"image": {"asset": "img-0"}})).unwrap();
-        assert_eq!(sdxl_up.features["steps"], json!(30));
-        assert_eq!(wh(&sdxl_up), (2880, 2880));
-
-        let sdxl_16mp = prepare_plugin_for_test("sdxl", "generate", "sdxl", &json!({"prompt": "test", "megapixels": 16})).unwrap();
-        assert_eq!(wh(&sdxl_16mp), (4096, 4096));
-
-        // 9. Owner decision (2026-12-18): Fibo 2.0, Anima, HiDream-O1, and HunyuanImage 3.0 also
-        //    default to 4 MP (2048×2048 at 1:1) when `megapixels` is omitted.
-        for (fam, variant) in [
-            ("fibo-2", "fibo-2"),
-            ("anima", "anima"),
-            ("hidream-o1", "hidream-o1"),
-            ("hunyuan-image-3", "hunyuan-image-3"),
-        ] {
-            let p = prepare_plugin_for_test(fam, "generate", variant, &json!({"prompt": "test"})).unwrap();
-            assert_eq!(wh(&p), (2048, 2048), "{fam} must default to 4 MP (2048x2048)");
-        }
-    }
-
-    #[test]
-    fn fibo2_megapixels_and_max_side_8192_resolution() {
-        let wh = |p: &crate::plugin_host::PreparedPluginCall| -> (u64, u64) {
-            (
-                p.features["width"].as_u64().unwrap(),
-                p.features["height"].as_u64().unwrap(),
-            )
-        };
-        let p_mp = prepare_plugin_for_test("fibo-2", "generate", "fibo-2", &json!({ "prompt": "a neon café", "megapixels": 0.25 })).unwrap();
-        assert_eq!(wh(&p_mp), (512, 512));
-
-        let p_wide = prepare_plugin_for_test("fibo-2", "generate", "fibo-2", &json!({ "prompt": "a neon café", "megapixels": 0.25, "aspect_ratio": "16:9" })).unwrap();
-        let (ww, whh) = wh(&p_wide);
-        assert!(ww > whh);
-        assert_eq!(ww % 16, 0);
-        assert_eq!(whh % 16, 0);
-
-        let p_max = prepare_plugin_for_test("fibo-2", "generate", "fibo-2", &json!({ "prompt": "a mural", "width": 8192, "height": 1024 })).unwrap();
-        assert_eq!(wh(&p_max), (8192, 1024));
-
-        let p_img_1 = prepare_plugin_for_test("fibo-2", "image", "fibo-2", &json!({ "prompt": "a portrait", "megapixels": 1 })).unwrap();
-        assert_eq!(wh(&p_img_1), (1024, 1024));
-
-        let p_img_2 = prepare_plugin_for_test("fibo-2", "image", "fibo-2", &json!({ "prompt": "a portrait", "megapixels": 2 })).unwrap();
-        assert_eq!(wh(&p_img_2), (1456, 1456));
-
-        let p_img_4 = prepare_plugin_for_test("fibo-2", "image", "fibo-2", &json!({ "prompt": "a portrait", "megapixels": 4 })).unwrap();
-        assert_eq!(wh(&p_img_4), (2048, 2048));
-
-        let p_clamped_hi = prepare_plugin_for_test("fibo-2", "generate", "fibo-2", &json!({ "prompt": "a mural", "megapixels": 9.0 })).unwrap();
-        assert_eq!(wh(&p_clamped_hi), (2048, 2048));
-
-        let p_clamped_lo = prepare_plugin_for_test("fibo-2", "generate", "fibo-2", &json!({ "prompt": "a thumbnail", "megapixels": 0.05 })).unwrap();
-        assert_eq!(wh(&p_clamped_lo), (512, 512));
+        let f3_up = prepare_plugin_for_test("flux3-klein", "upscale", "flux-3-klein-9b", &json!({"image": {"asset": "img-0"}})).unwrap();
+        assert_eq!(wh(&f3_up), (2048, 2048));
     }
 
     #[cfg(not(any(feature = "cuda", feature = "metal")))]
@@ -12317,161 +11956,6 @@ mod tests {
     }
 
     #[test]
-    fn minimax_h3_upscale_prepare_request_and_entrypoint_dispatch() {
-        let dir = tempfile::tempdir().unwrap();
-        let ck_path = dir.path().join("h3-fl2va.cozytensors");
-        let cbor = build_header_cbor_for_dit(&minimax_h3::MinimaxH3Model::fl2va());
-        fs::write(&ck_path, &cbor).unwrap();
-
-        // Companion `lbh-123-ai/h3-latent-upscaler` checkpoint with `"upscaler"` component.
-        let upscaler_ck_path = dir.path().join("h3-latent-upscaler.cozytensors");
-        let up_align = tensorfs::format::ALIGN;
-        let up_len = tensorfs::format::Dtype::BF16
-            .byte_len(&[16, 16, 3, 3, 3])
-            .unwrap();
-        let up_chunk_len = (up_len + up_align - 1) & !(up_align - 1);
-        let upscaler_hdr = tensorfs::format::Header::new(
-            vec![ObjectRef {
-                sha256: "e".repeat(64),
-                length: up_chunk_len,
-            }],
-            None,
-            vec![tensorfs::format::Component {
-                name: "upscaler".into(),
-                class: tensorfs::format::ClassRef::new("cozy", "0.1.2", "LatentResizer3D"),
-                config: tensorfs::format::Config::new(),
-                tensors: vec![tensorfs::format::Tensor {
-                    key: "conv_in.weight".into(),
-                    dtype: tensorfs::format::Dtype::BF16,
-                    shape: vec![16, 16, 3, 3, 3],
-                    body: tensorfs::format::Body::Data(tensorfs::format::Location {
-                        chunk: 0,
-                        offset: 0,
-                        length: up_len,
-                    }),
-                }],
-                assets: BTreeMap::new(),
-                config_file: None,
-            }],
-            tensorfs::format::Metadata::new(),
-        )
-        .unwrap();
-        fs::write(&upscaler_ck_path, upscaler_hdr.to_cbor().unwrap()).unwrap();
-
-        let cfg = ServerConfig {
-            ..ServerConfig::default()
-        };
-        let mut session = ExecutorSession::new(cfg);
-        assert!(session.handle_command(Command::Hello).unwrap().ok);
-        assert!(
-            session
-                .handle_command(Command::Start(Start {
-                    devices: "cuda:0".into(),
-                    application: "cozy-h3-upscale".into(),
-                    package_interface: Default::default(),
-                    call_interfaces: vec![],
-                    constructions: vec![],
-                    memo: None,
-                    gpu_memory_limit: Some(24 * 1024 * 1024 * 1024),
-                    shared: false,
-                    display_limit: vec![],
-                    display_pace: None,
-                    dev: false,
-                wasm_module: None,
-                wasm_sha256: None,
-                }))
-                .unwrap()
-                .ok
-        );
-        let load = session
-            .handle_command(Command::Load(Box::new(Load {
-                construction: "c-h3-up".into(),
-                tensorfs: None,
-                actor: String::new(),
-                devices: "cuda:0".into(),
-                models: vec![
-                    Binding {
-                        snapshot: ck_path.to_string_lossy().into_owned(),
-                        store: String::new(),
-                        ..Default::default()
-                    },
-                    Binding {
-                        snapshot: upscaler_ck_path.to_string_lossy().into_owned(),
-                        store: String::new(),
-                        ..Default::default()
-                    },
-                ],
-                attention_pin: String::new(),
-                store_leases: Vec::new(),
-            })))
-            .unwrap();
-        assert!(load.ok, "load failed: {load:?}");
-        let loaded = session
-            .constructions
-            .get("c-h3-up")
-            .expect("loaded c-h3-up construction");
-        assert!(
-            loaded.latent_upsampler_checkpoint.is_some(),
-            "companion `upscaler` checkpoint must be discovered into latent_upsampler_checkpoint"
-        );
-
-        // 1. PrepareRequest with entrypoint="upscale" parses resolution/strength and plans steps!
-        let prep = session
-            .handle_command(make_test_prepare(
-                "req-h3-up-1",
-                "c-h3-up",
-                "upscale",
-                json!({
-                    "video": "asset://input-take",
-                    "prompt": "<Hero> in neon rain",
-                    "to": "1080p",
-                    "strength": 0.7
-                }),
-            ))
-            .unwrap();
-        assert!(prep.ok, "prepare upscale failed: {prep:?}");
-        let prepared_guard = session.prepared.lock().unwrap();
-        let prepared = prepared_guard
-            .apps
-            .get("req-h3-up-1")
-            .expect("prepared upscale entry");
-        let up_req = match prepared
-            .call
-            .invocation
-            .request
-            .downcast_ref::<minimax_h3::MinimaxH3PreparedRequest>()
-            .expect("MinimaxH3PreparedRequest populated")
-        {
-            minimax_h3::MinimaxH3PreparedRequest::Upscale(req) => req,
-            other => panic!("expected MinimaxH3PreparedRequest::Upscale, got {other:?}"),
-        };
-        assert_eq!(
-            up_req.resolution,
-            minimax_h3::regenerate::RegenerateResolution::R1080p
-        );
-        assert_eq!(up_req.strength, 0.7);
-        assert_eq!(up_req.prompt, "<Hero> in neon rain");
-        assert_eq!(
-            minimax_h3::regenerate::regenerate_sigmas(up_req.strength)
-                .unwrap()
-                .len(),
-            2
-        );
-        drop(prepared_guard);
-
-        // 2. PrepareRequest with entrypoint="upscale" rejects missing `video` loudly.
-        let bad_prep = session
-            .handle_command(make_test_prepare(
-                "req-h3-up-bad",
-                "c-h3-up",
-                "upscale",
-                json!({ "to": "1440p" }),
-            ))
-            .unwrap();
-        assert!(!bad_prep.ok, "missing video must fail PrepareRequest");
-    }
-
-    #[test]
     fn resolve_cuda_device_ordinal_maps_visible_devices_to_logical_ordinal() {
         // Isolated GPU 1 (`CUDA_VISIBLE_DEVICES=1`) -> logical ordinal 0!
         assert_eq!(resolve_cuda_device_ordinal("1", Some("1")), 0);
@@ -12504,17 +11988,15 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
 
-        // 1. Primary `"model"` checkpoint declares BOTH `"transformer"` (Qwen-Image-2.1) AND an
-        //    unfetched `"vae"` component (with a distinct sentinel config value).
-        let primary_path = dir.path().join("qwen_model.cbor");
-        let base_cbor = build_header_cbor_for_dit(&qwen_image_2::QwenImage2Model::base_21());
+        let primary_path = dir.path().join("klein_model.cbor");
+        let base_cbor = build_header_cbor_for_dit(&Flux3KleinModel::base());
         let base_hdr = Header::from_cbor(&base_cbor).unwrap();
         let mut primary_vae_cfg = Config::new();
         primary_vae_cfg.insert("source".into(), json!("primary_model_vae"));
         let mut primary_comps = base_hdr.components().to_vec();
         primary_comps.push(Component {
             name: "vae".into(),
-            class: ClassRef::new("cozy", "0.1.0", "AutoencoderKLQwenImage"),
+            class: ClassRef::new("cozy", "0.1.0", "AutoencoderKLFlux2"),
             config: primary_vae_cfg,
             tensors: vec![],
             assets: BTreeMap::new(),
@@ -12529,8 +12011,6 @@ mod tests {
         .unwrap();
         fs::write(&primary_path, primary_hdr.to_cbor().unwrap()).unwrap();
 
-        // 2. Explicit `"vae"` companion binding (`texture-fix-vae`) declares `"vae"` with its own
-        //    distinct config marker.
         let vae_path = dir.path().join("explicit_vae.cbor");
         let mut explicit_vae_cfg = Config::new();
         explicit_vae_cfg.insert("source".into(), json!("explicit_companion_vae"));
@@ -12539,7 +12019,7 @@ mod tests {
             None,
             vec![Component {
                 name: "vae".into(),
-                class: ClassRef::new("cozy", "0.1.0", "AutoencoderKLQwenImage"),
+                class: ClassRef::new("cozy", "0.1.0", "AutoencoderKLFlux2"),
                 config: explicit_vae_cfg,
                 tensors: vec![],
                 assets: BTreeMap::new(),
@@ -12559,7 +12039,7 @@ mod tests {
             session
                 .handle_command(Command::Start(Start {
                     devices: "cuda:0".into(),
-                    application: "cozy-qwen-image-2".into(),
+                    application: "flux_3_klein:app".into(),
                     package_interface: Default::default(),
                     call_interfaces: vec![],
                     constructions: vec![],
@@ -12569,17 +12049,16 @@ mod tests {
                     display_limit: vec![],
                     display_pace: None,
                     dev: false,
-                wasm_module: None,
-                wasm_sha256: None,
+                    wasm_module: None,
+                    wasm_sha256: None,
                 }))
                 .unwrap()
                 .ok
         );
 
-        // Bind `"model"` FIRST and explicit `"vae"` SECOND (exact order hit on live 2x H200).
         let load = session
             .handle_command(Command::Load(Box::new(Load {
-                construction: "c-qwen-vae-priority".into(),
+                construction: "c-klein-vae-priority".into(),
                 tensorfs: None,
                 actor: String::new(),
                 devices: "cuda:0".into(),
@@ -12605,7 +12084,7 @@ mod tests {
 
         let loaded = session
             .constructions
-            .get("c-qwen-vae-priority")
+            .get("c-klein-vae-priority")
             .expect("loaded construction");
         let chosen_vae = loaded
             .vae_checkpoint
@@ -12623,169 +12102,12 @@ mod tests {
     }
 
     #[test]
-    fn face_identity_companion_slots_do_not_hijack_primary_image_model() {
-        let dir = tempfile::tempdir().unwrap();
-
-        let yunet_manifest = face_detailer::YuNetConfig::yunet_n()
-            .canonical_manifest()
-            .unwrap();
-        let yunet_path = dir.path().join("face-detector.cozytensors");
-        fs::write(
-            &yunet_path,
-            build_header_cbor_for_manifest(
-                face_detailer::YUNET_COMPONENT_NAME,
-                "YuNet",
-                &yunet_manifest,
-            ),
-        )
-        .unwrap();
-
-        let arc_manifest = face_swap::ArcFaceConfig::tiny()
-            .canonical_manifest()
-            .unwrap();
-        let arc_path = dir.path().join("face-embedder.cozytensors");
-        fs::write(
-            &arc_path,
-            build_header_cbor_for_manifest(
-                face_swap::ARCFACE_COMPONENT_NAME,
-                "ArcFaceResNet",
-                &arc_manifest,
-            ),
-        )
-        .unwrap();
-
-        let flux_path = dir.path().join("flux2-klein-4b.cozytensors");
-        fs::write(
-            &flux_path,
-            build_header_cbor_for_dit(&flux_2::Flux2Model::klein_4b()),
-        )
-        .unwrap();
-
-        let mut session = ExecutorSession::new(ServerConfig {
-            ..ServerConfig::default()
-        });
-        assert!(session.handle_command(Command::Hello).unwrap().ok);
-        assert!(
-            session
-                .handle_command(Command::Start(Start {
-                    devices: "cuda:0".into(),
-                    application: "flux_2:app".into(),
-                    package_interface: Default::default(),
-                    call_interfaces: vec![],
-                    constructions: vec![],
-                    memo: None,
-                    gpu_memory_limit: Some(24 * 1024 * 1024 * 1024),
-                    shared: false,
-                    display_limit: vec![],
-                    display_pace: None,
-                    dev: false,
-                    wasm_module: None,
-                    wasm_sha256: None,
-                }))
-                .unwrap()
-                .ok
-        );
-
-        // 1. Companion `face_detector` sorts alphabetically BEFORE `model`; primary MUST still
-        //    resolve to the image model (`"flux2"`) while retaining face bindings.
-        let load_img = session
-            .handle_command(Command::Load(Box::new(Load {
-                construction: "c-flux2-with-face".into(),
-                tensorfs: None,
-                actor: String::new(),
-                devices: "cuda:0".into(),
-                models: vec![
-                    Binding {
-                        model_parameter_name: "face_detector".into(),
-                        snapshot: yunet_path.to_string_lossy().into_owned(),
-                        store: String::new(),
-                        ..Default::default()
-                    },
-                    Binding {
-                        model_parameter_name: "model".into(),
-                        snapshot: flux_path.to_string_lossy().into_owned(),
-                        store: String::new(),
-                        ..Default::default()
-                    },
-                ],
-                attention_pin: String::new(),
-                store_leases: Vec::new(),
-            })))
-            .unwrap();
-        assert!(load_img.ok, "image+face load failed: {load_img:?}");
-        let loaded_img = session
-            .constructions
-            .get("c-flux2-with-face")
-            .expect("loaded image construction");
-        assert_eq!(
-            loaded_img.family(),
-            "flux2",
-            "companion face_detector slot must never hijack primary image model resolution"
-        );
-        assert!(
-            loaded_img.face_identity_bindings.has_detector(),
-            "companion face_detector checkpoint must still populate face_identity_bindings"
-        );
-
-        // 2. Standalone face-identity construction (only face bindings) resolves to `FaceIdentity`.
-        //    Without an application it inherits the session's `flux_2:app`, whose family refuses
-        //    face weights (cr-425); under `face_identity:app` it loads.
-        let face_load = |construction: &str, application: &str| {
-            Command::Load(Box::new(Load {
-                construction: construction.into(),
-                tensorfs: None,
-                actor: String::new(),
-                devices: "cuda:0".into(),
-                models: vec![
-                    Binding {
-                        application: application.into(),
-                        model_parameter_name: "face_detector".into(),
-                        snapshot: yunet_path.to_string_lossy().into_owned(),
-                        store: String::new(),
-                        ..Default::default()
-                    },
-                    Binding {
-                        application: application.into(),
-                        model_parameter_name: "face_embedder".into(),
-                        snapshot: arc_path.to_string_lossy().into_owned(),
-                        store: String::new(),
-                        ..Default::default()
-                    },
-                ],
-                attention_pin: String::new(),
-                store_leases: Vec::new(),
-            }))
-        };
-        let inherited = session
-            .handle_command(face_load("c-face-under-flux2", ""))
-            .unwrap();
-        assert!(!inherited.ok, "face weights loaded under flux_2:app");
-        assert_eq!(
-            inherited.code, "weight_validation_failed",
-            "{}",
-            inherited.detail
-        );
-        assert!(!session.constructions.contains_key("c-face-under-flux2"));
-        let load_face = session
-            .handle_command(face_load("c-face-standalone", "face_identity:app"))
-            .unwrap();
-        assert!(load_face.ok, "standalone face load failed: {load_face:?}");
-        let loaded_face = session
-            .constructions
-            .get("c-face-standalone")
-            .expect("loaded face construction");
-        assert_eq!(loaded_face.family(), "face-identity");
-        assert!(loaded_face.face_identity_bindings.face_detector.is_some());
-        assert!(loaded_face.face_identity_bindings.face_embedder.is_some());
-    }
-
-    #[test]
     fn on_start_falls_back_to_embedded_builtin_manifest_offline() {
         let mut session = ExecutorSession::new(ServerConfig::default());
         let reply = session
             .handle_command(Command::Start(Start {
                 devices: "cuda:0".into(),
-                application: "flux_2:app".into(),
+                application: "flux_3_klein:app".into(),
                 package_interface: PathBuf::new(),
                 call_interfaces: vec![],
                 constructions: vec![],
@@ -12813,11 +12135,11 @@ mod tests {
     #[test]
     fn on_load_refuses_manifest_declaring_field_missing_from_model_app_request_before_download() {
         let dir = tempfile::tempdir().unwrap();
-        let bad_manifest_path = dir.path().join("bad-flux2.json");
+        let bad_manifest_path = dir.path().join("bad-klein.json");
         let bad_manifest = json!({
             "format": "cozy.package/1",
-            "application": "flux_2:app",
-            "family": "flux2",
+            "application": "flux_3_klein:app",
+            "family": "flux3-klein",
             "functions": [{
                 "name": "generate",
                 "request": {
@@ -12833,7 +12155,7 @@ mod tests {
         let mut session = ExecutorSession::new(ServerConfig::default());
         let start_reply = session
             .handle_command(Command::Start(executor_api::Start {
-                application: "flux_2:app".into(),
+                application: "flux_3_klein:app".into(),
                 devices: String::new(),
                 package_interface: PathBuf::new(),
                 call_interfaces: Default::default(),
@@ -12850,17 +12172,15 @@ mod tests {
             .expect("start reply");
         assert!(start_reply.ok);
 
-        // Pass a nonexistent snapshot path: Load must refuse on manifest field mismatch *before*
-        // touching or opening any checkpoint!
         let load_reply = session
             .handle_command(Command::Load(Box::new(executor_api::Load {
-                construction: "flux2-bad".into(),
+                construction: "klein-bad".into(),
                 tensorfs: None,
                 actor: String::new(),
                 devices: String::new(),
                 models: vec![executor_api::Binding {
                     model_parameter_name: "model".into(),
-                    application: "flux_2:app".into(),
+                    application: "flux_3_klein:app".into(),
                     package_interface: bad_manifest_path.display().to_string(),
                     store: dir.path().join("nonexistent-store").display().to_string(),
                     snapshot: dir.path().join("nonexistent-snapshot").display().to_string(),
@@ -12891,195 +12211,17 @@ mod tests {
             "steps": 8,
             "seed": 42
         });
-        for (family, ep, variant) in [
-            ("sdxl", "generate", "sdxl-base-1.0"),
-            ("krea2", "generate_turbo", "krea-2-turbo"),
-            ("qwen-image-2", "generate_turbo", "qwen-image-2.1"),
-            ("flux2", "generate", "flux-2-dev"),
-            ("flux3-klein", "generate", "flux-3-klein-4b"),
-            ("moss-image", "generate", "moss-image"),
-            ("fibo-2", "generate_turbo", "fibo-2-dev"),
-            ("ideogram-4-6", "generate", "ideogram-4-6-dev"),
-            ("anima", "generate", "anima-base-28l-2048d"),
-            ("hidream-o1", "generate", "hidream-o1"),
-            ("hidream-o1", "generate_turbo", "hidream-o1-dev"),
-            ("hunyuan-image-3", "generate_turbo", "hunyuan-image-3-instruct-distil"),
-        ] {
-            let prep = prepare_plugin_for_test(family, ep, variant, &calcifer_payload)
-                .unwrap_or_else(|e| panic!("family `{family}` rejected Calcifer structured prompt: {e}"));
-            if let Some(q) = prep.invocation.text_pre_encode.as_ref() {
-                assert!(
-                    q.prompt.contains("A red fox standing in fresh powder snow"),
-                    "family `{family}` text_pre_encode prompt mismatch: {:?}",
-                    q.prompt
-                );
-            }
+        for ep in ["generate", "generate_turbo", "image"] {
+            let prep = prepare_plugin_for_test("flux3-klein", ep, "flux-3-klein-9b", &calcifer_payload)
+                .unwrap_or_else(|e| panic!("flux3-klein/{ep} rejected Calcifer structured prompt: {e}"));
+            assert!(
+                prep.hints.output_meta.prompt.contains("A red fox standing in fresh powder snow"),
+                "prompt mismatch: {:?}",
+                prep.hints.output_meta.prompt
+            );
         }
-
-        // Qwen-Image-2 `image` entrypoint sends structured `prompt`.
-        let qwen_prompt = json!({
-            "prompt": { "references": [], "text": "Japanese pottery studio" },
-            "seed": 42
-        });
-        let qp = prepare_plugin_for_test("qwen-image-2", "image", "qwen-image-2.1", &qwen_prompt)
-            .expect("QwenImage2 must accept structured `prompt`");
-        assert!(
-            qp.invocation
-                .text_pre_encode
-                .as_ref()
-                .is_some_and(|q| q.prompt.contains("Japanese pottery studio"))
-        );
-
-        // Video & H3-Image families also accept Calcifer structured prompts.
-        // LTX-2.5 uses fixed distilled schedules and explicitly refuses `steps` (#4845).
-        let plugin_host = crate::plugin_host::PluginHost::default_builtin();
-        let ltx_meta = PrepareMeta {
-            application: "ltx_2_5:app",
-            variant_name: "ltx-2.5",
-            block_count: 48,
-            residency_mode: None,
-            output_schema: None,
-            encode_only: false,
-        };
-        assert!(
-            plugin_host
-                .prepare_request("ltx25", "generate", &calcifer_payload, &ltx_meta)
-                .is_err(),
-            "LTX-2.5 must refuse explicit `steps`"
-        );
-        let ltx_payload = json!({
-            "prompt": {
-                "references": [],
-                "text": "A red fox standing in fresh powder snow"
-            },
-            "aspect_ratio": "1:1",
-            "seed": 42
-        });
-        let ltx = plugin_host
-            .prepare_request("ltx25", "generate", &ltx_payload, &ltx_meta)
-            .expect("LTX-2.5 must accept Calcifer structured prompt");
-        assert_eq!(
-            ltx.invocation.text_pre_encode.as_ref().map(|q| q.prompt.as_str()),
-            Some("A red fox standing in fresh powder snow")
-        );
-
-        let plugin_host = crate::plugin_host::PluginHost::default_builtin();
-        let h3_empty_staged = cozy_plugin_spec::StagedInputs::new();
-        let h3 = minimax_h3::MinimaxH3Request::from_payload(
-            &calcifer_payload,
-            "generate",
-            &h3_empty_staged,
-        )
-        .expect("MiniMax-H3 must accept Calcifer structured prompt");
-        assert_eq!(h3.prompt, "A red fox standing in fresh powder snow");
-
-        let h3_img_meta = PrepareMeta {
-            application: "minimax_h3_image:app",
-            variant_name: "minimax-h3-image",
-            block_count: 1,
-            residency_mode: None,
-            output_schema: None,
-            encode_only: false,
-        };
-        let h3_img_call = plugin_host
-            .prepare_request(
-                "minimax-h3-image",
-                "generate",
-                &json!({
-                    "prompt": {
-                        "references": [],
-                        "text": "A red fox standing in fresh powder snow"
-                    },
-                    "aspect_ratio": "1:1",
-                    "seed": 42
-                }),
-                &h3_img_meta,
-            )
-            .expect("MiniMax-H3-Image must accept Calcifer structured prompt");
-        let h3_img = h3_img_call
-            .invocation
-            .request
-            .downcast_ref::<minimax_h3::NormalizedMinimaxH3ImageRequest>()
-            .unwrap();
-        assert_eq!(h3_img.prompt, "A red fox standing in fresh powder snow");
-
-        let ph3_meta = PrepareMeta {
-            application: "p_h3_image:app",
-            variant_name: "p-h3-image",
-            block_count: 1,
-            residency_mode: None,
-            output_schema: None,
-            encode_only: false,
-        };
-        let ph3_call = plugin_host
-            .prepare_request(
-                "p-h3-image",
-                "generate",
-                &json!({
-                    "prompt": {
-                        "references": [],
-                        "text": "A red fox standing in fresh powder snow"
-                    },
-                    "aspect_ratio": "1:1",
-                    "seed": 42
-                }),
-                &ph3_meta,
-            )
-            .expect("P-H3-Image must accept Calcifer structured prompt");
-        let ph3 = ph3_call
-            .invocation
-            .request
-            .downcast_ref::<minimax_h3::NormalizedPH3ImageRequest>()
-            .unwrap();
-        assert_eq!(ph3.prompt, "A red fox standing in fresh powder snow");
-
-        // Real Pass 7 `_/minimax-h3/upscale` payload + `Invoke.inputs` digest resolution.
-        let video_sha = format!("sha256:{}", "7".repeat(64));
-        let upscale_payload = json!({
-            "prompt": { "references": [], "text": "A barista pouring latte art" },
-            "strength": 0.7,
-            "to": "1080p",
-            "video": {
-                "description": "",
-                "file": video_sha,
-                "latents": null,
-                "own": false,
-                "type": "video"
-            }
-        });
-        let mut up_req =
-            minimax_h3::MinimaxH3UpscaleRequest::from_payload(&upscale_payload, &h3_empty_staged)
-                .expect("MiniMax-H3 upscale must parse real Calcifer payload");
-        let mut invoke_inputs = BTreeMap::new();
-        invoke_inputs.insert(
-            "video.file".into(),
-            executor_api::InputFile {
-                local: PathBuf::from("/spool/inputs/000-video.file"),
-                media_type: "video/mp4".into(),
-                digest: video_sha,
-                length: 7305582,
-                order: 0,
-            },
-        );
-        let staged_inputs = crate::plugin_host::staged_inputs_from_invoke(&invoke_inputs);
-        up_req.resolve_staged(&staged_inputs).unwrap();
-        assert_eq!(up_req.prompt, "A barista pouring latte art");
-        assert_eq!(
-            up_req.video,
-            minimax_h3::MediaSource::Staged(PathBuf::from("/spool/inputs/000-video.file"))
-        );
-
-        // Truly invalid non-string / non-object prompts are still refused.
         let bad = json!({ "prompt": 42 });
-        assert!(prepare_plugin_for_test("sdxl", "generate", "sdxl", &bad).is_err());
-        assert!(
-            plugin_host
-                .prepare_request("ltx25", "generate", &bad, &ltx_meta)
-                .is_err()
-        );
-        assert!(minimax_h3::MinimaxH3Request::from_payload(&bad, "generate", &h3_empty_staged).is_err());
-        assert!(plugin_host.prepare_request("minimax-h3-image", "generate", &bad, &h3_img_meta).is_err());
-        assert!(plugin_host.prepare_request("p-h3-image", "generate", &bad, &ph3_meta).is_err());
+        assert!(prepare_plugin_for_test("flux3-klein", "generate", "flux-3-klein-9b", &bad).is_err());
     }
 
     #[test]
@@ -13302,30 +12444,22 @@ mod tests {
 
     #[test]
     fn canvas_image_entrypoint_defaults_turbo_true_and_selects_bound_dit_and_vae() {
-        // 1. All 5 Canvas UI `image` entrypoints with `turbo` default = true in builtin JSONs
-        //    must default `params.turbo = true` when omitted, and honor explicit `turbo = false`.
-        for (family, variant) in [
-            ("fibo-2", "fibo-2-dev"),
-            ("krea2", "krea-2"),
-            ("flux3-klein", "flux-3-klein-base"),
-            ("qwen-image-2", "qwen-image-2.1"),
-            ("flux2", "flux-2-dev"),
-        ] {
-            let p_default = prepare_plugin_for_test(family, "image", variant, &json!({"prompt": "test"})).unwrap();
-            assert_eq!(
-                p_default.features["turbo"],
-                json!(true),
-                "`{family}` `image` entrypoint must default turbo=true"
-            );
-            let p_false =
-                prepare_plugin_for_test(family, "image", variant, &json!({"prompt": "test", "turbo": false}))
-                    .unwrap();
-            assert_eq!(
-                p_false.features["turbo"],
-                json!(false),
-                "`{family}` `image` entrypoint must honor explicit turbo=false"
-            );
-        }
+        let p_default = prepare_plugin_for_test(
+            "flux3-klein",
+            "image",
+            "flux-3-klein-base",
+            &json!({"prompt": "test"}),
+        )
+        .unwrap();
+        assert_eq!(p_default.features["turbo"], json!(true));
+        let p_false = prepare_plugin_for_test(
+            "flux3-klein",
+            "image",
+            "flux-3-klein-base",
+            &json!({"prompt": "test", "turbo": false}),
+        )
+        .unwrap();
+        assert_eq!(p_false.features["turbo"], json!(false));
 
         // 2. When `Load.models` binds both `image.models.full` (first alphabetically!) and
         //    `image.models.model`, `select_active_dit_and_vae` must pick the bound slot matching
@@ -13397,7 +12531,7 @@ mod tests {
         let mut loaded = LoadedConstruction {
             application: String::new(),
             package_interface: None,
-            model: ResolvedCheckpoint::from_dit(Box::new(fibo_2::Fibo2Model::dev())),
+            model: ResolvedCheckpoint::from_dit(Box::new(Flux3KleinModel::distilled())),
             dit_plan: None,
             primary_checkpoint: Arc::clone(&full_ck),
             vae_checkpoint: Some(Arc::clone(&full_ck)),
@@ -13416,7 +12550,6 @@ mod tests {
             slots,
             store_root: None,
             warm_runner: Arc::new(ConstructionWarmCache::new()),
-            face_identity_bindings: Default::default(),
         };
 
         let mut invoke_turbo = executor_api::Invoke {
@@ -14081,43 +13214,6 @@ mod tests {
     }
 
     #[test]
-    fn minimax_h3_active_variant_name_reports_ref2va_trunk_on_invoke_errors() {
-        use minimax_h3::MinimaxH3Variant;
-        use minimax_h3::checkpoints::minimax_h3_active_variant_name;
-
-        assert_eq!(
-            minimax_h3_active_variant_name("minimax-h3-fl2va", MinimaxH3Variant::Ref2va),
-            "minimax-h3-ref2va"
-        );
-        assert_eq!(
-            minimax_h3_active_variant_name("minimax-h3-ref2va", MinimaxH3Variant::Fl2va),
-            "minimax-h3-fl2va"
-        );
-        assert_eq!(
-            minimax_h3_active_variant_name("minimax-h3-custom-30l-h40", MinimaxH3Variant::Custom),
-            "minimax-h3-custom-30l-h40"
-        );
-
-        let active = minimax_h3_active_variant_name("minimax-h3-fl2va", MinimaxH3Variant::Ref2va);
-        let frame = invoke_error_to_frame(
-            InvokeError::ExecutionFailed("missing transformer_ref chunk".into()),
-            "req-ref2va".into(),
-            &active,
-            30,
-            0,
-            Instant::now(),
-        )
-        .unwrap();
-        let outcome = frame.outcome.expect("outcome frame");
-        assert!(
-            outcome.message.contains("minimax-h3-ref2va")
-                && !outcome.message.contains("minimax-h3-fl2va"),
-            "Ref2va invoke error must report active trunk, got: {}",
-            outcome.message
-        );
-    }
-
-    #[test]
     fn vram_pressure_eviction_respects_streaming_verified_peak_caps_to_total_vram_and_spares_host_ram_siblings() {
         let gib = 1024u64 * 1024 * 1024;
         let profile = RegimeWeightProfile { total_weight_bytes: 30 * gib, pinned_weight_bytes: 2 * gib, max_block_bytes: gib, tiled_activation_bytes: 2 * gib };
@@ -14655,308 +13751,6 @@ mod tests {
     }
 
     #[test]
-    fn select_minimax_h3_checkpoints_prefers_ref2va_override_slots_on_ref2va_trunk() {
-        use minimax_h3::MinimaxH3Variant;
-        use tensorfs::format::{
-            Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata,
-            Tensor as TfsTensor,
-        };
-
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::shared(dir.path().join("store")).unwrap();
-        let make_ckpt = |tag: &[u8], comp_names: &[&str]| -> Arc<Checkpoint> {
-            let obj = store.put_bytes(tag).unwrap();
-            let comps = comp_names
-                .iter()
-                .map(|name| Component {
-                    name: (*name).to_owned(),
-                    class: ClassRef::new("test", "1", "Comp"),
-                    config: Config::default(),
-                    tensors: vec![TfsTensor {
-                        key: "w".into(),
-                        dtype: Dtype::BF16,
-                        shape: vec![1],
-                        body: Body::Data(Location {
-                            chunk: 0,
-                            offset: 0,
-                            length: 2,
-                        }),
-                    }],
-                    assets: BTreeMap::new(),
-                    ..Default::default()
-                })
-                .collect();
-            let header = Header::new(vec![obj], None, comps, Metadata::new()).unwrap();
-            let href = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
-            Arc::new(store.checkpoint_by_digest(&href.sha256).unwrap())
-        };
-
-        let fl_base = make_ckpt(b"fl2va-base-ckpt!!", &["transformer", "vae", "audio_vae"]);
-        let ref_base = make_ckpt(b"ref2va-base-ckpt!", &["transformer_ref", "vae", "audio_vae"]);
-        let fl_turbo = make_ckpt(b"fl2va-turbo-lora!", &["fl2va_turbo"]);
-        let ref_turbo = make_ckpt(b"ref2va-turbo-lora", &["ref2va_turbo"]);
-
-        let mut slots = BTreeMap::new();
-        for (name, ck) in [
-            ("generate.models.base_model", &fl_base),
-            ("generate.models.turbo_lora", &fl_turbo),
-            ("generate.models.ref2va_segment_base_model", &ref_base),
-            ("generate.models.ref2va_segment_turbo_lora", &ref_turbo),
-        ] {
-            slots.insert(
-                name.to_owned(),
-                LoadedSlot {
-                    slot_name: name.to_owned(),
-                    checkpoint: Arc::clone(ck),
-                    snapshot_path: None,
-                    store_path: None,
-                },
-            );
-        }
-
-        let loaded = LoadedConstruction {
-            application: "h3:app".into(),
-            package_interface: None,
-            model: ResolvedCheckpoint::from_dit(Box::new(minimax_h3::MinimaxH3Model::fl2va())),
-            dit_plan: None,
-            primary_checkpoint: Arc::clone(&fl_base),
-            vae_checkpoint: Some(Arc::clone(&fl_base)),
-            vae_explicit: false,
-            audio_vae_checkpoint: Some(Arc::clone(&fl_base)),
-            pdd8_checkpoint: Some(Arc::clone(&fl_turbo)),
-            regenerate_lora_checkpoint: None,
-            connectors_checkpoint: None,
-            text_connector_checkpoint: None,
-            flash_vsr_checkpoint: None,
-            latent_upsampler_checkpoint: None,
-            vocoder_checkpoint: None,
-            llm_te: None,
-            tokenizer: None,
-            tokenizer_2: None,
-            slots,
-            store_root: None,
-            warm_runner: Arc::new(ConstructionWarmCache::new()),
-            face_identity_bindings: Default::default(),
-        };
-
-        let mut invoke = executor_api::Invoke {
-            tensorfs: None,
-            max_output_bytes: 0,
-            request_id: "req-h3".into(),
-            construction: "c-h3".into(),
-            entrypoint: "generate".into(),
-            spool: dir.path().to_path_buf(),
-            deadline_s: None,
-            attention_kernel: String::new(),
-            attention_capture: String::new(),
-            bits: 0,
-            inputs: BTreeMap::new(),
-            trees: BTreeMap::new(),
-            sources: BTreeMap::new(),
-            unbound: BTreeMap::new(),
-            weights: BTreeMap::new(),
-            destination: String::new(),
-            actor: String::new(),
-            operation: String::new(),
-            family: String::new(),
-            display_limit: Vec::new(),
-            scratch: None,
-            store: None,
-            target_devices: Vec::new(),
-            project_scope: None,
-            job_id: None,
-            attempt_id: None,
-            scope_id: None,
-            worker_incarnation: 0,
-            gpus: Vec::new(),
-            group_generation: 0,
-            vram_budget: None,
-            host_ram_credit_bytes: None,
-            nccl_bootstrap: None,
-            store_leases: Vec::new(),
-            verify_plan: false,
-        };
-
-        // 1. `Ref2va` selects `ref2va_segment_base_model` + `ref2va_segment_turbo_lora` and aligns
-        //    implicit video/audio VAE checkpoints to the active ref2va base checkpoint.
-        let ref_cks = select_minimax_h3_checkpoints(&loaded, &invoke, MinimaxH3Variant::Ref2va);
-        assert_eq!(ref_cks.primary.as_ref().unwrap().id().sha256, ref_base.id().sha256);
-        assert_eq!(ref_cks.video_vae.as_ref().unwrap().id().sha256, ref_base.id().sha256);
-        assert_eq!(ref_cks.audio_vae.as_ref().unwrap().id().sha256, ref_base.id().sha256);
-        assert_eq!(ref_cks.pdd8_checkpoint.as_ref().unwrap().id().sha256, ref_turbo.id().sha256);
-
-        // 2. `Fl2va` continues to use `primary_checkpoint` + `pdd8_checkpoint`.
-        let fl_cks = select_minimax_h3_checkpoints(&loaded, &invoke, MinimaxH3Variant::Fl2va);
-        assert_eq!(fl_cks.primary.as_ref().unwrap().id().sha256, fl_base.id().sha256);
-        assert_eq!(fl_cks.pdd8_checkpoint.as_ref().unwrap().id().sha256, fl_turbo.id().sha256);
-
-        // 3. When `ref2va_segment_*` slots are unbound, `Ref2va` falls back cleanly to primary.
-        invoke.unbound.insert(
-            "ref2va_segment_base_model".into(),
-            ("unbound".into(), "unbound".into()),
-        );
-        invoke.unbound.insert(
-            "ref2va_segment_turbo_lora".into(),
-            ("unbound".into(), "unbound".into()),
-        );
-        let fallback_cks =
-            select_minimax_h3_checkpoints(&loaded, &invoke, MinimaxH3Variant::Ref2va);
-        assert_eq!(fallback_cks.primary.as_ref().unwrap().id().sha256, fl_base.id().sha256);
-        assert_eq!(fallback_cks.pdd8_checkpoint.as_ref().unwrap().id().sha256, fl_turbo.id().sha256);
-    }
-
-    #[test]
-    fn h3_plate_slot_requires_the_exact_bound_source_and_skips_unselected_headers() {
-        use minimax_h3::plates::PlateMode;
-
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::shared(dir.path()).unwrap();
-        let header = store
-            .put_bytes(&build_synthetic_minimax_h3_header_cbor())
-            .unwrap();
-        let digest = format!("sha256:{}", header.sha256);
-        let Command::Invoke(mut invoke) = make_test_invoke("edit-1", "h3", "edit", dir.path().into())
-        else {
-            unreachable!()
-        };
-        let resolve = |invoke: &Invoke, mode| {
-            resolve_h3_plate_lora(
-                invoke,
-                &BTreeMap::new(),
-                Some(dir.path()),
-                mode,
-                false,
-                Arc::new(SwappableObjectFetcher::new()),
-            )
-        };
-        let mode = Some(PlateMode::MotionTransfer);
-        invoke
-            .sources
-            .insert("style_transfer".into(), digest.clone());
-        assert!(resolve(&invoke, None).unwrap().is_none());
-        let err = resolve(&invoke, mode)
-            .err()
-            .expect("missing mode must fail");
-        assert!(err.to_string().contains("motion_transfer"));
-
-        invoke
-            .sources
-            .insert("motion_transfer".into(), digest.clone());
-        invoke
-            .sources
-            .insert("style_transfer".into(), "bad-other-header".into());
-        let ck = resolve(&invoke, mode).unwrap().unwrap();
-        assert_eq!(ck.id().sha256, header.sha256);
-        invoke.unbound.insert(
-            "motion_transfer".into(),
-            ("blocked".into(), "missing grant".into()),
-        );
-        let err = resolve(&invoke, mode)
-            .err()
-            .expect("unbound mode must fail");
-        assert!(err.to_string().contains("missing grant"));
-
-        invoke.unbound.clear();
-        invoke
-            .sources
-            .insert("edit.models.motion_transfer".into(), "0".repeat(64));
-        assert!(resolve(&invoke, mode).is_err(), "conflicting bindings");
-        invoke.sources.remove("motion_transfer");
-        assert!(resolve(&invoke, mode).is_err(), "missing checkpoint");
-        invoke
-            .sources
-            .insert("edit.models.motion_transfer".into(), digest);
-        assert_eq!(
-            resolve(&invoke, mode).unwrap().unwrap().id().sha256,
-            header.sha256
-        );
-    }
-
-    #[test]
-    fn h3_plate_slot_normalizes_prefixed_and_whitespace_digests_and_allows_legacy_explicit_plate() {
-        use minimax_h3::plates::PlateMode;
-
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::shared(dir.path()).unwrap();
-        let header = store
-            .put_bytes(&build_synthetic_minimax_h3_header_cbor())
-            .unwrap();
-        let prefixed = format!("sha256:{}", header.sha256);
-        let padded = format!(" {} ", header.sha256);
-        let Command::Invoke(mut invoke) = make_test_invoke("edit-2", "h3", "edit", dir.path().into())
-        else {
-            unreachable!()
-        };
-        let mode = Some(PlateMode::MotionTransfer);
-
-        // Equivalent short & full bindings using `"sha256:<hex>"` vs `" <hex> "` must not conflict.
-        invoke
-            .sources
-            .insert("motion_transfer".into(), prefixed);
-        invoke
-            .sources
-            .insert("edit.models.motion_transfer".into(), padded);
-        let ck = resolve_h3_plate_lora(
-            &invoke,
-            &BTreeMap::new(),
-            Some(dir.path()),
-            mode,
-            false,
-            Arc::new(SwappableObjectFetcher::new()),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(ck.id().sha256, header.sha256);
-
-        // Distinct digests still conflict even after normalization.
-        invoke
-            .sources
-            .insert("edit.models.motion_transfer".into(), format!(" {} ", "0".repeat(64)));
-        assert!(
-            resolve_h3_plate_lora(
-                &invoke,
-                &BTreeMap::new(),
-                Some(dir.path()),
-                mode,
-                false,
-                Arc::new(SwappableObjectFetcher::new()),
-            )
-            .is_err()
-        );
-
-        // Legacy `generate` + `edit_mode` with an explicit local `req.loras` plate adapter
-        // succeeds with `Ok(None)` when no TensorFS source slot is bound, but still refuses unbound.
-        invoke.sources.clear();
-        assert!(
-            resolve_h3_plate_lora(
-                &invoke,
-                &BTreeMap::new(),
-                Some(dir.path()),
-                mode,
-                true,
-                Arc::new(SwappableObjectFetcher::new()),
-            )
-            .unwrap()
-            .is_none()
-        );
-        invoke.unbound.insert(
-            "motion_transfer".into(),
-            ("blocked".into(), "missing grant".into()),
-        );
-        assert!(
-            resolve_h3_plate_lora(
-                &invoke,
-                &BTreeMap::new(),
-                Some(dir.path()),
-                mode,
-                true,
-                Arc::new(SwappableObjectFetcher::new()),
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
     fn open_invoke_source_checkpoints_loads_moss_edit_lora_from_tensorfs_store() {
         use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, Tensor};
 
@@ -15283,7 +14077,6 @@ mod tests {
             slots,
             store_root: None,
             warm_runner: Arc::new(ConstructionWarmCache::new()),
-            face_identity_bindings: Default::default(),
         };
 
         let expected = 19 * gib + 300 * 1024 * 1024;
@@ -15352,65 +14145,6 @@ mod tests {
             expected,
             "generate.models.vae must still be counted in estimated_gpu_weight_bytes alongside prepare.models.vae"
         );
-    }
-
-    #[test]
-    fn resolve_orbit_orb360_lora_from_weights_refuses_when_unbound_and_extracts_safetensors() {
-        use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, Tensor};
-
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::shared(dir.path()).unwrap();
-
-        // 1. Missing `orb360` LoRA MUST fail loudly (P1-3).
-        let empty_weights = strassen_model::WeightSlots::new();
-        let err = minimax_h3::plugin_video_exec::resolve_orbit_orb360_lora_from_weights(
-            &empty_weights,
-        )
-        .expect_err("expected explicit refusal when orb360 LoRA is missing")
-        .to_string();
-        assert!(
-            err.to_ascii_lowercase().contains("orb360"),
-            "missing orb360 LoRA must refuse explicitly, got: {err}"
-        );
-
-        // 2. Bound `invoke_source.lora` resolves through `MinimaxH3Plugin`'s Orbit exec helper
-        //    and extracts valid safetensors bytes!
-        let raw_a = vec![0u8; 4 * 2 * 4];
-        let ref_a = store.put_bytes(&raw_a).unwrap();
-        let lora_hdr = Header::new(
-            vec![ref_a],
-            None,
-            vec![Component {
-                name: "lora".into(),
-                class: ClassRef::new("cozy", "0", "lora"),
-                config: Config::new(),
-                tensors: vec![Tensor {
-                    key: "orb360.blocks.0.attn.to_q.lora_A.weight".into(),
-                    dtype: Dtype::F32,
-                    shape: vec![4, 2],
-                    body: Body::Data(Location {
-                        chunk: 0,
-                        offset: 0,
-                        length: raw_a.len() as u64,
-                    }),
-                }],
-                assets: BTreeMap::new(),
-                config_file: None,
-            }],
-            BTreeMap::new(),
-        )
-        .unwrap();
-        let lora_ref = store.put_bytes(&lora_hdr.to_cbor().unwrap()).unwrap();
-        let lora_ck = Arc::new(store.checkpoint_by_digest(&lora_ref.sha256).unwrap());
-        let mut weights = strassen_model::WeightSlots::new();
-        weights.insert_checkpoint("invoke_source.lora", lora_ck, None);
-        let resolved_ck =
-            minimax_h3::plugin_video_exec::resolve_orbit_orb360_lora_from_weights(&weights)
-                .expect("bound invoke_source.lora must resolve");
-        let extracted_bytes =
-            minimax_h3::checkpoints::extract_orb360_lora_safetensors(&resolved_ck)
-                .expect("extract orb360 safetensors");
-        assert!(extracted_bytes.len() > raw_a.len());
     }
 
     #[test]
@@ -15858,54 +14592,6 @@ mod tests {
     }
 
     #[test]
-    fn estimate_ideogram46_reference_tokens_uses_snapped_32px_stride_not_16x_overestimate() {
-        use crate::media_io::ImageInputSource;
-
-        assert_eq!(estimate_ideogram46_reference_tokens(2048, 2048, &[]), 0);
-
-        // 2048² output with one 1024² source reference: exact 1,024 tokens (vs 16,384 under the
-        // generic 16px-stride output-dims estimate — a 16× overestimate!).
-        let ref_1024 = ImageInputSource::InlineRgb {
-            width: 1024,
-            height: 1024,
-            rgb: Vec::new(),
-        };
-        assert_eq!(
-            estimate_ideogram46_reference_tokens(2048, 2048, std::slice::from_ref(&ref_1024)),
-            1024
-        );
-        // Non-multiple-of-32 source (1000x1000) snaps to 992x992 -> 31*31 = 961 tokens.
-        let ref_1000 = ImageInputSource::InlineRgb {
-            width: 1000,
-            height: 1000,
-            rgb: Vec::new(),
-        };
-        assert_eq!(
-            estimate_ideogram46_reference_tokens(2048, 2048, &[ref_1024, ref_1000]),
-            1024 + 961
-        );
-        // Unresolved Ref prior to staging still uses 32px stride on output dims (4,096 vs 16,384).
-        let unresolved = ImageInputSource::Ref {
-            field: "references[0]".into(),
-            value: "sha256:deadbeef".into(),
-        };
-        assert_eq!(
-            estimate_ideogram46_reference_tokens(2048, 2048, &[unresolved]),
-            4096
-        );
-        // Multiple huge references clamp cleanly to IDEOGRAM46_MAX_REFERENCE_TOKENS (20,480).
-        let huge = ImageInputSource::InlineRgb {
-            width: 8192,
-            height: 8192,
-            rgb: Vec::new(),
-        };
-        assert_eq!(
-            estimate_ideogram46_reference_tokens(2048, 2048, &[huge.clone(), huge]),
-            ideogram_4_6::IDEOGRAM46_MAX_REFERENCE_TOKENS as u32
-        );
-    }
-
-    #[test]
     fn isolated_wasm_gpu_worker_hello_and_fail_closed_custom_kernel_guards() {
         let dir = tempfile::tempdir().expect("tempdir");
         let custom_iface = dir.path().join("custom-interface.json");
@@ -16279,124 +14965,6 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         for fam in ["flux2", "fibo-2", "krea2", "ideogram-4-6", "flux3-klein"] {
             assert!(family_supports_host_ram_demotion(fam));
         }
-    }
-
-    #[cfg(not(any(feature = "cuda", feature = "metal")))]
-    #[test]
-    fn on_map_ram_on_non_vmm_multi_gpu_evicts_exact_device_and_stays_cold_when_idempotent() {
-        use crate::warm_cache::WarmRunnerKey;
-
-        let dir = tempfile::tempdir().unwrap();
-        let biref_manifest = birefnet::BiRefNetConfig::tiny_test()
-            .canonical_manifest()
-            .unwrap();
-        let biref_path = dir.path().join("birefnet-multigpu.cozytensors");
-        fs::write(
-            &biref_path,
-            build_header_cbor_for_manifest("model", "BiRefNet", &biref_manifest),
-        )
-        .unwrap();
-
-        let mut session = ExecutorSession::new(ServerConfig {
-            ..ServerConfig::default()
-        });
-        assert!(
-            session
-                .handle_command(Command::Start(Start {
-                    devices: "cuda:0,cuda:1".into(),
-                    application: "bi-ref-net".into(),
-                    gpu_memory_limit: Some(24 * 1024 * 1024 * 1024),
-                    ..Default::default()
-                }))
-                .unwrap()
-                .ok
-        );
-        assert!(
-            session
-                .handle_command(Command::Load(Box::new(Load {
-                    construction: "biref-gpu1".into(),
-                    tensorfs: None,
-                    actor: String::new(),
-                    devices: "cuda:0,cuda:1".into(),
-                    models: vec![Binding {
-                        snapshot: biref_path.to_string_lossy().into_owned(),
-                        ..Default::default()
-                    }],
-                    attention_pin: String::new(),
-                    store_leases: Vec::new(),
-                })))
-                .unwrap()
-                .ok
-        );
-
-        let gpu0 = session
-            .vram_authority()
-            .get_or_create_device(0, 24 * 1024 * 1024 * 1024);
-        let gpu1 = session
-            .vram_authority()
-            .get_or_create_device(1, 24 * 1024 * 1024 * 1024);
-        let key_gpu1 = WarmRunnerKey::new(
-            "bi-ref-net",
-            1,
-            "biref-sha",
-            "",
-            strassen::adapter::QuantPolicy::force_bf16(),
-        );
-        session
-            .constructions
-            .get("biref-gpu1")
-            .unwrap()
-            .warm_runner
-            .insert(key_gpu1, ());
-        gpu1.set_model_residency(
-            "biref-gpu1",
-            ModelResidencyTier::Gpu,
-            512 * 1024 * 1024,
-            768 * 1024 * 1024,
-            512 * 1024 * 1024,
-            1,
-        );
-
-        // First Map(Level::Ram): must evict GPU 1's non-VMM runner to Cold on GPU 1 specifically
-        // (not just session_devs[0] == GPU 0)!
-        let reply1 = session
-            .handle_command(Command::Map(Map {
-                construction: "biref-gpu1".into(),
-                level: Level::Ram,
-                ..Default::default()
-            }))
-            .unwrap();
-        assert!(reply1.ok);
-        assert_eq!(reply1.fields.get("residency"), Some(&json!("cold")));
-        assert_eq!(
-            session.constructions["biref-gpu1"].warm_runner.residency(),
-            None,
-            "evicted non-VMM runner must clear warm_runner residency to None"
-        );
-        let rec1 = gpu1
-            .model("biref-gpu1")
-            .expect("GPU 1 record must be updated via evicted_dev");
-        assert_eq!(rec1.residency, ModelResidencyTier::Cold);
-        assert_eq!(rec1.weight_vram_bytes, 0);
-        assert_eq!(rec1.host_ram_bytes, 0);
-        assert!(gpu0.model("biref-gpu1").is_none());
-
-        // Second idempotent Map(Level::Ram) on already-Cold non-VMM construction must NOT
-        // resurrect `ModelResidencyTier::HostRam`.
-        let reply2 = session
-            .handle_command(Command::Map(Map {
-                construction: "biref-gpu1".into(),
-                level: Level::Ram,
-                ..Default::default()
-            }))
-            .unwrap();
-        assert!(reply2.ok);
-        assert_eq!(reply2.fields.get("residency"), Some(&json!("cold")));
-        assert_eq!(session.constructions["biref-gpu1"].warm_runner.residency(), None);
-        assert_eq!(
-            gpu1.model("biref-gpu1").map(|r| r.residency),
-            Some(ModelResidencyTier::Cold)
-        );
     }
 
     #[test]
@@ -17648,31 +16216,17 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             fs::write(&p, Header::new(vec![ObjectRef { sha256: "1".repeat(64), length: align_chunk(16) }], None, vec![comp], Metadata::new()).unwrap().to_cbor().unwrap()).unwrap();
             p
         };
-        let (qwen, gemma4, flux2) = (make_llm_ckpt("qwen3.cozytensors", "qwen3"), make_llm_ckpt("gemma4.cozytensors", "gemma4_unified"), dir.path().join("flux2.cozytensors"));
-        fs::write(&flux2, build_synthetic_flux2_header_cbor()).unwrap();
+        let (qwen, klein) = (make_llm_ckpt("qwen3.cozytensors", "qwen3"), dir.path().join("klein.cozytensors"));
+        fs::write(&klein, build_synthetic_flux2_header_cbor()).unwrap();
         let mk_load = |c: &str, models: Vec<Binding>| Command::Load(Box::new(Load { construction: c.into(), tensorfs: None, actor: String::new(), devices: "cuda:0".into(), models, attention_pin: String::new(), store_leases: Vec::new() }));
         let bind = |slot: &str, app: &str, p: &Path| Binding { model_binding_path: slot.into(), application: app.into(), snapshot: p.to_string_lossy().into_owned(), ..Default::default() };
 
         let mut s = ExecutorSession::new(ServerConfig::default());
         assert!(s.handle_command(sample_start_command()).unwrap().ok);
-        // 1. `[text_encoder (Qwen3), transformer (FLUX.2)]` & untyped `[model (Qwen3), transformer (FLUX.2)]` pick `flux2`, NOT `llm`!
-        assert!(s.handle_command(mk_load("flux-te", vec![bind("text_encoder", "flux_2:app", &qwen), bind("transformer", "flux_2:app", &flux2)])).unwrap().ok);
-        assert_eq!(s.constructions["flux-te"].family(), "flux2");
-        assert!(s.constructions["flux-te"].llm_te.is_some());
-        assert!(s.handle_command(mk_load("flux-untyped", vec![bind("model", "", &qwen), bind("transformer", "", &flux2)])).unwrap().ok);
-        assert_eq!(s.constructions["flux-untyped"].family(), "flux2");
-        // 2. A standalone LLM binds no text encoder of its own.
-        assert!(s.handle_command(mk_load("llm-only", vec![bind("model", "qwen4:app", &qwen)])).unwrap().ok);
-        assert_eq!(s.constructions["llm-only"].family(), "llm");
-        assert!(s.constructions["llm-only"].llm_te.is_none());
-        // 3. `on_prepare` refuses synthetic `gemma4_unified` with `code == "encode_only_checkpoint"`.
-        assert!(s.handle_command(mk_load("gemma4-enc", vec![bind("model", "qwen4:app", &gemma4)])).unwrap().ok);
-        let prep = s.handle_command(Command::PrepareRequest(PrepareRequest {
-            request_id: "req-g4".into(), construction: "gemma4-enc".into(), entrypoint: "ask".into(),
-            payload: Json(json!({"prompt": "hi"})), attention_kernel: String::new(), bits: 8, input_metadata: BTreeMap::new(), project_scope: None,
-        })).unwrap();
-        assert!(!prep.ok && prep.code == "encode_only_checkpoint");
-        // 4. Spool write: `TextBatch` -> `{"texts": [...]}` (zero `"text"` / `"response_kind"`); `Text` -> `{"text": "..."}` (zero `"response_kind"`).
+        assert!(s.handle_command(mk_load("klein-te", vec![bind("text_encoder", "flux_3_klein:app", &qwen), bind("transformer", "flux_3_klein:app", &klein)])).unwrap().ok);
+        assert_eq!(s.constructions["klein-te"].family(), "flux3-klein");
+        assert!(s.constructions["klein-te"].llm_te.is_some());
+        // Spool write: `TextBatch` -> `{"texts": [...]}` (zero `"text"` / `"response_kind"`); `Text` -> `{"text": "..."}` (zero `"response_kind"`).
         let (sp_b, sp_s) = (dir.path().join("sp-b"), dir.path().join("sp-s"));
         fs::create_dir_all(&sp_b).unwrap(); fs::create_dir_all(&sp_s).unwrap();
         let inv_b = match sample_invoke_command("r-b", &sp_b) { Command::Invoke(i) => *i, _ => unreachable!() };
@@ -17829,12 +16383,12 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
         let dir = tempfile::tempdir().unwrap();
         let (hdr_a, hdr_b) = (dir.path().join("a.cozytensors"), dir.path().join("b.cozytensors"));
-        fs::write(&hdr_a, build_synthetic_minimax_h3_header_cbor()).unwrap();
+        fs::write(&hdr_a, build_synthetic_klein_base_header_cbor()).unwrap();
         fs::write(&hdr_b, build_synthetic_flux2_header_cbor()).unwrap();
         let mut session = ExecutorSession::new(ServerConfig::default())
             .with_simulated_device_total_mem(Some(24 * GIB));
         let Command::Start(mut start) = sample_start_command() else { unreachable!() };
-        (start.application, start.gpu_memory_limit) = ("minimax-h3".into(), None);
+        (start.application, start.gpu_memory_limit) = ("flux_3_klein:app".into(), None);
         assert!(session.handle_command(Command::Start(start)).unwrap().ok);
         for (name, path) in [("model-a", &hdr_a), ("model-b", &hdr_b)] {
             let Command::Load(mut load) = sample_load_command(path) else { unreachable!() };
@@ -17843,9 +16397,9 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         }
         let (sha_a, sha_b) = (session.constructions["model-a"].primary_checkpoint.id().sha256.clone(), session.constructions["model-b"].primary_checkpoint.id().sha256.clone());
         assert_ne!(sha_a, sha_b);
-        let key_a = WarmRunnerKey::new("minimax-h3", 0, "sha-a", "", strassen::adapter::QuantPolicy::auto());
+        let key_a = WarmRunnerKey::new("flux3-klein", 0, "sha-a", "", strassen::adapter::QuantPolicy::auto());
         session.constructions["model-a"].warm_runner.insert(key_a, ());
-        session.constructions["model-b"].warm_runner.insert(WarmRunnerKey::new("flux2", 0, "sha-b", "", strassen::adapter::QuantPolicy::auto()), ());
+        session.constructions["model-b"].warm_runner.insert(WarmRunnerKey::new("flux3-klein", 0, "sha-b", "", strassen::adapter::QuantPolicy::auto()), ());
         let gpu0 = session.vram_authority.get_or_create_device(0, 24 * GIB);
         gpu0.set_model_residency("model-a", ModelResidencyTier::Gpu, 10 * GIB, 10 * GIB, 8 * GIB, 1);
         gpu0.set_model_residency("model-b", ModelResidencyTier::Gpu, 8 * GIB, 8 * GIB, 6 * GIB, 2);
@@ -17873,10 +16427,9 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             assert_eq!(host_budget.used_bytes(), slab_bytes * 2);
         };
 
-        // The CPU-only build refuses dispatch, so this command cannot exercise failed settlement.
         let prep = make_test_prepare(
             "req-a-probe", "model-a", "generate",
-            json!({"prompt": "storm", "duration_s": 5, "turbo": false}),
+            json!({"prompt": "storm"}),
         );
         assert!(session.handle_command(prep).unwrap().ok);
         let Command::Invoke(mut probe) =
@@ -17892,8 +16445,6 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         assert!(!invoke_settled_failed_or_cancelled(&refusal));
         assert_warm(&session);
 
-        // A missing local chunk is a recoverable execution failure. Settle it through the
-        // same error mapping and cleanup path used by a dispatched model.
         let loaded = &session.constructions["model-a"];
         let missing = fs::read(dir.path().join("missing.chunk")).unwrap_err();
         let failed = invoke_error_to_frame(
@@ -17913,8 +16464,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         session.settle_invoke(&failed, "model-a", &[0]);
         assert_warm(&session);
 
-        // Cancelled run leaves warm model-a & sibling model-b cached for reuse.
-        assert!(session.handle_command(make_test_prepare("req-a-cancel", "model-a", "generate", json!({"prompt": "cancel", "duration_s": 5, "turbo": false}))).unwrap().ok);
+        assert!(session.handle_command(make_test_prepare("req-a-cancel", "model-a", "generate", json!({"prompt": "cancel"}))).unwrap().ok);
         assert!(session.handle_command(Command::Cancel(Cancel { request_id: "req-a-cancel".into() })).is_none());
         let Command::Invoke(mut inv_cancel) = sample_invoke_command("req-a-cancel", &dir.path().join("s2")) else { unreachable!() };
         (inv_cancel.construction, inv_cancel.entrypoint, inv_cancel.target_devices) = ("model-a".into(), "generate".into(), vec![0]);
@@ -17932,11 +16482,11 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
         let dir = tempfile::tempdir().unwrap();
         let (hdr_a, hdr_b) = (dir.path().join("rel-a.cozytensors"), dir.path().join("rel-b.cozytensors"));
-        fs::write(&hdr_a, build_synthetic_minimax_h3_header_cbor()).unwrap();
+        fs::write(&hdr_a, build_synthetic_klein_base_header_cbor()).unwrap();
         fs::write(&hdr_b, build_synthetic_flux2_header_cbor()).unwrap();
         let mut session = ExecutorSession::new(ServerConfig::default());
         let Command::Start(mut start) = sample_start_command() else { unreachable!() };
-        start.application = "minimax-h3".into();
+        start.application = "flux_3_klein:app".into();
         assert!(session.handle_command(Command::Start(start)).unwrap().ok);
         for (name, path) in [("model-a", &hdr_a), ("model-b", &hdr_b)] {
             let Command::Load(mut load) = sample_load_command(path) else { unreachable!() };
@@ -17949,11 +16499,11 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         );
         assert_ne!(sha_a, sha_b);
         session.constructions["model-a"].warm_runner.insert(
-            WarmRunnerKey::new("minimax-h3", 0, "sha-a", "", strassen::adapter::QuantPolicy::auto()),
+            WarmRunnerKey::new("flux3-klein", 0, "sha-a", "", strassen::adapter::QuantPolicy::auto()),
             (),
         );
         session.constructions["model-b"].warm_runner.insert(
-            WarmRunnerKey::new("flux2", 0, "sha-b", "", strassen::adapter::QuantPolicy::auto()),
+            WarmRunnerKey::new("flux3-klein", 0, "sha-b", "", strassen::adapter::QuantPolicy::auto()),
             (),
         );
 
@@ -18043,24 +16593,22 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         const MIB: u64 = 1024 * 1024;
 
         let dir = tempfile::tempdir().unwrap();
-        let qwen_hdr = dir.path().join("qwen21-admission.cozytensors");
+        let klein_hdr = dir.path().join("klein-admission.cozytensors");
         fs::write(
-            &qwen_hdr,
-            build_header_cbor_for_dit(&qwen_image_2::QwenImage2Model::base_21()),
+            &klein_hdr,
+            build_header_cbor_for_dit(&Flux3KleinModel::base()),
         )
         .unwrap();
 
-        // (a) Tight 768 MiB cap (usable ~384 MiB) cannot fit Qwen-Image 2.1's minimum viable floor
-        //     (`pinned + largest_block + min_activation > 1 GiB`) -> MUST refuse upfront!
         let mut tight_sess = ExecutorSession::new(ServerConfig::default())
             .with_simulated_device_total_mem(Some(2 * GIB));
         let Command::Start(mut start_tight) = sample_start_command() else {
             unreachable!()
         };
-        start_tight.application = "qwen_image_2:app".into();
+        start_tight.application = "flux_3_klein:app".into();
         start_tight.gpu_memory_limit = Some(768 * MIB);
         assert!(tight_sess.handle_command(Command::Start(start_tight)).unwrap().ok);
-        assert!(tight_sess.handle_command(sample_load_command(&qwen_hdr)).unwrap().ok);
+        assert!(tight_sess.handle_command(sample_load_command(&klein_hdr)).unwrap().ok);
         assert!(
             tight_sess
                 .handle_command(make_test_prepare(
@@ -18095,16 +16643,15 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             "live admission must enforce nonzero activation working-set floor (got 0)"
         );
 
-        // (b) 24 GiB GPU admits Qwen-Image 2.1 with real nonzero floor reservation & HardwareBudget.
         let mut ok_sess = ExecutorSession::new(ServerConfig::default())
             .with_simulated_device_total_mem(Some(24 * GIB));
         let Command::Start(mut start_ok) = sample_start_command() else {
             unreachable!()
         };
-        start_ok.application = "qwen_image_2:app".into();
+        start_ok.application = "flux_3_klein:app".into();
         start_ok.gpu_memory_limit = Some(24 * GIB);
         assert!(ok_sess.handle_command(Command::Start(start_ok)).unwrap().ok);
-        assert!(ok_sess.handle_command(sample_load_command(&qwen_hdr)).unwrap().ok);
+        assert!(ok_sess.handle_command(sample_load_command(&klein_hdr)).unwrap().ok);
 
         let gpu0 = ok_sess.vram_authority.get_or_create_device(0, 24 * GIB);
         gpu0.set_software_vram_cap(Some(24 * GIB));
@@ -18178,14 +16725,14 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         const GIB: u64 = 1024 * 1024 * 1024;
         let dir = tempfile::tempdir().unwrap();
 
-        let qwen_dit_path = dir.path().join("qwen21-dit.cozytensors");
+        let klein_dit_path = dir.path().join("klein-base-dit.cozytensors");
         fs::write(
-            &qwen_dit_path,
-            build_header_cbor_for_dit(&qwen_image_2::QwenImage2Model::base_21()),
+            &klein_dit_path,
+            build_header_cbor_for_dit(&Flux3KleinModel::base()),
         )
         .unwrap();
-        let flux_dit_path = dir.path().join("flux2-dit.cozytensors");
-        fs::write(&flux_dit_path, build_synthetic_flux2_header_cbor()).unwrap();
+        let klein_distilled_path = dir.path().join("klein-distilled-dit.cozytensors");
+        fs::write(&klein_distilled_path, build_synthetic_flux2_header_cbor()).unwrap();
 
         let make_small_ckpt = |file_name: &str, comp_name: &str, class_name: &str, sha_ch: &str| {
             let chunk = ObjectRef {
@@ -18220,14 +16767,14 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             .unwrap();
             p
         };
-        let vae_path = make_small_ckpt("qwen21-vae.cozytensors", "vae", "AutoencoderKL", "a");
+        let vae_path = make_small_ckpt("klein-vae.cozytensors", "vae", "AutoencoderKLFlux2", "a");
         let turbo_lora_path =
-            make_small_ckpt("qwen21-turbo-lora.cozytensors", "lora", "FunAccPddLora", "b");
+            make_small_ckpt("klein-turbo-lora.cozytensors", "lora", "FunAccPddLora", "b");
 
         let mk_binding = |path: &str, ck: &Path| Binding {
             model_binding_path: path.into(),
             model_parameter_name: path.rsplit('.').next().unwrap_or(path).into(),
-            application: "qwen_image_2:app".into(),
+            application: "flux_3_klein:app".into(),
             snapshot: ck.to_string_lossy().into_owned(),
             ..Default::default()
         };
@@ -18237,18 +16784,17 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         let Command::Start(mut start) = sample_start_command() else {
             unreachable!()
         };
-        start.application = "qwen_image_2:app".into();
+        start.application = "flux_3_klein:app".into();
         start.gpu_memory_limit = Some(24 * GIB);
         assert!(session.handle_command(Command::Start(start)).unwrap().ok);
 
-        // 1. Load base construction `qwen-base` (base DiT + VAE).
         let load_base = Command::Load(Box::new(Load {
             construction: "qwen-base".into(),
             tensorfs: None,
             actor: String::new(),
             devices: "cuda:0".into(),
             models: vec![
-                mk_binding("generate.models.model", &qwen_dit_path),
+                mk_binding("generate.models.model", &klein_dit_path),
                 mk_binding("generate.models.vae", &vae_path),
             ],
             attention_pin: String::new(),
@@ -18256,14 +16802,13 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         }));
         assert!(session.handle_command(load_base).unwrap().ok);
 
-        // 2. Load turbo construction `qwen-turbo` (SAME base DiT + VAE, PLUS 0.3 GB `turbo_lora`).
         let load_turbo = Command::Load(Box::new(Load {
             construction: "qwen-turbo".into(),
             tensorfs: None,
             actor: String::new(),
             devices: "cuda:0".into(),
             models: vec![
-                mk_binding("generate_turbo.models.model", &qwen_dit_path),
+                mk_binding("generate_turbo.models.model", &klein_dit_path),
                 mk_binding("generate_turbo.models.vae", &vae_path),
                 mk_binding("generate_turbo.models.turbo_lora", &turbo_lora_path),
             ],
@@ -18272,7 +16817,6 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         }));
         assert!(session.handle_command(load_turbo).unwrap().ok);
 
-        // 3. Load unrelated base checkpoint `flux-other`.
         let load_other = Command::Load(Box::new(Load {
             construction: "flux-other".into(),
             tensorfs: None,
@@ -18281,8 +16825,8 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             models: vec![Binding {
                 model_binding_path: "generate.models.model".into(),
                 model_parameter_name: "model".into(),
-                application: "flux_2:app".into(),
-                snapshot: flux_dit_path.to_string_lossy().into_owned(),
+                application: "flux_3_klein:app".into(),
+                snapshot: klein_distilled_path.to_string_lossy().into_owned(),
                 ..Default::default()
             }],
             attention_pin: String::new(),

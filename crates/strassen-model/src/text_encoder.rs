@@ -410,6 +410,12 @@ pub trait TextEncoderService: Send + Sync {
     fn supports_layer_extraction(&self) -> bool {
         false
     }
+
+    /// Advisory GPU VRAM footprint (bytes) of this text encoder when running on the same device
+    /// as the caller (`0` when unknown, external, or host-only).
+    fn estimated_vram_bytes(&self) -> u64 {
+        0
+    }
 }
 
 /// Default placeholder text encoder returning a clear error when no encoder is attached.

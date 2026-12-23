@@ -248,6 +248,10 @@ struct Parent {
     /// `(module, export)` of each invocable it may call: the App it belongs to (empty: its own
     /// package's; else a callee's in its environment), the entrypoint registered for it and its Files parameter.
     callables: Callables,
+    /// True ONLY for legacy untyped callers (e.g. sandboxed `.wasm` plugins/workflows or legacy
+    /// non-Strassen executors) that invoke callees without generated `Operation<I, O>` handles.
+    /// Native Strassen `#[entrypoint]` callers (`false`) MUST supply a nonempty matching `schema_hash`.
+    allow_untyped_calls: bool,
     /// It is itself memoized: a call it makes that is not means a replay of its result would skip
     /// that call's effects, so its result is not kept (`Engine::unmemoize`).
     pure: bool,
@@ -407,6 +411,61 @@ fn handle_gpu_release_with_ledger(
     }
 }
 
+/// Strict pre-admission wire compatibility check for `child_call` (`Codex #5423` item 2).
+///
+/// - Any generated typed call (`call_typed == true`) or call carrying a `schema_hash` MUST supply
+///   a nonempty `schema_hash` that matches a nonempty callee `schema_hash`; missing, mismatched,
+///   or unhashed callees are refused with `"schema_mismatch"` before admission.
+/// - Legacy untyped calls (`call_typed == false && call_schema_hash.is_empty()`) are permitted
+///   ONLY when the parent is an explicitly legacy untyped client (`allow_untyped_calls == true`,
+///   e.g. sandboxed `.wasm` plugins/workflows or legacy non-Strassen executors). Native Strassen
+///   `#[entrypoint]` parents (`allow_untyped_calls == false`) are always required to supply a
+///   nonempty matching `schema_hash`.
+fn verify_child_schema_hash(
+    module: &str,
+    export: &str,
+    call_typed: bool,
+    call_schema_hash: &str,
+    expected_schema_hash: Option<&str>,
+    allow_untyped_calls: bool,
+) -> Result<(), (&'static str, String)> {
+    let expected = expected_schema_hash.filter(|s| !s.is_empty());
+    if call_typed || !call_schema_hash.is_empty() {
+        if call_schema_hash.is_empty() {
+            return Err((
+                "schema_mismatch",
+                format!("{module}.{export}: typed child call is missing required schema_hash"),
+            ));
+        }
+        let Some(expected) = expected else {
+            return Err((
+                "schema_mismatch",
+                format!(
+                    "{module}.{export}: callee declares no schema_hash for typed child call {call_schema_hash}"
+                ),
+            ));
+        };
+        if call_schema_hash != expected {
+            return Err((
+                "schema_mismatch",
+                format!(
+                    "{module}.{export}: caller schema_hash {call_schema_hash} does not match callee schema_hash {expected}"
+                ),
+            ));
+        }
+        return Ok(());
+    }
+    if !allow_untyped_calls {
+        return Err((
+            "schema_mismatch",
+            format!(
+                "{module}.{export}: generated Strassen caller must supply a nonempty matching schema_hash"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 impl Calls {
     /// The machine's call broker; `runs` prepares children (none: no children).
     pub(crate) fn configure(
@@ -523,6 +582,13 @@ impl Calls {
     ) -> Caller {
         let key = self.run_key(&record.id);
         let callables = invocables(&held.record, &record.invocation.module, document).1;
+        let allow_untyped_calls = match held.record.native_executor.as_ref() {
+            Some(
+                crate::native_executor::NativeExecutor::Strassen { .. }
+                | crate::native_executor::NativeExecutor::StrassenMultiCall(_),
+            ) => false,
+            Some(crate::native_executor::NativeExecutor::StrassenWasm { .. }) | None => true,
+        };
         let submission = record.submission.as_ref();
         let parent = Arc::new(Parent {
             key: key.clone(),
@@ -531,6 +597,7 @@ impl Calls {
             actor: submission.map(|s| s.actor.clone()).unwrap_or_default(),
             spool: spool.into(),
             callables,
+            allow_untyped_calls,
             pure: api::interface::entrypoint(document, &record.invocation.entrypoint)
                 .is_some_and(api::interface::memoized),
             pure_callables: pure_callables(&held.record),
@@ -630,7 +697,16 @@ impl Calls {
             .service
             .upgrade()
             .ok_or(("child_call_refused", "machine is stopping".into()))?;
-        let (application, entrypoint, files) = parent.callable(&call.module, &call.export)?;
+        let (application, entrypoint, files, expected_schema_hash) =
+            parent.callable(&call.module, &call.export)?;
+        verify_child_schema_hash(
+            &call.module,
+            &call.export,
+            call.typed,
+            &call.schema_hash,
+            expected_schema_hash.as_deref(),
+            parent.allow_untyped_calls,
+        )?;
         let callable = (call.module.clone(), call.export.clone());
         if parent.pure && !parent.pure_callables.contains(&callable) {
             let why = format!("it called {}.{}, which isn't memoized", call.module, call.export);
@@ -986,7 +1062,8 @@ impl Calls {
     }
 
     fn model_prefetch(&self, parent: &Parent, seq: u64, prefetch: &ModelPrefetch) -> Result<Answer, (&'static str, String)> {
-        let (application, entrypoint, _) = parent.callable(&prefetch.module, &prefetch.export)?;
+        let (application, entrypoint, _, _) =
+            parent.callable(&prefetch.module, &prefetch.export)?;
         // Explicit choices use the ordinary child-call decoder and selection path; a hint
         // cannot turn a model name into byte authority.
         let raw = if prefetch.payload.is_empty() { "{}" } else { &prefetch.payload };
@@ -1159,23 +1236,31 @@ pub(crate) fn observe(engine: &Engine, pool: &crate::gpu_service::Pool, id: &str
     let _ = engine.observe_progress(id, seen.completed, payload.to_string());
 }
 
-/// `(module, export)` of every invocable of the environment declared `memoize=True`.
+/// `(module, export)` (and `(package, export)` for `#[entrypoint]` typed operations) of every
+/// invocable of the environment declared `memoize=True`.
 fn pure_callables(generation: &crate::catalog::Generation) -> std::collections::HashSet<(String, String)> {
-    std::iter::once(&generation.interface)
-        .chain(generation.callees.iter().map(|c| &c.interface))
-        .flat_map(api::interface::entrypoints)
-        .filter(|entry| api::interface::memoized(entry))
-        .filter_map(|entry| {
-            let (module, export) = api::interface::callable(entry)?;
-            Some((module.into(), export.into()))
-        })
-        .collect()
+    let mut set = std::collections::HashSet::new();
+    for iface in std::iter::once(&generation.interface).chain(generation.callees.iter().map(|c| &c.interface)) {
+        let pkg = iface.get("package").and_then(Value::as_str);
+        for entry in api::interface::entrypoints(iface) {
+            if !api::interface::memoized(entry) {
+                continue;
+            }
+            if let Some((module, export)) = api::interface::callable(entry) {
+                set.insert((module.into(), export.into()));
+                if let Some(pkg) = pkg.filter(|p| !p.is_empty() && *p != module) {
+                    set.insert((pkg.into(), export.into()));
+                }
+            }
+        }
+    }
+    set
 }
 
 /// Every App this environment holds: its own exports, including internal ones, and the
 /// other Apps' public exports. A callee can call its own App or another dependency too.
 /// None names an export owned by different Apps: only that call is refused.
-type Callee = (String, String, Option<String>);
+type Callee = (String, String, Option<String>, Option<String>);
 type Callables = HashMap<(String, String), Option<Callee>>;
 fn invocables(
     generation: &crate::catalog::Generation,
@@ -1213,6 +1298,10 @@ fn invocables(
     };
     for (owner, interface, builtin) in apps {
         let own = !is_wasm && owner == application;
+        let pkg_id = interface
+            .get("package")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
         for entry in api::interface::entrypoints(interface) {
             let (Some((module, export)), Some(name)) =
                 (api::interface::callable(entry), api::interface::name(entry))
@@ -1223,21 +1312,42 @@ fn invocables(
             if !own && api::interface::internal(entry) {
                 continue;
             }
+            let files = api::interface::files_parameter(entry).map(String::from);
+            let schema_hash = entry
+                .get("schema_hash")
+                .and_then(Value::as_str)
+                .map(String::from);
+            let callee_entry = (owner.to_string(), name.to_string(), files, schema_hash);
             let key = (module.to_string(), export.to_string());
+            let mut primary_inserted = false;
             if let Some(existing) = callables.get_mut(&key) {
-                if existing.as_ref().is_some_and(|(app, _, _)| app != owner) {
+                if existing.as_ref().is_some_and(|(app, _, _, _)| app != owner) {
                     *existing = None;
                 }
-                continue;
+            } else {
+                callables.insert(key, Some(callee_entry.clone()));
+                primary_inserted = true;
             }
-            let files = api::interface::files_parameter(entry).map(String::from);
-            callables.insert(key, Some((owner.to_string(), name.to_string(), files)));
-            rows.push(CallInterface {
-                module: module.into(),
-                export: export.into(),
-                self_call: own,
-                builtin: (builtin && !own).then(|| "operations".into()),
-            });
+            // Also index `(package, export)` so pure `#[entrypoint(package = "...")]` callers
+            // invoking `req.spawn(OP, input)` resolve cleanly alongside legacy module spellings.
+            if let Some(pkg) = pkg_id.filter(|p| *p != module) {
+                let pkg_key = (pkg.to_string(), export.to_string());
+                if let Some(existing) = callables.get_mut(&pkg_key) {
+                    if existing.as_ref().is_some_and(|(app, _, _, _)| app != owner) {
+                        *existing = None;
+                    }
+                } else {
+                    callables.insert(pkg_key, Some(callee_entry));
+                }
+            }
+            if primary_inserted {
+                rows.push(CallInterface {
+                    module: module.into(),
+                    export: export.into(),
+                    self_call: own,
+                    builtin: (builtin && !own).then(|| "operations".into()),
+                });
+            }
         }
     }
     (rows, callables)
@@ -1689,6 +1799,14 @@ mod wasm_invocable_tests {
             callables.contains_key(&("sdxl".into(), "generate".into())),
             "wasm generation should expose built-in sdxl:generate"
         );
+        assert!(
+            callables.contains_key(&("flux_3_klein".into(), "generate_turbo".into())),
+            "wasm generation should expose legacy flux_3_klein:generate_turbo"
+        );
+        assert!(
+            callables.contains_key(&("_/flux.3-klein".into(), "generate_turbo".into())),
+            "wasm generation should expose package-keyed _/flux.3-klein:generate_turbo for #[entrypoint] req.spawn"
+        );
     }
 
     #[test]
@@ -1874,6 +1992,7 @@ mod wasm_invocable_tests {
             actor: "actor".into(),
             spool: PathBuf::from("/tmp"),
             callables: HashMap::new(),
+            allow_untyped_calls: true,
             pure: false,
             pure_callables: std::collections::HashSet::new(),
             inputs: vec![InputFile {
@@ -1901,5 +2020,174 @@ mod wasm_invocable_tests {
         assert_eq!(discovered[0].digest, sha);
         assert_eq!(discovered[0].length, 2048);
         assert_eq!(discovered[0].media_type, "image/png");
+    }
+
+    #[test]
+    fn child_call_schema_hash_strict_engine_admission_and_legacy_wasm_route() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (engine_dir, gens_dir) = (dir.path().join("engine"), dir.path().join("gens"));
+        std::fs::create_dir_all(&engine_dir).unwrap();
+        std::fs::create_dir_all(&gens_dir).unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let machine = crate::origin::Machine::new(store.clone(), None).unwrap();
+        let service =
+            crate::service::Service::open(&engine_dir, &gens_dir, 1, store.clone()).unwrap();
+        let runs = Arc::new(crate::runs::Runs {
+            objects: Arc::new(crate::objects::Objects::new(service.engine.clone())),
+            publisher: crate::published::Publisher::new(machine.clone()),
+            service: service.clone(),
+            own_hub: None,
+            contexts: Default::default(),
+            projection: Default::default(),
+            workflows: Arc::new(crate::workflows::WorkflowManager::new()),
+            need_fetches: Default::default(),
+        });
+        let calls = Calls::configure(&service, machine, Some(&runs)).unwrap();
+
+        let expected_hash = "0123456789abcdef";
+        let mut typed_callables: Callables = HashMap::new();
+        typed_callables.insert(
+            ("_/flux.3-klein".into(), "generate_turbo".into()),
+            Some((
+                "flux_3_klein:app".into(),
+                "generate_turbo".into(),
+                None,
+                Some(expected_hash.into()),
+            )),
+        );
+        typed_callables.insert(
+            ("_/legacy.unhashed".into(), "run".into()),
+            Some(("legacy_unhashed:app".into(), "run".into(), None, None)),
+        );
+
+        let strassen_parent = Arc::new(Parent {
+            key: RunKey::new(None, "run-strassen-parent"),
+            id: "run-strassen-parent".into(),
+            request: "req-strassen-parent".into(),
+            actor: "actor".into(),
+            spool: dir.path().join("spool-strassen"),
+            callables: typed_callables.clone(),
+            allow_untyped_calls: false,
+            pure: false,
+            pure_callables: std::collections::HashSet::new(),
+            inputs: vec![],
+            calls: Mutex::new(CallTable::default()),
+        });
+        let wasm_parent = Arc::new(Parent {
+            key: RunKey::new(None, "run-wasm-parent"),
+            id: "run-wasm-parent".into(),
+            request: "req-wasm-parent".into(),
+            actor: "actor".into(),
+            spool: dir.path().join("spool-wasm"),
+            callables: typed_callables,
+            allow_untyped_calls: true,
+            pure: false,
+            pure_callables: std::collections::HashSet::new(),
+            inputs: vec![],
+            calls: Mutex::new(CallTable::default()),
+        });
+
+        let send_call = |parent: &Arc<Parent>,
+                         seq: u64,
+                         module: &str,
+                         export: &str,
+                         typed: bool,
+                         schema_hash: &str| {
+            let mut frame = Frame::default();
+            frame.seq = seq;
+            frame.request = Some(Request::ChildCall(executor_api::ChildCall {
+                call_index: seq,
+                module: module.into(),
+                export: export.into(),
+                typed,
+                schema_hash: schema_hash.into(),
+                payload: r#"{"payload":{"prompt":"fox"},"models":{}}"#.into(),
+                progress_label: format!("{module}:{export}"),
+                saved: vec![],
+            }));
+            calls.seam(parent, &frame).expect("seam returns answer").0
+        };
+
+        // 1. Missing schema_hash on typed call -> refused BEFORE admission with `schema_mismatch`!
+        let missing = send_call(&strassen_parent, 1, "_/flux.3-klein", "generate_turbo", true, "");
+        assert!(!missing.ok);
+        assert_eq!(missing.code, "schema_mismatch");
+        assert!(missing.detail.contains("missing required schema_hash"));
+
+        // 2. Wrong schema_hash on typed call -> refused BEFORE admission with `schema_mismatch`!
+        let wrong = send_call(
+            &strassen_parent,
+            2,
+            "_/flux.3-klein",
+            "generate_turbo",
+            true,
+            "deadbeefcafebabe",
+        );
+        assert!(!wrong.ok);
+        assert_eq!(wrong.code, "schema_mismatch");
+        assert!(wrong.detail.contains("deadbeefcafebabe") && wrong.detail.contains(expected_hash));
+
+        // 3. Typed call targeting callee with NO declared schema_hash -> refused with `schema_mismatch`!
+        let callee_missing = send_call(
+            &strassen_parent,
+            3,
+            "_/legacy.unhashed",
+            "run",
+            true,
+            expected_hash,
+        );
+        assert!(!callee_missing.ok);
+        assert_eq!(callee_missing.code, "schema_mismatch");
+        assert!(callee_missing.detail.contains("callee declares no schema_hash"));
+
+        // 4. Native Strassen parent omitting `typed` AND `schema_hash` -> refused with `schema_mismatch`!
+        let strassen_untyped =
+            send_call(&strassen_parent, 4, "_/flux.3-klein", "generate_turbo", false, "");
+        assert!(!strassen_untyped.ok);
+        assert_eq!(strassen_untyped.code, "schema_mismatch");
+
+        // 5. Correct matching nonempty schema_hash -> PASSES schema admission and reaches parent lookup!
+        let matched = send_call(
+            &strassen_parent,
+            5,
+            "_/flux.3-klein",
+            "generate_turbo",
+            true,
+            expected_hash,
+        );
+        assert_ne!(
+            matched.code, "schema_mismatch",
+            "matching schema_hash must pass schema admission, got: {} ({})",
+            matched.code, matched.detail
+        );
+        assert_eq!(
+            matched.code, "child_call_refused",
+            "expected downstream parent execution lookup after passing schema admission"
+        );
+
+        // 6. Legacy untyped Wasm parent (`allow_untyped_calls == true`, `typed: false`, empty hash)
+        //    -> PASSES schema admission cleanly (does NOT break the untyped Wasm route!).
+        let wasm_untyped =
+            send_call(&wasm_parent, 6, "_/flux.3-klein", "generate_turbo", false, "");
+        assert_ne!(
+            wasm_untyped.code, "schema_mismatch",
+            "legacy untyped Wasm client must not be broken by typed schema_hash enforcement, got: {} ({})",
+            wasm_untyped.code, wasm_untyped.detail
+        );
+        assert_eq!(wasm_untyped.code, "child_call_refused");
+
+        // 7. Even a Wasm parent sending a WRONG schema_hash is still rejected with `schema_mismatch`!
+        let wasm_wrong = send_call(
+            &wasm_parent,
+            7,
+            "_/flux.3-klein",
+            "generate_turbo",
+            false,
+            "badbadbadbad0000",
+        );
+        assert!(!wasm_wrong.ok);
+        assert_eq!(wasm_wrong.code, "schema_mismatch");
+
+        calls.stop(&service.engine);
     }
 }

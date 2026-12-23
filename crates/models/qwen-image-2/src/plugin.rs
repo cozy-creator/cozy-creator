@@ -7,7 +7,7 @@
 
 use std::any::Any;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use cozy_model_catalog::models::qwen_image_2::{
     GenerateInput, GenerateInputFields, GenerateTurboInput, GenerateTurboInputFields, ImageInput,
@@ -19,7 +19,8 @@ use cozy_plugin_spec::{
 };
 use serde_json::Value;
 use strassen::adapter::{InferenceProfile, LoraSet, parse_lora_key};
-use strassen::author::{AdapterOverlay, CheckpointWeightStore};
+use strassen::author::noise::{NoiseKey, Rng};
+use strassen::author::{AdapterOverlay, ArtifactStore, CheckpointWeightStore};
 use strassen::engine::Engine;
 use strassen::exec::WeightEncoding;
 use strassen::kernels::QuantLane;
@@ -35,6 +36,10 @@ use strassen_components::vae::{
     QWEN2_VAE_SCALE_FACTOR, QwenImage21VaeConfig, mount_qwen_image_vae_bf16,
     postprocess_decoded_nchw_f32, qwen_image_vae_decode_packed_on_request,
     qwen_image_vae_encode_packed_on_request,
+};
+use strassen_llm::qwen3_vl::{
+    QWEN_IMAGE_2_SYS_PREFIX, format_qwen_image_2_prompt, qwen_image_2_encode,
+    qwen_image_2_raw_encode,
 };
 use strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;
 use strassen_media::edit_frame::{
@@ -204,6 +209,102 @@ pub fn qwen_image_2_text_encode_request(
         req = req.with_expected_hidden_dim(dim);
     }
     req
+}
+
+/// Derive Qwen-Image 2.1's initial latent [`NoiseSpec`] matching upstream Diffusers
+/// `QwenImage21Pipeline.prepare_latents` channel-major draw order (`[0, 2, 1]`).
+///
+/// - **Text-to-image (`ref_digests.is_empty()`):** uses stream `0` (`NoiseKey::new(seed, 0, 0)`),
+///   matching `torch.randn((1, 1, C, H, W), seed).view(1, C, H*W).transpose(1, 2)` bit-for-bit.
+/// - **Reference editing / multi-ref (`!ref_digests.is_empty()`):** derives a deterministic
+///   non-zero stream ID from the ordered reference content digests (`| 1`) so editing a
+///   `qwen-image-2`-generated image with the same `seed` (or chaining multi-turn edits with the
+///   same `seed`) never collides with the source image's initial noise and avoids rectified-flow
+///   same-noise self-resonance (over-contrast / suppressed edit adherence).
+pub fn qwen2_latent_noise_spec(
+    seed: u64,
+    target_len: usize,
+    channels: usize,
+    ref_digests: &[String],
+) -> NoiseSpec {
+    let stream = if ref_digests.is_empty() {
+        0u32
+    } else {
+        // Stable domain-separated FNV-1a 64-bit hash over ordered reference digests + SplitMix64
+        // avalanche, forced non-zero (`| 1`) so I2I never collides with T2I stream `0`.
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in b"qwen-image-2.i2i-noise-stream/1:" {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        for digest in ref_digests {
+            h ^= (digest.len() as u64).wrapping_add(1);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            for &b in digest.as_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^= h >> 31;
+        ((h as u32) ^ ((h >> 32) as u32)) | 1
+    };
+    NoiseSpec::new(
+        Rng::TorchCpu,
+        NoiseKey::new(seed, stream, 0),
+        [1, target_len, channels],
+        DType::F32,
+    )
+    .with_draw_order([0, 2, 1])
+}
+
+/// Extract ordered reference content digests from bound reference records for [`qwen2_latent_noise_spec`].
+#[inline]
+fn bound_ref_digests_from_refs(bound_refs: &[BoundReferenceRecord]) -> Vec<String> {
+    bound_refs.iter().map(|r| r.digest.clone()).collect()
+}
+
+/// RAII request-scoped cleanup guard removing temporary staged reference images from the warm
+/// [`ArtifactStore`] on EVERY completion path (normal completion, early error, or cancellation;
+/// `S3`) while leaving any explicitly exported artifacts untouched.
+struct StagedRefArtifactsGuard {
+    store: Arc<Mutex<ArtifactStore>>,
+    artifact_ids: Vec<String>,
+}
+
+impl StagedRefArtifactsGuard {
+    fn new(store: Arc<Mutex<ArtifactStore>>) -> Self {
+        Self {
+            store,
+            artifact_ids: Vec::new(),
+        }
+    }
+
+    fn stage_rgb8_references(&mut self, refs: Vec<(u32, u32, Vec<u8>)>) -> Result<Vec<Media>> {
+        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        let mut handles = Vec::with_capacity(refs.len());
+        for (rw, rh, rgb) in refs {
+            let img = store
+                .register_image_rgb8(rw, rh, rgb)
+                .map_err(|e| ModelError::Execution(e.to_string()))?;
+            self.artifact_ids.push(img.artifact_id().to_owned());
+            handles.push(Media::Image(img));
+        }
+        Ok(handles)
+    }
+}
+
+impl Drop for StagedRefArtifactsGuard {
+    fn drop(&mut self) {
+        if self.artifact_ids.is_empty() {
+            return;
+        }
+        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        for id in self.artifact_ids.drain(..) {
+            store.remove(&id);
+        }
+    }
 }
 
 // ============================================================================
@@ -548,7 +649,9 @@ struct RunRequestEnv {
     cfg: QwenImage2Config,
     vae_cfg: QwenImage21VaeConfig,
     prompt_text: String,
+    native_te_drop_prefix: Option<u32>,
     media_handles: Vec<Media>,
+    bound_ref_digests: Vec<String>,
     ref_tensors: Vec<HostTensor>,
     ref_grids: Vec<(u32, u32)>,
     eff_w: u32,
@@ -613,16 +716,20 @@ async fn run_qwen2_request<'a, 'r>(
     env: &'a RunRequestEnv,
 ) -> AuthorResult<RequestRunOutput> {
     let t_req0 = std::time::Instant::now();
-    // 1. Encode prompt (+ ordered reference images) via Qwen3-VL directly onto device.
+    // 1. Encode prompt (+ ordered reference images) via Qwen3-VL directly on-device (`P3`).
     req.progress(0, 0, STAGE_ENCODING_PROMPT);
-    let te_spec = strassen_llm::qwen3_vl::qwen_image_2_encode(
-        &env.prompt_text,
-        &env.media_handles,
-        None,
-        0,
-        0,
-    );
-    let encoded = req.encode_text("text_encoder", &te_spec).await?;
+    let formatted_native = env
+        .native_te_drop_prefix
+        .map(|_| format_qwen_image_2_prompt(&env.prompt_text, env.media_handles.len()));
+    let encoded = if let (Some(drop_prefix), Some(formatted)) =
+        (env.native_te_drop_prefix, formatted_native.as_deref())
+    {
+        let te_spec = qwen_image_2_raw_encode(formatted, &env.media_handles, drop_prefix, 0);
+        req.encode_text("text_encoder", &te_spec).reusable().await?
+    } else {
+        let te_spec = qwen_image_2_encode(&env.prompt_text, &env.media_handles, None, 0, 0);
+        req.encode_text("text_encoder", &te_spec).reusable().await?
+    };
     let te_ms = t_req0.elapsed().as_secs_f64() * 1000.0;
     let expected_ctx_dim = env.cfg.context_in_dim as usize;
     let text_shape = encoded.hidden.shape().to_vec();
@@ -750,11 +857,9 @@ async fn run_qwen2_request<'a, 'r>(
     for img_idx in 0..num_images {
         req.check_cancelled()?;
         let img_seed = env.seed.wrapping_add(u64::from(img_idx));
-        let init_tensor = req.noise(&NoiseSpec::torch_cpu(
-            img_seed,
-            [1, layout.target_len, in_c],
-            DType::F32,
-        ))?;
+        let noise_spec =
+            qwen2_latent_noise_spec(img_seed, layout.target_len, in_c, &env.bound_ref_digests);
+        let init_tensor = req.noise(&noise_spec)?;
         let init_noise_f32 = if env.tap_enabled {
             Some(req.readback(&init_tensor).await?.to_f32()?)
         } else {
@@ -797,6 +902,7 @@ async fn run_qwen2_request<'a, 'r>(
                 .await?;
             }
             req.progress(step_idx + 1, step.total(), STAGE_DENOISING);
+            let _ = req.maybe_yield(step_idx, step.total())?;
         }
 
         let final_latent = latent.finish();
@@ -856,6 +962,7 @@ pub struct QwenImage2Session {
     cfg: QwenImage2Config,
     vae_cfg: QwenImage21VaeConfig,
     dominant_lane: QuantLane,
+    native_te_drop_prefix: Option<u32>,
     primary_checkpoint: Option<Arc<Checkpoint>>,
     primary_sha256: String,
     active_adapters: Vec<ActiveQwen2AdapterKey>,
@@ -865,6 +972,50 @@ pub struct QwenImage2Session {
 }
 
 impl QwenImage2Session {
+    /// Atomically replace the active adapter stack AND companion PDD output heads on `self.host`
+    /// (`§1.5`): both the PDD head slices and every adapter overlay are validated before any store
+    /// mutation, and on any failure (including a failed FIRST activation with no prior PDD heads)
+    /// adapters, PDD overrides, slot membership, and store revision roll back atomically!
+    fn apply_adapter_stack_atomic(
+        &mut self,
+        requested_keys: Vec<ActiveQwen2AdapterKey>,
+        pdd_overlay: Option<(String, LoadedPddOverlay)>,
+        standard_loras: Vec<(String, Arc<LoraSet>)>,
+    ) -> Result<()> {
+        let mut new_stack: Vec<(String, AdapterOverlay)> =
+            Vec::with_capacity(standard_loras.len() + usize::from(pdd_overlay.is_some()));
+        let mut new_names: Vec<String> = Vec::with_capacity(new_stack.capacity());
+
+        let (new_pdd_plan, new_pdd_heads) = if let Some((name, overlay)) = pdd_overlay {
+            new_names.push(name.clone());
+            new_stack.push((
+                name,
+                AdapterOverlay::from_lora_set(overlay.lora).with_slot(WeightSlot::DEFAULT),
+            ));
+            (Some(overlay.plan), Some(overlay.heads))
+        } else {
+            (None, None)
+        };
+
+        for (name, loras) in standard_loras {
+            new_names.push(name.clone());
+            new_stack.push((
+                name,
+                AdapterOverlay::from_lora_set(loras).with_slot(WeightSlot::DEFAULT),
+            ));
+        }
+
+        self.host.set_adapter_stack_with_dim0_slices(
+            new_stack,
+            Some((QWEN2_PDD_SLOT, "pdd_head", new_pdd_heads.as_ref())),
+        )?;
+
+        self.active_pdd_plan = new_pdd_plan;
+        self.active_adapter_names = new_names;
+        self.active_adapters = requested_keys;
+        Ok(())
+    }
+
     fn sync_adapters(&mut self, weights: &WeightSlots, turbo: bool) -> Result<()> {
         let bound_arc = weights.resource::<Vec<AdapterCheckpointSlot>>(ADAPTER_SLOTS_RESOURCE_KEY);
         let bound_slots = bound_arc.as_deref().map(Vec::as_slice).unwrap_or(&[]);
@@ -933,40 +1084,12 @@ impl QwenImage2Session {
             }
         }
 
-        for old_name in std::mem::take(&mut self.active_adapter_names) {
-            let _ = self.host.remove_adapter(&old_name)?;
-        }
-        let mut new_names =
-            Vec::with_capacity(standard_loras.len() + usize::from(pdd_overlay.is_some()));
-        if let Some((name, overlay)) = pdd_overlay {
-            self.host
-                .store()
-                .bind_dim0_slices(QWEN2_PDD_SLOT, "pdd_head", &overlay.heads)
-                .map_err(|e| ModelError::Weights(format!("bind PDD output heads failed: {e}")))?;
-            self.host.push_adapter(
-                name.clone(),
-                AdapterOverlay::from_lora_set(overlay.lora).with_slot(WeightSlot::DEFAULT),
-            )?;
-            new_names.push(name);
-            self.active_pdd_plan = Some(overlay.plan);
-        } else {
-            self.active_pdd_plan = None;
-        }
-        for (name, loras) in standard_loras {
-            self.host.push_adapter(
-                name.clone(),
-                AdapterOverlay::from_lora_set(loras).with_slot(WeightSlot::DEFAULT),
-            )?;
-            new_names.push(name);
-        }
-
-        self.active_adapter_names = new_names;
-        self.active_adapters = requested_keys;
+        self.apply_adapter_stack_atomic(requested_keys, pdd_overlay, standard_loras)?;
         tracing::info!(
             adapters = self.active_adapters.len(),
             turbo,
             swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
-            "Qwen-Image 2.1 synced runtime adapters on warm HostAuthorSession"
+            "Qwen-Image 2.1 synced runtime adapters atomically on warm HostAuthorSession"
         );
         Ok(())
     }
@@ -984,6 +1107,11 @@ impl ModelSession for QwenImage2Session {
     }
     fn release_scratch(&mut self) {
         self.host.drain_for_yield();
+    }
+    fn demote(&mut self) {
+        self.host.drain_all_for_release();
+        self.engine.release_ephemeral_buffers();
+        let _ = self.engine.reclaim_own_vmm_weights();
     }
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
@@ -1004,7 +1132,7 @@ impl QwenImage2Plugin {
         req: NormalizedQwenImage2Request,
     ) -> Result<ModelOutput> {
         let weights = ctx.weights().clone();
-        let (cfg, vae_cfg, dominant_lane, pdd_plan) = {
+        let (cfg, vae_cfg, dominant_lane, pdd_plan, native_te_drop_prefix) = {
             let sess = ctx.ensure_session::<QwenImage2Session>(self)?;
             sess.sync_adapters(&weights, req.turbo)?;
             (
@@ -1012,6 +1140,7 @@ impl QwenImage2Plugin {
                 sess.vae_cfg.clone(),
                 sess.dominant_lane,
                 sess.active_pdd_plan.clone(),
+                sess.native_te_drop_prefix,
             )
         };
         if req.turbo && pdd_plan.is_none() {
@@ -1140,39 +1269,34 @@ impl QwenImage2Plugin {
             0,
             Some(cfg.context_in_dim as usize),
         );
+        let bound_ref_digests = bound_ref_digests_from_refs(&bound_refs);
         let tap_enabled = ctx.tap_enabled();
         let pdd_steps = pdd_plan.as_ref().map(|p| p.steps);
         let in_c = cfg.packed_in_channels() as usize;
 
-        let run_out = ctx
-            .with_session_split(|sess_dyn, ctx| -> Result<RequestRunOutput> {
+        let (run_out, vram_telemetry) = ctx
+            .with_session_split(|sess_dyn, ctx| -> Result<_> {
                 let sess = sess_dyn
                     .as_any_mut()
                     .downcast_mut::<QwenImage2Session>()
                     .ok_or_else(|| {
                         ModelError::Execution("attached session is not QwenImage2Session".into())
                     })?;
-                sess.host.set_text_encode_template(Some(te_tpl));
-                let media_handles: Vec<Media> = {
-                    let mut store = sess
-                        .host
-                        .artifact_store()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    let mut handles = Vec::with_capacity(ref_rgb_for_vlm.len());
-                    for (rw, rh, rgb) in ref_rgb_for_vlm {
-                        let img = store
-                            .register_image_rgb8(rw, rh, rgb)
-                            .map_err(|e| ModelError::Execution(e.to_string()))?;
-                        handles.push(Media::Image(img));
-                    }
-                    handles
-                };
+                if native_te_drop_prefix.is_none() {
+                    sess.host.set_text_encode_template(Some(te_tpl));
+                }
+                // `S3`: RAII guard guarantees every temporary reference image is removed from the
+                // warm `ArtifactStore` on normal completion, early error, AND cancellation!
+                let mut ref_guard =
+                    StagedRefArtifactsGuard::new(Arc::clone(sess.host.artifact_store()));
+                let media_handles = ref_guard.stage_rgb8_references(ref_rgb_for_vlm)?;
                 let env = RunRequestEnv {
                     cfg,
                     vae_cfg: vae_cfg.clone(),
                     prompt_text: effective_prompt.clone(),
+                    native_te_drop_prefix,
                     media_handles,
+                    bound_ref_digests,
                     ref_tensors,
                     ref_grids,
                     eff_w,
@@ -1192,9 +1316,12 @@ impl QwenImage2Plugin {
                     .run_request_with(ctx, actual_steps, &env, |r, e| {
                         Box::pin(run_qwen2_request(r, e))
                     })?;
+                drop(ref_guard);
+                let vram = sess.host.last_request_vram_telemetry();
                 let st = sess.host.backend_stats();
                 tracing::info!(
                     lane = ?sess.dominant_lane,
+                    native_te = native_te_drop_prefix.is_some(),
                     steps = actual_steps,
                     cuda_graph_captures = st.cuda_graph_captures,
                     cuda_graph_replays = st.cuda_graph_replays,
@@ -1202,9 +1329,14 @@ impl QwenImage2Plugin {
                     pinned_dma_bytes = st.pinned_dma_bytes_total,
                     pinned_uploaded_last = st.pinned_bytes_uploaded_last_run,
                     resident_pinned_bytes = st.resident_pinned_bytes,
+                    peak_vram_bytes = vram.peak_vram_bytes,
+                    end_residency_bytes = vram.end_residency_bytes,
+                    vram_cap_bytes = vram.vram_cap_bytes,
+                    vram_samples = vram.sample_count,
+                    vram_source = vram.sample_source,
                     "Qwen-Image 2.1 request complete"
                 );
-                Ok(out)
+                Ok((out, vram))
             })
             .ok_or_else(|| ModelError::Execution("missing QwenImage2Session".into()))??;
 
@@ -1212,7 +1344,7 @@ impl QwenImage2Plugin {
             ctx.tap_f32("text.hidden", None, run_out.text_shape.clone(), tf32);
         }
 
-        let peak_vram_bytes = ctx.engine().mem_info().map_or(0, |(used, _)| used);
+        let peak_vram_bytes = vram_telemetry.peak_vram_bytes;
         let total_images = run_out.images.len();
         let mut artifacts = Vec::with_capacity(total_images);
         for (img_idx, img) in run_out.images.into_iter().enumerate() {
@@ -1300,6 +1432,9 @@ impl QwenImage2Plugin {
         meta_mut.format = req.output_format;
         meta_mut.references = bound_refs;
         meta_mut.peak_vram_bytes = peak_vram_bytes;
+        if let Ok(vram_json) = serde_json::to_value(vram_telemetry) {
+            meta_mut.extra_doc_fields.insert("vram_telemetry".into(), vram_json);
+        }
         meta_mut.adjustments = req.adjustments;
 
         if artifacts.len() == 1 {
@@ -1346,6 +1481,12 @@ impl ModelPlugin for QwenImage2Plugin {
         let mut spec = WarmSessionKeySpec::new().with_primary_sha(primary.id().sha256.clone());
         if let Some(v) = vae {
             spec = spec.with_vae_tag(v.id().sha256.clone());
+        }
+        if let Some(te) = weights
+            .checkpoint("text_encoder")
+            .or_else(|| weights.checkpoint_by_leaf("text_encoder"))
+        {
+            spec = spec.with_flag("text_encoder", te.id().sha256.clone());
         }
         Some(spec)
     }
@@ -1410,13 +1551,25 @@ impl ModelPlugin for QwenImage2Plugin {
         let cap_hint = weights
             .resource::<u64>(VRAM_CAP_BYTES_RESOURCE_KEY)
             .map(|v| *v);
-        let host = HostAuthorSession::open_for_engine(Arc::clone(&engine), cap_hint, store)?;
+        let mut host = HostAuthorSession::open_for_engine(Arc::clone(&engine), cap_hint, store)?;
+        // `P3`: Mount the qualified native `strassen-llm` Qwen3-VL text encoder directly onto this
+        // `HostAuthorSession` so `Request::encode_text("text_encoder", ...)` runs 100% on-device
+        // under the parent request grant with ZERO host D2H/H2D readback!
+        let native_te_drop_prefix = host
+            .try_mount_native_text_encoder_from_weights(weights, "text_encoder")?
+            .map(|mounted| {
+                mounted
+                    .tokenizer
+                    .encode_with_special_parsing(QWEN_IMAGE_2_SYS_PREFIX, true)
+                    .len() as u32
+            });
 
         Ok(Box::new(QwenImage2Session {
             host,
             cfg,
             vae_cfg,
             dominant_lane,
+            native_te_drop_prefix,
             primary_checkpoint: Some(Arc::clone(active_dit)),
             primary_sha256: active_dit.id().sha256.clone(),
             active_adapters: Vec::new(),
@@ -1681,5 +1834,591 @@ impl ModelPlugin for QwenImage2Plugin {
         )?;
         req.resolve_staged(ctx.staged_inputs())?;
         self.execute_normalized(ctx, req)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use serde_json::json;
+    use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta};
+    use strassen::exec::WeightByteSource;
+    use strassen::yield_gate::StepYieldGate;
+    use strassen::{SmArch, WeightResolver};
+    use strassen_model::{InvokeMeta, LocalRunHarness, VRAM_CAP_BYTES_RESOURCE_KEY};
+
+    use super::*;
+    use crate::read_pdd_plan;
+
+    fn make_cpu_session_with_proj(
+        cap: Option<u64>,
+    ) -> (QwenImage2Session, Arc<CheckpointWeightStore>) {
+        let engine = Engine::cpu(SmArch::Sm89);
+        let store = Arc::new(CheckpointWeightStore::new().with_strict_slots(true));
+        let mut eye = vec![0.0_f32; 16];
+        for i in 0..4 {
+            eye[i * 4 + i] = 1.0;
+        }
+        store
+            .insert_f32(WeightSlot::DEFAULT, "proj.weight", [4, 4], &eye)
+            .unwrap();
+        let host = HostAuthorSession::open_for_cpu_test(Arc::clone(&engine), cap, Arc::clone(&store))
+            .unwrap();
+        let sess = QwenImage2Session {
+            host,
+            cfg: QwenImage2Config::base_21(),
+            vae_cfg: QwenImage21VaeConfig::qwen_image_21(),
+            dominant_lane: QuantLane::Bf16,
+            native_te_drop_prefix: None,
+            primary_checkpoint: None,
+            primary_sha256: "fixture-sha".into(),
+            active_adapters: Vec::new(),
+            active_adapter_names: Vec::new(),
+            active_pdd_plan: None,
+            engine,
+        };
+        (sess, store)
+    }
+
+    fn make_proj_lora(name: &str, out_dim: usize, in_dim: usize, delta_scale: f32) -> Arc<LoraSet> {
+        let mut up = vec![0.0_f32; out_dim];
+        up[0] = delta_scale;
+        let mut down = vec![0.0_f32; in_dim];
+        down[0] = 1.0;
+        let layer = LoraLayerDelta::new(
+            "proj",
+            out_dim,
+            in_dim,
+            1,
+            1.0,
+            up,
+            down,
+            None,
+            LoraFormat::StandardLora,
+        )
+        .unwrap();
+        Arc::new(LoraSet::empty().with_adapter(LoraAdapter::from_layers(
+            name,
+            LoraFormat::StandardLora,
+            1.0,
+            vec![layer],
+        )))
+    }
+
+    fn eval_proj(sess: &mut QwenImage2Session, ctx: &mut RunCtx<'_>) -> Vec<f32> {
+        sess.host
+            .run_request(ctx, 1, |req| {
+                Box::pin(async move {
+                    let x = req
+                        .import(HostTensor::from_f32(&[1.0, 2.0, 3.0, 4.0], [1, 4])?)
+                        .await?;
+                    let y = req
+                        .compute(&x, |ops, v| ops.linear("proj", v, 4))
+                        .await?;
+                    req.readback(&y).await
+                })
+            })
+            .unwrap()
+            .to_f32()
+            .unwrap()
+    }
+
+    /// Claude `GEMINI-NEXT-9.md` §1.5: failed LoRA replacement MUST NOT corrupt the warm session
+    /// or silently drop `LoRA A`.
+    #[test]
+    fn adapter_replacement_failure_keeps_active_state_and_cached_restore() {
+        let (mut sess, _) = make_cpu_session_with_proj(None);
+        let mut harness = LocalRunHarness::new();
+        let mut ctx = harness.ctx().unwrap();
+
+        let key = |sha: &str| {
+            vec![ActiveQwen2AdapterKey {
+                slot_name: "user".into(),
+                sha256: sha.into(),
+                kind: "standard_lora",
+            }]
+        };
+
+        // Base unadapted output = identity([1, 2, 3, 4]).
+        assert_eq!(eval_proj(&mut sess, &mut ctx), vec![1.0, 2.0, 3.0, 4.0]);
+
+        // 1. Apply valid LoRA A (+1.0 on [0, 0]) -> output[0] becomes 2.0.
+        let lora_a = make_proj_lora("lora_a", 4, 4, 1.0);
+        sess.apply_adapter_stack_atomic(key("a"), None, vec![("user:a".into(), Arc::clone(&lora_a))])
+            .unwrap();
+        assert_eq!(sess.active_adapters, key("a"));
+        assert_eq!(eval_proj(&mut sess, &mut ctx), vec![2.0, 2.0, 3.0, 4.0]);
+
+        // 2. Attempt failing LoRA B (incompatible shape 8x8 != 4x4) -> MUST error AND leave LoRA A intact!
+        let bad_lora_b = make_proj_lora("lora_b_bad", 8, 8, 5.0);
+        let err = sess
+            .apply_adapter_stack_atomic(key("b_bad"), None, vec![("user:b_bad".into(), bad_lora_b)])
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("shape")
+                || err.to_string().contains("mismatch")
+                || err.to_string().contains("compat")
+                || !err.to_string().is_empty(),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            sess.active_adapters,
+            key("a"),
+            "failed replacement must preserve active_adapters key"
+        );
+        assert_eq!(
+            sess.active_adapter_names,
+            vec!["user:a".to_owned()],
+            "failed replacement must preserve active_adapter_names"
+        );
+        assert_eq!(
+            eval_proj(&mut sess, &mut ctx),
+            vec![2.0, 2.0, 3.0, 4.0],
+            "warm session must STILL render WITH LoRA A after LoRA B fails!"
+        );
+
+        // 3. Apply valid LoRA B (+3.0 on [0, 0]) -> output[0] becomes 4.0, then restore LoRA A -> 2.0.
+        let good_lora_b = make_proj_lora("lora_b", 4, 4, 3.0);
+        sess.apply_adapter_stack_atomic(key("b"), None, vec![("user:b".into(), good_lora_b)])
+            .unwrap();
+        assert_eq!(eval_proj(&mut sess, &mut ctx), vec![4.0, 2.0, 3.0, 4.0]);
+        sess.apply_adapter_stack_atomic(key("a"), None, vec![("user:a".into(), lora_a)])
+            .unwrap();
+        assert_eq!(eval_proj(&mut sess, &mut ctx), vec![2.0, 2.0, 3.0, 4.0]);
+    }
+
+    /// Root-cause regression test: T2I uses exact Diffusers `[0, 2, 1]` channel-major draw order
+    /// (stream 0), while I2I uses a deterministic non-zero reference-conditioned stream so
+    /// T2I(seed=S) -> I2I(seed=S) and multi-turn edits never collide into self-resonance.
+    #[test]
+    fn qwen2_noise_spec_matches_diffusers_t2i_and_prevents_i2i_self_resonance() {
+        let t2i = qwen2_latent_noise_spec(42, 4096, 64, &[]);
+        assert_eq!(t2i.key.seed, 42);
+        assert_eq!(t2i.key.stream, 0);
+        assert_eq!(t2i.draw_order.as_deref(), Some(&[0, 2, 1][..]));
+
+        let ref_a = vec!["sha256:aaaa1111".to_owned()];
+        let ref_b = vec!["sha256:bbbb2222".to_owned()];
+        let i2i_a1 = qwen2_latent_noise_spec(42, 4096, 64, &ref_a);
+        let i2i_a2 = qwen2_latent_noise_spec(42, 4096, 64, &ref_a);
+        let i2i_b = qwen2_latent_noise_spec(42, 4096, 64, &ref_b);
+        assert_eq!(i2i_a1, i2i_a2, "I2I noise stream must be deterministic");
+        assert_ne!(i2i_a1.key.stream, 0, "I2I stream must never collide with T2I stream 0");
+        assert_ne!(
+            i2i_a1.key.stream, i2i_b.key.stream,
+            "multi-turn edits on distinct reference digests must receive distinct noise streams"
+        );
+        assert_eq!(i2i_a1.draw_order.as_deref(), Some(&[0, 2, 1][..]));
+
+        let ab = qwen2_latent_noise_spec(42, 4096, 64, &["sha256:aaaa".into(), "sha256:bbbb".into()]);
+        let ba = qwen2_latent_noise_spec(42, 4096, 64, &["sha256:bbbb".into(), "sha256:aaaa".into()]);
+        assert_ne!(ab.key.stream, ba.key.stream, "reference ordering must be reflected");
+    }
+
+    /// Essential real-behavior contracts (`§1.5`): sigma schedule, turbo PDD plan parsing,
+    /// transparent & multimodal prompt wrapping, reference renumbering, and prepare validation.
+    #[test]
+    fn qwen2_schedule_turbo_pdd_plan_and_prompt_wrapping_contracts() {
+        let sigmas = build_qwen2_schedule(&QwenImage2SchedulerConfig::base_21(), 40, 4096);
+        assert_eq!(sigmas.len(), 41);
+        assert!((sigmas[0] - 1.0).abs() < 1e-6);
+        assert_eq!(sigmas[40], 0.0);
+        for w in sigmas.windows(2) {
+            assert!(w[0] > w[1], "sigmas must strictly decrease: {w:?}");
+        }
+
+        let valid_pdd = br#"{"pdd_num_steps":4,"pdd_block_size":1,"pdd_sigmas":[1.0,0.91,0.78,0.55,0.0]}"#;
+        let plan = read_pdd_plan(valid_pdd).unwrap();
+        assert_eq!(plan.steps, 4);
+        assert_eq!(plan.sigmas.len(), 5);
+        assert!(
+            read_pdd_plan(br#"{"pdd_num_steps":4,"pdd_block_size":2,"pdd_sigmas":[1.0,0.5,0.2,0.1,0.0]}"#).is_err()
+        );
+        assert!(read_pdd_plan(br#"{"pdd_num_steps":4,"pdd_sigmas":[1.0,0.0]}"#).is_err());
+
+        // Prompt wrapping (transparent + ChatML multimodal formatting).
+        let wrapped = wrap_qwen_image_2_transparent_prompt("glass vase", true);
+        assert!(wrapped.starts_with(QWEN2_TRANSPARENT_PROMPT_PREFIX));
+        assert!(wrapped.ends_with(QWEN2_TRANSPARENT_PROMPT_SUFFIX.trim_start()));
+        assert_eq!(wrap_qwen_image_2_transparent_prompt(&wrapped, true), wrapped);
+
+        let f0 = format_qwen_image_2_prompt("a fox", 0);
+        assert_eq!(
+            f0,
+            format!("{QWEN_IMAGE_2_SYS_PREFIX}<|im_start|>user\na fox<|im_end|>\n<|im_start|>assistant\n")
+        );
+        let f2 = format_qwen_image_2_prompt("Combine <image1> and <image2>", 2);
+        assert!(f2.contains("<|im_start|>user\n<image1><__media__> <image2><__media__>Combine <image1> and <image2><|im_end|>\n<|im_start|>assistant\n"));
+
+        // Prepare contracts: default steps, turbo toggle, seed default, retired `keep_unchanged` refusal.
+        let plugin = QwenImage2Plugin::new();
+        let meta = PrepareMeta::default();
+        let prep = plugin
+            .prepare("generate", json!({"prompt": "editorial photo"}), &meta)
+            .unwrap();
+        assert!(!prep.turbo);
+        assert_eq!(prep.features["steps"], json!(40));
+        assert_eq!(prep.features["seed"], json!(42));
+        assert!(prep.text_pre_encode.is_some());
+
+        let prep_turbo = plugin
+            .prepare(
+                "generate_turbo",
+                json!({"prompt": "glass orb", "transparent": true}),
+                &meta,
+            )
+            .unwrap();
+        assert!(prep_turbo.turbo);
+        assert_eq!(prep_turbo.features["steps"], json!(4));
+        assert_eq!(
+            calculate_qwen2_reference_dimensions(1500, 2000).unwrap(),
+            (896, 1184)
+        );
+        assert!(
+            plugin
+                .prepare("generate", json!({"prompt": "hi", "keep_unchanged": true}), &meta)
+                .is_err()
+        );
+    }
+
+    /// `S3` stress control: repeated multi-ref edits, early errors, and cancellations MUST leave
+    /// zero temporary staged reference images leaked in the warm `ArtifactStore` while retaining
+    /// any explicitly exported artifacts!
+    #[test]
+    fn s3_staged_reference_guard_releases_on_success_early_error_and_cancellation() {
+        let (mut sess, _) = make_cpu_session_with_proj(None);
+        let store_arc = Arc::clone(sess.host.artifact_store());
+
+        // Pre-seed one explicitly exported artifact; request guards must NEVER evict it.
+        let exported = {
+            let mut st = store_arc.lock().unwrap();
+            st.register_text("exported-output".into()).unwrap()
+        };
+        let baseline_entries = store_arc.lock().unwrap().len();
+        let baseline_bytes = store_arc.lock().unwrap().retained_bytes();
+        assert_eq!(baseline_entries, 1);
+
+        let mut harness = LocalRunHarness::new();
+        let mut ctx = harness.ctx().unwrap();
+
+        // 1. 50 repeated 2-ref edits (normal completion path).
+        for iter in 0..50u8 {
+            let mut guard = StagedRefArtifactsGuard::new(Arc::clone(&store_arc));
+            let refs = guard
+                .stage_rgb8_references(vec![
+                    (16, 16, vec![iter; 16 * 16 * 3]),
+                    (16, 16, vec![iter.wrapping_add(1); 16 * 16 * 3]),
+                ])
+                .unwrap();
+            assert_eq!(refs.len(), 2);
+            assert_eq!(store_arc.lock().unwrap().len(), baseline_entries + 2);
+            let _ = eval_proj(&mut sess, &mut ctx);
+            drop(guard);
+            assert_eq!(store_arc.lock().unwrap().len(), baseline_entries);
+            assert_eq!(store_arc.lock().unwrap().retained_bytes(), baseline_bytes);
+        }
+
+        // 2. Early error path mid-request.
+        let err_res: Result<()> = (|| {
+            let mut guard = StagedRefArtifactsGuard::new(Arc::clone(&store_arc));
+            let _refs = guard.stage_rgb8_references(vec![(16, 16, vec![7u8; 16 * 16 * 3])])?;
+            assert_eq!(store_arc.lock().unwrap().len(), baseline_entries + 1);
+            let _: HostTensor = sess.host.run_request(&mut ctx, 1, |_req| {
+                Box::pin(async move {
+                    Err(AuthorError::InvalidOp {
+                        op: "s3_early_error".into(),
+                        detail: "simulated early failure".into(),
+                    })
+                })
+            })?;
+            Ok(())
+        })();
+        assert!(err_res.is_err());
+        assert_eq!(store_arc.lock().unwrap().len(), baseline_entries);
+        assert_eq!(store_arc.lock().unwrap().retained_bytes(), baseline_bytes);
+
+        // 3. Cancellation path.
+        harness.cancel.store(true, Ordering::Release);
+        let mut cancel_ctx = harness.ctx().unwrap();
+        let cancel_res: Result<()> = (|| {
+            let mut guard = StagedRefArtifactsGuard::new(Arc::clone(&store_arc));
+            let _refs = guard.stage_rgb8_references(vec![(16, 16, vec![9u8; 16 * 16 * 3])])?;
+            let _: HostTensor = sess.host.run_request(&mut cancel_ctx, 1, |_req| {
+                Box::pin(async move { unreachable!("cancelled before body") })
+            })?;
+            Ok(())
+        })();
+        assert!(matches!(cancel_res, Err(ModelError::Cancelled)));
+        assert_eq!(store_arc.lock().unwrap().len(), baseline_entries);
+        assert_eq!(store_arc.lock().unwrap().retained_bytes(), baseline_bytes);
+        assert_eq!(
+            store_arc.lock().unwrap().resolve_text(&exported).unwrap(),
+            "exported-output"
+        );
+    }
+
+    /// `S5` + `§2.3` + `§3.2`: verify peak/end/cap VRAM telemetry separation, `demote()` releasing
+    /// resident weights to 0 bytes, and step yielding honoring `StepYieldGate` cleanly.
+    #[test]
+    fn s5_telemetry_demote_frees_weights_and_step_yield_honors_gate() {
+        let cap = 32 * 1024 * 1024u64;
+        let (mut sess, _) = make_cpu_session_with_proj(Some(cap));
+        let mut harness = LocalRunHarness::new();
+        harness
+            .weights
+            .insert_resource(VRAM_CAP_BYTES_RESOURCE_KEY, Arc::new(cap));
+        let gate = Arc::new(StepYieldGate::new());
+        let yielded_flag = Arc::new(AtomicBool::new(false));
+        let gate_for_req = Arc::clone(&gate);
+        let yielded_for_req = Arc::clone(&yielded_flag);
+        harness.yield_gate = Some(Arc::clone(&gate));
+
+        let mut ctx = harness.ctx().unwrap().with_invoke_meta(InvokeMeta {
+            vram_cap_bytes: Some(cap),
+            ..Default::default()
+        });
+
+        let out = sess
+            .host
+            .run_request(&mut ctx, 3, |req| {
+                Box::pin(async move {
+                    let x = req
+                        .import(HostTensor::from_f32(&[1.0, 2.0, 3.0, 4.0], [1, 4])?)
+                        .await?;
+                    let mut st = req.state(x).await?;
+                    for step_idx in 0..3 {
+                        req.advance(&mut st, &(), |ops, v, ()| ops.linear("proj", v, 4))
+                            .await?;
+                        req.progress(step_idx + 1, 3, STAGE_DENOISING);
+                        if step_idx == 0 {
+                            // Request a cooperative yield and immediately release handle on a helper
+                            // thread once yielded so we prove `maybe_yield` actually suspends & resumes!
+                            let g_bg = Arc::clone(&gate_for_req);
+                            let h = g_bg.request_yield();
+                            let releaser = std::thread::spawn(move || {
+                                let _ = h.wait_until_yielded();
+                                drop(h);
+                            });
+                            let did_yield = req.maybe_yield(step_idx, 3)?;
+                            releaser.join().unwrap();
+                            if did_yield {
+                                yielded_for_req.store(true, Ordering::Release);
+                            }
+                        }
+                    }
+                    let fin = st.finish();
+                    req.readback(&fin).await
+                })
+            })
+            .unwrap();
+        assert_eq!(out.to_f32().unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
+        assert!(
+            yielded_flag.load(Ordering::Acquire),
+            "§3.2: req.maybe_yield must cooperatively yield when StepYieldGate requests yield"
+        );
+
+        // S5: separate peak, end residency, cap, and non-empty source/interval metadata.
+        let vram = sess.host.last_request_vram_telemetry();
+        assert_eq!(vram.vram_cap_bytes, Some(cap));
+        assert!(vram.peak_vram_bytes >= vram.end_residency_bytes);
+        assert!(vram.peak_vram_bytes > 0);
+        assert!(!vram.sample_source.is_empty());
+        assert!(!vram.sample_interval.is_empty());
+
+        // §2.3: after run, weight stays warm; after `demote()`, resident GPU weights drop to 0!
+        assert!(sess.host.resident_pinned_weight_count() >= 1);
+        assert!(sess.host.resident_gpu_bytes() > 0);
+        sess.demote();
+        assert_eq!(sess.host.resident_pinned_weight_count(), 0);
+        assert_eq!(sess.host.resident_gpu_bytes(), 0);
+    }
+
+    /// Claude #4/#5 + Codex `AUDIT.md` #4: turbo PDD head overrides + adapter overlays + store
+    /// revision must commit and roll back atomically — including on a failed FIRST activation
+    /// when no prior PDD heads exist, on a failed replacement activation, on an invalid heads
+    /// tensor, and on deactivation back to base mode.
+    #[test]
+    fn turbo_pdd_heads_rollback_atomically_on_failed_first_and_replacement_activation() {
+        let (mut sess, store) = make_cpu_session_with_proj(None);
+        let mut harness = LocalRunHarness::new();
+        let mut ctx = harness.ctx().unwrap();
+
+        let make_plan = |steps: usize| PddPlan {
+            steps,
+            sigmas: vec![1.0, 0.75, 0.5, 0.25, 0.0],
+            heads_shape: [steps, 2, 2],
+        };
+        let make_heads = |val: f32| {
+            HostTensor::from_f32(&vec![val; 4 * 2 * 2], [4, 2, 2]).unwrap()
+        };
+        let pdd_key = |sha: &str| {
+            vec![ActiveQwen2AdapterKey {
+                slot_name: "turbo_lora".into(),
+                sha256: sha.into(),
+                kind: "fun_acc_pdd",
+            }]
+        };
+
+        // 1. Failed FIRST activation (no prior PDD heads): valid heads + incompatible 8x8 LoRA.
+        //    Must leave store revision, overrides, slot table, active plan, and output untouched!
+        let rev0 = store.revision();
+        assert!(store.resolve(QWEN2_PDD_SLOT, "pdd_head.0.weight").is_err());
+        let bad_first = LoadedPddOverlay {
+            plan: make_plan(4),
+            heads: make_heads(9.0),
+            lora: make_proj_lora("pdd_bad_first", 8, 8, 5.0),
+        };
+        assert!(
+            sess.apply_adapter_stack_atomic(
+                pdd_key("bad_first"),
+                Some(("turbo:bad_first".into(), bad_first)),
+                Vec::new(),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            store.revision(),
+            rev0,
+            "failed first turbo activation must not bump store revision"
+        );
+        assert!(
+            store.resolve(QWEN2_PDD_SLOT, "pdd_head.0.weight").is_err(),
+            "failed first turbo activation must not leave leaked PDD head overrides"
+        );
+        assert!(sess.active_pdd_plan.is_none());
+        assert!(sess.active_adapters.is_empty());
+        assert_eq!(eval_proj(&mut sess, &mut ctx), vec![1.0, 2.0, 3.0, 4.0]);
+
+        // 2. Valid Turbo PDD A activation -> heads=2.0, LoRA A (+1.0).
+        let pdd_a = LoadedPddOverlay {
+            plan: make_plan(4),
+            heads: make_heads(2.0),
+            lora: make_proj_lora("pdd_a", 4, 4, 1.0),
+        };
+        sess.apply_adapter_stack_atomic(
+            pdd_key("pdd_a"),
+            Some(("turbo:a".into(), pdd_a)),
+            Vec::new(),
+        )
+        .unwrap();
+        let rev_a = store.revision();
+        assert!(rev_a > rev0);
+        assert_eq!(sess.active_pdd_plan, Some(make_plan(4)));
+        assert_eq!(eval_proj(&mut sess, &mut ctx), vec![2.0, 2.0, 3.0, 4.0]);
+        let h0_a = store
+            .load_weight_bytes(QWEN2_PDD_SLOT, "pdd_head.0.weight")
+            .unwrap();
+        let vals_a: Vec<f32> = h0_a
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(vals_a, vec![2.0; 4]);
+
+        // 3. Failed REPLACEMENT activation (Turbo PDD B: heads=9.0 + incompatible 8x8 LoRA) ->
+        //    must keep Turbo PDD A heads (2.0), revision, active plan, AND LoRA A output intact!
+        let pdd_b_bad = LoadedPddOverlay {
+            plan: make_plan(4),
+            heads: make_heads(9.0),
+            lora: make_proj_lora("pdd_b_bad", 8, 8, 7.0),
+        };
+        assert!(
+            sess.apply_adapter_stack_atomic(
+                pdd_key("pdd_b_bad"),
+                Some(("turbo:b_bad".into(), pdd_b_bad)),
+                Vec::new(),
+            )
+            .is_err()
+        );
+        assert_eq!(store.revision(), rev_a);
+        assert_eq!(sess.active_pdd_plan, Some(make_plan(4)));
+        assert_eq!(sess.active_adapters, pdd_key("pdd_a"));
+        assert_eq!(eval_proj(&mut sess, &mut ctx), vec![2.0, 2.0, 3.0, 4.0]);
+        let h0_after = store
+            .load_weight_bytes(QWEN2_PDD_SLOT, "pdd_head.0.weight")
+            .unwrap();
+        let vals_after: Vec<f32> = h0_after
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(
+            vals_after,
+            vec![2.0; 4],
+            "failed replacement must preserve previous PDD head weights"
+        );
+
+        // 4. Failed activation with invalid rank-1 heads tensor + valid LoRA B -> untouched A!
+        let pdd_bad_heads = LoadedPddOverlay {
+            plan: make_plan(4),
+            heads: HostTensor::from_f32(&[3.0; 4], [4]).unwrap(),
+            lora: make_proj_lora("pdd_good_lora", 4, 4, 3.0),
+        };
+        assert!(
+            sess.apply_adapter_stack_atomic(
+                pdd_key("bad_heads"),
+                Some(("turbo:bad_heads".into(), pdd_bad_heads)),
+                Vec::new(),
+            )
+            .is_err()
+        );
+        assert_eq!(store.revision(), rev_a);
+        assert_eq!(eval_proj(&mut sess, &mut ctx), vec![2.0, 2.0, 3.0, 4.0]);
+
+        // 5. Deactivate Turbo -> Base clears PDD overrides cleanly and restores identity output.
+        sess.apply_adapter_stack_atomic(Vec::new(), None, Vec::new())
+            .unwrap();
+        assert!(sess.active_pdd_plan.is_none());
+        assert!(store.resolve(QWEN2_PDD_SLOT, "pdd_head.0.weight").is_err());
+        assert_eq!(eval_proj(&mut sess, &mut ctx), vec![1.0, 2.0, 3.0, 4.0]);
+    }
+
+    /// Claude #5: verify the plugin's bound-reference digest wiring (`bound_ref_digests_from_refs`
+    /// -> `qwen2_latent_noise_spec` -> `Request::noise`) produces distinct initial noise for T2I,
+    /// 1-ref A, 1-ref B, and reversed 2-ref edits at the same seed while keeping identical inputs
+    /// bit-identical.
+    #[test]
+    fn plugin_wires_bound_ref_digests_into_request_noise() {
+        let (mut sess, _) = make_cpu_session_with_proj(None);
+        let mut harness = LocalRunHarness::new();
+        let mut ctx = harness.ctx().unwrap();
+
+        let sample_noise = |sess: &mut QwenImage2Session,
+                            ctx: &mut RunCtx<'_>,
+                            refs: &[BoundReferenceRecord]|
+         -> Vec<f32> {
+            let digests = bound_ref_digests_from_refs(refs);
+            let spec = qwen2_latent_noise_spec(42, 8, 4, &digests);
+            sess.host
+                .run_request(ctx, 1, move |req| {
+                    Box::pin(async move {
+                        let t = req.noise(&spec)?;
+                        req.readback(&t).await
+                    })
+                })
+                .unwrap()
+                .to_f32()
+                .unwrap()
+        };
+
+        let ref_a = BoundReferenceRecord {
+            digest: "sha256:1111aaaa".into(),
+            role: "edit".into(),
+        };
+        let ref_b = BoundReferenceRecord {
+            digest: "sha256:2222bbbb".into(),
+            role: "reference".into(),
+        };
+
+        let n_t2i = sample_noise(&mut sess, &mut ctx, &[]);
+        let n_ref_a1 = sample_noise(&mut sess, &mut ctx, std::slice::from_ref(&ref_a));
+        let n_ref_a2 = sample_noise(&mut sess, &mut ctx, std::slice::from_ref(&ref_a));
+        let n_ref_b = sample_noise(&mut sess, &mut ctx, std::slice::from_ref(&ref_b));
+        let n_ab = sample_noise(&mut sess, &mut ctx, &[ref_a.clone(), ref_b.clone()]);
+        let n_ba = sample_noise(&mut sess, &mut ctx, &[ref_b, ref_a]);
+
+        assert_eq!(n_ref_a1, n_ref_a2, "same bound ref digest must be bit-identical");
+        assert_ne!(n_t2i, n_ref_a1, "I2I noise must not collide with T2I noise at same seed");
+        assert_ne!(n_ref_a1, n_ref_b, "distinct refs must yield distinct noise at same seed");
+        assert_ne!(n_ab, n_ba, "reversing reference order must change noise stream");
     }
 }

@@ -463,6 +463,9 @@ pub trait ModelInputs: Sized {
     /// - Validates finiteness, ranges, choices, max items, and staged media ref syntax.
     fn from_wire_value(value: serde_json::Value) -> Result<Self, SchemaError>;
 
+    /// Serialize `self` into its canonical wire JSON object (zero caller `serde` dependency).
+    fn to_wire_value(&self) -> Result<serde_json::Value, SchemaError>;
+
     /// Validate all declared invariants (finiteness, ranges, choices, max items, staged refs).
     fn validate(&self) -> Result<(), SchemaError>;
 
@@ -598,6 +601,12 @@ pub trait FlattenInputs: Sized {
         map: &mut serde_json::Map<String, serde_json::Value>,
     ) -> Result<Self, SchemaError>;
 
+    /// Insert this struct's canonical wire fields into `map`.
+    fn write_to_wire_map(
+        &self,
+        map: &mut serde_json::Map<String, serde_json::Value>,
+    ) -> Result<(), SchemaError>;
+
     /// Validate invariants on the flattened struct.
     fn validate_flattened(&self) -> Result<(), SchemaError>;
 
@@ -621,6 +630,7 @@ pub mod __private {
 
     use std::marker::PhantomData;
 
+    use serde::Serialize;
     use serde::de::DeserializeOwned;
     use serde_json::{Map, Value};
 
@@ -629,6 +639,14 @@ pub mod __private {
     use crate::types::{
         AspectRatio, MediaKind, PromptInput, StagedInputs, StagedMedia, json_type_name,
     };
+
+    /// Encode one typed input field into wire JSON (used by generated `ModelInputs::to_wire_value`).
+    pub fn encode_wire_field<T: Serialize>(field: &str, val: &T) -> Result<Value, SchemaError> {
+        serde_json::to_value(val).map_err(|e| SchemaError::InvalidType {
+            field: field.to_owned(),
+            message: e.to_string(),
+        })
+    }
 
     /// Autoref probe enabling trait-based `InputFieldSchema` dispatch with zero-break fallback
     /// for plain `DeserializeOwned` custom types (`API-REVISION.md` A8).

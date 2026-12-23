@@ -1,6 +1,6 @@
 [package]
 name = "flux-3-klein"
-description = "FLUX.3 Image Klein DiT ModelPlugin (Flux3Transformer2DModel, 43 uniform parallel blocks, F32 AdaLN + gated residual, 4D interleaved NdRope, native INT8/FP8/NVFP4/BF16 CheckpointWeightStore, unified AutoencoderKLFlux2, native strassen-llm Qwen3-VL) on Strassen Developer API"
+description = "FLUX.3 Image Klein DiT pure #[entrypoint] + req.sample package (Flux3Transformer2DModel, 43 uniform parallel blocks, F32 AdaLN + gated residual, 4D interleaved NdRope, native INT8/FP8/NVFP4/BF16 CheckpointWeightStore, unified AutoencoderKLFlux2, native strassen-llm Qwen3-VL)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

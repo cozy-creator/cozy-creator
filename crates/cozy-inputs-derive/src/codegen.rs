@@ -20,7 +20,10 @@ struct ParsedField {
     args: FieldArgs,
 }
 
-pub(crate) fn expand_model_inputs(input: DeriveInput) -> syn::Result<TokenStream> {
+pub(crate) fn expand_model_inputs(
+    input: DeriveInput,
+    default_via_strassen: bool,
+) -> syn::Result<TokenStream> {
     if !input.generics.params.is_empty() {
         return Err(syn::Error::new(
             input.generics.span(),
@@ -73,7 +76,13 @@ pub(crate) fn expand_model_inputs(input: DeriveInput) -> syn::Result<TokenStream
     let crate_path = struct_args
         .crate_path
         .map(|p| quote! { #p })
-        .unwrap_or_else(|| quote! { ::cozy_plugin_spec });
+        .unwrap_or_else(|| {
+            if default_via_strassen {
+                quote! { ::strassen::__private::cozy_plugin_spec }
+            } else {
+                quote! { ::cozy_plugin_spec }
+            }
+        });
 
     let ident = &input.ident;
     let vis = &input.vis;
@@ -236,6 +245,12 @@ pub(crate) fn expand_model_inputs(input: DeriveInput) -> syn::Result<TokenStream
         .map(|f| emit_extract_field(f, &crate_path))
         .collect();
 
+    // Wire encoding body for `FlattenInputs::write_to_wire_map`.
+    let write_stmts: Vec<TokenStream> = fields
+        .iter()
+        .map(|f| emit_write_field(f, &crate_path))
+        .collect();
+
     let construct_fields: Vec<&syn::Ident> = fields.iter().map(|f| &f.ident).collect();
 
     // Validation body.
@@ -281,6 +296,18 @@ pub(crate) fn expand_model_inputs(input: DeriveInput) -> syn::Result<TokenStream
                 ::core::result::Result::Ok(Self {
                     #( #construct_fields, )*
                 })
+            }
+
+            fn write_to_wire_map(
+                &self,
+                map: &mut #crate_path::__private::serde_json::Map<
+                    ::std::string::String,
+                    #crate_path::__private::serde_json::Value,
+                >,
+            ) -> ::core::result::Result<(), #crate_path::SchemaError> {
+                let _ = map;
+                #( #write_stmts )*
+                ::core::result::Result::Ok(())
             }
 
             fn validate_flattened(&self) -> ::core::result::Result<(), #crate_path::SchemaError> {
@@ -350,6 +377,17 @@ pub(crate) fn expand_model_inputs(input: DeriveInput) -> syn::Result<TokenStream
 
                 parsed.validate()?;
                 ::core::result::Result::Ok(parsed)
+            }
+
+            fn to_wire_value(
+                &self,
+            ) -> ::core::result::Result<
+                #crate_path::__private::serde_json::Value,
+                #crate_path::SchemaError,
+            > {
+                let mut map = #crate_path::__private::serde_json::Map::new();
+                <Self as #crate_path::FlattenInputs>::write_to_wire_map(self, &mut map)?;
+                ::core::result::Result::Ok(#crate_path::__private::serde_json::Value::Object(map))
             }
 
             fn validate(&self) -> ::core::result::Result<(), #crate_path::SchemaError> {
@@ -837,6 +875,34 @@ fn expr_to_default_value(expr: &Expr, crate_path: &TokenStream) -> Option<TokenS
             None
         }
         _ => None,
+    }
+}
+
+fn emit_write_field(f: &ParsedField, crate_path: &TokenStream) -> TokenStream {
+    let ident = &f.ident;
+    let ty = &f.ty;
+    if f.args.flatten.is_some() {
+        return quote! {
+            <#ty as #crate_path::FlattenInputs>::write_to_wire_map(&self.#ident, map)?;
+        };
+    }
+    let name = &f.name;
+    if f.classified.is_option {
+        quote! {
+            if let ::core::option::Option::Some(ref __val) = self.#ident {
+                map.insert(
+                    ::std::string::String::from(#name),
+                    #crate_path::__private::encode_wire_field(#name, __val)?,
+                );
+            }
+        }
+    } else {
+        quote! {
+            map.insert(
+                ::std::string::String::from(#name),
+                #crate_path::__private::encode_wire_field(#name, &self.#ident)?,
+            );
+        }
     }
 }
 
