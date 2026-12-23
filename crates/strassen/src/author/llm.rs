@@ -1790,6 +1790,7 @@ pub(crate) struct LmBucketKey {
     pub(crate) all_hidden: bool,
     pub(crate) stateless: bool,
     pub(crate) direct_decode: bool,
+    pub(crate) direct_decode_argmax: bool,
     pub(crate) mrope_4d: bool,
     pub(crate) is_draft: bool,
 }
@@ -1804,6 +1805,7 @@ pub(crate) struct RecordedLmGraph {
     pub(crate) has_logits: bool,
     pub(crate) has_hidden: bool,
     pub(crate) logits_dtype: Option<DType>,
+    pub(crate) logits_vocab_len: usize,
 }
 
 /// Request-scoped, transactional LLM KV & recurrent session (`f0fb08ccc` §4).
@@ -1833,7 +1835,7 @@ pub struct Session<'r> {
     pub(crate) draft_consumed: usize,
     pub(crate) last_target_carry: Option<Tensor<'r>>,
     pub(crate) diagnostic_draft_rounds: VecDeque<Vec<u32>>,
-    pub(crate) recorded_buckets: HashMap<LmBucketKey, RecordedLmGraph>,
+    pub(crate) recorded_buckets: HashMap<LmBucketKey, Arc<RecordedLmGraph>>,
     pub(crate) rng_branch: u64,
     pub(crate) state_drop_queue: Arc<Mutex<Vec<u64>>>,
     _brand: Brand<'r>,
@@ -6024,9 +6026,10 @@ fn get_or_record_lm_step(
     needs_logits: bool,
     all_hidden: bool,
     direct_decode: bool,
+    direct_decode_argmax: bool,
     mrope_4d: bool,
     media: Option<&EncodedMediaDevice>,
-) -> AuthorResult<RecordedLmGraph> {
+) -> AuthorResult<Arc<RecordedLmGraph>> {
     let (weights_revision, adapter_digest) = host.weights_revision();
     let cacheable = media.is_none();
     let key = LmBucketKey {
@@ -6042,12 +6045,13 @@ fn get_or_record_lm_step(
         all_hidden,
         stateless: false,
         direct_decode,
+        direct_decode_argmax,
         mrope_4d,
         is_draft: false,
     };
     if cacheable && let Some(cached) = session.recorded_buckets.get(&key) {
         host.record_llm_stat(LlmStatEvent::GraphReused);
-        return Ok(cached.clone());
+        return Ok(Arc::clone(cached));
     }
 
     let pos_shape = if mrope_4d {
@@ -6109,6 +6113,7 @@ fn get_or_record_lm_step(
     let mut has_logits = false;
     let mut has_hidden = false;
     let mut logits_dtype = None;
+    let mut logits_vocab_len = 0usize;
 
     let graph = Ops::record_multi_with_context(
         &session.role,
@@ -6171,9 +6176,16 @@ fn get_or_record_lm_step(
                     detail: "Lm::forward returned logits = None when Pos::needs_logits() == true"
                         .into(),
                 })?;
-                logits_dtype = Some(ops.dtype(l)?);
+                logits_vocab_len = ops.desc(l)?.numel()?;
                 has_logits = true;
-                outs.push(l);
+                if direct_decode_argmax {
+                    let tok_val = ops.argmax(l)?;
+                    logits_dtype = Some(DType::I32);
+                    outs.push(tok_val);
+                } else {
+                    logits_dtype = Some(ops.dtype(l)?);
+                    outs.push(l);
+                }
             }
             if !direct_decode && let Some(h) = lm_out.hidden {
                 has_hidden = true;
@@ -6196,7 +6208,7 @@ fn get_or_record_lm_step(
         },
     )?;
 
-    let recorded = RecordedLmGraph {
+    let recorded = Arc::new(RecordedLmGraph {
         graph,
         prefix_specs,
         new_kv_specs,
@@ -6205,12 +6217,76 @@ fn get_or_record_lm_step(
         has_logits,
         has_hidden,
         logits_dtype,
-    };
+        logits_vocab_len,
+    });
     if cacheable {
-        session.recorded_buckets.insert(key, recorded.clone());
+        session.recorded_buckets.insert(key, Arc::clone(&recorded));
     }
     host.record_llm_stat(LlmStatEvent::GraphRecorded);
     Ok(recorded)
+}
+
+#[inline]
+fn can_use_device_argmax(opts: &GenerateOptions, host: &dyn RequestHost) -> bool {
+    let greedy = match opts.sampling {
+        Sampling::Greedy => true,
+        Sampling::Sample { temperature, .. } => temperature == 0.0,
+    };
+    greedy
+        && host.supports_device_argmax()
+        && opts.grammar.is_none()
+        && !host.has_logit_filter()
+        && (opts.penalties.last_n == 0
+            || (opts.penalties.presence == 0.0
+                && opts.penalties.frequency == 0.0
+                && (opts.penalties.repeat - 1.0).abs() <= f32::EPSILON))
+}
+
+struct WarmDecodeBindCache {
+    fingerprint: GraphFingerprint,
+    kv_cap: usize,
+    kv_handles: Vec<u64>,
+    recurrent_in_handles: Vec<u64>,
+    recurrent_out_handles: Vec<u64>,
+    logits_dtype: DType,
+    logits_vocab_len: usize,
+    argmax: bool,
+}
+
+enum FastDecodeResult {
+    ArgmaxToken(u32),
+    Logits(Vec<f32>),
+}
+
+fn decode_fast_argmax_bytes(bytes: &[u8], vocab_len: usize) -> AuthorResult<u32> {
+    if bytes.len() != 4 {
+        return Err(AuthorError::InvalidOp {
+            op: "try_run_lm_decode_fast".into(),
+            detail: format!("device argmax expected 4 bytes, got {}", bytes.len()),
+        });
+    }
+    let id = i32::from_le_bytes(bytes.try_into().unwrap());
+    if id == -2 {
+        return Err(AuthorError::InvalidOp {
+            op: "Request::generate".into(),
+            detail: "NaN detected in unmasked logits".into(),
+        });
+    }
+    if id == -1 {
+        return Err(AuthorError::InvalidOp {
+            op: "Request::generate".into(),
+            detail: "no finite legal token remains after masking".into(),
+        });
+    }
+    if id < 0 || (id as usize) >= vocab_len {
+        return Err(AuthorError::InvalidOp {
+            op: "Request::generate".into(),
+            detail: format!(
+                "device argmax returned invalid token id {id} for vocab={vocab_len}"
+            ),
+        });
+    }
+    Ok(id as u32)
 }
 
 /// Capture-safe, zero-per-token-alloc, zero-full-KV-copy single-token CUDA Graph decode step!
@@ -6218,6 +6294,8 @@ fn get_or_record_lm_step(
 /// Eligible on CUDA for both pure-KV (`Qwen3`, `Qwen3-VL`) and hybrid KV + GDN/conv-history
 /// (`Qwen3.5`) models when every KV layer has `Cache::Full`, `kv_cap % 128 == 0`,
 /// `head_dim in {64, 128, 256}`, `BF16/FP16` KV, and unaliased KV buffers.
+/// When `use_argmax` is true, appends in-graph `OpKind::Argmax` (`strassen_argmax_f32`) so
+/// per-token D2H shrinks from full vocab logits (`~304–496 KB`) to `4 bytes` (`i32` token ID).
 #[allow(clippy::too_many_arguments)]
 fn try_run_lm_decode_fast<'r, FWrap>(
     host: &mut (dyn RequestHost + '_),
@@ -6228,12 +6306,70 @@ fn try_run_lm_decode_fast<'r, FWrap>(
     pos_val: i32,
     mrope_4d: bool,
     cursor: usize,
+    use_argmax: bool,
+    warm_cache: &mut Option<WarmDecodeBindCache>,
     wrap_tensor: &FWrap,
-) -> AuthorResult<Option<Vec<f32>>>
+) -> AuthorResult<Option<FastDecodeResult>>
 where
     FWrap: Fn(HandleRecord, Option<[u8; 32]>) -> Tensor<'r>,
 {
+    let tok_bytes = (token_id as i32).to_le_bytes();
+    let pos_1d = pos_val.to_le_bytes();
+    let pos_4d = pack_mrope_1tok_bytes(pos_val);
+    let out_row_bytes = 0i32.to_le_bytes();
+    let ord_bytes = (cursor as i32).to_le_bytes();
+    let pl_bytes = (cursor as i64).to_le_bytes();
+    let vq_bytes = 1i64.to_le_bytes();
+    let kv_len_bytes = ((cursor + 1) as i32).to_le_bytes();
+    let pos_slice: &[u8] = if mrope_4d { &pos_4d } else { &pos_1d };
+
+    // Ultra-fast warm replay for pure-KV and unaliased hybrid recurrent models: zero
+    // HashMap/BTreeMap/OpGraph/String rebuilds and zero per-token recurrent DeviceBuf churn!
+    let recurrent_unaliased = session
+        .conv_histories
+        .values()
+        .all(|t| t.interest_count() == 1 && host.is_handle_unaliased(t.handle_id(), 1))
+        && session
+            .gdn_states
+            .values()
+            .all(|t| t.interest_count() == 1 && host.is_handle_unaliased(t.handle_id(), 1));
+    if recurrent_unaliased
+        && let Some(cache) = warm_cache.as_ref()
+        && cache.argmax == use_argmax
+        && cursor + 1 <= cache.kv_cap
+        && cache.recurrent_out_handles.len()
+            == session.conv_histories.len() + session.gdn_states.len()
+    {
+        let host_inputs: [&[u8]; 7] = [
+            &tok_bytes,
+            pos_slice,
+            &out_row_bytes,
+            &ord_bytes,
+            &pl_bytes,
+            &vq_bytes,
+            &kv_len_bytes,
+        ];
+        if let Some(out_bytes) = host.try_replay_warm_decode_graph(
+            cache.fingerprint,
+            &host_inputs,
+            &cache.kv_handles,
+            &cache.recurrent_in_handles,
+            &cache.recurrent_out_handles,
+        )? {
+            host.record_llm_stat(LlmStatEvent::GraphReused);
+            host.record_llm_stat(LlmStatEvent::InPlaceKvWrite);
+            return if cache.argmax {
+                let tok = decode_fast_argmax_bytes(&out_bytes, cache.logits_vocab_len)?;
+                Ok(Some(FastDecodeResult::ArgmaxToken(tok)))
+            } else {
+                let logits_f32 = dtype_bytes_to_f32(&out_bytes, cache.logits_dtype)?;
+                Ok(Some(FastDecodeResult::Logits(logits_f32)))
+            };
+        }
+    }
+
     if !host.is_cuda_host() || session.kv_layers.is_empty() {
+        *warm_cache = None;
         return Ok(None);
     }
     let all_eligible = session.kv_layers.iter().all(|l| {
@@ -6242,6 +6378,7 @@ where
             && matches!(l.dtype, DType::Bf16 | DType::Fp16)
     });
     if !all_eligible {
+        *warm_cache = None;
         return Ok(None);
     }
 
@@ -6249,6 +6386,7 @@ where
     let current_cap = session.kv_layers.first().map_or(needed_cap, |l| l.cap);
     let target_cap = current_cap.max(needed_cap);
     if !target_cap.is_multiple_of(128) {
+        *warm_cache = None;
         return Ok(None);
     }
 
@@ -6263,11 +6401,13 @@ where
         true,
         false,
         true,
+        use_argmax,
         mrope_4d,
         None,
     )?;
 
     if !recorded.new_kv_specs.is_empty() || !recorded.has_logits {
+        *warm_cache = None;
         return Ok(None);
     }
 
@@ -6289,28 +6429,21 @@ where
     // in-place device scatter at `cursor >= consumed` never mutates sibling/cached prefixes!
     detach_kv_layers_cow(host, session, wrap_tensor)?;
 
-    let tok_bytes = (token_id as i32).to_le_bytes();
-    let pos_1d = pos_val.to_le_bytes();
-    let pos_4d = pack_mrope_1tok_bytes(pos_val);
-    let out_row_bytes = 0i32.to_le_bytes();
-    let ord_bytes = (cursor as i32).to_le_bytes();
-    let pl_bytes = (cursor as i64).to_le_bytes();
-    let vq_bytes = 1i64.to_le_bytes();
-    let kv_len_bytes = ((cursor + 1) as i32).to_le_bytes();
-
     let mut fast_inputs = Vec::with_capacity(recorded.graph.inputs.len());
     fast_inputs.push(FastGraphInput::Host(&tok_bytes));
-    fast_inputs.push(FastGraphInput::Host(if mrope_4d {
-        &pos_4d
-    } else {
-        &pos_1d
-    }));
+    fast_inputs.push(FastGraphInput::Host(pos_slice));
     fast_inputs.push(FastGraphInput::Host(&out_row_bytes));
     fast_inputs.push(FastGraphInput::Host(&ord_bytes));
     fast_inputs.push(FastGraphInput::Host(&pl_bytes));
     fast_inputs.push(FastGraphInput::Host(&vq_bytes));
     fast_inputs.push(FastGraphInput::Host(&kv_len_bytes));
 
+    enum RecurrentInputKey {
+        Conv(usize, &'static str),
+        Gdn(usize),
+    }
+    let mut kv_handles = Vec::with_capacity(recorded.graph.inputs.len().saturating_sub(7));
+    let mut rec_in_keys = Vec::new();
     for &vid in &recorded.graph.inputs[7..] {
         let name = recorded
             .graph
@@ -6331,7 +6464,9 @@ where
                     op: "try_run_lm_decode_fast".into(),
                     detail: format!("missing KV layer {layer_idx}"),
                 })?;
-            fast_inputs.push(FastGraphInput::DeviceDirect(l.k.handle_id()));
+            let hid = l.k.handle_id();
+            kv_handles.push(hid);
+            fast_inputs.push(FastGraphInput::DeviceDirect(hid));
         } else if let Some(rest) = name.strip_prefix("kv_v_") {
             let layer_idx: usize = rest.parse().map_err(|_| AuthorError::InvalidOp {
                 op: "try_run_lm_decode_fast".into(),
@@ -6345,7 +6480,9 @@ where
                     op: "try_run_lm_decode_fast".into(),
                     detail: format!("missing KV layer {layer_idx}"),
                 })?;
-            fast_inputs.push(FastGraphInput::DeviceDirect(l.v.handle_id()));
+            let hid = l.v.handle_id();
+            kv_handles.push(hid);
+            fast_inputs.push(FastGraphInput::DeviceDirect(hid));
         } else if let Some(rest) = name.strip_prefix("hist_") {
             let (layer_str, hist_name) =
                 rest.split_once('_').ok_or_else(|| AuthorError::InvalidOp {
@@ -6356,15 +6493,15 @@ where
                 op: "try_run_lm_decode_fast".into(),
                 detail: format!("malformed conv history layer '{name}'"),
             })?;
-            let t = session
+            let (&(_, static_name), t) = session
                 .conv_histories
                 .iter()
                 .find(|&(&(l, n), _)| l == layer_idx && n == hist_name)
-                .map(|(_, t)| t)
                 .ok_or_else(|| AuthorError::InvalidOp {
                     op: "try_run_lm_decode_fast".into(),
                     detail: format!("missing conv history state ({layer_idx}, '{hist_name}')"),
                 })?;
+            rec_in_keys.push(RecurrentInputKey::Conv(layer_idx, static_name));
             fast_inputs.push(FastGraphInput::Device(t.handle_id()));
         } else if let Some(rest) = name.strip_prefix("gdn_state_") {
             let layer_idx: usize = rest.parse().map_err(|_| AuthorError::InvalidOp {
@@ -6377,13 +6514,15 @@ where
                     detail: format!("missing GDN state for layer {layer_idx}"),
                 }
             })?;
+            rec_in_keys.push(RecurrentInputKey::Gdn(layer_idx));
             fast_inputs.push(FastGraphInput::Device(t.handle_id()));
         } else {
+            *warm_cache = None;
             return Ok(None);
         }
     }
 
-    let (logits_bytes, dev_outs) =
+    let (out_bytes, dev_outs) =
         host.run_graph_fast_mixed_outputs(&recorded.graph, &fast_inputs)?;
     let expected_recurrent = recorded.history_specs.len() + recorded.gdn_specs.len();
     if dev_outs.len() != expected_recurrent {
@@ -6398,28 +6537,66 @@ where
             ),
         });
     }
+    let mut recurrent_out_handles = Vec::with_capacity(expected_recurrent);
     let mut dev_iter = dev_outs.into_iter();
     for hspec in &recorded.history_specs {
         if let Some(rec) = dev_iter.next() {
-            session
-                .conv_histories
-                .insert((hspec.layer, hspec.name), wrap_tensor(rec, None));
+            let t = wrap_tensor(rec, None);
+            recurrent_out_handles.push(t.handle_id());
+            session.conv_histories.insert((hspec.layer, hspec.name), t);
         }
     }
     for gspec in &recorded.gdn_specs {
         if let Some(rec) = dev_iter.next() {
-            session
-                .gdn_states
-                .insert(gspec.layer, wrap_tensor(rec, None));
+            let t = wrap_tensor(rec, None);
+            recurrent_out_handles.push(t.handle_id());
+            session.gdn_states.insert(gspec.layer, t);
         }
     }
     if expected_recurrent > 0 {
         host.reclaim_dropped_handles();
     }
+    let mut recurrent_in_handles = Vec::with_capacity(rec_in_keys.len());
+    let mut rec_resolved = rec_in_keys.len() == recurrent_out_handles.len();
+    if rec_resolved {
+        for key in &rec_in_keys {
+            let hid = match key {
+                RecurrentInputKey::Conv(layer, name) => {
+                    session.conv_histories.get(&(*layer, *name)).map(Tensor::handle_id)
+                }
+                RecurrentInputKey::Gdn(layer) => session.gdn_states.get(layer).map(Tensor::handle_id),
+            };
+            if let Some(h) = hid {
+                recurrent_in_handles.push(h);
+            } else {
+                rec_resolved = false;
+                break;
+            }
+        }
+    }
     let logits_dt = recorded.logits_dtype.unwrap_or(DType::Bf16);
-    let logits_f32 = dtype_bytes_to_f32(&logits_bytes, logits_dt)?;
+    if rec_resolved {
+        *warm_cache = Some(WarmDecodeBindCache {
+            fingerprint: recorded.graph.fingerprint,
+            kv_cap: target_cap,
+            kv_handles,
+            recurrent_in_handles,
+            recurrent_out_handles,
+            logits_dtype: logits_dt,
+            logits_vocab_len: recorded.logits_vocab_len,
+            argmax: use_argmax,
+        });
+    } else {
+        *warm_cache = None;
+    }
     host.record_llm_stat(LlmStatEvent::InPlaceKvWrite);
-    Ok(Some(logits_f32))
+    if use_argmax {
+        let tok = decode_fast_argmax_bytes(&out_bytes, recorded.logits_vocab_len)?;
+        Ok(Some(FastDecodeResult::ArgmaxToken(tok)))
+    } else {
+        let logits_f32 = dtype_bytes_to_f32(&out_bytes, logits_dt)?;
+        Ok(Some(FastDecodeResult::Logits(logits_f32)))
+    }
 }
 
 struct LmStepOutput<'r> {
@@ -6473,6 +6650,7 @@ where
         out_rows.len().max(1),
         needs_logits,
         all_hidden,
+        false,
         false,
         mrope_4d,
         media,
@@ -6798,13 +6976,14 @@ where
         all_hidden: false,
         stateless: false,
         direct_decode: false,
+        direct_decode_argmax: false,
         mrope_4d: false,
         is_draft: true,
     };
 
     let recorded = if let Some(cached) = session.recorded_buckets.get(&key) {
         host.record_llm_stat(LlmStatEvent::GraphReused);
-        cached.clone()
+        Arc::clone(cached)
     } else {
         let base_descs = [
             ("tok_ids", TensorDesc::contiguous(vec![seq_len], DType::I32)),
@@ -6875,7 +7054,7 @@ where
                 Ok(outs)
             },
         )?;
-        let rec = RecordedLmGraph {
+        let rec = Arc::new(RecordedLmGraph {
             graph,
             prefix_specs,
             new_kv_specs,
@@ -6884,8 +7063,9 @@ where
             has_logits,
             has_hidden,
             logits_dtype,
-        };
-        session.recorded_buckets.insert(key, rec.clone());
+            logits_vocab_len: 0,
+        });
+        session.recorded_buckets.insert(key, Arc::clone(&rec));
         host.record_llm_stat(LlmStatEvent::GraphRecorded);
         rec
     };
@@ -7163,7 +7343,10 @@ fn prefix_input(
 enum DecodeModeState {
     Lockstep {
         next_logits: Option<Vec<f32>>,
+        pending_fast_tok: Option<u32>,
         pending_forward_tok: Option<u32>,
+        use_device_argmax: bool,
+        warm_decode_cache: Option<WarmDecodeBindCache>,
         step_idx: u32,
     },
     Speculative {
@@ -7891,7 +8074,10 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     } else {
                         DecodeModeState::Lockstep {
                             next_logits: Some(next_logits),
+                            pending_fast_tok: None,
                             pending_forward_tok: None,
+                            use_device_argmax: can_use_device_argmax(&self.opts, host),
+                            warm_decode_cache: None,
                             step_idx: 0,
                         }
                     };
@@ -7960,7 +8146,10 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                 let step_res: AuthorResult<Option<StopReason>> = match &mut st.mode {
                     DecodeModeState::Lockstep {
                         next_logits,
+                        pending_fast_tok,
                         pending_forward_tok,
+                        use_device_argmax,
+                        warm_decode_cache,
                         step_idx,
                     } => (|| {
                         if host.is_cancelled() {
@@ -7986,17 +8175,24 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                 decode_pos,
                                 st.prompt_has_mrope,
                                 decode_cursor,
+                                *use_device_argmax,
+                                warm_decode_cache,
                                 &wrap_tensor,
                             );
-                            let logits = match fast_res {
-                                Ok(Some(fl)) => fl,
+                            match fast_res {
+                                Ok(Some(FastDecodeResult::ArgmaxToken(tok_id))) => {
+                                    *pending_fast_tok = Some(tok_id);
+                                }
+                                Ok(Some(FastDecodeResult::Logits(fl))) => {
+                                    *next_logits = Some(fl);
+                                }
                                 Ok(None) => {
                                     let dec_pos_slice: Vec<i32> = if st.prompt_has_mrope {
                                         pack_mrope_1d_slice(&[decode_pos])
                                     } else {
                                         vec![decode_pos]
                                     };
-                                    match run_lm_forward_step(
+                                    let logits = match run_lm_forward_step(
                                         host,
                                         self.session,
                                         model,
@@ -8029,7 +8225,8 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                             }));
                                         }
                                         Err(e) => return Err(e),
-                                    }
+                                    };
+                                    *next_logits = Some(logits);
                                 }
                                 Err(e)
                                     if is_kv_capacity_err(&e)
@@ -8041,34 +8238,38 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                     }));
                                 }
                                 Err(e) => return Err(e),
-                            };
+                            }
                             st.decode_us =
                                 st.decode_us.saturating_add(decode_t0.elapsed().as_micros() as u64);
                             st.decode_steps = st.decode_steps.saturating_add(1);
                             self.session.consumed = decode_cursor + 1;
                             self.session.pending_token = None;
-                            *next_logits = Some(logits);
                         }
 
                         if host.is_cancelled() {
                             return Ok(Some(StopReason::Cancelled));
                         }
 
-                        let mut logits = next_logits.take().ok_or_else(|| AuthorError::InvalidOp {
-                            op: "Request::generate".into(),
-                            detail: "missing logits for lockstep decode step".into(),
-                        })?;
-                        let next_tok = select_next_token(
-                            host,
-                            &mut logits,
-                            self.session.history.ids(),
-                            &self.opts,
-                            &st.tok,
-                            &st.stream_acc.visible_text,
-                            st.stream_acc.in_thinking,
-                            self.session.rng_branch,
-                            u64::from(*step_idx),
-                        )?;
+                        let next_tok = if let Some(t) = pending_fast_tok.take() {
+                            t
+                        } else {
+                            let mut logits =
+                                next_logits.take().ok_or_else(|| AuthorError::InvalidOp {
+                                    op: "Request::generate".into(),
+                                    detail: "missing logits for lockstep decode step".into(),
+                                })?;
+                            select_next_token(
+                                host,
+                                &mut logits,
+                                self.session.history.ids(),
+                                &self.opts,
+                                &st.tok,
+                                &st.stream_acc.visible_text,
+                                st.stream_acc.in_thinking,
+                                self.session.rng_branch,
+                                u64::from(*step_idx),
+                            )?
+                        };
 
                         if self.opts.stop_tokens.as_slice().contains(&next_tok) {
                             return Ok(Some(StopReason::StopToken(next_tok)));

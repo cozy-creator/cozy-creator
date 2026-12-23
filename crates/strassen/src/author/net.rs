@@ -4017,6 +4017,37 @@ impl<'p> Net<'p> {
         Ok(self.wrap_val(outs[0]))
     }
 
+    /// Device-side greedy argmax over 1-row float logits -> `[1]` `I32` token ID (`cr-445`).
+    pub(crate) fn argmax(&self, x: Value<'p>) -> AuthorResult<Value<'p>> {
+        let x_desc = self.desc(x)?;
+        let op_name = self.anon_op_name("argmax");
+        if !matches!(x_desc.dtype, DType::F32 | DType::Bf16 | DType::Fp16) {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!("argmax requires F32/BF16/FP16 logits, got {}", x_desc.dtype),
+            });
+        }
+        let numel = x_desc.numel()?;
+        if numel == 0 || numel > i32::MAX as usize {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!("argmax invalid logits numel {numel}"),
+            });
+        }
+        let out_desc = TensorDesc::contiguous(vec![1], DType::I32);
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::Argmax,
+            vec![x.id],
+            vec![(format!("{op_name}.out"), out_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
     /// Position-indexed RoPE / NeoX / M-RoPE (`inputs = [x, pos]`, `cr-445`).
     pub fn rope_pos_sections(
         &self,

@@ -1009,6 +1009,29 @@ impl DeviceTensorStore {
         }
     }
 
+    /// Resolve the live resident CUDA device pointer validating store ID, generation, and exact
+    /// byte length without cloning/comparing `TensorDesc` (used on warm CUDA Graph decode fast path).
+    #[cfg(feature = "cuda")]
+    pub(crate) fn cuda_device_ptr_len_only(
+        &self,
+        handle: &DeviceTensorId,
+        expected_len: u64,
+    ) -> Result<CuDevicePtr, ExecError> {
+        self.validate_handle(handle, None, Some(expected_len), "cuda_device_ptr_len_only")?;
+        let entry = self.entries.get(&handle.id).expect("validated");
+        match &entry.backing {
+            TensorBacking::CudaDevice(buf) => Ok(buf.ptr()),
+            TensorBacking::HostRamTier { .. } => Err(ExecError::Backend {
+                context: "cuda_device_ptr_len_only".to_owned(),
+                detail: "HostRamTier tensor cannot be bound via DeviceDirect".to_owned(),
+            }),
+            TensorBacking::CpuResident(_) => Err(ExecError::Unsupported {
+                context: "cuda_device_ptr_len_only".to_owned(),
+                detail: "CPU-resident tensor cannot be bound via DeviceDirect".to_owned(),
+            }),
+        }
+    }
+
     /// Copy resident CUDA `handle` DtoD on `compute_stream` into `dst_ptr` with zero allocations.
     #[cfg(feature = "cuda")]
     pub(crate) fn copy_to_cuda_arena(

@@ -1288,6 +1288,7 @@ pub enum OpTag {
     Moe,
     Embedding,
     GatherRows,
+    Argmax,
     RopePos,
     KvAttention,
     DeltaNet,
@@ -1350,6 +1351,7 @@ impl OpTag {
         Self::Moe,
         Self::Embedding,
         Self::GatherRows,
+        Self::Argmax,
         Self::RopePos,
         Self::KvAttention,
         Self::DeltaNet,
@@ -1412,6 +1414,7 @@ impl OpTag {
             Self::Moe => "moe",
             Self::Embedding => "embedding",
             Self::GatherRows => "gather_rows",
+            Self::Argmax => "argmax",
             Self::RopePos => "rope_pos",
             Self::KvAttention => "kv_attention",
             Self::DeltaNet => "delta_net",
@@ -1713,6 +1716,8 @@ pub enum OpKind {
     GatherRows {
         axis: usize,
     },
+    /// Device-side greedy argmax over flattened 1-row float logits -> `[1]` `I32` token ID (`cr-445`).
+    Argmax,
     /// Position-indexed RoPE / NeoX / M-RoPE / 2D Vision RoPE (`inputs = [x, pos]`, `cr-445`).
     RopePos {
         head_dim: usize,
@@ -1823,6 +1828,7 @@ impl OpKind {
             Self::Moe { .. } => OpTag::Moe,
             Self::Embedding { .. } => OpTag::Embedding,
             Self::GatherRows { .. } => OpTag::GatherRows,
+            Self::Argmax => OpTag::Argmax,
             Self::RopePos { .. } => OpTag::RopePos,
             Self::KvAttention { .. } => OpTag::KvAttention,
             Self::DeltaNet { .. } => OpTag::DeltaNet,
@@ -1894,6 +1900,7 @@ impl OpKind {
             | Self::ShardSequence { .. }
             | Self::GatherSequence { .. }
             | Self::GatherRows { .. }
+            | Self::Argmax
             | Self::RopePos { .. }
             | Self::KvAttention { .. }
             | Self::DeltaNet { .. }
@@ -2028,6 +2035,7 @@ impl OpKind {
             | Self::ShardSequence { .. }
             | Self::GatherSequence { .. }
             | Self::GatherRows { .. }
+            | Self::Argmax
             | Self::RopePos { .. }
             | Self::KvAttention { .. }
             | Self::DeltaNet { .. }
@@ -2098,6 +2106,7 @@ impl OpKind {
             | Self::AimGateFuse { .. }
             | Self::Embedding { .. }
             | Self::GatherRows { .. }
+            | Self::Argmax
             | Self::RopePos { .. }
             | Self::KvAttention { .. }
             | Self::DeltaNet { .. }
@@ -2816,6 +2825,7 @@ impl CanonicalHasher {
             OpKind::GatherRows { axis } => {
                 self.write_usize(*axis);
             }
+            OpKind::Argmax => {}
             OpKind::RopePos {
                 head_dim,
                 rot_dim,
