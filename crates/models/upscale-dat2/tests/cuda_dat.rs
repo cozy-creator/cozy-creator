@@ -120,10 +120,28 @@ fn cuda_vs_cpu_cold_and_warm_single_and_multitile_dat2_parity() {
         stats_after_cold.pinned_bytes_uploaded_total,
         "cumulative pinned upload must not grow on warm pass"
     );
-    assert_eq!(
-        stats_after_warm.total_device_allocations,
+    assert!(
+        stats_after_warm.warm_prepare_hits > stats_after_cold.warm_prepare_hits,
+        "warm CUDA DAT2 pass must reuse prepared plan/arena (cold={}, warm={})",
+        stats_after_cold.warm_prepare_hits,
+        stats_after_warm.warm_prepare_hits
+    );
+    // Transient request-scoped I/O buffers (1 input + 1 single output + N tile outputs + 1 tiled
+    // output) account for at most `plan.tiles.len() + 3` allocations; any arena resize or weight
+    // reallocation would exceed this bound.
+    let tile_count = dat2_tile_plan(h, w, 16, 4, cfg.scale)
+        .expect("build tile plan")
+        .tiles
+        .len();
+    let max_io_allocs = (tile_count + 3) as u64;
+    let warm_alloc_delta = stats_after_warm
+        .total_device_allocations
+        .saturating_sub(stats_after_cold.total_device_allocations);
+    assert!(
+        warm_alloc_delta <= max_io_allocs,
+        "warm CUDA DAT2 pass performed unexpected non-I/O device allocations: delta={warm_alloc_delta} > max_io_allocs={max_io_allocs} (cold={}, warm={})",
         stats_after_cold.total_device_allocations,
-        "warm CUDA DAT2 pass must perform 0 new device allocations"
+        stats_after_warm.total_device_allocations
     );
 
     let max_diff = |a: &[f32], b: &[f32]| -> f32 {
