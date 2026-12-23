@@ -22,12 +22,10 @@ pub struct ComponentInspector<'a> {
 }
 
 impl<'a> ComponentInspector<'a> {
-    /// Build an inspector over `component`, parsing its config JSON once and indexing all tensor
-    /// shapes by key.
+    /// Build an inspector over `component`, wrapping its parsed config map directly (without
+    /// JSON text round-tripping) and indexing all tensor shapes by key.
     pub fn new(component: &'a Component) -> Self {
-        let config_json: Value = component
-            .config_as()
-            .unwrap_or_else(|_| Value::Object(Default::default()));
+        let config_json = tensorfs::format::config_value(&component.config);
         let mut shapes = HashMap::with_capacity(component.tensors.len());
         for t in &component.tensors {
             shapes.entry(t.key.as_str()).or_insert(t.shape.as_slice());

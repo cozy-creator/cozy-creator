@@ -191,9 +191,258 @@ pub fn cover(
     )
 }
 
+/// Causal video VAE frame-count grid `stride * n + offset` (e.g. `17n + 5` for MiniMax-H3,
+/// `8n + 1` for LTX-2.5, `4n + 1` for Kandinsky-6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FrameGrid {
+    pub stride: u32,
+    pub offset: u32,
+    pub min_frames: u32,
+    pub max_frames: u32,
+}
+
+impl FrameGrid {
+    #[inline]
+    pub const fn new(stride: u32, offset: u32, min_frames: u32, max_frames: u32) -> Self {
+        Self {
+            stride,
+            offset,
+            min_frames,
+            max_frames,
+        }
+    }
+
+    /// Snap `frames` *up* onto the smallest `stride * n + offset >= frames` (`n >= 0`).
+    #[inline]
+    pub const fn snap_up(&self, frames: u32) -> u32 {
+        if self.stride == 0 {
+            return frames;
+        }
+        let base = if frames < self.offset {
+            self.offset
+        } else {
+            frames
+        };
+        let off = self.offset % self.stride;
+        let rem = (off + self.stride - (base % self.stride)) % self.stride;
+        base.saturating_add(rem)
+    }
+
+    /// Snap `frames` *down* onto the largest `stride * n + offset <= frames` with `n >= min_chunks`.
+    #[inline]
+    pub const fn snap_down(&self, frames: u32, min_chunks: u32) -> u32 {
+        if self.stride == 0 {
+            return frames;
+        }
+        let chunks = frames.saturating_sub(self.offset) / self.stride;
+        let k = if chunks < min_chunks {
+            min_chunks
+        } else {
+            chunks
+        };
+        k.saturating_mul(self.stride).saturating_add(self.offset)
+    }
+
+    /// Clamp an already-aligned frame count into `[self.min_frames..=self.max_frames]`.
+    #[inline]
+    pub const fn clamp_aligned(&self, aligned: u32) -> u32 {
+        if aligned < self.min_frames {
+            self.min_frames
+        } else if aligned > self.max_frames {
+            self.max_frames
+        } else {
+            aligned
+        }
+    }
+
+    /// Snap `frames` up onto the grid and clamp into `[self.min_frames..=self.max_frames]`.
+    #[inline]
+    pub const fn align_clamped(&self, frames: u32) -> u32 {
+        self.clamp_aligned(self.snap_up(frames))
+    }
+}
+
+/// Convert a clip's `(num_frames, src_fps)` onto `target_fps`, returning
+/// `(frames_at_target_fps, is_exact_fps_match)`.
+pub fn resample_frame_count_at_fps(
+    num_frames: usize,
+    src_fps: f64,
+    target_fps: u32,
+) -> Option<(usize, bool)> {
+    if num_frames == 0 || target_fps == 0 {
+        return None;
+    }
+    let tfps = f64::from(target_fps);
+    if !src_fps.is_finite() || src_fps <= 0.0 || (src_fps - tfps).abs() <= 0.05 {
+        Some((num_frames, true))
+    } else {
+        let frames = (((num_frames as f64) / src_fps) * tfps).round().max(1.0) as usize;
+        Some((frames, false))
+    }
+}
+
+/// Clamp `(width, height)` so its aspect ratio stays within `[1 / max_ratio ..= max_ratio]`.
+#[inline]
+pub const fn clamp_aspect_dims(width: u32, height: u32, max_ratio: u32) -> (u32, u32) {
+    let max_w = max_ratio.saturating_mul(height);
+    let max_h = max_ratio.saturating_mul(width);
+    (
+        if width < max_w { width } else { max_w },
+        if height < max_h { height } else { max_h },
+    )
+}
+
+/// Shrink `(height, width)` by `divisor` and round each edge to the nearest positive multiple of
+/// `grid` (ties-to-even, matching Python `round()`).
+#[inline]
+pub fn scaled_grid_size(height: u32, width: u32, divisor: u32, grid: u32) -> (u32, u32) {
+    let d = f64::from(divisor.max(1));
+    let g = grid.max(1);
+    let gf = f64::from(g);
+    let shrink = |edge: u32| -> u32 {
+        let cells = (f64::from(edge) / d / gf).round_ties_even() as u32;
+        cells.saturating_mul(g).max(g)
+    };
+    (shrink(height), shrink(width))
+}
+
+/// Sample video frame indices uniformly from `num_frames` at `fps` onto `sample_fps`
+/// (banker-rounded, deduplicated) and compute midpoint timestamps for each `temporal_patch` block
+/// (padding a trailing partial block by repeating the last timestamp).
+pub fn sample_uniform_video_frames(
+    num_frames: usize,
+    fps: f64,
+    sample_fps: f64,
+    temporal_patch: usize,
+) -> Result<(Vec<usize>, Vec<f64>)> {
+    if !fps.is_finite()
+        || !sample_fps.is_finite()
+        || fps <= 0.0
+        || sample_fps <= 0.0
+        || temporal_patch == 0
+    {
+        return Err(MediaError::Config(
+            "fps, sample_fps, and temporal_patch must be positive".into(),
+        ));
+    }
+    let stride = fps / sample_fps;
+    let mut indices = Vec::new();
+    let mut cursor = 0.0_f64;
+    while (cursor.round_ties_even() as usize) < num_frames {
+        let idx = cursor.round_ties_even() as usize;
+        if indices.last().copied() != Some(idx) {
+            indices.push(idx);
+        }
+        cursor += stride;
+    }
+    if indices.len() < temporal_patch {
+        let minimum = (((temporal_patch - 1) as f64) * stride).round_ties_even() as usize + 1;
+        return Err(MediaError::Geometry(format!(
+            "a reference video must run at least {minimum} frames at {fps} fps for {sample_fps} fps sampling with temporal_patch={temporal_patch}, got {num_frames}"
+        )));
+    }
+    let mut timestamps: Vec<f64> = (0..indices.len())
+        .map(|i| (i as f64) / sample_fps)
+        .collect();
+    let rem = timestamps.len() % temporal_patch;
+    if rem != 0 {
+        let last = *timestamps.last().expect("non-empty timestamps");
+        timestamps.extend(std::iter::repeat_n(last, temporal_patch - rem));
+    }
+    let block_timestamps = timestamps
+        .chunks_exact(temporal_patch)
+        .map(|chunk| (chunk[0] + chunk[temporal_patch - 1]) / 2.0)
+        .collect();
+    Ok((indices, block_timestamps))
+}
+
+/// Streaming frame-chunk window slicer selecting `[prefix_frames .. delivery_end)` out of
+/// `sample_frames` total decoded frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeliveredFrameSlicer {
+    pub prefix_frames: u32,
+    pub delivery_end: u32,
+    pub sample_frames: u32,
+    pub seen: u32,
+    pub delivered: u32,
+}
+
+impl DeliveredFrameSlicer {
+    #[inline]
+    pub const fn new(prefix_frames: u32, delivery_end: u32, sample_frames: u32) -> Self {
+        Self {
+            prefix_frames,
+            delivery_end,
+            sample_frames,
+            seen: 0,
+            delivered: 0,
+        }
+    }
+
+    /// Given a decoded chunk of `chunk_frames`, return the local `[start..end)` range to emit.
+    pub fn push_range(&mut self, chunk_frames: u32) -> std::ops::Range<usize> {
+        let start = self.prefix_frames.saturating_sub(self.seen).min(chunk_frames);
+        let end = self
+            .delivery_end
+            .saturating_sub(self.seen)
+            .min(chunk_frames)
+            .max(start);
+        self.seen = self.seen.saturating_add(chunk_frames);
+        self.delivered = self.delivered.saturating_add(end - start);
+        (start as usize)..(end as usize)
+    }
+
+    /// Verify exact sampled & delivered frame counts at stream end.
+    pub fn finish(&self) -> Result<u32> {
+        let expected = self.delivery_end.saturating_sub(self.prefix_frames);
+        if self.seen != self.sample_frames || self.delivered != expected {
+            return Err(MediaError::Geometry(format!(
+                "streamed frame count mismatch: seen {} (expected {}), delivered {} (expected {})",
+                self.seen, self.sample_frames, self.delivered, expected
+            )));
+        }
+        Ok(self.delivered)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_grid_aspect_clamp_and_slicer_invariants() {
+        let h3 = FrameGrid::new(17, 5, 124, 362);
+        assert_eq!(h3.snap_up(1), 5);
+        assert_eq!(h3.snap_up(120), 124);
+        assert_eq!(h3.snap_up(360), 362);
+        assert_eq!(h3.snap_down(38, 1), 22);
+        assert_eq!(h3.snap_down(39, 1), 39);
+        assert_eq!(h3.align_clamped(50), 124);
+        assert_eq!(h3.align_clamped(500), 362);
+
+        let ltx = FrameGrid::new(8, 1, 9, 257);
+        assert_eq!(ltx.snap_up(1), 1);
+        assert_eq!(ltx.snap_up(2), 9);
+        assert_eq!(ltx.snap_up(121), 121);
+
+        assert_eq!(resample_frame_count_at_fps(120, 24.0, 24), Some((120, true)));
+        assert_eq!(resample_frame_count_at_fps(150, 30.0, 24), Some((120, false)));
+        assert_eq!(resample_frame_count_at_fps(0, 24.0, 24), None);
+
+        assert_eq!(clamp_aspect_dims(4000, 100, 4), (400, 100));
+        assert_eq!(scaled_grid_size(768, 1344, 2, 32), (384, 672));
+
+        let (idx, ts) = sample_uniform_video_frames(36, 24.0, 2.0, 2).unwrap();
+        assert_eq!(idx, vec![0, 12, 24]);
+        assert_eq!(ts.len(), 2);
+        assert!((ts[0] - 0.25).abs() < 1e-9);
+        assert!((ts[1] - 1.0).abs() < 1e-9);
+
+        let mut slicer = DeliveredFrameSlicer::new(22, 146, 158);
+        assert_eq!(slicer.push_range(30), 22..30);
+        assert_eq!(slicer.push_range(128), 0..116);
+        assert_eq!(slicer.finish().unwrap(), 124);
+    }
 
     #[test]
     fn size_rule_snaps_clamps_and_avoids_u32_truncation() {

@@ -32,10 +32,12 @@ pub mod weights;
 
 pub use crate::adapters::{
     AdapterStackCache, ComposedCheckpointLora, LoadedComposedPddAdapters, LoadedPddOverlay,
-    PDD_HEADS_KEY, PDD_SLOT, PddPlan, PeftParseOptions, checkpoint_has_pdd_markers,
-    decode_checkpoint_tensor_f32, load_checkpoint_lora_component, load_composed_checkpoint_loras,
-    load_composed_pdd_adapters, load_pdd_overlay_from_checkpoint, load_peft_lora_from_checkpoint,
-    parse_checkpoint_peft_lora, read_pdd_plan,
+    PDD_HEADS_KEY, PDD_SLOT, PddPlan, PeftParseOptions, assemble_lokr_factor,
+    checkpoint_has_pdd_markers, decode_checkpoint_tensor_f32, decode_checkpoint_tensor_i32,
+    encode_f32_safetensors, inject_exact_trigger_token, load_checkpoint_lora_component,
+    load_composed_checkpoint_loras, load_composed_pdd_adapters, load_pdd_overlay_from_checkpoint,
+    load_peft_lora_from_checkpoint, parse_checkpoint_peft_lora, read_pdd_plan,
+    safetensors_read_i32,
 };
 pub use crate::author_host::{
     DEFAULT_VRAM_SAMPLING_INTERVAL_MS, HostAuthorSession, RequestVramTelemetry,
@@ -95,7 +97,10 @@ pub use crate::geometry::{
     author_edit_frame, patch_token_count, prepare_conditioned_edit_frame_rgb,
     prepare_conditioned_edit_frame_rgba, preserve_outpaint_rgb_as_rgba8, preserve_outpaint_rgba8,
 };
-pub use crate::media::{parse_sha256_bytes, staged_media_digest};
+pub use crate::media::{
+    MultimodalRefLimits, parse_positive_canvas_pair, parse_quality_profile, parse_sha256_bytes,
+    resolve_attention_policy_with_override, staged_media_digest, validate_time_range,
+};
 pub use crate::pdd::{
     AdalnPrunedHostTables, AdalnTableLayout, PDD_AUDIO_HEAD_PREFIX, PDD_VIDEO_HEAD_PREFIX,
     PddBlockSchedule, PddOutputHeadBank, PddOutputHeads, format_f32_hex, parse_f32_hex,

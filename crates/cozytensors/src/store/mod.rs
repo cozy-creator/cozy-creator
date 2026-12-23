@@ -11,6 +11,7 @@ pub mod records;
 
 pub use checkpoint::{
     component_weights_fingerprint_header, Checkpoint, ObjectFetcher, Selection,
+    ValidatedCheckpointMeta, ValidatedComponentMeta,
 };
 
 use std::fs::{self, File};

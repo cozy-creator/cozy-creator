@@ -227,9 +227,9 @@ impl Ltx25ConnectorsConfig {
     /// config first, and falling back to tensor key/shape inspection when config is empty).
     pub fn from_component(component: &Component) -> Result<Self> {
         let mut cfg = Self::ltx25();
-        let json: serde_json::Value =
-            serde_json::from_slice(&tensorfs::format::config_json(&component.config))
-                .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+        let json: serde_json::Value = component
+            .config_as()
+            .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
         let get_usize = |k: &str| {
             json.get(k)
                 .and_then(serde_json::Value::as_u64)
@@ -253,19 +253,21 @@ impl Ltx25ConnectorsConfig {
         let mut saw_a_gate = false;
 
         for t in &component.tensors {
-            if let Some(rest) = t.key.strip_prefix("video_connector.transformer_blocks.")
+            let key = strassen::weights::canonical_component_tensor_key(component, &t.key);
+            let key = key.as_ref();
+            if let Some(rest) = key.strip_prefix("video_connector.transformer_blocks.")
                 && let Some((idx_s, _)) = rest.split_once('.')
                 && let Ok(idx) = idx_s.parse::<usize>()
             {
                 max_v_blk = Some(max_v_blk.map_or(idx, |m| m.max(idx)));
             }
-            if let Some(rest) = t.key.strip_prefix("audio_connector.transformer_blocks.")
+            if let Some(rest) = key.strip_prefix("audio_connector.transformer_blocks.")
                 && let Some((idx_s, _)) = rest.split_once('.')
                 && let Ok(idx) = idx_s.parse::<usize>()
             {
                 max_a_blk = Some(max_a_blk.map_or(idx, |m| m.max(idx)));
             }
-            match t.key.as_str() {
+            match key {
                 "video_text_proj_in.weight" if t.shape.len() == 2 => {
                     v_dim = usize::try_from(t.shape[0]).ok();
                     text_dim = usize::try_from(t.shape[1]).ok();
@@ -460,22 +462,22 @@ pub fn looks_like_ltx25_connectors_component(component: &Component) -> bool {
     if component.class.name == "LTX2TextConnectors" {
         return true;
     }
-    let has_v_proj = component
-        .tensors
-        .iter()
-        .any(|t| t.key == "video_text_proj_in.weight");
-    let has_a_proj = component
-        .tensors
-        .iter()
-        .any(|t| t.key == "audio_text_proj_in.weight");
-    let has_v_blk = component
-        .tensors
-        .iter()
-        .any(|t| t.key.starts_with("video_connector.transformer_blocks.0."));
-    let has_a_blk = component
-        .tensors
-        .iter()
-        .any(|t| t.key.starts_with("audio_connector.transformer_blocks.0."));
+    let has_v_proj = component.tensors.iter().any(|t| {
+        strassen::weights::canonical_component_tensor_key(component, &t.key)
+            == "video_text_proj_in.weight"
+    });
+    let has_a_proj = component.tensors.iter().any(|t| {
+        strassen::weights::canonical_component_tensor_key(component, &t.key)
+            == "audio_text_proj_in.weight"
+    });
+    let has_v_blk = component.tensors.iter().any(|t| {
+        strassen::weights::canonical_component_tensor_key(component, &t.key)
+            .starts_with("video_connector.transformer_blocks.0.")
+    });
+    let has_a_blk = component.tensors.iter().any(|t| {
+        strassen::weights::canonical_component_tensor_key(component, &t.key)
+            .starts_with("audio_connector.transformer_blocks.0.")
+    });
     has_v_proj && has_a_proj && has_v_blk && has_a_blk
 }
 

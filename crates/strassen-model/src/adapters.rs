@@ -5,8 +5,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use strassen::adapter::{
-    LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet, LoraTensorRole, canonicalize_module_key,
-    f16_bits_to_f32, parse_lora_key,
+    LokrFactor, LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet, LoraTensorRole,
+    SafetensorsArchive, canonicalize_module_key, f16_bits_to_f32, parse_lora_key,
 };
 use strassen::author::HostTensor;
 use strassen::diffusion::bf16_bits_to_f32;
@@ -496,6 +496,213 @@ pub fn decode_checkpoint_tensor_f32(
         )));
     }
     Ok((shape, vals))
+}
+
+/// Decode raw TensorFS `I32` or `I64` tensor bytes into `(shape, i32_values)` with overflow checks.
+pub fn decode_checkpoint_tensor_i32(
+    key: &str,
+    dtype: &TensorFsDtype,
+    raw_shape: &[u64],
+    raw: &[u8],
+) -> Result<(Vec<usize>, Vec<i32>)> {
+    let shape: Vec<usize> = raw_shape.iter().map(|&d| d as usize).collect();
+    let expected_elems: usize = shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| Error::Weights(format!("tensor {key:?} shape {shape:?} overflow")))?;
+    let vals: Vec<i32> = match dtype.name() {
+        "I32" | "i32" if raw.len().is_multiple_of(4) => raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| i32::from_le_bytes(c))
+            .collect(),
+        "I64" | "i64" if raw.len().is_multiple_of(8) => raw
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&c| {
+                let v = i64::from_le_bytes(c);
+                i32::try_from(v)
+                    .map_err(|_| Error::Weights(format!("tensor {key:?}: i64 {v} overflows i32")))
+            })
+            .collect::<Result<Vec<_>>>()?,
+        other => {
+            return Err(Error::Weights(format!(
+                "tensor {key:?}: expected I32/I64, got {other} ({} bytes)",
+                raw.len()
+            )));
+        }
+    };
+    if vals.len() != expected_elems {
+        return Err(Error::Weights(format!(
+            "tensor {key:?} decoded {} i32 elems != shape {shape:?} ({expected_elems})",
+            vals.len()
+        )));
+    }
+    Ok((shape, vals))
+}
+
+/// Read an `I32` or `I64` tensor from a [`SafetensorsArchive`] into `(shape, i32_values)`.
+pub fn safetensors_read_i32(
+    archive: &SafetensorsArchive<'_>,
+    key: &str,
+) -> Result<(Vec<usize>, Vec<i32>)> {
+    let view = archive.tensor(key)?;
+    let vals = match view.dtype {
+        DType::I32 => view.to_i32_vec()?,
+        DType::I64 => view
+            .to_i64_vec()?
+            .into_iter()
+            .map(|v| {
+                i32::try_from(v).map_err(|_| {
+                    Error::Weights(format!("safetensors tensor {key:?}: i64 {v} overflows i32"))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?,
+        other => {
+            return Err(Error::Weights(format!(
+                "safetensors tensor {key:?}: expected I32/I64, got {other}"
+            )));
+        }
+    };
+    Ok((view.shape.to_vec(), vals))
+}
+
+/// Assemble a validated [`LokrFactor`] from either a full 2D factor or a decomposed `(a, b)` pair.
+pub fn assemble_lokr_factor(
+    adapter_name: &str,
+    module: &str,
+    label: &str,
+    full: Option<(Vec<usize>, Vec<f32>)>,
+    a: Option<(Vec<usize>, Vec<f32>)>,
+    b: Option<(Vec<usize>, Vec<f32>)>,
+) -> Result<LokrFactor> {
+    match (full, a, b) {
+        (Some((s, data)), None, None) if s.len() == 2 && s[0] > 0 && s[1] > 0 => {
+            LokrFactor::full(s[0], s[1], data)
+        }
+        (None, Some((sa, da)), Some((sb, db)))
+            if sa.len() == 2
+                && sb.len() == 2
+                && sa[0] > 0
+                && sa[1] > 0
+                && sb[0] > 0
+                && sb[1] > 0
+                && sa[1] == sb[0] =>
+        {
+            LokrFactor::decomposed(sa[0], sb[1], sa[1], da, db)
+        }
+        _ => Err(Error::Weights(format!(
+            "LoKr adapter {adapter_name:?} {module:?}.{label}: must supply either non-empty 2D full tensor or matching ({label}_a, {label}_b) pair"
+        ))),
+    }
+}
+
+/// Serialize `F32` tensors and `__metadata__` into a standard `.safetensors` byte buffer bounded
+/// by `max_bytes`.
+pub fn encode_f32_safetensors(
+    metadata: &BTreeMap<String, String>,
+    tensors: &[(&str, &[usize], &[f32])],
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    let mut header_map = serde_json::Map::new();
+    if !metadata.is_empty() {
+        let meta_obj: serde_json::Map<String, Value> = metadata
+            .iter()
+            .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+            .collect();
+        header_map.insert("__metadata__".to_owned(), Value::Object(meta_obj));
+    }
+
+    let mut body_offset = 0usize;
+    let mut raw_body = Vec::new();
+    for &(name, shape, data) in tensors {
+        let expected_elems = shape
+            .iter()
+            .copied()
+            .try_fold(1usize, usize::checked_mul)
+            .ok_or_else(|| Error::Weights(format!("safetensors {name:?} shape overflow")))?;
+        if data.len() != expected_elems {
+            return Err(Error::Weights(format!(
+                "safetensors {name:?}: {} floats != shape {shape:?} ({expected_elems})",
+                data.len()
+            )));
+        }
+        let nbytes = data
+            .len()
+            .checked_mul(4)
+            .ok_or_else(|| Error::Weights(format!("safetensors {name:?} byte length overflow")))?;
+        let start = body_offset;
+        let end = start
+            .checked_add(nbytes)
+            .ok_or_else(|| Error::Weights(format!("safetensors {name:?} offset overflow")))?;
+        body_offset = end;
+        header_map.insert(
+            name.to_owned(),
+            serde_json::json!({
+                "dtype": "F32",
+                "shape": shape,
+                "data_offsets": [start, end],
+            }),
+        );
+        raw_body.reserve(nbytes);
+        for &x in data {
+            raw_body.extend_from_slice(&x.to_le_bytes());
+        }
+    }
+
+    let header_bytes = serde_json::to_vec(&Value::Object(header_map))
+        .map_err(|e| Error::Weights(format!("encode safetensors header: {e}")))?;
+    let total_len = 8usize
+        .checked_add(header_bytes.len())
+        .and_then(|n| n.checked_add(raw_body.len()))
+        .ok_or_else(|| Error::Weights("encoded safetensors size overflow".into()))?;
+    if total_len > max_bytes {
+        return Err(Error::Weights(format!(
+            "encoded safetensors ({total_len} B) exceeds {max_bytes} B bound"
+        )));
+    }
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(&header_bytes);
+    out.extend_from_slice(&raw_body);
+    Ok(out)
+}
+
+/// Inject an exact-case LoRA prompt trigger cleanly without duplicating it when already present
+/// on clean token boundaries (so case mismatches or substrings inside words do not suppress it).
+pub fn inject_exact_trigger_token(prompt: &str, trigger: &str) -> String {
+    let trig = trigger.trim();
+    let trimmed = prompt.trim();
+    if trig.is_empty() {
+        return trimmed.to_owned();
+    }
+    if trimmed.is_empty() {
+        return trig.to_owned();
+    }
+    let ok_before = |ch: char| {
+        ch.is_whitespace() || matches!(ch, '[' | ']' | '(' | ')' | '"' | '\'' | ',' | ';')
+    };
+    let ok_after = |ch: char| {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                '.' | ',' | ';' | '!' | '?' | ':' | ')' | ']' | '"' | '\''
+            )
+    };
+    let mut offset = 0usize;
+    while let Some(rel) = trimmed[offset..].find(trig) {
+        let start = offset + rel;
+        let end = start + trig.len();
+        if trimmed[..start].chars().next_back().is_none_or(ok_before)
+            && trimmed[end..].chars().next().is_none_or(ok_after)
+        {
+            return trimmed.to_owned();
+        }
+        offset = start + trimmed[start..].chars().next().map_or(1, char::len_utf8);
+    }
+    format!("{trig} {trimmed}")
 }
 
 /// One adapter loaded from a composed TensorFS view (`model_adapters.json`).
@@ -1304,5 +1511,37 @@ mod tests {
         let null_ck = build_peft_ck(&store, null_cfg, &[("adapter_config.json", &br#"{"lora_alpha": null}"#[..])], &ab);
         let lora = load_peft_lora_from_checkpoint("null", &null_ck, 1.0, str::to_owned).unwrap().unwrap();
         assert_eq!(LoraSet::empty().with_adapter(lora).deltas_for("foo")[0].effective_scale, 1.0);
+    }
+
+    #[test]
+    fn f32_safetensors_roundtrip_i32_decode_lokr_and_trigger_injection() {
+        let mut meta = BTreeMap::new();
+        meta.insert("schema".to_owned(), "test/1".to_owned());
+        let data = [1.0f32, -2.5, 3.25, 0.0];
+        let encoded =
+            encode_f32_safetensors(&meta, &[("w", &[2, 2][..], &data[..])], 4096).unwrap();
+        let arch = SafetensorsArchive::from_bytes(&encoded).unwrap();
+        assert_eq!(arch.metadata_str("schema"), Some("test/1"));
+        let (shape, vals) = arch.read_f32("w").unwrap();
+        assert_eq!(shape, &[2, 2]);
+        assert_eq!(vals, data);
+        assert!(encode_f32_safetensors(&meta, &[("w", &[2, 2][..], &data[..])], 8).is_err());
+
+        let raw_i32: Vec<u8> = [3i32, 7].into_iter().flat_map(i32::to_le_bytes).collect();
+        let (ish, iv) =
+            decode_checkpoint_tensor_i32("rows", &Dtype::I32, &[2], &raw_i32).unwrap();
+        assert_eq!((ish, iv), (vec![2], vec![3, 7]));
+
+        let fac = assemble_lokr_factor("ad", "m", "w1", Some((vec![2, 2], data.to_vec())), None, None)
+            .unwrap();
+        assert_eq!((fac.rows(), fac.cols()), (2, 2));
+
+        assert_eq!(inject_exact_trigger_token("a cat", "vfx_edit:"), "vfx_edit: a cat");
+        assert_eq!(inject_exact_trigger_token("vfx_edit: a cat", "vfx_edit:"), "vfx_edit: a cat");
+        // Exact-case: wrong case must NOT suppress trigger injection.
+        assert_eq!(
+            inject_exact_trigger_token("Vfx_edit: a cat", "vfx_edit:"),
+            "vfx_edit: Vfx_edit: a cat"
+        );
     }
 }

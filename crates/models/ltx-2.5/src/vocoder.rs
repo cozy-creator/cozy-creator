@@ -437,9 +437,30 @@ impl Ltx25VocoderWithBweConfig {
     /// Infer configuration from a `tensorfs` `vocoder` [`Component`].
     pub fn from_component(component: &Component) -> Result<Self> {
         let mut cfg = Self::ltx25();
-        let json: serde_json::Value =
-            serde_json::from_slice(&tensorfs::format::config_json(&component.config))
-                .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+        let json: serde_json::Value = component
+            .config_as()
+            .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+
+        for t in &component.tensors {
+            let key = strassen::weights::canonical_component_tensor_key(component, &t.key);
+            match key.as_ref() {
+                "vocoder.conv_in.weight" if t.shape.len() == 3 => {
+                    cfg.vocoder.hidden_channels = t.shape[0] as usize;
+                    cfg.vocoder.in_channels = t.shape[1] as usize;
+                }
+                "vocoder.conv_out.weight" if t.shape.len() == 3 => {
+                    cfg.vocoder.out_channels = t.shape[0] as usize;
+                }
+                "bwe_generator.conv_in.weight" if t.shape.len() == 3 => {
+                    cfg.bwe_generator.hidden_channels = t.shape[0] as usize;
+                    cfg.bwe_generator.in_channels = t.shape[1] as usize;
+                }
+                "bwe_generator.conv_out.weight" if t.shape.len() == 3 => {
+                    cfg.bwe_generator.out_channels = t.shape[0] as usize;
+                }
+                _ => {}
+            }
+        }
 
         let get_usize = |k: &str| json.get(k).and_then(serde_json::Value::as_u64).map(|v| v as usize);
         let get_u32 = |k: &str| json.get(k).and_then(serde_json::Value::as_u64).map(|v| v as u32);
@@ -626,7 +647,12 @@ impl Ltx25VocoderWithBweConfig {
 
 /// Returns `true` if `component` looks like an LTX-2.5 `LTX2VocoderWithBWE` component.
 pub fn looks_like_ltx25_vocoder_component(component: &Component) -> bool {
-    let has = |k: &str| component.tensors.iter().any(|t| t.key == k);
+    let has = |k: &str| {
+        component
+            .tensors
+            .iter()
+            .any(|t| strassen::weights::canonical_component_tensor_key(component, &t.key) == k)
+    };
     has("vocoder.conv_in.weight")
         && has("vocoder.conv_out.weight")
         && has("bwe_generator.conv_in.weight")

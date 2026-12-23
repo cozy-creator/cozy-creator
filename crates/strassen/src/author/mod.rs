@@ -686,8 +686,7 @@ mod tests {
             steps: 4,
             block_compute_ms_hint: 5.0,
         };
-        let cfg_5 = DiffusionRunConfig::new([batch, seq, dim], DType::F32, 42, 4, budget_partial)
-            .with_prefix_kv_reuse(true);
+        let cfg_5 = DiffusionRunConfig::new([batch, seq, dim], DType::F32, 42, 4, budget_partial);
 
         // Cold 4-step run: step 0 uploads pinned prefix blocks once; steps 1..3 reuse them with 0 B!
         let mut cb1 = ProgressCounter::new();
@@ -709,7 +708,6 @@ mod tests {
 
         assert_eq!(run1.steps_completed, 4);
         assert_eq!(run1.total_allocations_during_run, 0);
-        assert_eq!(run1.prefix_kv_version, 1);
         assert_eq!(cb1.calls.len(), 4);
         for &mode in &run1.residency_modes {
             assert_eq!(

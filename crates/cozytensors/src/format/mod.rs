@@ -27,7 +27,7 @@ pub use model::{
 pub use tables::{
     tensor_key_matches_pattern, TableEntry, TableIndex, TABLE_INDEX_FORMAT, TABLE_INDEX_PATH,
 };
-pub use value::{Config, ConfigValue, Value};
+pub use value::{config_value, deserialize_config, Config, ConfigValue, Value};
 
 /// Every packed part starts at a multiple of 4 KiB (`cozytensors/1` spec).
 pub const ALIGN: u64 = 4096;

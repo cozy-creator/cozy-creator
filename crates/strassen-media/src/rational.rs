@@ -159,6 +159,49 @@ impl Rational {
             }
         }
     }
+
+    /// Returns `true` when `self.den` divides `denom_divides` and `self` lies in `[-bound, +bound]`.
+    #[inline]
+    pub fn is_on_bounded_grid(self, denom_divides: i64, bound: Self) -> bool {
+        self.den > 0
+            && denom_divides > 0
+            && denom_divides % self.den == 0
+            && self >= -bound
+            && self <= bound
+    }
+
+    /// Convert exact rational tick bounds `[start_ticks, end_ticks)` into banker-rounded PCM
+    /// sample indices `[start_sample, end_sample)` at `sample_rate` Hz and `ticks_per_sec` ticks/s.
+    pub fn audio_sample_range(
+        start_ticks: Self,
+        end_ticks: Self,
+        sample_rate: u32,
+        ticks_per_sec: u32,
+    ) -> Result<(usize, usize)> {
+        if start_ticks < Self::ZERO {
+            return Err(MediaError::Geometry(
+                "audio_sample_range start_ticks cannot be negative".into(),
+            ));
+        }
+        if end_ticks < start_ticks {
+            return Err(MediaError::Geometry(
+                "audio_sample_range end_ticks must be >= start_ticks".into(),
+            ));
+        }
+        if ticks_per_sec == 0 {
+            return Err(MediaError::Geometry(
+                "audio_sample_range ticks_per_sec must be positive".into(),
+            ));
+        }
+        let per_tick = Self::new(i64::from(sample_rate), i64::from(ticks_per_sec))?;
+        let s_idx = start_ticks.checked_mul(per_tick)?.round_ties_to_even();
+        let e_idx = end_ticks.checked_mul(per_tick)?.round_ties_to_even();
+        let s_u = usize::try_from(s_idx)
+            .map_err(|_| MediaError::Geometry("audio start sample index overflow".into()))?;
+        let e_u = usize::try_from(e_idx)
+            .map_err(|_| MediaError::Geometry("audio end sample index overflow".into()))?;
+        Ok((s_u, e_u))
+    }
 }
 
 impl Ord for Rational {
