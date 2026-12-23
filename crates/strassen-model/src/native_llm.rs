@@ -1824,7 +1824,7 @@ mod tests {
         );
 
         let hdr_no_pup_sys = Header::new(
-            vec![chunk_ref],
+            vec![chunk_ref.clone()],
             None,
             vec![
                 Component {
@@ -1872,7 +1872,7 @@ mod tests {
         // When `prompt_upsampler_processor` carries `system_prompt.txt`, `Some("prompt_upsampler")`
         // finds it directly without touching `text_encoder`.
         let hdr_scoped_sys = Header::new(
-            vec![chunk_ref],
+            vec![chunk_ref.clone()],
             None,
             vec![
                 Component {
@@ -1993,7 +1993,7 @@ mod tests {
             .put_bytes(
                 &serde_json::to_vec(&json!({
                     "image_processor": {
-                        "min_pixels": 65536,
+                        "min_pixels": 131072,
                         "max_pixels": 1003520,
                         "image_mean": [0.4, 0.4, 0.4],
                         "image_std": [0.2, 0.2, 0.2]
@@ -2053,9 +2053,9 @@ mod tests {
         assert!(tok.token_to_id("pup_qwen35_tok").is_some());
         assert!(tok.token_to_id("te_qwen3vl_tok").is_none());
 
-        let mut vision = Qwen3VlVisionConfig::default();
+        let mut vision = Qwen3VlVisionConfig::default_layout_config();
         apply_qwen3vl_preprocessor_overrides(&ck, pup, &mut vision);
-        assert_eq!(vision.min_pixels, 65_536);
+        assert_eq!(vision.min_pixels, 131_072);
         assert_eq!(vision.max_pixels, 1_003_520);
         assert_eq!(vision.image_mean, [0.4, 0.4, 0.4]);
         assert_eq!(vision.image_std, [0.2, 0.2, 0.2]);
