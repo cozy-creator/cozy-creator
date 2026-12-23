@@ -684,7 +684,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             H3_IMAGE_QWEN3_VL_LAYER_OUT as u32,
         )))
         .with_special(false, true);
-    let encoded_text = req.encode_text(TE_SLOT, &te_spec).await?;
+    let encoded_text = req.reusable().encode_text(TE_SLOT, &te_spec).await?;
     let text_tokens = encoded_text.meta.token_count;
     let text_dim = cfg.dit.text_dim as usize;
     let hidden_last = encoded_text.hidden.shape().last().copied().unwrap_or(0);

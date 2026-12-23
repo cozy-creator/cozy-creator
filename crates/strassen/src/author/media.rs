@@ -787,6 +787,7 @@ impl Video {
             content_digest: [0u8; 32],
             byte_len: 0,
             byte_grant: None,
+            frame_times_us: Vec::new(),
         }
     }
 

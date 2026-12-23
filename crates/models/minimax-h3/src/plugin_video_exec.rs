@@ -1428,7 +1428,7 @@ async fn encode_h3_qwen3vl_on_request<'r>(
         .with_media(&media_items)
         .with_taps(Taps::single(Tap::BlockOut(49)))
         .with_special(false, true);
-    let encoded = req.encode_text(TE_SLOT, &te_spec).await?;
+    let encoded = req.reusable().encode_text(TE_SLOT, &te_spec).await?;
     let hidden_last = encoded.hidden.shape().last().copied().unwrap_or(0);
     if hidden_last != expected_text_dim {
         return Err(AuthorError::InvalidShape {

@@ -2036,12 +2036,12 @@ impl PrecomputedAdalnTables {
         let sin_dev = req.import(sin_host).await?;
         let slot_name = slot.to_owned();
         let outs = req
+            .reusable()
             .compute_many(&sin_dev, |ops, x| {
                 let sc = ops.slot(&slot_name)?;
                 let (t, n) = forward_h3_adaln_time_embed(&sc, cfg, x)?;
                 Ok(vec![t, n])
             })
-            .reusable()
             .await?;
         let mut it = outs.into_iter();
         let temb_dev = it.next().expect("temb");
@@ -2063,6 +2063,7 @@ impl PrecomputedAdalnTables {
             for chunk_start in (0..cfg.num_layers).step_by(BLOCK_CHUNK) {
                 let chunk_end = (chunk_start + BLOCK_CHUNK).min(cfg.num_layers);
                 let compact_devs = req
+                    .reusable()
                     .compute_many(&temb_dev, |ops, x| {
                         let sc = ops.slot(&slot_name)?;
                         let mut out_list = Vec::with_capacity(chunk_end - chunk_start);
@@ -2081,7 +2082,6 @@ impl PrecomputedAdalnTables {
                         }
                         Ok(out_list)
                     })
-                    .reusable()
                     .await?;
                 for dev in compact_devs {
                     block_rows_f32.push(req.readback(&dev).await?.to_f32()?);

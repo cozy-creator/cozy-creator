@@ -759,7 +759,7 @@ async fn run_ph3_entrypoint<'r>(
         .with_media(&media_items)
         .with_taps(taps)
         .with_special(false, true);
-    let encoded_text = req.encode_text(TE_SLOT, &te_spec).await?;
+    let encoded_text = req.reusable().encode_text(TE_SLOT, &te_spec).await?;
     let seq_len = encoded_text.meta.token_count;
     let hidden_last = encoded_text.hidden.shape().last().copied().unwrap_or(0);
     if hidden_last != expected_conn_in {

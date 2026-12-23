@@ -791,7 +791,6 @@ fn validate_overlay(st: &StoreState, overlay: &AdapterOverlay) -> AuthorResult<(
     if overlay.is_empty() {
         return Ok(());
     }
-    #[cfg(feature = "cuda")]
     let is_cuda_bake = st.bake_engine.as_deref().is_some_and(Engine::is_cuda);
     for ((slot, key), entry) in st.overrides.iter().chain(
         st.entries
@@ -2202,7 +2201,7 @@ impl CheckpointWeightStore {
                                         max_scratch_req.raw_bytes.max(raw_b);
                                 }
                             }
-                            WeightEncoding::Int8 | WeightEncoding::Fp8 | WeightEncoding::NvFp4 => {
+                            WeightEncoding::Int8 | WeightEncoding::Fp8 => {
                                 let packed_b = usize::try_from(entry.meta.bytes).unwrap_or(0);
                                 max_scratch_req.raw_bytes = max_scratch_req.raw_bytes.max(packed_b);
                                 max_scratch_req.dst_packed_bytes =

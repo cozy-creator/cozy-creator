@@ -4778,6 +4778,7 @@ fn encode_media_spans_on_device(
                 TensorDesc::contiguous(vec![4, n_patches], DType::I32),
             ),
         ];
+        let n_pairs = grid.temporal as usize;
         let vis_seq_layout = if n_pairs <= 1 {
             SeqLayout::new().seg("vision", n_patches, SegKind::Dense)
         } else {
