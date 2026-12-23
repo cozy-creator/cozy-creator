@@ -35,6 +35,7 @@ pub(crate) mod target;
 
 use bind::Terms;
 use target::Resolved;
+use crate::rentals::Placing;
 
 /// `POST /v1/runs`: 202 with the run recorded, 200 when its key had recorded it.
 pub(crate) async fn submit(
@@ -67,19 +68,13 @@ pub(crate) async fn submit_project(
 ) -> Result<Response, Refusal> {
     let bytes = body?;
     let mut ask: RunRequest = parse(&bytes)?;
-    let (id,recorded) = { let store = api.projects.store(&api, &project).await.map_err(Refusal)?; (store.project_id().to_owned(),store.recorded(&key)?) };
-    // The same key again answers its recorded run: the row inside this admitted owner.
-    if let Some((row,recorded))=recorded {
-        if recorded!=digest(&ask) {return Err(Refusal(crate::api::conflict(&key)));}
-        return vault::project_reply(&api,Some(&project),async {
-            Ok((StatusCode::OK,Json(Submitted {run:api.calcifer.record(&row)?,replay:true,notes:vec![],preparing:false})))
-        }).await;
-    }
+    let id = { let store = api.projects.store(&api, &project).await.map_err(Refusal)?; store.project_id().to_owned() };
     if let Some(named) = ask.project.as_deref() {
         let actual = { let store = api.projects.store(&api, named).await.map_err(Refusal)?; store.project_id().to_owned() };
         if actual != id { return Err(Refusal(Error::new(Kind::Validation, "project_scope_mismatch", "The request names a different project from the one it was sent to."))); }
     }
-    if ask.project.is_none() {ask.project = Some(id);}
+    // However it is named, it is recorded by its id, so the same request again is the same.
+    ask.project = Some(id);
     vault::project_reply(&api, Some(&project), async {
         let submitted = request(&api, &key, ask).await.map_err(Refusal)?;
         let status = if submitted.replay { StatusCode::OK } else { StatusCode::ACCEPTED };
@@ -381,10 +376,10 @@ async fn request_with_priority_inner(
     // Owner decision (2026-12-16, cl-1368): route once per key via `preparing` routing run, bind
     // the resulting plan in `project.db` (project runs) or `state.db` (standalone runs), and run
     // the routed tool under the same single agreement with no second confirmation.
-    let auto_routed = match Box::pin(resolve_or_prepare_auto_run(api, key, &digest, &mut ask)).await? {
-        AutoStep::NotAuto => None,
+    let (auto_routed, mut as_new) = match Box::pin(resolve_or_prepare_auto_run(api, key, &digest, &mut ask)).await? {
+        AutoStep::NotAuto => (None, None),
         AutoStep::Preparing(submitted) => return Ok(submitted),
-        AutoStep::Routed(plan, note) => Some((plan, note)),
+        AutoStep::Routed(plan, note, as_new) => (Some((plan, note)), as_new),
     };
     let auto_note = auto_routed.as_ref().map(|(_, note)| note.clone());
     let auto_provenance = auto_routed.map(|(plan, _)| plan.provenance);
@@ -407,6 +402,8 @@ async fn request_with_priority_inner(
         }
         Prepared::Run { mut submit, mut notes, offers } => {
             submit.spec.priority = priority;
+            // Its caller asked for a new machine, not this one: were it lost, the run is placed again.
+            submit.placed |= as_new.is_some();
             if let Some(auto) = auto_note {
                 notes.insert(0, auto);
             }
@@ -421,7 +418,10 @@ async fn request_with_priority_inner(
             };
             let mut submitted = match calcifer.submit_under(key, &digest, submit, task).await.map_err(refused) {
                 // The machine placement chose went as it was sent (a pod releasing itself that second, cl-920): placed again, once.
-                Err(e) if ask.on.len() != 1 && crate::project::GONE.contains(&e.code.as_str()) => {
+                Err(e) if (ask.on.len() != 1 || as_new.is_some()) && crate::project::GONE.contains(&e.code.as_str()) => {
+                    if let Some(AsNew { on, gpus }) = as_new.take() {
+                        (ask.on, ask.gpus) = (on, gpus);
+                    }
                     let Prepared::Run { mut submit, .. } = prepare(api, key, &ask, For::Run).await? else { return Err(e) };
                     submit.spec.priority = priority;
                     offer = None;
@@ -695,12 +695,15 @@ fn auto_plan_key(key: &str) -> String {
     }
 }
 
+/// What a routing run's key starts with.
+const AUTO_ROUTE: &str = "auto-route:";
+
 fn auto_route_run_key(key: &str) -> String {
-    let candidate = format!("auto-route:{key}");
+    let candidate = format!("{AUTO_ROUTE}{key}");
     if candidate.len() <= 200 {
         candidate
     } else {
-        format!("auto-route:{}", &hex::encode(Sha256::digest(key.as_bytes()))[..40])
+        format!("{AUTO_ROUTE}{}", &hex::encode(Sha256::digest(key.as_bytes()))[..40])
     }
 }
 
@@ -753,7 +756,7 @@ async fn save_bound_auto_plan(
 }
 
 /// Builds the `qwen4/ask` routing `RunRequest` for a `model=auto` submission (inheriting `on`,
-/// `hub`, `project`, and the single `agreed` ceiling so `--on new` rents cleanly under one ask).
+/// `gpus`, `hub`, `project`, and the single `agreed` ceiling: what it rents is what the chosen tool runs on).
 fn build_routing_ask(ask: &RunRequest, system: &str, user: &str) -> RunRequest {
     let mut input = serde_json::Map::new();
     input.insert("prompt".into(), serde_json::Value::String(user.to_owned()));
@@ -774,6 +777,7 @@ fn build_routing_ask(ask: &RunRequest, system: &str, user: &str) -> RunRequest {
         input: Some(input),
         terms: vec![format!("model.model={}", crate::vlm::default_qwen4_checkpoint())],
         project: ask.project.clone(),
+        gpus: ask.gpus,
         agreed: ask.agreed.clone(),
         ..Default::default()
     }
@@ -799,6 +803,23 @@ async fn quote_auto_ceiling(api: &Arc<Api>, ask: &RunRequest) -> Result<Option<R
     let On::New(sku) = &on else {
         return Ok(None);
     };
+    let node_kind = parse_auto_request(ask)?.node_kind;
+    let resolved_hub = hub(api, &ask.hub);
+    let (jobs, tools) = auto_jobs(api, ask, &on).await?;
+    let mut quoted = api.machines.rental_quote(&resolved_hub, sku.as_deref(), &jobs).await?;
+    let scope_note = format!(
+        "Tool will be chosen when routing runs (qwen4/ask + scoped {node_kind} ceiling across {tools} eligible tools)."
+    );
+    quoted.why = Some(match quoted.why.take() {
+        Some(existing) if !existing.trim().is_empty() => format!("{scope_note} {existing}"),
+        _ => scope_note,
+    });
+    Ok(Some(quoted))
+}
+
+/// What the one rental of a `model=auto` request serves: its routing run and every tool the routing may choose, and how many
+/// tools those are. Its quote prices them, and its routing run rents for them (`Machines::rent_for`).
+async fn auto_jobs(api: &Arc<Api>, ask: &RunRequest, on: &On) -> Result<(Vec<Placing>, usize), Error> {
     let parsed = parse_auto_request(ask)?;
     let project_id = match ask.project.as_deref() {
         Some(project) => Some(api.projects.store(api, project).await?.project_id().to_owned()),
@@ -824,10 +845,10 @@ async fn quote_auto_ceiling(api: &Arc<Api>, ask: &RunRequest) -> Result<Option<R
         }
     }
 
-    let mut jobs: Vec<crate::rentals::Placing> = Vec::new();
+    let mut jobs: Vec<Placing> = Vec::new();
     for target_id in &targets {
         if let Ok(Resolved::Release { package, function, card, .. }) =
-            Box::pin(target::foreseen(api, &resolved_hub, target_id, None, &on)).await
+            Box::pin(target::foreseen(api, &resolved_hub, target_id, None, on)).await
         {
             let func = function
                 .or_else(|| target::only_function(&card.interface).map(str::to_owned))
@@ -835,7 +856,7 @@ async fn quote_auto_ceiling(api: &Arc<Api>, ask: &RunRequest) -> Result<Option<R
             if func.is_empty() {
                 continue;
             }
-            let placing = crate::rentals::Placing {
+            let placing = Placing {
                 release: Some((package, card.release)),
                 function: func,
                 lane: ask.lane.clone().unwrap_or_default(),
@@ -847,31 +868,52 @@ async fn quote_auto_ceiling(api: &Arc<Api>, ask: &RunRequest) -> Result<Option<R
         }
     }
     if jobs.is_empty() {
-        jobs.push(crate::rentals::Placing {
+        jobs.push(Placing {
             release: Some(("qwen4".to_owned(), String::new())),
             function: "ask".to_owned(),
             lane: ask.lane.clone().unwrap_or_default(),
             gpus: ask.gpus.unwrap_or(0),
         });
     }
+    Ok((jobs, scoped.len()))
+}
 
-    let mut quoted = api.machines.rental_quote(&resolved_hub, sku.as_deref(), &jobs).await?;
-    let scope_note = format!(
-        "Tool will be chosen when routing runs (qwen4/ask + scoped {} ceiling across {} eligible tools).",
-        parsed.node_kind,
-        scoped.len()
-    );
-    quoted.why = Some(match quoted.why.take() {
-        Some(existing) if !existing.trim().is_empty() => format!("{scope_note} {existing}"),
-        _ => scope_note,
-    });
-    Ok(Some(quoted))
+/// Keeps what the routing run under `route_key` rents for, beside its plan, before that run is asked: `kept_auto_jobs` reads it.
+async fn keep_auto_jobs(api: &Arc<Api>, project: Option<&str>, route_key: &str, jobs: &[Placing]) -> Result<(), Error> {
+    let body = serde_json::to_vec(jobs).map_err(|e| Error::internal("auto_jobs_encode", e.to_string()))?;
+    let answer = crate::store::Answer { digest: String::new(), status: 200, content_type: "application/json".into(), body };
+    let key = auto_jobs_key(route_key);
+    match project {
+        Some(project) => api.projects.store(api, project).await?.keep_answer(&key, &answer).map_err(store),
+        None => api.calcifer.maintenance_store().keep_answer(&key, &answer).map_err(store),
+    }
+}
+
+/// The jobs a routing run's rental serves, read from `runs`, where that run is; none for any other run.
+pub(crate) fn kept_auto_jobs(runs: &crate::store::RunStore<'_>, run: &str) -> crate::store::Result<Option<Vec<Placing>>> {
+    let Some(key) = runs.key(run)?.filter(|key| key.starts_with(AUTO_ROUTE)) else { return Ok(None) };
+    let kept = match runs {
+        crate::store::RunStore::Maintenance(store) => store.answer(&auto_jobs_key(&key))?,
+        crate::store::RunStore::Project(store) => store.answer(&auto_jobs_key(&key))?,
+    };
+    Ok(kept.and_then(|answer| serde_json::from_slice(&answer.body).ok()))
+}
+
+fn auto_jobs_key(route_key: &str) -> String {
+    format!("{route_key}:jobs")
 }
 
 enum AutoStep {
     NotAuto,
     Preparing(Submitted),
-    Routed(crate::router::AutoRoutePlan, Note),
+    /// Its plan and note, and what it asked for instead of the machine its routing rented, when it goes there.
+    Routed(crate::router::AutoRoutePlan, Note, Option<AsNew>),
+}
+
+/// The new machine a routed request asked for, and its GPUs.
+struct AsNew {
+    on: Vec<On>,
+    gpus: Option<u32>,
 }
 
 /// Resolves an opt-in `model == "auto"` / `target == "auto"` / `cozy/auto` submission (cl-1368,
@@ -900,7 +942,8 @@ async fn resolve_or_prepare_auto_run(
     ::api::config::check_retired_vlm_env()?;
     if let Some(plan) = load_bound_auto_plan(api, ask.project.as_deref(), key, req_digest).await? {
         let note = apply_auto_plan_to_request(ask, &plan);
-        return Ok(AutoStep::Routed(plan, note));
+        let as_new = onto_routing_machine(api, key, ask).await?;
+        return Ok(AutoStep::Routed(plan, note, as_new));
     }
 
     let parsed = parse_auto_request(ask)?;
@@ -928,15 +971,16 @@ async fn resolve_or_prepare_auto_run(
     .await?;
 
     let route_key = auto_route_run_key(key);
-    let existing = match ask.project.as_deref() {
-        Some(project) => api.projects.store(api, project).await?.recorded(&route_key).map_err(store)?,
-        None => api.calcifer.maintenance_store().recorded(&route_key).map_err(store)?,
-    };
+    let existing = routing_run(api, ask.project.as_deref(), key).await?;
 
     let route_run = match existing {
-        Some((ref row, _)) => api.calcifer.record(row).map_err(refused)?,
+        Some(ref row) => api.calcifer.record(row).map_err(refused)?,
         None => {
             let route_ask = build_routing_ask(ask, &prepared.system, &prepared.user);
+            if let [on @ On::New(_)] = ask.on.as_slice() {
+                let (jobs, _) = auto_jobs(api, ask, on).await?;
+                keep_auto_jobs(api, ask.project.as_deref(), &route_key, &jobs).await?;
+            }
             let submitted = Box::pin(request(api, &route_key, route_ask)).await?;
             if submitted.preparing {
                 return Ok(AutoStep::Preparing(submitted));
@@ -985,7 +1029,31 @@ async fn resolve_or_prepare_auto_run(
 
     save_bound_auto_plan(api, ask.project.as_deref(), key, req_digest, &plan).await?;
     let note = apply_auto_plan_to_request(ask, &plan);
-    Ok(AutoStep::Routed(plan, note))
+    let as_new = onto_routing_machine(api, key, ask).await?;
+    Ok(AutoStep::Routed(plan, note, as_new))
+}
+
+/// The routing run recorded for the auto request under `key`, if it was sent.
+async fn routing_run(api: &Arc<Api>, project: Option<&str>, key: &str) -> Result<Option<crate::store::RunRow>, Error> {
+    let key = auto_route_run_key(key);
+    let recorded = match project {
+        Some(project) => api.projects.store(api, project).await?.recorded(&key).map_err(store)?,
+        None => api.calcifer.maintenance_store().recorded(&key).map_err(store)?,
+    };
+    Ok(recorded.map(|(row, _)| row))
+}
+
+/// Sends the tool a routed request chose to the machine its routing run rented for both: one request rents once. Answers what it
+/// had asked for; none when nothing was rented for it, or that machine is gone, and the tool is placed as asked.
+async fn onto_routing_machine(api: &Arc<Api>, key: &str, ask: &mut RunRequest) -> Result<Option<AsNew>, Error> {
+    let [On::New(_)] = ask.on.as_slice() else { return Ok(None) };
+    let Some(run) = routing_run(api, ask.project.as_deref(), key).await? else { return Ok(None) };
+    // One whose rental was lost went on wherever it finished soonest (`any`), on a machine nobody rented for this.
+    let rented = run.wants == "new" || run.wants.starts_with("new:");
+    let Some(machine) = run.machine.filter(|name| rented && api.machines.gone(name).is_none()) else { return Ok(None) };
+    let on = std::mem::replace(&mut ask.on, vec![On::Machine(machine)]);
+    // It was rented with them, and a run on a machine takes all it can use.
+    Ok(Some(AsNew { on, gpus: ask.gpus.take() }))
 }
 
 /// The files a submission's call is given, with their hashes: not a folder's manifest or its members, nor local code's own.
@@ -2230,6 +2298,7 @@ mod tests {
         extract_auto_prompt, is_auto_run_request, merge_builtin_callable_fields,
         merge_builtin_interface_fields,
     };
+    use crate::store::RunJournal as _;
 
     fn hub_slot(path: &str, param: &str, default: Option<&str>) -> Slot {
         Slot {
@@ -2510,6 +2579,250 @@ mod tests {
         let long_key = "k".repeat(250);
         assert!(auto_plan_key(&long_key).len() <= 200);
         assert!(auto_route_run_key(&long_key).len() <= 200);
+    }
+
+    fn recorded_run(key: &str, project: Option<&str>, digest: &str, dir: &std::path::Path) -> crate::store::NewRun {
+        let mut bytes = [0u8; 12];
+        bytes.iter_mut().zip(key.bytes()).for_each(|(at, byte)| *at = byte);
+        crate::store::NewRun {
+            project: project.map(str::to_owned), id: ::api::ids::RunId::mint(bytes), kind: ::api::calcifer::Kind::Call,
+            target: digest.into(), hub: None, machine: None, pinned: false, spec: Default::default(), out_dir: dir.to_owned(),
+            warnings: vec![], inputs: vec![], wants: Some("new:rtx-4090".into()), agreed: None, stays: vec![], batch: String::new(),
+            job: None, task: crate::store::Task::None,
+        }
+    }
+
+    fn rented(dir: &std::path::Path, name: &str, state: ::api::calcifer::MachineState) -> crate::store::MachineRow {
+        crate::store::MachineRow {
+            name: name.into(), kind: ::api::calcifer::MachineKind::Rental, trust: crate::store::Trust::Own, hub: String::new(),
+            rental_id: None, endpoint: None, key: dir.join("pod.key"), state, served: true, reason: None, tier: None,
+        }
+    }
+
+    /// A Calcifer in `dir`, signed in to a Hub that doesn't answer, serving its projects at the address given, and the id of one
+    /// it holds: `<dir>/film`.
+    async fn film(dir: &std::path::Path) -> (std::sync::Arc<crate::api::Api>, String, String) {
+        film_at(dir, api::config::Origin::parse("http://127.0.0.1:9").unwrap()).await
+    }
+
+    async fn film_at(dir: &std::path::Path, hub: api::config::Origin) -> (std::sync::Arc<crate::api::Api>, String, String) {
+        let home = platform::paths::Home::under(&dir.join("home"));
+        home.open().unwrap();
+        signed_in(&home, &hub);
+        let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
+        let cfg = api::config::Config { hub_url: hub, ..Default::default() };
+        let machines = crate::machines::Machines::start_with_resume(calcifer.clone(), home, dir, &cfg, false);
+        let api = crate::api::Api::new(calcifer, machines, "film-test");
+        let routes = crate::project::routes(&api).with_state(api.clone());
+        let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listen.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listen, routes).await.unwrap() });
+        let made: serde_json::Value = reqwest::Client::new().post(format!("{base}/v1/projects"))
+            .json(&serde_json::json!({"path": dir.join("film"), "unencrypted": true}))
+            .send().await.unwrap().json().await.unwrap();
+        let id = made["id"].as_str().unwrap_or_else(|| panic!("no project: {made}")).to_owned();
+        (api, base, id)
+    }
+
+    /// The TS, Python and Rust SDKs name the project in the route alone; its recorded request holds it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_projects_submit_sent_again_answers_its_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let (api, base, id) = film(dir.path()).await;
+        let client = reqwest::Client::new();
+
+        // Recorded as `request` records it: with the project its route named.
+        let body = serde_json::json!({"target": "qwen4/ask", "input": {"prompt": "hello"}});
+        let mut ask: RunRequest = serde_json::from_value(body.clone()).unwrap();
+        ask.project = Some(id.clone());
+        let store = api.projects.store(&api, &id).await.unwrap();
+        let run = recorded_run("again", Some(&id), "qwen4/ask", &crate::project::landing(&dir.path().join("film")));
+        let first = run.id.to_string();
+        crate::store::RunStore::Project(store).submit("again", &super::digest(&ask), run).unwrap();
+
+        let send = |body: serde_json::Value| client.post(format!("{base}/v1/projects/{id}/runs/submit"))
+            .header("idempotency-key", "again").json(&body).send();
+        let answer = send(body.clone()).await.unwrap();
+        let (status, said) = (answer.status(), answer.json::<serde_json::Value>().await.unwrap());
+        assert_eq!(status, 200, "{said}");
+        assert_eq!((said["run"]["id"].as_str(), &said["replay"]), (Some(first.as_str()), &true.into()), "{said}");
+        // Naming it in the body too is the same request; another prompt isn't.
+        let mut named = body.clone();
+        named["project"] = id.clone().into();
+        assert_eq!(send(named.clone()).await.unwrap().status(), 200);
+        named["project"] = dir.path().join("film").to_str().into();
+        assert_eq!(send(named).await.unwrap().status(), 200, "by its folder");
+        let mut other = body;
+        other["input"]["prompt"] = "goodbye".into();
+        assert_eq!(send(other).await.unwrap().status(), 409);
+    }
+
+    /// A routing's choice: FLUX.3 Klein, for a picture of a cat.
+    fn a_cat() -> crate::router::AutoRoutePlan {
+        crate::router::AutoRoutePlan {
+            model_key: "flux-3-klein/image".into(), tool: "flux-3-klein/image".into(), prompt_field: "prompt".into(),
+            models_override: None, lora_override: None, params: BTreeMap::new(), prompt: "a cat".into(), negative_prompt: None,
+            provenance: ::api::calcifer::project::AutoRouteProvenance {
+                router_model: None, tool: "flux-3-klein/image".into(), checkpoint: None, loras: vec![], params: BTreeMap::new(),
+                prompt: "a cat".into(), negative_prompt: None, rationale: None, warnings: vec![],
+            },
+        }
+    }
+
+    /// Its caller asked for a new machine, not for the one its routing rented: were that one lost, the run is placed again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_routed_tool_is_not_pinned_to_the_machine_its_routing_rented() {
+        let dir = tempfile::tempdir().unwrap();
+        let (api, _, id) = film(dir.path()).await;
+        let ask = RunRequest {
+            target: "auto".into(), on: vec![super::On::New(None)], project: Some(id.clone()),
+            input: serde_json::json!({"prompt": "a cat"}).as_object().cloned(), ..Default::default()
+        };
+        super::save_bound_auto_plan(&api, Some(&id), "tool", &super::digest(&ask), &a_cat()).await.unwrap();
+        api.calcifer.maintenance_store().put_machine(&rented(dir.path(), "rental", ::api::calcifer::MachineState::Booting)).unwrap();
+        let store = crate::store::RunStore::Project(api.projects.store(&api, &id).await.unwrap());
+        let routing = recorded_run("routing", Some(&id), "qwen4/ask", &crate::project::landing(&dir.path().join("film")));
+        let route = routing.id.clone();
+        store.submit(&super::auto_route_run_key("tool"), "routing", routing).unwrap();
+        assert!(store.place(route.as_str(), "rental").unwrap());
+
+        let sent = super::request(&api, "tool", ask).await.unwrap();
+        let row = store.run(sent.run.id.as_str()).unwrap().unwrap();
+        assert_ne!(row.id, route, "the tool's run, not its routing's");
+        assert_eq!((row.machine.as_deref(), row.pinned), (Some("rental"), false), "{}", row.target);
+    }
+
+    #[tokio::test]
+    async fn a_routed_request_runs_its_tool_on_the_machine_its_routing_rented() {
+        use super::{AutoStep, On, auto_route_run_key, build_routing_ask, digest, resolve_or_prepare_auto_run, save_bound_auto_plan};
+        use ::api::calcifer::MachineState;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = platform::paths::Home::under(dir.path());
+        home.open().unwrap();
+        let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
+        let cfg = api::config::Config::default();
+        let machines = crate::machines::Machines::start_with_resume(calcifer.clone(), home, dir.path(), &cfg, false);
+        let api = crate::api::Api::new(calcifer.clone(), machines, "one-rental-test");
+        let store = calcifer.maintenance_store();
+        let plan = a_cat();
+        let cases = [
+            ("new", On::New(None), None),
+            ("sku", On::New(Some("rtx-4090".into())), None),
+            ("gpus", On::New(None), Some(2)),
+            ("both", On::New(Some("rtx-4090".into())), Some(2)),
+        ];
+        for (key, on, gpus) in cases {
+            let ask = RunRequest {
+                target: "auto".into(), on: vec![on.clone()], gpus,
+                input: serde_json::json!({"prompt": "a cat"}).as_object().cloned(), ..Default::default()
+            };
+            assert_eq!(build_routing_ask(&ask, "", "a cat").gpus, gpus, "{key}: it rents what the tool runs on");
+            let asked = digest(&ask);
+            save_bound_auto_plan(&api, None, key, &asked, &plan).await.unwrap();
+            store.put_machine(&rented(dir.path(), key, MachineState::Ready)).unwrap();
+            let routing = recorded_run(key, None, "qwen4/ask", dir.path());
+            let id = routing.id.clone();
+            store.submit(&auto_route_run_key(key), "routing", routing).unwrap();
+            assert!(store.place(id.as_str(), key).unwrap());
+
+            let mut routed = ask.clone();
+            let AutoStep::Routed(_, _, Some(as_new)) = resolve_or_prepare_auto_run(&api, key, &asked, &mut routed).await.unwrap() else {
+                panic!("{key}: not on the machine its routing rented")
+            };
+            assert_eq!((routed.on, routed.gpus), (vec![On::Machine(key.into())], None), "{key}");
+            assert_eq!((as_new.on, as_new.gpus), (vec![on.clone()], gpus), "{key}: what it goes back to if that machine is lost");
+
+            // It ended meanwhile: the tool rents its own.
+            store.put_machine(&rented(dir.path(), key, MachineState::Ended)).unwrap();
+            let mut routed = ask.clone();
+            resolve_or_prepare_auto_run(&api, key, &asked, &mut routed).await.unwrap();
+            assert_eq!((routed.on, routed.gpus), (vec![on.clone()], gpus), "{key}");
+
+            // Its routing went on elsewhere, on a machine nobody rented for this: the tool doesn't follow it.
+            store.requeue(id.as_str(), "its rental was lost", false).unwrap();
+            store.put_machine(&rented(dir.path(), "another", MachineState::Ready)).unwrap();
+            assert!(store.place(id.as_str(), "another").unwrap());
+            let mut routed = ask.clone();
+            resolve_or_prepare_auto_run(&api, key, &asked, &mut routed).await.unwrap();
+            assert_eq!((routed.on, routed.gpus), (vec![on], gpus), "{key}");
+        }
+    }
+
+    /// Signs the computer whose home is `home` in to `hub`, as `cozy login` leaves it.
+    fn signed_in(home: &platform::paths::Home, hub: &api::config::Origin) {
+        use base64::Engine as _;
+        let key = api::machine::capability::MlDsa65Keypair::generate().unwrap().to_pkcs8().unwrap();
+        let key = serde_json::json!({
+            "version": 2, "algorithm": api::machine::capability::ML_DSA_65_ALG, "hub": hub.as_str(), "email": "a@example.test",
+            "device_key_id": "dk_test", "private_key": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key.as_slice()),
+        });
+        let bearer = serde_json::json!({"token": "test", "expires": u32::MAX, "device_key_id": "dk_test"});
+        std::fs::create_dir_all(home.keys()).unwrap();
+        std::fs::write(hub.device_key(home), key.to_string()).unwrap();
+        std::fs::write(hub.bearer(home), bearer.to_string()).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_routings_rental_is_sized_for_the_tools_it_may_choose() {
+        use axum::{Json, Router, routing::{get, post}};
+
+        let (quoted, mut quotes) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+        let hub = Router::new()
+            .route("/v1/rental-skus", get(|| async { Json(serde_json::json!([])) }))
+            .route("/v1/rental-placements", post(|Json(ask): Json<serde_json::Value>| async move {
+                let (name, vram, disk) = match ask["function"].as_str() { Some("ask") => ("rtx-4090", 24, 60), _ => ("rtx-pro-6000", 96, 400) };
+                Json(serde_json::json!({"machines": [
+                    {"name": name, "accelerator_model": name, "vram_gb": vram, "accelerator_count": 1, "container_disk_gb": disk},
+                ]}))
+            }))
+            .route("/v1/rental-quotes", post(move |Json(ask): Json<serde_json::Value>| async move {
+                quoted.send(ask).unwrap();
+                Json(serde_json::json!({"price_usd_micros_per_hour": 1, "container_disk_gb": 400, "expected_price": {}}))
+            }));
+        let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = api::config::Origin::parse(&format!("http://{}", listen.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listen, hub).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let (api, _, id) = film_at(dir.path(), origin).await;
+        let ask = serde_json::from_value::<RunRequest>(serde_json::json!({
+            "target": "auto", "project": id, "input": {"prompt": "a cat"}, "on": ["new"], "agreed": {"usd_micros_per_hour": 5_000_000},
+        })).unwrap();
+        super::request(&api, "size", ask).await.unwrap();
+        let store = crate::store::RunStore::Project(api.projects.store(&api, &id).await.unwrap());
+        let (row, _) = store.recorded(&super::auto_route_run_key("size")).unwrap().expect("no routing run");
+        api.machines.rent_for(&row, None);
+        let ordered = tokio::time::timeout(std::time::Duration::from_secs(30), quotes.recv()).await.expect("no card was quoted").unwrap();
+        assert_eq!((ordered["sku"].as_str(), ordered["container_disk_gb"].as_i64()), (Some("rtx-pro-6000"), Some(400)), "{ordered}");
+        server.abort();
+    }
+
+    /// A key is one job's: another job sent under it is refused, and the first still does its last step.
+    #[tokio::test]
+    async fn a_job_refused_for_its_key_leaves_the_first_jobs_last_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = platform::paths::Home::under(dir.path());
+        home.open().unwrap();
+        let hub = api::config::Origin::parse("http://127.0.0.1:9").unwrap();
+        signed_in(&home, &hub);
+        let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
+        let cfg = api::config::Config { hub_url: hub, ..Default::default() };
+        let machines = crate::machines::Machines::start_with_resume(calcifer.clone(), home, dir.path(), &cfg, false);
+        let api = crate::api::Api::new(calcifer.clone(), machines, "job-key-test");
+        let store = calcifer.maintenance_store();
+        calcifer.plan(None, "job", &crate::hub::after::After::Told).unwrap();
+        let kept = store.after_step("job").unwrap();
+        store.submit("job", "first", recorded_run("job", None, "a download", dir.path())).unwrap();
+
+        let ask = RunRequest {
+            target: api::calcifer::hub::job::MODEL_UPLOAD.into(),
+            input: serde_json::json!({"source": "hf://someone/model", "destination": "someone/model", "lane": "bf16"}).as_object().cloned(),
+            ..Default::default()
+        };
+        assert_eq!(super::request(&api, "job", ask).await.unwrap_err().code, "idempotency_conflict");
+        assert!(kept.is_some());
+        assert_eq!(store.after_step("job").unwrap(), kept);
     }
 
     #[tokio::test]
