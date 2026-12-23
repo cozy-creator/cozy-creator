@@ -53,15 +53,16 @@ export function VideoTransport({ name, view }: { name: string; view: NodeRecord 
     return () => playback.full.set(false)
   }, [playback, full])
   const track = full && <Segments name={name} view={view} inFrame />
-  const remember = async () => {
+  const remember = () => {
     const project = store.projectId
     if (!project || !store.active || store.focusedName.get() !== name) return
     const take = shown?.number === undefined ? "preview" : `take${shown.number}`
     try {
-      const { png, frame } = await playback.capture()
-      if (!store.active || store.projectId !== project) return
-      const file = new File([png], `${name}_${take}_${frame == null ? "view" : "f" + frame}.png`, { type: "image/png" })
-      store.ports.placeFiles([file], saved => {
+      const { png, frame, aspect } = playback.capture()
+      const filename = `${name}_${take}_${frame == null ? "view" : "f" + frame}.png`
+      const ready = png.then(blob => new File([blob], filename, { type: "image/png" }))
+      store.ports.placeFiles({ name: filename, aspect, ready }, saved => {
+        if (!store.active || store.projectId !== project) return
         const sha256 = store.get(saved)?.asset?.sha256
         say(`Remembered <${saved}>`, undefined, { project, picture: sha256 ? { project, sha256 } : undefined })
       }, name)

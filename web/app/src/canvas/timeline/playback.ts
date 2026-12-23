@@ -82,7 +82,7 @@ export class VideoPlayback implements Playback {
 
   /** Freeze the pixels now. A seek, pause or change of take during PNG encoding
    * must not change which view gets saved. Never include the player controls. */
-  async capture(): Promise<{ png: Blob; frame: number | null }> {
+  capture(): { png: Promise<Blob>; frame: number | null; aspect: number } {
     const video = this.video
     if (!video || video.readyState < 2 || video.seeking || !video.videoWidth || !video.videoHeight) {
       throw new Error("Wait for the video frame to appear.")
@@ -101,10 +101,10 @@ export class VideoPlayback implements Playback {
     } finally {
       picture?.close()
     }
-    const png = await new Promise<Blob>((resolve, reject) => {
+    const png = new Promise<Blob>((resolve, reject) => {
       still.toBlob(blob => blob ? resolve(blob) : reject(new Error("Could not encode the video frame.")), "image/png")
     })
-    return { png, frame }
+    return { png, frame, aspect: still.width / still.height }
   }
 
   seek(frame: number) {
