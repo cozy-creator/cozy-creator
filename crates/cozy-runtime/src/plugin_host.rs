@@ -1230,7 +1230,8 @@ pub(crate) fn model_error_to_strassen(err: ModelError) -> Error {
 fn map_plugin_image_format(fmt: PluginImageFormat) -> RuntimeImageFormat {
     match fmt {
         PluginImageFormat::Png => RuntimeImageFormat::Png,
-        PluginImageFormat::Webp | PluginImageFormat::Jpeg => RuntimeImageFormat::Webp,
+        PluginImageFormat::Webp => RuntimeImageFormat::Webp,
+        PluginImageFormat::Jpeg => RuntimeImageFormat::Jpeg,
     }
 }
 
@@ -2476,10 +2477,7 @@ fn convert_entrypoint_output(
     if !emitted_images.is_empty() {
         if meta.single_image_result && emitted_images.len() == 1 {
             let img = emitted_images.into_iter().next().unwrap();
-            let media_type = match img.artifact.format {
-                PluginImageFormat::Png => "image/png",
-                PluginImageFormat::Webp | PluginImageFormat::Jpeg => "image/webp",
-            };
+            let media_type = img.artifact.format.media_type();
             // Preserve the same resolved inputs as the image collection path.
             // In particular a seed of zero is a valid requested seed.
             let mut extra_doc_fields = meta.extra_doc_fields;
@@ -2508,10 +2506,7 @@ fn convert_entrypoint_output(
         if meta.image_collection_result {
             let media_type = emitted_images
                 .first()
-                .map(|i| match i.artifact.format {
-                    PluginImageFormat::Png => "image/png",
-                    PluginImageFormat::Webp | PluginImageFormat::Jpeg => "image/webp",
-                })
+                .map(|i| i.artifact.format.media_type())
                 .unwrap_or("image/png");
             let mut per_meta = meta.per_image_meta.into_iter();
             let images = emitted_images
@@ -3051,5 +3046,92 @@ mod tests {
             &qwen_meta,
         )
         .expect("declared edit_frame on qwen-image-2 must pass");
+    }
+
+    #[test]
+    fn plugin_image_format_preserves_png_jpeg_and_webp_media_types() {
+        let cases = [
+            (PluginImageFormat::Png, RuntimeImageFormat::Png, "image/png"),
+            (PluginImageFormat::Jpeg, RuntimeImageFormat::Jpeg, "image/jpeg"),
+            (PluginImageFormat::Webp, RuntimeImageFormat::Webp, "image/webp"),
+        ];
+
+        for (plugin_fmt, expected_runtime_fmt, expected_mime) in cases {
+            let mapped = map_plugin_image_format(plugin_fmt);
+            assert_eq!(mapped, expected_runtime_fmt);
+            assert_eq!(mapped.media_type(), expected_mime);
+
+            let make_image = || EmittedImage {
+                artifact: cozy_plugin_spec::ImageArtifact {
+                    id: "image-0".into(),
+                    format: plugin_fmt,
+                    width: 64,
+                    height: 64,
+                    seed: Some(7),
+                    prompt: Some("fox".into()),
+                    byte_len: 4,
+                    sha256: None,
+                },
+                bytes: vec![1, 2, 3, 4],
+            };
+
+            let single = convert_entrypoint_output(
+                Value::Null,
+                vec![make_image()],
+                vec![],
+                vec![],
+                strassen_model::RunArtifactMeta {
+                    single_image_result: true,
+                    ..Default::default()
+                },
+                0,
+                false,
+            )
+            .expect("single image output");
+            match single {
+                AppOutputs::SingleImage { media_type, .. } => {
+                    assert_eq!(media_type, expected_mime);
+                }
+                other => panic!("expected SingleImage, got {other:?}"),
+            }
+
+            let collection = convert_entrypoint_output(
+                Value::Null,
+                vec![make_image()],
+                vec![],
+                vec![],
+                strassen_model::RunArtifactMeta {
+                    image_collection_result: true,
+                    ..Default::default()
+                },
+                0,
+                false,
+            )
+            .expect("image collection output");
+            match collection {
+                AppOutputs::ImageCollection { media_type, .. } => {
+                    assert_eq!(media_type, expected_mime);
+                }
+                other => panic!("expected ImageCollection, got {other:?}"),
+            }
+
+            let generated = convert_entrypoint_output(
+                Value::Null,
+                vec![make_image()],
+                vec![],
+                vec![],
+                strassen_model::RunArtifactMeta::default(),
+                0,
+                false,
+            )
+            .expect("generated images output");
+            match generated {
+                AppOutputs::GeneratedImages { format, .. } => {
+                    assert_eq!(format, expected_runtime_fmt);
+                    assert_eq!(format.media_type(), expected_mime);
+                }
+                other => panic!("expected GeneratedImages, got {other:?}"),
+            }
+        }
     }
 }

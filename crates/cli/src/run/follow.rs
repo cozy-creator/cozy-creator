@@ -6,7 +6,7 @@
 //! `cozy run ls`) stops following and never cancels: the run is Calcifer's, and `cozy run
 //! watch` reattaches.
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fmt::Write as _,
     io::{self, Write as _},
     process::ExitCode,
@@ -279,6 +279,7 @@ async fn watch(
     let address = RunAddress::of(&run);
     let mut events = calcifer.events_until_landed(&address, 0);
     let mut view = View::new(ctx, &run);
+    let mut text_deltas = TextDeltaCursor::default();
     let mut stdout = output::StdoutState::Open;
     let mut interrupt = std::pin::pin!(stop);
     let mut terminal = None;
@@ -314,6 +315,13 @@ async fn watch(
                     event = &mut reading => break event,
                 }
             }
+        };
+        let event = match event {
+            Some(Ok(event)) => match text_deltas.filter(event) {
+                Some(event) => Some(Ok(event)),
+                None => continue,
+            },
+            other => other,
         };
         if let Some(Ok(event)) = &event {
             absorb(&mut latest, event);
@@ -719,6 +727,86 @@ fn item_name(item: &OutputItem) -> String {
     }
 }
 
+/// Deduplicates and trims overlapping streamed `output_text.delta` frames by
+/// `(output_index, part_index, item_id, byte_offset)` so reconnecting mid-stream or following an
+/// older Calcifer daemon never duplicates committed UTF-8 bytes.
+#[derive(Default)]
+struct TextDeltaCursor {
+    emitted: HashMap<(u32, u32, String), usize>,
+}
+
+impl TextDeltaCursor {
+    fn advance<'a>(
+        &mut self,
+        output_index: u32,
+        part_index: Option<u32>,
+        item_id: &str,
+        delta: &'a str,
+        byte_offset: Option<u64>,
+    ) -> Option<(&'a str, Option<u64>)> {
+        if delta.is_empty() {
+            return None;
+        }
+        let key = (output_index, part_index.unwrap_or(0), item_id.to_owned());
+        let said = self.emitted.get(&key).copied().unwrap_or(0);
+        let Some(raw_off) = byte_offset else {
+            self.emitted.insert(key, said.saturating_add(delta.len()));
+            return Some((delta, None));
+        };
+        let Ok(off) = usize::try_from(raw_off) else {
+            return Some((delta, byte_offset));
+        };
+        let end = off.saturating_add(delta.len());
+        if end <= said {
+            return None;
+        }
+        if off < said {
+            let skip = said - off;
+            if !delta.is_char_boundary(skip) {
+                return None;
+            }
+            let slice = &delta[skip..];
+            if slice.is_empty() {
+                return None;
+            }
+            self.emitted.insert(key, said.saturating_add(slice.len()));
+            return Some((slice, Some(said as u64)));
+        }
+        self.emitted.insert(key, end);
+        Some((delta, byte_offset))
+    }
+
+    fn filter(&mut self, event: Event) -> Option<Event> {
+        let Event::OutputTextDelta {
+            output_index,
+            item_id,
+            mut delta,
+            part_index,
+            sequence,
+            byte_offset,
+        } = event
+        else {
+            return Some(event);
+        };
+        let (skip, adjusted_offset) = {
+            let (slice, adjusted_offset) =
+                self.advance(output_index, part_index, &item_id, &delta, byte_offset)?;
+            (delta.len() - slice.len(), adjusted_offset)
+        };
+        if skip > 0 {
+            delta.drain(..skip);
+        }
+        Some(Event::OutputTextDelta {
+            output_index,
+            item_id,
+            delta,
+            part_index,
+            sequence,
+            byte_offset: adjusted_offset,
+        })
+    }
+}
+
 /// The live view: one line redrawn in place on a terminal; sparse appended lines elsewhere.
 struct View {
     bar: Option<crate::progress::Line>,
@@ -749,6 +837,7 @@ struct View {
     /// and no status line crosses them; `written` once its line was ended.
     writing: Option<String>,
     written: bool,
+    text_deltas: TextDeltaCursor,
     stdout: output::StdoutState,
 }
 
@@ -781,6 +870,7 @@ impl View {
             stalled: None,
             writing: None,
             written: false,
+            text_deltas: TextDeltaCursor::default(),
             stdout: output::StdoutState::Open,
         };
         view.lifecycle(run);
@@ -853,7 +943,14 @@ impl View {
                 let _ = write!(line, ": {} in {}", call.status, output::span(((took + 500) / 1000) as i64));
                 self.line(&line);
             }
-            Event::OutputTextDelta { item_id, delta, .. } => self.words(item_id, delta)?,
+            Event::OutputTextDelta {
+                output_index,
+                item_id,
+                delta,
+                part_index,
+                byte_offset,
+                ..
+            } => self.words_at(*output_index, *part_index, item_id, delta, *byte_offset)?,
             _ => {}
         }
         Ok(())
@@ -1029,8 +1126,40 @@ impl View {
     }
 
     /// Words an output made (xs-209), on stdout as they come: the first output that says any, which ends the status line.
-    fn words(&mut self, item: &str, delta: &str) -> Result<(), Error> {
-        self.words_to(item, delta, &mut anstream::stdout().lock())
+    fn words_at(
+        &mut self,
+        output_index: u32,
+        part_index: Option<u32>,
+        item: &str,
+        delta: &str,
+        byte_offset: Option<u64>,
+    ) -> Result<(), Error> {
+        self.words_at_to(
+            output_index,
+            part_index,
+            item,
+            delta,
+            byte_offset,
+            &mut anstream::stdout().lock(),
+        )
+    }
+
+    fn words_at_to(
+        &mut self,
+        output_index: u32,
+        part_index: Option<u32>,
+        item: &str,
+        delta: &str,
+        byte_offset: Option<u64>,
+        out: &mut impl io::Write,
+    ) -> Result<(), Error> {
+        let Some((slice, _)) = self
+            .text_deltas
+            .advance(output_index, part_index, item, delta, byte_offset)
+        else {
+            return Ok(());
+        };
+        self.words_to(item, slice, out)
     }
 
     fn words_to(&mut self, item: &str, delta: &str, out: &mut impl io::Write) -> Result<(), Error> {
@@ -1279,5 +1408,58 @@ mod tests {
             let mut full_record = &mut [][..];
             assert!(output::stdout_result(write_record(&ctx, &completed, None, &mut full_record).and_then(|()| full_record.flush())).is_err());
         }
+    }
+
+    #[test]
+    fn text_delta_cursor_and_view_dedup_overlapping_utf8_offsets() {
+        let ev = |delta: &str, part: u32, seq: u64, off: u64| Event::OutputTextDelta {
+            output_index: 0,
+            item_id: "text".into(),
+            delta: delta.into(),
+            part_index: Some(part),
+            sequence: Some(seq),
+            byte_offset: Some(off),
+        };
+        let prefix = format!("{}🌍###", "a".repeat(348));
+        assert_eq!(prefix.len(), 355);
+        let full_replayed = format!("{prefix}🚀🎉! ok");
+        let events = [
+            ev(&prefix, 0, 0, 0),
+            ev("###", 0, 65, 352),
+            ev("🚀", 0, 66, 355),
+            ev("🚀🎉!", 0, 67, 355),
+            ev("🚀🎉!", 0, 68, 357),
+            ev(&full_replayed, 0, 0, 0),
+            ev("part-1", 1, 0, 0),
+        ];
+
+        let mut cursor = TextDeltaCursor::default();
+        let (mut emitted, mut part1) = (Vec::new(), Vec::new());
+        for event in events.clone() {
+            if let Some(Event::OutputTextDelta { delta, part_index, byte_offset, .. }) = cursor.filter(event) {
+                if part_index == Some(1) { part1.push((byte_offset, delta)); } else { emitted.push((byte_offset, delta)); }
+            }
+        }
+        let mut expected_off = 0u64;
+        let mut reconstructed = String::new();
+        for (off, chunk) in &emitted {
+            assert_eq!(*off, Some(expected_off), "non-contiguous offset in {emitted:?}");
+            expected_off += chunk.len() as u64;
+            reconstructed.push_str(chunk);
+        }
+        assert_eq!(reconstructed, full_replayed);
+        assert_eq!(emitted.len(), 4);
+        assert_eq!(part1, vec![(Some(0), "part-1".to_owned())]);
+
+        let ctx = test_ctx(false);
+        let run = run_with_status("in_progress");
+        let mut view = View::new(&ctx, &run);
+        let mut out = Vec::new();
+        for event in &events {
+            if let Event::OutputTextDelta { output_index, item_id, delta, part_index: Some(0), byte_offset, .. } = event {
+                view.words_at_to(*output_index, Some(0), item_id, delta, *byte_offset, &mut out).unwrap();
+            }
+        }
+        assert_eq!(String::from_utf8(out).unwrap(), full_replayed);
     }
 }
