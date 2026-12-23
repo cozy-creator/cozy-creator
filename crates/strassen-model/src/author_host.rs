@@ -141,7 +141,7 @@ pub(crate) fn fit_resize_rgb8_lanczos(
 }
 
 /// Stage declared images (with optional Lanczos3 max-edge resize) and videos (with real `ffprobe`
-/// source FPS + per-frame `frame_times`) into `artifacts`, returning the staged artifact IDs.
+/// source FPS + per-frame `frame_times`) into the caller-owned artifact store.
 pub(crate) fn stage_entrypoint_media_into_store(
     artifacts: &Arc<Mutex<ArtifactStore>>,
     images: &[StagedMediaRegistration],
@@ -149,8 +149,7 @@ pub(crate) fn stage_entrypoint_media_into_store(
     videos: &[StagedVideoRegistration],
     default_vision_fps: f64,
     cancel: &std::sync::atomic::AtomicBool,
-) -> Result<Vec<String>> {
-    let mut staged_ids = Vec::with_capacity(images.len() + videos.len());
+) -> Result<()> {
     for staged in images {
         let (host_img, raw_bytes) = if let Some(lim) = image_max_edge {
             let (width, height, rgb) = decode_image_file_rgb(&staged.path).map_err(|e| {
@@ -195,7 +194,6 @@ pub(crate) fn stage_entrypoint_media_into_store(
                 raw_bytes,
             )
             .map_err(map_author_error)?;
-        staged_ids.push(staged.artifact_id.clone());
     }
     for vid in videos {
         let source_fps = Mp4Reader::probe(&vid.path)
@@ -245,9 +243,8 @@ pub(crate) fn stage_entrypoint_media_into_store(
             .unwrap_or_else(|e| e.into_inner())
             .register_staged_video_with_id(&vid.artifact_id, &spec, host_frames, &frame_times, None)
             .map_err(map_author_error)?;
-        staged_ids.push(vid.artifact_id.clone());
     }
-    Ok(staged_ids)
+    Ok(())
 }
 
 /// Canonicalize & validate requested LLM LoRA adapters (e.g. `magic_prompt_lora`) against mounted
@@ -2031,7 +2028,7 @@ impl HostAuthorSession {
             .filter(|&f| f.is_finite() && f > 0.0)
             .unwrap_or(strassen_llm::qwen3_vl::DEFAULT_VIDEO_SAMPLE_FPS);
         let cancel_ref = ctx.cancellation();
-        let _ = stage_entrypoint_media_into_store(
+        stage_entrypoint_media_into_store(
             &self.artifacts,
             &hints.staged_media,
             hints.staged_image_max_edge,

@@ -1272,6 +1272,9 @@ pub trait RequestHost {
     fn set_lane_cancel_token(&mut self, _token: CancelToken) {}
     fn set_lane_authority_scope(&mut self, _scope: Option<String>) {}
     fn set_lane_request_id(&mut self, _request_id: Option<u64>) {}
+    /// Exchange the active namespace for all artifact lookups, including nested
+    /// encoder calls. The cooperative worker swaps it back after each poll.
+    fn swap_lane_artifacts(&mut self, other: &mut Arc<Mutex<ArtifactStore>>);
     fn swap_lane_text_delta_tx(
         &mut self,
         _tx: Option<std::sync::mpsc::Sender<TextDelta>>,
@@ -5117,6 +5120,10 @@ impl RequestHost for SessionRequestHost<'_> {
 
     fn set_lane_request_id(&mut self, request_id: Option<u64>) {
         self.request_id_override = request_id;
+    }
+
+    fn swap_lane_artifacts(&mut self, other: &mut Arc<Mutex<ArtifactStore>>) {
+        std::mem::swap(&mut self.artifacts, other);
     }
 
     fn swap_lane_text_delta_tx(
