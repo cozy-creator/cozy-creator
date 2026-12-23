@@ -11370,10 +11370,7 @@ impl LiveExecBackend {
                         && cuda.ops().has_cast_dtype()
                 }
                 "gemm_nvfp4" => cuda.ops().has_nvfp4(),
-                "cuda_backend::ggml_q8_0_linear"
-                | "cuda_backend::ggml_q4k_linear"
-                | "cuda_backend::ggml_q8_0_embedding"
-                | "cuda_backend::ggml_q4k_embedding" => cuda.ops().has_ggml(),
+                k if is_cuda_ggml_kernel(k) => cuda.ops().has_ggml(),
                 "cuda_backend::argmax" => cuda.has_nan_safe_argmax_f32(),
                 _ => {
                     let mixed_rms_norm = graph.node(*node_id).is_some_and(|n| {
@@ -11633,11 +11630,7 @@ impl LiveExecBackend {
                                 && let Ok(numel) = in_desc.numel()
                             {
                                 let rows = numel / (*in_features).max(1);
-                                if matches!(
-                                    kernel_id.as_str(),
-                                    "cuda_backend::ggml_q8_0_linear"
-                                        | "cuda_backend::ggml_q4k_linear"
-                                ) {
+                                if is_cuda_ggml_linear_kernel(kernel_id.as_str()) {
                                     if rows <= GGML_MMVQ_MAX_BATCH_SIZE {
                                         if rows == 1 && bias.is_none() {
                                             has_ggml_m1 = true;
@@ -12879,11 +12872,8 @@ impl LiveExecBackend {
         // only sibling `ggml_*_linear` ops (and non-overlapping `Reshape`/`Slice`/`BlockEnter`/
         // `BlockExit` between them) may preserve `cached_ggml_q8_1`; any other op (including
         // `gemm_int8_mma`/`gemm_fp8_tma`, which share `quant_act_scratch`) MUST invalidate it.
-        let is_ggml_linear = matches!(&node.op, OpKind::Linear { .. })
-            && matches!(
-                kernel_id,
-                "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q4k_linear"
-            );
+        let is_ggml_linear =
+            matches!(&node.op, OpKind::Linear { .. }) && is_cuda_ggml_linear_kernel(kernel_id);
         if !is_ggml_linear {
             let preserve_ggml_q8_1 = matches!(
                 &node.op,
@@ -13346,10 +13336,7 @@ impl LiveExecBackend {
                     Some(b) => Some(resolve_cuda_weight_ptr(state, b, weight_slot)?),
                     None => None,
                 };
-                if matches!(
-                    kernel_id,
-                    "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q4k_linear"
-                ) {
+                if is_cuda_ggml_linear_kernel(kernel_id) {
                     let x_val = input_slices[0].0;
                     let out_val = output_slices[0].0;
                     let ws = workspace_slice
@@ -22024,6 +22011,39 @@ struct GgmlLinearWsLayout {
     total_bytes: u64,
     j_best: i32,
     use_mmvq: bool,
+}
+
+#[cfg(feature = "cuda")]
+fn is_cuda_ggml_linear_kernel(kernel_id: &str) -> bool {
+    matches!(
+        kernel_id,
+        "cuda_backend::ggml_q8_0_linear"
+            | "cuda_backend::ggml_q5_0_linear"
+            | "cuda_backend::ggml_q5_1_linear"
+            | "cuda_backend::ggml_q4k_linear"
+            | "cuda_backend::ggml_q5k_linear"
+            | "cuda_backend::ggml_q6k_linear"
+    )
+}
+
+#[cfg(feature = "cuda")]
+fn is_cuda_ggml_kernel(kernel_id: &str) -> bool {
+    is_cuda_ggml_linear_kernel(kernel_id)
+        || matches!(
+            kernel_id,
+            "cuda_backend::ggml_q8_0_embedding"
+                | "cuda_backend::ggml_q5_0_embedding"
+                | "cuda_backend::ggml_q5_1_embedding"
+                | "cuda_backend::ggml_q4k_embedding"
+                | "cuda_backend::ggml_q5k_embedding"
+                | "cuda_backend::ggml_q6k_embedding"
+                | "cuda_backend::ggml_q8_0_moe"
+                | "cuda_backend::ggml_q5_0_moe"
+                | "cuda_backend::ggml_q5_1_moe"
+                | "cuda_backend::ggml_q4k_moe"
+                | "cuda_backend::ggml_q5k_moe"
+                | "cuda_backend::ggml_q6k_moe"
+        )
 }
 
 #[cfg(feature = "cuda")]
