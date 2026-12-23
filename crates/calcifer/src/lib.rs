@@ -12,6 +12,7 @@
 mod access;
 mod maintenance_source;
 mod api;
+mod api_keys;
 mod artifacts;
 mod coming;
 mod compute_machine;

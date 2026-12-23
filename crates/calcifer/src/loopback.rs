@@ -101,11 +101,13 @@ static LOOKUPS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 /// and answer `localhost` (browsers try ::1 first). Where ::1 can't be had, only `127.0.0.1` names Calcifer.
 pub(crate) static LOCALHOST: AtomicBool = AtomicBool::new(false);
 
-/// What sent a `/v1` request: Calcifer's own page, or a program with the lock record's bearer (this computer's cozy).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What sent a `/v1` request: Calcifer's own page, a program with the lock record's bearer (this computer's cozy), or an app with one of
+/// the owner's API keys (`api_keys.rs`) and the project its runs go in.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Client {
     Page,
     Native,
+    App { project: String },
 }
 
 /// The account Calcifer runs as, read once.
@@ -228,18 +230,25 @@ fn browser(method: &Method, path: &str, headers: &HeaderMap) -> Option<Option<Cl
     }
 }
 
-/// `/v1`'s rule: Calcifer's account, then its own page or this computer's cozy with the bearer.
-pub(crate) async fn admitted(api: &Api, peer: &Peer, method: &Method, path: &str, headers: &HeaderMap) -> Result<Client, Refusal> {
+/// `/v1`'s rule: Calcifer's account, then its own page, this computer's cozy with the bearer or, on OpenAI's routes (`openai`) alone, an
+/// app with an API key.
+pub(crate) async fn admitted(api: &Api, peer: &Peer, method: &Method, path: &str, headers: &HeaderMap, openai: bool) -> Result<Client, Refusal> {
     own_user(peer).await?;
     let (code, said) = match (browser(method, path, headers), bearer(headers)) {
         (Some(None), _) => ("not_own_page", "Calcifer's API answers its own page only: not another site, another port, an extension, or a URL opened directly"),
+        (_, Some(token)) if openai && !api.admits(token) => match crate::api_keys::project(api.machines.hubs.home(), token) {
+            Some(project) => return Ok(Client::App { project }),
+            None => ("unauthenticated", "this isn't one of Cozy's API keys, or it was revoked: `cozy api-key new <name>` makes one"),
+        },
         (_, Some(token)) if !api.admits(token) => ("unauthenticated", "this isn't the bearer in Calcifer's lock record"),
         (Some(Some(client)), _) => return Ok(client),
         (None, Some(_)) => return Ok(Client::Native),
+        (None, None) if openai => ("unauthenticated", "this needs one of Cozy's API keys, sent as `Authorization: Bearer <key>`: `cozy api-key new <name>` makes one"),
         (None, None) => ("unauthenticated", "Calcifer answers its own page, and this computer's cozy with the bearer in its lock record"),
     };
     let kind = if code == "unauthenticated" { Kind::Credential } else { Kind::Forbidden };
-    Err(Refusal(Error::new(kind, code, said).next("cozy open")))
+    let next = if openai && code == "unauthenticated" { "cozy api-key new <name>" } else { "cozy open" };
+    Err(Refusal(Error::new(kind, code, said).next(next)))
 }
 
 #[cfg(test)]

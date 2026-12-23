@@ -10,6 +10,7 @@ use api::{
 };
 
 mod account;
+mod api_key;
 mod calcifer_client;
 mod compare;
 mod completion;
@@ -115,6 +116,8 @@ enum Command {
     Prefetch(prefetch::Args),
     /// Show or change the current project's key: its runs are KEY-N.
     Key(project::KeyArgs),
+    /// Let other apps on this computer use your models through OpenAI's Responses API.
+    ApiKey(api_key::Args),
     /// Encrypt, lock or recover the current project.
     Vault(project::vault::Args),
     /// Local, rented and added machines.
@@ -339,6 +342,7 @@ async fn dispatch(ctx: &Context, command: Command) -> Result<ExitCode, Error> {
         Command::Plan(args) => plan::exec(ctx, args).await,
         Command::Prefetch(args) => prefetch::exec(ctx, args).await,
         Command::Key(args) => project::key(ctx, args).await,
+        Command::ApiKey(args) => api_key::exec(ctx, args).await,
         Command::Vault(args) => project::vault::exec(ctx, args).await,
         Command::Unlock(args) => project::vault::unlock_cmd(ctx, args).await,
         Command::Lock(args) => project::vault::lock_cmd(ctx, args).await,

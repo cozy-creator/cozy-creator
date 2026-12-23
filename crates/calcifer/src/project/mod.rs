@@ -753,7 +753,7 @@ fn as_named(entry: crate::state::KnownProject) -> crate::state::KnownProject {
 const LOCKED: &str = "locked-";
 
 /// The project the index knows by `text`, its id, public code or its name (in any case). A locked one by its keybag's (`as_named`).
-fn known(api: &Api, text: &str) -> Result<crate::state::KnownProject, Error> {
+pub(crate) fn known(api: &Api, text: &str) -> Result<crate::state::KnownProject, Error> {
     let mut indexed: Vec<_> = indexed(api)?.into_iter().map(as_named).collect();
     if let Some(at) = indexed.iter().position(|entry| entry.id == text) {
         return Ok(indexed.swap_remove(at));

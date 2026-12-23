@@ -2976,6 +2976,42 @@ impl fmt::Debug for Holder {
 /// the last start failed; a successful start deletes it.
 pub const REFUSED: &str = "refused.json";
 
+/// One of the owner's API keys (cl-1464), which an app brings to `/v1/openai`: never the key itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiKey {
+    pub name: String,
+    /// The id of the project its runs go in when a request names none.
+    pub project: String,
+    /// That project's name now. None: it isn't on this computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
+    pub created_at_ms: i64,
+}
+
+/// `GET /v1/api-keys`: every one, newest first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiKeyList {
+    pub api_keys: Vec<ApiKey>,
+}
+
+/// `POST /v1/api-keys`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewApiKey {
+    pub name: String,
+    /// The project its runs go in: its id, code or name.
+    pub project: String,
+}
+
+/// What `POST /v1/api-keys` answers. `key` is said here alone.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct CreatedApiKey {
+    #[serde(flatten)]
+    pub api_key: ApiKey,
+    pub key: String,
+    /// What an app takes as OpenAI's base URL.
+    pub base_url: String,
+}
+
 /// What a serving Calcifer publishes beside its lock (`calcifer.lock.holder`, 0600, one JSON
 /// line): where its API listens and the bearer it wants, fresh at every start. Absent while the
 /// lock is held: Calcifer is still opening its store.

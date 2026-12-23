@@ -1,8 +1,8 @@
 //! Calcifer's loopback API (`docs/CALCIFER-API.md`): HTTP/1.1, JSON and SSE for the CLI and a
 //! browser. Every request passes the guard chain in order: a loopback peer, this listener's own `Host`
-//! and an `Origin`, if any, that matches it; then, on `/v1`, Calcifer's own OS account and its own page
-//! or the lock record's bearer (`loopback.rs`, no sessions); then the admission gate a stopping Calcifer
-//! closes. Refusals are `api::error::Envelope`s. No CORS header is ever sent.
+//! and an `Origin`, if any, that matches it; then, on `/v1`, Calcifer's own OS account and its own page,
+//! the lock record's bearer or, on `/v1/openai` alone, an API key (`loopback.rs`, no sessions); then the
+//! admission gate a stopping Calcifer closes. Refusals are `api::error::Envelope`s. No CORS header is ever sent.
 use std::{
     collections::{HashMap, VecDeque},
     convert::Infallible,
@@ -277,13 +277,13 @@ impl Api {
 
     /// The bearer, compared by digest so the time taken says nothing about the token.
     pub(crate) fn admits(&self, presented: &str) -> bool {
-        let presented: [u8; 32] = Sha256::digest(presented).into();
-        presented
-            .iter()
-            .zip(&self.bearer)
-            .fold(0, |differ, (a, b)| differ | (a ^ b))
-            == 0
+        same(&Sha256::digest(presented), &self.bearer)
     }
+}
+
+/// Whether two digests are one, in a time that says nothing of where they differ.
+pub(crate) fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0, |differ, (a, b)| differ | (a ^ b)) == 0
 }
 
 pub(crate) fn router(api: Arc<Api>) -> Router {
@@ -318,6 +318,8 @@ pub(crate) fn router(api: Arc<Api>) -> Router {
         // OpenAI's API, under its own base (`/v1/openai`): its paths (`models`, `files`) are Cozy's own under `/v1` (xs-209).
         .route("/v1/openai/responses", post(crate::responses::create).layer(DefaultBodyLimit::max(crate::responses::MAX_BODY)))
         .route("/v1/openai/models", get(crate::responses::models))
+        .route("/v1/api-keys", get(crate::api_keys::list).post(crate::api_keys::create))
+        .route("/v1/api-keys/{name}", delete(crate::api_keys::revoke))
         .route("/v1/prompts/route", post(crate::prompts_route::route))
         .route("/v1/down", post(down))
         .route("/v1/status", get(status))
@@ -566,10 +568,13 @@ pub(crate) fn bearer(headers: &axum::http::HeaderMap) -> Option<&str> {
 pub(crate) type MutationLease = Arc<tokio::sync::OwnedRwLockReadGuard<bool>>;
 
 async fn admit(State(api): State<Arc<Api>>, ConnectInfo(peer): ConnectInfo<Peer>, mut request: Request, next: Next) -> Response {
-    // Calcifer's own account, then its own page or this computer's cozy (`loopback::admitted`).
+    // Calcifer's own account, then its own page, this computer's cozy or, on OpenAI's routes, an app (`loopback::admitted`).
     let began = std::time::Instant::now();
     let (method, path, headers) = (request.method(), request.uri().path(), request.headers());
-    let admitted = crate::loopback::admitted(&api, &peer, method, path, headers).await;
+    // By the route that answers, never the path as sent.
+    let route = request.extensions().get::<MatchedPath>().map_or("", MatchedPath::as_str);
+    let openai = route.strip_prefix(crate::responses::BASE).is_some_and(|rest| rest.starts_with('/'));
+    let admitted = crate::loopback::admitted(&api, &peer, method, path, headers, openai).await;
     if let Some(timing) = request.extensions().get::<crate::loopback::Timing>() {
         timing.admitted(began.elapsed());
     }

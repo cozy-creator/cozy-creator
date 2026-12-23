@@ -3,9 +3,10 @@
 //! A request is one ordinary run of the function `model` names, in the project `metadata.project` names: recorded, placed and followed
 //! as any run is, so `cozy run list` shows it. Its words come as its machine makes them (`Event::OutputTextDelta`); `stream: true` says
 //! each as a server-sent event as it comes, else the Response is answered once the run ends. A client that leaves a streamed response
-//! cancels its run. It is one more route under Calcifer's one access rule: a program brings the CLI's bearer as its API key.
+//! cancels its run. It is one more route under Calcifer's one access rule: a program brings one of the owner's API keys (`api_keys.rs`).
 //!
-//! The project is `metadata.project`, else the `OpenAI-Project` header (the SDKs' `project`), else that of the response it goes on from.
+//! The project is `metadata.project`, else the `OpenAI-Project` header (the SDKs' `project`), else that of the response it goes on from,
+//! else its key's.
 //! `model` is the function as `cozy run` names it, `[org/]pkg/fn[@release]`, and `:<checkpoint>` after it sets its model slot
 //! (`qwen3/write`, `qwen3/ask:huihui-ai/huihui-qwen3.5-0.8b-abliterated@0.1.0`). `input` is a string, one user message, or a whole
 //! conversation: messages of `input_text`, `input_image` and `input_video` parts (Cozy's, shaped as `input_image`, with `video_url`), and
@@ -23,7 +24,7 @@ use std::{collections::VecDeque, convert::Infallible, sync::Arc};
 
 use axum::{
     body::Bytes,
-    extract::{State, rejection::BytesRejection},
+    extract::{Extension, State, rejection::BytesRejection},
     http::HeaderMap,
     response::{IntoResponse as _, Response, sse::{self, KeepAlive, Sse}},
     Json,
@@ -38,7 +39,10 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::{broadcast, watch};
 
-use crate::{api::{Api, Refusal}, store::RunJournal};
+use crate::{api::{Api, Refusal}, loopback::Client, store::RunJournal};
+
+/// Where OpenAI's API is: an SDK's base URL, and all an API key opens.
+pub(crate) const BASE: &str = "/v1/openai";
 
 /// `GET /v1/openai/models` (xs-209): the tools that write words, as OpenAI's model list says them, each by the name `cozy run` and
 /// `POST /v1/openai/responses` take it (`qwen3/write`), so a program that lists models first finds them.
@@ -288,7 +292,12 @@ fn invalid(code: &str, message: impl Into<String>) -> Refusal {
 const PROJECT: &str = "openai-project";
 
 /// `POST /v1/openai/responses`.
-pub(crate) async fn create(State(api): State<Arc<Api>>, headers: HeaderMap, body: Result<Bytes, BytesRejection>) -> Result<Response, Refusal> {
+pub(crate) async fn create(
+    State(api): State<Arc<Api>>,
+    Extension(client): Extension<Client>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Response, Refusal> {
     let body = body?;
     let asked: Asked = serde_json::from_slice(&body).map_err(|e| invalid("invalid_request", format!("Cozy couldn't read this Responses request: {e}")))?;
     let unserved = [
@@ -304,10 +313,14 @@ pub(crate) async fn create(State(api): State<Arc<Api>>, headers: HeaderMap, body
     let in_body = asked.metadata.as_ref().and_then(|metadata| metadata.get("project")).and_then(Value::as_str).filter(said);
     let in_header = headers.get(PROJECT).and_then(|name| name.to_str().ok()).filter(said);
     let project = in_body.or(in_header).map(str::to_owned);
+    let its_key = match client {
+        Client::App { project } => Some(project),
+        Client::Page | Client::Native => None,
+    };
     let project = match (project, &asked.previous_response_id) {
         (Some(project), _) => project,
-        (None, Some(id)) => ran_in(&api, id)?,
-        (None, None) => return Err(invalid("project_required", "Name the project its run belongs to in the `OpenAI-Project` header (an SDK's `project`) or in `metadata.project`.")),
+        (None, Some(id)) => ran_in(&api, id).or_else(|e| its_key.ok_or(e))?,
+        (None, None) => its_key.ok_or_else(|| invalid("project_required", "Name the project its run belongs to in the `OpenAI-Project` header (an SDK's `project`) or in `metadata.project`."))?,
     };
     let answerer = api.clone();
     let asked = Arc::new(asked);

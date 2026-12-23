@@ -157,6 +157,11 @@ impl Home {
         self.root.join("keys")
     }
 
+    /// The owner's API keys by digest (`~/.cozy/keys/api-keys.json`, 0600).
+    pub fn api_keys(&self) -> PathBuf {
+        self.keys().join("api-keys.json")
+    }
+
     /// Per-rental SSH known_hosts directory (`~/.cozy/ssh`).
     pub fn ssh(&self) -> PathBuf {
         self.root.join("ssh")
