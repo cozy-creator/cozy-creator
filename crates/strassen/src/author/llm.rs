@@ -1812,7 +1812,9 @@ pub(crate) struct RecordedLmGraph {
 ///
 /// Tracks two cursors:
 /// - `consumed` (`C`): logical rows materialized into target KV/recurrent state.
-/// - `history` (`H`): canonical committed tokens (`H == C` or `H == C + 1` with one pending token).
+/// - `history` (`H`): canonical committed tokens. A valid materialization has `H == C`
+///   or `H == C + 1`. A failed in-place replay can leave committed history with
+///   no materialization (`C == 0`), requiring a verified prefix restore or fresh prefill.
 ///
 /// Intentionally NOT `Clone` — use [`Self::fork`] for copy-on-write branching or
 /// [`Self::snapshot`] for an immutable read-only [`KvView<'r>`].
@@ -1911,6 +1913,20 @@ impl<'r> Session<'r> {
     #[inline]
     pub fn draft_consumed(&self) -> usize {
         self.draft_consumed
+    }
+
+    // Warm CUDA replay writes recurrent state in place. On launch, copy or
+    // output failure we cannot know which layers advanced. Preserve the logical
+    // history for retry but expose no local prefix or snapshot until prefill.
+    fn invalidate_materialization(&mut self) {
+        self.consumed = 0;
+        self.pending_token = None;
+        self.kv_layers.clear();
+        self.conv_histories.clear();
+        self.gdn_states.clear();
+        self.draft_consumed = 0;
+        self.draft_kv_layers.clear();
+        self.last_target_carry = None;
     }
 
     /// Copy-on-write branch inheriting committed `C`, `H`, and any pending token without copying
@@ -6289,6 +6305,26 @@ fn decode_fast_argmax_bytes(bytes: &[u8], vocab_len: usize) -> AuthorResult<u32>
     Ok(id as u32)
 }
 
+fn decode_fast_result(
+    bytes: &[u8],
+    argmax: bool,
+    dtype: DType,
+    vocab_len: usize,
+) -> AuthorResult<FastDecodeResult> {
+    if argmax {
+        decode_fast_argmax_bytes(bytes, vocab_len).map(FastDecodeResult::ArgmaxToken)
+    } else {
+        let logits = dtype_bytes_to_f32(bytes, dtype)?;
+        if logits.len() != vocab_len {
+            return Err(AuthorError::InvalidShape {
+                op: "try_run_lm_decode_fast".into(),
+                detail: format!("expected {vocab_len} logits, got {}", logits.len()),
+            });
+        }
+        Ok(FastDecodeResult::Logits(logits))
+    }
+}
+
 /// Capture-safe, zero-per-token-alloc, zero-full-KV-copy single-token CUDA Graph decode step!
 ///
 /// Eligible on CUDA for both pure-KV (`Qwen3`, `Qwen3-VL`) and hybrid KV + GDN/conv-history
@@ -6349,22 +6385,34 @@ where
             &vq_bytes,
             &kv_len_bytes,
         ];
-        if let Some(out_bytes) = host.try_replay_warm_decode_graph(
-            cache.fingerprint,
-            &host_inputs,
-            &cache.kv_handles,
-            &cache.recurrent_in_handles,
-            &cache.recurrent_out_handles,
-        )? {
-            host.record_llm_stat(LlmStatEvent::GraphReused);
-            host.record_llm_stat(LlmStatEvent::InPlaceKvWrite);
-            return if cache.argmax {
-                let tok = decode_fast_argmax_bytes(&out_bytes, cache.logits_vocab_len)?;
-                Ok(Some(FastDecodeResult::ArgmaxToken(tok)))
-            } else {
-                let logits_f32 = dtype_bytes_to_f32(&out_bytes, cache.logits_dtype)?;
-                Ok(Some(FastDecodeResult::Logits(logits_f32)))
-            };
+        let replay = host
+            .try_replay_warm_decode_graph(
+                cache.fingerprint,
+                &host_inputs,
+                &cache.kv_handles,
+                &cache.recurrent_in_handles,
+                &cache.recurrent_out_handles,
+            )
+            .and_then(|bytes| {
+                bytes
+                    .map(|raw| decode_fast_result(
+                        &raw, cache.argmax, cache.logits_dtype, cache.logits_vocab_len,
+                    ))
+                    .transpose()
+            });
+        match replay {
+            Ok(Some(result)) => {
+                host.record_llm_stat(LlmStatEvent::GraphReused);
+                host.record_llm_stat(LlmStatEvent::InPlaceKvWrite);
+                return Ok(Some(result));
+            }
+            Ok(None) => {} // No launch; use normal graph dispatch below.
+            Err(err) => {
+                *warm_cache = None;
+                session.invalidate_materialization();
+                host.reclaim_dropped_handles();
+                return Err(err);
+            }
         }
     }
 
@@ -6537,6 +6585,21 @@ where
             ),
         });
     }
+    // Mixed dispatch returned independent recurrent outputs. Validate the host
+    // result before taking ownership. Scatter wrote only the uncommitted tail
+    // of full, unaliased KV, which the next attempt will overwrite.
+    let logits_dt = recorded.logits_dtype.unwrap_or(DType::Bf16);
+    let result = match decode_fast_result(
+        &out_bytes, use_argmax, logits_dt, recorded.logits_vocab_len,
+    ) {
+        Ok(result) => result,
+        Err(err) => {
+            for rec in dev_outs {
+                host.release_handle(rec.0);
+            }
+            return Err(err);
+        }
+    };
     let mut recurrent_out_handles = Vec::with_capacity(expected_recurrent);
     let mut dev_iter = dev_outs.into_iter();
     for hspec in &recorded.history_specs {
@@ -6574,7 +6637,6 @@ where
             }
         }
     }
-    let logits_dt = recorded.logits_dtype.unwrap_or(DType::Bf16);
     if rec_resolved {
         *warm_cache = Some(WarmDecodeBindCache {
             fingerprint: recorded.graph.fingerprint,
@@ -6590,13 +6652,7 @@ where
         *warm_cache = None;
     }
     host.record_llm_stat(LlmStatEvent::InPlaceKvWrite);
-    if use_argmax {
-        let tok = decode_fast_argmax_bytes(&out_bytes, recorded.logits_vocab_len)?;
-        Ok(Some(FastDecodeResult::ArgmaxToken(tok)))
-    } else {
-        let logits_f32 = dtype_bytes_to_f32(&out_bytes, logits_dt)?;
-        Ok(Some(FastDecodeResult::Logits(logits_f32)))
-    }
+    Ok(Some(result))
 }
 
 struct LmStepOutput<'r> {
