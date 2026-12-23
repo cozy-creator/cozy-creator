@@ -12,6 +12,9 @@ clip() {
 clip black source.mp4 -f lavfi -i 'sine=frequency=440:duration=1' -c:a aac
 clip white take.mp4
 clip white shifted.mp4 -output_ts_offset 1
+clip white gamut.mp4 -color_primaries bt2020
+# A vertical mirror carries a display matrix with zero reported rotation (FFmpeg 6+).
+"${ff[@]}" -display_vflip -i take.mp4 -c copy flipped.mp4
 "${ff[@]}" -f lavfi -i "nullsrc=s=96x64,format=gray,geq=lum='if(lt(X,32),0,if(lt(X,64),128,255))'" \
     -frames:v 1 -threads 1 mask.png
 "${ff[@]}" -f lavfi -i "nullsrc=s=96x64,format=gray,geq=lum=0" -frames:v 1 -threads 1 empty.png
@@ -52,7 +55,9 @@ reject replace -o source.mp4
 cmp saved.mp4 source.mp4
 reject replace --end-frame 13 -o invalid.mp4
 reject replace --start-frame 2 --end-frame 6 --fade-frames 3 -o invalid.mp4
-reject composite --take shifted.mp4 --mask mask.png -o invalid.mp4
-test ! -e invalid.mp4
+for bad in shifted flipped gamut; do
+    reject composite --take "$bad.mp4" --mask mask.png -o invalid.mp4
+    test ! -e invalid.mp4
+done
 test -z "$(find . -name '.cozy_media_*' -print)"
 echo "PASS: mask intensity, frame range, fade, preview, moving mask, source audio, no-op and refusals"

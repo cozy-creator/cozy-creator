@@ -56,6 +56,7 @@ struct Stream {
     color_range: Option<String>,
     color_space: Option<String>,
     color_transfer: Option<String>,
+    color_primaries: Option<String>,
     avg_frame_rate: Option<String>,
     pix_fmt: Option<String>,
     #[serde(default)]
@@ -63,7 +64,7 @@ struct Stream {
 }
 #[derive(Deserialize)]
 struct SideData {
-    rotation: Option<i32>,
+    side_data_type: String,
 }
 #[derive(Deserialize)]
 struct Frame {
@@ -123,7 +124,7 @@ fn probe(path: &Path, mask: bool, cancel: &AtomicBool) -> Result<Shot> {
     let mut cmd = Command::new("ffprobe");
     const FIELDS: &str = concat!(
         "stream=codec_type,codec_name,width,height,pix_fmt,color_space,color_transfer,",
-        "color_range,sample_aspect_ratio,avg_frame_rate:stream_side_data=rotation:",
+        "color_range,color_primaries,sample_aspect_ratio,avg_frame_rate:stream_side_data=side_data_type:",
         "frame=media_type,width,height,best_effort_timestamp_time"
     );
     cmd.args([
@@ -172,10 +173,11 @@ fn probe(path: &Path, mask: bool, cancel: &AtomicBool) -> Result<Shot> {
             .sample_aspect_ratio
             .as_deref()
             .is_some_and(|r| r != "1:1")
+        // A vertical flip can have zero rotation. Reject the transform itself.
         || video
             .side_data_list
             .iter()
-            .any(|s| s.rotation.unwrap_or(0) != 0)
+            .any(|s| s.side_data_type == "Display Matrix")
     {
         return Err(MediaError::Geometry(
             "use upright, square-pixel media with even dimensions up to 4096 per axis".into(),
@@ -205,6 +207,10 @@ fn probe(path: &Path, mask: bool, cancel: &AtomicBool) -> Result<Shot> {
         }
     } else if video.codec_name != "h264"
         || !matches!(video.pix_fmt.as_deref(), Some("yuv420p" | "yuvj420p"))
+        || video
+            .color_primaries
+            .as_deref()
+            .is_some_and(|s| s != "bt709")
         || video.color_space.as_deref().is_some_and(|s| s != "bt709")
         || video
             .color_transfer
