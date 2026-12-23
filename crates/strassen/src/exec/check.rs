@@ -44,6 +44,49 @@ use crate::exec::schedule_opt::{
 use crate::exec::ulysses::plan_graph_ulysses;
 use crate::v1::nn::ggml::{GGML_MMVQ_MAX_BATCH_SIZE, GgmlType};
 
+// Verify original logical shapes before row tiling can flatten two different
+// prefixes into the same tile. Direct CPU dispatch calls this rule too.
+pub(super) fn check_elementwise<'a>(
+    node_id: NodeId,
+    op: ElementwiseOp,
+    mut inputs: impl ExactSizeIterator<Item = Option<&'a TensorDesc>>,
+    mut outputs: impl ExactSizeIterator<Item = Option<&'a TensorDesc>>,
+) -> Result<(), CheckError> {
+    let expected = match op {
+        ElementwiseOp::Add
+        | ElementwiseOp::Sub
+        | ElementwiseOp::Mul
+        | ElementwiseOp::ScaleBy => 2,
+        _ => 1,
+    };
+    let fail = |detail: &str| CheckError::InvalidNodeBinding {
+        node_id,
+        detail: format!("elementwise {op:?} {detail}"),
+    };
+    if inputs.len() != expected || outputs.len() != 1 {
+        return Err(fail("has the wrong number of operands"));
+    }
+    let out = outputs.next().flatten().ok_or_else(|| fail("missing output"))?;
+    if matches!(op, ElementwiseOp::ScaleBy) {
+        let x = inputs.next().flatten().ok_or_else(|| fail("missing input"))?;
+        let s = inputs.next().flatten().ok_or_else(|| fail("missing input"))?;
+        if x.shape != out.shape || x.dtype != out.dtype {
+            return Err(fail("requires equal input and output shapes and dtypes"));
+        }
+        if s.numel().ok() != Some(1) || s.dtype != out.dtype {
+            return Err(fail("requires a 1-element scalar of matching dtype"));
+        }
+        return Ok(());
+    }
+    for input in inputs {
+        let desc = input.ok_or_else(|| fail("missing input"))?;
+        if desc.shape != out.shape || desc.dtype != out.dtype {
+            return Err(fail("requires equal input and output shapes and dtypes"));
+        }
+    }
+    Ok(())
+}
+
 /// Classification of an overlapping arena byte-range hazard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1237,6 +1280,14 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                         detail: "node does not exist in OpGraph".to_owned(),
                     }
                 })?;
+                if let OpKind::Elementwise(op) = node.op {
+                    check_elementwise(
+                        node.id,
+                        op,
+                        node.inputs.iter().map(|&id| graph.value_desc(id)),
+                        node.outputs.iter().map(|&id| graph.value_desc(id)),
+                    )?;
+                }
                 if matches!(node.op, OpKind::WeightH2D { .. }) {
                     return Err(CheckError::InvalidNodeBinding {
                         node_id: *node_id,

@@ -24336,43 +24336,40 @@ impl LiveExecBackend {
                 Ok(())
             }
             OpKind::Elementwise(ew) => {
+                let numel = super::executor::cpu_elementwise_len(
+                    node, *ew, input_descs, input_slices, output_descs, output_slices,
+                    self.cpu_arena.len(),
+                )?;
                 let in0_desc = input_descs[0];
                 let in0_off = input_slices[0].1.offset as usize;
                 let out_desc = output_descs[0];
                 let out_off = output_slices[0].1.offset as usize;
-                let numel = out_desc.numel().map_err(|e| ExecError::Backend {
-                    context: node.name.clone(),
-                    detail: e.to_string(),
-                })?;
                 for i in 0..numel {
                     let a = read_elem_f32(&self.cpu_arena, in0_off, i, in0_desc.dtype)?;
                     let v = match ew {
                         ElementwiseOp::Add => {
-                            let b_numel = input_descs[1].numel().unwrap_or(numel).max(1);
                             let b = read_elem_f32(
                                 &self.cpu_arena,
                                 input_slices[1].1.offset as usize,
-                                i % b_numel,
+                                i,
                                 input_descs[1].dtype,
                             )?;
                             a + b
                         }
                         ElementwiseOp::Sub => {
-                            let b_numel = input_descs[1].numel().unwrap_or(numel).max(1);
                             let b = read_elem_f32(
                                 &self.cpu_arena,
                                 input_slices[1].1.offset as usize,
-                                i % b_numel,
+                                i,
                                 input_descs[1].dtype,
                             )?;
                             a - b
                         }
                         ElementwiseOp::Mul => {
-                            let b_numel = input_descs[1].numel().unwrap_or(numel).max(1);
                             let b = read_elem_f32(
                                 &self.cpu_arena,
                                 input_slices[1].1.offset as usize,
-                                i % b_numel,
+                                i,
                                 input_descs[1].dtype,
                             )?;
                             a * b

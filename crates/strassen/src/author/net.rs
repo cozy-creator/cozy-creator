@@ -10,6 +10,9 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+mod broadcast_tests;
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -2581,17 +2584,21 @@ impl<'p> Net<'p> {
         Ok(self.wrap_val(outs[0]))
     }
 
-    /// Elementwise addition `a + b`.
+    /// Elementwise addition `a + b` requires matching shapes and dtypes.
+    /// There is no implicit broadcasting. Expand operands explicitly with [`Self::expand`]
+    /// or [`Self::concat`] so the planner sees the expansion.
     pub fn add(&self, a: Value<'p>, b: Value<'p>) -> AuthorResult<Value<'p>> {
         self.binary_ew("add", ElementwiseOp::Add, a, b)
     }
 
-    /// Elementwise subtraction `a - b`.
+    /// Elementwise subtraction `a - b` requires matching shapes and dtypes.
+    /// Expand rows explicitly as in [`Self::add`].
     pub fn subtract(&self, a: Value<'p>, b: Value<'p>) -> AuthorResult<Value<'p>> {
         self.binary_ew("sub", ElementwiseOp::Sub, a, b)
     }
 
-    /// Elementwise multiplication `a * b`.
+    /// Elementwise multiplication `a * b` requires matching shapes and dtypes.
+    /// Expand rows explicitly as in [`Self::add`]. For a constant use [`Self::scale`].
     pub fn mul(&self, a: Value<'p>, b: Value<'p>) -> AuthorResult<Value<'p>> {
         self.binary_ew("mul", ElementwiseOp::Mul, a, b)
     }
@@ -2606,7 +2613,7 @@ impl<'p> Net<'p> {
         self.unary_ew("gelu", ElementwiseOp::Gelu, x)
     }
 
-    /// Elementwise scalar scaling `x * factor` (structural constant literal).
+    /// Multiply each element by a structural constant literal without materializing a second tensor.
     pub fn scale(&self, x: Value<'p>, factor: f32) -> AuthorResult<Value<'p>> {
         self.unary_ew("scale", ElementwiseOp::Scale(CanonicalF32::new(factor)), x)
     }
@@ -5659,20 +5666,19 @@ impl<'p> Net<'p> {
         let a_desc = self.desc(a)?;
         let b_desc = self.desc(b)?;
         let op_name = self.anon_op_name(tag);
-        if a_desc.dtype != b_desc.dtype {
-            return Err(AuthorError::InvalidShape {
-                op: op_name,
-                detail: format!("{tag} dtype mismatch: {} != {}", a_desc.dtype, b_desc.dtype),
-            });
-        }
-        let a_n = a_desc.numel()?;
-        let b_n = b_desc.numel()?;
-        if a_desc.shape != b_desc.shape && (b_n == 0 || !a_n.is_multiple_of(b_n)) {
+        // The elementwise kernels take one count for both operands. Divisible
+        // element counts cannot establish which axes a caller intends to repeat.
+        if a_desc.shape != b_desc.shape || a_desc.dtype != b_desc.dtype {
+            let hint = if a_desc.shape != b_desc.shape {
+                "Expand operands explicitly with Net::expand or Net::concat."
+            } else {
+                "Use Net::cast for an explicit dtype conversion."
+            };
             return Err(AuthorError::InvalidShape {
                 op: op_name,
                 detail: format!(
-                    "{tag} incompatible shapes {:?} and {:?}",
-                    a_desc.shape, b_desc.shape
+                    "{tag} requires matching shapes and dtypes, got {:?} ({}) and {:?} ({}). {hint}",
+                    a_desc.shape, a_desc.dtype, b_desc.shape, b_desc.dtype
                 ),
             });
         }
