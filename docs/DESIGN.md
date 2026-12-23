@@ -145,6 +145,10 @@ An entrypoint can run a host loop and call shared stages. Planning must never re
 
 For the first Qwen Image slice, prove a change in one weight name or projection shape affects both planning and execution. Keep failure diagnostics, block residency sizes, timing limits and copy fences when [retiring the second block description](https://github.com/cozy-creator/tracker/blob/master/tracker/cozy-runtime/cr-424-retire-shadow-block-graphs.md). Run an edit and a prefix-reuse control. Preserve existing paths for unmigrated models. Migrate a multi-GPU model only with 2- and 4-GPU parity against its current path. See [cr-402](https://github.com/cozy-creator/tracker/blob/master/tracker/cozy-runtime/cr-402-strassen-v2-core-and-model-plugin-api.md) and [cr-423](https://github.com/cozy-creator/tracker/blob/master/tracker/cozy-runtime/cr-423-model-owned-catalog.md).
 
+### Adapter staging
+
+The checkpoint store supplies an immutable shared owner for a prepared adapter weight through the existing read-only DMA interface. The owned and shared paths resolve the same base revision, slot, adapter epoch, subset, encoding and conversion policy. An adapted miss must refill a prepared streaming window or fail. A raw file slice cannot replace it. The DMA ring copies into an owned slot or fences the registered source before returning. Invalidating the binding revokes lookup immediately, while host accounting keeps charging retired payloads until the last reader releases them.
+
 ### Dense image attention
 
 Use `req.dense_attention()` once and pass the selection to blocks. Each block records `attention.apply(ops, layer, q, &[(k, v)])?` with its local layer index. Automatic selection uses the shared profile, hardware and weight-lane table with the actual sequence length and protected layers. The dense image path currently implements explicit Flash Attention and INT8 MMA. Reject other explicit pins during preparation, including a lossy selection with the exact profile. Confirm the served kernels in `cozy run show --full --json` before claiming a backend comparison.

@@ -9,7 +9,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Component as PathComponent, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 
 use serde::Deserialize;
 use tensorfs::format::{
@@ -674,7 +674,7 @@ struct PackedPartPlan {
 
 #[derive(Clone)]
 enum EntrySource {
-    Inline(Vec<u8>),
+    Inline(Arc<Vec<u8>>),
     RawLocation {
         checkpoint: Arc<Checkpoint>,
         location: Location,
@@ -893,7 +893,7 @@ fn validate_overlay(st: &StoreState, overlay: &AdapterOverlay) -> AuthorResult<(
 
 fn load_raw_entry(entry: &WeightEntry, ctx: &str) -> Result<Vec<u8>, ExecError> {
     match &entry.source {
-        EntrySource::Inline(b) => Ok(b.clone()),
+        EntrySource::Inline(b) => Ok((**b).clone()),
         EntrySource::RawLocation {
             checkpoint,
             location,
@@ -1428,7 +1428,7 @@ impl CheckpointWeightStore {
                 (slot.clone(), key.clone()),
                 WeightEntry {
                     meta,
-                    source: EntrySource::Inline(bytes),
+                    source: EntrySource::Inline(Arc::new(bytes)),
                     encoded_meta: None,
                 },
             );
@@ -1541,7 +1541,7 @@ impl CheckpointWeightStore {
                 format!("{key_prefix}.{idx}.weight"),
                 WeightEntry {
                     meta: WeightMeta::new(s.byte_len() as u64, enc).with_shape(s.shape().to_vec()),
-                    source: EntrySource::Inline(s.into_bytes()),
+                    source: EntrySource::Inline(Arc::new(s.into_bytes())),
                     encoded_meta: None,
                 },
             ));
@@ -1672,7 +1672,7 @@ impl CheckpointWeightStore {
                         WeightEntry {
                             meta: WeightMeta::new(s.byte_len() as u64, enc)
                                 .with_shape(s.shape().to_vec()),
-                            source: EntrySource::Inline(s.into_bytes()),
+                            source: EntrySource::Inline(Arc::new(s.into_bytes())),
                             encoded_meta: None,
                         },
                     ));
@@ -2404,7 +2404,7 @@ fn batch_load_raw_entries(entries: &[&WeightEntry]) -> Result<Vec<Vec<u8>>, Exec
     for (idx, &entry) in entries.iter().enumerate() {
         match &entry.source {
             EntrySource::Inline(b) => {
-                results[idx] = Some(b.clone());
+                results[idx] = Some((**b).clone());
             }
             EntrySource::RawLocation {
                 checkpoint,
@@ -2676,19 +2676,8 @@ impl WeightByteSource for CheckpointWeightStore {
         let Some(entry) = st.get(&weight.slot, &weight.key) else {
             return Ok(None);
         };
-        if !st.adapters.is_empty()
-            && let Some(mk) = weight.key.strip_suffix(".weight")
-        {
-            let effective =
-                filter_adapters_for_subset(&st.adapters, weight.adapter_subset.as_deref());
-            let has_delta = effective.iter().any(|(_, ov)| {
-                !ov.is_empty()
-                    && ov.applies_to_slot(&weight.slot)
-                    && !ov.loras.deltas_for(mk).is_empty()
-            });
-            if has_delta {
-                return Ok(None);
-            }
+        if st.matching_adapters(weight).is_some() {
+            return Ok(None);
         }
         match &entry.source {
             EntrySource::FileSlice {
@@ -2773,132 +2762,135 @@ impl WeightByteSource for CheckpointWeightStore {
         self.load_weight_bytes_for_ref(&w)
     }
 
-    fn load_weight_bytes_for_ref(&self, weight: &WeightRef) -> Result<Vec<u8>, ExecError> {
-        struct LoadWeightSnapshot {
-            rev: u64,
-            epoch: u64,
-            entry: WeightEntry,
-            effective_adapters: Vec<(String, AdapterOverlay)>,
-            has_matching_delta: bool,
-            baked_cache: Arc<BakedWeightCache>,
-            bake_engine: Option<Arc<Engine>>,
-            #[cfg(feature = "cuda")]
-            cuda_scratch: Arc<Mutex<PreallocatedCudaBakeScratch>>,
-            bkey: Option<BakedWeightKey>,
-            is_prepared_streaming: bool,
-        }
+    fn load_weight_readonly_arc_for_ref(
+        &self,
+        weight: &WeightRef,
+    ) -> Result<Option<Arc<dyn AsRef<[u8]> + Send + Sync>>, ExecError> {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let Some(adapters) = st.matching_adapters(weight) else {
+            // Leave ordinary checkpoint reads on the direct file-slice path.
+            return Ok(None);
+        };
+        Ok(Some(self.adapted_weight(st, weight, adapters)?))
+    }
 
-        let slot = weight.slot.as_str();
-        let key = weight.key.as_str();
-        let scoped_key = weight.scoped_cache_key().1;
-        let snap = {
-            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
-            let entry = st
-                .get(slot, key)
+    fn load_weight_bytes_for_ref(&self, weight: &WeightRef) -> Result<Vec<u8>, ExecError> {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(adapters) = st.matching_adapters(weight) {
+            return self
+                .adapted_weight(st, weight, adapters)
+                .map(Arc::unwrap_or_clone);
+        }
+        let entry =
+            st.get(&weight.slot, &weight.key)
                 .cloned()
                 .ok_or_else(|| ExecError::MissingWeight {
-                    slot: slot.to_owned(),
-                    key: key.to_owned(),
+                    slot: weight.slot.clone(),
+                    key: weight.key.clone(),
                 })?;
-            let rev = self.revision.load(Ordering::Acquire);
-            let epoch = self.lora_epoch.load(Ordering::Acquire);
-            let effective_adapters =
-                filter_adapters_for_subset(&st.adapters, weight.adapter_subset.as_deref());
-            let module_key = key.strip_suffix(".weight");
-            let has_matching_delta = module_key.is_some_and(|mk| {
-                effective_adapters.iter().any(|(_, ov)| {
-                    !ov.is_empty()
-                        && ov.applies_to_slot(slot)
-                        && !ov.loras.deltas_for(mk).is_empty()
-                })
+        drop(st);
+        load_raw_entry(&entry, &format!("{}:{}", weight.slot, weight.key))
+    }
+}
+
+impl StoreState {
+    fn matching_adapters(&self, w: &WeightRef) -> Option<Vec<(String, AdapterOverlay)>> {
+        if self.adapters.is_empty() {
+            return None;
+        }
+        let mk = w.key.strip_suffix(".weight")?;
+        let effective = filter_adapters_for_subset(&self.adapters, w.adapter_subset.as_deref());
+        let matched = effective.iter().any(|(_, ov)| {
+            !ov.is_empty() && ov.applies_to_slot(&w.slot) && !ov.loras.deltas_for(mk).is_empty()
+        });
+        matched.then_some(effective)
+    }
+}
+
+impl CheckpointWeightStore {
+    // Snapshot binding and adapter identity together. A matching delta must never
+    // fall back to raw checkpoint bytes, including on a stale or unprepared miss.
+    fn adapted_weight(
+        &self,
+        st: RwLockReadGuard<'_, StoreState>,
+        weight: &WeightRef,
+        adapters: Vec<(String, AdapterOverlay)>,
+    ) -> Result<Arc<Vec<u8>>, ExecError> {
+        let slot = weight.slot.as_str();
+        let key = weight.key.as_str();
+        let entry = st.get(slot, key).ok_or_else(|| ExecError::MissingWeight {
+            slot: slot.to_owned(),
+            key: key.to_owned(),
+        })?;
+        if weight.encoding != entry.meta.encoding || weight.bytes != entry.meta.bytes {
+            return Err(ExecError::Backend {
+                context: format!("adapted weight {slot}:{key}"),
+                detail: "bound byte length or encoding differs from prepared weight".into(),
             });
-            let subset_digest_256 = if weight.adapter_subset.is_none() {
-                st.adapter_digest_256
-            } else {
-                stack_digest_256(&effective_adapters)
-            };
-            let bkey = if has_matching_delta {
-                Some(BakedWeightKey::new(
-                    self.source_id,
-                    rev,
-                    slot,
-                    scoped_key,
-                    epoch,
-                    subset_digest_256,
-                    entry.meta.encoding,
-                    CONVERSION_POLICY_NONE,
-                ))
-            } else {
-                None
-            };
-            let is_prepared_streaming = st.prepared_streaming_window.as_ref().is_some_and(|win| {
-                win.rev == rev
-                    && win.epoch == epoch
-                    && win.digest_256 == st.adapter_digest_256
-                    && win.allowed.contains(&(
-                        slot.to_owned(),
-                        key.to_owned(),
-                        weight.adapter_subset.clone(),
-                    ))
-            });
-            LoadWeightSnapshot {
-                rev,
-                epoch,
-                entry,
-                effective_adapters,
-                has_matching_delta,
-                baked_cache: Arc::clone(&st.baked_cache),
-                bake_engine: st.bake_engine.clone(),
-                #[cfg(feature = "cuda")]
-                cuda_scratch: Arc::clone(&st.cuda_bake_scratch),
-                bkey,
-                is_prepared_streaming,
-            }
+        }
+        let rev = self.revision();
+        let epoch = self.lora_epoch();
+        let digest = if weight.adapter_subset.is_none() {
+            st.adapter_digest_256
+        } else {
+            stack_digest_256(&adapters)
         };
-
-        let ctx = format!("{slot}:{key}");
-        if !snap.has_matching_delta {
-            return load_raw_entry(&snap.entry, &ctx);
+        let bkey = BakedWeightKey::new(
+            self.source_id,
+            rev,
+            slot,
+            weight.scoped_cache_key().1,
+            epoch,
+            digest,
+            entry.meta.encoding,
+            CONVERSION_POLICY_NONE,
+        );
+        let is_prepared = st.prepared_streaming_window.as_ref().is_some_and(|win| {
+            win.rev == rev
+                && win.epoch == epoch
+                && win.digest_256 == st.adapter_digest_256
+                && win.allowed.contains(&(
+                    weight.slot.clone(),
+                    weight.key.clone(),
+                    weight.adapter_subset.clone(),
+                ))
+        });
+        let cache = Arc::clone(&st.baked_cache);
+        if !is_prepared {
+            drop(st);
+            return cache.get(&bkey).ok_or_else(|| ExecError::Unsupported {
+                context: format!("CheckpointWeightStore::load_weight_bytes({slot}:{key})"),
+                detail: "adapted weight was not pre-baked before Ready (call prepare_adapters_for_refs before Ready)".to_owned(),
+            });
         }
 
-        let bkey = snap.bkey.expect("present when has_matching_delta");
-        if let Some(arc) = snap.baked_cache.get(&bkey) {
-            return Ok((*arc).clone());
-        }
-
-        // A9: If this adapted weight was validated and pre-budgeted in a bounded streaming window
-        // before Ready (with pre-allocated CUDA bake scratch on GPU), bake into the bounded cache
-        // on demand with ZERO post-Ready GPU allocations. Unprepared cold keys are STILL refused.
-        if snap.is_prepared_streaming {
-            let mk = key.strip_suffix(".weight").expect("has_matching_delta");
-            let scratch_ref = BakeScratchRef {
-                #[cfg(feature = "cuda")]
-                cuda_scratch: Some(&snap.cuda_scratch),
-                #[cfg(not(feature = "cuda"))]
-                _phantom: std::marker::PhantomData,
-            };
-            let arc = snap.baked_cache.get_or_bake_checked(
-                bkey,
-                || self.revision() == snap.rev && self.lora_epoch() == snap.epoch,
-                || {
-                    bake_entry_with_adapters(
-                        &snap.entry,
-                        slot,
-                        mk,
-                        &ctx,
-                        &snap.effective_adapters,
-                        snap.bake_engine.as_deref(),
-                        scratch_ref,
-                    )
-                },
-            )?;
-            return Ok((*arc).clone());
-        }
-
-        Err(ExecError::Unsupported {
-            context: format!("CheckpointWeightStore::load_weight_bytes({ctx})"),
-            detail: "adapted weight was not pre-baked before Ready (call prepare_adapters_for_refs before Ready)".to_owned(),
-        })
+        // A bounded streaming window may refill a checked miss with its preallocated scratch.
+        let entry = entry.clone();
+        let engine = st.bake_engine.clone();
+        #[cfg(feature = "cuda")]
+        let cuda_scratch = Arc::clone(&st.cuda_bake_scratch);
+        drop(st);
+        cache.get_or_bake_checked(
+            bkey,
+            || self.revision() == rev && self.lora_epoch() == epoch,
+            || {
+                let scratch = BakeScratchRef {
+                    #[cfg(feature = "cuda")]
+                    cuda_scratch: Some(&cuda_scratch),
+                    #[cfg(not(feature = "cuda"))]
+                    _phantom: std::marker::PhantomData,
+                };
+                bake_entry_with_adapters(
+                    &entry,
+                    slot,
+                    key.strip_suffix(".weight").expect("matched adapter"),
+                    &format!("{slot}:{key}"),
+                    &adapters,
+                    engine.as_deref(),
+                    scratch,
+                )
+            },
+        )
     }
 }
 
@@ -3835,8 +3827,31 @@ mod tests {
         assert_eq!(shared.stats().bakes, bakes_before_repeat);
         assert_eq!(shared.stats().hits, hits_before_repeat + 1);
 
+        // Observe allocation identity and the host charge, which generated output cannot report.
+        let w = WeightRef::new("model", "proj.weight", 4, WeightEncoding::F32);
+        let first = store_a
+            .load_weight_readonly_arc_for_ref(&w)
+            .unwrap()
+            .unwrap();
+        let next = store_a
+            .load_weight_readonly_arc_for_ref(&w)
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &next));
+        drop(next);
+
         // Clearing store A's adapters must not evict store B's cached bytes.
         store_a.clear_adapters();
+        assert!(
+            store_a
+                .load_weight_readonly_arc_for_ref(&w)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(first.as_ref().as_ref(), 11.0f32.to_le_bytes());
+        assert_eq!(shared.stats().current_bytes, 8);
+        drop(first);
+        assert_eq!(shared.stats().current_bytes, 4);
         assert_eq!(read_f32(&store_a), 10.0);
         assert_eq!(read_f32(&store_b), 21.0);
     }
@@ -3990,6 +4005,16 @@ mod tests {
         assert_eq!(val(&ref_all), 17.0, "full slot applies a(+2) + b(+5)");
         assert_eq!(val(&ref_only_a), 12.0, "subset [a] applies only a(+2)");
         assert_eq!(val(&ref_empty), 10.0, "empty subset returns base weight");
+        let only_a = src
+            .load_weight_readonly_arc_for_ref(&ref_only_a)
+            .unwrap()
+            .unwrap();
+        assert_eq!(only_a.as_ref().as_ref(), 12.0f32.to_le_bytes());
+        assert!(
+            src.load_weight_readonly_arc_for_ref(&ref_empty)
+                .unwrap()
+                .is_none()
+        );
 
         // A9: Canonical int8.convrot ([n=4, k=256]) bakes natively through CheckpointWeightStore.
         let (rows, cols) = (4usize, 256usize);
