@@ -90,6 +90,16 @@ impl Check {
 
     /// Its verdict from all that was found, llama.cpp's scores included when there are any.
     pub(super) fn settle(&mut self) {
+        if self.number == 11 {
+            for answer in &mut self.answers {
+                if answer.other.as_ref().is_some_and(|other| other.text != answer.reply.text) {
+                    let reason = "drafted and undrafted greedy answers differ";
+                    if !answer.flags.iter().any(|flag| flag == reason) {
+                        answer.flags.push(reason.into());
+                    }
+                }
+            }
+        }
         let wrong = self.answers.iter().any(|answer| !answer.wrong().is_empty());
         self.verdict = if wrong || !self.failures.is_empty() {
             Verdict::Fail
@@ -99,6 +109,21 @@ impl Check {
             Verdict::Pass
         };
     }
+}
+
+#[test]
+fn near_ties_do_not_override_the_drafting_parity_check() {
+    let mut check = Check::new(11, "MTP on");
+    check.answers.push(Answer {
+        reply: Reply { text: "north".into(), ..Default::default() },
+        other: Some(Other { how: "off".into(), text: "south".into(), finish: "stop".into() }),
+        score: Some(Score { scored: 1, ..Default::default() }),
+        ..Default::default()
+    });
+    check.settle();
+    check.settle();
+    assert_eq!(check.verdict, Verdict::Fail);
+    assert_eq!(check.answers[0].flags.len(), 1);
 }
 
 impl Answer {

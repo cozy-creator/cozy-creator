@@ -6,7 +6,7 @@ use serde_json::Value;
 use super::{
     content::{Expected, Message, Talk, opening, passage, questions, short_chunks, talk},
     drive::{Chat, How, Reply, Responses, Sse, Target, Typed},
-    judge::{Script, flags, garbled, holds, slips, starts},
+    judge::{Script, flags, holds, slips, starts},
     report::{Answer, Check, Other, Turn},
 };
 use crate::harness::{GpuLimitGuard, JourneyError, ScratchProject, random_hex};
@@ -714,6 +714,8 @@ impl Suite {
                     .await?,
             )
             .await?;
+            let run = self.target.show(&project, &reply.run)?;
+            self.check_response_placement(check, &run);
             reply.text = whole.unwrap_or_default();
             let mut api = judged(&format!("{id}, Responses API"), ask, reply, &han, ask);
             api.flags.extend(arrival(&api.reply));
@@ -731,6 +733,22 @@ impl Suite {
             }
         }
         Ok(())
+    }
+
+    // Project pins can fall back to a different machine if the pinned machine is gone.
+    fn check_response_placement(&self, check: &mut Check, run: &Value) {
+        let machine = run["machine"].as_str().unwrap_or_default();
+        check.require(
+            machine == self.target.machine,
+            format!("Responses ran on {machine:?}, expected {:?}", self.target.machine),
+        );
+        if run["status"] == "completed" {
+            let actual = served(run);
+            check.require(
+                !actual.is_empty() && actual == self.served,
+                format!("Responses used {actual:?}, expected {:?}", self.served),
+            );
+        }
     }
 
     /// Run `id` once it has ended, followed by a reader of its own: its first one may be asleep, or gone.
@@ -754,12 +772,16 @@ impl Suite {
                 .await?,
         )
         .await?;
-        let brisk_ms = took(&self.target.show(&project, &brisk.reply.run)?);
+        let brisk_run = self.target.show(&project, &brisk.reply.run)?;
+        self.check_response_placement(check, &brisk_run);
+        let brisk_ms = took(&brisk_run);
         let mut slow = responses
             .stream(&self.target, &project, &count, how)
             .await?;
         while slow.reply.pieces == 0 && slow.read().await? {}
-        let slow_ms = took(&self.settled(&project, &slow.reply.run)?);
+        let slow_run = self.settled(&project, &slow.reply.run)?;
+        self.check_response_placement(check, &slow_run);
+        let slow_ms = took(&slow_run);
         let Sse {
             whole, mut reply, ..
         } = read_all(slow).await?;
@@ -813,6 +835,7 @@ impl Suite {
         let id = gone.reply.run.clone();
         drop(gone);
         let run = self.settled(&project, &id)?;
+        self.check_response_placement(check, &run);
         check.require(
             run["status"] == "canceled",
             format!(
@@ -1076,6 +1099,11 @@ impl Suite {
             .sum();
         let writing = answer.reply.total_ms as f64 - loading;
         check.number("loading after the first chat ended, ms", loading);
+        check.require(answer.reply.cached_tokens > 0, "the remaining chat lost its entire saved prefix");
+        check.require(
+            !stages.into_iter().flatten().any(|stage| stage["name"] == "construction"),
+            "the second chat rebuilt the model after the first ended",
+        );
         check.require(loading <= writing, format!("after the first chat ended, the second spent {loading:.0} ms loading and {writing:.0} ms answering: its weights were dropped"));
         check.answers.push(answer);
         left.close()
@@ -1137,29 +1165,10 @@ impl Suite {
     fn talk_within(&self, check: &mut Check, limit: &str, project: &ScratchProject) -> Done {
         let talked = self.converse(project)?;
         self.one_checkpoint(check, project, &talked, &format!("{limit}: "))?;
-        let stopped = talked
-            .replies
-            .last()
-            .and_then(|reply| reply.failure.clone());
-        let mut answers = self.sampled(check, project, &talked, &format!("{limit}: "));
-        match stopped {
-            // It may stop: the reason is for a person to read. What was written until then is kept above it.
-            Some(why) => {
-                check.note(format!(
-                    "**{limit}: the conversation stopped at turn {} of {}:** {why}",
-                    talked.replies.len(),
-                    talked.talk.turns.len()
-                ));
-                if let Some(last) = answers.last_mut() {
-                    last.flags = if last.reply.text.is_empty() {
-                        vec![]
-                    } else {
-                        garbled(&last.reply.text)
-                    };
-                }
-            }
-            None => talked.whole(check),
-        }
+        let answers = self.sampled(check, project, &talked, &format!("{limit}: "));
+        // A controlled capacity stop returns a partial answer and finish reason.
+        // A failed run or empty answer must keep its original flags.
+        talked.whole(check);
         check
             .answers
             .extend(answers.into_iter().map(|answer| Answer {
@@ -1208,6 +1217,7 @@ impl Suite {
                 ..answer
             });
         let mut drafted = 0;
+        let mut drafted_in_conversation = false;
         for plain in asked.iter().cloned().chain(turns) {
             let Some(turn) = plain.turn else { continue };
             // Words about a picture aren't drafted yet.
@@ -1215,6 +1225,11 @@ impl Suite {
                 continue;
             }
             let reply = self.ask(&project, &turn.messages, how(MOST));
+            check.require(plain.reply.failure.is_none() && !plain.reply.text.trim().is_empty(),
+                format!("{}: the MTP-off comparison failed or returned no text", plain.id));
+            if turn.messages.iter().any(|message| message.role == "assistant") {
+                drafted_in_conversation |= reply.drafted_tokens > 0;
+            }
             drafted += reply.drafted_tokens;
             let differs = reply.text != plain.reply.text;
             let mut answer = judged(
@@ -1238,6 +1253,9 @@ impl Suite {
             });
         }
         check.number("drafted tokens", drafted);
+        if drafted > 0 {
+            check.require(drafted_in_conversation, "no multi-turn answer drafted any tokens");
+        }
         if drafted == 0 {
             check.blocked = Some("`draft_policy: force:3` was taken, but no token was drafted".into());
         }

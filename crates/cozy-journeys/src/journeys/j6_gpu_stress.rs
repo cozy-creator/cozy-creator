@@ -962,13 +962,13 @@ pub async fn run_j6a(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
     )?;
     let dit_ms = dit_start.elapsed().as_millis() as u64;
 
-    // 2. Interleave a Qwen3.5-9B call under the SAME 6 GiB VRAM cap.
+    // 2. Interleave a 35B MoE LLM call under the SAME 6 GiB VRAM cap.
     let llm_start = Instant::now();
     let llm_out = runner.run_json(
-        "qwen3.5/ask interleaved under VRAM cap",
+        "qwen4/ask interleaved under VRAM cap",
         &[
             "run",
-            "qwen3.5/ask",
+            "qwen4/ask",
             "--on",
             &machine,
             "prompt=Reply with the single word: READY",
@@ -992,7 +992,7 @@ pub async fn run_j6a(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
         })
         .ok_or_else(|| {
             JourneyError::Assertion(format!(
-                "qwen3.5/ask output missing run id/number for VRAM telemetry check: {llm_out}"
+                "qwen4/ask output missing run id/number for VRAM telemetry check: {llm_out}"
             ))
         })?;
 
@@ -1038,7 +1038,7 @@ pub async fn run_j6a(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
         runner,
         &scratch.path,
         &llm_run_ref,
-        "qwen3.5/ask",
+        "qwen4/ask",
         cap_bytes,
     )?;
     let run2_telemetry = inspect_run_vram_telemetry(
@@ -1488,7 +1488,7 @@ mod tests {
     #[test]
     fn j6b_does_not_treat_enhancement_or_loading_as_denoising() {
         let mut watch = DenoiseWatch::default();
-        let mut run = json!({"id":"pe", "target":"_/qwen3.5/ask@1", "status":"completed"});
+        let mut run = json!({"id":"pe", "target":"_/qwen4/ask@1", "status":"completed"});
         assert!(watch.observe(&run, "pod", "ltx-2.5/generate").unwrap().is_none());
         run["status"] = json!("in_progress");
         run["progress"] = json!({"stage":"loading","completed":1,"total":2});

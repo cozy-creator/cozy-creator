@@ -1,12 +1,12 @@
 //! J4 (`gpu`) — Interactive LLM/VLM, `cozy/auto` Routing & Captioning.
 //!
 //! Exercises:
-//! 1. `cozy run qwen3.5/ask` with strict JSON `schema` -> parses and validates response JSON.
+//! 1. `cozy run qwen4/ask` with strict JSON `schema` -> parses and validates response JSON.
 //! 2. `cozy route --kind image --style realistic --json` -> verifies routed model & positive prompt.
 //! 3. `cozy/auto` canvas render (including `--no-enhance` no-op compatibility) using a fixed seed,
 //!    verifying non-blank image output and that the user's raw prompt passes straight through cleanly
 //!    (Owner decision 2026-12-23, cl-1454 Phase 1A: legacy prompt rewriter hard-deleted).
-//! 4. `cozy run qwen3.5/caption` on the rendered image -> verifies non-empty VLM caption.
+//! 4. `cozy run qwen4/caption` on the rendered image -> verifies non-empty VLM caption.
 use serde_json::{Value, json};
 
 use crate::{
@@ -46,13 +46,13 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         &scratch.path,
     )?;
 
-    // 1. `qwen3.5/ask` with strict JSON schema.
+    // 1. `qwen4/ask` with strict JSON schema.
     let schema_arg = r#"schema:={"type":"object","properties":{"subject":{"type":"string"},"mood":{"type":"string"}},"required":["subject","mood"],"additionalProperties":false}"#;
     let ask_out = runner.run_json(
-        "qwen3.5/ask strict JSON schema",
+        "qwen4/ask strict JSON schema",
         &[
             "run",
-            "qwen3.5/ask",
+            "qwen4/ask",
             "--on",
             &machine,
             "prompt=Return JSON describing a rainy cyberpunk street scene with keys subject and mood.",
@@ -65,11 +65,11 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         &scratch.path,
     )?;
     let ask_text = extract_first_text(&ask_out).ok_or_else(|| {
-        JourneyError::Assertion(format!("qwen3.5/ask returned no output text: {ask_out}"))
+        JourneyError::Assertion(format!("qwen4/ask returned no output text: {ask_out}"))
     })?;
     let structured: Value = serde_json::from_str(ask_text.trim()).map_err(|e| {
         JourneyError::Assertion(format!(
-            "qwen3.5/ask response was not valid strict JSON ({e}): {ask_text:?}"
+            "qwen4/ask response was not valid strict JSON ({e}): {ask_text:?}"
         ))
     })?;
     if structured
@@ -82,7 +82,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
             .is_none_or(str::is_empty)
     {
         return Err(JourneyError::Assertion(format!(
-            "qwen3.5/ask JSON missing required keys: {structured}"
+            "qwen4/ask JSON missing required keys: {structured}"
         )));
     }
 
@@ -175,13 +175,13 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         &scratch.path,
     )?;
 
-    // 4. `qwen3.5/caption` on the generated take1 image.
+    // 4. `qwen4/caption` on the generated take1 image.
     let img_arg = format!("images={}", take1.path.display());
     let cap_out = runner.run_json(
-        "qwen3.5/caption on generated image",
+        "qwen4/caption on generated image",
         &[
             "run",
-            "qwen3.5/caption",
+            "qwen4/caption",
             "--on",
             &machine,
             "--file",
@@ -193,11 +193,11 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         &scratch.path,
     )?;
     let caption = extract_first_text(&cap_out).ok_or_else(|| {
-        JourneyError::Assertion(format!("qwen3.5/caption returned no text: {cap_out}"))
+        JourneyError::Assertion(format!("qwen4/caption returned no text: {cap_out}"))
     })?;
     if caption.trim().len() < 8 {
         return Err(JourneyError::Assertion(format!(
-            "qwen3.5/caption output too short: {caption:?}"
+            "qwen4/caption output too short: {caption:?}"
         )));
     }
 

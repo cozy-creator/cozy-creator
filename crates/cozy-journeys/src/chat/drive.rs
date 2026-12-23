@@ -594,7 +594,9 @@ impl Chat {
     /// Ends the chat, as closing its input does.
     pub(super) fn close(mut self) -> Result<(), JourneyError> {
         drop(self.stdin.take());
-        self.lines.child.wait()?;
+        if !self.lines.child.wait()?.success() {
+            return Err(self.lines.failed(None));
+        }
         Ok(())
     }
 }
