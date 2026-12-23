@@ -1,6 +1,6 @@
 //! Unified direct-to-staging weight reader (`tfs-315`, Run:ai Model Streamer pattern).
 //!
-//! `DirectReader` reads 4 KiB-aligned, offset-sorted file spans in parallel via safe `pread`
+//! `DirectReader` reads offset-sorted file spans in parallel via safe `pread`
 //! (`FileExt::read_exact_at` on Unix, optional Linux `O_DIRECT` with automatic buffered fallback
 //! for unaligned buffers/files/filesystems), overlays bounded inline patches (`<= 8 MiB`), and
 //! hands filled staging windows to a backend-agnostic [`DeviceTransferSink`] (zero CUDA deps).
@@ -18,7 +18,7 @@ use crate::sha256::{hex as sha256_hex, Sha256};
 /// Logical groups (`group_id`) may exceed this size and stream cleanly across `1..N` windows.
 pub const MAX_TRANSFER_WINDOW_BYTES: usize = 64 << 20;
 
-/// Mandatory alignment (bytes) for every [`DirectSpan`] file offset and region offset.
+/// Mandatory alignment for each file offset and the start of each logical part.
 pub const ALIGN_4K: u64 = format::ALIGN;
 
 /// Maximum cumulative bytes permitted across all [`InlinePatch`] entries in one [`DirectPlan`].
@@ -30,14 +30,15 @@ pub const DEFAULT_IO_THREADS: usize = 4;
 /// Default bounded staging window size (16 MiB).
 pub const DEFAULT_WINDOW_BYTES: usize = 16 << 20;
 
-/// One contiguous 4 KiB-aligned byte range copied from a chunk file into a destination region.
+/// One contiguous byte range copied from a chunk file into a destination region.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectSpan {
     /// Index into the caller's chunk file table (e.g. `Header::chunks`).
     pub chunk: usize,
     /// Byte offset inside `chunk` (must be a multiple of [`ALIGN_4K`]).
     pub file_offset: u64,
-    /// Byte offset inside the destination region (must be a multiple of [`ALIGN_4K`]).
+    /// Byte offset inside the destination region. Only a continuation at byte zero
+    /// of the next chunk can start between [`ALIGN_4K`] boundaries.
     pub region_offset: u64,
     /// Byte count to read (`> 0`).
     pub len: u64,
@@ -55,14 +56,14 @@ pub struct InlinePatch {
 }
 
 /// Validated transfer plan describing how to materialize a contiguous region of `region_len` bytes
-/// from sorted, non-overlapping 4 KiB-aligned chunk spans plus bounded inline patches.
+/// from sorted, non-overlapping chunk spans plus bounded inline patches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectPlan {
     /// Total byte length of the target region.
     pub region_len: u64,
     /// Lowercase 64-hex-digit SHA-256 content identity for this region.
     pub content_sha: String,
-    /// Sorted by `region_offset`, non-overlapping, 4 KiB-aligned spans.
+    /// Sorted by `region_offset`, non-overlapping, with 4 KiB-aligned part starts.
     pub spans: Vec<DirectSpan>,
     /// Sorted by `region_offset`, non-overlapping inline patches (total `<= 8 MiB`), disjoint from `spans`.
     pub patches: Vec<InlinePatch>,
@@ -78,8 +79,9 @@ impl DirectPlan {
 
     /// Validate all structural invariants of this plan:
     /// - `content_sha` is 64 lowercase hex digits
-    /// - Every [`DirectSpan`] has `len > 0`, 4 KiB-aligned `file_offset` & `region_offset`,
-    ///   fits within `region_len`, and is strictly sorted & non-overlapping in `region_offset`
+    /// - Every [`DirectSpan`] has `len > 0`, 4 KiB-aligned `file_offset`, fits within
+    ///   `region_len`, and is strictly sorted & non-overlapping in `region_offset`.
+    ///   Region offsets are aligned except for adjacent continuations across chunks.
     /// - Every [`InlinePatch`] is non-empty, fits within `region_len`, is sorted &
     ///   non-overlapping, disjoint from all `spans`, and cumulative patch bytes `<= 8 MiB`
     pub fn validate(&self) -> format::Result<()> {
@@ -103,9 +105,20 @@ impl DirectPlan {
                     span.file_offset
                 )));
             }
-            if !span.region_offset.is_multiple_of(ALIGN_4K) {
+            if span.file_offset.checked_add(span.len).is_none() {
                 return Err(FormatError::Invalid(format!(
-                    "DirectPlan span[{i}] region_offset {} is not 4 KiB aligned",
+                    "DirectPlan span[{i}] file_offset + len overflows"
+                )));
+            }
+            // A location that crosses a chunk boundary resumes at byte zero of
+            // the next chunk, immediately after the prior bytes (spec §4).
+            let continuation = i > 0
+                && span.region_offset == prev_span_end
+                && span.file_offset == 0
+                && self.spans[i - 1].chunk.checked_add(1) == Some(span.chunk);
+            if !span.region_offset.is_multiple_of(ALIGN_4K) && !continuation {
+                return Err(FormatError::Invalid(format!(
+                    "DirectPlan span[{i}] region_offset {} is neither 4 KiB aligned nor a continuation",
                     span.region_offset
                 )));
             }
@@ -184,9 +197,9 @@ impl DirectPlan {
     /// Build a validated [`DirectPlan`] for all tensors in `component` carrying pack-time
     /// logical `group_id` (`tfs-315`, `tfs-316`).
     ///
-    /// Logical group identity is strictly independent of `<= 64 MiB` physical chunk and transfer
-    /// window boundaries: a group larger than 64 MiB spans multiple contiguous chunks and maps
-    /// cleanly to 4 KiB-aligned [`DirectSpan`] entries covering the entire logical region.
+    /// Each stored part starts on a 4 KiB boundary. Its bytes remain contiguous
+    /// across physical chunk and transfer-window boundaries. A read that does
+    /// not meet all direct I/O alignment requirements uses buffered I/O.
     pub fn from_logical_group(
         header: &Header,
         component: &str,
@@ -211,7 +224,6 @@ impl DirectPlan {
                 if loc.length == 0 {
                     continue;
                 }
-                cursor = cursor.next_multiple_of(ALIGN_4K);
                 hasher.update(role.as_bytes());
                 for chunk_span in header.spans(&loc) {
                     if !chunk_span.start.is_multiple_of(ALIGN_4K) {
@@ -221,6 +233,11 @@ impl DirectPlan {
                         )));
                     }
                     let chunk_ref = &header.chunks[chunk_span.chunk];
+                    if !cursor.is_multiple_of(ALIGN_4K) {
+                        // A previously padded staging layout must not be reused for these bytes.
+                        hasher.update(b":continuation:");
+                        hasher.update(&cursor.to_le_bytes());
+                    }
                     hasher.update(chunk_ref.sha256.as_bytes());
                     hasher.update(&chunk_span.start.to_le_bytes());
                     hasher.update(&chunk_span.length.to_le_bytes());
@@ -233,10 +250,11 @@ impl DirectPlan {
                     cursor = cursor.checked_add(chunk_span.length).ok_or_else(|| {
                         FormatError::Invalid("DirectPlan logical group region length overflows".into())
                     })?;
-                    if chunk_span.length % ALIGN_4K != 0 {
-                        cursor = cursor.next_multiple_of(ALIGN_4K);
-                    }
                 }
+                // Pad once per location, including the last part, never between its spans.
+                cursor = cursor.checked_next_multiple_of(ALIGN_4K).ok_or_else(|| {
+                    FormatError::Invalid("DirectPlan logical group alignment overflows".into())
+                })?;
             }
         }
         let plan = Self {
@@ -797,6 +815,220 @@ mod tests {
 
     fn valid_sha() -> String {
         hex_digest(b"direct-plan-fixture")
+    }
+
+    // Same logical BF16 tensor in an ordinary complete checkpoint and in chunk files.
+    // A split may be on either side of a staging-window boundary.
+    fn assert_contiguous_split(split: usize, total: usize) {
+        use crate::{Body, Checkpoint, Component, Dtype, Header, Location, Metadata, ObjectRef, Tensor};
+
+        let dir = tempfile::tempdir().unwrap();
+        let raw: Vec<u8> = (0..total).map(|i| 1 + (i % 254) as u8).collect();
+        let chunks = [&raw[..split], &raw[split..]];
+        let mut header = Header::new(
+            chunks.iter().map(|v| ObjectRef::of(v)).collect(),
+            None,
+            vec![Component {
+                name: "net".into(),
+                config: serde_json::Map::from_iter([("rope_theta".into(), 10000.into())]),
+                tensors: vec![Tensor {
+                    key: "x".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![total as u64 / 2],
+                    body: Body::Data(Location { chunk: 0, offset: 0, length: total as u64 }),
+                }],
+                ..Default::default()
+            }],
+            Metadata::new(),
+        ).unwrap();
+        header.set_tensor_group_id("net", "x", Some(0)).unwrap();
+        let mut bytes = header.to_cbor().unwrap();
+        let header = Header::from_cbor(&bytes).unwrap();
+        let path = |i: usize| dir.path().join(format!("part-{split}-{i}"));
+        for (i, chunk) in chunks.into_iter().enumerate() {
+            std::fs::write(path(i), chunk).unwrap();
+            bytes.resize(bytes.len().next_multiple_of(4096), 0);
+            bytes.extend_from_slice(chunk);
+        }
+        let complete = dir.path().join("split.cozytensors");
+        std::fs::write(&complete, bytes).unwrap();
+        let ordinary = Checkpoint::open_file(&complete).unwrap().read("net", "x").unwrap();
+        assert_eq!(ordinary, raw);
+        let plan = DirectPlan::from_logical_group(&header, "net", 0).unwrap();
+        for direct_io in [false, true] {
+            let reader = DirectReader::new(DirectReaderConfig { threads: 1, window_bytes: 4096, direct_io });
+            let mut dst = vec![0xff; plan.region_len as usize];
+            let stats = reader.read_into_host(&plan, |i| Ok(path(i)), &mut dst).unwrap();
+            let mismatch = dst[..total].iter().zip(&ordinary).position(|(a, b)| a != b);
+            assert_eq!(mismatch, None, "split={split}");
+            assert_eq!(plan.spans[1].region_offset, split as u64);
+            assert_eq!(plan.region_len, (total as u64).next_multiple_of(ALIGN_4K));
+            assert!(dst[total..].iter().all(|&byte| byte == 0));
+            assert_eq!(stats.bytes_from_disk, total as u64);
+            assert_eq!(stats.direct_io_bytes + stats.buffered_io_bytes, total as u64);
+            if !split.is_multiple_of(4096) {
+                assert!(stats.buffered_io_bytes > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn continuation_after_two_bytes() {
+        assert_contiguous_split(2, 4);
+    }
+
+    #[test]
+    fn continuation_before_window_boundary() {
+        assert_contiguous_split(4094, 8192);
+    }
+
+    #[test]
+    fn continuation_at_window_boundary() {
+        assert_contiguous_split(4096, 8192);
+    }
+
+    #[test]
+    fn continuation_past_window_boundary() {
+        assert_contiguous_split(4098, 8192);
+    }
+
+    #[test]
+    fn only_adjacent_next_chunk_continuations_can_start_unaligned() {
+        let mut plan = DirectPlan {
+            region_len: 8192,
+            content_sha: valid_sha(),
+            spans: vec![
+                DirectSpan { chunk: 1, file_offset: 4096, region_offset: 0, len: 2 },
+                DirectSpan { chunk: 2, file_offset: 0, region_offset: 2, len: 3 },
+            ],
+            patches: vec![],
+        };
+        for (chunk, file_offset, region_offset) in [
+            (2, 0, 1),    // overlap
+            (2, 0, 3),    // gap
+            (1, 0, 2),    // same chunk
+            (0, 0, 2),    // previous chunk
+            (3, 0, 2),    // skipped chunk
+            (2, 4096, 2), // not at byte zero
+            (2, 1, 2),    // unaligned source
+        ] {
+            plan.spans[1] = DirectSpan { chunk, file_offset, region_offset, len: 3 };
+            assert!(plan.validate().is_err(), "unexpectedly accepted {:?}", plan.spans);
+        }
+    }
+
+    #[test]
+    fn unrepresentable_file_end_and_part_padding_are_refused() {
+        use crate::{Body, Component, Dtype, Location, Metadata, ObjectRef, Tensor};
+
+        let plan = DirectPlan {
+            region_len: 4096,
+            content_sha: valid_sha(),
+            spans: vec![DirectSpan {
+                chunk: 0,
+                file_offset: u64::MAX - 4095,
+                region_offset: 0,
+                len: 4096,
+            }],
+            patches: vec![],
+        };
+        assert!(plan.validate().unwrap_err().to_string().contains("file_offset + len"));
+
+        // An unknown dtype's declared length is authoritative. No payload allocation.
+        let mut header = Header::new(
+            vec![ObjectRef::new(valid_sha(), u64::MAX).unwrap()],
+            None,
+            vec![Component {
+                name: "net".into(),
+                tensors: vec![Tensor {
+                    key: "x".into(),
+                    dtype: Dtype::parse("future"),
+                    shape: vec![1],
+                    body: Body::Data(Location { chunk: 0, offset: 0, length: u64::MAX }),
+                }],
+                ..Default::default()
+            }],
+            Metadata::new(),
+        ).unwrap();
+        header.set_tensor_group_id("net", "x", Some(0)).unwrap();
+        let err = DirectPlan::from_logical_group(&header, "net", 0).unwrap_err();
+        assert!(err.to_string().contains("alignment overflows"));
+    }
+
+    #[test]
+    fn continuation_stops_at_each_encoded_part_and_tensor_boundary() {
+        use crate::{Body, Component, Dtype, Encoding, Location, Metadata, ObjectRef, Part, Tensor};
+
+        let dir = tempfile::tempdir().unwrap();
+        let scale = [1.0f32, 2.0].map(f32::to_le_bytes);
+        let scale = scale.as_flattened();
+        let mut first = vec![0xee; 4096];
+        first.extend_from_slice(&[1, 2]);
+        let chunks: [&[u8]; 6] = [&first, &[3], &[4, 5, 6], &scale[..3], &scale[3..], &[7, 8]];
+        let path = |i: usize| dir.path().join(format!("chunk-{i}"));
+        for (i, bytes) in chunks.iter().enumerate() {
+            std::fs::write(path(i), bytes).unwrap();
+        }
+        let mut header = Header::new(
+            chunks.iter().map(|v| ObjectRef::of(v)).collect(),
+            None,
+            vec![Component {
+                name: "net".into(),
+                tensors: vec![
+                    Tensor {
+                        key: "x".into(),
+                        shape: vec![2, 3],
+                        dtype: Dtype::BF16,
+                        body: Body::Encoded {
+                            encoding: Encoding::fp8_rowwise(),
+                            parts: vec![
+                                Part {
+                                    role: "weight".into(), dtype: Dtype::F8_E4M3, shape: vec![2, 3],
+                                    chunk: 0, offset: 4096, length: 6,
+                                },
+                                Part {
+                                    role: "scale".into(), dtype: Dtype::F32, shape: vec![2],
+                                    chunk: 3, offset: 0, length: 8,
+                                },
+                            ],
+                        },
+                    },
+                    Tensor {
+                        key: "y".into(),
+                        shape: vec![1],
+                        dtype: Dtype::BF16,
+                        body: Body::Data(Location { chunk: 5, offset: 0, length: 2 }),
+                    },
+                ],
+                ..Default::default()
+            }],
+            Metadata::new(),
+        ).unwrap();
+        for key in ["x", "y"] {
+            header.set_tensor_group_id("net", key, Some(3)).unwrap();
+        }
+        let plan = DirectPlan::from_logical_group(&header, "net", 3).unwrap();
+        assert_eq!(plan.region_len, 3 * ALIGN_4K);
+        let offsets: Vec<_> = plan.spans.iter().map(|s| s.region_offset).collect();
+        assert_eq!(offsets, [0, 2, 3, 4096, 4099, 8192]);
+        let reader = DirectReader::new(DirectReaderConfig { threads: 3, window_bytes: 4096, direct_io: true });
+        let mut dst = vec![0xff; plan.region_len as usize];
+        let stats = reader.read_into_host(&plan, |i| Ok(path(i)), &mut dst).unwrap();
+        assert_eq!((stats.bytes_from_disk, stats.buffered_io_bytes), (16, 16));
+        let mut expected = vec![0u8; 12288];
+        expected[..6].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+        expected[4096..4104].copy_from_slice(scale);
+        expected[8192..8194].copy_from_slice(&[7, 8]);
+        assert_eq!(dst, expected);
+
+        // The tail alone must remain readable without opening earlier chunks.
+        let mut tail = [0xFF; 7];
+        let mut sink = HostSliceSink::new(&mut tail, 4096);
+        reader.stream_range_into(&plan, 3, 6, |i| {
+            assert_eq!(i, 2);
+            Ok(path(i))
+        }, &mut sink).unwrap();
+        assert_eq!(tail, [0xFF, 0xFF, 0xFF, 4, 5, 6, 0xFF]);
     }
 
     #[test]
