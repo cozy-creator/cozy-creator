@@ -19,7 +19,6 @@ pub use doc::{
     NibbleOrder, ObjectRef, Part, Pipeline, Provenance, ScaleLayout, Span, Tensor, CONFIG_FILE,
 };
 pub use dtype::Dtype;
-pub use json::config_json;
 pub use model::{
     check_file, label, model_name, newest_by, newest_first, Model, Release, ReleaseVisibility,
     Tree, CHUNKS_DIR, ROOT_ORG,

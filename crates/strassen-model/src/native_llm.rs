@@ -21,7 +21,7 @@ use strassen::author::{
 use strassen::prelude::Lm;
 use strassen::tokenizer::{GgufTokenizerMetadata, Tokenizer};
 use strassen::{Error, Result};
-use tensorfs::format::{Body, Component as CozyComponent, Dtype as CozyDtype, config_json};
+use tensorfs::format::{Body, Component as CozyComponent, Dtype as CozyDtype};
 use tensorfs::store::Checkpoint;
 use tensorfs::{ExecLayout, GgmlQuant};
 
@@ -797,12 +797,16 @@ fn load_cozytensors_llm_tokenizer(
     )
     .or_else(|| {
         comps.iter().find_map(|c| {
-            (!c.config.is_empty()
+            if !c.config.is_empty()
                 && (c.config_name() == "tokenizer_config.json"
                     || c.config.contains_key("tokenizer_class")
                     || c.config.contains_key("added_tokens_decoder")
-                    || c.config.contains_key("chat_template")))
-            .then(|| config_json(&c.config))
+                    || c.config.contains_key("chat_template"))
+            {
+                serde_json::to_vec(&c.config).ok()
+            } else {
+                None
+            }
         })
     });
     let chat_template_bytes = find_asset_in_components(

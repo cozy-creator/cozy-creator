@@ -319,9 +319,7 @@ impl Flux2Config {
     /// Infer exact `Flux2Config` from a `tensorfs::format::Component`.
     pub fn from_component(component: &Component) -> Result<Self> {
         let mut cfg = Self::dev();
-        let json: serde_json::Value =
-            serde_json::from_slice(&tensorfs::format::config_json(&component.config))
-                .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+        let json = &component.config;
         let get_u64 = |k: &str| json.get(k).and_then(serde_json::Value::as_u64);
         let get_bool = |k: &str| json.get(k).and_then(serde_json::Value::as_bool);
 
@@ -626,10 +624,8 @@ pub fn load_flux2_turbo_lora_from_checkpoint(
             "Turbo LoRA missing 'transformer' or 'model' component".into(),
         ));
     };
-    let cfg_json: serde_json::Value =
-        serde_json::from_slice(&tensorfs::format::config_json(&comp.config))
-            .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
-    let config_alpha = cfg_json
+    let config_alpha = comp
+        .config
         .get("lora_alpha")
         .and_then(serde_json::Value::as_f64)
         .map(|v| v as f32);

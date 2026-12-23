@@ -248,9 +248,7 @@ impl Kandinsky6SRConfig {
     /// `Kandinsky6SRTransformer3DModel` JSON + tensor-shape inference).
     pub fn from_component(component: &Component) -> Result<Self> {
         let mut cfg = Self::canonical_vsr2_distill();
-        let json: serde_json::Value =
-            serde_json::from_slice(&tensorfs::format::config_json(&component.config))
-                .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+        let json = &component.config;
         let get_usize = |k: &str| json.get(k).and_then(serde_json::Value::as_u64).map(|v| v as usize);
         if let Some(v) = get_usize("in_visual_dim") {
             cfg.in_visual_dim = v;
@@ -1126,9 +1124,7 @@ impl Kandinsky6SRVaeConfig {
 
     pub fn from_component(component: &Component) -> Result<Self> {
         let mut cfg = Self::canonical();
-        let json: serde_json::Value =
-            serde_json::from_slice(&tensorfs::format::config_json(&component.config))
-                .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+        let json = &component.config;
         let get_usize = |k: &str| json.get(k).and_then(serde_json::Value::as_u64).map(|v| v as usize);
         if let Some(v) = get_usize("in_channels") {
             cfg.in_channels = v;
@@ -1956,9 +1952,7 @@ impl Kandinsky6SRLatentUpscalerConfig {
 
     pub fn from_component(component: &Component) -> Result<Self> {
         let mut cfg = Self::canonical();
-        let json: serde_json::Value =
-            serde_json::from_slice(&tensorfs::format::config_json(&component.config))
-                .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+        let json = tensorfs::format::config_value(&component.config);
         if let Some(v) = json.get("scaling_factor").and_then(serde_json::Value::as_f64) {
             cfg.scaling_factor = v;
         }

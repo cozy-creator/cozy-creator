@@ -361,7 +361,7 @@ pub(crate) fn record(ctx: &Context, m: &Machine, gpus: Option<&GpuUse>) -> outpu
             let rc_after = fields.iter().rposition(|(key, _)| {
                 matches!(
                     key.as_str(),
-                    "version" | "platform" | "phase" | "executor" | "commit" | "runtime" | "tensorfs" | "torch"
+                    "version" | "platform" | "phase" | "executor" | "commit" | "runtime" | "tensorfs"
                 )
             });
             for (idx, (key, value)) in fields.into_iter().enumerate() {

@@ -120,7 +120,7 @@ fn write_snapshot_body(
     let gpus = grid(&["GPU", "ARCH", "KERNEL", "STATE", "COMPILE", "DETAIL"], measured, gpu_rows);
     gpus.write(ctx, "attention kernels", out)?;
     let memory = grid(
-        &["GPU", "SCOPE", "KEPT", "LEASED", "STORE", "DERIVED", "STALL", "PEAK", "EXECUTOR", "COMPUTE", "EVICTED", "LEFTOVER"],
+        &["GPU", "SCOPE", "KEPT", "LEASED", "STORE", "DERIVED", "STALL", "PEAK", "COMPUTE", "EVICTED", "LEFTOVER"],
         measured,
         memory_rows,
     );
@@ -312,8 +312,8 @@ fn gpu_rows(measured: &Measured) -> Vec<Vec<String>> {
 }
 
 /// Each GPU's whole request: the bytes moved by source at their rate against the measured
-/// ceiling, the stall, the most it held, the executor's own peak, the compute bytes, what make_room took
-/// and what it still held at the end.
+/// ceiling, the stall, the most it held, the compute bytes, what make_room took and what it still
+/// held at the end.
 fn memory_rows(measured: &Measured) -> Vec<Vec<String>> {
     let bytes = |n: Option<u64>| n.map_or_else(|| "-".into(), output::bytes);
     let row = |m: &report::Memory| {
@@ -326,7 +326,6 @@ fn memory_rows(measured: &Measured) -> Vec<Vec<String>> {
             moved(&m.derived),
             duration(m.stall_ms),
             bytes(m.peak),
-            bytes(m.torch_peak),
             bytes(m.compute),
             taken(&m.evicted),
             bytes(m.leftover),

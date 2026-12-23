@@ -358,7 +358,6 @@ fn report(row: &RunRow, outcome: &v1::Outcome, frame: Option<&v1::StatusFrame>) 
             engine: frame.map(|frame| frame.node.version.clone()).filter(|v| !v.is_empty()).unwrap_or_else(|| text(&software["engine"])),
             runtime: text(&software["runtime"]),
             tensorfs: text(&software["tensorfs"]),
-            torch: String::new(),
         },
         os: frame.map(|frame| frame.node.platform.clone()).unwrap_or_default(),
         os_release: frame.map(|frame| frame.node.os_release.clone()).unwrap_or_default(),
