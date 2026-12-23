@@ -24,6 +24,7 @@ use crate::author::child::{
     CancelToken, Child, ChildDispatcher, ChildWaitPermit, Operation, SharedChildWaitPermit,
     spawn_via_dispatcher,
 };
+use crate::exec::GraphFingerprint;
 use crate::author::host_tensor::HostTensor;
 use crate::author::llm::{
     CachedConvHistory, CachedGdnState, CachedKvLayer, CachedPrefixEntry, Chat, DetokenizeOpts,
@@ -1224,6 +1225,9 @@ pub trait RequestHost {
     fn is_cuda_host(&self) -> bool {
         false
     }
+    fn supports_device_argmax(&self) -> bool {
+        false
+    }
     fn is_handle_unaliased(&self, _handle_id: u64, _max_refs: usize) -> bool {
         false
     }
@@ -1260,10 +1264,23 @@ pub trait RequestHost {
             detail: "fast mixed-output execution not supported on this RequestHost".into(),
         })
     }
+    /// Zero-allocation warm CUDA Graph single-token decode fast path for both pure-KV and
+    /// unaliased hybrid recurrent models (`cr-445`).
+    fn try_replay_warm_decode_graph(
+        &mut self,
+        _fingerprint: GraphFingerprint,
+        _host_inputs: &[&[u8]],
+        _direct_handles: &[u64],
+        _recurrent_in_handles: &[u64],
+        _recurrent_out_handles: &[u64],
+    ) -> AuthorResult<Option<Vec<u8>>> {
+        Ok(None)
+    }
     /// Live streaming delta hook invoked immediately as each committed [`TextDelta`] is produced.
     fn emit_text_delta(&mut self, _delta: &TextDelta) {}
-    /// Returns `true` when a stateful host-supplied logit filter is installed (forcing lockstep
-    /// decode until per-proposal speculative filter cloning is implemented).
+    /// Returns `true` when a stateful host-supplied logit filter (e.g. `llguidance` JSON-Schema
+    /// grammar) is installed, forcing lockstep full-vocab host logits rather than speculative
+    /// verification or on-device greedy argmax.
     fn has_logit_filter(&self) -> bool {
         false
     }
@@ -5218,6 +5235,10 @@ impl RequestHost for SessionRequestHost<'_> {
         self.session.target().is_cuda
     }
 
+    fn supports_device_argmax(&self) -> bool {
+        self.session.backend().engine().has_nan_safe_argmax_f32()
+    }
+
     fn is_handle_unaliased(&self, handle_id: u64, max_refs: usize) -> bool {
         let Some(dev_id) = self.handles.get(&handle_id) else {
             return false;
@@ -5385,6 +5406,59 @@ impl RequestHost for SessionRequestHost<'_> {
         Ok((logits_bytes, dev_outputs))
     }
 
+    fn try_replay_warm_decode_graph(
+        &mut self,
+        fingerprint: GraphFingerprint,
+        host_inputs: &[&[u8]],
+        direct_handles: &[u64],
+        recurrent_in_handles: &[u64],
+        recurrent_out_handles: &[u64],
+    ) -> AuthorResult<Option<Vec<u8>>> {
+        if let Some(err) = self.wait_permit_error() {
+            return Err(err);
+        }
+        let mut dev_refs = Vec::with_capacity(direct_handles.len());
+        for &hid in direct_handles {
+            let Some(dev) = self.handles.get(&hid) else {
+                return Ok(None);
+            };
+            dev_refs.push(dev);
+        }
+        let mut rec_in_refs = Vec::with_capacity(recurrent_in_handles.len());
+        for &hid in recurrent_in_handles {
+            let Some(dev) = self.handles.get(&hid) else {
+                return Ok(None);
+            };
+            rec_in_refs.push(dev);
+        }
+        let mut rec_out_refs = Vec::with_capacity(recurrent_out_handles.len());
+        for &hid in recurrent_out_handles {
+            let Some(dev) = self.handles.get(&hid) else {
+                return Ok(None);
+            };
+            rec_out_refs.push(dev);
+        }
+        let out = self.session.try_replay_warm_decode_graph(
+            fingerprint,
+            host_inputs,
+            &dev_refs,
+            &rec_in_refs,
+            &rec_out_refs,
+        )?;
+        if out.is_some() {
+            let st = self.session.stats();
+            let h2d = st.host_to_device_input_bytes_last_run;
+            let d2h = st.device_to_host_output_bytes_last_run;
+            self.run_io_history.push((h2d, d2h));
+            self.transfer_totals.graph_h2d_bytes =
+                self.transfer_totals.graph_h2d_bytes.saturating_add(h2d);
+            self.transfer_totals.graph_d2h_bytes =
+                self.transfer_totals.graph_d2h_bytes.saturating_add(d2h);
+            self.transfer_totals.host_sync_count =
+                self.transfer_totals.host_sync_count.saturating_add(1);
+        }
+        Ok(out)
+    }
     fn emit_text_delta(&mut self, delta: &TextDelta) {
         if let Some(cb) = self.text_delta_cb.as_mut() {
             cb(delta);
