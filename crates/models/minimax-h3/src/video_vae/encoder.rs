@@ -2,6 +2,8 @@
 //! Developer API (`Ops<'g>` + `Request<'r>`), shared across `minimax-h3`, `minimax-h3-image`,
 //! `p-h3-image`, and `orbit` / Regenerate-2K.
 
+use std::time::Instant;
+
 use serde::{Deserialize, Serialize};
 use strassen::author::BiasMode;
 use strassen::prelude::*;
@@ -351,6 +353,7 @@ pub async fn encode_h3_vae_clip_f32(
     act_dtype: DType,
     use_tiling: bool,
 ) -> Result<(Vec<f32>, [usize; 5])> {
+    req.check_cancelled()?;
     let [b, c, t, h, w] = shape;
     if c != cfg.in_channels {
         return Err(MinimaxH3Error::Geometry(format!(
@@ -382,6 +385,7 @@ pub async fn encode_h3_vae_clip_f32(
     let mut encoded_tiles: Vec<(Vec<f32>, Vec<usize>)> = Vec::with_capacity(tile_coords.len());
     if t == 1 && grid.all_tiles_same_size() && cfg.tile_batch_size > 1 {
         for chunk in tile_coords.chunks(cfg.tile_batch_size) {
+            req.check_cancelled()?;
             let mut extracted = Vec::with_capacity(chunk.len());
             for &(ys, yl, xs, xl) in chunk {
                 let (yt, ysh) = slice_axis_f32(ncthw, &shape, 3, ys, yl)?;
@@ -399,6 +403,7 @@ pub async fn encode_h3_vae_clip_f32(
         }
     } else {
         for &(ys, yl, xs, xl) in &tile_coords {
+            req.check_cancelled()?;
             let (yt, ysh) = slice_axis_f32(ncthw, &shape, 3, ys, yl)?;
             let (tile, tsh) = slice_axis_f32(&yt, &ysh, 4, xs, xl)?;
             let tsh5: [usize; 5] = tsh.try_into().unwrap();
@@ -420,8 +425,12 @@ pub async fn encode_h3_vae_clip_f32(
     Ok((stitched, st5))
 }
 
+/// Default progress stage emitted per 17-frame clip during multi-frame H3 VAE encoding.
+pub const H3_VAE_ENCODE_PROGRESS_STAGE: &str = "encoding reference video";
+
 /// Encode a 1-frame image (`T == 1`) or multi-frame clip (`T >= 1`) into posterior moments
-/// `[B, 2 * latent_channels, T_lat, H/16, W/16]`.
+/// `[B, 2 * latent_channels, T_lat, H/16, W/16]`, reporting per-clip (`17`-frame) progress and
+/// checking cancellation cleanly between clips (and tiles).
 pub async fn encode_h3_vae_moments_f32(
     req: &mut Request<'_>,
     slot: &str,
@@ -431,33 +440,67 @@ pub async fn encode_h3_vae_moments_f32(
     act_dtype: DType,
     use_tiling: bool,
 ) -> Result<(Vec<f32>, [usize; 5])> {
+    encode_h3_vae_moments_f32_with_stage(
+        req,
+        slot,
+        cfg,
+        ncthw,
+        shape,
+        act_dtype,
+        use_tiling,
+        H3_VAE_ENCODE_PROGRESS_STAGE,
+    )
+    .await
+}
+
+/// Same as [`encode_h3_vae_moments_f32`] with an explicit progress stage label (e.g.
+/// `"encoding reference video"` or `"encoding_draft"`).
+#[allow(clippy::too_many_arguments)]
+pub async fn encode_h3_vae_moments_f32_with_stage(
+    req: &mut Request<'_>,
+    slot: &str,
+    cfg: &H3VaeEncoderConfig,
+    ncthw: &[f32],
+    shape: [usize; 5],
+    act_dtype: DType,
+    use_tiling: bool,
+    progress_stage: &str,
+) -> Result<(Vec<f32>, [usize; 5])> {
+    req.check_cancelled()?;
     let num_frames = shape[2];
     let plan = TemporalEncodePlan::build(num_frames, cfg.clip_length, cfg.token_drop)?;
     if plan.single_frame {
         return encode_h3_vae_clip_f32(req, slot, cfg, ncthw, shape, act_dtype, use_tiling).await;
     }
 
-    let (padded_buf, padded_sh) = if plan.pad_frames > 0 {
-        let (last_f, last_sh) = slice_axis_f32(ncthw, &shape, 2, num_frames - 1, 1)?;
-        let mut parts: Vec<(&[f32], &[usize])> = Vec::with_capacity(1 + plan.pad_frames);
-        parts.push((ncthw, &shape));
-        for _ in 0..plan.pad_frames {
-            parts.push((last_f.as_slice(), last_sh.as_slice()));
-        }
-        let (b, s) = concat_axis_f32(&parts, 2)?;
-        (b, <[usize; 5]>::try_from(s).unwrap())
-    } else {
-        (ncthw.to_vec(), shape)
-    };
+    let t_start = Instant::now();
+    if !progress_stage.is_empty() {
+        req.stage(progress_stage);
+    }
 
     let mut clip_moments: Vec<(Vec<f32>, Vec<usize>)> = Vec::with_capacity(plan.num_clips);
     for c in 0..plan.num_clips {
-        let (clip, csh) =
-            slice_axis_f32(&padded_buf, &padded_sh, 2, c * plan.clip_length, plan.clip_length)?;
+        req.check_cancelled()?;
+        let start = c * plan.clip_length;
+        let available = num_frames.saturating_sub(start).min(plan.clip_length);
+        let (clip, csh) = if available == plan.clip_length {
+            slice_axis_f32(ncthw, &shape, 2, start, plan.clip_length)?
+        } else {
+            let pad = plan.clip_length - available;
+            let (head, head_sh) = slice_axis_f32(ncthw, &shape, 2, start, available)?;
+            let (last_f, last_sh) = slice_axis_f32(ncthw, &shape, 2, num_frames - 1, 1)?;
+            let mut parts: Vec<(&[f32], &[usize])> = Vec::with_capacity(1 + pad);
+            parts.push((head.as_slice(), head_sh.as_slice()));
+            for _ in 0..pad {
+                parts.push((last_f.as_slice(), last_sh.as_slice()));
+            }
+            concat_axis_f32(&parts, 2)?
+        };
         let csh5: [usize; 5] = csh.try_into().unwrap();
         let (m, msh) =
             encode_h3_vae_clip_f32(req, slot, cfg, &clip, csh5, act_dtype, use_tiling).await?;
         clip_moments.push((m, msh.to_vec()));
+        req.progress(c + 1, plan.num_clips, progress_stage);
     }
 
     let (all_m, all_sh) = if clip_moments.len() == 1 {
@@ -468,7 +511,7 @@ pub async fn encode_h3_vae_moments_f32(
         concat_axis_f32(&refs, 2)?
     };
 
-    if plan.token_drop > 0 {
+    let result = if plan.token_drop > 0 {
         let t_lat = all_sh[2];
         if t_lat <= plan.token_drop {
             return Err(MinimaxH3Error::Geometry(format!(
@@ -477,15 +520,27 @@ pub async fn encode_h3_vae_moments_f32(
             )));
         }
         let (trimmed, tr_sh) = slice_axis_f32(&all_m, &all_sh, 2, 0, t_lat - plan.token_drop)?;
-        Ok((trimmed, tr_sh.try_into().unwrap()))
+        (trimmed, tr_sh.try_into().unwrap())
     } else {
-        Ok((all_m, all_sh.try_into().unwrap()))
-    }
+        (all_m, all_sh.try_into().unwrap())
+    };
+    tracing::info!(
+        num_frames,
+        num_clips = plan.num_clips,
+        clip_length = plan.clip_length,
+        height = shape[3],
+        width = shape[4],
+        use_tiling,
+        total_ms = format_args!("{:.2}", t_start.elapsed().as_secs_f64() * 1000.0),
+        "H3VaeEncoder multi-frame encode complete"
+    );
+    Ok(result)
 }
 
 /// Full MiniMax-H3 condition-encoding pipeline (`encode_vae_condition`):
 /// `encode_moments` -> deterministic posterior sample (`seed = 42`) -> IEEE-754 FP16 round-trip
 /// -> per-channel `(z - latents_mean) / latents_std`.
+#[allow(clippy::too_many_arguments)]
 pub async fn encode_h3_vae_condition_f32(
     req: &mut Request<'_>,
     slot: &str,
@@ -496,8 +551,44 @@ pub async fn encode_h3_vae_condition_f32(
     use_tiling: bool,
     seed: Option<u64>,
 ) -> Result<(Vec<f32>, [usize; 5])> {
-    let (moments, msh) =
-        encode_h3_vae_moments_f32(req, slot, cfg, ncthw, shape, act_dtype, use_tiling).await?;
+    encode_h3_vae_condition_f32_with_stage(
+        req,
+        slot,
+        cfg,
+        ncthw,
+        shape,
+        act_dtype,
+        use_tiling,
+        seed,
+        H3_VAE_ENCODE_PROGRESS_STAGE,
+    )
+    .await
+}
+
+/// Same as [`encode_h3_vae_condition_f32`] with an explicit per-clip progress stage label.
+#[allow(clippy::too_many_arguments)]
+pub async fn encode_h3_vae_condition_f32_with_stage(
+    req: &mut Request<'_>,
+    slot: &str,
+    cfg: &H3VaeEncoderConfig,
+    ncthw: &[f32],
+    shape: [usize; 5],
+    act_dtype: DType,
+    use_tiling: bool,
+    seed: Option<u64>,
+    progress_stage: &str,
+) -> Result<(Vec<f32>, [usize; 5])> {
+    let (moments, msh) = encode_h3_vae_moments_f32_with_stage(
+        req,
+        slot,
+        cfg,
+        ncthw,
+        shape,
+        act_dtype,
+        use_tiling,
+        progress_stage,
+    )
+    .await?;
     let inner = msh[2] * msh[3] * msh[4];
     let mut z = sample_posterior_f32(
         &moments,
@@ -509,4 +600,176 @@ pub async fn encode_h3_vae_condition_f32(
     round_trip_f16_slice(&mut z);
     cfg.latent_stats()?.normalize_slice_in_place(&mut z, msh[0])?;
     Ok((z, [msh[0], cfg.latent_channels, msh[2], msh[3], msh[4]]))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use strassen::author::CheckpointWeightStore;
+    use strassen::ctx::StepCtx;
+    use strassen::engine::Engine;
+    use strassen::SmArch;
+    use strassen_model::{HostAuthorSession, LocalRunHarness, ModelError, RunCtx, RunProgressSink};
+
+    use super::*;
+
+    fn tiny_encoder_cfg() -> H3VaeEncoderConfig {
+        H3VaeEncoderConfig {
+            in_channels: 3,
+            latent_channels: 2,
+            block_out_channels: vec![4],
+            layers_per_block: 1,
+            spatial_downsample_factors: vec![1],
+            temporal_downsample_factors: vec![1],
+            norm_num_groups: 2,
+            norm_eps: 1e-6,
+            clip_length: CLIP_LENGTH,
+            token_drop: 3,
+            tile_size: TILE_SIZE,
+            min_overlap: MIN_OVERLAP,
+            tile_batch_size: 1,
+            latents_mean: vec![0.0; 2],
+            latents_std: vec![1.0; 2],
+        }
+    }
+
+    fn tiny_encoder_host() -> HostAuthorSession {
+        let engine = Engine::cpu(SmArch::Sm89);
+        let store = Arc::new(CheckpointWeightStore::new());
+        let slot = "vae_encoder";
+        let conv3 = |k: &str, oc: usize, ic: usize| {
+            store
+                .insert_f32(slot, &format!("{k}.weight"), [oc, ic, 3, 3, 3], &vec![0.01; oc * ic * 27])
+                .unwrap();
+            store
+                .insert_f32(slot, &format!("{k}.bias"), [oc], &vec![0.0; oc])
+                .unwrap();
+        };
+        let gn = |k: &str, c: usize| {
+            store
+                .insert_f32(slot, &format!("{k}.weight"), [c], &vec![1.0; c])
+                .unwrap();
+            store
+                .insert_f32(slot, &format!("{k}.bias"), [c], &vec![0.0; c])
+                .unwrap();
+        };
+        conv3("encoder.conv_in", 4, 3);
+        gn("encoder.down_blocks.0.resnets.0.norm1", 4);
+        conv3("encoder.down_blocks.0.resnets.0.conv1", 4, 4);
+        gn("encoder.down_blocks.0.resnets.0.norm2", 4);
+        conv3("encoder.down_blocks.0.resnets.0.conv2", 4, 4);
+        gn("encoder.norm_out", 4);
+        conv3("encoder.conv_out", 4, 4);
+        store
+            .insert_f32(slot, "quant_conv.weight", [4, 4, 1, 1, 1], &vec![0.01; 16])
+            .unwrap();
+        store
+            .insert_f32(slot, "quant_conv.bias", [4], &vec![0.0; 4])
+            .unwrap();
+        HostAuthorSession::open_cpu(engine, store).unwrap()
+    }
+
+    #[test]
+    fn multi_frame_vae_encode_reports_per_17_frame_clip_progress() {
+        let cfg = tiny_encoder_cfg();
+        let mut host = tiny_encoder_host();
+        let mut harness = LocalRunHarness::new();
+        let shape = [1, 3, 35, 2, 2]; // ceil(35 / 17) = 3 clips of 17 frames
+        let ncthw = vec![0.1_f32; 3 * 35 * 2 * 2];
+
+        let out_shape = {
+            let mut ctx = harness.ctx().unwrap();
+            let env = (&cfg, &ncthw, shape);
+            host.run_request_with(&mut ctx, 1, &env, |req, (c, data, sh)| {
+                Box::pin(async move {
+                    let (_vals, out_sh) = encode_h3_vae_moments_f32(
+                        req,
+                        "vae_encoder",
+                        c,
+                        data,
+                        *sh,
+                        DType::F32,
+                        false,
+                    )
+                    .await
+                    .map_err(|e| e.into_author_error("test_encode"))?;
+                    Ok(out_sh)
+                })
+            })
+            .unwrap()
+        };
+
+        assert_eq!(out_shape, [1, 4, 3 * CLIP_LENGTH - 3, 2, 2]);
+        assert_eq!(harness.sink.stages, vec![H3_VAE_ENCODE_PROGRESS_STAGE]);
+        assert_eq!(
+            harness.sink.progress_events,
+            vec![(1, 3, None), (2, 3, None), (3, 3, None)]
+        );
+    }
+
+    #[test]
+    fn multi_frame_vae_encode_stops_between_clips_on_cancel() {
+        struct CancelAfterFirstClip {
+            cancel: Arc<AtomicBool>,
+            events: Vec<(usize, usize)>,
+        }
+        impl RunProgressSink for CancelAfterFirstClip {
+            fn on_progress(&mut self, step: usize, total: usize, _sigma: Option<f64>) {
+                self.events.push((step, total));
+                if step == 1 {
+                    self.cancel.store(true, Ordering::Release);
+                }
+            }
+        }
+
+        let cfg = tiny_encoder_cfg();
+        let mut host = tiny_encoder_host();
+        let harness = LocalRunHarness::new();
+        let cancel = Arc::clone(&harness.cancel);
+        let mut sink = CancelAfterFirstClip {
+            cancel,
+            events: Vec::new(),
+        };
+        let shape = [1, 3, 35, 2, 2];
+        let ncthw = vec![0.1_f32; 3 * 35 * 2 * 2];
+
+        let res = {
+            let step_ctx = StepCtx::with_engine(Arc::clone(&harness.engine), 4 * 1024 * 1024).unwrap();
+            let mut ctx = RunCtx::new(
+                Arc::clone(&harness.engine),
+                step_ctx,
+                &harness.weights,
+                harness.text_encoder.as_ref(),
+                &harness.staged_inputs,
+                &mut sink,
+                harness.tap_recorder.clone(),
+                harness.yield_gate.clone(),
+                Arc::clone(&harness.cancel),
+            );
+            let env = (&cfg, &ncthw, shape);
+            host.run_request_with(&mut ctx, 1, &env, |req, (c, data, sh)| {
+                Box::pin(async move {
+                    encode_h3_vae_moments_f32(
+                        req,
+                        "vae_encoder",
+                        c,
+                        data,
+                        *sh,
+                        DType::F32,
+                        false,
+                    )
+                    .await
+                    .map_err(|e| e.into_author_error("test_encode_cancel"))
+                })
+            })
+        };
+
+        assert!(
+            matches!(res, Err(ModelError::Cancelled)),
+            "expected ModelError::Cancelled after clip 1, got {res:?}"
+        );
+        assert_eq!(sink.events, vec![(1, 3)]);
+    }
 }

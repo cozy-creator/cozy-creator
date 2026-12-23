@@ -97,7 +97,9 @@ use crate::video_vae::decoder::{
     H3DecoderMode, H3ViTDecoderConfig, Rgb8FrameChunk, decode_h3_vit_video_streaming_rgb8,
     estimate_h3_video_decode_working_set_bytes, select_h3_video_decode_tiling,
 };
-use crate::video_vae::encoder::{H3VaeEncoderConfig, encode_h3_vae_condition_f32};
+use crate::video_vae::encoder::{
+    H3_VAE_ENCODE_PROGRESS_STAGE, H3VaeEncoderConfig, encode_h3_vae_condition_f32_with_stage,
+};
 use crate::video_vae::tiling::{
     CONDITION_POSTERIOR_SEED, LatentStats, normalize_rgb8_frames_to_ncthw,
 };
@@ -2144,6 +2146,7 @@ fn prepare_visual_condition_cpu(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn encode_visual_condition_on_request(
     req: &mut Request<'_>,
     enc_cfg: &H3VaeEncoderConfig,
@@ -2152,9 +2155,10 @@ async fn encode_visual_condition_on_request(
     num_frames: usize,
     height: u32,
     width: u32,
+    progress_stage: &str,
 ) -> AuthorResult<([usize; 5], Vec<f32>)> {
     let shape = [1usize, 3, num_frames, height as usize, width as usize];
-    let out = encode_h3_vae_condition_f32(
+    let out = encode_h3_vae_condition_f32_with_stage(
         req,
         VAE_ENCODER_SLOT,
         enc_cfg,
@@ -2163,6 +2167,7 @@ async fn encode_visual_condition_on_request(
         enc_dtype,
         true,
         Some(CONDITION_POSTERIOR_SEED),
+        progress_stage,
     )
     .await
     .map_err(|e| e.into_author_error("h3_vae_encode_condition"))?;
@@ -2199,6 +2204,7 @@ async fn finish_visual_condition_on_request(
                 num_frames,
                 height,
                 width,
+                H3_VAE_ENCODE_PROGRESS_STAGE,
             )
             .await?;
             meta.reference_memo
@@ -2825,7 +2831,12 @@ pub async fn execute_minimax_h3_on_request(
     let vae_id_str = &meta.vae_identity;
 
     if !decoded_refs.is_empty() {
-        req.stage("encoding reference images");
+        let has_ref_video = decoded_refs.iter().any(|r| r.kind == RefKind::Video);
+        req.stage(if has_ref_video {
+            H3_VAE_ENCODE_PROGRESS_STAGE
+        } else {
+            "encoding reference images"
+        });
     }
 
     let guide_frame_cap =
@@ -4357,6 +4368,7 @@ async fn encode_upscale_draft_video_on_request(
         aligned_frames,
         draft_h,
         draft_w,
+        "encoding_draft",
     )
     .await
 }
@@ -4504,14 +4516,12 @@ pub async fn execute_minimax_h3_upscale_on_request(
                 ));
                 req.stage("encoding_draft");
                 let encoded = encode_upscale_draft_video_on_request(req, &meta, &src, draft_hw).await?;
-                req.progress(1, 1, "encoding_draft");
                 encoded
             }
         }
     } else {
         req.stage("encoding_draft");
         let encoded = encode_upscale_draft_video_on_request(req, &meta, &src, draft_hw).await?;
-        req.progress(1, 1, "encoding_draft");
         encoded
     };
 

@@ -17,8 +17,9 @@ pub use decoder::{
     resolve_h3_vae_quant_policy, resolve_h3_vae_tile_batch_size, select_h3_video_decode_tiling,
 };
 pub use encoder::{
-    H3VaeEncoderConfig, encode_h3_vae_clip_f32, encode_h3_vae_condition_f32,
-    encode_h3_vae_moments_f32, forward_h3_vae_encoder_clip,
+    H3_VAE_ENCODE_PROGRESS_STAGE, H3VaeEncoderConfig, encode_h3_vae_clip_f32,
+    encode_h3_vae_condition_f32, encode_h3_vae_condition_f32_with_stage,
+    encode_h3_vae_moments_f32, encode_h3_vae_moments_f32_with_stage, forward_h3_vae_encoder_clip,
 };
 pub use tiling::{
     CLIP_LENGTH, CONDITION_POSTERIOR_SEED, DEFAULT_LATENT_CHANNELS, FRAME_OVERLAP,
