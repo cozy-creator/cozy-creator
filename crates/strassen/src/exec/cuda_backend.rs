@@ -31769,8 +31769,7 @@ mod qwen4_primitives_tests {
             }
         }
 
-        // Build a 3-block streaming graph (same pattern as streamed 2 MiB RingSlot test, scaled down
-        // to 64 KiB/block with a tight 128 KiB VRAM cap so the planner emits WeightH2D).
+        // Three small blocks exercise streaming without a large CPU fixture.
         let mut r = MemoryWeightResolver::new();
         let mut raw_bytes = Vec::new();
         let mut offsets = BTreeMap::new();
@@ -31811,10 +31810,11 @@ mod qwen4_primitives_tests {
         })
         .unwrap();
 
-        // Force streaming tier via tight budget.
+        // The planner reserves one VMM page for activations and one for a streamed block.
+        let cap = 2 * crate::exec::planner::VMM_PAGE_GRANULARITY_BYTES;
         let budget = HardwareBudget {
-            usable_vram_bytes: 160 * 1024,
-            vram_cap_bytes: Some(160 * 1024),
+            usable_vram_bytes: cap,
+            vram_cap_bytes: Some(cap),
             pcie_h2d_gbps: 25.0,
             steps: 3,
             block_compute_ms_hint: 1.0,
