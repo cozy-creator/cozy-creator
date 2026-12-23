@@ -552,6 +552,7 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     // Quantized lanes, W8A8 and (on sm_120/121) W4A4; `gemm_nvfp4` keeps BF16 activations on sm_100/103.
     quant_gemm("gemm_int8_mma", SmMask::INT8_MMA, WeightEncoding::Int8, quant_linear(OperandQuant::Int8, WeightFidelity::Int8, Accumulation::I32), WorkspaceRule::Prepared { query: "quantize_int8_hadamard" }),
     quant_gemm("gemm_fp8_tma", SmMask::FP8_TMA, WeightEncoding::Fp8, quant_linear(OperandQuant::Fp8, WeightFidelity::Fp8, Accumulation::F32), WorkspaceRule::Prepared { query: "quantize_fp8_rowwise" }),
+    KernelRow { kernel_id: "cublaslt_matmul_fp8", source: KernelSource::CublasLt, op_tag: OpTag::Linear, sm_mask: SmMask::SM89, activation: BF16, encoding: EncodingMatch::Exact(WeightEncoding::Fp8), effects: quant_linear(OperandQuant::Fp8, WeightFidelity::Fp8, Accumulation::F32), workspace: CUBLASLT_WORKSPACE, priority: 20, ..BASE },
     quant_gemm("gemm_nvfp4", SmMask::NVFP4, WeightEncoding::NvFp4, quant_linear(OperandQuant::NvFp4, WeightFidelity::NvFp4, Accumulation::F32), ZERO),
     // Native GGML block-quantized linears (`strassen_ggml_mmvq` for M <= 8 decode, `strassen_ggml_mmq` for M > 8 prefill).
     KernelRow { activation: DTypeMask::FLOAT, effects: GGML_Q8_0_LINEAR_EFFECTS, workspace: WorkspaceRule::Prepared { query: "ggml_linear_workspace_bytes" }, priority: 10, ..backend("cuda_backend::ggml_q8_0_linear", OpTag::Linear, W_GGML_Q8_0) },
@@ -1424,5 +1425,47 @@ mod tests {
         let c_f16 = select_kernels_for_graph(&g_f16, ExecTarget::Sm120).unwrap();
         assert_eq!(c_f16[0].kernel_id, "cuda_backend::single_head_sdpa_tiled_f16");
         assert_eq!(c_f16[0].effects.accumulation, Accumulation::F16);
+    }
+
+    #[test]
+    fn fp8_linear_selects_cublaslt_on_sm89_tma_on_sm90_plus_and_refuses_sm86() {
+        use crate::exec::graph::WeightRef;
+
+        let mut gb = GraphBuilder::new();
+        let x = gb.input("x", TensorDesc::contiguous(vec![16, 256], DType::Bf16));
+        let w = WeightRef::new(
+            "model",
+            "proj.weight",
+            WeightEncoding::Fp8.device_bytes(&[64, 256]).unwrap(),
+            WeightEncoding::Fp8,
+        );
+        let y = gb.linear(
+            "fp8_lin",
+            x,
+            256,
+            64,
+            w,
+            None,
+            PrecisionReq::for_weight_encoding(WeightEncoding::Fp8),
+        );
+        gb.mark_output(y);
+        let g = gb.finish().expect("fp8 graph");
+
+        assert_eq!(
+            chosen(&g, ExecTarget::Sm89).unwrap().kernel_id,
+            "cublaslt_matmul_fp8"
+        );
+        assert_eq!(
+            chosen(&g, ExecTarget::Sm90).unwrap().kernel_id,
+            "gemm_fp8_tma"
+        );
+        assert_eq!(
+            chosen(&g, ExecTarget::Sm120).unwrap().kernel_id,
+            "gemm_fp8_tma"
+        );
+        assert!(matches!(
+            chosen(&g, ExecTarget::Sm86),
+            Err(PlanError::KernelSelectionRefused { .. })
+        ));
     }
 }

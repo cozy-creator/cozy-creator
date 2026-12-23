@@ -1181,6 +1181,9 @@ impl<B: ExecBackend> ComputeHost for LocalComputeHost<B> {
         if self.spec.is_cancelled() {
             return Err(AuthorError::Cancelled);
         }
+        if let Some(permit) = self.wait_permit.as_deref() {
+            permit.ensure_device_ready()?;
+        }
         let cache_hit = self.plan_cache.contains_key(&graph.fingerprint);
         if !cache_hit {
             let ladder = compile_plan_for(graph, &self.backend, &self.spec.hw_budget)?;

@@ -1204,6 +1204,12 @@ pub trait RequestHost {
             .as_deref()
             .and_then(ChildWaitPermit::reacquire_error)
     }
+    fn ensure_device_ready(&self) -> AuthorResult<()> {
+        if let Some(permit) = self.child_wait_permit() {
+            permit.ensure_device_ready()?;
+        }
+        Ok(())
+    }
     fn default_weight_slot(&self) -> &str {
         WeightSlot::DEFAULT
     }
@@ -2363,6 +2369,16 @@ impl<'r> Request<'r> {
             store.register_host_image(host_image, enc)
         })();
         Pending::ready(res)
+    }
+
+    /// Stage a preprocessed raw [`HostImage`] into the request's `ArtifactStore` with zero image
+    /// codec compression and a deterministic pixel content digest (for feeding resized references
+    /// into [`Self::encode_text`] while preserving `req.reusable()` cache hits and RAII cleanup).
+    pub fn stage_host_image(&mut self, host_image: HostImage) -> AuthorResult<Image> {
+        self.check_cancelled()?;
+        let store_arc = self.host.borrow().artifact_store()?;
+        let mut store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
+        store.register_raw_image(host_image)
     }
 
     /// Open a [`Video`] artifact handle into a disk-spooled windowed [`VideoReader<'r>`]
@@ -4937,6 +4953,8 @@ impl<'a> SessionRequestHost<'a> {
 
 impl Drop for SessionRequestHost<'_> {
     fn drop(&mut self) {
+        // Reacquire any lazily-suspended GPU grant before flushing or freeing GPU handles.
+        let _ = <Self as RequestHost>::ensure_device_ready(self);
         // Persist any staged `.reusable()` entries BEFORE releasing handles (`A15`).
         <Self as RequestHost>::flush_reusable_commits(self);
         if self.tap_sink.is_some() {
@@ -5150,9 +5168,7 @@ impl RequestHost for SessionRequestHost<'_> {
         graph: &OpGraph,
         input_handles: &[u64],
     ) -> AuthorResult<Vec<HandleRecord>> {
-        if let Some(err) = self.wait_permit_error() {
-            return Err(err);
-        }
+        self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
         if input_handles.len() != graph.inputs.len() {
             return Err(AuthorError::InvalidOp {
@@ -5230,9 +5246,7 @@ impl RequestHost for SessionRequestHost<'_> {
         graph: &OpGraph,
         inputs: &[FastGraphInput<'_>],
     ) -> AuthorResult<Vec<Vec<u8>>> {
-        if let Some(err) = self.wait_permit_error() {
-            return Err(err);
-        }
+        self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
         if inputs.len() != graph.inputs.len() {
             return Err(AuthorError::InvalidOp {
@@ -5438,7 +5452,6 @@ impl RequestHost for SessionRequestHost<'_> {
         }
         Ok(out)
     }
-
     fn emit_text_delta(&mut self, delta: &TextDelta) {
         if let Some(cb) = self.text_delta_cb.as_mut() {
             cb(delta);
@@ -5494,6 +5507,7 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn import_host_tensor(&mut self, tensor: HostTensor) -> AuthorResult<HandleRecord> {
+        self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
         let byte_len = tensor.bytes().len() as u64;
         let desc = tensor.desc().clone();
@@ -5504,6 +5518,7 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn readback_handle(&mut self, handle_id: u64) -> AuthorResult<HostTensor> {
+        self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
         let dev_id = self.lookup_device("readback", handle_id)?.clone();
         let desc = dev_id.desc().clone();
@@ -5524,6 +5539,7 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn create_noise(&mut self, spec: &NoiseSpec) -> AuthorResult<HandleRecord> {
+        self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
         let (desc, bytes) = generate_noise_bytes(spec)?;
         let dev_id = self.session.import_tensor(desc, &bytes)?;
@@ -5535,12 +5551,14 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn create_zeros(&mut self, desc: TensorDesc) -> AuthorResult<HandleRecord> {
+        self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
         let dev_id = self.session.alloc_zeroed_tensor(desc)?;
         Ok(self.register_device_handle(dev_id))
     }
 
     fn create_scalar_f32(&mut self, value: f32) -> AuthorResult<HandleRecord> {
+        self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
         let desc = TensorDesc::contiguous(Vec::new(), DType::F32);
         let dev_id = self.session.import_tensor(desc, &value.to_le_bytes())?;
@@ -5550,6 +5568,7 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn create_scalar_i64(&mut self, value: i64) -> AuthorResult<HandleRecord> {
+        self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
         let desc = TensorDesc::contiguous(Vec::new(), DType::I64);
         let dev_id = self.session.import_tensor(desc, &value.to_le_bytes())?;
@@ -5559,6 +5578,7 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn create_state(&mut self, initial_handle: u64) -> AuthorResult<(u64, u64, TensorDesc)> {
+        self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
         let dev_id = self.lookup_device("create_state", initial_handle)?.clone();
         let desc = dev_id.desc().clone();

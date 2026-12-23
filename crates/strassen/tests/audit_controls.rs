@@ -1021,16 +1021,26 @@ fn child_events_next_releases_and_reacquires_wait_permit() {
                 total: 2,
                 message: "running".into(),
             });
-            assert!(matches!(next_fut.as_mut().poll(&mut cx), Poll::Ready(Some(_))));
+            assert!(matches!(
+                next_fut.as_mut().poll(&mut cx),
+                Poll::Ready(Ok(Some(_)))
+            ));
+            // Permit stays lazily suspended across event return so host-only parent code can
+            // inspect the event and cancel a live 1-GPU child without blocking in reacquisition.
+            assert!(
+                !held.load(Ordering::SeqCst),
+                "ChildEvents::next must keep permit lazily suspended across first-event return"
+            );
             comp.complete(Ok("1".to_owned()));
         }
+        drop(events);
+        // Awaiting child completion (or next device access) lazily reacquires the parent permit.
+        assert_eq!(ready(child).unwrap(), 1);
         assert!(
             held.load(Ordering::SeqCst),
-            "ChildEvents::next must reacquire parent wait permit upon waking"
+            "awaiting child completion must lazily reacquire parent wait permit"
         );
         assert_eq!(reacquired.load(Ordering::SeqCst), 1);
-        drop(events);
-        assert_eq!(ready(child).unwrap(), 1);
     });
 }
 

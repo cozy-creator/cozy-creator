@@ -256,6 +256,27 @@ impl Drop for PermitReleaseGuard {
 pub trait ChildWaitPermit: Send + Sync {
     fn suspend_for_child_wait(&self) -> AuthorResult<PermitReleaseGuard>;
 
+    /// Lazily release the parent GPU grant for an event-stream wait (`ChildEvents::next()`)
+    /// without blocking in reacquisition when an event arrives. Host-only parent code (such as
+    /// inspecting the first event and cancelling the live child) may run immediately while the
+    /// child still holds the GPU; the next device access or request completion calls
+    /// [`Self::ensure_device_ready`] to reacquire the grant cleanly.
+    fn suspend_until_device_access(&self) -> AuthorResult<()> {
+        Err(AuthorError::Unsupported {
+            op: "suspend_until_device_access".into(),
+            detail: "wait permit does not support deferred event-stream suspension (wrap in SharedChildWaitPermit)".into(),
+        })
+    }
+
+    /// Reacquire any lazily-suspended GPU grant before performing device work (compute, H2D/D2H,
+    /// tensor import/readback, or finishing a request) and surface any sticky reacquire failure.
+    fn ensure_device_ready(&self) -> AuthorResult<()> {
+        if let Some(err) = self.reacquire_error() {
+            return Err(err);
+        }
+        Ok(())
+    }
+
     /// Sticky failure recorded if a prior GPU grant reacquisition failed when dropping a
     /// [`PermitReleaseGuard`] (`review-5400-delta` A15). When `Some`, the parent MUST NOT
     /// silently continue computing without a valid grant.
@@ -266,16 +287,19 @@ pub trait ChildWaitPermit: Send + Sync {
 
 struct ActiveSuspension {
     waiters: usize,
+    deferred_reacquire: bool,
     guard: Option<PermitReleaseGuard>,
 }
 
 /// Per-request reference-counted [`ChildWaitPermit`] sharing one underlying suspension guard
-/// across concurrent child waiters (e.g. `join(a, b)`, `Children`) (`review-5400-delta` A2).
+/// across concurrent child waiters (e.g. `join(a, b)`, `Children`) and lazy event-stream waits
+/// (`ChildEvents::next()`) (`review-5400-delta` A2, Codex #5419 review item #2).
 ///
 /// The first active waiter calls the underlying `suspend_for_child_wait()`; concurrent waiters
 /// increment the refcount and share the same suspension cleanly without triggering double-release
 /// refusals; the underlying guard drops (reacquiring the parent grant) ONLY when the last waiter
-/// drops.
+/// drops AND no deferred event-stream suspension is pending, or when [`Self::ensure_device_ready`]
+/// is invoked before the next device access.
 pub struct SharedChildWaitPermit {
     inner: Arc<dyn ChildWaitPermit>,
     active: Arc<Mutex<ActiveSuspension>>,
@@ -287,6 +311,7 @@ impl SharedChildWaitPermit {
             inner,
             active: Arc::new(Mutex::new(ActiveSuspension {
                 waiters: 0,
+                deferred_reacquire: false,
                 guard: None,
             })),
         }
@@ -299,25 +324,59 @@ impl ChildWaitPermit for SharedChildWaitPermit {
             return Err(err);
         }
         let mut g = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        if g.waiters == 0 {
+        if g.guard.is_none() {
             if let Some(err) = self.inner.reacquire_error() {
                 return Err(err);
             }
             let underlying = self.inner.suspend_for_child_wait()?;
             g.guard = Some(underlying);
         }
+        g.deferred_reacquire = false;
         g.waiters = g.waiters.saturating_add(1);
         drop(g);
         let active = Arc::clone(&self.active);
         Ok(PermitReleaseGuard::new(move || {
             let mut g = active.lock().unwrap_or_else(|e| e.into_inner());
             g.waiters = g.waiters.saturating_sub(1);
-            if g.waiters == 0 {
+            if g.waiters == 0 && !g.deferred_reacquire {
                 // Drop the underlying guard while holding `active` so reacquire finishes strictly
                 // before any subsequent waiter can send another release.
                 let _ = g.guard.take();
             }
         }))
+    }
+
+    fn suspend_until_device_access(&self) -> AuthorResult<()> {
+        if let Some(err) = self.inner.reacquire_error() {
+            return Err(err);
+        }
+        let mut g = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if g.guard.is_none() {
+            if let Some(err) = self.inner.reacquire_error() {
+                return Err(err);
+            }
+            let underlying = self.inner.suspend_for_child_wait()?;
+            g.guard = Some(underlying);
+        }
+        g.deferred_reacquire = true;
+        Ok(())
+    }
+
+    fn ensure_device_ready(&self) -> AuthorResult<()> {
+        {
+            let mut g = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            if g.deferred_reacquire && g.waiters == 0 {
+                g.deferred_reacquire = false;
+                // Drop the underlying guard while holding `active` so reacquire completes before
+                // any subsequent waiter or device access proceeds.
+                let _ = g.guard.take();
+            }
+        }
+        self.inner.ensure_device_ready()?;
+        if let Some(err) = self.inner.reacquire_error() {
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn reacquire_error(&self) -> Option<AuthorError> {
@@ -795,6 +854,10 @@ impl<'r, O> Child<'r, O> {
 
     /// Opt into coalesced, bounded progress and provisional preview events emitted by this child
     /// (`API-REVISION.md` A19).
+    ///
+    /// Carries the parent's [`ChildWaitPermit`] so awaiting [`ChildEvents::next`] on a GPU-holding
+    /// parent releases the GPU grant while parked (or returns a typed refusal), matching
+    /// `child.await` and `Children::next_completed` (`AUDIT.md` 2026-12-22).
     pub fn events(&self) -> ChildEvents<'r> {
         let mut buffered = VecDeque::new();
         let state = self.pending.as_ref().map(|p| {
@@ -837,69 +900,86 @@ impl<'r> ChildEvents<'r> {
         self.buffered.pop_front()
     }
 
-    /// Await the next [`ChildEvent`], returning `None` once the child settles and buffered events drain.
+    /// Await the next [`ChildEvent`], returning `Ok(None)` once the child settles and buffered
+    /// events drain, or `Err` if releasing the parent's GPU wait permit fails.
+    ///
+    /// Keeps the parent GPU grant released lazily upon returning an event so host-only parent work
+    /// (such as inspecting the first event and calling `child.cancel()`) can proceed immediately
+    /// while a 1-GPU child is still live. The grant is reacquired lazily before the next device
+    /// access or upon awaiting child completion (`ensure_device_ready`).
     pub fn next(&mut self) -> NextChildEvent<'_, 'r> {
         NextChildEvent {
             events: self,
-            active_guard: None,
+            suspended: false,
         }
     }
 }
 
-/// Future returned by [`ChildEvents::next`]; suspends parent GPU wait permit while parked.
+/// Future returned by [`ChildEvents::next`]; lazily releases parent wait permit while parked.
 pub struct NextChildEvent<'a, 'r> {
     events: &'a mut ChildEvents<'r>,
-    active_guard: Option<PermitReleaseGuard>,
+    suspended: bool,
 }
 
 impl Future for NextChildEvent<'_, '_> {
-    type Output = Option<ChildEvent>;
+    type Output = AuthorResult<Option<ChildEvent>>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        if let Some(ev) = this.events.buffered.pop_front() {
-            this.active_guard = None;
-            return Poll::Ready(Some(ev));
-        }
-        let Some(ref st) = this.events.state else {
-            this.active_guard = None;
-            return Poll::Ready(None);
-        };
+        // Never let a parent whose GPU grant reacquisition already failed keep running silently.
+        if let Some(err) = this
+            .events
+            .wait_permit
+            .as_deref()
+            .and_then(ChildWaitPermit::reacquire_error)
         {
+            return Poll::Ready(Err(err));
+        }
+
+        // Pop buffered/pending event or check settlement while releasing the `PendingState` lock
+        // strictly BEFORE calling `suspend_until_device_access()`.
+        let mut try_pop = |waker: Option<&Waker>| -> Option<Option<ChildEvent>> {
+            if let Some(ev) = this.events.buffered.pop_front() {
+                return Some(Some(ev));
+            }
+            let Some(ref st) = this.events.state else {
+                return Some(None);
+            };
             let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
             this.events.buffered.append(&mut g.events);
             if let Some(ev) = this.events.buffered.pop_front() {
-                this.active_guard = None;
-                return Poll::Ready(Some(ev));
+                return Some(Some(ev));
             }
             if g.settled {
-                this.active_guard = None;
-                return Poll::Ready(None);
+                return Some(None);
             }
-            g.event_waker = Some(cx.waker().clone());
+            if let Some(w) = waker {
+                g.event_waker = Some(w.clone());
+            }
+            None
+        };
+
+        if let Some(ready) = try_pop(Some(cx.waker())) {
+            // Do NOT synchronously block in GPU reacquisition here: a 1-GPU child may still hold
+            // the GPU lane after emitting its first event, waiting for host-only parent code to
+            // inspect the event and cancel it. Reacquire happens lazily before the next device
+            // access or on child completion (`ensure_device_ready`).
+            return Poll::Ready(Ok(ready));
         }
-        if this.active_guard.is_none()
+
+        if !this.suspended
             && let Some(permit) = this.events.wait_permit.as_ref()
         {
-            match permit.suspend_for_child_wait() {
-                Ok(guard) => {
-                    this.active_guard = Some(guard);
-                    let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
-                    this.events.buffered.append(&mut g.events);
-                    if let Some(ev) = this.events.buffered.pop_front() {
-                        drop(g);
-                        this.active_guard = None;
-                        return Poll::Ready(Some(ev));
-                    }
-                    if g.settled {
-                        drop(g);
-                        this.active_guard = None;
-                        return Poll::Ready(None);
+            match permit.suspend_until_device_access() {
+                Ok(()) => {
+                    this.suspended = true;
+                    // Re-check once after releasing permit in case an event or settlement raced.
+                    if let Some(ready) = try_pop(Some(cx.waker())) {
+                        return Poll::Ready(Ok(ready));
                     }
                 }
-                Err(_) => {
-                    this.active_guard = None;
-                    return Poll::Ready(None);
+                Err(err) => {
+                    return Poll::Ready(Err(err));
                 }
             }
         }
@@ -907,11 +987,6 @@ impl Future for NextChildEvent<'_, '_> {
     }
 }
 
-impl Drop for NextChildEvent<'_, '_> {
-    fn drop(&mut self) {
-        self.active_guard = None;
-    }
-}
 impl<O> Drop for Child<'_, O> {
     fn drop(&mut self) {
         if let Some(p) = self.pending.take() {
@@ -954,10 +1029,8 @@ impl<'r, O: DeserializeOwned + 'r> Future for ChildFuture<'r, O> {
         if let Poll::Ready(raw) = this.pending.take_or_poll(Some(cx)) {
             this.completed = true;
             this.active_guard = None;
-            if let Some(err) = this
-                .wait_permit
-                .as_deref()
-                .and_then(ChildWaitPermit::reacquire_error)
+            if let Some(permit) = this.wait_permit.as_deref()
+                && let Err(err) = permit.ensure_device_ready()
             {
                 return Poll::Ready(Err(err));
             }
@@ -972,10 +1045,8 @@ impl<'r, O: DeserializeOwned + 'r> Future for ChildFuture<'r, O> {
                     if let Poll::Ready(raw) = this.pending.take_or_poll(None) {
                         this.completed = true;
                         this.active_guard = None;
-                        if let Some(err) = this
-                            .wait_permit
-                            .as_deref()
-                            .and_then(ChildWaitPermit::reacquire_error)
+                        if let Some(permit) = this.wait_permit.as_deref()
+                            && let Err(err) = permit.ensure_device_ready()
                         {
                             return Poll::Ready(Err(err));
                         }
@@ -1098,10 +1169,8 @@ impl<'r, O: DeserializeOwned + 'r> NextCompleted<'_, 'r, O> {
                 self.children.remaining -= 1;
                 self.children.cursor = (idx + 1) % n;
                 self.active_guard = None;
-                if let Some(err) = child
-                    .wait_permit
-                    .as_deref()
-                    .and_then(ChildWaitPermit::reacquire_error)
+                if let Some(permit) = child.wait_permit.as_deref()
+                    && let Err(err) = permit.ensure_device_ready()
                 {
                     return Some((idx, Err(err)));
                 }
@@ -1583,9 +1652,9 @@ mod tests {
         let mut evs1 = c1.events();
         // Poll child FIRST (which consumes `PendingState::outcome`!).
         assert_eq!(block_on(c1).unwrap(), 77);
-        // Draining `evs1.next()` MUST yield both early events and then `None` (NEVER hang!).
+        // Draining `evs1.next()` MUST yield both early events and then `Ok(None)` (NEVER hang!).
         assert_eq!(
-            block_on(evs1.next()),
+            block_on(evs1.next()).unwrap(),
             Some(ChildEvent::Progress {
                 step: 1,
                 total: 2,
@@ -1593,22 +1662,272 @@ mod tests {
             })
         );
         assert_eq!(
-            block_on(evs1.next()),
+            block_on(evs1.next()).unwrap(),
             Some(ChildEvent::Progress {
                 step: 2,
                 total: 2,
                 message: "early-2".into(),
             })
         );
-        assert_eq!(block_on(evs1.next()), None);
+        assert_eq!(block_on(evs1.next()).unwrap(), None);
 
-        // 2. Zero events, child polled first -> `evs.next()` returns `None` immediately (no hang).
+        // 2. Zero events, child polled first -> `evs.next()` returns `Ok(None)` immediately (no hang).
         let c2 = r.spawn(WORK, 2);
         let e2 = d.take(c2.child_id());
         let mut evs2 = c2.events();
         e2.completer.complete(Ok("88".into()));
         assert_eq!(block_on(c2).unwrap(), 88);
-        assert_eq!(block_on(evs2.next()), None);
+        assert_eq!(block_on(evs2.next()).unwrap(), None);
+    }
+
+    #[test]
+    fn child_events_next_releases_single_gpu_for_stop_after_first_event_and_normal_completion() {
+        struct SingleGpu {
+            held_by: Mutex<Option<&'static str>>,
+            cv: Condvar,
+            releases: AtomicUsize,
+            acquires: AtomicUsize,
+        }
+        impl SingleGpu {
+            fn acquire(&self, who: &'static str) {
+                let mut g = self.held_by.lock().unwrap();
+                while g.is_some() {
+                    g = self.cv.wait(g).unwrap();
+                }
+                *g = Some(who);
+                self.acquires.fetch_add(1, Ordering::AcqRel);
+            }
+            fn release(&self) {
+                let mut g = self.held_by.lock().unwrap();
+                *g = None;
+                self.releases.fetch_add(1, Ordering::AcqRel);
+                self.cv.notify_all();
+            }
+            fn owner(&self) -> Option<&'static str> {
+                *self.held_by.lock().unwrap()
+            }
+        }
+        struct SingleGpuPermit(Arc<SingleGpu>);
+        impl ChildWaitPermit for SingleGpuPermit {
+            fn suspend_for_child_wait(&self) -> AuthorResult<PermitReleaseGuard> {
+                self.0.release();
+                let gpu = Arc::clone(&self.0);
+                Ok(PermitReleaseGuard::new(move || gpu.acquire("parent")))
+            }
+        }
+        struct EventingGpuChildDisp {
+            gpu: Arc<SingleGpu>,
+            permit: Arc<dyn ChildWaitPermit>,
+            stay_live_until_cancelled: bool,
+        }
+        impl ChildDispatcher for EventingGpuChildDisp {
+            fn submit(
+                &self,
+                id: u64,
+                _: &str,
+                _: &str,
+                payload: String,
+                cancel: CancelToken,
+            ) -> AuthorResult<PendingChild> {
+                let (p, c) = PendingChild::channel(id, cancel.clone(), || {});
+                let gpu = Arc::clone(&self.gpu);
+                let stay_live = self.stay_live_until_cancelled;
+                std::thread::spawn(move || {
+                    gpu.acquire("child");
+                    let v: u32 = serde_json::from_str(&payload).unwrap();
+                    c.push_event(ChildEvent::Progress {
+                        step: 1,
+                        total: 2,
+                        message: "stage-1".into(),
+                    });
+                    if stay_live {
+                        // Hold the sole GPU until the parent explicitly cancels after receiving
+                        // the first event! If `ChildEvents::next()` blocked in reacquisition
+                        // before returning event #1, this test would deadlock forever.
+                        while !cancel.is_cancelled() {
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
+                        gpu.release();
+                        c.complete(Err(AuthorError::ChildCancelled { call_index: id }));
+                        return;
+                    }
+                    c.push_event(ChildEvent::Progress {
+                        step: 2,
+                        total: 2,
+                        message: "stage-2".into(),
+                    });
+                    gpu.release();
+                    c.complete(Ok((v * 3).to_string()));
+                });
+                Ok(p)
+            }
+            fn wait_permit(&self) -> Option<Arc<dyn ChildWaitPermit>> {
+                Some(Arc::clone(&self.permit))
+            }
+        }
+
+        // Case 1 (Codex #5419 item #2): 1-GPU child stays LIVE on the GPU after emitting its first
+        // event until the parent explicitly cancels it! `events.next()` MUST return event #1
+        // without blocking in reacquisition, let host-only work cancel the child, and lazily
+        // reacquire before the next device access (followed by a subsequent clean admission).
+        {
+            let gpu = Arc::new(SingleGpu {
+                held_by: Mutex::new(None),
+                cv: Condvar::new(),
+                releases: AtomicUsize::new(0),
+                acquires: AtomicUsize::new(0),
+            });
+            let shared_permit: Arc<dyn ChildWaitPermit> =
+                Arc::new(SharedChildWaitPermit::new(Arc::new(SingleGpuPermit(Arc::clone(&gpu)))));
+            let disp: Arc<dyn ChildDispatcher> = Arc::new(EventingGpuChildDisp {
+                gpu: Arc::clone(&gpu),
+                permit: Arc::clone(&shared_permit),
+                stay_live_until_cancelled: true,
+            });
+            gpu.acquire("parent");
+            let mut h = host(disp, Arc::new(AtomicBool::new(false)))
+                .with_wait_permit(Arc::clone(&shared_permit));
+            let mut r = Request::new(&mut h);
+            let child = r.spawn(WORK, 7);
+            let mut evs = child.events();
+            let first = block_on(evs.next()).expect("first event must return without blocking");
+            assert_eq!(
+                first,
+                Some(ChildEvent::Progress {
+                    step: 1,
+                    total: 2,
+                    message: "stage-1".into(),
+                })
+            );
+            // Child MUST STILL be holding the 1 GPU while host-only parent work runs!
+            assert_eq!(
+                gpu.owner(),
+                Some("child"),
+                "child must still hold the 1 GPU after events.next() returns first event"
+            );
+            // Parent decides to stop after event #1 and explicitly cancels child.
+            child.cancel();
+            drop(evs);
+            drop(child);
+            drop(r);
+            // Next device access lazily reacquires the 1-GPU grant once the cancelled child exits!
+            crate::author::pipeline::ComputeHost::wait_permit(&h)
+                .unwrap()
+                .ensure_device_ready()
+                .expect("lazy reacquire before next device access must succeed");
+            assert_eq!(
+                gpu.owner(),
+                Some("parent"),
+                "parent must hold 1-GPU grant after lazy reacquire"
+            );
+            assert!(gpu.releases.load(Ordering::Acquire) >= 2);
+            gpu.release();
+        }
+
+        // Case 2: 1-GPU parent drains the full event stream to `Ok(None)`, then awaits child
+        // for normal completion without deadlock and reacquires the GPU cleanly.
+        {
+            let gpu = Arc::new(SingleGpu {
+                held_by: Mutex::new(None),
+                cv: Condvar::new(),
+                releases: AtomicUsize::new(0),
+                acquires: AtomicUsize::new(0),
+            });
+            let permit: Arc<dyn ChildWaitPermit> = Arc::new(SingleGpuPermit(Arc::clone(&gpu)));
+            let disp: Arc<dyn ChildDispatcher> = Arc::new(EventingGpuChildDisp {
+                gpu: Arc::clone(&gpu),
+                permit: Arc::clone(&permit),
+                stay_live_until_cancelled: false,
+            });
+            gpu.acquire("parent");
+            let mut h = host(disp, Arc::new(AtomicBool::new(false))).with_wait_permit(permit);
+            let mut r = Request::new(&mut h);
+            let child = r.spawn(WORK, 11);
+            let mut evs = child.events();
+            let mut seen = Vec::new();
+            while let Some(ev) = block_on(evs.next()).expect("event stream must not fail") {
+                seen.push(ev);
+            }
+            assert_eq!(seen.len(), 2);
+            assert_eq!(block_on(child).unwrap(), 33);
+            assert_eq!(
+                gpu.owner(),
+                Some("parent"),
+                "parent must retain 1-GPU grant after normal event+child completion"
+            );
+            assert!(gpu.releases.load(Ordering::Acquire) >= 2);
+            gpu.release();
+        }
+    }
+
+    #[test]
+    fn child_events_next_returns_typed_refusal_and_propagates_poisoned_reacquire() {
+        struct RefusingPermit;
+        impl ChildWaitPermit for RefusingPermit {
+            fn suspend_for_child_wait(&self) -> AuthorResult<PermitReleaseGuard> {
+                Err(AuthorError::ResourceExhausted(
+                    "gpu_release_refused: multi-GPU gang".into(),
+                ))
+            }
+        }
+        let d = ManualDisp::new(8);
+        let mut h = host(
+            Arc::clone(&d) as Arc<dyn ChildDispatcher>,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .with_wait_permit(Arc::new(RefusingPermit));
+        let mut r = Request::new(&mut h);
+        let c = r.spawn(WORK, 1);
+        let _e = d.take(c.child_id());
+        let mut evs = c.events();
+        let err = block_on(evs.next()).expect_err("refusing permit must fail events.next() loudly");
+        assert!(
+            matches!(err, AuthorError::ResourceExhausted(ref m) if m.contains("gpu_release_refused")),
+            "got {err:?}"
+        );
+        drop(evs);
+        drop(c);
+
+        // Poisoned reacquire on zero-event child settlement must surface loudly on next device
+        // access / child.await (never silently succeed!).
+        struct PoisonOnEventReacquire(Arc<Mutex<Option<String>>>);
+        impl ChildWaitPermit for PoisonOnEventReacquire {
+            fn suspend_for_child_wait(&self) -> AuthorResult<PermitReleaseGuard> {
+                let p = Arc::clone(&self.0);
+                Ok(PermitReleaseGuard::new(move || {
+                    *p.lock().unwrap() = Some("gpu_reacquire_refused: gpu faulted".into());
+                }))
+            }
+            fn reacquire_error(&self) -> Option<AuthorError> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .map(AuthorError::ResourceExhausted)
+            }
+        }
+        let d2 = ManualDisp::new(8);
+        let mut h2 = host(
+            Arc::clone(&d2) as Arc<dyn ChildDispatcher>,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .with_wait_permit(Arc::new(PoisonOnEventReacquire(Arc::new(Mutex::new(None)))));
+        let mut r2 = Request::new(&mut h2);
+        let c2 = r2.spawn(WORK, 2);
+        let e2 = d2.take(c2.child_id());
+        let mut evs2 = c2.events();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            e2.completer.complete(Ok("20".into()));
+        });
+        assert_eq!(block_on(evs2.next()).unwrap(), None);
+        let err2 = block_on(c2)
+            .expect_err("poisoned GPU reacquire must fail loudly upon reacquisition");
+        t.join().unwrap();
+        assert!(
+            matches!(err2, AuthorError::ResourceExhausted(ref m) if m.contains("gpu faulted")),
+            "got {err2:?}"
+        );
     }
 
     #[test]

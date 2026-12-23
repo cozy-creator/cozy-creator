@@ -1409,6 +1409,48 @@ impl HostImage {
         }
     }
 
+    /// Convert this [`HostImage`] into tightly packed interleaved RGBA8 bytes (`width * height * 4`).
+    pub fn to_rgba8(&self) -> AuthorResult<Vec<u8>> {
+        let pixels = (self.width as usize) * (self.height as usize);
+        match self.format {
+            HostPixelFormat::Rgba8 => Ok(self.bytes.clone()),
+            HostPixelFormat::Rgb8 => {
+                let mut rgba = Vec::with_capacity(pixels * 4);
+                for px in self.bytes.chunks_exact(3) {
+                    rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                }
+                Ok(rgba)
+            }
+            HostPixelFormat::Mask8 => {
+                let mut rgba = Vec::with_capacity(pixels * 4);
+                for &v in &self.bytes {
+                    rgba.extend_from_slice(&[v, v, v, 255]);
+                }
+                Ok(rgba)
+            }
+            HostPixelFormat::RgbF32 => {
+                let mut rgba = Vec::with_capacity(pixels * 4);
+                for px in self.bytes.chunks_exact(12) {
+                    for ch in 0..3 {
+                        let c = &px[ch * 4..(ch + 1) * 4];
+                        let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                        rgba.push((v.clamp(0.0, 1.0) * 255.0).round() as u8);
+                    }
+                    rgba.push(255);
+                }
+                Ok(rgba)
+            }
+            HostPixelFormat::RgbaF32 => {
+                let mut rgba = Vec::with_capacity(pixels * 4);
+                for c in self.bytes.chunks_exact(4) {
+                    let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    rgba.push((v.clamp(0.0, 1.0) * 255.0).round() as u8);
+                }
+                Ok(rgba)
+            }
+        }
+    }
+
     /// Convert this [`HostImage`] into a device-importable [`HostTensor`] obeying `px`.
     pub fn to_host_tensor(&self, px: &PixelSpec) -> AuthorResult<HostTensor> {
         let w = self.width as usize;
@@ -1610,6 +1652,14 @@ impl ImageEncode {
     pub const fn webp() -> Self {
         Self {
             channels: ImageChannels::Rgb,
+            codec: ImageCodec::Webp,
+            range: PixelRange::NegOneToOne,
+        }
+    }
+
+    pub const fn rgba_webp() -> Self {
+        Self {
+            channels: ImageChannels::Rgba,
             codec: ImageCodec::Webp,
             range: PixelRange::NegOneToOne,
         }
@@ -2609,6 +2659,34 @@ impl ArtifactStore {
     /// Remove and drop a request-scoped artifact by ID, freeing its raw & encoded host bytes.
     pub fn remove(&mut self, artifact_id: &str) -> bool {
         self.entries.remove(artifact_id).is_some()
+    }
+
+    /// Register a raw in-memory [`HostImage`] without codec compression (fast path for
+    /// preprocessed reference images passed into `encode_text` with deterministic content digest).
+    pub fn register_raw_image(&mut self, host: HostImage) -> AuthorResult<Image> {
+        let (w, h) = (host.width(), host.height());
+        let mut h_sha = Sha256::new();
+        h_sha.update(b"strassen.raw_image/1:");
+        h_sha.update(&w.to_le_bytes());
+        h_sha.update(&h.to_le_bytes());
+        h_sha.update(&[host.format() as u8]);
+        h_sha.update(host.bytes());
+        let digest = h_sha.finish();
+        let byte_len = host.bytes().len() as u64;
+        let (id, grant) = Self::next_id("img", &digest);
+        self.entries.insert(
+            id.clone(),
+            StoredEntry {
+                media_type: "image/raw".into(),
+                content_digest: digest,
+                byte_grant: grant.clone(),
+                payload: StoredPayload::Image {
+                    host,
+                    encoded: Vec::new(),
+                },
+            },
+        );
+        Image::from_handle(id, "image/raw", w, h, digest, byte_len, Some(grant))
     }
 
     /// Register a host-staged input image under an explicit `artifact_id` without re-encoding.
