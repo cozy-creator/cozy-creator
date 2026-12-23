@@ -1508,6 +1508,7 @@ export interface Flux3KleinGenerateRequest {
   prompt_drafting?: boolean;
   guidance?: number | null;
   negative_prompt?: string | null;
+  edit_frame?: null | { x: number; y: number; w: number; h: number };
 }
 
 /** Request payload for `flux.3-klein/generate_turbo`: The distilled Klein, 16 steps, no guidance: text to image, or an edit of up to ten ordered pictures. */
@@ -1520,6 +1521,7 @@ export interface Flux3KleinGenerateTurboRequest {
   steps?: number | null;
   regions?: null | Array<{ box: number[]; prompt: string; text?: null | string }>;
   prompt_drafting?: boolean;
+  edit_frame?: null | { x: number; y: number; w: number; h: number };
 }
 
 /** Request payload for `flux.3-klein/image`: FLUX.3 Klein on a canvas, upsampled: the distilled model, or Base, which loads only when asked for. */
@@ -1532,6 +1534,7 @@ export interface Flux3KleinImageRequest {
   boxes?: Record<string, number[]>;
   regions?: null | Array<{ box: number[]; prompt: string; text?: null | string }>;
   prompt_drafting?: boolean;
+  edit_frame?: null | { x: number; y: number; w: number; h: number };
 }
 
 /** Request payload for `flux.3-klein/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`). */

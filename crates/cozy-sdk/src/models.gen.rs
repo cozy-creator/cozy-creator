@@ -721,6 +721,15 @@ pub struct Flux3KleinGenerateRegionsItem {
     pub text: Option<String>,
 }
 
+/// Structured field payload for `Flux3KleinGenerateEditFrame`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Flux3KleinGenerateEditFrame {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
 /// Request payload for `flux.3-klein/generate`: Klein Base, 50 steps with CFG 4: text to image, or an edit of up to ten ordered pictures.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Flux3KleinGenerateRequest {
@@ -744,6 +753,8 @@ pub struct Flux3KleinGenerateRequest {
     pub guidance: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub negative_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_frame: Option<Flux3KleinGenerateEditFrame>,
 }
 
 impl ModelRequest for Flux3KleinGenerateRequest {
@@ -758,6 +769,15 @@ pub struct Flux3KleinGenerateTurboRegionsItem {
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+}
+
+/// Structured field payload for `Flux3KleinGenerateTurboEditFrame`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Flux3KleinGenerateTurboEditFrame {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
 }
 
 /// Request payload for `flux.3-klein/generate_turbo`: The distilled Klein, 16 steps, no guidance: text to image, or an edit of up to ten ordered pictures.
@@ -779,6 +799,8 @@ pub struct Flux3KleinGenerateTurboRequest {
     pub regions: Option<Vec<Flux3KleinGenerateTurboRegionsItem>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_drafting: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_frame: Option<Flux3KleinGenerateTurboEditFrame>,
 }
 
 impl ModelRequest for Flux3KleinGenerateTurboRequest {
@@ -793,6 +815,15 @@ pub struct Flux3KleinImageRegionsItem {
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+}
+
+/// Structured field payload for `Flux3KleinImageEditFrame`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Flux3KleinImageEditFrame {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
 }
 
 /// Request payload for `flux.3-klein/image`: FLUX.3 Klein on a canvas, upsampled: the distilled model, or Base, which loads only when asked for.
@@ -814,6 +845,8 @@ pub struct Flux3KleinImageRequest {
     pub regions: Option<Vec<Flux3KleinImageRegionsItem>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_drafting: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_frame: Option<Flux3KleinImageEditFrame>,
 }
 
 impl ModelRequest for Flux3KleinImageRequest {

@@ -960,6 +960,7 @@ mod tests {
             ("qwen-image-2", &["generate", "generate_turbo", "image"][..]),
             ("ideogram-4-6", &["generate", "image"][..]),
             ("flux-2", &["generate", "generate_turbo", "image"][..]),
+            ("flux.3-klein", &["generate", "generate_turbo", "image"][..]),
             ("minimax-h3-image", &["generate"][..]),
             ("p-h3-image", &["generate"][..]),
             ("sdxl", &["generate", "image"][..]),

@@ -1614,6 +1614,13 @@ class Flux3KleinGenerateRegionsItem(TypedDict, total=False):
     text: None | str
 
 
+class Flux3KleinGenerateEditFrame(TypedDict, total=False):
+    x: float
+    y: float
+    w: float
+    h: float
+
+
 class Flux3KleinGenerateRequest(TypedDict, total=False):
     """Request payload for `flux.3-klein/generate`: Klein Base, 50 steps with CFG 4: text to image, or an edit of up to ten ordered pictures."""
 
@@ -1627,12 +1634,20 @@ class Flux3KleinGenerateRequest(TypedDict, total=False):
     prompt_drafting: bool
     guidance: float | None
     negative_prompt: str | None
+    edit_frame: None | Flux3KleinGenerateEditFrame
 
 
 class Flux3KleinGenerateTurboRegionsItem(TypedDict, total=False):
     box: Sequence[float]
     prompt: str
     text: None | str
+
+
+class Flux3KleinGenerateTurboEditFrame(TypedDict, total=False):
+    x: float
+    y: float
+    w: float
+    h: float
 
 
 class Flux3KleinGenerateTurboRequest(TypedDict, total=False):
@@ -1646,12 +1661,20 @@ class Flux3KleinGenerateTurboRequest(TypedDict, total=False):
     steps: int | None
     regions: None | Sequence[Flux3KleinGenerateTurboRegionsItem]
     prompt_drafting: bool
+    edit_frame: None | Flux3KleinGenerateTurboEditFrame
 
 
 class Flux3KleinImageRegionsItem(TypedDict, total=False):
     box: Sequence[float]
     prompt: str
     text: None | str
+
+
+class Flux3KleinImageEditFrame(TypedDict, total=False):
+    x: float
+    y: float
+    w: float
+    h: float
 
 
 class Flux3KleinImageRequest(TypedDict, total=False):
@@ -1665,6 +1688,7 @@ class Flux3KleinImageRequest(TypedDict, total=False):
     boxes: Mapping[str, Sequence[float]]
     regions: None | Sequence[Flux3KleinImageRegionsItem]
     prompt_drafting: bool
+    edit_frame: None | Flux3KleinImageEditFrame
 
 
 class Flux3KleinQuantizeRequest(TypedDict, total=False):
@@ -6302,10 +6326,13 @@ __all__: list[str] = [
     "Flux2Models",
     "Flux2QuantizeRequest",
     "Flux2UpscaleRequest",
+    "Flux3KleinGenerateEditFrame",
     "Flux3KleinGenerateRegionsItem",
     "Flux3KleinGenerateRequest",
+    "Flux3KleinGenerateTurboEditFrame",
     "Flux3KleinGenerateTurboRegionsItem",
     "Flux3KleinGenerateTurboRequest",
+    "Flux3KleinImageEditFrame",
     "Flux3KleinImageRegionsItem",
     "Flux3KleinImageRequest",
     "Flux3KleinModels",

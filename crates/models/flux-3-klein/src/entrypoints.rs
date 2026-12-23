@@ -21,7 +21,15 @@ use strassen_components::vae::autoencoder_kl_net::{
 };
 use strassen_llm::qwen3_vl::flux3_klein_encode;
 use strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;
+use strassen_media::edit_frame::{
+    EditFrame, aspect_ratio_mismatches, outpaint_paste_allowed, prepare_edit_frame,
+    resolve_inherited_canvas_aspect,
+};
+use strassen_media::edit_preserve::{
+    KeepUnchangedConfig, SourceImage, preserve_unchanged_rgb8_masked,
+};
 use strassen_media::fit::SizeRule;
+use strassen_media::image::{rgb8_to_rgba8, rgba8_to_rgb8};
 use strassen_media::resize::RoundingMode;
 use strassen_model::diffusion::{
     STAGE_DECODING, STAGE_DENOISING, bytes_to_vae_bf16_nchw, concat_optional_tensors,
@@ -29,7 +37,7 @@ use strassen_model::diffusion::{
     import_rope_pair, reference_conditioned_torch_cpu_noise, resize_rgb8_to_canvas,
     validate_text_hidden_seq,
 };
-use strassen_model::geometry::{aspect_pair_u32, resolve_image_overrides};
+use strassen_model::geometry::{aspect_pair_u32, resolve_image_overrides, validated_edit_frame};
 use strassen_model::media::{order_edit_reference, probe_staged_image_dims};
 use strassen_model::prepare::{bounded_steps, denoise_strength, image_guidance};
 use strassen_model::{
@@ -47,8 +55,7 @@ use crate::config::{
 use crate::layout::{
     Flux3Region, parse_flux3_normalized_box_slice, parse_flux3_regions,
     prepare_multi_reference_rgb, prepare_single_reference_rgb, reference_canvas,
-    resolve_flux3_effective_prompt, resolve_flux3_klein_canvas_dimensions,
-    resolve_flux3_klein_size,
+    resolve_flux3_effective_prompt, resolve_flux3_klein_size,
 };
 use crate::model::{
     flux3_klein_cached_step_forward, flux3_klein_cached_step_pair,
@@ -115,11 +122,119 @@ pub struct KleinResolvedLayout {
     pub turbo: bool,
     pub upscale: bool,
     pub denoise: f64,
+    pub has_edit_target: bool,
+    pub edit_frame: Option<[f64; 4]>,
     pub references: Vec<KleinResolvedRef>,
     pub init_artifact_id: Option<String>,
     pub init_digest: Option<String>,
     pub single_ref_crop_box: Option<(u32, u32, u32, u32)>,
     pub total_ref_tokens: u32,
+}
+
+impl KleinResolvedLayout {
+    fn edit_frame_parsed(&self) -> Result<Option<EditFrame>> {
+        self.edit_frame
+            .map(|[x, y, w, h]| {
+                let frame = EditFrame { x, y, w, h };
+                frame.validate().map_err(|detail| AuthorError::InvalidOp {
+                    op: "flux3_klein::edit_frame".into(),
+                    detail,
+                })?;
+                Ok(frame)
+            })
+            .transpose()
+    }
+}
+
+struct PreparedKleinRef {
+    rgb: Vec<u8>,
+    width: u32,
+    height: u32,
+    outpaint_mask: Option<Vec<u8>>,
+    edit_source: Option<SourceImage>,
+}
+
+fn prepare_klein_reference_rgb(
+    rgb: &[u8],
+    src_dims: (u32, u32),
+    idx: usize,
+    layout: &KleinResolvedLayout,
+    edit_frame: Option<EditFrame>,
+    total_cond_refs: usize,
+    patch_px: u32,
+) -> Result<PreparedKleinRef> {
+    let (src_w, src_h) = src_dims;
+    let (canvas_w, canvas_h) = (layout.width, layout.height);
+    let is_primary_edit =
+        idx == 0 && !layout.upscale && (layout.has_edit_target || edit_frame.is_some());
+    if is_primary_edit
+        && let Some(ef) = edit_frame
+        && (!ef.is_identity() || aspect_ratio_mismatches(src_w, src_h, canvas_w, canvas_h))
+    {
+        let ef_err = |detail| AuthorError::InvalidOp {
+            op: "flux3_klein::edit_frame".into(),
+            detail,
+        };
+        let full =
+            prepare_edit_frame(rgb, src_w, src_h, &ef, canvas_w, canvas_h).map_err(ef_err)?;
+        let outpaint_mask = full.mask_gray;
+        let edit_source = if outpaint_paste_allowed(
+            outpaint_mask.as_deref(),
+            &ef,
+            src_w,
+            src_h,
+            canvas_w,
+            canvas_h,
+        ) {
+            Some(
+                SourceImage::rgb8(canvas_w as usize, canvas_h as usize, full.rgb.clone()).map_err(
+                    |e| AuthorError::InvalidOp {
+                        op: "flux3_klein::edit_source".into(),
+                        detail: e.to_string(),
+                    },
+                )?,
+            )
+        } else {
+            None
+        };
+        let (target_w, target_h) = if patch_px == FLUX3_PATCH_PX {
+            prepared_reference_dims(canvas_w, canvas_h, total_cond_refs)?
+        } else {
+            (canvas_w, canvas_h)
+        };
+        let cond_rgb = if (target_w, target_h) == (canvas_w, canvas_h) {
+            full.rgb
+        } else {
+            prepare_edit_frame(rgb, src_w, src_h, &ef, target_w, target_h)
+                .map_err(ef_err)?
+                .rgb
+        };
+        return Ok(PreparedKleinRef {
+            rgb: cond_rgb,
+            width: target_w,
+            height: target_h,
+            outpaint_mask,
+            edit_source,
+        });
+    }
+
+    let (prep_rgb, pw, ph) = if patch_px == FLUX3_PATCH_PX {
+        if total_cond_refs <= 1 {
+            let p = prepare_single_reference_rgb(rgb, src_w, src_h)?;
+            (p.rgb8, p.width, p.height)
+        } else {
+            prepare_multi_reference_rgb(rgb, src_w, src_h)?
+        }
+    } else {
+        (rgb.to_vec(), src_w, src_h)
+    };
+    Ok(PreparedKleinRef {
+        rgb: prep_rgb,
+        width: pw,
+        height: ph,
+        outpaint_mask: None,
+        edit_source: None,
+    })
 }
 
 /// Canonical Qwen3-VL-4B chat prompt framing for FLUX.3 Klein.
@@ -277,30 +392,42 @@ async fn run_klein_entrypoint<'r>(
     };
 
     // 2. Unified `AutoencoderKLFlux2` encoding for references & optional upscale/img2img start.
+    let edit_frame = layout.edit_frame_parsed()?;
     let mut ref_tensors: Vec<Tensor<'r>> = Vec::new();
     let mut ref_grids: Vec<(u32, u32)> = Vec::new();
+    let mut outpaint_mask: Option<Vec<u8>> = None;
+    let mut raw_edit_source: Option<SourceImage> = None;
     let is_single_upscale_canvas =
         layout.upscale && layout.references.is_empty() && layout.init_artifact_id.is_some();
     let total_cond_refs = layout.references.len() + usize::from(is_single_upscale_canvas);
 
-    for r in &layout.references {
+    for (idx, r) in layout.references.iter().enumerate() {
         let img_handle = req.staged_image(&r.artifact_id)?;
         let host_img = req.open_image(&img_handle).await?;
         let rgb = host_img.to_rgb8()?;
-        let (w, h) = (host_img.width(), host_img.height());
-        let (prep_rgb, pw, ph) = if patch_px == FLUX3_PATCH_PX {
-            if total_cond_refs <= 1 {
-                let p = prepare_single_reference_rgb(&rgb, w, h)?;
-                (p.rgb8, p.width, p.height)
-            } else {
-                prepare_multi_reference_rgb(&rgb, w, h)?
-            }
-        } else {
-            (rgb, w, h)
-        };
-        let ht = bytes_to_vae_bf16_nchw(&prep_rgb, 3, 3, pw, ph, "flux3_klein::vae_ref")?;
+        let prepared = prepare_klein_reference_rgb(
+            &rgb,
+            (host_img.width(), host_img.height()),
+            idx,
+            layout,
+            edit_frame,
+            total_cond_refs,
+            patch_px,
+        )?;
+        if prepared.outpaint_mask.is_some() {
+            outpaint_mask = prepared.outpaint_mask;
+            raw_edit_source = prepared.edit_source;
+        }
+        let ht = bytes_to_vae_bf16_nchw(
+            &prepared.rgb,
+            3,
+            3,
+            prepared.width,
+            prepared.height,
+            "flux3_klein::vae_ref",
+        )?;
         ref_tensors.push(encode_flux2_rgb_adaptive(req, ht, VAE_SLOT, &vae_cfg).await?);
-        ref_grids.push((ph / patch_px, pw / patch_px));
+        ref_grids.push((prepared.height / patch_px, prepared.width / patch_px));
     }
 
     let mut start_latent: Option<Tensor<'r>> = None;
@@ -491,16 +618,35 @@ async fn run_klein_entrypoint<'r>(
     };
     req.tap("latent.final", &final_latent)?;
 
-    // 6. Unified `AutoencoderKLFlux2` decode + optional single-ref crop + WebP encode.
+    // 6. Unified `AutoencoderKLFlux2` decode + optional masked edit preservation / crop + WebP encode.
     req.stage(STAGE_DECODING);
     let rgb_dev = decode_flux2_tokens_adaptive(
         req, &final_latent, rows as usize, cols as usize, VAE_SLOT, &vae_cfg,
     )
     .await?;
     let rgb_host = req.readback(&rgb_dev).await?;
-    let rgba_full = decoded_host_tensor_to_rgba8(
+    let mut rgba_full = decoded_host_tensor_to_rgba8(
         &rgb_host, vae_cfg.out_channels, layout.width, layout.height, "flux3_klein::decode",
     )?;
+    if !layout.upscale
+        && let Some(mask) = outpaint_mask.as_deref()
+        && let Some(src) = raw_edit_source.as_ref()
+    {
+        let rgb = rgba8_to_rgb8(&rgba_full);
+        let (preserved, _) = preserve_unchanged_rgb8_masked(
+            src,
+            Some(mask),
+            &rgb,
+            layout.width as usize,
+            layout.height as usize,
+            &KeepUnchangedConfig::default(),
+        )
+        .map_err(|e| AuthorError::InvalidOp {
+            op: "flux3_klein::edit_preserve".into(),
+            detail: e.to_string(),
+        })?;
+        rgba_full = rgb8_to_rgba8(&preserved);
+    }
     req.set_output_meta("steps", serde_json::json!(layout.steps));
     req.set_output_meta("guidance", serde_json::json!(layout.guidance_scale));
     finish_rgba8_webp_output(
@@ -524,6 +670,7 @@ struct KleinPlanInput {
     prompt_drafting: bool,
     guidance: Option<f64>,
     negative_prompt: Option<String>,
+    edit_frame: Option<[f64; 4]>,
     init_image: Option<StagedMedia>,
     turbo: bool,
     upscale: bool,
@@ -534,34 +681,39 @@ impl KleinPlanInput {
     fn from_generate(input: GenerateInput) -> strassen_model::Result<Self> {
         let GenerateInputFields {
             prompt, aspect_ratio, megapixels, seed, steps, boxes, regions, prompt_drafting,
-            guidance, negative_prompt,
+            guidance, negative_prompt, edit_frame,
         } = input.into_fields();
         let regions = regions.as_deref().map(parse_flux3_regions).transpose().map_err(ModelError::InvalidInput)?.unwrap_or_default();
         Ok(Self {
             prompt, aspect_ratio, megapixels, seed, steps, boxes, regions, prompt_drafting,
-            guidance, negative_prompt, init_image: None, turbo: false, upscale: false, denoise_opt: None,
+            guidance, negative_prompt, edit_frame: edit_frame.map(|ef| [ef.x, ef.y, ef.w, ef.h]),
+            init_image: None, turbo: false, upscale: false, denoise_opt: None,
         })
     }
 
     fn from_turbo(input: GenerateTurboInput) -> strassen_model::Result<Self> {
         let GenerateTurboInputFields {
             prompt, aspect_ratio, megapixels, seed, steps, boxes, regions, prompt_drafting,
+            edit_frame,
         } = input.into_fields();
         let regions = regions.as_deref().map(parse_flux3_regions).transpose().map_err(ModelError::InvalidInput)?.unwrap_or_default();
         Ok(Self {
             prompt, aspect_ratio, megapixels, seed, steps, boxes, regions, prompt_drafting,
-            guidance: None, negative_prompt: None, init_image: None, turbo: true, upscale: false, denoise_opt: None,
+            guidance: None, negative_prompt: None, edit_frame: edit_frame.map(|ef| [ef.x, ef.y, ef.w, ef.h]),
+            init_image: None, turbo: true, upscale: false, denoise_opt: None,
         })
     }
 
     fn from_image(input: ImageInput) -> strassen_model::Result<Self> {
         let ImageInputFields {
             prompt, turbo, aspect_ratio, megapixels, seed, boxes, regions, prompt_drafting,
+            edit_frame,
         } = input.into_fields();
         let regions = regions.as_deref().map(parse_flux3_regions).transpose().map_err(ModelError::InvalidInput)?.unwrap_or_default();
         Ok(Self {
             prompt, aspect_ratio, megapixels: Some(megapixels as f64), seed, steps: None, boxes,
-            regions, prompt_drafting, guidance: None, negative_prompt: None, init_image: None,
+            regions, prompt_drafting, guidance: None, negative_prompt: None,
+            edit_frame: edit_frame.map(|ef| [ef.x, ef.y, ef.w, ef.h]), init_image: None,
             turbo, upscale: false, denoise_opt: None,
         })
     }
@@ -571,8 +723,8 @@ impl KleinPlanInput {
         Self {
             prompt: PromptInput::default(), aspect_ratio: None, megapixels: Some(megapixels as f64),
             seed, steps: None, boxes: BTreeMap::new(), regions: Vec::new(), prompt_drafting: true,
-            guidance: None, negative_prompt: None, init_image: Some(image), turbo: true,
-            upscale: true, denoise_opt: Some(denoise),
+            guidance: None, negative_prompt: None, edit_frame: None, init_image: Some(image),
+            turbo: true, upscale: true, denoise_opt: Some(denoise),
         }
     }
 }
@@ -583,6 +735,7 @@ fn build_klein_layout(
     meta: &PrepareMeta,
     is_staged: bool,
 ) -> strassen_model::Result<(KleinResolvedLayout, ImageDitPrepareSummary)> {
+    let edit_frame = validated_edit_frame(spec.edit_frame)?;
     let mut prompt = spec.prompt;
     let has_edit = order_edit_reference(&mut prompt, true)?.is_some();
     if prompt.references.len() > FLUX3_MAX_REFERENCES {
@@ -651,11 +804,17 @@ fn build_klein_layout(
         }
     }
 
-    let (effective_w, effective_h) = resolve_flux3_klein_canvas_dimensions(
-        base_w, base_h, explicit_dimensions, has_placed_refs,
-        spec.upscale || has_edit_target || spec.init_image.is_some(), spec.megapixels, first_media_dims,
-    )
-    .map_err(ModelError::InvalidInput)?;
+    let target_mp = spec.megapixels.unwrap_or(DEFAULT_IMAGE_MEGAPIXELS);
+    let (effective_w, effective_h) = if let Some((fw, fh)) = resolve_inherited_canvas_aspect(
+        explicit_dimensions || has_placed_refs,
+        spec.upscale || has_edit_target || spec.init_image.is_some(),
+        if spec.upscale { None } else { edit_frame },
+        first_media_dims,
+    ) {
+        resolve_flux3_klein_size(fw, fh, target_mp).map_err(ModelError::InvalidInput)?
+    } else {
+        (base_w, base_h)
+    };
     if effective_w == 0 || effective_h == 0 || !effective_w.is_multiple_of(FLUX3_PATCH_PX) || !effective_h.is_multiple_of(FLUX3_PATCH_PX) {
         return Err(ModelError::InvalidInput(format!(
             "FLUX.3 Klein canvas {effective_w}x{effective_h} must be multiples of {FLUX3_PATCH_PX}"
@@ -668,8 +827,18 @@ fn build_klein_layout(
     let mut total_ref_tokens = 0u32;
     for (idx, (_, media, is_edit, _)) in ref_entries.iter().enumerate() {
         let (src_w, src_h) = probe_staged_image_dims(media).unwrap_or((effective_w, effective_h));
-        let (prep_w, prep_h) = prepared_reference_dims(src_w, src_h, total_cond_refs)
-            .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+        let is_primary_edit =
+            idx == 0 && !spec.upscale && (has_edit_target || edit_frame.is_some());
+        let edit_frame_active = is_primary_edit
+            && edit_frame.is_some_and(|ef| {
+                !ef.is_identity() || aspect_ratio_mismatches(src_w, src_h, effective_w, effective_h)
+            });
+        let (prep_w, prep_h) = if edit_frame_active {
+            prepared_reference_dims(effective_w, effective_h, total_cond_refs)
+        } else {
+            prepared_reference_dims(src_w, src_h, total_cond_refs)
+        }
+        .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
         total_ref_tokens = total_ref_tokens.saturating_add(token_count_for_dims(prep_w, prep_h));
         let art_id = format!("klein_ref_{idx}");
         let mut digest = String::new();
@@ -701,6 +870,7 @@ fn build_klein_layout(
         && !has_placed_refs
         && !spec.upscale
         && spec.megapixels.is_none()
+        && edit_frame.is_none()
         && let Some((rw, rh)) = first_media_dims
     {
         let ((fw, fh), (cw, ch)) = reference_canvas(rw.max(1), rh.max(1))
@@ -711,6 +881,7 @@ fn build_klein_layout(
         None
     };
 
+    let has_outpaint = !spec.upscale && edit_frame.is_some_and(|ef| ef.has_outpaint());
     let steps = bounded_steps(spec.steps, default_steps(&meta.variant_name, spec.turbo), FLUX3_BASE_MAX_STEPS as i64)?;
     let guidance_scale = image_guidance(spec.guidance, default_guidance(&meta.variant_name, spec.turbo))?;
     let (seed, reference_count) = (spec.seed.unwrap_or(42), resolved_refs.len());
@@ -721,6 +892,8 @@ fn build_klein_layout(
         width: effective_w, height: effective_h,
         rows: effective_h / FLUX3_PATCH_PX, cols: effective_w / FLUX3_PATCH_PX,
         steps, guidance_scale, seed, turbo: spec.turbo, upscale: spec.upscale, denoise,
+        has_edit_target,
+        edit_frame: edit_frame.map(|ef| [ef.x, ef.y, ef.w, ef.h]),
         references: resolved_refs, init_artifact_id, init_digest, single_ref_crop_box,
         total_ref_tokens,
     };
@@ -729,7 +902,7 @@ fn build_klein_layout(
         turbo: spec.turbo, text_tokens: DEFAULT_TEXT_TOKEN_BUDGET, reference_tokens: total_ref_tokens,
         reference_count, aspect_ratio: spec.aspect_ratio.map(|a| a.as_str().to_owned()),
         guidance_scale: Some(guidance_scale), prompt_drafting: Some(spec.prompt_drafting),
-        upscale_denoise: spec.upscale.then_some(denoise), edit_preserve: has_edit_target,
+        upscale_denoise: spec.upscale.then_some(denoise), edit_preserve: has_outpaint,
         transparent: false, adjustments, staged_media, staged_media_digests, bound_references,
     };
     Ok((layout, summary))
@@ -750,7 +923,9 @@ fn prepare_generate(input: &GenerateInput, ctx: &TypedPrepareCtx<'_>) -> strasse
         prompt: input.prompt.clone(), aspect_ratio: input.aspect_ratio.clone(), megapixels: input.megapixels,
         seed: input.seed, steps: input.steps, boxes: input.boxes.clone(), regions,
         prompt_drafting: input.prompt_drafting, guidance: input.guidance,
-        negative_prompt: input.negative_prompt.clone(), init_image: None, turbo: false, upscale: false, denoise_opt: None,
+        negative_prompt: input.negative_prompt.clone(),
+        edit_frame: input.edit_frame.as_ref().map(|ef| [ef.x, ef.y, ef.w, ef.h]),
+        init_image: None, turbo: false, upscale: false, denoise_opt: None,
     }, ctx)
 }
 
@@ -760,6 +935,7 @@ fn prepare_generate_turbo(input: &GenerateTurboInput, ctx: &TypedPrepareCtx<'_>)
         prompt: input.prompt.clone(), aspect_ratio: input.aspect_ratio.clone(), megapixels: input.megapixels,
         seed: input.seed, steps: input.steps, boxes: input.boxes.clone(), regions,
         prompt_drafting: input.prompt_drafting, guidance: None, negative_prompt: None,
+        edit_frame: input.edit_frame.as_ref().map(|ef| [ef.x, ef.y, ef.w, ef.h]),
         init_image: None, turbo: true, upscale: false, denoise_opt: None,
     }, ctx)
 }
@@ -770,6 +946,7 @@ fn prepare_image(input: &ImageInput, ctx: &TypedPrepareCtx<'_>) -> strassen_mode
         prompt: input.prompt.clone(), aspect_ratio: input.aspect_ratio.clone(),
         megapixels: Some(input.megapixels as f64), seed: input.seed, steps: None, boxes: input.boxes.clone(),
         regions, prompt_drafting: input.prompt_drafting, guidance: None, negative_prompt: None,
+        edit_frame: input.edit_frame.as_ref().map(|ef| [ef.x, ef.y, ef.w, ef.h]),
         init_image: None, turbo: input.turbo, upscale: false, denoise_opt: None,
     }, ctx)
 }
@@ -778,7 +955,7 @@ fn prepare_upscale(input: &UpscaleInput, ctx: &TypedPrepareCtx<'_>) -> strassen_
     finalize_klein_hints(KleinPlanInput {
         prompt: PromptInput::default(), aspect_ratio: None, megapixels: Some(input.megapixels as f64),
         seed: input.seed, steps: None, boxes: BTreeMap::new(), regions: Vec::new(), prompt_drafting: true,
-        guidance: None, negative_prompt: None, init_image: Some(input.image.clone()),
+        guidance: None, negative_prompt: None, edit_frame: None, init_image: Some(input.image.clone()),
         turbo: true, upscale: true, denoise_opt: Some(input.denoise),
     }, ctx)
 }
@@ -1074,5 +1251,239 @@ mod tests {
         assert_eq!(layout.references[0].digest, expected_digest);
         assert_eq!(hints.output_meta.references[0].digest, expected_digest);
         assert_eq!(hints.staged_media_digests["klein_ref_0"], expected_digest);
+    }
+
+    #[test]
+    fn edit_frame_accepted_under_strict_wire_policy_and_rejects_invalid_frames() {
+        let pkg = package();
+        let meta = PrepareMeta::default();
+        let outpaint = json!({"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0});
+        let crop = json!({"x": 0.25, "y": 0.25, "w": 0.5, "h": 0.5});
+
+        for (ep, reg) in [
+            ("generate", &GENERATE_REGISTRATION),
+            ("generate_turbo", &GENERATE_TURBO_REGISTRATION),
+            ("image", &IMAGE_REGISTRATION),
+        ] {
+            // Strict wire policy accepts valid `edit_frame` directly through the catalog schema.
+            let strict_state = strassen_model::decode_boundary_request(
+                &FLUX3_KLEIN_SPEC,
+                reg,
+                BoundaryWirePolicy::strict(),
+                json!({"prompt": "extend sky", "edit_frame": &outpaint}),
+                &meta,
+            )
+            .unwrap_or_else(|e| panic!("{ep} must accept valid edit_frame under strict policy: {e}"));
+            assert_eq!(strict_state.canonical_entrypoint, ep);
+
+            // Outpaint sets `edit_preserve` feature; pure crop and omitted `edit_frame` do not.
+            let outpaint_hints = pkg
+                .prepare_invocation(ep, json!({"prompt": "extend sky", "edit_frame": &outpaint}), &meta, None)
+                .unwrap();
+            assert_eq!(outpaint_hints.features.get("edit_preserve"), Some(&json!(true)));
+            let outpaint_layout = outpaint_hints.prepared_state::<KleinResolvedLayout>().unwrap();
+            assert_eq!(outpaint_layout.edit_frame, Some([-0.5, 0.0, 2.0, 1.0]));
+
+            let crop_hints = pkg
+                .prepare_invocation(ep, json!({"prompt": "tight crop", "edit_frame": &crop}), &meta, None)
+                .unwrap();
+            assert!(crop_hints.features.get("edit_preserve").is_none());
+            let crop_layout = crop_hints.prepared_state::<KleinResolvedLayout>().unwrap();
+            assert_eq!(crop_layout.edit_frame, Some([0.25, 0.25, 0.5, 0.5]));
+
+            // Invalid frames (non-overlapping, non-positive width/height, >8x span) fail cleanly.
+            for bad_frame in [
+                json!({"x": 2.0, "y": 0.0, "w": 1.0, "h": 1.0}),
+                json!({"x": 0.0, "y": 0.0, "w": 0.0, "h": 1.0}),
+                json!({"x": 0.0, "y": 0.0, "w": -0.5, "h": 1.0}),
+                json!({"x": 0.0, "y": 0.0, "w": 1.0, "h": 0.0}),
+                json!({"x": -4.0, "y": 0.0, "w": 9.0, "h": 1.0}),
+            ] {
+                let err = pkg
+                    .prepare_invocation(
+                        ep,
+                        json!({"prompt": "bad frame", "edit_frame": &bad_frame}),
+                        &meta,
+                        None,
+                    )
+                    .unwrap_err();
+                assert!(
+                    matches!(err, ModelError::InvalidInput(_)),
+                    "{ep} expected InvalidInput for {bad_frame}, got: {err:?}"
+                );
+            }
+        }
+
+        // `upscale` does not declare `edit_frame` and must reject it under strict policy.
+        assert!(
+            strassen_model::decode_boundary_request(
+                &FLUX3_KLEIN_SPEC,
+                &UPSCALE_REGISTRATION,
+                BoundaryWirePolicy::strict(),
+                json!({"image": "img0", "edit_frame": &outpaint}),
+                &meta,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn edit_frame_crop_and_outpaint_resolve_canvas_dimensions_and_prepare_reference() {
+        let pkg = package();
+        let meta = PrepareMeta::default();
+
+        let make_staged = |entries: &[(&str, u32, u32)]| -> StagedInputs {
+            let mut staged = StagedInputs::default();
+            for (idx, &(id, w, h)) in entries.iter().enumerate() {
+                let mut item = cozy_plugin_spec::ResolvedStagedMedia::from_path(
+                    id,
+                    MediaKind::Image,
+                    std::path::PathBuf::from(format!("/virtual/{id}.png")),
+                );
+                item.width = Some(w);
+                item.height = Some(h);
+                item.sha256 = Some(format!("{:064x}", idx + 1));
+                staged.insert(item);
+            }
+            staged
+        };
+
+        // 1. Outpaint `edit_frame` inherits 2:1 framed aspect ratio and sets `edit_preserve`.
+        let staged_single = make_staged(&[("img0", 1024, 1024)]);
+        let outpaint_hints = pkg
+            .prepare_invocation(
+                "image",
+                json!({
+                    "prompt": {
+                        "text": "extend horizon",
+                        "references": [{"key": "ref0", "type": "image", "file": "img0", "role": "edit"}]
+                    },
+                    "megapixels": 1,
+                    "edit_frame": {"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0}
+                }),
+                &meta,
+                Some(&staged_single),
+            )
+            .unwrap();
+        let expected_wide = resolve_flux3_klein_size(2048, 1024, 1.0).unwrap();
+        let out_layout = outpaint_hints.prepared_state::<KleinResolvedLayout>().unwrap();
+        assert_eq!((out_layout.width, out_layout.height), expected_wide);
+        assert!(out_layout.has_edit_target);
+        assert!(out_layout.single_ref_crop_box.is_none());
+        assert_eq!(outpaint_hints.features.get("edit_preserve"), Some(&json!(true)));
+        assert_eq!(
+            (out_layout.references[0].prep_width, out_layout.references[0].prep_height),
+            expected_wide
+        );
+        let expected_wide_tokens =
+            (expected_wide.0 / FLUX3_PATCH_PX) * (expected_wide.1 / FLUX3_PATCH_PX);
+        assert_eq!(outpaint_hints.geometry.as_ref().unwrap().reference_tokens, expected_wide_tokens);
+
+        // 2. Pure crop `edit_frame` inherits 1:2 portrait aspect ratio without `edit_preserve`.
+        let crop_hints = pkg
+            .prepare_invocation(
+                "generate",
+                json!({
+                    "prompt": {
+                        "text": "focus center",
+                        "references": [{"key": "ref0", "type": "image", "file": "img0", "role": "edit"}]
+                    },
+                    "megapixels": 1.0,
+                    "edit_frame": {"x": 0.25, "y": 0.0, "w": 0.5, "h": 1.0}
+                }),
+                &meta,
+                Some(&staged_single),
+            )
+            .unwrap();
+        let expected_tall = resolve_flux3_klein_size(512, 1024, 1.0).unwrap();
+        let crop_layout = crop_hints.prepared_state::<KleinResolvedLayout>().unwrap();
+        assert_eq!((crop_layout.width, crop_layout.height), expected_tall);
+        assert!(crop_hints.features.get("edit_preserve").is_none());
+        assert_eq!(
+            (crop_layout.references[0].prep_width, crop_layout.references[0].prep_height),
+            expected_tall
+        );
+
+        // 3. Multi-ref with primary outpaint keeps admission ref tokens aligned with multi-ref cap.
+        let staged_multi = make_staged(&[("img0", 1024, 1024), ("img1", 1024, 1024)]);
+        let multi_hints = pkg
+            .prepare_invocation(
+                "image",
+                json!({
+                    "prompt": {
+                        "text": "extend with style",
+                        "references": [
+                            {"key": "ref0", "type": "image", "file": "img0", "role": "edit"},
+                            {"key": "ref1", "type": "image", "file": "img1", "role": "reference"}
+                        ]
+                    },
+                    "megapixels": 4,
+                    "edit_frame": {"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0}
+                }),
+                &meta,
+                Some(&staged_multi),
+            )
+            .unwrap();
+        let multi_layout = multi_hints.prepared_state::<KleinResolvedLayout>().unwrap();
+        let expected_4mp_wide = resolve_flux3_klein_size(2048, 1024, 4.0).unwrap();
+        assert_eq!((multi_layout.width, multi_layout.height), expected_4mp_wide);
+        let expected_multi_prep =
+            prepared_reference_dims(expected_4mp_wide.0, expected_4mp_wide.1, 2).unwrap();
+        assert_eq!(
+            (multi_layout.references[0].prep_width, multi_layout.references[0].prep_height),
+            expected_multi_prep
+        );
+
+        // 4. Pixel-level verification of `prepare_klein_reference_rgb` for pure crop and outpaint.
+        let (sw, sh) = (64u32, 64u32);
+        let mut striped = vec![0u8; (sw * sh * 3) as usize];
+        for y in 0..sh {
+            for x in 0..sw {
+                let off = ((y * sw + x) * 3) as usize;
+                let rgb = if x < 16 {
+                    [240u8, 20, 20]
+                } else if x < 48 {
+                    [20u8, 220, 20]
+                } else {
+                    [20u8, 20, 240]
+                };
+                striped[off..off + 3].copy_from_slice(&rgb);
+            }
+        }
+
+        let mut test_layout = (*out_layout).clone();
+        test_layout.width = 128;
+        test_layout.height = 64;
+        test_layout.rows = 4;
+        test_layout.cols = 8;
+        let ef_outpaint = EditFrame { x: -0.5, y: 0.0, w: 2.0, h: 1.0 };
+        let prep_out = prepare_klein_reference_rgb(
+            &striped, (sw, sh), 0, &test_layout, Some(ef_outpaint), 1, FLUX3_PATCH_PX,
+        )
+        .unwrap();
+        assert_eq!((prep_out.width, prep_out.height), (128, 64));
+        let mask = prep_out.outpaint_mask.as_ref().expect("outpaint mask");
+        assert_eq!(mask.len(), 128 * 64);
+        assert_eq!(mask[32 * 128 + 4], 255, "left outpaint margin must be 255");
+        assert_eq!(mask[32 * 128 + 123], 255, "right outpaint margin must be 255");
+        assert_eq!(mask[32 * 128 + 64], 0, "center source overlap must be 0");
+        assert!(prep_out.edit_source.is_some(), "1x scale outpaint must allow masked edit_preserve");
+        let center_px = &prep_out.rgb[(32 * 128 + 64) * 3..(32 * 128 + 64) * 3 + 3];
+        assert!(center_px[1] > 200 && center_px[0] < 40 && center_px[2] < 40, "center overlap should stay green: {center_px:?}");
+
+        test_layout.width = 64;
+        test_layout.height = 128;
+        test_layout.rows = 8;
+        test_layout.cols = 4;
+        let ef_crop = EditFrame { x: 0.25, y: 0.0, w: 0.5, h: 1.0 };
+        let prep_crop = prepare_klein_reference_rgb(
+            &striped, (sw, sh), 0, &test_layout, Some(ef_crop), 1, FLUX3_PATCH_PX,
+        )
+        .unwrap();
+        assert_eq!((prep_crop.width, prep_crop.height), (64, 128));
+        assert!(prep_crop.outpaint_mask.is_none());
+        assert!(prep_crop.edit_source.is_none());
+        let crop_px = &prep_crop.rgb[(64 * 64 + 32) * 3..(64 * 64 + 32) * 3 + 3];
+        assert!(crop_px[1] > 200 && crop_px[0] < 40 && crop_px[2] < 40, "cropped center band should be green: {crop_px:?}");
     }
 }

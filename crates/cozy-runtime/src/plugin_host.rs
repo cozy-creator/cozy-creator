@@ -2993,8 +2993,8 @@ mod tests {
         assert!(err_face.contains("option_retired"), "got: {err_face}");
 
         // 2. Arbitrary unknown keys (`fps`, `bogus_key`), unsupported `num_images=2`, invalid
-        //    `lora_mode`, invalid `profile`, retired `attention_backend`, and non-null undeclared
-        //    `edit_frame` all fail fast.
+        //    `lora_mode`, invalid `profile`, retired `attention_backend`, and invalid `edit_frame`
+        //    all fail fast on `flux3-klein/generate`.
         for bad in [
             json!({"prompt": "fox", "fps": 24}),
             json!({"prompt": "fox", "bogus_key": "x"}),
@@ -3002,7 +3002,7 @@ mod tests {
             json!({"prompt": "fox", "lora_mode": "invalid"}),
             json!({"prompt": "fox", "profile": "bogus"}),
             json!({"prompt": "fox", "attention_backend": "flash-attn3-fp8"}),
-            json!({"prompt": "fox", "edit_frame": {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}}),
+            json!({"prompt": "fox", "edit_frame": {"x": 2.0, "y": 0.0, "w": 1.0, "h": 1.0}}),
         ] {
             assert!(
                 host.prepare_request("flux3-klein", "generate", &bad, &klein_meta)
@@ -3011,8 +3011,28 @@ mod tests {
             );
         }
 
-        // 3. Genuine host envelope keys (`profile`, `attention_backend`, `lora_mode`) and null
-        //    `edit_frame` pass cleanly on `flux3-klein/generate`.
+        // 2b. Non-null undeclared `edit_frame` on an entrypoint that does NOT declare `edit_frame`
+        //     (`flux3-klein/upscale`) fails fast, while explicit `edit_frame: null` is stripped.
+        assert!(
+            host.prepare_request(
+                "flux3-klein",
+                "upscale",
+                &json!({"image": "img0", "edit_frame": {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}}),
+                &klein_meta,
+            )
+            .is_err(),
+            "undeclared non-null edit_frame on upscale must fail fast"
+        );
+        host.prepare_request(
+            "flux3-klein",
+            "upscale",
+            &json!({"image": "img0", "edit_frame": null}),
+            &klein_meta,
+        )
+        .expect("explicit null edit_frame on undeclared upscale must be stripped cleanly");
+
+        // 3. Genuine host envelope keys (`profile`, `attention_backend`, `lora_mode`) and declared
+        //    `edit_frame` (null or valid rect) pass cleanly on `flux3-klein/generate` and `image`.
         let ok = host
             .prepare_request(
                 "flux3-klein",
@@ -3033,6 +3053,20 @@ mod tests {
             ok.attention_backend,
             Some(strassen::adapter::AttentionBackend::FlashAttention)
         );
+        for ep in ["generate", "generate_turbo", "image"] {
+            host.prepare_request(
+                "flux3-klein",
+                ep,
+                &json!({
+                    "prompt": "extend sky",
+                    "edit_frame": {"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0},
+                    "profile": "quality",
+                    "lora_mode": "bake"
+                }),
+                &klein_meta,
+            )
+            .unwrap_or_else(|e| panic!("declared edit_frame on flux3-klein/{ep} must pass: {e}"));
+        }
 
         // 4. Declared `edit_frame` on edit-capable `qwen-image-2/generate` still passes cleanly.
         let qwen_meta = HostPrepareMeta {
