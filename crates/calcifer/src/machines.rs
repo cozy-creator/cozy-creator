@@ -1796,7 +1796,7 @@ impl Machines {
         }
         if let Some(status) = &mut machine.status {
             let listed: HashSet<String> = held.iter().map(|run| crate::store::calcifer_id(&run.id).to_owned()).collect();
-            status.runs = held.into_iter().filter_map(|run| self.held(run, projects)).collect();
+            status.runs = held.into_iter().filter_map(|run| self.held(run, projects, &queue)).collect();
             let mut waiters = vec![];
             // A project's runs execute in its own engine (or wait to be sent): listed from its journal, as the machine holds them (cl-811).
             for project_run in self.calcifer.project_runs_on(&row.name).into_iter().filter(|run| !listed.contains(run.id.as_str())) {
@@ -1806,7 +1806,10 @@ impl Machines {
                 };
                 // A locked project's (cl-1130): its state there, nothing of its project's.
                 if crate::project::vault::hidden(&project_run.out_dir) {
-                    status.runs.push(wire::LiveRun::locked(project_run.machine_state.clone().unwrap_or_else(|| default_state.into())));
+                    let state = project_run.machine_state.clone().unwrap_or_else(|| default_state.into());
+                    let mut locked = wire::LiveRun::locked(state);
+                    locked.gpus = self.live_run_gpus(&project_run.id, &locked.state, &queue);
+                    status.runs.push(locked);
                     continue;
                 }
                 let Ok(run) = self.calcifer.record(&project_run) else { continue };
@@ -1820,13 +1823,15 @@ impl Machines {
                     });
                 }
                 let outside = outside(&project_run, projects);
+                let state = run.machine_state.clone().unwrap_or_else(|| default_state.into());
+                let gpus = self.live_run_gpus(&project_run.id, &state, &queue);
                 status.runs.push(wire::LiveRun {
                     id: project_run.id.to_string(),
-                    state: run.machine_state.clone().unwrap_or_else(|| default_state.into()),
+                    state,
                     waiting: if outside { String::new() } else { run.waiting.clone().unwrap_or_default() },
                     run: Some(if outside { run.outsider() } else { run }),
                     locked: false,
-                    gpus: Vec::new(),
+                    gpus,
                 });
             }
             status.activity = merged(activity).iter().filter_map(|operation| self.operation(&row.name, operation, projects, &waiters)).collect();
@@ -1924,25 +1929,34 @@ impl Machines {
         Some(wire::Ssh { args, line })
     }
 
+    fn live_run_gpus(&self, id: &RunId, state: &str, queue: &[v1::Queued]) -> Vec<u32> {
+        resolve_live_run_gpus(id.as_str(), state, self.calcifer.live_gpus(id), queue)
+    }
+
     /// A run the machine holds for this controller, with this controller's record of it: Calcifer's own or an open project's, a locked
     /// one's by its state alone, an encrypted one's to a reader not showing `projects` its own as an outsider may know it (cl-1242).
-    fn held(&self, run:v1::RunState, projects:&[String])->Option<wire::LiveRun> {
+    fn held(&self, run:v1::RunState, projects:&[String], queue:&[v1::Queued])->Option<wire::LiveRun> {
         // A run sent again (cl-935) is `<id>~<attempt>` there.
         let row=self.calcifer.active_run(crate::store::calcifer_id(&run.id))?;
         if row.state == crate::store::State::Settled {
             return None;
         }
+        let gpus = if !run.gpus.is_empty() {
+            run.gpus
+        } else {
+            self.live_run_gpus(&row.id, &run.state, queue)
+        };
         // A locked project's (cl-1130): its state there, nothing of its project's.
         if crate::project::vault::hidden(&row.out_dir) {
             let mut locked = wire::LiveRun::locked(run.state);
-            locked.gpus = run.gpus;
+            locked.gpus = gpus;
             return Some(locked);
         }
         if outside(&row, projects) {
-            return Some(wire::LiveRun {run:self.calcifer.record(&row).ok().map(|run| run.outsider()),id:run.id,state:run.state,waiting:String::new(),locked:false,gpus:run.gpus});
+            return Some(wire::LiveRun {run:self.calcifer.record(&row).ok().map(|run| run.outsider()),id:run.id,state:run.state,waiting:String::new(),locked:false,gpus});
         }
         let waiting = self.calcifer.runs_named_for(&run.waiting, Some(row.id.as_str()));
-        Some(wire::LiveRun {run:self.calcifer.record(&row).ok(),id:run.id,state:run.state,waiting,locked:false,gpus:run.gpus})
+        Some(wire::LiveRun {run:self.calcifer.record(&row).ok(),id:run.id,state:run.state,waiting,locked:false,gpus})
     }
 
     /// `text` with each run it names as people know it (`Calcifer::runs_named`).
@@ -3611,6 +3625,28 @@ fn outside(row: &crate::store::RunRow, projects: &[String]) -> bool {
     row.project_root.as_deref().is_some_and(crate::project::vault::encrypted) && !projects.iter().any(|project| *project == row.owner)
 }
 
+/// Resolves physical GPU indices for a live run when `StatusFrame.runs` did not report them
+/// directly (e.g. `project_runs_on` fallback or between live `Frame::Gpu` grants and the next
+/// `StatusFrame` tick). Only populates indices for actively running/starting runs.
+fn resolve_live_run_gpus(
+    run_id: &str,
+    state: &str,
+    live_gpus: Vec<u32>,
+    queue: &[v1::Queued],
+) -> Vec<u32> {
+    if !matches!(state, "running" | "starting") {
+        return Vec::new();
+    }
+    if !live_gpus.is_empty() {
+        return live_gpus;
+    }
+    queue
+        .iter()
+        .find(|q| q.running && !q.run.is_empty() && crate::store::calcifer_id(&q.run) == run_id)
+        .map(|q| q.gpus.clone())
+        .unwrap_or_default()
+}
+
 /// Another client's run as the machine says it (cl-1193): what it runs and for whom, how far it is.
 fn client_run(root: &v1::Queued) -> wire::ClientRun {
     wire::ClientRun {
@@ -3999,6 +4035,35 @@ mod tests {
             ..Default::default()
         };
         assert!(client_run(&queued).gpus.is_empty());
+    }
+
+    #[test]
+    fn resolve_live_run_gpus_falls_back_to_live_events_and_queue_for_active_runs() {
+        let queue = vec![
+            v1::Queued {
+                run: "run-q~2".into(),
+                running: true,
+                gpus: vec![1],
+                ..Default::default()
+            },
+            v1::Queued {
+                run: "run-wait".into(),
+                running: false,
+                gpus: vec![0],
+                ..Default::default()
+            },
+        ];
+
+        // Prefers live event indices when present on running/starting runs.
+        assert_eq!(resolve_live_run_gpus("run-q", "running", vec![0, 1], &queue), vec![0, 1]);
+        assert_eq!(resolve_live_run_gpus("run-live", "starting", vec![0], &queue), vec![0]);
+
+        // Falls back to matching running queue entry (stripping attempt suffix) when live_gpus is empty.
+        assert_eq!(resolve_live_run_gpus("run-q", "running", vec![], &queue), vec![1]);
+
+        // Queued / non-active runs never inherit stale live or queue indices.
+        assert!(resolve_live_run_gpus("run-q", "queued", vec![0], &queue).is_empty());
+        assert!(resolve_live_run_gpus("run-wait", "running", vec![], &queue).is_empty());
     }
 }
 

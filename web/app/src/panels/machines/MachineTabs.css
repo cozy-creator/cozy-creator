@@ -27,6 +27,13 @@
   border-top: 1px solid var(--line);
 }
 /* Under what a machine is working on: its Render here and Details. */
+.activity .gpu-segment + .gpu-segment {
+  margin-top: 4px;
+  padding-top: 4px;
+}
+.activity .gpu-segment .doing {
+  padding: 6px 4px;
+}
 .activity footer {
   margin-top: 4px;
   padding: 8px 4px 2px;
