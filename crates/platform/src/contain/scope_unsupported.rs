@@ -36,10 +36,6 @@ impl Scope {
         None
     }
 
-    pub fn trampoline_args(&self) -> Vec<String> {
-        vec!["--scope-backend".into(), "inherit".into()]
-    }
-
     pub fn adopt(&self, _: u32) -> Result<()> {
         Err(Error::unsupported(Seam::Containment))
     }

@@ -399,6 +399,5 @@ pub(super) async fn publish(
         uploaded_bytes,
         hub: hub.to_string(),
         warnings: finalization.warnings,
-        lock: None,
     })
 }

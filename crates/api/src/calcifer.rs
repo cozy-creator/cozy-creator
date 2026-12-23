@@ -399,10 +399,6 @@ pub struct Submitted {
     /// under the same key again for the call.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub preparing: bool,
-    /// The uv.lock Calcifer made for the request's local code when the tree it sent held none or one out of date (cl-871): its
-    /// client writes it into the package's folder, as `cargo run` writes Cargo.lock.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lock: Option<String>,
 }
 
 /// Something a request's handling said.
@@ -1835,28 +1831,6 @@ impl MachineStatus {
             })
             .collect()
     }
-
-    /// Its GPUs run the Runtime's native kernels, which only a native wheel carries (Linux, Windows): the pure wheel, all a
-    /// source checkout builds, leaves them none (cl-913).
-    pub fn takes_runtime_kernels(&self) -> bool {
-        matches!(self.node.platform.as_str(), "linux/x86_64" | "linux/aarch64" | "windows/x86_64") && !self.gpus.is_empty()
-    }
-}
-
-/// A Runtime without its kernels refused for `machine` (cl-913): `what` it is, and the commit its dev-build builds the wheel with
-/// them from.
-pub fn kernel_less_runtime(machine: &str, what: &str, commit: Option<&str>) -> crate::error::Error {
-    let commit = commit.unwrap_or("<its commit>");
-    crate::error::Error::new(
-        crate::error::Kind::Validation,
-        "runtime_without_kernels",
-        format!(
-            "{what} doesn't include the Runtime's kernels, so {machine}'s GPUs would run slower GEMMs and no FlashAttention-3. \
-             The dev-build of {commit} makes a wheel that has them (artifact cozy-runtime-<sha>, the manylinux wheel)."
-        ),
-    )
-    .next(format!("gh workflow run dev-build.yaml -R cozy-creator/cozy-runtime -f ref={commit}"))
-    .next(format!("cozy machine update {machine} --runtime <its cozy_runtime-*-manylinux_*.whl>"))
 }
 
 /// Weights arriving or a package's environment built on a machine (`machine::Operation`), and the runs waiting on it.

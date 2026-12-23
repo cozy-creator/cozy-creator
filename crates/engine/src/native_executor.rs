@@ -993,8 +993,10 @@ mod tests {
 
         let hello = exchange(&Command::Hello);
         assert!(hello.ok);
-        assert!(hello.hello.runtime_version.starts_with("cozy-runtime/"));
-        assert!(!api::release::on_runtime_minor(&hello.hello.runtime_version));
+        assert_eq!(
+            hello.hello.runtime_version,
+            format!("cozy-runtime/{}", env!("CARGO_PKG_VERSION"))
+        );
 
         let start = exchange(&Command::Start(Start {
             devices: String::new(),
