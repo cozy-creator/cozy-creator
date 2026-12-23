@@ -37,7 +37,8 @@ use crate::exec::kernels::{
     ExecTarget, KernelChoice, PlanError, resolve_workspaces, select_kernels_for_graph,
 };
 use crate::exec::schedule_opt::{
-    ScheduleOptPlan, SegmentOptEntry, plan_schedule_opt_range, required_quant_act_scratch_bytes,
+    ScheduleOptPlan, SegmentOptEntry, plan_schedule_opt_range_for_mode,
+    required_quant_act_scratch_bytes,
 };
 use crate::exec::ulysses::{UlyssesGraphPlan, plan_graph_ulysses};
 
@@ -1947,9 +1948,10 @@ fn build_compiled_plan(
                 start_op, end_op, ..
             } = seg
             {
-                let opt = plan_schedule_opt_range(
+                let opt = plan_schedule_opt_range_for_mode(
                     graph,
                     &schedule,
+                    mode,
                     start_op,
                     end_op,
                     quant_act_scratch_bytes,

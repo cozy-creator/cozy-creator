@@ -92,8 +92,16 @@ pub use planner::{
     recommend_ffn_row_stripes, round_vmm_window,
 };
 pub use schedule_opt::{
-    FusedActPrologueKind, FusedActPrologueSpec, ScheduleOptPlan, SegmentOptEntry, SegmentedSlice,
-    act_quant_layout, plan_schedule_opt_range, required_quant_act_scratch_bytes,
+    DecodeFusionPlan, DecodeScratchPlan, F32DecodeSlot, F32FullAttnPlan, F32GatedAttnSpec,
+    F32GdnLayerPlan, F32ResidualChainPlan, F32ResidualStepPlan, FusedActPrologueKind,
+    FusedActPrologueSpec, FusedAddRmsNormPlan, FusedAddRmsNormQ81Plan, FusedGdnDecayBetaPlan,
+    FusedGdnOutGatePlan, FusedGdnQkL2Plan, FusedGgmlSwigluPlan, FusedLinearArgmaxPlan,
+    FusedRmsNormQ81Plan, FusedSiblingLinearMember, FusedSiblingLinearPlan, FusedSigmoidGatePlan,
+    FusedSsmConvPlan, ParallelQkAttnPlan, ScheduleOptPlan, SegmentOptEntry, SegmentedSlice,
+    ZeroCopyReshapeAliases, act_quant_layout, collect_zero_copy_reshape_aliases,
+    estimate_full_resident_decode_scratch, is_scratch_in_ptr_consumer, plan_decode_fusions,
+    plan_schedule_opt_range, plan_schedule_opt_range_for_mode, required_quant_act_scratch_bytes,
+    sibling_linear_output_consumers_max_use,
 };
 pub use tensor_store::{
     BoundExecOutput, BoundOutputValue, DeviceTensorId, DeviceTensorStore, ExecInput,
