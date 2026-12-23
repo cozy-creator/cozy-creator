@@ -1538,18 +1538,6 @@ struct Device {
     display: Option<platform::gpu::Device>,
 }
 
-impl Device {
-    /// What its executors hold and could give back.
-    #[cfg(target_os = "linux")]
-    fn idle_bytes(&self) -> u64 {
-        self.ledger.as_ref().map_or(0, |table| table.idle())
-    }
-    #[cfg(not(target_os = "linux"))]
-    fn idle_bytes(&self) -> u64 {
-        0
-    }
-}
-
 pub(crate) struct WakeOnExit(pub(crate) Weak<Engine>);
 impl Drop for WakeOnExit {
     fn drop(&mut self) {
@@ -2043,7 +2031,7 @@ impl Pool {
             .devices
             .get(ordinal)
             .and_then(|d| d.memory.as_ref())
-            .and_then(|m| m.fresh_free())
+            .and_then(|m| m.driver_free())
         else {
             return;
         };
@@ -2254,10 +2242,29 @@ impl Pool {
             .map(|g| g.compute_cap.clone()).filter(|cc| !cc.is_empty()).collect();
         tensorfs::fetch::Hardware { gpus, ..Default::default() }
     }
-    /// The first `degree` GPUs' least free bytes, counting what idle peers hold: they give it back
-    /// when asked, so it is room a new model can plan on. Only a 4-bit floor's lane resolves by it.
+    /// The first `degree` GPUs' least bytes no other program holds. What our own worker holds (its models, their conversations)
+    /// counts as free, idle or not: a model never makes itself not fit. Only a 4-bit floor's lane resolves by it.
     pub(crate) fn free_vram(&self, degree: u32) -> Option<u64> {
-        self.devices.iter().take(degree as usize).filter_map(|d| Some(d.memory.as_ref()?.free()? + d.idle_bytes())).min()
+        /// What CUDA and its libraries take beside any model (0.4 to 0.5 GB on an RTX 4090): not free, before a worker has it too.
+        const CUDA: u64 = 512 << 20;
+        let overlays = self.scheduler.gpu_status_overlays();
+        self.devices
+            .iter()
+            .take(degree as usize)
+            .filter_map(|device| {
+                let memory = device.memory.as_ref()?;
+                let free = memory.fresh_free()?;
+                let Some(worker) = overlays.get(&PhysicalGpuId(memory.uuid.clone())).filter(|worker| worker.telemetry_reported) else {
+                    return Some(free.saturating_sub(CUDA));
+                };
+                let ours = worker.varena_reclaimable_bytes.saturating_add(worker.varena_pinned_bytes);
+                // What a run took since its worker last reported looks like another program's, and what it let go is both free and
+                // in that report: until it reports again, that report stands.
+                Some(if worker.busy { free.max(memory.present(worker.nvml_free_bytes).saturating_add(ours)) } else { free.saturating_add(ours) })
+            })
+            .min()
+            // To a Hub, 0 is a size not given, which serves the largest lane.
+            .map(|free| free.max(1))
     }
     fn inventory(&self, entry: &str) -> Option<&crate::machine::receipt::Gpu> {
         self.config.inventory.iter().find(|g| g.device_index.to_string() == entry || g.device_uuid == entry)
@@ -5081,14 +5088,15 @@ impl Pool {
             Arc::new(move |_rank, frame| {
                 crate::sealed_vault::within_optional_scope(vs.clone(), || {
                     crate::private_io::within(pr.clone(), || {
-                        if let Some(h) = &host {
-                            h.nudge();
-                        }
+                        // A hundred a second, and none says anything of the host's memory.
                         if let (device_executor::Kind::Text, Some(text)) = (frame.kind, &frame.text) {
                             if frame.request_id.is_empty() || frame.request_id == id {
                                 engine.observe_text(&id, text);
                             }
                             return;
+                        }
+                        if let Some(h) = &host {
+                            h.nudge();
                         }
                         if let (device_executor::Kind::Preview, Some(preview)) =
                             (frame.kind, &frame.preview)
@@ -6635,7 +6643,7 @@ impl Pool {
                 .devices
                 .get(ord)
                 .and_then(|d| d.memory.as_ref())
-                .and_then(|m| m.fresh_free());
+                .and_then(|m| m.driver_free());
             if fresh_free.is_some() || was_confirmed {
                 self.scheduler.refresh_idle_nvml_free(
                     o.gpu,
@@ -7751,14 +7759,14 @@ impl Services for Callbacks<'_> {
         }
     }
     fn progress(&mut self, frame: &Frame) {
-        if let Some(host) = self.host {
-            host.nudge();
-        }
         if let (device_executor::Kind::Text, Some(text)) = (frame.kind, &frame.text) {
             if frame.request_id.is_empty() || frame.request_id == self.id {
                 self.engine.observe_text(self.id, text);
             }
             return;
+        }
+        if let Some(host) = self.host {
+            host.nudge();
         }
         if let (device_executor::Kind::Preview, Some(preview)) = (frame.kind, &frame.preview) {
             if frame.request_id.is_empty() || frame.request_id == self.id {

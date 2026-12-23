@@ -201,6 +201,11 @@ pub trait ExecBackend {
         self.drain_and_release_ephemeral();
     }
 
+    /// Moves retained tensors the step does not read (`in_use`) to host memory; the bytes moved.
+    fn release_idle_tensors(&mut self, _in_use: &BTreeSet<u64>) -> u64 {
+        0
+    }
+
     /// Calibrate `base` with any per-GPU measured cost feedback bound to this backend (`cr-431`).
     fn calibrate_budget(
         &self,
@@ -1002,16 +1007,37 @@ impl OomStepDownRunner {
         let mut last_oom = String::from("empty plan ladder");
         let first_tier = start_tier.min(ladder.plans.len().saturating_sub(1));
 
+        let mut idle_released = false;
         for (offset, plan) in ladder.plans.iter().enumerate().skip(first_tier) {
             let tier_index = offset;
-            match backend.execute_bound_plan(
-                graph,
-                plan,
-                inputs,
-                output_bindings,
-                build_ordered,
-                allow_graph_capture,
-            ) {
+            let mut attempt = |backend: &mut B| {
+                backend.execute_bound_plan(
+                    graph,
+                    plan,
+                    inputs,
+                    output_bindings,
+                    build_ordered,
+                    allow_graph_capture,
+                )
+            };
+            let mut outcome = attempt(backend);
+            // Idle tensors cost one copy back when next read, weights one at every step: they leave
+            // before any weight does.
+            if matches!(outcome, Err(ExecError::OutOfMemory { .. })) && !idle_released {
+                idle_released = true;
+                let in_use = inputs
+                    .values()
+                    .filter_map(|input| match input {
+                        ExecInput::Host(_) => None,
+                        ExecInput::Device(handle) | ExecInput::DeviceDirect(handle) => Some(handle.id()),
+                    })
+                    .collect();
+                if backend.release_idle_tensors(&in_use) > 0 {
+                    backend.drain_ephemeral_keep_pinned();
+                    outcome = attempt(backend);
+                }
+            }
+            match outcome {
                 Ok(output) => {
                     attempts.push(StepDownAttempt {
                         tier_index,

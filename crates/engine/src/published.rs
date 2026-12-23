@@ -371,8 +371,8 @@ const RESOLVE: &str = "resolve-v1";
 static ASKED: std::sync::LazyLock<Mutex<HashMap<String, Arc<Mutex<Option<(Instant, Answer)>>>>>> = std::sync::LazyLock::new(Mutex::default);
 const ASKED_FOR: Duration = Duration::from_secs(300);
 
-/// A name as its Hub resolved it, with the hardware it was asked for: read again, it is asked as
-/// it was then (free VRAM moves; the first answer's stands).
+/// A name as its Hub resolved it, with the hardware it was asked for. Free VRAM moves, and the first answer stands while it
+/// does, so one chat keeps its lane, until free VRAM would pick another (`dated`).
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Answer {
     release: String,
@@ -389,6 +389,28 @@ impl Answer {
             .map_err(|e| unsigned(source, refused("model_resolution_failed", e.clone()), &e))?;
         Ok(Self { release: r.release, lane: r.lane, checkpoint: r.checkpoint, header: r.header, reasons: r.reasons, hardware: hardware.clone() })
     }
+    /// Free VRAM would pick another lane now: it lowered this one and more is free, or this one no longer fits.
+    fn dated(&self, store: &Store, hardware: &Hardware) -> bool {
+        let (Some(then), Some(now)) = (self.hardware.free_vram, hardware.free_vram) else {
+            return false;
+        };
+        /// Other programs take and give back less than this all the time.
+        const NEWS: u64 = 256 << 20;
+        // Asked with 0, which a Hub reads as a size not given.
+        if then == 0 {
+            return true;
+        }
+        if now.abs_diff(then) < NEWS {
+            return false;
+        }
+        (now > then && lowered(&self.reasons)) || (now < then && gpu_bytes(store, &self.header.id()).is_none_or(|needs| needs > now))
+    }
+}
+
+/// The lane held still runs without its Hub.
+fn stays(named: &Named, held: Answer, hardware: &Hardware, (code, why): Failure) -> Answer {
+    tracing::warn!("{} stays in {}, though {:?} bytes are free: {code}: {why}", named.model, held.lane, hardware.free_vram);
+    held
 }
 
 /// An identity's builder, forgotten however the build ends.
@@ -853,42 +875,52 @@ impl Publisher {
     /// lane (or, with no lane, `hardware`); then that checkpoint's header. Anonymous answers are
     /// journaled per GPUs; an answer older than `FRESH` is read again behind it (`refresh`).
     /// A capability's frozen roots are checked at the origin before local bytes are reused.
-    /// `kept`: a list item's (`ahead::item`), whose capability's answer is kept a while for it (`ASKED`); a call's is asked fresh.
+    /// `kept`: a list item's (`ahead::item`), whose capability's answer is kept a while for it (`ASKED`); a call's is asked fresh,
+    /// with the free VRAM its last was asked with while that answer isn't `dated`.
     pub(crate) fn resolve(&self, service: &Service, source: &hub::Source, named: Named, hardware: &Hardware, order: u64, kept: bool) -> Result<Named, Failure> {
-        self.resolve_by(service, source, named, hardware, order, kept, &|named| Answer::ask(&self.machine, source, named, hardware))
+        self.resolve_by(service, source, named, hardware, order, kept, &|named, hardware| Answer::ask(&self.machine, source, named, hardware))
     }
 
     /// [`Publisher::resolve`], the Hub asked by `ask` when no held answer serves.
     fn resolve_by(&self, service: &Service, source: &hub::Source, named: Named, hardware: &Hardware, order: u64, kept: bool,
-        ask: &dyn Fn(&Named) -> Result<Answer, Failure>) -> Result<Named, Failure> {
+        ask: &dyn Fn(&Named, &Hardware) -> Result<Answer, Failure>) -> Result<Named, Failure> {
         if named.tree.is_some() {
             return self.checkpoint(service, source, named, order);
         }
         let (named, forward) = forward(source, named);
-        let answer = if let Some(capability) = source.capability.as_ref().filter(|_| kept) {
+        let answer = if let Some(capability) = &source.capability {
             // An account's earlier read does not authorize this capability's frozen root set: what this one read is kept a while for it
             // alone, asked once however many plans want it at once (cl-1123: a list item's slots resolve while its code installs, and
             // its plan after reads them here).
             let key = json!([RESOLVE, capability.identity(), named.model, named.release, named.lane, hardware.gpus, hardware.plain,
                 hardware.components, hardware.free_vram.is_some()]).to_string();
-            let asked = {
+            let slot = {
                 let mut held = ASKED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 // One being asked stays; one older than it is kept for goes.
                 held.retain(|_, answer| answer.try_lock().map_or(true, |answer| answer.as_ref().is_none_or(|(at, _)| at.elapsed() < ASKED_FOR)));
                 held.entry(key).or_default().clone()
             };
-            let mut asked = asked.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            match asked.as_ref().filter(|(at, _)| at.elapsed() < ASKED_FOR) {
-                Some((_, answer)) => answer.clone(),
-                None => {
-                    let answer = ask(&named)?;
-                    *asked = Some((Instant::now(), answer.clone()));
+            let mut asked = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let held = asked.as_ref().filter(|(at, _)| at.elapsed() < ASKED_FOR).map(|(_, answer)| answer.clone());
+            let steady = held.as_ref().filter(|answer| !answer.dated(&self.store, hardware)).cloned();
+            match (steady, held) {
+                // A call's may read less by now, so the Hub is asked again: with the same free VRAM, or a chat would change lanes.
+                (steady, _) if !kept => {
+                    drop(asked);
+                    let answer = ask(&named, steady.as_ref().map_or(hardware, |answer| &answer.hardware))?;
+                    *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((Instant::now(), answer.clone()));
                     answer
                 }
+                (Some(answer), _) => answer,
+                (None, held) => match (ask(&named, hardware), held) {
+                    (Ok(answer), _) => {
+                        *asked = Some((Instant::now(), answer.clone()));
+                        answer
+                    }
+                    (Err(failure), Some(answer)) => stays(&named, answer, hardware, failure),
+                    (Err(failure), None) => return Err(failure),
+                },
             }
-        } else if source.capability.is_some() {
-            // An account's earlier read does not authorize this capability's frozen root set.
-            ask(&named)?
         } else {
             let origin = hub::origin_key(&source.origin).unwrap_or_default();
             // Only anonymous reads fill it. v5 held lanes free memory lowered (cl-1076); a 4-bit floor's answer, which
@@ -897,19 +929,24 @@ impl Publisher {
                 hardware.components, hardware.free_vram.is_some()]);
             let name = key.to_string();
             let held = service.engine.read_journal(|j| j.named(&name)).map_err(io_failure)?;
-            match held.and_then(|(answer, read)| Some((serde_json::from_str::<Answer>(&answer).ok()?, read))) {
-                Some((answer, read)) => {
+            let held = held.and_then(|(answer, read)| Some((serde_json::from_str::<Answer>(&answer).ok()?, read)));
+            let dated = held.as_ref().is_some_and(|(answer, _)| answer.dated(&self.store, hardware));
+            match held {
+                Some((answer, read)) if !dated => {
                     if stale(read) {
                         self.refresh(service, source, &named, name, answer.hardware.clone());
                     }
                     answer
                 }
-                None => {
-                    let answer = ask(&named)?;
-                    let kept = serde_json::to_string(&answer).map_err(|e| io_failure(io::Error::other(e)))?;
-                    service.engine.with_journal(|j| j.bind_named(&name, &kept)).map_err(io_failure)?;
-                    answer
-                }
+                held => match (ask(&named, hardware), held) {
+                    (Ok(answer), _) => {
+                        let kept = serde_json::to_string(&answer).map_err(|e| io_failure(io::Error::other(e)))?;
+                        service.engine.with_journal(|j| j.bind_named(&name, &kept)).map_err(io_failure)?;
+                        answer
+                    }
+                    (Err(failure), Some((answer, _))) => stays(&named, answer, hardware, failure),
+                    (Err(failure), None) => return Err(failure),
+                },
             }
         };
         let reasons = forward.into_iter().chain(answer.reasons).collect();
@@ -1027,7 +1064,7 @@ impl Publisher {
         let failed = |(code, message)| Refused { code, message, locked: None };
         // One Hub call (xs-210): a grant resolves it and lists what comes, unless its answer is held (then one of its commit).
         let granted = Mutex::new(None);
-        let ask = |named: &Named| self.granted(source, named, hardware, structure, stop, &granted);
+        let ask = |named: &Named, hardware: &Hardware| self.granted(source, named, hardware, structure, stop, &granted);
         let named = self.resolve_by(service, source, named, hardware, order, false, &ask).map_err(failed)?;
         // Held payload bytes move nothing; resolve already checked capability-backed authority.
         let components = structure.then_some(&[][..]);
@@ -1309,16 +1346,24 @@ impl Publisher {
         };
         // Made longer ago than `FRESH`, it is made again, reading its names again behind it, by a
         // run that reaches their Hub; one that reaches none keeps it.
-        let warnings = service.engine.read_journal(|j| j.named(&warnings_key(&key)))?;
-        let warnings = match warnings {
-            Some((said, made)) if !stale(made) || request.source.is_none() => said,
-            None if request.source.is_none() => String::new(),
-            _ => return Ok(None),
+        let said = service.engine.read_journal(|j| j.named(&warnings_key(&key)))?;
+        let said = match said {
+            Some((said, made)) if !stale(made) || request.source.is_none() => serde_json::from_str(&said).ok(),
+            None if request.source.is_none() => Some(Said::default()),
+            _ => None,
         };
+        let Some(Said { warnings, needs }) = said else {
+            return Ok(None);
+        };
+        // Free memory lowered a lane, or no longer holds the one it picked: `resolve_by` says which serves now.
+        let short = needs.is_some_and(|needs| gpu.free_vram(plan.degree).is_some_and(|free| needs > free));
+        if lowered(&warnings) || short {
+            return Ok(None);
+        }
         Ok(Some(Prepared {
             installation,
             plan: Some(plan),
-            warnings: serde_json::from_str(&warnings).unwrap_or_default(),
+            warnings,
             held,
             holds,
         }))
@@ -1848,7 +1893,7 @@ impl Publisher {
     ) -> Result<(Plan, Vec<String>), Failure> {
         // Read before its names: one read anew meanwhile moves it, and this plan stays under the old.
         let catalog = service.engine.read_journal(|j| j.catalog()).map_err(io_failure)?;
-        let Granted { grants, warnings: said, unbound } = self.grants(service, gpu, installation, request, job)?;
+        let Granted { grants, warnings: said, needs, unbound } = self.grants(service, gpu, installation, request, job)?;
         let warnings: Vec<String> = gpu.problems().into_iter().chain(said).collect();
         job.stage(match request.package.is_empty() {
             true => "preparing the plan".to_owned(),
@@ -1889,7 +1934,7 @@ impl Publisher {
         // predicate was false for this request are keyed in `resolution_key` and may be cached.
         if plan.unbound.values().all(|(code, _)| code == ON_DEMAND_UNNEEDED_CODE) {
             let key = Self::resolution_key(installation, request, &machine_row(gpu, multi_gpu_group), catalog).map_err(io_failure)?;
-            let said = Value::from(warnings.clone()).to_string();
+            let said = json!(Said { warnings: warnings.clone(), needs }).to_string();
             service
                 .engine
                 .with_journal(|j| {
@@ -2020,7 +2065,7 @@ impl Publisher {
             // components the slot reads (xs-191: a `vae` slot sized as its whole checkpoint). Free memory lowers only a
             // 4-bit floor's lane: H3's int8 on a 5090 was served nvfp4 for not fitting its free bytes (cl-1076).
             let plain = slot["encoded_leaves"] != "accept" || slot["weights"] == true;
-            let free_vram = (slot["min_bits"] == 4).then(|| gpu.free_vram(degree)).flatten();
+            let free_vram = (slot["min_bits"] == 4 && named.lane.is_empty()).then(|| gpu.free_vram(degree)).flatten();
             let chosen_components = if !choice.components.is_empty() {
                 choice.components.clone()
             } else {
@@ -2037,13 +2082,17 @@ impl Publisher {
             job.stage(format!("resolving {}", named.shown()));
             // One Hub call (xs-210): a grant resolves it and lists its tree and header, unless its answer is held.
             let granted_remote = Mutex::new(None);
-            let ask = |named: &Named| self.granted(source, named, &hardware, true, job.stop.as_ref(), &granted_remote);
+            let ask = |named: &Named, hardware: &Hardware| self.granted(source, named, hardware, true, job.stop.as_ref(), &granted_remote);
             let named = self.resolve_by(service, source, named, &hardware, job.order, crate::ahead::hidden(&job.caller), &ask)?;
             let granted_remote = granted_remote.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
             if crate::ahead::hidden(&job.caller) {
                 tracing::info!("{}: {path}: the Hub granted its reads in {} ms, resolved {} in {} ms", job.caller, granted.as_millis(), named.model, (began.elapsed() - granted).as_millis());
             }
             let warnings = named.reasons.iter().map(|why| format!("{}: {why}", named.model)).collect();
+            if let Some(free) = free_vram {
+                let why = named.reasons.join("; ");
+                tracing::info!("{}: {path}: {} runs in {} with {:.1} GB free. {why}", job.caller, named.model, named.lane, free as f64 / 1e9);
+            }
             let grant = ModelGrant {
                 package: installation.package.clone(),
                 slot: path,
@@ -2059,7 +2108,7 @@ impl Publisher {
         };
         // One slot bound: its grant, its checkpoint's structure landed (what of it comes, and when,
         // its calls direct), its components and its adapters; and its warnings.
-        let bind = |slot: &Value| -> Result<(ModelGrant, Vec<String>), Failure> {
+        let bind = |slot: &Value| -> Result<(ModelGrant, Vec<String>, Option<u64>), Failure> {
             let (mut grant, named, mut warnings, free_vram) = pick(slot)?;
             // Only a Hub names a checkpoint here (`pick` refused it without the run's access).
             if let Some((named, granted)) = named {
@@ -2092,7 +2141,8 @@ impl Publisher {
                 }
                 warnings.extend(apply_adapters(self, request.source.as_ref(), &resolve, choice, &mut grant, &runs, &request.providers, job)?);
             }
-            Ok((grant, warnings))
+            let needs = free_vram.and_then(|_| gpu_bytes(&self.store, &grant.manifest));
+            Ok((grant, warnings, needs))
         };
         // Each slot on a thread of its own: a cold call's names and headers come in one round, not one after another.
         // Each thread works in the run's project, as this one does.
@@ -2108,9 +2158,10 @@ impl Publisher {
         });
         for (slot, bound) in slots.iter().zip(bound) {
             match bound {
-                Ok((grant, said)) => {
+                Ok((grant, said, needs)) => {
                     granted.grants.push(grant);
                     granted.warnings.extend(said);
+                    granted.needs = granted.needs.max(needs);
                 }
                 // A slot the call may never read: a definite answer why it did not bind fails the
                 // call only when its function reads it. A Hub that doesn't answer is waited for
@@ -2155,11 +2206,12 @@ fn skipped_on_demand_slots(interface: &Value, entrypoint: &str, input: &Value) -
 }
 
 /// A function's model slots resolved (`Publisher::grants`): each bound one's grant, the on-demand ones that did not bind by
-/// parameter with why, and their warnings.
+/// parameter with why, their warnings, and the most VRAM one whose lane free VRAM picked needs.
 #[derive(Default)]
 struct Granted {
     grants: Vec<ModelGrant>,
     warnings: Vec<String>,
+    needs: Option<u64>,
     unbound: BTreeMap<String, (String, String)>,
 }
 
@@ -2205,6 +2257,24 @@ fn slot_components(slot: &Value) -> Vec<String> {
     (slot["components"].as_array())
         .map(|names| names.iter().filter_map(|n| n.as_str().map(str::to_owned)).collect())
         .unwrap_or_default()
+}
+
+/// What a prepared plan's resolution said, journaled beside it (`Granted`).
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Said {
+    warnings: Vec<String>,
+    needs: Option<u64>,
+}
+
+/// What a checkpoint held here keeps on the GPU, by its header or tree.
+fn gpu_bytes(store: &Store, id: &str) -> Option<u64> {
+    let (_, header) = storage::structure(store, id).ok()?;
+    Some(crate::precision::Profile::of(&header).gpu_bytes)
+}
+
+/// Whether free memory passed a better lane over, in the Hub's words (its `cozytensors.Select`).
+fn lowered(reasons: &[String]) -> bool {
+    reasons.iter().any(|why| why.contains(" free on "))
 }
 
 /// Whether a held answer read at `read_ms` is older than `FRESH`.

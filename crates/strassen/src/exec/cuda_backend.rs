@@ -65,7 +65,7 @@ use crate::exec::schedule_opt::{
     FusedAddRmsNormPlan, FusedAddRmsNormQ81Plan, FusedGdnDecayBetaPlan, FusedGdnOutGatePlan,
     FusedGdnQkL2Plan, FusedGgmlSwigluPlan, FusedLinearArgmaxPlan, FusedSiblingLinearMember,
     FusedSiblingLinearPlan, FusedSigmoidGatePlan, FusedSsmConvPlan, ParallelQkAttnPlan,
-    ScheduleOptPlan, SegmentedSlice, act_quant_layout,
+    ScheduleOptPlan, SegmentedSlice, act_quant_layout, estimate_full_resident_decode_scratch,
 };
 #[cfg(test)]
 use crate::exec::schedule_opt::{
@@ -1339,10 +1339,8 @@ impl LiveExecBackend {
         if self.retain_pinned_within_budget && self.engine.is_cuda() {
             const CROSS_PLAN_HEADROOM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
             let usable_budget_bytes: u64 = self
-                .config
-                .oom_limit_bytes
+                .memory_limit()
                 .filter(|&b| b > 0)
-                .or_else(|| Some(self.engine.vram_budget_bytes()).filter(|&b| b > 0))
                 .or_else(|| self.engine.mem_info().map(|(_, total)| total))
                 .unwrap_or(0);
             let can_keep = self.cuda_state.as_ref().is_some_and(|state| {
@@ -1509,6 +1507,95 @@ impl LiveExecBackend {
         }
     }
 
+    /// The GPU bytes this backend may hold: its cap, less what the driver and its libraries take.
+    fn memory_limit(&self) -> Option<u64> {
+        let cap = self.config.oom_limit_bytes.or_else(|| {
+            self.engine
+                .is_cuda()
+                .then(|| self.engine.vram_budget_bytes())
+                .filter(|&b| b > 0)
+        });
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda()
+            && let Some(pool) = varena::GpuMemoryManager::get(self.engine.device_ordinal())
+        {
+            let usable = pool.usable_capacity_bytes() as u64;
+            return Some(cap.map_or(usable, |cap| cap.min(usable)));
+        }
+        cap
+    }
+
+    /// Moves the longest idle tensors, up to `bytes` of them, to host memory, counting them in `total`. `in_use` stay.
+    fn move_idle_tensors(
+        &mut self,
+        bytes: u64,
+        protected_ids: &BTreeSet<u64>,
+        in_use: &BTreeSet<u64>,
+        total: &mut u64,
+    ) -> Result<(), ExecError> {
+        let idle = self
+            .tensor_store
+            .evict_lru_to_host_ram_candidates_excluding(bytes, protected_ids, in_use);
+        let done = idle.iter().try_for_each(|handle| {
+            let moved = self.move_to_host(handle)?;
+            if moved > 0 {
+                *total = total.saturating_add(moved);
+                self.stats.host_ram_evictions_total =
+                    self.stats.host_ram_evictions_total.saturating_add(1);
+                self.stats.host_ram_evicted_bytes_total = self
+                    .stats
+                    .host_ram_evicted_bytes_total
+                    .saturating_add(moved);
+            }
+            Ok(())
+        });
+        self.sync_tensor_store_stats();
+        done
+    }
+
+    fn move_to_host(&mut self, handle: &DeviceTensorId) -> Result<u64, ExecError> {
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda() {
+            let cuda = self
+                .engine
+                .cuda_inner()
+                .map_err(|e| map_strassen_err("host_ram_tier_evict", handle.byte_len(), e))?;
+            cuda.bind_thread_context()
+                .map_err(|e| map_strassen_err("host_ram_tier_evict_ctx", 0, e))?;
+            return self.tensor_store.evict_to_host_ram_cuda(cuda, handle);
+        }
+        self.tensor_store.evict_to_host_ram_cpu(handle)
+    }
+
+    /// GPU memory for live state, which in host memory would cross the bus at every step: when the
+    /// GPU is full, idle tensors leave first, then the working memory the next step makes again.
+    #[cfg(feature = "cuda")]
+    fn alloc_state(&mut self, len: usize) -> crate::Result<DeviceBuf> {
+        let engine = Arc::clone(&self.engine);
+        let mut full = 0;
+        loop {
+            let cuda = engine.cuda_inner()?;
+            cuda.bind_thread_context()?;
+            let tried = {
+                let _exec_guard = cuda.lock_exec_stream();
+                DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), len, cuda.compute_stream())
+            };
+            full += 1;
+            match tried {
+                Err(Error::OutOfMemory(_) | Error::ForeignMemoryPressure { .. }) if full == 1 => {
+                    let none = BTreeSet::new();
+                    if let Err(error) = self.move_idle_tensors(len as u64, &none, &none, &mut 0) {
+                        tracing::warn!("idle tensors stay on the GPU: {error}");
+                    }
+                }
+                Err(Error::OutOfMemory(_) | Error::ForeignMemoryPressure { .. }) if full == 2 => {
+                    self.reclaim_idle_scratch(len);
+                }
+                tried => return tried,
+            }
+        }
+    }
+
     /// Planner-owned Q1 Option-B host-RAM tier admission BEFORE `Ready`: when persistent request
     /// tensors plus `plan_vram + surviving_bytes` exceed the active GPU cap (while
     /// `plan_vram + surviving_bytes` itself fits), moves coldest LRU persistent tensors into the
@@ -1519,12 +1606,7 @@ impl LiveExecBackend {
         surviving_bytes: u64,
         protected_ids: &BTreeSet<u64>,
     ) -> Result<(), ExecError> {
-        let Some(limit) = self.config.oom_limit_bytes.or_else(|| {
-            self.engine
-                .is_cuda()
-                .then(|| self.engine.vram_budget_bytes())
-                .filter(|&b| b > 0)
-        }) else {
+        let Some(limit) = self.memory_limit() else {
             return Ok(());
         };
         if plan_vram.saturating_add(surviving_bytes) > limit {
@@ -1539,39 +1621,8 @@ impl LiveExecBackend {
         if tier_plan.bytes_to_move_to_host_ram == 0 {
             return Ok(());
         }
-        let candidates = self
-            .tensor_store
-            .evict_lru_to_host_ram_candidates_excluding(
-                tier_plan.bytes_to_move_to_host_ram,
-                protected_ids,
-                &self.active_direct_input_ids,
-            );
-        for handle in candidates {
-            #[cfg(feature = "cuda")]
-            let moved = if self.engine.is_cuda() {
-                let cuda = self
-                    .engine
-                    .cuda_inner()
-                    .map_err(|e| map_strassen_err("host_ram_tier_evict", handle.byte_len(), e))?;
-                cuda.bind_thread_context()
-                    .map_err(|e| map_strassen_err("host_ram_tier_evict_ctx", 0, e))?;
-                self.tensor_store.evict_to_host_ram_cuda(cuda, &handle)?
-            } else {
-                self.tensor_store.evict_to_host_ram_cpu(&handle)?
-            };
-            #[cfg(not(feature = "cuda"))]
-            let moved = self.tensor_store.evict_to_host_ram_cpu(&handle)?;
-            if moved > 0 {
-                self.stats.host_ram_evictions_total =
-                    self.stats.host_ram_evictions_total.saturating_add(1);
-                self.stats.host_ram_evicted_bytes_total = self
-                    .stats
-                    .host_ram_evicted_bytes_total
-                    .saturating_add(moved);
-            }
-        }
-        self.sync_tensor_store_stats();
-        Ok(())
+        let in_use = self.active_direct_input_ids.clone();
+        self.move_idle_tensors(tier_plan.bytes_to_move_to_host_ram, protected_ids, &in_use, &mut 0)
     }
 
     pub fn import_tensor(
@@ -2536,6 +2587,10 @@ impl LiveExecBackend {
                 }
                 (entry.slot_idx, out_slice, rec_in, rec_out)
             };
+            // A chat that is answering is not idle: another's memory leaves before its.
+            for handle in direct_handles.iter().chain(recurrent_in_handles).chain(recurrent_out_handles) {
+                self.tensor_store.touch_handle(handle);
+            }
 
             let cuda = self
                 .engine
@@ -6334,47 +6389,48 @@ impl LiveExecBackend {
             cuda.dtod_async(snap_ptr + hist_bytes as u64, raw_ptr, raw_bytes)
                 .map_err(|e| map_strassen_err(&node.name, 0, e))?;
         }
-        // Fast large-chunk prefill path (`seq > 32`): use zero-transpose, coalesced
-        // `dilated_causal_conv1d_silu_f32` (`[n_tokens, C]` row-major!) inside the existing
-        // `quant_act_scratch` (0 extra VRAM!), cutting 64× `ssm_conv_state` (~18 ms) and
-        // uncoalesced `copy_strided` transposes (~19 ms) down to ~1.5 ms on 9B pp2048!
-        if seq > 32
-            && plan.snap_out.is_none()
-            && plan.dtype != DType::F32
-            && f32_s.attn_bytes >= hist_f32_bytes.saturating_mul(2)
-            && let Some(q8_buf) = state.quant_act_scratch.as_ref()
-        {
-            let avail = q8_buf.bytes() as u64;
-            let row_f32_bytes = (c * 4) as u64;
-            let half_avail = (avail / 2) & !255;
-            let max_chunk_t = (half_avail / row_f32_bytes.max(1)) as usize;
-            if max_chunk_t >= 64 {
-                let q8_base = q8_buf.ptr();
-                let reg_a = q8_base;
-                let reg_b = q8_base.saturating_add(half_avail);
-                let mut hist_cur = f32_s.attn_ptr();
-                let mut hist_nxt = hist_cur.saturating_add(hist_f32_bytes);
-                let code = dtype_to_cast_code(plan.dtype)?;
-                // Transpose only the tiny `[3, C]` initial history once into `[C, 3]` F32 (~2 µs).
+        // Fast prefill path (`seq > 32`): zero-transpose, coalesced `dilated_causal_conv1d_silu_f32`
+        // (`[n_tokens, C]` row-major), ~1.5 ms against ~37 ms on 9B pp2048. It rounds differently
+        // from `ssm_conv_state`, so only the prompt's length may choose it: `quant_act_scratch` grows
+        // with the longest prompt seen, and only sets how many rows go at once.
+        let row_f32_bytes = ((c * 4) as u64).max(1);
+        let after_hists = hist_f32_bytes.saturating_mul(2);
+        let half = |bytes: u64| (bytes / 2) & !255;
+        let own = (
+            f32_s.attn_ptr().saturating_add(after_hists),
+            half(f32_s.attn_bytes.saturating_sub(after_hists)),
+        );
+        let (reg_a, half_avail) = state
+            .quant_act_scratch
+            .as_ref()
+            .map(|b| (b.ptr(), half(b.bytes() as u64)))
+            .filter(|q8| q8.1 > own.1)
+            .unwrap_or(own);
+        let max_chunk_t = (half_avail / row_f32_bytes) as usize;
+        if seq > 32 && plan.snap_out.is_none() && plan.dtype != DType::F32 && max_chunk_t > 0 {
+            if let Ok(mut guard) = state.cached_ggml_q8_1.lock() {
+                *guard = None;
+            }
+            let reg_b = reg_a.saturating_add(half_avail);
+            let mut hist_cur = f32_s.attn_ptr();
+            let mut hist_nxt = hist_cur.saturating_add(hist_f32_bytes);
+            let code = dtype_to_cast_code(plan.dtype)?;
+            // Transpose only the tiny `[3, C]` initial history once into `[C, 3]` F32 (~2 µs).
+            cuda.ops()
+                .cast_dtype(hist_in_ptr, hist_nxt, hist_elems as i64, code, 0, stream)
+                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+            cuda.ops()
+                .copy_strided(hist_nxt, hist_cur, &[c as i64, 3], &[1, c as i64], 4, stream)
+                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+            let mut t0 = 0usize;
+            while t0 < seq {
+                let cur_nt = (seq - t0).min(max_chunk_t);
+                let cur_elems = (cur_nt * c) as i64;
+                let at = (t0 * c * eb) as u64;
                 cuda.ops()
-                    .cast_dtype(hist_in_ptr, hist_nxt, hist_elems as i64, code, 0, stream)
+                    .cast_dtype(raw_ptr.saturating_add(at), reg_a, cur_elems, code, 0, stream)
                     .map_err(|e| map_strassen_err(&node.name, 0, e))?;
                 cuda.ops()
-                    .copy_strided(
-                        hist_nxt,
-                        hist_cur,
-                        &[c as i64, 3],
-                        &[1, c as i64],
-                        4,
-                        stream,
-                    )
-                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                let first_nt = seq.min(max_chunk_t);
-                cuda.ops()
-                    .cast_dtype(raw_ptr, reg_a, (first_nt * c) as i64, code, 0, stream)
-                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                if cuda
-                    .ops()
                     .dilated_causal_conv1d_silu_f32(
                         reg_a,
                         w_f32_ptr,
@@ -6382,72 +6438,26 @@ impl LiveExecBackend {
                         Some(hist_cur),
                         reg_b,
                         Some(hist_nxt),
-                        first_nt as i32,
+                        cur_nt as i32,
                         c as i32,
                         4,
                         1,
                         stream,
                     )
-                    .is_ok()
-                {
-                    if let Ok(mut guard) = state.cached_ggml_q8_1.lock() {
-                        *guard = None;
-                    }
-                    cuda.ops()
-                        .cast_dtype(reg_b, silu_out_ptr, (first_nt * c) as i64, 0, code, stream)
-                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                    std::mem::swap(&mut hist_cur, &mut hist_nxt);
-                    let mut t0 = first_nt;
-                    while t0 < seq {
-                        let cur_nt = (seq - t0).min(max_chunk_t);
-                        let cur_elems = cur_nt * c;
-                        cuda.ops()
-                            .cast_dtype(
-                                raw_ptr.saturating_add((t0 * c * eb) as u64),
-                                reg_a,
-                                cur_elems as i64,
-                                code,
-                                0,
-                                stream,
-                            )
-                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                        cuda.ops()
-                            .dilated_causal_conv1d_silu_f32(
-                                reg_a,
-                                w_f32_ptr,
-                                0,
-                                Some(hist_cur),
-                                reg_b,
-                                Some(hist_nxt),
-                                cur_nt as i32,
-                                c as i32,
-                                4,
-                                1,
-                                stream,
-                            )
-                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                        cuda.ops()
-                            .cast_dtype(
-                                reg_b,
-                                silu_out_ptr.saturating_add((t0 * c * eb) as u64),
-                                cur_elems as i64,
-                                0,
-                                code,
-                                stream,
-                            )
-                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                        std::mem::swap(&mut hist_cur, &mut hist_nxt);
-                        t0 += cur_nt;
-                    }
-                    cuda.dtod_async(
-                        hist_out_ptr,
-                        raw_ptr.saturating_add(((seq - 3) * c * eb) as u64),
-                        3 * c * eb,
-                    )
                     .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                    return Ok(());
-                }
+                cuda.ops()
+                    .cast_dtype(reg_b, silu_out_ptr.saturating_add(at), cur_elems, 0, code, stream)
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                std::mem::swap(&mut hist_cur, &mut hist_nxt);
+                t0 += cur_nt;
             }
+            cuda.dtod_async(
+                hist_out_ptr,
+                raw_ptr.saturating_add(((seq - 3) * c * eb) as u64),
+                3 * c * eb,
+            )
+            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+            return Ok(());
         }
 
         let state_f32 = f32_s.attn_ptr();
@@ -8494,7 +8504,7 @@ impl ExecBackend for LiveExecBackend {
                 ),
             });
         }
-        if let Some(limit) = self.config.oom_limit_bytes {
+        if let Some(limit) = self.memory_limit() {
             if plan.peak_total_vram_bytes > limit {
                 return Err(ExecError::OutOfMemory {
                     location: format!("prepare({:?})", plan.residency_mode),
@@ -8775,7 +8785,7 @@ impl ExecBackend for LiveExecBackend {
             surviving_bytes,
             &BTreeSet::new(),
         )?;
-        if let Some(limit) = self.config.oom_limit_bytes {
+        if let Some(limit) = self.memory_limit() {
             let total = plan
                 .peak_total_vram_bytes
                 .saturating_add(self.tensor_store.resident_tensor_bytes())
@@ -9361,6 +9371,14 @@ impl ExecBackend for LiveExecBackend {
         self.drain_ephemeral_internal(false, usize::MAX);
     }
 
+    fn release_idle_tensors(&mut self, in_use: &BTreeSet<u64>) -> u64 {
+        let mut moved = 0;
+        if let Err(error) = self.move_idle_tensors(u64::MAX, &BTreeSet::new(), in_use, &mut moved) {
+            tracing::warn!("idle tensors stay on the GPU: {error}");
+        }
+        moved
+    }
+
     fn calibrate_budget(
         &self,
         fp: Option<GraphFingerprint>,
@@ -9687,13 +9705,7 @@ impl ExecBackend for LiveExecBackend {
         // Q1 Option-B: if an active GPU cap is set and this persistent request tensor exceeds it
         // (or resident persistent tensors + this tensor would exceed it), store/evict cleanly
         // into the planner-owned, PinnedHostBudget-charged host-RAM tier (zero disk I/O).
-        let cap = self.config.oom_limit_bytes.or_else(|| {
-            self.engine
-                .is_cuda()
-                .then(|| self.engine.vram_budget_bytes())
-                .filter(|&b| b > 0)
-        });
-        if let Some(limit) = cap {
+        if let Some(limit) = self.memory_limit() {
             if declared > limit {
                 let handle = self
                     .tensor_store
@@ -9722,20 +9734,14 @@ impl ExecBackend for LiveExecBackend {
             let cuda = exec_engine
                 .cuda_inner()
                 .map_err(|e| map_strassen_err("import_tensor", declared, e))?;
-            cuda.bind_thread_context()
-                .map_err(|e| map_strassen_err("import_tensor_ctx", 0, e))?;
-            let _exec_guard = cuda.lock_exec_stream();
             let alloc_len = if bytes.is_empty() {
                 0
             } else {
                 bytes.len().max(256)
             };
-            match DeviceBuf::alloc_on_stream(
-                cuda.driver_arc(),
-                cuda.device(),
-                alloc_len,
-                cuda.compute_stream(),
-            ) {
+            let allocated = self.alloc_state(alloc_len);
+            let _exec_guard = cuda.lock_exec_stream();
+            match allocated {
                 Ok(buf) => {
                     if !bytes.is_empty() {
                         const IMPORT_STAGING_CAP: usize = 64 * 1024;
@@ -9868,7 +9874,7 @@ impl LiveExecBackend {
             context: "alloc_zeroed_tensor".to_owned(),
             detail: "byte length overflows usize".to_owned(),
         })?;
-        if let Some(limit) = self.config.oom_limit_bytes {
+        if let Some(limit) = self.memory_limit() {
             if declared > limit {
                 let handle = self
                     .tensor_store
@@ -9897,16 +9903,10 @@ impl LiveExecBackend {
             let cuda = exec_engine
                 .cuda_inner()
                 .map_err(|e| map_strassen_err("alloc_zeroed_tensor", declared, e))?;
-            cuda.bind_thread_context()
-                .map_err(|e| map_strassen_err("alloc_zeroed_tensor_ctx", 0, e))?;
-            let _exec_guard = cuda.lock_exec_stream();
             let alloc_len = if byte_len == 0 { 0 } else { byte_len.max(256) };
-            match DeviceBuf::alloc_on_stream(
-                cuda.driver_arc(),
-                cuda.device(),
-                alloc_len,
-                cuda.compute_stream(),
-            ) {
+            let allocated = self.alloc_state(alloc_len);
+            let _exec_guard = cuda.lock_exec_stream();
+            match allocated {
                 Ok(buf) => {
                     if byte_len > 0 {
                         cuda.driver_arc()
@@ -11417,6 +11417,7 @@ impl LiveExecBackend {
         let compute_stream = cuda.compute_stream();
         let copy_stream = cuda.copy_stream();
 
+        let usable_limit = self.memory_limit();
         let state = self.cuda_state.get_or_insert_with(CudaExecState::new);
         state.prepared_outputs.clear();
         let mut exec_layout_changed = false;
@@ -11492,11 +11493,8 @@ impl LiveExecBackend {
                     .as_ref()
                     .map_or(0u64, |f| f.buf.bytes() as u64),
             );
-        let usable_budget_bytes: u64 = self
-            .config
-            .oom_limit_bytes
+        let usable_budget_bytes: u64 = usable_limit
             .filter(|&b| b > 0)
-            .or_else(|| Some(self.engine.vram_budget_bytes()).filter(|&b| b > 0))
             .or_else(|| self.engine.mem_info().map(|(_, total)| total))
             .unwrap_or(0);
         const CROSS_PLAN_HEADROOM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -11592,184 +11590,58 @@ impl LiveExecBackend {
             required_f32_dims,
         ): (usize, usize, usize, (u64, u64, u64)) =
             if plan.residency_mode == ResidencyMode::FullResident {
-                let mut max_quant: u64 = 0;
-                let mut max_fused: u64 = 0;
+                // The planner's own numbers: were a fusion it planned to find less here, it would
+                // start, and round otherwise, only once a longer prompt had grown the buffer.
+                let planned = estimate_full_resident_decode_scratch(graph, &plan.schedule);
+                let mut max_quant = planned.ggml_quant_bytes;
                 let mut max_kv_meta: u64 = 0;
-                let mut has_ggml_m1 = false;
-                let mut max_f32_res: u64 = 0;
-                let mut max_f32_lin: u64 = 0;
-                let mut max_f32_attn: u64 = 0;
-                let mut sibling_out_bytes: BTreeMap<(ValId, WeightEncoding), (u64, u64, usize)> =
-                    BTreeMap::new();
                 for op in &plan.schedule {
-                    let ScheduleOp::ComputeNode {
-                        node_id,
-                        kernel_id,
-                        ..
-                    } = op
-                    else {
+                    let ScheduleOp::ComputeNode { node_id, .. } = op else {
                         continue;
                     };
                     let Some(node) = graph.node(*node_id) else {
                         continue;
                     };
+                    let input_shape = |i: usize| {
+                        node.inputs
+                            .get(i)
+                            .and_then(|&v| graph.value_desc(v))
+                            .map(|d| (d.shape.as_slice(), d.dtype))
+                    };
                     match &node.op {
-                        OpKind::Embedding {
-                            embed_dim, weight, ..
-                        } if weight.encoding.is_ggml() => {
-                            let b = (*embed_dim as u64).saturating_mul(4);
-                            max_f32_res = max_f32_res.max(b);
-                            max_f32_lin = max_f32_lin.max(b);
-                            max_f32_attn = max_f32_attn.max(b);
-                        }
+                        // The library pads a batch by its own rule, at times past the planner's.
                         OpKind::Linear {
                             in_features,
                             out_features,
                             weight,
-                            bias,
-                        } => {
-                            if let Some(in_desc) =
-                                node.inputs.first().and_then(|&v| graph.value_desc(v))
-                                && let Ok(numel) = in_desc.numel()
+                            ..
+                        } if weight.encoding.is_ggml() => {
+                            let rows = input_shape(0)
+                                .map_or(0, |(s, _)| s.iter().product::<usize>())
+                                / (*in_features).max(1);
+                            if rows > GGML_MMVQ_MAX_BATCH_SIZE
+                                && let Ok(wt) = ggml_weight_type(weight.encoding)
+                                && let (Ok(k), Ok(n), Ok(m)) = (
+                                    i32::try_from(*in_features),
+                                    i32::try_from(*out_features),
+                                    i32::try_from(rows),
+                                )
+                                && let Ok(ws) = cuda
+                                    .ops()
+                                    .ggml_mmq_workspace_bytes(wt.as_raw(), k, n, m, 0, 1, 1, false)
                             {
-                                let rows = numel / (*in_features).max(1);
-                                if matches!(
-                                    kernel_id.as_str(),
-                                    "cuda_backend::ggml_q8_0_linear"
-                                        | "cuda_backend::ggml_q4k_linear"
-                                ) {
-                                    if rows <= GGML_MMVQ_MAX_BATCH_SIZE {
-                                        if rows == 1 && bias.is_none() {
-                                            has_ggml_m1 = true;
-                                        }
-                                        let q8_need = ((rows as u64)
-                                            .saturating_mul(
-                                                GgmlType::q8_1_row_bytes(*in_features) as u64,
-                                            ))
-                                        .next_multiple_of(256);
-                                        max_quant = max_quant.max(q8_need);
-                                        // Reserve F32 scratch for Pass F3b fused SwiGLU -> ffn_down.
-                                        let f32_need = ((rows as u64)
-                                            .saturating_mul(*out_features as u64)
-                                            .saturating_mul(4))
-                                        .next_multiple_of(256);
-                                        max_fused = max_fused.max(f32_need);
-                                    } else if let Ok(wt) = ggml_weight_type(weight.encoding)
-                                        && let (Ok(ki), Ok(ni), Ok(mi)) = (
-                                            i32::try_from(*in_features),
-                                            i32::try_from(*out_features),
-                                            i32::try_from(rows),
-                                        )
-                                        && let Ok(ws) = cuda.ops().ggml_mmq_workspace_bytes(
-                                            wt.as_raw(),
-                                            ki,
-                                            ni,
-                                            mi,
-                                            0,
-                                            1,
-                                            1,
-                                            false,
-                                        )
-                                    {
-                                        let q8_need = (GgmlType::mmq_q8_1_bytes(
-                                            *in_features,
-                                            rows,
-                                            ws.src1_pad_bytes,
-                                        ) as u64)
-                                            .next_multiple_of(256);
-                                        if q8_need <= 64 * 1024 * 1024 {
-                                            max_quant = max_quant.max(q8_need);
-                                        }
-                                    }
-                                    let q8_need = ((rows as u64).saturating_mul(
-                                        GgmlType::q8_1_row_bytes(*in_features) as u64,
-                                    ))
+                                let need = (GgmlType::mmq_q8_1_bytes(
+                                    *in_features,
+                                    rows,
+                                    ws.src1_pad_bytes,
+                                ) as u64)
                                     .next_multiple_of(256);
-                                    max_quant = max_quant.max(q8_need);
-                                    // Reserve F32 scratch for Pass F3b fused SwiGLU -> ffn_down.
-                                    let f32_need = ((rows as u64)
-                                        .saturating_mul(*out_features as u64)
-                                        .saturating_mul(4))
-                                    .next_multiple_of(256);
-                                    max_fused = max_fused.max(f32_need);
-                                }
-                                if rows == 1
-                                    && bias.is_none()
-                                    && matches!(in_desc.dtype, DType::Bf16 | DType::Fp16)
-                                    && (matches!(
-                                        weight.encoding,
-                                        WeightEncoding::Bf16 | WeightEncoding::F16
-                                    ) || weight.encoding.is_ggml())
-                                {
-                                    let entry = sibling_out_bytes
-                                        .entry((node.inputs[0], weight.encoding))
-                                        .or_insert((0, 0, 0));
-                                    entry.0 = entry.0.saturating_add(
-                                        (*out_features * in_desc.dtype.byte_size()) as u64,
-                                    );
-                                    entry.1 = entry.1.saturating_add((*out_features * 4) as u64);
-                                    entry.2 += 1;
+                                if need <= 64 * 1024 * 1024 {
+                                    max_quant = max_quant.max(need);
                                 }
                             }
-                        }
-                        OpKind::RmsNorm {
-                            weight: Some(w), ..
-                        } if w.encoding == WeightEncoding::F32 => {
-                            if let Some(in_desc) =
-                                node.inputs.first().and_then(|&v| graph.value_desc(v))
-                                && in_desc.dtype == DType::Bf16
-                                && let Some(&dim) = in_desc.shape.last()
-                                && let Ok(numel) = in_desc.numel()
-                            {
-                                let rows = numel / dim.max(1);
-                                if rows > 0 && rows <= GGML_MMVQ_MAX_BATCH_SIZE {
-                                    let need = ((rows * dim * 4 * 2) as u64).next_multiple_of(256);
-                                    max_f32_attn = max_f32_attn.max(need);
-                                }
-                            }
-                        }
-                        OpKind::Conv2d {
-                            in_channels,
-                            out_channels,
-                            kernel: [1, 4],
-                            stride: [1, 1],
-                            padding: [0, 0],
-                            groups,
-                            bias: None,
-                            ..
-                        } if *groups == *in_channels
-                            && *groups == *out_channels
-                            && *in_channels >= 128
-                            && (*in_channels).is_multiple_of(128) =>
-                        {
-                            let c = *in_channels as u64;
-                            let n_t = node
-                                .outputs
-                                .first()
-                                .and_then(|&v| graph.value_desc(v))
-                                .and_then(|d| d.shape.get(3).copied())
-                                .unwrap_or(1)
-                                .min(32) as u64;
-                            let need = ((3 * c + 2 * n_t * c + 1024) * 4).next_multiple_of(256);
-                            max_f32_attn = max_f32_attn.max(need);
-                        }
-                        OpKind::DeltaNet {
-                            num_k_heads,
-                            num_v_heads,
-                            head_dim,
-                            ..
-                        } => {
-                            let qkv = (2 * (*num_k_heads) + (*num_v_heads)) * (*head_dim);
-                            let val = (*num_v_heads) * (*head_dim);
-                            let hv = *num_v_heads;
-                            let lin_need = (((qkv + val + 2 * hv) * 4) as u64).next_multiple_of(256);
-                            let attn_need =
-                                (((4 * qkv + 2 * val + 4 * hv) * 4) as u64).next_multiple_of(256);
-                            max_f32_lin = max_f32_lin.max(lin_need);
-                            max_f32_attn = max_f32_attn.max(attn_need);
                         }
                         OpKind::KvAttention {
-                            heads,
                             head_dim,
                             has_prefix: true,
                             has_new_kv: true,
@@ -11778,58 +11650,25 @@ impl LiveExecBackend {
                             has_scatter_pos,
                             ..
                         } => {
-                            if let Some(q_desc) =
-                                node.inputs.first().and_then(|&v| graph.value_desc(v))
-                                && let Some(kp_desc) =
-                                    node.inputs.get(3).and_then(|&v| graph.value_desc(v))
-                                && q_desc.shape.len() == 4
-                                && q_desc.shape[0] == 1
-                                && (q_desc.shape[1] == 1
-                                    || (*has_scatter_pos && (1..=8).contains(&q_desc.shape[1])))
+                            if let (Some((&[1, seq_q, _, _], q_dtype)), Some((&[_, p_cap, _, _], _))) =
+                                (input_shape(0), input_shape(3))
+                                && (seq_q == 1 || (*has_scatter_pos && (1..=8).contains(&seq_q)))
                                 && matches!(*head_dim, 64 | 128 | 256)
-                                && matches!(q_desc.dtype, DType::Bf16 | DType::Fp16)
-                                && kp_desc.shape.len() == 4
-                                && kp_desc.shape[1].is_multiple_of(128)
+                                && matches!(q_dtype, DType::Bf16 | DType::Fp16)
+                                && p_cap.is_multiple_of(128)
                             {
-                                let seq_q = q_desc.shape[1];
-                                let p_cap = kp_desc.shape[1];
-                                let mask_b = ((seq_q * p_cap * 2) as u64).next_multiple_of(256);
-                                max_kv_meta = max_kv_meta.max(mask_b.saturating_add(512));
-                                max_f32_attn = max_f32_attn
-                                    .max(((2 * (*heads) * (*head_dim)) as u64).saturating_mul(4));
+                                let mask = ((seq_q * p_cap * 2) as u64).next_multiple_of(256);
+                                max_kv_meta = max_kv_meta.max(mask.saturating_add(512));
                             }
                         }
                         _ => {}
                     }
                 }
-                for ((_, enc), (act_b, f32_b, count)) in sibling_out_bytes {
-                    if count >= 2 {
-                        max_f32_lin = max_f32_lin.max(f32_b);
-                        let need = if enc.is_ggml() {
-                            act_b
-                                .next_multiple_of(256)
-                                .saturating_add(f32_b.next_multiple_of(256))
-                        } else {
-                            act_b.next_multiple_of(256)
-                        };
-                        max_fused = max_fused.max(need);
-                    }
-                }
-                let _ = has_ggml_m1;
-                let f32_dims = if max_f32_res > 0 || max_f32_lin > 0 || max_f32_attn > 0 {
-                    (
-                        max_f32_res.max(256).next_multiple_of(256),
-                        max_f32_lin.max(256).next_multiple_of(256),
-                        max_f32_attn.max(256).next_multiple_of(256),
-                    )
-                } else {
-                    (0, 0, 0)
-                };
                 (
                     usize::try_from(max_quant).unwrap_or(0),
-                    usize::try_from(max_fused).unwrap_or(0),
+                    usize::try_from(planned.fused_out_bytes).unwrap_or(0),
                     usize::try_from(max_kv_meta).unwrap_or(0),
-                    f32_dims,
+                    planned.f32_caps(),
                 )
             } else {
                 (0, 0, 0, (0, 0, 0))

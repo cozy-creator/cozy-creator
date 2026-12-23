@@ -76,25 +76,35 @@ impl std::fmt::Display for Fault {
     }
 }
 
-/// Calls `on` with every fault the driver reports on any GPU, from one thread per GPU, for as long
-/// as this process lives. A GPU that cannot report faults is skipped with a warning.
+/// Calls `on`, in place of the last one given, with every fault the driver reports on any GPU, from one thread per
+/// GPU, for as long as this process lives. A GPU that cannot report faults is skipped with a warning.
 #[cfg(target_os = "linux")]
 pub fn watch_faults(on: Arc<dyn Fn(Fault) + Send + Sync>) {
+    // A machine that restarts in this process gives its own; the threads are the process's.
+    static ON: Mutex<Option<Arc<dyn Fn(Fault) + Send + Sync>>> = Mutex::new(None);
+    if ON.lock().unwrap_or_else(|e| e.into_inner()).replace(on).is_some() {
+        return;
+    }
+    let on = |fault: Fault| {
+        let on = ON.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(on) = on {
+            on(fault);
+        }
+    };
     use nvml_wrapper::{
         bitmasks::event::EventTypes,
         enums::event::XidError,
         error::{NvmlError, NvmlErrorWithSource},
     };
-    let nvml = match super::nvml() {
-        Ok(nvml) => nvml,
-        Err(error) => return tracing::warn!("GPU faults are not watched: {error}"),
-    };
-    let count = match nvml.device_count() {
-        Ok(count) => count,
-        Err(error) => return tracing::warn!("GPU faults are not watched: {error}"),
+    let (nvml, count) = match super::nvml().and_then(|nvml| Ok((nvml, nvml.device_count()?))) {
+        Ok(found) => found,
+        Err(error) => {
+            // The next machine tries again.
+            ON.lock().unwrap_or_else(|e| e.into_inner()).take();
+            return tracing::warn!("GPU faults are not watched: {error}");
+        }
     };
     for index in 0..count {
-        let on = on.clone();
         let watched = std::thread::Builder::new().name(format!("gpu{index}-faults")).spawn(move || {
             const WAIT_TIMEOUT_MS: u32 = 5_000;
             const FAST_TIMEOUT_THRESHOLD: std::time::Duration = std::time::Duration::from_millis(250);

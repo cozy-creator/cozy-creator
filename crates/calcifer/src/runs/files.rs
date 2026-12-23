@@ -21,6 +21,7 @@ use axum::{
     response::{IntoResponse as _, Response},
 };
 use futures_util::StreamExt as _;
+use tokio::sync::watch;
 use api::{
     calcifer::File,
     error::{Error, Kind},
@@ -49,26 +50,74 @@ struct StandaloneWriter {
 }
 type StandaloneSlot = (PathBuf, Weak<StandaloneWriter>, Arc<(Mutex<bool>, Condvar)>);
 
-static SHARED_WRITER: LazyLock<Mutex<Option<engine::in_process::SharedStoreWriter>>> = LazyLock::new(Mutex::default);
-static STANDALONE_WRITER: LazyLock<Mutex<Option<StandaloneSlot>>> = LazyLock::new(Mutex::default);
+/// Who writes this computer's store: one at a time.
+#[derive(Default)]
+struct Writing {
+    machine: Option<engine::in_process::SharedStoreWriter>,
+    /// The writer of a machine that is stopping: whoever still has it shares it.
+    leaving: Weak<Mutex<StoreWriter>>,
+    standalone: Option<StandaloneSlot>,
+    /// A machine is starting or stopping ([`Handover`]).
+    moving: watch::Sender<bool>,
+}
+
+impl Writing {
+    fn moves(&self, moving: bool) {
+        self.moving
+            .send_if_modified(|was| std::mem::replace(was, moving) != moving);
+        MOVED.notify_all();
+    }
+}
+
+static WRITING: LazyLock<Mutex<Writing>> = LazyLock::new(Mutex::default);
+static MOVED: Condvar = Condvar::new();
+
+fn writing() -> std::sync::MutexGuard<'static, Writing> { WRITING.lock().unwrap_or_else(|e| e.into_inner()) }
 
 pub(crate) fn attach_shared_writer(writer: engine::in_process::SharedStoreWriter) {
-    *SHARED_WRITER.lock().unwrap_or_else(|e| e.into_inner()) = Some(writer);
-    *STANDALONE_WRITER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let mut now = writing();
+    (now.machine, now.standalone) = (Some(writer), None);
+    now.moves(false);
 }
-pub(crate) fn detach_shared_writer(writer: &engine::in_process::SharedStoreWriter) {
-    let mut slot = SHARED_WRITER.lock().unwrap_or_else(|e| e.into_inner());
-    if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, writer)) { *slot = None; }
+
+/// The store between a machine and the rest of Calcifer: until this drops, or `attach_shared_writer`, [`store`] waits, and an upload
+/// lets go of it, however slow its client.
+pub(crate) struct Handover;
+
+impl Handover {
+    /// `leaving` is the writer of the machine that stops. Blocks until nothing here writes without a machine.
+    pub(crate) fn begin(leaving: Option<engine::in_process::SharedStoreWriter>) -> Self {
+        let (detached, standalone) = {
+            let mut now = writing();
+            now.moves(true);
+            let detached = match (&now.machine, &leaving) {
+                (Some(attached), Some(leaving)) if Arc::ptr_eq(attached, leaving) => now.machine.take(),
+                _ => None,
+            };
+            if let Some(writer) = &detached { now.leaving = Arc::downgrade(writer); }
+            (detached, now.standalone.as_ref().map(|(_, _, closed)| Arc::clone(closed)))
+        };
+        drop((detached, leaving));
+        if let Some(closed) = standalone { wait_closed(&closed); }
+        Self
+    }
+}
+
+impl Drop for Handover {
+    fn drop(&mut self) {
+        writing().moves(false);
+    }
+}
+
+fn wait_closed(closed: &(Mutex<bool>, Condvar)) {
+    let mut done = closed.0.lock().unwrap_or_else(|e| e.into_inner());
+    while !*done { done = closed.1.wait(done).unwrap_or_else(|e| e.into_inner()); }
 }
 #[cfg(test)]
 pub(crate) fn is_shared_writer(writer: &engine::in_process::SharedStoreWriter) -> bool {
-    SHARED_WRITER
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|cur| Arc::ptr_eq(cur, writer))
+    writing().machine.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, writer))
 }
-fn shared_writer() -> Option<engine::in_process::SharedStoreWriter> { SHARED_WRITER.lock().unwrap_or_else(|e| e.into_inner()).clone() }
+fn shared_writer() -> Option<engine::in_process::SharedStoreWriter> { writing().machine.clone() }
 
 #[derive(Clone)]
 pub(crate) struct StoreHandle {
@@ -184,22 +233,43 @@ static UPLOADS: LazyLock<Mutex<HashMap<(PathBuf, Digest), Begun>>> = LazyLock::n
 type Begun = (u64, Weak<Upload>);
 
 /// This computer's TensorFS store, routed through the shared Engine [`StoreWriter`] when active,
-/// or a standalone active [`StoreWriter`] kept alive for the lifetime of the returned handle.
+/// or a standalone active [`StoreWriter`] kept alive for the lifetime of the returned handle. Waits while a machine
+/// that starts or stops takes the store or gives it back.
 pub(crate) fn store() -> Result<StoreHandle, Error> {
     if let Some(w) = shared_writer() { return Ok(StoreHandle::from_shared(w)); }
     let root = tensorfs::home::resolve(None).map_err(|e| {
         Error::new(Kind::Unavailable, "file_store_unusable", format!("Cozy can't use this computer's file store: {e}."))
     })?;
-    let mut slot = STANDALONE_WRITER.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((cached_root, weak, closed)) = slot.as_ref() && *cached_root == root {
-        if let Some(standalone) = weak.upgrade() { return Ok(StoreHandle::from_standalone(standalone)); }
-        let mut done = closed.0.lock().unwrap_or_else(|e| e.into_inner());
-        while !*done { done = closed.1.wait(done).unwrap_or_else(|e| e.into_inner()); }
+    let threaded = tokio::runtime::Handle::try_current()
+        .is_ok_and(|runtime| runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+    match threaded {
+        true => tokio::task::block_in_place(|| store_at(root)),
+        false => store_at(root),
     }
+}
+
+fn store_at(root: PathBuf) -> Result<StoreHandle, Error> {
+    let mut now = writing();
+    loop {
+        // Whoever still has the store may ask again before it lets go: it is given the same one, or neither would end.
+        if let Some(shared) = now.machine.clone().or_else(|| now.leaving.upgrade()) {
+            drop(now);
+            return Ok(StoreHandle::from_shared(shared));
+        }
+        if let Some(standalone) = now.standalone.as_ref().filter(|(at, ..)| *at == root).and_then(|(_, open, _)| open.upgrade()) {
+            drop(now);
+            return Ok(StoreHandle::from_standalone(standalone));
+        }
+        if !*now.moving.borrow() {
+            break;
+        }
+        now = MOVED.wait(now).unwrap_or_else(|e| e.into_inner());
+    }
+    if let Some((at, _, closed)) = now.standalone.as_ref() && *at == root { wait_closed(closed); }
     let handle = open_active_writer(root.clone())?;
     let closed = Arc::new((Mutex::new(false), Condvar::new()));
     let standalone = Arc::new(StandaloneWriter { writer: Arc::clone(&handle.writer), _signal: StandaloneDropSignal(Arc::clone(&closed)) });
-    *slot = Some((root, Arc::downgrade(&standalone), closed));
+    now.standalone = Some((root, Arc::downgrade(&standalone), closed));
     Ok(StoreHandle { _standalone: Some(standalone), ..handle })
 }
 
@@ -384,11 +454,17 @@ pub(crate) async fn project_put(State(api): State<Arc<Api>>, Query(scope): Query
     let (root, held) = crate::project::vault::admit_project_root(&api, scope.project.as_deref().expect("checked scope")).await.map_err(Refusal)?;
     // Going until its answer, beside its `Upload`'s own (which outlives a request that went before it).
     let _uploading = crate::project::vault::uploading(&root);
-    put_in(scoped(&api, &scope)?, name, headers, body, Some(Gate { root, held })).await
+    put_in(
+        Some((scoped(&api, &scope)?, Gate { root, held })),
+        name,
+        headers,
+        body,
+    )
+    .await
 }
 
 pub(crate) async fn put(UrlPath(name): UrlPath<String>, headers: HeaderMap, body: Body) -> Result<Response, Refusal> {
-    put_in(store().map_err(Refusal)?, name, headers, body, None).await
+    put_in(None, name, headers, body).await
 }
 
 /// A project upload's hold on its project's gate: let go while a lock waits for the project, and asked for again, so a long body never
@@ -411,106 +487,215 @@ impl Gate {
     }
 }
 
-async fn put_in(storage: StoreHandle, name: String, headers: HeaderMap, body: Body, gate: Option<Gate>) -> Result<Response, Refusal> {
+/// `project`: its store and its gate; else this computer's store, let go whenever a machine starts or stops, and gone on with after.
+async fn put_in(
+    project: Option<(StoreHandle, Gate)>,
+    name: String,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response, Refusal> {
     let digest = named(&name)?;
     let (start, end, length) = span(&headers)?;
     let answer = |status: StatusCode, path: &Path| -> Result<Response, Refusal> {
         let file = file(digest, path)?;
         Ok((status, [held_header(&whole(file.length))], Json(file)).into_response())
     };
-    if let Some((path, pin)) = held_pinned(storage.store(), &digest) {
-        let held = file(digest, &path)?;
-        if held.length != length {
-            return Err(Refusal(Error::new(Kind::Conflict, "file_length_conflict", format!("Cozy already has {digest} as {} bytes, not {length}.", held.length))));
-        }
-        let answered = answer(StatusCode::OK, &path);
-        // Nothing of the project is written: the rest of the body is read with no hold on it.
-        drop(pin);
-        drop(gate);
-        // An already-held object needs no write, but the caller still sends this body. Leaving
-        // it unread makes HTTP/1 close the connection when the remainder is not buffered yet.
-        let mut stream = body.into_data_stream();
-        let mut at = start;
-        while let Some(data) = stream.next().await {
-            let data = data.map_err(|error| Refusal(Error::new(Kind::Validation, "body_unreadable", error.to_string())))?;
-            if data.len() as u64 > end - at {
-                return Err(Refusal(Error::new(Kind::Usage, "invalid_range", "the body is longer than its Content-Range")));
+    let (private, mut gate) = project.unzip();
+    let mut moving = writing().moving.subscribe();
+    let (mut stream, mut at) = (body.into_data_stream(), start);
+    loop {
+        let storage = match &private {
+            Some(storage) => storage.clone(),
+            None => {
+                let _ = moving.wait_for(|moving| !moving).await;
+                store().map_err(Refusal)?
             }
-            at += data.len() as u64;
-        }
-        if at != end {
-            return Err(Refusal(Error::new(Kind::Usage, "invalid_range", "the body is shorter than its Content-Range")));
-        }
-        return answered;
-    }
-    let upload = opened(storage.clone(), digest, length, gate.as_ref().map(|gate| gate.root.clone())).await?;
-    let (sender, mut receiver) = tokio::sync::mpsc::channel::<Bytes>(8);
-    let landing = upload.clone();
-    let writer = tokio::task::spawn_blocking(move || -> Result<(Settled, Option<Gate>), Refusal> {
-        // Its read, held by this blocking task now: what it asks of the project here is granted beside it.
-        let gate = gate.map(|Gate { root, held }| Gate { root, held: held.here() });
-        let (mut at, mut wrote, mut gate) = (start, Ok(()), gate);
-        let open = || landing.partial.lock().expect("partial lock").as_ref().map(Partial::writer).transpose().map_err(refused);
-        let mut writer = open()?;
-        while let Some(data) = receiver.blocking_recv() {
-            if at + data.len() as u64 > end {
-                wrote = Err(Refusal(Error::new(Kind::Usage, "invalid_range", "the body is longer than its Content-Range")));
-                break;
-            }
-            // A lock waits for the project: what this holds of it is let go, its file closed, until the lock has had its turn.
-            if gate.as_ref().is_some_and(|gate| crate::project::vault::lock_waiting(&gate.root)) {
-                drop(writer.take());
-                // Locked meanwhile: what's written stays held, and the upload goes on from it once the project is unlocked.
-                gate = Some(gate.take().expect("a gate").kept()?);
-                writer = open()?;
-            }
-            // An upload that ended meanwhile takes no more.
-            let live = writer.as_mut().filter(|_| !landing.ended.load(Ordering::Acquire));
-            if let Some(Err(e)) = live.map(|writer| writer.write_at(at, &data)) {
-                wrote = Err(refused(e));
-                break;
-            }
-            at += data.len() as u64;
-        }
-        drop(receiver);
-        let gate = match (gate, &wrote) {
-            (Some(gate), Ok(())) => Some(gate.kept()?),
-            (gate, _) => gate,
         };
-        let settled = landing.settle()?;
-        wrote.map(|()| (settled, gate))
-    });
-    let (mut stream, mut unread) = (body.into_data_stream(), None);
-    while let Some(frame) = stream.next().await {
-        match frame {
-            // A refused writer drops its receiver; its refusal is the answer.
-            Ok(data) => {
-                if sender.send(data).await.is_err() {
+        if let Some((path, pin)) = held_pinned(storage.store(), &digest) {
+            let held = file(digest, &path)?;
+            if held.length != length {
+                return Err(Refusal(Error::new(
+                    Kind::Conflict,
+                    "file_length_conflict",
+                    format!(
+                        "Cozy already has {digest} as {} bytes, not {length}.",
+                        held.length
+                    ),
+                )));
+            }
+            let answered = answer(StatusCode::OK, &path);
+            // Nothing is written: the rest of the body is read with no hold on the project or the store.
+            drop((pin, gate, storage, private));
+            // An already-held object needs no write, but the caller still sends this body. Leaving
+            // it unread makes HTTP/1 close the connection when the remainder is not buffered yet.
+            while let Some(data) = stream.next().await {
+                let data = data.map_err(|error| {
+                    Refusal(Error::new(
+                        Kind::Validation,
+                        "body_unreadable",
+                        error.to_string(),
+                    ))
+                })?;
+                if data.len() as u64 > end - at {
+                    return Err(Refusal(Error::new(
+                        Kind::Usage,
+                        "invalid_range",
+                        "the body is longer than its Content-Range",
+                    )));
+                }
+                at += data.len() as u64;
+            }
+            if at != end {
+                return Err(Refusal(Error::new(
+                    Kind::Usage,
+                    "invalid_range",
+                    "the body is shorter than its Content-Range",
+                )));
+            }
+            return answered;
+        }
+        let upload = opened(
+            storage.clone(),
+            digest,
+            length,
+            gate.as_ref().map(|gate| gate.root.clone()),
+        )
+        .await?;
+        let (sender, receiver) = tokio::sync::mpsc::channel::<Bytes>(8);
+        let landing = upload.clone();
+        let began = at;
+        let writer =
+            tokio::task::spawn_blocking(move || land(&landing, began, end, receiver, gate));
+        let (mut unread, mut let_go) = (None, false);
+        loop {
+            let frame = tokio::select! {
+                biased;
+                Ok(()) = moving.changed(), if private.is_none() => {
+                    let_go = true;
                     break;
                 }
+                frame = stream.next() => frame,
+            };
+            match frame {
+                Some(Ok(data)) => {
+                    at += data.len() as u64;
+                    // A refused writer drops its receiver; its refusal is the answer.
+                    if sender.send(data).await.is_err() {
+                        break;
+                    }
+                }
+                Some(Err(e)) => {
+                    unread = Some(Refusal(Error::new(
+                        Kind::Validation,
+                        "body_unreadable",
+                        e.to_string(),
+                    )));
+                    break;
+                }
+                None => break,
             }
-            Err(e) => {
-                unread = Some(Refusal(Error::new(Kind::Validation, "body_unreadable", e.to_string())));
-                break;
+        }
+        drop(sender);
+        let (settled, landed) = writer
+            .await
+            .map_err(|e| Refusal(Error::new(Kind::Internal, "file_unwritable", e.to_string())))??;
+        if let Some(refusal) = unread {
+            return Err(refusal);
+        }
+        if let_go {
+            // What came is on disk, and the next turn goes on from it.
+            gate = landed;
+            continue;
+        }
+        return match settled {
+            Settled::Partly(held) => {
+                Ok((StatusCode::NO_CONTENT, [held_header(&held)]).into_response())
             }
-        }
+            Settled::Whole(_pin) => {
+                let path = held_in(storage.store(), &digest).ok_or_else(|| {
+                    Refusal(Error::new(
+                        Kind::Internal,
+                        "file_unwritable",
+                        format!("{digest} disappeared while Cozy was saving it."),
+                    ))
+                })?;
+                answer(StatusCode::CREATED, &path)
+            }
+            Settled::Held => {
+                let (path, _pin) = held_pinned(storage.store(), &digest).ok_or_else(|| {
+                    Refusal(Error::new(
+                        Kind::Internal,
+                        "file_unwritable",
+                        format!("{digest} disappeared while Cozy was saving it."),
+                    ))
+                })?;
+                answer(StatusCode::OK, &path)
+            }
+        };
     }
-    drop(sender);
-    let (settled, _gate) = writer.await.map_err(|e| Refusal(Error::new(Kind::Internal, "file_unwritable", e.to_string())))??;
-    if let Some(refusal) = unread {
-        return Err(refusal);
-    }
-    match settled {
-        Settled::Partly(held) => Ok((StatusCode::NO_CONTENT, [held_header(&held)]).into_response()),
-        Settled::Whole(_pin) => {
-            let path = held_in(storage.store(), &digest).ok_or_else(|| Refusal(Error::new(Kind::Internal, "file_unwritable", format!("{digest} disappeared while Cozy was saving it."))))?;
-            answer(StatusCode::CREATED, &path)
+}
+
+/// Writes what `receiver` brings to `upload` from byte `at`, none past `end`, and settles it once no more comes.
+fn land(
+    upload: &Upload,
+    mut at: u64,
+    end: u64,
+    mut receiver: tokio::sync::mpsc::Receiver<Bytes>,
+    gate: Option<Gate>,
+) -> Result<(Settled, Option<Gate>), Refusal> {
+    // Its read, held by this blocking task now: what it asks of the project here is granted beside it.
+    let mut gate = gate.map(|Gate { root, held }| Gate {
+        root,
+        held: held.here(),
+    });
+    let mut wrote = Ok(());
+    let open = || {
+        upload
+            .partial
+            .lock()
+            .expect("partial lock")
+            .as_ref()
+            .map(Partial::writer)
+            .transpose()
+            .map_err(refused)
+    };
+    let mut writer = open()?;
+    while let Some(data) = receiver.blocking_recv() {
+        if at + data.len() as u64 > end {
+            wrote = Err(Refusal(Error::new(
+                Kind::Usage,
+                "invalid_range",
+                "the body is longer than its Content-Range",
+            )));
+            break;
         }
-        Settled::Held => {
-            let (path, _pin) = held_pinned(storage.store(), &digest).ok_or_else(|| Refusal(Error::new(Kind::Internal, "file_unwritable", format!("{digest} disappeared while Cozy was saving it."))))?;
-            answer(StatusCode::OK, &path)
+        // A lock waits for the project: what this holds of it is let go, its file closed, until the lock has had its turn.
+        if gate
+            .as_ref()
+            .is_some_and(|gate| crate::project::vault::lock_waiting(&gate.root))
+        {
+            drop(writer.take());
+            // Locked meanwhile: what's written stays held, and the upload goes on from it once the project is unlocked.
+            gate = Some(gate.take().expect("a gate").kept()?);
+            writer = open()?;
         }
+        // An upload that ended meanwhile takes no more.
+        let live = writer
+            .as_mut()
+            .filter(|_| !upload.ended.load(Ordering::Acquire));
+        if let Some(Err(e)) = live.map(|writer| writer.write_at(at, &data)) {
+            wrote = Err(refused(e));
+            break;
+        }
+        at += data.len() as u64;
     }
+    drop(receiver);
+    let gate = match (gate, &wrote) {
+        (Some(gate), Ok(())) => Some(gate.kept()?),
+        (gate, _) => gate,
+    };
+    let settled = upload.settle()?;
+    wrote.map(|()| (settled, gate))
 }
 
 /// Whether Calcifer holds `name`: `200` with its length and media type, else `404`; `Cozy-Held` says which bytes either way. A page asks

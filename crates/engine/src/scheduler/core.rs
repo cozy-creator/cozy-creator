@@ -309,7 +309,7 @@ impl Core {
                 nvml_free_bytes: r.nvml_free.unwrap_or(0), varena_reclaimable_bytes: r.reclaimable,
                 varena_pinned_bytes: r.pinned, nccl_comm_bytes: r.nccl_comm,
                 warm_models: r.warm_models.iter().cloned().collect(),
-                telemetry_reported: r.nvml_free.is_some(), host_ram_used_bytes: r.host_used,
+                telemetry_reported: r.nvml_free.is_some(), busy: matches!(r.state, GpuState::Busy { .. } | GpuState::Suspended { .. }), host_ram_used_bytes: r.host_used,
             })
         }).collect()
     }
