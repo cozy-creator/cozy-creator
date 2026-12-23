@@ -46,6 +46,8 @@ pub struct AskInput {
     pub video_end: Option<f64>,
     #[cozy(type_json = "{\"union\":[{\"map\":{\"key\":\"str\",\"value\":\"any\"}},\"null\"]}")]
     pub schema: Option<Value>,
+    #[cozy(advanced)]
+    pub draft_policy: Option<String>,
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
@@ -85,6 +87,8 @@ pub struct CaptionInput {
     pub max_edge: Option<i64>,
     #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
     pub video_end: Option<f64>,
+    #[cozy(advanced)]
+    pub draft_policy: Option<String>,
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
@@ -106,6 +110,8 @@ pub struct WriteInput {
     pub presence_penalty: f64,
     #[cozy(advanced)]
     pub seed: Option<u64>,
+    #[cozy(advanced)]
+    pub draft_policy: Option<String>,
 }
 
 const ASK_SLOTS: &[SlotSpec] = &[

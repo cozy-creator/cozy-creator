@@ -1258,6 +1258,17 @@ pub trait RequestHost {
     fn is_handle_cuda_resident(&self, _handle_id: u64) -> bool {
         false
     }
+    /// Available device VRAM headroom in bytes for optional memory-increasing optimizations
+    /// (e.g. `DraftPolicy::Auto` speculative MTP drafting). Returns `None` when the host does
+    /// not expose a VRAM budget/headroom measurement (conservatively treated as ineligible).
+    fn speculative_vram_headroom_bytes(&self) -> Option<u64> {
+        None
+    }
+    /// Returns `true` when `handle_id` has been spilled off-device to host RAM (on CUDA hosts,
+    /// `!self.is_handle_cuda_resident(handle_id)`; on CPU hosts, `false` unless simulated).
+    fn is_handle_host_spilled(&self, _handle_id: u64) -> bool {
+        false
+    }
     #[allow(private_interfaces)]
     fn run_graph_fast_host_outputs(
         &mut self,
@@ -4922,6 +4933,8 @@ pub struct SessionRequestHost<'a> {
     prefill_logits_history: Vec<Vec<f32>>,
     capture_draft_proposals: bool,
     draft_proposals_log: Vec<(usize, Vec<u32>, Option<Vec<f32>>)>,
+    speculative_vram_headroom_override: Option<u64>,
+    simulate_kv_host_spilled: bool,
     speculative_repair_fault: Arc<Mutex<Option<&'static str>>>,
     fail_commit_slot: Arc<Mutex<Option<usize>>>,
     fail_in_place_write: Arc<Mutex<Option<(usize, bool)>>>,
@@ -4990,6 +5003,8 @@ impl<'a> SessionRequestHost<'a> {
             prefill_logits_history: Vec::new(),
             capture_draft_proposals: false,
             draft_proposals_log: Vec::new(),
+            speculative_vram_headroom_override: None,
+            simulate_kv_host_spilled: false,
             speculative_repair_fault: Arc::new(Mutex::new(None)),
             fail_commit_slot: Arc::new(Mutex::new(None)),
             fail_in_place_write: Arc::new(Mutex::new(None)),
@@ -5434,6 +5449,22 @@ impl<'a> SessionRequestHost<'a> {
     #[doc(hidden)]
     pub fn speculative_repair_fault_injector(&self) -> Arc<Mutex<Option<&'static str>>> {
         Arc::clone(&self.speculative_repair_fault)
+    }
+
+    /// Override reported device VRAM headroom (bytes) for speculative `DraftPolicy::Auto`
+    /// gating in deterministic CPU tests.
+    #[doc(hidden)]
+    pub fn with_speculative_vram_headroom_bytes(mut self, bytes: Option<u64>) -> Self {
+        self.speculative_vram_headroom_override = bytes;
+        self
+    }
+
+    /// Simulate host-spilled KV/recurrent handles on CPU hosts for deterministic
+    /// `DraftPolicy::Auto` gating tests.
+    #[doc(hidden)]
+    pub fn with_simulated_kv_host_spill(mut self, spilled: bool) -> Self {
+        self.simulate_kv_host_spilled = spilled;
+        self
     }
 
     /// Access the host-owned [`ArtifactStore`].
@@ -6056,6 +6087,39 @@ impl RequestHost for SessionRequestHost<'_> {
             return false;
         };
         self.session.tensor_store().is_cuda_device(dev_id)
+    }
+
+    fn speculative_vram_headroom_bytes(&self) -> Option<u64> {
+        if let Some(ov) = self.speculative_vram_headroom_override {
+            return Some(ov);
+        }
+        let hw = self.session.request_spec().hw_budget;
+        let cap_from_hw = hw.vram_cap_bytes.filter(|&b| b > 0);
+        let pinned = self.session.backend().resident_pinned_bytes();
+        if self.session.target().is_cuda {
+            let eng = self.session.backend().engine();
+            let cap_from_eng = Some(eng.vram_budget_bytes()).filter(|&b| b > 0);
+            let cap = match (cap_from_eng, cap_from_hw) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            if let Some((used, total)) = eng.mem_info() {
+                let ceiling = cap.map_or(total, |c| total.min(c));
+                let mem_free = ceiling.saturating_sub(used);
+                let capped_free = cap.map_or(mem_free, |c| c.saturating_sub(pinned));
+                return Some(mem_free.min(capped_free));
+            }
+            return Some(hw.effective_cap_bytes().saturating_sub(pinned));
+        }
+        let eff = hw.effective_cap_bytes();
+        (eff > 0).then(|| eff.saturating_sub(pinned))
+    }
+
+    fn is_handle_host_spilled(&self, handle_id: u64) -> bool {
+        if self.simulate_kv_host_spilled {
+            return true;
+        }
+        self.session.target().is_cuda && !self.is_handle_cuda_resident(handle_id)
     }
 
     #[allow(private_interfaces)]

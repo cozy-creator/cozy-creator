@@ -2127,6 +2127,7 @@ export interface Qwen3AskRequest {
   max_edge?: number | null;
   video_end?: number | null;
   schema?: Record<string, JsonValue> | null;
+  draft_policy?: string | null;
 }
 
 /** Request payload for `qwen3/caption`: A detailed, literal description of the pictures and videos the box mentions: this package's question, then the box's own words. Its box and sampling are Write's. */
@@ -2141,6 +2142,7 @@ export interface Qwen3CaptionRequest {
   top_k?: number;
   presence_penalty?: number;
   seed?: number | null;
+  draft_policy?: string | null;
 }
 
 /** Request payload for `qwen3/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`). */
@@ -2163,6 +2165,7 @@ export interface Qwen3WriteRequest {
   top_k?: number;
   presence_penalty?: number;
   seed?: number | null;
+  draft_policy?: string | null;
 }
 
 /** Request payload for `qwen3.5/ask`: Answer each prompt about its text, images and videos, all prompts in one pass. */
@@ -2186,6 +2189,7 @@ export interface Qwen35AskRequest {
   max_edge?: number | null;
   video_end?: number | null;
   schema?: Record<string, JsonValue> | null;
+  draft_policy?: string | null;
 }
 
 /** Request payload for `qwen3.5/caption`: What a picture or a video shows, in this package's own question: `images` or `videos`, and nothing to ask. */
@@ -2207,6 +2211,7 @@ export interface Qwen35CaptionRequest {
   max_frames?: number | null;
   max_edge?: number | null;
   video_end?: number | null;
+  draft_policy?: string | null;
 }
 
 /** Request payload for `qwen3.5/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`). */
@@ -2227,6 +2232,7 @@ export interface Qwen35WriteRequest {
   top_p?: number;
   presence_penalty?: number;
   seed?: number | null;
+  draft_policy?: string | null;
 }
 
 /** Request payload for `qwen3.6/ask`: Answer each prompt about its text, images and videos, all prompts in one pass. */

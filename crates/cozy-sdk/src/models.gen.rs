@@ -2327,6 +2327,8 @@ pub struct Qwen3AskRequest {
     pub video_end: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<BTreeMap<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_policy: Option<String>,
 }
 
 impl ModelRequest for Qwen3AskRequest {
@@ -2356,6 +2358,8 @@ pub struct Qwen3CaptionRequest {
     pub presence_penalty: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_policy: Option<String>,
 }
 
 impl ModelRequest for Qwen3CaptionRequest {
@@ -2399,6 +2403,8 @@ pub struct Qwen3WriteRequest {
     pub presence_penalty: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_policy: Option<String>,
 }
 
 impl ModelRequest for Qwen3WriteRequest {
@@ -2456,6 +2462,8 @@ pub struct Qwen35AskRequest {
     pub video_end: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<BTreeMap<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_policy: Option<String>,
 }
 
 impl ModelRequest for Qwen35AskRequest {
@@ -2509,6 +2517,8 @@ pub struct Qwen35CaptionRequest {
     pub max_edge: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_end: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_policy: Option<String>,
 }
 
 impl ModelRequest for Qwen35CaptionRequest {
@@ -2548,6 +2558,8 @@ pub struct Qwen35WriteRequest {
     pub presence_penalty: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_policy: Option<String>,
 }
 
 impl ModelRequest for Qwen35WriteRequest {

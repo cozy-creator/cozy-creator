@@ -576,18 +576,17 @@ async fn run_llm_plan(req: &mut Request<'_>, plan: &LlmResolvedPlan) -> Result<V
 // Pure Preparation & Staged Media Resolution (NO 700-line copy-pasted parser!)
 // ============================================================================
 
-fn parse_draft_policy(raw: Option<&Value>) -> std::result::Result<DraftPolicy, ModelError> {
-    let Some(val) = raw.filter(|v| !v.is_null()) else {
-        return Ok(DraftPolicy::Off);
+fn parse_draft_policy(raw: Option<&str>) -> std::result::Result<DraftPolicy, ModelError> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        // Owner decision (2026-12-22): Default to `DraftPolicy::Auto` so Qwen3.5 gets automatic
+        // MTP speculative decoding when eligible (with VRAM-headroom gating, lossless rejection
+        // sampling, and adaptive backoff), while models without an MTP head stay cleanly lockstep.
+        return Ok(DraftPolicy::Auto);
     };
-    let s = val
-        .as_str()
-        .ok_or_else(|| ModelError::InvalidInput("`draft_policy` must be a string".into()))?
-        .trim()
-        .to_ascii_lowercase();
-    match s.as_str() {
-        "" | "off" => Ok(DraftPolicy::Off),
+    let lower = s.to_ascii_lowercase();
+    match lower.as_str() {
         "auto" => Ok(DraftPolicy::Auto),
+        "off" => Ok(DraftPolicy::Off),
         other => {
             if let Some(k_str) = other.strip_prefix("force:")
                 && let Ok(k) = k_str.parse::<u32>()
@@ -1016,6 +1015,12 @@ fn resolve_or_build_qwen35_ask(
         op: "qwen3.5/ask".into(),
         detail: e.to_string(),
     })?;
+    let draft_policy = parse_draft_policy(f.draft_policy.as_deref()).map_err(|e| {
+        AuthorError::InvalidOp {
+            op: "qwen3.5/ask".into(),
+            detail: e.to_string(),
+        }
+    })?;
     Ok(LlmResolvedPlan {
         system: f.system,
         turns,
@@ -1030,7 +1035,7 @@ fn resolve_or_build_qwen35_ask(
         presence_penalty: f.presence_penalty as f32,
         stop: f.stop,
         schema: f.schema,
-        draft_policy: DraftPolicy::Off,
+        draft_policy,
     })
 }
 
@@ -1061,6 +1066,12 @@ fn resolve_or_build_qwen35_caption(
         op: "qwen3.5/caption".into(),
         detail: e.to_string(),
     })?;
+    let draft_policy = parse_draft_policy(f.draft_policy.as_deref()).map_err(|e| {
+        AuthorError::InvalidOp {
+            op: "qwen3.5/caption".into(),
+            detail: e.to_string(),
+        }
+    })?;
     Ok(LlmResolvedPlan {
         system: f.system,
         turns,
@@ -1075,7 +1086,7 @@ fn resolve_or_build_qwen35_caption(
         presence_penalty: f.presence_penalty as f32,
         stop: f.stop,
         schema: None,
-        draft_policy: DraftPolicy::Off,
+        draft_policy,
     })
 }
 
@@ -1095,6 +1106,12 @@ fn resolve_or_build_qwen35_write(
             detail: e.to_string(),
         },
     )?;
+    let draft_policy = parse_draft_policy(f.draft_policy.as_deref()).map_err(|e| {
+        AuthorError::InvalidOp {
+            op: "qwen3.5/write".into(),
+            detail: e.to_string(),
+        }
+    })?;
     Ok(LlmResolvedPlan {
         system: f.system,
         turns: vec![turn],
@@ -1109,7 +1126,7 @@ fn resolve_or_build_qwen35_write(
         presence_penalty: f.presence_penalty as f32,
         stop: Vec::new(),
         schema: None,
-        draft_policy: DraftPolicy::Off,
+        draft_policy,
     })
 }
 
@@ -1140,6 +1157,12 @@ fn resolve_or_build_qwen3_ask(
         op: "qwen3/ask".into(),
         detail: e.to_string(),
     })?;
+    let draft_policy = parse_draft_policy(f.draft_policy.as_deref()).map_err(|e| {
+        AuthorError::InvalidOp {
+            op: "qwen3/ask".into(),
+            detail: e.to_string(),
+        }
+    })?;
     Ok(LlmResolvedPlan {
         system: f.system,
         turns,
@@ -1154,7 +1177,7 @@ fn resolve_or_build_qwen3_ask(
         presence_penalty: f.presence_penalty as f32,
         stop: f.stop,
         schema: f.schema,
-        draft_policy: DraftPolicy::Off,
+        draft_policy,
     })
 }
 
@@ -1174,6 +1197,12 @@ fn resolve_or_build_qwen3_caption(
             detail: e.to_string(),
         },
     )?;
+    let draft_policy = parse_draft_policy(f.draft_policy.as_deref()).map_err(|e| {
+        AuthorError::InvalidOp {
+            op: "qwen3/caption".into(),
+            detail: e.to_string(),
+        }
+    })?;
     Ok(LlmResolvedPlan {
         system: f.system,
         turns: vec![turn],
@@ -1188,7 +1217,7 @@ fn resolve_or_build_qwen3_caption(
         presence_penalty: f.presence_penalty as f32,
         stop: Vec::new(),
         schema: None,
-        draft_policy: DraftPolicy::Off,
+        draft_policy,
     })
 }
 
@@ -1208,6 +1237,12 @@ fn resolve_or_build_qwen3_write(
             detail: e.to_string(),
         },
     )?;
+    let draft_policy = parse_draft_policy(f.draft_policy.as_deref()).map_err(|e| {
+        AuthorError::InvalidOp {
+            op: "qwen3/write".into(),
+            detail: e.to_string(),
+        }
+    })?;
     Ok(LlmResolvedPlan {
         system: f.system,
         turns: vec![turn],
@@ -1222,7 +1257,7 @@ fn resolve_or_build_qwen3_write(
         presence_penalty: f.presence_penalty as f32,
         stop: Vec::new(),
         schema: None,
-        draft_policy: DraftPolicy::Off,
+        draft_policy,
     })
 }
 
@@ -1250,13 +1285,11 @@ fn prepare_llm_invocation(
         }
     };
 
-    // Extract optional interactive multi-turn `messages` and opt-in `draft_policy` cleanly BEFORE
-    // strict `ModelInputs::from_wire_value` validation against the catalog spec.
+    // Extract optional interactive multi-turn `messages` cleanly BEFORE strict
+    // `ModelInputs::from_wire_value` validation (`draft_policy` is a declared schema field).
     let mut raw_messages = None;
-    let mut raw_draft_policy = None;
     if let Some(obj) = payload.as_object_mut() {
         raw_messages = obj.remove("messages");
-        raw_draft_policy = obj.remove("draft_policy");
         if raw_messages.is_some()
             && !obj.contains_key("prompt")
             && obj.get("prompts").is_none()
@@ -1265,7 +1298,6 @@ fn prepare_llm_invocation(
         }
     }
     let (msg_sys, msg_history, msg_user) = extract_messages_history(raw_messages)?;
-    let draft_policy = parse_draft_policy(raw_draft_policy.as_ref())?;
 
     let mut staged_images = Vec::new();
     let mut staged_videos = Vec::new();
@@ -1275,6 +1307,7 @@ fn prepare_llm_invocation(
         (false, "ask") => {
             let parsed = qwen3_5::AskInput::from_wire_value(payload.clone())?;
             let f = parsed.into_fields();
+            let draft_policy = parse_draft_policy(f.draft_policy.as_deref())?;
             let vparams = VideoSamplingParams {
                 fps: f.fps,
                 min_frames: f.min_frames.map(|v| v as usize),
@@ -1321,6 +1354,7 @@ fn prepare_llm_invocation(
         (false, "caption") => {
             let parsed = qwen3_5::CaptionInput::from_wire_value(payload.clone())?;
             let f = parsed.into_fields();
+            let draft_policy = parse_draft_policy(f.draft_policy.as_deref())?;
             let vparams = VideoSamplingParams {
                 fps: f.fps,
                 min_frames: f.min_frames.map(|v| v as usize),
@@ -1367,6 +1401,7 @@ fn prepare_llm_invocation(
         (false, "write") => {
             let parsed = qwen3_5::WriteInput::from_wire_value(payload.clone())?;
             let f = parsed.into_fields();
+            let draft_policy = parse_draft_policy(f.draft_policy.as_deref())?;
             let turn = build_prompt_input_turn(
                 f.prompt,
                 false,
@@ -1394,6 +1429,7 @@ fn prepare_llm_invocation(
         (true, "ask") => {
             let parsed = qwen3::AskInput::from_wire_value(payload.clone())?;
             let f = parsed.into_fields();
+            let draft_policy = parse_draft_policy(f.draft_policy.as_deref())?;
             let vparams = VideoSamplingParams {
                 fps: f.fps,
                 min_frames: f.min_frames.map(|v| v as usize),
@@ -1440,6 +1476,7 @@ fn prepare_llm_invocation(
         (true, "caption") => {
             let parsed = qwen3::CaptionInput::from_wire_value(payload.clone())?;
             let f = parsed.into_fields();
+            let draft_policy = parse_draft_policy(f.draft_policy.as_deref())?;
             let turn = build_prompt_input_turn(
                 f.prompt,
                 true,
@@ -1467,6 +1504,7 @@ fn prepare_llm_invocation(
         (true, "write") => {
             let parsed = qwen3::WriteInput::from_wire_value(payload.clone())?;
             let f = parsed.into_fields();
+            let draft_policy = parse_draft_policy(f.draft_policy.as_deref())?;
             let turn = build_prompt_input_turn(
                 f.prompt,
                 false,
@@ -1619,7 +1657,8 @@ mod tests {
         assert_eq!(hints.output_meta.text_output_field.as_deref(), Some("texts"));
         let plan: LlmResolvedPlan =
             serde_json::from_value(hints.resolved_slot_configs[LLM_PLAN_SLOT].clone()).unwrap();
-        assert_eq!(plan.draft_policy, DraftPolicy::Off);
+        // Owner decision (2026-12-22): Default `draft_policy` is `DraftPolicy::Auto`.
+        assert_eq!(plan.draft_policy, DraftPolicy::Auto);
         assert_eq!(plan.turns.len(), 1);
         assert_eq!(plan.turns[0].text, "Count to 3.");
         assert_eq!(plan.turns[0].history.len(), 2);
@@ -2029,5 +2068,85 @@ mod tests {
                 TestPart::Text(" tail"),
             ]
         );
+    }
+
+    #[test]
+    fn draft_policy_defaults_to_auto_and_passes_strict_wire_schema_across_entrypoints() {
+        let pkg = package();
+        let meta_35 = PrepareMeta {
+            application: "qwen3_5:app".into(),
+            ..Default::default()
+        };
+        let meta_3 = PrepareMeta {
+            application: "qwen3:app".into(),
+            ..Default::default()
+        };
+
+        // Omitted `draft_policy` defaults to `DraftPolicy::Auto` across all 6 entrypoints.
+        for (meta, ep) in [
+            (&meta_35, "ask"),
+            (&meta_35, "caption"),
+            (&meta_35, "write"),
+            (&meta_3, "ask"),
+            (&meta_3, "caption"),
+            (&meta_3, "write"),
+        ] {
+            let hints = pkg
+                .prepare_invocation(ep, json!({ "prompt": "Hello" }), meta, None)
+                .unwrap_or_else(|e| panic!("default prepare failed for {}/{ep}: {e}", meta.application));
+            let plan: LlmResolvedPlan =
+                serde_json::from_value(hints.resolved_slot_configs[LLM_PLAN_SLOT].clone()).unwrap();
+            assert_eq!(
+                plan.draft_policy,
+                DraftPolicy::Auto,
+                "{}/{ep} default draft_policy must be Auto",
+                meta.application
+            );
+        }
+
+        // Explicit `"off"`, `"auto"`, and `"force:1..16"` pass strict `ModelInputs::from_wire_value`
+        // schema validation AND resolve to exact `DraftPolicy` variants.
+        for (raw, expected) in [
+            ("off", DraftPolicy::Off),
+            ("auto", DraftPolicy::Auto),
+            ("force:1", DraftPolicy::Force(1)),
+            ("force:3", DraftPolicy::Force(3)),
+            ("force:16", DraftPolicy::Force(16)),
+        ] {
+            let parsed = qwen3_5::AskInput::from_wire_value(json!({
+                "prompt": "Hi",
+                "draft_policy": raw,
+            }))
+            .expect("strict catalog schema must accept declared `draft_policy`");
+            assert_eq!(parsed.draft_policy.as_deref(), Some(raw));
+
+            let hints = pkg
+                .prepare_invocation(
+                    "ask",
+                    json!({ "prompt": "Hi", "draft_policy": raw }),
+                    &meta_35,
+                    None,
+                )
+                .expect("prepare with explicit draft_policy succeeds");
+            let plan: LlmResolvedPlan =
+                serde_json::from_value(hints.resolved_slot_configs[LLM_PLAN_SLOT].clone()).unwrap();
+            assert_eq!(plan.draft_policy, expected);
+        }
+
+        // Invalid values are refused loudly with `InvalidInput`.
+        for bad in ["force:0", "force:17", "bogus"] {
+            let err = pkg
+                .prepare_invocation(
+                    "ask",
+                    json!({ "prompt": "Hi", "draft_policy": bad }),
+                    &meta_35,
+                    None,
+                )
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("invalid `draft_policy`"),
+                "expected invalid draft_policy refusal for {bad:?}, got: {err}"
+            );
+        }
     }
 }

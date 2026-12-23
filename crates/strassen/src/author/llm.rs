@@ -1678,8 +1678,10 @@ pub enum Grammar {
     Tokens(Vec<u32>),
 }
 
-/// Speculative drafting policy (`Off` default; `Auto` stays disabled until measured faster;
-/// `Force(k)` is a diagnostic control forcing `k` draft proposals per round).
+/// Speculative drafting policy (`Off` default on raw [`GenerateOptions`]; `Auto` enables adaptive
+/// `ShiftedOwnKv` MTP speculation when eligible — text-only, `has_mtp_draft=true`, no grammar or
+/// logit filter, ample VRAM headroom, `max_tokens > 2` — with lossless rejection sampling and
+/// adaptive `k` backoff; `Force(k)` forces fixed `k` proposals per round for diagnostics).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DraftPolicy {
@@ -3429,10 +3431,23 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
+const RNG_DOMAIN_DRAFT_SAMPLE: u64 = 0x6472_6166_745f_7361;
+const RNG_DOMAIN_SPEC_ACCEPT: u64 = 0x7370_6563_5f61_6363;
+const RNG_DOMAIN_SPEC_RESIDUAL: u64 = 0x7370_6563_5f72_6573;
+
 fn deterministic_u01(seed: u64, branch: u64, ordinal: u64) -> f64 {
     let h = splitmix64(
         seed ^ splitmix64(branch.wrapping_mul(0x517c_c1b7_2722_0a95))
             ^ splitmix64(ordinal.wrapping_add(1)),
+    );
+    ((h >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+}
+
+fn deterministic_u01_domain(seed: u64, branch: u64, ordinal: u64, domain: u64) -> f64 {
+    let h = splitmix64(
+        seed ^ splitmix64(branch.wrapping_mul(0x517c_c1b7_2722_0a95))
+            ^ splitmix64(ordinal.wrapping_add(1))
+            ^ splitmix64(domain),
     );
     ((h >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
 }
@@ -3985,54 +4000,9 @@ fn validate_final_grammar(grammar: Option<&Grammar>, visible_text: &str) -> Auth
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn select_next_token(
-    host: &mut (dyn RequestHost + '_),
-    logits: &mut [f32],
-    history: &[u32],
-    opts: &GenerateOptions,
-    tok: &Tokenizer,
-    generated_so_far: &str,
-    in_thinking: bool,
-    rng_branch: u64,
-    ordinal: u64,
-) -> AuthorResult<u32> {
-    if logits.is_empty() {
-        return Err(AuthorError::InvalidOp {
-            op: "Request::generate".into(),
-            detail: "empty logits vector".into(),
-        });
-    }
-    if logits.iter().any(|v| v.is_nan()) {
-        return Err(AuthorError::InvalidOp {
-            op: "Request::generate".into(),
-            detail: "NaN detected in unmasked logits".into(),
-        });
-    }
-    // Apply penalties BEFORE BOTH Greedy and Sample (Codex review / f0fb08ccc).
-    apply_penalties(logits, history, &opts.penalties);
-    apply_grammar_mask(logits, opts.grammar.as_ref(), tok, generated_so_far, in_thinking)?;
-    host.apply_logit_filter(logits)?;
-
-    let greedy_pick = |arr: &[f32]| -> AuthorResult<u32> {
-        let mut best_id: Option<usize> = None;
-        let mut best_val = f32::NEG_INFINITY;
-        for (i, &v) in arr.iter().enumerate() {
-            if v.is_finite() && (best_id.is_none() || v > best_val) {
-                best_val = v;
-                best_id = Some(i);
-            }
-        }
-        best_id
-            .map(|i| i as u32)
-            .ok_or_else(|| AuthorError::InvalidOp {
-                op: "Request::generate".into(),
-                detail: "no finite legal token remains after masking".into(),
-            })
-    };
-
+fn active_sampling_params(opts: &GenerateOptions) -> AuthorResult<Option<(f32, u32, f32, f32, u64)>> {
     match opts.sampling {
-        Sampling::Greedy => greedy_pick(logits),
+        Sampling::Greedy => Ok(None),
         Sampling::Sample {
             temperature,
             top_k,
@@ -4047,70 +4017,334 @@ fn select_next_token(
                 });
             }
             if temperature == 0.0 {
-                return greedy_pick(logits);
+                Ok(None)
+            } else {
+                Ok(Some((temperature, top_k, top_p, min_p, seed)))
             }
-            let mut candidates: Vec<(usize, f32)> = logits
-                .iter()
-                .enumerate()
-                .filter(|(_, v)| v.is_finite())
-                .map(|(i, &v)| (i, v / temperature))
-                .collect();
-            if candidates.is_empty() {
-                return Err(AuthorError::InvalidOp {
-                    op: "Request::generate".into(),
-                    detail: "no finite legal token remains after masking".into(),
-                });
-            }
-            // Sort descending by logit, tie-breaking deterministically by token ID ascending.
-            candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            if top_k > 0 && candidates.len() > top_k as usize {
-                candidates.truncate(top_k as usize);
-            }
-            let max_l = candidates[0].1;
-            let mut probs: Vec<(usize, f64)> = candidates
-                .iter()
-                .map(|&(i, l)| (i, f64::from(l - max_l).exp()))
-                .collect();
-            let sum_p: f64 = probs.iter().map(|&(_, p)| p).sum();
-            let inv_sum = if sum_p > 0.0 { 1.0 / sum_p } else { 1.0 };
-            for (_, p) in &mut probs {
-                *p *= inv_sum;
-            }
-            if min_p > 0.0 && min_p < 1.0 {
-                let threshold = probs[0].1 * f64::from(min_p);
-                let kept: Vec<(usize, f64)> = probs
-                    .iter()
-                    .copied()
-                    .filter(|&(_, p)| p >= threshold)
-                    .collect();
-                if !kept.is_empty() {
-                    probs = kept;
-                }
-            }
-            if top_p > 0.0 && top_p < 1.0 {
-                let mut cum = 0.0_f64;
-                let mut keep = 0usize;
-                for &(_, p) in &probs {
-                    cum += p;
-                    keep += 1;
-                    if cum >= f64::from(top_p) {
-                        break;
-                    }
-                }
-                probs.truncate(keep.max(1));
-            }
-            let total: f64 = probs.iter().map(|&(_, p)| p).sum();
-            let u = deterministic_u01(seed, rng_branch, ordinal) * total;
-            let mut acc = 0.0_f64;
-            for &(id, p) in &probs {
-                acc += p;
-                if u <= acc {
-                    return Ok(id as u32);
-                }
-            }
-            Ok(probs.last().map_or(0, |&(id, _)| id as u32))
         }
     }
+}
+
+/// Normalized sparse probability distribution over legal sampled tokens (`sum(p) == 1.0`),
+/// ordered descending by probability with deterministic ascending token-ID tie-breaks.
+#[derive(Debug, Clone)]
+struct SampleDistribution {
+    entries: Vec<(u32, f64)>,
+}
+
+impl SampleDistribution {
+    fn from_filtered_probs(probs: Vec<(usize, f64)>) -> AuthorResult<Self> {
+        let total: f64 = probs.iter().map(|&(_, p)| p).sum();
+        if !total.is_finite() || total <= 0.0 {
+            return Err(AuthorError::InvalidOp {
+                op: "Request::generate".into(),
+                detail: "non-finite or zero probability total after filtering".into(),
+            });
+        }
+        let inv_total = 1.0 / total;
+        let entries: Vec<(u32, f64)> = probs
+            .into_iter()
+            .filter_map(|(id, p)| {
+                let norm = p * inv_total;
+                (norm > 0.0).then_some((id as u32, norm))
+            })
+            .collect();
+        if entries.is_empty() {
+            return Err(AuthorError::InvalidOp {
+                op: "Request::generate".into(),
+                detail: "empty normalized sampling distribution".into(),
+            });
+        }
+        Ok(Self { entries })
+    }
+
+    #[inline]
+    fn prob(&self, token_id: u32) -> f64 {
+        self.entries
+            .iter()
+            .find_map(|&(id, p)| (id == token_id).then_some(p))
+            .unwrap_or(0.0)
+    }
+
+    /// Construct normalized residual distribution `r(v) = max(0, p(v) - q(v))` for exact
+    /// Leviathan/Chen speculative rejection sampling (`O(|p| + |q|)`).
+    fn residual_against(&self, draft: &Self) -> Self {
+        let mut entries = Vec::new();
+        if draft.entries.len() <= 32 {
+            for &(id, p) in &self.entries {
+                let diff = p - draft.prob(id);
+                if diff > 0.0 {
+                    entries.push((id, diff));
+                }
+            }
+        } else {
+            let draft_map: HashMap<u32, f64> = draft.entries.iter().copied().collect();
+            for &(id, p) in &self.entries {
+                let q = draft_map.get(&id).copied().unwrap_or(0.0);
+                let diff = p - q;
+                if diff > 0.0 {
+                    entries.push((id, diff));
+                }
+            }
+        }
+        let total: f64 = entries.iter().map(|&(_, r)| r).sum();
+        if total.is_finite() && total > 0.0 {
+            let inv = 1.0 / total;
+            for (_, r) in &mut entries {
+                *r *= inv;
+            }
+            Self { entries }
+        } else {
+            Self {
+                entries: Vec::new(),
+            }
+        }
+    }
+
+    fn sample_with_u01(&self, u01: f64) -> u32 {
+        let total: f64 = self.entries.iter().map(|&(_, p)| p).sum();
+        let u = u01 * total;
+        let mut acc = 0.0_f64;
+        for &(id, p) in &self.entries {
+            acc += p;
+            if u <= acc {
+                return id;
+            }
+        }
+        self.entries.last().map_or(0, |&(id, _)| id)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpeculativeAcceptOutcome {
+    Accept(u32),
+    Reject { correction: u32 },
+}
+
+/// Exact Leviathan/Chen lossless speculative rejection sampling step.
+///
+/// Given draft token `proposal ~ draft_dist` and independent uniform draws `u_accept, u_residual`
+/// in `[0, 1)`, accepts `proposal` with probability `min(1, p(x) / q(x))` and otherwise draws a
+/// correction token from the normalized residual `max(0, p - q)`. The marginal distribution of
+/// the returned token equals `target_dist` identically.
+fn speculative_verify_sampled_step(
+    proposal: u32,
+    draft_dist: &SampleDistribution,
+    target_dist: &SampleDistribution,
+    u_accept: f64,
+    u_residual: f64,
+) -> SpeculativeAcceptOutcome {
+    let q_x = draft_dist.prob(proposal);
+    let p_x = target_dist.prob(proposal);
+    let accepted = q_x > 0.0 && (p_x >= q_x || u_accept * q_x < p_x);
+    if accepted {
+        return SpeculativeAcceptOutcome::Accept(proposal);
+    }
+    let residual = target_dist.residual_against(draft_dist);
+    if !residual.entries.is_empty() {
+        SpeculativeAcceptOutcome::Reject {
+            correction: residual.sample_with_u01(u_residual),
+        }
+    } else {
+        SpeculativeAcceptOutcome::Reject {
+            correction: target_dist.sample_with_u01(u_residual),
+        }
+    }
+}
+
+fn validate_unmasked_logits(logits: &[f32]) -> AuthorResult<()> {
+    if logits.is_empty() {
+        return Err(AuthorError::InvalidOp {
+            op: "Request::generate".into(),
+            detail: "empty logits vector".into(),
+        });
+    }
+    if logits.iter().any(|v| v.is_nan()) {
+        return Err(AuthorError::InvalidOp {
+            op: "Request::generate".into(),
+            detail: "NaN detected in unmasked logits".into(),
+        });
+    }
+    if logits.iter().any(|&v| v == f32::INFINITY) {
+        return Err(AuthorError::InvalidOp {
+            op: "Request::generate".into(),
+            detail: "+Inf detected in unmasked logits".into(),
+        });
+    }
+    Ok(())
+}
+
+/// Apply penalties, grammar/host masks, temperature scaling, `top_k`, softmax, `min_p`, and
+/// `top_p` in one shared pipeline used by both non-speculative `select_next_token` and
+/// speculative rejection sampling.
+#[allow(clippy::too_many_arguments)]
+fn build_filtered_sample_probs(
+    host: &mut (dyn RequestHost + '_),
+    logits: &mut [f32],
+    history: &[u32],
+    opts: &GenerateOptions,
+    tok: &Tokenizer,
+    generated_so_far: &str,
+    in_thinking: bool,
+    temperature: f32,
+    top_k: u32,
+    top_p: f32,
+    min_p: f32,
+) -> AuthorResult<Vec<(usize, f64)>> {
+    validate_unmasked_logits(logits)?;
+    apply_penalties(logits, history, &opts.penalties);
+    apply_grammar_mask(logits, opts.grammar.as_ref(), tok, generated_so_far, in_thinking)?;
+    host.apply_logit_filter(logits)?;
+
+    let temp_f64 = f64::from(temperature);
+    let mut candidates: Vec<(usize, f64)> = Vec::new();
+    for (i, &v) in logits.iter().enumerate() {
+        if v.is_nan() {
+            return Err(AuthorError::InvalidOp {
+                op: "Request::generate".into(),
+                detail: "NaN detected in masked logits".into(),
+            });
+        }
+        if v == f32::INFINITY {
+            return Err(AuthorError::InvalidOp {
+                op: "Request::generate".into(),
+                detail: "+Inf detected in masked logits".into(),
+            });
+        }
+        if v.is_finite() {
+            let scaled = f64::from(v) / temp_f64;
+            if !scaled.is_finite() {
+                return Err(AuthorError::InvalidOp {
+                    op: "Request::generate".into(),
+                    detail: "non-finite logit after temperature scaling".into(),
+                });
+            }
+            candidates.push((i, scaled));
+        }
+    }
+    if candidates.is_empty() {
+        return Err(AuthorError::InvalidOp {
+            op: "Request::generate".into(),
+            detail: "no finite legal token remains after masking".into(),
+        });
+    }
+    // Sort descending by logit, tie-breaking deterministically by token ID ascending.
+    candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    if top_k > 0 && candidates.len() > top_k as usize {
+        candidates.truncate(top_k as usize);
+    }
+    let max_l = candidates[0].1;
+    let mut probs: Vec<(usize, f64)> = candidates
+        .iter()
+        .map(|&(i, l)| (i, (l - max_l).exp()))
+        .collect();
+    let sum_p: f64 = probs.iter().map(|&(_, p)| p).sum();
+    if !sum_p.is_finite() || sum_p <= 0.0 {
+        return Err(AuthorError::InvalidOp {
+            op: "Request::generate".into(),
+            detail: "non-finite or zero probability sum after softmax".into(),
+        });
+    }
+    let inv_sum = 1.0 / sum_p;
+    for (_, p) in &mut probs {
+        *p *= inv_sum;
+    }
+    if min_p > 0.0 && min_p < 1.0 {
+        let threshold = probs[0].1 * f64::from(min_p);
+        let kept: Vec<(usize, f64)> = probs
+            .iter()
+            .copied()
+            .filter(|&(_, p)| p >= threshold)
+            .collect();
+        if !kept.is_empty() {
+            probs = kept;
+        }
+    }
+    if top_p > 0.0 && top_p < 1.0 {
+        let mut cum = 0.0_f64;
+        let mut keep = 0usize;
+        for &(_, p) in &probs {
+            cum += p;
+            keep += 1;
+            if cum >= f64::from(top_p) {
+                break;
+            }
+        }
+        probs.truncate(keep.max(1));
+    }
+    Ok(probs)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_next_token(
+    host: &mut (dyn RequestHost + '_),
+    logits: &mut [f32],
+    history: &[u32],
+    opts: &GenerateOptions,
+    tok: &Tokenizer,
+    generated_so_far: &str,
+    in_thinking: bool,
+    rng_branch: u64,
+    ordinal: u64,
+) -> AuthorResult<u32> {
+    if let Some((temperature, top_k, top_p, min_p, seed)) = active_sampling_params(opts)? {
+        let probs = build_filtered_sample_probs(
+            host,
+            logits,
+            history,
+            opts,
+            tok,
+            generated_so_far,
+            in_thinking,
+            temperature,
+            top_k,
+            top_p,
+            min_p,
+        )?;
+        let total: f64 = probs.iter().map(|&(_, p)| p).sum();
+        let u = deterministic_u01(seed, rng_branch, ordinal) * total;
+        let mut acc = 0.0_f64;
+        for &(id, p) in &probs {
+            acc += p;
+            if u <= acc {
+                return Ok(id as u32);
+            }
+        }
+        return Ok(probs.last().map_or(0, |&(id, _)| id as u32));
+    }
+
+    validate_unmasked_logits(logits)?;
+    // Apply penalties BEFORE BOTH Greedy and Sample (Codex review / f0fb08ccc).
+    apply_penalties(logits, history, &opts.penalties);
+    apply_grammar_mask(logits, opts.grammar.as_ref(), tok, generated_so_far, in_thinking)?;
+    host.apply_logit_filter(logits)?;
+
+    let mut best_id: Option<usize> = None;
+    let mut best_val = f32::NEG_INFINITY;
+    for (i, &v) in logits.iter().enumerate() {
+        if v.is_nan() {
+            return Err(AuthorError::InvalidOp {
+                op: "Request::generate".into(),
+                detail: "NaN detected in masked logits".into(),
+            });
+        }
+        if v == f32::INFINITY {
+            return Err(AuthorError::InvalidOp {
+                op: "Request::generate".into(),
+                detail: "+Inf detected in masked logits".into(),
+            });
+        }
+        if v.is_finite() && (best_id.is_none() || v > best_val) {
+            best_val = v;
+            best_id = Some(i);
+        }
+    }
+    best_id
+        .map(|i| i as u32)
+        .ok_or_else(|| AuthorError::InvalidOp {
+            op: "Request::generate".into(),
+            detail: "no finite legal token remains after masking".into(),
+        })
 }
 
 /// Find the longest suffix length (in bytes) of `buf` that is a non-empty proper prefix of any
@@ -8306,6 +8540,111 @@ fn prefix_input(
     }
 }
 
+const AUTO_DRAFT_INITIAL_K: usize = 3;
+const AUTO_DRAFT_MIN_VRAM_HEADROOM_BYTES: u64 = 1536 * 1024 * 1024; // 1.5 GiB
+const AUTO_DRAFT_WINDOW_ROUNDS: usize = 4;
+const AUTO_DRAFT_MIN_ROUNDS_PER_STAGE: usize = 3;
+const AUTO_DRAFT_MAX_REPREFILL_TOKENS: usize = 512;
+
+/// Rolling acceptance-rate controller for `DraftPolicy::Auto` adaptive `k` backoff (`3 -> 1 -> 0`
+/// with hysteresis recovery `1 -> 3`). Never applied to explicit `DraftPolicy::Force(k)`.
+#[derive(Debug, Clone)]
+struct AutoDraftController {
+    current_k: usize,
+    rounds_at_stage: usize,
+    window: VecDeque<(u32, u32)>,
+}
+
+impl AutoDraftController {
+    fn new(initial_k: usize) -> Self {
+        Self {
+            current_k: initial_k,
+            rounds_at_stage: 0,
+            window: VecDeque::with_capacity(AUTO_DRAFT_WINDOW_ROUNDS),
+        }
+    }
+
+    #[inline]
+    fn current_k(&self) -> usize {
+        self.current_k
+    }
+
+    #[inline]
+    fn disable(&mut self) {
+        self.current_k = 0;
+        self.rounds_at_stage = 0;
+        self.window.clear();
+    }
+
+    fn record_round(&mut self, proposed: usize, accepted: usize) {
+        if self.current_k == 0 || proposed == 0 {
+            return;
+        }
+        if self.window.len() == AUTO_DRAFT_WINDOW_ROUNDS {
+            self.window.pop_front();
+        }
+        self.window.push_back((proposed as u32, accepted as u32));
+        self.rounds_at_stage = self.rounds_at_stage.saturating_add(1);
+        if self.rounds_at_stage < AUTO_DRAFT_MIN_ROUNDS_PER_STAGE {
+            return;
+        }
+        let (prop_sum, acc_sum) = self
+            .window
+            .iter()
+            .fold((0u64, 0u64), |(p, a), &(rp, ra)| {
+                (p + u64::from(rp), a + u64::from(ra))
+            });
+        if prop_sum == 0 {
+            return;
+        }
+        let rate = (acc_sum as f64) / (prop_sum as f64);
+        match self.current_k {
+            k if k >= 3 => {
+                if rate < 0.25 {
+                    self.current_k = 1;
+                    self.rounds_at_stage = 0;
+                    self.window.clear();
+                }
+            }
+            1 => {
+                if rate < 0.15 {
+                    self.disable();
+                } else if rate >= 0.50 {
+                    self.current_k = AUTO_DRAFT_INITIAL_K;
+                    self.rounds_at_stage = 0;
+                    self.window.clear();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn session_has_spilled_handles(host: &dyn RequestHost, session: &Session<'_>) -> bool {
+    session.kv_layers.iter().any(|l| {
+        host.is_handle_host_spilled(l.k.handle_id())
+            || host.is_handle_host_spilled(l.v.handle_id())
+    }) || session
+        .conv_histories
+        .values()
+        .any(|t| host.is_handle_host_spilled(t.handle_id()))
+        || session
+            .gdn_states
+            .values()
+            .any(|t| host.is_handle_host_spilled(t.handle_id()))
+        || session.draft_kv_layers.iter().any(|l| {
+            host.is_handle_host_spilled(l.k.handle_id())
+                || host.is_handle_host_spilled(l.v.handle_id())
+        })
+}
+
+fn auto_draft_vram_ok(host: &dyn RequestHost, session: &Session<'_>) -> bool {
+    let Some(headroom) = host.speculative_vram_headroom_bytes() else {
+        return false;
+    };
+    headroom >= AUTO_DRAFT_MIN_VRAM_HEADROOM_BYTES && !session_has_spilled_handles(host, session)
+}
+
 enum DecodeModeState {
     Lockstep {
         next_logits: Option<Vec<f32>>,
@@ -8319,7 +8658,8 @@ enum DecodeModeState {
         prefill_logits: Option<Vec<f32>>,
         pending_anchor: Option<u32>,
         round_idx: usize,
-        force_draft_k: usize,
+        draft_k: usize,
+        auto_controller: Option<AutoDraftController>,
         real_shifted_draft: Option<DraftFn>,
     },
 }
@@ -8425,6 +8765,7 @@ enum GeneratePhase {
         config_digest: [u8; 32],
         max_ctx: Option<usize>,
         has_recurrent_cfg: bool,
+        has_mtp_draft: bool,
         gen_t0: Instant,
     },
     Decoding(Box<ActiveDecodeState>),
@@ -8460,7 +8801,7 @@ pub(crate) fn start_generate<'s, 'r>(
     opts: &GenerateOptions,
 ) -> Generating<'s, 'r> {
     let gen_t0 = Instant::now();
-    let upfront: AuthorResult<(Tokenizer, [u8; 32], Option<usize>, bool)> = (|| {
+    let upfront: AuthorResult<(Tokenizer, [u8; 32], Option<usize>, bool, bool)> = (|| {
         let mut h_ref = host.borrow_mut();
         let h: &mut (dyn RequestHost + '_) = &mut **h_ref;
         h.reclaim_dropped_handles();
@@ -8482,6 +8823,10 @@ pub(crate) fn start_generate<'s, 'r>(
         let cfg_json = h.slot_config_json(&session.role)?;
         let max_ctx = configured_max_context_len(&cfg_json);
         let has_recurrent_cfg = config_has_recurrent_layers(&cfg_json);
+        let has_mtp_draft = cfg_json
+            .get("has_mtp_draft")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
         // Upfront context-limit enforcement (Claude review #6): refuse when `prompt + max_tokens`
         // exceeds the model's declared context limit BEFORE touching KV or GPU!
         if let Some(limit) = max_ctx
@@ -8551,27 +8896,30 @@ pub(crate) fn start_generate<'s, 'r>(
                 detail: "slot config changed on an active Session; start a new Session".into(),
             });
         }
-        Ok((tok, config_digest, max_ctx, has_recurrent_cfg))
+        Ok((tok, config_digest, max_ctx, has_recurrent_cfg, has_mtp_draft))
     })();
 
     match upfront {
-        Ok((tok, config_digest, max_ctx, has_recurrent_cfg)) => Generating::running(GenerateRunner {
-            host,
-            request_id,
-            request_nonce,
-            drop_queue,
-            session,
-            prompt: prompt.clone(),
-            model,
-            opts: opts.clone(),
-            phase: GeneratePhase::Init {
-                tok,
-                config_digest,
-                max_ctx,
-                has_recurrent_cfg,
-                gen_t0,
-            },
-        }),
+        Ok((tok, config_digest, max_ctx, has_recurrent_cfg, has_mtp_draft)) => {
+            Generating::running(GenerateRunner {
+                host,
+                request_id,
+                request_nonce,
+                drop_queue,
+                session,
+                prompt: prompt.clone(),
+                model,
+                opts: opts.clone(),
+                phase: GeneratePhase::Init {
+                    tok,
+                    config_digest,
+                    max_ctx,
+                    has_recurrent_cfg,
+                    has_mtp_draft,
+                    gen_t0,
+                },
+            })
+        }
         Err(err) => Generating::ready(Err(err), Vec::new()),
     }
 }
@@ -8662,6 +9010,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                 config_digest,
                 max_ctx,
                 has_recurrent_cfg,
+                has_mtp_draft,
                 gen_t0,
             } => {
                 let init_res = (|| -> AuthorResult<Option<Generated>> {
@@ -8684,31 +9033,44 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         }
                     }
 
-                    // Owner decision (2026-12-22): Keep `DraftPolicy::Auto` OFF by default until
-                    // proven faster; forced draft (`DraftPolicy::Force(k)` /
-                    // `diagnostic_draft_rounds`) is diagnostic-only!
+                    // Owner decision (2026-12-22): `DraftPolicy::Auto` enables adaptive MTP
+                    // speculation (`k = 3`, backoff `3 -> 1 -> 0`) when ALL safety gates pass:
+                    // ShiftedOwnKv draft head + `has_mtp_draft == true` + no grammar/logit filter
+                    // + text-only prompt + ample VRAM headroom (`>= 1.5 GiB`, zero host-spilled
+                    // KV/recurrent handles) + `max_tokens > 2`. Otherwise `Auto` silently falls
+                    // back to lockstep (`k = 0`) without failing the request.
                     // Whenever ANY grammar or stateful host logit filter is active, stay strictly
                     // lockstep so uncommitted speculative groups can never mutate filter cursors!
                     let has_any_filter = self.opts.grammar.is_some() || host.has_logit_filter();
-                    let force_draft_k: usize = if has_any_filter {
+                    let has_diagnostic_rounds = !self.session.diagnostic_draft_rounds.is_empty();
+                    let is_auto_draft = matches!(self.opts.draft, DraftPolicy::Auto);
+                    let auto_eligible = is_auto_draft
+                        && !has_any_filter
+                        && has_mtp_draft
+                        && matches!(
+                            model.draft,
+                            Some(Draft {
+                                mode: DraftMode::ShiftedOwnKv,
+                                ..
+                            })
+                        )
+                        && self.prompt.media_spans().is_empty()
+                        && self.opts.max_tokens > 2
+                        && auto_draft_vram_ok(host, self.session);
+                    let initial_draft_k: usize = if has_any_filter {
                         0
                     } else {
                         match self.opts.draft {
                             DraftPolicy::Force(k) => k as usize,
-                            DraftPolicy::Off | DraftPolicy::Auto => 0,
+                            DraftPolicy::Auto => {
+                                if auto_eligible {
+                                    AUTO_DRAFT_INITIAL_K
+                                } else {
+                                    0
+                                }
+                            }
+                            DraftPolicy::Off => 0,
                         }
-                    };
-                    let use_speculative = !has_any_filter
-                        && (force_draft_k > 0 || !self.session.diagnostic_draft_rounds.is_empty());
-                    let real_shifted_draft: Option<DraftFn> = if force_draft_k > 0
-                        && let Some(Draft {
-                            run,
-                            mode: DraftMode::ShiftedOwnKv,
-                        }) = model.draft
-                    {
-                        Some(run)
-                    } else {
-                        None
                     };
 
                     // Keep the original physical versions and slot owners alive until every
@@ -8720,6 +9082,20 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
 
                     let run_init_tx = || -> AuthorResult<Option<Generated>> {
                     let active_scope = host.authority_scope().map(str::to_owned);
+                    let mut active_draft_k = initial_draft_k;
+                    let mut auto_controller: Option<AutoDraftController> =
+                        (is_auto_draft && active_draft_k > 0)
+                            .then(|| AutoDraftController::new(active_draft_k));
+                    let mut real_shifted_draft: Option<DraftFn> = if active_draft_k > 0
+                        && let Some(Draft {
+                            run,
+                            mode: DraftMode::ShiftedOwnKv,
+                        }) = model.draft
+                    {
+                        Some(run)
+                    } else {
+                        None
+                    };
 
                     // 1. Resolve longest valid reusable prefix via the ONE unified validator
                     //    (`validate_reusable_prefix`) checking authority scope, binding identity,
@@ -8766,13 +9142,24 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             has_recurrent,
                         };
                         cached_len = validate_reusable_prefix(&cached_cand, &query_cand);
-                        // If shifted MTP draft is active, draft KV must ALSO align to `cached_len`;
-                        // otherwise re-prefill from 0 so shifted draft prompt catch-up is exact!
+                        // If shifted MTP draft is active, draft KV + carry MUST align to
+                        // `cached_len`. Under `Force(k)`, always re-prefill from 0 when unaligned;
+                        // under `Auto`, re-prefill short unaligned prefixes (`<= 512` tokens) to
+                        // restore exact shifted carries after a non-MTP turn, while preserving
+                        // large cached prefixes (`> 512` tokens) by falling back to Lockstep!
                         if real_shifted_draft.is_some()
                             && (self.session.draft_consumed != cached_len
                                 || (cached_len > 0 && self.session.last_target_carry.is_none()))
                         {
-                            cached_len = 0;
+                            if auto_controller.is_some()
+                                && cached_len > AUTO_DRAFT_MAX_REPREFILL_TOKENS
+                            {
+                                active_draft_k = 0;
+                                auto_controller = None;
+                                real_shifted_draft = None;
+                            } else {
+                                cached_len = 0;
+                            }
                         }
                         if cached_len == 0 {
                             // A replacement needs none of the old buffers. Rebuild in fresh
@@ -8781,7 +9168,8 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             self.session.conv_histories.clear();
                             self.session.gdn_states.clear();
                         }
-                        if cached_len == 0
+                        if real_shifted_draft.is_none()
+                            || cached_len == 0
                             || (cached_len < prev_consumed
                                 && self.session.draft_consumed != cached_len)
                         {
@@ -8901,6 +9289,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     }
 
                     let prefill_tokens = (full_n - cached_len) as u64;
+                    let pinned_evicted_before = host.backend_residency_counters().1;
                     let prefill_t0 = Instant::now();
                     let mut staged_prefixes = Vec::with_capacity(checkpoint_ends.len());
                     let mut cur = cached_len;
@@ -9024,6 +9413,24 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         host.record_prefill_logits(next_logits.clone());
                     }
 
+                    // Post-prefill VRAM headroom / host-spill / weight-eviction re-check for
+                    // `DraftPolicy::Auto`: catches cold-start tight-VRAM caps (e.g. 8 GiB cap on
+                    // Qwen3.5-9B) once trunk weights and KV/GDN buffers are materialized, BEFORE
+                    // allocating any draft KV or uploading MTP draft weights!
+                    if auto_controller.is_some() {
+                        let pinned_evicted_after = host.backend_residency_counters().1;
+                        let evicted_during_prefill =
+                            host.is_cuda_host() && pinned_evicted_after > pinned_evicted_before;
+                        if evicted_during_prefill || !auto_draft_vram_ok(host, self.session) {
+                            active_draft_k = 0;
+                            auto_controller = None;
+                            real_shifted_draft = None;
+                            self.session.draft_kv_layers.clear();
+                            self.session.draft_consumed = 0;
+                            self.session.last_target_carry = None;
+                        }
+                    }
+
                     // 2b. Shifted MTP prompt catch-up BEFORE any draft proposal (`cr-445` / Codex
                     //     P4.4): populate private `ShiftedOwnKv` draft KV across ALL suffix rows
                     //     `cached_len..prompt.len()` using true shifted target carries
@@ -9077,12 +9484,15 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         self.opts.stop.as_slice().to_vec(),
                         matches!(self.opts.stream, Stream::Parts),
                     );
+                    let use_speculative =
+                        !has_any_filter && (active_draft_k > 0 || has_diagnostic_rounds);
                     let mode = if use_speculative {
                         DecodeModeState::Speculative {
                             prefill_logits: Some(next_logits),
                             pending_anchor: None,
                             round_idx: 0,
-                            force_draft_k,
+                            draft_k: active_draft_k,
+                            auto_controller,
                             real_shifted_draft,
                         }
                     } else {
@@ -9156,6 +9566,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
             GeneratePhase::Decoding(mut st) => {
                 let model = self.model;
                 let max_tok = self.opts.max_tokens as usize;
+                let mut switch_to_lockstep: Option<u32> = None;
 
                 let step_res: AuthorResult<Option<StopReason>> = match &mut st.mode {
                     DecodeModeState::Lockstep {
@@ -9352,7 +9763,8 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         prefill_logits,
                         pending_anchor,
                         round_idx,
-                        force_draft_k,
+                        draft_k,
+                        auto_controller,
                         real_shifted_draft,
                     } => (|| {
                         // Step A: commit initial prediction `a` from prefill (`H == C + 1`, `a`
@@ -9453,8 +9865,13 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         // 1. Obtain `k` draft proposals (diagnostic forced OR real `ShiftedOwnKv`
                         //    draft starting from exact caught-up `session.draft_consumed`).
                         let round_t0 = Instant::now();
+                        let sampling_params = active_sampling_params(&self.opts)?;
+                        let cur_draft_k = auto_controller
+                            .as_ref()
+                            .map_or(*draft_k, AutoDraftController::current_k);
                         let mut used_diagnostic_draft = false;
                         let mut first_proposal_logits: Option<Vec<f32>> = None;
+                        let mut draft_dists: Vec<SampleDistribution> = Vec::new();
                         let draft_use_argmax = can_use_device_argmax(&self.opts, host)
                             && !host.should_capture_draft_proposals();
                         let proposals: Vec<u32> = if let Some(forced) =
@@ -9463,7 +9880,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             used_diagnostic_draft = true;
                             forced.into_iter().take(remaining_budget).collect()
                         } else if let Some(draft_fn) = *real_shifted_draft {
-                            let k = (*force_draft_k).min(remaining_budget);
+                            let k = cur_draft_k.min(remaining_budget);
                             let mut props = Vec::with_capacity(k);
                             if let Some(mut cur_carry) = self.session.last_target_carry.clone() {
                                 let mut cur_tok = anchor;
@@ -9503,17 +9920,52 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                         if j == 0 && host.should_capture_draft_proposals() {
                                             first_proposal_logits = Some(d_logits.clone());
                                         }
-                                        let t = select_next_token(
-                                            host,
-                                            &mut d_logits,
-                                            &draft_probe_hist,
-                                            &self.opts,
-                                            &st.tok,
-                                            &st.stream_acc.visible_text,
-                                            st.stream_acc.in_thinking,
-                                            self.session.rng_branch,
-                                            (st.generated_tokens.len() + j) as u64,
-                                        )?;
+                                        let t = if let Some((
+                                            temperature,
+                                            top_k,
+                                            top_p,
+                                            min_p,
+                                            seed,
+                                        )) = sampling_params
+                                        {
+                                            let probs = build_filtered_sample_probs(
+                                                host,
+                                                &mut d_logits,
+                                                &draft_probe_hist,
+                                                &self.opts,
+                                                &st.tok,
+                                                &st.stream_acc.visible_text,
+                                                st.stream_acc.in_thinking,
+                                                temperature,
+                                                top_k,
+                                                top_p,
+                                                min_p,
+                                            )?;
+                                            let q_j =
+                                                SampleDistribution::from_filtered_probs(probs)?;
+                                            let step_ord = (st.generated_tokens.len() + j) as u64;
+                                            let u_draft = deterministic_u01_domain(
+                                                seed,
+                                                self.session.rng_branch,
+                                                step_ord,
+                                                RNG_DOMAIN_DRAFT_SAMPLE,
+                                            );
+                                            let sampled = q_j.sample_with_u01(u_draft);
+                                            draft_dists.push(q_j);
+                                            sampled
+                                        } else {
+                                            select_next_token(
+                                                host,
+                                                &mut d_logits,
+                                                &draft_probe_hist,
+                                                &self.opts,
+                                                &st.tok,
+                                                &st.stream_acc.visible_text,
+                                                st.stream_acc.in_thinking,
+                                                self.session.rng_branch,
+                                                (st.generated_tokens.len() + j) as u64,
+                                            )?
+                                        };
                                         draft_probe_hist.push(t);
                                         t
                                     };
@@ -9661,12 +10113,62 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             let mut terminated_on_match: Option<StopReason> = None;
 
                             for j in 0..k {
-                                let target_tok = if let Some(ref toks) = verify_argmax {
-                                    toks[j]
+                                let outcome = if let Some(ref toks) = verify_argmax {
+                                    let target_tok = toks[j];
+                                    if target_tok == proposals[j] {
+                                        SpeculativeAcceptOutcome::Accept(target_tok)
+                                    } else {
+                                        SpeculativeAcceptOutcome::Reject {
+                                            correction: target_tok,
+                                        }
+                                    }
+                                } else if let (
+                                    Some((temperature, top_k, top_p, min_p, seed)),
+                                    Some(q_j),
+                                ) = (sampling_params, draft_dists.get(j))
+                                {
+                                    let mut row_logits =
+                                        all_logits[j * vocab..(j + 1) * vocab].to_vec();
+                                    let probs = build_filtered_sample_probs(
+                                        host,
+                                        &mut row_logits,
+                                        &probe_history_ids,
+                                        &self.opts,
+                                        &st.tok,
+                                        &probe_stream.visible_text,
+                                        probe_stream.in_thinking,
+                                        temperature,
+                                        top_k,
+                                        top_p,
+                                        min_p,
+                                    )?;
+                                    let p_j = SampleDistribution::from_filtered_probs(probs)?;
+                                    let step_ord =
+                                        (st.generated_tokens.len() + tentative_accepted.len())
+                                            as u64;
+                                    let u_acc = deterministic_u01_domain(
+                                        seed,
+                                        self.session.rng_branch,
+                                        step_ord,
+                                        RNG_DOMAIN_SPEC_ACCEPT,
+                                    );
+                                    let u_res = deterministic_u01_domain(
+                                        seed,
+                                        self.session.rng_branch,
+                                        step_ord,
+                                        RNG_DOMAIN_SPEC_RESIDUAL,
+                                    );
+                                    speculative_verify_sampled_step(
+                                        proposals[j],
+                                        q_j,
+                                        &p_j,
+                                        u_acc,
+                                        u_res,
+                                    )
                                 } else {
                                     let mut row_logits =
                                         all_logits[j * vocab..(j + 1) * vocab].to_vec();
-                                    select_next_token(
+                                    let target_tok = select_next_token(
                                         host,
                                         &mut row_logits,
                                         &probe_history_ids,
@@ -9676,44 +10178,57 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                         probe_stream.in_thinking,
                                         self.session.rng_branch,
                                         (st.generated_tokens.len() + tentative_accepted.len()) as u64,
-                                    )?
+                                    )?;
+                                    if target_tok == proposals[j] {
+                                        SpeculativeAcceptOutcome::Accept(target_tok)
+                                    } else {
+                                        SpeculativeAcceptOutcome::Reject {
+                                            correction: target_tok,
+                                        }
+                                    }
                                 };
-                                if target_tok == proposals[j] {
-                                    if self.opts.stop_tokens.as_slice().contains(&target_tok) {
-                                        terminated_on_match =
-                                            Some(StopReason::StopToken(target_tok));
+                                match outcome {
+                                    SpeculativeAcceptOutcome::Accept(target_tok) => {
+                                        if self.opts.stop_tokens.as_slice().contains(&target_tok) {
+                                            terminated_on_match =
+                                                Some(StopReason::StopToken(target_tok));
+                                            break;
+                                        }
+                                        if st.eos_ids.contains(&target_tok) {
+                                            terminated_on_match = Some(StopReason::Eos);
+                                            break;
+                                        }
+                                        matched += 1;
+                                        tentative_accepted.push(target_tok);
+                                        if verify_argmax.is_none() {
+                                            probe_history_ids.push(target_tok);
+                                        }
+                                        let piece_bytes = st
+                                            .tok
+                                            .decode_token_bytes(target_tok)
+                                            .unwrap_or_else(|| {
+                                                st.tok
+                                                    .id_to_token(target_tok)
+                                                    .unwrap_or("")
+                                                    .as_bytes()
+                                                    .to_vec()
+                                            });
+                                        if let Some(s) = probe_stream.push_bytes(&piece_bytes, None)
+                                        {
+                                            terminated_on_match = Some(StopReason::StopString(s));
+                                            break;
+                                        }
+                                        if st.generated_tokens.len() + tentative_accepted.len()
+                                            >= max_tok
+                                        {
+                                            terminated_on_match = Some(StopReason::MaxTokens);
+                                            break;
+                                        }
+                                    }
+                                    SpeculativeAcceptOutcome::Reject { correction } => {
+                                        correction_or_bonus = Some(correction);
                                         break;
                                     }
-                                    if st.eos_ids.contains(&target_tok) {
-                                        terminated_on_match = Some(StopReason::Eos);
-                                        break;
-                                    }
-                                    matched += 1;
-                                    tentative_accepted.push(target_tok);
-                                    if verify_argmax.is_none() {
-                                        probe_history_ids.push(target_tok);
-                                    }
-                                    let piece_bytes =
-                                        st.tok.decode_token_bytes(target_tok).unwrap_or_else(|| {
-                                            st.tok
-                                                .id_to_token(target_tok)
-                                                .unwrap_or("")
-                                                .as_bytes()
-                                                .to_vec()
-                                        });
-                                    if let Some(s) = probe_stream.push_bytes(&piece_bytes, None) {
-                                        terminated_on_match = Some(StopReason::StopString(s));
-                                        break;
-                                    }
-                                    if st.generated_tokens.len() + tentative_accepted.len()
-                                        >= max_tok
-                                    {
-                                        terminated_on_match = Some(StopReason::MaxTokens);
-                                        break;
-                                    }
-                                } else {
-                                    correction_or_bonus = Some(target_tok);
-                                    break;
                                 }
                             }
 
@@ -10033,8 +10548,33 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             if st.generated_tokens.len() >= max_tok {
                                 return Ok(Some(StopReason::MaxTokens));
                             }
-                            *pending_anchor = Some(next_tok);
-                            *round_idx = round_idx.saturating_add(1);
+                            if let Some(limit) = st.max_ctx
+                                && self.session.history.len() >= limit
+                            {
+                                return Ok(Some(StopReason::Capacity {
+                                    resource: format!("context_length:{limit}"),
+                                    retryable: false,
+                                }));
+                            }
+                            if !used_diagnostic_draft
+                                && let Some(ctrl) = auto_controller.as_mut()
+                            {
+                                ctrl.record_round(k, tentative_accepted.len());
+                                *draft_k = ctrl.current_k();
+                                if *draft_k > 0 && !auto_draft_vram_ok(host, self.session) {
+                                    *draft_k = 0;
+                                    ctrl.disable();
+                                }
+                            }
+                            if auto_controller
+                                .as_ref()
+                                .is_some_and(|c| c.current_k() == 0)
+                            {
+                                switch_to_lockstep = Some(next_tok);
+                            } else {
+                                *pending_anchor = Some(next_tok);
+                                *round_idx = round_idx.saturating_add(1);
+                            }
                             return Ok(None);
                         }
                         self.session.pending_token = None;
@@ -10054,6 +10594,21 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         &[],
                     )),
                     Ok(None) => {
+                        if let Some(pending_tok) = switch_to_lockstep {
+                            self.session.draft_kv_layers.clear();
+                            self.session.draft_consumed = 0;
+                            self.session.last_target_carry = None;
+                            self.session.spec_conv_snaps.clear();
+                            self.session.spec_gdn_snaps.clear();
+                            st.mode = DecodeModeState::Lockstep {
+                                next_logits: None,
+                                pending_fast_tok: None,
+                                pending_forward_tok: Some(pending_tok),
+                                use_device_argmax: can_use_device_argmax(&self.opts, host),
+                                warm_decode_cache: None,
+                                step_idx: st.generated_tokens.len() as u32,
+                            };
+                        }
                         self.phase = GeneratePhase::Decoding(st);
                         None
                     }
@@ -10297,5 +10852,756 @@ mod video_encoding_tests {
             &out_bright[4..8],
             "pair 1 vision encoding must reflect pair 1's own pixels"
         );
+    }
+}
+
+#[cfg(test)]
+mod mtp_auto_tests {
+    use super::*;
+    use crate::author::facade::{SessionRequestHost, with_request};
+    use crate::author::media::ArtifactStore;
+    use crate::author::ops::{Attn, Causal};
+    use crate::author::pending::block_on;
+    use crate::author::pipeline::{OperationId, RequestSpec};
+    use crate::author::session::AuthorSession;
+    use crate::author::weights::CheckpointWeightStore;
+    use crate::exec::HardwareBudget;
+    use crate::{Engine, SmArch};
+
+    const VOCAB: usize = 16;
+    const HIDDEN: usize = 4;
+
+    fn tiny_tokenizer() -> Tokenizer {
+        let mut vocab = vec![
+            "<unk>".to_owned(),
+            "<|endoftext|>".to_owned(),
+            "alpha".to_owned(),
+            "beta".to_owned(),
+            "gamma".to_owned(),
+            "delta".to_owned(),
+        ];
+        while vocab.len() < VOCAB {
+            vocab.push(format!("t{}", vocab.len()));
+        }
+        let refs: Vec<&str> = vocab.iter().map(String::as_str).collect();
+        Tokenizer::from_whitespace_vocab(&refs)
+    }
+
+    fn tiny_forward<'g>(
+        o: &Ops<'g>,
+        t: &Toks<'g>,
+        p: &Pos<'g>,
+        kv: &mut Kv<'g>,
+    ) -> AuthorResult<LmOut<'g>> {
+        let e_raw = t.embed(o, "emb", 1.0)?;
+        let e_shape = o.shape(e_raw)?;
+        let seq_len = match e_shape.as_slice() {
+            &[s, HIDDEN] | &[1, s, HIDDEN] => s,
+            other => {
+                return Err(AuthorError::InvalidShape {
+                    op: "tiny_forward".into(),
+                    detail: format!("unexpected emb shape {other:?}"),
+                });
+            }
+        };
+        let q = o.reshape(e_raw, [1, seq_len, 1, HIDDEN])?;
+        let attn_cfg = Attn {
+            causal: Causal::BottomRight,
+            ..Attn::new(1, 1, HIDDEN)
+        };
+        let y = kv.attend(o, 0, Cache::Full, q, Some((q, q)), &attn_cfg)?;
+        let h = o.reshape(y, [1, seq_len, HIDDEN])?;
+        let logits = if p.needs_logits() {
+            let sel = o.gather_rows(h, p.outputs(), 1)?;
+            Some(o.linear("lm_head", sel, VOCAB)?)
+        } else {
+            None
+        };
+        let hidden = Some(if p.all_hidden() || !p.needs_logits() {
+            h
+        } else {
+            o.gather_rows(h, p.outputs(), 1)?
+        });
+        Ok(LmOut { logits, hidden })
+    }
+
+    fn tiny_draft_forward<'g>(
+        o: &Ops<'g>,
+        t: &Toks<'g>,
+        h_prev: Value<'g>,
+        p: &Pos<'g>,
+        kv: &mut Kv<'g>,
+    ) -> AuthorResult<LmOut<'g>> {
+        let e_raw = t.embed(o, "emb", 1.0)?;
+        let e_shape = o.shape(e_raw)?;
+        let seq_len = match e_shape.as_slice() {
+            &[s, HIDDEN] | &[1, s, HIDDEN] => s,
+            other => {
+                return Err(AuthorError::InvalidShape {
+                    op: "tiny_draft_forward".into(),
+                    detail: format!("unexpected emb shape {other:?}"),
+                });
+            }
+        };
+        let e = o.reshape(e_raw, [1, seq_len, HIDDEN])?;
+        let hp = o.reshape(h_prev, [1, seq_len, HIDDEN])?;
+        let x = o.add(e, hp)?;
+        let q = o.reshape(x, [1, seq_len, 1, HIDDEN])?;
+        let attn_cfg = Attn {
+            causal: Causal::BottomRight,
+            ..Attn::new(1, 1, HIDDEN)
+        };
+        let y = kv.attend(o, 0, Cache::Full, q, Some((q, q)), &attn_cfg)?;
+        let h = o.reshape(y, [1, seq_len, HIDDEN])?;
+        let logits = if p.needs_logits() {
+            let sel = o.gather_rows(h, p.outputs(), 1)?;
+            Some(o.linear("draft_head", sel, VOCAB)?)
+        } else {
+            None
+        };
+        let hidden = Some(if p.all_hidden() || !p.needs_logits() {
+            h
+        } else {
+            o.gather_rows(h, p.outputs(), 1)?
+        });
+        Ok(LmOut { logits, hidden })
+    }
+
+    static TINY_MTP_LM: Lm = Lm {
+        forward: tiny_forward,
+        media: None,
+        draft: Some(Draft {
+            run: tiny_draft_forward,
+            mode: DraftMode::ShiftedOwnKv,
+        }),
+    };
+
+    fn make_weights(lm_head: Vec<f32>, draft_head: Vec<f32>) -> Arc<CheckpointWeightStore> {
+        let store = Arc::new(CheckpointWeightStore::new());
+        let mut emb = vec![0.0f32; VOCAB * HIDDEN];
+        for tok in 0..VOCAB {
+            for d in 0..HIDDEN {
+                let angle = ((tok * 7 + d * 3 + 1) as f32) * 0.37;
+                emb[tok * HIDDEN + d] = 0.5 + 0.4 * angle.sin();
+            }
+        }
+        store.insert_f32("m", "emb.weight", [VOCAB, HIDDEN], &emb).unwrap();
+        store
+            .insert_f32("m", "lm_head.weight", [VOCAB, HIDDEN], &lm_head)
+            .unwrap();
+        store
+            .insert_f32("m", "draft_head.weight", [VOCAB, HIDDEN], &draft_head)
+            .unwrap();
+        store
+    }
+
+    fn peaked_head(target_tok: usize, strength: f32) -> Vec<f32> {
+        let mut w = vec![0.0f32; VOCAB * HIDDEN];
+        for d in 0..HIDDEN {
+            w[target_tok * HIDDEN + d] = strength;
+        }
+        w
+    }
+
+    fn make_session(
+        store: Arc<CheckpointWeightStore>,
+        usable_vram_bytes: u64,
+        vram_cap_bytes: Option<u64>,
+    ) -> AuthorSession {
+        let engine = Engine::cpu(SmArch::Sm120);
+        let budget = HardwareBudget {
+            usable_vram_bytes,
+            vram_cap_bytes,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let spec = RequestSpec::new(1, OperationId::new("test", "mtp_auto"), budget);
+        let mut s = AuthorSession::new(engine, spec);
+        s.rebind_weights(store);
+        s
+    }
+
+    #[test]
+    fn rejection_sampling_matches_target_distribution_analytically_and_empirically() {
+        let cases: &[(&str, Vec<(u32, f64)>, Vec<(u32, f64)>)] = &[
+            (
+                "mixed_over_under_and_zero_q",
+                vec![(0, 0.50), (1, 0.20), (2, 0.25), (3, 0.05)],
+                vec![(0, 0.25), (1, 0.50), (2, 0.25)],
+            ),
+            (
+                "identical_distributions_100pct_accept",
+                vec![(0, 0.4), (1, 0.35), (2, 0.25)],
+                vec![(0, 0.4), (1, 0.35), (2, 0.25)],
+            ),
+            (
+                "disjoint_supports",
+                vec![(4, 0.6), (5, 0.4)],
+                vec![(0, 0.7), (1, 0.3)],
+            ),
+            (
+                "draft_has_zero_target_mass_token",
+                vec![(1, 0.7), (2, 0.3)],
+                vec![(0, 0.4), (1, 0.4), (2, 0.2)],
+            ),
+        ];
+
+        for (label, p_raw, q_raw) in cases {
+            let p = SampleDistribution {
+                entries: p_raw.clone(),
+            };
+            let q = SampleDistribution {
+                entries: q_raw.clone(),
+            };
+            let r = p.residual_against(&q);
+
+            // 1. Exact analytical marginal check: P(out == v) == p(v) for all v in 0..8.
+            let mut accept_total = 0.0_f64;
+            for &(v, qv) in &q.entries {
+                accept_total += qv.min(p.prob(v));
+            }
+            let reject_total = 1.0 - accept_total;
+            for v in 0..8u32 {
+                let exact_marginal = q.prob(v).min(p.prob(v)) + reject_total * r.prob(v);
+                assert!(
+                    (exact_marginal - p.prob(v)).abs() < 1e-12,
+                    "{label}: analytical marginal mismatch at tok {v}: got {exact_marginal}, want {}",
+                    p.prob(v)
+                );
+            }
+
+            // 2. Monte Carlo empirical parity across 25,000 deterministic trials.
+            let trials = 25_000u64;
+            let mut counts = [0u64; 8];
+            let mut accepted_n = 0u64;
+            for t in 0..trials {
+                let u_draft = deterministic_u01_domain(12345, 7, t, RNG_DOMAIN_DRAFT_SAMPLE);
+                let u_acc = deterministic_u01_domain(12345, 7, t, RNG_DOMAIN_SPEC_ACCEPT);
+                let u_res = deterministic_u01_domain(12345, 7, t, RNG_DOMAIN_SPEC_RESIDUAL);
+                let proposal = q.sample_with_u01(u_draft);
+                let tok = match speculative_verify_sampled_step(proposal, &q, &p, u_acc, u_res) {
+                    SpeculativeAcceptOutcome::Accept(x) => {
+                        accepted_n += 1;
+                        x
+                    }
+                    SpeculativeAcceptOutcome::Reject { correction } => correction,
+                };
+                counts[tok as usize] += 1;
+            }
+            if *label == "identical_distributions_100pct_accept" {
+                assert_eq!(accepted_n, trials, "p == q must accept 100% of proposals");
+            }
+            if *label == "disjoint_supports" {
+                assert_eq!(accepted_n, 0, "disjoint supports must accept 0% of proposals");
+            }
+            for v in 0..8u32 {
+                let emp = (counts[v as usize] as f64) / (trials as f64);
+                let expected = p.prob(v);
+                if expected == 0.0 {
+                    assert_eq!(counts[v as usize], 0, "{label}: zero-mass token {v} was emitted");
+                } else {
+                    assert!(
+                        (emp - expected).abs() < 0.015,
+                        "{label}: tok {v} empirical={emp:.4} vs target={expected:.4}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn non_finite_draft_and_target_logits_are_explicitly_refused() {
+        let valid_w = peaked_head(5, 4.0);
+        for bad_val in [f32::NAN, f32::INFINITY] {
+            for corrupt_draft in [true, false] {
+                let mut bad_w = valid_w.clone();
+                bad_w[0] = bad_val;
+                let store = if corrupt_draft {
+                    make_weights(valid_w.clone(), bad_w)
+                } else {
+                    make_weights(bad_w, valid_w.clone())
+                };
+                let mut sess = make_session(Arc::clone(&store), 4 << 30, None);
+                let mut host = SessionRequestHost::new(&mut sess)
+                    .with_resolver(store.as_ref())
+                    .with_slot_config("m", &serde_json::json!({"has_mtp_draft": true}))
+                    .unwrap()
+                    .with_tokenizer("m", tiny_tokenizer());
+                for sampling in [
+                    Sampling::Greedy,
+                    Sampling::Sample {
+                        temperature: 0.7,
+                        top_k: 8,
+                        top_p: 0.9,
+                        min_p: 0.0,
+                        seed: 7,
+                    },
+                ] {
+                    let err = with_request(&mut host, |req| {
+                        let toks = Tokens::from_ids(&[2, 3]);
+                        let mut s = req.session("m");
+                        block_on(req.generate(
+                            &mut s,
+                            &toks,
+                            &TINY_MTP_LM,
+                            &GenerateOptions {
+                                sampling,
+                                max_tokens: 4,
+                                draft: DraftPolicy::Auto,
+                                ..GenerateOptions::default()
+                            },
+                        ))
+                    })
+                    .unwrap_err();
+                    assert!(
+                        matches!(err, AuthorError::InvalidOp { .. }),
+                        "bad_val={bad_val} corrupt_draft={corrupt_draft} must fail with InvalidOp, got {err:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn auto_draft_controller_backoff_and_hysteresis_transitions() {
+        // 0% acceptance steps 3 -> 1 -> 0.
+        let mut ctrl = AutoDraftController::new(AUTO_DRAFT_INITIAL_K);
+        assert_eq!(ctrl.current_k(), 3);
+        ctrl.record_round(3, 0);
+        ctrl.record_round(3, 0);
+        assert_eq!(ctrl.current_k(), 3);
+        ctrl.record_round(3, 0);
+        assert_eq!(ctrl.current_k(), 1, "3 rounds <25% must step 3 -> 1");
+        ctrl.record_round(1, 0);
+        ctrl.record_round(1, 0);
+        assert_eq!(ctrl.current_k(), 1);
+        ctrl.record_round(1, 0);
+        assert_eq!(ctrl.current_k(), 0, "3 more rounds <15% must step 1 -> 0");
+
+        // Recovery hysteresis: 3 -> 1, then >=50% over 3 rounds steps 1 -> 3.
+        let mut rec = AutoDraftController::new(AUTO_DRAFT_INITIAL_K);
+        for _ in 0..3 {
+            rec.record_round(3, 0);
+        }
+        assert_eq!(rec.current_k(), 1);
+        rec.record_round(1, 1);
+        rec.record_round(1, 0);
+        assert_eq!(rec.current_k(), 1);
+        rec.record_round(1, 1); // 2/3 = 66.7% >= 50%
+        assert_eq!(rec.current_k(), 3, "recovery >=50% over 3 rounds must step 1 -> 3");
+
+        // High acceptance stays locked at k = 3.
+        let mut high = AutoDraftController::new(AUTO_DRAFT_INITIAL_K);
+        for _ in 0..10 {
+            high.record_round(3, 2);
+            assert_eq!(high.current_k(), 3);
+        }
+    }
+
+    #[test]
+    fn draft_policy_auto_gating_vram_spill_multimodal_and_force_errors() {
+        let head = peaked_head(5, 4.0);
+        let store = make_weights(head.clone(), head);
+        let prompt = Tokens::from_ids(&[2, 3, 4]);
+
+        let run_case = |cfg: serde_json::Value,
+                        usable: u64,
+                        cap: Option<u64>,
+                        spilled: bool,
+                        toks: &Tokens,
+                        opts: &GenerateOptions| {
+            let mut sess = make_session(Arc::clone(&store), usable, cap);
+            let mut host = SessionRequestHost::new(&mut sess)
+                .with_resolver(store.as_ref())
+                .with_slot_config("m", &cfg)
+                .unwrap()
+                .with_tokenizer("m", tiny_tokenizer())
+                .with_simulated_kv_host_spill(spilled)
+                .with_capture_draft_proposals();
+            let res = with_request(&mut host, |req| {
+                let mut s = req.session("m");
+                block_on(req.generate(&mut s, toks, &TINY_MTP_LM, opts))
+            });
+            let log: Vec<usize> = host
+                .draft_proposals_log()
+                .iter()
+                .map(|(_, p, _)| p.len())
+                .collect();
+            (res, log)
+        };
+
+        let opts_off = GenerateOptions {
+            max_tokens: 6,
+            draft: DraftPolicy::Off,
+            ..GenerateOptions::default()
+        };
+        let opts_auto = GenerateOptions {
+            max_tokens: 6,
+            draft: DraftPolicy::Auto,
+            ..GenerateOptions::default()
+        };
+        let cfg_true = serde_json::json!({"has_mtp_draft": true});
+        let cfg_false = serde_json::json!({"has_mtp_draft": false});
+
+        let (base, _) = run_case(cfg_true.clone(), 4 << 30, None, false, &prompt, &opts_off);
+        let base = base.unwrap();
+
+        // 1. Eligible Auto: enables k = 3 and matches baseline bit-exact!
+        let (auto_ok, auto_log) =
+            run_case(cfg_true.clone(), 4 << 30, None, false, &prompt, &opts_auto);
+        let auto_ok = auto_ok.unwrap();
+        assert_eq!(auto_ok.tokens, base.tokens);
+        assert!(auto_ok.usage.drafted > 0, "eligible Auto must draft tokens");
+        assert_eq!(auto_log.first().copied(), Some(3));
+
+        // 2. Silently falls back to Off on: has_mtp_draft=false, missing key, tight VRAM cap,
+        //    host-spilled KV, grammar active, max_tokens <= 2, and multimodal prompt.
+        let mut art_store = ArtifactStore::new();
+        let img = art_store.register_image_rgb8(2, 2, vec![128u8; 12]).unwrap();
+        let mm_toks = Tokens::from_parts(
+            vec![2, 3, 4],
+            vec![MediaSpan {
+                media_index: 0,
+                media: Media::Image(img),
+                start: 1,
+                len: 1,
+                digest: [0u8; 32],
+            }],
+            vec![TokenKind::Text, TokenKind::Special, TokenKind::Text],
+            vec![0, 1, 2],
+            Vec::new(),
+            Some("m".to_owned()),
+            None,
+            None,
+            String::new(),
+            String::new(),
+            0,
+        );
+
+        let fallback_cases: Vec<(&str, serde_json::Value, u64, Option<u64>, bool, Tokens, GenerateOptions)> = vec![
+            ("has_mtp_draft=false", cfg_false.clone(), 4 << 30, None, false, prompt.clone(), opts_auto.clone()),
+            ("has_mtp_draft_absent", serde_json::json!({}), 4 << 30, None, false, prompt.clone(), opts_auto.clone()),
+            ("tight_vram_cap", cfg_true.clone(), 4 << 30, Some(512 << 20), false, prompt.clone(), opts_auto.clone()),
+            ("host_spilled_kv", cfg_true.clone(), 4 << 30, None, true, prompt.clone(), opts_auto.clone()),
+            ("multimodal_prompt", cfg_true.clone(), 4 << 30, None, false, mm_toks.clone(), opts_auto.clone()),
+            (
+                "grammar_active",
+                cfg_true.clone(),
+                4 << 30,
+                None,
+                false,
+                prompt.clone(),
+                GenerateOptions {
+                    max_tokens: 6,
+                    grammar: Some(Grammar::Tokens(vec![5])),
+                    draft: DraftPolicy::Auto,
+                    ..GenerateOptions::default()
+                },
+            ),
+            (
+                "max_tokens_le_2",
+                cfg_true.clone(),
+                4 << 30,
+                None,
+                false,
+                prompt.clone(),
+                GenerateOptions {
+                    max_tokens: 2,
+                    draft: DraftPolicy::Auto,
+                    ..GenerateOptions::default()
+                },
+            ),
+        ];
+        for (name, cfg, usable, cap, spilled, toks, opts) in fallback_cases {
+            let (res, log) = run_case(cfg, usable, cap, spilled, &toks, &opts);
+            let out = res.unwrap_or_else(|e| panic!("Auto fallback {name} must not error: {e}"));
+            assert_eq!(out.usage.drafted, 0, "Auto fallback {name} must disable drafting");
+            assert!(log.is_empty(), "Auto fallback {name} must record 0 draft rounds");
+            assert_eq!(out.tokens, base.tokens[..opts.max_tokens as usize]);
+        }
+
+        // 3. Explicit Force(2) STILL returns explicit Unsupported errors on has_mtp_draft=false
+        //    and multimodal prompts!
+        let opts_force = GenerateOptions {
+            max_tokens: 4,
+            draft: DraftPolicy::Force(2),
+            ..GenerateOptions::default()
+        };
+        let (err_no_mtp, _) = run_case(cfg_false, 4 << 30, None, false, &prompt, &opts_force);
+        assert!(matches!(err_no_mtp, Err(AuthorError::Unsupported { .. })));
+        let (err_mm, _) = run_case(cfg_true, 4 << 30, None, false, &mm_toks, &opts_force);
+        assert!(matches!(err_mm, Err(AuthorError::Unsupported { .. })));
+    }
+
+    #[test]
+    fn draft_policy_auto_adaptive_backoff_sampled_accept_and_force_stays_fixed() {
+        let prompt = Tokens::from_ids(&[2, 3, 4]);
+        let cfg = serde_json::json!({"has_mtp_draft": true});
+
+        // 1. 0%-acceptance draft head: Auto steps 3 -> 1 -> 0 and transitions cleanly to lockstep!
+        let store_bad = make_weights(peaked_head(5, 5.0), peaked_head(9, 5.0));
+        let mut sess_bad = make_session(Arc::clone(&store_bad), 4 << 30, None);
+        let mut host_bad = SessionRequestHost::new(&mut sess_bad)
+            .with_resolver(store_bad.as_ref())
+            .with_slot_config("m", &cfg)
+            .unwrap()
+            .with_tokenizer("m", tiny_tokenizer())
+            .with_capture_draft_proposals();
+        let (off_out, auto_bad_out) = with_request(&mut host_bad, |req| {
+            let mut s0 = req.session("m");
+            let off = block_on(req.generate(
+                &mut s0,
+                &prompt,
+                &TINY_MTP_LM,
+                &GenerateOptions {
+                    max_tokens: 12,
+                    draft: DraftPolicy::Off,
+                    ..GenerateOptions::default()
+                },
+            ))?;
+            let mut s1 = req.session("m");
+            let auto = block_on(req.generate(
+                &mut s1,
+                &prompt,
+                &TINY_MTP_LM,
+                &GenerateOptions {
+                    max_tokens: 12,
+                    draft: DraftPolicy::Auto,
+                    ..GenerateOptions::default()
+                },
+            ))?;
+            Ok::<_, AuthorError>((off, auto))
+        })
+        .unwrap();
+        assert_eq!(auto_bad_out.tokens, off_out.tokens);
+        let bad_ks: Vec<usize> = host_bad
+            .draft_proposals_log()
+            .iter()
+            .map(|(_, p, _)| p.len())
+            .collect();
+        assert_eq!(
+            bad_ks,
+            vec![3, 3, 3, 1, 1, 1],
+            "0% acceptance Auto must step k: 3 -> 1 -> 0 then run lockstep (got {bad_ks:?})"
+        );
+        assert_eq!(auto_bad_out.usage.accepted, 0);
+
+        // Explicit Force(3) on the SAME 0%-acceptance draft head stays strictly fixed at k = 3!
+        host_bad.clear_draft_proposals_log();
+        let force_bad_out = with_request(&mut host_bad, |req| {
+            let mut s = req.session("m");
+            block_on(req.generate(
+                &mut s,
+                &prompt,
+                &TINY_MTP_LM,
+                &GenerateOptions {
+                    max_tokens: 12,
+                    draft: DraftPolicy::Force(3),
+                    ..GenerateOptions::default()
+                },
+            ))
+        })
+        .unwrap();
+        assert_eq!(force_bad_out.tokens, off_out.tokens);
+        let force_ks: Vec<usize> = host_bad
+            .draft_proposals_log()
+            .iter()
+            .map(|(_, p, _)| p.len())
+            .collect();
+        assert!(
+            force_ks.len() >= 8 && force_ks.iter().take(8).all(|&k| k == 3),
+            "Force(3) must never adapt k down (got {force_ks:?})"
+        );
+
+        // 2. 100%-acceptance draft head: greedy Auto stays at k = 3, AND sampled Auto
+        //    (temperature = 0.8) achieves 100% rejection-sampling acceptance when p == q!
+        //    Keep special/EOS rows (0, 1) strongly negative so sampling stays over tokens 2..16.
+        let mut flat_head = vec![0.1f32; VOCAB * HIDDEN];
+        for tok in 0..2 {
+            for d in 0..HIDDEN {
+                flat_head[tok * HIDDEN + d] = -50.0;
+            }
+        }
+        let store_good = make_weights(flat_head.clone(), flat_head);
+        let mut sess_good = make_session(Arc::clone(&store_good), 4 << 30, None);
+        let mut host_good = SessionRequestHost::new(&mut sess_good)
+            .with_resolver(store_good.as_ref())
+            .with_slot_config("m", &cfg)
+            .unwrap()
+            .with_tokenizer("m", tiny_tokenizer())
+            .with_capture_draft_proposals();
+        let sampled_out = with_request(&mut host_good, |req| {
+            let mut s = req.session("m");
+            block_on(req.generate(
+                &mut s,
+                &prompt,
+                &TINY_MTP_LM,
+                &GenerateOptions {
+                    sampling: Sampling::Sample {
+                        temperature: 0.8,
+                        top_k: 0,
+                        top_p: 0.95,
+                        min_p: 0.0,
+                        seed: 42,
+                    },
+                    max_tokens: 13,
+                    draft: DraftPolicy::Auto,
+                    ..GenerateOptions::default()
+                },
+            ))
+        })
+        .unwrap();
+        assert_eq!(sampled_out.tokens.len(), 13);
+        assert!(sampled_out.usage.drafted >= 9);
+        assert_eq!(
+            sampled_out.usage.accepted, sampled_out.usage.drafted,
+            "lossless rejection sampling with identical p == q must accept 100% even at temp=0.8"
+        );
+        let good_ks: Vec<usize> = host_good
+            .draft_proposals_log()
+            .iter()
+            .map(|(_, p, _)| p.len())
+            .collect();
+        assert!(
+            good_ks.len() >= 3 && good_ks.iter().all(|&k| k == 3),
+            "high acceptance Auto must stay at k = 3 (got {good_ks:?})"
+        );
+    }
+
+    #[test]
+    fn multi_turn_mixed_auto_on_off_on_and_large_prefix_preservation() {
+        let mut lm_head = vec![-10.0f32; VOCAB * HIDDEN];
+        for tok in 2..VOCAB {
+            for d in 0..HIDDEN {
+                lm_head[tok * HIDDEN + d] = (((tok * 5 + d * 11) % 13) as f32) * 0.2;
+            }
+        }
+        let store = make_weights(lm_head.clone(), lm_head);
+        let cfg = serde_json::json!({"has_mtp_draft": true});
+        let mut sess = make_session(Arc::clone(&store), 4 << 30, None);
+        let mut host = SessionRequestHost::new(&mut sess)
+            .with_resolver(store.as_ref())
+            .with_slot_config("m", &cfg)
+            .unwrap()
+            .with_tokenizer("m", tiny_tokenizer());
+
+        let (t1, t2, t3, t3_oracle, t1_dc, t2_dc, t3_dc, t3_c) = with_request(&mut host, |req| {
+            let mut s = req.session("m");
+            let p1 = Tokens::from_ids(&[2, 3, 4]);
+            let t1 = block_on(req.generate(
+                &mut s,
+                &p1,
+                &TINY_MTP_LM,
+                &GenerateOptions {
+                    max_tokens: 5,
+                    draft: DraftPolicy::Auto,
+                    ..GenerateOptions::default()
+                },
+            ))?;
+            let t1_dc = s.draft_consumed();
+
+            // Turn 2: grammar forces lockstep (Auto Off) on extending conversation.
+            let mut p2 = p1.clone();
+            p2.extend(&Tokens::from_ids(&t1.tokens))?;
+            p2.extend(&Tokens::from_ids(&[5, 6]))?;
+            let t2 = block_on(req.generate(
+                &mut s,
+                &p2,
+                &TINY_MTP_LM,
+                &GenerateOptions {
+                    max_tokens: 4,
+                    grammar: Some(Grammar::Tokens(vec![7, 8])),
+                    draft: DraftPolicy::Auto,
+                    ..GenerateOptions::default()
+                },
+            ))?;
+            let t2_dc = s.draft_consumed();
+
+            // Turn 3: back to Auto ON on extending conversation -> must catch up cleanly & match oracle!
+            let mut p3 = p2.clone();
+            p3.extend(&Tokens::from_ids(&t2.tokens))?;
+            p3.extend(&Tokens::from_ids(&[9, 10]))?;
+            let t3 = block_on(req.generate(
+                &mut s,
+                &p3,
+                &TINY_MTP_LM,
+                &GenerateOptions {
+                    max_tokens: 6,
+                    draft: DraftPolicy::Auto,
+                    ..GenerateOptions::default()
+                },
+            ))?;
+            let t3_dc = s.draft_consumed();
+            let t3_c = s.consumed();
+
+            let mut fresh = req.session("m");
+            let t3_oracle = block_on(req.generate(
+                &mut fresh,
+                &p3,
+                &TINY_MTP_LM,
+                &GenerateOptions {
+                    max_tokens: 6,
+                    draft: DraftPolicy::Off,
+                    ..GenerateOptions::default()
+                },
+            ))?;
+            Ok::<_, AuthorError>((t1, t2, t3, t3_oracle, t1_dc, t2_dc, t3_dc, t3_c))
+        })
+        .unwrap();
+
+        assert!(t1.usage.drafted > 0, "Turn 1 Auto must be active");
+        assert!(t1_dc > 0);
+        assert_eq!(t2.usage.drafted, 0, "Turn 2 grammar must disable Auto");
+        assert_eq!(t2_dc, 0, "Turn 2 non-MTP turn must clear stale draft_consumed");
+        assert!(t3.usage.drafted > 0, "Turn 3 short-prefix Auto must re-enable MTP");
+        assert_eq!(t3_dc, t3_c, "Turn 3 draft_consumed must stay aligned with consumed");
+        assert_eq!(t3.tokens, t3_oracle.tokens, "Turn 3 must match fresh oracle bit-exact");
+
+        // Large-prefix preservation (> 512 tokens): Turn 1 Off (520 tokens) -> Turn 2 Auto
+        // preserves the 520-token KV cache hit and stays safely Lockstep instead of re-prefilling!
+        let (big_t2, big_oracle) = with_request(&mut host, |req| {
+            let mut s = req.session("m");
+            let long_ids: Vec<u32> = (0..520).map(|i| 2 + (i % 12) as u32).collect();
+            let p_long = Tokens::from_ids(&long_ids);
+            let _ = block_on(req.generate(
+                &mut s,
+                &p_long,
+                &TINY_MTP_LM,
+                &GenerateOptions {
+                    max_tokens: 1,
+                    draft: DraftPolicy::Off,
+                    ..GenerateOptions::default()
+                },
+            ))?;
+            let mut p_ext = p_long.clone();
+            p_ext.extend(&Tokens::from_ids(&[3, 4]))?;
+            let t2 = block_on(req.generate(
+                &mut s,
+                &p_ext,
+                &TINY_MTP_LM,
+                &GenerateOptions {
+                    max_tokens: 4,
+                    draft: DraftPolicy::Auto,
+                    ..GenerateOptions::default()
+                },
+            ))?;
+            let mut fresh = req.session("m");
+            let oracle = block_on(req.generate(
+                &mut fresh,
+                &p_ext,
+                &TINY_MTP_LM,
+                &GenerateOptions {
+                    max_tokens: 4,
+                    draft: DraftPolicy::Off,
+                    ..GenerateOptions::default()
+                },
+            ))?;
+            Ok::<_, AuthorError>((t2, oracle))
+        })
+        .unwrap();
+        assert_eq!(big_t2.usage.cached, 520, "Auto must preserve >512-token target KV cache");
+        assert_eq!(big_t2.usage.drafted, 0);
+        assert_eq!(big_t2.tokens, big_oracle.tokens);
     }
 }

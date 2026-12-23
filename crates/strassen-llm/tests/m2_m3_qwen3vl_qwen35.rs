@@ -1534,7 +1534,8 @@ fn qwen3_5_hybrid_gdn_mtp_shifted_own_kv_rollback_fork_reuse_and_grammar() {
         assert_eq!(base_out.tokens.len(), 6);
         assert_eq!(base_toks, base_consumed + 1);
 
-        // 2. Owner decision (2026-12-22): `DraftPolicy::Auto` stays OFF by default!
+        // 2. Owner decision (2026-12-22): `DraftPolicy::Auto` must preserve exact greedy output
+        //    (whether it enables MTP under ample headroom or falls back cleanly under tight budget).
         let opts_auto = GenerateOptions {
             sampling: Sampling::Greedy,
             max_tokens: 6,
