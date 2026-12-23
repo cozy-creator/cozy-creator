@@ -209,6 +209,44 @@ fn entry(spec: &ModelSpec, operations: &OperationRegistry) -> Value {
     })
 }
 
+/// Collect all verified `(canonical_package, entrypoint_name, 16-hex schema_hash)` triples
+/// from `registry` using the single generated `OperationDescriptor::schema_hash` source of truth.
+pub(crate) fn schema_hashes(registry: &PluginRegistry) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for spec in registry.packages() {
+        let verified = verify_spec_matches_operations(spec, registry.operations())
+            .unwrap_or_else(|e| panic!("fatal package descriptor divergence: {e}"));
+        let canonical = spec.canonical_package_name();
+        for (name, desc) in verified {
+            let key = (canonical.clone(), name.clone());
+            if seen.insert(key) {
+                out.push((
+                    canonical.clone(),
+                    name,
+                    format!("{:016x}", desc.schema_hash),
+                ));
+            }
+        }
+    }
+    for desc in registry.operations().describe_all() {
+        let canonical = if desc.package.contains('/') {
+            desc.package.to_owned()
+        } else {
+            format!("_/{}", desc.package)
+        };
+        let key = (canonical.clone(), desc.name.to_owned());
+        if desc.schema_hash != 0 && seen.insert(key) {
+            out.push((
+                canonical,
+                desc.name.to_owned(),
+                format!("{:016x}", desc.schema_hash),
+            ));
+        }
+    }
+    out
+}
+
 /// One JSON line describing every package `registry` serves, sorted by package id.
 pub(crate) fn document(registry: &PluginRegistry) -> String {
     let mut packages: Vec<Value> = registry
@@ -323,7 +361,11 @@ mod tests {
         }
 
         // Verify catalog parity for every built-in package registered in this runtime (ignoring
-        // the newly stamped `schema_hash` field on registered `#[entrypoint]` functions).
+        // the newly stamped `schema_hash` field on registered `#[entrypoint]` functions), AND
+        // verify `publish_builtin_schema_hashes()` publishes the exact same `schema_hash`es onto
+        // `api::builtins::BuiltinPackage::interface_value()` (`GEMINI-NEXT-11` §4 #6).
+        let published = crate::publish_builtin_schema_hashes();
+        assert!(published > 0, "publish_builtin_schema_hashes must register built-in ops");
         for got in packages {
             let pkg_id = got["interface"]["package"].as_str().expect("package id");
             let builtin = api::builtins::find(pkg_id)
@@ -336,19 +378,23 @@ mod tests {
                     }
                 }
             }
-            let expected = json!({
+            let expected_catalog = json!({
                 "aliases": builtin.aliases,
                 "application": builtin.application,
-                "interface": builtin.interface_value(),
+                "interface": builtin.spec.to_package_manifest_json(),
                 "revision": builtin.revision,
                 "updated_at": builtin.updated_at,
             });
             assert_eq!(
                 got_without_hashes.to_string(),
-                expected.to_string(),
+                expected_catalog.to_string(),
                 "{pkg_id} description diverged from CATALOG"
             );
             let iface = builtin.interface_value();
+            assert_eq!(
+                got["interface"], iface,
+                "{pkg_id} BuiltinPackage::interface_value() must publish exact OperationDescriptor schema_hash"
+            );
             let family = iface["family"].as_str().expect("interface family");
             assert_eq!(
                 builtin.runtime == BuiltinRuntime::Llm,

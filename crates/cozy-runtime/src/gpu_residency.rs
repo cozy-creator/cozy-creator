@@ -1057,34 +1057,42 @@ fn try_reclaim_pending_persistent_on_manager(
     Ok(freed)
 }
 
-/// Reclaim completed Rung-1 slabs and wait directly on pending stream-fenced `PersistentPool`
-/// retirements on `gpu_id` (used for partial `Command::Release` when sibling models stay warm).
+/// Fallible Rung-1 ephemeral VRAM drain on `gpu_id`: runs zero-sync `trim_fast()` and waits
+/// directly on pending stream-fenced `PersistentPool` retirements WITHOUT evicting cached Rung-2
+/// weights or Rung-3 scratch / cuDNN / VAE warm-cache hooks (`GEMINI-NEXT-11` §4 #5).
 #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
-pub(crate) fn reclaim_pending_persistent_vram(gpu_id: i32) -> u64 {
+pub(crate) fn try_reclaim_pending_persistent_vram(gpu_id: i32) -> varena::Result<u64> {
     #[cfg(feature = "cuda")]
     {
         if gpu_id < 0 {
-            return 0;
+            return Ok(0);
         }
         let Some(mgr) = varena::GpuMemoryManager::get(gpu_id) else {
-            return 0;
+            return Ok(0);
         };
-        match try_reclaim_pending_persistent_on_manager(&mgr) {
-            Ok(freed) => freed,
-            Err(err) => {
-                tracing::warn!(
-                    gpu_id,
-                    error = %err,
-                    "varena pending persistent fence reclaim failed"
-                );
-                0
-            }
-        }
+        try_reclaim_pending_persistent_on_manager(&mgr)
     }
     #[cfg(not(feature = "cuda"))]
     {
         let _ = gpu_id;
-        0
+        Ok(0)
+    }
+}
+
+/// Reclaim completed Rung-1 slabs and wait directly on pending stream-fenced `PersistentPool`
+/// retirements on `gpu_id` (used for partial `Command::Release` when sibling models stay warm).
+#[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+pub(crate) fn reclaim_pending_persistent_vram(gpu_id: i32) -> u64 {
+    match try_reclaim_pending_persistent_vram(gpu_id) {
+        Ok(freed) => freed,
+        Err(err) => {
+            tracing::warn!(
+                gpu_id,
+                error = %err,
+                "varena pending persistent fence reclaim failed"
+            );
+            0
+        }
     }
 }
 

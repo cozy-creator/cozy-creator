@@ -41,6 +41,14 @@ pub use cli::{
 };
 pub use plugin_host::{PluginHost, PluginHostError, PluginRegistry};
 
+/// Publish the runtime's verified `#[entrypoint]` `OperationDescriptor::schema_hash` values into
+/// [`api::builtins`] so built-in package manifests and `Engine::calls` validate typed child calls
+/// (`Request::spawn`) against the single generated schema hash (`GEMINI-NEXT-11` §4 #6).
+pub fn publish_builtin_schema_hashes() -> usize {
+    let registry = plugin_host::PluginRegistry::default_builtin();
+    api::builtins::register_schema_hashes(describe::schema_hashes(&registry))
+}
+
 /// Parse optional `"profile"` (`exact | quality | fast | aggressive`) and
 /// `"attention_backend"` (or alias `"attention_kernel"`) from a JSON request payload, falling back
 /// to `default_profile` when `"profile"` is omitted, null, or blank.

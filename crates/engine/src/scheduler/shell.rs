@@ -92,6 +92,10 @@ pub(crate) struct JobMeta {
     pub(crate) root_key: Option<RootKey>,
     pub(crate) run_key: Option<RunKey>,
     pub(crate) parent_run_key: Option<RunKey>,
+    /// Ordered ancestor run keys (closest parent -> outermost GPU ancestor / root) so children
+    /// spawned across intermediate deviceless CPU workflows still link back to their parked GPU
+    /// ancestor (`GEMINI-NEXT-11` §4 #5 Hang 1).
+    pub(crate) ancestor_run_keys: Vec<RunKey>,
     pub(crate) request_id: String,
 }
 
@@ -1521,11 +1525,24 @@ impl Reactor {
                     mut action,
                     yield_flag,
                 } => {
-                    // Resolve the live attempt on the reactor thread. Only the job ID
-                    // belongs in the replayable event, never the scoped run key.
+                    // Resolve the live attempt on the reactor thread (walking closest parent ->
+                    // outermost ancestor so intermediate CPU workflows still link to a parked GPU
+                    // ancestor, `GEMINI-NEXT-11` §4 #5 Hang 1). Only the job ID belongs in the
+                    // replayable event, never the scoped run key.
+                    let mut ancestor_candidates: Vec<&RunKey> = Vec::new();
                     if let Some(parent) = &meta.parent_run_key {
-                        spec.caller_id = self.active_jobs.iter().find_map(|(&jid, a)| {
-                            (a.meta.run_key.as_ref() == Some(parent)).then_some(jid)
+                        ancestor_candidates.push(parent);
+                    }
+                    for anc in &meta.ancestor_run_keys {
+                        if !ancestor_candidates.contains(&anc) {
+                            ancestor_candidates.push(anc);
+                        }
+                    }
+                    if !ancestor_candidates.is_empty() {
+                        spec.caller_id = ancestor_candidates.into_iter().find_map(|anc| {
+                            self.active_jobs.iter().find_map(|(&jid, a)| {
+                                (a.meta.run_key.as_ref() == Some(anc)).then_some(jid)
+                            })
                         });
                     }
                     let job_id = spec.id;
@@ -4504,6 +4521,7 @@ mod tests {
                 run_key: Some(RunKey::unscoped("run-7")),
                 parent_run_key: None,
                 request_id: "run-7".into(),
+                ..Default::default()
             },
             JobAction::ExclusiveLease { reply: tx },
         );
@@ -5822,6 +5840,7 @@ mod tests {
                 },
                 JobMeta {
                     run_key: Some(RunKey::new(None, format!("run-child-{}", cid.0))),
+                    parent_run_key: Some(parent_key.clone()),
                     request_id: format!("run-child-{}", cid.0),
                     ..Default::default()
                 },
@@ -5885,6 +5904,7 @@ mod tests {
             },
             JobMeta {
                 run_key: Some(RunKey::new(None, "run-child-103")),
+                parent_run_key: Some(parent_key.clone()),
                 request_id: "run-child-103".into(),
                 ..Default::default()
             },
@@ -5915,6 +5935,159 @@ mod tests {
             "reacquire error must propagate GPU fault reason, got: {err}"
         );
         parent_grant.finish(false, "gpu faulted");
+
+        let replay = sched.replay(None).expect("WAL replay must succeed");
+        assert!(
+            replay.mismatches.is_empty() && replay.hash_matches,
+            "WAL replay must be 100% deterministic: {replay:?}"
+        );
+        sched.stop();
+    }
+
+    #[test]
+    fn shell_resolves_grandchild_caller_through_ancestor_run_keys_and_replays_wal() {
+        // GEMINI-NEXT-11 §4 #5 Hang 1 end-to-end in Reactor/WAL:
+        // GPU parent -> intermediate CPU workflow (absent from NodeScheduler active_jobs) ->
+        // Normal-priority GPU grandchild linked via `ancestor_run_keys`.
+        let sp = MockSpawner::new();
+        let budget = Arc::new(HostRamBudget::new(64 * GIB));
+        let sched = NodeScheduler::boot(
+            vec![GpuDeviceInfo {
+                gpu: gpu_id(0),
+                ordinal: 0,
+                total_vram_bytes: 24 * GIB,
+            }],
+            PairwiseTopology::SingleGpu,
+            budget,
+            sp,
+        )
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(3), || {
+            sched
+                .gpu_occupancy()
+                .first()
+                .is_some_and(|o| !o.out_of_service && o.worker_incarnation == 1)
+        }));
+
+        let parent_key = RunKey::new(None, "run-gpu-parent");
+        let cpu_wf_key = RunKey::new(None, "run-cpu-workflow");
+        let (ptx, prx) = mpsc::channel();
+        sched.submit_job(
+            JobSpec {
+                id: JobId(200),
+                priority: JobPriority::Normal,
+                model_key: "parent-model".into(),
+                allowed_widths: vec![1],
+                per_rank_vram_bytes: 6 * GIB,
+                per_rank_host_ram_bytes: 4 * GIB,
+                ..JobSpec::default()
+            },
+            JobMeta {
+                run_key: Some(parent_key.clone()),
+                request_id: "run-gpu-parent".into(),
+                ..Default::default()
+            },
+            JobAction::OnDispatch(Box::new(move |r| {
+                let _ = ptx.send(r);
+            })),
+        );
+        let parent_grant = prx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("parent grant")
+            .expect("parent ok");
+
+        // Report 6 GiB free VRAM + 12 GiB reclaimable on parked permanent worker.
+        sched.residency_report(
+            gpu_id(0),
+            1,
+            executor_api::GpuResidency {
+                gpu: gpu_id(0),
+                local_ordinal: 0,
+                worker_incarnation: 1,
+                nvml_free_bytes: 6 * GIB,
+                varena_pinned_bytes: 6 * GIB,
+                varena_reclaimable_bytes: 12 * GIB,
+                ..Default::default()
+            },
+        );
+        sched
+            .release_parent_gpu_for_child_wait(parent_key.clone(), "tok-h1".into())
+            .expect("parent GPU release must succeed");
+
+        // Oversized grandchild (10 GiB > 6 GiB free) whose immediate parent is the deviceless CPU
+        // workflow MUST still link to `parent_key` via `ancestor_run_keys` and fail cleanly!
+        let (big_tx, big_rx) = mpsc::channel();
+        sched.submit_job(
+            JobSpec {
+                id: JobId(201),
+                priority: JobPriority::Normal,
+                model_key: "oversized-grandchild".into(),
+                allowed_widths: vec![1],
+                per_rank_vram_bytes: 10 * GIB,
+                per_rank_host_ram_bytes: 2 * GIB,
+                ..JobSpec::default()
+            },
+            JobMeta {
+                run_key: Some(RunKey::new(None, "run-grandchild-big")),
+                parent_run_key: Some(cpu_wf_key.clone()),
+                ancestor_run_keys: vec![cpu_wf_key.clone(), parent_key.clone()],
+                request_id: "run-grandchild-big".into(),
+                ..Default::default()
+            },
+            JobAction::OnDispatch(Box::new(move |r| {
+                let _ = big_tx.send(r);
+            })),
+        );
+        let big_err = match big_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("oversized grandchild must fail promptly without deadlocking")
+        {
+            Err(err) => err,
+            Ok(grant) => {
+                grant.finish(false, "unexpected grant");
+                panic!("oversized grandchild must be refused");
+            }
+        };
+        assert!(
+            big_err.contains("insufficient free VRAM"),
+            "expected insufficient free VRAM refusal, got: {big_err}"
+        );
+
+        // Smaller grandchild (4 GiB <= 6 GiB free) with Background priority runs cleanly as
+        // standalone on GPU-0, then parent reacquires cleanly and WAL replay matches!
+        let (ok_tx, ok_rx) = mpsc::channel();
+        sched.submit_job(
+            JobSpec {
+                id: JobId(202),
+                priority: JobPriority::Background,
+                model_key: "small-grandchild".into(),
+                allowed_widths: vec![1],
+                per_rank_vram_bytes: 4 * GIB,
+                per_rank_host_ram_bytes: 2 * GIB,
+                ..JobSpec::default()
+            },
+            JobMeta {
+                run_key: Some(RunKey::new(None, "run-grandchild-ok")),
+                parent_run_key: Some(cpu_wf_key.clone()),
+                ancestor_run_keys: vec![cpu_wf_key, parent_key.clone()],
+                request_id: "run-grandchild-ok".into(),
+                ..Default::default()
+            },
+            JobAction::OnDispatch(Box::new(move |r| {
+                let _ = ok_tx.send(r);
+            })),
+        );
+        let gc_grant = ok_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("small grandchild grant")
+            .expect("small grandchild ok");
+        assert!(!gc_grant.has_permanent_workers());
+        gc_grant.finish(true, "");
+
+        sched
+            .reacquire_parent_gpu_after_child_wait(parent_key, "tok-h1".into())
+            .expect("parent must reacquire cleanly");
+        parent_grant.finish(true, "");
 
         let replay = sched.replay(None).expect("WAL replay must succeed");
         assert!(

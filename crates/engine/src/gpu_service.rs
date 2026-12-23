@@ -1366,6 +1366,29 @@ pub(crate) struct Foreign {
 
 /// What a GPU uses with nothing on it (the driver's own reserve) stays under this.
 const IDLE_USE: u64 = 1 << 30;
+/// Ordered ancestor run keys for `record` (closest parent -> outermost GPU ancestor / root) so
+/// children spawned across intermediate deviceless CPU workflows still link to their parked GPU
+/// ancestor in `NodeScheduler` (`GEMINI-NEXT-11` §4 #5 Hang 1).
+fn ancestor_run_keys(engine: &Engine, record: &Execution) -> Vec<RunKey> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut cur = record.invocation.parent.clone();
+    for _ in 0..16 {
+        if cur.is_empty() || !seen.insert(cur.clone()) {
+            break;
+        }
+        out.push(engine.run_key(&cur));
+        match engine.get(&cur) {
+            Ok(anc) => cur = anc.invocation.parent,
+            Err(_) => break,
+        }
+    }
+    if !record.invocation.family.is_empty() && seen.insert(record.invocation.family.clone()) {
+        out.push(engine.run_key(&record.invocation.family));
+    }
+    out
+}
+
 /// Conservative disk-to-VRAM cold-load throughput (1.2 GiB/s) used to estimate `JobSpec::cold_load_ms`.
 const SOONEST_COLD_LOAD_BYTES_PER_SEC: u64 = 1_288_490_189;
 
@@ -4388,11 +4411,18 @@ impl Pool {
             && api::builtins::find(&record.invocation.package).is_some_and(|bp| {
                 bp.runtime == api::builtins::BuiltinRuntime::Llm && bp.servable().is_ok()
             });
-        let priority = if !record.invocation.parent.is_empty() {
-            JobPriority::Child
-        } else if record.invocation.background {
+        let root_record = (!record.invocation.root.is_empty())
+            .then(|| engine.get(&record.invocation.root).ok())
+            .flatten();
+        let priority_src = root_record.as_ref().unwrap_or(record);
+        // Children inherit their root run's priority; head-of-line scheduling is granted by
+        // `Core::next_candidate` ONLY while an ancestor is parked holding a GPU (`GEMINI-NEXT-11` §4 #4).
+        let priority = if record.invocation.background
+            || priority_src.invocation.background
+            || priority_src.invocation.priority == api::machine::RequestPriority::Speculative
+        {
             JobPriority::Background
-        } else if record.invocation.priority == api::machine::RequestPriority::Interactive {
+        } else if priority_src.invocation.priority == api::machine::RequestPriority::Interactive {
             JobPriority::Interactive
         } else {
             JobPriority::Normal
@@ -4540,6 +4570,7 @@ impl Pool {
             root_key: Some(root_key),
             run_key: Some(run_key),
             parent_run_key: (!record.invocation.parent.is_empty()).then(|| engine.run_key(&record.invocation.parent)),
+            ancestor_run_keys: ancestor_run_keys(engine, record),
             request_id: run_id.clone(),
         };
         self.scheduler.submit_job(
@@ -4727,6 +4758,7 @@ impl Pool {
                         root_key: Some(RootKey::new(scope.clone(), record.root_seq())),
                         run_key: Some(RunKey::new(scope, id)),
                         parent_run_key: (!record.invocation.parent.is_empty()).then(|| engine.run_key(&record.invocation.parent)),
+                        ancestor_run_keys: ancestor_run_keys(engine, &record),
                         request_id: id.to_owned(),
                     };
                     let (tx, rx) = std::sync::mpsc::channel();

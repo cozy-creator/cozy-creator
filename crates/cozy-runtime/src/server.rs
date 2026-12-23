@@ -10693,6 +10693,28 @@ pub fn serve_stream_split_owned<R: Read + Send + 'static, W: Write + Send + 'sta
     reader: R, writer: W, session: &mut ExecutorSession,
 ) -> Result<()> { serve_stream_split_owned_with_slabs(reader, writer, session, None) }
 
+/// Pre-release hook executed when a GPU parent parks to await child run(s) (`GEMINI-NEXT-11` §4 #5).
+///
+/// Paul's rule: cached weights stay resident until memory is actually needed. This hook verifies
+/// the CUDA context is not poisoned, drains ONLY completed / pending stream-fenced ephemeral Rung-1
+/// `PersistentPool` slabs (NEVER invoking Rung-2 weight eviction on an unpressured park), and emits
+/// a fresh `ResidencyReport` ahead of `gpu_release` so the scheduler observes truthful live
+/// physical free VRAM alongside retained warm models.
+fn prepare_gpu_park_release(
+    ws: &WorkerState,
+    local_device: i32,
+    sink: &Arc<dyn FrameSink>,
+) -> std::result::Result<(), String> {
+    if ws.is_cuda_poisoned() {
+        return Err("CUDA context poisoned".to_owned());
+    }
+    #[cfg(feature = "cuda")]
+    crate::gpu_residency::try_reclaim_pending_persistent_vram(local_device)
+        .map_err(|err| format!("ephemeral VRAM drain before gpu_release failed: {err}"))?;
+    ActiveYieldRegistry::emit_residency_to_sink(ws, local_device, sink);
+    Ok(())
+}
+
 fn serve_stream_split_owned_with_slabs<R: Read + Send + 'static, W: Write + Send + 'static>(
     reader: R, writer: W, session: &mut ExecutorSession,
     recv_slab: Option<fn(&R) -> std::result::Result<platform::shm::SharedSlabRo, String>>,
@@ -10723,29 +10745,7 @@ fn serve_stream_split_owned_with_slabs<R: Read + Send + 'static, W: Write + Send
             Arc::clone(&session.request_seq),
         )
         .with_hooks(
-            Arc::new(move || {
-                if wait_ws_release.is_cuda_poisoned() {
-                    return Err("CUDA context poisoned".to_owned());
-                }
-                #[cfg(feature = "cuda")]
-                {
-                    // Reclaim Rung-1 slabs, pending stream fences, AND unpinned Rung-2 weight
-                    // caches (failing closed at a safe point if reclaim/spill errors), then emit
-                    // a fresh `ResidencyReport` ahead of `gpu_release` so the scheduler observes
-                    // exact post-reclaim physical free VRAM before admitting any child.
-                    crate::gpu_residency::try_reclaim_device_vram(0).map_err(|err| {
-                        format!("VRAM reclaim/spill before gpu_release failed: {err}")
-                    })?;
-                    ActiveYieldRegistry::emit_residency_to_sink(
-                        &wait_ws_release,
-                        0,
-                        &wait_sink_release,
-                    );
-                }
-                #[cfg(not(feature = "cuda"))]
-                let _ = &wait_sink_release;
-                Ok(())
-            }),
+            Arc::new(move || prepare_gpu_park_release(&wait_ws_release, 0, &wait_sink_release)),
             Arc::new(move || {
                 if wait_ws_reacquire.is_cuda_poisoned() {
                     return Err("CUDA context poisoned during child wait".to_owned());
@@ -17911,5 +17911,56 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                 "unknown 16 GiB layout under 4 GiB VRAM MUST NOT select FullResident"
             );
         }
+    }
+
+    #[test]
+    fn park_release_hook_preserves_cached_weights_without_memory_pressure() {
+        // GEMINI-NEXT-11 §4 #5: Parking a GPU parent to await child runs must NOT evict warm
+        // cached weights without memory pressure — only ephemeral pending Rung-1 slabs drain,
+        // and a fresh ResidencyReport is emitted with warm GPU models still resident.
+        const GIB: u64 = 1 << 30;
+        let ws = WorkerState::new(&[0]);
+        let dev = ws.vram_authority().get_or_create_device(0, 24 * GIB);
+        dev.set_model_residency(
+            "flux3-klein",
+            ModelResidencyTier::Gpu,
+            10 * GIB,
+            12 * GIB,
+            10 * GIB,
+            1,
+        );
+
+        let sink = Arc::new(BufferedFrameSink::default());
+        let dyn_sink: Arc<dyn FrameSink> = sink.clone();
+        prepare_gpu_park_release(&ws, 0, &dyn_sink)
+            .expect("unpressured park release hook must succeed");
+
+        let rec = dev.model("flux3-klein").expect("cached model must remain tracked");
+        assert_eq!(
+            rec.residency,
+            ModelResidencyTier::Gpu,
+            "park release hook must NOT evict or demote cached weights without memory pressure"
+        );
+        assert_eq!(rec.weight_vram_bytes, 10 * GIB);
+
+        let frames = sink.frames.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(frames.len(), 1, "expected one fresh ResidencyReport frame");
+        let report: Frame = serde_json::from_value(frames[0].clone()).expect("valid Frame JSON");
+        assert_eq!(report.event, Some(Event::ResidencyReport));
+        assert_eq!(report.gpu_residency.len(), 1);
+        assert!(
+            report.gpu_residency[0]
+                .resident_models
+                .iter()
+                .any(|m| m.construction == "flux3-klein" && m.tier == ResidencyTier::Gpu),
+            "ResidencyReport emitted on park must advertise warm GPU model as still resident: {:?}",
+            report.gpu_residency[0].resident_models
+        );
+
+        // Poisoned CUDA device must still fail closed before parking.
+        ws.mark_devices_cuda_poisoned(&[0], "test xid 79");
+        let err = prepare_gpu_park_release(&ws, 0, &dyn_sink)
+            .expect_err("poisoned CUDA context must fail park release hook");
+        assert!(err.contains("poisoned"), "unexpected error: {err}");
     }
 }

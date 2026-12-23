@@ -6,6 +6,9 @@
 //! specs directly for `api`, `cli`, `calcifer`, `engine`, `cozy-runtime`, and `cozy-eval` with
 //! zero static JSON copies.
 
+use std::collections::BTreeMap;
+use std::sync::{OnceLock, RwLock};
+
 use cozy_model_catalog::CATALOG;
 use cozy_plugin_spec::{LlmUnavailable, ModelSpec, RuntimeKind};
 use serde_json::Value;
@@ -212,9 +215,19 @@ impl BuiltinPackage {
         tool::title(&self.shown(), self.summary)
     }
 
-    /// Project the canonical `cozy.package/1` manifest JSON directly from [`Self::spec`].
+    /// Project the canonical `cozy.package/1` manifest JSON directly from [`Self::spec`],
+    /// stamping any verified runtime `OperationDescriptor::schema_hash` registered for this
+    /// built-in package's entrypoints (`GEMINI-NEXT-11` §4 #6).
     pub fn interface_value(&self) -> Value {
-        self.spec.to_package_manifest_json()
+        let mut doc = self.spec.to_package_manifest_json();
+        stamp_interface_schema_hashes(&mut doc);
+        doc
+    }
+
+    /// Look up the verified runtime `OperationDescriptor::schema_hash` (16 lowercase hex chars)
+    /// published for `entrypoint` on this built-in package, if registered.
+    pub fn schema_hash(&self, entrypoint: &str) -> Option<String> {
+        schema_hash(self.package, entrypoint)
     }
 
     /// Parse the projected `cozy.package/1` JSON into a typed [`Interface`].
@@ -266,6 +279,209 @@ fn normalize_package(raw: &str) -> String {
     } else {
         format!("{ROOT}/{lower}")
     }
+}
+
+/// Canonical package key resolving built-in aliases (`flux-3-klein` -> `_/flux.3-klein`).
+fn canonical_schema_package(raw: &str) -> String {
+    find(raw)
+        .map(|b| b.package.to_owned())
+        .unwrap_or_else(|| normalize_package(raw))
+}
+
+fn normalize_schema_hash_hex(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if hex.len() != 16 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let lower = hex.to_ascii_lowercase();
+    (lower != "0000000000000000").then_some(lower)
+}
+
+fn runtime_schema_hashes() -> &'static RwLock<BTreeMap<(String, String), String>> {
+    static HASHES: OnceLock<RwLock<BTreeMap<(String, String), String>>> = OnceLock::new();
+    HASHES.get_or_init(|| RwLock::new(BTreeMap::new()))
+}
+
+/// Register verified runtime `OperationDescriptor::schema_hash` values (`(package, entrypoint,
+/// 16-hex hash)`) published by `cozy-runtime` (`OperationRegistration`) or parsed from
+/// `cozy __cozy_runtime --describe` (`GEMINI-NEXT-11` §4 #6).
+pub fn register_schema_hashes<I>(entries: I) -> usize
+where
+    I: IntoIterator<Item = (String, String, String)>,
+{
+    let mut map = runtime_schema_hashes()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut inserted = 0usize;
+    for (pkg, ep, hash) in entries {
+        let canonical = canonical_schema_package(&pkg);
+        let ep_trimmed = ep.trim();
+        let Some(norm_hash) = normalize_schema_hash_hex(&hash) else {
+            continue;
+        };
+        if canonical.is_empty() || ep_trimmed.is_empty() {
+            continue;
+        }
+        map.insert((canonical, ep_trimmed.to_owned()), norm_hash);
+        inserted += 1;
+    }
+    inserted
+}
+
+/// Parse `(canonical_package, entrypoint_name, 16-hex schema_hash)` entries from a
+/// `cozy.describe/1` JSON document produced by `cozy __cozy_runtime --describe`.
+pub fn parse_describe_schema_hashes(raw: &str) -> Result<Vec<(String, String, String)>, String> {
+    let doc: Value = serde_json::from_str(raw.trim())
+        .map_err(|e| format!("invalid cozy.describe/1 JSON: {e}"))?;
+    let fmt = doc
+        .get("format")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if fmt != "cozy.describe/1" {
+        return Err(format!(
+            "unexpected describe document format {fmt:?} (expected \"cozy.describe/1\")"
+        ));
+    }
+    let packages = doc
+        .get("packages")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "cozy.describe/1 document is missing `packages` array".to_owned())?;
+    let mut out = Vec::new();
+    for pkg in packages {
+        let Some(iface) = pkg.get("interface") else {
+            continue;
+        };
+        let Some(pkg_id) = iface
+            .get("package")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        else {
+            continue;
+        };
+        let canonical = canonical_schema_package(pkg_id);
+        let funcs = iface
+            .get("functions")
+            .and_then(Value::as_array)
+            .or_else(|| iface.get("entrypoints").and_then(Value::as_array));
+        let Some(funcs) = funcs else {
+            continue;
+        };
+        for func in funcs {
+            let Some(name) = func
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
+                continue;
+            };
+            let Some(raw_hash) = func.get("schema_hash").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(norm_hash) = normalize_schema_hash_hex(raw_hash) else {
+                return Err(format!(
+                    "invalid schema_hash {raw_hash:?} for {canonical}.{name} in cozy.describe/1"
+                ));
+            };
+            out.push((canonical.clone(), name.to_owned(), norm_hash));
+        }
+    }
+    Ok(out)
+}
+
+/// Parse and register built-in entrypoint `schema_hash` values from a `cozy.describe/1` document.
+pub fn register_schema_hashes_from_describe_json(raw: &str) -> Result<usize, String> {
+    let entries = parse_describe_schema_hashes(raw)?;
+    Ok(register_schema_hashes(entries))
+}
+
+/// Number of built-in `(package, entrypoint)` schema hashes currently published in-process.
+pub fn registered_schema_hash_count() -> usize {
+    runtime_schema_hashes()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .len()
+}
+
+/// Look up the verified runtime `OperationDescriptor::schema_hash` for `(package, entrypoint)`.
+pub fn schema_hash(package: &str, entrypoint: &str) -> Option<String> {
+    let canonical = canonical_schema_package(package);
+    let ep = entrypoint.trim();
+    if canonical.is_empty() || ep.is_empty() {
+        return None;
+    }
+    runtime_schema_hashes()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(canonical, ep.to_owned()))
+        .cloned()
+}
+
+/// Look up the verified runtime `OperationDescriptor::schema_hash` by application string
+/// (`flux_3_klein:app`, `qwen_image_2:app`, etc.) and entrypoint name.
+pub fn schema_hash_for_application(application: &str, entrypoint: &str) -> Option<String> {
+    let builtin = find_by_application(application)?;
+    schema_hash(builtin.package, entrypoint)
+}
+
+/// Stamp `schema_hash` onto functions in a `cozy.package/1` (or normalized) interface document
+/// using `lookup(canonical_package, entrypoint_name)` whenever a function omits `schema_hash`.
+pub fn stamp_interface_schema_hashes_with(
+    interface: &mut Value,
+    mut lookup: impl FnMut(&str, &str) -> Option<String>,
+) {
+    let canonical = interface
+        .get("package")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(canonical_schema_package)
+        .or_else(|| {
+            interface
+                .get("application")
+                .and_then(Value::as_str)
+                .and_then(find_by_application)
+                .map(|b| b.package.to_owned())
+        });
+    let Some(pkg) = canonical.filter(|s| !s.is_empty()) else {
+        return;
+    };
+    for key in ["functions", "entrypoints"] {
+        if let Some(arr) = interface.get_mut(key).and_then(Value::as_array_mut) {
+            for func in arr {
+                let Some(obj) = func.as_object_mut() else {
+                    continue;
+                };
+                if obj
+                    .get("schema_hash")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    continue;
+                }
+                let Some(name) = obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                else {
+                    continue;
+                };
+                if let Some(hash) = lookup(&pkg, &name) {
+                    obj.insert("schema_hash".into(), Value::String(hash));
+                }
+            }
+        }
+    }
+}
+
+/// Stamp registered runtime `schema_hash` values onto a built-in package interface JSON document.
+pub fn stamp_interface_schema_hashes(interface: &mut Value) {
+    if registered_schema_hash_count() == 0 {
+        return;
+    }
+    stamp_interface_schema_hashes_with(interface, schema_hash);
 }
 
 /// Look up a built-in package by canonical name (`_/flux-2`), short name (`flux-2`), or alias (`flux-3-klein`).
@@ -1470,5 +1686,88 @@ mod tests {
             assert_eq!(err, BuiltinUnavailable::Llm(LlmUnavailable));
             assert_eq!(err.code(), LlmUnavailable::CODE);
         }
+    }
+
+    #[test]
+    fn builtin_schema_hashes_parse_describe_and_stamp_interface_value() {
+        // GEMINI-NEXT-11 §4 #6: Built-in packages parse `cozy.describe/1` schema_hash entries
+        // (normalizing package aliases & 0x prefixes), reject malformed/zero hashes, and stamp
+        // `schema_hash` onto `cozy.package/1` functions while remaining publish-valid.
+        let describe_json = serde_json::json!({
+            "format": "cozy.describe/1",
+            "packages": [
+                {
+                    "interface": {
+                        "package": "flux-3-klein",
+                        "functions": [
+                            { "name": "image", "schema_hash": "0123456789abcdef" },
+                            { "name": "upscale", "schema_hash": "0xFEDCBA9876543210" }
+                        ]
+                    }
+                },
+                {
+                    "interface": {
+                        "package": "flux-2",
+                        "functions": [
+                            { "name": "image", "schema_hash": "1122334455667788" }
+                        ]
+                    }
+                }
+            ]
+        })
+        .to_string();
+
+        let entries = parse_describe_schema_hashes(&describe_json).expect("valid describe JSON");
+        assert_eq!(
+            entries,
+            vec![
+                ("_/flux.3-klein".to_owned(), "image".to_owned(), "0123456789abcdef".to_owned()),
+                ("_/flux.3-klein".to_owned(), "upscale".to_owned(), "fedcba9876543210".to_owned()),
+                ("_/flux-2".to_owned(), "image".to_owned(), "1122334455667788".to_owned()),
+            ]
+        );
+
+        let lookup_map: BTreeMap<(String, String), String> = entries
+            .into_iter()
+            .map(|(pkg, ep, hash)| ((pkg, ep), hash))
+            .collect();
+
+        let klein = find("flux.3-klein").expect("flux.3-klein builtin");
+        let mut manifest = klein.spec.to_package_manifest_json();
+        stamp_interface_schema_hashes_with(&mut manifest, |pkg, ep| {
+            lookup_map.get(&(pkg.to_owned(), ep.to_owned())).cloned()
+        });
+        let funcs = manifest["functions"].as_array().expect("functions array");
+        let image_fn = funcs.iter().find(|f| f["name"] == "image").expect("image fn");
+        let upscale_fn = funcs.iter().find(|f| f["name"] == "upscale").expect("upscale fn");
+        assert_eq!(image_fn["schema_hash"], "0123456789abcdef");
+        assert_eq!(upscale_fn["schema_hash"], "fedcba9876543210");
+        crate::package_manifest::PackageManifest::validate_for_publish(&manifest)
+            .expect("stamped built-in manifest must remain strict cozy.package/1 publish-valid");
+
+        // Zero and non-hex hashes must be rejected loudly.
+        let bad_zero = serde_json::json!({
+            "format": "cozy.describe/1",
+            "packages": [{
+                "interface": {
+                    "package": "_/flux-2",
+                    "functions": [{ "name": "image", "schema_hash": "0000000000000000" }]
+                }
+            }]
+        })
+        .to_string();
+        assert!(parse_describe_schema_hashes(&bad_zero).is_err());
+
+        let bad_hex = serde_json::json!({
+            "format": "cozy.describe/1",
+            "packages": [{
+                "interface": {
+                    "package": "_/flux-2",
+                    "functions": [{ "name": "image", "schema_hash": "not-a-hash" }]
+                }
+            }]
+        })
+        .to_string();
+        assert!(parse_describe_schema_hashes(&bad_hex).is_err());
     }
 }
