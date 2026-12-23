@@ -648,7 +648,7 @@ fn message(item: &Said, status: &str) -> Value {
 ///
 /// Metadata fields (`arch`, `backend`, `finish_reason`, `response_kind`, `usage`, `timing`, etc.)
 /// MUST NEVER be swept as extra assistant messages (Codex review #2).
-fn answers(result: Option<&Value>) -> Vec<(String, String)> {
+pub(crate) fn answers(result: Option<&Value>) -> Vec<(String, String)> {
     let Some(obj) = result.and_then(Value::as_object) else {
         return Vec::new();
     };
@@ -669,7 +669,7 @@ fn answers(result: Option<&Value>) -> Vec<(String, String)> {
     said
 }
 
-enum DeltaSlice<'a> {
+pub(crate) enum DeltaSlice<'a> {
     Advance(&'a str),
     Discard,
     Gap,
@@ -677,11 +677,13 @@ enum DeltaSlice<'a> {
 
 /// Pure offset-alignment rule ensuring a lag catch-up snapshot discards overlapping queued deltas
 /// and forwards only strictly unemitted UTF-8 suffix bytes (`LLM-REVIEW.md` P4.2).
-fn slice_unemitted_delta(said_bytes: usize, delta: &str, byte_offset: Option<u64>) -> DeltaSlice<'_> {
+pub(crate) fn slice_unemitted_delta(said_bytes: usize, delta: &str, byte_offset: Option<u64>) -> DeltaSlice<'_> {
     let Some(off) = byte_offset else {
         return DeltaSlice::Advance(delta);
     };
-    let off = off as usize;
+    let Ok(off) = usize::try_from(off) else {
+        return DeltaSlice::Gap;
+    };
     let end = off.saturating_add(delta.len());
     if end <= said_bytes {
         return DeltaSlice::Discard;

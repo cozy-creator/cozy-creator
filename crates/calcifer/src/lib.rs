@@ -1601,15 +1601,67 @@ impl Calcifer {
             .clone()
             .map(|progress| Event::Progress { progress });
         // Its words so far, whole, from where a follower opening now begins (xs-209).
-        let words = live.text.iter().map(|((output, index), text)| Event::OutputTextDelta {
-            output_index: index.saturating_sub(1),
-            item_id: if *index == 0 { output.clone() } else { format!("{output}/{index}") },
-            delta: text.clone(),
-            part_index: Some(0),
-            sequence: Some(0),
-            byte_offset: Some(0),
-        });
+        let words = live
+            .text
+            .iter()
+            .filter(|(_, text)| !text.is_empty())
+            .map(|((output, index), text)| Event::OutputTextDelta {
+                output_index: index.saturating_sub(1),
+                item_id: if *index == 0 { output.clone() } else { format!("{output}/{index}") },
+                delta: text.clone(),
+                part_index: Some(0),
+                sequence: Some(0),
+                byte_offset: Some(0),
+            });
         waiting.into_iter().chain(progress).chain(words).collect()
+    }
+
+    /// Current committed live text snapshot events for `id` (without waiting/progress).
+    pub(crate) fn live_text(&self, id: &RunId) -> Vec<Event> {
+        let live = lock(&self.live);
+        let Some(live) = live.get(id) else {
+            return vec![];
+        };
+        live.text
+            .iter()
+            .filter(|(_, text)| !text.is_empty())
+            .map(|((output, index), text)| Event::OutputTextDelta {
+                output_index: index.saturating_sub(1),
+                item_id: if *index == 0 { output.clone() } else { format!("{output}/{index}") },
+                delta: text.clone(),
+                part_index: Some(0),
+                sequence: Some(0),
+                byte_offset: Some(0),
+            })
+            .collect()
+    }
+
+    /// Current committed live text for a specific `(item_id, output_index)` of `id`.
+    pub(crate) fn live_text_for(&self, id: &RunId, item_id: &str, output_index: u32) -> Option<String> {
+        let live = lock(&self.live);
+        let live = live.get(id)?;
+        live.text.iter().find_map(|((output, index), text)| {
+            let matches_idx = index.saturating_sub(1) == output_index;
+            let matches_item = match *index {
+                0 => item_id == output.as_str(),
+                n => item_id
+                    .strip_prefix(output.as_str())
+                    .and_then(|rest| rest.strip_prefix('/'))
+                    .and_then(|num| num.parse::<u32>().ok())
+                    == Some(n),
+            };
+            (matches_idx && matches_item).then(|| text.clone())
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_words_for_test(&self, id: &RunId, key: (String, u32), heard: &str, output_index: u32) {
+        self.words(id, key, heard, output_index);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_live_for_test(&self, id: &RunId) {
+        lock(&self.live).remove(id);
     }
 
     /// Records or updates a machine and wakes the runs waiting on it.

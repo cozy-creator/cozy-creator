@@ -1038,6 +1038,7 @@ pub(crate) async fn events(
         id: row.id,
         pending,
         last: starting_after,
+        emitted_text_bytes: HashMap::new(),
         ended: row.state == RunState::Settled,
         tail,
         stop: api.stop.subscribe(),
@@ -1045,6 +1046,12 @@ pub(crate) async fn events(
     };
     let stream = futures_util::stream::unfold(follow, Follow::next);
     Ok(Sse::new(stream.boxed()).keep_alive(KeepAlive::default()))
+}
+
+enum TextDeltaAction {
+    Discard,
+    Advance { skip: usize },
+    Gap,
 }
 
 /// One SSE subscriber's place in its run's stream.
@@ -1061,6 +1068,9 @@ struct Follow {
     pending: VecDeque<Event>,
     /// The highest sequence number sent; a durable event at or below it is already known.
     last: u64,
+    /// Committed UTF-8 byte length already emitted for each streamed text output, keyed by
+    /// `(output_index, part_index, item_id)`.
+    emitted_text_bytes: HashMap<(u32, u32, String), usize>,
     /// The run has ended (its terminal event was sent, or it had ended when the stream opened).
     ended: bool,
     tail: broadcast::Receiver<(RunId, Event)>,
@@ -1070,26 +1080,169 @@ struct Follow {
 
 impl Follow {
     fn store(&self)->crate::store::Result<crate::store::RunStore<'_>> {match &self.owner {Some(owner)=>owner.store().map(crate::store::RunStore::Project),None=>Ok(crate::store::RunStore::Maintenance(self.calcifer.maintenance_store()))}}
-    async fn next(mut self) -> Option<(Result<sse::Event, Infallible>, Self)> {
+
+    /// Deduplicates and trims streamed `output_text.delta` frames by
+    /// `(output_index, part_index, item_id, byte_offset)` so snapshot/broadcast handoff and lag
+    /// catch-up emit exact contiguous UTF-8 byte offsets with zero duplicated bytes.
+    fn prepare_text_delta(&mut self, event: Event) -> Option<Event> {
+        let Event::OutputTextDelta {
+            output_index,
+            item_id,
+            mut delta,
+            part_index,
+            sequence,
+            mut byte_offset,
+        } = event
+        else {
+            return Some(event);
+        };
+        if delta.is_empty() {
+            return None;
+        }
+        let key = (output_index, part_index.unwrap_or(0), item_id.clone());
+        let said = self.emitted_text_bytes.get(&key).copied().unwrap_or(0);
+        let action = match crate::responses::slice_unemitted_delta(said, &delta, byte_offset) {
+            crate::responses::DeltaSlice::Discard => TextDeltaAction::Discard,
+            crate::responses::DeltaSlice::Advance(slice) => TextDeltaAction::Advance {
+                skip: delta.len() - slice.len(),
+            },
+            crate::responses::DeltaSlice::Gap => TextDeltaAction::Gap,
+        };
+        match action {
+            TextDeltaAction::Discard => None,
+            TextDeltaAction::Advance { skip } => {
+                if skip > 0 {
+                    delta.drain(..skip);
+                    byte_offset = Some(said as u64);
+                }
+                if delta.is_empty() {
+                    return None;
+                }
+                self.emitted_text_bytes
+                    .insert(key, said.saturating_add(delta.len()));
+                Some(Event::OutputTextDelta {
+                    output_index,
+                    item_id,
+                    delta,
+                    part_index,
+                    sequence,
+                    byte_offset,
+                })
+            }
+            TextDeltaAction::Gap => {
+                if let Some(snap) = self.calcifer.live_text_for(&self.id, &item_id, output_index)
+                    && snap.len() > said
+                    && snap.is_char_boundary(said)
+                {
+                    let bridge = Event::OutputTextDelta {
+                        output_index,
+                        item_id: item_id.clone(),
+                        delta: snap[said..].to_owned(),
+                        part_index,
+                        sequence: Some(0),
+                        byte_offset: Some(said as u64),
+                    };
+                    self.emitted_text_bytes.insert(key, snap.len());
+                    self.pending.push_front(Event::OutputTextDelta {
+                        output_index,
+                        item_id,
+                        delta,
+                        part_index,
+                        sequence,
+                        byte_offset,
+                    });
+                    return Some(bridge);
+                }
+                let end = byte_offset
+                    .and_then(|off| usize::try_from(off).ok())
+                    .map_or(said, |off| off.saturating_add(delta.len()))
+                    .max(said);
+                self.emitted_text_bytes.insert(key, end);
+                Some(Event::OutputTextDelta {
+                    output_index,
+                    item_id,
+                    delta,
+                    part_index,
+                    sequence,
+                    byte_offset,
+                })
+            }
+        }
+    }
+
+    /// Recovers missed durable events and live streamed text after `RecvError::Lagged` without
+    /// losing or duplicating `output_text.delta` bytes.
+    fn recover_after_lag(&mut self) -> crate::store::Result<()> {
+        let mut events = self.store()?.events_after(self.id.as_str(), self.last)?;
+        for event in &mut events {
+            if let Event::Created { run, .. }
+                | Event::Queued { run, .. }
+                | Event::InProgress { run, .. } = event
+            {
+                self.calcifer.live_gpu(run);
+            }
+        }
+        let terminal_pos = events.iter().position(Event::is_terminal);
+        match terminal_pos {
+            None => {
+                self.pending.extend(events);
+                self.pending.extend(self.calcifer.live(&self.id));
+            }
+            Some(pos) => {
+                let tail_events = events.split_off(pos);
+                self.pending.extend(events);
+                let live_text = self.calcifer.live_text(&self.id);
+                if !live_text.is_empty() {
+                    self.pending.extend(live_text);
+                } else if !self.emitted_text_bytes.is_empty()
+                    && let Some(Event::Completed { run, .. }) = tail_events.first()
+                {
+                    for (item_id, text) in crate::responses::answers(run.result.as_ref()) {
+                        let output_index = item_id
+                            .split_once('/')
+                            .and_then(|(_, n)| n.parse::<u32>().ok())
+                            .map_or(0, |n| n.saturating_sub(1));
+                        if self.emitted_text_bytes.contains_key(&(output_index, 0, item_id.clone())) {
+                            self.pending.push_back(Event::OutputTextDelta {
+                                output_index,
+                                item_id,
+                                delta: text,
+                                part_index: Some(0),
+                                sequence: Some(0),
+                                byte_offset: Some(0),
+                            });
+                        }
+                    }
+                }
+                self.pending.extend(tail_events);
+            }
+        }
+        Ok(())
+    }
+
+    async fn next_event(&mut self) -> Option<(Option<u64>, Event)> {
         loop {
             if self.vault_token.as_ref().is_some_and(|token| !token.load(std::sync::atomic::Ordering::Acquire)) { return None; }
-            if let Some(mut event) = self.pending.pop_front() {
+            if let Some(event) = self.pending.pop_front() {
+                let Some(mut event) = self.prepare_text_delta(event) else {
+                    continue;
+                };
                 if let (Some((id, name)), Event::Created { run, .. } | Event::Queued { run, .. } | Event::InProgress { run, .. }
                     | Event::Completed { run, .. } | Event::Failed { run, .. } | Event::Canceled { run, .. }) = (&self.named, &mut event)
                 {
                     (run.project_id, run.project) = (Some(id.clone()), Some(name.clone()));
                 }
                 self.ended |= event.is_terminal();
-                let mut sent = sse::Event::default();
-                if let Some(sequence) = event.sequence_number() {
+                let id = if let Some(sequence) = event.sequence_number() {
                     if sequence <= self.last {
                         continue;
                     }
                     self.last = sequence;
-                    sent = sent.id(sequence.to_string());
-                }
-                let data = serde_json::to_string(&event).expect("an event serializes");
-                return Some((Ok(sent.data(data)), self));
+                    Some(sequence)
+                } else {
+                    None
+                };
+                return Some((id, event));
             }
             if self.inert { return None; }
             // An ended run's stream waits only for its outputs to land (or a store it cannot read).
@@ -1099,22 +1252,8 @@ impl Follow {
                     return None;
                 }
             }
-            tokio::select! {
-                received = self.tail.recv() => match received {
-                    Ok((id, event)) if id == self.id => self.pending.push_back(event),
-                    Ok(_) => {}
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        let journal=match &self.owner {Some(owner)=>owner.store().map(crate::store::RunStore::Project),None=>Ok(crate::store::RunStore::Maintenance(self.calcifer.maintenance_store()))};
-                        match journal.and_then(|store| store.events_after(self.id.as_str(), self.last)) {
-                            Ok(events) => self.pending.extend(events),
-                            Err(e) => {
-                                warn!(run = %self.id, "the event stream cannot catch up: {e}");
-                                return None;
-                            }
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Closed) => return None,
-                },
+            let received = tokio::select! {
+                received = self.tail.recv() => received,
                 _ = async {
                     match (self.vault_token.as_ref(), self.vault_revoked.as_mut()) {
                         (Some(token), Some(revoked)) => {
@@ -1128,8 +1267,29 @@ impl Follow {
                     }
                 } => return None,
                 _ = self.stop.wait_for(|stop| *stop) => return None,
+            };
+            match received {
+                Ok((id, event)) if id == self.id => self.pending.push_back(event),
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    if let Err(e) = self.recover_after_lag() {
+                        warn!(run = %self.id, "the event stream cannot catch up: {e}");
+                        return None;
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => return None,
             }
         }
+    }
+
+    async fn next(mut self) -> Option<(Result<sse::Event, Infallible>, Self)> {
+        let (id, event) = self.next_event().await?;
+        let mut sent = sse::Event::default();
+        if let Some(sequence) = id {
+            sent = sent.id(sequence.to_string());
+        }
+        let data = serde_json::to_string(&event).expect("an event serializes");
+        Some((Ok(sent.data(data)), self))
     }
 }
 
@@ -1212,5 +1372,208 @@ mod no_store_tests {
         assert_eq!(header_str(&file_res, "cross-origin-resource-policy"), Some("same-origin"));
 
         server.abort();
+    }
+}
+
+#[cfg(test)]
+mod follow_tests {
+    use super::*;
+    use ::api::{
+        calcifer::{Kind as RunKind, MachineKind, MachineState},
+        machine as v1,
+    };
+    use crate::store::{MachineRow, NewRun, Task, Trust};
+
+    fn delta_ev(delta: &str, part_index: u32, sequence: u64, byte_offset: u64) -> Event {
+        Event::OutputTextDelta {
+            output_index: 0,
+            item_id: "text".into(),
+            delta: delta.into(),
+            part_index: Some(part_index),
+            sequence: Some(sequence),
+            byte_offset: Some(byte_offset),
+        }
+    }
+
+    fn accept_test_run(calcifer: &Calcifer, dir: &std::path::Path, byte: u8, key: &str) -> RunId {
+        let store = calcifer.maintenance_store();
+        store.put_machine(&MachineRow {
+            name: "pod-test".into(), kind: MachineKind::Rental, trust: Trust::Own,
+            hub: String::new(), rental_id: None, endpoint: None, key: dir.join("pod.key"),
+            state: MachineState::Ready, served: true, reason: None, tier: None,
+        }).unwrap();
+        let id = RunId::mint([byte; 12]);
+        store.submit(key, key, NewRun {
+            project: None, id: id.clone(), kind: RunKind::Call, target: "qwen3/write".into(),
+            hub: None, machine: None, pinned: false, spec: v1::RunSpec::default(),
+            out_dir: dir.join(key), warnings: vec![], inputs: vec![], wants: None, agreed: None,
+            stays: vec![], batch: String::new(), job: None, task: Task::None,
+        }).unwrap();
+        assert!(store.place(id.as_str(), "pod-test").unwrap());
+        assert!(store.mark_sent(id.as_str(), "pod-test").unwrap());
+        store.accept(id.as_str(), "pod-test", &v1::RunState {
+            id: id.to_string(), number: u64::from(byte), state: "running".into(), ..Default::default()
+        }).unwrap();
+        id
+    }
+
+    fn make_follow(
+        calcifer: Arc<Calcifer>,
+        id: RunId,
+        pending: VecDeque<Event>,
+        tail: broadcast::Receiver<(RunId, Event)>,
+    ) -> (Follow, watch::Sender<bool>) {
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let follow = Follow {
+            owner: None, named: None, inert: false, vault_token: None, vault_revoked: None,
+            _following: None, id, pending, last: 0, emitted_text_bytes: HashMap::new(),
+            ended: false, tail, stop: stop_rx, calcifer,
+        };
+        (follow, stop_tx)
+    }
+
+    fn assert_contiguous(deltas: &[(u64, String)], expected: &str) {
+        let mut expected_off = 0u64;
+        let mut reconstructed = String::new();
+        for (off, chunk) in deltas {
+            assert_eq!(*off, expected_off, "non-contiguous byte_offset in {deltas:?}");
+            expected_off += chunk.len() as u64;
+            reconstructed.push_str(chunk);
+        }
+        assert_eq!(reconstructed, expected);
+    }
+
+    #[tokio::test]
+    async fn follow_reconnect_dedups_snapshot_broadcast_overlap_and_preserves_utf8_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        let calcifer = Calcifer::open(dir.path()).unwrap();
+        let id = accept_test_run(&calcifer, dir.path(), 1, "k-overlap");
+
+        // Pre-reconnect committed text: 348 ASCII bytes + 4-byte emoji = 352 bytes.
+        let mut text = format!("{}🌍", "a".repeat(348));
+        assert_eq!(text.len(), 352);
+        calcifer.push_words_for_test(&id, ("text".into(), 0), &text, 0);
+
+        // Exact `events()` race window: subscribe to broadcast FIRST, commit 3-byte delta "###"
+        // into both `live.text` (355 bytes) and `tail` ([off=352, len=3]), then snapshot `live()`.
+        let tail = calcifer.subscribe();
+        text.push_str("###");
+        assert_eq!(text.len(), 355);
+        calcifer.push_words_for_test(&id, ("text".into(), 0), &text, 0);
+
+        let pending = VecDeque::from(calcifer.live(&id));
+        let (mut follow, stop_tx) = make_follow(calcifer.clone(), id.clone(), pending, tail);
+
+        // Fresh multi-byte UTF-8 emoji delta right after snapshot boundary (`off=355..359`).
+        text.push('🚀');
+        assert_eq!(text.len(), 359);
+        calcifer.push_words_for_test(&id, ("text".into(), 0), &text, 0);
+
+        let mut deltas = Vec::new();
+        while deltas.len() < 2 {
+            let (_, ev) = follow.next_event().await.expect("expected event");
+            if let Event::OutputTextDelta { delta, byte_offset, .. } = ev {
+                deltas.push((byte_offset.expect("byte_offset"), delta));
+            }
+        }
+        assert_eq!(deltas[0].0, 0);
+        assert_eq!(deltas[0].1.len(), 355);
+        assert!(deltas[0].1.ends_with("🌍###"));
+        assert_eq!(deltas[1], (355, "🚀".to_owned()));
+
+        // Partial emoji overlap (`off=355, "🚀🎉!"` -> trims to `off=359, "🎉!"`),
+        // misaligned mid-emoji offset (`off=357`, `skip=7` inside `🎉` -> safely discarded),
+        // independent `part_index=1` stream, and final contiguous tail (`off=364, " ok"`).
+        follow.pending.push_back(delta_ev("🚀🎉!", 0, 90, 355));
+        follow.pending.push_back(delta_ev("🚀🎉!", 0, 91, 357));
+        follow.pending.push_back(delta_ev("part-1", 1, 1, 0));
+        follow.pending.push_back(delta_ev(" ok", 0, 92, 364));
+
+        let mut part1_deltas = Vec::new();
+        while deltas.len() < 4 {
+            let (_, ev) = follow.next_event().await.expect("expected event");
+            if let Event::OutputTextDelta { delta, part_index, byte_offset, .. } = ev {
+                let pair = (byte_offset.expect("byte_offset"), delta);
+                if part_index == Some(1) { part1_deltas.push(pair); } else { deltas.push(pair); }
+            }
+        }
+        let _ = stop_tx.send(true);
+
+        assert_contiguous(&deltas, &format!("{}🌍###🚀🎉! ok", "a".repeat(348)));
+        assert_eq!(part1_deltas, vec![(0, "part-1".to_owned())]);
+    }
+
+    #[tokio::test]
+    async fn follow_recovers_streamed_text_across_broadcast_lag_and_completion_without_loss_or_duplication() {
+        let dir = tempfile::tempdir().unwrap();
+        let calcifer = Calcifer::open(dir.path()).unwrap();
+        let id = accept_test_run(&calcifer, dir.path(), 2, "k-lag");
+
+        let (tx, tail) = broadcast::channel::<(RunId, Event)>(4);
+        let (mut follow, _stop_tx) = make_follow(calcifer.clone(), id.clone(), VecDeque::new(), tail);
+
+        // Initial emitted prefix: "Hello 🌍" (10 bytes: 6 + 4).
+        let mut live_text = "Hello 🌍".to_owned();
+        calcifer.push_words_for_test(&id, ("text".into(), 0), &live_text, 0);
+        tx.send((id.clone(), delta_ev(&live_text, 0, 0, 0))).unwrap();
+
+        let mut deltas = Vec::new();
+        let (_, first) = follow.next_event().await.expect("first delta");
+        let Event::OutputTextDelta { delta, byte_offset, .. } = first else {
+            panic!("expected OutputTextDelta, got {first:?}");
+        };
+        deltas.push((byte_offset.expect("byte_offset"), delta));
+
+        // Overflow power-of-two capacity-4 channel with 5 deltas: #1 (" world", 10..16) is dropped
+        // (Lagged(1)), #2..#4 ("! ", "🎉", "✨", 16..25) stay buffered and overlap `live()`, while
+        // #5 (" ok", 25..28) arrives fresh past `live()` (which holds 25 bytes).
+        for (seq, chunk) in [(1u64, " world"), (2, "! "), (3, "🎉"), (4, "✨")] {
+            let off = live_text.len() as u64;
+            live_text.push_str(chunk);
+            calcifer.push_words_for_test(&id, ("text".into(), 0), &live_text, 0);
+            tx.send((id.clone(), delta_ev(chunk, 0, seq, off))).unwrap();
+        }
+        assert_eq!(live_text.len(), 25);
+        tx.send((id.clone(), delta_ev(" ok", 0, 5, 25))).unwrap();
+
+        // Lag recovery emits `[10..25] " world! 🎉✨"`, discards overlapping #2..#4, then emits
+        // fresh `#5` at `[25..28] " ok"`.
+        while deltas.len() < 3 {
+            let (_, ev) = follow.next_event().await.expect("lag-recovered event");
+            if let Event::OutputTextDelta { delta, byte_offset, .. } = ev {
+                deltas.push((byte_offset.expect("byte_offset"), delta));
+            }
+        }
+        assert_eq!(deltas[1], (10, " world! 🎉✨".to_owned()));
+        assert_eq!(deltas[2], (25, " ok".to_owned()));
+
+        // Second lag across completion AFTER the driver clears `live`: recovers final suffix
+        // " done!" (`[28..34]`) from settled `run.result` BEFORE emitting `Completed`.
+        live_text.push_str(" ok done!");
+        calcifer.clear_live_for_test(&id);
+        let outcome = v1::Outcome {
+            status: "succeeded".into(),
+            result: Some(v1::Json::parse(&serde_json::json!({"text": live_text}).to_string()).unwrap()),
+            ..Default::default()
+        };
+        let settled = calcifer.maintenance_store().settle(id.as_str(), &outcome, 10).unwrap();
+        assert!(settled.iter().any(Event::is_terminal));
+        for seq in 10u64..15 {
+            let _ = tx.send((id.clone(), delta_ev("ignored", 0, seq, 0)));
+        }
+
+        let mut saw_completed = false;
+        while let Some((_, ev)) = follow.next_event().await {
+            match ev {
+                Event::OutputTextDelta { delta, byte_offset, .. } => {
+                    assert!(!saw_completed, "text delta must arrive before Completed");
+                    deltas.push((byte_offset.expect("byte_offset"), delta));
+                }
+                Event::Completed { .. } => saw_completed = true,
+                _ => {}
+            }
+        }
+        assert!(saw_completed, "expected Completed terminal event");
+        assert_contiguous(&deltas, "Hello 🌍 world! 🎉✨ ok done!");
     }
 }

@@ -335,6 +335,7 @@ pub enum ImageFormat {
     Png,
     #[default]
     Webp,
+    Jpeg,
 }
 
 impl ImageFormat {
@@ -342,8 +343,9 @@ impl ImageFormat {
         match raw.trim().to_ascii_lowercase().as_str() {
             "" | "webp" | "image/webp" => Ok(Self::Webp),
             "png" | "image/png" => Ok(Self::Png),
+            "jpg" | "jpeg" | "image/jpeg" => Ok(Self::Jpeg),
             other => Err(format!(
-                "unsupported `output_format` {other:?} (expected `webp` or `png`)"
+                "unsupported `output_format` {other:?} (expected `webp`, `png`, or `jpeg`)"
             )),
         }
     }
@@ -352,6 +354,7 @@ impl ImageFormat {
         match self {
             Self::Png => "image/png",
             Self::Webp => "image/webp",
+            Self::Jpeg => "image/jpeg",
         }
     }
 
@@ -359,6 +362,7 @@ impl ImageFormat {
         match self {
             Self::Png => "png",
             Self::Webp => "webp",
+            Self::Jpeg => "jpeg",
         }
     }
 }
@@ -663,6 +667,12 @@ mod tests {
         assert_eq!(ImageFormat::parse("image/webp").unwrap(), ImageFormat::Webp);
         assert_eq!(ImageFormat::parse("png").unwrap(), ImageFormat::Png);
         assert_eq!(ImageFormat::parse("image/png").unwrap(), ImageFormat::Png);
+        assert_eq!(ImageFormat::parse("jpg").unwrap(), ImageFormat::Jpeg);
+        assert_eq!(ImageFormat::parse("jpeg").unwrap(), ImageFormat::Jpeg);
+        assert_eq!(ImageFormat::parse("image/jpeg").unwrap(), ImageFormat::Jpeg);
+        assert_eq!(ImageFormat::Png.media_type(), "image/png");
+        assert_eq!(ImageFormat::Jpeg.media_type(), "image/jpeg");
+        assert_eq!(ImageFormat::Webp.media_type(), "image/webp");
         assert!(ImageFormat::parse("bmp").is_err());
 
         // Inline RGB -> RGBA round-trip.
