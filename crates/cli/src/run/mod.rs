@@ -572,6 +572,7 @@ async fn request(ctx: &Context, args: &RunArgs, target: String, code: Option<Loc
         rewriter: args.rewriter.clone(),
         no_enhance: args.no_enhance,
         verify_plan: args.verify_plan,
+        plain: false,
     })
 }
 

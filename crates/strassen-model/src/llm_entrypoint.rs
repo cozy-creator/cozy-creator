@@ -307,8 +307,8 @@ pub fn placed(files: Vec<PlanPart>, text: &str) -> Vec<PlanPart> {
 
 /// Resolve the effective `(system_prompt, conversation)` for one request item.
 ///
-/// When `system` is empty, applies an optional checkpoint-bundled [`CheckpointTurnFormatter`] on
-/// single-turn prompts without pre-interleaved text before files (placing attached files at any
+/// When `system` is empty, applies an optional checkpoint-bundled [`CheckpointTurnFormatter`] to the
+/// first question, read again as it was as the conversation goes on, if it has no text before files (placing attached files at any
 /// [`MEDIA_MARKER`] emitted by the formatter), or falls back to `default_system`.
 pub fn opened<'a>(
     system: &'a str,
@@ -321,7 +321,14 @@ pub fn opened<'a>(
         return Ok((system.into(), conversation.into()));
     }
     if let Some(formatter) = prompt_formatter
-        && let [PlanMessage { parts, .. }] = conversation
+        && let [
+            PlanMessage {
+                role: PlanRole::User,
+                parts,
+                ..
+            },
+            rest @ ..,
+        ] = conversation
         && let Some((PlanPart::Text { text }, files)) = parts.split_last()
         && !files.iter().any(|p| matches!(p, PlanPart::Text { .. }))
     {
@@ -330,7 +337,8 @@ pub fn opened<'a>(
             .map(size)
             .collect::<strassen::prelude::Result<Vec<_>>>()?;
         let (sys, user) = formatter.format_turn(text, &sizes);
-        let asked = user_message(placed(files.to_vec(), &user));
+        let mut asked = user_message(placed(files.to_vec(), &user));
+        asked.extend_from_slice(rest);
         return Ok((sys.into(), asked.into()));
     }
     Ok((default_system.unwrap_or("").into(), conversation.into()))
@@ -366,6 +374,26 @@ impl<'a> Said<'a> {
                 })
                 .collect(),
         )
+    }
+}
+
+/// `form`, what an answer is held to, after the last question, and after each earlier one answered in
+/// JSON (a stopped one's is cut), as that was asked with it: said again otherwise, the model would read
+/// the conversation anew from there.
+fn held_to<'a>(said: &mut [Said<'a>], form: &'a str) {
+    for at in 0..said.len() {
+        let asked = match said.get(at + 1) {
+            None => true,
+            Some(Said::Assistant(parts)) => parts.iter().any(|part| {
+                matches!(part, Part::Text(text) if text.trim_start().starts_with(['{', '[']))
+            }),
+            Some(Said::User(_)) => false,
+        };
+        if let Said::User(parts) = &mut said[at]
+            && asked
+        {
+            parts.push(UserPart::Text(form));
+        }
     }
 }
 
@@ -471,7 +499,7 @@ pub async fn run_llm_plan(
     };
 
     // Generation keeps to the schema either way, but a model that hasn't read it can't know what its
-    // fields are for. It goes last, so the conversation before it stays reusable.
+    // fields are for.
     let form = plan
         .schema
         .as_ref()
@@ -515,8 +543,8 @@ pub async fn run_llm_plan(
             .zip(&files)
             .map(|(m, files)| Said::of(m, files))
             .collect();
-        if let (Some(form), Some(Said::User(parts))) = (&form, said.last_mut()) {
-            parts.push(UserPart::Text(form));
+        if let Some(form) = &form {
+            held_to(&mut said, form);
         }
         let mut turns: Vec<Turn<'_>> = Vec::with_capacity(said.len() + 1);
         if !system.is_empty() {
@@ -728,8 +756,8 @@ impl<'a> LlmStaging<'a> {
         }
     }
 
-    /// Register a borrowed [`StagedMedia`] (already resolved in-place by `TypedEntrypointPackage`
-    /// when `is_staged == true`, or resolved on demand if `staged` is supplied directly).
+    /// Register a borrowed [`StagedMedia`]: a typed field's, which `TypedEntrypointPackage` resolved in
+    /// place when `is_staged == true`, or one resolved here (a prompt inside `messages`).
     fn register_borrowed(
         &mut self,
         media: &StagedMedia,
@@ -737,7 +765,7 @@ impl<'a> LlmStaging<'a> {
         expected_kind: Option<MediaKind>,
     ) -> Planned<PlanPart> {
         let artifact_id = format!("llm:{field}");
-        if media.is_resolved() || self.is_staged {
+        if media.is_resolved() || (self.is_staged && self.staged.is_none()) {
             return self.record_resolved(media, field, artifact_id);
         }
         if let Some(staged) = self.staged {
@@ -831,16 +859,17 @@ fn question(mut parts: Vec<PlanPart>, text: &str, field: &str) -> Planned<Vec<Pl
 
 fn prompt_input_parts(
     prompt: &PromptInput,
+    name: &str,
     staging: &mut LlmStaging<'_>,
 ) -> Planned<Vec<PlanPart>> {
     let mut parts = Vec::new();
     let mut mentioned = Vec::new();
     for (i, reference) in prompt.references.iter().enumerate() {
-        let field = format!("prompt.references[{i}]");
+        let field = format!("{name}.references[{i}]");
         let file = staging.register_borrowed(&reference.media, &field, None)?;
-        let name = format!("<{}>", reference.name);
-        match prompt.text.find(&name) {
-            Some(at) => mentioned.push((at, name.len(), file)),
+        let mention = format!("<{}>", reference.name);
+        match prompt.text.find(&mention) {
+            Some(at) => mentioned.push((at, mention.len(), file)),
             None => parts.push(file),
         }
     }
@@ -866,9 +895,11 @@ fn prompt_input_parts(
         push_text(&mut parts, rest);
         return Ok(parts);
     }
-    question(parts, rest, "prompt")
+    question(parts, rest, name)
 }
 
+/// The system turns of `messages`, and the conversation they open. A `user` turn whose `text` is a
+/// prompt reads as that prompt did, so what the model kept of it is still what it was asked.
 fn parse_conversation_messages(
     messages: &[Value],
     staging: &mut LlmStaging<'_>,
@@ -889,8 +920,13 @@ fn parse_conversation_messages(
                 .to_owned()
         };
         let mut parts = staging.files_of(message, &format!("messages.{at}"))?;
-        let has_files = !parts.is_empty();
-        let text = words("text");
+        let field = format!("messages.{at}.text");
+        let said_text = message.get("text").filter(|text| !text.is_null());
+        let prompt = said_text.map_or_else(
+            || Ok(PromptInput::from_text("")),
+            |text| PromptInput::from_wire_value(&field, text.clone()),
+        )?;
+        let has_files = !parts.is_empty() || !prompt.references.is_empty();
         let role = match message.get("role").and_then(Value::as_str).unwrap_or("") {
             "user" => PlanRole::User,
             role @ ("system" | "assistant") if has_files => {
@@ -901,7 +937,7 @@ fn parse_conversation_messages(
             }
             "assistant" => PlanRole::Assistant,
             "system" => {
-                system.push(text);
+                system.push(prompt.text);
                 continue;
             }
             other => {
@@ -911,22 +947,30 @@ fn parse_conversation_messages(
                 ));
             }
         };
-        if role == PlanRole::User && !has_files && text.trim().is_empty() {
+        if role == PlanRole::User && !has_files && prompt.text.trim().is_empty() {
             return Err(invalid(at, "says nothing: give it `text` or a file"));
         }
-        parts.push(PlanPart::Text { text });
+        if prompt.references.is_empty() {
+            parts.push(PlanPart::Text { text: prompt.text });
+        } else {
+            parts.extend(prompt_input_parts(&prompt, &field, staging)?);
+        }
         said.push(PlanMessage {
             role,
             thinking: words("thinking"),
             parts,
         });
     }
-    if said.last().is_none_or(|last| last.role != PlanRole::User) {
-        return Err(ModelError::InvalidInput(
-            "`messages` must end with a `user` turn".into(),
-        ));
-    }
     Ok((system, said))
+}
+
+/// `system` and then the system turns of a conversation, as the one system turn a model reads.
+fn whole_system(system: String, said: Vec<String>) -> String {
+    std::iter::once(system)
+        .chain(said)
+        .filter(|s| !s.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -947,11 +991,15 @@ fn build_conversations(
     }
     if !messages.is_empty() {
         let (said, conversation) = parse_conversation_messages(messages, staging)?;
-        *system = std::iter::once(std::mem::take(system))
-            .chain(said)
-            .filter(|s| !s.trim().is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n");
+        if conversation
+            .last()
+            .is_none_or(|last| last.role != PlanRole::User)
+        {
+            return Err(ModelError::InvalidInput(
+                "`messages` must end with a `user` turn".into(),
+            ));
+        }
+        *system = whole_system(std::mem::take(system), said);
         return Ok(vec![conversation]);
     }
     if !prompts.is_empty() {
@@ -1010,10 +1058,11 @@ pub struct LlmAskRequest<'a> {
     pub batch_output: bool,
 }
 
-/// Borrowed view of a `PromptInput`-based single-turn LLM input struct (`write`, single-output
-/// `caption`).
+/// Borrowed view of a `PromptInput`-based LLM input struct (`write`, single-output `caption`): one
+/// question, after the conversation in `messages`.
 pub struct LlmPromptTurnRequest<'a> {
     pub prompt: &'a PromptInput,
+    pub messages: &'a [Value],
     pub system: &'a str,
     pub thinking: bool,
     pub reasoning_effort: Option<&'a str>,
@@ -1023,6 +1072,7 @@ pub struct LlmPromptTurnRequest<'a> {
     pub top_k: Option<i64>,
     pub seed: Option<u64>,
     pub presence_penalty: Option<f64>,
+    pub schema: Option<&'a Value>,
     pub draft_policy: Option<&'a str>,
 }
 
@@ -1077,10 +1127,15 @@ pub fn build_llm_prompt_turn_plan(
     Vec<StagedVideoRegistration>,
 )> {
     let mut staging = LlmStaging::new(staged, is_staged, VideoSamplingParams::default());
-    let parts = prompt_input_parts(req.prompt, &mut staging)?;
+    let (said, mut turns) = parse_conversation_messages(req.messages, &mut staging)?;
+    turns.extend(user_message(prompt_input_parts(
+        req.prompt,
+        "prompt",
+        &mut staging,
+    )?));
     let plan = LlmResolvedPlan {
-        system: req.system.to_owned(),
-        conversations: vec![user_message(parts)],
+        system: whole_system(req.system.to_owned(), said),
+        conversations: vec![turns],
         batch_output: false,
         thinking: req.thinking,
         reasoning_effort: req.reasoning_effort.map(str::to_owned),
@@ -1091,7 +1146,7 @@ pub fn build_llm_prompt_turn_plan(
         presence_penalty: req.presence_penalty.map(|v| v as f32),
         seed: req.seed.unwrap_or(0),
         stop: Vec::new(),
-        schema: None,
+        schema: req.schema.cloned(),
         draft_policy: parse_draft_policy(req.draft_policy)?,
     };
     Ok((plan, staging.images, staging.videos))
@@ -1327,6 +1382,8 @@ mod tests {
     fn test_write_req(i: &TestWriteInput) -> LlmPromptTurnRequest<'_> {
         LlmPromptTurnRequest {
             prompt: &i.prompt,
+            messages: &[],
+            schema: None,
             system: &i.system,
             thinking: i.thinking,
             reasoning_effort: None,
@@ -1554,6 +1611,22 @@ mod tests {
             vec![txt("Refs(1) "), img("img0"), txt(" :: red barn")]
         );
 
+        // Going on, its first question is read as it was asked.
+        let mut going_on = conv.clone();
+        going_on.push(PlanMessage {
+            role: PlanRole::Assistant,
+            thinking: String::new(),
+            parts: vec![txt("A barn.")],
+        });
+        going_on.extend(user_message(vec![txt("make it night")]));
+        let (sys, read) = opened("", None, Some(&MockFormatter), &going_on, |_| {
+            Ok((1024, 576))
+        })
+        .unwrap();
+        assert_eq!(sys, "Mock System");
+        assert_eq!(read[0], asked[0]);
+        assert_eq!(read[1..], going_on[1..]);
+
         // Explicit system overrides both checkpoint formatter and default_system_prompt.
         let (sys2, asked2) = opened(
             "Caller System",
@@ -1569,6 +1642,30 @@ mod tests {
         // Without formatter, empty system inherits default_system_prompt.
         let (sys3, _) = opened("", Some("Fallback"), None, &conv, |_| Ok((0, 0))).unwrap();
         assert_eq!(sys3, "Fallback");
+    }
+
+    /// A question answered in JSON is said again as it was asked, its schema with it.
+    #[test]
+    fn a_schema_goes_with_each_question_asked_with_it() {
+        let user = |text| Said::User(vec![UserPart::Text(text)]);
+        let answer = |text: &str| Said::Assistant(vec![Part::Text(text.to_owned())]);
+        let mut said = [
+            user("Hi"),
+            answer("Hello."),
+            user("One fox"),
+            answer("{\"foxes\": 1}"),
+            user("Another"),
+            answer("{\"fox"),
+            user("Again"),
+        ];
+        held_to(&mut said, "FORM");
+        let asked: Vec<usize> = (said.iter())
+            .filter_map(|said| match said {
+                Said::User(parts) => Some(parts.len()),
+                Said::Assistant(_) => None,
+            })
+            .collect();
+        assert_eq!(asked, [1, 2, 2, 2]);
     }
 
     #[test]

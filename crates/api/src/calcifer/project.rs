@@ -255,6 +255,24 @@ pub struct TakeNow {
     pub queued: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<u64>,
+    /// A chat's: the question it answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<Question>,
+    /// A chat's: the id of the answer it goes on from. None: it opens a conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+}
+
+/// A chat's question: its words as its box said them, and the files it mentions, by hash, in order.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Question {
+    pub text: String,
+    /// Its text is longer than a read of the project says: this is how it begins, and its version's `fields` hold all of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
 }
 
 /// What a cancel did: the names dropped from the queue, and the runs asked to stop.
@@ -630,6 +648,12 @@ pub struct VersionPrefix {
     /// The take it picked up from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pickup: Option<Pickup>,
+    /// A chat's: the question it answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<Question>,
+    /// A chat's: the id of the answer it goes on from. None: it opens a conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
     /// The machine keeping its latents, when one does: the box warns before a pickup if that machine is gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latents: Option<String>,
@@ -1174,9 +1198,12 @@ pub struct Runs {
     /// The new version is approved when it lands; only with `n` 1.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub approve: bool,
-    /// Pick up from here: one box's new take goes on from this take's frame.
+    /// Pick up from here: one box's new take goes on from this take's frame, or a chat's from this answer (its frame is nothing).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pickup: Option<Pickup>,
+    /// What one chat box is asked, in place of the words its prompt field holds: the field is only its composer, and isn't written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
     /// Explicit per-take seeds (`cozy render --seed A,B,C`), overriding any seed saved on the node.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seeds: Vec<u64>,

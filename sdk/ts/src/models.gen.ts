@@ -1119,7 +1119,7 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     package: "qwen3",
     function: "write",
     title: "Qwen3",
-    summary: "Words on a canvas: what the prompt asks, about the pictures and videos it mentions.",
+    summary: "A chat on a canvas: the answer to what the prompt says, about the pictures and videos it mentions, after what was said before.",
     runtime: "native_llm",
     output: "text",
     internal: false,
@@ -1163,7 +1163,7 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     package: "qwen3.5",
     function: "write",
     title: "Qwen3.5",
-    summary: "Words on a canvas: what the prompt asks, about the pictures and videos it mentions.",
+    summary: "A chat on a canvas: the answer to what the prompt says, about the pictures and videos it mentions, after what was said before.",
     runtime: "native_llm",
     output: "text",
     internal: false,
@@ -1251,7 +1251,7 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     package: "qwen4",
     function: "write",
     title: "Qwen4",
-    summary: "Words on a canvas: what the prompt asks, about the pictures and videos it mentions.",
+    summary: "A chat on a canvas: the answer to what the prompt says, about the pictures and videos it mentions, after what was said before.",
     runtime: "native_llm",
     output: "text",
     internal: false,
@@ -2155,9 +2155,11 @@ export interface Qwen3QuantizeRequest {
   recipe?: string;
 }
 
-/** Request payload for `qwen3/write`: Words on a canvas: what the prompt asks, about the pictures and videos it mentions. */
+/** Request payload for `qwen3/write`: A chat on a canvas: the answer to what the prompt says, about the pictures and videos it mentions, after what was said before. */
 export interface Qwen3WriteRequest {
   prompt?: ModelPromptInput;
+  /** What was said before `prompt`, oldest first: each earlier question as its prompt was, and its answer. Send it again with each new one. */
+  messages?: Array<{ role: "system" | "user" | "assistant"; text?: ModelPromptInput; thinking?: string }>;
   thinking?: boolean;
   reasoning_effort?: "minimal" | "low" | "medium" | "high" | "xhigh" | null;
   system?: string;
@@ -2167,6 +2169,7 @@ export interface Qwen3WriteRequest {
   top_k?: number | null;
   presence_penalty?: number | null;
   seed?: number | null;
+  schema?: Record<string, JsonValue> | null;
   draft_policy?: string | null;
 }
 
@@ -2226,9 +2229,11 @@ export interface Qwen35QuantizeRequest {
   recipe?: string;
 }
 
-/** Request payload for `qwen3.5/write`: Words on a canvas: what the prompt asks, about the pictures and videos it mentions. */
+/** Request payload for `qwen3.5/write`: A chat on a canvas: the answer to what the prompt says, about the pictures and videos it mentions, after what was said before. */
 export interface Qwen35WriteRequest {
   prompt?: ModelPromptInput;
+  /** What was said before `prompt`, oldest first: each earlier question as its prompt was, and its answer. Send it again with each new one. */
+  messages?: Array<{ role: "system" | "user" | "assistant"; text?: ModelPromptInput; thinking?: string }>;
   thinking?: boolean;
   system?: string;
   max_tokens?: number | null;
@@ -2236,6 +2241,7 @@ export interface Qwen35WriteRequest {
   top_p?: number | null;
   presence_penalty?: number | null;
   seed?: number | null;
+  schema?: Record<string, JsonValue> | null;
   draft_policy?: string | null;
 }
 
@@ -2358,9 +2364,11 @@ export interface Qwen4QuantizeRequest {
   recipe?: string;
 }
 
-/** Request payload for `qwen4/write`: Words on a canvas: what the prompt asks, about the pictures and videos it mentions. */
+/** Request payload for `qwen4/write`: A chat on a canvas: the answer to what the prompt says, about the pictures and videos it mentions, after what was said before. */
 export interface Qwen4WriteRequest {
   prompt?: ModelPromptInput;
+  /** What was said before `prompt`, oldest first: each earlier question as its prompt was, and its answer. Send it again with each new one. */
+  messages?: Array<{ role: "system" | "user" | "assistant"; text?: ModelPromptInput; thinking?: string }>;
   thinking?: boolean;
   system?: string;
   max_tokens?: number | null;
@@ -2368,6 +2376,7 @@ export interface Qwen4WriteRequest {
   top_p?: number | null;
   presence_penalty?: number | null;
   seed?: number | null;
+  schema?: Record<string, JsonValue> | null;
   draft_policy?: string | null;
 }
 

@@ -51,6 +51,7 @@ import {
 import { Field, fit, fitGroup, type Give, GLIDE_MS, pushAside } from "./clear"
 import { type Box, readsOf, warningsOf } from "./graph"
 import { homesFor } from "./homes"
+import { chatField, type Turn, turnsOf } from "./chat"
 import { fieldsOf, fullRows, heldTo, mainText, startingFields } from "./controls"
 import {
   angleOf,
@@ -3070,6 +3071,48 @@ export class CanvasStore {
     if (rec) this.patchUiById(rec.id, { seek: { at, ask: (rec.ui.seek?.ask ?? 0) + 1 } })
   }
 
+  /** The question field of a box that holds a conversation. */
+  chatOf(name: string): BoxField | undefined {
+    return chatField(this.tools.get().get(this.get(name)?.asset?.tool ?? ""))
+  }
+
+  /** Asks chat `name` `words` after `answer`, or, with none, as a conversation of its own. `instead`: the unanswered turn it asks again. */
+  ask(name: string, words: string, answer: Turn | undefined, instead?: Turn) {
+    const rec = this.get(name)
+    if (!rec) return
+    const take = newTakeId()
+    const at = Math.max(0, ...(rec.asset?.prefixes ?? []).map((version) => version.number))
+    const sent = (rec.ui.chat?.sent ?? []).filter((one) => one.take !== instead?.id)
+    this.patchUi(name, { chat: { end: take, sent: [...sent, { take, asked: { text: words }, after: answer?.id, at }] } })
+    const pickup = answer?.number === undefined ? undefined : { take: `<${rec.localName}.${answer.number}>`, out_frame: 0 }
+    this.run(name, { take, pickup, question: words })
+  }
+
+  /** Asks chat `name`'s `turn` again, where it was asked. */
+  askAgain(name: string, turn: Turn, words = turn.asked?.text) {
+    const rec = this.get(name)
+    if (!rec || words === undefined) return
+    this.ask(name, words, turnsOf(rec).find((held) => held.id === turn.after), turn)
+  }
+
+  /** Stops `turn` being answered. What it said stays; with nothing said yet, its question does. */
+  stopAsking(name: string, turn: Turn) {
+    const rec = this.get(name)
+    if (!rec) return
+    if (!rec.ui.chat?.sent?.some((one) => one.take === turn.id) && turn.asked) {
+      const at = Math.max(0, ...(rec.asset?.prefixes ?? []).map((version) => version.number))
+      this.patchUi(name, { chat: { ...rec.ui.chat, sent: [...(rec.ui.chat?.sent ?? []), { take: turn.id, asked: turn.asked, after: turn.after, at }] } })
+    }
+    if (turn.waits) this.patchUi(name, { waiting: undefined, newOpen: undefined })
+    else this.cancelTake(name, { id: turn.id, run: turn.run })
+  }
+
+  /** Keeps why the question `take` asked wasn't sent, with it. */
+  private notAsked(id: NodeId, take: string, failure: ErrorBody) {
+    const chat = this.getById(id)?.ui.chat
+    if (chat) this.patchUiById(id, { chat: { ...chat, sent: chat.sent?.map((one) => (one.take === take ? { ...one, failure } : one)) } })
+  }
+
   run(name: string, also: Also = {}) {
     const rec = this.get(name)
     const asset = rec?.asset
@@ -3077,7 +3120,7 @@ export class CanvasStore {
     const key = rec.localName
     const id = rec.id
     if (!also.take) this.sayLeftOut(key, asset)
-    if (!also.pickup && rec.ui.continuing) also = { ...also, pickup: rec.ui.continuing }
+    if (!also.pickup && rec.ui.continuing && also.question === undefined) also = { ...also, pickup: rec.ui.continuing }
     const wasEditingDraft = Boolean(rec.ui.hereWords) && !watched(rec)
     const submittingDraftId = wasEditingDraft ? this.activeDraftIdOf(key) : null
     const submittingSlotNumber = submittingDraftId ? this.draftTakeById(key, submittingDraftId)?.number : undefined
@@ -3158,25 +3201,28 @@ export class CanvasStore {
                 pickup: also.pickup,
                 takes: [take],
                 ...(also.agreed ? { agreed: also.agreed } : {}),
+                question: also.question,
               },
               write.once,
             )
           : null,
       done: (answer) => {
         settle(answer ? nextProjectOrder() : undefined)
+        if (!answer && also.question !== undefined) this.notAsked(id, take, { kind: "conflict", code: "not_saved", message: "This box's settings couldn't be saved, so the question wasn't sent." })
         this.readAfter([id])
       },
       refused: (error) => {
         settle()
-        this.note(`Couldn't render ${name}`, error)
+        if (also.question === undefined) return this.note(`Couldn't render ${name}`, error)
+        this.notAsked(id, take, error instanceof ApiError ? error.body : { kind: "unavailable", code: "not_sent", message: "Cozy couldn't be reached, so the question wasn't sent." })
       },
     })
   }
 
-  async renderQuote(name: string, on: string): Promise<RunQuote | null> {
+  async renderQuote(name: string, on: string, question?: string): Promise<RunQuote | null> {
     const rec = this.get(name)
     if (!rec || !this.projectId || !(await this.save(rec.localName))) throw new Error(`${name} isn't saved yet`)
-    return this.client.renderQuote(this.projectId, [this.servedName(rec.localName)], on)
+    return this.client.renderQuote(this.projectId, [this.servedName(rec.localName)], on, question)
   }
 
   private seedNotifiedFailures(id: NodeId, asset?: Asset) {
@@ -3208,7 +3254,8 @@ export class CanvasStore {
       if (!rec) return
       this.ports.openHere(rec.localName)
       if (versionNumber !== undefined && rec.asset?.prefixes?.some((held) => held.number === versionNumber)) {
-        this.pickTake(rec.localName, versionNumber)
+        if (this.chatOf(rec.localName)) this.patchUi(rec.localName, { chat: { ...rec.ui.chat, fresh: undefined, end: rec.asset.prefixes.find((held) => held.number === versionNumber)?.id } })
+        else this.pickTake(rec.localName, versionNumber)
       }
     }
     const retryTarget = () => {
@@ -3232,6 +3279,10 @@ export class CanvasStore {
   retry(name: string) {
     const rec = this.get(name)
     if (!rec?.asset) return
+    if (this.chatOf(name)) {
+      const failed = turnsOf(rec).filter((turn) => turn.failure && turn.asked).at(-1)
+      return failed ? this.askAgain(name, failed) : undefined
+    }
     if (!this.ports.machines().length) {
       this.patchUiById(rec.id, { waiting: {} })
       this.note(`No machine is up to render ${name} on: rent one, and it renders there`, undefined, {
@@ -3955,6 +4006,7 @@ export class CanvasStore {
         isRenderAsked(rec) ||
         (rec.run && !settled(rec.run)),
     )
+    const asked = this.chatOf(name) ? turnsOf(rec).filter((turn) => turn.live).at(-1) : undefined
     const priorRun = rec.run && !settled(rec.run) && !rec.run.cancel_requested ? rec.run : undefined
     const optimisticRun = priorRun ? { ...priorRun, cancel_requested: true } : undefined
     if (optimisticRun) this.runs.set(optimisticRun.number, optimisticRun)
@@ -3988,7 +4040,7 @@ export class CanvasStore {
         }
         this.readAfter([id])
         const currentName = this.getById(id)?.localName ?? name
-        this.note(`Canceled ${name}'s render`, undefined, { action: { label: "Undo", run: () => this.run(currentName) } })
+        this.note(`Canceled ${name}'s render`, undefined, { action: { label: "Undo", run: () => (asked ? this.askAgain(currentName, asked) : this.run(currentName)) } })
       },
       refused: (error) => {
         const current = this.getById(id)

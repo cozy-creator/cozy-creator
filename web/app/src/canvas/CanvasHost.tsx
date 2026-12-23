@@ -516,7 +516,8 @@ const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: Can
       const activeTakes = takingOf(view)
       const inFlight = activeTakes.length > 0 || Boolean(view.asset.making?.length)
       const hasRendered = Boolean(view.asset.prefixes?.some((version) => !version.failure) || view.asset.sha256)
-      const words = !hasRendered && !inFlight
+      const chat = Boolean(store.chatOf(name))
+      const words = !hasRendered && !inFlight && !chat
       if (words) {
         store.focusing = name
         store.ensureDraftForLive(name)
@@ -524,7 +525,7 @@ const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: Can
         store.prefetchVersionInputs(name)
       }
       store.patchUi(name, { here: true, hereWords: words || undefined })
-      if (!words && !hasRendered && activeTakes.length > 0) {
+      if (!words && !hasRendered && !chat && activeTakes.length > 0) {
         store.watchTake(name, activeTakes[activeTakes.length - 1].id, false, true)
       }
       if (store.writeOnOpen === name) {
@@ -977,7 +978,7 @@ const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: Can
     (name: string, event: KeyboardEvent) => {
       const view = store.get(name)
       const asset = view?.asset
-      if (!view || !asset || view.ui.hereWords || event.target instanceof HTMLSelectElement || !["ArrowLeft", "ArrowRight", "Enter"].includes(event.key)) return false
+      if (!view || !asset || view.ui.hereWords || store.chatOf(name) || event.target instanceof HTMLSelectElement || !["ArrowLeft", "ArrowRight", "Enter"].includes(event.key)) return false
       // Enter on a focused control presses it (Rename, Render, a menu's item): it never steps or edits a take (cl-1053).
       if (event.key === "Enter" && event.target instanceof Element && event.target.closest("button, a[href], [role=button], [role=menuitem], [role=option], [role=tab]")) return false
       const row = asset.kind === "image" ? [...(asset.prefixes ?? [])] : [...(asset.prefixes ?? [])].reverse()

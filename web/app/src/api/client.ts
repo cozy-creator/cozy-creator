@@ -672,15 +672,15 @@ export class Client {
     names: string[],
     on: string[],
     key: string,
-    also: Pick<Runs, "pickup" | "takes" | "agreed"> = {},
+    also: Pick<Runs, "pickup" | "takes" | "agreed" | "question"> = {},
     once?: AbortSignal,
   ): Promise<Asked> {
     return this.write("POST", `${project(id)}/runs`, { names, on, ...also }, key, { once })
   }
 
   /** What a render of `names` on `new[:sku]` would rent, one rental for all it sends, and its price; `null`: it sends nothing to a machine (cl-1066). */
-  renderQuote(id: string, names: string[], on: string): Promise<RunQuote | null> {
-    return this.write("POST", `${project(id)}/render-quotes`, { names, on: [on] })
+  renderQuote(id: string, names: string[], on: string, question?: string): Promise<RunQuote | null> {
+    return this.write("POST", `${project(id)}/render-quotes`, { names, on: [on], question })
   }
 
   /** The machines the project's runs and renders go to, each to whichever finishes first; none: any. */

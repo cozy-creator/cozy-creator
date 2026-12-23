@@ -2424,11 +2424,24 @@ impl ModelRequest for Qwen3QuantizeRequest {
     const TARGET: &'static str = "qwen3/quantize";
 }
 
-/// Request payload for `qwen3/write`: Words on a canvas: what the prompt asks, about the pictures and videos it mentions.
+/// Structured field payload for `Qwen3WriteMessagesItem`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Qwen3WriteMessagesItem {
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<PromptInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+}
+
+/// Request payload for `qwen3/write`: A chat on a canvas: the answer to what the prompt says, about the pictures and videos it mentions, after what was said before.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Qwen3WriteRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<PromptInput>,
+    /// What was said before `prompt`, oldest first: each earlier question as its prompt was, and its answer. Send it again with each new one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages: Option<Vec<Qwen3WriteMessagesItem>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2447,6 +2460,8 @@ pub struct Qwen3WriteRequest {
     pub presence_penalty: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<BTreeMap<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_policy: Option<String>,
 }
@@ -2600,11 +2615,24 @@ impl ModelRequest for Qwen35QuantizeRequest {
     const TARGET: &'static str = "qwen3.5/quantize";
 }
 
-/// Request payload for `qwen3.5/write`: Words on a canvas: what the prompt asks, about the pictures and videos it mentions.
+/// Structured field payload for `Qwen35WriteMessagesItem`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Qwen35WriteMessagesItem {
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<PromptInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+}
+
+/// Request payload for `qwen3.5/write`: A chat on a canvas: the answer to what the prompt says, about the pictures and videos it mentions, after what was said before.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Qwen35WriteRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<PromptInput>,
+    /// What was said before `prompt`, oldest first: each earlier question as its prompt was, and its answer. Send it again with each new one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages: Option<Vec<Qwen35WriteMessagesItem>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2619,6 +2647,8 @@ pub struct Qwen35WriteRequest {
     pub presence_penalty: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<BTreeMap<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_policy: Option<String>,
 }
@@ -2919,11 +2949,24 @@ impl ModelRequest for Qwen4QuantizeRequest {
     const TARGET: &'static str = "qwen4/quantize";
 }
 
-/// Request payload for `qwen4/write`: Words on a canvas: what the prompt asks, about the pictures and videos it mentions.
+/// Structured field payload for `Qwen4WriteMessagesItem`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Qwen4WriteMessagesItem {
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<PromptInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+}
+
+/// Request payload for `qwen4/write`: A chat on a canvas: the answer to what the prompt says, about the pictures and videos it mentions, after what was said before.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Qwen4WriteRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<PromptInput>,
+    /// What was said before `prompt`, oldest first: each earlier question as its prompt was, and its answer. Send it again with each new one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages: Option<Vec<Qwen4WriteMessagesItem>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2938,6 +2981,8 @@ pub struct Qwen4WriteRequest {
     pub presence_penalty: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<BTreeMap<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_policy: Option<String>,
 }

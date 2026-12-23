@@ -30,6 +30,7 @@ import { CropOverlay } from "./CropOverlay"
 import { computeCropScrims, computeOutpaintStrips, type CropRect, framePixelAspect, framePixels as computeFramePixels, isIdentityCrop, isOutpaintRect, parseEditFrame } from "./cropMath"
 import { buildApplyEditFramePatch, collectFocusReferences } from "./referenceColumn"
 import { computeCenterFitResize, ratioBoundsOf } from "./focusResizeMath"
+import { ChatCard } from "./ChatCard"
 import { CloseInPlace, RenderOnNew, useClosesInPlace } from "./RenderOnNew"
 import { SlowNotice } from "./RenderTime"
 import { canDraftNewTake, orderTakes, shouldShowTakesRail } from "./takeOrder"
@@ -1082,6 +1083,14 @@ const CardBody = memo(function CardBody({ name, width, actionsSlot }: { name: st
       : null
   const footerRoom = cut || cropping ? 0 : fielded ? ((asset?.kind === "image" || asset?.kind === "video") && !asset.timeline ? 320 : 220) : view.ui.slowOpen ? 160 : 0
   const style: CSSProperties & Record<`--${string}`, string | number> = { width: "100%", "--focus-footer-room": `${footerRoom}px` }
+  const chat = here && asset && !placing ? store.chatOf(name) : undefined
+  if (chat) {
+    return (
+      <div className="card focus-card chat-card here" data-asset={view.localName} data-kind={kindOf(view)} onClick={buttonsOnly}>
+        <ChatCard name={name} view={view} field={chat} status={<Status view={view} name={name} />} />
+      </div>
+    )
+  }
   return (
     <div
       className={`card focus-card ${hasRefs ? "has-refs" : ""} ${!hasTakes ? "has-no-takes" : ""} ${view.ui.here && !view.ui.hereWords && view.asset?.pinned && !shownOf(view)?.absent && shownOf(view)?.number === view.asset.approved ? "showing-approved" : ""} ${here ? "here" : ""} ${view.ui.hot ? "hot" : ""} ${cut ? "edits" : ""} ${plays ? "plays" : ""}`}

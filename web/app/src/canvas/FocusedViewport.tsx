@@ -20,7 +20,7 @@ import { useSignal } from "../ui/signal"
 import "./FocusedViewport.css"
 
 /** What's on a focused item rather than its background: full screen, all of it (cl-1080). */
-const OWN = ".focus-viewer[data-full], .media, .failed-take-panel, .tl, .tl-player, .tl-transport, .focus-heading, .focus-warnings, .run-face, .focus-references, .here-side, .here-under, .image-controls, .take-details, .focus-image-zoom, .focus-actions, .focus-crop-bar, .crop-overlay, .crop-toolbar, .segments, button, input, textarea, select, [contenteditable]"
+const OWN = ".focus-viewer[data-full], .media, .failed-take-panel, .tl, .tl-player, .tl-transport, .focus-heading, .focus-warnings, .run-face, .focus-references, .here-side, .here-under, .chat, .image-controls, .take-details, .focus-image-zoom, .focus-actions, .focus-crop-bar, .crop-overlay, .crop-toolbar, .segments, button, input, textarea, select, [contenteditable]"
 const own = (element: Element) => Boolean(element.closest(OWN))
 
 /** A workspace for one item. The Wander camera stays behind it, unchanged. */
@@ -190,7 +190,7 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
         {!writing && !failedTake && version !== undefined && view.asset && !view.asset.timeline && <CompareButton asset={view.asset} number={version} />}
         <div className="focus-heading-actions" ref={setActionsSlot} />
       </header>
-      {view.asset?.rendering == null && !view.asset?.timeline && (onItsWay || arriving !== undefined ? <RunFace view={view} name={name} number={onItsWay ? makingRun(view) : arriving} full above /> : spoke?.name === name && view.asset?.prefixes?.some((held) => held.run === spoke.run && !held.failure) && <RunDone view={view} number={spoke.run} />)}
+      {!store.chatOf(name) && view.asset?.rendering == null && !view.asset?.timeline && (onItsWay || arriving !== undefined ? <RunFace view={view} name={name} number={onItsWay ? makingRun(view) : arriving} full above /> : spoke?.name === name && view.asset?.prefixes?.some((held) => held.run === spoke.run && !held.failure) && <RunDone view={view} number={spoke.run} />)}
       <AnimatePresence initial={false}>
         {view.ui.warned && warnings.length > 0 && (
           <m.div

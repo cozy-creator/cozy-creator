@@ -179,10 +179,10 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// A prepare item's identity: the request it predicts, the same however many boxes or jobs ask it, its access aside. A draft edited is
+/// A prepare item's identity: the request it predicts, the same however many boxes or jobs ask it, its access and priority aside. A draft edited is
 /// another item (cl-1123), so its machine ends what only the old one wanted.
 fn identity(item: &v1::Predicted) -> String {
-    let spec = v1::RunSpec { hub: None, tensorfs: None, providers: None, ..item.spec.clone() };
+    let spec = v1::RunSpec { hub: None, tensorfs: None, providers: None, priority: v1::RequestPriority::default(), ..item.spec.clone() };
     let shape = serde_json::to_value(&spec).unwrap_or_default();
     let digest = Sha256::digest(shape.to_string().as_bytes());
     digest.iter().take(12).map(|byte| format!("{byte:02x}")).collect()

@@ -11,7 +11,7 @@ use super::{
     written::{Boxed, Written},
 };
 
-fn build_test_api(root: &std::path::Path) -> std::sync::Arc<crate::api::Api> {
+pub(super) fn build_test_api(root: &std::path::Path) -> std::sync::Arc<crate::api::Api> {
     let home = platform::paths::Home::under(&root.join("cozy"));
     home.open().unwrap();
     std::fs::create_dir_all(home.calcifer()).unwrap();
@@ -669,6 +669,7 @@ async fn takes_and_queued_renders_keep_what_ran() {
             approve: false,
             words: None,
             target: Default::default(),
+            waited: false,
             verify_plan: false,
         });
     }).unwrap();

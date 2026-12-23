@@ -5,23 +5,26 @@
 //! each as a server-sent event as it comes, else the Response is answered once the run ends. A client that leaves a streamed response
 //! cancels its run. It is one more route under Calcifer's one access rule: a program brings the CLI's bearer as its API key.
 //!
+//! The project is `metadata.project`, the `OpenAI-Project` header (the SDKs' `project`), or that of the response it goes on from.
 //! `model` is the function as `cozy run` names it, `[org/]pkg/fn[@release]`, and `:<checkpoint>` after it sets its model slot
 //! (`qwen3/write`, `qwen3/ask:huihui-ai/huihui-qwen3.5-0.8b-abliterated@0.1.0`). `input` is a string, one user message, or a whole
 //! conversation: messages of `input_text`, `input_image` and `input_video` parts (Cozy's, shaped as `input_image`, with `video_url`), and
 //! earlier answers as the SDKs echo them, `assistant` messages of `output_text` after their `reasoning` items. A picture or video comes as
-//! a `data:` URL or as `file_id`, a file Calcifer holds by its `sha256:<hex>`. No URL is fetched. Nothing is kept between requests: each
-//! sends the conversation again.
-//! A conversation is the function's `messages` (`ask`); a function without them answers one question. Of one question, a function with a
-//! prompt (`write`) reads its words with each file mentioned where it stands (`<image_1>`); one with `prompt`, `images` and `videos`
-//! (`ask`) reads the words, then the files. `instructions` is its `system`, `max_output_tokens` its `max_tokens`; `temperature` and `top_p`
-//! as named, and unset the model's own; `reasoning.effort` `none` turns `thinking` off, any other on at that `reasoning_effort`. Each
-//! request has a fresh `seed`, so asking again answers anew.
+//! a `data:` URL or as `file_id`, a file Calcifer holds by its `sha256:<hex>`. No URL is fetched. A request sends the conversation again, or
+//! goes on from `previous_response_id`: that response's run holds what it was asked and its answer, so nothing else is kept.
+//! A conversation is the function's `messages`; a function without them answers one question. A function with a prompt (`write`) reads the
+//! last question as it, each file where it stands (`<image_1>`), and what came before as its `messages`; one with `prompt`, `images` and
+//! `videos` (`ask`) reads the words, then the files. What a program says is plain words: it mentions no box of the project.
+//! `instructions` is its `system`, `max_output_tokens` its `max_tokens`, `text.format` its `schema`; `temperature` and `top_p` as named,
+//! and unset the model's own; `reasoning.effort` `none` turns `thinking` off, any other on at that `reasoning_effort`. Each request has a
+//! fresh `seed`, so asking again answers anew.
 //! What the model thinks is a `reasoning` item before its message, streamed as `response.reasoning_text.delta`; it's never in the answer.
 use std::{collections::VecDeque, convert::Infallible, sync::Arc};
 
 use axum::{
     body::Bytes,
     extract::{State, rejection::BytesRejection},
+    http::HeaderMap,
     response::{IntoResponse as _, Response, sse::{self, KeepAlive, Sse}},
     Json,
 };
@@ -68,18 +71,40 @@ struct Asked {
     #[serde(default)]
     reasoning: Option<Reasoning>,
     #[serde(default)]
-    metadata: Map<String, Value>,
+    text: Option<Wording>,
     #[serde(default)]
-    stream: bool,
-    /// What it asks that no function here serves: refused where it would change the answer, else let be.
+    metadata: Option<Map<String, Value>>,
     #[serde(default)]
-    tools: Vec<Value>,
+    stream: Option<bool>,
+    /// The response it goes on from.
     #[serde(default)]
     previous_response_id: Option<String>,
+    /// What it asks that no function here serves: refused where it would change the answer, else let be.
+    #[serde(default)]
+    tools: Option<Vec<Value>>,
     #[serde(default)]
     conversation: Option<Value>,
     #[serde(default)]
-    background: bool,
+    background: Option<bool>,
+}
+
+impl Asked {
+    /// The JSON schema its answer must follow. None: plain words.
+    fn schema(&self) -> Option<Value> {
+        let format = self.text.as_ref()?.format.as_ref()?;
+        match format["type"].as_str()? {
+            "json_schema" => Some(format["schema"].clone()),
+            "json_object" => Some(json!({"type": "object"})),
+            _ => None,
+        }
+    }
+}
+
+/// How the answer is written: `text.format`.
+#[derive(Deserialize)]
+struct Wording {
+    #[serde(default)]
+    format: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -162,6 +187,70 @@ struct Turn {
 }
 
 impl Turn {
+    /// The turn a function's own `message` was: `{role, text, images, videos, thinking}`, its text a prompt's `{text, references}` or words.
+    fn of(role: &'static str, message: &Map<String, Value>, text: &str) -> Self {
+        let mut pieces = vec![];
+        for (field, kind) in FILES {
+            let files = message.get(field).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+            pieces.extend(files.map(|file| Piece::File { kind, file: file.to_owned() }));
+        }
+        let said = message.get(text).unwrap_or(&Value::Null);
+        let words = said.as_str().or_else(|| said["text"].as_str()).unwrap_or_default();
+        let mut files: Vec<(usize, usize, Piece)> = vec![];
+        for reference in said["references"].as_array().into_iter().flatten() {
+            let (Some(key), Some(file)) = (reference["key"].as_str(), reference["file"].as_str()) else { continue };
+            let kind = if reference["type"] == "video" { "video" } else { "image" };
+            let mention = format!("<{key}>");
+            let at = words.find(&mention);
+            files.push((at.unwrap_or(0), at.map_or(0, |_| mention.len()), Piece::File { kind, file: file.to_owned() }));
+        }
+        files.sort_by_key(|&(at, ..)| at);
+        let mut from = 0;
+        for (at, len, file) in files {
+            pieces.extend(words.get(from..at).filter(|words| !words.is_empty()).map(|words| Piece::Words(words.to_owned())));
+            pieces.push(file);
+            from = from.max(at + len);
+        }
+        pieces.extend(words.get(from..).filter(|words| !words.is_empty()).map(|words| Piece::Words(words.to_owned())));
+        let thinking = message.get("thinking").and_then(Value::as_str).unwrap_or_default().to_owned();
+        Self { role, thinking, pieces }
+    }
+
+    /// It as a prompt says it: its words, each file mentioned where it stands (`<image_1>`, or the next number its words don't say
+    /// themselves), and the files those mentions name.
+    fn prompt(&self) -> Value {
+        let (mut text, mut references) = (String::new(), vec![]);
+        let (mut images, mut videos) = (0, 0);
+        let typed = |mention: &str| self.pieces.iter().any(|piece| matches!(piece, Piece::Words(words) if words.contains(mention)));
+        for piece in &self.pieces {
+            let words = match piece {
+                Piece::Words(words) => words.clone(),
+                Piece::File { kind, file } => {
+                    let n = if *kind == "image" { &mut images } else { &mut videos };
+                    let key = loop {
+                        *n += 1;
+                        let key = format!("{kind}_{n}");
+                        if !typed(&format!("<{key}>")) {
+                            break key;
+                        }
+                    };
+                    references.push(json!({"key": key, "type": kind, "file": file}));
+                    format!("<{key}>")
+                }
+            };
+            if !text.is_empty() && !text.ends_with(char::is_whitespace) && !words.starts_with(char::is_whitespace) {
+                text.push(' ');
+            }
+            text.push_str(&words);
+        }
+        json!({"text": text, "references": references})
+    }
+
+    /// It as one of the `messages` of a function with a prompt.
+    fn prompted(&self) -> Value {
+        json!({"role": self.role, "text": self.prompt(), "thinking": self.thinking})
+    }
+
     fn words(&self) -> String {
         let words: Vec<&str> = self.pieces.iter().filter_map(|piece| match piece { Piece::Words(words) => Some(words.as_str()), Piece::File { .. } => None }).collect();
         words.join("\n")
@@ -194,30 +283,40 @@ fn invalid(code: &str, message: impl Into<String>) -> Refusal {
     Refusal(Error::new(Kind::Validation, code, message))
 }
 
+/// The header the SDKs name a project in.
+const PROJECT: &str = "openai-project";
+
 /// `POST /v1/openai/responses`.
-pub(crate) async fn create(State(api): State<Arc<Api>>, body: Result<Bytes, BytesRejection>) -> Result<Response, Refusal> {
+pub(crate) async fn create(State(api): State<Arc<Api>>, headers: HeaderMap, body: Result<Bytes, BytesRejection>) -> Result<Response, Refusal> {
     let body = body?;
     let asked: Asked = serde_json::from_slice(&body).map_err(|e| invalid("invalid_request", format!("Cozy couldn't read this Responses request: {e}")))?;
-    let whole = "Cozy keeps no conversation between requests: send all of it in `input`, each earlier answer as an `assistant` message.";
     let unserved = [
-        ("previous_response_id", asked.previous_response_id.is_some(), whole),
-        ("conversation", asked.conversation.is_some(), whole),
-        ("tools", !asked.tools.is_empty(), "Cozy's models call no tools."),
-        ("background", asked.background, "Use `stream`, or wait for the answer."),
+        ("conversation", asked.conversation.is_some(), "Go on from `previous_response_id`, or send the whole conversation in `input`."),
+        ("tools", asked.tools.as_ref().is_some_and(|tools| !tools.is_empty()), "Cozy's models call no tools."),
+        ("background", asked.background == Some(true), "Use `stream`, or wait for the answer."),
     ];
     if let Some((name, _, instead)) = unserved.iter().find(|(_, asked, _)| *asked) {
         return Err(invalid("unsupported_parameter", format!("`{name}` isn't served. {instead}")));
     }
-    let Some(project) = asked.metadata.get("project").and_then(Value::as_str).map(str::to_owned) else {
-        return Err(invalid("project_required", "Name the project its run belongs to in `metadata.project`."));
+    let named = asked.metadata.as_ref().and_then(|metadata| metadata.get("project")).and_then(Value::as_str);
+    let project = named.or_else(|| headers.get(PROJECT)?.to_str().ok()).map(str::to_owned);
+    let project = match (project, &asked.previous_response_id) {
+        (Some(project), _) => project,
+        (None, Some(id)) => ran_in(&api, id)?,
+        (None, None) => return Err(invalid("project_required", "Name the project its run belongs to in the `OpenAI-Project` header (an SDK's `project`) or in `metadata.project`.")),
     };
-    let project_id = api.projects.store(&api, &project).await.map_err(Refusal)?.project_id().to_owned();
     let answerer = api.clone();
     let asked = Arc::new(asked);
+    let within = project.clone();
     crate::project::vault::project_reply(&api, Some(&project), async move {
         let api = answerer;
+        let (project_id, before) = {
+            let store = api.projects.store(&api, &within).await.map_err(Refusal)?;
+            let before = asked.previous_response_id.as_deref().map(|id| previous(&api, &store, id)).transpose()?;
+            (store.project_id().to_owned(), before)
+        };
         let (q_api, q_project, q_asked) = (api.clone(), project_id.clone(), asked.clone());
-        let (system, turns) = tokio::task::spawn_blocking(move || question(&q_api, &q_project, &q_asked))
+        let (system, turns) = tokio::task::spawn_blocking(move || question(&q_api, &q_project, &q_asked, before))
             .await
             .map_err(|e| Refusal(Error::new(Kind::Internal, "responses_task", e.to_string())))??;
         let ask = request(&api, &project_id, &asked, system, &turns).await?;
@@ -226,7 +325,7 @@ pub(crate) async fn create(State(api): State<Arc<Api>>, body: Result<Bytes, Byte
         // then submit the routed run under the same key.
         let (submitted, tail) = loop {
             let mut tail = api.calcifer.subscribe();
-            let submitted = crate::runs::request(&api, &key, ask.clone()).await.map_err(Refusal)?;
+            let submitted = crate::runs::request_with_priority(&api, &key, ask.clone(), ::api::machine::RequestPriority::Interactive).await.map_err(Refusal)?;
             if !submitted.preparing {
                 break (submitted, tail);
             }
@@ -262,7 +361,7 @@ pub(crate) async fn create(State(api): State<Arc<Api>>, body: Result<Bytes, Byte
             }
         };
         let answering = Answering::new(&api, &asked, submitted.run, tail);
-        if asked.stream {
+        if asked.stream == Some(true) {
             let stream = futures_util::stream::unfold(answering, Answering::next);
             return Ok(Sse::new(stream).keep_alive(KeepAlive::default()).into_response());
         }
@@ -283,17 +382,60 @@ fn seed() -> u64 {
     random().iter().take(7).fold(0_u64, |seed, byte| (seed << 8) | u64::from(*byte)) >> 3
 }
 
-/// What the request asks: its system turn (`instructions` and any system or developer message) and the conversation, oldest first and the
-/// user's last, each picture or video held for its project's runs. What one side says in several messages in a row is one turn.
-fn question(api: &Arc<Api>, project: &str, asked: &Asked) -> Result<(String, Vec<Turn>), Refusal> {
+/// What was said up to the end of a response, as its run holds it.
+struct Before {
+    system: String,
+    turns: Vec<Turn>,
+}
+
+/// The project the response `id` ran in, of those open now, for a request that names none.
+fn ran_in(api: &Arc<Api>, id: &str) -> Result<String, Refusal> {
+    let run = id.strip_prefix("resp_").unwrap_or(id);
+    let row = api.calcifer.run_store(run).and_then(|store| Ok(store.run(run)?)).ok().flatten();
+    let project = row.map(|row| api.calcifer.record(&row)).transpose()?.and_then(|run| run.project_id);
+    project.ok_or_else(|| {
+        let said = format!("No project open now has the response {id}. Name its project in the `OpenAI-Project` header (an SDK's `project`) or in `metadata.project`.");
+        Refusal(Error::new(Kind::NotFound, "previous_response_not_found", said))
+    })
+}
+
+/// The conversation the response `id` ended: what its run was asked, then its answer, one stopped partway too. Only a run of the project
+/// asked in, `store`: another's words, an encrypted one's among them, never go into this one's record.
+fn previous(api: &Arc<Api>, store: &crate::project::ProjectStore, id: &str) -> Result<Before, Refusal> {
+    let gone = || Refusal(Error::new(Kind::NotFound, "previous_response_not_found", format!("This project has no answered response {id}.")).remedy("Name the project it was answered in, or send the whole conversation in `input`."));
+    let run = id.strip_prefix("resp_").ok_or_else(gone)?;
+    let row = store.run(run).ok().flatten().ok_or_else(gone)?;
+    let record = api.calcifer.record(&row)?;
+    let (_, answer) = answers(record.result.as_ref()).into_iter().find(|(_, text)| !text.trim().is_empty()).ok_or_else(gone)?;
+    let asked: Map<String, Value> = row.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok()).ok_or_else(gone)?;
+    let mut system: Vec<String> = asked.get("system").and_then(Value::as_str).map(str::to_owned).into_iter().collect();
+    let mut turns = vec![];
+    for message in asked.get("messages").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_object) {
+        match message.get("role").and_then(Value::as_str) {
+            Some("system") => system.push(Turn::of("system", message, "text").words()),
+            Some("assistant") => turns.push(Turn::of("assistant", message, "text")),
+            _ => turns.push(Turn::of("user", message, "text")),
+        }
+    }
+    turns.extend(Some(Turn::of("user", &asked, "prompt")).filter(|turn| !turn.pieces.is_empty()));
+    turns.push(Turn { role: "assistant", thinking: String::new(), pieces: vec![Piece::Words(answer)] });
+    system.retain(|said| !said.is_empty());
+    Ok(Before { system: system.join("\n\n"), turns })
+}
+
+/// What the request asks: its system turn (`instructions` and any system or developer message, else that of what it goes on from) and the
+/// conversation, oldest first and the user's last, each picture or video held for its project's runs. What one side says in several
+/// messages in a row is one turn.
+fn question(api: &Arc<Api>, project: &str, asked: &Asked, before: Option<Before>) -> Result<(String, Vec<Turn>), Refusal> {
     let mut system: Vec<String> = asked.instructions.iter().filter(|said| !said.is_empty()).cloned().collect();
-    let mut turns: Vec<Turn> = vec![];
+    let (held, mut turns) = before.map_or_else(Default::default, |before| (before.system, before.turns));
     // What was thought before the answer that follows it.
     let mut thought: Vec<String> = vec![];
+    let plain;
     let items = match &asked.input {
         Input::Text(text) => {
-            let turn = Turn { role: "user", thinking: String::new(), pieces: vec![Piece::Words(text.clone())] };
-            return Ok((system.join("\n\n"), vec![turn]));
+            plain = [Item { kind: String::new(), role: String::new(), content: Some(Content::Text(text.clone())), summary: None }];
+            &plain[..]
         }
         Input::Items(items) => items,
     };
@@ -351,6 +493,9 @@ fn question(api: &Arc<Api>, project: &str, asked: &Asked) -> Result<(String, Vec
     if !last.pieces.iter().any(|piece| match piece { Piece::Words(words) => !words.trim().is_empty(), Piece::File { .. } => true }) {
         return Err(invalid("input_empty", "The request asks nothing: its last user message is empty."));
     }
+    if system.is_empty() {
+        system.push(held);
+    }
     Ok((system.join("\n\n"), turns))
 }
 
@@ -401,31 +546,32 @@ async fn request(api: &Arc<Api>, project: &str, asked: &Asked, mut system: Strin
         .collect();
     let has = |name: &str| fields.iter().any(|(field, _)| field == name);
     let mut input = Map::new();
-    // One question with words goes as a prompt does; anything more, as `messages`.
-    let one = match turns {
-        [turn] if !turn.words().trim().is_empty() => Some(turn),
-        _ => None,
-    };
-    if let (None, true) = (one, has("messages")) {
+    let prompt = fields.iter().find(|(_, ty)| ty.get("prompt").is_some()).map(|(prompt, _)| prompt.clone());
+    let (last, earlier) = turns.split_last().expect("a question has its turn");
+    if !earlier.is_empty() && !has("messages") {
+        return Err(invalid("conversation_unsupported", format!("{target} answers one question and reads no conversation: send one user message, or name a function that reads one in `model`, as `qwen3.5/write`.")));
+    }
+    if let Some(prompt) = prompt {
+        input.insert(prompt, last.prompt());
+        if !earlier.is_empty() {
+            input.insert("messages".into(), earlier.iter().map(Turn::prompted).collect());
+        }
+    } else if !earlier.is_empty() || (last.words().trim().is_empty() && has("messages")) {
+        // One question with words goes as `prompt` does; anything more, as `messages`.
         let system = Some(std::mem::take(&mut system)).filter(|system| !system.is_empty());
         let messages = system.map(|system| json!({"role": "system", "text": system})).into_iter().chain(turns.iter().map(Turn::message));
-        input.insert("messages".into(), Value::Array(messages.collect()));
-    } else if turns.len() > 1 {
-        return Err(invalid("conversation_unsupported", format!("{target} answers one question and reads no conversation: send one user message, or name a function that reads one in `model`, as `qwen3.5/ask`.")));
-    } else if one.is_none() {
+        input.insert("messages".into(), messages.collect());
+    } else if !has("prompt") {
+        return Err(invalid("model_reads_no_text", format!("{target} takes no prompt: name a function that answers words, as `qwen3.5/write`.")));
+    } else if last.words().trim().is_empty() {
         return Err(invalid("input_empty", format!("{target} needs words: its user message has none.")));
-    } else if let (Some(turn), Some((prompt, _))) = (one, fields.iter().find(|(_, ty)| ty.get("prompt").is_some())) {
-        // Its words, each file mentioned where it stands, and the files as the run's own references, which its mentions send.
-        let (text, references) = mentioned(&turn.pieces);
-        input.insert(prompt.clone(), Value::from(text));
-        if !references.is_empty() {
-            input.insert("references".into(), Value::Array(references));
-        }
-    } else if let (Some(turn), true) = (one, has("prompt")) {
-        input.insert("prompt".into(), Value::from(turn.words()));
-        turn.files(&mut input);
     } else {
-        return Err(invalid("model_reads_no_text", format!("{target} takes no prompt: name a function that answers words, as `qwen3/write`.")));
+        input.insert("prompt".into(), Value::from(last.words()));
+        last.files(&mut input);
+    }
+    let schema = asked.schema();
+    if schema.is_some() && !has("schema") {
+        return Err(invalid("unsupported_parameter", format!("{target} can't hold its answer to a JSON schema: leave out `text.format`.")));
     }
     let mut set = |field: &str, value: Option<Value>| {
         if let Some(value) = value.filter(|_| has(field)) {
@@ -437,6 +583,7 @@ async fn request(api: &Arc<Api>, project: &str, asked: &Asked, mut system: Strin
     set("temperature", asked.temperature.map(Value::from));
     set("top_p", asked.top_p.map(Value::from));
     set("seed", Some(Value::from(seed())));
+    set("schema", schema);
     match asked.reasoning.as_ref().and_then(|reasoning| reasoning.effort.as_deref()) {
         Some("none") => set("thinking", Some(Value::Bool(false))),
         Some(effort) => {
@@ -456,34 +603,7 @@ async fn request(api: &Arc<Api>, project: &str, asked: &Asked, mut system: Strin
         }
         None => vec![],
     };
-    Ok(RunRequest { target: target.to_owned(), input: Some(input), terms, project: Some(project.to_owned()), hub, ..Default::default() })
-}
-
-/// A prompt of `pieces`: their words, each file mentioned where it stands (`<image_1>`), and the run's own references that name
-/// those files (`[{name, image|video: <file>}]`, as the binder takes them).
-fn mentioned(pieces: &[Piece]) -> (String, Vec<Value>) {
-    let (mut text, mut references) = (String::new(), vec![]);
-    let (mut images, mut videos) = (0, 0);
-    for piece in pieces {
-        let words = match piece {
-            Piece::Words(words) => words.clone(),
-            Piece::File { kind, file } => {
-                let n = if *kind == "image" { &mut images } else { &mut videos };
-                *n += 1;
-                let key = format!("{kind}_{n}");
-                let mut reference = Map::new();
-                reference.insert("name".into(), Value::from(key.as_str()));
-                reference.insert((*kind).into(), Value::from(file.as_str()));
-                references.push(Value::Object(reference));
-                format!("<{key}>")
-            }
-        };
-        if !text.is_empty() && !text.ends_with(char::is_whitespace) && !words.starts_with(char::is_whitespace) {
-            text.push(' ');
-        }
-        text.push_str(&words);
-    }
-    (text, references)
+    Ok(RunRequest { target: target.to_owned(), input: Some(input), terms, project: Some(project.to_owned()), hub, plain: true, ..Default::default() })
 }
 
 /// One output item as it is answered: its key (`text`, `texts/2`), its id and the words said of it. `thinking`: it's the `reasoning` item
@@ -550,11 +670,12 @@ impl Answering {
             "max_output_tokens": asked.max_output_tokens,
             "temperature": asked.temperature,
             "top_p": asked.top_p,
-            "metadata": asked.metadata,
+            "metadata": asked.metadata.clone().unwrap_or_default(),
+            "previous_response_id": asked.previous_response_id,
             "parallel_tool_calls": false,
             "tool_choice": "auto",
             "tools": [],
-            "text": {"format": {"type": "text"}},
+            "text": {"format": asked.text.as_ref().and_then(|text| text.format.clone()).unwrap_or_else(|| json!({"type": "text"}))},
         });
         let mut answering = Self {
             api: api.clone(),
@@ -565,7 +686,7 @@ impl Answering {
             stop: api.stop_signal(),
             sequence: 0,
             pending: VecDeque::new(),
-            streams: asked.stream,
+            streams: asked.stream == Some(true),
             heard: Heard::default(),
             items: vec![],
             ended: false,
@@ -1013,6 +1134,24 @@ mod tests {
             streamed.last().unwrap()["response"]["error"]["code"],
             "answer_restarted"
         );
+    }
+
+    /// A picture goes where it stands, whatever its message says itself.
+    #[test]
+    fn a_typed_mention_never_takes_a_pictures_place() {
+        let picture = || Piece::File { kind: "image", file: "sha256:ab".into() };
+        let words = |words: &str| Piece::Words(words.into());
+        let turn = Turn {
+            role: "user",
+            thinking: String::new(),
+            pieces: vec![picture(), words("What does <image_2> mean here: "), picture()],
+        };
+        let prompt = turn.prompt();
+        assert_eq!(prompt["text"], "<image_1> What does <image_2> mean here: <image_3>");
+        let asked = Map::from_iter([("prompt".to_owned(), prompt.clone())]);
+        let again = Turn::of("user", &asked, "prompt");
+        assert_eq!(again.pieces.len(), 3);
+        assert_eq!(again.prompt(), prompt);
     }
 
     #[test]
