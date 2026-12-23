@@ -1,9 +1,9 @@
-//! Milestones 2 & 3 integration proof suite for `cr-445` (`strassen-llm::qwen3_vl` +
-//! `strassen-llm::qwen3_5` + `ShiftedOwnKv` MTP speculative rollback + direct-VA decode path).
+//! Milestones 2 & 3 integration proof suite for `cr-445` (`qwen-lm::qwen3_vl` +
+//! `qwen-lm::qwen3_5` + `ShiftedOwnKv` MTP speculative rollback + direct-VA decode path).
 //!
 //! Strict author-boundary discipline:
 //! - Every model-facing caller inside `mod user_pkg` imports **ONLY `strassen::prelude::*` and
-//!   `strassen_llm::{qwen3_5, qwen3_vl}`** (ZERO `Engine`, `AuthorSession`, `SessionRequestHost`,
+//!   `qwen_lm::{qwen3_5, qwen3_vl}`** (ZERO `Engine`, `AuthorSession`, `SessionRequestHost`,
 //!   `ArtifactStore`, `varena`, or backend imports!).
 
 #![forbid(unsafe_code)]
@@ -26,8 +26,8 @@ use strassen::prelude::{
 };
 use strassen::tokenizer::Tokenizer;
 use strassen::{Engine, HardwareBudget, SmArch};
-use strassen_llm::qwen3_5::{Qwen35Config, Qwen35NextnConfig};
-use strassen_llm::qwen3_vl::{Qwen3VlConfig, Qwen3VlVisionConfig};
+use qwen_lm::qwen3_5::{Qwen35Config, Qwen35NextnConfig};
+use qwen_lm::qwen3_vl::{Qwen3VlConfig, Qwen3VlVisionConfig};
 
 // ============================================================================
 // Prelude-only user package module (statically proves ZERO raw backend access!)
@@ -35,7 +35,7 @@ use strassen_llm::qwen3_vl::{Qwen3VlConfig, Qwen3VlVisionConfig};
 
 mod user_pkg {
     use strassen::prelude::*;
-    use strassen_llm::{qwen3_5, qwen3_vl};
+    use qwen_lm::{qwen3_5, qwen3_vl};
 
     pub(super) struct VlEncodeResult {
         pub(super) hidden_shape: Vec<usize>,
@@ -1768,8 +1768,8 @@ fn p2_multimodal_same_session_a_b_a_invalidates_changed_media_and_binding() {
     };
 
     for (role, model) in [
-        ("vl_llm", &strassen_llm::qwen3_vl::MODEL),
-        ("q35_vl", &strassen_llm::qwen3_5::MODEL),
+        ("vl_llm", &qwen_lm::qwen3_vl::MODEL),
+        ("q35_vl", &qwen_lm::qwen3_5::MODEL),
     ] {
         let mut session = make_cpu_session(Arc::clone(&store));
         let mut host = SessionRequestHost::new(&mut session)
@@ -1878,12 +1878,12 @@ fn p2_multimodal_same_session_a_b_a_invalidates_changed_media_and_binding() {
             let toks_a = user_pkg::build_vl_chat_tokens(
                 req,
                 "vl_llm",
-                &strassen_llm::qwen3_vl::MODEL,
+                &qwen_lm::qwen3_vl::MODEL,
                 img_a.clone(),
                 "describe red",
             )?;
             let mut s = req.session("vl_llm").reusable();
-            block_on(req.generate(&mut s, &toks_a, &strassen_llm::qwen3_vl::MODEL, &opts))
+            block_on(req.generate(&mut s, &toks_a, &qwen_lm::qwen3_vl::MODEL, &opts))
         })
         .unwrap();
         assert_eq!(first.usage.cached, 0);
@@ -1903,12 +1903,12 @@ fn p2_multimodal_same_session_a_b_a_invalidates_changed_media_and_binding() {
             let toks_a = user_pkg::build_vl_chat_tokens(
                 req,
                 "vl_llm",
-                &strassen_llm::qwen3_vl::MODEL,
+                &qwen_lm::qwen3_vl::MODEL,
                 img_a.clone(),
                 "describe red",
             )?;
             let mut s = req.session("vl_llm").reusable();
-            block_on(req.generate(&mut s, &toks_a, &strassen_llm::qwen3_vl::MODEL, &opts))
+            block_on(req.generate(&mut s, &toks_a, &qwen_lm::qwen3_vl::MODEL, &opts))
         })
         .unwrap();
         assert_eq!(
@@ -1947,7 +1947,7 @@ fn p4_1_unsupported_grammars_regex_and_lark_refused_before_prefill() {
                 .tokenize("qwen35", "describe alpine lake", &TokenizeOpts::default())
                 .unwrap();
             let mut s = req.session("qwen35");
-            let r = block_on(req.generate(&mut s, &toks, &strassen_llm::qwen3_5::MODEL, &opts));
+            let r = block_on(req.generate(&mut s, &toks, &qwen_lm::qwen3_5::MODEL, &opts));
             (r, s.consumed())
         });
         assert!(
@@ -2016,7 +2016,7 @@ fn p4_2_streaming_delivers_committed_visible_first_delta_before_completion() {
             let toks = req.tokenize("qwen35", "describe alpine lake", &TokenizeOpts::default())?;
             let mut s = req.session("qwen35");
             let mut generating =
-                req.generate(&mut s, &toks, &strassen_llm::qwen3_5::MODEL, &opts);
+                req.generate(&mut s, &toks, &qwen_lm::qwen3_5::MODEL, &opts);
             let first = generating
                 .next_event()
                 .expect("must yield first committed visible delta");
@@ -2070,7 +2070,7 @@ fn p4_2_streaming_delivers_committed_visible_first_delta_before_completion() {
     let (first2, unfinished2, full_out) = with_request(&mut host2, |req| {
         let toks = req.tokenize("qwen35", "describe alpine lake", &TokenizeOpts::default())?;
         let mut s = req.session("qwen35");
-        let mut generating = req.generate(&mut s, &toks, &strassen_llm::qwen3_5::MODEL, &opts);
+        let mut generating = req.generate(&mut s, &toks, &qwen_lm::qwen3_5::MODEL, &opts);
         let first = generating.next_event().unwrap();
         let unfinished = !generating.is_finished();
         let out = block_on(generating)?;
@@ -2120,7 +2120,7 @@ fn p4_3_speculative_repair_failure_emits_zero_uncommitted_deltas_or_grammar_adva
         with_request(&mut host, |req| {
             let toks = req.tokenize("qwen35", "describe alpine lake", &TokenizeOpts::default())?;
             let mut s = req.session("qwen35");
-            block_on(req.generate(&mut s, &toks, &strassen_llm::qwen3_5::MODEL, &opts))
+            block_on(req.generate(&mut s, &toks, &qwen_lm::qwen3_5::MODEL, &opts))
         })
         .unwrap()
         .tokens
@@ -2164,7 +2164,7 @@ fn p4_3_speculative_repair_failure_emits_zero_uncommitted_deltas_or_grammar_adva
             let mut s = req
                 .session("qwen35")
                 .with_diagnostic_draft_rounds(vec![vec![b1, wrong_b2]]);
-            let r = block_on(req.generate(&mut s, &toks, &strassen_llm::qwen3_5::MODEL, &opts));
+            let r = block_on(req.generate(&mut s, &toks, &qwen_lm::qwen3_5::MODEL, &opts));
             (r, s.tokens().len(), s.consumed(), plen)
         });
 
@@ -2235,7 +2235,7 @@ fn p4_3_speculative_repair_failure_emits_zero_uncommitted_deltas_or_grammar_adva
             block_on(req.generate(
                 &mut s,
                 &toks,
-                &strassen_llm::qwen3_5::MODEL,
+                &qwen_lm::qwen3_5::MODEL,
                 &GenerateOptions {
                     sampling: Sampling::Greedy,
                     max_tokens: 4,
@@ -2273,7 +2273,7 @@ fn p4_3_speculative_repair_failure_emits_zero_uncommitted_deltas_or_grammar_adva
             block_on(req.generate(
                 &mut s,
                 &toks,
-                &strassen_llm::qwen3_5::MODEL,
+                &qwen_lm::qwen3_5::MODEL,
                 &GenerateOptions {
                     sampling: Sampling::Greedy,
                     max_tokens: 4,
@@ -2326,7 +2326,7 @@ fn p4_4_shifted_mtp_prompt_catchup_first_proposal_and_post_rejection_kv_match_or
         block_on(req.generate(
             &mut s,
             &toks,
-            &strassen_llm::qwen3_5::MODEL,
+            &qwen_lm::qwen3_5::MODEL,
             &GenerateOptions {
                 sampling: Sampling::Greedy,
                 max_tokens: 4,
@@ -2377,7 +2377,7 @@ fn p4_4_shifted_mtp_prompt_catchup_first_proposal_and_post_rejection_kv_match_or
         let _ = block_on(req.generate(
             &mut s,
             &toks,
-            &strassen_llm::qwen3_5::MODEL,
+            &qwen_lm::qwen3_5::MODEL,
             &GenerateOptions {
                 sampling: Sampling::Greedy,
                 max_tokens: 0,
@@ -2426,7 +2426,7 @@ fn p4_4_shifted_mtp_prompt_catchup_first_proposal_and_post_rejection_kv_match_or
         block_on(req.generate(
             &mut s,
             &toks,
-            &strassen_llm::qwen3_5::MODEL,
+            &qwen_lm::qwen3_5::MODEL,
             &GenerateOptions {
                 sampling: Sampling::Greedy,
                 max_tokens: 4,
@@ -2497,7 +2497,7 @@ fn p4_4_shifted_mtp_prompt_catchup_first_proposal_and_post_rejection_kv_match_or
         let out = block_on(req.generate(
             &mut s,
             &toks,
-            &strassen_llm::qwen3_5::MODEL,
+            &qwen_lm::qwen3_5::MODEL,
             &GenerateOptions {
                 sampling: Sampling::Greedy,
                 max_tokens: 2,
@@ -2548,7 +2548,7 @@ fn p4_4_shifted_mtp_prompt_catchup_first_proposal_and_post_rejection_kv_match_or
         let out = block_on(req.generate(
             &mut s,
             &toks,
-            &strassen_llm::qwen3_5::MODEL,
+            &qwen_lm::qwen3_5::MODEL,
             &GenerateOptions {
                 sampling: Sampling::Greedy,
                 max_tokens: 3,
@@ -2643,7 +2643,7 @@ fn flux2_klein_raw_qwen3_tokenizer_does_not_append_spurious_eos() {
 #[test]
 fn video_timestamps_preserve_real_clip_duration_and_isolate_per_pair_vision_attention() {
     use strassen::prelude::*;
-    use strassen_llm::qwen3_vl;
+    use qwen_lm::qwen3_vl;
     // Regression control (cr-445 / Claude Part-1 Bug 3):
     // 1. Pre-sampled 64-frame video from a 5-minute (300s) / 24 fps clip carries explicit real
     //    timestamps up to ~295.3s through `ArtifactStore::register_video_with_timestamps` ->
@@ -2872,7 +2872,7 @@ fn video_timestamps_preserve_real_clip_duration_and_isolate_per_pair_vision_atte
 #[test]
 fn qwen35_multiturn_reusable_prefix_cache_hits_and_matches_cold_oracle() {
     use strassen::prelude::*;
-    use strassen_llm::qwen3_5;
+    use qwen_lm::qwen3_5;
     // Regression control (cr-445 / Claude Part-1 Bug 6):
     // Multi-turn chat on hybrid recurrent `Qwen3.5` (GDN + full attention) with `Reasoning::Off`
     // (`<think>\n\n</think>\n\n`) must achieve an exact KV+GDN prefix-cache hit on Turn 2 AND
@@ -3004,9 +3004,9 @@ fn codex_and_claude_generation_core_controls_schema_think_split_kernel_capacity_
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use strassen::ComputeHost;
     use strassen::author::facade::LlmLogitFilter;
-    use strassen::author::hf_llm_to_gguf_key;
+    use qwen_lm::hf_llm_to_gguf_key;
     use strassen::prelude::*;
-    use strassen_llm::{qwen3_5, qwen3_vl};
+    use qwen_lm::{qwen3_5, qwen3_vl};
 
     // ------------------------------------------------------------------
     // 1. Codex #3: Unified JSON Schema validation (upfront unsupported refusal + recursive items/minimum).
@@ -3525,7 +3525,7 @@ fn codex_and_claude_generation_core_controls_schema_think_split_kernel_capacity_
 
 #[test]
 fn cr451_failed_replacement_restores_target_and_draft_bytes_and_continuation() {
-    use strassen_llm::qwen3_5::MODEL;
+    use qwen_lm::qwen3_5::MODEL;
 
     let cfg = tiny_qwen35_config(true, true);
     let store = Arc::new(CheckpointWeightStore::new());
@@ -3604,7 +3604,7 @@ fn cr451_failed_replacement_restores_target_and_draft_bytes_and_continuation() {
 #[test]
 fn cr451_failed_prefill_publishes_no_reusable_prefix() {
     use strassen::prelude::{Chat, Reasoning, Turn, UserPart};
-    use strassen_llm::qwen3_5::MODEL;
+    use qwen_lm::qwen3_5::MODEL;
 
     let cfg = tiny_qwen35_config(true, false);
     let store = Arc::new(CheckpointWeightStore::new());
@@ -3733,7 +3733,7 @@ fn qwen3_vl_vision_tower_accepts_llama_cpp_split_patch_embd_and_rejects_incomple
                     },
                     valid,
                 };
-                Ok(strassen_llm::qwen3_vl::vision_tower(&scoped, &p)?.primary)
+                Ok(qwen_lm::qwen3_vl::vision_tower(&scoped, &p)?.primary)
             }))?;
             block_on(req.readback(&out))?.to_f32()
         })
@@ -3778,7 +3778,7 @@ fn qwen3_vl_vision_tower_accepts_llama_cpp_split_patch_embd_and_rejects_incomple
 #[test]
 fn cr445_authority_scoped_prefix_cache_isolates_projects_and_forgets_cleanly() {
     use strassen::prelude::{Chat, Generated, Reasoning, Turn, UserPart};
-    use strassen_llm::qwen3_5::MODEL;
+    use qwen_lm::qwen3_5::MODEL;
 
     let cfg = tiny_qwen35_config(true, false);
     let store = Arc::new(CheckpointWeightStore::new());

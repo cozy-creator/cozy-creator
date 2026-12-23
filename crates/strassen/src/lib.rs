@@ -182,6 +182,21 @@ use crate::kernels::KernelRegistry;
 use crate::raw_graph::recommended_varena_lookahead_depth;
 use crate::raw_weights::CheckpointResolver;
 
+/// Number of available CUDA devices detected via the CUDA driver (`0` when built without
+/// `--features cuda` or when no CUDA driver/device is present).
+pub fn cuda_device_count() -> usize {
+    #[cfg(feature = "cuda")]
+    {
+        if let Ok(drv) = crate::cuda_ffi::CudaDriver::load()
+            && let Ok(n) = drv.device_count()
+            && n > 0
+        {
+            return n as usize;
+        }
+    }
+    0
+}
+
 /// Crate-wide result alias for `strassen`.
 pub type Result<T> = std::result::Result<T, Error>;
 

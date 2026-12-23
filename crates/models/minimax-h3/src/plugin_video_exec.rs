@@ -1388,7 +1388,7 @@ async fn encode_h3_qwen3vl_on_request<'r>(
         formatted.push(' ');
     }
 
-    let te_spec = TextEncode::raw(&strassen_llm::qwen3_vl::MODEL, &formatted)
+    let te_spec = TextEncode::raw(&qwen_lm::qwen3_vl::MODEL, &formatted)
         .with_media(&media_items)
         .with_taps(Taps::single(Tap::BlockOut(49)))
         .with_special(false, true);
@@ -1708,8 +1708,8 @@ fn resolve_reference_image_grid(raw_w: u32, raw_h: u32, short_edge: u32) -> Resu
 }
 
 fn qwen3_vl_span_tokens(media_info: &strassen::author::MediaInfo) -> Option<usize> {
-    let cfg = strassen_llm::qwen3_vl::Qwen3VlVisionConfig::default_layout_config();
-    strassen_llm::qwen3_vl::vl_layout_with_config(&cfg, media_info)
+    let cfg = qwen_lm::qwen3_vl::Qwen3VlVisionConfig::default_layout_config();
+    qwen_lm::qwen3_vl::vl_layout_with_config(&cfg, media_info)
         .ok()
         .map(|layout| {
             layout
@@ -4993,7 +4993,7 @@ mod tests {
 
     #[test]
     fn reference_video_admission_budget_matches_qwen3_vl_layout_rows() {
-        let mut cfg = strassen_llm::qwen3_vl::Qwen3VlVisionConfig::default_layout_config();
+        let mut cfg = qwen_lm::qwen3_vl::Qwen3VlVisionConfig::default_layout_config();
         cfg.video_sample_fps = Some(H3_QWEN_VIDEO_SAMPLE_FPS);
 
         for (w, h, expected_rows_per_pair) in [(128u32, 128u32, 64usize), (512u32, 512u32, 256usize)] {
@@ -5010,7 +5010,7 @@ mod tests {
                     sample_rate: 0,
                     channels: 3,
                 };
-                let layout = strassen_llm::qwen3_vl::vl_layout_with_config(&cfg, &info).unwrap();
+                let layout = qwen_lm::qwen3_vl::vl_layout_with_config(&cfg, &info).unwrap();
                 let layout_rows: usize = layout
                     .pieces
                     .iter()

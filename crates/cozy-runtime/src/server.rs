@@ -4557,6 +4557,11 @@ impl ExecutorSession {
             .as_ref()
             .and_then(|d| d.get("package").and_then(Value::as_str))
             .filter(|p| self.plugin_host.registry().contains(p))
+            .or_else(|| {
+                (!construction_app.is_empty()
+                    && self.plugin_host.registry().contains(construction_app))
+                .then_some(construction_app)
+            })
             .unwrap_or(family);
         let variant = loaded.variant_name();
         let block_count = loaded.block_count();

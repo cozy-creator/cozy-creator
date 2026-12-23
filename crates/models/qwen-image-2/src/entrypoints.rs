@@ -17,10 +17,7 @@ use strassen_components::vae::{
     QWEN2_VAE_SCALE_FACTOR, QwenImage21VaeConfig, postprocess_decoded_nchw_f32,
     qwen_image_vae_decode_packed_on_request, qwen_image_vae_encode_packed_on_request,
 };
-use strassen_llm::qwen3_vl::{
-    QWEN_IMAGE_2_SYS_PREFIX, format_qwen_image_2_prompt, qwen_image_2_encode,
-    qwen_image_2_raw_encode,
-};
+use qwen_lm::qwen3_vl;
 use strassen_media::edit_frame::{EditFrame, aspect_ratio_mismatches};
 use strassen_media::resize::RoundingMode;
 use strassen_model::diffusion::{
@@ -70,6 +67,88 @@ const QWEN2_CANVAS: ImageCanvasSpec = ImageCanvasSpec {
     max_pixels: QWEN2_MAX_PIXELS,
     patch_px: QWEN2_VAE_SCALE_FACTOR,
 };
+
+/// Canonical Qwen-Image 2.1 ChatML system prefix dropped from conditioning hidden states.
+pub const QWEN_IMAGE_2_SYS_PREFIX: &str =
+    "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n";
+
+/// Canonical Qwen-Image 2.1 tap selection: pre-final-norm (`l_out-35` on 36-layer 8B/4B).
+pub fn qwen_image_2_taps(num_layers: u32) -> Taps {
+    if num_layers == 0 {
+        Taps::pre_final_norm()
+    } else {
+        Taps::single(Tap::BlockOut(num_layers - 1))
+    }
+}
+
+/// Format a prompt + `num_images` ordered reference images into the exact Qwen-Image 2.1 ChatML
+/// template (`QWEN_IMAGE_2_SYS_PREFIX` + `<|im_start|>user\n<image1><__media__>...{body}<|im_end|>\n<|im_start|>assistant\n`).
+pub fn format_qwen_image_2_prompt(prompt: &str, num_images: usize) -> String {
+    let body = if prompt.is_empty() { " " } else { prompt };
+    if num_images == 0 {
+        if prompt.starts_with(QWEN_IMAGE_2_SYS_PREFIX) {
+            return prompt.to_owned();
+        }
+        return format!(
+            "{QWEN_IMAGE_2_SYS_PREFIX}<|im_start|>user\n{body}<|im_end|>\n<|im_start|>assistant\n"
+        );
+    }
+    let mut out = String::with_capacity(
+        QWEN_IMAGE_2_SYS_PREFIX.len() + num_images * 24 + body.len() + 48,
+    );
+    out.push_str(QWEN_IMAGE_2_SYS_PREFIX);
+    out.push_str("<|im_start|>user\n");
+    for pic_idx in 1..=num_images {
+        if pic_idx > 1 {
+            out.push(' ');
+        }
+        out.push_str(&format!("<image{pic_idx}><__media__>"));
+    }
+    out.push_str(body);
+    out.push_str("<|im_end|>\n<|im_start|>assistant\n");
+    out
+}
+
+/// Build an on-device raw Qwen-Image 2.1 [`TextEncode`] specification from a pre-formatted
+/// [`format_qwen_image_2_prompt`] string, preserving exact system-prefix drop, assistant suffix,
+/// ordered `<imageN><__media__>` framing, `image_pad_mask`, and `Tap::PreFinalNorm`.
+pub fn qwen_image_2_raw_encode<'a>(
+    formatted_prompt: &'a str,
+    media: &'a [Media],
+    drop_prefix: u32,
+    num_layers: u32,
+) -> TextEncode<'a> {
+    TextEncode::raw(&qwen3_vl::MODEL, formatted_prompt)
+        .with_media(media)
+        .with_taps(qwen_image_2_taps(num_layers))
+        .with_special(false, true)
+        .with_drop_prefix(drop_prefix)
+        .with_overflow(if media.is_empty() {
+            Overflow::Truncate
+        } else {
+            Overflow::Fail
+        })
+}
+
+/// Build a canonical Qwen-Image 2.1 [`TextEncode`] specification preserving ordered multi-reference
+/// media, system-prefix drop, and pre-final-norm tap.
+pub fn qwen_image_2_encode<'a>(
+    prompt: &'a str,
+    media: &'a [Media],
+    system_prompt: Option<&'a str>,
+    drop_prefix: u32,
+    num_layers: u32,
+) -> TextEncode<'a> {
+    let mut enc = TextEncode::chat(&qwen3_vl::MODEL, prompt)
+        .with_media(media)
+        .with_taps(qwen_image_2_taps(num_layers))
+        .with_special(false, true)
+        .with_drop_prefix(drop_prefix);
+    if let Some(sys) = system_prompt {
+        enc = enc.with_system(sys, true);
+    }
+    enc
+}
 
 // ============================================================================
 // Public Domain Helpers

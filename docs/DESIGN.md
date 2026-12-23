@@ -6,7 +6,7 @@
 > - **Strassen v1 Greenfield Hardcut (`xs-273`, `cr-402`–`cr-410`):** Zero legacy `ModelApp`/`AppRegistry`/`ModelFamily`/`dispatch.rs`, zero hand-maintained `crates/api/builtins/*.json`, digest-pinned `KERNEL_PINS` on immutable Sigstore-attested `kernel-blobs-<hash12>` (zero separate `strassen-*` channels), and zero Python inference or CI harnesses.
 > - **D1 (3-Stage Memory Planning — `cr-415`):** `DryRunTape` (`DynamicBound`) -> `DevicePrepPlan` -> `StepVerifier`.
 > - **D2 (Option B Multi-GPU & Single Host Budget — `cl-1443`–`1445`, `var-047`, `tfs-316`):** One zero-CUDA `Engine::NodeScheduler` + permanent per-GPU workers, on-first-use per-gang NCCL with `NCCL_GRAPH_REGISTER=0`/`NCCL_LOCAL_REGISTER=0`, and one node `HostMemoryBudget`.
-> - **D3 (Native LLM — `cr-401`, `cr-445`):** Pure-Rust `qwen-lm` (target rename `strassen-llm`) over unmodified MIT `ggml-cuda` serving both LLMs and diffusion TEs, measured against stock `llama.cpp` + MTP as an external benchmark baseline (**5–10% parity band** per `model × GPU class × platform`). `cozy-llama` was deleted on 2026-12-22 (below).
+> - **D3 (Native LLM — `cr-401`, `cr-445`):** Pure-Rust `qwen-lm` through the Strassen Developer API over unmodified MIT `ggml-cuda` serving both LLMs and diffusion TEs, measured against stock `llama.cpp` + MTP as an external benchmark baseline (**5–10% parity band** per `model × GPU class × platform`). `cozy-llama` was deleted on 2026-12-22 (below).
 > - **D4 (Shippable Hardcut Order — `cr-419`, `cr-420`):** Land hardcut waves in compile-green order (`rc/0.30.0` compiles green on every commit) with targeted parity proofs before deleting replaced layers.
 > - **D5 (Verification & CI Retirement — `xs-274`, `xs-278`, `xs-279`):** Replace legacy `e2e/` and `release-gate/` workflows with 12 real user journeys (`J1`–`J7b`, `UI-1`–`UI-5`), the 17-row executable mutation gate, deterministic Rust invariant `#[cfg(test)]` suites (`3,368` tests across 4 shards on `push: rc/*`), `cozy-eval`, and the append-only benchmark ledger.
 >
@@ -592,14 +592,15 @@ Long background video renders never block interactive studio actions (`cozy rout
 
 ## 7. Unified Native Strassen LLM & Text-Encoder Architecture
 
-> *Implemented across `cr-401` (M1, M2A–M2E), `cr-417`, `cr-418`, `cr-421` in [`crates/models/qwen-lm`](../crates/models/qwen-lm/).*
+### 7.1 The Strassen Developer API and Qwen models (cr-470)
 
-### 7.1 Dual-Role Pure-Rust `#![forbid(unsafe_code)]` Engine
+Model authors use [Strassen](../crates/strassen/src/) for typed operations, graph construction, prefill and decode. [Strassen Components](../crates/strassen-components/) supplies reusable network blocks. [Strassen Model](../crates/strassen-model/src/) hosts model packages, mounts weights and manages sessions. It has no dependency on any particular model crate.
 
-[`crates/models/qwen-lm`](../crates/models/qwen-lm/) serves **both** interactive LLM/VLM generation and diffusion text encoding from one safe-Rust codebase over `varena` and `strassen-kernels`:
+To add an LLM family, implement [`LlmArchSpec`](../crates/strassen-model/src/llm_arch.rs) in the model crate, register its architecture tags and parsers, and build each catalog package with `llm_package`. Register the packages and architectures during [runtime setup](../crates/cozy-runtime/src/plugin_host.rs). The host selects the architecture when it mounts the checkpoint. The typed session carries the model, configuration and prompt formatter into execution. No registry lookup runs in the token loop.
 
-1. **Interactive LLMs & VLMs:** Qwen3, Qwen3-VL (vision tower `vision.rs`), Qwen3.5, Qwen3.6, and **Qwen4-35B-A3B** — a hybrid architecture combining **Gated DeltaNet (`GDN`)** linear recurrence, **Query-Sparse Attention (`QSA`)**, **Mixture-of-Experts (`MoE`)**, **Per-Layer Embeddings (`PLE`)**, and **Multi-Token Prediction (`MTP`)**.
-2. **Unified Diffusion Text Encoding (`te_service.rs`, `NativeTextEncoderService`):** Implements `strassen-model::TextEncoderService` in-process, running the exact same Qwen3/Qwen3-VL prefill forward pass with configurable hidden-layer taps (e.g. `[-2, -1]`) and eliminating separate Python or external-server TE overhead (`61.7 ms` for `Qwen3-8B` `q8_0` `[1, 14, 8192]`).
+- [Shared LLM entrypoints](../crates/strassen-model/src/llm_entrypoint.rs) handle conversations, interleaved media, video sampling, draft policy, streaming and completion metadata. Changes to chat preparation and streaming belong here.
+- [Qwen LM](../crates/models/qwen-lm/src/) owns Qwen3, Qwen3-VL, Qwen3.5 and Qwen4 architectures, checkpoint key mappings, reasoning defaults and three typed package registrations. Architecture tests and benchmarks live in that crate’s `tests/` and `examples/` directories. The former `strassen-llm` crate was removed. Its name remains in the response backend field for wire compatibility.
+- FLUX.3 Klein, Qwen Image 2 and MiniMax H3 use the same Qwen text encoder. Each owns its layer selection and prompt rules. H3 registers its checkpoint prompt assets with the host.
 
 ### 7.2 Monolithic 1-Segment CUDA Graph Decode & Kernel Fusion
 

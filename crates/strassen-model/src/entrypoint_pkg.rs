@@ -165,9 +165,9 @@ pub enum SlotMountKind {
         preferred_components: Vec<String>,
         fallback_from_primary: bool,
     },
-    /// Mount a qualified native `strassen-llm` text encoder (`Qwen3` / `Qwen3-VL` / `Qwen3.5`)
+    /// Mount a qualified native LLM text encoder (resolved through [`crate::LlmArchRegistry`])
     /// from either TensorFS `.cozytensors` or standalone `.gguf` (+ sibling `mmproj*.gguf`).
-    /// When `max_layers` is set, clamps the mounted slot config depth (`config_json_with_depth`).
+    /// When `max_layers` is set, clamps the mounted slot config depth (`config_json_for_depth`).
     /// When no native TE is present and `fallback_template` is set, configures the fallback
     /// `RunCtx::text_encoder()` bridge template cleanly.
     NativeTextEncoder {
@@ -179,10 +179,12 @@ pub enum SlotMountKind {
     /// immutable slot configs for `req.config(slot)`, and optionally populates typed host
     /// resources accessible via `req.host_resource::<T>(key)`.
     Custom { mount: CustomSlotMountFn },
-    /// Mount a full generative native `strassen-llm` chat / VLM checkpoint (`Qwen3`, `Qwen3-VL`,
-    /// `Qwen3.5`) with LM head, vision tower, tokenizer, optional checkpoint `system_prompt.txt`,
-    /// and metadata config stored under `"llm_meta"`. Refuses unsupported architectures cleanly
-    /// with `ModelError::LlmUnavailable` and encode-only checkpoints with a clear validation error.
+    /// Mount a full generative native LLM / VLM checkpoint (resolved through
+    /// [`crate::LlmArchRegistry`]) with LM head, vision tower, tokenizer, optional checkpoint
+    /// `system_prompt.txt`, optional prompt formatter, and runtime metadata stored under
+    /// [`crate::LLM_RUNTIME_RESOURCE_KEY`]. Refuses unsupported architectures
+    /// cleanly with `ModelError::LlmUnavailable` and encode-only checkpoints with a clear
+    /// validation error.
     NativeLlm,
 }
 
@@ -929,14 +931,15 @@ impl TypedEntrypointPackage {
     fn run_typed_prepare(
         &self,
         state: &PreparedBoundaryState,
-        is_staged: bool,
+        staged: Option<&StagedInputs>,
     ) -> Result<EntrypointPrepareHints> {
         let ctx = TypedPrepareCtx {
             target_package: state.spec.id,
             entrypoint: &state.canonical_entrypoint,
             meta: &state.meta,
             overrides: &state.overrides,
-            is_staged,
+            is_staged: staged.is_some(),
+            staged,
         };
         let mut hints = match self
             .prepare_hooks
@@ -967,7 +970,7 @@ impl TypedEntrypointPackage {
             .unwrap_or(entrypoint);
         let (spec, reg) = self.resolve_target_spec_and_registration(effective, meta)?;
         let state = decode_boundary_request(spec, reg, self.wire_policy, payload, meta)?;
-        let hints = self.run_typed_prepare(&state, false)?;
+        let hints = self.run_typed_prepare(&state, None)?;
         Ok((state, hints))
     }
 
@@ -980,7 +983,7 @@ impl TypedEntrypointPackage {
         staged: &StagedInputs,
     ) -> Result<EntrypointPrepareHints> {
         resolve_boundary_staged(state, staged)?;
-        self.run_typed_prepare(state, true)
+        self.run_typed_prepare(state, Some(staged))
     }
 
     /// One-shot convenience wrapper (used by tests and standalone `invoke_entrypoint`) decoding

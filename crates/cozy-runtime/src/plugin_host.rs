@@ -118,6 +118,7 @@ impl PluginRegistry {
 
     /// Construct the default built-in registry of migrated `#[entrypoint]` packages.
     pub fn default_builtin() -> Self {
+        crate::ensure_builtin_llm_architectures_registered();
         let mut reg = Self::new();
         reg.register_package(birefnet::package())
             .expect("built-in birefnet EntrypointPackage registration must never collide");
@@ -131,8 +132,12 @@ impl PluginRegistry {
             .expect("built-in minimax_h3_image EntrypointPackage registration must never collide");
         reg.register_package(minimax_h3::p_h3_image_package())
             .expect("built-in p_h3_image EntrypointPackage registration must never collide");
-        reg.register_package(qwen_lm::package())
-            .expect("built-in qwen_lm EntrypointPackage registration must never collide");
+        reg.register_package(qwen_lm::qwen3_5_package())
+            .expect("built-in qwen3.5 EntrypointPackage registration must never collide");
+        reg.register_package(qwen_lm::qwen3_package())
+            .expect("built-in qwen3 EntrypointPackage registration must never collide");
+        reg.register_package(qwen_lm::qwen4_package())
+            .expect("built-in qwen4 EntrypointPackage registration must never collide");
         reg.register_package(upscale_dat2::package())
             .expect("built-in upscale_dat2 EntrypointPackage registration must never collide");
         reg
@@ -161,14 +166,23 @@ impl PluginRegistry {
             });
         }
 
-        let mut keys = Vec::with_capacity(4 + spec.aliases.len() * 2);
+        let mut keys = Vec::with_capacity(6 + spec.aliases.len() * 2);
+        let mut shared_family_keys = Vec::new();
         let mut push_spec_keys = |s: &'static ModelSpec| {
             let is_cross_package_workflow = s.entrypoints.iter().any(|ep| !ep.calls.is_empty());
             keys.push(s.id.to_owned());
             keys.push(normalize_lookup_key(s.id));
+            if !s.application.trim().is_empty() {
+                keys.push(s.application.trim().to_owned());
+            }
             if !is_cross_package_workflow && !s.family.trim().is_empty() {
-                keys.push(s.family.trim().to_owned());
-                keys.push(normalize_lookup_key(s.family));
+                let fam = s.family.trim();
+                if s.runtime == cozy_plugin_spec::RuntimeKind::NativeLlm && fam == "llm" {
+                    shared_family_keys.push(fam.to_owned());
+                } else {
+                    keys.push(fam.to_owned());
+                    keys.push(normalize_lookup_key(fam));
+                }
             }
             for &alias in s.aliases {
                 keys.push(alias.to_owned());
@@ -181,6 +195,8 @@ impl PluginRegistry {
         }
         keys.sort();
         keys.dedup();
+        shared_family_keys.sort();
+        shared_family_keys.dedup();
 
         for key in &keys {
             if let Some(&existing) = self.lookup.get(key) {
@@ -218,6 +234,9 @@ impl PluginRegistry {
         for key in keys {
             self.lookup.insert(key, spec.id);
         }
+        for key in shared_family_keys {
+            self.lookup.entry(key).or_insert(spec.id);
+        }
         self.by_canonical_id.insert(spec.id, package);
         Ok(())
     }
@@ -229,11 +248,30 @@ impl PluginRegistry {
         if q.is_empty() {
             return None;
         }
-        let canonical = self
-            .lookup
-            .get(q)
-            .or_else(|| self.lookup.get(&normalize_lookup_key(q)))?;
-        self.by_canonical_id.get(canonical)
+        if let Some(canonical) = self.lookup.get(q).or_else(|| self.lookup.get(&normalize_lookup_key(q))) {
+            return self.by_canonical_id.get(canonical);
+        }
+        // Legacy LLM application names were case insensitive. Keep other packages exact.
+        let canonical = self.lookup.get(&normalize_lookup_key(q).to_ascii_lowercase())?;
+        self.by_canonical_id.get(canonical).filter(|pkg| {
+            pkg.spec().runtime == cozy_plugin_spec::RuntimeKind::NativeLlm
+        })
+    }
+
+    fn resolve_for_application(
+        &self,
+        id_or_family: &str,
+        application: &str,
+    ) -> Option<&Arc<RegisteredPackage>> {
+        // Old bindings carry only the shared family plus the application name.
+        // An explicit package id always wins over a stale application hint.
+        if id_or_family.trim().eq_ignore_ascii_case("llm")
+            && let Some(pkg) = self.resolve(application)
+            && pkg.spec().runtime == cozy_plugin_spec::RuntimeKind::NativeLlm
+        {
+            return Some(pkg);
+        }
+        self.resolve(id_or_family)
     }
 
     /// Returns `true` if `id_or_alias` resolves to a registered `#[entrypoint]` package.
@@ -870,12 +908,13 @@ fn resolve_llm_within(
     ckpt: &tensorfs::store::Checkpoint,
     requested: &[&str],
 ) -> LlmResolveOutcome {
+    crate::ensure_builtin_llm_architectures_registered();
     if requested.is_empty() {
         return match strassen_model::native_llm::check_generative_llm_checkpoint_header(ckpt, None)
         {
-            Ok((arch, comp_name)) => LlmResolveOutcome::Matched(ResolvedCheckpoint::non_dit(
+            Ok((spec, comp_name)) => LlmResolveOutcome::Matched(ResolvedCheckpoint::non_dit(
                 "llm",
-                format!("{}:{comp_name}", arch.as_str()),
+                format!("{}:{comp_name}", spec.id()),
                 comp_name,
             )),
             Err(llm_err) => {
@@ -891,10 +930,10 @@ fn resolve_llm_within(
     let mut first_llm_err: Option<Error> = None;
     for &name in requested {
         match strassen_model::native_llm::check_generative_llm_checkpoint_header(ckpt, Some(name)) {
-            Ok((arch, comp_name)) => {
+            Ok((spec, comp_name)) => {
                 return LlmResolveOutcome::Matched(ResolvedCheckpoint::non_dit(
                     "llm",
-                    format!("{}:{comp_name}", arch.as_str()),
+                    format!("{}:{comp_name}", spec.id()),
                     comp_name,
                 ));
             }
@@ -1453,7 +1492,7 @@ impl PluginHost {
         payload: &Value,
         meta: &HostPrepareMeta<'_>,
     ) -> std::result::Result<PreparedPluginCall, String> {
-        let pkg = self.registry.resolve(id_or_family).ok_or_else(|| {
+        let pkg = self.registry.resolve_for_application(id_or_family, meta.application).ok_or_else(|| {
             if self.registry.is_known_unmigrated(id_or_family) {
                 format!(
                     "model_unmigrated: `{id_or_family}` has not yet been migrated onto #[entrypoint] + req.sample"
@@ -1591,7 +1630,7 @@ impl PluginHost {
         call: &mut PreparedPluginCall,
         invoke_inputs: &BTreeMap<String, executor_api::InputFile>,
     ) -> std::result::Result<(), ResolvePreparedError> {
-        let Some(pkg) = self.registry.resolve(id_or_family) else {
+        let Some(pkg) = self.registry.resolve_for_application(id_or_family, &call.prepare_meta.application) else {
             return Err(ResolvePreparedError::TypeMismatch(format!(
                 "model_unmigrated: no #[entrypoint] package registered for `{id_or_family}`"
             )));
@@ -1629,7 +1668,7 @@ impl PluginHost {
         call: PreparedPluginCall,
         run_ctx: &mut HostRunCtx<'_>,
     ) -> Result<AppOutputs> {
-        let pkg = self.registry.resolve(id_or_family).ok_or_else(|| {
+        let pkg = self.registry.resolve_for_application(id_or_family, &call.prepare_meta.application).ok_or_else(|| {
             Error::Config(format!(
                 "model_unmigrated: no #[entrypoint] package registered for `{id_or_family}`"
             ))
@@ -1750,7 +1789,7 @@ impl PluginHost {
         load_ctx: &LoadCtx<'_>,
         run_ctx: &mut HostRunCtx<'_>,
     ) -> Result<AppOutputs> {
-        let pkg = self.registry.resolve(id_or_family).ok_or_else(|| {
+        let pkg = self.registry.resolve_for_application(id_or_family, &call.prepare_meta.application).ok_or_else(|| {
             Error::Config(format!(
                 "model_unmigrated: no #[entrypoint] package registered for `{id_or_family}`"
             ))
@@ -3293,6 +3332,35 @@ mod tests {
     }
 
     #[test]
+    fn shared_llm_family_uses_the_application_through_preparation() {
+        let host = PluginHost::default_builtin();
+        for (application, expected) in [
+            (" QWEN3:app ", "_/qwen3"),
+            ("_/Qwen3", "_/qwen3"),
+            ("Qwen-4", "_/qwen4"),
+            ("qwen4:app", "_/qwen4"),
+            ("qwen3.5", "_/qwen3.5"),
+        ] {
+            let meta = HostPrepareMeta {
+                application,
+                variant_name: "",
+                block_count: 0,
+                residency_mode: None,
+                output_schema: None,
+                encode_only: false,
+            };
+            let mut input = json!({"prompt": "hello"});
+            if expected == "_/qwen3" {
+                input["reasoning_effort"] = json!("low");
+            }
+            let mut call = host.prepare_request("llm", "ask", &input, &meta).unwrap();
+            assert_eq!(call.hints.target_package, Some(expected));
+            host.resolve_prepared_inputs("llm", &mut call, &BTreeMap::new()).unwrap();
+            assert_eq!(call.hints.target_package, Some(expected));
+        }
+    }
+
+    #[test]
     fn prepare_request_enforces_strict_host_envelope_and_refuses_unknown_and_retired_fields() {
         // Owner decision (2026-12-22) / cr-455 / cl-1453: `PluginHost::prepare_request` handles
         // only genuine runtime envelope keys (`profile`, `attention_backend`, `attention_kernel`,
@@ -3666,7 +3734,7 @@ mod tests {
         assert_eq!(dit_bundle.component_name(), "transformer");
 
         // 5. `insert_primary_binding_weights` forwards `Some("prompt_upsampler")` into `WeightSlots`
-        //    so `qwen_lm::package().validate_before_load` validates `prompt_upsampler` instead of
+        //    so `qwen_lm::qwen3_5_package().validate_before_load` validates `prompt_upsampler` instead of
         //    falling back to encode-only `text_encoder`.
         let empty_unbound = BTreeMap::new();
         let empty_sources = BTreeMap::new();
@@ -3701,7 +3769,7 @@ mod tests {
         insert_primary_binding_weights(&mut load_weights, &bind_with_comp, &ck, false);
         assert_eq!(load_weights.component_name("model"), Some("prompt_upsampler"));
         assert_eq!(load_weights.component_name("primary"), Some("prompt_upsampler"));
-        let qwen_pkg = qwen_lm::package();
+        let qwen_pkg = qwen_lm::qwen3_5_package();
         let hints = EntrypointPrepareHints::new("ask", json!({}));
         qwen_pkg
             .validate_before_load(&hints, &load_weights)

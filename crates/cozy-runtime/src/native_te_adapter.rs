@@ -1,8 +1,8 @@
-//! Native in-process Strassen diffusion text encoders backed by [`strassen_llm`]
-//! (`qwen3`, `qwen3_vl`, `qwen3_5`) executing inside the worker's existing `Engine` /
-//! `varena::GpuMemoryManager` (`cr-445`).
+//! Native in-process Strassen diffusion text encoders backed by [`strassen_model::LlmArchRegistry`]
+//! (`qwen3`, `qwen3_vl`, `qwen3_5` via `qwen-lm`) executing inside the worker's existing `Engine` /
+//! `varena::GpuMemoryManager` (`cr-445`, `cr-470`).
 //!
-//! Strictly `#![forbid(unsafe_code)]`, zero `qwen_lm` / `cozy-llama` dependency:
+//! Strictly `#![forbid(unsafe_code)]`, zero `cozy-llama` dependency:
 //! - **Real-GPU-qualified allowlist**: [`NATIVE_TE_QUALIFIED_ARCHES`] enables `Qwen3`, `Qwen3Vl`,
 //!   and `Qwen35` on CUDA (`FLUX.3 Klein`, `Qwen-Image 2.1`, `MiniMax-H3`, `Anima`, `MOSS-Image`,
 //!   `Krea-2`, `P-H3-Image`) while failing closed with [`LlmUnavailable`] for unsupported
@@ -36,7 +36,7 @@ use strassen::exec::{HardwareBudget, LiveBackendConfig, LiveExecBackend, PinnedD
 use strassen::nn::has_ggml_ops;
 use strassen::prelude::{DType, TensorDesc};
 use strassen_model::native_llm::{
-    DetectedTeArch, MountedNativeLlm, cozytensors_uses_ggml_encoding, find_sibling_mmproj_gguf,
+    compact_arch_tag, LlmArchProbe, MountedNativeLlm, cozytensors_uses_ggml_encoding, find_sibling_mmproj_gguf,
     inspect_cozytensors_te_arch, inspect_gguf_te_arch, mount_cozytensors_llm_into_store,
     mount_gguf_llm_into_store,
 };
@@ -120,6 +120,49 @@ fn block_on<F: Future>(fut: F) -> F::Output {
 // 1. Native TE Eligibility (`NativeTeEligibility`)
 // ============================================================================
 
+/// Runtime eligibility policy only. Architecture tags and weight formats are resolved by the model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetectedTeArch {
+    Qwen3, Qwen25Vl, Qwen3Vl, Qwen35, Qwen4Exp, Gemma4, Mistral3, Other(&'static str),
+}
+
+impl DetectedTeArch {
+    fn registered(id: &'static str) -> Self {
+        match id {
+            "qwen3" => Self::Qwen3,
+            "qwen3_vl" => Self::Qwen3Vl,
+            "qwen3_5" => Self::Qwen35,
+            "qwen4" => Self::Qwen4Exp,
+            _ => Self::Other(id),
+        }
+    }
+
+    fn from_probe(probe: LlmArchProbe) -> strassen::Result<Self> {
+        match probe {
+            LlmArchProbe::Registered(id) => Ok(Self::registered(id)),
+            LlmArchProbe::Unregistered(tag) => match compact_arch_tag(&tag).as_str() {
+                "qwen25vl" | "qwen25vltext" | "qwen25vlforconditionalgeneration" => Ok(Self::Qwen25Vl),
+                "mistral3" | "ministral3" | "mistral3model" => Ok(Self::Mistral3),
+                "gemma4" | "gemma4unified" | "gemma4forcausallm" | "gemma4forconditionalgeneration" => Ok(Self::Gemma4),
+                _ => Err(Error::Unsupported(format!("unregistered text encoder architecture {tag:?}"))),
+            },
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Qwen3 => "qwen3",
+            Self::Qwen25Vl => "qwen25vl",
+            Self::Qwen3Vl => "qwen3vl",
+            Self::Qwen35 => "qwen35",
+            Self::Qwen4Exp => "qwen4exp",
+            Self::Gemma4 => "gemma4",
+            Self::Mistral3 => "mistral3",
+            Self::Other(id) => id,
+        }
+    }
+}
+
 /// Backing weight container format resolved for a native text encoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeTeSourceKind {
@@ -191,18 +234,8 @@ pub const fn is_native_te_candidate_arch(arch: DetectedTeArch) -> bool {
 /// Whether `arch` is parity-qualified for production native TE dispatch (`Qwen3`, `Qwen3Vl`,
 /// `Qwen35`; `Gemma4`/`Mistral3`/`Qwen25Vl` stay gated off until real-GPU parity lands).
 #[inline]
-pub const fn is_native_te_arch_eligible(arch: DetectedTeArch) -> bool {
-    if !is_native_te_candidate_arch(arch) {
-        return false;
-    }
-    let mut i = 0;
-    while i < NATIVE_TE_QUALIFIED_ARCHES.len() {
-        if arch as usize == NATIVE_TE_QUALIFIED_ARCHES[i] as usize {
-            return true;
-        }
-        i += 1;
-    }
-    false
+pub fn is_native_te_arch_eligible(arch: DetectedTeArch) -> bool {
+    NATIVE_TE_QUALIFIED_ARCHES.contains(&arch)
 }
 
 /// Resolved native TE weight source (either an opened TensorFS `.cozytensors` [`Checkpoint`] or
@@ -281,6 +314,7 @@ impl ResolvedNativeTeSource {
 
     /// Lightweight metadata-only architecture probe (zero weight reads / zero GPU allocations).
     pub fn inspect_arch(&self) -> strassen::Result<DetectedTeArch> {
+        crate::ensure_builtin_llm_architectures_registered();
         match self {
             Self::Cozytensors {
                 checkpoint,
@@ -288,7 +322,7 @@ impl ResolvedNativeTeSource {
                 ..
             } => inspect_cozytensors_te_arch(checkpoint, component.as_deref()),
             Self::GgufFile { path, .. } => inspect_gguf_te_arch(path),
-        }
+        }.and_then(DetectedTeArch::from_probe)
     }
 
     /// Load a live [`StrassenNativeTeService`] inside `engine`'s `varena` budget.
@@ -584,9 +618,9 @@ fn is_streaming_large_te(approx_weight_bytes: u64, total_vram: u64, vram_cap_byt
     vram_cap_bytes.is_some() || (total_vram > 0 && approx_weight_bytes > total_vram / 5)
 }
 
-/// Stateless-per-request in-process text encoder powered by [`strassen_llm`] (`qwen3`,
-/// `qwen3_vl`, `qwen3_5`) executing inside `engine`'s `varena` pool via [`AuthorSession`] +
-/// [`LiveExecBackend`] (`cr-445`).
+/// Stateless-per-request in-process text encoder powered by registered [`strassen_model::LlmArchSpec`]s
+/// (`qwen3`, `qwen3_vl`, `qwen3_5`) executing inside `engine`'s `varena` pool via [`AuthorSession`] +
+/// [`LiveExecBackend`] (`cr-445`, `cr-470`).
 ///
 /// Field drop order is safety-critical: `_reclaim_guard` unregisters first, `session` drops next
 /// so all `DeviceBuf`s release while the CUDA context is live, and `engine` drops last.
@@ -617,6 +651,7 @@ impl StrassenNativeTeService {
         source: &ResolvedNativeTeSource,
         vram_cap_bytes: Option<u64>,
     ) -> strassen::Result<Self> {
+        crate::ensure_builtin_llm_architectures_registered();
         let store = Arc::new(CheckpointWeightStore::new());
         let mounted = match source {
             ResolvedNativeTeSource::Cozytensors {
@@ -674,7 +709,7 @@ impl StrassenNativeTeService {
             let dev = engine.device_ordinal();
             varena::GpuMemoryManager::get(dev).map(|mgr| {
                 let weak_sess = Arc::downgrade(&session);
-                let arch_name = mounted.arch.as_str();
+                let arch_name = mounted.arch_id;
                 mgr.register_hook(Arc::new(varena::FnReclaimHook::new(
                     format!("gpu{dev}:native_te_{arch_name}"),
                     varena::HookPriority::WarmCache,
@@ -724,7 +759,7 @@ impl StrassenNativeTeService {
 
     #[inline]
     pub fn arch(&self) -> DetectedTeArch {
-        self.mounted.arch.as_detected()
+        DetectedTeArch::registered(self.mounted.arch_id)
     }
 
     #[inline]
@@ -1263,7 +1298,7 @@ impl StrassenNativeTeService {
             return Err(ModelError::Strassen(Error::Unsupported(format!(
                 "multimodal request ({} media items) has no native vision tower on `{}`",
                 media_items.len(),
-                self.mounted.arch.as_str()
+                self.mounted.arch_id
             ))));
         }
 
@@ -2738,9 +2773,10 @@ mod tests {
 
     use strassen::SmArch;
     use strassen::tokenizer::Tokenizer;
-    use strassen_llm::qwen3::{self, Qwen3Config};
-    use strassen_llm::qwen3_vl::{self, Qwen3VlConfig};
-    use strassen_model::native_llm::NativeLlmArch;
+    use qwen_lm::arch::{QWEN3_ARCH, QWEN3_VL_ARCH};
+    use qwen_lm::qwen3::{self, Qwen3Config};
+    use qwen_lm::qwen3_vl::{self, Qwen3VlConfig};
+    use strassen_model::native_llm::MountedArchFacts;
     use strassen_model::TextEncodeRgbImage;
     use tensorfs::format::{
         ALIGN, Body, ClassRef, Component, Dtype as CozyDtype, Header, Location, Metadata,
@@ -2877,10 +2913,22 @@ mod tests {
             "delta", "one", "two", "three", "four", "five",
         ]);
         let mounted = MountedNativeLlm {
-            arch: NativeLlmArch::Qwen3,
+            spec: &QWEN3_ARCH,
+            arch_id: "qwen3",
             model: &qwen3::MODEL,
             config_json: serde_json::to_value(&cfg).unwrap(),
             tokenizer,
+            facts: MountedArchFacts {
+                declared_layers: layers,
+                retained_layers: layers,
+                hidden_size: hidden,
+                kv_heads,
+                vocab_size: vocab,
+                has_vision: false,
+                video_sample_fps: None,
+                eos_token_ids: Vec::new(),
+                has_mtp_draft: false,
+            },
             declared_layers: layers,
             retained_layers: layers,
             hidden_size: hidden,
@@ -2950,10 +2998,22 @@ mod tests {
             "delta", "one", "two", "three", "four", "five",
         ]);
         let mounted = MountedNativeLlm {
-            arch: NativeLlmArch::Qwen3Vl,
+            spec: &QWEN3_VL_ARCH,
+            arch_id: "qwen3_vl",
             model: &qwen3_vl::MODEL,
             config_json: serde_json::to_value(&cfg).unwrap(),
             tokenizer,
+            facts: MountedArchFacts {
+                declared_layers: layers,
+                retained_layers: layers,
+                hidden_size: hidden,
+                kv_heads,
+                vocab_size: vocab,
+                has_vision: false,
+                video_sample_fps: None,
+                eos_token_ids: Vec::new(),
+                has_mtp_draft: false,
+            },
             declared_layers: layers,
             retained_layers: layers,
             hidden_size: hidden,
@@ -3067,7 +3127,7 @@ mod tests {
         assert!(!is_native_te_arch_eligible(DetectedTeArch::Mistral3));
         assert!(!is_native_te_arch_eligible(DetectedTeArch::Qwen25Vl));
         assert!(!is_native_te_arch_eligible(DetectedTeArch::Qwen4Exp));
-        assert!(!is_native_te_arch_eligible(DetectedTeArch::Qwen35Moe));
+        assert!(!is_native_te_arch_eligible(DetectedTeArch::Other("qwen3_5_moe")));
 
         // 5. Standalone GGUF files: qualified Qwen3/Qwen3-VL/Qwen3.5 are Eligible when CUDA ggml
         //    ops are available, refused when ggml ops are absent, and unqualified Gemma4 stays refused.

@@ -1,6 +1,6 @@
 [package]
 name = "qwen-lm"
-description = "Pure #[entrypoint] native Strassen LLM/VLM chat, caption, and writing operations (qwen3.5, qwen3) built exclusively on strassen::prelude and strassen-llm"
+description = "Consolidated Qwen native LLM/VLM crate (qwen3, qwen3_vl, qwen3_5, qwen4 architectures, LlmArchSpec configs, and independent TypedEntrypointPackages for _/qwen3, _/qwen3.5, and _/qwen4)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,7 +13,7 @@ path = "src/lib.rs"
 
 [features]
 default = []
-cuda = ["strassen/cuda", "strassen-llm/cuda", "strassen-model/cuda"]
+cuda = ["strassen/cuda", "strassen-model/cuda"]
 metal = ["strassen/metal", "strassen-model/metal"]
 
 [dependencies]
@@ -22,9 +22,14 @@ cozy-plugin-spec.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 strassen = { path = "../../strassen" }
-strassen-llm = { workspace = true }
 strassen-model.workspace = true
+tensorfs = { workspace = true, default-features = false }
 tracing.workspace = true
+
+[dev-dependencies]
+strassen-kernels = { workspace = true, default-features = false }
+tempfile.workspace = true
+varena = { workspace = true }
 
 [lints]
 workspace = true

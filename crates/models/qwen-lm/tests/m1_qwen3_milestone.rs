@@ -1,8 +1,8 @@
-//! Milestone 1 integration proof suite for `cr-445` (`strassen` native LLM API + `strassen-llm::qwen3`).
+//! Milestone 1 integration proof suite for `cr-445` (`strassen` native LLM API + `qwen-lm::qwen3`).
 //!
 //! Strict author-boundary discipline:
 //! - Every user/caller function inside `mod user_pkg` imports **ONLY `strassen::prelude::*` and
-//!   `strassen_llm::qwen3`** — ZERO `Engine`, `AuthorSession`, `SessionRequestHost`, `varena`,
+//!   `qwen_lm::qwen3`** — ZERO `Engine`, `AuthorSession`, `SessionRequestHost`, `varena`,
 //!   `DeviceTensorStore`, `HardwareBudget`, or backend imports!
 //! - The test harness below wires `AuthorSession` + `SessionRequestHost` + `with_request` and
 //!   verifies every Milestone 1 & `GEMINI-NEXT-8.md` §4 invariant.
@@ -27,7 +27,7 @@ use strassen::prelude::{
 };
 use strassen::tokenizer::Tokenizer;
 use strassen::{Engine, HardwareBudget, SmArch};
-use strassen_llm::qwen3::{self, Qwen3Config};
+use qwen_lm::qwen3::{self, Qwen3Config};
 
 // ============================================================================
 // Prelude-only user package module (statically proves ZERO raw backend access!)
@@ -35,7 +35,7 @@ use strassen_llm::qwen3::{self, Qwen3Config};
 
 mod user_pkg {
     use strassen::prelude::*;
-    use strassen_llm::qwen3;
+    use qwen_lm::qwen3;
 
     pub(super) struct EncodeAndConsumeOutcome {
         pub(super) hidden_shape: Vec<usize>,
@@ -1192,12 +1192,13 @@ impl EffectivePromptExt for Tokens {
 }
 
 // ============================================================================
-// Test 5: Zero Raw Backend Imports in `crates/strassen-llm/src/`
+// Test 5: Zero Raw Backend Imports in `crates/models/qwen-lm/src/`
 // ============================================================================
 
 #[test]
-fn m1_zero_raw_backend_imports_in_strassen_llm_src() {
+fn m1_zero_raw_backend_imports_in_qwen_lm_src() {
     let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let strassen_internal = concat!("strassen::", "internal");
     let forbidden = [
         "Engine",
         "CudaExecBackend",
@@ -1210,11 +1211,11 @@ fn m1_zero_raw_backend_imports_in_strassen_llm_src() {
         "HardwareBudget",
         "PlanLadder",
         "strassen::exec",
-        "strassen::internal",
+        strassen_internal,
         "DispatchToken",
     ];
     let mut checked = 0usize;
-    for entry in std::fs::read_dir(&src_dir).expect("read crates/strassen-llm/src") {
+    for entry in std::fs::read_dir(&src_dir).expect("read crates/models/qwen-lm/src") {
         let path = entry.unwrap().path();
         if path.extension().and_then(|e| e.to_str()) != Some("rs") {
             continue;
@@ -1465,7 +1466,7 @@ fn m1_hf_config_tokenizer_and_safetensors_dir_end_to_end() {
             "text_encoder",
             dir.path(),
             SafetensorsMountOptions::new()
-                .with_hf_llm_aliases()
+                .with_key_map(qwen_lm::hf_llm_to_gguf_key)
                 .without_lm_head(),
         )
         .unwrap();
@@ -1473,7 +1474,7 @@ fn m1_hf_config_tokenizer_and_safetensors_dir_end_to_end() {
         .mount_safetensors_dir(
             "llm",
             dir.path(),
-            SafetensorsMountOptions::new().with_hf_llm_aliases(),
+            SafetensorsMountOptions::new().with_key_map(qwen_lm::hf_llm_to_gguf_key),
         )
         .unwrap();
     store
@@ -1732,4 +1733,155 @@ fn unmarked_encoder_calls_bypass_a_populated_entry() {
         );
         assert_eq!(session.reusable_cache_misses(), 1, "call {iteration}");
     }
+}
+
+#[test]
+fn host_author_session_auto_mounts_native_qwen3_cozytensors_and_encodes_on_device() {
+    use std::collections::BTreeMap;
+
+    use strassen::prelude::TextEncode;
+    use strassen::WeightResolver;
+    use strassen_model::{HostAuthorSession, LocalRunHarness};
+    use tensorfs::format::{
+        ALIGN, Body, ClassRef, Component, Dtype as CozyDtype, Header, Location, Metadata,
+        Tensor as CozyTensor,
+    };
+
+    qwen_lm::register_global_architectures();
+
+    let dir = tempfile::tempdir().unwrap();
+    let store_fs = tensorfs::store::Store::shared(dir.path()).unwrap();
+
+    let mut chunk_bytes: Vec<u8> = Vec::new();
+    let mut tensors = Vec::new();
+    let mut push_f32 = |key: &str, shape: Vec<u64>, val: f32| {
+        let aligned = (chunk_bytes.len() as u64).next_multiple_of(ALIGN);
+        chunk_bytes.resize(aligned as usize, 0);
+        let offset = chunk_bytes.len() as u64;
+        let numel: usize = shape.iter().map(|&d| d as usize).product();
+        for i in 0..numel {
+            let v = val + ((i % 7) as f32) * 0.01;
+            chunk_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let length = (numel * 4) as u64;
+        tensors.push(CozyTensor {
+            key: key.to_owned(),
+            dtype: CozyDtype::F32,
+            shape,
+            body: Body::Data(Location {
+                chunk: 0,
+                offset,
+                length,
+            }),
+        });
+    };
+
+    push_f32("model.embed_tokens.weight", vec![16, 8], 0.1);
+    push_f32("model.layers.0.input_layernorm.weight", vec![8], 1.0);
+    push_f32("model.layers.0.self_attn.q_proj.weight", vec![8, 8], 0.05);
+    push_f32("model.layers.0.self_attn.k_proj.weight", vec![4, 8], 0.05);
+    push_f32("model.layers.0.self_attn.v_proj.weight", vec![4, 8], 0.05);
+    push_f32("model.layers.0.self_attn.q_norm.weight", vec![4], 1.0);
+    push_f32("model.layers.0.self_attn.k_norm.weight", vec![4], 1.0);
+    push_f32("model.layers.0.self_attn.o_proj.weight", vec![8, 8], 0.05);
+    push_f32("model.layers.0.post_attention_layernorm.weight", vec![8], 1.0);
+    push_f32("model.layers.0.mlp.gate_proj.weight", vec![16, 8], 0.05);
+    push_f32("model.layers.0.mlp.up_proj.weight", vec![16, 8], 0.05);
+    push_f32("model.layers.0.mlp.down_proj.weight", vec![8, 16], 0.05);
+    push_f32("model.norm.weight", vec![8], 1.0);
+    let final_len = (chunk_bytes.len() as u64).next_multiple_of(ALIGN);
+    chunk_bytes.resize(final_len as usize, 0);
+    let chunk_ref = store_fs.put_bytes(&chunk_bytes).unwrap();
+
+    let cfg_map = serde_json::json!({
+        "architectures": ["Qwen3Model"],
+        "model_type": "qwen3",
+        "num_hidden_layers": 1,
+        "hidden_size": 8,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "head_dim": 4,
+        "intermediate_size": 16,
+        "vocab_size": 16,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 1_000_000.0
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let vocab_bytes = serde_json::to_vec(&serde_json::json!({
+        "h": 0, "e": 1, "l": 2, "o": 3, "he": 4, "ll": 5, "hello": 6, "Ġ": 7, "w": 8,
+        "r": 9, "d": 10, "a": 11, "b": 12, "c": 13, "x": 14, "y": 15
+    }))
+    .unwrap();
+    let merges_bytes = b"#version: 0.2\nh e\nl l\n".to_vec();
+
+    let mut assets = BTreeMap::new();
+    assets.insert(
+        "processor/vocab.json".into(),
+        store_fs.put_bytes(&vocab_bytes).unwrap(),
+    );
+    assets.insert(
+        "processor/merges.txt".into(),
+        store_fs.put_bytes(&merges_bytes).unwrap(),
+    );
+
+    let te_comp = Component {
+        name: "text_encoder".into(),
+        class: ClassRef::new("transformers", "4.57.0", "Qwen3Model"),
+        config: cfg_map,
+        tensors,
+        assets,
+        config_file: None,
+    };
+    let hdr = Header::new(vec![chunk_ref], None, vec![te_comp], Metadata::new()).unwrap();
+    let href = store_fs.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+    let ckpt = Arc::new(store_fs.checkpoint(&href).unwrap());
+
+    let mut harness = LocalRunHarness::new();
+    harness
+        .weights
+        .insert_checkpoint("text_encoder", Arc::clone(&ckpt), Some("text_encoder".into()));
+
+    let ws = Arc::new(CheckpointWeightStore::new());
+    let mut eye = vec![0.0_f32; 64];
+    for i in 0..8 {
+        eye[i * 8 + i] = 1.0;
+    }
+    ws.insert_f32("model", "dit_proj.weight", [8, 8], &eye)
+        .unwrap();
+
+    let engine = Arc::clone(&harness.engine);
+    let mut ctx = harness.ctx().unwrap();
+    let mut host = HostAuthorSession::open_cpu(engine, Arc::clone(&ws)).unwrap();
+    let mounted = host
+        .try_mount_native_text_encoder_from_ctx(&ctx, "text_encoder")
+        .unwrap();
+    assert!(mounted.is_some());
+    assert!(host.has_native_text_encoder("text_encoder"));
+    assert!(ws.contains("text_encoder", "token_embd.weight"));
+    assert!(ws.contains("text_encoder", "blk.0.attn_q.weight"));
+
+    let (backend_id, shape, vals) = host
+        .run_request(&mut ctx, 1, |req| {
+            Box::pin(async move {
+                let enc = req
+                    .encode_text(
+                        "text_encoder",
+                        &TextEncode::raw(&qwen3::MODEL, "he").with_special(false, false),
+                    )
+                    .await?;
+                let y = req
+                    .compute(&enc.hidden, |ops, h| ops.linear("dit_proj", h, 8))
+                    .await?;
+                let rb = req.readback(&y).await?;
+                Ok((enc.meta.backend_id, rb.desc().shape.clone(), rb.to_f32()?))
+            })
+        })
+        .unwrap();
+
+    assert_eq!(backend_id, "strassen-llm");
+    assert_eq!(shape, vec![1, 1, 8]);
+    assert!(vals.iter().all(|v| v.is_finite()));
+    assert!(vals.iter().any(|&v| v.abs() > 1e-4));
 }

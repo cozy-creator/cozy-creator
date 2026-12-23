@@ -1,5 +1,5 @@
 //! Real-GPU Shipped-Checkpoint & GGUF Interactive Chat / KV-Cache / MTP / Logits-Parity
-//! Qualification Runner for `cr-445` (`strassen-model::native_llm` + `strassen-llm`).
+//! Qualification Runner for `cr-445` (`strassen-model::native_llm` + `qwen-lm`).
 //!
 //! Exercises the real shipped TensorFS `.cozytensors` checkpoints (e.g. `qwen/qwen3.5-9b@0.2.2`,
 //! `dreamfast/qwen3-vl-4b-heretic-klein@0.2.2`, `llmfan46/qwen3.8-27b-...-mtp-preserved@0.1.1`)
@@ -381,6 +381,7 @@ struct LogitDumpMeta {
 }
 
 fn main() {
+    qwen_lm::register_global_architectures();
     let args = match parse_cli() {
         Ok(a) => a,
         Err(e) => {
@@ -462,7 +463,7 @@ fn main() {
     eprintln!(
         "[cr445-shipped-qual] Mounted {} ({}) layers={}/{} hidden={} vision={} mtp={} bytes={:.2} GiB budget={:.2} GiB",
         source_label,
-        mounted.arch.as_str(),
+        mounted.arch_id,
         mounted.retained_layers,
         mounted.declared_layers,
         mounted.hidden_size,
@@ -519,7 +520,7 @@ fn main() {
         }
         std::fs::write(dump_dir.join("logits_f32.bin"), &raw_bytes).unwrap();
         let meta = LogitDumpMeta {
-            arch: mounted.arch.as_str().to_owned(),
+            arch: mounted.arch_id.to_owned(),
             source: source_label.clone(),
             prompt: prompt.to_owned(),
             prompt_ids,
@@ -802,7 +803,7 @@ fn main() {
     let receipt = serde_json::json!({
         "schema_version": "cr445.shipped_llm_qual.v1",
         "status": if passed { "passed" } else { "failed" },
-        "arch": mounted.arch.as_str(),
+        "arch": mounted.arch_id,
         "source": source_label,
         "gpu_sku": gpu_sku,
         "driver_version": driver_version,

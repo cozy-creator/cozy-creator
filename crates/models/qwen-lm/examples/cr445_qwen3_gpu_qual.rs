@@ -1,9 +1,9 @@
 //! Real-GPU Milestone 1 Qualification Runner for `cr-445` (`strassen` native LLM API +
-//! `strassen-llm::qwen3`).
+//! `qwen-lm::qwen3`).
 //!
 //! Strict author-boundary discipline:
 //! - ALL user-facing Qwen3 inference code lives inside `mod user_pkg` importing **ONLY
-//!   `strassen::prelude::*` and `strassen_llm::qwen3`** (ZERO `Engine`, `AuthorSession`,
+//!   `strassen::prelude::*` and `qwen_lm::qwen3`** (ZERO `Engine`, `AuthorSession`,
 //!   `SessionRequestHost`, `varena`, `LiveExecBackend`, `tensorfs`, or backend imports!).
 //! - Supports loading real checkpoints from BOTH local HuggingFace `.safetensors` directories
 //!   (`--checkpoint-dir`) AND TensorFS stores (`--tensorfs-store`, `--checkpoint`, `--component`).
@@ -11,12 +11,12 @@
 //!
 //! Example invocations:
 //! ```text
-//! cargo run --release -p strassen-llm --features cuda --example cr445_qwen3_gpu_qual -- \
+//! cargo run --release -p qwen-lm --features cuda --example cr445_qwen3_gpu_qual -- \
 //!   --checkpoint-dir /path/to/Qwen3-0.6B --cuda --cross-256-boundary --decode-tokens 64 \
 //!   --out-json reports/strassen-conformance/cr445-m1-qwen3-0.6b.json \
 //!   --dump-dir /tmp/cr445-m1-dumps
 //!
-//! cargo run --release -p strassen-llm --features cuda --example cr445_qwen3_gpu_qual -- \
+//! cargo run --release -p qwen-lm --features cuda --example cr445_qwen3_gpu_qual -- \
 //!   --tensorfs-store ~/.cozy/store --checkpoint circlestone-labs/anima@1.0.0 \
 //!   --component text_encoder --strip-lm-head --cuda \
 //!   --out-json reports/strassen-conformance/cr445-m1-anima-te.json
@@ -41,8 +41,6 @@ use strassen::author::{
 use strassen::engine::EngineConfig;
 use strassen::exec::graph::WeightEncoding;
 use strassen::exec::{CudaExecBackend, LiveBackendConfig};
-#[cfg(feature = "cuda")]
-use strassen::internal::cuda_ffi::CudaDriver;
 use strassen::prelude::{
     Bounded, DraftPolicy, GenerateOptions, Part, Penalties, Reasoning, Sampling, StopReason,
     Stream, TokenKind,
@@ -50,7 +48,7 @@ use strassen::prelude::{
 use strassen::tokenizer::Tokenizer;
 use strassen::{Engine, HardwareBudget, SmArch};
 use strassen_kernels::{discover_sidecar_path, loaded_sidecar_identity, pins::sha256_file};
-use strassen_llm::qwen3::Qwen3Config;
+use qwen_lm::qwen3::Qwen3Config;
 use tensorfs::store::{Checkpoint, ReadOnlyStore};
 
 // ============================================================================
@@ -59,7 +57,7 @@ use tensorfs::store::{Checkpoint, ReadOnlyStore};
 
 mod user_pkg {
     use strassen::prelude::*;
-    use strassen_llm::qwen3;
+    use qwen_lm::qwen3;
 
     pub(super) struct OnDeviceEncodeShapes {
         pub(super) hidden_shape: Vec<usize>,
@@ -733,7 +731,7 @@ fn open_engine(require_cuda: bool) -> Result<(Arc<Engine>, bool), String> {
         #[cfg(not(feature = "cuda"))]
         {
             return Err(
-                "--cuda requested but binary was built without --features cuda (rebuild with `-p strassen-llm --features cuda`)"
+                "--cuda requested but binary was built without --features cuda (rebuild with `-p qwen-lm --features cuda`)"
                     .to_owned(),
             );
         }
@@ -760,16 +758,7 @@ fn build_session(
 }
 
 fn cuda_device_count() -> usize {
-    #[cfg(feature = "cuda")]
-    {
-        if let Ok(drv) = CudaDriver::load()
-            && let Ok(n) = drv.device_count()
-            && n > 0
-        {
-            return n as usize;
-        }
-    }
-    0
+    strassen::cuda_device_count()
 }
 
 fn sample_nvml_process_bytes(engine: &Engine) -> Option<u64> {
@@ -1089,7 +1078,7 @@ impl LoadedCheckpoint {
     ) -> Result<usize, String> {
         match &self.backing {
             CheckpointBacking::HfDir(dir) => {
-                let mut opts = SafetensorsMountOptions::new().with_hf_llm_aliases();
+                let mut opts = SafetensorsMountOptions::new().with_key_map(qwen_lm::hf_llm_to_gguf_key);
                 if strip_lm_head {
                     opts = opts.without_lm_head();
                 }
@@ -1098,7 +1087,7 @@ impl LoadedCheckpoint {
                     .map_err(|e| format!("mount HF safetensors dir '{}': {e}", dir.display()))
             }
             CheckpointBacking::GgufFile(path) => {
-                let mut opts = GgufMountOptions::new().with_hf_llm_aliases();
+                let mut opts = GgufMountOptions::new().with_key_map(qwen_lm::hf_llm_to_gguf_key);
                 if strip_lm_head {
                     opts = opts.without_lm_head();
                 }
@@ -1113,7 +1102,7 @@ impl LoadedCheckpoint {
             } => {
                 let mut mount =
                     CheckpointMount::new(slot, Arc::clone(checkpoint), component.clone())
-                        .with_hf_llm_aliases();
+                        .with_key_map(qwen_lm::hf_llm_to_gguf_key);
                 if strip_lm_head {
                     mount = mount.without_lm_head();
                 }

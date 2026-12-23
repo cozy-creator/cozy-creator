@@ -103,7 +103,7 @@ fn build_full_plugin_component() -> Vec<u8> {
     (data (i32.const 120) "reading input")
     (data (i32.const 150) "wasm plugin running")
     (data (i32.const 180) "prompt_file")
-    (data (i32.const 200) "sdxl/generate")
+    (data (i32.const 1180) "flux.3-klein/generate")
     (data (i32.const 220) "{\"prompt\":\"from-wasm\"}")
     (data (i32.const 260) "image")
     (data (i32.const 270) "image/png")
@@ -147,7 +147,7 @@ fn build_full_plugin_component() -> Vec<u8> {
         (then (return (call $fail)))
       )
 
-      (call $call_builtin (i32.const 200) (i32.const 13) (i32.const 220) (i32.const 22) (i32.const 2080))
+      (call $call_builtin (i32.const 1180) (i32.const 21) (i32.const 220) (i32.const 22) (i32.const 2080))
       (if (i32.ne (i32.load8_u (i32.const 2080)) (i32.const 0))
         (then (return (call $fail)))
       )
@@ -432,7 +432,7 @@ fn wasm_ipc_full_e2e_with_progress_logs_outputs_and_child_call() {
     assert_eq!(
         child_calls,
         vec![
-            ("sdxl".into(), "generate".into()),
+            ("flux_3_klein".into(), "generate".into()),
             ("qwen3_5".into(), "ask".into())
         ]
     );
