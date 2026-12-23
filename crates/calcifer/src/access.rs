@@ -51,8 +51,6 @@ static PUBLIC: LazyLock<Mutex<HashMap<(String, String, String), Instant>>> = Laz
 pub(crate) struct Access {
     pub hub: Option<v1::HubAccess>,
     pub providers: Option<v1::ProviderAccess>,
-    /// The account local code's org-relative references name: this computer's at the run's Hub.
-    pub owner: Option<String>,
 }
 
 /// Why a run cannot be sent now.
@@ -303,19 +301,7 @@ impl Machines {
                 capability,
             }),
             providers,
-            owner: Some(facts.account),
         })
-    }
-
-    /// The account local code of a list item at `hub` names, as a run's send gives it (`finish_spec`): the item is the run's request
-    /// to the byte (cl-1123). None: signed out there.
-    pub(crate) async fn list_owner(&self, hub: &str) -> Option<String> {
-        let origin = match Origin::parse(hub) {
-            Ok(origin) => self.hubs.resolve(&origin).await,
-            Err(_) => self.hubs.hub.clone(),
-        };
-        self.hubs.client(&origin).ok()?;
-        self.hubs.facts(&origin).await.ok().map(|facts| facts.account)
     }
 
     /// The Hub access a machine's list (`PUT /v1/upcoming`, `/v1/prepare`) of `specs` at `hub` carries: what this computer's

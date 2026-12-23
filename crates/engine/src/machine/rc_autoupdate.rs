@@ -1332,7 +1332,6 @@ mod tests {
                 "from": { "runtime": "", "tensorfs": "" },
                 "to": { "runtime": "", "tensorfs": "" }
             },
-            "sdk_before": null,
             "binary": fake_launch,
             "dev": true,
             "manual_engine": true
@@ -1356,7 +1355,6 @@ mod tests {
                 "from": { "runtime": "", "tensorfs": "" },
                 "to": { "runtime": "", "tensorfs": "" }
             },
-            "sdk_before": null,
             "binary": fake_launch,
             "dev": false,
             "manual_engine": false

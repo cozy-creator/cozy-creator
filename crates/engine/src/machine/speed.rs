@@ -1,13 +1,13 @@
 //! What this rental measured of its own host, told to the Hub once per pod per signal (th-364),
 //! which ranks a host under its floor after every healthy one: its first download's pace where the link set it
-//! (`first_download`), and the first spawned executor's cold imports of the Runtime and torch. Each is one call,
+//! (`first_download`). Each is one call,
 //! never retried; a Hub without the route answers 404 and that is fine. A marker in the machine's state keeps a
 //! restarted Engine from reporting again. A loaded run's heat (cl-913: how much of it a GPU was held back for heat) is told
 //! at the first such run and whenever it turns hot or cool; a Hub from before it refuses the field,
 //! which is no harm. Its GPU power limit against the card's default (cl-1161) is told the same way, in a
 //! report of its own, so a Hub that refuses it still takes the heat.
 use super::hub::Hub;
-use ::api::hub::types::{WorkerDownload, WorkerGpuHeat, WorkerGpuPower, WorkerLinkFloor, WorkerProbe};
+use ::api::hub::types::{WorkerDownload, WorkerGpuHeat, WorkerGpuPower, WorkerLinkFloor};
 use std::{
     collections::VecDeque,
     path::PathBuf,
@@ -156,7 +156,7 @@ async fn first_download() {
         match said {
             Some(Said::Slow(bytes, time, floor)) => return slow(bytes, time, floor).await,
             Some(Said::Measured(bytes, time)) => {
-                return send("download", Some(WorkerDownload { bytes, seconds: time.as_secs_f64() }), None, None);
+                return send("download", WorkerDownload { bytes, seconds: time.as_secs_f64() });
             }
             None => {}
         }
@@ -180,19 +180,6 @@ async fn slow(bytes: u64, time: Duration, floor: WorkerLinkFloor) {
         Ok(false) => tracing::warn!("{measured}: the Hub keeps this rental here"),
         Err(refusal) => tracing::warn!("{measured}; the Hub took no word of it: {refusal}"),
     }
-}
-
-/// The first executor this pod spawned (an import-only parent, or a session no parent forks):
-/// its launch to Hello, which imports the interpreter's Runtime and with it torch, plus its Start's
-/// `torch_import` leg where torch is imported there. The same work on every host of an image,
-/// before any package is imported.
-pub(crate) fn imported(hello: Duration, stages: &[(String, f64)]) {
-    if REPORTER.get().is_none() || reported("cpu") {
-        return;
-    }
-    let leg = stages.iter().find(|(leg, _)| leg == "torch_import").map_or(0.0, |(_, ms)| ms / 1e3);
-    let seconds = hello.as_secs_f64() + leg;
-    send("cpu", None, Some(WorkerProbe { probe: "executor_import".into(), seconds }), None);
 }
 
 /// A loaded run on this pod ended with a GPU held back for heat `share` of its `seconds` busy, the most of its GPUs.
@@ -244,7 +231,7 @@ fn reported(signal: &str) -> bool {
 }
 
 /// One call for `signal`: only the caller that creates its marker sends it.
-fn send(signal: &'static str, download: Option<WorkerDownload>, cpu: Option<WorkerProbe>, heat: Option<WorkerGpuHeat>) {
+fn send(signal: &'static str, download: WorkerDownload) {
     let (Some(reporter), Some(path)) = (REPORTER.get(), marker(signal)) else {
         return;
     };
@@ -258,8 +245,8 @@ fn send(signal: &'static str, download: Option<WorkerDownload>, cpu: Option<Work
     }
     let hub = reporter.hub.clone();
     reporter.runtime.spawn(async move {
-        let what = format!("{download:?} {cpu:?}");
-        match hub.report_speed(download, cpu, heat, None).await {
+        let what = format!("{download:?}");
+        match hub.report_speed(Some(download), None, None, None).await {
             Ok(()) => tracing::info!("reported this host's {signal} speed to the Hub: {what}"),
             Err(refusal) => tracing::info!("the Hub took no {signal} speed report: {refusal}"),
         }

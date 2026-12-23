@@ -9,9 +9,6 @@ use std::{
     time::SystemTime,
 };
 
-/// The package a Runtime's built-in operations run as: every environment holds them.
-pub(crate) const BUILTIN_PACKAGE: &str = "runtime/operations";
-
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct Dependency {
     pub name: String,
@@ -33,72 +30,28 @@ pub(crate) struct Generation {
     /// The package's own installed files, hashed; empty when its installer recorded none.
     #[serde(default)]
     pub source_digest: String,
-    /// Other packages' Apps this environment holds as dependencies: a call calls them here.
-    #[serde(default)]
-    pub callees: Vec<Callee>,
-    /// Its own App's memoized functions' code closures (`module:export` -> identity), as this
-    /// machine's Runtime read them: what keys their memo; one without keys on `source_digest`.
-    #[serde(default)]
-    pub closures: std::collections::BTreeMap<String, String>,
-    /// What every run of it is told of the Runtime pair it holds (one of this machine's it did not
-    /// take, and why; uv's findings): empty for nothing.
-    #[serde(default)]
-    pub sdk_fallback: String,
-    /// The machine's development Runtime build this environment holds (`0.24.6+e9baf7a4`);
-    /// empty for a published Runtime.
-    #[serde(default)]
-    pub runtime_build: String,
-    /// The environment's identity: its lock, project, local dependencies and Runtime/TensorFS
-    /// pair (a release's generation is its environment). Memoized results key on it.
+    /// The environment's identity (a release's generation is its environment). Memoized results
+    /// key on it.
     #[serde(default)]
     pub environment: String,
 }
-/// Another package's App installed in an environment: its calls run as child runs of its own
-/// package, from the caller's environment.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub(crate) struct Callee {
-    pub distribution: String,
-    pub version: String,
-    pub application: String,
-    pub interface: serde_json::Value,
-    #[serde(default)]
-    pub source_digest: String,
-    pub package: String,
-}
 impl Generation {
-    /// True when this generation executes directly via a native Rust executor binary rather than
-    /// a Python virtual environment.
-    pub(crate) fn is_native(&self) -> bool {
-        self.native_executor.is_some()
-    }
-
-    /// True when this generation's executor supports multi-GPU groups without requiring
-    /// node-daemon `Hello::multi_lane` negotiation.
-    pub(crate) fn supports_multi_gpu_group(&self) -> bool {
-        self.native_executor.is_none()
-    }
-
     pub(crate) fn owns(&self, application: &str, package: &str) -> bool {
         self.app(application).is_some_and(|(expected, ..)| expected == package)
     }
 
-    /// The GPU groups the constructing entrypoints of this environment (its own App's and its
-    /// callees') run on `available` GPUs, smallest first: a workflow's allocation widths. None: no GPU.
+    /// The single-GPU group widths the constructing entrypoints of this generation run on
+    /// without node-daemon `Hello::multi_lane` negotiation. None: no GPU.
+    #[cfg(test)]
     pub(crate) fn groups(&self, available: usize) -> Vec<u32> {
-        let available = if self.supports_multi_gpu_group() {
-            available
-        } else {
-            available.min(1)
-        };
-        self.groups_for_available(available)
+        self.groups_for_available(available.min(1))
     }
 
-    /// Like [`Self::groups`], using an explicit pool-negotiated `available` GPU count (e.g.
-    /// unlocked to `N` when a live node-wide `cozy-runtime` daemon advertises `Hello::multi_lane > 0`).
+    /// The GPU groups the constructing entrypoints of this generation run on `available` GPUs,
+    /// smallest first (unlocked to `N` when a live node-wide `cozy-runtime` daemon advertises
+    /// `Hello::multi_lane > 0`). None: no GPU.
     pub(crate) fn groups_for_available(&self, available: usize) -> Vec<u32> {
-        let mut groups: Vec<u32> = std::iter::once(&self.interface)
-            .chain(self.callees.iter().map(|callee| &callee.interface))
-            .flat_map(api::interface::entrypoints)
+        let mut groups: Vec<u32> = api::interface::entrypoints(&self.interface)
             .map(api::interface::models)
             .filter(|models| models.iter().any(crate::gpu_service::constructed))
             .flat_map(|models| crate::gpu_service::group_degrees(models, 0, available))
@@ -107,20 +60,11 @@ impl Generation {
         groups.dedup();
         groups
     }
-    /// The widest of `groups`. 0: none.
-    pub(crate) fn widest_group(&self, available: usize) -> u32 {
-        self.groups(available).last().copied().unwrap_or(0)
-    }
-    /// The package an application of this environment belongs to (the root's or a callee's),
-    /// its release and its interface.
+
+    /// The package this generation's application belongs to, its release and its interface.
     pub(crate) fn app(&self, application: &str) -> Option<(&str, &str, &serde_json::Value)> {
-        if application.is_empty() || application == self.application {
-            return Some((&self.package, &self.version, &self.interface));
-        }
-        self.callees
-            .iter()
-            .find(|c| c.application == application)
-            .map(|c| (c.package.as_str(), c.version.as_str(), &c.interface))
+        (application.is_empty() || application == self.application)
+            .then_some((&self.package, &self.version, &self.interface))
     }
 }
 #[derive(Clone)]
@@ -248,16 +192,7 @@ impl HeldGeneration {
         if application.is_empty() || application == self.record.application {
             return Ok(self.clone());
         }
-        let callee = self.record.callees.iter().find(|c| c.application == application)
-            .ok_or_else(|| invalid("this environment holds no such application"))?;
-        let mut held = self.clone();
-        held.record.package = callee.package.clone();
-        held.record.version = callee.version.clone();
-        held.record.application = callee.application.clone();
-        held.record.interface = callee.interface.clone();
-        held.record.source_digest = callee.source_digest.clone();
-        held.record.closures.clear();
-        Ok(held)
+        Err(invalid("this environment holds no such application"))
     }
     pub(crate) fn retention(&self) -> Arc<File> {
         self.hold.clone()
@@ -291,5 +226,35 @@ impl HeldGeneration {
             inputs: vec![],
             ..Default::default()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_generation_json_with_retired_python_fields_deserializes() {
+        let raw = serde_json::json!({
+            "identity": "0123456789abcdef0123456789abcdef",
+            "package": "_/flux.3-klein",
+            "version": "0.1.0",
+            "application": "flux_3_klein:app",
+            "python": "",
+            "dependencies": [],
+            "interface": {},
+            "sdk": "native",
+            "sdk_fallback": "legacy fallback note",
+            "runtime_build": "0.24.6+deadbeef",
+            "environment": "0123456789abcdef0123456789abcdef",
+            "source_digest": "sha256:abc",
+            "callees": [],
+            "closures": {"m:f": "sha256:def"},
+        });
+        let record: Generation = serde_json::from_value(raw).expect("legacy generation.json must deserialize");
+        assert_eq!(record.identity, "0123456789abcdef0123456789abcdef");
+        assert_eq!(record.package, "_/flux.3-klein");
+        assert_eq!(record.application, "flux_3_klein:app");
+        assert_eq!(record.source_digest, "sha256:abc");
     }
 }

@@ -331,7 +331,7 @@ impl Lists {
                     let pkg = match item.spec.source.as_ref() {
                         Some(v1::Source::Release(rel)) => rel.package.clone(),
                         Some(v1::Source::Installation(alias)) => alias.clone(),
-                        Some(v1::Source::Local(_)) | None => String::new(),
+                        _ => String::new(),
                     };
                     let model = item
                         .spec
@@ -1485,7 +1485,7 @@ async fn put(
 ) -> Result<(), String> {
     let began = std::time::Instant::now();
     let (_, link) = machines.linked(machine).map_err(|e| e.into_message())?;
-    let mut access: HashMap<String, (Option<v1::HubAccess>, Option<String>)> = HashMap::new();
+    let mut access: HashMap<String, Option<v1::HubAccess>> = HashMap::new();
     for hub in hubs {
         if access.contains_key(&hub) {
             continue;
@@ -1494,17 +1494,12 @@ async fn put(
             .filter(|(held, _)| *held == hub)
             .map(|(_, item)| item.spec.clone())
             .collect();
-        access.insert(hub.clone(), (machines.list_access(&hub, machine, &specs).await?, machines.list_owner(&hub).await));
+        access.insert(hub.clone(), machines.list_access(&hub, machine, &specs).await?);
     }
-    // Each item with what its run's send gives a run (`finish_spec`): its Hub access, and for local code the account it names.
+    // Each item with what its run's send gives a run (`finish_spec`): its Hub access.
     let with = |(hub, item): (String, v1::Predicted)| {
-        let (hub, owner) = access.get(&hub).cloned().unwrap_or_default();
-        let local = matches!(item.spec.source, Some(v1::Source::Local(_))) && item.spec.owner.is_empty();
-        let owner = match (local, owner) {
-            (true, Some(owner)) => owner,
-            _ => item.spec.owner.clone(),
-        };
-        v1::Predicted { spec: v1::RunSpec { hub, owner, ..item.spec }, ..item }
+        let hub = access.get(&hub).cloned().flatten();
+        v1::Predicted { spec: v1::RunSpec { hub, ..item.spec }, ..item }
     };
     let accessed = began.elapsed().as_millis();
     // Each is taken at once and admitted behind the answer: one refused says so in its readiness (cl-1123).
