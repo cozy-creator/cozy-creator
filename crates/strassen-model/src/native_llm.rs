@@ -309,9 +309,9 @@ pub fn cozytensors_uses_ggml_encoding(ckpt: &Checkpoint, component: Option<&str>
     })
 }
 
-fn validate_cozytensors_component_encodings(comp: &CozyComponent) -> Result<()> {
+fn validate_cozytensors_component_encodings(comp: &CozyComponent, headless: bool) -> Result<()> {
     for t in &comp.tensors {
-        if is_lm_head_key(&t.key) {
+        if headless && is_lm_head_key(&t.key) {
             continue;
         }
         match &t.body {
@@ -418,7 +418,33 @@ pub fn inspect_cozytensors_te_arch(
     // For architectures eligible for native execution, also verify tensor encodings upfront so
     // `check_te_binding_servable` refuses unsupported quantized formats honestly at Load.
     if arch.to_native_llm().is_some() {
-        validate_cozytensors_component_encodings(comp)?;
+        validate_cozytensors_component_encodings(comp, true)?;
+    }
+    Ok(arch)
+}
+
+/// Metadata-only architecture + encoding probe for a generative TensorFS `.cozytensors` LLM/VLM
+/// checkpoint (validates LM-head encodings as well as trunk/vision layers; zero weight reads).
+pub fn inspect_cozytensors_llm_arch(
+    ckpt: &Checkpoint,
+    component: Option<&str>,
+) -> Result<DetectedTeArch> {
+    let comp = select_llm_component(ckpt, component)?;
+    if comp.tensors.is_empty() {
+        return Err(Error::Unsupported(format!(
+            "cozytensors component {:?} has 0 tensors (opaque bundled asset; no native loader)",
+            comp.name
+        )));
+    }
+    let raw_cfg = resolve_cozytensors_raw_config(ckpt, comp)?;
+    let arch = DetectedTeArch::from_config_json(&raw_cfg).ok_or_else(|| {
+        Error::Unsupported(format!(
+            "cozytensors component {:?} config does not identify a supported LLM architecture",
+            comp.name
+        ))
+    })?;
+    if arch.to_native_llm().is_some() {
+        validate_cozytensors_component_encodings(comp, false)?;
     }
     Ok(arch)
 }
@@ -477,6 +503,9 @@ fn gguf_kv_json_to_hf_json(raw: &Json) -> Result<Json> {
     }
     if let Some(v) = get_u64("feed_forward_length") {
         out.insert("intermediate_size".into(), Json::from(v));
+    }
+    if let Some(v) = get_u64("context_length") {
+        out.insert("max_position_embeddings".into(), Json::from(v));
     }
     let vocab = obj
         .get("tokenizer.ggml.tokens")
@@ -799,6 +828,21 @@ fn load_cozytensors_llm_tokenizer(
     )))
 }
 
+fn sync_vision_token_ids_from_tokenizer(vision: &mut Qwen3VlVisionConfig, tok: &Tokenizer) {
+    if let Some(id) = tok.token_to_id("<|vision_start|>") {
+        vision.vision_start_token_id = id;
+    }
+    if let Some(id) = tok.token_to_id("<|vision_end|>") {
+        vision.vision_end_token_id = id;
+    }
+    if let Some(id) = tok.token_to_id("<|image_pad|>") {
+        vision.image_pad_token_id = id;
+    }
+    if let Some(id) = tok.token_to_id("<|video_pad|>") {
+        vision.video_pad_token_id = id;
+    }
+}
+
 fn count_retained_layers(store: &CheckpointWeightStore, slot: &str, declared: usize) -> usize {
     let mut n = 0usize;
     while n < declared {
@@ -828,7 +872,7 @@ pub fn mount_cozytensors_llm_into_store(
             comp.name
         )));
     }
-    validate_cozytensors_component_encodings(comp)?;
+    validate_cozytensors_component_encodings(comp, headless)?;
 
     let raw_cfg = resolve_cozytensors_raw_config(ckpt, comp)?;
     let detected = DetectedTeArch::from_config_json(&raw_cfg).ok_or_else(|| {
@@ -883,13 +927,15 @@ pub fn mount_cozytensors_llm_into_store(
         }
         let n = sibling.name.to_ascii_lowercase();
         if (n == "visual" || n == "vision" || n == "vision_tower")
-            && validate_cozytensors_component_encodings(sibling).is_ok()
+            && validate_cozytensors_component_encodings(sibling, false).is_ok()
         {
             let _ = store.mount(
                 CheckpointMount::new(slot, Arc::clone(ckpt), &sibling.name).with_hf_llm_aliases(),
             );
         }
     }
+
+    let tokenizer = load_cozytensors_llm_tokenizer(ckpt, comp, &raw_cfg)?;
 
     let retained_hint = raw_cfg
         .get("cozy_h3")
@@ -928,6 +974,7 @@ pub fn mount_cozytensors_llm_into_store(
             cfg.layers = retained;
             if let Some(ref mut v) = cfg.vision {
                 apply_qwen3vl_preprocessor_overrides(ckpt, comp, v);
+                sync_vision_token_ids_from_tokenizer(v, &tokenizer);
             }
             let has_vis = cfg.vision.is_some()
                 && (store.contains(slot, "v.patch_embd.weight")
@@ -942,6 +989,7 @@ pub fn mount_cozytensors_llm_into_store(
                 .map_err(|e| Error::Config(e.to_string()))?;
             if uses_gguf_keys {
                 cfg.zero_centered_rmsnorm = false;
+                cfg.gdn_repeat_interleave = false;
             }
             let declared = cfg.trunk_layers;
             let mut retained = count_retained_layers(store, slot, declared);
@@ -952,15 +1000,21 @@ pub fn mount_cozytensors_llm_into_store(
             if cfg.layer_is_recurrent.len() > retained {
                 cfg.layer_is_recurrent.truncate(retained);
             }
+            if let Some(ref mut v) = cfg.vision {
+                apply_qwen3vl_preprocessor_overrides(ckpt, comp, v);
+                sync_vision_token_ids_from_tokenizer(v, &tokenizer);
+            }
+            let has_vis = cfg.vision.is_some()
+                && (store.contains(slot, "v.patch_embd.weight")
+                    || store.contains(slot, "v.patch_embd.0.weight"));
             let hidden = cfg.hidden_size;
             let json = serde_json::to_value(&cfg)
                 .map_err(|e| Error::Config(format!("serialize Qwen35Config: {e}")))?;
-            (json, declared, retained, hidden, false)
+            (json, declared, retained, hidden, has_vis)
         }
     };
 
     let has_output_norm = store.contains(slot, "output_norm.weight");
-    let tokenizer = load_cozytensors_llm_tokenizer(ckpt, comp, &raw_cfg)?;
 
     Ok(MountedNativeLlm {
         arch,
@@ -1195,6 +1249,17 @@ pub fn mount_gguf_llm_into_store(
         }
     };
 
+    // Load tokenizer first so vision special token IDs (`<|vision_start|>`, `<|image_pad|>`,
+    // `<|video_pad|>`) can be synced accurately for both Qwen3-VL and Qwen3.5.
+    let tokenizer = if let Some(parent) = gguf_path.parent()
+        && parent.join("tokenizer.json").is_file()
+    {
+        Tokenizer::from_hf_dir(parent)?
+    } else {
+        meta.build_tokenizer()
+            .map_err(|e| Error::Unsupported(format!("GGUF tokenizer load: {e}")))?
+    };
+
     let (config_json, declared_layers, retained_layers, hidden_size, has_vision) = match arch {
         NativeLlmArch::Qwen3 => {
             let mut cfg = Qwen3Config::from_hf_config_json(&hf_cfg_bytes)
@@ -1237,6 +1302,9 @@ pub fn mount_gguf_llm_into_store(
                 cfg.deepstack_layers = vcfg.deepstack_visual_indexes.len();
                 cfg.vision = Some(vcfg);
             }
+            if let Some(ref mut v) = cfg.vision {
+                sync_vision_token_ids_from_tokenizer(v, &tokenizer);
+            }
             let has_vis = cfg.vision.is_some()
                 && (store.contains(slot, "v.patch_embd.weight")
                     || store.contains(slot, "v.patch_embd.0.weight"));
@@ -1248,30 +1316,37 @@ pub fn mount_gguf_llm_into_store(
         NativeLlmArch::Qwen35 => {
             let mut cfg = Qwen35Config::from_hf_config_json(&hf_cfg_bytes)
                 .map_err(|e| Error::Config(e.to_string()))?;
-            // GGUF Qwen3.5 RMSNorm weights already fold `+1.0`.
+            // GGUF Qwen3.5 RMSNorm weights fold `+1.0` and permute GDN V/Z/A/B/out_proj heads to `h % Hk`.
             cfg.zero_centered_rmsnorm = false;
+            cfg.gdn_repeat_interleave = false;
             let declared = cfg.trunk_layers;
             let retained = count_retained_layers(store, slot, declared);
             cfg.trunk_layers = retained;
             if cfg.layer_is_recurrent.len() > retained {
                 cfg.layer_is_recurrent.truncate(retained);
             }
+            if cfg.vision.is_none()
+                && let Some(ref mm) = mm_meta
+            {
+                let vcfg = build_qwen3vl_vision_config_from_mmproj(
+                    store,
+                    slot,
+                    mm,
+                    cfg.hidden_size,
+                )?;
+                cfg.vision = Some(vcfg);
+            }
+            if let Some(ref mut v) = cfg.vision {
+                sync_vision_token_ids_from_tokenizer(v, &tokenizer);
+            }
+            let has_vis = cfg.vision.is_some()
+                && (store.contains(slot, "v.patch_embd.weight")
+                    || store.contains(slot, "v.patch_embd.0.weight"));
             let hidden = cfg.hidden_size;
             let json = serde_json::to_value(&cfg)
                 .map_err(|e| Error::Config(format!("serialize Qwen35Config: {e}")))?;
-            (json, declared, retained, hidden, false)
+            (json, declared, retained, hidden, has_vis)
         }
-    };
-
-    // Load tokenizer: prefer sibling `tokenizer.json` (+ `tokenizer_config.json`), fallback to
-    // embedded GGUF vocabulary & merges via `GgufMetadata::build_tokenizer()`.
-    let tokenizer = if let Some(parent) = gguf_path.parent()
-        && parent.join("tokenizer.json").is_file()
-    {
-        Tokenizer::from_hf_dir(parent)?
-    } else {
-        meta.build_tokenizer()
-            .map_err(|e| Error::Unsupported(format!("GGUF tokenizer load: {e}")))?
     };
 
     let mut approx_weight_bytes = std::fs::metadata(gguf_path).map(|m| m.len()).unwrap_or(0);

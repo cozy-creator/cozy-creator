@@ -148,6 +148,50 @@ impl GpuGrantLedger {
         Ok(token)
     }
 
+    fn rollback_release(&mut self, key: &RunKey, grant_token: &str) {
+        if let Some(entry) = self.grants.get_mut(key) {
+            if entry.suspended_token.as_deref() == Some(grant_token) {
+                entry.suspended_token = None;
+                let pinned = entry.pinned_bytes;
+                self.suspended_grants = self.suspended_grants.saturating_sub(1);
+                self.suspended_pinned_bytes = self.suspended_pinned_bytes.saturating_sub(pinned);
+                self.active_grants = self.active_grants.saturating_add(1);
+                self.active_pinned_bytes = self.active_pinned_bytes.saturating_add(pinned);
+                self.release_count = self.release_count.saturating_sub(1);
+                self.refused_count = self.refused_count.saturating_add(1);
+            }
+        }
+    }
+
+    fn validate_suspended_token(&mut self, key: &RunKey, grant_token: &str) -> Result<(), String> {
+        let Some(entry) = self.grants.get(key) else {
+            self.refused_count = self.refused_count.saturating_add(1);
+            return Err("no grant registered for parent".into());
+        };
+        let Some(expected) = entry.suspended_token.as_deref() else {
+            self.refused_count = self.refused_count.saturating_add(1);
+            return Err("parent GPU grant is not currently suspended".into());
+        };
+        if expected != grant_token {
+            self.refused_count = self.refused_count.saturating_add(1);
+            return Err(format!("grant_token mismatch: unexpected {grant_token:?}"));
+        }
+        Ok(())
+    }
+
+    fn record_reacquire_refused(&mut self, key: &RunKey, grant_token: &str) {
+        if let Some(entry) = self.grants.get_mut(key) {
+            if entry.suspended_token.as_deref() == Some(grant_token) {
+                let pinned = entry.pinned_bytes;
+                entry.suspended_token = None;
+                self.suspended_grants = self.suspended_grants.saturating_sub(1);
+                self.suspended_pinned_bytes = self.suspended_pinned_bytes.saturating_sub(pinned);
+                self.grants.remove(key);
+            }
+        }
+        self.refused_count = self.refused_count.saturating_add(1);
+    }
+
     fn try_reacquire(&mut self, key: &RunKey, grant_token: &str) -> Result<Option<String>, String> {
         let Some(entry) = self.grants.get(key) else {
             self.refused_count = self.refused_count.saturating_add(1);
@@ -871,14 +915,15 @@ impl Calls {
                     .upgrade()
                     .ok_or_else(|| io::Error::other("the machine is stopping"))?;
                 let record = service.engine.get(&parent.id)?;
-                let pool_supports_suspension = service
-                    .pool()
+                let pool = service.pool();
+                let pool_supports_suspension = pool
+                    .as_ref()
                     .is_some_and(|p| p.supports_gpu_parent_suspension());
-                let fallback_pinned = service
-                    .pool()
+                let fallback_pinned = pool
+                    .as_ref()
                     .map(|p| p.scheduler().shared_pool().pinned_bytes())
                     .unwrap_or(0);
-                let res = handle_gpu_release_with_ledger(
+                let mut res = handle_gpu_release_with_ledger(
                     &self.gpu_grants,
                     &self.gpu_grants_cv,
                     frame.seq,
@@ -888,10 +933,21 @@ impl Calls {
                     &parent.id,
                     fallback_pinned,
                 );
-                if res.is_ok() && record.invocation.parent.is_empty() {
-                    if let Some(pool) = service.pool() {
-                        let root = service.engine.root_key(record.root_seq());
-                        pool.release(&service.engine, &root);
+                if let Ok(ref ans) = res {
+                    if ans.state == "released" {
+                        if let Some(ref pool) = pool {
+                            if let Err(reason) = pool.release(&parent.key, &ans.result) {
+                                {
+                                    let mut ledger = self
+                                        .gpu_grants
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    ledger.rollback_release(&parent.key, &ans.result);
+                                    self.gpu_grants_cv.notify_all();
+                                }
+                                res = Err(("gpu_release_refused", reason));
+                            }
+                        }
                     }
                 }
                 res
@@ -901,33 +957,75 @@ impl Calls {
                     .service
                     .upgrade()
                     .ok_or_else(|| io::Error::other("the machine is stopping"))?;
-                let mut ledger = self.gpu_grants.lock().unwrap_or_else(|e| e.into_inner());
-                loop {
-                    if self.stopped.load(Ordering::Acquire) {
-                        break Err(("gpu_reacquire_refused", "machine is stopping".into()));
-                    }
-                    if service
-                        .engine
-                        .get(&parent.id)
-                        .is_ok_and(|r| r.cancel_actor.is_some())
-                    {
-                        break Err(("gpu_reacquire_refused", "parent run was canceled".into()));
-                    }
-                    match ledger.try_reacquire(&parent.key, &reacq.grant_token) {
-                        Ok(Some(token)) => {
-                            self.gpu_grants_cv.notify_all();
-                            let mut answer = Answer::ok(frame.seq);
-                            answer.state = "reacquired".into();
-                            answer.result = token;
-                            break Ok(answer);
+                if self.stopped.load(Ordering::Acquire) {
+                    Err(("gpu_reacquire_refused", "machine is stopping".into()))
+                } else if service
+                    .engine
+                    .get(&parent.id)
+                    .is_ok_and(|r| r.cancel_actor.is_some())
+                {
+                    Err(("gpu_reacquire_refused", "parent run was canceled".into()))
+                } else {
+                    let token_check = {
+                        let mut ledger = self.gpu_grants.lock().unwrap_or_else(|e| e.into_inner());
+                        ledger.validate_suspended_token(&parent.key, &reacq.grant_token)
+                    };
+                    if let Err(reason) = token_check {
+                        Err(("gpu_reacquire_refused", reason))
+                    } else {
+                        let pool_res = match service.pool() {
+                            Some(pool) if pool.supports_gpu_parent_suspension() => {
+                                pool.reacquire(&parent.key, &reacq.grant_token)
+                            }
+                            _ => Ok(()),
+                        };
+                        match pool_res {
+                            Err(reason) => {
+                                let mut ledger =
+                                    self.gpu_grants.lock().unwrap_or_else(|e| e.into_inner());
+                                ledger.record_reacquire_refused(&parent.key, &reacq.grant_token);
+                                self.gpu_grants_cv.notify_all();
+                                Err(("gpu_reacquire_refused", reason))
+                            }
+                            Ok(()) => {
+                                let mut ledger =
+                                    self.gpu_grants.lock().unwrap_or_else(|e| e.into_inner());
+                                loop {
+                                    if self.stopped.load(Ordering::Acquire) {
+                                        break Err((
+                                            "gpu_reacquire_refused",
+                                            "machine is stopping".into(),
+                                        ));
+                                    }
+                                    if service
+                                        .engine
+                                        .get(&parent.id)
+                                        .is_ok_and(|r| r.cancel_actor.is_some())
+                                    {
+                                        break Err((
+                                            "gpu_reacquire_refused",
+                                            "parent run was canceled".into(),
+                                        ));
+                                    }
+                                    match ledger.try_reacquire(&parent.key, &reacq.grant_token) {
+                                        Ok(Some(token)) => {
+                                            self.gpu_grants_cv.notify_all();
+                                            let mut answer = Answer::ok(frame.seq);
+                                            answer.state = "reacquired".into();
+                                            answer.result = token;
+                                            break Ok(answer);
+                                        }
+                                        Ok(None) => {
+                                            ledger = self
+                                                .gpu_grants_cv
+                                                .wait(ledger)
+                                                .unwrap_or_else(|e| e.into_inner());
+                                        }
+                                        Err(reason) => break Err(("gpu_reacquire_refused", reason)),
+                                    }
+                                }
+                            }
                         }
-                        Ok(None) => {
-                            ledger = self
-                                .gpu_grants_cv
-                                .wait(ledger)
-                                .unwrap_or_else(|e| e.into_inner());
-                        }
-                        Err(reason) => break Err(("gpu_reacquire_refused", reason)),
                     }
                 }
             }
@@ -1839,6 +1937,48 @@ mod wasm_invocable_tests {
         assert_eq!(err2.0, "gpu_release_refused");
         assert_eq!(err2.1, GPU_PARENT_SUSPENSION_UNSUPPORTED);
         assert_eq!(gpu_grants.lock().unwrap().snapshot().refused_count, 2);
+
+        // When Pool::release IS implemented (`pool_supports_suspension == true`):
+        // - degree == 1 succeeds with `state == "released"` and a non-empty grant token!
+        // - degree >= 2 (multi-GPU gang) STILL refuses loudly with `gpu_release_refused`!
+        let ok1 = handle_gpu_release_with_ledger(
+            &gpu_grants,
+            &gpu_grants_cv,
+            4,
+            1,
+            true,
+            &parent_key,
+            "run-parent-gpu",
+            512 << 20,
+        )
+        .expect("degree == 1 must succeed when Pool::release is implemented");
+        assert!(ok1.ok);
+        assert_eq!(ok1.state, "released");
+        assert!(!ok1.result.is_empty());
+        assert_eq!(gpu_grants.lock().unwrap().snapshot().suspended_grants, 1);
+
+        // Rollback restores active grant cleanly if Pool::release declines downstream.
+        gpu_grants
+            .lock()
+            .unwrap()
+            .rollback_release(&parent_key, &ok1.result);
+        assert_eq!(gpu_grants.lock().unwrap().snapshot().active_grants, 1);
+        assert_eq!(gpu_grants.lock().unwrap().snapshot().suspended_grants, 0);
+
+        let gang_key = RunKey::new(None, "run-parent-gang-2");
+        let gang_err = handle_gpu_release_with_ledger(
+            &gpu_grants,
+            &gpu_grants_cv,
+            5,
+            2,
+            true,
+            &gang_key,
+            "run-parent-gang-2",
+            512 << 20,
+        )
+        .expect_err("multi-GPU gang parent must still refuse single-rank release");
+        assert_eq!(gang_err.0, "gpu_release_refused");
+        assert!(gang_err.1.contains("multi-GPU"));
     }
 
     #[test]

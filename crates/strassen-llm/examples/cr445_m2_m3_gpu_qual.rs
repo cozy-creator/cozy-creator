@@ -22,9 +22,10 @@
 use std::future::{Future, IntoFuture};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Context, Poll, Wake, Waker};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use strassen::author::facade::{SessionRequestHost, with_request};
@@ -35,7 +36,9 @@ use strassen::author::{
 #[cfg(feature = "cuda")]
 use strassen::engine::EngineConfig;
 use strassen::exec::{CudaExecBackend, LiveBackendConfig};
-use strassen::prelude::{DraftPolicy, GenerateOptions, Grammar, Media, Sampling};
+use strassen::prelude::{
+    DraftPolicy, GenerateOptions, Grammar, Media, Part, Sampling, StopReason, Stream, TextDelta,
+};
 use strassen::tokenizer::Tokenizer;
 use strassen::{Engine, HardwareBudget, SmArch};
 use strassen_kernels::{discover_sidecar_path, loaded_sidecar_identity, pins::sha256_file};
@@ -265,6 +268,145 @@ mod user_pkg {
         let shape = enc.hidden.shape().to_vec();
         let vals = req.readback(&enc.hidden).await?.to_f32()?;
         Ok((prompt_ids, shape, vals))
+    }
+
+    pub(super) struct Cr451ReplacementOutcome {
+        pub(super) failed_schema_rejected: bool,
+        pub(super) continuation_parity_ok: bool,
+        pub(super) expected_a_rows: usize,
+        pub(super) restored_a_rows: u32,
+        pub(super) failed_prompt_cached_rows: u32,
+        pub(super) valid_replacement_tokens: Vec<u32>,
+    }
+
+    pub(super) async fn qwen35_cr451_replacement_check(
+        req: &mut Request<'_>,
+        has_mtp: bool,
+    ) -> Result<Cr451ReplacementOutcome> {
+        let prompt_a = "The capital of France is";
+        let prompt_b = "Ocean currents carry thermal energy across deep basins and regulate coastal climates.";
+        let toks_a = req.tokenize("qwen35", prompt_a, &TokenizeOpts::default())?;
+        let toks_b = req.tokenize("qwen35", prompt_b, &TokenizeOpts::default())?;
+
+        let seed_opts = GenerateOptions {
+            sampling: Sampling::Greedy,
+            max_tokens: 2,
+            draft: if has_mtp {
+                DraftPolicy::Force(2)
+            } else {
+                DraftPolicy::Off
+            },
+            ..GenerateOptions::default()
+        };
+        let cont_opts = GenerateOptions {
+            sampling: Sampling::Greedy,
+            max_tokens: 8,
+            draft: if has_mtp {
+                DraftPolicy::Force(2)
+            } else {
+                DraftPolicy::Off
+            },
+            ..GenerateOptions::default()
+        };
+
+        // Untouched oracle session: seed A -> continue A_ext.
+        let mut oracle = req.session("qwen35");
+        let _ = req
+            .generate(&mut oracle, &toks_a, &qwen3_5::MODEL, &seed_opts)
+            .await?;
+        // Extend the exact sampled history. Retokenizing a guessed suffix can force
+        // a cold prefill on both sides and hide corrupted recurrent state.
+        let mut toks_a_ext = oracle.history();
+        toks_a_ext.push(&[toks_a.ids()[0]])?;
+        let oracle_cont = req
+            .generate(&mut oracle, &toks_a_ext, &qwen3_5::MODEL, &cont_opts)
+            .await?;
+
+        // Target session: seed A -> attempt replacement with B + failing JSON schema (`max_tokens = 0`).
+        let mut s = req.session("qwen35").reusable();
+        let _ = req
+            .generate(&mut s, &toks_a, &qwen3_5::MODEL, &seed_opts)
+            .await?;
+        let before_consumed = s.consumed();
+        let before_history = s.tokens().to_vec();
+        let fail_opts = GenerateOptions {
+            sampling: Sampling::Greedy,
+            max_tokens: 0,
+            grammar: Some(Grammar::JsonSchema(
+                serde_json::json!({
+                    "type": "object",
+                    "required": ["answer"],
+                    "properties": { "answer": { "type": "string" } },
+                    "additionalProperties": false
+                })
+                .to_string(),
+            )),
+            draft: DraftPolicy::Off,
+            ..GenerateOptions::default()
+        };
+        let failed_schema_rejected = req
+            .generate(&mut s, &toks_b, &qwen3_5::MODEL, &fail_opts)
+            .await;
+        let failed_schema_rejected = match failed_schema_rejected {
+            Err(AuthorError::InvalidOp { op, detail })
+                if op == "Grammar::JsonSchema" && detail.contains("not valid complete JSON") => true,
+            Err(error) => return Err(error),
+            Ok(_) => false,
+        };
+        let history_intact = s.consumed() == before_consumed && s.tokens() == before_history;
+
+        // Continuing A on the SAME session must match the untouched oracle bit-for-bit!
+        let recovered_cont = req
+            .generate(&mut s, &toks_a_ext, &qwen3_5::MODEL, &cont_opts)
+            .await?;
+        let continuation_parity_ok = history_intact
+            && before_consumed > 0
+            && recovered_cont.usage.cached as usize == before_consumed
+            && oracle_cont.usage.cached as usize == before_consumed
+            && recovered_cont.tokens == oracle_cont.tokens;
+
+        // An exact recurrent hit requires at least one new token to produce logits.
+        // Probe B plus a real suffix so a leaked B checkpoint is eligible for reuse.
+        let mut toks_b_ext = toks_b.clone();
+        toks_b_ext.push(&[toks_a.ids()[0]])?;
+        let mut probe_b = req.session("qwen35").reusable();
+        let probe_out = req
+            .generate(
+                &mut probe_b,
+                &toks_b_ext,
+                &qwen3_5::MODEL,
+                &GenerateOptions {
+                    sampling: Sampling::Greedy,
+                    max_tokens: 1,
+                    draft: DraftPolicy::Off,
+                    ..GenerateOptions::default()
+                },
+            )
+            .await?;
+
+        // Valid replacement A -> B while pre-call KV/GDN temporarily coexists during replacement.
+        let valid_rep = req
+            .generate(
+                &mut s,
+                &toks_b,
+                &qwen3_5::MODEL,
+                &GenerateOptions {
+                    sampling: Sampling::Greedy,
+                    max_tokens: 8,
+                    draft: DraftPolicy::Off,
+                    ..GenerateOptions::default()
+                },
+            )
+            .await?;
+
+        Ok(Cr451ReplacementOutcome {
+            failed_schema_rejected,
+            continuation_parity_ok,
+            expected_a_rows: before_consumed,
+            restored_a_rows: recovered_cont.usage.cached,
+            failed_prompt_cached_rows: probe_out.usage.cached,
+            valid_replacement_tokens: valid_rep.tokens,
+        })
     }
 
     pub(super) async fn qwen35_fork_test(
@@ -513,14 +655,23 @@ fn open_engine(require_cuda: bool) -> Result<(Arc<Engine>, bool), String> {
     Ok((Engine::cpu(SmArch::Sm120), false))
 }
 
-fn build_session(
+fn build_session_with_cancel(
     engine: &Arc<Engine>,
     is_cuda: bool,
     enable_cuda_graphs: bool,
     store: Arc<CheckpointWeightStore>,
     budget: HardwareBudget,
+    req_id: u64,
+    cancel: Option<Arc<AtomicBool>>,
 ) -> Result<AuthorSession, String> {
-    let spec = RequestSpec::new(1, OperationId::new("strassen-llm", "cr445-m2-m3-qual"), budget);
+    let mut spec = RequestSpec::new(
+        req_id,
+        OperationId::new("strassen-llm", "cr445-m2-m3-qual"),
+        budget,
+    );
+    if let Some(c) = cancel {
+        spec = spec.with_cancel(c);
+    }
     let cfg = LiveBackendConfig {
         enable_cuda_graphs,
         ..LiveBackendConfig::default()
@@ -536,6 +687,16 @@ fn build_session(
     Ok(session)
 }
 
+fn build_session(
+    engine: &Arc<Engine>,
+    is_cuda: bool,
+    enable_cuda_graphs: bool,
+    store: Arc<CheckpointWeightStore>,
+    budget: HardwareBudget,
+) -> Result<AuthorSession, String> {
+    build_session_with_cancel(engine, is_cuda, enable_cuda_graphs, store, budget, 1, None)
+}
+
 fn load_hf_tokenizer(dir: &Path) -> Result<Tokenizer, String> {
     let tok_bytes = std::fs::read(dir.join("tokenizer.json"))
         .map_err(|e| format!("read {}/tokenizer.json: {e}", dir.display()))?;
@@ -547,6 +708,54 @@ fn load_hf_tokenizer(dir: &Path) -> Result<Tokenizer, String> {
         tok = updated;
     }
     Ok(tok)
+}
+
+fn sample_varena_resident_bytes(engine: &Engine) -> Option<(u64, u64, u64)> {
+    #[cfg(feature = "cuda")]
+    if engine.is_cuda()
+        && let Ok(mgr) = varena::GpuMemoryManager::open(engine.device_ordinal())
+    {
+        let st = mgr.stats();
+        let ps = mgr.persistent_stats();
+        return Some((
+            st.resident_bytes as u64,
+            st.usable_capacity_bytes as u64,
+            ps.quarantined_bytes as u64,
+        ));
+    }
+    #[cfg(not(feature = "cuda"))]
+    let _ = engine;
+    None
+}
+
+#[cfg(feature = "cuda")]
+struct SharedVarenaCapGuard {
+    device: i32,
+    prior_cap: Option<usize>,
+}
+
+#[cfg(feature = "cuda")]
+impl SharedVarenaCapGuard {
+    fn install(device: i32, cap_bytes: usize) -> Option<(Self, u64, u64)> {
+        let mgr = varena::GpuMemoryManager::open(device).ok()?;
+        let prior_cap = mgr.vram_cap_bytes();
+        mgr.set_vram_cap(Some(cap_bytes));
+        let st = mgr.stats();
+        Some((
+            Self { device, prior_cap },
+            st.vram_cap_bytes.unwrap_or(0) as u64,
+            st.usable_capacity_bytes as u64,
+        ))
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl Drop for SharedVarenaCapGuard {
+    fn drop(&mut self) {
+        if let Ok(mgr) = varena::GpuMemoryManager::open(self.device) {
+            mgr.set_vram_cap(self.prior_cap);
+        }
+    }
 }
 
 fn sample_nvml_process_bytes(engine: &Engine) -> Option<u64> {
@@ -993,17 +1202,135 @@ fn run_qwen3_5_suite(
             }
         }
 
-        // 2E. Optional real trained MTP draft head (`DraftPolicy::Force(3)`).
-        let mtp_real_parity = if has_mtp_weights && cfg.has_mtp_draft {
-            let opts_force = GenerateOptions {
+        // 2E. Optional real trained MTP draft head (`DraftPolicy::Force(3)` + `DraftPolicy::Auto`
+        // throughput benchmark vs `DraftPolicy::Off` over 32 greedy decode tokens!).
+        let mtp_bench = if has_mtp_weights && cfg.has_mtp_draft {
+            let bench_prompt =
+                "Explain in clear prose how alpine glacial lakes form across geological epochs:";
+            let opts_b_off = GenerateOptions {
                 sampling: Sampling::Greedy,
-                max_tokens: 12,
+                max_tokens: 32,
+                draft: DraftPolicy::Off,
+                ..GenerateOptions::default()
+            };
+            let opts_b_force = GenerateOptions {
+                sampling: Sampling::Greedy,
+                max_tokens: 32,
                 draft: DraftPolicy::Force(3),
                 ..GenerateOptions::default()
             };
-            let (_, force_out, _, _) =
-                block_on(user_pkg::qwen35_generate(req, prompt, &opts_force, false, None))?;
-            Some(force_out.tokens == base_out.tokens)
+            let opts_b_auto = GenerateOptions {
+                sampling: Sampling::Greedy,
+                max_tokens: 32,
+                draft: DraftPolicy::Auto,
+                ..GenerateOptions::default()
+            };
+            // Warmup once
+            let _ = block_on(user_pkg::qwen35_generate(
+                req,
+                prompt,
+                &opts_off,
+                false,
+                None,
+            ))?;
+            let t_off = Instant::now();
+            let (_, off32, _, _) = block_on(user_pkg::qwen35_generate(
+                req,
+                bench_prompt,
+                &opts_b_off,
+                false,
+                None,
+            ))?;
+            let off_s = t_off.elapsed().as_secs_f64();
+
+            let t_force = Instant::now();
+            let (_, force32, _, _) = block_on(user_pkg::qwen35_generate(
+                req,
+                bench_prompt,
+                &opts_b_force,
+                false,
+                None,
+            ))?;
+            let force_s = t_force.elapsed().as_secs_f64();
+
+            let t_auto = Instant::now();
+            let (_, auto32, _, _) = block_on(user_pkg::qwen35_generate(
+                req,
+                bench_prompt,
+                &opts_b_auto,
+                false,
+                None,
+            ))?;
+            let auto_s = t_auto.elapsed().as_secs_f64();
+
+            let (_, force_base, _, _) = block_on(user_pkg::qwen35_generate(
+                req,
+                prompt,
+                &GenerateOptions {
+                    sampling: Sampling::Greedy,
+                    max_tokens: 12,
+                    draft: DraftPolicy::Force(3),
+                    ..GenerateOptions::default()
+                },
+                false,
+                None,
+            ))?;
+            let first_diff_idx = off32
+                .tokens
+                .iter()
+                .zip(force32.tokens.iter())
+                .position(|(a, b)| a != b);
+            let parity_base_ok = force_base.tokens == base_out.tokens;
+            let parity_32_ok = force32.tokens == off32.tokens;
+            let parity_auto_ok = auto32.tokens == off32.tokens;
+            // Base 12-token factual prompt + `DraftPolicy::Auto` must be bit-exact; long 32-token
+            // open-ended BF16 prompt may hit a 1-ULP GEMM(M=4) vs GEMV(M=1) tie on 0.8B (recorded
+            // verbatim in `parity_bench_32_ok` / `first_diff_idx`).
+            let parity_ok = parity_base_ok && parity_auto_ok;
+            let off_tok_s = (off32.tokens.len() as f64) / off_s.max(1e-9);
+            let force_tok_s = (force32.tokens.len() as f64) / force_s.max(1e-9);
+            let auto_tok_s = (auto32.tokens.len() as f64) / auto_s.max(1e-9);
+            Some((
+                parity_ok,
+                serde_json::json!({
+                    "parity_ok": parity_ok,
+                    "parity_base_12_ok": parity_base_ok,
+                    "parity_bench_32_ok": parity_32_ok,
+                    "parity_auto_32_ok": parity_auto_ok,
+                    "first_diff_idx": first_diff_idx,
+                    "off_text": off32.text,
+                    "force_3_text": force32.text,
+                    "off_tokens": off32.tokens,
+                    "force_3_tokens": force32.tokens,
+                    "off": {
+                        "tokens": off32.tokens.len(),
+                        "elapsed_ms": off_s * 1000.0,
+                        "tok_s": off_tok_s,
+                    },
+                    "force_3": {
+                        "tokens": force32.tokens.len(),
+                        "elapsed_ms": force_s * 1000.0,
+                        "tok_s": force_tok_s,
+                        "speedup_vs_off": force_tok_s / off_tok_s.max(1e-9),
+                        "drafted": force32.usage.drafted,
+                        "accepted": force32.usage.accepted,
+                        "acceptance_rate": if force32.usage.drafted > 0 {
+                            (force32.usage.accepted as f64) / (force32.usage.drafted as f64)
+                        } else { 0.0 },
+                    },
+                    "auto": {
+                        "tokens": auto32.tokens.len(),
+                        "elapsed_ms": auto_s * 1000.0,
+                        "tok_s": auto_tok_s,
+                        "speedup_vs_off": auto_tok_s / off_tok_s.max(1e-9),
+                        "drafted": auto32.usage.drafted,
+                        "accepted": auto32.usage.accepted,
+                        "acceptance_rate": if auto32.usage.drafted > 0 {
+                            (auto32.usage.accepted as f64) / (auto32.usage.drafted as f64)
+                        } else { 0.0 },
+                    },
+                }),
+            ))
         } else {
             None
         };
@@ -1035,6 +1362,97 @@ fn run_qwen3_5_suite(
                 " degrees Celsius and boils at",
             ))?;
 
+        // Single-chat reference baselines right below the 256-cell KV growth boundary (~246/247
+        // prompt tokens + 24/12 generated tokens -> forces real physical `256 -> 512` KV cache
+        // growth on BOTH threads during concurrent P4.5 contention & re-admission!).
+        let boundary_prompt_a = format!(
+            "{} The capital of Japan is",
+            "The mountain valley glacier flows slowly through granite canyons every winter season. "
+                .repeat(16)
+        );
+        let boundary_prompt_b = format!(
+            "{} Explain how glaciers carve valleys over millennia:",
+            "Ocean currents carry thermal energy across deep basins and regulate coastal climates. "
+                .repeat(17)
+        );
+        let opts_24 = GenerateOptions {
+            sampling: Sampling::Greedy,
+            max_tokens: 24,
+            draft: DraftPolicy::Off,
+            ..GenerateOptions::default()
+        };
+        let opts_16 = GenerateOptions {
+            sampling: Sampling::Greedy,
+            max_tokens: 16,
+            draft: DraftPolicy::Off,
+            ..GenerateOptions::default()
+        };
+        let (_, base_a24, _, _) = block_on(user_pkg::qwen35_generate(
+            req,
+            &boundary_prompt_a,
+            &opts_24,
+            false,
+            None,
+        ))?;
+        let (_, base_c16, _, _) = block_on(user_pkg::qwen35_generate(
+            req,
+            "Water freezes at",
+            &opts_16,
+            false,
+            None,
+        ))?;
+
+        // 2F-bis. Codex #5426 real-GPU transactional prompt replacement + coexisting peak check!
+        let rep_before_nvml = sample_nvml_process_bytes(engine);
+        let rep_before_varena = sample_varena_resident_bytes(engine).map(|(r, _, _)| r);
+        let rep_stop = Arc::new(AtomicBool::new(false));
+        let rep_peak_nvml = Arc::new(AtomicU64::new(rep_before_nvml.unwrap_or(0)));
+        let rep_peak_varena = Arc::new(AtomicU64::new(rep_before_varena.unwrap_or(0)));
+        let rep_poller = {
+            let eng = Arc::clone(engine);
+            let st = Arc::clone(&rep_stop);
+            let pn = Arc::clone(&rep_peak_nvml);
+            let pv = Arc::clone(&rep_peak_varena);
+            std::thread::spawn(move || {
+                while !st.load(Ordering::Relaxed) {
+                    if let Some(b) = sample_nvml_process_bytes(&eng) {
+                        pn.fetch_max(b, Ordering::Relaxed);
+                    }
+                    if let Some((r, _, _)) = sample_varena_resident_bytes(&eng) {
+                        pv.fetch_max(r, Ordering::Relaxed);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            })
+        };
+        let cr451_out = block_on(user_pkg::qwen35_cr451_replacement_check(
+            req,
+            has_mtp_weights && cfg.has_mtp_draft,
+        ));
+        rep_stop.store(true, Ordering::Relaxed);
+        let _ = rep_poller.join();
+        let cr451_out = cr451_out?;
+        let rep_after_nvml = sample_nvml_process_bytes(engine);
+        let rep_after_varena = sample_varena_resident_bytes(engine).map(|(r, _, _)| r);
+        let cr451_txn_json = serde_json::json!({
+            "passed": cr451_out.failed_schema_rejected
+                && cr451_out.continuation_parity_ok
+                && cr451_out.failed_prompt_cached_rows == 0
+                && !cr451_out.valid_replacement_tokens.is_empty(),
+            "failed_schema_rejected": cr451_out.failed_schema_rejected,
+            "continuation_parity_ok": cr451_out.continuation_parity_ok,
+            "expected_a_rows": cr451_out.expected_a_rows,
+            "restored_a_rows": cr451_out.restored_a_rows,
+            "failed_prompt_cached_rows": cr451_out.failed_prompt_cached_rows,
+            "valid_replacement_tokens": cr451_out.valid_replacement_tokens.len(),
+            "before_nvml_bytes": rep_before_nvml,
+            "peak_nvml_bytes": rep_peak_nvml.load(Ordering::Relaxed),
+            "after_nvml_bytes": rep_after_nvml,
+            "before_varena_resident_bytes": rep_before_varena,
+            "peak_varena_resident_bytes": rep_peak_varena.load(Ordering::Relaxed),
+            "after_varena_resident_bytes": rep_after_varena,
+        });
+
         Ok::<_, strassen::author::AuthorError>((
             tap_prompt_ids,
             tap_shape,
@@ -1046,42 +1464,317 @@ fn run_qwen3_5_suite(
             reuse_out,
             fresh_ext_out,
             diag_parity,
-            mtp_real_parity,
+            mtp_bench,
             gram_out,
             child_out,
             oracle_out,
             two_chat_unconstrained_a,
             two_chat_unconstrained_b,
+            base_a24.tokens,
+            base_c16.tokens,
+            boundary_prompt_a,
+            boundary_prompt_b,
+            cr451_txn_json,
         ))
     });
 
-    // Drop unconstrained session before running constrained-VRAM (4 GiB cap) interleaved 2-chat test
-    // so NVML measurement reflects ONLY the constrained session!
+    // Drop unconstrained session before running constrained-VRAM genuinely concurrent two-chat
+    // KV-growth contention (`256 -> 512` cells) + cancellation + healthy re-admission (Codex P4.5)!
     drop(host);
     drop(session);
 
-    // 2G. Constrained-VRAM (4 GiB cap) interleaved 2-chat growth test!
-    let constrained_budget = resolve_budget(is_cuda, None, Some(4.0));
-    let constrained_two_chat = (|| -> Result<(Vec<u32>, Vec<u32>, Option<u64>), String> {
-        let mut c_session =
-            build_session(engine, is_cuda, false, Arc::clone(&store), constrained_budget)?;
-        let mut c_host = SessionRequestHost::new(&mut c_session)
-            .with_resolver(store.as_ref())
-            .with_slot_config("qwen35", &cfg)
-            .map_err(|e| e.to_string())?
-            .with_tokenizer("qwen35", tok);
-        let (ca, cb) = with_request(&mut c_host, |req| {
-            block_on(user_pkg::qwen35_interleaved_two_chats(
-                req,
-                "The capital of Japan is",
-                " and its largest port is",
-                "Water freezes at",
-                " degrees Celsius and boils at",
-            ))
-        })
-        .map_err(|e| e.to_string())?;
-        Ok((ca, cb, sample_nvml_process_bytes(engine)))
-    })();
+    let (p45_prompt_a, p45_prompt_b) = match &res {
+        Ok(tuple) => (tuple.18.clone(), tuple.19.clone()),
+        Err(_) => (
+            "The capital of Japan is".to_owned(),
+            "Explain how glaciers carve valleys over millennia:".to_owned(),
+        ),
+    };
+
+    // 2G. Codex P4.5: ONE shared contended device-wide `varena` VRAM grant (4.5 GiB hard cap
+    // minus varena safety slack => ~4.0 GiB usable shared ceiling) shared by BOTH live threads
+    // starting right below 256 cells and physically growing KV 256 -> 512 during overlapped decode,
+    // with peer-disconnect-aware handshake, mid-decode cancel of Thread B, zero leaked reservations,
+    // and healthy re-admission of Thread C!
+    let shared_cap_gib = 4.5_f64;
+    let shared_cap_bytes = (shared_cap_gib * 1024.0 * 1024.0 * 1024.0) as usize;
+    let shared_budget = resolve_budget(is_cuda, None, Some(shared_cap_gib));
+    let p4_5_report = {
+        #[cfg(feature = "cuda")]
+        let shared_cap_guard = if is_cuda {
+            SharedVarenaCapGuard::install(engine.device_ordinal(), shared_cap_bytes)
+        } else {
+            None
+        };
+        #[cfg(feature = "cuda")]
+        let (installed_cap_bytes, varena_usable_bytes) = shared_cap_guard
+            .as_ref()
+            .map(|(_, c, u)| (Some(*c), Some(*u)))
+            .unwrap_or((None, None));
+        #[cfg(not(feature = "cuda"))]
+        let (installed_cap_bytes, varena_usable_bytes): (Option<u64>, Option<u64>) = (None, None);
+
+        let varena_before_bytes = sample_varena_resident_bytes(engine).map(|(r, _, _)| r);
+        let nvml_stop = Arc::new(AtomicBool::new(false));
+        let nvml_peak = Arc::new(AtomicU64::new(0));
+        let varena_peak = Arc::new(AtomicU64::new(0));
+        let nvml_samples = Arc::new(AtomicU64::new(0));
+        let poll_ms: u64 = 15;
+        let engine_poll = Arc::clone(engine);
+        let stop_poll = Arc::clone(&nvml_stop);
+        let peak_poll = Arc::clone(&nvml_peak);
+        let vpeak_poll = Arc::clone(&varena_peak);
+        let count_poll = Arc::clone(&nvml_samples);
+        let poller = std::thread::spawn(move || {
+            while !stop_poll.load(Ordering::Relaxed) {
+                if let Some(b) = sample_nvml_process_bytes(&engine_poll) {
+                    peak_poll.fetch_max(b, Ordering::Relaxed);
+                    count_poll.fetch_add(1, Ordering::Relaxed);
+                }
+                if let Some((r, _, _)) = sample_varena_resident_bytes(&engine_poll) {
+                    vpeak_poll.fetch_max(r, Ordering::Relaxed);
+                }
+                std::thread::sleep(Duration::from_millis(poll_ms));
+            }
+        });
+
+        // Each sender moves into its own worker. Setup failure drops the sender
+        // and wakes the peer, even if the failure is a panic before first decode.
+        let (a_ready, wait_a) = mpsc::channel();
+        let (b_ready, wait_b) = mpsc::channel();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let deltas_a_seen = Arc::new(AtomicUsize::new(0));
+        let deltas_b_seen = Arc::new(AtomicUsize::new(0));
+        let done_a = Arc::new(AtomicBool::new(false));
+        let done_b = Arc::new(AtomicBool::new(false));
+        let real_decode_overlap = Arc::new(AtomicBool::new(false));
+        let cancel_b = Arc::new(AtomicBool::new(false));
+
+        let (res_a, res_b): (
+            Result<(Vec<u32>, usize, usize, u64), String>,
+            Result<(Vec<u32>, StopReason, usize, usize, u64), String>,
+        ) = std::thread::scope(|s| {
+                let inf1 = Arc::clone(&in_flight);
+                let max1 = Arc::clone(&max_in_flight);
+                let da1 = Arc::clone(&deltas_a_seen);
+                let db1 = Arc::clone(&deltas_b_seen);
+                let done_a1 = Arc::clone(&done_a);
+                let done_b1 = Arc::clone(&done_b);
+                let ov1 = Arc::clone(&real_decode_overlap);
+                let store1 = Arc::clone(&store);
+                let cfg1 = cfg.clone();
+                let tok1 = tok.clone();
+                let prompt_a1 = p45_prompt_a.clone();
+                let h_a = s.spawn(move || -> Result<(Vec<u32>, usize, usize, u64), String> {
+                    let mut sess_a = build_session_with_cancel(
+                        engine,
+                        is_cuda,
+                        false,
+                        store1.clone(),
+                        shared_budget,
+                        101,
+                        None,
+                    )?;
+                    let inf_cb = Arc::clone(&inf1);
+                    let max_cb = Arc::clone(&max1);
+                    let da_cb = Arc::clone(&da1);
+                    let db_cb = Arc::clone(&db1);
+                    let done_b_cb = Arc::clone(&done_b1);
+                    let ov_cb = Arc::clone(&ov1);
+                    let mut host_a = SessionRequestHost::new(&mut sess_a)
+                        .with_resolver(store1.as_ref())
+                        .with_slot_config("qwen35", &cfg1)
+                        .map_err(|e| e.to_string())?
+                        .with_tokenizer("qwen35", tok1)
+                        .with_text_delta_cb(move |_d: &TextDelta| {
+                            let cur = inf_cb.load(Ordering::SeqCst);
+                            max_cb.fetch_max(cur, Ordering::SeqCst);
+                            da_cb.fetch_add(1, Ordering::SeqCst);
+                            if db_cb.load(Ordering::SeqCst) > 0 && !done_b_cb.load(Ordering::SeqCst)
+                            {
+                                ov_cb.store(true, Ordering::SeqCst);
+                            }
+                        });
+                    a_ready.send(()).map_err(|_| "peer setup failed")?;
+                    wait_b.recv().map_err(|_| "peer setup failed")?;
+                    let cur = inf1.fetch_add(1, Ordering::SeqCst) + 1;
+                    max1.fetch_max(cur, Ordering::SeqCst);
+                    let opts_a = GenerateOptions {
+                        sampling: Sampling::Greedy,
+                        max_tokens: 24,
+                        stream: Stream::Parts,
+                        draft: DraftPolicy::Off,
+                        ..GenerateOptions::default()
+                    };
+                    let out_res = with_request(&mut host_a, |req| {
+                        block_on(user_pkg::qwen35_generate(
+                            req,
+                            &prompt_a1,
+                            &opts_a,
+                            false,
+                            None,
+                        ))
+                    });
+                    done_a1.store(true, Ordering::SeqCst);
+                    inf1.fetch_sub(1, Ordering::SeqCst);
+                    let (pids, out, _, consumed) = out_res.map_err(|e| e.to_string())?;
+                    Ok((out.tokens, pids.len(), consumed, host_a.llm_stats().kv_grows))
+                });
+
+                let inf2 = Arc::clone(&in_flight);
+                let max2 = Arc::clone(&max_in_flight);
+                let da2 = Arc::clone(&deltas_a_seen);
+                let db2 = Arc::clone(&deltas_b_seen);
+                let done_a2 = Arc::clone(&done_a);
+                let done_b2 = Arc::clone(&done_b);
+                let ov2 = Arc::clone(&real_decode_overlap);
+                let cb_cancel = Arc::clone(&cancel_b);
+                let store2 = Arc::clone(&store);
+                let cfg2 = cfg.clone();
+                let tok2 = tok.clone();
+                let prompt_b2 = p45_prompt_b.clone();
+                let h_b = s.spawn(move || -> Result<(Vec<u32>, StopReason, usize, usize, u64), String> {
+                    let mut sess_b = build_session_with_cancel(
+                        engine,
+                        is_cuda,
+                        false,
+                        store2.clone(),
+                        shared_budget,
+                        102,
+                        Some(Arc::clone(&cb_cancel)),
+                    )?;
+                    let inf_cb = Arc::clone(&inf2);
+                    let max_cb = Arc::clone(&max2);
+                    let da_cb = Arc::clone(&da2);
+                    let db_cb = Arc::clone(&db2);
+                    let done_a_cb = Arc::clone(&done_a2);
+                    let ov_cb = Arc::clone(&ov2);
+                    let cancel_trig = Arc::clone(&cb_cancel);
+                    let mut host_b = SessionRequestHost::new(&mut sess_b)
+                        .with_resolver(store2.as_ref())
+                        .with_slot_config("qwen35", &cfg2)
+                        .map_err(|e| e.to_string())?
+                        .with_tokenizer("qwen35", tok2)
+                        .with_text_delta_cb(move |d: &TextDelta| {
+                            let cur = inf_cb.load(Ordering::SeqCst);
+                            max_cb.fetch_max(cur, Ordering::SeqCst);
+                            if matches!(&d.part, Part::Text(t) if !t.is_empty()) {
+                                let n = db_cb.fetch_add(1, Ordering::SeqCst) + 1;
+                                if da_cb.load(Ordering::SeqCst) > 0
+                                    && !done_a_cb.load(Ordering::SeqCst)
+                                {
+                                    ov_cb.store(true, Ordering::SeqCst);
+                                }
+                                if n >= 12 {
+                                    cancel_trig.store(true, Ordering::SeqCst);
+                                }
+                            }
+                        });
+                    b_ready.send(()).map_err(|_| "peer setup failed")?;
+                    wait_a.recv().map_err(|_| "peer setup failed")?;
+                    let cur = inf2.fetch_add(1, Ordering::SeqCst) + 1;
+                    max2.fetch_max(cur, Ordering::SeqCst);
+                    let opts_b = GenerateOptions {
+                        sampling: Sampling::Greedy,
+                        max_tokens: 32,
+                        stream: Stream::Parts,
+                        draft: DraftPolicy::Off,
+                        ..GenerateOptions::default()
+                    };
+                    let out_res = with_request(&mut host_b, |req| {
+                        block_on(user_pkg::qwen35_generate(
+                            req,
+                            &prompt_b2,
+                            &opts_b,
+                            false,
+                            None,
+                        ))
+                    });
+                    done_b2.store(true, Ordering::SeqCst);
+                    inf2.fetch_sub(1, Ordering::SeqCst);
+                    let (pids, out, _, consumed) = out_res.map_err(|e| e.to_string())?;
+                    Ok((out.tokens, out.stop, pids.len(), consumed, host_b.llm_stats().kv_grows))
+                });
+
+                (
+                    h_a.join().unwrap_or_else(|_| Err("thread A panicked".into())),
+                    h_b.join().unwrap_or_else(|_| Err("thread B panicked".into())),
+                )
+            });
+
+        // Healthy re-admission immediately after contention & cancellation under the SAME shared cap!
+        let res_c: Result<Vec<u32>, String> = (|| {
+            let mut sess_c = build_session_with_cancel(
+                engine,
+                is_cuda,
+                false,
+                Arc::clone(&store),
+                shared_budget,
+                103,
+                None,
+            )?;
+            let mut host_c = SessionRequestHost::new(&mut sess_c)
+                .with_resolver(store.as_ref())
+                .with_slot_config("qwen35", &cfg)
+                .map_err(|e| e.to_string())?
+                .with_tokenizer("qwen35", tok);
+            let opts_c = GenerateOptions {
+                sampling: Sampling::Greedy,
+                max_tokens: 16,
+                draft: DraftPolicy::Off,
+                ..GenerateOptions::default()
+            };
+            let (_, out, _, _) = with_request(&mut host_c, |req| {
+                block_on(user_pkg::qwen35_generate(
+                    req,
+                    "Water freezes at",
+                    &opts_c,
+                    false,
+                    None,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+            Ok(out.tokens)
+        })();
+
+        nvml_stop.store(true, Ordering::Relaxed);
+        let _ = poller.join();
+        let end_residency = sample_nvml_process_bytes(engine);
+        let varena_end = sample_varena_resident_bytes(engine);
+        let varena_peak_bytes = varena_peak.load(Ordering::Relaxed);
+        let peak_bytes = nvml_peak.load(Ordering::Relaxed);
+        let samples = nvml_samples.load(Ordering::Relaxed);
+        let max_conc = max_in_flight.load(Ordering::SeqCst);
+        let overlap_ok = real_decode_overlap.load(Ordering::SeqCst);
+        let da_total = deltas_a_seen.load(Ordering::SeqCst);
+        let db_total = deltas_b_seen.load(Ordering::SeqCst);
+        #[cfg(feature = "cuda")]
+        drop(shared_cap_guard);
+        (
+            res_a,
+            res_b,
+            res_c,
+            max_conc,
+            overlap_ok,
+            da_total,
+            db_total,
+            if peak_bytes > 0 { Some(peak_bytes) } else { end_residency },
+            end_residency,
+            samples,
+            poll_ms,
+            installed_cap_bytes,
+            varena_usable_bytes,
+            varena_before_bytes,
+            if varena_peak_bytes > 0 {
+                Some(varena_peak_bytes)
+            } else {
+                varena_end.map(|(r, _, _)| r)
+            },
+            varena_end.map(|(r, _, _)| r),
+            varena_end.map(|(_, _, q)| q),
+        )
+    };
 
     match res {
         Ok((
@@ -1095,12 +1788,17 @@ fn run_qwen3_5_suite(
             reuse_out,
             fresh_ext_out,
             diag_parity,
-            mtp_real_parity,
+            mtp_bench,
             gram_out,
             child_out,
             oracle_out,
-            two_chat_unconstrained_a,
-            two_chat_unconstrained_b,
+            _two_chat_unconstrained_a,
+            _two_chat_unconstrained_b,
+            base_a24_toks,
+            base_c16_toks,
+            _p45_pa,
+            _p45_pb,
+            cr451_txn_json,
         )) => {
             if let Some(dd) = dump_dir {
                 let _ = std::fs::create_dir_all(dd);
@@ -1111,22 +1809,141 @@ fn run_qwen3_5_suite(
             let reuse_ok = reuse_out.tokens == fresh_ext_out.tokens && reuse_out.usage.cached > 0;
             let fork_ok = child_out.tokens == oracle_out.tokens;
             let gram_ok = gram_out.text.contains("Paris");
-            let mtp_ok = mtp_real_parity.unwrap_or(true);
-            let (constrained_ok, constrained_nvml) = match constrained_two_chat {
-                Ok((ca, cb, nv)) => (
-                    ca == two_chat_unconstrained_a && cb == two_chat_unconstrained_b && ca.len() == 8 && cb.len() == 8,
-                    nv,
+            let mtp_ok = mtp_bench.as_ref().map_or(true, |(ok, _)| *ok);
+            let mtp_real_parity = mtp_bench.as_ref().map(|(ok, _)| *ok);
+            let mtp_bench_json = mtp_bench.map(|(_, j)| j);
+            let cr451_txn_ok = cr451_txn_json
+                .get("passed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let (
+                res_a,
+                res_b,
+                res_c,
+                max_conc,
+                overlap_ok,
+                da_total,
+                db_total,
+                nvml_peak_bytes,
+                nvml_end_residency_bytes,
+                nvml_samples,
+                nvml_poll_ms,
+                installed_cap_bytes,
+                varena_usable_bytes,
+                varena_before_bytes,
+                varena_peak_bytes,
+                varena_end_bytes,
+                varena_quarantined_bytes,
+            ) = p4_5_report;
+            let (a_len, a_prompt_len, a_consumed, a_grows, a_grew_past_256, a_parity_ok, a_err) =
+                match res_a {
+                    Ok((toks, plen, consumed, grows)) => (
+                        toks.len(),
+                        plen,
+                        consumed,
+                        grows,
+                        plen < 256 && consumed > 256 && grows > 0,
+                        toks == base_a24_toks && toks.len() == 24,
+                        None,
+                    ),
+                    Err(e) => (0, 0, 0, 0, false, false, Some(e)),
+                };
+            let (
+                b_len,
+                b_prompt_len,
+                b_consumed,
+                b_grows,
+                b_grew_past_256,
+                b_cancelled_ok,
+                b_err,
+            ) = match res_b {
+                Ok((toks, stop, plen, consumed, grows)) => (
+                    toks.len(),
+                    plen,
+                    consumed,
+                    grows,
+                    plen < 256 && consumed > 256 && grows > 0,
+                    stop == StopReason::Cancelled && toks.len() < 32 && !toks.is_empty(),
+                    None,
                 ),
-                Err(_) => (false, None),
+                Err(e) => (0, 0, 0, 0, false, false, Some(e)),
             };
+            let (c_len, c_parity_ok, c_err) = match res_c {
+                Ok(toks) => (toks.len(), toks == base_c16_toks && toks.len() == 16, None),
+                Err(e) => (0, false, Some(e)),
+            };
+            let shared_cap_compliant = !is_cuda
+                || (installed_cap_bytes == Some(shared_cap_bytes as u64)
+                    && varena_peak_bytes
+                        .is_some_and(|p| p > 0 && p <= shared_cap_bytes as u64)
+                    && varena_quarantined_bytes.unwrap_or(0) == 0);
+            let shared_growth_observed = is_cuda
+                && shared_cap_compliant
+                && max_conc >= 2
+                && overlap_ok
+                && a_grew_past_256
+                && b_grew_past_256
+                && a_grows > 0
+                && b_grows > 0;
+            let constrained_ok = max_conc >= 2
+                && overlap_ok
+                && a_grew_past_256
+                && b_grew_past_256
+                && a_parity_ok
+                && b_cancelled_ok
+                && c_parity_ok
+                && shared_cap_compliant;
             let passed = finite_ok
                 && all_diag_ok
                 && reuse_ok
                 && fork_ok
                 && gram_ok
                 && mtp_ok
+                && cr451_txn_ok
                 && constrained_ok
                 && base_toks == base_consumed + 1;
+            let p4_5_json = serde_json::json!({
+                "passed": constrained_ok,
+                "budget_scope": "shared_varena_grant",
+                "shared_cap_compliant": shared_cap_compliant,
+                "shared_growth_observed": shared_growth_observed,
+                // The example observes concurrent growth under one limit. It does not
+                // record an extension waiting for another member to surrender a page.
+                "shared_pressure_verified": false,
+                "shared_vram_cap_gib": shared_cap_gib,
+                "shared_vram_cap_bytes": installed_cap_bytes,
+                "varena_usable_capacity_bytes": varena_usable_bytes,
+                "varena_before_resident_bytes": varena_before_bytes,
+                "varena_peak_resident_bytes": varena_peak_bytes,
+                "varena_end_resident_bytes": varena_end_bytes,
+                "varena_quarantined_bytes": varena_quarantined_bytes,
+                "max_concurrent_in_flight": max_conc,
+                "interleaved_decode_progress_before_completion": overlap_ok,
+                "thread_a_deltas_seen": da_total,
+                "thread_b_deltas_seen": db_total,
+                "thread_a_prompt_tokens": a_prompt_len,
+                "thread_a_tokens": a_len,
+                "thread_a_consumed_rows": a_consumed,
+                "thread_a_kv_grows": a_grows,
+                "thread_a_kv_grew_past_256": a_grew_past_256,
+                "thread_a_parity_ok": a_parity_ok,
+                "thread_a_error": a_err,
+                "thread_b_prompt_tokens": b_prompt_len,
+                "thread_b_tokens_before_cancel": b_len,
+                "thread_b_consumed_rows": b_consumed,
+                "thread_b_kv_grows": b_grows,
+                "thread_b_kv_grew_past_256": b_grew_past_256,
+                "thread_b_cancelled_cleanly": b_cancelled_ok,
+                "thread_b_error": b_err,
+                "thread_c_readmission_tokens": c_len,
+                "thread_c_readmission_parity_ok": c_parity_ok,
+                "thread_c_error": c_err,
+                "nvml_peak_bytes": nvml_peak_bytes,
+                "nvml_end_residency_bytes": nvml_end_residency_bytes,
+                "nvml_sample_count": nvml_samples,
+                "nvml_poll_interval_ms": nvml_poll_ms,
+                "nvml_source": "varena::nvml_process_used_bytes",
+            });
             serde_json::json!({
                 "suite": "qwen3_5",
                 "status": if passed { "passed" } else { "failed" },
@@ -1143,12 +1960,15 @@ fn run_qwen3_5_suite(
                 "reuse_parity_ok": reuse_ok,
                 "diagnostic_shifted_own_kv_0_to_4_parity": diag_parity,
                 "real_mtp_force_parity": mtp_real_parity,
+                "real_mtp_bench": mtp_bench_json,
+                "cr451_replacement_txn": cr451_txn_json,
                 "grammar_text": gram_out.text,
                 "grammar_ok": gram_ok,
                 "fork_parity_ok": fork_ok,
-                "constrained_vram_4gib_two_chat_parity_ok": constrained_ok,
-                "constrained_vram_nvml_bytes": constrained_nvml,
-                "nvml_process_bytes": sample_nvml_process_bytes(engine),
+                "shared_cap_two_chat_parity_ok": constrained_ok,
+                "p4_5_concurrent_two_chat": p4_5_json,
+                "constrained_vram_nvml_bytes": nvml_peak_bytes,
+                "nvml_process_bytes": nvml_end_residency_bytes,
             })
         }
         Err(e) => serde_json::json!({

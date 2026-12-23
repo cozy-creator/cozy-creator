@@ -6414,7 +6414,7 @@ impl Walk {
                         } else {
                             let api = self.host.api();
                             let prep_on = self.sending(&ask.id, &self.wider(&target));
-                            let (model_key, outcome) = vlm_routes::prepare_asset_enhancement(
+                            match vlm_routes::prepare_asset_enhancement(
                                 &api,
                                 &self.project,
                                 doc,
@@ -6429,36 +6429,63 @@ impl Walk {
                                 target.hub.clone(),
                                 None,
                             )
-                            .await?;
-                            let r = outcome.result;
-                            let how = if outcome.joined {
-                                format!("joined in-flight, {}ms", r.timing_ms)
-                            } else if outcome.reused {
-                                "warm cache, 0ms".to_owned()
-                            } else {
-                                format!("{}ms", r.timing_ms)
-                            };
-                            self.say(Told::Said {
-                                message: format!(
-                                    "{name}: enhanced prompt with {} ({how}).",
-                                    r.rewriter_label
-                                ),
-                                name: Some(name.clone()),
-                            });
-                            let ep = format::EnhancedPrompt {
-                                prompt: Some(r.prompt),
-                                negative_prompt: r.negative_prompt,
-                                active: true,
-                                basis: stand.get(i).and_then(|s| s.basis.clone()),
-                                rewriter: Some(r.rewriter_id),
-                                rewriter_label: Some(r.rewriter_label),
-                                checkpoint: Some(r.checkpoint),
-                                reused: Some(outcome.reused),
-                                timing_ms: Some(r.timing_ms),
-                                manual: None,
-                            };
-                            prepared_enhanced_owned = Some((model_key, ep));
-                            prepared_enhanced_owned.as_ref().map(|(_, ep)| ep)
+                            .await
+                            {
+                                Ok((model_key, outcome)) => {
+                                    let r = outcome.result;
+                                    let how = if outcome.joined {
+                                        format!("joined in-flight, {}ms", r.timing_ms)
+                                    } else if outcome.reused {
+                                        "warm cache, 0ms".to_owned()
+                                    } else {
+                                        format!("{}ms", r.timing_ms)
+                                    };
+                                    self.say(Told::Said {
+                                        message: format!(
+                                            "{name}: enhanced prompt with {} ({how}).",
+                                            r.rewriter_label
+                                        ),
+                                        name: Some(name.clone()),
+                                    });
+                                    let ep = format::EnhancedPrompt {
+                                        prompt: Some(r.prompt),
+                                        negative_prompt: r.negative_prompt,
+                                        active: true,
+                                        basis: stand.get(i).and_then(|s| s.basis.clone()),
+                                        rewriter: Some(r.rewriter_id),
+                                        rewriter_label: Some(r.rewriter_label),
+                                        checkpoint: Some(r.checkpoint),
+                                        reused: Some(outcome.reused),
+                                        timing_ms: Some(r.timing_ms),
+                                        manual: None,
+                                    };
+                                    prepared_enhanced_owned = Some((model_key, ep));
+                                    prepared_enhanced_owned.as_ref().map(|(_, ep)| ep)
+                                }
+                                Err(err) => {
+                                    if let Some((is_warn, message)) =
+                                        crate::rewrite_policy::auto_enhance_fallback_note(
+                                            &enh_choice,
+                                            &err,
+                                        )
+                                    {
+                                        if is_warn {
+                                            self.say(Told::Warning {
+                                                message: format!("{name}: {message}"),
+                                                name: Some(name.clone()),
+                                            });
+                                        } else {
+                                            self.say(Told::Said {
+                                                message: format!("{name}: {message}"),
+                                                name: Some(name.clone()),
+                                            });
+                                        }
+                                        box_enhanced
+                                    } else {
+                                        return Err(err);
+                                    }
+                                }
+                            }
                         }
                     }
                 }

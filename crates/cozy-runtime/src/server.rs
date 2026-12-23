@@ -6497,8 +6497,22 @@ impl ExecutorSession {
                 &mut run_ctx,
             )
             .map_err(map_strassen_invoke_err);
+        // Reacquire any lazily-suspended GPU grant (e.g. parent returned immediately after
+        // cancelling a child upon receiving its first event) before completing `invoke`.
+        let reacquire_res = self
+            .child_dispatcher
+            .as_ref()
+            .and_then(|d| d.wait_permit())
+            .map_or(Ok(()), |p| p.ensure_device_ready());
         adjustments.extend(run_ctx.take_warnings());
         clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+        let app_res = match (app_res, reacquire_res) {
+            (Ok(out), Err(err)) if !out.is_cancelled() => Err(InvokeError::Categorized {
+                code: "gpu_reacquire_failed",
+                message: err.to_string(),
+            }),
+            (res, _) => res,
+        };
         let app_out = match app_res {
             Ok(out) => out,
             Err(err) => {
@@ -9958,9 +9972,56 @@ fn serve_stream_split_owned_with_slabs<R: Read + Send + 'static, W: Write + Send
         Arc::clone(&demux),
         Arc::clone(&session.request_seq),
     ));
-    let wait_permit: Arc<dyn strassen::author::ChildWaitPermit> = Arc::new(crate::child_dispatch::IpcGpuReleasePermit::new(
-        shared_writer.frame_sink(), Arc::clone(&demux), Arc::clone(&session.request_seq),
-    ));
+    let wait_ws_release = session.worker_state();
+    let wait_sink_release = shared_writer.frame_sink();
+    let wait_ws_reacquire = session.worker_state();
+    let wait_sink_reacquire = shared_writer.frame_sink();
+    let wait_permit: Arc<dyn strassen::author::ChildWaitPermit> = Arc::new(
+        crate::child_dispatch::IpcGpuReleasePermit::new(
+            shared_writer.frame_sink(),
+            Arc::clone(&demux),
+            Arc::clone(&session.request_seq),
+        )
+        .with_hooks(
+            Arc::new(move || {
+                if wait_ws_release.is_cuda_poisoned() {
+                    return Err("CUDA context poisoned".to_owned());
+                }
+                #[cfg(feature = "cuda")]
+                {
+                    // Reclaim Rung-1 slabs, pending stream fences, AND unpinned Rung-2 weight
+                    // caches (failing closed at a safe point if reclaim/spill errors), then emit
+                    // a fresh `ResidencyReport` ahead of `gpu_release` so the scheduler observes
+                    // exact post-reclaim physical free VRAM before admitting any child.
+                    crate::gpu_residency::try_reclaim_device_vram(0).map_err(|err| {
+                        format!("VRAM reclaim/spill before gpu_release failed: {err}")
+                    })?;
+                    ActiveYieldRegistry::emit_residency_to_sink(
+                        &wait_ws_release,
+                        0,
+                        &wait_sink_release,
+                    );
+                }
+                #[cfg(not(feature = "cuda"))]
+                let _ = &wait_sink_release;
+                Ok(())
+            }),
+            Arc::new(move || {
+                if wait_ws_reacquire.is_cuda_poisoned() {
+                    return Err("CUDA context poisoned during child wait".to_owned());
+                }
+                #[cfg(feature = "cuda")]
+                ActiveYieldRegistry::emit_residency_to_sink(
+                    &wait_ws_reacquire,
+                    0,
+                    &wait_sink_reacquire,
+                );
+                #[cfg(not(feature = "cuda"))]
+                let _ = &wait_sink_reacquire;
+                Ok(())
+            }),
+        ),
+    );
     let child_dispatcher: Arc<dyn strassen::author::ChildDispatcher> = Arc::new(crate::child_dispatch::IpcChildDispatcher::new(
         shared_writer.frame_sink(), Arc::clone(&demux), Arc::clone(&session.request_seq),
     ).with_wait_permit(wait_permit));

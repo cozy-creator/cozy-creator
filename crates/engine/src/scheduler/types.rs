@@ -149,6 +149,9 @@ pub enum Event {
     AckNotYieldable { stamp: GangControlStamp, gpu: PhysicalGpuId, eta_ms: Option<u64>, reason: String },
     LenderRestored { stamp: GangControlStamp, gpu: PhysicalGpuId, ok: bool, registration_valid: bool },
     GangResumed { stamp: GangControlStamp, gpu: PhysicalGpuId, step_idx: u64 },
+    // Voluntary single-GPU parent suspension while awaiting child runs (`cr-434` Item 5).
+    ParentGpuReleased { job_id: JobId, grant_token: String },
+    ParentGpuReacquireRequested { job_id: JobId, grant_token: String },
 }
 
 /// Pure side-effect commands emitted by [`super::Core::apply`] to the imperative shell.
@@ -166,6 +169,9 @@ pub enum Command {
     YieldLenderVram { stamp: GangControlStamp, job_id: JobId, gpu: PhysicalGpuId, worker_incarnation: u64, lending_gpu: PhysicalGpuId, step_idx: u64 },
     RestoreLender { stamp: GangControlStamp, job_id: JobId, gpu: PhysicalGpuId, worker_incarnation: u64, lending_gpu: PhysicalGpuId, host_ram_credit_bytes: u64 },
     ResumeGang { stamp: GangControlStamp, job_id: JobId, gpu: PhysicalGpuId, worker_incarnation: u64, step_idx: u64 },
+    ParentGpuReleaseAck { job_id: JobId, ok: bool, detail: String },
+    ParentGpuReacquired { job_id: JobId, gpu: PhysicalGpuId, worker_incarnation: u64, grant_token: String },
+    ParentGpuReacquireFailed { job_id: JobId, grant_token: String, reason: String },
     FailJob { job_id: JobId, reason: String },
     CompleteJob { job_id: JobId },
 }

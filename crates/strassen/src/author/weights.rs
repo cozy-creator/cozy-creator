@@ -104,6 +104,14 @@ fn strip_hf_llm_prefixes(mut stem: &str) -> (&str, bool) {
 ///   `mtp.enorm/hnorm/eh_proj/attn_norm/attn_q/k/v/q_norm/k_norm/output/ffn_norm/ffn_gate/up/down/shared_head_norm`.
 /// Preserves `.weight`, `.bias`, `.scale`, and `.scale_2` suffixes.
 pub fn hf_llm_to_gguf_key(raw: &str) -> Option<String> {
+    // Normalize stock `llama.cpp b13235` split 4D vision patch kernel spelling (`v.patch_embd.weight.1`
+    // -> `v.patch_embd.1.weight`, `v.patch_embd.weight.0` -> `v.patch_embd.0.weight`).
+    if raw == "v.patch_embd.weight.1" {
+        return Some("v.patch_embd.1.weight".to_owned());
+    }
+    if raw == "v.patch_embd.weight.0" {
+        return Some("v.patch_embd.0.weight".to_owned());
+    }
     let (stem, suffix) = split_weight_suffix(raw);
     let (core, stripped) = strip_hf_llm_prefixes(stem);
 
@@ -1259,6 +1267,17 @@ impl CheckpointWeightStore {
                 continue;
             }
             let mut logical_keys = vec![t.name.clone()];
+            // Always normalize stock `llama.cpp b13235` split temporal patch embedding kernel
+            // names (`v.patch_embd.weight.1` -> `v.patch_embd.1.weight`) at GGUF import.
+            if t.name == "v.patch_embd.weight.1"
+                && !logical_keys.iter().any(|k| k == "v.patch_embd.1.weight")
+            {
+                logical_keys.push("v.patch_embd.1.weight".to_owned());
+            } else if t.name == "v.patch_embd.weight.0"
+                && !logical_keys.iter().any(|k| k == "v.patch_embd.0.weight")
+            {
+                logical_keys.push("v.patch_embd.0.weight".to_owned());
+            }
             if let Some(ref mapper) = opts.key_map
                 && let Some(mapped) = mapper(&t.name)
                 && !logical_keys.contains(&mapped)
@@ -1553,8 +1572,8 @@ impl CheckpointWeightStore {
     ///
     /// Validation of both the stacked tensor and every adapter overlay runs **before** any store
     /// mutation, revision bump, or cache invalidation. If GPU prebake fails, adapters, companion
-    /// slot overrides, slot registration, and store revision all roll back atomically (including
-    /// on a failed first activation when no prior companion overrides existed).
+    /// slot overrides, slot registration, per-slot revision, and store revision all roll back
+    /// atomically (including on a failed first activation when no prior companion overrides exist).
     pub fn set_adapter_stack_with_dim0_slices(
         &self,
         stack: Vec<(String, AdapterOverlay)>,
@@ -1622,6 +1641,7 @@ impl CheckpointWeightStore {
                 prepared_slices
             {
                 let prev_had_slot = st.slots.contains(slot);
+                let prev_slot_rev = st.slot_revisions.get(slot).copied();
                 let prev_overrides: Vec<((String, String), WeightEntry)> = st
                     .overrides
                     .iter()
@@ -1647,9 +1667,13 @@ impl CheckpointWeightStore {
                     }
                 };
                 if changed {
+                    st.bump_slot_revision(slot);
                     self.revision.fetch_add(1, Ordering::AcqRel);
                 }
-                (Some((slot.to_owned(), prev_had_slot, prev_overrides)), changed)
+                (
+                    Some((slot.to_owned(), prev_had_slot, prev_slot_rev, prev_overrides)),
+                    changed,
+                )
             } else {
                 (None, false)
             };
@@ -1678,22 +1702,32 @@ impl CheckpointWeightStore {
         if has_active {
             if let Err(err) = self.prebake_all_if_fit() {
                 // A8: atomic rollback — restore previous adapters, companion slot overrides, slot
-                // membership, and store revision cleanly on bake failure.
+                // membership, per-slot revision, and store revision cleanly on bake failure.
                 let restore_active = {
                     let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
                     let rollback_epoch = self
                         .lora_epoch
                         .fetch_add(1, Ordering::AcqRel)
                         .wrapping_add(1);
-                    if let Some((slot, prev_had_slot, prev_overrides)) = prev_slot_state {
+                    if let Some((slot, prev_had_slot, prev_slot_rev, prev_overrides)) =
+                        prev_slot_state
+                    {
                         st.overrides.retain(|(s, _), _| s != &slot);
                         for (k, v) in prev_overrides {
                             st.overrides.insert(k, v);
                         }
                         if prev_had_slot {
-                            st.slots.insert(slot);
+                            st.slots.insert(slot.clone());
                         } else {
                             st.slots.remove(&slot);
+                        }
+                        match prev_slot_rev {
+                            Some(r) => {
+                                st.slot_revisions.insert(slot, r);
+                            }
+                            None => {
+                                st.slot_revisions.remove(&slot);
+                            }
                         }
                         self.revision.store(prev_revision, Ordering::Release);
                     }

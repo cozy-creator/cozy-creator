@@ -706,6 +706,7 @@ async fn maybe_enhance_headless_submit(
         submit.agreed.clone(),
     )?;
 
+    let fallback_choice = choice.clone();
     let spec = crate::enhance_prep::PrepSpec {
         key: prep_key,
         backend,
@@ -727,7 +728,25 @@ async fn maybe_enhance_headless_submit(
         cancel: Some(api.stop_signal()),
     };
 
-    let outcome = api.enhance_prep.prepare_or_join(spec, false).await?;
+    let outcome = match api.enhance_prep.prepare_or_join(spec, false).await {
+        Ok(o) => o,
+        Err(err) => {
+            if let Some((is_warn, message)) =
+                crate::rewrite_policy::auto_enhance_fallback_note(&fallback_choice, &err)
+            {
+                notes.push(Note {
+                    level: if is_warn {
+                        NoteLevel::Warning
+                    } else {
+                        NoteLevel::Info
+                    },
+                    message,
+                });
+                return Ok(());
+            }
+            return Err(err);
+        }
+    };
     let r = outcome.result;
     if let Some(map) = payload_val.as_object_mut() {
         if let Some(entry) = map.get_mut(&primary_field) {
@@ -1096,6 +1115,13 @@ fn build_routing_ask(ask: &RunRequest, system: &str, user: &str) -> RunRequest {
 /// cl-1368): computes a single scoped ceiling covering the `qwen4/ask` routing run plus all
 /// eligible candidate tools for the request's modality, inputs, and constraints.
 async fn quote_auto_ceiling(api: &Arc<Api>, ask: &RunRequest) -> Result<Option<RunQuote>, Error> {
+    if let Err(why) = ::api::builtins::servable("qwen4/ask") {
+        return Err(Error::new(
+            Kind::Validation,
+            ::api::error::LlmUnavailable::CODE,
+            format!("model=auto routing requires qwen4/ask, which is not yet servable: {why}"),
+        ));
+    }
     api::calcifer::machine_set(&ask.on)?;
     let candidates_machines = crate::placement::candidates(
         api,
@@ -1195,6 +1221,13 @@ async fn resolve_or_prepare_auto_run(
 ) -> Result<AutoStep, Error> {
     if !is_auto_run_request(ask) {
         return Ok(AutoStep::NotAuto);
+    }
+    if let Err(why) = ::api::builtins::servable("qwen4/ask") {
+        return Err(Error::new(
+            Kind::Validation,
+            ::api::error::LlmUnavailable::CODE,
+            format!("model=auto routing requires qwen4/ask, which is not yet servable: {why}"),
+        ));
     }
     ::api::config::check_retired_vlm_env()?;
     if let Some(plan) = load_bound_auto_plan(api, ask.project.as_deref(), key, req_digest).await? {
@@ -1500,6 +1533,17 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     }
     let (gpu, needs_gpu) = (code.interface.gpu(callable), code.interface.needs_gpu(callable));
     let named = format!("{package}/{}", callable.name);
+    // Refuse unservable built-in LLM packages (e.g. `qwen4/ask`, `qwen3.6/ask`) BEFORE quoting,
+    // placement, or provisioning a `--on new` rental!
+    if ask.code.is_none()
+        && let Err(why) = ::api::builtins::servable(&named)
+    {
+        return Err(Error::new(
+            Kind::Validation,
+            ::api::error::LlmUnavailable::CODE,
+            format!("{named} cannot run: {why}"),
+        ));
+    }
     let (interface, release, summary) = (code.interface, code.release, code.summary);
     let (mut submit, mut notes, remote_inputs) = Box::pin(call(api, code, callable, ask, key, &hub)).await?;
     for warning in placement_warnings {

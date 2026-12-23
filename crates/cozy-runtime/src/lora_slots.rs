@@ -105,7 +105,14 @@ fn decode_lora_tensor_f32(dtype_name: &str, raw: &[u8]) -> Result<Vec<f32>> {
     }
 }
 
-const COMPOSED_VIEW_COMPONENTS: &[&str] = &["transformer", "unet", "text_encoder", "text_encoder_2"];
+const COMPOSED_VIEW_COMPONENTS: &[&str] = &[
+    "transformer",
+    "unet",
+    "text_encoder",
+    "text_encoder_2",
+    "model",
+    "language_model",
+];
 
 fn component_has_lora_payload(comp: &tensorfs::format::Component) -> bool {
     (COMPOSED_VIEW_COMPONENTS.contains(&comp.name.as_str())
@@ -172,6 +179,7 @@ fn canonical_companion_lora_key(slot_name: &str) -> Option<&'static str> {
     let leaf = normalized_slot_leaf(slot_name);
     match leaf.as_str() {
         "edit_lora" => Some("edit_lora"),
+        "restore_lora" => Some("restore_lora"),
         "canny" | "control_canny" | "canny_control" => Some("canny"),
         "depth" | "control_depth" | "depth_control" => Some("depth"),
         "lineart" | "control_lineart" | "lineart_control" => Some("lineart"),
@@ -337,9 +345,20 @@ pub fn checkpoint_is_lora_only(checkpoint: &Checkpoint) -> bool {
             saw_lora = true;
             continue;
         }
+        let is_pdd_comp = comp.name == "transformer"
+            && (comp.assets.contains_key("pdd_config.json")
+                || comp.assets.contains_key("transformer/pdd_config.json")
+                || comp
+                    .tensors
+                    .iter()
+                    .any(|t| t.key == "proj_out.heads" || t.key == strassen_model::PDD_HEADS_KEY));
         for t in &comp.tensors {
             if parse_lora_key(&t.key).is_some() {
                 saw_lora = true;
+            } else if is_pdd_comp
+                && (t.key == "proj_out.heads" || t.key == strassen_model::PDD_HEADS_KEY)
+            {
+                continue;
             } else {
                 return false;
             }
@@ -348,15 +367,20 @@ pub fn checkpoint_is_lora_only(checkpoint: &Checkpoint) -> bool {
     saw_lora
 }
 
-/// Build deterministic [`WarmAdapterKey`] fingerprints for hot-swapping `Arc<LoraSet>` on a warm
-/// base runner without reloading base DiT / VAE weights.
+/// Build deterministic [`WarmAdapterKey`] fingerprints for hot-swapping `Arc<LoraSet>` (and
+/// optional Fun-Acc PDD per-step heads) on a warm base runner without reloading base weights.
 pub fn transformer_adapter_keys(
     lora_slots: &[(String, Arc<Checkpoint>, f32)],
 ) -> Vec<WarmAdapterKey> {
     lora_slots
         .iter()
         .map(|(slot_name, ck, strength)| {
-            WarmAdapterKey::new(slot_name.clone(), ck.id().sha256.clone(), "lora", *strength)
+            let kind = if strassen_model::checkpoint_has_pdd_markers(ck) {
+                "fun_acc_pdd"
+            } else {
+                "lora"
+            };
+            WarmAdapterKey::new(slot_name.clone(), ck.id().sha256.clone(), kind, *strength)
         })
         .collect()
 }
@@ -1018,6 +1042,80 @@ pub fn load_model_lora_set(
         }
     }
     Ok(Arc::new(set))
+}
+
+/// Optional Fun-Acc PDD per-step head tensor (`[steps, out_c, hidden_dim]` BF16) + serialized
+/// [`strassen_model::PddPlan`] JSON extracted alongside active LoRA/DoRA adapters.
+pub type LoadedPddBundle = (strassen::prelude::HostTensor, Value);
+
+/// Load all active adapter slots (standard LoRAs, DoRAs, composed views, and Fun-Acc PDD
+/// overlays) into one combined `Arc<LoraSet>` plus an optional [`LoadedPddBundle`].
+///
+/// For any Fun-Acc PDD slot (or composed view carrying PDD markers), excludes `proj_out` from the
+/// base LoRA stack and returns its validated per-step `proj_out.heads` + `PddPlan` JSON for
+/// atomic commit through `HostAuthorSession::sync_loras_with_dim0_slices`.
+pub fn load_model_adapter_bundle(
+    model_label: &str,
+    lora_slots: &[(String, Arc<Checkpoint>, f32)],
+) -> Result<(Arc<LoraSet>, Option<LoadedPddBundle>)> {
+    if lora_slots.is_empty() {
+        return Ok((LoraSet::empty_arc(), None));
+    }
+    let any_pdd = lora_slots
+        .iter()
+        .any(|(_, ck, _)| strassen_model::checkpoint_has_pdd_markers(ck));
+    if !any_pdd {
+        return Ok((load_model_lora_set(model_label, lora_slots)?, None));
+    }
+
+    let mut set = LoraSet::empty();
+    let mut pdd_bundle: Option<LoadedPddBundle> = None;
+
+    for (slot_name, ck, strength) in lora_slots {
+        let sha = &ck.id().sha256;
+        let is_composed = has_composed_view_asset(ck);
+        let has_pdd = strassen_model::checkpoint_has_pdd_markers(ck);
+
+        if is_composed && has_pdd {
+            let composed = strassen_model::load_composed_pdd_adapters(ck)?;
+            if let Some(overlay) = composed.pdd {
+                let plan_json = serde_json::to_value(&overlay.plan).map_err(|e| {
+                    Error::Weights(format!("{model_label} serialize PddPlan: {e}"))
+                })?;
+                for mut ad in overlay.lora.adapters().iter().cloned() {
+                    ad.name = format!("{slot_name}:{sha}:pdd:{}", ad.name);
+                    set.push(ad);
+                }
+                pdd_bundle = Some((overlay.heads, plan_json));
+            }
+            for (idx, (name, loras)) in composed.loras.into_iter().enumerate() {
+                for mut ad in loras.adapters().iter().cloned() {
+                    ad.name = format!("{slot_name}:{sha}:composed:{idx}:{name}");
+                    set.push(ad);
+                }
+            }
+        } else if has_pdd {
+            let overlay = strassen_model::load_pdd_overlay_from_checkpoint(
+                ck,
+                format!("{slot_name}:{sha}"),
+                *strength,
+            )?;
+            let plan_json = serde_json::to_value(&overlay.plan)
+                .map_err(|e| Error::Weights(format!("{model_label} serialize PddPlan: {e}")))?;
+            for mut ad in overlay.lora.adapters().iter().cloned() {
+                ad.name = format!("{slot_name}:{sha}:pdd");
+                set.push(ad);
+            }
+            pdd_bundle = Some((overlay.heads, plan_json));
+        } else {
+            let single = load_model_lora_set(model_label, &[(slot_name.clone(), Arc::clone(ck), *strength)])?;
+            for ad in single.adapters() {
+                set.push(ad.clone());
+            }
+        }
+    }
+
+    Ok((Arc::new(set), pdd_bundle))
 }
 
 #[cfg(test)]

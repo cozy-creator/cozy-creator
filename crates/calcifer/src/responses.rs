@@ -430,15 +430,25 @@ impl Answering {
 
     /// The Response as it stands, at `status`.
     fn response(&self, status: &str, error: Value) -> Value {
+        self.response_with_meta(status, error, Value::Null, Value::Null)
+    }
+
+    fn response_with_meta(
+        &self,
+        status: &str,
+        error: Value,
+        usage: Value,
+        incomplete_details: Value,
+    ) -> Value {
         let mut response = json!({
             "id": format!("resp_{}", self.id),
             "object": "response",
             "created_at": self.created_at,
             "status": status,
             "error": error,
-            "incomplete_details": null,
+            "incomplete_details": incomplete_details,
             "output": self.items.iter().map(|item| message(item, status)).collect::<Vec<_>>(),
-            "usage": null,
+            "usage": usage,
         });
         if let (Some(response), Some(echo)) = (response.as_object_mut(), self.echo.as_object()) {
             response.extend(echo.clone());
@@ -526,8 +536,11 @@ impl Answering {
             let item = message(&self.items[at], "completed");
             self.say(json!({"type": "response.output_item.done", "output_index": at, "item": item}));
         }
-        let response = self.response("completed", Value::Null);
-        self.say(json!({"type": "response.completed", "response": response}));
+        let (usage, incomplete_details) = extract_response_metadata(run.result.as_ref());
+        let final_status = if incomplete_details.is_null() { "completed" } else { "incomplete" };
+        let response = self.response_with_meta(final_status, Value::Null, usage, incomplete_details);
+        let event_type = if final_status == "incomplete" { "response.incomplete" } else { "response.completed" };
+        self.say(json!({"type": event_type, "response": response}));
     }
 
     fn heard(&mut self, event: Event) {
@@ -601,19 +614,128 @@ fn message(item: &Said, status: &str) -> Value {
         "content": [{"type": "output_text", "text": item.words, "annotations": []}]})
 }
 
-/// The words a result holds, by item: each field of words (`text`), and each of a list of them (`texts/1`, …).
+/// Declared answer selectors rendered as OpenAI Responses message items (`text` or `texts/1`, …).
+///
+/// Metadata fields (`arch`, `backend`, `finish_reason`, `response_kind`, `usage`, `timing`, etc.)
+/// MUST NEVER be swept as extra assistant messages (Codex review #2).
 fn answers(result: Option<&Value>) -> Vec<(String, String)> {
-    let mut said = vec![];
-    for (name, value) in result.and_then(Value::as_object).into_iter().flatten() {
-        match value {
-            Value::String(text) => said.push((name.clone(), text.clone())),
-            Value::Array(texts) if texts.iter().all(Value::is_string) => {
-                for (n, text) in texts.iter().enumerate() {
-                    said.push((format!("{name}/{}", n + 1), text.as_str().unwrap_or_default().to_owned()));
-                }
-            }
-            _ => {}
+    let Some(obj) = result.and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut said = Vec::new();
+    if let Some(Value::String(text)) = obj.get("text") {
+        said.push(("text".to_owned(), text.clone()));
+    }
+    if let Some(Value::Array(texts)) = obj.get("texts")
+        && texts.iter().all(Value::is_string)
+    {
+        for (n, text) in texts.iter().enumerate() {
+            said.push((
+                format!("texts/{}", n + 1),
+                text.as_str().unwrap_or_default().to_owned(),
+            ));
         }
     }
     said
+}
+
+/// Extract OpenAI Responses `usage` and `incomplete_details` metadata from a completed run result.
+fn extract_response_metadata(result: Option<&Value>) -> (Value, Value) {
+    let Some(obj) = result.and_then(Value::as_object) else {
+        return (Value::Null, Value::Null);
+    };
+    let usage = obj
+        .get("usage")
+        .and_then(Value::as_object)
+        .map(|u| {
+            let input = u
+                .get("input_tokens")
+                .or_else(|| u.get("prompt_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let output = u
+                .get("output_tokens")
+                .or_else(|| u.get("completion_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let total = u
+                .get("total_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(input.saturating_add(output));
+            let mut out = json!({
+                "input_tokens": input,
+                "output_tokens": output,
+                "total_tokens": total,
+            });
+            if let Some(cached) = u.get("cached_tokens").and_then(Value::as_u64) {
+                out["input_tokens_details"] = json!({ "cached_tokens": cached });
+            }
+            out
+        })
+        .unwrap_or(Value::Null);
+
+    let incomplete_details = match obj.get("finish_reason").and_then(Value::as_str) {
+        Some("length") => json!({ "reason": "max_output_tokens" }),
+        Some("capacity") => json!({ "reason": "context_length_exceeded" }),
+        _ => Value::Null,
+    };
+    (usage, incomplete_details)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{answers, extract_response_metadata};
+    use serde_json::json;
+
+    #[test]
+    fn responses_renders_only_declared_answer_selectors_and_preserves_metadata() {
+        // Codex reproduced failure #2: metadata keys (`arch`, `backend`, `finish_reason`,
+        // `response_kind`) must NEVER become extra assistant messages!
+        let single_with_meta = json!({
+            "texts": ["Hello"],
+            "arch": "qwen3_5",
+            "backend": "strassen-llm",
+            "finish_reason": "stop",
+            "response_kind": "ask_texts",
+            "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
+        });
+        assert_eq!(
+            answers(Some(&single_with_meta)),
+            vec![("texts/1".to_owned(), "Hello".to_owned())]
+        );
+        let (usage, incomplete) = extract_response_metadata(Some(&single_with_meta));
+        assert_eq!(usage["input_tokens"], json!(5));
+        assert_eq!(usage["output_tokens"], json!(2));
+        assert_eq!(usage["total_tokens"], json!(7));
+        assert!(incomplete.is_null());
+
+        // String-valued JSON output stays a single declared `text` item.
+        let json_str_result = json!({
+            "text": "{\"capital\":\"Paris\"}",
+            "json": {"capital": "Paris"},
+            "finish_reason": "stop"
+        });
+        assert_eq!(
+            answers(Some(&json_str_result)),
+            vec![("text".to_owned(), "{\"capital\":\"Paris\"}".to_owned())]
+        );
+
+        // Two items in `texts` produce exactly `texts/1` and `texts/2`, and length truncation
+        // populates `incomplete_details` without corrupting answer items.
+        let two_truncated = json!({
+            "texts": ["First answer", "Second answer"],
+            "finish_reason": "length",
+            "usage": {"prompt_tokens": 12, "completion_tokens": 64, "cached_tokens": 8}
+        });
+        assert_eq!(
+            answers(Some(&two_truncated)),
+            vec![
+                ("texts/1".to_owned(), "First answer".to_owned()),
+                ("texts/2".to_owned(), "Second answer".to_owned()),
+            ]
+        );
+        let (usage2, incomplete2) = extract_response_metadata(Some(&two_truncated));
+        assert_eq!(usage2["input_tokens_details"]["cached_tokens"], json!(8));
+        assert_eq!(incomplete2["reason"], json!("max_output_tokens"));
+    }
 }

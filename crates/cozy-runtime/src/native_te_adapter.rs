@@ -1094,6 +1094,7 @@ impl StrassenNativeTeService {
                         media_items.push(Media::Video {
                             video: video_handle,
                             fps: vid.sample_fps as f32,
+                            frame_times: Vec::new(),
                         });
                     }
                 }
@@ -1300,12 +1301,15 @@ impl StrassenNativeTeService {
                 .tokenizer
                 .encode_with_special_parsing(&formatted, parse_special);
             if add_special {
-                if let Some((_, bos)) = self.mounted.tokenizer.special_tokens().bos
+                let sp = self.mounted.tokenizer.special_tokens();
+                if sp.add_bos_default
+                    && let Some((_, bos)) = sp.bos
                     && raw_ids.first().copied() != Some(bos)
                 {
                     raw_ids.insert(0, bos);
                 }
-                if let Some((_, eos)) = self.mounted.tokenizer.special_tokens().eos
+                if sp.add_eos_default
+                    && let Some((_, eos)) = sp.eos
                     && raw_ids.last().copied() != Some(eos)
                 {
                     raw_ids.push(eos);
@@ -2636,6 +2640,7 @@ mod tests {
             tie_word_embeddings: false,
             fused_qkv: false,
             qkv_bias: false,
+            max_position_embeddings: None,
         };
         let tokenizer = Tokenizer::from_whitespace_vocab(&[
             "red", "fox", "over", "snowy", "ridge", "hello", "world", "alpha", "beta", "gamma",
@@ -2707,6 +2712,7 @@ mod tests {
             mrope_sections: [2, 0, 0, 0],
             tie_word_embeddings: false,
             deepstack_layers: 0,
+            max_position_embeddings: None,
             vision: None,
         };
         let tokenizer = Tokenizer::from_whitespace_vocab(&[

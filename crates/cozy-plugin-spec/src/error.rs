@@ -4,10 +4,11 @@ use thiserror::Error;
 
 use crate::types::MediaKind;
 
-/// A request needs an LLM or LLM text encoder, and none exists: `cozy-llama` was deleted and the
-/// native path is pending (cr-445). Raised before any GPU work; never skip the encoder instead.
+/// A request needs an LLM or LLM text encoder architecture that is not yet available in this
+/// runtime. Raised before any GPU rental or GPU work; never skip the requested model or silently
+/// fall back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
-#[error("LLM runtime removed (cozy-llama deleted 2026-12-22); native LLM path pending (cr-445)")]
+#[error("no native LLM runtime is available for this model yet")]
 pub struct LlmUnavailable;
 
 impl LlmUnavailable {
