@@ -28,13 +28,15 @@ use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8};
 use strassen_model::diffusion::{
     STAGE_DECODING, STAGE_DENOISING, STAGE_ENCODING_PROMPT, STAGE_LOADING_TEXT_ENCODER,
     planar_bf16_neg1_pos1_to_rgba8, planar_f32_neg1_pos1_to_rgba8,
-    rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1,
+    reference_conditioned_torch_cpu_noise, rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1,
 };
 use strassen_model::entrypoint_pkg::{
     EntrypointMountPlan, EntrypointPackage, EntrypointPrepareHints, EntrypointSlotMount,
     PrepareMeta, SlotMountKind, StagedMediaRegistration,
 };
-use strassen_model::media::{order_edit_reference, probe_staged_image_dims, staged_image_path};
+use strassen_model::media::{
+    order_edit_reference, probe_staged_image_dims, staged_image_path, staged_media_digest,
+};
 use strassen_model::prepare::{
     bounded_steps, denoise_strength, image_guidance, normalize_request_for_spec, take_wire_field,
 };
@@ -65,12 +67,38 @@ const DIT_SLOT: &str = "model";
 const VAE_SLOT: &str = "vae";
 const TE_SLOT: &str = "text_encoder";
 const LAYOUT_CONFIG_SLOT: &str = "klein_layout";
+const FLUX3_KLEIN_I2I_NOISE_DOMAIN: &str = "flux-3-klein.i2i-noise-stream/1:";
+
+/// Derive FLUX.3 Klein's initial latent [`NoiseSpec`].
+///
+/// - **Text-to-image (`ref_digests.is_empty()`):** stream `0` (`NoiseKey::new(seed, 0, 0)`),
+///   bit-identical to `NoiseSpec::torch_cpu(seed, [img_tokens, in_channels], dtype)`.
+/// - **Reference editing / upscale (`!ref_digests.is_empty()`):** deterministic non-zero stream
+///   (`| 1`) hashed from ordered reference content digests via
+///   [`reference_conditioned_torch_cpu_noise`], preventing rectified-flow same-noise self-resonance.
+pub fn flux3_klein_latent_noise_spec(
+    seed: u64,
+    img_tokens: usize,
+    in_channels: usize,
+    dtype: DType,
+    ref_digests: &[String],
+) -> NoiseSpec {
+    reference_conditioned_torch_cpu_noise(
+        seed,
+        FLUX3_KLEIN_I2I_NOISE_DOMAIN,
+        ref_digests,
+        [img_tokens, in_channels],
+        dtype,
+    )
+}
 
 /// Immutable resolved reference entry computed ONCE after staging and reused by BOTH admission
 /// geometry estimation and execution (`AUDIT.md` Pilot #1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KleinResolvedRef {
     pub artifact_id: String,
+    #[serde(default)]
+    pub digest: String,
     pub is_edit: bool,
     pub src_width: u32,
     pub src_height: u32,
@@ -96,6 +124,8 @@ pub struct KleinResolvedLayout {
     pub denoise: f64,
     pub references: Vec<KleinResolvedRef>,
     pub init_artifact_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init_digest: Option<String>,
     pub single_ref_crop_box: Option<(u32, u32, u32, u32)>,
     pub total_ref_tokens: u32,
 }
@@ -398,10 +428,36 @@ async fn run_klein_entrypoint<'r>(req: &mut Request<'r>, layout: &KleinResolvedL
     };
     let t_zero = req.import(timestep_sinusoidal_host_tensor(0.0, cfg.timestep_channels)?).await?;
 
+    let mut ref_digests: Vec<String> = layout
+        .references
+        .iter()
+        .map(|r| {
+            if r.digest.is_empty() {
+                r.artifact_id.clone()
+            } else {
+                r.digest.clone()
+            }
+        })
+        .collect();
+    if let Some(ref init_id) = layout.init_artifact_id {
+        let init_dig = layout
+            .init_digest
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(init_id.as_str());
+        ref_digests.push(init_dig.to_owned());
+    }
+
     let s0 = sampler.sigmas()[0];
     let init_f32 = match start_latent.as_ref() {
         Some(start) => {
-            let noise_bf16 = req.noise(&NoiseSpec::torch_cpu(layout.seed, [img_tokens, cfg.in_channels], DType::Bf16))?;
+            let noise_bf16 = req.noise(&flux3_klein_latent_noise_spec(
+                layout.seed,
+                img_tokens,
+                cfg.in_channels,
+                DType::Bf16,
+                &ref_digests,
+            ))?;
             req.compute(&(&noise_bf16, start), |ops, (n, s)| {
                 ops.add(
                     ops.scale(ops.cast(s, DType::F32)?, 1.0 - s0)?,
@@ -410,7 +466,13 @@ async fn run_klein_entrypoint<'r>(req: &mut Request<'r>, layout: &KleinResolvedL
             })
             .await?
         }
-        None => req.noise(&NoiseSpec::torch_cpu(layout.seed, [img_tokens, cfg.in_channels], DType::F32))?,
+        None => req.noise(&flux3_klein_latent_noise_spec(
+            layout.seed,
+            img_tokens,
+            cfg.in_channels,
+            DType::F32,
+            &ref_digests,
+        ))?,
     };
 
     // 5. On-device FP32 denoising through canonical `req.sample(...)`!
@@ -525,17 +587,6 @@ struct BuiltLayout {
     bound_refs: Vec<BoundReferenceRecord>,
 }
 
-fn digest_file(path: &std::path::Path) -> String {
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return String::new();
-    };
-    let mut hash = tensorfs::sha256::Sha256::new();
-    if std::io::copy(&mut file, &mut hash).is_err() {
-        return String::new();
-    }
-    format!("sha256:{}", tensorfs::sha256::hex(&hash.finish()))
-}
-
 fn build_resolved_layout(
     entrypoint: &str,
     fields: GenerateInputFields,
@@ -619,6 +670,7 @@ fn build_resolved_layout(
     let mut bound_refs = Vec::new();
     let mut first_media_dims: Option<(u32, u32)> = None;
     let mut init_artifact_id = None;
+    let mut init_digest = None;
 
     if let Some(staged_in) = staged {
         if let Some(ref mut init) = opts.init_image {
@@ -627,6 +679,7 @@ fn build_resolved_layout(
                 return Err(ModelError::InvalidInput("init image was not staged".into()));
             };
             let path = staged_image_path(init)?.to_path_buf();
+            let dig = staged_media_digest(init);
             first_media_dims = probe_staged_image_dims(init);
             let art_id = format!("klein_init_{}", init.id().replace(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-', "_"));
             staged_media.push(StagedMediaRegistration {
@@ -635,6 +688,7 @@ fn build_resolved_layout(
                 media_type: "image/png".into(),
             });
             init_artifact_id = Some(art_id);
+            init_digest = (!dig.is_empty()).then_some(dig);
         }
         for (i, (_, media, _, _)) in ref_entries.iter_mut().enumerate() {
             media.resolve(&format!("references[{i}]"), staged_in)?;
@@ -679,24 +733,26 @@ fn build_resolved_layout(
             .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
         total_ref_tokens = total_ref_tokens.saturating_add(token_count_for_dims(prep_w, prep_h));
         let art_id = format!("klein_ref_{idx}");
+        let mut digest = String::new();
         if staged.is_some() {
             let Some(m) = staged_ref else {
                 return Err(ModelError::InvalidInput("reference image was not staged".into()));
             };
             let path = staged_image_path(m)?.to_path_buf();
-            let dig = digest_file(&path);
+            digest = staged_media_digest(m);
             staged_media.push(StagedMediaRegistration {
                 artifact_id: art_id.clone(),
                 path,
                 media_type: "image/png".into(),
             });
             bound_refs.push(BoundReferenceRecord {
-                digest: dig,
+                digest: digest.clone(),
                 role: if has_edit_target && idx == 0 { "edit".into() } else { "reference".into() },
             });
         }
         resolved_refs.push(KleinResolvedRef {
             artifact_id: art_id,
+            digest,
             is_edit: *is_edit,
             src_width: src_w,
             src_height: src_h,
@@ -745,6 +801,7 @@ fn build_resolved_layout(
             denoise,
             references: resolved_refs,
             init_artifact_id,
+            init_digest,
             single_ref_crop_box,
             total_ref_tokens,
         },
@@ -1289,5 +1346,58 @@ mod tests {
             pkg.prepare_invocation("upscale", json!({"image": "data:image/png;base64,AAAA"}), &single_meta, None).unwrap_err(),
             ModelError::Schema(SchemaError::InvalidStagedMediaRef { .. })
         ));
+    }
+
+    #[test]
+    fn klein_noise_spec_preserves_t2i_and_mixes_ordered_ref_digests() {
+        // 0-ref T2I preserves stream 0 bit-identically.
+        let t2i = flux3_klein_latent_noise_spec(42, 4096, 128, DType::F32, &[]);
+        assert_eq!(t2i, NoiseSpec::torch_cpu(42, [4096, 128], DType::F32));
+        assert_eq!(t2i.key, NoiseKey::new(42, 0, 0));
+
+        // 1-ref edit -> non-zero deterministic stream distinct per digest.
+        let ref_a = vec!["sha256:aaaa1111".to_owned()];
+        let ref_b = vec!["sha256:bbbb2222".to_owned()];
+        let edit_a1 = flux3_klein_latent_noise_spec(42, 4096, 128, DType::F32, &ref_a);
+        let edit_a2 = flux3_klein_latent_noise_spec(42, 4096, 128, DType::F32, &ref_a);
+        let edit_b = flux3_klein_latent_noise_spec(42, 4096, 128, DType::F32, &ref_b);
+        assert_eq!(edit_a1, edit_a2);
+        assert_ne!(edit_a1.key.stream, 0);
+        assert_ne!(edit_a1.key.stream, edit_b.key.stream);
+
+        // Reversed reference order changes stream.
+        let ab = flux3_klein_latent_noise_spec(42, 4096, 128, DType::F32, &["sha256:aaaa".into(), "sha256:bbbb".into()]);
+        let ba = flux3_klein_latent_noise_spec(42, 4096, 128, DType::F32, &["sha256:bbbb".into(), "sha256:aaaa".into()]);
+        assert_ne!(ab.key.stream, ba.key.stream);
+
+        // Prepare carries `ResolvedStagedMedia.sha256` directly into `KleinResolvedRef.digest` without disk I/O.
+        let mut staged = StagedInputs::default();
+        let mut item = cozy_plugin_spec::ResolvedStagedMedia::from_path(
+            "img0",
+            MediaKind::Image,
+            std::path::PathBuf::from("/nonexistent/never-hashed.png"),
+        );
+        item.width = Some(512);
+        item.height = Some(512);
+        item.sha256 = Some("deadbeef".repeat(8));
+        staged.insert(item);
+        let hints = package()
+            .prepare_invocation(
+                "generate",
+                json!({
+                    "prompt": { "text": "edit <ref>", "references": { "ref": "img0" } },
+                    "width": 512,
+                    "height": 512,
+                    "seed": 42
+                }),
+                &PrepareMeta::default(),
+                Some(&staged),
+            )
+            .unwrap();
+        let layout: KleinResolvedLayout =
+            serde_json::from_value(hints.resolved_slot_configs[LAYOUT_CONFIG_SLOT].clone()).unwrap();
+        let expected_digest = format!("sha256:{}", "deadbeef".repeat(8));
+        assert_eq!(layout.references[0].digest, expected_digest);
+        assert_eq!(hints.output_meta.references[0].digest, expected_digest);
     }
 }

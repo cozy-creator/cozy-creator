@@ -61,7 +61,8 @@ pub use crate::diffusion::{
     encode_prompt_with_stages, enter_sampler_yield_scope, init_latent_noise_bf16_f32,
     init_latent_noise_f32, planar_f32_neg1_pos1_to_rgb8, planar_f32_neg1_pos1_to_rgba8,
     planar_f32_zero_one_to_rgb8, prepare_reference_image, prepare_reference_pixels,
-    reference_conditioned_noise_stream, rgb_bytes_to_planar_f32_neg1_pos1,
+    reference_conditioned_noise_stream, reference_conditioned_seed,
+    reference_conditioned_torch_cpu_noise, rgb_bytes_to_planar_f32_neg1_pos1,
     rgb_bytes_to_planar_f32_zero_one,
     rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1, rgba_bytes_to_planar_f32_neg1_pos1,
     validate_author_request_policy, validate_quant_policy,
@@ -77,6 +78,7 @@ pub use crate::error::{ModelError, Result};
 pub use crate::geometry::{CanvasSizeSpec, apply_primary_edit_frame_rgb};
 pub use crate::media::{
     DeferredStagedMedia, collect_prompt_and_direct_refs, decode_staged_image_rgb,
+    staged_media_digest,
 };
 pub use crate::oracle::{
     DEFAULT_TAP_SKETCH_LEN, OracleComparison, OracleMismatchError, OracleReport, TapDelta,
