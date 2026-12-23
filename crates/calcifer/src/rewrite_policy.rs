@@ -21,6 +21,7 @@
 //! explicitly invoked via Enhance always fails loudly with its typed error.
 
 use ::api::{
+    builtins::BuiltinUnavailable,
     calcifer::tool::{self, Tool, ToolRewriter},
     error::{Error, Kind, LlmUnavailable},
     model_ref::{self, ModelRef},
@@ -171,11 +172,11 @@ impl ResolvedEnhancer {
         self.settle(choice, servable)
     }
 
-    pub(crate) fn servable(&self, tool_id: &str) -> Result<(), LlmUnavailable> {
+    pub(crate) fn servable(&self, tool_id: &str) -> Result<(), BuiltinUnavailable> {
         self.target(tool_id).map_or(Ok(()), |target| ::api::builtins::servable(&target))
     }
 
-    fn settle(self, choice: &EnhancementChoice, servable: Result<(), LlmUnavailable>) -> Result<Self, Error> {
+    fn settle(self, choice: &EnhancementChoice, servable: Result<(), BuiltinUnavailable>) -> Result<Self, Error> {
         match servable {
             Ok(()) => Ok(self),
             Err(_) if matches!(choice, EnhancementChoice::Auto) => Ok(Self::Unavailable),
@@ -185,8 +186,8 @@ impl ResolvedEnhancer {
 }
 
 /// The refusal of an enhancer no runtime can serve. `Validation`: asking again changes nothing.
-pub(crate) fn unavailable(label: &str, why: LlmUnavailable) -> Error {
-    Error::new(Kind::Validation, LlmUnavailable::CODE, format!("{label} can't enhance prompts yet: {why}."))
+pub(crate) fn unavailable(label: &str, why: BuiltinUnavailable) -> Error {
+    Error::new(Kind::Validation, why.code(), format!("{label} can't enhance prompts yet: {why}."))
         .remedy("Render with your original prompt: leave the enhancer on auto, or turn it off.")
 }
 
@@ -211,7 +212,7 @@ pub(crate) fn auto_enhance_fallback_note(
     if matches!(err.code.as_str(), "canceled" | "cancelled") {
         return None;
     }
-    if err.code == LlmUnavailable::CODE {
+    if matches!(err.code.as_str(), LlmUnavailable::CODE | BuiltinUnavailable::UNMIGRATED_CODE) {
         Some((false, SKIPPED_NOTE.to_owned()))
     } else {
         Some((
@@ -418,7 +419,7 @@ mod tests {
         ] {
             let picked = pick_enhancer(&choice, tool_id, None, None).unwrap();
             assert_eq!(picked.clone().settle(&choice, Ok(())).unwrap(), picked);
-            let without = picked.clone().settle(&choice, Err(LlmUnavailable));
+            let without = picked.clone().settle(&choice, Err(BuiltinUnavailable::Llm(LlmUnavailable)));
             if choice == EnhancementChoice::Auto {
                 let skipped = without.clone().unwrap();
                 assert_eq!(skipped, ResolvedEnhancer::Unavailable);

@@ -38,6 +38,8 @@ pub(crate) struct Package {
     pub digest: String,
     /// What it does in a line, its pyproject's description as its card says: what spells its name (`title`).
     pub summary: String,
+    /// Whether this package was resolved from a locally installed `.wasm` artifact.
+    pub is_wasm: bool,
     /// Built-in manifest eligible to override stale Hub slot defaults, when resolved unpinned from Hub.
     pub builtin_override: Option<&'static api::builtins::BuiltinPackage>,
     /// Set strictly when resolved via built-in Strassen fallback (no Hub package exists yet).
@@ -75,7 +77,7 @@ impl Package {
         let admitted = admit_document(&package, &card.release, &document);
         let (digest, summary) = (card.digest().unwrap_or_default().to_owned(), card.summary().to_owned());
         let builtin_override = crate::runs::builtin_override_for_card(&package, card, explicit_release, is_wasm);
-        Self { name: package, release: card.release.clone(), moved: None, named: function, digest, summary, builtin_override, builtin_card, document, admitted }
+        Self { name: package, release: card.release.clone(), moved: None, named: function, digest, summary, is_wasm, builtin_override, builtin_card, document, admitted }
     }
 
     /// Its interface, as its card or its source says.
@@ -309,7 +311,14 @@ impl Host {
             if api::target::written_as_path(with) {
                 return Err(target::retired_python_local_code());
             }
-            let Some(renderer) = self.published(hub, with, None).await?.maker()? else { return Ok(None) };
+            let package = self.published(hub, with, None).await?;
+            let Some(renderer) = package.maker()? else { return Ok(None) };
+            let named = format!("{}/{}", renderer.package, renderer.function);
+            if !package.is_wasm
+                && let Err(why) = ::api::builtins::servable(&named)
+            {
+                return Err(crate::runs::unservable_builtin_error(&named, why));
+            }
             Ok(Some(Placing { release: Some((renderer.package, renderer.release)), function: renderer.function, ..Placing::default() }))
         }).await
     }
@@ -319,7 +328,7 @@ impl Host {
         let hub = self.api.machines.hubs.default_origin();
         let found = crate::runs::target::describe(&self.api, &hub, with, None, Some(folder), &crate::runs::default_on(&self.api)).await?;
         let admitted = admit_document(&found.package, &found.release, &found.interface);
-        Ok(Package { name: found.package, release: found.release, moved: None, named: found.function, digest: String::new(), summary: found.summary, builtin_override: None, builtin_card: None, document: found.interface, admitted })
+        Ok(Package { name: found.package, release: found.release, moved: None, named: found.function, digest: String::new(), summary: found.summary, is_wasm: false, builtin_override: None, builtin_card: None, document: found.interface, admitted })
     }
 
     /// A published package, by `[org/]package[@release]`, for a call `on` the machine it goes to, which moves to a Runtime that runs it

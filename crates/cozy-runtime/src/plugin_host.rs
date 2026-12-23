@@ -2844,6 +2844,35 @@ mod tests {
             }
         }
 
+        // Lockstep invariant (cr-446 / #5423 / GEMINI-NEXT-11): `api::builtins::servable()` must
+        // match the exact set of packages registered in `PluginRegistry::default_builtin()` so
+        // Calcifer/Engine refuse unmigrated models upfront and re-enable each model as it lands.
+        let registered_ids: Vec<&str> = host
+            .registry()
+            .packages()
+            .into_iter()
+            .map(|spec| spec.id)
+            .collect();
+        let mut servable_ids: Vec<&str> = api::builtins::all()
+            .iter()
+            .filter(|b| b.servable().is_ok())
+            .map(|b| b.package)
+            .collect();
+        servable_ids.sort_unstable();
+        assert_eq!(
+            servable_ids, registered_ids,
+            "api::builtins::SERVABLE_*_PACKAGES drifted from PluginRegistry::default_builtin()"
+        );
+        for builtin in api::builtins::all() {
+            if builtin.servable().is_err() {
+                assert!(
+                    !host.registry().contains(builtin.package),
+                    "unservable builtin `{}` is unexpectedly registered in PluginRegistry",
+                    builtin.package
+                );
+            }
+        }
+
         // Unmigrated legacy family refuses loudly with `model_unmigrated`.
         assert!(host.registry().is_known_unmigrated("sdxl"));
         let meta = HostPrepareMeta {

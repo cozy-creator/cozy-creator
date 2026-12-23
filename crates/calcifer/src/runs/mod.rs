@@ -1118,7 +1118,7 @@ async fn quote_auto_ceiling(api: &Arc<Api>, ask: &RunRequest) -> Result<Option<R
     if let Err(why) = ::api::builtins::servable("qwen4/ask") {
         return Err(Error::new(
             Kind::Validation,
-            ::api::error::LlmUnavailable::CODE,
+            why.code(),
             format!("model=auto routing requires qwen4/ask, which is not yet servable: {why}"),
         ));
     }
@@ -1225,7 +1225,7 @@ async fn resolve_or_prepare_auto_run(
     if let Err(why) = ::api::builtins::servable("qwen4/ask") {
         return Err(Error::new(
             Kind::Validation,
-            ::api::error::LlmUnavailable::CODE,
+            why.code(),
             format!("model=auto routing requires qwen4/ask, which is not yet servable: {why}"),
         ));
     }
@@ -1476,6 +1476,45 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         Resolved::Release { cozy: Some(wanted), .. } => Some(Note { level: NoteLevel::Info, message: wanted.said() }),
         _ => None,
     };
+    let (package, function, interface, release, summary, is_wasm) = {
+        let Resolved::Release { package, function, card, wasm, .. } = &resolved;
+        (
+            package.as_str(),
+            function.as_deref(),
+            &card.interface,
+            Some(card.release.as_str()),
+            card.summary(),
+            wasm.is_some(),
+        )
+    };
+    // Refused or listed before anything starts or installs.
+    let Some(function) = function.or(target::only_function(interface).filter(|_| given)) else {
+        let release = match &resolved {
+            Resolved::Release { release: Some(release), .. } => Some(release.as_str()),
+            _ => None,
+        };
+        return Err(unnamed(package, release, interface, ask));
+    };
+    let callable = callable(package, interface, function)?;
+    if !ask.recipes && interface.runs_recipes(callable) {
+        return Err(recipes(package, interface));
+    }
+    if set.len() == 1 {
+        api::calcifer::local_usable(&on.to_string())?;
+    }
+    let (gpu, needs_gpu) = (interface.gpu(callable), interface.needs_gpu(callable));
+    let named = format!("{package}/{}", callable.name);
+    // Refuse unservable built-in packages (unmigrated Strassen models removed during `#5423` and
+    // unimplemented native LLMs such as `qwen4/ask`, `qwen3.6/ask`) BEFORE staging install cards,
+    // quoting, placement, or provisioning a `--on new` rental! Host-owned `quantize` recipes stay
+    // enabled so `cozy model quantize` continues to work across every catalog model.
+    if ask.code.is_none()
+        && !is_wasm
+        && !interface.runs_recipes(callable)
+        && let Err(why) = ::api::builtins::servable(&named)
+    {
+        return Err(unservable_builtin_error(&named, why));
+    }
     let staged_card: Option<(String, Vec<StagedInput>)> = match &resolved {
         Resolved::Release { wasm: Some(installed), .. } if purpose == For::Run => {
             Some(installed.stage_card()?)
@@ -1494,13 +1533,13 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         }
         _ => None,
     };
-    let (package, function, code) = {
-        let Resolved::Release { package, function, card, release, wasm, .. } = &resolved;
+    let code = {
+        let Resolved::Release { package, card, release: explicit_release, wasm, .. } = &resolved;
         let card_ref = staged_card.as_ref().map(|(digest, _)| digest.as_str());
         let extra_files: &[StagedInput] = staged_card
             .as_ref()
             .map_or(&[], |(_, files)| files.as_slice());
-        let code = Code {
+        Code {
             package,
             interface: &card.interface,
             summary: card.summary(),
@@ -1510,41 +1549,11 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
                 card.digest().unwrap_or_default(),
                 card_ref,
             ),
-            builtin_override: builtin_override_for_card(package, card, release.as_deref(), wasm.is_some()),
+            builtin_override: builtin_override_for_card(package, card, explicit_release.as_deref(), wasm.is_some()),
             files: extra_files,
             on: on.clone(),
-        };
-        (package.as_str(), function.as_deref(), code)
+        }
     };
-    // Refused or listed before anything starts or installs.
-    let Some(function) = function.or(target::only_function(code.interface).filter(|_| given)) else {
-        let release = match &resolved {
-            Resolved::Release { release: Some(release), .. } => Some(release.as_str()),
-            _ => None,
-        };
-        return Err(unnamed(package, release, code.interface, ask));
-    };
-    let callable = callable(package, code.interface, function)?;
-    if !ask.recipes && code.interface.runs_recipes(callable) {
-        return Err(recipes(package, code.interface));
-    }
-    if set.len() == 1 {
-        api::calcifer::local_usable(&on.to_string())?;
-    }
-    let (gpu, needs_gpu) = (code.interface.gpu(callable), code.interface.needs_gpu(callable));
-    let named = format!("{package}/{}", callable.name);
-    // Refuse unservable built-in LLM packages (e.g. `qwen4/ask`, `qwen3.6/ask`) BEFORE quoting,
-    // placement, or provisioning a `--on new` rental!
-    if ask.code.is_none()
-        && let Err(why) = ::api::builtins::servable(&named)
-    {
-        return Err(Error::new(
-            Kind::Validation,
-            ::api::error::LlmUnavailable::CODE,
-            format!("{named} cannot run: {why}"),
-        ));
-    }
-    let (interface, release, summary) = (code.interface, code.release, code.summary);
     let (mut submit, mut notes, remote_inputs) = Box::pin(call(api, code, callable, ask, key, &hub)).await?;
     for warning in placement_warnings {
         notes.push(Note { level: NoteLevel::Warning, message: warning });
@@ -2509,6 +2518,29 @@ pub(crate) fn refused(e: crate::Error) -> Error {
     Refusal::from(e).0
 }
 
+/// Structured upfront refusal for a built-in package that cannot run in this build (`cr-446` /
+/// `#5423` / `GEMINI-NEXT-11`): raised BEFORE quoting, renting a GPU, or downloading weights.
+pub(crate) fn unservable_builtin_error(
+    named: &str,
+    why: ::api::builtins::BuiltinUnavailable,
+) -> Error {
+    let err = Error::new(Kind::Validation, why.code(), format!("{named} cannot run: {why}"));
+    match why {
+        ::api::builtins::BuiltinUnavailable::Unmigrated { .. } => {
+            let enabled: Vec<String> = ::api::builtins::SERVABLE_STRASSEN_PACKAGES
+                .iter()
+                .chain(::api::builtins::SERVABLE_LLM_PACKAGES)
+                .map(|pkg| ::api::names::shown(pkg))
+                .collect();
+            err.remedy(format!(
+                "Use one of the models enabled in this build ({}), or install a .wasm package.",
+                enabled.join(", ")
+            ))
+        }
+        ::api::builtins::BuiltinUnavailable::Llm(_) => err,
+    }
+}
+
 /// The kind a submission's spec runs.
 pub(crate) fn kind(spec: &v1::RunSpec) -> RunKind {
     match spec.kind {
@@ -2860,6 +2892,86 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(conflict.code, "idempotency_conflict");
+
+        machines.close();
+        calcifer.close();
+    }
+
+    #[tokio::test]
+    async fn unmigrated_builtin_refuses_upfront_before_quoting_or_renting_on_new() {
+        use super::{priced, request};
+        use api::builtins::BuiltinUnavailable;
+        use api::calcifer::{On, RunRequest};
+        use api::error::{Kind, LlmUnavailable};
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = platform::paths::Home::under(dir.path());
+        home.open().unwrap();
+        let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
+        let cfg = api::config::Config::default();
+        let machines = crate::machines::Machines::start_with_resume(
+            calcifer.clone(),
+            home,
+            dir.path(),
+            &cfg,
+            false,
+        );
+        let api = crate::api::Api::new(calcifer.clone(), machines.clone(), "unmigrated-refusal-test");
+
+        // Unmigrated Strassen models (e.g. `birefnet/remove_background`, `sdxl/image`, `flux-2/image`)
+        // refuse upfront during BOTH quoting (`POST /v1/run-quotes`) and submission (`POST /v1/runs`)
+        // BEFORE renting a GPU or downloading weights (cr-446 / #5423 / GEMINI-NEXT-11).
+        for target in ["birefnet/remove_background", "sdxl/image", "flux-2/image"] {
+            let ask = RunRequest {
+                target: target.into(),
+                on: vec![On::New(None)],
+                ..Default::default()
+            };
+            let quote_err = priced(&api, ask.clone())
+                .await
+                .expect_err("unmigrated builtin quote on --on new must refuse upfront");
+            assert_eq!(quote_err.kind, Kind::Validation, "{target}");
+            assert_eq!(quote_err.code, BuiltinUnavailable::UNMIGRATED_CODE, "{target}");
+            assert!(
+                quote_err.remedy.as_deref().is_some_and(|r| r.contains("flux.3-klein")),
+                "expected actionable remedy naming enabled models for {target}, got: {:?}",
+                quote_err.remedy
+            );
+
+            let run_err = request(&api, &format!("k-unmigrated-{target}"), ask)
+                .await
+                .expect_err("unmigrated builtin run on --on new must refuse upfront");
+            assert_eq!(run_err.kind, Kind::Validation, "{target}");
+            assert_eq!(run_err.code, BuiltinUnavailable::UNMIGRATED_CODE, "{target}");
+        }
+
+        // Unimplemented native LLMs keep refusing upfront with `llm_unavailable`.
+        let llm_ask = RunRequest {
+            target: "qwen4/ask".into(),
+            on: vec![On::New(None)],
+            ..Default::default()
+        };
+        let llm_err = priced(&api, llm_ask)
+            .await
+            .expect_err("qwen4/ask on --on new must refuse upfront");
+        assert_eq!(llm_err.kind, Kind::Validation);
+        assert_eq!(llm_err.code, LlmUnavailable::CODE);
+
+        // Host-owned `quantize` recipes remain unblocked by `model_unmigrated` so
+        // `cozy model quantize` continues to work for every catalog model.
+        let quantize_ask = RunRequest {
+            target: "sdxl/quantize".into(),
+            on: vec![On::New(None)],
+            recipes: true,
+            ..Default::default()
+        };
+        if let Err(err) = priced(&api, quantize_ask).await {
+            assert_ne!(
+                err.code,
+                BuiltinUnavailable::UNMIGRATED_CODE,
+                "quantize recipe must not be blocked as model_unmigrated: {err}"
+            );
+        }
 
         machines.close();
         calcifer.close();
