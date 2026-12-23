@@ -767,6 +767,125 @@ pub fn retired_option_remedy(field: &str) -> &'static str {
     }
 }
 
+/// Documented host/runtime envelope fields accepted alongside a callable's declared request
+/// schema across Calcifer, Engine, and `cozy-runtime` (`Owner decision 2026-12-22 / cr-455`).
+pub const RUNTIME_ENVELOPE_FIELDS: &[&str] = &[
+    "profile",
+    "attention_backend",
+    "attention_kernel",
+    "lora_mode",
+    "edit_frame",
+];
+
+/// Valid `profile` execution policy values (mirrors `strassen::adapter::InferenceProfile`).
+pub const VALID_INFERENCE_PROFILES: &[&str] = &["exact", "quality", "fast", "aggressive"];
+
+/// Valid `attention_backend` / `attention_kernel` values (mirrors `strassen::adapter::AttentionBackend`).
+pub const VALID_ATTENTION_BACKENDS: &[&str] = &[
+    "auto",
+    "cudnn",
+    "flash-attention",
+    "fp16-accum",
+    "int8-mma",
+    "int8-fp8-wgmma",
+    "fp8-tcgen05",
+    "block-sparse-int8-mma",
+    "block-sparse-int8-fp8-wgmma",
+    "block-sparse-fp8-tcgen05",
+];
+
+/// Retired attention backend names that must fail loudly rather than be ignored.
+pub const RETIRED_ATTENTION_BACKENDS: &[&str] = &[
+    "flash-attn3-fp8",
+    "sageattention-fp16pv",
+    "flashinfer-bf16-fp8",
+    "sol-bf16-pv",
+    "sage3",
+    "sageattention3",
+    "attn4",
+    "int4",
+];
+
+/// Validate a `profile` envelope field value (`exact | quality | fast | aggressive`, or null/blank).
+pub fn validate_profile_value(value: &Value) -> Result<(), String> {
+    match value {
+        Value::Null => Ok(()),
+        Value::String(s) if s.trim().is_empty() => Ok(()),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if VALID_INFERENCE_PROFILES.contains(&trimmed.to_ascii_lowercase().as_str()) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "profile: unknown inference profile {trimmed:?}; expected one of: {}",
+                    VALID_INFERENCE_PROFILES.join(", ")
+                ))
+            }
+        }
+        _ => Err("profile must be a string (exact | quality | fast | aggressive)".to_owned()),
+    }
+}
+
+/// Validate an `attention_backend` or `attention_kernel` payload value (or null/blank), refusing
+/// retired and unknown backend names loudly.
+pub fn validate_attention_backend_value(field: &str, value: &Value) -> Result<(), String> {
+    match value {
+        Value::Null => Ok(()),
+        Value::String(s) if s.trim().is_empty() => Ok(()),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            let retired_norm = lower.replace('_', "-");
+            if RETIRED_ATTENTION_BACKENDS.contains(&retired_norm.as_str()) {
+                return Err(format!(
+                    "{field}: attention backend {trimmed:?} has been retired and is refused; use one of: {}",
+                    VALID_ATTENTION_BACKENDS.join(", ")
+                ));
+            }
+            if VALID_ATTENTION_BACKENDS.contains(&lower.as_str()) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{field}: unknown attention backend {trimmed:?}; expected one of: {}",
+                    VALID_ATTENTION_BACKENDS.join(", ")
+                ))
+            }
+        }
+        _ => Err(format!("{field} must be a string")),
+    }
+}
+
+/// Validate a `lora_mode` envelope field value (`"bake"` or `"per_step"`).
+pub fn validate_lora_mode_value(value: &Value) -> Result<(), String> {
+    if matches!(value.as_str(), Some("bake" | "per_step")) {
+        Ok(())
+    } else {
+        Err("lora_mode must be \"bake\" or \"per_step\"".to_owned())
+    }
+}
+
+/// Whether a parsed callable result schema outputs a single image asset (and not an image list).
+pub fn is_single_image_result(result: &Struct) -> bool {
+    let has_single_image = result
+        .fields
+        .iter()
+        .any(|f| matches!(f.ty.plain(), Type::Asset(kind) if kind == "image"));
+    let has_image_list = result.fields.iter().any(|f| {
+        matches!(f.ty.plain(), Type::List(item) if matches!(item.plain(), Type::Asset(kind) if kind == "image"))
+    });
+    has_single_image && !has_image_list
+}
+
+/// Whether a raw `cozy.package/1` entrypoint JSON document declares a single-image result schema.
+pub fn is_single_image_result_json(entry: &Value) -> bool {
+    let Some(result) = entry.get("result") else {
+        return false;
+    };
+    serde_json::from_value::<Struct>(result.clone())
+        .map(|s| is_single_image_result(&s))
+        .unwrap_or(false)
+}
+
 /// Every tool of a package's interface: each public function that declares `@app.tool`. `summary` is what the package does in a line, its
 /// pyproject's description, which spells its name (`title`).
 pub fn tools_of(package: &str, release: &str, interface: &Interface, summary: &str) -> Vec<Tool> {

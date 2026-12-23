@@ -704,3 +704,220 @@ async fn unbound_file_parameter_and_json_prompt_scalar_fail_loudly() {
         &mk_terms(vec!["prompt=a portrait in {studio} light".into()], vec![])).await.unwrap();
     assert_eq!(ok_prose.payload["prompt"], json!("a portrait in {studio} light"));
 }
+
+#[tokio::test]
+async fn cl1453_fail_fast_rejects_num_images_batch_size_and_incompatible_field_sets() {
+    // Owner decision (2026-12-22) / cr-455 / cl-1453: undeclared top-level and nested fields,
+    // unsupported single-image count fields (`num_images`, `batch_size`), and invalid ranges fail
+    // fast in Calcifer binding (`request_payload_invalid`) before weight resolution or GPU dispatch.
+    let klein_iface = api::builtins::find("flux-3-klein")
+        .expect("flux-3-klein builtin")
+        .interface();
+    let klein_gen = klein_iface
+        .callables
+        .iter()
+        .find(|c| c.name == "generate")
+        .expect("flux-3-klein/generate callable");
+
+    let dir = tempfile::tempdir().unwrap();
+    let digest_a = api::ids::Digest::of(b"ref-a-webp");
+    let digest_b = api::ids::Digest::of(b"ref-b-webp");
+    let handle_a = api::ids::artifact_handle(&digest_a);
+    let handle_b = api::ids::artifact_handle(&digest_b);
+    let resolved_a = crate::artifacts::ResolvedArtifact {
+        digest: digest_a,
+        length: 128,
+        media_type: "image/webp".into(),
+        project_id: None,
+        machine: Some("pod-a".into()),
+        run_id: None,
+        sent_id: None,
+        output: None,
+        lease_id: None,
+        local_path: None,
+    };
+    let resolved_b = crate::artifacts::ResolvedArtifact {
+        digest: digest_b,
+        length: 128,
+        media_type: "image/webp".into(),
+        project_id: None,
+        machine: Some("pod-a".into()),
+        run_id: None,
+        sent_id: None,
+        output: None,
+        lease_id: None,
+        local_path: None,
+    };
+    let mk_terms = |input: Option<Map<String, Value>>, inputs: Vec<String>, assets: Vec<FileTerm>| Terms {
+        input,
+        inputs,
+        input_text: None,
+        assets,
+        fidelities: vec![],
+        loras: vec![],
+        key: "cl1453-fail-fast".into(),
+        paths: BTreeMap::new(),
+        digests: None,
+        clips: Clips {
+            dir: dir.path().join("clips"),
+            home: platform::paths::Home::under(dir.path()),
+        },
+        project: None,
+        artifacts: ArtifactResolver::Mock(vec![resolved_a.clone(), resolved_b.clone()]),
+    };
+
+    // 1. Single-image count fields (`num_images=2`, `0`, `null`, `batch_size=2`) fail fast on
+    //    `_/flux.3-klein/generate` via both CLI terms and structured JSON payload.
+    for (label, input, terms) in [
+        ("num_images=2", None, vec!["prompt=a red fox".into(), "num_images=2".into()]),
+        ("num_images=0", None, vec!["prompt=a red fox".into(), "num_images=0".into()]),
+        ("num_images=null", None, vec!["prompt=a red fox".into(), "num_images=null".into()]),
+        ("num_images:=null", None, vec!["prompt=a red fox".into(), "num_images:=null".into()]),
+        (
+            "json num_images:null",
+            Some(serde_json::from_value(json!({"prompt": "a red fox", "num_images": null})).unwrap()),
+            vec![],
+        ),
+        ("batch_size=2", None, vec!["prompt=a red fox".into(), "batch_size=2".into()]),
+    ] {
+        let err = bind(
+            "_/flux.3-klein/generate",
+            None,
+            "",
+            &klein_iface,
+            klein_gen,
+            &mk_terms(input, terms, vec![]),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, Kind::Validation, "{label}: {err:?}");
+        assert_eq!(err.code, "request_payload_invalid", "{label}: {err:?}");
+        assert!(
+            err.message.contains("outputs a single image")
+                && (err.message.contains("num_images") || err.message.contains("batch_size")),
+            "{label}: unexpected message: {}",
+            err.message
+        );
+        assert!(
+            err.next.iter().any(|n| n.contains("cozy run _/flux.3-klein/generate --describe")),
+            "{label}: expected --describe guidance in next: {:?}",
+            err.next
+        );
+    }
+
+    // 2. Arbitrary incompatible field set-Y (top-level & nested unknown keys) fails immediately.
+    for (label, terms, assets, expected_needle) in [
+        ("top-level fps", vec!["prompt=fox".into(), "fps=24".into()], vec![], "fps"),
+        ("top-level bogus_key", vec!["prompt=fox".into(), "bogus_key=x".into()], vec![], "bogus_key"),
+        (
+            "nested region unknown key",
+            vec![
+                "prompt=fox".into(),
+                r#"regions:=[{"box":[0,0,1,1],"prompt":"sky","bogus_region":true}]"#.into(),
+            ],
+            vec![],
+            "regions[0].bogus_region",
+        ),
+        (
+            "nested prompt object unknown key",
+            vec![r#"prompt:={"text":"fox","bogus_prompt":1}"#.into()],
+            vec![],
+            "prompt.bogus_prompt",
+        ),
+        (
+            "nested prompt reference unknown key",
+            vec![r#"prompt:={"text":"<a1>","references":[{"key":"a1","type":"image","file":"a1","bogus_ref":1}]}"#.into()],
+            vec![FileTerm { name: Some("a1".into()), file: handle_a.clone() }],
+            "prompt.references.0.bogus_ref",
+        ),
+        (
+            "nested edit_frame unknown key",
+            vec![
+                "prompt=fox".into(),
+                r#"edit_frame:={"x":0,"y":0,"w":1,"h":1,"bogus_frame":1}"#.into(),
+            ],
+            vec![],
+            "bogus_frame",
+        ),
+        ("out-of-range steps=0", vec!["prompt=fox".into(), "steps=0".into()], vec![], "steps"),
+        ("out-of-range megapixels=0", vec!["prompt=fox".into(), "megapixels=0".into()], vec![], "megapixels"),
+        ("out-of-range guidance=-1", vec!["prompt=fox".into(), "guidance=-1".into()], vec![], "guidance"),
+        ("invalid profile", vec!["prompt=fox".into(), "profile=turbo_bogus".into()], vec![], "profile"),
+        ("retired attention_backend", vec!["prompt=fox".into(), "attention_backend=flash-attn3-fp8".into()], vec![], "retired"),
+        ("invalid lora_mode", vec!["prompt=fox".into(), "lora_mode=bogus".into()], vec![], "lora_mode"),
+    ] {
+        let err = bind(
+            "_/flux.3-klein/generate",
+            None,
+            "",
+            &klein_iface,
+            klein_gen,
+            &mk_terms(None, terms, assets),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, Kind::Validation, "{label}: {err:?}");
+        assert_eq!(err.code, "request_payload_invalid", "{label}: {err:?}");
+        assert!(
+            err.message.contains(expected_needle),
+            "{label}: expected `{expected_needle}` in: {}",
+            err.message
+        );
+    }
+
+    // 3. Retired fields still fire BEFORE unknown-field refusal (`option_retired`).
+    for terms in [
+        vec!["instructions=a red fox".into(), "bogus_key=x".into()],
+        vec!["prompt=a red fox".into(), "face_identity=refine".into(), "bogus_key=x".into()],
+    ] {
+        let err = bind(
+            "_/flux.3-klein/generate",
+            None,
+            "",
+            &klein_iface,
+            klein_gen,
+            &mk_terms(None, terms, vec![]),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, Kind::Usage);
+        assert_eq!(err.code, "option_retired");
+    }
+
+    // 4. Valid requests (seed=0, ordered references, lora_mode, edit_frame, profile, attention_backend) pass cleanly.
+    let ok = bind(
+        "_/flux.3-klein/generate",
+        None,
+        "",
+        &klein_iface,
+        klein_gen,
+        &mk_terms(
+            None,
+            vec![
+                r#"prompt:={"text":"combine <a1> and <a2>","references":[{"key":"a1","type":"image","file":"a1","role":"edit"},{"key":"a2","type":"image","file":"a2","role":"reference"}]}"#.into(),
+                "seed=0".into(),
+                "steps=20".into(),
+                "guidance=4.0".into(),
+                "megapixels=1.0".into(),
+                "lora_mode=bake".into(),
+                "profile=fast".into(),
+                "attention_backend=cudnn".into(),
+                r#"edit_frame:={"x":-0.5,"y":0,"w":2,"h":1}"#.into(),
+            ],
+            vec![
+                FileTerm { name: Some("a1".into()), file: handle_a },
+                FileTerm { name: Some("a2".into()), file: handle_b },
+            ],
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(ok.ignored.is_empty());
+    assert_eq!(ok.payload["seed"], json!(0));
+    assert_eq!(ok.payload["lora_mode"], json!("bake"));
+    assert_eq!(ok.payload["profile"], json!("fast"));
+    assert_eq!(ok.payload["attention_backend"], json!("cudnn"));
+    assert_eq!(ok.payload["edit_frame"], json!({"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0}));
+    assert_eq!(ok.payload["prompt"]["references"][0]["file"], json!(digest_a.to_string()));
+    assert_eq!(ok.payload["prompt"]["references"][1]["file"], json!(digest_b.to_string()));
+}
