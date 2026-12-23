@@ -17,6 +17,7 @@ use strassen::exec::WeightEncoding;
 use strassen::exec::ulysses::UlyssesRankConfig;
 use strassen::manifest::WeightManifest;
 use strassen::prelude::*;
+use strassen::{ElasticSampleOutcome, ElasticStepState, ElasticTensorBlob, StepReconfigOutcome};
 pub use strassen_model::canonical_f32_bits;
 use strassen_model::{UlyssesRowShardPlan, ulysses_broadcast_f32_slices};
 
@@ -1290,6 +1291,57 @@ pub struct H3DenoiseOutput {
     pub target_audio_cols: usize,
 }
 
+/// Compact MiniMax-H3 metadata carried in [`ElasticStepState::model_meta`] (`cr-468`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct H3ElasticStepMeta {
+    pub step_idx: usize,
+    pub clip_released: bool,
+    pub plan_hdr: Ref2VaPackedPlan,
+    pub clip_rows: Option<ClipRows>,
+    pub schedule: H3DualSchedule,
+}
+
+/// Pack MiniMax-H3 `(step_idx, video_latent, audio_latent, Ref2VaPackedPlan/ClipRows/schedule)`
+/// into a compact [`ElasticStepState`] for step-boundary elastic broadcast (`cr-468`).
+#[allow(clippy::too_many_arguments)]
+pub fn pack_h3_elastic_step_state(
+    step_idx: usize, total_steps: usize, clip_released: bool, plan: &Ref2VaPackedPlan,
+    clips: Option<&ClipRows>, schedule: &H3DualSchedule, target_video_f32: &[f32], target_audio_f32: &[f32],
+) -> Result<ElasticStepState> {
+    let mut plan_hdr = plan.clone();
+    plan_hdr.video_latents.truncate(plan.num_condition_video_rows * plan.video_patch_dim);
+    plan_hdr.audio_latents.truncate(plan.num_condition_audio_rows * plan.audio_in_channels);
+    let model_meta = serde_json::to_vec(&H3ElasticStepMeta {
+        step_idx, clip_released, plan_hdr, clip_rows: clips.cloned(), schedule: schedule.clone(),
+    })?;
+    let to_le = |xs: &[f32]| xs.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+    Ok(ElasticStepState {
+        step_idx, total_steps, model_meta,
+        latents: vec![
+            ElasticTensorBlob { name: "h3_video".into(), shape: vec![plan.target_video_rows(), plan.video_patch_dim], dtype: DType::F32, bytes: to_le(target_video_f32) },
+            ElasticTensorBlob { name: "h3_audio".into(), shape: vec![plan.target_audio_rows(), plan.audio_in_channels], dtype: DType::F32, bytes: to_le(target_audio_f32) },
+        ],
+    })
+}
+
+/// Unpack a broadcast [`ElasticStepState`] back into `(H3ElasticStepMeta, target_video_f32, target_audio_f32)`.
+pub fn unpack_h3_elastic_step_state(state: &ElasticStepState) -> Result<(H3ElasticStepMeta, Vec<f32>, Vec<f32>)> {
+    if state.latents.len() != 2 {
+        return Err(MinimaxH3Error::Runtime(format!("H3 ElasticStepState expected 2 latents, got {}", state.latents.len())));
+    }
+    let mut meta: H3ElasticStepMeta = serde_json::from_slice(&state.model_meta)?;
+    let decode_f32 = |blob: &ElasticTensorBlob| -> Result<Vec<f32>> {
+        if blob.dtype != DType::F32 || !blob.bytes.len().is_multiple_of(4) {
+            return Err(MinimaxH3Error::Runtime(format!("H3 ElasticStepState blob '{}' invalid ({:?}, {} B)", blob.name, blob.dtype, blob.bytes.len())));
+        }
+        Ok(blob.bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+    };
+    let (v, a) = (decode_f32(&state.latents[0])?, decode_f32(&state.latents[1])?);
+    meta.plan_hdr.video_latents.extend_from_slice(&v);
+    meta.plan_hdr.audio_latents.extend_from_slice(&a);
+    Ok((meta, v, a))
+}
+
 /// Read static per-block `(norm1.weight, norm2.weight)` vectors `[H]` through `req.read_weight_f32`
 /// for pre-folding into `adaln_step` (0.3 ms from in-memory 1D entries; returns `None` if any
 /// layer is absent or has mismatched length).
@@ -1341,11 +1393,7 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
     let a_dim = cfg.audio_in_channels as usize;
     let t_dim = cfg.text_dim as usize;
     let half = cfg.rotary_dim() / 2;
-    let rank_cfg = req.ulysses_rank();
-    let is_sp = rank_cfg.is_distributed();
-
-    // Split step loop cleanly into 1 phase (or 2 if `ClipRows::release` shrinks the sequence at
-    // `schedule.sol_dense_steps`). Each phase runs through `Request::sample_streams(...)`!
+    let mut rank_cfg = req.ulysses_rank();
     let split_step = if clips.as_ref().is_some_and(|c| c.releases())
         && schedule.sol_dense_steps > 0
         && schedule.sol_dense_steps < num_steps
@@ -1353,10 +1401,6 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
         Some(schedule.sol_dense_steps)
     } else {
         None
-    };
-    let phases: Vec<(usize, usize)> = match split_step {
-        Some(mid) => vec![(0, mid), (mid, num_steps)],
-        None => vec![(0, num_steps)],
     };
 
     let mut cur_target_video = plan.target_video_slice().to_vec();
@@ -1393,14 +1437,20 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
         load_h3_block_norm_weights_on_request(req, "model", cfg.num_layers, h);
     let fold_norm_weights = block_norm_weights.is_some();
 
-    for (phase_idx, (step_lo, step_hi)) in phases.into_iter().enumerate() {
-        if phase_idx > 0
+    let mut cur_step = 0usize;
+    let mut phase_idx = 0usize;
+    let mut clip_released = false;
+    while cur_step < num_steps {
+        let is_sp = rank_cfg.is_distributed();
+        if !clip_released
+            && split_step.is_some_and(|mid| cur_step >= mid)
             && let Some(ref mut c) = clips
         {
             let dropped = c.release(plan).map_err(|e| AuthorError::InvalidOp {
                 op: "ClipRows::release".into(),
                 detail: e.to_string(),
             })?;
+            clip_released = true;
             if dropped > 0 {
                 tracing::info!(
                     dropped,
@@ -1409,6 +1459,12 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
                 );
             }
         }
+        let step_lo = cur_step;
+        let step_hi = if !clip_released {
+            split_step.filter(|&mid| mid > cur_step).unwrap_or(num_steps)
+        } else {
+            num_steps
+        };
 
         let stage = build_local_ref2va_stage(cfg, plan, rank_cfg).map_err(|e| {
             AuthorError::InvalidOp {
@@ -1622,8 +1678,8 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
 
         let t_phase = Instant::now();
         let cond = (static_dev.as_ref(), pad_dev.as_ref(), &cos_dev, &sin_dev);
-        let finals = req
-            .sample_streams(
+        let outcome = req
+            .sample_streams_elastic(
                 vec![init_v, init_a],
                 &sampler,
                 &cond,
@@ -1678,6 +1734,16 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
             )
             .await?;
 
+        let (finals, reconfig_paused) = match outcome {
+            ElasticSampleOutcome::Completed(ts) => (ts, None),
+            ElasticSampleOutcome::ReconfigPending {
+                completed_global_step,
+                streams,
+                pending,
+                ..
+            } => (streams, Some((completed_global_step, pending))),
+        };
+
         let local_v_out = if target_v_len > 0 {
             req.readback(&finals[0]).await?.to_f32()?
         } else {
@@ -1696,7 +1762,7 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
             "MiniMax-H3 pure #[entrypoint] sample_streams phase complete"
         );
 
-        // Gather target outputs across Ulysses ranks (or take directly on 1 GPU).
+        // Gather target outputs across the outgoing Ulysses gang BEFORE any PG swap (`cr-468`).
         if let Some(gathered_v) =
             stage
                 .video_shard
@@ -1712,8 +1778,42 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
             cur_target_audio = gathered_a;
         }
 
+        if let Some((completed_step, pending)) = reconfig_paused {
+            let next_step = completed_step.saturating_add(1);
+            match req.apply_elastic_reconfig(pending)? {
+                StepReconfigOutcome::Unchanged => cur_step = next_step,
+                StepReconfigOutcome::Detached { reconfig_epoch, .. } => {
+                    req.ack_elastic_reconfig_resumed(reconfig_epoch, completed_step, 1);
+                    return Ok(None);
+                }
+                StepReconfigOutcome::Reconfigured { plan: rc_plan, .. } => {
+                    rank_cfg = req.ulysses_rank();
+                    cur_step = next_step;
+                    if rank_cfg.is_distributed() {
+                        let r0 = (rank_cfg.rank == 0)
+                            .then(|| pack_h3_elastic_step_state(cur_step, num_steps, clip_released, plan, clips.as_deref(), schedule, &cur_target_video, &cur_target_audio))
+                            .transpose()
+                            .map_err(|e| e.into_author_error("pack_h3_elastic_step_state"))?;
+                        let synced = req.broadcast_elastic_step_state(r0.as_ref())?;
+                        let (meta, v_sync, a_sync) = unpack_h3_elastic_step_state(&synced)
+                            .map_err(|e| e.into_author_error("unpack_h3_elastic_step_state"))?;
+                        (cur_target_video, cur_target_audio, clip_released) = (v_sync, a_sync, meta.clip_released);
+                        if rank_cfg.rank > 0 {
+                            *plan = meta.plan_hdr;
+                            if let (Some(dst), Some(src)) = (clips.as_deref_mut(), meta.clip_rows) { *dst = src; }
+                        }
+                    }
+                    req.ack_elastic_reconfig_resumed(rc_plan.reconfig_epoch, completed_step, rc_plan.new_world_size);
+                }
+            }
+            phase_idx = phase_idx.saturating_add(1);
+            continue;
+        }
+
+        cur_step = step_hi;
+        phase_idx = phase_idx.saturating_add(1);
         // If another phase follows (mid-loop ClipRows release), broadcast updated targets to all ranks!
-        if is_sp && phase_idx == 0 && split_step.is_some() {
+        if is_sp && cur_step < num_steps {
             let v_len = total_v_rows * v_dim;
             let a_len = total_a_rows * a_dim;
             let rank0_pair = [cur_target_video.as_slice(), cur_target_audio.as_slice()];
@@ -1727,7 +1827,7 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
         }
     }
 
-    if is_sp && rank_cfg.rank != 0 {
+    if rank_cfg.is_distributed() && rank_cfg.rank != 0 {
         return Ok(None);
     }
     Ok(Some(H3DenoiseOutput {
@@ -2692,5 +2792,133 @@ mod tests {
         let upscale_first = crate::p_h3_image::ph3_upscale_first_step(0.6).unwrap();
         assert!(upscale_first > 0 && upscale_first < all_ts.len());
         assert_eq!(all_ts.len(), crate::p_h3_image::PH3_IMAGE_STEPS);
+    }
+
+    #[test]
+    fn h3_elastic_step_state_pack_unpack_and_multi_stream_reconfig_cpu_parity() {
+        use std::future::IntoFuture;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Poll, Waker};
+        use strassen::author::facade::{SessionRequestHost, with_request};
+        use strassen::author::{AuthorSession, OperationId, RequestSpec};
+        use strassen::engine::{Engine, ProcessGroup};
+        use strassen::{HardwareBudget, ReconfigPlan, SmArch, StepYieldGate};
+
+        fn ready<F: IntoFuture>(fut: F) -> F::Output {
+            let mut f = std::pin::pin!(fut.into_future());
+            match f.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+                Poll::Ready(v) => v,
+                Poll::Pending => panic!("unexpected Pending"),
+            }
+        }
+
+        // 1. H3ElasticStepMeta + ElasticStepState binary round-trip preserves latents, cond rows & schedule bit-for-bit.
+        let schedule = H3DualSchedule::pdd8_turbo().unwrap();
+        let plan = Ref2VaPackedPlan {
+            width: 64, height: 64, num_frames: 5, num_latent_frames: 2, latent_height: 4, latent_width: 4,
+            num_audio_latents: 2, patch_size: [1, 2, 2], video_patch_dim: 4, audio_in_channels: 2,
+            position_ids: vec![[0.0; 3]; 5], token_tags: vec![H3_VIDEO_TAG, H3_VIDEO_TAG, H3_VIDEO_TAG, H3_AUDIO_TAG, H3_AUDIO_TAG],
+            text_indices: vec![], video_indices: vec![0, 1, 2], audio_indices: vec![3, 4],
+            num_condition_video_rows: 1, num_condition_audio_rows: 0, carried_video_rows: 0, guide_video_rows: 0,
+            video_latents: vec![9.0, 8.0, 7.0, 6.0, 1.5, -2.5, 3.25, 0.5, -4.0, 2.0, 1.0, -0.25],
+            audio_latents: vec![0.125, -0.5, 0.75, 1.25], row_timestep_plan: vec![],
+        };
+        let wire = pack_h3_elastic_step_state(3, 8, true, &plan, None, &schedule, plan.target_video_slice(), plan.target_audio_slice()).unwrap().to_bytes().unwrap();
+        let (meta, v_out, a_out) = unpack_h3_elastic_step_state(&ElasticStepState::from_bytes(&wire).unwrap()).unwrap();
+        assert_eq!((meta.step_idx, meta.clip_released, v_out.as_slice(), a_out.as_slice()), (3, true, plan.target_video_slice(), plan.target_audio_slice()));
+        assert_eq!((&meta.plan_hdr.video_latents, &meta.plan_hdr.audio_latents), (&plan.video_latents, &plan.audio_latents));
+
+        // 2. Pure-CPU `sample_streams` 1 -> 2(gen=1) -> 1 -> 2(gen=2) bit-identical to static W=1 baseline!
+        let make_sess = || {
+            let mut s = AuthorSession::new(
+                Engine::cpu(SmArch::Sm120),
+                RequestSpec::new(
+                    1,
+                    OperationId::new("minimax_h3", "elastic_test"),
+                    HardwareBudget { usable_vram_bytes: 64 << 20, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 6, block_compute_ms_hint: 1.0 },
+                ),
+            );
+            s.rebind_weights(Arc::new(CheckpointWeightStore::new()));
+            s
+        };
+        let ms = MultiStreamSampler::new(vec![StreamUpdateSchedule::from_dts(vec![0.25; 6]).unwrap(), StreamUpdateSchedule::from_dts(vec![0.5; 6]).unwrap()]).unwrap();
+        let (init_v, init_a) = (vec![1.0_f32, 2.0, 3.0, 4.0], vec![0.5_f32, -1.0]);
+        let mut s_base = make_sess();
+        let (base_v, base_a) = with_request(&mut SessionRequestHost::new(&mut s_base), |r| {
+            let (tv, ta) = (ready(r.import(HostTensor::from_f32(&init_v, [2, 2]).unwrap())).unwrap(), ready(r.import(HostTensor::from_f32(&init_a, [1, 2]).unwrap())).unwrap());
+            let outs = ready(r.sample_streams(vec![tv, ta], &ms, &(), |ops, xs, _, ()| Ok(vec![Some(ops.scale(xs[0], 0.5)?), Some(ops.scale(xs[1], 0.25)?)]))).unwrap();
+            (ready(r.readback(&outs[0])).unwrap().to_f32().unwrap(), ready(r.readback(&outs[1])).unwrap().to_f32().unwrap())
+        });
+
+        let (mut s_el, gate, bcast_cnt, rec_cnt) = (make_sess(), StepYieldGate::new_arc(), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (gate_cb, bcast_cb, rec_cb) = (Arc::clone(&gate), Arc::clone(&bcast_cnt), Arc::clone(&rec_cnt));
+        let (el_v, el_a) = with_request(
+            &mut SessionRequestHost::new(&mut s_el)
+                .with_yield_gate(Arc::clone(&gate))
+                .with_progress_cb(move |completed, _, _| {
+                    if completed == 2 {
+                        let pg = ProcessGroup::simulated_cpu_with_ranks(2, 0, 1, vec![0, 1]).unwrap();
+                        gate_cb.schedule_reconfig(ReconfigPlan { reconfig_epoch: 1, new_rank: 0, new_world_size: 2, target_comm_id: Some(10), target_comm_gen: Some(1), detach: false }, Some(pg));
+                    } else if completed == 4 {
+                        gate_cb.schedule_reconfig(ReconfigPlan { reconfig_epoch: 2, new_rank: 0, new_world_size: 1, target_comm_id: None, target_comm_gen: None, detach: false }, None);
+                    } else if completed == 5 {
+                        let pg = ProcessGroup::simulated_cpu_with_ranks(2, 0, 2, vec![0, 1]).unwrap();
+                        gate_cb.schedule_reconfig(ReconfigPlan { reconfig_epoch: 3, new_rank: 0, new_world_size: 2, target_comm_id: Some(11), target_comm_gen: Some(2), detach: false }, Some(pg));
+                    }
+                })
+                .with_ulysses_broadcast_cb(move |payload| { bcast_cb.fetch_add(1, Ordering::Relaxed); Ok(payload.unwrap_or(&[]).to_vec()) }),
+            |r| {
+                let (tv, ta) = (ready(r.import(HostTensor::from_f32(&init_v, [2, 2]).unwrap())).unwrap(), ready(r.import(HostTensor::from_f32(&init_a, [1, 2]).unwrap())).unwrap());
+                let outs = ready(r.sample_streams(vec![tv, ta], &ms, &(), |ops, xs, _, ()| {
+                    rec_cb.fetch_add(1, Ordering::Relaxed);
+                    Ok(vec![Some(ops.scale(xs[0], 0.5)?), Some(ops.scale(xs[1], 0.25)?)])
+                })).unwrap();
+                assert_eq!((r.ulysses_rank().world_size, r.comm_generation()), (2, 2));
+                (ready(r.readback(&outs[0])).unwrap().to_f32().unwrap(), ready(r.readback(&outs[1])).unwrap().to_f32().unwrap())
+            },
+        );
+        assert_eq!((el_v, el_a, bcast_cnt.load(Ordering::Relaxed), rec_cnt.load(Ordering::Relaxed)), (base_v, base_a, 2, 3));
+
+        // 3. Follower contract detach (`2->1`, `detach=true`) & mid-reconfig cancel!
+        let (mut s_det, dgate) = (make_sess(), StepYieldGate::new_arc());
+        s_det.set_process_group(Some(ProcessGroup::simulated_cpu_with_ranks(2, 1, 1, vec![0, 1]).unwrap()));
+        dgate.schedule_reconfig(ReconfigPlan { reconfig_epoch: 9, new_rank: 0, new_world_size: 1, target_comm_id: None, target_comm_gen: None, detach: true }, None);
+        with_request(&mut SessionRequestHost::new(&mut s_det).with_yield_gate(Arc::clone(&dgate)), |r| {
+            let (tv, ta) = (ready(r.import(HostTensor::from_f32(&init_v, [2, 2]).unwrap())).unwrap(), ready(r.import(HostTensor::from_f32(&init_a, [1, 2]).unwrap())).unwrap());
+            let out = ready(r.sample_streams_elastic(vec![tv, ta], &ms, &(), |ops, xs, _, ()| Ok(vec![Some(ops.scale(xs[0], 0.5)?), Some(ops.scale(xs[1], 0.25)?)]))).unwrap();
+            match out {
+                ElasticSampleOutcome::ReconfigPending { completed_global_step: 0, pending, .. } => {
+                    assert!(matches!(r.apply_elastic_reconfig(pending).unwrap(), StepReconfigOutcome::Detached { step_idx: 0, reconfig_epoch: 9 }));
+                    assert_eq!(r.ulysses_rank(), UlyssesRankConfig::single());
+                }
+                _ => panic!("expected ReconfigPending detach at step 0"),
+            }
+        });
+        let (mut s_can, cgate) = (make_sess(), StepYieldGate::new_arc());
+        let cg = Arc::clone(&cgate);
+        let cancel_worker = Arc::new(std::sync::Mutex::new(None));
+        let cw_cb = Arc::clone(&cancel_worker);
+        let cancel_res = with_request(
+            &mut SessionRequestHost::new(&mut s_can).with_yield_gate(Arc::clone(&cgate)).with_progress_cb(move |completed, _, _| {
+                if completed == 1 {
+                    let cg2 = Arc::clone(&cg);
+                    *cw_cb.lock().unwrap() = Some(std::thread::spawn(move || {
+                        if matches!(
+                            cg2.request_cross_process_suspend(77, false),
+                            strassen::yield_gate::CrossProcessStopOutcome::Stopped { .. }
+                        ) {
+                            cg2.cancel();
+                        }
+                    }));
+                    while !cg.is_yield_requested() { std::thread::yield_now(); }
+                }
+            }),
+            |r| {
+                let (tv, ta) = (ready(r.import(HostTensor::from_f32(&init_v, [2, 2]).unwrap())).unwrap(), ready(r.import(HostTensor::from_f32(&init_a, [1, 2]).unwrap())).unwrap());
+                ready(r.sample_streams(vec![tv, ta], &ms, &(), |ops, xs, _, ()| Ok(vec![Some(ops.scale(xs[0], 0.5)?), Some(ops.scale(xs[1], 0.25)?)])))
+            },
+        );
+        if let Some(h) = cancel_worker.lock().unwrap().take() { h.join().unwrap(); }
+        assert!(matches!(cancel_res, Err(AuthorError::Strassen(strassen::Error::Cancelled)) | Err(AuthorError::Cancelled)));
     }
 }

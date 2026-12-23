@@ -33,7 +33,8 @@ use crate::exec::tensor_store::{
     BoundExecOutput, DeviceTensorId, DeviceTensorStore, ExecInput, ExecOutputBinding,
     SliceUndoRegion, StateSlot, StateSlotId,
 };
-use crate::engine::Engine;
+use crate::engine::{Engine, ProcessGroup};
+use crate::exec::ulysses::UlyssesRankConfig;
 
 /// Default maximum compiled plans retained in [`AuthorSession`]'s bounded LRU cache.
 pub const DEFAULT_PLAN_CACHE_MAX_ENTRIES: usize = 64;
@@ -172,12 +173,15 @@ fn bucket_pcie_gbps(gbps: f64) -> u32 {
     }
 }
 
-/// Structural executable cache key (`cr-434` §6, `cr-444` Standards #2): keyed strictly by
-/// recorded [`GraphFingerprint`], discrete quantized VRAM/bandwidth buckets, and execution target.
+/// Structural executable cache key (`cr-434` §6, `cr-444` Standards #2, `cr-468`): keyed strictly
+/// by recorded [`GraphFingerprint`], active [`UlyssesRankConfig`] + `comm_generation`, discrete
+/// quantized VRAM/bandwidth buckets, and execution target.
 /// Deliberately omits raw float bandwidth jitter, `steps`, and `block_compute_ms_hint`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ExecutableKey {
     fingerprint: GraphFingerprint,
+    ulysses_rank: UlyssesRankConfig,
+    comm_generation: u64,
     usable_vram_bucket: u64,
     vram_cap_bucket: Option<u64>,
     pcie_bandwidth_tier: u32,
@@ -188,12 +192,16 @@ struct ExecutableKey {
 impl ExecutableKey {
     fn new(
         fingerprint: GraphFingerprint,
+        ulysses_rank: UlyssesRankConfig,
+        comm_generation: u64,
         b: &HardwareBudget,
         streaming_threshold: Option<u64>,
         target: TargetInfo,
     ) -> Self {
         Self {
             fingerprint,
+            ulysses_rank,
+            comm_generation,
             usable_vram_bucket: bucket_vram_bytes(b.usable_vram_bytes),
             vram_cap_bucket: b.vram_cap_bytes.map(bucket_vram_bytes),
             pcie_bandwidth_tier: bucket_pcie_gbps(b.pcie_h2d_gbps),
@@ -1608,6 +1616,28 @@ impl AuthorSession {
         }
     }
 
+    /// Swap or clear the active multi-GPU Ulysses [`ProcessGroup`] mid-run (`cr-468`), keeping
+    /// warm pinned weights and per-`(world_size, comm_generation)` compiled plans resident while
+    /// preventing stale cache aliasing across `1 ↔ 2 ↔ 4` width or communicator transitions.
+    pub fn set_process_group(&mut self, dist: Option<Arc<ProcessGroup>>) {
+        let prev = (self.backend.ulysses_rank_config(), self.backend.comm_generation());
+        self.backend.set_process_group(dist);
+        let next = (self.backend.ulysses_rank_config(), self.backend.comm_generation());
+        if prev != next {
+            self.recorded_lm_graphs.clear();
+        }
+    }
+
+    #[inline]
+    pub fn ulysses_rank(&self) -> UlyssesRankConfig {
+        self.backend.ulysses_rank_config()
+    }
+
+    #[inline]
+    pub fn comm_generation(&self) -> u64 {
+        self.backend.comm_generation()
+    }
+
     fn resolve_compiled(
         &mut self,
         graph: &OpGraph,
@@ -1619,6 +1649,8 @@ impl AuthorSession {
         let target = self.target();
         let key = ExecutableKey::new(
             graph.fingerprint,
+            self.backend.ulysses_rank_config(),
+            self.backend.comm_generation(),
             &self.spec.hw_budget,
             self.spec.streaming_block_threshold_bytes,
             target,
@@ -1965,7 +1997,14 @@ mod tests {
         use crate::exec::planner::CompiledPlan;
         let mut s = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 2));
         let fp = crate::exec::GraphFingerprint([7u64; 4]);
-        let key = ExecutableKey::new(fp, &s.spec.hw_budget, None, s.target());
+        let key = ExecutableKey::new(
+            fp,
+            UlyssesRankConfig::single(),
+            0,
+            &s.spec.hw_budget,
+            None,
+            s.target(),
+        );
         let mk_tier = |peak_total_vram_bytes: u64, mode: ResidencyMode| CompiledPlan {
             graph_fingerprint: fp,
             target: ExecTarget::CpuRef,
@@ -2366,6 +2405,50 @@ mod tests {
                 assert_eq!(s.plan_cache_hits(), 4, "warm round must hit all 4 cached phases");
             }
         }
+        assert_eq!(s.cached_plan_count(), 4);
+    }
+
+    #[test]
+    fn elastic_plan_cache_keys_on_world_size_rank_and_comm_generation() {
+        let mut s = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 4));
+        s.rebind_weights(Arc::new(CheckpointWeightStore::new()));
+        let run_once = |sess: &mut AuthorSession| {
+            let mut h = SessionRequestHost::new(sess);
+            with_request(&mut h, |r| {
+                let x = ready(r.import(HostTensor::from_f32(&[1.0, 2.0], [2]).unwrap())).unwrap();
+                let y = ready(r.compute(&x, |ops, t| ops.scale(t, 2.0))).unwrap();
+                ready(r.readback(&y)).unwrap().to_f32().unwrap()
+            })
+        };
+
+        // 1 -> 2(gen=1) -> 1 -> 2(gen=2) -> 4(gen=3): distinct (world_size, comm_gen) NEVER alias,
+        // while returning to W=1 hits its warm cached plan with zero recompilation!
+        assert_eq!(run_once(&mut s), vec![2.0, 4.0]);
+        assert_eq!((s.plan_cache_misses(), s.plan_cache_hits()), (1, 0));
+
+        let pg2_g1 = ProcessGroup::simulated_cpu_with_ranks(2, 0, 1, vec![0, 1]).unwrap();
+        s.set_process_group(Some(pg2_g1));
+        assert_eq!((s.ulysses_rank(), s.comm_generation()), (UlyssesRankConfig::new(0, 2).unwrap(), 1));
+        assert_eq!(run_once(&mut s), vec![2.0, 4.0]);
+        assert_eq!((s.plan_cache_misses(), s.plan_cache_hits()), (2, 0));
+
+        // Contract back to W=1: must HIT the original W=1 cached plan (0 misses added!).
+        s.set_process_group(None);
+        assert_eq!((s.ulysses_rank(), s.comm_generation()), (UlyssesRankConfig::single(), 0));
+        assert_eq!(run_once(&mut s), vec![2.0, 4.0]);
+        assert_eq!((s.plan_cache_misses(), s.plan_cache_hits()), (2, 1));
+
+        // Re-expand to W=2 with NEW comm_generation=2: MUST miss (never alias gen=1!).
+        let pg2_g2 = ProcessGroup::simulated_cpu_with_ranks(2, 0, 2, vec![0, 2]).unwrap();
+        s.set_process_group(Some(pg2_g2));
+        assert_eq!(run_once(&mut s), vec![2.0, 4.0]);
+        assert_eq!((s.plan_cache_misses(), s.plan_cache_hits()), (3, 1));
+
+        // Expand to W=4 (comm_generation=3): MUST miss cleanly.
+        let pg4_g3 = ProcessGroup::simulated_cpu_with_ranks(4, 0, 3, vec![0, 1, 2, 3]).unwrap();
+        s.set_process_group(Some(pg4_g3));
+        assert_eq!(run_once(&mut s), vec![2.0, 4.0]);
+        assert_eq!((s.plan_cache_misses(), s.plan_cache_hits()), (4, 1));
         assert_eq!(s.cached_plan_count(), 4);
     }
 }

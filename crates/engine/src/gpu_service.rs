@@ -4454,6 +4454,27 @@ impl Pool {
         let per_rank_vram_bytes = self.plan_per_rank_vram_bytes(plan, native);
         let concurrent_vram_bytes = plan_concurrent_vram_bytes(plan, native);
         let scope_id = self.job_scope_id(engine, record);
+        let pkg_leaf = record
+            .invocation
+            .package
+            .rsplit('/')
+            .next()
+            .unwrap_or(record.invocation.package.as_str());
+        let elastic_gang_capable = !explicit_width
+            && is_gang_capable
+            && allowed_widths.len() > 1
+            && !uses_custom_gpu
+            && !shared_llm_model
+            && matches!(
+                pkg_leaf,
+                "minimax-h3" | "minimax_h3" | "flux-3-klein" | "flux_3_klein" | "qwen-image-2" | "qwen_image_2" | "ltx-2.5" | "ltx-2-5" | "ltx_2_5"
+            );
+        let total_steps = record
+            .invocation
+            .input
+            .get("steps")
+            .and_then(|v| v.as_u64())
+            .filter(|&s| s > 0);
         JobSpec {
             id: self.host_budget.alloc_job_id(),
             scope_id,
@@ -4461,6 +4482,8 @@ impl Pool {
             model_key: plan.construction.clone(),
             allowed_widths,
             is_gang_capable,
+            elastic_gang_capable,
+            total_steps,
             per_rank_vram_bytes,
             concurrent_vram_bytes,
             per_rank_host_ram_bytes,

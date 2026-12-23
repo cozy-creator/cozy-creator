@@ -402,7 +402,7 @@ impl Core {
         if !detached.is_empty() {
             self.detach_slab_on_gpus(&detached, slab.as_deref(), cmds);
             for g in &detached {
-                cmds.push(Command::ReconfigGang { stamp: round.stamp_for(g), job_id, gpu: g.clone(), worker_incarnation: round.rank_incarnations[g], target_gpus: target_gpus.clone(), new_rank: 0, new_world_size: new_w, target_comm_id: cid, target_comm_gen: cgen, detach: true });
+                cmds.push(Command::ReconfigGang { stamp: round.stamp_for(g), job_id, gpu: g.clone(), worker_incarnation: round.rank_incarnations[g], target_gpus: target_gpus.clone(), new_rank: 0, new_world_size: new_w, target_comm_id: cid, target_comm_gen: cgen, step_idx, detach: true });
                 if let Some(r) = self.gpus.get_mut(g) { if r.busy_report_received { r.nvml_free = None; } r.busy_report_received = false; (r.state, r.remaining_ms, r.last_step_ms) = (GpuState::Healthy { idle_since: at }, None, None); }
             }
         }
@@ -413,7 +413,7 @@ impl Core {
         if target_comm.is_some() && target_gpus.len() > 1 { self.touch_comm_used(&CommKey::new(target_gpus.clone())); }
         for (new_rank, g) in target_gpus.iter().enumerate() {
             if let Some(r) = self.gpus.get_mut(g) { if !round.current_gpus.contains(g) { r.busy_report_received = false; } (r.state, r.last_step_ms, r.remaining_ms) = (GpuState::Busy { job_id, gang_gpus: target_gpus.clone(), phase: StagePhase::Denoise }, anchor_step, anchor_rem); }
-            cmds.push(Command::ReconfigGang { stamp: round.stamp_for(g), job_id, gpu: g.clone(), worker_incarnation: round.rank_incarnations[g], target_gpus: target_gpus.clone(), new_rank: new_rank as u32, new_world_size: new_w, target_comm_id: cid, target_comm_gen: cgen, detach: false });
+            cmds.push(Command::ReconfigGang { stamp: round.stamp_for(g), job_id, gpu: g.clone(), worker_incarnation: round.rank_incarnations[g], target_gpus: target_gpus.clone(), new_rank: new_rank as u32, new_world_size: new_w, target_comm_id: cid, target_comm_gen: cgen, step_idx, detach: false });
         }
         if !detached.is_empty() { self.pump_all(at, cmds); }
     }

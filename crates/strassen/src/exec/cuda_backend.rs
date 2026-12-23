@@ -607,16 +607,27 @@ struct CudaStagedSlot {
     offsets: BTreeMap<(String, String), (usize, usize)>,
 }
 
-/// Engine graph-slot key private to one backend (`backend_ns`), so two backends with the same
-/// plan never share or collide on a slot.
+/// Engine graph-slot key private to one `(backend_ns, fp, ulysses_rank, comm_generation)` so
+/// two backends or distinct mid-run Ulysses gang widths/communicators never collide (`cr-468`).
 #[cfg(any(feature = "cuda", test))]
-fn graph_slot_key(backend_ns: usize, fp: GraphFingerprint) -> GraphSlotKey {
+fn graph_slot_key(
+    backend_ns: usize,
+    fp: GraphFingerprint,
+    ulysses_rank: UlyssesRankConfig,
+    comm_generation: u64,
+) -> GraphSlotKey {
+    let mut hash = fp.0.iter().fold(0u64, |acc, &w| acc ^ w);
+    hash = hash
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (ulysses_rank.world_size as u64).rotate_left(17)
+        ^ (ulysses_rank.rank as u64).rotate_left(31)
+        ^ comm_generation.rotate_left(7);
     (
         0xEE01,
         backend_ns,
-        0,
-        0,
-        fp.0.iter().fold(0, |acc, &w| acc ^ w),
+        (ulysses_rank.world_size as u16),
+        (ulysses_rank.rank as u16),
+        hash,
     )
 }
 
@@ -633,14 +644,21 @@ mod graph_lease_tests {
     };
     use crate::exec::graph::GraphFingerprint;
     use crate::engine::GraphSlotTable;
+    use crate::exec::ulysses::UlyssesRankConfig;
 
     #[test]
     fn zero_max_graph_slots_declines_cleanly_without_out_of_range_slot() {
         let fp = GraphFingerprint([9, 8, 7, 6]);
+        let single = UlyssesRankConfig::single();
         let owner = Arc::new(());
         let mut table = GraphSlotTable::new(0);
         let err = table
-            .resolve_with_evictions(graph_slot_key(1, fp), &Arc::downgrade(&owner), &[], &[])
+            .resolve_with_evictions(
+                graph_slot_key(1, fp, single, 0),
+                &Arc::downgrade(&owner),
+                &[],
+                &[],
+            )
             .unwrap_err();
         let msg = err.to_string();
         assert!(
@@ -652,10 +670,17 @@ mod graph_lease_tests {
     #[test]
     fn replay_refuses_a_slot_evicted_and_reassigned_to_another_owner() {
         let fp = GraphFingerprint([1, 2, 3, 4]);
+        let single = UlyssesRankConfig::single();
+        let w2 = UlyssesRankConfig::new(0, 2).unwrap();
         let (ours, theirs) = (Arc::new(()), Arc::new(()));
         let mut table = GraphSlotTable::new(1);
         let (lease, _) = table
-            .resolve_with_evictions(graph_slot_key(1, fp), &Arc::downgrade(&ours), &[], &[])
+            .resolve_with_evictions(
+                graph_slot_key(1, fp, single, 0),
+                &Arc::downgrade(&ours),
+                &[],
+                &[],
+            )
             .unwrap();
         let layout_a = [0xAAu8; 32];
         let mut cache = CapturedGraphCache::new(DEFAULT_MAX_CAPTURED_PLANS);
@@ -663,34 +688,55 @@ mod graph_lease_tests {
             fingerprint: fp,
             plan_layout_digest: layout_a,
             arena_va: 0x1000,
+            ulysses_rank: single,
+            comm_generation: 0,
             pinned_vas: BTreeMap::new(),
             lease,
             last_touch: 0,
         });
         let empty = BTreeMap::new();
         assert_eq!(
-            cache.replayable_slot(fp, layout_a, 0x1000, &empty, |l| table.is_lease_live(l)),
+            cache.replayable_slot(fp, layout_a, 0x1000, single, 0, &empty, |l| {
+                table.is_lease_live(l)
+            }),
             Some(lease.slot_idx)
         );
         assert_eq!(
-            cache.replayable_slot(fp, [0xBBu8; 32], 0x1000, &empty, |l| table.is_lease_live(l)),
+            cache.replayable_slot(fp, layout_a, 0x1000, w2, 1, &empty, |l| {
+                table.is_lease_live(l)
+            }),
             None
         );
         assert_eq!(
-            cache.replayable_slot(fp, layout_a, 0x2000, &empty, |l| table.is_lease_live(l)),
+            cache.replayable_slot(fp, [0xBBu8; 32], 0x1000, single, 0, &empty, |l| {
+                table.is_lease_live(l)
+            }),
+            None
+        );
+        assert_eq!(
+            cache.replayable_slot(fp, layout_a, 0x2000, single, 0, &empty, |l| {
+                table.is_lease_live(l)
+            }),
             None
         );
 
         // Another backend's capture LRU-evicts our only slot and takes its index.
         let (other, evicted) = table
-            .resolve_with_evictions(graph_slot_key(2, fp), &Arc::downgrade(&theirs), &[], &[])
+            .resolve_with_evictions(
+                graph_slot_key(2, fp, single, 0),
+                &Arc::downgrade(&theirs),
+                &[],
+                &[],
+            )
             .unwrap();
         assert_eq!(
             (other.slot_idx, evicted),
             (lease.slot_idx, vec![lease.slot_idx])
         );
         assert_eq!(
-            cache.replayable_slot(fp, layout_a, 0x1000, &empty, |l| table.is_lease_live(l)),
+            cache.replayable_slot(fp, layout_a, 0x1000, single, 0, &empty, |l| {
+                table.is_lease_live(l)
+            }),
             None,
             "must re-capture, not launch the other owner's graph"
         );
@@ -699,15 +745,30 @@ mod graph_lease_tests {
     #[test]
     fn two_live_backends_with_one_plan_get_distinct_slots() {
         let fp = GraphFingerprint([5, 6, 7, 8]);
+        let single = UlyssesRankConfig::single();
         let (a, b) = (Arc::new(()), Arc::new(()));
         let mut table = GraphSlotTable::new(4);
         let (la, _) = table
-            .resolve_with_evictions(graph_slot_key(1, fp), &Arc::downgrade(&a), &[], &[])
+            .resolve_with_evictions(
+                graph_slot_key(1, fp, single, 0),
+                &Arc::downgrade(&a),
+                &[],
+                &[],
+            )
             .unwrap();
         let (lb, _) = table
-            .resolve_with_evictions(graph_slot_key(2, fp), &Arc::downgrade(&b), &[], &[])
+            .resolve_with_evictions(
+                graph_slot_key(2, fp, single, 0),
+                &Arc::downgrade(&b),
+                &[],
+                &[],
+            )
             .expect("a second live backend with the same plan must not collide");
         assert_ne!(la.slot_idx, lb.slot_idx);
+        assert_ne!(
+            graph_slot_key(1, fp, UlyssesRankConfig::new(0, 2).unwrap(), 1),
+            graph_slot_key(1, fp, UlyssesRankConfig::new(0, 2).unwrap(), 2),
+        );
     }
 }
 
@@ -856,6 +917,8 @@ impl F32DecodeScratch {
 #[cfg(feature = "cuda")]
 struct WarmGraphFastEntry {
     graph_fingerprint: crate::exec::graph::GraphFingerprint,
+    ulysses_rank: UlyssesRankConfig,
+    comm_generation: u64,
     prepared_exec_generation: u64,
     pinned_epoch: u64,
     arena_va: CuDevicePtr,
@@ -1851,9 +1914,23 @@ impl LiveExecBackend {
         self
     }
 
-    /// Update or clear the bound multi-GPU Ulysses [`ProcessGroup`].
+    /// Update or clear the bound multi-GPU Ulysses [`ProcessGroup`] (`cr-468`).
+    ///
+    /// Preserves resident pinned weights and per-`(world_size, comm_generation)` captured graphs
+    /// while clearing stale warm fast-path shortcuts whenever `(rank, world_size, comm_generation)`
+    /// changes so mid-run `1 ↔ 2 ↔ 4` transitions never alias a stale communicator.
     pub fn set_process_group(&mut self, dist: Option<Arc<ProcessGroup>>) {
+        let prev = (self.ulysses_rank_config(), self.comm_generation());
         self.dist = dist;
+        let next = (self.ulysses_rank_config(), self.comm_generation());
+        if prev != next {
+            self.prepared_ulysses_rank = next.0;
+            #[cfg(feature = "cuda")]
+            if let Some(state) = self.cuda_state.as_mut() {
+                state.warm_graph_fast_paths.clear();
+                state.prepared_exec_generation = state.prepared_exec_generation.wrapping_add(1).max(1);
+            }
+        }
     }
 
     #[inline]
@@ -1867,6 +1944,11 @@ impl LiveExecBackend {
             UlyssesRankConfig::single,
             UlyssesRankConfig::from_process_group,
         )
+    }
+
+    #[inline]
+    pub fn comm_generation(&self) -> u64 {
+        self.dist.as_deref().map_or(0, ProcessGroup::comm_generation)
     }
 
     /// The single immutable Ulysses rank topology validated and latched during `prepare()`.
@@ -2543,7 +2625,11 @@ impl LiveExecBackend {
                 let Some(out_slice) = entry.single_host_output else {
                     return Ok(None);
                 };
+                let cur_rank = self.ulysses_rank_config();
+                let cur_comm_gen = self.comm_generation();
                 if entry.graph_fingerprint != fingerprint
+                    || entry.ulysses_rank != cur_rank
+                    || entry.comm_generation != cur_comm_gen
                     || entry.prepared_exec_generation != s.prepared_exec_generation
                     || entry.pinned_epoch != s.pinned_epoch
                     || entry.arena_va != arena_va
@@ -2551,9 +2637,12 @@ impl LiveExecBackend {
                     || entry.direct_input_vals.len() != direct_handles.len()
                     || entry.device_input_slices.len() != recurrent_in_handles.len()
                     || entry.device_output_slices.len() != recurrent_out_handles.len()
-                    || !s.captured_plans.is_fingerprint_live(fingerprint, |lease| {
-                        self.engine.is_graph_slot_live(lease)
-                    })
+                    || !s.captured_plans.is_fingerprint_live(
+                        fingerprint,
+                        cur_rank,
+                        cur_comm_gen,
+                        |lease| self.engine.is_graph_slot_live(lease),
+                    )
                 {
                     return Ok(None);
                 }
@@ -2726,12 +2815,15 @@ impl LiveExecBackend {
     }
 
     #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
     fn build_warm_graph_fast_entry(
         graph: &OpGraph,
         plan: &CompiledPlan,
         inputs: &BTreeMap<ValId, ExecInput<'_>>,
         output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
         state: &CudaExecState,
+        ulysses_rank: UlyssesRankConfig,
+        comm_generation: u64,
         exec_gen: u64,
         arena_va: CuDevicePtr,
         slot_idx: usize,
@@ -2799,6 +2891,8 @@ impl LiveExecBackend {
         };
         WarmGraphFastEntry {
             graph_fingerprint: plan.graph_fingerprint,
+            ulysses_rank,
+            comm_generation,
             prepared_exec_generation: exec_gen,
             pinned_epoch: state.pinned_epoch,
             arena_va,
@@ -2858,18 +2952,24 @@ impl LiveExecBackend {
             }
         }
         if fast_inputs_ok {
+            let cur_rank = self.ulysses_rank_config();
+            let cur_comm_gen = self.comm_generation();
             let fast_hit = self.cuda_state.as_ref().and_then(|s| {
                 let entry = s.warm_graph_fast_paths.get(&plan.graph_fingerprint)?;
                 let arena_va = s.arena.as_ref().map_or(0, DeviceBuf::ptr);
                 if entry.graph_fingerprint == plan.graph_fingerprint
+                    && entry.ulysses_rank == cur_rank
+                    && entry.comm_generation == cur_comm_gen
                     && entry.prepared_exec_generation == s.prepared_exec_generation
                     && entry.pinned_epoch == s.pinned_epoch
                     && entry.arena_va == arena_va
                     && entry.direct_va_hash == fast_direct_va_hash
-                    && s.captured_plans
-                        .is_fingerprint_live(plan.graph_fingerprint, |lease| {
-                            self.engine.is_graph_slot_live(lease)
-                        })
+                    && s.captured_plans.is_fingerprint_live(
+                        plan.graph_fingerprint,
+                        cur_rank,
+                        cur_comm_gen,
+                        |lease| self.engine.is_graph_slot_live(lease),
+                    )
                 {
                     Some((entry.slot_idx, entry.check_receipt.clone()))
                 } else {
@@ -3042,21 +3142,25 @@ impl LiveExecBackend {
                 .map(|s| collect_required_pinned_vas(graph, plan, s))
                 .unwrap_or_default();
 
+            let cur_rank = self.prepared_ulysses_rank;
+            let cur_comm_gen = self.comm_generation();
             let replay_slot = self.cuda_state.as_mut().and_then(|s| {
                 let engine = &self.engine;
                 s.captured_plans.replayable_slot(
                     plan.graph_fingerprint,
                     plan_layout_digest,
                     arena_va,
+                    cur_rank,
+                    cur_comm_gen,
                     &required_pinned_vas,
                     |lease| engine.is_graph_slot_live(lease),
                 )
             });
             if replay_slot.is_none()
-                && let Some(stale_lease) = self
-                    .cuda_state
-                    .as_mut()
-                    .and_then(|s| s.captured_plans.take_entry(plan.graph_fingerprint))
+                && let Some(stale_lease) = self.cuda_state.as_mut().and_then(|s| {
+                    s.captured_plans
+                        .take_entry(plan.graph_fingerprint, cur_rank, cur_comm_gen)
+                })
             {
                 self.engine.destroy_graph_slots(&[stale_lease]);
                 if let Some(state) = self.cuda_state.as_ref() {
@@ -3086,6 +3190,8 @@ impl LiveExecBackend {
                         inputs,
                         output_bindings,
                         state,
+                        cur_rank,
+                        cur_comm_gen,
                         exec_gen,
                         arena_va,
                         slot_idx,
@@ -3125,7 +3231,7 @@ impl LiveExecBackend {
                         .cuda_inner()
                         .map_err(|e| map_strassen_err("cuda_graph_slot", 0, e))?;
                     cuda.graph_slot_for(
-                        graph_slot_key(graph_ns, plan.graph_fingerprint),
+                        graph_slot_key(graph_ns, plan.graph_fingerprint, cur_rank, cur_comm_gen),
                         &owner_weak,
                         &[],
                         &[],
@@ -3178,6 +3284,8 @@ impl LiveExecBackend {
                                                     fingerprint: plan.graph_fingerprint,
                                                     plan_layout_digest,
                                                     arena_va,
+                                                    ulysses_rank: cur_rank,
+                                                    comm_generation: cur_comm_gen,
                                                     pinned_vas: required_pinned_vas,
                                                     lease: slot_lease,
                                                     last_touch: 0,
@@ -3197,6 +3305,8 @@ impl LiveExecBackend {
                                                 inputs,
                                                 output_bindings,
                                                 state,
+                                                cur_rank,
+                                                cur_comm_gen,
                                                 exec_gen,
                                                 arena_va,
                                                 captured_slot_idx,
@@ -3536,6 +3646,8 @@ impl LiveExecBackend {
         used_pinned_keys: &[(String, String)],
     ) -> Result<(), ExecError> {
         super::cancel::check()?;
+        let cur_rank = self.prepared_ulysses_rank;
+        let cur_comm_gen = self.comm_generation();
         let key = {
             let s = self.cuda_state.as_ref().ok_or_else(|| ExecError::Backend {
                 context: format!("cuda_graphlet[{seg_idx}]"),
@@ -3545,6 +3657,8 @@ impl LiveExecBackend {
                 fingerprint: plan.graph_fingerprint,
                 plan_layout_digest,
                 seg_idx,
+                ulysses_rank: cur_rank,
+                comm_generation: cur_comm_gen,
                 arena_va,
                 ring_slot_vas_digest: digest_ring_slot_vas(used_ring_slots, |id| {
                     s.staged.get(&id).map_or(0, |st| st.buf.ptr())
@@ -3580,11 +3694,10 @@ impl LiveExecBackend {
             return self.run_schedule_compute_range(graph, plan, start_op, end_op);
         }
 
-        if let Some(stale) = self
-            .cuda_state
-            .as_mut()
-            .and_then(|s| s.graphlets.take_stale(plan.graph_fingerprint, seg_idx))
-        {
+        if let Some(stale) = self.cuda_state.as_mut().and_then(|s| {
+            s.graphlets
+                .take_stale(plan.graph_fingerprint, seg_idx, cur_rank, cur_comm_gen)
+        }) {
             self.engine.destroy_graph_slots(&[stale]);
         }
         let (owner_weak, graph_ns, preferred) = self
@@ -3601,7 +3714,13 @@ impl LiveExecBackend {
                 context: format!("cuda_graphlet_capture[{seg_idx}]"),
                 detail: "missing CUDA execution state".to_owned(),
             })?;
-        let slot_key = graphlet_slot_key(graph_ns, plan.graph_fingerprint, seg_idx);
+        let slot_key = graphlet_slot_key(
+            graph_ns,
+            plan.graph_fingerprint,
+            seg_idx,
+            cur_rank,
+            cur_comm_gen,
+        );
         let slot_res = self
             .engine
             .cuda_inner()

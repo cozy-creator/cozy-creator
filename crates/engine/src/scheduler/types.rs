@@ -203,7 +203,7 @@ pub enum Command {
     ResumeGang { stamp: GangControlStamp, job_id: JobId, gpu: PhysicalGpuId, worker_incarnation: u64, step_idx: u64 },
     StageExpandRank { stamp: GangControlStamp, job_id: JobId, attempt_id: AttemptId, scope_id: ScopeId, gpu: PhysicalGpuId, worker_incarnation: u64, target_gpus: Vec<PhysicalGpuId>, target_comm_id: Option<u64>, target_comm_gen: Option<u64>, vram_budget_bytes: u64, host_ram_credit_bytes: u64 },
     CancelExpandStage { stamp: GangControlStamp, job_id: JobId, gpu: PhysicalGpuId, worker_incarnation: u64, reason: String },
-    ReconfigGang { stamp: GangControlStamp, job_id: JobId, gpu: PhysicalGpuId, worker_incarnation: u64, target_gpus: Vec<PhysicalGpuId>, new_rank: u32, new_world_size: u32, target_comm_id: Option<u64>, target_comm_gen: Option<u64>, detach: bool },
+    ReconfigGang { stamp: GangControlStamp, job_id: JobId, gpu: PhysicalGpuId, worker_incarnation: u64, target_gpus: Vec<PhysicalGpuId>, new_rank: u32, new_world_size: u32, target_comm_id: Option<u64>, target_comm_gen: Option<u64>, step_idx: u64, detach: bool },
     ParentGpuReleaseAck { job_id: JobId, ok: bool, detail: String },
     ParentGpuReacquired { job_id: JobId, gpu: PhysicalGpuId, worker_incarnation: u64, grant_token: String },
     ParentGpuReacquireFailed { job_id: JobId, grant_token: String, reason: String },

@@ -24,7 +24,132 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
+use crate::exec::graph::DType;
+use crate::exec::ulysses::UlyssesRankConfig;
+use crate::v1::engine::ProcessGroup;
 use crate::{Error, Result};
+
+const ELASTIC_STEP_STATE_MAGIC: [u8; 4] = *b"ELST";
+const ELASTIC_STEP_STATE_VERSION: u32 = 1;
+
+/// Committed elastic gang membership transition delivered at a step boundary (`cr-468`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconfigPlan {
+    pub reconfig_epoch: u64,
+    pub new_rank: usize,
+    pub new_world_size: usize,
+    pub target_comm_id: Option<u64>,
+    pub target_comm_gen: Option<u64>,
+    pub detach: bool,
+}
+impl ReconfigPlan {
+    #[inline]
+    pub fn target_ulysses_rank(&self) -> UlyssesRankConfig {
+        if self.detach || self.new_world_size <= 1 { UlyssesRankConfig::single() }
+        else { UlyssesRankConfig { rank: self.new_rank, world_size: self.new_world_size } }
+    }
+}
+
+/// Pending step-boundary elastic reconfiguration returned before swapping `ProcessGroup` (`cr-468`).
+#[derive(Debug, Clone)]
+pub struct PendingElasticReconfig {
+    pub step_idx: usize,
+    pub plan: ReconfigPlan,
+    pub new_process_group: Option<Arc<ProcessGroup>>,
+}
+
+/// Outcome of checking / applying an elastic gang reconfiguration at a step boundary (`cr-468`).
+#[derive(Debug, Clone)]
+pub enum StepReconfigOutcome {
+    Unchanged,
+    Detached { step_idx: usize, reconfig_epoch: u64 },
+    Reconfigured { step_idx: usize, plan: ReconfigPlan, new_process_group: Option<Arc<ProcessGroup>>, expanded: bool },
+}
+
+/// Raw latent tensor slice carried inside [`ElasticStepState`] (`cr-468`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElasticTensorBlob {
+    pub name: String,
+    pub shape: Vec<usize>,
+    pub dtype: DType,
+    pub bytes: Vec<u8>,
+}
+
+/// Compact step-boundary checkpoint serialized by rank 0 and broadcast to joining ranks on
+/// elastic gang expansion (`W -> W'`, `W' > W`, `cr-468`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElasticStepState {
+    pub step_idx: usize,
+    pub total_steps: usize,
+    pub latents: Vec<ElasticTensorBlob>,
+    pub model_meta: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ElasticStepStateHeader {
+    step_idx: usize,
+    total_steps: usize,
+    latents: Vec<(String, Vec<usize>, DType, usize)>,
+    model_meta_len: usize,
+}
+
+impl ElasticStepState {
+    fn checked_tensor_bytes(name: &str, shape: &[usize], dtype: DType) -> Result<usize> {
+        shape
+            .iter()
+            .try_fold(dtype.byte_size(), |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| Error::Config(format!("ElasticStepState tensor '{name}' shape {shape:?} overflows usize")))
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        let mut latents_hdr = Vec::with_capacity(self.latents.len());
+        let mut raw_len = self.model_meta.len();
+        for blob in &self.latents {
+            let expected = Self::checked_tensor_bytes(&blob.name, &blob.shape, blob.dtype)?;
+            if blob.bytes.len() != expected {
+                return Err(Error::Config(format!("ElasticStepState '{}' len {} != expected {expected}", blob.name, blob.bytes.len())));
+            }
+            raw_len = raw_len.checked_add(blob.bytes.len()).ok_or_else(|| Error::Config("ElasticStepState payload overflow".into()))?;
+            latents_hdr.push((blob.name.clone(), blob.shape.clone(), blob.dtype, blob.bytes.len()));
+        }
+        let hdr_bytes = serde_json::to_vec(&ElasticStepStateHeader {
+            step_idx: self.step_idx, total_steps: self.total_steps, latents: latents_hdr, model_meta_len: self.model_meta.len(),
+        })?;
+        let hdr_len = u32::try_from(hdr_bytes.len()).map_err(|_| Error::Config("ElasticStepState header exceeds u32::MAX".into()))?;
+        let mut out = Vec::with_capacity(12 + hdr_bytes.len() + raw_len);
+        out.extend_from_slice(&ELASTIC_STEP_STATE_MAGIC);
+        out.extend_from_slice(&ELASTIC_STEP_STATE_VERSION.to_le_bytes());
+        out.extend_from_slice(&hdr_len.to_le_bytes());
+        out.extend_from_slice(&hdr_bytes);
+        for blob in &self.latents { out.extend_from_slice(&blob.bytes); }
+        out.extend_from_slice(&self.model_meta);
+        Ok(out)
+    }
+
+    pub fn from_bytes(raw: &[u8]) -> Result<Self> {
+        if raw.len() < 12 || raw[0..4] != ELASTIC_STEP_STATE_MAGIC {
+            return Err(Error::Config("ElasticStepState invalid header/magic".into()));
+        }
+        let ver = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+        if ver != ELASTIC_STEP_STATE_VERSION { return Err(Error::Config(format!("ElasticStepState unsupported version {ver}"))); }
+        let hdr_len = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize;
+        let hdr_end = 12usize.checked_add(hdr_len).filter(|&e| e <= raw.len()).ok_or_else(|| Error::Config("ElasticStepState truncated header".into()))?;
+        let hdr: ElasticStepStateHeader = serde_json::from_slice(&raw[12..hdr_end])?;
+        let mut cur = hdr_end;
+        let mut latents = Vec::with_capacity(hdr.latents.len());
+        for (name, shape, dtype, byte_len) in hdr.latents {
+            let expected = Self::checked_tensor_bytes(&name, &shape, dtype)?;
+            if byte_len != expected { return Err(Error::Config(format!("ElasticStepState '{name}' declared {byte_len} != {expected}"))); }
+            let end = cur.checked_add(byte_len).filter(|&e| e <= raw.len()).ok_or_else(|| Error::Config(format!("ElasticStepState truncated tensor '{name}'")))?;
+            latents.push(ElasticTensorBlob { name, shape, dtype, bytes: raw[cur..end].to_vec() });
+            cur = end;
+        }
+        let meta_end = cur.checked_add(hdr.model_meta_len).filter(|&e| e == raw.len()).ok_or_else(|| Error::Config("ElasticStepState truncated/trailing model_meta".into()))?;
+        Ok(Self { step_idx: hdr.step_idx, total_steps: hdr.total_steps, latents, model_meta: raw[cur..meta_end].to_vec() })
+    }
+}
 
 /// Outcome of waiting for a running Strassen pipeline to suspend at a step boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,7 +205,7 @@ enum RoundOutcome {
     Cancelled,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 enum CrossProcessPhase {
     Idle,
     StopRequested { pause_epoch: u64, is_lender: bool },
@@ -92,6 +217,11 @@ enum CrossProcessPhase {
     Restored { pause_epoch: u64, step_idx: usize },
     RestoreFailed { pause_epoch: u64, error: String },
     Resumed { pause_epoch: u64 },
+    ReconfigCommitted {
+        pause_epoch: u64,
+        plan: ReconfigPlan,
+        new_process_group: Option<Arc<ProcessGroup>>,
+    },
 }
 
 /// Snapshot of [`StepYieldGate`] telemetry & coordination state.
@@ -143,6 +273,10 @@ struct YieldState {
     committed_rounds: BTreeMap<u64, RoundOutcome>,
     /// Cross-process 8-step gang preemption state (`cl-1445`, Option B per-GPU worker).
     cross_process: CrossProcessPhase,
+    /// Optional direct step-boundary elastic reconfiguration queued on this gate (`cr-468`).
+    pending_reconfig: Option<(ReconfigPlan, Option<Arc<ProcessGroup>>)>,
+    /// Applied elastic reconfiguration receipts `(reconfig_epoch -> (step_idx, new_world_size))`.
+    reconfig_resumed: BTreeMap<u64, (usize, usize)>,
 }
 
 /// Lock-free-fast-path step-boundary yield gate coordinating Tier 2 `varena` VMM slab
@@ -204,6 +338,8 @@ impl StepYieldGate {
                 gang_resumed: 0,
                 committed_rounds: BTreeMap::new(),
                 cross_process: CrossProcessPhase::Idle,
+                pending_reconfig: None,
+                reconfig_resumed: BTreeMap::new(),
             }),
             cv: Condvar::new(),
         }
@@ -317,8 +453,10 @@ impl StepYieldGate {
                     } if ep == pause_epoch
                 ) {
                     state.cross_process = CrossProcessPhase::Idle;
-                    self.yield_requested
-                        .store(state.pending_requests > 0, Ordering::Release);
+                    self.yield_requested.store(
+                        state.pending_requests > 0 || state.pending_reconfig.is_some(),
+                        Ordering::Release,
+                    );
                     return CrossProcessStopOutcome::NotYieldable { reason, eta_ms };
                 }
             }
@@ -357,12 +495,13 @@ impl StepYieldGate {
         if state.cancelled {
             return CrossProcessYieldOutcome::Cancelled;
         }
-        match state.cross_process {
+        match &state.cross_process {
             CrossProcessPhase::StoppedAtStep {
                 pause_epoch: ep,
                 step_idx,
                 is_lender: true,
-            } if ep == pause_epoch => {
+            } if *ep == pause_epoch => {
+                let step_idx = *step_idx;
                 state.cross_process = CrossProcessPhase::YieldVramRequested {
                     pause_epoch,
                     step_idx,
@@ -373,10 +512,10 @@ impl StepYieldGate {
                 pause_epoch: ep,
                 step_idx,
                 freed_vram_bytes,
-            } if ep == pause_epoch => {
+            } if *ep == pause_epoch => {
                 return CrossProcessYieldOutcome::Yielded {
-                    step_idx,
-                    freed_vram_bytes,
+                    step_idx: *step_idx,
+                    freed_vram_bytes: *freed_vram_bytes,
                 };
             }
             _ => return CrossProcessYieldOutcome::Cancelled,
@@ -428,12 +567,13 @@ impl StepYieldGate {
         if state.cancelled {
             return CrossProcessRestoreOutcome::Cancelled;
         }
-        match state.cross_process {
+        match &state.cross_process {
             CrossProcessPhase::Yielded {
                 pause_epoch: ep,
                 step_idx,
                 ..
-            } if ep == pause_epoch => {
+            } if *ep == pause_epoch => {
+                let step_idx = *step_idx;
                 state.cross_process = CrossProcessPhase::RestoreRequested {
                     pause_epoch,
                     step_idx,
@@ -442,7 +582,7 @@ impl StepYieldGate {
             }
             CrossProcessPhase::Restored {
                 pause_epoch: ep, ..
-            } if ep == pause_epoch => {
+            } if *ep == pause_epoch => {
                 return CrossProcessRestoreOutcome::Restored;
             }
             _ => return CrossProcessRestoreOutcome::Cancelled,
@@ -482,13 +622,14 @@ impl StepYieldGate {
     /// the paused worker to continue at `step_idx + 1`. Stale `pause_epoch` values are ignored.
     pub fn commit_cross_process_resume(&self, pause_epoch: u64) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let matches_epoch = match state.cross_process {
+        let matches_epoch = matches!(
+            &state.cross_process,
             CrossProcessPhase::StopRequested { pause_epoch: ep, .. }
-            | CrossProcessPhase::StoppedAtStep { pause_epoch: ep, .. }
-            | CrossProcessPhase::Yielded { pause_epoch: ep, .. }
-            | CrossProcessPhase::Restored { pause_epoch: ep, .. } => ep == pause_epoch,
-            _ => false,
-        };
+                | CrossProcessPhase::StoppedAtStep { pause_epoch: ep, .. }
+                | CrossProcessPhase::Yielded { pause_epoch: ep, .. }
+                | CrossProcessPhase::Restored { pause_epoch: ep, .. }
+                if *ep == pause_epoch
+        );
         if !matches_epoch {
             return false;
         }
@@ -497,9 +638,101 @@ impl StepYieldGate {
             .committed_rounds
             .insert(pause_epoch, RoundOutcome::Resumed);
         self.yield_requested
-            .store(state.pending_requests > 0, Ordering::Release);
+            .store(state.pending_requests > 0 || state.pending_reconfig.is_some(), Ordering::Release);
         self.cv.notify_all();
         true
+    }
+
+    /// Queue a direct step-boundary elastic reconfiguration on this gate (`cr-468`).
+    ///
+    /// Arms `yield_requested` so the next step boundary consumes `(plan, new_process_group)` cleanly.
+    pub fn schedule_reconfig(
+        &self,
+        plan: ReconfigPlan,
+        new_process_group: Option<Arc<ProcessGroup>>,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.cancelled {
+            return;
+        }
+        state.pending_reconfig = Some((plan, new_process_group));
+        self.yield_requested.store(true, Ordering::Release);
+        self.cv.notify_all();
+    }
+
+    /// Option B cross-process elastic reconfiguration commit (`cr-468`): wakes a rank paused at
+    /// `StoppedAtStep { pause_epoch }` when `plan.reconfig_epoch == pause_epoch`. Rejects stale
+    /// epochs unconditionally (returning `false`).
+    pub fn commit_cross_process_reconfig(
+        &self,
+        plan: ReconfigPlan,
+        new_process_group: Option<Arc<ProcessGroup>>,
+    ) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.cancelled {
+            return false;
+        }
+        let matches_epoch = matches!(
+            state.cross_process,
+            CrossProcessPhase::StopRequested { pause_epoch: ep, .. }
+                | CrossProcessPhase::StoppedAtStep { pause_epoch: ep, .. }
+                if ep == plan.reconfig_epoch
+        );
+        if !matches_epoch {
+            return false;
+        }
+        let pause_epoch = plan.reconfig_epoch;
+        state.cross_process = CrossProcessPhase::ReconfigCommitted {
+            pause_epoch,
+            plan,
+            new_process_group,
+        };
+        self.yield_requested.store(
+            state.pending_requests > 0 || state.pending_reconfig.is_some(),
+            Ordering::Release,
+        );
+        self.cv.notify_all();
+        true
+    }
+
+    /// Record that the worker finished applying `reconfig_epoch` at `step_idx` with
+    /// `new_world_size`, waking any IPC thread waiting in [`Self::wait_cross_process_reconfig_resumed`].
+    pub fn mark_reconfig_resumed(
+        &self,
+        reconfig_epoch: u64,
+        step_idx: usize,
+        new_world_size: usize,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .reconfig_resumed
+            .insert(reconfig_epoch, (step_idx, new_world_size));
+        while state.reconfig_resumed.len() > 64 {
+            if let Some(&oldest) = state.reconfig_resumed.keys().next() {
+                state.reconfig_resumed.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.cv.notify_all();
+    }
+
+    /// Wait until [`Self::mark_reconfig_resumed`] commits `reconfig_epoch`, returning
+    /// `Some((step_idx, new_world_size))`, or `None` if the gate cancels or finishes first.
+    pub fn wait_cross_process_reconfig_resumed(
+        &self,
+        reconfig_epoch: u64,
+    ) -> Option<(usize, usize)> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(&pair) = state.reconfig_resumed.get(&reconfig_epoch) {
+                return Some(pair);
+            }
+            if state.cancelled || state.phase == WorkerPhase::Finished {
+                return None;
+            }
+            state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
     }
 
     /// Lock-free check (`1` atomic load) whether any interactive requester is asking to yield.
@@ -526,6 +759,8 @@ impl StepYieldGate {
         state.not_yieldable = None;
         state.committed_rounds.clear();
         state.cross_process = CrossProcessPhase::Idle;
+        state.pending_reconfig = None;
+        state.reconfig_resumed.clear();
         if state.phase == WorkerPhase::Finished && state.active_loops == 0 {
             state.phase = WorkerPhase::Running;
         }
@@ -617,6 +852,7 @@ impl StepYieldGate {
             |_| on_suspend(),
             |_| on_resume(),
         )
+        .map(|(yielded, _)| yielded)
     }
 
     /// Context-threading variant of [`Self::maybe_yield_at_step_boundary`] that passes `&mut C`
@@ -631,10 +867,35 @@ impl StepYieldGate {
         on_suspend: impl FnOnce(&mut C) -> Result<u64>,
         on_resume: impl FnOnce(&mut C) -> Result<()>,
     ) -> Result<bool> {
+        self.maybe_yield_or_reconfig_at_step_boundary_with(
+            step_idx,
+            cancel,
+            ctx,
+            on_suspend,
+            on_resume,
+        )
+        .map(|(yielded, _)| yielded)
+    }
+
+    /// Unified step-boundary yield & elastic reconfiguration gate (`cr-468`).
+    ///
+    /// Preserves the 0-ns single `AtomicBool` fast path when neither yield nor elastic reconfig is
+    /// pending. When a [`ReconfigPlan`] is queued directly or committed via
+    /// [`Self::commit_cross_process_reconfig`], returns `Ok((yielded, Some(pending)))` at
+    /// `step_idx` with collectives drained.
+    #[inline]
+    pub fn maybe_yield_or_reconfig_at_step_boundary_with<C>(
+        &self,
+        step_idx: usize,
+        cancel: Option<&AtomicBool>,
+        ctx: &mut C,
+        on_suspend: impl FnOnce(&mut C) -> Result<u64>,
+        on_resume: impl FnOnce(&mut C) -> Result<()>,
+    ) -> Result<(bool, Option<PendingElasticReconfig>)> {
         if self.world_size.load(Ordering::Acquire) == 1
             && !self.yield_requested.load(Ordering::Acquire)
         {
-            return Ok(false);
+            return Ok((false, None));
         }
         self.maybe_yield_at_step_boundary_slow(step_idx, cancel, ctx, on_suspend, on_resume)
     }
@@ -648,17 +909,12 @@ impl StepYieldGate {
         ctx: &mut C,
         on_suspend: impl FnOnce(&mut C) -> Result<u64>,
         on_resume: impl FnOnce(&mut C) -> Result<()>,
-    ) -> Result<bool> {
+    ) -> Result<(bool, Option<PendingElasticReconfig>)> {
         let ws = self.world_size.load(Ordering::Acquire);
         if ws > 1 {
-            return self.maybe_yield_at_step_boundary_gang(
-                ws,
-                step_idx,
-                cancel,
-                ctx,
-                on_suspend,
-                on_resume,
-            );
+            return self
+                .maybe_yield_at_step_boundary_gang(ws, step_idx, cancel, ctx, on_suspend, on_resume)
+                .map(|y| (y, None));
         }
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
             self.cancel();
@@ -670,11 +926,25 @@ impl StepYieldGate {
             if state.cancelled {
                 return Err(Error::Cancelled);
             }
+            if let Some((plan, new_process_group)) = state.pending_reconfig.take() {
+                let keep_armed = state.pending_requests > 0
+                    || matches!(state.cross_process, CrossProcessPhase::StopRequested { .. });
+                self.yield_requested.store(keep_armed, Ordering::Release);
+                return Ok((
+                    false,
+                    Some(PendingElasticReconfig {
+                        step_idx,
+                        plan,
+                        new_process_group,
+                    }),
+                ));
+            }
             if let CrossProcessPhase::StopRequested {
                 pause_epoch,
                 is_lender,
-            } = state.cross_process
+            } = &state.cross_process
             {
+                let (pause_epoch, is_lender) = (*pause_epoch, *is_lender);
                 state.cross_process = CrossProcessPhase::StoppedAtStep {
                     pause_epoch,
                     step_idx,
@@ -685,7 +955,7 @@ impl StepYieldGate {
                 Some((pause_epoch, is_lender))
             } else if state.pending_requests == 0 {
                 self.yield_requested.store(false, Ordering::Release);
-                return Ok(false);
+                return Ok((false, None));
             } else {
                 state.phase = WorkerPhase::Suspending;
                 None
@@ -771,7 +1041,7 @@ impl StepYieldGate {
             self.cv.notify_all();
         }
 
-        Ok(true)
+        Ok((true, None))
     }
 
     /// Multi-rank gang step-boundary consensus + synchronized VMM suspend/resume (`xs-262`).
@@ -1018,7 +1288,7 @@ impl StepYieldGate {
         ctx: &mut C,
         on_suspend: impl FnOnce(&mut C) -> Result<u64>,
         on_resume: impl FnOnce(&mut C) -> Result<()>,
-    ) -> Result<bool> {
+    ) -> Result<(bool, Option<PendingElasticReconfig>)> {
         let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
         let mut suspend_fn = Some(on_suspend);
         let mut resume_fn = Some(on_resume);
@@ -1027,6 +1297,34 @@ impl StepYieldGate {
             let action = {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
+                    if let CrossProcessPhase::ReconfigCommitted { pause_epoch: ep, .. } =
+                        &state.cross_process
+                        && *ep == pause_epoch
+                    {
+                        let prev =
+                            std::mem::replace(&mut state.cross_process, CrossProcessPhase::Idle);
+                        if let CrossProcessPhase::ReconfigCommitted {
+                            plan,
+                            new_process_group,
+                            ..
+                        } = prev
+                        {
+                            state.phase = WorkerPhase::Running;
+                            self.yield_requested.store(
+                                state.pending_requests > 0 || state.pending_reconfig.is_some(),
+                                Ordering::Release,
+                            );
+                            self.cv.notify_all();
+                            return Ok((
+                                true,
+                                Some(PendingElasticReconfig {
+                                    step_idx,
+                                    plan,
+                                    new_process_group,
+                                }),
+                            ));
+                        }
+                    }
                     if state.committed_rounds.get(&pause_epoch) == Some(&RoundOutcome::Resumed)
                         || matches!(
                             state.cross_process,
@@ -1035,10 +1333,12 @@ impl StepYieldGate {
                     {
                         state.cross_process = CrossProcessPhase::Idle;
                         state.phase = WorkerPhase::Running;
-                        self.yield_requested
-                            .store(state.pending_requests > 0, Ordering::Release);
+                        self.yield_requested.store(
+                            state.pending_requests > 0 || state.pending_reconfig.is_some(),
+                            Ordering::Release,
+                        );
                         self.cv.notify_all();
-                        return Ok(true);
+                        return Ok((true, None));
                     }
                     if state.cancelled || is_cancelled() {
                         state.cancelled = true;
@@ -1048,16 +1348,16 @@ impl StepYieldGate {
                         self.cv.notify_all();
                         return Err(Error::Cancelled);
                     }
-                    match state.cross_process {
+                    match &state.cross_process {
                         CrossProcessPhase::YieldVramRequested {
                             pause_epoch: ep, ..
-                        } if ep == pause_epoch => break 1u8,
+                        } if *ep == pause_epoch => break 1u8,
                         CrossProcessPhase::RestoreRequested {
                             pause_epoch: ep, ..
-                        } if ep == pause_epoch => break 2u8,
+                        } if *ep == pause_epoch => break 2u8,
                         CrossProcessPhase::Idle => {
                             state.phase = WorkerPhase::Running;
-                            return Ok(false);
+                            return Ok((false, None));
                         }
                         _ => {
                             let (next, _) = self
@@ -1739,5 +2039,55 @@ mod tests {
                 eta_ms: 1800,
             }
         );
+    }
+
+    #[test]
+    fn elastic_step_state_round_trip_and_cross_process_reconfig_epoch_fencing() {
+        let v_bytes: Vec<u8> = [1.25_f32, -0.5, 3.75, 0.0].iter().flat_map(|f| f.to_le_bytes()).collect();
+        let a_bytes: Vec<u8> = [0x3F80_u16, 0xBF80].iter().flat_map(|b| b.to_le_bytes()).collect();
+        let state = ElasticStepState {
+            step_idx: 3, total_steps: 8, model_meta: b"h3_meta_v1".to_vec(),
+            latents: vec![
+                ElasticTensorBlob { name: "video".into(), shape: vec![2, 2], dtype: DType::F32, bytes: v_bytes },
+                ElasticTensorBlob { name: "audio".into(), shape: vec![2], dtype: DType::Bf16, bytes: a_bytes },
+            ],
+        };
+        let enc = state.to_bytes().unwrap();
+        assert_eq!(ElasticStepState::from_bytes(&enc).unwrap(), state);
+        assert!(ElasticStepState::from_bytes(&enc[..enc.len() - 1]).is_err());
+        let mut bad = enc.clone();
+        bad[0] = b'X';
+        assert!(ElasticStepState::from_bytes(&bad).is_err());
+
+        let gate = StepYieldGate::new_arc();
+        let wg = Arc::clone(&gate);
+        let worker = std::thread::spawn(move || {
+            let _lg = wg.enter_loop();
+            while !wg.is_yield_requested() { std::thread::yield_now(); }
+            let (y, p) = wg.maybe_yield_or_reconfig_at_step_boundary_with(4, None, &mut (), |_| Ok(0), |_| Ok(())).unwrap();
+            let p = p.expect("reconfig delivered");
+            assert!(y);
+            wg.mark_reconfig_resumed(p.plan.reconfig_epoch, p.step_idx, p.plan.new_world_size);
+            p
+        });
+        assert_eq!(gate.request_cross_process_suspend(11, false), CrossProcessStopOutcome::Stopped { step_idx: 4 });
+        assert!(!gate.commit_cross_process_reconfig(ReconfigPlan { reconfig_epoch: 9, new_rank: 0, new_world_size: 2, target_comm_id: Some(77), target_comm_gen: Some(5), detach: false }, None));
+        let valid = ReconfigPlan { reconfig_epoch: 11, new_rank: 0, new_world_size: 2, target_comm_id: Some(77), target_comm_gen: Some(5), detach: false };
+        let pg = ProcessGroup::simulated_cpu_with_ranks(2, 0, 5, vec![0, 1]).unwrap();
+        assert!(gate.commit_cross_process_reconfig(valid.clone(), Some(pg)));
+        assert_eq!(gate.wait_cross_process_reconfig_resumed(11), Some((4, 2)));
+        let recv = worker.join().unwrap();
+        assert_eq!((recv.plan, recv.step_idx, recv.new_process_group.unwrap().comm_generation()), (valid, 4, 5));
+
+        let cancel_gate = StepYieldGate::new_arc();
+        let cg = Arc::clone(&cancel_gate);
+        let cw = std::thread::spawn(move || {
+            let _lg = cg.enter_loop();
+            while !cg.is_yield_requested() { std::thread::yield_now(); }
+            cg.maybe_yield_or_reconfig_at_step_boundary_with(2, None, &mut (), |_| Ok(0), |_| Ok(()))
+        });
+        assert_eq!(cancel_gate.request_cross_process_suspend(12, false), CrossProcessStopOutcome::Stopped { step_idx: 2 });
+        cancel_gate.cancel();
+        assert!(matches!(cw.join().unwrap(), Err(Error::Cancelled)) && cancel_gate.wait_cross_process_reconfig_resumed(12).is_none());
     }
 }

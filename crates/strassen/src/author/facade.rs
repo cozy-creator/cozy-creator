@@ -71,7 +71,11 @@ use crate::exec::tensor_store::{
 };
 use crate::exec::ulysses::UlyssesRankConfig;
 use crate::tokenizer::{EncodeOptions, Tokenizer};
-use crate::yield_gate::StepYieldGate;
+use crate::engine::ProcessGroup;
+use crate::yield_gate::{
+    ElasticStepState, ElasticTensorBlob, PendingElasticReconfig, StepReconfigOutcome,
+    StepYieldGate,
+};
 
 type Brand<'a> = PhantomData<fn(&'a ()) -> &'a ()>;
 
@@ -1251,6 +1255,15 @@ pub trait RequestHost {
     fn ulysses_rank(&self) -> UlyssesRankConfig {
         UlyssesRankConfig::single()
     }
+    fn comm_generation(&self) -> u64 {
+        0
+    }
+    fn swap_ulysses_process_group(
+        &mut self,
+        _new_pg: Option<Arc<ProcessGroup>>,
+    ) -> AuthorResult<()> {
+        Ok(())
+    }
     fn weight_resolver(&self) -> &dyn WeightResolver;
     fn run_graph_handles(
         &mut self,
@@ -1642,6 +1655,45 @@ pub trait RequestHost {
         Ok(false)
     }
 
+    fn poll_pending_reconfig(
+        &mut self,
+        step_idx: usize,
+        total_steps: usize,
+    ) -> AuthorResult<Option<PendingElasticReconfig>> {
+        let _ = self.maybe_yield_step(step_idx, total_steps)?;
+        Ok(None)
+    }
+
+    fn apply_elastic_reconfig(
+        &mut self,
+        pending: PendingElasticReconfig,
+    ) -> AuthorResult<StepReconfigOutcome> {
+        if pending.plan.detach {
+            self.swap_ulysses_process_group(None)?;
+            return Ok(StepReconfigOutcome::Detached {
+                step_idx: pending.step_idx,
+                reconfig_epoch: pending.plan.reconfig_epoch,
+            });
+        }
+        let old_ws = self.ulysses_rank().world_size;
+        let expanded = pending.plan.new_world_size > old_ws;
+        self.swap_ulysses_process_group(pending.new_process_group.clone())?;
+        Ok(StepReconfigOutcome::Reconfigured {
+            step_idx: pending.step_idx,
+            plan: pending.plan,
+            new_process_group: pending.new_process_group,
+            expanded,
+        })
+    }
+
+    fn ack_elastic_reconfig_resumed(
+        &mut self,
+        _reconfig_epoch: u64,
+        _step_idx: usize,
+        _new_world_size: usize,
+    ) {
+    }
+
     fn yield_gate(&self) -> Option<Arc<StepYieldGate>> {
         None
     }
@@ -1839,6 +1891,8 @@ where
 
 struct SampleRecordedCase {
     graph: OpGraph,
+    ulysses_rank: UlyssesRankConfig,
+    comm_generation: u64,
     facts: StepFactReads,
     auto_i64_inputs: BTreeMap<ValId, i64>,
     matched_index: Option<usize>,
@@ -1851,7 +1905,18 @@ struct SampleRecordedCase {
 }
 
 impl SampleRecordedCase {
-    fn matches(&self, step: &StepInfo, guided: bool, is_terminal: bool, apg_first: bool) -> bool {
+    fn matches(
+        &self,
+        step: &StepInfo,
+        ulysses_rank: UlyssesRankConfig,
+        comm_generation: u64,
+        guided: bool,
+        is_terminal: bool,
+        apg_first: bool,
+    ) -> bool {
+        if self.ulysses_rank != ulysses_rank || self.comm_generation != comm_generation {
+            return false;
+        }
         if let Some(idx) = self.matched_index
             && idx != step.index()
         {
@@ -1922,6 +1987,23 @@ impl<'r> Reusable<'_, 'r> {
     pub fn encode_text(self, role: &str, spec: &TextEncode<'_>) -> Pending<'r, Encoded<'r>> {
         self.0.submit_text(role, spec, true)
     }
+}
+
+/// Outcome of [`Request::sample_streams_elastic`] (`cr-468`), allowing sequence-sharded models
+/// (e.g. MiniMax-H3) to gather/re-broadcast full latents across a mid-run `W -> W'` transition
+/// before committing the new `ProcessGroup` and rebuilding rank-local geometry.
+pub enum ElasticSampleOutcome<'r> {
+    /// All steps in the sampler window completed normally.
+    Completed(Vec<Tensor<'r>>),
+    /// A step-boundary elastic reconfiguration arrived after `completed_step_pos`.
+    /// The outgoing `ProcessGroup` is STILL active so sequence-sharded callers can gather latents
+    /// onto rank 0 before invoking [`Request::apply_elastic_reconfig`].
+    ReconfigPending {
+        completed_step_pos: usize,
+        completed_global_step: usize,
+        streams: Vec<Tensor<'r>>,
+        pending: PendingElasticReconfig,
+    },
 }
 
 impl<'r> Request<'r> {
@@ -2289,10 +2371,36 @@ impl<'r> Request<'r> {
         self.host.borrow().ulysses_rank()
     }
 
+    /// Active communicator generation (`0` on single GPU or before distributed binding).
+    #[inline]
+    pub fn comm_generation(&self) -> u64 {
+        self.host.borrow().comm_generation()
+    }
+
     /// Broadcast an opaque host byte packet from rank 0 to all Ulysses ranks.
     pub fn ulysses_broadcast_bytes(&mut self, rank0_payload: Option<&[u8]>) -> AuthorResult<Vec<u8>> {
         self.check_cancelled()?;
         self.host.borrow_mut().ulysses_broadcast_bytes(rank0_payload)
+    }
+
+    /// Broadcast a compact [`ElasticStepState`] from rank 0 to all ranks in the active gang (`cr-468`).
+    pub fn broadcast_elastic_step_state(
+        &mut self,
+        rank0_state: Option<&ElasticStepState>,
+    ) -> AuthorResult<ElasticStepState> {
+        self.check_cancelled()?;
+        let rank_cfg = self.ulysses_rank();
+        let encoded = if rank_cfg.rank == 0 {
+            let st = rank0_state.ok_or_else(|| AuthorError::InvalidOp {
+                op: "Request::broadcast_elastic_step_state".into(),
+                detail: "rank 0 must supply Some(&ElasticStepState)".into(),
+            })?;
+            Some(st.to_bytes().map_err(AuthorError::Strassen)?)
+        } else {
+            None
+        };
+        let raw = self.ulysses_broadcast_bytes(encoded.as_deref())?;
+        ElasticStepState::from_bytes(&raw).map_err(AuthorError::Strassen)
     }
 
     /// Gather ragged host byte slices from all Ulysses ranks onto rank 0.
@@ -2379,6 +2487,127 @@ impl<'r> Request<'r> {
         self.host
             .borrow_mut()
             .maybe_yield_step(step_idx, total_steps)
+    }
+
+    /// Wait at the step boundary for either normal yield or a pending elastic gang reconfiguration,
+    /// returning `Some(pending)` WITHOUT swapping `ProcessGroup` yet so sequence-sharded models
+    /// can gather active shards over the outgoing communicator first (`cr-468`).
+    pub fn poll_pending_reconfig(
+        &mut self,
+        step_idx: usize,
+        total_steps: usize,
+    ) -> AuthorResult<Option<PendingElasticReconfig>> {
+        self.check_cancelled()?;
+        self.host
+            .borrow_mut()
+            .poll_pending_reconfig(step_idx, total_steps)
+    }
+
+    /// Commit a previously polled [`PendingElasticReconfig`] by swapping `UlyssesRankConfig` +
+    /// `ProcessGroup` on the host session (or detaching cleanly without unloading warm weights).
+    pub fn apply_elastic_reconfig(
+        &mut self,
+        pending: PendingElasticReconfig,
+    ) -> AuthorResult<StepReconfigOutcome> {
+        self.check_cancelled()?;
+        self.host.borrow_mut().apply_elastic_reconfig(pending)
+    }
+
+    /// Combined step-boundary yield + immediate elastic gang reconfiguration check (`cr-468`).
+    pub fn maybe_reconfig_step(
+        &mut self,
+        step_idx: usize,
+        total_steps: usize,
+    ) -> AuthorResult<StepReconfigOutcome> {
+        match self.poll_pending_reconfig(step_idx, total_steps)? {
+            Some(pending) => self.apply_elastic_reconfig(pending),
+            None => Ok(StepReconfigOutcome::Unchanged),
+        }
+    }
+
+    /// Signal completion of an applied elastic reconfiguration to the worker's [`StepYieldGate`]
+    /// so `cozy-runtime` emits `Event::GangReconfigResumed` truthfully after state handoff (`cr-468`).
+    pub fn ack_elastic_reconfig_resumed(
+        &mut self,
+        reconfig_epoch: u64,
+        step_idx: usize,
+        new_world_size: usize,
+    ) {
+        self.host
+            .borrow_mut()
+            .ack_elastic_reconfig_resumed(reconfig_epoch, step_idx, new_world_size);
+    }
+
+    /// Shared step-boundary elastic handoff helper for replicated-latent [`Self::sample`] and
+    /// [`Self::sample_streams`] loops (`cr-468`). Returns `Ok(true)` when this rank detached and
+    /// must break cleanly out of the loop without unloading warm weights.
+    fn handle_in_place_step_reconfig(
+        &mut self,
+        global_step: usize,
+        global_total: usize,
+        state_slot_ids: &[u64],
+        cur_state_tensors: &mut Vec<Tensor<'r>>,
+        state_version: &mut u64,
+    ) -> AuthorResult<bool> {
+        match self.maybe_reconfig_step(global_step, global_total)? {
+            StepReconfigOutcome::Unchanged => Ok(false),
+            StepReconfigOutcome::Detached { reconfig_epoch, .. } => {
+                self.ack_elastic_reconfig_resumed(reconfig_epoch, global_step, 1);
+                Ok(true)
+            }
+            StepReconfigOutcome::Reconfigured { plan, expanded, .. } => {
+                let new_rank = self.ulysses_rank();
+                if expanded && new_rank.is_distributed() {
+                    let state_opt = if new_rank.rank == 0 {
+                        let mut blobs = Vec::with_capacity(cur_state_tensors.len());
+                        for (idx, t) in cur_state_tensors.iter().enumerate() {
+                            let ht = self.host.borrow_mut().readback_handle(t.handle_id)?;
+                            blobs.push(ElasticTensorBlob {
+                                name: format!("state_{idx}"),
+                                shape: ht.shape().to_vec(),
+                                dtype: ht.dtype(),
+                                bytes: ht.into_bytes(),
+                            });
+                        }
+                        Some(ElasticStepState {
+                            step_idx: global_step,
+                            total_steps: global_total,
+                            latents: blobs,
+                            model_meta: Vec::new(),
+                        })
+                    } else {
+                        None
+                    };
+                    let synced = self.broadcast_elastic_step_state(state_opt.as_ref())?;
+                    if new_rank.rank > 0 && synced.latents.len() == cur_state_tensors.len() {
+                        let mut imported = Vec::with_capacity(synced.latents.len());
+                        let mut updates = Vec::with_capacity(synced.latents.len());
+                        for (idx, blob) in synced.latents.into_iter().enumerate() {
+                            let ht = HostTensor::from_raw(
+                                TensorDesc::contiguous(blob.shape, blob.dtype),
+                                blob.bytes,
+                            )?;
+                            let rec = self.host.borrow_mut().import_host_tensor(ht)?;
+                            updates.push((state_slot_ids[idx], *state_version, rec.0));
+                            imported.push(self.wrap_tensor(rec, None));
+                        }
+                        let new_versions = self
+                            .host
+                            .borrow_mut()
+                            .commit_state_group(&updates, None)?;
+                        *cur_state_tensors = imported;
+                        *state_version = new_versions[0];
+                        self.host.borrow_mut().reclaim_dropped_handles();
+                    }
+                }
+                self.ack_elastic_reconfig_resumed(
+                    plan.reconfig_epoch,
+                    global_step,
+                    plan.new_world_size,
+                );
+                Ok(false)
+            }
+        }
     }
 
     /// Clone this request's cooperative cancellation token.
@@ -4270,11 +4499,21 @@ impl<'r> Request<'r> {
                     let is_terminal = sampler.is_step_terminal(step_info);
                     let apg_first = has_apg_mom && is_guided && !apg_seen_guided;
 
-                    // Reuse cached recorded graph if a previous case matches every read host fact!
-                    let case_idx = if let Some(idx) = recorded_cases
-                        .iter()
-                        .position(|c| c.matches(step_info, is_guided, is_terminal, apg_first))
-                    {
+                    let cur_ulysses = self.host.borrow().ulysses_rank();
+                    let cur_comm_gen = self.host.borrow().comm_generation();
+
+                    // Reuse cached recorded graph if a previous case matches every read host fact
+                    // AND the active `(UlyssesRankConfig, comm_generation)` (`cr-468`)!
+                    let case_idx = if let Some(idx) = recorded_cases.iter().position(|c| {
+                        c.matches(
+                            step_info,
+                            cur_ulysses,
+                            cur_comm_gen,
+                            is_guided,
+                            is_terminal,
+                            apg_first,
+                        )
+                    }) {
                         idx
                     } else {
                         // Build fixed input descriptors:
@@ -4444,6 +4683,8 @@ impl<'r> Request<'r> {
 
                         let case = SampleRecordedCase {
                             graph,
+                            ulysses_rank: cur_ulysses,
+                            comm_generation: cur_comm_gen,
                             facts: captured_facts,
                             auto_i64_inputs: captured_auto_i64,
                             matched_index,
@@ -4473,7 +4714,14 @@ impl<'r> Request<'r> {
                             if has_apg_mom && s_guided {
                                 sim_apg_seen = true;
                             }
-                            if case.matches(s, s_guided, s_terminal, s_apg_first) {
+                            if case.matches(
+                                s,
+                                cur_ulysses,
+                                cur_comm_gen,
+                                s_guided,
+                                s_terminal,
+                                s_apg_first,
+                            ) {
                                 matching_steps.push(s);
                             }
                         }
@@ -4687,10 +4935,15 @@ impl<'r> Request<'r> {
                             stage,
                         );
                     }
-                    let _ = self
-                        .host
-                        .borrow_mut()
-                        .maybe_yield_step(global_step, global_total)?;
+                    if self.handle_in_place_step_reconfig(
+                        global_step,
+                        global_total,
+                        &state_slot_ids,
+                        &mut cur_state_tensors,
+                        &mut state_version,
+                    )? {
+                        break;
+                    }
                 }
                 Ok(())
             })();
@@ -4750,7 +5003,36 @@ impl<'r> Request<'r> {
             C::Values<'g>,
         ) -> AuthorResult<Vec<Option<Value<'g>>>>,
     {
-        let res = self.sample_streams_inner(streams, sampler, cond, predict);
+        let res = self
+            .sample_streams_inner(streams, sampler, cond, predict, false)
+            .map(|out| match out {
+                ElasticSampleOutcome::Completed(ts)
+                | ElasticSampleOutcome::ReconfigPending { streams: ts, .. } => ts,
+            });
+        Pending::ready(res)
+    }
+
+    /// Elastic-aware variant of [`Request::sample_streams`] (`cr-468`) that pauses and returns
+    /// [`ElasticSampleOutcome::ReconfigPending`] at a step boundary BEFORE swapping `ProcessGroup`
+    /// so sequence-sharded models (e.g. MiniMax-H3) can gather shards over the outgoing gang,
+    /// swap communicators, broadcast [`ElasticStepState`], and rebuild per-rank geometry cleanly.
+    pub fn sample_streams_elastic<C, F>(
+        &mut self,
+        streams: Vec<Tensor<'r>>,
+        sampler: &MultiStreamSampler,
+        cond: &C,
+        predict: F,
+    ) -> Pending<'r, ElasticSampleOutcome<'r>>
+    where
+        C: Bindings<'r>,
+        F: for<'g> Fn(
+            &Ops<'g>,
+            &[Value<'g>],
+            &Step<'g>,
+            C::Values<'g>,
+        ) -> AuthorResult<Vec<Option<Value<'g>>>>,
+    {
+        let res = self.sample_streams_inner(streams, sampler, cond, predict, true);
         Pending::ready(res)
     }
 
@@ -4760,7 +5042,8 @@ impl<'r> Request<'r> {
         sampler: &MultiStreamSampler,
         cond: &C,
         predict: F,
-    ) -> AuthorResult<Vec<Tensor<'r>>>
+        stop_on_reconfig: bool,
+    ) -> AuthorResult<ElasticSampleOutcome<'r>>
     where
         C: Bindings<'r>,
         F: for<'g> Fn(
@@ -4872,17 +5155,19 @@ impl<'r> Request<'r> {
         })();
 
         let mut recorded_cases: Vec<SampleRecordedCase> = Vec::new();
+        let mut paused_reconfig: Option<(usize, usize, PendingElasticReconfig)> = None;
         let mut loop_res: AuthorResult<()> = pre_res;
         if loop_res.is_ok() {
             loop_res = (|| -> AuthorResult<()> {
                 for (step_pos, step_info) in steps.iter().enumerate() {
                     self.check_cancelled()?;
                     let is_terminal = base.is_step_terminal(step_info);
+                    let cur_ulysses = self.host.borrow().ulysses_rank();
+                    let cur_comm_gen = self.host.borrow().comm_generation();
 
-                    let case_idx = if let Some(idx) = recorded_cases
-                        .iter()
-                        .position(|c| c.matches(step_info, false, is_terminal, false))
-                    {
+                    let case_idx = if let Some(idx) = recorded_cases.iter().position(|c| {
+                        c.matches(step_info, cur_ulysses, cur_comm_gen, false, is_terminal, false)
+                    }) {
                         idx
                     } else {
                         // Fixed input layout:
@@ -5018,6 +5303,8 @@ impl<'r> Request<'r> {
 
                         let case = SampleRecordedCase {
                             graph,
+                            ulysses_rank: cur_ulysses,
+                            comm_generation: cur_comm_gen,
                             facts: captured_facts,
                             auto_i64_inputs: captured_auto_i64,
                             matched_index,
@@ -5034,7 +5321,16 @@ impl<'r> Request<'r> {
                         }
                         let matching_steps: Vec<&StepInfo> = steps[step_pos..]
                             .iter()
-                            .filter(|s| case.matches(s, false, base.is_step_terminal(s), false))
+                            .filter(|s| {
+                                case.matches(
+                                    s,
+                                    cur_ulysses,
+                                    cur_comm_gen,
+                                    false,
+                                    base.is_step_terminal(s),
+                                    false,
+                                )
+                            })
                             .collect();
                         for dyn_in in &case.facts.dynamic_inputs {
                             match dyn_in {
@@ -5227,10 +5523,22 @@ impl<'r> Request<'r> {
                             stage,
                         );
                     }
-                    let _ = self
-                        .host
-                        .borrow_mut()
-                        .maybe_yield_step(global_step, global_total)?;
+                    if stop_on_reconfig {
+                        if let Some(pending) =
+                            self.poll_pending_reconfig(global_step, global_total)?
+                        {
+                            paused_reconfig = Some((step_pos, global_step, pending));
+                            break;
+                        }
+                    } else if self.handle_in_place_step_reconfig(
+                        global_step,
+                        global_total,
+                        &state_slot_ids,
+                        &mut cur_state_tensors,
+                        &mut state_version,
+                    )? {
+                        break;
+                    }
                 }
                 Ok(())
             })();
@@ -5255,7 +5563,16 @@ impl<'r> Request<'r> {
         self.host.borrow_mut().reclaim_dropped_handles();
 
         loop_res?;
-        Ok(cur_state_tensors)
+        if let Some((completed_step_pos, completed_global_step, pending)) = paused_reconfig {
+            Ok(ElasticSampleOutcome::ReconfigPending {
+                completed_step_pos,
+                completed_global_step,
+                streams: cur_state_tensors,
+                pending,
+            })
+        } else {
+            Ok(ElasticSampleOutcome::Completed(cur_state_tensors))
+        }
     }
 
     /// Eagerly submit a typed child operation onto the host [`ChildDispatcher`] (`cr-434` §8).
@@ -5483,6 +5800,8 @@ type TextDeltaFn<'a> = Box<dyn FnMut(&TextDelta) + 'a>;
 type RelieveVramFn<'a> = Box<dyn FnMut(u64, bool) + 'a>;
 type ReleaseEphemeraFn<'a> = Box<dyn FnMut() + 'a>;
 type TapF32Fn<'a> = Box<dyn FnMut(&str, Option<usize>, Vec<usize>, &[f32]) + 'a>;
+type UlyssesBroadcastFn<'a> = Box<dyn FnMut(Option<&[u8]>) -> AuthorResult<Vec<u8>> + 'a>;
+type UlyssesGatherFn<'a> = Box<dyn FnMut(&[u8], &[usize]) -> AuthorResult<Option<Vec<u8>>> + 'a>;
 
 /// Host-side per-step logit filter & state machine (e.g. `llguidance` constrained JSON Schema
 /// decoding) attached to [`SessionRequestHost::with_logit_filter`] without coupling `strassen`
@@ -5575,6 +5894,8 @@ pub struct SessionRequestHost<'a> {
     host_resources: BTreeMap<String, Arc<dyn Any + Send + Sync>>,
     relieve_vram_cb: Option<RelieveVramFn<'a>>,
     release_ephemera_cb: Option<ReleaseEphemeraFn<'a>>,
+    ulysses_broadcast_cb: Option<UlyssesBroadcastFn<'a>>,
+    ulysses_gather_cb: Option<UlyssesGatherFn<'a>>,
     output_meta: BTreeMap<String, serde_json::Value>,
     video_meta: BTreeMap<String, serde_json::Value>,
     model_override: Option<String>,
@@ -5645,6 +5966,8 @@ impl<'a> SessionRequestHost<'a> {
             host_resources: BTreeMap::new(),
             relieve_vram_cb: None,
             release_ephemera_cb: None,
+            ulysses_broadcast_cb: None,
+            ulysses_gather_cb: None,
             output_meta: BTreeMap::new(),
             video_meta: BTreeMap::new(),
             model_override: None,
@@ -5849,6 +6172,82 @@ impl<'a> SessionRequestHost<'a> {
             store.set_video_chunk_bytes(chunk_bytes);
         }
         self
+    }
+
+    /// Install custom Ulysses broadcast / ragged-gather hooks (e.g. for pure-CPU deterministic
+    /// multi-rank elastic handoff simulation without CUDA/NCCL).
+    pub fn with_ulysses_broadcast_cb<F>(mut self, f: F) -> Self
+    where
+        F: FnMut(Option<&[u8]>) -> AuthorResult<Vec<u8>> + 'a,
+    {
+        self.ulysses_broadcast_cb = Some(Box::new(f));
+        self
+    }
+
+    pub fn with_ulysses_gather_cb<F>(mut self, f: F) -> Self
+    where
+        F: FnMut(&[u8], &[usize]) -> AuthorResult<Option<Vec<u8>>> + 'a,
+    {
+        self.ulysses_gather_cb = Some(Box::new(f));
+        self
+    }
+
+    /// Shared internal implementation of step-boundary yield & elastic reconfig polling (`cr-468`).
+    fn poll_step_yield_or_reconfig(
+        &mut self,
+        step_idx: usize,
+        total_steps: usize,
+    ) -> AuthorResult<(bool, Option<PendingElasticReconfig>)> {
+        if RequestHost::is_cancelled(self) {
+            return Err(AuthorError::Cancelled);
+        }
+        if step_idx.saturating_add(1) >= total_steps {
+            return Ok((false, None));
+        }
+        let Some(gate) = self.yield_gate.as_ref().cloned() else {
+            return Ok((false, None));
+        };
+        let cancel_flag = self.cancel_token.local_flag();
+        let (yielded, pending) = gate.maybe_yield_or_reconfig_at_step_boundary_with(
+            step_idx,
+            Some(cancel_flag.as_ref()),
+            self.session,
+            |sess| {
+                // Reclaim BOTH ephemeral arenas AND pinned weights + VMM/mempool VRAM back to
+                // CUDA/NVML so cross-process interactive borrowers see real freed VRAM on 24 GiB
+                // GPUs while live `Request` `DeviceBuf` tensors (`tensor_store`) stay intact and
+                // pinned weights re-upload cleanly from warm host RAM on resume (`M07`).
+                let engine = Arc::clone(sess.backend().engine());
+                let used_before = engine.mem_info().map_or(0, |(u, _)| u);
+                let pinned_before = sess.backend().resident_pinned_bytes();
+                let arena_before = sess.backend().allocated_arena_bytes() as u64;
+                sess.drain_ephemeral();
+                engine.release_ephemeral_buffers();
+                let _ = engine.flush_pending_persistent_vram();
+                let vmm_freed = engine.reclaim_own_vmm_weights() as u64;
+                let _ = engine.trim_device_graph_mempool();
+                let used_after = engine.mem_info().map_or(0, |(u, _)| u);
+                let freed = used_before
+                    .saturating_sub(used_after)
+                    .max(pinned_before.saturating_add(vmm_freed));
+                tracing::info!(
+                    step_idx,
+                    pinned_before_mib = pinned_before >> 20,
+                    arena_before_mib = arena_before >> 20,
+                    vmm_freed_mib = vmm_freed >> 20,
+                    used_before_mib = used_before >> 20,
+                    used_after_mib = used_after >> 20,
+                    freed_mib = freed >> 20,
+                    "SessionRequestHost yielded VRAM at step boundary for interactive preemption"
+                );
+                Ok(freed)
+            },
+            |_| Ok(()),
+        )?;
+        if RequestHost::is_cancelled(self) {
+            return Err(AuthorError::Cancelled);
+        }
+        Ok((yielded, pending))
     }
 
     /// Install the validated dense attention selection for this request.
@@ -6477,6 +6876,18 @@ impl RequestHost for SessionRequestHost<'_> {
 
     fn ulysses_rank(&self) -> UlyssesRankConfig {
         self.session.backend().ulysses_rank_config()
+    }
+
+    fn comm_generation(&self) -> u64 {
+        self.session.comm_generation()
+    }
+
+    fn swap_ulysses_process_group(
+        &mut self,
+        new_pg: Option<Arc<ProcessGroup>>,
+    ) -> AuthorResult<()> {
+        self.session.set_process_group(new_pg);
+        Ok(())
     }
 
     fn weight_resolver(&self) -> &dyn WeightResolver {
@@ -7741,56 +8152,28 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn maybe_yield_step(&mut self, step_idx: usize, total_steps: usize) -> AuthorResult<bool> {
-        if self.is_cancelled() {
-            return Err(AuthorError::Cancelled);
+        self.poll_step_yield_or_reconfig(step_idx, total_steps)
+            .map(|(yielded, _)| yielded)
+    }
+
+    fn poll_pending_reconfig(
+        &mut self,
+        step_idx: usize,
+        total_steps: usize,
+    ) -> AuthorResult<Option<PendingElasticReconfig>> {
+        self.poll_step_yield_or_reconfig(step_idx, total_steps)
+            .map(|(_, pending)| pending)
+    }
+
+    fn ack_elastic_reconfig_resumed(
+        &mut self,
+        reconfig_epoch: u64,
+        step_idx: usize,
+        new_world_size: usize,
+    ) {
+        if let Some(gate) = self.yield_gate.as_ref() {
+            gate.mark_reconfig_resumed(reconfig_epoch, step_idx, new_world_size);
         }
-        if step_idx.saturating_add(1) >= total_steps {
-            return Ok(false);
-        }
-        let Some(gate) = self.yield_gate.as_ref().cloned() else {
-            return Ok(false);
-        };
-        let cancel_flag = self.cancel_token.local_flag();
-        let yielded = gate.maybe_yield_at_step_boundary_with(
-            step_idx,
-            Some(cancel_flag.as_ref()),
-            self.session,
-            |sess| {
-                // Reclaim BOTH ephemeral arenas AND pinned weights + VMM/mempool VRAM back to
-                // CUDA/NVML so cross-process interactive borrowers see real freed VRAM on 24 GiB
-                // GPUs while live `Request` `DeviceBuf` tensors (`tensor_store`) stay intact and
-                // pinned weights re-upload cleanly from warm host RAM on resume (`M07`).
-                let engine = Arc::clone(sess.backend().engine());
-                let used_before = engine.mem_info().map_or(0, |(u, _)| u);
-                let pinned_before = sess.backend().resident_pinned_bytes();
-                let arena_before = sess.backend().allocated_arena_bytes() as u64;
-                sess.drain_ephemeral();
-                engine.release_ephemeral_buffers();
-                let _ = engine.flush_pending_persistent_vram();
-                let vmm_freed = engine.reclaim_own_vmm_weights() as u64;
-                let _ = engine.trim_device_graph_mempool();
-                let used_after = engine.mem_info().map_or(0, |(u, _)| u);
-                let freed = used_before
-                    .saturating_sub(used_after)
-                    .max(pinned_before.saturating_add(vmm_freed));
-                tracing::info!(
-                    step_idx,
-                    pinned_before_mib = pinned_before >> 20,
-                    arena_before_mib = arena_before >> 20,
-                    vmm_freed_mib = vmm_freed >> 20,
-                    used_before_mib = used_before >> 20,
-                    used_after_mib = used_after >> 20,
-                    freed_mib = freed >> 20,
-                    "SessionRequestHost yielded VRAM at step boundary for interactive preemption"
-                );
-                Ok(freed)
-            },
-            |_| Ok(()),
-        )?;
-        if self.is_cancelled() {
-            return Err(AuthorError::Cancelled);
-        }
-        Ok(yielded)
     }
 
     fn yield_gate(&self) -> Option<Arc<StepYieldGate>> {
@@ -7949,6 +8332,9 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn ulysses_broadcast_bytes(&mut self, rank0_payload: Option<&[u8]>) -> AuthorResult<Vec<u8>> {
+        if let Some(cb) = self.ulysses_broadcast_cb.as_mut() {
+            return cb(rank0_payload);
+        }
         let Some(pg) = self.session.backend().process_group().cloned() else {
             return Ok(rank0_payload.unwrap_or(&[]).to_vec());
         };
@@ -7965,6 +8351,9 @@ impl RequestHost for SessionRequestHost<'_> {
         local_payload: &[u8],
         rank_byte_counts: &[usize],
     ) -> AuthorResult<Option<Vec<u8>>> {
+        if let Some(cb) = self.ulysses_gather_cb.as_mut() {
+            return cb(local_payload, rank_byte_counts);
+        }
         let Some(pg) = self.session.backend().process_group().cloned() else {
             return Ok(Some(local_payload.to_vec()));
         };

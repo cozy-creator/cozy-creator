@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::exec::graph::{GraphFingerprint, OpGraph, OpKind, OpNode, SlotId, WeightRef};
 use crate::exec::planner::{CompiledPlan, ResidencyMode, ScheduleOp};
+use crate::exec::ulysses::UlyssesRankConfig;
 #[cfg(any(feature = "cuda", test))]
 use crate::engine::{GraphSlotKey, GraphSlotLease};
 
@@ -38,12 +39,14 @@ pub enum ScheduleSegment {
     },
 }
 
-/// Deterministic identity for one captured streaming CUDA graphlet (`cr-444` P0-5).
+/// Deterministic identity for one captured streaming CUDA graphlet (`cr-444` P0-5, `cr-468`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GraphletKey {
     pub fingerprint: GraphFingerprint,
     pub plan_layout_digest: [u8; 32],
     pub seg_idx: usize,
+    pub ulysses_rank: UlyssesRankConfig,
+    pub comm_generation: u64,
     pub arena_va: u64,
     pub ring_slot_vas_digest: u64,
     pub staged_offsets_digest: u64,
@@ -443,13 +446,23 @@ pub fn digest_pinned_vas(
     finalize_digest(h)
 }
 
-/// Engine graph-slot key private to one `(backend_ns, fp, seg_idx)` streaming graphlet.
+/// Engine graph-slot key private to one `(backend_ns, fp, seg_idx, ulysses_rank, comm_gen)`
+/// streaming graphlet (`cr-468`).
 #[cfg(any(feature = "cuda", test))]
-pub(crate) fn graphlet_slot_key(ns: usize, fp: GraphFingerprint, seg: usize) -> GraphSlotKey {
+pub(crate) fn graphlet_slot_key(
+    ns: usize,
+    fp: GraphFingerprint,
+    seg: usize,
+    ulysses_rank: UlyssesRankConfig,
+    comm_generation: u64,
+) -> GraphSlotKey {
     let mut h = seed_digest(0x4752_4150_484c_4554, seg);
     for &w in &fp.0 {
         h = mix_u64(h, w);
     }
+    h = mix_u64(h, ulysses_rank.world_size as u64);
+    h = mix_u64(h, ulysses_rank.rank as u64);
+    h = mix_u64(h, comm_generation);
     let (hi, lo) = (((seg >> 16) & 0xFFFF) as u16, (seg & 0xFFFF) as u16);
     (GRAPHLET_SLOT_NAMESPACE, ns, hi, lo, finalize_digest(h))
 }
@@ -469,13 +482,14 @@ struct CacheEntry {
     tick: u64,
 }
 
-/// Bounded-LRU cache of captured streaming CUDA graphlets keyed by `(GraphFingerprint, seg_idx)`.
+/// Bounded-LRU cache of captured streaming CUDA graphlets keyed by
+/// `(GraphFingerprint, seg_idx, UlyssesRankConfig, comm_generation)`.
 #[cfg(any(feature = "cuda", test))]
 #[derive(Debug)]
 pub(crate) struct GraphletCache {
     max_entries: usize,
     tick: u64,
-    entries: BTreeMap<(GraphFingerprint, usize), CacheEntry>,
+    entries: BTreeMap<(GraphFingerprint, usize, UlyssesRankConfig, u64), CacheEntry>,
 }
 
 #[cfg(any(feature = "cuda", test))]
@@ -520,7 +534,12 @@ impl GraphletCache {
         key: &GraphletKey,
         lease_live: impl Fn(GraphSlotLease) -> bool,
     ) -> Option<usize> {
-        let e = self.entries.get_mut(&(key.fingerprint, key.seg_idx))?;
+        let e = self.entries.get_mut(&(
+            key.fingerprint,
+            key.seg_idx,
+            key.ulysses_rank,
+            key.comm_generation,
+        ))?;
         if e.captured.key == *key && lease_live(e.captured.lease) {
             self.tick = self.tick.wrapping_add(1);
             e.tick = self.tick;
@@ -534,13 +553,22 @@ impl GraphletCache {
         &mut self,
         fp: GraphFingerprint,
         seg: usize,
+        ulysses_rank: UlyssesRankConfig,
+        comm_generation: u64,
     ) -> Option<GraphSlotLease> {
-        self.entries.remove(&(fp, seg)).map(|e| e.captured.lease)
+        self.entries
+            .remove(&(fp, seg, ulysses_rank, comm_generation))
+            .map(|e| e.captured.lease)
     }
 
     /// Insert a captured graphlet, returning any LRU-evicted or superseded leases to destroy.
     pub(crate) fn insert(&mut self, captured: CapturedGraphlet) -> Vec<GraphSlotLease> {
-        let sk = (captured.key.fingerprint, captured.key.seg_idx);
+        let sk = (
+            captured.key.fingerprint,
+            captured.key.seg_idx,
+            captured.key.ulysses_rank,
+            captured.key.comm_generation,
+        );
         let mut evicted = Vec::new();
         if let Some(prev) = self.entries.remove(&sk)
             && prev.captured.lease.slot_idx != captured.lease.slot_idx
@@ -696,9 +724,22 @@ mod tests {
     fn graphlet_key_invalidation_lru_eviction_and_distinct_slot_keys() {
         let fp = GraphFingerprint([11, 22, 33, 44]);
         let fp_b = GraphFingerprint([4, 3, 2, 1]);
-        let k0 = graphlet_slot_key(1, fp, 0);
-        assert!(k0 != graphlet_slot_key(1, fp, 1) && k0 != graphlet_slot_key(2, fp, 0));
-        assert!(k0 != graphlet_slot_key(1, fp_b, 0) && k0.0 == GRAPHLET_SLOT_NAMESPACE);
+        let single = UlyssesRankConfig::single();
+        let rank0_w2 = UlyssesRankConfig::new(0, 2).unwrap();
+        let rank0_w4 = UlyssesRankConfig::new(0, 4).unwrap();
+        let k0 = graphlet_slot_key(1, fp, 0, single, 0);
+        assert!(k0 != graphlet_slot_key(1, fp, 1, single, 0) && k0 != graphlet_slot_key(2, fp, 0, single, 0));
+        assert!(k0 != graphlet_slot_key(1, fp_b, 0, single, 0) && k0.0 == GRAPHLET_SLOT_NAMESPACE);
+        assert_ne!(k0, graphlet_slot_key(1, fp, 0, rank0_w2, 1));
+        assert_ne!(
+            graphlet_slot_key(1, fp, 0, rank0_w2, 1),
+            graphlet_slot_key(1, fp, 0, rank0_w2, 2),
+            "distinct comm_generation must yield distinct graphlet slot keys"
+        );
+        assert_ne!(
+            graphlet_slot_key(1, fp, 0, rank0_w2, 1),
+            graphlet_slot_key(1, fp, 0, rank0_w4, 1)
+        );
 
         let slots = [SlotId(0)];
         let pin = vec![("model".to_owned(), "head.weight".to_owned())];
@@ -710,6 +751,8 @@ mod tests {
             fingerprint: fp,
             plan_layout_digest: layout_a,
             seg_idx: 1,
+            ulysses_rank: single,
+            comm_generation: 0,
             arena_va: 0x1000_0000,
             ring_slot_vas_digest: digest_ring_slot_vas(&slots, |_| 0x2000_0000),
             staged_offsets_digest: digest_staged_offsets(&slots, |_| Some(off_a.iter())),
@@ -718,7 +761,7 @@ mod tests {
         let (ours, theirs) = (Arc::new(()), Arc::new(()));
         let (ow, tw) = (Arc::downgrade(&ours), Arc::downgrade(&theirs));
         let mut t1 = GraphSlotTable::new(1);
-        let k1 = graphlet_slot_key(1, fp, 1);
+        let k1 = graphlet_slot_key(1, fp, 1, single, 0);
         let (lease, _) = t1.resolve_with_evictions(k1, &ow, &[], &[]).unwrap();
         let mut cache = GraphletCache::new(DEFAULT_GRAPHLET_CACHE_CAP);
         assert!(cache.insert(CapturedGraphlet { key, lease }).is_empty());
@@ -727,23 +770,25 @@ mod tests {
             Some(lease.slot_idx)
         );
 
-        let mut bads = [key; 5];
+        let mut bads = [key; 7];
         bads[0].arena_va = 0x1000_2000;
         bads[1].ring_slot_vas_digest = digest_ring_slot_vas(&slots, |_| 0x2000_4000);
         bads[2].staged_offsets_digest = digest_staged_offsets(&slots, |_| Some(off_b.iter()));
         bads[3].pinned_vas_digest = digest_pinned_vas(&pin, |_| 0x3000_8000);
         bads[4].plan_layout_digest = layout_b;
+        bads[5].ulysses_rank = rank0_w2;
+        bads[6].comm_generation = 7;
         for bad in bads {
             assert!(bad != key && cache.resolve_live(&bad, |l| t1.is_lease_live(l)).is_none());
         }
-        let k2 = graphlet_slot_key(2, fp, 1);
+        let k2 = graphlet_slot_key(2, fp, 1, single, 0);
         let (other, ev) = t1.resolve_with_evictions(k2, &tw, &[], &[]).unwrap();
         assert_eq!((other.slot_idx, ev), (lease.slot_idx, vec![lease.slot_idx]));
         assert_eq!(cache.resolve_live(&key, |l| t1.is_lease_live(l)), None);
 
         let mut t4 = GraphSlotTable::new(4);
         let mut mk = |seg_idx: usize| {
-            let k = graphlet_slot_key(1, fp, seg_idx);
+            let k = graphlet_slot_key(1, fp, seg_idx, single, 0);
             let (lease, _) = t4.resolve_with_evictions(k, &ow, &[], &[]).unwrap();
             CapturedGraphlet {
                 key: GraphletKey { seg_idx, ..key },
@@ -762,6 +807,27 @@ mod tests {
         let drained = lru.invalidate_all();
         assert_eq!(drained.len(), 2);
         assert!(drained.contains(&g0.lease) && drained.contains(&g2.lease) && lru.len() == 0);
+
+        // Elastic width & comm_generation transitions (1 -> 2(gen=1) -> 1 -> 2(gen=2) -> 4(gen=3))
+        // never alias stale captured graphlets while preserving warm W=1 slot reuse on contraction!
+        let mut t8 = GraphSlotTable::new(8);
+        let mut elastic_cache = GraphletCache::new(DEFAULT_GRAPHLET_CACHE_CAP);
+        let seq_cfgs = [(single, 0u64), (rank0_w2, 1), (rank0_w2, 2), (rank0_w4, 3)];
+        let mut slots_by_cfg = Vec::new();
+        for (rc, cg) in seq_cfgs {
+            let k = GraphletKey { ulysses_rank: rc, comm_generation: cg, ..key };
+            assert_eq!(elastic_cache.resolve_live(&k, |l| t8.is_lease_live(l)), None);
+            let sk = graphlet_slot_key(1, fp, k.seg_idx, rc, cg);
+            let (lease, _) = t8.resolve_with_evictions(sk, &ow, &[], &[]).unwrap();
+            assert!(elastic_cache.insert(CapturedGraphlet { key: k, lease }).is_empty());
+            slots_by_cfg.push((k, lease.slot_idx));
+        }
+        // Every distinct (world_size, comm_generation) gets a unique live slot and resolves back cleanly.
+        let unique_slots: BTreeSet<usize> = slots_by_cfg.iter().map(|(_, s)| *s).collect();
+        assert_eq!(unique_slots.len(), 4);
+        for (k, expected_slot) in slots_by_cfg {
+            assert_eq!(elastic_cache.resolve_live(&k, |l| t8.is_lease_live(l)), Some(expected_slot));
+        }
     }
 
     #[test]

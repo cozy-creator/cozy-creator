@@ -2317,13 +2317,19 @@ impl Reactor {
                     }
                 }
                 CoreCommand::SuspendGang { stamp, job_id, gpu, worker_incarnation, lending_gpu, is_lender, reason } => {
+                    let is_elastic = reason.starts_with("elastic_");
                     if let Some(a) = self.active_jobs.get(&job_id) {
                         a.yielded.store(true, Ordering::Release);
                         a.preempt_paused.store(true, Ordering::Release);
                     }
                     let wire = WireCommand::SuspendGang(SuspendGang { stamp, request_id: self.active_request_id(job_id), lending_gpu, is_lender, reason });
                     if let Err(reason) = self.send_worker_wire(&gpu, worker_incarnation, &wire) {
-                        let _ = self.inbox_tx.send(InboxMsg::CoreEvent(CoreEvent::AckNotYieldable { stamp, gpu, eta_ms: None, reason }));
+                        let ev = if is_elastic {
+                            CoreEvent::GangReconfigRejected { stamp, gpu, reason }
+                        } else {
+                            CoreEvent::AckNotYieldable { stamp, gpu, eta_ms: None, reason }
+                        };
+                        let _ = self.inbox_tx.send(InboxMsg::CoreEvent(ev));
                     }
                 }
                 CoreCommand::YieldLenderVram { stamp, job_id, gpu, worker_incarnation, lending_gpu, step_idx } => {
@@ -2355,8 +2361,16 @@ impl Reactor {
                 CoreCommand::CancelExpandStage { stamp, job_id, gpu, worker_incarnation, reason } => {
                     let _ = self.send_worker_wire(&gpu, worker_incarnation, &WireCommand::CancelExpandStage(CancelExpandStage { stamp, request_id: self.active_request_id(job_id), reason }));
                 }
-                CoreCommand::ReconfigGang { stamp, job_id, gpu, worker_incarnation, target_gpus, new_rank, new_world_size, target_comm_id, target_comm_gen, detach } => {
-                    let wire = WireCommand::ReconfigGang(ReconfigGang { stamp, request_id: self.active_request_id(job_id), target_gpus, new_rank, new_world_size, target_comm_id, target_comm_gen, detach });
+                CoreCommand::ReconfigGang { stamp, job_id, gpu, worker_incarnation, target_gpus, new_rank, new_world_size, target_comm_id, target_comm_gen, step_idx, detach } => {
+                    if !detach && new_rank == 0 {
+                        if let Some(a) = self.active_jobs.get_mut(&job_id) {
+                            a.gang_gpus = target_gpus.clone();
+                            a.comm = target_comm_id.zip(target_comm_gen);
+                            a.yielded.store(false, Ordering::Release);
+                            a.preempt_paused.store(false, Ordering::Release);
+                        }
+                    }
+                    let wire = WireCommand::ReconfigGang(ReconfigGang { stamp, request_id: self.active_request_id(job_id), target_gpus, new_rank, new_world_size, target_comm_id, target_comm_gen, step_idx: Some(step_idx), detach });
                     if let Err(reason) = self.send_worker_wire(&gpu, worker_incarnation, &wire) { if !detach { let _ = self.inbox_tx.send(InboxMsg::CoreEvent(CoreEvent::GangReconfigRejected { stamp, gpu, reason })); } }
                 }
                 CoreCommand::ParentGpuReleaseAck { job_id, ok, detail } => {

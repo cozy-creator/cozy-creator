@@ -87,7 +87,7 @@ pub use ops::{
     SeqSegSpec, TimeEmbed, TimeEmbedOrder,
 };
 pub use pending::{Pending, PendingCompleter, PendingFuture};
-pub use facade::{PREPARED_STATE_RESOURCE_KEY, Request, Reusable};
+pub use facade::{ElasticSampleOutcome, PREPARED_STATE_RESOURCE_KEY, Request, Reusable};
 pub use pipeline::compile_plan_for;
 pub use pipeline::{
     CfgMode, ComputeHost, ComputeOutcome, DenoiseIntegrator, DenoiseSchedule, DiffusionOutcome,

@@ -46,7 +46,8 @@ pub use author::{
     Buckets, Cache, CancelToken, Causal, Chat, CheckpointMount, CheckpointWeightStore, Child,
     ChildByteGrant, ChildDispatcher, ChildWaitPermit, Children, CompiledForward, ComputeHost,
     ContractBuilder, ContractWeight, DeltaNet, DetokenizeOpts, DiffusionRunConfig, Draft, DraftFn,
-    DraftMode, DraftPolicy, ExecReceipt, FfnAct, FitMismatch, FitReport, ForwardFn, GateMode,
+    DraftMode, DraftPolicy, ElasticSampleOutcome, ExecReceipt, FfnAct, FitMismatch, FitReport,
+    ForwardFn, GateMode,
     GenerateOptions, Generated, Generating, Grammar, Grid, Guidance, Guided, HostTensor, Index,
     Interval, Kv, KvRows, KvView, LlmRuntimeStats, Lm, LmOut, LocalComputeHost, Media,
     MediaAttention, MediaFn, MediaInfo, MediaKind, MediaLayout, MediaLayoutFn, MediaModel,
@@ -109,6 +110,7 @@ pub use crate::shape::Layout;
 pub use crate::manifest::{SideFileTable, TensorNeedSet, WeightManifest};
 pub use crate::weights::{PinnedModule, StreamedBlocks, WeightLoader};
 pub use crate::yield_gate::{
+    ElasticStepState, ElasticTensorBlob, PendingElasticReconfig, ReconfigPlan, StepReconfigOutcome,
     StepYieldGangGuard, StepYieldGate, StepYieldLoopGuard, StepYieldStats, YieldHandle,
     YieldWaitOutcome,
 };

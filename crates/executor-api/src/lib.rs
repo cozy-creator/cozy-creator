@@ -717,6 +717,7 @@ pub struct ReconfigGang {
     pub new_rank: u32, pub new_world_size: u32,
     #[serde(skip_serializing_if = "Option::is_none")] pub target_comm_id: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")] pub target_comm_gen: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub step_idx: Option<u64>,
     #[serde(skip_serializing_if = "is_false")] pub detach: bool,
 }
 
@@ -2303,9 +2304,9 @@ mod tests {
         let cancel_stage = Command::CancelExpandStage(CancelExpandStage { stamp, request_id: "r-42".into(), reason: "job_canceled".into() });
         assert!(cancel_stage.name() == "cancel_expand_stage" && Command::NAMES.contains(&"cancel_expand_stage"));
         assert!(matches!(Command::decode(&serde_json::to_vec(&cancel_stage).unwrap()).unwrap(), Command::CancelExpandStage(c) if c.stamp == stamp && c.reason == "job_canceled"));
-        let reconfig = Command::ReconfigGang(ReconfigGang { stamp, request_id: "r-42".into(), target_gpus: gang.clone(), new_rank: 1, new_world_size: 2, target_comm_id: Some(91), target_comm_gen: Some(7), detach: false });
+        let reconfig = Command::ReconfigGang(ReconfigGang { stamp, request_id: "r-42".into(), target_gpus: gang.clone(), new_rank: 1, new_world_size: 2, target_comm_id: Some(91), target_comm_gen: Some(7), step_idx: Some(5), detach: false });
         assert!(reconfig.name() == "reconfig_gang" && Command::NAMES.contains(&"reconfig_gang"));
-        assert!(matches!(Command::decode(&serde_json::to_vec(&reconfig).unwrap()).unwrap(), Command::ReconfigGang(r) if r.stamp == stamp && r.new_rank == 1 && r.new_world_size == 2 && !r.detach));
+        assert!(matches!(Command::decode(&serde_json::to_vec(&reconfig).unwrap()).unwrap(), Command::ReconfigGang(r) if r.stamp == stamp && r.new_rank == 1 && r.new_world_size == 2 && r.step_idx == Some(5) && !r.detach));
         for (ev, ready, ws) in [(Event::ExpandRankStaged, Some(true), None), (Event::GangReconfigStopped, None, None), (Event::GangReconfigResumed, None, Some(2)), (Event::GangReconfigRejected, None, None)] {
             let f = Frame { event: Some(ev), stamp: Some(stamp), expand_ready: ready, new_world_size: ws, step_idx: Some(5), collectives_drained: true, ..Frame::default() };
             let dec: Frame = serde_json::from_slice(&serde_json::to_vec(&f).unwrap()).unwrap();

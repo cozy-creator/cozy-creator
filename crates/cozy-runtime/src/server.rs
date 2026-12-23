@@ -3024,12 +3024,19 @@ impl ExecutorSession {
             Command::AttachSharedWeightSlab(cmd) => Ok(Some(self.on_attach_shared_weight_slab(cmd))),
             Command::DetachSharedWeightSlab(cmd) => Ok(Some(self.on_detach_shared_weight_slab(cmd))),
             Command::StageExpandRank(cmd) => {
-                write_frame(&mut *writer, &Frame { event: Some(Event::ExpandRankStaged), request_id: cmd.request_id, stamp: Some(cmd.stamp), expand_ready: Some(false), detail: "elastic_gang_not_yet_wired".into(), ..Frame::default() })?;
+                let buf = Arc::new(BufferedFrameSink::default());
+                self.yield_registry.stage_expand_rank(cmd, Arc::clone(&self.worker_state), Some(buf.clone()));
+                buf.flush_to(writer)?;
                 Ok(None)
             }
-            Command::CancelExpandStage(_) => Ok(None),
+            Command::CancelExpandStage(cmd) => {
+                self.yield_registry.cancel_expand_stage(cmd, &self.worker_state);
+                Ok(None)
+            }
             Command::ReconfigGang(cmd) => {
-                if !cmd.detach { write_frame(&mut *writer, &Frame { event: Some(Event::GangReconfigRejected), request_id: cmd.request_id, stamp: Some(cmd.stamp), detail: "elastic_gang_not_yet_wired".into(), ..Frame::default() })?; }
+                let buf = Arc::new(BufferedFrameSink::default());
+                self.yield_registry.reconfig_gang(cmd, Arc::clone(&self.worker_state), Some(buf.clone()));
+                buf.flush_to(writer)?;
                 Ok(None)
             }
         }
@@ -10222,9 +10229,20 @@ impl BufferedFrameSink {
 #[derive(Clone)]
 struct ActiveYieldEntry {
     gate: Arc<strassen::yield_gate::StepYieldGate>,
-    active_comm_key: u64,
+    active_comm_key: Arc<AtomicU64>,
     warm_runner: Option<Arc<ConstructionWarmCache>>,
     local_device: i32,
+}
+
+#[derive(Clone)]
+struct StagedExpandEntry {
+    stamp: executor_api::GangControlStamp,
+    #[allow(dead_code)]
+    target_gpus: Vec<executor_api::PhysicalGpuId>,
+    #[allow(dead_code)]
+    target_comm_id: Option<u64>,
+    #[allow(dead_code)]
+    target_comm_gen: Option<u64>,
 }
 
 fn drain_rank_streams_for_suspend(
@@ -10255,6 +10273,7 @@ fn drain_rank_streams_for_suspend(
 #[derive(Default)]
 pub(crate) struct ActiveYieldRegistry {
     entries: Mutex<BTreeMap<String, ActiveYieldEntry>>,
+    staged_expands: Mutex<BTreeMap<String, StagedExpandEntry>>,
 }
 
 thread_local! {
@@ -10286,7 +10305,12 @@ impl ActiveYieldRegistry {
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         map.insert(
             request_id.to_owned(),
-            ActiveYieldEntry { gate: Arc::clone(&gate), active_comm_key, warm_runner, local_device },
+            ActiveYieldEntry {
+                gate: Arc::clone(&gate),
+                active_comm_key: Arc::new(AtomicU64::new(active_comm_key)),
+                warm_runner,
+                local_device,
+            },
         );
         gate
     }
@@ -10350,39 +10374,213 @@ impl ActiveYieldRegistry {
         Self::emit_frame(Some(sink), &build_residency_report_frame(ws, local_device, models, quiescent));
     }
 
-    /// Step 1/2 (`cl-1445`): stop this rank at its next step boundary, drain active CUDA/NCCL
-    /// streams so `collectives_drained: true` is truthful, and emit `GangStepStopped` or `AckNotYieldable`.
+    fn emit_reconfig_rejected(sink: &Arc<dyn FrameSink>, request_id: String, stamp: executor_api::GangControlStamp, reason: impl Into<String>, ws: &WorkerState) {
+        Self::emit_frame(Some(sink), &Frame {
+            event: Some(Event::GangReconfigRejected), request_id, stamp: Some(stamp),
+            detail: reason.into(), hello: Self::worker_hello(ws), ..Frame::default()
+        });
+    }
+
+    /// Step 1/2 (`cl-1445`, `cr-468`): stop this rank at its next step boundary, drain active
+    /// CUDA/NCCL streams so `collectives_drained: true` is truthful, and emit `GangStepStopped`
+    /// (or `GangReconfigStopped` for elastic fences) / refusal.
     pub(crate) fn suspend_gang(&self, cmd: executor_api::SuspendGang, ws: Arc<WorkerState>, sink: Option<Arc<dyn FrameSink>>) {
         let Some(sink) = sink else { return };
+        let is_elastic = cmd.reason.starts_with("elastic_");
         if cmd.stamp.worker_incarnation > 0 && cmd.stamp.worker_incarnation != ws.worker_incarnation() {
-            Self::emit_not_yieldable(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, "stale_worker_incarnation", 0, &ws);
+            if is_elastic { Self::emit_reconfig_rejected(&sink, cmd.request_id, cmd.stamp, "stale_worker_incarnation", &ws); }
+            else { Self::emit_not_yieldable(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, "stale_worker_incarnation", 0, &ws); }
             return;
         }
         let Some(entry) = self.entry_for(&cmd.request_id) else {
-            Self::emit_not_yieldable(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, "no_active_yield_gate", 0, &ws);
+            if is_elastic { Self::emit_reconfig_rejected(&sink, cmd.request_id, cmd.stamp, "no_active_yield_gate", &ws); }
+            else { Self::emit_not_yieldable(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, "no_active_yield_gate", 0, &ws); }
             return;
         };
-        let (s2, ws2, req2, st2, gpu2) = (Arc::clone(&sink), Arc::clone(&ws), cmd.request_id.clone(), cmd.stamp.clone(), cmd.lending_gpu.clone());
+        let (s2, ws2, req2, st2, gpu2) = (Arc::clone(&sink), Arc::clone(&ws), cmd.request_id.clone(), cmd.stamp, cmd.lending_gpu.clone());
         if let Err(err) = std::thread::Builder::new().name("cozy-suspend-gang".into()).spawn(move || {
             match entry.gate.request_cross_process_suspend(cmd.stamp.pause_epoch, cmd.is_lender) {
                 strassen::yield_gate::CrossProcessStopOutcome::Stopped { step_idx } => {
-                    if let Err(reason) = drain_rank_streams_for_suspend(&ws, entry.active_comm_key, entry.warm_runner.as_ref()) {
+                    let comm_key = entry.active_comm_key.load(Ordering::Acquire);
+                    if let Err(reason) = drain_rank_streams_for_suspend(&ws, comm_key, entry.warm_runner.as_ref()) {
                         entry.gate.cancel();
-                        Self::emit_not_yieldable(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, reason, 0, &ws);
+                        if is_elastic { Self::emit_reconfig_rejected(&sink, cmd.request_id, cmd.stamp, reason, &ws); }
+                        else { Self::emit_not_yieldable(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, reason, 0, &ws); }
                         return;
                     }
+                    let event = if is_elastic { Event::GangReconfigStopped } else { Event::GangStepStopped };
                     Self::emit_frame(Some(&sink), &Frame {
-                        event: Some(Event::GangStepStopped), request_id: cmd.request_id, stamp: Some(cmd.stamp),
-                        lending_gpu: Some(cmd.lending_gpu), step_idx: Some(step_idx as u64), collectives_drained: true,
+                        event: Some(event), request_id: cmd.request_id, stamp: Some(cmd.stamp),
+                        lending_gpu: (!is_elastic).then_some(cmd.lending_gpu),
+                        step_idx: Some(step_idx as u64), collectives_drained: true,
                         hello: Self::worker_hello(&ws), ..Frame::default()
                     });
                 }
-                strassen::yield_gate::CrossProcessStopOutcome::NotYieldable { reason, eta_ms } =>
-                    Self::emit_not_yieldable(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, reason, eta_ms, &ws),
-                strassen::yield_gate::CrossProcessStopOutcome::Completed | strassen::yield_gate::CrossProcessStopOutcome::Cancelled =>
-                    Self::emit_not_yieldable(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, "completed_or_cancelled", 0, &ws),
+                strassen::yield_gate::CrossProcessStopOutcome::NotYieldable { reason, eta_ms } => {
+                    if is_elastic { Self::emit_reconfig_rejected(&sink, cmd.request_id, cmd.stamp, reason, &ws); }
+                    else { Self::emit_not_yieldable(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, reason, eta_ms, &ws); }
+                }
+                strassen::yield_gate::CrossProcessStopOutcome::Completed | strassen::yield_gate::CrossProcessStopOutcome::Cancelled => {
+                    if is_elastic { Self::emit_reconfig_rejected(&sink, cmd.request_id, cmd.stamp, "completed_or_cancelled", &ws); }
+                    else { Self::emit_not_yieldable(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, "completed_or_cancelled", 0, &ws); }
+                }
             }
-        }) { Self::emit_not_yieldable(&s2, req2, st2, gpu2, format!("spawn_failed: {err}"), 1_000, &ws2); }
+        }) {
+            if is_elastic { Self::emit_reconfig_rejected(&s2, req2, st2, format!("spawn_failed: {err}"), &ws2); }
+            else { Self::emit_not_yieldable(&s2, req2, st2, gpu2, format!("spawn_failed: {err}"), 1_000, &ws2); }
+        }
+    }
+
+    /// Elastic mid-run expand pre-stage (`cr-468`): validates incarnation & device health,
+    /// applies scheduler host-RAM credit (reusing attached shared weight slabs & `HostWeightSlabPool`),
+    /// checks target comm health if already initialized, and records staged state before replying
+    /// `Event::ExpandRankStaged`.
+    pub(crate) fn stage_expand_rank(
+        &self,
+        cmd: executor_api::StageExpandRank,
+        ws: Arc<WorkerState>,
+        sink: Option<Arc<dyn FrameSink>>,
+    ) {
+        let Some(sink) = sink else { return };
+        let emit = |ready: bool, detail: &str| {
+            Self::emit_frame(Some(&sink), &Frame {
+                event: Some(Event::ExpandRankStaged), request_id: cmd.request_id.clone(),
+                stamp: Some(cmd.stamp), expand_ready: Some(ready), detail: detail.to_owned(),
+                hello: Self::worker_hello(&ws), ..Frame::default()
+            });
+        };
+        if cmd.stamp.worker_incarnation > 0 && cmd.stamp.worker_incarnation != ws.worker_incarnation() {
+            emit(false, "stale_worker_incarnation");
+            return;
+        }
+        if ws.is_cuda_poisoned() {
+            emit(false, "cuda_context_poisoned");
+            return;
+        }
+        if let Some(credit) = cmd.host_ram_credit_bytes {
+            ws.set_host_ram_credit_bytes(credit);
+        }
+        if let Some(cid) = cmd.target_comm_id.or(cmd.target_comm_gen).filter(|&id| id != 0)
+            && ws.has_nccl_comm(cid)
+            && ws.process_group_for(cid).is_none()
+        {
+            emit(false, "target_nccl_comm_poisoned");
+            return;
+        }
+        let mut map = self.staged_expands.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = map.get(&cmd.request_id)
+            && prev.stamp.job_id == cmd.stamp.job_id
+            && prev.stamp.attempt_id == cmd.stamp.attempt_id
+            && cmd.stamp.pause_epoch < prev.stamp.pause_epoch
+        {
+            emit(false, "stale_reconfig_epoch");
+            return;
+        }
+        map.insert(cmd.request_id.clone(), StagedExpandEntry {
+            stamp: cmd.stamp,
+            target_gpus: cmd.target_gpus,
+            target_comm_id: cmd.target_comm_id,
+            target_comm_gen: cmd.target_comm_gen,
+        });
+        drop(map);
+        emit(true, "");
+    }
+
+    /// Abort an in-flight elastic expand pre-stage without unloading warm session weights (`cr-468`).
+    pub(crate) fn cancel_expand_stage(&self, cmd: executor_api::CancelExpandStage, ws: &WorkerState) {
+        if cmd.stamp.worker_incarnation > 0 && cmd.stamp.worker_incarnation != ws.worker_incarnation() {
+            return;
+        }
+        let mut map = self.staged_expands.lock().unwrap_or_else(|e| e.into_inner());
+        if map.get(&cmd.request_id).is_some_and(|e| {
+            e.stamp.job_id == cmd.stamp.job_id && e.stamp.pause_epoch <= cmd.stamp.pause_epoch
+        }) {
+            map.remove(&cmd.request_id);
+        }
+    }
+
+    /// Apply a fenced step-boundary elastic gang reconfiguration (`cr-468`): validates incarnation,
+    /// epoch, and target communicator; commits `ReconfigPlan` to the paused `StepYieldGate` (or
+    /// completes a pre-staged joining rank); preserves warm weights on detach; and emits
+    /// `Event::GangReconfigResumed` after handoff (or `GangReconfigRejected` on stale/invalid state).
+    pub(crate) fn reconfig_gang(
+        &self,
+        cmd: executor_api::ReconfigGang,
+        ws: Arc<WorkerState>,
+        sink: Option<Arc<dyn FrameSink>>,
+    ) {
+        let Some(sink) = sink else { return };
+        if cmd.stamp.worker_incarnation > 0 && cmd.stamp.worker_incarnation != ws.worker_incarnation() {
+            if !cmd.detach { Self::emit_reconfig_rejected(&sink, cmd.request_id, cmd.stamp, "stale_worker_incarnation", &ws); }
+            return;
+        }
+        let target_comm_key = cmd.target_comm_id.or(cmd.target_comm_gen).unwrap_or(0);
+        let new_pg = if !cmd.detach && cmd.new_world_size > 1 {
+            let Some(pg) = ws.process_group_for(target_comm_key) else {
+                Self::emit_reconfig_rejected(&sink, cmd.request_id, cmd.stamp, "target_nccl_comm_missing", &ws);
+                return;
+            };
+            if pg.world_size() != cmd.new_world_size as usize || pg.rank() != cmd.new_rank as usize {
+                Self::emit_reconfig_rejected(&sink, cmd.request_id, cmd.stamp, "target_nccl_comm_rank_mismatch", &ws);
+                return;
+            }
+            Some(pg)
+        } else {
+            None
+        };
+        let plan = strassen::yield_gate::ReconfigPlan {
+            reconfig_epoch: cmd.stamp.pause_epoch,
+            new_rank: cmd.new_rank as usize,
+            new_world_size: cmd.new_world_size as usize,
+            target_comm_id: cmd.target_comm_id,
+            target_comm_gen: cmd.target_comm_gen,
+            detach: cmd.detach,
+        };
+        if let Some(entry) = self.entry_for(&cmd.request_id) {
+            if !entry.gate.commit_cross_process_reconfig(plan.clone(), new_pg) {
+                if !cmd.detach { Self::emit_reconfig_rejected(&sink, cmd.request_id, cmd.stamp, "stale_reconfig_epoch", &ws); }
+                return;
+            }
+            let next_comm_key = if cmd.detach || cmd.new_world_size <= 1 { 0 } else { target_comm_key };
+            entry.active_comm_key.store(next_comm_key, Ordering::Release);
+            if cmd.detach {
+                return;
+            }
+            let (s2, ws2, req2, st2) = (Arc::clone(&sink), Arc::clone(&ws), cmd.request_id.clone(), cmd.stamp);
+            if let Err(err) = std::thread::Builder::new().name("cozy-reconfig-ack".into()).spawn(move || {
+                match entry.gate.wait_cross_process_reconfig_resumed(cmd.stamp.pause_epoch) {
+                    Some((step_idx, new_ws)) => Self::emit_frame(Some(&sink), &Frame {
+                        event: Some(Event::GangReconfigResumed), request_id: cmd.request_id,
+                        stamp: Some(cmd.stamp), step_idx: Some(step_idx as u64),
+                        new_world_size: Some(new_ws as u32), hello: Self::worker_hello(&ws),
+                        ..Frame::default()
+                    }),
+                    None => Self::emit_reconfig_rejected(&sink, cmd.request_id, cmd.stamp, "cancelled_during_reconfig", &ws),
+                }
+            }) {
+                Self::emit_reconfig_rejected(&s2, req2, st2, format!("spawn_failed: {err}"), &ws2);
+            }
+            return;
+        }
+        // Joining rank path: pre-staged via `StageExpandRank` with matching `GangControlStamp`.
+        let staged = {
+            let mut map = self.staged_expands.lock().unwrap_or_else(|e| e.into_inner());
+            if map.get(&cmd.request_id).is_some_and(|e| e.stamp == cmd.stamp) {
+                map.remove(&cmd.request_id)
+            } else {
+                None
+            }
+        };
+        if staged.is_some() && !cmd.detach {
+            Self::emit_frame(Some(&sink), &Frame {
+                event: Some(Event::GangReconfigResumed), request_id: cmd.request_id,
+                stamp: Some(cmd.stamp), step_idx: cmd.step_idx.or(Some(0)),
+                new_world_size: Some(cmd.new_world_size), hello: Self::worker_hello(&ws),
+                ..Frame::default()
+            });
+        } else if !cmd.detach {
+            Self::emit_reconfig_rejected(&sink, cmd.request_id, cmd.stamp, "no_active_or_staged_reconfig", &ws);
+        }
     }
 
     /// Step 3 (`cl-1445`): unmap lender VMM weights and emit `AckYielded` + fresh `ResidencyReport`
@@ -10677,6 +10875,23 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                             }
                             Ok(Command::ResumeGang(cmd)) => {
                                 yield_reg.resume_gang(
+                                    cmd,
+                                    Arc::clone(&reader_worker_state),
+                                    yield_sink.clone(),
+                                );
+                            }
+                            Ok(Command::StageExpandRank(cmd)) => {
+                                yield_reg.stage_expand_rank(
+                                    cmd,
+                                    Arc::clone(&reader_worker_state),
+                                    yield_sink.clone(),
+                                );
+                            }
+                            Ok(Command::CancelExpandStage(cmd)) => {
+                                yield_reg.cancel_expand_stage(cmd, &reader_worker_state);
+                            }
+                            Ok(Command::ReconfigGang(cmd)) => {
+                                yield_reg.reconfig_gang(
                                     cmd,
                                     Arc::clone(&reader_worker_state),
                                     yield_sink.clone(),
@@ -17404,6 +17619,105 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         reg.resume_gang(executor_api::ResumeGang { request_id: "req-ok".into(), stamp: st(3), step_idx: 2 }, Arc::clone(&ws), Some(Arc::clone(&sink)));
         assert_eq!(rx.recv().unwrap().event, Some(Event::GangResumed));
         w.join().unwrap(); reg.unregister("req-ok");
+    }
+
+    #[test]
+    fn worker_elastic_gang_stage_expand_contract_detach_and_epoch_fencing() {
+        struct ChannelSink(mpsc::Sender<Frame>);
+        impl FrameSink for ChannelSink {
+            fn send_frame(&self, v: &Value) -> io::Result<()> {
+                let _ = self.0.send(serde_json::from_value(v.clone()).unwrap());
+                Ok(())
+            }
+        }
+        let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
+        let (tx, rx) = mpsc::channel();
+        let sink: Arc<dyn FrameSink> = Arc::new(ChannelSink(tx));
+        let (reg, ws) = (ActiveYieldRegistry::default(), WorkerState::new(&[0]));
+        let gpu0 = ws.gpu_uuid();
+        let gpu1 = executor_api::PhysicalGpuId::new("GPU-join-1");
+        let inc = ws.worker_incarnation();
+        let st = |ep: u64, winc: u64| executor_api::GangControlStamp {
+            job_id: executor_api::JobId(9), attempt_id: executor_api::AttemptId(1),
+            worker_incarnation: winc, group_generation: 0, pause_epoch: ep,
+        };
+
+        // 1. Stale incarnation rejected on StageExpandRank; valid StageExpandRank applies credit
+        //    and emits `ExpandRankStaged { expand_ready: Some(true) }`, then CancelExpandStage clears cleanly.
+        reg.stage_expand_rank(executor_api::StageExpandRank {
+            stamp: st(1, inc + 7), request_id: "r-join".into(), target_gpus: vec![gpu0.clone(), gpu1.clone()],
+            target_comm_id: Some(88), target_comm_gen: Some(3), vram_budget_bytes: Some(16 << 30), host_ram_credit_bytes: Some(4 << 30),
+        }, Arc::clone(&ws), Some(Arc::clone(&sink)));
+        let bad = rx.recv().unwrap();
+        assert_eq!((bad.event, bad.expand_ready, bad.detail.as_str()), (Some(Event::ExpandRankStaged), Some(false), "stale_worker_incarnation"));
+
+        reg.stage_expand_rank(executor_api::StageExpandRank {
+            stamp: st(1, inc), request_id: "r-join".into(), target_gpus: vec![gpu0.clone(), gpu1.clone()],
+            target_comm_id: Some(88), target_comm_gen: Some(3), vram_budget_bytes: Some(16 << 30), host_ram_credit_bytes: Some(4 << 30),
+        }, Arc::clone(&ws), Some(Arc::clone(&sink)));
+        let ok = rx.recv().unwrap();
+        assert_eq!((ok.event, ok.expand_ready), (Some(Event::ExpandRankStaged), Some(true)));
+        assert_eq!(ws.host_ram_credit_bytes(), Some(4 << 30));
+        reg.cancel_expand_stage(executor_api::CancelExpandStage { stamp: st(1, inc), request_id: "r-join".into(), reason: "canceled".into() }, &ws);
+
+        // 2. Active rank 0: elastic SuspendGang -> GangReconfigStopped -> stale epoch rejected ->
+        //    valid ReconfigGang(1->2) swaps comm -> GangReconfigResumed(step=2, new_world_size=2).
+        ws.nccl_comm_table().insert_stub_for_test(88, 3, vec![gpu0.clone(), gpu1.clone()], 0, 2, vec![0, 1], 0);
+        let gate = reg.register("r-active", 0, None, 0);
+        let wg = Arc::clone(&gate);
+        let w = std::thread::spawn(move || {
+            let _lg = wg.enter_loop();
+            while !wg.is_yield_requested() { std::thread::yield_now(); }
+            let (_, pending) = wg.maybe_yield_or_reconfig_at_step_boundary_with(2, None, &mut (), |_| Ok(0), |_| Ok(())).unwrap();
+            let p = pending.expect("reconfig delivered");
+            wg.mark_reconfig_resumed(p.plan.reconfig_epoch, p.step_idx, p.plan.new_world_size);
+            p
+        });
+        reg.suspend_gang(executor_api::SuspendGang {
+            stamp: st(5, inc), request_id: "r-active".into(), lending_gpu: gpu0.clone(),
+            is_lender: false, reason: "elastic_expand:1->2".into(),
+        }, Arc::clone(&ws), Some(Arc::clone(&sink)));
+        let stopped = rx.recv().unwrap();
+        assert_eq!((stopped.event, stopped.step_idx, stopped.collectives_drained), (Some(Event::GangReconfigStopped), Some(2), true));
+
+        // Stale reconfig_epoch rejected loudly!
+        reg.reconfig_gang(executor_api::ReconfigGang {
+            stamp: st(4, inc), request_id: "r-active".into(), target_gpus: vec![gpu0.clone(), gpu1.clone()],
+            new_rank: 0, new_world_size: 2, target_comm_id: Some(88), target_comm_gen: Some(3), step_idx: Some(2), detach: false,
+        }, Arc::clone(&ws), Some(Arc::clone(&sink)));
+        let rej = rx.recv().unwrap();
+        assert_eq!((rej.event, rej.detail.as_str()), (Some(Event::GangReconfigRejected), "stale_reconfig_epoch"));
+
+        reg.reconfig_gang(executor_api::ReconfigGang {
+            stamp: st(5, inc), request_id: "r-active".into(), target_gpus: vec![gpu0.clone(), gpu1.clone()],
+            new_rank: 0, new_world_size: 2, target_comm_id: Some(88), target_comm_gen: Some(3), step_idx: Some(2), detach: false,
+        }, Arc::clone(&ws), Some(Arc::clone(&sink)));
+        let resumed = rx.recv().unwrap();
+        assert_eq!((resumed.event, resumed.step_idx, resumed.new_world_size), (Some(Event::GangReconfigResumed), Some(2), Some(2)));
+        let p = w.join().unwrap();
+        assert_eq!((p.plan.new_rank, p.plan.new_world_size, p.plan.detach), (0, 2, false));
+        reg.unregister("r-active");
+
+        // 3. Follower contract detach (`2->1`, `detach=true`): exits cleanly with zero error/reject!
+        let fgate = reg.register("r-follower", 88, None, 0);
+        let fg = Arc::clone(&fgate);
+        let fw = std::thread::spawn(move || {
+            let _lg = fg.enter_loop();
+            while !fg.is_yield_requested() { std::thread::yield_now(); }
+            fg.maybe_yield_or_reconfig_at_step_boundary_with(3, None, &mut (), |_| Ok(0), |_| Ok(())).unwrap().1.unwrap()
+        });
+        reg.suspend_gang(executor_api::SuspendGang {
+            stamp: st(6, inc), request_id: "r-follower".into(), lending_gpu: gpu0.clone(),
+            is_lender: false, reason: "elastic_contract:2->1".into(),
+        }, Arc::clone(&ws), Some(Arc::clone(&sink)));
+        assert_eq!(rx.recv().unwrap().event, Some(Event::GangReconfigStopped));
+        reg.reconfig_gang(executor_api::ReconfigGang {
+            stamp: st(6, inc), request_id: "r-follower".into(), target_gpus: vec![gpu0],
+            new_rank: 0, new_world_size: 1, target_comm_id: None, target_comm_gen: None, step_idx: Some(3), detach: true,
+        }, Arc::clone(&ws), Some(Arc::clone(&sink)));
+        let dp = fw.join().unwrap();
+        assert!(dp.plan.detach && dp.plan.reconfig_epoch == 6);
+        reg.unregister("r-follower");
     }
 
     pub(super) struct ExecutorTestHooks {
