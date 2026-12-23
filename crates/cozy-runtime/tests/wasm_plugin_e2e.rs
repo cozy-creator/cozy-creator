@@ -595,29 +595,35 @@ fn wasm_ipc_cancel_preempts_infinite_loop_via_epoch() {
 #[test]
 fn resolve_builtin_target_enforces_strict_builtin_allowlist() {
     assert_eq!(
-        resolve_builtin_target("sdxl/generate").unwrap(),
-        ("sdxl".into(), "generate".into())
+        resolve_builtin_target("flux.3-klein/generate").unwrap(),
+        ("flux_3_klein".into(), "generate".into())
     );
     assert_eq!(
-        resolve_builtin_target("_/sdxl/generate").unwrap(),
-        ("sdxl".into(), "generate".into())
+        resolve_builtin_target("_/flux.3-klein/generate").unwrap(),
+        ("flux_3_klein".into(), "generate".into())
     );
     assert_eq!(
-        resolve_builtin_target("sdxl:generate").unwrap(),
-        ("sdxl".into(), "generate".into())
+        resolve_builtin_target("flux-3-klein/generate").unwrap(),
+        ("flux_3_klein".into(), "generate".into())
+    );
+    assert_eq!(
+        resolve_builtin_target("flux_3_klein:generate").unwrap(),
+        ("flux_3_klein".into(), "generate".into())
     );
 
     for bad in [
         "",
         "   ",
         ":generate",
-        "sdxl:",
+        "flux_3_klein:",
+        "sdxl/generate",
+        "sdxl:generate",
         "evil:exec",
         "demo_wasm:run",
         "self:invoke",
         "acme/evil/run",
-        "sdxl/nonexistent_entrypoint",
-        "../sdxl/generate",
+        "flux.3-klein/nonexistent_entrypoint",
+        "../flux.3-klein/generate",
     ] {
         assert!(
             resolve_builtin_target(bad).is_err(),

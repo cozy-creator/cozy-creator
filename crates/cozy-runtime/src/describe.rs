@@ -4,6 +4,7 @@
 //! Starts no device and reads no weights, environment, or network.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 use cozy_plugin_spec::{ModelSpec, OutputKind};
 use serde_json::{Value, json};
@@ -174,10 +175,10 @@ pub(crate) fn verify_spec_matches_operations(
     Ok(verified)
 }
 
-/// A package's `cozy.package/1` interface verified against its registered `#[entrypoint]`
-/// descriptors, stamping the single verified `schema_hash` shared by description, caller
+/// Build a package's `cozy.package/1` interface verified against its registered `#[entrypoint]`
+/// descriptors, stamping the single verified 16-hex `schema_hash` shared by description, caller
 /// `Operation` constants, and runtime dispatch.
-fn entry(spec: &ModelSpec, operations: &OperationRegistry) -> Value {
+pub(crate) fn interface(spec: &ModelSpec, operations: &OperationRegistry) -> Value {
     let verified = verify_spec_matches_operations(spec, operations)
         .unwrap_or_else(|e| panic!("fatal package descriptor divergence: {e}"));
     let mut interface = spec.to_package_manifest_json();
@@ -200,12 +201,46 @@ fn entry(spec: &ModelSpec, operations: &OperationRegistry) -> Value {
             }
         }
     }
+    interface
+}
+
+fn entry(spec: &ModelSpec, operations: &OperationRegistry) -> Value {
+    let interface = interface(spec, operations);
     json!({
         "aliases": spec.aliases,
         "application": spec.application,
         "interface": interface,
         "revision": spec.revision,
         "updated_at": spec.updated_at,
+    })
+}
+
+/// Look up a registered built-in package's verified `schema_hash`-stamped `cozy.package/1`
+/// interface by `module:attribute` application string (`flux_3_klein:app`, `h3:app`, etc.).
+pub(crate) fn interface_for_application(
+    registry: &PluginRegistry,
+    application: &str,
+) -> Option<Value> {
+    let trimmed = application.trim();
+    if !trimmed.contains(':') {
+        return None;
+    }
+    let spec = registry
+        .packages()
+        .into_iter()
+        .find(|spec| spec.application.eq_ignore_ascii_case(trimmed))?;
+    Some(interface(spec, registry.operations()))
+}
+
+/// Cached [`api::registry::Registry`] built once from [`PluginRegistry::default_builtin`]
+/// with every registered `#[entrypoint]`'s verified 16-hex `schema_hash` intact.
+pub(crate) fn default_registry() -> &'static api::registry::Registry {
+    static REGISTRY: OnceLock<api::registry::Registry> = OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        let builtin = PluginRegistry::default_builtin();
+        let doc = document(&builtin);
+        api::registry::Registry::from_describe(&doc, "in-process")
+            .expect("built-in describe document must parse cleanly into api::registry::Registry")
     })
 }
 
