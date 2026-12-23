@@ -408,22 +408,6 @@ impl Scope {
         Ok(path)
     }
 
-    /// The trampoline joins a cgroup before it imports anything; a token needs nothing of it
-    /// (the machine gives the process group).
-    pub fn trampoline_args(&self) -> Vec<String> {
-        match &self.0 {
-            Backend::Cgroup { relative, inode, .. } => vec![
-                "--scope-backend".into(),
-                "cgroup_v2".into(),
-                "--cgroup".into(),
-                relative.clone(),
-                "--cgroup-inode".into(),
-                inode.to_string(),
-            ],
-            Backend::Tree { .. } => vec!["--scope-backend".into(), "inherit".into()],
-        }
-    }
-
     /// Live processes in the scope.
     pub(crate) fn processes(&self) -> crate::Result<usize> {
         match &self.0 {

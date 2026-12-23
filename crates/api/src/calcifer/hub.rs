@@ -984,9 +984,6 @@ pub struct Published {
     pub uploaded_bytes: u64,
     pub hub: String,
     pub warnings: Vec<String>,
-    /// The `uv.lock` it made first, the package having none, for the client to write.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lock: Option<String>,
 }
 
 #[cfg(test)]

@@ -641,7 +641,7 @@ impl Calcifer {
             self.publish(&row.id, self.with_run_store(row.id.as_str(), |store| store.events_after(row.id.as_str(), 0))?);
             self.start_here(row.id.clone(), work);
         }
-        Ok(Submitted { run: self.record(&row)?, replay: !fresh, notes: vec![], preparing: false, lock: None })
+        Ok(Submitted { run: self.record(&row)?, replay: !fresh, notes: vec![], preparing: false })
     }
 
     /// Carries out Calcifer's own run `id` again, as an earlier Calcifer left it (`hub::jobs::resume`).
@@ -1427,7 +1427,6 @@ impl Calcifer {
             replay: !fresh,
             notes: vec![],
             preparing: false,
-            lock: None,
         };
         Ok((submitted, fresh.then(|| row.id.clone())))
     }

@@ -159,13 +159,13 @@ pub(crate) async fn request(api: &Arc<Api>, key: &str, digest: &str, mut ask: Ru
     }.map_err(store)?;
     if let Some((row, _)) = recorded.filter(|(_, recorded)| recorded == digest) {
         let run = calcifer.record(&row).map_err(crate::runs::refused)?;
-        return Ok(Job::Done(Submitted { run, replay: true, notes: vec![], preparing: false, lock: None }));
+        return Ok(Job::Done(Submitted { run, replay: true, notes: vec![], preparing: false }));
     }
     let hub = origin(api, Some(&ask.hub)).map_err(|Refusal(e)| e)?;
     let submitted = match plan(api, key, &hub, &ask).await.map_err(|Refusal(e)| e)? {
         Planned::Cozy(wanted) => {
             let (run, note) = crate::cozy::update(api, &wanted).await?;
-            Ok(Submitted { run, replay: false, notes: vec![note], preparing: true, lock: None })
+            Ok(Submitted { run, replay: false, notes: vec![note], preparing: true })
         }
         Planned::Request(mut request) => { request.project = project.clone(); return Ok(Job::Call(request)) },
         Planned::Run { mut submit, after, mut notes, mirror } => {

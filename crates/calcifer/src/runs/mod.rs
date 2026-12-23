@@ -72,7 +72,7 @@ pub(crate) async fn submit_project(
     if let Some((row,recorded))=recorded {
         if recorded!=digest(&ask) {return Err(Refusal(crate::api::conflict(&key)));}
         return vault::project_reply(&api,Some(&project),async {
-            Ok((StatusCode::OK,Json(Submitted {run:api.calcifer.record(&row)?,replay:true,notes:vec![],preparing:false,lock:None})))
+            Ok((StatusCode::OK,Json(Submitted {run:api.calcifer.record(&row)?,replay:true,notes:vec![],preparing:false})))
         }).await;
     }
     if let Some(named) = ask.project.as_deref() {
@@ -372,7 +372,7 @@ async fn request_with_priority_inner(
         }
         crate::project::vault::require_path(&row.out_dir)?;
         let run = calcifer.record(&row).map_err(refused)?;
-        return Ok(Submitted { run, replay: true, notes: vec![], preparing: false, lock: None });
+        return Ok(Submitted { run, replay: true, notes: vec![], preparing: false });
     }
     // Prepared inputs can name files in the mounted view. Keep the view
     // leased until submission takes them and their history is kept.
@@ -389,14 +389,13 @@ async fn request_with_priority_inner(
     let auto_note = auto_routed.as_ref().map(|(_, note)| note.clone());
     let auto_provenance = auto_routed.map(|(plan, _)| plan.provenance);
     let prepared = prepare(api, key, &ask, For::Run).await?;
-    let lock = None;
     match prepared {
         Prepared::Install(run) => {
             let mut notes: Vec<Note> = updating(api, &run, ask.project.is_some()).await.into_iter().collect();
             if let Some(note) = auto_note {
                 notes.insert(0, note);
             }
-            Ok(Submitted { run, replay: false, notes, preparing: true, lock })
+            Ok(Submitted { run, replay: false, notes, preparing: true })
         }
         // The run waits behind cozy's own update: its client follows it, then asks again (cl-978).
         Prepared::Cozy(run, note) => {
@@ -404,7 +403,7 @@ async fn request_with_priority_inner(
             if let Some(auto) = auto_note {
                 notes.insert(0, auto);
             }
-            Ok(Submitted { run, replay: false, notes, preparing: true, lock })
+            Ok(Submitted { run, replay: false, notes, preparing: true })
         }
         Prepared::Run { mut submit, mut notes, offers } => {
             submit.spec.priority = priority;
@@ -454,7 +453,7 @@ async fn request_with_priority_inner(
                     notes.push(Note { level: NoteLevel::Warning, message: "The run started, but Cozy couldn't add its private inputs to the project's history because the project was closing.".into() });
                 }
             }
-            Ok(Submitted { notes, lock, ..submitted })
+            Ok(Submitted { notes, ..submitted })
         }
     }
 }
@@ -958,7 +957,6 @@ async fn resolve_or_prepare_auto_run(
                     message: "Routing with Qwen4 to choose the best tool…".into(),
                 }],
                 preparing: true,
-                lock: None,
             }));
         }
         api::calcifer::Status::Failed | api::calcifer::Status::Canceled => {

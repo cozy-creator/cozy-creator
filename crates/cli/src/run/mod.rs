@@ -901,8 +901,7 @@ enum SubmittedRun {
 
 /// Submits `ask` under a key minted for it (its seed derives from it) and follows the run unless
 /// `detach` is set. Local code not yet ready on its machine is installed first: that run is
-/// followed, then the same request goes again under the same key. The uv.lock Calcifer made for
-/// local code goes into its `package` folder, as `cargo run` writes Cargo.lock (cl-871).
+/// followed, then the same request goes again under the same key.
 async fn send(
     ctx: &Context,
     mut ask: RunRequest,
