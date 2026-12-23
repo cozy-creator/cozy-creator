@@ -872,7 +872,8 @@ pub fn select_kernel_from_table(
                 let replace = match best {
                     None => true,
                     Some(prev) => {
-                        (candidate.priority, candidate.kernel_id) < (prev.priority, prev.kernel_id)
+                        (effective_priority(candidate, target), candidate.kernel_id)
+                            < (effective_priority(prev, target), prev.kernel_id)
                     }
                 };
                 if replace {
@@ -1063,6 +1064,26 @@ pub fn resolve_workspaces(
         choice.workspace_bytes = Some(query(node, choice)?);
     }
     Ok(())
+}
+
+/// Target-aware priority tie-breaker for [`select_kernel_from_table`].
+///
+/// Hopper (`sm_90`) and datacenter Blackwell (`sm_100`/`sm_103`) execute `cudnn_sdpa_bf16` via
+/// cuDNN 9 WGMMA FlashAttention-3 / `tcgen05` UMMA (~2.3x faster than SM80 `flash_attention_bf16`
+/// on H100 SXM5), matching `minimax-h3` `AttentionTable::Cudnn`. Ampere, Ada, and GeForce Blackwell
+/// (`sm_80`/`sm_86`/`sm_89`/`sm_120`/`sm_121`) retain `flash_attention_bf16` at priority 10.
+#[inline]
+fn effective_priority(row: &KernelRow, target: ExecTarget) -> u16 {
+    if row.kernel_id == "cudnn_sdpa_bf16"
+        && matches!(
+            target,
+            ExecTarget::Sm90 | ExecTarget::Sm100 | ExecTarget::Sm103
+        )
+    {
+        5
+    } else {
+        row.priority
+    }
 }
 
 /// Resolve kernels for every node in `graph` on `target` using [`KERNEL_TABLE`].
@@ -1452,7 +1473,8 @@ mod tests {
             .is_err()
         );
 
-        // A site that merely allows INT8 gets the exact kernel.
+        // A site that merely allows INT8 gets the exact kernel: FA2 on sm_120/sm_89/sm_86, and
+        // cuDNN 9 FlashAttention-3 / UMMA on Hopper/datacenter Blackwell (`sm_90`/`sm_100`/`sm_103`).
         let either = PrecisionReq::exact_dense()
             .with_operand_quant(OperandQuantMask::FULL.union(OperandQuantMask::INT8));
         let g = attention_graph(DType::Bf16, 128, AttentionMask::Dense, either);
@@ -1460,6 +1482,17 @@ mod tests {
             chosen(&g, ExecTarget::Sm120).unwrap().kernel_id,
             "flash_attention_bf16"
         );
+        assert_eq!(
+            chosen(&g, ExecTarget::Sm89).unwrap().kernel_id,
+            "flash_attention_bf16"
+        );
+        for dc_target in [ExecTarget::Sm90, ExecTarget::Sm100, ExecTarget::Sm103] {
+            assert_eq!(
+                chosen(&g, dc_target).unwrap().kernel_id,
+                "cudnn_sdpa_bf16",
+                "expected cuDNN FA3/UMMA preference on {dc_target}"
+            );
+        }
 
         // flash_attention_d128_causal is bf16-only; F16 causal goes to cuDNN; no CUDA kernel reads F32.
         let causal = PrecisionReq::exact_dense().with_sparsity(SparsityMask::CAUSAL);

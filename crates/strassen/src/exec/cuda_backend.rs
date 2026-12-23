@@ -2363,12 +2363,14 @@ impl LiveExecBackend {
             )
         });
         if !self.engine.is_cuda()
-            || has_distributed_ulysses
             || matches!(plan.residency_mode, ResidencyMode::ActivationStriped { .. })
             || has_tile_io
         {
             return execute_plan_inner(graph, plan, self, inputs, output_bindings, build_ordered);
         }
+
+        #[cfg(not(feature = "cuda"))]
+        let _ = (allow_graph_capture, has_distributed_ulysses);
 
         #[cfg(feature = "cuda")]
         {
@@ -2377,6 +2379,24 @@ impl LiveExecBackend {
                 .iter()
                 .any(|op| matches!(op, ScheduleOp::WeightH2D { .. }));
             let all_capture_safe = plan.arena.kernel_choices.iter().all(|c| c.capture_safe);
+
+            // Distributed Ulysses SP (`world_size > 1`): route through per-segment CUDA graphlets
+            // partitioned at NCCL collective boundaries (`graphlets::partition_schedule_into_segments`)
+            // so EVERY inter-attention ComputeRun gets full planner-verified `ScheduleOptPlan`
+            // fusions (Pass B fused Modulate+INT8 quant, Pass E segmented broadcast / gate_residual,
+            // SwiGLU fusion), `verified_plans` caching, and CUDA Graphlet replay (`cr-469`), while
+            // NCCL All-to-All executes cleanly between graphlets on `comm_stream`.
+            if has_distributed_ulysses {
+                let capture_enabled = allow_graph_capture && self.config.enable_cuda_graphs;
+                return self.execute_cuda_streaming_graphlets_with_bindings(
+                    graph,
+                    plan,
+                    inputs,
+                    output_bindings,
+                    build_ordered,
+                    capture_enabled,
+                );
+            }
 
             // Unified CUDA FullResident execution: route FullResident CUDA plans through the
             // exact same fused compute schedule whether CUDA graph capture is enabled or disabled
@@ -2411,6 +2431,7 @@ impl LiveExecBackend {
                     inputs,
                     output_bindings,
                     build_ordered,
+                    true,
                 );
             }
         }
@@ -3279,6 +3300,7 @@ impl LiveExecBackend {
         inputs: &BTreeMap<ValId, ExecInput<'_>>,
         output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
         build_ordered: bool,
+        capture_enabled: bool,
     ) -> Result<BoundExecOutput, ExecError> {
         let t_total = Instant::now();
         let t_verify = Instant::now();
@@ -3318,6 +3340,7 @@ impl LiveExecBackend {
         let cap_before = self.stats.cuda_graphlet_captures;
         let rep_before = self.stats.cuda_graphlet_replays;
         let mut h2d_ms = 0.0_f64;
+        let mut comm_ms = 0.0_f64;
         let mut compute_ms = 0.0_f64;
 
         // Sample Ready baseline BEFORE any input copy so the witness covers inputs -> export (`review-5400-exec` S4).
@@ -3402,7 +3425,9 @@ impl LiveExecBackend {
                         saw_terminal_join = true;
                     }
                     ScheduleOp::ComputeNode { .. } => {
-                        self.run_schedule_compute_range(graph, plan, op_idx, op_idx + 1)?
+                        let t_comm = Instant::now();
+                        self.run_schedule_compute_range(graph, plan, op_idx, op_idx + 1)?;
+                        comm_ms += t_comm.elapsed().as_secs_f64() * 1000.0;
                     }
                     ScheduleOp::TileInputRead { .. } | ScheduleOp::TileOutputWrite { .. } => {
                         return Err(ExecError::Backend {
@@ -3421,7 +3446,15 @@ impl LiveExecBackend {
                 } => {
                     self.cost_tracker.mark_compute_start();
                     let t_cmp = Instant::now();
-                    if !capture_safe || (end_op - start_op) < 2 {
+                    let has_direct_inputs = self
+                        .cuda_state
+                        .as_ref()
+                        .is_some_and(|s| !s.direct_device_input_ptrs.is_empty());
+                    if !capture_enabled
+                        || !capture_safe
+                        || (end_op - start_op) < 2
+                        || has_direct_inputs
+                    {
                         self.run_schedule_compute_range(graph, plan, start_op, end_op)?;
                     } else {
                         self.run_or_capture_graphlet(
@@ -3455,6 +3488,7 @@ impl LiveExecBackend {
             .map_or(0, |(used, total)| total.saturating_sub(used) >> 20);
         tracing::info!(
             mode = ?plan.residency_mode,
+            world_size = self.prepared_ulysses_rank.world_size,
             arena_mib = plan.arena.vmm_window_bytes >> 20,
             peak_mib = plan.peak_total_vram_bytes >> 20,
             free_vram_mib,
@@ -3462,6 +3496,7 @@ impl LiveExecBackend {
             verify_ms = format_args!("{verify_ms:.1}"),
             prepare_ms = format_args!("{prepare_ms:.1}"),
             h2d_ms = format_args!("{h2d_ms:.1}"),
+            comm_ms = format_args!("{comm_ms:.1}"),
             compute_ms = format_args!("{compute_ms:.1}"),
             cap_delta = self.stats.cuda_graphlet_captures.saturating_sub(cap_before),
             rep_delta = self.stats.cuda_graphlet_replays.saturating_sub(rep_before),

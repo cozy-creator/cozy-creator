@@ -311,7 +311,7 @@ mod tests {
             deg_of("minimax-h3"),
             spec_deg(&cozy_model_catalog::models::minimax_h3::SPEC)
         );
-        assert_eq!(deg_of("minimax-h3"), vec![1, 2, 4]);
+        assert_eq!(deg_of("minimax-h3"), vec![1, 2, 4, 7, 8]);
         assert_eq!(
             deg_of("minimax-h3-image"),
             spec_deg(&cozy_model_catalog::models::minimax_h3_image::SPEC)

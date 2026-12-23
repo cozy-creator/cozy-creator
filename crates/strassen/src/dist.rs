@@ -2841,4 +2841,39 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn minimax_h3_56_heads_pipelined_attention_bit_exact_for_1_2_4_7_8_ranks() {
+        let heads = 56usize;
+        let head_dim = 8usize;
+        let seq = 53usize; // prime, not divisible by 2, 4, 7, or 8
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let mut rng = SplitMix64(0x4833_5656_0007_0008);
+        let q: Vec<f32> = (0..(seq * heads * head_dim)).map(|_| rng.next_f32_sym() * 0.5).collect();
+        let k: Vec<f32> = (0..(seq * heads * head_dim)).map(|_| rng.next_f32_sym() * 0.5).collect();
+        let v: Vec<f32> = (0..(seq * heads * head_dim)).map(|_| rng.next_f32_sym() * 0.5).collect();
+        let ref_out = reference_sdpa_f32(&q, &k, &v, seq, heads, head_dim, scale).unwrap();
+
+        for ws in [1usize, 2, 4, 7, 8] {
+            let cross = UlyssesCrossPlan::new(ws, seq, seq, heads, head_dim).unwrap();
+            for r in 0..ws {
+                assert_eq!(cross.head_count(r), heads / ws);
+            }
+            let max_mid = ((heads / ws).saturating_sub(2) / 2).max(1);
+            let pipe = UlyssesPipelinePlan::with_max_group_heads(&cross, max_mid).unwrap();
+            assert_eq!(pipe.is_pipelined(), ws > 1);
+
+            let q_shards = shard_sequence(cross.q_plan(), &q).unwrap();
+            let k_shards = shard_sequence(cross.kv_plan(), &k).unwrap();
+            let v_shards = shard_sequence(cross.kv_plan(), &v).unwrap();
+            let out_shards = ulysses_cross_attention_pipelined_cpu_f32(
+                &cross, &pipe, &q_shards, &k_shards, &v_shards, scale,
+            )
+            .unwrap();
+            let gathered = gather_sequence(cross.q_plan(), &out_shards).unwrap();
+            for (idx, (&a, &b)) in gathered.iter().zip(ref_out.iter()).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "H3 56-head bit mismatch ws={ws} idx={idx}");
+            }
+        }
+    }
 }

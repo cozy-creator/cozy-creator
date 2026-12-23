@@ -9,13 +9,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::exec::graph::{GraphFingerprint, OpGraph, OpKind, SlotId, WeightRef};
+use crate::exec::graph::{GraphFingerprint, OpGraph, OpKind, OpNode, SlotId, WeightRef};
 use crate::exec::planner::{CompiledPlan, ResidencyMode, ScheduleOp};
 #[cfg(any(feature = "cuda", test))]
 use crate::v1::engine::{GraphSlotKey, GraphSlotLease};
 
-/// Default bounded-LRU capacity for [`GraphletCache`] (covers 40–60 block DiTs without eviction).
-pub const DEFAULT_GRAPHLET_CACHE_CAP: usize = 128;
+/// Default bounded-LRU capacity for [`GraphletCache`] (covers 50-block DiTs across dense+sparse
+/// regimes and multi-phase ClipRows transitions without eviction; `DEFAULT_MAX_GRAPH_SLOTS = 1024`).
+pub const DEFAULT_GRAPHLET_CACHE_CAP: usize = 256;
 
 /// Engine [`GraphSlotKey`] namespace reserved for streaming graphlets (distinct from `0xEE01`).
 #[cfg(any(feature = "cuda", test))]
@@ -76,8 +77,26 @@ impl PendingRun {
     }
 }
 
+/// True when `node` executes a distributed Ulysses NCCL collective (`sequence_parallel` attention
+/// or `GatherSequence`) that runs outside local CUDA graphlet capture while surrounding compute
+/// segments capture & replay with full `ScheduleOptPlan` fusions (`cr-469`).
+fn is_distributed_collective_node(graph: &OpGraph, node: Option<&OpNode>) -> bool {
+    if !graph.ulysses_rank.is_distributed() {
+        return false;
+    }
+    node.is_some_and(|n| {
+        (n.sequence_parallel
+            && matches!(
+                n.op,
+                OpKind::Attention(_) | OpKind::MaskedAttention { .. }
+            ))
+            || matches!(n.op, OpKind::GatherSequence { .. })
+    })
+}
+
 /// Partition any [`ScheduleOp`] slice into maximal contiguous [`ScheduleSegment::ComputeRun`]
-/// segments separated by [`ScheduleSegment::SyncOrCopy`] ops.
+/// segments separated by [`ScheduleSegment::SyncOrCopy`] ops (weight H2D/sync barriers and, on
+/// distributed Ulysses graphs, NCCL collective nodes).
 pub fn partition_schedule_slice_into_segments(
     graph: &OpGraph,
     schedule: &[ScheduleOp],
@@ -96,7 +115,9 @@ pub fn partition_schedule_slice_into_segments(
                 ..
             } => {
                 let node = graph.node(*node_id);
-                if matches!(node.map(|n| &n.op), Some(OpKind::WeightH2D { .. })) {
+                if matches!(node.map(|n| &n.op), Some(OpKind::WeightH2D { .. }))
+                    || is_distributed_collective_node(graph, node)
+                {
                     PendingRun::flush(&mut pending, &mut out, &mut next_seg);
                     out.push(ScheduleSegment::SyncOrCopy(idx));
                     continue;
@@ -774,5 +795,118 @@ mod tests {
         let dc = digest_plan_layout(&plan_a, 2);
         assert_ne!(da, db, "changing an activation slice offset must change plan_layout_digest");
         assert_ne!(da, dc, "changing exec_generation must change plan_layout_digest");
+    }
+
+    #[test]
+    fn partition_splits_distributed_ulysses_at_sp_attention_across_2_4_7_8_ranks() {
+        use crate::exec::check::verify_schedule;
+        use crate::exec::graph::{AttentionMask, AttentionParams, GraphBuilder, PrecisionReq};
+        use crate::exec::ulysses::UlyssesRankConfig;
+
+        let heads = 56usize;
+        let hd = 128usize;
+        let global_seq = 131usize; // not divisible by 2, 4, 7, or 8
+
+        for ws in [2usize, 4, 7, 8] {
+            let local_seq = global_seq.div_ceil(ws);
+            let mut gb = GraphBuilder::new();
+            gb.set_ulysses_rank(UlyssesRankConfig::new(ws - 1, ws).unwrap());
+            let d = TensorDesc::contiguous(vec![1, local_seq, heads, hd], DType::Bf16);
+            let (q0, k0, v0) = (gb.input("q0", d.clone()), gb.input("k0", d.clone()), gb.input("v0", d.clone()));
+            let (q1, k1, v1) = (gb.input("q1", d.clone()), gb.input("k1", d.clone()), gb.input("v1", d));
+            let o0 = gb.attention_sequence_parallel_with_global_seq(
+                "sp_attn_0",
+                q0,
+                k0,
+                v0,
+                AttentionParams {
+                    heads,
+                    kv_heads: heads,
+                    head_dim: hd,
+                    mask: AttentionMask::Dense,
+                    scale: None,
+                },
+                global_seq,
+                global_seq,
+                PrecisionReq::exact_dense(),
+                &[],
+                &[],
+            );
+            let mid = gb.silu_mul("mid_op", o0, q1, PrecisionReq::exact_dense());
+            let o1 = gb.attention_sequence_parallel_with_global_seq(
+                "sp_attn_1",
+                mid,
+                k1,
+                v1,
+                AttentionParams {
+                    heads,
+                    kv_heads: heads,
+                    head_dim: hd,
+                    mask: AttentionMask::Dense,
+                    scale: None,
+                },
+                global_seq,
+                global_seq,
+                PrecisionReq::exact_dense(),
+                &[],
+                &[],
+            );
+            let out = gb.silu_mul("tail_op", o1, v0, PrecisionReq::exact_dense());
+            gb.mark_output(out);
+            let g = gb.finish().unwrap();
+
+            let open = HardwareBudget {
+                usable_vram_bytes: 2 << 30,
+                vram_cap_bytes: None,
+                pcie_h2d_gbps: 25.0,
+                steps: 1,
+                block_compute_ms_hint: 1.0,
+            };
+            let plan = compile_plan_ladder(&g, ExecTarget::CpuRef, &open)
+                .unwrap()
+                .primary()
+                .unwrap()
+                .clone();
+            verify_schedule(&g, &plan).unwrap();
+
+            let segs = partition_schedule_into_segments(&g, &plan);
+            let sp_boundaries: Vec<usize> = segs
+                .iter()
+                .filter_map(|s| match *s {
+                    ScheduleSegment::SyncOrCopy(op_i)
+                        if matches!(plan.schedule[op_i], ScheduleOp::ComputeNode { .. }) =>
+                    {
+                        Some(op_i)
+                    }
+                    _ => None,
+                })
+                .collect();
+            let compute_runs: Vec<(usize, usize, bool)> = segs
+                .iter()
+                .filter_map(|s| match *s {
+                    ScheduleSegment::ComputeRun {
+                        start_op,
+                        end_op,
+                        capture_safe,
+                        ..
+                    } => Some((start_op, end_op, capture_safe)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                sp_boundaries.len(),
+                2,
+                "world_size={ws}: both SP attention nodes must become SyncOrCopy boundaries"
+            );
+            assert_eq!(
+                compute_runs.len(),
+                2,
+                "world_size={ws}: mid_add and tail_add must form separate capture-safe ComputeRuns"
+            );
+            assert!(
+                compute_runs.iter().all(|&(_, _, safe)| safe),
+                "world_size={ws}: local ComputeRuns between SP collectives must remain capture-safe"
+            );
+        }
     }
 }
