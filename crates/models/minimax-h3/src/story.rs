@@ -71,13 +71,20 @@ pub enum StoryReferenceKind {
     AnchorVideo,
     /// Soft set/layout picture (`attribute_transfer`, read at 512 px).
     WorldState,
+    /// Base image marked as an edit target (`role == "edit"`, `<edit:...>`); preserves scene,
+    /// background, framing, and lighting via `partially_preserved` while applying requested edits.
+    EditImage,
 }
 
 impl StoryReferenceKind {
     #[inline]
     pub const fn ref_kind(self) -> RefKind {
         match self {
-            Self::Character | Self::Prop | Self::Background | Self::WorldState => RefKind::Image,
+            Self::Character
+            | Self::Prop
+            | Self::Background
+            | Self::WorldState
+            | Self::EditImage => RefKind::Image,
             Self::Audio => RefKind::Audio,
             Self::Video | Self::AnchorVideo => RefKind::Video,
         }
@@ -86,7 +93,11 @@ impl StoryReferenceKind {
     #[inline]
     pub const fn slot_kind(self) -> &'static str {
         match self {
-            Self::Character | Self::Prop | Self::Background | Self::WorldState => "picture",
+            Self::Character
+            | Self::Prop
+            | Self::Background
+            | Self::WorldState
+            | Self::EditImage => "picture",
             Self::Audio => "audio",
             Self::Video | Self::AnchorVideo => "video",
         }
@@ -102,6 +113,7 @@ impl StoryReferenceKind {
             Self::Video => "video",
             Self::AnchorVideo => "anchor_video",
             Self::WorldState => "world_state",
+            Self::EditImage => "edit_image",
         }
     }
 
@@ -575,6 +587,16 @@ pub fn segment_call(
                     r.name
                 ));
             }
+        } else if r.kind == StoryReferenceKind::EditImage {
+            definitions.push(format!("<{}> is the base image to edit shown in {slot}.", r.name));
+            if !retained.contains(&(r.name.clone(), "picture")) {
+                retention.push(format!(
+                    "<{}>: partially_preserved - preserve the scene, background, framing, and \
+                     lighting from {slot} while applying the requested edits and subject \
+                     replacements.",
+                    r.name
+                ));
+            }
         } else {
             let moves: Vec<String> = clips
                 .iter()
@@ -606,7 +628,7 @@ pub fn segment_call(
 
         if !retained.contains(&(r.name.clone(), r.kind.slot_kind()))
             && r.kind.ref_kind() == RefKind::Image
-            && r.kind != StoryReferenceKind::WorldState
+            && !matches!(r.kind, StoryReferenceKind::WorldState | StoryReferenceKind::EditImage)
         {
             retention.push(format!("<{}>: {KEEP_LOOK_RETENTION}", r.name));
         }
@@ -1242,3 +1264,99 @@ fn starts_with_base_audio_header(text: &str) -> bool {
         .is_some_and(|p| matches!(p.canonical, "overall_soundscape" | "non_diegetic_music"))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edit_image_emits_base_image_definition_and_partially_preserved_retention() {
+        let refs = vec![
+            StoryReference::new("Scene", StoryReferenceKind::EditImage),
+            StoryReference::new("Woman1", StoryReferenceKind::Character),
+            StoryReference::new("Person2", StoryReferenceKind::Character),
+        ];
+        let call = segment_call(
+            "Replace the two people in <Scene> with <Woman1> and <Person2> chatting over coffee.",
+            &refs,
+            &SegmentCallOptions::default(),
+        );
+        assert!(call.warnings.is_empty(), "warnings: {:?}", call.warnings);
+        assert_eq!(call.references.len(), 3);
+        assert_eq!(call.references[0].kind, StoryReferenceKind::EditImage);
+
+        let p = &call.prompt;
+        assert!(p.contains("<Scene> is the base image to edit shown in <Picture 1>."));
+        assert!(!p.contains("<Scene> is the character"));
+        assert!(p.contains("<Woman1> is the character shown in <Picture 2>."));
+        assert!(p.contains("<Person2> is the character shown in <Picture 3>."));
+        assert!(p.contains("[reference generation]"));
+        assert!(!p.contains("[video editing"));
+        assert!(p.contains(
+            "<Scene>: partially_preserved - preserve the scene, background, framing, and lighting \
+             from <Picture 1> while applying the requested edits and subject replacements."
+        ));
+        assert!(!p.contains("<Scene>: fully_preserved"));
+        assert!(p.contains(&format!("<Woman1>: {KEEP_LOOK_RETENTION}")));
+        assert!(p.contains(&format!("<Person2>: {KEEP_LOOK_RETENTION}")));
+    }
+
+    #[test]
+    fn edit_image_respects_author_supplied_subject_definition_and_retention_verbatim() {
+        let refs = vec![
+            StoryReference::new("Scene", StoryReferenceKind::EditImage),
+            StoryReference::new("Woman1", StoryReferenceKind::Character),
+        ];
+        let authored = "\
+subject_definitions:
+<Scene> is the rainy neon street in <Picture 1>.
+
+summary:
+[reference generation] Replace the pedestrian in <Scene> with <Woman1>.
+
+retention_analysis:
+<Scene>: attribute_transfer - keep only the wet pavement and neon glow from <Picture 1>.
+
+detailed_description:
+[Shot 1] <Woman1> walks through <Scene> under steady rain.";
+        let call = segment_call(authored, &refs, &SegmentCallOptions::default());
+        assert!(call.warnings.is_empty(), "warnings: {:?}", call.warnings);
+        assert!(call.prompt.contains("<Scene> is the rainy neon street in <Picture 1>."));
+        assert!(!call.prompt.contains("base image to edit"));
+        assert!(call.prompt.contains(
+            "<Scene>: attribute_transfer - keep only the wet pavement and neon glow from <Picture 1>."
+        ));
+        assert!(!call.prompt.contains("partially_preserved"));
+        assert!(!call.prompt.contains("<Scene>: fully_preserved"));
+        assert!(call.prompt.contains("<Woman1> is the character shown in <Picture 2>."));
+        assert!(call.prompt.contains(&format!("<Woman1>: {KEEP_LOOK_RETENTION}")));
+
+        let by_picture_slot = "\
+retention_analysis:
+<Picture 1>: weak_reference - borrow only the dusk framing.
+
+detailed_description:
+[Shot 1] <Woman1> stands in <Scene>.";
+        let slot_call = segment_call(by_picture_slot, &refs, &SegmentCallOptions::default());
+        assert!(slot_call.warnings.is_empty(), "warnings: {:?}", slot_call.warnings);
+        assert!(slot_call.prompt.contains("<Picture 1>: weak_reference - borrow only the dusk framing."));
+        assert!(!slot_call.prompt.contains("partially_preserved"));
+        assert!(!slot_call.prompt.contains("<Scene>: fully_preserved"));
+        assert!(slot_call.prompt.contains(&format!("<Woman1>: {KEEP_LOOK_RETENTION}")));
+    }
+
+    #[test]
+    fn non_edit_character_behavior_is_unchanged() {
+        let refs = vec![StoryReference::new("Woman1", StoryReferenceKind::Character)];
+        let call = segment_call(
+            "<Woman1> smiles by a sunlit window.",
+            &refs,
+            &SegmentCallOptions::default(),
+        );
+        assert!(call.warnings.is_empty(), "warnings: {:?}", call.warnings);
+        assert!(call.prompt.contains("<Woman1> is the character shown in <Picture 1>."));
+        assert!(call.prompt.contains(&format!("<Woman1>: {KEEP_LOOK_RETENTION}")));
+        assert!(call.prompt.contains("[reference generation]"));
+        assert!(!call.prompt.contains("base image to edit"));
+        assert!(!call.prompt.contains("partially_preserved"));
+    }
+}
