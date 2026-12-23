@@ -221,8 +221,8 @@ pub enum PinClass {
     StreamTail = 1,
     /// Permanently resident loop prefix block (`0..K` of a cyclic loop) or pinned shared weight:
     /// immune to intra-run eviction from sibling `StreamTail` fills (evicted only on cross-model
-    /// switch, explicit `reclaim_regions` / `OwnerHandle::demote_to_host`, or last-resort Rung-4
-    /// emergency when zero `Evictable`, `StreamTail`, and Rung-3 reclaimable bytes remain).
+    /// switch, explicit `reclaim_regions` / `OwnerHandle::demote_to_host`, or back-to-front in
+    /// Rung 2 Pass 2 once no other weight can go, before Rung 3 touches scratch or ephemera).
     LoopPrefix = 2,
 }
 
