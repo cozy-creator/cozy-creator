@@ -484,13 +484,7 @@ struct EnhanceAssetRequest {
 fn resolve_tool_interface(
     api: &Api,
     tool_id: &str,
-) -> Option<(
-    String,
-    String,
-    String,
-    ::api::interface::Interface,
-    ::api::interface::Callable,
-)> {
+) -> Option<(String, String, String, ::api::interface::Interface)> {
     let parsed = ::api::target::Published::parse(tool_id).ok()?;
     let (pkg, title, iface) = if let Some(builtin) = ::api::builtins::find(&parsed.package) {
         (
@@ -507,12 +501,10 @@ fn resolve_tool_interface(
     let ep_name = parsed
         .function
         .or_else(|| iface.callables.first().map(|c| c.name.clone()))?;
-    let callable = iface
-        .callables
-        .iter()
-        .find(|c| c.name == ep_name)?
-        .clone();
-    Some((pkg, title, ep_name, iface, callable))
+    if !iface.callables.iter().any(|c| c.name == ep_name) {
+        return None;
+    }
+    Some((pkg, title, ep_name, iface))
 }
 
 /// Atomically persists an enhanced prompt into project CRDT state under `enhanced[model_key]`,
@@ -619,7 +611,7 @@ pub(super) async fn enhance_asset(
         {
             return Ok(Json(json!({ "status": "off" })));
         }
-        let Some((package, title, entrypoint, iface, callable)) =
+        let Some((package, title, entrypoint, iface)) =
             resolve_tool_interface(&api, tool_id)
         else {
             return Ok(Json(json!({
@@ -627,6 +619,11 @@ pub(super) async fn enhance_asset(
                 "note": format!("Tool schema for {tool_id} is not available locally.")
             })));
         };
+        let callable = iface
+            .callables
+            .iter()
+            .find(|c| c.name == entrypoint)
+            .expect("resolved entrypoint exists on interface");
 
         let model_key = asset
             .active_model_key()
@@ -662,7 +659,7 @@ pub(super) async fn enhance_asset(
             tool: tool_id,
             package: &package,
             title: &title,
-            callable: &callable,
+            callable,
             fields: &fields,
             reserved: &reserved,
             doc: &doc,
@@ -685,7 +682,6 @@ pub(super) async fn enhance_asset(
             package,
             entrypoint,
             iface,
-            callable,
             model_key,
             current_basis,
             canonical,
@@ -698,12 +694,16 @@ pub(super) async fn enhance_asset(
         package,
         entrypoint,
         iface,
-        callable,
         model_key,
         current_basis,
         canonical,
         made,
     ) = prepared;
+    let callable = iface
+        .callables
+        .iter()
+        .find(|c| c.name == entrypoint)
+        .expect("resolved entrypoint exists on interface");
 
     let hub = api.machines.hubs.default_origin();
     let cancel = Some(project_cancel_signal(&api, &project.root));
@@ -716,7 +716,7 @@ pub(super) async fn enhance_asset(
                 package: &package,
                 entrypoint: &entrypoint,
                 model_target: &model_key,
-                callable: &callable,
+                callable,
                 interface: Some(&iface),
                 made: &made,
                 canonical: &canonical,
