@@ -472,7 +472,7 @@ impl Qwen35Config {
 // ============================================================================
 
 /// Weighted RMSNorm supporting both standard `w * rms(x)` (llama.cpp-canonical weights) and
-/// zero-centered `(1 + w) * rms(x) = rms(x) + w * rms(x)` (raw HF Qwen3.5 weights).
+/// zero-centered `(1 + w) * rms(x)` (raw HF Qwen3.5 weights) natively via `OpKind::RmsNorm`.
 fn qwen35_rms_norm<'g>(
     o: &Ops<'g>,
     name: &str,
@@ -480,22 +480,11 @@ fn qwen35_rms_norm<'g>(
     eps: f32,
     zero_centered: bool,
 ) -> AuthorResult<Value<'g>> {
-    if !zero_centered {
-        return o.rms_norm_weighted(name, x, eps);
+    if zero_centered {
+        o.rms_norm_zero_centered(name, x, eps)
+    } else {
+        o.rms_norm_weighted(name, x, eps)
     }
-    let shape = o.shape(x)?;
-    let dtype = o.dtype(x)?;
-    let dim = *shape.last().ok_or_else(|| AuthorError::InvalidShape {
-        op: format!("qwen3_5::rms_norm({name})"),
-        detail: "RMSNorm input must have rank >= 1".into(),
-    })?;
-    let base = o.rms_norm(name, x, eps)?;
-    let w = o.weight_tensor(&format!("{name}.weight"), &[dim], dtype)?;
-    let mut w_shape = vec![1usize; shape.len()];
-    w_shape[shape.len() - 1] = dim;
-    let w_exp = o.expand(o.reshape(w, w_shape)?, &shape)?;
-    let scaled = o.mul(base, w_exp)?;
-    o.add(base, scaled)
 }
 
 /// SwiGLU feed-forward block: `ffn_down(silu(ffn_gate(x)) * ffn_up(x))`.
@@ -974,8 +963,23 @@ pub fn forward<'g>(
     } else {
         x
     };
-    let logits = requested_projection(o, p, h, 1, "output", c.tie_word_embeddings, c.vocab_size)?;
-    let hidden = Some(carry_rows(o, p, h, 1)?);
+    // Share ONE `GatherRows` between `logits` and `hidden` when `!p.all_hidden() && p.needs_logits()`
+    // so dead `carry_rows` never leaves a second consumer on `output_norm` (unlocking Pass F6b!).
+    let (logits, hidden) = if p.needs_logits() {
+        let selected = o.gather_rows(h, p.outputs(), 1)?;
+        let head_key = if o.has_weight("output.weight") {
+            "output"
+        } else if c.tie_word_embeddings {
+            "token_embd"
+        } else {
+            "output"
+        };
+        let l = o.linear(head_key, selected, c.vocab_size)?;
+        let carry = if p.all_hidden() { h } else { selected };
+        (Some(l), Some(carry))
+    } else {
+        (None, Some(carry_rows(o, p, h, 1)?))
+    };
     Ok(LmOut { logits, hidden })
 }
 

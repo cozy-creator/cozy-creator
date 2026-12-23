@@ -2065,14 +2065,27 @@ fn verify_segment_opts(
                 | OpKind::SiluMul
                 | OpKind::Reshape { .. }
                 | OpKind::Elementwise(crate::exec::graph::ElementwiseOp::Silu)
-                | OpKind::Concat { axis: 0 } => {}
+                | OpKind::Concat {
+                    axis: 0,
+                    update_in0_tail: false,
+                    has_snap_out: false,
+                }
+                | OpKind::Permute { .. } => {}
                 OpKind::Expand { .. } => {
                     let out_v = node.outputs[0];
-                    let valid_expand_skip = consumers.get(&out_v).is_some_and(|cs| {
+                    let valid_expand_skip = opt.alias_slice.contains_key(&out_v)
+                        || consumers.get(&out_v).is_some_and(|cs| {
                         !cs.is_empty()
                             && cs.iter().all(|&c_op| {
                                 node_at(c_op).ok().is_some_and(|cn| {
-                                    matches!(cn.op, OpKind::Concat { axis: 0 })
+                                    matches!(
+                                        cn.op,
+                                        OpKind::Concat {
+                                            axis: 0,
+                                            update_in0_tail: false,
+                                            has_snap_out: false,
+                                        }
+                                    )
                                         && cn
                                             .outputs
                                             .first()
