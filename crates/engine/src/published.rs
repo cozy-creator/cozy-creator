@@ -4305,6 +4305,24 @@ mod tests {
             release: "0.1.0".into(),
             ..Default::default()
         };
+        // Real CLI --lora base_model=... input addresses both segment children.
+        // The native edit owns only the reference slot and never launches a child.
+        let edit = api::interface::entrypoint(&promoted, "edit").unwrap();
+        let edits = api::interface::models(edit);
+        let child_choices = ["fl2va_segment", "ref2va_segment"].map(|name| stored::ModelChoice {
+            parameter: format!("{name}.models.base_model"),
+            adapters: vec![lora.clone()],
+            ..Default::default()
+        });
+        let scoped = root_choices("edit", edits, &child_choices).unwrap();
+        assert_eq!(scoped, [child_choices[1].clone()]);
+        let applied: Vec<_> = edits.iter()
+            .filter(|s| find_slot_choice(s, &scoped, |c| !c.adapters.is_empty()).is_some())
+            .map(|s| s["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(applied, ["edit.models.base_model"]);
+        assert!(root_choices("edit", edits, &child_choices[..1]).unwrap().is_empty());
+
         let bare_override = vec![stored::ModelChoice {
             parameter: "base_model".into(),
             model: "alice/custom-h3".into(),
