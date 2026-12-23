@@ -4367,6 +4367,10 @@ impl Pool {
             (committed, credit)
         };
         let independent_borrower_path = uses_custom_gpu;
+        let shared_llm_model = !uses_custom_gpu
+            && api::builtins::find(&record.invocation.package).is_some_and(|bp| {
+                bp.runtime == api::builtins::BuiltinRuntime::Llm && bp.servable().is_ok()
+            });
         let priority = if !record.invocation.parent.is_empty() {
             JobPriority::Child
         } else if record.invocation.background {
@@ -4411,6 +4415,7 @@ impl Pool {
             enqueued_at: Tick(0),
             independent_borrower_path,
             explicit_width,
+            shared_llm_model,
             ..JobSpec::default()
         }
     }

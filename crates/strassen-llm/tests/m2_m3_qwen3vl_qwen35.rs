@@ -3649,3 +3649,79 @@ fn cr451_failed_prefill_publishes_no_reusable_prefix() {
     })
     .unwrap();
 }
+
+#[test]
+fn cr445_authority_scoped_prefix_cache_isolates_projects_and_forgets_cleanly() {
+    use strassen::prelude::{Chat, Reasoning, Turn, UserPart};
+    use strassen_llm::qwen3_5::MODEL;
+
+    let cfg = tiny_qwen35_config(true, false);
+    let store = Arc::new(CheckpointWeightStore::new());
+    populate_qwen35_weights(&store, "qwen35", &cfg, true);
+    let mut backend = make_cpu_session(Arc::clone(&store));
+
+    let run_once = |backend: &mut AuthorSession, scope: &str| -> Generated {
+        let mut host = SessionRequestHost::new(backend)
+            .with_resolver(store.as_ref())
+            .with_slot_config("qwen35", &cfg)
+            .unwrap()
+            .with_tokenizer("qwen35", make_vl_tokenizer())
+            .with_authority_scope(Some(scope.to_owned()));
+        with_request(&mut host, |req| {
+            let content = [UserPart::Text("alpine lake reflection at dawn")];
+            let turns = [Turn::System("Be concise."), Turn::User(&content)];
+            let chat = Chat {
+                turns: &turns,
+                generation_prompt: true,
+                reasoning: Reasoning::Off,
+                tools: None,
+            };
+            let prompt = req.template("qwen35", &MODEL, &chat)?;
+            let mut s = req.session("qwen35").reusable();
+            let opts = GenerateOptions {
+                sampling: Sampling::Greedy,
+                max_tokens: 2,
+                draft: DraftPolicy::Off,
+                ..GenerateOptions::default()
+            };
+            block_on(req.generate(&mut s, &prompt, &MODEL, &opts))
+        })
+        .unwrap()
+    };
+
+    // 1. Project A populates the prefix cache (cold miss).
+    let a1 = run_once(&mut backend, "project-a");
+    assert_eq!(a1.usage.cached, 0);
+
+    // 2. Second request in Project A hits Project A's cached prefix!
+    let a2 = run_once(&mut backend, "project-a");
+    assert!(
+        a2.usage.cached > 0,
+        "same authority scope must reuse cached prefix, got cached={}",
+        a2.usage.cached
+    );
+    assert_eq!(a2.tokens, a1.tokens);
+
+    // 3. Identical prompt in Project B MUST miss Project A's cache (zero cross-project leak!).
+    let b1 = run_once(&mut backend, "project-b");
+    assert_eq!(
+        b1.usage.cached, 0,
+        "different authority scope MUST NOT reuse Project A's cached prefix"
+    );
+    assert_eq!(b1.tokens, a1.tokens);
+
+    // 4. Forget Project A evicts Project A's entries while preserving Project B's entries!
+    let dropped = backend.forget_llm_prefix_scope("project-a");
+    assert!(dropped >= 1, "forget_llm_prefix_scope(project-a) must drop >= 1 entry");
+
+    let b2 = run_once(&mut backend, "project-b");
+    assert!(
+        b2.usage.cached > 0,
+        "forgetting project-a must preserve project-b's cached prefix"
+    );
+    let a3 = run_once(&mut backend, "project-a");
+    assert_eq!(
+        a3.usage.cached, 0,
+        "project-a must miss after ForgetProject(project-a)"
+    );
+}

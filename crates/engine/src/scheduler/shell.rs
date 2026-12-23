@@ -450,6 +450,9 @@ struct WorkerClient {
     gpu: PhysicalGpuId, incarnation: u64, birth: Option<platform::process::Birth>,
     writer: Arc<Mutex<LocalStream>>, pending_replies: Arc<Mutex<Vec<PendingReply>>>,
     callbacks: Arc<Mutex<BTreeMap<String, RankCallbacks>>>,
+    /// Serializes cold `Start` + `Load` idempotency checks ONLY (released before `PrepareRequest`
+    /// and `Invoke`) so concurrent shared-LLM jobs on one worker never duplicate `Start`/`Load`.
+    setup_lock: Arc<Mutex<()>>,
     /// Last accepted `Command::Start` context on this worker incarnation (`P1-2`).
     started_context: Arc<Mutex<Option<Start>>>,
     /// True once at least one call has begun on this worker incarnation (`P1-1`).
@@ -2477,6 +2480,7 @@ impl Reactor {
                 let client = WorkerClient {
                     gpu: gpu.clone(), incarnation, birth: spawned.birth, writer: spawned.writer,
                     pending_replies: Arc::new(Mutex::new(Vec::new())), callbacks: Arc::new(Mutex::new(BTreeMap::new())),
+                    setup_lock: Arc::new(Mutex::new(())),
                     started_context: Arc::new(Mutex::new(None)), reused: Arc::new(AtomicBool::new(false)),
                     loaded: Arc::new(Mutex::new(BTreeSet::new())), wasm_loaded: Arc::new(Mutex::new(BTreeSet::new())),
                     unconfirmed_unloads: Arc::new(Mutex::new(BTreeSet::new())),
@@ -2503,6 +2507,7 @@ impl Reactor {
                     }).ok()
                 });
                 let step_yield = spawned.hello.step_yield > 0;
+                let concurrent_llm = spawned.hello.concurrent_llm > 0;
                 let nccl_version = spawned.hello.nccl_version;
                 let old = self.workers.insert(
                     gpu.clone(),
@@ -2537,6 +2542,13 @@ impl Reactor {
                     nccl_version,
                     can_serve_concurrent_borrower: false,
                 });
+                if concurrent_llm {
+                    self.apply_event(CoreEvent::WorkerLlmConcurrency {
+                        gpu: gpu.clone(),
+                        worker_incarnation: incarnation,
+                        enabled: true,
+                    });
+                }
                 if was_spawn_fault && !self.hardware_faulted.contains(&gpu) {
                     self.apply_event(CoreEvent::GpuRecovered { gpu });
                 }
@@ -3046,58 +3058,63 @@ fn run_single_rank(
         ..Default::default()
     };
     // P1-2: Re-send `Command::Start` whenever package/application context changes on a reused worker.
-    let mut start = payload.start_template.clone();
-    start.devices = "0".into();
-    let is_wasm = start.wasm_module.is_some();
-    if r.client.started_context.lock().unwrap_or_else(|e| e.into_inner()).as_ref() != Some(&start) {
-        let reply = r.client.rpc_observed(&WireCommand::Start(start.clone()), None, &liveness, inbox)
-            .map_err(|err| build_worker_call_error(r, WorkerRpcPhase::Start, reused_worker, err, inbox))?;
-        // `cozy-runtime::ExecutorSession::on_start` unconditionally clears `wasm_constructions`
-        // (even on later Start errors and native switches) while keeping native `constructions`.
-        r.client.wasm_loaded.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        if !reply.ok {
-            *r.client.started_context.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            let err = refusal_call_error(r, WorkerRpcPhase::Start, reused_worker, &reply);
-            advance_worker_stderr_from(r);
-            return Err(err);
-        }
-        *r.client.started_context.lock().unwrap_or_else(|e| e.into_inner()) = Some(start);
-        last_reply = reply;
-    }
+    // Serialize `Start` + `Load` ONLY (dropped before `PrepareRequest` and `Invoke`) so concurrent
+    // shared-LLM requests on one worker share the single cold `Load` without duplicating setup RPCs.
     let mut resident_lease_id: Option<String> = None;
-    if let Some(ref load_tpl) = payload.load_template {
-        let loaded_set = if is_wasm { &r.client.wasm_loaded } else { &r.client.loaded };
-        let already = loaded_set
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&payload.construction);
-        if already {
-            resident_lease_id = leases.ensure_warm_lease(&owner, r.pid, &payload.construction, &payload.load_lease_digests)?;
-        } else {
-            let attempt = leases.prepare_load_lease(&owner, r.pid, &payload.construction, &payload.load_lease_digests)?;
-            let mut load = load_tpl.clone();
-            load.devices = "0".into();
-            load.store_leases = attempt.lease_ids();
-            let reply = r
-                .client
-                .rpc_observed(&WireCommand::Load(Box::new(load)), None, &liveness, inbox)
-                .map_err(|err| build_worker_call_error(r, WorkerRpcPhase::Load, reused_worker, err, inbox))?;
-            let load_poisoned = !reply.quiescent || !reply.poisoned.is_empty() || crate::gpu_service::is_reply_cuda_poisoned(&reply);
-            if !reply.ok || load_poisoned {
-                if load_poisoned {
-                    let reason = if !reply.poisoned.is_empty() { reply.poisoned.clone() } else { "worker unsettled or CUDA-poisoned on load".into() };
-                    r.client.alive.store(false, Ordering::Release);
-                    let _ = inbox.send(InboxMsg::KillWorker { gpu: r.client.gpu.clone(), incarnation: r.client.incarnation, reason });
-                }
-                let err = refusal_call_error(r, WorkerRpcPhase::Load, reused_worker, &reply);
-                if !load_poisoned {
-                    advance_worker_stderr_from(r);
-                }
+    {
+        let _setup_guard = r.client.setup_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut start = payload.start_template.clone();
+        start.devices = "0".into();
+        let is_wasm = start.wasm_module.is_some();
+        if r.client.started_context.lock().unwrap_or_else(|e| e.into_inner()).as_ref() != Some(&start) {
+            let reply = r.client.rpc_observed(&WireCommand::Start(start.clone()), None, &liveness, inbox)
+                .map_err(|err| build_worker_call_error(r, WorkerRpcPhase::Start, reused_worker, err, inbox))?;
+            // `cozy-runtime::ExecutorSession::on_start` unconditionally clears `wasm_constructions`
+            // (even on later Start errors and native switches) while keeping native `constructions`.
+            r.client.wasm_loaded.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            if !reply.ok {
+                *r.client.started_context.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                let err = refusal_call_error(r, WorkerRpcPhase::Start, reused_worker, &reply);
+                advance_worker_stderr_from(r);
                 return Err(err);
             }
-            loaded_set.lock().unwrap_or_else(|e| e.into_inner()).insert(payload.construction.clone());
-            resident_lease_id = attempt.commit();
+            *r.client.started_context.lock().unwrap_or_else(|e| e.into_inner()) = Some(start);
             last_reply = reply;
+        }
+        if let Some(ref load_tpl) = payload.load_template {
+            let loaded_set = if is_wasm { &r.client.wasm_loaded } else { &r.client.loaded };
+            let already = loaded_set
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&payload.construction);
+            if already {
+                resident_lease_id = leases.ensure_warm_lease(&owner, r.pid, &payload.construction, &payload.load_lease_digests)?;
+            } else {
+                let attempt = leases.prepare_load_lease(&owner, r.pid, &payload.construction, &payload.load_lease_digests)?;
+                let mut load = load_tpl.clone();
+                load.devices = "0".into();
+                load.store_leases = attempt.lease_ids();
+                let reply = r
+                    .client
+                    .rpc_observed(&WireCommand::Load(Box::new(load)), None, &liveness, inbox)
+                    .map_err(|err| build_worker_call_error(r, WorkerRpcPhase::Load, reused_worker, err, inbox))?;
+                let load_poisoned = !reply.quiescent || !reply.poisoned.is_empty() || crate::gpu_service::is_reply_cuda_poisoned(&reply);
+                if !reply.ok || load_poisoned {
+                    if load_poisoned {
+                        let reason = if !reply.poisoned.is_empty() { reply.poisoned.clone() } else { "worker unsettled or CUDA-poisoned on load".into() };
+                        r.client.alive.store(false, Ordering::Release);
+                        let _ = inbox.send(InboxMsg::KillWorker { gpu: r.client.gpu.clone(), incarnation: r.client.incarnation, reason });
+                    }
+                    let err = refusal_call_error(r, WorkerRpcPhase::Load, reused_worker, &reply);
+                    if !load_poisoned {
+                        advance_worker_stderr_from(r);
+                    }
+                    return Err(err);
+                }
+                loaded_set.lock().unwrap_or_else(|e| e.into_inner()).insert(payload.construction.clone());
+                resident_lease_id = attempt.commit();
+                last_reply = reply;
+            }
         }
     }
     if payload.load_only {
