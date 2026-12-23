@@ -47,3 +47,34 @@ pub const COMMIT: &str = env!("COZY_COMMIT");
 /// This cozy's version (`build.rs`): a release (`0.25.0`), the open RC's dev version with its commit
 /// (`0.29.0-dev+g1a2b3c4d`), or a monotonic SemVer RC prerelease (`0.29.0-rc.18+g1a2b3c4d`).
 pub const VERSION: &str = env!("COZY_VERSION");
+
+#[cfg(test)]
+mod commit_tests {
+    #[test]
+    fn embedded_commit_is_recorded_for_git_checkout_or_stamped_source() {
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = manifest_dir.parent().and_then(std::path::Path::parent);
+        let has_source_commit =
+            root.is_some_and(|r| r.join(".git").exists() || r.join("COZY_COMMIT").is_file());
+        if has_source_commit {
+            assert_ne!(
+                crate::COMMIT,
+                "unknown",
+                "builds from a git checkout or stamped source tree must record the real commit SHA"
+            );
+            assert!(
+                crate::COMMIT.len() >= 8 && crate::COMMIT.bytes().all(|b| b.is_ascii_hexdigit()),
+                "expected hex commit SHA, got {:?}",
+                crate::COMMIT
+            );
+            if env!("CARGO_PKG_VERSION").ends_with("-dev") {
+                let short = &crate::COMMIT[..8];
+                assert!(
+                    crate::VERSION.ends_with(&format!("+g{short}")),
+                    "dev version {:?} should include +g{short}",
+                    crate::VERSION
+                );
+            }
+        }
+    }
+}
