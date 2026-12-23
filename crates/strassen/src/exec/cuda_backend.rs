@@ -16765,21 +16765,6 @@ impl LiveExecBackend {
                 }
                 Ok(())
             }
-            OpKind::AllToAll { world_size, .. } => {
-                if *world_size <= 1 {
-                    let src_ptr = ptr_of(&input_slices[0].1)?;
-                    let dst_ptr = ptr_of(&output_slices[0].1)?;
-                    cuda.dtod_async(dst_ptr, src_ptr, input_slices[0].1.len as usize)
-                        .map_err(|e| map_strassen_err(&node.name, 0, e))
-                } else {
-                    Err(ExecError::Backend {
-                        context: node.name.clone(),
-                        detail: format!(
-                            "CUDA AllToAll with world_size={world_size} requires multi-GPU ProcessGroup binding"
-                        ),
-                    })
-                }
-            }
             OpKind::BlockEnter(_) | OpKind::BlockExit(_) | OpKind::WeightH2D { .. } => Ok(()),
             OpKind::WeightConst { weight } => {
                 let w_ptr = resolve_cuda_weight_ptr(state, weight, weight_slot)?;
@@ -23097,23 +23082,6 @@ impl LiveExecBackend {
                     axis_cursor += chunk_axis;
                 }
                 Ok(())
-            }
-            OpKind::AllToAll { world_size, .. } => {
-                if *world_size <= 1 {
-                    let src_start = input_slices[0].1.offset as usize;
-                    let dst_start = output_slices[0].1.offset as usize;
-                    let len = input_slices[0].1.len as usize;
-                    self.cpu_arena
-                        .copy_within(src_start..src_start + len, dst_start);
-                    Ok(())
-                } else {
-                    Err(ExecError::Backend {
-                        context: node.name.clone(),
-                        detail: format!(
-                            "CPU AllToAll with world_size={world_size} requires multi-rank ProcessGroup"
-                        ),
-                    })
-                }
             }
             OpKind::WeightConst { weight } => {
                 let out_desc = output_descs[0];

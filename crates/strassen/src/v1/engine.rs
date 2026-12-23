@@ -2145,15 +2145,6 @@ impl Engine {
         }
     }
 
-    /// Load a validated data-only custom GPU kernel module (`.fatbin`, `.cubin`, `.ptx`, or
-    /// `.metallib`) onto this `Engine`'s active GPU context (`#4591`).
-    pub fn load_custom_kernel_module(
-        self: &Arc<Self>,
-        bytes: &[u8],
-    ) -> Result<crate::v1::custom_kernel::CustomKernelModule> {
-        crate::v1::custom_kernel::CustomKernelModule::load(Arc::clone(self), bytes)
-    }
-
     #[inline]
     pub fn is_metal(&self) -> bool {
         #[cfg(feature = "metal")]

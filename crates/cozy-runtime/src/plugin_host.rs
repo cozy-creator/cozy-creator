@@ -1493,7 +1493,6 @@ impl PluginHost {
             .with_cancel(Arc::clone(&cancel_token));
         let fallback_te = strassen_model::NullTextEncoder;
         let empty_staged = PluginStagedInputs::new();
-        let tap_recorder = strassen_model::TapRecorder::disabled();
         let mut plugin_ctx = PluginRunCtx::new(
             Arc::clone(&engine),
             step_ctx,
@@ -1501,7 +1500,6 @@ impl PluginHost {
             &fallback_te,
             &empty_staged,
             &mut progress_sink,
-            tap_recorder,
             yield_gate,
             Arc::clone(&cancel_token),
         )
@@ -2297,7 +2295,6 @@ impl PluginHost {
                     None => &fallback_te,
                 };
                 let empty_staged = PluginStagedInputs::new();
-                let tap_recorder = strassen_model::TapRecorder::disabled();
                 let active_loras = Arc::clone(&lease.active_loras);
                 let vram_monitor = strassen_model::VramHighWaterMonitor::start(
                     Arc::clone(&primary_engine),
@@ -2310,7 +2307,6 @@ impl PluginHost {
                     te_ref,
                     &empty_staged,
                     &mut progress_sink,
-                    tap_recorder,
                     yield_gate,
                     Arc::clone(&cancel_token),
                 )

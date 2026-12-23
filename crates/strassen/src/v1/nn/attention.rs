@@ -6,9 +6,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::v1::chunking::{ChunkBudget, StripePlan, plan_head_stripes_cross};
 use crate::v1::ctx::StepCtx;
-use crate::v1::dist::UlyssesScratch;
 use crate::v1::nn::ops::{cat, contiguous};
 #[cfg(feature = "cuda")]
 use crate::v1::nn::ops::tiled_single_head_sdpa_bf16_scaled;
@@ -3742,26 +3740,6 @@ pub(crate) fn should_use_tiled_single_head_sdpa(
     h_q == 1 && h_kv == 1 && d > 256 && !causal && has_row_softmax
 }
 
-fn clone_attn_spec_local<'a>(
-    spec: &AttnSpec<'_>, global_seq_len: Option<usize>, global_kv_seq_len: Option<usize>,
-    head_gate: Option<&'a Tensor>, row_bias: Option<&'a Tensor>,
-) -> AttnSpec<'a> {
-    AttnSpec {
-        layer_idx: spec.layer_idx, step_idx: spec.step_idx, total_steps: spec.total_steps,
-        causal: spec.causal, scale: spec.scale, protected_prefix_tokens: spec.protected_prefix_tokens,
-        kv_cache: None, head_gate, row_bias, ulysses: UlyssesMode::Disabled,
-        global_seq_len, global_kv_seq_len, is_exact_layer: spec.is_exact_layer, is_dense_layer: spec.is_dense_layer,
-    }
-}
-
-fn slice_row_bias_for_stripe(bias: &Tensor, num_heads: usize, q_start: usize, q_count: usize) -> Result<Tensor> {
-    match bias.ndim() {
-        3 if bias.dim(0)? == num_heads => bias.narrow(0, q_start, q_count),
-        4 if bias.dim(1)? == num_heads => bias.narrow(1, q_start, q_count),
-        _ => Ok(bias.clone()),
-    }
-}
-
 fn apply_kv_cache_op(ctx: &StepCtx, k: &Tensor, v: &Tensor, kv_cache: Option<KvCacheOp<'_>>) -> Result<(Tensor, Tensor)> {
     match kv_cache {
         None => Ok((k.clone(), v.clone())),
@@ -3777,127 +3755,6 @@ fn apply_kv_cache_op(ctx: &StepCtx, k: &Tensor, v: &Tensor, kv_cache: Option<KvC
             let total = write_offset + s_k;
             Ok((k_cache.narrow(1, 0, total)?, v_cache.narrow(1, 0, total)?))
         }
-    }
-}
-
-impl Attention {
-    /// Execute SDPA with automatic multi-GPU Ulysses SP and VRAM-budgeted head-group striping
-    /// derived from `ChunkBudget::from_ctx(ctx)` (single [`Self::forward`] on the fast path).
-    pub fn forward_projected_streamed(&self, ctx: &StepCtx, q: &Tensor, k: &Tensor, v: &Tensor, spec: AttnSpec<'_>) -> Result<Tensor> {
-        self.forward_projected_streamed_with_budget(ctx, q, k, v, spec, ChunkBudget::from_ctx(ctx), None)
-    }
-
-    /// Variant of [`Self::forward_projected_streamed`] with explicit [`ChunkBudget`] and optional [`UlyssesScratch`].
-    #[allow(clippy::too_many_arguments)]
-    pub fn forward_projected_streamed_with_budget(
-        &self, ctx: &StepCtx, q: &Tensor, k: &Tensor, v: &Tensor,
-        mut spec: AttnSpec<'_>, budget: ChunkBudget, ulysses_scratch: Option<&UlyssesScratch>,
-    ) -> Result<Tensor> {
-        q.validate_live()?; k.validate_live()?; v.validate_live()?;
-        if q.ndim() != 4 || k.ndim() != 4 || v.ndim() != 4 {
-            return Err(Error::Config(format!("forward_projected_streamed expects 4D tensors, got {:?}/{:?}/{:?}", q.shape(), k.shape(), v.shape())));
-        }
-        let (b, s_q, h_q, d, s_k_raw) = (q.dim(0)?, q.dim(1)?, q.dim(2)?, q.dim(3)?, k.dim(1)?);
-        if h_q != self.heads || d != self.head_dim || k.dim(2)? != self.kv_heads || v.dim(2)? != self.kv_heads {
-            return Err(Error::Config(format!(
-                "forward_projected_streamed shape mismatch: {:?}/{:?}/{:?} vs H={}, H_kv={}, D={}",
-                q.shape(), k.shape(), v.shape(), self.heads, self.kv_heads, self.head_dim
-            )));
-        }
-
-        if spec.ulysses == UlyssesMode::Auto && ctx.dist().is_some_and(|pg| pg.is_distributed()) {
-            if b != 1 || self.heads != self.kv_heads || spec.causal {
-                return Err(Error::Unsupported(format!("Ulysses SP supports batch=1 non-causal MHA (B={b}, H={h_q}, H_kv={}, causal={})", self.kv_heads, spec.causal)));
-            }
-            let pg = ctx.dist().expect("checked distributed");
-            let g_sq = spec.global_seq_len.unwrap_or_else(|| s_q.saturating_mul(pg.world_size()));
-            let g_sk = spec.global_kv_seq_len.unwrap_or_else(|| if s_k_raw == s_q && spec.global_seq_len.is_some() { g_sq } else { s_k_raw.saturating_mul(pg.world_size()) });
-            let h_local = pg.ulysses_cross_plan(g_sq, g_sk, h_q, d)?.head_count(pg.rank());
-            let local_plan = plan_head_stripes_cross(h_local, h_local, g_sq, g_sk, d, q.dtype().byte_size(), budget);
-            let use_scratch = spec.head_gate.is_none() && spec.row_bias.is_none() && spec.kv_cache.is_none()
-                && (ulysses_scratch.is_some() || local_plan.needs_striping);
-            if !use_scratch { return self.forward(ctx, q, k, v, spec); }
-            let scoped = UlyssesScratch::scoped();
-            let scratch = ulysses_scratch.unwrap_or(&scoped);
-            return ctx.scoped_out([b, s_q, self.heads, self.head_dim], q.dtype(), |s, out| {
-                let (q_h, k_h, v_h) = scratch.all_to_all_qkv(s, q, k, v, g_sq, g_sk)?;
-                let o_h = if h_local == 0 {
-                    s.alloc([1, g_sq, 0, d], q.dtype())?
-                } else {
-                    let lspec = clone_attn_spec_local(&spec, Some(g_sq), Some(g_sk), None, None);
-                    Attention::new(h_local, d).forward_projected_streamed_with_budget(s, &q_h, &k_h, &v_h, lspec, budget, None)?
-                };
-                scratch.all_to_all_out_into(s, &o_h, g_sq, self.heads, out)
-            }).map(|t| t.with_layout(Layout::Bshd));
-        }
-
-        let s_k_eff = match spec.kv_cache.as_ref() {
-            Some(KvCacheOp::StaticPrefix { k_prefix, .. }) => k_prefix.dim(1)? + s_k_raw,
-            Some(KvCacheOp::Append { write_offset, .. }) => write_offset + s_k_raw,
-            _ => s_k_raw,
-        };
-        let plan = plan_head_stripes_cross(self.heads, self.kv_heads, s_q, s_k_eff, d, q.dtype().byte_size(), budget);
-        if !plan.needs_striping { return self.forward(ctx, q, k, v, spec); }
-
-        let kv_op = spec.kv_cache.take();
-        ctx.scoped_out([b, s_q, self.heads, self.head_dim], q.dtype(), |s, out| {
-            let (k_eff, v_eff) = apply_kv_cache_op(s, k, v, kv_op)?;
-            self.run_head_stripes_into(s, b, s_q, &spec, plan, out, |_, qs, qc, kvs, kvc| {
-                Ok((q.narrow(2, qs, qc)?, k_eff.narrow(2, kvs, kvc)?, v_eff.narrow(2, kvs, kvc)?))
-            })
-        }).map(|t| t.with_layout(Layout::Bshd))
-    }
-
-    /// Head-striped QKV projection + SDPA streaming helper invoking `project_stripe` per stripe
-    /// inside a lexical scratch scope so full-head `Q/K/V` never coexist under tight VRAM caps.
-    #[allow(clippy::too_many_arguments)]
-    pub fn forward_streamed_qkv<F: FnMut(&StepCtx, usize, usize, usize, usize) -> Result<(Tensor, Tensor, Tensor)>>(
-        &self, ctx: &StepCtx, batch: usize, seq_q: usize, seq_k: usize, dtype: DType,
-        spec: AttnSpec<'_>, budget: ChunkBudget, ulysses_scratch: Option<&UlyssesScratch>, mut project_stripe: F,
-    ) -> Result<Tensor> {
-        let is_ulysses = spec.ulysses == UlyssesMode::Auto && ctx.dist().is_some_and(|pg| pg.is_distributed());
-        let plan = plan_head_stripes_cross(self.heads, self.kv_heads, seq_q, seq_k, self.head_dim, dtype.byte_size(), budget);
-        if is_ulysses || !plan.needs_striping || spec.kv_cache.is_some() {
-            return ctx.scoped_out([batch, seq_q, self.heads, self.head_dim], dtype, |s, out| {
-                let (q, k, v) = project_stripe(s, 0, self.heads, 0, self.kv_heads)?;
-                if !is_ulysses && !plan.needs_striping {
-                    self.forward_into(s, &q, &k, &v, spec, out)
-                } else {
-                    let res = self.forward_projected_streamed_with_budget(s, &q, &k, &v, spec, budget, ulysses_scratch)?;
-                    copy_tensor_into(s, &res, out)
-                }
-            }).map(|t| t.with_layout(Layout::Bshd));
-        }
-        ctx.scoped_out([batch, seq_q, self.heads, self.head_dim], dtype, |s, out| {
-            self.run_head_stripes_into(s, batch, seq_q, &spec, plan, out, &mut project_stripe)
-        }).map(|t| t.with_layout(Layout::Bshd))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn run_head_stripes_into<F: FnMut(&StepCtx, usize, usize, usize, usize) -> Result<(Tensor, Tensor, Tensor)>>(
-        &self, s: &StepCtx, b: usize, s_q: usize, spec: &AttnSpec<'_>, plan: StripePlan, out: &mut Tensor, mut stripe_qkv: F,
-    ) -> Result<()> {
-        let gate_3d = match spec.head_gate {
-            Some(g) => {
-                g.validate_live()?;
-                if g.numel() != b * s_q * self.heads {
-                    return Err(Error::Config(format!("head_gate numel {} != B*S_q*H ({})", g.numel(), b * s_q * self.heads)));
-                }
-                let gc = if g.is_contiguous() { g.clone() } else { contiguous(s, g)? };
-                Some(gc.view([b, s_q, self.heads])?)
-            }
-            None => None,
-        };
-        plan.for_each(|qs, qc, kvs, kvc| {
-            s.scope(|st| {
-                let (q_s, k_s, v_s) = stripe_qkv(st, qs, qc, kvs, kvc)?;
-                let mut out_sub = out.narrow(2, qs, qc)?;
-                let gate_sub = match gate_3d.as_ref() { Some(g3) => Some(contiguous(st, &g3.narrow(2, qs, qc)?)?), None => None };
-                let bias_sub = match spec.row_bias { Some(bias) => Some(slice_row_bias_for_stripe(bias, self.heads, qs, qc)?), None => None };
-                let s_spec = clone_attn_spec_local(spec, spec.global_seq_len, spec.global_kv_seq_len, gate_sub.as_ref(), bias_sub.as_ref());
-                Attention::gqa(qc, kvc, self.head_dim)?.forward_into(st, &q_s, &k_s, &v_s, s_spec, &mut out_sub)
-            })
-        })
     }
 }
 
@@ -4536,34 +4393,6 @@ mod gqa_tests {
             .unwrap();
         let vals = ctx.to_host_f32(&out).unwrap();
         assert!((vals[0] - 1.0).abs() < 1e-4 && vals[1].abs() < 1e-4);
-    }
-
-    #[test]
-    fn forward_projected_streamed_matches_unstriped_cpu_f32() {
-        // CPU F32 numerical parity (< 1e-5) for MHA, GQA, causal, head_gate, and row_bias.
-        let ctx = StepCtx::new(8 * 1024 * 1024);
-        ctx.begin_step();
-        for &(h_q, h_kv, causal) in &[(8usize, 8usize, false), (8, 2, false), (8, 2, true)] {
-            let (b, s_q, s_k, d) = (2usize, 12usize, 16usize, 8usize);
-            let q = ctx.from_host_f32(&(0..(b * s_q * h_q * d)).map(|i| (((i * 29 + 5) % 37) as f32 - 18.0) * 0.05).collect::<Vec<_>>(), [b, s_q, h_q, d]).unwrap();
-            let k = ctx.from_host_f32(&(0..(b * s_k * h_kv * d)).map(|i| (((i * 17 + 11) % 31) as f32 - 15.0) * 0.05).collect::<Vec<_>>(), [b, s_k, h_kv, d]).unwrap();
-            let v = ctx.from_host_f32(&(0..(b * s_k * h_kv * d)).map(|i| (((i * 23 + 3) % 29) as f32 - 14.0) * 0.05).collect::<Vec<_>>(), [b, s_k, h_kv, d]).unwrap();
-            let gate = ctx.from_host_f32(&(0..(b * s_q * h_q)).map(|i| ((i % 13) as f32 - 6.0) * 0.1).collect::<Vec<_>>(), [b, s_q, h_q]).unwrap();
-            let bias = ctx.from_host_f32(&(0..(h_q * s_q * s_k)).map(|i| (((i * 7 + 1) % 19) as f32 - 9.0) * 0.05).collect::<Vec<_>>(), [h_q, s_q, s_k]).unwrap();
-            let attn = Attention::gqa(h_q, h_kv, d).unwrap();
-            let mk_spec = || AttnSpec::new().with_causal(causal).with_head_gate(&gate).with_row_bias(&bias);
-            let tight = ChunkBudget::with_max_activation_bytes(1);
-            let out_wide = attn.forward_projected_streamed_with_budget(&ctx, &q, &k, &v, mk_spec(), ChunkBudget::with_max_activation_bytes(64 << 20), None).unwrap();
-            let out_striped = attn.forward_projected_streamed_with_budget(&ctx, &q, &k, &v, mk_spec(), tight, None).unwrap();
-            let out_closure = attn.forward_streamed_qkv(&ctx, b, s_q, s_k, DType::F32, mk_spec(), tight, None, |st, qs, qc, kvs, kvc| {
-                Ok((contiguous(st, &q.narrow(2, qs, qc)?)?, contiguous(st, &k.narrow(2, kvs, kvc)?)?, contiguous(st, &v.narrow(2, kvs, kvc)?)?))
-            }).unwrap();
-            let ref_f32 = ctx.to_host_f32(&out_wide).unwrap();
-            for (label, cand) in [("striped", &out_striped), ("streamed_qkv", &out_closure)] {
-                let max_diff = ref_f32.iter().zip(ctx.to_host_f32(cand).unwrap().iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-                assert!(max_diff < 1e-5, "{label} mismatch ({h_q}:{h_kv}, causal={causal}): {max_diff}");
-            }
-        }
     }
 
     #[test]

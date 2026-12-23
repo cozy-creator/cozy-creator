@@ -49,9 +49,9 @@ pub use cuda_bind::bind_cuda_plan;
 pub use delta_net::{
     ConvHistoryCheckpoint, ConvHistorySpec, ConvHistoryState, DeltaNetBatchInputs,
     DeltaNetCheckpoint, DeltaNetCudaPlan, DeltaNetError, DeltaNetReplayRecord, DeltaNetResult,
-    DeltaNetSpec, DeltaNetState, RecurrentLayerCheckpoint, RecurrentLayerState, RowMask,
-    SsmConvCudaPlan, causal_depthwise_conv1d_f32, delta_net_forward_f32, delta_net_step_f32,
-    gdn_decay_gate_f32, l2_norm_per_head_f32, sigmoid_f32, silu_f32, stable_softplus_f32,
+    DeltaNetSpec, DeltaNetState, RowMask, SsmConvCudaPlan, causal_depthwise_conv1d_f32,
+    delta_net_forward_f32, delta_net_step_f32, gdn_decay_gate_f32, l2_norm_per_head_f32,
+    sigmoid_f32, silu_f32, stable_softplus_f32,
 };
 pub use dma_stage::{
     DEFAULT_PINNED_DMA_SLOT_BYTES, DmaUploadKind, DmaUploadOutcome, DmaUploadTelemetry,

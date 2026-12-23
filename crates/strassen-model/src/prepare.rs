@@ -1,5 +1,5 @@
 //! Shared wire preparation and checked access to model-specific requests.
-use cozy_plugin_spec::{ModelInputs, ModelSpec};
+use cozy_plugin_spec::ModelSpec;
 use serde_json::Value;
 
 use crate::{ModelError, Result};
@@ -41,12 +41,6 @@ pub fn normalize_request_for_spec(
     Ok(payload)
 }
 
-/// Normalize and parse typed `#[derive(ModelInputs)]` against `spec`.
-pub fn parse_inputs_for_spec<I: ModelInputs>(spec: &ModelSpec, payload: Value) -> Result<I> {
-    let payload = normalize_request_for_spec(spec, I::ENTRYPOINT, payload)?;
-    Ok(I::from_wire_value(payload)?)
-}
-
 pub fn positive_steps(steps: Option<i64>, default: usize) -> Result<usize> {
     match steps {
         None => Ok(default),
@@ -85,19 +79,6 @@ pub fn image_guidance(value: Option<f64>, default: f32) -> Result<f32> {
     }
 }
 
-pub fn parse_aspect_or_square(aspect_ratio: Option<&cozy_plugin_spec::AspectRatio>) -> (u32, u32) {
-    let Some(ar) = aspect_ratio else {
-        return (1, 1);
-    };
-    let Ok((aw, ah)) = strassen_media::aspect::parse_aspect_pair(ar.as_str()) else {
-        return (1, 1);
-    };
-    let scale = 1000.0;
-    let w = (aw * scale).round().max(1.0) as u32;
-    let h = (ah * scale).round().max(1.0) as u32;
-    (w, h)
-}
-
 /// Extract an optional runtime-only argument before parsing the catalog type.
 /// Match ModelInputs alias handling, including null and duplicate keys.
 pub fn take_wire_field<T: serde::de::DeserializeOwned>(
@@ -116,49 +97,6 @@ pub fn take_wire_field<T: serde::de::DeserializeOwned>(
         .map_err(Into::into)
 }
 
-/// Canonicalize plain-text entrypoints that accept a structured Calcifer prompt.
-/// Do not call on multimodal prompt inputs, where references must be retained.
-pub fn normalize_text_fields(payload: &mut Value, label: &str) -> Result<()> {
-    if payload.is_null() {
-        *payload = Value::Object(Default::default());
-    }
-    let obj = payload.as_object_mut().ok_or_else(|| {
-        ModelError::InvalidInput(format!("{label} request payload must be a JSON object"))
-    })?;
-    for field in ["prompt", "negative_prompt"] {
-        let Some(value) = obj.get_mut(field) else {
-            continue;
-        };
-        let text = match value {
-            Value::String(_) => continue,
-            Value::Null => String::new(),
-            Value::Object(map) => match map.remove("text") {
-                None | Some(Value::Null) => String::new(),
-                Some(Value::String(s)) => s,
-                _ => {
-                    return Err(ModelError::InvalidInput(format!(
-                        "{field}.text must be a string"
-                    )));
-                }
-            },
-            other => {
-                return Err(ModelError::InvalidInput(format!(
-                    "{field} must be a string or structured prompt object, got {other}"
-                )));
-            }
-        };
-        *value = Value::String(text);
-    }
-    if obj
-        .get("aspect_ratio")
-        .and_then(Value::as_str)
-        .is_some_and(|s| s.trim().is_empty())
-    {
-        obj.insert("aspect_ratio".into(), Value::Null);
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,16 +112,6 @@ mod tests {
         assert!(bounded_steps(Some(51), 16, 50).is_err());
         assert_eq!(image_guidance(Some(0.0), 3.5).unwrap(), 0.0);
         assert!(image_guidance(Some(f64::NAN), 3.5).is_err());
-    }
-    #[test]
-    fn structured_text_preserves_explicit_settings() {
-        let mut request = json!({"prompt":{"text":"clouds"},"negative_prompt":null,"duration":0,"aspect_ratio":" "});
-        normalize_text_fields(&mut request, "video").unwrap();
-        assert_eq!(
-            request,
-            json!({"prompt":"clouds","negative_prompt":"","duration":0,"aspect_ratio":null})
-        );
-        assert!(normalize_text_fields(&mut json!({"prompt":{"text":false}}), "video").is_err());
     }
 
     #[test]

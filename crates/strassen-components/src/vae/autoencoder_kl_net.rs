@@ -1,4 +1,4 @@
-//! Pure, stateless [`Net`] & [`Ops`] encoder & decoder for Conv2d `AutoencoderKL` /
+//! Pure, stateless [`Ops`] encoder & decoder for Conv2d `AutoencoderKL` /
 //! `AutoencoderKLFlux2` checkpoints (`cr-436` Phase 1).
 //!
 //! Covers FLUX.1, FLUX.2, FLUX.3 Klein, SDXL, FIBO-2, Ideogram 4.6, and asymmetric MOSS-Image
@@ -12,11 +12,10 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use strassen::author::{
-    AuthorError, AuthorResult, CheckpointMount, CheckpointWeightStore, HostTensor, Net, Value,
+    AuthorError, AuthorResult, CheckpointMount, CheckpointWeightStore, HostTensor, Value,
 };
 use strassen::exec::{
-    AccumulationMask, AttentionMask, AttentionParams, ExecError, PlanError, PrecisionReq,
-    WeightEncoding,
+    AccumulationMask, ExecError, PlanError, PrecisionReq, WeightEncoding,
 };
 use strassen::prelude::{
     Accum, Approx, Attn, DType, Ops, Region, Request, Tensor, Tile, TilePlan, Window,
@@ -36,7 +35,7 @@ fn default_patch_size() -> usize {
     1
 }
 
-/// Structural hyperparameters for stateless [`Net`] / [`Ops`] `AutoencoderKL` encode / decode graphs.
+/// Structural hyperparameters for stateless [`Ops`] `AutoencoderKL` encode / decode graphs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AutoencoderKlConfig {
     pub in_channels: usize,
@@ -343,170 +342,6 @@ pub fn mount_autoencoder_kl_slot(
         }
     }
     Ok(cfg)
-}
-
-// ============================================================================
-// Stateless `Net<'g>` Encoder & Decoder (Legacy-Compatible Surface)
-// ============================================================================
-
-/// Encode NCHW `[N, in_channels, H, W]` pixels in `[-1, 1]` into raw Gaussian posterior moments
-/// `[N, 2 * latent_channels, H / scale, W / scale]` (`[mean, logvar]`).
-pub fn autoencoder_kl_encode_moments<'g>(
-    net: &Net<'g>,
-    rgb: Value<'g>,
-    cfg: &AutoencoderKlConfig,
-) -> AuthorResult<Value<'g>> {
-    cfg.validate()?;
-    let [_, in_c, h, w] = shape_nchw(net, rgb, "autoencoder_kl_encode")?;
-    let scale = cfg.spatial_scale_factor();
-    if in_c != cfg.in_channels
-        || h == 0
-        || w == 0
-        || !h.is_multiple_of(scale)
-        || !w.is_multiple_of(scale)
-    {
-        return Err(AuthorError::InvalidShape {
-            op: "autoencoder_kl_encode".to_owned(),
-            detail: format!(
-                "expected [N, {}, H, W] with H,W positive multiples of {scale}, got C={in_c}, H={h}, W={w}",
-                cfg.in_channels
-            ),
-        });
-    }
-
-    let enc = net.sub("encoder");
-    let first_c = cfg.block_out_channels[0];
-    let last_c = *cfg.block_out_channels.last().unwrap();
-    let mut cur = enc.conv2d("conv_in", rgb, first_c, [3, 3], [1, 1], [1, 1])?;
-
-    let mut prev_c = first_c;
-    for (stage_idx, &out_c) in cfg.block_out_channels.iter().enumerate() {
-        let has_down = stage_idx + 1 < cfg.block_out_channels.len();
-        cur = enc.block(stage_idx, "down_blocks", |down| {
-            let mut h_s = cur;
-            for r in 0..cfg.layers_per_block {
-                let r_in = if r == 0 { prev_c } else { out_c };
-                h_s = resnet_block(&down.sub(format!("resnets.{r}")), h_s, r_in, out_c, cfg)?;
-            }
-            if has_down {
-                let padded = down.pad_2d(h_s, 1, 1)?;
-                h_s = down.sub("downsamplers.0").conv2d(
-                    "conv",
-                    padded,
-                    out_c,
-                    [3, 3],
-                    [2, 2],
-                    [0, 0],
-                )?;
-            }
-            Ok(h_s)
-        })?;
-        prev_c = out_c;
-    }
-
-    cur = mid_block(&enc, cur, last_c, cfg)?;
-    cur = enc.silu(enc.group_norm("conv_norm_out", cur, cfg.norm_num_groups, cfg.norm_eps)?)?;
-    let two_z = cfg.latent_channels * 2;
-    cur = enc.conv2d("conv_out", cur, two_z, [3, 3], [1, 1], [1, 1])?;
-    if cfg.has_quant_conv {
-        cur = net.conv2d("quant_conv", cur, two_z, [1, 1], [1, 1], [0, 0])?;
-    }
-    Ok(cur)
-}
-
-/// Encode NCHW `[N, in_channels, H, W]` pixels in `[-1, 1]` into the posterior mode latent
-/// `[N, latent_channels, H / scale, W / scale]`.
-pub fn autoencoder_kl_encode<'g>(
-    net: &Net<'g>,
-    rgb: Value<'g>,
-    cfg: &AutoencoderKlConfig,
-) -> AuthorResult<Value<'g>> {
-    let moments = autoencoder_kl_encode_moments(net, rgb, cfg)?;
-    let mut mean = net.slice(moments, 1, 0, cfg.latent_channels)?;
-    if cfg.apply_scaling {
-        if cfg.shift_factor.abs() > 1e-9 {
-            mean = add_scalar(net, mean, -(cfg.shift_factor as f32))?;
-        }
-        if (cfg.scaling_factor - 1.0).abs() > 1e-9 {
-            mean = net.scale(mean, cfg.scaling_factor as f32)?;
-        }
-    }
-    Ok(mean)
-}
-
-/// Decode NCHW `[N, latent_channels, H_lat, W_lat]` latents into `[N, out_channels, H, W]` RGB.
-pub fn autoencoder_kl_decode<'g>(
-    net: &Net<'g>,
-    latent: Value<'g>,
-    cfg: &AutoencoderKlConfig,
-) -> AuthorResult<Value<'g>> {
-    cfg.validate()?;
-    let [_, z_c, h_lat, w_lat] = shape_nchw(net, latent, "autoencoder_kl_decode")?;
-    if z_c != cfg.latent_channels || h_lat == 0 || w_lat == 0 {
-        return Err(AuthorError::InvalidShape {
-            op: "autoencoder_kl_decode".to_owned(),
-            detail: format!(
-                "expected [N, {}, H_lat, W_lat] with positive spatial dims, got C={z_c}, H={h_lat}, W={w_lat}",
-                cfg.latent_channels
-            ),
-        });
-    }
-
-    let mut z = latent;
-    if cfg.apply_scaling {
-        if (cfg.scaling_factor - 1.0).abs() > 1e-9 {
-            z = net.scale(z, (1.0 / cfg.scaling_factor) as f32)?;
-        }
-        if cfg.shift_factor.abs() > 1e-9 {
-            z = add_scalar(net, z, cfg.shift_factor as f32)?;
-        }
-    }
-    if cfg.has_post_quant_conv {
-        z = net.conv2d(
-            "post_quant_conv",
-            z,
-            cfg.latent_channels,
-            [1, 1],
-            [1, 1],
-            [0, 0],
-        )?;
-    }
-
-    let rev_ch: Vec<usize> = cfg
-        .effective_decoder_block_out_channels()
-        .iter()
-        .copied()
-        .rev()
-        .collect();
-    let top_c = rev_ch[0];
-    let resnets_per_up = cfg.layers_per_block + 1;
-
-    let dec = net.sub("decoder");
-    let mut cur = dec.conv2d("conv_in", z, top_c, [3, 3], [1, 1], [1, 1])?;
-    cur = mid_block(&dec, cur, top_c, cfg)?;
-
-    let mut prev_c = top_c;
-    for (stage_idx, &out_c) in rev_ch.iter().enumerate() {
-        let has_up = stage_idx + 1 < rev_ch.len();
-        cur = dec.block(stage_idx, "up_blocks", |up| {
-            let mut h_s = cur;
-            for r in 0..resnets_per_up {
-                let r_in = if r == 0 { prev_c } else { out_c };
-                h_s = resnet_block(&up.sub(format!("resnets.{r}")), h_s, r_in, out_c, cfg)?;
-            }
-            if has_up {
-                let up2x = up.upsample_nearest_2x(h_s)?;
-                h_s = up
-                    .sub("upsamplers.0")
-                    .conv2d("conv", up2x, out_c, [3, 3], [1, 1], [1, 1])?;
-            }
-            Ok(h_s)
-        })?;
-        prev_c = out_c;
-    }
-
-    cur = dec.silu(dec.group_norm("conv_norm_out", cur, cfg.norm_num_groups, cfg.norm_eps)?)?;
-    dec.conv2d("conv_out", cur, cfg.out_channels, [3, 3], [1, 1], [1, 1])
 }
 
 // ============================================================================
@@ -920,17 +755,6 @@ pub async fn decode_flux2_tokens_adaptive<'r>(
     }))
 }
 
-fn shape_nchw<'g>(net: &Net<'g>, x: Value<'g>, op: &str) -> AuthorResult<[usize; 4]> {
-    let shape = net.shape(x)?;
-    shape
-        .as_slice()
-        .try_into()
-        .map_err(|_| AuthorError::InvalidShape {
-            op: op.to_owned(),
-            detail: format!("expected 4D NCHW tensor, got {shape:?}"),
-        })
-}
-
 fn shape_nchw_ops<'g>(ops: &Ops<'g>, x: Value<'g>, op: &str) -> AuthorResult<[usize; 4]> {
     let shape = ops.shape(x)?;
     shape
@@ -943,27 +767,9 @@ fn shape_nchw_ops<'g>(ops: &Ops<'g>, x: Value<'g>, op: &str) -> AuthorResult<[us
 }
 
 /// Add a scalar constant `delta` via bindable elementwise ops (`two_sigmoid(x * 0) == 1`).
-fn add_scalar<'g>(net: &Net<'g>, x: Value<'g>, delta: f32) -> AuthorResult<Value<'g>> {
-    let ones = net.two_sigmoid(net.scale(x, 0.0)?)?;
-    net.add(x, net.scale(ones, delta)?)
-}
-
 fn add_scalar_ops<'g>(ops: &Ops<'g>, x: Value<'g>, delta: f32) -> AuthorResult<Value<'g>> {
     let ones = ops.two_sigmoid(ops.scale(x, 0.0)?)?;
     ops.add(x, ops.scale(ones, delta)?)
-}
-
-fn mid_block<'g>(
-    net: &Net<'g>,
-    x: Value<'g>,
-    c: usize,
-    cfg: &AutoencoderKlConfig,
-) -> AuthorResult<Value<'g>> {
-    net.block_named("mid_block", |mid| {
-        let h0 = resnet_block(&mid.sub("resnets.0"), x, c, c, cfg)?;
-        let ha = mid_attention(&mid.sub("attentions.0"), h0, c, cfg)?;
-        resnet_block(&mid.sub("resnets.1"), ha, c, c, cfg)
-    })
 }
 
 fn mid_block_ops<'g>(
@@ -977,25 +783,6 @@ fn mid_block_ops<'g>(
         let ha = mid_attention_ops(&mid.sub("attentions.0"), h0, c, cfg)?;
         resnet_block_ops(&mid.sub("resnets.1"), ha, c, c, cfg)
     })
-}
-
-fn resnet_block<'g>(
-    net: &Net<'g>,
-    x: Value<'g>,
-    in_c: usize,
-    out_c: usize,
-    cfg: &AutoencoderKlConfig,
-) -> AuthorResult<Value<'g>> {
-    let h = net.silu(net.group_norm("norm1", x, cfg.norm_num_groups, cfg.norm_eps)?)?;
-    let h = net.conv2d("conv1", h, out_c, [3, 3], [1, 1], [1, 1])?;
-    let h = net.silu(net.group_norm("norm2", h, cfg.norm_num_groups, cfg.norm_eps)?)?;
-    let h = net.conv2d("conv2", h, out_c, [3, 3], [1, 1], [1, 1])?;
-    let skip = if in_c != out_c {
-        net.conv2d("conv_shortcut", x, out_c, [1, 1], [1, 1], [0, 0])?
-    } else {
-        x
-    };
-    net.add(h, skip)
 }
 
 fn resnet_block_ops<'g>(
@@ -1015,34 +802,6 @@ fn resnet_block_ops<'g>(
         x
     };
     ops.add(h, skip)
-}
-
-fn mid_attention<'g>(
-    net: &Net<'g>,
-    x: Value<'g>,
-    c: usize,
-    cfg: &AutoencoderKlConfig,
-) -> AuthorResult<Value<'g>> {
-    let [n, ch, h, w] = shape_nchw(net, x, "mid_attention")?;
-    let seq = h * w;
-    let normed = net.group_norm("group_norm", x, cfg.norm_num_groups, cfg.norm_eps)?;
-    let flat = net.permute(net.reshape(normed, [n, ch, seq])?, &[0, 2, 1])?;
-    let q = net.reshape(net.linear_opt_bias("to_q", flat, c)?, [n, seq, 1, c])?;
-    let k = net.reshape(net.linear_opt_bias("to_k", flat, c)?, [n, seq, 1, c])?;
-    let v = net.reshape(net.linear_opt_bias("to_v", flat, c)?, [n, seq, 1, c])?;
-    let params = AttentionParams {
-        heads: 1,
-        kv_heads: 1,
-        head_dim: c,
-        mask: AttentionMask::Dense,
-        scale: None,
-    };
-    let attn = net.attention(q, k, v, params)?;
-    let proj = net
-        .sub("to_out")
-        .linear_opt_bias("0", net.reshape(attn, [n, seq, c])?, c)?;
-    let proj_nchw = net.reshape(net.permute(proj, &[0, 2, 1])?, [n, c, h, w])?;
-    net.add(x, proj_nchw)
 }
 
 fn mid_attention_ops<'g>(
@@ -1250,10 +1009,10 @@ mod tests {
         };
 
         let rgb = TensorDesc::new(vec![1, 3, 8, 8], DType::Bf16, Layout::Nchw);
-        let enc_graph = Net::record(&[("rgb", rgb.clone())], &resolver, |net, xs| {
-            autoencoder_kl_encode(net, xs[0], &cfg)
+        let enc_graph = Ops::record(&[("rgb", rgb.clone())], &resolver, |ops, xs| {
+            autoencoder_kl_encode_ops(ops, xs[0], &cfg)
         })
-        .expect("AutoencoderKL encode records cleanly");
+        .expect("AutoencoderKL encode ops records cleanly");
         check_sm120(&enc_graph, &[1, 4, 4, 4]);
 
         let flux2_enc = Ops::record(&[("rgb", rgb)], &resolver, |ops, xs| {

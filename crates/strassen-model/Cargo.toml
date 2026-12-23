@@ -1,6 +1,6 @@
 [package]
 name = "strassen-model"
-description = "Acyclic model-author execution library (EntrypointPackage, HostAuthorSession, RunCtx, DenoiseLoop, SlotPool, LatentRgbPreviewer, and cr-420 parity oracle) with zero cozy-runtime dependency"
+description = "Acyclic model-author execution library (EntrypointPackage, HostAuthorSession, RunCtx, TextEncoderService, and WeightSlots) with zero cozy-runtime dependency"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
