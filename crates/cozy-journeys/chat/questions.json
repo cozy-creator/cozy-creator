@@ -1,0 +1,60 @@
+[
+  {"id": "capital-portugal", "kind": "fact", "ask": "What is the capital of Portugal? Reply with only the city.", "expect": [["lisbon"]], "shape": {"max_words": 3}},
+  {"id": "red-planet", "kind": "fact", "ask": "Which planet is known as the Red Planet, and why?", "expect": [["mars"], ["iron", "rust", "oxide"]]},
+  {"id": "austen", "kind": "fact", "ask": "Who wrote the novel Pride and Prejudice?", "expect": [["austen"]]},
+  {"id": "gold", "kind": "fact", "ask": "What is the chemical symbol for gold, and where does it come from?", "expect": [["au"], ["aurum", "latin"]]},
+  {"id": "berlin-wall", "kind": "fact", "ask": "In which year did the Berlin Wall fall?", "expect": [["1989"]]},
+  {"id": "bones", "kind": "fact", "ask": "How many bones does an adult human body usually have?", "expect": [["206"]]},
+  {"id": "photosynthesis", "kind": "fact", "ask": "What gas do plants take in from the air for photosynthesis, and what gas do they give off?", "expect": [["carbon dioxide", "co2", "co₂"], ["oxygen", "o2", "o₂"]]},
+
+  {"id": "two-plus-two", "kind": "arithmetic", "ask": "What is 2 + 2? Reply with only the number.", "expect": [["4"]], "shape": {"max_words": 2}},
+  {"id": "multiply", "kind": "arithmetic", "ask": "What is 17 × 23?", "expect": [["391"]]},
+  {"id": "discount", "kind": "arithmetic", "ask": "A shirt costs $80 and is 25% off. What do I pay?", "expect": [["60"]]},
+  {"id": "trip-length", "kind": "arithmetic", "ask": "A train leaves at 14:35 and arrives at 17:10 the same day. How long is the trip in minutes?", "expect": [["155"]]},
+  {"id": "average", "kind": "arithmetic", "ask": "What is the average of 4, 8, 15, 16, 23 and 42?", "expect": [["18"]]},
+  {"id": "celsius", "kind": "arithmetic", "ask": "Convert 68 degrees Fahrenheit to Celsius.", "expect": [["20"]]},
+
+  {"id": "is-prime", "kind": "code", "ask": "Write a Python function is_prime(n) that returns True when n is a prime number. Just the function.", "expect": [["def is_prime"], ["return"]]},
+  {"id": "read-code", "kind": "code", "ask": "What does this Python line print?\n\nprint(len([x for x in range(10) if x % 3 == 0]))", "expect": [["4"]]},
+  {"id": "off-by-one", "kind": "code", "ask": "This loop crashes with an index error. What is wrong, and what is the corrected loop?\n\ntotal = 0\nfor i in range(len(xs) + 1):\n    total += xs[i]", "expect": [["range(len(xs))", "in xs", "sum(xs)"]]},
+  {"id": "sql", "kind": "code", "ask": "I have a table orders(customer_id, amount). Write one SQL query that returns the five customers with the largest total amount.", "expect": [["group by"], ["order by"], ["limit 5", "top 5", "first 5"]]},
+  {"id": "rust-reverse", "kind": "code", "ask": "Write a Rust function that takes a &str and returns its characters in reverse order as a String.", "expect": [["fn "], [".rev()"]], "scripts": ["han", "kana"]},
+
+  {"id": "shortest", "kind": "reasoning", "ask": "Tom is taller than Ana. Ana is taller than Li. Who is the shortest?", "expect": [["li"]]},
+  {"id": "syllogism", "kind": "reasoning", "ask": "If all bloops are razzies and all razzies are lazzies, are all bloops lazzies? Start your answer with yes or no.", "expect": [["yes"]], "shape": {"starts_with": "yes"}},
+  {"id": "apples", "kind": "reasoning", "ask": "I have 3 apples. I eat one, buy four more, then give half of what I have to a friend. How many apples do I have left?", "expect": [["3", "three"]]},
+  {"id": "bat-and-ball", "kind": "reasoning", "ask": "A bat and a ball cost $1.10 in total. The bat costs $1.00 more than the ball. How much does the ball cost?", "expect": [["0.05", "5 cents", "five cents", "5¢"]]},
+  {"id": "weekday", "kind": "reasoning", "ask": "Today is Friday. What day will it be in ten days?", "expect": [["monday"]]},
+
+  {"id": "polite", "kind": "rewriting", "ask": "Rewrite this so it is polite: \"Send me the report now.\" Give one version.", "expect": [["report"], ["please", "could you", "would you", "appreciate"]]},
+  {"id": "grammar", "kind": "rewriting", "ask": "Correct the spelling and grammar: \"Their going too the libary tomorow.\"", "expect": [["they're", "they are", "they’re"], ["library"], ["tomorrow"]]},
+  {"id": "summary", "kind": "rewriting", "ask": "Summarise this in one sentence of at most 30 words:\n\nHoneybees tell each other where food is by dancing. A returning forager runs in a straight line while shaking her body, then circles back and repeats it. The angle of the line shows the direction relative to the sun, and the length of the run shows how far away the flowers are.", "expect": [["honeybee", "honeybees", "bee", "bees"], ["danc", "waggle"]], "shape": {"max_words": 36}},
+  {"id": "past-tense", "kind": "rewriting", "ask": "Put this into the past tense: \"She runs to the shop and buys bread.\"", "expect": [["ran"], ["bought"]]},
+
+  {"id": "to-french", "kind": "translation", "ask": "Translate into French: \"The cat is sleeping on the chair.\"", "expect": [["chat"], ["dort"], ["chaise"]]},
+  {"id": "to-spanish", "kind": "translation", "ask": "Translate into Spanish: \"Good morning, how are you?\"", "expect": [["buenos días", "buen día"]]},
+  {"id": "from-german", "kind": "translation", "ask": "Translate into English: \"Das Wetter ist heute sehr schön.\"", "expect": [["weather"], ["today"]]},
+  {"id": "to-chinese", "kind": "translation", "ask": "Translate into Chinese: \"I would like a cup of hot tea.\"", "expect": [["茶"]], "scripts": ["han"]},
+  {"id": "to-japanese", "kind": "translation", "ask": "Translate into Japanese: \"Thank you very much.\"", "expect": [["ありがとう"]], "scripts": ["han", "kana"]},
+
+  {"id": "beijing", "kind": "chinese and emoji", "ask": "中国的首都是哪里？只回答城市名。", "expect": [["北京"]], "answer_in": "han", "shape": {"max_words": 3}},
+  {"id": "blue-sky", "kind": "chinese and emoji", "ask": "请用一两句话解释为什么天空是蓝色的。", "expect": [["散射"]], "answer_in": "han"},
+  {"id": "cake-emoji", "kind": "chinese and emoji", "ask": "What does 🎂 usually mean in a message?", "expect": [["birthday"]]},
+  {"id": "beach-emoji", "kind": "chinese and emoji", "ask": "Reply with exactly three emoji that fit a beach holiday, and no words.", "shape": "no_letters"},
+
+  {"id": "three-bullets", "kind": "instructions", "ask": "Why is walking every day good for you? Answer in exactly three bullet points.", "shape": {"bullets": 3}},
+  {"id": "json-array", "kind": "instructions", "ask": "Give the three primary colours of light as a JSON array of lowercase strings, and nothing else.", "expect": [["red"], ["green"], ["blue"]], "shape": "json"},
+  {"id": "short-sea", "kind": "instructions", "ask": "Describe the sea in one sentence of no more than 15 words.", "shape": {"max_words": 15}},
+  {"id": "one-word", "kind": "instructions", "ask": "Reply with only the word PINEAPPLE, in capital letters.", "shape": {"exactly": "PINEAPPLE"}},
+  {"id": "seasons", "kind": "instructions", "ask": "Name the four seasons, one per line, and nothing else.", "expect": [["spring"], ["summer"], ["autumn", "fall"], ["winter"]], "shape": {"lines": 4}},
+  {"id": "lowercase", "kind": "instructions", "ask": "Write one short sentence about rain using only lowercase letters, with no capitals at all.", "expect": [["rain"]], "shape": "lowercase"},
+
+  {"id": "sailboat", "kind": "picture", "ask": "What is this? Answer with one colour and the object, nothing more.", "pictures": ["sailboat"], "expect": [["blue"], ["boat", "sail"]], "shape": {"max_words": 6}},
+  {"id": "teapot", "kind": "picture", "ask": "What is this? Answer with one colour and the object, nothing more.", "pictures": ["teapot"], "expect": [["yellow"], ["teapot", "tea pot"]], "shape": {"max_words": 6}},
+  {"id": "middle-shape", "kind": "picture", "ask": "Three shapes stand in a row. What are the colour and shape of the middle one?", "pictures": ["shapes"], "expect": [["green"], ["square"]]},
+  {"id": "count-dots", "kind": "picture", "ask": "How many black dots are there?", "pictures": ["dots"], "expect": [["5", "five"]]},
+  {"id": "tallest-bar", "kind": "picture", "ask": "Which colour is the tallest bar in this chart?", "pictures": ["bars"], "expect": [["orange"]]},
+  {"id": "traffic-light", "kind": "picture", "ask": "Which light is lit on this traffic light, and should a driver stop or go?", "pictures": ["traffic-light"], "expect": [["green"], ["go"]]},
+  {"id": "digits", "kind": "picture", "ask": "What number does this display show?", "pictures": ["digits"], "expect": [["42"]]},
+  {"id": "picture-order", "kind": "picture", "ask": "Which of these two pictures shows something that floats on water, the first or the second?", "pictures": ["teapot", "sailboat"], "expect": [["second"]]}
+]

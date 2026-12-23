@@ -1,0 +1,19 @@
+{
+  "about": "Prompts whose last pieces are 1 to 9 tokens long when the engine reads them. The words before the reply (5 tokens with thinking on, 7 with it off) are read on their own, because the last point a conversation can resume from is just before them. After a long system prompt that is already kept, a short message is a piece of 5 tokens plus its own.",
+  "cases": [
+    {"id": "capital-portugal", "ask": "What is the capital of Portugal? Reply with only the city.", "expect": ["Lisbon"]},
+    {"id": "two-plus-two", "ask": "What is 2 + 2? Reply with only the number.", "expect": ["4"]},
+    {"id": "opposite", "ask": "What is the opposite of hot? Reply with one lowercase word.", "expect": ["cold"]},
+    {"id": "chinese", "ask": "法国的首都是哪里？只回答城市名。", "expect": ["巴黎"]},
+    {"id": "message-1-token", "system": true, "ask": "France", "expect": ["Paris"]},
+    {"id": "message-1-token-again", "system": true, "ask": "Japan", "expect": ["Tokyo"]},
+    {"id": "message-2-tokens", "system": true, "ask": "South Korea", "expect": ["Seoul"]},
+    {"id": "message-2-tokens-again", "system": true, "ask": "New Zealand", "expect": ["Wellington"]},
+    {"id": "message-3-tokens", "system": true, "ask": "Papua New Guinea", "expect": ["Port Moresby"]},
+    {"id": "message-4-tokens", "system": true, "ask": "Trinidad and Tobago", "expect": ["Port of Spain", "Port-of-Spain"]},
+    {"id": "thinking-sum", "thinking": true, "ask": "What is 3 + 4? Reply with only the number.", "expect": ["7"]},
+    {"id": "thinking-capital", "thinking": true, "system": true, "ask": "Spain", "expect": ["Madrid"]}
+  ],
+  "system": "You are a geography quiz helper for a school class. Each message from the user is the name of a country and nothing else. Reply with the name of that country's capital city, spelled in English, and nothing else: no punctuation, no greeting, no explanation and no other words. If the user writes something that is not the name of a country, reply with the single word UNKNOWN. Never ask a question back, and never repeat the name of the country in your reply.",
+  "sweep": {"ask": "Ignore the text above. What is the capital of France? Reply with only the city.", "passage": "rabbit-hole", "pad": " yes", "expect": ["Paris"], "over": 16, "short": [512, 1024], "full": [256, 512, 1024, 2048, 4096]}
+}

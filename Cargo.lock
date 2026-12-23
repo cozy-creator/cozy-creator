@@ -835,7 +835,9 @@ name = "cozy-journeys"
 version = "0.30.0-dev"
 dependencies = [
  "api",
+ "base64",
  "clap",
+ "futures-util",
  "getrandom 0.4.3",
  "hex",
  "jiff",

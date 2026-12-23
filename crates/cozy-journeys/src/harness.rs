@@ -365,7 +365,7 @@ pub fn parse_last_json(raw: &str) -> Result<Value, serde_json::Error> {
     }
 }
 
-fn compact_error(rec: &StepRecord) -> String {
+pub(crate) fn compact_error(rec: &StepRecord) -> String {
     let body = if !rec.stderr.trim().is_empty() {
         rec.stderr.trim()
     } else {
