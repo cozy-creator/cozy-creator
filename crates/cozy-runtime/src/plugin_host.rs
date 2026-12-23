@@ -2351,18 +2351,41 @@ impl PluginHost {
 
             if let Some(resolve_custom) = pkg.resolve_request_adapters() {
                 let t_swap = Instant::now();
-                if let Some(resolved) = resolve_custom(
+                let caller = crate::lora_slots::custom_caller_view(&mount_plan, &run_weights)?;
+                // The composed header hashes the ordered graph (including exact strengths)
+                // and its tensors. Any change, including removal, needs a fresh package set.
+                let incoming = caller.map(|(ck, component)| {
+                    WarmAdapterKey::new(component, &ck.id().sha256, "composed", 1.0)
+                });
+                let changed = incoming.as_slice() != lease.active_adapters.as_slice();
+                if let Some(mut resolved) = resolve_custom(
                     &call.hints,
                     &run_weights,
-                    lease.custom_adapter_fingerprint.as_deref(),
+                    if changed {
+                        None
+                    } else {
+                        lease.custom_adapter_fingerprint.as_deref()
+                    },
                 )
                 .map_err(model_error_to_strassen)?
                 {
+                    if let Some((ck, component)) = caller {
+                        crate::lora_slots::append_caller_loras(
+                            spec.title,
+                            ck,
+                            component,
+                            &mut resolved.loras,
+                            lease.host.store().as_ref(),
+                            &mount_plan.default_slot,
+                            &run_weights,
+                        )?;
+                    }
                     lease
                         .host
                         .sync_loras(&resolved.loras)
                         .map_err(model_error_to_strassen)?;
                     let inv = lease.host.last_weight_invalidation();
+                    lease.active_adapters = incoming.into_iter().collect();
                     lease.custom_adapter_fingerprint = Some(resolved.fingerprint);
                     lease.active_loras = resolved.loras;
                     lease.custom_adapter_resources = resolved.resources;
@@ -2377,6 +2400,10 @@ impl PluginHost {
                         swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
                         "EntrypointHost updated custom request adapter stack on warm session"
                     );
+                } else if changed {
+                    return Err(Error::Weights(
+                        "package reused its adapter stack after a caller LoRA change".into(),
+                    ));
                 }
             } else {
                 let requested_adapters = crate::lora_slots::transformer_adapter_keys(&lora_slots);
@@ -2562,6 +2589,21 @@ impl PluginHost {
                         });
 
                 let mut meta = plugin_ctx.run_meta().clone();
+                let callers: Vec<_> = lease
+                    .active_loras
+                    .adapters()
+                    .iter()
+                    .filter(|a| a.name.starts_with("caller:"))
+                    .map(|a| {
+                        serde_json::json!({
+                            "name": a.name, "strength": a.strength, "targets": a.len(),
+                        })
+                    })
+                    .collect();
+                if !callers.is_empty() {
+                    meta.extra_doc_fields
+                        .insert("caller_adapters".into(), Value::Array(callers));
+                }
                 let emitted_images = plugin_ctx.take_emitted_images();
                 let emitted_videos = plugin_ctx.take_emitted_videos();
                 let emitted_sidecars = plugin_ctx.take_emitted_sidecars();

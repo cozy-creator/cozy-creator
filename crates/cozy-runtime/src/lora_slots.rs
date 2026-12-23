@@ -25,6 +25,8 @@ use crate::warm_cache::{WarmAdapterKey, canonical_f32_bits};
 #[derive(Debug, Deserialize)]
 struct ComposedAdapterGraph {
     #[serde(default)]
+    format: String,
+    #[serde(default)]
     layers: Vec<ComposedAdapterLayer>,
     #[serde(default)]
     adapters: Vec<ComposedAdapterRef>,
@@ -51,6 +53,10 @@ struct ComposedAdapterRef {
     strength: f64,
     #[serde(default)]
     component: String,
+    #[serde(default)]
+    pdd: bool,
+    #[serde(default)]
+    kind: String,
 }
 
 const COMPOSED_VIEW_COMPONENTS: &[&str] = &[
@@ -333,11 +339,178 @@ pub fn transformer_adapter_keys(
         .collect()
 }
 
+/// Caller `--lora` attachments live in the mounted base's graph. The remaining
+/// slots are package-owned (e.g. plate and Turbo) and must not be applied twice.
+/// A package may mount a different primary from the first promoted child.
+pub(crate) fn custom_caller_view<'a>(
+    plan: &'a strassen_model::EntrypointMountPlan,
+    weights: &'a strassen_model::WeightSlots,
+) -> Result<Option<(&'a Checkpoint, &'a str)>> {
+    let mut selected = None;
+    for (bound, ck) in weights.checkpoints() {
+        for comp in ck
+            .components()
+            .iter()
+            .filter(|c| c.assets.contains_key(COMPOSED_ADAPTER_GRAPH_ASSET))
+        {
+            let Some((slot, Some(component))) = &plan.primary_quant_slot else {
+                return Err(Error::Weights(
+                    "caller LoRA has no declared primary component".into(),
+                ));
+            };
+            let primary_sha = plan
+                .warm_key
+                .as_ref()
+                .and_then(|k| k.primary_sha.as_deref())
+                .or_else(|| weights.checkpoint(slot).map(|c| c.id().sha256.as_str()));
+            if Some(ck.id().sha256.as_str()) != primary_sha || &comp.name != component {
+                return Err(Error::Weights(format!(
+                    "caller LoRA on {bound}:{} is outside the selected primary {slot}:{component}",
+                    comp.name
+                )));
+            }
+            // Several promoted names may point at exactly the same view.
+            selected = Some((ck.as_ref(), component.as_str()));
+        }
+    }
+    Ok(selected)
+}
+
+/// The engine emits one ordered graph and one pair of grafted tensors per
+/// nonzero layer. Check it before loading any factors into a package stack.
+fn validate_caller_graph(
+    graph: &ComposedAdapterGraph,
+    comp: &tensorfs::format::Component,
+    weights: &strassen_model::WeightSlots,
+) -> Result<()> {
+    if graph.format != "cozy.model.lora/1" || graph.adapters.is_empty() {
+        return Err(Error::Weights("invalid or empty caller LoRA graph".into()));
+    }
+    let mut aliases = BTreeMap::new();
+    let mut refs = BTreeSet::new();
+    for (index, ad) in graph.adapters.iter().enumerate() {
+        let strength = ad.strength as f32;
+        if ad.component != comp.name
+            || ad.kind != "lora"
+            || ad.pdd
+            || !ad
+                .reference
+                .strip_prefix("sha256:")
+                .is_some_and(tensorfs::format::is_digest)
+            || !strength.is_finite()
+            || (strength == 0.0 && ad.strength != 0.0)
+        {
+            return Err(Error::Weights(format!(
+                "unsupported caller adapter {index} for {:?}: expected a finite ordinary LoRA on that component",
+                comp.name
+            )));
+        }
+        if strength == 0.0 {
+            continue;
+        }
+        // Graph refs are immutable checkpoint IDs. Do not infer identity from
+        // display names or compare the caller with an arbitrary name suffix.
+        if !refs.insert(&ad.reference)
+            || weights
+                .checkpoints()
+                .any(|(_, ck)| ck.id().id() == ad.reference)
+        {
+            return Err(Error::Weights(format!(
+                "duplicate caller adapter {}",
+                ad.reference
+            )));
+        }
+        aliases.insert(format!("adapter_{index}"), ad.strength);
+    }
+    let mut used = BTreeSet::new();
+    let mut expected = BTreeSet::new();
+    let mut targets = BTreeSet::new();
+    for layer in &graph.layers {
+        if layer.component != comp.name
+            || aliases.get(&layer.adapter) != Some(&layer.strength)
+            || layer.dora
+            || layer.kron.is_some()
+            || layer.rank == 0
+            || !((layer.alpha as f32) * (layer.strength as f32)).is_finite()
+        {
+            return Err(Error::Weights(format!(
+                "unsupported or inconsistent caller LoRA layer {}:{}",
+                layer.adapter, layer.target
+            )));
+        }
+        let target = strassen::adapter::canonicalize_module_key(&layer.target);
+        if !targets.insert((&layer.adapter, target.replace('.', "_"))) {
+            return Err(Error::Weights(format!(
+                "duplicate caller LoRA target {}",
+                layer.target
+            )));
+        }
+        used.insert(&layer.adapter);
+        for role in ["lora_A", "lora_B"] {
+            expected.insert(format!("{}.{role}.{}.weight", layer.target, layer.adapter));
+        }
+    }
+    if used.len() != aliases.len() {
+        return Err(Error::Weights("caller adapter has no active layers".into()));
+    }
+    for t in &comp.tensors {
+        if !expected.remove(&t.key)
+            && (t.key.contains(".adapter_") || parse_lora_key(&t.key).is_some())
+        {
+            return Err(Error::Weights(format!(
+                "unexpected caller LoRA factor {}",
+                t.key
+            )));
+        }
+    }
+    if let Some(key) = expected.first() {
+        return Err(Error::Weights(format!("missing caller LoRA factor {key}")));
+    }
+    Ok(())
+}
+
+pub(crate) fn append_caller_loras(
+    label: &str,
+    ck: &Checkpoint,
+    component: &str,
+    stack: &mut Arc<LoraSet>,
+    store: &dyn strassen::author::WeightResolver,
+    slot: &str,
+    weights: &strassen_model::WeightSlots,
+) -> Result<()> {
+    let adapters =
+        load_composed_view_loras_for_component(ck, component, label, 1.0, Some(weights))?;
+    if stack.is_empty() && !adapters.is_empty() {
+        *stack = LoraSet::empty_arc();
+    }
+    for mut adapter in adapters {
+        for target in adapter.target_modules() {
+            let layer = adapter
+                .get(target)
+                .ok_or_else(|| Error::Weights(format!("invalid caller LoRA target {target:?}")))?;
+            let meta = store
+                .resolve(slot, &format!("{target}.weight"))
+                .map_err(|e| Error::Weights(format!("caller LoRA target {slot}:{target}: {e}")))?;
+            if meta.shape.as_deref() != Some(&[layer.out_features, layer.in_features]) {
+                return Err(Error::Weights(format!(
+                    "caller LoRA target {slot}:{target} shape mismatch"
+                )));
+            }
+        }
+        adapter.name = format!("caller:{}:{}", ck.id().sha256, adapter.name);
+        Arc::get_mut(stack)
+            .ok_or_else(|| Error::Weights("package returned a shared adapter set".into()))?
+            .push(adapter);
+    }
+    Ok(())
+}
+
 fn load_composed_view_loras_for_component(
     checkpoint: &Checkpoint,
     comp_name: &str,
     model_label: &str,
     strength_scale: f32,
+    custom: Option<&strassen_model::WeightSlots>,
 ) -> Result<Vec<LoraAdapter>> {
     if !strength_scale.is_finite() {
         return Err(Error::Weights(format!(
@@ -362,6 +535,9 @@ fn load_composed_view_loras_for_component(
         ))
     })?;
 
+    if let Some(weights) = custom {
+        validate_caller_graph(&graph, comp, weights)?;
+    }
     let mut layers_by_alias: BTreeMap<String, Vec<&ComposedAdapterLayer>> = BTreeMap::new();
     for layer in &graph.layers {
         if layer.component != comp_name {
@@ -539,6 +715,7 @@ fn load_composed_view_loras(
                 comp_name,
                 model_label,
                 strength_scale,
+                None,
             )?);
         }
     }
@@ -968,6 +1145,107 @@ mod tests {
         assert_eq!(comp_deltas.len(), 1);
         assert!((comp_deltas[0].strength - 0.85).abs() < 1e-6);
         assert!((comp_deltas[0].effective_scale - 6.8).abs() < 1e-5); // strength 0.85 * alpha 16 / rank 2
+
+        // A package-owned adapter and an engine-composed caller adapter may
+        // legitimately target the same projection of the selected reference trunk.
+        let mut view = composed_ck.component("transformer").unwrap().clone();
+        view.name = "transformer_ref".into();
+        view.tensors[0].key = "mode_blocks.image.0.ff.linear_in.base_layer.weight".into();
+        let mut graph = graph;
+        graph["format"] = json!("cozy.model.lora/1");
+        graph["adapters"][0]["component"] = json!("transformer_ref");
+        graph["adapters"][0]["kind"] = json!("lora");
+        graph["adapters"][0]["strength"] = json!(-0.25);
+        graph["layers"][0]["component"] = json!("transformer_ref");
+        graph["layers"][0]["strength"] = json!(-0.25);
+        let mut weights = strassen_model::WeightSlots::new();
+        weights.insert_checkpoint("plate", Arc::clone(&h3_lora_ck), None);
+        graph["adapters"][0]["ref"] = json!(h3_lora_ck.id().id());
+        let duplicate = serde_json::from_value(graph.clone()).unwrap();
+        assert!(validate_caller_graph(&duplicate, &view, &weights).is_err());
+        graph["adapters"][0]["ref"] = json!(flux3_lora_ck.id().id());
+        view.assets.insert(
+            COMPOSED_ADAPTER_GRAPH_ASSET.into(),
+            store
+                .put_bytes(&serde_json::to_vec(&graph).unwrap())
+                .unwrap(),
+        );
+        let caller = make_ck(view.clone());
+        let mounted = strassen::author::CheckpointWeightStore::from_checkpoint(
+            "model",
+            Arc::clone(&caller),
+            "transformer_ref",
+        )
+        .unwrap();
+        let plan = strassen_model::EntrypointMountPlan {
+            primary_quant_slot: Some(("model".into(), Some("transformer_ref".into()))),
+            ..Default::default()
+        };
+        assert!(custom_caller_view(&plan, &weights).unwrap().is_none());
+        weights.insert_checkpoint("model", Arc::clone(&caller), None);
+        weights.insert_checkpoint("primary", Arc::clone(&caller), None);
+        let (active, component) = custom_caller_view(&plan, &weights).unwrap().unwrap();
+        let empty = LoraSet::empty_arc();
+        let mut caller_only = Arc::clone(&empty);
+        append_caller_loras(
+            "test",
+            active,
+            component,
+            &mut caller_only,
+            &mounted,
+            "model",
+            &weights,
+        )
+        .unwrap();
+        assert_eq!(caller_only.len(), 1);
+        assert!(empty.is_empty());
+        let mut stack = Arc::new((*comp_set).clone());
+        append_caller_loras(
+            "test", active, component, &mut stack, &mounted, "model", &weights,
+        )
+        .unwrap();
+        let deltas = stack.deltas_for("mode_blocks.image.0.ff.linear_in");
+        assert_eq!(deltas.len(), 2);
+        assert!((deltas[0].effective_scale - 6.8).abs() < 1e-5);
+        assert_eq!(deltas[1].effective_scale, -2.0);
+        // One mounted base, adding and removing the caller. Each update is
+        // rank 2 with both factors constant, so every B*A coefficient is 0.25.
+        for (set, scale) in [
+            (&comp_set, 6.8f32),
+            (&stack, 4.8),
+            (&stack, 4.8),
+            (&comp_set, 6.8),
+            (&caller_only, -2.0),
+            (&empty, 0.0),
+        ] {
+            mounted.set_adapters(Arc::clone(set)).unwrap();
+            let values = mounted
+                .read_f32("model", "mode_blocks.image.0.ff.linear_in.weight")
+                .unwrap();
+            assert!(
+                values
+                    .iter()
+                    .all(|v| (*v - (0.1 + 0.25 * scale)).abs() < 1e-5)
+            );
+        }
+        weights.insert_checkpoint("unexpected", Arc::clone(&composed_ck), None);
+        assert!(custom_caller_view(&plan, &weights).is_err());
+        let check = |g: &Value, c: &Component| {
+            validate_caller_graph(&serde_json::from_value(g.clone()).unwrap(), c, &weights)
+        };
+        let mut conflicting = graph.clone();
+        conflicting["layers"][0]["strength"] = json!(0.5);
+        assert!(check(&conflicting, &view).is_err());
+        let mut extra = view.clone();
+        let mut hidden = view.tensors[1].clone();
+        hidden.key = "other.lora_A.adapter_0.weight".into();
+        extra.tensors.push(hidden);
+        assert!(check(&graph, &extra).is_err());
+        graph["layers"].as_array_mut().unwrap().clear();
+        assert!(check(&graph, &view).is_err());
+        graph["adapters"][0]["strength"] = json!(0.0);
+        view.tensors.truncate(1);
+        assert!(check(&graph, &view).is_ok());
 
         // Adapter keys are deterministic and distinguish strength changes.
         let keys_a = transformer_adapter_keys(&comp_slots);
