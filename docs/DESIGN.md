@@ -786,7 +786,7 @@ Three bottlenecks were resolved in `cr-469`: (1) `cozy-model-catalog` `minimax-h
 
 - **Live Workstation (`~/.cozy` default home — never set `COZY_HOME`):**
   - Keep the main checkout directly on the active `rc/*` branch with `dev = true` at the top of `~/.cozy/config.toml` and `development_web = "127.0.0.1:5173"` under `[calcifer]`.
-  - Run [`scripts/dev-local.sh`](../scripts/dev-local.sh) (or `cozy-dev-local.service` + `cozy-dev-web.service`) so Calcifer compiles cleanly, restarts only when idle via `scripts/restart-calcifer-when-idle.py`, and serves live Vite HMR over Calcifer's own origin (`cozy open`).
+  - Run [`scripts/dev-local.sh`](../scripts/dev-local.sh) (or `cozy-dev-local.service` + `cozy-dev-web.service`) so Calcifer compiles cleanly, restarts only when idle via `scripts/restart-calcifer-when-idle.sh`, and serves live Vite HMR over Calcifer's own origin (`cozy open`).
   - Do all feature work in isolated git worktrees (`~/worktrees/cozy-creator/<issue>-<slug>`).
 - **Encrypted Project Storage (`project-vault` & `project-mount`):**
   - Every project uses the identical logical Automerge + SQLite (`project.db`) format across OSes. Optional encryption layers `securefs` 2.0.0 lite (static musl+libfuse helper on Linux, WinFsp 2.1 on Windows — prepared and hash-verified via `scripts/prepare-securefs.py`) or native AES-256 encrypted APFS sparsebundle via `hdiutil` on macOS (zero macFUSE required). A dedicated supervisor role (`project_mount::run_supervisor()`) watches the controller PID and tears down unlocked mounts automatically on controller death; zero-knowledge `VaultPeer` sync replicates only ciphertext across peers (`J7a`).

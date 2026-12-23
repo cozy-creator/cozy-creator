@@ -142,7 +142,6 @@ fi
 #    sdk/python/ (legacy e2e/ + release-gate/ suites retired in xs-274).
 allowed_scripts_py=(
   scripts/oracle-parity.py
-  scripts/restart-calcifer-when-idle.py
 )
 
 is_allowed_py() {
