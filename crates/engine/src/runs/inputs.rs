@@ -977,7 +977,7 @@ mod tests {
 
     #[test]
     fn refuses_retired_instructions_and_h3_multi_beat_fields_loudly_at_engine_admission() {
-        // 1. Qwen-Image 2: `instructions` and `keep_unchanged` refuse loudly with `option_retired`.
+        // 1. Qwen-Image 2: `instructions`, `keep_unchanged`, and `transparent` refuse loudly with `option_retired`.
         let qwen_iface = api::builtins::find("qwen-image-2").expect("qwen-image-2").interface_value();
         let qwen_entry = api::interface::entrypoint(&qwen_iface, "generate").expect("qwen generate");
         for mut payload in [
@@ -988,6 +988,13 @@ mod tests {
             let e_prep = validate_and_normalize_request_with_interface(Some(&qwen_iface), qwen_entry, Some("_/qwen-image-2"), &mut payload, &[]).unwrap_err();
             assert_eq!((e_draft.code, e_prep.code), (OPTION_RETIRED_CODE, OPTION_RETIRED_CODE));
             assert!(e_prep.message.contains("prompt"), "{}", e_prep.message);
+        }
+        {
+            let mut payload = json!({"prompt": "lighthouse", "transparent": true});
+            let e_draft = validate_request_inputs_with_interface(Some(&qwen_iface), qwen_entry, Some("_/qwen-image-2"), &payload, &[]).unwrap_err();
+            let e_prep = validate_and_normalize_request_with_interface(Some(&qwen_iface), qwen_entry, Some("_/qwen-image-2"), &mut payload, &[]).unwrap_err();
+            assert_eq!((e_draft.code, e_prep.code), (OPTION_RETIRED_CODE, OPTION_RETIRED_CODE));
+            assert!(e_prep.message.contains("transparent") && e_prep.message.contains("birefnet"), "{}", e_prep.message);
         }
 
         // 2. MiniMax-H3: `instructions`, `summary`, `beats`, `soundscape`, `music`, `face_identity`.

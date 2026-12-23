@@ -300,13 +300,13 @@ pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
             .or_else(|| retired_option_reason(call.package, &lower))
         {
             // Existing saved canvas boxes may still have a retired boolean toggle
-            // (`keep_unchanged` / `snapback` / `diff_snapback` / `face_identity`) persisted from
-            // an earlier release; strip those silently on project boxes (`call.own.is_some()`),
-            // but NEVER silently drop retired prompt/schema fields (`instructions`, `summary`,
-            // `beats`, `soundscape`, `music`, etc.) — fail loudly instead.
+            // (`keep_unchanged` / `snapback` / `diff_snapback` / `face_identity` / `transparent`)
+            // persisted from an earlier release; strip those silently on project boxes
+            // (`call.own.is_some()`), but NEVER silently drop retired prompt/schema fields
+            // (`instructions`, `summary`, `beats`, `soundscape`, `music`, etc.) — fail loudly instead.
             let is_legacy_toggle = matches!(
                 lower.as_str(),
-                "keep_unchanged" | "snapback" | "diff_snapback" | "face_identity"
+                "keep_unchanged" | "snapback" | "diff_snapback" | "face_identity" | "transparent"
             );
             if call.own.is_none() || !is_legacy_toggle {
                 return Err(Error::new(Kind::Usage, "option_retired", format!("{}: {reason}", call.name))
@@ -2928,6 +2928,65 @@ mod tests {
         };
         let bound_clean = bind(&direct_legacy_clean).unwrap();
         assert!(!bound_clean.payload.contains_key("keep_unchanged"));
+
+        // 5. Owner decision (2026-12-23): `transparent` on `qwen-image-2` refuses loudly on direct
+        //    `cozy run` (`own: None`), strips cleanly on existing saved canvas boxes (`own: Some(0)`),
+        //    and is hidden/stripped even when declared on an older published Hub manifest.
+        let transparent_fields: Map<String, Value> =
+            serde_json::from_value(json!({"prompt": "a cat", "transparent": true})).unwrap();
+        let direct_transparent = Call {
+            fields: &transparent_fields,
+            own: None,
+            ..direct_qwen
+        };
+        let err_transparent = bind(&direct_transparent).unwrap_err();
+        assert_eq!(err_transparent.kind, Kind::Usage);
+        assert_eq!(err_transparent.code, "option_retired");
+        assert!(err_transparent.message.contains("transparent"));
+        assert!(err_transparent.message.contains("birefnet"));
+        assert!(!err_transparent.message.contains("Owner decision"));
+        assert!(!err_transparent.message.contains("2026-"));
+
+        let saved_transparent = Call { own: Some(0), ..direct_transparent };
+        let bound_saved_transparent = bind(&saved_transparent).unwrap();
+        assert!(!bound_saved_transparent.payload.contains_key("transparent"));
+        assert!(bound_saved_transparent.warnings.is_empty());
+
+        let legacy_transparent_callable: Callable = serde_json::from_value(json!({
+            "name": "image",
+            "request": {
+                "fields": [
+                    {"name": "prompt", "type": {"prompt": ["image"]}, "wire": "optional"},
+                    {"name": "transparent", "type": "bool", "wire": "optional", "default": false}
+                ]
+            }
+        }))
+        .unwrap();
+        let saved_legacy_transparent = Call {
+            callable: &legacy_transparent_callable,
+            own: Some(0),
+            ..direct_transparent
+        };
+        let bound_legacy_transparent = bind(&saved_legacy_transparent).unwrap();
+        assert!(!bound_legacy_transparent.payload.contains_key("transparent"));
+        assert!(bound_legacy_transparent.warnings.is_empty());
+        assert!(!foreseen(&saved_legacy_transparent).contains_key("transparent"));
+
+        let direct_legacy_transparent = Call {
+            callable: &legacy_transparent_callable,
+            own: None,
+            ..direct_transparent
+        };
+        assert_eq!(bind(&direct_legacy_transparent).unwrap_err().code, "option_retired");
+
+        let direct_legacy_transparent_clean = Call {
+            callable: &legacy_transparent_callable,
+            fields: &clean_fields,
+            own: None,
+            ..direct_qwen
+        };
+        let bound_transparent_clean = bind(&direct_legacy_transparent_clean).unwrap();
+        assert!(!bound_transparent_clean.payload.contains_key("transparent"));
     }
 
     #[test]

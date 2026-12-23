@@ -270,11 +270,46 @@ mod tests {
         .unwrap_err();
         assert!(matches!(unknown, SchemaError::UnknownField { .. }));
 
-        // Retired field check at spec level
+        // Retired field check at spec and typed-input levels
         let err = models::qwen_image_2::SPEC
             .check_retired_field(Some("generate"), "keep_unchanged")
             .unwrap_err();
         assert!(matches!(err, SchemaError::RetiredField { .. }));
+
+        let transparent_spec_err = models::qwen_image_2::SPEC
+            .check_retired_field(Some("generate"), "transparent")
+            .unwrap_err();
+        assert!(matches!(
+            transparent_spec_err,
+            SchemaError::RetiredField { ref field, ref reason, .. }
+                if field == "transparent" && reason.contains("birefnet")
+        ));
+        for err in [
+            models::qwen_image_2::GenerateInput::from_wire_value(json!({
+                "prompt": "glass orb",
+                "transparent": true
+            }))
+            .unwrap_err(),
+            models::qwen_image_2::GenerateTurboInput::from_wire_value(json!({
+                "prompt": "glass orb",
+                "transparent": true
+            }))
+            .unwrap_err(),
+            models::qwen_image_2::ImageInput::from_wire_value(json!({
+                "prompt": "glass orb",
+                "transparent": true
+            }))
+            .unwrap_err(),
+        ] {
+            assert!(
+                matches!(
+                    err,
+                    SchemaError::RetiredField { ref field, ref reason, .. }
+                        if field == "transparent" && reason.contains("birefnet")
+                ),
+                "qwen-image-2 must loudly reject retired `transparent`: {err:?}"
+            );
+        }
     }
 
     #[test]

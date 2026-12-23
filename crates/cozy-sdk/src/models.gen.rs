@@ -2174,8 +2174,6 @@ pub struct QwenImage2GenerateRequest {
     pub seed: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_frame: Option<QwenImage2GenerateEditFrame>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transparent: Option<bool>,
 }
 
 impl ModelRequest for QwenImage2GenerateRequest {
@@ -2204,8 +2202,6 @@ pub struct QwenImage2GenerateTurboRequest {
     pub seed: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_frame: Option<QwenImage2GenerateTurboEditFrame>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transparent: Option<bool>,
 }
 
 impl ModelRequest for QwenImage2GenerateTurboRequest {
@@ -2236,8 +2232,6 @@ pub struct QwenImage2ImageRequest {
     pub seed: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_frame: Option<QwenImage2ImageEditFrame>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transparent: Option<bool>,
 }
 
 impl ModelRequest for QwenImage2ImageRequest {

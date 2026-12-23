@@ -14,11 +14,10 @@ pub mod pdd;
 
 pub use entrypoints::{
     GENERATE, GENERATE_REGISTRATION, GENERATE_TURBO, GENERATE_TURBO_REGISTRATION, IMAGE,
-    IMAGE_REGISTRATION, QWEN2_MAX_REFERENCES, QWEN2_TRANSPARENT_PROMPT_PREFIX,
-    QWEN2_TRANSPARENT_PROMPT_SUFFIX, QWEN2_UPSCALE_MAX_EXTRA_REFERENCES, Qwen2ResolvedLayout,
-    Qwen2ResolvedRef, UPSCALE, UPSCALE_REGISTRATION, calculate_qwen2_reference_dimensions,
-    default_steps, estimate_qwen2_text_tokens, package, qwen_image_2_text_encode_request,
-    qwen2_latent_noise_spec, resolve_qwen_image_2_size, wrap_qwen_image_2_transparent_prompt,
+    IMAGE_REGISTRATION, QWEN2_MAX_REFERENCES, QWEN2_UPSCALE_MAX_EXTRA_REFERENCES,
+    Qwen2ResolvedLayout, Qwen2ResolvedRef, UPSCALE, UPSCALE_REGISTRATION,
+    calculate_qwen2_reference_dimensions, default_steps, estimate_qwen2_text_tokens, package,
+    qwen_image_2_text_encode_request, qwen2_latent_noise_spec, resolve_qwen_image_2_size,
 };
 pub use model::{forward_prefix, forward_step};
 pub use pdd::{
