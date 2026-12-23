@@ -1695,3 +1695,37 @@ fn repetition_and_presence_penalties_cover_full_sequence_beyond_64_tokens() {
         "token #0 must still be penalized by repeat penalty at token #100!"
     );
 }
+
+#[test]
+fn unmarked_encoder_calls_bypass_a_populated_entry() {
+    let cfg = default_qwen3_config();
+    let store = Arc::new(CheckpointWeightStore::new());
+    populate_qwen3_weights(&store, "text_encoder", &cfg, false);
+    let mut session = cpu_session(store, None);
+    for (iteration, expected_hits) in [0, 0, 0, 1].into_iter().enumerate() {
+        let mut host = SessionRequestHost::new(&mut session)
+            .with_slot_config("text_encoder", &cfg)
+            .unwrap()
+            .with_tokenizer("text_encoder", make_tokenizer());
+        with_request(&mut host, |req| {
+            block_on(async {
+                let spec = TextEncode::chat(&qwen3::MODEL, "alpine lake")
+                    .with_taps(Taps::single(Tap::FinalNorm));
+                match iteration {
+                    0 | 3 => drop(req.reusable().encode_text("text_encoder", &spec).await?),
+                    1 => drop(req.encode_text("text_encoder", &spec).await?),
+                    _ => drop(req.encode_texts("text_encoder", &[spec]).await?),
+                }
+                strassen::prelude::Result::Ok(())
+            })
+        })
+        .unwrap();
+        drop(host);
+        assert_eq!(
+            session.reusable_cache_hits(),
+            expected_hits,
+            "call {iteration}"
+        );
+        assert_eq!(session.reusable_cache_misses(), 1, "call {iteration}");
+    }
+}

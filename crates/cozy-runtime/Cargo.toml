@@ -23,52 +23,26 @@ path = "src/bin/bench_ulysses.rs"
 default = ["wasm"]
 # Sandboxed WebAssembly Component Model plugin execution via `cozy-wasm-host` (zero `unsafe`, zero WASI).
 wasm = ["cozy-wasm-host/wasm"]
-# Real CUDA Driver / cuBLASLt / NCCL / Strassen kernel sidecar + varena VMM GPU execution across all Tier-1 + Tier-2 models.
+# Real CUDA Driver / cuBLASLt / NCCL / Strassen kernel sidecar + varena VMM GPU execution.
 cuda = [
     "varena/cuda",
     "strassen/cuda",
     "strassen-components/cuda",
     "strassen-llm/cuda",
     "strassen-model/cuda",
-    "anima/cuda",
-    "birefnet/cuda",
-    "face-detailer/cuda",
-    "face-swap/cuda",
-    "fibo-2/cuda",
-    "flux-2/cuda",
     "flux-3-klein/cuda",
-    "hidream-o1/cuda",
-    "hunyuan-image-3/cuda",
-    "hy-nomas/cuda",
-    "ideogram-4-6/cuda",
-    "kandinsky-6/cuda",
-    "krea-2/cuda",
-    "minimax-h3/cuda",
-    "moss-image/cuda",
-    "ltx-2-5/cuda",
-    "qwen-image-2/cuda",
-    "qwen-lm/cuda",
-    "relayvsr/cuda",
-    "sdxl/cuda",
-    "steppe-h3-video/cuda",
-    "upscale-dat2/cuda",
 ]
-# Real Apple Silicon Metal / MPS GPU execution for SDXL and FLUX.2 (`flux-2-klein-4b`, etc.).
+# Real Apple Silicon Metal / MPS GPU execution.
 metal = [
     "varena/metal",
     "strassen/metal",
     "strassen-components/metal",
     "strassen-model/metal",
-    "qwen-lm/metal",
-    "sdxl/metal",
-    "flux-2/metal",
 ]
 
 [dependencies]
 api = { workspace = true, default-features = false }
-anima = { path = "../models/anima" }
 base64.workspace = true
-birefnet = { path = "../models/birefnet" }
 clap.workspace = true
 cozy-model-catalog.workspace = true
 cozy-plugin-spec.workspace = true
@@ -80,26 +54,7 @@ strassen-llm = { workspace = true }
 strassen-media.workspace = true
 strassen-model.workspace = true
 executor-api.workspace = true
-face-detailer = { path = "../models/face-detailer" }
-face-swap = { path = "../models/face-swap" }
-fibo-2 = { path = "../models/fibo-2" }
-flux-2 = { path = "../models/flux-2" }
 flux-3-klein = { path = "../models/flux-3-klein" }
-hidream-o1 = { path = "../models/hidream-o1" }
-hunyuan-image-3 = { path = "../models/hunyuan-image-3" }
-hy-nomas = { path = "../models/hy-nomas" }
-ideogram-4-6 = { path = "../models/ideogram-4-6" }
-kandinsky-6 = { path = "../models/kandinsky-6" }
-krea-2 = { path = "../models/krea-2" }
-ltx-2-5 = { path = "../models/ltx-2.5" }
-minimax-h3 = { path = "../models/minimax-h3" }
-moss-image = { path = "../models/moss-image" }
-qwen-image-2 = { path = "../models/qwen-image-2" }
-qwen-lm = { path = "../models/qwen-lm" }
-relayvsr = { path = "../models/relayvsr" }
-sdxl = { path = "../models/sdxl" }
-steppe-h3-video = { path = "../models/steppe-h3-video" }
-upscale-dat2 = { path = "../models/upscale-dat2" }
 serde.workspace = true
 serde_json.workspace = true
 tensorfs = { workspace = true, features = ["net"] }

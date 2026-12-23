@@ -666,6 +666,7 @@ struct PreparedStreamingWindow {
 
 struct StoreState {
     slots: BTreeSet<String>,
+    slot_revisions: BTreeMap<String, u64>,
     entries: BTreeMap<(String, String), WeightEntry>,
     overrides: BTreeMap<(String, String), WeightEntry>,
     adapters: Vec<(String, AdapterOverlay)>,
@@ -678,10 +679,18 @@ struct StoreState {
     bake_engine: Option<Arc<Engine>>,
 }
 
+impl StoreState {
+    fn bump_slot_revision(&mut self, slot: &str) {
+        let rev = self.slot_revisions.entry(slot.to_owned()).or_insert(0);
+        *rev = rev.saturating_add(1);
+    }
+}
+
 impl Default for StoreState {
     fn default() -> Self {
         Self {
             slots: BTreeSet::new(),
+            slot_revisions: BTreeMap::new(),
             entries: BTreeMap::new(),
             overrides: BTreeMap::new(),
             adapters: Vec::new(),
@@ -765,14 +774,6 @@ fn validate_overlay(st: &StoreState, overlay: &AdapterOverlay) -> AuthorResult<(
                 detail: format!(
                     "LoRA/DoRA overlay on quantized '{slot}:{key}' ({}) is unsupported",
                     entry.meta.encoding
-                ),
-            }));
-        }
-        if is_cuda_bake && deltas.iter().any(|d| d.dora_magnitude.is_some()) {
-            return Err(AuthorError::Exec(ExecError::Unsupported {
-                context: format!("CheckpointWeightStore::set_adapters({slot}:{key})"),
-                detail: format!(
-                    "CUDA GPU DoRA baking for '{slot}:{key}' is unsupported before Ready"
                 ),
             }));
         }
@@ -916,6 +917,15 @@ impl CheckpointWeightStore {
             .adapter_digest_256
     }
 
+    /// Snapshot per-slot mutation revisions for slot-local plan invalidation (`AUDIT.md` #3).
+    pub fn slot_revisions(&self) -> BTreeMap<String, u64> {
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .slot_revisions
+            .clone()
+    }
+
     pub fn with_strict_slots(mut self, strict: bool) -> Self {
         self.strict_slots = strict;
         self
@@ -992,6 +1002,7 @@ impl CheckpointWeightStore {
                     st.entries.insert(k, entry);
                 }
             }
+            st.bump_slot_revision(&mount.slot);
             self.revision.fetch_add(1, Ordering::AcqRel);
             (!st.adapters.is_empty(), Arc::clone(&st.baked_cache))
         };
@@ -1099,6 +1110,7 @@ impl CheckpointWeightStore {
                     st.entries.insert(k, entry);
                 }
             }
+            st.bump_slot_revision(&slot);
             self.revision.fetch_add(1, Ordering::AcqRel);
             (!st.adapters.is_empty(), Arc::clone(&st.baked_cache))
         };
@@ -1230,6 +1242,7 @@ impl CheckpointWeightStore {
                     st.entries.insert(k, entry);
                 }
             }
+            st.bump_slot_revision(&slot);
             self.revision.fetch_add(1, Ordering::AcqRel);
             (!st.adapters.is_empty(), Arc::clone(&st.baked_cache))
         };
@@ -1290,6 +1303,7 @@ impl CheckpointWeightStore {
                     encoded_meta: None,
                 },
             );
+            st.bump_slot_revision(&slot);
             self.revision.fetch_add(1, Ordering::AcqRel);
             (!st.adapters.is_empty(), Arc::clone(&st.baked_cache))
         };
@@ -1361,6 +1375,7 @@ impl CheckpointWeightStore {
                 .remove(&(slot.to_owned(), key.to_owned()))
                 .is_some();
             if removed {
+                st.bump_slot_revision(slot);
                 self.revision.fetch_add(1, Ordering::AcqRel);
             }
             (removed, Arc::clone(&st.baked_cache))
@@ -1404,6 +1419,7 @@ impl CheckpointWeightStore {
             for (k, e) in prepared {
                 st.overrides.insert((slot.to_owned(), k), e);
             }
+            st.bump_slot_revision(slot);
             self.revision.fetch_add(1, Ordering::AcqRel);
             Arc::clone(&st.baked_cache)
         };
@@ -1978,18 +1994,9 @@ impl CheckpointWeightStore {
                     });
                 }
                 for ov in &matching_overlays {
-                    let deltas = ov.loras.deltas_for(mk);
-                    if is_cuda_bake && deltas.iter().any(|d| d.dora_magnitude.is_some()) {
-                        return Err(ExecError::Unsupported {
-                            context: format!("prepare_adapters({}:{})", w.slot, w.key),
-                            detail: format!(
-                                "CUDA GPU DoRA baking for '{}:{}' is unsupported before Ready",
-                                w.slot, w.key
-                            ),
-                        });
-                    }
                     #[cfg(feature = "cuda")]
                     if is_cuda_bake {
+                        let deltas = ov.loras.deltas_for(mk);
                         let out_f = deltas[0].out_features;
                         let in_f = deltas[0].in_features;
                         let total_rank: usize = deltas.iter().map(|d| d.rank).sum();
@@ -1997,6 +2004,10 @@ impl CheckpointWeightStore {
                         let down_b = total_rank.saturating_mul(in_f).saturating_mul(4);
                         max_scratch_req.up_bytes = max_scratch_req.up_bytes.max(up_b);
                         max_scratch_req.down_bytes = max_scratch_req.down_bytes.max(down_b);
+                        if deltas.iter().any(|d| d.dora_magnitude.is_some()) {
+                            max_scratch_req.row_gain_bytes =
+                                max_scratch_req.row_gain_bytes.max(out_f.saturating_mul(4));
+                        }
                         match entry.meta.encoding {
                             WeightEncoding::Bf16 | WeightEncoding::F16 | WeightEncoding::F32 => {
                                 let f32_b = out_f.saturating_mul(in_f).saturating_mul(4);
@@ -2016,6 +2027,8 @@ impl CheckpointWeightStore {
                             _ => {}
                         }
                     }
+                    #[cfg(not(feature = "cuda"))]
+                    let _ = (ov, is_cuda_bake);
                 }
                 let subset_digest_256 = if w.adapter_subset.is_none() {
                     st.adapter_digest_256

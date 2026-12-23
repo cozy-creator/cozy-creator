@@ -43,7 +43,133 @@ impl DispatchToken {
     }
 }
 
-/// Compile-time deterministic FNV-1a 64-bit schema hash emitted by `#[entrypoint]`.
+/// Deterministic canonical wire-schema compatibility hash (`AUDIT.md` / `Codex #5423` item 1).
+///
+/// Hashes `(package, name, input_schema, output_kind, output_schema, output_selector, media_roles,
+/// defaults, ranks)` with sorted JSON object keys — **NEVER** Rust type spellings. Changing any
+/// input or output wire field, primitive type (`u64` vs `String`), bounded list element type or
+/// limit (`Bounded<Image, 4>` vs `Bounded<Image, 8>`), required flag, default, media role,
+/// output selector, or rank mutates the hash; renaming a Rust struct while preserving wire schema
+/// produces the exact same hash.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn compute_wire_schema_hash(
+    package: &str,
+    name: &str,
+    input_schema: &Value,
+    output_kind: OperationOutputKind,
+    output_schema: &Value,
+    output_selector: Option<&str>,
+    media_roles: &[MediaRoleSpec],
+    defaults: &Map<String, Value>,
+    ranks: &[usize],
+) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    fn mix_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(PRIME);
+        }
+        h ^= 0xff;
+        h.wrapping_mul(PRIME)
+    }
+
+    fn mix_json(mut h: u64, v: &Value) -> u64 {
+        match v {
+            Value::Null => mix_bytes(h, b"N"),
+            Value::Bool(b) => mix_bytes(h, if *b { b"T" } else { b"F" }),
+            Value::Number(n) => {
+                h = mix_bytes(h, b"#");
+                mix_bytes(h, n.to_string().as_bytes())
+            }
+            Value::String(s) => {
+                h = mix_bytes(h, b"S");
+                mix_bytes(h, s.as_bytes())
+            }
+            Value::Array(items) => {
+                h = mix_bytes(h, b"[");
+                h = mix_bytes(h, &(items.len() as u64).to_le_bytes());
+                for item in items {
+                    h = mix_json(h, item);
+                }
+                mix_bytes(h, b"]")
+            }
+            Value::Object(map) => {
+                let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+                keys.sort_unstable();
+                h = mix_bytes(h, b"{");
+                h = mix_bytes(h, &(keys.len() as u64).to_le_bytes());
+                for k in keys {
+                    h = mix_bytes(h, k.as_bytes());
+                    h = mix_json(h, &map[k]);
+                }
+                mix_bytes(h, b"}")
+            }
+        }
+    }
+
+    fn mix_schema_object(mut h: u64, schema: &Value) -> u64 {
+        // Strip the struct-derived `entrypoint` label because the real wire operation `name` is
+        // already hashed explicitly; renaming a Rust struct without changing wire fields must
+        // preserve `schema_hash` (`AUDIT.md` #2).
+        if let Value::Object(map) = schema {
+            let mut keys: Vec<&str> = map
+                .keys()
+                .map(String::as_str)
+                .filter(|&k| k != "entrypoint")
+                .collect();
+            keys.sort_unstable();
+            h = mix_bytes(h, b"{");
+            h = mix_bytes(h, &(keys.len() as u64).to_le_bytes());
+            for k in keys {
+                h = mix_bytes(h, k.as_bytes());
+                h = mix_json(h, &map[k]);
+            }
+            mix_bytes(h, b"}")
+        } else {
+            mix_json(h, schema)
+        }
+    }
+
+    let mut h = OFFSET;
+    h = mix_bytes(h, b"strassen.entrypoint.wire/3");
+    h = mix_bytes(h, package.as_bytes());
+    h = mix_bytes(h, name.as_bytes());
+    h = mix_schema_object(h, input_schema);
+    h = mix_bytes(h, output_kind.as_str().as_bytes());
+    h = mix_schema_object(h, output_schema);
+    match output_selector {
+        Some(sel) => {
+            h = mix_bytes(h, b"SEL");
+            h = mix_bytes(h, sel.as_bytes());
+        }
+        None => {
+            h = mix_bytes(h, b"NOSEL");
+        }
+    }
+    h = mix_bytes(h, &(media_roles.len() as u64).to_le_bytes());
+    for mr in media_roles {
+        h = mix_bytes(h, mr.field.as_bytes());
+        h = mix_bytes(h, mr.kind.as_str().as_bytes());
+        h = mix_bytes(h, &[u8::from(mr.is_list), u8::from(mr.required)]);
+    }
+    let mut def_keys: Vec<&str> = defaults.keys().map(String::as_str).collect();
+    def_keys.sort_unstable();
+    h = mix_bytes(h, &(def_keys.len() as u64).to_le_bytes());
+    for k in def_keys {
+        h = mix_bytes(h, k.as_bytes());
+        h = mix_json(h, &defaults[k]);
+    }
+    h = mix_bytes(h, &(ranks.len() as u64).to_le_bytes());
+    for &r in ranks {
+        h = mix_bytes(h, &(r as u64).to_le_bytes());
+    }
+    if h == 0 { 1 } else { h }
+}
+
+/// Compile-time deterministic FNV-1a 64-bit schema hash helper.
 #[doc(hidden)]
 pub const fn fnv1a_entrypoint_hash(
     package: &str,
@@ -97,6 +223,19 @@ pub enum OperationOutputKind {
 
 impl OperationOutputKind {
     #[inline]
+    pub const fn default_selector(self) -> Option<&'static str> {
+        match self {
+            Self::Image => Some("image"),
+            Self::Video => Some("video"),
+            Self::Audio => Some("audio"),
+            Self::Text => Some("text"),
+            Self::Mask => Some("mask"),
+            Self::Tensor => Some("tensor"),
+            Self::Json | Self::Structured => None,
+        }
+    }
+
+    #[inline]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Image => "image",
@@ -133,6 +272,10 @@ pub struct OperationDescriptor {
     pub schema_hash: u64,
     pub input_schema: Value,
     pub output_kind: OperationOutputKind,
+    /// Exact wire schema of the operation's result type (`Codex #5423` item 1).
+    pub output_schema: Value,
+    /// Optional Engine result envelope selector (`"image"`, `"images"`, `"video"`, etc.).
+    pub output_selector: Option<&'static str>,
     pub media_roles: Vec<MediaRoleSpec>,
     pub defaults: Map<String, Value>,
     pub ranks: &'static [usize],
@@ -154,6 +297,8 @@ impl OperationDescriptor {
     pub fn to_package_function_json(&self) -> Value {
         let mut func = Map::new();
         func.insert("name".into(), Value::String(self.name.to_owned()));
+        func.insert("module".into(), Value::String(self.package.to_owned()));
+        func.insert("export".into(), Value::String(self.name.to_owned()));
         if !self.summary.is_empty() {
             func.insert("description".into(), Value::String(self.summary.to_owned()));
         }
@@ -164,8 +309,14 @@ impl OperationDescriptor {
         func.insert("request".into(), self.input_schema.clone());
         func.insert(
             "result".into(),
-            json!({ "kind": self.output_kind.as_str() }),
+            json!({
+                "kind": self.output_kind.as_str(),
+                "schema": self.output_schema,
+            }),
         );
+        if let Some(selector) = self.output_selector {
+            func.insert("output_selector".into(), Value::String(selector.to_owned()));
+        }
         if !self.media_roles.is_empty() {
             func.insert("media_roles".into(), json!(self.media_roles));
         }
@@ -204,7 +355,7 @@ pub type EntrypointNeedsFn = fn(Value) -> AuthorResult<Needs>;
 pub struct OperationRegistration {
     pub package: &'static str,
     pub name: &'static str,
-    pub schema_hash: u64,
+    pub schema_hash_fn: fn() -> u64,
     pub descriptor: fn() -> OperationDescriptor,
     pub invoke: EntrypointInvokeFn,
     pub needs: Option<EntrypointNeedsFn>,
@@ -212,12 +363,19 @@ pub struct OperationRegistration {
     pub enhance: Option<OperationId>,
 }
 
+impl OperationRegistration {
+    #[inline]
+    pub fn schema_hash(&self) -> u64 {
+        (self.schema_hash_fn)()
+    }
+}
+
 impl std::fmt::Debug for OperationRegistration {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OperationRegistration")
             .field("package", &self.package)
             .field("name", &self.name)
-            .field("schema_hash", &format_args!("{:#018x}", self.schema_hash))
+            .field("schema_hash", &format_args!("{:#018x}", self.schema_hash()))
             .field("ranks", &self.ranks)
             .field("enhance", &self.enhance)
             .field("has_needs", &self.needs.is_some())
@@ -264,10 +422,11 @@ impl OperationRegistry {
             });
         }
         let desc = (reg.descriptor)();
-        if desc.schema_hash != reg.schema_hash {
+        let reg_hash = reg.schema_hash();
+        if desc.schema_hash != reg_hash {
             return Err(AuthorError::SchemaMismatch {
                 op: format!("{}.{}", reg.package, reg.name),
-                expected: reg.schema_hash,
+                expected: reg_hash,
                 actual: desc.schema_hash,
             });
         }
@@ -375,10 +534,11 @@ impl OperationRegistry {
                 op: "OperationRegistry::validate_operation".into(),
                 detail: format!("unregistered operation '{}.{}'", op.module(), op.export()),
             })?;
-        if op.schema_hash() != 0 && reg.schema_hash != op.schema_hash() {
+        let reg_hash = reg.schema_hash();
+        if op.schema_hash() != 0 && reg_hash != op.schema_hash() {
             return Err(AuthorError::SchemaMismatch {
                 op: format!("{}.{}", op.module(), op.export()),
-                expected: reg.schema_hash,
+                expected: reg_hash,
                 actual: op.schema_hash(),
             });
         }
@@ -435,12 +595,12 @@ impl OperationRegistry {
                 });
             }
         };
+        let actual = reg.schema_hash();
         if let Some(expected) = expected_schema_hash
             && expected != 0
-            && reg.schema_hash != expected
+            && actual != expected
         {
             let op_label = format!("{package}.{name}");
-            let actual = reg.schema_hash;
             return Box::pin(async move {
                 Err(AuthorError::SchemaMismatch {
                     op: op_label,
@@ -463,10 +623,12 @@ impl OperationRegistry {
         input: I,
     ) -> Pin<Box<dyn Future<Output = AuthorResult<O>> + 'a>>
     where
-        I: Serialize,
         O: DeserializeOwned + 'a,
     {
-        let payload = match serde_json::to_value(input) {
+        let payload = match op
+            .encode_input(&input)
+            .and_then(|s| serde_json::from_str::<Value>(&s).map_err(|e| e.to_string()))
+        {
             Ok(v) => v,
             Err(e) => {
                 let msg = format!("{}.{}: {e}", op.module(), op.export());
@@ -485,61 +647,101 @@ impl OperationRegistry {
 }
 
 // ============================================================================
-// Autoref Schema & Input Decode Probes for `#[entrypoint]` (Zero bare external crate paths)
+// Exact Wire Schema System & Autoref Probes for `#[entrypoint]` (`Codex #5423` item 1)
+//
+// Every input and output type in `#[entrypoint]` MUST provide an exact wire schema
+// (`ModelInputs` or `WireSchema`). Opaque fallback records are rejected at compile time.
 // ============================================================================
 
-/// Known non-`ModelInputs` payload types with exact wire schemas (`cr-444` Spec #1).
-pub trait KnownPayloadSchema {
-    fn schema_json() -> Value;
-    fn media_roles() -> Vec<MediaRoleSpec> {
+/// Exact wire schema trait for all representable non-`ModelInputs` I/O types (primitives, media
+/// handles, bounded/unbounded containers, outcomes, and `#[derive(WireSchema)]` records).
+pub trait WireSchema {
+    /// Canonical JSON wire schema independent of Rust struct spellings.
+    fn wire_schema_json() -> Value;
+
+    /// Coarse top-level output kind advertised in [`OperationDescriptor::output_kind`].
+    fn wire_output_kind() -> OperationOutputKind {
+        OperationOutputKind::Structured
+    }
+
+    /// Optional Engine result envelope selector (`"image"`, `"images"`, `"video"`, etc.).
+    fn wire_output_selector() -> Option<&'static str> {
+        Self::wire_output_kind().default_selector()
+    }
+
+    /// Declared staged media roles when used as an entrypoint input.
+    fn wire_media_roles() -> Vec<MediaRoleSpec> {
         Vec::new()
     }
 }
 
-impl KnownPayloadSchema for () {
-    fn schema_json() -> Value {
+impl WireSchema for () {
+    fn wire_schema_json() -> Value {
         json!({ "type": "null" })
     }
-}
-impl KnownPayloadSchema for bool {
-    fn schema_json() -> Value {
-        json!({ "type": "bool" })
+    fn wire_output_kind() -> OperationOutputKind {
+        OperationOutputKind::Json
     }
 }
-impl KnownPayloadSchema for String {
-    fn schema_json() -> Value {
+impl WireSchema for bool {
+    fn wire_schema_json() -> Value {
+        json!({ "type": "bool" })
+    }
+    fn wire_output_kind() -> OperationOutputKind {
+        OperationOutputKind::Json
+    }
+}
+impl WireSchema for String {
+    fn wire_schema_json() -> Value {
         json!({ "type": "string" })
+    }
+    fn wire_output_kind() -> OperationOutputKind {
+        OperationOutputKind::Json
+    }
+}
+impl WireSchema for Value {
+    fn wire_schema_json() -> Value {
+        json!({ "type": "json_any" })
+    }
+    fn wire_output_kind() -> OperationOutputKind {
+        OperationOutputKind::Json
     }
 }
 
-macro_rules! impl_scalar_payload_schema {
+macro_rules! impl_scalar_wire_schema {
     ($kind:literal, $bits:literal, $ty:ty) => {
-        impl KnownPayloadSchema for $ty {
-            fn schema_json() -> Value {
+        impl WireSchema for $ty {
+            fn wire_schema_json() -> Value {
                 json!({ "type": $kind, "bits": $bits })
+            }
+            fn wire_output_kind() -> OperationOutputKind {
+                OperationOutputKind::Json
             }
         }
     };
 }
 
-impl_scalar_payload_schema!("int", 8, i8);
-impl_scalar_payload_schema!("int", 16, i16);
-impl_scalar_payload_schema!("int", 32, i32);
-impl_scalar_payload_schema!("int", 64, i64);
-impl_scalar_payload_schema!("int", 64, isize);
-impl_scalar_payload_schema!("uint", 8, u8);
-impl_scalar_payload_schema!("uint", 16, u16);
-impl_scalar_payload_schema!("uint", 32, u32);
-impl_scalar_payload_schema!("uint", 64, u64);
-impl_scalar_payload_schema!("uint", 64, usize);
-impl_scalar_payload_schema!("float", 32, f32);
-impl_scalar_payload_schema!("float", 64, f64);
+impl_scalar_wire_schema!("int", 8, i8);
+impl_scalar_wire_schema!("int", 16, i16);
+impl_scalar_wire_schema!("int", 32, i32);
+impl_scalar_wire_schema!("int", 64, i64);
+impl_scalar_wire_schema!("int", 64, isize);
+impl_scalar_wire_schema!("uint", 8, u8);
+impl_scalar_wire_schema!("uint", 16, u16);
+impl_scalar_wire_schema!("uint", 32, u32);
+impl_scalar_wire_schema!("uint", 64, u64);
+impl_scalar_wire_schema!("uint", 64, usize);
+impl_scalar_wire_schema!("float", 32, f32);
+impl_scalar_wire_schema!("float", 64, f64);
 
-impl KnownPayloadSchema for Image {
-    fn schema_json() -> Value {
+impl WireSchema for Image {
+    fn wire_schema_json() -> Value {
         json!({ "asset": "image" })
     }
-    fn media_roles() -> Vec<MediaRoleSpec> {
+    fn wire_output_kind() -> OperationOutputKind {
+        OperationOutputKind::Image
+    }
+    fn wire_media_roles() -> Vec<MediaRoleSpec> {
         vec![MediaRoleSpec {
             field: "input".into(),
             kind: MediaKind::Image,
@@ -548,11 +750,14 @@ impl KnownPayloadSchema for Image {
         }]
     }
 }
-impl KnownPayloadSchema for Mask {
-    fn schema_json() -> Value {
+impl WireSchema for Mask {
+    fn wire_schema_json() -> Value {
         json!({ "asset": "mask" })
     }
-    fn media_roles() -> Vec<MediaRoleSpec> {
+    fn wire_output_kind() -> OperationOutputKind {
+        OperationOutputKind::Mask
+    }
+    fn wire_media_roles() -> Vec<MediaRoleSpec> {
         vec![MediaRoleSpec {
             field: "input".into(),
             kind: MediaKind::Image,
@@ -561,11 +766,14 @@ impl KnownPayloadSchema for Mask {
         }]
     }
 }
-impl KnownPayloadSchema for Video {
-    fn schema_json() -> Value {
+impl WireSchema for Video {
+    fn wire_schema_json() -> Value {
         json!({ "asset": "video" })
     }
-    fn media_roles() -> Vec<MediaRoleSpec> {
+    fn wire_output_kind() -> OperationOutputKind {
+        OperationOutputKind::Video
+    }
+    fn wire_media_roles() -> Vec<MediaRoleSpec> {
         vec![MediaRoleSpec {
             field: "input".into(),
             kind: MediaKind::Video,
@@ -574,11 +782,14 @@ impl KnownPayloadSchema for Video {
         }]
     }
 }
-impl KnownPayloadSchema for Audio {
-    fn schema_json() -> Value {
+impl WireSchema for Audio {
+    fn wire_schema_json() -> Value {
         json!({ "asset": "audio" })
     }
-    fn media_roles() -> Vec<MediaRoleSpec> {
+    fn wire_output_kind() -> OperationOutputKind {
+        OperationOutputKind::Audio
+    }
+    fn wire_media_roles() -> Vec<MediaRoleSpec> {
         vec![MediaRoleSpec {
             field: "input".into(),
             kind: MediaKind::Audio,
@@ -587,32 +798,38 @@ impl KnownPayloadSchema for Audio {
         }]
     }
 }
-impl KnownPayloadSchema for Text {
-    fn schema_json() -> Value {
+impl WireSchema for Text {
+    fn wire_schema_json() -> Value {
         json!({ "asset": "text" })
     }
-}
-impl KnownPayloadSchema for TensorArtifact {
-    fn schema_json() -> Value {
-        json!({ "asset": "tensor" })
+    fn wire_output_kind() -> OperationOutputKind {
+        OperationOutputKind::Text
     }
 }
-impl KnownPayloadSchema for Canvas {
-    fn schema_json() -> Value {
+impl WireSchema for TensorArtifact {
+    fn wire_schema_json() -> Value {
+        json!({ "asset": "tensor" })
+    }
+    fn wire_output_kind() -> OperationOutputKind {
+        OperationOutputKind::Tensor
+    }
+}
+impl WireSchema for Canvas {
+    fn wire_schema_json() -> Value {
         json!({
-            "name": "Canvas",
+            "kind": "record",
             "fields": [
-                { "name": "width", "type": "uint" },
-                { "name": "height", "type": "uint" }
+                { "name": "width", "schema": { "type": "uint", "bits": 32 } },
+                { "name": "height", "schema": { "type": "uint", "bits": 32 } }
             ]
         })
     }
 }
-impl KnownPayloadSchema for Prompt {
-    fn schema_json() -> Value {
+impl WireSchema for Prompt {
+    fn wire_schema_json() -> Value {
         json!({ "prompt": { "kinds": ["image"], "enhance": true } })
     }
-    fn media_roles() -> Vec<MediaRoleSpec> {
+    fn wire_media_roles() -> Vec<MediaRoleSpec> {
         vec![MediaRoleSpec {
             field: "references".into(),
             kind: MediaKind::Image,
@@ -621,12 +838,37 @@ impl KnownPayloadSchema for Prompt {
         }]
     }
 }
-impl<T: KnownPayloadSchema, const N: usize> KnownPayloadSchema for Bounded<T, N> {
-    fn schema_json() -> Value {
-        json!({ "list": T::schema_json(), "max_items": N })
+impl<T: WireSchema> WireSchema for Option<T> {
+    fn wire_schema_json() -> Value {
+        json!({ "optional": T::wire_schema_json() })
     }
-    fn media_roles() -> Vec<MediaRoleSpec> {
-        T::media_roles()
+    fn wire_output_selector() -> Option<&'static str> {
+        T::wire_output_selector()
+    }
+    fn wire_media_roles() -> Vec<MediaRoleSpec> {
+        T::wire_media_roles()
+            .into_iter()
+            .map(|mut r| {
+                r.required = false;
+                r
+            })
+            .collect()
+    }
+}
+impl<T: WireSchema> WireSchema for Vec<T> {
+    fn wire_schema_json() -> Value {
+        json!({ "list": T::wire_schema_json() })
+    }
+    fn wire_output_selector() -> Option<&'static str> {
+        match T::wire_output_kind() {
+            OperationOutputKind::Image => Some("images"),
+            OperationOutputKind::Video => Some("videos"),
+            OperationOutputKind::Audio => Some("audios"),
+            _ => None,
+        }
+    }
+    fn wire_media_roles() -> Vec<MediaRoleSpec> {
+        T::wire_media_roles()
             .into_iter()
             .map(|mut r| {
                 r.is_list = true;
@@ -635,9 +877,60 @@ impl<T: KnownPayloadSchema, const N: usize> KnownPayloadSchema for Bounded<T, N>
             .collect()
     }
 }
+impl<T: WireSchema, const N: usize> WireSchema for [T; N] {
+    fn wire_schema_json() -> Value {
+        json!({ "array": T::wire_schema_json(), "len": N })
+    }
+}
+impl<T: WireSchema, const N: usize> WireSchema for Bounded<T, N> {
+    fn wire_schema_json() -> Value {
+        json!({ "list": T::wire_schema_json(), "max_items": N })
+    }
+    fn wire_output_selector() -> Option<&'static str> {
+        match T::wire_output_kind() {
+            OperationOutputKind::Image => Some("images"),
+            OperationOutputKind::Video => Some("videos"),
+            OperationOutputKind::Audio => Some("audios"),
+            _ => None,
+        }
+    }
+    fn wire_media_roles() -> Vec<MediaRoleSpec> {
+        T::wire_media_roles()
+            .into_iter()
+            .map(|mut r| {
+                r.is_list = true;
+                r
+            })
+            .collect()
+    }
+}
+impl<T: WireSchema> WireSchema for Outcome<T> {
+    fn wire_schema_json() -> Value {
+        json!({ "outcome": T::wire_schema_json() })
+    }
+    fn wire_output_selector() -> Option<&'static str> {
+        T::wire_output_selector()
+    }
+}
+impl<A: WireSchema, B: WireSchema> WireSchema for (A, B) {
+    fn wire_schema_json() -> Value {
+        json!({ "tuple": [A::wire_schema_json(), B::wire_schema_json()] })
+    }
+}
+impl<A: WireSchema, B: WireSchema, C: WireSchema> WireSchema for (A, B, C) {
+    fn wire_schema_json() -> Value {
+        json!({
+            "tuple": [
+                A::wire_schema_json(),
+                B::wire_schema_json(),
+                C::wire_schema_json()
+            ]
+        })
+    }
+}
 
-/// 3-tier autoref probe extracting real input schema from `ModelInputs`, `KnownPayloadSchema`,
-/// or fallback `DeserializeOwned`.
+/// 2-tier strict autoref probe extracting exact input schema from `ModelInputs` or `WireSchema`.
+/// Opaque structs implementing neither trait fail to compile (`Codex #5423` item 1).
 #[doc(hidden)]
 pub struct PayloadSchemaProbe<T>(pub PhantomData<fn() -> T>);
 
@@ -649,7 +942,7 @@ pub trait ModelInputsPayloadSchema<T> {
     fn summary(&self) -> &'static str;
 }
 
-impl<T: ModelInputs> ModelInputsPayloadSchema<T> for &&PayloadSchemaProbe<T> {
+impl<T: ModelInputs> ModelInputsPayloadSchema<T> for &PayloadSchemaProbe<T> {
     fn input_schema(&self) -> Value {
         T::wire_schema_json()
     }
@@ -681,19 +974,19 @@ impl<T: ModelInputs> ModelInputsPayloadSchema<T> for &&PayloadSchemaProbe<T> {
 }
 
 #[doc(hidden)]
-pub trait PrimitivePayloadSchema<T> {
+pub trait WireSchemaPayloadProbe<T> {
     fn input_schema(&self) -> Value;
     fn media_roles(&self) -> Vec<MediaRoleSpec>;
     fn defaults(&self) -> Map<String, Value>;
     fn summary(&self) -> &'static str;
 }
 
-impl<T: KnownPayloadSchema> PrimitivePayloadSchema<T> for &PayloadSchemaProbe<T> {
+impl<T: WireSchema> WireSchemaPayloadProbe<T> for PayloadSchemaProbe<T> {
     fn input_schema(&self) -> Value {
-        T::schema_json()
+        T::wire_schema_json()
     }
     fn media_roles(&self) -> Vec<MediaRoleSpec> {
-        T::media_roles()
+        T::wire_media_roles()
     }
     fn defaults(&self) -> Map<String, Value> {
         Map::new()
@@ -703,128 +996,50 @@ impl<T: KnownPayloadSchema> PrimitivePayloadSchema<T> for &PayloadSchemaProbe<T>
     }
 }
 
-#[doc(hidden)]
-pub trait FallbackPayloadSchema<T> {
-    fn input_schema(&self) -> Value;
-    fn media_roles(&self) -> Vec<MediaRoleSpec>;
-    fn defaults(&self) -> Map<String, Value>;
-    fn summary(&self) -> &'static str;
-}
-
-impl<T: DeserializeOwned> FallbackPayloadSchema<T> for PayloadSchemaProbe<T> {
-    fn input_schema(&self) -> Value {
-        json!({ "kind": "structured" })
-    }
-    fn media_roles(&self) -> Vec<MediaRoleSpec> {
-        Vec::new()
-    }
-    fn defaults(&self) -> Map<String, Value> {
-        Map::new()
-    }
-    fn summary(&self) -> &'static str {
-        ""
-    }
-}
-
-/// Known output types advertising their exact [`OperationOutputKind`].
-pub trait KnownOutputKind {
-    fn output_kind() -> OperationOutputKind;
-}
-
-impl KnownOutputKind for Image {
-    fn output_kind() -> OperationOutputKind {
-        OperationOutputKind::Image
-    }
-}
-impl KnownOutputKind for Mask {
-    fn output_kind() -> OperationOutputKind {
-        OperationOutputKind::Mask
-    }
-}
-impl KnownOutputKind for Video {
-    fn output_kind() -> OperationOutputKind {
-        OperationOutputKind::Video
-    }
-}
-impl KnownOutputKind for Audio {
-    fn output_kind() -> OperationOutputKind {
-        OperationOutputKind::Audio
-    }
-}
-impl KnownOutputKind for Text {
-    fn output_kind() -> OperationOutputKind {
-        OperationOutputKind::Text
-    }
-}
-impl KnownOutputKind for TensorArtifact {
-    fn output_kind() -> OperationOutputKind {
-        OperationOutputKind::Tensor
-    }
-}
-
-macro_rules! impl_json_output_kind {
-    ($($ty:ty),+ $(,)?) => {
-        $(
-            impl KnownOutputKind for $ty {
-                fn output_kind() -> OperationOutputKind {
-                    OperationOutputKind::Json
-                }
-            }
-        )+
-    };
-}
-impl_json_output_kind!(
-    (),
-    bool,
-    i8,
-    i16,
-    i32,
-    i64,
-    isize,
-    u8,
-    u16,
-    u32,
-    u64,
-    usize,
-    f32,
-    f64,
-    String,
-    Value
-);
-
-impl<T, const N: usize> KnownOutputKind for Bounded<T, N> {
-    fn output_kind() -> OperationOutputKind {
-        OperationOutputKind::Structured
-    }
-}
-impl<T> KnownOutputKind for Outcome<T> {
-    fn output_kind() -> OperationOutputKind {
-        OperationOutputKind::Structured
-    }
-}
-
+/// 2-tier strict autoref probe extracting exact output kind, schema, and selector from
+/// `ModelInputs` or `WireSchema`. Opaque fallback outputs fail to compile (`Codex #5423` item 1).
 #[doc(hidden)]
 pub struct OutputSchemaProbe<T>(pub PhantomData<fn() -> T>);
 
 #[doc(hidden)]
-pub trait KnownOutputSchema<T> {
+pub trait ModelInputsOutputSchema<T> {
     fn output_kind(&self) -> OperationOutputKind;
+    fn output_schema(&self) -> Value;
+    fn output_selector(&self) -> Option<&'static str>;
 }
 
-impl<T: KnownOutputKind> KnownOutputSchema<T> for &OutputSchemaProbe<T> {
+impl<T: ModelInputs> ModelInputsOutputSchema<T> for &OutputSchemaProbe<T> {
     fn output_kind(&self) -> OperationOutputKind {
-        T::output_kind()
+        OperationOutputKind::Structured
+    }
+    fn output_schema(&self) -> Value {
+        let mut v = T::wire_schema_json();
+        if let Value::Object(ref mut map) = v {
+            map.remove("entrypoint");
+        }
+        v
+    }
+    fn output_selector(&self) -> Option<&'static str> {
+        None
     }
 }
 
 #[doc(hidden)]
-pub trait FallbackOutputSchema<T> {
+pub trait WireSchemaOutputProbe<T> {
     fn output_kind(&self) -> OperationOutputKind;
+    fn output_schema(&self) -> Value;
+    fn output_selector(&self) -> Option<&'static str>;
 }
 
-impl<T: Serialize> FallbackOutputSchema<T> for OutputSchemaProbe<T> {
+impl<T: WireSchema> WireSchemaOutputProbe<T> for OutputSchemaProbe<T> {
     fn output_kind(&self) -> OperationOutputKind {
-        OperationOutputKind::Structured
+        T::wire_output_kind()
+    }
+    fn output_schema(&self) -> Value {
+        T::wire_schema_json()
+    }
+    fn output_selector(&self) -> Option<&'static str> {
+        T::wire_output_selector()
     }
 }
 
@@ -875,5 +1090,46 @@ impl<T: DeserializeOwned> FallbackInputDecode<T> for InputDecodeProbe<T> {
     fn decode_input(&self, op: &str, value: Value) -> AuthorResult<T> {
         serde_json::from_value(value)
             .map_err(|e| AuthorError::ChildSerialization(format!("{op}: {e}")))
+    }
+}
+
+/// 3-tier autoref probe encoding typed wire inputs in `#[entrypoint]`-generated `Operation<I, O>`:
+/// 1. `ModelInputs::to_wire_value` (zero caller `serde` / `#[derive(Serialize)]` requirement!),
+/// 2. `()` -> `"null"`,
+/// 3. `serde_json::to_string` for scalars, artifacts, and custom `Serialize` structs.
+#[doc(hidden)]
+pub struct InputEncodeProbe<T>(pub PhantomData<fn() -> T>);
+
+#[doc(hidden)]
+pub trait ModelInputsInputEncode<T> {
+    fn encode_input(&self, input: &T) -> Result<String, String>;
+}
+
+impl<T: ModelInputs> ModelInputsInputEncode<T> for &&InputEncodeProbe<T> {
+    fn encode_input(&self, input: &T) -> Result<String, String> {
+        let val = input.to_wire_value().map_err(|e| e.to_string())?;
+        serde_json::to_string(&val).map_err(|e| e.to_string())
+    }
+}
+
+#[doc(hidden)]
+pub trait UnitInputEncode<T> {
+    fn encode_input(&self, input: &T) -> Result<String, String>;
+}
+
+impl UnitInputEncode<()> for &InputEncodeProbe<()> {
+    fn encode_input(&self, _input: &()) -> Result<String, String> {
+        Ok("null".to_owned())
+    }
+}
+
+#[doc(hidden)]
+pub trait FallbackInputEncode<T> {
+    fn encode_input(&self, input: &T) -> Result<String, String>;
+}
+
+impl<T: Serialize> FallbackInputEncode<T> for InputEncodeProbe<T> {
+    fn encode_input(&self, input: &T) -> Result<String, String> {
+        serde_json::to_string(input).map_err(|e| e.to_string())
     }
 }

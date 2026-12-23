@@ -6,7 +6,8 @@
 
 use std::sync::Arc;
 
-use strassen::{Engine, QuantLane, Result, SmArch, StepCtx, Tensor, WeightLoader, nn};
+use strassen::tensor::Tensor;
+use strassen::{Engine, QuantLane, Result, SmArch, StepCtx, WeightLoader, nn};
 
 struct SelfAttentionBlock {
     norm: nn::RMSNorm,

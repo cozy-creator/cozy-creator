@@ -461,7 +461,11 @@ fn hydrate_artifact_handles(result_json: &str, grants: &[ChildByteGrant]) -> Str
                         map.insert("media_type".into(), Value::String(g.media_type.clone()));
                     }
                     if !map.contains_key("byte_len") {
-                        if let Some(sz) = map.get("size_bytes").and_then(Value::as_u64) {
+                        if let Some(sz) = map
+                            .get("size_bytes")
+                            .or_else(|| map.get("length"))
+                            .and_then(Value::as_u64)
+                        {
                             map.insert("byte_len".into(), json!(sz));
                         } else if let Some(g) = matched_grant {
                             map.insert("byte_len".into(), json!(g.length));
@@ -541,12 +545,14 @@ fn classify_answer(
     }
 }
 
-impl ChildDispatcher for IpcChildDispatcher {
-    fn submit(
+impl IpcChildDispatcher {
+    fn submit_wire(
         &self,
         call_index: u64,
         op_module: &str,
         op_export: &str,
+        typed: bool,
+        schema_hash: u64,
         payload_json: String,
         child_cancel: CancelToken,
     ) -> AuthorResult<PendingChild> {
@@ -560,7 +566,7 @@ impl ChildDispatcher for IpcChildDispatcher {
             .demux
             .register(seq)
             .ok_or_else(|| dispatch_err("ipc_closed", "IPC demux closed"))?;
-        let frame = json!({
+        let mut frame = json!({
             "event": "request",
             "seq": seq,
             "kind": "child_call",
@@ -570,6 +576,14 @@ impl ChildDispatcher for IpcChildDispatcher {
             "payload": serving_payload,
             "progress_label": format!("{op_module}:{op_export}")
         });
+        if let Some(obj) = frame.as_object_mut() {
+            if typed {
+                obj.insert("typed".into(), json!(true));
+            }
+            if schema_hash != 0 {
+                obj.insert("schema_hash".into(), json!(format!("{schema_hash:016x}")));
+            }
+        }
         if let Err(err) = self.sink.send_frame(&frame) {
             self.demux.cancel_waiter(seq);
             return Err(dispatch_err("ipc_write_failed", err.to_string()));
@@ -691,6 +705,47 @@ impl ChildDispatcher for IpcChildDispatcher {
             return Err(dispatch_err("child_watcher_spawn_failed", e.to_string()));
         }
         Ok(pending)
+    }
+}
+
+impl ChildDispatcher for IpcChildDispatcher {
+    fn submit(
+        &self,
+        call_index: u64,
+        op_module: &str,
+        op_export: &str,
+        payload_json: String,
+        child_cancel: CancelToken,
+    ) -> AuthorResult<PendingChild> {
+        self.submit_wire(
+            call_index,
+            op_module,
+            op_export,
+            false,
+            0,
+            payload_json,
+            child_cancel,
+        )
+    }
+
+    fn submit_checked(
+        &self,
+        call_index: u64,
+        op_module: &str,
+        op_export: &str,
+        schema_hash: u64,
+        payload_json: String,
+        child_cancel: CancelToken,
+    ) -> AuthorResult<PendingChild> {
+        self.submit_wire(
+            call_index,
+            op_module,
+            op_export,
+            true,
+            schema_hash,
+            payload_json,
+            child_cancel,
+        )
     }
 
     fn wait_permit(&self) -> Option<Arc<dyn ChildWaitPermit>> {
@@ -1077,5 +1132,71 @@ mod tests {
         assert_eq!(decoded2.media_type(), "image/webp");
         assert_eq!(decoded2.content_digest(), digest);
         assert!(decoded2.byte_grant().is_some());
+    }
+
+    #[test]
+    fn submit_checked_transmits_schema_hash_on_wire_child_call_frame() {
+        let demux = Arc::new(AnswerDemux::new(None));
+        let seq = Arc::new(AtomicU64::new(1));
+        let sink = MockSink::new(Arc::clone(&demux), |frame| {
+            let mut ans = Answer::ok(frame["seq"].as_u64().unwrap());
+            ans.state = "completed".into();
+            ans.result = r#"{"ok":true}"#.into();
+            Some(ans)
+        });
+        let disp = IpcChildDispatcher::new(
+            Arc::clone(&sink) as Arc<dyn FrameSink>,
+            Arc::clone(&demux),
+            Arc::clone(&seq),
+        );
+        let cancel = CancelToken::new();
+        let pending = disp
+            .submit_checked(
+                0,
+                "_/flux.3-klein",
+                "generate_turbo",
+                0x0123_4567_89ab_cdef,
+                r#"{"prompt":"hi"}"#.into(),
+                cancel.child(),
+            )
+            .expect("submit_checked succeeds");
+        for _ in 0..200 {
+            if pending.is_settled() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(pending.is_settled(), "checked child must complete");
+
+        let pending_untyped = disp
+            .submit(
+                1,
+                "_/flux.3-klein",
+                "generate_turbo",
+                r#"{"prompt":"hi"}"#.into(),
+                cancel.child(),
+            )
+            .expect("legacy untyped submit succeeds");
+        for _ in 0..200 {
+            if pending_untyped.is_settled() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(pending_untyped.is_settled(), "untyped child must complete");
+
+        let frames = sink.frames.lock().unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0]["kind"], "child_call");
+        assert_eq!(frames[0]["typed"], true);
+        assert_eq!(frames[0]["schema_hash"], "0123456789abcdef");
+        assert!(
+            frames[1].get("typed").is_none(),
+            "legacy untyped submit must omit wire typed flag"
+        );
+        assert!(
+            frames[1].get("schema_hash").is_none(),
+            "legacy untyped submit must omit wire schema_hash field"
+        );
     }
 }
