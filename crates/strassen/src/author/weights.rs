@@ -747,16 +747,13 @@ fn mix_u64_4(state: &mut [u64; 4], v: u64) {
 
 fn mix_str_4(state: &mut [u64; 4], s: &str) {
     mix_u64_4(state, s.len() as u64);
-    let mut chunks = s.as_bytes().chunks_exact(8);
-    for c in chunks.by_ref() {
-        mix_u64_4(
-            state,
-            u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]),
-        );
+    let (chunks, rem) = s.as_bytes().as_chunks::<8>();
+    for c in chunks {
+        mix_u64_4(state, u64::from_le_bytes(*c));
     }
-    if !chunks.remainder().is_empty() {
+    if !rem.is_empty() {
         let mut tail = [0u8; 8];
-        tail[..chunks.remainder().len()].copy_from_slice(chunks.remainder());
+        tail[..rem.len()].copy_from_slice(rem);
         mix_u64_4(state, u64::from_le_bytes(tail));
     }
 }
@@ -767,13 +764,13 @@ fn mix_f32_4(state: &mut [u64; 4], v: f32) {
 
 fn mix_f32s_4(state: &mut [u64; 4], vals: &[f32]) {
     mix_u64_4(state, vals.len() as u64);
-    let mut pairs = vals.chunks_exact(2);
-    for p in pairs.by_ref() {
+    let (pairs, rem) = vals.as_chunks::<2>();
+    for p in pairs {
         let lo = if p[0] == 0.0 { 0u32 } else { p[0].to_bits() };
         let hi = if p[1] == 0.0 { 0u32 } else { p[1].to_bits() };
         mix_u64_4(state, u64::from(lo) | (u64::from(hi) << 32));
     }
-    if let Some(&last) = pairs.remainder().first() {
+    if let Some(&last) = rem.first() {
         mix_f32_4(state, last);
     }
 }
@@ -864,14 +861,8 @@ impl StoreState {
                         }
                         finalize_digest_256(ds)
                     });
-                    for chunk in payload.chunks_exact(8) {
-                        mix_u64_4(
-                            state,
-                            u64::from_le_bytes([
-                                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5],
-                                chunk[6], chunk[7],
-                            ]),
-                        );
+                    for chunk in payload.as_chunks::<8>().0 {
+                        mix_u64_4(state, u64::from_le_bytes(*chunk));
                     }
                 }
             }

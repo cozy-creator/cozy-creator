@@ -964,12 +964,14 @@ fn slot_scoped_lora_and_turbo_invalidation_keeps_vae_and_text_encoder_resident()
     session.rebind_weights(Arc::clone(&store));
 
     let run_slot = |session: &mut AuthorSession, slot: &str, layer: &str| -> (Vec<f32>, u64) {
-        let mut host = SessionRequestHost::new(session).with_default_slot(slot);
-        let out = with_request(&mut host, |req| {
-            let x = make_f32_tensor(req, vec![1, 2], &[3.0, 4.0]);
-            let y = ready(req.compute(&x, |ops, v| ops.linear(layer, v, 2))).unwrap();
-            ready(req.readback(&y)).unwrap().to_f32().unwrap()
-        });
+        let out = {
+            let mut host = SessionRequestHost::new(session).with_default_slot(slot);
+            with_request(&mut host, |req| {
+                let x = make_f32_tensor(req, vec![1, 2], &[3.0, 4.0]);
+                let y = ready(req.compute(&x, |ops, v| ops.linear(layer, v, 2))).unwrap();
+                ready(req.readback(&y)).unwrap().to_f32().unwrap()
+            })
+        };
         let uploaded = session.backend().stats().pinned_bytes_uploaded_last_run;
         (out, uploaded)
     };
