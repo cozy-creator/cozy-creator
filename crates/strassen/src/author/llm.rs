@@ -1790,6 +1790,7 @@ pub(crate) struct LmBucketKey {
     pub(crate) all_hidden: bool,
     pub(crate) stateless: bool,
     pub(crate) direct_decode: bool,
+    pub(crate) direct_decode_argmax: bool,
     pub(crate) mrope_4d: bool,
     pub(crate) is_draft: bool,
 }
@@ -1804,6 +1805,7 @@ pub(crate) struct RecordedLmGraph {
     pub(crate) has_logits: bool,
     pub(crate) has_hidden: bool,
     pub(crate) logits_dtype: Option<DType>,
+    pub(crate) logits_vocab_len: usize,
 }
 
 /// Request-scoped, transactional LLM KV & recurrent session (`f0fb08ccc` §4).
@@ -1833,7 +1835,7 @@ pub struct Session<'r> {
     pub(crate) draft_consumed: usize,
     pub(crate) last_target_carry: Option<Tensor<'r>>,
     pub(crate) diagnostic_draft_rounds: VecDeque<Vec<u32>>,
-    pub(crate) recorded_buckets: HashMap<LmBucketKey, RecordedLmGraph>,
+    pub(crate) recorded_buckets: HashMap<LmBucketKey, Arc<RecordedLmGraph>>,
     pub(crate) rng_branch: u64,
     pub(crate) state_drop_queue: Arc<Mutex<Vec<u64>>>,
     _brand: Brand<'r>,
@@ -2062,6 +2064,12 @@ impl<'s, 'r> Generating<'s, 'r> {
         }
     }
 
+    /// Advance generation by AT MOST ONE incremental step (prefill or 1 decode / verification
+    /// step). Returns `true` if more steps remain, or `false` once a terminal outcome is ready.
+    pub fn step_one(&mut self) -> bool {
+        self.advance_one_step()
+    }
+
     fn advance_one_step(&mut self) -> bool {
         if self.outcome.is_some() {
             return false;
@@ -2132,18 +2140,24 @@ impl<'s, 'r> IntoFuture for Generating<'s, 'r> {
 impl Future for GeneratingFuture<'_, '_> {
     type Output = AuthorResult<Generated>;
 
-    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        while this.inner.outcome.is_none() && this.inner.runner.is_some() {
+        // Cooperative worker-driven execution: advance AT MOST ONE step per poll so multiple
+        // concurrent generations sharing one worker & memory budget interleave fairly (DESIGN.md).
+        if this.inner.outcome.is_none() && this.inner.runner.is_some() {
             this.inner.advance_one_step();
         }
-        let out = this.inner.outcome.take().unwrap_or_else(|| {
-            Err(AuthorError::InvalidOp {
+        if let Some(out) = this.inner.outcome.take() {
+            Poll::Ready(out)
+        } else if this.inner.runner.is_some() {
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        } else {
+            Poll::Ready(Err(AuthorError::InvalidOp {
                 op: "Generating::poll".into(),
                 detail: "Generating future polled after completion".into(),
-            })
-        });
-        Poll::Ready(out)
+            }))
+        }
     }
 }
 
@@ -2207,6 +2221,7 @@ pub(crate) struct PrefixMediaSpan {
 
 /// Borrowed prefix candidate validated uniformly across active `Session` and `.reusable()` cache.
 pub(crate) struct PrefixCandidate<'a> {
+    pub(crate) authority_scope: Option<&'a str>,
     pub(crate) role: &'a str,
     pub(crate) model_ptr: usize,
     pub(crate) config_digest: [u8; 32],
@@ -2226,8 +2241,8 @@ pub(crate) struct PrefixCandidate<'a> {
 /// prefix-cache lookup (`cr-445` / Codex P2).
 ///
 /// Validates:
-/// 1. Full binding identity (`role`, `model_ptr`, `config_digest`, `weights_revision`,
-///    `adapter_digest`, `template_id`).
+/// 1. Explicit authority scope isolation (`authority_scope`) plus full binding identity (`role`,
+///    `model_ptr`, `config_digest`, `weights_revision`, `adapter_digest`, `template_id`).
 /// 2. Full ordered token IDs, 1D positions, 4D M-RoPE positions, and `TokenKind`s.
 /// 3. Full ordered media spans (`start`, `len`, content `digest`, and resolved `MediaLayout`),
 ///    capping the match strictly BEFORE the first differing media span and never splitting a span.
@@ -2236,7 +2251,8 @@ pub(crate) fn validate_reusable_prefix(
     cached: &PrefixCandidate<'_>,
     query: &PrefixCandidate<'_>,
 ) -> usize {
-    if cached.role != query.role
+    if cached.authority_scope != query.authority_scope
+        || cached.role != query.role
         || cached.model_ptr != query.model_ptr
         || cached.config_digest != query.config_digest
         || cached.weights_revision != query.weights_revision
@@ -2269,7 +2285,12 @@ pub(crate) fn validate_reusable_prefix(
                     mr[3 * total_len + idx],
                 ]
             } else {
-                [positions[idx], positions[idx], positions[idx], 0]
+                [
+                    positions[idx],
+                    positions[idx],
+                    positions[idx],
+                    positions[idx],
+                ]
             }
         };
 
@@ -2331,6 +2352,7 @@ pub(crate) fn validate_reusable_prefix(
 
 #[derive(Debug, Clone)]
 pub(crate) struct LlmPrefixQuery {
+    pub(crate) authority_scope: Option<String>,
     pub(crate) role: String,
     pub(crate) model_ptr: usize,
     pub(crate) config_digest: [u8; 32],
@@ -2404,6 +2426,7 @@ pub(crate) struct StoreGdnStateInput {
 
 #[derive(Debug, Clone)]
 pub(crate) struct LlmPrefixStoreInput {
+    pub(crate) authority_scope: Option<String>,
     pub(crate) role: String,
     pub(crate) model_ptr: usize,
     pub(crate) config_digest: [u8; 32],
@@ -2456,6 +2479,7 @@ pub(crate) struct CachedPrefixHit {
 
 #[derive(Debug, Clone)]
 pub(crate) struct CachedPrefixEntry {
+    pub(crate) authority_scope: Option<String>,
     pub(crate) role: String,
     pub(crate) model_ptr: usize,
     pub(crate) config_digest: [u8; 32],
@@ -2493,6 +2517,7 @@ impl LlmPrefixCache {
 
     pub(crate) fn lookup_best(&mut self, query: &LlmPrefixQuery) -> Option<CachedPrefixHit> {
         let query_cand = PrefixCandidate {
+            authority_scope: query.authority_scope.as_deref(),
             role: &query.role,
             model_ptr: query.model_ptr,
             config_digest: query.config_digest,
@@ -2512,6 +2537,7 @@ impl LlmPrefixCache {
         for (idx, entry) in self.entries.iter().enumerate() {
             let has_recurrent = !entry.conv_histories.is_empty() || !entry.gdn_states.is_empty();
             let cached_cand = PrefixCandidate {
+                authority_scope: entry.authority_scope.as_deref(),
                 role: &entry.role,
                 model_ptr: entry.model_ptr,
                 config_digest: entry.config_digest,
@@ -2570,7 +2596,8 @@ impl LlmPrefixCache {
         entry.last_used_seq = self.access_seq;
 
         if let Some(pos) = self.entries.iter().position(|e| {
-            e.role == entry.role
+            e.authority_scope == entry.authority_scope
+                && e.role == entry.role
                 && e.model_ptr == entry.model_ptr
                 && e.config_digest == entry.config_digest
                 && e.weights_revision == entry.weights_revision
@@ -2610,6 +2637,34 @@ impl LlmPrefixCache {
             Self::entry_release_ids(entry, &mut to_release);
         }
         to_release
+    }
+
+    /// Remove all entries scoped to `project` (exact scope match or `"project:<project>:..."`)
+    /// and return `(removed_count, device_ids_to_release)`.
+    pub(crate) fn forget_scope(&mut self, project: &str) -> (usize, Vec<DeviceTensorId>) {
+        let trimmed = project.trim();
+        if trimmed.is_empty() {
+            return (0, Vec::new());
+        }
+        let prefix = format!("project:{trimmed}:");
+        let mut to_release = Vec::new();
+        let mut kept = Vec::with_capacity(self.entries.len());
+        let mut removed = 0usize;
+        for entry in self.entries.drain(..) {
+            let matches = entry.authority_scope.as_deref().is_some_and(|scope| {
+                scope == trimmed
+                    || scope == format!("project:{trimmed}")
+                    || scope.starts_with(&prefix)
+            });
+            if matches {
+                removed += 1;
+                Self::entry_release_ids(entry, &mut to_release);
+            } else {
+                kept.push(entry);
+            }
+        }
+        self.entries = kept;
+        (removed, to_release)
     }
 }
 
@@ -3401,32 +3456,86 @@ fn apply_grammar_mask(
             }
             Ok(())
         }
-        Grammar::JsonSchema(_) => {
-            // Restrict the first visible non-whitespace token to valid JSON openers once outside
-            // any `<think>` block (full per-token enforcement is wired via `LlmLogitFilter`).
-            if !in_thinking && generated_so_far.trim().is_empty() {
-                let mut any_allowed = false;
-                let mut mask = vec![false; logits.len()];
-                for (id, slot) in mask.iter_mut().enumerate() {
-                    if let Some(bytes) = tok.decode_token_bytes(id as u32)
-                        && let Ok(piece) = std::str::from_utf8(&bytes)
+        Grammar::JsonSchema(schema_str) => {
+            if !in_thinking {
+                let trimmed_so_far = generated_so_far.trim();
+                if trimmed_so_far.is_empty() {
+                    // Restrict the first visible non-whitespace token to valid JSON openers
+                    // matching the schema's declared root `"type"` (when present).
+                    let schema_val = serde_json::from_str::<serde_json::Value>(schema_str).ok();
+                    let allowed_opener = |b: u8| -> bool {
+                        let Some(ty) = schema_val.as_ref().and_then(|s| s.get("type")) else {
+                            return matches!(
+                                b,
+                                b'{' | b'[' | b'"' | b't' | b'f' | b'n' | b'-' | b'0'..=b'9'
+                            );
+                        };
+                        let matches_ty = |t: &str| match t {
+                            "object" => b == b'{',
+                            "array" => b == b'[',
+                            "string" => b == b'"',
+                            "boolean" => b == b't' || b == b'f',
+                            "null" => b == b'n',
+                            "integer" | "number" => b == b'-' || b.is_ascii_digit(),
+                            _ => false,
+                        };
+                        match ty {
+                            serde_json::Value::String(s) => matches_ty(s),
+                            serde_json::Value::Array(arr) => {
+                                arr.iter().filter_map(serde_json::Value::as_str).any(matches_ty)
+                            }
+                            _ => true,
+                        }
+                    };
+                    let mut any_allowed = false;
+                    let mut mask = vec![false; logits.len()];
+                    for (id, slot) in mask.iter_mut().enumerate() {
+                        if let Some(bytes) = tok.decode_token_bytes(id as u32)
+                            && let Ok(piece) = std::str::from_utf8(&bytes)
+                        {
+                            let trimmed = piece.trim_start();
+                            if trimmed.is_empty()
+                                || trimmed.as_bytes().first().copied().is_some_and(allowed_opener)
+                            {
+                                *slot = true;
+                                any_allowed = true;
+                            }
+                        }
+                    }
+                    if any_allowed {
+                        for (i, slot) in logits.iter_mut().enumerate() {
+                            if !mask[i] {
+                                *slot = f32::NEG_INFINITY;
+                            }
+                        }
+                    }
+                } else if matches!(trimmed_so_far.as_bytes().first(), Some(b'{' | b'[' | b'"'))
+                    && serde_json::from_str::<serde_json::Value>(trimmed_so_far).is_ok()
+                {
+                    // Root JSON container/string is already syntactically complete: allow ONLY
+                    // EOS/control stop tokens or trailing whitespace so the model stops cleanly
+                    // without emitting trailing prose after `}` / `]` / `"`.
+                    let mut any_allowed = false;
+                    let mut mask = vec![false; logits.len()];
+                    if let Some((_, id)) = tok.special_tokens().eos
+                        && let Some(slot) = mask.get_mut(id as usize)
                     {
-                        let trimmed = piece.trim_start();
-                        if trimmed.is_empty()
-                            || matches!(
-                                trimmed.as_bytes().first(),
-                                Some(b'{' | b'[' | b'"' | b't' | b'f' | b'n' | b'-' | b'0'..=b'9')
-                            )
+                        *slot = true;
+                        any_allowed = true;
+                    }
+                    for stop_tok in ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "</s>"] {
+                        if let Some(id) = tok.token_to_id(stop_tok)
+                            && let Some(slot) = mask.get_mut(id as usize)
                         {
                             *slot = true;
                             any_allowed = true;
                         }
                     }
-                }
-                if any_allowed {
-                    for (i, slot) in logits.iter_mut().enumerate() {
-                        if !mask[i] {
-                            *slot = f32::NEG_INFINITY;
+                    if any_allowed {
+                        for (i, slot) in logits.iter_mut().enumerate() {
+                            if !mask[i] {
+                                *slot = f32::NEG_INFINITY;
+                            }
                         }
                     }
                 }
@@ -3938,6 +4047,7 @@ fn longest_partial_suffix(buf: &str, markers: &[&str]) -> usize {
 
 #[derive(Clone)]
 struct StreamAccumulator {
+    item: usize,
     in_thinking: bool,
     /// True ONLY at turn start (before any non-whitespace visible text has been emitted and when
     /// thinking was not already closed by `generation_prefix`, i.e. `Reasoning::Off`). Once any
@@ -3955,11 +4065,12 @@ struct StreamAccumulator {
 }
 
 impl StreamAccumulator {
-    fn new(generation_prefix: &str, stop_strings: Vec<String>, emit_events: bool) -> Self {
+    fn new(item: usize, generation_prefix: &str, stop_strings: Vec<String>, emit_events: bool) -> Self {
         let already_closed = generation_prefix.contains("</think>");
         let in_thinking = generation_prefix.contains("<think>") && !already_closed;
         let allow_thinking_open = !in_thinking && !already_closed;
         Self {
+            item,
             in_thinking,
             allow_thinking_open,
             utf8_pending: Vec::new(),
@@ -4020,7 +4131,7 @@ impl StreamAccumulator {
                 Part::Text(chunk.to_owned())
             };
             let delta = TextDelta {
-                item: 0,
+                item: self.item,
                 part_index,
                 seq: self.next_seq,
                 byte_offset,
@@ -6024,9 +6135,10 @@ fn get_or_record_lm_step(
     needs_logits: bool,
     all_hidden: bool,
     direct_decode: bool,
+    direct_decode_argmax: bool,
     mrope_4d: bool,
     media: Option<&EncodedMediaDevice>,
-) -> AuthorResult<RecordedLmGraph> {
+) -> AuthorResult<Arc<RecordedLmGraph>> {
     let (weights_revision, adapter_digest) = host.weights_revision();
     let cacheable = media.is_none();
     let key = LmBucketKey {
@@ -6042,12 +6154,13 @@ fn get_or_record_lm_step(
         all_hidden,
         stateless: false,
         direct_decode,
+        direct_decode_argmax,
         mrope_4d,
         is_draft: false,
     };
     if cacheable && let Some(cached) = session.recorded_buckets.get(&key) {
         host.record_llm_stat(LlmStatEvent::GraphReused);
-        return Ok(cached.clone());
+        return Ok(Arc::clone(cached));
     }
 
     let pos_shape = if mrope_4d {
@@ -6109,6 +6222,7 @@ fn get_or_record_lm_step(
     let mut has_logits = false;
     let mut has_hidden = false;
     let mut logits_dtype = None;
+    let mut logits_vocab_len = 0usize;
 
     let graph = Ops::record_multi_with_context(
         &session.role,
@@ -6171,9 +6285,16 @@ fn get_or_record_lm_step(
                     detail: "Lm::forward returned logits = None when Pos::needs_logits() == true"
                         .into(),
                 })?;
-                logits_dtype = Some(ops.dtype(l)?);
+                logits_vocab_len = ops.desc(l)?.numel()?;
                 has_logits = true;
-                outs.push(l);
+                if direct_decode_argmax {
+                    let tok_val = ops.argmax(l)?;
+                    logits_dtype = Some(DType::I32);
+                    outs.push(tok_val);
+                } else {
+                    logits_dtype = Some(ops.dtype(l)?);
+                    outs.push(l);
+                }
             }
             if !direct_decode && let Some(h) = lm_out.hidden {
                 has_hidden = true;
@@ -6196,7 +6317,7 @@ fn get_or_record_lm_step(
         },
     )?;
 
-    let recorded = RecordedLmGraph {
+    let recorded = Arc::new(RecordedLmGraph {
         graph,
         prefix_specs,
         new_kv_specs,
@@ -6205,12 +6326,76 @@ fn get_or_record_lm_step(
         has_logits,
         has_hidden,
         logits_dtype,
-    };
+        logits_vocab_len,
+    });
     if cacheable {
-        session.recorded_buckets.insert(key, recorded.clone());
+        session.recorded_buckets.insert(key, Arc::clone(&recorded));
     }
     host.record_llm_stat(LlmStatEvent::GraphRecorded);
     Ok(recorded)
+}
+
+#[inline]
+fn can_use_device_argmax(opts: &GenerateOptions, host: &dyn RequestHost) -> bool {
+    let greedy = match opts.sampling {
+        Sampling::Greedy => true,
+        Sampling::Sample { temperature, .. } => temperature == 0.0,
+    };
+    greedy
+        && host.supports_device_argmax()
+        && opts.grammar.is_none()
+        && !host.has_logit_filter()
+        && (opts.penalties.last_n == 0
+            || (opts.penalties.presence == 0.0
+                && opts.penalties.frequency == 0.0
+                && (opts.penalties.repeat - 1.0).abs() <= f32::EPSILON))
+}
+
+struct WarmDecodeBindCache {
+    fingerprint: GraphFingerprint,
+    kv_cap: usize,
+    kv_handles: Vec<u64>,
+    recurrent_in_handles: Vec<u64>,
+    recurrent_out_handles: Vec<u64>,
+    logits_dtype: DType,
+    logits_vocab_len: usize,
+    argmax: bool,
+}
+
+enum FastDecodeResult {
+    ArgmaxToken(u32),
+    Logits(Vec<f32>),
+}
+
+fn decode_fast_argmax_bytes(bytes: &[u8], vocab_len: usize) -> AuthorResult<u32> {
+    if bytes.len() != 4 {
+        return Err(AuthorError::InvalidOp {
+            op: "try_run_lm_decode_fast".into(),
+            detail: format!("device argmax expected 4 bytes, got {}", bytes.len()),
+        });
+    }
+    let id = i32::from_le_bytes(bytes.try_into().unwrap());
+    if id == -2 {
+        return Err(AuthorError::InvalidOp {
+            op: "Request::generate".into(),
+            detail: "NaN detected in unmasked logits".into(),
+        });
+    }
+    if id == -1 {
+        return Err(AuthorError::InvalidOp {
+            op: "Request::generate".into(),
+            detail: "no finite legal token remains after masking".into(),
+        });
+    }
+    if id < 0 || (id as usize) >= vocab_len {
+        return Err(AuthorError::InvalidOp {
+            op: "Request::generate".into(),
+            detail: format!(
+                "device argmax returned invalid token id {id} for vocab={vocab_len}"
+            ),
+        });
+    }
+    Ok(id as u32)
 }
 
 /// Capture-safe, zero-per-token-alloc, zero-full-KV-copy single-token CUDA Graph decode step!
@@ -6218,6 +6403,8 @@ fn get_or_record_lm_step(
 /// Eligible on CUDA for both pure-KV (`Qwen3`, `Qwen3-VL`) and hybrid KV + GDN/conv-history
 /// (`Qwen3.5`) models when every KV layer has `Cache::Full`, `kv_cap % 128 == 0`,
 /// `head_dim in {64, 128, 256}`, `BF16/FP16` KV, and unaliased KV buffers.
+/// When `use_argmax` is true, appends in-graph `OpKind::Argmax` (`strassen_argmax_f32`) so
+/// per-token D2H shrinks from full vocab logits (`~304–496 KB`) to `4 bytes` (`i32` token ID).
 #[allow(clippy::too_many_arguments)]
 fn try_run_lm_decode_fast<'r, FWrap>(
     host: &mut (dyn RequestHost + '_),
@@ -6228,12 +6415,70 @@ fn try_run_lm_decode_fast<'r, FWrap>(
     pos_val: i32,
     mrope_4d: bool,
     cursor: usize,
+    use_argmax: bool,
+    warm_cache: &mut Option<WarmDecodeBindCache>,
     wrap_tensor: &FWrap,
-) -> AuthorResult<Option<Vec<f32>>>
+) -> AuthorResult<Option<FastDecodeResult>>
 where
     FWrap: Fn(HandleRecord, Option<[u8; 32]>) -> Tensor<'r>,
 {
+    let tok_bytes = (token_id as i32).to_le_bytes();
+    let pos_1d = pos_val.to_le_bytes();
+    let pos_4d = pack_mrope_1tok_bytes(pos_val);
+    let out_row_bytes = 0i32.to_le_bytes();
+    let ord_bytes = (cursor as i32).to_le_bytes();
+    let pl_bytes = (cursor as i64).to_le_bytes();
+    let vq_bytes = 1i64.to_le_bytes();
+    let kv_len_bytes = ((cursor + 1) as i32).to_le_bytes();
+    let pos_slice: &[u8] = if mrope_4d { &pos_4d } else { &pos_1d };
+
+    // Ultra-fast warm replay for pure-KV and unaliased hybrid recurrent models: zero
+    // HashMap/BTreeMap/OpGraph/String rebuilds and zero per-token recurrent DeviceBuf churn!
+    let recurrent_unaliased = session
+        .conv_histories
+        .values()
+        .all(|t| t.interest_count() == 1 && host.is_handle_unaliased(t.handle_id(), 1))
+        && session
+            .gdn_states
+            .values()
+            .all(|t| t.interest_count() == 1 && host.is_handle_unaliased(t.handle_id(), 1));
+    if recurrent_unaliased
+        && let Some(cache) = warm_cache.as_ref()
+        && cache.argmax == use_argmax
+        && cursor + 1 <= cache.kv_cap
+        && cache.recurrent_out_handles.len()
+            == session.conv_histories.len() + session.gdn_states.len()
+    {
+        let host_inputs: [&[u8]; 7] = [
+            &tok_bytes,
+            pos_slice,
+            &out_row_bytes,
+            &ord_bytes,
+            &pl_bytes,
+            &vq_bytes,
+            &kv_len_bytes,
+        ];
+        if let Some(out_bytes) = host.try_replay_warm_decode_graph(
+            cache.fingerprint,
+            &host_inputs,
+            &cache.kv_handles,
+            &cache.recurrent_in_handles,
+            &cache.recurrent_out_handles,
+        )? {
+            host.record_llm_stat(LlmStatEvent::GraphReused);
+            host.record_llm_stat(LlmStatEvent::InPlaceKvWrite);
+            return if cache.argmax {
+                let tok = decode_fast_argmax_bytes(&out_bytes, cache.logits_vocab_len)?;
+                Ok(Some(FastDecodeResult::ArgmaxToken(tok)))
+            } else {
+                let logits_f32 = dtype_bytes_to_f32(&out_bytes, cache.logits_dtype)?;
+                Ok(Some(FastDecodeResult::Logits(logits_f32)))
+            };
+        }
+    }
+
     if !host.is_cuda_host() || session.kv_layers.is_empty() {
+        *warm_cache = None;
         return Ok(None);
     }
     let all_eligible = session.kv_layers.iter().all(|l| {
@@ -6242,6 +6487,7 @@ where
             && matches!(l.dtype, DType::Bf16 | DType::Fp16)
     });
     if !all_eligible {
+        *warm_cache = None;
         return Ok(None);
     }
 
@@ -6249,6 +6495,7 @@ where
     let current_cap = session.kv_layers.first().map_or(needed_cap, |l| l.cap);
     let target_cap = current_cap.max(needed_cap);
     if !target_cap.is_multiple_of(128) {
+        *warm_cache = None;
         return Ok(None);
     }
 
@@ -6263,11 +6510,13 @@ where
         true,
         false,
         true,
+        use_argmax,
         mrope_4d,
         None,
     )?;
 
     if !recorded.new_kv_specs.is_empty() || !recorded.has_logits {
+        *warm_cache = None;
         return Ok(None);
     }
 
@@ -6289,28 +6538,21 @@ where
     // in-place device scatter at `cursor >= consumed` never mutates sibling/cached prefixes!
     detach_kv_layers_cow(host, session, wrap_tensor)?;
 
-    let tok_bytes = (token_id as i32).to_le_bytes();
-    let pos_1d = pos_val.to_le_bytes();
-    let pos_4d = pack_mrope_1tok_bytes(pos_val);
-    let out_row_bytes = 0i32.to_le_bytes();
-    let ord_bytes = (cursor as i32).to_le_bytes();
-    let pl_bytes = (cursor as i64).to_le_bytes();
-    let vq_bytes = 1i64.to_le_bytes();
-    let kv_len_bytes = ((cursor + 1) as i32).to_le_bytes();
-
     let mut fast_inputs = Vec::with_capacity(recorded.graph.inputs.len());
     fast_inputs.push(FastGraphInput::Host(&tok_bytes));
-    fast_inputs.push(FastGraphInput::Host(if mrope_4d {
-        &pos_4d
-    } else {
-        &pos_1d
-    }));
+    fast_inputs.push(FastGraphInput::Host(pos_slice));
     fast_inputs.push(FastGraphInput::Host(&out_row_bytes));
     fast_inputs.push(FastGraphInput::Host(&ord_bytes));
     fast_inputs.push(FastGraphInput::Host(&pl_bytes));
     fast_inputs.push(FastGraphInput::Host(&vq_bytes));
     fast_inputs.push(FastGraphInput::Host(&kv_len_bytes));
 
+    enum RecurrentInputKey {
+        Conv(usize, &'static str),
+        Gdn(usize),
+    }
+    let mut kv_handles = Vec::with_capacity(recorded.graph.inputs.len().saturating_sub(7));
+    let mut rec_in_keys = Vec::new();
     for &vid in &recorded.graph.inputs[7..] {
         let name = recorded
             .graph
@@ -6331,7 +6573,9 @@ where
                     op: "try_run_lm_decode_fast".into(),
                     detail: format!("missing KV layer {layer_idx}"),
                 })?;
-            fast_inputs.push(FastGraphInput::DeviceDirect(l.k.handle_id()));
+            let hid = l.k.handle_id();
+            kv_handles.push(hid);
+            fast_inputs.push(FastGraphInput::DeviceDirect(hid));
         } else if let Some(rest) = name.strip_prefix("kv_v_") {
             let layer_idx: usize = rest.parse().map_err(|_| AuthorError::InvalidOp {
                 op: "try_run_lm_decode_fast".into(),
@@ -6345,7 +6589,9 @@ where
                     op: "try_run_lm_decode_fast".into(),
                     detail: format!("missing KV layer {layer_idx}"),
                 })?;
-            fast_inputs.push(FastGraphInput::DeviceDirect(l.v.handle_id()));
+            let hid = l.v.handle_id();
+            kv_handles.push(hid);
+            fast_inputs.push(FastGraphInput::DeviceDirect(hid));
         } else if let Some(rest) = name.strip_prefix("hist_") {
             let (layer_str, hist_name) =
                 rest.split_once('_').ok_or_else(|| AuthorError::InvalidOp {
@@ -6356,15 +6602,15 @@ where
                 op: "try_run_lm_decode_fast".into(),
                 detail: format!("malformed conv history layer '{name}'"),
             })?;
-            let t = session
+            let (&(_, static_name), t) = session
                 .conv_histories
                 .iter()
                 .find(|&(&(l, n), _)| l == layer_idx && n == hist_name)
-                .map(|(_, t)| t)
                 .ok_or_else(|| AuthorError::InvalidOp {
                     op: "try_run_lm_decode_fast".into(),
                     detail: format!("missing conv history state ({layer_idx}, '{hist_name}')"),
                 })?;
+            rec_in_keys.push(RecurrentInputKey::Conv(layer_idx, static_name));
             fast_inputs.push(FastGraphInput::Device(t.handle_id()));
         } else if let Some(rest) = name.strip_prefix("gdn_state_") {
             let layer_idx: usize = rest.parse().map_err(|_| AuthorError::InvalidOp {
@@ -6377,13 +6623,15 @@ where
                     detail: format!("missing GDN state for layer {layer_idx}"),
                 }
             })?;
+            rec_in_keys.push(RecurrentInputKey::Gdn(layer_idx));
             fast_inputs.push(FastGraphInput::Device(t.handle_id()));
         } else {
+            *warm_cache = None;
             return Ok(None);
         }
     }
 
-    let (logits_bytes, dev_outs) =
+    let (out_bytes, dev_outs) =
         host.run_graph_fast_mixed_outputs(&recorded.graph, &fast_inputs)?;
     let expected_recurrent = recorded.history_specs.len() + recorded.gdn_specs.len();
     if dev_outs.len() != expected_recurrent {
@@ -6398,28 +6646,66 @@ where
             ),
         });
     }
+    let mut recurrent_out_handles = Vec::with_capacity(expected_recurrent);
     let mut dev_iter = dev_outs.into_iter();
     for hspec in &recorded.history_specs {
         if let Some(rec) = dev_iter.next() {
-            session
-                .conv_histories
-                .insert((hspec.layer, hspec.name), wrap_tensor(rec, None));
+            let t = wrap_tensor(rec, None);
+            recurrent_out_handles.push(t.handle_id());
+            session.conv_histories.insert((hspec.layer, hspec.name), t);
         }
     }
     for gspec in &recorded.gdn_specs {
         if let Some(rec) = dev_iter.next() {
-            session
-                .gdn_states
-                .insert(gspec.layer, wrap_tensor(rec, None));
+            let t = wrap_tensor(rec, None);
+            recurrent_out_handles.push(t.handle_id());
+            session.gdn_states.insert(gspec.layer, t);
         }
     }
     if expected_recurrent > 0 {
         host.reclaim_dropped_handles();
     }
+    let mut recurrent_in_handles = Vec::with_capacity(rec_in_keys.len());
+    let mut rec_resolved = rec_in_keys.len() == recurrent_out_handles.len();
+    if rec_resolved {
+        for key in &rec_in_keys {
+            let hid = match key {
+                RecurrentInputKey::Conv(layer, name) => {
+                    session.conv_histories.get(&(*layer, *name)).map(Tensor::handle_id)
+                }
+                RecurrentInputKey::Gdn(layer) => session.gdn_states.get(layer).map(Tensor::handle_id),
+            };
+            if let Some(h) = hid {
+                recurrent_in_handles.push(h);
+            } else {
+                rec_resolved = false;
+                break;
+            }
+        }
+    }
     let logits_dt = recorded.logits_dtype.unwrap_or(DType::Bf16);
-    let logits_f32 = dtype_bytes_to_f32(&logits_bytes, logits_dt)?;
+    if rec_resolved {
+        *warm_cache = Some(WarmDecodeBindCache {
+            fingerprint: recorded.graph.fingerprint,
+            kv_cap: target_cap,
+            kv_handles,
+            recurrent_in_handles,
+            recurrent_out_handles,
+            logits_dtype: logits_dt,
+            logits_vocab_len: recorded.logits_vocab_len,
+            argmax: use_argmax,
+        });
+    } else {
+        *warm_cache = None;
+    }
     host.record_llm_stat(LlmStatEvent::InPlaceKvWrite);
-    Ok(Some(logits_f32))
+    if use_argmax {
+        let tok = decode_fast_argmax_bytes(&out_bytes, recorded.logits_vocab_len)?;
+        Ok(Some(FastDecodeResult::ArgmaxToken(tok)))
+    } else {
+        let logits_f32 = dtype_bytes_to_f32(&out_bytes, logits_dt)?;
+        Ok(Some(FastDecodeResult::Logits(logits_f32)))
+    }
 }
 
 struct LmStepOutput<'r> {
@@ -6473,6 +6759,7 @@ where
         out_rows.len().max(1),
         needs_logits,
         all_hidden,
+        false,
         false,
         mrope_4d,
         media,
@@ -6798,13 +7085,14 @@ where
         all_hidden: false,
         stateless: false,
         direct_decode: false,
+        direct_decode_argmax: false,
         mrope_4d: false,
         is_draft: true,
     };
 
     let recorded = if let Some(cached) = session.recorded_buckets.get(&key) {
         host.record_llm_stat(LlmStatEvent::GraphReused);
-        cached.clone()
+        Arc::clone(cached)
     } else {
         let base_descs = [
             ("tok_ids", TensorDesc::contiguous(vec![seq_len], DType::I32)),
@@ -6875,7 +7163,7 @@ where
                 Ok(outs)
             },
         )?;
-        let rec = RecordedLmGraph {
+        let rec = Arc::new(RecordedLmGraph {
             graph,
             prefix_specs,
             new_kv_specs,
@@ -6884,8 +7172,9 @@ where
             has_logits,
             has_hidden,
             logits_dtype,
-        };
-        session.recorded_buckets.insert(key, rec.clone());
+            logits_vocab_len: 0,
+        });
+        session.recorded_buckets.insert(key, Arc::clone(&rec));
         host.record_llm_stat(LlmStatEvent::GraphRecorded);
         rec
     };
@@ -7091,11 +7380,13 @@ fn publish_prefixes<'s, 'r: 's>(
     model: &'static Lm,
     config_digest: [u8; 32],
 ) -> AuthorResult<()> {
+    let authority_scope = host.authority_scope().map(str::to_owned);
+    let weights_rev = host.weights_revision();
     let entries: Vec<_> = sessions
         .filter(|s| {
             s.reusable && s.consumed > 0 && !(s.kv_layers.is_empty() && s.gdn_states.is_empty())
         })
-        .map(|s| prefix_input(s, model, config_digest, host.weights_revision()))
+        .map(|s| prefix_input(s, authority_scope.clone(), model, config_digest, weights_rev))
         .collect();
     if !entries.is_empty() {
         host.llm_prefix_store(entries)?;
@@ -7105,6 +7396,7 @@ fn publish_prefixes<'s, 'r: 's>(
 
 fn prefix_input(
     session: &Session<'_>,
+    authority_scope: Option<String>,
     model: &'static Lm,
     config_digest: [u8; 32],
     (weights_revision, adapter_digest): (u64, u64),
@@ -7142,6 +7434,7 @@ fn prefix_input(
         })
         .collect();
     LlmPrefixStoreInput {
+        authority_scope,
         role: session.role.clone(),
         model_ptr: model.semantic_id(),
         config_digest,
@@ -7163,7 +7456,10 @@ fn prefix_input(
 enum DecodeModeState {
     Lockstep {
         next_logits: Option<Vec<f32>>,
+        pending_fast_tok: Option<u32>,
         pending_forward_tok: Option<u32>,
+        use_device_argmax: bool,
+        warm_decode_cache: Option<WarmDecodeBindCache>,
         step_idx: u32,
     },
     Speculative {
@@ -7456,6 +7752,8 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
             decode_steps: st.decode_steps,
         });
 
+        // Validate required final grammar BEFORE publishing to the reusable prefix cache so a
+        // failed request NEVER leaks cached rows into `LlmPrefixCache` (Codex review #1)!
         if !matches!(stop_reason, StopReason::Cancelled) {
             validate_final_grammar(opts.grammar.as_ref(), &text)?;
         }
@@ -7568,13 +7866,15 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     let mut previous = std::mem::replace(self.session, candidate);
 
                     let run_init_tx = || -> AuthorResult<Option<Generated>> {
+                    let active_scope = host.authority_scope().map(str::to_owned);
 
                     // 1. Resolve longest valid reusable prefix via the ONE unified validator
-                    //    (`validate_reusable_prefix`) checking binding identity, ordered tokens,
-                    //    1D + 4D M-RoPE positions, kinds, and full ordered media spans & layouts
-                    //    (`cr-445` / Codex P2)!
+                    //    (`validate_reusable_prefix`) checking authority scope, binding identity,
+                    //    ordered tokens, 1D + 4D M-RoPE positions, kinds, and full ordered media
+                    //    spans & layouts!
                     let query_media_spans = self.prompt.prefix_media_spans();
                     let query_cand = PrefixCandidate {
+                        authority_scope: active_scope.as_deref(),
                         role: &self.session.role,
                         model_ptr,
                         config_digest,
@@ -7597,6 +7897,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             || !self.session.gdn_states.is_empty();
                         let cached_media_spans = self.session.history.prefix_media_spans();
                         let cached_cand = PrefixCandidate {
+                            authority_scope: active_scope.as_deref(),
                             role: &self.session.role,
                             model_ptr: self.session.model_ptr.unwrap_or(usize::MAX),
                             config_digest: self.session.config_digest.unwrap_or([0u8; 32]),
@@ -7638,6 +7939,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         self.session.consumed = cached_len;
                     } else if self.session.reusable && real_shifted_draft.is_none() {
                         let query = LlmPrefixQuery {
+                            authority_scope: active_scope.clone(),
                             role: self.session.role.clone(),
                             model_ptr,
                             config_digest,
@@ -7876,6 +8178,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     let prompt_count = self.prompt.len() as u32;
 
                     let stream_acc = StreamAccumulator::new(
+                        host.active_stream_item(),
                         self.prompt.generation_prefix(),
                         self.opts.stop.as_slice().to_vec(),
                         matches!(self.opts.stream, Stream::Parts),
@@ -7891,7 +8194,10 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     } else {
                         DecodeModeState::Lockstep {
                             next_logits: Some(next_logits),
+                            pending_fast_tok: None,
                             pending_forward_tok: None,
+                            use_device_argmax: can_use_device_argmax(&self.opts, host),
+                            warm_decode_cache: None,
                             step_idx: 0,
                         }
                     };
@@ -7960,7 +8266,10 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                 let step_res: AuthorResult<Option<StopReason>> = match &mut st.mode {
                     DecodeModeState::Lockstep {
                         next_logits,
+                        pending_fast_tok,
                         pending_forward_tok,
+                        use_device_argmax,
+                        warm_decode_cache,
                         step_idx,
                     } => (|| {
                         if host.is_cancelled() {
@@ -7986,17 +8295,24 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                 decode_pos,
                                 st.prompt_has_mrope,
                                 decode_cursor,
+                                *use_device_argmax,
+                                warm_decode_cache,
                                 &wrap_tensor,
                             );
-                            let logits = match fast_res {
-                                Ok(Some(fl)) => fl,
+                            match fast_res {
+                                Ok(Some(FastDecodeResult::ArgmaxToken(tok_id))) => {
+                                    *pending_fast_tok = Some(tok_id);
+                                }
+                                Ok(Some(FastDecodeResult::Logits(fl))) => {
+                                    *next_logits = Some(fl);
+                                }
                                 Ok(None) => {
                                     let dec_pos_slice: Vec<i32> = if st.prompt_has_mrope {
                                         pack_mrope_1d_slice(&[decode_pos])
                                     } else {
                                         vec![decode_pos]
                                     };
-                                    match run_lm_forward_step(
+                                    let logits = match run_lm_forward_step(
                                         host,
                                         self.session,
                                         model,
@@ -8029,7 +8345,8 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                             }));
                                         }
                                         Err(e) => return Err(e),
-                                    }
+                                    };
+                                    *next_logits = Some(logits);
                                 }
                                 Err(e)
                                     if is_kv_capacity_err(&e)
@@ -8041,34 +8358,38 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                     }));
                                 }
                                 Err(e) => return Err(e),
-                            };
+                            }
                             st.decode_us =
                                 st.decode_us.saturating_add(decode_t0.elapsed().as_micros() as u64);
                             st.decode_steps = st.decode_steps.saturating_add(1);
                             self.session.consumed = decode_cursor + 1;
                             self.session.pending_token = None;
-                            *next_logits = Some(logits);
                         }
 
                         if host.is_cancelled() {
                             return Ok(Some(StopReason::Cancelled));
                         }
 
-                        let mut logits = next_logits.take().ok_or_else(|| AuthorError::InvalidOp {
-                            op: "Request::generate".into(),
-                            detail: "missing logits for lockstep decode step".into(),
-                        })?;
-                        let next_tok = select_next_token(
-                            host,
-                            &mut logits,
-                            self.session.history.ids(),
-                            &self.opts,
-                            &st.tok,
-                            &st.stream_acc.visible_text,
-                            st.stream_acc.in_thinking,
-                            self.session.rng_branch,
-                            u64::from(*step_idx),
-                        )?;
+                        let next_tok = if let Some(t) = pending_fast_tok.take() {
+                            t
+                        } else {
+                            let mut logits =
+                                next_logits.take().ok_or_else(|| AuthorError::InvalidOp {
+                                    op: "Request::generate".into(),
+                                    detail: "missing logits for lockstep decode step".into(),
+                                })?;
+                            select_next_token(
+                                host,
+                                &mut logits,
+                                self.session.history.ids(),
+                                &self.opts,
+                                &st.tok,
+                                &st.stream_acc.visible_text,
+                                st.stream_acc.in_thinking,
+                                self.session.rng_branch,
+                                u64::from(*step_idx),
+                            )?
+                        };
 
                         if self.opts.stop_tokens.as_slice().contains(&next_tok) {
                             return Ok(Some(StopReason::StopToken(next_tok)));

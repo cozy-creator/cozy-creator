@@ -28,6 +28,7 @@ pub(super) struct GpuRecord {
     #[serde(default)] pub(super) gpu_faulted: bool,
     pub(super) step_yield: bool, pub(super) nccl_version: i32,
     #[serde(default)] pub(super) can_serve_concurrent_borrower: bool,
+    #[serde(default)] pub(super) concurrent_llm: bool,
     /// `None` = no real VRAM telemetry reported yet; `Some(0)` = truthful reported zero free bytes (`B4b`).
     pub(super) nvml_free: Option<u64>, pub(super) reclaimable: u64,
     /// `true` once a live mid-invoke `ResidencyReport` has arrived for the current `Busy` job;
@@ -66,6 +67,8 @@ pub(super) struct RunningJob {
     pub(super) slab_id: Option<String>, pub(super) canceling: Option<String>,
     pub(super) not_yieldable: Option<NotYieldableGuard>, pub(super) borrowed_from_victim: Option<JobId>,
     pub(super) coresident_on: Option<PhysicalGpuId>, pub(super) resumed_awaiting_progress: bool,
+    #[serde(default)] pub(super) model_key: String,
+    #[serde(default)] pub(super) shared_llm_model: bool,
 }
 impl RunningJob {
     pub(super) fn is_not_yieldable(&self, at: Tick) -> bool {
@@ -242,9 +245,14 @@ impl Core {
             }
             Event::WorkerRegistered { gpu, worker_incarnation, step_yield, nccl_version, can_serve_concurrent_borrower } => if let Some(r) = self.gpus.get_mut(&gpu).filter(|r| worker_incarnation >= r.incarnation) {
                 (r.incarnation, r.registered, r.step_yield, r.nccl_version, r.can_serve_concurrent_borrower) = (worker_incarnation, true, step_yield, nccl_version, can_serve_concurrent_borrower);
+                r.concurrent_llm = false;
                 // Only transition transient spawn/respawn `Out` states to `Healthy`; a hardware/NVML
                 // `GpuFault` must be cleared explicitly by `Event::GpuRecovered` (`P1-7`).
                 if matches!(r.state, GpuState::Out { .. }) && !r.gpu_faulted { r.state = GpuState::Healthy { idle_since: at }; }
+                self.pump(at, &mut cmds);
+            },
+            Event::WorkerLlmConcurrency { gpu, worker_incarnation, enabled } => if let Some(r) = self.gpus.get_mut(&gpu).filter(|r| r.registered && r.incarnation == worker_incarnation) {
+                r.concurrent_llm = enabled;
                 self.pump(at, &mut cmds);
             },
             Event::WorkerExited { gpu, worker_incarnation, reason } => self.handle_gpu_down(at, gpu, Some(worker_incarnation), reason, &mut cmds),
@@ -482,7 +490,7 @@ impl Core {
         if exited_inc.is_some_and(|inc| inc < r.incarnation) { return; }
         let respawn = exited_inc.map(|_| {
             r.incarnation = r.incarnation.saturating_add(1);
-            (r.registered, r.can_serve_concurrent_borrower, r.nvml_free, r.reclaimable, r.busy_report_received, r.pinned, r.nccl_comm, r.host_used) = (false, false, None, 0, false, 0, 0, 0);
+            (r.registered, r.can_serve_concurrent_borrower, r.concurrent_llm, r.nvml_free, r.reclaimable, r.busy_report_received, r.pinned, r.nccl_comm, r.host_used) = (false, false, false, None, 0, false, 0, 0, 0);
             r.warm_models.clear();
             r.incarnation
         });
@@ -924,7 +932,7 @@ impl Core {
             DispatchMode::Tier1Coresident => (None, gang_gpus.first().cloned()),
         };
         let credit_ceiling = spec.effective_host_ram_credit_bytes();
-        self.running.insert(spec.id, RunningJob { attempt_id, priority: spec.priority, gang_gpus, comm, per_rank_host_ram_bytes: spec.per_rank_host_ram_bytes, per_rank_host_ram_credit_bytes: credit_ceiling, slab_id, canceling: None, not_yieldable: None, borrowed_from_victim, coresident_on, resumed_awaiting_progress: false });
+        self.running.insert(spec.id, RunningJob { attempt_id, priority: spec.priority, gang_gpus, comm, per_rank_host_ram_bytes: spec.per_rank_host_ram_bytes, per_rank_host_ram_credit_bytes: credit_ceiling, slab_id, canceling: None, not_yieldable: None, borrowed_from_victim, coresident_on, resumed_awaiting_progress: false, model_key: spec.model_key, shared_llm_model: spec.shared_llm_model });
     }
     fn pump_pending_comm_inits(&mut self, at: Tick, cmds: &mut Vec<Command>) {
         let mut idx = 0usize;
@@ -1175,6 +1183,43 @@ impl Core {
         }
     }
 
+    /// Admit a concurrent width-1 native LLM request onto a busy GPU already running the EXACT
+    /// same LLM construction (`model_key`) on a permanent worker advertising `concurrent_llm`,
+    /// sharing one `WorkerLlmHost` and one resident pinned weight set without double-counting weights.
+    fn try_coreside_shared_llm(&mut self, at: Tick, spec: &JobSpec, cmds: &mut Vec<Command>) -> bool {
+        if !spec.shared_llm_model || spec.model_key.is_empty() || !self.effective_widths(spec).contains(&1) {
+            return false;
+        }
+        let Some(gpu) = self.ordered_gpus().into_iter().filter(|g| {
+            let r = &self.gpus[g];
+            r.is_live()
+                && r.concurrent_llm
+                && !self.coresident_by_gpu.contains_key(g)
+                && !self.preemptions.values().any(|p| p.lending_gpu == *g)
+                && matches!(
+                    &r.state,
+                    GpuState::Busy { job_id, gang_gpus, .. }
+                        if gang_gpus.len() == 1
+                            && self.running.get(job_id).is_some_and(|run| {
+                                run.shared_llm_model
+                                    && run.model_key == spec.model_key
+                                    && run.canceling.is_none()
+                            })
+                )
+        }).max_by_key(|g| {
+            let r = &self.gpus[g];
+            (spec.preferred_gpus.contains(g), r.ordinal)
+        }) else {
+            return false;
+        };
+        if let Some(e) = self.queued.remove(&spec.id) {
+            self.record_commit_fairness(&e.spec);
+            self.dispatch_job_with_mode(at, e.spec, vec![gpu], None, DispatchMode::Tier1Coresident, cmds);
+            return true;
+        }
+        false
+    }
+
     pub(super) fn pump(&mut self, at: Tick, cmds: &mut Vec<Command>) {
         loop {
             self.pump_parent_reacquires(cmds);
@@ -1186,6 +1231,7 @@ impl Core {
                         self.abort_queued_job(at, job_id, &reason, cmds);
                         continue;
                     }
+                    if self.try_coreside_shared_llm(at, &spec, cmds) { continue; }
                     if spec.priority == JobPriority::Interactive && self.effective_widths(&spec).contains(&1) {
                         if self.try_preempt_or_coreside(at, &spec, cmds) { continue; }
                     } else if self.gpus.values().any(|r| matches!(r.state, GpuState::Busy { .. })) {
@@ -2193,5 +2239,42 @@ mod tests {
         let mut next_big = job(4, JobPriority::Normal, "next-10g", vec![1]);
         next_big.per_rank_vram_bytes = 10 * GIB;
         assert_eq!(dispatched(&c.apply(Tick(10), Event::SubmitJob(next_big))), vec![JobId(4)]);
+    }
+
+    #[test]
+    fn shared_llm_model_coresides_concurrent_chats_promotes_on_cancel_and_admits_third() {
+        let mut c = boot(1, PairwiseTopology::SingleGpu, 24, 64);
+        let _ = c.apply(
+            Tick(2),
+            Event::WorkerLlmConcurrency {
+                gpu: gpu(0),
+                worker_incarnation: 1,
+                enabled: true,
+            },
+        );
+        let llm_job = |id: u64| {
+            let mut s = job(id, JobPriority::Interactive, "qwen35-9b", vec![1]);
+            s.shared_llm_model = true;
+            s
+        };
+
+        // Chat 1 starts on GPU 0.
+        assert_eq!(dispatched(&c.apply(Tick(10), Event::SubmitJob(llm_job(1)))), vec![JobId(1)]);
+        // Chat 2 for the same LLM construction co-resides immediately on GPU 0!
+        assert_eq!(dispatched(&c.apply(Tick(11), Event::SubmitJob(llm_job(2)))), vec![JobId(2)]);
+        assert_eq!(c.coresident_job(&gpu(0)), Some(JobId(2)));
+
+        // Cancel Chat 1 -> Chat 2 is promoted to primary, and Chat 3 co-resides immediately!
+        let _ = c.apply(
+            Tick(12),
+            Event::JobFinished {
+                job_id: JobId(1),
+                ok: false,
+                detail: "canceled".into(),
+            },
+        );
+        assert_eq!(c.coresident_job(&gpu(0)), None);
+        assert_eq!(dispatched(&c.apply(Tick(13), Event::SubmitJob(llm_job(3)))), vec![JobId(3)]);
+        assert_eq!(c.coresident_job(&gpu(0)), Some(JobId(3)));
     }
 }

@@ -1373,6 +1373,7 @@ fn qwen2_mount_plan(
         declared_roles: vec![DIT_SLOT.into(), VAE_SLOT.into(), TE_SLOT.into()],
         warm_key,
         primary_quant_slot: Some(("transformer".into(), Some("transformer".into()))),
+        concurrent_llm_worker: false,
     })
 }
 

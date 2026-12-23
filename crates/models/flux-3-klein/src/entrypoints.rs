@@ -11,7 +11,7 @@ use cozy_model_catalog::models::flux_3_klein::{
     GenerateInput, GenerateInputFields, GenerateTurboInput, GenerateTurboInputFields, ImageInput,
     ImageInputFields, SPEC as FLUX3_KLEIN_SPEC, UpscaleInput, UpscaleInputFields,
 };
-use cozy_plugin_spec::{AspectRatio, ImageFormat, MediaKind, ModelInputs, PromptInput, StagedInputs, StagedMedia};
+use cozy_plugin_spec::{AspectRatio, ImageFormat, ModelInputs, PromptInput, SchemaError, StagedInputs};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use strassen::DenoiseGeometry;
@@ -38,7 +38,7 @@ use strassen_model::media::{order_edit_reference, probe_staged_image_dims, stage
 use strassen_model::prepare::{
     bounded_steps, denoise_strength, image_guidance, normalize_request_for_spec, take_wire_field,
 };
-use strassen_model::{BoundReferenceRecord, ModelError, TextEncodeRequest, WeightSlots};
+use strassen_model::{BoundReferenceRecord, DeferredStagedMedia, ModelError, TextEncodeRequest, WeightSlots};
 
 use crate::config::{
     FLUX3_ALPHA, FLUX3_BASE_MAX_STEPS, FLUX3_MAX_REFERENCES, FLUX3_MAX_SIDE,
@@ -506,7 +506,8 @@ async fn run_klein_entrypoint<'r>(req: &mut Request<'r>, layout: &KleinResolvedL
 
 #[derive(Default)]
 struct RenderOpts {
-    init_image: Option<StagedMedia>,
+    init_image: Option<DeferredStagedMedia>,
+    deferred_media: BTreeMap<String, DeferredStagedMedia>,
     width_opt: Option<u32>,
     height_opt: Option<u32>,
     turbo: bool,
@@ -550,11 +551,17 @@ fn build_resolved_layout(
             prompt.references.len()
         )));
     }
-    let mut ref_entries: Vec<(String, StagedMedia, bool, Option<[f64; 4]>)> = prompt
+    let mut ref_entries: Vec<(String, DeferredStagedMedia, bool, Option<[f64; 4]>)> = prompt
         .references
         .into_iter()
         .enumerate()
-        .map(|(i, r)| (r.name, r.media, i == 0 && has_edit, None))
+        .map(|(i, r)| {
+            let media = opts
+                .deferred_media
+                .remove(r.media.id())
+                .unwrap_or(DeferredStagedMedia::Staged(r.media));
+            (r.name, media, i == 0 && has_edit, None)
+        })
         .collect();
     for (k, raw_coords) in fields.boxes {
         let norm_box = parse_flux3_normalized_box_slice(&raw_coords, &format!("boxes.{k}"))
@@ -615,7 +622,10 @@ fn build_resolved_layout(
 
     if let Some(staged_in) = staged {
         if let Some(ref mut init) = opts.init_image {
-            init.resolve("image", MediaKind::Image, staged_in)?;
+            init.resolve("image", staged_in)?;
+            let DeferredStagedMedia::Staged(init) = init else {
+                return Err(ModelError::InvalidInput("init image was not staged".into()));
+            };
             let path = staged_image_path(init)?.to_path_buf();
             first_media_dims = probe_staged_image_dims(init);
             let art_id = format!("klein_init_{}", init.id().replace(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-', "_"));
@@ -627,9 +637,11 @@ fn build_resolved_layout(
             init_artifact_id = Some(art_id);
         }
         for (i, (_, media, _, _)) in ref_entries.iter_mut().enumerate() {
-            media.resolve(&format!("references[{i}]"), MediaKind::Image, staged_in)?;
-            if first_media_dims.is_none() {
-                first_media_dims = probe_staged_image_dims(media);
+            media.resolve(&format!("references[{i}]"), staged_in)?;
+            if first_media_dims.is_none()
+                && let DeferredStagedMedia::Staged(m) = media
+            {
+                first_media_dims = probe_staged_image_dims(m);
             }
         }
     }
@@ -656,13 +668,22 @@ fn build_resolved_layout(
     let mut resolved_refs = Vec::with_capacity(ref_entries.len());
     let mut total_ref_tokens = 0u32;
     for (idx, (_, media, is_edit, _)) in ref_entries.iter().enumerate() {
-        let (src_w, src_h) = probe_staged_image_dims(media).unwrap_or((effective_w, effective_h));
+        let staged_ref = match media {
+            DeferredStagedMedia::Staged(m) => Some(m),
+            DeferredStagedMedia::Unstageable { .. } => None,
+        };
+        let (src_w, src_h) = staged_ref
+            .and_then(probe_staged_image_dims)
+            .unwrap_or((effective_w, effective_h));
         let (prep_w, prep_h) = prepared_reference_dims(src_w, src_h, total_cond_refs)
             .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
         total_ref_tokens = total_ref_tokens.saturating_add(token_count_for_dims(prep_w, prep_h));
         let art_id = format!("klein_ref_{idx}");
         if staged.is_some() {
-            let path = staged_image_path(media)?.to_path_buf();
+            let Some(m) = staged_ref else {
+                return Err(ModelError::InvalidInput("reference image was not staged".into()));
+            };
+            let path = staged_image_path(m)?.to_path_buf();
             let dig = digest_file(&path);
             staged_media.push(StagedMediaRegistration {
                 artifact_id: art_id.clone(),
@@ -736,6 +757,79 @@ fn build_resolved_layout(
     })
 }
 
+/// Capture unstageable raw paths (e.g. `/etc/passwd`) as [`DeferredStagedMedia::Unstageable`]
+/// during `PrepareRequest` so `Invoke` refuses them with the canonical `cr-359` `input_not_staged`
+/// diagnostic without ever touching the host filesystem, while keeping `data:` URIs, empty/padded
+/// strings, control characters, and malformed objects rejected immediately at `PrepareRequest`.
+fn defer_unstageable_media_value(
+    field: &str,
+    value: &mut Value,
+    deferred: &mut BTreeMap<String, DeferredStagedMedia>,
+) {
+    if matches!(value, Value::String(s) if s.trim().is_empty()) {
+        return;
+    }
+    let Ok(unstageable @ DeferredStagedMedia::Unstageable { .. }) =
+        DeferredStagedMedia::from_wire_value(field, value.clone())
+    else {
+        return;
+    };
+    let placeholder = format!("__cozy_deferred_media_{}__", deferred.len());
+    deferred.insert(placeholder.clone(), unstageable);
+    match value {
+        Value::String(_) => *value = Value::String(placeholder),
+        Value::Object(obj) => {
+            for key in ["id", "file", "asset"] {
+                if obj.contains_key(key) {
+                    obj.insert(key.into(), Value::String(placeholder));
+                    break;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn defer_unstageable_prompt_refs(
+    norm: &mut Value,
+    deferred: &mut BTreeMap<String, DeferredStagedMedia>,
+) {
+    let Some(refs) = norm.get_mut("prompt").and_then(|p| p.get_mut("references")) else {
+        return;
+    };
+    let defer_entry = |field: &str, entry: &mut Value, deferred: &mut BTreeMap<String, DeferredStagedMedia>| {
+        if entry.is_string() {
+            defer_unstageable_media_value(field, entry, deferred);
+        } else if let Some(obj) = entry.as_object_mut() {
+            for key in ["media", "file", "asset", "ref", "image"] {
+                if let Some(v) = obj.get_mut(key)
+                    && !v.is_null()
+                {
+                    defer_unstageable_media_value(field, v, deferred);
+                    break;
+                }
+            }
+        }
+    };
+    match refs {
+        Value::Array(items) => {
+            for (idx, item) in items.iter_mut().enumerate() {
+                let field = format!("prompt.references[{idx}]");
+                defer_entry(&field, item, deferred);
+            }
+        }
+        Value::Object(map) => {
+            for (key, item) in map.iter_mut() {
+                if !item.is_null() {
+                    let field = format!("prompt.references.{key}");
+                    defer_entry(&field, item, deferred);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn prepare_klein(
     entrypoint: &str,
     payload: Value,
@@ -753,20 +847,62 @@ fn prepare_klein(
         }
     };
     let mut norm = normalize_request_for_spec(&FLUX3_KLEIN_SPEC, ep, payload)?;
+    let mut deferred_media = BTreeMap::new();
     let (fields, opts, dispatch_payload) = match ep {
         "generate" => {
             let width_opt = take_wire_field(&mut norm, "generate", "width", &[])?;
             let height_opt = take_wire_field(&mut norm, "generate", "height", &[])?;
+            let provided_num_images = norm
+                .get("num_images")
+                .or_else(|| norm.get("batch_size"))
+                .is_some();
+            let num_images = take_wire_field::<u32>(
+                &mut norm,
+                "generate",
+                "num_images",
+                &["batch_size"],
+            )?;
+            if provided_num_images && num_images.is_none() {
+                return Err(SchemaError::InvalidType {
+                    field: "num_images".into(),
+                    message: "expected a count".into(),
+                }
+                .into());
+            }
+            let num_images = num_images.unwrap_or(1);
+            if !(1..=16).contains(&num_images) {
+                return Err(SchemaError::OutOfRangeI64 {
+                    field: "num_images".into(),
+                    value: num_images.into(),
+                    min: 1,
+                    max: 16,
+                }
+                .into());
+            }
+            if num_images > 1 {
+                let reason = if meta.single_image_output {
+                    format!(
+                        "entrypoint {ep:?} declares a single-image output schema and cannot return num_images={num_images}"
+                    )
+                } else {
+                    format!(
+                        "FLUX.3 Klein entrypoint {ep:?} produces a single image and cannot return num_images={num_images}"
+                    )
+                };
+                return Err(ModelError::InvalidInput(reason));
+            }
+            defer_unstageable_prompt_refs(&mut norm, &mut deferred_media);
             let parsed = GenerateInput::from_wire_value(norm.clone())?;
             (
                 parsed.into_fields(),
-                RenderOpts { width_opt, height_opt, ..Default::default() },
+                RenderOpts { width_opt, height_opt, deferred_media, ..Default::default() },
                 norm,
             )
         }
         "generate_turbo" => {
             let width_opt = take_wire_field(&mut norm, "generate_turbo", "width", &[])?;
             let height_opt = take_wire_field(&mut norm, "generate_turbo", "height", &[])?;
+            defer_unstageable_prompt_refs(&mut norm, &mut deferred_media);
             let parsed = GenerateTurboInput::from_wire_value(norm.clone())?;
             let GenerateTurboInputFields {
                 prompt, aspect_ratio, megapixels, seed, steps, boxes, regions, prompt_drafting,
@@ -776,13 +912,14 @@ fn prepare_klein(
                     prompt, aspect_ratio, megapixels, seed, steps, boxes, regions, prompt_drafting,
                     guidance: None, negative_prompt: None,
                 },
-                RenderOpts { width_opt, height_opt, turbo: true, ..Default::default() },
+                RenderOpts { width_opt, height_opt, deferred_media, turbo: true, ..Default::default() },
                 norm,
             )
         }
         "image" => {
             let width_opt = take_wire_field(&mut norm, "image", "width", &[])?;
             let height_opt = take_wire_field(&mut norm, "image", "height", &[])?;
+            defer_unstageable_prompt_refs(&mut norm, &mut deferred_media);
             let parsed = ImageInput::from_wire_value(norm.clone())?;
             let ImageInputFields {
                 prompt, turbo, aspect_ratio, megapixels, seed, boxes, regions, prompt_drafting,
@@ -792,20 +929,28 @@ fn prepare_klein(
                     prompt, aspect_ratio, megapixels: Some(megapixels as f64), seed, steps: None,
                     boxes, regions, prompt_drafting, guidance: None, negative_prompt: None,
                 },
-                RenderOpts { width_opt, height_opt, turbo, ..Default::default() },
+                RenderOpts { width_opt, height_opt, deferred_media, turbo, ..Default::default() },
                 norm,
             )
         }
         "upscale" => {
+            if let Some(img_val) = norm.get_mut("image")
+                && !img_val.is_null()
+            {
+                defer_unstageable_media_value("image", img_val, &mut deferred_media);
+            }
             let parsed = UpscaleInput::from_wire_value(norm.clone())?;
             let UpscaleInputFields { image, megapixels, denoise, seed } = parsed.into_fields();
+            let init_image = deferred_media
+                .remove(image.id())
+                .unwrap_or(DeferredStagedMedia::Staged(image));
             (
                 GenerateInputFields {
                     prompt: PromptInput::default(), aspect_ratio: None,
                     megapixels: Some(megapixels as f64), seed, steps: None, boxes: BTreeMap::new(),
                     regions: None, prompt_drafting: true, guidance: None, negative_prompt: None,
                 },
-                RenderOpts { init_image: Some(image), turbo: true, upscale: true, denoise_opt: Some(denoise), ..Default::default() },
+                RenderOpts { init_image: Some(init_image), turbo: true, upscale: true, denoise_opt: Some(denoise), ..Default::default() },
                 norm,
             )
         }
@@ -929,6 +1074,7 @@ fn klein_mount_plan(
         declared_roles: vec![DIT_SLOT.into(), VAE_SLOT.into(), TE_SLOT.into()],
         warm_key: None,
         primary_quant_slot: Some(("transformer".into(), Some("transformer".into()))),
+        concurrent_llm_worker: false,
     })
 }
 
@@ -958,6 +1104,7 @@ pub fn package() -> EntrypointPackage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cozy_plugin_spec::MediaKind;
     use crate::config::{FLUX3_BASE_DEFAULT_STEPS, FLUX3_TURBO_DEFAULT_STEPS};
     use crate::model::derive_manifest_from_author_forward;
 
@@ -1072,5 +1219,72 @@ mod tests {
         let (base_tensors, _) = derive_manifest_from_author_forward(&Flux3KleinConfig::base()).unwrap();
         assert_eq!(dist_tensors.len(), 359);
         assert_eq!(base_tensors.len(), 357);
+    }
+
+    #[test]
+    fn single_image_schema_num_images_and_deferred_input_not_staged() {
+        let pkg = package();
+        let single_meta = PrepareMeta {
+            single_image_output: true,
+            ..PrepareMeta::default()
+        };
+
+        // 1. Single-image output schema accepts num_images=1 and refuses num_images>1, 0, null, or duplicate alias.
+        assert!(
+            pkg.prepare_invocation("generate", json!({"width": 64, "height": 64, "steps": 2, "num_images": 1}), &single_meta, None)
+                .is_ok()
+        );
+        let err = pkg
+            .prepare_invocation("generate", json!({"width": 64, "height": 64, "steps": 2, "num_images": 2}), &single_meta, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("single-image output schema"), "got: {err}");
+        for bad in [
+            json!({"num_images": 0}),
+            json!({"num_images": null}),
+            json!({"num_images": 1, "batch_size": 1}),
+        ] {
+            assert!(pkg.prepare_invocation("generate", bad, &single_meta, None).is_err());
+        }
+
+        // 2. Raw worker paths defer from PrepareRequest to staged resolution (`UnresolvedStagedMedia`)
+        //    and NEVER resolve even against a poisoned `StagedInputs`; `data:` URIs still fail immediately.
+        let mut poisoned = StagedInputs::default();
+        poisoned.insert(cozy_plugin_spec::ResolvedStagedMedia::from_path(
+            "/etc/passwd",
+            MediaKind::Image,
+            std::path::PathBuf::from("/etc/passwd"),
+        ));
+        for (ep, payload, expected_field) in [
+            (
+                "generate",
+                json!({"prompt": {"text": "restyle <img0>", "references": {"img0": "/etc/passwd"}}, "width": 64, "height": 64, "steps": 1}),
+                "prompt.references.img0",
+            ),
+            (
+                "upscale",
+                json!({"image": "/etc/passwd"}),
+                "image",
+            ),
+        ] {
+            assert!(
+                pkg.prepare_invocation(ep, payload.clone(), &single_meta, None).is_ok(),
+                "{ep} raw path must defer to staged resolution"
+            );
+            let res_err = pkg
+                .prepare_invocation(ep, payload, &single_meta, Some(&poisoned))
+                .unwrap_err();
+            assert!(
+                matches!(
+                    res_err,
+                    ModelError::Schema(SchemaError::UnresolvedStagedMedia { ref field, ref id, .. })
+                        if field == expected_field && id == "/etc/passwd"
+                ),
+                "{ep} expected UnresolvedStagedMedia for {expected_field}, got: {res_err:?}"
+            );
+        }
+        assert!(matches!(
+            pkg.prepare_invocation("upscale", json!({"image": "data:image/png;base64,AAAA"}), &single_meta, None).unwrap_err(),
+            ModelError::Schema(SchemaError::InvalidStagedMediaRef { .. })
+        ));
     }
 }

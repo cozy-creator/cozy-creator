@@ -83,6 +83,8 @@ pub(crate) struct Spec {
     /// Strict live StepVerifier qualification mode (`--verify-plan`); bypasses memoization and
     /// propagates into child runs.
     pub verify_plan: bool,
+    /// Project authority scope for isolating cross-request KV prefix caches across projects.
+    pub project_scope: Option<String>,
     pub gpus: u32,
     /// The main model's lane; empty, and every other slot: the Hub's pick for the hardware. A
     /// model-only upload's commit lane.
@@ -372,6 +374,7 @@ pub(crate) struct RunContext {
     pub(crate) attention_kernel: String,
     pub(crate) attention_capture: String,
     pub(crate) verify_plan: bool,
+    pub(crate) project_scope: Option<String>,
     pub(crate) gpus: u32,
     pub(crate) lane: String,
     pub(crate) priority: api::machine::RequestPriority,
@@ -986,6 +989,7 @@ impl Runs {
             attention_kernel: spec.attention_kernel.clone(),
             attention_capture: spec.attention_capture.clone(),
             verify_plan: spec.verify_plan,
+            project_scope: spec.project_scope.clone(),
             gpus: if spec.parent.is_empty() { 0 } else { spec.gpus },
             lane: spec.lane.clone(),
             inputs: spec.inputs.clone(),
@@ -1938,6 +1942,7 @@ impl Runs {
                 attention_kernel: spec.attention_kernel.clone(),
                 attention_capture: spec.attention_capture.clone(),
                 verify_plan: spec.verify_plan,
+                project_scope: spec.project_scope.clone(),
                 gpus: runtime_gpus,
                 lane: spec.lane.clone(),
                 priority: effective_priority(spec.priority, &installation.package, &spec.entrypoint),
@@ -1969,6 +1974,7 @@ impl Runs {
                 attention_kernel: spec.attention_kernel,
                 attention_capture: spec.attention_capture,
                 verify_plan: spec.verify_plan,
+                project_scope: spec.project_scope,
                 gpus: runtime_gpus,
                 lane: spec.lane.clone(),
                 priority: call_priority,
@@ -2628,6 +2634,7 @@ impl Runs {
             attention_kernel: context.attention_kernel,
             attention_capture: context.attention_capture,
             verify_plan: context.verify_plan,
+            project_scope: context.project_scope,
             // The caller's count caps a child's group, else the GPUs its root took; the child's own
             // declaration picks within it.
             gpus: match context.gpus {

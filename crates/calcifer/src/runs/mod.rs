@@ -1896,6 +1896,7 @@ async fn call(
     }
     submission.placed = ask.on.is_empty();
     if let Some(id) = project_id {
+        submission.spec.project_scope = Some(id.clone());
         submission.project = Some(id);
         submission.out = project.as_deref().map(crate::project::landing);
     }

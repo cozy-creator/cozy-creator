@@ -73,6 +73,21 @@ pub struct BuiltinPackage {
     pub spec: &'static ModelSpec,
 }
 
+const fn eq_str_const(a: &str, b: &str) -> bool {
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < ab.len() {
+        if ab[i] != bb[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 const fn project_spec(spec: &'static ModelSpec) -> BuiltinPackage {
     let runtime = match spec.runtime {
         RuntimeKind::Strassen => BuiltinRuntime::Strassen,
@@ -97,6 +112,24 @@ const fn project_spec(spec: &'static ModelSpec) -> BuiltinPackage {
 }
 
 impl BuiltinPackage {
+    /// Whether this build can run this specific built-in package natively (`_/qwen3.5` and
+    /// `_/qwen3` are served by the native `strassen-llm` `#[entrypoint]` host; unimplemented MoE /
+    /// experimental LLM families such as `_/qwen3.6` and `_/qwen4` refuse early with
+    /// `llm_unavailable` before any download or GPU rental).
+    pub const fn servable(&self) -> Result<(), LlmUnavailable> {
+        match self.runtime {
+            BuiltinRuntime::Strassen => Ok(()),
+            BuiltinRuntime::Llm => {
+                // `const` byte-slice equality against the packages served by native `strassen-llm`.
+                if eq_str_const(self.package, "_/qwen3.5") || eq_str_const(self.package, "_/qwen3") {
+                    Ok(())
+                } else {
+                    Err(LlmUnavailable)
+                }
+            }
+        }
+    }
+
     /// Display name without the official `_/` prefix (`flux-2`).
     pub fn shown(&self) -> String {
         shown(self.package)
@@ -218,12 +251,12 @@ pub fn tool_of(tool_id: &str) -> Option<Tool> {
     }
 }
 
-/// Whether this build can run the built-in callable `tool_id` (`qwen4/ask`); a package that isn't
-/// built in is Engine's to judge.
+/// Whether this build can run the built-in callable `tool_id` (`qwen3.5/ask`, `qwen4/ask`); a
+/// package that isn't built in is Engine's to judge.
 pub fn servable(tool_id: &str) -> Result<(), LlmUnavailable> {
     let plain = node::plain(tool_id.trim());
     let package = Published::parse(plain).map_or_else(|_| plain.to_owned(), |parsed| parsed.package);
-    find(&package).map_or(Ok(()), |builtin| builtin.runtime.servable())
+    find(&package).map_or(Ok(()), BuiltinPackage::servable)
 }
 
 /// Look up a retired-field refusal reason declared by a built-in [`ModelSpec`] for `tool_or_pkg`

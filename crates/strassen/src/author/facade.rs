@@ -24,6 +24,7 @@ use crate::author::child::{
     CancelToken, Child, ChildDispatcher, ChildWaitPermit, Operation, SharedChildWaitPermit,
     spawn_via_dispatcher,
 };
+use crate::exec::GraphFingerprint;
 use crate::author::host_tensor::HostTensor;
 use crate::author::llm::{
     CachedConvHistory, CachedGdnState, CachedKvLayer, CachedPrefixEntry, Chat, DetokenizeOpts,
@@ -1224,6 +1225,9 @@ pub trait RequestHost {
     fn is_cuda_host(&self) -> bool {
         false
     }
+    fn supports_device_argmax(&self) -> bool {
+        false
+    }
     fn is_handle_unaliased(&self, _handle_id: u64, _max_refs: usize) -> bool {
         false
     }
@@ -1260,10 +1264,65 @@ pub trait RequestHost {
             detail: "fast mixed-output execution not supported on this RequestHost".into(),
         })
     }
+    /// Explicit authority / project scope isolating cross-request reusable KV prefixes.
+    fn authority_scope(&self) -> Option<&str> {
+        None
+    }
+    /// Current logical output item index (`0` for single output, `0..N` for prompt batches).
+    fn active_stream_item(&self) -> usize {
+        0
+    }
+    fn set_active_stream_item(&mut self, _item: usize) {}
+    fn set_lane_cancel_token(&mut self, _token: CancelToken) {}
+    fn set_lane_authority_scope(&mut self, _scope: Option<String>) {}
+    fn set_lane_request_id(&mut self, _request_id: Option<u64>) {}
+    fn swap_lane_text_delta_tx(
+        &mut self,
+        _tx: Option<std::sync::mpsc::Sender<TextDelta>>,
+    ) -> Option<std::sync::mpsc::Sender<TextDelta>> {
+        None
+    }
+    fn swap_lane_output_meta(
+        &mut self,
+        meta: BTreeMap<String, serde_json::Value>,
+    ) -> BTreeMap<String, serde_json::Value> {
+        meta
+    }
+    fn swap_lane_slot_config(
+        &mut self,
+        _role: &str,
+        cfg: Option<serde_json::Value>,
+    ) -> Option<serde_json::Value> {
+        cfg
+    }
+    fn take_lane_llm_stats(&mut self) -> LlmRuntimeStats {
+        LlmRuntimeStats::default()
+    }
+    fn forget_llm_prefix_scope(&mut self, _project: &str) -> usize {
+        0
+    }
+    /// Snapshot `(pinned_bytes_uploaded_total, pinned_weights_evicted_total, resident_pinned_bytes,
+    /// cuda_graph_captures, cuda_graph_replays)` from the underlying execution backend.
+    fn backend_residency_counters(&self) -> (u64, u64, u64, u64, u64) {
+        (0, 0, 0, 0, 0)
+    }
+    /// Zero-allocation warm CUDA Graph single-token decode fast path for both pure-KV and
+    /// unaliased hybrid recurrent models (`cr-445`).
+    fn try_replay_warm_decode_graph(
+        &mut self,
+        _fingerprint: GraphFingerprint,
+        _host_inputs: &[&[u8]],
+        _direct_handles: &[u64],
+        _recurrent_in_handles: &[u64],
+        _recurrent_out_handles: &[u64],
+    ) -> AuthorResult<Option<Vec<u8>>> {
+        Ok(None)
+    }
     /// Live streaming delta hook invoked immediately as each committed [`TextDelta`] is produced.
     fn emit_text_delta(&mut self, _delta: &TextDelta) {}
-    /// Returns `true` when a stateful host-supplied logit filter is installed (forcing lockstep
-    /// decode until per-proposal speculative filter cloning is implemented).
+    /// Returns `true` when a stateful host-supplied logit filter (e.g. `llguidance` JSON-Schema
+    /// grammar) is installed, forcing lockstep full-vocab host logits rather than speculative
+    /// verification or on-device greedy argmax.
     fn has_logit_filter(&self) -> bool {
         false
     }
@@ -1513,6 +1572,54 @@ pub struct Request<'r> {
 
 /// Canonical higher-ranked host constructor binding a [`RequestHost`] to a fresh generative
 /// [`Request<'r>`] brand (`review-5400-author.md` S12 — NEVER exported in `strassen::prelude`).
+/// Cooperative single-worker request pool sharing ONE [`RequestHost`] (`AuthorSession`,
+/// pinned weight table, shared VRAM budget, and `LlmPrefixCache`) across multiple concurrently
+/// polled [`Request<'r>`] entrypoint tasks with ZERO `unsafe` and ZERO request-wide mutex.
+pub struct RequestPool<'r> {
+    host: SharedHost<'r>,
+}
+
+impl<'r> RequestPool<'r> {
+    /// Mint a fresh lifetime-branded [`Request<'r>`] bound to this worker's shared host with a
+    /// unique `request_nonce`.
+    pub fn mint_request(&self, request_id: u64) -> Request<'r> {
+        let request_nonce = NEXT_REQUEST_NONCE.fetch_add(1, Ordering::Relaxed);
+        let (drop_queue, state_drop_queue) = {
+            let h = self.host.borrow();
+            (h.drop_queue(), h.state_drop_queue())
+        };
+        Request {
+            host: Rc::clone(&self.host),
+            request_id,
+            request_nonce,
+            drop_queue,
+            state_drop_queue,
+            _brand: PhantomData,
+        }
+    }
+
+    /// Borrow the underlying worker [`RequestHost`] mutably between task polls (for swapping
+    /// per-lane cancellation, authority scope, streaming channels, or reclaiming dropped tensors).
+    pub fn with_host_mut<T>(&self, f: impl FnOnce(&mut (dyn RequestHost + 'r)) -> T) -> T {
+        let mut h = self.host.borrow_mut();
+        f(&mut **h)
+    }
+}
+
+/// Run a cooperative worker-driven multi-request loop sharing ONE [`RequestHost`] across
+/// concurrently interleaved [`Request<'r>`] tasks (`DESIGN.md` / `LLM-REVIEW.md`).
+pub fn with_request_pool<'h, R, F>(host: &'h mut (dyn RequestHost + 'h), f: F) -> R
+where
+    F: for<'r> FnOnce(&RequestPool<'r>) -> R,
+{
+    let pool = RequestPool {
+        host: Rc::new(RefCell::new(host)),
+    };
+    let out = f(&pool);
+    pool.host.borrow_mut().flush_reusable_commits();
+    out
+}
+
 pub fn with_request<'h, R, F>(host: &'h mut (dyn RequestHost + 'h), f: F) -> R
 where
     F: for<'r> FnOnce(&mut Request<'r>) -> R,
@@ -1796,6 +1903,19 @@ impl<'r> Request<'r> {
         let store_arc = self.host.borrow().artifact_store()?;
         let store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
         store.get_image_handle(id)
+    }
+
+    pub fn staged_video(&self, id: &str) -> AuthorResult<Video> {
+        self.check_cancelled()?;
+        let store_arc = self.host.borrow().artifact_store()?;
+        let store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
+        store.get_video_handle(id)
+    }
+
+    /// Set the active logical output item index (`0..N`) tagged onto emitted [`TextDelta::item`]
+    /// events during `Request::generate` for multi-prompt batch calls.
+    pub fn set_stream_item(&mut self, item: usize) {
+        self.host.borrow_mut().set_active_stream_item(item);
     }
 
     pub fn check_cancelled(&self) -> AuthorResult<()> {
@@ -4383,6 +4503,10 @@ pub struct SessionRequestHost<'a> {
     progress_cb: Option<ProgressFn<'a>>,
     preview_sink: Option<PreviewSinkFn<'a>>,
     text_delta_cb: Option<TextDeltaFn<'a>>,
+    text_delta_tx: Option<std::sync::mpsc::Sender<TextDelta>>,
+    authority_scope: Option<String>,
+    active_stream_item: usize,
+    request_id_override: Option<u64>,
     logit_filter: Option<Box<dyn LlmLogitFilter + 'a>>,
     tap_sink: Option<TapSink>,
     dense_attention: DenseAttention,
@@ -4431,6 +4555,10 @@ impl<'a> SessionRequestHost<'a> {
             progress_cb: None,
             preview_sink: None,
             text_delta_cb: None,
+            text_delta_tx: None,
+            authority_scope: None,
+            active_stream_item: 0,
+            request_id_override: None,
             logit_filter: None,
             tap_sink: None,
             dense_attention: DenseAttention::default(),
@@ -4690,6 +4818,22 @@ impl<'a> SessionRequestHost<'a> {
         F: FnMut(&dyn Artifact, &ArtifactStore) -> AuthorResult<()> + 'a,
     {
         self.preview_sink = Some(Box::new(f));
+        self
+    }
+
+    /// Attach an explicit project / authority scope isolating cross-request reusable LLM KV prefixes.
+    pub fn with_authority_scope(mut self, scope: Option<String>) -> Self {
+        self.authority_scope = scope.and_then(|s| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
+        self
+    }
+
+    /// Attach a non-blocking channel sink receiving every committed [`TextDelta`] during
+    /// `Request::generate` (`Stream::Parts`).
+    pub fn with_text_delta_tx(mut self, tx: std::sync::mpsc::Sender<TextDelta>) -> Self {
+        self.text_delta_tx = Some(tx);
         self
     }
 
@@ -4961,7 +5105,83 @@ impl Drop for SessionRequestHost<'_> {
 
 impl RequestHost for SessionRequestHost<'_> {
     fn request_id(&self) -> u64 {
-        self.session.request_spec().request_id
+        self.request_id_override
+            .unwrap_or_else(|| self.session.request_spec().request_id)
+    }
+
+    fn authority_scope(&self) -> Option<&str> {
+        self.authority_scope.as_deref()
+    }
+
+    fn active_stream_item(&self) -> usize {
+        self.active_stream_item
+    }
+
+    fn set_active_stream_item(&mut self, item: usize) {
+        self.active_stream_item = item;
+    }
+
+    fn set_lane_cancel_token(&mut self, token: CancelToken) {
+        self.cancel_token = token;
+    }
+
+    fn set_lane_authority_scope(&mut self, scope: Option<String>) {
+        self.authority_scope = scope.and_then(|s| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
+    }
+
+    fn set_lane_request_id(&mut self, request_id: Option<u64>) {
+        self.request_id_override = request_id;
+    }
+
+    fn swap_lane_text_delta_tx(
+        &mut self,
+        tx: Option<std::sync::mpsc::Sender<TextDelta>>,
+    ) -> Option<std::sync::mpsc::Sender<TextDelta>> {
+        std::mem::replace(&mut self.text_delta_tx, tx)
+    }
+
+    fn swap_lane_output_meta(
+        &mut self,
+        meta: BTreeMap<String, serde_json::Value>,
+    ) -> BTreeMap<String, serde_json::Value> {
+        std::mem::replace(&mut self.output_meta, meta)
+    }
+
+    fn swap_lane_slot_config(
+        &mut self,
+        role: &str,
+        cfg: Option<serde_json::Value>,
+    ) -> Option<serde_json::Value> {
+        match cfg {
+            Some(v) => {
+                self.declared_roles.insert(role.to_owned());
+                self.slot_configs.insert(role.to_owned(), v)
+            }
+            None => self.slot_configs.remove(role),
+        }
+    }
+
+    fn take_lane_llm_stats(&mut self) -> LlmRuntimeStats {
+        std::mem::take(&mut self.llm_stats)
+    }
+
+    fn forget_llm_prefix_scope(&mut self, project: &str) -> usize {
+        self.session.forget_llm_prefix_scope(project)
+    }
+
+    fn backend_residency_counters(&self) -> (u64, u64, u64, u64, u64) {
+        let stats = self.session.stats();
+        let resident = self.session.backend().resident_pinned_bytes();
+        (
+            stats.pinned_bytes_uploaded_total,
+            stats.pinned_weights_evicted_total,
+            resident,
+            stats.cuda_graph_captures,
+            stats.cuda_graph_replays,
+        )
     }
 
     fn is_cancelled(&self) -> bool {
@@ -5209,6 +5429,10 @@ impl RequestHost for SessionRequestHost<'_> {
         self.session.target().is_cuda
     }
 
+    fn supports_device_argmax(&self) -> bool {
+        self.session.backend().engine().has_nan_safe_argmax_f32()
+    }
+
     fn is_handle_unaliased(&self, handle_id: u64, max_refs: usize) -> bool {
         let Some(dev_id) = self.handles.get(&handle_id) else {
             return false;
@@ -5378,7 +5602,63 @@ impl RequestHost for SessionRequestHost<'_> {
         Ok((logits_bytes, dev_outputs))
     }
 
+    fn try_replay_warm_decode_graph(
+        &mut self,
+        fingerprint: GraphFingerprint,
+        host_inputs: &[&[u8]],
+        direct_handles: &[u64],
+        recurrent_in_handles: &[u64],
+        recurrent_out_handles: &[u64],
+    ) -> AuthorResult<Option<Vec<u8>>> {
+        if let Some(err) = self.wait_permit_error() {
+            return Err(err);
+        }
+        let mut dev_refs = Vec::with_capacity(direct_handles.len());
+        for &hid in direct_handles {
+            let Some(dev) = self.handles.get(&hid) else {
+                return Ok(None);
+            };
+            dev_refs.push(dev);
+        }
+        let mut rec_in_refs = Vec::with_capacity(recurrent_in_handles.len());
+        for &hid in recurrent_in_handles {
+            let Some(dev) = self.handles.get(&hid) else {
+                return Ok(None);
+            };
+            rec_in_refs.push(dev);
+        }
+        let mut rec_out_refs = Vec::with_capacity(recurrent_out_handles.len());
+        for &hid in recurrent_out_handles {
+            let Some(dev) = self.handles.get(&hid) else {
+                return Ok(None);
+            };
+            rec_out_refs.push(dev);
+        }
+        let out = self.session.try_replay_warm_decode_graph(
+            fingerprint,
+            host_inputs,
+            &dev_refs,
+            &rec_in_refs,
+            &rec_out_refs,
+        )?;
+        if out.is_some() {
+            let st = self.session.stats();
+            let h2d = st.host_to_device_input_bytes_last_run;
+            let d2h = st.device_to_host_output_bytes_last_run;
+            self.run_io_history.push((h2d, d2h));
+            self.transfer_totals.graph_h2d_bytes =
+                self.transfer_totals.graph_h2d_bytes.saturating_add(h2d);
+            self.transfer_totals.graph_d2h_bytes =
+                self.transfer_totals.graph_d2h_bytes.saturating_add(d2h);
+            self.transfer_totals.host_sync_count =
+                self.transfer_totals.host_sync_count.saturating_add(1);
+        }
+        Ok(out)
+    }
     fn emit_text_delta(&mut self, delta: &TextDelta) {
+        if let Some(tx) = self.text_delta_tx.as_ref() {
+            let _ = tx.send(delta.clone());
+        }
         if let Some(cb) = self.text_delta_cb.as_mut() {
             cb(delta);
         }
@@ -5961,6 +6241,7 @@ impl RequestHost for SessionRequestHost<'_> {
                     });
                 }
                 entries.push(CachedPrefixEntry {
+                    authority_scope: input.authority_scope,
                     role: input.role,
                     model_ptr: input.model_ptr,
                     config_digest: input.config_digest,

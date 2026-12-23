@@ -15,6 +15,23 @@ pub(super) const DEFAULT_MAX_CAPTURED_PLANS: usize = 8;
 /// Canonical `(slot, key)` identifier for a pinned weight tensor.
 pub(super) type WeightKey = (String, String);
 
+/// Only compared during one eviction while all original allocations are alive.
+/// An independently owned buffer has no siblings to retire.
+pub(super) trait PinnedAllocation {
+    fn shared_owner(&self) -> Option<usize> {
+        None
+    }
+}
+
+impl PinnedAllocation for Vec<u8> {}
+
+#[cfg(any(feature = "cuda", test))]
+impl<T> PinnedAllocation for std::sync::Arc<T> {
+    fn shared_owner(&self) -> Option<usize> {
+        (Self::strong_count(self) > 1).then(|| Self::as_ptr(self) as usize)
+    }
+}
+
 pub(super) struct PinnedEntry<V> {
     pub(super) buf: V,
     pub(super) bytes: u64,
@@ -27,13 +44,13 @@ pub(super) struct PinnedWeightCache<V> {
     total_bytes: u64,
 }
 
-impl<V> Default for PinnedWeightCache<V> {
+impl<V: PinnedAllocation> Default for PinnedWeightCache<V> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<V> PinnedWeightCache<V> {
+impl<V: PinnedAllocation> PinnedWeightCache<V> {
     pub(super) fn new() -> Self {
         Self { entries: BTreeMap::new(), total_bytes: 0 }
     }
@@ -49,24 +66,42 @@ impl<V> PinnedWeightCache<V> {
     }
 
     pub(super) fn insert(&mut self, key: WeightKey, buf: V, bytes: u64) {
-        if let Some(old) = self.entries.insert(key, PinnedEntry { buf, bytes }) {
-            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        if self.entries.contains_key(&key) {
+            self.retain(|old| old != &key);
         }
+        self.entries.insert(key, PinnedEntry { buf, bytes });
         self.total_bytes = self.total_bytes.saturating_add(bytes);
     }
 
-    pub(super) fn remove(&mut self, key: &WeightKey) -> Option<PinnedEntry<V>> {
-        let old = self.entries.remove(key)?;
-        self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
-        Some(old)
-    }
-
+    // A slab remains allocated until the last slice drops. Retire all its keys in one
+    // operation, then let prepare restage only the siblings still needed by the new plan.
+    // Returning every retired key also invalidates any graph referencing a sibling.
     pub(super) fn retain(&mut self, mut keep: impl FnMut(&WeightKey) -> bool) -> Vec<WeightKey> {
-        let removed: Vec<WeightKey> = self.entries.keys().filter(|k| !keep(k)).cloned().collect();
-        for key in &removed {
-            let _ = self.remove(key);
+        let mut removed = BTreeSet::new();
+        let mut slabs = BTreeSet::new();
+        for (key, entry) in &self.entries {
+            if !keep(key) {
+                removed.insert(key.clone());
+                if let Some(owner) = entry.buf.shared_owner() {
+                    slabs.insert(owner);
+                }
+            }
         }
-        removed
+        if !slabs.is_empty() {
+            for (key, entry) in &self.entries {
+                if entry.buf.shared_owner()
+                    .is_some_and(|owner| slabs.contains(&owner))
+                {
+                    removed.insert(key.clone());
+                }
+            }
+        }
+        for key in &removed {
+            if let Some(old) = self.entries.remove(key) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+            }
+        }
+        removed.into_iter().collect()
     }
 
     pub(super) fn clear(&mut self) {
@@ -74,24 +109,13 @@ impl<V> PinnedWeightCache<V> {
         self.total_bytes = 0;
     }
 
-    pub(super) fn evict_keys(&mut self, keys: &[WeightKey]) -> u64 {
-        keys.iter()
-            .filter_map(|k| self.remove(k))
-            .fold(0u64, |acc, e| acc.saturating_add(e.bytes))
-    }
-
     pub(super) fn evict_all_non_required(
         &mut self,
         required: &BTreeSet<WeightKey>,
     ) -> (Vec<WeightKey>, u64) {
-        let keys: Vec<WeightKey> = self
-            .entries
-            .keys()
-            .filter(|k| !required.contains(*k))
-            .cloned()
-            .collect();
-        let freed = self.evict_keys(&keys);
-        (keys, freed)
+        let before = self.total_bytes;
+        let removed = self.retain(|key| required.contains(key));
+        (removed, before - self.total_bytes)
     }
 }
 
@@ -230,6 +254,30 @@ mod tests {
 
     fn wkey(name: &str) -> WeightKey {
         ("model".to_owned(), name.to_owned())
+    }
+
+    #[test]
+    fn cr454_no_partial_credit_for_a_slab_with_a_live_sibling() {
+        let mut cache = PinnedWeightCache::new();
+        // Two ordinary slices and a last slice that owns the 128-byte padding.
+        let slab = Arc::new(vec![0_u8; 896]);
+        let live = Arc::downgrade(&slab);
+        cache.insert(wkey("q"), Arc::clone(&slab), 256);
+        cache.insert(wkey("k"), Arc::clone(&slab), 256);
+        cache.insert(wkey("v"), slab, 384);
+        cache.insert(wkey("other"), Arc::new(vec![0_u8; 256]), 256);
+        let required = BTreeSet::from([wkey("q"), wkey("other")]);
+        let (mut removed, credit) = cache.evict_all_non_required(&required);
+        let released = if live.upgrade().is_none() { 896 } else { 0 };
+        assert_eq!(credit, released, "credited bytes still held by the Q view");
+        assert_eq!(cache.total_bytes(), 1152 - released);
+        removed.sort();
+        assert_eq!(removed, [wkey("k"), wkey("q"), wkey("v")]);
+        assert_eq!(cache.total_bytes(), 256);
+        assert!(cache.contains_key(&wkey("other")));
+        // A subsequent prepare can reload Q alone into the smaller grant.
+        cache.insert(wkey("q"), Arc::new(vec![0_u8; 256]), 256);
+        assert_eq!(cache.total_bytes(), 512);
     }
 
     #[test]

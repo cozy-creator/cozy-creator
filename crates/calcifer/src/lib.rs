@@ -233,6 +233,8 @@ struct Live {
     said_wait: Option<String>,
     /// Each text output's words so far, by (output, item), while it runs (xs-209): memory only, never its record's.
     text: BTreeMap<(String, u32), String>,
+    /// Monotonic sequence counter for committed `Event::OutputTextDelta` notifications on this run.
+    text_seq: u64,
 }
 
 impl Live {
@@ -1603,6 +1605,9 @@ impl Calcifer {
             output_index: index.saturating_sub(1),
             item_id: if *index == 0 { output.clone() } else { format!("{output}/{index}") },
             delta: text.clone(),
+            part_index: Some(0),
+            sequence: Some(0),
+            byte_offset: Some(0),
         });
         waiting.into_iter().chain(progress).chain(words).collect()
     }
@@ -1923,7 +1928,7 @@ impl Calcifer {
     /// of it grows to it, and the run's followers hear what it added. A stream that says what was held already (attached again) adds
     /// nothing; one that says another text (the run began again) stands in for it, heard once it grows.
     fn words(&self, id: &RunId, key: (String, u32), heard: &str, output_index: u32) {
-        let delta = {
+        let (delta, byte_offset, seq) = {
             let mut live = lock(&self.live);
             let entry = live.entry(id.clone()).or_default();
             if entry.progress.is_none() {
@@ -1935,9 +1940,12 @@ impl Calcifer {
             }
             let held = entry.text.entry(key.clone()).or_default();
             if heard.len() > held.len() && heard.starts_with(held.as_str()) {
+                let byte_offset = held.len() as u64;
                 let delta = heard[held.len()..].to_owned();
                 heard.clone_into(held);
-                delta
+                let seq = entry.text_seq;
+                entry.text_seq = entry.text_seq.saturating_add(1);
+                (delta, byte_offset, seq)
             } else {
                 if !held.starts_with(heard) {
                     heard.clone_into(held);
@@ -1949,7 +1957,17 @@ impl Calcifer {
             0 => key.0,
             n => format!("{}/{n}", key.0),
         };
-        let _ = self.events.send((id.clone(), Event::OutputTextDelta { output_index, item_id, delta }));
+        let _ = self.events.send((
+            id.clone(),
+            Event::OutputTextDelta {
+                output_index,
+                item_id,
+                delta,
+                part_index: Some(0),
+                sequence: Some(seq),
+                byte_offset: Some(byte_offset),
+            },
+        ));
     }
 
     /// The run waits no longer: its record says so, and its followers hear an empty reason.
@@ -2104,6 +2122,10 @@ impl Calcifer {
     /// A run of `run`'s target on `machine` as runs like it took on the card they ran on most, each phase that card's Hub speed over this
     /// one's (cl-897's speeds, cl-913's bar's third tier). None: the Hub has no speed for this card, or for any card it ran on.
     async fn card_prior(&self, run: &RunRow, machine: &str) -> Option<eta::Prior> {
+        // Hub per-SKU speeds and uncapped histories on other cards do not apply to a VRAM-capped GPU (`cl-1452`).
+        if self.memory_limit_of(machine) > 0 {
+            return None;
+        }
         let card = project::fit::card(&self.gpu_of(machine));
         let machines = self.machines()?;
         let hub = run.hub.as_ref()?.to_string();
@@ -2114,7 +2136,7 @@ impl Calcifer {
         let input: serde_json::Map<String, serde_json::Value> =
             run.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok()).unwrap_or_default();
         let steps = input.get("steps").and_then(serde_json::Value::as_u64);
-        let history = self.history(&run.target);
+        let history = self.history_for(&run.target, 0);
         let mut cards: Vec<&str> = history.iter().map(|took| took.gpu.as_str()).filter(|gpu| !gpu.is_empty()).collect();
         cards.sort_unstable();
         cards.dedup();
@@ -2181,19 +2203,22 @@ impl Calcifer {
         }
     }
 
-    /// The prior of a run of `target` on `machine` asked `spec`: its size as its input says.
+    /// The prior of a run of `target` on `machine` asked `spec`: its size as its input says,
+    /// scoped to `machine`'s active GPU VRAM limit regime (`cl-1452`).
     fn prior(&self, target: &str, machine: &str, spec: &v1::RunSpec) -> Option<eta::Prior> {
         let input: serde_json::Map<String, serde_json::Value> =
             spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok()).unwrap_or_default();
         let steps = input.get("steps").and_then(serde_json::Value::as_u64);
-        eta::Prior::of(&self.history(target), machine, &self.gpu_of(machine), megapixels(&input)).map(|prior| prior.with_steps(steps))
+        let limit = self.memory_limit_of(machine);
+        eta::Prior::of(&self.history_for(target, limit), machine, &self.gpu_of(machine), megapixels(&input)).map(|prior| prior.with_steps(steps))
     }
 
     /// This computer's runs of `target` at one GPU on `machine`, else on others of its GPU, newest first: what a machine's estimate
     /// times it by where that machine ran none of it (`EstimateJob::prior`), before its release's benchmarks (cl-1024). And how many of
     /// them are that machine's own (cl-1047): a project's, which the machine doesn't time itself.
     pub(crate) fn prior_runs(&self, target: &str, machine: &str) -> (Vec<v1::TimedRun>, u32) {
-        eta::like(&self.history(target), machine, &self.gpu_of(machine)).unwrap_or_default()
+        let limit = self.memory_limit_of(machine);
+        eta::like(&self.history_for(target, limit), machine, &self.gpu_of(machine)).unwrap_or_default()
     }
 
     /// What a run of `target` of `size` takes on one GPU of `gpu` (as its driver or a Hub names it), by what's known here without asking
@@ -2211,7 +2236,7 @@ impl Calcifer {
     /// What a run of `target` like `input` takes on one GPU of each card it ran on away from this computer, by those runs: each card's
     /// name as its machine said it, and ms (cl-897).
     pub(crate) fn away_ms(&self, target: &str, input: &serde_json::Map<String, serde_json::Value>) -> Vec<(String, f64)> {
-        let away: Vec<eta::Took> = self.history(target).into_iter().filter(|took| took.width <= 1 && took.machine != "local").collect();
+        let away: Vec<eta::Took> = self.history_for(target, 0).into_iter().filter(|took| took.width <= 1 && took.machine != "local").collect();
         let mut cards: Vec<String> = away.iter().filter(|took| !took.gpu.is_empty()).map(|took| took.gpu.clone()).collect();
         cards.sort();
         cards.dedup();
@@ -2227,8 +2252,16 @@ impl Calcifer {
     /// What a run of `target` like `input` takes on this computer, by its own runs of it.
     pub(crate) fn here_ms(&self, target: &str, input: &serde_json::Map<String, serde_json::Value>) -> Option<f64> {
         let steps = input.get("steps").and_then(serde_json::Value::as_u64);
-        let prior = eta::Prior::of(&self.history(target), "local", "", megapixels(input))?;
+        let prior = eta::Prior::of(&self.history_for(target, self.memory_limit_of("local")), "local", "", megapixels(input))?;
         (prior.basis == ::api::calcifer::EtaBasis::Machine).then(|| prior.with_steps(steps).total_ms(steps))
+    }
+
+    /// Completed runs of `target` executed under the matching GPU VRAM cap regime (`0`: uncapped, `cl-1452`).
+    fn history_for(&self, target: &str, memory_limit_bytes: u64) -> Vec<eta::Took> {
+        self.history(target)
+            .into_iter()
+            .filter(|took| took.memory_limit_bytes == memory_limit_bytes)
+            .collect()
     }
 
     /// The completed runs of `target`, whatever its release, newest first, each by its phases.
@@ -2256,7 +2289,7 @@ impl Calcifer {
     /// This computer's runs of `target` at one GPU on `card` (a rental's, as its Hub sells it: `RTX 4090`), newest first: for a
     /// machine on its way, which has run nothing yet (cl-915).
     pub(crate) fn card_runs(&self, target: &str, card: &str) -> Vec<v1::TimedRun> {
-        let history = self.history(target);
+        let history = self.history_for(target, 0);
         let Some(ran) = history.iter().map(|took| took.gpu.as_str()).find(|ran| !ran.is_empty() && ::api::estimate::is_card(ran, card)) else { return vec![] };
         eta::like(&history, "", ran).map(|(runs, _)| runs).unwrap_or_default()
     }
@@ -2290,6 +2323,14 @@ impl Calcifer {
     /// The GPU `machine` has, by name, as it last said; empty: unknown.
     fn gpu_of(&self, machine: &str) -> String {
         self.machines().and_then(|machines| machines.gpu(machine)).unwrap_or_default()
+    }
+
+    /// Effective per-GPU VRAM cap on `machine`, as its latest Status reported (`0`: uncapped or unknown).
+    fn memory_limit_of(&self, machine: &str) -> u64 {
+        self.machines()
+            .and_then(|machines| machines.frame(machine))
+            .and_then(|frame| frame.gpus.iter().map(|g| g.memory_limit_bytes).find(|&l| l > 0))
+            .unwrap_or(0)
     }
 
     fn wake(&self, id: &RunId) {
@@ -4089,9 +4130,15 @@ fn download_moving(op: &v1::Operation) -> bool {
     op.bytes_per_s >= DOWNLOAD_MOVING_BYTES_PER_S
 }
 
+/// Near-complete ceiling clamped by time-based overall progress (`OVERALL_UNDER`).
+/// If `progress.fraction` saturates here while counted stage work remains incomplete, the time-based
+/// overall estimate has become unreliable and counted stage progress takes precedence (`cl-1452`).
+const NEAR_COMPLETE_CEILING: f64 = 0.99;
+
 /// How far a run is: its own fraction, else its stage's, else its steps', else its bytes'; within a part of a whole its scope names
 /// (`Segment 2 of 3`), that part's share of the whole. A decode's tokens are no share of their cap. Waiting on downloads, none: it
-/// says it waits, and their share is theirs, shown once (cl-1205).
+/// says it waits, and their share is theirs, shown once (cl-1205). When the time-based overall fraction saturates at near-completion
+/// (`>= 0.99`) while counted stage work still remains, prefer the counted stage share over false near-completion (`cl-1452`).
 fn done_fraction(progress: &Progress) -> Option<f64> {
     if !progress.waiting_on.is_empty() {
         return None;
@@ -4099,18 +4146,33 @@ fn done_fraction(progress: &Progress) -> Option<f64> {
     let of = |done: u64, total: u64| {
         (total > 0).then(|| {
             let frac = done as f64 / total as f64;
-            if done < total { frac.min(0.99) } else { frac }
+            if done < total { frac.min(NEAR_COMPLETE_CEILING) } else { frac }
         })
     };
     let steps = (!progress.tokens()).then(|| of(progress.completed, progress.total)).flatten();
-    let stage = (progress.stage_fraction)
+    let stage = progress
+        .stage_fraction
+        .filter(|f| f.is_finite() && *f >= 0.0)
         .or(steps)
         .or_else(|| of(progress.bytes_done, progress.bytes_total));
     let whole = match progress.part() {
         Some((at, of)) => Some((at - 1) as f64 / of as f64 + stage.unwrap_or(0.0).clamp(0.0, 1.0) / of as f64),
         None => stage,
     };
-    progress.fraction.filter(|f| *f >= 0.0).or(whole)
+    let overall = progress.fraction.filter(|f| f.is_finite() && *f >= 0.0);
+    let incomplete_counted = (!progress.tokens() && progress.total > 0 && progress.completed < progress.total)
+        || (progress.bytes_total > 0 && progress.bytes_done < progress.bytes_total)
+        || progress.stage_fraction.is_some_and(|f| f.is_finite() && f >= 0.0 && f < NEAR_COMPLETE_CEILING)
+        || progress.part().is_some_and(|(at, of)| at < of);
+    match (overall, whole) {
+        (Some(overall), Some(whole))
+            if overall >= NEAR_COMPLETE_CEILING && incomplete_counted && whole < NEAR_COMPLETE_CEILING =>
+        {
+            Some(whole)
+        }
+        (Some(overall), _) => Some(overall),
+        (None, whole) => whole,
+    }
 }
 
 /// A stage's bytes a second over its last 10 s (and at least its last two counts), once a second
@@ -4338,6 +4400,74 @@ mod tests {
         assert_eq!(done_fraction(&halfway), Some(0.5));
         assert_eq!(done_fraction(&Progress::default()), None);
         assert_eq!(done_fraction(&Progress { bytes_done: 500, bytes_total: 1_000, waiting_on: vec!["download foo".into()], ..Default::default() }), None);
+    }
+
+    #[test]
+    fn done_fraction_prefers_counted_stage_over_saturated_overall_and_keeps_decode_separate() {
+        // Reproduces cl-1452 (`capped-progress.json`): saturated 0.99 overall fraction at 1/40 and
+        // 20/40 must yield to live counted stage progress while keeping fraction & stage_fraction distinct.
+        let s1 = progress_of(v1::Progress {
+            stage: "denoising".into(),
+            fraction: 0.99,
+            stage_fraction: Some(0.025),
+            completed: 1,
+            total: 40,
+            ..Default::default()
+        }, 1_000);
+        assert_eq!(s1.fraction, Some(0.99));
+        assert_eq!(s1.stage_fraction, Some(0.025));
+        assert_eq!(s1.done_fraction, Some(0.025));
+
+        let s20 = progress_of(v1::Progress {
+            stage: "denoising".into(),
+            fraction: 0.99,
+            stage_fraction: Some(0.5),
+            completed: 20,
+            total: 40,
+            ..Default::default()
+        }, 2_000);
+        assert_eq!(s20.done_fraction, Some(0.5));
+
+        // Step 40/40 finishes denoising, but overall remains 0.99 (never 1.0) until decode + terminal output publication.
+        let s40 = progress_of(v1::Progress {
+            stage: "denoising".into(),
+            fraction: 0.99,
+            stage_fraction: Some(1.0),
+            completed: 40,
+            total: 40,
+            ..Default::default()
+        }, 3_000);
+        assert_eq!(s40.done_fraction, Some(0.99));
+
+        let decode = progress_of(v1::Progress {
+            stage: "decoding".into(),
+            fraction: 0.99,
+            ..Default::default()
+        }, 4_000);
+        assert_eq!(decode.done_fraction, Some(0.99));
+
+        // Healthy non-saturated overall fraction preserves separate overall vs stage semantics.
+        let healthy = progress_of(v1::Progress {
+            stage: "denoising".into(),
+            fraction: 0.12,
+            stage_fraction: Some(0.025),
+            completed: 1,
+            total: 40,
+            ..Default::default()
+        }, 5_000);
+        assert_eq!(healthy.stage_fraction, Some(0.025));
+        assert_eq!(healthy.done_fraction, Some(0.12));
+
+        // Decode tokens are a count against a cap, not counted stage completion.
+        let tokens = progress_of(v1::Progress {
+            stage: "generating".into(),
+            fraction: 0.99,
+            completed: 10,
+            total: 2048,
+            unit: ::api::calcifer::TOKENS.into(),
+            ..Default::default()
+        }, 6_000);
+        assert_eq!(tokens.done_fraction, Some(0.99));
     }
 
     #[test]
