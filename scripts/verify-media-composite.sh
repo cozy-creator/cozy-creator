@@ -27,6 +27,7 @@ composite --preview --mask mask.png -o preview.mp4
 composite --take take.mp4 --mask pulse.mkv -o pulse.mp4
 composite --take take.mp4 --mask empty.png -o kept.mp4
 cmp source.mp4 kept.mp4
+"${ff[@]}" -i take.mp4 -c copy -f matroska disguised.mp4
 # Core samples in the three bands, independent of the implementation. Allow
 # two 8-bit levels for the BT.709 round trip through the final lossy encode.
 for file in result preview pulse; do
@@ -51,6 +52,8 @@ test -s source.audio
 cmp source.audio result.audio
 reject(){ if "$@"; then echo "Unexpectedly succeeded: $*" >&2;exit 1;fi; }
 cp source.mp4 saved.mp4
+reject "$cozy" media composite --source disguised.mp4 --take take.mp4 --mask empty.png -o invalid.mp4
+test ! -e invalid.mp4
 reject replace -o source.mp4
 cmp saved.mp4 source.mp4
 reject replace --end-frame 13 -o invalid.mp4

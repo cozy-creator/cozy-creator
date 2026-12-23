@@ -43,8 +43,15 @@ pub struct Summary {
 
 #[derive(Deserialize)]
 struct Probe {
+    format: Format,
     streams: Vec<Stream>,
     frames: Vec<Frame>,
+}
+#[derive(Deserialize)]
+struct Format {
+    format_name: String,
+    #[serde(default)]
+    tags: std::collections::BTreeMap<String, String>,
 }
 #[derive(Deserialize)]
 struct Stream {
@@ -123,6 +130,7 @@ fn probe(path: &Path, mask: bool, cancel: &AtomicBool) -> Result<Shot> {
     }
     let mut cmd = Command::new("ffprobe");
     const FIELDS: &str = concat!(
+        "format=format_name:format_tags=major_brand:",
         "stream=codec_type,codec_name,width,height,pix_fmt,color_space,color_transfer,",
         "color_range,color_primaries,sample_aspect_ratio,avg_frame_rate:stream_side_data=side_data_type:",
         "frame=media_type,width,height,best_effort_timestamp_time"
@@ -145,6 +153,18 @@ fn probe(path: &Path, mask: bool, cancel: &AtomicBool) -> Result<Shot> {
         "video timeline probe",
     )?;
     let mut info: Probe = serde_json::from_slice(&bytes)?;
+    // An empty matte copies the source byte for byte. Never publish an MKV
+    // or QuickTime movie under a new MP4 filename just because it uses H.264.
+    if !mask
+        && (!info.format.format_name.split(',').any(|name| name == "mp4")
+            || info
+                .format
+                .tags
+                .get("major_brand")
+                .is_some_and(|b| b.trim() == "qt"))
+    {
+        return Err(MediaError::Config("use MP4 video exports".into()));
+    }
     let mut tracks = info.streams.iter().filter(|s| s.codec_type == "video");
     let video = tracks
         .next()
