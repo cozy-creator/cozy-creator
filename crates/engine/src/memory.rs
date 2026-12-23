@@ -36,22 +36,30 @@ impl Gpu {
     /// development `gpu_memory_limit`, a card of that size's. Reads from the non-blocking
     /// background NVML snapshot cache whenever monitored (`cl-1435`).
     pub(crate) fn free(&self) -> Option<u64> {
-        let free = if platform::gpu::is_monitored(&self.uuid) {
+        self.cached_free().map(|free| self.present(free))
+    }
+
+    fn cached_free(&self) -> Option<u64> {
+        if platform::gpu::is_monitored(&self.uuid) {
             platform::gpu::cached_reading(&self.uuid).map(|r| r.free)
         } else {
             platform::gpu::Device::open(&self.uuid).and_then(|gpu| gpu.free()).ok()
-        };
-        free.map(|free| free.saturating_sub(self.absent))
+        }
     }
 
-    /// Fresh driver free-memory probe bypassing the 1 s `nvml-sampler` cache for explicit
-    /// post-eviction scheduler refreshes; falls back to cached `free()` if direct open fails.
+    /// `free`, read past the 1 s `nvml-sampler` cache where the driver answers.
     pub(crate) fn fresh_free(&self) -> Option<u64> {
-        platform::gpu::Device::open(&self.uuid)
-            .and_then(|gpu| gpu.free())
-            .ok()
-            .map(|free| free.saturating_sub(self.absent))
-            .or_else(|| self.free())
+        self.driver_free().map(|free| self.present(free))
+    }
+
+    /// The whole card's free bytes, whatever the development limit, as a worker reports them (`nvml_free_bytes`).
+    pub(crate) fn driver_free(&self) -> Option<u64> {
+        platform::gpu::Device::open(&self.uuid).and_then(|gpu| gpu.free()).ok().or_else(|| self.cached_free())
+    }
+
+    /// The driver's free bytes, less what the development limit takes away.
+    pub(crate) fn present(&self, free: u64) -> u64 {
+        free.saturating_sub(self.absent)
     }
 
     /// Driver-attributed process usage. Missing pid accounting is unknown, not zero.

@@ -140,16 +140,24 @@ pub(crate) async fn events(
     id: String,
     after: u64,
 ) -> Result<impl Stream<Item = Result<v1::RunEvent, Error>>, Error> {
-    let updates = identity.updates.clone();
+    // Held only while it reads: a restart waits until nothing holds the machine, and this follows that restart.
+    let updates = Arc::downgrade(&identity.updates);
     let absent = || Error::not_found("run_not_found", "this machine has no such run");
-    let first = updates.update(&id).ok_or_else(absent)?;
+    let first = identity.updates.update(&id).ok_or_else(absent)?;
     let (sender, receiver) = tokio::sync::mpsc::channel(16);
     let _ = sender.try_send(Ok(event(0, 0, v1::Event::State(state(&id, &first)))));
-    let mut written = updates.written();
+    let mut written = identity.updates.written();
+    drop(identity);
     tokio::spawn(async move {
         let mut sent = after;
         loop {
-            let Some(update) = updates.update(&id) else {
+            let Some(updates) = updates.upgrade() else {
+                let _ = sender.send(Err(super::machine_stopped())).await;
+                return;
+            };
+            let update = updates.update(&id);
+            drop(updates);
+            let Some(update) = update else {
                 let _ = sender.send(Err(absent())).await;
                 return;
             };
@@ -168,7 +176,8 @@ pub(crate) async fn events(
             }
             tokio::select! {
                 _ = sender.closed() => return,
-                changed = written.changed() => if changed.is_err() { return },
+                // An error: the machine stopped, which the next look says.
+                _ = written.changed() => {}
             }
         }
     });

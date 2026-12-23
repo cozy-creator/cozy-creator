@@ -2248,6 +2248,7 @@ impl ExecutorSession {
             quant_policy: quant_policy.clone(),
         };
         let active_llm_guard = ActiveLlmTaskGuard::enter(Arc::clone(&self.active_llm_tasks));
+        let report_dev = first_device_ordinal(&self.devices).unwrap_or(0);
         let thread_name = format!(
             "cozy-llm-inv-{}",
             req_id.chars().take(16).collect::<String>()
@@ -2255,10 +2256,8 @@ impl ExecutorSession {
         let thread_req_id = req_id.clone();
         let thread_sink = Arc::clone(&sink);
         let spawn_res = std::thread::Builder::new().name(thread_name).spawn(move || {
-            let _active_guard = active_llm_guard;
-            let _gang_guard = gang_vram_guard;
-            let _model_leases = active_model_leases;
-            let _store_leases = invoke_lease_guard;
+            let active_guard = active_llm_guard;
+            let held = (gang_vram_guard, active_model_leases, invoke_lease_guard);
             let _cancel_flag_guard =
                 CancelFlagGuard::new(Arc::clone(&cancelled_ids), thread_req_id.clone());
 
@@ -2311,10 +2310,17 @@ impl ExecutorSession {
             };
             let work_base = invoke.scratch.as_deref().unwrap_or(invoke.spool.as_path());
             let mut sink_writer = FrameSinkWriter(Arc::clone(&thread_sink));
+            // Its first output follows the load: what the model holds is reported before it.
+            let mut output = BeforeFirstWrite {
+                inner: FrameSinkWriter(Arc::clone(&thread_sink)),
+                before: Some(|| {
+                    ActiveYieldRegistry::emit_residency_to_sink(&worker_state, report_dev, &thread_sink, false);
+                }),
+            };
             let mut run_ctx = RunCtx::new(
                 &invoke.request_id,
                 Arc::clone(&cancel_flag),
-                &mut sink_writer,
+                &mut output,
                 policies,
             )
             .with_target_devices(&target_devs)
@@ -2380,7 +2386,15 @@ impl ExecutorSession {
                 }
                 worker_state.mark_devices_cuda_poisoned(&target_devs, &reason);
             }
-            let _ = write_frame(&mut sink_writer, &frame);
+            // Whoever waits for the last answer to end finds its memory free to take.
+            drop(held);
+            active_guard.finish(|last| {
+                // A poisoned worker's reply says so itself.
+                if frame.poisoned.is_empty() {
+                    ActiveYieldRegistry::emit_residency_to_sink(&worker_state, report_dev, &thread_sink, last);
+                }
+                let _ = write_frame(&mut sink_writer, &frame);
+            });
         });
         if let Err(err) = spawn_res {
             clear_cancel_flag(&self.cancelled_ids, &req_id);
@@ -8811,6 +8825,7 @@ fn derive_authority_scope(
 
 struct ActiveLlmTaskGuard {
     state: Arc<(Mutex<usize>, Condvar)>,
+    counted: bool,
 }
 
 impl ActiveLlmTaskGuard {
@@ -8818,17 +8833,51 @@ impl ActiveLlmTaskGuard {
         let mut count = state.0.lock().unwrap_or_else(|e| e.into_inner());
         *count = count.saturating_add(1);
         drop(count);
-        Self { state }
+        Self { state, counted: true }
+    }
+
+    /// `reply` hears whether this was the last answer running; none starts or ends meanwhile.
+    fn finish(mut self, reply: impl FnOnce(bool)) {
+        let state = Arc::clone(&self.state);
+        let mut count = state.0.lock().unwrap_or_else(|e| e.into_inner());
+        reply(*count <= 1);
+        self.counted = false;
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            state.1.notify_all();
+        }
     }
 }
 
 impl Drop for ActiveLlmTaskGuard {
     fn drop(&mut self) {
+        if !self.counted {
+            return;
+        }
         let mut count = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
         *count = count.saturating_sub(1);
         if *count == 0 {
             self.state.1.notify_all();
         }
+    }
+}
+
+/// Runs `before` once, ahead of the first bytes written.
+struct BeforeFirstWrite<W, F: FnOnce()> {
+    inner: W,
+    before: Option<F>,
+}
+
+impl<W: Write, F: FnOnce()> Write for BeforeFirstWrite<W, F> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(before) = self.before.take() {
+            before();
+        }
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
     }
 }
 
@@ -10244,7 +10293,7 @@ impl ActiveYieldRegistry {
             restore_ok: Some(ok), registration_valid: Some(ok), detail: detail.into(), hello: Self::worker_hello(ws), ..Frame::default()
         });
     }
-    fn emit_residency_to_sink(ws: &WorkerState, local_device: i32, sink: &Arc<dyn FrameSink>) {
+    fn emit_residency_to_sink(ws: &WorkerState, local_device: i32, sink: &Arc<dyn FrameSink>, quiescent: bool) {
         let mut models = Vec::new();
         for ctx in ws.vram_authority().device_contexts() {
             let Ok(gpu) = u32::try_from(ctx.gpu_id()) else { continue };
@@ -10253,7 +10302,7 @@ impl ActiveYieldRegistry {
                 models.push(ResidentModel { construction: rec.name, gpu, tier, ..ResidentModel::default() });
             }
         }
-        Self::emit_frame(Some(sink), &build_residency_report_frame(ws, local_device, models, false));
+        Self::emit_frame(Some(sink), &build_residency_report_frame(ws, local_device, models, quiescent));
     }
 
     /// Step 1/2 (`cl-1445`): stop this rank at its next step boundary, drain active CUDA/NCCL
@@ -10321,7 +10370,7 @@ impl ActiveYieldRegistry {
                         freed_vram_bytes: Some(freed_vram_bytes), post_reclaim_free_bytes: Some(post_reclaim_free_bytes),
                         hello: Self::worker_hello(&ws), ..Frame::default()
                     });
-                    Self::emit_residency_to_sink(&ws, entry.local_device, &sink);
+                    Self::emit_residency_to_sink(&ws, entry.local_device, &sink, false);
                 }
                 strassen::yield_gate::CrossProcessYieldOutcome::Failed { error } =>
                     Self::emit_not_yieldable(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, error, 1_000, &ws),
@@ -10354,7 +10403,7 @@ impl ActiveYieldRegistry {
                 strassen::yield_gate::CrossProcessRestoreOutcome::Cancelled => (false, "cancelled".into()),
             };
             Self::emit_restored(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, ok, detail, &ws);
-            Self::emit_residency_to_sink(&ws, entry.local_device, &sink);
+            Self::emit_residency_to_sink(&ws, entry.local_device, &sink, false);
         }) { Self::emit_restored(&s2, req2, st2, gpu2, false, format!("spawn_failed: {err}"), &ws2); }
     }
 
@@ -10732,7 +10781,7 @@ fn prepare_gpu_park_release(
     #[cfg(feature = "cuda")]
     crate::gpu_residency::try_reclaim_pending_persistent_vram(local_device)
         .map_err(|err| format!("ephemeral VRAM drain before gpu_release failed: {err}"))?;
-    ActiveYieldRegistry::emit_residency_to_sink(ws, local_device, sink);
+    ActiveYieldRegistry::emit_residency_to_sink(ws, local_device, sink, false);
     Ok(())
 }
 
@@ -10776,6 +10825,7 @@ fn serve_stream_split_owned_with_slabs<R: Read + Send + 'static, W: Write + Send
                     &wait_ws_reacquire,
                     0,
                     &wait_sink_reacquire,
+                    false,
                 );
                 #[cfg(not(feature = "cuda"))]
                 let _ = &wait_sink_reacquire;

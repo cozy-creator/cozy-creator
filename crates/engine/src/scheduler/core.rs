@@ -32,6 +32,7 @@ pub(super) struct GpuRecord {
     #[serde(default)] pub(super) concurrent_llm: bool,
     /// `None` = no real VRAM telemetry reported yet; `Some(0)` = truthful reported zero free bytes (`B4b`).
     pub(super) nvml_free: Option<u64>, pub(super) reclaimable: u64,
+    #[serde(default)] pub(super) worker_reported: bool,
     /// `true` once a live mid-invoke `ResidencyReport` has arrived for the current `Busy` job;
     /// cleared on `Exclusive` dispatch, `JobFinished`, and respawn so Tier-1 co-residency never
     /// counts stale quiescent idle-TE/pinned reclaimability while a job is running (`cl-1443`).
@@ -309,7 +310,8 @@ impl Core {
                 nvml_free_bytes: r.nvml_free.unwrap_or(0), varena_reclaimable_bytes: r.reclaimable,
                 varena_pinned_bytes: r.pinned, nccl_comm_bytes: r.nccl_comm,
                 warm_models: r.warm_models.iter().cloned().collect(),
-                telemetry_reported: r.nvml_free.is_some(), host_ram_used_bytes: r.host_used,
+                worker_reported: r.worker_reported,
+                telemetry_reported: r.nvml_free.is_some(), busy: matches!(r.state, GpuState::Busy { .. } | GpuState::Suspended { .. }), host_ram_used_bytes: r.host_used,
             })
         }).collect()
     }
@@ -325,6 +327,7 @@ impl Core {
             Event::WorkerRegistered { gpu, worker_incarnation, step_yield, nccl_version, can_serve_concurrent_borrower } => {
                 let standalone_jid = self.standalone_job_on_gpu(&gpu);
                 if let Some(r) = self.gpus.get_mut(&gpu).filter(|r| worker_incarnation >= r.incarnation) {
+                    if worker_incarnation > r.incarnation { r.worker_reported = false; }
                     (r.incarnation, r.registered, r.step_yield, r.nccl_version, r.can_serve_concurrent_borrower) = (worker_incarnation, true, step_yield, nccl_version, can_serve_concurrent_borrower);
                     r.concurrent_llm = false;
                     // Only transition transient spawn/respawn `Out` states to `Healthy` (or back to
@@ -363,6 +366,7 @@ impl Core {
                 }
             }
             Event::ResidencyReport { gpu, worker_incarnation, residency } => if let Some(r) = self.gpus.get_mut(&gpu).filter(|r| r.incarnation == worker_incarnation) {
+                r.worker_reported = true;
                 (r.nvml_free, r.reclaimable, r.pinned, r.nccl_comm, r.host_used) = (Some(residency.nvml_free_bytes), residency.varena_reclaimable_bytes, residency.varena_pinned_bytes, residency.nccl_comm_bytes, residency.host_ram_used_bytes);
                 r.busy_report_received = matches!(r.state, GpuState::Busy { .. }) && !residency.quiescent;
                 r.warm_models = residency.resident_models.into_iter().filter(|m| m.tier == ResidencyTier::Gpu && !m.construction.is_empty()).map(|m| m.construction).collect();
@@ -614,6 +618,7 @@ impl Core {
         let dead_inc = r.incarnation;
         let respawn = exited_inc.map(|_| {
             r.incarnation = r.incarnation.saturating_add(1);
+            r.worker_reported = false;
             (r.registered, r.can_serve_concurrent_borrower, r.concurrent_llm, r.nvml_free, r.reclaimable, r.busy_report_received, r.pinned, r.nccl_comm, r.host_used) = (false, false, false, None, 0, false, 0, 0, 0);
             r.warm_models.clear();
             r.incarnation
@@ -1919,6 +1924,25 @@ mod tests {
         (co.independent_borrower_path, co.per_rank_vram_bytes) = (true, 0);
         // Zero free VRAM -> Tier 1 co-residency MUST NOT admit!
         assert!(!t.apply(Tick(13), Event::SubmitJob(co)).iter().any(|x| matches!(x, Command::DispatchGangRank { job_id: JobId(2), .. })));
+    }
+
+    #[test]
+    fn cr445_review_driver_refresh_is_not_worker_residency() {
+        let mut core = boot(1, PairwiseTopology::SingleGpu, 16, 64);
+        core.apply(Tick(10), Event::NvmlFreeUpdated {
+            gpu: gpu(0), worker_incarnation: 1, nvml_free_bytes: Some(12 * GIB), clear_reclaimable: true,
+        });
+        let status = &core.gpu_status_overlays()[&gpu(0)];
+        assert!(status.telemetry_reported);
+        assert!(!status.worker_reported);
+        core.apply(Tick(11), Event::ResidencyReport {
+            gpu: gpu(0), worker_incarnation: 1, residency: GpuResidency::default(),
+        });
+        assert!(core.gpu_status_overlays()[&gpu(0)].worker_reported);
+        core.apply(Tick(12), Event::WorkerExited {
+            gpu: gpu(0), worker_incarnation: 1, reason: "test".into(),
+        });
+        assert!(!core.gpu_status_overlays()[&gpu(0)].worker_reported);
     }
 
     #[test]

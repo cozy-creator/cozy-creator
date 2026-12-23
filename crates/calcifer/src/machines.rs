@@ -201,7 +201,7 @@ impl Machines {
     /// Starts the primary serving Calcifer daemon's machine controller: defers ask resumption
     /// until unlocked projects have claimed their boot orders (`serve.rs`), and publishes its
     /// local in-process Engine's [`engine::in_process::SharedStoreWriter`] into the
-    /// process-global file store (`runs::files::SHARED_WRITER`) while live.
+    /// process-global file store (`runs::files::store`) while live.
     pub(crate) fn start_serving(
         calcifer: Arc<Calcifer>,
         home: Home,
@@ -214,7 +214,7 @@ impl Machines {
     /// Watches every machine Calcifer holds, follows booting rentals, asks again what it asked
     /// a Hub and was not answered, and places unplaced runs. The config names the Hub listed (a
     /// rental's own Hub is always read), this computer's machine root and the model-source
-    /// tokens runs carry. Does not publish into process-global `runs::files::SHARED_WRITER`;
+    /// tokens runs carry. Does not publish into process-global `runs::files::store`;
     /// use [`Self::start_serving`] for the primary Calcifer daemon.
     pub(crate) fn start(
         calcifer: Arc<Calcifer>,
@@ -1108,10 +1108,13 @@ impl Machines {
         }
     }
 
+    /// The machine calls it from a thread of its own, outside this runtime: so does `local_idle_hook`'s.
     fn local_restart_hook(self: &Arc<Self>, generation: u64) -> Arc<dyn Fn(i32) + Send + Sync> {
         let machines = Arc::downgrade(self);
+        let runtime = tokio::runtime::Handle::current();
         Arc::new(move |code| {
             if let Some(me) = machines.upgrade() {
+                let _runtime = runtime.enter();
                 let task = me.clone();
                 me.spawn(async move {
                     if code == engine::in_process::EXEC_EXIT {
@@ -1149,8 +1152,10 @@ impl Machines {
 
     fn local_idle_hook(self: &Arc<Self>, generation: u64) -> Arc<dyn Fn() + Send + Sync> {
         let machines = Arc::downgrade(self);
+        let runtime = tokio::runtime::Handle::current();
         Arc::new(move || {
             if let Some(me) = machines.upgrade() {
+                let _runtime = runtime.enter();
                 let task = me.clone();
                 me.spawn(async move {
                     task.local_exited(Some(generation)).await;
