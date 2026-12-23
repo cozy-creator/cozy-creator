@@ -1,5 +1,7 @@
 //! Qwen extension to the common Hugging Face text backbone mapping.
 
+#![forbid(unsafe_code)]
+
 /// Map Qwen vision, MTP, hybrid attention and per-layer tensors as well as shared text weights.
 pub fn hf_llm_to_gguf_key(raw: &str) -> Option<String> {
     // Normalize stock `llama.cpp b13235` split 4D vision patch kernel spelling (`v.patch_embd.weight.1`

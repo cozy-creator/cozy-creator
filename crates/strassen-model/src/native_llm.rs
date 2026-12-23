@@ -260,11 +260,7 @@ pub fn normalize_gguf_kv_json(val: Json) -> Json {
 
 /// Resolve raw JSON config document (HF `config.json`, component config metadata, or GGUF KV JSON)
 /// from a TensorFS `.cozytensors` checkpoint without reading any weight tensors.
-fn resolve_cozytensors_raw_config(
-    ckpt: &Checkpoint,
-    comp: &CozyComponent,
-    registry: &LlmArchRegistry,
-) -> Result<Json> {
+fn resolve_cozytensors_raw_config(ckpt: &Checkpoint, comp: &CozyComponent) -> Result<Json> {
     let direct_bytes = if let Ok(bytes) = ckpt.asset(&comp.name, "config.json") {
         Some(bytes)
     } else if comp.config_name() != "config.json"
@@ -285,7 +281,12 @@ fn resolve_cozytensors_raw_config(
         && let Ok(val) = comp.config_as::<Json>()
     {
         let val = normalize_gguf_kv_json(val);
-        if registry.match_config_json(&val).is_some() {
+        // An explicitly named but unsupported architecture must never be reinterpreted
+        // using a lower-priority GGUF or metadata asset.
+        if config_arch_tags(&val)
+            .into_iter()
+            .any(|tag| !tag.trim().is_empty())
+        {
             return Ok(val);
         }
         unrecognized = Some(val);
@@ -341,7 +342,7 @@ fn probe_component(
             comp.name
         )));
     }
-    let config = resolve_cozytensors_raw_config(ckpt, comp, registry)?;
+    let config = resolve_cozytensors_raw_config(ckpt, comp)?;
     if let Some(spec) = registry.match_config_json(&config) {
         validate_cozytensors_component_encodings(comp, headless)?;
         return Ok(LlmArchProbe::Registered(spec.id()));
@@ -979,7 +980,7 @@ pub fn mount_cozytensors_llm_into_store_with_registry(
     }
     validate_cozytensors_component_encodings(comp, headless)?;
 
-    let raw_cfg = resolve_cozytensors_raw_config(ckpt, comp, registry)?;
+    let raw_cfg = resolve_cozytensors_raw_config(ckpt, comp)?;
     let spec = resolve_arch_spec_for_config(registry, &raw_cfg, &comp.name)?;
 
     let uses_gguf_keys = comp
@@ -1033,7 +1034,7 @@ pub fn mount_cozytensors_llm_into_store_with_registry(
                 }
                 let _ = store.mount(sib_mount);
                 if sibling_mmproj_json.is_none()
-                    && let Ok(mm_raw) = resolve_cozytensors_raw_config(ckpt, sibling, registry)
+                    && let Ok(mm_raw) = resolve_cozytensors_raw_config(ckpt, sibling)
                     && mm_raw.get("clip.vision.block_count").is_some()
                 {
                     sibling_mmproj_json = Some(mm_raw);
@@ -1315,7 +1316,7 @@ pub fn check_generative_llm_checkpoint_header_with_registry(
         )));
     }
     let has_lm_head = comp.tensors.iter().any(|t| is_lm_head_key(&t.key));
-    let raw_cfg = resolve_cozytensors_raw_config(ckpt, comp, registry)?;
+    let raw_cfg = resolve_cozytensors_raw_config(ckpt, comp)?;
     let tied = raw_cfg
         .get("tie_word_embeddings")
         .and_then(Json::as_bool)
@@ -1731,6 +1732,44 @@ mod tests {
     }
 
     #[test]
+    fn inline_architecture_precedes_secondary_gguf_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::shared(dir.path()).unwrap();
+        let metadata = store.put_bytes(br#"{"model_type":"mock_lm"}"#).unwrap();
+        for (inline, accepted) in [
+            (json!({"architectures": ["UnsupportedMoe"]}), false),
+            (json!({"num_hidden_layers": 2}), true),
+        ] {
+            let hdr = Header::new(
+                vec![
+                    store
+                        .put_bytes(&vec![0u8; tensorfs::format::ALIGN as usize])
+                        .unwrap(),
+                ],
+                None,
+                vec![Component {
+                    name: "model".into(),
+                    class: ClassRef::new("transformers", "5", "MockLM"),
+                    config: inline.as_object().unwrap().clone(),
+                    tensors: vec![make_dummy_tensor("lm_head.weight", 0)],
+                    assets: BTreeMap::from([("metadata.json".into(), metadata.clone())]),
+                    config_file: None,
+                }],
+                Metadata::new(),
+            )
+            .unwrap();
+            let ck = store
+                .checkpoint(&store.put_bytes(&hdr.to_cbor().unwrap()).unwrap())
+                .unwrap();
+            let mut registry = LlmArchRegistry::new();
+            registry.register(&MOCK_ARCH);
+            let comp = ck.header().component("model").unwrap();
+            let cfg = resolve_cozytensors_raw_config(&ck, comp).unwrap();
+            assert_eq!(registry.match_config_json(&cfg).is_some(), accepted);
+        }
+    }
+
+    #[test]
     fn registry_mounts_custom_llm_arch_and_refuses_encode_only_header() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::shared(dir.path()).unwrap();
@@ -1760,11 +1799,11 @@ mod tests {
                 config: cfg.clone(),
                 tensors: vec![
                     make_dummy_tensor("model.embed_tokens.weight", 0),
-                    make_dummy_tensor("model.layers.0.input_layernorm.weight", 1),
-                    make_dummy_tensor("model.layers.1.input_layernorm.weight", 2),
+                    make_dummy_tensor("blk.0.attn_norm.weight", 1),
+                    make_dummy_tensor("blk.1.attn_norm.weight", 2),
                     make_dummy_tensor("lm_head.weight", 3),
-                    make_dummy_tensor("mtp.pre_fc_norm_embedding.weight", 4),
-                    make_dummy_tensor("mtp.fc.weight", 5),
+                    make_dummy_tensor("mtp.enorm.weight", 4),
+                    make_dummy_tensor("mtp.eh_proj.weight", 5),
                 ],
                 assets: BTreeMap::from([("tokenizer.json".into(), tok_ref.clone())]),
                 config_file: None,
@@ -1802,7 +1841,7 @@ mod tests {
                 config: cfg,
                 tensors: vec![
                     make_dummy_tensor("model.embed_tokens.weight", 0),
-                    make_dummy_tensor("model.layers.0.input_layernorm.weight", 1),
+                    make_dummy_tensor("blk.0.attn_norm.weight", 1),
                 ],
                 assets: BTreeMap::from([("tokenizer.json".into(), tok_ref)]),
                 config_file: None,
