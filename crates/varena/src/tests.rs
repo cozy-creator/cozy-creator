@@ -4179,3 +4179,38 @@ fn warm_reclaim_checks_physical_progress_between_sessions() {
         assert_eq!(backend.allocated_bytes(), 0);
     }
 }
+
+#[test]
+fn idle_small_slot_cannot_satisfy_a_physical_deficit_by_itself() {
+    struct PartialOwner {
+        mgr: Arc<GpuMemoryManager>,
+        buffers: Mutex<Vec<u64>>,
+    }
+    impl ReclaimHook for PartialOwner {
+        fn name(&self) -> &str { "partial" }
+        fn priority(&self) -> HookPriority { HookPriority::WarmCache }
+        fn reclaimable_bytes(&self) -> usize { self.buffers.lock().unwrap().len() * MIB }
+        fn reclaim(&self, _: usize) -> usize {
+            if let Some(ptr) = self.buffers.lock().unwrap().pop() {
+                self.mgr.free_persistent(ptr, 1).unwrap();
+            }
+            0
+        }
+    }
+    for pending in [false, true] {
+        let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+        backend.set_events_start_pending(pending);
+        let live = mgr.alloc_persistent(MIB, 1).unwrap();
+        let slot = mgr.alloc_persistent(MIB, 1).unwrap();
+        let slab = mgr.alloc_persistent(2 * MIB, 1).unwrap();
+        let _guard = mgr.register_hook(Arc::new(PartialOwner {
+            mgr: Arc::clone(&mgr),
+            buffers: Mutex::new(vec![slab, slot]),
+        }));
+        let report = mgr.reclaim(MIB).unwrap();
+        assert_eq!(report.reclaimed_bytes, 2 * MIB);
+        assert_eq!(backend.allocated_bytes(), 2 * MIB);
+        mgr.free_persistent(live, 1).unwrap();
+    }
+}

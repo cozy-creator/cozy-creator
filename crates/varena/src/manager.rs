@@ -2716,11 +2716,17 @@ impl GpuMemoryManager {
         // ------------------------------------------------------------------
         report.rung_reached = 3;
         let rem3 = target_bytes.saturating_sub(report.reclaimed_bytes);
-        report.rung3_bytes = self.run_rung3_idle_scratch_and_ephemera(
-            rem3,
-            protect,
-            &excluded_streams,
-        )?;
+        let scratch = self.run_rung3_idle_scratch_and_ephemera(rem3, protect, &excluded_streams)?;
+        let mut warm = self.hooks.snapshot(HookPriority::WarmCache);
+        warm.retain(|h| !is_hook_owner_protected(h.owner_id(), protect));
+        warm.reverse();
+        let remaining = if target_bytes == usize::MAX {
+            target_bytes
+        } else {
+            rem3.saturating_sub(scratch)
+        };
+        let released = self.reclaim_warm_owners(&mut warm, remaining, &excluded_streams, false)?;
+        report.rung3_bytes = scratch.saturating_add(released);
         report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(report.rung3_bytes);
         if report.reclaimed_bytes >= target_bytes {
             self.reclaimed_bytes
@@ -2739,6 +2745,8 @@ impl GpuMemoryManager {
         let rem4 = target_bytes.saturating_sub(report.reclaimed_bytes);
         let (r4_bytes, evicted4) = self.run_rung4_fence_wait_and_retry(
             rem4,
+            &mut warm,
+            target_bytes == usize::MAX,
             protect,
             &excluded_streams,
             requestor,
@@ -2934,41 +2942,63 @@ impl GpuMemoryManager {
             }
         }
 
-        // Warm hooks queue persistent frees. Poll after each idle owner, rather
-        // than asking every session to release the same bytes before one poll.
-        // Pending fences limit the next request but never count as physical
-        // progress. Rung 4 reconciles them with its existing off-lock waits.
-        let pending_before = self.persistent_stats().pending_fence_bytes;
-        let mut queued = 0;
-        for hook in self.hooks.snapshot(HookPriority::WarmCache) {
-            let rem = target_bytes.saturating_sub(freed).saturating_sub(queued);
-            if rem == 0 {
-                break;
-            }
-            if is_hook_owner_protected(hook.owner_id(), protect) {
-                continue;
-            }
+        Ok(freed)
+    }
+
+    // A warm owner releases logical buffers. Only the manager can tell whether
+    // that actually emptied a slab. Retry while the owner's estimate decreases.
+    // Retain the cursor over the transition from polling to off-lock waits.
+    fn reclaim_warm_owners(
+        &self,
+        hooks: &mut Vec<Arc<dyn ReclaimHook>>,
+        target: usize,
+        excluded: &HashSet<u64>,
+        allow_wait: bool,
+    ) -> Result<usize> {
+        let mut freed = 0usize;
+        while freed < target {
+            let Some(hook) = hooks.pop() else { break };
+            let request = if target == usize::MAX { target } else { target - freed };
+            let pending = self.persistent_stats().pending_fence_bytes;
+            let before = hook.reclaimable_bytes();
             let direct = {
                 let _hook_scope = ReclaimHookScopeGuard::enter();
-                hook.reclaim(rem)
+                hook.reclaim(request)
             };
             if direct > 0 {
                 self.refresh_device_ceiling();
                 freed = freed.saturating_add(direct);
             }
-            let (pool_freed, pool_err) = {
+            let (confirmed, err, waiting) = {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                let res = self.poll_persistent_up_to_locked(&mut st, excluded_streams, target_bytes.saturating_sub(freed));
-                queued = st.persistent.stats().pending_fence_bytes.saturating_sub(pending_before);
-                res
+                let (n, err) = self.poll_persistent_up_to_locked(
+                    &mut st, excluded, target.saturating_sub(freed),
+                );
+                (n, err, st.persistent.stats().pending_fence_bytes > pending)
             };
-            if pool_freed > 0 {
-                self.account_persistent_sub(pool_freed);
-                freed = freed.saturating_add(pool_freed);
+            if confirmed > 0 {
+                self.account_persistent_sub(confirmed);
+                freed = freed.saturating_add(confirmed);
             }
-            if let Some(err) = pool_err {
+            if let Some(err) = err {
                 self.mark_poisoned(&err);
                 return Err(err);
+            }
+            if freed >= target {
+                break;
+            }
+            let after = hook.reclaimable_bytes();
+            if after > 0 && after < before {
+                hooks.push(hook);
+            }
+            // Never suppress another victim just because some pending buffers
+            // have a large logical size. Wait in rung 4, then check real credit.
+            if waiting {
+                if !allow_wait {
+                    break;
+                }
+                let n = self.sync_pending_persistent_off_lock(target - freed, excluded)?;
+                freed = freed.saturating_add(n);
             }
         }
         Ok(freed)
@@ -3035,11 +3065,18 @@ impl GpuMemoryManager {
     fn run_rung4_fence_wait_and_retry(
         &self,
         target_bytes: usize,
+        warm: &mut Vec<Arc<dyn ReclaimHook>>,
+        full: bool,
         protect: ReclaimProtect,
         excluded_streams: &HashSet<u64>,
         requestor: Option<ReclaimRequestor>,
     ) -> Result<(usize, usize)> {
         let mut freed = self.sync_pending_persistent_off_lock(target_bytes, excluded_streams)?;
+        if freed < target_bytes && !warm.is_empty() {
+            let remaining = if full { usize::MAX } else { target_bytes - freed };
+            let n = self.reclaim_warm_owners(warm, remaining, excluded_streams, true)?;
+            freed = freed.saturating_add(n);
+        }
         let mut evicted = 0usize;
 
         // Step C: if still short, sync ONLY individual pending fences of candidate unpinned
