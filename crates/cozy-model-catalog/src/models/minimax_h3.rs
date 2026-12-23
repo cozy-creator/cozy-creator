@@ -1733,7 +1733,7 @@ pub const SPEC: ModelSpec = ModelSpec {
     application: "h3:app",
     entrypoints: ENTRYPOINTS,
     slots: EDIT_SLOTS,
-    parallel_degrees: &[1, 2, 4],
+    parallel_degrees: &[1, 2, 4, 7, 8],
     canvas: None,
     prompting: PromptingSpec {
         dialect: "six_section",

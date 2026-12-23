@@ -740,6 +740,17 @@ Both active compressed H3-Image lanes (`int8`, `nvfp4`; `w4a8` was retired from 
 | **Strassen `qwen-lm` — `Qwen3-8B`** | `q8_0` (9.2 GB) | `150.98 tok/s` (`6.62 ms/tok`, non-MTP) | `graph_segments = 1, max_abs_diff = 0.0`; stock reaches `201.0 tok/s` w/ MTP |
 | **Strassen `qwen-lm` — `Qwen3.5-0.8B` MTP** | `q8_0` | `1,185 tok/s` (1K) / `1,060 tok/s` (16K) on repeated prompt; `793 tok/s` MTP vs `817` undrafted on ordinary prompts | `all_gates_passed: false` vs stock; 16K peak VRAM `2,531–3,412 MiB` vs `1,768 MiB` stock; 35B MoE & Qwen4Exp hyper-connection backbone remain open (`cr-445`) |
 
+#### E. `cr-469` MiniMax-H3 Multi-GPU Ulysses Scaling (`1/2/4/7/8` GPUs) & `4× H100 SXM5` Qualification (`rc/0.30.0` @ `8da559388d`)
+
+Three bottlenecks were resolved in `cr-469`: (1) `cozy-model-catalog` `minimax-h3` `parallel_degrees` expanded from `&[1, 2, 4]` to `&[1, 2, 4, 7, 8]` (all exact divisors of 56 attention heads, with `W = 7` enabling 1 dedicated TE GPU on 8-GPU nodes; `W ∈ {1, 2, 4, 7, 8}` ragged-sequence, segment, graphlet-split, and bit-exact pipelined attention unit-tested while `8×` rental SKUs remain pending); (2) distributed Ulysses SP plans now execute through per-segment CUDA Graphlets split at `sequence_parallel` Attention / `GatherSequence` boundaries (`graphlets.rs` cap `128 → 256`, `cuda_backend.rs`) rather than bailing to unfused `execute_plan_inner`, unlocking full `ScheduleOptPlan` fusions and `51/51` graphlet replays per step; (3) `kernels.rs` prefers `cudnn_sdpa_bf16` (cuDNN 9 WGMMA FA3 / `tcgen05` UMMA) over SM80 `flash_attention_bf16` on `Sm90 | Sm100 | Sm103` (`0` fallbacks). Live `4× H100 SXM5 80GB` (`NV18` NVLink, `ryouji`) results:
+
+| Workload (`1344×768`) | `1× H100` (Opt) | `2× H100` (Opt) | `4× H100` (Opt) | Steady DiT Scaling (`1→4` / `2→4`) | Visual & SSIM Parity |
+|---|---:|---:|---:|---|---|
+| **`M1` 5 s Turbo (`37,771` tok, warm)** | `45.23 s` E2E (`5.69 s` D / `3.55 s` S) *(baseline `70.17 s`)* | `29.97 s` E2E (`3.08 s` D / `1.94 s` S) | **`20.74 s` E2E** (`1.59 s` D / `1.03 s` S) *(baseline `28.95 s`)* | **`3.53×` (`88.2%`)** (`D: 3.59× / S: 3.43×`; baseline `2.86× / 71.6%`) | `W1==W2` bit-exact (`SSIM 1.0`, `inf dB`); `W4` `SSIM 0.788 / 21.02 dB` |
+| **`M2` 10 s Turbo (`73,450` tok)** | `122.18 s` E2E (`17.57 s` D / `9.16 s` S) | `74.00 s` E2E (`9.26 s` D / `4.93 s` S) | **`44.23 s` warm** (`4.70 s` D / `2.56 s` S) | **`3.68×` (`92.0%`)** (`D: 3.74× / S: 3.57×`) | `W2==W4` bit-exact (`SSIM 1.0`, `inf dB`); `W1` vs `W2/4` `SSIM 0.952 / 37.51 dB` |
+| **`M3` 15 s Turbo (`109,130` tok)** | — *(ComfyUI FP8+Sol ref: `53.6 s` D / `19.4 s` S)* | `133.92 s` E2E (`18.87 s` D / `9.01 s` S) | **`78.00 s` warm** (`9.71 s` D / `4.70 s` S) | **`1.935×` (`96.8%` `2→4`)** (`5.52×` D / `4.13×` S vs ComfyUI `1× H100`) | `W2` vs `W4`: `SSIM 0.898 / 30.98 dB` |
+| **`M4` 5 s 30-step (`37,771` tok)** | — | — | **`65.96 s` E2E** (`48.67 s` DiT; `1.59 s` D / `1.02 s` S) | `1,428` graphlet replays, `20.2 GiB` peak/GPU | Clean 30-step full quality |
+
 ---
 
 ## 9. Developer Workflow, Pre-`v1.0` Versioning Policy & Release Operations

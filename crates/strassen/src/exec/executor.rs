@@ -3198,15 +3198,20 @@ mod tests {
         assert_eq!(graph.nodes[0].state_out[0].version, 1);
         assert_eq!(graph.nodes[1].state_in[0].version, 1);
 
-        // Exact kernels win even where INT8 is allowed; FA2 runs head_dim 128 only, so the d64 site
-        // goes to cuDNN, whose workspace stays unresolved until preparation queries it.
+        // Exact kernels win even where INT8 is allowed; FA2 runs head_dim 128 on Ampere/Ada/sm_120
+        // while Hopper/datacenter Blackwell (`sm_90`/`sm_100`/`sm_103`) prefer cuDNN 9 FA3/UMMA
+        // (`cudnn_sdpa_bf16`), whose workspace stays unresolved until preparation queries it.
         for target in [ExecTarget::Sm86, ExecTarget::Sm90, ExecTarget::Sm120] {
             let choices = select_kernels_for_graph(&graph, target).unwrap();
             let picked: Vec<(&str, Option<u64>)> = choices
                 .iter()
                 .map(|c| (c.kernel_id.as_str(), c.workspace_bytes))
                 .collect();
-            let dense = ("flash_attention_bf16", Some(0));
+            let dense = if matches!(target, ExecTarget::Sm90 | ExecTarget::Sm100 | ExecTarget::Sm103) {
+                ("cudnn_sdpa_bf16", None)
+            } else {
+                ("flash_attention_bf16", Some(0))
+            };
             let causal = ("flash_attention_d128_causal", Some(0));
             assert_eq!(picked, [causal, dense, dense, ("cudnn_sdpa_bf16", None)]);
         }

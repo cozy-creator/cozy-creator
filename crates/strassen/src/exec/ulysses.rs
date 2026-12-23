@@ -556,4 +556,87 @@ mod tests {
         let sp = &up.collectives[0].shard_plan;
         assert_eq!((sp.seq_len, sp.padded_seq_len, sp.valid_local_seq_len, sp.pad_tokens), (3, 4, 1, 1));
     }
+
+    #[test]
+    fn minimax_h3_56_heads_across_1_2_4_7_8_ranks_with_ragged_seq_and_segments() {
+        let heads = 56usize;
+        let hd = 128usize;
+        // Realistic MiniMax-H3 packed sequences (not divisible by 7 or 8):
+        // 5s 720p (~37759), short test (737), 15s 720p (~109190).
+        let cases = [
+            (737usize, [("text", 77usize), ("cond_video", 192), ("audio", 123), ("target_video", 345)]),
+            (37759usize, [("text", 128), ("cond_video", 0), ("audio", 125), ("target_video", 37506)]),
+            (109190usize, [("text", 128), ("cond_video", 0), ("audio", 375), ("target_video", 108687)]),
+        ];
+        for (seq, seg_specs) in cases {
+            let segs = SequenceSegment::packed(&seg_specs);
+            for ws in [1usize, 2, 4, 7, 8] {
+                let per_rank = UlyssesShardPlan::all_rank_segments(ws, seq, heads, heads, hd, &segs).unwrap();
+                let mut valid_total = 0usize;
+                let mut seg_totals = BTreeMap::<String, usize>::new();
+                for (rank, (plan, slices)) in per_rank.iter().enumerate() {
+                    assert_eq!(plan.local_head_count, heads / ws);
+                    assert_eq!(plan.local_head_offset, rank * (heads / ws));
+                    assert_eq!(plan.local_kv_head_count, heads / ws);
+                    assert_eq!(plan.kv_head_replication, 1);
+                    assert_eq!(plan.padded_seq_len, seq.next_multiple_of(ws));
+                    assert_eq!(plan.local_seq_len * ws, plan.padded_seq_len);
+                    assert_eq!(plan.valid_local_seq_len + plan.pad_tokens, plan.local_seq_len);
+                    valid_total += plan.valid_local_seq_len;
+                    let local_seg_sum: usize = slices.iter().map(|s| s.len).sum();
+                    assert_eq!(local_seg_sum, plan.valid_local_seq_len);
+                    for s in slices {
+                        *seg_totals.entry(s.name.clone()).or_insert(0) += s.len;
+                    }
+                    // Verify planner + verifier accept ragged global_seq on every rank (esp. last rank with pad_tokens > 0).
+                    if seq == 737 {
+                        let mut gb = GraphBuilder::new();
+                        gb.set_ulysses_rank(plan.rank_cfg);
+                        let d = TensorDesc::contiguous(vec![1, plan.local_seq_len, heads, hd], DType::Bf16);
+                        let (q, k, v) = (gb.input("q", d.clone()), gb.input("k", d.clone()), gb.input("v", d));
+                        let o = gb.attention_sequence_parallel_with_global_seq(
+                            "h3_sp",
+                            q,
+                            k,
+                            v,
+                            AttentionParams { heads, kv_heads: heads, head_dim: hd, mask: AttentionMask::Dense, scale: None },
+                            seq,
+                            seq,
+                            PrecisionReq::exact_dense(),
+                            &[],
+                            &[],
+                        );
+                        gb.mark_output(o);
+                        let g = gb.finish().unwrap();
+                        let open = HardwareBudget {
+                            usable_vram_bytes: 2 << 30,
+                            vram_cap_bytes: None,
+                            pcie_h2d_gbps: 25.0,
+                            steps: 1,
+                            block_compute_ms_hint: 1.0,
+                        };
+                        let compiled = compile_plan_ladder(&g, ExecTarget::CpuRef, &open)
+                            .unwrap()
+                            .primary()
+                            .unwrap()
+                            .clone();
+                        verify_schedule(&g, &compiled).unwrap();
+                        if ws == 1 {
+                            assert!(compiled.ulysses_plan.is_none());
+                        } else {
+                            let up = compiled.ulysses_plan.as_ref().expect("distributed plan");
+                            assert_eq!(up.collectives[0].shard_plan.seq_len, seq);
+                            assert_eq!(up.collectives[0].shard_plan.local_head_count, heads / ws);
+                        }
+                    }
+                }
+                assert_eq!(valid_total, seq);
+                for s in &segs {
+                    assert_eq!(seg_totals.get(&s.name).copied().unwrap_or(0), s.len);
+                }
+            }
+        }
+        // Degree 3 does not divide 56 heads and must be rejected.
+        assert!(UlyssesShardPlan::new(UlyssesRankConfig::new(0, 3).unwrap(), 737, heads, heads, hd).is_err());
+    }
 }

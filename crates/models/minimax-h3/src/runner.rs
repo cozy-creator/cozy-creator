@@ -2671,6 +2671,113 @@ mod tests {
     }
 
     #[test]
+    fn ulysses_all_h3_degrees_1_2_4_7_8_ragged_ref2va_and_pipeline_plans() {
+        use strassen::dist::UlyssesPlan;
+
+        let cfg = MinimaxH3Config::ref2va();
+        let v_dim = cfg.video_patch_dim() as usize;
+        let a_dim = cfg.audio_in_channels as usize;
+        let patch = [
+            cfg.patch_size[0] as u32,
+            cfg.patch_size[1] as u32,
+            cfg.patch_size[2] as u32,
+        ];
+        // Build a ragged Ref2VA sequence (17 text tokens + 256x256 22f target -> non-multiple of 4/7/8).
+        let text_tags = vec![H3_TEXT_TAG; 17];
+        let mut plan = Ref2VaPackedPlan::build(
+            &text_tags,
+            &[],
+            256,
+            256,
+            22,
+            patch,
+            v_dim,
+            a_dim,
+        )
+        .unwrap();
+        let sched = H3DualSchedule::pdd8_turbo().unwrap();
+        plan.build_timestep_plan(&sched).unwrap();
+        let global_seq = plan.total_tokens();
+        let n_v_rows = plan.target_video_rows();
+        let n_a_rows = plan.target_audio_rows();
+        let orig_v: Vec<f32> = (0..n_v_rows * v_dim).map(|i| (i as f32) * 0.01 + 1.0).collect();
+        let orig_a: Vec<f32> = (0..n_a_rows * a_dim).map(|i| -((i as f32) * 0.02 + 0.5)).collect();
+
+        for ws in [1usize, 2, 4, 7, 8] {
+            let mut gathered_v_bytes: Vec<u8> = Vec::new();
+            let mut gathered_a_bytes: Vec<u8> = Vec::new();
+            let mut all_v_runs = Vec::with_capacity(ws);
+            let mut all_a_runs = Vec::with_capacity(ws);
+            let mut total_valid = 0usize;
+
+            for rank in 0..ws {
+                let rc = UlyssesRankConfig::new(rank, ws).unwrap();
+                let stage = build_local_ref2va_stage(&cfg, &plan, rc).unwrap();
+                assert_eq!(stage.global_seq, global_seq);
+                assert_eq!(stage.s_r, global_seq.div_ceil(ws));
+                let (r_start, r_end) = stage.local_packed_range;
+                let valid = r_end.saturating_sub(r_start);
+                assert_eq!(valid + stage.pad_len, stage.s_r);
+                total_valid += valid;
+
+                // Every step's local segments must tile `[0..s_r)` contiguously with zero gaps/overlaps.
+                for step_idx in 0..sched.num_evaluations() {
+                    let segs = build_local_segments_for_step(&plan, step_idx, r_start, r_end, stage.pad_len).unwrap();
+                    let mut cursor = 0usize;
+                    for s in &segs {
+                        assert_eq!(s.start, cursor, "ws={ws} rank={rank} step={step_idx}");
+                        assert!(s.len > 0);
+                        cursor += s.len;
+                    }
+                    assert_eq!(cursor, stage.s_r, "ws={ws} rank={rank} step={step_idx}");
+                }
+
+                // Pack runs must also sum to `s_r`.
+                let pack_sum: usize = stage
+                    .pack_runs
+                    .iter()
+                    .map(|r| match *r {
+                        H3PackRun::Static { len, .. }
+                        | H3PackRun::TargetAudio { len, .. }
+                        | H3PackRun::TargetVideo { len, .. }
+                        | H3PackRun::Pad { len } => len,
+                    })
+                    .sum();
+                assert_eq!(pack_sum, stage.s_r, "ws={ws} rank={rank} pack_runs sum");
+
+                // RoPE tables cover exact `s_r` rows (padded tail gets identity cos/sin).
+                let half = cfg.rotary_dim() as usize / 2;
+                assert_eq!(stage.rope_cos.len(), stage.s_r * half);
+                assert_eq!(stage.rope_sin.len(), stage.s_r * half);
+
+                let shard_v = gather_runs_f32(&orig_v, &stage.local_target_v_runs, v_dim);
+                let shard_a = gather_runs_f32(&orig_a, &stage.local_target_a_runs, a_dim);
+                assert_eq!(shard_v.len(), stage.rank_v_counts[rank] * v_dim);
+                assert_eq!(shard_a.len(), stage.rank_a_counts[rank] * a_dim);
+                gathered_v_bytes.extend(shard_v.iter().flat_map(|f| f.to_le_bytes()));
+                gathered_a_bytes.extend(shard_a.iter().flat_map(|f| f.to_le_bytes()));
+                if rank == 0 {
+                    all_v_runs = stage.all_rank_v_runs.clone();
+                    all_a_runs = stage.all_rank_a_runs.clone();
+                }
+            }
+            assert_eq!(total_valid, global_seq, "ws={ws}: valid tokens must sum to global_seq");
+            let re_v = scatter_rank_shards_f32(&gathered_v_bytes, &all_v_runs, n_v_rows, v_dim);
+            let re_a = scatter_rank_shards_f32(&gathered_a_bytes, &all_a_runs, n_a_rows, a_dim);
+            assert_eq!(re_v, orig_v, "ws={ws}: ragged video gather/scatter mismatch");
+            assert_eq!(re_a, orig_a, "ws={ws}: ragged audio gather/scatter mismatch");
+
+            // Verify UlyssesPlan covers all 56 heads cleanly across `1, 2, 4, 7, 8`.
+            let padded = global_seq.next_multiple_of(ws);
+            let uplan = UlyssesPlan::new(ws, padded, cfg.num_attention_heads as usize, cfg.attention_head_dim as usize).unwrap();
+            for r in 0..ws {
+                assert_eq!(uplan.head_count(r), (cfg.num_attention_heads as usize) / ws);
+                assert_eq!(uplan.seq_count(r), padded / ws);
+            }
+        }
+    }
+
+    #[test]
     fn warm_lora_sync_applies_once_matching_cold_and_ph3_upscale_then_generate_adaln_covers_all_steps() {
         // 1. Warm `sync_loras` + `run_request_with(ctx)` with the SAME LoRA MUST apply strength 1×
         //    (matching a cold session), NEVER 2× (`#5415` review #1)!
