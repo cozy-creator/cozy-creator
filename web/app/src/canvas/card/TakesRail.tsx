@@ -1,0 +1,396 @@
+import type { CSSProperties } from "react"
+import type { MainFile, Tool } from "../../api/calcifer"
+import { Icon } from "../../ui/Icon"
+import { useSignal } from "../../ui/signal"
+import { AUTO_TOOL_LABEL, isAutoTool } from "../autoRoute"
+import type { CarriedFile } from "../CanvasStore"
+import { useCanvasStore, useDraftTakes } from "../context"
+import { fieldsOf, mainText } from "../controls"
+import { useDragScroll } from "../dragScroll"
+import type { DraftTake } from "../draftTakes"
+import { shortFailureSummary } from "../FailedTakePanel"
+import { downloadable, Preview, Thumb, usePreview } from "../Media"
+import { caretToEnd } from "../MentionText"
+import { makingShape, shownOf, takingOf, toolName, viewedFailedVersion, watched } from "../shown"
+import { isRenderAsked, type NodeRecord } from "../state"
+import { canDraftNewTake, orderTakes, shouldShowTakesRail } from "../takeOrder"
+import { TakeProgress } from "../TakeProgress"
+import { rowsIn, took } from "../text"
+
+type Version = NonNullable<NonNullable<NodeRecord["asset"]>["prefixes"]>[number]
+
+/** A take carried out: it lands as a box of its own, or as `<name.N>` in words. It's picked up from its tile or the big one, and an Edit's from its row, as its big tile is its clips. */
+function taken(
+  store: ReturnType<typeof useCanvasStore>,
+  name: string,
+  asset: NonNullable<NodeRecord["asset"]>,
+  version: Version & { main: NonNullable<Version["main"]> },
+): CarriedFile {
+  const description = store.valueOf(name, "description")
+  return {
+    sha256: version.main.sha256,
+    field: version.main.field,
+    name: `${asset.name}_${version.number}`,
+    description: typeof description === "string" ? description : undefined,
+    from: asset.name,
+    number: version.number,
+    ...(asset.kind === "image" ? { copy: true } : {}),
+  }
+}
+
+/** A take on the row: a video's preview plays while the pointer rests on it; a version of words, its first ones. */
+function TakeThumb({ main, width, onShown }: { main: MainFile; width: number; onShown?: () => void }) {
+  const { on, hover } = usePreview(main.field === "video")
+  if (main.field === "text") return <span className="take-words">{main.text ?? ""}</span>
+  return (
+    <span className="take-thumb" {...hover}>
+      <Thumb sha256={main.sha256} cardWidth={width} onShown={onShown} />
+      {on && <Preview sha256={main.sha256} />}
+    </span>
+  )
+}
+
+/** Focuses the in-frame prompt editor when clicking an already-active draft take slot. */
+function focusPromptEditor(name: string) {
+  const prompt = document.querySelector<HTMLElement>(`.card.here[data-asset="${CSS.escape(name)}"] .in-frame .mention-text`)
+  if (prompt) {
+    prompt.focus()
+    caretToEnd(prompt)
+  }
+}
+
+/** Human-readable compact tool label for a draft take slot in the takes rail. */
+function draftToolLabel(toolId: string | null, tools: Map<string, Tool>): string | undefined {
+  if (!toolId) return undefined
+  if (isAutoTool(toolId)) return AUTO_TOOL_LABEL
+  const found = tools.get(toolId)
+  if (found) return toolName(found)
+  return toolId.split(/[/\\]/).at(-1) || toolId
+}
+
+function truncatePromptPreview(text: string, maxChars = 72): string {
+  const flat = text.replace(/\s+/g, " ").trim()
+  if (!flat) return ""
+  return flat.length <= maxChars ? flat : `${flat.slice(0, maxChars - 1).trimEnd()}…`
+}
+
+/** Truncated prompt summary computed directly from an individual draft take's snapshot. */
+function draftPromptSummary(
+  draft: DraftTake,
+  asset: NonNullable<NodeRecord["asset"]>,
+  tools: Map<string, Tool>,
+): string {
+  const effectiveTool = draft.tool ?? asset.tool ?? undefined
+  const fields = effectiveTool ? fieldsOf({ ...asset, tool: effectiveTool }, tools) : []
+  const primaryField = mainText(fields)
+  const rawMainPrompt =
+    primaryField && typeof draft.fields[primaryField.field] === "string"
+      ? (draft.fields[primaryField.field] as string)
+      : ""
+  const fallbackBeatPrompt = !rawMainPrompt.trim()
+    ? fields
+        .filter((field) => field.type === "group" && field.list)
+        .flatMap((group) => rowsIn(draft.fields[group.field]))
+        .map((row) => {
+          const textKey = Object.keys(row).find((key) => typeof row[key] === "string" && (row[key] as string).trim())
+          return textKey ? String(row[textKey]) : ""
+        })
+        .find(Boolean) ?? ""
+    : ""
+  return truncatePromptPreview(rawMainPrompt || fallbackBeatPrompt, 54)
+}
+
+/** Each take or version beside the box in Focus (`cl-1406`): a `+ New Take` button at the top, followed by
+ *  independent non-rendering draft take slots and then queued/making/rendered takes strictly newest-queued first.
+ *  A click previews or switches to it; a double tap approves an image. A drag up or down scrolls the column; a drag
+ *  any other way carries a rendered take out. */
+export function TakesRail({ view, name, width }: { view: NodeRecord; name: string; width: number }) {
+  const store = useCanvasStore()
+  const tools = useSignal(store.tools)
+  const asset = view.asset!
+  const list = useDragScroll({
+    axis: "y",
+    lift(pressed) {
+      const from = pressed.closest<HTMLElement>(".take[data-take]")
+      const version = from && asset.prefixes?.find((held) => held.number === Number(from.dataset.take))
+      return from && version?.main ? { load: { take: taken(store, name, asset, { ...version, main: version.main }) }, from } : null
+    },
+  })
+  const onWords = view.ui.hereWords && !(asset.timeline && !asset.pinned)
+  const watch = watched(view)
+  // Rendered from its words, what's being made is what's looked at.
+  const shown = onWords || watch ? null : shownOf(view)
+  const viewedFailed = onWords || watch ? null : viewedFailedVersion(view)
+  // Each take on its way by its id, from the click to its version (cl-945); a run no take names, and what's asked with no take named
+  // (what a box reads, before Calcifer lists it), merged with completed versions in strict newest-queued order.
+  const pending = takingOf(view)
+  const making = (asset.making ?? []).filter((run) => !pending.some((take) => take.run === run))
+  const waiting = !pending.length && !making.length && (view.ui.queued || isRenderAsked(view))
+  const minNumber = Math.max(view.ui.maxVersionSeen ?? 0, asset.version ?? 0, asset.approved ?? 0)
+  const { drafts, activeDraftId } = useDraftTakes(name)
+  const items = orderTakes({ waiting, pending, making, versions: asset.prefixes ?? [], minNumber, drafts })
+  const canDraft = canDraftNewTake(asset)
+  if (!shouldShowTakesRail(view, drafts.length)) return null
+  const isImage = asset.kind === "image"
+  const isVideo = asset.kind === "video"
+  const hasMediaRail = isImage || isVideo
+  // Responsive media preview ratio (Owner decision 2026-12-18): CSS `--take-tile-h` and `--take-ratio`
+  // keep video previews compact and scale both image and video tiles smoothly across window sizes.
+  const clampRatio = (ratio: number) =>
+    Math.max(isVideo ? 0.5 : 0.45, Math.min(2.4, Number.isFinite(ratio) && ratio > 0 ? ratio : isVideo ? 16 / 9 : 1.5))
+  const tileOf = (ratio: number): CSSProperties & Record<`--${string}`, string> => ({
+    "--take-ratio": clampRatio(ratio).toFixed(4),
+  })
+  const isPortraitRatio = (ratio: number) => clampRatio(ratio) < 0.85
+  let measured: MainFile | undefined
+  for (const item of items) {
+    if (item.kind === "version" && item.version.main?.width && item.version.main.height) {
+      measured = item.version.main
+      break
+    }
+  }
+  const defaultMediaRatio = isVideo ? 16 / 9 : 1.5
+  const comingRatio = hasMediaRail
+    ? makingShape(view) ?? (measured ? measured.width! / measured.height! : defaultMediaRatio)
+    : undefined
+  const comingTile = comingRatio !== undefined ? tileOf(comingRatio) : undefined
+  const comingPortrait = comingRatio !== undefined && isPortraitRatio(comingRatio)
+  const hasNonDraftTakes = Boolean(items.some((item) => item.kind !== "draft") || asset.sha256 || view.ui.joining)
+  const pick = (number: number) => {
+    store.pickTake(name, number)
+    if (watch) store.clearWatch(name)
+  }
+  const selectDraft = (draftId: string) => {
+    if (Boolean(onWords) && !watch && activeDraftId === draftId) {
+      focusPromptEditor(name)
+      return
+    }
+    store.selectDraftTake(name, draftId)
+  }
+  const rowEntryClass = `${hasMediaRail ? "media-version-entry" : ""} ${isImage ? "image-version-entry" : ""}`.trim()
+  return (
+    <div ref={list} className={`here-side ${isImage ? "image-history" : ""} ${isVideo ? "video-history" : ""} ${hasMediaRail ? "media-history" : ""} canvas-control`}>
+      <div className="takes canvas-control">
+        {canDraft && (
+          <button
+            type="button"
+            className="take-new-btn canvas-control"
+            data-new-take-btn="true"
+            aria-label="New Take"
+            title="Create a new draft take copying the newest take"
+            onClick={() => void store.newDraftTake(name)}
+          >
+            <Icon name="plus" />
+            <span>New Take</span>
+          </button>
+        )}
+        {items.map((item) => {
+          if (item.kind === "draft") {
+            const { draft } = item
+            const isSelected = Boolean(onWords) && !watch && activeDraftId === draft.id
+            const summary = draftPromptSummary(draft, asset, tools)
+            const toolLabel = draftToolLabel(draft.tool ?? asset.tool ?? null, tools)
+            const canDiscard = drafts.length > 1 || hasNonDraftTakes
+            const versionTag = `v${draft.number}`
+            return (
+              <span
+                key={`draft:${draft.id}`}
+                className={`take-at take-draft-entry ${rowEntryClass}`}
+                data-draft-entry={draft.id}
+              >
+                {hasMediaRail && (
+                  <span className={`variant-number draft ${isSelected ? "on" : ""}`} aria-hidden="true">
+                    {versionTag}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  className={`take take-draft ${isSelected ? "on" : ""}`}
+                  data-take-draft="true"
+                  data-draft-id={draft.id}
+                  data-draft-number={draft.number}
+                  data-take-number={draft.number}
+                  aria-label={`${versionTag} Draft`}
+                  aria-pressed={isSelected}
+                  title={[`${versionTag} · Draft`, toolLabel, summary].filter(Boolean).join(" · ")}
+                  onClick={() => selectDraft(draft.id)}
+                >
+                  <span className="take-draft-head">
+                    <span className="take-draft-title">{hasMediaRail ? "Draft" : `${versionTag} · Draft`}</span>
+                    {toolLabel && <span className="take-draft-tool">{toolLabel}</span>}
+                  </span>
+                  {summary ? (
+                    <span className="take-draft-summary">{summary}</span>
+                  ) : (
+                    <span className="take-draft-empty">Empty prompt</span>
+                  )}
+                </button>
+                {canDiscard ? (
+                  <button
+                    type="button"
+                    className="take-off take-draft-close"
+                    data-draft-discard={draft.id}
+                    aria-label={`Discard ${versionTag} Draft`}
+                    title={`Discard ${versionTag} Draft`}
+                    onClick={() => store.discardDraftTake(name, draft.id)}
+                  >
+                    <Icon name="close" />
+                  </button>
+                ) : hasMediaRail ? (
+                  <span className="take-draft-spacer" aria-hidden="true" />
+                ) : null}
+              </span>
+            )
+          }
+          if (item.kind === "waiting") {
+            const takeLabel = item.number !== undefined ? `v${item.number}` : undefined
+            return (
+              <span key="waiting" className={`take-at ${rowEntryClass}`}>
+                {hasMediaRail && <span className="variant-number making" aria-hidden="true">{takeLabel ?? ""}</span>}
+                <button
+                  type="button"
+                  className="take making"
+                  data-take-number={item.number}
+                  data-portrait={comingPortrait ? "true" : undefined}
+                  aria-label={item.number !== undefined ? `${asset.noun} ${item.number}, queued` : "Queued"}
+                  title={takeLabel ? `${takeLabel} · Queued` : "Queued"}
+                  style={comingTile}
+                >
+                  <TakeProgress view={view} />
+                </button>
+                <button type="button" className="take-off" aria-label="Cancel what's queued" title="Cancel what's queued" onClick={() => store.cancelRender(name)}>
+                  <Icon name="close" />
+                </button>
+              </span>
+            )
+          }
+          if (item.kind === "pending") {
+            const { take } = item
+            const takeLabel = item.number !== undefined ? `v${item.number}` : undefined
+            const runTitle = take.run !== undefined ? `Run ${store.runName(take.run)}` : "Queued"
+            return (
+              <span key={`pending:${take.id}`} className={`take-at ${rowEntryClass}`}>
+                {hasMediaRail && <span className="variant-number making" aria-hidden="true">{takeLabel ?? ""}</span>}
+                <button
+                  type="button"
+                  className={`take making ${watch?.id === take.id ? "on" : ""}`}
+                  data-take-id={take.id}
+                  data-take-number={item.number}
+                  data-run={take.run}
+                  data-portrait={comingPortrait ? "true" : undefined}
+                  aria-label={item.number !== undefined ? `${asset.noun} ${item.number}, ${runTitle.toLowerCase()}` : runTitle}
+                  title={takeLabel ? `${takeLabel} · ${runTitle}` : runTitle}
+                  style={comingTile}
+                  onClick={() => store.watchTake(name, take.id)}
+                >
+                  <TakeProgress view={view} run={take.run} />
+                </button>
+                <button type="button" className="take-off" aria-label={take.run !== undefined ? `Cancel run ${store.runName(take.run)}` : "Cancel what's queued"} title={take.run !== undefined ? `Cancel run ${store.runName(take.run)}` : "Cancel this take"} onClick={() => store.cancelTake(name, take)}>
+                  <Icon name="close" />
+                </button>
+              </span>
+            )
+          }
+          if (item.kind === "making") {
+            const { run } = item
+            const takeLabel = item.number !== undefined ? `v${item.number}` : undefined
+            const runTitle = `Run ${store.runName(run)}`
+            return (
+              <span key={`making:${run}`} className={`take-at ${rowEntryClass}`}>
+                {hasMediaRail && <span className="variant-number making" aria-hidden="true">{takeLabel ?? ""}</span>}
+                <button
+                  type="button"
+                  className="take making"
+                  data-take-number={item.number}
+                  data-run={run}
+                  data-portrait={comingPortrait ? "true" : undefined}
+                  aria-label={item.number !== undefined ? `${asset.noun} ${item.number}, ${runTitle.toLowerCase()}` : runTitle}
+                  title={takeLabel ? `${takeLabel} · ${runTitle}` : runTitle}
+                  style={comingTile}
+                >
+                  <TakeProgress view={view} run={run} />
+                </button>
+                <button type="button" className="take-off" aria-label={`Cancel run ${store.runName(run)}`} title={`Cancel run ${store.runName(run)}`} onClick={() => store.cancelTake(name, { id: "", run })}>
+                  <Icon name="close" />
+                </button>
+              </span>
+            )
+          }
+          const { version } = item
+          if (version.failure) {
+            const isFailedSelected = viewedFailed?.number === version.number
+            const summary = shortFailureSummary(asset.name, version.failure)
+            return (
+              <span key={`version:${version.number}`} className={`take-at ${rowEntryClass}`}>
+                {hasMediaRail && <span className="variant-number failed" aria-hidden="true">v{version.number}</span>}
+                <button
+                  type="button"
+                  className={`take failed ${isFailedSelected ? "on" : ""}`}
+                  aria-label={`${asset.noun} ${version.number} failed: ${summary}`}
+                  aria-pressed={isFailedSelected}
+                  title={[`${asset.noun} ${version.number}`, "failed", summary, version.run != null ? `Run ${store.runName(version.run)}` : ""].filter(Boolean).join(" · ")}
+                  data-take={version.number}
+                  data-take-id={version.id || undefined}
+                  data-failed="true"
+                  style={hasMediaRail ? (comingTile ?? tileOf(defaultMediaRatio)) : undefined}
+                  onClick={() => pick(version.number)}
+                >
+                  <span className="take-failed-body">
+                    <span className="take-failed-head">
+                      <Icon name="warning" />
+                      <span>Failed</span>
+                      {!hasMediaRail && <span className="take-failed-version">v{version.number}</span>}
+                    </span>
+                    <span className="take-failed-summary">{summary}</span>
+                  </span>
+                </button>
+                <button type="button" className="take-off" aria-label={`Discard ${asset.noun} ${version.number}`} title={`Discard ${asset.noun} ${version.number}`} onClick={() => store.discardTake(name, version.number)}>
+                  <Icon name="trash" />
+                </button>
+              </span>
+            )
+          }
+          const versionRatio = version.main?.width && version.main.height ? version.main.width / version.main.height : defaultMediaRatio
+          return (
+            <span key={`version:${version.number}`} className={`take-at ${rowEntryClass}`}>
+              {hasMediaRail && <span className="variant-number" aria-hidden="true">v{version.number}</span>}
+              <button
+                type="button"
+                className={`take ${shown?.number === version.number ? "on" : ""} ${asset.pinned && version.number === asset.approved ? "approved" : ""} ${view.ui.slid === version.number ? "fresh" : ""}`}
+                aria-label={`${asset.noun} ${version.number}`}
+                aria-pressed={shown?.number === version.number}
+                aria-current={asset.pinned && version.number === asset.approved ? "true" : undefined}
+                title={[`${asset.noun} ${version.number}`, version.execution_ms ? took(version.execution_ms) : "", version.pickup ? `picked up from ${version.pickup.take.slice(1, -1)} at frame ${version.pickup.out_frame}` : "", version.number === asset.approved ? "approved" : "", asset.unseen?.includes(version.number) ? "not looked at yet" : ""].filter(Boolean).join(", ")}
+                data-take={version.number}
+                data-take-id={version.id || undefined}
+                data-portrait={hasMediaRail && isPortraitRatio(versionRatio) ? "true" : undefined}
+                style={hasMediaRail ? tileOf(versionRatio) : undefined}
+                onClick={() => pick(version.number)}
+                onDoubleClick={() => store.toggleApproved(name, version.number)}
+                onContextMenu={(event) => {
+                  if (!version.main || !downloadable(version.main)) return
+                  event.preventDefault()
+                  event.stopPropagation()
+                  store.menu.set({ name, x: event.clientX, y: event.clientY, number: version.number })
+                }}
+              >
+                {version.main && !version.main.absent ? (
+                  <TakeThumb main={version.main} width={width} />
+                ) : null}
+                {asset.unseen?.includes(version.number) && <span className="take-unseen" role="img" aria-label="Not looked at yet" />}
+              </button>
+              <button type="button" className="take-off" aria-label={`Discard ${asset.noun} ${version.number}`} title={`Discard ${asset.noun} ${version.number}`} onClick={() => store.discardTake(name, version.number)}>
+                <Icon name="trash" />
+              </button>
+            </span>
+          )
+        })}
+        {Array.from({ length: view.ui.joining ?? 0 }, (_, i) => (
+          <span key={i} className="take making">
+            …
+          </span>
+        ))}
+      </div>
+    </div>
+  )
+}
