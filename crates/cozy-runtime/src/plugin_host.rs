@@ -28,10 +28,11 @@ use strassen::{
     inspect_header_with_architecture,
 };
 use strassen_model::{
-    EmittedImage, EmittedSidecar, EmittedVideo, EntrypointPackage, EntrypointPrepareHints,
-    HostAuthorSession, ModelError, PrepareMeta as PluginPrepareMeta, RunCtx as PluginRunCtx,
-    RunProgressSink, SupportedPolicies, TextEncoderService, UlyssesContext, VramReliever,
-    detect_component_quant_lane, validate_author_request_policy, validate_quant_policy,
+    EmittedImage, EmittedSidecar, EmittedVideo, EntrypointPrepareHints, HostAuthorSession,
+    ModelError, PrepareMeta as PluginPrepareMeta, PreparedBoundaryState, RegisteredPackage,
+    RunCtx as PluginRunCtx, RunProgressSink, SupportedPolicies, TextEncoderService,
+    UlyssesContext, VramReliever, detect_component_quant_lane, validate_author_request_policy,
+    validate_quant_policy,
 };
 use tensorfs::format::{Component, Header};
 use thiserror::Error;
@@ -95,7 +96,7 @@ fn normalize_lookup_key(raw: &str) -> String {
 /// (`Owner decision 2026-12-22`, `cr-444` Spec #1).
 #[derive(Default)]
 pub struct PluginRegistry {
-    by_canonical_id: BTreeMap<&'static str, Arc<EntrypointPackage>>,
+    by_canonical_id: BTreeMap<&'static str, Arc<RegisteredPackage>>,
     lookup: BTreeMap<String, &'static str>,
     operations: Arc<strassen::author::OperationRegistry>,
 }
@@ -133,20 +134,21 @@ impl PluginRegistry {
         reg
     }
 
-    /// Register a declarative [`EntrypointPackage`], automatically registering every one of its
-    /// `#[entrypoint]` operations into [`Self::operations`].
+    /// Register a declarative typed (`TypedEntrypointPackage`) or legacy raw (`EntrypointPackage`)
+    /// package, automatically registering every one of its `#[entrypoint]` operations into
+    /// [`Self::operations`].
     pub fn register_package(
         &mut self,
-        package: EntrypointPackage,
+        package: impl Into<RegisteredPackage>,
     ) -> std::result::Result<(), PluginHostError> {
-        self.register_arc(Arc::new(package))
+        self.register_arc(Arc::new(package.into()))
     }
 
-    /// Register an [`Arc<EntrypointPackage>`], refusing duplicate canonical IDs or alias
+    /// Register an [`Arc<RegisteredPackage>`], refusing duplicate canonical IDs or alias
     /// collisions loudly.
     pub fn register_arc(
         &mut self,
-        package: Arc<EntrypointPackage>,
+        package: Arc<RegisteredPackage>,
     ) -> std::result::Result<(), PluginHostError> {
         let spec = package.spec();
         if self.by_canonical_id.contains_key(spec.id) {
@@ -170,7 +172,7 @@ impl PluginRegistry {
             }
         };
         push_spec_keys(spec);
-        for &comp in package.companion_specs {
+        for &comp in package.companion_specs() {
             push_spec_keys(comp);
         }
         keys.sort();
@@ -187,14 +189,14 @@ impl PluginRegistry {
         }
 
         // Pre-validate every #[entrypoint] registration before mutating lookup tables.
-        for &entry in package.entrypoints {
+        for &entry in package.entrypoints() {
             if self.operations.get(entry.package, entry.name).is_some() {
                 return Err(PluginHostError::DuplicatePlugin {
                     id: format!("{}.{}", entry.package, entry.name),
                 });
             }
         }
-        for &entry in package.entrypoints {
+        for &entry in package.entrypoints() {
             Arc::make_mut(&mut self.operations)
                 .register(entry)
                 .map_err(|e| PluginHostError::Model(ModelError::Execution(e.to_string())))?;
@@ -202,7 +204,7 @@ impl PluginRegistry {
         if let Err(err) = crate::describe::verify_spec_matches_operations(spec, &self.operations) {
             return Err(PluginHostError::Model(ModelError::Execution(err)));
         }
-        for &comp in package.companion_specs {
+        for &comp in package.companion_specs() {
             if let Err(err) =
                 crate::describe::verify_spec_matches_operations(comp, &self.operations)
             {
@@ -218,7 +220,7 @@ impl PluginRegistry {
 
     /// Resolve a registered package by canonical `id`, `family` slug, short name (without `_/`),
     /// or alias.
-    pub fn resolve(&self, id_or_alias: &str) -> Option<&Arc<EntrypointPackage>> {
+    pub fn resolve(&self, id_or_alias: &str) -> Option<&Arc<RegisteredPackage>> {
         let q = id_or_alias.trim();
         if q.is_empty() {
             return None;
@@ -269,7 +271,7 @@ impl PluginRegistry {
             .by_canonical_id
             .values()
             .flat_map(|p| {
-                std::iter::once(p.spec()).chain(p.companion_specs.iter().copied())
+                std::iter::once(p.spec()).chain(p.companion_specs().iter().copied())
             })
             .collect();
         out.sort_by_key(|spec| spec.id);
@@ -324,7 +326,7 @@ impl PluginRegistry {
             return Ok(());
         };
         let primary_spec = pkg.spec();
-        let companion_specs = pkg.companion_specs;
+        let companion_specs = pkg.companion_specs();
         let preferred_spec = doc_pkg
             .or(Some(id_or_alias))
             .and_then(|q| {
@@ -1193,7 +1195,12 @@ pub fn staged_inputs_from_invoke(
 pub struct PreparedPluginCall {
     pub plugin_id: &'static str,
     pub entrypoint: String,
+    /// Retained ONLY for legacy raw-JSON packages (`minimax-h3` until Track C); `Value::Null`
+    /// for typed `cr-455` packages whose decoded `ModelInputs` lives in `boundary_state`.
     pub raw_payload: Value,
+    /// Live decoded typed input carried from `PrepareRequest` -> `Invoke` so staged resolution
+    /// mutates `ModelInputs` in-place with ZERO JSON re-parsing (`cr-455`).
+    pub boundary_state: Option<PreparedBoundaryState>,
     pub prepare_meta: PluginPrepareMeta,
     pub hints: EntrypointPrepareHints,
     pub profile: InferenceProfile,
@@ -1253,9 +1260,8 @@ impl PluginHost {
         &mut self.registry
     }
 
-    /// Resolve a registered [`EntrypointPackage`] by canonical ID, family slug, short name, or
-    /// alias.
-    pub fn resolve(&self, id_or_family: &str) -> Option<Arc<EntrypointPackage>> {
+    /// Resolve a registered package by canonical ID, family slug, short name, or alias.
+    pub fn resolve(&self, id_or_family: &str) -> Option<Arc<RegisteredPackage>> {
         self.registry.resolve(id_or_family).cloned()
     }
 
@@ -1306,7 +1312,7 @@ impl PluginHost {
             .wire_fields_for_entrypoint(ep_lookup)
             .or_else(|| spec.entrypoint(ep_lookup).map(|ep| ep.fields))
             .or_else(|| {
-                pkg.companion_specs
+                pkg.companion_specs()
                     .iter()
                     .find_map(|cs| cs.entrypoint(ep_lookup).map(|ep| ep.fields))
             })
@@ -1340,12 +1346,17 @@ impl PluginHost {
             single_image_output: matches!(meta.output_schema, Some(OutputSchema::Single(_))),
             encode_only: meta.encode_only,
         };
-        let mut hints = pkg
-            .prepare_invocation(effective_entrypoint, sanitized.clone(), &prepare_meta, None)
+        let (boundary_state, mut hints) = pkg
+            .begin_prepare(effective_entrypoint, sanitized.clone(), &prepare_meta)
             .map_err(|e| e.to_string())?;
+        let raw_payload = if boundary_state.is_some() {
+            Value::Null
+        } else {
+            sanitized
+        };
         let (profile, attention_backend) =
             crate::parse_inference_profile_and_attention_with_default(obj, hints.default_profile)?;
-        if pkg.workload == Some(ModelWorkload::ImageDit) {
+        if pkg.workload() == Some(ModelWorkload::ImageDit) {
             strassen_model::diffusion::validate_dit_pin(spec.title, profile, attention_backend)
                 .map_err(|e| e.to_string())?;
         }
@@ -1360,7 +1371,8 @@ impl PluginHost {
         Ok(PreparedPluginCall {
             plugin_id: spec.id,
             entrypoint: effective_entrypoint.to_owned(),
-            raw_payload: sanitized,
+            raw_payload,
+            boundary_state,
             prepare_meta,
             hints,
             profile,
@@ -1372,8 +1384,9 @@ impl PluginHost {
     }
 
     /// Resolve staged media ONCE after `Invoke.inputs` arrive so BOTH VRAM admission
-    /// (`call.geometry`) AND `#[entrypoint]` execution (`call.hints.resolved_slot_configs`,
-    /// `call.hints.staged_media`) read the exact same immutable resolved geometry!
+    /// (`call.geometry`) AND `#[entrypoint]` execution (`call.hints.prepared_resources`,
+    /// `call.hints.staged_media`) read the exact same immutable resolved geometry with ZERO JSON
+    /// re-parsing for typed packages (`cr-455`)!
     pub fn resolve_prepared_inputs(
         &self,
         id_or_family: &str,
@@ -1386,12 +1399,16 @@ impl PluginHost {
             )));
         };
         let staged = staged_inputs_from_invoke(invoke_inputs);
-        let resolved_hints = match pkg.prepare_invocation(
-            &call.entrypoint,
-            call.raw_payload.clone(),
-            &call.prepare_meta,
-            Some(&staged),
-        ) {
+        let res = match call.boundary_state.as_mut() {
+            Some(state) => pkg.resolve_staged_prepare(state, &staged),
+            None => pkg.prepare_invocation(
+                &call.entrypoint,
+                call.raw_payload.clone(),
+                &call.prepare_meta,
+                Some(&staged),
+            ),
+        };
+        let resolved_hints = match res {
             Ok(h) => h,
             Err(ModelError::Schema(SchemaError::UnresolvedStagedMedia { field, id, .. })) => {
                 return Err(ResolvePreparedError::NotStaged(StagedInputError::new(
@@ -1585,7 +1602,7 @@ impl PluginHost {
                 }
             };
         let plugin_companions: Vec<(&str, &str, Arc<tensorfs::store::Checkpoint>, bool)> = pkg
-            .companion_slots
+            .companion_slots()
             .iter()
             .filter_map(|comp_spec| {
                 if comp_spec
@@ -1785,7 +1802,7 @@ impl PluginHost {
                 })
                 .unwrap_or(QuantLane::Bf16);
             let supported_policies = SupportedPolicies::for_native_checkpoint_lane(
-                pkg.workload.unwrap_or(ModelWorkload::ImageDit),
+                pkg.workload().unwrap_or(ModelWorkload::ImageDit),
                 primary_lane,
             );
             if !mount_plan.concurrent_llm_worker {
@@ -2102,7 +2119,7 @@ impl PluginHost {
                 Arc::new(active_lora_slot_names),
             );
 
-            if let Some(resolve_custom) = pkg.resolve_request_adapters {
+            if let Some(resolve_custom) = pkg.resolve_request_adapters() {
                 let t_swap = Instant::now();
                 if let Some(resolved) = resolve_custom(
                     &call.hints,
@@ -2634,10 +2651,10 @@ fn convert_bound_references(
 #[cfg(test)]
 mod tests {
     use cozy_plugin_spec::{ModelSpec, OutputKind, PromptingSpec, RuntimeKind, entrypoint_spec};
+    use cozy_plugin_spec::ModelInputs as _;
     use serde_json::json;
     use strassen::prelude::{HostImage, Image, ImageEncode, ModelInputs, Request, entrypoint};
-    use cozy_plugin_spec::ModelInputs as _;
-    use strassen_model::{EntrypointPrepareHints, LocalRunHarness};
+    use strassen_model::{EntrypointPrepareHints, LocalRunHarness, TypedEntrypointPackage};
 
     use super::*;
 
@@ -2691,28 +2708,16 @@ mod tests {
         retired_fields: &[],
     };
 
-    fn synthetic_package() -> EntrypointPackage {
-        EntrypointPackage {
-            spec: &TEST_SPEC,
-            companion_specs: &[],
-            companion_slots: &[],
-            entrypoints: &[&GENERATE_REGISTRATION],
-            workload: None,
-            resolve_alias: None,
-            wire_fields: None,
-            prepare: |ep, payload, _meta, _staged| {
-                let canonical = if ep.is_empty() { "generate" } else { ep };
-                let parsed = SyntheticInputs::from_wire_value(payload.clone())?;
-                let mut hints = EntrypointPrepareHints::new(canonical, payload);
-                hints.steps_hint = parsed.steps as usize;
-                hints.output_meta.prompt = parsed.prompt;
+    fn synthetic_package() -> TypedEntrypointPackage {
+        TypedEntrypointPackage::new(&TEST_SPEC).with_entrypoint(
+            &GENERATE_REGISTRATION,
+            |input: &SyntheticInputs, ctx| {
+                let mut hints = EntrypointPrepareHints::typed(ctx.entrypoint);
+                hints.steps_hint = input.steps as usize;
+                hints.output_meta.prompt = input.prompt.clone();
                 Ok(hints)
             },
-            mount_plan: None,
-            validate_before_load: None,
-            is_excluded_adapter_slot: None,
-            resolve_request_adapters: None,
-        }
+        )
     }
 
     #[test]

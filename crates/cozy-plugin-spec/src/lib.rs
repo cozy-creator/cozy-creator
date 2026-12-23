@@ -44,5 +44,5 @@ pub use crate::traits::{
 };
 pub use crate::types::{
     AspectRatio, CanvasInput, ImageFormat, MediaKind, PromptInput, PromptReference,
-    ResolvedStagedMedia, StagedInputs, StagedMedia,
+    ResolvedStagedMedia, StagedInputs, StagedMedia, with_deferred_unstageable_media,
 };

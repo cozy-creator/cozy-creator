@@ -160,6 +160,7 @@ pub(crate) fn fit_resize_rgb8_lanczos(
 pub(crate) fn stage_entrypoint_media_into_store(
     artifacts: &Arc<Mutex<ArtifactStore>>,
     images: &[StagedMediaRegistration],
+    image_digests: &BTreeMap<String, String>,
     image_max_edge: Option<u32>,
     videos: &[StagedVideoRegistration],
     default_vision_fps: f64,
@@ -169,7 +170,12 @@ pub(crate) fn stage_entrypoint_media_into_store(
         if !staged.media_type.is_empty() && !staged.media_type.starts_with("image/") {
             continue;
         }
-        let (host_img, raw_bytes) = if let Some(lim) = image_max_edge {
+        let lookup_digest = || {
+            image_digests
+                .get(&staged.artifact_id)
+                .and_then(|s| crate::media::parse_sha256_bytes(s))
+        };
+        let (host_img, precomputed_digest) = if let Some(lim) = image_max_edge {
             let (width, height, rgb) = decode_image_file_rgb(&staged.path).map_err(|e| {
                 ModelError::Execution(format!(
                     "decode staged image `{}` ({}): {e}",
@@ -177,16 +183,15 @@ pub(crate) fn stage_entrypoint_media_into_store(
                     staged.path.display()
                 ))
             })?;
-            let (width, height, rgb, raw_bytes) = if width.max(height) > lim {
+            let (width, height, rgb, digest) = if width.max(height) > lim {
                 let (dw, dh, resized) = fit_resize_rgb8_lanczos(rgb, width, height, lim)?;
-                (dw, dh, resized, Vec::new())
+                (dw, dh, resized, None)
             } else {
-                let raw = std::fs::read(&staged.path).unwrap_or_default();
-                (width, height, rgb, raw)
+                (width, height, rgb, lookup_digest())
             };
             (
                 HostImage::from_rgb8(width, height, rgb).map_err(map_author_error)?,
-                raw_bytes,
+                digest,
             )
         } else {
             let (width, height, rgba) = decode_image_file_rgba(&staged.path).map_err(|e| {
@@ -196,20 +201,19 @@ pub(crate) fn stage_entrypoint_media_into_store(
                     staged.path.display()
                 ))
             })?;
-            let raw = std::fs::read(&staged.path).unwrap_or_default();
             (
                 HostImage::from_rgba8(width, height, rgba).map_err(map_author_error)?,
-                raw,
+                lookup_digest(),
             )
         };
         artifacts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .register_staged_image_with_id(
+            .register_staged_image_with_digest(
                 &staged.artifact_id,
                 &staged.media_type,
                 host_img,
-                raw_bytes,
+                precomputed_digest,
             )
             .map_err(map_author_error)?;
     }
@@ -2202,6 +2206,7 @@ impl HostAuthorSession {
         stage_entrypoint_media_into_store(
             &self.artifacts,
             &hints.staged_media,
+            &hints.staged_media_digests,
             hints.staged_image_max_edge,
             &hints.staged_videos,
             default_vision_fps,
@@ -2247,7 +2252,13 @@ impl HostAuthorSession {
         }
 
         // 3. Dispatch registered #[entrypoint] through OperationRegistry with per-request configs,
-        //    host resources, and high-water peak VRAM tracking.
+        //    typed prepared resources (`req.prepared::<T>()`), host resources, and zero-reparse
+        //    typed input dispatch (`cr-455`) when `hints.decoded_input` is populated.
+        let mut merged_resources = hints.prepared_resources.clone();
+        for (k, v) in extra_resources {
+            merged_resources.insert(k.clone(), Arc::clone(v));
+        }
+        let decoded_input = hints.take_decoded_input();
         let token = self
             .session
             .lock()
@@ -2258,7 +2269,7 @@ impl HostAuthorSession {
             hints.steps_hint.max(1),
             dense_attention,
             &hints.resolved_slot_configs,
-            extra_resources,
+            &merged_resources,
             &(
                 registry,
                 token,
@@ -2267,8 +2278,9 @@ impl HostAuthorSession {
                 expected_schema_hash,
                 &hints.payload,
             ),
-            |req, (reg, tok, pkg, op, hash, body)| {
-                reg.dispatch(tok, pkg, op, *hash, req, (*body).clone())
+            move |req, (reg, tok, pkg, op, hash, body)| match decoded_input {
+                Some(decoded) => reg.dispatch_decoded(tok, pkg, op, *hash, req, decoded),
+                None => reg.dispatch(tok, pkg, op, *hash, req, (*body).clone()),
             },
         )?;
 

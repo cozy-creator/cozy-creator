@@ -1292,6 +1292,213 @@ impl RunCtx<'_> {
     }
 }
 
+// ============================================================================
+// Shared `#[entrypoint]` Diffusion Plumbing (`GEMINI-NEXT-11` §6 / `cr-455`)
+// ============================================================================
+
+/// Pack RGB8 (`src_channels = 3`) or RGBA8 (`src_channels = 4`) pixel bytes into a
+/// `[1, dst_channels, H, W]` BF16 NCHW [`strassen::prelude::HostTensor`] normalized to `[-1, 1]`.
+pub fn bytes_to_vae_bf16_nchw(
+    pixels: &[u8],
+    src_channels: usize,
+    dst_channels: usize,
+    w: u32,
+    h: u32,
+    op: &str,
+) -> strassen::prelude::Result<strassen::prelude::HostTensor> {
+    let bytes = rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1(pixels, src_channels, dst_channels, w, h)
+        .map_err(|e| strassen::prelude::AuthorError::InvalidOp {
+            op: op.to_owned(),
+            detail: e.to_string(),
+        })?;
+    strassen::prelude::HostTensor::from_raw(
+        strassen::prelude::TensorDesc::new(
+            vec![1, dst_channels, h as usize, w as usize],
+            DType::Bf16,
+            strassen::Layout::Nchw,
+        ),
+        bytes,
+    )
+}
+
+/// Cover-crop resize RGB8 pixels to `(dst_w, dst_h)`, cloning unchanged if dimensions already match.
+pub fn resize_rgb8_to_canvas(
+    rgb: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    rounding: RoundingMode,
+    op: &str,
+) -> strassen::prelude::Result<Vec<u8>> {
+    if src_w == dst_w && src_h == dst_h {
+        return Ok(rgb.to_vec());
+    }
+    resize_cover_crop_rgb8(
+        rgb,
+        src_w as usize,
+        src_h as usize,
+        dst_w as usize,
+        dst_h as usize,
+        rounding,
+    )
+    .map_err(|e| strassen::prelude::AuthorError::InvalidOp {
+        op: op.to_owned(),
+        detail: e.to_string(),
+    })
+}
+
+/// Cover-crop resize an RGBA8 reference into `(resized_rgba8, resized_white_composited_rgb8)`
+/// for dual VAE + VLM reference conditioning.
+pub fn resize_rgba8_and_white_rgb8(
+    rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    rounding: RoundingMode,
+    op: &str,
+) -> strassen::prelude::Result<(Vec<u8>, Vec<u8>)> {
+    let rgb_over_white = composite_rgba8_over_white(rgba);
+    if src_w == dst_w && src_h == dst_h {
+        return Ok((rgba.to_vec(), rgb_over_white));
+    }
+    let r_rgba = resize_cover_crop_rgba8(
+        rgba,
+        src_w as usize,
+        src_h as usize,
+        dst_w as usize,
+        dst_h as usize,
+        rounding,
+    )
+    .map_err(|e| strassen::prelude::AuthorError::InvalidOp {
+        op: format!("{op}::resize_rgba"),
+        detail: e.to_string(),
+    })?;
+    let r_rgb = resize_cover_crop_rgb8(
+        &rgb_over_white,
+        src_w as usize,
+        src_h as usize,
+        dst_w as usize,
+        dst_h as usize,
+        rounding,
+    )
+    .map_err(|e| strassen::prelude::AuthorError::InvalidOp {
+        op: format!("{op}::resize_rgb"),
+        detail: e.to_string(),
+    })?;
+    Ok((r_rgba, r_rgb))
+}
+
+/// Emit `STAGE_ENCODING_PROMPT` when `te_slot` has a mounted native tokenizer, else
+/// `STAGE_LOADING_TEXT_ENCODER`, and return whether the native TE is active.
+pub fn enter_text_encode_stage(req: &mut strassen::prelude::Request<'_>, te_slot: &str) -> bool {
+    let has_native_te = req.tokenizer(te_slot).is_ok();
+    req.stage(if has_native_te {
+        STAGE_ENCODING_PROMPT
+    } else {
+        STAGE_LOADING_TEXT_ENCODER
+    });
+    has_native_te
+}
+
+/// Validate a text-encoder hidden tensor has shape `[S, expected_dim]` or `[1, S, expected_dim]`
+/// with `S > 0` (and `S <= max_tokens` if set), returning `S`.
+pub fn validate_text_hidden_seq(
+    hidden: &strassen::prelude::Tensor<'_>,
+    expected_dim: usize,
+    max_tokens: Option<usize>,
+    op: &str,
+) -> strassen::prelude::Result<usize> {
+    match hidden.shape() {
+        &[s, d] | &[1, s, d]
+            if d == expected_dim && s > 0 && max_tokens.is_none_or(|m| s <= m) =>
+        {
+            Ok(s)
+        }
+        other => Err(strassen::prelude::AuthorError::InvalidShape {
+            op: op.to_owned(),
+            detail: format!("expected [S>0, {expected_dim}] or [1, S>0, {expected_dim}], got {other:?}"),
+        }),
+    }
+}
+
+/// Upload an [`strassen::prelude::NdRopeTables`] `(cos, sin)` pair onto device in `dtype`.
+pub async fn import_rope_pair<'r>(
+    req: &mut strassen::prelude::Request<'r>,
+    rope: &strassen::prelude::NdRopeTables,
+    dtype: DType,
+) -> strassen::prelude::Result<(strassen::prelude::Tensor<'r>, strassen::prelude::Tensor<'r>)> {
+    let cos = req.import(rope.cos_host_tensor(dtype)?).await?;
+    let sin = req.import(rope.sin_host_tensor(dtype)?).await?;
+    Ok((cos, sin))
+}
+
+/// Concatenate 0, 1, or N optional reference latent tensors along `axis` on device.
+pub async fn concat_optional_tensors<'r>(
+    req: &mut strassen::prelude::Request<'r>,
+    mut tensors: Vec<strassen::prelude::Tensor<'r>>,
+    axis: usize,
+) -> strassen::prelude::Result<Option<strassen::prelude::Tensor<'r>>> {
+    match tensors.len() {
+        0 => Ok(None),
+        1 => Ok(tensors.pop()),
+        _ => Ok(Some(req.compute(&tensors, |ops, ts| ops.concat(&ts, axis)).await?)),
+    }
+}
+
+/// Convert a decoded `[1, out_channels, H, W]` BF16/F32 [`strassen::prelude::HostTensor`] in
+/// `[-1, 1]` into packed RGBA8 bytes.
+pub fn decoded_host_tensor_to_rgba8(
+    host: &strassen::prelude::HostTensor,
+    out_channels: usize,
+    width: u32,
+    height: u32,
+    op: &str,
+) -> strassen::prelude::Result<Vec<u8>> {
+    let res = if host.desc().dtype == DType::Bf16 {
+        planar_bf16_neg1_pos1_to_rgba8(host.bytes(), out_channels, width, height)
+    } else {
+        let f32s = host.to_f32()?;
+        planar_f32_neg1_pos1_to_rgba8(&f32s, out_channels, width, height)
+    };
+    res.map_err(|e| strassen::prelude::AuthorError::InvalidOp {
+        op: op.to_owned(),
+        detail: e.to_string(),
+    })
+}
+
+/// Optionally crop RGBA8 pixels to `(left, top, crop_w, crop_h)` and encode as WebP / RGBA WebP.
+pub async fn finish_rgba8_webp_output(
+    req: &mut strassen::prelude::Request<'_>,
+    rgba_full: Vec<u8>,
+    width: u32,
+    height: u32,
+    crop_box: Option<(u32, u32, u32, u32)>,
+    transparent: bool,
+) -> strassen::prelude::Result<strassen::prelude::Image> {
+    let (rgba, out_w, out_h) = match crop_box {
+        Some((l, t, cw, ch)) if cw > 0 && ch > 0 && l + cw <= width && t + ch <= height => {
+            let (sw, lu, tu, cwu, chu) =
+                (width as usize, l as usize, t as usize, cw as usize, ch as usize);
+            let mut out = Vec::with_capacity(cwu * chu * 4);
+            for y in tu..(tu + chu) {
+                let start = (y * sw + lu) * 4;
+                out.extend_from_slice(&rgba_full[start..start + cwu * 4]);
+            }
+            (out, cw, ch)
+        }
+        _ => (rgba_full, width, height),
+    };
+    let enc = if transparent {
+        strassen::prelude::ImageEncode::rgba_webp()
+    } else {
+        strassen::prelude::ImageEncode::webp()
+    };
+    let host_image = strassen::prelude::HostImage::from_rgba8(out_w, out_h, rgba)?;
+    req.image_from_host(host_image, &enc).await
+}
+
 // ---- Targeted Unit Tests (Owner Rule #2: Sensitive Contracts Only) ----
 
 #[cfg(test)]

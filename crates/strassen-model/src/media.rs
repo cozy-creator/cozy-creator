@@ -123,6 +123,20 @@ pub fn staged_media_digest(media: &StagedMedia) -> String {
         .unwrap_or_default()
 }
 
+/// Decode a `"sha256:<64 hex>"` or bare 64-character hex string into raw 32-byte SHA-256 digest bytes.
+pub fn parse_sha256_bytes(raw: &str) -> Option<[u8; 32]> {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix("sha256:").unwrap_or(trimmed);
+    if hex.len() != 64 || !hex.is_ascii() {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
 pub fn decode_staged_image_rgb(media: &StagedMedia) -> Result<(u32, u32, Vec<u8>, String)> {
     let path = staged_image_path(media)?;
     let (w, h, rgb) = decode_image_file_rgb(path)?;

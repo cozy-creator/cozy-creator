@@ -8,12 +8,13 @@
 
 #![forbid(unsafe_code)]
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
 
-use cozy_plugin_spec::{MediaKind, ModelInputs};
+use cozy_plugin_spec::{MediaKind, ModelInputs, SchemaError, StagedInputs};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -347,17 +348,36 @@ pub type EntrypointInvokeFn =
         Value,
     ) -> Pin<Box<dyn Future<Output = AuthorResult<Value>> + 'a>>;
 
+/// Decode a normalized wire JSON payload ONCE into a boxed concrete `#input_ty` (`cr-455`).
+pub type EntrypointDecodeFn =
+    fn(Value) -> std::result::Result<Box<dyn Any + Send + Sync>, SchemaError>;
+
+/// Resolve all `StagedMedia` / `PromptInput` references in a decoded `#input_ty` in-place (`cr-455`).
+pub type EntrypointResolveStagedFn =
+    fn(&mut (dyn Any + Send + Sync), &StagedInputs) -> std::result::Result<(), SchemaError>;
+
+/// Sealed invoke taking an ALREADY-DECODED boxed `#input_ty` — ZERO JSON re-parsing (`cr-455`).
+pub type EntrypointInvokeTypedFn =
+    for<'t, 'a, 'r> fn(
+        &'t DispatchToken,
+        &'a mut Request<'r>,
+        Box<dyn Any + Send + Sync>,
+    ) -> Pin<Box<dyn Future<Output = AuthorResult<Value>> + 'a>>;
+
 /// Pure pre-load needs evaluation function pointer emitted when `#[entrypoint(needs = f)]` is set.
 pub type EntrypointNeedsFn = fn(Value) -> AuthorResult<Needs>;
 
 /// Single static registration record emitted by `#[entrypoint]` feeding BOTH `describe()` AND
-/// runtime `dispatch()` (`cr-444` Spec #1).
+/// runtime `dispatch()` (`cr-444` Spec #1, `cr-455` typed boundary).
 pub struct OperationRegistration {
     pub package: &'static str,
     pub name: &'static str,
     pub schema_hash_fn: fn() -> u64,
     pub descriptor: fn() -> OperationDescriptor,
     pub invoke: EntrypointInvokeFn,
+    pub decode_input: EntrypointDecodeFn,
+    pub resolve_staged: EntrypointResolveStagedFn,
+    pub invoke_typed: EntrypointInvokeTypedFn,
     pub needs: Option<EntrypointNeedsFn>,
     pub ranks: &'static [usize],
     pub enhance: Option<OperationId>,
@@ -610,6 +630,47 @@ impl OperationRegistry {
             });
         }
         (reg.invoke)(token, req, payload)
+    }
+
+    /// Host-only sealed dispatch passing an ALREADY-DECODED, staged-resolved boxed `#input_ty`
+    /// straight into `#[entrypoint]` with ZERO JSON re-parsing (`cr-455`).
+    #[doc(hidden)]
+    pub fn dispatch_decoded<'a, 'r>(
+        &self,
+        token: &DispatchToken,
+        package: &str,
+        name: &str,
+        expected_schema_hash: Option<u64>,
+        req: &'a mut Request<'r>,
+        decoded: Box<dyn Any + Send + Sync>,
+    ) -> Pin<Box<dyn Future<Output = AuthorResult<Value>> + 'a>> {
+        let reg = match self.get(package, name) {
+            Some(r) => r,
+            None => {
+                let msg = format!("unregistered operation '{package}.{name}'");
+                return Box::pin(async move {
+                    Err(AuthorError::InvalidOp {
+                        op: "OperationRegistry::dispatch_decoded".into(),
+                        detail: msg,
+                    })
+                });
+            }
+        };
+        let actual = reg.schema_hash();
+        if let Some(expected) = expected_schema_hash
+            && expected != 0
+            && actual != expected
+        {
+            let op_label = format!("{package}.{name}");
+            return Box::pin(async move {
+                Err(AuthorError::SchemaMismatch {
+                    op: op_label,
+                    expected,
+                    actual,
+                })
+            });
+        }
+        (reg.invoke_typed)(token, req, decoded)
     }
 
     /// Host-only sealed typed dispatch through this registry validating `op.schema_hash()`
@@ -1131,5 +1192,96 @@ pub trait FallbackInputEncode<T> {
 impl<T: Serialize> FallbackInputEncode<T> for InputEncodeProbe<T> {
     fn encode_input(&self, input: &T) -> Result<String, String> {
         serde_json::to_string(input).map_err(|e| e.to_string())
+    }
+}
+
+/// 3-tier autoref probe decoding wire JSON inputs ONCE at the runtime boundary while preserving
+/// structured [`SchemaError`] variants loss-free (`cr-455`).
+#[doc(hidden)]
+pub struct InputDecodeSchemaProbe<T>(pub PhantomData<fn() -> T>);
+
+#[doc(hidden)]
+pub trait ModelInputsInputDecodeSchema<T> {
+    fn decode_input_schema(&self, op: &str, value: Value) -> std::result::Result<T, SchemaError>;
+}
+
+impl<T: ModelInputs> ModelInputsInputDecodeSchema<T> for &&InputDecodeSchemaProbe<T> {
+    fn decode_input_schema(&self, _op: &str, value: Value) -> std::result::Result<T, SchemaError> {
+        T::from_wire_value(value)
+    }
+}
+
+#[doc(hidden)]
+pub trait UnitInputDecodeSchema<T> {
+    fn decode_input_schema(&self, op: &str, value: Value) -> std::result::Result<T, SchemaError>;
+}
+
+impl UnitInputDecodeSchema<()> for &InputDecodeSchemaProbe<()> {
+    fn decode_input_schema(&self, op: &str, value: Value) -> std::result::Result<(), SchemaError> {
+        match value {
+            Value::Null => Ok(()),
+            Value::Object(map) if map.is_empty() => Ok(()),
+            other => Err(SchemaError::InvalidType {
+                field: op.to_owned(),
+                message: format!("expected null or empty object for unit input, got {other}"),
+            }),
+        }
+    }
+}
+
+#[doc(hidden)]
+pub trait FallbackInputDecodeSchema<T> {
+    fn decode_input_schema(&self, op: &str, value: Value) -> std::result::Result<T, SchemaError>;
+}
+
+impl<T: DeserializeOwned> FallbackInputDecodeSchema<T> for InputDecodeSchemaProbe<T> {
+    fn decode_input_schema(&self, op: &str, value: Value) -> std::result::Result<T, SchemaError> {
+        serde_json::from_value(value).map_err(|e| SchemaError::InvalidType {
+            field: op.to_owned(),
+            message: e.to_string(),
+        })
+    }
+}
+
+/// 2-tier autoref probe resolving all `StagedMedia` / `PromptInput` fields in-place on an
+/// already-decoded `#[entrypoint]` input (`cr-455`).
+#[doc(hidden)]
+pub struct InputResolveStagedProbe<T>(pub PhantomData<fn() -> T>);
+
+#[doc(hidden)]
+pub trait ModelInputsResolveStaged<T> {
+    fn resolve_staged_input(
+        &self,
+        input: &mut T,
+        staged: &StagedInputs,
+    ) -> std::result::Result<(), SchemaError>;
+}
+
+impl<T: ModelInputs> ModelInputsResolveStaged<T> for &InputResolveStagedProbe<T> {
+    fn resolve_staged_input(
+        &self,
+        input: &mut T,
+        staged: &StagedInputs,
+    ) -> std::result::Result<(), SchemaError> {
+        input.resolve_staged(staged)
+    }
+}
+
+#[doc(hidden)]
+pub trait FallbackResolveStaged<T> {
+    fn resolve_staged_input(
+        &self,
+        input: &mut T,
+        staged: &StagedInputs,
+    ) -> std::result::Result<(), SchemaError>;
+}
+
+impl<T> FallbackResolveStaged<T> for InputResolveStagedProbe<T> {
+    fn resolve_staged_input(
+        &self,
+        _input: &mut T,
+        _staged: &StagedInputs,
+    ) -> std::result::Result<(), SchemaError> {
+        Ok(())
     }
 }

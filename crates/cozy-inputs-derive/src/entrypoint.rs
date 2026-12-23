@@ -413,6 +413,97 @@ pub(crate) fn expand_entrypoint(args: EntrypointArgs, func: ItemFn) -> syn::Resu
                     }
                     __cozy_invoke
                 },
+                decode_input: {
+                    fn __cozy_decode_input(
+                        payload: #strassen_path::__private::serde_json::Value,
+                    ) -> ::core::result::Result<
+                        ::std::boxed::Box<
+                            dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync,
+                        >,
+                        #strassen_path::__private::cozy_plugin_spec::SchemaError,
+                    > {
+                        let input: #input_ty = {
+                            #[allow(unused_imports)]
+                            use #strassen_path::__private::{
+                                FallbackInputDecodeSchema as _,
+                                ModelInputsInputDecodeSchema as _,
+                                UnitInputDecodeSchema as _,
+                            };
+                            let __probe =
+                                #strassen_path::__private::InputDecodeSchemaProbe::<#input_ty>(
+                                    ::core::marker::PhantomData,
+                                );
+                            (&&&__probe).decode_input_schema(#op_name, payload)?
+                        };
+                        ::core::result::Result::Ok(::std::boxed::Box::new(input))
+                    }
+                    __cozy_decode_input
+                },
+                resolve_staged: {
+                    fn __cozy_resolve_staged(
+                        input: &mut (dyn ::core::any::Any
+                            + ::core::marker::Send
+                            + ::core::marker::Sync),
+                        staged: &#strassen_path::__private::cozy_plugin_spec::StagedInputs,
+                    ) -> ::core::result::Result<
+                        (),
+                        #strassen_path::__private::cozy_plugin_spec::SchemaError,
+                    > {
+                        let typed = input.downcast_mut::<#input_ty>().ok_or_else(|| {
+                            #strassen_path::__private::cozy_plugin_spec::SchemaError::InvalidType {
+                                field: #op_name.into(),
+                                message: "decoded input type mismatch during staged resolution"
+                                    .into(),
+                            }
+                        })?;
+                        #[allow(unused_imports)]
+                        use #strassen_path::__private::{
+                            FallbackResolveStaged as _,
+                            ModelInputsResolveStaged as _,
+                        };
+                        let __probe =
+                            #strassen_path::__private::InputResolveStagedProbe::<#input_ty>(
+                                ::core::marker::PhantomData,
+                            );
+                        (&&__probe).resolve_staged_input(typed, staged)
+                    }
+                    __cozy_resolve_staged
+                },
+                invoke_typed: {
+                    fn __cozy_invoke_typed<'t, 'a, 'r>(
+                        _token: &'t #strassen_path::__private::DispatchToken,
+                        req: &'a mut #strassen_path::prelude::Request<'r>,
+                        boxed: ::std::boxed::Box<
+                            dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync,
+                        >,
+                    ) -> ::core::pin::Pin<
+                        ::std::boxed::Box<
+                            dyn ::core::future::Future<
+                                Output = #strassen_path::prelude::Result<
+                                    #strassen_path::__private::serde_json::Value,
+                                >,
+                            > + 'a,
+                        >,
+                    > {
+                        let _ = _token;
+                        ::std::boxed::Box::pin(async move {
+                            let input: #input_ty = *boxed.downcast::<#input_ty>().map_err(|_| {
+                                #strassen_path::prelude::AuthorError::InvalidOp {
+                                    op: #op_name.into(),
+                                    detail: "decoded input type mismatch during typed dispatch"
+                                        .into(),
+                                }
+                            })?;
+                            let output: #output_ty = #call_expr;
+                            #strassen_path::__private::serde_json::to_value(output).map_err(|e| {
+                                #strassen_path::prelude::AuthorError::ChildSerialization(
+                                    e.to_string(),
+                                )
+                            })
+                        })
+                    }
+                    __cozy_invoke_typed
+                },
                 needs: #needs_field_expr,
                 ranks: #ranks_slice,
                 enhance: #enhance_expr,

@@ -69,11 +69,13 @@ pub mod __private {
     pub use serde_json;
 
     pub use crate::author::registry::{
-        DispatchToken, FallbackInputDecode, FallbackInputEncode, InputDecodeProbe,
-        InputEncodeProbe, ModelInputsInputDecode, ModelInputsInputEncode, ModelInputsOutputSchema,
-        ModelInputsPayloadSchema, OperationRegistration, OutputSchemaProbe, PayloadSchemaProbe,
-        UnitInputDecode, UnitInputEncode, WireSchemaOutputProbe, WireSchemaPayloadProbe,
-        compute_wire_schema_hash, fnv1a_entrypoint_hash,
+        DispatchToken, FallbackInputDecode, FallbackInputDecodeSchema, FallbackInputEncode,
+        FallbackResolveStaged, InputDecodeProbe, InputDecodeSchemaProbe, InputEncodeProbe,
+        InputResolveStagedProbe, ModelInputsInputDecode, ModelInputsInputDecodeSchema,
+        ModelInputsInputEncode, ModelInputsOutputSchema, ModelInputsPayloadSchema,
+        ModelInputsResolveStaged, OperationRegistration, OutputSchemaProbe, PayloadSchemaProbe,
+        UnitInputDecode, UnitInputDecodeSchema, UnitInputEncode, WireSchemaOutputProbe,
+        WireSchemaPayloadProbe, compute_wire_schema_hash, fnv1a_entrypoint_hash,
     };
 }
 

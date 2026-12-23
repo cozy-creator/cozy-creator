@@ -15,6 +15,7 @@
 
 pub mod adapters;
 pub mod author_host;
+pub mod boundary;
 pub mod ctx;
 pub mod denoise;
 pub mod diffusion;
@@ -55,30 +56,36 @@ pub use crate::diffusion::{
     DecodedImagePixels, DecodedRgbTapView, FloatTapView, ImageTaps, PreparedReferenceImage,
     ReferenceFitMode, ReferencePrepSpec, STAGE_DECODING, STAGE_DENOISING, STAGE_ENCODING_PROMPT,
     STAGE_LOADING_TEXT_ENCODER, StagedPromptEncoding, StandardDiffusionTaps, SupportedPolicies,
-    TAP_DECODED_RGB, TAP_FINAL_LATENT, TAP_INIT_NOISE, TAP_PROMPT_EMBEDS,
-    check_step_yield_and_cancel, compute_aspect_snapped_size, detect_component_quant_lane,
-    emit_standard_diffusion_taps, encode_image_artifact, encode_prompt_pair_with_stages,
-    encode_prompt_with_stages, enter_sampler_yield_scope, init_latent_noise_bf16_f32,
-    init_latent_noise_f32, planar_f32_neg1_pos1_to_rgb8, planar_f32_neg1_pos1_to_rgba8,
-    planar_f32_zero_one_to_rgb8, prepare_reference_image, prepare_reference_pixels,
-    reference_conditioned_noise_stream, reference_conditioned_seed,
-    reference_conditioned_torch_cpu_noise, rgb_bytes_to_planar_f32_neg1_pos1,
-    rgb_bytes_to_planar_f32_zero_one,
+    TAP_DECODED_RGB, TAP_FINAL_LATENT, TAP_INIT_NOISE, TAP_PROMPT_EMBEDS, bytes_to_vae_bf16_nchw,
+    check_step_yield_and_cancel, compute_aspect_snapped_size, concat_optional_tensors,
+    decoded_host_tensor_to_rgba8, detect_component_quant_lane, emit_standard_diffusion_taps,
+    encode_image_artifact, encode_prompt_pair_with_stages, encode_prompt_with_stages,
+    enter_sampler_yield_scope, enter_text_encode_stage, finish_rgba8_webp_output, import_rope_pair,
+    init_latent_noise_bf16_f32, init_latent_noise_f32, planar_f32_neg1_pos1_to_rgb8,
+    planar_f32_neg1_pos1_to_rgba8, planar_f32_zero_one_to_rgb8, prepare_reference_image,
+    prepare_reference_pixels, reference_conditioned_noise_stream, reference_conditioned_seed,
+    reference_conditioned_torch_cpu_noise, resize_rgb8_to_canvas, resize_rgba8_and_white_rgb8,
+    rgb_bytes_to_planar_f32_neg1_pos1, rgb_bytes_to_planar_f32_zero_one,
     rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1, rgba_bytes_to_planar_f32_neg1_pos1,
-    validate_author_request_policy, validate_quant_policy,
+    validate_author_request_policy, validate_quant_policy, validate_text_hidden_seq,
+};
+pub use crate::boundary::{
+    BoundaryOverrides, BoundaryWirePolicy, PreparedBoundaryState, PreparedInput, TypedInput,
+    TypedPrepareCtx, decode_boundary_request, resolve_boundary_staged,
 };
 pub use crate::entrypoint_pkg::{
     CompanionSlotSpec, CustomSlotMountFn, EntrypointMountPlan, EntrypointPackage,
-    EntrypointPrepareHints, EntrypointSlotMount, PrepareMeta, ResolveRequestAdaptersFn,
-    ResolvedRequestAdapters, SlotMountKind, StagedMediaRegistration, StagedVideoRegistration,
-    WarmSessionKeySpec,
+    EntrypointPrepareHints, EntrypointSlotMount, ImageDitPrepareSummary, ImageDitVaeKind,
+    MountPlanFn, PrepareMeta, RegisteredPackage, ResolveRequestAdaptersFn,
+    ResolvedRequestAdapters, SlotConfigExtractFn, SlotMountKind, StagedMediaRegistration,
+    StagedVideoRegistration, TypedEntrypointPackage, TypedPrepareFn, WarmSessionKeySpec,
 };
 pub use crate::llm_worker::{LlmWorkerJob, LlmWorkerOutcome, WorkerLlmHost};
 pub use crate::error::{ModelError, Result};
 pub use crate::geometry::{CanvasSizeSpec, apply_primary_edit_frame_rgb};
 pub use crate::media::{
     DeferredStagedMedia, collect_prompt_and_direct_refs, decode_staged_image_rgb,
-    staged_media_digest,
+    parse_sha256_bytes, staged_media_digest,
 };
 pub use crate::oracle::{
     DEFAULT_TAP_SKETCH_LEN, OracleComparison, OracleMismatchError, OracleReport, TapDelta,
