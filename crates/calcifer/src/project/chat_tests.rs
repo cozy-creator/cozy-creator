@@ -2,14 +2,14 @@
 use std::sync::Arc;
 
 use api::{calcifer::project::Pickup, machine as v1};
-use axum::{Json, body::Bytes, extract::{Path, Query, State}, http::HeaderMap, response::IntoResponse as _};
+use axum::{Json, body::Bytes, extract::{Extension, Path, Query, State}, http::HeaderMap, response::IntoResponse as _};
 use serde_json::{Map, Value, json};
 
 use super::{
     Ask, Doc, Error, Kind, Project, Read, Run, RunStatus, Runs, Walk, assets, audit_tests::sample_run, chat, folder::{self, Pending, Version},
     made_new, migrate_tests::build_test_api, planned, state, takes_now,
 };
-use crate::{api::{Api, follow_tests::accept_run}, store::RunJournal as _};
+use crate::{api::{Api, follow_tests::accept_run}, loopback::Client, store::RunJournal as _};
 
 const TOOL: &str = "qwen3/write";
 
@@ -301,27 +301,29 @@ async fn response_in_its_project() {
     // A plain project closes a moment after its last request, no page having it open.
     api.projects.close_lingering(std::time::Instant::now() + super::LINGER * 2);
     assert!(api.projects.open_now(&mine).is_none());
-    let ask = async |project: Option<&str>| {
+    let ask = async |client: Client, project: Option<&str>| {
         let mut headers = HeaderMap::new();
         if let Some(project) = project {
             headers.insert("OpenAI-Project", project.parse().unwrap());
         }
         let body = json!({"model": TOOL, "input": "And at night?", "previous_response_id": response, "stream": true});
-        let reply = crate::responses::create(State(api.clone()), headers, Ok(Bytes::from(body.to_string()))).await.into_response();
+        let reply = crate::responses::create(State(api.clone()), Extension(client), headers, Ok(Bytes::from(body.to_string()))).await.into_response();
         if reply.status().is_success() {
             return Value::Null;
         }
         let said = axum::body::to_bytes(reply.into_body(), 1 << 20).await.unwrap();
         serde_json::from_slice::<Value>(&said).unwrap()["error"].take()
     };
-    let unnamed = ask(None).await;
+    let unnamed = ask(Client::Native, None).await;
     assert_eq!(unnamed["code"], "previous_response_not_found");
     assert!(unnamed["message"].as_str().unwrap().contains("Name its project"), "{unnamed}");
-    assert_eq!(ask(Some(&mine)).await, Value::Null);
+    // An app names none either: its API key's is opened.
+    assert_eq!(ask(Client::App { project: mine.clone() }, None).await, Value::Null);
+    assert_eq!(ask(Client::Native, Some(&mine)).await, Value::Null);
     let store = api.projects.store(&api, &mine).await.unwrap();
     // Open, it still isn't another project's to read.
     assert!(api.projects.open_now(&mine).is_some());
-    assert_eq!(ask(Some(&other)).await["code"], "previous_response_not_found");
+    assert_eq!(ask(Client::Native, Some(&other)).await["code"], "previous_response_not_found");
     let asked = store.run_by_number(2).unwrap().unwrap().spec.payload.unwrap();
     let asked: Value = serde_json::from_str(asked.get()).unwrap();
     assert_eq!(asked["prompt"]["text"], "And at night?");
