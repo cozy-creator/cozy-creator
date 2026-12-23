@@ -368,8 +368,16 @@ const FRESH: Duration = Duration::from_secs(10 * 60);
 const RESOLVE: &str = "resolve-v1";
 
 /// What a capability's reads resolved to (`Publisher::resolve`), by it and the name and hardware asked, and when: kept `ASKED_FOR`.
-static ASKED: std::sync::LazyLock<Mutex<HashMap<String, Arc<Mutex<Option<(Instant, Answer)>>>>>> = std::sync::LazyLock::new(Mutex::default);
+type AnswerSlot = Arc<Mutex<Option<(Instant, Answer)>>>;
+static ASKED: std::sync::LazyLock<Mutex<HashMap<String, AnswerSlot>>> = std::sync::LazyLock::new(Mutex::default);
 const ASKED_FOR: Duration = Duration::from_secs(300);
+
+fn keep_answer(slot: &AnswerSlot) -> bool {
+    // Every caller holds an Arc while asking, including calls that release the slot lock
+    // during the Hub request. An unshared empty slot is a failed or abandoned request.
+    Arc::strong_count(slot) > 1
+        || slot.try_lock().map_or(true, |answer| answer.as_ref().is_some_and(|(at, _)| at.elapsed() < ASKED_FOR))
+}
 
 /// A name as its Hub resolved it, with the hardware it was asked for. Free VRAM moves, and the first answer stands while it
 /// does, so one chat keeps its lane, until free VRAM would pick another (`dated`).
@@ -897,7 +905,7 @@ impl Publisher {
             let slot = {
                 let mut held = ASKED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 // One being asked stays; one older than it is kept for goes.
-                held.retain(|_, answer| answer.try_lock().map_or(true, |answer| answer.as_ref().is_none_or(|(at, _)| at.elapsed() < ASKED_FOR)));
+                held.retain(|_, slot| keep_answer(slot));
                 held.entry(key).or_default().clone()
             };
             let mut asked = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3730,6 +3738,15 @@ fn select_unpinned_installation<'a>(
 mod tests {
     use super::*;
     use crate::native_executor::NativeExecutor;
+
+    #[test]
+    fn cr445_review_failed_requests_leave_no_empty_slots() {
+        let slot = AnswerSlot::default();
+        let asking = Arc::clone(&slot);
+        assert!(keep_answer(&slot));
+        drop(asking);
+        assert!(!keep_answer(&slot));
+    }
 
     #[test]
     fn unpinned_native_lookup_ignores_stale_aliases_and_matches_native_v1() {

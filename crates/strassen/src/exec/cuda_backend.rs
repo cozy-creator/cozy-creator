@@ -9371,9 +9371,12 @@ impl ExecBackend for LiveExecBackend {
         self.drain_ephemeral_internal(false, usize::MAX);
     }
 
-    fn release_idle_tensors(&mut self, in_use: &BTreeSet<u64>) -> u64 {
+    fn release_idle_tensors(&mut self, peak: u64, shortfall: u64, in_use: &BTreeSet<u64>) -> u64 {
+        if self.memory_limit().is_some_and(|limit| peak > limit) {
+            return 0;
+        }
         let mut moved = 0;
-        if let Err(error) = self.move_idle_tensors(u64::MAX, &BTreeSet::new(), in_use, &mut moved) {
+        if let Err(error) = self.move_idle_tensors(shortfall, &BTreeSet::new(), in_use, &mut moved) {
             tracing::warn!("idle tensors stay on the GPU: {error}");
         }
         moved
@@ -28398,6 +28401,25 @@ mod cr444_runtime_safety_tests {
         assert_eq!(out.allocations_during_run, 0);
         assert_eq!(be.stats().cuda_graph_captures, 0);
         assert_eq!(be.stats().cuda_graphlet_captures, 0);
+    }
+
+    #[test]
+    fn cr445_review_release_only_the_shortfall_and_skip_live_inputs() {
+        let mut be = LiveExecBackend::with_config(
+            Engine::cpu(SmArch::Sm120),
+            LiveBackendConfig { oom_limit_bytes: Some(256), ..Default::default() },
+        );
+        be.set_host_ram_tier_budget(varena::PinnedHostBudget::with_limit(256));
+        let desc = TensorDesc::contiguous([1, 16], DType::F32);
+        let live = be.import_tensor(desc.clone(), &[1; 64]).unwrap();
+        let cold = be.import_tensor(desc.clone(), &[2; 64]).unwrap();
+        let warm = be.import_tensor(desc, &[3; 64]).unwrap();
+        let in_use = BTreeSet::from([live.id()]);
+        assert_eq!(be.release_idle_tensors(257, 1, &in_use), 0);
+        assert_eq!(be.release_idle_tensors(65, 1, &in_use), 64);
+        assert!(be.tensor_store.is_in_host_ram_tier(&cold).unwrap());
+        assert!(!be.tensor_store.is_in_host_ram_tier(&live).unwrap());
+        assert!(!be.tensor_store.is_in_host_ram_tier(&warm).unwrap());
     }
 
     /// Q1 Option-B: persistent request tensors exceeding `oom_limit_bytes` move automatically

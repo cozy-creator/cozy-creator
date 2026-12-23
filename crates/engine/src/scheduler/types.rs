@@ -47,6 +47,8 @@ pub struct GpuStatusOverlay {
     pub nvml_free_bytes: u64, pub varena_reclaimable_bytes: u64, pub varena_pinned_bytes: u64,
     pub nccl_comm_bytes: u64, pub warm_models: Vec<String>,
     #[serde(default)] pub telemetry_reported: bool,
+    /// A residency report from this worker, distinct from a driver-only refresh.
+    #[serde(default)] pub worker_reported: bool,
     #[serde(default)] pub busy: bool,
     #[serde(default)] pub host_ram_used_bytes: u64,
 }

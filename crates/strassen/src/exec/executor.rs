@@ -201,8 +201,8 @@ pub trait ExecBackend {
         self.drain_and_release_ephemeral();
     }
 
-    /// Moves retained tensors the step does not read (`in_use`) to host memory; the bytes moved.
-    fn release_idle_tensors(&mut self, _in_use: &BTreeSet<u64>) -> u64 {
+    /// Move only enough idle tensors to cover the shortfall for a plan that can fit.
+    fn release_idle_tensors(&mut self, _peak: u64, _shortfall: u64, _in_use: &BTreeSet<u64>) -> u64 {
         0
     }
 
@@ -1023,8 +1023,11 @@ impl OomStepDownRunner {
             let mut outcome = attempt(backend);
             // Idle tensors cost one copy back when next read, weights one at every step: they leave
             // before any weight does.
-            if matches!(outcome, Err(ExecError::OutOfMemory { .. })) && !idle_released {
-                idle_released = true;
+            if let Err(ExecError::OutOfMemory { requested_bytes, available_bytes, .. }) = &outcome
+                && !idle_released
+                && requested_bytes > available_bytes
+            {
+                let shortfall = requested_bytes - available_bytes;
                 let in_use = inputs
                     .values()
                     .filter_map(|input| match input {
@@ -1032,7 +1035,8 @@ impl OomStepDownRunner {
                         ExecInput::Device(handle) | ExecInput::DeviceDirect(handle) => Some(handle.id()),
                     })
                     .collect();
-                if backend.release_idle_tensors(&in_use) > 0 {
+                if backend.release_idle_tensors(plan.peak_total_vram_bytes, shortfall, &in_use) > 0 {
+                    idle_released = true;
                     backend.drain_ephemeral_keep_pinned();
                     outcome = attempt(backend);
                 }

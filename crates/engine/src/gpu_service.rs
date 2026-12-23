@@ -2254,7 +2254,7 @@ impl Pool {
             .filter_map(|device| {
                 let memory = device.memory.as_ref()?;
                 let free = memory.fresh_free()?;
-                let Some(worker) = overlays.get(&PhysicalGpuId(memory.uuid.clone())).filter(|worker| worker.telemetry_reported) else {
+                let Some(worker) = overlays.get(&PhysicalGpuId(memory.uuid.clone())).filter(|worker| worker.worker_reported && worker.telemetry_reported) else {
                     return Some(free.saturating_sub(CUDA));
                 };
                 let ours = worker.varena_reclaimable_bytes.saturating_add(worker.varena_pinned_bytes);
