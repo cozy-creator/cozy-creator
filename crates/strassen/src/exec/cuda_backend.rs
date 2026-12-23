@@ -13959,10 +13959,12 @@ impl LiveExecBackend {
             .filter(|r| r.role == VmmHandleRole::ActivationArena)
             .fold(0u64, |sum, r| sum.saturating_add(r.aligned_bytes))
             .saturating_sub(required_arena_bytes as u64);
+        let planned_quant_scratch = quant_act_scratch_reservation(plan)?;
         let cur_scratch_bytes = state
             .quant_act_scratch
             .as_ref()
             .map_or(0u64, |b| b.bytes() as u64)
+            .max(planned_quant_scratch as u64)
             .saturating_add(
                 state
                     .fused_out_scratch
@@ -14046,28 +14048,12 @@ impl LiveExecBackend {
         //    Level-1 cross-plan retention fits so captured CUDA Graphs survive stage transitions.
         let keep_existing_arena =
             can_retain_pinned_and_arena && cur_arena_bytes >= required_arena_bytes;
-        if !keep_existing_arena && cur_arena_bytes != required_arena_bytes {
-            cuda.sync_compute_stream()
-                .map_err(|e| map_strassen_err("prepare_cuda_arena_sync", 0, e))?;
-            retire_graphs(&self.engine, state, true);
-            exec_layout_changed = true;
-            self.stats.captured_graph_count = 0;
-            state.arena = None;
-            if required_arena_bytes > 0 {
-                let buf = DeviceBuf::alloc_on_stream(
-                    Arc::clone(&driver),
-                    device,
-                    required_arena_bytes,
-                    compute_stream,
-                )
-                .map_err(|e| {
-                    map_strassen_err("prepare_cuda_arena", required_arena_bytes as u64, e)
-                })?;
-                state.arena = Some(buf);
-                self.stats.total_device_allocations =
-                    self.stats.total_device_allocations.saturating_add(1);
-            }
-        }
+        let resize_arena = !keep_existing_arena && cur_arena_bytes != required_arena_bytes;
+        let post_arena_bytes = if resize_arena {
+            required_arena_bytes as u64
+        } else {
+            cur_arena_bytes as u64
+        };
 
         // 2b. Pre-allocate persistent pinned host staging for scalar H2D & small D2H readback so
         //     steady CUDA Graph decode performs zero `cuMemHostAlloc` calls on the hot path.
@@ -14091,7 +14077,6 @@ impl LiveExecBackend {
         //     - `fused_out_scratch`: fused `[Q|K|V]` / `[Gate|Up]` / F32 SwiGLU `M == 1` outputs
         //     - `kv_meta_scratch`: deduplicated `ggml_set_kv_max` (`mask_f16` + `kv_max`)
         //     - `f32_decode_scratch`: `[res_f32 | lin_f32 | attn_f32]` for GGML `M == 1` decode
-        let planned_quant_scratch = quant_act_scratch_reservation(plan)?;
         let (
             extra_ggml_quant,
             required_fused_out,
@@ -14350,7 +14335,6 @@ impl LiveExecBackend {
         // never exceeding the plan's grant or double-counting slack shared with `bf16_norm` mirrors
         // (`cr-454` Codex review item #4).
         let mut scratch_arena_slack = arena_vmm_slack;
-        let post_arena_bytes = state.arena.as_ref().map_or(0u64, |b| b.bytes() as u64);
         let mut scratch_budget_room = if usable_budget_bytes > 0 {
             usable_budget_bytes.saturating_sub(
                 state
@@ -14397,22 +14381,25 @@ impl LiveExecBackend {
             planned_quant_scratch
         };
         let mut target_quant_scratch = planned_quant_scratch;
-        let keep_quant = if cur_quant_scratch >= req_quant_scratch
+        let can_keep_existing_quant = cur_quant_scratch >= req_quant_scratch
             && (req_quant_scratch > 0
+                || cur_quant_scratch == 0
                 || (can_retain_pinned_and_arena
-                    && plan.residency_mode == ResidencyMode::FullResident
-                    && cur_quant_scratch > 0))
-            && (planned_quant_scratch > 0
+                    && plan.residency_mode == ResidencyMode::FullResident));
+        let keep_existing_quant = can_keep_existing_quant && {
+            let keep_extra = cur_quant_scratch.saturating_sub(planned_quant_scratch) as u64;
+            keep_extra == 0
+                // The current reservation pays only for `planned_quant_scratch`. Any larger
+                // retained buffer must fit the remaining grant and reservation slack.
                 || (plan.residency_mode == ResidencyMode::FullResident
                     && charge_optional_scratch(
-                        cur_quant_scratch.saturating_sub(planned_quant_scratch) as u64,
+                        keep_extra,
                         &mut scratch_arena_slack,
                         &mut mirror_room,
                         &mut scratch_budget_room,
-                    )))
-        {
-            true
-        } else {
+                    ))
+        };
+        let keep_quant = keep_existing_quant || {
             if req_quant_scratch > planned_quant_scratch
                 && charge_optional_scratch(
                     (req_quant_scratch - planned_quant_scratch) as u64,
@@ -14425,41 +14412,63 @@ impl LiveExecBackend {
             }
             cur_quant_scratch == target_quant_scratch
         };
-        if !keep_quant {
+        // Retire both old bindings before growing either buffer. Otherwise an
+        // arena expansion can OOM against scratch that the new plan cannot keep.
+        if resize_arena || !keep_quant {
             cuda.sync_compute_stream()
-                .map_err(|e| map_strassen_err("prepare_cuda_quant_scratch_sync", 0, e))?;
+                .map_err(|e| map_strassen_err("prepare_cuda_layout_sync", 0, e))?;
             retire_graphs(&self.engine, state, true);
             exec_layout_changed = true;
             self.stats.captured_graph_count = 0;
-            state.quant_act_scratch = None;
-            if target_quant_scratch > 0 {
-                if planned_quant_scratch > 0 {
-                    let buf = DeviceBuf::alloc_on_stream(
-                        Arc::clone(&driver),
-                        device,
-                        target_quant_scratch,
-                        compute_stream,
-                    )
-                    .map_err(|e| {
-                        map_strassen_err(
-                            "prepare_cuda_quant_scratch",
-                            target_quant_scratch as u64,
-                            e,
-                        )
-                    })?;
-                    state.quant_act_scratch = Some(buf);
-                    self.stats.total_device_allocations =
-                        self.stats.total_device_allocations.saturating_add(1);
-                } else if let Ok(buf) = DeviceBuf::alloc_on_stream(
+            if !keep_quant {
+                state.quant_act_scratch = None;
+            }
+        }
+        if resize_arena {
+            state.arena = None;
+            if required_arena_bytes > 0 {
+                let buf = DeviceBuf::alloc_on_stream(
+                    Arc::clone(&driver),
+                    device,
+                    required_arena_bytes,
+                    compute_stream,
+                )
+                .map_err(|e| {
+                    map_strassen_err("prepare_cuda_arena", required_arena_bytes as u64, e)
+                })?;
+                state.arena = Some(buf);
+                self.stats.total_device_allocations =
+                    self.stats.total_device_allocations.saturating_add(1);
+            }
+        }
+
+        if !keep_quant && target_quant_scratch > 0 {
+            if planned_quant_scratch > 0 {
+                let buf = DeviceBuf::alloc_on_stream(
                     Arc::clone(&driver),
                     device,
                     target_quant_scratch,
                     compute_stream,
-                ) {
-                    state.quant_act_scratch = Some(buf);
-                    self.stats.total_device_allocations =
-                        self.stats.total_device_allocations.saturating_add(1);
-                }
+                )
+                .map_err(|e| {
+                    map_strassen_err(
+                        "prepare_cuda_quant_scratch",
+                        target_quant_scratch as u64,
+                        e,
+                    )
+                })?;
+                state.quant_act_scratch = Some(buf);
+                self.stats.total_device_allocations =
+                    self.stats.total_device_allocations.saturating_add(1);
+            } else if let Ok(buf) = DeviceBuf::alloc_on_stream(
+                Arc::clone(&driver),
+                device,
+                target_quant_scratch,
+                compute_stream,
+            ) {
+                state.quant_act_scratch = Some(buf);
+                self.stats.total_device_allocations =
+                    self.stats.total_device_allocations.saturating_add(1);
             }
         }
 
