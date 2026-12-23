@@ -1,6 +1,6 @@
 # Cozy Creator — Strassen v1 Architecture & Engineering Design
 
-> **Living Architectural Authority (`rc/0.30.0` @ `5cb2ca57bb`, `kernel-blobs-d6d00c633387`)**
+> **Living Architectural Authority (`rc/0.30.0` @ `5117f2f95e`, `kernel-blobs-d6d00c633387`)**
 >
 > **Owner Decisions (2026-12-18):**
 > - **Strassen v1 Greenfield Hardcut (`xs-273`, `cr-402`–`cr-410`):** Zero legacy `ModelApp`/`AppRegistry`/`ModelFamily`/`dispatch.rs`, zero hand-maintained `crates/api/builtins/*.json`, digest-pinned `KERNEL_PINS` on immutable Sigstore-attested `kernel-blobs-<hash12>` (zero separate `strassen-*` channels), and zero Python inference or CI harnesses.
@@ -10,7 +10,11 @@
 > - **D4 (Shippable Hardcut Order — `cr-419`, `cr-420`):** Land hardcut waves in compile-green order (`rc/0.30.0` compiles green on every commit) with targeted parity proofs before deleting replaced layers.
 > - **D5 (Verification & CI Retirement — `xs-274`, `xs-278`, `xs-279`):** Replace legacy `e2e/` and `release-gate/` workflows with 12 real user journeys (`J1`–`J7b`, `UI-1`–`UI-5`), the 17-row executable mutation gate, deterministic Rust invariant `#[cfg(test)]` suites (`3,368` tests across 4 shards on `push: rc/*`), `cozy-eval`, and the append-only benchmark ledger.
 >
-> **Owner decision (2026-12-22): "you can just delete cozy-llama outright; that's the old llama.cpp linking behavior right? yeah you can just remove that. But we do still want to run llama.cpp as a benchmark to compare ourselves against, just like we do with comfyui"** — `crates/llm` (`cozy-llama`), its patched `llama.cpp` build pipeline, and every route to it are deleted. The native path answers for Qwen3 and Qwen3.5 (`SERVABLE_LLM_PACKAGES`); any other LLM family, and an LLM text encoder with no native adapter, fails loudly before any GPU work with `llm_unavailable`; nothing silently skips a text encoder, substitutes zeros, or drops a judge score. The engine and Calcifer both refuse by `api::builtins::servable`. Prompt enhancement was deleted on 2026-12-23 and is being rebuilt (`cl-1454`): a run sends the user's prompt as written. Stock `llama.cpp` remains only as an external benchmark baseline, like ComfyUI.
+> **Owner decision (2026-12-22): "you can just delete cozy-llama outright; that's the old llama.cpp linking behavior right? yeah you can just remove that. But we do still want to run llama.cpp as a benchmark to compare ourselves against, just like we do with comfyui"** — `crates/llm` (`cozy-llama`), its patched `llama.cpp` build pipeline, and every route to it are deleted. The native path answers for Qwen3, Qwen3.5, and Qwen4 (`qwen-lm`); any other LLM family, and an LLM text encoder with no native adapter, fails loudly before any GPU work with `llm_unavailable`; nothing silently skips a text encoder, substitutes zeros, or drops a judge score. Runtime-internal and Engine package discovery now flow through `engine::registry::Builtins` + `GET /v1/packages` (`cr-426` Step A+B, `#5526`); Calcifer still checks `api::builtins::servable` pending Step C. Stock `llama.cpp` remains only as an external benchmark baseline, like ComfyUI.
+>
+> **Owner Decisions (2026-12-23 — Binding Across `rc/0.30.0`):**
+> - **Strassen LLM Developer API & Single `qwen-lm` Crate (`cr-470`, `#5520`):** Generic LLM orchestration (turns, chat history, media interleaving, video frame sampling, streaming deltas, MTP policy, stop/usage envelopes, and model-agnostic checkpoint mounting) lives behind the Strassen Developer API (`strassen` / `strassen-model`). `crates/strassen-llm` is deleted; Qwen3, Qwen3-VL, Qwen3.5, and Qwen4 live in one `crates/models/qwen-lm` crate exporting 3 independent `TypedEntrypointPackage`s (`_/qwen3`, `_/qwen3.5`, `_/qwen4`).
+> - **RGBA-by-Default Image Pipeline (`xs-288`, `#5519` & `#5524`):** Support alpha channels everywhere in all pipelines. `Rgba8` (4-channel) is the default image representation across `strassen-media`, `strassen::author::media`, staging (`fit_resize_rgba8_lanczos` premultiplied Lanczos-3), and PNG (`color_type=6`) / WebP output encoding; narrow white-composited 3-channel RGB adaptation lives strictly at 3-channel VAE / vision-encoder input boundaries.
 >
 > **Owner Decisions (2026-12-20 & 2026-12-21 — Binding Across `rc/0.30.0`):**
 > - **Off-Critical-Path Runtime Compilation Allowed (`cr-413`, `cr-414`):** `"we can allow for compilation. There's nothing wrong with compilation at all; remove any rule / constraint that says 'no runtime compilation'. The only problem with compilation is if it blocks the crtiical path of inference, i.e., we're waiting on something to compile while the job is ready to run"` — cuDNN 9 runtime-compiled SDPA engines + bundled NVRTC are shipped, pre-warmed off the hot step path, and persisted on disk (`--kernel-cache`) with zero global lock across compiles, while preserving caller-owned workspace, 256 MiB cap, denied numerical notes, and clean native FlashAttention fallback when NVRTC is absent. Live Triton codegen remains prohibited.
@@ -189,7 +193,7 @@ The [Klein package](../crates/cozy-model-catalog/src/packages/flux_3_klein.rs) i
 
 #### Self-description (cr-426)
 
-`cozy __cozy_runtime --describe` prints one `cozy.describe/1` line: each package the runtime's registered plugins serve, as its `cozy.package/1` interface plus aliases, application, revision and update time. It reads static declarations only. Its D5 test requires it to be byte-identical to `api::builtins`' projection of `CATALOG`. The [design](https://github.com/cozy-creator/tracker/blob/master/tracker/cozy-runtime/cr-426-packages-describe-themselves.md) moves every consumer to an engine registry fed by this output and by `.wasm` installs, then deletes `CATALOG`.
+`cozy __cozy_runtime --describe` prints one `cozy.describe/1` line: each package the runtime's registered plugins serve, as its `cozy.package/1` interface plus aliases, application, revision, 16-hex `schema_hash`, and update time. Step A+B (`#5526`) landed `api::registry::Registry`, `engine::registry::Builtins`, and `GET /v1/packages` fed by `--describe` (replacing `native_executor`'s duplicate describe cache) and moved `crates/cozy-runtime/src/server.rs` off `api::builtins` across all 11 migrated built-in packages (`#5524`). The [design](https://github.com/cozy-creator/tracker/blob/master/tracker/cozy-runtime/cr-426-packages-describe-themselves.md) tracks Step C (moving Calcifer & CLI consumers onto `GET /v1/packages`) and deleting `CATALOG`.
 
 ### 2.2 Acyclic `strassen-model` Plugin & Session Contract
 
@@ -264,7 +268,7 @@ Every built-in Strassen model executes through `PluginHost::with_builtins()` ([`
 | **Multimodal & Edit Image** | `QwenImage2Plugin`, `Ideogram46Plugin`, `Fibo2Plugin` (companion `rmbg-3`), `HiDreamO1Plugin`, `HunyuanImage3Plugin`, `HyNomasPlugin`, `MinimaxH3ImagePlugin`, `PH3ImagePlugin` | Native reference-image edit chains, Qwen-VL / structured prompt conditioning, descending `TimestepSchedule` (`ideogram-4-6`) |
 | **SDXL** | `SdxlPlugin` | Dual CLIP-L / OpenCLIP-G text encoders, component-scoped LoRAs, img2img / inpainting |
 | **Video & Audio-Video** | `MinimaxH3Plugin` (companion `_/orbit`), `Ltx25Plugin`, `Kandinsky6Plugin`, `SteppeH3VideoPlugin` | Layer streaming up to 121.9 GiB (`ltx-2.5`), 6 GiB activation striping (`minimax-h3`), Ulysses multi-GPU SP, synchronized AAC audio, native `_/orbit` 360° workflow |
-| **Vision, Matting & Upscaling** | `BiRefNetPlugin`, `FaceIdentityPlugin` (`face-swap`), `UpscaleDat2Plugin`, `RelayVsrPlugin` | Sub-second matting, face identity/detailer, 4× tiled image upscale, video super-resolution |
+| **Vision, Matting & Upscaling** | `birefnet::package()`, `upscale_dat2::package()`, `FaceIdentityPlugin` (`face-swap`), `RelayVsrPlugin` | Sub-second matting, 4× tiled RGBA-preserving image upscale (`req.tile_map` `ALIGN=32` / `Accum::F64`), face identity/detailer, video super-resolution |
 | **Native LLM / VLM (`NativeLlm`)** | `qwen3`, `qwen3.5`, `qwen3.6`, `qwen4` (`crates/models/qwen-lm`) | Declared in `ALL_SPECS` alongside the 23 Strassen models (**27** total built-in `ModelSpec`s) |
 
 **Complete 27-Model `ALL_SPECS` Registry (`crates/cozy-model-catalog/src/lib.rs`):**
@@ -293,13 +297,13 @@ Every built-in Strassen model executes through `PluginHost::with_builtins()` ([`
 | 20 | `_/relayvsr` | `Strassen` | `relayvsr::RelayVsrPlugin` | Video super-resolution |
 | 21 | `_/rmbg-3` | `Strassen` | `fibo_2::Fibo2Plugin` (companion spec) | Background removal (`rmbg-3`) |
 | 22 | `_/sdxl` | `Strassen` | `sdxl::SdxlPlugin` | SDXL dual-CLIP generation, img2img, scoped LoRAs |
-| 23 | `_/upscale-models` | `Strassen` | `upscale_dat2::UpscaleDat2Plugin` | Tiled 4× image super-resolution (`upscale-dat2`) |
+| 23 | `_/upscale-models` | `Strassen` | `upscale_dat2::package()` (`#[entrypoint]`) | Tiled 4× RGBA-preserving image super-resolution (`upscale-dat2`, `cr-479` `#5524`) |
 | 24 | `_/qwen3` | `NativeLlm` | `qwen-lm` | Dense LLM + Qwen3-VL + `NativeTextEncoderService` |
 | 25 | `_/qwen3.5` | `NativeLlm` | `qwen-lm` | Qwen3.5 dense/MoE interactive chat & VLM |
 | 26 | `_/qwen3.6` | `NativeLlm` | `qwen-lm` | Qwen3.6 interactive chat, JSON schema & VLM |
 | 27 | `_/qwen4` | `NativeLlm` | `qwen-lm` | Qwen4-35B-A3B hybrid GDN+QSA+MoE+PLE+MTP + prompt router/rewriter |
 
-*(Note: `SteppeH3VideoPlugin` is additionally registered on `PluginHost` for Steppe H3 video execution, bringing total live `ModelPlugin` registrations to 23 alongside `Fibo2Plugin`'s companion `rmbg-3` spec.)*
+*(Note: On `rc/0.30.0`, **11 built-in packages** are migrated to pure `#[entrypoint]` + `TypedEntrypointPackage` and active in `PluginRegistry::default_builtin()`: `_/birefnet`, `_/flux.3-klein`, `_/qwen-image-2`, `_/minimax-h3` (+ companion `_/orbit`), `_/minimax-h3-image` (explicit companion BF16 VAE precedence in `cr-477` `#5517`), `_/p-h3-image`, `_/upscale-models` (`cr-479` `#5524`), and `qwen-lm`'s 3 independent packages `_/qwen3`, `_/qwen3.5`, `_/qwen4` (`cr-470` `#5520`). PEFT LoRA loading is consolidated onto one strict `parse_checkpoint_peft_lora` loader enforcing `adapter_slot` pairing, duplicate refusal, and scalar `.alpha` (`cr-476` `#5522`). Remaining unmigrated legacy plugins stay excluded from workspace `Cargo.toml` until ported onto `#[entrypoint]`.)*
 
 **Weights run under their package's plugin (`cr-425`):** `Load` refuses with `weight_validation_failed`, before planning or any allocation, when the package's `family` names a registered plugin and its checkpoint resolves to another. Families compare through the registry, so `_/orbit` (`minimax-h3`) and `_/rmbg-3` (`fibo-2`) bind their host plugin's weights; P-H3 Image is checked after its H3 trunk is upgraded; packages without a registered family keep detection.
 
