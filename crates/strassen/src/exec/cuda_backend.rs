@@ -28164,7 +28164,7 @@ mod cr444_runtime_safety_tests {
         )[0];
         gb.mark_output(y);
         let g = gb.finish().unwrap();
-        let plan = compile_plan_ladder(
+        let mut ladder = compile_plan_ladder(
             &g,
             ExecTarget::CpuRef,
             &HardwareBudget {
@@ -28175,10 +28175,9 @@ mod cr444_runtime_safety_tests {
                 block_compute_ms_hint: 1.0,
             },
         )
-        .unwrap()
-        .plans
-        .remove(0);
-
+        .unwrap();
+        ladder.plans.truncate(1);
+        let plan = ladder.plans[0].clone();
         let surviving = CompiledPlan::surviving_output_bytes(&g, [y]);
         assert!(surviving >= 256);
         let tight_cfg = LiveBackendConfig {
@@ -28193,6 +28192,15 @@ mod cr444_runtime_safety_tests {
             .execute_plan_with_bindings(&g, &plan, &ins, &dev_out)
             .expect_err("surviving device output bytes must trigger OOM before Ready");
         assert!(matches!(oom, ExecError::OutOfMemory { .. }));
+
+        // The graph alone fits beside this saved tensor. Its device output cannot fit
+        // even on an otherwise empty card, so stepping down must leave the tensor alone.
+        be.config_mut().oom_limit_bytes = Some(plan.peak_total_vram_bytes + 64);
+        let idle = be.import_tensor(TensorDesc::contiguous([1, 16], DType::F32), &[0; 64]).unwrap();
+        let result = crate::exec::OomStepDownRunner::new().run_bound(&g, &ladder, &mut be, &ins, &dev_out);
+        assert!(matches!(result, Err(ExecError::LadderExhausted { .. })));
+        assert!(!be.tensor_store.is_in_host_ram_tier(&idle).unwrap());
+        be.release_tensor(&idle).unwrap();
 
         be.config_mut().oom_limit_bytes = Some(plan.peak_vram_with_surviving_outputs(&g, [y]));
         let ok = be

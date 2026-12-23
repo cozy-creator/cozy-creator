@@ -1035,7 +1035,11 @@ impl OomStepDownRunner {
                         ExecInput::Device(handle) | ExecInput::DeviceDirect(handle) => Some(handle.id()),
                     })
                     .collect();
-                if backend.release_idle_tensors(plan.peak_total_vram_bytes, shortfall, &in_use) > 0 {
+                let outputs = output_bindings.iter().filter_map(|(id, binding)| {
+                    matches!(binding, ExecOutputBinding::Device).then_some(*id)
+                });
+                let peak = plan.peak_vram_with_surviving_outputs(graph, outputs);
+                if backend.release_idle_tensors(peak, shortfall, &in_use) > 0 {
                     idle_released = true;
                     backend.drain_ephemeral_keep_pinned();
                     outcome = attempt(backend);
