@@ -877,39 +877,44 @@ mod tests {
 
     #[tokio::test]
     async fn memoization_hits_on_repeat_and_invalidates_on_prompt_media_model_or_mode_change() {
+        async fn run(
+            svc: &EnhancerService,
+            c: &CanonicalPrompt,
+            target: &str,
+            mode: EnhancerMode,
+            guide: &str,
+            calls: &Arc<AtomicUsize>,
+        ) -> EnhanceOutcome {
+            let calls = calls.clone();
+            let key = c.cache_key(target, mode, guide);
+            svc.enhance_with(
+                key,
+                c,
+                mode,
+                mode.label().to_owned(),
+                "openuncensored/qwen4-35b-a3b-uncensored@0.2.0".into(),
+                false,
+                false,
+                || async move {
+                    let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    Ok(format!(
+                        "<think>step {n}</think>The photo in <Picture 1> is <Subject 1>, \
+                         <Picture 2> is <Subject 2>, and <Picture 3> is <Subject 3> (pass {n})."
+                    ))
+                },
+            )
+            .await
+            .unwrap()
+        }
+
         let svc = EnhancerService::default();
         let canonical = sample_canonical();
         let guide = guide_sha256("# Guide v1");
         let calls = Arc::new(AtomicUsize::new(0));
 
-        let run = |svc: &EnhancerService, c: &CanonicalPrompt, target: &str, mode: EnhancerMode| {
-            let calls = calls.clone();
-            let key = c.cache_key(target, mode, &guide);
-            async move {
-                svc.enhance_with(
-                    key,
-                    c,
-                    mode,
-                    mode.label().to_owned(),
-                    "openuncensored/qwen4-35b-a3b-uncensored@0.2.0".into(),
-                    false,
-                    false,
-                    || async move {
-                        let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
-                        Ok(format!(
-                            "<think>step {n}</think>The photo in <Picture 1> is <Subject 1>, \
-                             <Picture 2> is <Subject 2>, and <Picture 3> is <Subject 3> (pass {n})."
-                        ))
-                    },
-                )
-                .await
-                .unwrap()
-            }
-        };
-
         // First call computes; second identical call hits cache with 0 ms and zero extra LLM call.
-        let first = run(&svc, &canonical, "minimax-h3-image/generate", EnhancerMode::Qwen4).await;
-        let second = run(&svc, &canonical, "minimax-h3-image/generate", EnhancerMode::Qwen4).await;
+        let first = run(&svc, &canonical, "minimax-h3-image/generate", EnhancerMode::Qwen4, &guide, &calls).await;
+        let second = run(&svc, &canonical, "minimax-h3-image/generate", EnhancerMode::Qwen4, &guide, &calls).await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         match (&first, &second) {
             (EnhanceOutcome::Enhanced(a), EnhanceOutcome::Enhanced(b)) => {
@@ -924,25 +929,25 @@ mod tests {
         // Prompt change invalidates cache.
         let mut changed_prompt = canonical.clone();
         changed_prompt.prompt.push_str(" in rain");
-        let _ = run(&svc, &changed_prompt, "minimax-h3-image/generate", EnhancerMode::Qwen4).await;
+        let _ = run(&svc, &changed_prompt, "minimax-h3-image/generate", EnhancerMode::Qwen4, &guide, &calls).await;
         assert_eq!(calls.load(Ordering::SeqCst), 2);
 
         // Media digest change invalidates cache.
         let mut changed_media = canonical.clone();
         changed_media.media[0].asset = "sha256:9999".into();
-        let _ = run(&svc, &changed_media, "minimax-h3-image/generate", EnhancerMode::Qwen4).await;
+        let _ = run(&svc, &changed_media, "minimax-h3-image/generate", EnhancerMode::Qwen4, &guide, &calls).await;
         assert_eq!(calls.load(Ordering::SeqCst), 3);
 
         // Model target change invalidates cache.
-        let _ = run(&svc, &canonical, "p-h3-image/generate", EnhancerMode::Qwen4).await;
+        let _ = run(&svc, &canonical, "p-h3-image/generate", EnhancerMode::Qwen4, &guide, &calls).await;
         assert_eq!(calls.load(Ordering::SeqCst), 4);
 
         // Enhancer mode change invalidates cache.
-        let _ = run(&svc, &canonical, "minimax-h3-image/generate", EnhancerMode::Official).await;
+        let _ = run(&svc, &canonical, "minimax-h3-image/generate", EnhancerMode::Official, &guide, &calls).await;
         assert_eq!(calls.load(Ordering::SeqCst), 5);
 
         // Off mode never calls LLM.
-        let off = run(&svc, &canonical, "minimax-h3-image/generate", EnhancerMode::Off).await;
+        let off = run(&svc, &canonical, "minimax-h3-image/generate", EnhancerMode::Off, &guide, &calls).await;
         assert_eq!(off, EnhanceOutcome::Off);
         assert_eq!(calls.load(Ordering::SeqCst), 5);
     }
