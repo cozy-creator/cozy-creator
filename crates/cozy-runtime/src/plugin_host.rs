@@ -2418,13 +2418,28 @@ fn convert_entrypoint_output(
                 PluginImageFormat::Png => "image/png",
                 PluginImageFormat::Webp | PluginImageFormat::Jpeg => "image/webp",
             };
+            // Preserve the same resolved inputs as the image collection path.
+            // In particular a seed of zero is a valid requested seed.
+            let mut extra_doc_fields = meta.extra_doc_fields;
+            let prompt = img.artifact.prompt.unwrap_or(meta.prompt);
+            extra_doc_fields.entry("prompt".into()).or_insert(Value::String(prompt));
+            extra_doc_fields.entry("seed".into()).or_insert_with(|| {
+                Value::from(img.artifact.seed.unwrap_or(meta.seed))
+            });
+            if !meta.references.is_empty() {
+                let references = convert_bound_references(meta.references)
+                    .into_iter()
+                    .map(|r| serde_json::json!({"digest": r.digest, "role": r.role.as_str()}))
+                    .collect();
+                extra_doc_fields.entry("references".into()).or_insert(Value::Array(references));
+            }
             return Ok(AppOutputs::SingleImage {
                 bytes: img.bytes,
                 media_type,
                 width: img.artifact.width,
                 height: img.artifact.height,
                 has_alpha: meta.has_alpha,
-                extra_doc_fields: meta.extra_doc_fields,
+                extra_doc_fields,
                 peak_vram_bytes,
             });
         }
