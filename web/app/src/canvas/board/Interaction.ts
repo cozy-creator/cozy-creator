@@ -201,6 +201,10 @@ export function createInteraction(o: InteractionOptions): Interaction {
 
   const down = (e: FederatedPointerEvent) => {
     if (e.button > 1 || o.props().disabled || locked() || gesture.kind === "cropping") return
+    // Capture field state BEFORE focusing root: root.focus() synchronously blurs an active inline NameField
+    // (`store.acceptName()` -> `board.updateNode`), so hit/node resolution must happen after focus commits.
+    const leftField = takesKeys(document.activeElement)
+    root.focus({ preventScroll: true })
     if (gesture.kind === "idle") finger = e.pointerType === "touch"
     if (e.pointerType === "touch") touches.add(e.pointerId)
     const hit = o.hitOf(e.target as Container | null)
@@ -208,7 +212,7 @@ export function createInteraction(o: InteractionOptions): Interaction {
     dispatch({
       type: "pointer_down", pointerId: e.pointerId, pointerType: e.pointerType, button: e.button, client: client(e),
       shiftKey: e.shiftKey, ctrlKey: e.ctrlKey, metaKey: e.metaKey, altKey: e.altKey, hit, node,
-      leftField: takesKeys(document.activeElement), now: performance.now(),
+      leftField, now: performance.now(),
     }, { federated: e })
   }
 

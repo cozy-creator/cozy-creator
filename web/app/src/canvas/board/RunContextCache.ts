@@ -10,7 +10,8 @@ import type { RunContext } from "./presentation"
 export interface RunContextCacheOptions {
   client: Client
   queries: QueryClient
-  projectId: string | null
+  /** Read dynamically because a new project created via first drop assigns `store.projectId` in place without remounting Stage. */
+  projectId(): string | null
   tools(): ReturnType<CanvasStore["tools"]["get"]>
   invalidate(): void
 }
@@ -31,20 +32,27 @@ export function createRunContextCache(o: RunContextCacheOptions): RunContextCach
   // Each run's full read asked once per observed status; asked again if it fails or the run advances (e2e 44012485586).
   const asked = new Map<number, string>()
   const merged = new WeakMap<object, { full: object; run: NonNullable<NodeRecord["run"]> }>()
-  const contexts = new WeakMap<object, { machines: unknown; full: unknown; tools: unknown; value: RunContext | undefined }>()
+  const contexts = new WeakMap<object, { pid: string | null; machines: unknown; full: unknown; tools: unknown; value: RunContext | undefined }>()
 
   const machinesKey = machinesQuery(client).queryKey
   let cachedMachines = queries.getQueryData<MachineList>(machinesKey)
   const cachedRuns = new Map<number, Run | undefined>()
+  let seededProjectId: string | null = null
 
-  if (projectId) {
-    for (const query of queries.getQueryCache().findAll({ queryKey: ["project-run", projectId] })) {
+  const syncProject = (pid: string | null) => {
+    if (pid === seededProjectId) return
+    seededProjectId = pid
+    asked.clear()
+    cachedRuns.clear()
+    if (!pid) return
+    for (const query of queries.getQueryCache().findAll({ queryKey: ["project-run", pid] })) {
       const key = query.queryKey
       if (key[3] === "full" && key[4] === 0 && typeof key[2] === "number") {
         cachedRuns.set(key[2], query.state.data as Run | undefined)
       }
     }
   }
+  syncProject(projectId())
 
   const scheduleRetry = () => {
     if (stopped) return
@@ -57,6 +65,7 @@ export function createRunContextCache(o: RunContextCacheOptions): RunContextCach
 
   const computeFresh = (
     view: NodeRecord,
+    pid: string | null,
     machinesData: MachineList | undefined,
     full: Run | undefined,
     toolsData: ReturnType<CanvasStore["tools"]["get"]>,
@@ -64,7 +73,7 @@ export function createRunContextCache(o: RunContextCacheOptions): RunContextCach
     const machines = machinesData?.machines ?? []
     let run = view.run
     const rendering = view.asset?.standing === "making" || view.ui.queued || isRenderAsked(view) || Boolean(glimpseOf(view))
-    if (run && projectId && rendering) {
+    if (run && pid && rendering) {
       // Only borrow the request from the full read; the live run's queue position & stage always win.
       if (full) {
         const held = merged.get(run)
@@ -77,24 +86,24 @@ export function createRunContextCache(o: RunContextCacheOptions): RunContextCach
       } else if (asked.get(run.number) !== run.status) {
         asked.set(run.number, run.status)
         const number = run.number
-        const query = runFullQuery(client, projectId, number, 0)
+        const query = runFullQuery(client, pid, number, 0)
         void queries.ensureQueryData(query).then(
           (data) => {
-            if (stopped) return
+            if (stopped || projectId() !== pid) return
             cachedRuns.set(number, data)
             invalidate()
           },
           () => {
-            asked.delete(number)
+            if (projectId() === pid) asked.delete(number)
             scheduleRetry()
           },
         )
       }
     }
     const machine = run?.machine ? machines.find((m) => m.name === run.machine) : undefined
-    const on = run ? waitsOnOf(ownActivity(machine, projectId), run) : undefined
+    const on = run ? waitsOnOf(ownActivity(machine, pid), run) : undefined
     const tool = view.asset?.tool ? toolsData.get(view.asset.tool) : undefined
-    const installing = run ? undefined : installingOf(machines, tool?.installs ?? tool?.package, projectId)
+    const installing = run ? undefined : installingOf(machines, tool?.installs ?? tool?.package, pid)
     return run || installing
       ? { run, machine, on, installing: installing?.operation, installingOn: installing?.machine }
       : undefined
@@ -109,7 +118,10 @@ export function createRunContextCache(o: RunContextCacheOptions): RunContextCach
       }
       return
     }
-    if (key[0] === "project-run" && key[1] === projectId && key[3] === "full" && key[4] === 0 && typeof key[2] === "number") {
+    const pid = projectId()
+    if (!pid) return
+    syncProject(pid)
+    if (key[0] === "project-run" && key[1] === pid && key[3] === "full" && key[4] === 0 && typeof key[2] === "number") {
       if (event.type === "removed") {
         cachedRuns.delete(key[2])
       } else if (event.type === "updated") {
@@ -118,20 +130,22 @@ export function createRunContextCache(o: RunContextCacheOptions): RunContextCach
       }
       return
     }
-    if (event.type === "updated" && event.action.type === "success" && key[0] === "project-run" && key[1] === projectId) {
+    if (event.type === "updated" && event.action.type === "success" && key[0] === "project-run" && key[1] === pid) {
       invalidate()
     }
   })
 
   return {
     contextOf(view: NodeRecord): RunContext | undefined {
+      const pid = projectId()
+      syncProject(pid)
       const machinesData = cachedMachines
-      const fullData = view.run && projectId ? cachedRuns.get(view.run.number) : undefined
+      const fullData = view.run && pid ? cachedRuns.get(view.run.number) : undefined
       const toolsData = tools()
       const held = contexts.get(view)
-      if (held && held.machines === machinesData && held.full === fullData && held.tools === toolsData) return held.value
-      const value = computeFresh(view, machinesData, fullData, toolsData)
-      contexts.set(view, { machines: machinesData, full: fullData, tools: toolsData, value })
+      if (held && held.pid === pid && held.machines === machinesData && held.full === fullData && held.tools === toolsData) return held.value
+      const value = computeFresh(view, pid, machinesData, fullData, toolsData)
+      contexts.set(view, { pid, machines: machinesData, full: fullData, tools: toolsData, value })
       return value
     },
     refreshMachines() {

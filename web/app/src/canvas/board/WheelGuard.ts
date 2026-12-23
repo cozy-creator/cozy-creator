@@ -157,7 +157,13 @@ export function createWheelGuard(options: {
   let counting = 0
 
   const scheduleFrame = (needed: boolean) => {
-    if (!needed) return
+    if (!needed) {
+      if (counting) {
+        cancelAnimationFrame(counting)
+        counting = 0
+      }
+      return
+    }
     counting ||= requestAnimationFrame(onFrame)
   }
 

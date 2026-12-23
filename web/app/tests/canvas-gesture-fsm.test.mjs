@@ -334,9 +334,10 @@ describe("GestureState marquee_selecting", () => {
 })
 
 describe("GestureState card_pressed -> dragging_nodes -> followers, clamping, Alt-copy, cancel", () => {
-  it("transitions card_pressed -> dragging_nodes past DRAG_PX, carries followers, supports Alt-copy commit & Escape cancel", () => {
+  it("transitions card_pressed -> dragging_nodes past DRAG_PX, carries followers with updated selection, supports Alt-copy commit & Escape cancel", () => {
     const host = makeNode("n1", "image_1", { x: 100, y: 100, w: 200, h: 150, selected: false })
-    const note = makeNode("n_note", "note_1", { x: 310, y: 100, w: 180, h: 120, selected: false })
+    // Follower was previously selected while host was unselected; clicking host selects host and deselects follower.
+    const note = makeNode("n_note", "note_1", { x: 310, y: 100, w: 180, h: 120, selected: true })
     const env = makeEnv({ nodes: [host, note], followersById: { n1: [note] } })
 
     const s1 = stepGesture(
@@ -354,7 +355,15 @@ describe("GestureState card_pressed -> dragging_nodes -> followers, clamping, Al
     assert.equal(tiny.next.kind, "card_pressed")
     assert.equal(findCmd(tiny, "drag_start"), undefined)
 
-    // Reaching DRAG_PX transitions to dragging_nodes, emits drag_start + drag_move with follower.
+    // Reaching exact DRAG_PX (still < TAP_PX) enters dragging_nodes AND clears lastCardTap so a micro-drag never double-taps.
+    const microDrag = stepGesture(s1.next, moveEvent({ client: { x: 150 + DRAG_PX, y: 150 } }), env)
+    assert.equal(microDrag.next.kind, "dragging_nodes")
+    assert.equal(findCmd(microDrag, "record_card_tap")?.tap, null)
+    const microMove = findCmd(microDrag, "drag_move")
+    assert.equal(microMove?.all[0].selected, true, "dragged unselected card must stay selected on first drag_move")
+    assert.equal(microMove?.all[1].selected, false, "unselected follower must not retain stale selected=true")
+
+    // Larger drag move with Alt-copy carries follower with accurate selection flags.
     const started = stepGesture(s1.next, moveEvent({ client: { x: 180, y: 170 }, altKey: true }), env)
     assert.equal(started.next.kind, "dragging_nodes")
     assert.equal(findCmd(started, "record_card_tap")?.tap, null)
@@ -362,6 +371,8 @@ describe("GestureState card_pressed -> dragging_nodes -> followers, clamping, Al
     const moveCmd = findCmd(started, "drag_move")
     assert.equal(moveCmd?.altCopy, true)
     assert.equal(moveCmd?.all.length, 2)
+    assert.equal(moveCmd?.all[0].selected, true)
+    assert.equal(moveCmd?.all[1].selected, false)
     assert.deepEqual(moveCmd?.all[0].position, { x: 130, y: 120 })
     assert.deepEqual(moveCmd?.all[1].position, { x: 340, y: 120 })
 

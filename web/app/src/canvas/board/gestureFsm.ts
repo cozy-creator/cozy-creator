@@ -120,8 +120,13 @@ export const PART_TAP_HANDLERS: Record<Part, PartTapHandler> = {
 
 const distance = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y)
 const isModified = (e: { shiftKey: boolean; ctrlKey: boolean; metaKey: boolean }) => e.shiftKey || e.ctrlKey || e.metaKey
-const cloneNodes = (nodes: readonly ElementNode[]): ElementNode[] =>
-  nodes.map((node) => ({ ...node, position: { ...node.position }, bounds: { ...node.bounds } }))
+const cloneNodes = (nodes: readonly ElementNode[], selectedIds?: ReadonlySet<string>): ElementNode[] =>
+  nodes.map((node) => ({
+    ...node,
+    selected: selectedIds ? selectedIds.has(node.id) : node.selected,
+    position: { ...node.position },
+    bounds: { ...node.bounds },
+  }))
 
 export const activePointerId = (state: GestureState): number | null =>
   state.kind === "idle" || state.kind === "cropping" ? null : state.pointerId
@@ -251,7 +256,7 @@ function stepPointerDown(
     const draggable = !mod && !ACTION_PARTS.has(event.hit.part)
     if (draggable) commands.push({ type: "capture_pointer" })
     return {
-      next: { kind: "card_pressed", pointerId: event.pointerId, hit: event.hit, node: event.node, origin: event.client, worldStart: env.screenToWorld(event.client), nodes: cloneNodes(picked), followers: cloneNodes(env.followersOf(picked)), draggable },
+      next: { kind: "card_pressed", pointerId: event.pointerId, hit: event.hit, node: event.node, origin: event.client, worldStart: env.screenToWorld(event.client), nodes: cloneNodes(picked, nextSelected), followers: cloneNodes(env.followersOf(picked), nextSelected), draggable },
       commands,
     }
   }
@@ -306,10 +311,12 @@ function stepPointerMove(
     }
     case "card_pressed": {
       const dist = distance(event.client, state.origin)
-      const commands: GestureCommand[] = dist >= TAP_PX ? [{ type: "record_card_tap", tap: null }] : []
+      const clearTap = dist >= TAP_PX
+      const commands: GestureCommand[] = clearTap ? [{ type: "record_card_tap", tap: null }] : []
       if (!state.draggable || env.activeTouchCount > 1 || dist < DRAG_PX) return { next: state, commands }
       const moveCmd = buildDragMove(state.nodes, state.followers, state.worldStart, event.client, event.altKey, env)
       if (!moveCmd) return { next: state, commands }
+      if (!clearTap) commands.push({ type: "record_card_tap", tap: null })
       commands.push({ type: "drag_start", nodes: state.nodes }, moveCmd, { type: "invalidate" })
       return { next: { kind: "dragging_nodes", pointerId: state.pointerId, origin: state.origin, worldStart: state.worldStart, nodes: state.nodes, followers: state.followers }, commands }
     }

@@ -153,7 +153,7 @@ export function Stage(props: StageProps) {
     const runContext = createRunContextCache({
       client,
       queries,
-      projectId: store.projectId,
+      projectId: () => store.projectId,
       tools: () => store.tools.get(),
       invalidate,
     })
