@@ -1057,15 +1057,22 @@ pub type LoadedPddBundle = (strassen::prelude::HostTensor, Value);
 pub fn load_model_adapter_bundle(
     model_label: &str,
     lora_slots: &[(String, Arc<Checkpoint>, f32)],
+    weights: &dyn strassen::author::WeightResolver,
+    default_slot: &str,
 ) -> Result<(Arc<LoraSet>, Option<LoadedPddBundle>)> {
     if lora_slots.is_empty() {
         return Ok((LoraSet::empty_arc(), None));
     }
-    let any_pdd = lora_slots
+    let mut owners = lora_slots
         .iter()
-        .any(|(_, ck, _)| strassen_model::checkpoint_has_pdd_markers(ck));
-    if !any_pdd {
+        .filter(|(_, ck, _)| strassen_model::checkpoint_has_pdd_markers(ck));
+    let Some((owner, _, _)) = owners.next() else {
         return Ok((load_model_lora_set(model_label, lora_slots)?, None));
+    };
+    if let Some((other, _, _)) = owners.next() {
+        return Err(Error::Weights(format!(
+            "{model_label} multiple PDD owners: {owner} and {other}"
+        )));
     }
 
     let mut set = LoraSet::empty();
@@ -1115,7 +1122,21 @@ pub fn load_model_adapter_bundle(
         }
     }
 
-    Ok((Arc::new(set), pdd_bundle))
+    let (heads, plan) = pdd_bundle.ok_or_else(|| {
+        Error::Weights(format!("{model_label} missing PDD heads for {owner}"))
+    })?;
+    // Both loaders validate the leading dimension against the schedule. Check
+    // every head against the mounted projection before committing any overlay.
+    let projection = weights
+        .resolve(default_slot, "proj_out.weight")
+        .map_err(|e| Error::Weights(format!("{model_label} PDD projection: {e}")))?;
+    if projection.shape.as_deref() != Some(&heads.shape()[1..]) {
+        return Err(Error::Weights(format!(
+            "{model_label} PDD heads {:?} do not match {default_slot}:proj_out.weight {:?}",
+            heads.shape(), projection.shape
+        )));
+    }
+    Ok((Arc::new(set), Some((heads, plan))))
 }
 
 #[cfg(test)]

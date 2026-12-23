@@ -489,10 +489,15 @@ pub fn load_composed_checkpoint_loras(
         }
     }
 
-    let mut pdd_alias: Option<String> = ordered_aliases
-        .iter()
-        .find(|(_, _, is_pdd, _)| *is_pdd)
-        .map(|(a, _, _, _)| a.clone());
+    // A composed checkpoint has one schedule and one bank of output heads.
+    // Resolve active aliases before reading any factors, never last-writer-wins.
+    let mut owners = ordered_aliases.iter().filter(|(_, _, is_pdd, _)| *is_pdd);
+    let mut pdd_alias = owners.next().map(|(alias, ..)| alias.clone());
+    if let (Some(first), Some((second, ..))) = (&pdd_alias, owners.next()) {
+        return Err(Error::Weights(format!(
+            "multiple PDD owners in {component}: {first} and {second}"
+        )));
+    }
     if has_pdd_markers && pdd_alias.is_none() {
         let candidates: Vec<&str> = ordered_aliases
             .iter()
@@ -522,7 +527,11 @@ pub fn load_composed_checkpoint_loras(
                 continue;
             }
             let read_tensor = |suffix: &str| -> Result<(Vec<usize>, Vec<f32>)> {
+                // Engine grafts target.role.adapter_N.weight. Older composed
+                // checkpoints may put the alias before the role.
+                let role = suffix.strip_suffix(".weight").unwrap_or(suffix);
                 let candidates = [
+                    format!("{}.{role}.{alias}.weight", entry.target),
                     format!("{}.{}.{suffix}", entry.target, alias),
                     format!("{}.{}.{suffix}", target, alias),
                     format!("{component}.{}.{}.{suffix}", target, alias),
@@ -636,7 +645,7 @@ pub fn read_pdd_plan(raw_json: &[u8]) -> Result<PddPlan> {
     let parsed: RawPdd = serde_json::from_slice(raw_json)
         .map_err(|e| Error::Weights(format!("invalid pdd_config.json: {e}")))?;
     if parsed.pdd_num_steps == 0
-        || parsed.pdd_sigmas.len() != parsed.pdd_num_steps + 1
+        || parsed.pdd_num_steps.checked_add(1) != Some(parsed.pdd_sigmas.len())
         || parsed.pdd_block_size != 1
     {
         return Err(Error::Weights(format!(
