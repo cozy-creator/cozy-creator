@@ -31,7 +31,7 @@ interface host {
         read-bytes: func() -> result<list<u8>, error>;
     }
 
-    /// Request to a local Cozy LLM/VLM model (e.g. `_/qwen3.6/ask`).
+    /// Request to a local Cozy LLM/VLM model (e.g. `_/qwen3.5/ask`).
     record llm-request {
         model: option<string>,
         system: option<string>,
@@ -174,7 +174,7 @@ package cozy:workflow@0.2.0 {
             artifacts: list<artifact>,
         }
 
-        /// Request to a local Cozy LLM/VLM model (e.g. `_/qwen3.6/ask`).
+        /// Request to a local Cozy LLM/VLM model (e.g. `_/qwen3.5/ask`).
         record llm-request {
             model: option<string>,
             system: option<string>,

@@ -231,8 +231,10 @@ struct Live {
     slow_asked: Option<Instant>,
     /// The last wait its machine named that its log kept (`wait_said`).
     said_wait: Option<String>,
-    /// Each text output's words so far, by (output, item), while it runs (xs-209): memory only, never its record's.
-    text: BTreeMap<(String, u32), String>,
+    /// What its text outputs said so far, and thought, while it runs (xs-209): memory only, never its record's. All of it is one
+    /// attempt's answer: `attempt`, the first that said so.
+    words: Words,
+    attempt: u32,
     /// Monotonic sequence counter for committed `Event::OutputTextDelta` notifications on this run.
     text_seq: u64,
 }
@@ -246,9 +248,69 @@ impl Live {
     }
 }
 
+/// Whose words they are: an output, an item of it, and whether they are what it thought before it answered.
+type Speaker = (String, u32, bool);
+type Words = BTreeMap<Speaker, String>;
+
+/// The item an output's words are: a list's by its place in it.
+fn item_of(output: &str, index: u32) -> String {
+    match index {
+        0 => output.to_owned(),
+        n => format!("{output}/{n}"),
+    }
+}
+
+/// Words of `attempt` that begin at byte `at` of what `speaker` said, as its followers hear them.
+fn heard_as(
+    (output, index, thinking): &Speaker,
+    attempt: u32,
+    at: usize,
+    delta: String,
+    sequence: u64,
+) -> Event {
+    let (output_index, item_id, at) = (index.saturating_sub(1), item_of(output, *index), at as u64);
+    match thinking {
+        true => Event::ReasoningTextDelta {
+            attempt,
+            output_index,
+            item_id,
+            delta,
+            byte_offset: at,
+        },
+        false => Event::OutputTextDelta {
+            attempt,
+            output_index,
+            item_id,
+            delta,
+            part_index: Some(0),
+            sequence: Some(sequence),
+            byte_offset: Some(at),
+        },
+    }
+}
+
+/// Its thinking and its words so far, whole, from where a follower opening now begins (xs-209).
+fn spoken(live: &Live) -> Vec<Event> {
+    let mut said: Vec<_> = live
+        .words
+        .iter()
+        .filter(|(_, text)| !text.is_empty())
+        .collect();
+    said.sort_by_key(|((_, _, thinking), _)| !thinking);
+    said.into_iter()
+        .map(|(speaker, text)| heard_as(speaker, live.attempt, 0, text.clone(), 0))
+        .collect()
+}
+
 /// A run's text outputs so far, as its record shows them.
-fn texts(text: &BTreeMap<(String, u32), String>) -> Vec<OutputText> {
-    text.iter().map(|((output, index), text)| OutputText { output: output.clone(), index: *index, text: text.clone() }).collect()
+fn texts(words: &Words) -> Vec<OutputText> {
+    (words.iter().filter(|((_, _, thinking), _)| !thinking))
+        .map(|((output, index, _), text)| OutputText {
+            output: output.clone(),
+            index: *index,
+            text: text.clone(),
+        })
+        .collect()
 }
 
 /// A log line at a level its followers are warned at, as `cozy run` says it.
@@ -384,6 +446,7 @@ const ANOTHER_RUN: &str = "another project's run";
 const LINE_MOVED_MS: i64 = 30_000;
 
 /// Why a driver's step stopped short of its run's end.
+#[derive(Debug)]
 enum Stop {
     /// No connection to the machine could be made.
     Unreachable(String),
@@ -1167,7 +1230,7 @@ impl Calcifer {
             match tail.recv().await {
                 Ok((run, event)) if run == *id && !matches!(event,
                     Event::Log { .. } | Event::Progress { .. } | Event::Waiting { .. } | Event::Arriving { .. } | Event::OutputDelta { .. } | Event::Call { .. }
-                    | Event::OutputTextDelta { .. }) => return,
+                    | Event::OutputTextDelta { .. } | Event::ReasoningTextDelta { .. }) => return,
                 Ok(_) => {}
                 Err(broadcast::error::RecvError::Lagged(_)) => return,
                 Err(broadcast::error::RecvError::Closed) => std::future::pending().await,
@@ -1494,7 +1557,7 @@ impl Calcifer {
             run.waiting.clone_from(&live.waiting);
             place = live.place;
             run.progress.clone_from(&live.progress);
-            run.text = texts(&live.text);
+            run.text = texts(&live.words);
             let said: Vec<Warning> = (live.warned.iter())
                 .filter(|text| !run.warnings.iter().any(|warning| warning.message == **text))
                 .map(|text| Warning { code: "log".into(), message: text.clone() })
@@ -1600,63 +1663,23 @@ impl Calcifer {
             .progress
             .clone()
             .map(|progress| Event::Progress { progress });
-        // Its words so far, whole, from where a follower opening now begins (xs-209).
-        let words = live
-            .text
-            .iter()
-            .filter(|(_, text)| !text.is_empty())
-            .map(|((output, index), text)| Event::OutputTextDelta {
-                output_index: index.saturating_sub(1),
-                item_id: if *index == 0 { output.clone() } else { format!("{output}/{index}") },
-                delta: text.clone(),
-                part_index: Some(0),
-                sequence: Some(0),
-                byte_offset: Some(0),
-            });
-        waiting.into_iter().chain(progress).chain(words).collect()
+        waiting.into_iter().chain(progress).chain(spoken(live)).collect()
     }
 
-    /// Current committed live text snapshot events for `id` (without waiting/progress).
+    /// What `id` has thought and said so far, whole.
     pub(crate) fn live_text(&self, id: &RunId) -> Vec<Event> {
-        let live = lock(&self.live);
-        let Some(live) = live.get(id) else {
-            return vec![];
-        };
-        live.text
-            .iter()
-            .filter(|(_, text)| !text.is_empty())
-            .map(|((output, index), text)| Event::OutputTextDelta {
-                output_index: index.saturating_sub(1),
-                item_id: if *index == 0 { output.clone() } else { format!("{output}/{index}") },
-                delta: text.clone(),
-                part_index: Some(0),
-                sequence: Some(0),
-                byte_offset: Some(0),
-            })
-            .collect()
-    }
-
-    /// Current committed live text for a specific `(item_id, output_index)` of `id`.
-    pub(crate) fn live_text_for(&self, id: &RunId, item_id: &str, output_index: u32) -> Option<String> {
-        let live = lock(&self.live);
-        let live = live.get(id)?;
-        live.text.iter().find_map(|((output, index), text)| {
-            let matches_idx = index.saturating_sub(1) == output_index;
-            let matches_item = match *index {
-                0 => item_id == output.as_str(),
-                n => item_id
-                    .strip_prefix(output.as_str())
-                    .and_then(|rest| rest.strip_prefix('/'))
-                    .and_then(|num| num.parse::<u32>().ok())
-                    == Some(n),
-            };
-            (matches_idx && matches_item).then(|| text.clone())
-        })
+        lock(&self.live).get(id).map(spoken).unwrap_or_default()
     }
 
     #[cfg(test)]
-    pub(crate) fn push_words_for_test(&self, id: &RunId, key: (String, u32), heard: &str, output_index: u32) {
-        self.words(id, key, heard, output_index);
+    pub(crate) fn push_words_for_test(&self, id: &RunId, attempt: u32, text: &str) {
+        let speaker = ("text".to_owned(), 0, false);
+        self.words(
+            id,
+            attempt,
+            &Words::from([(speaker.clone(), text.to_owned())]),
+            &speaker,
+        );
     }
 
     #[cfg(test)]
@@ -1943,7 +1966,7 @@ impl Calcifer {
     fn publish(&self, id: &RunId, events: Vec<Event>) {
         let (waiting, progress, text) = lock(&self.live)
             .get(id)
-            .map_or((None, None, vec![]), |live| (live.waiting.clone(), live.progress.clone(), texts(&live.text)));
+            .map_or((None, None, vec![]), |live| (live.waiting.clone(), live.progress.clone(), texts(&live.words)));
         for mut event in events {
             // An update settling frees the runs held behind it; one its machine took tells them it runs there (cl-1236).
             if let Event::InProgress { run, .. } | Event::Completed { run, .. } | Event::Failed { run, .. } | Event::Canceled { run, .. } = &event
@@ -1976,50 +1999,56 @@ impl Calcifer {
         }
     }
 
-    /// What a text output of run `id` says now, as a stream from its machine heard it whole (`heard`, xs-209): what Calcifer holds
-    /// of it grows to it, and the run's followers hear what it added. A stream that says what was held already (attached again) adds
-    /// nothing; one that says another text (the run began again) stands in for it, heard once it grows.
-    fn words(&self, id: &RunId, key: (String, u32), heard: &str, output_index: u32) {
-        let (delta, byte_offset, seq) = {
+    /// What run `id`'s outputs say now, as a stream of `attempt` from its machine heard them whole (`heard`), `speaker`'s words the
+    /// newest (xs-209): what Calcifer holds of them grows, and the run's followers hear what was added. A stream that says what is
+    /// held (attached again, or another attempt that answers the same) adds nothing. One that says anything else is another answer:
+    /// it takes the place of all that is held, and followers hear it from its start.
+    fn words(&self, id: &RunId, attempt: u32, heard: &Words, speaker: &Speaker) {
+        let news = {
             let mut live = lock(&self.live);
-            let entry = live.entry(id.clone()).or_default();
-            if entry.progress.is_none() {
-                entry.progress = Some(Progress {
-                    stage: "answering".into(),
+            let live = live.entry(id.clone()).or_default();
+            if live.progress.is_none() {
+                live.progress = Some(Progress {
+                    stage: if speaker.2 { "thinking" } else { "answering" }.into(),
                     at_ms: store::now_ms(),
                     ..Default::default()
                 });
             }
-            let held = entry.text.entry(key.clone()).or_default();
-            if heard.len() > held.len() && heard.starts_with(held.as_str()) {
-                let byte_offset = held.len() as u64;
-                let delta = heard[held.len()..].to_owned();
-                heard.clone_into(held);
-                let seq = entry.text_seq;
-                entry.text_seq = entry.text_seq.saturating_add(1);
-                (delta, byte_offset, seq)
-            } else {
-                if !held.starts_with(heard) {
-                    heard.clone_into(held);
-                }
+            if live.words.is_empty() {
+                live.attempt = attempt;
+            }
+            let (now, held) = (
+                heard[speaker].as_str(),
+                live.words.get(speaker).map_or("", String::as_str),
+            );
+            if held.starts_with(now) {
                 return;
             }
+            // It is past all that is held, so the stream has said every other item too.
+            let same = live
+                .words
+                .iter()
+                .all(|(other, words)| other == speaker || heard.get(other) == Some(words));
+            if let Some(added) = now.strip_prefix(held).filter(|_| same) {
+                let news = heard_as(
+                    speaker,
+                    live.attempt,
+                    held.len(),
+                    added.to_owned(),
+                    live.text_seq,
+                );
+                live.words.insert(speaker.clone(), now.to_owned());
+                live.text_seq += 1;
+                vec![news]
+            } else {
+                live.words.clone_from(heard);
+                live.attempt = attempt;
+                spoken(live)
+            }
         };
-        let item_id = match key.1 {
-            0 => key.0,
-            n => format!("{}/{n}", key.0),
-        };
-        let _ = self.events.send((
-            id.clone(),
-            Event::OutputTextDelta {
-                output_index,
-                item_id,
-                delta,
-                part_index: Some(0),
-                sequence: Some(seq),
-                byte_offset: Some(byte_offset),
-            },
-        ));
+        for event in news {
+            let _ = self.events.send((id.clone(), event));
+        }
     }
 
     /// The run waits no longer: its record says so, and its followers hear an empty reason.
@@ -3097,7 +3126,7 @@ impl Calcifer {
         };
         tokio::select! {
             biased;
-            followed = self.follow(&run.id, (machine, &sent), stream, link, wake, canceled, state_now) => followed,
+            followed = self.follow(run, machine, stream, link, wake, canceled, state_now) => followed,
             () = enrich => unreachable!(),
         }
     }
@@ -3219,8 +3248,8 @@ impl Calcifer {
     /// frames are live and never move the cursor past what is recorded.
     async fn follow(
         &self,
-        id: &RunId,
-        (machine, sent): (&str, &store::Sent),
+        run: &RunRow,
+        machine: &str,
         mut stream: impl Stream<Item = Result<v1::RunEvent, LinkError>> + Unpin,
         link: &Link,
         wake: &Notify,
@@ -3228,6 +3257,7 @@ impl Calcifer {
         mut state_now: String,
     ) -> Result<(), Stop> {
         use v1::Event as Frame;
+        let (id, sent, attempt) = (&run.id, run.sent_id(), run.attempt.max(1));
         const BATCH_MAX_FRAMES: usize = 256;
         const BATCH_MAX_AGE: Duration = Duration::from_millis(100);
         const HEARD_MAX_OUTPUTS: usize = 64;
@@ -3235,7 +3265,7 @@ impl Calcifer {
         let (mut batch, mut frames) = (Batch::default(), 0u64);
         let (mut batch_frames, mut batch_started): (usize, Option<Instant>) = (0, None);
         // Each text output's words as this stream heard them: one attached again hears them whole first (xs-209).
-        let mut heard: BTreeMap<(String, u32), String> = BTreeMap::new();
+        let mut heard = Words::new();
         // Why its machine says a finished run's outcome isn't sent, when it says (cl-806).
         let mut unsent = String::new();
         let unsent_said = |state_now: &str, unsent: &str| match unsent.is_empty() {
@@ -3257,7 +3287,7 @@ impl Calcifer {
                     _ = wake.notified() => {
                         let Some(run) = self.with_run_store(id.as_str(), |store| store.run(id.as_str()))? else { return Ok(()) };
                         // Ended here, or back in Calcifer's queue as its machine was lost (cl-1132): this attempt there is over.
-                        if run.state == State::Settled || run.machine.as_deref() != Some(machine) || run.sent_id() != *sent {
+                        if run.state == State::Settled || run.machine.as_deref() != Some(machine) || run.sent_id() != sent {
                             return Ok(());
                         }
                         if (run.cancel_requested || lock(&self.canceling).contains(id.as_str())) && !canceled {
@@ -3421,9 +3451,10 @@ impl Calcifer {
                     }
                     self.not_waiting(id)
                 }
-                Frame::OutputTextDelta(delta) => {
+                Frame::OutputTextDelta(delta) | Frame::ReasoningTextDelta(delta) => {
+                    let thinking = delta.kind == ::api::machine::REASONING_TEXT_DELTA;
                     let (output, index) = delta.output();
-                    let key = (output.to_owned(), index);
+                    let key = (output.to_owned(), index, thinking);
                     if !heard.contains_key(&key) && heard.len() >= HEARD_MAX_OUTPUTS {
                         continue;
                     }
@@ -3443,7 +3474,7 @@ impl Calcifer {
                         }
                         if take > 0 {
                             words.push_str(&delta.delta[..take]);
-                            self.words(id, key, words, delta.output_index);
+                            self.words(id, attempt, &heard, &key);
                         }
                     }
                     continue;

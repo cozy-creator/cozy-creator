@@ -49,8 +49,6 @@ const MAX_EVENTS_PER_WORKFLOW: usize = 4096;
 const MAX_WORKFLOW_MEMO_ENTRIES: usize = 1024;
 /// Prefix shared by all workflow-owned artifact leases (`wf-pin:...`, `wf-out:...`).
 const WORKFLOW_LEASE_PREFIX: &str = "wf-";
-/// Default Cozy LLM package/entrypoint used by `llm-ask` and `rewrite`.
-const DEFAULT_LLM_TARGET: &str = "_/qwen3.6/ask";
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -72,33 +70,6 @@ pub(crate) fn parse_tool_target(target: &str) -> Result<(String, String, Option<
         )
     })?;
     Ok((parsed.package, function, parsed.release))
-}
-
-fn resolve_llm_target(model: Option<&str>) -> String {
-    match model.map(str::trim).filter(|m| !m.is_empty()) {
-        Some(m) if m.contains('/') => m.to_owned(),
-        Some(m) => format!("{m}/ask"),
-        None => DEFAULT_LLM_TARGET.to_owned(),
-    }
-}
-
-fn extract_llm_text_from_value(val: &serde_json::Value) -> Option<String> {
-    if let Some(s) = val.as_str() {
-        return Some(s.to_owned());
-    }
-    let obj = val.as_object()?;
-    if let Some(s) = obj.get("texts").and_then(|v| v.as_array()).and_then(|a| a.first()).and_then(|v| v.as_str()) {
-        return Some(s.to_owned());
-    }
-    ["text", "response", "output", "content", "answer"]
-        .into_iter()
-        .find_map(|k| obj.get(k).and_then(serde_json::Value::as_str).map(str::to_owned))
-}
-
-fn extract_llm_response_text(val: &serde_json::Value) -> Option<String> {
-    val.get("result")
-        .and_then(extract_llm_text_from_value)
-        .or_else(|| extract_llm_text_from_value(val))
 }
 
 /// Sandbox resource caps for a detached workflow execution.
@@ -205,58 +176,18 @@ pub(crate) trait WorkflowDispatcher: Send + Sync {
         timed_out: &AtomicBool,
         on_starting: &dyn Fn(&str) -> Result<(), String>,
     ) -> Result<LlmResponse, HostError> {
-        let target = resolve_llm_target(req.model.as_deref());
-        let mut payload = serde_json::Map::new();
-        payload.insert("prompt".into(), serde_json::Value::String(req.prompt.clone()));
-        if !req.images.is_empty() {
-            payload.insert("images".into(), serde_json::json!(req.images));
-        }
-        if let Some(ref system) = req.system {
-            payload.insert("system".into(), serde_json::Value::String(system.clone()));
-        }
-        if let Some(max_tokens) = req.max_tokens {
-            payload.insert("max_tokens".into(), serde_json::json!(max_tokens));
-        }
-        if let Some(temperature) = req.temperature {
-            payload.insert("temperature".into(), serde_json::json!(temperature));
-        }
-        if let Some(trimmed) = req.json_schema.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let schema_val: serde_json::Value = serde_json::from_str(trimmed)
-                .map_err(|e| HostError::invalid_input(format!("llm-ask json_schema is not valid JSON: {e}")))?;
-            if !schema_val.is_object() {
-                return Err(HostError::invalid_input("llm-ask json_schema must be a JSON object"));
-            }
-            payload.insert("schema".into(), schema_val);
-        }
+        let target = req.target();
         let (_, output) = self.call_tool(
             workflow_id,
             step_index,
             &target,
-            &serde_json::Value::Object(payload).to_string(),
+            &req.ask_input()?,
             prior_child_runs,
             cancel_flag,
             timed_out,
             on_starting,
         )?;
-        let parsed = serde_json::from_str::<serde_json::Value>(&output.result_json).ok();
-        let text = parsed
-            .as_ref()
-            .and_then(extract_llm_response_text)
-            .unwrap_or(output.result_json);
-        let finish_reason = parsed
-            .as_ref()
-            .and_then(|v| {
-                v.get("result")
-                    .and_then(|r| r.get("finish_reason"))
-                    .or_else(|| v.get("finish_reason"))
-                    .and_then(serde_json::Value::as_str)
-            })
-            .map(str::to_owned);
-        Ok(LlmResponse {
-            text,
-            model: target,
-            finish_reason,
-        })
+        Ok(LlmResponse::from_result(target, output.result_json))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2667,7 +2598,7 @@ impl WorkflowHostBackend for EngineWorkflowBackend {
     }
 
     fn llm_ask(&mut self, req: LlmRequest) -> Result<LlmResponse, HostError> {
-        let target = resolve_llm_target(req.model.as_deref());
+        let target = req.target();
         self.execute_with_step(&target, |step_index, prior_child_runs, on_starting| {
             self.dispatcher.llm_ask(
                 &self.workflow_id,
@@ -4560,7 +4491,7 @@ mod tests {
             ) -> Result<(String, CallOutput), HostError> {
                 self.0.lock().unwrap().push((target.to_owned(), input_json.to_owned()));
                 let parsed: serde_json::Value = serde_json::from_str(input_json).unwrap();
-                assert_eq!(target, "_/qwen3.6/ask");
+                assert_eq!(target, "_/qwen3.5/ask");
                 assert!(parsed.get("instructions").is_none() && parsed.get("json_schema").is_none());
                 assert!(parsed.get("prompt").and_then(|v| v.as_str()).is_some());
                 let body = if parsed.get("schema").is_some() {

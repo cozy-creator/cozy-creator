@@ -9,6 +9,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+use serde_json::{Map, Value, json};
+
 #[cfg(feature = "wasm")]
 use crate::{
     EventBudget, MAX_ARTIFACT_HANDLES, MAX_LOG_BYTES, MAX_MEMO_VALUE_BYTES,
@@ -60,6 +62,89 @@ pub struct LlmResponse {
     pub text: String,
     pub model: String,
     pub finish_reason: Option<String>,
+}
+
+/// The language model asked when a request names none.
+const DEFAULT_LLM_TARGET: &str = "_/qwen3.5/ask";
+
+impl LlmRequest {
+    /// The function this question goes to.
+    pub fn target(&self) -> String {
+        match self
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            Some(m) if m.contains('/') => m.to_owned(),
+            Some(m) => format!("{m}/ask"),
+            None => DEFAULT_LLM_TARGET.to_owned(),
+        }
+    }
+
+    /// Its input, as a language model's `ask` declares it.
+    pub fn ask_input(&self) -> Result<String, HostError> {
+        let mut input = Map::new();
+        input.insert("prompt".into(), json!(self.prompt));
+        if !self.images.is_empty() {
+            input.insert("images".into(), json!(self.images));
+        }
+        if let Some(system) = &self.system {
+            input.insert("system".into(), json!(system));
+        }
+        if let Some(max_tokens) = self.max_tokens {
+            input.insert("max_tokens".into(), json!(max_tokens));
+        }
+        if let Some(temperature) = self.temperature {
+            input.insert("temperature".into(), json!(temperature));
+        }
+        if let Some(schema) = self
+            .json_schema
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let schema: Value = serde_json::from_str(schema).map_err(|e| {
+                HostError::invalid_input(format!("llm-ask json_schema is not valid JSON: {e}"))
+            })?;
+            if !schema.is_object() {
+                return Err(HostError::invalid_input(
+                    "llm-ask json_schema must be a JSON object",
+                ));
+            }
+            input.insert("schema".into(), schema);
+        }
+        api::builtins::plain_sampling(&self.target(), &mut input);
+        Ok(Value::Object(input).to_string())
+    }
+}
+
+impl LlmResponse {
+    /// The answer in a finished call's result: the function's own result, or a run's record that holds it as `result`.
+    pub fn from_result(model: String, result_json: String) -> Self {
+        fn text(value: &Value) -> Option<String> {
+            if let Some(text) = value.as_str() {
+                return Some(text.to_owned());
+            }
+            value["texts"][0].as_str().map(str::to_owned).or_else(|| {
+                ["text", "response", "output", "content", "answer"]
+                    .into_iter()
+                    .find_map(|key| value[key].as_str().map(str::to_owned))
+            })
+        }
+        let parsed: Value = serde_json::from_str(&result_json).unwrap_or_default();
+        let finish_reason = parsed["result"]["finish_reason"]
+            .as_str()
+            .or_else(|| parsed["finish_reason"].as_str())
+            .map(str::to_owned);
+        Self {
+            text: text(&parsed["result"])
+                .or_else(|| text(&parsed))
+                .unwrap_or(result_json),
+            model,
+            finish_reason,
+        }
+    }
 }
 
 /// Request to rewrite a prompt for a target model (`rewrite`).

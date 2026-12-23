@@ -2311,7 +2311,21 @@ pub struct Qwen3AskPromptsItem {
     pub videos: Option<Vec<MediaInput>>,
 }
 
-/// Request payload for `qwen3/ask`: Answer each prompt about its text, images and videos, all prompts in one pass.
+/// Structured field payload for `Qwen3AskMessagesItem`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Qwen3AskMessagesItem {
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<Vec<MediaInput>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub videos: Option<Vec<MediaInput>>,
+}
+
+/// Request payload for `qwen3/ask`: Answer a prompt, a batch of prompts, or the next turn of a conversation, about text, images and videos.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Qwen3AskRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2322,6 +2336,9 @@ pub struct Qwen3AskRequest {
     pub videos: Option<Vec<MediaInput>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompts: Option<Vec<Qwen3AskPromptsItem>>,
+    /// The whole conversation so far, oldest first, ending with a `user` turn. Send it again with each new turn. An `assistant` turn's `thinking` is what it thought before `text`; each model keeps or drops it as its own template does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages: Option<Vec<Qwen3AskMessagesItem>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2448,7 +2465,21 @@ pub struct Qwen35AskPromptsItem {
     pub videos: Option<Vec<MediaInput>>,
 }
 
-/// Request payload for `qwen3.5/ask`: Answer each prompt about its text, images and videos, all prompts in one pass.
+/// Structured field payload for `Qwen35AskMessagesItem`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Qwen35AskMessagesItem {
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<Vec<MediaInput>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub videos: Option<Vec<MediaInput>>,
+}
+
+/// Request payload for `qwen3.5/ask`: Answer a prompt, a batch of prompts, or the next turn of a conversation, about text, images and videos.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Qwen35AskRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2459,6 +2490,9 @@ pub struct Qwen35AskRequest {
     pub videos: Option<Vec<MediaInput>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompts: Option<Vec<Qwen35AskPromptsItem>>,
+    /// The whole conversation so far, oldest first, ending with a `user` turn. Send it again with each new turn. An `assistant` turn's `thinking` is what it thought before `text`; each model keeps or drops it as its own template does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages: Option<Vec<Qwen35AskMessagesItem>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

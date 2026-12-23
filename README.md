@@ -71,6 +71,7 @@ or `./script.py/function`: each is sent by content, so Calcifer, here or on anot
 of yours. A run is followed to its end; Ctrl-C stops following, never the run, and `cozy run watch <N>` picks
 it up again. `-o <dir>` downloads its outputs, on `cozy run` and `cozy run watch`. A video's frames are a box
 of the project mentioned with them, `clip='<match:48-144>'`, cut before it's sent.
+`cozy chat` talks with a language model (`qwen3.5/ask` unless you name another): the answer comes as it is written, Ctrl-C stops it, and `/help` lists the rest (pictures, videos, asking again, saving). Off a terminal, each line of stdin is one turn, and `--json` prints one object a turn.
 With no `--on`, a run goes to the machine that quotes the soonest finish, and that machine chooses how many
 GPUs it uses.
 

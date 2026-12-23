@@ -1477,6 +1477,9 @@ fn cli_ev025_pruned_subcommands_abort_early_flags_and_bench_rc_with_comfyui_dry_
             "--with-comfyui",
             "--dry-run",
         ])
+        // The installed `cozy` would start Calcifer, and leave it running, to look for this pod.
+        .arg("--cozy-bin")
+        .arg(dir.path().join("no-cozy"))
         .output()
         .expect("run cozy-eval bench rc --with-comfyui --dry-run");
     assert!(

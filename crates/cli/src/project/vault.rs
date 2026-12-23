@@ -499,7 +499,7 @@ async fn unlock(ctx: &Context, path: &str, args: Unlock) -> Result<ExitCode, Err
     change(ctx, path, request, None).await
 }
 
-fn resolve_project_target(
+pub(super) fn resolve_project_target(
     directory: Option<PathBuf>,
     project: Option<String>,
 ) -> Result<String, Error> {

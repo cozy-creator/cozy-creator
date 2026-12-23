@@ -74,6 +74,7 @@ const ANNOTATIONS: &[(&str, Annotation)] = &[
     ("run cancel", meta(Mutability::MutatesProject, Cost::None, false, false)),
     ("run retry", meta(Mutability::MutatesProject, Cost::MayIncurCloudSpend, false, false)),
     ("run release", meta(Mutability::MutatesCloud, Cost::None, false, false)),
+    ("chat", meta(Mutability::MutatesProject, Cost::MayIncurCloudSpend, true, true)),
     ("workflow", meta(Mutability::ReadOnly, Cost::None, false, false)),
     ("workflow run", meta(Mutability::MutatesCloud, Cost::MayIncurCloudSpend, false, false)),
     ("workflow watch", meta(Mutability::ReadOnly, Cost::None, false, false)),

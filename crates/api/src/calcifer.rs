@@ -18,6 +18,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{Digest, RunId};
 
+mod heard;
+pub use heard::{Heard, News};
 pub mod inspect;
 pub mod hub;
 pub mod project;
@@ -1175,9 +1177,12 @@ pub enum Event {
     #[serde(rename = "run.arriving")]
     Arriving { progress: Progress },
     /// Words a text output made, as the Responses API's `response.output_text.delta` says them (xs-209): live, appended to what came
-    /// before. `item_id` is the output's name, `<name>/<n>` for a list's item `n`.
+    /// before. `item_id` is the output's name, `<name>/<n>` for a list's item `n`. `attempt` is which attempt at the run says so: a
+    /// later one that answers otherwise begins every item's words again, and those before them are no part of its answer. One that
+    /// says the same goes on from them.
     #[serde(rename = "output_text.delta")]
     OutputTextDelta {
+        attempt: u32,
         output_index: u32,
         item_id: String,
         delta: String,
@@ -1187,6 +1192,16 @@ pub enum Event {
         sequence: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         byte_offset: Option<u64>,
+    },
+    /// What a model thinks before it answers, live and appended as `output_text.delta` is, but never part of the answer: no record
+    /// or result holds it. `byte_offset` counts the thinking alone.
+    #[serde(rename = "reasoning_text.delta")]
+    ReasoningTextDelta {
+        attempt: u32,
+        output_index: u32,
+        item_id: String,
+        delta: String,
+        byte_offset: u64,
     },
 }
 
@@ -1260,7 +1275,8 @@ impl Event {
             | Event::Call {
                 sequence_number, ..
             } => Some(*sequence_number),
-            Event::Progress { .. } | Event::Waiting { .. } | Event::Arriving { .. } | Event::OutputTextDelta { .. } => None,
+            Event::Progress { .. } | Event::Waiting { .. } | Event::Arriving { .. } | Event::OutputTextDelta { .. }
+            | Event::ReasoningTextDelta { .. } => None,
         }
     }
 

@@ -3,6 +3,7 @@
 use super::Runs;
 use crate::{
     api::auth::VerifiedActor,
+    execution::{Said, Words},
     gpu_service::{without_gpus, KeptMember, Level},
     journal::{Execution, State},
     objects::refusal,
@@ -15,7 +16,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     io::{self, Read},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tensorfs::format::ObjectRef;
 use tensorfs::sha256;
@@ -1137,22 +1138,49 @@ impl Runs {
         }
         Ok(items)
     }
-    /// Up to 256 of the run's stored events after `after`, waiting up to 30 s for news when there is
-    /// none: no event, and no words its follower hasn't heard (`heard`). Also the run's id here.
-    fn log_page(&self, actor: VerifiedActor, id: &str, after: u64, heard: &BTreeMap<(String, u32), usize>) -> Result<(stored::LogPage, String), Error> {
+    /// Up to 256 of the run's stored events after those `log` has read, waiting up to 30 s for news when there is
+    /// none: no event, and no words it hasn't heard. Also the run's id here.
+    fn log_page(&self, actor: VerifiedActor, id: &str, log: &mut Log) -> Result<(stored::LogPage, String), Error> {
+        const LOOK_AGAIN: Duration = Duration::from_secs(30);
         let engine = &self.service.engine;
-        let mut record = self.record(actor, id)?;
-        let quiet = |record: &Execution| !record.state.terminal() && record.revision <= after && !engine.texts_untold(&record.id, heard);
-        if quiet(&record) {
-            let epoch = engine.observed_epoch();
-            record = self.record(actor, id)?;
-            if quiet(&record) {
-                engine.wait_observed(epoch, Some(Duration::from_secs(30)));
-                record = self.record(actor, id)?;
+        // The record holds the run's whole input, a chat's every turn: it is read again when something in it moved, never for words.
+        let mut waited = false;
+        if let Some((own, read_at)) = log.looked.take() {
+            let until = Instant::now() + LOOK_AGAIN;
+            loop {
+                let seen = engine.cursor();
+                if seen.observed != read_at {
+                    break;
+                }
+                if engine.texts_untold(&own, &log.heard) {
+                    log.looked = Some((own.clone(), read_at));
+                    return Ok((stored::LogPage { next_after: log.after, ..Default::default() }, own));
+                }
+                // A stop is set before it wakes these: one seen here is never waited through.
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() || self.service.stopping() {
+                    break;
+                }
+                // Another run's words wake this too, and are no news.
+                engine.wait_told(seen, Some(left));
+                waited = true;
             }
         }
-        let own = record.id.clone();
-        self.log_after(record, after).map(|page| (page, own))
+        // Read before the record: what moves meanwhile is read at the next look.
+        let mut seen = engine.cursor();
+        let mut record = self.record(actor, id)?;
+        let quiet = !record.state.terminal() && record.revision <= log.after && !engine.texts_untold(&record.id, &log.heard);
+        if quiet && !waited && !self.service.stopping() {
+            engine.wait_told(seen, Some(LOOK_AGAIN));
+            seen = engine.cursor();
+            record = self.record(actor, id)?;
+        }
+        let (own, terminal) = (record.id.clone(), record.state.terminal());
+        let page = self.log_after(record, log.after)?;
+        if !terminal && page.next_after >= page.head_sequence {
+            log.looked = Some((own.clone(), seen.observed));
+        }
+        Ok((page, own))
     }
 
     fn log_after(&self, record: Execution, after: u64) -> Result<stored::LogPage, Error> {
@@ -1536,8 +1564,10 @@ pub(crate) struct Log {
     /// them appends.
     parts: HashMap<(String, u32), Parts>,
     /// How much of each text output's words it heard (bytes), and how many deltas (xs-209).
-    heard: BTreeMap<(String, u32), usize>,
+    heard: BTreeMap<Words, usize>,
     said: u64,
+    /// The run's own id and the cursor (`execution::Cursor::observed`) its record was last read whole at.
+    looked: Option<(String, u64)>,
 }
 impl Log {
     fn event(&mut self, event: stored::LogEvent) -> Option<v1::RunEvent> {
@@ -1701,7 +1731,7 @@ impl Runs {
     /// The next events of `actor`'s run `id` after those `log` has read (`api::machine`), waiting
     /// up to 30 s for one. Its outcome ends it.
     pub(crate) fn read(&self, actor: VerifiedActor, id: &str, log: &mut Log) -> Result<Vec<v1::RunEvent>, Error> {
-        let (page, own) = self.log_page(actor, id, log.after, &log.heard)?;
+        let (page, own) = self.log_page(actor, id, log)?;
         let mut events = vec![];
         for event in page.events {
             log.after = log.after.max(event.sequence);
@@ -1730,11 +1760,15 @@ impl Runs {
         log.after = log.after.max(page.next_after);
         // The words its text outputs made since this follower last heard (xs-209), from memory, ahead of its outcome.
         let mut said = vec![];
-        for (output, index, byte_offset, delta) in self.service.engine.texts_after(&own, &mut log.heard) {
+        for ((output, index, kind), byte_offset, delta) in self.service.engine.texts_after(&own, &mut log.heard) {
             let delta = v1::OutputTextDelta::new(&output, index, delta, log.said)
                 .with_byte_offset(byte_offset);
             log.said += 1;
-            said.push(v1::RunEvent { sequence: 0, at_ms: now_ms() as i64, event: v1::Event::OutputTextDelta(delta) });
+            let event = match kind {
+                Said::Answer => v1::Event::OutputTextDelta(delta),
+                Said::Thinking => v1::Event::ReasoningTextDelta(delta.reasoning()),
+            };
+            said.push(v1::RunEvent { sequence: 0, at_ms: now_ms() as i64, event });
         }
         let at = events.iter().position(|event| matches!(event.event, v1::Event::Outcome(_))).unwrap_or(events.len());
         events.splice(at..at, said);

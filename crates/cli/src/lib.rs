@@ -11,6 +11,7 @@ use api::{
 
 mod account;
 mod calcifer_client;
+mod chat;
 mod compare;
 mod completion;
 mod context;
@@ -89,6 +90,8 @@ enum Command {
     Compare(compare::Args),
     /// Run a function in the current project.
     Run(run::Args),
+    /// Chat with a language model.
+    Chat(chat::Args),
     /// Run and monitor detached sandboxed `.wasm` workflows.
     Workflow(workflow::Args),
     /// List the current project's nodes, or print named ones whole as a file.
@@ -316,6 +319,7 @@ fn usage_error(error: &clap::Error, arguments: &[std::ffi::OsString]) -> Error {
 async fn dispatch(ctx: &Context, command: Command) -> Result<ExitCode, Error> {
     match command {
         Command::Run(args) => run::exec(ctx, args).await,
+        Command::Chat(args) => chat::exec(ctx, args).await,
         Command::Workflow(args) => workflow::exec(ctx, args).await,
         Command::Get(args) => node::get(ctx, args).await,
         Command::Explain(args) => node::explain(ctx, args).await,

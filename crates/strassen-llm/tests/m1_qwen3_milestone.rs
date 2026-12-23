@@ -858,8 +858,9 @@ fn m1_stop_string_holdback_greedy_penalties_grammar_and_sampling() {
                 )
                 .await?;
             assert_eq!(
-                out_pen.tokens[0], id_alt as u32,
-                "presence penalty MUST apply before Greedy selection"
+                out_pen.tokens,
+                vec![id_loop as u32, id_alt as u32],
+                "presence applies before Greedy selection, and only to what the reply already said"
             );
 
             // 3. Grammar::Tokens constrains selection strictly to allowed token IDs.
@@ -1541,7 +1542,7 @@ fn m1_hf_config_tokenizer_and_safetensors_dir_end_to_end() {
 }
 
 #[test]
-fn repetition_and_presence_penalties_cover_full_sequence_beyond_64_tokens() {
+fn repeat_penalty_covers_the_conversation_and_presence_only_the_reply() {
     // Regression control (cr-445 / Claude Part-1 Bug 4): token #0 occurring at position 0 must
     // STILL be penalized at position 100 (well beyond the old hardcoded 64-token window!).
     let tok = make_tokenizer();
@@ -1653,8 +1654,7 @@ fn repetition_and_presence_penalties_cover_full_sequence_beyond_64_tokens() {
     .unwrap();
     assert_eq!(out_unpen.tokens, vec![id_hello as u32]);
 
-    // Control 2: `Penalties::default()` with `presence: 3.0` -> `hello` at pos 0 IS penalized at
-    // pos 100 (`10.0 - 3.0 = 7.0 < 8.5`), so `alt` wins!
+    // Control 2: `presence: 3.0` would drop `hello` to 7.0 < 8.5, but only the prompt said it.
     let with_presence = GenerateOptions {
         sampling: Sampling::Greedy,
         penalties: Penalties {
@@ -1672,8 +1672,8 @@ fn repetition_and_presence_penalties_cover_full_sequence_beyond_64_tokens() {
     .unwrap();
     assert_eq!(
         out_pres.tokens,
-        vec![id_alt as u32],
-        "token #0 must still be penalized by presence penalty at token #100!"
+        vec![id_hello as u32],
+        "the user's own words are not penalized"
     );
 
     // Control 3: `Penalties::default()` with `repeat: 1.5` -> `hello` at pos 0 IS penalized

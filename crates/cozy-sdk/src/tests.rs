@@ -182,6 +182,8 @@ fn target_normalization_and_wasm_validation_work() {
     assert_eq!(sha.len(), 64);
 }
 
+const ASKED: &str = "```json\n{\"passed\": true, \"score\": 9.5, \"feedback\": \"crisp\"}\n```";
+
 #[derive(Default)]
 struct MockServerState {
     in_flight: AtomicUsize,
@@ -224,15 +226,12 @@ async fn start_mock_calcifer() -> (String, Arc<MockServerState>) {
                         }));
                     }
 
-                    if target == "qwen4/ask" {
+                    if target == "qwen3.5/ask" {
                         return Json(json!({
                             "run": {
                                 "id": format!("run-{run_num}"),
-                                "status": "completed",
+                                "status": "in_progress",
                                 "target": target,
-                                "result": {
-                                    "text": "```json\n{\"passed\": true, \"score\": 9.5, \"feedback\": \"crisp\"}\n```"
-                                }
                             }
                         }));
                     }
@@ -258,6 +257,17 @@ async fn start_mock_calcifer() -> (String, Arc<MockServerState>) {
                     }))
                 },
             ),
+        )
+        .route(
+            "/v1/projects/{project}/runs/{run_id}/events",
+            get(|Path((_, id)): Path<(String, String)>| async move {
+                let said = |attempt: u32, delta: &str| json!({ "type": "output_text.delta", "attempt": attempt, "output_index": 0, "item_id": "texts/1", "delta": delta, "byte_offset": 0 });
+                let run = json!({ "id": id, "status": "completed", "target": "qwen3.5/ask", "result": { "texts": [ASKED] } });
+                // The run starts over partway, and what the second attempt said comes again, as to a client that reconnects.
+                let events = [said(1, "It isn't"), said(2, &ASKED[..12]), said(2, ASKED), json!({ "type": "run.completed", "sequence_number": 1, "run": run })];
+                let sse: String = events.iter().map(|event| format!("data: {event}\n\n")).collect();
+                ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], sse)
+            }),
         )
         .route(
             "/v1/projects/{project}/runs/{run_id}/outputs/{name}",
@@ -494,6 +504,14 @@ async fn native_http_join_all_memo_ask_json_rewrite_workflows_and_raii_release()
         .unwrap();
     assert!(verdict.passed);
     assert_eq!(verdict.score, 9.5);
+    let asked = ctx
+        .call(CallSpec::new(
+            "qwen3.5/ask",
+            json!({ "prompt": "Grade it" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(asked.streamed_text, ASKED);
 
     // 5. Typed models() upscale + emit_output persists final while dropping rejected candidate releases it
     let mut final_art = ctx

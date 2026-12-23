@@ -780,6 +780,10 @@ class RunEvent:
     output_index: int | None = None
     item_id: str | None = None
     delta: str | None = None
+    attempt: int | None = None
+    """Which attempt at the run says `delta`: a later one starts every item's words over."""
+    byte_offset: int | None = None
+    """Where `delta` begins in its item's words, in UTF-8 bytes."""
     progress: Progress | None = None
     reason: str | None = None
     level: str | None = None
@@ -806,6 +810,8 @@ class RunEvent:
             output_index=_as_opt_int(data.get("output_index")),
             item_id=_as_opt_str(data.get("item_id")),
             delta=_as_opt_str(data.get("delta")),
+            attempt=_as_opt_int(data.get("attempt")),
+            byte_offset=_as_opt_int(data.get("byte_offset")),
             progress=progress,
             reason=_as_opt_str(data.get("reason")),
             level=_as_opt_str(data.get("level")),
@@ -831,18 +837,22 @@ def parse_json_payload(raw_text: str) -> JsonValue:
         ) from exc
 
 
-def extract_text_result(result: JsonValue, streamed_text: str = "") -> str | None:
-    """Extract the primary text response from a settled run."""
+def _answer(result: JsonValue) -> str | None:
+    """The words a result answers with: a language model's first text, else those of a field that usually holds them."""
     if isinstance(result, str):
         return result
-    if isinstance(result, dict):
-        for key in ("text", "response", "output", "content", "answer"):
-            candidate = result.get(key)
-            if isinstance(candidate, str):
-                return candidate
-    if streamed_text:
-        return streamed_text
-    return None
+    if not isinstance(result, dict):
+        return None
+    texts = result.get("texts")
+    fields = (result.get(key) for key in ("text", "response", "output", "content", "answer"))
+    candidates = (*(texts[:1] if isinstance(texts, list) else ()), *fields)
+    return next((words for words in candidates if isinstance(words, str)), None)
+
+
+def extract_text_result(result: JsonValue, streamed_text: str = "") -> str | None:
+    """Extract the primary text response from a settled run."""
+    answer = _answer(result)
+    return answer if answer is not None else streamed_text or None
 
 
 def extract_structured_json(
@@ -861,15 +871,11 @@ def extract_structured_json(
             props = schema.get("properties")
             if isinstance(props, dict) and any(k in result for k in props):
                 return result
-        for key in ("text", "response", "output", "content", "answer"):
-            candidate = result.get(key)
-            if isinstance(candidate, str):
-                return parse_json_payload(candidate)
+    answer = _answer(result)
+    if answer is not None:
+        return parse_json_payload(answer)
+    if isinstance(result, (dict, list)):
         return result
-    if isinstance(result, list):
-        return result
-    if isinstance(result, str):
-        return parse_json_payload(result)
     if streamed_text:
         return parse_json_payload(streamed_text)
     if schema is not None:

@@ -107,6 +107,41 @@ class TransportFailure extends Error {
   }
 }
 
+/** What a run's text outputs have said: each word once, and all of them one attempt's, for a later one starts them over. */
+class Said {
+  private attempt = 0;
+  private readonly items = new Map<string, { index: number; text: string; bytes: number }>();
+
+  hear(event: RunEvent): void {
+    const { attempt, delta } = event;
+    if (attempt === undefined || delta === undefined || attempt < this.attempt) {
+      return;
+    }
+    if (attempt > this.attempt) {
+      this.attempt = attempt;
+      this.items.clear();
+    }
+    if (event.type !== "output_text.delta") {
+      return;
+    }
+    const index = event.output_index ?? 0;
+    const key = `${index}/${event.item_id ?? ""}`;
+    const item = this.items.get(key) ?? { index, text: "", bytes: 0 };
+    const known = item.bytes - (event.byte_offset ?? item.bytes);
+    if (known >= 0) {
+      const added = new TextEncoder().encode(delta).subarray(known);
+      item.text += new TextDecoder().decode(added);
+      item.bytes += added.length;
+    }
+    this.items.set(key, item);
+  }
+
+  text(): string {
+    const items = [...this.items.values()].sort((a, b) => a.index - b.index);
+    return items.map((item) => item.text).join("");
+  }
+}
+
 class CallBackoff {
   private made = 1;
   private nextDelayMs = BACKOFF_FIRST_MS;
@@ -1537,7 +1572,7 @@ export class CozyClient {
   ): Promise<{ run: RunRecord; streamedText: string }> {
     let current: RunRecord = initial;
     let outputs: OutputItem[] = [...(initial.output ?? [])];
-    const textChunks: string[] = [];
+    const said = new Said();
     let lastSeq = 0;
     let terminalSeen = false;
     let consecutiveDrops = 0;
@@ -1619,9 +1654,7 @@ export class CozyClient {
             outputs = mergeOutputs(outputs, event.item);
             current = { ...current, output: outputs };
           }
-          if (event.type === "output_text.delta" && typeof event.delta === "string") {
-            textChunks.push(event.delta);
-          }
+          said.hear(event);
           // Invoke user callback outside transient retry catch so callback exceptions propagate immediately.
           options.onEvent?.(event);
           if (
@@ -1646,7 +1679,7 @@ export class CozyClient {
         current.status === "failed" ||
         current.status === "canceled"
       ) {
-        return { run: current, streamedText: textChunks.join("") };
+        return { run: current, streamedText: said.text() };
       }
 
       consecutiveDrops += 1;
@@ -1660,7 +1693,7 @@ export class CozyClient {
           polled.status === "failed" ||
           polled.status === "canceled"
         ) {
-          return { run: polled, streamedText: textChunks.join("") };
+          return { run: polled, streamedText: said.text() };
         }
         throw new CozyUnavailableError(
           `Event stream for run ${JSON.stringify(current.id)} closed before reaching a terminal state.`,
@@ -1681,7 +1714,7 @@ export class CozyClient {
             polled.status === "failed" ||
             polled.status === "canceled"
           ) {
-            return { run: polled, streamedText: textChunks.join("") };
+            return { run: polled, streamedText: said.text() };
           }
           throw new CozyUnavailableError(
             `Event stream for run ${JSON.stringify(current.id)} closed before reaching a terminal state.`,
@@ -2124,12 +2157,12 @@ export class CozyClient {
 
   /**
    * Ask a local Cozy LLM/VLM model a single-turn question and decode its structured JSON output
-   * into `T` (defaults to `qwen4/ask`).
+   * into `T` (defaults to `qwen3.5/ask`).
    */
   async askJson<T = JsonValue>(options: AskJsonOptions): Promise<T> {
     const target = options.model
       ? normalizeTarget(options.model.includes("/") ? options.model : `${options.model}/ask`)
-      : "qwen4/ask";
+      : "qwen3.5/ask";
     const input: Record<string, InputValue> = { prompt: options.prompt };
     if (options.images && options.images.length > 0) {
       input.images = options.images as InputValue[];

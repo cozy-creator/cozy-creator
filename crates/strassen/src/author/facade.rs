@@ -7005,6 +7005,8 @@ impl RequestHost for SessionRequestHost<'_> {
                     adapter_digest: input.adapter_digest,
                     template_id: input.template_id,
                     consumed: input.consumed,
+                    next_turn_at: input.next_turn_at,
+                    is_system: input.is_system,
                     tokens: input.tokens,
                     positions: input.positions,
                     mrope_positions: input.mrope_positions,

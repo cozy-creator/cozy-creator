@@ -109,11 +109,7 @@ pub(crate) fn map_author_error(err: AuthorError) -> ModelError {
         AuthorError::Exec(ExecError::Backend { context, detail }) => {
             ModelError::Strassen(strassen::Error::Kernel(format!("{context}: {detail}")))
         }
-        AuthorError::InvalidOp { ref detail, .. }
-            if detail.contains("context_length_exceeded") =>
-        {
-            ModelError::InvalidInput(detail.clone())
-        }
+        err @ AuthorError::ContextLengthExceeded { .. } => ModelError::InvalidInput(err.to_string()),
         AuthorError::Unsupported { op, detail } => {
             ModelError::Strassen(strassen::Error::Unsupported(format!("{op}: {detail}")))
         }

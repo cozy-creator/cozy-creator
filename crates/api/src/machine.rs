@@ -1047,6 +1047,9 @@ pub enum Event {
     /// Live, never in its log: its SSE data is the Responses API's event object alone.
     #[serde(rename = "response.output_text.delta")]
     OutputTextDelta(OutputTextDelta),
+    /// What the model thinks before it answers: live as the words are, and never part of them.
+    #[serde(rename = "response.reasoning_text.delta")]
+    ReasoningTextDelta(OutputTextDelta),
 }
 
 impl Event {
@@ -1061,16 +1064,19 @@ impl Event {
             Event::Call(_) => "call",
             Event::Gpu(_) => "gpu",
             Event::OutputTextDelta(_) => OUTPUT_TEXT_DELTA,
+            Event::ReasoningTextDelta(_) => REASONING_TEXT_DELTA,
         }
     }
     /// The SSE event names a run's stream carries.
-    pub const NAMES: [&'static str; 8] = [
-        "state", "progress", "product", "log", "outcome", "call", "gpu", OUTPUT_TEXT_DELTA,
+    pub const NAMES: [&'static str; 9] = [
+        "state", "progress", "product", "log", "outcome", "call", "gpu", OUTPUT_TEXT_DELTA, REASONING_TEXT_DELTA,
     ];
 }
 
 /// The Responses API's event for words a text output made (xs-209).
 pub const OUTPUT_TEXT_DELTA: &str = "response.output_text.delta";
+/// The Responses API's event for what a model thinks before it answers.
+pub const REASONING_TEXT_DELTA: &str = "response.reasoning_text.delta";
 
 /// Words a run's text output made since its follower last heard (xs-209), as the Responses API's
 /// `response.output_text.delta` says them: live, held only in memory while the run goes, and each
@@ -1097,6 +1103,12 @@ impl OutputTextDelta {
     pub fn new(output: &str, index: u32, delta: String, sequence_number: u64) -> Self {
         let item_id = if index == 0 { output.to_owned() } else { format!("{output}/{index}") };
         Self { kind: OUTPUT_TEXT_DELTA.into(), item_id, output_index: index.saturating_sub(1), content_index: 0, delta, sequence_number, byte_offset: None }
+    }
+
+    /// The same words as thinking: its item, offsets and place are the thinking's own.
+    pub fn reasoning(mut self) -> Self {
+        self.kind = REASONING_TEXT_DELTA.into();
+        self
     }
 
     /// Attach the exact committed starting UTF-8 byte offset for gap-free lag recovery.

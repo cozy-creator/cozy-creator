@@ -29,7 +29,7 @@ use serde::Serialize;
 use crate::Context;
 
 const KEY: Style = Style::new().bold();
-const DIM: Style = Style::new().dimmed();
+pub(crate) const DIM: Style = Style::new().dimmed();
 const WARN: Style = AnsiColor::Yellow.on_default().bold();
 const ALARM: Style = AnsiColor::Red.on_default().bold();
 
@@ -371,6 +371,17 @@ pub(crate) fn failure(ctx: &Context, message: &str, next: &[String]) {
 pub(crate) fn say(ctx: &Context, message: &str) {
     if !ctx.json {
         anstream::eprintln!("{}", shown(message));
+    }
+}
+
+/// Between a run's words and those of another attempt at it that answers otherwise.
+pub(crate) const STARTED_OVER: &str =
+    "\n\n[The run started over. Its answer begins again here.]\n\n";
+
+/// A dim line on stderr beside what stdout says. Silent with `--json`.
+pub(crate) fn aside(ctx: &Context, message: &str) {
+    if !ctx.json {
+        anstream::eprintln!("{DIM}{}{DIM:#}", shown(message));
     }
 }
 

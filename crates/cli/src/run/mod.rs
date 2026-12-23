@@ -19,7 +19,7 @@ use crate::{
     Context, output,
     send::{Paths, Sender},
 };
-pub(crate) use follow::{carry_out, done, exit_code, follow, handle, job, mint_key, settled};
+pub(crate) use follow::{carry_out, done, exit_code, follow, handle, job, mint_key, said, settle, settled, submit_request};
 
 pub(crate) mod fetch;
 mod follow;
@@ -967,7 +967,7 @@ async fn functions(ctx: &Context, raw: &str, code: Option<&LocalCode>, on: Optio
     Ok(ExitCode::SUCCESS)
 }
 
-async fn target(ctx: &Context, raw: &str, code: Option<&LocalCode>, on: Option<&str>, project: Option<&str>) -> Result<Target, Error> {
+pub(crate) async fn target(ctx: &Context, raw: &str, code: Option<&LocalCode>, on: Option<&str>, project: Option<&str>) -> Result<Target, Error> {
     let tree = code.map(|code| code.tree.to_string());
     let mut query = vec![("target", raw), ("hub", ctx.hub().as_str())];
     query.extend(on.map(|on| ("on", on)));

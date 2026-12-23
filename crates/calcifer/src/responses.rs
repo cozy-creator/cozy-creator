@@ -6,12 +6,17 @@
 //! cancels its run. It is one more route under Calcifer's one access rule: a program brings the CLI's bearer as its API key.
 //!
 //! `model` is the function as `cozy run` names it, `[org/]pkg/fn[@release]`, and `:<checkpoint>` after it sets its model slot
-//! (`qwen3/write`, `qwen3/ask:huihui-ai/huihui-qwen3.5-0.8b-abliterated@0.1.0`). `input` is a string or one user message of
-//! `input_text`, `input_image` and `input_video` parts (Cozy's, shaped as `input_image`, with `video_url`); a picture or video comes as a
-//! `data:` URL or as `file_id`, a file Calcifer holds by its `sha256:<hex>`. No URL is fetched. A function with a prompt (`write`) reads
-//! them as its words with each file mentioned where it stands (`<image_1>`); one with `prompt`, `images` and `videos` (`ask`) reads the
-//! words, then the files. `instructions` is its `system`, `max_output_tokens` its `max_tokens`; `temperature` and `top_p` as named;
-//! `reasoning.effort` `none` turns `thinking` off, any other on at that `reasoning_effort`.
+//! (`qwen3/write`, `qwen3/ask:huihui-ai/huihui-qwen3.5-0.8b-abliterated@0.1.0`). `input` is a string, one user message, or a whole
+//! conversation: messages of `input_text`, `input_image` and `input_video` parts (Cozy's, shaped as `input_image`, with `video_url`), and
+//! earlier answers as the SDKs echo them, `assistant` messages of `output_text` after their `reasoning` items. A picture or video comes as
+//! a `data:` URL or as `file_id`, a file Calcifer holds by its `sha256:<hex>`. No URL is fetched. Nothing is kept between requests: each
+//! sends the conversation again.
+//! A conversation is the function's `messages` (`ask`); a function without them answers one question. Of one question, a function with a
+//! prompt (`write`) reads its words with each file mentioned where it stands (`<image_1>`); one with `prompt`, `images` and `videos`
+//! (`ask`) reads the words, then the files. `instructions` is its `system`, `max_output_tokens` its `max_tokens`; `temperature` and `top_p`
+//! as named, and unset the model's own; `reasoning.effort` `none` turns `thinking` off, any other on at that `reasoning_effort`. Each
+//! request has a fresh `seed`, so asking again answers anew.
+//! What the model thinks is a `reasoning` item before its message, streamed as `response.reasoning_text.delta`; it's never in the answer.
 use std::{collections::VecDeque, convert::Infallible, sync::Arc};
 
 use axum::{
@@ -21,7 +26,7 @@ use axum::{
     Json,
 };
 use ::api::{
-    calcifer::{Event, Run, RunRequest, Status},
+    calcifer::{Event, Heard, News, Run, RunRequest, Status},
     error::{Error, Kind},
     ids::RunId,
 };
@@ -92,6 +97,22 @@ struct Item {
     role: String,
     #[serde(default)]
     content: Option<Content>,
+    /// A `reasoning` item's, from a server that keeps its thinking to itself.
+    #[serde(default)]
+    summary: Option<Vec<Part>>,
+}
+
+impl Item {
+    /// What a `reasoning` item says was thought: its text, else its summary.
+    fn thinking(&self) -> String {
+        let said = |parts: &[Part]| parts.iter().map(|part| part.text.as_str()).collect::<Vec<_>>().join("\n\n");
+        let text = match &self.content {
+            Some(Content::Text(text)) => text.clone(),
+            Some(Content::Parts(parts)) => said(parts),
+            None => String::new(),
+        };
+        if text.is_empty() { said(self.summary.as_deref().unwrap_or_default()) } else { text }
+    }
 }
 
 #[derive(Deserialize)]
@@ -107,6 +128,8 @@ struct Part {
     kind: String,
     #[serde(default)]
     text: String,
+    #[serde(default)]
+    refusal: String,
     /// The Responses API's string; Chat Completions' `{url}` is read too.
     #[serde(default)]
     image_url: Option<Value>,
@@ -122,10 +145,49 @@ struct Reasoning {
     effort: Option<String>,
 }
 
-/// One piece of the question, in order: words, or a file by its digest and kind.
+/// One piece of a message, in order: words, or a file by its digest and kind.
 enum Piece {
     Words(String),
     File { kind: &'static str, file: String },
+}
+
+/// The fields that hold a question's files, and the kind each holds.
+const FILES: [(&str, &str); 2] = [("images", "image"), ("videos", "video")];
+
+/// One turn of the conversation: who spoke, what was said, and for an answer what was thought before it.
+struct Turn {
+    role: &'static str,
+    thinking: String,
+    pieces: Vec<Piece>,
+}
+
+impl Turn {
+    fn words(&self) -> String {
+        let words: Vec<&str> = self.pieces.iter().filter_map(|piece| match piece { Piece::Words(words) => Some(words.as_str()), Piece::File { .. } => None }).collect();
+        words.join("\n")
+    }
+
+    /// Its files, each into its field of `into`.
+    fn files(&self, into: &mut Map<String, Value>) {
+        for (field, kind) in FILES {
+            let files: Vec<Value> = self.pieces.iter().filter_map(|piece| match piece { Piece::File { kind: of, file } if *of == kind => Some(Value::from(file.clone())), _ => None }).collect();
+            if !files.is_empty() {
+                into.insert(field.into(), Value::Array(files));
+            }
+        }
+    }
+
+    /// It as one of a function's `messages`.
+    fn message(&self) -> Value {
+        let mut message = Map::new();
+        message.insert("role".into(), Value::from(self.role));
+        message.insert("text".into(), Value::from(self.words()));
+        if !self.thinking.is_empty() {
+            message.insert("thinking".into(), Value::from(self.thinking.clone()));
+        }
+        self.files(&mut message);
+        Value::Object(message)
+    }
 }
 
 fn invalid(code: &str, message: impl Into<String>) -> Refusal {
@@ -136,14 +198,15 @@ fn invalid(code: &str, message: impl Into<String>) -> Refusal {
 pub(crate) async fn create(State(api): State<Arc<Api>>, body: Result<Bytes, BytesRejection>) -> Result<Response, Refusal> {
     let body = body?;
     let asked: Asked = serde_json::from_slice(&body).map_err(|e| invalid("invalid_request", format!("Cozy couldn't read this Responses request: {e}")))?;
+    let whole = "Cozy keeps no conversation between requests: send all of it in `input`, each earlier answer as an `assistant` message.";
     let unserved = [
-        ("tools", !asked.tools.is_empty()),
-        ("previous_response_id", asked.previous_response_id.is_some()),
-        ("conversation", asked.conversation.is_some()),
-        ("background", asked.background),
+        ("previous_response_id", asked.previous_response_id.is_some(), whole),
+        ("conversation", asked.conversation.is_some(), whole),
+        ("tools", !asked.tools.is_empty(), "Cozy's models call no tools."),
+        ("background", asked.background, "Use `stream`, or wait for the answer."),
     ];
-    if let Some((name, _)) = unserved.iter().find(|(_, asked)| *asked) {
-        return Err(Refusal(Error::new(Kind::Validation, "unsupported_parameter", format!("Cozy's models answer one question at a time: `{name}` isn't served."))));
+    if let Some((name, _, instead)) = unserved.iter().find(|(_, asked, _)| *asked) {
+        return Err(invalid("unsupported_parameter", format!("`{name}` isn't served. {instead}")));
     }
     let Some(project) = asked.metadata.get("project").and_then(Value::as_str).map(str::to_owned) else {
         return Err(invalid("project_required", "Name the project its run belongs to in `metadata.project`."));
@@ -154,10 +217,10 @@ pub(crate) async fn create(State(api): State<Arc<Api>>, body: Result<Bytes, Byte
     crate::project::vault::project_reply(&api, Some(&project), async move {
         let api = answerer;
         let (q_api, q_project, q_asked) = (api.clone(), project_id.clone(), asked.clone());
-        let (system, pieces) = tokio::task::spawn_blocking(move || question(&q_api, &q_project, &q_asked))
+        let (system, turns) = tokio::task::spawn_blocking(move || question(&q_api, &q_project, &q_asked))
             .await
             .map_err(|e| Refusal(Error::new(Kind::Internal, "responses_task", e.to_string())))??;
-        let ask = request(&api, &project_id, &asked, system, pieces).await?;
+        let ask = request(&api, &project_id, &asked, system, &turns).await?;
         let key = format!("responses-{}", hex::encode(random()));
         // Follow any `preparing` run (e.g. `model=auto` routing run, cl-1368) inside Calcifer,
         // then submit the routed run under the same key.
@@ -215,42 +278,80 @@ fn random() -> [u8; 12] {
     bytes
 }
 
-/// What the request asks, its system turn (`instructions` and any system or developer message) and its question's pieces, each picture
-/// or video held for its project's runs.
-fn question(api: &Arc<Api>, project: &str, asked: &Asked) -> Result<(String, Vec<Piece>), Refusal> {
+/// A seed no request had before, small enough for any JSON reader (53 bits).
+fn seed() -> u64 {
+    random().iter().take(7).fold(0_u64, |seed, byte| (seed << 8) | u64::from(*byte)) >> 3
+}
+
+/// What the request asks: its system turn (`instructions` and any system or developer message) and the conversation, oldest first and the
+/// user's last, each picture or video held for its project's runs. What one side says in several messages in a row is one turn.
+fn question(api: &Arc<Api>, project: &str, asked: &Asked) -> Result<(String, Vec<Turn>), Refusal> {
     let mut system: Vec<String> = asked.instructions.iter().filter(|said| !said.is_empty()).cloned().collect();
-    let mut pieces = vec![];
+    let mut turns: Vec<Turn> = vec![];
+    // What was thought before the answer that follows it.
+    let mut thought: Vec<String> = vec![];
     let items = match &asked.input {
-        Input::Text(text) => return Ok((system.join("\n\n"), vec![Piece::Words(text.clone())])),
+        Input::Text(text) => {
+            let turn = Turn { role: "user", thinking: String::new(), pieces: vec![Piece::Words(text.clone())] };
+            return Ok((system.join("\n\n"), vec![turn]));
+        }
         Input::Items(items) => items,
     };
     for item in items {
-        if !matches!(item.kind.as_str(), "" | "message") {
-            return Err(invalid("unsupported_input", format!("Cozy's models read messages, not `{}` items.", item.kind)));
+        match item.kind.as_str() {
+            "" | "message" => {}
+            "reasoning" => {
+                thought.extend(Some(item.thinking()).filter(|text| !text.is_empty()));
+                continue;
+            }
+            kind => return Err(invalid("unsupported_input", format!("Cozy's models read messages, not `{kind}` items."))),
         }
         let parts = match &item.content {
             Some(Content::Text(text)) => vec![Piece::Words(text.clone())],
             Some(Content::Parts(parts)) => parts.iter().map(|part| piece(api, project, part)).collect::<Result<_, _>>()?,
             None => vec![],
         };
-        match item.role.as_str() {
-            "system" | "developer" => system.extend(parts.into_iter().filter_map(|piece| match piece {
-                Piece::Words(words) => Some(words),
-                Piece::File { .. } => None,
-            })),
-            "" | "user" => pieces.extend(parts),
-            role => return Err(invalid("conversation_unsupported", format!("Cozy's models answer one question: send one user message, not a `{role}` one."))),
+        let role = match item.role.as_str() {
+            "system" | "developer" => {
+                system.extend(parts.into_iter().filter_map(|piece| match piece {
+                    Piece::Words(words) => Some(words),
+                    Piece::File { .. } => None,
+                }));
+                continue;
+            }
+            "" | "user" => "user",
+            "assistant" => "assistant",
+            role => return Err(invalid("unsupported_input", format!("Cozy's models read `user`, `assistant`, `system` and `developer` messages, not a `{role}` one."))),
+        };
+        let thinking = std::mem::take(&mut thought).join("\n\n");
+        if turns.last().is_none_or(|turn| turn.role != role) {
+            turns.push(Turn { role, thinking: String::new(), pieces: vec![] });
+        }
+        let turn = turns.last_mut().expect("a turn was just made");
+        turn.pieces.extend(parts);
+        if role == "assistant" && !thinking.is_empty() {
+            if !turn.thinking.is_empty() {
+                turn.thinking.push_str("\n\n");
+            }
+            turn.thinking.push_str(&thinking);
         }
     }
-    if !pieces.iter().any(|piece| matches!(piece, Piece::Words(words) if !words.trim().is_empty())) {
-        return Err(invalid("input_empty", "The request asks nothing: its user message has no words."));
+    let Some(last) = turns.last() else {
+        return Err(invalid("input_empty", "The request asks nothing: it has no user message."));
+    };
+    if last.role != "user" {
+        return Err(invalid("unsupported_input", "The last message must be the user's: Cozy's models answer it, and don't go on with an answer."));
     }
-    Ok((system.join("\n\n"), pieces))
+    if !last.pieces.iter().any(|piece| match piece { Piece::Words(words) => !words.trim().is_empty(), Piece::File { .. } => true }) {
+        return Err(invalid("input_empty", "The request asks nothing: its last user message is empty."));
+    }
+    Ok((system.join("\n\n"), turns))
 }
 
 fn piece(api: &Arc<Api>, project: &str, part: &Part) -> Result<Piece, Refusal> {
     let kind = match part.kind.as_str() {
-        "input_text" | "text" => return Ok(Piece::Words(part.text.clone())),
+        "input_text" | "output_text" | "text" => return Ok(Piece::Words(part.text.clone())),
+        "refusal" => return Ok(Piece::Words(part.refusal.clone())),
         "input_image" => "image",
         "input_video" => "video",
         other => return Err(invalid("unsupported_input", format!("Cozy's models read words, pictures and videos, not `{other}`."))),
@@ -271,7 +372,7 @@ fn piece(api: &Arc<Api>, project: &str, part: &Part) -> Result<Piece, Refusal> {
 }
 
 /// The run that answers it: `model`'s function, its fields filled from the request as its interface names them.
-async fn request(api: &Arc<Api>, project: &str, asked: &Asked, system: String, pieces: Vec<Piece>) -> Result<RunRequest, Refusal> {
+async fn request(api: &Arc<Api>, project: &str, asked: &Asked, mut system: String, turns: &[Turn]) -> Result<RunRequest, Refusal> {
     let (target, checkpoint) = match asked.model.split_once(':') {
         Some((target, checkpoint)) => (target.trim(), Some(checkpoint.trim())),
         None => (asked.model.trim(), None),
@@ -294,22 +395,29 @@ async fn request(api: &Arc<Api>, project: &str, asked: &Asked, system: String, p
         .collect();
     let has = |name: &str| fields.iter().any(|(field, _)| field == name);
     let mut input = Map::new();
-    if let Some((prompt, _)) = fields.iter().find(|(_, ty)| ty.get("prompt").is_some()) {
+    // One question with words goes as a prompt does; anything more, as `messages`.
+    let one = match turns {
+        [turn] if !turn.words().trim().is_empty() => Some(turn),
+        _ => None,
+    };
+    if let (None, true) = (one, has("messages")) {
+        let system = Some(std::mem::take(&mut system)).filter(|system| !system.is_empty());
+        let messages = system.map(|system| json!({"role": "system", "text": system})).into_iter().chain(turns.iter().map(Turn::message));
+        input.insert("messages".into(), Value::Array(messages.collect()));
+    } else if turns.len() > 1 {
+        return Err(invalid("conversation_unsupported", format!("{target} answers one question and reads no conversation: send one user message, or name a function that reads one in `model`, as `qwen3.5/ask`.")));
+    } else if one.is_none() {
+        return Err(invalid("input_empty", format!("{target} needs words: its user message has none.")));
+    } else if let (Some(turn), Some((prompt, _))) = (one, fields.iter().find(|(_, ty)| ty.get("prompt").is_some())) {
         // Its words, each file mentioned where it stands, and the files as the run's own references, which its mentions send.
-        let (text, references) = mentioned(&pieces);
+        let (text, references) = mentioned(&turn.pieces);
         input.insert(prompt.clone(), Value::from(text));
         if !references.is_empty() {
             input.insert("references".into(), Value::Array(references));
         }
-    } else if has("prompt") {
-        let words: Vec<&str> = pieces.iter().filter_map(|piece| match piece { Piece::Words(words) => Some(words.as_str()), Piece::File { .. } => None }).collect();
-        input.insert("prompt".into(), Value::from(words.join("\n")));
-        for (field, kind) in [("images", "image"), ("videos", "video")] {
-            let files: Vec<Value> = pieces.iter().filter_map(|piece| match piece { Piece::File { kind: of, file } if *of == kind => Some(Value::from(file.clone())), _ => None }).collect();
-            if !files.is_empty() {
-                input.insert(field.into(), Value::Array(files));
-            }
-        }
+    } else if let (Some(turn), true) = (one, has("prompt")) {
+        input.insert("prompt".into(), Value::from(turn.words()));
+        turn.files(&mut input);
     } else {
         return Err(invalid("model_reads_no_text", format!("{target} takes no prompt: name a function that answers words, as `qwen3/write`.")));
     }
@@ -322,6 +430,7 @@ async fn request(api: &Arc<Api>, project: &str, asked: &Asked, system: String, p
     set("max_tokens", asked.max_output_tokens.map(Value::from));
     set("temperature", asked.temperature.map(Value::from));
     set("top_p", asked.top_p.map(Value::from));
+    set("seed", Some(Value::from(seed())));
     match asked.reasoning.as_ref().and_then(|reasoning| reasoning.effort.as_deref()) {
         Some("none") => set("thinking", Some(Value::Bool(false))),
         Some(effort) => {
@@ -371,11 +480,41 @@ fn mentioned(pieces: &[Piece]) -> (String, Vec<Value>) {
     (text, references)
 }
 
-/// One output item as it is answered: its key (`text`, `texts/2`), its message id and the words said of it.
+/// One output item as it is answered: its key (`text`, `texts/2`), its id and the words said of it. `thinking`: it's the `reasoning` item
+/// before that answer, and `done` once it's whole.
 struct Said {
     key: String,
+    thinking: bool,
     id: String,
     words: String,
+    done: bool,
+}
+
+impl Said {
+    /// Its one part, saying `text`.
+    fn part(&self, text: &str) -> Value {
+        match self.thinking {
+            true => json!({"type": "reasoning_text", "text": text}),
+            false => json!({"type": "output_text", "text": text, "annotations": []}),
+        }
+    }
+
+    /// It as an item of the Responses API, of a response at `status`, with `content`.
+    fn item(&self, status: &str, content: Value) -> Value {
+        let status = match status {
+            _ if self.done => "completed",
+            "in_progress" | "completed" => status,
+            _ => "incomplete",
+        };
+        match self.thinking {
+            true => json!({"type": "reasoning", "id": self.id, "status": status, "summary": [], "content": content}),
+            false => json!({"type": "message", "id": self.id, "status": status, "role": "assistant", "content": content}),
+        }
+    }
+
+    fn whole(&self, status: &str) -> Value {
+        self.item(status, json!([self.part(&self.words)]))
+    }
 }
 
 /// A response as its run goes: what is to be said next, and what was.
@@ -388,6 +527,9 @@ struct Answering {
     stop: watch::Receiver<bool>,
     sequence: u64,
     pending: VecDeque<Value>,
+    /// Each event is sent as it comes, so words said can't be taken back.
+    streams: bool,
+    heard: Heard,
     items: Vec<Said>,
     /// Its run ended: its last events are queued, and leaving cancels nothing.
     ended: bool,
@@ -417,6 +559,8 @@ impl Answering {
             stop: api.stop_signal(),
             sequence: 0,
             pending: VecDeque::new(),
+            streams: asked.stream,
+            heard: Heard::default(),
             items: vec![],
             ended: false,
         };
@@ -447,7 +591,7 @@ impl Answering {
             "status": status,
             "error": error,
             "incomplete_details": incomplete_details,
-            "output": self.items.iter().map(|item| message(item, status)).collect::<Vec<_>>(),
+            "output": self.items.iter().map(|item| item.whole(status)).collect::<Vec<_>>(),
             "usage": usage,
         });
         if let (Some(response), Some(echo)) = (response.as_object_mut(), self.echo.as_object()) {
@@ -462,67 +606,81 @@ impl Answering {
         self.pending.push_back(event);
     }
 
-    /// Item `key`'s place, said as added the first time.
-    fn item(&mut self, key: &str) -> usize {
-        if let Some(at) = self.items.iter().position(|item| item.key == key) {
+    fn place(&self, key: &str, thinking: bool) -> Option<usize> {
+        self.items.iter().position(|item| item.key == key && item.thinking == thinking)
+    }
+
+    /// Item `key`'s place, or its thinking's, said as added the first time. Its thinking is whole once its words begin.
+    fn item(&mut self, key: &str, thinking: bool) -> usize {
+        if let Some(at) = self.place(key, thinking) {
             return at;
         }
+        if !thinking && let Some(thought) = self.place(key, true) {
+            self.thought(thought);
+        }
         let at = self.items.len();
-        let id = format!("msg_{}_{}", self.id, key.replace('/', "_"));
-        self.items.push(Said { key: key.to_owned(), id: id.clone(), words: String::new() });
-        self.say(json!({"type": "response.output_item.added", "output_index": at,
-            "item": {"type": "message", "id": id, "status": "in_progress", "role": "assistant", "content": []}}));
-        self.say(json!({"type": "response.content_part.added", "item_id": id, "output_index": at, "content_index": 0,
-            "part": {"type": "output_text", "text": "", "annotations": []}}));
+        let id = format!("{}_{}_{}", if thinking { "rs" } else { "msg" }, self.id, key.replace('/', "_"));
+        let item = Said { key: key.to_owned(), thinking, id: id.clone(), words: String::new(), done: false };
+        self.say(json!({"type": "response.output_item.added", "output_index": at, "item": item.item("in_progress", json!([]))}));
+        self.say(json!({"type": "response.content_part.added", "item_id": id, "output_index": at, "content_index": 0, "part": item.part("")}));
+        self.items.push(item);
         at
     }
 
-    fn words(&mut self, key: &str, delta: &str) {
-        self.words_at(key, delta, None);
+    /// The thinking at `at` is whole.
+    fn thought(&mut self, at: usize) {
+        self.items[at].done = true;
+        let item = &self.items[at];
+        let (id, text, part, whole) = (item.id.clone(), item.words.clone(), item.part(&item.words), item.whole("completed"));
+        self.say(json!({"type": "response.reasoning_text.done", "item_id": id, "output_index": at, "content_index": 0, "text": text}));
+        self.say(json!({"type": "response.content_part.done", "item_id": id, "output_index": at, "content_index": 0, "part": part}));
+        self.say(json!({"type": "response.output_item.done", "output_index": at, "item": whole}));
     }
 
-    /// Append committed delta bytes starting at `byte_offset`, discarding any prefix already
-    /// emitted (e.g. queued deltas overlapping a lag catch-up snapshot; Codex LLM-REVIEW P4.2).
-    fn words_at(&mut self, key: &str, delta: &str, byte_offset: Option<u64>) {
-        if delta.is_empty() {
+    fn words(&mut self, key: &str, thinking: bool, new: &str) {
+        let at = self.item(key, thinking);
+        if new.is_empty() || self.items[at].done {
             return;
         }
-        let at = self.item(key);
-        let said = self.items[at].words.len();
-        let slice = match slice_unemitted_delta(said, delta, byte_offset) {
-            DeltaSlice::Advance(s) => s,
-            DeltaSlice::Discard => return,
-            DeltaSlice::Gap => {
-                // Gap ahead of what we said: snapshot authoritative committed text first, then
-                // apply any tail beyond the snapshot without duplicating bytes.
-                self.caught_up();
-                let new_said = self.items[at].words.len();
-                match slice_unemitted_delta(new_said, delta, byte_offset) {
-                    DeltaSlice::Advance(s) => s,
-                    DeltaSlice::Discard => return,
-                    DeltaSlice::Gap => delta,
-                }
-            }
-        };
-        if slice.is_empty() {
-            return;
-        }
-        self.items[at].words.push_str(slice);
+        self.items[at].words.push_str(new);
         let id = self.items[at].id.clone();
-        self.say(json!({"type": "response.output_text.delta", "item_id": id, "output_index": at, "content_index": 0, "delta": slice, "logprobs": []}));
+        self.say(match thinking {
+            true => json!({"type": "response.reasoning_text.delta", "item_id": id, "output_index": at, "content_index": 0, "delta": new}),
+            false => json!({"type": "response.output_text.delta", "item_id": id, "output_index": at, "content_index": 0, "delta": new, "logprobs": []}),
+        });
     }
 
-    /// The words its record holds now, of each output, past what was said: after a stream that fell behind.
-    fn caught_up(&mut self) {
-        let Some(run) = self.record() else { return };
-        for text in &run.text {
-            let key = if text.index == 0 { text.output.clone() } else { format!("{}/{}", text.output, text.index) };
-            let said = self.items.iter().find(|item| item.key == key).map_or(0, |item| item.words.len());
-            if text.text.len() > said && text.text.is_char_boundary(said) {
-                self.words(&key, &text.text[said..]);
-            }
+    /// What was said is no part of the run's answer: another attempt at it answers otherwise. A stream can't take words back, so it
+    /// ends here; an answer not sent yet starts over.
+    fn over(&mut self) {
+        if !self.streams {
+            self.items.clear();
+            return;
         }
-        if matches!(run.status, Status::Completed | Status::Failed | Status::Canceled) {
+        if !std::mem::replace(&mut self.ended, true)
+            && let Err(e) = self.api.calcifer.cancel(&self.id)
+        {
+            tracing::warn!(run = %self.id, "canceling a response that can't go on: {e}");
+        }
+        self.fail("answer_restarted", "The run started over and answers differently. Words already sent can't be taken back, so this response ends here. Ask again.");
+    }
+
+    fn fail(&mut self, code: &str, message: &str) {
+        let response = self.response("failed", json!({"code": code, "message": message}));
+        self.say(json!({"type": "response.failed", "response": response}));
+    }
+
+    /// What is live of its run now, past what was said, and its end if it ended: after a stream that fell behind.
+    fn caught_up(&mut self) {
+        for event in self.api.calcifer.live_text(&self.id) {
+            self.heard(event);
+        }
+        if let Some(run) = self.record()
+            && matches!(
+                run.status,
+                Status::Completed | Status::Failed | Status::Canceled
+            )
+        {
             self.finish(&run);
         }
     }
@@ -547,35 +705,51 @@ impl Answering {
             self.say(json!({"type": "response.failed", "response": response}));
             return;
         }
-        for (key, text) in answers(run.result.as_ref()) {
-            let at = self.item(&key);
-            let said = self.items[at].words.clone();
-            if let Some(rest) = text.strip_prefix(said.as_str()) {
-                self.words(&key, rest);
+        let answers = answers(run.result.as_ref());
+        if answers
+            .iter()
+            .any(|(key, text)| self.heard.rest(key, text).is_none())
+        {
+            self.over();
+            if self.streams {
+                return;
             }
-            self.items[at].words = text.clone();
-            let id = self.items[at].id.clone();
-            self.say(json!({"type": "response.output_text.done", "item_id": id, "output_index": at, "content_index": 0, "text": text, "logprobs": []}));
-            self.say(json!({"type": "response.content_part.done", "item_id": id, "output_index": at, "content_index": 0,
-                "part": {"type": "output_text", "text": text, "annotations": []}}));
-            let item = message(&self.items[at], "completed");
-            self.say(json!({"type": "response.output_item.done", "output_index": at, "item": item}));
         }
         let (usage, incomplete_details) = extract_response_metadata(run.result.as_ref());
-        let final_status = if incomplete_details.is_null() { "completed" } else { "incomplete" };
-        let response = self.response_with_meta(final_status, Value::Null, usage, incomplete_details);
-        let event_type = if final_status == "incomplete" { "response.incomplete" } else { "response.completed" };
-        self.say(json!({"type": event_type, "response": response}));
+        let status = if incomplete_details.is_null() { "completed" } else { "incomplete" };
+        for (key, text) in answers {
+            let rest = self.heard.rest(&key, &text).unwrap_or(&text).to_owned();
+            self.words(&key, false, &rest);
+            let at = self.item(&key, false);
+            self.items[at].words = text.clone();
+            let item = &self.items[at];
+            let (id, part, whole) = (item.id.clone(), item.part(&text), item.whole(status));
+            self.say(json!({"type": "response.output_text.done", "item_id": id, "output_index": at, "content_index": 0, "text": text, "logprobs": []}));
+            self.say(json!({"type": "response.content_part.done", "item_id": id, "output_index": at, "content_index": 0, "part": part}));
+            self.say(json!({"type": "response.output_item.done", "output_index": at, "item": whole}));
+        }
+        let response = self.response_with_meta(status, Value::Null, usage, incomplete_details);
+        self.say(json!({"type": format!("response.{status}"), "response": response}));
     }
 
-    fn heard(&mut self, event: Event) {
+    fn heard(&mut self, mut event: Event) {
+        if self.ended {
+            return;
+        }
+        match self.heard.hear(&mut event) {
+            News::On => {}
+            News::Over => {
+                self.over();
+                if self.ended {
+                    return;
+                }
+            }
+            News::Known => return,
+            News::Missed => return self.caught_up(),
+        }
         match event {
-            Event::OutputTextDelta {
-                item_id,
-                delta,
-                byte_offset,
-                ..
-            } => self.words_at(&item_id, &delta, byte_offset),
+            Event::OutputTextDelta { item_id, delta, .. } => self.words(&item_id, false, &delta),
+            Event::ReasoningTextDelta { item_id, delta, .. } => self.words(&item_id, true, &delta),
             Event::Completed { run, .. } | Event::Failed { run, .. } | Event::Canceled { run, .. } => self.finish(&run),
             _ => {}
         }
@@ -637,13 +811,6 @@ async fn stopping(stop: &mut watch::Receiver<bool>) {
     let _ = stop.wait_for(|stop| *stop).await;
 }
 
-/// An output item as a message of the Responses API.
-fn message(item: &Said, status: &str) -> Value {
-    let status = if status == "completed" { "completed" } else { "in_progress" };
-    json!({"type": "message", "id": item.id, "status": status, "role": "assistant",
-        "content": [{"type": "output_text", "text": item.words, "annotations": []}]})
-}
-
 /// Declared answer selectors rendered as OpenAI Responses message items (`text` or `texts/1`, …).
 ///
 /// Metadata fields (`arch`, `backend`, `finish_reason`, `response_kind`, `usage`, `timing`, etc.)
@@ -667,38 +834,6 @@ pub(crate) fn answers(result: Option<&Value>) -> Vec<(String, String)> {
         }
     }
     said
-}
-
-pub(crate) enum DeltaSlice<'a> {
-    Advance(&'a str),
-    Discard,
-    Gap,
-}
-
-/// Pure offset-alignment rule ensuring a lag catch-up snapshot discards overlapping queued deltas
-/// and forwards only strictly unemitted UTF-8 suffix bytes (`LLM-REVIEW.md` P4.2).
-pub(crate) fn slice_unemitted_delta(said_bytes: usize, delta: &str, byte_offset: Option<u64>) -> DeltaSlice<'_> {
-    let Some(off) = byte_offset else {
-        return DeltaSlice::Advance(delta);
-    };
-    let Ok(off) = usize::try_from(off) else {
-        return DeltaSlice::Gap;
-    };
-    let end = off.saturating_add(delta.len());
-    if end <= said_bytes {
-        return DeltaSlice::Discard;
-    }
-    if off < said_bytes {
-        let skip = said_bytes - off;
-        if !delta.is_char_boundary(skip) {
-            return DeltaSlice::Discard;
-        }
-        return DeltaSlice::Advance(&delta[skip..]);
-    }
-    if off > said_bytes {
-        return DeltaSlice::Gap;
-    }
-    DeltaSlice::Advance(delta)
 }
 
 /// Extract OpenAI Responses `usage` and `incomplete_details` metadata from a completed run result.
@@ -746,35 +881,120 @@ fn extract_response_metadata(result: Option<&Value>) -> (Value, Value) {
 
 #[cfg(test)]
 mod tests {
-    use super::{DeltaSlice, answers, extract_response_metadata, slice_unemitted_delta};
-    use serde_json::json;
+    use super::*;
+    use crate::api::follow_tests::{accept_test_run, attempt};
+
+    /// The response to a run whose first machine says `first` and is lost, and whose next says `second`, then ends.
+    async fn answered(
+        stream: bool,
+        first: &[(bool, &str)],
+        second: &[(bool, &str)],
+        answer: &str,
+    ) -> Vec<Value> {
+        let dir = tempfile::tempdir().unwrap();
+        let home = platform::paths::Home::under(dir.path());
+        home.open().unwrap();
+        let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
+        let mut config = ::api::config::Config::default();
+        config.calcifer.send_performance_data = Some(false);
+        let machines = crate::machines::Machines::start_with_resume(
+            calcifer.clone(),
+            home,
+            dir.path(),
+            &config,
+            false,
+        );
+        let api = Api::new(calcifer.clone(), machines, "responses-test");
+        let id = accept_test_run(&calcifer, dir.path(), 4, "k-response");
+        let asked = serde_json::from_value(
+            json!({"model": "qwen3/write", "input": "a fox?", "stream": stream}),
+        )
+        .unwrap();
+        let run = calcifer
+            .record(
+                &calcifer
+                    .maintenance_store()
+                    .run(id.as_str())
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+        let mut answering = Answering::new(&api, &asked, run, calcifer.subscribe());
+        attempt(&calcifer, &id, first, None).await;
+        attempt(&calcifer, &id, second, Some(json!({ "text": answer }))).await;
+        if !stream {
+            return vec![answering.wait().await];
+        }
+        while !answering.ended && answering.listen().await {}
+        answering.pending.drain(..).collect()
+    }
+
+    fn said(events: &[Value]) -> String {
+        events
+            .iter()
+            .filter(|event| event["type"] == "response.output_text.delta")
+            .filter_map(|event| event["delta"].as_str())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_response_never_joins_two_attempts() {
+        let (fox, cat) = (
+            [(false, "The fox"), (false, " is")],
+            [(false, "A cat"), (false, " sat down")],
+        );
+        let streamed = answered(true, &fox, &cat, "A cat sat down").await;
+        let end = streamed.last().unwrap();
+        assert_eq!(
+            (said(&streamed).as_str(), end["type"].as_str()),
+            ("The fox is", Some("response.failed"))
+        );
+        assert_eq!(end["response"]["error"]["code"], "answer_restarted");
+
+        // One not sent yet starts over, and so does a stream that has said nothing.
+        let whole = answered(false, &fox, &cat, "A cat sat down").await;
+        assert_eq!(
+            (
+                &whole[0]["status"],
+                &whole[0]["output"][0]["content"][0]["text"]
+            ),
+            (&json!("completed"), &json!("A cat sat down"))
+        );
+        let streamed = answered(true, &[], &cat, "A cat sat down").await;
+        assert_eq!(
+            (
+                said(&streamed).as_str(),
+                streamed.last().unwrap()["type"].as_str()
+            ),
+            ("A cat sat down", Some("response.completed"))
+        );
+
+        // The same words go on.
+        let streamed = answered(
+            true,
+            &fox,
+            &[(false, "The fox is"), (false, " red")],
+            "The fox is red",
+        )
+        .await;
+        assert_eq!(
+            (
+                said(&streamed).as_str(),
+                streamed.last().unwrap()["type"].as_str()
+            ),
+            ("The fox is red", Some("response.completed"))
+        );
+
+        // Its second answer was cut short of the words already sent.
+        let streamed = answered(true, &fox, &[(false, "The fox")], "The fox").await;
+        assert_eq!(
+            streamed.last().unwrap()["response"]["error"]["code"],
+            "answer_restarted"
+        );
+    }
 
     #[test]
-    fn lag_snapshot_discards_overlapping_queued_deltas_and_preserves_capacity_metadata() {
-        // Suppose stream emitted "Hel" (3 bytes), then lagged and caught up from snapshot to
-        // "Hello, world" (12 bytes). Queued deltas at offsets 3..8 ("lo, w"), 8..12 ("orld"),
-        // partial overlap 10..15 ("ld!!!"), and fresh tail 15..16 ("?") must yield exact
-        // lossless "Hello, world!!!?" with ZERO duplicated bytes!
-        let mut emitted = "Hello, world".to_owned();
-        let queued = [
-            (3u64, "lo, w"),
-            (8u64, "orld"),
-            (10u64, "ld!!!"),
-            (15u64, "?"),
-        ];
-        for (off, delta) in queued {
-            match slice_unemitted_delta(emitted.len(), delta, Some(off)) {
-                DeltaSlice::Advance(s) => emitted.push_str(s),
-                DeltaSlice::Discard => {}
-                DeltaSlice::Gap => panic!("unexpected gap at off={off}"),
-            }
-        }
-        assert_eq!(emitted, "Hello, world!!!?");
-        assert!(matches!(
-            slice_unemitted_delta(5, "world", Some(10)),
-            DeltaSlice::Gap
-        ));
-
+    fn an_answer_cut_short_says_why() {
         let cap = json!({
             "texts": ["partial answer"],
             "finish_reason": "capacity",

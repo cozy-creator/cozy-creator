@@ -837,19 +837,22 @@ pub fn parse_typed_json<T: DeserializeOwned>(raw_text: &str) -> Result<T, CozyEr
     })
 }
 
+/// The words a result answers with: a language model's first text, else those of a field that usually holds them.
+pub(crate) fn answer(result: &Value) -> Option<&str> {
+    result
+        .as_str()
+        .or_else(|| result["texts"][0].as_str())
+        .or_else(|| {
+            ["text", "response", "output", "content", "answer"]
+                .into_iter()
+                .find_map(|key| result[key].as_str())
+        })
+}
+
 /// Extract the primary text field from a completed run result payload.
 pub fn extract_text_result(result: Option<&Value>, streamed_text: &str) -> Option<String> {
-    if let Some(val) = result {
-        if let Some(s) = val.as_str() {
-            return Some(s.to_owned());
-        }
-        if let Some(obj) = val.as_object() {
-            for key in ["text", "response", "output", "content", "answer"] {
-                if let Some(s) = obj.get(key).and_then(Value::as_str) {
-                    return Some(s.to_owned());
-                }
-            }
-        }
-    }
-    (!streamed_text.is_empty()).then(|| streamed_text.to_owned())
+    result
+        .and_then(answer)
+        .or_else(|| (!streamed_text.is_empty()).then_some(streamed_text))
+        .map(str::to_owned)
 }

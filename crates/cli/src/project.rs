@@ -41,6 +41,14 @@ pub(crate) async fn identity_at(ctx: &Context, dir: &std::path::Path) -> Result<
     .await
 }
 
+/// The project `named` by its id, its name or its folder, unlocking a folder first at a terminal when it is locked.
+pub(crate) async fn identity_of(ctx: &Context, named: &str) -> Result<api::calcifer::project::Address, Error> {
+    let reference = vault::resolve_project_target(None, Some(named.to_owned()))?;
+    let folder = api::target::written_as_path(&reference).then(|| PathBuf::from(&reference));
+    let path = crate::calcifer_client::path(&["v1", "projects", &reference, "address"]);
+    unlocking(ctx, folder, || async { ctx.calcifer().await?.get(&path).await }).await
+}
+
 /// The current project's address as it stands, asking nothing: for what reads a project only when one is open.
 pub(crate) async fn address(ctx: &Context) -> Result<api::calcifer::project::Address, Error> {
     let directory = directory()?;
