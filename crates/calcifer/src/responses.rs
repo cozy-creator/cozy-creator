@@ -329,36 +329,12 @@ pub(crate) async fn create(State(api): State<Arc<Api>>, headers: HeaderMap, body
             if !submitted.preparing {
                 break (submitted, tail);
             }
-            let prep_id = submitted.run.id.clone();
-            if matches!(
-                submitted.run.status,
-                Status::Completed | Status::Failed | Status::Canceled
-            ) {
-                continue;
-            }
-            loop {
-                match tail.recv().await {
-                    Ok((id, Event::Completed { .. } | Event::Failed { .. } | Event::Canceled { .. }))
-                        if id == prep_id =>
-                    {
-                        break;
-                    }
-                    Ok(_) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        let done = api
-                            .calcifer
-                            .run_store(prep_id.as_str())
-                            .and_then(|s| s.run(prep_id.as_str()))
-                            .ok()
-                            .flatten()
-                            .is_some_and(|row| row.state == crate::store::State::Settled);
-                        if done {
-                            break;
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
+            // Its failure is the answer: asked again, it would only install again.
+            let lookup = |run: &RunId| {
+                let row = api.calcifer.run_store(run.as_str()).and_then(|store| Ok(store.run(run.as_str())?)).ok().flatten()?;
+                api.calcifer.record(&row).ok()
+            };
+            crate::vlm::wait_for_preparing_run(&submitted.run, &mut tail, &mut api.stop_signal(), None, lookup).await.map_err(Refusal)?;
         };
         let answering = Answering::new(&api, &asked, submitted.run, tail);
         if asked.stream == Some(true) {
