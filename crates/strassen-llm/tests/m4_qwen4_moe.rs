@@ -386,7 +386,8 @@ fn populate_qwen4_store(cfg: &Qwen4Config) -> (Arc<CheckpointWeightStore>, TinyQ
     store.insert_f32(slot, "blk.1.ple_norm_key.weight", [hc_dim], &w.ple_norm_key).unwrap();
     store.insert_f32(slot, "blk.1.ple_norm_query.weight", [hc_dim], &w.ple_norm_query).unwrap();
     store.insert_f32(slot, "blk.1.ple_norm_conv.weight", [hc_dim], &w.ple_norm_conv).unwrap();
-    store.insert_f32(slot, "blk.1.ple_conv1d.weight", [hc_dim, 1, ple.conv_kernel], &w.ple_conv1d).unwrap();
+    // GGUF stores depthwise `ple_conv1d.weight` as 2D `[hc_dim, conv_kernel]`.
+    store.insert_f32(slot, "blk.1.ple_conv1d.weight", [hc_dim, ple.conv_kernel], &w.ple_conv1d).unwrap();
     store.insert_f32(slot, "blk.1.indexer.q_proj.weight", [qsa.indexer_heads * qsa.indexer_dim, d], &w.idx_q_proj).unwrap();
     store.insert_f32(slot, "blk.1.indexer.k_proj.weight", [qsa.indexer_dim, d], &w.idx_k_proj).unwrap();
     store.insert_f32(slot, "blk.1.indexer.q_norm.weight", [qsa.indexer_dim], &w.idx_q_norm).unwrap();

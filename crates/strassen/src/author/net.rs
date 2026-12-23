@@ -1405,7 +1405,28 @@ impl<'p> Net<'p> {
         } else {
             x_desc.dtype
         };
-        let out_desc = TensorDesc::new(out_shape, compute_dtype, x_desc.layout);
+        // Dense non-GGML `Linear` requires bias encoding == activation dtype on CUDA, whereas
+        // GGUF `mmproj` checkpoints store `BF16`/`F16` weights alongside `F32` biases. Split
+        // mismatched dense float biases into `WeightConst` (which casts natively) + `Add`.
+        let bias_matches_compute = |enc: WeightEncoding, dt: DType| {
+            matches!(
+                (enc, dt),
+                (WeightEncoding::F32, DType::F32)
+                    | (WeightEncoding::Bf16, DType::Bf16)
+                    | (WeightEncoding::F16, DType::Fp16)
+            )
+        };
+        let (inline_bias, split_bias) = match bias {
+            Some(b)
+                if !weight.encoding.is_ggml()
+                    && b.encoding.is_dense()
+                    && !bias_matches_compute(b.encoding, compute_dtype) =>
+            {
+                (None, Some(b))
+            }
+            other => (other, None),
+        };
+        let out_desc = TensorDesc::new(out_shape.clone(), compute_dtype, x_desc.layout);
         let prec = self
             .precision
             .unwrap_or_else(|| PrecisionReq::for_weight_encoding(weight.encoding));
@@ -1416,7 +1437,7 @@ impl<'p> Net<'p> {
                 in_features,
                 out_features,
                 weight,
-                bias,
+                bias: inline_bias,
             },
             vec![x_in.id],
             vec![(format!("{op_name}.out"), out_desc)],
@@ -1424,7 +1445,31 @@ impl<'p> Net<'p> {
             &[],
             &[],
         );
-        let y = self.wrap_val(outs[0]);
+        let mut y = self.wrap_val(outs[0]);
+        if let Some(b_ref) = split_bias {
+            let b_desc = TensorDesc::contiguous(vec![out_features], compute_dtype);
+            let b_prec = self
+                .precision
+                .unwrap_or_else(|| PrecisionReq::for_weight_encoding(b_ref.encoding));
+            let b_op_name = format!("{op_name}.bias");
+            let b_outs = self.sink.push_op(
+                b_op_name.clone(),
+                OpKind::WeightConst { weight: b_ref },
+                vec![],
+                vec![(format!("{b_op_name}.out"), b_desc)],
+                b_prec,
+                &[],
+                &[],
+            );
+            let mut b_val = self.wrap_val(b_outs[0]);
+            if out_shape.len() > 1 {
+                let mut b_shape = vec![1usize; out_shape.len()];
+                *b_shape.last_mut().expect("rank >= 2") = out_features;
+                b_val = self.reshape(b_val, b_shape)?;
+                b_val = self.expand(b_val, &out_shape)?;
+            }
+            y = self.add(y, b_val)?;
+        }
         if cast_f32_linear {
             self.cast(y, x_desc.dtype)
         } else {
@@ -1575,6 +1620,23 @@ impl<'p> Net<'p> {
         } else {
             (None, None)
         };
+        let cast_f32_ln = x_desc.dtype != DType::F32
+            && weight
+                .as_ref()
+                .is_some_and(|w| w.encoding == WeightEncoding::F32)
+            && bias
+                .as_ref()
+                .is_none_or(|b| b.encoding == WeightEncoding::F32);
+        let x_in = if cast_f32_ln {
+            self.cast(x, DType::F32)?
+        } else {
+            x
+        };
+        let out_desc = if cast_f32_ln {
+            TensorDesc::new(x_desc.shape.clone(), DType::F32, x_desc.layout)
+        } else {
+            x_desc.clone()
+        };
         let prec = self.precision.unwrap_or_else(|| match &weight {
             Some(w) => PrecisionReq::for_weight_encoding(w.encoding),
             None => PrecisionReq::exact_dense(),
@@ -1588,13 +1650,18 @@ impl<'p> Net<'p> {
                 weight,
                 bias,
             },
-            vec![x.id],
-            vec![(format!("{op_name}.out"), x_desc)],
+            vec![x_in.id],
+            vec![(format!("{op_name}.out"), out_desc)],
             prec,
             &[],
             &[],
         );
-        Ok(self.wrap_val(outs[0]))
+        let y = self.wrap_val(outs[0]);
+        if cast_f32_ln {
+            self.cast(y, x_desc.dtype)
+        } else {
+            Ok(y)
+        }
     }
 
     /// GroupNorm (`[N, C, ...]`) deriving optional `"{prefix}.{name}.weight"` and `".bias"`.
@@ -1788,17 +1855,17 @@ impl<'p> Net<'p> {
         } else {
             vec![batch, out_channels, h_out, w_out]
         };
-        let cast_f32_depthwise = weight.encoding == WeightEncoding::F32
+        let cast_f32_conv = weight.encoding == WeightEncoding::F32
             && x_desc.dtype != DType::F32
-            && groups == in_channels
-            && groups == out_channels
-            && kernel[0] == 1;
-        let x_in = if cast_f32_depthwise {
+            && bias
+                .as_ref()
+                .is_none_or(|b| b.encoding == WeightEncoding::F32);
+        let x_in = if cast_f32_conv {
             self.cast(x, DType::F32)?
         } else {
             x
         };
-        let compute_dtype = if cast_f32_depthwise {
+        let compute_dtype = if cast_f32_conv {
             DType::F32
         } else {
             x_desc.dtype
@@ -1827,7 +1894,7 @@ impl<'p> Net<'p> {
             &[],
         );
         let out_val = self.wrap_val(outs[0]);
-        if cast_f32_depthwise {
+        if cast_f32_conv {
             self.cast(out_val, x_desc.dtype)
         } else {
             Ok(out_val)
@@ -3667,10 +3734,29 @@ impl<'p> Net<'p> {
             });
         }
         let l_out = (padded - eff_k) / stride + 1;
-        let weight = self.resolve_weight_checked(
-            &format!("{name}.weight"),
-            Some(&[out_channels, in_channels / groups, kernel]),
-        )?;
+        let weight = {
+            let full = self.full_key(&format!("{name}.weight"));
+            let meta = self.sink.resolve_weight(&self.slot, &full)?;
+            let expected_3d = [out_channels, in_channels / groups, kernel];
+            // GGUF depthwise 1D conv weights (e.g. Qwen4 `blk.1.ple_conv1d.weight`) are stored
+            // as 2D `[out_channels, kernel]` with identical contiguous layout to `[out_channels, 1, kernel]`.
+            let accept_2d_depthwise = groups == in_channels
+                && groups == out_channels
+                && meta.shape.as_deref() == Some(&[out_channels, kernel]);
+            if let Some(actual) = meta.shape.as_deref()
+                && actual != expected_3d
+                && !accept_2d_depthwise
+            {
+                return Err(AuthorError::WeightShapeMismatch {
+                    slot: self.slot.clone(),
+                    key: full,
+                    expected: expected_3d.to_vec(),
+                    actual: actual.to_vec(),
+                });
+            }
+            WeightRef::new(self.slot.clone(), full, meta.bytes, meta.encoding)
+                .with_adapter_subset(self.adapter_subset.clone())
+        };
         let bias = self.resolve_bias(name, out_channels, bias_mode)?;
         let out_desc = TensorDesc::contiguous(vec![batch, out_channels, l_out], DType::F32);
         let prec = self
