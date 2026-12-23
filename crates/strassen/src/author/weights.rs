@@ -3086,78 +3086,36 @@ impl WeightResolver for CheckpointWeightStore {
                 EntrySource::RawLocation {
                     checkpoint,
                     location,
-                } => {
-                    if off + (dst.len() as u64) > location.length {
-                        return Err(AuthorError::InvalidShape {
-                            op: "load_weight_rows_f32".into(),
-                            detail: format!(
-                                "'{slot}:{key}' row offset {off} out of {} B",
-                                location.length
-                            ),
-                        });
-                    }
-                    let spans = checkpoint.header().spans(location);
-                    let mut span_base = 0u64;
-                    let mut filled = 0usize;
-                    let target_end = off + (dst.len() as u64);
-                    for span in spans {
-                        let span_end = span_base + span.length;
-                        if span_end > off && span_base < target_end {
-                            let local_start = off.saturating_sub(span_base);
-                            let take = (span_end.min(target_end) - (span_base + local_start)) as usize;
-                            let cache_key = (checkpoint.id().sha256.clone(), span.chunk);
-                            let file = {
-                                let cached = self
-                                    .chunk_file_cache
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .get(&cache_key)
-                                    .cloned();
-                                if let Some(f) = cached {
-                                    f
-                                } else {
-                                    let path = checkpoint.chunk_path(span.chunk);
-                                    let f = File::open(&path).map_err(|e| AuthorError::InvalidOp {
-                                        op: "load_weight_rows_f32".into(),
-                                        detail: format!("open chunk '{}': {e}", path.display()),
-                                    })?;
-                                    let arc_f = Arc::new(f);
-                                    self.chunk_file_cache
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .entry(cache_key)
-                                        .or_insert_with(|| Arc::clone(&arc_f));
-                                    arc_f
-                                }
-                            };
-                            let path = checkpoint.chunk_path(span.chunk);
-                            read_file_exact_at(
-                                &file,
-                                &path,
-                                span.start + local_start,
-                                &mut dst[filled..filled + take],
-                            )?;
-                            filled += take;
-                            if filled == dst.len() {
-                                break;
-                            }
-                        }
-                        span_base = span_end;
-                    }
-                    if filled != dst.len() {
-                        return Err(AuthorError::InvalidOp {
-                            op: "load_weight_rows_f32".into(),
-                            detail: format!(
-                                "'{slot}:{key}' short multi-chunk read ({filled}/{} B)",
-                                dst.len()
-                            ),
-                        });
-                    }
-                    Ok(())
+                } => read_checkpoint_location_subrange(
+                    &self.chunk_file_cache,
+                    checkpoint,
+                    location,
+                    slot,
+                    key,
+                    off,
+                    dst,
+                ),
+                EntrySource::PackedEncoded {
+                    checkpoint, parts, ..
+                } if parts.len() == 1
+                    && parts[0].offset == 0
+                    && !parts[0].widen_to_f32 =>
+                {
+                    read_checkpoint_location_subrange(
+                        &self.chunk_file_cache,
+                        checkpoint,
+                        &parts[0].location,
+                        slot,
+                        key,
+                        off,
+                        dst,
+                    )
                 }
                 EntrySource::PackedEncoded { .. } => Err(AuthorError::Unsupported {
                     op: "load_weight_rows_f32".into(),
-                    detail: format!("'{slot}:{key}' PackedEncoded not supported for host row gather"),
+                    detail: format!(
+                        "'{slot}:{key}' multi-part PackedEncoded not supported for host row gather"
+                    ),
                 }),
             }
         };
@@ -3217,6 +3175,84 @@ impl WeightResolver for CheckpointWeightStore {
         let rows = self.load_weight_rows_f32(slot, key, &[0], 1)?;
         Ok(rows.first().copied())
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_checkpoint_location_subrange(
+    chunk_file_cache: &Mutex<BTreeMap<(String, usize), Arc<File>>>,
+    checkpoint: &Checkpoint,
+    location: &Location,
+    slot: &str,
+    key: &str,
+    off: u64,
+    dst: &mut [u8],
+) -> AuthorResult<()> {
+    if off + (dst.len() as u64) > location.length {
+        return Err(AuthorError::InvalidShape {
+            op: "load_weight_rows_f32".into(),
+            detail: format!(
+                "'{slot}:{key}' row offset {off} out of {} B",
+                location.length
+            ),
+        });
+    }
+    let spans = checkpoint.header().spans(location);
+    let mut span_base = 0u64;
+    let mut filled = 0usize;
+    let target_end = off + (dst.len() as u64);
+    for span in spans {
+        let span_end = span_base + span.length;
+        if span_end > off && span_base < target_end {
+            let local_start = off.saturating_sub(span_base);
+            let take = (span_end.min(target_end) - (span_base + local_start)) as usize;
+            let cache_key = (checkpoint.id().sha256.clone(), span.chunk);
+            let file = {
+                let cached = chunk_file_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&cache_key)
+                    .cloned();
+                if let Some(f) = cached {
+                    f
+                } else {
+                    let path = checkpoint.chunk_path(span.chunk);
+                    let f = File::open(&path).map_err(|e| AuthorError::InvalidOp {
+                        op: "load_weight_rows_f32".into(),
+                        detail: format!("open chunk '{}': {e}", path.display()),
+                    })?;
+                    let arc_f = Arc::new(f);
+                    chunk_file_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .entry(cache_key)
+                        .or_insert_with(|| Arc::clone(&arc_f));
+                    arc_f
+                }
+            };
+            let path = checkpoint.chunk_path(span.chunk);
+            read_file_exact_at(
+                &file,
+                &path,
+                span.start + local_start,
+                &mut dst[filled..filled + take],
+            )?;
+            filled += take;
+            if filled == dst.len() {
+                break;
+            }
+        }
+        span_base = span_end;
+    }
+    if filled != dst.len() {
+        return Err(AuthorError::InvalidOp {
+            op: "load_weight_rows_f32".into(),
+            detail: format!(
+                "'{slot}:{key}' short multi-chunk read ({filled}/{} B)",
+                dst.len()
+            ),
+        });
+    }
+    Ok(())
 }
 
 fn read_file_exact_at(
