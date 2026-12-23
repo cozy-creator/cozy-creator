@@ -864,7 +864,7 @@ def extract_structured_json(
     if isinstance(result, dict):
         if "json" in result and result["json"] is not None:
             raw_json = result["json"]
-            if isinstance(raw_json, str):
+            if isinstance(raw_json, str) and not isinstance(result.get("texts"), list):
                 return parse_json_payload(raw_json)
             return raw_json
         if schema is not None:

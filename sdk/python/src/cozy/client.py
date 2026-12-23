@@ -556,10 +556,11 @@ class _Said:
         self._texts: dict[tuple[int, str], bytearray] = {}
 
     def hear(self, event: RunEvent) -> None:
-        if event.attempt is None or event.delta is None or event.attempt < self._attempt:
+        attempt = event.attempt or 0
+        if event.delta is None or attempt < self._attempt:
             return
-        if event.attempt > self._attempt:
-            self._attempt = event.attempt
+        if attempt > self._attempt:
+            self._attempt = attempt
             self._texts.clear()
         if event.type != "output_text.delta":
             return

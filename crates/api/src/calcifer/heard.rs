@@ -82,6 +82,13 @@ impl Heard {
         self.attempt
     }
 
+    /// The result can confirm a repeated answer, but it contains no reasoning to
+    /// confirm that a replacement attempt repeated a previous thought.
+    pub fn stale_reasoning(&self, run: &super::Run) -> bool {
+        run.retry.as_ref().is_some_and(|retry| retry.attempt > self.attempt)
+            && self.said.keys().any(|(_, thinking)| *thinking)
+    }
+
     /// What it heard of `item`'s words, from their start.
     pub fn words(&self, item: &str) -> &str {
         self.said
@@ -101,6 +108,16 @@ impl Heard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_calcifer_text_without_an_attempt_still_streams() {
+        let mut event = serde_json::from_str::<Event>(
+            r#"{"type":"output_text.delta","output_index":0,"item_id":"text","delta":"hello"}"#,
+        ).unwrap();
+        let mut heard = Heard::default();
+        assert_eq!(heard.hear(&mut event), News::On);
+        assert_eq!(heard.words("text"), "hello");
+    }
 
     fn words(attempt: u32, delta: &str, at: u64) -> Event {
         Event::OutputTextDelta {

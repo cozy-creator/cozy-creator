@@ -755,7 +755,7 @@ export function extractStructuredJson(
 ): JsonValue | undefined {
   if (result !== null && typeof result === "object" && !Array.isArray(result)) {
     if (result.json !== undefined && result.json !== null) {
-      return typeof result.json === "string" ? parseJsonPayload(result.json) : result.json;
+      return typeof result.json === "string" && !Array.isArray(result.texts) ? parseJsonPayload(result.json) : result.json;
     }
     if (
       schema &&

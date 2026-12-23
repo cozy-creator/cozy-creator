@@ -1182,6 +1182,7 @@ pub enum Event {
     /// says the same goes on from them.
     #[serde(rename = "output_text.delta")]
     OutputTextDelta {
+        #[serde(default)]
         attempt: u32,
         output_index: u32,
         item_id: String,

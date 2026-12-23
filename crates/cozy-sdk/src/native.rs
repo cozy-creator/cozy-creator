@@ -273,9 +273,10 @@ struct Said {
 
 impl Said {
     fn hear(&mut self, event: RunEventWire) {
-        let (Some(attempt), Some(delta)) = (event.attempt, event.delta) else {
+        let Some(delta) = event.delta else {
             return;
         };
+        let attempt = event.attempt.unwrap_or_default();
         if attempt < self.attempt {
             return;
         }

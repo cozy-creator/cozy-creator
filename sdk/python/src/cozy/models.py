@@ -1260,7 +1260,7 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "package": "qwen4",
         "function": "ask",
         "title": "Qwen4",
-        "summary": "Answer each prompt about its text, images and videos, all prompts in one pass.",
+        "summary": "Answer a prompt, a batch of prompts, or the next turn of a conversation, about text, images and videos.",
         "runtime": "native_llm",
         "output": "text",
         "internal": False,
@@ -2785,21 +2785,30 @@ class Qwen4AskPromptsItem(TypedDict, total=False):
     videos: Sequence[MediaInput]
 
 
+class Qwen4AskMessagesItem(TypedDict, total=False):
+    role: Literal["system", "user", "assistant"]
+    text: str
+    thinking: str
+    images: Sequence[MediaInput]
+    videos: Sequence[MediaInput]
+
+
 class Qwen4AskRequest(TypedDict, total=False):
-    """Request payload for `qwen4/ask`: Answer each prompt about its text, images and videos, all prompts in one pass."""
+    """Request payload for `qwen4/ask`: Answer a prompt, a batch of prompts, or the next turn of a conversation, about text, images and videos."""
 
     prompt: str
     images: Sequence[MediaInput]
     videos: Sequence[MediaInput]
     prompts: Sequence[Qwen4AskPromptsItem]
+    messages: Sequence[Qwen4AskMessagesItem]
     system: str
     thinking: bool
-    max_tokens: int
-    temperature: float
-    top_p: float
+    max_tokens: int | None
+    temperature: float | None
+    top_p: float | None
     top_k: int | None
-    seed: int
-    presence_penalty: float
+    seed: int | None
+    presence_penalty: float | None
     stop: Sequence[str]
     fps: float | None
     min_frames: int | None
@@ -2807,6 +2816,7 @@ class Qwen4AskRequest(TypedDict, total=False):
     max_edge: int | None
     video_end: float | None
     schema: Mapping[str, JsonValue] | None
+    draft_policy: str | None
 
 
 class Qwen4CaptionPromptsItem(TypedDict, total=False):
@@ -2835,6 +2845,7 @@ class Qwen4CaptionRequest(TypedDict, total=False):
     max_frames: int | None
     max_edge: int | None
     video_end: float | None
+    draft_policy: str | None
 
 
 class Qwen4QuantizeRequest(TypedDict, total=False):
@@ -2852,11 +2863,12 @@ class Qwen4WriteRequest(TypedDict, total=False):
     prompt: PromptInput
     thinking: bool
     system: str
-    max_tokens: int
-    temperature: float
-    top_p: float
-    presence_penalty: float
+    max_tokens: int | None
+    temperature: float | None
+    top_p: float | None
+    presence_penalty: float | None
     seed: int | None
+    draft_policy: str | None
 
 
 class RelayvsrUpscaleRequest(TypedDict, total=False):
@@ -6543,6 +6555,7 @@ __all__: list[str] = [
     "Qwen3Models",
     "Qwen3QuantizeRequest",
     "Qwen3WriteRequest",
+    "Qwen4AskMessagesItem",
     "Qwen4AskPromptsItem",
     "Qwen4AskRequest",
     "Qwen4CaptionPromptsItem",

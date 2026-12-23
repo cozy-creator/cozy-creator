@@ -225,6 +225,7 @@ impl Reply {
         match self.finish.as_deref() {
             Some("length") => parts.push("cut off at its token limit (--max-tokens)".into()),
             Some("capacity") => parts.push("cut off: the conversation fills the model's context (/undo or /new makes room)".into()),
+            Some("kv_cache") => parts.push("cut off because the model ran out of memory for this conversation. Try /retry when memory is available.".into()),
             Some("cancelled") => parts.push("stopped".into()),
             _ => {}
         }
@@ -489,7 +490,7 @@ impl Chat<'_> {
         let mut reply = Reply::new();
         let ended = self.answer(kept, &question, seed, &mut reply).await;
         let total = reply.began.elapsed();
-        if reply.stopped && reply.text.is_empty() {
+        if (reply.stopped || ended.is_err()) && reply.text.is_empty() {
             reply.text = reply.heard.trim().to_owned();
         }
         if reply.stopped && ended.is_ok() && reply.finish.is_none() {
@@ -568,9 +569,11 @@ impl Chat<'_> {
             ..RunRequest::default()
         };
         let run = match self.home.take() {
-            Some(home) => match self.submit(RunRequest { on: vec![On::Machine(home)], ..ask.clone() }, reply).await {
-                // That machine takes no more: wherever the chat was asked to run, unless that rents another.
-                Err(_) if !reply.stopped && !matches!(self.on.as_slice(), [On::New(_)]) => self.submit(RunRequest { on: self.on.clone(), ..ask }, reply).await?,
+            Some(home) => match self.submit(RunRequest { on: vec![On::Machine(home.clone())], ..ask.clone() }, reply).await {
+                // A lost reply may already have started this turn. Only a definitive
+                // placement refusal permits a different submission on another machine.
+                Err(error) if !reply.stopped && may_retarget(&error, &home, &self.on) =>
+                    self.submit(RunRequest { on: self.on.clone(), ..ask }, reply).await?,
                 run => run?,
             },
             None => self.submit(RunRequest { on: self.on.clone(), ..ask }, reply).await?,
@@ -702,9 +705,14 @@ impl Chat<'_> {
         let result = run.result.clone().unwrap_or_default();
         reply.text = result["texts"][0].as_str().or_else(|| result["text"].as_str()).unwrap_or_default().trim().to_owned();
         reply.finish = Some(result["finish_reason"].as_str().unwrap_or("stop").to_owned());
+        if reply.finish.as_deref() == Some("capacity") && result["capacity_resource"] == "kv_cache" {
+            reply.finish = Some("kv_cache".to_owned());
+        }
         reply.usage = result.get("usage").filter(|usage| usage.is_object()).cloned();
+        let stale = heard.stale_reasoning(&run);
         reply.run = Some(run);
-        let rest = match heard.rest(reply.item.as_deref().unwrap_or_default(), &reply.text) {
+        let rest = match heard.rest(reply.item.as_deref().unwrap_or_default(), &reply.text)
+            .filter(|_| !stale) {
             Some(rest) => rest.to_owned(),
             None => {
                 self.over(reply)?;
@@ -871,6 +879,22 @@ impl Chat<'_> {
         }
         Ok(())
     }
+}
+
+fn may_retarget(error: &Error, home: &str, requested: &[On]) -> bool {
+    matches!(error.code.as_str(), "machine_not_found" | "machine_unavailable")
+        && !requested.iter().any(|on| matches!(on, On::New(_)))
+        && !matches!(requested, [On::Machine(name)] if name == home)
+}
+
+#[test]
+fn a_lost_submission_reply_never_starts_a_second_chat_run() {
+    let lost = Error::new(Kind::Unavailable, "response_unreadable", "response lost");
+    assert!(!may_retarget(&lost, "local", &[On::Any]));
+    let gone = Error::new(Kind::Unavailable, "machine_not_found", "gone");
+    assert!(may_retarget(&gone, "local", &[On::Any]));
+    assert!(!may_retarget(&gone, "local", &[On::Machine("local".into())]));
+    assert!(!may_retarget(&gone, "local", &[On::New(None)]));
 }
 
 /// `/name rest`. A path (`/etc/hosts`) or anything after a space is said to the model.

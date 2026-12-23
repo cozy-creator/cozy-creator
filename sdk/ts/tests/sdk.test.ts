@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { extractStructuredJson } from "../src/types.ts";
+
+test("decoded LLM JSON strings stay strings", () => {
+  assert.equal(extractStructuredJson({ texts: ['"42"'], json: "42" }), "42");
+});
 
 import {
   ASYNC_DISPOSE,

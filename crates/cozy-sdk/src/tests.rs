@@ -123,6 +123,15 @@ fn scoped_artifact_persist_and_take_handle_suppress_early_release() {
 }
 
 #[test]
+fn decoded_llm_json_string_stays_a_string() {
+    let call = crate::ctx::CallOutput {
+        result: json!({"texts":[r#""42""#], "json":"42"}),
+        artifacts: vec![], run_id: None, streamed_text: String::new(),
+    };
+    assert_eq!(call.json::<Value>().unwrap(), json!("42"));
+}
+
+#[test]
 fn typed_generated_model_requests_serialize_canonically() {
     let flux_req = Flux3KleinImageRequest {
         prompt: Some("Golden-hour editorial portrait".into()),

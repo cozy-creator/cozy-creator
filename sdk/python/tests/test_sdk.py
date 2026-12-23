@@ -11,6 +11,13 @@ import unittest
 from typing import ClassVar
 
 import cozy
+from cozy.types import extract_structured_json
+
+
+class AnswerTests(unittest.TestCase):
+    def test_decoded_llm_json_string_stays_a_string(self) -> None:
+        self.assertEqual(extract_structured_json({"texts": ['"42"'], "json": "42"}), "42")
+
 
 ASKED = '```json\n{"passed": true, "score": 9.3, "feedback": "sharp"}\n```'
 

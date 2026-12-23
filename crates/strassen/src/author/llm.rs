@@ -2878,6 +2878,7 @@ pub(crate) struct CachedPrefixHit {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct CachedPrefixEntry {
     pub(crate) authority_scope: Option<String>,
     pub(crate) role: String,
@@ -2939,6 +2940,28 @@ impl CachedPrefixEntry {
         let conv = self.conv_histories.iter().map(|c| c.dev.byte_len()).sum::<u64>();
         kv + conv + self.gdn_states.iter().map(|g| g.dev.byte_len()).sum::<u64>()
     }
+}
+
+#[test]
+fn oversized_prefix_does_not_displace_a_smaller_cached_turn() {
+    let mut store = crate::exec::DeviceTensorStore::new();
+    let mut cache = LlmPrefixCache::new(2);
+    let mut make = |n| {
+        let dev = store.insert_cpu_resident(TensorDesc::contiguous([n], DType::F32), vec![0; n * 4]).unwrap();
+        CachedPrefixEntry {
+            gdn_states: vec![CachedGdnState { layer: 0, dev }],
+            ..Default::default()
+        }
+    };
+    let small = make(4);
+    let large = make(5);
+    let id = large.gdn_states[0].dev.id();
+    assert!(cache.insert(small, 16).is_empty());
+    let released = cache.insert(large, 16);
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0].id(), id);
+    assert_eq!(cache.entries.len(), 1);
+    assert_eq!(cache.entries[0].bytes(), 16);
 }
 
 impl LlmPrefixCache {
@@ -3033,15 +3056,15 @@ impl LlmPrefixCache {
         gone
     }
 
-    /// Insert a new prefix entry, returning any evicted `DeviceTensorId`s for release. Beyond
-    /// `max_bytes` the least recently used go, but never the one just stored.
+    /// Return the retained IDs for release if this prefix alone exceeds the budget.
+    /// Otherwise, make space for it by removing least recently used entries.
     pub(crate) fn insert(
         &mut self,
         mut entry: CachedPrefixEntry,
         max_bytes: u64,
     ) -> Vec<DeviceTensorId> {
         let mut to_release = Vec::new();
-        if self.max_entries == 0 {
+        if self.max_entries == 0 || entry.bytes() > max_bytes {
             Self::entry_release_ids(entry, &mut to_release);
             return to_release;
         }

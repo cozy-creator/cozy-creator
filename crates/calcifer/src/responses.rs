@@ -306,6 +306,12 @@ fn question(api: &Arc<Api>, project: &str, asked: &Asked) -> Result<(String, Vec
             }
             kind => return Err(invalid("unsupported_input", format!("Cozy's models read messages, not `{kind}` items."))),
         }
+        if matches!(item.role.as_str(), "system" | "developer")
+            && let Some(Content::Parts(parts)) = &item.content
+            && parts.iter().any(|part| matches!(part.kind.as_str(), "input_image" | "input_video"))
+        {
+            return Err(invalid("unsupported_input", "System and developer messages accept text only."));
+        }
         let parts = match &item.content {
             Some(Content::Text(text)) => vec![Piece::Words(text.clone())],
             Some(Content::Parts(parts)) => parts.iter().map(|part| piece(api, project, part)).collect::<Result<_, _>>()?,
@@ -706,7 +712,7 @@ impl Answering {
             return;
         }
         let answers = answers(run.result.as_ref());
-        if answers
+        if self.heard.stale_reasoning(run) || answers
             .iter()
             .any(|(key, text)| self.heard.rest(key, text).is_none())
         {
@@ -873,6 +879,8 @@ fn extract_response_metadata(result: Option<&Value>) -> (Value, Value) {
 
     let incomplete_details = match obj.get("finish_reason").and_then(Value::as_str) {
         Some("length") => json!({ "reason": "max_output_tokens" }),
+        Some("capacity") if obj.get("capacity_resource").and_then(Value::as_str) == Some("kv_cache") =>
+            json!({ "reason": "kv_cache", "retryable": true }),
         Some("capacity") => json!({ "reason": "context_length_exceeded" }),
         _ => Value::Null,
     };
@@ -951,6 +959,10 @@ mod tests {
         );
         assert_eq!(end["response"]["error"]["code"], "answer_restarted");
 
+        let terminal_only = answered(true, &[(true, "old thought")], &[], "new answer").await;
+        assert_eq!(terminal_only.last().unwrap()["response"]["error"]["code"], "answer_restarted");
+        assert_eq!(said(&terminal_only), "");
+
         // One not sent yet starts over, and so does a stream that has said nothing.
         let whole = answered(false, &fox, &cat, "A cat sat down").await;
         assert_eq!(
@@ -1008,6 +1020,9 @@ mod tests {
         assert_eq!(usage["input_tokens"], json!(200));
         assert_eq!(usage["output_tokens"], json!(57));
         assert_eq!(incomplete["reason"], json!("context_length_exceeded"));
+        let mut pressure = cap;
+        pressure["capacity_resource"] = json!("kv_cache");
+        assert_eq!(extract_response_metadata(Some(&pressure)).1, json!({"reason":"kv_cache", "retryable":true}));
     }
 
     #[test]

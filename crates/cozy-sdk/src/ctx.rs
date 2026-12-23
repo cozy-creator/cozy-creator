@@ -72,7 +72,7 @@ impl CallOutput {
     /// Decode the JSON result payload into `T`.
     pub fn json<T: DeserializeOwned>(&self) -> Result<T, CozyError> {
         if let Some(raw_json) = self.result.get("json") {
-            if let Some(s) = raw_json.as_str() {
+            if let Some(s) = raw_json.as_str() && !self.result["texts"].is_array() {
                 return parse_typed_json(s);
             }
             return serde_json::from_value(raw_json.clone()).map_err(CozyError::Json);

@@ -2784,7 +2784,21 @@ pub struct Qwen4AskPromptsItem {
     pub videos: Option<Vec<MediaInput>>,
 }
 
-/// Request payload for `qwen4/ask`: Answer each prompt about its text, images and videos, all prompts in one pass.
+/// Structured field payload for `Qwen4AskMessagesItem`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Qwen4AskMessagesItem {
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<Vec<MediaInput>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub videos: Option<Vec<MediaInput>>,
+}
+
+/// Request payload for `qwen4/ask`: Answer a prompt, a batch of prompts, or the next turn of a conversation, about text, images and videos.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Qwen4AskRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2795,6 +2809,9 @@ pub struct Qwen4AskRequest {
     pub videos: Option<Vec<MediaInput>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompts: Option<Vec<Qwen4AskPromptsItem>>,
+    /// The whole conversation so far, oldest first, ending with a `user` turn. Send it again with each new turn. An `assistant` turn's `thinking` is what it thought before `text`; each model keeps or drops it as its own template does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages: Option<Vec<Qwen4AskMessagesItem>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2825,6 +2842,8 @@ pub struct Qwen4AskRequest {
     pub video_end: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<BTreeMap<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_policy: Option<String>,
 }
 
 impl ModelRequest for Qwen4AskRequest {
@@ -2878,6 +2897,8 @@ pub struct Qwen4CaptionRequest {
     pub max_edge: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_end: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_policy: Option<String>,
 }
 
 impl ModelRequest for Qwen4CaptionRequest {
@@ -2917,6 +2938,8 @@ pub struct Qwen4WriteRequest {
     pub presence_penalty: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_policy: Option<String>,
 }
 
 impl ModelRequest for Qwen4WriteRequest {

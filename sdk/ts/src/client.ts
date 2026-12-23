@@ -113,8 +113,8 @@ class Said {
   private readonly items = new Map<string, { index: number; text: string; bytes: number }>();
 
   hear(event: RunEvent): void {
-    const { attempt, delta } = event;
-    if (attempt === undefined || delta === undefined || attempt < this.attempt) {
+    const { attempt = 0, delta } = event;
+    if (delta === undefined || attempt < this.attempt) {
       return;
     }
     if (attempt > this.attempt) {
