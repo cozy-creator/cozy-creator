@@ -416,6 +416,14 @@ pub(crate) fn resolve_take_details(
     )))
 }
 
+/// The run's record in what `cozy run --json` prints last: the event that ends it holds it, and a detached run prints it alone.
+pub(crate) fn run_record(printed: &Value) -> &Value {
+    printed
+        .get("run")
+        .filter(|run| run.is_object())
+        .unwrap_or(printed)
+}
+
 /// Fetch a full settled run record (`cozy run show <id> --full --json`) including `request`,
 /// `measurements`, and `report`.
 pub(crate) fn fetch_run_full(

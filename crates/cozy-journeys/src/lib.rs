@@ -7,6 +7,7 @@
 #![deny(unreachable_pub)]
 
 pub mod bench;
+pub mod chat;
 pub mod harness;
 pub mod journeys;
 pub mod media;
@@ -19,6 +20,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::{
     bench::{BenchJudgeArgs, BenchRecordArgs, run_bench_judge, run_bench_record},
+    chat::{ChatArgs, run_chat},
     harness::{HarnessConfig, guard_environment},
     journeys::{JourneyId, parse_journey_list, run_suite},
     mutations::{VerifyMutationsArgs, run_verify_mutations},
@@ -46,7 +48,7 @@ impl Scope {
     }
 }
 
-/// Optional utility subcommands (`bench-record`, `bench-judge`, `verify-mutations`).
+/// Optional utility subcommands (`bench-record`, `bench-judge`, `verify-mutations`, `chat`).
 #[derive(Subcommand, Debug)]
 pub enum Command {
     /// Record canonical benchmark ledger JSONL rows from journey artifacts (`xs-279`).
@@ -55,6 +57,8 @@ pub enum Command {
     BenchJudge(BenchJudgeArgs),
     /// Run the deterministic 17-row regression mutation gate (`M01`–`M17`, `xs-278`).
     VerifyMutations(VerifyMutationsArgs),
+    /// Qualify chat with a shipped LLM: questions, long conversations, streaming and history (`cr-445`).
+    Chat(ChatArgs),
 }
 
 /// Real end-to-end Cozy user journey runner (`xs-275`).
@@ -65,7 +69,7 @@ pub enum Command {
     about = "Run real end-to-end Cozy CLI & AI-agent user journeys (zero mocks)"
 )]
 pub struct Cli {
-    /// Optional subcommand (`bench-record`, `bench-judge`, or `verify-mutations`); omit to execute journeys.
+    /// Optional subcommand (`bench-record`, `bench-judge`, `verify-mutations` or `chat`); omit to execute journeys.
     #[command(subcommand)]
     pub command: Option<Command>,
 
@@ -167,6 +171,7 @@ pub async fn cli_main() -> ExitCode {
             Command::BenchRecord(args) => run_bench_record(&args),
             Command::BenchJudge(args) => run_bench_judge(&args),
             Command::VerifyMutations(args) => run_verify_mutations(&args),
+            Command::Chat(args) => run_chat(&args).await,
         };
     }
     if let Err(err) = guard_environment(cli.isolated_home) {

@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::{
     harness::{CozyRunner, HarnessConfig, JourneyError, ScratchProject, random_hex},
-    journeys::{fetch_run_full, require_gpu_machine, resolve_take_details},
+    journeys::{fetch_run_full, require_gpu_machine, resolve_take_details, run_record},
     media::verify_image,
 };
 
@@ -57,6 +57,8 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
             &machine,
             "prompt=Return JSON describing a rainy cyberpunk street scene with keys subject and mood.",
             schema_arg,
+            "thinking:=false",
+            "temperature:=0",
             "max_tokens=128",
             "--json",
         ],
@@ -243,10 +245,8 @@ fn extract_submitted_prompt(run_full: &Value, take_meta: &Value) -> Option<Strin
 }
 
 fn extract_first_text(run_doc: &Value) -> Option<String> {
-    run_doc
-        .pointer("/output/texts/0")
-        .or_else(|| run_doc.pointer("/result/texts/0"))
-        .or_else(|| run_doc.pointer("/texts/0"))
+    run_record(run_doc)
+        .pointer("/result/texts/0")
         .and_then(Value::as_str)
         .map(str::to_owned)
 }
