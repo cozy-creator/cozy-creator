@@ -725,7 +725,14 @@ pub fn infer_dat2_config_from_component(
             "upscale-dat2 component is missing conv_first.weight".into(),
         ));
     };
-    let config = Dat2Config::from_shapes(&shapes)?;
+    let config = if !component.config.is_empty()
+        && let Ok(parsed) = component.config_as::<Dat2Config>()
+    {
+        parsed.validate()?;
+        parsed
+    } else {
+        Dat2Config::from_shapes(&shapes)?
+    };
     let specs = config.weight_specs()?;
     let mut missing = Vec::new();
     for (key, expected_shape, dt) in specs {

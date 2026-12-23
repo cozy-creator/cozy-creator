@@ -329,6 +329,21 @@ impl LlmArchProbe {
     }
 }
 
+/// Map a `cozytensors/2` built-in LLM component `arch` tag to its canonical [`LlmArchSpec`] tag
+/// when the config map does not carry explicit upstream `architectures`/`model_type` tags.
+fn cozy_v2_llm_arch_tag(ckpt: &Checkpoint, comp_name: &str) -> Option<&'static str> {
+    if !ckpt.header().is_v2() {
+        return None;
+    }
+    match ckpt.header().component_arch(comp_name)? {
+        "cozy.qwen3.lm/1" => Some("qwen3"),
+        "cozy.qwen3_vl.lm/1" => Some("qwen3_vl"),
+        "cozy.qwen3_5.lm/1" => Some("qwen3_5"),
+        "cozy.qwen4.lm/1" => Some("qwen4"),
+        _ => None,
+    }
+}
+
 fn probe_component(
     registry: &LlmArchRegistry,
     ckpt: &Checkpoint,
@@ -347,7 +362,15 @@ fn probe_component(
         validate_cozytensors_component_encodings(comp, headless)?;
         return Ok(LlmArchProbe::Registered(spec.id()));
     }
-    let tag = config_arch_tags(&config)
+    let tags = config_arch_tags(&config);
+    if tags.iter().all(|v| v.trim().is_empty())
+        && let Some(spec) = cozy_v2_llm_arch_tag(ckpt, &comp.name)
+            .and_then(|tag| registry.match_tag(tag))
+    {
+        validate_cozytensors_component_encodings(comp, headless)?;
+        return Ok(LlmArchProbe::Registered(spec.id()));
+    }
+    let tag = tags
         .into_iter()
         .find(|v| !v.trim().is_empty())
         .ok_or_else(|| {
@@ -950,15 +973,23 @@ pub fn has_mtp_draft_weights(store: &CheckpointWeightStore, slot: &str, retained
 
 fn resolve_arch_spec_for_config(
     registry: &LlmArchRegistry,
+    ckpt: &Checkpoint,
     raw_cfg: &Json,
     comp_name: &str,
 ) -> Result<&'static dyn LlmArchSpec> {
-    registry.match_config_json(raw_cfg).ok_or_else(|| {
-        let tags = config_arch_tags(raw_cfg);
-        Error::Unsupported(format!(
-            "cozytensors component {comp_name:?} does not identify a supported LLM architecture: {tags:?}"
-        ))
-    })
+    if let Some(spec) = registry.match_config_json(raw_cfg) {
+        return Ok(spec);
+    }
+    let tags = config_arch_tags(raw_cfg);
+    if tags.iter().all(|v| v.trim().is_empty())
+        && let Some(spec) =
+            cozy_v2_llm_arch_tag(ckpt, comp_name).and_then(|tag| registry.match_tag(tag))
+    {
+        return Ok(spec);
+    }
+    Err(Error::Unsupported(format!(
+        "cozytensors component {comp_name:?} does not identify a supported LLM architecture: {tags:?}"
+    )))
 }
 
 /// Mount a TensorFS `.cozytensors` LLM / text-encoder checkpoint into `store` under `slot` using
@@ -981,7 +1012,7 @@ pub fn mount_cozytensors_llm_into_store_with_registry(
     validate_cozytensors_component_encodings(comp, headless)?;
 
     let raw_cfg = resolve_cozytensors_raw_config(ckpt, comp)?;
-    let spec = resolve_arch_spec_for_config(registry, &raw_cfg, &comp.name)?;
+    let spec = resolve_arch_spec_for_config(registry, ckpt, &raw_cfg, &comp.name)?;
 
     let uses_gguf_keys = comp
         .tensors
@@ -1328,7 +1359,7 @@ pub fn check_generative_llm_checkpoint_header_with_registry(
         })
         .unwrap_or(false);
 
-    let spec = resolve_arch_spec_for_config(registry, &raw_cfg, &comp.name)?;
+    let spec = resolve_arch_spec_for_config(registry, ckpt, &raw_cfg, &comp.name)?;
     validate_cozytensors_component_encodings(comp, false)?;
     let arch_label = spec.id();
 

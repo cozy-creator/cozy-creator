@@ -184,28 +184,38 @@ pub fn mount_h3_audio_vae_checkpoint(
         Ok(())
     };
     let fold_c1d = |prefix: &str, out_c: usize, in_c: usize, k: usize, has_bias: bool| -> Result<()> {
-        let folded = fold_weight_norm_dim0(
-            get(&format!("{prefix}.weight_g"))?,
-            get(&format!("{prefix}.weight_v"))?,
-            out_c,
-            in_c * k,
-        )
-        .map_err(|e| MinimaxH3Error::Config(e.to_string()))?;
-        ins(&format!("{prefix}.weight"), &[out_c, in_c, k], &folded)?;
+        let weight_key = format!("{prefix}.weight");
+        if let Some(pre_folded) = raw_f32.get(&weight_key) {
+            ins(&weight_key, &[out_c, in_c, k], pre_folded)?;
+        } else {
+            let folded = fold_weight_norm_dim0(
+                get(&format!("{prefix}.weight_g"))?,
+                get(&format!("{prefix}.weight_v"))?,
+                out_c,
+                in_c * k,
+            )
+            .map_err(|e| MinimaxH3Error::Config(e.to_string()))?;
+            ins(&weight_key, &[out_c, in_c, k], &folded)?;
+        }
         if has_bias {
             ins(&format!("{prefix}.bias"), &[out_c], get(&format!("{prefix}.bias"))?)?;
         }
         Ok(())
     };
     let fold_ct1d = |prefix: &str, in_c: usize, out_c: usize, k: usize| -> Result<()> {
-        let folded = fold_weight_norm_dim0(
-            get(&format!("{prefix}.weight_g"))?,
-            get(&format!("{prefix}.weight_v"))?,
-            in_c,
-            out_c * k,
-        )
-        .map_err(|e| MinimaxH3Error::Config(e.to_string()))?;
-        ins(&format!("{prefix}.weight"), &[in_c, out_c, k], &folded)?;
+        let weight_key = format!("{prefix}.weight");
+        if let Some(pre_folded) = raw_f32.get(&weight_key) {
+            ins(&weight_key, &[in_c, out_c, k], pre_folded)?;
+        } else {
+            let folded = fold_weight_norm_dim0(
+                get(&format!("{prefix}.weight_g"))?,
+                get(&format!("{prefix}.weight_v"))?,
+                in_c,
+                out_c * k,
+            )
+            .map_err(|e| MinimaxH3Error::Config(e.to_string()))?;
+            ins(&weight_key, &[in_c, out_c, k], &folded)?;
+        }
         ins(&format!("{prefix}.bias"), &[out_c], get(&format!("{prefix}.bias"))?)
     };
 
@@ -268,11 +278,15 @@ pub fn mount_h3_audio_vae_checkpoint(
     ] {
         ins(k, &sh, get(k)?)?;
     }
-    let mut qkv_bias = Vec::with_capacity(3 * ld);
-    qkv_bias.extend_from_slice(get("pre_block.attn.q_bias")?);
-    qkv_bias.extend_from_slice(get("pre_block.attn.zero_k_bias")?);
-    qkv_bias.extend_from_slice(get("pre_block.attn.v_bias")?);
-    ins("pre_block.attn.qkv.bias", &[3 * ld], &qkv_bias)?;
+    if let Some(pre_cat) = raw_f32.get("pre_block.attn.qkv.bias") {
+        ins("pre_block.attn.qkv.bias", &[3 * ld], pre_cat)?;
+    } else {
+        let mut qkv_bias = Vec::with_capacity(3 * ld);
+        qkv_bias.extend_from_slice(get("pre_block.attn.q_bias")?);
+        qkv_bias.extend_from_slice(get("pre_block.attn.zero_k_bias")?);
+        qkv_bias.extend_from_slice(get("pre_block.attn.v_bias")?);
+        ins("pre_block.attn.qkv.bias", &[3 * ld], &qkv_bias)?;
+    }
 
     // Uniform head-mean & adaptive-avg-pool projection matrix `[lc, ld]` (combines head mean-pool
     // across `num_attention_heads` with `adaptive_avg_pool1d(head_dim -> lc)` in one F32 linear!).
