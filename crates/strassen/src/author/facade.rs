@@ -616,8 +616,12 @@ pub trait Bindings<'r>: Sealed {
     #[doc(hidden)]
     fn values_shape<'g>(values: &Self::Values<'g>) -> BindingShape;
     #[doc(hidden)]
-    fn contains_guided(&self) -> bool {
+    fn __type_contains_guided() -> bool {
         false
+    }
+    #[doc(hidden)]
+    fn contains_guided(&self) -> bool {
+        Self::__type_contains_guided()
     }
     #[doc(hidden)]
     fn contains_nested_guided(&self) -> bool {
@@ -957,6 +961,9 @@ impl<'r, T: Bindings<'r> + ?Sized> Bindings<'r> for &T {
     fn values_shape<'g>(values: &Self::Values<'g>) -> BindingShape {
         T::values_shape(values)
     }
+    fn __type_contains_guided() -> bool {
+        T::__type_contains_guided()
+    }
     fn contains_guided(&self) -> bool {
         (**self).contains_guided()
     }
@@ -998,8 +1005,8 @@ impl<'r, T: Bindings<'r>> Bindings<'r> for Option<T> {
     fn values_shape<'g>(values: &Self::Values<'g>) -> BindingShape {
         BindingShape::Option(values.as_ref().map(|v| Box::new(T::values_shape(v))))
     }
-    fn contains_guided(&self) -> bool {
-        self.as_ref().is_some_and(T::contains_guided)
+    fn __type_contains_guided() -> bool {
+        T::__type_contains_guided()
     }
     fn collect_inputs(&self, out: &mut Vec<BoundInput<'r>>) {
         if let Some(inner) = self {
@@ -1040,8 +1047,8 @@ impl<'r, T: Bindings<'r>> Bindings<'r> for Vec<T> {
     fn values_shape<'g>(values: &Self::Values<'g>) -> BindingShape {
         BindingShape::Vec(values.iter().map(T::values_shape).collect())
     }
-    fn contains_guided(&self) -> bool {
-        self.iter().any(T::contains_guided)
+    fn __type_contains_guided() -> bool {
+        T::__type_contains_guided()
     }
     fn collect_inputs(&self, out: &mut Vec<BoundInput<'r>>) {
         for item in self {
@@ -1090,11 +1097,11 @@ impl<'r, T: Bindings<'r, Conditioning = PlainKind>> Bindings<'r> for Guided<T> {
             Box::new(T::values_shape(&values.uncond)),
         )
     }
-    fn contains_guided(&self) -> bool {
+    fn __type_contains_guided() -> bool {
         true
     }
     fn contains_nested_guided(&self) -> bool {
-        self.cond.contains_guided() || self.uncond.contains_guided()
+        T::__type_contains_guided()
     }
     fn collect_inputs(&self, out: &mut Vec<BoundInput<'r>>) {
         self.cond.collect_inputs(out);
@@ -1147,8 +1154,8 @@ macro_rules! impl_bindings_tuple {
             fn values_shape<'g>(values: &Self::Values<'g>) -> BindingShape {
                 BindingShape::Tuple(vec![$($T::values_shape(&values.$idx)),+])
             }
-            fn contains_guided(&self) -> bool {
-                $(self.$idx.contains_guided())||+
+            fn __type_contains_guided() -> bool {
+                $($T::__type_contains_guided())||+
             }
             fn collect_inputs(&self, out: &mut Vec<BoundInput<'r>>) {
                 $(self.$idx.collect_inputs(out);)+
@@ -4025,7 +4032,7 @@ impl<'r> Request<'r> {
         if cond.contains_nested_guided() {
             return Err(AuthorError::InvalidOp {
                 op: "Request::sample".into(),
-                detail: "Guided<T> conditioning must be top-level and cannot be nested inside tuples, collections, structs, or another Guided".into(),
+                detail: "Guided<T> conditioning must be top-level and cannot be nested inside Option, Vec, tuples, structs, or another Guided".into(),
             });
         }
         let guidance_spec = cond.__guidance_spec();
@@ -4290,15 +4297,51 @@ impl<'r> Request<'r> {
                             });
                         }
 
+                        let matched_index = captured_facts.read_index.then_some(step_info.index());
+                        let matched_guided = captured_facts.read_guided.then_some(is_guided);
+                        let matched_terminal = captured_facts.read_terminal.then_some(is_terminal);
+                        let matched_zero_init = captured_facts
+                            .read_zero_init
+                            .map(|zi| step_info.index() < (zi as usize));
+                        let matched_apg_first = has_apg_mom.then_some(apg_first);
+
+                        let case = SampleRecordedCase {
+                            graph,
+                            facts: captured_facts,
+                            auto_i64_inputs: captured_auto_i64,
+                            matched_index,
+                            matched_guided,
+                            matched_terminal,
+                            matched_zero_init,
+                            matched_apg_first,
+                        };
+
                         // Pre-upload any newly discovered auto_i64 and dynamic table/tensor rows
-                        // for remaining steps so subsequent steps remain 0 B H2D.
-                        for &val in captured_auto_i64.values() {
+                        // ONLY for remaining steps that actually match this recorded case (e.g.
+                        // non-terminal Heun must not resolve `__s1__inv_noise_sigma` on the
+                        // terminal `sigma_next == 0` step).
+                        for &val in case.auto_i64_inputs.values() {
                             let _ = cached_scalar_i64(&self.host, &mut i64_cache, val)?;
                         }
-                        for dyn_in in &captured_facts.dynamic_inputs {
+                        let mut sim_apg_seen = apg_seen_guided;
+                        let mut matching_steps: Vec<&StepInfo> = Vec::new();
+                        for s in &steps[step_pos..] {
+                            let s_guided = guidance_spec
+                                .as_ref()
+                                .is_some_and(|(_, interval)| interval.contains(s));
+                            let s_terminal = sampler.is_step_terminal(s);
+                            let s_apg_first = has_apg_mom && s_guided && !sim_apg_seen;
+                            if has_apg_mom && s_guided {
+                                sim_apg_seen = true;
+                            }
+                            if case.matches(s, s_guided, s_terminal, s_apg_first) {
+                                matching_steps.push(s);
+                            }
+                        }
+                        for dyn_in in &case.facts.dynamic_inputs {
                             match dyn_in {
                                 DynamicStepInput::Table { name, .. } => {
-                                    for s in &steps[step_pos..] {
+                                    for s in &matching_steps {
                                         let val = resolve_sample_table(
                                             sampler,
                                             guidance_spec.as_ref().map(|(g, _)| *g),
@@ -4310,7 +4353,7 @@ impl<'r> Request<'r> {
                                     }
                                 }
                                 DynamicStepInput::Tensor { name, .. } => {
-                                    for s in &steps[step_pos..] {
+                                    for s in &matching_steps {
                                         let key = (name.clone(), s.index());
                                         if !tensor_table_cache.contains_key(&key) {
                                             let ht = sampler
@@ -4326,24 +4369,7 @@ impl<'r> Request<'r> {
                             }
                         }
 
-                        let matched_index = captured_facts.read_index.then_some(step_info.index());
-                        let matched_guided = captured_facts.read_guided.then_some(is_guided);
-                        let matched_terminal = captured_facts.read_terminal.then_some(is_terminal);
-                        let matched_zero_init = captured_facts
-                            .read_zero_init
-                            .map(|zi| step_info.index() < (zi as usize));
-                        let matched_apg_first = has_apg_mom.then_some(apg_first);
-
-                        recorded_cases.push(SampleRecordedCase {
-                            graph,
-                            facts: captured_facts,
-                            auto_i64_inputs: captured_auto_i64,
-                            matched_index,
-                            matched_guided,
-                            matched_terminal,
-                            matched_zero_init,
-                            matched_apg_first,
-                        });
+                        recorded_cases.push(case);
                         recorded_cases.len() - 1
                     };
 

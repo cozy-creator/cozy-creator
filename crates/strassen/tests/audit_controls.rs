@@ -201,6 +201,127 @@ fn p0_4_sample_rejects_nested_guided_conditioning() {
     });
 }
 
+#[derive(Bindings)]
+struct OptionalGuidedCond<'r> {
+    guided: Option<Guided<Tensor<'r>>>,
+    plain: Tensor<'r>,
+}
+
+#[test]
+fn p0_4_sample_rejects_none_and_empty_container_guided_conditioning() {
+    let mut session = cpu_session();
+    let mut host = SessionRequestHost::new(&mut session);
+    with_request(&mut host, |req| {
+        let x = make_f32_tensor(req, vec![1, 2], &[1.0, 1.0]);
+        let c = make_f32_tensor(req, vec![1, 2], &[2.0, 2.0]);
+        let u = make_f32_tensor(req, vec![1, 2], &[0.0, 0.0]);
+        let sampler = Sampler::new(
+            SamplerKind::Euler,
+            Grid::sigmas(vec![1.0, 0.5], SigmaSpace::Flow).unwrap(),
+            PredictionKind::Velocity,
+        )
+        .unwrap();
+
+        // None::<Guided<_>>, empty Vec<Guided<_>>, tuple with None::<Guided<_>>,
+        // Guided<Option<Guided<_>>> with None branches, and #[derive(Bindings)] struct
+        // holding None::<Guided<_>> must ALL be refused cleanly with InvalidOp.
+        let err_none = ready(req.sample(
+            x.clone(),
+            &sampler,
+            &Option::<Guided<Tensor<'_>>>::None,
+            |_ops, cur, _st, _cond| Ok(cur),
+        ))
+        .expect_err("None::<Guided<_>> must be refused");
+        assert!(
+            matches!(err_none, AuthorError::InvalidOp { .. }),
+            "expected InvalidOp for None::<Guided<_>>, got {err_none:?}"
+        );
+
+        let err_vec = ready(req.sample(
+            x.clone(),
+            &sampler,
+            &Vec::<Guided<Tensor<'_>>>::new(),
+            |_ops, cur, _st, _cond| Ok(cur),
+        ))
+        .expect_err("empty Vec<Guided<_>> must be refused");
+        assert!(
+            matches!(err_vec, AuthorError::InvalidOp { .. }),
+            "expected InvalidOp for empty Vec<Guided<_>>, got {err_vec:?}"
+        );
+
+        let err_tuple = ready(req.sample(
+            x.clone(),
+            &sampler,
+            &(Option::<Guided<Tensor<'_>>>::None, 1.0_f32),
+            |_ops, cur, _st, _cond| Ok(cur),
+        ))
+        .expect_err("(None::<Guided<_>>, f32) must be refused");
+        assert!(
+            matches!(err_tuple, AuthorError::InvalidOp { .. }),
+            "expected InvalidOp for tuple with None::<Guided<_>>, got {err_tuple:?}"
+        );
+
+        let nested_guided_none = Guided::new(
+            Option::<Guided<Tensor<'_>>>::None,
+            Option::<Guided<Tensor<'_>>>::None,
+            Guidance::Cfg { scale: 2.0 },
+        );
+        let err_nested_guided = ready(req.sample(
+            x.clone(),
+            &sampler,
+            &nested_guided_none,
+            |_ops, cur, _st, _br| Ok(Preds::joint(cur, cur)),
+        ))
+        .expect_err("Guided<Option<Guided<_>>> with None branches must be refused");
+        assert!(
+            matches!(err_nested_guided, AuthorError::InvalidOp { .. }),
+            "expected InvalidOp for Guided<Option<Guided<_>>>, got {err_nested_guided:?}"
+        );
+
+        let wrapped_none = OptionalGuidedCond {
+            guided: None,
+            plain: c.clone(),
+        };
+        let err_struct = ready(req.sample(
+            x.clone(),
+            &sampler,
+            &wrapped_none,
+            |_ops, cur, _st, _w| Ok(cur),
+        ))
+        .expect_err("#[derive(Bindings)] struct with Option<Guided<_>>=None must be refused");
+        assert!(
+            matches!(err_struct, AuthorError::InvalidOp { .. }),
+            "expected InvalidOp for derived struct with None::<Guided<_>>, got {err_struct:?}"
+        );
+
+        // Positive controls: top-level Guided<T> and plain Option<Tensor>::None continue working.
+        let guided = Guided::new(c, u, Guidance::Cfg { scale: 2.0 });
+        let guided_out = ready(req.sample(x.clone(), &sampler, &guided, |_ops, _cur, _st, br| {
+            Ok(Preds::joint(br.cond, br.uncond))
+        }))
+        .unwrap();
+        assert_eq!(
+            ready(req.readback(&guided_out)).unwrap().to_f32().unwrap(),
+            vec![-1.0, -1.0]
+        );
+
+        let plain_none_out = ready(req.sample(
+            x,
+            &sampler,
+            &Option::<Tensor<'_>>::None,
+            |ops, cur, _st, _none| ops.scale(cur, 0.0),
+        ))
+        .unwrap();
+        assert_eq!(
+            ready(req.readback(&plain_none_out))
+                .unwrap()
+                .to_f32()
+                .unwrap(),
+            vec![1.0, 1.0]
+        );
+    });
+}
+
 // ============================================================================
 // P1-5: Flow Epsilon prediction must reject singular alpha == 0 (sigma == 1.0)
 // ============================================================================
@@ -220,6 +341,105 @@ fn p1_5_flow_epsilon_rejects_singular_sigma_one() {
         matches!(err, AuthorError::InvalidOp { .. }),
         "expected InvalidOp, got {err:?}"
     );
+}
+
+#[test]
+fn p1_5_sample_prediction_rejects_zero_noise_stages_and_preserves_terminal_zero() {
+    // Zero-noise evaluated stages MUST be refused for Heun, PiFlow, and Ddim with Sample prediction.
+    let zero_flow = Grid::sigmas(vec![0.0, 0.0], SigmaSpace::Flow).unwrap();
+    let trailing_zero_flow = Grid::sigmas(vec![0.5, 0.0, 0.0], SigmaSpace::Flow).unwrap();
+    let zero_ve = Grid::sigmas(vec![0.0, 0.0], SigmaSpace::VarianceExploding).unwrap();
+    let trailing_one_inc = Grid::Times {
+        t: vec![0.5, 1.0, 1.0],
+        increasing: true,
+    };
+    let zero_vp = Grid::Vp {
+        alphas_cumprod: vec![1.0, 0.5],
+        timesteps: vec![1, 0],
+    };
+
+    for (label, kind, grid) in [
+        ("Heun flow [0,0]", SamplerKind::Heun, zero_flow.clone()),
+        (
+            "Heun flow [0.5,0,0]",
+            SamplerKind::Heun,
+            trailing_zero_flow.clone(),
+        ),
+        ("Heun VE [0,0]", SamplerKind::Heun, zero_ve),
+        (
+            "PiFlow flow [0.5,0,0]",
+            SamplerKind::PiFlow { substeps: 2 },
+            trailing_zero_flow,
+        ),
+        (
+            "Ddim flow [0,0]",
+            SamplerKind::Ddim { eta: 0.0 },
+            zero_flow,
+        ),
+        (
+            "Ddim increasing [0.5,1,1]",
+            SamplerKind::Ddim { eta: 0.0 },
+            trailing_one_inc,
+        ),
+        ("Ddim VP alpha=1", SamplerKind::Ddim { eta: 0.0 }, zero_vp),
+    ] {
+        let res = Sampler::new(kind, grid, PredictionKind::Sample);
+        assert!(
+            matches!(res, Err(AuthorError::InvalidOp { .. })),
+            "{label}: expected Err(InvalidOp), got {res:?}"
+        );
+    }
+
+    // Valid schedules ending at terminal sigma_next == 0.0 (zero noise never evaluated) MUST succeed.
+    let mut session = cpu_session();
+    let mut host = SessionRequestHost::new(&mut session);
+    with_request(&mut host, |req| {
+        let x0_true = [3.0_f32, -2.0];
+        let x0_cond = make_f32_tensor(req, vec![1, 2], &x0_true);
+
+        // 1. Euler + Sample on [0.5, 0.0]: x(0.5) = 0.5*x0 + 0.5*eps = [2.0, 1.0] -> recovers x0.
+        let euler = Sampler::new(
+            SamplerKind::Euler,
+            Grid::sigmas(vec![0.5, 0.0], SigmaSpace::Flow).unwrap(),
+            PredictionKind::Sample,
+        )
+        .unwrap();
+        let x_half = make_f32_tensor(req, vec![1, 2], &[2.0, 1.0]);
+        let euler_out = ready(req.sample(x_half.clone(), &euler, &x0_cond, |_, _, _, p| Ok(p)))
+            .unwrap();
+        assert_eq!(
+            ready(req.readback(&euler_out)).unwrap().to_f32().unwrap(),
+            x0_true
+        );
+
+        // 2. Ddim(eta=0) + Sample on [0.5, 0.0]: valid non-zero sigma=0.5 -> terminal 0.0.
+        let ddim = Sampler::new(
+            SamplerKind::Ddim { eta: 0.0 },
+            Grid::sigmas(vec![0.5, 0.0], SigmaSpace::Flow).unwrap(),
+            PredictionKind::Sample,
+        )
+        .unwrap();
+        let ddim_out = ready(req.sample(x_half, &ddim, &x0_cond, |_, _, _, p| Ok(p))).unwrap();
+        assert_eq!(
+            ready(req.readback(&ddim_out)).unwrap().to_f32().unwrap(),
+            x0_true
+        );
+
+        // 3. Heun + Sample on [1.0, 0.5, 0.0]: non-terminal step evaluates 1.0 & 0.5, terminal
+        //    step uses Euler at 0.5 -> 0.0 without evaluating zero-noise HeunNext.
+        let heun = Sampler::new(
+            SamplerKind::Heun,
+            Grid::sigmas(vec![1.0, 0.5, 0.0], SigmaSpace::Flow).unwrap(),
+            PredictionKind::Sample,
+        )
+        .unwrap();
+        let x_one = make_f32_tensor(req, vec![1, 2], &[1.0, 4.0]);
+        let heun_out = ready(req.sample(x_one, &heun, &x0_cond, |_, _, _, p| Ok(p))).unwrap();
+        assert_eq!(
+            ready(req.readback(&heun_out)).unwrap().to_f32().unwrap(),
+            x0_true
+        );
+    });
 }
 
 // ============================================================================
