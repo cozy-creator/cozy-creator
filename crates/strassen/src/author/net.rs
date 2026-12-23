@@ -75,6 +75,8 @@ pub enum AuthorError {
     Check(#[from] CheckError),
     #[error("execution error: {0}")]
     Exec(#[from] ExecError),
+    #[error("context_length_exceeded: the conversation is {prompt} tokens and this model reads at most {limit}")]
+    ContextLengthExceeded { prompt: usize, limit: usize },
     #[error("request cancelled")]
     Cancelled,
     #[error("child operation {call_index} cancelled")]

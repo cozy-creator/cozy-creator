@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { extractStructuredJson } from "../src/types.ts";
+
+test("decoded LLM JSON strings stay strings", () => {
+  assert.equal(extractStructuredJson({ texts: ['"42"'], json: "42" }), "42");
+});
 
 import {
   ASYNC_DISPOSE,
@@ -8,6 +13,8 @@ import {
   MODEL_TARGETS,
   ScopedArtifact,
 } from "../src/index.ts";
+
+const ASKED = "```json\n{\"passed\": true, \"score\": 9.2, \"feedback\": \"clean\"}\n```";
 
 test("ScopedArtifact disposes early on normal exit and throw, suppressed by persist/takeHandle", async () => {
   const released: string[] = [];
@@ -82,16 +89,13 @@ test("CozyClient joinAll, memo, askJson, typed models, RAII release, and /v1/wor
       }
       inFlight -= 1;
 
-      if (target === "qwen4/ask") {
+      if (target === "qwen3.5/ask") {
         return new Response(
           JSON.stringify({
             run: {
               id: `run-${myRun}`,
-              status: "completed",
+              status: "in_progress",
               target,
-              result: {
-                text: "```json\n{\"passed\": true, \"score\": 9.2, \"feedback\": \"clean\"}\n```",
-              },
             },
           }),
           { status: 200, headers: { "Content-Type": "application/json" } },
@@ -124,6 +128,29 @@ test("CozyClient joinAll, memo, askJson, typed models, RAII release, and /v1/wor
         }),
         { status: 200, headers: { "Content-Type": "application/json" } },
       );
+    }
+
+    if (method === "GET" && /^\/v1\/projects\/proj-1\/runs\/[^/]+\/events$/.test(url.pathname)) {
+      const said = (attempt: number, delta: string) => ({
+        type: "output_text.delta",
+        attempt,
+        output_index: 0,
+        item_id: "texts/1",
+        delta,
+        byte_offset: 0,
+      });
+      const run = { id: url.pathname.split("/")[5], status: "completed", target: "qwen3.5/ask", result: { texts: [ASKED] } };
+      // The run starts over partway, and what the second attempt said comes again, as to a client that reconnects.
+      const events = [
+        said(1, "It isn't"),
+        said(2, ASKED.slice(0, 12)),
+        said(2, ASKED),
+        { type: "run.completed", sequence_number: 1, run },
+      ];
+      return new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      });
     }
 
     if (method === "POST" && url.pathname === "/v1/artifacts/release") {
@@ -249,6 +276,8 @@ test("CozyClient joinAll, memo, askJson, typed models, RAII release, and /v1/wor
     images: [runs[0].artifact],
   });
   assert.deepEqual(verdict, { passed: true, score: 9.2, feedback: "clean" });
+  const asked = await client.run("qwen3.5/ask", { input: { prompt: "Grade it" } });
+  assert.equal(asked.streamedText, ASKED);
 
   // 5. Typed upscale_models consumes ScopedArtifact and disposes cleanly
   assert.equal(MODEL_TARGETS.upscale_models.upscale_image, "upscale-models/upscale_image");

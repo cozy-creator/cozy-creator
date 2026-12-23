@@ -10,7 +10,6 @@
 //!    eligible machines, encrypted-project peer exclusion of cl-1363, or renting under the caller's
 //!    agreement when `--on new` is requested).
 use std::{
-    collections::VecDeque,
     fmt,
     sync::{Arc, OnceLock},
 };
@@ -21,10 +20,6 @@ use ::api::{
     ids::RunId,
 };
 use base64::Engine as _;
-use futures_util::{
-    StreamExt as _,
-    stream::{self, BoxStream},
-};
 use serde_json::{Map, Value};
 use tokio::sync::{broadcast, watch};
 
@@ -238,228 +233,14 @@ impl VlmBackend {
     }
 }
 
-/// Strips `<think>...</think>` and Gemma-4 `<|channel>thought...<channel|>` reasoning blocks
-/// cleanly across arbitrary streaming chunk boundaries, including pre-opened reasoning blocks that
-/// emit an unmatched closing `</think>` / `<channel|>` without a preceding opening tag.
-#[derive(Debug, Default)]
-pub(crate) struct ThinkStripper {
-    in_think: bool,
-    pending: String,
-    trim_after_think: bool,
-    emitted_any: bool,
-}
-
-const THINK_OPEN: &str = "<think>";
-const THINK_CLOSE: &str = "</think>";
-const CHANNEL_OPEN: &str = "<|channel>";
-const CHANNEL_CLOSE: &str = "<channel|>";
-
-impl ThinkStripper {
-    /// Feeds a streamed delta chunk and returns any visible text safe to emit immediately.
-    pub(crate) fn push(&mut self, chunk: &str) -> String {
-        if chunk.is_empty() {
-            return String::new();
-        }
-        self.pending.push_str(chunk);
-        let mut out = String::new();
-
-        loop {
-            if self.in_think {
-                if let Some((idx, close_len)) = find_first_close_tag(&self.pending) {
-                    self.pending.drain(..idx + close_len);
-                    self.in_think = false;
-                    if !self.emitted_any {
-                        self.trim_after_think = true;
-                    }
-                    continue;
-                }
-                let keep = trailing_prefix_len_any(&self.pending, &[THINK_CLOSE, CHANNEL_CLOSE]);
-                let drop_len = self.pending.len() - keep;
-                if drop_len > 0 {
-                    self.pending.drain(..drop_len);
-                }
-                break;
-            }
-
-            if self.trim_after_think {
-                let trimmed_len = self.pending.len() - self.pending.trim_start().len();
-                if trimmed_len > 0 {
-                    self.pending.drain(..trimmed_len);
-                }
-                if self.pending.is_empty() {
-                    break;
-                }
-                if !self.pending.starts_with('<') {
-                    self.trim_after_think = false;
-                }
-            }
-
-            let open_match = find_first_open_tag(&self.pending);
-            let close_match = find_first_close_tag(&self.pending);
-
-            // An unmatched `</think>` / `<channel|>` before any opening tag means the chat
-            // template pre-opened thinking in the prompt; discard everything buffered before it
-            // (and clear anything collected in this `push` call) so reasoning never leaks.
-            if let Some((close_idx, close_len)) = close_match
-                && open_match.is_none_or(|(open_idx, _)| close_idx < open_idx)
-            {
-                out.clear();
-                self.pending.drain(..close_idx + close_len);
-                self.in_think = false;
-                self.emitted_any = false;
-                self.trim_after_think = true;
-                continue;
-            }
-
-            if let Some((idx, open_len)) = open_match {
-                let visible = &self.pending[..idx];
-                if !visible.is_empty() {
-                    out.push_str(visible);
-                    self.emitted_any = true;
-                    self.trim_after_think = false;
-                }
-                self.pending.drain(..idx + open_len);
-                self.in_think = true;
-                continue;
-            }
-
-            let keep = trailing_prefix_len_any(
-                &self.pending,
-                &[THINK_OPEN, THINK_CLOSE, CHANNEL_OPEN, CHANNEL_CLOSE],
-            );
-            let emit_len = self.pending.len() - keep;
-            if emit_len > 0 {
-                out.push_str(&self.pending[..emit_len]);
-                self.pending.drain(..emit_len);
-                self.emitted_any = true;
-                self.trim_after_think = false;
-            }
-            break;
-        }
-
-        out
-    }
-
-    /// Flushes any buffered visible text at end-of-stream. Unclosed `<think>` content is discarded.
-    pub(crate) fn finish(&mut self) -> String {
-        if self.in_think {
-            self.pending.clear();
-            return String::new();
-        }
-        let mut rest = std::mem::take(&mut self.pending);
-        if self.trim_after_think {
-            let trimmed = rest.trim_start().to_owned();
-            rest = trimmed;
-        }
-        rest
-    }
-}
-
 pub(crate) use ::api::think::strip_think_blocks;
 
-fn find_first_open_tag(haystack: &str) -> Option<(usize, usize)> {
-    [
-        (THINK_OPEN, THINK_OPEN.len()),
-        (CHANNEL_OPEN, CHANNEL_OPEN.len()),
-    ]
-    .into_iter()
-    .filter_map(|(tag, len)| find_ascii_ci(haystack, tag).map(|idx| (idx, len)))
-    .min_by_key(|&(idx, _)| idx)
-}
-
-fn find_first_close_tag(haystack: &str) -> Option<(usize, usize)> {
-    [
-        (THINK_CLOSE, THINK_CLOSE.len()),
-        (CHANNEL_CLOSE, CHANNEL_CLOSE.len()),
-    ]
-    .into_iter()
-    .filter_map(|(tag, len)| find_ascii_ci(haystack, tag).map(|idx| (idx, len)))
-    .min_by_key(|&(idx, _)| idx)
-}
-
-fn trailing_prefix_len_any(text: &str, tags: &[&str]) -> usize {
-    tags.iter()
-        .map(|tag| trailing_prefix_len(text, tag))
-        .max()
-        .unwrap_or(0)
-}
-
-/// Finds the first ASCII case-insensitive occurrence of pure-ASCII `needle` inside `haystack`.
-fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
-    let h = haystack.as_bytes();
-    let n = needle.as_bytes();
-    if n.is_empty() || h.len() < n.len() {
-        return None;
-    }
-    h.windows(n.len())
-        .position(|window| window.eq_ignore_ascii_case(n))
-}
-
-/// Returns the longest suffix length of `text` (strictly `< tag.len()`) matching a prefix of
-/// pure-ASCII `tag` case-insensitively. Because `tag` is pure ASCII, any matched suffix consists
-/// purely of ASCII bytes and therefore always starts on a valid UTF-8 character boundary.
-fn trailing_prefix_len(text: &str, tag: &str) -> usize {
-    let bytes = text.as_bytes();
-    let tag_bytes = tag.as_bytes();
-    let max_len = bytes.len().min(tag_bytes.len().saturating_sub(1));
-    for len in (1..=max_len).rev() {
-        if bytes[bytes.len() - len..].eq_ignore_ascii_case(&tag_bytes[..len]) {
-            return len;
-        }
-    }
-    0
-}
-
-/// Streams assistant text deltas from the resolved VLM backend with `<think>...</think>` stripped.
-pub(crate) async fn stream_chat(
-    backend: &VlmBackend,
-    req: ChatRequest,
-) -> Result<BoxStream<'static, Result<String, Error>>, Error> {
-    stream_chat_with_id(backend, req).await.map(|(_, stream)| stream)
-}
-
-type ChatStream = BoxStream<'static, Result<String, Error>>;
-
-async fn stream_chat_with_id(
-    backend: &VlmBackend,
-    req: ChatRequest,
-) -> Result<(RunId, ChatStream), Error> {
-    if is_canceled(req.cancel.as_ref()) {
-        return Err(Error::new(
-            Kind::Conflict,
-            "canceled",
-            "VLM request was canceled.",
-        ));
-    }
-    match backend {
-        VlmBackend::CalciferRun {
-            api,
-            project_id,
-            on,
-            hub,
-            agreed,
-            target,
-            checkpoint,
-            loras,
-        } => {
-            stream_calcifer_run(
-                api,
-                project_id.as_deref(),
-                on,
-                hub,
-                agreed.as_ref(),
-                target,
-                checkpoint,
-                loras,
-                req,
-            )
-            .await
-        }
-    }
-}
-
-/// Executes a non-streaming VLM completion and returns the cleaned text (with `<think>` stripped).
+/// Asks the VLM and returns its whole answer, its thinking stripped.
 pub(crate) async fn complete_chat(backend: &VlmBackend, req: ChatRequest) -> Result<String, Error> {
+    ask(backend, req).await?.answer().await
+}
+
+async fn ask(backend: &VlmBackend, req: ChatRequest) -> Result<Asked, Error> {
     if is_canceled(req.cancel.as_ref()) {
         return Err(Error::new(
             Kind::Conflict,
@@ -467,12 +248,28 @@ pub(crate) async fn complete_chat(backend: &VlmBackend, req: ChatRequest) -> Res
             "VLM request was canceled.",
         ));
     }
-    let mut stream = stream_chat(backend, req).await?;
-    let mut out = String::new();
-    while let Some(chunk) = stream.next().await {
-        out.push_str(&chunk?);
-    }
-    Ok(out.trim().to_owned())
+    let VlmBackend::CalciferRun {
+        api,
+        project_id,
+        on,
+        hub,
+        agreed,
+        target,
+        checkpoint,
+        loras,
+    } = backend;
+    ask_calcifer_run(
+        api,
+        project_id.as_deref(),
+        on,
+        hub,
+        agreed.as_ref(),
+        target,
+        checkpoint,
+        loras,
+        req,
+    )
+    .await
 }
 
 /// Evidence from the completed VLM attempt. A requested priority or a placement
@@ -537,19 +334,17 @@ pub(crate) async fn complete_chat_with_execution(
 ) -> Result<(String, ChatExecution), Error> {
     let VlmBackend::CalciferRun { api, .. } = backend;
     let mut changed = api.calcifer.machines_changed();
-    let (id, mut stream) = stream_chat_with_id(backend, req).await?;
+    let asked = ask(backend, req).await?;
+    let id = asked.guard.id.clone();
     let mut seen = RunningAttempts::default();
     seen.observe_machines(api, &id);
-    let mut out = String::new();
-    loop {
+    let mut answer = std::pin::pin!(asked.answer());
+    let out = loop {
         tokio::select! {
-            item = stream.next() => match item {
-                Some(chunk) => out.push_str(&chunk?),
-                None => break,
-            },
+            answer = &mut answer => break answer?,
             Ok(()) = changed.changed() => seen.observe_machines(api, &id),
         }
-    }
+    };
     let execution = api.calcifer.run_store(id.as_str())
         .and_then(|store| store.run(id.as_str()))
         .ok()
@@ -559,7 +354,7 @@ pub(crate) async fn complete_chat_with_execution(
             seen.settled(machine.as_deref(), row.sent_id().as_str(), row.outcome.as_ref())
         })
         .unwrap_or_default();
-    Ok((out.trim().to_owned(), execution))
+    Ok((out, execution))
 }
 
 fn is_canceled(cancel: Option<&watch::Receiver<bool>>) -> bool {
@@ -591,15 +386,72 @@ impl Drop for CalciferRunGuard {
     }
 }
 
-struct CalciferRunStreamState {
+/// A question put to a VLM: its run, followed to its end. Dropped before that, the run is canceled.
+struct Asked {
     guard: CalciferRunGuard,
+    /// Its run as it was submitted.
+    run: Run,
     tail: broadcast::Receiver<(RunId, Event)>,
     stop: watch::Receiver<bool>,
     cancel: Option<watch::Receiver<bool>>,
-    stripper: ThinkStripper,
-    emitted_raw: String,
-    pending: VecDeque<Result<String, Error>>,
-    done: bool,
+}
+
+impl Asked {
+    /// Its answer, as its run's result holds it: words said on the way may be of an attempt that was lost.
+    async fn answer(mut self) -> Result<String, Error> {
+        while !is_terminal_status(self.run.status) {
+            let received = tokio::select! {
+                received = self.tail.recv() => received,
+                () = wait_canceled(Some(&mut self.stop)) => return Err(Error::new(Kind::Unavailable, "calcifer_stopping", "Calcifer is stopping.")),
+                () = wait_canceled(self.cancel.as_mut()) => return Err(Error::new(Kind::Conflict, "canceled", "VLM request was canceled.")),
+            };
+            match received {
+                Ok((
+                    id,
+                    Event::Completed { run, .. }
+                    | Event::Failed { run, .. }
+                    | Event::Canceled { run, .. },
+                )) if id == self.guard.id => self.run = run,
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    if let Some(run) = self.record() {
+                        self.run = run;
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => {
+                    return Err(Error::new(
+                        Kind::Unavailable,
+                        "calcifer_stopping",
+                        "Calcifer is stopping.",
+                    ));
+                }
+            }
+        }
+        self.guard.ended = true;
+        if self.run.status != Status::Completed {
+            let said = self
+                .run
+                .reason
+                .as_ref()
+                .map(|reason| reason.message.clone());
+            return Err(Error::new(
+                Kind::Unavailable,
+                "vlm_run_failed",
+                said.unwrap_or_else(|| "VLM run failed on machine.".to_owned()),
+            ));
+        }
+        let text = extract_qwen_result_text(self.run.result.as_ref()).unwrap_or_default();
+        Ok(strip_think_blocks(&text).trim().to_owned())
+    }
+
+    fn record(&self) -> Option<Run> {
+        let (calcifer, id) = (&self.guard.api.calcifer, self.guard.id.as_str());
+        let row = calcifer
+            .run_store(id)
+            .and_then(|store| store.run(id))
+            .ok()??;
+        calcifer.record(&row).ok()
+    }
 }
 
 pub(crate) fn extract_qwen_result_text(result: Option<&Value>) -> Option<String> {
@@ -797,62 +649,6 @@ where
     }
 }
 
-fn reconcile_run_snapshot(st: &mut CalciferRunStreamState) {
-    let Ok(Some(row)) = st
-        .guard
-        .api
-        .calcifer
-        .run_store(st.guard.id.as_str())
-        .and_then(|store| store.run(st.guard.id.as_str()))
-    else {
-        return;
-    };
-    let Ok(run) = st.guard.api.calcifer.record(&row) else {
-        return;
-    };
-    let terminal = is_terminal_status(run.status);
-    if let Some(first_text) = run.text.first()
-        && let Some(rest) = first_text.text.strip_prefix(st.emitted_raw.as_str())
-        && !rest.is_empty()
-    {
-        st.emitted_raw.push_str(rest);
-        let visible = st.stripper.push(rest);
-        if !visible.is_empty() {
-            st.pending.push_back(Ok(visible));
-        }
-    }
-    if terminal {
-        st.guard.ended = true;
-        st.done = true;
-        if run.status == Status::Completed {
-            if let Some(full) = extract_qwen_result_text(run.result.as_ref())
-                && let Some(rest) = full.strip_prefix(st.emitted_raw.as_str())
-                && !rest.is_empty()
-            {
-                let visible = st.stripper.push(rest);
-                if !visible.is_empty() {
-                    st.pending.push_back(Ok(visible));
-                }
-            }
-            let tail = st.stripper.finish();
-            if !tail.is_empty() {
-                st.pending.push_back(Ok(tail));
-            }
-        } else {
-            let msg = run
-                .reason
-                .as_ref()
-                .map(|r| r.message.clone())
-                .unwrap_or_else(|| "VLM machine run failed.".to_owned());
-            st.pending.push_back(Err(Error::new(
-                Kind::Unavailable,
-                "vlm_run_failed",
-                msg,
-            )));
-        }
-    }
-}
-
 fn target_declares_field(target: &str, field: &str) -> bool {
     let trimmed = target.trim().strip_prefix("_/").unwrap_or(target.trim());
     let Some((package, function)) = trimmed.split_once('/') else {
@@ -909,11 +705,12 @@ fn build_vlm_input(
             Value::Array(req.stop.iter().cloned().map(Value::String).collect()),
         );
     }
+    ::api::builtins::plain_sampling(target, &mut input);
     input
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn stream_calcifer_run(
+async fn ask_calcifer_run(
     api: &Arc<Api>,
     project_id: Option<&str>,
     on: &[On],
@@ -923,7 +720,7 @@ async fn stream_calcifer_run(
     checkpoint: &str,
     loras: &[String],
     req: ChatRequest,
-) -> Result<(RunId, ChatStream), Error> {
+) -> Result<Asked, Error> {
     let mut image_digests = Vec::with_capacity(req.images.len());
     for img in &req.images {
         if let Some(sha) = &img.file_sha256 {
@@ -1090,135 +887,17 @@ async fn stream_calcifer_run(
         }
     };
 
-    let mut pending = VecDeque::new();
-    let mut stripper = ThinkStripper::default();
-    let mut ended = false;
-    let mut done = false;
-
-    if is_terminal_status(submitted.run.status) {
-        ended = true;
-        done = true;
-        if submitted.run.status == Status::Completed {
-            if let Some(full) = extract_qwen_result_text(submitted.run.result.as_ref()) {
-                let mut visible = stripper.push(&full);
-                visible.push_str(&stripper.finish());
-                if !visible.is_empty() {
-                    pending.push_back(Ok(visible));
-                }
-            }
-        } else {
-            let msg = submitted
-                .run
-                .reason
-                .as_ref()
-                .map(|r| r.message.clone())
-                .unwrap_or_else(|| "VLM run failed on machine.".to_owned());
-            pending.push_back(Err(Error::new(Kind::Unavailable, "vlm_run_failed", msg)));
-        }
-    }
-
-    let id = submitted.run.id.clone();
-    let state = CalciferRunStreamState {
+    Ok(Asked {
         guard: CalciferRunGuard {
             api: api.clone(),
-            id: submitted.run.id,
-            ended,
+            id: submitted.run.id.clone(),
+            ended: false,
         },
+        run: submitted.run,
         tail,
         stop,
         cancel,
-        stripper,
-        emitted_raw: String::new(),
-        pending,
-        done,
-    };
-
-    let s = stream::unfold(state, |mut st| async move {
-        loop {
-            if let Some(item) = st.pending.pop_front() {
-                if item.is_err() {
-                    st.done = true;
-                }
-                return Some((item, st));
-            }
-            if st.done {
-                return None;
-            }
-            // Cl-1375 / cl-1401: event-driven wakeup on run broadcast events and cancellation
-            // (reconciling from the store only on `RecvError::Lagged` or `Closed`), with no
-            // wall-clock timeout or 1 s poll timer.
-            let received = tokio::select! {
-                ev = st.tail.recv() => ev,
-                () = wait_canceled(Some(&mut st.stop)) => {
-                    st.done = true;
-                    return Some((Err(Error::new(Kind::Unavailable, "calcifer_stopping", "Calcifer is stopping.")), st));
-                }
-                () = wait_canceled(st.cancel.as_mut()) => {
-                    st.done = true;
-                    return Some((Err(Error::new(Kind::Conflict, "canceled", "VLM request was canceled.")), st));
-                }
-            };
-
-            match received {
-                Ok((id, event)) if id == st.guard.id => {
-                    match event {
-                        Event::OutputTextDelta { delta, .. } => {
-                            if !delta.is_empty() {
-                                st.emitted_raw.push_str(&delta);
-                                let visible = st.stripper.push(&delta);
-                                if !visible.is_empty() {
-                                    st.pending.push_back(Ok(visible));
-                                }
-                            }
-                        }
-                        Event::Completed { run, .. } => {
-                            st.guard.ended = true;
-                            st.done = true;
-                            if let Some(full) = extract_qwen_result_text(run.result.as_ref())
-                                && let Some(rest) = full.strip_prefix(st.emitted_raw.as_str())
-                                && !rest.is_empty()
-                            {
-                                let visible = st.stripper.push(rest);
-                                if !visible.is_empty() {
-                                    st.pending.push_back(Ok(visible));
-                                }
-                            }
-                            let tail = st.stripper.finish();
-                            if !tail.is_empty() {
-                                st.pending.push_back(Ok(tail));
-                            }
-                        }
-                        Event::Failed { run, .. } | Event::Canceled { run, .. } => {
-                            st.guard.ended = true;
-                            st.done = true;
-                            let msg = run
-                                .reason
-                                .as_ref()
-                                .map(|r| r.message.clone())
-                                .unwrap_or_else(|| "VLM machine run did not complete.".to_owned());
-                            st.pending.push_back(Err(Error::new(
-                                Kind::Unavailable,
-                                "vlm_run_failed",
-                                msg,
-                            )));
-                        }
-                        _ => {}
-                    }
-                }
-                Ok(_) => {}
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    // Recover any missed deltas, progress, or terminal state from the run record.
-                    reconcile_run_snapshot(&mut st);
-                }
-                Err(broadcast::error::RecvError::Closed) => {
-                    reconcile_run_snapshot(&mut st);
-                    st.done = true;
-                }
-            }
-        }
-    });
-
-    Ok((id, s.boxed()))
+    })
 }
 
 #[cfg(test)]
@@ -1288,62 +967,6 @@ mod tests {
             .and_then(|slot| slot.default)
             .expect("qwen4/ask model slot default");
         assert_eq!(default_qwen4_checkpoint(), expected);
-    }
-
-    #[test]
-    fn think_stripper_handles_split_tags_mentions_and_unclosed_blocks() {
-        // Tag split arbitrarily across chunk boundaries, with leading newlines after </think>,
-        // while preserving `<hero>` and `<edit:hero>` mention brackets intact!
-        let chunks = [
-            "<th",
-            "ink>internal reasoning <hero>",
-            " more thought</th",
-            "ink>\n\nA cinematic shot of <",
-            "hero> beside <edit:hero>",
-            " in golden light.<think>tail thought",
-            "</think> Done.",
-        ];
-        let mut stripper = ThinkStripper::default();
-        let mut out = String::new();
-        for c in chunks {
-            out.push_str(&stripper.push(c));
-        }
-        out.push_str(&stripper.finish());
-        assert_eq!(
-            out,
-            "A cinematic shot of <hero> beside <edit:hero> in golden light. Done."
-        );
-
-        // Unclosed `<think>` at end of stream must never leak reasoning traces.
-        assert_eq!(
-            strip_think_blocks("Visible prompt <hero> <think>leaked reasoning"),
-            "Visible prompt <hero> "
-        );
-
-        // Pure visible text with `<` mentions passes through cleanly.
-        assert_eq!(
-            strip_think_blocks("Keep <edit:mara> holding <sword>"),
-            "Keep <edit:mara> holding <sword>"
-        );
-
-        // Pre-opened thinking where completion starts directly inside thinking and emits `</think>`
-        // without an opening `<think>` must discard everything before `</think>` (cl-1408).
-        assert_eq!(
-            strip_think_blocks(
-                "Let me analyze the three reference images:\n- <Picture 1>: portrait\n</think>\n\nThe target image shows <Picture 1>."
-            ),
-            "The target image shows <Picture 1>."
-        );
-        // Same for Gemma-4 `<channel|>` closing without a preceding `<|channel>`.
-        assert_eq!(
-            strip_think_blocks("thought\nStep 1: inspect frame<channel|>\nA wide shot of a train."),
-            "A wide shot of a train."
-        );
-        // Split closing tag without opening tag inside one `ThinkStripper::push`.
-        let mut preopened = ThinkStripper::default();
-        let mut streamed = preopened.push("Let me analyze...\n</think>\n\nClean final prompt.");
-        streamed.push_str(&preopened.finish());
-        assert_eq!(streamed, "Clean final prompt.");
     }
 
     // Note: select_vlm_machine and its tests were removed in cl-1382; VLM runs are now

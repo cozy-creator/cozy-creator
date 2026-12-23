@@ -189,6 +189,7 @@ crates/engine/src/published.rs | release_strength | elapsed_cmp | 600s | n | cac
 crates/engine/src/reclaim.rs | wait_asked_or_stopped | wait_timeout_while | most | n | interruptible wait slice for reclaim worker
 crates/engine/src/runs.rs | Runs::prepare | elapsed_cmp | 250ms | n | progress frame throttle during run preparation
 crates/engine/src/runs.rs | Runs::publish | elapsed_cmp | 250ms | n | progress frame throttle during output publish
+crates/engine/src/runs/read.rs | Runs::log_page | instant_deadline | LOOK_AGAIN | n | how long a quiet run's log is waited on before its record is read again
 crates/engine/src/sealed_vault.rs | SealedVaultManager::open | wait_timeout_while | JOURNAL_COALESCE_INTERVAL | n | background coalescing window batching dirty sealed journal flushes
 crates/engine/src/service.rs | Service::free_executor_holds | instant_deadline | RELEASE_WAIT | e | brief post-shutdown grace for stopped executors to release store holds
 crates/engine/src/service.rs | Service::reclaim_loop | elapsed_cmp | SWEEP_EVERY | n | periodic reclaim loop cadence

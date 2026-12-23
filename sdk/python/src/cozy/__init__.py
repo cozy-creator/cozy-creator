@@ -194,7 +194,7 @@ def ask_json(
     prompt: str,
     *,
     images: Sequence[MediaInput] | None = None,
-    model: str = "qwen4/ask",
+    model: str = "qwen3.5/ask",
     system: str | None = None,
     schema: JsonObject | None = None,
     max_tokens: int | None = None,

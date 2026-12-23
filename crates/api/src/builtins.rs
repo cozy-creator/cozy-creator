@@ -563,6 +563,28 @@ pub fn retired_field_reason(tool_or_pkg: &str, field: &str) -> Option<String> {
     }
 }
 
+/// Fills what `input` leaves out of a Qwen `ask` with plain settings (cr-445). Unset, they mean the model's own published sampling, which
+/// suits a chat; a judge, a router or an enhancer needs the same answer to the same question, and its seed so that answer is reused.
+pub fn plain_sampling(target: &str, input: &mut serde_json::Map<String, Value>) {
+    let name = target.split('@').next().unwrap_or(target);
+    let has_top_k = match name.strip_prefix("_/").unwrap_or(name) {
+        "qwen3/ask" | "qwen3.5/ask" | "qwen4/ask" => true,
+        "qwen3.6/ask" => false,
+        _ => return,
+    };
+    let mut plain = |field: &str, value: Value| {
+        input.entry(field).or_insert(value);
+    };
+    plain("max_tokens", 1024.into());
+    plain("temperature", 0.0.into());
+    plain("top_p", 1.0.into());
+    plain("presence_penalty", 0.0.into());
+    plain("seed", 0.into());
+    if has_top_k {
+        plain("top_k", 0.into());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

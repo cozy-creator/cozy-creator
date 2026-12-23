@@ -6,12 +6,11 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use cozy_model_catalog::models::{qwen3, qwen3_5, qwen4};
-use cozy_plugin_spec::{
-    MediaKind, ModelInputs, PromptInput, StagedInputs, StagedMedia,
-};
+use cozy_plugin_spec::{MediaKind, ModelInputs, PromptInput, StagedInputs, StagedMedia};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use strassen::prelude::*;
@@ -31,7 +30,8 @@ pub const DEFAULT_CAPTION_PROMPT: &str = "Say what this shows, in one or two pla
 const MODEL_SLOT: &str = "model";
 const LLM_META_SLOT: &str = "llm_meta";
 const LLM_PLAN_SLOT: &str = "llm_plan";
-const MEDIA_MARKER: &str = "<__media__>";
+/// What Qwen recommends leaving room for ("Adequate Output Length", each model card).
+const DEFAULT_MAX_TOKENS: u32 = 32_768;
 
 // The catalog classifies both envelopes as text. The child receives the
 // complete JSON record, so selecting its inner field would break decoding.
@@ -88,40 +88,50 @@ fn default_vision_fps() -> f64 {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum HistoryRole {
+enum PlanRole {
     User,
     Assistant,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// One piece of a message, in the order the model reads it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-enum ResolvedMediaItem {
-    Image { artifact_id: String },
-    Video { artifact_id: String, fps: Option<f64> },
+enum PlanPart {
+    Text {
+        text: String,
+    },
+    Image {
+        artifact_id: String,
+    },
+    Video {
+        artifact_id: String,
+        fps: Option<f64>,
+    },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct ResolvedTurnPlan {
-    text: String,
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct PlanMessage {
+    role: PlanRole,
     #[serde(default)]
-    media: Vec<ResolvedMediaItem>,
-    #[serde(default)]
-    history: Vec<(HistoryRole, String)>,
+    thinking: String,
+    parts: Vec<PlanPart>,
 }
 
+/// What a request asks for. Sampling it leaves unset is the loaded model's own ([`Published`]).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct LlmResolvedPlan {
     system: String,
-    turns: Vec<ResolvedTurnPlan>,
+    /// One per answer, each ending with the user's turn.
+    conversations: Vec<Vec<PlanMessage>>,
     batch_output: bool,
     thinking: bool,
     reasoning_effort: Option<String>,
     max_tokens: u32,
-    temperature: f32,
-    top_p: f32,
-    top_k: u32,
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    top_k: Option<u32>,
+    presence_penalty: Option<f32>,
     seed: u64,
-    presence_penalty: f32,
     stop: Vec<String>,
     schema: Option<Value>,
     draft_policy: DraftPolicy,
@@ -136,7 +146,7 @@ pub mod qwen3_5_ops {
 
     #[entrypoint(package = "_/qwen3.5")]
     async fn ask(req: &mut Request<'_>, input: qwen3_5::AskInput) -> Result<TextBatchOutput> {
-        let plan = resolve_or_build_qwen35_ask(req, input)?;
+        let plan = resolved_plan(req, input, plan_qwen35_ask)?;
         let texts = run_llm_plan(req, &plan).await?;
         Ok(TextBatchOutput { texts })
     }
@@ -146,14 +156,14 @@ pub mod qwen3_5_ops {
         req: &mut Request<'_>,
         input: qwen3_5::CaptionInput,
     ) -> Result<TextBatchOutput> {
-        let plan = resolve_or_build_qwen35_caption(req, input)?;
+        let plan = resolved_plan(req, input, plan_qwen35_caption)?;
         let texts = run_llm_plan(req, &plan).await?;
         Ok(TextBatchOutput { texts })
     }
 
     #[entrypoint(package = "_/qwen3.5")]
     async fn write(req: &mut Request<'_>, input: qwen3_5::WriteInput) -> Result<TextOutput> {
-        let plan = resolve_or_build_qwen35_write(req, input)?;
+        let plan = resolved_plan(req, input, plan_qwen35_write)?;
         let mut texts = run_llm_plan(req, &plan).await?;
         Ok(TextOutput {
             text: texts.pop().unwrap_or_default(),
@@ -166,14 +176,14 @@ pub mod qwen3_ops {
 
     #[entrypoint(package = "_/qwen3")]
     async fn ask(req: &mut Request<'_>, input: qwen3::AskInput) -> Result<TextBatchOutput> {
-        let plan = resolve_or_build_qwen3_ask(req, input)?;
+        let plan = resolved_plan(req, input, plan_qwen3_ask)?;
         let texts = run_llm_plan(req, &plan).await?;
         Ok(TextBatchOutput { texts })
     }
 
     #[entrypoint(package = "_/qwen3")]
     async fn caption(req: &mut Request<'_>, input: qwen3::CaptionInput) -> Result<TextOutput> {
-        let plan = resolve_or_build_qwen3_caption(req, input)?;
+        let plan = resolved_plan(req, input, plan_qwen3_caption)?;
         let mut texts = run_llm_plan(req, &plan).await?;
         Ok(TextOutput {
             text: texts.pop().unwrap_or_default(),
@@ -182,7 +192,7 @@ pub mod qwen3_ops {
 
     #[entrypoint(package = "_/qwen3")]
     async fn write(req: &mut Request<'_>, input: qwen3::WriteInput) -> Result<TextOutput> {
-        let plan = resolve_or_build_qwen3_write(req, input)?;
+        let plan = resolved_plan(req, input, plan_qwen3_write)?;
         let mut texts = run_llm_plan(req, &plan).await?;
         Ok(TextOutput {
             text: texts.pop().unwrap_or_default(),
@@ -195,24 +205,21 @@ pub mod qwen4_ops {
 
     #[entrypoint(package = "_/qwen4")]
     async fn ask(req: &mut Request<'_>, input: qwen4::AskInput) -> Result<TextBatchOutput> {
-        let plan = resolve_or_build_qwen4_ask(req, input)?;
+        let plan = resolved_plan(req, input, plan_qwen4_ask)?;
         let texts = run_llm_plan(req, &plan).await?;
         Ok(TextBatchOutput { texts })
     }
 
     #[entrypoint(package = "_/qwen4")]
-    async fn caption(
-        req: &mut Request<'_>,
-        input: qwen4::CaptionInput,
-    ) -> Result<TextBatchOutput> {
-        let plan = resolve_or_build_qwen4_caption(req, input)?;
+    async fn caption(req: &mut Request<'_>, input: qwen4::CaptionInput) -> Result<TextBatchOutput> {
+        let plan = resolved_plan(req, input, plan_qwen4_caption)?;
         let texts = run_llm_plan(req, &plan).await?;
         Ok(TextBatchOutput { texts })
     }
 
     #[entrypoint(package = "_/qwen4")]
     async fn write(req: &mut Request<'_>, input: qwen4::WriteInput) -> Result<TextOutput> {
-        let plan = resolve_or_build_qwen4_write(req, input)?;
+        let plan = resolved_plan(req, input, plan_qwen4_write)?;
         let mut texts = run_llm_plan(req, &plan).await?;
         Ok(TextOutput {
             text: texts.pop().unwrap_or_default(),
@@ -237,23 +244,49 @@ fn select_lm_model(arch: &str) -> Result<&'static Lm> {
     }
 }
 
-fn resolve_reasoning(arch: &str, thinking: bool, effort: Option<&str>) -> Reasoning {
-    if let Some(raw) = effort.map(str::trim).filter(|s| !s.is_empty()) {
-        return match raw.to_ascii_lowercase().as_str() {
-            "minimal" => Reasoning::Minimal,
-            "low" => Reasoning::Low,
-            "medium" => Reasoning::Medium,
-            "high" => Reasoning::High,
-            "xhigh" => Reasoning::XHigh,
-            _ => if thinking { Reasoning::On } else { Reasoning::Off },
-        };
+fn resolve_reasoning(thinking: bool, effort: Option<&str>) -> Reasoning {
+    match effort.map(|e| e.trim().to_ascii_lowercase()).as_deref() {
+        Some("minimal") => Reasoning::Minimal,
+        Some("low") => Reasoning::Low,
+        Some("medium") => Reasoning::Medium,
+        Some("high") => Reasoning::High,
+        Some("xhigh") => Reasoning::XHigh,
+        _ if thinking => Reasoning::On,
+        _ => Reasoning::Off,
     }
-    if thinking {
-        Reasoning::On
-    } else if arch == "qwen3_vl" {
-        Reasoning::Default
-    } else {
-        Reasoning::Off
+}
+
+/// The sampling Qwen publishes for a model in a mode: the settings its answers are best with.
+struct Published {
+    temperature: f32,
+    top_p: f32,
+    top_k: u32,
+    presence: f32,
+}
+
+impl Published {
+    /// From the "Best Practices" of the Qwen3, Qwen3-VL, Qwen3.5, Qwen3.6, Qwen3.8 and Qwen4 model cards.
+    fn of(arch: &str, thinking: bool, chat_template: Option<&str>) -> Self {
+        let qwen35_up = matches!(arch, "qwen3_5" | "qwen4");
+        // Qwen3.6 was the first that could keep earlier thinking, and the first to drop the
+        // presence penalty while it thinks.
+        let qwen36_up =
+            arch == "qwen4" || chat_template.is_some_and(|t| t.contains("preserve_thinking"));
+        if !thinking {
+            let presence = if qwen35_up { 1.5 } else { 0.0 };
+            return Self {
+                temperature: 0.7,
+                top_p: 0.8,
+                top_k: 20,
+                presence,
+            };
+        }
+        Self {
+            temperature: if qwen35_up { 1.0 } else { 0.6 },
+            top_p: 0.95,
+            top_k: 20,
+            presence: if qwen35_up && !qwen36_up { 1.5 } else { 0.0 },
+        }
     }
 }
 
@@ -280,13 +313,7 @@ fn aggregate_finish_reason(reasons: &[&'static str]) -> &'static str {
     }
 }
 
-fn usage_wire_json(
-    prompt: u32,
-    cached: u32,
-    generated: u32,
-    drafted: u32,
-    accepted: u32,
-) -> Value {
+fn usage_wire_json(prompt: u32, cached: u32, generated: u32, drafted: u32, accepted: u32) -> Value {
     json!({
         "prompt_tokens": prompt,
         "cached_tokens": cached,
@@ -377,93 +404,123 @@ fn summarize_batch_completion(
     }
 }
 
-/// Interleave `text` segments with `media` handles at each `MEDIA_MARKER` position (1:1).
-///
-/// If `text` contains no `MEDIA_MARKER`, all media precede `text`. If `text` and `media` have
-/// mismatched counts (e.g. direct `ask` calls with literal `<__media__>` text or extra media),
-/// excess markers remain literal text and trailing media are appended rather than silently dropped.
-fn interleave_media_parts<'a, T, Out>(
-    text: &'a str,
-    media: &'a [T],
-    on_text: impl Fn(&'a str) -> Out,
-    on_media: impl Fn(&'a T) -> Out,
-) -> Vec<Out> {
-    let mut parts = Vec::with_capacity(media.len() * 2 + 1);
-    if media.is_empty() {
-        parts.push(on_text(text));
-    } else if text.contains(MEDIA_MARKER) {
-        let mut segs = text.split(MEDIA_MARKER);
-        if let Some(first) = segs.next()
-            && !first.is_empty()
-        {
-            parts.push(on_text(first));
-        }
-        let mut media_iter = media.iter();
-        for seg in segs {
-            if let Some(media_item) = media_iter.next() {
-                parts.push(on_media(media_item));
-            } else {
-                parts.push(on_text(MEDIA_MARKER));
-            }
-            if !seg.is_empty() {
-                parts.push(on_text(seg));
-            }
-        }
-        for trailing_media in media_iter {
-            parts.push(on_media(trailing_media));
-        }
-    } else {
-        for media_item in media {
-            parts.push(on_media(media_item));
-        }
-        if !text.is_empty() {
-            parts.push(on_text(text));
-        }
-    }
-    parts
+/// A message as the template reads it.
+enum Said<'a> {
+    User(Vec<UserPart<'a>>),
+    Assistant(Vec<Part>),
 }
 
-fn resolve_turn_system_and_text(
-    plan_system: &str,
-    default_system_prompt: Option<&str>,
-    h3_pe_assets: Option<&H3ImagePeAssets>,
-    turn: &ResolvedTurnPlan,
-    media_sizes: &[(u32, u32)],
-) -> (String, String) {
-    if let Some(h3_pe) = h3_pe_assets
-        && plan_system.trim().is_empty()
-        && turn.history.is_empty()
-        && !turn.text.contains(MEDIA_MARKER)
-    {
-        return h3_pe.format_turn(&turn.text, media_sizes);
+impl<'a> Said<'a> {
+    fn of(message: &'a PlanMessage, files: &'a [Option<Media>]) -> Self {
+        if message.role == PlanRole::Assistant {
+            let mut parts = Vec::with_capacity(2);
+            if !message.thinking.is_empty() {
+                parts.push(Part::Thinking(message.thinking.clone()));
+            }
+            parts.extend(message.parts.iter().filter_map(|part| match part {
+                PlanPart::Text { text } => Some(Part::Text(text.clone())),
+                _ => None,
+            }));
+            return Self::Assistant(parts);
+        }
+        Self::User(
+            message
+                .parts
+                .iter()
+                .zip(files)
+                .filter_map(|(part, file)| match (part, file) {
+                    (_, Some(file)) => Some(UserPart::Media(file)),
+                    (PlanPart::Text { text }, None) => Some(UserPart::Text(text)),
+                    _ => None,
+                })
+                .collect(),
+        )
     }
-    let effective_system = if !plan_system.trim().is_empty() {
-        plan_system
-    } else {
-        default_system_prompt.unwrap_or("")
-    };
-    (effective_system.to_owned(), turn.text.clone())
+}
+
+fn load_media(req: &Request<'_>, meta: &LlmSlotMeta, part: &PlanPart) -> Result<Option<Media>> {
+    if !matches!(part, PlanPart::Text { .. }) && !meta.has_vision {
+        return Err(AuthorError::Unsupported {
+            op: "qwen_lm::media".into(),
+            detail: format!(
+                "this `{}` checkpoint reads words only, not pictures or videos",
+                meta.arch
+            ),
+        });
+    }
+    Ok(match part {
+        PlanPart::Text { .. } => None,
+        PlanPart::Image { artifact_id } => Some(Media::Image(req.staged_image(artifact_id)?)),
+        PlanPart::Video { artifact_id, fps } => {
+            let video = req.staged_video(artifact_id)?;
+            let frame_times = video.frame_times_secs();
+            let fps = fps.unwrap_or(meta.vision_sample_fps) as f32;
+            Some(Media::Video {
+                video,
+                fps,
+                frame_times,
+            })
+        }
+    })
+}
+
+/// The system turn and the messages the model reads. With no `system` they are the checkpoint's own:
+/// a prompt writer's published wording around its one question, else its default system prompt.
+fn opened<'a>(
+    system: &'a str,
+    default_system: Option<&'a str>,
+    h3_pe: Option<&H3ImagePeAssets>,
+    conversation: &'a [PlanMessage],
+    size: impl Fn(&PlanPart) -> Result<(u32, u32)>,
+) -> Result<(Cow<'a, str>, Cow<'a, [PlanMessage]>)> {
+    if !system.trim().is_empty() {
+        return Ok((system.into(), conversation.into()));
+    }
+    if let Some(h3_pe) = h3_pe
+        && let [PlanMessage { parts, .. }] = conversation
+        && let Some((PlanPart::Text { text }, files)) = parts.split_last()
+        && !files.iter().any(|p| matches!(p, PlanPart::Text { .. }))
+    {
+        let sizes = files.iter().map(size).collect::<Result<Vec<_>>>()?;
+        let (system, user) = h3_pe.format_turn(text, &sizes);
+        let asked = user_message(placed(files.to_vec(), &user));
+        return Ok((system.into(), asked.into()));
+    }
+    Ok((default_system.unwrap_or("").into(), conversation.into()))
 }
 
 async fn run_llm_plan(req: &mut Request<'_>, plan: &LlmResolvedPlan) -> Result<Vec<String>> {
     let meta: LlmSlotMeta = req.config(LLM_META_SLOT)?;
     let model = select_lm_model(&meta.arch)?;
     let slot = meta.slot.as_str();
-    let reasoning = resolve_reasoning(&meta.arch, plan.thinking, plan.reasoning_effort.as_deref());
-
-    let sampling = if plan.temperature <= 0.0 {
+    let reasoning = resolve_reasoning(plan.thinking, plan.reasoning_effort.as_deref());
+    let published = Published::of(
+        &meta.arch,
+        !matches!(reasoning, Reasoning::Off),
+        req.tokenizer(slot)?.chat_template(),
+    );
+    let temperature = plan.temperature.unwrap_or(published.temperature);
+    let greedy = temperature <= 0.0;
+    let sampling = if greedy {
         Sampling::Greedy
     } else {
         Sampling::Sample {
-            temperature: plan.temperature,
-            top_k: plan.top_k,
-            top_p: plan.top_p,
+            temperature,
+            top_k: plan.top_k.unwrap_or(published.top_k),
+            top_p: plan.top_p.unwrap_or(published.top_p),
             min_p: 0.0,
             seed: plan.seed,
         }
     };
+    // The published penalty is for sampled prose: it would bend a greedy answer, and a schema has
+    // to repeat its own punctuation.
+    let presence = if greedy || plan.schema.is_some() {
+        0.0
+    } else {
+        published.presence
+    };
     let penalties = Penalties {
-        presence: plan.presence_penalty,
+        presence: plan.presence_penalty.unwrap_or(presence),
         frequency: 0.0,
         repeat: 1.0,
         last_n: u32::MAX,
@@ -484,94 +541,50 @@ async fn run_llm_plan(req: &mut Request<'_>, plan: &LlmResolvedPlan) -> Result<V
         stream: Stream::Parts,
     };
 
-    let mut texts = Vec::with_capacity(plan.turns.len());
-    let mut item_finishes: Vec<&'static str> = Vec::with_capacity(plan.turns.len());
-    let mut item_usages: Vec<(u32, u32, u32, u32, u32)> = Vec::with_capacity(plan.turns.len());
-    let mut item_jsons: Vec<Option<Value>> = Vec::with_capacity(plan.turns.len());
+    let mut texts = Vec::with_capacity(plan.conversations.len());
+    let mut item_finishes: Vec<&'static str> = Vec::with_capacity(plan.conversations.len());
+    let mut item_usages: Vec<(u32, u32, u32, u32, u32)> =
+        Vec::with_capacity(plan.conversations.len());
+    let mut item_jsons: Vec<Option<Value>> = Vec::with_capacity(plan.conversations.len());
 
     req.stage("answering");
-    for (idx, turn) in plan.turns.iter().enumerate() {
+    for (idx, conversation) in plan.conversations.iter().enumerate() {
         req.set_stream_item(idx);
 
-        // Resolve staged images & timestamped videos through the author API (`ArtifactStore`).
-        let mut media_handles: Vec<Media> = Vec::with_capacity(turn.media.len());
-        let mut media_sizes: Vec<(u32, u32)> = Vec::with_capacity(turn.media.len());
-        for m in &turn.media {
-            if !meta.has_vision {
-                return Err(AuthorError::Unsupported {
-                    op: "qwen_lm::media".into(),
-                    detail: format!(
-                        "loaded `{}` checkpoint does not include a vision tower for image/video inputs",
-                        meta.arch
-                    ),
-                });
-            }
-            match m {
-                ResolvedMediaItem::Image { artifact_id } => {
-                    let img = req.staged_image(artifact_id)?;
-                    media_sizes.push((img.width(), img.height()));
-                    media_handles.push(Media::Image(img));
-                }
-                ResolvedMediaItem::Video { artifact_id, fps } => {
-                    let video = req.staged_video(artifact_id)?;
-                    let sample_fps = fps.unwrap_or(meta.vision_sample_fps) as f32;
-                    let frame_times = video.frame_times_secs();
-                    media_sizes.push((video.width(), video.height()));
-                    media_handles.push(Media::Video {
-                        video,
-                        fps: sample_fps,
-                        frame_times,
-                    });
-                }
-            }
-        }
-
-        let (turn_system, turn_text) = resolve_turn_system_and_text(
+        let (system, conversation) = opened(
             &plan.system,
             meta.default_system_prompt.as_deref(),
             meta.h3_pe_assets.as_ref(),
-            turn,
-            &media_sizes,
-        );
-
-        // Build ordered multimodal `UserPart` segments preserving exact `<__media__>` positions.
-        let user_parts = interleave_media_parts(
-            turn_text.as_str(),
-            media_handles.as_slice(),
-            UserPart::Text,
-            UserPart::Media,
-        );
-
-        // Build full conversation turns including optional prior multi-turn history.
-        let hist_user_parts: Vec<Option<[UserPart<'_>; 1]>> = turn
-            .history
-            .iter()
-            .map(|(role, text)| match role {
-                HistoryRole::User => Some([UserPart::Text(text.as_str())]),
-                HistoryRole::Assistant => None,
-            })
-            .collect();
-        let hist_asst_parts: Vec<Option<[Part; 1]>> = turn
-            .history
-            .iter()
-            .map(|(role, text)| match role {
-                HistoryRole::Assistant => Some([Part::Text(text.clone())]),
-                HistoryRole::User => None,
-            })
-            .collect();
-
-        let mut turns: Vec<Turn<'_>> = Vec::with_capacity(turn.history.len() + 2);
-        if !turn_system.is_empty() {
-            turns.push(Turn::System(turn_system.as_str()));
+            conversation,
+            |file| {
+                Ok(match load_media(req, &meta, file)? {
+                    Some(Media::Image(image)) => (image.width(), image.height()),
+                    Some(Media::Video { video, .. }) => (video.width(), video.height()),
+                    _ => (0, 0),
+                })
+            },
+        )?;
+        let mut files: Vec<Vec<Option<Media>>> = Vec::with_capacity(conversation.len());
+        for message in conversation.iter() {
+            let loaded = message
+                .parts
+                .iter()
+                .map(|part| load_media(req, &meta, part));
+            files.push(loaded.collect::<Result<_>>()?);
         }
-        for i in 0..turn.history.len() {
-            if let Some(ref up) = hist_user_parts[i] {
-                turns.push(Turn::User(up));
-            } else if let Some(ref ap) = hist_asst_parts[i] {
-                turns.push(Turn::Assistant(ap));
-            }
+        let said: Vec<Said<'_>> = conversation
+            .iter()
+            .zip(&files)
+            .map(|(m, files)| Said::of(m, files))
+            .collect();
+        let mut turns: Vec<Turn<'_>> = Vec::with_capacity(said.len() + 1);
+        if !system.is_empty() {
+            turns.push(Turn::System(&system));
         }
-        turns.push(Turn::User(&user_parts));
+        turns.extend(said.iter().map(|said| match said {
+            Said::User(parts) => Turn::User(parts),
+            Said::Assistant(parts) => Turn::Assistant(parts),
+        }));
 
         let chat = Chat {
             turns: &turns,
@@ -581,20 +594,22 @@ async fn run_llm_plan(req: &mut Request<'_>, plan: &LlmResolvedPlan) -> Result<V
         };
         let prompt_tokens = req.template(slot, model, &chat)?;
         let mut sess = req.session(slot).reusable();
-        let generated = req.generate(&mut sess, &prompt_tokens, model, &opts).await?;
+        let generated = req
+            .generate(&mut sess, &prompt_tokens, model, &opts)
+            .await?;
 
-        let final_text = if plan.thinking {
-            generated.text.trim_start().to_owned()
-        } else {
-            generated.text.clone()
-        };
-        let parsed_json = if plan.schema.is_some() && !matches!(generated.stop, StopReason::Cancelled)
-        {
-            serde_json::from_str::<Value>(final_text.trim()).ok()
-        } else {
-            None
-        };
+        let final_text = generated.text.clone();
+        let parsed_json =
+            if plan.schema.is_some() && !matches!(generated.stop, StopReason::Cancelled) {
+                serde_json::from_str::<Value>(final_text.trim()).ok()
+            } else {
+                None
+            };
         let finish = stop_reason_wire(&generated.stop);
+        if plan.conversations.len() == 1 && let StopReason::Capacity { resource, retryable } = &generated.stop {
+            req.set_output_meta("capacity_resource", json!(resource));
+            req.set_output_meta("capacity_retryable", json!(retryable));
+        }
         item_finishes.push(finish);
         item_usages.push((
             generated.usage.prompt,
@@ -664,70 +679,6 @@ fn parse_draft_policy(raw: Option<&str>) -> std::result::Result<DraftPolicy, Mod
     }
 }
 
-fn extract_messages_history(
-    raw: Option<Value>,
-) -> std::result::Result<(Option<String>, Vec<(HistoryRole, String)>, Option<String>), ModelError> {
-    let Some(val) = raw.filter(|v| !v.is_null()) else {
-        return Ok((None, Vec::new(), None));
-    };
-    let arr = val
-        .as_array()
-        .ok_or_else(|| ModelError::InvalidInput("`messages` must be a JSON array".into()))?;
-    if arr.is_empty() {
-        return Err(ModelError::InvalidInput(
-            "`messages` array cannot be empty".into(),
-        ));
-    }
-    let mut system_parts = Vec::new();
-    let mut turns: Vec<(HistoryRole, String)> = Vec::new();
-    for (idx, item) in arr.iter().enumerate() {
-        let obj = item
-            .as_object()
-            .ok_or_else(|| ModelError::InvalidInput(format!("`messages[{idx}]` must be an object")))?;
-        let role = obj
-            .get("role")
-            .and_then(Value::as_str)
-            .map(|s| s.trim().to_ascii_lowercase())
-            .ok_or_else(|| {
-                ModelError::InvalidInput(format!("`messages[{idx}]` missing string `role`"))
-            })?;
-        let content = match obj.get("content") {
-            Some(Value::String(s)) => s.clone(),
-            Some(Value::Array(parts)) => parts
-                .iter()
-                .filter_map(|p| {
-                    p.as_str()
-                        .or_else(|| p.get("text").and_then(Value::as_str))
-                        .map(str::to_owned)
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-            _ => String::new(),
-        };
-        match role.as_str() {
-            "system" | "developer" => {
-                if !content.trim().is_empty() {
-                    system_parts.push(content);
-                }
-            }
-            "user" => turns.push((HistoryRole::User, content)),
-            "assistant" => turns.push((HistoryRole::Assistant, content)),
-            other => {
-                return Err(ModelError::InvalidInput(format!(
-                    "`messages[{idx}].role` {other:?} is unsupported (expected system/user/assistant)"
-                )));
-            }
-        }
-    }
-    let Some((HistoryRole::User, last_user)) = turns.pop() else {
-        return Err(ModelError::InvalidInput(
-            "`messages` must end with a `user` turn".into(),
-        ));
-    };
-    let sys = (!system_parts.is_empty()).then(|| system_parts.join("\n"));
-    Ok((sys, turns, Some(last_user)))
-}
-
 #[derive(Default, Clone, Copy)]
 struct VideoSamplingParams {
     fps: Option<f64>,
@@ -737,714 +688,515 @@ struct VideoSamplingParams {
     video_end: Option<f64>,
 }
 
-fn register_staged_media(
-    media: &mut StagedMedia,
-    field: &str,
-    expected_kind: Option<MediaKind>,
-    artifact_id: String,
-    staged: Option<&StagedInputs>,
-    video_params: VideoSamplingParams,
-    out_images: &mut Vec<StagedMediaRegistration>,
-    out_videos: &mut Vec<StagedVideoRegistration>,
-) -> std::result::Result<ResolvedMediaItem, ModelError> {
-    let resolved_kind = if let Some(staged_in) = staged {
-        match expected_kind {
-            Some(k) => media.resolve(field, k, staged_in)?,
-            None => media.resolve_any_of(field, &[MediaKind::Image, MediaKind::Video], staged_in)?,
-        };
-        let resolved = media.resolved().ok_or_else(|| {
-            ModelError::InvalidInput(format!("staged media `{field}` did not resolve"))
-        })?;
-        let path = resolved
-            .path()
-            .ok_or_else(|| {
-                ModelError::InvalidInput(format!("staged media `{field}` has no local file path"))
-            })?
-            .to_path_buf();
-        match resolved.kind {
-            MediaKind::Video => {
-                out_videos.push(StagedVideoRegistration {
+type Planned<T> = std::result::Result<T, ModelError>;
+
+/// The files a request brings, registered for the worker as its messages name them.
+struct Staging<'a> {
+    staged: Option<&'a StagedInputs>,
+    video: VideoSamplingParams,
+    images: Vec<StagedMediaRegistration>,
+    videos: Vec<StagedVideoRegistration>,
+}
+
+impl<'a> Staging<'a> {
+    fn new(staged: Option<&'a StagedInputs>) -> Self {
+        Self {
+            staged,
+            video: VideoSamplingParams::default(),
+            images: Vec::new(),
+            videos: Vec::new(),
+        }
+    }
+
+    fn register(
+        &mut self,
+        media: &mut StagedMedia,
+        field: &str,
+        expected_kind: Option<MediaKind>,
+    ) -> Planned<PlanPart> {
+        let artifact_id = format!("llm:{field}");
+        let video = self.video;
+        let kind = if let Some(staged) = self.staged {
+            match expected_kind {
+                Some(k) => media.resolve(field, k, staged)?,
+                None => {
+                    media.resolve_any_of(field, &[MediaKind::Image, MediaKind::Video], staged)?
+                }
+            };
+            let resolved = media.resolved().ok_or_else(|| {
+                ModelError::InvalidInput(format!("staged media `{field}` did not resolve"))
+            })?;
+            let path = resolved
+                .path()
+                .ok_or_else(|| {
+                    ModelError::InvalidInput(format!(
+                        "staged media `{field}` has no local file path"
+                    ))
+                })?
+                .to_path_buf();
+            if resolved.kind == MediaKind::Video {
+                self.videos.push(StagedVideoRegistration {
                     artifact_id: artifact_id.clone(),
                     path,
-                    fps: video_params.fps,
-                    min_frames: video_params.min_frames,
-                    max_frames: video_params.max_frames,
-                    max_edge: video_params.max_edge,
-                    video_end: video_params.video_end,
+                    fps: video.fps,
+                    min_frames: video.min_frames,
+                    max_frames: video.max_frames,
+                    max_edge: video.max_edge,
+                    video_end: video.video_end,
                 });
                 MediaKind::Video
-            }
-            _ => {
-                out_images.push(StagedMediaRegistration {
+            } else {
+                self.images.push(StagedMediaRegistration {
                     artifact_id: artifact_id.clone(),
                     path,
                     media_type: resolved.media_type.clone(),
                 });
                 MediaKind::Image
             }
+        } else {
+            media.validate_ref(field)?;
+            expected_kind.or(media.kind()).unwrap_or(MediaKind::Image)
+        };
+        Ok(match kind {
+            MediaKind::Video => PlanPart::Video {
+                artifact_id,
+                fps: video.fps,
+            },
+            _ => PlanPart::Image { artifact_id },
+        })
+    }
+
+    /// `item`'s `images`, then its `videos`, each named by where it stands (`messages.2.images.0`).
+    fn files_of(
+        &mut self,
+        item: &serde_json::Map<String, Value>,
+        at: &str,
+    ) -> Planned<Vec<PlanPart>> {
+        let mut parts = Vec::new();
+        for (name, kind) in [("images", MediaKind::Image), ("videos", MediaKind::Video)] {
+            for (i, wire) in item
+                .get(name)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                let field = format!("{at}.{name}.{i}");
+                let mut media = StagedMedia::from_wire_value(&field, wire.clone())?;
+                parts.push(self.register(&mut media, &field, Some(kind))?);
+            }
         }
-    } else {
-        media.validate_ref(field)?;
-        expected_kind.or(media.kind()).unwrap_or(MediaKind::Image)
-    };
-    Ok(match resolved_kind {
-        MediaKind::Video => ResolvedMediaItem::Video {
-            artifact_id,
-            fps: video_params.fps,
-        },
-        _ => ResolvedMediaItem::Image { artifact_id },
-    })
+        Ok(parts)
+    }
 }
 
-fn build_prompt_input_turn(
-    mut prompt: PromptInput,
-    _is_caption: bool,
-    staged: Option<&StagedInputs>,
-    out_images: &mut Vec<StagedMediaRegistration>,
-    out_videos: &mut Vec<StagedVideoRegistration>,
-) -> std::result::Result<ResolvedTurnPlan, ModelError> {
-    if !prompt.references.is_empty() && prompt.text.contains(MEDIA_MARKER) {
+fn user_message(parts: Vec<PlanPart>) -> Vec<PlanMessage> {
+    vec![PlanMessage {
+        role: PlanRole::User,
+        thinking: String::new(),
+        parts,
+    }]
+}
+
+/// Where a prompt's words want a file, for prompt writers trained to read one there.
+const MEDIA_MARKER: &str = "<__media__>";
+
+/// Each file at its [`MEDIA_MARKER`] in the words, or all of them first when there is none. Files
+/// left over come last; markers left over stay words.
+fn placed(files: Vec<PlanPart>, text: &str) -> Vec<PlanPart> {
+    let marked = !files.is_empty() && text.contains(MEDIA_MARKER);
+    let (mut parts, mut files) = if marked {
+        (Vec::new(), files.into_iter())
+    } else {
+        (files, Vec::new().into_iter())
+    };
+    let mut words = String::new();
+    for (i, segment) in text.split(MEDIA_MARKER).enumerate() {
+        if i > 0 {
+            if let Some(file) = files.next() {
+                if !words.is_empty() {
+                    let text = std::mem::take(&mut words);
+                    parts.push(PlanPart::Text { text });
+                }
+                parts.push(file);
+            } else {
+                words.push_str(MEDIA_MARKER);
+            }
+        }
+        words.push_str(segment);
+    }
+    if !words.is_empty() {
+        parts.push(PlanPart::Text { text: words });
+    }
+    parts.extend(files);
+    parts
+}
+
+/// The words with their files, or the captioning question when only files were given.
+fn question(mut parts: Vec<PlanPart>, text: String, field: &str) -> Planned<Vec<PlanPart>> {
+    if !text.trim().is_empty() {
+        parts = placed(parts, &text);
+    } else if !parts.is_empty() {
+        parts.push(PlanPart::Text {
+            text: DEFAULT_CAPTION_PROMPT.to_owned(),
+        });
+    } else {
         return Err(ModelError::InvalidInput(format!(
-            "`prompt` must not contain `{MEDIA_MARKER}` with named references"
+            "`{field}` asks nothing: give it words or a file"
         )));
     }
-
-    let mut registered: Vec<(String, Option<ResolvedMediaItem>)> =
-        Vec::with_capacity(prompt.references.len());
-    for (idx, pref) in prompt.references.iter_mut().enumerate() {
-        let art_id = format!("llm_ref_{idx}");
-        let field = format!("prompt.references[{idx}]");
-        let item = register_staged_media(
-            &mut pref.media,
-            &field,
-            None,
-            art_id,
-            staged,
-            VideoSamplingParams::default(),
-            out_images,
-            out_videos,
-        )?;
-        registered.push((format!("<{}>", pref.name), Some(item)));
-    }
-
-    // Scan `prompt.text` left-to-right so inline `<__media__>` markers and attached media follow
-    // exact first-appearance order in the prompt text (never swapping `"Compare <b> with <a>"`
-    // when references arrive as `[a, b]`, and never duplicating a repeated mention).
-    let raw_text = prompt.text;
-    let mut cursor = 0usize;
-    let mut body = String::with_capacity(raw_text.len());
-    let mut has_non_empty_text = false;
-    let mut mentioned_media = Vec::with_capacity(registered.len());
-
-    loop {
-        let rest = &raw_text[cursor..];
-        let mut next_match: Option<(usize, usize, usize)> = None;
-        for (ref_idx, (placeholder, item)) in registered.iter().enumerate() {
-            if item.is_none() {
-                continue;
-            }
-            if let Some(rel_pos) = rest.find(placeholder.as_str()) {
-                let pat_len = placeholder.len();
-                let is_better = match next_match {
-                    None => true,
-                    Some((best_pos, best_len, _)) => {
-                        rel_pos < best_pos || (rel_pos == best_pos && pat_len > best_len)
-                    }
-                };
-                if is_better {
-                    next_match = Some((rel_pos, pat_len, ref_idx));
-                }
-            }
-        }
-        let Some((rel_pos, pat_len, ref_idx)) = next_match else {
-            break;
-        };
-        let prefix = &rest[..rel_pos];
-        if !prefix.trim().is_empty() {
-            has_non_empty_text = true;
-        }
-        body.push_str(prefix);
-        body.push_str(MEDIA_MARKER);
-        mentioned_media.push(
-            registered[ref_idx]
-                .1
-                .take()
-                .expect("unconsumed reference item"),
-        );
-        cursor += rel_pos + pat_len;
-    }
-
-    let tail = &raw_text[cursor..];
-    if !tail.trim().is_empty() {
-        has_non_empty_text = true;
-    }
-    body.push_str(tail);
-
-    // Prepend unmentioned references in their original reference list order with matching leading
-    // `<__media__>` markers so every marker aligns 1:1 with `turn.media`.
-    let mut media_items = Vec::with_capacity(registered.len());
-    let mut unmentioned_count = 0usize;
-    for (_, item) in registered {
-        if let Some(item) = item {
-            media_items.push(item);
-            unmentioned_count += 1;
-        }
-    }
-    media_items.extend(mentioned_media);
-
-    if !has_non_empty_text {
-        if media_items.is_empty() {
-            return Err(ModelError::InvalidInput(
-                "requires non-empty `prompt` or media references".into(),
-            ));
-        }
-        if body.trim().is_empty() {
-            body = DEFAULT_CAPTION_PROMPT.to_owned();
-        } else {
-            body.push('\n');
-            body.push_str(DEFAULT_CAPTION_PROMPT);
-        }
-    }
-
-    let text = if unmentioned_count == 0 {
-        body
-    } else {
-        let mut combined =
-            String::with_capacity(unmentioned_count * (MEDIA_MARKER.len() + 1) + body.len());
-        for _ in 0..unmentioned_count {
-            combined.push_str(MEDIA_MARKER);
-            combined.push('\n');
-        }
-        combined.push_str(&body);
-        combined
-    };
-
-    Ok(ResolvedTurnPlan {
-        text,
-        media: media_items,
-        history: Vec::new(),
-    })
+    Ok(parts)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_ask_turns(
+/// A prompt's words and the files it mentions (`<name>`), each where the prompt mentions it. A file
+/// it never mentions comes first.
+fn prompt_parts(mut prompt: PromptInput, staging: &mut Staging<'_>) -> Planned<Vec<PlanPart>> {
+    let mut parts = Vec::new();
+    let mut mentioned = Vec::new();
+    for (i, reference) in prompt.references.iter_mut().enumerate() {
+        let field = format!("prompt.references[{i}]");
+        let file = staging.register(&mut reference.media, &field, None)?;
+        let name = format!("<{}>", reference.name);
+        match prompt.text.find(&name) {
+            Some(at) => mentioned.push((at, name.len(), file)),
+            None => parts.push(file),
+        }
+    }
+    mentioned.sort_by_key(|&(at, ..)| at);
+    let mut from = 0;
+    let text = |parts: &mut Vec<PlanPart>, words: &str| {
+        if !words.is_empty() {
+            parts.push(PlanPart::Text {
+                text: words.to_owned(),
+            });
+        }
+    };
+    for (at, len, file) in mentioned {
+        text(&mut parts, prompt.text.get(from..at).unwrap_or(""));
+        parts.push(file);
+        from = from.max(at + len);
+    }
+    let rest = &prompt.text[from..];
+    if parts
+        .iter()
+        .any(|p| matches!(p, PlanPart::Text { text } if !text.trim().is_empty()))
+    {
+        text(&mut parts, rest);
+        return Ok(parts);
+    }
+    question(parts, rest.to_owned(), "prompt")
+}
+
+/// The system turns of `messages`, and the conversation they open.
+fn conversation(
+    messages: Vec<Value>,
+    staging: &mut Staging<'_>,
+) -> Planned<(Vec<String>, Vec<PlanMessage>)> {
+    let invalid =
+        |at: usize, why: &str| ModelError::InvalidInput(format!("`messages[{at}]` {why}"));
+    let mut system = Vec::new();
+    let mut said = Vec::with_capacity(messages.len());
+    for (at, message) in messages.into_iter().enumerate() {
+        let message = message
+            .as_object()
+            .ok_or_else(|| invalid(at, "must be an object"))?;
+        let words = |name: &str| {
+            message
+                .get(name)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned()
+        };
+        let mut parts = staging.files_of(message, &format!("messages.{at}"))?;
+        let has_files = !parts.is_empty();
+        let text = words("text");
+        let role = match message.get("role").and_then(Value::as_str).unwrap_or("") {
+            "user" => PlanRole::User,
+            role @ ("system" | "assistant") if has_files => {
+                return Err(invalid(
+                    at,
+                    &format!("is a `{role}` turn: only a `user` turn takes files"),
+                ));
+            }
+            "assistant" => PlanRole::Assistant,
+            "system" => {
+                system.push(text);
+                continue;
+            }
+            other => {
+                return Err(invalid(
+                    at,
+                    &format!("has role {other:?}: use `system`, `user` or `assistant`"),
+                ));
+            }
+        };
+        if role == PlanRole::User && !has_files && text.trim().is_empty() {
+            return Err(invalid(at, "says nothing: give it `text` or a file"));
+        }
+        parts.push(PlanPart::Text { text });
+        said.push(PlanMessage {
+            role,
+            thinking: words("thinking"),
+            parts,
+        });
+    }
+    if said.last().is_none_or(|last| last.role != PlanRole::User) {
+        return Err(ModelError::InvalidInput(
+            "`messages` must end with a `user` turn".into(),
+        ));
+    }
+    Ok((system, said))
+}
+
+/// The conversations an `ask` or `caption` holds: `messages`, each of `prompts`, or the one `prompt`.
+fn conversations(
     prompt: String,
     mut images: Vec<StagedMedia>,
     mut videos: Vec<StagedMedia>,
     prompts: Vec<Value>,
-    messages_history: Vec<(HistoryRole, String)>,
-    messages_user: Option<String>,
-    is_caption: bool,
-    staged: Option<&StagedInputs>,
-    video_params: VideoSamplingParams,
-    out_images: &mut Vec<StagedMediaRegistration>,
-    out_videos: &mut Vec<StagedVideoRegistration>,
-) -> std::result::Result<Vec<ResolvedTurnPlan>, ModelError> {
-    if !prompts.is_empty() {
-        if !prompt.trim().is_empty() || !images.is_empty() || !videos.is_empty() {
-            return Err(ModelError::InvalidInput(
-                "cannot combine `prompts` with top-level `prompt`, `images`, or `videos`".into(),
-            ));
-        }
-        let mut turns = Vec::with_capacity(prompts.len());
-        for (i, item) in prompts.into_iter().enumerate() {
-            let obj = item.as_object().ok_or_else(|| {
-                ModelError::InvalidInput(format!("`prompts[{i}]` must be a JSON object"))
-            })?;
-            let mut text = obj
-                .get("text")
-                .or_else(|| obj.get("prompt"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let mut media = Vec::new();
-            if let Some(arr) = obj.get("images").and_then(Value::as_array) {
-                for (j, mv) in arr.iter().enumerate() {
-                    let field = format!("prompts.{i}.images.{j}");
-                    let mut sm = StagedMedia::from_wire_value(&field, mv.clone())?;
-                    media.push(register_staged_media(
-                        &mut sm,
-                        &field,
-                        Some(MediaKind::Image),
-                        format!("llm_p{i}_img_{j}"),
-                        staged,
-                        video_params,
-                        out_images,
-                        out_videos,
-                    )?);
-                }
-            }
-            if let Some(arr) = obj.get("videos").and_then(Value::as_array) {
-                for (j, mv) in arr.iter().enumerate() {
-                    let field = format!("prompts.{i}.videos.{j}");
-                    let mut sm = StagedMedia::from_wire_value(&field, mv.clone())?;
-                    media.push(register_staged_media(
-                        &mut sm,
-                        &field,
-                        Some(MediaKind::Video),
-                        format!("llm_p{i}_vid_{j}"),
-                        staged,
-                        video_params,
-                        out_images,
-                        out_videos,
-                    )?);
-                }
-            }
-            if text.trim().is_empty() {
-                if is_caption && !media.is_empty() {
-                    text = DEFAULT_CAPTION_PROMPT.to_owned();
-                } else {
-                    return Err(ModelError::InvalidInput(format!(
-                        "`prompts[{i}].text` must be non-empty"
-                    )));
-                }
-            }
-            turns.push(ResolvedTurnPlan {
-                text,
-                media,
-                history: Vec::new(),
-            });
-        }
-        return Ok(turns);
-    }
-
-    let mut media = Vec::with_capacity(images.len() + videos.len());
-    for (j, sm) in images.iter_mut().enumerate() {
-        media.push(register_staged_media(
-            sm,
-            &format!("images.{j}"),
-            Some(MediaKind::Image),
-            format!("llm_img_{j}"),
-            staged,
-            video_params,
-            out_images,
-            out_videos,
-        )?);
-    }
-    for (j, sm) in videos.iter_mut().enumerate() {
-        media.push(register_staged_media(
-            sm,
-            &format!("videos.{j}"),
-            Some(MediaKind::Video),
-            format!("llm_vid_{j}"),
-            staged,
-            video_params,
-            out_images,
-            out_videos,
-        )?);
-    }
-    let effective_text = if let Some(u) = messages_user {
-        u
-    } else if !prompt.trim().is_empty() {
-        prompt
-    } else if !media.is_empty() {
-        DEFAULT_CAPTION_PROMPT.to_owned()
-    } else {
+    messages: Vec<Value>,
+    system: &mut String,
+    staging: &mut Staging<'_>,
+) -> Planned<Vec<Vec<PlanMessage>>> {
+    let one = !prompt.trim().is_empty() || !images.is_empty() || !videos.is_empty();
+    if usize::from(one) + usize::from(!prompts.is_empty()) + usize::from(!messages.is_empty()) > 1 {
         return Err(ModelError::InvalidInput(
-            "requires non-empty `prompt`, `messages`, `images`, `videos`, or `prompts`".into(),
+            "give `messages`, `prompts`, or one `prompt` with its `images` and `videos`, not several of them".into(),
         ));
+    }
+    if !messages.is_empty() {
+        let (said, conversation) = conversation(messages, staging)?;
+        *system = std::iter::once(std::mem::take(system))
+            .chain(said)
+            .filter(|s| !s.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        return Ok(vec![conversation]);
+    }
+    if !prompts.is_empty() {
+        return prompts
+            .into_iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let field = format!("prompts.{i}");
+                let item = item.as_object().ok_or_else(|| {
+                    ModelError::InvalidInput(format!("`{field}` must be an object"))
+                })?;
+                let text = item
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let files = staging.files_of(item, &field)?;
+                Ok(user_message(question(files, text, &field)?))
+            })
+            .collect();
+    }
+    let mut files = Vec::with_capacity(images.len() + videos.len());
+    for (name, kind, list) in [
+        ("images", MediaKind::Image, &mut images),
+        ("videos", MediaKind::Video, &mut videos),
+    ] {
+        for (i, media) in list.iter_mut().enumerate() {
+            files.push(staging.register(media, &format!("{name}.{i}"), Some(kind))?);
+        }
+    }
+    Ok(vec![user_message(question(files, prompt, "prompt")?)])
+}
+
+fn max_tokens(asked: Option<i64>) -> u32 {
+    asked.map_or(DEFAULT_MAX_TOKENS, |n| {
+        n.clamp(1, i64::from(DEFAULT_MAX_TOKENS)) as u32
+    })
+}
+
+macro_rules! video_params {
+    ($f:ident) => {
+        VideoSamplingParams {
+            fps: $f.fps,
+            min_frames: $f.min_frames.map(|v| v as usize),
+            max_frames: $f.max_frames.map(|v| v as usize),
+            max_edge: $f.max_edge.map(|v| v as u32),
+            video_end: $f.video_end,
+        }
     };
-    Ok(vec![ResolvedTurnPlan {
-        text: effective_text,
-        media,
-        history: messages_history,
-    }])
 }
 
-fn resolve_or_build_qwen35_ask(
-    req: &Request<'_>,
+macro_rules! ask_plan {
+    ($f:ident, $staging:ident, $effort:expr) => {{
+        $staging.video = video_params!($f);
+        let mut system = $f.system;
+        let conversations = conversations(
+            $f.prompt,
+            $f.images,
+            $f.videos,
+            $f.prompts,
+            $f.messages,
+            &mut system,
+            $staging,
+        )?;
+        Ok(LlmResolvedPlan {
+            system,
+            conversations,
+            batch_output: true,
+            thinking: $f.thinking,
+            reasoning_effort: $effort,
+            max_tokens: max_tokens($f.max_tokens),
+            temperature: $f.temperature.map(|v| v as f32),
+            top_p: $f.top_p.map(|v| v as f32),
+            top_k: $f.top_k.map(|v| v.max(0) as u32),
+            presence_penalty: $f.presence_penalty.map(|v| v as f32),
+            seed: $f.seed.unwrap_or(0),
+            stop: $f.stop,
+            schema: $f.schema,
+            draft_policy: parse_draft_policy($f.draft_policy.as_deref())?,
+        })
+    }};
+}
+
+macro_rules! write_plan {
+    ($f:ident, $staging:ident, $effort:expr, $top_k:expr) => {
+        Ok(LlmResolvedPlan {
+            system: $f.system,
+            conversations: vec![user_message(prompt_parts($f.prompt, $staging)?)],
+            batch_output: false,
+            thinking: $f.thinking,
+            reasoning_effort: $effort,
+            max_tokens: max_tokens($f.max_tokens),
+            temperature: $f.temperature.map(|v| v as f32),
+            top_p: $f.top_p.map(|v| v as f32),
+            top_k: $top_k,
+            presence_penalty: $f.presence_penalty.map(|v| v as f32),
+            seed: $f.seed.unwrap_or(0),
+            stop: Vec::new(),
+            schema: None,
+            draft_policy: parse_draft_policy($f.draft_policy.as_deref())?,
+        })
+    };
+}
+
+fn plan_qwen35_ask(
     input: qwen3_5::AskInput,
-) -> Result<LlmResolvedPlan> {
-    if let Ok(plan) = req.config::<LlmResolvedPlan>(LLM_PLAN_SLOT) {
-        return Ok(plan);
-    }
+    staging: &mut Staging<'_>,
+) -> Planned<LlmResolvedPlan> {
     let f = input.into_fields();
-    let mut imgs = Vec::new();
-    let mut vids = Vec::new();
-    let turns = build_ask_turns(
-        f.prompt,
-        f.images,
-        f.videos,
-        f.prompts,
-        Vec::new(),
-        None,
-        false,
-        None,
-        VideoSamplingParams::default(),
-        &mut imgs,
-        &mut vids,
-    )
-    .map_err(|e| AuthorError::InvalidOp {
-        op: "qwen3.5/ask".into(),
-        detail: e.to_string(),
-    })?;
-    let draft_policy = parse_draft_policy(f.draft_policy.as_deref()).map_err(|e| {
-        AuthorError::InvalidOp {
-            op: "qwen3.5/ask".into(),
-            detail: e.to_string(),
-        }
-    })?;
-    Ok(LlmResolvedPlan {
-        system: f.system,
-        turns,
-        batch_output: true,
-        thinking: f.thinking,
-        reasoning_effort: None,
-        max_tokens: f.max_tokens.clamp(0, 32768) as u32,
-        temperature: f.temperature as f32,
-        top_p: f.top_p as f32,
-        top_k: f.top_k.unwrap_or(0).max(0) as u32,
-        seed: f.seed,
-        presence_penalty: f.presence_penalty as f32,
-        stop: f.stop,
-        schema: f.schema,
-        draft_policy,
-    })
+    ask_plan!(f, staging, None)
 }
 
-fn resolve_or_build_qwen35_caption(
-    req: &Request<'_>,
+fn plan_qwen3_ask(input: qwen3::AskInput, staging: &mut Staging<'_>) -> Planned<LlmResolvedPlan> {
+    let f = input.into_fields();
+    ask_plan!(f, staging, f.reasoning_effort)
+}
+
+macro_rules! caption_plan {
+    ($f:ident, $staging:ident, $draft:expr) => {{
+        $staging.video = video_params!($f);
+        let mut system = $f.system;
+        let conversations = conversations(
+            $f.prompt,
+            $f.images,
+            $f.videos,
+            $f.prompts,
+            Vec::new(),
+            &mut system,
+            $staging,
+        )?;
+        Ok(LlmResolvedPlan {
+            system,
+            conversations,
+            batch_output: true,
+            thinking: $f.thinking,
+            reasoning_effort: None,
+            max_tokens: max_tokens(Some($f.max_tokens)),
+            temperature: Some($f.temperature as f32),
+            top_p: Some($f.top_p as f32),
+            top_k: None,
+            presence_penalty: Some($f.presence_penalty as f32),
+            seed: $f.seed,
+            stop: $f.stop,
+            schema: None,
+            draft_policy: $draft,
+        })
+    }};
+}
+
+fn plan_qwen35_caption(
     input: qwen3_5::CaptionInput,
-) -> Result<LlmResolvedPlan> {
-    if let Ok(plan) = req.config::<LlmResolvedPlan>(LLM_PLAN_SLOT) {
-        return Ok(plan);
-    }
+    staging: &mut Staging<'_>,
+) -> Planned<LlmResolvedPlan> {
     let f = input.into_fields();
-    let mut imgs = Vec::new();
-    let mut vids = Vec::new();
-    let turns = build_ask_turns(
-        f.prompt,
-        f.images,
-        f.videos,
-        f.prompts,
-        Vec::new(),
-        None,
-        true,
-        None,
-        VideoSamplingParams::default(),
-        &mut imgs,
-        &mut vids,
-    )
-    .map_err(|e| AuthorError::InvalidOp {
-        op: "qwen3.5/caption".into(),
-        detail: e.to_string(),
-    })?;
-    let draft_policy = parse_draft_policy(f.draft_policy.as_deref()).map_err(|e| {
-        AuthorError::InvalidOp {
-            op: "qwen3.5/caption".into(),
-            detail: e.to_string(),
-        }
-    })?;
-    Ok(LlmResolvedPlan {
-        system: f.system,
-        turns,
-        batch_output: true,
-        thinking: f.thinking,
-        reasoning_effort: None,
-        max_tokens: f.max_tokens.clamp(0, 32768) as u32,
-        temperature: f.temperature as f32,
-        top_p: f.top_p as f32,
-        top_k: 0,
-        seed: f.seed,
-        presence_penalty: f.presence_penalty as f32,
-        stop: f.stop,
-        schema: None,
-        draft_policy,
-    })
+    let draft = parse_draft_policy(f.draft_policy.as_deref())?;
+    caption_plan!(f, staging, draft)
 }
 
-fn resolve_or_build_qwen35_write(
-    req: &Request<'_>,
+fn plan_qwen35_write(
     input: qwen3_5::WriteInput,
-) -> Result<LlmResolvedPlan> {
-    if let Ok(plan) = req.config::<LlmResolvedPlan>(LLM_PLAN_SLOT) {
-        return Ok(plan);
-    }
+    staging: &mut Staging<'_>,
+) -> Planned<LlmResolvedPlan> {
     let f = input.into_fields();
-    let mut imgs = Vec::new();
-    let mut vids = Vec::new();
-    let turn = build_prompt_input_turn(f.prompt, false, None, &mut imgs, &mut vids).map_err(
-        |e| AuthorError::InvalidOp {
-            op: "qwen3.5/write".into(),
-            detail: e.to_string(),
-        },
-    )?;
-    let draft_policy = parse_draft_policy(f.draft_policy.as_deref()).map_err(|e| {
-        AuthorError::InvalidOp {
-            op: "qwen3.5/write".into(),
-            detail: e.to_string(),
-        }
-    })?;
-    Ok(LlmResolvedPlan {
-        system: f.system,
-        turns: vec![turn],
-        batch_output: false,
-        thinking: f.thinking,
-        reasoning_effort: None,
-        max_tokens: f.max_tokens.clamp(0, 32768) as u32,
-        temperature: f.temperature as f32,
-        top_p: f.top_p as f32,
-        top_k: 0,
-        seed: f.seed.unwrap_or(0),
-        presence_penalty: f.presence_penalty as f32,
-        stop: Vec::new(),
-        schema: None,
-        draft_policy,
-    })
+    write_plan!(f, staging, None, None)
 }
 
-fn resolve_or_build_qwen3_ask(
-    req: &Request<'_>,
-    input: qwen3::AskInput,
-) -> Result<LlmResolvedPlan> {
-    if let Ok(plan) = req.config::<LlmResolvedPlan>(LLM_PLAN_SLOT) {
-        return Ok(plan);
-    }
+fn plan_qwen4_ask(input: qwen4::AskInput, staging: &mut Staging<'_>) -> Planned<LlmResolvedPlan> {
     let f = input.into_fields();
-    let mut imgs = Vec::new();
-    let mut vids = Vec::new();
-    let turns = build_ask_turns(
-        f.prompt,
-        f.images,
-        f.videos,
-        f.prompts,
-        Vec::new(),
-        None,
-        false,
-        None,
-        VideoSamplingParams::default(),
-        &mut imgs,
-        &mut vids,
-    )
-    .map_err(|e| AuthorError::InvalidOp {
-        op: "qwen3/ask".into(),
-        detail: e.to_string(),
-    })?;
-    let draft_policy = parse_draft_policy(f.draft_policy.as_deref()).map_err(|e| {
-        AuthorError::InvalidOp {
-            op: "qwen3/ask".into(),
-            detail: e.to_string(),
-        }
-    })?;
-    Ok(LlmResolvedPlan {
-        system: f.system,
-        turns,
-        batch_output: true,
-        thinking: f.thinking,
-        reasoning_effort: f.reasoning_effort,
-        max_tokens: f.max_tokens.clamp(0, 32768) as u32,
-        temperature: f.temperature.unwrap_or(0.0) as f32,
-        top_p: f.top_p.unwrap_or(1.0) as f32,
-        top_k: f.top_k.max(0) as u32,
-        seed: f.seed.unwrap_or(0),
-        presence_penalty: f.presence_penalty as f32,
-        stop: f.stop,
-        schema: f.schema,
-        draft_policy,
-    })
+    ask_plan!(f, staging, None)
 }
 
-fn resolve_or_build_qwen3_caption(
-    req: &Request<'_>,
-    input: qwen3::CaptionInput,
-) -> Result<LlmResolvedPlan> {
-    if let Ok(plan) = req.config::<LlmResolvedPlan>(LLM_PLAN_SLOT) {
-        return Ok(plan);
-    }
-    let f = input.into_fields();
-    let mut imgs = Vec::new();
-    let mut vids = Vec::new();
-    let turn = build_prompt_input_turn(f.prompt, true, None, &mut imgs, &mut vids).map_err(
-        |e| AuthorError::InvalidOp {
-            op: "qwen3/caption".into(),
-            detail: e.to_string(),
-        },
-    )?;
-    let draft_policy = parse_draft_policy(f.draft_policy.as_deref()).map_err(|e| {
-        AuthorError::InvalidOp {
-            op: "qwen3/caption".into(),
-            detail: e.to_string(),
-        }
-    })?;
-    Ok(LlmResolvedPlan {
-        system: f.system,
-        turns: vec![turn],
-        batch_output: false,
-        thinking: f.thinking,
-        reasoning_effort: f.reasoning_effort,
-        max_tokens: f.max_tokens.clamp(0, 32768) as u32,
-        temperature: f.temperature.unwrap_or(0.0) as f32,
-        top_p: f.top_p.unwrap_or(1.0) as f32,
-        top_k: f.top_k.max(0) as u32,
-        seed: f.seed.unwrap_or(0),
-        presence_penalty: f.presence_penalty as f32,
-        stop: Vec::new(),
-        schema: None,
-        draft_policy,
-    })
-}
-
-fn resolve_or_build_qwen3_write(
-    req: &Request<'_>,
-    input: qwen3::WriteInput,
-) -> Result<LlmResolvedPlan> {
-    if let Ok(plan) = req.config::<LlmResolvedPlan>(LLM_PLAN_SLOT) {
-        return Ok(plan);
-    }
-    let f = input.into_fields();
-    let mut imgs = Vec::new();
-    let mut vids = Vec::new();
-    let turn = build_prompt_input_turn(f.prompt, false, None, &mut imgs, &mut vids).map_err(
-        |e| AuthorError::InvalidOp {
-            op: "qwen3/write".into(),
-            detail: e.to_string(),
-        },
-    )?;
-    let draft_policy = parse_draft_policy(f.draft_policy.as_deref()).map_err(|e| {
-        AuthorError::InvalidOp {
-            op: "qwen3/write".into(),
-            detail: e.to_string(),
-        }
-    })?;
-    Ok(LlmResolvedPlan {
-        system: f.system,
-        turns: vec![turn],
-        batch_output: false,
-        thinking: f.thinking,
-        reasoning_effort: f.reasoning_effort,
-        max_tokens: f.max_tokens.clamp(0, 32768) as u32,
-        temperature: f.temperature.unwrap_or(0.0) as f32,
-        top_p: f.top_p.unwrap_or(1.0) as f32,
-        top_k: f.top_k.max(0) as u32,
-        seed: f.seed.unwrap_or(0),
-        presence_penalty: f.presence_penalty as f32,
-        stop: Vec::new(),
-        schema: None,
-        draft_policy,
-    })
-}
-
-fn resolve_or_build_qwen4_ask(
-    req: &Request<'_>,
-    input: qwen4::AskInput,
-) -> Result<LlmResolvedPlan> {
-    if let Ok(plan) = req.config::<LlmResolvedPlan>(LLM_PLAN_SLOT) {
-        return Ok(plan);
-    }
-    let f = input.into_fields();
-    let mut imgs = Vec::new();
-    let mut vids = Vec::new();
-    let turns = build_ask_turns(
-        f.prompt,
-        f.images,
-        f.videos,
-        f.prompts,
-        Vec::new(),
-        None,
-        false,
-        None,
-        VideoSamplingParams::default(),
-        &mut imgs,
-        &mut vids,
-    )
-    .map_err(|e| AuthorError::InvalidOp {
-        op: "qwen4/ask".into(),
-        detail: e.to_string(),
-    })?;
-    Ok(LlmResolvedPlan {
-        system: f.system,
-        turns,
-        batch_output: true,
-        thinking: f.thinking,
-        reasoning_effort: None,
-        max_tokens: f.max_tokens.clamp(0, 32768) as u32,
-        temperature: f.temperature as f32,
-        top_p: f.top_p as f32,
-        top_k: f.top_k.unwrap_or(0).max(0) as u32,
-        seed: f.seed,
-        presence_penalty: f.presence_penalty as f32,
-        stop: f.stop,
-        schema: f.schema,
-        draft_policy: DraftPolicy::Auto,
-    })
-}
-
-fn resolve_or_build_qwen4_caption(
-    req: &Request<'_>,
+fn plan_qwen4_caption(
     input: qwen4::CaptionInput,
-) -> Result<LlmResolvedPlan> {
-    if let Ok(plan) = req.config::<LlmResolvedPlan>(LLM_PLAN_SLOT) {
-        return Ok(plan);
-    }
+    staging: &mut Staging<'_>,
+) -> Planned<LlmResolvedPlan> {
     let f = input.into_fields();
-    let mut imgs = Vec::new();
-    let mut vids = Vec::new();
-    let turns = build_ask_turns(
-        f.prompt,
-        f.images,
-        f.videos,
-        f.prompts,
-        Vec::new(),
-        None,
-        true,
-        None,
-        VideoSamplingParams::default(),
-        &mut imgs,
-        &mut vids,
-    )
-    .map_err(|e| AuthorError::InvalidOp {
-        op: "qwen4/caption".into(),
-        detail: e.to_string(),
-    })?;
-    Ok(LlmResolvedPlan {
-        system: f.system,
-        turns,
-        batch_output: true,
-        thinking: f.thinking,
-        reasoning_effort: None,
-        max_tokens: f.max_tokens.clamp(0, 32768) as u32,
-        temperature: f.temperature as f32,
-        top_p: f.top_p as f32,
-        top_k: 0,
-        seed: f.seed,
-        presence_penalty: f.presence_penalty as f32,
-        stop: f.stop,
-        schema: None,
-        draft_policy: DraftPolicy::Auto,
-    })
+    let draft = parse_draft_policy(f.draft_policy.as_deref())?;
+    caption_plan!(f, staging, draft)
 }
 
-fn resolve_or_build_qwen4_write(
-    req: &Request<'_>,
+fn plan_qwen4_write(
     input: qwen4::WriteInput,
-) -> Result<LlmResolvedPlan> {
-    if let Ok(plan) = req.config::<LlmResolvedPlan>(LLM_PLAN_SLOT) {
-        return Ok(plan);
-    }
+    staging: &mut Staging<'_>,
+) -> Planned<LlmResolvedPlan> {
     let f = input.into_fields();
-    let mut imgs = Vec::new();
-    let mut vids = Vec::new();
-    let turn = build_prompt_input_turn(f.prompt, false, None, &mut imgs, &mut vids).map_err(
-        |e| AuthorError::InvalidOp {
-            op: "qwen4/write".into(),
-            detail: e.to_string(),
-        },
-    )?;
-    Ok(LlmResolvedPlan {
-        system: f.system,
-        turns: vec![turn],
-        batch_output: false,
-        thinking: f.thinking,
-        reasoning_effort: None,
-        max_tokens: f.max_tokens.clamp(0, 32768) as u32,
-        temperature: f.temperature as f32,
-        top_p: f.top_p as f32,
-        top_k: 0,
-        seed: f.seed.unwrap_or(0),
-        presence_penalty: f.presence_penalty as f32,
-        stop: Vec::new(),
-        schema: None,
-        draft_policy: DraftPolicy::Auto,
+    write_plan!(f, staging, None, None)
+}
+
+fn plan_qwen3_caption(
+    input: qwen3::CaptionInput,
+    staging: &mut Staging<'_>,
+) -> Planned<LlmResolvedPlan> {
+    let f = input.into_fields();
+    write_plan!(
+        f,
+        staging,
+        f.reasoning_effort,
+        f.top_k.map(|v| v.max(0) as u32)
+    )
+}
+
+fn plan_qwen3_write(
+    input: qwen3::WriteInput,
+    staging: &mut Staging<'_>,
+) -> Planned<LlmResolvedPlan> {
+    let f = input.into_fields();
+    write_plan!(
+        f,
+        staging,
+        f.reasoning_effort,
+        f.top_k.map(|v| v.max(0) as u32)
+    )
+}
+
+/// The plan prepared for this request, or, when another operation calls this one, a plan of `input`.
+fn resolved_plan<I>(
+    req: &Request<'_>,
+    input: I,
+    plan: fn(I, &mut Staging<'_>) -> Planned<LlmResolvedPlan>,
+) -> Result<LlmResolvedPlan> {
+    if let Ok(prepared) = req.config::<LlmResolvedPlan>(LLM_PLAN_SLOT) {
+        return Ok(prepared);
+    }
+    plan(input, &mut Staging::new(None)).map_err(|e| AuthorError::InvalidOp {
+        op: "qwen_lm::plan".into(),
+        detail: e.to_string(),
     })
 }
 
@@ -1483,7 +1235,7 @@ impl TargetQwenPackage {
 
 fn prepare_llm_invocation(
     entrypoint: &str,
-    mut payload: Value,
+    payload: Value,
     meta: &PrepareMeta,
     staged: Option<&StagedInputs>,
 ) -> std::result::Result<EntrypointPrepareHints, ModelError> {
@@ -1500,386 +1252,58 @@ fn prepare_llm_invocation(
         }
     };
 
-    // Extract optional interactive multi-turn `messages` cleanly BEFORE strict
-    // `ModelInputs::from_wire_value` validation (`draft_policy` is a declared schema field).
-    let mut raw_messages = None;
-    if let Some(obj) = payload.as_object_mut() {
-        raw_messages = obj.remove("messages");
-        if raw_messages.is_some()
-            && !obj.contains_key("prompt")
-            && obj.get("prompts").is_none()
-        {
-            obj.insert("prompt".into(), Value::String(String::new()));
-        }
-    }
-    let (msg_sys, msg_history, msg_user) = extract_messages_history(raw_messages)?;
-
-    let mut staged_images = Vec::new();
-    let mut staged_videos = Vec::new();
-    let mut image_max_edge: Option<u32> = None;
-
-    let plan: LlmResolvedPlan = match (target, canonical_ep) {
+    let mut staging = Staging::new(staged);
+    let wire = payload.clone();
+    let plan = match (target, canonical_ep) {
         (TargetQwenPackage::Qwen35, "ask") => {
-            let parsed = qwen3_5::AskInput::from_wire_value(payload.clone())?;
-            let f = parsed.into_fields();
-            let draft_policy = parse_draft_policy(f.draft_policy.as_deref())?;
-            let vparams = VideoSamplingParams {
-                fps: f.fps,
-                min_frames: f.min_frames.map(|v| v as usize),
-                max_frames: f.max_frames.map(|v| v as usize),
-                max_edge: f.max_edge.map(|v| v as u32),
-                video_end: f.video_end,
-            };
-            image_max_edge = vparams.max_edge;
-            let turns = build_ask_turns(
-                f.prompt,
-                f.images,
-                f.videos,
-                f.prompts,
-                msg_history,
-                msg_user,
-                false,
-                staged,
-                vparams,
-                &mut staged_images,
-                &mut staged_videos,
-            )?;
-            let system = if !f.system.trim().is_empty() {
-                f.system
-            } else {
-                msg_sys.unwrap_or_default()
-            };
-            LlmResolvedPlan {
-                system,
-                turns,
-                batch_output: true,
-                thinking: f.thinking,
-                reasoning_effort: None,
-                max_tokens: f.max_tokens.clamp(0, 32768) as u32,
-                temperature: f.temperature as f32,
-                top_p: f.top_p as f32,
-                top_k: f.top_k.unwrap_or(0).max(0) as u32,
-                seed: f.seed,
-                presence_penalty: f.presence_penalty as f32,
-                stop: f.stop,
-                schema: f.schema,
-                draft_policy,
-            }
+            plan_qwen35_ask(qwen3_5::AskInput::from_wire_value(wire)?, &mut staging)
         }
         (TargetQwenPackage::Qwen35, "caption") => {
-            let parsed = qwen3_5::CaptionInput::from_wire_value(payload.clone())?;
-            let f = parsed.into_fields();
-            let draft_policy = parse_draft_policy(f.draft_policy.as_deref())?;
-            let vparams = VideoSamplingParams {
-                fps: f.fps,
-                min_frames: f.min_frames.map(|v| v as usize),
-                max_frames: f.max_frames.map(|v| v as usize),
-                max_edge: f.max_edge.map(|v| v as u32),
-                video_end: f.video_end,
-            };
-            image_max_edge = vparams.max_edge;
-            let turns = build_ask_turns(
-                f.prompt,
-                f.images,
-                f.videos,
-                f.prompts,
-                msg_history,
-                msg_user,
-                true,
-                staged,
-                vparams,
-                &mut staged_images,
-                &mut staged_videos,
-            )?;
-            let system = if !f.system.trim().is_empty() {
-                f.system
-            } else {
-                msg_sys.unwrap_or_default()
-            };
-            LlmResolvedPlan {
-                system,
-                turns,
-                batch_output: true,
-                thinking: f.thinking,
-                reasoning_effort: None,
-                max_tokens: f.max_tokens.clamp(0, 32768) as u32,
-                temperature: f.temperature as f32,
-                top_p: f.top_p as f32,
-                top_k: 0,
-                seed: f.seed,
-                presence_penalty: f.presence_penalty as f32,
-                stop: f.stop,
-                schema: None,
-                draft_policy,
-            }
+            plan_qwen35_caption(qwen3_5::CaptionInput::from_wire_value(wire)?, &mut staging)
         }
-        (TargetQwenPackage::Qwen35, "write") => {
-            let parsed = qwen3_5::WriteInput::from_wire_value(payload.clone())?;
-            let f = parsed.into_fields();
-            let draft_policy = parse_draft_policy(f.draft_policy.as_deref())?;
-            let turn = build_prompt_input_turn(
-                f.prompt,
-                false,
-                staged,
-                &mut staged_images,
-                &mut staged_videos,
-            )?;
-            LlmResolvedPlan {
-                system: f.system,
-                turns: vec![turn],
-                batch_output: false,
-                thinking: f.thinking,
-                reasoning_effort: None,
-                max_tokens: f.max_tokens.clamp(0, 32768) as u32,
-                temperature: f.temperature as f32,
-                top_p: f.top_p as f32,
-                top_k: 0,
-                seed: f.seed.unwrap_or(0),
-                presence_penalty: f.presence_penalty as f32,
-                stop: Vec::new(),
-                schema: None,
-                draft_policy,
-            }
+        (TargetQwenPackage::Qwen35, _) => {
+            plan_qwen35_write(qwen3_5::WriteInput::from_wire_value(wire)?, &mut staging)
         }
         (TargetQwenPackage::Qwen4, "ask") => {
-            let parsed = qwen4::AskInput::from_wire_value(payload.clone())?;
-            let f = parsed.into_fields();
-            let vparams = VideoSamplingParams {
-                fps: f.fps,
-                min_frames: f.min_frames.map(|v| v as usize),
-                max_frames: f.max_frames.map(|v| v as usize),
-                max_edge: f.max_edge.map(|v| v as u32),
-                video_end: f.video_end,
-            };
-            image_max_edge = vparams.max_edge;
-            let turns = build_ask_turns(
-                f.prompt,
-                f.images,
-                f.videos,
-                f.prompts,
-                msg_history,
-                msg_user,
-                false,
-                staged,
-                vparams,
-                &mut staged_images,
-                &mut staged_videos,
-            )?;
-            let system = if !f.system.trim().is_empty() {
-                f.system
-            } else {
-                msg_sys.unwrap_or_default()
-            };
-            LlmResolvedPlan {
-                system,
-                turns,
-                batch_output: true,
-                thinking: f.thinking,
-                reasoning_effort: None,
-                max_tokens: f.max_tokens.clamp(0, 32768) as u32,
-                temperature: f.temperature as f32,
-                top_p: f.top_p as f32,
-                top_k: f.top_k.unwrap_or(0).max(0) as u32,
-                seed: f.seed,
-                presence_penalty: f.presence_penalty as f32,
-                stop: f.stop,
-                schema: f.schema,
-                draft_policy: DraftPolicy::Auto,
-            }
+            plan_qwen4_ask(qwen4::AskInput::from_wire_value(wire)?, &mut staging)
         }
         (TargetQwenPackage::Qwen4, "caption") => {
-            let parsed = qwen4::CaptionInput::from_wire_value(payload.clone())?;
-            let f = parsed.into_fields();
-            let vparams = VideoSamplingParams {
-                fps: f.fps,
-                min_frames: f.min_frames.map(|v| v as usize),
-                max_frames: f.max_frames.map(|v| v as usize),
-                max_edge: f.max_edge.map(|v| v as u32),
-                video_end: f.video_end,
-            };
-            image_max_edge = vparams.max_edge;
-            let turns = build_ask_turns(
-                f.prompt,
-                f.images,
-                f.videos,
-                f.prompts,
-                msg_history,
-                msg_user,
-                true,
-                staged,
-                vparams,
-                &mut staged_images,
-                &mut staged_videos,
-            )?;
-            let system = if !f.system.trim().is_empty() {
-                f.system
-            } else {
-                msg_sys.unwrap_or_default()
-            };
-            LlmResolvedPlan {
-                system,
-                turns,
-                batch_output: true,
-                thinking: f.thinking,
-                reasoning_effort: None,
-                max_tokens: f.max_tokens.clamp(0, 32768) as u32,
-                temperature: f.temperature as f32,
-                top_p: f.top_p as f32,
-                top_k: 0,
-                seed: f.seed,
-                presence_penalty: f.presence_penalty as f32,
-                stop: f.stop,
-                schema: None,
-                draft_policy: DraftPolicy::Auto,
-            }
+            plan_qwen4_caption(qwen4::CaptionInput::from_wire_value(wire)?, &mut staging)
         }
-        (TargetQwenPackage::Qwen4, "write") => {
-            let parsed = qwen4::WriteInput::from_wire_value(payload.clone())?;
-            let f = parsed.into_fields();
-            let turn = build_prompt_input_turn(
-                f.prompt,
-                false,
-                staged,
-                &mut staged_images,
-                &mut staged_videos,
-            )?;
-            LlmResolvedPlan {
-                system: f.system,
-                turns: vec![turn],
-                batch_output: false,
-                thinking: f.thinking,
-                reasoning_effort: None,
-                max_tokens: f.max_tokens.clamp(0, 32768) as u32,
-                temperature: f.temperature as f32,
-                top_p: f.top_p as f32,
-                top_k: 0,
-                seed: f.seed.unwrap_or(0),
-                presence_penalty: f.presence_penalty as f32,
-                stop: Vec::new(),
-                schema: None,
-                draft_policy: DraftPolicy::Auto,
-            }
+        (TargetQwenPackage::Qwen4, _) => {
+            plan_qwen4_write(qwen4::WriteInput::from_wire_value(wire)?, &mut staging)
         }
         (TargetQwenPackage::Qwen3, "ask") => {
-            let parsed = qwen3::AskInput::from_wire_value(payload.clone())?;
-            let f = parsed.into_fields();
-            let draft_policy = parse_draft_policy(f.draft_policy.as_deref())?;
-            let vparams = VideoSamplingParams {
-                fps: f.fps,
-                min_frames: f.min_frames.map(|v| v as usize),
-                max_frames: f.max_frames.map(|v| v as usize),
-                max_edge: f.max_edge.map(|v| v as u32),
-                video_end: f.video_end,
-            };
-            image_max_edge = vparams.max_edge;
-            let turns = build_ask_turns(
-                f.prompt,
-                f.images,
-                f.videos,
-                f.prompts,
-                msg_history,
-                msg_user,
-                false,
-                staged,
-                vparams,
-                &mut staged_images,
-                &mut staged_videos,
-            )?;
-            let system = if !f.system.trim().is_empty() {
-                f.system
-            } else {
-                msg_sys.unwrap_or_default()
-            };
-            LlmResolvedPlan {
-                system,
-                turns,
-                batch_output: true,
-                thinking: f.thinking,
-                reasoning_effort: f.reasoning_effort,
-                max_tokens: f.max_tokens.clamp(0, 32768) as u32,
-                temperature: f.temperature.unwrap_or(0.0) as f32,
-                top_p: f.top_p.unwrap_or(1.0) as f32,
-                top_k: f.top_k.max(0) as u32,
-                seed: f.seed.unwrap_or(0),
-                presence_penalty: f.presence_penalty as f32,
-                stop: f.stop,
-                schema: f.schema,
-                draft_policy,
-            }
+            plan_qwen3_ask(qwen3::AskInput::from_wire_value(wire)?, &mut staging)
         }
         (TargetQwenPackage::Qwen3, "caption") => {
-            let parsed = qwen3::CaptionInput::from_wire_value(payload.clone())?;
-            let f = parsed.into_fields();
-            let draft_policy = parse_draft_policy(f.draft_policy.as_deref())?;
-            let turn = build_prompt_input_turn(
-                f.prompt,
-                true,
-                staged,
-                &mut staged_images,
-                &mut staged_videos,
-            )?;
-            LlmResolvedPlan {
-                system: f.system,
-                turns: vec![turn],
-                batch_output: false,
-                thinking: f.thinking,
-                reasoning_effort: f.reasoning_effort,
-                max_tokens: f.max_tokens.clamp(0, 32768) as u32,
-                temperature: f.temperature.unwrap_or(0.0) as f32,
-                top_p: f.top_p.unwrap_or(1.0) as f32,
-                top_k: f.top_k.max(0) as u32,
-                seed: f.seed.unwrap_or(0),
-                presence_penalty: f.presence_penalty as f32,
-                stop: Vec::new(),
-                schema: None,
-                draft_policy,
-            }
+            plan_qwen3_caption(qwen3::CaptionInput::from_wire_value(wire)?, &mut staging)
         }
-        (TargetQwenPackage::Qwen3, "write") => {
-            let parsed = qwen3::WriteInput::from_wire_value(payload.clone())?;
-            let f = parsed.into_fields();
-            let draft_policy = parse_draft_policy(f.draft_policy.as_deref())?;
-            let turn = build_prompt_input_turn(
-                f.prompt,
-                false,
-                staged,
-                &mut staged_images,
-                &mut staged_videos,
-            )?;
-            LlmResolvedPlan {
-                system: f.system,
-                turns: vec![turn],
-                batch_output: false,
-                thinking: f.thinking,
-                reasoning_effort: f.reasoning_effort,
-                max_tokens: f.max_tokens.clamp(0, 32768) as u32,
-                temperature: f.temperature.unwrap_or(0.0) as f32,
-                top_p: f.top_p.unwrap_or(1.0) as f32,
-                top_k: f.top_k.max(0) as u32,
-                seed: f.seed.unwrap_or(0),
-                presence_penalty: f.presence_penalty as f32,
-                stop: Vec::new(),
-                schema: None,
-                draft_policy,
-            }
+        (TargetQwenPackage::Qwen3, _) => {
+            plan_qwen3_write(qwen3::WriteInput::from_wire_value(wire)?, &mut staging)
         }
-        _ => unreachable!(),
-    };
+    }?;
 
     let mut hints = EntrypointPrepareHints::new(canonical_ep, payload);
     hints.target_package = Some(target_pkg);
     hints.steps_hint = plan.max_tokens.max(1) as usize;
-    hints.staged_media = staged_images;
-    hints.staged_image_max_edge = image_max_edge;
-    hints.staged_videos = staged_videos;
+    hints.staged_image_max_edge = staging.video.max_edge;
+    hints.staged_media = staging.images;
+    hints.staged_videos = staging.videos;
     hints.output_meta.text_output_field = Some(if plan.batch_output {
         "texts".to_owned()
     } else {
         "text".to_owned()
     });
-    hints.features.insert("max_tokens".into(), json!(plan.max_tokens));
-    hints.features.insert("thinking".into(), json!(plan.thinking));
-    hints.features.insert("turns".into(), json!(plan.turns.len()));
+    hints
+        .features
+        .insert("max_tokens".into(), json!(plan.max_tokens));
+    hints
+        .features
+        .insert("thinking".into(), json!(plan.thinking));
+    hints
+        .features
+        .insert("turns".into(), json!(plan.conversations.len()));
     hints.resolved_slot_configs.insert(
         LLM_PLAN_SLOT.to_owned(),
         serde_json::to_value(&plan)
@@ -1898,7 +1322,9 @@ fn validate_llm_before_load(
         .or_else(|| weights.checkpoint_and_component_by_leaf("transformer"))
         .ok_or_else(|| ModelError::Weights("missing required LLM model checkpoint".into()))?;
     check_generative_llm_checkpoint_header(ckpt, comp).map_err(|e| match e {
-        strassen::Error::Unsupported(_) => ModelError::LlmUnavailable(cozy_plugin_spec::LlmUnavailable),
+        strassen::Error::Unsupported(_) => {
+            ModelError::LlmUnavailable(cozy_plugin_spec::LlmUnavailable)
+        }
         other => ModelError::Strassen(other),
     })?;
     Ok(())
@@ -1989,17 +1415,31 @@ mod tests {
             )
             .expect("qwen4 ask prepare succeeds");
         assert_eq!(hints_q4.target_package, Some("_/qwen4"));
-        assert_eq!(hints_q4.output_meta.text_output_field.as_deref(), Some("texts"));
+        assert_eq!(
+            hints_q4.output_meta.text_output_field.as_deref(),
+            Some("texts")
+        );
         let cap_q4 = pkg
             .prepare_invocation("caption", json!({ "prompt": "Describe." }), &meta_4, None)
             .expect("qwen4 caption prepares");
         assert_eq!(cap_q4.target_package, Some("_/qwen4"));
-        assert_eq!(cap_q4.output_meta.text_output_field.as_deref(), Some("texts"));
+        assert_eq!(
+            cap_q4.output_meta.text_output_field.as_deref(),
+            Some("texts")
+        );
         let write_q4 = pkg
-            .prepare_invocation("write", json!({ "prompt": "Draft a tagline." }), &meta_4, None)
+            .prepare_invocation(
+                "write",
+                json!({ "prompt": "Draft a tagline." }),
+                &meta_4,
+                None,
+            )
             .expect("qwen4 write prepares");
         assert_eq!(write_q4.target_package, Some("_/qwen4"));
-        assert_eq!(write_q4.output_meta.text_output_field.as_deref(), Some("text"));
+        assert_eq!(
+            write_q4.output_meta.text_output_field.as_deref(),
+            Some("text")
+        );
 
         let meta_35 = PrepareMeta {
             application: "qwen3_5:app".into(),
@@ -2011,9 +1451,9 @@ mod tests {
                 json!({
                     "system": "Be brief.",
                     "messages": [
-                        { "role": "user", "content": "Hello" },
-                        { "role": "assistant", "content": "Hi there!" },
-                        { "role": "user", "content": "Count to 3." }
+                        { "role": "user", "text": "Hello" },
+                        { "role": "assistant", "text": "Hi there!", "thinking": "A greeting." },
+                        { "role": "user", "text": "Count to 3." }
                     ],
                     "max_tokens": 32,
                     "temperature": 0.0
@@ -2023,14 +1463,23 @@ mod tests {
             )
             .expect("multi-turn ask prepare succeeds");
         assert_eq!(hints.target_package, Some("_/qwen3.5"));
-        assert_eq!(hints.output_meta.text_output_field.as_deref(), Some("texts"));
+        assert_eq!(
+            hints.output_meta.text_output_field.as_deref(),
+            Some("texts")
+        );
         let plan: LlmResolvedPlan =
             serde_json::from_value(hints.resolved_slot_configs[LLM_PLAN_SLOT].clone()).unwrap();
-        // Owner decision (2026-12-22): Default `draft_policy` is `DraftPolicy::Auto`.
         assert_eq!(plan.draft_policy, DraftPolicy::Auto);
-        assert_eq!(plan.turns.len(), 1);
-        assert_eq!(plan.turns[0].text, "Count to 3.");
-        assert_eq!(plan.turns[0].history.len(), 2);
+        assert_eq!(plan.conversations.len(), 1);
+        let said = &plan.conversations[0];
+        assert_eq!(said.len(), 3);
+        assert_eq!(said[1].thinking, "A greeting.");
+        assert_eq!(
+            said[2],
+            user_message(vec![PlanPart::Text {
+                text: "Count to 3.".into()
+            }])[0]
+        );
 
         let meta_3 = PrepareMeta {
             application: "qwen3:app".into(),
@@ -2050,20 +1499,35 @@ mod tests {
             .expect("qwen3 ask with reasoning_effort + explicit opt-in draft_policy succeeds");
         assert_eq!(hints_q3.target_package, Some("_/qwen3"));
         let plan_q3: LlmResolvedPlan =
-            serde_json::from_value(hints_q3.resolved_slot_configs[LLM_PLAN_SLOT].clone())
-                .unwrap();
+            serde_json::from_value(hints_q3.resolved_slot_configs[LLM_PLAN_SLOT].clone()).unwrap();
         assert_eq!(plan_q3.reasoning_effort.as_deref(), Some("low"));
         assert_eq!(plan_q3.draft_policy, DraftPolicy::Force(3));
 
         // Caption & write target single-text output for qwen3 and batch/single for qwen3.5.
         let cap_35 = pkg
-            .prepare_invocation("caption", json!({ "prompt": "Describe this." }), &meta_35, None)
+            .prepare_invocation(
+                "caption",
+                json!({ "prompt": "Describe this." }),
+                &meta_35,
+                None,
+            )
             .expect("qwen3.5 caption prepares");
-        assert_eq!(cap_35.output_meta.text_output_field.as_deref(), Some("texts"));
+        assert_eq!(
+            cap_35.output_meta.text_output_field.as_deref(),
+            Some("texts")
+        );
         let write_35 = pkg
-            .prepare_invocation("write", json!({ "prompt": "Draft a haiku." }), &meta_35, None)
+            .prepare_invocation(
+                "write",
+                json!({ "prompt": "Draft a haiku." }),
+                &meta_35,
+                None,
+            )
             .expect("qwen3.5 write prepares");
-        assert_eq!(write_35.output_meta.text_output_field.as_deref(), Some("text"));
+        assert_eq!(
+            write_35.output_meta.text_output_field.as_deref(),
+            Some("text")
+        );
 
         // Retired `instructions` field is refused loudly.
         let retired_err = pkg
@@ -2136,309 +1600,70 @@ mod tests {
         assert_eq!(s3.items[1]["finish_reason"], json!("cancelled"));
     }
 
-    #[derive(Debug, PartialEq, Eq)]
-    enum TestPart<'a> {
-        Text(&'a str),
-        Media(&'a str),
-    }
-
-    fn resolved_parts<'a>(
-        hints: &'a EntrypointPrepareHints,
-        plan: &'a LlmResolvedPlan,
-    ) -> Vec<TestPart<'a>> {
-        let turn = &plan.turns[0];
-        let paths: BTreeMap<&'a str, &'a str> = hints
-            .staged_media
-            .iter()
-            .map(|m| (m.artifact_id.as_str(), m.path.to_str().unwrap()))
-            .chain(
-                hints
-                    .staged_videos
-                    .iter()
-                    .map(|v| (v.artifact_id.as_str(), v.path.to_str().unwrap())),
-            )
-            .collect();
-        interleave_media_parts(
-            turn.text.as_str(),
-            turn.media.as_slice(),
-            TestPart::Text,
-            |item| {
-                let id = match item {
-                    ResolvedMediaItem::Image { artifact_id }
-                    | ResolvedMediaItem::Video { artifact_id, .. } => artifact_id.as_str(),
-                };
-                TestPart::Media(paths.get(id).copied().unwrap_or(id))
-            },
-        )
-    }
-
-    fn test_staged_images() -> StagedInputs {
-        use std::path::PathBuf;
-        use cozy_plugin_spec::ResolvedStagedMedia;
-
-        StagedInputs::new()
-            .with(ResolvedStagedMedia::from_path(
-                "img_a",
-                MediaKind::Image,
-                PathBuf::from("a.png"),
-            ))
-            .with(ResolvedStagedMedia::from_path(
-                "img_b",
-                MediaKind::Image,
-                PathBuf::from("b.png"),
-            ))
-            .with(ResolvedStagedMedia::from_path(
-                "img_c",
-                MediaKind::Image,
-                PathBuf::from("c.png"),
-            ))
-    }
-
+    /// Each file goes where the prompt first mentions it, whatever the order of `references` (#5467).
     #[test]
-    fn write_aligns_reversed_and_forward_image_mentions_one_to_one() {
+    fn write_puts_each_file_where_the_prompt_mentions_it() {
+        use cozy_plugin_spec::ResolvedStagedMedia;
         let pkg = package();
-        let staged = test_staged_images();
-        let refs = json!([
-            { "name": "a", "file": "img_a" },
-            { "name": "b", "file": "img_b" },
-        ]);
-
-        // Reversed mention order: "Compare <b> with <a>" with [a, b] must attach [b, a].
-        for app in ["qwen3_5:app", "qwen3:app"] {
+        let staged = ["a", "b", "c"]
+            .iter()
+            .fold(StagedInputs::new(), |staged, name| {
+                let path = std::path::PathBuf::from(format!("{name}.png"));
+                staged.with(ResolvedStagedMedia::from_path(
+                    *name,
+                    MediaKind::Image,
+                    path,
+                ))
+            });
+        let read = |app: &str, entrypoint: &str, text: &str, names: &[&str]| -> Vec<String> {
+            let references: Vec<Value> = names
+                .iter()
+                .map(|n| json!({ "name": n, "file": n }))
+                .collect();
             let meta = PrepareMeta {
                 application: app.into(),
                 ..Default::default()
             };
+            let input = json!({ "prompt": { "text": text, "references": references } });
             let hints = pkg
-                .prepare_invocation(
-                    "write",
-                    json!({ "prompt": { "text": "Compare <b> with <a>", "references": refs } }),
-                    &meta,
-                    Some(&staged),
-                )
-                .expect("reversed write prepare succeeds");
-            assert_eq!(hints.staged_media.len(), 2);
+                .prepare_invocation(entrypoint, input, &meta, Some(&staged))
+                .unwrap();
             let plan: LlmResolvedPlan =
                 serde_json::from_value(hints.resolved_slot_configs[LLM_PLAN_SLOT].clone()).unwrap();
-            assert_eq!(plan.turns[0].text, "Compare <__media__> with <__media__>");
+            let part = |part: &PlanPart| match part {
+                PlanPart::Text { text } => text.clone(),
+                PlanPart::Image { artifact_id } | PlanPart::Video { artifact_id, .. } => {
+                    let file = hints
+                        .staged_media
+                        .iter()
+                        .find(|m| m.artifact_id == *artifact_id);
+                    file.unwrap().path.display().to_string()
+                }
+            };
+            plan.conversations[0][0].parts.iter().map(part).collect()
+        };
+        for app in ["qwen3_5:app", "qwen3:app"] {
+            let compare = |text: &str, names: &[&str]| read(app, "write", text, names);
             assert_eq!(
-                resolved_parts(&hints, &plan),
-                vec![
-                    TestPart::Text("Compare "),
-                    TestPart::Media("b.png"),
-                    TestPart::Text(" with "),
-                    TestPart::Media("a.png"),
-                ],
-                "app={app}: reversed mentions must attach [b, a] matching marker order 1:1"
+                compare("Compare <b> with <a>", &["a", "b"]),
+                ["Compare ", "b.png", " with ", "a.png"]
+            );
+            assert_eq!(
+                compare("Compare <a> with <b>", &["a", "b"]),
+                ["Compare ", "a.png", " with ", "b.png"]
+            );
+            assert_eq!(
+                compare("Compare <b> with <a> and <b> again", &["a", "b"]),
+                ["Compare ", "b.png", " with ", "a.png", " and <b> again"]
+            );
+            assert_eq!(
+                compare("Compare <b> with <a>", &["a", "b", "c"]),
+                ["c.png", "Compare ", "b.png", " with ", "a.png"]
             );
         }
-
-        // Forward mention order: "Compare <a> with <b>" with [a, b] attaches [a, b].
-        let meta_35 = PrepareMeta {
-            application: "qwen3_5:app".into(),
-            ..Default::default()
-        };
-        let fwd_hints = pkg
-            .prepare_invocation(
-                "write",
-                json!({ "prompt": { "text": "Compare <a> with <b>", "references": refs } }),
-                &meta_35,
-                Some(&staged),
-            )
-            .expect("forward write prepare succeeds");
-        let fwd_plan: LlmResolvedPlan =
-            serde_json::from_value(fwd_hints.resolved_slot_configs[LLM_PLAN_SLOT].clone()).unwrap();
-        assert_eq!(fwd_plan.turns[0].text, "Compare <__media__> with <__media__>");
-        assert_eq!(
-            resolved_parts(&fwd_hints, &fwd_plan),
-            vec![
-                TestPart::Text("Compare "),
-                TestPart::Media("a.png"),
-                TestPart::Text(" with "),
-                TestPart::Media("b.png"),
-            ]
-        );
+        let words = read("qwen3:app", "caption", "", &["a", "b"]);
+        assert_eq!(words, ["a.png", "b.png", DEFAULT_CAPTION_PROMPT]);
     }
-
-    #[test]
-    fn write_handles_repeated_and_unmentioned_references_without_duplicating_or_dropping() {
-        let pkg = package();
-        let staged = test_staged_images();
-        let meta_35 = PrepareMeta {
-            application: "qwen3_5:app".into(),
-            ..Default::default()
-        };
-
-        // Repeated mention attaches <b> once at its first appearance and keeps the later mention
-        // literal so no image is duplicated or dropped.
-        let rep_hints = pkg
-            .prepare_invocation(
-                "write",
-                json!({
-                    "prompt": {
-                        "text": "Compare <b> with <a> and <b> again",
-                        "references": [
-                            { "name": "a", "file": "img_a" },
-                            { "name": "b", "file": "img_b" },
-                        ]
-                    }
-                }),
-                &meta_35,
-                Some(&staged),
-            )
-            .expect("repeated mention prepare succeeds");
-        assert_eq!(rep_hints.staged_media.len(), 2);
-        let rep_plan: LlmResolvedPlan =
-            serde_json::from_value(rep_hints.resolved_slot_configs[LLM_PLAN_SLOT].clone()).unwrap();
-        assert_eq!(
-            rep_plan.turns[0].text,
-            "Compare <__media__> with <__media__> and <b> again"
-        );
-        assert_eq!(rep_plan.turns[0].media.len(), 2);
-        assert_eq!(
-            resolved_parts(&rep_hints, &rep_plan),
-            vec![
-                TestPart::Text("Compare "),
-                TestPart::Media("b.png"),
-                TestPart::Text(" with "),
-                TestPart::Media("a.png"),
-                TestPart::Text(" and <b> again"),
-            ]
-        );
-
-        // Trailing unmentioned reference `c` is prepended with its own marker in reference order,
-        // keeping 1:1 alignment with reversed inline mentions `[b, a]`.
-        let mix_hints = pkg
-            .prepare_invocation(
-                "write",
-                json!({
-                    "prompt": {
-                        "text": "Compare <b> with <a>",
-                        "references": [
-                            { "name": "a", "file": "img_a" },
-                            { "name": "b", "file": "img_b" },
-                            { "name": "c", "file": "img_c" },
-                        ]
-                    }
-                }),
-                &meta_35,
-                Some(&staged),
-            )
-            .expect("mixed unmentioned + reversed mentions prepare succeeds");
-        assert_eq!(mix_hints.staged_media.len(), 3);
-        let mix_plan: LlmResolvedPlan =
-            serde_json::from_value(mix_hints.resolved_slot_configs[LLM_PLAN_SLOT].clone()).unwrap();
-        assert_eq!(
-            mix_plan.turns[0].text,
-            "<__media__>\nCompare <__media__> with <__media__>"
-        );
-        assert_eq!(
-            resolved_parts(&mix_hints, &mix_plan),
-            vec![
-                TestPart::Media("c.png"),
-                TestPart::Text("\nCompare "),
-                TestPart::Media("b.png"),
-                TestPart::Text(" with "),
-                TestPart::Media("a.png"),
-            ]
-        );
-
-        // All unmentioned references keep reference order and fall back to DEFAULT_CAPTION_PROMPT
-        // when prompt text is empty (e.g. `qwen3/caption`).
-        let meta_3 = PrepareMeta {
-            application: "qwen3:app".into(),
-            ..Default::default()
-        };
-        let cap_hints = pkg
-            .prepare_invocation(
-                "caption",
-                json!({
-                    "prompt": {
-                        "text": "",
-                        "references": [
-                            { "name": "a", "file": "img_a" },
-                            { "name": "b", "file": "img_b" },
-                        ]
-                    }
-                }),
-                &meta_3,
-                Some(&staged),
-            )
-            .expect("empty-text qwen3/caption prepare succeeds");
-        let cap_plan: LlmResolvedPlan =
-            serde_json::from_value(cap_hints.resolved_slot_configs[LLM_PLAN_SLOT].clone()).unwrap();
-        let expected_tail = format!("\n{DEFAULT_CAPTION_PROMPT}");
-        assert_eq!(
-            resolved_parts(&cap_hints, &cap_plan),
-            vec![
-                TestPart::Media("a.png"),
-                TestPart::Text("\n"),
-                TestPart::Media("b.png"),
-                TestPart::Text(expected_tail.as_str()),
-            ]
-        );
-    }
-
-    #[test]
-    fn media_marker_interleaving_and_literal_marker_guard() {
-        let pkg = package();
-        let meta_35 = PrepareMeta {
-            application: "qwen3_5:app".into(),
-            ..Default::default()
-        };
-        let err = pkg
-            .prepare_invocation(
-                "write",
-                json!({
-                    "prompt": {
-                        "text": "What is <__media__> in <a>?",
-                        "references": [{ "name": "a", "file": "img_a" }]
-                    }
-                }),
-                &meta_35,
-                None,
-            )
-            .unwrap_err();
-        assert!(
-            err.to_string().contains(MEDIA_MARKER),
-            "expected literal marker refusal with named refs, got: {err}"
-        );
-
-        // Direct `ask`/`caption` interleaving never drops trailing media or trailing text on count
-        // mismatch.
-        let two = ["a", "b"];
-        assert_eq!(
-            interleave_media_parts(
-                "Look at <__media__> now",
-                two.as_slice(),
-                TestPart::Text,
-                |m| TestPart::Media(*m),
-            ),
-            vec![
-                TestPart::Text("Look at "),
-                TestPart::Media("a"),
-                TestPart::Text(" now"),
-                TestPart::Media("b"),
-            ]
-        );
-        let one = ["a"];
-        assert_eq!(
-            interleave_media_parts(
-                "Compare <__media__> and <__media__> tail",
-                one.as_slice(),
-                TestPart::Text,
-                |m| TestPart::Media(*m),
-            ),
-            vec![
-                TestPart::Text("Compare "),
-                TestPart::Media("a"),
-                TestPart::Text(" and "),
-                TestPart::Text(MEDIA_MARKER),
-                TestPart::Text(" tail"),
-            ]
-        );
-    }
-
     #[test]
     fn draft_policy_defaults_to_auto_and_passes_strict_wire_schema_across_entrypoints() {
         let pkg = package();
@@ -2469,7 +1694,9 @@ mod tests {
         ] {
             let hints = pkg
                 .prepare_invocation(ep, json!({ "prompt": "Hello" }), meta, None)
-                .unwrap_or_else(|e| panic!("default prepare failed for {}/{ep}: {e}", meta.application));
+                .unwrap_or_else(|e| {
+                    panic!("default prepare failed for {}/{ep}: {e}", meta.application)
+                });
             let plan: LlmResolvedPlan =
                 serde_json::from_value(hints.resolved_slot_configs[LLM_PLAN_SLOT].clone()).unwrap();
             assert_eq!(
@@ -2527,201 +1754,110 @@ mod tests {
     }
 
     #[test]
-    fn official_upsamplers_format_system_task_prompts_and_interleave_media_cleanly() {
+    fn official_prompt_writers_read_their_own_wording_and_each_picture_in_place() {
         use strassen_model::native_llm::H3_IMAGE_PE_XHIGH_PREAMBLE;
 
-        let pkg = package();
-        let meta_35 = PrepareMeta {
+        let meta = PrepareMeta {
             application: "qwen3_5:app".into(),
             ..Default::default()
         };
-        let staged = test_staged_images();
+        let plan = |input: Value| -> LlmResolvedPlan {
+            let hints = package()
+                .prepare_invocation("ask", input, &meta, None)
+                .expect("the prompt writer's request is a valid `ask`");
+            serde_json::from_value(hints.resolved_slot_configs[LLM_PLAN_SLOT].clone()).unwrap()
+        };
+        let picture = |n: usize| format!("sha256:{}", format!("{n:x}").repeat(64));
+        // As `opened` leaves it: the system turn, then the question with [0], [1] for its pictures.
+        let read = |plan: &LlmResolvedPlan, default: Option<&str>, pe: Option<&H3ImagePeAssets>| {
+            let (system, asked) =
+                opened(&plan.system, default, pe, &plan.conversations[0], |file| {
+                    Ok(match file {
+                        PlanPart::Image { artifact_id } if artifact_id.ends_with(".0") => {
+                            (1024, 576)
+                        }
+                        _ => (800, 800),
+                    })
+                })
+                .unwrap();
+            let words: String = asked[0]
+                .parts
+                .iter()
+                .map(|part| match part {
+                    PlanPart::Text { text } => text.clone(),
+                    PlanPart::Image { artifact_id } | PlanPart::Video { artifact_id, .. } => {
+                        format!("[{}]", artifact_id.rsplit('.').next().unwrap())
+                    }
+                })
+                .collect();
+            (system.into_owned(), words)
+        };
 
-        // 1. MiniMax-H3-Image PE: T2I & Edit format verbatim checkpoint assets when system is empty.
+        // MiniMax-H3-Image: the checkpoint's own prompts around the draft, or around the edit.
         let h3_pe = H3ImagePeAssets {
             t2i_system: "MiniMax T2I system.".into(),
             t2i_task: "Schema {{\"expanded_caption\": \"...\"}}\nDraft: {}".into(),
             edit_task: "MiniMax Edit task.\n".into(),
         };
-        let h3_t2i_hints = pkg
-            .prepare_invocation(
-                "ask",
-                json!({
-                    "prompt": "a red barn in winter",
-                    "thinking": true,
-                    "max_tokens": 4096,
-                    "temperature": 1.0,
-                    "top_p": 0.95,
-                    "top_k": 20,
-                    "presence_penalty": 0.0,
-                    "stop": ["<|im_end|>", "<|endoftext|>"]
-                }),
-                &meta_35,
-                None,
-            )
-            .expect("MiniMax-H3-Image PE T2I payload must pass strict AskInput validation");
-        let h3_t2i_plan: LlmResolvedPlan =
-            serde_json::from_value(h3_t2i_hints.resolved_slot_configs[LLM_PLAN_SLOT].clone())
-                .unwrap();
-        let (t2i_sys, t2i_usr) = resolve_turn_system_and_text(
-            &h3_t2i_plan.system,
-            None,
-            Some(&h3_pe),
-            &h3_t2i_plan.turns[0],
-            &[],
+        let barn = plan(
+            json!({"prompt": "a red barn in winter", "thinking": true, "max_tokens": 4096, "temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 0.0, "stop": ["<|im_end|>", "<|endoftext|>"]}),
         );
-        assert!(t2i_sys.contains(H3_IMAGE_PE_XHIGH_PREAMBLE));
-        assert!(t2i_sys.contains("MiniMax T2I system."));
+        let (system, words) = read(&barn, None, Some(&h3_pe));
+        assert!(
+            system.contains(H3_IMAGE_PE_XHIGH_PREAMBLE) && system.contains("MiniMax T2I system.")
+        );
         assert_eq!(
-            t2i_usr,
+            words,
             "Schema {\"expanded_caption\": \"...\"}\nDraft: a red barn in winter"
         );
-
-        let h3_edit_hints = pkg
-            .prepare_invocation(
-                "ask",
-                json!({
-                    "prompt": "User Aspect Ratio Selection: 16:9\n\nchange sky to sunset",
-                    "images": ["img_a", "img_b"],
-                    "thinking": true,
-                    "max_tokens": 4096,
-                    "temperature": 1.0,
-                    "top_p": 0.95,
-                    "top_k": 20,
-                    "presence_penalty": 0.0,
-                    "stop": ["<|im_end|>", "<|endoftext|>"]
-                }),
-                &meta_35,
-                Some(&staged),
-            )
-            .expect("MiniMax-H3-Image PE Edit payload must pass strict AskInput validation");
-        let h3_edit_plan: LlmResolvedPlan =
-            serde_json::from_value(h3_edit_hints.resolved_slot_configs[LLM_PLAN_SLOT].clone())
-                .unwrap();
-        let (edit_sys, edit_usr) = resolve_turn_system_and_text(
-            &h3_edit_plan.system,
-            None,
-            Some(&h3_pe),
-            &h3_edit_plan.turns[0],
-            &[(1024, 576), (800, 800)],
+        let sky = plan(
+            json!({"prompt": "User Aspect Ratio Selection: 16:9\n\nchange sky to sunset", "images": [picture(1), picture(2)], "thinking": true}),
         );
-        assert!(edit_sys.contains(H3_IMAGE_PE_XHIGH_PREAMBLE));
-        assert!(edit_usr.contains("- <Picture 1> [aspect_ratio 16:9]<__media__>"));
-        assert!(edit_usr.contains("- <Picture 2> [aspect_ratio 1:1]<__media__>"));
-        let media_pair = ["a.png", "b.png"];
-        let edit_parts = interleave_media_parts(
-            &edit_usr,
-            media_pair.as_slice(),
-            TestPart::Text,
-            |m| TestPart::Media(*m),
+        let (system, words) = read(&sky, None, Some(&h3_pe));
+        assert!(system.contains(H3_IMAGE_PE_XHIGH_PREAMBLE));
+        assert!(
+            words.contains("- <Picture 1> [aspect_ratio 16:9][0]"),
+            "{words}"
+        );
+        assert!(
+            words.contains("- <Picture 2> [aspect_ratio 1:1][1]"),
+            "{words}"
+        );
+
+        // Qwen-Image 2.1: the checkpoint's `system_prompt.txt`, unless the request brings one.
+        let own = Some("Verbatim system_prompt.txt");
+        assert_eq!(
+            read(&barn, own, None),
+            (
+                "Verbatim system_prompt.txt".into(),
+                "a red barn in winter".into()
+            )
+        );
+        let klein = plan(
+            json!({"system": "You upsample prompts.", "prompt": "TARGET CANVAS: 16:9\na sunlit conservatory", "thinking": false}),
         );
         assert_eq!(
-            edit_parts.iter().filter(|p| matches!(p, TestPart::Media(_))).count(),
-            2
-        );
-
-        // Explicit system prompt overrides H3ImagePeAssets cleanly.
-        let (override_sys, override_usr) = resolve_turn_system_and_text(
-            "Explicit system override.",
-            Some("Default sys"),
-            Some(&h3_pe),
-            &h3_t2i_plan.turns[0],
-            &[],
-        );
-        assert_eq!(override_sys, "Explicit system override.");
-        assert_eq!(override_usr, "a red barn in winter");
-
-        // 2. Qwen-Image 2.1 enhancer: empty caller system falls back to checkpoint `system_prompt.txt`.
-        let qwen21_hints = pkg
-            .prepare_invocation(
-                "ask",
-                json!({
-                    "prompt": "a red barn in winter",
-                    "thinking": true,
-                    "max_tokens": 16256,
-                    "temperature": 1.0,
-                    "top_p": 0.95,
-                    "top_k": 20,
-                    "presence_penalty": 1.5
-                }),
-                &meta_35,
-                None,
+            read(&klein, own, Some(&h3_pe)),
+            (
+                "You upsample prompts.".into(),
+                "TARGET CANVAS: 16:9\na sunlit conservatory".into()
             )
-            .expect("Qwen-Image 2.1 enhancer payload passes strict AskInput validation");
-        let qwen21_plan: LlmResolvedPlan =
-            serde_json::from_value(qwen21_hints.resolved_slot_configs[LLM_PLAN_SLOT].clone())
-                .unwrap();
-        let (q21_sys, q21_usr) = resolve_turn_system_and_text(
-            &qwen21_plan.system,
-            Some("Verbatim Qwen-Image 2.1 system_prompt.txt"),
-            None,
-            &qwen21_plan.turns[0],
-            &[],
         );
-        assert_eq!(q21_sys, "Verbatim Qwen-Image 2.1 system_prompt.txt");
-        assert_eq!(q21_usr, "a red barn in winter");
 
-        // 3. P-H3-Image upsampler: empty system with inline `<Picture N>: <__media__>` markers.
-        let ph3_hints = pkg
-            .prepare_invocation(
-                "ask",
-                json!({
-                    "prompt": "<Picture 1>: <__media__><Picture 2>: <__media__>Edit Image 1: swap mug",
-                    "images": ["img_a", "img_b"],
-                    "thinking": true,
-                    "max_tokens": 1536,
-                    "temperature": 0.0,
-                    "top_p": 1.0
-                }),
-                &meta_35,
-                Some(&staged),
-            )
-            .expect("P-H3-Image upsampler payload passes strict AskInput validation");
-        let ph3_plan: LlmResolvedPlan =
-            serde_json::from_value(ph3_hints.resolved_slot_configs[LLM_PLAN_SLOT].clone()).unwrap();
-        let (ph3_sys, ph3_usr) =
-            resolve_turn_system_and_text(&ph3_plan.system, None, None, &ph3_plan.turns[0], &[(512, 512), (512, 512)]);
-        assert!(ph3_sys.is_empty());
+        // P-H3-Image: each picture after its label. A marker with no picture is only words.
+        let mug = "<Picture 1>: <__media__><Picture 2>: <__media__>Edit Image 1: swap mug";
+        let swap = plan(json!({"prompt": mug, "images": [picture(1), picture(2)]}));
         assert_eq!(
-            interleave_media_parts(&ph3_usr, media_pair.as_slice(), TestPart::Text, |m| TestPart::Media(*m)),
-            vec![
-                TestPart::Text("<Picture 1>: "),
-                TestPart::Media("a.png"),
-                TestPart::Text("<Picture 2>: "),
-                TestPart::Media("b.png"),
-                TestPart::Text("Edit Image 1: swap mug"),
-            ]
+            read(&swap, None, None).1,
+            "<Picture 1>: [0]<Picture 2>: [1]Edit Image 1: swap mug"
         );
-
-        // 4. FLUX.3 Klein upsampler: explicit static system prompt + thinking=false.
-        let flux3_hints = pkg
-            .prepare_invocation(
-                "ask",
-                json!({
-                    "system": "You are the prompt upsampler of a text-to-image model.",
-                    "prompt": "TARGET CANVAS: 16:9\na sunlit conservatory",
-                    "thinking": false,
-                    "max_tokens": 3584,
-                    "temperature": 0.0,
-                    "top_p": 0.95,
-                    "presence_penalty": 1.5
-                }),
-                &meta_35,
-                None,
-            )
-            .expect("FLUX.3 Klein upsampler payload passes strict AskInput validation");
-        let flux3_plan: LlmResolvedPlan =
-            serde_json::from_value(flux3_hints.resolved_slot_configs[LLM_PLAN_SLOT].clone())
-                .unwrap();
-        let (f3_sys, f3_usr) = resolve_turn_system_and_text(
-            &flux3_plan.system,
-            Some("Ignored default"),
-            None,
-            &flux3_plan.turns[0],
-            &[],
+        let one = plan(json!({"prompt": mug, "images": [picture(1)]}));
+        assert_eq!(
+            read(&one, None, None).1,
+            "<Picture 1>: [0]<Picture 2>: <__media__>Edit Image 1: swap mug"
         );
-        assert_eq!(f3_sys, "You are the prompt upsampler of a text-to-image model.");
-        assert_eq!(f3_usr, "TARGET CANVAS: 16:9\na sunlit conservatory");
-        assert!(!flux3_plan.thinking);
+        let said =
+            plan(json!({"messages": [{"role": "user", "text": mug, "images": [picture(1)]}]}));
+        assert_eq!(read(&said, None, None).1, format!("[0]{mug}"));
     }
 }

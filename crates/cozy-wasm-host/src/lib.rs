@@ -183,10 +183,6 @@ impl HostError {
         Self::new("internal_error", message, false)
     }
 
-    pub fn unavailable(message: impl Into<String>) -> Self {
-        Self::new("unavailable", message, true)
-    }
-
     pub fn cancelled() -> Self {
         Self::new("cancelled", "execution cancelled", false)
     }

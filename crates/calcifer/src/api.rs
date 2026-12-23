@@ -28,7 +28,7 @@ use axum::{
     routing::{delete, get, post, put},
 };
 use api::{
-    calcifer::{CalciferActivity, CalciferStatus, Down, Event, PROCESS_HEADER, Run, RunList, Status},
+    calcifer::{CalciferActivity, CalciferStatus, Down, Event, Heard, News, PROCESS_HEADER, Run, RunList, Status},
     error::{Envelope, Error, Kind, STOPPING},
     ids::RunId,
 };
@@ -1038,7 +1038,7 @@ pub(crate) async fn events(
         id: row.id,
         pending,
         last: starting_after,
-        emitted_text_bytes: HashMap::new(),
+        heard: Heard::default(),
         ended: row.state == RunState::Settled,
         tail,
         stop: api.stop.subscribe(),
@@ -1046,12 +1046,6 @@ pub(crate) async fn events(
     };
     let stream = futures_util::stream::unfold(follow, Follow::next);
     Ok(Sse::new(stream.boxed()).keep_alive(KeepAlive::default()))
-}
-
-enum TextDeltaAction {
-    Discard,
-    Advance { skip: usize },
-    Gap,
 }
 
 /// One SSE subscriber's place in its run's stream.
@@ -1068,9 +1062,8 @@ struct Follow {
     pending: VecDeque<Event>,
     /// The highest sequence number sent; a durable event at or below it is already known.
     last: u64,
-    /// Committed UTF-8 byte length already emitted for each streamed text output, keyed by
-    /// `(output_index, part_index, item_id)`.
-    emitted_text_bytes: HashMap<(u32, u32, String), usize>,
+    /// The words it was sent.
+    heard: Heard,
     /// The run has ended (its terminal event was sent, or it had ended when the stream opened).
     ended: bool,
     tail: broadcast::Receiver<(RunId, Event)>,
@@ -1080,95 +1073,6 @@ struct Follow {
 
 impl Follow {
     fn store(&self)->crate::store::Result<crate::store::RunStore<'_>> {match &self.owner {Some(owner)=>owner.store().map(crate::store::RunStore::Project),None=>Ok(crate::store::RunStore::Maintenance(self.calcifer.maintenance_store()))}}
-
-    /// Deduplicates and trims streamed `output_text.delta` frames by
-    /// `(output_index, part_index, item_id, byte_offset)` so snapshot/broadcast handoff and lag
-    /// catch-up emit exact contiguous UTF-8 byte offsets with zero duplicated bytes.
-    fn prepare_text_delta(&mut self, event: Event) -> Option<Event> {
-        let Event::OutputTextDelta {
-            output_index,
-            item_id,
-            mut delta,
-            part_index,
-            sequence,
-            mut byte_offset,
-        } = event
-        else {
-            return Some(event);
-        };
-        if delta.is_empty() {
-            return None;
-        }
-        let key = (output_index, part_index.unwrap_or(0), item_id.clone());
-        let said = self.emitted_text_bytes.get(&key).copied().unwrap_or(0);
-        let action = match crate::responses::slice_unemitted_delta(said, &delta, byte_offset) {
-            crate::responses::DeltaSlice::Discard => TextDeltaAction::Discard,
-            crate::responses::DeltaSlice::Advance(slice) => TextDeltaAction::Advance {
-                skip: delta.len() - slice.len(),
-            },
-            crate::responses::DeltaSlice::Gap => TextDeltaAction::Gap,
-        };
-        match action {
-            TextDeltaAction::Discard => None,
-            TextDeltaAction::Advance { skip } => {
-                if skip > 0 {
-                    delta.drain(..skip);
-                    byte_offset = Some(said as u64);
-                }
-                if delta.is_empty() {
-                    return None;
-                }
-                self.emitted_text_bytes
-                    .insert(key, said.saturating_add(delta.len()));
-                Some(Event::OutputTextDelta {
-                    output_index,
-                    item_id,
-                    delta,
-                    part_index,
-                    sequence,
-                    byte_offset,
-                })
-            }
-            TextDeltaAction::Gap => {
-                if let Some(snap) = self.calcifer.live_text_for(&self.id, &item_id, output_index)
-                    && snap.len() > said
-                    && snap.is_char_boundary(said)
-                {
-                    let bridge = Event::OutputTextDelta {
-                        output_index,
-                        item_id: item_id.clone(),
-                        delta: snap[said..].to_owned(),
-                        part_index,
-                        sequence: Some(0),
-                        byte_offset: Some(said as u64),
-                    };
-                    self.emitted_text_bytes.insert(key, snap.len());
-                    self.pending.push_front(Event::OutputTextDelta {
-                        output_index,
-                        item_id,
-                        delta,
-                        part_index,
-                        sequence,
-                        byte_offset,
-                    });
-                    return Some(bridge);
-                }
-                let end = byte_offset
-                    .and_then(|off| usize::try_from(off).ok())
-                    .map_or(said, |off| off.saturating_add(delta.len()))
-                    .max(said);
-                self.emitted_text_bytes.insert(key, end);
-                Some(Event::OutputTextDelta {
-                    output_index,
-                    item_id,
-                    delta,
-                    part_index,
-                    sequence,
-                    byte_offset,
-                })
-            }
-        }
-    }
 
     /// Recovers missed durable events and live streamed text after `RecvError::Lagged` without
     /// losing or duplicating `output_text.delta` bytes.
@@ -1194,16 +1098,17 @@ impl Follow {
                 let live_text = self.calcifer.live_text(&self.id);
                 if !live_text.is_empty() {
                     self.pending.extend(live_text);
-                } else if !self.emitted_text_bytes.is_empty()
-                    && let Some(Event::Completed { run, .. }) = tail_events.first()
-                {
+                } else if let Some(Event::Completed { run, .. }) = tail_events.first() {
                     for (item_id, text) in crate::responses::answers(run.result.as_ref()) {
                         let output_index = item_id
                             .split_once('/')
                             .and_then(|(_, n)| n.parse::<u32>().ok())
                             .map_or(0, |n| n.saturating_sub(1));
-                        if self.emitted_text_bytes.contains_key(&(output_index, 0, item_id.clone())) {
+                        // One that isn't what it heard is the terminal event's to say.
+                        let heard = self.heard.words(&item_id);
+                        if !heard.is_empty() && text.starts_with(heard) {
                             self.pending.push_back(Event::OutputTextDelta {
+                                attempt: self.heard.attempt(),
                                 output_index,
                                 item_id,
                                 delta: text,
@@ -1223,10 +1128,19 @@ impl Follow {
     async fn next_event(&mut self) -> Option<(Option<u64>, Event)> {
         loop {
             if self.vault_token.as_ref().is_some_and(|token| !token.load(std::sync::atomic::Ordering::Acquire)) { return None; }
-            if let Some(event) = self.pending.pop_front() {
-                let Some(mut event) = self.prepare_text_delta(event) else {
-                    continue;
-                };
+            if let Some(mut event) = self.pending.pop_front() {
+                match self.heard.hear(&mut event) {
+                    News::On | News::Over => {}
+                    News::Known => continue,
+                    // Every word so far, this event's too, is said from its start. None are held of a run that ended, whose result
+                    // says them.
+                    News::Missed => {
+                        for event in self.calcifer.live_text(&self.id).into_iter().rev() {
+                            self.pending.push_front(event);
+                        }
+                        continue;
+                    }
+                }
                 if let (Some((id, name)), Event::Created { run, .. } | Event::Queued { run, .. } | Event::InProgress { run, .. }
                     | Event::Completed { run, .. } | Event::Failed { run, .. } | Event::Canceled { run, .. }) = (&self.named, &mut event)
                 {
@@ -1376,26 +1290,36 @@ mod no_store_tests {
 }
 
 #[cfg(test)]
-mod follow_tests {
+pub(crate) mod follow_tests {
     use super::*;
     use ::api::{
         calcifer::{Kind as RunKind, MachineKind, MachineState},
         machine as v1,
     };
-    use crate::store::{MachineRow, NewRun, Task, Trust};
+    use crate::{
+        compute_machine::tests::FakeMachine,
+        link::Link,
+        store::{MachineRow, NewRun, Task, Trust},
+    };
 
-    fn delta_ev(delta: &str, part_index: u32, sequence: u64, byte_offset: u64) -> Event {
+    fn delta_ev(delta: &str, sequence: u64, byte_offset: u64) -> Event {
         Event::OutputTextDelta {
+            attempt: 1,
             output_index: 0,
             item_id: "text".into(),
             delta: delta.into(),
-            part_index: Some(part_index),
+            part_index: Some(0),
             sequence: Some(sequence),
             byte_offset: Some(byte_offset),
         }
     }
 
-    fn accept_test_run(calcifer: &Calcifer, dir: &std::path::Path, byte: u8, key: &str) -> RunId {
+    pub(crate) fn accept_test_run(
+        calcifer: &Calcifer,
+        dir: &std::path::Path,
+        byte: u8,
+        key: &str,
+    ) -> RunId {
         let store = calcifer.maintenance_store();
         store.put_machine(&MachineRow {
             name: "pod-test".into(), kind: MachineKind::Rental, trust: Trust::Own,
@@ -1409,12 +1333,84 @@ mod follow_tests {
             out_dir: dir.join(key), warnings: vec![], inputs: vec![], wants: None, agreed: None,
             stays: vec![], batch: String::new(), job: None, task: Task::None,
         }).unwrap();
+        take(calcifer, &id);
+        id
+    }
+
+    /// `pod-test` takes run `id`.
+    fn take(calcifer: &Calcifer, id: &RunId) {
+        let store = calcifer.maintenance_store();
         assert!(store.place(id.as_str(), "pod-test").unwrap());
         assert!(store.mark_sent(id.as_str(), "pod-test").unwrap());
-        store.accept(id.as_str(), "pod-test", &v1::RunState {
-            id: id.to_string(), number: u64::from(byte), state: "running".into(), ..Default::default()
-        }).unwrap();
-        id
+        store
+            .accept(
+                id.as_str(),
+                "pod-test",
+                &v1::RunState {
+                    id: id.to_string(),
+                    number: 1,
+                    state: "running".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+
+    /// Run `id`'s machine says `said` (thinking or not, and words) before it is lost, or before it ends with `result`.
+    pub(crate) async fn attempt(
+        calcifer: &Calcifer,
+        id: &RunId,
+        said: &[(bool, &str)],
+        result: Option<serde_json::Value>,
+    ) {
+        let store = calcifer.maintenance_store();
+        let mut events = vec![v1::Event::State(v1::RunState {
+            id: id.to_string(),
+            state: "running".into(),
+            ..Default::default()
+        })];
+        events.extend(said.iter().map(|(thinking, words)| {
+            let delta = v1::OutputTextDelta::new("text", 0, (*words).to_owned(), 0);
+            if *thinking {
+                v1::Event::ReasoningTextDelta(delta.reasoning())
+            } else {
+                v1::Event::OutputTextDelta(delta)
+            }
+        }));
+        events.extend(result.as_ref().map(|result| {
+            v1::Event::Outcome(v1::Outcome {
+                status: "succeeded".into(),
+                result: Some(v1::Json::parse(&result.to_string()).unwrap()),
+                ..Default::default()
+            })
+        }));
+        let events = futures_util::stream::iter((1u64..).zip(events).map(|(sequence, event)| {
+            Ok(v1::RunEvent {
+                sequence,
+                at_ms: 1,
+                event,
+            })
+        }));
+        let row = store.run(id.as_str()).unwrap().unwrap();
+        let link = Link::from_machine(Arc::new(FakeMachine::new("pod-test")));
+        let followed = calcifer
+            .follow(
+                &row,
+                "pod-test",
+                events,
+                &link,
+                &tokio::sync::Notify::new(),
+                false,
+                "running".into(),
+            )
+            .await;
+        if let Err(stop) = followed {
+            panic!("{stop:?}");
+        }
+        if result.is_none() {
+            store.requeue_machine("pod-test", "it was lost").unwrap();
+            take(calcifer, id);
+        }
     }
 
     fn make_follow(
@@ -1426,7 +1422,7 @@ mod follow_tests {
         let (stop_tx, stop_rx) = watch::channel(false);
         let follow = Follow {
             owner: None, named: None, inert: false, vault_token: None, vault_revoked: None,
-            _following: None, id, pending, last: 0, emitted_text_bytes: HashMap::new(),
+            _following: None, id, pending, last: 0, heard: Heard::default(),
             ended: false, tail, stop: stop_rx, calcifer,
         };
         (follow, stop_tx)
@@ -1452,14 +1448,14 @@ mod follow_tests {
         // Pre-reconnect committed text: 348 ASCII bytes + 4-byte emoji = 352 bytes.
         let mut text = format!("{}🌍", "a".repeat(348));
         assert_eq!(text.len(), 352);
-        calcifer.push_words_for_test(&id, ("text".into(), 0), &text, 0);
+        calcifer.push_words_for_test(&id, 1, &text);
 
         // Exact `events()` race window: subscribe to broadcast FIRST, commit 3-byte delta "###"
         // into both `live.text` (355 bytes) and `tail` ([off=352, len=3]), then snapshot `live()`.
         let tail = calcifer.subscribe();
         text.push_str("###");
         assert_eq!(text.len(), 355);
-        calcifer.push_words_for_test(&id, ("text".into(), 0), &text, 0);
+        calcifer.push_words_for_test(&id, 1, &text);
 
         let pending = VecDeque::from(calcifer.live(&id));
         let (mut follow, stop_tx) = make_follow(calcifer.clone(), id.clone(), pending, tail);
@@ -1467,7 +1463,7 @@ mod follow_tests {
         // Fresh multi-byte UTF-8 emoji delta right after snapshot boundary (`off=355..359`).
         text.push('🚀');
         assert_eq!(text.len(), 359);
-        calcifer.push_words_for_test(&id, ("text".into(), 0), &text, 0);
+        calcifer.push_words_for_test(&id, 1, &text);
 
         let mut deltas = Vec::new();
         while deltas.len() < 2 {
@@ -1483,24 +1479,115 @@ mod follow_tests {
 
         // Partial emoji overlap (`off=355, "🚀🎉!"` -> trims to `off=359, "🎉!"`),
         // misaligned mid-emoji offset (`off=357`, `skip=7` inside `🎉` -> safely discarded),
-        // independent `part_index=1` stream, and final contiguous tail (`off=364, " ok"`).
-        follow.pending.push_back(delta_ev("🚀🎉!", 0, 90, 355));
-        follow.pending.push_back(delta_ev("🚀🎉!", 0, 91, 357));
-        follow.pending.push_back(delta_ev("part-1", 1, 1, 0));
-        follow.pending.push_back(delta_ev(" ok", 0, 92, 364));
+        // and final contiguous tail (`off=364, " ok"`).
+        follow.pending.push_back(delta_ev("🚀🎉!", 90, 355));
+        follow.pending.push_back(delta_ev("🚀🎉!", 91, 357));
+        follow.pending.push_back(delta_ev(" ok", 92, 364));
 
-        let mut part1_deltas = Vec::new();
         while deltas.len() < 4 {
             let (_, ev) = follow.next_event().await.expect("expected event");
-            if let Event::OutputTextDelta { delta, part_index, byte_offset, .. } = ev {
-                let pair = (byte_offset.expect("byte_offset"), delta);
-                if part_index == Some(1) { part1_deltas.push(pair); } else { deltas.push(pair); }
+            if let Event::OutputTextDelta {
+                delta, byte_offset, ..
+            } = ev
+            {
+                deltas.push((byte_offset.expect("byte_offset"), delta));
             }
         }
         let _ = stop_tx.send(true);
 
         assert_contiguous(&deltas, &format!("{}🌍###🚀🎉! ok", "a".repeat(348)));
-        assert_eq!(part1_deltas, vec![(0, "part-1".to_owned())]);
+    }
+
+    /// What a follower that was there from the start reads: each piece's attempt, whether it is thinking, its byte and its words.
+    async fn read_over(
+        first: &[(bool, &str)],
+        second: &[(bool, &str)],
+        answer: &str,
+    ) -> Vec<(u32, bool, u64, String)> {
+        let dir = tempfile::tempdir().unwrap();
+        let calcifer = Calcifer::open(dir.path()).unwrap();
+        let id = accept_test_run(&calcifer, dir.path(), 3, "k-again");
+        let (mut follow, _stop) = make_follow(
+            calcifer.clone(),
+            id.clone(),
+            VecDeque::new(),
+            calcifer.subscribe(),
+        );
+        attempt(&calcifer, &id, first, None).await;
+        attempt(
+            &calcifer,
+            &id,
+            second,
+            Some(serde_json::json!({ "text": answer })),
+        )
+        .await;
+        let mut read = vec![];
+        while let Some((_, event)) = follow.next_event().await {
+            match event {
+                Event::OutputTextDelta {
+                    attempt,
+                    delta,
+                    byte_offset,
+                    ..
+                } => read.push((attempt, false, byte_offset.unwrap(), delta)),
+                Event::ReasoningTextDelta {
+                    attempt,
+                    delta,
+                    byte_offset,
+                    ..
+                } => read.push((attempt, true, byte_offset, delta)),
+                _ => {}
+            }
+        }
+        read
+    }
+
+    #[tokio::test]
+    async fn a_run_sent_again_starts_its_words_over_unless_they_are_the_same() {
+        let read = read_over(
+            &[(false, "The fox"), (false, " is")],
+            &[(false, "A cat"), (false, " sat down")],
+            "A cat sat down",
+        )
+        .await;
+        let the = |attempt, at, words: &str| (attempt, false, at, words.to_owned());
+        assert_eq!(
+            read,
+            [
+                the(1, 0, "The fox"),
+                the(1, 7, " is"),
+                the(2, 0, "A cat"),
+                the(2, 5, " sat down")
+            ]
+        );
+
+        let read = read_over(
+            &[(false, "The fox")],
+            &[(false, "The"), (false, " fox is"), (false, " red")],
+            "The fox is red",
+        )
+        .await;
+        assert_eq!(
+            read,
+            [the(1, 0, "The fox"), the(1, 7, " is"), the(1, 10, " red")]
+        );
+
+        // It thought less, and then answered: the first's thinking isn't what led to this answer.
+        let read = read_over(
+            &[(true, "a fox? no")],
+            &[(true, "a fox"), (false, "Yes")],
+            "Yes",
+        )
+        .await;
+        let thought = |attempt, words: &str| (attempt, true, 0, words.to_owned());
+        assert_eq!(
+            read,
+            [
+                thought(1, "a fox? no"),
+                thought(2, "a fox"),
+                the(2, 0, "Yes")
+            ]
+        );
     }
 
     #[tokio::test]
@@ -1514,8 +1601,8 @@ mod follow_tests {
 
         // Initial emitted prefix: "Hello 🌍" (10 bytes: 6 + 4).
         let mut live_text = "Hello 🌍".to_owned();
-        calcifer.push_words_for_test(&id, ("text".into(), 0), &live_text, 0);
-        tx.send((id.clone(), delta_ev(&live_text, 0, 0, 0))).unwrap();
+        calcifer.push_words_for_test(&id, 1, &live_text);
+        tx.send((id.clone(), delta_ev(&live_text, 0, 0))).unwrap();
 
         let mut deltas = Vec::new();
         let (_, first) = follow.next_event().await.expect("first delta");
@@ -1530,11 +1617,11 @@ mod follow_tests {
         for (seq, chunk) in [(1u64, " world"), (2, "! "), (3, "🎉"), (4, "✨")] {
             let off = live_text.len() as u64;
             live_text.push_str(chunk);
-            calcifer.push_words_for_test(&id, ("text".into(), 0), &live_text, 0);
-            tx.send((id.clone(), delta_ev(chunk, 0, seq, off))).unwrap();
+            calcifer.push_words_for_test(&id, 1, &live_text);
+            tx.send((id.clone(), delta_ev(chunk, seq, off))).unwrap();
         }
         assert_eq!(live_text.len(), 25);
-        tx.send((id.clone(), delta_ev(" ok", 0, 5, 25))).unwrap();
+        tx.send((id.clone(), delta_ev(" ok", 5, 25))).unwrap();
 
         // Lag recovery emits `[10..25] " world! 🎉✨"`, discards overlapping #2..#4, then emits
         // fresh `#5` at `[25..28] " ok"`.
@@ -1559,7 +1646,7 @@ mod follow_tests {
         let settled = calcifer.maintenance_store().settle(id.as_str(), &outcome, 10).unwrap();
         assert!(settled.iter().any(Event::is_terminal));
         for seq in 10u64..15 {
-            let _ = tx.send((id.clone(), delta_ev("ignored", 0, seq, 0)));
+            let _ = tx.send((id.clone(), delta_ev("ignored", seq, 0)));
         }
 
         let mut saw_completed = false;

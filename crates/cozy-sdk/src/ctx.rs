@@ -19,7 +19,7 @@ use crate::models::CozyModels;
 use crate::native::{ClientConfig, NativeBackend};
 use crate::types::{
     CallSpec, LlmRequest, LlmResponse, LogLevel, ModelRequest, RewriteRequest, RewriteResponse,
-    extract_text_result, parse_typed_json,
+    answer, extract_text_result, parse_typed_json,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::types::{
@@ -71,22 +71,16 @@ impl CallOutput {
 
     /// Decode the JSON result payload into `T`.
     pub fn json<T: DeserializeOwned>(&self) -> Result<T, CozyError> {
-        if let Some(s) = self.result.as_str() {
-            return parse_typed_json(s);
-        }
-        if let Some(obj) = self.result.as_object() {
-            if let Some(raw_json) = obj.get("json") {
-                if let Some(s) = raw_json.as_str() {
-                    return parse_typed_json(s);
-                }
-                return serde_json::from_value(raw_json.clone()).map_err(CozyError::Json);
+        if let Some(raw_json) = self.result.get("json") {
+            if let Some(s) = raw_json.as_str() && !self.result["texts"].is_array() {
+                return parse_typed_json(s);
             }
-            for key in ["text", "response", "output", "content", "answer"] {
-                if let Some(s) = obj.get(key).and_then(Value::as_str)
-                    && let Ok(parsed) = parse_typed_json(s)
-                {
-                    return Ok(parsed);
-                }
+            return serde_json::from_value(raw_json.clone()).map_err(CozyError::Json);
+        }
+        if let Some(s) = answer(&self.result) {
+            let parsed = parse_typed_json(s);
+            if parsed.is_ok() || !self.result.is_object() {
+                return parsed;
             }
         }
         if !self.result.is_null() {

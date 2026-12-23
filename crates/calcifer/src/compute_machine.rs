@@ -1081,16 +1081,16 @@ fn into_output(output: engine::in_process::InProcessOutput) -> Output {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::link::Link;
 
-    struct FakeMachine {
+    pub(crate) struct FakeMachine {
         id: String,
     }
 
     impl FakeMachine {
-        fn new(id: &str) -> Self {
+        pub(crate) fn new(id: &str) -> Self {
             Self { id: id.into() }
         }
     }

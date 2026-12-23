@@ -63,10 +63,9 @@ pub trait PluginHostBackend: Send {
 
     /// Ask a local Cozy LLM/VLM model a single-turn question (`llm-ask`).
     fn llm_ask(&mut self, req: LlmRequest) -> Result<LlmResponse, HostError> {
-        let _ = req;
-        Err(HostError::unavailable(
-            "llm-ask requires an attached Engine/LLM dispatcher",
-        ))
+        let target = req.target();
+        let result = self.call(&target, &req.ask_input()?)?;
+        Ok(LlmResponse::from_result(target, result))
     }
 }
 

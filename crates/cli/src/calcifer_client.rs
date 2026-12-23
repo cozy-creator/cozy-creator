@@ -21,7 +21,7 @@ use platform::{
 };
 use api::{
     calcifer::{
-        CalciferActivity, Down, Event, Holder, LogEvent, MachineList, PROCESS_HEADER, Run, RunList, StreamEvent,
+        CalciferActivity, Down, Event, Heard, Holder, LogEvent, MachineList, News, PROCESS_HEADER, Run, RunList, StreamEvent,
         output_extension,
         project::{VaultAsk, VaultChanged, VaultEvent},
     },
@@ -912,6 +912,8 @@ impl Client {
             reconnects: Backoff::transfer(),
             opened_on: None,
             restarted: false,
+            heard: Heard::default(),
+            over: false,
             landing: false,
             ended: false,
             done: false,
@@ -1378,6 +1380,10 @@ pub(crate) struct Events {
     opened_on: Option<u32>,
     /// A reconnect found another Calcifer: the one followed restarted.
     restarted: bool,
+    /// The words it carried so far: a new connection says them again, and none is read twice.
+    heard: Heard,
+    /// The last event began the answer over.
+    over: bool,
     /// Reads past the terminal event until Calcifer ends the stream.
     landing: bool,
     /// The terminal event was read.
@@ -1399,12 +1405,33 @@ impl Events {
         std::mem::take(&mut self.restarted)
     }
 
+    /// Whether the last event read is of another attempt at the run that answers otherwise: the words read before it are no part of
+    /// the answer.
+    pub(crate) fn over(&self) -> bool {
+        self.over
+    }
+
+    /// The words read so far.
+    pub(crate) fn heard(&self) -> &Heard {
+        &self.heard
+    }
+
     /// The next event; `None` after the terminal one, or for a landing stream once Calcifer ends
     /// it after that. A dropped call loses no event, but a reconnect's pause and retries start
     /// over: a caller keeps one call going.
     pub(crate) async fn next(&mut self) -> Option<Result<Event, Error>> {
         while !self.done {
-            if let Some(event) = self.parsed() {
+            if let Some(mut event) = self.parsed() {
+                let news = self.heard.hear(&mut event);
+                match news {
+                    News::On | News::Over => {}
+                    News::Known => continue,
+                    News::Missed => {
+                        (self.stream, self.sse) = (None, Sse::default());
+                        continue;
+                    }
+                }
+                self.over = news == News::Over;
                 if let Some(n) = event.sequence_number() {
                     self.cursor = self.cursor.max(n);
                 }

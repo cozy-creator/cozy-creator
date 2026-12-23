@@ -548,6 +548,31 @@ class _TransportFailure(Exception):
         self.phase = phase  # "connect" | "timeout" | "transport"
 
 
+class _Said:
+    """What a run's text outputs have said: each word once, and all of them one attempt's, for a later one starts them over."""
+
+    def __init__(self) -> None:
+        self._attempt = 0
+        self._texts: dict[tuple[int, str], bytearray] = {}
+
+    def hear(self, event: RunEvent) -> None:
+        attempt = event.attempt or 0
+        if event.delta is None or attempt < self._attempt:
+            return
+        if attempt > self._attempt:
+            self._attempt = attempt
+            self._texts.clear()
+        if event.type != "output_text.delta":
+            return
+        text = self._texts.setdefault((event.output_index or 0, event.item_id or ""), bytearray())
+        known = 0 if event.byte_offset is None else len(text) - event.byte_offset
+        if known >= 0:
+            text += event.delta.encode("utf-8")[known:]
+
+    def text(self) -> str:
+        return b"".join(self._texts[key] for key in sorted(self._texts)).decode("utf-8")
+
+
 class _CallBackoff:
     """Bounded retry backoff matching CLI's `Backoff::call()` (5 attempts, 1s..16s jitter, 60s cap)."""
 
@@ -1845,7 +1870,7 @@ class CozyClient:
     ) -> tuple[RunRecord, str]:
         current = initial
         outputs = initial.output
-        text_chunks: list[str] = []
+        said = _Said()
         last_seq = 0
         terminal_seen = False
         consecutive_drops = 0
@@ -1903,8 +1928,7 @@ class CozyClient:
                 if event.item is not None:
                     outputs = _merge_outputs(outputs, event.item)
                     current = _with_outputs(current, outputs)
-                if event.type == "output_text.delta" and event.delta is not None:
-                    text_chunks.append(event.delta)
+                said.hear(event)
                 if on_event is not None:
                     on_event(event)
                 if event.is_terminal:
@@ -1914,13 +1938,13 @@ class CozyClient:
                 continue
 
             if terminal_seen or current.status in ("completed", "failed", "canceled"):
-                return current, "".join(text_chunks)
+                return current, said.text()
 
             consecutive_drops += 1
             if not self._uses_holder() and consecutive_drops > 3:
                 polled = self.get_run(current.id, project=project)
                 if polled.status in ("completed", "failed", "canceled"):
-                    return polled, "".join(text_chunks)
+                    return polled, said.text()
                 raise CozyUnavailableError(
                     f"Event stream for run {current.id!r} closed before reaching a terminal state.",
                     kind="unavailable",
@@ -1930,7 +1954,7 @@ class CozyClient:
                 if not self._wait_for_calcifer(stream_backoff, allow_start=True):
                     polled = self.get_run(current.id, project=project)
                     if polled.status in ("completed", "failed", "canceled"):
-                        return polled, "".join(text_chunks)
+                        return polled, said.text()
                     raise CozyUnavailableError(
                         f"Event stream for run {current.id!r} closed before reaching a terminal state.",
                         kind="unavailable",
@@ -2345,7 +2369,7 @@ class CozyClient:
         prompt: str,
         *,
         images: Sequence[MediaInput] | None = None,
-        model: str = "qwen4/ask",
+        model: str = "qwen3.5/ask",
         system: str | None = None,
         schema: JsonObject | None = None,
         max_tokens: int | None = None,

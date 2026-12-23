@@ -1086,7 +1086,7 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     package: "qwen3",
     function: "ask",
     title: "Qwen3",
-    summary: "Answer each prompt about its text, images and videos, all prompts in one pass.",
+    summary: "Answer a prompt, a batch of prompts, or the next turn of a conversation, about text, images and videos.",
     runtime: "native_llm",
     output: "text",
     internal: false,
@@ -1130,7 +1130,7 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     package: "qwen3.5",
     function: "ask",
     title: "Qwen3.5",
-    summary: "Answer each prompt about its text, images and videos, all prompts in one pass.",
+    summary: "Answer a prompt, a batch of prompts, or the next turn of a conversation, about text, images and videos.",
     runtime: "native_llm",
     output: "text",
     internal: false,
@@ -1218,7 +1218,7 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     package: "qwen4",
     function: "ask",
     title: "Qwen4",
-    summary: "Answer each prompt about its text, images and videos, all prompts in one pass.",
+    summary: "Answer a prompt, a batch of prompts, or the next turn of a conversation, about text, images and videos.",
     runtime: "native_llm",
     output: "text",
     internal: false,
@@ -2105,21 +2105,23 @@ export interface QwenImage2UpscaleRequest {
   seed?: number | null;
 }
 
-/** Request payload for `qwen3/ask`: Answer each prompt about its text, images and videos, all prompts in one pass. */
+/** Request payload for `qwen3/ask`: Answer a prompt, a batch of prompts, or the next turn of a conversation, about text, images and videos. */
 export interface Qwen3AskRequest {
   prompt?: string;
   images?: ModelMediaInput[];
   videos?: ModelMediaInput[];
   prompts?: Array<{ text: string; images?: ModelMediaInput[]; videos?: ModelMediaInput[] }>;
+  /** The whole conversation so far, oldest first, ending with a `user` turn. Send it again with each new turn. An `assistant` turn's `thinking` is what it thought before `text`; each model keeps or drops it as its own template does. */
+  messages?: Array<{ role: "system" | "user" | "assistant"; text?: string; thinking?: string; images?: ModelMediaInput[]; videos?: ModelMediaInput[] }>;
   system?: string;
   thinking?: boolean;
   reasoning_effort?: "minimal" | "low" | "medium" | "high" | "xhigh" | null;
-  max_tokens?: number;
+  max_tokens?: number | null;
   temperature?: number | null;
   top_p?: number | null;
-  top_k?: number;
+  top_k?: number | null;
   seed?: number | null;
-  presence_penalty?: number;
+  presence_penalty?: number | null;
   stop?: string[];
   fps?: number | null;
   min_frames?: number | null;
@@ -2136,11 +2138,11 @@ export interface Qwen3CaptionRequest {
   thinking?: boolean;
   reasoning_effort?: "minimal" | "low" | "medium" | "high" | "xhigh" | null;
   system?: string;
-  max_tokens?: number;
+  max_tokens?: number | null;
   temperature?: number | null;
   top_p?: number | null;
-  top_k?: number;
-  presence_penalty?: number;
+  top_k?: number | null;
+  presence_penalty?: number | null;
   seed?: number | null;
   draft_policy?: string | null;
 }
@@ -2159,29 +2161,31 @@ export interface Qwen3WriteRequest {
   thinking?: boolean;
   reasoning_effort?: "minimal" | "low" | "medium" | "high" | "xhigh" | null;
   system?: string;
-  max_tokens?: number;
+  max_tokens?: number | null;
   temperature?: number | null;
   top_p?: number | null;
-  top_k?: number;
-  presence_penalty?: number;
+  top_k?: number | null;
+  presence_penalty?: number | null;
   seed?: number | null;
   draft_policy?: string | null;
 }
 
-/** Request payload for `qwen3.5/ask`: Answer each prompt about its text, images and videos, all prompts in one pass. */
+/** Request payload for `qwen3.5/ask`: Answer a prompt, a batch of prompts, or the next turn of a conversation, about text, images and videos. */
 export interface Qwen35AskRequest {
   prompt?: string;
   images?: ModelMediaInput[];
   videos?: ModelMediaInput[];
   prompts?: Array<{ text: string; images?: ModelMediaInput[]; videos?: ModelMediaInput[] }>;
+  /** The whole conversation so far, oldest first, ending with a `user` turn. Send it again with each new turn. An `assistant` turn's `thinking` is what it thought before `text`; each model keeps or drops it as its own template does. */
+  messages?: Array<{ role: "system" | "user" | "assistant"; text?: string; thinking?: string; images?: ModelMediaInput[]; videos?: ModelMediaInput[] }>;
   system?: string;
   thinking?: boolean;
-  max_tokens?: number;
-  temperature?: number;
-  top_p?: number;
+  max_tokens?: number | null;
+  temperature?: number | null;
+  top_p?: number | null;
   top_k?: number | null;
-  seed?: number;
-  presence_penalty?: number;
+  seed?: number | null;
+  presence_penalty?: number | null;
   stop?: string[];
   fps?: number | null;
   min_frames?: number | null;
@@ -2227,10 +2231,10 @@ export interface Qwen35WriteRequest {
   prompt?: ModelPromptInput;
   thinking?: boolean;
   system?: string;
-  max_tokens?: number;
-  temperature?: number;
-  top_p?: number;
-  presence_penalty?: number;
+  max_tokens?: number | null;
+  temperature?: number | null;
+  top_p?: number | null;
+  presence_penalty?: number | null;
   seed?: number | null;
   draft_policy?: string | null;
 }
@@ -2298,20 +2302,22 @@ export interface Qwen36WriteRequest {
   seed?: number | null;
 }
 
-/** Request payload for `qwen4/ask`: Answer each prompt about its text, images and videos, all prompts in one pass. */
+/** Request payload for `qwen4/ask`: Answer a prompt, a batch of prompts, or the next turn of a conversation, about text, images and videos. */
 export interface Qwen4AskRequest {
   prompt?: string;
   images?: ModelMediaInput[];
   videos?: ModelMediaInput[];
   prompts?: Array<{ text: string; images?: ModelMediaInput[]; videos?: ModelMediaInput[] }>;
+  /** The whole conversation so far, oldest first, ending with a `user` turn. Send it again with each new turn. An `assistant` turn's `thinking` is what it thought before `text`; each model keeps or drops it as its own template does. */
+  messages?: Array<{ role: "system" | "user" | "assistant"; text?: string; thinking?: string; images?: ModelMediaInput[]; videos?: ModelMediaInput[] }>;
   system?: string;
   thinking?: boolean;
-  max_tokens?: number;
-  temperature?: number;
-  top_p?: number;
+  max_tokens?: number | null;
+  temperature?: number | null;
+  top_p?: number | null;
   top_k?: number | null;
-  seed?: number;
-  presence_penalty?: number;
+  seed?: number | null;
+  presence_penalty?: number | null;
   stop?: string[];
   fps?: number | null;
   min_frames?: number | null;
@@ -2319,6 +2325,7 @@ export interface Qwen4AskRequest {
   max_edge?: number | null;
   video_end?: number | null;
   schema?: Record<string, JsonValue> | null;
+  draft_policy?: string | null;
 }
 
 /** Request payload for `qwen4/caption`: What a picture or a video shows, in this package's own question: `images` or `videos`, and nothing to ask. */
@@ -2340,6 +2347,7 @@ export interface Qwen4CaptionRequest {
   max_frames?: number | null;
   max_edge?: number | null;
   video_end?: number | null;
+  draft_policy?: string | null;
 }
 
 /** Request payload for `qwen4/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`). */
@@ -2355,11 +2363,12 @@ export interface Qwen4WriteRequest {
   prompt?: ModelPromptInput;
   thinking?: boolean;
   system?: string;
-  max_tokens?: number;
-  temperature?: number;
-  top_p?: number;
-  presence_penalty?: number;
+  max_tokens?: number | null;
+  temperature?: number | null;
+  top_p?: number | null;
+  presence_penalty?: number | null;
   seed?: number | null;
+  draft_policy?: string | null;
 }
 
 /** Request payload for `relayvsr/upscale`: A video upscaled 4x by RelayVSR, then fitted to `resolution`. */

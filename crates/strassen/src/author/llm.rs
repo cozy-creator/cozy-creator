@@ -18,7 +18,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::{Future, IntoFuture};
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
@@ -2832,6 +2832,8 @@ pub(crate) struct LlmPrefixStoreInput {
     pub(crate) adapter_digest: u64,
     pub(crate) template_id: Option<String>,
     pub(crate) consumed: usize,
+    pub(crate) next_turn_at: usize,
+    pub(crate) is_system: bool,
     pub(crate) tokens: Vec<u32>,
     pub(crate) positions: Vec<i32>,
     pub(crate) mrope_positions: Option<Vec<i32>>,
@@ -2876,6 +2878,7 @@ pub(crate) struct CachedPrefixHit {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct CachedPrefixEntry {
     pub(crate) authority_scope: Option<String>,
     pub(crate) role: String,
@@ -2885,6 +2888,10 @@ pub(crate) struct CachedPrefixEntry {
     pub(crate) adapter_digest: u64,
     pub(crate) template_id: Option<String>,
     pub(crate) consumed: usize,
+    /// Where its last turn starts: a later prompt of the same conversation matches up to here.
+    pub(crate) next_turn_at: usize,
+    /// It holds only the system turn, which other conversations share.
+    pub(crate) is_system: bool,
     pub(crate) tokens: Vec<u32>,
     pub(crate) positions: Vec<i32>,
     pub(crate) mrope_positions: Option<Vec<i32>>,
@@ -2902,6 +2909,59 @@ pub(crate) struct LlmPrefixCache {
     max_entries: usize,
     access_seq: u64,
     entries: Vec<CachedPrefixEntry>,
+}
+
+impl CachedPrefixEntry {
+    fn is_recurrent(&self) -> bool {
+        !self.conv_histories.is_empty() || !self.gdn_states.is_empty()
+    }
+
+    fn candidate(&self) -> PrefixCandidate<'_> {
+        PrefixCandidate {
+            authority_scope: self.authority_scope.as_deref(),
+            role: &self.role,
+            model_ptr: self.model_ptr,
+            config_digest: self.config_digest,
+            weights_revision: self.weights_revision,
+            adapter_digest: self.adapter_digest,
+            template_id: self.template_id.as_deref(),
+            consumed: self.consumed,
+            tokens: &self.tokens,
+            positions: &self.positions,
+            mrope_positions: self.mrope_positions.as_deref(),
+            kinds: &self.kinds,
+            media_spans: &self.media_spans,
+            has_recurrent: self.is_recurrent(),
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        let kv = self.layers.iter().map(|l| l.k_dev.byte_len() + l.v_dev.byte_len()).sum::<u64>();
+        let conv = self.conv_histories.iter().map(|c| c.dev.byte_len()).sum::<u64>();
+        kv + conv + self.gdn_states.iter().map(|g| g.dev.byte_len()).sum::<u64>()
+    }
+}
+
+#[test]
+fn oversized_prefix_does_not_displace_a_smaller_cached_turn() {
+    let mut store = crate::exec::DeviceTensorStore::new();
+    let mut cache = LlmPrefixCache::new(2);
+    let mut make = |n| {
+        let dev = store.insert_cpu_resident(TensorDesc::contiguous([n], DType::F32), vec![0; n * 4]).unwrap();
+        CachedPrefixEntry {
+            gdn_states: vec![CachedGdnState { layer: 0, dev }],
+            ..Default::default()
+        }
+    };
+    let small = make(4);
+    let large = make(5);
+    let id = large.gdn_states[0].dev.id();
+    assert!(cache.insert(small, 16).is_empty());
+    let released = cache.insert(large, 16);
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0].id(), id);
+    assert_eq!(cache.entries.len(), 1);
+    assert_eq!(cache.entries[0].bytes(), 16);
 }
 
 impl LlmPrefixCache {
@@ -2938,24 +2998,7 @@ impl LlmPrefixCache {
         let mut best_idx: Option<usize> = None;
         let mut best_lcp = 0usize;
         for (idx, entry) in self.entries.iter().enumerate() {
-            let has_recurrent = !entry.conv_histories.is_empty() || !entry.gdn_states.is_empty();
-            let cached_cand = PrefixCandidate {
-                authority_scope: entry.authority_scope.as_deref(),
-                role: &entry.role,
-                model_ptr: entry.model_ptr,
-                config_digest: entry.config_digest,
-                weights_revision: entry.weights_revision,
-                adapter_digest: entry.adapter_digest,
-                template_id: entry.template_id.as_deref(),
-                consumed: entry.consumed,
-                tokens: &entry.tokens,
-                positions: &entry.positions,
-                mrope_positions: entry.mrope_positions.as_deref(),
-                kinds: &entry.kinds,
-                media_spans: &entry.media_spans,
-                has_recurrent,
-            };
-            let lcp = validate_reusable_prefix(&cached_cand, &query_cand);
+            let lcp = validate_reusable_prefix(&entry.candidate(), &query_cand);
             if lcp > best_lcp {
                 best_lcp = lcp;
                 best_idx = Some(idx);
@@ -2988,10 +3031,40 @@ impl LlmPrefixCache {
         }
     }
 
-    /// Insert a new prefix entry, returning any evicted `DeviceTensorId`s for release.
-    pub(crate) fn insert(&mut self, mut entry: CachedPrefixEntry) -> Vec<DeviceTensorId> {
+    /// The entries `entry` leaves with nothing to add. Without recurrent state it can be cut back to
+    /// any earlier turn, so it replaces every older point of its conversation. Recurrent state only
+    /// restores where it was taken, so the point before it stays, for editing the last message.
+    fn superseded_by(&self, entry: &CachedPrefixEntry) -> Vec<usize> {
+        let next = entry.candidate();
+        let mut earlier: Vec<usize> = Vec::new();
+        let mut gone = Vec::new();
+        for (idx, old) in self.entries.iter().enumerate().filter(|(_, old)| !old.is_system) {
+            let shared = validate_reusable_prefix(&old.candidate(), &next);
+            if shared == 0 {
+                continue;
+            }
+            if old.is_recurrent() {
+                earlier.push(idx);
+            } else if shared >= old.next_turn_at {
+                gone.push(idx);
+            }
+        }
+        if let Some(keep) = earlier.iter().copied().max_by_key(|&i| self.entries[i].consumed) {
+            gone.extend(earlier.into_iter().filter(|&i| i != keep));
+        }
+        gone.sort_unstable();
+        gone
+    }
+
+    /// Return the retained IDs for release if this prefix alone exceeds the budget.
+    /// Otherwise, make space for it by removing least recently used entries.
+    pub(crate) fn insert(
+        &mut self,
+        mut entry: CachedPrefixEntry,
+        max_bytes: u64,
+    ) -> Vec<DeviceTensorId> {
         let mut to_release = Vec::new();
-        if self.max_entries == 0 {
+        if self.max_entries == 0 || entry.bytes() > max_bytes {
             Self::entry_release_ids(entry, &mut to_release);
             return to_release;
         }
@@ -3016,18 +3089,19 @@ impl LlmPrefixCache {
             Self::entry_release_ids(old, &mut to_release);
         }
 
-        while self.entries.len() >= self.max_entries {
-            if let Some((evict_idx, _)) = self
-                .entries
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, e)| e.last_used_seq)
-            {
-                let old = self.entries.remove(evict_idx);
-                Self::entry_release_ids(old, &mut to_release);
-            } else {
-                break;
-            }
+        for idx in self.superseded_by(&entry).into_iter().rev() {
+            Self::entry_release_ids(self.entries.remove(idx), &mut to_release);
+        }
+        let mut bytes = entry.bytes() + self.entries.iter().map(CachedPrefixEntry::bytes).sum::<u64>();
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.max_entries || bytes > max_bytes)
+        {
+            let oldest = (0..self.entries.len())
+                .min_by_key(|&i| self.entries[i].last_used_seq)
+                .unwrap_or(0);
+            let old = self.entries.remove(oldest);
+            bytes -= old.bytes();
+            Self::entry_release_ids(old, &mut to_release);
         }
         self.entries.push(entry);
         to_release
@@ -3069,54 +3143,203 @@ impl LlmPrefixCache {
 // Chat Templating (`Request::template`)
 // ============================================================================
 
-fn push_control_str(
-    tok: &Tokenizer,
-    s: &str,
-    ids: &mut Vec<u32>,
-    kinds: &mut Vec<TokenKind>,
-    positions: &mut Vec<i32>,
-    next_pos: &mut i32,
-) {
-    if let Some(id) = tok.token_to_id(s) {
-        ids.push(id);
-        kinds.push(TokenKind::Special);
-        positions.push(*next_pos);
-        *next_pos += 1;
-        return;
+/// Qwen3.8 states the reasoning effort in the system turn (its `chat_template.jinja`, verbatim).
+const EFFORT_XHIGH: &str = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
+const EFFORT_LOW: &str = "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.";
+
+/// Where the Qwen chat templates differ, read from the checkpoint's own template.
+#[derive(Debug, Clone, Copy)]
+struct TemplateDialect {
+    /// Qwen3.5 and later strip the outer whitespace of every turn.
+    trims: bool,
+    /// Qwen3.8 keeps the thinking of earlier turns, and writes an empty block where there was none.
+    keeps_thinking: bool,
+    /// Qwen3.8 states the reasoning effort in the system turn.
+    states_effort: bool,
+    /// Qwen3.5 and later open the thinking block themselves; Qwen3 leaves that to the model.
+    opens_thinking: bool,
+    /// Models that can think are told not to by an empty block; the others never see one.
+    closes_thinking: bool,
+}
+
+impl TemplateDialect {
+    fn of(template: Option<&str>) -> Self {
+        let has = |needle: &str| template.is_some_and(|t| t.contains(needle));
+        Self {
+            trims: has("render_content("),
+            keeps_thinking: has("preserve_thinking is undefined"),
+            states_effort: has("Reasoning effort is set to"),
+            opens_thinking: template.is_none() || has(r"{{- '<think>\n' }}"),
+            closes_thinking: template.is_none() || has(r"<think>\n\n</think>"),
+        }
     }
-    let encoded = tok.encode_with_special_parsing(s, true);
-    for id in encoded {
-        ids.push(id);
-        kinds.push(TokenKind::Special);
-        positions.push(*next_pos);
-        *next_pos += 1;
+
+    fn effort(self, reasoning: Reasoning) -> &'static str {
+        match reasoning {
+            Reasoning::On | Reasoning::High | Reasoning::XHigh if self.states_effort => EFFORT_XHIGH,
+            Reasoning::Low | Reasoning::Minimal if self.states_effort => EFFORT_LOW,
+            _ => "",
+        }
     }
 }
 
-fn push_untrusted_text(
-    tok: &Tokenizer,
-    s: &str,
-    ids: &mut Vec<u32>,
-    kinds: &mut Vec<TokenKind>,
-    positions: &mut Vec<i32>,
-    next_pos: &mut i32,
-) {
-    if s.is_empty() {
-        return;
+/// A prompt being rendered. Neighbouring words are joined before they are encoded, so their tokens
+/// are those of the whole rendered string; only [`Self::control`] can write a control token.
+struct PromptBuilder<'t> {
+    tok: &'t Tokenizer,
+    ids: Vec<u32>,
+    kinds: Vec<TokenKind>,
+    positions: Vec<i32>,
+    mrope_t: Vec<i32>,
+    mrope_h: Vec<i32>,
+    mrope_w: Vec<i32>,
+    next_pos: i32,
+    turn_boundaries: Vec<usize>,
+    media_spans: Vec<MediaSpan>,
+    media_layouts: Vec<MediaLayout>,
+    unencoded: String,
+    rendered: String,
+}
+
+impl<'t> PromptBuilder<'t> {
+    fn new(tok: &'t Tokenizer) -> Self {
+        Self {
+            tok,
+            ids: Vec::new(),
+            kinds: Vec::new(),
+            positions: Vec::new(),
+            mrope_t: Vec::new(),
+            mrope_h: Vec::new(),
+            mrope_w: Vec::new(),
+            next_pos: 0,
+            turn_boundaries: Vec::new(),
+            media_spans: Vec::new(),
+            media_layouts: Vec::new(),
+            unencoded: String::new(),
+            rendered: String::new(),
+        }
     }
-    // `parse_special = false` prevents user text from injecting trusted template delimiters.
-    let encoded = tok.encode_with_special_parsing(s, false);
-    for id in encoded {
-        ids.push(id);
-        kinds.push(TokenKind::Text);
-        positions.push(*next_pos);
-        *next_pos += 1;
+
+    fn push(&mut self, id: u32, kind: TokenKind) {
+        self.ids.push(id);
+        self.kinds.push(kind);
+        self.positions.push(self.next_pos);
+        self.mrope_t.push(self.next_pos);
+        self.mrope_h.push(self.next_pos);
+        self.mrope_w.push(self.next_pos);
+        self.next_pos += 1;
+    }
+
+    /// Words, which can never become a control token whatever they say.
+    fn text(&mut self, s: &str) {
+        self.unencoded.push_str(s);
+        self.rendered.push_str(s);
+    }
+
+    /// The tokens written so far, every pending word encoded.
+    fn len(&mut self) -> usize {
+        if !self.unencoded.is_empty() {
+            let words = std::mem::take(&mut self.unencoded);
+            for id in self.tok.encode_with_special_parsing(&words, false) {
+                self.push(id, TokenKind::Text);
+            }
+        }
+        self.ids.len()
+    }
+
+    fn control(&mut self, s: &str) {
+        self.len();
+        self.rendered.push_str(s);
+        if let Some(id) = self.tok.token_to_id(s) {
+            self.push(id, TokenKind::Special);
+            return;
+        }
+        for id in self.tok.encode_with_special_parsing(s, true) {
+            self.push(id, TokenKind::Special);
+        }
+    }
+
+    /// Open a turn, at a place a later prompt can be resumed from.
+    fn open(&mut self, role: &str) {
+        let at = self.len();
+        self.turn_boundaries.push(at);
+        self.control("<|im_start|>");
+        self.text(role);
+        self.text("\n");
+    }
+
+    fn close(&mut self) {
+        self.control("<|im_end|>");
+        self.text("\n");
+    }
+
+    fn thinking(&mut self, thought: &str) {
+        self.control("<think>");
+        self.text("\n");
+        self.text(thought);
+        self.text("\n");
+        self.control("</think>");
+        self.text("\n\n");
+    }
+
+    fn media(&mut self, media: &Media, layout: MediaLayout) {
+        let span_start = self.len();
+        let is_video = matches!(media, Media::Video { .. });
+        let mut rows_total = 0usize;
+        for (piece_idx, piece) in layout.pieces.iter().enumerate() {
+            if is_video
+                && matches!(piece, MediaPiece::Delimiter(_))
+                && let Some(MediaPiece::Span { source, .. }) = layout.pieces.get(piece_idx + 1)
+                && source.times.len() >= 2
+            {
+                let mid = (source.times[0] + source.times[1]) * 0.5;
+                let mid = if mid == 0.0 { 0.0 } else { mid };
+                self.text(&format!("<{mid:.1} seconds>"));
+            }
+            match piece {
+                MediaPiece::Delimiter(delims) => {
+                    self.len();
+                    for &d in delims {
+                        self.push(d, TokenKind::Special);
+                    }
+                }
+                MediaPiece::Span { positions: mp, rows, .. } => {
+                    let names = if is_video {
+                        ["<|video_pad|>", "<|image_pad|>"]
+                    } else {
+                        ["<|image_pad|>", "<|video_pad|>"]
+                    };
+                    let pad = names.iter().find_map(|n| self.tok.token_to_id(n)).unwrap_or(0);
+                    let rows = *rows as usize;
+                    for r in 0..rows {
+                        let at = |axis: &[i32]| self.next_pos + axis.get(r).copied().unwrap_or(0);
+                        let (t, h, w) = (at(&mp.temporal), at(&mp.height), at(&mp.width));
+                        self.ids.push(pad);
+                        self.kinds.push(TokenKind::Vision);
+                        self.positions.push(t);
+                        self.mrope_t.push(t);
+                        self.mrope_h.push(h);
+                        self.mrope_w.push(w);
+                    }
+                    self.next_pos += mp.dims[0].max(mp.dims[1]).max(mp.dims[2]).max(1) as i32;
+                    rows_total += rows;
+                }
+            }
+        }
+        self.media_spans.push(MediaSpan {
+            media_index: self.media_spans.len(),
+            media: media.clone(),
+            start: span_start,
+            len: self.ids.len() - span_start,
+            digest: media.content_digest(),
+        });
+        self.media_layouts.push(layout);
+        self.rendered.push_str(&format!("<|media:{rows_total}|>"));
     }
 }
 
-/// Apply the canonical ChatML / Qwen3 chat template (`<|im_start|>{role}\n...<|im_end|>\n`),
-/// dropping `<think>...</think>` from earlier assistant turns before the final user message,
-/// validating media layout support, and recording turn boundaries (`f0fb08ccc` §4).
+/// Render `chat` as the checkpoint's own ChatML template does (Qwen3 to Qwen3.8), recording where
+/// each turn starts so the next prompt of the conversation can resume there.
 pub(crate) fn render_chat_template(
     role: &str,
     model: &'static Lm,
@@ -3124,136 +3347,64 @@ pub(crate) fn render_chat_template(
     slot_config: Option<&serde_json::Value>,
     chat: &Chat<'_>,
 ) -> AuthorResult<Tokens> {
-    if let Some(tools) = chat.tools
-        && !tools.trim().is_empty()
-    {
-        // Validate tools JSON syntax if provided; preserve as template data.
+    let tools = chat.tools.map(str::trim).filter(|t| !t.is_empty());
+    if let Some(tools) = tools {
         let _: serde_json::Value =
             serde_json::from_str(tools).map_err(|e| AuthorError::InvalidOp {
                 op: "Request::template".into(),
                 detail: format!("invalid tools JSON: {e}"),
             })?;
     }
-
-    // Find the last real `Turn::User` index: earlier assistant turns drop their `Part::Thinking`
-    // (exact Qwen3 / Qwen3.5 template semantics so a subsequent user turn strips older thinking).
+    let dialect = TemplateDialect::of(tok.chat_template());
+    let trimmed = |s: &'_ str| -> String {
+        if dialect.trims { s.trim().to_owned() } else { s.to_owned() }
+    };
+    let effort = dialect.effort(chat.reasoning);
     let last_user_idx = chat.turns.iter().rposition(|t| matches!(t, Turn::User(_)));
-
-    let mut ids = Vec::new();
-    let mut kinds = Vec::new();
-    let mut positions = Vec::new();
-    let mut mrope_t: Vec<i32> = Vec::new();
-    let mut mrope_h: Vec<i32> = Vec::new();
-    let mut mrope_w: Vec<i32> = Vec::new();
-    let mut media_spans = Vec::new();
-    let mut media_layouts = Vec::new();
-    let mut turn_boundaries = Vec::new();
-    let mut next_pos = 0i32;
-    let mut effective_prompt = String::new();
+    let mut out = PromptBuilder::new(tok);
     let mut system_prefix_len = 0usize;
 
-    let sync_text_mrope = |positions: &[i32],
-                           mt: &mut Vec<i32>,
-                           mh: &mut Vec<i32>,
-                           mw: &mut Vec<i32>| {
-        for &p in &positions[mt.len()..] {
-            mt.push(p);
-            mh.push(p);
-            mw.push(p);
-        }
-    };
-
+    if !effort.is_empty() && !matches!(chat.turns.first(), Some(Turn::System(_))) {
+        out.control("<|im_start|>");
+        out.text("system\n");
+        out.text(effort);
+        out.close();
+        system_prefix_len = out.len();
+    }
     for (turn_idx, turn) in chat.turns.iter().enumerate() {
         match turn {
             Turn::System(sys) => {
-                push_control_str(
-                    tok,
-                    "<|im_start|>",
-                    &mut ids,
-                    &mut kinds,
-                    &mut positions,
-                    &mut next_pos,
-                );
-                push_untrusted_text(
-                    tok,
-                    "system\n",
-                    &mut ids,
-                    &mut kinds,
-                    &mut positions,
-                    &mut next_pos,
-                );
-                push_untrusted_text(
-                    tok,
-                    sys,
-                    &mut ids,
-                    &mut kinds,
-                    &mut positions,
-                    &mut next_pos,
-                );
-                if let Some(tools) = chat.tools
-                    && !tools.trim().is_empty()
-                {
-                    push_untrusted_text(
-                        tok,
-                        &format!("\n<tools>\n{tools}\n</tools>"),
-                        &mut ids,
-                        &mut kinds,
-                        &mut positions,
-                        &mut next_pos,
-                    );
+                out.control("<|im_start|>");
+                out.text("system\n");
+                let sys = trimmed(sys);
+                if turn_idx == 0 && !effort.is_empty() {
+                    out.text(effort);
+                    if !sys.is_empty() {
+                        out.text("\n\n");
+                    }
                 }
-                push_control_str(
-                    tok,
-                    "<|im_end|>",
-                    &mut ids,
-                    &mut kinds,
-                    &mut positions,
-                    &mut next_pos,
-                );
-                push_untrusted_text(
-                    tok,
-                    "\n",
-                    &mut ids,
-                    &mut kinds,
-                    &mut positions,
-                    &mut next_pos,
-                );
+                out.text(&sys);
+                if let Some(tools) = tools {
+                    out.text(&format!("\n<tools>\n{tools}\n</tools>"));
+                }
+                out.close();
                 if turn_idx == 0 {
-                    system_prefix_len = ids.len();
+                    system_prefix_len = out.len();
                 }
-                effective_prompt.push_str(&format!("<|im_start|>system\n{sys}<|im_end|>\n"));
             }
             Turn::User(parts) => {
-                turn_boundaries.push(ids.len());
-                push_control_str(
-                    tok,
-                    "<|im_start|>",
-                    &mut ids,
-                    &mut kinds,
-                    &mut positions,
-                    &mut next_pos,
-                );
-                push_untrusted_text(
-                    tok,
-                    "user\n",
-                    &mut ids,
-                    &mut kinds,
-                    &mut positions,
-                    &mut next_pos,
-                );
-                effective_prompt.push_str("<|im_start|>user\n");
-                for part in *parts {
+                out.open("user");
+                for (i, part) in parts.iter().enumerate() {
                     match part {
                         UserPart::Text(txt) => {
-                            push_untrusted_text(
-                                tok,
-                                txt,
-                                &mut ids,
-                                &mut kinds,
-                                &mut positions,
-                                &mut next_pos,
-                            );
-                            effective_prompt.push_str(txt);
+                            let mut txt: &str = txt;
+                            if dialect.trims && i == 0 {
+                                txt = txt.trim_start();
+                            }
+                            if dialect.trims && i + 1 == parts.len() {
+                                txt = txt.trim_end();
+                            }
+                            out.text(txt);
                         }
                         UserPart::Media(media) => {
                             let Some(mm) = model.media else {
@@ -3264,364 +3415,70 @@ pub(crate) fn render_chat_template(
                                     ),
                                 });
                             };
-                            sync_text_mrope(&positions, &mut mrope_t, &mut mrope_h, &mut mrope_w);
                             let facts = SlotFacts::new(
                                 role,
                                 slot_config.cloned().unwrap_or(serde_json::Value::Null),
                             );
-                            let info = media_to_info(media);
-                            let layout = (mm.layout)(&facts, &info)?;
-                            let span_start = ids.len();
-                            let mut total_span_rows = 0usize;
-                            let is_video = matches!(media, Media::Video { .. });
-                            for (piece_idx, piece) in layout.pieces.iter().enumerate() {
-                                if is_video
-                                    && matches!(piece, MediaPiece::Delimiter(_))
-                                    && let Some(MediaPiece::Span { source, .. }) =
-                                        layout.pieces.get(piece_idx + 1)
-                                    && source.times.len() >= 2
-                                {
-                                    let mid = (source.times[0] + source.times[1]) * 0.5;
-                                    let norm_mid = if mid == 0.0 { 0.0 } else { mid };
-                                    let ts_label = format!("<{norm_mid:.1} seconds>");
-                                    push_untrusted_text(
-                                        tok,
-                                        &ts_label,
-                                        &mut ids,
-                                        &mut kinds,
-                                        &mut positions,
-                                        &mut next_pos,
-                                    );
-                                    sync_text_mrope(
-                                        &positions,
-                                        &mut mrope_t,
-                                        &mut mrope_h,
-                                        &mut mrope_w,
-                                    );
-                                    effective_prompt.push_str(&ts_label);
-                                }
-                                match piece {
-                                    MediaPiece::Delimiter(delims) => {
-                                        for &d in delims {
-                                            ids.push(d);
-                                            kinds.push(TokenKind::Special);
-                                            positions.push(next_pos);
-                                            mrope_t.push(next_pos);
-                                            mrope_h.push(next_pos);
-                                            mrope_w.push(next_pos);
-                                            next_pos += 1;
-                                        }
-                                    }
-                                    MediaPiece::Span {
-                                        positions: mp,
-                                        rows,
-                                        ..
-                                    } => {
-                                        let pad_id = if matches!(media, Media::Video { .. }) {
-                                            tok.token_to_id("<|video_pad|>")
-                                                .or_else(|| tok.token_to_id("<|image_pad|>"))
-                                                .unwrap_or(0)
-                                        } else {
-                                            tok.token_to_id("<|image_pad|>")
-                                                .or_else(|| tok.token_to_id("<|video_pad|>"))
-                                                .unwrap_or(0)
-                                        };
-                                        let r_count = *rows as usize;
-                                        for r in 0..r_count {
-                                            let dt = mp.temporal.get(r).copied().unwrap_or(0);
-                                            let dh = mp.height.get(r).copied().unwrap_or(0);
-                                            let dw = mp.width.get(r).copied().unwrap_or(0);
-                                            ids.push(pad_id);
-                                            kinds.push(TokenKind::Vision);
-                                            positions.push(next_pos + dt);
-                                            mrope_t.push(next_pos + dt);
-                                            mrope_h.push(next_pos + dh);
-                                            mrope_w.push(next_pos + dw);
-                                        }
-                                        let span_advance = mp.dims[0]
-                                            .max(mp.dims[1])
-                                            .max(mp.dims[2])
-                                            .max(1) as i32;
-                                        next_pos += span_advance;
-                                        total_span_rows += r_count;
-                                    }
-                                }
-                            }
-                            let media_index = media_spans.len();
-                            media_spans.push(MediaSpan {
-                                media_index,
-                                media: (*media).clone(),
-                                start: span_start,
-                                len: ids.len() - span_start,
-                                digest: media.content_digest(),
-                            });
-                            media_layouts.push(layout);
-                            effective_prompt.push_str(&format!("<|media:{total_span_rows}|>"));
+                            let layout = (mm.layout)(&facts, &media_to_info(media))?;
+                            out.media(media, layout);
                         }
                     }
                 }
-                push_control_str(
-                    tok,
-                    "<|im_end|>",
-                    &mut ids,
-                    &mut kinds,
-                    &mut positions,
-                    &mut next_pos,
-                );
-                push_untrusted_text(
-                    tok,
-                    "\n",
-                    &mut ids,
-                    &mut kinds,
-                    &mut positions,
-                    &mut next_pos,
-                );
-                effective_prompt.push_str("<|im_end|>\n");
+                out.close();
             }
             Turn::Assistant(parts) => {
-                // Legal checkpoint boundary right before assistant header (Qwen3/3.5/4 spec!).
-                turn_boundaries.push(ids.len());
-                push_control_str(
-                    tok,
-                    "<|im_start|>",
-                    &mut ids,
-                    &mut kinds,
-                    &mut positions,
-                    &mut next_pos,
-                );
-                push_untrusted_text(
-                    tok,
-                    "assistant\n",
-                    &mut ids,
-                    &mut kinds,
-                    &mut positions,
-                    &mut next_pos,
-                );
-                effective_prompt.push_str("<|im_start|>assistant\n");
-                let keep_thinking = last_user_idx.is_none_or(|lu| turn_idx > lu);
+                out.open("assistant");
+                let thought: String = parts
+                    .iter()
+                    .filter_map(|p| match p {
+                        Part::Thinking(t) => Some(t.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                let thought = thought.trim();
+                let after_question = last_user_idx.is_none_or(|lu| turn_idx > lu);
+                if dialect.keeps_thinking
+                    || (after_question && (dialect.trims || !thought.is_empty()))
+                {
+                    out.thinking(thought);
+                }
                 for part in *parts {
                     match part {
-                        Part::Thinking(th) => {
-                            if keep_thinking && !th.is_empty() {
-                                push_control_str(
-                                    tok,
-                                    "<think>",
-                                    &mut ids,
-                                    &mut kinds,
-                                    &mut positions,
-                                    &mut next_pos,
-                                );
-                                push_untrusted_text(
-                                    tok,
-                                    &format!("\n{th}\n"),
-                                    &mut ids,
-                                    &mut kinds,
-                                    &mut positions,
-                                    &mut next_pos,
-                                );
-                                push_control_str(
-                                    tok,
-                                    "</think>",
-                                    &mut ids,
-                                    &mut kinds,
-                                    &mut positions,
-                                    &mut next_pos,
-                                );
-                                push_untrusted_text(
-                                    tok,
-                                    "\n",
-                                    &mut ids,
-                                    &mut kinds,
-                                    &mut positions,
-                                    &mut next_pos,
-                                );
-                                effective_prompt.push_str(&format!("<think>\n{th}\n</think>\n"));
-                            }
-                        }
-                        Part::Text(txt) => {
-                            push_untrusted_text(
-                                tok,
-                                txt,
-                                &mut ids,
-                                &mut kinds,
-                                &mut positions,
-                                &mut next_pos,
-                            );
-                            effective_prompt.push_str(txt);
-                        }
-                        Part::ToolCall {
-                            id,
-                            name,
-                            arguments,
-                        } => {
-                            let body = format!(
-                                "<tool_call>\n{{\"id\":{},\"name\":{},\"arguments\":{}}}\n</tool_call>\n",
-                                serde_json::to_string(id).unwrap_or_else(|_| "\"\"".into()),
-                                serde_json::to_string(name).unwrap_or_else(|_| "\"\"".into()),
-                                arguments
-                            );
-                            push_untrusted_text(
-                                tok,
-                                &body,
-                                &mut ids,
-                                &mut kinds,
-                                &mut positions,
-                                &mut next_pos,
-                            );
-                            effective_prompt.push_str(&body);
-                        }
+                        Part::Thinking(_) => {}
+                        Part::Text(txt) => out.text(&trimmed(txt)),
+                        Part::ToolCall { id, name, arguments } => out.text(&format!(
+                            "<tool_call>\n{{\"id\":{},\"name\":{},\"arguments\":{}}}\n</tool_call>\n",
+                            serde_json::to_string(id).unwrap_or_else(|_| "\"\"".into()),
+                            serde_json::to_string(name).unwrap_or_else(|_| "\"\"".into()),
+                            arguments
+                        )),
                     }
                 }
-                push_control_str(
-                    tok,
-                    "<|im_end|>",
-                    &mut ids,
-                    &mut kinds,
-                    &mut positions,
-                    &mut next_pos,
-                );
-                push_untrusted_text(
-                    tok,
-                    "\n",
-                    &mut ids,
-                    &mut kinds,
-                    &mut positions,
-                    &mut next_pos,
-                );
-                effective_prompt.push_str("<|im_end|>\n");
+                out.close();
             }
             Turn::Tool { id, content } => {
-                turn_boundaries.push(ids.len());
-                push_control_str(
-                    tok,
-                    "<|im_start|>",
-                    &mut ids,
-                    &mut kinds,
-                    &mut positions,
-                    &mut next_pos,
-                );
-                push_untrusted_text(
-                    tok,
-                    "user\n",
-                    &mut ids,
-                    &mut kinds,
-                    &mut positions,
-                    &mut next_pos,
-                );
-                let body = format!("<tool_response id=\"{id}\">\n{content}\n</tool_response>");
-                push_untrusted_text(
-                    tok,
-                    &body,
-                    &mut ids,
-                    &mut kinds,
-                    &mut positions,
-                    &mut next_pos,
-                );
-                push_control_str(
-                    tok,
-                    "<|im_end|>",
-                    &mut ids,
-                    &mut kinds,
-                    &mut positions,
-                    &mut next_pos,
-                );
-                push_untrusted_text(
-                    tok,
-                    "\n",
-                    &mut ids,
-                    &mut kinds,
-                    &mut positions,
-                    &mut next_pos,
-                );
-                effective_prompt.push_str(&format!("<|im_start|>user\n{body}<|im_end|>\n"));
+                out.open("user");
+                out.text(&format!("<tool_response id=\"{id}\">\n{content}\n</tool_response>"));
+                out.close();
             }
         }
     }
 
     let mut generation_prefix = String::new();
     if chat.generation_prompt {
-        turn_boundaries.push(ids.len());
-        push_control_str(
-            tok,
-            "<|im_start|>",
-            &mut ids,
-            &mut kinds,
-            &mut positions,
-            &mut next_pos,
-        );
-        push_untrusted_text(
-            tok,
-            "assistant\n",
-            &mut ids,
-            &mut kinds,
-            &mut positions,
-            &mut next_pos,
-        );
-        effective_prompt.push_str("<|im_start|>assistant\n");
+        out.open("assistant");
         match chat.reasoning {
-            Reasoning::Off => {
-                push_control_str(
-                    tok,
-                    "<think>",
-                    &mut ids,
-                    &mut kinds,
-                    &mut positions,
-                    &mut next_pos,
-                );
-                push_untrusted_text(
-                    tok,
-                    "\n\n",
-                    &mut ids,
-                    &mut kinds,
-                    &mut positions,
-                    &mut next_pos,
-                );
-                push_control_str(
-                    tok,
-                    "</think>",
-                    &mut ids,
-                    &mut kinds,
-                    &mut positions,
-                    &mut next_pos,
-                );
-                push_untrusted_text(
-                    tok,
-                    "\n\n",
-                    &mut ids,
-                    &mut kinds,
-                    &mut positions,
-                    &mut next_pos,
-                );
-                effective_prompt.push_str("<think>\n\n</think>\n\n");
-            }
-            Reasoning::On
-            | Reasoning::Minimal
-            | Reasoning::Low
-            | Reasoning::Medium
-            | Reasoning::High
-            | Reasoning::XHigh => {
-                push_control_str(
-                    tok,
-                    "<think>",
-                    &mut ids,
-                    &mut kinds,
-                    &mut positions,
-                    &mut next_pos,
-                );
-                push_untrusted_text(
-                    tok,
-                    "\n",
-                    &mut ids,
-                    &mut kinds,
-                    &mut positions,
-                    &mut next_pos,
-                );
-                effective_prompt.push_str("<think>\n");
+            Reasoning::Off if dialect.closes_thinking => out.thinking(""),
+            Reasoning::Off | Reasoning::Default => {}
+            _ if dialect.opens_thinking => {
+                out.control("<think>");
+                out.text("\n");
                 generation_prefix.push_str("<think>\n");
             }
-            Reasoning::Default => {}
+            _ => {}
         }
     }
+    out.len();
 
     let template_id = match tok.chat_template() {
         Some(tmpl) => {
@@ -3636,28 +3493,22 @@ pub(crate) fn render_chat_template(
         }
         None => "chatml-qwen3/1".to_owned(),
     };
-
-    sync_text_mrope(&positions, &mut mrope_t, &mut mrope_h, &mut mrope_w);
-    let mrope_positions = if !media_spans.is_empty() {
-        Some(pack_mrope_planes(&mrope_t, &mrope_h, &mrope_w))
-    } else {
-        None
-    };
-
+    let mrope_positions = (!out.media_spans.is_empty())
+        .then(|| pack_mrope_planes(&out.mrope_t, &out.mrope_h, &out.mrope_w));
     let toks = Tokens::from_parts(
-        ids,
-        media_spans,
-        kinds,
-        positions,
-        turn_boundaries,
+        out.ids,
+        out.media_spans,
+        out.kinds,
+        out.positions,
+        out.turn_boundaries,
         Some(role.to_owned()),
         Some(tok.vocab_size()),
         Some(template_id),
         generation_prefix,
-        effective_prompt,
+        out.rendered,
         system_prefix_len,
     )
-    .with_media_mrope(media_layouts, mrope_positions, next_pos);
+    .with_media_mrope(out.media_layouts, mrope_positions, out.next_pos);
     toks.validate_vocab(tok.vocab_size())?;
     Ok(toks)
 }
@@ -3761,30 +3612,30 @@ fn deterministic_u01_domain(seed: u64, branch: u64, ordinal: u64, domain: u64) -
     ((h >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
 }
 
-fn apply_penalties(logits: &mut [f32], history: &[u32], penalties: &Penalties) {
-    let has_penalties = penalties.presence != 0.0
-        || penalties.frequency != 0.0
-        || (penalties.repeat - 1.0).abs() > f32::EPSILON;
-    if !has_penalties || penalties.last_n == 0 || history.is_empty() {
+fn apply_penalties(logits: &mut [f32], history: &[u32], prompt_len: usize, penalties: &Penalties) {
+    let repeats = (penalties.repeat - 1.0).abs() > f32::EPSILON;
+    if penalties.last_n == 0
+        || (penalties.presence == 0.0 && penalties.frequency == 0.0 && !repeats)
+    {
         return;
     }
     let window_start = history.len().saturating_sub(penalties.last_n as usize);
+    if repeats {
+        let seen: HashSet<u32> = history[window_start..].iter().copied().collect();
+        for id in seen {
+            if let Some(slot) = logits.get_mut(id as usize).filter(|v| v.is_finite()) {
+                *slot = if *slot > 0.0 { *slot / penalties.repeat } else { *slot * penalties.repeat };
+            }
+        }
+    }
+    // As vLLM and the OpenAI API define them, these two cover only the reply being written:
+    // counting the conversation would push a long chat away from its own common words.
     let mut counts: HashMap<u32, u32> = HashMap::new();
-    for &id in &history[window_start..] {
+    for &id in &history[window_start.max(prompt_len).min(history.len())..] {
         *counts.entry(id).or_insert(0) += 1;
     }
     for (id, count) in counts {
-        if let Some(slot) = logits.get_mut(id as usize) {
-            if !slot.is_finite() {
-                continue;
-            }
-            if (penalties.repeat - 1.0).abs() > f32::EPSILON {
-                if *slot > 0.0 {
-                    *slot /= penalties.repeat;
-                } else {
-                    *slot *= penalties.repeat;
-                }
-            }
+        if let Some(slot) = logits.get_mut(id as usize).filter(|v| v.is_finite()) {
             *slot -= penalties.frequency * (count as f32) + penalties.presence;
         }
     }
@@ -4309,6 +4160,26 @@ fn validate_final_grammar(grammar: Option<&Grammar>, visible_text: &str) -> Auth
     }
 }
 
+/// The `k` highest finite logits (all of them for 0), best first, ties to the lower token.
+fn top_candidates(logits: &[f32], k: usize) -> Vec<(usize, f32)> {
+    let finite = logits.iter().copied().enumerate().filter(|(_, v)| v.is_finite());
+    if k == 0 || k >= logits.len() {
+        let mut all: Vec<(usize, f32)> = finite.collect();
+        all.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        return all;
+    }
+    // One pass over the vocabulary: sorting all of it would cost more than the model's own step.
+    let mut best: Vec<(usize, f32)> = Vec::with_capacity(k + 1);
+    for (id, v) in finite {
+        if best.len() == k && v <= best[k - 1].1 {
+            continue;
+        }
+        best.insert(best.partition_point(|b| b.1 >= v), (id, v));
+        best.truncate(k);
+    }
+    best
+}
+
 fn active_sampling_params(opts: &GenerateOptions) -> AuthorResult<Option<(f32, u32, f32, f32, u64)>> {
     match opts.sampling {
         Sampling::Greedy => Ok(None),
@@ -4468,19 +4339,21 @@ fn validate_unmasked_logits(logits: &[f32]) -> AuthorResult<()> {
             detail: "empty logits vector".into(),
         });
     }
-    if logits.iter().any(|v| v.is_nan()) {
-        return Err(AuthorError::InvalidOp {
-            op: "Request::generate".into(),
-            detail: "NaN detected in unmasked logits".into(),
-        });
+    refuse_nan_and_inf(logits, "unmasked")
+}
+
+/// One pass over the vocabulary without an early exit, so it vectorizes.
+fn refuse_nan_and_inf(logits: &[f32], which: &str) -> AuthorResult<()> {
+    let (nan, inf) = logits.iter().fold((false, false), |(nan, inf), &v| {
+        (nan | v.is_nan(), inf | (v == f32::INFINITY))
+    });
+    if !nan && !inf {
+        return Ok(());
     }
-    if logits.iter().any(|&v| v == f32::INFINITY) {
-        return Err(AuthorError::InvalidOp {
-            op: "Request::generate".into(),
-            detail: "+Inf detected in unmasked logits".into(),
-        });
-    }
-    Ok(())
+    Err(AuthorError::InvalidOp {
+        op: "Request::generate".into(),
+        detail: format!("{} detected in {which} logits", if nan { "NaN" } else { "+Inf" }),
+    })
 }
 
 /// Apply penalties, grammar/host masks, temperature scaling, `top_k`, softmax, `min_p`, and
@@ -4491,6 +4364,7 @@ fn build_filtered_sample_probs(
     host: &mut (dyn RequestHost + '_),
     logits: &mut [f32],
     history: &[u32],
+    prompt_len: usize,
     opts: &GenerateOptions,
     tok: &Tokenizer,
     generated_so_far: &str,
@@ -4501,46 +4375,28 @@ fn build_filtered_sample_probs(
     min_p: f32,
 ) -> AuthorResult<Vec<(usize, f64)>> {
     validate_unmasked_logits(logits)?;
-    apply_penalties(logits, history, &opts.penalties);
+    apply_penalties(logits, history, prompt_len, &opts.penalties);
     apply_grammar_mask(logits, opts.grammar.as_ref(), tok, generated_so_far, in_thinking)?;
     host.apply_logit_filter(logits)?;
 
+    refuse_nan_and_inf(logits, "masked")?;
+
     let temp_f64 = f64::from(temperature);
-    let mut candidates: Vec<(usize, f64)> = Vec::new();
-    for (i, &v) in logits.iter().enumerate() {
-        if v.is_nan() {
-            return Err(AuthorError::InvalidOp {
-                op: "Request::generate".into(),
-                detail: "NaN detected in masked logits".into(),
-            });
-        }
-        if v == f32::INFINITY {
-            return Err(AuthorError::InvalidOp {
-                op: "Request::generate".into(),
-                detail: "+Inf detected in masked logits".into(),
-            });
-        }
-        if v.is_finite() {
-            let scaled = f64::from(v) / temp_f64;
-            if !scaled.is_finite() {
-                return Err(AuthorError::InvalidOp {
-                    op: "Request::generate".into(),
-                    detail: "non-finite logit after temperature scaling".into(),
-                });
-            }
-            candidates.push((i, scaled));
-        }
-    }
+    let candidates: Vec<(usize, f64)> = top_candidates(logits, top_k as usize)
+        .into_iter()
+        .map(|(i, l)| (i, f64::from(l) / temp_f64))
+        .collect();
     if candidates.is_empty() {
         return Err(AuthorError::InvalidOp {
             op: "Request::generate".into(),
             detail: "no finite legal token remains after masking".into(),
         });
     }
-    // Sort descending by logit, tie-breaking deterministically by token ID ascending.
-    candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    if top_k > 0 && candidates.len() > top_k as usize {
-        candidates.truncate(top_k as usize);
+    if candidates.iter().any(|(_, l)| !l.is_finite()) {
+        return Err(AuthorError::InvalidOp {
+            op: "Request::generate".into(),
+            detail: "non-finite logit after temperature scaling".into(),
+        });
     }
     let max_l = candidates[0].1;
     let mut probs: Vec<(usize, f64)> = candidates
@@ -4589,6 +4445,7 @@ fn select_next_token(
     host: &mut (dyn RequestHost + '_),
     logits: &mut [f32],
     history: &[u32],
+    prompt_len: usize,
     opts: &GenerateOptions,
     tok: &Tokenizer,
     generated_so_far: &str,
@@ -4601,6 +4458,7 @@ fn select_next_token(
             host,
             logits,
             history,
+            prompt_len,
             opts,
             tok,
             generated_so_far,
@@ -4624,7 +4482,7 @@ fn select_next_token(
 
     validate_unmasked_logits(logits)?;
     // Apply penalties BEFORE BOTH Greedy and Sample (Codex review / f0fb08ccc).
-    apply_penalties(logits, history, &opts.penalties);
+    apply_penalties(logits, history, prompt_len, &opts.penalties);
     apply_grammar_mask(logits, opts.grammar.as_ref(), tok, generated_so_far, in_thinking)?;
     host.apply_logit_filter(logits)?;
 
@@ -4689,6 +4547,8 @@ struct StreamAccumulator {
     /// visible answer text starts or a thinking block closes, literal `<think>` later in text
     /// passes through verbatim as normal `Part::Text` (Claude review #3).
     allow_thinking_open: bool,
+    /// The newlines right after a thinking tag belong to the template, not to what was said.
+    skip_newlines: bool,
     utf8_pending: Vec<u8>,
     holdback: String,
     stop_strings: Vec<String>,
@@ -4708,6 +4568,7 @@ impl StreamAccumulator {
             item,
             in_thinking,
             allow_thinking_open,
+            skip_newlines: in_thinking,
             utf8_pending: Vec::new(),
             holdback: String::new(),
             stop_strings,
@@ -4729,9 +4590,11 @@ impl StreamAccumulator {
         is_thinking: bool,
         host: Option<&mut (dyn RequestHost + '_)>,
     ) {
+        let chunk = if self.skip_newlines { chunk.trim_start_matches('\n') } else { chunk };
         if chunk.is_empty() {
             return;
         }
+        self.skip_newlines = false;
         if !is_thinking {
             if !chunk.trim().is_empty() {
                 self.allow_thinking_open = false;
@@ -4788,6 +4651,7 @@ impl StreamAccumulator {
                     self.emit_chunk(&rest[..pos], true, host.as_deref_mut());
                     self.in_thinking = false;
                     self.allow_thinking_open = false;
+                    self.skip_newlines = true;
                     rest = &rest[pos + "</think>".len()..];
                 } else {
                     self.emit_chunk(rest, true, host.as_deref_mut());
@@ -4801,6 +4665,7 @@ impl StreamAccumulator {
                     self.emit_chunk(before, false, host.as_deref_mut());
                     self.in_thinking = true;
                     self.allow_thinking_open = false;
+                    self.skip_newlines = true;
                     rest = &rest[pos + "<think>".len()..];
                 } else {
                     // Visible non-whitespace text preceded `<think>`, so treat `<think>` literally!
@@ -9367,6 +9232,14 @@ fn prefix_input(
         adapter_digest,
         template_id: session.history.template_id().map(str::to_owned),
         consumed: c,
+        next_turn_at: session
+            .history
+            .turn_boundaries()
+            .iter()
+            .copied()
+            .rfind(|&b| b > 0 && b <= c)
+            .unwrap_or(c),
+        is_system: c == session.history.system_prefix_len(),
         tokens: session.history.ids()[..c].to_vec(),
         positions: session.history.positions()[..c].to_vec(),
         mrope_positions: session.history.slice_mrope_positions(c),
@@ -9677,20 +9550,11 @@ pub(crate) fn start_generate<'s, 'r>(
             .get("has_mtp_draft")
             .and_then(serde_json::Value::as_bool)
             == Some(true);
-        // Upfront context-limit enforcement (Claude review #6): refuse when `prompt + max_tokens`
-        // exceeds the model's declared context limit BEFORE touching KV or GPU!
+        // A reply stops at the context limit; only a prompt that leaves it no room is refused.
         if let Some(limit) = max_ctx
-            && (prompt.len() > limit
-                || prompt.len().saturating_add(opts.max_tokens as usize) > limit)
+            && prompt.len() + usize::from(opts.max_tokens > 0) > limit
         {
-            return Err(AuthorError::InvalidOp {
-                op: "Request::generate".into(),
-                detail: format!(
-                    "context_length_exceeded: prompt ({}) + max_tokens ({}) exceeds model context limit ({limit})",
-                    prompt.len(),
-                    opts.max_tokens
-                ),
-            });
+            return Err(AuthorError::ContextLengthExceeded { prompt: prompt.len(), limit });
         }
         // Upfront speculative draft capability validation BEFORE mutating `session` (Codex P4.3/P4.4):
         // refuse missing draft heads or unsupported multimodal speculation cleanly without touching
@@ -9808,9 +9672,13 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
         if !matches!(stop_reason, StopReason::Cancelled) {
             validate_final_grammar(opts.grammar.as_ref(), &text)?;
         }
+        // The template writes a finished answer differently from how it was generated, so recurrent
+        // state taken after one can never be resumed: the point before the answer is the one to keep.
+        let resumable = session.gdn_states.is_empty() && session.conv_histories.is_empty()
+            || session.history.turn_boundaries().is_empty();
         publish_prefixes(
             host,
-            staged_prefixes.iter().chain(std::iter::once(session)),
+            staged_prefixes.iter().chain(resumable.then_some(session)),
             model,
             st.config_digest,
         )?;
@@ -9888,13 +9756,16 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     // ShiftedOwnKv draft head + `has_mtp_draft == true` + no grammar/logit filter
                     // + text-only prompt + ample VRAM headroom (`>= 1.5 GiB`, zero host-spilled
                     // KV/recurrent handles) + `max_tokens > 2`. Otherwise `Auto` silently falls
-                    // back to lockstep (`k = 0`) without failing the request.
+                    // back to lockstep (`k = 0`) without failing the request. A `.reusable()`
+                    // session stays lockstep too: a saved prefix doesn't hold the draft head's
+                    // K/V, so drafting would read the whole conversation again every turn.
                     // Whenever ANY grammar or stateful host logit filter is active, stay strictly
                     // lockstep so uncommitted speculative groups can never mutate filter cursors!
                     let has_any_filter = self.opts.grammar.is_some() || host.has_logit_filter();
                     let has_diagnostic_rounds = !self.session.diagnostic_draft_rounds.is_empty();
                     let is_auto_draft = matches!(self.opts.draft, DraftPolicy::Auto);
                     let auto_eligible = is_auto_draft
+                        && !self.session.reusable
                         && !has_any_filter
                         && has_mtp_draft
                         && matches!(
@@ -10570,6 +10441,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                 host,
                                 &mut logits,
                                 self.session.history.ids(),
+                                st.prompt_count as usize,
                                 &self.opts,
                                 &st.tok,
                                 &st.stream_acc.visible_text,
@@ -10657,6 +10529,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                 host,
                                 &mut logits,
                                 self.session.history.ids(),
+                                st.prompt_count as usize,
                                 &self.opts,
                                 &st.tok,
                                 &st.stream_acc.visible_text,
@@ -10812,6 +10685,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                                 host,
                                                 &mut d_logits,
                                                 &draft_probe_hist,
+                                                st.prompt_count as usize,
                                                 &self.opts,
                                                 &st.tok,
                                                 &st.stream_acc.visible_text,
@@ -10838,6 +10712,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                                 host,
                                                 &mut d_logits,
                                                 &draft_probe_hist,
+                                                st.prompt_count as usize,
                                                 &self.opts,
                                                 &st.tok,
                                                 &st.stream_acc.visible_text,
@@ -11013,6 +10888,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                         host,
                                         &mut row_logits,
                                         &probe_history_ids,
+                                        st.prompt_count as usize,
                                         &self.opts,
                                         &st.tok,
                                         &probe_stream.visible_text,
@@ -11052,6 +10928,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                         host,
                                         &mut row_logits,
                                         &probe_history_ids,
+                                        st.prompt_count as usize,
                                         &self.opts,
                                         &st.tok,
                                         &probe_stream.visible_text,
@@ -11122,6 +10999,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                         host,
                                         &mut bonus_logits,
                                         &probe_history_ids,
+                                        st.prompt_count as usize,
                                         &self.opts,
                                         &st.tok,
                                         &probe_stream.visible_text,
@@ -12213,6 +12091,35 @@ mod mtp_auto_tests {
         assert!(matches!(err_no_mtp, Err(AuthorError::Unsupported { .. })));
         let (err_mm, _) = run_case(cfg_true, 4 << 30, None, false, &mm_toks, &opts_force);
         assert!(matches!(err_mm, Err(AuthorError::Unsupported { .. })));
+    }
+
+    #[test]
+    fn draft_policy_auto_keeps_the_saved_prefix_of_a_chat() {
+        let head = peaked_head(5, 4.0);
+        let store = make_weights(head.clone(), head);
+        let mut sess = make_session(Arc::clone(&store), 4 << 30, None);
+        let mut host = SessionRequestHost::new(&mut sess)
+            .with_resolver(store.as_ref())
+            .with_slot_config("m", &serde_json::json!({"has_mtp_draft": true}))
+            .unwrap()
+            .with_tokenizer("m", tiny_tokenizer());
+        let opts = GenerateOptions {
+            max_tokens: 4,
+            draft: DraftPolicy::Auto,
+            ..GenerateOptions::default()
+        };
+        let mut ids = vec![2, 3, 4];
+        for turn in 0..2 {
+            let prompt = Tokens::from_ids(&ids);
+            let out = with_request(&mut host, |req| {
+                let mut s = req.session("m").reusable();
+                block_on(req.generate(&mut s, &prompt, &TINY_MTP_LM, &opts))
+            })
+            .unwrap();
+            assert_eq!(out.usage.cached > 0, turn > 0, "turn {turn}");
+            ids.extend(&out.tokens);
+            ids.push(3);
+        }
     }
 
     #[test]

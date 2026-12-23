@@ -529,6 +529,10 @@ export interface RunEvent {
   output_index?: number;
   item_id?: string;
   delta?: string;
+  /** Which attempt at the run says `delta`: a later one starts every item's words over. */
+  attempt?: number;
+  /** Where `delta` begins in its item's words, in UTF-8 bytes. */
+  byte_offset?: number;
   progress?: Progress;
   reason?: string;
   level?: string;
@@ -727,19 +731,21 @@ export function parseJsonPayload(rawText: string): JsonValue {
   }
 }
 
-export function extractTextResult(result: JsonValue | undefined, streamedText = ""): string | null {
+/** The words a result answers with: a language model's first text, else those of a field that usually holds them. */
+function answerOf(result: JsonValue | undefined): string | undefined {
   if (typeof result === "string") {
     return result;
   }
-  if (result !== null && typeof result === "object" && !Array.isArray(result)) {
-    for (const key of ["text", "response", "output", "content", "answer"]) {
-      const candidate = result[key];
-      if (typeof candidate === "string") {
-        return candidate;
-      }
-    }
+  if (result === undefined || result === null || typeof result !== "object" || Array.isArray(result)) {
+    return undefined;
   }
-  return streamedText.length > 0 ? streamedText : null;
+  const first = Array.isArray(result.texts) ? result.texts[0] : undefined;
+  const fields = ["text", "response", "output", "content", "answer"].map((key) => result[key]);
+  return [first, ...fields].find((words) => typeof words === "string");
+}
+
+export function extractTextResult(result: JsonValue | undefined, streamedText = ""): string | null {
+  return answerOf(result) ?? (streamedText.length > 0 ? streamedText : null);
 }
 
 export function extractStructuredJson(
@@ -749,7 +755,7 @@ export function extractStructuredJson(
 ): JsonValue | undefined {
   if (result !== null && typeof result === "object" && !Array.isArray(result)) {
     if (result.json !== undefined && result.json !== null) {
-      return typeof result.json === "string" ? parseJsonPayload(result.json) : result.json;
+      return typeof result.json === "string" && !Array.isArray(result.texts) ? parseJsonPayload(result.json) : result.json;
     }
     if (
       schema &&
@@ -762,19 +768,13 @@ export function extractStructuredJson(
         return result;
       }
     }
-    for (const key of ["text", "response", "output", "content", "answer"]) {
-      const candidate = result[key];
-      if (typeof candidate === "string") {
-        return parseJsonPayload(candidate);
-      }
-    }
-    return result;
   }
-  if (Array.isArray(result)) {
-    return result;
+  const answer = answerOf(result);
+  if (answer !== undefined) {
+    return parseJsonPayload(answer);
   }
-  if (typeof result === "string") {
-    return parseJsonPayload(result);
+  if (result !== null && typeof result === "object") {
+    return result;
   }
   if (streamedText.length > 0) {
     return parseJsonPayload(streamedText);

@@ -767,6 +767,7 @@ fn build_routing_ask(ask: &RunRequest, system: &str, user: &str) -> RunRequest {
         "temperature".into(),
         serde_json::Value::from(f64::from(crate::router::ROUTER_TEMPERATURE)),
     );
+    api::builtins::plain_sampling("qwen4/ask", &mut input);
     RunRequest {
         target: "qwen4/ask".to_owned(),
         on: ask.on.clone(),
