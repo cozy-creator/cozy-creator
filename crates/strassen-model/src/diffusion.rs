@@ -265,6 +265,32 @@ pub fn resolve_dit_attention_policy(
     Ok((use_int8, exact_layers))
 }
 
+/// Derive a deterministic non-zero RNG stream ID (`| 1`) from ordered reference content digests
+/// so rectified-flow reference editing / multi-turn edits at the same `seed` never collide with
+/// T2I stream `0` (`self-resonance` fix from `#5418`). Returns `0` when `ref_digests` is empty.
+pub fn reference_conditioned_noise_stream(domain: &str, ref_digests: &[String]) -> u32 {
+    if ref_digests.is_empty() {
+        return 0;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in domain.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for digest in ref_digests {
+        h ^= (digest.len() as u64).wrapping_add(1);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        for &b in digest.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    ((h as u32) ^ ((h >> 32) as u32)) | 1
+}
+
 /// Validate `ctx.attention_backend()`, `ctx.quant_policy()`, and `ctx.profile()` against
 /// `supported`, loudly refusing any explicit policy the `strassen::author` path cannot honor (`#5355`).
 pub fn validate_author_request_policy(

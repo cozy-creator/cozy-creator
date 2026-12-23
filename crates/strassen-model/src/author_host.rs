@@ -24,9 +24,9 @@ use strassen::adapter::LoraSet;
 use strassen::engine::WarmCacheReclaimGuard;
 use strassen::author::facade::{SessionRequestHost, with_request};
 use strassen::author::{
-    AdapterOverlay, Artifact, ArtifactStore, AuthorError, AuthorResult, AuthorSession,
-    CheckpointMount, CheckpointWeightStore, ComputeHost, EncodedHostOutput, HostTensor, LayerPack,
-    Media, OperationId, OperationRegistry, RequestSpec, Tap, Template, TextEncode, TextEncoderRole,
+    AdapterOverlay, ArtifactStore, AuthorError, AuthorResult, AuthorSession, CheckpointMount,
+    CheckpointWeightStore, ComputeHost, EncodedHostOutput, HostTensor, LayerPack, Media,
+    OperationId, OperationRegistry, RequestSpec, Tap, Template, TextEncode, TextEncoderRole,
     TextMeta, TokenKind, WeightSlot,
 };
 use strassen::exec::{
@@ -36,7 +36,8 @@ use strassen::exec::{
 use strassen::prelude::{DType, HostImage, Image, Images, Request, TensorDesc};
 use strassen::tokenizer::Tokenizer;
 use strassen_components::vae::autoencoder_kl_net::mount_autoencoder_kl_slot;
-use strassen_media::image::decode_image_file_rgb;
+use strassen_components::vae::{QwenImage21VaeConfig, mount_qwen_image_vae_bf16};
+use strassen_media::image::decode_image_file_rgba;
 
 use crate::ctx::RunCtx;
 use crate::entrypoint_pkg::{
@@ -805,6 +806,7 @@ pub struct HostAuthorSession {
     /// new session with no adapters on a reused store ALWAYS clears prior overlays & invalidates
     /// backend bindings; `cr-444` P0-1).
     active_adapter_fingerprint: Option<[u8; 32]>,
+    active_companion_slices_fingerprint: Option<[u8; 32]>,
     text_encode_template: Option<TextEncodeRequest>,
     text_backend_id: String,
 }
@@ -860,6 +862,7 @@ impl HostAuthorSession {
             role_adapters: BTreeMap::new(),
             next_request_id: 1,
             active_adapter_fingerprint: Some([0u8; 32]),
+            active_companion_slices_fingerprint: Some([0u8; 32]),
             text_encode_template: None,
             text_backend_id: "run-ctx-text-encoder".to_owned(),
         }
@@ -1169,6 +1172,62 @@ impl HostAuthorSession {
                     })?;
                     let vae_cfg_json = serde_json::to_value(&vae_cfg).map_err(|e| {
                         ModelError::Weights(format!("serialize VAE config: {e}"))
+                    })?;
+                    self.declared_roles.insert(slot.slot_name.clone());
+                    self.slot_configs
+                        .insert(slot.slot_name.clone(), vae_cfg_json);
+                }
+                SlotMountKind::QwenImageVae {
+                    preferred_components,
+                    fallback_from_primary,
+                } => {
+                    let ckpt_opt = resolve_ckpt().or_else(|| {
+                        (*fallback_from_primary)
+                            .then(|| {
+                                weights
+                                    .checkpoint("transformer")
+                                    .or_else(|| weights.checkpoint("model"))
+                            })
+                            .flatten()
+                    });
+                    let Some(ckpt) = ckpt_opt else {
+                        if slot.required {
+                            return Err(ModelError::Weights(format!(
+                                "missing required Qwen-Image VAE checkpoint slot `{}`",
+                                slot.weight_slot
+                            )));
+                        }
+                        continue;
+                    };
+                    let comp_name = preferred_components
+                        .iter()
+                        .find(|c| ckpt.header().component(c).is_some())
+                        .map(String::as_str)
+                        .or_else(|| {
+                            weights
+                                .component_name(&slot.weight_slot)
+                                .filter(|c| ckpt.header().component(c).is_some())
+                        })
+                        .unwrap_or("vae");
+                    let vae_cfg = ckpt
+                        .component(comp_name)
+                        .ok()
+                        .and_then(|c| QwenImage21VaeConfig::from_component(c).ok())
+                        .unwrap_or_else(QwenImage21VaeConfig::qwen_image_21);
+                    mount_qwen_image_vae_bf16(
+                        &self.store,
+                        &slot.slot_name,
+                        Arc::clone(ckpt),
+                        comp_name,
+                    )
+                    .map_err(|e| {
+                        ModelError::Weights(format!(
+                            "mount Qwen-Image VAE slot `{}`: {e}",
+                            slot.slot_name
+                        ))
+                    })?;
+                    let vae_cfg_json = serde_json::to_value(&vae_cfg).map_err(|e| {
+                        ModelError::Weights(format!("serialize Qwen-Image VAE config: {e}"))
                     })?;
                     self.declared_roles.insert(slot.slot_name.clone());
                     self.slot_configs
@@ -1663,9 +1722,10 @@ impl HostAuthorSession {
     ) -> Result<(serde_json::Value, u64)> {
         let _artifact_cleanup = ArtifactCleanupGuard::arm(Arc::clone(&self.artifacts));
 
-        // 1. Stage declared reference / input media into ArtifactStore ONCE under their exact IDs.
+        // 1. Stage declared reference / input media into ArtifactStore ONCE under their exact IDs
+        //    preserving full RGBA alpha so transparent editing models receive exact alpha channels.
         for staged in &hints.staged_media {
-            let (width, height, rgb) = decode_image_file_rgb(&staged.path).map_err(|e| {
+            let (width, height, rgba) = decode_image_file_rgba(&staged.path).map_err(|e| {
                 ModelError::Execution(format!(
                     "decode staged image `{}` ({}): {e}",
                     staged.artifact_id,
@@ -1674,7 +1734,7 @@ impl HostAuthorSession {
             })?;
             let raw_bytes = std::fs::read(&staged.path).unwrap_or_default();
             let host_img =
-                HostImage::from_rgb8(width, height, rgb).map_err(map_author_error)?;
+                HostImage::from_rgba8(width, height, rgba).map_err(map_author_error)?;
             self.artifacts
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -2148,6 +2208,52 @@ impl HostAuthorSession {
         self.sync_lora_set(loras)
     }
 
+    /// Synchronize an explicit [`LoraSet`] together with optional companion dim-0 slice overrides
+    /// (e.g. Fun-Acc PDD per-step heads) and companion slot config in one atomic transaction.
+    pub fn sync_loras_with_dim0_slices(
+        &mut self,
+        loras: &Arc<LoraSet>,
+        slot_slices: Option<(&str, &str, Option<&HostTensor>)>,
+        slot_config: Option<(&str, Option<serde_json::Value>)>,
+    ) -> Result<bool> {
+        let incoming_lora_fp = compute_lora_set_digest(loras);
+        let incoming_slices_fp =
+            compute_companion_slices_digest(slot_slices, slot_config.as_ref());
+        if self.active_adapter_fingerprint == Some(incoming_lora_fp)
+            && self.active_companion_slices_fingerprint == Some(incoming_slices_fp)
+        {
+            return Ok(false);
+        }
+
+        let is_empty = loras.is_empty() || incoming_lora_fp == [0u8; 32];
+        let stack = if is_empty {
+            Vec::new()
+        } else {
+            vec![(
+                CTX_LORA_ADAPTER_NAME.to_owned(),
+                AdapterOverlay::from_lora_set(Arc::clone(loras)),
+            )]
+        };
+
+        self.set_adapter_stack_with_dim0_slices(stack, slot_slices)?;
+
+        if let Some((slot_name, maybe_cfg)) = slot_config {
+            match maybe_cfg {
+                Some(cfg_val) => {
+                    self.declared_roles.insert(slot_name.to_owned());
+                    self.slot_configs.insert(slot_name.to_owned(), cfg_val);
+                }
+                None => {
+                    self.declared_roles.remove(slot_name);
+                    self.slot_configs.remove(slot_name);
+                }
+            }
+        }
+        self.active_adapter_fingerprint = Some(incoming_lora_fp);
+        self.active_companion_slices_fingerprint = Some(incoming_slices_fp);
+        Ok(true)
+    }
+
     /// Synchronize `ctx.loras()` onto `self.store` atomically (`A8`). Returns `Ok(true)` if the
     /// active adapter state changed on this call.
     fn sync_ctx_loras(&mut self, ctx: &RunCtx<'_>) -> Result<bool> {
@@ -2212,6 +2318,56 @@ impl HostAuthorSession {
         self.active_adapter_fingerprint = Some(incoming_fp);
         Ok(true)
     }
+}
+
+fn compute_companion_slices_digest(
+    slot_slices: Option<(&str, &str, Option<&HostTensor>)>,
+    slot_config: Option<&(&str, Option<serde_json::Value>)>,
+) -> [u8; 32] {
+    let mut h = tensorfs::sha256::Sha256::new();
+    h.update(b"strassen_model.companion_slices/1:");
+    match slot_slices {
+        None => h.update(&[0]),
+        Some((slot, prefix, maybe_tensor)) => {
+            h.update(&[1]);
+            h.update(&(slot.len() as u64).to_le_bytes());
+            h.update(slot.as_bytes());
+            h.update(&(prefix.len() as u64).to_le_bytes());
+            h.update(prefix.as_bytes());
+            match maybe_tensor {
+                None => h.update(&[0]),
+                Some(t) => {
+                    h.update(&[1]);
+                    let dt = format!("{:?}", t.dtype());
+                    h.update(&(dt.len() as u64).to_le_bytes());
+                    h.update(dt.as_bytes());
+                    h.update(&(t.shape().len() as u64).to_le_bytes());
+                    for &dim in t.shape() {
+                        h.update(&(dim as u64).to_le_bytes());
+                    }
+                    h.update(t.bytes());
+                }
+            }
+        }
+    }
+    match slot_config {
+        None => h.update(&[0]),
+        Some((slot, maybe_cfg)) => {
+            h.update(&[1]);
+            h.update(&(slot.len() as u64).to_le_bytes());
+            h.update(slot.as_bytes());
+            match maybe_cfg {
+                None => h.update(&[0]),
+                Some(v) => {
+                    h.update(&[1]);
+                    if let Ok(bytes) = serde_json::to_vec(v) {
+                        h.update(&bytes);
+                    }
+                }
+            }
+        }
+    }
+    h.finish()
 }
 
 #[cfg(test)]

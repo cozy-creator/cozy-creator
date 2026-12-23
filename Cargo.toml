@@ -22,6 +22,7 @@ members = [
     "crates/models/face-detailer",
     "crates/models/face-swap",
     "crates/models/flux-3-klein",
+    "crates/models/qwen-image-2",
     "crates/needs",
     "crates/platform",
     "crates/project-vault",

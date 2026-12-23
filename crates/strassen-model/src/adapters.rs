@@ -1,13 +1,16 @@
 //! Bounded warm adapter state and PEFT / DoRA / composed-view checkpoint loading.
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use strassen::adapter::{
-    LoraAdapter, LoraFormat, LoraLayerDelta, LoraTensorRole, canonicalize_module_key,
+    LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet, LoraTensorRole, canonicalize_module_key,
     f16_bits_to_f32, parse_lora_key,
 };
+use strassen::author::HostTensor;
 use strassen::diffusion::bf16_bits_to_f32;
+use strassen::prelude::DType;
 use strassen::weights::COMPOSED_ADAPTER_GRAPH_ASSET;
 use strassen::{Error, Result};
 use tensorfs::format::Dtype as TensorFsDtype;
@@ -585,6 +588,189 @@ pub fn load_composed_checkpoint_loras(
                 adapter: LoraAdapter::from_layers(label, fmt, strength, deltas),
             });
         }
+    }
+    Ok(out)
+}
+
+/// Canonical tensor key for Fun-Acc per-step PDD output heads (`[steps, out_c, hidden_dim]`).
+pub const PDD_HEADS_KEY: &str = "transformer.proj_out.heads";
+
+/// Weight slot name holding per-step bound PDD output heads (`pdd_head.0..{steps-1}.weight`).
+pub const PDD_SLOT: &str = "pdd";
+
+/// Parsed `pdd_config.json` schedule and head tensor shape for a Fun-Acc PDD overlay.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PddPlan {
+    pub steps: usize,
+    pub sigmas: Vec<f64>,
+    pub heads_shape: [usize; 3],
+}
+
+/// Loaded Fun-Acc PDD overlay (`pdd_config.json` + stacked BF16 `heads` + LoRA excluding `proj_out`).
+#[derive(Debug, Clone)]
+pub struct LoadedPddOverlay {
+    pub plan: PddPlan,
+    pub heads: HostTensor,
+    pub lora: Arc<LoraSet>,
+}
+
+/// Loaded composed adapter view (`model_adapters.json`) carrying an optional PDD overlay + LoRAs.
+#[derive(Debug, Clone, Default)]
+pub struct LoadedComposedPddAdapters {
+    pub pdd: Option<LoadedPddOverlay>,
+    pub loras: Vec<(String, Arc<LoraSet>)>,
+}
+
+/// Parse a `pdd_config.json` asset into a validated [`PddPlan`].
+pub fn read_pdd_plan(raw_json: &[u8]) -> Result<PddPlan> {
+    #[derive(Deserialize)]
+    struct RawPdd {
+        pdd_num_steps: usize,
+        #[serde(default = "default_one")]
+        pdd_block_size: usize,
+        pdd_sigmas: Vec<f64>,
+    }
+    fn default_one() -> usize {
+        1
+    }
+    let parsed: RawPdd = serde_json::from_slice(raw_json)
+        .map_err(|e| Error::Weights(format!("invalid pdd_config.json: {e}")))?;
+    if parsed.pdd_num_steps == 0
+        || parsed.pdd_sigmas.len() != parsed.pdd_num_steps + 1
+        || parsed.pdd_block_size != 1
+    {
+        return Err(Error::Weights(format!(
+            "pdd_config.json has {} sigmas for {} steps (block_size={})",
+            parsed.pdd_sigmas.len(),
+            parsed.pdd_num_steps,
+            parsed.pdd_block_size
+        )));
+    }
+    Ok(PddPlan {
+        steps: parsed.pdd_num_steps,
+        sigmas: parsed.pdd_sigmas,
+        heads_shape: [parsed.pdd_num_steps, 64, 4096],
+    })
+}
+
+/// Returns `true` when `ck` carries Fun-Acc PDD markers (`proj_out.heads` or `pdd_config.json`).
+pub fn checkpoint_has_pdd_markers(ck: &Checkpoint) -> bool {
+    let Some(tf) = ck.header().component("transformer") else {
+        return false;
+    };
+    tf.tensors
+        .iter()
+        .any(|t| t.key == "proj_out.heads" || t.key == PDD_HEADS_KEY)
+        || tf.assets.contains_key("pdd_config.json")
+        || tf.assets.contains_key("transformer/pdd_config.json")
+}
+
+fn read_pdd_heads_from_checkpoint(ck: &Checkpoint) -> Result<HostTensor> {
+    let comp = ck
+        .component("transformer")
+        .map_err(|e| Error::Weights(format!("PDD checkpoint missing `transformer`: {e}")))?;
+    let t = comp
+        .tensors
+        .iter()
+        .find(|t| t.key == "proj_out.heads" || t.key == PDD_HEADS_KEY)
+        .ok_or_else(|| {
+            Error::Weights(format!(
+                "PDD checkpoint missing heads tensor ({PDD_HEADS_KEY:?} or \"proj_out.heads\")"
+            ))
+        })?;
+    let raw = ck
+        .read("transformer", &t.key)
+        .map_err(|e| Error::Weights(format!("read PDD heads {:?}: {e}", t.key)))?;
+    let (shape, vals) = decode_checkpoint_tensor_f32(&t.key, &t.dtype, &t.shape, &raw)?;
+    if shape.len() != 3 || shape.contains(&0) {
+        return Err(Error::Weights(format!(
+            "{:?}: expected non-empty 3D [steps, out_c, hidden_dim], got {shape:?}",
+            t.key
+        )));
+    }
+    if vals.iter().any(|v| !v.is_finite()) {
+        return Err(Error::Weights(
+            "PDD output heads contain non-finite weights".into(),
+        ));
+    }
+    HostTensor::from_f32_as(&vals, shape, DType::Bf16)
+        .map_err(|e| Error::Weights(e.to_string()))
+}
+
+fn read_pdd_plan_from_checkpoint(ck: &Checkpoint) -> Result<PddPlan> {
+    for candidate in ["pdd_config.json", "transformer/pdd_config.json"] {
+        if let Ok(raw) = ck.asset("transformer", candidate) {
+            return read_pdd_plan(&raw);
+        }
+    }
+    for comp in ck.components() {
+        for candidate in ["pdd_config.json", "transformer/pdd_config.json"] {
+            if comp.assets.contains_key(candidate) {
+                let raw = ck.asset(&comp.name, candidate).map_err(|e| {
+                    Error::Weights(format!("read `{}/{candidate}`: {e}", comp.name))
+                })?;
+                return read_pdd_plan(&raw);
+            }
+        }
+    }
+    Err(Error::Weights(
+        "PDD checkpoint missing required asset `transformer/pdd_config.json`".into(),
+    ))
+}
+
+/// Load a standalone Fun-Acc PDD overlay (`pdd_config.json` + `proj_out.heads` + LoRA excluding
+/// `proj_out`) from a TensorFS [`Checkpoint`].
+pub fn load_pdd_overlay_from_checkpoint(
+    ck: &Checkpoint,
+    name: impl Into<String>,
+    strength: f32,
+) -> Result<LoadedPddOverlay> {
+    let mut plan = read_pdd_plan_from_checkpoint(ck)?;
+    let heads = read_pdd_heads_from_checkpoint(ck)?;
+    let shape = heads.shape();
+    if shape[0] != plan.steps {
+        return Err(Error::Weights(format!(
+            "PDD heads step count ({}) != plan steps ({})",
+            shape[0], plan.steps
+        )));
+    }
+    plan.heads_shape = [shape[0], shape[1], shape[2]];
+    let adapter = load_checkpoint_lora_component(ck, "transformer", name, strength, &["proj_out"])?;
+    Ok(LoadedPddOverlay {
+        plan,
+        heads,
+        lora: Arc::new(LoraSet::empty().with_adapter(adapter)),
+    })
+}
+
+/// Load grafted LoRA/DoRA adapters (and optional PDD overlay) from a composed TensorFS view.
+pub fn load_composed_pdd_adapters(ck: &Checkpoint) -> Result<LoadedComposedPddAdapters> {
+    let has_pdd = checkpoint_has_pdd_markers(ck);
+    let loaded = load_composed_checkpoint_loras(ck, "transformer", has_pdd)?;
+    let mut out = LoadedComposedPddAdapters::default();
+    for item in loaded {
+        let lora = Arc::new(LoraSet::empty().with_adapter(item.adapter));
+        if item.is_pdd {
+            let mut plan = read_pdd_plan_from_checkpoint(ck)?;
+            let heads = read_pdd_heads_from_checkpoint(ck)?;
+            let hs = heads.shape();
+            if hs[0] != plan.steps {
+                return Err(Error::Weights(format!(
+                    "PDD heads step count ({}) != plan steps ({})",
+                    hs[0], plan.steps
+                )));
+            }
+            plan.heads_shape = [hs[0], hs[1], hs[2]];
+            out.pdd = Some(LoadedPddOverlay { plan, heads, lora });
+        } else {
+            out.loras.push((item.name, lora));
+        }
+    }
+    if has_pdd && out.pdd.is_none() {
+        return Err(Error::Weights(
+            "composed view carries PDD markers but no matching PDD LoRA adapter could be resolved"
+                .into(),
+        ));
     }
     Ok(out)
 }
