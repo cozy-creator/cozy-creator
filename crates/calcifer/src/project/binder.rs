@@ -764,11 +764,20 @@ impl<'a> Binder<'a> {
             }
         }
         self.bind_inline()?;
-        if !self.bound.payload.contains_key(EDIT_FRAME_FIELD)
-            && let Some(value) = call.fields.get(EDIT_FRAME_FIELD).filter(|v| !v.is_null())
-        {
-            let normalized = validate_edit_frame_value(call.name, value)?;
-            self.bound.payload.insert(EDIT_FRAME_FIELD.to_owned(), normalized);
+        if let Some(value) = self.bound.payload.get_mut(EDIT_FRAME_FIELD) {
+            if !value.is_null() {
+                *value = validate_edit_frame_value(call.name, value)?;
+            }
+        } else if let Some(value) = call.fields.get(EDIT_FRAME_FIELD).filter(|v| !v.is_null()) {
+            if call.own.is_none() {
+                let normalized = validate_edit_frame_value(call.name, value)?;
+                self.bound.payload.insert(EDIT_FRAME_FIELD.to_owned(), normalized);
+            } else {
+                self.warn(format!(
+                    "{}: {} does not support crop/outpaint `edit_frame`, so Cozy ignored it.",
+                    call.name, call.tool
+                ));
+            }
         }
         if call.own.is_none() {
             for &env_key in api::calcifer::tool::RUNTIME_ENVELOPE_FIELDS {
@@ -4922,5 +4931,115 @@ mod tests {
         assert_eq!(bound.payload["lora_mode"], json!("bake"));
         assert_eq!(bound.payload["attention_backend"], json!("cudnn"));
         assert_eq!(bound.payload["edit_frame"], json!({"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0}));
+    }
+
+    #[test]
+    fn canvas_box_forwards_edit_frame_only_when_declared_by_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let sha = format!("sha256:{}", "a".repeat(64));
+        let mut lock = Lock::default();
+        lock.files.insert(
+            sha.clone(),
+            folder::File {
+                sha256: sha.clone(),
+                path: format!("files/{}.png", "a".repeat(64)),
+                here: true,
+                ..Default::default()
+            },
+        );
+        let written = Written {
+            head: vec![],
+            boxes: vec![
+                Boxed {
+                    id: "src-id".into(),
+                    name: "src".into(),
+                    fields: vec![("node_kind".into(), json!("image"))],
+                    at: None,
+                },
+                Boxed {
+                    id: "edit-box-id".into(),
+                    name: "edit_box".into(),
+                    fields: vec![("node_kind".into(), json!("image"))],
+                    at: None,
+                },
+            ],
+        };
+        let doc = Doc::of(&Folder::at(dir.path()), &written, &lock).unwrap();
+        let stand = vec![
+            Standing {
+                state: AssetState::Current(1),
+                files: Some(Files::from([("image".into(), sha.clone())])),
+                inputs: None,
+                reads: vec![],
+                ..Default::default()
+            },
+            Standing::default(),
+        ];
+        let gone = BTreeSet::new();
+        let klein_iface = api::builtins::find("flux-3-klein").unwrap().interface();
+        let klein_image = klein_iface.callables.iter().find(|c| c.name == "image").unwrap();
+        let klein_upscale = klein_iface.callables.iter().find(|c| c.name == "upscale").unwrap();
+
+        // 1. `flux.3-klein/image` declares `edit_frame`: binds cleanly with zero warnings.
+        let image_fields: Map<String, Value> = serde_json::from_value(json!({
+            "prompt": "<edit:src> extend horizon",
+            "edit_frame": {"x": -0.5, "y": 0, "w": 2, "h": 1}
+        }))
+        .unwrap();
+        let bound_image = bind(&Call {
+            name: "edit_box",
+            tool: "flux.3-klein/image",
+            package: "_/flux.3-klein",
+            title: "FLUX.3 Klein",
+            callable: klein_image,
+            fields: &image_fields,
+            reserved: &[],
+            doc: &doc,
+            own: Some(1),
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            enhanced: None,
+        })
+        .unwrap();
+        assert!(bound_image.warnings.is_empty(), "unexpected warnings: {:?}", bound_image.warnings);
+        assert_eq!(bound_image.payload["edit_frame"], json!({"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0}));
+
+        // 2. `flux.3-klein/upscale` does NOT declare `edit_frame`: canvas box must not inject it.
+        let upscale_fields: Map<String, Value> = serde_json::from_value(json!({
+            "image": "<src>",
+            "edit_frame": {"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0}
+        }))
+        .unwrap();
+        let bound_upscale = bind(&Call {
+            name: "edit_box",
+            tool: "flux.3-klein/upscale",
+            package: "_/flux.3-klein",
+            title: "FLUX.3 Klein",
+            callable: klein_upscale,
+            fields: &upscale_fields,
+            reserved: &[],
+            doc: &doc,
+            own: Some(1),
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            enhanced: None,
+        })
+        .unwrap();
+        assert!(
+            !bound_upscale.payload.contains_key("edit_frame"),
+            "undeclared edit_frame must not be injected on canvas box: {:?}",
+            bound_upscale.payload
+        );
+        assert!(
+            bound_upscale.warnings.iter().any(|w| w.contains("edit_frame")),
+            "expected warning when ignoring saved edit_frame on non-edit tool: {:?}",
+            bound_upscale.warnings
+        );
     }
 }

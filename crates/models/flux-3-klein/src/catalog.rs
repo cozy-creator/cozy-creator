@@ -11,7 +11,7 @@ use cozy_plugin_spec::{
 };
 use serde_json::Value;
 
-use crate::shared::IMAGE_RESULT_JSON;
+use crate::shared::{EditFrame, IMAGE_RESULT_JSON};
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate", summary = "Klein Base, 50 steps with CFG 4: text to image, or an edit of up to ten ordered pictures.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
@@ -34,6 +34,8 @@ pub struct GenerateInput {
     pub guidance: Option<f64>,
     #[cozy(omissible)]
     pub negative_prompt: Option<String>,
+    #[cozy(advanced, hidden, type_json = "{\"union\":[\"null\",{\"fields\":[{\"name\":\"x\",\"type\":\"float\"},{\"name\":\"y\",\"type\":\"float\"},{\"name\":\"w\",\"type\":\"float\"},{\"name\":\"h\",\"type\":\"float\"}],\"name\":\"EditFrame\"}]}")]
+    pub edit_frame: Option<EditFrame>,
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
@@ -53,6 +55,8 @@ pub struct GenerateTurboInput {
     pub regions: Option<Vec<Value>>,
     #[cozy(default = true)]
     pub prompt_drafting: bool,
+    #[cozy(advanced, hidden, type_json = "{\"union\":[\"null\",{\"fields\":[{\"name\":\"x\",\"type\":\"float\"},{\"name\":\"y\",\"type\":\"float\"},{\"name\":\"w\",\"type\":\"float\"},{\"name\":\"h\",\"type\":\"float\"}],\"name\":\"EditFrame\"}]}")]
+    pub edit_frame: Option<EditFrame>,
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
@@ -73,6 +77,8 @@ pub struct ImageInput {
     pub regions: Option<Vec<Value>>,
     #[cozy(default = true, advanced, hidden)]
     pub prompt_drafting: bool,
+    #[cozy(advanced, hidden, type_json = "{\"union\":[\"null\",{\"fields\":[{\"name\":\"x\",\"type\":\"float\"},{\"name\":\"y\",\"type\":\"float\"},{\"name\":\"w\",\"type\":\"float\"},{\"name\":\"h\",\"type\":\"float\"}],\"name\":\"EditFrame\"}]}")]
+    pub edit_frame: Option<EditFrame>,
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
