@@ -104,6 +104,14 @@ fn strip_hf_llm_prefixes(mut stem: &str) -> (&str, bool) {
 ///   `mtp.enorm/hnorm/eh_proj/attn_norm/attn_q/k/v/q_norm/k_norm/output/ffn_norm/ffn_gate/up/down/shared_head_norm`.
 /// Preserves `.weight`, `.bias`, `.scale`, and `.scale_2` suffixes.
 pub fn hf_llm_to_gguf_key(raw: &str) -> Option<String> {
+    // Normalize stock `llama.cpp b13235` split 4D vision patch kernel spelling (`v.patch_embd.weight.1`
+    // -> `v.patch_embd.1.weight`, `v.patch_embd.weight.0` -> `v.patch_embd.0.weight`).
+    if raw == "v.patch_embd.weight.1" {
+        return Some("v.patch_embd.1.weight".to_owned());
+    }
+    if raw == "v.patch_embd.weight.0" {
+        return Some("v.patch_embd.0.weight".to_owned());
+    }
     let (stem, suffix) = split_weight_suffix(raw);
     let (core, stripped) = strip_hf_llm_prefixes(stem);
 
@@ -1259,6 +1267,17 @@ impl CheckpointWeightStore {
                 continue;
             }
             let mut logical_keys = vec![t.name.clone()];
+            // Always normalize stock `llama.cpp b13235` split temporal patch embedding kernel
+            // names (`v.patch_embd.weight.1` -> `v.patch_embd.1.weight`) at GGUF import.
+            if t.name == "v.patch_embd.weight.1"
+                && !logical_keys.iter().any(|k| k == "v.patch_embd.1.weight")
+            {
+                logical_keys.push("v.patch_embd.1.weight".to_owned());
+            } else if t.name == "v.patch_embd.weight.0"
+                && !logical_keys.iter().any(|k| k == "v.patch_embd.0.weight")
+            {
+                logical_keys.push("v.patch_embd.0.weight".to_owned());
+            }
             if let Some(ref mapper) = opts.key_map
                 && let Some(mapped) = mapper(&t.name)
                 && !logical_keys.contains(&mapped)

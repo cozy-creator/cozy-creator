@@ -223,13 +223,21 @@ struct AddedToken {
     rstrip: bool,
 }
 
-/// Discovered special token bindings from `tokenizer.json`.
+/// Discovered special token bindings from `tokenizer.json` or GGUF metadata.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpecialTokens {
     pub bos: Option<(String, u32)>,
     pub eos: Option<(String, u32)>,
     pub pad: Option<(String, u32)>,
     pub unk: Option<(String, u32)>,
+    /// Whether this tokenizer's `post_processor` or GGUF `add_bos_token` inserts BOS when
+    /// `add_special_tokens = true` (true for CLIP/BERT/Mistral/Gemma, false for Qwen3/3.5).
+    #[serde(default)]
+    pub add_bos_default: bool,
+    /// Whether this tokenizer's `post_processor` or GGUF `add_eos_token` inserts EOS when
+    /// `add_special_tokens = true` (true for CLIP/BERT/T5, false for Qwen3/3.5/Mistral/Gemma).
+    #[serde(default)]
+    pub add_eos_default: bool,
 }
 
 /// Options controlling special tokens, truncation, and padding during [`Tokenizer::encode_with_options`].
@@ -1059,7 +1067,20 @@ impl Tokenizer {
             &["<|endoftext|>", "<pad>", "[PAD]"],
         );
         let unk = resolve_id_pair(meta.unk_token_id, &["<unk>", "[UNK]"]);
-        let special = SpecialTokens { bos, eos, pad, unk };
+        let add_bos_default = meta.add_bos_token.unwrap_or_else(|| {
+            model_lc == "llama"
+                || pre_lc.starts_with("mistral")
+                || pre_lc.starts_with("gemma")
+        });
+        let add_eos_default = meta.add_eos_token.unwrap_or(false);
+        let special = SpecialTokens {
+            bos,
+            eos,
+            pad,
+            unk,
+            add_bos_default,
+            add_eos_default,
+        };
 
         for pair in [&special.bos, &special.eos, &special.pad, &special.unk]
             .into_iter()
@@ -1230,6 +1251,8 @@ impl Tokenizer {
             eos: lookup_any(&vocab, &["</s>", "<|endoftext|>", "[SEP]"]),
             pad: lookup_any(&vocab, &["<pad>", "[PAD]"]),
             unk: lookup_any(&vocab, &["<unk>", "[UNK]"]),
+            add_bos_default: false,
+            add_eos_default: false,
         };
         let mut special_token_ids = HashSet::new();
         for tok in [&special.bos, &special.eos, &special.pad, &special.unk]
@@ -3253,36 +3276,44 @@ fn extract_post_processor_specials(val: Option<&Value>, special: &mut SpecialTok
                         }
                     }
                 }
-                if special.bos.is_none()
-                    && let Some(name) = first_special
+                if let Some(name) = first_special
                     && let Some(pair) = lookup_template_special(st_map, &name)
                 {
-                    special.bos = Some(pair);
+                    if special.bos.is_none() {
+                        special.bos = Some(pair);
+                    }
+                    special.add_bos_default = true;
                 }
-                if special.eos.is_none()
-                    && let Some(name) = last_special
+                if let Some(name) = last_special
                     && let Some(pair) = lookup_template_special(st_map, &name)
                 {
-                    special.eos = Some(pair);
+                    if special.eos.is_none() {
+                        special.eos = Some(pair);
+                    }
+                    special.add_eos_default = true;
                 }
             }
         }
         Some("RobertaProcessing") => {
-            if special.bos.is_none()
-                && let Some(cls) = obj.get("cls").and_then(Value::as_array)
+            if let Some(cls) = obj.get("cls").and_then(Value::as_array)
                 && cls.len() == 2
                 && let (Some(tok), Some(id)) = (cls[0].as_str(), cls[1].as_u64())
                 && let Ok(id) = u32::try_from(id)
             {
-                special.bos = Some((tok.to_owned(), id));
+                if special.bos.is_none() {
+                    special.bos = Some((tok.to_owned(), id));
+                }
+                special.add_bos_default = true;
             }
-            if special.eos.is_none()
-                && let Some(sep) = obj.get("sep").and_then(Value::as_array)
+            if let Some(sep) = obj.get("sep").and_then(Value::as_array)
                 && sep.len() == 2
                 && let (Some(tok), Some(id)) = (sep[0].as_str(), sep[1].as_u64())
                 && let Ok(id) = u32::try_from(id)
             {
-                special.eos = Some((tok.to_owned(), id));
+                if special.eos.is_none() {
+                    special.eos = Some((tok.to_owned(), id));
+                }
+                special.add_eos_default = true;
             }
         }
         Some("Sequence") => {
