@@ -40,6 +40,7 @@ pub mod pdd;
 pub mod plates;
 pub mod plugin;
 pub mod plugin_image;
+mod plugin_image_shared;
 pub mod plugin_p_h3;
 pub mod plugin_video_exec;
 pub mod plugin_video_req;

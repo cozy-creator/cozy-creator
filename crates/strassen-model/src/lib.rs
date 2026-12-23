@@ -23,6 +23,7 @@ pub mod geometry;
 pub mod llm_worker;
 pub mod media;
 pub mod native_llm;
+pub mod pdd;
 pub mod prepare;
 pub mod text_encoder;
 pub mod weights;
@@ -70,6 +71,11 @@ pub use crate::llm_worker::{
 pub use crate::error::{ModelError, Result};
 pub use crate::geometry::{CanvasSizeSpec, apply_primary_edit_frame_rgb};
 pub use crate::media::{parse_sha256_bytes, staged_media_digest};
+pub use crate::pdd::{
+    AdalnPrunedHostTables, AdalnTableLayout, PDD_AUDIO_HEAD_PREFIX, PDD_VIDEO_HEAD_PREFIX,
+    PddBlockSchedule, PddOutputHeadBank, PddOutputHeads, format_f32_hex, parse_f32_hex,
+    pdd_head_plan,
+};
 pub use crate::prepare::{
     check_retired_fields, normalize_reference_maps, normalize_request_for_spec,
 };
