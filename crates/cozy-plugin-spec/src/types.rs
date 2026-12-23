@@ -272,6 +272,7 @@ impl StagedMedia {
                 obj.remove("description");
                 obj.remove("latents");
                 obj.remove("own");
+                obj.remove("metadata");
                 if let Some((unknown, _)) = obj.into_iter().next() {
                     return Err(SchemaError::InvalidType {
                         field: field.to_owned(),
@@ -944,6 +945,8 @@ pub struct PromptReference {
     pub description: Option<String>,
     #[serde(rename = "box", default, skip_serializing_if = "Option::is_none")]
     pub placement_box: Option<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_type: Option<String>,
 }
 
 /// Structured prompt input: prompt text plus optional ordered staged media references.
@@ -1006,6 +1009,7 @@ impl PromptInput {
                                     role: None,
                                     description: None,
                                     placement_box: None,
+                                    asset_type: None,
                                 });
                                 continue;
                             }
@@ -1046,6 +1050,7 @@ impl PromptInput {
                                         role: None,
                                         description: None,
                                         placement_box: None,
+                                        asset_type: None,
                                     });
                                 }
                                 serde_json::Value::Object(r_obj) => {
@@ -1257,6 +1262,38 @@ fn parse_prompt_reference_obj(
             });
         }
     };
+    let mut asset_type = match r_obj.remove("asset_type") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s),
+        Some(other) => {
+            return Err(SchemaError::InvalidType {
+                field: ref_field.to_owned(),
+                message: format!(
+                    "prompt reference `asset_type` must be a string, got {}",
+                    json_type_name(&other)
+                ),
+            });
+        }
+    };
+    match r_obj.remove("metadata") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::Object(meta)) => {
+            if asset_type.is_none()
+                && let Some(serde_json::Value::String(s)) = meta.get("asset_type")
+            {
+                asset_type = Some(s.clone());
+            }
+        }
+        Some(other) => {
+            return Err(SchemaError::InvalidType {
+                field: ref_field.to_owned(),
+                message: format!(
+                    "prompt reference `metadata` must be an object, got {}",
+                    json_type_name(&other)
+                ),
+            });
+        }
+    }
     if let Some((unknown, _)) = r_obj.into_iter().next() {
         return Err(SchemaError::InvalidType {
             field: ref_field.to_owned(),
@@ -1269,5 +1306,6 @@ fn parse_prompt_reference_obj(
         role,
         description,
         placement_box,
+        asset_type,
     }))
 }

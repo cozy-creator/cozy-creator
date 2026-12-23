@@ -1,6 +1,7 @@
-//! Pure `#[entrypoint]` + `EntrypointPackage` implementation for **MiniMax-H3** (`_/minimax-h3`
-//! + companion `_/orbit`) on ONE unified host & weight store (ZERO `ModelPlugin`, ZERO
-//! `ModelSession`, ZERO dual-host split!).
+//! Pure typed `#[entrypoint]` + `TypedEntrypointPackage` implementation for **MiniMax-H3**
+//! (`_/minimax-h3` + companion `_/orbit`) on ONE unified host & weight store
+//! (ZERO `ModelPlugin`, ZERO `ModelSession`, ZERO raw request JSON, ZERO `resolved_slot_configs`
+//! round-trips, ZERO synthetic JSON dispatch payloads!).
 
 #![forbid(unsafe_code)]
 #![deny(unused_variables)]
@@ -14,36 +15,36 @@ use cozy_model_catalog::models::minimax_h3::{
     RetakeInput, SPEC as MINIMAX_H3_SPEC, UpscaleInput,
 };
 use cozy_model_catalog::models::orbit::{OrbitInput, SPEC as ORBIT_SPEC};
-use cozy_plugin_spec::{ModelSpec, StagedInputs};
-use serde_json::{Value, json};
-use strassen::QuantLane;
-use strassen::adapter::{AttentionPolicy, InferenceProfile, ModelWorkload};
+use cozy_plugin_spec::ModelSpec;
+use strassen::adapter::{InferenceProfile, ModelWorkload};
 use strassen::prelude::*;
-use strassen::toolkit::graph_cache::{ExecutionRegime, GraphKey, RefSegmentMeta, TensorSig};
 use strassen_model::entrypoint_pkg::{
-    CompanionSlotSpec, EntrypointMountPlan, EntrypointPackage, EntrypointPrepareHints,
-    EntrypointSlotMount, PrepareMeta, SlotMountKind, WarmSessionKeySpec,
+    CompanionSlotSpec, EntrypointMountPlan, EntrypointPrepareHints, EntrypointSlotMount,
+    SlotMountKind, TypedEntrypointPackage, WarmSessionKeySpec,
 };
-use strassen_model::{ModelError, Result as ModelResult, TextEncodeRequest, WeightSlots};
+use strassen_model::{
+    BoundaryWirePolicy, ModelError, Result as ModelResult, TextEncodeRequest, TypedPrepareCtx,
+    WeightSlots,
+};
 
 use crate::audio_vae::H3_AUDIO_VAE_SLOT;
 use crate::checkpoints::{minimax_h3_active_variant_name, resolve_effective_trunk};
-use crate::plates::{H3AdapterKind, PlateMode};
+use crate::plates::H3AdapterKind;
 use crate::plugin_video_exec::{
-    H3_PREPARED_REQ_SLOT, H3_VIDEO_META_RESOURCE_KEY, H3VideoSessionMeta, LATENT_UPSCALER_SLOT,
-    TE_SLOT, VAE_DECODER_SLOT, VAE_ENCODER_SLOT, emit_minimax_h3_video_on_request,
+    H3_VIDEO_META_RESOURCE_KEY, H3VideoSessionMeta, LATENT_UPSCALER_SLOT, TE_SLOT,
+    VAE_DECODER_SLOT, VAE_ENCODER_SLOT, emit_minimax_h3_video_on_request,
     ensure_h3_turbo_overlay_present, execute_minimax_h3_on_request,
     execute_minimax_h3_upscale_on_request, execute_orbit_on_request, mount_h3_video_slots,
     resolve_h3_plate_lora_from_weights, resolve_h3_request_adapters, resolve_minimax_h3_vaes,
     resolve_orbit_orb360_lora_from_weights, select_minimax_h3_checkpoints_from_weights,
 };
 use crate::plugin_video_req::{
-    MinimaxH3PreparedRequest, is_minimax_h3_upscale_entrypoint, is_orbit_request,
-    parse_minimax_h3_wire_request, wire_fields_for_h3_entrypoint,
+    MinimaxH3PreparedRequest, is_orbit_request, prepare_edit_request,
+    prepare_fl2va_segment_request, prepare_generate_request, prepare_orbit_request,
+    prepare_ref2va_segment_request, prepare_regenerate_shot_request, prepare_retake_request,
+    prepare_upscale_request,
 };
-use crate::ref2va::{Ref2VaPackedPlan, RefKind, RefLayoutEntry};
-use crate::regenerate::RegenerateResolution;
-use crate::{H3_AUDIO_SAMPLING_RATE, H3ActivationStripeConfig, H3SequenceGeometry, KeyframeAnchor, MinimaxH3Variant};
+use crate::{H3_AUDIO_SAMPLING_RATE, MinimaxH3Variant};
 
 pub use cozy_model_catalog::models::minimax_h3::{
     GenerateInput as MinimaxH3Inputs, GenerateInputFields as MinimaxH3InputsFields,
@@ -57,285 +58,46 @@ pub const TAP_AUDIO_LATENT_FINAL: &str = "audio.latent.final";
 pub const TAP_VIDEO_FRAMES: &str = "video.frames";
 pub const TAP_AUDIO_WAV: &str = "audio.wav";
 
-pub const H3_ROLE_TEXT: u32 = 1;
-pub const H3_ROLE_REF_IMAGE: u32 = 2;
-pub const H3_ROLE_REF_VIDEO: u32 = 3;
-pub const H3_ROLE_REF_AUDIO: u32 = 4;
-pub const H3_ROLE_KEYFRAME_FIRST: u32 = 5;
-pub const H3_ROLE_KEYFRAME_LAST: u32 = 6;
-pub const H3_ROLE_CARRY_VIDEO: u32 = 7;
-pub const H3_ROLE_CARRY_AUDIO: u32 = 8;
-pub const H3_ROLE_TARGET_AUDIO: u32 = 9;
-pub const H3_ROLE_TARGET_VIDEO: u32 = 10;
-
 pub const MINIMAX_H3_PLUGIN_SPEC: ModelSpec = MINIMAX_H3_SPEC;
 pub const H3_PLUGIN_AUDIO_SAMPLE_RATE: u32 = H3_AUDIO_SAMPLING_RATE;
 
-/// Explicit attention execution regime separating dense prefix steps from Sol block-sparse steps.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum H3ExecutionRegime {
-    Dense,
-    BlockSparse,
-}
-
-impl H3ExecutionRegime {
-    #[inline]
-    pub const fn tag(self) -> &'static str {
-        match self {
-            Self::Dense => "h3.dense",
-            Self::BlockSparse => "h3.block_sparse_step4",
-        }
-    }
-
-    #[inline]
-    pub const fn for_turbo_step(step_idx: usize, sol_dense_steps: usize) -> Self {
-        if step_idx < sol_dense_steps {
-            Self::Dense
-        } else {
-            Self::BlockSparse
-        }
-    }
-
-    pub fn for_step(
-        step_idx: usize,
-        total_steps: usize,
-        sol_dense_steps: usize,
-        global_seq: usize,
-        protected_prefix: usize,
-        policy: &AttentionPolicy,
-        has_sol_attn: bool,
-    ) -> Self {
-        if step_idx < sol_dense_steps {
-            return Self::Dense;
-        }
-        if has_sol_attn
-            && policy.is_sparse_call(2, step_idx, total_steps, global_seq, protected_prefix, false)
-        {
-            Self::BlockSparse
-        } else {
-            Self::Dense
-        }
-    }
-
-    pub fn to_strassen_regime(self, ref_segments: Vec<RefSegmentMeta>) -> ExecutionRegime {
-        ExecutionRegime::new(self.tag()).with_segments(ref_segments)
-    }
-}
-
-pub fn build_ref_segments_from_geometry(geom: &H3SequenceGeometry) -> Vec<RefSegmentMeta> {
-    let mut segs = Vec::with_capacity(4 + geom.keyframe_anchors.len());
-    let mut offset = 0usize;
-    if geom.text_tokens > 0 {
-        segs.push(RefSegmentMeta {
-            role_tag: H3_ROLE_TEXT,
-            token_len: geom.text_tokens,
-            start_offset: offset,
-        });
-        offset += geom.text_tokens;
-    }
-    for &anchor in &geom.keyframe_anchors {
-        let role_tag = match anchor {
-            KeyframeAnchor::First => H3_ROLE_KEYFRAME_FIRST,
-            KeyframeAnchor::Last => H3_ROLE_KEYFRAME_LAST,
-        };
-        segs.push(RefSegmentMeta {
-            role_tag,
-            token_len: geom.rows_per_frame,
-            start_offset: offset,
-        });
-        offset += geom.rows_per_frame;
-    }
-    if geom.audio_tokens > 0 {
-        segs.push(RefSegmentMeta {
-            role_tag: H3_ROLE_TARGET_AUDIO,
-            token_len: geom.audio_tokens,
-            start_offset: offset,
-        });
-        offset += geom.audio_tokens;
-    }
-    if geom.target_video_tokens > 0 {
-        segs.push(RefSegmentMeta {
-            role_tag: H3_ROLE_TARGET_VIDEO,
-            token_len: geom.target_video_tokens,
-            start_offset: offset,
-        });
-    }
-    segs
-}
-
-pub fn build_ref_segments_from_entries(
-    text_tokens: usize,
-    entries: &[RefLayoutEntry],
-    patch_h: u32,
-    patch_w: u32,
-    target_audio_tokens: usize,
-    target_video_tokens: usize,
-) -> Vec<RefSegmentMeta> {
-    let mut segs = Vec::with_capacity(3 + entries.len() * 2);
-    let mut offset = 0usize;
-    if text_tokens > 0 {
-        segs.push(RefSegmentMeta {
-            role_tag: H3_ROLE_TEXT,
-            token_len: text_tokens,
-            start_offset: offset,
-        });
-        offset += text_tokens;
-    }
-    let (ph, pw) = (patch_h.max(1) as usize, patch_w.max(1) as usize);
-    for entry in entries {
-        if let Some([t_lat, h_lat, w_lat]) = entry.visual_shape {
-            let v_rows = (t_lat as usize) * ((h_lat as usize) / ph) * ((w_lat as usize) / pw);
-            if v_rows > 0 {
-                let role_tag = if !entry.is_public {
-                    H3_ROLE_CARRY_VIDEO
-                } else {
-                    match entry.kind {
-                        RefKind::Image => H3_ROLE_REF_IMAGE,
-                        RefKind::Video => H3_ROLE_REF_VIDEO,
-                        RefKind::Audio => H3_ROLE_REF_AUDIO,
-                    }
-                };
-                segs.push(RefSegmentMeta {
-                    role_tag,
-                    token_len: v_rows,
-                    start_offset: offset,
-                });
-                offset += v_rows;
-            }
-        }
-        if entry.audio_rows > 0 {
-            let role_tag = if entry.is_public {
-                H3_ROLE_REF_AUDIO
-            } else {
-                H3_ROLE_CARRY_AUDIO
-            };
-            segs.push(RefSegmentMeta {
-                role_tag,
-                token_len: entry.audio_rows,
-                start_offset: offset,
-            });
-            offset += entry.audio_rows;
-        }
-    }
-    if target_audio_tokens > 0 {
-        segs.push(RefSegmentMeta {
-            role_tag: H3_ROLE_TARGET_AUDIO,
-            token_len: target_audio_tokens,
-            start_offset: offset,
-        });
-        offset += target_audio_tokens;
-    }
-    if target_video_tokens > 0 {
-        segs.push(RefSegmentMeta {
-            role_tag: H3_ROLE_TARGET_VIDEO,
-            token_len: target_video_tokens,
-            start_offset: offset,
-        });
-    }
-    segs
-}
-
-pub fn build_ref_segments_from_plan(
-    plan: &Ref2VaPackedPlan,
-    entries: &[RefLayoutEntry],
-) -> Vec<RefSegmentMeta> {
-    build_ref_segments_from_entries(
-        plan.text_indices.len(),
-        entries,
-        crate::H3_PATCH_SIZE[1],
-        crate::H3_PATCH_SIZE[2],
-        plan.audio_indices
-            .len()
-            .saturating_sub(plan.num_condition_audio_rows),
-        plan.video_indices
-            .len()
-            .saturating_sub(plan.num_condition_video_rows),
-    )
-}
-
-#[derive(Debug, Clone)]
-pub struct H3GraphKeyParams {
-    pub model_instance_id: u64,
-    pub device_ctx_gen: u64,
-    pub arena_id: u64,
-    pub workspace_va_fingerprint: u64,
-    pub block_idx: usize,
-    pub phase: u16,
-    pub lane: QuantLane,
-    pub stripe: Option<H3ActivationStripeConfig>,
-    pub regime: H3ExecutionRegime,
-    pub ref_segments: Vec<RefSegmentMeta>,
-    pub lora_epoch: u64,
-    pub scratch_gen: u64,
-    pub attention_policy_hash: u64,
-    pub comm_gen: u64,
-    pub ordered_physical_ranks: Vec<u32>,
-    pub io_sigs: Vec<TensorSig>,
-    pub guidance_scale: f32,
-}
-
-fn impl_id_for_lane_and_stripe(lane: QuantLane, stripe: Option<H3ActivationStripeConfig>) -> u64 {
-    let lane_code: u64 = match lane {
-        QuantLane::Bf16 => 1,
-        QuantLane::Fp16 => 2,
-        QuantLane::Int8ConvRot => 3,
-        QuantLane::Fp8Rowwise => 4,
-        QuantLane::Fp8Tensorwise => 5,
-        QuantLane::Nvfp4 => 6,
-        QuantLane::SvdqNvfp4 => 7,
-        QuantLane::W4A8ConvRot => 8,
-    };
-    let stripe_bits: u64 = match stripe {
-        None => 0,
-        Some(sc) => {
-            ((sc.head_group_size as u64) << 32)
-                | ((sc.query_chunk_tokens as u64 & 0xffff) << 16)
-                | ((sc.ffn_chunk_tokens as u64 & 0x7fff) << 1)
-                | u64::from(sc.host_stage_attn_out)
-        }
-    };
-    (lane_code << 56) ^ stripe_bits
-}
-
-pub fn build_h3_graph_key(params: &H3GraphKeyParams) -> GraphKey {
-    let exec_regime = params.regime.to_strassen_regime(params.ref_segments.clone());
-    GraphKey::builder(params.block_idx, params.phase)
-        .model_instance_id(params.model_instance_id)
-        .device_ctx_gen(params.device_ctx_gen)
-        .arena_id(params.arena_id)
-        .workspace_va_fingerprint(params.workspace_va_fingerprint)
-        .resolved_impl_id(impl_id_for_lane_and_stripe(params.lane, params.stripe))
-        .regime(&exec_regime)
-        .lora_epoch(params.lora_epoch)
-        .scratch_gen(params.scratch_gen)
-        .attention_policy_hash(params.attention_policy_hash)
-        .comm(params.comm_gen, params.ordered_physical_ranks.clone())
-        .io_sigs(params.io_sigs.clone())
-        .captured_scalars_f32(&[params.guidance_scale])
-        .build()
-}
-
 // ============================================================================
-// Pure `#[entrypoint]` Functions (All 7 `_/minimax-h3` + `_/orbit`)
+// Pure Typed `#[entrypoint]` Functions (All 7 `_/minimax-h3` + `_/orbit`)
 // ============================================================================
 
-async fn dispatch_h3_prepared_request(req: &mut Request<'_>) -> AuthorResult<Video> {
-    let prepared: MinimaxH3PreparedRequest = req.config(H3_PREPARED_REQ_SLOT)?;
+fn resolve_h3_prepared(
+    req: &Request<'_>,
+    entrypoint: &str,
+    fallback: impl FnOnce() -> ModelResult<MinimaxH3PreparedRequest>,
+) -> AuthorResult<Arc<MinimaxH3PreparedRequest>> {
+    if let Some(prepared) = req.prepared::<MinimaxH3PreparedRequest>() {
+        return Ok(prepared);
+    }
+    fallback().map(Arc::new).map_err(|e| AuthorError::InvalidOp {
+        op: format!("minimax_h3::{entrypoint}"),
+        detail: e.to_string(),
+    })
+}
+
+async fn dispatch_h3_prepared_request(
+    req: &mut Request<'_>,
+    prepared: &MinimaxH3PreparedRequest,
+) -> AuthorResult<Video> {
     let fallback_variant = req
         .host_resource::<H3VideoSessionMeta>(H3_VIDEO_META_RESOURCE_KEY)
         .map(|m| m.fallback_variant.clone())
         .unwrap_or_else(|| "minimax-h3-fl2va".to_owned());
     match prepared {
         MinimaxH3PreparedRequest::Orbit(orbit_req) => {
-            execute_orbit_on_request(req, &orbit_req).await
+            execute_orbit_on_request(req, orbit_req).await
         }
         MinimaxH3PreparedRequest::Upscale(up_req) => {
-            let out = execute_minimax_h3_upscale_on_request(req, &up_req).await?;
+            let out = execute_minimax_h3_upscale_on_request(req, up_req).await?;
             emit_minimax_h3_video_on_request(req, fallback_variant, out)
         }
         MinimaxH3PreparedRequest::Standard(h3_req) => {
             let trunk = h3_req.target_trunk();
-            let out = execute_minimax_h3_on_request(req, &h3_req).await?;
+            let out = execute_minimax_h3_on_request(req, h3_req).await?;
             emit_minimax_h3_video_on_request(
                 req,
                 minimax_h3_active_variant_name(&fallback_variant, trunk),
@@ -346,56 +108,71 @@ async fn dispatch_h3_prepared_request(req: &mut Request<'_>) -> AuthorResult<Vid
 }
 
 #[entrypoint(package = "_/minimax-h3")]
-async fn generate(req: &mut Request<'_>, _input: GenerateInput) -> AuthorResult<Video> {
-    dispatch_h3_prepared_request(req).await
+async fn generate(req: &mut Request<'_>, input: GenerateInput) -> AuthorResult<Video> {
+    let prepared = resolve_h3_prepared(req, "generate", || {
+        prepare_generate_request(&input, (None, None))
+    })?;
+    dispatch_h3_prepared_request(req, &prepared).await
 }
 
 #[entrypoint(package = "_/minimax-h3")]
-async fn edit(req: &mut Request<'_>, _input: EditInput) -> AuthorResult<Video> {
-    dispatch_h3_prepared_request(req).await
+async fn edit(req: &mut Request<'_>, input: EditInput) -> AuthorResult<Video> {
+    let prepared =
+        resolve_h3_prepared(req, "edit", || prepare_edit_request(&input, (None, None)))?;
+    dispatch_h3_prepared_request(req, &prepared).await
 }
 
 #[entrypoint(package = "_/minimax-h3")]
-async fn retake(req: &mut Request<'_>, _input: RetakeInput) -> AuthorResult<Video> {
-    dispatch_h3_prepared_request(req).await
+async fn retake(req: &mut Request<'_>, input: RetakeInput) -> AuthorResult<Video> {
+    let prepared = resolve_h3_prepared(req, "retake", || {
+        prepare_retake_request(&input, (None, None))
+    })?;
+    dispatch_h3_prepared_request(req, &prepared).await
 }
 
 #[entrypoint(package = "_/minimax-h3")]
-async fn upscale(req: &mut Request<'_>, _input: UpscaleInput) -> AuthorResult<Video> {
-    dispatch_h3_prepared_request(req).await
+async fn upscale(req: &mut Request<'_>, input: UpscaleInput) -> AuthorResult<Video> {
+    let prepared = resolve_h3_prepared(req, "upscale", || prepare_upscale_request(&input))?;
+    dispatch_h3_prepared_request(req, &prepared).await
 }
 
 #[entrypoint(package = "_/minimax-h3")]
-async fn fl2va_segment(
-    req: &mut Request<'_>,
-    _input: Fl2vaSegmentInput,
-) -> AuthorResult<Video> {
-    dispatch_h3_prepared_request(req).await
+async fn fl2va_segment(req: &mut Request<'_>, input: Fl2vaSegmentInput) -> AuthorResult<Video> {
+    let prepared = resolve_h3_prepared(req, "fl2va_segment", || {
+        prepare_fl2va_segment_request(&input, (None, None))
+    })?;
+    dispatch_h3_prepared_request(req, &prepared).await
 }
 
 #[entrypoint(package = "_/minimax-h3")]
-async fn ref2va_segment(
-    req: &mut Request<'_>,
-    _input: Ref2vaSegmentInput,
-) -> AuthorResult<Video> {
-    dispatch_h3_prepared_request(req).await
+async fn ref2va_segment(req: &mut Request<'_>, input: Ref2vaSegmentInput) -> AuthorResult<Video> {
+    let prepared = resolve_h3_prepared(req, "ref2va_segment", || {
+        prepare_ref2va_segment_request(&input, (None, None))
+    })?;
+    dispatch_h3_prepared_request(req, &prepared).await
 }
 
 #[entrypoint(package = "_/minimax-h3")]
 async fn regenerate_shot(
     req: &mut Request<'_>,
-    _input: RegenerateShotInput,
+    input: RegenerateShotInput,
 ) -> AuthorResult<Video> {
-    dispatch_h3_prepared_request(req).await
+    let prepared = resolve_h3_prepared(req, "regenerate_shot", || {
+        prepare_regenerate_shot_request(&input)
+    })?;
+    dispatch_h3_prepared_request(req, &prepared).await
 }
 
 #[entrypoint(package = "_/orbit")]
-async fn orbit(req: &mut Request<'_>, _input: OrbitInput) -> AuthorResult<Video> {
-    dispatch_h3_prepared_request(req).await
+async fn orbit(req: &mut Request<'_>, input: OrbitInput) -> AuthorResult<Video> {
+    let prepared = resolve_h3_prepared(req, "orbit", || {
+        prepare_orbit_request(&input, (None, None))
+    })?;
+    dispatch_h3_prepared_request(req, &prepared).await
 }
 
 // ============================================================================
-// Declarative `EntrypointPackage` Wiring (`prepare`, `validate`, `mount_plan`)
+// Declarative `TypedEntrypointPackage` Wiring (`prepare`, `validate`, `mount_plan`)
 // ============================================================================
 
 const H3_COMPANION_SLOTS: &[CompanionSlotSpec] = &[CompanionSlotSpec {
@@ -406,210 +183,42 @@ const H3_COMPANION_SLOTS: &[CompanionSlotSpec] = &[CompanionSlotSpec {
     include_in_warm_key: false,
 }];
 
-fn resolve_h3_entrypoint_alias(
-    application: &str,
-    entrypoint: &str,
-    _payload: &Value,
-) -> Option<&'static str> {
-    is_orbit_request(application, entrypoint).then_some("orbit")
-}
-
-fn canonical_h3_entrypoint(application: &str, entrypoint: &str) -> ModelResult<&'static str> {
+fn resolve_h3_entrypoint_alias(application: &str, entrypoint: &str) -> Option<&'static str> {
     if is_orbit_request(application, entrypoint) {
-        return Ok("orbit");
+        return Some("orbit");
     }
-    let ep_lower = entrypoint.trim().to_ascii_lowercase();
-    if ep_lower == "regenerate_shot" {
-        return Ok("regenerate_shot");
+    if entrypoint.trim().is_empty() {
+        return Some("generate");
     }
-    if is_minimax_h3_upscale_entrypoint(entrypoint) {
-        return Ok("upscale");
-    }
-    match ep_lower.as_str() {
-        "" | "generate" | "generate_turbo" => Ok("generate"),
-        "edit" => Ok("edit"),
-        "retake" => Ok("retake"),
-        "fl2va_segment" => Ok("fl2va_segment"),
-        "ref2va_segment" => Ok("ref2va_segment"),
-        _ => Err(ModelError::InvalidInput(format!(
-            "unknown minimax-h3 entrypoint `{entrypoint}`"
-        ))),
-    }
+    None
 }
 
-/// Synthesize a catalog-schema-valid dispatch payload matching the canonical `#[entrypoint]`'s
-/// `ModelInputs` struct from the already strictly-validated [`MinimaxH3PreparedRequest`].
-///
-/// Full wire validation (`#[serde(deny_unknown_fields)]`, retired field rejection, extended fields
-/// like `width`/`height`/`plate`/`steppe_upscale`, staged media resolution) is already performed
-/// by `parse_minimax_h3_wire_request`, and the authoritative parsed request travels via
-/// `req.config::<MinimaxH3PreparedRequest>(H3_PREPARED_REQ_SLOT)`.
-fn canonical_dispatch_payload(canonical_ep: &str, req: &MinimaxH3PreparedRequest) -> Value {
-    match (canonical_ep, req) {
-        ("orbit", MinimaxH3PreparedRequest::Orbit(o)) => json!({
-            "prompt": { "text": o.prompt },
-            "seed": o.seed,
-        }),
-        ("regenerate_shot", MinimaxH3PreparedRequest::Upscale(u)) => {
-            let res = match u.resolution {
-                RegenerateResolution::R768p => "768p",
-                RegenerateResolution::R1080p => "1080p",
-                RegenerateResolution::R1440p => "1440p",
-                RegenerateResolution::R2160p => "2160p",
-            };
-            json!({
-                "video": "staged_video",
-                "latents": Value::Null,
-                "prompt": u.prompt,
-                "resolution": res,
-                "strength": u.strength,
-                "seed": u.effective_seed(),
-                "quality": "standard",
-            })
-        }
-        ("upscale", MinimaxH3PreparedRequest::Upscale(u)) => {
-            let to = match u.resolution {
-                RegenerateResolution::R768p | RegenerateResolution::R1080p => "1080p",
-                RegenerateResolution::R1440p => "1440p",
-                RegenerateResolution::R2160p => "2160p",
-            };
-            json!({
-                "video": { "asset": "staged_video" },
-                "prompt": { "text": u.prompt },
-                "to": to,
-                "strength": u.strength.clamp(0.7, 0.909),
-            })
-        }
-        ("edit", MinimaxH3PreparedRequest::Standard(r)) => {
-            let edit_name = match r.plate.unwrap_or(PlateMode::VfxEdit) {
-                PlateMode::CharacterSwap => "character_swap",
-                PlateMode::HeadSwap => "head_swap",
-                PlateMode::MotionTransfer => "motion_transfer",
-                PlateMode::StyleTransfer => "style_transfer",
-                PlateMode::VfxEdit => "vfx_edit",
-            };
-            json!({
-                "plate": "staged_plate",
-                "edit": edit_name,
-                "prompt": { "text": r.prompt },
-                "duration_s": (r.duration_s as f64).clamp(5.0, 15.0),
-                "turbo": r.turbo,
-                "quality": "standard",
-                "seed": r.seed,
-            })
-        }
-        ("retake", MinimaxH3PreparedRequest::Standard(r)) => {
-            let (start_s, end_s) = r
-                .retake
-                .as_ref()
-                .map(|rt| (rt.start_s.clamp(0.0, 3600.0), rt.end_s.clamp(0.0, 3600.0)))
-                .unwrap_or((0.0, 5.0));
-            json!({
-                "video": { "asset": "staged_video" },
-                "start_s": start_s,
-                "end_s": end_s,
-                "prompt": { "text": r.prompt },
-                "turbo": r.turbo,
-                "quality": "standard",
-                "seed": r.seed,
-            })
-        }
-        ("fl2va_segment", MinimaxH3PreparedRequest::Standard(r)) => json!({
-            "prompt": r.prompt,
-            "seed": r.seed,
-            "duration_s": (r.duration_s as i64).clamp(5, 15),
-            "steps": Value::Null,
-            "turbo": r.turbo,
-            "quality": "standard",
-            "first_frame": Value::Null,
-            "last_frame": Value::Null,
-            "canvas": [r.width as i64, r.height as i64],
-            "next_context_frames": 0,
-            "next_context_audio": false,
-            "latents": false,
-        }),
-        ("ref2va_segment", MinimaxH3PreparedRequest::Standard(r)) => json!({
-            "prompt": r.prompt,
-            "seed": r.seed,
-            "duration_s": (r.duration_s as i64).clamp(5, 15),
-            "steps": Value::Null,
-            "turbo": r.turbo,
-            "frames": r.num_frames as i64,
-            "videos": [],
-            "canvas": [r.width as i64, r.height as i64],
-            "quality": "standard",
-            "assets": [{ "asset": "staged_ref" }],
-        }),
-        (_, MinimaxH3PreparedRequest::Standard(r)) => json!({
-            "prompt": { "text": r.prompt },
-            "duration_s": (r.duration_s as f64).clamp(5.0, 15.0),
-            "turbo": r.turbo,
-            "quality": "standard",
-            "carried_frames": 22,
-            "seed": r.seed,
-        }),
-        (_, MinimaxH3PreparedRequest::Orbit(o)) => json!({
-            "prompt": { "text": o.prompt },
-            "seed": o.seed,
-        }),
-        (_, MinimaxH3PreparedRequest::Upscale(u)) => json!({
-            "video": { "asset": "staged_video" },
-            "prompt": { "text": u.prompt },
-            "to": "1440p",
-            "strength": u.strength.clamp(0.7, 0.909),
-        }),
-    }
-}
-
-fn prepare_h3(
-    entrypoint: &str,
-    payload: Value,
-    meta: &PrepareMeta,
-    staged: Option<&StagedInputs>,
+fn finalize_h3_hints(
+    req: MinimaxH3PreparedRequest,
+    ctx: &TypedPrepareCtx<'_>,
 ) -> ModelResult<EntrypointPrepareHints> {
-    let canonical_ep = canonical_h3_entrypoint(&meta.application, entrypoint)?;
-    let empty_staged = StagedInputs::new();
-    let staged_ref = staged.unwrap_or(&empty_staged);
-    let (mut req, _pre_encode) =
-        parse_minimax_h3_wire_request(entrypoint, &payload, staged_ref, &meta.application)
-            .map_err(ModelError::InvalidInput)?;
-    if let Some(staged_in) = staged {
-        req.resolve_staged(staged_in).map_err(ModelError::Schema)?;
+    let mut hints = EntrypointPrepareHints::typed(ctx.entrypoint);
+    req.populate_hints_features(&mut hints);
+    hints.set_feature("block_count", ctx.meta.block_count);
+    if let Some(ref mode) = ctx.meta.residency_mode {
+        hints.set_feature("residency_mode", mode.clone());
     }
 
-    let mut features = req.summary_features();
-    features.insert("block_count".into(), Value::from(meta.block_count));
-    if let Some(ref mode) = meta.residency_mode {
-        features.insert("residency_mode".into(), mode.clone());
-    }
-    match &req {
-        MinimaxH3PreparedRequest::Standard(std_req) => {
-            features.insert("width".into(), Value::from(std_req.width));
-            features.insert("height".into(), Value::from(std_req.height));
-            features.insert("num_frames".into(), Value::from(std_req.num_frames));
-            features.insert("duration_s".into(), Value::from(std_req.duration_s));
-        }
-        MinimaxH3PreparedRequest::Orbit(orbit) => {
-            features.insert("width".into(), Value::from(orbit.width));
-            features.insert("height".into(), Value::from(orbit.height));
-        }
-        MinimaxH3PreparedRequest::Upscale(_) => {}
-    }
-
-    let geometry = Some(req.denoise_geometry());
-    let variant_override = match &req {
-        MinimaxH3PreparedRequest::Standard(r) => {
-            Some(minimax_h3_active_variant_name(&meta.variant_name, r.target_trunk()))
-        }
+    hints.geometry = Some(req.denoise_geometry());
+    hints.variant_override = match &req {
+        MinimaxH3PreparedRequest::Standard(r) => Some(minimax_h3_active_variant_name(
+            &ctx.meta.variant_name,
+            r.target_trunk(),
+        )),
         MinimaxH3PreparedRequest::Orbit(_) => Some(minimax_h3_active_variant_name(
-            &meta.variant_name,
+            &ctx.meta.variant_name,
             MinimaxH3Variant::Ref2va,
         )),
         MinimaxH3PreparedRequest::Upscale(_) => None,
     };
-    let turbo = req.is_turbo();
-    let default_profile = req.default_profile();
-    let steps_hint = match &req {
+    hints.turbo = req.is_turbo();
+    hints.default_profile = req.default_profile();
+    hints.steps_hint = match &req {
         MinimaxH3PreparedRequest::Standard(r) => r.steps.max(1),
         MinimaxH3PreparedRequest::Orbit(o) => {
             if o.turbo {
@@ -621,18 +230,6 @@ fn prepare_h3(
         MinimaxH3PreparedRequest::Upscale(_) => 4,
     };
 
-    let dispatch_payload = canonical_dispatch_payload(canonical_ep, &req);
-    let mut hints = EntrypointPrepareHints::new(canonical_ep, dispatch_payload);
-    hints.features = features;
-    hints.geometry = geometry;
-    hints.turbo = turbo;
-    hints.variant_override = variant_override;
-    hints.steps_hint = steps_hint;
-    hints.default_profile = default_profile;
-    hints.resolved_slot_configs.insert(
-        H3_PREPARED_REQ_SLOT.into(),
-        serde_json::to_value(&req).map_err(|e| ModelError::Execution(e.to_string()))?,
-    );
     match &req {
         MinimaxH3PreparedRequest::Standard(r) => {
             hints.output_meta.prompt = r.effective_prompt.clone();
@@ -653,33 +250,104 @@ fn prepare_h3(
             hints.output_meta.audio_sample_rate = H3_AUDIO_SAMPLING_RATE;
         }
     }
+
+    hints.set_prepared_state(req);
     Ok(hints)
 }
 
-fn decode_prepared_from_hints(
-    hints: &EntrypointPrepareHints,
-) -> ModelResult<MinimaxH3PreparedRequest> {
-    let raw = hints
-        .resolved_slot_configs
-        .get(H3_PREPARED_REQ_SLOT)
+fn prepare_generate_hints(
+    input: &GenerateInput,
+    ctx: &TypedPrepareCtx<'_>,
+) -> ModelResult<EntrypointPrepareHints> {
+    finalize_h3_hints(
+        prepare_generate_request(input, (ctx.overrides.width, ctx.overrides.height))?,
+        ctx,
+    )
+}
+
+fn prepare_edit_hints(
+    input: &EditInput,
+    ctx: &TypedPrepareCtx<'_>,
+) -> ModelResult<EntrypointPrepareHints> {
+    finalize_h3_hints(
+        prepare_edit_request(input, (ctx.overrides.width, ctx.overrides.height))?,
+        ctx,
+    )
+}
+
+fn prepare_retake_hints(
+    input: &RetakeInput,
+    ctx: &TypedPrepareCtx<'_>,
+) -> ModelResult<EntrypointPrepareHints> {
+    finalize_h3_hints(
+        prepare_retake_request(input, (ctx.overrides.width, ctx.overrides.height))?,
+        ctx,
+    )
+}
+
+fn prepare_upscale_hints(
+    input: &UpscaleInput,
+    ctx: &TypedPrepareCtx<'_>,
+) -> ModelResult<EntrypointPrepareHints> {
+    finalize_h3_hints(prepare_upscale_request(input)?, ctx)
+}
+
+fn prepare_fl2va_segment_hints(
+    input: &Fl2vaSegmentInput,
+    ctx: &TypedPrepareCtx<'_>,
+) -> ModelResult<EntrypointPrepareHints> {
+    finalize_h3_hints(
+        prepare_fl2va_segment_request(input, (ctx.overrides.width, ctx.overrides.height))?,
+        ctx,
+    )
+}
+
+fn prepare_ref2va_segment_hints(
+    input: &Ref2vaSegmentInput,
+    ctx: &TypedPrepareCtx<'_>,
+) -> ModelResult<EntrypointPrepareHints> {
+    finalize_h3_hints(
+        prepare_ref2va_segment_request(input, (ctx.overrides.width, ctx.overrides.height))?,
+        ctx,
+    )
+}
+
+fn prepare_regenerate_shot_hints(
+    input: &RegenerateShotInput,
+    ctx: &TypedPrepareCtx<'_>,
+) -> ModelResult<EntrypointPrepareHints> {
+    finalize_h3_hints(prepare_regenerate_shot_request(input)?, ctx)
+}
+
+fn prepare_orbit_hints(
+    input: &OrbitInput,
+    ctx: &TypedPrepareCtx<'_>,
+) -> ModelResult<EntrypointPrepareHints> {
+    finalize_h3_hints(
+        prepare_orbit_request(input, (ctx.overrides.width, ctx.overrides.height))?,
+        ctx,
+    )
+}
+
+fn prepared_from_hints(hints: &EntrypointPrepareHints) -> ModelResult<Arc<MinimaxH3PreparedRequest>> {
+    hints
+        .prepared_state::<MinimaxH3PreparedRequest>()
         .ok_or_else(|| {
             ModelError::Execution("missing prepared MinimaxH3PreparedRequest in hints".into())
-        })?;
-    serde_json::from_value(raw.clone())
-        .map_err(|e| ModelError::Execution(format!("decode MinimaxH3PreparedRequest: {e}")))
+        })
 }
 
 fn validate_h3_before_load(
     hints: &EntrypointPrepareHints,
     weights: &WeightSlots,
 ) -> ModelResult<()> {
-    let req = decode_prepared_from_hints(hints)?;
-    match req {
+    let req = prepared_from_hints(hints)?;
+    match req.as_ref() {
         MinimaxH3PreparedRequest::Standard(h3_req) => {
             let checkpoints =
                 select_minimax_h3_checkpoints_from_weights(weights, h3_req.target_trunk());
             ensure_h3_turbo_overlay_present(
-                h3_req.as_ref(),
+                h3_req,
                 checkpoints.pdd8_overlay_bytes.is_some(),
                 checkpoints.pdd8_checkpoint.is_some(),
             )?;
@@ -721,8 +389,8 @@ fn h3_video_mount_plan(
     weights: &WeightSlots,
     hints: &EntrypointPrepareHints,
 ) -> ModelResult<EntrypointMountPlan> {
-    let prepared = decode_prepared_from_hints(hints)?;
-    let (requested_trunk, require_audio_vae, profile) = match &prepared {
+    let prepared = prepared_from_hints(hints)?;
+    let (requested_trunk, require_audio_vae, profile) = match prepared.as_ref() {
         MinimaxH3PreparedRequest::Standard(r) => (r.target_trunk(), true, r.profile),
         MinimaxH3PreparedRequest::Orbit(_) => (MinimaxH3Variant::Ref2va, true, InferenceProfile::Fast),
         MinimaxH3PreparedRequest::Upscale(u) => (MinimaxH3Variant::Fl2va, false, u.profile),
@@ -814,38 +482,51 @@ fn h3_video_mount_plan(
     })
 }
 
-/// Declarative pure `#[entrypoint]` package for **MiniMax-H3** (`_/minimax-h3`) and companion
-/// **Orbit** (`_/orbit`).
-pub fn video_package() -> EntrypointPackage {
-    EntrypointPackage {
-        spec: &MINIMAX_H3_SPEC,
-        companion_specs: &[&ORBIT_SPEC],
-        companion_slots: H3_COMPANION_SLOTS,
-        entrypoints: &[
-            &GENERATE_REGISTRATION,
-            &EDIT_REGISTRATION,
-            &RETAKE_REGISTRATION,
-            &UPSCALE_REGISTRATION,
-            &FL2VA_SEGMENT_REGISTRATION,
-            &REF2VA_SEGMENT_REGISTRATION,
-            &REGENERATE_SHOT_REGISTRATION,
-            &ORBIT_REGISTRATION,
-        ],
-        workload: Some(ModelWorkload::H3Turbo),
-        resolve_alias: Some(resolve_h3_entrypoint_alias),
-        wire_fields: Some(wire_fields_for_h3_entrypoint),
-        prepare: prepare_h3,
-        mount_plan: Some(h3_video_mount_plan),
-        validate_before_load: Some(validate_h3_before_load),
-        is_excluded_adapter_slot: None,
-        resolve_request_adapters: Some(resolve_h3_request_adapters),
-    }
+/// Declarative pure typed `#[entrypoint]` package for **MiniMax-H3** (`_/minimax-h3`) and
+/// companion **Orbit** (`_/orbit`) with ZERO raw request JSON parsing.
+pub fn video_package() -> TypedEntrypointPackage {
+    TypedEntrypointPackage::new(&MINIMAX_H3_SPEC)
+        .with_companion_specs(&[&ORBIT_SPEC])
+        .with_companion_slots(H3_COMPANION_SLOTS)
+        .with_entrypoint(&GENERATE_REGISTRATION, prepare_generate_hints)
+        .with_entrypoint(&EDIT_REGISTRATION, prepare_edit_hints)
+        .with_entrypoint(&RETAKE_REGISTRATION, prepare_retake_hints)
+        .with_entrypoint(&UPSCALE_REGISTRATION, prepare_upscale_hints)
+        .with_entrypoint(&FL2VA_SEGMENT_REGISTRATION, prepare_fl2va_segment_hints)
+        .with_entrypoint(&REF2VA_SEGMENT_REGISTRATION, prepare_ref2va_segment_hints)
+        .with_entrypoint(&REGENERATE_SHOT_REGISTRATION, prepare_regenerate_shot_hints)
+        .with_entrypoint(&ORBIT_REGISTRATION, prepare_orbit_hints)
+        .with_workload(ModelWorkload::H3Turbo)
+        .with_wire_policy(BoundaryWirePolicy {
+            allow_dimensions: true,
+            allow_turbo_steps_override: false,
+            enforce_single_image_count: false,
+        })
+        .with_select_spec(|meta| {
+            if is_orbit_request(&meta.application, "") {
+                &ORBIT_SPEC
+            } else {
+                &MINIMAX_H3_SPEC
+            }
+        })
+        .with_resolve_alias(|app, ep, _| resolve_h3_entrypoint_alias(app, ep))
+        .with_mount_plan(h3_video_mount_plan)
+        .with_validate_before_load(validate_h3_before_load)
+        .with_resolve_request_adapters(resolve_h3_request_adapters)
 }
 
 #[cfg(test)]
 mod tests {
-    use cozy_plugin_spec::ModelInputs as _;
+    use std::path::PathBuf;
+
+    use cozy_plugin_spec::{MediaKind, ResolvedStagedMedia, SchemaError, StagedInputs};
+    use serde_json::json;
+    use strassen_model::PrepareMeta;
+
     use super::*;
+    use crate::plates::PlateMode;
+    use crate::plugin_video_req::MediaSource;
+    use crate::regenerate::RegenerateResolution;
 
     #[test]
     fn all_three_minimax_h3_packages_register_cleanly_with_valid_schema_hashes() {
@@ -864,7 +545,11 @@ mod tests {
             let entry = video_reg
                 .get(pkg, op)
                 .unwrap_or_else(|| panic!("missing {pkg}.{op} registration"));
-            assert_ne!(entry.schema_hash(), 0, "{pkg}.{op} schema hash must be non-zero");
+            assert_ne!(
+                entry.schema_hash(),
+                0,
+                "{pkg}.{op} schema hash must be non-zero"
+            );
             let found = video
                 .find_registration(op)
                 .unwrap_or_else(|| panic!("find_registration({op}) failed"));
@@ -889,7 +574,7 @@ mod tests {
     }
 
     #[test]
-    fn prepare_h3_synthesizes_valid_catalog_dispatch_payloads_for_extended_wire_requests() {
+    fn typed_boundary_prepares_h3_and_orbit_entrypoints_with_zero_json_roundtrip() {
         let pkg = video_package();
         let meta = PrepareMeta {
             application: "h3:app".into(),
@@ -898,13 +583,22 @@ mod tests {
             ..PrepareMeta::default()
         };
 
-        // Extended generate request with custom width/height + generate_turbo alias.
+        // 1. Default empty entrypoint resolves to `generate`, carries width/height overrides,
+        //    decodes once, and passes typed state via `prepared_state` (zero resolved_slot_configs!).
         let hints = pkg
             .prepare_invocation(
-                "generate_turbo",
+                "",
                 json!({
-                    "prompt": "A golden retriever running on a sunny beach.",
-                    "duration_s": 5,
+                    "prompt": {
+                        "text": "A golden retriever <dog> running on a sunny beach.",
+                        "references": [{
+                            "key": "dog",
+                            "type": "image",
+                            "file": "dog_img",
+                            "asset_type": "character"
+                        }]
+                    },
+                    "duration": 6,
                     "width": 1344,
                     "height": 768,
                     "seed": 42
@@ -912,65 +606,138 @@ mod tests {
                 &meta,
                 None,
             )
-            .expect("prepare generate_turbo");
+            .expect("prepare generate");
         assert_eq!(hints.canonical_entrypoint, "generate");
         assert!(hints.turbo);
-        GenerateInput::from_wire_value(hints.payload.clone())
-            .expect("dispatch payload must validate as GenerateInput");
-        let prepared: MinimaxH3PreparedRequest = serde_json::from_value(
-            hints
-                .resolved_slot_configs
-                .get(H3_PREPARED_REQ_SLOT)
-                .unwrap()
-                .clone(),
-        )
-        .unwrap();
-        assert!(prepared.is_turbo());
+        assert!(hints.resolved_slot_configs.is_empty());
+        assert!(hints.decoded_input.is_present());
+        let prepared = hints
+            .prepared_state::<MinimaxH3PreparedRequest>()
+            .expect("typed prepared request");
+        match prepared.as_ref() {
+            MinimaxH3PreparedRequest::Standard(r) => {
+                assert_eq!((r.width, r.height, r.duration_s, r.seed), (1344, 768, 6, 42));
+                assert_eq!(r.references.len(), 1);
+                assert_eq!(r.target_trunk(), MinimaxH3Variant::Ref2va);
+            }
+            other => panic!("expected Standard, got {other:?}"),
+        }
 
-        // Companion Orbit request routed via application = "_/orbit".
+        // 2. Edit entrypoint resolves `plate` in-place during Stage-2 staged resolution.
+        let mut staged = StagedInputs::new();
+        staged.insert(ResolvedStagedMedia::from_path(
+            "plate0",
+            MediaKind::Video,
+            PathBuf::from("/staged/plate0.mp4"),
+        ));
+        let edit_hints = pkg
+            .prepare_invocation(
+                "edit",
+                json!({
+                    "plate": "plate0",
+                    "edit": "style_transfer",
+                    "prompt": "Watercolor painting aesthetic",
+                    "seed": 9
+                }),
+                &meta,
+                Some(&staged),
+            )
+            .expect("prepare edit");
+        assert_eq!(edit_hints.canonical_entrypoint, "edit");
+        assert!(edit_hints.resolved_slot_configs.is_empty());
+        match edit_hints
+            .prepared_state::<MinimaxH3PreparedRequest>()
+            .unwrap()
+            .as_ref()
+        {
+            MinimaxH3PreparedRequest::Standard(r) => {
+                assert_eq!(r.plate, Some(PlateMode::StyleTransfer));
+                assert_eq!(
+                    r.guide_video,
+                    Some(MediaSource::Staged(PathBuf::from("/staged/plate0.mp4")))
+                );
+            }
+            other => panic!("expected Standard edit, got {other:?}"),
+        }
+
+        // 3. Companion Orbit request routed via application = "_/orbit" AND directly via "orbit".
         let orbit_meta = PrepareMeta {
             application: "_/orbit".into(),
             variant_name: "minimax-h3".into(),
             block_count: 50,
             ..PrepareMeta::default()
         };
-        let orbit_hints = pkg
-            .prepare_invocation(
-                "orbit",
-                json!({
-                    "prompt": {
-                        "text": "<subject> on a clean studio turntable",
-                        "references": [{ "key": "subject", "type": "image", "file": "subj_img" }]
-                    },
-                    "seed": 7
-                }),
-                &orbit_meta,
-                None,
-            )
-            .expect("prepare orbit");
-        assert_eq!(orbit_hints.canonical_entrypoint, "orbit");
-        OrbitInput::from_wire_value(orbit_hints.payload.clone())
-            .expect("dispatch payload must validate as OrbitInput");
+        let orbit_payload = json!({
+            "prompt": {
+                "text": "<subject> on a clean studio turntable",
+                "references": [{ "key": "subject", "type": "image", "file": "subj_img" }]
+            },
+            "seed": 7
+        });
+        for (ep, m) in [("", &orbit_meta), ("orbit", &meta)] {
+            let orbit_hints = pkg
+                .prepare_invocation(ep, orbit_payload.clone(), m, None)
+                .expect("prepare orbit");
+            assert_eq!(orbit_hints.canonical_entrypoint, "orbit");
+            assert_eq!(orbit_hints.target_package, Some("_/orbit"));
+            assert!(orbit_hints.resolved_slot_configs.is_empty());
+            assert!(matches!(
+                orbit_hints
+                    .prepared_state::<MinimaxH3PreparedRequest>()
+                    .unwrap()
+                    .as_ref(),
+                MinimaxH3PreparedRequest::Orbit(o) if o.subject_mention == "subject" && o.seed == 7
+            ));
+        }
 
-        // Upscale request with 768p + source_video alias.
+        // 4. Upscale request with take object + latents (binary application/octet-stream -> Image kind).
+        let mut up_staged = StagedInputs::new();
+        up_staged.insert(ResolvedStagedMedia::from_path(
+            "clip_id",
+            MediaKind::Video,
+            PathBuf::from("/staged/clip.mp4"),
+        ));
+        up_staged.insert(ResolvedStagedMedia::from_path(
+            "lat_id",
+            MediaKind::Image,
+            PathBuf::from("/staged/latents.safetensors"),
+        ));
         let up_hints = pkg
             .prepare_invocation(
                 "upscale",
                 json!({
-                    "source_video": "clip_id",
-                    "to": "768p",
-                    "strength": 0.7,
-                    "seed": 11
+                    "video": { "file": "clip_id", "latents": "lat_id", "own": true },
+                    "to": "1440p",
+                    "strength": 0.7
                 }),
                 &meta,
-                None,
+                Some(&up_staged),
             )
             .expect("prepare upscale");
         assert_eq!(up_hints.canonical_entrypoint, "upscale");
-        UpscaleInput::from_wire_value(up_hints.payload.clone())
-            .expect("dispatch payload must validate as UpscaleInput");
+        assert!(up_hints.resolved_slot_configs.is_empty());
+        match up_hints
+            .prepared_state::<MinimaxH3PreparedRequest>()
+            .unwrap()
+            .as_ref()
+        {
+            MinimaxH3PreparedRequest::Upscale(u) => {
+                assert_eq!(u.resolution, RegenerateResolution::R1440p);
+                assert_eq!(
+                    u.video,
+                    MediaSource::Staged(PathBuf::from("/staged/clip.mp4"))
+                );
+                assert_eq!(
+                    u.latents,
+                    Some(MediaSource::Staged(PathBuf::from(
+                        "/staged/latents.safetensors"
+                    )))
+                );
+            }
+            other => panic!("expected Upscale, got {other:?}"),
+        }
 
-        // Regenerate shot request.
+        // 5. Regenerate shot & retake & retired/unknown field fail-fast checks.
         let reg_hints = pkg
             .prepare_invocation(
                 "regenerate_shot",
@@ -982,11 +749,114 @@ mod tests {
                     "seed": 19
                 }),
                 &meta,
-                None,
+                Some(&up_staged),
             )
             .expect("prepare regenerate_shot");
         assert_eq!(reg_hints.canonical_entrypoint, "regenerate_shot");
-        RegenerateShotInput::from_wire_value(reg_hints.payload.clone())
-            .expect("dispatch payload must validate as RegenerateShotInput");
+        assert!(reg_hints.resolved_slot_configs.is_empty());
+
+        let retake_hints = pkg
+            .prepare_invocation(
+                "retake",
+                json!({
+                    "video": { "file": "clip_id" },
+                    "start_s": 1.0,
+                    "end_s": 3.5,
+                    "prompt": "A bird flies across the sky"
+                }),
+                &meta,
+                Some(&up_staged),
+            )
+            .expect("prepare retake");
+        assert_eq!(retake_hints.canonical_entrypoint, "retake");
+
+        for retired in ["instructions", "summary", "beats", "soundscape", "music"] {
+            let err = pkg
+                .prepare_invocation("generate", json!({ retired: "old" }), &meta, None)
+                .unwrap_err();
+            assert!(
+                matches!(err, ModelError::Schema(SchemaError::RetiredField { ref field, .. }) if field == retired),
+                "expected RetiredField for `{retired}`, got {err:?}"
+            );
+        }
+        assert!(matches!(
+            pkg.prepare_invocation(
+                "generate",
+                json!({ "prompt": "hi", "bogus_field": 1 }),
+                &meta,
+                None
+            ),
+            Err(ModelError::Schema(SchemaError::UnknownField { .. }))
+        ));
+    }
+
+    #[test]
+    fn typed_image_packages_reuse_staged_sha256_and_defer_raw_paths_without_json_roundtrip() {
+        let mut staged = StagedInputs::new();
+        let mut item = ResolvedStagedMedia::from_path(
+            "img0",
+            MediaKind::Image,
+            PathBuf::from("/nonexistent/never-hashed.png"),
+        );
+        item.sha256 = Some("ab".repeat(32));
+        staged.insert(item);
+        let expected_digest = format!("sha256:{}", "ab".repeat(32));
+
+        // 1. minimax-h3-image ("image" alias -> "generate") reuses precomputed sha256 with zero disk I/O.
+        let h3_img = crate::image_package();
+        let img_hints = h3_img
+            .prepare_invocation(
+                "image",
+                json!({
+                    "prompt": { "text": "Edit <Picture 1>", "references": [{ "key": "p1", "file": "img0", "role": "edit" }] },
+                    "seed": 12
+                }),
+                &PrepareMeta::default(),
+                Some(&staged),
+            )
+            .expect("prepare minimax-h3-image");
+        assert_eq!(img_hints.canonical_entrypoint, "generate");
+        assert!(img_hints.resolved_slot_configs.is_empty());
+        assert!(img_hints.decoded_input.is_present());
+        assert_eq!(img_hints.staged_media.len(), 1);
+        assert_eq!(img_hints.staged_media[0].artifact_id, "h3_image_ref_0");
+        assert_eq!(img_hints.staged_media_digests["h3_image_ref_0"], expected_digest);
+        assert_eq!(img_hints.output_meta.references[0].digest, expected_digest);
+
+        // 2. p-h3-image (`generate` & `upscale`) reuses precomputed sha256 and refuses raw worker paths.
+        let ph3 = crate::p_h3_image_package();
+        let ph3_hints = ph3
+            .prepare_invocation(
+                "upscale",
+                json!({ "image": "img0", "megapixels": 8.0, "denoise": 0.85 }),
+                &PrepareMeta::default(),
+                Some(&staged),
+            )
+            .expect("prepare p-h3-image/upscale");
+        assert_eq!(ph3_hints.canonical_entrypoint, "upscale");
+        assert!(ph3_hints.resolved_slot_configs.is_empty());
+        assert_eq!(ph3_hints.staged_media[0].artifact_id, "ph3_ref_0");
+        assert_eq!(ph3_hints.staged_media_digests["ph3_ref_0"], expected_digest);
+
+        let mut poisoned = StagedInputs::new();
+        poisoned.insert(ResolvedStagedMedia::from_path(
+            "/etc/passwd",
+            MediaKind::Image,
+            PathBuf::from("/etc/passwd"),
+        ));
+        assert!(
+            ph3.prepare_invocation("upscale", json!({ "image": "/etc/passwd" }), &PrepareMeta::default(), None)
+                .is_ok()
+        );
+        assert!(matches!(
+            ph3.prepare_invocation(
+                "upscale",
+                json!({ "image": "/etc/passwd" }),
+                &PrepareMeta::default(),
+                Some(&poisoned)
+            ),
+            Err(ModelError::Schema(SchemaError::UnresolvedStagedMedia { ref field, ref id, .. }))
+                if field == "image" && id == "/etc/passwd"
+        ));
     }
 }

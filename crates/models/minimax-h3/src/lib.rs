@@ -50,13 +50,9 @@ pub mod story;
 pub mod video_vae;
 
 pub use plugin::{
-    H3_ROLE_CARRY_AUDIO, H3_ROLE_CARRY_VIDEO, H3_ROLE_KEYFRAME_FIRST, H3_ROLE_KEYFRAME_LAST,
-    H3_ROLE_REF_AUDIO, H3_ROLE_REF_IMAGE, H3_ROLE_REF_VIDEO, H3_ROLE_TARGET_AUDIO,
-    H3_ROLE_TARGET_VIDEO, H3_ROLE_TEXT, H3ExecutionRegime, H3GraphKeyParams,
     MINIMAX_H3_PLUGIN_SPEC, MinimaxH3Inputs, MinimaxH3InputsFields, TAP_AUDIO_LATENT_FINAL,
     TAP_AUDIO_WAV, TAP_LATENT_FINAL, TAP_TEXT_HIDDEN, TAP_V_STEP0, TAP_V_STEP4_SPARSE,
-    TAP_VIDEO_FRAMES, build_h3_graph_key, build_ref_segments_from_entries,
-    build_ref_segments_from_geometry, build_ref_segments_from_plan, video_package,
+    TAP_VIDEO_FRAMES, video_package,
 };
 pub use plugin_image::{
     MinimaxH3ImageInputs, NormalizedMinimaxH3ImageRequest, image_package,

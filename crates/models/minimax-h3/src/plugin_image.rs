@@ -1,6 +1,6 @@
-//! Pure `#[entrypoint]` + `req.advance` + `EntrypointPackage` implementation for
+//! Pure typed `#[entrypoint]` + `req.advance` + `TypedEntrypointPackage` implementation for
 //! **MiniMax-H3-Image** (`_/minimax-h3-image`) on ONE unified host & weight store
-//! (ZERO `ModelPlugin`, ZERO `ModelSession`, ZERO dual-host split!).
+//! (ZERO `ModelPlugin`, ZERO `ModelSession`, ZERO raw request JSON, ZERO `PathBuf` smuggling!).
 
 #![forbid(unsafe_code)]
 #![deny(unused_variables)]
@@ -8,20 +8,13 @@
 
 use std::any::Any;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use cozy_model_catalog::models::minimax_h3_image::SPEC as MINIMAX_H3_IMAGE_SPEC;
 use cozy_model_catalog::shared::EditFrame as CatalogEditFrame;
-use cozy_plugin_spec::{
-    ImageFormat, InputFieldSpec, MediaKind, ModelInputs as _, PromptInput, StagedInputs,
-    StagedMedia,
-};
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use cozy_plugin_spec::{ImageFormat, ModelInputs as _, PromptInput, StagedMedia};
 use strassen::adapter::{AttentionPolicy, ModelWorkload};
 use strassen::author::CheckpointWeightStore;
-use strassen::graph_cache::{ExecutionRegime, GraphKey};
 use strassen::prelude::*;
 use strassen::{DenoiseGeometry, Error, QuantLane};
 use strassen_media::edit_frame::{
@@ -31,15 +24,15 @@ use strassen_media::edit_frame::{
 use strassen_media::edit_preserve::{
     KeepUnchangedConfig, SourceImage, preserve_unchanged_rgb8_masked,
 };
-use strassen_media::image::decode_image_file_rgb;
+use strassen_media::image::composite_rgba8_over_white;
 use strassen_model::entrypoint_pkg::{
-    EntrypointMountPlan, EntrypointPackage, EntrypointPrepareHints, EntrypointSlotMount,
-    PrepareMeta, SlotMountKind, WarmSessionKeySpec,
+    EntrypointMountPlan, EntrypointPrepareHints, EntrypointSlotMount, SlotMountKind,
+    StagedMediaRegistration, TypedEntrypointPackage, WarmSessionKeySpec,
 };
-use strassen_model::prepare::normalize_request_for_spec;
 use strassen_model::{
-    BoundReferenceRecord, ModelError, Result as ModelResult, TextEncodeRefMedia, TextEncodeRequest,
-    WeightSlots, reference_conditioned_seed, staged_media_digest,
+    BoundReferenceRecord, BoundaryWirePolicy, ModelError, Result as ModelResult,
+    TextEncodeRefMedia, TextEncodeRequest, TypedPrepareCtx, WeightSlots,
+    reference_conditioned_seed,
 };
 use tensorfs::store::Checkpoint;
 
@@ -69,7 +62,6 @@ const H3_IMAGE_QWEN3_VL_MAX_LAYER: usize = 50;
 const VAE_ENCODER_SLOT: &str = "vae_encoder";
 const VAE_DECODER_SLOT: &str = "vae_decoder";
 const TE_SLOT: &str = "text_encoder";
-const H3_IMAGE_LAYOUT_SLOT: &str = "h3_image_layout";
 const H3_IMAGE_META_RESOURCE_KEY: &str = "minimax_h3_image:session_meta";
 const MINIMAX_H3_IMAGE_I2I_NOISE_DOMAIN: &str = "minimax-h3-image.i2i-noise-stream/1:";
 
@@ -88,44 +80,14 @@ pub(crate) struct PreparedImageReference {
     pub(crate) is_edit: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedStagedImageRef {
-    pub(crate) path: PathBuf,
+    pub(crate) artifact_id: String,
     pub(crate) digest: String,
     pub(crate) is_edit: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-struct SerializableEditFrame {
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
-}
-
-impl From<EditFrame> for SerializableEditFrame {
-    fn from(f: EditFrame) -> Self {
-        Self {
-            x: f.x,
-            y: f.y,
-            w: f.w,
-            h: f.h,
-        }
-    }
-}
-
-impl From<SerializableEditFrame> for EditFrame {
-    fn from(f: SerializableEditFrame) -> Self {
-        Self {
-            x: f.x,
-            y: f.y,
-            w: f.w,
-            h: f.h,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 struct ResolvedH3ImageLayout {
     prompt: String,
     width: u32,
@@ -135,9 +97,30 @@ struct ResolvedH3ImageLayout {
     aspect_ratio: Option<String>,
     references: Vec<ResolvedStagedImageRef>,
     has_edit_target: bool,
-    edit_frame: Option<SerializableEditFrame>,
+    edit_frame: Option<EditFrame>,
     seed: u64,
-    output_format: String,
+    output_format: ImageFormat,
+}
+
+impl ResolvedH3ImageLayout {
+    fn from_normalized(
+        req: &NormalizedMinimaxH3ImageRequest,
+        references: Vec<ResolvedStagedImageRef>,
+    ) -> Self {
+        Self {
+            prompt: req.prompt.clone(),
+            width: req.width,
+            height: req.height,
+            explicit_dimensions: req.explicit_dimensions,
+            megapixels: req.megapixels,
+            aspect_ratio: req.aspect_ratio.clone(),
+            references,
+            has_edit_target: req.has_edit_target,
+            edit_frame: req.edit_frame,
+            seed: req.seed,
+            output_format: req.output_format,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -157,30 +140,6 @@ pub struct NormalizedMinimaxH3ImageRequest {
 }
 
 impl NormalizedMinimaxH3ImageRequest {
-    pub fn summary_features(&self) -> BTreeMap<String, Value> {
-        let mut f = BTreeMap::new();
-        f.insert("width".into(), Value::from(self.width));
-        f.insert("height".into(), Value::from(self.height));
-        f.insert("steps".into(), Value::from(H3_IMAGE_STEPS));
-        f.insert("megapixels".into(), Value::from(self.megapixels));
-        f.insert("seed".into(), Value::from(self.seed));
-        f.insert("num_images".into(), Value::from(self.num_images));
-        f.insert("reference_count".into(), Value::from(self.references.len()));
-        if self.edit_frame.as_ref().is_some_and(EditFrame::has_outpaint) {
-            f.insert("edit_preserve".into(), Value::from(true));
-        }
-        let fmt_str = match self.output_format {
-            ImageFormat::Png => "png",
-            ImageFormat::Webp => "webp",
-            ImageFormat::Jpeg => "jpeg",
-        };
-        f.insert("output_format".into(), Value::from(fmt_str));
-        if let Some(ref ar) = self.aspect_ratio {
-            f.insert("aspect_ratio".into(), Value::from(ar.as_str()));
-        }
-        f
-    }
-
     pub fn reference_count(&self) -> usize {
         self.references.len()
     }
@@ -210,40 +169,65 @@ pub(crate) fn parse_prompt_references(
     Ok((prompt.text, pictures, edit))
 }
 
-pub(crate) fn resolve_prepared_image_refs(
+pub(crate) struct StagedImageRefs {
+    pub(crate) resolved: Vec<ResolvedStagedImageRef>,
+    pub(crate) staged_media: Vec<StagedMediaRegistration>,
+    pub(crate) staged_digests: BTreeMap<String, String>,
+    pub(crate) bound: Vec<BoundReferenceRecord>,
+}
+
+pub(crate) fn stage_prepared_image_refs(
+    prefix: &str,
     references: &[PreparedImageReference],
-) -> ModelResult<(Vec<ResolvedStagedImageRef>, Vec<BoundReferenceRecord>)> {
+    is_staged: bool,
+) -> ModelResult<StagedImageRefs> {
     let mut resolved = Vec::with_capacity(references.len());
-    let mut bound = Vec::with_capacity(references.len());
-    for r in references {
-        let path = strassen_model::media::staged_image_path(&r.media)?.to_path_buf();
-        let digest = match staged_media_digest(&r.media) {
-            d if !d.is_empty() => d,
-            _ => r.media.id().to_owned(),
-        };
-        bound.push(BoundReferenceRecord {
-            digest: digest.clone(),
-            role: if r.is_edit { "edit" } else { "reference" }.to_owned(),
-        });
+    let mut staged_media = Vec::new();
+    let mut staged_digests = BTreeMap::new();
+    let mut bound = Vec::new();
+    for (idx, r) in references.iter().enumerate() {
+        let artifact_id = format!("{prefix}_{idx}");
+        let mut digest = String::new();
+        if is_staged {
+            let (reg, dig) =
+                StagedMediaRegistration::from_staged_image(artifact_id.clone(), &r.media)?;
+            if !dig.is_empty() {
+                staged_digests.insert(artifact_id.clone(), dig.clone());
+                digest = dig;
+            } else {
+                digest = r.media.id().to_owned();
+            }
+            staged_media.push(reg);
+            bound.push(BoundReferenceRecord {
+                digest: digest.clone(),
+                role: if r.is_edit { "edit" } else { "reference" }.to_owned(),
+            });
+        }
         resolved.push(ResolvedStagedImageRef {
-            path,
+            artifact_id,
             digest,
             is_edit: r.is_edit,
         });
     }
-    Ok((resolved, bound))
+    Ok(StagedImageRefs {
+        resolved,
+        staged_media,
+        staged_digests,
+        bound,
+    })
 }
 
-pub(crate) fn decode_resolved_references(
+pub(crate) async fn open_staged_references(
+    req: &mut Request<'_>,
     references: &[ResolvedStagedImageRef],
 ) -> AuthorResult<Vec<(u32, u32, Vec<u8>)>> {
     let mut images = Vec::with_capacity(references.len());
     for r in references {
-        let decoded = decode_image_file_rgb(&r.path).map_err(|e| AuthorError::InvalidOp {
-            op: "decode_image_file_rgb".into(),
-            detail: format!("{}: {e}", r.path.display()),
-        })?;
-        images.push(decoded);
+        let handle = req.staged_image(&r.artifact_id)?;
+        let host_img = req.open_image(&handle).await?;
+        let rgba = host_img.to_rgba8()?;
+        let rgb = composite_rgba8_over_white(&rgba);
+        images.push((host_img.width(), host_img.height(), rgb));
     }
     Ok(images)
 }
@@ -262,15 +246,13 @@ pub(crate) fn convert_edit_frame(raw: Option<CatalogEditFrame>) -> ModelResult<O
     Ok(Some(frame))
 }
 
-fn normalize_inputs(inputs: MinimaxH3ImageInputs) -> ModelResult<NormalizedMinimaxH3ImageRequest> {
-    let cozy_model_catalog::models::minimax_h3_image::GenerateInputFields {
-        prompt,
-        aspect_ratio: aspect_ratio_opt,
-        megapixels: megapixels_opt,
-        seed: seed_opt,
-        edit_frame: edit_frame_opt,
-    } = inputs.into_fields();
-
+fn build_normalized_h3_image(
+    prompt: PromptInput,
+    aspect_ratio_opt: Option<cozy_plugin_spec::AspectRatio>,
+    megapixels_opt: Option<f64>,
+    seed_opt: Option<u64>,
+    edit_frame_opt: Option<CatalogEditFrame>,
+) -> ModelResult<NormalizedMinimaxH3ImageRequest> {
     let canonical = MinimaxH3ImageConfig::canonical();
     let megapixels = match megapixels_opt {
         None => H3_IMAGE_DEFAULT_MEGAPIXELS,
@@ -313,6 +295,29 @@ fn normalize_inputs(inputs: MinimaxH3ImageInputs) -> ModelResult<NormalizedMinim
         num_images: 1,
         output_format: ImageFormat::Webp,
     })
+}
+
+fn normalize_inputs(inputs: MinimaxH3ImageInputs) -> ModelResult<NormalizedMinimaxH3ImageRequest> {
+    let cozy_model_catalog::models::minimax_h3_image::GenerateInputFields {
+        prompt,
+        aspect_ratio,
+        megapixels,
+        seed,
+        edit_frame,
+    } = inputs.into_fields();
+    build_normalized_h3_image(prompt, aspect_ratio, megapixels, seed, edit_frame)
+}
+
+fn normalize_inputs_ref(
+    inputs: &MinimaxH3ImageInputs,
+) -> ModelResult<NormalizedMinimaxH3ImageRequest> {
+    build_normalized_h3_image(
+        inputs.prompt.clone(),
+        inputs.aspect_ratio.clone(),
+        inputs.megapixels,
+        inputs.seed,
+        inputs.edit_frame.clone(),
+    )
 }
 
 pub fn minimax_h3_image_text_encode_request(
@@ -478,24 +483,6 @@ pub fn resolve_h3_image_vae_components(
     })
 }
 
-pub fn build_h3_image_graph_key(
-    width: u32,
-    height: u32,
-    text_tokens: usize,
-    ref_tokens: usize,
-    step_idx: usize,
-    lora_epoch: u64,
-    scratch_gen: u64,
-) -> GraphKey {
-    let target_tokens = ((width / 32).max(1) * (height / 32).max(1)) as usize;
-    let total_tokens = text_tokens + ref_tokens + target_tokens;
-    GraphKey::builder(total_tokens, text_tokens.min(u16::MAX as usize) as u16)
-        .regime(&ExecutionRegime::new(format!("pdd6_step{step_idx}")))
-        .lora_epoch(lora_epoch)
-        .scratch_gen(scratch_gen)
-        .build()
-}
-
 /// Immutable per-session metadata populated once by `mount_h3_image_slots` on ONE unified
 /// `CheckpointWeightStore` (0 bytes GPU VRAM at mount).
 struct H3ImageSessionMeta {
@@ -514,31 +501,24 @@ struct H3ImageSessionMeta {
 
 #[entrypoint(package = "_/minimax-h3-image")]
 async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorResult<Image> {
-    let layout = match req.config::<ResolvedH3ImageLayout>(H3_IMAGE_LAYOUT_SLOT) {
-        Ok(l) => l,
-        Err(_) => {
+    let layout = match req.prepared::<ResolvedH3ImageLayout>() {
+        Some(l) => l,
+        None => {
             let norm = normalize_inputs(input).map_err(|e| AuthorError::InvalidOp {
                 op: "minimax_h3_image::generate".into(),
                 detail: e.to_string(),
             })?;
-            let (refs, _) =
-                resolve_prepared_image_refs(&norm.references).map_err(|e| AuthorError::InvalidOp {
-                    op: "minimax_h3_image::generate".into(),
-                    detail: e.to_string(),
+            let staged =
+                stage_prepared_image_refs("h3_image_ref", &norm.references, false).map_err(|e| {
+                    AuthorError::InvalidOp {
+                        op: "minimax_h3_image::generate".into(),
+                        detail: e.to_string(),
+                    }
                 })?;
-            ResolvedH3ImageLayout {
-                prompt: norm.prompt,
-                width: norm.width,
-                height: norm.height,
-                explicit_dimensions: norm.explicit_dimensions,
-                megapixels: norm.megapixels,
-                aspect_ratio: norm.aspect_ratio,
-                references: refs,
-                has_edit_target: norm.has_edit_target,
-                edit_frame: norm.edit_frame.map(Into::into),
-                seed: norm.seed,
-                output_format: "webp".to_owned(),
-            }
+            Arc::new(ResolvedH3ImageLayout::from_normalized(
+                &norm,
+                staged.resolved,
+            ))
         }
     };
 
@@ -561,18 +541,14 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         aspect_ratio: layout.aspect_ratio.clone(),
         references: Vec::new(),
         has_edit_target: layout.has_edit_target,
-        edit_frame: layout.edit_frame.clone().map(Into::into),
+        edit_frame: layout.edit_frame,
         seed: layout.seed,
         num_images: 1,
-        output_format: match layout.output_format.as_str() {
-            "png" => ImageFormat::Png,
-            "jpeg" => ImageFormat::Jpeg,
-            _ => ImageFormat::Webp,
-        },
+        output_format: layout.output_format,
     };
 
-    // 1. Decode staged reference pictures and apply explicit `edit_frame`.
-    let mut ref_decoded = decode_resolved_references(&layout.references)?;
+    // 1. Open staged reference pictures from ArtifactStore and apply explicit `edit_frame`.
+    let mut ref_decoded = open_staged_references(req, &layout.references).await?;
     let picture1_dims = ref_decoded.first().map(|(w, h, _)| (*w, *h));
     let (pre_resolved_edit_canvas, outpaint_mask) =
         apply_explicit_h3_image_edit_frame(&norm_view, &mut ref_decoded, vae_grid)?;
@@ -1068,7 +1044,6 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         );
     }
 
-    req.set_output_meta("steps", json!(H3_IMAGE_STEPS));
     let encode_cfg = match norm_view.output_format {
         ImageFormat::Png => ImageEncode::png(),
         ImageFormat::Webp | ImageFormat::Jpeg => ImageEncode::webp(),
@@ -1078,47 +1053,37 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
 }
 
 // ============================================================================
-// Declarative `EntrypointPackage` (`image_package()`)
+// Declarative `TypedEntrypointPackage` (`image_package()`)
 // ============================================================================
 
-fn wire_fields_h3_image(entrypoint: &str) -> Option<&'static [InputFieldSpec]> {
-    match entrypoint {
-        "" | "generate" | "image" => Some(MinimaxH3ImageInputs::FIELDS),
-        _ => None,
-    }
-}
-
-fn prepare_h3_image(
-    entrypoint: &str,
-    payload: Value,
-    meta: &PrepareMeta,
-    staged: Option<&StagedInputs>,
+fn prepare_h3_image_generate(
+    input: &MinimaxH3ImageInputs,
+    ctx: &TypedPrepareCtx<'_>,
 ) -> ModelResult<EntrypointPrepareHints> {
-    let ep_lower = entrypoint.trim().to_ascii_lowercase();
-    if !matches!(ep_lower.as_str(), "" | "generate" | "image") {
-        return Err(ModelError::InvalidInput(format!(
-            "unsupported entrypoint `{entrypoint}`"
-        )));
-    }
-    let norm_payload = normalize_request_for_spec(&MINIMAX_H3_IMAGE_SPEC, "generate", payload)?;
-    let mut req = normalize_inputs(MinimaxH3ImageInputs::from_wire_value(norm_payload.clone())?)?;
-    let mut resolved_refs = Vec::new();
-    let mut bound_refs = Vec::new();
-    if let Some(staged_in) = staged {
-        for r in &mut req.references {
-            r.media.resolve("references", MediaKind::Image, staged_in)?;
-        }
-        let (rr, br) = resolve_prepared_image_refs(&req.references)?;
-        resolved_refs = rr;
-        bound_refs = br;
-    }
+    let req = normalize_inputs_ref(input)?;
+    let staged = stage_prepared_image_refs("h3_image_ref", &req.references, ctx.is_staged)?;
+    let layout = ResolvedH3ImageLayout::from_normalized(&req, staged.resolved);
 
-    let mut features = req.summary_features();
-    features.insert("block_count".into(), Value::from(meta.block_count));
-    if let Some(ref mode) = meta.residency_mode {
-        features.insert("residency_mode".into(), mode.clone());
+    let mut hints = EntrypointPrepareHints::typed(ctx.entrypoint).with_prepared_state(layout);
+    hints.set_feature("width", req.width);
+    hints.set_feature("height", req.height);
+    hints.set_feature("steps", H3_IMAGE_STEPS);
+    hints.set_feature("megapixels", req.megapixels);
+    hints.set_feature("seed", req.seed);
+    hints.set_feature("num_images", req.num_images);
+    hints.set_feature("reference_count", req.references.len());
+    if req.edit_frame.as_ref().is_some_and(EditFrame::has_outpaint) {
+        hints.set_feature("edit_preserve", true);
     }
-    let geometry = Some(
+    hints.set_feature("output_format", req.output_format.as_str());
+    if let Some(ref ar) = req.aspect_ratio {
+        hints.set_feature("aspect_ratio", ar.as_str());
+    }
+    hints.set_feature("block_count", ctx.meta.block_count);
+    if let Some(ref mode) = ctx.meta.residency_mode {
+        hints.set_feature("residency_mode", mode.clone());
+    }
+    hints.geometry = Some(
         DenoiseGeometry::image(req.width, req.height)
             .with_text_tokens(128)
             .with_reference_tokens(estimate_reference_tokens(
@@ -1127,41 +1092,17 @@ fn prepare_h3_image(
                 req.references.len() as u32,
             )),
     );
-
-    let layout = ResolvedH3ImageLayout {
-        prompt: req.prompt.clone(),
-        width: req.width,
-        height: req.height,
-        explicit_dimensions: req.explicit_dimensions,
-        megapixels: req.megapixels,
-        aspect_ratio: req.aspect_ratio.clone(),
-        references: resolved_refs,
-        has_edit_target: req.has_edit_target,
-        edit_frame: req.edit_frame.map(Into::into),
-        seed: req.seed,
-        output_format: match req.output_format {
-            ImageFormat::Png => "png",
-            ImageFormat::Jpeg => "jpeg",
-            ImageFormat::Webp => "webp",
-        }
-        .to_owned(),
-    };
-
-    let mut hints = EntrypointPrepareHints::new("generate", norm_payload);
-    hints.features = features;
-    hints.geometry = geometry;
     hints.steps_hint = H3_IMAGE_STEPS;
-    hints.resolved_slot_configs.insert(
-        H3_IMAGE_LAYOUT_SLOT.into(),
-        serde_json::to_value(&layout).map_err(|e| ModelError::Execution(e.to_string()))?,
-    );
+    hints.staged_media = staged.staged_media;
+    hints.staged_media_digests = staged.staged_digests;
     hints.output_meta.prompt = req.prompt;
     hints.output_meta.width = req.width;
     hints.output_meta.height = req.height;
     hints.output_meta.seed = req.seed;
     hints.output_meta.format = req.output_format;
     hints.output_meta.single_image_result = true;
-    hints.output_meta.references = bound_refs;
+    hints.output_meta.references = staged.bound;
+    hints.output_meta.echo_input("steps", H3_IMAGE_STEPS);
     Ok(hints)
 }
 
@@ -1169,7 +1110,6 @@ fn mount_h3_image_slots(
     _engine: &Arc<strassen::Engine>,
     store: &CheckpointWeightStore,
     weights: &WeightSlots,
-    _slot_configs: &mut BTreeMap<String, Value>,
     resources: &mut BTreeMap<String, Arc<dyn Any + Send + Sync>>,
 ) -> ModelResult<()> {
     let primary_ck = weights.require_checkpoint("transformer")?;
@@ -1309,7 +1249,9 @@ fn h3_image_mount_plan(
             fallback_weight_slots: vec!["model".into()],
             required: true,
             kind: SlotMountKind::Custom {
-                mount: Arc::new(mount_h3_image_slots),
+                mount: Arc::new(|engine, store, w, _slot_cfgs, resources| {
+                    mount_h3_image_slots(engine, store, w, resources)
+                }),
             },
         }],
         extra_slot_configs: BTreeMap::new(),
@@ -1335,20 +1277,12 @@ fn h3_image_mount_plan(
     })
 }
 
-/// Declarative pure `#[entrypoint]` package for **MiniMax-H3-Image** (`_/minimax-h3-image`).
-pub fn image_package() -> EntrypointPackage {
-    EntrypointPackage {
-        spec: &MINIMAX_H3_IMAGE_SPEC,
-        companion_specs: &[],
-        companion_slots: &[],
-        entrypoints: &[&GENERATE_REGISTRATION],
-        workload: Some(ModelWorkload::ImageDit),
-        resolve_alias: None,
-        wire_fields: Some(wire_fields_h3_image),
-        prepare: prepare_h3_image,
-        mount_plan: Some(h3_image_mount_plan),
-        validate_before_load: None,
-        is_excluded_adapter_slot: None,
-        resolve_request_adapters: None,
-    }
+/// Declarative pure typed `#[entrypoint]` package for **MiniMax-H3-Image** (`_/minimax-h3-image`).
+pub fn image_package() -> TypedEntrypointPackage {
+    TypedEntrypointPackage::new(&MINIMAX_H3_IMAGE_SPEC)
+        .with_entrypoint(&GENERATE_REGISTRATION, prepare_h3_image_generate)
+        .with_workload(ModelWorkload::ImageDit)
+        .with_wire_policy(BoundaryWirePolicy::strict())
+        .with_resolve_alias(|_, ep, _| ep.trim().eq_ignore_ascii_case("image").then_some("generate"))
+        .with_mount_plan(h3_image_mount_plan)
 }
