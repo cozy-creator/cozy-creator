@@ -2604,10 +2604,15 @@ impl Reactor {
                     .get_ref()
                     .and_then(|inner| inner.downcast_ref::<device_executor::EndedBeforeStart>())
                 {
-                    let reason = format!("worker initialization failed: {ended}");
+                    let deterministic = ended.is_deterministic_init_failure();
+                    let reason = if deterministic {
+                        format!("worker initialization failed: {ended}")
+                    } else {
+                        format!("permanent worker spawn failed: {ended}")
+                    };
                     let stderr_tail = (!ended.stderr_tail.is_empty()).then(|| ended.stderr_tail.clone());
-                    tracing::error!(%gpu, incarnation, stderr = ?stderr_tail, "{reason}");
-                    self.record_spawn_failure(gpu, incarnation, reason, false, true, stderr_tail);
+                    tracing::error!(%gpu, incarnation, deterministic, stderr = ?stderr_tail, "{reason}");
+                    self.record_spawn_failure(gpu, incarnation, reason, !deterministic, deterministic, stderr_tail);
                 } else {
                     let reason = format!("permanent worker spawn failed: {err}");
                     tracing::error!(%gpu, incarnation, "{reason}");
