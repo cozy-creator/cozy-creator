@@ -66,6 +66,8 @@ const ANNOTATIONS: &[(&str, Annotation)] = &[
     ("lock", meta(Mutability::MutatesProject, Cost::None, true, false)),
     ("close", meta(Mutability::MutatesProject, Cost::None, true, false)),
     ("compare", meta(Mutability::ReadOnly, Cost::None, true, false)),
+    ("media", meta(Mutability::ReadOnly, Cost::None, false, false)),
+    ("media composite", meta(Mutability::MutatesLocal, Cost::None, false, false)),
     ("run", meta(Mutability::MutatesProject, Cost::MayIncurCloudSpend, true, false)),
     ("run ls", meta(Mutability::ReadOnly, Cost::None, true, false)),
     ("run show", meta(Mutability::ReadOnly, Cost::None, false, false)),

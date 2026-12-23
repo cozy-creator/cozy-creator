@@ -21,6 +21,7 @@ mod discover;
 mod doctor;
 mod inspect;
 mod machine;
+mod media;
 mod model;
 mod node;
 mod open;
@@ -87,6 +88,9 @@ enum Command {
     Close(project::vault::LockArgs),
     /// Compare two or three pinned local image or video takes at the same source time.
     Compare(compare::Args),
+    /// Work on exported media files locally, without starting a render.
+    #[command(subcommand)]
+    Media(media::Command),
     /// Run a function in the current project.
     Run(run::Args),
     /// Run and monitor detached sandboxed `.wasm` workflows.
@@ -203,7 +207,7 @@ pub fn main() -> ExitCode {
     };
     let offered = !matches!(
         command,
-        Command::Update(_) | Command::Completion(_) | Command::Schema(_) | Command::Top(_) | Command::Plan(_)
+        Command::Update(_) | Command::Completion(_) | Command::Schema(_) | Command::Top(_) | Command::Plan(_) | Command::Media(_)
     );
     let run = async {
         if offered {
@@ -345,6 +349,7 @@ async fn dispatch(ctx: &Context, command: Command) -> Result<ExitCode, Error> {
         Command::Close(args) => project::vault::lock_cmd(ctx, args).await,
         Command::Open(args) => open::exec(ctx, args).await,
         Command::Compare(args) => compare::exec(ctx, args).await,
+        Command::Media(args) => media::exec(ctx, args).await,
         Command::Login(args) => account::login(ctx, args).await,
         Command::Logout(args) => account::logout(ctx, args).await,
         Command::Whoami(args) => account::whoami(ctx, args).await,
