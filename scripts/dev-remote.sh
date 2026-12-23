@@ -530,9 +530,9 @@ build_local() {
     say "building unified cozy binary with embedded runtime ($profile) locally from $root"
     local host_target
     host_target=$(rustc -vV | sed -n 's/^host: //p')
-    if [[ -f scripts/prepare-securefs.py ]]; then
+    if [[ -f scripts/prepare-securefs.sh ]]; then
         export COZY_SECUREFS_ARCHIVE
-        COZY_SECUREFS_ARCHIVE=$(python3 scripts/prepare-securefs.py \
+        COZY_SECUREFS_ARCHIVE=$(bash scripts/prepare-securefs.sh \
             --target "$host_target" --out-dir "$CARGO_TARGET_DIR/vault-helper")
         export COZY_SECUREFS_REQUIRED=1
     fi
@@ -592,9 +592,9 @@ command -v cargo >/dev/null 2>&1 || {
 cd "$src"
 jobs="$(nproc 2>/dev/null || echo 4)"
 
-if [ -f scripts/prepare-securefs.py ] && command -v python3 >/dev/null 2>&1; then
+if [ -f scripts/prepare-securefs.sh ]; then
     host_target=$(rustc -vV | sed -n 's/^host: //p')
-    COZY_SECUREFS_ARCHIVE=$(python3 scripts/prepare-securefs.py \
+    COZY_SECUREFS_ARCHIVE=$(bash scripts/prepare-securefs.sh \
         --target "$host_target" --out-dir "$target/vault-helper")
     export COZY_SECUREFS_ARCHIVE COZY_SECUREFS_REQUIRED=1
 fi
