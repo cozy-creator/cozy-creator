@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Component as PathComponent, Path, PathBuf};
@@ -710,6 +710,7 @@ struct PreparedStreamingWindow {
 struct StoreState {
     slots: BTreeSet<String>,
     slot_revisions: BTreeMap<String, u64>,
+    slot_adapter_digests: BTreeMap<String, [u8; 32]>,
     entries: BTreeMap<(String, String), WeightEntry>,
     overrides: BTreeMap<(String, String), WeightEntry>,
     adapters: Vec<(String, AdapterOverlay)>,
@@ -722,10 +723,155 @@ struct StoreState {
     bake_engine: Option<Arc<Engine>>,
 }
 
+const SLOT_ADAPTER_DIGEST_SEEDS: [u64; 4] = [
+    0xcbf2_9ce4_8422_2325,
+    0x8422_2325_cbf2_9ce4,
+    0x9e37_79b9_7f4a_7c15,
+    0xbf58_476d_1ce4_e5b9,
+];
+
+fn mix_u64_4(state: &mut [u64; 4], v: u64) {
+    const PRIMES: [u64; 4] = [
+        0x0000_0100_0000_01b3,
+        0x0000_0100_0000_01c9,
+        0x0000_0100_0000_01df,
+        0x0000_0100_0000_01f3,
+    ];
+    for (lane, slot) in state.iter_mut().enumerate() {
+        *slot ^= v.wrapping_add((lane as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        *slot = slot
+            .wrapping_mul(PRIMES[lane])
+            .rotate_left(11 + (lane as u32) * 5);
+    }
+}
+
+fn mix_str_4(state: &mut [u64; 4], s: &str) {
+    mix_u64_4(state, s.len() as u64);
+    let (chunks, rem) = s.as_bytes().as_chunks::<8>();
+    for c in chunks {
+        mix_u64_4(state, u64::from_le_bytes(*c));
+    }
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..rem.len()].copy_from_slice(rem);
+        mix_u64_4(state, u64::from_le_bytes(tail));
+    }
+}
+
+fn mix_f32_4(state: &mut [u64; 4], v: f32) {
+    mix_u64_4(state, u64::from(if v == 0.0 { 0u32 } else { v.to_bits() }));
+}
+
+fn mix_f32s_4(state: &mut [u64; 4], vals: &[f32]) {
+    mix_u64_4(state, vals.len() as u64);
+    let (pairs, rem) = vals.as_chunks::<2>();
+    for p in pairs {
+        let lo = if p[0] == 0.0 { 0u32 } else { p[0].to_bits() };
+        let hi = if p[1] == 0.0 { 0u32 } else { p[1].to_bits() };
+        mix_u64_4(state, u64::from(lo) | (u64::from(hi) << 32));
+    }
+    if let Some(&last) = rem.first() {
+        mix_f32_4(state, last);
+    }
+}
+
+fn finalize_digest_256(state: [u64; 4]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (i, lane) in state.into_iter().enumerate() {
+        out[i * 8..(i + 1) * 8].copy_from_slice(&avalanche64(lane).to_le_bytes());
+    }
+    out
+}
+
+fn lora_format_tag(fmt: crate::v1::adapter::LoraFormat) -> u64 {
+    match fmt {
+        crate::v1::adapter::LoraFormat::StandardLora => 1,
+        crate::v1::adapter::LoraFormat::DiffusersLora => 2,
+        crate::v1::adapter::LoraFormat::LycorisLoha => 3,
+        crate::v1::adapter::LoraFormat::LycorisLokr => 4,
+        crate::v1::adapter::LoraFormat::Dora => 5,
+        crate::v1::adapter::LoraFormat::MiniMaxPlate => 6,
+    }
+}
+
 impl StoreState {
     fn bump_slot_revision(&mut self, slot: &str) {
         let rev = self.slot_revisions.entry(slot.to_owned()).or_insert(0);
         *rev = rev.saturating_add(1);
+    }
+
+    fn recompute_slot_adapter_digests(&mut self) {
+        self.slot_adapter_digests.clear();
+        if self.adapters.is_empty() {
+            return;
+        }
+        let mut delta_hashes: HashMap<(usize, String, String), [u8; 32]> = HashMap::new();
+        let mut slot_states: BTreeMap<String, [u64; 4]> = BTreeMap::new();
+
+        let mut keys: BTreeSet<(&str, &str)> = BTreeSet::new();
+        for (slot, key) in self.entries.keys().chain(self.overrides.keys()) {
+            keys.insert((slot.as_str(), key.as_str()));
+        }
+
+        for (slot, key) in keys {
+            let Some(mk) = key.strip_suffix(".weight") else {
+                continue;
+            };
+            for (ov_idx, (ov_name, ov)) in self.adapters.iter().enumerate() {
+                if ov.is_empty() || !ov.applies_to_slot(slot) {
+                    continue;
+                }
+                let deltas = ov.loras.deltas_for(mk);
+                if deltas.is_empty() {
+                    continue;
+                }
+                let state = slot_states
+                    .entry(slot.to_owned())
+                    .or_insert(SLOT_ADAPTER_DIGEST_SEEDS);
+                mix_u64_4(state, ov_idx as u64);
+                mix_str_4(state, ov_name);
+                mix_str_4(state, ov.slot.as_deref().unwrap_or("*"));
+                mix_str_4(state, key);
+                mix_u64_4(state, deltas.len() as u64);
+                for d in &deltas {
+                    let cache_key = (
+                        ov_idx,
+                        d.adapter_name.to_owned(),
+                        d.target_module.to_owned(),
+                    );
+                    let payload = *delta_hashes.entry(cache_key).or_insert_with(|| {
+                        let mut ds = SLOT_ADAPTER_DIGEST_SEEDS;
+                        mix_str_4(&mut ds, d.adapter_name);
+                        mix_str_4(&mut ds, d.target_module);
+                        mix_u64_4(&mut ds, d.in_features as u64);
+                        mix_u64_4(&mut ds, d.out_features as u64);
+                        mix_u64_4(&mut ds, d.rank as u64);
+                        mix_f32_4(&mut ds, d.lora_scale);
+                        mix_f32_4(&mut ds, d.strength);
+                        mix_f32_4(&mut ds, d.effective_scale);
+                        mix_u64_4(&mut ds, lora_format_tag(d.format));
+                        mix_f32s_4(&mut ds, d.down);
+                        mix_f32s_4(&mut ds, d.up);
+                        match d.dora_magnitude {
+                            Some(mag) => {
+                                mix_u64_4(&mut ds, 1);
+                                mix_f32s_4(&mut ds, mag);
+                            }
+                            None => mix_u64_4(&mut ds, 0),
+                        }
+                        finalize_digest_256(ds)
+                    });
+                    for chunk in payload.as_chunks::<8>().0 {
+                        mix_u64_4(state, u64::from_le_bytes(*chunk));
+                    }
+                }
+            }
+        }
+
+        for (slot, state) in slot_states {
+            self.slot_adapter_digests
+                .insert(slot, finalize_digest_256(state));
+        }
     }
 }
 
@@ -734,6 +880,7 @@ impl Default for StoreState {
         Self {
             slots: BTreeSet::new(),
             slot_revisions: BTreeMap::new(),
+            slot_adapter_digests: BTreeMap::new(),
             entries: BTreeMap::new(),
             overrides: BTreeMap::new(),
             adapters: Vec::new(),
@@ -1029,6 +1176,16 @@ impl CheckpointWeightStore {
             .clone()
     }
 
+    /// Snapshot per-slot effective adapter digests for slot-scoped LoRA/turbo invalidation.
+    /// Slots with no matching active adapter deltas are omitted.
+    pub fn slot_adapter_digests(&self) -> BTreeMap<String, [u8; 32]> {
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .slot_adapter_digests
+            .clone()
+    }
+
     pub fn with_strict_slots(mut self, strict: bool) -> Self {
         self.strict_slots = strict;
         self
@@ -1107,6 +1264,9 @@ impl CheckpointWeightStore {
             }
             st.bump_slot_revision(&mount.slot);
             self.revision.fetch_add(1, Ordering::AcqRel);
+            if !st.adapters.is_empty() {
+                st.recompute_slot_adapter_digests();
+            }
             let affects = st
                 .adapters
                 .iter()
@@ -1226,6 +1386,9 @@ impl CheckpointWeightStore {
             }
             st.bump_slot_revision(&slot);
             self.revision.fetch_add(1, Ordering::AcqRel);
+            if !st.adapters.is_empty() {
+                st.recompute_slot_adapter_digests();
+            }
             let affects = st
                 .adapters
                 .iter()
@@ -1369,6 +1532,9 @@ impl CheckpointWeightStore {
             }
             st.bump_slot_revision(&slot);
             self.revision.fetch_add(1, Ordering::AcqRel);
+            if !st.adapters.is_empty() {
+                st.recompute_slot_adapter_digests();
+            }
             let affects = st
                 .adapters
                 .iter()
@@ -1434,6 +1600,9 @@ impl CheckpointWeightStore {
             );
             st.bump_slot_revision(&slot);
             self.revision.fetch_add(1, Ordering::AcqRel);
+            if !st.adapters.is_empty() {
+                st.recompute_slot_adapter_digests();
+            }
             let affects = st
                 .adapters
                 .iter()
@@ -1510,6 +1679,9 @@ impl CheckpointWeightStore {
             if removed {
                 st.bump_slot_revision(slot);
                 self.revision.fetch_add(1, Ordering::AcqRel);
+                if !st.adapters.is_empty() {
+                    st.recompute_slot_adapter_digests();
+                }
             }
             (removed, Arc::clone(&st.baked_cache))
         };
@@ -1554,6 +1726,9 @@ impl CheckpointWeightStore {
             }
             st.bump_slot_revision(slot);
             self.revision.fetch_add(1, Ordering::AcqRel);
+            if !st.adapters.is_empty() {
+                st.recompute_slot_adapter_digests();
+            }
             Arc::clone(&st.baked_cache)
         };
         cache.invalidate_source(self.source_id);
@@ -1685,6 +1860,7 @@ impl CheckpointWeightStore {
             prev_adapters,
             prev_digest,
             prev_digest_256,
+            prev_slot_adapter_digests,
             prev_window,
             prev_revision,
             prev_slot_state,
@@ -1702,6 +1878,7 @@ impl CheckpointWeightStore {
             let prev_adapters = st.adapters.clone();
             let prev_digest = self.adapter_digest.load(Ordering::Acquire);
             let prev_digest_256 = st.adapter_digest_256;
+            let prev_slot_adapter_digests = st.slot_adapter_digests.clone();
             let prev_window = st.prepared_streaming_window.clone();
             let prev_revision = self.revision.load(Ordering::Acquire);
 
@@ -1751,6 +1928,7 @@ impl CheckpointWeightStore {
             self.lora_epoch.fetch_add(1, Ordering::AcqRel);
             st.adapters = active;
             st.adapter_digest_256 = digest_256;
+            st.recompute_slot_adapter_digests();
             st.prepared_streaming_window = None;
             self.adapter_digest.store(digest, Ordering::Release);
             let cache = Arc::clone(&st.baked_cache);
@@ -1758,6 +1936,7 @@ impl CheckpointWeightStore {
                 prev_adapters,
                 prev_digest,
                 prev_digest_256,
+                prev_slot_adapter_digests,
                 prev_window,
                 prev_revision,
                 prev_slot_state,
@@ -1802,6 +1981,7 @@ impl CheckpointWeightStore {
                     let rev = self.revision.load(Ordering::Acquire);
                     st.adapters = prev_adapters;
                     st.adapter_digest_256 = prev_digest_256;
+                    st.slot_adapter_digests = prev_slot_adapter_digests;
                     st.prepared_streaming_window = prev_window;
                     #[cfg(feature = "cuda")]
                     st.cuda_bake_scratch
@@ -1855,12 +2035,22 @@ impl CheckpointWeightStore {
         overlay: impl Into<AdapterOverlay>,
     ) -> AuthorResult<u64> {
         let (name, ov) = (name.into(), overlay.into());
-        let (prev_adapters, prev_digest, prev_digest_256, prev_window, digest, cache, has_active) = {
+        let (
+            prev_adapters,
+            prev_digest,
+            prev_digest_256,
+            prev_slot_adapter_digests,
+            prev_window,
+            digest,
+            cache,
+            has_active,
+        ) = {
             let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
             validate_overlay(&st, &ov)?;
             let prev_adapters = st.adapters.clone();
             let prev_digest = self.adapter_digest.load(Ordering::Acquire);
             let prev_digest_256 = st.adapter_digest_256;
+            let prev_slot_adapter_digests = st.slot_adapter_digests.clone();
             let prev_window = st.prepared_streaming_window.clone();
             if ov.is_empty() {
                 st.adapters.retain(|(n, _)| n != &name);
@@ -1873,6 +2063,7 @@ impl CheckpointWeightStore {
             let digest_256 = stack_digest_256(&st.adapters);
             self.lora_epoch.fetch_add(1, Ordering::AcqRel);
             st.adapter_digest_256 = digest_256;
+            st.recompute_slot_adapter_digests();
             st.prepared_streaming_window = None;
             self.adapter_digest.store(digest, Ordering::Release);
             let cache = Arc::clone(&st.baked_cache);
@@ -1880,6 +2071,7 @@ impl CheckpointWeightStore {
                 prev_adapters,
                 prev_digest,
                 prev_digest_256,
+                prev_slot_adapter_digests,
                 prev_window,
                 digest,
                 cache,
@@ -1898,6 +2090,7 @@ impl CheckpointWeightStore {
                     let rev = self.revision.load(Ordering::Acquire);
                     st.adapters = prev_adapters;
                     st.adapter_digest_256 = prev_digest_256;
+                    st.slot_adapter_digests = prev_slot_adapter_digests;
                     st.prepared_streaming_window = prev_window;
                     #[cfg(feature = "cuda")]
                     st.cuda_bake_scratch
@@ -1951,6 +2144,7 @@ impl CheckpointWeightStore {
                 .wrapping_add(1);
             let rev = self.revision.load(Ordering::Acquire);
             st.adapter_digest_256 = digest_256;
+            st.recompute_slot_adapter_digests();
             st.prepared_streaming_window = None;
             self.adapter_digest.store(digest, Ordering::Release);
             let cache = Arc::clone(&st.baked_cache);
@@ -1994,6 +2188,7 @@ impl CheckpointWeightStore {
             let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
             st.adapters.clear();
             st.adapter_digest_256 = [0u8; 32];
+            st.slot_adapter_digests.clear();
             st.prepared_streaming_window = None;
             #[cfg(feature = "cuda")]
             st.cuda_bake_scratch

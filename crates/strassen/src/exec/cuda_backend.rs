@@ -348,6 +348,15 @@ pub struct LiveBackendConfig {
     pub oom_limit_bytes: Option<u64>,
 }
 
+/// Exact pinned-weight eviction and retention counts from one weight-source rebind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendWeightInvalidation {
+    pub evicted_pinned_weights: usize,
+    pub evicted_pinned_bytes: u64,
+    pub retained_pinned_weights: usize,
+    pub retained_pinned_bytes: u64,
+}
+
 /// Execution, residency, transfer, and graph-capture telemetry for [`LiveExecBackend`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveBackendStats {
@@ -1720,7 +1729,7 @@ impl LiveExecBackend {
     /// Publish a new source version. Rebind even the same provider after changing
     /// its contents. Explicitly registered weights continue to take precedence.
     pub fn bind_weight_source(&mut self, source: Arc<dyn WeightByteSource>) {
-        self.invalidate_weight_bindings_scoped(None, None);
+        let _ = self.invalidate_weight_bindings_scoped(None, None);
         self.weight_source = Some(source);
     }
 
@@ -1731,9 +1740,10 @@ impl LiveExecBackend {
         &mut self,
         source: Arc<dyn WeightByteSource>,
         changed_slots: Option<&BTreeSet<String>>,
-    ) {
-        self.invalidate_weight_bindings_scoped(None, changed_slots);
+    ) -> BackendWeightInvalidation {
+        let inv = self.invalidate_weight_bindings_scoped(None, changed_slots);
         self.weight_source = Some(source);
+        inv
     }
 
     /// Register raw encoded host weight bytes for `(slot, key)`.
@@ -1747,7 +1757,7 @@ impl LiveExecBackend {
         if self.host_weights.get(&binding) == Some(&bytes) {
             return;
         }
-        self.invalidate_weight_bindings_scoped(Some(&binding), None);
+        let _ = self.invalidate_weight_bindings_scoped(Some(&binding), None);
         self.host_weights.insert(binding, bytes);
     }
 
@@ -1757,7 +1767,7 @@ impl LiveExecBackend {
         &mut self,
         replaced: Option<&(String, String)>,
         changed_slots: Option<&BTreeSet<String>>,
-    ) {
+    ) -> BackendWeightInvalidation {
         let host_weights = &self.host_weights;
         let matches_base = |key: &WeightKey, binding: &(String, String)| -> bool {
             key.0 == binding.0
@@ -1772,26 +1782,28 @@ impl LiveExecBackend {
             (None, Some(slots)) => slots.contains(&key.0) && !host_weights.contains_key(key),
             (None, None) => !host_weights.contains_key(key),
         };
-        let _ = self.cpu_pinned.retain(|key| !affected(key));
-        for slot in self.cpu_staged.values_mut() {
-            slot.offsets.retain(|key, _| !affected(key));
-        }
-        self.stats.resident_pinned_bytes = self.cpu_pinned.total_bytes();
         #[cfg(feature = "cuda")]
         if let Some(state) = &mut self.cuda_state {
+            let before_bytes = state.pinned.total_bytes();
             let any_pinned_affected = state.pinned.keys_any(|k| affected(k));
             let any_staged_affected = state
                 .staged
                 .values()
                 .any(|s| s.offsets.keys().any(|k| affected(k)));
             if changed_slots.is_some() && !any_pinned_affected && !any_staged_affected {
-                return;
+                self.stats.resident_pinned_bytes = before_bytes;
+                return BackendWeightInvalidation {
+                    evicted_pinned_weights: 0,
+                    evicted_pinned_bytes: 0,
+                    retained_pinned_weights: state.pinned.len(),
+                    retained_pinned_bytes: before_bytes,
+                };
             }
             state.prepared_exec_generation = state.prepared_exec_generation.wrapping_add(1).max(1);
             state.pinned_epoch = state.pinned_epoch.wrapping_add(1);
             state.warm_graph_fast_paths.clear();
             state.schedule_opt_cache.clear();
-            if any_pinned_affected {
+            return if any_pinned_affected {
                 // Captured graphs may reference these addresses. Drain both streams, retire
                 // affected graphs, and release only affected pinned weights so unrelated warm
                 // plans stay resident.
@@ -1810,8 +1822,15 @@ impl LiveExecBackend {
                 for slot in state.staged.values_mut() {
                     slot.offsets.retain(|key, _| !affected(key));
                 }
-                self.stats.resident_pinned_bytes = state.pinned.total_bytes();
+                let after_bytes = state.pinned.total_bytes();
+                self.stats.resident_pinned_bytes = after_bytes;
                 self.stats.captured_graph_count = state.captured_plans.len() as u64;
+                BackendWeightInvalidation {
+                    evicted_pinned_weights: removed.len(),
+                    evicted_pinned_bytes: before_bytes.saturating_sub(after_bytes),
+                    retained_pinned_weights: state.pinned.len(),
+                    retained_pinned_bytes: after_bytes,
+                }
             } else {
                 // Staged values may be referenced by captured streaming graphlets.
                 // Retire graphlet leases cleanly while retaining the ring allocation.
@@ -1819,8 +1838,27 @@ impl LiveExecBackend {
                 for slot in state.staged.values_mut() {
                     slot.offsets.retain(|key, _| !affected(key));
                 }
-                self.stats.resident_pinned_bytes = state.pinned.total_bytes();
-            }
+                self.stats.resident_pinned_bytes = before_bytes;
+                BackendWeightInvalidation {
+                    evicted_pinned_weights: 0,
+                    evicted_pinned_bytes: 0,
+                    retained_pinned_weights: state.pinned.len(),
+                    retained_pinned_bytes: before_bytes,
+                }
+            };
+        }
+        let before_bytes = self.cpu_pinned.total_bytes();
+        let removed = self.cpu_pinned.retain(|key| !affected(key));
+        for slot in self.cpu_staged.values_mut() {
+            slot.offsets.retain(|key, _| !affected(key));
+        }
+        let after_bytes = self.cpu_pinned.total_bytes();
+        self.stats.resident_pinned_bytes = after_bytes;
+        BackendWeightInvalidation {
+            evicted_pinned_weights: removed.len(),
+            evicted_pinned_bytes: before_bytes.saturating_sub(after_bytes),
+            retained_pinned_weights: self.cpu_pinned.len(),
+            retained_pinned_bytes: after_bytes,
         }
     }
 
@@ -11672,15 +11710,32 @@ impl ExecBackend for LiveExecBackend {
                 self.stats.total_device_allocations.saturating_add(1);
         }
         let required_keys: BTreeSet<WeightKey> = required_pinned.keys().cloned().collect();
-        let (evicted, freed_bytes) = self.cpu_pinned.evict_all_non_required(&required_keys);
-        self.stats.pinned_weights_evicted_total = self
-            .stats
-            .pinned_weights_evicted_total
-            .saturating_add(evicted.len() as u64);
-        self.stats.pinned_bytes_evicted_total = self
-            .stats
-            .pinned_bytes_evicted_total
-            .saturating_add(freed_bytes);
+        let missing_bytes: u64 = required_pinned
+            .iter()
+            .filter(|(k, _)| !self.cpu_pinned.contains_key(k))
+            .map(|(_, w)| w.bytes)
+            .fold(0u64, u64::saturating_add);
+        let can_retain_pinned = self.retain_pinned_within_budget
+            && self.config.oom_limit_bytes.is_none_or(|cap| {
+                cap == 0
+                    || self
+                        .cpu_pinned
+                        .total_bytes()
+                        .saturating_add(missing_bytes)
+                        .saturating_add(arena_len as u64)
+                        <= cap
+            });
+        if !can_retain_pinned {
+            let (evicted, freed_bytes) = self.cpu_pinned.evict_all_non_required(&required_keys);
+            self.stats.pinned_weights_evicted_total = self
+                .stats
+                .pinned_weights_evicted_total
+                .saturating_add(evicted.len() as u64);
+            self.stats.pinned_bytes_evicted_total = self
+                .stats
+                .pinned_bytes_evicted_total
+                .saturating_add(freed_bytes);
+        }
 
         let mut uploaded_bytes: u64 = 0;
         for (key, w) in &required_pinned {

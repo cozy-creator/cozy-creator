@@ -103,7 +103,9 @@ pub use sampler::{
     apply_guidance_f32, cfg_zero_star_scale_f32, flow_match_shifted, karras_sigmas, log_snr,
     step_dpm_2m_f32, step_euler_f32, step_heun_f32, step_unipc_f32,
 };
-pub use session::{AuthorSession, CompiledForward, ExecReceipt, TargetInfo};
+pub use session::{
+    AuthorSession, CompiledForward, ExecReceipt, TargetInfo, WeightInvalidationSummary,
+};
 pub use text::{
     Encoded, EncodedHostOutput, ImageSpan, LayerPack, Overflow, SpecialTokens, Tap, Taps, Template,
     TextEncode, TextEncoderRole, TextMeta, TokenKind,

@@ -2855,6 +2855,15 @@ impl HostAuthorSession {
             .resident_pinned_weight_count()
     }
 
+    /// Honest invalidation summary from the most recent weight/adapter rebind on this session.
+    pub fn last_weight_invalidation(&self) -> strassen::author::WeightInvalidationSummary {
+        self.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_weight_invalidation()
+            .clone()
+    }
+
     /// Snapshot of the host [`BakedWeightCache`] telemetry.
     pub fn baked_cache_stats(&self) -> strassen::exec::BakedWeightCacheStats {
         self.baked_cache.stats()
@@ -2973,12 +2982,7 @@ impl HostAuthorSession {
         }
 
         let res = if is_empty {
-            let r = self.remove_adapter(CTX_LORA_ADAPTER_NAME).map(|_| ());
-            self.session
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .rebind_weights(Arc::clone(&self.store));
-            r
+            self.remove_adapter(CTX_LORA_ADAPTER_NAME).map(|_| ())
         } else {
             self.push_adapter(
                 CTX_LORA_ADAPTER_NAME,
