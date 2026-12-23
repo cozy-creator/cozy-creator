@@ -15,6 +15,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
@@ -68,14 +69,19 @@ pub struct LlmWorkerJob {
     pub entrypoint: String,
     pub expected_schema_hash: Option<u64>,
     pub payload: Value,
+    /// Already-decoded, staged-resolved concrete `#[entrypoint]` input (`cr-455`, zero JSON re-parse).
+    pub decoded_input: Option<Box<dyn Any + Send + Sync>>,
     pub registry: Arc<OperationRegistry>,
     pub authority_scope: Option<String>,
     pub cancel: Arc<AtomicBool>,
     pub loras: Arc<LoraSet>,
     pub staged_media: Vec<StagedMediaRegistration>,
+    pub staged_media_digests: BTreeMap<String, String>,
     pub staged_image_max_edge: Option<u32>,
     pub staged_videos: Vec<StagedVideoRegistration>,
     pub resolved_slot_configs: BTreeMap<String, Value>,
+    /// Per-request typed immutable resources (`req.prepared::<T>()`) swapped per lane (`cr-455`).
+    pub prepared_resources: BTreeMap<String, Arc<dyn Any + Send + Sync>>,
 }
 
 impl LlmWorkerJob {
@@ -97,14 +103,17 @@ impl LlmWorkerJob {
             entrypoint: hints.canonical_entrypoint.clone(),
             expected_schema_hash,
             payload: hints.payload.clone(),
+            decoded_input: hints.take_decoded_input(),
             registry,
             authority_scope,
             cancel,
             loras,
             staged_media: hints.staged_media.clone(),
+            staged_media_digests: hints.staged_media_digests.clone(),
             staged_image_max_edge: hints.staged_image_max_edge,
             staged_videos: hints.staged_videos.clone(),
             resolved_slot_configs: hints.resolved_slot_configs.clone(),
+            prepared_resources: hints.prepared_resources.clone(),
         }
     }
 }
@@ -645,6 +654,7 @@ struct ActiveTask<'r> {
     reply_tx: mpsc::Sender<Result<LlmWorkerOutcome>>,
     artifacts: Arc<Mutex<ArtifactStore>>,
     resolved_slot_configs: BTreeMap<String, Value>,
+    prepared_resources: BTreeMap<String, Arc<dyn Any + Send + Sync>>,
     output_meta: BTreeMap<String, Value>,
     active_stream_item: usize,
     peak_vram_bytes: u64,
@@ -753,6 +763,7 @@ fn admit_job<'r>(
     if let Err(err) = stage_entrypoint_media_into_store(
         &artifacts,
         &job.staged_media,
+        &job.staged_media_digests,
         job.staged_image_max_edge,
         &job.staged_videos,
         default_vision_fps,
@@ -774,9 +785,18 @@ fn admit_job<'r>(
     let ep = job.entrypoint;
     let hash = job.expected_schema_hash;
     let payload = job.payload;
+    let decoded_input = job.decoded_input;
     let fut: Pin<Box<dyn Future<Output = AuthorResult<Value>> + 'r>> = Box::pin(async move {
-        reg.dispatch(&token, &pkg, &ep, hash, &mut req, payload)
-            .await
+        match decoded_input {
+            Some(decoded) => {
+                reg.dispatch_decoded(&token, &pkg, &ep, hash, &mut req, decoded)
+                    .await
+            }
+            None => {
+                reg.dispatch(&token, &pkg, &ep, hash, &mut req, payload)
+                    .await
+            }
+        }
     });
     let start_vram = engine_ref.mem_info().map_or(0, |(used, _)| used);
     Some(ActiveTask {
@@ -788,6 +808,7 @@ fn admit_job<'r>(
         reply_tx,
         artifacts,
         resolved_slot_configs: job.resolved_slot_configs,
+        prepared_resources: job.prepared_resources,
         output_meta: BTreeMap::new(),
         active_stream_item: 0,
         peak_vram_bytes: start_vram,
@@ -935,9 +956,11 @@ fn run_worker_loop(
                         continue;
                     }
 
-                    // Activate this lane's per-request hooks & slot configs on the shared host.
+                    // Activate this lane's per-request hooks, typed prepared resources, & slot configs.
                     let mut saved_cfgs: Vec<(String, Option<Value>)> =
                         Vec::with_capacity(task.resolved_slot_configs.len());
+                    let mut saved_resources: Vec<(String, Option<Arc<dyn Any + Send + Sync>>)> =
+                        Vec::with_capacity(task.prepared_resources.len());
                     pool.with_host_mut(|h| {
                         h.swap_lane_artifacts(&mut task.artifacts);
                         h.set_lane_request_id(Some(task.request_id));
@@ -953,6 +976,10 @@ fn run_worker_loop(
                             let prev = h.swap_lane_slot_config(k, Some(v.clone()));
                             saved_cfgs.push((k.clone(), prev));
                         }
+                        for (k, v) in &task.prepared_resources {
+                            let prev = h.swap_lane_host_resource(k, Some(Arc::clone(v)));
+                            saved_resources.push((k.clone(), prev));
+                        }
                     });
 
                     let mut cx = Context::from_waker(&waker);
@@ -967,6 +994,9 @@ fn run_worker_loop(
 
                     // Restore per-lane hooks & accumulate stats.
                     let step_stats = pool.with_host_mut(|h| {
+                        for (k, prev) in saved_resources.into_iter().rev() {
+                            let _ = h.swap_lane_host_resource(&k, prev);
+                        }
                         for (k, prev) in saved_cfgs.into_iter().rev() {
                             let _ = h.swap_lane_slot_config(&k, prev);
                         }
@@ -1125,14 +1155,17 @@ mod tests {
             entrypoint: "coop_step".into(),
             expected_schema_hash: Some(COOP_STEP_REGISTRATION.schema_hash()),
             payload: serde_json::json!({ "tag": tag, "steps": steps }),
+            decoded_input: None,
             registry: Arc::clone(&reg),
             authority_scope: Some(format!("proj-{tag}")),
             cancel,
             loras: LoraSet::empty_arc(),
             staged_media: Vec::new(),
+            staged_media_digests: BTreeMap::new(),
             staged_image_max_edge: None,
             staged_videos: Vec::new(),
             resolved_slot_configs: BTreeMap::new(),
+            prepared_resources: BTreeMap::new(),
         };
 
         // Launch A (long, will be cancelled mid-flight) and B (survivor) simultaneously!

@@ -9,6 +9,10 @@
 
 #![forbid(unsafe_code)]
 
+/// Canonical host-resource key storing the typed per-request state prepared once at the runtime
+/// boundary (`Request::prepared::<T>()`, `cr-455`).
+pub const PREPARED_STATE_RESOURCE_KEY: &str = "__cozy_prepared_state__";
+
 use std::any::Any;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -1310,6 +1314,13 @@ pub trait RequestHost {
     ) -> Option<serde_json::Value> {
         cfg
     }
+    fn swap_lane_host_resource(
+        &mut self,
+        _key: &str,
+        res: Option<Arc<dyn Any + Send + Sync>>,
+    ) -> Option<Arc<dyn Any + Send + Sync>> {
+        res
+    }
     fn take_lane_llm_stats(&mut self) -> LlmRuntimeStats {
         LlmRuntimeStats::default()
     }
@@ -2181,6 +2192,12 @@ impl<'r> Request<'r> {
             .borrow()
             .host_resource_any(key)
             .and_then(|any| any.downcast::<T>().ok())
+    }
+
+    /// Look up the typed per-request state prepared once at the runtime boundary (`cr-455`),
+    /// eliminating any JSON round-trip through `req.config`.
+    pub fn prepared<T: Any + Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.host_resource::<T>(PREPARED_STATE_RESOURCE_KEY)
     }
 
     /// Active Ulysses distributed rank configuration (`world_size == 1` on single GPU).
@@ -5624,6 +5641,17 @@ impl RequestHost for SessionRequestHost<'_> {
                 self.slot_configs.insert(role.to_owned(), v)
             }
             None => self.slot_configs.remove(role),
+        }
+    }
+
+    fn swap_lane_host_resource(
+        &mut self,
+        key: &str,
+        res: Option<Arc<dyn Any + Send + Sync>>,
+    ) -> Option<Arc<dyn Any + Send + Sync>> {
+        match res {
+            Some(v) => self.host_resources.insert(key.to_owned(), v),
+            None => self.host_resources.remove(key),
         }
     }
 

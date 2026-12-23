@@ -1,8 +1,37 @@
 //! Wire input value types shared across Cozy Strassen model crates.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+
+thread_local! {
+    static DEFER_UNSTAGEABLE_MEDIA: Cell<bool> = const { Cell::new(false) };
+}
+
+fn is_deferring_unstageable_media() -> bool {
+    DEFER_UNSTAGEABLE_MEDIA.with(Cell::get)
+}
+
+/// Scoped runtime-boundary guard allowing unstageable raw filesystem paths (e.g. `/etc/passwd`)
+/// to parse into a marked [`StagedMedia`] during `PrepareRequest` so `Invoke` refuses them with
+/// `SchemaError::UnresolvedStagedMedia` (`cr-359` `input_not_staged`) — without placeholder JSON
+/// surgery and without relaxing strict rejection of `data:` URIs, control chars, or malformed refs.
+pub fn with_deferred_unstageable_media<R>(f: impl FnOnce() -> R) -> R {
+    struct ResetGuard(bool);
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            DEFER_UNSTAGEABLE_MEDIA.with(|c| c.set(self.0));
+        }
+    }
+    let prev = DEFER_UNSTAGEABLE_MEDIA.with(|c| {
+        let old = c.get();
+        c.set(true);
+        old
+    });
+    let _guard = ResetGuard(prev);
+    f()
+}
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -140,6 +169,44 @@ pub struct StagedMedia {
     kind: Option<MediaKind>,
     #[serde(skip)]
     resolved: Option<ResolvedStagedMedia>,
+    /// Set ONLY inside [`with_deferred_unstageable_media`] when a raw worker path was deferred
+    /// from `PrepareRequest` to `Invoke` so [`Self::resolve`] refuses it deterministically with
+    /// `UnresolvedStagedMedia` even against a poisoned [`StagedInputs`].
+    #[serde(skip)]
+    unstageable_field: Option<String>,
+}
+
+fn parse_staged_media_id_or_defer(
+    field: &str,
+    id: String,
+    kind: Option<MediaKind>,
+) -> Result<StagedMedia, SchemaError> {
+    match validate_staged_media_id(field, &id) {
+        Ok(()) => Ok(StagedMedia {
+            id,
+            kind,
+            resolved: None,
+            unstageable_field: None,
+        }),
+        Err(SchemaError::InvalidStagedMediaRef {
+            field: f,
+            value: raw,
+            ..
+        }) if is_deferring_unstageable_media()
+            && !raw.is_empty()
+            && raw.trim() == raw
+            && !raw.bytes().any(|b| b.is_ascii_control())
+            && !raw.to_ascii_lowercase().starts_with("data:") =>
+        {
+            Ok(StagedMedia {
+                id: raw,
+                kind,
+                resolved: None,
+                unstageable_field: Some(f),
+            })
+        }
+        Err(e) => Err(e),
+    }
 }
 
 impl StagedMedia {
@@ -151,6 +218,7 @@ impl StagedMedia {
             id,
             kind: None,
             resolved: None,
+            unstageable_field: None,
         })
     }
 
@@ -162,6 +230,7 @@ impl StagedMedia {
             id,
             kind: Some(kind),
             resolved: None,
+            unstageable_field: None,
         })
     }
 
@@ -169,14 +238,7 @@ impl StagedMedia {
     /// into a validated [`StagedMedia`], preserving exact [`SchemaError`] variants.
     pub fn from_wire_value(field: &str, value: serde_json::Value) -> Result<Self, SchemaError> {
         match value {
-            serde_json::Value::String(id) => {
-                validate_staged_media_id(field, &id)?;
-                Ok(Self {
-                    id,
-                    kind: None,
-                    resolved: None,
-                })
-            }
+            serde_json::Value::String(id) => parse_staged_media_id_or_defer(field, id, None),
             serde_json::Value::Object(mut obj) => {
                 let id_val = obj
                     .remove("id")
@@ -216,12 +278,7 @@ impl StagedMedia {
                         message: format!("unexpected key `{unknown}` in staged media object"),
                     });
                 }
-                validate_staged_media_id(field, &id)?;
-                Ok(Self {
-                    id,
-                    kind,
-                    resolved: None,
-                })
+                parse_staged_media_id_or_defer(field, id, kind)
             }
             other => Err(SchemaError::InvalidType {
                 field: field.to_owned(),
@@ -253,8 +310,16 @@ impl StagedMedia {
         self.resolved.is_some()
     }
 
+    /// Whether this reference carried a deferred unstageable raw path (`cr-359`).
+    pub fn is_unstageable(&self) -> bool {
+        self.unstageable_field.is_some()
+    }
+
     /// Re-validate that the reference ID is safe (not a `data:` URI or filesystem path).
     pub fn validate_ref(&self, field: &str) -> Result<(), SchemaError> {
+        if self.unstageable_field.is_some() && is_deferring_unstageable_media() {
+            return Ok(());
+        }
         validate_staged_media_id(field, &self.id)
     }
 
@@ -265,6 +330,13 @@ impl StagedMedia {
         expected_kind: MediaKind,
         staged: &StagedInputs,
     ) -> Result<(), SchemaError> {
+        if let Some(ref orig_field) = self.unstageable_field {
+            return Err(SchemaError::UnresolvedStagedMedia {
+                field: orig_field.clone(),
+                id: self.id.clone(),
+                expected_kind: self.kind.unwrap_or(expected_kind),
+            });
+        }
         self.validate_ref(field)?;
         if let Some(declared) = self.kind
             && declared != expected_kind
@@ -303,8 +375,15 @@ impl StagedMedia {
         allowed_kinds: &[MediaKind],
         staged: &StagedInputs,
     ) -> Result<(), SchemaError> {
-        self.validate_ref(field)?;
         let fallback_expected = allowed_kinds.first().copied().unwrap_or(MediaKind::Image);
+        if let Some(ref orig_field) = self.unstageable_field {
+            return Err(SchemaError::UnresolvedStagedMedia {
+                field: orig_field.clone(),
+                id: self.id.clone(),
+                expected_kind: self.kind.unwrap_or(fallback_expected),
+            });
+        }
+        self.validate_ref(field)?;
         let Some(entry) = staged.get(&self.id) else {
             return Err(SchemaError::UnresolvedStagedMedia {
                 field: field.to_owned(),

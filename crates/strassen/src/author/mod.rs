@@ -84,7 +84,7 @@ pub use ops::{
     SeqSegSpec, TimeEmbed, TimeEmbedOrder,
 };
 pub use pending::{Pending, PendingCompleter, PendingFuture};
-pub use facade::{Request, Reusable};
+pub use facade::{PREPARED_STATE_RESOURCE_KEY, Request, Reusable};
 pub use pipeline::compile_plan_for;
 pub use pipeline::{
     CfgMode, ComputeHost, ComputeOutcome, DenoiseIntegrator, DenoiseSchedule, DiffusionOutcome,
@@ -92,7 +92,8 @@ pub use pipeline::{
     Tiled2dOutcome, decode_f32_slice, encode_f32_slice, run_diffusion_loop, run_tiled_2d,
 };
 pub use registry::{
-    DispatchToken, EntrypointInvokeFn, EntrypointNeedsFn, MediaRoleSpec, OperationDescriptor,
+    DispatchToken, EntrypointDecodeFn, EntrypointInvokeFn, EntrypointInvokeTypedFn,
+    EntrypointNeedsFn, EntrypointResolveStagedFn, MediaRoleSpec, OperationDescriptor,
     OperationOutputKind, OperationRegistration, OperationRegistry, WireSchema,
 };
 pub use rope::{NdRope, NdRopeTables, NtkByParts, RopeAxisSpec, RopeLayout};
