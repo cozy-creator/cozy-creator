@@ -9,27 +9,17 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use cozy_model_catalog::models::flux_3_klein::{
-    GenerateInput, GenerateInputFields, GenerateTurboInput, GenerateTurboInputFields, ImageInput,
-    ImageInputFields, SPEC as FLUX3_KLEIN_SPEC, UpscaleInput, UpscaleInputFields,
+    GenerateInput, GenerateInputFields, GenerateTurboInput, ImageInput, SPEC as FLUX3_KLEIN_SPEC,
+    UpscaleInput,
 };
-use cozy_plugin_spec::{AspectRatio, ModelInputs as _, PromptInput, StagedMedia};
-use strassen::adapter::ModelWorkload;
 use strassen::prelude::*;
 use strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET;
 use strassen_components::vae::autoencoder_kl_net::{
     AutoencoderKlConfig, decode_flux2_tokens_adaptive, encode_flux2_rgb_adaptive,
 };
 use strassen_llm::qwen3_vl::flux3_klein_encode;
-use strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;
-use strassen_media::edit_frame::{
-    EditFrame, aspect_ratio_mismatches, outpaint_paste_allowed, prepare_edit_frame,
-    resolve_inherited_canvas_aspect,
-};
-use strassen_media::edit_preserve::{
-    KeepUnchangedConfig, SourceImage, preserve_unchanged_rgb8_masked,
-};
-use strassen_media::fit::SizeRule;
-use strassen_media::image::{rgb8_to_rgba8, rgba8_to_rgb8};
+use strassen_media::edit_frame::EditFrame;
+use strassen_media::edit_preserve::SourceImage;
 use strassen_media::resize::RoundingMode;
 use strassen_model::diffusion::{
     STAGE_DECODING, STAGE_DENOISING, bytes_to_vae_bf16_nchw, concat_optional_tensors,
@@ -37,26 +27,28 @@ use strassen_model::diffusion::{
     import_rope_pair, reference_conditioned_torch_cpu_noise, resize_rgb8_to_canvas,
     validate_text_hidden_seq,
 };
-use strassen_model::geometry::{aspect_pair_u32, resolve_image_overrides, validated_edit_frame};
-use strassen_model::media::{order_edit_reference, probe_staged_image_dims};
+use strassen_model::media::order_edit_reference;
 use strassen_model::prepare::{bounded_steps, denoise_strength, image_guidance};
 use strassen_model::{
-    BoundReferenceRecord, BoundaryWirePolicy, EntrypointMountPlan, EntrypointPrepareHints,
-    ImageDitPrepareSummary, ImageDitVaeKind, ModelError, PrepareMeta, StagedMediaRegistration,
-    TextEncodeRequest, TypedEntrypointPackage, TypedPrepareCtx,
+    BoundaryWirePolicy, EntrypointPrepareHints, ImageDitGeometryPolicy, ImageDitPlanExtras,
+    ImageDitPrepareSummary, ImageDitRequestInput, ImageDitResolvedLayout, ImageDitVaeKind,
+    ModelError, PrepareMeta, ResolvedImageRef, TextEncodeRequest, TypedEntrypointPackage,
+    TypedPrepareCtx, active_primary_edit_frame, image_dit_package, plan_image_dit_geometry,
+    prepare_conditioned_edit_frame_rgb, preserve_outpaint_rgb_as_rgba8, resolve_prepared_or,
 };
 
 use crate::config::{
-    FLUX3_ALPHA, FLUX3_BASE_MAX_STEPS, FLUX3_MAX_REFERENCES, FLUX3_MAX_SIDE,
-    FLUX3_MAX_TEXT_TOKENS, FLUX3_MIN_SIDE, FLUX3_MULTI_REFERENCE_MAX_PIXELS, FLUX3_PAD_MULTIPLE,
-    FLUX3_PATCH_PX, FLUX3_TEXT_LAYERS, FLUX3_TEXT_MAX_LAYER, FLUX3_UPSCALE_DEFAULT_DENOISE,
-    Flux3KleinConfig, default_guidance, default_steps, padded_text_token_len,
+    FLUX3_ALPHA, FLUX3_BASE_MAX_STEPS, FLUX3_MAX_REFERENCES, FLUX3_MAX_TEXT_TOKENS,
+    FLUX3_PAD_MULTIPLE, FLUX3_PATCH_PX, FLUX3_TEXT_LAYERS, FLUX3_TEXT_MAX_LAYER,
+    FLUX3_UPSCALE_DEFAULT_DENOISE, Flux3KleinConfig, default_guidance, default_steps,
+    padded_text_token_len,
 };
 use crate::layout::{
-    Flux3Region, parse_flux3_normalized_box_slice, parse_flux3_regions,
+    FLUX3_CANVAS, Flux3Region, parse_flux3_normalized_box_slice, parse_flux3_regions,
     prepare_multi_reference_rgb, prepare_single_reference_rgb, reference_canvas,
-    resolve_flux3_effective_prompt, resolve_flux3_klein_size,
+    resolve_flux3_effective_prompt,
 };
+pub use crate::layout::prepared_reference_dims;
 use crate::model::{
     flux3_klein_cached_step_forward, flux3_klein_cached_step_pair,
     flux3_klein_conditions_forward, flux3_klein_forward_preprojected, flux3_klein_project_text,
@@ -65,6 +57,8 @@ use crate::model::{
 
 pub type Flux3GenerateInputs = GenerateInput;
 pub type Flux3GenerateInputsFields = GenerateInputFields;
+pub type KleinResolvedRef = ResolvedImageRef;
+pub type KleinResolvedLayout = ImageDitResolvedLayout;
 
 const DIT_SLOT: &str = "model";
 const VAE_SLOT: &str = "vae";
@@ -94,58 +88,6 @@ pub fn flux3_klein_latent_noise_spec(
     )
 }
 
-/// Immutable resolved reference entry shared by admission geometry and execution.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KleinResolvedRef {
-    pub artifact_id: String,
-    pub digest: String,
-    pub is_edit: bool,
-    pub src_width: u32,
-    pub src_height: u32,
-    pub prep_width: u32,
-    pub prep_height: u32,
-}
-
-/// Immutable resolved request geometry computed once in the typed prepare hook and passed
-/// directly via `req.prepared::<KleinResolvedLayout>()` with zero JSON round-trip (`cr-455`).
-#[derive(Debug, Clone, PartialEq)]
-pub struct KleinResolvedLayout {
-    pub effective_prompt: String,
-    pub negative_prompt: String,
-    pub width: u32,
-    pub height: u32,
-    pub rows: u32,
-    pub cols: u32,
-    pub steps: usize,
-    pub guidance_scale: f32,
-    pub seed: u64,
-    pub turbo: bool,
-    pub upscale: bool,
-    pub denoise: f64,
-    pub has_edit_target: bool,
-    pub edit_frame: Option<[f64; 4]>,
-    pub references: Vec<KleinResolvedRef>,
-    pub init_artifact_id: Option<String>,
-    pub init_digest: Option<String>,
-    pub single_ref_crop_box: Option<(u32, u32, u32, u32)>,
-    pub total_ref_tokens: u32,
-}
-
-impl KleinResolvedLayout {
-    fn edit_frame_parsed(&self) -> Result<Option<EditFrame>> {
-        self.edit_frame
-            .map(|[x, y, w, h]| {
-                let frame = EditFrame { x, y, w, h };
-                frame.validate().map_err(|detail| AuthorError::InvalidOp {
-                    op: "flux3_klein::edit_frame".into(),
-                    detail,
-                })?;
-                Ok(frame)
-            })
-            .transpose()
-    }
-}
-
 struct PreparedKleinRef {
     rgb: Vec<u8>,
     width: u32,
@@ -163,61 +105,28 @@ fn prepare_klein_reference_rgb(
     total_cond_refs: usize,
     patch_px: u32,
 ) -> Result<PreparedKleinRef> {
-    let (src_w, src_h) = src_dims;
-    let (canvas_w, canvas_h) = (layout.width, layout.height);
-    let is_primary_edit =
-        idx == 0 && !layout.upscale && (layout.has_edit_target || edit_frame.is_some());
-    if is_primary_edit
-        && let Some(ef) = edit_frame
-        && (!ef.is_identity() || aspect_ratio_mismatches(src_w, src_h, canvas_w, canvas_h))
-    {
-        let ef_err = |detail| AuthorError::InvalidOp {
-            op: "flux3_klein::edit_frame".into(),
-            detail,
-        };
-        let full =
-            prepare_edit_frame(rgb, src_w, src_h, &ef, canvas_w, canvas_h).map_err(ef_err)?;
-        let outpaint_mask = full.mask_gray;
-        let edit_source = if outpaint_paste_allowed(
-            outpaint_mask.as_deref(),
-            &ef,
-            src_w,
-            src_h,
-            canvas_w,
-            canvas_h,
-        ) {
-            Some(
-                SourceImage::rgb8(canvas_w as usize, canvas_h as usize, full.rgb.clone()).map_err(
-                    |e| AuthorError::InvalidOp {
-                        op: "flux3_klein::edit_source".into(),
-                        detail: e.to_string(),
-                    },
-                )?,
-            )
+    let canvas_dims = (layout.width, layout.height);
+    if let Some(ef) = active_primary_edit_frame(
+        idx, layout.upscale, layout.has_edit_target, edit_frame, src_dims, canvas_dims,
+    ) {
+        let cond_dims = if patch_px == FLUX3_PATCH_PX {
+            prepared_reference_dims(canvas_dims.0, canvas_dims.1, total_cond_refs)?
         } else {
-            None
+            canvas_dims
         };
-        let (target_w, target_h) = if patch_px == FLUX3_PATCH_PX {
-            prepared_reference_dims(canvas_w, canvas_h, total_cond_refs)?
-        } else {
-            (canvas_w, canvas_h)
-        };
-        let cond_rgb = if (target_w, target_h) == (canvas_w, canvas_h) {
-            full.rgb
-        } else {
-            prepare_edit_frame(rgb, src_w, src_h, &ef, target_w, target_h)
-                .map_err(ef_err)?
-                .rgb
-        };
+        let framed = prepare_conditioned_edit_frame_rgb(
+            rgb, src_dims, canvas_dims, cond_dims, &ef, true, "flux3_klein",
+        )?;
         return Ok(PreparedKleinRef {
-            rgb: cond_rgb,
-            width: target_w,
-            height: target_h,
-            outpaint_mask,
-            edit_source,
+            rgb: framed.cond_rgb,
+            width: cond_dims.0,
+            height: cond_dims.1,
+            outpaint_mask: framed.outpaint_mask,
+            edit_source: framed.edit_source,
         });
     }
 
+    let (src_w, src_h) = src_dims;
     let (prep_rgb, pw, ph) = if patch_px == FLUX3_PATCH_PX {
         if total_cond_refs <= 1 {
             let p = prepare_single_reference_rgb(rgb, src_w, src_h)?;
@@ -229,11 +138,7 @@ fn prepare_klein_reference_rgb(
         (rgb.to_vec(), src_w, src_h)
     };
     Ok(PreparedKleinRef {
-        rgb: prep_rgb,
-        width: pw,
-        height: ph,
-        outpaint_mask: None,
-        edit_source: None,
+        rgb: prep_rgb, width: pw, height: ph, outpaint_mask: None, edit_source: None,
     })
 }
 
@@ -260,84 +165,42 @@ pub fn flux3_klein_text_encode_request(
     req
 }
 
-/// Exact prepared reference pixel dimensions matching `prepare_single_reference_rgb` /
-/// `prepare_multi_reference_rgb` without decoding pixels, so admission and execution agree.
-pub fn prepared_reference_dims(
-    src_w: u32,
-    src_h: u32,
-    total_cond_refs: usize,
-) -> strassen::Result<(u32, u32)> {
-    if src_w == 0 || src_h == 0 {
-        return Err(strassen::Error::Config(format!(
-            "reference image dimensions must be non-zero, got {src_w}x{src_h}"
-        )));
-    }
-    if total_cond_refs <= 1 {
-        return Ok(reference_canvas(src_w, src_h)?.1);
-    }
-    let (mut w, mut h) = (src_w, src_h);
-    if u64::from(w) * u64::from(h) > FLUX3_MULTI_REFERENCE_MAX_PIXELS {
-        let scale =
-            (FLUX3_MULTI_REFERENCE_MAX_PIXELS as f64 / (f64::from(w) * f64::from(h))).sqrt();
-        w = ((f64::from(w) * scale) as u32).max(FLUX3_PATCH_PX);
-        h = ((f64::from(h) * scale) as u32).max(FLUX3_PATCH_PX);
-    }
-    let (cw, ch) = ((w / FLUX3_PATCH_PX) * FLUX3_PATCH_PX, (h / FLUX3_PATCH_PX) * FLUX3_PATCH_PX);
-    if cw == 0 || ch == 0 {
-        return Err(strassen::Error::Config("multi-reference image smaller than patch stride".into()));
-    }
-    Ok((cw, ch))
-}
-
-fn token_count_for_dims(w: u32, h: u32) -> u32 {
-    u64::from(w.div_ceil(FLUX3_PATCH_PX))
-        .saturating_mul(u64::from(h.div_ceil(FLUX3_PATCH_PX)))
-        .min(u64::from(u32::MAX)) as u32
-}
-
 // ============================================================================
 // Pure `#[entrypoint]` Functions (`generate`, `generate_turbo`, `image`, `upscale`)
 // ============================================================================
 
 #[entrypoint(package = "_/flux.3-klein")]
 async fn generate(req: &mut Request<'_>, input: GenerateInput) -> Result<Image> {
-    let layout = resolve_layout(req, "generate", || KleinPlanInput::from_generate(input))?;
+    let layout = resolve_klein_layout(req, "generate", || KleinPlanInput::from_generate(&input))?;
     run_klein_entrypoint(req, &layout).await
 }
 
 #[entrypoint(package = "_/flux.3-klein")]
 async fn generate_turbo(req: &mut Request<'_>, input: GenerateTurboInput) -> Result<Image> {
-    let layout = resolve_layout(req, "generate_turbo", || KleinPlanInput::from_turbo(input))?;
+    let layout = resolve_klein_layout(req, "generate_turbo", || KleinPlanInput::from_turbo(&input))?;
     run_klein_entrypoint(req, &layout).await
 }
 
 #[entrypoint(package = "_/flux.3-klein")]
 async fn image(req: &mut Request<'_>, input: ImageInput) -> Result<Image> {
-    let layout = resolve_layout(req, "image", || KleinPlanInput::from_image(input))?;
+    let layout = resolve_klein_layout(req, "image", || KleinPlanInput::from_image(&input))?;
     run_klein_entrypoint(req, &layout).await
 }
 
 #[entrypoint(package = "_/flux.3-klein")]
 async fn upscale(req: &mut Request<'_>, input: UpscaleInput) -> Result<Image> {
-    let layout = resolve_layout(req, "upscale", || Ok(KleinPlanInput::from_upscale(input)))?;
+    let layout = resolve_klein_layout(req, "upscale", || Ok(KleinPlanInput::from_upscale(&input)))?;
     run_klein_entrypoint(req, &layout).await
 }
 
-fn resolve_layout(
+fn resolve_klein_layout(
     req: &Request<'_>,
     entrypoint: &str,
     fallback: impl FnOnce() -> strassen_model::Result<KleinPlanInput>,
 ) -> Result<Arc<KleinResolvedLayout>> {
-    if let Some(prepared) = req.prepared::<KleinResolvedLayout>() {
-        return Ok(prepared);
-    }
-    fallback()
-        .and_then(|spec| build_klein_layout(spec, (None, None), &PrepareMeta::default(), false))
-        .map(|(layout, _)| Arc::new(layout))
-        .map_err(|e| AuthorError::InvalidOp {
-            op: format!("flux3_klein::{entrypoint}"),
-            detail: e.to_string(),
-        })
+    resolve_prepared_or(req, &format!("flux3_klein::{entrypoint}"), || {
+        build_klein_layout(fallback()?, (None, None), &PrepareMeta::default(), false).map(|(l, _)| l)
+    })
 }
 
 async fn encode_klein_prompt<'r>(
@@ -392,7 +255,7 @@ async fn run_klein_entrypoint<'r>(
     };
 
     // 2. Unified `AutoencoderKLFlux2` encoding for references & optional upscale/img2img start.
-    let edit_frame = layout.edit_frame_parsed()?;
+    let edit_frame = layout.edit_frame_parsed("flux3_klein::edit_frame")?;
     let mut ref_tensors: Vec<Tensor<'r>> = Vec::new();
     let mut ref_grids: Vec<(u32, u32)> = Vec::new();
     let mut outpaint_mask: Option<Vec<u8>> = None;
@@ -497,25 +360,7 @@ async fn run_klein_entrypoint<'r>(
     };
     let t_zero = req.import(timestep_sinusoidal_host_tensor(0.0, cfg.timestep_channels)?).await?;
 
-    let mut ref_digests: Vec<String> = layout
-        .references
-        .iter()
-        .map(|r| {
-            if r.digest.is_empty() {
-                r.artifact_id.clone()
-            } else {
-                r.digest.clone()
-            }
-        })
-        .collect();
-    if let Some(ref init_id) = layout.init_artifact_id {
-        let init_dig = layout
-            .init_digest
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(init_id.as_str());
-        ref_digests.push(init_dig.to_owned());
-    }
+    let ref_digests = layout.ref_digests(true, true);
 
     let s0 = sampler.sigmas()[0];
     let init_f32 = match start_latent.as_ref() {
@@ -625,28 +470,17 @@ async fn run_klein_entrypoint<'r>(
     )
     .await?;
     let rgb_host = req.readback(&rgb_dev).await?;
-    let mut rgba_full = decoded_host_tensor_to_rgba8(
+    let rgba_full = decoded_host_tensor_to_rgba8(
         &rgb_host, vae_cfg.out_channels, layout.width, layout.height, "flux3_klein::decode",
     )?;
-    if !layout.upscale
-        && let Some(mask) = outpaint_mask.as_deref()
-        && let Some(src) = raw_edit_source.as_ref()
-    {
-        let rgb = rgba8_to_rgb8(&rgba_full);
-        let (preserved, _) = preserve_unchanged_rgb8_masked(
-            src,
-            Some(mask),
-            &rgb,
-            layout.width as usize,
-            layout.height as usize,
-            &KeepUnchangedConfig::default(),
-        )
-        .map_err(|e| AuthorError::InvalidOp {
-            op: "flux3_klein::edit_preserve".into(),
-            detail: e.to_string(),
-        })?;
-        rgba_full = rgb8_to_rgba8(&preserved);
-    }
+    let rgba_full = if layout.upscale {
+        rgba_full
+    } else {
+        preserve_outpaint_rgb_as_rgba8(
+            rgba_full, layout.width, layout.height, outpaint_mask.as_deref(),
+            raw_edit_source.as_ref(), "flux3_klein::edit_preserve",
+        )?
+    };
     req.set_output_meta("steps", serde_json::json!(layout.steps));
     req.set_output_meta("guidance", serde_json::json!(layout.guidance_scale));
     finish_rgba8_webp_output(
@@ -660,252 +494,125 @@ async fn run_klein_entrypoint<'r>(
 // ============================================================================
 
 struct KleinPlanInput {
-    prompt: PromptInput,
-    aspect_ratio: Option<AspectRatio>,
-    megapixels: Option<f64>,
-    seed: Option<u64>,
-    steps: Option<i64>,
+    common: ImageDitRequestInput,
     boxes: BTreeMap<String, Vec<f64>>,
     regions: Vec<Flux3Region>,
-    prompt_drafting: bool,
-    guidance: Option<f64>,
-    negative_prompt: Option<String>,
-    edit_frame: Option<[f64; 4]>,
-    init_image: Option<StagedMedia>,
-    turbo: bool,
-    upscale: bool,
-    denoise_opt: Option<f64>,
+}
+
+fn ef_rect(ef: &Option<cozy_model_catalog::shared::EditFrame>) -> Option<[f64; 4]> {
+    ef.as_ref().map(|e| [e.x, e.y, e.w, e.h])
 }
 
 impl KleinPlanInput {
-    fn from_generate(input: GenerateInput) -> strassen_model::Result<Self> {
-        let GenerateInputFields {
-            prompt, aspect_ratio, megapixels, seed, steps, boxes, regions, prompt_drafting,
-            guidance, negative_prompt, edit_frame,
-        } = input.into_fields();
-        let regions = regions.as_deref().map(parse_flux3_regions).transpose().map_err(ModelError::InvalidInput)?.unwrap_or_default();
-        Ok(Self {
-            prompt, aspect_ratio, megapixels, seed, steps, boxes, regions, prompt_drafting,
-            guidance, negative_prompt, edit_frame: edit_frame.map(|ef| [ef.x, ef.y, ef.w, ef.h]),
-            init_image: None, turbo: false, upscale: false, denoise_opt: None,
-        })
+    fn build(
+        mut common: ImageDitRequestInput,
+        prompt_drafting: bool,
+        boxes: &BTreeMap<String, Vec<f64>>,
+        regions: Option<&[serde_json::Value]>,
+    ) -> strassen_model::Result<Self> {
+        common.prompt_drafting = Some(prompt_drafting);
+        let regions = regions.map(parse_flux3_regions).transpose().map_err(ModelError::InvalidInput)?.unwrap_or_default();
+        Ok(Self { common, boxes: boxes.clone(), regions })
     }
 
-    fn from_turbo(input: GenerateTurboInput) -> strassen_model::Result<Self> {
-        let GenerateTurboInputFields {
-            prompt, aspect_ratio, megapixels, seed, steps, boxes, regions, prompt_drafting,
-            edit_frame,
-        } = input.into_fields();
-        let regions = regions.as_deref().map(parse_flux3_regions).transpose().map_err(ModelError::InvalidInput)?.unwrap_or_default();
-        Ok(Self {
-            prompt, aspect_ratio, megapixels, seed, steps, boxes, regions, prompt_drafting,
-            guidance: None, negative_prompt: None, edit_frame: edit_frame.map(|ef| [ef.x, ef.y, ef.w, ef.h]),
-            init_image: None, turbo: true, upscale: false, denoise_opt: None,
-        })
+    fn from_generate(i: &GenerateInput) -> strassen_model::Result<Self> {
+        let mut c = ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), i.megapixels, i.seed, false, ef_rect(&i.edit_frame));
+        (c.steps, c.guidance, c.negative_prompt) = (i.steps, i.guidance, i.negative_prompt.clone());
+        Self::build(c, i.prompt_drafting, &i.boxes, i.regions.as_deref())
     }
-
-    fn from_image(input: ImageInput) -> strassen_model::Result<Self> {
-        let ImageInputFields {
-            prompt, turbo, aspect_ratio, megapixels, seed, boxes, regions, prompt_drafting,
-            edit_frame,
-        } = input.into_fields();
-        let regions = regions.as_deref().map(parse_flux3_regions).transpose().map_err(ModelError::InvalidInput)?.unwrap_or_default();
-        Ok(Self {
-            prompt, aspect_ratio, megapixels: Some(megapixels as f64), seed, steps: None, boxes,
-            regions, prompt_drafting, guidance: None, negative_prompt: None,
-            edit_frame: edit_frame.map(|ef| [ef.x, ef.y, ef.w, ef.h]), init_image: None,
-            turbo, upscale: false, denoise_opt: None,
-        })
+    fn from_turbo(i: &GenerateTurboInput) -> strassen_model::Result<Self> {
+        let mut c = ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), i.megapixels, i.seed, true, ef_rect(&i.edit_frame));
+        c.steps = i.steps;
+        Self::build(c, i.prompt_drafting, &i.boxes, i.regions.as_deref())
     }
-
-    fn from_upscale(input: UpscaleInput) -> Self {
-        let UpscaleInputFields { image, megapixels, denoise, seed } = input.into_fields();
+    fn from_image(i: &ImageInput) -> strassen_model::Result<Self> {
+        let c = ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), Some(i.megapixels as f64), i.seed, i.turbo, ef_rect(&i.edit_frame));
+        Self::build(c, i.prompt_drafting, &i.boxes, i.regions.as_deref())
+    }
+    fn from_upscale(i: &UpscaleInput) -> Self {
         Self {
-            prompt: PromptInput::default(), aspect_ratio: None, megapixels: Some(megapixels as f64),
-            seed, steps: None, boxes: BTreeMap::new(), regions: Vec::new(), prompt_drafting: true,
-            guidance: None, negative_prompt: None, edit_frame: None, init_image: Some(image),
-            turbo: true, upscale: true, denoise_opt: Some(denoise),
+            common: ImageDitRequestInput {
+                megapixels: Some(i.megapixels as f64), seed: i.seed, prompt_drafting: Some(true),
+                init_image: Some(i.image.clone()), turbo: true, upscale: true,
+                denoise: Some(i.denoise), ..Default::default()
+            },
+            boxes: BTreeMap::new(), regions: Vec::new(),
         }
     }
 }
 
 fn build_klein_layout(
-    spec: KleinPlanInput,
+    mut spec: KleinPlanInput,
     dim_overrides: (Option<u32>, Option<u32>),
     meta: &PrepareMeta,
     is_staged: bool,
 ) -> strassen_model::Result<(KleinResolvedLayout, ImageDitPrepareSummary)> {
-    let edit_frame = validated_edit_frame(spec.edit_frame)?;
-    let mut prompt = spec.prompt;
-    let has_edit = order_edit_reference(&mut prompt, true)?.is_some();
-    if prompt.references.len() > FLUX3_MAX_REFERENCES {
+    let has_edit = order_edit_reference(&mut spec.common.prompt, true)?.is_some();
+    if spec.common.prompt.references.len() > FLUX3_MAX_REFERENCES {
         return Err(ModelError::InvalidInput(format!(
             "FLUX.3 Klein supports at most {FLUX3_MAX_REFERENCES} reference images (got {})",
-            prompt.references.len()
+            spec.common.prompt.references.len()
         )));
     }
-    let mut ref_entries: Vec<(String, StagedMedia, bool, Option<[f64; 4]>)> = prompt
-        .references
-        .into_iter()
-        .enumerate()
-        .map(|(i, r)| (r.name, r.media, i == 0 && has_edit, None))
-        .collect();
+    let (ref_names, ref_media): (Vec<_>, Vec<_>) =
+        std::mem::take(&mut spec.common.prompt.references).into_iter().map(|r| (r.name, r.media)).unzip();
+    let mut boxes_vec: Vec<Option<[f64; 4]>> = vec![None; ref_media.len()];
     for (k, raw_coords) in spec.boxes {
-        let norm_box = parse_flux3_normalized_box_slice(&raw_coords, &format!("boxes.{k}"))
-            .map_err(ModelError::InvalidInput)?;
-        let idx = ref_entries
-            .iter()
-            .position(|(name, _, _, _)| !name.is_empty() && name == &k)
-            .or_else(|| k.strip_prefix("ref_image_").and_then(|s| s.parse::<usize>().ok()).filter(|&i| i < ref_entries.len()))
-            .or_else(|| k.strip_prefix("image_").and_then(|s| s.parse::<usize>().ok()).and_then(|n| n.checked_sub(1)).filter(|&i| i < ref_entries.len()))
+        let norm_box = parse_flux3_normalized_box_slice(&raw_coords, &format!("boxes.{k}")).map_err(ModelError::InvalidInput)?;
+        let idx = ref_names.iter().position(|n| !n.is_empty() && n == &k)
+            .or_else(|| k.strip_prefix("ref_image_").and_then(|s| s.parse::<usize>().ok()).filter(|&i| i < ref_media.len()))
+            .or_else(|| k.strip_prefix("image_").and_then(|s| s.parse::<usize>().ok()).and_then(|n| n.checked_sub(1)).filter(|&i| i < ref_media.len()))
             .ok_or_else(|| ModelError::InvalidInput(format!("FLUX.3 Klein `boxes` key {k:?} does not match any reference image")))?;
-        ref_entries[idx].3 = Some(norm_box);
+        boxes_vec[idx] = Some(norm_box);
     }
 
-    let denoise = denoise_strength(spec.denoise_opt)?
-        .unwrap_or(if spec.upscale { FLUX3_UPSCALE_DEFAULT_DENOISE } else { 1.0 });
-    let (rw, rh) = aspect_pair_u32(spec.aspect_ratio.as_ref());
-    let (ar_w, ar_h) = resolve_flux3_klein_size(rw, rh, spec.megapixels.unwrap_or(DEFAULT_IMAGE_MEGAPIXELS))
-        .map_err(ModelError::InvalidInput)?;
-    let explicit_dimensions =
-        dim_overrides.0.is_some() || dim_overrides.1.is_some() || spec.aspect_ratio.is_some();
-    let ((base_w, base_h), adjustments) = resolve_image_overrides(
-        dim_overrides, (ar_w, ar_h), SizeRule::new(FLUX3_PATCH_PX, FLUX3_MIN_SIDE, FLUX3_MAX_SIDE),
+    let denoise = denoise_strength(spec.common.denoise)?
+        .unwrap_or(if spec.common.upscale { FLUX3_UPSCALE_DEFAULT_DENOISE } else { 1.0 });
+    let has_placed_refs = boxes_vec.iter().any(Option::is_some);
+    let has_edit_target = !spec.common.upscale && has_edit && !ref_media.is_empty();
+    let effective_prompt = resolve_flux3_effective_prompt(
+        &spec.common.prompt.text, &boxes_vec, !ref_media.is_empty(), &spec.regions,
+    );
+    let is_single_upscale_canvas = spec.common.upscale && ref_media.is_empty() && spec.common.init_image.is_some();
+    let total_cond_refs = ref_media.len() + usize::from(is_single_upscale_canvas);
+
+    let mut planned = plan_image_dit_geometry(
+        ImageDitGeometryPolicy {
+            model_name: "FLUX.3 Klein", ref_id_prefix: "klein_ref", init_id_prefix: "klein_init",
+            canvas: FLUX3_CANVAS, block_inheritance: has_placed_refs,
+            inherits_target: spec.common.upscale || has_edit_target || spec.common.init_image.is_some(),
+            has_edit_target, fallback_ref_dims: None,
+        },
+        &spec.common, &ref_media, dim_overrides, is_staged,
+        |idx, sw, sh, ew, eh, ef| {
+            let (rw, rh) = if active_primary_edit_frame(idx, spec.common.upscale, has_edit_target, ef, (sw, sh), (ew, eh)).is_some() {
+                (ew, eh)
+            } else { (sw, sh) };
+            prepared_reference_dims(rw, rh, total_cond_refs).map_err(|e| ModelError::InvalidInput(e.to_string()))
+        },
     )?;
-
-    let has_placed_refs = ref_entries.iter().any(|r| r.3.is_some());
-    let has_edit_target = !spec.upscale && ref_entries.first().is_some_and(|r| r.2);
-    let boxes_vec: Vec<_> = ref_entries.iter().map(|r| r.3).collect();
-    let effective_prompt =
-        resolve_flux3_effective_prompt(&prompt.text, &boxes_vec, !ref_entries.is_empty(), &spec.regions);
-
-    let (mut staged_media, mut staged_media_digests, mut bound_references) =
-        (Vec::new(), BTreeMap::new(), Vec::new());
-    let mut first_media_dims: Option<(u32, u32)> = None;
-    let mut init_artifact_id = None;
-    let mut init_digest = None;
-    if is_staged {
-        if let Some(ref init) = spec.init_image {
-            first_media_dims = probe_staged_image_dims(init);
-            let art_id = format!(
-                "klein_init_{}",
-                init.id().replace(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-', "_")
-            );
-            let (reg, digest) = StagedMediaRegistration::from_staged_image(art_id.clone(), init)?;
-            if !digest.is_empty() {
-                staged_media_digests.insert(art_id.clone(), digest.clone());
-                init_digest = Some(digest);
-            }
-            staged_media.push(reg);
-            init_artifact_id = Some(art_id);
-        }
-        if first_media_dims.is_none() {
-            first_media_dims = ref_entries.iter().find_map(|(_, m, _, _)| probe_staged_image_dims(m));
-        }
-    }
-
-    let target_mp = spec.megapixels.unwrap_or(DEFAULT_IMAGE_MEGAPIXELS);
-    let (effective_w, effective_h) = if let Some((fw, fh)) = resolve_inherited_canvas_aspect(
-        explicit_dimensions || has_placed_refs,
-        spec.upscale || has_edit_target || spec.init_image.is_some(),
-        if spec.upscale { None } else { edit_frame },
-        first_media_dims,
-    ) {
-        resolve_flux3_klein_size(fw, fh, target_mp).map_err(ModelError::InvalidInput)?
-    } else {
-        (base_w, base_h)
-    };
-    if effective_w == 0 || effective_h == 0 || !effective_w.is_multiple_of(FLUX3_PATCH_PX) || !effective_h.is_multiple_of(FLUX3_PATCH_PX) {
-        return Err(ModelError::InvalidInput(format!(
-            "FLUX.3 Klein canvas {effective_w}x{effective_h} must be multiples of {FLUX3_PATCH_PX}"
-        )));
-    }
-
-    let is_single_upscale_canvas = spec.upscale && ref_entries.is_empty() && spec.init_image.is_some();
-    let total_cond_refs = ref_entries.len() + usize::from(is_single_upscale_canvas);
-    let mut resolved_refs = Vec::with_capacity(ref_entries.len());
-    let mut total_ref_tokens = 0u32;
-    for (idx, (_, media, is_edit, _)) in ref_entries.iter().enumerate() {
-        let (src_w, src_h) = probe_staged_image_dims(media).unwrap_or((effective_w, effective_h));
-        let is_primary_edit =
-            idx == 0 && !spec.upscale && (has_edit_target || edit_frame.is_some());
-        let edit_frame_active = is_primary_edit
-            && edit_frame.is_some_and(|ef| {
-                !ef.is_identity() || aspect_ratio_mismatches(src_w, src_h, effective_w, effective_h)
-            });
-        let (prep_w, prep_h) = if edit_frame_active {
-            prepared_reference_dims(effective_w, effective_h, total_cond_refs)
-        } else {
-            prepared_reference_dims(src_w, src_h, total_cond_refs)
-        }
-        .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-        total_ref_tokens = total_ref_tokens.saturating_add(token_count_for_dims(prep_w, prep_h));
-        let art_id = format!("klein_ref_{idx}");
-        let mut digest = String::new();
-        if is_staged {
-            let (reg, dig) = StagedMediaRegistration::from_staged_image(art_id.clone(), media)?;
-            if !dig.is_empty() {
-                staged_media_digests.insert(art_id.clone(), dig.clone());
-            }
-            digest = dig;
-            staged_media.push(reg);
-            bound_references.push(BoundReferenceRecord {
-                digest: digest.clone(),
-                role: if has_edit_target && idx == 0 { "edit".into() } else { "reference".into() },
-            });
-        }
-        resolved_refs.push(KleinResolvedRef {
-            artifact_id: art_id, digest, is_edit: *is_edit,
-            src_width: src_w, src_height: src_h, prep_width: prep_w, prep_height: prep_h,
-        });
-    }
     if is_single_upscale_canvas {
-        total_ref_tokens = total_ref_tokens.saturating_add(token_count_for_dims(effective_w, effective_h));
+        planned.total_ref_tokens = planned.total_ref_tokens.saturating_add(FLUX3_CANVAS.token_count(planned.width, planned.height));
     }
 
-    let single_ref_crop_box = if resolved_refs.len() == 1
-        && spec.init_image.is_none()
-        && has_edit_target
-        && !explicit_dimensions
-        && !has_placed_refs
-        && !spec.upscale
-        && spec.megapixels.is_none()
-        && edit_frame.is_none()
-        && let Some((rw, rh)) = first_media_dims
+    let single_ref_crop_box = if planned.references.len() == 1
+        && spec.common.init_image.is_none() && has_edit_target && !planned.explicit_dimensions
+        && !has_placed_refs && !spec.common.upscale && spec.common.megapixels.is_none()
+        && planned.edit_frame.is_none()
+        && let Some((rw, rh)) = planned.first_media_dims
     {
-        let ((fw, fh), (cw, ch)) = reference_canvas(rw.max(1), rh.max(1))
-            .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-        (effective_w == cw && effective_h == ch && (fw != cw || fh != ch))
-            .then(|| ((cw - fw) / 2, (ch - fh) / 2, fw, fh))
-    } else {
-        None
-    };
+        let ((fw, fh), (cw, ch)) = reference_canvas(rw.max(1), rh.max(1)).map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+        (planned.width == cw && planned.height == ch && (fw != cw || fh != ch)).then(|| ((cw - fw) / 2, (ch - fh) / 2, fw, fh))
+    } else { None };
 
-    let has_outpaint = !spec.upscale && edit_frame.is_some_and(|ef| ef.has_outpaint());
-    let steps = bounded_steps(spec.steps, default_steps(&meta.variant_name, spec.turbo), FLUX3_BASE_MAX_STEPS as i64)?;
-    let guidance_scale = image_guidance(spec.guidance, default_guidance(&meta.variant_name, spec.turbo))?;
-    let (seed, reference_count) = (spec.seed.unwrap_or(42), resolved_refs.len());
-
-    let layout = KleinResolvedLayout {
-        effective_prompt: effective_prompt.clone(),
-        negative_prompt: spec.negative_prompt.unwrap_or_default(),
-        width: effective_w, height: effective_h,
-        rows: effective_h / FLUX3_PATCH_PX, cols: effective_w / FLUX3_PATCH_PX,
-        steps, guidance_scale, seed, turbo: spec.turbo, upscale: spec.upscale, denoise,
-        has_edit_target,
-        edit_frame: edit_frame.map(|ef| [ef.x, ef.y, ef.w, ef.h]),
-        references: resolved_refs, init_artifact_id, init_digest, single_ref_crop_box,
-        total_ref_tokens,
-    };
-    let summary = ImageDitPrepareSummary {
-        prompt: effective_prompt, width: effective_w, height: effective_h, steps, seed,
-        turbo: spec.turbo, text_tokens: DEFAULT_TEXT_TOKEN_BUDGET, reference_tokens: total_ref_tokens,
-        reference_count, aspect_ratio: spec.aspect_ratio.map(|a| a.as_str().to_owned()),
-        guidance_scale: Some(guidance_scale), prompt_drafting: Some(spec.prompt_drafting),
-        upscale_denoise: spec.upscale.then_some(denoise), edit_preserve: has_outpaint,
-        transparent: false, adjustments, staged_media, staged_media_digests, bound_references,
-    };
-    Ok((layout, summary))
+    let edit_preserve = !spec.common.upscale && planned.edit_frame.is_some_and(|ef| ef.has_outpaint());
+    let steps = bounded_steps(spec.common.steps, default_steps(&meta.variant_name, spec.common.turbo), FLUX3_BASE_MAX_STEPS as i64)?;
+    let guidance_scale = image_guidance(spec.common.guidance, default_guidance(&meta.variant_name, spec.common.turbo))?;
+    let upscale_denoise = spec.common.upscale.then_some(denoise);
+    Ok(planned.finish(spec.common, ImageDitPlanExtras {
+        effective_prompt, steps, guidance_scale: Some(guidance_scale), denoise, upscale_denoise,
+        text_tokens: DEFAULT_TEXT_TOKEN_BUDGET, edit_preserve, single_ref_crop_box,
+    }))
 }
 
 fn finalize_klein_hints(
@@ -917,71 +624,22 @@ fn finalize_klein_hints(
     Ok(EntrypointPrepareHints::from_image_dit_summary(ctx, summary, layout))
 }
 
-fn prepare_generate(input: &GenerateInput, ctx: &TypedPrepareCtx<'_>) -> strassen_model::Result<EntrypointPrepareHints> {
-    let regions = input.regions.as_deref().map(parse_flux3_regions).transpose().map_err(ModelError::InvalidInput)?.unwrap_or_default();
-    finalize_klein_hints(KleinPlanInput {
-        prompt: input.prompt.clone(), aspect_ratio: input.aspect_ratio.clone(), megapixels: input.megapixels,
-        seed: input.seed, steps: input.steps, boxes: input.boxes.clone(), regions,
-        prompt_drafting: input.prompt_drafting, guidance: input.guidance,
-        negative_prompt: input.negative_prompt.clone(),
-        edit_frame: input.edit_frame.as_ref().map(|ef| [ef.x, ef.y, ef.w, ef.h]),
-        init_image: None, turbo: false, upscale: false, denoise_opt: None,
-    }, ctx)
-}
-
-fn prepare_generate_turbo(input: &GenerateTurboInput, ctx: &TypedPrepareCtx<'_>) -> strassen_model::Result<EntrypointPrepareHints> {
-    let regions = input.regions.as_deref().map(parse_flux3_regions).transpose().map_err(ModelError::InvalidInput)?.unwrap_or_default();
-    finalize_klein_hints(KleinPlanInput {
-        prompt: input.prompt.clone(), aspect_ratio: input.aspect_ratio.clone(), megapixels: input.megapixels,
-        seed: input.seed, steps: input.steps, boxes: input.boxes.clone(), regions,
-        prompt_drafting: input.prompt_drafting, guidance: None, negative_prompt: None,
-        edit_frame: input.edit_frame.as_ref().map(|ef| [ef.x, ef.y, ef.w, ef.h]),
-        init_image: None, turbo: true, upscale: false, denoise_opt: None,
-    }, ctx)
-}
-
-fn prepare_image(input: &ImageInput, ctx: &TypedPrepareCtx<'_>) -> strassen_model::Result<EntrypointPrepareHints> {
-    let regions = input.regions.as_deref().map(parse_flux3_regions).transpose().map_err(ModelError::InvalidInput)?.unwrap_or_default();
-    finalize_klein_hints(KleinPlanInput {
-        prompt: input.prompt.clone(), aspect_ratio: input.aspect_ratio.clone(),
-        megapixels: Some(input.megapixels as f64), seed: input.seed, steps: None, boxes: input.boxes.clone(),
-        regions, prompt_drafting: input.prompt_drafting, guidance: None, negative_prompt: None,
-        edit_frame: input.edit_frame.as_ref().map(|ef| [ef.x, ef.y, ef.w, ef.h]),
-        init_image: None, turbo: input.turbo, upscale: false, denoise_opt: None,
-    }, ctx)
-}
-
-fn prepare_upscale(input: &UpscaleInput, ctx: &TypedPrepareCtx<'_>) -> strassen_model::Result<EntrypointPrepareHints> {
-    finalize_klein_hints(KleinPlanInput {
-        prompt: PromptInput::default(), aspect_ratio: None, megapixels: Some(input.megapixels as f64),
-        seed: input.seed, steps: None, boxes: BTreeMap::new(), regions: Vec::new(), prompt_drafting: true,
-        guidance: None, negative_prompt: None, edit_frame: None, init_image: Some(input.image.clone()),
-        turbo: true, upscale: true, denoise_opt: Some(input.denoise),
-    }, ctx)
-}
-
-fn klein_fallback_te_template() -> TextEncodeRequest {
-    flux3_klein_text_encode_request("", Some(Flux3KleinConfig::distilled().joint_attention_dim))
-}
-
 /// Declarative typed [`TypedEntrypointPackage`] registering FLUX.3 Klein's 4 `#[entrypoint]`
 /// operations (`generate`, `generate_turbo`, `image`, `upscale`) with ZERO raw request JSON.
 pub fn package() -> TypedEntrypointPackage {
-    TypedEntrypointPackage::new(&FLUX3_KLEIN_SPEC)
-        .with_entrypoint(&GENERATE_REGISTRATION, prepare_generate)
-        .with_entrypoint(&GENERATE_TURBO_REGISTRATION, prepare_generate_turbo)
-        .with_entrypoint(&IMAGE_REGISTRATION, prepare_image)
-        .with_entrypoint(&UPSCALE_REGISTRATION, prepare_upscale)
-        .with_workload(ModelWorkload::ImageDit)
-        .with_wire_policy(BoundaryWirePolicy::image_dit_single())
-        .with_mount_plan(|_, _| {
-            Ok(EntrypointMountPlan::image_dit(
-                ImageDitVaeKind::Flux2,
-                Flux3KleinConfig::from_component,
-                Some(FLUX3_TEXT_MAX_LAYER),
-                Some(klein_fallback_te_template),
-            ))
-        })
+    image_dit_package(
+        &FLUX3_KLEIN_SPEC,
+        BoundaryWirePolicy::image_dit_single(),
+        ImageDitVaeKind::Flux2,
+        Flux3KleinConfig::from_component,
+        Some(FLUX3_TEXT_MAX_LAYER),
+        Some((|| flux3_klein_text_encode_request("", Some(Flux3KleinConfig::distilled().joint_attention_dim))) as fn() -> TextEncodeRequest),
+        false,
+    )
+    .with_entrypoint(&GENERATE_REGISTRATION, |i: &GenerateInput, ctx| finalize_klein_hints(KleinPlanInput::from_generate(i)?, ctx))
+    .with_entrypoint(&GENERATE_TURBO_REGISTRATION, |i: &GenerateTurboInput, ctx| finalize_klein_hints(KleinPlanInput::from_turbo(i)?, ctx))
+    .with_entrypoint(&IMAGE_REGISTRATION, |i: &ImageInput, ctx| finalize_klein_hints(KleinPlanInput::from_image(i)?, ctx))
+    .with_entrypoint(&UPSCALE_REGISTRATION, |i: &UpscaleInput, ctx| finalize_klein_hints(KleinPlanInput::from_upscale(i), ctx))
 }
 
 #[cfg(test)]
@@ -991,6 +649,7 @@ mod tests {
     use serde_json::json;
 
     use crate::config::{FLUX3_BASE_DEFAULT_STEPS, FLUX3_TURBO_DEFAULT_STEPS};
+    use crate::layout::resolve_flux3_klein_size;
     use crate::model::derive_manifest_from_author_forward;
 
     #[test]

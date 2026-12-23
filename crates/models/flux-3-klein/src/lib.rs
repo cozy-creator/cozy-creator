@@ -32,12 +32,12 @@ pub use entrypoints::{
     flux3_klein_text_encode_request, format_klein_chat_prompt, package, prepared_reference_dims,
 };
 pub use layout::{
-    Flux3Region, LAYOUT_CANVAS_SCALE, PreparedSingleReference, build_flux3_layout_rows,
-    canvas_box, crop_rgba8, detect_layout_table, is_finished_layout_caption,
-    parse_flux3_normalized_box_json, parse_flux3_normalized_box_slice, parse_flux3_regions,
-    prepare_multi_reference_rgb, prepare_single_reference_rgb, reconcile_layout_table,
-    reference_canvas, resolve_flux3_effective_prompt, resolve_flux3_klein_canvas_dimensions,
-    resolve_flux3_klein_size, split_layout_table, valid_box, with_layout_table,
+    FLUX3_CANVAS, Flux3Region, LAYOUT_CANVAS_SCALE, PreparedSingleReference,
+    build_flux3_layout_rows, canvas_box, detect_layout_table, parse_flux3_normalized_box_json,
+    parse_flux3_normalized_box_slice, parse_flux3_regions, prepare_multi_reference_rgb,
+    prepare_single_reference_rgb, reconcile_layout_table, reference_canvas,
+    resolve_flux3_effective_prompt, resolve_flux3_klein_size, split_layout_table, valid_box,
+    with_layout_table,
 };
 pub use model::{
     derive_manifest_from_author_forward, flux3_klein_cached_step_forward,
