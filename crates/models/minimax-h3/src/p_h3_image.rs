@@ -559,10 +559,23 @@ pub fn build_ph3_image_packed_layout(
     target_latent_h: u32,
     target_latent_w: u32,
 ) -> Result<PH3ImagePackedLayout> {
+    let specs: Vec<(u32, u32, Option<(u32, u32)>)> =
+        ref_latent_grids.iter().map(|&(h, w)| (h, w, None)).collect();
+    build_ph3_image_packed_layout_with_offsets(text_tags, &specs, target_latent_h, target_latent_w)
+}
+
+/// Build P-H3-Image packed layout with optional per-reference `(patch_row_off, patch_col_off)`
+/// sub-rectangle RoPE offsets inside the target canvas coordinate frame.
+pub fn build_ph3_image_packed_layout_with_offsets(
+    text_tags: &[u8],
+    ref_specs: &[(u32, u32, Option<(u32, u32)>)],
+    target_latent_h: u32,
+    target_latent_w: u32,
+) -> Result<PH3ImagePackedLayout> {
     if text_tags.is_empty() || text_tags.iter().any(|&t| t > H3_AUDIO_TAG) {
         return Err(MinimaxH3Error::InvalidRequest("invalid p-h3-image text_tags".into()));
     }
-    if ref_latent_grids.len() > PH3_IMAGE_MAX_PICTURES {
+    if ref_specs.len() > PH3_IMAGE_MAX_PICTURES {
         return Err(MinimaxH3Error::InvalidRequest("too many p-h3-image references".into()));
     }
     let (ph, pw) = (PH3_IMAGE_PATCH_SIZE[1], PH3_IMAGE_PATCH_SIZE[2]);
@@ -572,7 +585,7 @@ pub fn build_ph3_image_packed_layout(
         return Err(MinimaxH3Error::Geometry("p-h3-image target latent grid must be positive even".into()));
     }
     let mut condition_rows = 0usize;
-    for &(rh, rw) in ref_latent_grids {
+    for &(rh, rw, _) in ref_specs {
         if rh == 0 || rw == 0 || !rh.is_multiple_of(ph) || !rw.is_multiple_of(pw) {
             return Err(MinimaxH3Error::Geometry("p-h3-image reference latent grid must be positive even".into()));
         }
@@ -585,8 +598,13 @@ pub fn build_ph3_image_packed_layout(
     let mut position_ids = vec![[0.0f64; 3]; total_tokens];
     for (i, slot) in position_ids.iter_mut().enumerate().take(texts) { slot[0] = i as f64; }
     let (mut cursor, mut time) = (texts, texts as f64);
-    for &(rh, rw) in ref_latent_grids {
-        let (grid, _) = frame_position_grid(rh, rw, ph, pw);
+    for &(rh, rw, offset) in ref_specs {
+        let grid = match offset {
+            Some((ro, co)) => crate::ref2va::subrect_frame_position_grid(
+                rh, rw, ro, co, target_latent_h, target_latent_w, ph, pw,
+            ),
+            None => frame_position_grid(rh, rw, ph, pw).0,
+        };
         for &(hv, wv) in &grid { position_ids[cursor] = [time, hv, wv]; cursor += 1; }
         time += 1.0;
     }

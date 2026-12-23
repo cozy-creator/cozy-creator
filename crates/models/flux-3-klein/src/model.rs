@@ -14,9 +14,23 @@ use strassen::diffusion::{SinusoidalTimestepConfig, sinusoidal_timestep_embeddin
 use strassen::exec::OpGraph;
 use strassen::models::{BlockGroupSpec, ExpectedTensor};
 use strassen::prelude::*;
-use strassen_components::rope::flux3_4d_positions;
+use strassen_components::rope::flux3_4d_positions_with_offsets;
 
 use crate::config::{FLUX3_IMAGE_ROPE_SCALE, Flux3KleinConfig, is_quantizable_block_linear};
+
+/// Exact 4D interleaved RoPE `(cos, sin)` tables in `[image, text, ref_0, ref_1, ...]` order
+/// where each reference entry is `(rows, cols, row_offset, col_offset)`.
+pub fn flux3_rope_tables_with_offsets(
+    img_rows: u32,
+    img_cols: u32,
+    txt_tokens: usize,
+    ref_specs: &[(u32, u32, u32, u32)],
+    cfg: &Flux3KleinConfig,
+) -> Result<NdRopeTables> {
+    let axes = cfg.axes_dims_rope.map(|d| RopeAxisSpec::new(d, cfg.rope_theta));
+    let coords = flux3_4d_positions_with_offsets(img_rows, img_cols, txt_tokens, ref_specs, FLUX3_IMAGE_ROPE_SCALE);
+    NdRope::tables(&axes, &coords, RopeLayout::Interleaved)
+}
 
 /// Exact 4D interleaved RoPE `(cos, sin)` tables in `[image, text, ref_0, ref_1, ...]` order.
 pub fn flux3_rope_tables(
@@ -26,9 +40,8 @@ pub fn flux3_rope_tables(
     ref_grids: &[(u32, u32)],
     cfg: &Flux3KleinConfig,
 ) -> Result<NdRopeTables> {
-    let axes = cfg.axes_dims_rope.map(|d| RopeAxisSpec::new(d, cfg.rope_theta));
-    let coords = flux3_4d_positions(img_rows, img_cols, txt_tokens, ref_grids, FLUX3_IMAGE_ROPE_SCALE);
-    NdRope::tables(&axes, &coords, RopeLayout::Interleaved)
+    let specs: Vec<(u32, u32, u32, u32)> = ref_grids.iter().map(|&(r, c)| (r, c, 0, 0)).collect();
+    flux3_rope_tables_with_offsets(img_rows, img_cols, txt_tokens, &specs, cfg)
 }
 
 /// Diffusers `Timesteps(dim, flip_sin_to_cos=True, downscale_freq_shift=0)` as `[1, dim]` BF16 [`HostTensor`].

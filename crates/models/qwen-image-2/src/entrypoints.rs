@@ -18,7 +18,9 @@ use strassen_components::vae::{
     qwen_image_vae_decode_packed_on_request, qwen_image_vae_encode_packed_on_request,
 };
 use qwen_lm::qwen3_vl;
-use strassen_media::edit_frame::{EditFrame, aspect_ratio_mismatches};
+use strassen_media::edit_frame::{
+    EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy, aspect_ratio_mismatches,
+};
 use strassen_media::resize::RoundingMode;
 use strassen_model::diffusion::{
     STAGE_DECODING, STAGE_DENOISING, bytes_to_vae_bf16_nchw, compute_aspect_snapped_size,
@@ -36,7 +38,7 @@ use strassen_model::{
     ImageDitResolvedLayout, ImageDitVaeKind, ModelError, PddPlan, ResolvedImageRef,
     TextEncodeRefMedia, TextEncodeRequest, TypedEntrypointPackage, TypedPrepareCtx,
     active_primary_edit_frame, image_dit_package, plan_image_dit_geometry,
-    prepare_conditioned_edit_frame_rgba, preserve_outpaint_rgba8, resolve_prepared_or,
+    prepare_conditioned_edit_frame_rgba_with_fill, preserve_outpaint_rgba8, resolve_prepared_or,
 };
 
 use crate::model::{forward_prefix, forward_step};
@@ -58,6 +60,13 @@ const QWEN2_MAX_PIXELS: u64 = 16 * 1024 * 1024;
 const QWEN2_REFERENCE_TARGET_AREA: f64 = (1024 * 1024) as f64;
 const QWEN2_REFERENCE_ALIGN: u32 = 32;
 const QWEN2_I2I_NOISE_DOMAIN: &str = "qwen-image-2.i2i-noise-stream/1:";
+/// Empirically proven Qwen-Image 2.1 outpaint strategy (`cl-1463`, 2026-12-23 GPU A/B):
+/// opaque `White` padded canvas dominates all 4 geometries (`SSIM=0.86/0.88/0.61/0.86`, zero bars,
+/// zero poster-frame hallucination, zero smear blobs) paired with post-decode `PixelPaste`.
+pub const QWEN2_OUTPAINT_STRATEGY: OutpaintStrategy = OutpaintStrategy::PaddedCanvas {
+    fill: OutpaintFill::White,
+};
+pub const QWEN2_OUTPAINT_BLEND: OutpaintBlendMode = OutpaintBlendMode::PixelPaste;
 const QWEN2_CANVAS: ImageCanvasSpec = ImageCanvasSpec {
     aspect_grid: QWEN2_SIZE_MULTIPLE,
     override_grid: QWEN2_SIZE_MULTIPLE,
@@ -316,8 +325,14 @@ async fn run_qwen2_entrypoint<'r>(
         let (vlm_rgb, vae_rgba) = if let Some(ef) = active_primary_edit_frame(
             idx, layout.upscale, layout.has_edit_target, edit_frame, (w, h), (eff_w, eff_h),
         ) {
-            let framed = prepare_conditioned_edit_frame_rgba(
-                &rgba, (w, h), (eff_w, eff_h), (tw, th), &ef, layout.has_edit_target, "qwen_image_2",
+            let fill = match QWEN2_OUTPAINT_STRATEGY {
+                OutpaintStrategy::PaddedCanvas { fill } => fill,
+                _ => OutpaintFill::White,
+            };
+            let framed = prepare_conditioned_edit_frame_rgba_with_fill(
+                &rgba, (w, h), (eff_w, eff_h), (tw, th), &ef,
+                layout.has_edit_target && QWEN2_OUTPAINT_BLEND == OutpaintBlendMode::PixelPaste,
+                fill, "qwen_image_2",
             )?;
             outpaint_mask = framed.outpaint_mask;
             if framed.edit_source.is_some() {

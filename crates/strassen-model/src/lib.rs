@@ -50,15 +50,16 @@ pub use crate::ctx::{
     RecordingProgressSink, RunArtifactMeta, RunCtx, RunProgressSink, UlyssesContext, VramReliever,
 };
 pub use crate::diffusion::{
-    STAGE_DECODING, STAGE_DENOISING, STAGE_ENCODING_PROMPT, STAGE_LOADING_TEXT_ENCODER,
-    SupportedPolicies, bytes_to_vae_bf16_nchw, compute_aspect_snapped_size,
+    OUTPAINT_LATENT_CLAMP_FRACTION, STAGE_DECODING, STAGE_DENOISING, STAGE_ENCODING_PROMPT,
+    STAGE_LOADING_TEXT_ENCODER, SupportedPolicies, attach_flow_outpaint_tables,
+    blend_flow_outpaint_velocity, bytes_to_vae_bf16_nchw, compute_aspect_snapped_size,
     concat_optional_tensors, decoded_host_tensor_to_rgba8, detect_component_quant_lane,
     enter_text_encode_stage, estimate_reference_tokens, finish_rgba8_webp_output, import_rope_pair,
-    is_vram_oom_error, planar_f32_neg1_pos1_to_rgba8, reference_conditioned_noise_stream,
-    reference_conditioned_seed, reference_conditioned_torch_cpu_noise, resize_rgb8_to_canvas,
-    resize_rgba8_and_white_rgb8, resolve_image_attention_policy_for_lane,
-    rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1, validate_author_request_policy,
-    validate_quant_policy, validate_text_hidden_seq,
+    is_vram_oom_error, outpaint_early_clamp_steps, planar_f32_neg1_pos1_to_rgba8,
+    reference_conditioned_noise_stream, reference_conditioned_seed,
+    reference_conditioned_torch_cpu_noise, resize_rgb8_to_canvas, resize_rgba8_and_white_rgb8,
+    resolve_image_attention_policy_for_lane, rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1,
+    validate_author_request_policy, validate_quant_policy, validate_text_hidden_seq,
 };
 pub use crate::boundary::{
     BoundaryOverrides, BoundaryWirePolicy, PreparedBoundaryState, PreparedInput, TypedInput,
@@ -96,7 +97,9 @@ pub use crate::geometry::{
     CanvasSizeSpec, ConditionedEditFrameRgb, ConditionedEditFrameRgba, ImageCanvasSpec,
     ResolvedBaseCanvas, active_primary_edit_frame, apply_primary_edit_frame_rgb,
     author_edit_frame, patch_token_count, prepare_conditioned_edit_frame_rgb,
-    prepare_conditioned_edit_frame_rgba, preserve_outpaint_rgb_as_rgba8, preserve_outpaint_rgba8,
+    prepare_conditioned_edit_frame_rgb_with_fill, prepare_conditioned_edit_frame_rgba,
+    prepare_conditioned_edit_frame_rgba_with_fill, preserve_outpaint_rgb_as_rgba8,
+    preserve_outpaint_rgba8,
 };
 pub use crate::media::{
     MultimodalRefLimits, parse_positive_canvas_pair, parse_quality_profile, parse_sha256_bytes,

@@ -56,11 +56,12 @@ pub use plugin::{
     TAP_VIDEO_FRAMES, video_package,
 };
 pub use plugin_image::{
-    MinimaxH3ImageInputs, NormalizedMinimaxH3ImageRequest, image_package,
+    H3_IMAGE_OUTPAINT_BLEND, H3_IMAGE_OUTPAINT_STRATEGY, MinimaxH3ImageInputs,
+    NormalizedMinimaxH3ImageRequest, image_package,
 };
 pub use plugin_p_h3::{
-    NormalizedPH3ImageRequest, PH3ImageGenerateInputs, p_h3_image_encode, p_h3_image_package,
-    p_h3_image_taps,
+    NormalizedPH3ImageRequest, PH3_IMAGE_OUTPAINT_BLEND, PH3_IMAGE_OUTPAINT_STRATEGY,
+    PH3ImageGenerateInputs, p_h3_image_encode, p_h3_image_package, p_h3_image_taps,
 };
 pub use plugin_video_exec::MinimaxH3Checkpoints;
 pub use plugin_video_req::{
@@ -77,11 +78,12 @@ pub use image_h3::{
     H3_IMAGE_DEFAULT_MEGAPIXELS, H3_IMAGE_DEFAULT_REF, H3_IMAGE_GRID, H3_IMAGE_MAX_PICTURES,
     H3_IMAGE_NOISE_AUG, H3_IMAGE_SIGMAS, H3_IMAGE_STEPS, H3ImagePackedLayout, H3ImagePeAssets,
     H3ImagePePromptLoader, H3ImageRngDraws, MinimaxH3ImageConfig, MinimaxH3ImageModel,
-    bound_short_edge, build_h3_image_packed_layout, draw_h3_image_rng, forward_h3_image_dit_step,
-    h3_image_adaln_table_layout, h3_image_dit_weight_manifest, h3_image_sigmas_f32,
-    h3_image_step_timesteps, h3_image_timesteps, load_checkpoint_h3_image_pe_assets,
-    looks_like_minimax_h3_image_component, pack_h3_image_latents, reference_latent_grid,
-    register_global_llm_prompt_loaders, register_llm_prompt_loaders, unpatchify_h3_image_rows,
+    bound_short_edge, build_h3_image_packed_layout, build_h3_image_packed_layout_with_offsets,
+    draw_h3_image_rng, forward_h3_image_dit_step, h3_image_adaln_table_layout,
+    h3_image_dit_weight_manifest, h3_image_sigmas_f32, h3_image_step_timesteps, h3_image_timesteps,
+    load_checkpoint_h3_image_pe_assets, looks_like_minimax_h3_image_component,
+    pack_h3_image_latents, reference_latent_grid, register_global_llm_prompt_loaders,
+    register_llm_prompt_loaders, unpatchify_h3_image_rows,
 };
 pub use orbit::{
     ORBIT_DURATION_S, ORBIT_GENERATED_FRAMES, ORBIT_KEYFRAME_INTERVAL, ORBIT_LOOP_FRAMES,
@@ -100,7 +102,7 @@ pub use p_h3_image::{
     PH3_UPSAMPLER_IMAGE_PIXELS, PH3_UPSAMPLER_MEDIA_MARKER, PH3_UPSAMPLER_STOP_TOKENS,
     PH3_UPSAMPLER_T2I_MAX_TOKENS, PH3_UPSAMPLER_TEMPERATURE, PH3_UPSAMPLER_TOP_P, PH3ImageConfig,
     PH3ImageModel, PH3ImagePackedLayout, PH3ImageRngDraws, TextConnector, TextConnectorConfig,
-    build_ph3_image_packed_layout, draw_ph3_image_rng, finalize_ph3_image_latents,
+    build_ph3_image_packed_layout, build_ph3_image_packed_layout_with_offsets, draw_ph3_image_rng, finalize_ph3_image_latents,
     format_ph3_upsampler_prompt, is_ph3_edit_prompt, looks_like_ph3_text_connector_component,
     pack_ph3_image_latents, parse_ph3_upsampler_answer, ph3_image_adaln_table_layout,
     ph3_image_sigmas_f32, ph3_image_step_timesteps, ph3_image_timesteps,

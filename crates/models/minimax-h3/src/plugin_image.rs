@@ -18,8 +18,9 @@ use strassen::author::CheckpointWeightStore;
 use strassen::prelude::*;
 use strassen::{Error, QuantLane};
 use strassen_media::edit_frame::{
-    EditFrame, aspect_ratio_mismatches, outpaint_paste_allowed, prepare_edit_frame,
-    resolve_inherited_canvas_aspect,
+    DEFAULT_EDIT_FRAME_FEATHER_PX, EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy,
+    aspect_ratio_mismatches, build_latent_keep_weights_f32, outpaint_paste_allowed,
+    prepare_edit_frame, prepare_edit_frame_with_options, resolve_inherited_canvas_aspect,
 };
 use strassen_model::entrypoint_pkg::{
     EntrypointMountPlan, EntrypointPrepareHints, TypedEntrypointPackage, WarmSessionKeySpec,
@@ -34,33 +35,42 @@ use crate::checkpoints::{
     h3_trunk_need_set, load_side_file_adaln_tables, mount_h3_dit_on_store, mount_h3_vae_on_store,
 };
 use crate::image_h3::{
-    H3_IMAGE_DEFAULT_MEGAPIXELS, H3_IMAGE_GRID, H3_IMAGE_MAX_PICTURES, H3_IMAGE_NOISE_AUG,
-    H3_IMAGE_STEPS, H3_IMAGE_TAG, H3_IMAGE_TEXT_TAG, H3_IMAGE_VAE_SHORT_EDGES,
+    H3_IMAGE_DEFAULT_MEGAPIXELS, H3_IMAGE_GRID, H3_IMAGE_LATENT_CHANNELS, H3_IMAGE_MAX_PICTURES,
+    H3_IMAGE_NOISE_AUG, H3_IMAGE_STEPS, H3_IMAGE_TAG, H3_IMAGE_TEXT_TAG, H3_IMAGE_VAE_SHORT_EDGES,
     H3_IMAGE_VISION_SHORT_EDGES, MinimaxH3ImageConfig, bound_short_edge,
     build_h3_image_packed_layout, draw_h3_image_rng, encode_h3_image_reference_rgb8,
     h3_image_sigmas_f32, h3_image_timesteps, pack_h3_image_latents, reference_latent_grid,
 };
 use crate::plugin_image_shared::{
     H3ImageDecodeSpec, H3ImageHintSpec, H3ImageSampleMode, H3ImageSampleParams,
-    PreparedImageReference, ResolvedStagedImageRef, TE_SLOT, VAE_DECODER_SLOT, VAE_ENCODER_SLOT,
-    build_edit_preserve_source, build_h3_image_hints, build_h3_image_mount_plan,
-    convert_edit_frame, decode_and_finish_h3_image, encode_qwen3_vl_prompt, invalid_op,
-    open_staged_references, parse_megapixels_and_aspect, parse_prompt_references,
-    push_text_tag_segments, resolve_adaln_source, resolve_image_attn_and_seed,
-    resolve_prepared_or_fallback, sample_h3_image_dit, stage_prepared_image_refs,
-    unpatchify_h3_target_rows, validate_even_latent_grid,
+    H3LatentOutpaintSpec, PreparedImageReference, ResolvedStagedImageRef, TE_SLOT,
+    VAE_DECODER_SLOT, VAE_ENCODER_SLOT, build_edit_preserve_source, build_h3_image_hints,
+    build_h3_image_mount_plan, convert_edit_frame, decode_and_finish_h3_image,
+    encode_qwen3_vl_prompt, invalid_op, open_staged_references, parse_megapixels_and_aspect,
+    parse_prompt_references, push_text_tag_segments, resolve_adaln_source,
+    resolve_image_attn_and_seed, resolve_prepared_or_fallback, sample_h3_image_dit,
+    stage_prepared_image_refs, unpatchify_h3_target_rows, validate_even_latent_grid,
 };
 use crate::ref2va::DeterministicNormalRng;
 use crate::runner::{
     H3AdalnSource, H3PackedSegment, detect_outlier_key_blocks, forward_h3_token_refiner,
 };
 use crate::video_vae::decoder::{H3DecoderMode, H3ViTDecoderConfig};
-use crate::MinimaxH3Modulation;
+use crate::{MinimaxH3Modulation, patchify_video_latents};
 
 const H3_IMAGE_QWEN3_VL_LAYER_OUT: i32 = 49;
 const H3_IMAGE_QWEN3_VL_MAX_LAYER: usize = 50;
 const H3_IMAGE_META_RESOURCE_KEY: &str = "minimax_h3_image:session_meta";
 const MINIMAX_H3_IMAGE_I2I_NOISE_DOMAIN: &str = "minimax-h3-image.i2i-noise-stream/1:";
+
+/// Empirically proven MiniMax-H3-Image outpaint strategy (`cl-1463`, 2026-12-23 GPU A/B):
+/// `EdgeSmear` is the only conditioning mode that succeeded across all 4 geometries (including
+/// 4-sided zoom-out where `White`/`NeutralGray`/`Unpadded*` collapsed to close-up), paired with
+/// `LatentEarly` to eliminate window/backdrop pixel-paste seams (`seam_ratio < 1.0`).
+pub const H3_IMAGE_OUTPAINT_STRATEGY: OutpaintStrategy = OutpaintStrategy::PaddedCanvas {
+    fill: OutpaintFill::EdgeSmear,
+};
+pub const H3_IMAGE_OUTPAINT_BLEND: OutpaintBlendMode = OutpaintBlendMode::LatentEarly;
 
 pub const MINIMAX_H3_IMAGE_PARALLEL_DEGREES: &[usize] =
     cozy_model_catalog::models::minimax_h3_image::SPEC.parallel_degrees;
@@ -188,26 +198,48 @@ pub fn resolve_minimax_h3_image_target_canvas(
 
 pub type EditFrameResult = (Option<(u32, u32)>, Option<Vec<u8>>);
 
+fn apply_h3_image_edit_frame_with_overlap(
+    req: &NormalizedMinimaxH3ImageRequest,
+    ref_decoded: &mut [(u32, u32, Vec<u8>)],
+    vae_grid: u32,
+) -> strassen::Result<(Option<(u32, u32)>, Option<Vec<u8>>, Option<(u32, u32, u32, u32)>)> {
+    let Some(frame) = req.edit_frame else {
+        return Ok((None, None, None));
+    };
+    let (tw, th) = resolve_minimax_h3_image_target_canvas(
+        req, ref_decoded.first().map(|(w, h, _)| (*w, *h)), vae_grid,
+    )?;
+    let fill = match H3_IMAGE_OUTPAINT_STRATEGY {
+        OutpaintStrategy::PaddedCanvas { fill } => fill,
+        _ => OutpaintFill::EdgeSmear,
+    };
+    let mut outpaint_mask = None;
+    let mut overlap_tok_rect = None;
+    if let Some((w0, h0, rgb0)) = ref_decoded.first_mut()
+        && (!frame.is_identity() || aspect_ratio_mismatches(*w0, *h0, tw, th))
+    {
+        let prepared = prepare_edit_frame_with_options(
+            rgb0, *w0, *h0, &frame, tw, th, DEFAULT_EDIT_FRAME_FEATHER_PX, fill,
+        )
+        .map_err(Error::Config)?;
+        outpaint_mask = prepared.mask_gray;
+        if outpaint_mask.is_some() {
+            let (ox, oy, ow, oh) = prepared.overlap_rect;
+            overlap_tok_rect =
+                Some((ox / vae_grid, oy / vae_grid, ow.div_ceil(vae_grid), oh.div_ceil(vae_grid)));
+        }
+        (*w0, *h0, *rgb0) = (prepared.width, prepared.height, prepared.rgb);
+    }
+    Ok((Some((tw, th)), outpaint_mask, overlap_tok_rect))
+}
+
 pub fn apply_explicit_h3_image_edit_frame(
     req: &NormalizedMinimaxH3ImageRequest,
     ref_decoded: &mut [(u32, u32, Vec<u8>)],
     vae_grid: u32,
 ) -> strassen::Result<EditFrameResult> {
-    let Some(frame) = req.edit_frame else {
-        return Ok((None, None));
-    };
-    let (tw, th) = resolve_minimax_h3_image_target_canvas(
-        req, ref_decoded.first().map(|(w, h, _)| (*w, *h)), vae_grid,
-    )?;
-    let mut outpaint_mask = None;
-    if let Some((w0, h0, rgb0)) = ref_decoded.first_mut()
-        && (!frame.is_identity() || aspect_ratio_mismatches(*w0, *h0, tw, th))
-    {
-        let prepared = prepare_edit_frame(rgb0, *w0, *h0, &frame, tw, th).map_err(Error::Config)?;
-        outpaint_mask = prepared.mask_gray;
-        (*w0, *h0, *rgb0) = (prepared.width, prepared.height, prepared.rgb);
-    }
-    Ok((Some((tw, th)), outpaint_mask))
+    let (canvas, mask, _) = apply_h3_image_edit_frame_with_overlap(req, ref_decoded, vae_grid)?;
+    Ok((canvas, mask))
 }
 
 pub fn estimate_h3_image_vae_decode_bytes(
@@ -304,8 +336,8 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
     // 1. Open staged reference pictures & apply explicit `edit_frame`.
     let mut ref_decoded = open_staged_references(req, &layout.references).await?;
     let picture1_dims = ref_decoded.first().map(|&(w, h, _)| (w, h));
-    let (pre_resolved_edit_canvas, outpaint_mask) =
-        apply_explicit_h3_image_edit_frame(norm, &mut ref_decoded, vae_grid)?;
+    let (pre_resolved_edit_canvas, outpaint_mask, outpaint_overlap_tok_rect) =
+        apply_h3_image_edit_frame_with_overlap(norm, &mut ref_decoded, vae_grid)?;
     let paste_allowed = match (norm.edit_frame, picture1_dims, pre_resolved_edit_canvas) {
         (Some(frame), Some((w, h)), Some((tw, th))) => {
             outpaint_paste_allowed(outpaint_mask.as_deref(), &frame, w, h, tw, th)
@@ -328,12 +360,20 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         ref_vae_resized.push((vw, vh, resize_identity_if_needed(rgb, w, h, vw, vh)?));
     }
     req.check_cancelled()?;
-    let raw_edit_source = build_edit_preserve_source(paste_allowed, &ref_decoded)?;
 
     let (target_width, target_height) = match pre_resolved_edit_canvas {
         Some(dims) => dims,
         None => resolve_minimax_h3_image_target_canvas(norm, ref_decoded.first().map(|&(w, h, _)| (w, h)), vae_grid)?,
     };
+    let can_latent_blend = H3_IMAGE_OUTPAINT_BLEND == OutpaintBlendMode::LatentEarly
+        && outpaint_overlap_tok_rect.is_some()
+        && ref_vae_resized
+            .first()
+            .is_some_and(|&(vw, vh, _)| vw == target_width && vh == target_height);
+    let raw_edit_source = build_edit_preserve_source(
+        paste_allowed && (H3_IMAGE_OUTPAINT_BLEND == OutpaintBlendMode::PixelPaste || !can_latent_blend),
+        &ref_decoded,
+    )?;
     let (target_lat_h, target_lat_w) =
         validate_even_latent_grid(target_width, target_height, ratio, "minimax_h3_image::generate")?;
 
@@ -425,6 +465,25 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         tag: H3_IMAGE_TAG,
     });
 
+    let latent_outpaint_owned = if can_latent_blend
+        && let Some((ox, oy, ow, oh)) = outpaint_overlap_tok_rect
+        && let Some((lh, lw, vals)) = ref_latents_owned.first()
+        && (*lh, *lw) == (target_lat_h, target_lat_w)
+    {
+        let z0_rows = patchify_video_latents(
+            vals,
+            H3_IMAGE_LATENT_CHANNELS,
+            1,
+            *lh as usize,
+            *lw as usize,
+        )
+        .map_err(|e| invalid_op("patchify_h3_z0", e))?;
+        let keep_w = build_latent_keep_weights_f32(target_lat_h / 2, target_lat_w / 2, (ox, oy, ow, oh), 1);
+        Some((z0_rows, keep_w))
+    } else {
+        None
+    };
+
     let step_slot_timesteps: Vec<Vec<f32>> = ts.iter().map(|&t| vec![t, H3_IMAGE_NOISE_AUG]).collect();
     let step_norm_timesteps: Vec<Vec<f32>> = ts.iter().map(|&t| vec![t]).collect();
     let sigmas = h3_image_sigmas_f32();
@@ -451,6 +510,10 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             attn_policy: &attn_policy,
             outlier_key_blocks: &meta.outlier_key_blocks,
             mode: H3ImageSampleMode::PddSingle { has_dynamic_heads },
+            latent_outpaint: latent_outpaint_owned.as_ref().map(|(z0, kw)| H3LatentOutpaintSpec {
+                z_orig_rows_f32: z0,
+                keep_weights_f32: kw,
+            }),
         },
     )
     .await?;
