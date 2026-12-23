@@ -491,7 +491,11 @@ fn parse_typed_prompt_references(refs: &[PromptReference]) -> Vec<ParsedStoryRef
         let (ref_kind, story_kind, slot_idx, prefix, has_audio) = match media_kind {
             MediaKind::Image => (
                 RefKind::Image,
-                StoryReferenceKind::from_image_asset_type(asset_type, false),
+                if is_edit {
+                    StoryReferenceKind::EditImage
+                } else {
+                    StoryReferenceKind::from_image_asset_type(asset_type, false)
+                },
                 0usize,
                 "Image",
                 Some(false),
@@ -2039,5 +2043,124 @@ pub fn make_text_encode_video_clip(
         sample_fps,
         temporal_patch,
         timestamps_sec: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cozy_plugin_spec::ModelInputs as _;
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn generate_edit_image_uses_partially_preserved_while_donors_stay_fully_preserved() {
+        let input = GenerateInput::from_wire_value(json!({
+            "prompt": {
+                "text": "Replace the two people in <Scene> with <Woman1> and <Person2> talking over coffee.",
+                "references": [
+                    { "key": "Scene", "type": "image", "file": "scene_img", "role": "edit" },
+                    { "key": "Woman1", "type": "image", "file": "woman1_img" },
+                    { "key": "Person2", "type": "image", "file": "person2_img" }
+                ]
+            },
+            "duration_s": 5
+        }))
+        .expect("parse GenerateInput");
+
+        let prepared = prepare_generate_request(&input, (None, None)).expect("prepare generate");
+        let MinimaxH3PreparedRequest::Standard(req) = prepared else {
+            panic!("expected Standard prepared request");
+        };
+
+        assert!(req.warnings.is_empty(), "warnings: {:?}", req.warnings);
+        assert_eq!(req.references.len(), 3);
+        assert!(req.references.iter().all(|r| r.kind == RefKind::Image));
+        assert!(!req.has_ref_anchor);
+        assert!(req.guide_video.is_none());
+        assert_eq!(req.target_trunk(), MinimaxH3Variant::Ref2va);
+
+        let p = &req.effective_prompt;
+        assert!(p.contains("<Scene> is the base image to edit shown in <Picture 1>."));
+        assert!(!p.contains("<Scene> is the character"));
+        assert!(p.contains(
+            "<Scene>: partially_preserved - preserve the scene, background, framing, and lighting \
+             from <Picture 1> while applying the requested edits and subject replacements."
+        ));
+        assert!(!p.contains("<Scene>: fully_preserved"));
+        assert!(p.contains("<Woman1> is the character shown in <Picture 2>."));
+        assert!(p.contains("<Person2> is the character shown in <Picture 3>."));
+        assert!(p.contains(&format!("<Woman1>: {}", h3_story::KEEP_LOOK_RETENTION)));
+        assert!(p.contains(&format!("<Person2>: {}", h3_story::KEEP_LOOK_RETENTION)));
+        assert!(p.contains("[reference generation]"));
+        assert!(!p.contains("[video editing"));
+    }
+
+    #[test]
+    fn generate_edit_image_respects_author_retention_and_preserves_non_edit_character_behavior() {
+        let authored_input = GenerateInput::from_wire_value(json!({
+            "prompt": {
+                "text": "retention_analysis:\n<Scene>: attribute_transfer - keep only the café lighting from <Picture 1>.\n\ndetailed_description:\n[Shot 1] <Woman1> sits at the counter in <Scene>.",
+                "references": [
+                    { "key": "Scene", "type": "image", "file": "scene_img", "role": "edit" },
+                    { "key": "Woman1", "type": "image", "file": "woman1_img", "role": "reference" }
+                ]
+            }
+        }))
+        .expect("parse authored GenerateInput");
+
+        let authored_prepared =
+            prepare_generate_request(&authored_input, (None, None)).expect("prepare authored");
+        let MinimaxH3PreparedRequest::Standard(authored_req) = authored_prepared else {
+            panic!("expected Standard prepared request");
+        };
+        assert!(
+            authored_req.warnings.is_empty(),
+            "warnings: {:?}",
+            authored_req.warnings
+        );
+        assert!(authored_req.effective_prompt.contains(
+            "<Scene>: attribute_transfer - keep only the café lighting from <Picture 1>."
+        ));
+        assert!(!authored_req.effective_prompt.contains("partially_preserved"));
+        assert!(!authored_req.effective_prompt.contains("<Scene>: fully_preserved"));
+        assert!(
+            authored_req
+                .effective_prompt
+                .contains(&format!("<Woman1>: {}", h3_story::KEEP_LOOK_RETENTION))
+        );
+
+        let donor_only = GenerateInput::from_wire_value(json!({
+            "prompt": {
+                "text": "<Woman1> laughs on a sunlit terrace.",
+                "references": [
+                    { "key": "Woman1", "type": "image", "file": "woman1_img" }
+                ]
+            }
+        }))
+        .expect("parse donor-only GenerateInput");
+
+        let donor_prepared =
+            prepare_generate_request(&donor_only, (None, None)).expect("prepare donor-only");
+        let MinimaxH3PreparedRequest::Standard(donor_req) = donor_prepared else {
+            panic!("expected Standard prepared request");
+        };
+        assert!(
+            donor_req.warnings.is_empty(),
+            "warnings: {:?}",
+            donor_req.warnings
+        );
+        assert!(
+            donor_req
+                .effective_prompt
+                .contains("<Woman1> is the character shown in <Picture 1>.")
+        );
+        assert!(
+            donor_req
+                .effective_prompt
+                .contains(&format!("<Woman1>: {}", h3_story::KEEP_LOOK_RETENTION))
+        );
+        assert!(!donor_req.effective_prompt.contains("base image to edit"));
+        assert!(!donor_req.effective_prompt.contains("partially_preserved"));
     }
 }
