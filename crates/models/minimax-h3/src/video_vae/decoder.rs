@@ -10,12 +10,16 @@ use strassen::prelude::*;
 use strassen::SmArch;
 use tensorfs::format::Component;
 
+use strassen_media::tiling::{
+    LatentStats, TileGridPlan, blend_f32, concat_axis_f32, slice_axis_f32,
+    stitch_batched_tiles_16bit_to_ncthw_f32, stitch_tiles_f32,
+};
+
 use crate::video_vae::tiling::{
     CLIP_LENGTH, DEFAULT_LATENT_CHANNELS, H3_VIDEO_LATENTS_MEAN, H3_VIDEO_LATENTS_STD,
-    H3SpatialDecodePlan, LatentStats, MIN_OVERLAP, SPATIAL_RATIO, TEMPORAL_RATIO, TILE_SIZE,
-    TOKEN_DROP, TemporalDecodePlan, TileGridPlan, blend_f32, concat_axis_f32,
-    denormalize_bf16_ncthw_bytes_to_rgb8_frames, denormalize_ncthw_to_rgb8_frames, slice_axis_f32,
-    stitch_batched_tiles_16bit_to_ncthw_f32, stitch_tiles_f32,
+    H3SpatialDecodePlan, MIN_OVERLAP, SPATIAL_RATIO, TEMPORAL_RATIO, TILE_SIZE, TOKEN_DROP,
+    TemporalDecodePlan, denormalize_bf16_ncthw_bytes_to_rgb8_frames,
+    denormalize_ncthw_to_rgb8_frames,
 };
 use crate::{MinimaxH3Error, Result};
 
@@ -345,7 +349,7 @@ impl H3ViTDecoderConfig {
     }
 
     pub fn latent_stats(&self) -> Result<LatentStats> {
-        LatentStats::new(self.latents_mean.clone(), self.latents_std.clone())
+        LatentStats::new(self.latents_mean.clone(), self.latents_std.clone()).map_err(Into::into)
     }
 }
 

@@ -1,5 +1,8 @@
 //! Shared 2D/3D spatial tiling planners, two overlap ramp formulas, causal temporal VAE
-//! decode/encode window planners, and normalized temporal window blending.
+//! decode/encode window planners, normalized temporal window blending, generic N-D axis
+//! slice/concat/linear-blend/stitch helpers (FP32 and zero-copy batched 16-bit), per-channel
+//! latent statistics, NCTHW pixel normalization/denormalization, IEEE-754 FP16 round-trip, and
+//! deterministic posterior sampling.
 //!
 //! Blend ramp conventions (DAT2 tiles through `strassen::author::run_tiled_2d`):
 //! 1. **Centered ramp** (`(pos + 0.5) / ov`, [`centered_linear_ramp_weight`] + [`compute_tile_ranges`]):
@@ -7,6 +10,9 @@
 //! 2. **Endpoint ramp** (`i / extent`, [`linear_blend_weights`] + [`split_tiles_aligned`]):
 //!    MiniMax-H3 & LTX-2.5 3D/2D video/image VAEs.
 
+use std::sync::OnceLock;
+
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::{MediaError, Result};
@@ -910,6 +916,1039 @@ pub fn blend_temporal_windows(
     Ok(out)
 }
 
+// ============================================================================
+// 4. Generic N-D Axis Slice/Concat, Endpoint Blending & 2D Tile Stitching
+// ============================================================================
+
+fn resolve_axis(dim: isize, ndim: usize) -> Result<usize> {
+    let ndim_i = isize::try_from(ndim)
+        .map_err(|_| MediaError::Geometry(format!("rank {ndim} exceeds isize::MAX")))?;
+    let idx = if dim < 0 {
+        dim.checked_add(ndim_i).unwrap_or(-1)
+    } else {
+        dim
+    };
+    if idx < 0 || idx >= ndim_i {
+        return Err(MediaError::Geometry(format!(
+            "axis {dim} out of bounds for rank {ndim}"
+        )));
+    }
+    Ok(idx as usize)
+}
+
+fn checked_shape_numel(shape: &[usize]) -> Result<usize> {
+    shape
+        .iter()
+        .copied()
+        .try_fold(1usize, |acc, d| acc.checked_mul(d))
+        .ok_or_else(|| MediaError::Geometry(format!("tensor shape {shape:?} product overflow")))
+}
+
+/// Extract a contiguous sub-slice `[start .. start + len]` along `dim` from an N-D `f32` buffer.
+pub fn slice_axis_f32(
+    data: &[f32],
+    shape: &[usize],
+    dim: isize,
+    start: usize,
+    len: usize,
+) -> Result<(Vec<f32>, Vec<usize>)> {
+    let axis = resolve_axis(dim, shape.len())?;
+    let expected = checked_shape_numel(shape)?;
+    if data.len() != expected {
+        return Err(MediaError::Geometry(format!(
+            "slice_axis_f32 data len {} != shape {shape:?} product {expected}",
+            data.len()
+        )));
+    }
+    let axis_len = shape[axis];
+    if start.checked_add(len).is_none_or(|end| end > axis_len) {
+        return Err(MediaError::Geometry(format!(
+            "slice_axis_f32 range {start}..{start}+{len} out of bounds for axis {axis} len {axis_len}"
+        )));
+    }
+    let outer: usize = shape[..axis].iter().copied().product();
+    let inner: usize = shape[axis + 1..].iter().copied().product();
+    let mut out = vec![0.0f32; outer * len * inner];
+    let src_stride = axis_len * inner;
+    let dst_stride = len * inner;
+    if outer >= 2 && out.len() >= 1_000_000 {
+        out.par_chunks_mut(dst_stride).enumerate().for_each(|(o, dst)| {
+            let src_off = o * src_stride + start * inner;
+            dst.copy_from_slice(&data[src_off..src_off + dst_stride]);
+        });
+    } else {
+        for o in 0..outer {
+            let src_off = o * src_stride + start * inner;
+            let dst_off = o * dst_stride;
+            out[dst_off..dst_off + dst_stride]
+                .copy_from_slice(&data[src_off..src_off + dst_stride]);
+        }
+    }
+    let mut out_shape = shape.to_vec();
+    out_shape[axis] = len;
+    Ok((out, out_shape))
+}
+
+/// Concatenate N-D `f32` buffers along `dim`.
+pub fn concat_axis_f32(
+    parts: &[(&[f32], &[usize])],
+    dim: isize,
+) -> Result<(Vec<f32>, Vec<usize>)> {
+    if parts.is_empty() {
+        return Err(MediaError::Geometry(
+            "concat_axis_f32 requires >= 1 input".into(),
+        ));
+    }
+    let ndim = parts[0].1.len();
+    let axis = resolve_axis(dim, ndim)?;
+    let mut total_axis = 0usize;
+    for &(buf, sh) in parts {
+        if sh.len() != ndim {
+            return Err(MediaError::Geometry(
+                "concat_axis_f32 rank mismatch".into(),
+            ));
+        }
+        for ax in 0..ndim {
+            if ax != axis && sh[ax] != parts[0].1[ax] {
+                return Err(MediaError::Geometry(format!(
+                    "concat_axis_f32 non-concat axis {ax} mismatch: {sh:?} vs {:?}",
+                    parts[0].1
+                )));
+            }
+        }
+        let expected = checked_shape_numel(sh)?;
+        if buf.len() != expected {
+            return Err(MediaError::Geometry(format!(
+                "concat_axis_f32 part len {} != shape {sh:?} product {expected}",
+                buf.len()
+            )));
+        }
+        total_axis = total_axis
+            .checked_add(sh[axis])
+            .ok_or_else(|| MediaError::Geometry("concat_axis_f32 axis length overflow".into()))?;
+    }
+    let outer: usize = parts[0].1[..axis].iter().copied().product();
+    let inner: usize = parts[0].1[axis + 1..].iter().copied().product();
+    let total_elems = outer
+        .checked_mul(total_axis)
+        .and_then(|n| n.checked_mul(inner))
+        .ok_or_else(|| MediaError::Geometry("concat_axis_f32 output size overflow".into()))?;
+    let mut out_shape = parts[0].1.to_vec();
+    out_shape[axis] = total_axis;
+    let mut out = vec![0.0f32; total_elems];
+    let dst_stride = total_axis * inner;
+    for o in 0..outer {
+        let mut cursor = 0usize;
+        for (buf, sh) in parts {
+            let chunk = sh[axis] * inner;
+            let src_off = o * chunk;
+            let dst_off = o * dst_stride + cursor;
+            out[dst_off..dst_off + chunk].copy_from_slice(&buf[src_off..src_off + chunk]);
+            cursor += chunk;
+        }
+    }
+    Ok((out, out_shape))
+}
+
+/// Linearly blend trailing `blend_extent` slices of `a` into leading `blend_extent` slices of `b`
+/// along `dim`, returning `cat([blended, b[blend_extent:]], dim)`.
+pub fn blend_f32(
+    a: &[f32],
+    a_shape: &[usize],
+    b: &[f32],
+    b_shape: &[usize],
+    blend_extent: usize,
+    dim: isize,
+) -> Result<(Vec<f32>, Vec<usize>)> {
+    if a_shape.len() != b_shape.len() {
+        return Err(MediaError::Geometry(format!(
+            "blend_f32 rank mismatch: a={a_shape:?}, b={b_shape:?}"
+        )));
+    }
+    let axis = resolve_axis(dim, a_shape.len())?;
+    for ax in 0..a_shape.len() {
+        if ax != axis && a_shape[ax] != b_shape[ax] {
+            return Err(MediaError::Geometry(format!(
+                "blend_f32 axis {ax} mismatch: a={a_shape:?}, b={b_shape:?}"
+            )));
+        }
+    }
+    let a_expected = checked_shape_numel(a_shape)?;
+    if a.len() != a_expected {
+        return Err(MediaError::Geometry(format!(
+            "blend_f32 a len {} != shape {a_shape:?} product {a_expected}",
+            a.len()
+        )));
+    }
+    let b_expected = checked_shape_numel(b_shape)?;
+    if b.len() != b_expected {
+        return Err(MediaError::Geometry(format!(
+            "blend_f32 b len {} != shape {b_shape:?} product {b_expected}",
+            b.len()
+        )));
+    }
+    let a_len = a_shape[axis];
+    let b_len = b_shape[axis];
+    let extent = blend_extent.min(a_len).min(b_len);
+    if extent == 0 {
+        return Ok((b.to_vec(), b_shape.to_vec()));
+    }
+    let outer: usize = a_shape[..axis].iter().copied().product();
+    let inner: usize = a_shape[axis + 1..].iter().copied().product();
+    let (wa, wb) = linear_blend_weights(extent);
+    let mut out = b.to_vec();
+    let a_stride = a_len * inner;
+    let b_stride = b_len * inner;
+    if outer >= 2 && out.len() >= 1_000_000 {
+        out.par_chunks_mut(b_stride).enumerate().for_each(|(o, dst_o)| {
+            for pos in 0..extent {
+                let (w_a, w_b) = (wa[pos], wb[pos]);
+                let a_off = o * a_stride + (a_len - extent + pos) * inner;
+                let b_off = pos * inner;
+                for k in 0..inner {
+                    dst_o[b_off + k] = a[a_off + k] * w_a + dst_o[b_off + k] * w_b;
+                }
+            }
+        });
+    } else {
+        for o in 0..outer {
+            for pos in 0..extent {
+                let (w_a, w_b) = (wa[pos], wb[pos]);
+                let a_off = o * a_stride + (a_len - extent + pos) * inner;
+                let b_off = o * b_stride + pos * inner;
+                for k in 0..inner {
+                    out[b_off + k] = a[a_off + k] * w_a + b[b_off + k] * w_b;
+                }
+            }
+        }
+    }
+    Ok((out, b_shape.to_vec()))
+}
+
+/// Stitch a 2-D grid of `f32` tiles (`rows × cols`) along height (`dim = -2`) then width
+/// (`dim = -1`) using linear ramp blending over `height_overlaps` and `width_overlaps`.
+pub fn stitch_tiles_f32(
+    tiles: &[Vec<(Vec<f32>, Vec<usize>)>],
+    height_overlaps: &[usize],
+    width_overlaps: &[usize],
+) -> Result<(Vec<f32>, Vec<usize>)> {
+    if tiles.is_empty() || tiles[0].is_empty() {
+        return Err(MediaError::Geometry(
+            "stitch_tiles_f32 requires a non-empty tile grid".into(),
+        ));
+    }
+    let num_rows = tiles.len();
+    let num_cols = tiles[0].len();
+    if tiles.iter().any(|row| row.len() != num_cols) {
+        return Err(MediaError::Geometry(
+            "stitch_tiles_f32 requires a rectangular tile grid".into(),
+        ));
+    }
+    if height_overlaps.len() + 1 != num_rows || width_overlaps.len() + 1 != num_cols {
+        return Err(MediaError::Geometry(format!(
+            "stitch_tiles_f32 overlap counts ({}, {}) != ({}, {})",
+            height_overlaps.len(),
+            width_overlaps.len(),
+            num_rows - 1,
+            num_cols - 1
+        )));
+    }
+    let mut result_rows: Vec<(Vec<f32>, Vec<usize>)> = Vec::with_capacity(num_rows);
+    for i in 0..num_rows {
+        let mut result_row: Vec<(Vec<f32>, Vec<usize>)> = Vec::with_capacity(num_cols);
+        for j in 0..num_cols {
+            let mut tile = tiles[i][j].clone();
+            if tile.1.len() < 2 {
+                return Err(MediaError::Geometry(format!(
+                    "stitch_tiles_f32 expects rank >= 2, got {:?}",
+                    tile.1
+                )));
+            }
+            if i > 0 {
+                let (prev_buf, prev_sh) = &tiles[i - 1][j];
+                tile = blend_f32(prev_buf, prev_sh, &tile.0, &tile.1, height_overlaps[i - 1], -2)?;
+            }
+            if j > 0 {
+                let (prev_buf, prev_sh) = &tiles[i][j - 1];
+                tile = blend_f32(prev_buf, prev_sh, &tile.0, &tile.1, width_overlaps[j - 1], -1)?;
+            }
+            if i + 1 < num_rows {
+                let h = tile.1[tile.1.len() - 2];
+                let trim = height_overlaps[i];
+                if trim >= h {
+                    return Err(MediaError::Geometry(format!(
+                        "stitch_tiles_f32 height overlap {trim} >= tile height {h}"
+                    )));
+                }
+                tile = slice_axis_f32(&tile.0, &tile.1, -2, 0, h - trim)?;
+            }
+            if j + 1 < num_cols {
+                let w = tile.1[tile.1.len() - 1];
+                let trim = width_overlaps[j];
+                if trim >= w {
+                    return Err(MediaError::Geometry(format!(
+                        "stitch_tiles_f32 width overlap {trim} >= tile width {w}"
+                    )));
+                }
+                tile = slice_axis_f32(&tile.0, &tile.1, -1, 0, w - trim)?;
+            }
+            result_row.push(tile);
+        }
+        let row_cat = if result_row.len() == 1 {
+            result_row.into_iter().next().unwrap()
+        } else {
+            let refs: Vec<(&[f32], &[usize])> =
+                result_row.iter().map(|(d, s)| (d.as_slice(), s.as_slice())).collect();
+            concat_axis_f32(&refs, -1)?
+        };
+        result_rows.push(row_cat);
+    }
+    if result_rows.len() == 1 {
+        Ok(result_rows.into_iter().next().unwrap())
+    } else {
+        let refs: Vec<(&[f32], &[usize])> =
+            result_rows.iter().map(|(d, s)| (d.as_slice(), s.as_slice())).collect();
+        concat_axis_f32(&refs, -2)
+    }
+}
+
+/// Exact IEEE-754 binary16 (`fp16`) to `f32` widening.
+pub fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = u32::from((bits >> 15) & 1) << 31;
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let mant = u32::from(bits & 0x3ff);
+
+    let f32_bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut m = mant;
+            let mut e: i32 = -14;
+            while (m & 0x400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x3ff;
+            let f_exp = ((e + 127) as u32) << 23;
+            sign | f_exp | (m << 13)
+        }
+    } else if exp == 0x1f {
+        if mant == 0 {
+            sign | 0x7f80_0000
+        } else {
+            sign | 0x7fc0_0000 | (mant << 13)
+        }
+    } else {
+        let f_exp = (exp + (127 - 15)) << 23;
+        sign | f_exp | (mant << 13)
+    };
+    f32::from_bits(f32_bits)
+}
+
+/// Exact IEEE-754 round-to-nearest-even `f32` to binary16 (`fp16`) bit conversion.
+pub fn f32_to_f16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+
+    if exp == 0xff {
+        return if mant == 0 {
+            sign | 0x7c00
+        } else {
+            sign | 0x7e00 | ((mant >> 13) as u16)
+        };
+    }
+
+    let unbiased = exp - 127;
+    if unbiased > 15 {
+        return sign | 0x7c00;
+    }
+    if unbiased < -25 {
+        return sign;
+    }
+    if unbiased < -14 {
+        let full_mant = mant | 0x0080_0000;
+        let shift = (-14 - unbiased) as u32 + 13;
+        let half_lsb = 1u32 << (shift - 1);
+        let lsb = (full_mant >> shift) & 1;
+        let rounded = (full_mant + (half_lsb - 1) + lsb) >> shift;
+        return sign | (rounded as u16);
+    }
+
+    let h_exp = ((unbiased + 15) as u32) << 10;
+    let lsb = (mant >> 13) & 1;
+    let rounded = mant + 0x0fff + lsb;
+    let h_mant = rounded >> 13;
+    if h_mant >= 0x400 {
+        let bumped = h_exp + (1 << 10);
+        if bumped >= 0x7c00 {
+            sign | 0x7c00
+        } else {
+            sign | (bumped as u16)
+        }
+    } else {
+        sign | ((h_exp | h_mant) as u16)
+    }
+}
+
+/// Round-trip a single `f32` through IEEE-754 binary16 (`fp16`).
+#[inline]
+pub fn round_trip_f16_f32(val: f32) -> f32 {
+    f16_bits_to_f32(f32_to_f16_bits(val))
+}
+
+/// Round-trip every element of an `f32` slice in place through IEEE-754 binary16 (`fp16`).
+pub fn round_trip_f16_slice(values: &mut [f32]) {
+    for v in values {
+        *v = round_trip_f16_f32(*v);
+    }
+}
+
+/// Cached 65,536-entry IEEE-754 binary16 -> binary32 lookup table for branchless Fp16 tile reads.
+fn f16_to_f32_lut() -> &'static [f32] {
+    static LUT: OnceLock<Vec<f32>> = OnceLock::new();
+    LUT.get_or_init(|| (0..65_536u32).map(|b| f16_bits_to_f32(b as u16)).collect())
+}
+
+/// Zero-copy single-pass Rayon spatial tile stitch directly from batched raw 16-bit (`BF16` or
+/// `FP16`) bytes (`[num_rows * num_cols, C, T, th, tw]` for 5D video or `[num_rows * num_cols, C, th, tw]`
+/// for 4D image) into a contiguous `f32` `[1, C, T, pix_h, pix_w]` / `[1, C, pix_h, pix_w]` buffer.
+///
+/// Mathematically identical to [`stitch_tiles_f32`] while eliminating `to_f32()`, per-tile
+/// `slice_axis_f32()`, and intermediate row/column `blend_f32()`/`concat_axis_f32()` allocations.
+pub fn stitch_batched_tiles_16bit_to_ncthw_f32(
+    raw_16bit: &[u8],
+    is_fp16: bool,
+    tile_batch_shape: &[usize],
+    num_rows: usize,
+    num_cols: usize,
+    height_overlaps: &[usize],
+    width_overlaps: &[usize],
+) -> Result<(Vec<f32>, Vec<usize>)> {
+    let ndim = tile_batch_shape.len();
+    if ndim != 4 && ndim != 5 {
+        return Err(MediaError::Geometry(format!(
+            "stitch_batched_tiles_16bit_to_ncthw_f32 expects 4D or 5D shape, got {tile_batch_shape:?}"
+        )));
+    }
+    if num_rows == 0 || num_cols == 0 {
+        return Err(MediaError::Geometry(format!(
+            "stitch_batched_tiles_16bit_to_ncthw_f32 requires positive grid dimensions, got {num_rows}x{num_cols}"
+        )));
+    }
+    let num_tiles = num_rows
+        .checked_mul(num_cols)
+        .ok_or_else(|| MediaError::Geometry("batched tile grid count overflow".into()))?;
+    if tile_batch_shape[0] != num_tiles {
+        return Err(MediaError::Geometry(format!(
+            "batched tile count {} != {num_rows}x{num_cols}",
+            tile_batch_shape[0]
+        )));
+    }
+    if height_overlaps.len() + 1 != num_rows || width_overlaps.len() + 1 != num_cols {
+        return Err(MediaError::Geometry(format!(
+            "stitch_batched_tiles_16bit overlap counts ({}, {}) != ({}, {})",
+            height_overlaps.len(),
+            width_overlaps.len(),
+            num_rows - 1,
+            num_cols - 1
+        )));
+    }
+    let th = tile_batch_shape[ndim - 2];
+    let tw = tile_batch_shape[ndim - 1];
+    if th == 0 || tw == 0 {
+        return Err(MediaError::Geometry(format!(
+            "stitch_batched_tiles_16bit_to_ncthw_f32 requires positive tile spatial dims, got {th}x{tw}"
+        )));
+    }
+    let planes: usize = tile_batch_shape[1..ndim - 2]
+        .iter()
+        .copied()
+        .try_fold(1usize, |acc, d| acc.checked_mul(d))
+        .ok_or_else(|| MediaError::Geometry("batched tile plane count overflow".into()))?;
+    let tile_hw = th
+        .checked_mul(tw)
+        .ok_or_else(|| MediaError::Geometry("batched tile area overflow".into()))?;
+    let tile_stride = planes
+        .checked_mul(tile_hw)
+        .ok_or_else(|| MediaError::Geometry("batched tile stride overflow".into()))?;
+    let expected_bytes = num_tiles
+        .checked_mul(tile_stride)
+        .and_then(|n| n.checked_mul(2))
+        .ok_or_else(|| MediaError::Geometry("16-bit tile buffer byte length overflow".into()))?;
+    if raw_16bit.len() != expected_bytes {
+        return Err(MediaError::Geometry(format!(
+            "16-bit tile buffer len {} != expected {expected_bytes}",
+            raw_16bit.len()
+        )));
+    }
+
+    let mut row_eff = Vec::with_capacity(num_rows);
+    let mut row_base = Vec::with_capacity(num_rows);
+    let mut pix_h = 0usize;
+    for r in 0..num_rows {
+        let trim = if r + 1 < num_rows { height_overlaps[r] } else { 0 };
+        if trim >= th {
+            return Err(MediaError::Geometry(format!(
+                "height overlap {trim} >= tile height {th}"
+            )));
+        }
+        row_base.push(pix_h);
+        let eff = th - trim;
+        row_eff.push(eff);
+        pix_h += eff;
+    }
+
+    let mut col_eff = Vec::with_capacity(num_cols);
+    let mut col_base = Vec::with_capacity(num_cols);
+    let mut pix_w = 0usize;
+    for c in 0..num_cols {
+        let trim = if c + 1 < num_cols { width_overlaps[c] } else { 0 };
+        if trim >= tw {
+            return Err(MediaError::Geometry(format!(
+                "width overlap {trim} >= tile width {tw}"
+            )));
+        }
+        col_base.push(pix_w);
+        let eff = tw - trim;
+        col_eff.push(eff);
+        pix_w += eff;
+    }
+
+    let y_weights: Vec<(Vec<f32>, Vec<f32>)> = height_overlaps
+        .iter()
+        .map(|&ov| linear_blend_weights(ov))
+        .collect();
+    let x_weights: Vec<(Vec<f32>, Vec<f32>)> = width_overlaps
+        .iter()
+        .map(|&ov| linear_blend_weights(ov))
+        .collect();
+
+    let f16_lut = is_fp16.then(f16_to_f32_lut);
+    let read_val = |elem_idx: usize| -> f32 {
+        let b = elem_idx * 2;
+        let bits = u16::from_le_bytes([raw_16bit[b], raw_16bit[b + 1]]);
+        match f16_lut {
+            Some(lut) => lut[bits as usize],
+            None => f32::from_bits(u32::from(bits) << 16),
+        }
+    };
+
+    let out_plane = pix_h * pix_w;
+    let mut out = vec![0.0f32; planes * out_plane];
+    out.par_chunks_mut(out_plane).enumerate().for_each(|(p, dst_plane)| {
+        let p_off = p * tile_hw;
+        for r in 0..num_rows {
+            let ov_y = if r > 0 { height_overlaps[r - 1] } else { 0 };
+            let y0_out = row_base[r];
+            for ly in 0..row_eff[r] {
+                let dst_row = &mut dst_plane[(y0_out + ly) * pix_w..(y0_out + ly + 1) * pix_w];
+                let blend_y = r > 0 && ly < ov_y;
+                let (wy_a, wy_b) = if blend_y {
+                    (y_weights[r - 1].0[ly], y_weights[r - 1].1[ly])
+                } else {
+                    (0.0, 1.0)
+                };
+                let prev_ly = if blend_y { th - ov_y + ly } else { 0 };
+                for c in 0..num_cols {
+                    let ov_x = if c > 0 { width_overlaps[c - 1] } else { 0 };
+                    let x0_out = col_base[c];
+                    let tile_cur_row = (r * num_cols + c) * tile_stride + p_off + ly * tw;
+                    let tile_up_row = if blend_y {
+                        ((r - 1) * num_cols + c) * tile_stride + p_off + prev_ly * tw
+                    } else {
+                        0
+                    };
+                    let tile_left_row = if c > 0 {
+                        (r * num_cols + (c - 1)) * tile_stride + p_off + ly * tw + (tw - ov_x)
+                    } else {
+                        0
+                    };
+                    let dst_seg = &mut dst_row[x0_out..x0_out + col_eff[c]];
+                    if !blend_y && c == 0 {
+                        for lx in 0..col_eff[c] {
+                            dst_seg[lx] = read_val(tile_cur_row + lx);
+                        }
+                    } else if !blend_y {
+                        let (wx_a, wx_b) = (&x_weights[c - 1].0, &x_weights[c - 1].1);
+                        let ov_len = ov_x.min(col_eff[c]);
+                        for lx in 0..ov_len {
+                            let cur = read_val(tile_cur_row + lx);
+                            let left = read_val(tile_left_row + lx);
+                            dst_seg[lx] = left * wx_a[lx] + cur * wx_b[lx];
+                        }
+                        for lx in ov_len..col_eff[c] {
+                            dst_seg[lx] = read_val(tile_cur_row + lx);
+                        }
+                    } else if c == 0 {
+                        for lx in 0..col_eff[c] {
+                            let cur = read_val(tile_cur_row + lx);
+                            let up = read_val(tile_up_row + lx);
+                            dst_seg[lx] = up * wy_a + cur * wy_b;
+                        }
+                    } else {
+                        let (wx_a, wx_b) = (&x_weights[c - 1].0, &x_weights[c - 1].1);
+                        let ov_len = ov_x.min(col_eff[c]);
+                        for lx in 0..ov_len {
+                            let cur = read_val(tile_cur_row + lx);
+                            let up = read_val(tile_up_row + lx);
+                            let v = up * wy_a + cur * wy_b;
+                            let left = read_val(tile_left_row + lx);
+                            dst_seg[lx] = left * wx_a[lx] + v * wx_b[lx];
+                        }
+                        for lx in ov_len..col_eff[c] {
+                            let cur = read_val(tile_cur_row + lx);
+                            let up = read_val(tile_up_row + lx);
+                            dst_seg[lx] = up * wy_a + cur * wy_b;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let mut out_shape = tile_batch_shape.to_vec();
+    out_shape[0] = 1;
+    out_shape[ndim - 2] = pix_h;
+    out_shape[ndim - 1] = pix_w;
+    Ok((out, out_shape))
+}
+
+// ============================================================================
+// 5. Latent Statistics, NCTHW Pixel Normalization & Posterior Sampling
+// ============================================================================
+
+/// Per-channel latent mean/std statistics for `(z - mean) / std` and `z * std + mean`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LatentStats {
+    pub mean: Vec<f32>,
+    pub std: Vec<f32>,
+}
+
+impl LatentStats {
+    /// Identity latent normalization (`mean = 0`, `std = 1`) for `channels` channels.
+    pub fn identity(channels: usize) -> Self {
+        Self {
+            mean: vec![0.0; channels],
+            std: vec![1.0; channels],
+        }
+    }
+
+    /// Construct validated per-channel latent normalization statistics.
+    pub fn new(mean: Vec<f32>, std: Vec<f32>) -> Result<Self> {
+        if mean.is_empty() || mean.len() != std.len() {
+            return Err(MediaError::Config(format!(
+                "LatentStats mean len ({}) must be positive and equal to std len ({})",
+                mean.len(),
+                std.len()
+            )));
+        }
+        if mean.iter().any(|&m| !m.is_finite()) {
+            return Err(MediaError::Config(
+                "LatentStats mean entries must all be finite".into(),
+            ));
+        }
+        if std.iter().any(|&s| !s.is_finite() || s <= 0.0) {
+            return Err(MediaError::Config(
+                "LatentStats std entries must all be finite and strictly positive".into(),
+            ));
+        }
+        Ok(Self { mean, std })
+    }
+
+    #[inline]
+    pub fn channels(&self) -> usize {
+        self.mean.len()
+    }
+
+    /// Normalize a contiguous `[batch, channels, ...]` `f32` latent buffer in place:
+    /// `z = (z - mean[ch]) * (1.0 / std[ch])`.
+    pub fn normalize_slice_in_place(&self, data: &mut [f32], batch: usize) -> Result<()> {
+        let c = self.channels();
+        if self.std.len() != c {
+            return Err(MediaError::Config(format!(
+                "LatentStats mean len ({c}) != std len ({})",
+                self.std.len()
+            )));
+        }
+        let bc = batch
+            .checked_mul(c)
+            .ok_or_else(|| MediaError::Geometry("LatentStats batch*channels overflow".into()))?;
+        if bc == 0 || !data.len().is_multiple_of(bc) {
+            return Err(MediaError::Geometry(format!(
+                "LatentStats normalize len {} not divisible by batch({batch}) * channels({c})",
+                data.len()
+            )));
+        }
+        let inner = data.len() / bc;
+        for b in 0..batch {
+            for ch in 0..c {
+                let (m, inv_s) = (self.mean[ch], 1.0 / self.std[ch]);
+                let base = (b * c + ch) * inner;
+                for v in &mut data[base..base + inner] {
+                    *v = (*v - m) * inv_s;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Denormalize a contiguous `[batch, channels, ...]` `f32` latent buffer in place:
+    /// `z = z * std[ch] + mean[ch]`.
+    pub fn denormalize_slice_in_place(&self, data: &mut [f32], batch: usize) -> Result<()> {
+        let c = self.channels();
+        if self.std.len() != c {
+            return Err(MediaError::Config(format!(
+                "LatentStats mean len ({c}) != std len ({})",
+                self.std.len()
+            )));
+        }
+        let bc = batch
+            .checked_mul(c)
+            .ok_or_else(|| MediaError::Geometry("LatentStats batch*channels overflow".into()))?;
+        if bc == 0 || !data.len().is_multiple_of(bc) {
+            return Err(MediaError::Geometry(format!(
+                "LatentStats denormalize len {} not divisible by batch({batch}) * channels({c})",
+                data.len()
+            )));
+        }
+        let inner = data.len() / bc;
+        for b in 0..batch {
+            for ch in 0..c {
+                let (m, s) = (self.mean[ch], self.std[ch]);
+                let base = (b * c + ch) * inner;
+                for v in &mut data[base..base + inner] {
+                    *v = (*v) * s + m;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+const IMAGENET_PIXEL_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
+const IMAGENET_PIXEL_STD: [f32; 3] = [0.229, 0.224, 0.225];
+
+fn validate_pixel_stats(fn_name: &str, pixel_mean: [f32; 3], pixel_std: [f32; 3]) -> Result<()> {
+    for (c, (&m, &s)) in pixel_mean.iter().zip(pixel_std.iter()).enumerate() {
+        if !m.is_finite() || !s.is_finite() || s <= 0.0 {
+            return Err(MediaError::Config(format!(
+                "{fn_name} invalid pixel mean/std at channel {c}: mean={m}, std={s}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Normalize packed `[T, H, W, 3]` `RGB8` frames into contiguous `[1, 3, T, H, W]` `f32`
+/// using `(px / 255.0 - pixel_mean[c]) * (1.0 / pixel_std[c])`.
+pub fn normalize_rgb8_frames_to_ncthw(
+    rgb8: &[u8],
+    frames: usize,
+    height: usize,
+    width: usize,
+    pixel_mean: [f32; 3],
+    pixel_std: [f32; 3],
+) -> Result<Vec<f32>> {
+    validate_pixel_stats("normalize_rgb8_frames_to_ncthw", pixel_mean, pixel_std)?;
+    let expected = frames
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(width))
+        .and_then(|n| n.checked_mul(3))
+        .ok_or_else(|| MediaError::Geometry("RGB8 frame buffer size overflow".into()))?;
+    if rgb8.len() != expected {
+        return Err(MediaError::Geometry(format!(
+            "RGB8 buffer len {} != expected {} ({frames}x{height}x{width}x3)",
+            rgb8.len(),
+            expected
+        )));
+    }
+    let thw = frames * height * width;
+    let hw = height * width;
+    let mut out = vec![0.0f32; 3 * thw];
+    if expected == 0 {
+        return Ok(out);
+    }
+    let (r_plane, gb_planes) = out.split_at_mut(thw);
+    let (g_plane, b_plane) = gb_planes.split_at_mut(thw);
+    let inv_std = [
+        1.0 / pixel_std[0],
+        1.0 / pixel_std[1],
+        1.0 / pixel_std[2],
+    ];
+    r_plane
+        .par_chunks_mut(hw)
+        .zip(g_plane.par_chunks_mut(hw))
+        .zip(b_plane.par_chunks_mut(hw))
+        .enumerate()
+        .for_each(|(t, ((rf, gf), bf))| {
+            let src_frame = &rgb8[t * hw * 3..(t + 1) * hw * 3];
+            for p in 0..hw {
+                let s = p * 3;
+                rf[p] = (f32::from(src_frame[s]) / 255.0 - pixel_mean[0]) * inv_std[0];
+                gf[p] = (f32::from(src_frame[s + 1]) / 255.0 - pixel_mean[1]) * inv_std[1];
+                bf[p] = (f32::from(src_frame[s + 2]) / 255.0 - pixel_mean[2]) * inv_std[2];
+            }
+        });
+    Ok(out)
+}
+
+/// Denormalize contiguous `[1, 3, T, H, W]` `f32` pixels into packed `[T, H, W, 3]` `RGB8`
+/// using `clamp(v * pixel_std[c] + pixel_mean[c], 0, 1) * 255 -> round`.
+pub fn denormalize_ncthw_to_rgb8_frames(
+    ncthw: &[f32],
+    frames: usize,
+    height: usize,
+    width: usize,
+    pixel_mean: [f32; 3],
+    pixel_std: [f32; 3],
+) -> Result<Vec<u8>> {
+    validate_pixel_stats("denormalize_ncthw_to_rgb8_frames", pixel_mean, pixel_std)?;
+    let thw = frames
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(width))
+        .ok_or_else(|| MediaError::Geometry("pixel frame dimensions overflow".into()))?;
+    let expected = thw
+        .checked_mul(3)
+        .ok_or_else(|| MediaError::Geometry("pixel buffer size overflow".into()))?;
+    if ncthw.len() != expected {
+        return Err(MediaError::Geometry(format!(
+            "NCTHW pixel buffer len {} != expected {} (3x{frames}x{height}x{width})",
+            ncthw.len(),
+            expected
+        )));
+    }
+    let mut out = vec![0u8; expected];
+    if expected == 0 {
+        return Ok(out);
+    }
+    let hw = height * width;
+    let (r_p, g_p, b_p) = (
+        &ncthw[0..thw],
+        &ncthw[thw..2 * thw],
+        &ncthw[2 * thw..3 * thw],
+    );
+    out.par_chunks_mut(hw * 3).enumerate().for_each(|(t, frame_out)| {
+        let t_off = t * hw;
+        for p in 0..hw {
+            let (idx, dst) = (t_off + p, p * 3);
+            let r = (r_p[idx] * pixel_std[0] + pixel_mean[0]).clamp(0.0, 1.0);
+            let g = (g_p[idx] * pixel_std[1] + pixel_mean[1]).clamp(0.0, 1.0);
+            let b = (b_p[idx] * pixel_std[2] + pixel_mean[2]).clamp(0.0, 1.0);
+            frame_out[dst] = (r * 255.0).round().clamp(0.0, 255.0) as u8;
+            frame_out[dst + 1] = (g * 255.0).round().clamp(0.0, 255.0) as u8;
+            frame_out[dst + 2] = (b * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    });
+    Ok(out)
+}
+
+fn map_bf16_ncthw_bytes(
+    raw_bf16: &[u8],
+    frames: usize,
+    height: usize,
+    width: usize,
+    map_ch: impl Fn(usize, u16) -> u8 + Sync,
+) -> Vec<u8> {
+    let thw = frames * height * width;
+    let hw = height * width;
+    let plane_bytes = thw * 2;
+    let (r_p, g_p, b_p) = (
+        &raw_bf16[0..plane_bytes],
+        &raw_bf16[plane_bytes..2 * plane_bytes],
+        &raw_bf16[2 * plane_bytes..],
+    );
+    let mut out = vec![0u8; thw * 3];
+    out.par_chunks_mut(hw * 3).enumerate().for_each(|(t, frame_out)| {
+        let t_off = t * hw * 2;
+        let (rf, gf, bf) = (
+            &r_p[t_off..t_off + hw * 2],
+            &g_p[t_off..t_off + hw * 2],
+            &b_p[t_off..t_off + hw * 2],
+        );
+        for p in 0..hw {
+            let (boff, dst) = (p * 2, p * 3);
+            frame_out[dst] = map_ch(0, u16::from_le_bytes([rf[boff], rf[boff + 1]]));
+            frame_out[dst + 1] = map_ch(1, u16::from_le_bytes([gf[boff], gf[boff + 1]]));
+            frame_out[dst + 2] = map_ch(2, u16::from_le_bytes([bf[boff], bf[boff + 1]]));
+        }
+    });
+    out
+}
+
+#[inline]
+fn bf16_bits_to_rgb8(bits: u16, mean: f32, std: f32) -> u8 {
+    let v = f32::from_bits(u32::from(bits) << 16);
+    ((v * std + mean).clamp(0.0, 1.0) * 255.0)
+        .round()
+        .clamp(0.0, 255.0) as u8
+}
+
+/// Fast Rayon LUT conversion of contiguous little-endian BF16 `[1, 3, T, H, W]` bytes to packed
+/// `[T, H, W, 3]` `RGB8` using `clamp(v * pixel_std[c] + pixel_mean[c], 0, 1) * 255 -> round`.
+///
+/// Reuses the cached 3×65,536 LUT in [`crate::image_ops::bf16_ncthw_bytes_imagenet_to_rgb8`] for
+/// ImageNet mean/std and a cached 65,536 LUT for `[-1, 1]` (`mean = 0.5, std = 0.5`).
+pub fn denormalize_bf16_ncthw_bytes_to_rgb8_frames(
+    raw_bf16: &[u8],
+    frames: usize,
+    height: usize,
+    width: usize,
+    pixel_mean: [f32; 3],
+    pixel_std: [f32; 3],
+) -> Result<Vec<u8>> {
+    validate_pixel_stats(
+        "denormalize_bf16_ncthw_bytes_to_rgb8_frames",
+        pixel_mean,
+        pixel_std,
+    )?;
+    let thw = frames
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(width))
+        .ok_or_else(|| MediaError::Geometry("pixel frame dimensions overflow".into()))?;
+    let expected_elems = thw
+        .checked_mul(3)
+        .ok_or_else(|| MediaError::Geometry("pixel buffer size overflow".into()))?;
+    let expected_bytes = expected_elems
+        .checked_mul(2)
+        .ok_or_else(|| MediaError::Geometry("BF16 pixel buffer byte size overflow".into()))?;
+    if raw_bf16.len() != expected_bytes {
+        return Err(MediaError::Geometry(format!(
+            "BF16 NCTHW pixel buffer len {} != expected {expected_bytes}",
+            raw_bf16.len()
+        )));
+    }
+    if expected_elems == 0 {
+        return Ok(Vec::new());
+    }
+    if pixel_mean == IMAGENET_PIXEL_MEAN && pixel_std == IMAGENET_PIXEL_STD {
+        return crate::image_ops::bf16_ncthw_bytes_imagenet_to_rgb8(
+            raw_bf16, frames, height, width,
+        );
+    }
+    if pixel_mean == [0.5, 0.5, 0.5] && pixel_std == [0.5, 0.5, 0.5] {
+        static NEG1_1_LUT: OnceLock<Vec<u8>> = OnceLock::new();
+        let lut = NEG1_1_LUT.get_or_init(|| {
+            (0..=u16::MAX).map(|b| bf16_bits_to_rgb8(b, 0.5, 0.5)).collect()
+        });
+        return Ok(map_bf16_ncthw_bytes(
+            raw_bf16,
+            frames,
+            height,
+            width,
+            |_, bits| lut[bits as usize],
+        ));
+    }
+    if thw >= 4096 {
+        let luts: [Vec<u8>; 3] = std::array::from_fn(|c| {
+            (0..=u16::MAX)
+                .map(|b| bf16_bits_to_rgb8(b, pixel_mean[c], pixel_std[c]))
+                .collect()
+        });
+        return Ok(map_bf16_ncthw_bytes(
+            raw_bf16,
+            frames,
+            height,
+            width,
+            |c, bits| luts[c][bits as usize],
+        ));
+    }
+    Ok(map_bf16_ncthw_bytes(
+        raw_bf16,
+        frames,
+        height,
+        width,
+        |c, bits| bf16_bits_to_rgb8(bits, pixel_mean[c], pixel_std[c]),
+    ))
+}
+
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Deterministic SplitMix64 + Box-Muller `N(0, 1)` generator bit-identical to
+/// `strassen_components::fixture::DeterministicNormalRng`.
+struct PosteriorNormalRng {
+    state: u64,
+    spare: Option<f64>,
+}
+
+impl PosteriorNormalRng {
+    fn new(seed: u64) -> Self {
+        Self {
+            state: seed,
+            spare: None,
+        }
+    }
+
+    #[inline]
+    fn next_open_unit(&mut self) -> f64 {
+        let z = splitmix64(self.state);
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let bits = z >> 11;
+        ((bits as f64) + 0.5) * (1.0 / ((1u64 << 53) as f64))
+    }
+
+    fn next_f32(&mut self) -> f32 {
+        if let Some(s) = self.spare.take() {
+            return s as f32;
+        }
+        let u1 = self.next_open_unit();
+        let u2 = self.next_open_unit();
+        let r = (-2.0 * u1.ln()).sqrt();
+        let theta = std::f64::consts::TAU * u2;
+        self.spare = Some(r * theta.sin());
+        (r * theta.cos()) as f32
+    }
+}
+
+/// Deterministically sample a diagonal Gaussian posterior `[batch, latent_channels, inner_elems]`
+/// from `[batch, 2 * latent_channels, inner_elems]` `(mu | logvar)` moments with `logvar` clamped
+/// to `[-30.0, 20.0]`: `z = mu + exp(0.5 * clamp(logvar, -30, 20)) * eps`.
+pub fn sample_posterior_f32(
+    moments: &[f32],
+    batch: usize,
+    latent_channels: usize,
+    inner_elems: usize,
+    seed: u64,
+) -> Result<Vec<f32>> {
+    let two_channels = latent_channels
+        .checked_mul(2)
+        .ok_or_else(|| MediaError::Geometry("posterior moments channel count overflow".into()))?;
+    let expected = batch
+        .checked_mul(two_channels)
+        .and_then(|n| n.checked_mul(inner_elems))
+        .ok_or_else(|| MediaError::Geometry("posterior moments size overflow".into()))?;
+    if moments.len() != expected {
+        return Err(MediaError::Geometry(format!(
+            "posterior moments len {} != expected {} ({batch}x{two_channels}x{inner_elems})",
+            moments.len(),
+            expected
+        )));
+    }
+    let plane = latent_channels
+        .checked_mul(inner_elems)
+        .ok_or_else(|| MediaError::Geometry("posterior plane size overflow".into()))?;
+    let mut out = vec![0.0f32; batch * plane];
+    let mut rng = PosteriorNormalRng::new(seed);
+    for b in 0..batch {
+        let mu_base = b * 2 * plane;
+        let lv_base = mu_base + plane;
+        let dst_base = b * plane;
+        for i in 0..plane {
+            let mu = moments[mu_base + i];
+            let lv = moments[lv_base + i].clamp(-30.0, 20.0);
+            out[dst_base + i] = mu + (0.5 * lv).exp() * rng.next_f32();
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -949,5 +1988,261 @@ mod tests {
         let blended = blend_temporal_windows(&windows, &[&a, &b], 16, 3).unwrap();
         assert_eq!(ws.len(), 2);
         assert!(blended.iter().all(|&v| (v - 2.0).abs() < 1e-5));
+    }
+
+    #[test]
+    fn slice_and_concat_axis_f32_round_trip_and_bounds() {
+        let shape = [2, 3, 4, 5, 6];
+        let numel: usize = shape.iter().product();
+        let data: Vec<f32> = (0..numel).map(|i| i as f32 * 0.25 - 10.0).collect();
+
+        // Positive dim=2 split into [0..1], [1..3], [3..4]
+        let (a, sa) = slice_axis_f32(&data, &shape, 2, 0, 1).unwrap();
+        let (b, sb) = slice_axis_f32(&data, &shape, 2, 1, 2).unwrap();
+        let (c, sc) = slice_axis_f32(&data, &shape, 2, 3, 1).unwrap();
+        let (joined, sjoined) = concat_axis_f32(&[(&a, &sa), (&b, &sb), (&c, &sc)], 2).unwrap();
+        assert_eq!(sjoined, shape);
+        assert_eq!(joined, data);
+
+        // Negative dim=-1 split
+        let (l, sl) = slice_axis_f32(&data, &shape, -1, 0, 2).unwrap();
+        let (r, sr) = slice_axis_f32(&data, &shape, -1, 2, 4).unwrap();
+        let (joined_x, sjoined_x) = concat_axis_f32(&[(&l, &sl), (&r, &sr)], -1).unwrap();
+        assert_eq!(sjoined_x, shape);
+        assert_eq!(joined_x, data);
+
+        // Error checks
+        assert!(slice_axis_f32(&data, &shape, 5, 0, 1).is_err());
+        assert!(slice_axis_f32(&data, &shape, -6, 0, 1).is_err());
+        assert!(slice_axis_f32(&data, &shape, 2, 3, 2).is_err());
+        assert!(slice_axis_f32(&data[..numel - 1], &shape, 2, 0, 1).is_err());
+        assert!(concat_axis_f32(&[], 0).is_err());
+        assert!(concat_axis_f32(&[(&a, &sa), (&l, &sl)], 2).is_err());
+    }
+
+    #[test]
+    fn blend_f32_and_stitch_batched_16bit_match_stitch_tiles_f32_bit_exact() {
+        // Direct blend_f32 exact formula check
+        let a = vec![10.0_f32, 20.0, 30.0, 40.0];
+        let b = vec![1.0_f32, 2.0, 3.0, 4.0];
+        let (blended, bsh) = blend_f32(&a, &[1, 4], &b, &[1, 4], 2, -1).unwrap();
+        assert_eq!(bsh, vec![1, 4]);
+        // i=0: wa=1.0, wb=0.0 -> 30.0*1.0 + 1.0*0.0 = 30.0
+        // i=1: wa=0.5, wb=0.5 -> 40.0*0.5 + 2.0*0.5 = 21.0
+        assert_eq!(blended, vec![30.0, 21.0, 3.0, 4.0]);
+        assert_eq!(blend_f32(&a, &[1, 4], &b, &[1, 4], 0, -1).unwrap().0, b);
+
+        // 5D video & 4D image parity between stitch_batched_tiles_16bit_to_ncthw_f32 and stitch_tiles_f32
+        let num_rows = 2usize;
+        let num_cols = 3usize;
+        let height_overlaps = [2usize];
+        let width_overlaps = [2usize, 3usize];
+        let th = 6usize;
+        let tw = 8usize;
+
+        for (shape, is_fp16) in [
+            (vec![num_rows * num_cols, 3, 2, th, tw], false),
+            (vec![num_rows * num_cols, 3, 2, th, tw], true),
+            (vec![num_rows * num_cols, 3, th, tw], false),
+            (vec![num_rows * num_cols, 3, th, tw], true),
+        ] {
+            let total_elems: usize = shape.iter().product();
+            let mut raw = Vec::with_capacity(total_elems * 2);
+            let mut decoded_all = Vec::with_capacity(total_elems);
+            for i in 0..total_elems {
+                let v = ((i as f32 * 0.137).sin()) * 1.75 - 0.25;
+                let bits: u16 = if is_fp16 {
+                    f32_to_f16_bits(v)
+                } else {
+                    (v.to_bits() >> 16) as u16
+                };
+                raw.extend_from_slice(&bits.to_le_bytes());
+                decoded_all.push(if is_fp16 {
+                    f16_bits_to_f32(bits)
+                } else {
+                    f32::from_bits(u32::from(bits) << 16)
+                });
+            }
+
+            let (fast, fast_sh) = stitch_batched_tiles_16bit_to_ncthw_f32(
+                &raw,
+                is_fp16,
+                &shape,
+                num_rows,
+                num_cols,
+                &height_overlaps,
+                &width_overlaps,
+            )
+            .unwrap();
+
+            let mut tile_grid = Vec::with_capacity(num_rows);
+            for r in 0..num_rows {
+                let mut row = Vec::with_capacity(num_cols);
+                for c in 0..num_cols {
+                    row.push(slice_axis_f32(&decoded_all, &shape, 0, r * num_cols + c, 1).unwrap());
+                }
+                tile_grid.push(row);
+            }
+            let (ref_buf, ref_sh) =
+                stitch_tiles_f32(&tile_grid, &height_overlaps, &width_overlaps).unwrap();
+
+            assert_eq!(fast_sh, ref_sh);
+            assert_eq!(fast.len(), ref_buf.len());
+            for (idx, (&fv, &rv)) in fast.iter().zip(ref_buf.iter()).enumerate() {
+                assert_eq!(
+                    fv.to_bits(),
+                    rv.to_bits(),
+                    "bit mismatch at idx={idx} for shape={shape:?} is_fp16={is_fp16}: {fv} vs {rv}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn latent_stats_normalize_denormalize_round_trip_and_validation() {
+        let stats = LatentStats::new(vec![0.5, -1.25, 0.0, 2.0], vec![1.5, 0.5, 2.0, 0.25]).unwrap();
+        assert_eq!(stats.channels(), 4);
+        let orig: Vec<f32> = (0..2 * 4 * 6).map(|i| (i as f32) * 0.3 - 5.0).collect();
+        let mut buf = orig.clone();
+        stats.normalize_slice_in_place(&mut buf, 2).unwrap();
+        for b in 0..2 {
+            for ch in 0..4 {
+                for k in 0..6 {
+                    let idx = (b * 4 + ch) * 6 + k;
+                    let expected = (orig[idx] - stats.mean[ch]) * (1.0 / stats.std[ch]);
+                    assert_eq!(buf[idx].to_bits(), expected.to_bits());
+                }
+            }
+        }
+        stats.denormalize_slice_in_place(&mut buf, 2).unwrap();
+        for (&a, &b) in orig.iter().zip(buf.iter()) {
+            assert!((a - b).abs() < 1e-5, "{a} vs {b}");
+        }
+
+        let mut id_buf = orig.clone();
+        LatentStats::identity(4).normalize_slice_in_place(&mut id_buf, 2).unwrap();
+        assert_eq!(id_buf, orig);
+
+        assert!(LatentStats::new(vec![], vec![]).is_err());
+        assert!(LatentStats::new(vec![0.0], vec![1.0, 2.0]).is_err());
+        assert!(LatentStats::new(vec![f32::NAN], vec![1.0]).is_err());
+        assert!(LatentStats::new(vec![0.0], vec![0.0]).is_err());
+        assert!(LatentStats::new(vec![0.0], vec![-1.0]).is_err());
+        assert!(stats.normalize_slice_in_place(&mut [0.0; 7], 2).is_err());
+    }
+
+    #[test]
+    fn ncthw_pixel_normalize_denormalize_and_bf16_lut_parity() {
+        let mut rgb = Vec::with_capacity(2 * 16 * 16 * 3);
+        for i in 0..(2 * 16 * 16) {
+            rgb.push((i % 256) as u8);
+            rgb.push(((i * 7 + 13) % 256) as u8);
+            rgb.push(((255 - (i % 256)) % 256) as u8);
+        }
+
+        for (mean, std) in [
+            (IMAGENET_PIXEL_MEAN, IMAGENET_PIXEL_STD),
+            ([0.5, 0.5, 0.5], [0.5, 0.5, 0.5]),
+            ([0.25, 0.5, 0.75], [0.5, 0.25, 0.125]),
+        ] {
+            let ncthw = normalize_rgb8_frames_to_ncthw(&rgb, 2, 16, 16, mean, std).unwrap();
+            let round = denormalize_ncthw_to_rgb8_frames(&ncthw, 2, 16, 16, mean, std).unwrap();
+            assert_eq!(round, rgb, "RGB8 round-trip failed for mean={mean:?} std={std:?}");
+
+            // BF16 bytes parity against f32 denormalize on widened BF16 values
+            let mut raw_bf16 = Vec::with_capacity(ncthw.len() * 2);
+            let mut widened = Vec::with_capacity(ncthw.len());
+            for &v in &ncthw {
+                let bits = (v.to_bits() >> 16) as u16;
+                raw_bf16.extend_from_slice(&bits.to_le_bytes());
+                widened.push(f32::from_bits(u32::from(bits) << 16));
+            }
+            let from_bf16 =
+                denormalize_bf16_ncthw_bytes_to_rgb8_frames(&raw_bf16, 2, 16, 16, mean, std)
+                    .unwrap();
+            let from_f32 = denormalize_ncthw_to_rgb8_frames(&widened, 2, 16, 16, mean, std).unwrap();
+            assert_eq!(
+                from_bf16, from_f32,
+                "BF16 vs f32 denormalize mismatch for mean={mean:?} std={std:?}"
+            );
+        }
+
+        // Also exercise the thw >= 4096 custom-stats LUT path (64*64 = 4096)
+        let custom_mean = [0.3, 0.4, 0.5];
+        let custom_std = [0.2, 0.3, 0.4];
+        let mut raw_large = Vec::with_capacity(3 * 4096 * 2);
+        let mut widened_large = Vec::with_capacity(3 * 4096);
+        for i in 0..(3 * 4096) {
+            let v = ((i as f32) / 2000.0) - 3.0;
+            let bits = (v.to_bits() >> 16) as u16;
+            raw_large.extend_from_slice(&bits.to_le_bytes());
+            widened_large.push(f32::from_bits(u32::from(bits) << 16));
+        }
+        let bf16_large = denormalize_bf16_ncthw_bytes_to_rgb8_frames(
+            &raw_large,
+            1,
+            64,
+            64,
+            custom_mean,
+            custom_std,
+        )
+        .unwrap();
+        let f32_large = denormalize_ncthw_to_rgb8_frames(
+            &widened_large,
+            1,
+            64,
+            64,
+            custom_mean,
+            custom_std,
+        )
+        .unwrap();
+        assert_eq!(bf16_large, f32_large);
+
+        // Empty and validation edge cases
+        assert!(normalize_rgb8_frames_to_ncthw(&[], 0, 8, 8, IMAGENET_PIXEL_MEAN, IMAGENET_PIXEL_STD).unwrap().is_empty());
+        assert!(denormalize_ncthw_to_rgb8_frames(&[], 0, 8, 8, IMAGENET_PIXEL_MEAN, IMAGENET_PIXEL_STD).unwrap().is_empty());
+        assert!(denormalize_bf16_ncthw_bytes_to_rgb8_frames(&[], 0, 8, 8, IMAGENET_PIXEL_MEAN, IMAGENET_PIXEL_STD).unwrap().is_empty());
+        assert!(normalize_rgb8_frames_to_ncthw(&rgb, 2, 16, 16, IMAGENET_PIXEL_MEAN, [0.0, 1.0, 1.0]).is_err());
+    }
+
+    #[test]
+    fn f16_round_trip_and_posterior_sampling_invariants() {
+        assert_eq!(f16_bits_to_f32(0x3c00), 1.0);
+        assert_eq!(f16_bits_to_f32(0xbc00), -1.0);
+        assert_eq!(f16_bits_to_f32(0x0000), 0.0);
+        assert_eq!(f16_bits_to_f32(0x3800), 0.5);
+        assert_eq!(f32_to_f16_bits(1.0), 0x3c00);
+        assert_eq!(f32_to_f16_bits(-1.0), 0xbc00);
+        assert_eq!(f32_to_f16_bits(0.5), 0x3800);
+        assert!(f16_bits_to_f32(f32_to_f16_bits(f32::NAN)).is_nan());
+        assert!(f16_bits_to_f32(f32_to_f16_bits(f32::INFINITY)).is_infinite());
+
+        let mut vals = vec![0.0_f32, -0.0, 0.123_456, -42.75, 1e-6, 65504.0];
+        round_trip_f16_slice(&mut vals);
+        let once = vals.clone();
+        round_trip_f16_slice(&mut vals);
+        for (&a, &b) in once.iter().zip(vals.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        // Posterior sampling determinism, clamping, and shape validation
+        let mut moments = vec![0.0_f32; 2 * 2 * 3 * 4];
+        for (i, slot) in moments.iter_mut().enumerate() {
+            *slot = (i as f32 * 0.17).cos();
+        }
+        let s1 = sample_posterior_f32(&moments, 2, 3, 4, 42).unwrap();
+        let s2 = sample_posterior_f32(&moments, 2, 3, 4, 42).unwrap();
+        let s3 = sample_posterior_f32(&moments, 2, 3, 4, 43).unwrap();
+        assert_eq!(s1.len(), 2 * 3 * 4);
+        assert!(s1.iter().zip(s2.iter()).all(|(a, b)| a.to_bits() == b.to_bits()));
+        assert_ne!(s1, s3);
+
+        // Extreme logvar clamping stays finite and collapses near mu at -100
+        let clamped_low = sample_posterior_f32(&[3.5, -2.25, -100.0, -100.0], 1, 2, 1, 42).unwrap();
+        assert!((clamped_low[0] - 3.5).abs() < 1e-5);
+        assert!((clamped_low[1] + 2.25).abs() < 1e-5);
+        let clamped_high = sample_posterior_f32(&[0.0, 0.0, 100.0, 100.0], 1, 2, 1, 42).unwrap();
+        assert!(clamped_high.iter().all(|v| v.is_finite()));
+        assert!(sample_posterior_f32(&[0.0; 3], 1, 2, 1, 42).is_err());
     }
 }
