@@ -217,14 +217,46 @@ pub enum ExecLayout {
 impl ExecLayout {
     /// Validate that every tensor in `header` conforms strictly to a canonical [`ExecLayout`].
     ///
-    /// Called at both publish and read-only open boundaries so non-canonical wire encodings
-    /// (such as ComfyUI NVFP4 `high_first` / `cublas_128x4` or reciprocal `divide`) are
-    /// loudly refused before reuse across models (`tfs-315`, `tfs-316`).
+    /// For `cozytensors/2` headers, enforces [`ExecLayout::validate_canonical_v2`] (including
+    /// pre-widened `F32` floating-point scale parts). Called at both publish and read-only open
+    /// boundaries so non-canonical wire encodings (such as ComfyUI NVFP4 `high_first` /
+    /// `cublas_128x4` or reciprocal `divide`) are loudly refused before reuse across models
+    /// (`tfs-315`, `tfs-316`, `tfs-325`).
     pub fn validate_header(header: &Header) -> Result<()> {
-        for (_, tensor) in header.tensors() {
-            Self::validate_canonical(tensor)?;
+        if header.is_v2() {
+            for (_, tensor) in header.tensors() {
+                Self::validate_canonical_v2(tensor)?;
+            }
+        } else {
+            for (_, tensor) in header.tensors() {
+                Self::validate_canonical(tensor)?;
+            }
         }
         Ok(())
+    }
+
+    /// Validate that `tensor` conforms strictly to a `cozytensors/2` execution-ready layout:
+    /// passes [`ExecLayout::validate_canonical`] AND requires pre-widened `F32` floating-point
+    /// `scale` parts on `int8.convrot`, `fp8.rowwise`, `fp8.tensorwise`, and `w4a8.convrot`
+    /// (eliminating load-time scale widening).
+    pub fn validate_canonical_v2(tensor: &Tensor) -> Result<Self> {
+        let layout = Self::validate_canonical(tensor)?;
+        if matches!(
+            layout,
+            Self::Int8ConvRot | Self::Fp8Rowwise | Self::Fp8Tensorwise | Self::W4a8ConvRot
+        ) {
+            if let Some(scale) = tensor.part("scale")
+                && scale.dtype != Dtype::F32
+            {
+                return Err(Error::Decode(format!(
+                    "tensor {:?}: cozytensors/2 requires F32 scale part for {}, found {}",
+                    tensor.key,
+                    layout.scheme_name().unwrap_or("encoded"),
+                    scale.dtype
+                )));
+            }
+        }
+        Ok(layout)
     }
 
     /// Validate that `tensor` conforms strictly to one of the closed canonical execution layouts.
@@ -1244,6 +1276,86 @@ mod tests {
             },
         };
         assert!(ExecLayout::validate_canonical(&bad_extra).is_err());
+    }
+
+    #[test]
+    fn validate_canonical_v2_enforces_f32_scales_for_fp_scale_schemes() {
+        // fp8.rowwise with BF16 scale passes v1 validate_canonical, MUST fail v2!
+        let fp8_bf16_scale = make_encoded(
+            "fp8.rowwise",
+            Metadata::new(),
+            vec![
+                Part {
+                    role: "weight".into(),
+                    dtype: Dtype::F8_E4M3,
+                    shape: vec![64, 64],
+                    chunk: 0,
+                    offset: 0,
+                    length: 4096,
+                },
+                Part {
+                    role: "scale".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![64],
+                    chunk: 0,
+                    offset: 4096,
+                    length: 128,
+                },
+            ],
+        );
+        assert_eq!(
+            ExecLayout::validate_canonical(&fp8_bf16_scale).unwrap(),
+            ExecLayout::Fp8Rowwise
+        );
+        let err = ExecLayout::validate_canonical_v2(&fp8_bf16_scale).unwrap_err();
+        assert!(err.to_string().contains("F32 scale"), "got: {err}");
+
+        // fp8.rowwise with F32 scale passes v2!
+        let fp8_f32_scale = make_encoded(
+            "fp8.rowwise",
+            Metadata::new(),
+            vec![
+                Part {
+                    role: "weight".into(),
+                    dtype: Dtype::F8_E4M3,
+                    shape: vec![64, 64],
+                    chunk: 0,
+                    offset: 0,
+                    length: 4096,
+                },
+                Part {
+                    role: "scale".into(),
+                    dtype: Dtype::F32,
+                    shape: vec![64],
+                    chunk: 0,
+                    offset: 4096,
+                    length: 256,
+                },
+            ],
+        );
+        assert_eq!(
+            ExecLayout::validate_canonical_v2(&fp8_f32_scale).unwrap(),
+            ExecLayout::Fp8Rowwise
+        );
+
+        // Canonical nvfp4 keeps F8_E4M3 block scale + F32 scale_2 -> passes v2!
+        let nvfp4 = Tensor {
+            key: "blocks.0.attn.to_q.weight".into(),
+            dtype: Dtype::BF16,
+            shape: vec![64, 64],
+            body: Body::Encoded {
+                encoding: Encoding::nvfp4(
+                    GlobalScale::Multiply,
+                    NibbleOrder::LowFirst,
+                    ScaleLayout::RowMajor,
+                ),
+                parts: nvfp4_parts(),
+            },
+        };
+        assert_eq!(
+            ExecLayout::validate_canonical_v2(&nvfp4).unwrap(),
+            ExecLayout::Nvfp4
+        );
     }
 }
 
