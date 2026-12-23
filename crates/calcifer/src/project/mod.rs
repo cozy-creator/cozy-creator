@@ -26,6 +26,8 @@ pub(crate) mod purge;
 #[path = "retired_storage_tests.rs"]
 mod retired_storage_tests;
 #[cfg(test)]
+mod plain_tests;
+#[cfg(test)]
 mod web_seed_tests;
 pub(crate) mod host;
 mod inspect;
@@ -809,6 +811,8 @@ pub(crate) fn landed_in(dir: &FsPath) -> String {
 pub(crate) struct Holding {
     calcifer: Arc<crate::Calcifer>,
     dir: PathBuf,
+    /// The request's words name none of its boxes.
+    plain: bool,
 }
 
 impl std::fmt::Debug for Holding {
@@ -825,7 +829,12 @@ fn written_hash(written: &str) -> Option<String> {
 
 impl Holding {
     pub(crate) fn new(calcifer: Arc<crate::Calcifer>, dir: PathBuf) -> Self {
-        Self { calcifer, dir: vault::logical(&dir) }
+        Self { calcifer, dir: vault::logical(&dir), plain: false }
+    }
+
+    /// Whether the request's words are only words (`RunRequest::plain`).
+    pub(crate) fn plain(self, plain: bool) -> Self {
+        Self { plain, ..self }
     }
 
     /// The file of this project `written` names by its hash, what stays on a machine fetched now that it's named. None: it names
@@ -860,8 +869,9 @@ impl Holding {
         let _access = vault::admit_root(&self.dir).await?;
         let physical = vault::resolve_path(&self.dir)?;
         let folder = Folder::at(&physical);
-        let doc = Doc::load(&folder)?;
         let lock = folder.lock()?;
+        // With no box to name, a `<title>` in its words stays as it is.
+        let doc = if self.plain { Doc::of(&folder, &written::Written::default(), &lock)? } else { Doc::load(&folder)? };
         let stand = doc.stand(&lock);
         drop(_access);
         let mut fields = written;

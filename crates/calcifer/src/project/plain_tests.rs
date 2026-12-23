@@ -1,0 +1,123 @@
+//! What Calcifer's own LLM runs are sent in a project whose boxes are called what their words say, read from the run each records.
+use std::{future::Future, sync::Arc, time::Duration};
+
+use api::{calcifer::{MachineKind, MachineState, On, RunRequest}, canonical_prompt::{CanonicalPrompt, EnhancerMode}};
+use axum::{body::Bytes, extract::{Path, State}};
+use serde_json::{Map, Value, json};
+use sha2::{Digest as _, Sha256};
+
+use super::{Project, assets, folder::{self, File, Files, Version}, made_new, migrate_tests::build_test_api};
+use crate::{
+    api::Api,
+    enhance::EnhanceRequest,
+    store::{MachineRow, RunFilter, RunJournal as _, Trust},
+};
+
+/// A project with a text box called Slogan and a picture called Performer (answered with its file's hash), and a machine still
+/// booting: a run is recorded and waits for it.
+async fn stage(root: &std::path::Path) -> (Arc<Api>, Arc<Project>, String) {
+    let api = build_test_api(root);
+    let dir = root.join("project");
+    std::fs::create_dir(&dir).unwrap();
+    made_new(&api, &dir, "Poster", false).unwrap();
+    let project = api.projects.open(&api, &dir).unwrap();
+    for made in [
+        json!({"name": "Slogan", "exact": true, "kind": "text", "fields": {"text": "Open late"}}),
+        json!({"name": "Performer", "exact": true, "kind": "image"}),
+    ] {
+        let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+    }
+    let hash = hex::encode(Sha256::digest(b"a face"));
+    let (sha, path) = (format!("sha256:{hash}"), format!("{}/{hash}.png", folder::FILES));
+    std::fs::create_dir_all(dir.join(folder::FILES)).unwrap();
+    std::fs::write(dir.join(&path), b"a face").unwrap();
+    project.folder.update_lock(|lock| {
+        lock.files.insert(sha.clone(), File { sha256: sha.clone(), path, here: true, ..Default::default() });
+        lock.asset_mut("Performer", "image").versions.push(Version { number: 1, files: Files::from([("image".into(), sha.clone())]), ..Default::default() });
+    }).unwrap();
+    api.calcifer.maintenance_store().put_machine(&MachineRow {
+        name: "rental".into(), kind: MachineKind::Rental, trust: Trust::Own, hub: String::new(), rental_id: None, endpoint: None,
+        key: root.join("pod.key"), state: MachineState::Booting, served: true, reason: None, tier: None,
+    }).unwrap();
+    (api, project, sha)
+}
+
+/// The payload of the run `asked` records.
+async fn sent(api: &Arc<Api>, project: &Project, asked: impl Future<Output = String> + Send + 'static) -> Value {
+    let mut asking = tokio::spawn(asked);
+    let recorded = async {
+        loop {
+            let store = api.projects.store(api, &project.id).await.unwrap();
+            let (rows, ..) = store.runs(&RunFilter { limit: 1, ..Default::default() }).unwrap();
+            if let Some(row) = rows.into_iter().next() {
+                return row;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let row = tokio::select! {
+        row = recorded => row,
+        ended = &mut asking => panic!("no run was recorded: {}", ended.unwrap()),
+        () = tokio::time::sleep(Duration::from_secs(60)) => panic!("no run was recorded"),
+    };
+    asking.abort();
+    assert!(row.target.contains("qwen4/ask"), "{}", row.target);
+    serde_json::from_str(row.spec.payload.as_ref().unwrap().get()).unwrap()
+}
+
+/// Runs `test` on Calcifer's own stack size, which submitting a run needs in a debug build (`serve::runtime`, cl-1069).
+fn deep(test: impl Future<Output = ()> + Send + 'static) {
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_stack_size(32 << 20).enable_all().build().unwrap();
+    runtime.block_on(async { tokio::spawn(test).await.unwrap() });
+}
+
+/// STR-9: a compiled prompt's `<Performer>` is the label of the picture sent with it, whatever the project calls its boxes.
+#[test]
+fn a_compiled_prompt_keeps_its_labels_beside_boxes_of_the_same_name() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, sha) = stage(root.path()).await;
+        let canonical: CanonicalPrompt = serde_json::from_value(json!({
+            "prompt": "A turn by <Performer>, under <Slogan>.",
+            "media": [{"slot": 1, "role": "reference", "kind": "image", "label": "<Performer>", "asset": sha}],
+        })).unwrap();
+        let compiled = serde_json::to_string_pretty(&canonical).unwrap();
+        let (asking, id) = (api.clone(), project.id.clone());
+        let payload = sent(&api, &project, async move {
+            let builtin = api::builtins::find("minimax-h3").unwrap();
+            let interface = builtin.interface();
+            let callable = interface.callables.iter().find(|callable| callable.name == "edit").unwrap();
+            let request = EnhanceRequest {
+                package: builtin.package, entrypoint: "edit", model_target: "minimax-h3/edit", callable, interface: Some(&interface),
+                made: &Map::new(), canonical: &canonical, mode: EnhancerMode::Qwen4, project_id: Some(&id),
+                on: vec![On::Machine("rental".into())], hub: String::new(), agreed: None, speculative: false, force: false, hard_fail: true, cancel: None,
+            };
+            format!("{:?}", asking.enhancer.enhance_canonical(&asking, request).await)
+        }).await;
+        assert_eq!(payload["prompt"], json!(compiled));
+        assert_eq!(payload["images"], json!([sha]));
+    });
+}
+
+/// `cozy route` sends the user's own words, so the router reads what a text box they mention says.
+#[test]
+fn cozy_route_still_reads_the_text_boxes_its_prompt_mentions() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        let body = json!({"prompt": "a poster that says <Slogan>", "project": project.id}).to_string();
+        let asked = crate::prompts_route::route(State(api.clone()), Ok(Bytes::from(body)));
+        let payload = sent(&api, &project, async move { asked.await.map_or_else(|refusal| format!("{:?}", refusal.0), |_| "it answered".into()) }).await;
+        let prompt = payload["prompt"].as_str().unwrap();
+        assert!(prompt.contains("a poster that says Open late"), "{prompt}");
+        assert!(!prompt.contains("<Slogan>"), "{prompt}");
+    });
+}
+
+/// Only Calcifer says a request's words are plain: a client that sends it says nothing.
+#[test]
+fn no_client_can_send_plain_words() {
+    let asked: RunRequest = serde_json::from_value(json!({"target": "qwen4/ask", "plain": true})).unwrap();
+    assert!(!asked.plain);
+    assert_eq!(serde_json::to_value(RunRequest { plain: true, ..asked }).unwrap(), json!({"target": "qwen4/ask"}));
+}

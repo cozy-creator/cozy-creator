@@ -368,6 +368,7 @@ impl EnhancerService {
                 let chat_req = ChatRequest {
                     system: guide,
                     user: user_json,
+                    plain: true,
                     images,
                     max_edge: Some(ENHANCE_IMAGE_MAX_EDGE),
                     max_tokens: 1024,
@@ -463,6 +464,7 @@ impl EnhancerService {
                 let chat_req = ChatRequest {
                     system,
                     user,
+                    plain: true,
                     images,
                     max_edge: Some(ENHANCE_IMAGE_MAX_EDGE),
                     max_tokens: if has_images {

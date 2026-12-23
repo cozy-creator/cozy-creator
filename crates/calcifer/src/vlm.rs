@@ -85,6 +85,9 @@ impl VlmImage {
 pub(crate) struct ChatRequest {
     pub(crate) system: String,
     pub(crate) user: String,
+    /// Its words are finished: a `<title>` in them names no box of the project (`RunRequest::plain`). Only the router's are still
+    /// the user's own.
+    pub(crate) plain: bool,
     pub(crate) images: Vec<VlmImage>,
     /// Optional longest-edge cap (pixels) passed as `max_edge` to vision-capable VLM targets
     /// (`qwen4/ask`, `qwen3.5/ask`) to avoid blowing up vision token counts on multi-megapixel inputs.
@@ -111,6 +114,7 @@ impl fmt::Debug for ChatRequest {
         f.debug_struct("ChatRequest")
             .field("system_len", &self.system.len())
             .field("user_len", &self.user.len())
+            .field("plain", &self.plain)
             .field("images", &self.images.len())
             .field("max_edge", &self.max_edge)
             .field("max_tokens", &self.max_tokens)
@@ -845,6 +849,7 @@ async fn ask_calcifer_run(
         project: project_id.map(str::to_owned),
         agreed: if req.allow_rent { agreed.cloned() } else { None },
         no_enhance: true,
+        plain: req.plain,
         ..Default::default()
     };
 
@@ -1405,6 +1410,7 @@ mod tests {
         let mut req = ChatRequest {
             system: "guide".into(),
             user: "enhance this".into(),
+            plain: true,
             images: Vec::new(),
             max_edge: Some(1024),
             max_tokens: 1024,

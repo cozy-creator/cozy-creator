@@ -1683,6 +1683,7 @@ pub(crate) async fn route_with_backend(
     let chat_req = ChatRequest {
         system,
         user,
+        plain: false,
         images: input.images.clone(),
         max_edge: None,
         max_tokens: ROUTER_MAX_TOKENS,
@@ -1862,6 +1863,7 @@ pub(crate) async fn route_with_api_options(
     let chat_req = ChatRequest {
         system: prepared.system,
         user: prepared.user,
+        plain: false,
         images: prepared.input.images.clone(),
         max_edge: None,
         max_tokens: ROUTER_MAX_TOKENS,

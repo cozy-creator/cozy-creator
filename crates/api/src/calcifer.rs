@@ -246,6 +246,9 @@ pub struct RunRequest {
     /// Strict live StepVerifier qualification mode (`--verify-plan`, fails on any plan drift).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub verify_plan: bool,
+    /// Calcifer's own to say: its words are plain, and a `<title>` in them names no box of its project.
+    #[serde(skip)]
+    pub plain: bool,
 }
 
 impl RunRequest {
