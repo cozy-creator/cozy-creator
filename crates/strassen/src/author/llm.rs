@@ -37,6 +37,7 @@ use crate::author::facade::{
 };
 use crate::exec::ExecError;
 use crate::author::host_tensor::HostTensor;
+use crate::author::json_schema::{JsonSchema, Refused};
 use crate::author::media::{Artifact, Audio, Bounded, Image, Video};
 use crate::author::needs::SlotConfig;
 use crate::author::net::{AuthorError, AuthorResult, Value};
@@ -3794,15 +3795,7 @@ fn validate_grammar_request(grammar: Option<&Grammar>, vocab_size: usize) -> Aut
             }
             Ok(())
         }
-        Grammar::JsonSchema(schema_str) => {
-            let schema: serde_json::Value =
-                serde_json::from_str(schema_str).map_err(|e| AuthorError::InvalidOp {
-                    op: "Grammar::JsonSchema".into(),
-                    detail: format!("invalid JSON schema: {e}"),
-                })?;
-            validate_json_schema_supported(&schema, "$")?;
-            Ok(())
-        }
+        Grammar::JsonSchema(schema) => read_json_schema(schema).map(drop),
         Grammar::Regex(_) => Err(AuthorError::Unsupported {
             op: "Request::generate(Grammar::Regex)".into(),
             detail: "Grammar::Regex constrained decoding is not implemented in Strassen LLM; refusing before generation".into(),
@@ -3814,12 +3807,13 @@ fn validate_grammar_request(grammar: Option<&Grammar>, vocab_size: usize) -> Aut
     }
 }
 
+/// `most`: how many of the likeliest legal tokens the caller may choose from; 0 is all.
 fn apply_grammar_mask(
     logits: &mut [f32],
     grammar: Option<&Grammar>,
     tok: &Tokenizer,
-    generated_so_far: &str,
-    in_thinking: bool,
+    stream: &StreamAccumulator,
+    most: usize,
 ) -> AuthorResult<()> {
     let Some(g) = grammar else {
         return Ok(());
@@ -3853,92 +3847,16 @@ fn apply_grammar_mask(
             }
             Ok(())
         }
-        Grammar::JsonSchema(schema_str) => {
-            if !in_thinking {
-                let trimmed_so_far = generated_so_far.trim();
-                if trimmed_so_far.is_empty() {
-                    // Restrict the first visible non-whitespace token to valid JSON openers
-                    // matching the schema's declared root `"type"` (when present).
-                    let schema_val = serde_json::from_str::<serde_json::Value>(schema_str).ok();
-                    let allowed_opener = |b: u8| -> bool {
-                        let Some(ty) = schema_val.as_ref().and_then(|s| s.get("type")) else {
-                            return matches!(
-                                b,
-                                b'{' | b'[' | b'"' | b't' | b'f' | b'n' | b'-' | b'0'..=b'9'
-                            );
-                        };
-                        let matches_ty = |t: &str| match t {
-                            "object" => b == b'{',
-                            "array" => b == b'[',
-                            "string" => b == b'"',
-                            "boolean" => b == b't' || b == b'f',
-                            "null" => b == b'n',
-                            "integer" | "number" => b == b'-' || b.is_ascii_digit(),
-                            _ => false,
-                        };
-                        match ty {
-                            serde_json::Value::String(s) => matches_ty(s),
-                            serde_json::Value::Array(arr) => {
-                                arr.iter().filter_map(serde_json::Value::as_str).any(matches_ty)
-                            }
-                            _ => true,
-                        }
-                    };
-                    let mut any_allowed = false;
-                    let mut mask = vec![false; logits.len()];
-                    for (id, slot) in mask.iter_mut().enumerate() {
-                        if let Some(bytes) = tok.decode_token_bytes(id as u32)
-                            && let Ok(piece) = std::str::from_utf8(&bytes)
-                        {
-                            let trimmed = piece.trim_start();
-                            if trimmed.is_empty()
-                                || trimmed.as_bytes().first().copied().is_some_and(allowed_opener)
-                            {
-                                *slot = true;
-                                any_allowed = true;
-                            }
-                        }
-                    }
-                    if any_allowed {
-                        for (i, slot) in logits.iter_mut().enumerate() {
-                            if !mask[i] {
-                                *slot = f32::NEG_INFINITY;
-                            }
-                        }
-                    }
-                } else if matches!(trimmed_so_far.as_bytes().first(), Some(b'{' | b'[' | b'"'))
-                    && serde_json::from_str::<serde_json::Value>(trimmed_so_far).is_ok()
-                {
-                    // Root JSON container/string is already syntactically complete: allow ONLY
-                    // EOS/control stop tokens or trailing whitespace so the model stops cleanly
-                    // without emitting trailing prose after `}` / `]` / `"`.
-                    let mut any_allowed = false;
-                    let mut mask = vec![false; logits.len()];
-                    if let Some((_, id)) = tok.special_tokens().eos
-                        && let Some(slot) = mask.get_mut(id as usize)
-                    {
-                        *slot = true;
-                        any_allowed = true;
-                    }
-                    for stop_tok in ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "</s>"] {
-                        if let Some(id) = tok.token_to_id(stop_tok)
-                            && let Some(slot) = mask.get_mut(id as usize)
-                        {
-                            *slot = true;
-                            any_allowed = true;
-                        }
-                    }
-                    if any_allowed {
-                        for (i, slot) in logits.iter_mut().enumerate() {
-                            if !mask[i] {
-                                *slot = f32::NEG_INFINITY;
-                            }
-                        }
-                    }
+        // A thought is free, but the answer comes after it.
+        Grammar::JsonSchema(_) if stream.in_thinking => {
+            for id in end_token_ids(tok) {
+                if let Some(logit) = logits.get_mut(id as usize) {
+                    *logit = f32::NEG_INFINITY;
                 }
             }
             Ok(())
         }
+        Grammar::JsonSchema(schema) => keep_to_schema(logits, &read_json_schema(schema)?, tok, stream, most),
         Grammar::Regex(_) => Err(AuthorError::Unsupported {
             op: "Grammar::Regex".into(),
             detail: "Grammar::Regex constrained decoding is not implemented in Strassen LLM".into(),
@@ -3950,312 +3868,75 @@ fn apply_grammar_mask(
     }
 }
 
-/// Validate upfront BEFORE prefill that a JSON schema uses ONLY the exact constraint subset
-/// enforced consistently by `validate_json_schema_value` (Codex review #3). Any unsupported
-/// keyword (`$ref`, `$defs`, `oneOf`, `anyOf`, `allOf`, `not`, `pattern`, `format`, `multipleOf`,
-/// `uniqueItems`, etc.) is refused loudly with `AuthorError::Unsupported` before any GPU work.
-fn validate_json_schema_supported(schema: &serde_json::Value, path: &str) -> AuthorResult<()> {
-    let obj = schema.as_object().ok_or_else(|| AuthorError::InvalidOp {
-        op: "Grammar::JsonSchema".into(),
-        detail: format!("JSON schema at '{path}' must be an object"),
-    })?;
-    const SUPPORTED_KEYS: &[&str] = &[
-        "type",
-        "enum",
-        "const",
-        "properties",
-        "required",
-        "additionalProperties",
-        "minProperties",
-        "maxProperties",
-        "items",
-        "minItems",
-        "maxItems",
-        "minimum",
-        "maximum",
-        "exclusiveMinimum",
-        "exclusiveMaximum",
-        "minLength",
-        "maxLength",
-        // Inert documentation/annotation metadata keys:
-        "$schema",
-        "$id",
-        "title",
-        "description",
-        "default",
-        "examples",
-    ];
-    for (k, v) in obj {
-        if !SUPPORTED_KEYS.contains(&k.as_str()) {
-            return Err(AuthorError::Unsupported {
-                op: "Grammar::JsonSchema".into(),
-                detail: format!(
-                    "unsupported JSON schema keyword '{k}' at '{path}'; refusing before generation"
-                ),
-            });
-        }
-        match k.as_str() {
-            "type" => {
-                let valid_ty = |s: &str| {
-                    matches!(
-                        s,
-                        "object" | "array" | "string" | "number" | "integer" | "boolean" | "null"
-                    )
-                };
-                let ok = match v {
-                    serde_json::Value::String(s) => valid_ty(s),
-                    serde_json::Value::Array(arr) if !arr.is_empty() => {
-                        arr.iter().all(|x| x.as_str().is_some_and(valid_ty))
-                    }
-                    _ => false,
-                };
-                if !ok {
-                    return Err(AuthorError::InvalidOp {
-                        op: "Grammar::JsonSchema".into(),
-                        detail: format!("invalid 'type' constraint at '{path}'"),
-                    });
-                }
-            }
-            "properties" => {
-                let props = v.as_object().ok_or_else(|| AuthorError::InvalidOp {
-                    op: "Grammar::JsonSchema".into(),
-                    detail: format!("'properties' at '{path}' must be an object"),
-                })?;
-                for (pk, pv) in props {
-                    validate_json_schema_supported(pv, &format!("{path}.properties.{pk}"))?;
-                }
-            }
-            "additionalProperties" => {
-                if !v.is_boolean() {
-                    validate_json_schema_supported(v, &format!("{path}.additionalProperties"))?;
-                }
-            }
-            "items" => {
-                validate_json_schema_supported(v, &format!("{path}.items"))?;
-            }
-            "required" => {
-                let req = v.as_array().ok_or_else(|| AuthorError::InvalidOp {
-                    op: "Grammar::JsonSchema".into(),
-                    detail: format!("'required' at '{path}' must be an array of strings"),
-                })?;
-                if !req.iter().all(serde_json::Value::is_string) {
-                    return Err(AuthorError::InvalidOp {
-                        op: "Grammar::JsonSchema".into(),
-                        detail: format!("'required' at '{path}' entries must be strings"),
-                    });
-                }
-            }
-            "enum" => {
-                if v.as_array().is_none_or(Vec::is_empty) {
-                    return Err(AuthorError::InvalidOp {
-                        op: "Grammar::JsonSchema".into(),
-                        detail: format!("'enum' at '{path}' must be a non-empty array"),
-                    });
-                }
-            }
-            "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" => {
-                if v.as_f64().is_none_or(|f| !f.is_finite()) {
-                    return Err(AuthorError::InvalidOp {
-                        op: "Grammar::JsonSchema".into(),
-                        detail: format!("'{k}' at '{path}' must be a finite number"),
-                    });
-                }
-            }
-            "minItems" | "maxItems" | "minLength" | "maxLength" | "minProperties"
-            | "maxProperties" => {
-                if v.as_u64().is_none() {
-                    return Err(AuthorError::InvalidOp {
-                        op: "Grammar::JsonSchema".into(),
-                        detail: format!("'{k}' at '{path}' must be a non-negative integer"),
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(())
+fn read_json_schema(schema: &str) -> AuthorResult<JsonSchema> {
+    let op = || "Grammar::JsonSchema".to_owned();
+    JsonSchema::parse(schema).map_err(|refused| match refused {
+        Refused::Unsupported(detail) => AuthorError::Unsupported { op: op(), detail },
+        Refused::Invalid(detail) => AuthorError::InvalidOp { op: op(), detail },
+    })
 }
 
-fn json_value_matches_type(value: &serde_json::Value, expected_type: &str) -> bool {
-    match expected_type {
-        "object" => value.is_object(),
-        "array" => value.is_array(),
-        "string" => value.is_string(),
-        "number" => value.is_number(),
-        "integer" => value.is_i64() || value.is_u64(),
-        "boolean" => value.is_boolean(),
-        "null" => value.is_null(),
-        _ => false,
+/// The tokens that end an answer.
+fn end_token_ids(tok: &Tokenizer) -> Vec<u32> {
+    let named = ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "</s>"];
+    let mut ids: Vec<u32> = tok.special_tokens().eos.iter().map(|(_, id)| *id).collect();
+    for id in named.into_iter().filter_map(|name| tok.token_to_id(name)) {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
     }
+    ids
 }
 
-fn validate_json_schema_value(
-    value: &serde_json::Value,
-    schema: &serde_json::Value,
-    path: &str,
+/// Leaves the `most` likeliest tokens (0: all) after which an answer that fits is still possible.
+fn keep_to_schema(
+    logits: &mut [f32],
+    schema: &JsonSchema,
+    tok: &Tokenizer,
+    stream: &StreamAccumulator,
+    most: usize,
 ) -> AuthorResult<()> {
-    let Some(obj) = schema.as_object() else {
-        return Ok(());
+    /// Past these, a token matters only if none of them is legal.
+    const LIKELY: usize = 1024;
+    let refuse = |detail: &str| AuthorError::InvalidOp {
+        op: "Grammar::JsonSchema".into(),
+        detail: detail.into(),
     };
-    if let Some(ty_val) = obj.get("type") {
-        let ok = match ty_val {
-            serde_json::Value::String(expected) => json_value_matches_type(value, expected),
-            serde_json::Value::Array(arr) => arr
-                .iter()
-                .filter_map(serde_json::Value::as_str)
-                .any(|expected| json_value_matches_type(value, expected)),
-            _ => false,
-        };
-        if !ok {
-            return Err(AuthorError::InvalidOp {
-                op: "Grammar::JsonSchema".into(),
-                detail: format!("JSON value at '{path}' does not match schema type {ty_val}"),
-            });
+    let written = stream.written();
+    let read = schema.begin().with(&written).ok_or_else(|| refuse("the answer no longer fits its schema"))?;
+    let ends = end_token_ids(tok);
+    // Qwen3's template leaves it to the model to begin its thought.
+    let thinks = tok.token_to_id("<think>").filter(|_| stream.allow_thinking_open && written.is_empty());
+    let legal = |id: &u32| {
+        if thinks == Some(*id) {
+            return true;
         }
+        if ends.contains(id) {
+            return read.complete();
+        }
+        !tok.is_special_token(*id)
+            && tok.decode_token_bytes(*id).is_some_and(|b| !b.is_empty() && read.with(&b).is_some())
+    };
+    let mut ids: Vec<u32> = (0..logits.len() as u32).filter(|&id| logits[id as usize].is_finite()).collect();
+    let falling = |a: &u32, b: &u32| logits[*b as usize].total_cmp(&logits[*a as usize]).then(a.cmp(b));
+    let likely = ids.len().min(LIKELY);
+    if likely < ids.len() {
+        ids.select_nth_unstable_by(likely, falling);
     }
-    if let Some(const_val) = obj.get("const")
-        && value != const_val
-    {
-        return Err(AuthorError::InvalidOp {
-            op: "Grammar::JsonSchema".into(),
-            detail: format!("JSON value at '{path}' does not equal schema const"),
-        });
+    let (likely, rest) = ids.split_at_mut(likely);
+    likely.sort_unstable_by(falling);
+    let most = if most == 0 { usize::MAX } else { most };
+    let mut kept: Vec<u32> = likely.iter().copied().filter(legal).take(most).collect();
+    if kept.is_empty() {
+        kept.extend(rest.iter().copied().filter(legal));
     }
-    if let Some(enum_vals) = obj.get("enum").and_then(serde_json::Value::as_array)
-        && !enum_vals.iter().any(|e| e == value)
-    {
-        return Err(AuthorError::InvalidOp {
-            op: "Grammar::JsonSchema".into(),
-            detail: format!("JSON value at '{path}' not in schema enum"),
-        });
+    if kept.is_empty() {
+        return Err(refuse("no token of this vocabulary goes on with an answer that fits the schema"));
     }
-    if let Some(s) = value.as_str() {
-        let char_len = s.chars().count() as u64;
-        if let Some(min_l) = obj.get("minLength").and_then(serde_json::Value::as_u64)
-            && char_len < min_l
-        {
-            return Err(AuthorError::InvalidOp {
-                op: "Grammar::JsonSchema".into(),
-                detail: format!("JSON string at '{path}' length {char_len} < minLength {min_l}"),
-            });
-        }
-        if let Some(max_l) = obj.get("maxLength").and_then(serde_json::Value::as_u64)
-            && char_len > max_l
-        {
-            return Err(AuthorError::InvalidOp {
-                op: "Grammar::JsonSchema".into(),
-                detail: format!("JSON string at '{path}' length {char_len} > maxLength {max_l}"),
-            });
-        }
-    }
-    if let Some(num) = value.as_f64() {
-        if let Some(min_v) = obj.get("minimum").and_then(serde_json::Value::as_f64)
-            && num < min_v
-        {
-            return Err(AuthorError::InvalidOp {
-                op: "Grammar::JsonSchema".into(),
-                detail: format!("JSON number at '{path}' ({num}) < minimum {min_v}"),
-            });
-        }
-        if let Some(max_v) = obj.get("maximum").and_then(serde_json::Value::as_f64)
-            && num > max_v
-        {
-            return Err(AuthorError::InvalidOp {
-                op: "Grammar::JsonSchema".into(),
-                detail: format!("JSON number at '{path}' ({num}) > maximum {max_v}"),
-            });
-        }
-        if let Some(emin) = obj
-            .get("exclusiveMinimum")
-            .and_then(serde_json::Value::as_f64)
-            && num <= emin
-        {
-            return Err(AuthorError::InvalidOp {
-                op: "Grammar::JsonSchema".into(),
-                detail: format!("JSON number at '{path}' ({num}) <= exclusiveMinimum {emin}"),
-            });
-        }
-        if let Some(emax) = obj
-            .get("exclusiveMaximum")
-            .and_then(serde_json::Value::as_f64)
-            && num >= emax
-        {
-            return Err(AuthorError::InvalidOp {
-                op: "Grammar::JsonSchema".into(),
-                detail: format!("JSON number at '{path}' ({num}) >= exclusiveMaximum {emax}"),
-            });
-        }
-    }
-    if let Some(arr) = value.as_array() {
-        let len = arr.len() as u64;
-        if let Some(min_i) = obj.get("minItems").and_then(serde_json::Value::as_u64)
-            && len < min_i
-        {
-            return Err(AuthorError::InvalidOp {
-                op: "Grammar::JsonSchema".into(),
-                detail: format!("JSON array at '{path}' length {len} < minItems {min_i}"),
-            });
-        }
-        if let Some(max_i) = obj.get("maxItems").and_then(serde_json::Value::as_u64)
-            && len > max_i
-        {
-            return Err(AuthorError::InvalidOp {
-                op: "Grammar::JsonSchema".into(),
-                detail: format!("JSON array at '{path}' length {len} > maxItems {max_i}"),
-            });
-        }
-        if let Some(item_schema) = obj.get("items") {
-            for (idx, elem) in arr.iter().enumerate() {
-                validate_json_schema_value(elem, item_schema, &format!("{path}[{idx}]"))?;
-            }
-        }
-    }
-    if let Some(val_obj) = value.as_object() {
-        let len = val_obj.len() as u64;
-        if let Some(min_p) = obj.get("minProperties").and_then(serde_json::Value::as_u64)
-            && len < min_p
-        {
-            return Err(AuthorError::InvalidOp {
-                op: "Grammar::JsonSchema".into(),
-                detail: format!("JSON object at '{path}' has {len} keys < minProperties {min_p}"),
-            });
-        }
-        if let Some(max_p) = obj.get("maxProperties").and_then(serde_json::Value::as_u64)
-            && len > max_p
-        {
-            return Err(AuthorError::InvalidOp {
-                op: "Grammar::JsonSchema".into(),
-                detail: format!("JSON object at '{path}' has {len} keys > maxProperties {max_p}"),
-            });
-        }
-        if let Some(req) = obj.get("required").and_then(serde_json::Value::as_array) {
-            for r in req {
-                if let Some(k) = r.as_str()
-                    && !val_obj.contains_key(k)
-                {
-                    return Err(AuthorError::InvalidOp {
-                        op: "Grammar::JsonSchema".into(),
-                        detail: format!("JSON object at '{path}' missing required property '{k}'"),
-                    });
-                }
-            }
-        }
-        let props = obj.get("properties").and_then(serde_json::Value::as_object);
-        let addl = obj.get("additionalProperties");
-        for (k, v) in val_obj {
-            if let Some(sub) = props.and_then(|p| p.get(k)) {
-                validate_json_schema_value(v, sub, &format!("{path}.{k}"))?;
-            } else if let Some(addl_v) = addl {
-                if addl_v.as_bool() == Some(false) {
-                    return Err(AuthorError::InvalidOp {
-                        op: "Grammar::JsonSchema".into(),
-                        detail: format!("JSON object at '{path}' has disallowed property '{k}'"),
-                    });
-                } else if addl_v.is_object() {
-                    validate_json_schema_value(v, addl_v, &format!("{path}.{k}"))?;
-                }
-            }
-        }
+    let kept: Vec<(u32, f32)> = kept.into_iter().map(|id| (id, logits[id as usize])).collect();
+    logits.fill(f32::NEG_INFINITY);
+    for (id, logit) in kept {
+        logits[id as usize] = logit;
     }
     Ok(())
 }
@@ -4265,18 +3946,15 @@ fn validate_final_grammar(grammar: Option<&Grammar>, visible_text: &str) -> Auth
         return Ok(());
     };
     match g {
-        Grammar::JsonSchema(schema_str) => {
-            let schema: serde_json::Value =
-                serde_json::from_str(schema_str).map_err(|e| AuthorError::InvalidOp {
-                    op: "Grammar::JsonSchema".into(),
-                    detail: format!("invalid JSON schema: {e}"),
-                })?;
-            let parsed: serde_json::Value =
-                serde_json::from_str(visible_text.trim()).map_err(|e| AuthorError::InvalidOp {
-                    op: "Grammar::JsonSchema".into(),
-                    detail: format!("generated output is not valid complete JSON: {e}"),
-                })?;
-            validate_json_schema_value(&parsed, &schema, "$")
+        Grammar::JsonSchema(schema) => {
+            let schema = read_json_schema(schema)?;
+            let read = schema.begin().with(visible_text.trim().as_bytes());
+            let detail = match read {
+                Some(read) if read.complete() => return Ok(()),
+                Some(_) => "generated output is not valid complete JSON: it ended partway; more `max_tokens` may finish it",
+                None => "the answer doesn't fit its schema",
+            };
+            Err(AuthorError::InvalidOp { op: "Grammar::JsonSchema".into(), detail: detail.into() })
         }
         Grammar::Tokens(_) => Ok(()),
         Grammar::Regex(_) => Err(AuthorError::Unsupported {
@@ -4497,8 +4175,7 @@ fn build_filtered_sample_probs(
     prompt_len: usize,
     opts: &GenerateOptions,
     tok: &Tokenizer,
-    generated_so_far: &str,
-    in_thinking: bool,
+    stream: &StreamAccumulator,
     temperature: f32,
     top_k: u32,
     top_p: f32,
@@ -4506,7 +4183,7 @@ fn build_filtered_sample_probs(
 ) -> AuthorResult<Vec<(usize, f64)>> {
     validate_unmasked_logits(logits)?;
     apply_penalties(logits, history, prompt_len, &opts.penalties);
-    apply_grammar_mask(logits, opts.grammar.as_ref(), tok, generated_so_far, in_thinking)?;
+    apply_grammar_mask(logits, opts.grammar.as_ref(), tok, stream, top_k as usize)?;
     host.apply_logit_filter(logits)?;
 
     refuse_nan_and_inf(logits, "masked")?;
@@ -4578,8 +4255,7 @@ fn select_next_token(
     prompt_len: usize,
     opts: &GenerateOptions,
     tok: &Tokenizer,
-    generated_so_far: &str,
-    in_thinking: bool,
+    stream: &StreamAccumulator,
     rng_branch: u64,
     ordinal: u64,
 ) -> AuthorResult<u32> {
@@ -4591,8 +4267,7 @@ fn select_next_token(
             prompt_len,
             opts,
             tok,
-            generated_so_far,
-            in_thinking,
+            stream,
             temperature,
             top_k,
             top_p,
@@ -4613,7 +4288,7 @@ fn select_next_token(
     validate_unmasked_logits(logits)?;
     // Apply penalties BEFORE BOTH Greedy and Sample (Codex review / f0fb08ccc).
     apply_penalties(logits, history, prompt_len, &opts.penalties);
-    apply_grammar_mask(logits, opts.grammar.as_ref(), tok, generated_so_far, in_thinking)?;
+    apply_grammar_mask(logits, opts.grammar.as_ref(), tok, stream, 1)?;
     host.apply_logit_filter(logits)?;
 
     let mut best_id: Option<usize> = None;
@@ -4708,6 +4383,11 @@ impl StreamAccumulator {
             visible_text: String::new(),
             next_seq: 0,
         }
+    }
+
+    /// The answer's bytes so far, those held back included.
+    fn written(&self) -> Vec<u8> {
+        [self.visible_text.as_bytes(), self.holdback.as_bytes(), &self.utf8_pending].concat()
     }
 
     fn drain_new_events(&mut self, dst: &mut VecDeque<TextDelta>) {
@@ -9909,17 +9589,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     let model_ptr = model.semantic_id();
                     let (weights_revision, adapter_digest) = host.weights_revision();
 
-                    let mut eos_ids: Vec<u32> = Vec::new();
-                    if let Some((_, id)) = tok.special_tokens().eos {
-                        eos_ids.push(id);
-                    }
-                    for special_end in ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "</s>"] {
-                        if let Some(id) = tok.token_to_id(special_end)
-                            && !eos_ids.contains(&id)
-                        {
-                            eos_ids.push(id);
-                        }
-                    }
+                    let eos_ids = end_token_ids(&tok);
 
                     // Owner decision (2026-12-22): `DraftPolicy::Auto` enables adaptive MTP
                     // speculation (`AutoDraftController`) when ALL safety gates pass:
@@ -10672,8 +10342,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                 st.prompt_count as usize,
                                 &self.opts,
                                 &st.tok,
-                                &st.stream_acc.visible_text,
-                                st.stream_acc.in_thinking,
+                                &st.stream_acc,
                                 self.session.rng_branch,
                                 u64::from(*step_idx),
                             )?
@@ -10760,8 +10429,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                 st.prompt_count as usize,
                                 &self.opts,
                                 &st.tok,
-                                &st.stream_acc.visible_text,
-                                st.stream_acc.in_thinking,
+                                &st.stream_acc,
                                 self.session.rng_branch,
                                 0,
                             )?;
@@ -10918,8 +10586,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                                 st.prompt_count as usize,
                                                 &self.opts,
                                                 &st.tok,
-                                                &st.stream_acc.visible_text,
-                                                st.stream_acc.in_thinking,
+                                                &st.stream_acc,
                                                 temperature,
                                                 top_k,
                                                 top_p,
@@ -10945,8 +10612,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                                 st.prompt_count as usize,
                                                 &self.opts,
                                                 &st.tok,
-                                                &st.stream_acc.visible_text,
-                                                st.stream_acc.in_thinking,
+                                                &st.stream_acc,
                                                 self.session.rng_branch,
                                                 (st.generated_tokens.len() + j) as u64,
                                             )?
@@ -11134,8 +10800,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                         st.prompt_count as usize,
                                         &self.opts,
                                         &st.tok,
-                                        &probe_stream.visible_text,
-                                        probe_stream.in_thinking,
+                                        &probe_stream,
                                         temperature,
                                         top_k,
                                         top_p,
@@ -11174,8 +10839,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                         st.prompt_count as usize,
                                         &self.opts,
                                         &st.tok,
-                                        &probe_stream.visible_text,
-                                        probe_stream.in_thinking,
+                                        &probe_stream,
                                         self.session.rng_branch,
                                         (st.generated_tokens.len() + tentative_accepted.len()) as u64,
                                     )?;
@@ -11245,8 +10909,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                         st.prompt_count as usize,
                                         &self.opts,
                                         &st.tok,
-                                        &probe_stream.visible_text,
-                                        probe_stream.in_thinking,
+                                        &probe_stream,
                                         self.session.rng_branch,
                                         (st.generated_tokens.len() + tentative_accepted.len()) as u64,
                                     )?

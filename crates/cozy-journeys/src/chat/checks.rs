@@ -1,23 +1,24 @@
-//! The eleven checks. Each finds its own faults; what needs llama.cpp to judge is kept with its turn, and scored after.
+//! The twelve checks. Each finds its own faults; what needs llama.cpp to judge is kept with its turn, and scored after.
 use std::{collections::BTreeSet, rc::Rc, time::Instant};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::{
     content::{Expected, Message, Talk, opening, passage, questions, short_chunks, talk},
     drive::{How, Reply, Responses, Sse, Target},
     judge::{Script, flags, holds, slips, starts},
     report::{Answer, Check, Other, Turn},
+    schemas::{breaks, cases, object},
 };
 use crate::harness::{GpuLimitGuard, JourneyError, ScratchProject};
 
 type Done = Result<(), JourneyError>;
 
-pub(super) const ALL: std::ops::RangeInclusive<u8> = 1..=11;
+pub(super) const ALL: std::ops::RangeInclusive<u8> = 1..=12;
 /// What must pass before a change to the LLM path merges.
 pub(super) const SHORT: std::ops::RangeInclusive<u8> = 1..=3;
 
-const TITLES: [&str; 11] = [
+const TITLES: [&str; 12] = [
     "Ordinary questions",
     "Short last chunks",
     "One long conversation",
@@ -29,6 +30,7 @@ const TITLES: [&str; 11] = [
     "Two chats and an image render",
     "16, 12 and 8 GiB",
     "MTP on",
+    "Answers under a JSON schema",
 ];
 
 /// The turns whose cost is compared, and which llama.cpp scores.
@@ -283,7 +285,8 @@ impl Suite {
             8 => self.history(&mut check, "").await,
             9 => self.two_chats(&mut check),
             10 => self.small_memory(&mut check).await,
-            _ => self.mtp(&mut check),
+            11 => self.mtp(&mut check),
+            _ => self.schemas(&mut check),
         };
         if let Err(error) = done {
             check.fail(error.to_string());
@@ -1267,6 +1270,92 @@ impl Suite {
             check.require(drafted[0] > 0, "no answer of check 1 was drafted");
             check.require(drafted[1] > 0, "no answer in the conversation was drafted");
         }
+        Ok(())
+    }
+
+    /// 12. Answers under a schema fit it and aren't drafted, on their own and halfway through a conversation, which then
+    /// goes on in words, drafted again if such answers were before.
+    fn schemas(&mut self, check: &mut Check) -> Done {
+        let project = self.target.project("schemas")?;
+        let form = |messages: &[Message], id: &str, wants: &[&str], schema: &Value, seed: u64| {
+            let how = How {
+                max_tokens: 2048,
+                seed: Some(seed),
+                schema: Some(schema),
+                ..How::default()
+            };
+            let reply = self.ask(&project, messages, how);
+            let asked = &messages[messages.len() - 1].text;
+            let mut answer = judged(id, asked, reply, &wanting(wants), asked);
+            if answer.reply.failure.is_none() {
+                answer
+                    .flags
+                    .extend(match serde_json::from_str(&answer.reply.text) {
+                        Ok(value) => breaks(&value, schema, schema, "$"),
+                        Err(error) => vec![format!("it isn't JSON: {error}")],
+                    });
+            }
+            if answer.reply.drafted_tokens > 0 {
+                answer.flags.push(format!(
+                    "{} tokens were drafted under a schema",
+                    answer.reply.drafted_tokens
+                ));
+            }
+            answer
+        };
+        let how = How {
+            max_tokens: MOST,
+            seed: Some(1),
+            ..How::default()
+        };
+        let ask = "Suggest a starter for a dinner on Friday.";
+        let before = self.ask(&project, &[Message::user(ask)], how);
+        let drafts = before.drafted_tokens > 0;
+        check.answers.push(judged(
+            "before any form",
+            ask,
+            before,
+            &Expected::default(),
+            ask,
+        ));
+        for case in cases() {
+            for seed in 1..=3 {
+                let id = format!("{} {seed}", case.id);
+                let messages = [Message::user(case.ask)];
+                check
+                    .answers
+                    .push(form(&messages, &id, case.wants, &case.schema, seed));
+            }
+        }
+        let mut messages = vec![Message::user(
+            "I'm cooking dinner for six on Saturday. Suggest one main course.",
+        )];
+        let first = self.ask(&project, &messages, how);
+        messages.push(Message::new("assistant", first.text));
+        messages.push(Message::user("Put that into the form."));
+        let dish = object(
+            json!({"dish": {"type": "string"}, "minutes": {"type": "integer"}, "vegetarian": {"type": "boolean"}}),
+        );
+        let filled = form(&messages, "form", &[], &dish, 1);
+        messages.push(Message::new("assistant", filled.reply.text.as_str()));
+        check.answers.push(filled);
+        let ask = "Thanks! What drink goes with it?";
+        messages.push(Message::user(ask));
+        let after = self.ask(&project, &messages, how);
+        check.number("drafted tokens after the form", after.drafted_tokens);
+        if drafts {
+            check.require(
+                after.drafted_tokens > 0,
+                "a plain answer was drafted before the forms, and none after them",
+            );
+        } else {
+            check.note("no plain answer was drafted here, so drafting after a form wasn't checked");
+        }
+        let mut after = judged("after the form", ask, after, &Expected::default(), ask);
+        if after.reply.text.trim_start().starts_with('{') {
+            after.flags.push("it is still filling in the form".into());
+        }
+        check.answers.push(after);
         Ok(())
     }
 }

@@ -25,7 +25,8 @@ hex.workspace = true
 jiff.workspace = true
 reqwest.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# Check 12 sends schemas with their fields in the order they are written.
+serde_json = { workspace = true, features = ["preserve_order"] }
 sha2.workspace = true
 strassen-media.workspace = true
 tempfile.workspace = true
