@@ -1908,7 +1908,7 @@ impl Publisher {
     ) -> Result<(Plan, Vec<String>), Failure> {
         // Read before its names: one read anew meanwhile moves it, and this plan stays under the old.
         let catalog = service.engine.read_journal(|j| j.catalog()).map_err(io_failure)?;
-        let Granted { grants, warnings: said, needs, unbound } = self.grants(service, gpu, installation, request, job)?;
+        let Granted { grants, warnings: said, needs, unbound, choices } = self.grants(service, gpu, installation, request, job)?;
         let warnings: Vec<String> = gpu.problems().into_iter().chain(said).collect();
         job.stage(match request.package.is_empty() {
             true => "preparing the plan".to_owned(),
@@ -1927,7 +1927,7 @@ impl Publisher {
             .prepare_root(
                 installation,
                 &request.entrypoint,
-                &request.choices,
+                &choices,
                 &grants,
                 unbound,
                 request.gpus,
@@ -1970,7 +1970,7 @@ impl Publisher {
         }
         let gpu = service.pool().ok_or(("capability_unavailable", "This machine is not configured to run models.".to_string()))?;
         let job = Job { observer: observe, stop: stop.cloned(), order: request.order, caller: service.engine.caller_id(&request.run), ..Default::default() };
-        let Granted { grants, unbound, .. } = self.grants(service, &gpu, installation, request, &job)?;
+        let Granted { grants, unbound, choices, .. } = self.grants(service, &gpu, installation, request, &job)?;
         let native_executor = installation_native_executor(service, installation);
         let multi_gpu_group = plan_supports_multi_gpu_group(
             service,
@@ -1984,7 +1984,7 @@ impl Publisher {
             .prepare_root(
                 installation,
                 &request.entrypoint,
-                &request.choices,
+                &choices,
                 &grants,
                 unbound,
                 request.gpus,
@@ -2022,6 +2022,7 @@ impl Publisher {
         let degree = gpu.degree_capped(&entry, request.gpus, multi_gpu_group);
         let hardware = gpu.hardware(degree);
         let skipped_on_demand = skipped_on_demand_slots(&interface, &request.entrypoint, &request.input);
+        let choices = root_choices(&request.entrypoint, &slots, &request.choices)?;
         let mut active_slots = Vec::with_capacity(slots.len());
         let mut granted = Granted::default();
         for slot in slots {
@@ -2047,7 +2048,7 @@ impl Publisher {
         let pick = |slot: &Value| -> Result<(ModelGrant, Option<(Named, Option<origin::Remote>)>, Vec<String>, Option<u64>), Failure> {
             let path = slot.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
             job.stage(format!("choosing the model for {path}"));
-            let choice = &slot_choice(slot, &request.choices).ok_or_else(|| choice_absent(&path, &installation.package))?;
+            let choice = &slot_choice(slot, &choices).ok_or_else(|| choice_absent(&path, &installation.package))?;
             if !choice.source.is_empty() {
                 return Ok((self.source_grant(installation, &path, choice, &request.providers, job)?, None, vec![], None));
             }
@@ -2144,11 +2145,11 @@ impl Publisher {
             if grant.components.is_empty() && !grant.model.is_empty() {
                 grant.components = self.components(&grant.manifest)?;
             }
-            if let Some(choice) = find_slot_choice(slot, &request.choices, |c| !c.adapters.is_empty()) {
+            if let Some(choice) = find_slot_choice(slot, &choices, |c| !c.adapters.is_empty()) {
                 // An adapter resolves for the run's hardware: `--lane` is the main model's.
                 let resolve = |source: &hub::Source, named| self.resolve(service, source, named, &hardware, job.order, crate::ahead::hidden(&job.caller));
                 // It adapts a component this call runs (`components=`; none declared: any).
-                let runs = find_slot_choice(slot, &request.choices, |c| !c.components.is_empty())
+                let runs = find_slot_choice(slot, &choices, |c| !c.components.is_empty())
                     .map(|c| c.components.clone())
                     .unwrap_or_else(|| slot_components(slot));
                 if !installation.generation.is_empty() {
@@ -2182,13 +2183,14 @@ impl Publisher {
                 // call only when its function reads it. A Hub that doesn't answer is waited for
                 // (`patiently`), and a cancel ends the plan.
                 Err(failure) if slot["on_demand"] == true && !matches!(failure.0, CANCELED | UNREACHABLE) => {
-                    let (parameter, refusal) = unbound_slot(slot, &request.choices, failure);
+                    let (parameter, refusal) = unbound_slot(slot, &choices, failure);
                     tracing::info!(slot = %parameter, code = %refusal.0, "an on-demand slot is unbound: {}", refusal.1);
                     granted.unbound.insert(parameter, refusal);
                 }
                 Err(failure) => return Err(failure),
             }
         }
+        granted.choices = choices;
         Ok(granted)
     }
 }
@@ -2224,6 +2226,7 @@ fn skipped_on_demand_slots(interface: &Value, entrypoint: &str, input: &Value) -
 /// parameter with why, their warnings, and the most VRAM one whose lane free VRAM picked needs.
 #[derive(Default)]
 struct Granted {
+    choices: Vec<stored::ModelChoice>,
     grants: Vec<ModelGrant>,
     warnings: Vec<String>,
     needs: Option<u64>,
@@ -3010,6 +3013,43 @@ fn push_promoted_source_path(slot: &mut Value, orig_path: &str) {
         paths.push(Value::String(orig_path.to_owned()));
     }
     obj.insert("source_paths".into(), Value::Array(paths));
+}
+
+/// A native package promotes GPU child slots onto the parent it actually runs.
+/// Keep explicitly addressed child choices only for those declared aliases.
+/// Several children may share one slot, so normalize to its first source path
+/// (accepted by both grant lookup and GPU planning), without making it a bare
+/// parameter that could accidentally override a sibling with a different trunk.
+pub(crate) fn root_choices(
+    root: &str,
+    slots: &[Value],
+    choices: &[stored::ModelChoice],
+) -> Result<Vec<stored::ModelChoice>, Failure> {
+    let mut own = Vec::<stored::ModelChoice>::new();
+    for choice in choices {
+        if crate::runs::own_choice(choice, root) {
+            own.push(choice.clone());
+            continue;
+        }
+        let Some(path) = slots.iter().find_map(|slot| {
+            let paths = slot_source_paths(slot);
+            paths.contains(&choice.parameter.as_str()).then(|| paths[0])
+        }) else {
+            continue;
+        };
+        let mapped = stored::ModelChoice { parameter: path.into(), ..choice.clone() };
+        if own.contains(&mapped) {
+            continue;
+        }
+        if own.iter().any(|prior| prior.parameter == path && (
+            (model_override(prior) && model_override(choice)) ||
+            (!prior.adapters.is_empty() && !choice.adapters.is_empty() && prior.adapters != choice.adapters)
+        )) {
+            return Err(("model_choice_conflict", format!("Different choices address one shared model slot {path}.")));
+        }
+        own.push(mapped);
+    }
+    Ok(own)
 }
 
 /// All child slot paths represented by a promoted native parent slot (its primary

@@ -425,7 +425,7 @@ fn call_order(record: &Execution) -> u64 {
 }
 
 /// A choice for the run's own slots: a bare parameter, or one under its own name.
-fn own_choice(choice: &stored::ModelChoice, entrypoint: &str) -> bool {
+pub(crate) fn own_choice(choice: &stored::ModelChoice, entrypoint: &str) -> bool {
     match choice.parameter.split_once(".models.") {
         None => true,
         Some((callable, _)) => callable == entrypoint,
@@ -465,14 +465,15 @@ fn child_choices(
 fn predicted_choices(
     installation: &Installation, root: &str, function: &str, models: &[stored::ModelChoice],
 ) -> Result<Vec<stored::ModelChoice>, Refused> {
-    if function == root {
-        return Ok(models.iter().filter(|c| own_choice(c, root)).cloned().collect());
-    }
     if models.is_empty() {
         return Ok(Vec::new());
     }
     let interface: Value = serde_json::from_slice(&installation.interface)
         .map_err(|_| refused("package_interface_invalid", "The cached package metadata on this machine is corrupted. Retry the run to refresh it."))?;
+    if function == root {
+        let slots = api::interface::entrypoint(&interface, root).map(api::interface::models).unwrap_or_default();
+        return crate::published::root_choices(root, slots, models).map_err(|(code, msg)| refused(code, msg));
+    }
     let mut own = child_choices(models, &installation.package, &interface, function);
     if let (Some(parent), Some(child)) = (
         api::interface::entrypoint(&interface, root),
@@ -1597,12 +1598,9 @@ impl Runs {
             Source::Release { package, release, digest, card } => Some((package.clone(), release.clone(), digest.clone(), card.clone())),
             _ => None,
         };
-        // Its own slots' choices resolve here; the rest address its callables, whose calls
-        // resolve them.
-        let own: Vec<_> = match install_only {
-            true => vec![],
-            false => spec.models.iter().filter(|c| own_choice(c, &spec.entrypoint)).cloned().collect(),
-        };
+        // A native entrypoint can execute its children directly. Only the installed
+        // interface identifies their promoted slots, so scope choices during grants.
+        let choices = if install_only { &[][..] } else { &spec.models };
         // Its plan's models are held from their resolution (`Prepared::{held,holds}`) until its call's fetch holds them (tfs-302).
         let crate::published::Prepared { installation, plan, warnings: precision, held: resolved, holds: prepared_holds } = self.resolve(
             actor,
@@ -1612,7 +1610,7 @@ impl Runs {
             hub.clone(),
             &self.asker(id, &spec),
             &spec.entrypoint,
-            &own,
+            choices,
             &spec.lane,
             asked(&spec),
             Some(Box::new({
