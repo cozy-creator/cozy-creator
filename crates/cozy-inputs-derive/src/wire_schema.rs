@@ -7,11 +7,22 @@
 
 use proc_macro2::TokenStream;
 use quote::quote;
-use syn::{Data, DeriveInput, Fields, Path};
+use syn::ext::IdentExt;
+use syn::{Data, DeriveInput, Fields, LitStr, Path};
 
 pub(crate) fn expand_wire_schema(input: DeriveInput) -> syn::Result<TokenStream> {
     let mut crate_path: Option<Path> = None;
     for attr in &input.attrs {
+        if attr.path().is_ident("serde") {
+            attr.parse_nested_meta(|meta| {
+                // These options have no effect on JSON object keys.
+                if meta.path.is_ident("crate") || meta.path.is_ident("rename") || meta.path.is_ident("bound") {
+                    meta.value()?.parse::<LitStr>()?;
+                    return Ok(());
+                }
+                Err(meta.error("WireSchema cannot represent this container option. Use explicit field names or implement WireSchema for this record."))
+            })?;
+        }
         if attr.path().is_ident("wire") {
             attr.parse_nested_meta(|meta| {
                 if meta.path.is_ident("crate") {
@@ -44,20 +55,36 @@ pub(crate) fn expand_wire_schema(input: DeriveInput) -> syn::Result<TokenStream>
         ));
     };
 
-    let field_entries = fields.named.iter().map(|f| {
-        let field_name = f
-            .ident
-            .as_ref()
-            .expect("named field has ident")
-            .to_string();
-        let field_ty = &f.ty;
-        quote! {
-            #strassen_path::__private::serde_json::json!({
-                "name": #field_name,
-                "schema": <#field_ty as #strassen_path::author::registry::WireSchema>::wire_schema_json(),
-            })
+    let mut field_entries = Vec::new();
+    let mut names = std::collections::BTreeSet::new();
+    for field in &fields.named {
+        let ident = field.ident.as_ref().expect("named field");
+        let mut name = ident.unraw().to_string();
+        for attr in &field.attrs {
+            if attr.path().is_ident("serde") {
+                attr.parse_nested_meta(|meta| {
+                    if meta.path.is_ident("rename") && meta.input.peek(syn::Token![=]) {
+                        name = meta.value()?.parse::<LitStr>()?.value();
+                        return Ok(());
+                    }
+                    Err(meta.error("WireSchema supports only a single symmetric serde rename. Implement WireSchema for other field encodings."))
+                })?;
+            }
         }
-    });
+        if !names.insert(name.clone()) {
+            return Err(syn::Error::new_spanned(
+                ident,
+                format!("duplicate serialized field {name:?}"),
+            ));
+        }
+        let ty = &field.ty;
+        field_entries.push(quote! {
+            #strassen_path::__private::serde_json::json!({
+                "name": #name,
+                "schema": <#ty as #strassen_path::author::registry::WireSchema>::wire_schema_json(),
+            })
+        });
+    }
 
     Ok(quote! {
         impl #impl_generics #strassen_path::author::registry::WireSchema for #ident #ty_generics #where_clause {
