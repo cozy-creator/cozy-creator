@@ -3,7 +3,8 @@
 
 #![forbid(unsafe_code)]
 
-use strassen::{StepCtx, Tensor};
+use strassen::tensor::Tensor;
+use strassen::StepCtx;
 
 use crate::error::{ModelError, Result};
 

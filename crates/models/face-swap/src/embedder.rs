@@ -9,9 +9,10 @@ use std::sync::{Arc, Mutex};
 
 use face_detailer::{DetectedFace, FaceDetailerError, FaceEmbedder, cosine_similarity};
 use serde::{Deserialize, Serialize};
+use strassen::author::pipeline::Request;
 use strassen::author::{
     AuthorError, AuthorResult, BiasMode, ComputeOutcome, LocalComputeHost, MemoryWeightResolver,
-    Net, OperationId, Request, RequestSpec, Value, WeightMeta, WeightResolver, WeightSlot,
+    Net, OperationId, RequestSpec, Value, WeightMeta, WeightResolver, WeightSlot,
     compile_plan_for, decode_f32_slice, encode_f32_slice,
 };
 use strassen::engine::Engine;

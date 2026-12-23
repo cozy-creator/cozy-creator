@@ -1,5 +1,4 @@
-//! Eager stage handles (`Pending<'r, T>`) with `.reusable()` lineage enforcement
-//! (`API-REVISION.md` A7 & A17).
+//! Pending stage results and cancellation. Reuse is selected before submission (`cr-442`).
 //!
 //! Borrows NO `&mut Request<'r>`, cancels on drop when unawaited, and is unconditionally `Unpin`
 //! with `#![forbid(unsafe_code)]`.
@@ -15,6 +14,7 @@ use std::task::{Context, Poll, Waker};
 use crate::author::net::{AuthorError, AuthorResult};
 
 type Brand<'r> = PhantomData<fn(&'r ()) -> &'r ()>;
+type DeferredRunner<'r, T> = Box<dyn FnOnce() -> AuthorResult<T> + 'r>;
 
 struct PendingStageInner<T> {
     outcome: Option<AuthorResult<T>>,
@@ -85,9 +85,7 @@ impl<T> Drop for PendingCompleter<T> {
 #[must_use = "Pending stage handle must be awaited or explicitly cancelled"]
 pub struct Pending<'r, T> {
     state: Arc<Mutex<PendingStageInner<T>>>,
-    reusable: bool,
-    lineage_error: Option<String>,
-    on_reusable: Option<Box<dyn FnOnce() + Send>>,
+    deferred: Option<DeferredRunner<'r, T>>,
     consumed: bool,
     _brand: Brand<'r>,
 }
@@ -95,26 +93,6 @@ pub struct Pending<'r, T> {
 impl<'r, T> Pending<'r, T> {
     /// Wrap an already-computed Phase 1 stage result as an eager [`Pending<'r, T>`] handle.
     pub(crate) fn ready(outcome: AuthorResult<T>) -> Self {
-        Self::ready_with_lineage(outcome, None)
-    }
-
-    /// Wrap an already-computed Phase 1 stage result with an explicit `.reusable()` lineage check.
-    /// When `lineage_error` is `Some(reason)`, calling `.reusable()` causes `.await` to fail with
-    /// [`AuthorError::MissingLineage`].
-    pub(crate) fn ready_with_lineage(
-        outcome: AuthorResult<T>,
-        lineage_error: Option<String>,
-    ) -> Self {
-        Self::ready_with_reusable_hook(outcome, lineage_error, None)
-    }
-
-    /// Wrap an already-computed Phase 1 stage result with a lineage check and an optional hook
-    /// invoked when the caller opts into cross-request reuse via `.reusable()`.
-    pub(crate) fn ready_with_reusable_hook(
-        outcome: AuthorResult<T>,
-        lineage_error: Option<String>,
-        on_reusable: Option<Box<dyn FnOnce() + Send>>,
-    ) -> Self {
         Self {
             state: Arc::new(Mutex::new(PendingStageInner {
                 outcome: Some(outcome),
@@ -122,9 +100,26 @@ impl<'r, T> Pending<'r, T> {
                 cancelled: false,
                 cancel_hook: None,
             })),
-            reusable: false,
-            lineage_error,
-            on_reusable,
+            deferred: None,
+            consumed: false,
+            _brand: PhantomData,
+        }
+    }
+
+    /// Wrap a deferred execution stage whose body runs when joined (e.g. prepared sampler loop).
+    #[allow(dead_code)]
+    pub(crate) fn deferred<F>(runner: F) -> Self
+    where
+        F: FnOnce() -> AuthorResult<T> + 'r,
+    {
+        Self {
+            state: Arc::new(Mutex::new(PendingStageInner {
+                outcome: None,
+                waker: None,
+                cancelled: false,
+                cancel_hook: None,
+            })),
+            deferred: Some(Box::new(runner)),
             consumed: false,
             _brand: PhantomData,
         }
@@ -133,10 +128,7 @@ impl<'r, T> Pending<'r, T> {
     /// Construct an asynchronous channel-backed [`Pending<'r, T>`] pair (host runtime use only;
     /// `PendingCompleter` is never exported in `strassen::prelude`).
     #[doc(hidden)]
-    pub fn channel(
-        on_cancel: impl FnOnce() + Send + 'static,
-        lineage_error: Option<String>,
-    ) -> (Self, PendingCompleter<T>) {
+    pub fn channel(on_cancel: impl FnOnce() + Send + 'static) -> (Self, PendingCompleter<T>) {
         let state = Arc::new(Mutex::new(PendingStageInner {
             outcome: None,
             waker: None,
@@ -146,9 +138,7 @@ impl<'r, T> Pending<'r, T> {
         (
             Self {
                 state: Arc::clone(&state),
-                reusable: false,
-                lineage_error,
-                on_reusable: None,
+                deferred: None,
                 consumed: false,
                 _brand: PhantomData,
             },
@@ -157,26 +147,6 @@ impl<'r, T> Pending<'r, T> {
                 completed: false,
             },
         )
-    }
-
-    /// Mark this stage's result for engine-owned cross-request reuse (`API-REVISION.md` A17).
-    ///
-    /// If any input to this stage lacks verifiable content lineage, awaiting yields
-    /// [`AuthorError::MissingLineage`] instead of silently caching or ignoring the request.
-    pub fn reusable(mut self) -> Self {
-        self.reusable = true;
-        if self.lineage_error.is_none()
-            && let Some(hook) = self.on_reusable.take()
-        {
-            hook();
-        }
-        self
-    }
-
-    /// Whether `.reusable()` was requested on this stage handle.
-    #[inline]
-    pub fn is_reusable(&self) -> bool {
-        self.reusable
     }
 
     /// Idempotently cancel this pending stage.
@@ -214,8 +184,7 @@ impl<T> Drop for Pending<'_, T> {
 /// Future returned by [`Pending<'r, T>::into_future`]. Unconditionally `Unpin` for all `T`.
 pub struct PendingFuture<'r, T> {
     state: Arc<Mutex<PendingStageInner<T>>>,
-    reusable: bool,
-    lineage_error: Option<String>,
+    deferred: Option<DeferredRunner<'r, T>>,
     completed: bool,
     _brand: Brand<'r>,
 }
@@ -228,8 +197,7 @@ impl<'r, T> IntoFuture for Pending<'r, T> {
         self.consumed = true;
         PendingFuture {
             state: Arc::clone(&self.state),
-            reusable: self.reusable,
-            lineage_error: self.lineage_error.take(),
+            deferred: self.deferred.take(),
             completed: false,
             _brand: PhantomData,
         }
@@ -241,15 +209,16 @@ impl<T> Future for PendingFuture<'_, T> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        if this.reusable
-            && let Some(reason) = this.lineage_error.take()
-        {
+        if let Some(runner) = this.deferred.take() {
+            let cancelled = {
+                let g = this.state.lock().unwrap_or_else(|e| e.into_inner());
+                g.cancelled
+            };
             this.completed = true;
-            cancel_inner(&this.state);
-            return Poll::Ready(Err(AuthorError::MissingLineage {
-                op: "Pending::reusable".into(),
-                detail: reason,
-            }));
+            if cancelled {
+                return Poll::Ready(Err(AuthorError::Cancelled));
+            }
+            return Poll::Ready(runner());
         }
         let mut g = this.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(outcome) = g.outcome.take() {

@@ -15,9 +15,10 @@ use std::sync::{Arc, Mutex};
 
 use face_detailer::FeatheredMask;
 use serde::{Deserialize, Serialize};
+use strassen::author::pipeline::Request;
 use strassen::author::{
     AuthorError, AuthorResult, BiasMode, ComputeOutcome, LocalComputeHost, MemoryWeightResolver,
-    Net, OperationId, Request, RequestSpec, Value, WeightSlot, compile_plan_for, decode_f32_slice,
+    Net, OperationId, RequestSpec, Value, WeightSlot, compile_plan_for, decode_f32_slice,
     encode_f32_slice,
 };
 use strassen::engine::Engine;

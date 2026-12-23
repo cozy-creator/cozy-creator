@@ -11,7 +11,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
-use strassen::{StepCtx, Tensor};
+use strassen::tensor::Tensor;
+use strassen::StepCtx;
 use thiserror::Error;
 
 use crate::error::Result;

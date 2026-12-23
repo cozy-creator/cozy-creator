@@ -76,19 +76,19 @@ impl PendingRun {
     }
 }
 
-/// Partition any [`CompiledPlan::schedule`] into maximal contiguous [`ScheduleSegment::ComputeRun`]
-/// segments separated by [`ScheduleSegment::SyncOrCopy`] ops (`BlockEnter`/`BlockExit` markers stay
-/// inside their surrounding `ComputeRun`; marker-only runs are marked `capture_safe = false`).
-pub fn partition_schedule_into_segments(
+/// Partition any [`ScheduleOp`] slice into maximal contiguous [`ScheduleSegment::ComputeRun`]
+/// segments separated by [`ScheduleSegment::SyncOrCopy`] ops.
+pub fn partition_schedule_slice_into_segments(
     graph: &OpGraph,
-    plan: &CompiledPlan,
+    schedule: &[ScheduleOp],
+    kernel_choices: &[crate::exec::kernels::KernelChoice],
 ) -> Vec<ScheduleSegment> {
     let mut out = Vec::new();
     let mut next_seg = 0usize;
     let mut staged: BTreeMap<SlotId, BTreeSet<(String, String)>> = BTreeMap::new();
     let mut pending: Option<PendingRun> = None;
 
-    for (idx, op) in plan.schedule.iter().enumerate() {
+    for (idx, op) in schedule.iter().enumerate() {
         match op {
             ScheduleOp::ComputeNode {
                 node_id,
@@ -101,11 +101,10 @@ pub fn partition_schedule_into_segments(
                     out.push(ScheduleSegment::SyncOrCopy(idx));
                     continue;
                 }
-                let cs = &plan.arena.kernel_choices;
-                let safe = cs
+                let safe = kernel_choices
                     .get(node_id.index())
                     .filter(|c| c.node_id == *node_id)
-                    .or_else(|| cs.iter().find(|c| c.node_id == *node_id))
+                    .or_else(|| kernel_choices.iter().find(|c| c.node_id == *node_id))
                     .is_some_and(|c| c.capture_safe);
                 let marker = matches!(
                     node.map(|n| &n.op),
@@ -147,6 +146,16 @@ pub fn partition_schedule_into_segments(
     }
     PendingRun::flush(&mut pending, &mut out, &mut next_seg);
     out
+}
+
+/// Partition any [`CompiledPlan::schedule`] into maximal contiguous [`ScheduleSegment::ComputeRun`]
+/// segments separated by [`ScheduleSegment::SyncOrCopy`] ops (`BlockEnter`/`BlockExit` markers stay
+/// inside their surrounding `ComputeRun`; marker-only runs are marked `capture_safe = false`).
+pub fn partition_schedule_into_segments(
+    graph: &OpGraph,
+    plan: &CompiledPlan,
+) -> Vec<ScheduleSegment> {
+    partition_schedule_slice_into_segments(graph, &plan.schedule, &plan.arena.kernel_choices)
 }
 
 fn mix_bytes(mut h: u64, bs: &[u8]) -> u64 {
@@ -248,6 +257,21 @@ pub fn digest_plan_layout(plan: &CompiledPlan, exec_generation: u64) -> [u8; 32]
     mix_u64(&mut state, plan.arena.align_bytes);
     mix_u64(&mut state, plan.arena.total_arena_bytes);
     mix_u64(&mut state, plan.arena.vmm_window_bytes);
+    mix_u64(&mut state, plan.quant_act_scratch_bytes);
+    mix_u64(&mut state, plan.segment_opts.len() as u64);
+    for seg in &plan.segment_opts {
+        mix_u64(&mut state, seg.start_op as u64);
+        mix_u64(&mut state, seg.end_op as u64);
+        mix_u64(&mut state, seg.plan.skip_ops.len() as u64);
+        for &s in &seg.plan.skip_ops {
+            mix_u64(&mut state, s as u64);
+        }
+        mix_u64(&mut state, seg.plan.fused_mod_quant.len() as u64);
+        mix_u64(&mut state, seg.plan.fused_act_prologues.len() as u64);
+        mix_u64(&mut state, seg.plan.split_linear_in.len() as u64);
+        mix_u64(&mut state, seg.plan.swiglu_linear_out.len() as u64);
+        mix_u64(&mut state, seg.plan.segmented_broadcast.len() as u64);
+    }
 
     mix_u64(&mut state, plan.arena.value_slices.len() as u64);
     for (val_id, slice) in &plan.arena.value_slices {

@@ -39,7 +39,7 @@ mod consumer_qwen_image_edit {
         pub loras: Loras,
     }
 
-    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, WireSchema)]
     pub struct QwenEditOutput {
         pub image: Image,
         pub latent_shape: Vec<usize>,
@@ -109,11 +109,11 @@ mod consumer_qwen_image_edit {
             .map(Media::Image)
             .collect();
         let encoded = req
+            .reusable()
             .encode_text(
                 "text_encoder",
                 &TextEncode::chat(&TEST_LM, input.prompt.effective()).with_media(&media),
             )
-            .reusable()
             .await?;
 
         // Required attention mask validation (missing mask MUST fail with typed refusal).
@@ -136,13 +136,13 @@ mod consumer_qwen_image_edit {
 
         // Reusable reference K/V computed once and consumed across every step.
         let ref_kv = req
+            .reusable()
             .compute_many(&encoded.hidden, |ops, h| {
                 let dit = ops.slot("dit")?;
                 let k = dit.linear("ref_k", h, 16)?;
                 let v = dit.linear("ref_v", h, 16)?;
                 Ok(vec![k, v])
             })
-            .reusable()
             .await?;
 
         // Exact package-owned latent shape `[1, 16, H/8, W/8]` (no magic 4-channel shortcut).
@@ -224,7 +224,7 @@ mod consumer_klein_base {
         pub guidance_scale: f32,
     }
 
-    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, WireSchema)]
     pub struct KleinOutput {
         pub image: Image,
         pub latent_shape: Vec<usize>,
@@ -411,7 +411,7 @@ mod consumer_coupled_av {
         pub retry_on_error: bool,
     }
 
-    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, WireSchema)]
     pub struct CoupledAvOutput {
         pub video: Video,
         pub audio: Audio,
@@ -572,14 +572,14 @@ mod consumer_workflow_only {
     use serde::{Deserialize, Serialize};
     use strassen::prelude::*;
 
-    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, WireSchema)]
     pub struct WorkItem {
         pub index: u32,
         pub image: Image,
         pub latent: TensorArtifact,
     }
 
-    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, WireSchema)]
     pub struct WorkItemResult {
         pub index: u32,
         pub image: Image,
@@ -593,7 +593,7 @@ mod consumer_workflow_only {
         pub cancel_slot: Option<usize>,
     }
 
-    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, WireSchema)]
     pub struct WorkflowOutput {
         pub completion_order: Vec<usize>,
         pub outcomes: Bounded<Outcome<WorkItemResult>, 4>,
@@ -678,7 +678,7 @@ mod consumer_routed_stateful {
         pub expect_abort_rollback: bool,
     }
 
-    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, WireSchema)]
     pub struct RoutedOutput {
         pub gathered_rows: Vec<f32>,
         pub routed_out: Vec<f32>,
@@ -1251,8 +1251,8 @@ fn consumer_2_klein_base() {
     assert!(out_guided.guided);
     assert_eq!(
         progress_steps,
-        vec![(0, 3), (1, 3), (2, 3)],
-        "3 guided intervals must commit exactly 3 times, never 6"
+        vec![(1, 3), (2, 3), (3, 3)],
+        "3 guided intervals must commit and report completed intervals 1..=3, never 6"
     );
     // 3 sampling step executions + 1 final VAE decode execution == 4 total graph runs (NOT 7!).
     assert_eq!(
@@ -1319,7 +1319,9 @@ fn consumer_3_coupled_av() {
         .insert_f32("audio_vae", "vocoder.weight", [4, 4], &diag_matrix(4, 0.75))
         .unwrap();
 
-    let artifacts = Arc::new(Mutex::new(ArtifactStore::new()));
+    let artifacts = Arc::new(Mutex::new(
+        ArtifactStore::new().with_host_budget(varena::PinnedHostBudget::with_limit(1024)),
+    ));
     let mut session = cpu_session(store, "consumer-av", "generate_av");
 
     // 1. Clean 3-step baseline run.
