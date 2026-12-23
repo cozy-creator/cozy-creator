@@ -417,7 +417,10 @@ impl Suite {
         )?;
         for n in 0..talked.talk.turns.len() {
             let say = talked.talk.turns[n].say.clone();
-            let reply = chat.say(&say)?;
+            let reply = chat.say(&say).unwrap_or_else(|error| Reply {
+                failure: Some(error.to_string()),
+                ..Reply::default()
+            });
             eprintln!(
                 "cozy-journeys chat:   turn {}: {} tokens in {} ms",
                 n + 1,
@@ -428,7 +431,14 @@ impl Suite {
                 break;
             }
         }
-        chat.close()?;
+        if let Err(error) = chat.close() {
+            // A failed scripted turn also makes the process exit unsuccessfully.
+            // Keep the actual turn and all previous answers in the report.
+            let Some(failure) = talked.replies.last_mut().and_then(|reply| reply.failure.as_mut()) else {
+                return Err(error);
+            };
+            failure.push_str(&format!(" (cozy chat exited with {error})"));
+        }
         Ok(talked)
     }
 
@@ -1164,7 +1174,9 @@ impl Suite {
 
     fn talk_within(&self, check: &mut Check, limit: &str, project: &ScratchProject) -> Done {
         let talked = self.converse(project)?;
-        self.one_checkpoint(check, project, &talked, &format!("{limit}: "))?;
+        if let Err(error) = self.one_checkpoint(check, project, &talked, &format!("{limit}: ")) {
+            check.fail(format!("{limit}: {error}"));
+        }
         let answers = self.sampled(check, project, &talked, &format!("{limit}: "));
         // A controlled capacity stop returns a partial answer and finish reason.
         // A failed run or empty answer must keep its original flags.
@@ -1227,6 +1239,8 @@ impl Suite {
             let reply = self.ask(&project, &turn.messages, how(MOST));
             check.require(plain.reply.failure.is_none() && !plain.reply.text.trim().is_empty(),
                 format!("{}: the MTP-off comparison failed or returned no text", plain.id));
+            check.require(plain.reply.drafted_tokens == 0,
+                format!("{}: the baseline drafted {} tokens", plain.id, plain.reply.drafted_tokens));
             if turn.messages.iter().any(|message| message.role == "assistant") {
                 drafted_in_conversation |= reply.drafted_tokens > 0;
             }
