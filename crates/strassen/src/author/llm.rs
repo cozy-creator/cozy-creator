@@ -3147,38 +3147,87 @@ impl LlmPrefixCache {
 const EFFORT_XHIGH: &str = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
 const EFFORT_LOW: &str = "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.";
 
+/// How a checkpoint's chat template announces reasoning effort in the system turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EffortStyle {
+    None,
+    /// Qwen3.8: verbose effort guidance merged into the first system turn when thinking is enabled.
+    Verbose,
+    /// Qwen4: dedicated first system turn `Reasoning effort is set to {xhigh|high|low|off}.`.
+    CompactTurn,
+}
+
 /// Where the Qwen chat templates differ, read from the checkpoint's own template.
 #[derive(Debug, Clone, Copy)]
 struct TemplateDialect {
-    /// Qwen3.5 and later strip the outer whitespace of every turn.
+    /// Qwen3.5 and Qwen3.8 strip the outer whitespace of every turn (`render_content(...)|trim`).
     trims: bool,
-    /// Qwen3.8 keeps the thinking of earlier turns, and writes an empty block where there was none.
+    /// Qwen3.8 and Qwen4 keep the thinking of earlier turns, and write an empty block where there was none.
     keeps_thinking: bool,
-    /// Qwen3.8 states the reasoning effort in the system turn.
-    states_effort: bool,
+    /// How the template announces reasoning effort in the system turn.
+    effort_style: EffortStyle,
     /// Qwen3.5 and later open the thinking block themselves; Qwen3 leaves that to the model.
     opens_thinking: bool,
     /// Models that can think are told not to by an empty block; the others never see one.
     closes_thinking: bool,
+    /// Qwen4 uses compact `<think>...</think>` with no surrounding newlines; Qwen3/3.5/3.8 use
+    /// `<think>\n...\n</think>\n\n`.
+    compact_thinking: bool,
 }
 
 impl TemplateDialect {
     fn of(template: Option<&str>) -> Self {
         let has = |needle: &str| template.is_some_and(|t| t.contains(needle));
+        let has_think_pair = has("<think>") && has("</think>");
+        let has_spaced_think = has(r"<think>\n") || has("<think>\n");
+        let compact_thinking = has_think_pair
+            && !has_spaced_think
+            && (has("'<think>'") || has("\"<think>\"") || has("<think></think>"));
+        let effort_style = if has("Please think carefully through the task") {
+            EffortStyle::Verbose
+        } else if has("Reasoning effort is set to") {
+            if has("effort == 'off'") || has("Supported efforts are") || compact_thinking {
+                EffortStyle::CompactTurn
+            } else {
+                EffortStyle::Verbose
+            }
+        } else {
+            EffortStyle::None
+        };
+        let opens_thinking = template.is_none()
+            || has(r"{{- '<think>\n' }}")
+            || has(r"<|im_start|>assistant\n<think>\n")
+            || has("{{- '<think>' -}}")
+            || has("{{- '<think>' }}")
+            || (compact_thinking && has("add_generation_prompt"));
+        let closes_thinking = template.is_none() || has_think_pair;
         Self {
-            trims: has("render_content("),
-            keeps_thinking: has("preserve_thinking is undefined"),
-            states_effort: has("Reasoning effort is set to"),
-            opens_thinking: template.is_none() || has(r"{{- '<think>\n' }}"),
-            closes_thinking: template.is_none() || has(r"<think>\n\n</think>"),
+            trims: has("render_content(") && effort_style != EffortStyle::CompactTurn,
+            keeps_thinking: has("preserve_thinking is undefined")
+                || has("preserve_thinking | default(true)"),
+            effort_style,
+            opens_thinking,
+            closes_thinking,
+            compact_thinking,
         }
     }
 
     fn effort(self, reasoning: Reasoning) -> &'static str {
-        match reasoning {
-            Reasoning::On | Reasoning::High | Reasoning::XHigh if self.states_effort => EFFORT_XHIGH,
-            Reasoning::Low | Reasoning::Minimal if self.states_effort => EFFORT_LOW,
-            _ => "",
+        match self.effort_style {
+            EffortStyle::None => "",
+            EffortStyle::Verbose => match reasoning {
+                Reasoning::On | Reasoning::High | Reasoning::XHigh => EFFORT_XHIGH,
+                Reasoning::Low | Reasoning::Minimal => EFFORT_LOW,
+                _ => "",
+            },
+            EffortStyle::CompactTurn => match reasoning {
+                Reasoning::Off => "Reasoning effort is set to off.",
+                Reasoning::Low | Reasoning::Minimal => "Reasoning effort is set to low.",
+                Reasoning::XHigh => "Reasoning effort is set to xhigh.",
+                Reasoning::On | Reasoning::Medium | Reasoning::High | Reasoning::Default => {
+                    "Reasoning effort is set to high."
+                }
+            },
         }
     }
 }
@@ -3273,13 +3322,18 @@ impl<'t> PromptBuilder<'t> {
         self.text("\n");
     }
 
-    fn thinking(&mut self, thought: &str) {
+    fn thinking(&mut self, thought: &str, compact: bool) {
         self.control("<think>");
-        self.text("\n");
-        self.text(thought);
-        self.text("\n");
-        self.control("</think>");
-        self.text("\n\n");
+        if compact {
+            self.text(thought);
+            self.control("</think>");
+        } else {
+            self.text("\n");
+            self.text(thought);
+            self.text("\n");
+            self.control("</think>");
+            self.text("\n\n");
+        }
     }
 
     fn media(&mut self, media: &Media, layout: MediaLayout) {
@@ -3338,8 +3392,8 @@ impl<'t> PromptBuilder<'t> {
     }
 }
 
-/// Render `chat` as the checkpoint's own ChatML template does (Qwen3 to Qwen3.8), recording where
-/// each turn starts so the next prompt of the conversation can resume there.
+/// Render `chat` as the checkpoint's own ChatML template does (Qwen3 through Qwen4), recording
+/// where each turn starts so the next prompt of the conversation can resume there.
 pub(crate) fn render_chat_template(
     role: &str,
     model: &'static Lm,
@@ -3364,7 +3418,18 @@ pub(crate) fn render_chat_template(
     let mut out = PromptBuilder::new(tok);
     let mut system_prefix_len = 0usize;
 
-    if !effort.is_empty() && !matches!(chat.turns.first(), Some(Turn::System(_))) {
+    if dialect.effort_style == EffortStyle::CompactTurn {
+        // Qwen4 emits a dedicated effort system turn first (`Reasoning effort is set to ...`),
+        // followed by any caller system turn as its own `<|im_start|>system` block.
+        out.control("<|im_start|>");
+        out.text("system\n");
+        out.text(effort);
+        if let Some(tools) = tools {
+            out.text(&format!("\n<tools>\n{tools}\n</tools>"));
+        }
+        out.close();
+        system_prefix_len = out.len();
+    } else if !effort.is_empty() && !matches!(chat.turns.first(), Some(Turn::System(_))) {
         out.control("<|im_start|>");
         out.text("system\n");
         out.text(effort);
@@ -3377,14 +3442,19 @@ pub(crate) fn render_chat_template(
                 out.control("<|im_start|>");
                 out.text("system\n");
                 let sys = trimmed(sys);
-                if turn_idx == 0 && !effort.is_empty() {
+                if dialect.effort_style == EffortStyle::Verbose
+                    && turn_idx == 0
+                    && !effort.is_empty()
+                {
                     out.text(effort);
                     if !sys.is_empty() {
                         out.text("\n\n");
                     }
                 }
                 out.text(&sys);
-                if let Some(tools) = tools {
+                if dialect.effort_style != EffortStyle::CompactTurn
+                    && let Some(tools) = tools
+                {
                     out.text(&format!("\n<tools>\n{tools}\n</tools>"));
                 }
                 out.close();
@@ -3440,12 +3510,18 @@ pub(crate) fn render_chat_template(
                 if dialect.keeps_thinking
                     || (after_question && (dialect.trims || !thought.is_empty()))
                 {
-                    out.thinking(thought);
+                    out.thinking(thought, dialect.compact_thinking);
                 }
                 for part in *parts {
                     match part {
                         Part::Thinking(_) => {}
-                        Part::Text(txt) => out.text(&trimmed(txt)),
+                        Part::Text(txt) => {
+                            if dialect.trims || dialect.compact_thinking {
+                                out.text(txt.trim());
+                            } else {
+                                out.text(txt);
+                            }
+                        }
                         Part::ToolCall { id, name, arguments } => out.text(&format!(
                             "<tool_call>\n{{\"id\":{},\"name\":{},\"arguments\":{}}}\n</tool_call>\n",
                             serde_json::to_string(id).unwrap_or_else(|_| "\"\"".into()),
@@ -3468,12 +3544,23 @@ pub(crate) fn render_chat_template(
     if chat.generation_prompt {
         out.open("assistant");
         match chat.reasoning {
-            Reasoning::Off if dialect.closes_thinking => out.thinking(""),
+            Reasoning::Off if dialect.closes_thinking => {
+                out.thinking("", dialect.compact_thinking);
+                if dialect.compact_thinking {
+                    generation_prefix.push_str("<think></think>");
+                } else {
+                    generation_prefix.push_str("<think>\n\n</think>\n\n");
+                }
+            }
             Reasoning::Off | Reasoning::Default => {}
             _ if dialect.opens_thinking => {
                 out.control("<think>");
-                out.text("\n");
-                generation_prefix.push_str("<think>\n");
+                if dialect.compact_thinking {
+                    generation_prefix.push_str("<think>");
+                } else {
+                    out.text("\n");
+                    generation_prefix.push_str("<think>\n");
+                }
             }
             _ => {}
         }
@@ -12391,5 +12478,126 @@ mod mtp_auto_tests {
         assert_eq!(big_t2.usage.cached, 520, "Auto must preserve >512-token target KV cache");
         assert_eq!(big_t2.usage.drafted, 0);
         assert_eq!(big_t2.tokens, big_oracle.tokens);
+    }
+}
+
+#[cfg(test)]
+mod template_dialect_tests {
+    use super::*;
+
+    fn dummy_forward<'g>(_o: &Ops<'g>, _t: &Toks<'g>, _p: &Pos<'g>, _kv: &mut Kv<'g>) -> AuthorResult<LmOut<'g>> {
+        Err(AuthorError::Unsupported { op: "dummy".into(), detail: "template test".into() })
+    }
+
+    static DUMMY_LM: Lm = Lm { forward: dummy_forward, media: None, draft: None };
+
+    fn test_tokenizer(template: Option<&str>) -> Tokenizer {
+        let tok = Tokenizer::from_whitespace_vocab(&[
+            "<unk>", "<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>",
+            "system", "user", "assistant", "guide", "hello", "plan", "reply", "followup",
+            "Reasoning", "effort", "is", "set", "to", "off.", "high.", "low.", "xhigh.",
+        ]);
+        match template {
+            Some(t) => tok.with_chat_template(t),
+            None => tok,
+        }
+    }
+
+    fn render(tok: &Tokenizer, turns: &[Turn<'_>], reasoning: Reasoning) -> Tokens {
+        let chat = Chat { turns, generation_prompt: true, reasoning, tools: None };
+        render_chat_template("llm", &DUMMY_LM, tok, None, &chat).expect("render chat template")
+    }
+
+    /// Excerpt of `Qwen4-35B-A3B.jinja`: compact `<think>...</think>`, `preserve_thinking | default(true)`,
+    /// and dedicated `Reasoning effort is set to` system turn with `effort == 'off'`.
+    const QWEN4_TEMPLATE: &str = r#"{%- macro render_content(content) -%}{{- content -}}{%- endmacro -%}
+{%- set effort = 'off' if enable_thinking is false else 'high' -%}
+{%- set preserve_thinking = preserve_thinking | default(true) -%}
+{{- '<|im_start|>system\n' + 'Reasoning effort is set to ' + effort + '.' -}}{{- '<|im_end|>\n' -}}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{{- '<think>' -}}{%- if effort == 'off' -%}{{- '</think>' -}}{%- endif -%}{%- endif -%}"#;
+
+    const QWEN35_TEMPLATE: &str = r#"{%- macro render_content(c, v) -%}{{- c -}}{%- endmacro -%}
+{%- if add_generation_prompt %}{{- '<|im_start|>assistant\n' }}{%- if enable_thinking is false %}{{- '<think>\n\n</think>\n\n' }}{%- else %}{{- '<think>\n' }}{%- endif %}{%- endif %}"#;
+
+    const QWEN3_TEMPLATE: &str = r#"{%- if add_generation_prompt %}{{- '<|im_start|>assistant\n' }}{%- if enable_thinking is false %}{{- '<think>\n\n</think>\n\n' }}{%- endif %}{%- endif %}"#;
+
+    const QWEN38_TEMPLATE: &str = r#"{%- macro render_content(c) -%}{{- c -}}{%- endmacro -%}
+{%- if preserve_thinking is undefined %}{%- endif -%}
+Reasoning effort is set to xhigh. Please think carefully through the task
+{%- if add_generation_prompt %}{{- '<|im_start|>assistant\n' }}{%- if enable_thinking is false %}{{- '<think>\n\n</think>\n\n' }}{%- else %}{{- '<think>\n' }}{%- endif %}{%- endif %}"#;
+
+    const QWEN25_NON_THINKING_TEMPLATE: &str = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+
+    #[test]
+    fn qwen4_reasoning_off_emits_effort_off_and_closed_compact_think_block() {
+        let dialect = TemplateDialect::of(Some(QWEN4_TEMPLATE));
+        assert!(dialect.closes_thinking && dialect.opens_thinking && dialect.compact_thinking && dialect.keeps_thinking);
+        assert_eq!(dialect.effort_style, EffortStyle::CompactTurn);
+
+        let tok = test_tokenizer(Some(QWEN4_TEMPLATE));
+        let u1 = [UserPart::Text("hello")];
+        let turns = [Turn::System("guide"), Turn::User(&u1)];
+
+        let off = render(&tok, &turns, Reasoning::Off);
+        assert_eq!(
+            off.effective_prompt(),
+            "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n\
+             <|im_start|>system\nguide<|im_end|>\n\
+             <|im_start|>user\nhello<|im_end|>\n\
+             <|im_start|>assistant\n<think></think>"
+        );
+        assert_eq!(off.generation_prefix(), "<think></think>");
+
+        // StreamAccumulator sees thinking already closed so it will not open a thinking block.
+        let acc = StreamAccumulator::new(0, off.generation_prefix(), Vec::new(), false);
+        assert!(!acc.in_thinking && !acc.allow_thinking_open);
+
+        let on = render(&tok, &turns, Reasoning::On);
+        assert_eq!(
+            on.effective_prompt(),
+            "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n\
+             <|im_start|>system\nguide<|im_end|>\n\
+             <|im_start|>user\nhello<|im_end|>\n\
+             <|im_start|>assistant\n<think>"
+        );
+        assert_eq!(on.generation_prefix(), "<think>");
+
+        // Multi-turn history keeps compact `<think>plan</think>reply` across user turns.
+        let a1 = [Part::Thinking("plan".to_owned()), Part::Text("reply".to_owned())];
+        let u2 = [UserPart::Text("followup")];
+        let multi = render(&tok, &[Turn::User(&u1), Turn::Assistant(&a1), Turn::User(&u2)], Reasoning::Off);
+        assert!(multi.effective_prompt().contains("<|im_start|>assistant\n<think>plan</think>reply<|im_end|>\n"));
+        assert!(multi.effective_prompt().ends_with("<|im_start|>assistant\n<think></think>"));
+    }
+
+    #[test]
+    fn template_dialect_handles_qwen3_qwen35_qwen38_multiline_and_non_thinking_models() {
+        let u1 = [UserPart::Text("hello")];
+        let turns = [Turn::User(&u1)];
+
+        // Qwen3.5: opens `<think>\n` when On, closes `<think>\n\n</think>\n\n` when Off.
+        let off35 = render(&test_tokenizer(Some(QWEN35_TEMPLATE)), &turns, Reasoning::Off);
+        assert!(off35.effective_prompt().ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
+        assert_eq!(off35.generation_prefix(), "<think>\n\n</think>\n\n");
+
+        // Qwen3: leaves `<think>` to model when On, closes `<think>\n\n</think>\n\n` when Off.
+        let tok3 = test_tokenizer(Some(QWEN3_TEMPLATE));
+        assert!(render(&tok3, &turns, Reasoning::On).effective_prompt().ends_with("<|im_start|>assistant\n"));
+        assert!(render(&tok3, &turns, Reasoning::Off).effective_prompt().ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
+
+        // Community template using real newlines inside `<think>\n\n</think>` (no `\n` escape).
+        let d_nl = TemplateDialect::of(Some("{% if enable_thinking is false %}<think>\n\n</think>\n\n{% else %}<think>\n{% endif %}"));
+        assert!(d_nl.closes_thinking && !d_nl.compact_thinking);
+
+        // Qwen3.8 verbose effort stays Verbose and merges EFFORT_XHIGH on Reasoning::On.
+        let d38 = TemplateDialect::of(Some(QWEN38_TEMPLATE));
+        assert_eq!(d38.effort_style, EffortStyle::Verbose);
+        assert!(d38.keeps_thinking && d38.closes_thinking);
+        assert_eq!((d38.effort(Reasoning::Off), d38.effort(Reasoning::On)), ("", EFFORT_XHIGH));
+
+        // Non-thinking Qwen2.5-Instruct template emits bare `<|im_start|>assistant\n`.
+        let off25 = render(&test_tokenizer(Some(QWEN25_NON_THINKING_TEMPLATE)), &turns, Reasoning::Off);
+        assert!(off25.effective_prompt().ends_with("<|im_start|>assistant\n"));
+        assert_eq!(off25.generation_prefix(), "");
     }
 }
