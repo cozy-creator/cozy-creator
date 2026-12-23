@@ -1561,6 +1561,13 @@ fn gpu_request_queued(engine: &Engine, root: Option<&RootKey>) -> bool {
     false
 }
 
+/// Apply the same per-device rule when recording a run, looking up timings
+/// and publishing the cap to Calcifer. An unknown capacity cannot establish
+/// that a configured limit is redundant.
+pub(crate) fn effective_memory_limit(limit: Option<u64>, capacity: u64) -> Option<u64> {
+    limit.filter(|&bytes| bytes > 0 && (capacity == 0 || bytes < capacity))
+}
+
 impl Pool {
     pub(crate) fn new(root: &Path, config: GpuConfig, store: Arc<Store>) -> io::Result<Arc<Self>> {
         Self::new_with_spawner(root, config, store, None)
@@ -1964,22 +1971,12 @@ impl Pool {
     fn remove_resident_vram_for_pid(&self, pid: u32, which: &[String]) {
         self.resident_accounting.lock().unwrap().retain(|k, e| !(e.pid == Some(pid) && which.iter().any(|c| c == &k.construction)));
     }
-    /// Effective per-GPU VRAM limit in bytes (`0` when uncapped or at/above physical VRAM).
+    /// Timings are machine-wide. Keep them separate whenever the configured
+    /// cap constrains any GPU, even if another card is smaller than the cap.
     pub(crate) fn memory_limit_bytes(&self) -> u64 {
-        let Some(limit) = self.config.gpu_memory_limit.filter(|&l| l > 0) else {
-            return 0;
-        };
-        let physical_min = self
-            .config
-            .inventory
-            .iter()
-            .map(|g| g.memory_bytes)
-            .filter(|&b| b > 0)
-            .min();
-        match physical_min {
-            Some(phys) if limit >= phys => 0,
-            _ => limit,
-        }
+        self.config.inventory.iter()
+            .find_map(|g| effective_memory_limit(self.config.gpu_memory_limit, g.memory_bytes))
+            .unwrap_or(0)
     }
 
     fn tracked_resident_bytes_on(&self, ordinal: usize, pid: Option<u32>) -> u64 {
@@ -4331,7 +4328,8 @@ impl Pool {
     fn job_scope_id(&self, engine: &Engine, record: &Execution) -> executor_api::ScopeId {
         let vault = engine.current_vault_scope().filter(|s| !s.is_empty());
         let project = record.invocation.local_private.as_ref().map(|s| s.project_id.as_str()).filter(|s| !s.is_empty()).map(str::to_owned)
-            .or_else(|| engine.private_storage(&record.id).ok().flatten().map(|s| s.project_id).filter(|s| !s.is_empty()));
+            .or_else(|| engine.private_storage(&record.id).ok().flatten().map(|s| s.project_id).filter(|s| !s.is_empty()))
+            .or_else(|| record.invocation.project_scope.clone().filter(|s| !s.is_empty()));
         let actor = record.submission.as_ref().map(|s| s.actor.as_str()).filter(|s| !s.is_empty());
         let key = match (vault.as_deref(), project.as_deref(), actor) {
             (None, None, None) => None,
@@ -4385,6 +4383,10 @@ impl Pool {
             (committed, credit)
         };
         let independent_borrower_path = uses_custom_gpu;
+        let shared_llm_model = !uses_custom_gpu
+            && api::builtins::find(&record.invocation.package).is_some_and(|bp| {
+                bp.runtime == api::builtins::BuiltinRuntime::Llm && bp.servable().is_ok()
+            });
         let priority = if !record.invocation.parent.is_empty() {
             JobPriority::Child
         } else if record.invocation.background {
@@ -4429,6 +4431,7 @@ impl Pool {
             enqueued_at: Tick(0),
             independent_borrower_path,
             explicit_width,
+            shared_llm_model,
             ..JobSpec::default()
         }
     }
@@ -4813,7 +4816,11 @@ impl Pool {
             store_leases: Vec::new(),
         };
 
-        let project_scope = engine.private_storage(id)?.map(|s| s.project_id);
+        let project_scope = engine
+            .private_storage(id)?
+            .map(|s| s.project_id)
+            .or_else(|| engine.current_vault_scope().filter(|s| !s.is_empty()))
+            .or_else(|| record.invocation.project_scope.clone().filter(|s| !s.is_empty()));
         let prepare = prepare_request(&record, plan, project_scope.clone());
         let spool = engine.staging(id)?;
         let spool_owner = crate::execution::Spool(spool.clone());
@@ -5838,7 +5845,11 @@ impl Pool {
             return Ok(None);
         }
         let record = engine.get(id)?;
-        let project_scope = engine.private_storage(id)?.map(|s| s.project_id);
+        let project_scope = engine
+            .private_storage(id)?
+            .map(|s| s.project_id)
+            .or_else(|| engine.current_vault_scope().filter(|s| !s.is_empty()))
+            .or_else(|| record.invocation.project_scope.clone().filter(|s| !s.is_empty()));
         let prepared = worker.executor.command(
             &Command::PrepareRequest(prepare_request(&record, plan, project_scope.clone())),
             &mut callbacks,

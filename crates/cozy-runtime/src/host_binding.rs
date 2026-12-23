@@ -258,6 +258,7 @@ pub struct RunCtx<'a> {
     process_group: Option<Arc<strassen::engine::ProcessGroup>>,
     te_binding: Option<&'a TeBinding>,
     scratch_base: Option<&'a Path>,
+    authority_scope: Option<String>,
     child_dispatcher: Option<Arc<dyn ChildDispatcher>>,
     wait_permit: Option<Arc<dyn ChildWaitPermit>>,
 }
@@ -281,9 +282,15 @@ impl<'a> RunCtx<'a> {
             process_group: None,
             te_binding: None,
             scratch_base: None,
+            authority_scope: None,
             child_dispatcher: None,
             wait_permit: None,
         }
+    }
+
+    pub fn with_authority_scope(mut self, scope: Option<String>) -> Self {
+        self.authority_scope = scope.filter(|s| !s.trim().is_empty());
+        self
     }
 
     pub fn with_child_dispatcher(mut self, d: Arc<dyn ChildDispatcher>) -> Self { self.child_dispatcher = Some(d); self }
@@ -348,6 +355,11 @@ impl<'a> RunCtx<'a> {
     #[inline]
     pub fn te_binding(&self) -> Option<&'a TeBinding> {
         self.te_binding
+    }
+
+    #[inline]
+    pub fn authority_scope(&self) -> Option<&str> {
+        self.authority_scope.as_deref()
     }
 
     #[inline] pub fn child_dispatcher(&self) -> Option<&Arc<dyn ChildDispatcher>> { self.child_dispatcher.as_ref() }

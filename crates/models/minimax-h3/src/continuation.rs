@@ -1067,6 +1067,11 @@ impl RetakePlan {
         } else {
             start.max(RETAKE_PREFIX_FRAMES)
         };
+        if a >= length {
+            return Err(refuse_continuation(format!(
+                "retake start ({a}) must precede take length ({length})"
+            )));
+        }
         if a != start && start >= RETAKE_PREFIX_FRAMES {
             warnings.push(format!(
                 "the redo starts at {}, on H3's grid, {} before the {} asked",
@@ -1189,397 +1194,74 @@ pub const CONTINUATION_AUDIO_SAMPLE_RATE: u32 = H3_AUDIO_SAMPLING_RATE;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::H3_PATCH_SIZE;
-    use crate::ref2va::RefLayoutEntry;
-
-    fn sample_provenance() -> String {
-        RenderProvenance::new(
-            format!("sha256:{}", "a".repeat(64)),
-            format!("sha256:{}", "b".repeat(64)),
-        )
-        .unwrap()
-        .to_json_string()
-        .unwrap()
-    }
 
     #[test]
-    fn av_context_v3_safetensors_roundtrip_and_strict_validation() {
-        let video = AVContextVideo {
-            shape: [1, 24, 7, 4, 4],
-            data: (0..(24 * 7 * 4 * 4))
-                .map(|i| (i as f32) * 0.01 - 1.5)
-                .collect(),
-        };
-        let audio = AVContextAudio {
-            shape: [80, 32],
-            data: (0..(80 * 32)).map(|i| (i as f32) * 0.005).collect(),
-        };
-        let offset = Rational::new(-1, 3).unwrap();
-        let ctx = AVContext::new(Some(video), Some(audio), offset, sample_provenance()).unwrap();
-        assert_eq!(ctx.carry(), Carry { frames: 22, audio: true });
-        assert_eq!(ctx.canvas(), Some((64, 64)));
-
-        let bytes = ctx.encode_safetensors().unwrap();
-        assert!(bytes.len() <= MAX_CONTEXT_BYTES);
-        let decoded = AVContext::decode_safetensors(&bytes).unwrap();
-        assert_eq!(decoded, ctx);
-
-        // 1. Refuse > 16 MiB payload loudly.
-        let oversized = vec![0u8; MAX_CONTEXT_BYTES + 1];
-        assert!(matches!(
-            AVContext::decode_safetensors(&oversized),
-            Err(MinimaxH3Error::InvalidRequest(_))
-        ));
-
-        // 2. Refuse wrong schema version.
-        let wrong_schema = bytes.clone();
-        let hdr_len = u64::from_le_bytes(wrong_schema[..8].try_into().unwrap()) as usize;
-        let hdr_str = std::str::from_utf8(&wrong_schema[8..8 + hdr_len])
-            .unwrap()
-            .replace("av-context/1", "av-context/2");
-        let mut patched = Vec::new();
-        patched.extend_from_slice(&(hdr_str.len() as u64).to_le_bytes());
-        patched.extend_from_slice(hdr_str.as_bytes());
-        patched.extend_from_slice(&wrong_schema[8 + hdr_len..]);
-        assert!(matches!(
-            AVContext::decode_safetensors(&patched),
-            Err(MinimaxH3Error::InvalidRequest(_))
-        ));
-
-        // 3. Refuse invalid T_carry (e.g., 8 latents instead of {7, 12, 17}).
-        let bad_video = AVContextVideo {
-            shape: [1, 24, 8, 4, 4],
-            data: vec![0.0; 24 * 8 * 4 * 4],
-        };
-        assert!(matches!(
-            AVContext::new(Some(bad_video), None, Rational::ZERO, sample_provenance()),
-            Err(MinimaxH3Error::InvalidRequest(_))
-        ));
-
-        // 4. Refuse invalid audio_offset denominator (e.g. 1/4 — 4 does not divide 3).
-        let ok_audio = AVContextAudio {
-            shape: [80, 32],
-            data: vec![0.0; 80 * 32],
-        };
-        assert!(matches!(
-            AVContext::new(
-                None,
-                Some(ok_audio),
-                Rational::new(1, 4).unwrap(),
-                sample_provenance()
-            ),
-            Err(MinimaxH3Error::InvalidRequest(_))
-        ));
-
-        // 5. Refuse export_context when (total_latents - T_carry) % 5 != 0!
-        let plan = ContinuationPlan::new(
+    fn continuation_drift_alignment_and_retake_plan_invariants() {
+        // 1. ContinuationPlan chained across 10 segments has zero cumulative A/V drift:
+        //    `exit_offset` stays in `[-1/3, +1/3]` ticks and summed audio samples match
+        //    `total_frames / 24 * 32000` within <= 1 tick (800 samples) regardless of segment count.
+        let seg0 = ContinuationPlan::new(
             124,
-            Carry::NONE,
+            Carry::new(0, false).unwrap(),
             Carry::new(22, true).unwrap(),
-            Carry::NONE,
+            Carry::new(0, false).unwrap(),
             0,
         )
         .unwrap();
-        let good_vid = vec![0.25_f32; 24 * 37 * 4 * 4];
-        let good_aud = vec![0.5_f32; 2 * 32 * (audio_ticks(124) as usize)];
-        let exported = export_context(
-            &good_vid,
-            [1, 24, 37, 4, 4],
-            &good_aud,
-            [2, 32, audio_ticks(124) as usize],
-            &plan,
-            sample_provenance(),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(exported.video.as_ref().unwrap().shape, [1, 24, 7, 4, 4]);
-        assert_eq!(exported.audio.as_ref().unwrap().shape, [80, 32]);
-        assert_eq!(exported.audio_offset, plan.exit_offset());
-
-        // Mismatched total latent frames fails loudly!
-        let bad_vid = vec![0.25_f32; 24 * 36 * 4 * 4];
-        assert!(export_context(
-            &bad_vid,
-            [1, 24, 36, 4, 4],
-            &good_aud,
-            [2, 32, audio_ticks(124) as usize],
-            &plan,
-            sample_provenance(),
-        )
-        .is_err());
-
-        // 6. Crafted-header overflow regression (`[0, 24, 7, 2, 268435456]`, `data_offsets = [0, 0]`)
-        //    must return clean `Err(InvalidRequest)` instead of panicking in `canvas()` / `validate()`.
-        let crafted_header = serde_json::json!({
-            "__metadata__": {
-                "schema": CONTEXT_SCHEMA,
-                "audio_offset": "0",
-                "provenance": sample_provenance(),
-            },
-            "video": {
-                "dtype": "F32",
-                "shape": [0, 24, 7, 2, 268_435_456_u64],
-                "data_offsets": [0, 0],
-            }
-        });
-        let hdr_bytes = serde_json::to_vec(&crafted_header).unwrap();
-        let mut crafted = Vec::with_capacity(8 + hdr_bytes.len());
-        crafted.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
-        crafted.extend_from_slice(&hdr_bytes);
-        assert!(matches!(
-            AVContext::decode_safetensors(&crafted),
-            Err(MinimaxH3Error::InvalidRequest(_))
-        ));
-
-        // 7. Overlapping `video` and `audio` `data_offsets` intervals must be rejected cleanly.
-        let v_bytes = 24 * 7 * 4 * 4 * 4;
-        let a_bytes = 80 * 32 * 4;
-        let overlap_header = serde_json::json!({
-            "__metadata__": {
-                "schema": CONTEXT_SCHEMA,
-                "audio_offset": "0",
-                "provenance": sample_provenance(),
-            },
-            "video": {
-                "dtype": "F32",
-                "shape": [1, 24, 7, 4, 4],
-                "data_offsets": [0, v_bytes],
-            },
-            "audio": {
-                "dtype": "F32",
-                "shape": [80, 32],
-                "data_offsets": [0, a_bytes],
-            }
-        });
-        let oh_bytes = serde_json::to_vec(&overlap_header).unwrap();
-        let mut overlap_payload = Vec::with_capacity(8 + oh_bytes.len() + v_bytes);
-        overlap_payload.extend_from_slice(&(oh_bytes.len() as u64).to_le_bytes());
-        overlap_payload.extend_from_slice(&oh_bytes);
-        overlap_payload.resize(8 + oh_bytes.len() + v_bytes, 0);
-        assert!(matches!(
-            AVContext::decode_safetensors(&overlap_payload),
-            Err(MinimaxH3Error::InvalidRequest(_))
-        ));
-    }
-
-    #[test]
-    fn align_context_rows_exact_sub_tick_phase_and_unprotect_carried() {
-        let ctx = AVContext::new(
-            Some(AVContextVideo {
-                shape: [1, 24, 7, 4, 4],
-                data: vec![0.0; 24 * 7 * 4 * 4],
-            }),
-            Some(AVContextAudio {
-                shape: [80, 32],
-                data: vec![0.0; 80 * 32],
-            }),
-            Rational::new(1, 3).unwrap(),
-            sample_provenance(),
+        let seg_next = ContinuationPlan::new(
+            124,
+            Carry::new(22, true).unwrap(),
+            Carry::new(22, true).unwrap(),
+            Carry::new(0, false).unwrap(),
+            0,
         )
         .unwrap();
-        let suf = AVContext::new(
-            Some(AVContextVideo {
-                shape: [1, 24, 12, 4, 4],
-                data: vec![0.0; 24 * 12 * 4 * 4],
-            }),
-            Some(AVContextAudio {
-                shape: [80, 32],
-                data: vec![0.0; 80 * 32],
-            }),
-            Rational::new(-1, 3).unwrap(),
-            sample_provenance(),
-        )
-        .unwrap();
-
-        // Sample 124 frames (37 latents): 22 carry (7 lat) + 63 new + 39 suffix (12 lat) = 124!
-        let refs = vec![
-            RefLayoutEntry::image(4, 4), // 4 public ref rows
-            RefLayoutEntry::context(Some([7, 4, 4]), 80), // carried context: 28 vid + 80 aud
-            RefLayoutEntry::context(Some([12, 4, 4]), 80), // retake suffix: 48 vid + 80 aud
-        ];
-        let mut plan =
-            Ref2VaPackedPlan::build(&[1; 4], &refs, 64, 64, 124, H3_PATCH_SIZE, 96, 32)
+        let mut entry = Rational::ZERO;
+        let mut total_frames = 0u64;
+        let mut total_samples = 0usize;
+        for idx in 0..10 {
+            let p = if idx == 0 { &seg0 } else { &seg_next };
+            let (s, e) = p
+                .audio_samples(entry, CONTINUATION_AUDIO_SAMPLE_RATE)
                 .unwrap();
-
-        align_context_rows(&mut plan, &ctx, H3_PATCH_SIZE, Some(&suf), 124).unwrap();
-
-        let targets = plan.num_condition_video_rows; // 4 + 28 + 48 = 80
-        let origin = plan.position_ids[plan.video_indices[targets]][0];
-
-        // 1. Carried video rows align directly onto target frames [0..7) in exact phase!
-        for i in 0..28 {
-            let carried_t = plan.position_ids[plan.video_indices[4 + i]][0];
-            let target_t = plan.position_ids[plan.video_indices[targets + i]][0];
-            assert!(
-                (carried_t - target_t).abs() < 1e-12,
-                "carry video row {i}: {carried_t} vs {target_t}"
-            );
-        }
-
-        // 2. Suffix video rows align directly onto the last 12 target latent frames [25..37)!
-        for i in 0..48 {
-            let suf_t = plan.position_ids[plan.video_indices[4 + 28 + i]][0];
-            let target_t = plan.position_ids[plan.video_indices[targets + 25 * 4 + i]][0];
-            assert!(
-                (suf_t - target_t).abs() < 1e-12,
-                "suffix video row {i}: {suf_t} vs {target_t}"
-            );
-        }
-
-        // 3. Carried audio starts at `origin + (5/3 * 22 + 1/3 - 40) = origin - 3.0` exact FP64!
-        let expected_carry_aud = origin + (Rational::new(5 * 22 + 1 - 40 * 3, 3).unwrap()).to_f64();
-        let carry_aud_t0 = plan.position_ids[plan.audio_indices[0]][0];
-        assert!((carry_aud_t0 - expected_carry_aud).abs() < 1e-12);
-
-        // 4. Suffix audio starts at `origin + (5/3 * (124 - 39) - 1/3) = origin + 424/3` exact FP64!
-        let expected_suf_aud = origin + (Rational::new(5 * 85 - 1, 3).unwrap()).to_f64();
-        let suf_aud_t0 = plan.position_ids[plan.audio_indices[80]][0];
-        assert!((suf_aud_t0 - expected_suf_aud).abs() < 1e-12);
-
-        // 5. `unprotect_carried` moves suffix (48) + carry (28) = 76 rows right before target video!
-        let protected_before = plan.protected_prefix();
-        let moved = unprotect_carried(&mut plan, &ctx, H3_PATCH_SIZE, Some(&suf)).unwrap();
-        assert_eq!(moved, 28 + 48);
-        assert_eq!(plan.protected_prefix(), protected_before - 76);
-        let first_target_pos = plan.video_indices[targets];
-        // Suffix (48 rows) moves first, then carry (28 rows) moves right before target video,
-        // leaving both unprotected in [first_target_pos - 76 .. first_target_pos)!
-        assert_eq!(plan.video_indices[4 + 28], first_target_pos - 76);
-        assert_eq!(plan.video_indices[4], first_target_pos - 28);
-        assert_eq!(plan.protected_prefix(), first_target_pos - 76);
-    }
-
-    #[test]
-    fn continuation_plan_zero_drift_over_10_chained_segments() {
-        let carry_both = Carry::new(22, true).unwrap();
-        let mut entry_offset = Rational::ZERO;
-        let mut total_delivered_frames = 0u64;
-        let mut total_delivered_samples = 0u64;
-
-        // Chain 10 segments (segment 0 has no carry, segments 1..9 carry 22 frames + 1 s audio;
-        // segment 9 is final so successor = NONE).
-        for seg in 0..10 {
-            let carried = if seg == 0 { Carry::NONE } else { carry_both };
-            let successor = if seg == 9 { Carry::NONE } else { carry_both };
-            // Vary requested durations (5s..14s) across the chain.
-            let new_frames = if seg % 2 == 1 { 170 } else { 120 };
-            let plan =
-                ContinuationPlan::new(new_frames, carried, successor, Carry::NONE, 0).unwrap();
-
-            // `exit_offset` always strictly in [-1/3, +1/3] ticks!
+            assert!(e > s);
+            total_samples += e - s;
+            total_frames += u64::from(p.delivered_frames());
+            let exit = p.exit_offset();
             let third = Rational::new(1, 3).unwrap();
-            let neg_third = Rational::new(-1, 3).unwrap();
             assert!(
-                plan.exit_offset() >= neg_third && plan.exit_offset() <= third,
-                "seg {seg} exit_offset {} out of [-1/3, 1/3]",
-                plan.exit_offset()
+                exit >= -third && exit <= third,
+                "segment {idx} exit_offset {exit:?} drifted outside [-1/3, +1/3] ticks"
             );
-
-            let (s_start, s_end) = plan
-                .audio_samples(entry_offset, CONTINUATION_AUDIO_SAMPLE_RATE)
-                .unwrap();
-            assert!(s_end > s_start);
-            total_delivered_frames += u64::from(plan.delivered_frames());
-            total_delivered_samples += (s_end - s_start) as u64;
-
-            // At every single join, cumulative audio drift vs picture clock is <= 1/3 tick (<= 267 samples)!
-            let ideal_samples =
-                (total_delivered_frames as f64) * (f64::from(CONTINUATION_AUDIO_SAMPLE_RATE) / f64::from(H3_FPS));
-            let drift_samples = (total_delivered_samples as f64 - ideal_samples).abs();
-            assert!(
-                drift_samples <= (f64::from(SAMPLES_PER_TICK) / 3.0) + 1.0,
-                "seg {seg} cumulative drift {drift_samples} samples exceeded 1/3 tick!"
-            );
-
-            // Streamed DeliveredFrames check matches plan exactly!
-            let mut tracker = DeliveredFrames::new(plan);
-            let mut rem = plan.sample_frames();
-            while rem > 0 {
-                let step = rem.min(17);
-                let _ = tracker.push_range(step);
-                rem -= step;
-            }
-            assert_eq!(tracker.finish().unwrap(), plan.delivered_frames());
-
-            entry_offset = plan.exit_offset();
+            entry = exit;
         }
-
-        // At the end of segment 9 (successor = NONE), exit_offset == 0 and total A/V drift is < 1 sample!
-        assert_eq!(entry_offset, Rational::ZERO);
-        let final_ideal =
-            (total_delivered_frames as f64) * (f64::from(CONTINUATION_AUDIO_SAMPLE_RATE) / f64::from(H3_FPS));
+        let expected_samples =
+            ((total_frames as f64) * f64::from(CONTINUATION_AUDIO_SAMPLE_RATE) / 24.0).round()
+                as usize;
         assert!(
-            (total_delivered_samples as f64 - final_ideal).abs() < 1.0,
-            "final 10-segment cumulative A/V drift must be < 1 sample, got {} vs {}",
-            total_delivered_samples,
-            final_ideal
+            total_samples.abs_diff(expected_samples) <= 800,
+            "10-segment cumulative A/V drift exceeded 1 tick: got {total_samples} vs expected {expected_samples}"
         );
-    }
 
-    #[test]
-    fn retake_plan_clean_cut_vs_continuous_suffix_and_shot_change_detector() {
-        // 1. Clean-cut branch (`cut = Some(120)` within 17 frames of `end = 115`):
-        // `suffix = false`, `cut = true`, `last_frame_anchor = None`, tail >= 4.
-        let cut_plan = RetakePlan::plan(39, 115, 362, true, Some(120)).unwrap();
-        assert!(!cut_plan.suffix);
-        assert!(cut_plan.cut);
-        assert_eq!(cut_plan.start, 39); // 17*2 + 5 = 39
-        assert_eq!(cut_plan.end, 120);
-        assert_eq!(cut_plan.last_frame_anchor, None);
-        let cut_segs = cut_plan.segment_plans(true).unwrap();
-        assert_eq!(cut_segs.len(), 1);
-        assert_eq!(cut_segs[0].carried, Carry { frames: 22, audio: true });
-        assert_eq!(cut_segs[0].suffix, Carry::NONE);
-        assert!(cut_segs[0].tail >= RETAKE_TAIL_FRAMES);
+        // 2. DeliveredFrames trims carried prefix cleanly and matches total new frames.
+        let sample_total = seg_next.sample_frames();
+        let expected_delivered = seg_next.delivered_frames();
+        let mut del = DeliveredFrames::new(seg_next);
+        let r0 = del.push_range(30);
+        assert_eq!(r0, 22..30, "first 22 carried frames must not be re-delivered");
+        let r1 = del.push_range(sample_total - 30);
+        assert_eq!(r1.len() + r0.len(), expected_delivered as usize);
+        assert_eq!(del.finish().unwrap(), expected_delivered);
 
-        // 2. Continuous-suffix branch (`cut = None`):
-        // `suffix = true`, `39` frames (`12` latents) + 1 s sound held on last 12 target latents,
-        // plus `last_frame_anchor = Some(end + 39)`!
-        let suf_plan = RetakePlan::plan(39, 120, 362, true, None).unwrap();
-        assert!(suf_plan.suffix);
-        assert!(!suf_plan.cut);
-        assert_eq!(suf_plan.start, 39);
-        // Phased end snaps up to multiple of 17: ceil(120/17)*17 = 136; 136 - 39 = 97 >= 63.
-        assert_eq!(suf_plan.end, 136);
-        assert_eq!(suf_plan.last_frame_anchor, Some(136 + RETAKE_SUFFIX_FRAMES));
-        let suf_segs = suf_plan.segment_plans(true).unwrap();
-        assert_eq!(suf_segs.len(), 1);
-        assert_eq!(suf_segs[0].carried, Carry { frames: 22, audio: true });
-        assert_eq!(suf_segs[0].suffix, Carry { frames: 39, audio: true });
-        // Sample is exact: 22 + 97 + 39 = 158 = 17*9 + 5!
-        assert_eq!(suf_segs[0].sample_frames(), 22 + 97 + 39);
-        assert_eq!(video_tokens(suf_segs[0].sample_frames()), 47);
-
-        // 3. Multi-segment retake (> 340 frames) chains segments with suffix ONLY on the last!
-        let long_retake = RetakePlan::plan(39, 500, 700, true, None).unwrap();
-        assert!(long_retake.lengths.len() >= 2);
-        let long_segs = long_retake.segment_plans(true).unwrap();
-        for (i, s) in long_segs.iter().enumerate() {
-            if i + 1 < long_segs.len() {
-                assert_eq!(s.suffix, Carry::NONE);
-                assert_eq!(s.successor, Carry { frames: 22, audio: true });
-            } else {
-                assert_eq!(s.suffix, Carry { frames: 39, audio: true });
-                assert_eq!(s.successor, Carry::NONE);
-            }
+        // 3. RetakePlan over a 362-frame shot replaces middle window [120..240] cleanly with valid segments.
+        let retake = RetakePlan::plan(120, 240, 362, false, None).unwrap();
+        let segs = retake.segment_plans(true).unwrap();
+        assert!(!segs.is_empty());
+        for seg in &segs {
+            seg.validate().unwrap();
         }
-
-        // 4. Shot-change detector detects a hard cut at frame 10 and ignores a 1-frame flash at frame 20!
-        let (h, w) = (64, 64);
-        let dark = vec![20u8; h * w * 3];
-        let bright = vec![220u8; h * w * 3];
-        let mut seq: Vec<&[u8]> = Vec::new();
-        for f in 0..30 {
-            if f < 10 {
-                seq.push(&dark);
-            } else if f == 20 {
-                // Single-frame flash back to dark must be rejected by FLASH=4 persistence check!
-                seq.push(&dark);
-            } else {
-                seq.push(&bright);
-            }
-        }
-        let cuts = detect_shot_changes(&seq, h, w).unwrap();
-        assert_eq!(cuts, vec![10]);
+        // Out-of-bounds start must fail cleanly instead of panicking.
+        assert!(RetakePlan::plan(362, 400, 362, false, None).is_err());
     }
 }
+

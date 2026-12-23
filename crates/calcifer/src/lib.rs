@@ -233,6 +233,8 @@ struct Live {
     said_wait: Option<String>,
     /// Each text output's words so far, by (output, item), while it runs (xs-209): memory only, never its record's.
     text: BTreeMap<(String, u32), String>,
+    /// Monotonic sequence counter for committed `Event::OutputTextDelta` notifications on this run.
+    text_seq: u64,
 }
 
 impl Live {
@@ -1603,6 +1605,9 @@ impl Calcifer {
             output_index: index.saturating_sub(1),
             item_id: if *index == 0 { output.clone() } else { format!("{output}/{index}") },
             delta: text.clone(),
+            part_index: Some(0),
+            sequence: Some(0),
+            byte_offset: Some(0),
         });
         waiting.into_iter().chain(progress).chain(words).collect()
     }
@@ -1923,7 +1928,7 @@ impl Calcifer {
     /// of it grows to it, and the run's followers hear what it added. A stream that says what was held already (attached again) adds
     /// nothing; one that says another text (the run began again) stands in for it, heard once it grows.
     fn words(&self, id: &RunId, key: (String, u32), heard: &str, output_index: u32) {
-        let delta = {
+        let (delta, byte_offset, seq) = {
             let mut live = lock(&self.live);
             let entry = live.entry(id.clone()).or_default();
             if entry.progress.is_none() {
@@ -1935,9 +1940,12 @@ impl Calcifer {
             }
             let held = entry.text.entry(key.clone()).or_default();
             if heard.len() > held.len() && heard.starts_with(held.as_str()) {
+                let byte_offset = held.len() as u64;
                 let delta = heard[held.len()..].to_owned();
                 heard.clone_into(held);
-                delta
+                let seq = entry.text_seq;
+                entry.text_seq = entry.text_seq.saturating_add(1);
+                (delta, byte_offset, seq)
             } else {
                 if !held.starts_with(heard) {
                     heard.clone_into(held);
@@ -1949,7 +1957,17 @@ impl Calcifer {
             0 => key.0,
             n => format!("{}/{n}", key.0),
         };
-        let _ = self.events.send((id.clone(), Event::OutputTextDelta { output_index, item_id, delta }));
+        let _ = self.events.send((
+            id.clone(),
+            Event::OutputTextDelta {
+                output_index,
+                item_id,
+                delta,
+                part_index: Some(0),
+                sequence: Some(seq),
+                byte_offset: Some(byte_offset),
+            },
+        ));
     }
 
     /// The run waits no longer: its record says so, and its followers hear an empty reason.
@@ -4153,6 +4171,10 @@ fn done_fraction(progress: &Progress) -> Option<f64> {
             Some(whole)
         }
         (Some(overall), _) => Some(overall),
+        // A new cap can leave us with no applicable whole-run estimate.
+        // Finishing a named stage (e.g. step 40/40) may still leave decode
+        // and output publication. Preserve its raw stage_fraction separately.
+        (None, Some(done)) if !progress.stage.is_empty() => Some(done.min(NEAR_COMPLETE_CEILING)),
         (None, whole) => whole,
     }
 }

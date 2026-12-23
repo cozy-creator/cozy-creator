@@ -106,11 +106,6 @@ const QUANTIZE_WEIGHTS_OUTPUTS: &[WeightsOutputSpec] = &[
         max_bytes: Some(9007199254740991),
         mime_type: Some("application/vnd.cozy.model-manifest"),
     },
-    WeightsOutputSpec {
-        output_id: "w4a8",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
 ];
 
 const ENTRYPOINTS: &[EntrypointSpec] = &[
@@ -269,31 +264,6 @@ const RECIPES: &[RecipeSpec] = &[
             exclude: &[],
             encodings: &[
                 ("transformer.transformer_blocks.*", "nvfp4"),
-            ],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
-    RecipeSpec {
-        name: "w4a8",
-        lane: "w4a8",
-        module: "minimax_h3_image.lanes",
-        export: "W4A8",
-        fingerprint: "sha256:70b4f1d12b84c763f27dd2d057e0930d29e82e30ec10de7a63956d0133581114",
-        calibrate: None,
-        model_class: "H3Image",
-        component_use: &[
-            ("decode", &["vae_decoder"]),
-            ("denoise", &["transformer"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "int8.convrot",
-            components: &["transformer", "vae_decoder"],
-            include: &["transformer.transformer_blocks.*.attn.to_[qkv].weight", "transformer.transformer_blocks.*.attn.to_out.0.weight", "transformer.transformer_blocks.*.ff.net.0.proj.weight", "transformer.transformer_blocks.*.ff.net.2.weight", "transformer.token_refiner.refiner_blocks.*.attn.to_[qkv].weight", "transformer.token_refiner.refiner_blocks.*.attn.to_out.0.weight", "transformer.token_refiner.refiner_blocks.*.ff.net.0.proj.weight", "transformer.token_refiner.refiner_blocks.*.ff.net.2.weight", "transformer.context_embedder.weight", "vae_decoder.decoder.transformer_blocks.*.attn.to_[qkv].weight", "vae_decoder.decoder.transformer_blocks.*.attn.to_out.0.weight", "vae_decoder.decoder.transformer_blocks.*.ff.net.0.proj.weight", "vae_decoder.decoder.transformer_blocks.*.ff.net.2.weight"],
-            exclude: &[],
-            encodings: &[
-                ("transformer.transformer_blocks.*", "w4a8.convrot"),
             ],
             output_precision: Some("preserve"),
             hook: None,

@@ -1730,8 +1730,9 @@ impl Runs {
         log.after = log.after.max(page.next_after);
         // The words its text outputs made since this follower last heard (xs-209), from memory, ahead of its outcome.
         let mut said = vec![];
-        for (output, index, delta) in self.service.engine.texts_after(&own, &mut log.heard) {
-            let delta = v1::OutputTextDelta::new(&output, index, delta, log.said);
+        for (output, index, byte_offset, delta) in self.service.engine.texts_after(&own, &mut log.heard) {
+            let delta = v1::OutputTextDelta::new(&output, index, delta, log.said)
+                .with_byte_offset(byte_offset);
             log.said += 1;
             said.push(v1::RunEvent { sequence: 0, at_ms: now_ms() as i64, event: v1::Event::OutputTextDelta(delta) });
         }

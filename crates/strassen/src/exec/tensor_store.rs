@@ -384,6 +384,8 @@ pub struct DeviceTensorStore {
     resident_tensor_bytes: u64,
     host_ram_tier_bytes: u64,
     host_ram_budget: Arc<varena::PinnedHostBudget>,
+    #[cfg(feature = "cuda")]
+    readback_staging: std::sync::Mutex<Option<crate::cuda_ffi::PinnedHostBuf>>,
 }
 
 impl Default for DeviceTensorStore {
@@ -421,6 +423,8 @@ impl DeviceTensorStore {
             resident_tensor_bytes: 0,
             host_ram_tier_bytes: 0,
             host_ram_budget,
+            #[cfg(feature = "cuda")]
+            readback_staging: std::sync::Mutex::new(None),
         }
     }
 
@@ -1107,8 +1111,45 @@ impl DeviceTensorStore {
                 })?;
                 let mut out = vec![0u8; len];
                 if !out.is_empty() {
-                    buf.download_sync(&mut out, cuda.compute_stream())
-                        .map_err(|e| map_cuda_store_err("readback_cuda_dtoh", entry.byte_len, e))?;
+                    const PINNED_READBACK_THRESHOLD: usize = 1024 * 1024;
+                    const PINNED_READBACK_CHUNK: usize = 32 * 1024 * 1024;
+                    let stream = cuda.compute_stream();
+                    let mut used_pinned = false;
+                    if len >= PINNED_READBACK_THRESHOLD
+                        && let Ok(mut guard) = self.readback_staging.lock()
+                    {
+                        let want = len.min(PINNED_READBACK_CHUNK);
+                        if guard.as_ref().is_none_or(|b| b.len() < want) {
+                            *guard = None;
+                            if let Ok(Some(buf_pinned)) =
+                                crate::cuda_ffi::PinnedHostBuf::try_alloc_zeroed_budgeted(
+                                    cuda.driver_arc(),
+                                    want,
+                                    &self.host_ram_budget,
+                                )
+                            {
+                                *guard = Some(buf_pinned);
+                            }
+                        }
+                        if let Some(pinned) = guard.as_mut() {
+                            let mut off = 0usize;
+                            while off < len {
+                                let n = (len - off).min(pinned.len());
+                                buf.download_at_sync(off, &mut pinned.as_mut_slice()[..n], stream)
+                                    .map_err(|e| {
+                                        map_cuda_store_err("readback_cuda_dtoh_pinned", n as u64, e)
+                                    })?;
+                                out[off..off + n].copy_from_slice(&pinned.as_slice()[..n]);
+                                off += n;
+                            }
+                            used_pinned = true;
+                        }
+                    }
+                    if !used_pinned {
+                        buf.download_sync(&mut out, stream).map_err(|e| {
+                            map_cuda_store_err("readback_cuda_dtoh", entry.byte_len, e)
+                        })?;
+                    }
                 }
                 Ok((out, true))
             }
@@ -1157,6 +1198,10 @@ impl DeviceTensorStore {
         self.states.clear();
         self.resident_tensor_bytes = 0;
         self.host_ram_tier_bytes = 0;
+        #[cfg(feature = "cuda")]
+        if let Ok(mut guard) = self.readback_staging.lock() {
+            *guard = None;
+        }
         self.generation
     }
 
@@ -1556,6 +1601,121 @@ impl DeviceTensorStore {
             cursor += len as u64;
         }
         Ok(())
+    }
+
+    pub fn copy_device_bytes_cpu(
+        &mut self,
+        dst: &DeviceTensorId,
+        dst_offset: usize,
+        src: &DeviceTensorId,
+        src_offset: usize,
+        len_bytes: usize,
+    ) -> Result<(), ExecError> {
+        if len_bytes == 0 {
+            return Ok(());
+        }
+        self.validate_handle(dst, None, None, "copy_device_bytes_cpu(dst)")?;
+        self.validate_handle(src, None, None, "copy_device_bytes_cpu(src)")?;
+        let src_bytes: Vec<u8> = {
+            let entry = self.lookup_entry(src, "copy_device_bytes_cpu(src)")?;
+            let arc = match &entry.backing {
+                TensorBacking::CpuResident(arc) | TensorBacking::HostRamTier { bytes: arc, .. } => {
+                    arc
+                }
+                #[cfg(feature = "cuda")]
+                TensorBacking::CudaDevice(_) => {
+                    return Err(ExecError::Backend {
+                        context: "copy_device_bytes_cpu".to_owned(),
+                        detail: "source backing is CudaDevice".to_owned(),
+                    });
+                }
+            };
+            let end = src_offset.checked_add(len_bytes).ok_or_else(|| ExecError::Backend {
+                context: "copy_device_bytes_cpu".to_owned(),
+                detail: "source range overflow".to_owned(),
+            })?;
+            arc.get(src_offset..end)
+                .ok_or_else(|| ExecError::Backend {
+                    context: "copy_device_bytes_cpu".to_owned(),
+                    detail: format!("source slice {src_offset}..{end} out of bounds {}", arc.len()),
+                })?
+                .to_vec()
+        };
+        let dst_entry = self.entries.get_mut(&dst.id).ok_or_else(|| ExecError::Backend {
+            context: "copy_device_bytes_cpu".to_owned(),
+            detail: "destination handle missing".to_owned(),
+        })?;
+        let arc = match &mut dst_entry.backing {
+            TensorBacking::CpuResident(arc) | TensorBacking::HostRamTier { bytes: arc, .. } => arc,
+            #[cfg(feature = "cuda")]
+            TensorBacking::CudaDevice(_) => {
+                return Err(ExecError::Backend {
+                    context: "copy_device_bytes_cpu".to_owned(),
+                    detail: "destination backing is CudaDevice".to_owned(),
+                });
+            }
+        };
+        let end = dst_offset.checked_add(len_bytes).ok_or_else(|| ExecError::Backend {
+            context: "copy_device_bytes_cpu".to_owned(),
+            detail: "destination range overflow".to_owned(),
+        })?;
+        let base_mut = Arc::make_mut(arc);
+        let dst_len = base_mut.len();
+        let dst_slice = base_mut.get_mut(dst_offset..end).ok_or_else(|| ExecError::Backend {
+            context: "copy_device_bytes_cpu".to_owned(),
+            detail: format!(
+                "destination slice {dst_offset}..{end} out of bounds {dst_len}"
+            ),
+        })?;
+        dst_slice.copy_from_slice(&src_bytes);
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn copy_device_bytes_cuda(
+        &mut self,
+        cuda: &CudaEngineInner,
+        dst: &DeviceTensorId,
+        dst_offset: usize,
+        src: &DeviceTensorId,
+        src_offset: usize,
+        len_bytes: usize,
+    ) -> Result<(), ExecError> {
+        if len_bytes == 0 {
+            return Ok(());
+        }
+        self.validate_handle(dst, None, None, "copy_device_bytes_cuda(dst)")?;
+        self.validate_handle(src, None, None, "copy_device_bytes_cuda(src)")?;
+        let (dst_ptr, dst_len, src_ptr, src_len) = {
+            let d_entry = self.lookup_entry(dst, "copy_device_bytes_cuda(dst)")?;
+            let s_entry = self.lookup_entry(src, "copy_device_bytes_cuda(src)")?;
+            match (&d_entry.backing, &s_entry.backing) {
+                (TensorBacking::CudaDevice(db), TensorBacking::CudaDevice(sb)) => {
+                    (db.ptr(), db.bytes(), sb.ptr(), sb.bytes())
+                }
+                _ => {
+                    return self.copy_device_bytes_cpu(
+                        dst, dst_offset, src, src_offset, len_bytes,
+                    );
+                }
+            }
+        };
+        if dst_offset.saturating_add(len_bytes) > dst_len
+            || src_offset.saturating_add(len_bytes) > src_len
+        {
+            return Err(ExecError::Backend {
+                context: "copy_device_bytes_cuda".to_owned(),
+                detail: format!(
+                    "out-of-bounds copy dst={dst_offset}+{len_bytes}/{dst_len} src={src_offset}+{len_bytes}/{src_len}"
+                ),
+            });
+        }
+        cuda.dtod_async(
+            dst_ptr.saturating_add(dst_offset as u64),
+            src_ptr.saturating_add(src_offset as u64),
+            len_bytes,
+        )
+        .map_err(|e| map_cuda_store_err("copy_device_bytes_cuda", len_bytes as u64, e))
     }
 
     pub fn abort_state(

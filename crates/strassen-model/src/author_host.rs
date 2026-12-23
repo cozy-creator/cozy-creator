@@ -7,9 +7,10 @@
 
 #![forbid(unsafe_code)]
 
-use std::cell::RefCell;
+use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::path::Path;
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -20,37 +21,44 @@ use std::time::Duration;
 use cozy_plugin_spec::ImageFormat;
 use serde::Serialize;
 use strassen::Engine;
-use strassen::adapter::LoraSet;
+use strassen::adapter::{LoraAdapter, LoraSet};
 use strassen::engine::WarmCacheReclaimGuard;
 use strassen::author::facade::{SessionRequestHost, with_request};
 use strassen::author::{
-    AdapterOverlay, ArtifactStore, AuthorError, AuthorResult, AuthorSession, CheckpointMount,
-    CheckpointWeightStore, ComputeHost, EncodedHostOutput, HostTensor, LayerPack, Media,
-    OperationId, OperationRegistry, RequestSpec, Tap, Template, TextEncode, TextEncoderRole,
-    TextMeta, TokenKind, WeightSlot,
+    AdapterOverlay, Artifact, ArtifactStore, AuthorError, AuthorResult, AuthorSession,
+    CheckpointMount, CheckpointWeightStore, ComputeHost, EncodedHostOutput, HostTensor, LayerPack,
+    Media, OperationId, OperationRegistry, RequestSpec, SidecarArtifactSpec, Tap, Template,
+    TextEncode, TextEncoderRole, TextMeta, TokenKind, Video, WeightResolver, WeightSlot,
+    hf_llm_to_gguf_key,
 };
 use strassen::exec::{
     BakedWeightCache, ExecError, HardwareBudget, LiveBackendConfig, LiveExecBackend,
     PinnedDmaConfig, compute_lora_set_digest,
 };
-use strassen::prelude::{DType, HostImage, Image, Images, Request, TensorDesc};
+use strassen::prelude::{DType, HostImage, Image, Images, Part, RationalFps, Request, TensorDesc, TextDelta, VideoSpec};
 use strassen::tokenizer::Tokenizer;
 use strassen_components::vae::autoencoder_kl_net::mount_autoencoder_kl_slot;
 use strassen_components::vae::{QwenImage21VaeConfig, mount_qwen_image_vae_bf16};
-use strassen_media::image::decode_image_file_rgba;
+use strassen_media::image::{decode_image_file_rgb, decode_image_file_rgba};
+use strassen_media::mux::Mp4Reader;
+use strassen_media::resize::{RoundingMode, resize_lanczos3_rgb8};
 
-use crate::ctx::RunCtx;
+use crate::ctx::{EmittedSidecar, RunCtx, RunProgressSink};
 use crate::entrypoint_pkg::{
-    EntrypointMountPlan, EntrypointPrepareHints, SlotMountKind,
+    EntrypointMountPlan, EntrypointPrepareHints, SlotMountKind, StagedMediaRegistration,
+    StagedVideoRegistration,
 };
 use crate::error::{ModelError, Result};
 use crate::native_llm::{
-    MountedNativeLlm, find_sibling_mmproj_gguf, inspect_cozytensors_te_arch, inspect_gguf_te_arch,
+    MountedNativeLlm, check_generative_llm_checkpoint_header, find_sibling_mmproj_gguf,
+    inspect_cozytensors_te_arch, inspect_gguf_te_arch, load_checkpoint_system_prompt,
     mount_cozytensors_llm_into_store, mount_gguf_llm_into_store,
 };
+use crate::oracle::TapSample;
 use crate::preview::PreviewFrame;
 use crate::text_encoder::{
-    TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest, TextEncodeRgbImage, TextEncoderService,
+    TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest, TextEncodeRgbImage,
+    TextEncodeVideoClip, TextEncoderService,
 };
 use crate::weights::{VRAM_BUDGET_BYTES_RESOURCE_KEY, VRAM_CAP_BYTES_RESOURCE_KEY, WeightSlots};
 
@@ -85,16 +93,284 @@ fn block_on<F: Future>(fut: F) -> F::Output {
     }
 }
 
-fn map_author_error(err: AuthorError) -> ModelError {
+pub(crate) fn map_author_error(err: AuthorError) -> ModelError {
     match err {
-        AuthorError::Cancelled | AuthorError::Exec(ExecError::Cancelled) => ModelError::Cancelled,
+        AuthorError::Cancelled
+        | AuthorError::Exec(ExecError::Cancelled)
+        | AuthorError::Strassen(strassen::Error::Cancelled) => ModelError::Cancelled,
         // Child-local cancel MUST NOT be conflated with parent request cancellation (R-A S9).
         AuthorError::ChildCancelled { call_index } => {
             ModelError::Execution(format!("child operation {call_index} cancelled"))
         }
+        AuthorError::Exec(
+            err @ (ExecError::OutOfMemory { .. } | ExecError::LadderExhausted { .. }),
+        ) => ModelError::Strassen(strassen::Error::OutOfMemory(err.to_string())),
+        AuthorError::ResourceExhausted(msg) => {
+            ModelError::Strassen(strassen::Error::OutOfMemory(msg))
+        }
+        AuthorError::Exec(ExecError::Backend { context, detail }) => {
+            ModelError::Strassen(strassen::Error::Kernel(format!("{context}: {detail}")))
+        }
+        AuthorError::InvalidOp { ref detail, .. }
+            if detail.contains("context_length_exceeded") =>
+        {
+            ModelError::InvalidInput(detail.clone())
+        }
+        AuthorError::Unsupported { op, detail } => {
+            ModelError::Strassen(strassen::Error::Unsupported(format!("{op}: {detail}")))
+        }
+        AuthorError::Exec(ExecError::Unsupported { context, detail }) => {
+            ModelError::Strassen(strassen::Error::Unsupported(format!("{context}: {detail}")))
+        }
         AuthorError::Strassen(e) => ModelError::from(e),
         other => ModelError::Execution(other.to_string()),
     }
+}
+
+pub(crate) fn fit_resize_rgb8_lanczos(
+    rgb: Vec<u8>,
+    w: u32,
+    h: u32,
+    max_edge: u32,
+) -> Result<(u32, u32, Vec<u8>)> {
+    let longest = w.max(h);
+    if max_edge == 0 || longest <= max_edge {
+        return Ok((w, h, rgb));
+    }
+    let scale = f64::from(max_edge) / f64::from(longest);
+    let dw = (f64::from(w) * scale).round().max(1.0) as u32;
+    let dh = (f64::from(h) * scale).round().max(1.0) as u32;
+    if (dw, dh) == (w, h) {
+        return Ok((w, h, rgb));
+    }
+    let resized = resize_lanczos3_rgb8(
+        &rgb,
+        w as usize,
+        h as usize,
+        dw as usize,
+        dh as usize,
+        RoundingMode::TiesToEven,
+    )
+    .map_err(|e| ModelError::Execution(format!("resize staged image to {dw}x{dh}: {e}")))?;
+    Ok((dw, dh, resized))
+}
+
+/// Stage declared images (with optional Lanczos3 max-edge resize) and videos (with real `ffprobe`
+/// source FPS + per-frame `frame_times`) into the caller-owned artifact store.
+pub(crate) fn stage_entrypoint_media_into_store(
+    artifacts: &Arc<Mutex<ArtifactStore>>,
+    images: &[StagedMediaRegistration],
+    image_max_edge: Option<u32>,
+    videos: &[StagedVideoRegistration],
+    default_vision_fps: f64,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<()> {
+    for staged in images {
+        if !staged.media_type.is_empty() && !staged.media_type.starts_with("image/") {
+            continue;
+        }
+        let (host_img, raw_bytes) = if let Some(lim) = image_max_edge {
+            let (width, height, rgb) = decode_image_file_rgb(&staged.path).map_err(|e| {
+                ModelError::Execution(format!(
+                    "decode staged image `{}` ({}): {e}",
+                    staged.artifact_id,
+                    staged.path.display()
+                ))
+            })?;
+            let (width, height, rgb, raw_bytes) = if width.max(height) > lim {
+                let (dw, dh, resized) = fit_resize_rgb8_lanczos(rgb, width, height, lim)?;
+                (dw, dh, resized, Vec::new())
+            } else {
+                let raw = std::fs::read(&staged.path).unwrap_or_default();
+                (width, height, rgb, raw)
+            };
+            (
+                HostImage::from_rgb8(width, height, rgb).map_err(map_author_error)?,
+                raw_bytes,
+            )
+        } else {
+            let (width, height, rgba) = decode_image_file_rgba(&staged.path).map_err(|e| {
+                ModelError::Execution(format!(
+                    "decode staged image `{}` ({}): {e}",
+                    staged.artifact_id,
+                    staged.path.display()
+                ))
+            })?;
+            let raw = std::fs::read(&staged.path).unwrap_or_default();
+            (
+                HostImage::from_rgba8(width, height, rgba).map_err(map_author_error)?,
+                raw,
+            )
+        };
+        artifacts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .register_staged_image_with_id(
+                &staged.artifact_id,
+                &staged.media_type,
+                host_img,
+                raw_bytes,
+            )
+            .map_err(map_author_error)?;
+    }
+    for vid in videos {
+        let source_fps = Mp4Reader::probe(&vid.path)
+            .ok()
+            .filter(|p| p.fps_num > 0 && p.fps_den > 0)
+            .map(|p| RationalFps::new(p.fps_num, p.fps_den))
+            .unwrap_or_else(|| {
+                let fps_num = ((default_vision_fps * 1000.0).round().max(1.0)) as u32;
+                RationalFps::new(fps_num, 1000)
+            });
+        let (frames, frame_times) = Mp4Reader::sample_video_frames_rgb8(
+            &vid.path,
+            vid.fps,
+            vid.min_frames,
+            vid.max_frames,
+            vid.max_edge,
+            vid.video_end,
+            Some(cancel),
+        )
+        .map_err(|e| {
+            ModelError::Execution(format!(
+                "decode staged video `{}` ({}): {e}",
+                vid.artifact_id,
+                vid.path.display()
+            ))
+        })?;
+        let first = frames.first().ok_or_else(|| {
+            ModelError::Execution(format!(
+                "staged video `{}` decoded 0 frames",
+                vid.artifact_id
+            ))
+        })?;
+        let (w, h) = (first.width as u32, first.height as u32);
+        let host_frames: Vec<HostTensor> = frames
+            .into_iter()
+            .map(|f| {
+                HostTensor::from_raw(
+                    TensorDesc::contiguous(vec![f.height, f.width, 3], DType::U8),
+                    f.data,
+                )
+                .map_err(map_author_error)
+            })
+            .collect::<Result<_>>()?;
+        let spec = VideoSpec::mp4(w, h, source_fps);
+        artifacts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .register_staged_video_with_id(&vid.artifact_id, &spec, host_frames, &frame_times, None)
+            .map_err(map_author_error)?;
+    }
+    Ok(())
+}
+
+/// Canonicalize & validate requested LLM LoRA adapters (e.g. `magic_prompt_lora`) against mounted
+/// weights in `store`, mapping HF PEFT keys -> mounted GGUF/Strassen keys and refusing empty or
+/// unmatched adapters loudly (NEVER silently ignoring LoRAs).
+pub(crate) fn canonicalize_llm_lora_set(
+    store: &CheckpointWeightStore,
+    slot_name: &str,
+    arch_label: &str,
+    loras: &LoraSet,
+) -> Result<LoraSet> {
+    let resolve_stem = |raw_target: &str| -> Option<String> {
+        let trimmed = raw_target.trim().trim_end_matches(".weight");
+        if store.contains(slot_name, &format!("{trimmed}.weight")) {
+            return Some(trimmed.to_owned());
+        }
+        let stripped = trimmed
+            .strip_prefix("base_model.model.")
+            .or_else(|| trimmed.strip_prefix("base_model."))
+            .unwrap_or(trimmed);
+        if store.contains(slot_name, &format!("{stripped}.weight")) {
+            return Some(stripped.to_owned());
+        }
+        if let Some(mapped) = hf_llm_to_gguf_key(&format!("{stripped}.weight"))
+            && store.contains(slot_name, &mapped)
+        {
+            return Some(mapped.trim_end_matches(".weight").to_owned());
+        }
+        None
+    };
+
+    let mut canonical = LoraSet::empty();
+    for adapter in loras.adapters() {
+        if adapter.is_empty() {
+            return Err(ModelError::Strassen(strassen::Error::Unsupported(format!(
+                "LLM LoRA `{}` contains 0 layer deltas; refusing to ignore empty LoRA",
+                adapter.name
+            ))));
+        }
+        let mut unmatched = Vec::new();
+        let mut mapped_layers = Vec::with_capacity(adapter.len());
+        for target_key in adapter.target_modules() {
+            let Some(delta) = adapter.get(target_key) else {
+                continue;
+            };
+            if let Some(stem) = resolve_stem(&delta.target_module) {
+                let mut d = delta.clone();
+                d.target_module = stem;
+                mapped_layers.push(d);
+            } else if unmatched.len() < 8 {
+                unmatched.push(delta.target_module.clone());
+            }
+        }
+        if !unmatched.is_empty() {
+            return Err(ModelError::Strassen(strassen::Error::Unsupported(format!(
+                "LLM LoRA `{}` targets unmatched weight(s) absent from mounted `{arch_label}` checkpoint: {:?}; refusing to ignore unsupported LoRA",
+                adapter.name, unmatched
+            ))));
+        }
+        canonical.push(LoraAdapter::from_layers(
+            adapter.name.clone(),
+            adapter.format,
+            adapter.strength,
+            mapped_layers,
+        ));
+    }
+    Ok(canonical)
+}
+
+/// Mount a generative native LLM checkpoint slot into `store` with upfront header validation
+/// (zero tracker IDs in errors) and extract `llm_meta` JSON for pure `#[entrypoint]` code.
+pub(crate) fn mount_native_llm_checkpoint_slot(
+    store: &CheckpointWeightStore,
+    slot_name: &str,
+    ckpt: &Arc<tensorfs::store::Checkpoint>,
+    component: Option<&str>,
+) -> Result<(MountedNativeLlm, serde_json::Value)> {
+    let (_arch, comp_name) =
+        check_generative_llm_checkpoint_header(ckpt, component).map_err(|e| match e {
+            strassen::Error::Unsupported(_) => {
+                ModelError::LlmUnavailable(cozy_plugin_spec::LlmUnavailable)
+            }
+            other => ModelError::Strassen(other),
+        })?;
+    let mounted = mount_cozytensors_llm_into_store(store, slot_name, ckpt, Some(&comp_name), false)
+        .map_err(|e| match e {
+            strassen::Error::Unsupported(_) => {
+                ModelError::LlmUnavailable(cozy_plugin_spec::LlmUnavailable)
+            }
+            other => ModelError::Strassen(other),
+        })?;
+    let default_system_prompt = load_checkpoint_system_prompt(ckpt);
+    let vision_sample_fps = mounted
+        .config_json
+        .get("vision")
+        .and_then(|v| v.get("video_sample_fps"))
+        .and_then(serde_json::Value::as_f64)
+        .filter(|&f| f.is_finite() && f > 0.0)
+        .unwrap_or(strassen_llm::qwen3_vl::DEFAULT_VIDEO_SAMPLE_FPS);
+    let llm_meta = serde_json::json!({
+        "arch": mounted.arch.as_str(),
+        "slot": slot_name,
+        "has_vision": mounted.has_vision,
+        "default_system_prompt": default_system_prompt,
+        "vision_sample_fps": vision_sample_fps,
+        "retained_layers": mounted.retained_layers,
+    });
+    Ok((mounted, llm_meta))
 }
 
 fn resolve_vram_cap(ctx: &RunCtx<'_>) -> Option<u64> {
@@ -110,6 +386,70 @@ fn resolve_vram_cap(ctx: &RunCtx<'_>) -> Option<u64> {
         (None, Some(b)) => Some(b),
         (None, None) => None,
     }
+}
+
+/// Compute strictly monotonic usable VRAM for CUDA planning after reserving measured cuBLAS
+/// workspace + CUDA context/cuDNN runtime headroom (`#5415` review #8: more memory must NEVER
+/// produce less usable memory, eliminating the abrupt 2 GiB drop above 12 GiB).
+fn compute_monotonic_usable_vram(
+    is_cuda: bool,
+    measured_ws_bytes: u64,
+    raw_usable: u64,
+    vram_cap_bytes: Option<u64>,
+) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    const MIN_CUDA_OVERHEAD: u64 = 384 * MIB;
+    const MAX_CUDA_RESERVE: u64 = 1536 * MIB;
+
+    let capped = match vram_cap_bytes {
+        Some(cap) if cap > 0 => raw_usable.min(cap),
+        _ => raw_usable,
+    };
+    if !is_cuda {
+        return capped;
+    }
+    let base_floor = measured_ws_bytes.saturating_add(MIN_CUDA_OVERHEAD);
+    let proportional = capped / 16;
+    let reserve = proportional
+        .max(base_floor)
+        .min(MAX_CUDA_RESERVE)
+        .min(capped / 4);
+    capped.saturating_sub(reserve)
+}
+
+fn build_engine_budget(
+    engine: &Engine,
+    vram_cap_bytes: Option<u64>,
+    steps_hint: usize,
+) -> Result<HardwareBudget> {
+    let engine_budget = Some(engine.vram_budget_bytes()).filter(|&b| b > 0);
+    let live_free = engine
+        .mem_info()
+        .map(|(used, total)| total.saturating_sub(used))
+        .filter(|&b| b > 0);
+    let raw_usable = match engine_budget.or(live_free).or(vram_cap_bytes) {
+        Some(bytes) => bytes,
+        None if engine.is_cuda() => {
+            return Err(ModelError::Execution(
+                "cannot resolve real GPU VRAM grant: Engine::vram_budget_bytes() and Engine::mem_info() both reported 0"
+                    .into(),
+            ));
+        }
+        None => CPU_TEST_DEFAULT_BUDGET_BYTES,
+    };
+    let usable_vram_bytes = compute_monotonic_usable_vram(
+        engine.is_cuda(),
+        engine.cuda_workspace_overhead_bytes(),
+        raw_usable,
+        vram_cap_bytes,
+    );
+    Ok(HardwareBudget {
+        usable_vram_bytes,
+        vram_cap_bytes,
+        pcie_h2d_gbps: UNMEASURED_PCIE_H2D_GBPS,
+        steps: steps_hint.max(1),
+        block_compute_ms_hint: UNMEASURED_BLOCK_COMPUTE_MS,
+    })
 }
 
 fn build_real_budget(
@@ -140,10 +480,12 @@ fn build_real_budget(
         None => vram_cap_bytes.unwrap_or(CPU_TEST_DEFAULT_BUDGET_BYTES),
     };
 
-    let usable_vram_bytes = match vram_cap_bytes {
-        Some(cap) if cap > 0 => raw_usable.min(cap),
-        _ => raw_usable,
-    };
+    let usable_vram_bytes = compute_monotonic_usable_vram(
+        engine.is_cuda(),
+        engine.cuda_workspace_overhead_bytes(),
+        raw_usable,
+        vram_cap_bytes,
+    );
     Ok(HardwareBudget {
         usable_vram_bytes,
         vram_cap_bytes,
@@ -198,6 +540,7 @@ fn text_output_to_encoded_host(
     backend_id: &str,
     spec: &TextEncode<'_>,
     out: TextEncodeOutput,
+    token_tags: Option<&[u8]>,
 ) -> AuthorResult<EncodedHostOutput> {
     let hidden = if let Some(bf16_bytes) = out.hidden_states_bf16 {
         HostTensor::from_raw(
@@ -238,12 +581,15 @@ fn text_output_to_encoded_host(
             .as_deref()
             .and_then(|m| m.get(idx))
             .is_some_and(|&v| v == 0);
-        let is_vision = out
-            .image_pad_mask
-            .as_deref()
-            .and_then(|m| m.get(idx))
-            .copied()
-            .unwrap_or(false);
+        let is_vision = token_tags
+            .and_then(|t| t.get(idx))
+            .is_some_and(|&v| v == 0)
+            || out
+                .image_pad_mask
+                .as_deref()
+                .and_then(|m| m.get(idx))
+                .copied()
+                .unwrap_or(false);
         let kind = if is_pad {
             TokenKind::Pad
         } else if is_vision {
@@ -328,6 +674,14 @@ fn build_text_encode_request(
         req.include_final_norm = false;
     }
     if !layer_indices.is_empty() {
+        if !saw_final_norm
+            && !saw_pre_final_norm
+            && req.max_layer.is_none()
+            && layer_indices.iter().all(|&l| l >= 0)
+            && let Some(max_idx) = layer_indices.iter().copied().max()
+        {
+            req.max_layer = Some((max_idx as usize) + 1);
+        }
         req.layer_indices = layer_indices;
         req.hf_hidden_state_index = false;
         match spec.taps.pack {
@@ -349,6 +703,7 @@ fn build_text_encode_request(
         req.return_image_pad_mask = true;
         let mut rgb_images = Vec::with_capacity(spec.media.len());
         let mut ref_media = Vec::with_capacity(spec.media.len());
+        let mut has_non_image_media = false;
         for media in spec.media {
             match media {
                 Media::Image(img) => {
@@ -364,16 +719,45 @@ fn build_text_encode_request(
                     ref_media.push(TextEncodeRefMedia::Image(rgb_entry.clone()));
                     rgb_images.push(rgb_entry);
                 }
-                Media::Video { .. } | Media::Audio(_) => {
-                    return Err(AuthorError::Unsupported {
-                        op: "Request::encode_text".into(),
-                        detail: "legacy TextEncoderService bridge only accepts Media::Image"
-                            .to_owned(),
-                    });
+                Media::Video {
+                    video,
+                    fps,
+                    frame_times,
+                } => {
+                    has_non_image_media = true;
+                    let (w, h, src_fps, frames_rgb, has_audio) =
+                        artifacts.resolve_video_rgb8_frames(video)?;
+                    let mut frames = Vec::with_capacity(frames_rgb.len());
+                    for rgb in frames_rgb {
+                        frames.push(TextEncodeRgbImage::validated(w, h, rgb).map_err(|e| {
+                            AuthorError::InvalidOp {
+                                op: "Request::encode_text".into(),
+                                detail: e.to_string(),
+                            }
+                        })?);
+                    }
+                    ref_media.push(TextEncodeRefMedia::Video(TextEncodeVideoClip {
+                        frames,
+                        has_audio,
+                        source_fps: Some(src_fps.as_f64()),
+                        sample_fps: f64::from(*fps),
+                        temporal_patch: 2,
+                        timestamps_sec: (!frame_times.is_empty()).then(|| frame_times.clone()),
+                    }));
+                }
+                Media::Audio(_) => {
+                    has_non_image_media = true;
+                    ref_media.push(TextEncodeRefMedia::Audio);
                 }
             }
         }
-        if req.qwen3vl_mode.is_some() {
+        if matches!(spec.template, Template::Raw)
+            && (has_non_image_media || spec.text.contains("<__media__>"))
+            && req.qwen3vl_mode.is_none()
+        {
+            req.qwen3vl_mode = Some("preformatted".to_owned());
+        }
+        if req.qwen3vl_mode.is_some() || has_non_image_media {
             req.images.clear();
             req.references = ref_media;
         } else {
@@ -385,15 +769,20 @@ fn build_text_encode_request(
     Ok(req)
 }
 
+type SharedSinkState<'a> = (&'a mut dyn RunProgressSink, usize, usize, String);
+
 /// Scoped bridge exposing [`RunCtx::text_encoder`] as a role-bound [`TextEncoderRole`] preserving
-/// exact ordered references, masks, pooled states, and image spans (`cr-444` Spec #2, A10).
-struct RunCtxTextEncoderRole<'a> {
+/// exact ordered references, masks, pooled states, modality tags, visual-encoder progress updates,
+/// and image spans (`cr-444` Spec #2, A10).
+struct RunCtxTextEncoderRole<'a, 's, 'm> {
     service: &'a dyn TextEncoderService,
     template: Option<TextEncodeRequest>,
     backend_id: String,
+    sink: &'s Mutex<SharedSinkState<'a>>,
+    vram_monitor: &'m VramHighWaterMonitor,
 }
 
-impl TextEncoderRole for RunCtxTextEncoderRole<'_> {
+impl TextEncoderRole for RunCtxTextEncoderRole<'_, '_, '_> {
     fn backend_id(&self) -> &str {
         &self.backend_id
     }
@@ -409,14 +798,27 @@ impl TextEncoderRole for RunCtxTextEncoderRole<'_> {
         artifacts: &ArtifactStore,
     ) -> AuthorResult<EncodedHostOutput> {
         let enc_req = build_text_encode_request(spec, self.template.as_ref(), artifacts)?;
-        let out = self.service.encode(&enc_req).map_err(|e| match e {
-            ModelError::Cancelled => AuthorError::Cancelled,
-            other => AuthorError::InvalidOp {
-                op: "Request::encode_text".into(),
-                detail: other.to_string(),
-            },
-        })?;
-        text_output_to_encoded_host(role, &self.backend_id, spec, out)
+        let sink = self.sink;
+        let vram_monitor = self.vram_monitor;
+        let mut on_stage = |stage: &str| {
+            vram_monitor.sample_now();
+            if let Ok(mut guard) = sink.lock() {
+                guard.0.on_stage(stage);
+                guard.3.clear();
+                guard.3.push_str(stage);
+            }
+        };
+        let (out, tags) = self
+            .service
+            .encode_with_tags_and_stage(&enc_req, &mut on_stage)
+            .map_err(|e| match e {
+                ModelError::Cancelled => AuthorError::Cancelled,
+                other => AuthorError::InvalidOp {
+                    op: "Request::encode_text".into(),
+                    detail: other.to_string(),
+                },
+            })?;
+        text_output_to_encoded_host(role, &self.backend_id, spec, out, Some(&tags))
     }
 
     fn encode_batch(
@@ -453,7 +855,7 @@ impl TextEncoderRole for RunCtxTextEncoderRole<'_> {
         specs
             .iter()
             .zip(outs)
-            .map(|(spec, out)| text_output_to_encoded_host(role, &self.backend_id, spec, out))
+            .map(|(spec, out)| text_output_to_encoded_host(role, &self.backend_id, spec, out, None))
             .collect()
     }
 }
@@ -678,6 +1080,14 @@ impl Drop for VramHighWaterMonitor {
     }
 }
 
+struct RequestCollectedMeta {
+    output_meta: BTreeMap<String, serde_json::Value>,
+    video_meta: BTreeMap<String, serde_json::Value>,
+    model_override: Option<String>,
+    warnings: Vec<serde_json::Value>,
+    sidecars: Vec<SidecarArtifactSpec>,
+}
+
 /// RAII cleanup guard (`S3`) removing every artifact registered in `ArtifactStore` during one
 /// request upon normal completion, error, cancellation, or unwind.
 struct ArtifactCleanupGuard {
@@ -797,7 +1207,9 @@ pub struct HostAuthorSession {
     text_encoder_roles: BTreeSet<String>,
     custom_text_roles: BTreeMap<String, Arc<dyn TextEncoderRole>>,
     native_text_encoders: BTreeMap<String, MountedNativeLlm>,
+    native_llm_slot: Option<(String, MountedNativeLlm)>,
     slot_configs: BTreeMap<String, serde_json::Value>,
+    session_resources: BTreeMap<String, Arc<dyn Any + Send + Sync>>,
     tokenizers: BTreeMap<String, Tokenizer>,
     declared_roles: BTreeSet<String>,
     role_adapters: BTreeMap<String, Vec<String>>,
@@ -856,7 +1268,9 @@ impl HostAuthorSession {
             text_encoder_roles,
             custom_text_roles: BTreeMap::new(),
             native_text_encoders: BTreeMap::new(),
+            native_llm_slot: None,
             slot_configs: BTreeMap::new(),
+            session_resources: BTreeMap::new(),
             tokenizers: BTreeMap::new(),
             declared_roles: BTreeSet::new(),
             role_adapters: BTreeMap::new(),
@@ -931,33 +1345,7 @@ impl HostAuthorSession {
         let baked_cache = Arc::new(BakedWeightCache::default());
         store.attach_baked_cache(Arc::clone(&baked_cache), Some(Arc::clone(&engine)));
 
-        // `Engine::mem_info()` returns `(used, total)` — compute `total - used` for live free!
-        let raw_usable = Some(engine.vram_budget_bytes())
-            .filter(|&b| b > 0)
-            .or_else(|| {
-                engine
-                    .mem_info()
-                    .map(|(used, total)| total.saturating_sub(used))
-                    .filter(|&b| b > 0)
-            })
-            .or(cap)
-            .ok_or_else(|| {
-                ModelError::Execution(
-                    "cannot resolve real GPU VRAM grant for HostAuthorSession::open_for_engine"
-                        .into(),
-                )
-            })?;
-        let usable_vram_bytes = match cap {
-            Some(limit) => raw_usable.min(limit),
-            None => raw_usable,
-        };
-        let budget = HardwareBudget {
-            usable_vram_bytes,
-            vram_cap_bytes: cap,
-            pcie_h2d_gbps: UNMEASURED_PCIE_H2D_GBPS,
-            steps: 1,
-            block_compute_ms_hint: UNMEASURED_BLOCK_COMPUTE_MS,
-        };
+        let budget = build_engine_budget(&engine, cap, 1)?;
         let spec = RequestSpec::new(1, OperationId::new("strassen", "session"), budget);
         Ok(Self::from_backend(engine, backend, spec, store, baked_cache))
     }
@@ -1026,6 +1414,15 @@ impl HostAuthorSession {
     /// mapped VMM weight pages.
     pub fn has_mapped_gpu_weights(&self) -> bool {
         self.resident_gpu_bytes() > 0 || self.engine.vmm_weight_vram_bytes() > 0
+    }
+
+    /// Evict cached reusable LLM prefixes scoped to `project` while preserving other projects'
+    /// prefixes and warm model weights.
+    pub fn forget_project(&mut self, project: &str) -> usize {
+        self.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .forget_llm_prefix_scope(project)
     }
 
     /// Release ephemeral GPU scratch buffers while preserving warm pinned weights (safe on
@@ -1311,11 +1708,53 @@ impl HostAuthorSession {
                         )));
                     }
                 }
+                SlotMountKind::Custom { mount } => {
+                    mount(
+                        &self.engine,
+                        &self.store,
+                        weights,
+                        &mut self.slot_configs,
+                        &mut self.session_resources,
+                    )?;
+                    self.declared_roles.insert(slot.slot_name.clone());
+                }
+                SlotMountKind::NativeLlm => {
+                    let Some(ckpt) = resolve_ckpt() else {
+                        if slot.required {
+                            return Err(ModelError::Weights(format!(
+                                "missing required native LLM checkpoint slot `{}`",
+                                slot.weight_slot
+                            )));
+                        }
+                        continue;
+                    };
+                    let comp = weights.component_name(&slot.weight_slot);
+                    let (mounted, llm_meta) = mount_native_llm_checkpoint_slot(
+                        &self.store,
+                        &slot.slot_name,
+                        ckpt,
+                        comp,
+                    )?;
+                    self.declared_roles.insert(slot.slot_name.clone());
+                    self.declared_roles.insert("llm_meta".to_owned());
+                    self.slot_configs
+                        .insert(slot.slot_name.clone(), mounted.config_json.clone());
+                    self.slot_configs.insert("llm_meta".to_owned(), llm_meta);
+                    self.tokenizers
+                        .insert(slot.slot_name.clone(), mounted.tokenizer.clone());
+                    self.native_llm_slot = Some((slot.slot_name.clone(), mounted));
+                }
             }
         }
         for (role, cfg) in &plan.extra_slot_configs {
             self.declared_roles.insert(role.clone());
             self.slot_configs.insert(role.clone(), cfg.clone());
+        }
+        for (key, res) in &plan.extra_resources {
+            self.session_resources.insert(key.clone(), Arc::clone(res));
+        }
+        if let Some(ref tpl) = plan.text_encode_template {
+            self.text_encode_template = Some(tpl.clone());
         }
         for role in &plan.declared_roles {
             self.declared_roles.insert(role.clone());
@@ -1720,32 +2159,54 @@ impl HostAuthorSession {
         hints: &EntrypointPrepareHints,
         use_int8_attention: bool,
     ) -> Result<(serde_json::Value, u64)> {
+        let empty = BTreeMap::new();
+        self.run_entrypoint_with_resources(
+            ctx,
+            registry,
+            package,
+            entrypoint,
+            expected_schema_hash,
+            hints,
+            use_int8_attention,
+            &empty,
+        )
+    }
+
+    /// Like [`Self::run_entrypoint`], also exposing request-scoped immutable host resources (such
+    /// as custom adapter heads/tables) via `req.host_resource::<T>(key)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_entrypoint_with_resources(
+        &mut self,
+        ctx: &mut RunCtx<'_>,
+        registry: &OperationRegistry,
+        package: &str,
+        entrypoint: &str,
+        expected_schema_hash: Option<u64>,
+        hints: &EntrypointPrepareHints,
+        use_int8_attention: bool,
+        extra_resources: &BTreeMap<String, Arc<dyn Any + Send + Sync>>,
+    ) -> Result<(serde_json::Value, u64)> {
         let _artifact_cleanup = ArtifactCleanupGuard::arm(Arc::clone(&self.artifacts));
 
-        // 1. Stage declared reference / input media into ArtifactStore ONCE under their exact IDs
-        //    preserving full RGBA alpha so transparent editing models receive exact alpha channels.
-        for staged in &hints.staged_media {
-            let (width, height, rgba) = decode_image_file_rgba(&staged.path).map_err(|e| {
-                ModelError::Execution(format!(
-                    "decode staged image `{}` ({}): {e}",
-                    staged.artifact_id,
-                    staged.path.display()
-                ))
-            })?;
-            let raw_bytes = std::fs::read(&staged.path).unwrap_or_default();
-            let host_img =
-                HostImage::from_rgba8(width, height, rgba).map_err(map_author_error)?;
-            self.artifacts
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .register_staged_image_with_id(
-                    &staged.artifact_id,
-                    &staged.media_type,
-                    host_img,
-                    raw_bytes,
-                )
-                .map_err(map_author_error)?;
-        }
+        // 1. Stage declared reference / input images & timestamped videos into ArtifactStore ONCE
+        //    under their exact IDs (preserving RGBA alpha when unresized; cleaned up automatically
+        //    by `_artifact_cleanup` on drop).
+        let default_vision_fps = self
+            .slot_configs
+            .get("llm_meta")
+            .and_then(|v| v.get("vision_sample_fps"))
+            .and_then(serde_json::Value::as_f64)
+            .filter(|&f| f.is_finite() && f > 0.0)
+            .unwrap_or(strassen_llm::qwen3_vl::DEFAULT_VIDEO_SAMPLE_FPS);
+        let cancel_ref = ctx.cancellation();
+        stage_entrypoint_media_into_store(
+            &self.artifacts,
+            &hints.staged_media,
+            hints.staged_image_max_edge,
+            &hints.staged_videos,
+            default_vision_fps,
+            cancel_ref,
+        )?;
 
         // 2. Initialize ctx.run_meta from prepared hints.
         {
@@ -1768,23 +2229,36 @@ impl HostAuthorSession {
             rm.image_collection_result = hints.output_meta.image_collection_result;
             rm.references = hints.output_meta.references.clone();
             rm.adjustments = hints.output_meta.adjustments.clone();
+            if hints.output_meta.text_output_field.is_some() {
+                rm.text_output_field = hints.output_meta.text_output_field.clone();
+            }
             for (k, v) in &hints.output_meta.extra_doc_fields {
                 rm.extra_doc_fields.insert(k.clone(), v.clone());
             }
+            for (k, v) in &hints.output_meta.video_fields {
+                rm.video_fields.insert(k.clone(), v.clone());
+            }
+            if hints.output_meta.audio_sample_rate > 0 {
+                rm.audio_sample_rate = hints.output_meta.audio_sample_rate;
+            }
+            if hints.output_meta.model_override.is_some() {
+                rm.model_override = hints.output_meta.model_override.clone();
+            }
         }
 
-        // 3. Dispatch registered #[entrypoint] through OperationRegistry with per-request configs
-        //    and high-water peak VRAM tracking.
+        // 3. Dispatch registered #[entrypoint] through OperationRegistry with per-request configs,
+        //    host resources, and high-water peak VRAM tracking.
         let token = self
             .session
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .dispatch_token();
-        let (raw_output, output_meta, peak_vram_bytes) = self.run_request_configured(
+        let (raw_output, req_meta, peak_vram_bytes) = self.run_request_configured(
             ctx,
             hints.steps_hint.max(1),
             use_int8_attention,
             &hints.resolved_slot_configs,
+            extra_resources,
             &(
                 registry,
                 token,
@@ -1798,57 +2272,115 @@ impl HostAuthorSession {
             },
         )?;
 
-        // 4. Merge output metadata + high-water peak VRAM onto RunCtx.
+        // 4. Merge output metadata, video metadata, warnings, sidecars, and peak VRAM onto RunCtx.
         {
             let rm = ctx.run_meta_mut();
             rm.peak_vram_bytes = rm.peak_vram_bytes.max(peak_vram_bytes);
-            for (k, v) in output_meta {
+            for (k, v) in req_meta.output_meta {
                 rm.extra_doc_fields.insert(k, v);
             }
+            for (k, v) in req_meta.video_meta {
+                if k == "audio_sample_rate"
+                    && let Some(sr) = v.as_u64()
+                {
+                    rm.audio_sample_rate = sr as u32;
+                }
+                rm.video_fields.insert(k, v);
+            }
+            if let Some(model_ov) = req_meta.model_override {
+                rm.model_override = Some(model_ov);
+            }
+            rm.warnings.extend(req_meta.warnings);
+        }
+        for sidecar in req_meta.sidecars {
+            ctx.emit_sidecar(EmittedSidecar {
+                output_id: sidecar.output_id,
+                ref_name: sidecar.ref_name,
+                spool_filename: sidecar.spool_filename,
+                kind: sidecar.kind,
+                media_type: sidecar.media_type,
+                bytes: sidecar.bytes,
+                extra_fields: sidecar.extra_fields,
+            });
         }
 
-        // 5. Extract emitted Image / Images / Vec<Image> artifacts from ArtifactStore into RunCtx
-        //    BEFORE `_artifact_cleanup` drops and removes all request-scoped entries (`S3`).
-        let extracted_images: Vec<Image> =
-            if let Ok(single) = serde_json::from_value::<Image>(raw_output.clone()) {
-                vec![single]
-            } else if let Ok(coll) = serde_json::from_value::<Images>(raw_output.clone()) {
-                coll.0
-            } else if let Ok(list) = serde_json::from_value::<Vec<Image>>(raw_output.clone()) {
-                list
-            } else {
-                Vec::new()
-            };
-
-        if !extracted_images.is_empty() {
-            let prompt_opt = (!ctx.run_meta().prompt.is_empty())
-                .then(|| ctx.run_meta().prompt.clone());
-            let seed_opt = (ctx.run_meta().seed != 0).then_some(ctx.run_meta().seed);
-            for img in &extracted_images {
+        // 5. Extract emitted Video or Image / Images / Vec<Image> artifacts from ArtifactStore
+        //    into RunCtx BEFORE `_artifact_cleanup` drops and removes all request-scoped entries.
+        //    IMPORTANT: test Video BEFORE Image because Video contains all Image fields plus
+        //    `fps`/`frame_count`/`duration_ms`/`has_audio`.
+        if let Ok(vid) = serde_json::from_value::<Video>(raw_output.clone()) {
+            if !vid.is_follower_noop() {
                 let bytes = {
                     let store = self.artifacts.lock().unwrap_or_else(|e| e.into_inner());
                     store
-                        .resolve_image_encoded_bytes(img)
+                        .resolve_video_encoded_bytes(&vid)
                         .map_err(map_author_error)?
                         .to_vec()
                 };
-                let fmt = image_format_from_media_type(img.media_type());
-                ctx.emit_image(
+                let prompt_opt = (!ctx.run_meta().prompt.is_empty())
+                    .then(|| ctx.run_meta().prompt.clone());
+                let seed_opt = (ctx.run_meta().seed != 0).then_some(ctx.run_meta().seed);
+                ctx.emit_video(
                     bytes,
-                    fmt,
-                    img.width(),
-                    img.height(),
+                    vid.media_type().to_owned(),
+                    vid.width(),
+                    vid.height(),
+                    vid.fps().as_f64(),
+                    vid.frame_count(),
+                    vid.has_audio(),
                     seed_opt,
-                    prompt_opt.clone(),
+                    prompt_opt,
                 )?;
                 let rm = ctx.run_meta_mut();
                 if rm.width == 0 {
-                    rm.width = img.width();
+                    rm.width = vid.width();
                 }
                 if rm.height == 0 {
-                    rm.height = img.height();
+                    rm.height = vid.height();
                 }
-                rm.format = fmt;
+            }
+        } else {
+            let extracted_images: Vec<Image> =
+                if let Ok(single) = serde_json::from_value::<Image>(raw_output.clone()) {
+                    vec![single]
+                } else if let Ok(coll) = serde_json::from_value::<Images>(raw_output.clone()) {
+                    coll.0
+                } else if let Ok(list) = serde_json::from_value::<Vec<Image>>(raw_output.clone()) {
+                    list
+                } else {
+                    Vec::new()
+                };
+
+            if !extracted_images.is_empty() {
+                let prompt_opt = (!ctx.run_meta().prompt.is_empty())
+                    .then(|| ctx.run_meta().prompt.clone());
+                let seed_opt = (ctx.run_meta().seed != 0).then_some(ctx.run_meta().seed);
+                for img in &extracted_images {
+                    let bytes = {
+                        let store = self.artifacts.lock().unwrap_or_else(|e| e.into_inner());
+                        store
+                            .resolve_image_encoded_bytes(img)
+                            .map_err(map_author_error)?
+                            .to_vec()
+                    };
+                    let fmt = image_format_from_media_type(img.media_type());
+                    ctx.emit_image(
+                        bytes,
+                        fmt,
+                        img.width(),
+                        img.height(),
+                        seed_opt,
+                        prompt_opt.clone(),
+                    )?;
+                    let rm = ctx.run_meta_mut();
+                    if rm.width == 0 {
+                        rm.width = img.width();
+                    }
+                    if rm.height == 0 {
+                        rm.height = img.height();
+                    }
+                    rm.format = fmt;
+                }
             }
         }
 
@@ -1914,21 +2446,24 @@ impl HostAuthorSession {
             &'a E,
         ) -> Pin<Box<dyn Future<Output = AuthorResult<T>> + 'a>>,
     {
-        let empty = BTreeMap::new();
+        let empty_cfg = BTreeMap::new();
+        let empty_res = BTreeMap::new();
         let (val, _, _) =
-            self.run_request_configured(ctx, steps_hint, false, &empty, env, f)?;
+            self.run_request_configured(ctx, steps_hint, false, &empty_cfg, &empty_res, env, f)?;
         Ok(val)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_request_configured<'env, E, T, F>(
         &mut self,
         ctx: &mut RunCtx<'_>,
         steps_hint: usize,
         use_int8_attention: bool,
         extra_slot_configs: &BTreeMap<String, serde_json::Value>,
+        extra_resources: &BTreeMap<String, Arc<dyn Any + Send + Sync>>,
         env: &'env E,
         f: F,
-    ) -> Result<(T, BTreeMap<String, serde_json::Value>, u64)>
+    ) -> Result<(T, RequestCollectedMeta, u64)>
     where
         E: ?Sized,
         F: for<'a, 'r> FnOnce(
@@ -1958,7 +2493,18 @@ impl HostAuthorSession {
         let yield_gate = ctx.yield_gate().cloned();
         let process_group = ctx.process_group().cloned();
         let raw_request_id = ctx.invoke_meta().request_id.clone();
+        let authority_scope = ctx.invoke_meta().authority_scope.clone();
+        let text_output_field = ctx
+            .run_meta()
+            .text_output_field
+            .clone()
+            .unwrap_or_else(|| "text".to_owned());
         let op_label = operation_label_from_ctx(ctx);
+        let profile = ctx.profile();
+        let attention_backend = ctx.attention_backend();
+        let work_dir = ctx.work_dir().map(Path::to_path_buf);
+        let tap_enabled = ctx.tap_enabled();
+        let vram_reliever = ctx.vram_reliever();
         let bound_weight_slots: Vec<String> = ctx
             .weights()
             .slot_names()
@@ -1990,6 +2536,10 @@ impl HostAuthorSession {
         for (k, v) in extra_slot_configs {
             slot_configs.insert(k.clone(), v.clone());
         }
+        let mut host_resources = self.session_resources.clone();
+        for (k, v) in extra_resources {
+            host_resources.insert(k.clone(), Arc::clone(v));
+        }
         let tokenizers = self.tokenizers.clone();
         let declared_roles = self.declared_roles.clone();
         let role_adapters = self.role_adapters.clone();
@@ -2005,8 +2555,9 @@ impl HostAuthorSession {
                 VramHighWaterMonitor::start(Arc::clone(&engine), DEFAULT_VRAM_SAMPLING_INTERVAL_MS);
             &local_monitor
         };
+        let collected_taps: Arc<Mutex<Vec<TapSample>>> = Arc::new(Mutex::new(Vec::new()));
 
-        let (res, output_meta, peak_plan_vram_bytes, executed_kernels, end_resident_pinned) = {
+        let (res, req_meta, peak_plan_vram_bytes, executed_kernels, end_resident_pinned) = {
             let mut sess_guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
             {
                 let backend = sess_guard.backend_mut();
@@ -2019,34 +2570,113 @@ impl HostAuthorSession {
 
             let (text_encoder, sink) = ctx.text_encoder_and_sink_mut();
             let wants_previews = sink.wants_previews();
-            let sink_cell = RefCell::new((sink, 0usize, 0usize, String::new()));
-            let sink_ref = &sink_cell;
+            let sink_mutex: Mutex<SharedSinkState<'_>> =
+                Mutex::new((sink, 0usize, 0usize, String::new()));
+            let sink_ref = &sink_mutex;
 
             let mut host = SessionRequestHost::new(&mut sess_guard)
                 .with_default_slot(default_slot)
                 .with_artifact_store(artifacts)
+                .with_authority_scope(authority_scope)
                 .with_use_int8_attention(use_int8_attention)
+                .with_inference_profile(profile)
+                .with_attention_backend(attention_backend)
+                .with_text_delta_cb(move |delta: &TextDelta| {
+                    let (part_kind, chunk) = match &delta.part {
+                        Part::Text(s) => ("text", s.as_str()),
+                        Part::Thinking(s) => ("thinking", s.as_str()),
+                        Part::ToolCall { .. } => return,
+                    };
+                    if chunk.is_empty() {
+                        return;
+                    }
+                    let index = if text_output_field == "texts" {
+                        (delta.item as u32).saturating_add(1)
+                    } else {
+                        0
+                    };
+                    if let Ok(mut guard) = sink_ref.lock() {
+                        guard.0.on_committed_text_delta(
+                            &text_output_field,
+                            index,
+                            delta.part_index as u32,
+                            part_kind,
+                            delta.seq,
+                            delta.byte_offset as u64,
+                            chunk,
+                        );
+                    }
+                })
                 .with_stage_cb(move |stage| {
                     vram_monitor.sample_now();
-                    let mut guard = sink_ref.borrow_mut();
-                    guard.0.on_stage(stage);
-                    guard.3.clear();
-                    guard.3.push_str(stage);
+                    if let Ok(mut guard) = sink_ref.lock() {
+                        guard.0.on_stage(stage);
+                        guard.3.clear();
+                        guard.3.push_str(stage);
+                    }
+                })
+                .with_stage_phase_cb(move |stage, phase| {
+                    vram_monitor.sample_now();
+                    if let Ok(mut guard) = sink_ref.lock() {
+                        guard.0.on_stage_with_phase(stage, Some(phase));
+                        guard.3.clear();
+                        guard.3.push_str(stage);
+                    }
                 })
                 .with_progress_cb(move |step, total, msg| {
                     vram_monitor.sample_now();
-                    let mut guard = sink_ref.borrow_mut();
-                    if !msg.is_empty() && guard.3 != msg {
-                        guard.0.on_stage(msg);
-                        guard.3.clear();
-                        guard.3.push_str(msg);
+                    if let Ok(mut guard) = sink_ref.lock() {
+                        if !msg.is_empty() && guard.3 != msg {
+                            guard.0.on_stage(msg);
+                            guard.3.clear();
+                            guard.3.push_str(msg);
+                        }
+                        if total > 0 || step > 0 {
+                            guard.1 = step;
+                            guard.2 = total;
+                            guard.0.on_progress(step, total, None);
+                        }
                     }
-                    if total > 0 || step > 0 {
+                })
+                .with_progress_sigma_cb(move |step, total, sigma| {
+                    vram_monitor.sample_now();
+                    if let Ok(mut guard) = sink_ref.lock() {
                         guard.1 = step;
                         guard.2 = total;
-                        guard.0.on_progress(step, total, None);
+                        guard.0.on_progress(step, total, sigma);
                     }
                 });
+            if let Some(dir) = work_dir {
+                host = host.with_work_dir(dir);
+            }
+            {
+                let eng_ephem = Arc::clone(&engine);
+                host = host.with_release_ephemera_cb(move || {
+                    if let Some(reliever) = vram_reliever {
+                        reliever.release_ephemera(&eng_ephem);
+                    } else {
+                        eng_ephem.release_ephemeral_buffers();
+                    }
+                });
+            }
+            {
+                let eng_relieve = Arc::clone(&engine);
+                host = host.with_relieve_vram_cb(move |min_free, force_aggressive| {
+                    if let Some(reliever) = vram_reliever {
+                        reliever.relieve_for_decode(&eng_relieve, min_free, force_aggressive);
+                    } else {
+                        eng_relieve.release_ephemeral_buffers();
+                    }
+                });
+            }
+            if tap_enabled {
+                let taps = Arc::clone(&collected_taps);
+                host = host.with_tap_f32_cb(move |name, step, shape, values| {
+                    if let Ok(mut g) = taps.lock() {
+                        g.push(TapSample::from_f32_slice(name, step, shape, "F32", values));
+                    }
+                });
+            }
             if let Some(gate) = yield_gate {
                 host = host.with_yield_gate(gate);
             }
@@ -2054,15 +2684,16 @@ impl HostAuthorSession {
             if wants_previews {
                 host = host.with_preview_sink(move |artifact, store| {
                     let (width, height, rgb8) = store.resolve_preview_rgb8(artifact)?;
-                    let mut guard = sink_ref.borrow_mut();
-                    let (step, total_steps) = (guard.1, guard.2);
-                    guard.0.on_preview(PreviewFrame {
-                        step,
-                        total_steps,
-                        width,
-                        height,
-                        rgb8,
-                    });
+                    if let Ok(mut guard) = sink_ref.lock() {
+                        let (step, total_steps) = (guard.1, guard.2);
+                        guard.0.on_preview(PreviewFrame {
+                            step,
+                            total_steps,
+                            width,
+                            height,
+                            rgb8,
+                        });
+                    }
                     Ok(())
                 });
             }
@@ -2080,6 +2711,8 @@ impl HostAuthorSession {
                         service: text_encoder,
                         template: text_template.clone(),
                         backend_id: text_backend_id.clone(),
+                        sink: sink_ref,
+                        vram_monitor,
                     },
                 );
             }
@@ -2088,6 +2721,9 @@ impl HostAuthorSession {
             }
             for (role, cfg) in slot_configs {
                 host = host.with_slot_config_json(role, cfg);
+            }
+            for (key, res) in host_resources {
+                host = host.with_host_resource_any(key, res);
             }
             for (role, tok) in tokenizers {
                 host = host.with_tokenizer(role, tok);
@@ -2106,7 +2742,13 @@ impl HostAuthorSession {
                 with_request(&mut host, |req| block_on(f(req, env)))
             });
             vram_monitor.sample_now();
-            let meta = host.take_output_meta();
+            let collected = RequestCollectedMeta {
+                output_meta: host.take_output_meta(),
+                video_meta: host.take_video_meta(),
+                model_override: host.take_model_override(),
+                warnings: host.take_warnings(),
+                sidecars: host.take_sidecars(),
+            };
             drop(host);
 
             if out.is_ok() {
@@ -2123,9 +2765,14 @@ impl HostAuthorSession {
                 sess_guard.rebind_weights(Arc::clone(&self.store));
                 self.sync_residency_atomics_locked(&sess_guard);
             }
-            (out, meta, plan_peak, kernels, pinned_end)
+            (out, collected, plan_peak, kernels, pinned_end)
         };
 
+        if let Ok(mut taps) = collected_taps.lock() {
+            for sample in taps.drain(..) {
+                ctx.tap_recorder_mut().record(sample, None);
+            }
+        }
         if adapter_switched && res.is_err() {
             self.active_adapter_fingerprint = Some([0u8; 32]);
         }
@@ -2142,7 +2789,7 @@ impl HostAuthorSession {
         self.last_request_id = raw_request_id;
         let peak_vram = vram.peak_vram_bytes;
         let val = res.map_err(map_author_error)?;
-        Ok((val, output_meta, peak_vram))
+        Ok((val, req_meta, peak_vram))
     }
 
     /// Structured high-water peak VRAM, post-settle end residency, and cap telemetry from the most
@@ -2264,6 +2911,19 @@ impl HostAuthorSession {
         let incoming_fp = compute_lora_set_digest(loras);
         let is_empty = loras.is_empty() || incoming_fp == [0u8; 32];
 
+        let effective_loras: Arc<LoraSet> = if !is_empty
+            && let Some((ref llm_slot, ref mounted)) = self.native_llm_slot
+        {
+            Arc::new(canonicalize_llm_lora_set(
+                &self.store,
+                llm_slot,
+                mounted.arch.as_str(),
+                loras,
+            )?)
+        } else {
+            Arc::clone(loras)
+        };
+
         if self.active_adapter_fingerprint.is_none() {
             if is_empty {
                 self.store.clear_adapters();
@@ -2275,7 +2935,7 @@ impl HostAuthorSession {
                 self.store.clear_adapters();
                 if let Err(err) = self.push_adapter(
                     CTX_LORA_ADAPTER_NAME,
-                    AdapterOverlay::from_lora_set(Arc::clone(loras)),
+                    AdapterOverlay::from_lora_set(Arc::clone(&effective_loras)),
                 ) {
                     self.active_adapter_fingerprint = None;
                     self.session
@@ -2303,7 +2963,7 @@ impl HostAuthorSession {
         } else {
             self.push_adapter(
                 CTX_LORA_ADAPTER_NAME,
-                AdapterOverlay::from_lora_set(Arc::clone(loras)),
+                AdapterOverlay::from_lora_set(Arc::clone(&effective_loras)),
             )
             .map(|_| ())
         };
@@ -2520,6 +3180,7 @@ mod tests {
             request_id: Some("req-998877".into()),
             operation_package: Some("_/probe".into()),
             operation_name: Some("generate".into()),
+            authority_scope: None,
         });
         let mut host = HostAuthorSession::open_inner(&ctx, Arc::clone(&store), false).unwrap();
 
@@ -3075,5 +3736,33 @@ mod tests {
         assert_eq!(shape, vec![1, 1, 8]);
         assert!(vals.iter().all(|v| v.is_finite()));
         assert!(vals.iter().any(|&v| v.abs() > 1e-4));
+    }
+
+    #[test]
+    fn monotonic_usable_vram_has_no_cliff_across_12gib_boundary() {
+        const MIB: u64 = 1024 * 1024;
+        let ws = 32 * MIB;
+        let mut prev = 0u64;
+        for gib_tenths in (10..=960).step_by(2) {
+            let total = (gib_tenths as u64 * 1024 * MIB) / 10;
+            let u = compute_monotonic_usable_vram(true, ws, total, None);
+            assert!(
+                u >= prev,
+                "non-monotonic usable VRAM: {total} B gave {u} < prev {prev}"
+            );
+            assert!(u <= total);
+            prev = u;
+        }
+        // Specific #5415 review #8 regression check: 12.4 GiB MUST be strictly greater than 12.0 GiB!
+        let u_12_0 = compute_monotonic_usable_vram(true, ws, 12 * 1024 * MIB, None);
+        let u_12_4 = compute_monotonic_usable_vram(true, ws, (124 * 1024 * MIB) / 10, None);
+        assert!(
+            u_12_4 > u_12_0,
+            "12.4 GiB ({u_12_4}) must exceed 12.0 GiB ({u_12_0})"
+        );
+        // Explicit 6 GiB cap leaves realistic driver/context headroom so NVML peak stays <= 6 GiB.
+        let u_6_cap =
+            compute_monotonic_usable_vram(true, ws, 24 * 1024 * MIB, Some(6 * 1024 * MIB));
+        assert!(u_6_cap < 6 * 1024 * MIB && u_6_cap >= 5 * 1024 * MIB);
     }
 }
