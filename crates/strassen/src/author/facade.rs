@@ -5288,9 +5288,7 @@ impl RequestHost for SessionRequestHost<'_> {
         graph: &OpGraph,
         inputs: &[FastGraphInput<'_>],
     ) -> AuthorResult<(Vec<u8>, Vec<HandleRecord>)> {
-        if let Some(err) = self.wait_permit_error() {
-            return Err(err);
-        }
+        self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
         if inputs.len() != graph.inputs.len() {
             return Err(AuthorError::InvalidOp {
