@@ -99,7 +99,8 @@ fn cuda_vs_cpu_cold_and_warm_single_and_multitile_dat2_parity() {
         "cold CUDA pass must upload pinned DAT2 weights"
     );
 
-    // Warm pass: must match cold pass, upload 0 B pinned weights, and perform 0 runtime allocs!
+    // Warm pass: must match cold pass, upload 0 B pinned weights, reuse prepared plan/arena, and
+    // perform no arena/weight reallocations beyond transient request-scoped I/O tensors.
     let (cuda_single_warm, cuda_tiled_warm) = run_single_and_tiled(
         Arc::clone(&cuda_engine),
         &mut cuda_host,
