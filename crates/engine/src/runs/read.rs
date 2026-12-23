@@ -1840,7 +1840,7 @@ fn parse_artifact_hex(raw: &str) -> Result<String, Error> {
 }
 
 #[cfg(test)]
-mod lease_tests {
+pub(super) mod lease_tests {
     use super::*;
 
     #[test]
@@ -1853,7 +1853,7 @@ mod lease_tests {
         assert!(parse_artifact_hex("run:123/image").is_err());
     }
 
-    fn test_runs_and_pool(dir: &std::path::Path) -> (Runs, Arc<crate::gpu_service::Pool>) {
+    pub(in crate::runs) fn test_runs_and_pool(dir: &std::path::Path) -> (Runs, Arc<crate::gpu_service::Pool>) {
         let (engine_dir, gens_dir) = (dir.join("engine"), dir.join("gens"));
         std::fs::create_dir_all(&engine_dir).unwrap();
         std::fs::create_dir_all(&gens_dir).unwrap();
@@ -1884,7 +1884,7 @@ mod lease_tests {
         })
     }
 
-    fn accept_claimed(runs: &Runs, actor_str: &str, req_id: &str, n: u64, parent_root: &str, width: u32) -> Execution {
+    pub(in crate::runs) fn accept_claimed(runs: &Runs, actor_str: &str, req_id: &str, n: u64, parent_root: &str, width: u32) -> Execution {
         let digest = format!("sha256:{n:064x}");
         let (exec, _) = runs
             .service

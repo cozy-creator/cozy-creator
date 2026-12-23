@@ -418,6 +418,12 @@ pub fn slot_param(slot: &Value) -> Option<&str> {
     slot_names(slot).ok().map(|(_, name)| name)
 }
 
+/// What a native parent calls the slot `param` of its child `function` when another child's slot has that name already.
+pub fn child_param(function: &str, param: &str) -> String {
+    let function: String = function.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    format!("{function}_{param}")
+}
+
 /// Whether it never opens a GPU (`accelerator: false`).
 pub fn cpu(entry: &Value) -> bool {
     entry["accelerator"].as_bool() == Some(false)

@@ -342,7 +342,7 @@ pub fn transformer_adapter_keys(
 /// Caller `--lora` attachments live in the mounted base's graph. The remaining
 /// slots are package-owned (e.g. plate and Turbo) and must not be applied twice.
 /// A package may mount a different primary from the first promoted child.
-pub(crate) fn custom_caller_view<'a>(
+fn custom_caller_view<'a>(
     plan: &'a strassen_model::EntrypointMountPlan,
     weights: &'a strassen_model::WeightSlots,
 ) -> Result<Option<(&'a Checkpoint, &'a str)>> {
@@ -469,7 +469,41 @@ fn validate_caller_graph(
     Ok(())
 }
 
-pub(crate) fn append_caller_loras(
+/// A package's adapters for one request with the caller's LoRAs on top, and the key of the caller's; None: what the warm
+/// session holds (those keys and the package's fingerprint) still serves.
+pub(crate) fn request_adapters(
+    label: &str,
+    resolve: strassen_model::ResolveRequestAdaptersFn,
+    hints: &strassen_model::EntrypointPrepareHints,
+    plan: &strassen_model::EntrypointMountPlan,
+    weights: &strassen_model::WeightSlots,
+    store: &dyn strassen::author::WeightResolver,
+    (held, fingerprint): (&[WarmAdapterKey], Option<&[String]>),
+) -> Result<Option<(strassen_model::ResolvedRequestAdapters, Vec<WarmAdapterKey>)>> {
+    let caller = custom_caller_view(plan, weights)?;
+    // The composed header hashes the ordered graph (including exact strengths)
+    // and its tensors. Any change, including removal, needs a fresh package set.
+    let key: Vec<_> = caller
+        .iter()
+        .map(|(ck, component)| WarmAdapterKey::new(*component, &ck.id().sha256, "composed", 1.0))
+        .collect();
+    let changed = key != held;
+    let resolved = resolve(hints, weights, fingerprint.filter(|_| !changed))
+        .map_err(crate::plugin_host::model_error_to_strassen)?;
+    let Some(mut resolved) = resolved else {
+        return if changed {
+            Err(Error::Weights("package reused its adapter stack after a caller LoRA change".into()))
+        } else {
+            Ok(None)
+        };
+    };
+    if let Some((ck, component)) = caller {
+        append_caller_loras(label, ck, component, &mut resolved.loras, store, &plan.default_slot, weights)?;
+    }
+    Ok(Some((resolved, key)))
+}
+
+fn append_caller_loras(
     label: &str,
     ck: &Checkpoint,
     component: &str,
@@ -1150,6 +1184,7 @@ mod tests {
         // legitimately target the same projection of the selected reference trunk.
         let mut view = composed_ck.component("transformer").unwrap().clone();
         view.name = "transformer_ref".into();
+        view.config.insert("num_attention_heads".into(), json!(1));
         view.tensors[0].key = "mode_blocks.image.0.ff.linear_in.base_layer.weight".into();
         let mut graph = graph;
         graph["format"] = json!("cozy.model.lora/1");
@@ -1164,19 +1199,10 @@ mod tests {
         let duplicate = serde_json::from_value(graph.clone()).unwrap();
         assert!(validate_caller_graph(&duplicate, &view, &weights).is_err());
         graph["adapters"][0]["ref"] = json!(flux3_lora_ck.id().id());
-        view.assets.insert(
-            COMPOSED_ADAPTER_GRAPH_ASSET.into(),
-            store
-                .put_bytes(&serde_json::to_vec(&graph).unwrap())
-                .unwrap(),
-        );
+        view.assets.insert(COMPOSED_ADAPTER_GRAPH_ASSET.into(), store.put_bytes(&serde_json::to_vec(&graph).unwrap()).unwrap());
         let caller = make_ck(view.clone());
-        let mounted = strassen::author::CheckpointWeightStore::from_checkpoint(
-            "model",
-            Arc::clone(&caller),
-            "transformer_ref",
-        )
-        .unwrap();
+        let mount = || strassen::author::CheckpointWeightStore::from_checkpoint("model", Arc::clone(&caller), "transformer_ref").unwrap();
+        let mounted = mount();
         let plan = strassen_model::EntrypointMountPlan {
             primary_quant_slot: Some(("model".into(), Some("transformer_ref".into()))),
             ..Default::default()
@@ -1186,53 +1212,70 @@ mod tests {
         weights.insert_checkpoint("primary", Arc::clone(&caller), None);
         let (active, component) = custom_caller_view(&plan, &weights).unwrap().unwrap();
         let empty = LoraSet::empty_arc();
+        let append = |stack: &mut Arc<LoraSet>| append_caller_loras("test", active, component, stack, &mounted, "model", &weights).unwrap();
         let mut caller_only = Arc::clone(&empty);
-        append_caller_loras(
-            "test",
-            active,
-            component,
-            &mut caller_only,
-            &mounted,
-            "model",
-            &weights,
-        )
-        .unwrap();
+        append(&mut caller_only);
         assert_eq!(caller_only.len(), 1);
         assert!(empty.is_empty());
         let mut stack = Arc::new((*comp_set).clone());
-        append_caller_loras(
-            "test", active, component, &mut stack, &mounted, "model", &weights,
-        )
-        .unwrap();
+        append(&mut stack);
         let deltas = stack.deltas_for("mode_blocks.image.0.ff.linear_in");
         assert_eq!(deltas.len(), 2);
         assert!((deltas[0].effective_scale - 6.8).abs() < 1e-5);
         assert_eq!(deltas[1].effective_scale, -2.0);
         // One mounted base, adding and removing the caller. Each update is
         // rank 2 with both factors constant, so every B*A coefficient is 0.25.
-        for (set, scale) in [
-            (&comp_set, 6.8f32),
-            (&stack, 4.8),
-            (&stack, 4.8),
-            (&comp_set, 6.8),
-            (&caller_only, -2.0),
-            (&empty, 0.0),
-        ] {
+        for (set, scale) in
+            [(&comp_set, 6.8f32), (&stack, 4.8), (&stack, 4.8), (&comp_set, 6.8), (&caller_only, -2.0), (&empty, 0.0)]
+        {
             mounted.set_adapters(Arc::clone(set)).unwrap();
-            let values = mounted
-                .read_f32("model", "mode_blocks.image.0.ff.linear_in.weight")
-                .unwrap();
-            assert!(
-                values
-                    .iter()
-                    .all(|v| (*v - (0.1 + 0.25 * scale)).abs() < 1e-5)
-            );
+            let values = mounted.read_f32("model", "mode_blocks.image.0.ff.linear_in.weight").unwrap();
+            assert!(values.iter().all(|v| (*v - (0.1 + 0.25 * scale)).abs() < 1e-5));
         }
+        // H3's own resolver through what the GPU host calls: the caller's LoRA joins the package's
+        // stack, a repeat keeps it, and dropping the LoRA builds the package's alone.
+        let h3 = minimax_h3::video_package();
+        let request = json!({"prompt": {"text": "waves", "references": [{"name": "hero", "file": "ref"}]}, "turbo": false});
+        let meta = strassen_model::PrepareMeta { application: "h3:app".into(), ..Default::default() };
+        let (_, hints) = h3.begin_prepare("generate", request, &meta).unwrap();
+        let plan = strassen_model::EntrypointMountPlan { default_slot: "model".into(), ..plan };
+        let adapters = |weights: &strassen_model::WeightSlots, held: &[WarmAdapterKey], fingerprint: Option<&[String]>| {
+            let resolve = h3.resolve_request_adapters.unwrap();
+            request_adapters("H3", resolve, &hints, &plan, weights, &mounted, (held, fingerprint)).unwrap()
+        };
+        let (with, held) = adapters(&weights, &[], None).unwrap();
+        assert_eq!(with.loras.deltas_for("mode_blocks.image.0.ff.linear_in").len(), 1);
+        assert!(adapters(&weights, &held, Some(&with.fingerprint)).is_none());
+        // A demoted model comes back with that stack, though a repeat doesn't send it again.
+        let engine = strassen::engine::Engine::cpu(strassen::SmArch::Sm120);
+        let host = strassen_model::HostAuthorSession::open_cpu(Arc::clone(&engine), Arc::new(mount())).unwrap();
+        let mut session = crate::plugin_host::WarmEntrypointSession::new(host);
+        let mut harness = strassen_model::LocalRunHarness::new().with_engine(engine);
+        let mut run = |session: &mut crate::plugin_host::WarmEntrypointSession, loras: &Arc<LoraSet>| {
+            let mut ctx = harness.ctx().unwrap().with_loras(Arc::clone(loras));
+            let out = session.host_mut().run_request(&mut ctx, 1, |req| Box::pin(async move {
+                let x = req.import(strassen::author::HostTensor::from_f32(&[1.0; 8], [1, 8])?).await?;
+                let y = req.compute(&x, |ops, v| ops.linear("mode_blocks.image.0.ff.linear_in", v, 8)).await?;
+                req.readback(&y).await
+            }));
+            out.unwrap().to_f32().unwrap()
+        };
+        assert!(run(&mut session, &empty).iter().all(|v| (v - 0.8).abs() < 1e-5));
+        session.host_mut().sync_loras(&with.loras).unwrap();
+        for _ in 0..2 {
+            assert!(run(&mut session, &with.loras).iter().all(|v| (v + 3.2).abs() < 1e-5));
+            session.demote();
+            assert_eq!(session.host_mut().resident_pinned_bytes(), 0);
+        }
+        let mut plain = strassen_model::WeightSlots::new();
+        let bare = Component { name: view.name.clone(), config: view.config.clone(), ..base_ck.component("transformer").unwrap().clone() };
+        plain.insert_checkpoint("primary", make_ck(bare), None);
+        let (without, held) = adapters(&plain, &held, Some(&with.fingerprint)).unwrap();
+        assert!(without.loras.is_empty() && held.is_empty());
+
         weights.insert_checkpoint("unexpected", Arc::clone(&composed_ck), None);
         assert!(custom_caller_view(&plan, &weights).is_err());
-        let check = |g: &Value, c: &Component| {
-            validate_caller_graph(&serde_json::from_value(g.clone()).unwrap(), c, &weights)
-        };
+        let check = |g: &Value, c: &Component| validate_caller_graph(&serde_json::from_value(g.clone()).unwrap(), c, &weights);
         let mut conflicting = graph.clone();
         conflicting["layers"][0]["strength"] = json!(0.5);
         assert!(check(&conflicting, &view).is_err());

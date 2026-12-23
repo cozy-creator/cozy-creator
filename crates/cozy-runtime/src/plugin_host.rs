@@ -647,10 +647,10 @@ impl DeclaredTransformer {
                     .calls
                     .iter()
                     .filter(|call| spec.matches_id(call.package))
-                    .flat_map(|call| call.models);
+                    .flat_map(|call| call.models.iter().map(|slot| (call.function, slot)));
                 if direct_slots
                     .iter()
-                    .chain(promoted_slots.clone())
+                    .chain(promoted_slots.clone().map(|(_, slot)| slot))
                     .any(|slot| slot.primary_transformer_component().is_some())
                 {
                     required_by = Some((spec.id, entry.name));
@@ -659,7 +659,12 @@ impl DeclaredTransformer {
                 let components = if let Some(slot) = direct {
                     vec![slot.primary_transformer_component()?]
                 } else {
-                    let mut promoted = promoted_slots.filter(|slot| slot.name == name);
+                    let mut promoted = promoted_slots
+                        .filter(|(child, slot)| {
+                            slot.name == name
+                                || api::interface::child_param(child, slot.name) == name
+                        })
+                        .map(|(_, slot)| slot);
                     let first = promoted.next()?;
                     let mut cands = vec![first.primary_transformer_component()?];
                     for slot in promoted {
@@ -2351,41 +2356,21 @@ impl PluginHost {
 
             if let Some(resolve_custom) = pkg.resolve_request_adapters() {
                 let t_swap = Instant::now();
-                let caller = crate::lora_slots::custom_caller_view(&mount_plan, &run_weights)?;
-                // The composed header hashes the ordered graph (including exact strengths)
-                // and its tensors. Any change, including removal, needs a fresh package set.
-                let incoming = caller.map(|(ck, component)| {
-                    WarmAdapterKey::new(component, &ck.id().sha256, "composed", 1.0)
-                });
-                let changed = incoming.as_slice() != lease.active_adapters.as_slice();
-                if let Some(mut resolved) = resolve_custom(
+                if let Some((resolved, caller)) = crate::lora_slots::request_adapters(
+                    spec.title,
+                    resolve_custom,
                     &call.hints,
+                    &mount_plan,
                     &run_weights,
-                    if changed {
-                        None
-                    } else {
-                        lease.custom_adapter_fingerprint.as_deref()
-                    },
-                )
-                .map_err(model_error_to_strassen)?
-                {
-                    if let Some((ck, component)) = caller {
-                        crate::lora_slots::append_caller_loras(
-                            spec.title,
-                            ck,
-                            component,
-                            &mut resolved.loras,
-                            lease.host.store().as_ref(),
-                            &mount_plan.default_slot,
-                            &run_weights,
-                        )?;
-                    }
+                    lease.host.store().as_ref(),
+                    (&lease.active_adapters, lease.custom_adapter_fingerprint.as_deref()),
+                )? {
                     lease
                         .host
                         .sync_loras(&resolved.loras)
                         .map_err(model_error_to_strassen)?;
                     let inv = lease.host.last_weight_invalidation();
-                    lease.active_adapters = incoming.into_iter().collect();
+                    lease.active_adapters = caller;
                     lease.custom_adapter_fingerprint = Some(resolved.fingerprint);
                     lease.active_loras = resolved.loras;
                     lease.custom_adapter_resources = resolved.resources;
@@ -2400,10 +2385,6 @@ impl PluginHost {
                         swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
                         "EntrypointHost updated custom request adapter stack on warm session"
                     );
-                } else if changed {
-                    return Err(Error::Weights(
-                        "package reused its adapter stack after a caller LoRA change".into(),
-                    ));
                 }
             } else {
                 let requested_adapters = crate::lora_slots::transformer_adapter_keys(&lora_slots);
@@ -3055,6 +3036,25 @@ mod tests {
         assert_eq!((img.width(), img.height()), (8, 8));
         assert_eq!(ctx.run_meta().extra_doc_fields["steps"], json!(6));
         assert_eq!(ctx.take_emitted_images().len(), 1);
+    }
+
+    #[test]
+    fn h3_generate_loads_the_one_trunk_its_request_binds() {
+        let binding = |slot: &str| executor_api::Binding {
+            application: "h3:app".into(),
+            model_binding_path: format!("generate.models.{slot}"),
+            ..Default::default()
+        };
+        let text_encoder = binding("text_encoder");
+        for (slot, component) in
+            [("base_model", "transformer"), ("ref2va_segment_base_model", "transformer_ref")]
+        {
+            let declared =
+                DeclaredTransformer::selections(&[&binding(slot), &text_encoder], "").unwrap();
+            assert_eq!(declared.keys().collect::<Vec<_>>(), [&0], "{slot}");
+            assert_eq!(declared[&0].components.first(), Some(&component), "{slot}");
+        }
+        assert!(DeclaredTransformer::selections(&[&text_encoder], "").is_err());
     }
 
     #[test]

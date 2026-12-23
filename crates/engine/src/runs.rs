@@ -424,14 +424,6 @@ fn call_order(record: &Execution) -> u64 {
     }
 }
 
-/// A choice for the run's own slots: a bare parameter, or one under its own name.
-pub(crate) fn own_choice(choice: &stored::ModelChoice, entrypoint: &str) -> bool {
-    match choice.parameter.split_once(".models.") {
-        None => true,
-        Some((callable, _)) => callable == entrypoint,
-    }
-}
-
 /// The slot of `package`'s `interface` a choice's parameter addresses: its full slot path
 /// (`<callable>.models.<parameter>`), or that path behind the package's name, as the CLI names
 /// another package's callable (`<org>/<name>/<callable>.models.<parameter>`).
@@ -460,20 +452,16 @@ fn child_choices(
     }).collect()
 }
 
-/// Predicting the root keeps its normal validation. For a same-package child, bare choices
+/// The root's own go to `Publisher::grants` as sent. For a same-package child, bare choices
 /// belong to the root, except where native promotion explicitly maps a slot to that child.
 fn predicted_choices(
     installation: &Installation, root: &str, function: &str, models: &[stored::ModelChoice],
 ) -> Result<Vec<stored::ModelChoice>, Refused> {
-    if models.is_empty() {
-        return Ok(Vec::new());
+    if models.is_empty() || function == root {
+        return Ok(models.to_vec());
     }
     let interface: Value = serde_json::from_slice(&installation.interface)
         .map_err(|_| refused("package_interface_invalid", "The cached package metadata on this machine is corrupted. Retry the run to refresh it."))?;
-    if function == root {
-        let slots = api::interface::entrypoint(&interface, root).map(api::interface::models).unwrap_or_default();
-        return crate::published::root_choices(root, slots, models).map_err(|(code, msg)| refused(code, msg));
-    }
     let mut own = child_choices(models, &installation.package, &interface, function);
     if let (Some(parent), Some(child)) = (
         api::interface::entrypoint(&interface, root),
@@ -1598,8 +1586,7 @@ impl Runs {
             Source::Release { package, release, digest, card } => Some((package.clone(), release.clone(), digest.clone(), card.clone())),
             _ => None,
         };
-        // A native entrypoint can execute its children directly. Only the installed
-        // interface identifies their promoted slots, so scope choices during grants.
+        // Only the installed interface says which child slots a native entrypoint runs itself: `grants` scopes them.
         let choices = if install_only { &[][..] } else { &spec.models };
         // Its plan's models are held from their resolution (`Prepared::{held,holds}`) until its call's fetch holds them (tfs-302).
         let crate::published::Prepared { installation, plan, warnings: precision, held: resolved, holds: prepared_holds } = self.resolve(
@@ -1777,7 +1764,9 @@ impl Runs {
         }
         // A choice for another callable goes to the call that names it: a slot this package
         // declares. One naming none is a warning.
-        for choice in spec.models.iter().filter(|c| !install_only && !own_choice(c, &spec.entrypoint)) {
+        for choice in spec.models.iter().filter(|c| {
+            !install_only && !declared.is_some_and(|entry| crate::published::names_root(&installation.package, entry, c))
+        }) {
             let declared = addressed(&choice.parameter, &installation.package, &interface).is_some();
             if !declared {
                 let warning = format!(
@@ -3054,6 +3043,159 @@ mod model_need_tests {
     use super::*;
     use std::collections::BTreeMap;
     use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, Tensor};
+
+    /// `package` installed over `local/` checkpoints of one or two small tensors each: no Hub, no GPU.
+    fn local_package(dir: &std::path::Path, package: &str) -> Arc<Runs> {
+        std::fs::create_dir_all(dir).unwrap();
+        let (runs, pool) = read::lease_tests::test_runs_and_pool(dir);
+        runs.service.configure_pool(pool).unwrap();
+        let store = runs.publisher.store();
+        let chunk = store.put_bytes(&[0u8; 8 * 4096]).unwrap();
+        let hold = |name: &str, parts: &[(&str, &[(&str, u64, u64)])]| {
+            let mut offset = 0;
+            let components = parts.iter().map(|(part, tensors)| Component {
+                name: (*part).into(),
+                class: ClassRef::new("test", "1", "Weights"),
+                tensors: tensors.iter().map(|(key, rows, columns)| {
+                    offset += 4096;
+                    let at = Location { chunk: 0, offset: offset - 4096, length: rows * columns * 4 };
+                    Tensor { key: (*key).into(), dtype: Dtype::F32, shape: vec![*rows, *columns], body: Body::Data(at) }
+                }).collect(),
+                ..Default::default()
+            }).collect();
+            let header = Header::new(vec![chunk.clone()], None, components, Default::default()).unwrap();
+            let header = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+            crate::storage::set_local(store, name, &header, &BTreeMap::new(), "bf16").unwrap();
+        };
+        let (trunk, other) = (("blocks.0.to_q.weight", 8, 8), ("conv.weight", 4, 4));
+        hold("base", &[("transformer", &[trunk]), ("transformer_ref", &[trunk]), ("vae", &[other]), ("audio_vae", &[other])]);
+        hold("other", &[("text_encoder", &[other]), ("fl2va_turbo", &[other]), ("ref2va_turbo", &[other])]);
+        for (name, rank) in [("look", 2), ("grain", 4)] {
+            hold(name, &[("transformer", &[("blocks.0.to_q.lora_A.weight", rank, 8), ("blocks.0.to_q.lora_B.weight", 8, rank)])]);
+        }
+        let runtime = dir.join("cozy-runtime");
+        std::fs::write(&runtime, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&runtime, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let (generation, card) = ("a".repeat(32), api::builtins::find(package).unwrap().interface_value());
+        let native = crate::native_executor::NativeExecutor::Strassen(runtime);
+        crate::published::publish_native_generation(&dir.join("gens"), &generation, package, "0.1.0", &card, "", &native).unwrap();
+        let interface = serde_json::to_vec(&runs.service.catalog.resolve(&generation).unwrap().record.interface).unwrap();
+        runs.service.engine.bind_installation(Installation {
+            actor: "actor".into(), alias: "held".into(), generation, package: package.into(), release: "0.1.0".into(), interface, ..Default::default()
+        }).unwrap();
+        Arc::new(runs)
+    }
+
+    /// The plan a run of `function` prepares, and what it warned of. It is a warm run: the same plan, without a call's staged files.
+    fn prepared(runs: &Arc<Runs>, function: &str, input: Value, models: &[stored::ModelChoice]) -> Result<(Plan, String), Refused> {
+        static RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let run = RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let run = read::lease_tests::accept_claimed(runs, "actor", &format!("run-{run}"), run, "", 0).id;
+        let engine = &runs.service.engine;
+        let plans = || engine.read_journal(|j| j.preparations_of("actor", "held")).unwrap();
+        let before: Vec<String> = plans().into_iter().map(|plan| plan.id).collect();
+        let spec = Spec {
+            local_private: None, warm: true, remove: false, set: None, parent: String::new(), source: Source::Installation("held".into()),
+            entrypoint: function.into(), input, inputs: vec![], models: models.to_vec(), attention_kernel: String::new(),
+            attention_capture: String::new(), verify_plan: false, project_scope: None, gpus: 0, lane: String::new(),
+            priority: Default::default(), hub: None, providers: Default::default(), tensorfs: None, weights_destination: String::new(),
+            owner: String::new(), application: String::new(), digest: String::new(), journaled: vec![],
+        };
+        runs.prepare("actor", &run, spec, &engine.stoppable(&run))?;
+        let plan = plans().into_iter().find(|plan| !before.contains(&plan.id)).expect("a plan of its own");
+        let said = engine.logs(&run).unwrap().iter().map(|line| String::from_utf8_lossy(&line.product).into_owned()).collect();
+        Ok((serde_json::from_slice(&plan.document).unwrap(), said))
+    }
+
+    fn local_choice(parameter: &str, model: &str, loras: &[&str]) -> stored::ModelChoice {
+        let lora = |name: &&str| stored::DownloadAdapterRef { model: format!("local/{name}"), strength: "1".into(), ..Default::default() };
+        let model = if model.is_empty() { String::new() } else { format!("local/{model}") };
+        stored::ModelChoice { parameter: parameter.into(), model, adapters: loras.iter().map(lora).collect(), ..Default::default() }
+    }
+
+    /// Each slot of `plan` its LoRAs adapt: the slot, the LoRAs and the components they adapt.
+    fn composed(plan: &Plan) -> Vec<(&str, Vec<&str>, Vec<&str>)> {
+        plan.slots.iter().filter_map(|slot| {
+            let adapted = slot.adapted.as_ref()?;
+            Some((
+                slot.binding.model_parameter_name.as_str(),
+                adapted.adapters.iter().map(|lora| lora.model.as_str()).collect(),
+                adapted.adapters.iter().flat_map(|lora| &lora.components).map(String::as_str).collect(),
+            ))
+        }).collect()
+    }
+
+    #[test]
+    fn h3_generate_composes_a_lora_on_the_one_trunk_its_request_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = local_package(dir.path(), "_/minimax-h3");
+        // What the CLI sends for `--lora base_model=…`: both trunks, by their paths.
+        let mut models = vec![local_choice("text_encoder", "other", &[]), local_choice("turbo_lora", "other", &[])];
+        models.extend(["fl2va_segment", "ref2va_segment"].map(|child| local_choice(&format!("{child}.models.base_model"), "base", &["look"])));
+        let hero = json!([{"name": "hero", "file": "ref_1"}]);
+        let take = json!({"take": {"file": "take_1"}, "out_frame": 124});
+        for (strength, input, slot, trunk) in [
+            ("0.1", json!({"prompt": {"text": "she waves", "references": hero}}), "ref2va_segment_base_model", "transformer_ref"),
+            ("0.2", json!({"prompt": {"text": "she waves"}, "pickup": take}), "ref2va_segment_base_model", "transformer_ref"),
+            ("0.3", json!({"prompt": {"text": "she waves"}}), "base_model", "transformer"),
+        ] {
+            // Its own strength, so each run makes a plan of its own.
+            models.iter_mut().flat_map(|choice| &mut choice.adapters).for_each(|lora| lora.strength = strength.into());
+            let (plan, said) = prepared(&runs, "generate", input.clone(), &models).unwrap();
+            assert_eq!(composed(&plan), [(slot, vec!["local/look"], vec![trunk])], "{input}");
+            let bases: Vec<_> = plan.slots.iter().filter(|slot| slot.binding.components.contains(&"vae".to_string())).collect();
+            assert_eq!(bases.len(), 1, "one trunk: {input}");
+            // The one `--lane` and the plan's precision go by.
+            assert_eq!(plan.slots[0].binding.model_parameter_name, slot);
+            assert!(!plan.slots[0].on_demand && !said.contains("ignored it"), "{input}: {said}");
+        }
+        // A warm run of no request may be for either.
+        let (plan, _) = prepared(&runs, "generate", json!({}), &models).unwrap();
+        assert_eq!(composed(&plan).len(), 2);
+    }
+
+    #[test]
+    fn a_choice_reaches_its_slot_under_every_name_or_is_refused() {
+        let shared = ["text_encoder", "turbo_lora"].map(|slot| local_choice(slot, "other", &[]));
+        let child = ["base_model", "ref2va_segment.models.base_model", "_/minimax-h3/ref2va_segment.models.base_model"];
+        let reaches = |runs: &Arc<Runs>, function: &str, rest: &[stored::ModelChoice]| {
+            for (n, name) in child.iter().enumerate() {
+                let mut choice = local_choice(name, "base", &["look"]);
+                choice.adapters[0].strength = format!("0.{}", n + 1);
+                let (plan, said) = prepared(runs, function, json!({"edit": "motion_transfer"}), &[rest, &[choice]].concat()).unwrap();
+                assert_eq!(composed(&plan), [("base_model", vec!["local/look"], vec!["transformer_ref"])], "{function} {name}");
+                assert!(!said.contains("ignored it"), "{function} {name}: {said}");
+            }
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let orbit = local_package(&dir.path().join("orbit"), "_/orbit");
+        reaches(&orbit, "orbit", &[&shared[..], &[local_choice("lora", "other", &[])]].concat());
+
+        let runs = local_package(&dir.path().join("h3"), "_/minimax-h3");
+        let raw = api::builtins::find("_/minimax-h3").unwrap().interface_value();
+        let plates = api::interface::models(api::interface::entrypoint(&raw, "edit").unwrap()).iter()
+            .map(|slot| local_choice(api::interface::slot_param(slot).unwrap(), "other", &[]));
+        let rest: Vec<_> = plates.chain(shared).collect();
+        reaches(&runs, "edit", &rest);
+
+        let refused = |choices: &[stored::ModelChoice]| {
+            prepared(&runs, "edit", json!({"edit": "motion_transfer"}), &[&rest[..], choices].concat()).map(|_| ()).unwrap_err()
+        };
+        // `edit` runs the reference trunk only: a model or a LoRA for the other would do nothing.
+        let base = local_choice("base_model", "base", &[]);
+        for unused in [local_choice("fl2va_segment.models.base_model", "grain", &[]), local_choice("fl2va_segment.models.base_model", "", &["look"])] {
+            let error = refused(&[base.clone(), unused]);
+            assert_eq!(error.code, "model_choice_unused");
+            assert!(error.message.contains("fl2va_segment.models.base_model") && error.message.contains("base_model, text_encoder"), "{}", error.message);
+        }
+        assert!(refused(&[local_choice("typo", "base", &[])]).message.contains("Unknown model slot 'typo'"));
+        // Two LoRA lists for one slot, however each names it. Each LoRA counts: one that applies doesn't hide the other.
+        let grain = local_choice(child[1], "base", &["grain"]);
+        assert_eq!(refused(&[local_choice("base_model", "base", &["look"]), grain.clone()]).code, "model_choice_conflict");
+        let both = local_choice("fl2va_segment.models.base_model", "base", &["grain", "look"]);
+        assert!(refused(&[grain, both]).message.contains("LoRA local/look"));
+    }
 
     #[test]
     fn child_prediction_resolves_h3_edit_slots_without_inheriting_the_plate() {
