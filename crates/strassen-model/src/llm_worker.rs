@@ -1536,14 +1536,17 @@ mod tests {
             entrypoint: "reclaim_linear".into(),
             expected_schema_hash: Some(RECLAIM_LINEAR_REGISTRATION.schema_hash()),
             payload: serde_json::json!({ "steps": steps }),
+            decoded_input: None,
             registry: Arc::clone(&reg),
             authority_scope: None,
             cancel,
             loras: LoraSet::empty_arc(),
             staged_media: Vec::new(),
+            staged_media_digests: BTreeMap::new(),
             staged_image_max_edge: None,
             staged_videos: Vec::new(),
             resolved_slot_configs: BTreeMap::new(),
+            prepared_resources: BTreeMap::new(),
         };
 
         // 1. Execute one linear forward so the worker pins `proj.weight` (256 B).
@@ -1585,14 +1588,17 @@ mod tests {
             entrypoint: "coop_step".into(),
             expected_schema_hash: Some(COOP_STEP_REGISTRATION.schema_hash()),
             payload: serde_json::json!({ "tag": "busy", "steps": 128 }),
+            decoded_input: None,
             registry: Arc::clone(&reg),
             authority_scope: None,
             cancel: Arc::clone(&cancel_busy),
             loras: LoraSet::empty_arc(),
             staged_media: Vec::new(),
+            staged_media_digests: BTreeMap::new(),
             staged_image_max_edge: None,
             staged_videos: Vec::new(),
             resolved_slot_configs: BTreeMap::new(),
+            prepared_resources: BTreeMap::new(),
         };
         let h_busy = Arc::clone(&host);
         let th_busy = std::thread::spawn(move || h_busy.submit_and_stream(busy_job, |_| {}));
