@@ -987,9 +987,11 @@ fn run_worker_loop(
                                 drop(task.delta_tx);
                                 pool.with_host_mut(|h| h.reclaim_dropped_handles());
                                 drop(task.artifacts);
+                                active_counter.store(active.len(), Ordering::Release);
                                 let _ = reply_tx.send(Err(ModelError::Cancelled));
                             } else {
                                 active.push_back(task);
+                                active_counter.store(active.len(), Ordering::Release);
                             }
                         }
                         Poll::Ready(res) => {
@@ -1028,10 +1030,10 @@ fn run_worker_loop(
                                     Err(map_author_error(err))
                                 }
                             };
+                            active_counter.store(active.len(), Ordering::Release);
                             let _ = reply_tx.send(mapped);
                         }
                     }
-                    active_counter.store(active.len(), Ordering::Release);
                 }
             });
             drop(host);
