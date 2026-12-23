@@ -64,7 +64,7 @@ use crate::video_vae::decoder::{H3DecoderMode, H3ViTDecoderConfig, decode_h3_vit
 use crate::video_vae::encoder::H3VaeEncoderConfig;
 use crate::{
     H3_AUDIO_TAG, H3_TEXT_TAG, H3_VIDEO_TAG, MinimaxH3Config, MinimaxH3Modulation,
-    build_h3_rope_tables,
+    build_h3_rope_tables, h3_token_tags_from_token_kinds,
 };
 
 const VAE_ENCODER_SLOT: &str = "vae_encoder";
@@ -719,12 +719,7 @@ async fn run_ph3_entrypoint<'r>(
             detail: format!("Qwen3-VL hidden_dim {hidden_last} != TextConnector input_dim {expected_conn_in}"),
         });
     }
-    let text_tags: Vec<u8> = encoded_text
-        .meta
-        .kinds
-        .iter()
-        .map(|k| if matches!(k, TokenKind::Vision) { 0u8 } else { 1u8 })
-        .collect();
+    let text_tags = h3_token_tags_from_token_kinds(&encoded_text.meta.kinds);
     let raw_host = req.readback(&encoded_text.hidden).await?;
     let raw_bf16 = if raw_host.dtype() == DType::Bf16 {
         raw_host.bytes().to_vec()

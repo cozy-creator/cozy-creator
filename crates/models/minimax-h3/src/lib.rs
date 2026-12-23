@@ -897,6 +897,40 @@ impl H3SequenceGeometry {
     }
 }
 
+/// Derive per-token MiniMax-H3 modality tags (`0 = H3_VIDEO_TAG`, `1 = H3_TEXT_TAG`) from
+/// Qwen3-VL encoded token kinds, matching upstream ComfyUI `token_tags_from_embeds_info`
+/// (`comfy/text_encoders/minimax.py`) and Diffusers `encoders.py::_build_presentation`.
+///
+/// Every contiguous `TokenKind::Vision` run and its immediately flanking `<|vision_start|>` /
+/// `<|vision_end|>` (`TokenKind::Special`) delimiters receive `H3_VIDEO_TAG` (`0`), while
+/// surrounding text tokens (picture/video headers, `<X.X seconds>` timestamp labels, and prompt
+/// text) keep `H3_TEXT_TAG` (`1`).
+pub fn h3_token_tags_from_token_kinds(kinds: &[strassen::author::TokenKind]) -> Vec<u8> {
+    use strassen::author::TokenKind;
+
+    let mut tags = vec![H3_TEXT_TAG; kinds.len()];
+    let mut i = 0usize;
+    while i < kinds.len() {
+        if kinds[i] == TokenKind::Vision {
+            let start = i;
+            while i < kinds.len() && kinds[i] == TokenKind::Vision {
+                i += 1;
+            }
+            let end = i;
+            tags[start..end].fill(H3_VIDEO_TAG);
+            if start > 0 && kinds[start - 1] == TokenKind::Special {
+                tags[start - 1] = H3_VIDEO_TAG;
+            }
+            if end < kinds.len() && kinds[end] == TokenKind::Special {
+                tags[end] = H3_VIDEO_TAG;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    tags
+}
+
 // ============================================================================
 // Exact 3D Video + 1D Audio RoPE Position IDs & Cos/Sin Tables + Patchify
 // ============================================================================
@@ -2198,5 +2232,98 @@ mod tests {
 
         let ref_prompt = encoder_prompt(false, "Keep the dog's fur bright.");
         assert!(ref_prompt.contains("Keep the dog's fur bright."));
+    }
+
+    #[test]
+    fn h3_token_tags_tag_vision_runs_and_flanking_special_delimiters_only() {
+        // Empty input and pure T2I (including stray non-vision Special/Pad tokens) stay TEXT(1).
+        assert!(h3_token_tags_from_token_kinds(&[]).is_empty());
+        assert_eq!(
+            h3_token_tags_from_token_kinds(&[TokenKind::Text; 5]),
+            vec![H3_TEXT_TAG; 5],
+        );
+        assert_eq!(
+            h3_token_tags_from_token_kinds(&[
+                TokenKind::Special,
+                TokenKind::Text,
+                TokenKind::Special,
+                TokenKind::Pad,
+            ]),
+            vec![H3_TEXT_TAG; 4],
+        );
+
+        // 3-image minimax-h3-image:
+        // Picture 1: <vs><v><v><ve>Picture 2: <vs><v><v><v><ve>Picture 3: <vs><v><ve>prompt
+        let mut three_img_kinds = Vec::new();
+        three_img_kinds.extend([TokenKind::Text; 3]); // Picture 1:
+        three_img_kinds.push(TokenKind::Special); // <|vision_start|>
+        three_img_kinds.extend([TokenKind::Vision; 2]);
+        three_img_kinds.push(TokenKind::Special); // <|vision_end|>
+        three_img_kinds.extend([TokenKind::Text; 3]); // Picture 2:
+        three_img_kinds.push(TokenKind::Special); // <|vision_start|>
+        three_img_kinds.extend([TokenKind::Vision; 3]);
+        three_img_kinds.push(TokenKind::Special); // <|vision_end|>
+        three_img_kinds.extend([TokenKind::Text; 3]); // Picture 3:
+        three_img_kinds.push(TokenKind::Special); // <|vision_start|>
+        three_img_kinds.push(TokenKind::Vision);
+        three_img_kinds.push(TokenKind::Special); // <|vision_end|>
+        three_img_kinds.extend([TokenKind::Text; 2]); // prompt
+
+        let three_img_tags = h3_token_tags_from_token_kinds(&three_img_kinds);
+        let mut expected_three_img = Vec::new();
+        expected_three_img.extend([H3_TEXT_TAG; 3]);
+        expected_three_img.extend([H3_VIDEO_TAG; 4]);
+        expected_three_img.extend([H3_TEXT_TAG; 3]);
+        expected_three_img.extend([H3_VIDEO_TAG; 5]);
+        expected_three_img.extend([H3_TEXT_TAG; 3]);
+        expected_three_img.extend([H3_VIDEO_TAG; 3]);
+        expected_three_img.extend([H3_TEXT_TAG; 2]);
+        assert_eq!(three_img_tags, expected_three_img);
+        assert_eq!(
+            crate::image_h3::h3_image_text_tag_runs(&three_img_tags, three_img_tags.len()).unwrap(),
+            vec![
+                (0..3, H3_TEXT_TAG),
+                (3..7, H3_VIDEO_TAG),
+                (7..10, H3_TEXT_TAG),
+                (10..15, H3_VIDEO_TAG),
+                (15..18, H3_TEXT_TAG),
+                (18..21, H3_VIDEO_TAG),
+                (21..23, H3_TEXT_TAG),
+            ],
+        );
+
+        // Video clip with 2 temporal pairs separated by <0.5 seconds> / <1.5 seconds> (TokenKind::Text).
+        let mut video_kinds = Vec::new();
+        video_kinds.extend([TokenKind::Text; 3]); // <Video 1>:
+        video_kinds.extend([TokenKind::Text; 3]); // <0.5 seconds>
+        video_kinds.push(TokenKind::Special); // <|vision_start|>
+        video_kinds.extend([TokenKind::Vision; 2]);
+        video_kinds.push(TokenKind::Special); // <|vision_end|>
+        video_kinds.extend([TokenKind::Text; 3]); // <1.5 seconds>
+        video_kinds.push(TokenKind::Special); // <|vision_start|>
+        video_kinds.extend([TokenKind::Vision; 2]);
+        video_kinds.push(TokenKind::Special); // <|vision_end|>
+        video_kinds.extend([TokenKind::Text; 2]); // prompt
+
+        let mut expected_video = Vec::new();
+        expected_video.extend([H3_TEXT_TAG; 6]); // <Video 1>: + <0.5 seconds>
+        expected_video.extend([H3_VIDEO_TAG; 4]); // <vs> + pair 0 + <ve>
+        expected_video.extend([H3_TEXT_TAG; 3]); // <1.5 seconds>
+        expected_video.extend([H3_VIDEO_TAG; 4]); // <vs> + pair 1 + <ve>
+        expected_video.extend([H3_TEXT_TAG; 2]); // prompt
+        assert_eq!(h3_token_tags_from_token_kinds(&video_kinds), expected_video);
+
+        // Directly adjacent vision blocks with no intervening text stay VIDEO(0) across the seam.
+        assert_eq!(
+            h3_token_tags_from_token_kinds(&[
+                TokenKind::Special,
+                TokenKind::Vision,
+                TokenKind::Special,
+                TokenKind::Special,
+                TokenKind::Vision,
+                TokenKind::Special,
+            ]),
+            vec![H3_VIDEO_TAG; 6],
+        );
     }
 }

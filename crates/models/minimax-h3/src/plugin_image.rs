@@ -55,7 +55,7 @@ use crate::runner::{
     detect_outlier_key_blocks, forward_h3_token_refiner,
 };
 use crate::video_vae::decoder::{H3DecoderMode, H3ViTDecoderConfig, decode_h3_vit_image_rgb8};
-use crate::{MinimaxH3Modulation, build_h3_rope_tables};
+use crate::{MinimaxH3Modulation, build_h3_rope_tables, h3_token_tags_from_token_kinds};
 
 const H3_IMAGE_QWEN3_VL_LAYER_OUT: i32 = 49;
 const H3_IMAGE_QWEN3_VL_MAX_LAYER: usize = 50;
@@ -669,12 +669,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             detail: format!("Qwen3-VL hidden_dim {hidden_last} != expected {text_dim}"),
         });
     }
-    let token_tags: Vec<u8> = encoded_text
-        .meta
-        .kinds
-        .iter()
-        .map(|k| if matches!(k, TokenKind::Vision) { 0u8 } else { 1u8 })
-        .collect();
+    let token_tags = h3_token_tags_from_token_kinds(&encoded_text.meta.kinds);
     if req.tap_enabled() {
         let text_f32 = req.readback(&encoded_text.hidden).await?.to_f32()?;
         req.tap_host_f32(
