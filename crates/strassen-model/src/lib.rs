@@ -68,10 +68,18 @@ pub use crate::llm_worker::{
     LlmWorkerJob, LlmWorkerOutcome, WorkerLlmHost, WorkerReclaimReport,
 };
 pub use crate::error::{ModelError, Result};
-pub use crate::geometry::{CanvasSizeSpec, apply_primary_edit_frame_rgb};
+pub use crate::geometry::{
+    CanvasSizeSpec, ConditionedEditFrameRgb, ConditionedEditFrameRgba, ImageCanvasSpec,
+    ResolvedBaseCanvas, active_primary_edit_frame, apply_primary_edit_frame_rgb,
+    author_edit_frame, patch_token_count, prepare_conditioned_edit_frame_rgb,
+    prepare_conditioned_edit_frame_rgba, preserve_outpaint_rgb_as_rgba8, preserve_outpaint_rgba8,
+};
 pub use crate::media::{parse_sha256_bytes, staged_media_digest};
 pub use crate::prepare::{
-    check_retired_fields, normalize_reference_maps, normalize_request_for_spec,
+    ImageDitGeometryPolicy, ImageDitPlanExtras, ImageDitRequestInput, ImageDitResolvedLayout,
+    PlannedImageDitGeometry, ResolvedImageRef, check_retired_fields, image_dit_package,
+    normalize_reference_maps, normalize_request_for_spec, plan_image_dit_geometry,
+    resolve_prepared_or, resolved_ref_digests,
 };
 pub use crate::text_encoder::{
     ChatTemplate, NullTextEncoder, TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest,

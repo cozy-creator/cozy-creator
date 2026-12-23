@@ -1,7 +1,23 @@
-//! Shared wire preparation and checked access to model-specific requests.
-use cozy_plugin_spec::ModelSpec;
-use serde_json::Value;
+//! Shared wire preparation, image-diffusion request planning, and checked access to
+//! model-specific requests.
+use std::any::Any;
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
+use cozy_plugin_spec::{AspectRatio, ModelSpec, PromptInput, StagedMedia};
+use serde_json::Value;
+use strassen::adapter::ModelWorkload;
+use strassen_media::edit_frame::EditFrame;
+
+use crate::boundary::BoundaryWirePolicy;
+use crate::ctx::BoundReferenceRecord;
+use crate::entrypoint_pkg::{
+    EntrypointMountPlan, ImageDitPrepareSummary, ImageDitVaeKind, StagedMediaRegistration,
+    TypedEntrypointPackage,
+};
+use crate::geometry::{ImageCanvasSpec, author_edit_frame, validated_edit_frame};
+use crate::media::probe_staged_image_dims;
+use crate::text_encoder::TextEncodeRequest;
 use crate::{ModelError, Result};
 
 pub fn check_retired_fields(spec: &ModelSpec, entrypoint: &str, payload: &Value) -> Result<()> {
@@ -97,6 +113,311 @@ pub fn take_wire_field<T: serde::de::DeserializeOwned>(
         .map_err(Into::into)
 }
 
+/// Immutable resolved image reference shared by admission geometry and execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedImageRef {
+    pub artifact_id: String,
+    pub digest: String,
+    pub is_edit: bool,
+    pub src_width: u32,
+    pub src_height: u32,
+    pub prep_width: u32,
+    pub prep_height: u32,
+}
+
+/// Immutable resolved image-diffusion layout shared by typed preparation & `req.prepared::<_>()`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageDitResolvedLayout {
+    pub effective_prompt: String,
+    pub negative_prompt: String,
+    pub width: u32,
+    pub height: u32,
+    pub rows: u32,
+    pub cols: u32,
+    pub steps: usize,
+    pub guidance_scale: f32,
+    pub seed: u64,
+    pub turbo: bool,
+    pub upscale: bool,
+    pub denoise: f64,
+    pub has_edit_target: bool,
+    pub edit_frame: Option<[f64; 4]>,
+    pub references: Vec<ResolvedImageRef>,
+    pub init_artifact_id: Option<String>,
+    pub init_digest: Option<String>,
+    pub single_ref_crop_box: Option<(u32, u32, u32, u32)>,
+    pub total_ref_tokens: u32,
+}
+
+impl ImageDitResolvedLayout {
+    pub fn edit_frame_parsed(&self, op: &str) -> strassen::prelude::Result<Option<EditFrame>> {
+        author_edit_frame(self.edit_frame, op)
+    }
+
+    pub fn ref_digests(&self, include_init: bool, fallback_to_artifact_id: bool) -> Vec<String> {
+        let extra = include_init
+            .then(|| self.init_artifact_id.as_deref().map(|id| (id, self.init_digest.as_deref())))
+            .flatten();
+        resolved_ref_digests(&self.references, extra, fallback_to_artifact_id)
+    }
+}
+
+/// Common typed request fields shared across standard image-diffusion entrypoints.
+#[derive(Debug, Clone, Default)]
+pub struct ImageDitRequestInput {
+    pub prompt: PromptInput,
+    pub aspect_ratio: Option<AspectRatio>,
+    pub megapixels: Option<f64>,
+    pub seed: Option<u64>,
+    pub steps: Option<i64>,
+    pub guidance: Option<f64>,
+    pub negative_prompt: Option<String>,
+    pub prompt_drafting: Option<bool>,
+    pub edit_frame: Option<[f64; 4]>,
+    pub init_image: Option<StagedMedia>,
+    pub turbo: bool,
+    pub upscale: bool,
+    pub denoise: Option<f64>,
+}
+
+impl ImageDitRequestInput {
+    pub fn for_prompt(
+        prompt: PromptInput,
+        aspect_ratio: Option<AspectRatio>,
+        megapixels: Option<f64>,
+        seed: Option<u64>,
+        turbo: bool,
+        edit_frame: Option<[f64; 4]>,
+    ) -> Self {
+        Self { prompt, aspect_ratio, megapixels, seed, turbo, edit_frame, ..Default::default() }
+    }
+}
+
+/// Model-specific geometry & staging policy configuring [`plan_image_dit_geometry`].
+#[derive(Debug, Clone, Copy)]
+pub struct ImageDitGeometryPolicy<'a> {
+    pub model_name: &'a str,
+    pub ref_id_prefix: &'a str,
+    pub init_id_prefix: &'a str,
+    pub canvas: ImageCanvasSpec,
+    pub block_inheritance: bool,
+    pub inherits_target: bool,
+    pub has_edit_target: bool,
+    pub fallback_ref_dims: Option<(u32, u32)>,
+}
+
+/// Model-specific derived values finalizing a [`PlannedImageDitGeometry`] into
+/// `(ImageDitResolvedLayout, ImageDitPrepareSummary)`.
+#[derive(Debug, Clone)]
+pub struct ImageDitPlanExtras {
+    pub effective_prompt: String,
+    pub steps: usize,
+    pub guidance_scale: Option<f32>,
+    pub denoise: f64,
+    pub upscale_denoise: Option<f64>,
+    pub text_tokens: u32,
+    pub edit_preserve: bool,
+    pub single_ref_crop_box: Option<(u32, u32, u32, u32)>,
+}
+
+/// Resolved canvas, staged media registrations, bound digests, and reference token accounting.
+#[derive(Debug, Clone)]
+pub struct PlannedImageDitGeometry {
+    pub width: u32,
+    pub height: u32,
+    pub patch_px: u32,
+    pub has_edit_target: bool,
+    pub explicit_dimensions: bool,
+    pub adjustments: Vec<Value>,
+    pub edit_frame: Option<EditFrame>,
+    pub first_media_dims: Option<(u32, u32)>,
+    pub references: Vec<ResolvedImageRef>,
+    pub total_ref_tokens: u32,
+    pub staged_media: Vec<StagedMediaRegistration>,
+    pub staged_media_digests: BTreeMap<String, String>,
+    pub bound_references: Vec<BoundReferenceRecord>,
+    pub init_artifact_id: Option<String>,
+    pub init_digest: Option<String>,
+}
+
+impl PlannedImageDitGeometry {
+    /// Finalize into `(ImageDitResolvedLayout, ImageDitPrepareSummary)` in one move with zero
+    /// field-copying boilerplate across model crates.
+    pub fn finish(
+        self,
+        input: ImageDitRequestInput,
+        extras: ImageDitPlanExtras,
+    ) -> (ImageDitResolvedLayout, ImageDitPrepareSummary) {
+        let seed = input.seed.unwrap_or(42);
+        let summary = ImageDitPrepareSummary {
+            prompt: extras.effective_prompt.clone(),
+            width: self.width, height: self.height, steps: extras.steps, seed, turbo: input.turbo,
+            text_tokens: extras.text_tokens, reference_tokens: self.total_ref_tokens,
+            reference_count: self.references.len(),
+            aspect_ratio: input.aspect_ratio.map(|a| a.as_str().to_owned()),
+            guidance_scale: extras.guidance_scale, prompt_drafting: input.prompt_drafting,
+            upscale_denoise: extras.upscale_denoise, edit_preserve: extras.edit_preserve,
+            transparent: false, adjustments: self.adjustments, staged_media: self.staged_media,
+            staged_media_digests: self.staged_media_digests, bound_references: self.bound_references,
+        };
+        let stride = self.patch_px.max(1);
+        let layout = ImageDitResolvedLayout {
+            effective_prompt: extras.effective_prompt,
+            negative_prompt: input.negative_prompt.unwrap_or_default(),
+            width: self.width, height: self.height,
+            rows: self.height / stride, cols: self.width / stride,
+            steps: extras.steps, guidance_scale: extras.guidance_scale.unwrap_or(1.0), seed,
+            turbo: input.turbo, upscale: input.upscale, denoise: extras.denoise,
+            has_edit_target: self.has_edit_target,
+            edit_frame: self.edit_frame.map(|ef| [ef.x, ef.y, ef.w, ef.h]),
+            references: self.references, init_artifact_id: self.init_artifact_id,
+            init_digest: self.init_digest, single_ref_crop_box: extras.single_ref_crop_box,
+            total_ref_tokens: self.total_ref_tokens,
+        };
+        (layout, summary)
+    }
+}
+
+/// Shared image-diffusion geometry, staged media registration, and reference token planner.
+pub fn plan_image_dit_geometry<F>(
+    policy: ImageDitGeometryPolicy<'_>,
+    input: &ImageDitRequestInput,
+    references: &[StagedMedia],
+    overrides: (Option<u32>, Option<u32>),
+    is_staged: bool,
+    mut resolve_ref_dims: F,
+) -> Result<PlannedImageDitGeometry>
+where
+    F: FnMut(usize, u32, u32, u32, u32, Option<EditFrame>) -> Result<(u32, u32)>,
+{
+    let edit_frame = validated_edit_frame(input.edit_frame)?;
+    let base = policy.canvas.resolve_base_canvas(
+        policy.model_name, input.aspect_ratio.as_ref(), input.megapixels, overrides,
+    )?;
+
+    let (mut staged_media, mut staged_media_digests, mut bound_references) =
+        (Vec::new(), BTreeMap::new(), Vec::new());
+    let (mut first_media_dims, mut init_artifact_id, mut init_digest) = (None, None, None);
+
+    if is_staged {
+        if let Some(ref init) = input.init_image {
+            first_media_dims = probe_staged_image_dims(init);
+            let sanitized = init.id().replace(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-', "_");
+            let art_id = format!("{}_{sanitized}", policy.init_id_prefix);
+            let (reg, dig) = StagedMediaRegistration::from_staged_image(art_id.clone(), init)?;
+            if !dig.is_empty() {
+                staged_media_digests.insert(art_id.clone(), dig.clone());
+                init_digest = Some(dig);
+            }
+            staged_media.push(reg);
+            init_artifact_id = Some(art_id);
+        }
+        if first_media_dims.is_none() {
+            first_media_dims = references.iter().find_map(probe_staged_image_dims);
+        }
+    }
+
+    let (width, height) = policy.canvas.apply_inherited_aspect(
+        policy.model_name, &base, policy.block_inheritance, policy.inherits_target,
+        if input.upscale { None } else { edit_frame }, first_media_dims,
+    )?;
+
+    let default_src = policy.fallback_ref_dims.unwrap_or((width, height));
+    let mut resolved_refs = Vec::with_capacity(references.len());
+    let mut total_ref_tokens = 0u32;
+    for (idx, media) in references.iter().enumerate() {
+        let (src_w, src_h) = probe_staged_image_dims(media).unwrap_or(default_src);
+        let (prep_w, prep_h) = resolve_ref_dims(idx, src_w, src_h, width, height, edit_frame)?;
+        total_ref_tokens = total_ref_tokens.saturating_add(policy.canvas.token_count(prep_w, prep_h));
+        let art_id = format!("{}_{idx}", policy.ref_id_prefix);
+        let is_edit = policy.has_edit_target && idx == 0;
+        let mut digest = String::new();
+        if is_staged {
+            let (reg, dig) = StagedMediaRegistration::from_staged_image(art_id.clone(), media)?;
+            if !dig.is_empty() {
+                staged_media_digests.insert(art_id.clone(), dig.clone());
+            }
+            digest = dig;
+            staged_media.push(reg);
+            bound_references.push(BoundReferenceRecord {
+                digest: digest.clone(),
+                role: if is_edit { "edit".into() } else { "reference".into() },
+            });
+        }
+        resolved_refs.push(ResolvedImageRef {
+            artifact_id: art_id, digest, is_edit,
+            src_width: src_w, src_height: src_h, prep_width: prep_w, prep_height: prep_h,
+        });
+    }
+
+    Ok(PlannedImageDitGeometry {
+        width, height, patch_px: policy.canvas.patch_px, has_edit_target: policy.has_edit_target,
+        explicit_dimensions: base.explicit_dimensions, adjustments: base.adjustments, edit_frame,
+        first_media_dims, references: resolved_refs, total_ref_tokens, staged_media,
+        staged_media_digests, bound_references, init_artifact_id, init_digest,
+    })
+}
+
+/// Return a typed prepared layout attached by the runtime prepare hook, or build a fallback.
+pub fn resolve_prepared_or<T: Any + Send + Sync + 'static>(
+    req: &strassen::prelude::Request<'_>,
+    op: &str,
+    fallback: impl FnOnce() -> Result<T>,
+) -> strassen::prelude::Result<Arc<T>> {
+    if let Some(prepared) = req.prepared::<T>() {
+        return Ok(prepared);
+    }
+    fallback().map(Arc::new).map_err(|e| strassen::prelude::AuthorError::InvalidOp {
+        op: op.to_owned(),
+        detail: e.to_string(),
+    })
+}
+
+/// Collect ordered reference content digests for reference-conditioned latent noise streams.
+pub fn resolved_ref_digests(
+    refs: &[ResolvedImageRef],
+    extra: Option<(&str, Option<&str>)>,
+    fallback_to_artifact_id: bool,
+) -> Vec<String> {
+    let mut out: Vec<String> = refs
+        .iter()
+        .map(|r| {
+            if fallback_to_artifact_id && r.digest.is_empty() { r.artifact_id.clone() } else { r.digest.clone() }
+        })
+        .collect();
+    if let Some((art_id, digest)) = extra {
+        let d = digest.filter(|s| !s.is_empty()).unwrap_or(if fallback_to_artifact_id { art_id } else { "" });
+        out.push(d.to_owned());
+    }
+    out
+}
+
+/// Build a standard Image DiT [`TypedEntrypointPackage`] with `ModelWorkload::ImageDit`,
+/// `wire_policy`, and declarative [`EntrypointMountPlan::image_dit`].
+pub fn image_dit_package<C, E>(
+    spec: &'static ModelSpec,
+    wire_policy: BoundaryWirePolicy,
+    vae_kind: ImageDitVaeKind,
+    extract_dit_config: fn(&tensorfs::format::Component) -> std::result::Result<C, E>,
+    te_max_layers: Option<usize>,
+    te_fallback_template: Option<fn() -> TextEncodeRequest>,
+    use_warm_key: bool,
+) -> TypedEntrypointPackage
+where
+    C: serde::Serialize + 'static,
+    E: std::fmt::Display + 'static,
+{
+    TypedEntrypointPackage::new(spec)
+        .with_workload(ModelWorkload::ImageDit)
+        .with_wire_policy(wire_policy)
+        .with_mount_plan(move |weights, _| {
+            let plan = EntrypointMountPlan::image_dit(
+                vae_kind, extract_dit_config, te_max_layers, te_fallback_template,
+            );
+            Ok(if use_warm_key { plan.with_image_dit_warm_key(weights) } else { plan })
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,5 +445,70 @@ mod tests {
         assert!(take(&mut json!({"steps":8,"count":8})).is_err());
         assert!(take(&mut json!({"steps":"bad"})).is_err());
         assert_eq!(take(&mut json!({"steps":null})).unwrap(), None);
+    }
+
+    #[test]
+    fn plan_image_dit_geometry_stages_init_refs_tokens_and_finishes_layout() {
+        use cozy_plugin_spec::{MediaKind, ResolvedStagedMedia, StagedInputs};
+
+        let canvas = ImageCanvasSpec {
+            aspect_grid: 32, override_grid: 16, min_side: 64, max_side: 4096,
+            override_max_side: 4096, max_pixels: 4 * 1024 * 1024, patch_px: 16,
+        };
+        let make_resolved = |id: &str, w: u32, h: u32, hex_char: &str| {
+            let mut m = StagedMedia::new(id).unwrap();
+            let mut staged = StagedInputs::new();
+            let mut item = ResolvedStagedMedia::from_path(
+                id, MediaKind::Image, std::path::PathBuf::from(format!("/virtual/{id}.png")),
+            );
+            item.width = Some(w);
+            item.height = Some(h);
+            item.sha256 = Some(hex_char.repeat(64));
+            staged.insert(item);
+            m.resolve(id, MediaKind::Image, &staged).unwrap();
+            m
+        };
+
+        let ref0 = make_resolved("img0", 1024, 512, "a");
+        let ref1 = make_resolved("img1", 512, 512, "b");
+        let init = make_resolved("init:0", 2048, 1024, "c");
+        let input = ImageDitRequestInput {
+            megapixels: Some(1.0), edit_frame: Some([-0.5, 0.0, 2.0, 1.0]),
+            init_image: Some(init), turbo: true, ..Default::default()
+        };
+        let policy = ImageDitGeometryPolicy {
+            model_name: "TestModel", ref_id_prefix: "test_ref", init_id_prefix: "test_init",
+            canvas, block_inheritance: false, inherits_target: true, has_edit_target: true,
+            fallback_ref_dims: None,
+        };
+
+        let planned = plan_image_dit_geometry(
+            policy, &input, &[ref0, ref1], (None, None), true,
+            |_idx, sw, sh, _ew, _eh, _ef| Ok((sw, sh)),
+        )
+        .unwrap();
+        let expected_dims = canvas.resolve_aspect_size("TestModel", 4096, 1024, 1.0).unwrap();
+        let expected_tokens = canvas.token_count(1024, 512) + canvas.token_count(512, 512);
+        let (layout, summary) = planned.finish(input, ImageDitPlanExtras {
+            effective_prompt: "scene".into(), steps: 16, guidance_scale: Some(4.0),
+            denoise: 1.0, upscale_denoise: None, text_tokens: 256, edit_preserve: true,
+            single_ref_crop_box: None,
+        });
+        assert_eq!((layout.width, layout.height), expected_dims);
+        assert_eq!((layout.rows, layout.cols), (expected_dims.1 / 16, expected_dims.0 / 16));
+        assert_eq!(layout.init_artifact_id.as_deref(), Some("test_init_init_0"));
+        assert_eq!(layout.total_ref_tokens, expected_tokens);
+        assert!(layout.references[0].is_edit && !layout.references[1].is_edit);
+        assert_eq!(
+            layout.ref_digests(true, true),
+            vec![
+                format!("sha256:{}", "a".repeat(64)),
+                format!("sha256:{}", "b".repeat(64)),
+                format!("sha256:{}", "c".repeat(64)),
+            ]
+        );
+        assert_eq!((summary.reference_count, summary.reference_tokens), (2, expected_tokens));
+        assert_eq!((summary.staged_media.len(), summary.bound_references.len()), (3, 2));
+        assert_eq!((summary.bound_references[0].role.as_str(), summary.bound_references[1].role.as_str()), ("edit", "reference"));
     }
 }
