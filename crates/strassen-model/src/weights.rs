@@ -308,8 +308,19 @@ impl WeightSlots {
     /// Look up the first bound checkpoint whose slot name or final dot-separated leaf segment
     /// matches `leaf` (case-sensitive).
     pub fn checkpoint_by_leaf(&self, leaf: &str) -> Option<&Arc<Checkpoint>> {
-        if let Some(ck) = self.checkpoint(leaf) {
-            return Some(ck);
+        self.checkpoint_and_component_by_leaf(leaf).map(|(ck, _)| ck)
+    }
+
+    /// Look up the first bound `(checkpoint, component_name)` pair whose slot name or final
+    /// dot-separated leaf segment matches `leaf` (case-sensitive).
+    pub fn checkpoint_and_component_by_leaf(
+        &self,
+        leaf: &str,
+    ) -> Option<(&Arc<Checkpoint>, Option<&str>)> {
+        if let Some(slot) = self.slots.get(leaf)
+            && let Some(ref ck) = slot.checkpoint
+        {
+            return Some((ck, slot.component.as_deref()));
         }
         self.slots
             .iter()
@@ -317,7 +328,7 @@ impl WeightSlots {
                 v.checkpoint.is_some()
                     && k.rsplit('.').next().unwrap_or(k.as_str()) == leaf
             })
-            .and_then(|(_, v)| v.checkpoint.as_ref())
+            .and_then(|(_, v)| v.checkpoint.as_ref().map(|ck| (ck, v.component.as_deref())))
     }
 }
 

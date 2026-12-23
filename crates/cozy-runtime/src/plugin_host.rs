@@ -780,30 +780,137 @@ pub fn resolve_checkpoint(header: &Header) -> Result<ResolvedCheckpoint> {
     resolve_architecture(header).map(ResolvedCheckpoint::from_dit)
 }
 
+fn resolve_dit_within(header: &Header, requested: &[&str]) -> Result<Box<dyn DitArchitecture>> {
+    if requested.is_empty() {
+        return resolve_architecture(header);
+    }
+    for preferred in ["transformer", "model"] {
+        if requested.contains(&preferred)
+            && let Some(comp) = header.component(preferred)
+            && let Some(arch) = try_resolve_dit_component(comp, header)?
+        {
+            return Ok(arch);
+        }
+    }
+    for &name in requested {
+        if let Some(comp) = header.component(name)
+            && let Some(arch) = try_resolve_dit_component(comp, header)?
+        {
+            return Ok(arch);
+        }
+    }
+    Err(Error::UnsupportedArchitecture(format!(
+        "model_unmigrated: no migrated #[entrypoint] diffusion architecture found in requested component(s) {}",
+        requested.join(", ")
+    )))
+}
+
+enum LlmResolveOutcome {
+    Matched(ResolvedCheckpoint),
+    ValidationError(Error),
+    NotLlm,
+}
+
+fn resolve_llm_within(
+    ckpt: &tensorfs::store::Checkpoint,
+    requested: &[&str],
+) -> LlmResolveOutcome {
+    if requested.is_empty() {
+        return match strassen_model::native_llm::check_generative_llm_checkpoint_header(ckpt, None)
+        {
+            Ok((arch, comp_name)) => LlmResolveOutcome::Matched(ResolvedCheckpoint::non_dit(
+                "llm",
+                format!("{}:{comp_name}", arch.as_str()),
+                comp_name,
+            )),
+            Err(llm_err) => {
+                if strassen_model::native_llm::inspect_cozytensors_llm_arch(ckpt, None).is_ok() {
+                    LlmResolveOutcome::ValidationError(llm_err)
+                } else {
+                    LlmResolveOutcome::NotLlm
+                }
+            }
+        };
+    }
+
+    let mut first_llm_err: Option<Error> = None;
+    for &name in requested {
+        match strassen_model::native_llm::check_generative_llm_checkpoint_header(ckpt, Some(name)) {
+            Ok((arch, comp_name)) => {
+                return LlmResolveOutcome::Matched(ResolvedCheckpoint::non_dit(
+                    "llm",
+                    format!("{}:{comp_name}", arch.as_str()),
+                    comp_name,
+                ));
+            }
+            Err(llm_err) => {
+                if first_llm_err.is_none()
+                    && strassen_model::native_llm::inspect_cozytensors_llm_arch(ckpt, Some(name))
+                        .is_ok()
+                {
+                    first_llm_err = Some(llm_err);
+                }
+            }
+        }
+    }
+    match first_llm_err {
+        Some(err) => LlmResolveOutcome::ValidationError(err),
+        None => LlmResolveOutcome::NotLlm,
+    }
+}
+
+/// Identify any migrated Strassen model (DiT OR generative native LLM/VLM) from an opened
+/// TensorFS [`tensorfs::store::Checkpoint`] with awareness of the binding's application family
+/// (`prefer_llm`) and explicit component selector (`components`, e.g. `["prompt_upsampler"]` on
+/// `prunaai/p-h3-image@0.2.1:prompt_upsampler`).
+///
+/// - When `prefer_llm` is `true` AND `components` is non-empty, validates ONLY the requested
+///   component(s) as a generative LLM first (never shadowing `:prompt_upsampler` behind a sibling
+///   diffusion `transformer`, and never falling back from an encode-only `text_encoder` to a
+///   sibling component). If the requested component is a DiT (e.g. `["transformer"]`), resolves it
+///   as that DiT so `foreign_weights_detail` refuses with `weight_validation_failed`.
+/// - When `components` is empty, a checkpoint carrying a diffusion `transformer` still resolves to
+///   its DiT family so foreign diffusion checkpoints passed to LLM packages without an explicit
+///   generative component selector continue to refuse cleanly with `weight_validation_failed`.
+pub fn resolve_checkpoint_for_binding(
+    ckpt: &tensorfs::store::Checkpoint,
+    prefer_llm: bool,
+    components: &[String],
+) -> Result<ResolvedCheckpoint> {
+    let requested: Vec<&str> = components
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if prefer_llm && !requested.is_empty() {
+        return match resolve_llm_within(ckpt, &requested) {
+            LlmResolveOutcome::Matched(res) => Ok(res),
+            LlmResolveOutcome::ValidationError(err) => Err(err),
+            LlmResolveOutcome::NotLlm => {
+                resolve_dit_within(ckpt.header(), &requested).map(ResolvedCheckpoint::from_dit)
+            }
+        };
+    }
+
+    if let Ok(arch) = resolve_dit_within(ckpt.header(), &requested) {
+        return Ok(ResolvedCheckpoint::from_dit(arch));
+    }
+    match resolve_llm_within(ckpt, &requested) {
+        LlmResolveOutcome::Matched(res) => Ok(res),
+        LlmResolveOutcome::ValidationError(err) => Err(err),
+        LlmResolveOutcome::NotLlm => {
+            resolve_dit_within(ckpt.header(), &requested).map(ResolvedCheckpoint::from_dit)
+        }
+    }
+}
+
 /// Identify any migrated Strassen model (DiT OR generative native LLM/VLM) from an opened
 /// TensorFS [`tensorfs::store::Checkpoint`], validating LLM headers (architecture + LM head /
 /// `tie_word_embeddings`) upfront before GPU work with real user-facing error reasons.
 pub fn resolve_checkpoint_for_ckpt(ckpt: &tensorfs::store::Checkpoint) -> Result<ResolvedCheckpoint> {
-    if let Ok(arch) = resolve_architecture(ckpt.header()) {
-        return Ok(ResolvedCheckpoint::from_dit(arch));
-    }
-    match strassen_model::native_llm::check_generative_llm_checkpoint_header(ckpt, None) {
-        Ok((arch, comp_name)) => Ok(ResolvedCheckpoint::non_dit(
-            "llm",
-            format!("{}:{comp_name}", arch.as_str()),
-            comp_name,
-        )),
-        Err(llm_err) => {
-            // If this checkpoint actually carries an LLM architecture (e.g. encode-only diffusion
-            // text encoder, or unsupported Qwen4/MoE LLM), surface the real LLM validation error
-            // loudly instead of masking it behind a generic `model_unmigrated` diffusion message.
-            if strassen_model::native_llm::inspect_cozytensors_llm_arch(ckpt, None).is_ok() {
-                Err(llm_err)
-            } else {
-                resolve_architecture(ckpt.header()).map(ResolvedCheckpoint::from_dit)
-            }
-        }
-    }
+    resolve_checkpoint_for_binding(ckpt, false, &[])
 }
 
 /// Load a `.cozytensors` header file or folder on disk and inspect its model weight geometry
@@ -1663,13 +1770,7 @@ impl PluginHost {
         let session_key_tags = call.hints.session_key_tags.clone();
 
         let mut load_weights = strassen_model::WeightSlots::new();
-        load_weights.insert_checkpoint(
-            "transformer",
-            Arc::clone(&active_dit),
-            Some("transformer".to_owned()),
-        );
-        load_weights.insert_checkpoint("model", Arc::clone(&active_dit), None);
-        load_weights.insert_checkpoint("primary", Arc::clone(&bind.primary_checkpoint), None);
+        insert_primary_binding_weights(&mut load_weights, bind, &active_dit, turbo);
         if let Some(ref vae_ckpt) = vae_source {
             let vae_comp = if vae_ckpt.header().component("vae").is_some() {
                 "vae"
@@ -1742,7 +1843,8 @@ impl PluginHost {
             if !matches!(slot_name, "transformer" | "model" | "primary" | "vae" | "flash")
                 && load_weights.checkpoint(slot_name).is_none()
             {
-                load_weights.insert_checkpoint(slot_name, Arc::clone(ck), None);
+                let slot_comp = bind.slot_component(slot_name).map(str::to_owned);
+                load_weights.insert_checkpoint(slot_name, Arc::clone(ck), slot_comp);
             }
             if !Arc::ptr_eq(ck, &active_dit) && !crate::lora_slots::checkpoint_is_lora_only(ck) {
                 for comp in ck.header().components() {
@@ -2471,6 +2573,25 @@ impl PluginHost {
     }
 }
 
+fn insert_primary_binding_weights(
+    load_weights: &mut strassen_model::WeightSlots,
+    bind: &AppBinding<'_>,
+    active_dit: &Arc<tensorfs::store::Checkpoint>,
+    turbo: bool,
+) {
+    let active_model_comp = bind
+        .active_primary_component(active_dit, turbo)
+        .map(str::to_owned);
+    let primary_comp = bind.primary_component.map(str::to_owned);
+    load_weights.insert_checkpoint(
+        "transformer",
+        Arc::clone(active_dit),
+        Some("transformer".to_owned()),
+    );
+    load_weights.insert_checkpoint("model", Arc::clone(active_dit), active_model_comp);
+    load_weights.insert_checkpoint("primary", Arc::clone(&bind.primary_checkpoint), primary_comp);
+}
+
 fn convert_entrypoint_output(
     raw_output: Value,
     emitted_images: Vec<EmittedImage>,
@@ -3177,5 +3298,224 @@ mod tests {
                 other => panic!("expected GeneratedImages, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn resolve_checkpoint_for_binding_and_weight_slots_select_prompt_upsampler_and_guard_negatives() {
+        use tensorfs::format::{
+            Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, Tensor,
+        };
+        use tensorfs::store::Store;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::shared(dir.path()).unwrap();
+        let align = tensorfs::format::ALIGN;
+        let mut cursor = 0u64;
+        let mut alloc_tensor = |key: &str, dtype: Dtype, shape: Vec<u64>| {
+            cursor = (cursor + align - 1) & !(align - 1);
+            let length = dtype.byte_len(&shape).unwrap();
+            let offset = cursor;
+            cursor += length;
+            Tensor {
+                key: key.to_owned(),
+                dtype,
+                shape,
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset,
+                    length,
+                }),
+            }
+        };
+
+        let transformer_tensors = vec![
+            alloc_tensor("audio_proj_in.weight", Dtype::BF16, vec![64, 32]),
+            alloc_tensor("token_refiner.final_norm.weight", Dtype::BF16, vec![64]),
+            alloc_tensor(
+                "transformer_blocks.0.adaln_proj.table",
+                Dtype::BF16,
+                vec![1, 6, 64],
+            ),
+        ];
+        let connector_tensors = vec![
+            alloc_tensor("input_mean", Dtype::F32, vec![4]),
+            alloc_tensor("input_std", Dtype::F32, vec![4]),
+            alloc_tensor("proj.weight", Dtype::F32, vec![4, 4]),
+            alloc_tensor("output_mean", Dtype::F32, vec![4]),
+            alloc_tensor("output_std", Dtype::F32, vec![4]),
+            alloc_tensor("sink_embedding", Dtype::F32, vec![4]),
+        ];
+        let te_tensors = vec![alloc_tensor(
+            "model.language_model.embed_tokens.weight",
+            Dtype::BF16,
+            vec![16, 16],
+        )];
+        let pup_tensors = vec![
+            alloc_tensor(
+                "model.language_model.embed_tokens.weight",
+                Dtype::BF16,
+                vec![16, 16],
+            ),
+            alloc_tensor(
+                "model.language_model.layers.0.mlp.gate_proj.weight",
+                Dtype::BF16,
+                vec![16, 16],
+            ),
+            alloc_tensor("lm_head.weight", Dtype::BF16, vec![16, 16]),
+        ];
+
+        cursor = (cursor + align - 1) & !(align - 1);
+        let chunk_ref = store.put_bytes(&vec![0u8; cursor as usize]).unwrap();
+
+        let te_cfg = json!({ "model_type": "qwen3_vl", "tie_word_embeddings": false })
+            .as_object()
+            .unwrap()
+            .clone();
+        let pup_cfg = json!({ "model_type": "qwen3_5", "tie_word_embeddings": false })
+            .as_object()
+            .unwrap()
+            .clone();
+
+        let hdr = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![
+                Component {
+                    name: "transformer".into(),
+                    class: ClassRef::new("diffusers", "0.36.0", "PH3Image"),
+                    config: Config::new(),
+                    tensors: transformer_tensors,
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                },
+                Component {
+                    name: "text_connector".into(),
+                    class: ClassRef::new("cozy", "0.30.0", "TextConnector"),
+                    config: Config::new(),
+                    tensors: connector_tensors,
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                },
+                Component {
+                    name: "text_encoder".into(),
+                    class: ClassRef::new("transformers", "5", "Qwen3VLModel"),
+                    config: te_cfg,
+                    tensors: te_tensors,
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                },
+                Component {
+                    name: "prompt_upsampler".into(),
+                    class: ClassRef::new("transformers", "5", "Qwen3_5ForConditionalGeneration"),
+                    config: pup_cfg,
+                    tensors: pup_tensors,
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                },
+            ],
+            Metadata::new(),
+        )
+        .unwrap();
+        let href = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+        let ck = Arc::new(store.checkpoint(&href).unwrap());
+
+        // 1. Selecting `:prompt_upsampler` on an LLM app resolves as generative `llm` (Qwen3.5).
+        let pup = resolve_checkpoint_for_binding(&ck, true, &["prompt_upsampler".into()])
+            .expect("p-h3-image:prompt_upsampler must resolve as llm");
+        assert_eq!(pup.family(), "llm");
+        assert_eq!(pup.component_name(), "prompt_upsampler");
+        assert_eq!(pup.variant_name(), "qwen3_5:prompt_upsampler");
+
+        // 2. Omitting components or explicitly requesting `transformer` still resolves the DiT so
+        //    `foreign_weights_detail` refuses cleanly with `weight_validation_failed`.
+        let no_comp = resolve_checkpoint_for_binding(&ck, true, &[])
+            .expect("unscoped p-h3-image must resolve as DiT for foreign_weights_detail");
+        assert_eq!(no_comp.family(), "p-h3-image");
+        let explicit_dit = resolve_checkpoint_for_binding(&ck, true, &["transformer".into()])
+            .expect("explicit transformer must resolve as DiT");
+        assert_eq!(explicit_dit.family(), "p-h3-image");
+
+        // 3. Explicitly requesting encode-only `text_encoder` refuses loudly (never falls back to
+        //    sibling `prompt_upsampler` or `transformer`).
+        let te_err = resolve_checkpoint_for_binding(&ck, true, &["text_encoder".into()])
+            .err()
+            .expect("encode-only text_encoder must fail");
+        assert!(
+            te_err.to_string().contains("encode-only"),
+            "expected encode-only error, got: {te_err}"
+        );
+
+        // 4. Non-LLM multi-component diffusion binding still resolves `transformer` cleanly.
+        let dit_bundle = resolve_checkpoint_for_binding(
+            &ck,
+            false,
+            &[
+                "text_connector".into(),
+                "text_encoder".into(),
+                "transformer".into(),
+            ],
+        )
+        .expect("non-LLM bundle must resolve p-h3-image transformer");
+        assert_eq!(dit_bundle.family(), "p-h3-image");
+        assert_eq!(dit_bundle.component_name(), "transformer");
+
+        // 5. `insert_primary_binding_weights` forwards `Some("prompt_upsampler")` into `WeightSlots`
+        //    so `qwen_lm::package().validate_before_load` validates `prompt_upsampler` instead of
+        //    falling back to encode-only `text_encoder`.
+        let empty_unbound = BTreeMap::new();
+        let empty_sources = BTreeMap::new();
+        let bind_with_comp = AppBinding {
+            family: "llm",
+            variant_name: "qwen3_5:prompt_upsampler",
+            primary_checkpoint: Arc::clone(&ck),
+            primary_component: Some("prompt_upsampler"),
+            vae_checkpoint: None,
+            vae_explicit: false,
+            text_connector_checkpoint: None,
+            audio_vae_checkpoint: None,
+            vocoder_checkpoint: None,
+            connectors_checkpoint: None,
+            latent_upsampler_checkpoint: None,
+            pdd8_checkpoint: None,
+            regenerate_lora_checkpoint: None,
+            flash_vsr_checkpoint: None,
+            slots: vec![("ask.models.model", Arc::clone(&ck))],
+            slot_components: BTreeMap::from([("ask.models.model", Some("prompt_upsampler"))]),
+            slot_store_paths: BTreeMap::new(),
+            unbound_slots: BTreeSet::new(),
+            invoke_unbound: &empty_unbound,
+            tokenizer: None,
+            tokenizer_2: None,
+            store_root: None,
+            invoke_sources: &empty_sources,
+            invoke_store: None,
+            object_fetcher: None,
+        };
+        let mut load_weights = strassen_model::WeightSlots::new();
+        insert_primary_binding_weights(&mut load_weights, &bind_with_comp, &ck, false);
+        assert_eq!(load_weights.component_name("model"), Some("prompt_upsampler"));
+        assert_eq!(load_weights.component_name("primary"), Some("prompt_upsampler"));
+        let qwen_pkg = qwen_lm::package();
+        let hints = EntrypointPrepareHints::new("ask", json!({}));
+        qwen_pkg
+            .validate_before_load(&hints, &load_weights)
+            .expect("validate_before_load must accept prompt_upsampler via WeightSlots component");
+
+        // Regression check: dropping component (`None`) hits encode-only `text_encoder` and fails!
+        let bind_missing_comp = AppBinding {
+            primary_component: None,
+            slot_components: BTreeMap::new(),
+            ..bind_with_comp
+        };
+        let mut uncomp_weights = strassen_model::WeightSlots::new();
+        insert_primary_binding_weights(&mut uncomp_weights, &bind_missing_comp, &ck, false);
+        assert_eq!(uncomp_weights.component_name("model"), None);
+        let uncomp_err = qwen_pkg
+            .validate_before_load(&hints, &uncomp_weights)
+            .expect_err("without component forwarding, encode-only text_encoder would fail");
+        assert!(
+            uncomp_err.to_string().contains("encode-only"),
+            "unexpected error: {uncomp_err}"
+        );
     }
 }
