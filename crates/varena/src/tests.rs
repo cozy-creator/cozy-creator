@@ -3796,3 +3796,97 @@ fn persistent_reuses_fenced_batches_without_hiding_physical_charge() {
         assert_eq!(backend.allocated_bytes(), 0);
     }
 }
+
+#[test]
+fn persistent_handoff_preserves_secondary_fences_and_forgets_completed_borrowers() {
+    let backend = Arc::new(MockBackend::new(0, 32 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+    backend.set_events_start_pending(true);
+    let first = mgr.alloc_persistent(3 * MIB, 1).unwrap();
+    mgr.record_stream_persistent(first, 2).unwrap();
+    mgr.free_persistent(first, 1).unwrap();
+    backend.set_event_complete(1, true);
+    let second = mgr.alloc_persistent(4 * MIB, 3).unwrap();
+    assert_ne!(first, second, "stream 2 still owns a read");
+    assert_eq!(mgr.persistent_stats().pending_fence_bytes, 4 * MIB);
+    backend.set_event_complete(2, true);
+    backend.set_events_start_pending(false);
+    let third = mgr.alloc_persistent(4 * MIB, 3).unwrap();
+    assert_eq!(third, first, "same physical size class");
+    let stats = mgr.persistent_stats();
+    assert_eq!(stats.live_bytes, 8 * MIB);
+    assert_eq!((stats.maps, stats.unmaps, stats.mapping_reuses), (4, 0, 1));
+    // Capturing the prior borrower cannot defer a subsequent owner's fences.
+    let capture = mgr.enter_capture(2).unwrap();
+    mgr.free_persistent(third, 3).unwrap();
+    assert_eq!(mgr.alloc_persistent(3 * MIB, 3).unwrap(), first);
+    drop(capture);
+    mgr.free_persistent(first, 3).unwrap();
+    mgr.free_persistent(second, 3).unwrap();
+    assert_eq!(mgr.sync_pending_persistent_fences().unwrap(), 8 * MIB);
+}
+
+#[test]
+fn persistent_idle_reclaim_excludes_registered_ranges_and_tracks_cap_changes() {
+    let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+    let original: Vec<_> = (0..3)
+        .map(|_| mgr.alloc_persistent(4 * MIB, 1).unwrap())
+        .collect();
+    for &ptr in &original {
+        mgr.free_persistent(ptr, 1).unwrap();
+    }
+    let active = mgr.alloc_persistent(4 * MIB, 2).unwrap();
+    assert_eq!(mgr.persistent_stats().idle_mapped_bytes, 8 * MIB);
+    let idle = *original.iter().find(|&&p| p != active).unwrap();
+    let registration = mgr.register_nccl_pinned_range_guard(idle, MIB).unwrap();
+    let capture = mgr.enter_capture(3).unwrap();
+    assert!(matches!(
+        mgr.alloc_persistent(4 * MIB, 3),
+        Err(Error::CaptureMap { .. })
+    ));
+    drop(capture);
+    let another = mgr.alloc_persistent(4 * MIB, 2).unwrap();
+    assert_ne!(another, idle);
+    assert_eq!(mgr.trim_fast().unwrap(), 0);
+    drop(registration);
+    mgr.set_vram_cap(Some(8 * MIB));
+    assert_eq!(mgr.persistent_stats().idle_mapped_bytes, 0);
+    assert_eq!(mgr.tracked_resident_bytes(), 8 * MIB);
+    assert_eq!(backend.allocated_bytes(), 8 * MIB);
+    mgr.free_persistent(active, 2).unwrap();
+    mgr.free_persistent(another, 2).unwrap();
+    assert_eq!(mgr.reclaim(8 * MIB).unwrap().reclaimed_bytes, 8 * MIB);
+    assert_eq!(backend.allocated_bytes(), 0);
+}
+
+#[test]
+fn persistent_mixed_handoff_never_grows_while_holding_idle_mappings() {
+    let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+    {
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+        // One small slab, two dedicated 2 MiB ranges and one dedicated 4 MiB range.
+        let requests = [MIB, MIB, MIB + 1, MIB + 2, 3 * MIB];
+        for _ in 0..2 {
+            let live = requests.map(|len| mgr.alloc_persistent(len, 1).unwrap());
+            assert_eq!(backend.total_map_calls(), 5);
+            for ptr in live {
+                mgr.free_persistent(ptr, 1).unwrap();
+            }
+        }
+        let big = mgr.alloc_persistent(4 * MIB, 2).unwrap();
+        assert_eq!(mgr.persistent_stats().idle_mapped_bytes, 6 * MIB);
+        assert_eq!(mgr.reclaim(MIB).unwrap().rung1_bytes, 2 * MIB);
+        assert_eq!(mgr.persistent_stats().idle_mapped_bytes, 4 * MIB);
+        let different = mgr.alloc_persistent(6 * MIB, 2).unwrap();
+        assert_eq!(mgr.tracked_resident_bytes(), 10 * MIB);
+        assert_eq!(mgr.persistent_stats().idle_mapped_bytes, 0);
+        mgr.free_persistent(different, 2).unwrap();
+        mgr.free_persistent(big, 2).unwrap();
+    }
+    assert_eq!(
+        backend.allocated_bytes(),
+        0,
+        "teardown must release ready storage"
+    );
+}

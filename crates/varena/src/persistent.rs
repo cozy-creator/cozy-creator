@@ -338,8 +338,16 @@ impl PersistentPool {
         PersistentPoolStats {
             mapped_bytes: self.mapped_bytes,
             live_bytes: self.live_bytes,
-            idle_mapped_bytes: (self.slabs.values().filter(|s| s.is_completely_free()).count()
-                + self.idle_large.iter().map(|(_, handles)| handles.len()).sum::<usize>())
+            idle_mapped_bytes: (self
+                .slabs
+                .values()
+                .filter(|s| s.is_completely_free())
+                .count()
+                + self
+                    .idle_large
+                    .iter()
+                    .map(|(_, handles)| handles.len())
+                    .sum::<usize>())
                 * self.granularity,
             mapping_reuses: self.mapping_reuses,
             maps: self.maps,
@@ -745,13 +753,8 @@ impl PersistentPool {
     ) -> Option<Error> {
         let err0 = self.flush_deferred_fences(backend, &is_stream_capturing);
         let empty = HashSet::new();
-        let (err1, _dropped) = self.reconcile_pending_waits(
-            &empty,
-            &empty,
-            &empty,
-            excluded_streams,
-            is_nccl_pinned,
-        );
+        let (err1, _dropped) =
+            self.reconcile_pending_waits(&empty, &empty, &empty, excluded_streams, is_nccl_pinned);
         err0.or(err1)
     }
 
@@ -972,7 +975,11 @@ impl PersistentPool {
             backend.free_va(va, bytes)
         };
         if let Err(err) = release() {
-            self.quarantine(PendingKind::Large { va, physical_bytes: bytes, handles });
+            self.quarantine(PendingKind::Large {
+                va,
+                physical_bytes: bytes,
+                handles,
+            });
             return Err(err);
         }
         self.mapped_bytes -= bytes;
@@ -983,11 +990,37 @@ impl PersistentPool {
     pub(crate) fn trim_idle(
         &mut self,
         backend: &Arc<dyn VmmBackend>,
+        target_bytes: usize,
         is_nccl_pinned: impl Fn(u64, usize) -> bool,
     ) -> (usize, Option<Error>) {
         let before = self.mapped_bytes;
         let mut first_err = None;
+        let empty_ids: Vec<(u64, usize)> = self
+            .slabs
+            .iter()
+            .filter(|(_, s)| s.is_completely_free() && !is_nccl_pinned(s.va, s.physical_bytes))
+            .map(|(&id, s)| (id, s.class_idx))
+            .collect();
+        for (id, class_idx) in empty_ids {
+            if before - self.mapped_bytes >= target_bytes {
+                break;
+            }
+            if let Some(slab) = self.slabs.remove(&id) {
+                self.slabs_by_class[class_idx].retain(|&sid| sid != id);
+                if let Err(err) = self.release_idle_range(backend, slab.va, vec![slab.handle]) {
+                    first_err.get_or_insert(err);
+                }
+            }
+        }
+        // Prefer smaller ranges for a limited request. Full drains never need sorting.
+        if target_bytes < before && before - self.mapped_bytes < target_bytes {
+            self.idle_large
+                .sort_unstable_by_key(|(_, handles)| std::cmp::Reverse(handles.len()));
+        }
         for i in (0..self.idle_large.len()).rev() {
+            if before - self.mapped_bytes >= target_bytes {
+                break;
+            }
             let (va, handles) = &self.idle_large[i];
             if is_nccl_pinned(*va, handles.len() * self.granularity) {
                 continue;
@@ -995,22 +1028,6 @@ impl PersistentPool {
             let (va, handles) = self.idle_large.swap_remove(i);
             if let Err(err) = self.release_idle_range(backend, va, handles) {
                 first_err.get_or_insert(err);
-            }
-        }
-        let empty_ids: Vec<(u64, usize)> = self
-            .slabs
-            .iter()
-            .filter(|(_, s)| {
-                s.is_completely_free() && !is_nccl_pinned(s.va, s.physical_bytes)
-            })
-            .map(|(&id, s)| (id, s.class_idx))
-            .collect();
-        for (id, class_idx) in empty_ids {
-            if let Some(slab) = self.slabs.remove(&id) {
-                self.slabs_by_class[class_idx].retain(|&sid| sid != id);
-                if let Err(err) = self.release_idle_range(backend, slab.va, vec![slab.handle]) {
-                    first_err.get_or_insert(err);
-                }
             }
         }
         (before - self.mapped_bytes, first_err)

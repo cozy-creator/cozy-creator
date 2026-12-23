@@ -524,6 +524,7 @@ impl Drop for StreamVmmOpGuard<'_> {
 struct PersistentWaitGuard<'a> {
     manager: &'a GpuMemoryManager,
     excluded_streams: &'a HashSet<u64>,
+    target_bytes: usize,
     entries: Vec<PendingWaitEntry>,
     reconciled: bool,
 }
@@ -545,6 +546,7 @@ impl<'a> PersistentWaitGuard<'a> {
         Self {
             manager,
             excluded_streams,
+            target_bytes,
             entries,
             reconciled: false,
         }
@@ -569,7 +571,7 @@ impl<'a> PersistentWaitGuard<'a> {
                 self.excluded_streams,
                 |va, len| self.manager.is_va_range_nccl_pinned(va, len),
             );
-            let (freed, trim_err) = self.manager.trim_idle_locked(&mut st);
+            let (freed, trim_err) = self.manager.trim_idle_locked(&mut st, self.target_bytes);
             (freed, err.or(trim_err), dropped)
         };
         if finish_err.is_none() {
@@ -1149,11 +1151,12 @@ impl GpuMemoryManager {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let normalized = cap_bytes.filter(|&c| c > 0);
         if st.vram_cap_bytes != normalized {
-            let shrinking = normalized.unwrap_or(usize::MAX) < st.vram_cap_bytes.unwrap_or(usize::MAX);
+            let shrinking =
+                normalized.unwrap_or(usize::MAX) < st.vram_cap_bytes.unwrap_or(usize::MAX);
             st.vram_cap_bytes = normalized;
             self.room_epoch.fetch_add(1, Ordering::AcqRel);
             if shrinking {
-                let (freed, err) = self.trim_idle_locked(&mut st);
+                let (freed, err) = self.trim_idle_locked(&mut st, usize::MAX);
                 self.account_persistent_sub(freed);
                 if let Some(err) = err {
                     drop(st);
@@ -2063,8 +2066,8 @@ impl GpuMemoryManager {
     // 2 MiB PersistentPool API (replaces legacy 16 MiB `working.rs`)
     // -----------------------------------------------------------------------
 
-    fn trim_idle_locked(&self, st: &mut ManagerState) -> (usize, Option<Error>) {
-        st.persistent.trim_idle(&self.backend, |va, len| {
+    fn trim_idle_locked(&self, st: &mut ManagerState, target: usize) -> (usize, Option<Error>) {
+        st.persistent.trim_idle(&self.backend, target, |va, len| {
             self.is_va_range_nccl_pinned(va, len)
         })
     }
@@ -2074,8 +2077,17 @@ impl GpuMemoryManager {
         st: &mut ManagerState,
         excluded_streams: &HashSet<u64>,
     ) -> (usize, Option<Error>) {
+        self.poll_persistent_up_to_locked(st, excluded_streams, usize::MAX)
+    }
+
+    fn poll_persistent_up_to_locked(
+        &self,
+        st: &mut ManagerState,
+        excluded_streams: &HashSet<u64>,
+        target: usize,
+    ) -> (usize, Option<Error>) {
         let err = self.complete_persistent_locked(st, excluded_streams);
-        let (freed, trim_err) = self.trim_idle_locked(st);
+        let (freed, trim_err) = self.trim_idle_locked(st, target);
         (freed, err.or(trim_err))
     }
 
@@ -2124,9 +2136,10 @@ impl GpuMemoryManager {
             if self.total_accounted_bytes() > self.effective_ceiling_for_cap(st.vram_cap_bytes) {
                 return None;
             }
-            st.persistent.try_alloc_mapped(bytes, allow_idle, |va, len| {
-                self.is_va_range_nccl_pinned(va, len)
-            })
+            st.persistent
+                .try_alloc_mapped(bytes, allow_idle, |va, len| {
+                    self.is_va_range_nccl_pinned(va, len)
+                })
         };
         let phys_bytes = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2162,7 +2175,7 @@ impl GpuMemoryManager {
             {
                 return Ok(ptr);
             }
-            let (freed, trim_err) = self.trim_idle_locked(&mut st);
+            let (freed, trim_err) = self.trim_idle_locked(&mut st, usize::MAX);
             self.account_persistent_sub(freed);
             if let Some(err) = fence_err.or(trim_err) {
                 drop(st);
@@ -2734,7 +2747,8 @@ impl GpuMemoryManager {
     ) -> Result<usize> {
         let (mut freed, mut first_err, live_regions) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let (pool_freed, pool_err) = self.poll_persistent_locked(&mut st, excluded_streams);
+            let (pool_freed, pool_err) =
+                self.poll_persistent_up_to_locked(&mut st, excluded_streams, target_bytes);
             if pool_freed > 0 {
                 self.account_persistent_sub(pool_freed);
             }
@@ -3637,6 +3651,17 @@ impl GpuMemoryManager {
     #[cfg(test)]
     pub(crate) fn reserve_lock_is_unlocked(&self) -> bool {
         self.reserve_lock.try_lock().is_ok()
+    }
+}
+
+impl Drop for GpuMemoryManager {
+    fn drop(&mut self) {
+        // Standalone managers can go away before their backend. Release idle mappings
+        // and only the retirements already safe to release, without waiting on a stream.
+        if !self.is_poisoned() {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = self.poll_persistent_locked(&mut st, &HashSet::new());
+        }
     }
 }
 
