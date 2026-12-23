@@ -857,3 +857,86 @@ async fn shared_defaults_never_replace_new_takes_or_reactivate_ignored_guidance(
     }
     api.calcifer.close();
 }
+
+/// xs-282 step 2: re-noising an existing picture or latent is `denoise`; `strength` is a LoRA's weight. A project already on
+/// step 1 renames each declared `strength` (its own, or the one `defaults` gave it), drops one an upscale never read, and leaves
+/// LoRA weights, face identity's own `strength` and its step-1 `guidance` as they are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn renoise_strength_becomes_denoise_running_as_it_did() {
+    let tmp = tempfile::tempdir().unwrap();
+    let api = build_test_api(tmp.path());
+    let dir = tmp.path().join("vocab_denoise");
+    std::fs::create_dir(&dir).unwrap();
+    let lora = json!([{"ref": "acme/grain", "strength": 0.8}]);
+    let mut saved = Written {
+        head: vec![("defaults".into(), json!({"image": {"strength": 0.6}})), ("request_vocab".into(), json!(1))],
+        boxes: vec![
+            vocab_box("remake", vec![("tool", json!("sdxl/generate")), ("prompt", json!("A barn")), ("strength", json!(0.5))]),
+            vocab_box("both", vec![("tool", json!("sdxl/image")), ("prompt", json!("A mill")), ("strength", json!(0.4)), ("denoise", json!(0.8))]),
+            vocab_box("inherits", vec![("tool", json!("anima/generate")), ("prompt", json!("A fox"))]),
+            vocab_box("upscale", vec![("tool", json!("flux-2/upscale")), ("image", json!(VOCAB_FILE)), ("strength", json!(0.3))]),
+            vocab_box("faces", vec![("tool", json!("face-identity/swap_face")), ("strength", json!(0.9)), ("lora", lora.clone())]),
+            vocab_box("cello", vec![("tool", json!("kandinsky-6/generate")), ("prompt", json!("A cello")), ("guidance", json!(7.0))]),
+        ],
+    };
+    saved.in_stored_order();
+    legacy_database(&dir, saved.clone());
+    let folder = Folder::open(&dir, &api.machines.home).unwrap();
+    folder.update_lock(|lock| {
+        for tool in ["sdxl/generate", "sdxl/image", "anima/generate", "flux-2/upscale", "face-identity/swap_face"] {
+            lock.makes.insert(tool.into(), "image".into());
+        }
+    }).unwrap();
+    // Before the step, a renamed field's box waits for it; a step-1 box binds as it did.
+    let (doc, lock) = (Doc::load(&folder).unwrap(), folder.lock().unwrap());
+    assert_eq!(bind_box(&doc, &lock, "remake", "sdxl", "generate").unwrap_err().code, "request_migration_pending");
+    assert_eq!(bind_box(&doc, &lock, "cello", "kandinsky-6", "generate").unwrap().payload.get("guidance"), Some(&json!(7.0)));
+    let old_key = doc.stand(&lock)[doc.find("remake").unwrap()].inputs.clone().unwrap();
+    folder.update_lock(|lock| lock.asset_mut("remake", "image").list(Version {
+        id: "barn-1".into(), number: 1, inputs: old_key.clone(),
+        files: std::collections::BTreeMap::from([("image".into(), VOCAB_FILE.into())]),
+        fields: Some(json!({"prompt": "A barn", "strength": 0.5}).as_object().unwrap().clone()), ..Default::default()
+    })).unwrap();
+
+    let said = migrate::on_open(&folder).unwrap();
+    for (name, words) in [
+        ("both", "its `denoise` (0.8) was never read"),
+        ("inherits", "its `strength` from `defaults` (0.6)"),
+        ("upscale", "never read its `strength` (0.3)"),
+    ] {
+        assert!(said.iter().any(|w| w.contains(name) && w.contains(words)), "{name}: {words}: {said:?}");
+    }
+    let migrated = folder.written().unwrap();
+    assert_eq!(migrated.vocab(), 2);
+    let field = |name: &str, key: &str| migrated.get(name).unwrap().get(key).cloned();
+    assert_eq!(
+        (field("remake", "denoise"), field("both", "denoise"), field("inherits", "denoise")),
+        (Some(json!(0.5)), Some(json!(0.4)), Some(json!(0.6)))
+    );
+    for name in ["remake", "both", "inherits", "upscale"] {
+        assert!(field(name, "strength").is_none(), "{name} holds `strength`");
+    }
+    assert!(field("upscale", "denoise").is_none());
+    assert_eq!((field("faces", "strength"), field("faces", "lora")), (Some(json!(0.9)), Some(lora)));
+    assert_eq!(field("cello", "guidance"), Some(json!(7.0)));
+
+    let (doc, lock) = (Doc::load(&folder).unwrap(), folder.lock().unwrap());
+    let denoise = |name: &str, pkg: &str, function: &str| bind_box(&doc, &lock, name, pkg, function).unwrap().payload.get("denoise").cloned();
+    assert_eq!(
+        (denoise("remake", "sdxl", "generate"), denoise("both", "sdxl", "image"), denoise("inherits", "anima", "generate")),
+        (Some(json!(0.5)), Some(json!(0.4)), Some(json!(0.6)))
+    );
+    assert_eq!(bind_box(&doc, &lock, "cello", "kandinsky-6", "generate").unwrap().payload.get("guidance"), Some(&json!(7.0)));
+    let take = &lock.asset("remake").unwrap().versions[0];
+    assert_eq!(take.inputs, doc.stand(&lock)[doc.find("remake").unwrap()].inputs.clone().unwrap());
+    assert_ne!(take.inputs, old_key);
+    let fields = take.fields.as_ref().unwrap();
+    assert_eq!((fields.get("denoise"), fields.get("strength")), (Some(&json!(0.5)), None));
+    assert_eq!(folder.ops().unwrap().len(), 1);
+    let seq = folder.seq();
+    assert!(migrate::on_open(&folder).unwrap().is_empty());
+    assert_eq!(folder.seq(), seq);
+    assert!(folder.integrity().unwrap().is_empty());
+    drop(folder);
+    api.calcifer.close();
+}

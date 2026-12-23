@@ -773,6 +773,7 @@ pub fn retired_option_remedy(field: &str) -> &'static str {
         }
         "guidance_scale" => "Use `guidance` instead of `guidance_scale`.",
         "instructions" => "Use `prompt` instead of `instructions`.",
+        "strength" => "Use `denoise` instead of `strength`: `strength` is a LoRA's weight.",
         "summary" | "beats" | "soundscape" | "music" => {
             "Use `prompt` and `duration_s` instead of retired multi-beat fields."
         }

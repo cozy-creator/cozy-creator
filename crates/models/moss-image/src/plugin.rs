@@ -2180,7 +2180,7 @@ impl ModelPlugin for MossImagePlugin {
                 let ImageToImageInputFields {
                     image,
                     prompt,
-                    strength,
+                    denoise: strength,
                     megapixels,
                     steps,
                     guidance,

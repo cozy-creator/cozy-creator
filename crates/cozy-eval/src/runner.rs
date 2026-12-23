@@ -436,7 +436,7 @@ pub fn build_request_payload(
                 payload.insert("references".to_owned(), Value::Array(refs_arr));
                 if is_edit_track && spec.edit_use_img2img {
                     payload.insert("image".to_owned(), Value::String(first_abs));
-                    payload.insert("strength".to_owned(), json!(spec.edit_strength));
+                    payload.insert("denoise".to_owned(), json!(spec.edit_strength));
                 }
             } else if spec.requires_reference {
                 return Err(EvalError::Config(format!(
@@ -456,7 +456,7 @@ pub fn build_request_payload(
                 }
                 if item.track == EvalTrack::ImageEdit && spec.edit_use_img2img {
                     payload.insert("image".to_owned(), Value::String(abs_str));
-                    payload.insert("strength".to_owned(), json!(spec.edit_strength));
+                    payload.insert("denoise".to_owned(), json!(spec.edit_strength));
                 }
             } else if spec.requires_reference {
                 return Err(EvalError::Config(format!(

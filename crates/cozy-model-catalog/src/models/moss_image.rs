@@ -86,14 +86,14 @@ pub struct ImageInput {
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "image_to_image", summary = "The picture remade from the prompt (`remake`): 50 Euler steps at CFG 3, those above `strength` skipped.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
+#[cozy(entrypoint = "image_to_image", summary = "The picture remade from the prompt (`remake`): 50 Euler steps at CFG 3, those above `denoise` skipped.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead.", "strength" => "Use `denoise` instead of `strength`."))]
 pub struct ImageToImageInput {
     #[cozy(staged_media(image))]
     pub image: StagedMedia,
     #[cozy(default = "")]
     pub prompt: String,
-    #[cozy(default = 0.75, gt = 0.0, le = 1.0, alias = "denoise")]
-    pub strength: f64,
+    #[cozy(default = 0.75, gt = 0.0, le = 1.0)]
+    pub denoise: f64,
     #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
     pub megapixels: Option<f64>,
     #[cozy(omissible, ge = 1, type_json = "{\"union\":[\"int\",\"null\"]}")]
@@ -133,7 +133,7 @@ pub struct UpscaleInput {
     pub image: StagedMedia,
     #[cozy(choices(2, 4), default = 4)]
     pub megapixels: i64,
-    #[cozy(default = 0.4, gt = 0.0, le = 1.0, advanced, alias = "strength")]
+    #[cozy(default = 0.4, gt = 0.0, le = 1.0, advanced)]
     pub denoise: f64,
     pub seed: Option<u64>,
 }

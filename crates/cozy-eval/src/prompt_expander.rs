@@ -2020,7 +2020,7 @@ pub fn build_calcifer_arm3_box_fields_with_ref_names(
             ReferenceStyle::InlineReferences | ReferenceStyle::Img2Img => {
                 if item.track == EvalTrack::ImageEdit && spec.edit_use_img2img {
                     fields.insert("image".to_owned(), json!(format!("<{slot1}>")));
-                    fields.insert("strength".to_owned(), json!(spec.edit_strength));
+                    fields.insert("denoise".to_owned(), json!(spec.edit_strength));
                 }
             }
             ReferenceStyle::VideoInput => {

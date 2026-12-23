@@ -6,7 +6,7 @@ use serde_json::Value;
 use crate::shared::{EditFrame, IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "generate", summary = "SDXL 1.0 image, as a WebP: from words, steered by the pictures they mention and by control maps, or from a start picture.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
+#[cozy(entrypoint = "generate", summary = "SDXL 1.0 image, as a WebP: from words, steered by the pictures they mention and by control maps, or from a start picture.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead.", "strength" => "Use `denoise` instead of `strength`."))]
 pub struct GenerateInput {
     #[cozy(staged_media(image), default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{description}\"}],\"promote_edit_to_front\":true}}")]
     pub prompt: PromptInput,
@@ -16,8 +16,8 @@ pub struct GenerateInput {
     pub seed: Option<u64>,
     #[cozy(staged_media(image))]
     pub image: Option<StagedMedia>,
-    #[cozy(default = 0.9, gt = 0.0, le = 1.0, advanced, alias = "denoise")]
-    pub strength: f64,
+    #[cozy(default = 0.9, gt = 0.0, le = 1.0, advanced)]
+    pub denoise: f64,
     #[cozy(default, type_json = "{\"list\":{\"fields\":[{\"asset_bound\":{\"prepare\":{\"max_pixels\":16777216,\"profile\":\"image-fit/1\"}},\"name\":\"image\",\"type\":{\"asset\":\"image\"}},{\"name\":\"kind\",\"type\":{\"literal\":[\"canny\",\"depth\",\"inpaint\",\"lineart\",\"pose\",\"sketch\"]}},{\"constraints\":{\"ge\":0,\"le\":2},\"default\":1,\"name\":\"strength\",\"type\":\"float\",\"wire\":\"optional\"}]}}")]
     pub control: Vec<Value>,
     #[cozy(default = 0.4, range(0.0..=2.0), advanced)]
@@ -35,14 +35,14 @@ pub struct GenerateInput {
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "image", summary = "SDXL on a canvas: `generate` from the box. Mentioned pictures steer it, a start picture makes it an edit.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
+#[cozy(entrypoint = "image", summary = "SDXL on a canvas: `generate` from the box. Mentioned pictures steer it, a start picture makes it an edit.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead.", "strength" => "Use `denoise` instead of `strength`."))]
 pub struct ImageInput {
     #[cozy(staged_media(image), default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{description}\"}],\"promote_edit_to_front\":true}}")]
     pub prompt: PromptInput,
     #[cozy(staged_media(image))]
     pub image: Option<StagedMedia>,
-    #[cozy(default = 0.9, gt = 0.0, le = 1.0, advanced, alias = "denoise")]
-    pub strength: f64,
+    #[cozy(default = 0.9, gt = 0.0, le = 1.0, advanced)]
+    pub denoise: f64,
     #[cozy(default, type_json = "{\"list\":{\"fields\":[{\"asset_bound\":{\"prepare\":{\"max_pixels\":16777216,\"profile\":\"image-fit/1\"}},\"name\":\"image\",\"type\":{\"asset\":\"image\"}},{\"name\":\"kind\",\"type\":{\"literal\":[\"canny\",\"depth\",\"inpaint\",\"lineart\",\"pose\",\"sketch\"]}},{\"constraints\":{\"ge\":0,\"le\":2},\"default\":1,\"name\":\"strength\",\"type\":\"float\",\"wire\":\"optional\"}]}}")]
     pub control: Vec<Value>,
     #[cozy(default = 0.4, range(0.0..=2.0), advanced)]
@@ -64,7 +64,7 @@ pub struct UpscaleInput {
     pub image: StagedMedia,
     #[cozy(choices(2, 4, 8), default = 8)]
     pub megapixels: i64,
-    #[cozy(default = 0.2, gt = 0.0, le = 1.0, advanced, alias = "strength")]
+    #[cozy(default = 0.2, gt = 0.0, le = 1.0, advanced)]
     pub denoise: f64,
     pub seed: Option<u64>,
 }

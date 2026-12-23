@@ -558,11 +558,11 @@ fn runner_enforces_isolated_project_builds_payloads_and_dry_runs() {
     assert!(qwen_edit["prompt"].as_str().unwrap().contains("<edit:ref1>"));
     assert_eq!(qwen_edit["references"][0]["role"], json!("edit"));
 
-    // Img2img edit models (`anima`) send img2img `image` + `strength` without prompt `references` (cr-356)
+    // Img2img edit models (`anima`) send img2img `image` + `denoise` without prompt `references` (cr-356)
     let anima = catalog.iter().find(|m| m.name == "anima").unwrap();
     let edit_payload = build_request_payload(anima, edit_item, dir.path(), 99, None).unwrap();
     assert!(edit_payload.get("image").is_some());
-    assert_eq!(edit_payload["strength"], json!(0.75));
+    assert_eq!(edit_payload["denoise"], json!(0.75));
     assert!(edit_payload.get("references").is_none());
 
     // Base SDXL does not support instruction-based ImageEdit, while still supporting T2I and Ref

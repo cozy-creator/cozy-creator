@@ -975,6 +975,20 @@ mod tests {
         assert_eq!(new["guidance"], 4.0);
     }
 
+    /// A queued image-to-image request that says `strength` (now `denoise`) is refused, never run with the default.
+    #[test]
+    fn queued_img2img_must_never_drop_old_strength() {
+        for (package, function) in [("sdxl", "generate"), ("anima", "image"), ("moss-image", "image_to_image")] {
+            let iface = api::builtins::find(package).unwrap().interface_value();
+            let entry = api::interface::entrypoint(&iface, function).unwrap();
+            let check = |p: &mut Value| validate_and_normalize_request_with_interface(Some(&iface), entry, None, p, &[]);
+            assert_eq!(check(&mut json!({"strength": 0.5})).unwrap_err().code, OPTION_RETIRED_CODE, "{package}/{function}");
+            let mut new = json!({"denoise": 0.5});
+            check(&mut new).unwrap();
+            assert_eq!(new["denoise"], 0.5, "{package}/{function}");
+        }
+    }
+
     #[test]
     fn refuses_retired_instructions_and_h3_multi_beat_fields_loudly_at_engine_admission() {
         // 1. Qwen-Image 2: `instructions`, `keep_unchanged`, and `transparent` refuse loudly with `option_retired`.
