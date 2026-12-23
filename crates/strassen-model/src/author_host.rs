@@ -1417,11 +1417,19 @@ impl HostAuthorSession {
         self.drain_for_yield();
     }
 
-    /// Demote all resident GPU weights & ephemeral buffers to host RAM (releasing pinned
-    /// `DeviceBuf`s, CUDA arena, captured graphs, VMM pages, and flushing pending
-    /// `PersistentPool` fences).
+    /// Demote all resident GPU weights & ephemeral buffers to host RAM (`WarmResidency::HostRam`):
+    /// captures resident pinned weights into [`strassen::exec::HostWeightSlabPool`] within
+    /// `varena::PinnedHostBudget`, releases all GPU backing (`DeviceBuf`s, CUDA arena, captured
+    /// graphs, VMM pages, pending `PersistentPool` fences), and preserves persistent
+    /// `PinnedDmaRing`, materialized `HostWeightSlabPool` slabs, and `BakedWeightCache` entries
+    /// so model swaps (`MiniMax-H3 <-> Qwen-4`) re-upload straight from pinned host RAM (`var-051`).
     pub fn demote_to_host(&mut self) {
-        self.drain_all_for_release();
+        {
+            let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            sess.backend_mut().demote_to_host_ram();
+            sess.drain_ephemeral();
+            self.sync_residency_atomics_locked(&sess);
+        }
         self.engine.release_ephemeral_buffers();
         let _ = self.engine.reclaim_own_vmm_weights();
         let _ = self.engine.flush_pending_persistent_vram();
@@ -2826,6 +2834,16 @@ impl HostAuthorSession {
         self.baked_cache.stats()
     }
 
+    /// Snapshot of the unified [`strassen::exec::HostWeightSlabPool`] telemetry (`var-051`).
+    pub fn host_slab_pool_stats(&self) -> strassen::exec::HostSlabPoolStats {
+        self.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .backend()
+            .host_slab_pool()
+            .stats()
+    }
+
     /// Active request spec recorded on the underlying [`AuthorSession`] (host diagnostics only).
     pub fn active_request_spec(&self) -> RequestSpec {
         self.session
@@ -3982,5 +4000,101 @@ mod tests {
         // Both unset falls back to vram_cap_bytes or CPU default.
         assert_eq!(run(None, 0, Some(96 * MIB)), 96 * MIB);
         assert_eq!(run(None, 0, None), CPU_TEST_DEFAULT_BUDGET_BYTES);
+    }
+
+    #[test]
+    fn demote_to_host_preserves_host_slab_pool_and_baked_cache() {
+        let store = Arc::new(CheckpointWeightStore::new());
+        let mut eye = vec![0.0_f32; 16];
+        for i in 0..4 {
+            eye[i * 4 + i] = 1.0;
+        }
+        store
+            .insert_f32("model", "proj.weight", [4, 4], &eye)
+            .unwrap();
+
+        let mut harness = LocalRunHarness::new();
+        let mut ctx = harness.ctx().unwrap();
+        let engine = Engine::cpu(strassen::SmArch::Sm120);
+        let mut host = HostAuthorSession::open_for_cpu_test(engine, None, Arc::clone(&store))
+            .unwrap();
+        let budget = varena::PinnedHostBudget::with_limit(64 * 1024);
+        let isolated_pool = Arc::new(strassen::exec::HostWeightSlabPool::with_budget(
+            Arc::clone(&budget),
+            strassen::exec::HostSlabPoolConfig {
+                max_bytes: None,
+                promote_after_fills: 1,
+                enforce_live_admission: false,
+            },
+        ));
+        host.session
+            .lock()
+            .unwrap()
+            .backend_mut()
+            .set_host_slab_pool(Arc::clone(&isolated_pool));
+
+        let layer = LoraLayerDelta::new(
+            "proj",
+            4,
+            4,
+            1,
+            1.0,
+            vec![1.0, 0.0, 0.0, 0.0],
+            vec![1.0, 0.0, 0.0, 0.0],
+            None,
+            LoraFormat::StandardLora,
+        )
+        .unwrap();
+        let loras = Arc::new(LoraSet::empty().with_adapter(LoraAdapter::from_layers(
+            "boost",
+            LoraFormat::StandardLora,
+            1.0,
+            vec![layer],
+        )));
+        host.push_adapter("boost", loras).unwrap();
+
+        let run1 = host
+            .run_request(&mut ctx, 1, |req| {
+                Box::pin(async move {
+                    let x = req
+                        .import(HostTensor::from_f32(&[1.0, 2.0, 3.0, 4.0], [1, 4])?)
+                        .await?;
+                    let y = req.compute(&x, |ops, v| ops.linear("proj", v, 4)).await?;
+                    req.readback(&y).await
+                })
+            })
+            .unwrap();
+        assert_eq!(run1.to_f32().unwrap(), vec![2.0, 2.0, 3.0, 4.0]);
+        let bakes_before = host.baked_cache_stats().bakes;
+        assert!(bakes_before >= 1);
+        assert!(host.resident_pinned_bytes() > 0);
+
+        // Demote to host RAM (`WarmResidency::HostRam`):
+        // - releases 100% of device/pinned residency,
+        // - captures pinned weights into HostWeightSlabPool,
+        // - preserves BakedWeightCache (does NOT blindly invalidate baked LoRAs!).
+        host.demote_to_host();
+        assert_eq!(host.resident_pinned_bytes(), 0);
+        assert_eq!(host.host_slab_pool_stats().demote_captures, 1);
+        assert!(host.baked_cache_stats().entries >= 1);
+
+        // Next request after swap-back hits both HostWeightSlabPool and BakedWeightCache (0 re-bakes).
+        let run2 = host
+            .run_request(&mut ctx, 1, |req| {
+                Box::pin(async move {
+                    let x = req
+                        .import(HostTensor::from_f32(&[1.0, 2.0, 3.0, 4.0], [1, 4])?)
+                        .await?;
+                    let y = req.compute(&x, |ops, v| ops.linear("proj", v, 4)).await?;
+                    req.readback(&y).await
+                })
+            })
+            .unwrap();
+        assert_eq!(run2.to_f32().unwrap(), vec![2.0, 2.0, 3.0, 4.0]);
+        assert_eq!(host.baked_cache_stats().bakes, bakes_before);
+        assert!(host.backend_stats().host_slab_hits_total >= 1);
+
+        isolated_pool.clear();
+        assert_eq!(budget.used_bytes(), 0);
     }
 }

@@ -157,7 +157,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "bf16",
         lane: "bf16",
-        module: "hidream_o1.quantize",
         export: "BF16",
         fingerprint: "sha256:41f57e63a8b54cb37918725a0a6427012c71a0e9a19c5605f3aa15f802685383",
         calibrate: None,
@@ -179,7 +178,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "int8",
         lane: "int8",
-        module: "hidream_o1.quantize",
         export: "INT8",
         fingerprint: "sha256:9c204628d1bf41068259029c4625e52f0019b7d70a604541a970360a0d55e142",
         calibrate: None,

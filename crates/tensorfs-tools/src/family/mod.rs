@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::format::{Component, Header, Metadata, Value};
+use crate::format::{Component, Config, Header, Metadata, Value};
 
 macro_rules! family {
     ($name:literal) => {
@@ -162,11 +162,36 @@ pub fn facts_digest() -> &'static str {
     DIGEST.get_or_init(|| crate::sha256::hex_digest(format!("{}\0parts 3", families_digest()).as_bytes()))
 }
 
+/// Header metadata: the pinned source (mirrors `import::SOURCE`).
+const HEADER_SOURCE: &str = "source";
+
+/// Canonicalize a catalog runtime family slug (`flux2`, `flux3-klein`, `krea2`, `ltx25`, `moss-image`)
+/// to its canonical TensorFS / Hub family name (`flux-2`, `flux-3-klein`, `krea-2`, `ltx-2-5`, `moss`).
+pub fn canonical_name(name: &str) -> &str {
+    match name {
+        "flux2" => "flux-2",
+        "flux3-klein" => "flux-3-klein",
+        "krea2" => "krea-2",
+        "ltx25" => "ltx-2-5",
+        "moss-image" => "moss",
+        other => other,
+    }
+}
+
+/// Whether two family slugs refer to the same canonical family across `cozy-model-catalog`
+/// and `tensorfs-tools`.
+pub fn same_family(a: &str, b: &str) -> bool {
+    canonical_name(a).eq_ignore_ascii_case(canonical_name(b))
+}
+
+/// Look up a built-in [`Family`] by either its canonical TensorFS name or its catalog runtime slug.
 pub(crate) fn named(name: &str) -> Option<&'static Family> {
-    families().iter().find(|f| f.name == name)
+    let canonical = canonical_name(name);
+    families().iter().find(|f| f.name == canonical)
 }
 
 /// The family a converter table writes.
+#[cfg(feature = "import")]
 pub(crate) fn of_table(table: &str) -> Option<&'static Family> {
     families().iter().find(|f| f.sources.iter().any(|s| s == table))
 }
@@ -238,21 +263,76 @@ pub(crate) fn targets_of<'a>(tensors: impl Iterator<Item = (&'a str, &'a [u64])>
     targets
 }
 
+/// A LoRA key in PEFT's spelling, or `None` for a key that is no LoRA factor, alpha or DoRA
+/// magnitude: kohya's `<m>.lora_down[.weight]` and `.lora_up[.weight]` are `<m>.lora_A.weight` and
+/// `.lora_B.weight`, its `dora_scale` `<m>.lora_magnitude_vector`, PEFT's adapter name goes
+/// (`<m>.lora_A.default.weight`), and so does `base_model.model.`.
+pub(crate) fn peft_key(key: &str) -> Option<String> {
+    peft_parts(key).map(|(module, suffix, _)| format!("{module}{suffix}"))
+}
+
+/// The module, canonical suffix and any explicit adapter name.
+pub(crate) fn peft_parts(key: &str) -> Option<(&str, &'static str, Option<&str>)> {
+    const PEFT_PREFIX: &str = "base_model.model.";
+    const A: &str = ".lora_A.weight";
+    const B: &str = ".lora_B.weight";
+    const ALPHA: &str = ".alpha";
+    const MAGNITUDE: &str = ".lora_magnitude_vector";
+
+    let key = key.strip_prefix(PEFT_PREFIX).unwrap_or(key);
+    if let Some(m) = key.strip_suffix(ALPHA) {
+        return Some((m, ALPHA, None));
+    }
+    let weight = key.strip_suffix(".weight");
+    let named = weight.and_then(|k| k.rsplit_once('.')).filter(|(_, name)| !name.is_empty());
+    for (from, to) in [
+        (MAGNITUDE, MAGNITUDE),
+        (".dora_scale", MAGNITUDE),
+        (".lora_down", A),
+        (".lora_up", B),
+        (".lora_A", A),
+        (".lora_B", B),
+    ] {
+        let bare = if to == MAGNITUDE { key } else { weight.unwrap_or(key) };
+        if let Some(m) = bare.strip_suffix(from) {
+            return Some((m, to, None));
+        }
+        if let Some((m, name)) = named.and_then(|(stem, name)| stem.strip_suffix(from).map(|m| (m, name))) {
+            return Some((m, to, Some(name)));
+        }
+    }
+    None
+}
+
+/// Whether `key` lies in module `name`: its path, or its last segments (as PEFT matches `modules_to_save`).
+pub(crate) fn within(key: &str, name: &str) -> bool {
+    !name.is_empty()
+        && (key.match_indices(name))
+            .any(|(at, _)| (at == 0 || key[..at].ends_with('.')) && key[at + name.len()..].starts_with('.'))
+}
+
+/// Whether `key` lies in a whole module `config`'s `modules_to_save` names, which the adapter carries.
+pub(crate) fn saved(key: &str, config: &Config) -> bool {
+    let names = config.get("modules_to_save").and_then(serde_json::Value::as_array).into_iter().flatten();
+    names.filter_map(serde_json::Value::as_str).any(|name| within(key, name))
+}
+
 /// Each LoRA component of `header` with no `adapter` record, and the component of family `family` its factors fit, in any
 /// spelling (kohya's `lora_down`): what an upload on a base of that family records (xs-183). One that fits none, or several, is
 /// left out.
 pub fn unrecorded_adapters(header: &Header, family: &str) -> BTreeMap<String, Adapter> {
     let recorded = Adapter::read_all(&header.metadata);
+    let canonical = canonical_name(family);
     (header.components().iter())
         .filter(|c| !recorded.contains_key(&c.name) && paired(c))
         .filter_map(|c| {
             let keys: Vec<(String, &[u64])> = (c.tensors.iter())
-                .filter_map(|t| Some((crate::import::lora::peft_key(&t.key)?, t.shape.as_slice())))
+                .filter_map(|t| Some((peft_key(&t.key)?, t.shape.as_slice())))
                 .collect();
             let targets = targets_of(keys.iter().map(|(key, shape)| (key.as_str(), *shape)));
-            let fits: Vec<&str> = fitting(&targets).into_iter().filter(|(f, _)| f.name == family).map(|(_, component)| component).collect();
+            let fits: Vec<&str> = fitting(&targets).into_iter().filter(|(f, _)| same_family(&f.name, canonical)).map(|(_, component)| component).collect();
             match fits.as_slice() {
-                [component] => Some((c.name.clone(), Adapter { family: family.to_owned(), component: (*component).to_owned(), trained_on: None })),
+                [component] => Some((c.name.clone(), Adapter { family: canonical.to_owned(), component: (*component).to_owned(), trained_on: None })),
                 _ => None,
             }
         })
@@ -284,7 +364,7 @@ pub(crate) fn fitting(targets: &BTreeMap<&str, Factors>) -> Vec<(&'static Family
 /// Whether every tensor of a component is a LoRA's ([`lora_key`]) or in a whole module its adapter config carries
 /// (PEFT's `modules_to_save`).
 pub(crate) fn is_lora(component: &Component) -> bool {
-    component.tensors.iter().all(|t| lora_key(&t.key) || crate::import::lora::saved(&t.key, &component.config))
+    component.tensors.iter().all(|t| lora_key(&t.key) || saved(&t.key, &component.config))
 }
 
 /// What a checkpoint is, from its header alone.
@@ -308,13 +388,13 @@ fn holds_factors(component: &Component) -> bool {
 
 /// A LoRA's factor, alpha or tensor it keeps, in any spelling a source has.
 pub(crate) fn factor(key: &str) -> bool {
-    lora_key(key) || crate::import::lora::peft_key(key).is_some()
+    lora_key(key) || peft_key(key).is_some()
 }
 
 /// Whether a component holds a factor pair: one module's A (`lora_down`) and B (`lora_up`).
 pub(crate) fn paired(component: &Component) -> bool {
     let mut sides: BTreeMap<String, u8> = BTreeMap::new();
-    for key in component.tensors.iter().filter_map(|t| crate::import::lora::peft_key(&t.key)) {
+    for key in component.tensors.iter().filter_map(|t| peft_key(&t.key)) {
         let (module, side) = match (key.strip_suffix(".lora_A.weight"), key.strip_suffix(".lora_B.weight")) {
             (Some(module), _) => (module.to_owned(), 1),
             (_, Some(module)) => (module.to_owned(), 2),
@@ -355,10 +435,13 @@ fn adapted(metadata: &Metadata, loras: &[&Component]) -> Option<String> {
 fn adapts(c: &Component) -> BTreeSet<String> {
     let keys = || c.tensors.iter().map(|t| (t.key.as_str(), t.shape.as_slice()));
     let fits: BTreeSet<String> = fitting(&targets_of(keys())).into_iter().map(|(family, _)| family.name.clone()).collect();
-    match fits.is_empty() {
-        true => crate::import::engine::lora_family(keys()).map(|family| family.name.clone()).into_iter().collect(),
-        false => fits,
+    if fits.is_empty() {
+        #[cfg(feature = "import")]
+        {
+            return crate::import::engine::lora_family(keys()).map(|family| family.name.clone()).into_iter().collect();
+        }
     }
+    fits
 }
 
 /// The family a header's classes name, by the keys and shapes of what they name: a lane's text encoder is cut or scaled as it likes, and says nothing of what a
@@ -566,6 +649,7 @@ impl Family {
 
     /// The component a LoRA was trained on, by its producer's declared field: `(component,
     /// "field=value")`. Never inferred from structure.
+    #[cfg(feature = "import")]
     pub(crate) fn trained_on(&self, metadata: &BTreeMap<String, String>) -> Option<(String, String)> {
         self.trained_on.iter().find_map(|rule| {
             let value = metadata.get(&rule.field)?;
@@ -634,7 +718,7 @@ impl Record {
         }
         let bases: Vec<&Component> = header.components().iter().filter(|c| !c.tensors.is_empty() && !holds_factors(c)).collect();
         let (family, form, stored) = verified(header, &bases)?;
-        let sources: Vec<&str> = match header.metadata.get(crate::import::SOURCE) {
+        let sources: Vec<&str> = match header.metadata.get(HEADER_SOURCE) {
             Some(Value::List(l)) => l.iter().filter_map(Value::as_str).collect(),
             Some(v) => v.as_str().into_iter().collect(),
             None => vec![],
@@ -1266,5 +1350,28 @@ mod tests {
             )],
         );
         assert_eq!(Facts::of(&hdr_broken).and_then(|f| f.family), None);
+    }
+
+    #[test]
+    fn canonical_family_slugs_reconcile_all_five_drifting_pairs() {
+        let pairs = [
+            ("flux2", "flux-2"),
+            ("flux3-klein", "flux-3-klein"),
+            ("krea2", "krea-2"),
+            ("ltx25", "ltx-2-5"),
+            ("moss-image", "moss"),
+        ];
+        for (catalog_slug, tfs_slug) in pairs {
+            assert_eq!(canonical_name(catalog_slug), tfs_slug);
+            assert_eq!(canonical_name(tfs_slug), tfs_slug);
+            assert!(same_family(catalog_slug, tfs_slug));
+            assert!(same_family(tfs_slug, catalog_slug));
+            let a = named(catalog_slug).unwrap_or_else(|| panic!("missing family for {catalog_slug}"));
+            let b = named(tfs_slug).unwrap_or_else(|| panic!("missing family for {tfs_slug}"));
+            assert_eq!(a.name, b.name);
+            assert_eq!(a.name, tfs_slug);
+        }
+        assert!(!same_family("flux2", "krea2"));
+        assert!(!same_family("moss-image", "ltx25"));
     }
 }

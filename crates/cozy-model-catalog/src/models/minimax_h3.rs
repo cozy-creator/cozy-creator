@@ -1537,7 +1537,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "bf16",
         lane: "bf16",
-        module: "minimax_h3.preparation.job",
         export: "BF16",
         fingerprint: "",
         calibrate: None,
@@ -1569,7 +1568,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "bf16_full",
         lane: "bf16-full",
-        module: "minimax_h3.preparation.job",
         export: "BF16_FULL",
         fingerprint: "",
         calibrate: None,
@@ -1601,7 +1599,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "fp8",
         lane: "fp8",
-        module: "minimax_h3.preparation.job",
         export: "FP8",
         fingerprint: "",
         calibrate: None,
@@ -1633,7 +1630,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "int8",
         lane: "int8",
-        module: "minimax_h3.preparation.job",
         export: "INT8",
         fingerprint: "",
         calibrate: None,
@@ -1665,7 +1661,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "nvfp4",
         lane: "nvfp4",
-        module: "minimax_h3.preparation.job",
         export: "NVFP4",
         fingerprint: "",
         calibrate: None,

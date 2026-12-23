@@ -17,6 +17,7 @@ pub mod dma_stage;
 pub mod executor;
 pub mod graph;
 pub mod graphlets;
+pub mod host_slab_pool;
 pub mod kernels;
 pub mod metric;
 pub mod planner;
@@ -54,9 +55,15 @@ pub use delta_net::{
     sigmoid_f32, silu_f32, stable_softplus_f32,
 };
 pub use dma_stage::{
-    DEFAULT_PINNED_DMA_SLOT_BYTES, DmaUploadKind, DmaUploadOutcome, DmaUploadTelemetry,
-    HOST_PAGE_ALIGN_BYTES, MAX_PINNED_DMA_STAGE_BYTES, PINNED_DMA_RING_SLOTS, PinnedDmaConfig,
-    PinnedDmaRing,
+    BouncePoolTelemetry, CoalescedFileRead, DEFAULT_PINNED_DMA_SLOT_BYTES, DMA_BOUNCE_CHUNK_BYTES,
+    DMA_BOUNCE_MAX_BUFFERS, DMA_IO_WORKER_THREADS, DmaBouncePool, DmaStageSpan, DmaUploadKind,
+    DmaUploadOutcome, DmaUploadTelemetry, HOST_PAGE_ALIGN_BYTES, MAX_PINNED_DMA_STAGE_BYTES,
+    PINNED_DMA_RING_SLOTS, PinnedDmaConfig, PinnedDmaRing, global_dma_bounce_pool,
+};
+pub use host_slab_pool::{
+    HostSlabKey, HostSlabPoolConfig, HostSlabPoolStats, HostWeightSlab, HostWeightSlabPool,
+    ScaleSrcDtype, SlabAssemblyPlan, SlabInputPart, SlabTensorInput, global_host_weight_slab_pool,
+    widen_scale_slice_to_f32,
 };
 pub use executor::{
     CpuFaultInjector, CpuRefBackend, ExecBackend, ExecError, ExecOutput, OomStepDownRunner,

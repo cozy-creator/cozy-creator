@@ -43,7 +43,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 engine.workspace = true
 tensorfs = { workspace = true, features = ["net"] }
-tensorfs-tools.workspace = true
+tensorfs-tools = { workspace = true, features = ["import"] }
 toml.workspace = true
 toml_edit.workspace = true
 zip.workspace = true

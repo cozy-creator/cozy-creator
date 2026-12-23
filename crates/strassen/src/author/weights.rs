@@ -9,7 +9,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Component as PathComponent, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard};
 
 use serde::Deserialize;
 use tensorfs::format::{
@@ -552,6 +552,8 @@ struct PackedPartPlan {
     offset: usize,
     dst_bytes: usize,
     widen_to_f32: bool,
+    /// Pre-widened canonical FP32 quantization scale cached once across repeated uploads (`var-051`).
+    widened_cache: Arc<OnceLock<Arc<Vec<u8>>>>,
 }
 
 #[derive(Clone)]
@@ -591,6 +593,7 @@ struct PreparedStreamingWindow {
 
 struct StoreState {
     slots: BTreeSet<String>,
+    slot_components: BTreeMap<String, String>,
     slot_revisions: BTreeMap<String, u64>,
     slot_adapter_digests: BTreeMap<String, [u8; 32]>,
     entries: BTreeMap<(String, String), WeightEntry>,
@@ -811,6 +814,7 @@ impl Default for StoreState {
     fn default() -> Self {
         Self {
             slots: BTreeSet::new(),
+            slot_components: BTreeMap::new(),
             slot_revisions: BTreeMap::new(),
             slot_adapter_digests: BTreeMap::new(),
             entries: BTreeMap::new(),
@@ -969,17 +973,19 @@ fn load_raw_entry(entry: &WeightEntry, ctx: &str) -> Result<Vec<u8>, ExecError> 
         } => {
             let mut packed = vec![0u8; *total_bytes];
             for p in parts {
-                let raw = read_location(checkpoint, p.location, &format!("{ctx}({})", p.role))?;
                 let dst = &mut packed[p.offset..p.offset + p.dst_bytes];
                 if p.widen_to_f32 {
-                    widen_scale_to_f32(&raw, &p.src_dtype, dst, ctx)?;
-                } else if raw.len() != p.dst_bytes {
-                    return Err(ExecError::ByteLengthMismatch {
-                        context: format!("{ctx}({})", p.role),
-                        expected: p.dst_bytes,
-                        actual: raw.len(),
-                    });
+                    let widened = get_or_widen_scale(checkpoint, p, ctx)?;
+                    dst.copy_from_slice(&widened);
                 } else {
+                    let raw = read_location(checkpoint, p.location, &format!("{ctx}({})", p.role))?;
+                    if raw.len() != p.dst_bytes {
+                        return Err(ExecError::ByteLengthMismatch {
+                            context: format!("{ctx}({})", p.role),
+                            expected: p.dst_bytes,
+                            actual: raw.len(),
+                        });
+                    }
                     dst.copy_from_slice(&raw);
                 }
             }
@@ -1219,6 +1225,8 @@ impl CheckpointWeightStore {
         let (affects_adapters, cache) = {
             let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
             st.slots.insert(mount.slot.clone());
+            st.slot_components
+                .insert(mount.slot.clone(), mount.component.clone());
             for (key, entry, overwrite) in prepared {
                 let k = (mount.slot.clone(), key);
                 if overwrite || !st.entries.contains_key(&k) {
@@ -3220,9 +3228,43 @@ impl WeightByteSource for CheckpointWeightStore {
         )
     }
 
+    fn weight_slab_identity(&self, weight: &WeightRef) -> Option<(String, String, [u8; 32])> {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let lookup = (weight.slot.clone(), weight.key.clone());
+        let (is_override, entry) = if let Some(ov) = st.overrides.get(&lookup) {
+            (true, ov)
+        } else {
+            (false, st.entries.get(&lookup)?)
+        };
+        let slot_rev = st.slot_revisions.get(&weight.slot).copied().unwrap_or(0);
+        let component = st
+            .slot_components
+            .get(&weight.slot)
+            .cloned()
+            .unwrap_or_else(|| weight.slot.clone());
+        let checkpoint_digest = if is_override {
+            format!("override:{}:rev:{slot_rev}", self.source_id)
+        } else {
+            match &entry.source {
+                EntrySource::RawLocation { checkpoint, .. }
+                | EntrySource::PackedEncoded { checkpoint, .. } => checkpoint.id().sha256.clone(),
+                EntrySource::FileSlice { path, .. } => {
+                    format!("file:{}:rev:{slot_rev}:{}", self.source_id, path.display())
+                }
+                EntrySource::Inline(_) => format!("inline:{}:rev:{slot_rev}", self.source_id),
+            }
+        };
+        let adapter_digest = match st.matching_adapters(weight) {
+            Some(adapters) => stack_digest_256(&adapters),
+            None => [0u8; 32],
+        };
+        Some((checkpoint_digest, component, adapter_digest))
+    }
+
     /// Direct zero-allocation `WeightSpan` streaming for unadapted `EntrySource::PackedEncoded`
     /// tensors (e.g. Qwen3-VL `int8.convrot` `[weight, scale]` in `.cozytensors`), streaming the
-    /// weight body straight from page cache via parallel `PinnedDmaRing::upload_file_slice`.
+    /// weight body straight from page cache via VFIO-safe bounce-staged `PinnedDmaRing` and
+    /// reusing pre-widened F32 scales cached once per part (`var-051`).
     fn load_weight_packed_spans_for_ref(
         &self,
         weight: &WeightRef,
@@ -3271,11 +3313,8 @@ impl WeightByteSource for CheckpointWeightStore {
                 cursor = p.offset;
             }
             if p.widen_to_f32 {
-                let raw_scale =
-                    read_location(checkpoint, p.location, &format!("{ctx}({})", p.role))?;
-                let mut widened = vec![0u8; p.dst_bytes];
-                widen_scale_to_f32(&raw_scale, &p.src_dtype, &mut widened, &ctx)?;
-                out.push(WeightSpan::Inline(widened));
+                let widened = get_or_widen_scale(checkpoint, p, &ctx)?;
+                out.push(WeightSpan::SharedInline(widened));
             } else {
                 let Some(spans) = self.open_checkpoint_spans(checkpoint, &p.location) else {
                     return Ok(None);
@@ -3487,6 +3526,25 @@ fn read_location(ck: &Checkpoint, loc: Location, ctx: &str) -> Result<Vec<u8>, E
             detail: e.to_string(),
         })?;
     Ok(buf)
+}
+
+fn get_or_widen_scale(
+    ck: &Checkpoint,
+    part: &PackedPartPlan,
+    ctx: &str,
+) -> Result<Arc<Vec<u8>>, ExecError> {
+    if let Some(cached) = part.widened_cache.get() {
+        return Ok(Arc::clone(cached));
+    }
+    let raw_scale = read_location(ck, part.location, &format!("{ctx}({})", part.role))?;
+    let mut widened = vec![0u8; part.dst_bytes];
+    widen_scale_to_f32(&raw_scale, &part.src_dtype, &mut widened, ctx)?;
+    let arc = Arc::new(widened);
+    let _ = part.widened_cache.set(Arc::clone(&arc));
+    Ok(part
+        .widened_cache
+        .get()
+        .map_or(arc, Arc::clone))
 }
 
 fn widen_scale_to_f32(
@@ -3988,6 +4046,7 @@ fn plan_packed_parts(
                 .map_err(|_| refuse("offset exceeds usize".into()))?,
             dst_bytes: usize::try_from(part.bytes)
                 .map_err(|_| refuse("part exceeds usize".into()))?,
+            widened_cache: Arc::new(OnceLock::new()),
         });
     }
     Ok((

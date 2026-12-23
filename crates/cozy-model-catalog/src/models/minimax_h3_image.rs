@@ -2,7 +2,7 @@
 
 use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, WeightsOutputSpec, entrypoint_spec};
 
-use crate::shared::{EditFrame, IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
+use crate::shared::{EditFrame, GGML_DEFAULT_EXCLUDES, IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate", summary = "MiniMax-H3-Image, 6 steps without CFG at 4 MP (up to 20 MP): text to image, or an edit of the pictures the prompt mentions.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
@@ -174,7 +174,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "expander_q8_0",
         lane: "q8_0",
-        module: "minimax_h3_image.lanes",
         export: "EXPANDER_Q8_0",
         fingerprint: "sha256:3a9434f0ef680e7c4b3ff5774d885292137bc1b9ad7aaf126e22227147ff05d9",
         calibrate: None,
@@ -189,7 +188,7 @@ const RECIPES: &[RecipeSpec] = &[
             encoding: "ggml.q8_0",
             components: &["model"],
             include: &["model.model.language_model.layers.*.linear_attn.in_proj_[qz]*.weight", "model.model.language_model.layers.*.linear_attn.out_proj.weight", "model.model.language_model.layers.*.self_attn.[qkvo]_proj.weight", "model.model.language_model.layers.*.mlp.*_proj.weight"],
-            exclude: &["*visual.*", "*vision_tower.*", "*vision_model.*", "*multi_modal_projector.*", "*mm_projector.*", "*embed_vision.*", "*embed_audio.*", "*mlp.gate.weight", "*shared_expert_gate.weight", "*block_sparse_moe.gate.weight"],
+            exclude: GGML_DEFAULT_EXCLUDES,
             encodings: &[],
             output_precision: Some("preserve"),
             hook: None,
@@ -198,7 +197,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "expander_q4_k",
         lane: "q4_k",
-        module: "minimax_h3_image.lanes",
         export: "EXPANDER_Q4_K",
         fingerprint: "sha256:a5716e2d88870c425238cd2b42245976924049757f7f0106b7d9a9128a8c4700",
         calibrate: None,
@@ -213,7 +211,7 @@ const RECIPES: &[RecipeSpec] = &[
             encoding: "ggml.q8_0",
             components: &["model"],
             include: &["model.model.language_model.layers.*.linear_attn.in_proj_[qz]*.weight", "model.model.language_model.layers.*.linear_attn.out_proj.weight", "model.model.language_model.layers.*.self_attn.[qkvo]_proj.weight", "model.model.language_model.layers.*.mlp.*_proj.weight"],
-            exclude: &["*visual.*", "*vision_tower.*", "*vision_model.*", "*multi_modal_projector.*", "*mm_projector.*", "*embed_vision.*", "*embed_audio.*", "*mlp.gate.weight", "*shared_expert_gate.weight", "*block_sparse_moe.gate.weight"],
+            exclude: GGML_DEFAULT_EXCLUDES,
             encodings: &[
                 ("model.model.language_model.layers.*.mlp.*", "ggml.q4_k"),
             ],
@@ -224,7 +222,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "int8",
         lane: "int8",
-        module: "minimax_h3_image.lanes",
         export: "INT8",
         fingerprint: "sha256:73bdfd546d21e3a31b41cc19303128a8dc2d6f4a46b11b62ab5167929c06db81",
         calibrate: None,
@@ -247,7 +244,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "nvfp4",
         lane: "nvfp4",
-        module: "minimax_h3_image.lanes",
         export: "NVFP4",
         fingerprint: "sha256:70f67e244d9be510f0473e289a7ee23274e3332482eecf3f0b014032be2ec99b",
         calibrate: None,

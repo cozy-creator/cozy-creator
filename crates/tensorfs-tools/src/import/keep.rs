@@ -4,14 +4,17 @@
 //! - Any other component keeps its F32 as stored: a component stored in F32 is one its authors load in F32, and
 //!   narrowing F32 to F16 can overflow.
 //!
-//! The rules are upstream's, generated into `keeps.json` (`scripts/keeps.py`), and matched as upstream's loaders match
-//! them at BF16:
+//! The rules are upstream's, stored compactly in `keeps.json` (omitting empty `{}` classes and
+//! unread `transformers.*.fp32` lists), and matched as upstream's loaders match them at BF16:
 //! - Diffusers' `_keep_in_fp32_modules`: an entry equal to one of the key's dot-separated parts.
 //! - Transformers' `_keep_in_fp32_modules_strict`: an entry found in the key, `*` standing for any run. Its
 //!   `_keep_in_fp32_modules` applies at F16 only.
 //!
-//! A class the table does not hold (another library's, an adapter's, none) keeps every tensor as stored.
+//! For known upstream libraries (`diffusers`, `transformers`), classes absent from `keeps.json` have no
+//! BF16 F32-keep exceptions (stray F32 tensors narrow to BF16). A class of any other library (or an
+//! unnamed class) keeps every tensor as stored.
 
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
@@ -24,26 +27,68 @@ use crate::format::{ClassRef, Dtype};
 pub(crate) const KEEPS: &str = include_str!("../../keeps.json");
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTable {
+    #[serde(rename = "versions")]
+    _versions: BTreeMap<String, String>,
+    libraries: BTreeMap<String, Vec<(Vec<String>, Vec<String>)>>,
+}
+
+struct LibraryRules {
+    exact: BTreeMap<String, Vec<String>>,
+    /// Sorted by prefix length descending so the longest matching `Prefix*` rule wins.
+    prefixes: Vec<(String, Vec<String>)>,
+}
+
+impl LibraryRules {
+    fn patterns(&self, class_name: &str) -> &[String] {
+        if let Some(exact) = self.exact.get(class_name) {
+            return exact;
+        }
+        for (prefix, patterns) in &self.prefixes {
+            if class_name.starts_with(prefix.as_str()) {
+                return patterns;
+            }
+        }
+        &[]
+    }
+}
+
 struct Table {
-    classes: BTreeMap<String, BTreeMap<String, Rule>>,
+    libraries: BTreeMap<String, LibraryRules>,
 }
 
-#[derive(Deserialize, Default)]
-struct Rule {
-    #[serde(default)]
-    fp32: Vec<String>,
-    #[serde(default)]
-    strict: Vec<String>,
-}
+static TABLE: LazyLock<Table> = LazyLock::new(|| {
+    let raw: RawTable = serde_json::from_str(KEEPS).expect("keeps.json parses");
+    let mut libraries = BTreeMap::new();
+    for (lib, entries) in raw.libraries {
+        let mut exact = BTreeMap::new();
+        let mut prefixes = Vec::new();
+        for (patterns, classes) in entries {
+            for class in classes {
+                if let Some(prefix) = class.strip_suffix('*') {
+                    prefixes.push((prefix.to_owned(), patterns.clone()));
+                } else {
+                    exact.insert(class, patterns.clone());
+                }
+            }
+        }
+        prefixes.sort_by_key(|(prefix, _)| Reverse(prefix.len()));
+        libraries.insert(lib, LibraryRules { exact, prefixes });
+    }
+    Table { libraries }
+});
 
-static TABLE: LazyLock<Table> = LazyLock::new(|| serde_json::from_str(KEEPS).expect("keeps.json is generated"));
-
-/// Whether `class` keeps `key` at F32 when loaded at BF16; none for a class the table does not hold.
+/// Whether `class` keeps `key` at F32 when loaded at BF16; none for an unknown library or unnamed class.
 fn kept(class: &ClassRef, key: &str) -> Option<bool> {
-    let rule = TABLE.classes.get(&class.library)?.get(&class.name)?;
+    if class.name.is_empty() {
+        return None;
+    }
+    let lib = TABLE.libraries.get(&class.library)?;
+    let patterns = lib.patterns(&class.name);
     Some(match class.library.as_str() {
-        "diffusers" => rule.fp32.iter().any(|m| key.split('.').any(|part| part == m)),
-        _ => rule.strict.iter().any(|m| found(m, key)),
+        "diffusers" => patterns.iter().any(|m| key.split('.').any(|part| part == m)),
+        _ => patterns.iter().any(|m| found(m, key)),
     })
 }
 
@@ -142,4 +187,73 @@ pub(crate) fn narrow(planned: &mut [Planned], components: &[Folder]) -> Option<S
         })
         .collect();
     (!said.is_empty()).then(|| format!("width: {}", said.join("; ")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cls(library: &str, name: &str) -> ClassRef {
+        ClassRef::new(library, "", name)
+    }
+
+    #[test]
+    fn compact_keeps_table_matches_diffusers_transformers_and_missing_defaults() {
+        // Diffusers: explicit F32 keep rules match exact dot-separated segments.
+        let h3 = cls("diffusers", "MiniMaxH3Transformer3DModel");
+        assert_eq!(kept(&h3, "time_embedder.linear.weight"), Some(true));
+        assert_eq!(kept(&h3, "transformer_blocks.0.rope.freqs"), Some(true));
+        assert_eq!(kept(&h3, "transformer_blocks.0.attn.to_q.weight"), Some(false));
+
+        let flux3 = cls("diffusers", "Flux3Transformer2DModel");
+        assert_eq!(kept(&flux3, "mode_blocks.image.0.attn.norm_q.weight"), Some(true));
+        assert_eq!(kept(&flux3, "mode_blocks.image.0.attn.to_q.weight"), Some(false));
+
+        // Diffusers classes with no keep exceptions default to Some(false) (narrow stray F32).
+        let unet = cls("diffusers", "UNet2DConditionModel");
+        assert_eq!(kept(&unet, "time_embedder.weight"), Some(false));
+        let flux2 = cls("diffusers", "Flux2Transformer2DModel");
+        assert_eq!(kept(&flux2, "norm_q.weight"), Some(false));
+
+        // Transformers: prefix rules match subclasses and longest-prefix overrides win.
+        let ds3 = cls("transformers", "DeepseekV3ForCausalLM");
+        assert_eq!(kept(&ds3, "model.layers.0.mlp.gate.e_score_correction_bias"), Some(true));
+        assert_eq!(kept(&ds3, "model.layers.0.self_attn.q_proj.weight"), Some(false));
+
+        let ink1 = cls("transformers", "InklingModel");
+        assert_eq!(kept(&ink1, "model.layers.0.attn_sconv.weight"), Some(true));
+        assert_eq!(kept(&ink1, "model.layers.0.mlp.gate.weight"), Some(false));
+
+        let ink2 = cls("transformers", "Inkling2Model");
+        assert_eq!(kept(&ink2, "model.layers.0.mlp.gate.weight"), Some(true));
+        assert_eq!(kept(&ink2, "model.layers.0.attn_sconv.weight"), Some(false));
+
+        // Explicit empty overrides exclude non-inheriting sibling families.
+        let vox = cls("transformers", "VoxtralModel");
+        assert_eq!(kept(&vox, "encoder.embed_positions.weight"), Some(true));
+        let vox_rt = cls("transformers", "VoxtralRealtimeModel");
+        assert_eq!(kept(&vox_rt, "encoder.embed_positions.weight"), Some(false));
+
+        let pocket = cls("transformers", "PocketTTSModel");
+        assert_eq!(kept(&pocket, "latent_mean"), Some(true));
+        let pocket_tok = cls("transformers", "PocketTTSAudioTokenizerModel");
+        assert_eq!(kept(&pocket_tok, "latent_mean"), Some(false));
+
+        let nemotron = cls("transformers", "NemotronHModel");
+        assert_eq!(kept(&nemotron, "e_score_correction_bias"), Some(true));
+        let nemotron_omni = cls("transformers", "NemotronH_Omni_Reasoning_V3");
+        assert_eq!(kept(&nemotron_omni, "e_score_correction_bias"), Some(false));
+
+        // Transformers classes that previously had `{}` or unread `fp32`-only rules narrow to BF16.
+        let qwen3 = cls("transformers", "Qwen3ForCausalLM");
+        assert_eq!(kept(&qwen3, "model.layers.0.input_layernorm.weight"), Some(false));
+
+        // Unknown libraries or unnamed classes return None (keep F32 as stored).
+        assert_eq!(kept(&cls("minimax_h3", "MiniMaxH3"), "time_embedder.weight"), None);
+        assert_eq!(kept(&cls("", ""), "weight"), None);
+        assert_eq!(kept(&cls("diffusers", ""), "time_embedder.weight"), None);
+
+        // Compact file stays well under the 5 KiB budget.
+        assert!(KEEPS.len() < 5 * 1024, "keeps.json grew to {} bytes", KEEPS.len());
+    }
 }

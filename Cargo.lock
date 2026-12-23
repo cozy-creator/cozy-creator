@@ -914,6 +914,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "upscale-dat2",
  "varena",
  "wat",
 ]
@@ -4714,6 +4715,21 @@ name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
+
+[[package]]
+name = "upscale-dat2"
+version = "0.30.0-dev"
+dependencies = [
+ "cozy-model-catalog",
+ "cozy-plugin-spec",
+ "serde",
+ "serde_json",
+ "strassen",
+ "strassen-media",
+ "strassen-model",
+ "tempfile",
+ "tensorfs",
+]
 
 [[package]]
 name = "url"

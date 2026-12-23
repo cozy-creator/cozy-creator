@@ -2,7 +2,7 @@
 
 use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
 
-use crate::shared::{EditFrame, IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
+use crate::shared::{EditFrame, GGML_DEFAULT_EXCLUDES, IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate", summary = "P-H3-Image, 8 steps without CFG at 4 MP: text to image, or an edit of the pictures the prompt mentions.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
@@ -179,7 +179,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "fp8",
         lane: "fp8",
-        module: "p_h3_image.lanes",
         export: "FP8",
         fingerprint: "sha256:8d46baf07bbbaa9cd14d65bc4f16a051e0fb47bfa9384b04fcbfea1bf84999d1",
         calibrate: None,
@@ -195,7 +194,7 @@ const RECIPES: &[RecipeSpec] = &[
             encoding: "fp8.rowwise",
             components: &["prompt_upsampler", "text_encoder", "transformer"],
             include: &["transformer.transformer_blocks.*.attn.to_[qkv].weight", "transformer.transformer_blocks.*.attn.to_out.0.weight", "transformer.transformer_blocks.*.ff.net.0.proj.weight", "transformer.transformer_blocks.*.ff.net.2.weight", "transformer.token_refiner.refiner_blocks.*.attn.to_[qkv].weight", "transformer.token_refiner.refiner_blocks.*.attn.to_out.0.weight", "transformer.token_refiner.refiner_blocks.*.ff.net.0.proj.weight", "transformer.token_refiner.refiner_blocks.*.ff.net.2.weight", "transformer.context_embedder.weight", "text_encoder.model.language_model.layers.*.self_attn.[qkvo]_proj.weight", "text_encoder.model.language_model.layers.*.mlp.*_proj.weight", "prompt_upsampler.model.language_model.layers.*.mlp.*_proj.weight", "prompt_upsampler.model.language_model.layers.*.linear_attn.in_proj_qkv.weight", "prompt_upsampler.model.language_model.layers.*.linear_attn.in_proj_z.weight", "prompt_upsampler.model.language_model.layers.*.linear_attn.out_proj.weight", "prompt_upsampler.model.language_model.layers.*.self_attn.[qkvo]_proj.weight", "prompt_upsampler.lm_head.weight"],
-            exclude: &["*visual.*", "*vision_tower.*", "*vision_model.*", "*multi_modal_projector.*", "*mm_projector.*", "*embed_vision.*", "*embed_audio.*", "*mlp.gate.weight", "*shared_expert_gate.weight", "*block_sparse_moe.gate.weight"],
+            exclude: GGML_DEFAULT_EXCLUDES,
             encodings: &[
                 ("text_encoder.*", "ggml.q8_0"),
                 ("prompt_upsampler.*", "ggml.q8_0"),
@@ -207,7 +206,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "int8",
         lane: "int8",
-        module: "p_h3_image.lanes",
         export: "INT8",
         fingerprint: "sha256:bfc877e45a72f4b9943e0fe8936393e5feefc1c96e1ed7940a236315e99b5302",
         calibrate: None,
@@ -223,7 +221,7 @@ const RECIPES: &[RecipeSpec] = &[
             encoding: "int8.convrot",
             components: &["prompt_upsampler", "text_encoder", "transformer"],
             include: &["transformer.transformer_blocks.*.attn.to_[qkv].weight", "transformer.transformer_blocks.*.attn.to_out.0.weight", "transformer.transformer_blocks.*.ff.net.0.proj.weight", "transformer.transformer_blocks.*.ff.net.2.weight", "transformer.token_refiner.refiner_blocks.*.attn.to_[qkv].weight", "transformer.token_refiner.refiner_blocks.*.attn.to_out.0.weight", "transformer.token_refiner.refiner_blocks.*.ff.net.0.proj.weight", "transformer.token_refiner.refiner_blocks.*.ff.net.2.weight", "transformer.context_embedder.weight", "text_encoder.model.language_model.layers.*.self_attn.[qkvo]_proj.weight", "text_encoder.model.language_model.layers.*.mlp.*_proj.weight", "prompt_upsampler.model.language_model.layers.*.mlp.*_proj.weight", "prompt_upsampler.model.language_model.layers.*.linear_attn.in_proj_qkv.weight", "prompt_upsampler.model.language_model.layers.*.linear_attn.in_proj_z.weight", "prompt_upsampler.model.language_model.layers.*.linear_attn.out_proj.weight", "prompt_upsampler.model.language_model.layers.*.self_attn.[qkvo]_proj.weight", "prompt_upsampler.lm_head.weight"],
-            exclude: &["*visual.*", "*vision_tower.*", "*vision_model.*", "*multi_modal_projector.*", "*mm_projector.*", "*embed_vision.*", "*embed_audio.*", "*mlp.gate.weight", "*shared_expert_gate.weight", "*block_sparse_moe.gate.weight"],
+            exclude: GGML_DEFAULT_EXCLUDES,
             encodings: &[
                 ("text_encoder.*", "ggml.q8_0"),
                 ("prompt_upsampler.*", "ggml.q8_0"),
@@ -235,7 +233,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "nvfp4",
         lane: "nvfp4",
-        module: "p_h3_image.lanes",
         export: "NVFP4",
         fingerprint: "sha256:1a26132d2b27648d057c57d6e9eef99d9ec91fac818ed733bedc7cb064f5fb95",
         calibrate: None,
@@ -251,7 +248,7 @@ const RECIPES: &[RecipeSpec] = &[
             encoding: "int8.convrot",
             components: &["prompt_upsampler", "text_encoder", "transformer"],
             include: &["transformer.transformer_blocks.*.attn.to_[qkv].weight", "transformer.transformer_blocks.*.attn.to_out.0.weight", "transformer.transformer_blocks.*.ff.net.0.proj.weight", "transformer.transformer_blocks.*.ff.net.2.weight", "transformer.token_refiner.refiner_blocks.*.attn.to_[qkv].weight", "transformer.token_refiner.refiner_blocks.*.attn.to_out.0.weight", "transformer.token_refiner.refiner_blocks.*.ff.net.0.proj.weight", "transformer.token_refiner.refiner_blocks.*.ff.net.2.weight", "transformer.context_embedder.weight", "text_encoder.model.language_model.layers.*.self_attn.[qkvo]_proj.weight", "text_encoder.model.language_model.layers.*.mlp.*_proj.weight", "prompt_upsampler.model.language_model.layers.*.mlp.*_proj.weight", "prompt_upsampler.model.language_model.layers.*.linear_attn.in_proj_qkv.weight", "prompt_upsampler.model.language_model.layers.*.linear_attn.in_proj_z.weight", "prompt_upsampler.model.language_model.layers.*.linear_attn.out_proj.weight", "prompt_upsampler.model.language_model.layers.*.self_attn.[qkvo]_proj.weight", "prompt_upsampler.lm_head.weight"],
-            exclude: &["*visual.*", "*vision_tower.*", "*vision_model.*", "*multi_modal_projector.*", "*mm_projector.*", "*embed_vision.*", "*embed_audio.*", "*mlp.gate.weight", "*shared_expert_gate.weight", "*block_sparse_moe.gate.weight"],
+            exclude: GGML_DEFAULT_EXCLUDES,
             encodings: &[
                 ("text_encoder.*", "ggml.q8_0"),
                 ("prompt_upsampler.*", "ggml.q8_0"),

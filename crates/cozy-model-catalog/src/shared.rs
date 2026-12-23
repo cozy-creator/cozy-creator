@@ -48,3 +48,71 @@ pub const TEXT_RESULT_JSON: &str = r#"{"fields":[{"name":"text","type":"str"}]}"
 
 /// Standard image `result` schema with `image`, `width`, `height`, `seed`, `prompt`.
 pub const IMAGE_RESULT_JSON: &str = r#"{"fields":[{"asset_bound":{"max_bytes":1099511627776,"max_decoded_bytes":268435456,"media_types":["image/png","image/webp"]},"name":"image","type":{"asset":"image"}},{"name":"width","type":"int"},{"name":"height","type":"int"},{"name":"seed","type":"int"},{"name":"prompt","type":"str"}]}"#;
+
+/// Standard GGML quantization exclusion globs shared across catalog recipes (mirrors
+/// `tensorfs_tools::quantize::GGML_DEFAULT_EXCLUDES`).
+pub const GGML_DEFAULT_EXCLUDES: &[&str] = &[
+    "*visual.*",
+    "*vision_tower.*",
+    "*vision_model.*",
+    "*multi_modal_projector.*",
+    "*mm_projector.*",
+    "*embed_vision.*",
+    "*embed_audio.*",
+    "*mlp.gate.weight",
+    "*shared_expert_gate.weight",
+    "*block_sparse_moe.gate.weight",
+];
+
+/// Extended GGML quantization exclusion globs for hybrid linear-attention / SSM models
+/// (`GGML_DEFAULT_EXCLUDES` plus `linear_attn.out_proj` and `ssm_out`).
+pub const GGML_SSM_DEFAULT_EXCLUDES: &[&str] = &[
+    "*visual.*",
+    "*vision_tower.*",
+    "*vision_model.*",
+    "*multi_modal_projector.*",
+    "*mm_projector.*",
+    "*embed_vision.*",
+    "*embed_audio.*",
+    "*mlp.gate.weight",
+    "*shared_expert_gate.weight",
+    "*block_sparse_moe.gate.weight",
+    "*linear_attn.out_proj.weight",
+    "*ssm_out.weight",
+];
+
+/// Canonical bidirectional mapping of the 5 historical family-slug spelling pairs between
+/// `cozy-model-catalog` runtime family slugs (`ModelSpec::family`) and `tensorfs-tools`
+/// Hub/checkpoint family names (`families/*.json`).
+pub const FAMILY_SLUG_ALIASES: &[(&str, &str)] = &[
+    ("flux2", "flux-2"),
+    ("flux3-klein", "flux-3-klein"),
+    ("krea2", "krea-2"),
+    ("ltx25", "ltx-2-5"),
+    ("moss-image", "moss"),
+];
+
+/// Map a catalog or runtime family slug to its canonical TensorFS / Hub family slug.
+pub fn canonical_tensorfs_family(slug: &str) -> &str {
+    for &(catalog, tensorfs) in FAMILY_SLUG_ALIASES {
+        if slug == catalog {
+            return tensorfs;
+        }
+    }
+    slug
+}
+
+/// Map a TensorFS / Hub family slug to its canonical `cozy-model-catalog` runtime family slug.
+pub fn canonical_catalog_family(slug: &str) -> &str {
+    for &(catalog, tensorfs) in FAMILY_SLUG_ALIASES {
+        if slug == tensorfs {
+            return catalog;
+        }
+    }
+    slug
+}
+
+/// Whether two family slugs refer to the same canonical model family across catalog and TensorFS.
+pub fn same_family_slug(a: &str, b: &str) -> bool {
+    canonical_tensorfs_family(a).eq_ignore_ascii_case(canonical_tensorfs_family(b))
+}

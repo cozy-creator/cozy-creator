@@ -3,7 +3,7 @@
 use cozy_plugin_spec::{AspectRatio, EntrypointSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptDialectSpec, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
 use serde_json::Value;
 
-use crate::shared::{MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
+use crate::shared::{GGML_DEFAULT_EXCLUDES, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate", summary = "LTX-2.5 Distilled, in two stages: a scene and its synchronized sound, then x2 spatial refinement. A pickup instead continues its take on one canvas: the take's last 25 frames and their sound held, what follows made.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
@@ -237,7 +237,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "enhancer_q8_0",
         lane: "q8_0",
-        module: "ltx_2_5.quantize",
         export: "ENHANCER_Q8_0",
         fingerprint: "sha256:35fb0517e3db7fa38de1e38ddfb303e2138e3763902e0b2edd40b32d0eb01893",
         calibrate: None,
@@ -250,7 +249,7 @@ const RECIPES: &[RecipeSpec] = &[
             encoding: "ggml.q8_0",
             components: &["model"],
             include: &["model.model.language_model.layers.*.self_attn.[qkvo]_proj.weight", "model.model.language_model.layers.*.mlp.*_proj.weight"],
-            exclude: &["*visual.*", "*vision_tower.*", "*vision_model.*", "*multi_modal_projector.*", "*mm_projector.*", "*embed_vision.*", "*embed_audio.*", "*mlp.gate.weight", "*shared_expert_gate.weight", "*block_sparse_moe.gate.weight"],
+            exclude: GGML_DEFAULT_EXCLUDES,
             encodings: &[],
             output_precision: Some("preserve"),
             hook: None,
@@ -259,7 +258,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "fp8",
         lane: "fp8",
-        module: "ltx_2_5.quantize",
         export: "FP8",
         fingerprint: "sha256:05dc1f5134875ecd9283906014d83eec5b26e823a2cb8979863990c2f06b43b6",
         calibrate: None,
@@ -279,7 +277,7 @@ const RECIPES: &[RecipeSpec] = &[
             encoding: "fp8.rowwise",
             components: &["transformer", "text_encoder", "connectors"],
             include: &["transformer.transformer_blocks.*.to_[qkv].weight", "transformer.transformer_blocks.*.to_out.0.weight", "transformer.transformer_blocks.*ff.net.0.proj.weight", "transformer.transformer_blocks.*ff.net.2.weight", "text_encoder.model.language_model.layers.*.self_attn.[qkvo]_proj.weight", "text_encoder.model.language_model.layers.*.mlp.*_proj.weight", "connectors.*_connector.transformer_blocks.*.to_[qkv].weight", "connectors.*_connector.transformer_blocks.*.to_out.0.weight", "connectors.*_connector.transformer_blocks.*.ff.net.*.weight"],
-            exclude: &["*visual.*", "*vision_tower.*", "*vision_model.*", "*multi_modal_projector.*", "*mm_projector.*", "*embed_vision.*", "*embed_audio.*", "*mlp.gate.weight", "*shared_expert_gate.weight", "*block_sparse_moe.gate.weight"],
+            exclude: GGML_DEFAULT_EXCLUDES,
             encodings: &[
                 ("text_encoder.*", "ggml.q8_0"),
             ],
@@ -290,7 +288,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "int8",
         lane: "int8",
-        module: "ltx_2_5.quantize",
         export: "INT8",
         fingerprint: "sha256:a4ee5db8f86ee308f3c663d88b52a7d033660293764b6e369a0ea877bb4d0b63",
         calibrate: None,
@@ -310,7 +307,7 @@ const RECIPES: &[RecipeSpec] = &[
             encoding: "int8.convrot",
             components: &["transformer", "text_encoder", "connectors"],
             include: &["transformer.transformer_blocks.*.to_[qkv].weight", "transformer.transformer_blocks.*.to_out.0.weight", "transformer.transformer_blocks.*ff.net.0.proj.weight", "transformer.transformer_blocks.*ff.net.2.weight", "text_encoder.model.language_model.layers.*.self_attn.[qkvo]_proj.weight", "text_encoder.model.language_model.layers.*.mlp.*_proj.weight", "connectors.*_connector.transformer_blocks.*.to_[qkv].weight", "connectors.*_connector.transformer_blocks.*.to_out.0.weight", "connectors.*_connector.transformer_blocks.*.ff.net.*.weight"],
-            exclude: &["*visual.*", "*vision_tower.*", "*vision_model.*", "*multi_modal_projector.*", "*mm_projector.*", "*embed_vision.*", "*embed_audio.*", "*mlp.gate.weight", "*shared_expert_gate.weight", "*block_sparse_moe.gate.weight"],
+            exclude: GGML_DEFAULT_EXCLUDES,
             encodings: &[
                 ("text_encoder.*", "ggml.q8_0"),
             ],

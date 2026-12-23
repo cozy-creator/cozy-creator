@@ -567,7 +567,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "fp8",
         lane: "fp8",
-        module: "sdxl",
         export: "FP8",
         fingerprint: "sha256:d865814f43384ea086cc53312903e1e0b22da670564a2e4cd77dce9968d0850d",
         calibrate: None,
@@ -589,7 +588,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "int8",
         lane: "int8",
-        module: "sdxl",
         export: "INT8",
         fingerprint: "sha256:4ae66a3913bde9a9af947185288d4b9afa8d71054c91ec3a56dca7c425872f16",
         calibrate: None,
@@ -611,7 +609,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "w4a8",
         lane: "w4a8",
-        module: "sdxl",
         export: "W4A8",
         fingerprint: "sha256:692f0b4746bc61b34ce88c67a80caf64c59a24d7be417d401e13785c351db199",
         calibrate: None,
