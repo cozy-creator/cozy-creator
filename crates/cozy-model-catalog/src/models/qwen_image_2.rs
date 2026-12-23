@@ -663,18 +663,12 @@ pub const SPEC: ModelSpec = ModelSpec {
             i2i_slots: &["expander_i2i"],
             mention_style: NativeMentionStyle::AngleImageTag,
             // Empty `system` instructs the LLM runtime to load each enhancer checkpoint's own
-            // embedded `system_prompt.txt` verbatim (cl-1432 / QP-4).
+            // embedded `system_prompt.txt` verbatim (cl-1432 / QP-4), passing the user's draft
+            // unmodified without Cozy-injected addenda (Owner decision, 2026-12-23).
             system_t2i: NativeSystemPrompt::Static(""),
             system_i2i: NativeSystemPrompt::Static(""),
-            // Cozy's single user-turn addition for RGBA transparency requests (Owner decision, 2026-11-19).
-            user_t2i: NativeUserFormat::Template {
-                template: "{draft}\n\nIf this request asks for a transparent background, or for the background to be removed with nothing put in its place, write rewritten_prompt in Qwen-Image-2.1's transparency template: \"This is an RGBA image with transparency. <description>. The image has alpha channel and the background is transparent.\", and describe no backdrop, white background or checkerboard.",
-                default_aspect_ratio: None,
-            },
-            user_i2i: NativeUserFormat::Template {
-                template: "{draft}\n\nIf this request asks for a transparent background, or for the background to be removed with nothing put in its place, write rewritten_prompt in Qwen-Image-2.1's transparency template: \"This is an RGBA image with transparency. <description>. The image has alpha channel and the background is transparent.\", and describe no backdrop, white background or checkerboard.",
-                default_aspect_ratio: None,
-            },
+            user_t2i: NativeUserFormat::PlainDraft,
+            user_i2i: NativeUserFormat::PlainDraft,
             // Live RTX 4090 qualification (`kyouko`, 2026-12-23): `thinking: Some(true), temperature: 1.0`
             // looped in reasoning for 93.3s and exhausted `max_tokens` with empty output; disabling
             // thinking at `temperature: 0.4` with `max_tokens: 2048` + `max_edge: 1024` yields valid
