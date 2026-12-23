@@ -1268,10 +1268,27 @@ pub fn compile_plan_ladder_prepared(
     hw_budget: &HardwareBudget,
     query: impl FnMut(&OpNode, &KernelChoice) -> Result<u64, PlanError>,
 ) -> Result<PlanLadder, PlanError> {
+    compile_plan_ladder_prepared_with_policy(
+        graph,
+        target,
+        hw_budget,
+        PlanSearchPolicy::default(),
+        query,
+    )
+}
+
+/// [`compile_plan_ladder_prepared`] with an explicit [`PlanSearchPolicy`].
+pub fn compile_plan_ladder_prepared_with_policy(
+    graph: &OpGraph,
+    target: ExecTarget,
+    hw_budget: &HardwareBudget,
+    policy: PlanSearchPolicy,
+    query: impl FnMut(&OpNode, &KernelChoice) -> Result<u64, PlanError>,
+) -> Result<PlanLadder, PlanError> {
     let mut choices = select_kernels_for_graph(graph, target)?;
     resolve_workspaces(graph, &mut choices, query)?;
     let arena = allocate_arena(graph, &choices)?;
-    plan_residency_ladder(graph, &arena, hw_budget)
+    plan_residency_ladder_with_policy(graph, &arena, hw_budget, policy)
 }
 
 /// Policy controls bounding the residency ladder search space (`#5259` MF6c).

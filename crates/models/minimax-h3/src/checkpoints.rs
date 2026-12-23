@@ -23,7 +23,9 @@ use tensorfs::format::config_json;
 use tensorfs::store::Checkpoint;
 
 use crate::pdd::{AdalnPrunedHostTables, AdalnTableLayout};
-use crate::plates::{H3AdapterKind, H3AdapterStack, load_h3_adapter_safetensors, parse_h3_adapter_key};
+use crate::plates::{
+    H3AdapterKind, H3AdapterStack, load_h3_adapter_from_checkpoint, parse_h3_adapter_key,
+};
 use crate::{MinimaxH3Config, MinimaxH3Variant};
 
 /// Canonical MiniMax-H3 AdaLN projection tensor patterns skipped when a precomputed side-file
@@ -262,9 +264,63 @@ pub fn extract_pdd8_component_safetensors(
     let layout = parse_pdd8_adaln_layout(checkpoint, comp_name)?;
 
     let mut header = BTreeMap::<String, Value>::new();
-    let mut payload = Vec::new();
+    let mut direct_locs: Vec<(&tensorfs::format::Location, usize)> = Vec::new();
+    let mut all_direct = true;
     let mut cursor = 0usize;
 
+    for tensor in &comp.tensors {
+        if !is_pdd8_overlay_tensor_key(&tensor.key) {
+            continue;
+        }
+        match &tensor.body {
+            tensorfs::format::Body::Data(at) => {
+                let len = usize::try_from(at.length).map_err(|_| {
+                    Error::Weights("PDD-8 Turbo safetensors tensor length overflow".into())
+                })?;
+                let start = cursor;
+                cursor = cursor.checked_add(len).ok_or_else(|| {
+                    Error::Weights("PDD-8 Turbo safetensors payload overflow".into())
+                })?;
+                header.insert(
+                    strip_pdd8_trunk_prefix(&tensor.key).to_owned(),
+                    json!({
+                        "dtype": tensor.dtype.name(),
+                        "shape": tensor.shape,
+                        "data_offsets": [start, cursor],
+                    }),
+                );
+                direct_locs.push((at, len));
+            }
+            tensorfs::format::Body::Encoded { .. } => {
+                all_direct = false;
+                break;
+            }
+        }
+    }
+
+    if all_direct && !header.is_empty() {
+        let header_bytes = serde_json::to_vec(&header)?;
+        let payload_start = 8 + header_bytes.len();
+        let mut out = vec![0u8; payload_start + cursor];
+        out[..8].copy_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        out[8..payload_start].copy_from_slice(&header_bytes);
+        let mut targets: Vec<(&tensorfs::format::Location, &mut [u8])> =
+            Vec::with_capacity(direct_locs.len());
+        let mut rem = &mut out[payload_start..];
+        for (at, len) in direct_locs {
+            let (head, tail) = rem.split_at_mut(len);
+            targets.push((at, head));
+            rem = tail;
+        }
+        checkpoint
+            .read_targets_host(&mut targets)
+            .map_err(|e| Error::Weights(format!("batched read {comp_name}: {e}")))?;
+        return Ok((out, layout));
+    }
+
+    header.clear();
+    let mut payload = Vec::new();
+    cursor = 0usize;
     for tensor in &comp.tensors {
         if !is_pdd8_overlay_tensor_key(&tensor.key) {
             continue;
@@ -473,8 +529,7 @@ pub fn load_regenerate_2k_overlay_from_checkpoint(
     let layout = parse_pdd8_adaln_layout(checkpoint, comp_name)?
         .unwrap_or_else(|| fallback_layout.clone());
 
-    let mut lora_hdr = BTreeMap::<String, Value>::new();
-    let mut lora_data = Vec::new();
+    let mut has_lora_tensors = false;
     let mut tbl_hdr = BTreeMap::<String, Value>::new();
     let mut tbl_data = Vec::new();
 
@@ -483,10 +538,10 @@ pub fn load_regenerate_2k_overlay_from_checkpoint(
             .key
             .strip_prefix("fl2va_regenerate.")
             .unwrap_or(&tensor.key);
-        let raw = checkpoint
-            .read(comp_name, &tensor.key)
-            .map_err(|e| Error::Weights(format!("read {comp_name}.{}: {e}", tensor.key)))?;
         if stripped == "norm_out.table" || stripped.ends_with(".adaln_proj.table") {
+            let raw = checkpoint
+                .read(comp_name, &tensor.key)
+                .map_err(|e| Error::Weights(format!("read {comp_name}.{}: {e}", tensor.key)))?;
             let start = tbl_data.len();
             tbl_data.extend_from_slice(&raw);
             let end = tbl_data.len();
@@ -499,17 +554,7 @@ pub fn load_regenerate_2k_overlay_from_checkpoint(
                 }),
             );
         } else if parse_h3_adapter_key(stripped).is_some() {
-            let start = lora_data.len();
-            lora_data.extend_from_slice(&raw);
-            let end = lora_data.len();
-            lora_hdr.insert(
-                stripped.to_owned(),
-                json!({
-                    "dtype": tensor.dtype.name(),
-                    "shape": tensor.shape,
-                    "data_offsets": [start, end],
-                }),
-            );
+            has_lora_tensors = true;
         }
     }
 
@@ -522,18 +567,21 @@ pub fn load_regenerate_2k_overlay_from_checkpoint(
         Ok(out)
     };
 
-    let lora_set = if !lora_hdr.is_empty() {
-        let lora_st = build_st(&lora_hdr, &lora_data)?;
-        let loaded = load_h3_adapter_safetensors(
+    // Stream-decode directly from the TensorFS checkpoint without building a 5.8 GiB intermediate
+    // safetensors copy or cloning the 11.6 GiB F32 LoraAdapter (cuts peak RAM from ~37 GiB -> 11.6 GiB/rank).
+    let lora_set = if has_lora_tensors {
+        let loaded = load_h3_adapter_from_checkpoint(
             comp_name,
             H3AdapterKind::Regenerate2k,
-            &lora_st,
+            checkpoint,
+            comp_name,
             1.0,
+            None,
         )
         .map_err(|e| Error::Config(format!("invalid Regenerate-2K LoRA: {e}")))?;
         let mut stack = H3AdapterStack::new();
         stack.push(loaded);
-        Some(Arc::new(stack.to_lora_set()))
+        Some(Arc::new(stack.into_lora_set()))
     } else {
         None
     };

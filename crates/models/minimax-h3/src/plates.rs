@@ -1662,6 +1662,17 @@ impl H3AdapterStack {
         set
     }
 
+    /// Consume the stack and move its underlying [`LoraAdapter`]s into a [`LoraSet`] without
+    /// cloning multi-GiB F32 adapter tensors (critical for 5.8 GiB rank-576 Regenerate-2K LoRAs
+    /// on multi-GPU hosts).
+    pub fn into_lora_set(self) -> LoraSet {
+        let mut set = LoraSet::empty();
+        for entry in self.entries {
+            set.push(entry.adapter);
+        }
+        set
+    }
+
     /// Sum all active AdaLN curve deltas targeting `(block_index, timestep, token_tag)`.
     /// Returns `Ok(None)` when no adapter in the stack carries an AdaLN curve for `block_index`.
     pub fn adaln_curve_delta(
@@ -1907,7 +1918,105 @@ pub fn load_h3_adapter_safetensors_prefixed(
         )));
     }
     let parsed = ParsedSafetensors::parse(&name, bytes)?;
+    let keys: Vec<String> = parsed.entries.keys().cloned().collect();
+    load_h3_adapter_from_source(
+        name,
+        kind,
+        strength,
+        component_prefix,
+        &keys,
+        &|key| parsed.read_f32(key).map(|(s, v)| (s.to_vec(), v)),
+        &|key| parsed.read_i32(key).map(|(s, v)| (s.to_vec(), v)),
+    )
+}
 
+/// Stream-decode an H3 adapter directly from a TensorFS `Checkpoint` component without copying
+/// the entire multi-GiB component into an intermediate safetensors buffer (saves ~14 GiB peak RAM
+/// per rank on 5.8 GiB rank-576 Regenerate-2K overlays).
+pub fn load_h3_adapter_from_checkpoint(
+    name: impl Into<String>,
+    kind: H3AdapterKind,
+    checkpoint: &tensorfs::store::Checkpoint,
+    comp_name: &str,
+    strength: f32,
+    component_prefix: Option<&str>,
+) -> Result<H3LoadedAdapter> {
+    let name = name.into();
+    if !strength.is_finite() {
+        return Err(MinimaxH3Error::Config(format!(
+            "H3 adapter {name:?} strength {strength} must be finite"
+        )));
+    }
+    let comp = checkpoint
+        .component(comp_name)
+        .map_err(|e| MinimaxH3Error::Config(format!("missing `{comp_name}` component: {e}")))?;
+    let mut keys = Vec::with_capacity(comp.tensors.len());
+    let mut meta: BTreeMap<&str, (&str, Vec<usize>)> = BTreeMap::new();
+    for t in &comp.tensors {
+        let shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
+        keys.push(t.key.clone());
+        meta.insert(t.key.as_str(), (t.dtype.name(), shape));
+    }
+    let read_f32 = |key: &str| -> Result<(Vec<usize>, Vec<f32>)> {
+        let (dtype, shape) = meta
+            .get(key)
+            .ok_or_else(|| MinimaxH3Error::Config(format!("missing tensor {comp_name}.{key}")))?;
+        let raw = checkpoint
+            .read(comp_name, key)
+            .map_err(|e| MinimaxH3Error::Config(format!("read {comp_name}.{key}: {e}")))?;
+        let vals = strassen_components::fixture::convert_bytes_to_f32(dtype, &raw)
+            .map_err(|e| MinimaxH3Error::Config(format!("decode {comp_name}.{key}: {e}")))?;
+        Ok((shape.clone(), vals))
+    };
+    let read_i32 = |key: &str| -> Result<(Vec<usize>, Vec<i32>)> {
+        let (dtype, shape) = meta
+            .get(key)
+            .ok_or_else(|| MinimaxH3Error::Config(format!("missing tensor {comp_name}.{key}")))?;
+        let raw = checkpoint
+            .read(comp_name, key)
+            .map_err(|e| MinimaxH3Error::Config(format!("read {comp_name}.{key}: {e}")))?;
+        let vals: Vec<i32> = match *dtype {
+            "I32" => raw
+                .chunks_exact(4)
+                .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect(),
+            "I64" => raw
+                .chunks_exact(8)
+                .map(|c| {
+                    let v = i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+                    i32::try_from(v).map_err(|_| {
+                        MinimaxH3Error::Config(format!("{comp_name}.{key}: i64 {v} overflows i32"))
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?,
+            other => {
+                return Err(MinimaxH3Error::Config(format!(
+                    "{comp_name}.{key}: expected I32/I64 lokr_rows, got {other}"
+                )));
+            }
+        };
+        Ok((shape.clone(), vals))
+    };
+    load_h3_adapter_from_source(
+        name,
+        kind,
+        strength,
+        component_prefix,
+        &keys,
+        &read_f32,
+        &read_i32,
+    )
+}
+
+fn load_h3_adapter_from_source(
+    name: String,
+    kind: H3AdapterKind,
+    strength: f32,
+    component_prefix: Option<&str>,
+    keys: &[String],
+    read_f32: &(dyn Fn(&str) -> Result<(Vec<usize>, Vec<f32>)> + Sync),
+    read_i32: &(dyn Fn(&str) -> Result<(Vec<usize>, Vec<i32>)> + Sync),
+) -> Result<H3LoadedAdapter> {
     struct PartialEntry {
         mapping: H3ModuleMapping,
         format: LoraFormat,
@@ -1933,7 +2042,19 @@ pub fn load_h3_adapter_safetensors_prefixed(
         _ => LoraFormat::StandardLora,
     };
 
-    for key in parsed.entries.keys() {
+    enum DecodeJob<'a> {
+        SharedCurveTable(&'a str),
+        LokrRows { key: &'a str, raw_module: String },
+        FloatRole { key: &'a str, raw_module: String, role: H3AdapterRole },
+    }
+    enum DecodedPayload {
+        SharedCurveTable(Vec<usize>, Vec<f32>),
+        LokrRows { raw_module: String, rows: Vec<usize> },
+        FloatRole { raw_module: String, role: H3AdapterRole, shape: Vec<usize>, vals: Vec<f32> },
+    }
+    let mut jobs: Vec<DecodeJob<'_>> = Vec::new();
+
+    for key in keys {
         let effective_key = match component_prefix {
             Some(prefix) if !prefix.is_empty() => {
                 if let Some(stripped) = key.strip_prefix(prefix) {
@@ -1949,13 +2070,7 @@ pub fn load_h3_adapter_safetensors_prefixed(
         if effective_key == "adaln_t_table"
             || effective_key.ends_with(".adaln_t_table")
         {
-            let (shape, vals) = parsed.read_f32(key)?;
-            if vals.iter().any(|v| !v.is_finite()) {
-                return Err(MinimaxH3Error::Config(format!(
-                    "H3 adapter {name:?} key {key:?}: contains non-finite value"
-                )));
-            }
-            shared_curve_table = Some((shape.to_vec(), vals));
+            jobs.push(DecodeJob::SharedCurveTable(key.as_str()));
             continue;
         }
 
@@ -2007,8 +2122,31 @@ pub fn load_h3_adapter_safetensors_prefixed(
         }
 
         match info.role {
-            H3AdapterRole::LokrRows => {
-                let (shape, rows) = parsed.read_i32(key)?;
+            H3AdapterRole::LokrRows => jobs.push(DecodeJob::LokrRows {
+                key: key.as_str(),
+                raw_module: info.raw_module,
+            }),
+            role => jobs.push(DecodeJob::FloatRole {
+                key: key.as_str(),
+                raw_module: info.raw_module,
+                role,
+            }),
+        }
+    }
+
+    let decode_one = |job: &DecodeJob<'_>| -> Result<DecodedPayload> {
+        match job {
+            DecodeJob::SharedCurveTable(key) => {
+                let (shape, vals) = read_f32(key)?;
+                if vals.iter().any(|v| !v.is_finite()) {
+                    return Err(MinimaxH3Error::Config(format!(
+                        "H3 adapter {name:?} key {key:?}: contains non-finite value"
+                    )));
+                }
+                Ok(DecodedPayload::SharedCurveTable(shape, vals))
+            }
+            DecodeJob::LokrRows { key, raw_module } => {
+                let (shape, rows) = read_i32(key)?;
                 if shape.len() != 1 {
                     return Err(MinimaxH3Error::Config(format!(
                         "H3 adapter {name:?} key {key:?}: lokr_rows must be 1D, got {shape:?}"
@@ -2024,37 +2162,87 @@ pub fn load_h3_adapter_safetensors_prefixed(
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
-                entry.lokr_rows = Some(converted);
+                Ok(DecodedPayload::LokrRows {
+                    raw_module: raw_module.clone(),
+                    rows: converted,
+                })
             }
-            role => {
-                let (shape, vals) = parsed.read_f32(key)?;
+            DecodeJob::FloatRole {
+                key,
+                raw_module,
+                role,
+            } => {
+                let (shape, vals) = read_f32(key)?;
                 if vals.iter().any(|v| !v.is_finite()) {
                     return Err(MinimaxH3Error::Config(format!(
                         "H3 adapter {name:?} key {key:?}: contains non-finite value"
                     )));
                 }
+                if *role == H3AdapterRole::Alpha && vals.len() != 1 {
+                    return Err(MinimaxH3Error::Config(format!(
+                        "H3 adapter {name:?} key {key:?}: expected scalar alpha, got {} elems",
+                        vals.len()
+                    )));
+                }
+                Ok(DecodedPayload::FloatRole {
+                    raw_module: raw_module.clone(),
+                    role: *role,
+                    shape,
+                    vals,
+                })
+            }
+        }
+    };
+
+    // Decode BF16/F16/F32 safetensors payloads in parallel across up to 8 threads for multi-GiB
+    // adapters (e.g. 1.37 GB PDD-8 Turbo LoRA -> 2.74 GB F32).
+    let decoded: Vec<DecodedPayload> = if jobs.len() >= 16 {
+        let workers = jobs.len().min(8);
+        let chunk_len = jobs.len().div_ceil(workers);
+        std::thread::scope(|scope| -> Result<Vec<DecodedPayload>> {
+            let handles: Vec<_> = jobs
+                .chunks(chunk_len)
+                .map(|sub| scope.spawn(move || sub.iter().map(decode_one).collect::<Result<Vec<_>>>()))
+                .collect();
+            let mut out = Vec::with_capacity(jobs.len());
+            for h in handles {
+                out.extend(h.join().map_err(|_| {
+                    MinimaxH3Error::Config(format!("H3 adapter {name:?}: parallel decode panicked"))
+                })??);
+            }
+            Ok(out)
+        })?
+    } else {
+        jobs.iter().map(decode_one).collect::<Result<Vec<_>>>()?
+    };
+
+    for payload in decoded {
+        match payload {
+            DecodedPayload::SharedCurveTable(shape, vals) => {
+                shared_curve_table = Some((shape, vals));
+            }
+            DecodedPayload::LokrRows { raw_module, rows } => {
+                partials.get_mut(&raw_module).expect("partial present").lokr_rows = Some(rows);
+            }
+            DecodedPayload::FloatRole {
+                raw_module,
+                role,
+                shape,
+                vals,
+            } => {
+                let entry = partials.get_mut(&raw_module).expect("partial present");
                 match role {
-                    H3AdapterRole::LoraDown => entry.down = Some((shape.to_vec(), vals)),
-                    H3AdapterRole::LoraUp => entry.up = Some((shape.to_vec(), vals)),
-                    H3AdapterRole::Alpha => {
-                        if vals.len() != 1 {
-                            return Err(MinimaxH3Error::Config(format!(
-                                "H3 adapter {name:?} key {key:?}: expected scalar alpha, got {} elems",
-                                vals.len()
-                            )));
-                        }
-                        entry.alpha = Some(vals[0]);
-                    }
-                    H3AdapterRole::DoraMagnitude => entry.dora = Some((shape.to_vec(), vals)),
-                    H3AdapterRole::LokrW1 => entry.lokr_w1 = Some((shape.to_vec(), vals)),
-                    H3AdapterRole::LokrW2 => entry.lokr_w2 = Some((shape.to_vec(), vals)),
-                    H3AdapterRole::LokrW1A => entry.lokr_w1_a = Some((shape.to_vec(), vals)),
-                    H3AdapterRole::LokrW1B => entry.lokr_w1_b = Some((shape.to_vec(), vals)),
-                    H3AdapterRole::LokrW2A => entry.lokr_w2_a = Some((shape.to_vec(), vals)),
-                    H3AdapterRole::LokrW2B => entry.lokr_w2_b = Some((shape.to_vec(), vals)),
-                    H3AdapterRole::AdalnCurveTable => {
-                        entry.curve_table = Some((shape.to_vec(), vals))
-                    }
+                    H3AdapterRole::LoraDown => entry.down = Some((shape, vals)),
+                    H3AdapterRole::LoraUp => entry.up = Some((shape, vals)),
+                    H3AdapterRole::Alpha => entry.alpha = Some(vals[0]),
+                    H3AdapterRole::DoraMagnitude => entry.dora = Some((shape, vals)),
+                    H3AdapterRole::LokrW1 => entry.lokr_w1 = Some((shape, vals)),
+                    H3AdapterRole::LokrW2 => entry.lokr_w2 = Some((shape, vals)),
+                    H3AdapterRole::LokrW1A => entry.lokr_w1_a = Some((shape, vals)),
+                    H3AdapterRole::LokrW1B => entry.lokr_w1_b = Some((shape, vals)),
+                    H3AdapterRole::LokrW2A => entry.lokr_w2_a = Some((shape, vals)),
+                    H3AdapterRole::LokrW2B => entry.lokr_w2_b = Some((shape, vals)),
+                    H3AdapterRole::AdalnCurveTable => entry.curve_table = Some((shape, vals)),
                     H3AdapterRole::LokrRows => unreachable!(),
                 }
             }

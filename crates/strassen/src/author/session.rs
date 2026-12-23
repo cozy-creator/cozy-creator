@@ -20,7 +20,9 @@ use crate::author::llm::{
     CachedPrefixEntry, LlmPrefixCache, LlmPrefixQuery, LmBucketKey, RecordedLmGraph,
 };
 use crate::author::net::{AuthorError, AuthorResult};
-use crate::author::pipeline::{ComputeHost, ComputeOutcome, RequestSpec, compile_plan_for};
+use crate::author::pipeline::{
+    ComputeHost, ComputeOutcome, RequestSpec, compile_plan_for_with_policy,
+};
 use crate::author::weights::{AdapterOverlay, CheckpointWeightStore};
 use crate::exec::cuda_backend::{CudaExecBackend, LiveBackendConfig, LiveBackendStats};
 use crate::exec::executor::{ExecBackend, ExecError, ExecOutput, OomStepDownRunner, StepDownReceipt};
@@ -176,16 +178,23 @@ struct ExecutableKey {
     usable_vram_bucket: u64,
     vram_cap_bucket: Option<u64>,
     pcie_bandwidth_tier: u32,
+    streaming_threshold: Option<u64>,
     target: TargetInfo,
 }
 
 impl ExecutableKey {
-    fn new(fingerprint: GraphFingerprint, b: &HardwareBudget, target: TargetInfo) -> Self {
+    fn new(
+        fingerprint: GraphFingerprint,
+        b: &HardwareBudget,
+        streaming_threshold: Option<u64>,
+        target: TargetInfo,
+    ) -> Self {
         Self {
             fingerprint,
             usable_vram_bucket: bucket_vram_bytes(b.usable_vram_bytes),
             vram_cap_bucket: b.vram_cap_bytes.map(bucket_vram_bytes),
             pcie_bandwidth_tier: bucket_pcie_gbps(b.pcie_h2d_gbps),
+            streaming_threshold,
             target,
         }
     }
@@ -802,14 +811,50 @@ impl AuthorSession {
                 );
             }
             EncoderDrainAction::DrainAll { shortfall } => {
-                parent.drain_ephemeral();
-                let _ = engine.flush_pending_persistent_vram();
+                // First evict ONLY the shortfall of auxiliary (non-"model") pinned weights (e.g.
+                // 2.57 GiB VAE on 24 GiB RTX 4090) so warm pinned DiT blocks (~17.3 GiB) stay
+                // resident across warm prompts; fall back to full drain only if still short.
+                let mut satisfied_partially = false;
+                if parent.backend.resident_pinned_bytes() > 0 && shortfall > 0 {
+                    parent.drain_ephemeral_keep_pinned();
+                    let _ = engine.flush_pending_persistent_vram();
+                    let free_now = self.query_free_vram_bytes().unwrap_or(0);
+                    let needed_now = peak.saturating_sub(resident).saturating_sub(free_now);
+                    let evict_target = shortfall.max(needed_now);
+                    if evict_target < parent.backend.resident_pinned_bytes() {
+                        let partial_freed = parent.evict_pinned_to_free_bytes(evict_target);
+                        let _ = engine.flush_pending_persistent_vram();
+                        let post_partial_free = self.query_free_vram_bytes();
+                        if partial_freed > 0
+                            && !should_escalate_after_keep_pinned_drain(
+                                peak,
+                                resident,
+                                post_partial_free,
+                                true,
+                            )
+                        {
+                            satisfied_partially = true;
+                            tracing::info!(
+                                peak_mib = peak >> 20,
+                                shortfall_mib = shortfall >> 20,
+                                evicted_pinned_mib = partial_freed >> 20,
+                                retained_pinned_mib = parent.backend.resident_pinned_bytes() >> 20,
+                                "native encoder plan pressure satisfied via partial non-model pinned eviction"
+                            );
+                        }
+                    }
+                }
+                if !satisfied_partially {
+                    parent.drain_ephemeral();
+                    let _ = engine.flush_pending_persistent_vram();
+                }
                 tracing::debug!(
                     peak,
                     resident,
                     live,
                     grant,
                     shortfall,
+                    satisfied_partially,
                     "native encoder plan pressure (drain-all)"
                 );
             }
@@ -1525,6 +1570,12 @@ impl AuthorSession {
         self.backend.drain_ephemeral_keep_pinned();
     }
 
+    /// Evict just enough pinned weight slabs to free at least `target_bytes` (evicting auxiliary
+    /// non-`"model"` slots first so hot DiT blocks stay resident across warm prompts on 24 GiB GPUs).
+    pub fn evict_pinned_to_free_bytes(&mut self, target_bytes: u64) -> u64 {
+        self.backend.evict_pinned_to_free_bytes(target_bytes)
+    }
+
     /// Settle a healthy completed request while preserving pinned weights, the high-water CUDA
     /// arena, and captured CUDA Graphs whenever VRAM headroom allows (otherwise drains ephemeral
     /// buffers identically to [`Self::drain_ephemeral_keep_pinned`]).
@@ -1561,12 +1612,19 @@ impl AuthorSession {
         }
         self.sync_store_if_mutated();
         let target = self.target();
-        let key = ExecutableKey::new(graph.fingerprint, &self.spec.hw_budget, target);
+        let key = ExecutableKey::new(
+            graph.fingerprint,
+            &self.spec.hw_budget,
+            self.spec.streaming_block_threshold_bytes,
+            target,
+        );
         if let Some(hit) = self.plan_cache.get(&key) {
             self.plan_cache_hits = self.plan_cache_hits.saturating_add(1);
             Ok((hit, true, key))
         } else {
-            let ladder = compile_plan_for(graph, &self.backend, &self.spec.hw_budget)?;
+            let policy = self.spec.plan_search_policy_for(graph);
+            let ladder =
+                compile_plan_for_with_policy(graph, &self.backend, &self.spec.hw_budget, policy)?;
             let c = Arc::new(CompiledForward {
                 used_slots: graph_used_slots(graph),
                 graph: graph.clone(),
@@ -1902,7 +1960,7 @@ mod tests {
         use crate::exec::planner::CompiledPlan;
         let mut s = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 2));
         let fp = crate::exec::GraphFingerprint([7u64; 4]);
-        let key = ExecutableKey::new(fp, &s.spec.hw_budget, s.target());
+        let key = ExecutableKey::new(fp, &s.spec.hw_budget, None, s.target());
         let mk_tier = |peak_total_vram_bytes: u64, mode: ResidencyMode| CompiledPlan {
             graph_fingerprint: fp,
             target: ExecTarget::CpuRef,
@@ -2189,5 +2247,86 @@ mod tests {
         }
         assert_eq!(parent.stats().drain_count, 2);
         assert!(!parent.has_reclaimable_storage());
+    }
+
+    #[test]
+    fn maybe_yield_step_reclaims_pinned_weights_and_resumes_state() {
+        use crate::exec::WeightEncoding;
+        use crate::DType;
+        use crate::v1::yield_gate::{
+            CrossProcessRestoreOutcome, CrossProcessStopOutcome, CrossProcessYieldOutcome,
+            StepYieldGate,
+        };
+
+        let mut s = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 2));
+        let store = Arc::new(CheckpointWeightStore::new());
+        let w_vals = vec![2.0_f32; 1024];
+        let w_bytes: Vec<u8> = w_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        store
+            .insert_bytes("model", "bias", vec![1024], WeightEncoding::F32, w_bytes)
+            .unwrap();
+        s.rebind_weights(Arc::clone(&store));
+
+        let gate = StepYieldGate::new_arc();
+        let gate_bg = Arc::clone(&gate);
+        let coord = std::thread::spawn(move || {
+            let stop = gate_bg.request_cross_process_suspend(1, true);
+            assert_eq!(stop, CrossProcessStopOutcome::Stopped { step_idx: 0 });
+            let yielded = gate_bg.trigger_cross_process_lender_yield(1);
+            let freed = match yielded {
+                CrossProcessYieldOutcome::Yielded {
+                    step_idx: 0,
+                    freed_vram_bytes,
+                } => freed_vram_bytes,
+                other => panic!("expected Yielded at step 0, got {other:?}"),
+            };
+            assert!(
+                freed >= 4096,
+                "maybe_yield_step must evict pinned weights and report freed >= 4096, got {freed}"
+            );
+            assert_eq!(
+                gate_bg.trigger_cross_process_lender_restore(1),
+                CrossProcessRestoreOutcome::Restored
+            );
+            assert!(gate_bg.commit_cross_process_resume(1));
+        });
+
+        let out = {
+            let mut h = SessionRequestHost::new(&mut s).with_yield_gate(Arc::clone(&gate));
+            with_request(&mut h, |r| {
+                let x = ready(r.import(HostTensor::from_f32(&vec![1.0_f32; 1024], [1024]).unwrap()))
+                    .unwrap();
+                let mut slot = ready(r.state(x)).unwrap();
+                // Wait briefly until coordinator posts StopRequested so step 0 hits yield cleanly.
+                let t0 = std::time::Instant::now();
+                while !gate.is_yield_requested() && t0.elapsed() < std::time::Duration::from_secs(2)
+                {
+                    std::thread::yield_now();
+                }
+                assert!(gate.is_yield_requested(), "coordinator must post suspend request");
+                for step_idx in 0..2 {
+                    ready(r.advance(&mut slot, &(), |ops, t, ()| {
+                        let b = ops.weight_tensor("bias", &[1024], DType::F32)?;
+                        ops.add(t, b)
+                    }))
+                    .unwrap();
+                    let yielded = r.maybe_yield(step_idx, 2).unwrap();
+                    if step_idx == 0 {
+                        assert!(yielded, "step 0 must yield to cross-process preemption");
+                    } else {
+                        assert!(!yielded, "final step must not yield");
+                    }
+                }
+                let final_t = slot.finish();
+                ready(r.readback(&final_t)).unwrap().to_f32().unwrap()
+            })
+        };
+        coord.join().unwrap();
+        assert_eq!(out.len(), 1024);
+        assert!(
+            out.iter().all(|&v| (v - 5.0).abs() < 1e-5),
+            "resumed state must accumulate 1.0 + 2*2.0 = 5.0 across yield boundary, got {:?}",
+            &out[..4]
+        );
     }
 }

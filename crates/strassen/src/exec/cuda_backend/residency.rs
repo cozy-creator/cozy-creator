@@ -179,6 +179,28 @@ impl<V: PinnedAllocation> PinnedWeightCache<V> {
         let removed = self.retain(|key| required.contains(key));
         (removed, before - self.total_bytes)
     }
+
+    /// Evict just enough pinned slabs to free at least `target_bytes`, prioritizing auxiliary
+    /// non-`"model"` slots (e.g. VAE / audio VAE) before touching resident DiT `"model"` blocks.
+    pub(super) fn evict_to_free_bytes(&mut self, target_bytes: u64) -> (Vec<WeightKey>, u64) {
+        if target_bytes == 0 || self.entries.is_empty() {
+            return (Vec::new(), 0);
+        }
+        let before = self.total_bytes;
+        let mut all_removed = Vec::new();
+        // Pass 1: evict auxiliary non-"model" slots first (preserves hot DiT blocks on 24 GiB GPUs).
+        if self.entries.keys().any(|k| k.0 != "model") {
+            all_removed.extend(self.retain(|k| k.0 == "model"));
+        }
+        // Pass 2: if still short of `target_bytes`, evict tail slabs one slab at a time.
+        while before.saturating_sub(self.total_bytes) < target_bytes {
+            let Some(victim) = self.entries.keys().next_back().cloned() else {
+                break;
+            };
+            all_removed.extend(self.retain(|k| k != &victim));
+        }
+        (all_removed, before.saturating_sub(self.total_bytes))
+    }
 }
 
 #[cfg(any(feature = "cuda", test))]
@@ -455,5 +477,23 @@ mod tests {
         let mut plan = compile_plan_ladder(&g, ExecTarget::CpuRef, &HardwareBudget { usable_vram_bytes: 64 << 20, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 }).unwrap().plans.remove(0);
         plan.target = ExecTarget::Sm120;
         assert!(matches!(cpu_be.prepare(&g, &plan), Err(ExecError::CudaRequired { .. })));
+    }
+
+    #[test]
+    fn evict_to_free_bytes_prioritizes_non_model_slots_before_model_blocks() {
+        let mut cache: PinnedWeightCache<Vec<u8>> = PinnedWeightCache::new();
+        cache.insert(("model".to_owned(), "b0".to_owned()), vec![0u8; 4096], 4096);
+        cache.insert(("model".to_owned(), "b1".to_owned()), vec![0u8; 4096], 4096);
+        cache.insert(("vae".to_owned(), "dec".to_owned()), vec![0u8; 2048], 2048);
+        let (removed, freed) = cache.evict_to_free_bytes(2048);
+        assert_eq!(freed, 2048);
+        assert_eq!(removed, vec![("vae".to_owned(), "dec".to_owned())]);
+        assert!(cache.contains_key(&("model".to_owned(), "b0".to_owned())));
+        assert!(cache.contains_key(&("model".to_owned(), "b1".to_owned())));
+        // Exceeding non-model budget evicts tail model entry next.
+        let (removed2, freed2) = cache.evict_to_free_bytes(4096);
+        assert_eq!(freed2, 4096);
+        assert_eq!(removed2, vec![("model".to_owned(), "b1".to_owned())]);
+        assert!(cache.contains_key(&("model".to_owned(), "b0".to_owned())));
     }
 }

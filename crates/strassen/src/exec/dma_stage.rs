@@ -324,6 +324,38 @@ impl<B: DmaRingBackend> DmaRingCore<B> {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::FileExt;
+                const PARALLEL_READ_MIN_BYTES: usize = 8 * 1024 * 1024;
+                const PARALLEL_READ_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+                const MAX_READ_THREADS: usize = 8;
+                if buf.len() >= PARALLEL_READ_MIN_BYTES {
+                    let threads = (buf.len() / PARALLEL_READ_CHUNK_BYTES).clamp(2, MAX_READ_THREADS);
+                    let stride = buf.len().div_ceil(threads).next_multiple_of(4096);
+                    return std::thread::scope(|scope| {
+                        let mut handles = Vec::with_capacity(threads);
+                        let mut rem = buf;
+                        let mut cur_pos = pos;
+                        while !rem.is_empty() {
+                            let take = rem.len().min(stride);
+                            let (head, tail) = rem.split_at_mut(take);
+                            let slice_pos = cur_pos;
+                            handles.push(scope.spawn(move || {
+                                file.read_exact_at(head, slice_pos).map_err(|e| ExecError::Backend {
+                                    context: "dma_ring_read_exact_at".to_owned(),
+                                    detail: format!("read {} B at offset {slice_pos}: {e}", head.len()),
+                                })
+                            }));
+                            rem = tail;
+                            cur_pos = cur_pos.saturating_add(take as u64);
+                        }
+                        for h in handles {
+                            h.join().map_err(|_| ExecError::Backend {
+                                context: "dma_ring_read_exact_at".to_owned(),
+                                detail: "parallel pread worker panicked".to_owned(),
+                            })??;
+                        }
+                        Ok(())
+                    });
+                }
                 file.read_exact_at(buf, pos).map_err(|e| ExecError::Backend {
                     context: "dma_ring_read_exact_at".to_owned(),
                     detail: format!("read {} B at offset {pos}: {e}", buf.len()),
@@ -435,7 +467,28 @@ impl<B: DmaRingBackend> DmaRingCore<B> {
                     slot.as_mut().len(),
                     (tail.len() - off).min(slot.as_mut().len()),
                 );
-                slot.as_mut()[..n].copy_from_slice(&tail[off..off + n]);
+                let dst_slice = &mut slot.as_mut()[..n];
+                let src_slice = &tail[off..off + n];
+                const PARALLEL_COPY_MIN_BYTES: usize = 8 * 1024 * 1024;
+                const PARALLEL_COPY_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+                if n >= PARALLEL_COPY_MIN_BYTES {
+                    let threads = (n / PARALLEL_COPY_CHUNK_BYTES).clamp(2, 8);
+                    let stride = n.div_ceil(threads).next_multiple_of(4096);
+                    std::thread::scope(|scope| {
+                        let mut d_rem = dst_slice;
+                        let mut s_rem = src_slice;
+                        while !d_rem.is_empty() {
+                            let take = d_rem.len().min(stride);
+                            let (dh, dt) = d_rem.split_at_mut(take);
+                            let (sh, st) = s_rem.split_at(take);
+                            scope.spawn(move || dh.copy_from_slice(sh));
+                            d_rem = dt;
+                            s_rem = st;
+                        }
+                    });
+                } else {
+                    dst_slice.copy_from_slice(src_slice);
+                }
                 match self.backend.launch(dst, tail_dst + off, slot, n, stream) {
                     Ok(xfer) => {
                         self.next_launch_seq = self.next_launch_seq.wrapping_add(1);

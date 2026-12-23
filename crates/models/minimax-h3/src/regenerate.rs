@@ -249,22 +249,163 @@ pub fn forward_latent_resizer_3d<'g>(
     ops.conv3d("conv_out", h, cfg.in_channels, [3, 3, 3], [1, 1, 1], [1, 1, 1])
 }
 
+/// Permute a 5D channels-last Conv3d weight `[C_out, kT, kH, kW, C_in]` (as stored by TensorFS
+/// `int8.convrot` conv checkpoints such as `lbh-123-ai/h3-latent-upscaler@0.1.2 int8`) into the
+/// channels-first `[C_out, C_in, kT, kH, kW]` layout expected by `ops.conv3d`.
+fn permute_5d_conv3d_cl_to_cf(
+    bytes: Vec<u8>,
+    src_shape: [usize; 5],
+    elem_bytes: usize,
+) -> (Vec<usize>, Vec<u8>) {
+    let [c_out, kt, kh, kw, c_in] = src_shape;
+    let dst_shape = vec![c_out, c_in, kt, kh, kw];
+    let k_prod = kt * kh * kw;
+    if c_out == 0 || c_in <= 1 || k_prod <= 1 || elem_bytes == 0 {
+        return (dst_shape, bytes);
+    }
+    let expected = c_out * c_in * k_prod * elem_bytes;
+    if bytes.len() != expected {
+        return (dst_shape, bytes);
+    }
+    let mut out = vec![0u8; expected];
+    let slice_elems = c_in * k_prod;
+    for o in 0..c_out {
+        let o_base = o * slice_elems;
+        for k in 0..k_prod {
+            let src_k = o_base + k * c_in;
+            for i in 0..c_in {
+                let src_off = (src_k + i) * elem_bytes;
+                let dst_off = (o_base + i * k_prod + k) * elem_bytes;
+                out[dst_off..dst_off + elem_bytes]
+                    .copy_from_slice(&bytes[src_off..src_off + elem_bytes]);
+            }
+        }
+    }
+    (dst_shape, out)
+}
+
 /// Mount `LatentResizer3D` checkpoint onto `store` under `slot`, reshaping 5D depthwise
 /// `*.dwconv.weight` `[C, 1, k, 1, 1]` -> F32 3D `[C, 1, k]` (and `*.dwconv.bias` -> F32 `[C]`)
-/// so `ops.conv1d` executes natively on GPU without shape mismatch.
+/// so `ops.conv1d` executes natively on GPU without shape mismatch, and decoding any encoded 5D
+/// `int8.convrot` Conv3d weights (e.g. `lbh-123-ai/h3-latent-upscaler@0.1.2 int8`) back to
+/// channels-first `[C_out, C_in, kT, kH, kW]` BF16/F16/F32 tensors.
 pub fn mount_latent_resizer_3d(
     checkpoint: &tensorfs::store::Checkpoint,
     comp_name: &str,
     store: &strassen::author::CheckpointWeightStore,
     slot: &str,
 ) -> Result<LatentResizer3DConfig> {
+    use std::collections::HashSet;
+    use strassen::author::CheckpointMount;
+    use strassen::exec::WeightEncoding;
+
     let comp = checkpoint
         .component(comp_name)
         .map_err(|e| MinimaxH3Error::Config(format!("missing `{comp_name}` component: {e}")))?;
     let cfg = LatentResizer3DConfig::from_component(comp)?;
-    store
-        .mount_checkpoint(slot, std::sync::Arc::new(checkpoint.clone()), comp_name)
-        .map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?;
+
+    // `CheckpointWeightStore::mount` only binds 2D `[n, k]` quantized weights; 5D encoded Conv3d
+    // weights (such as `int8.convrot` on `lbh-123-ai/h3-latent-upscaler@0.1.2 int8`) must be
+    // decoded via `checkpoint.read` and permuted from `[C_out, kT, kH, kW, C_in]` to
+    // `[C_out, C_in, kT, kH, kW]` for `ops.conv3d`.
+    let encoded_non_2d: HashSet<String> = comp
+        .tensors
+        .iter()
+        .filter(|t| {
+            matches!(t.body, tensorfs::format::Body::Encoded { .. }) && t.shape.len() != 2
+        })
+        .map(|t| t.key.clone())
+        .collect();
+
+    if encoded_non_2d.is_empty() {
+        store
+            .mount_checkpoint(slot, std::sync::Arc::new(checkpoint.clone()), comp_name)
+            .map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?;
+    } else {
+        let skip = encoded_non_2d.clone();
+        let mount = CheckpointMount::new(slot, std::sync::Arc::new(checkpoint.clone()), comp_name)
+            .with_key_filter(move |k| !skip.contains(k));
+        store
+            .mount(mount)
+            .map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?;
+
+        let to_decode: Vec<&tensorfs::format::Tensor> = comp
+            .tensors
+            .iter()
+            .filter(|t| encoded_non_2d.contains(&t.key))
+            .collect();
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(8)
+            .min(to_decode.len().max(1));
+        let chunk_size = to_decode.len().div_ceil(workers);
+        let decoded: Vec<(String, Vec<usize>, WeightEncoding, Vec<u8>)> =
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for chunk in to_decode.chunks(chunk_size) {
+                    handles.push(scope.spawn(move || -> Result<Vec<_>> {
+                        let mut out = Vec::with_capacity(chunk.len());
+                        for t in chunk {
+                            let bytes = checkpoint.read(comp_name, &t.key).map_err(|e| {
+                                MinimaxH3Error::Config(format!(
+                                    "decode encoded {comp_name}.{}: {e}",
+                                    t.key
+                                ))
+                            })?;
+                            let (enc, elem_bytes) = match t.dtype.name() {
+                                "BF16" => (WeightEncoding::Bf16, 2usize),
+                                "F16" => (WeightEncoding::F16, 2usize),
+                                "F32" => (WeightEncoding::F32, 4usize),
+                                other => {
+                                    return Err(MinimaxH3Error::Config(format!(
+                                        "unsupported decoded dtype {other} for {comp_name}.{}",
+                                        t.key
+                                    )));
+                                }
+                            };
+                            let (shape, bytes) = if t.shape.len() == 5
+                                && (t.shape[4] as usize) == cfg.channels
+                                && matches!(
+                                    (t.shape[1], t.shape[2], t.shape[3]),
+                                    (1, 1, 1) | (3, 3, 3)
+                                )
+                            {
+                                permute_5d_conv3d_cl_to_cf(
+                                    bytes,
+                                    [
+                                        t.shape[0] as usize,
+                                        t.shape[1] as usize,
+                                        t.shape[2] as usize,
+                                        t.shape[3] as usize,
+                                        t.shape[4] as usize,
+                                    ],
+                                    elem_bytes,
+                                )
+                            } else {
+                                (t.shape.iter().map(|&d| d as usize).collect(), bytes)
+                            };
+                            out.push((t.key.clone(), shape, enc, bytes));
+                        }
+                        Ok(out)
+                    }));
+                }
+                let mut all = Vec::with_capacity(to_decode.len());
+                for h in handles {
+                    let part = h.join().map_err(|_| {
+                        MinimaxH3Error::Runtime("LatentResizer3D decode worker panicked".into())
+                    })??;
+                    all.extend(part);
+                }
+                Ok::<_, MinimaxH3Error>(all)
+            })?;
+        for (key, shape, enc, bytes) in decoded {
+            store
+                .insert_bytes(slot, &key, shape, enc, bytes)
+                .map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?;
+        }
+    }
+
     for t in &comp.tensors {
         if t.key.ends_with(".dwconv.weight") || t.key.ends_with(".dwconv.bias") {
             let raw = checkpoint
@@ -716,5 +857,42 @@ impl Regenerate2kPlan {
     #[inline]
     pub fn num_steps(&self) -> usize {
         self.video_timesteps.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permute_5d_conv3d_cl_to_cf_matches_channels_first_indexing() {
+        let src_shape = [2, 3, 3, 3, 4]; // [O=2, Kt=3, Kh=3, Kw=3, I=4]
+        let mut raw = Vec::with_capacity(2 * 27 * 4 * 2);
+        for o in 0..2u16 {
+            for k in 0..27u16 {
+                for i in 0..4u16 {
+                    let tag: u16 = o * 1000 + i * 100 + k;
+                    raw.extend_from_slice(&tag.to_le_bytes());
+                }
+            }
+        }
+        let (dst_shape, out) = permute_5d_conv3d_cl_to_cf(raw, src_shape, 2);
+        assert_eq!(dst_shape, vec![2, 4, 3, 3, 3]);
+        for o in 0..2usize {
+            for i in 0..4usize {
+                for k in 0..27usize {
+                    let idx = ((o * 4 + i) * 27 + k) * 2;
+                    let got = u16::from_le_bytes([out[idx], out[idx + 1]]);
+                    let exp = (o as u16) * 1000 + (i as u16) * 100 + (k as u16);
+                    assert_eq!(got, exp, "mismatch at o={o} i={i} k={k}");
+                }
+            }
+        }
+
+        // 1x1x1 pointwise: bytes unchanged, shape transposed to [O, I, 1, 1, 1].
+        let pw_raw: Vec<u8> = (0u8..16).collect();
+        let (pw_shape, pw_out) = permute_5d_conv3d_cl_to_cf(pw_raw.clone(), [2, 1, 1, 1, 4], 2);
+        assert_eq!(pw_shape, vec![2, 4, 1, 1, 1]);
+        assert_eq!(pw_out, pw_raw);
     }
 }

@@ -2501,6 +2501,13 @@ async fn decode_h3_video_with_canonical_tiling_and_oom_retry_on_request<S>(
     let pix_h = latent_shape[3].saturating_mul(dec_cfg.patch_size_s.max(1));
     let pix_w = latent_shape[4].saturating_mul(dec_cfg.patch_size_s.max(1));
 
+    // Release DiT's finished ephemeral activation arena before sizing video decode batching while
+    // keeping all warm pinned DiT + Video VAE weights resident: gives `H3ViTDecoder` full tile
+    // batching (`eff_batch=24–27`), cuts idle end-of-request VRAM by ~4.4 GiB, and avoids
+    // pre-TE arena reclamation on the next prompt.
+    if meta.is_cuda {
+        req.release_ephemera();
+    }
     let mut free_vram = req.free_vram_bytes();
     let plan = select_h3_video_decode_tiling(dec_cfg, pix_h, pix_w, free_vram);
     let needed_bytes =
@@ -2508,14 +2515,9 @@ async fn decode_h3_video_with_canonical_tiling_and_oom_retry_on_request<S>(
     let min_tiled_bytes =
         estimate_h3_video_decode_working_set_bytes(dec_cfg, pix_h, pix_w, plan, 0);
 
-    if meta.is_cuda && free_vram > 0 && free_vram < needed_bytes {
-        // First release only DiT's activation arena while preserving warm pinned DiT weights.
-        req.release_ephemera();
+    if meta.is_cuda && free_vram > 0 && free_vram < min_tiled_bytes {
+        req.relieve_vram_for_decode(min_tiled_bytes, true);
         free_vram = req.free_vram_bytes();
-        if free_vram < min_tiled_bytes {
-            req.relieve_vram_for_decode(min_tiled_bytes, true);
-            free_vram = req.free_vram_bytes();
-        }
     }
 
     tracing::info!(

@@ -58,7 +58,10 @@ pub fn compute_adapter_stack_digest<'a>(
 ) -> [u8; 32] {
     let active: Vec<_> = stack
         .into_iter()
-        .filter(|(_, _, loras)| !loras.epoch_digest().is_zero())
+        .filter_map(|(name, slot_filter, loras)| {
+            let d = loras.epoch_digest();
+            (!d.is_zero()).then_some((name, slot_filter, d))
+        })
         .collect();
     if active.is_empty() {
         return [0u8; 32];
@@ -101,10 +104,9 @@ pub fn compute_adapter_stack_digest<'a>(
     };
 
     mix_u64(&mut state, active.len() as u64);
-    for (name, slot_filter, loras) in active {
+    for (name, slot_filter, d) in active {
         mix_str(&mut state, name);
         mix_str(&mut state, slot_filter.unwrap_or("*"));
-        let d = loras.epoch_digest();
         for w in d.0 {
             mix_u64(&mut state, w);
         }
@@ -265,6 +267,28 @@ impl CacheInner {
             self.remove_key(&victim);
             self.stats.evictions = self.stats.evictions.saturating_add(1);
         }
+        // Under multi-process / container cgroup memory pressure (e.g. 2-GPU Ulysses upscale with
+        // a 5.8 GiB rank-576 LoRA on a 62 GB cgroup host), re-check live OS/cgroup headroom before
+        // retaining additional baked host copies: evict oldest LRU entries until headroom allows,
+        // or skip host caching (the caller still holds `Arc<Vec<u8>>` for immediate H2D upload).
+        if self.dynamic_host_ceiling.is_some() {
+            while !self.lru.is_empty() && !varena::live_host_admission_allows(len) {
+                let Some((&oldest_seq, _)) = self.lru.iter().next() else {
+                    break;
+                };
+                if let Some(evicted_key) = self.lru.remove(&oldest_seq)
+                    && let Some((evicted, _)) = self.entries.remove(&evicted_key)
+                {
+                    self.stats.current_bytes =
+                        self.stats.current_bytes.saturating_sub(evicted.len());
+                    self.stats.evictions = self.stats.evictions.saturating_add(1);
+                }
+            }
+            if !varena::live_host_admission_allows(len) {
+                self.stats.entries = self.entries.len();
+                return Ok(());
+            }
+        }
         let seq = self.next_seq();
         self.stats.current_bytes = self.stats.current_bytes.saturating_add(len);
         self.lru.insert(seq, key.clone());
@@ -334,6 +358,15 @@ impl BakedWeightCache {
             .unwrap_or_else(|e| e.into_inner())
             .stats
             .max_bytes
+    }
+
+    #[inline]
+    pub fn has_dynamic_host_ceiling(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dynamic_host_ceiling
+            .is_some()
     }
 
     /// Unused capacity plus entries the LRU can actually evict. Plan hits
@@ -632,6 +665,10 @@ pub(crate) struct PreallocatedCudaBakeScratch {
     dst_packed_buf: Option<crate::cuda_ffi::DeviceBuf>,
     amax_scratch_buf: Option<crate::cuda_ffi::DeviceBuf>,
     row_gain_buf: Option<crate::cuda_ffi::DeviceBuf>,
+    pinned_up: Option<crate::cuda_ffi::PinnedHostBuf>,
+    pinned_down: Option<crate::cuda_ffi::PinnedHostBuf>,
+    pinned_src: Option<crate::cuda_ffi::PinnedHostBuf>,
+    pinned_dst: Option<crate::cuda_ffi::PinnedHostBuf>,
 }
 
 #[cfg(feature = "cuda")]
@@ -645,6 +682,10 @@ impl PreallocatedCudaBakeScratch {
         self.dst_packed_buf = None;
         self.amax_scratch_buf = None;
         self.row_gain_buf = None;
+        self.pinned_up = None;
+        self.pinned_down = None;
+        self.pinned_src = None;
+        self.pinned_dst = None;
     }
 
     pub(crate) fn ensure_capacity(
@@ -652,7 +693,7 @@ impl PreallocatedCudaBakeScratch {
         engine: &Engine,
         req: CudaBakeScratchReq,
     ) -> Result<(), ExecError> {
-        use crate::cuda_ffi::DeviceBuf;
+        use crate::cuda_ffi::{DeviceBuf, PinnedHostBuf};
 
         let cuda = engine.cuda_inner().map_err(|e| ExecError::Backend {
             context: "preallocate_cuda_lora_bake_scratch".to_owned(),
@@ -698,6 +739,24 @@ impl PreallocatedCudaBakeScratch {
             req.row_gain_bytes,
             "lora_bake_scratch_row_gain",
         )?;
+        // Budgeted page-locked staging buffers for async H2D + fast D2H during cold LoRA baking;
+        // gracefully omitted when `GlobalPinnedHostBudget` or `MemAvailable` is tight.
+        let budget = varena::global_pinned_host_budget();
+        let ensure_pinned = |slot: &mut Option<PinnedHostBuf>, needed: usize| {
+            if needed == 0 || slot.as_ref().is_some_and(|b| b.len() >= needed) {
+                return;
+            }
+            *slot = None;
+            if let Ok(Some(buf)) =
+                PinnedHostBuf::try_alloc_zeroed_budgeted(Arc::clone(&driver), needed, budget)
+            {
+                *slot = Some(buf);
+            }
+        };
+        ensure_pinned(&mut self.pinned_up, req.up_bytes);
+        ensure_pinned(&mut self.pinned_down, req.down_bytes);
+        ensure_pinned(&mut self.pinned_src, req.raw_bytes);
+        ensure_pinned(&mut self.pinned_dst, req.dst_packed_bytes);
         Ok(())
     }
 }
@@ -1438,8 +1497,33 @@ fn bake_int8_convrot_lora_cuda(
     base_packed_bytes: &[u8],
     out_features: usize,
     in_features: usize,
-    scratch: Option<&PreallocatedCudaBakeScratch>,
+    scratch: Option<&mut PreallocatedCudaBakeScratch>,
 ) -> Result<Vec<u8>, ExecError> {
+    let mut out = base_packed_bytes.to_vec();
+    bake_int8_convrot_lora_cuda_in_place(
+        engine,
+        loras,
+        module_key,
+        &mut out,
+        out_features,
+        in_features,
+        scratch,
+    )?;
+    Ok(out)
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn bake_int8_convrot_lora_cuda_in_place(
+    engine: &Engine,
+    loras: &LoraSet,
+    module_key: &str,
+    packed_io: &mut [u8],
+    out_features: usize,
+    in_features: usize,
+    mut scratch: Option<&mut PreallocatedCudaBakeScratch>,
+) -> Result<(), ExecError> {
+    let base_packed_bytes: &[u8] = &*packed_io;
     use crate::cuda_ffi::{DeviceBuf, LoraBakeDeltaArgs};
     use crate::v1::adapter::{QuantBakeGrid, QuantBakeRounding};
 
@@ -1474,7 +1558,7 @@ fn bake_int8_convrot_lora_cuda(
     }
     let deltas = loras.deltas_for(module_key);
     if deltas.is_empty() || out_features == 0 {
-        return Ok(base_packed_bytes.to_vec());
+        return Ok(());
     }
     let has_dora = deltas.iter().any(|d| d.dora_magnitude.is_some());
     let rows_i32 =
@@ -1503,7 +1587,7 @@ fn bake_int8_convrot_lora_cuda(
         (Vec::new(), Vec::new(), mr)
     };
     if !has_dora && max_rank == 0 {
-        return Ok(base_packed_bytes.to_vec());
+        return Ok(());
     }
     let up_need = if !has_dora {
         stacked_up.len()
@@ -1522,59 +1606,68 @@ fn bake_int8_convrot_lora_cuda(
     let owned_src;
     let owned_dst;
     let owned_row_gain;
-    let (up_buf, down_buf, src_buf, dst_buf, row_gain_buf) = if let Some(sc) = scratch {
-        fn check_sc<'a>(
-            opt: Option<&'a DeviceBuf>,
-            need: usize,
-            name: &str,
-            ctx_name: &str,
-        ) -> Result<&'a DeviceBuf, ExecError> {
-            opt.filter(|b| b.bytes() >= need).ok_or_else(|| ExecError::Backend {
-                context: ctx_name.to_owned(),
-                detail: format!(
-                    "pre-allocated CUDA bake scratch '{name}' missing or < {need} B"
-                ),
-            })
-        }
-        (
-            check_sc(sc.up_buf.as_ref(), up_need, "up", &ctx_name)?,
-            check_sc(sc.down_buf.as_ref(), down_need, "down", &ctx_name)?,
-            check_sc(sc.raw_buf.as_ref(), packed_bytes, "src_packed", &ctx_name)?,
-            check_sc(
-                sc.dst_packed_buf.as_ref(),
-                packed_bytes,
-                "dst_packed",
-                &ctx_name,
-            )?,
-            if row_gain_need > 0 {
-                Some(check_sc(
-                    sc.row_gain_buf.as_ref(),
-                    row_gain_need,
-                    "row_gain",
+    let (up_buf, down_buf, src_buf, dst_buf, row_gain_buf, pinned_up, pinned_down, pinned_src, pinned_dst) =
+        if let Some(sc) = scratch.as_deref_mut() {
+            fn check_sc<'a>(
+                opt: Option<&'a DeviceBuf>,
+                need: usize,
+                name: &str,
+                ctx_name: &str,
+            ) -> Result<&'a DeviceBuf, ExecError> {
+                opt.filter(|b| b.bytes() >= need).ok_or_else(|| ExecError::Backend {
+                    context: ctx_name.to_owned(),
+                    detail: format!(
+                        "pre-allocated CUDA bake scratch '{name}' missing or < {need} B"
+                    ),
+                })
+            }
+            (
+                check_sc(sc.up_buf.as_ref(), up_need, "up", &ctx_name)?,
+                check_sc(sc.down_buf.as_ref(), down_need, "down", &ctx_name)?,
+                check_sc(sc.raw_buf.as_ref(), packed_bytes, "src_packed", &ctx_name)?,
+                check_sc(
+                    sc.dst_packed_buf.as_ref(),
+                    packed_bytes,
+                    "dst_packed",
                     &ctx_name,
-                )?)
+                )?,
+                if row_gain_need > 0 {
+                    Some(check_sc(
+                        sc.row_gain_buf.as_ref(),
+                        row_gain_need,
+                        "row_gain",
+                        &ctx_name,
+                    )?)
+                } else {
+                    None
+                },
+                sc.pinned_up.as_mut().filter(|b| b.len() >= up_need),
+                sc.pinned_down.as_mut().filter(|b| b.len() >= down_need),
+                sc.pinned_src.as_mut().filter(|b| b.len() >= packed_bytes),
+                sc.pinned_dst.as_mut().filter(|b| b.len() >= packed_bytes),
+            )
+        } else {
+            owned_up = alloc(up_need)?;
+            owned_down = alloc(down_need)?;
+            owned_src = alloc(packed_bytes)?;
+            owned_dst = alloc(packed_bytes)?;
+            owned_row_gain = if row_gain_need > 0 {
+                Some(alloc(row_gain_need)?)
             } else {
                 None
-            },
-        )
-    } else {
-        owned_up = alloc(up_need)?;
-        owned_down = alloc(down_need)?;
-        owned_src = alloc(packed_bytes)?;
-        owned_dst = alloc(packed_bytes)?;
-        owned_row_gain = if row_gain_need > 0 {
-            Some(alloc(row_gain_need)?)
-        } else {
-            None
+            };
+            (
+                &owned_up,
+                &owned_down,
+                &owned_src,
+                &owned_dst,
+                owned_row_gain.as_ref(),
+                None,
+                None,
+                None,
+                None,
+            )
         };
-        (
-            &owned_up,
-            &owned_down,
-            &owned_src,
-            &owned_dst,
-            owned_row_gain.as_ref(),
-        )
-    };
 
     let map_err = |e: crate::Error| map_cuda_bake_err(&ctx_name, packed_bytes, e);
     let w_off = layout.offset("weight").unwrap_or(0);
@@ -1583,50 +1676,104 @@ fn bake_int8_convrot_lora_cuda(
         .ok_or_else(|| ctx_err("int8.convrot layout missing scale part".into()))?;
     let s_off_u = s_off as usize;
 
-    let mut out = vec![0u8; packed_bytes];
     if !has_dora {
         let rank_i32 = i32::try_from(max_rank)
             .map_err(|_| ctx_err("total_rank exceeds i32::MAX".into()))?;
-        up_buf.upload_sync(&stacked_up, stream).map_err(map_err)?;
-        down_buf
-            .upload_sync(&stacked_down, stream)
-            .map_err(map_err)?;
-        src_buf
-            .upload_sync(base_packed_bytes, stream)
-            .map_err(map_err)?;
-        let args = LoraBakeDeltaArgs {
-            up: Some(up_buf.ptr()),
-            down: Some(down_buf.ptr()),
-            rank: rank_i32,
-            alpha: 1.0,
-            rounding: QuantBakeRounding::Feedback,
-            grid: QuantBakeGrid::Refit,
-            ..Default::default()
-        };
-        cuda.ops()
-            .lora_bake_int8_convrot(
-                src_buf.ptr() + w_off,
-                src_buf.ptr() + s_off,
-                dst_buf.ptr() + w_off,
-                dst_buf.ptr() + s_off,
-                rows_i32,
-                cols_i32,
-                &args,
-                stream,
-            )
-            .map_err(map_err)?;
-        dst_buf.download_sync(&mut out, stream).map_err(map_err)?;
+        if let (Some(pu), Some(pd), Some(ps), Some(pdst)) =
+            (pinned_up, pinned_down, pinned_src, pinned_dst)
+        {
+            fn copy_slice_fast(dst: &mut [u8], src: &[u8]) {
+                if dst.len() >= 8 * 1024 * 1024 {
+                    let threads = (dst.len() / (4 * 1024 * 1024)).clamp(2, 8);
+                    let stride = dst.len().div_ceil(threads).next_multiple_of(4096);
+                    std::thread::scope(|scope| {
+                        let (mut d_rem, mut s_rem) = (dst, src);
+                        while !d_rem.is_empty() {
+                            let take = d_rem.len().min(stride);
+                            let (dh, dt) = d_rem.split_at_mut(take);
+                            let (sh, st) = s_rem.split_at(take);
+                            scope.spawn(move || dh.copy_from_slice(sh));
+                            d_rem = dt;
+                            s_rem = st;
+                        }
+                    });
+                } else {
+                    dst.copy_from_slice(src);
+                }
+            }
+            pu.as_mut_slice()[..stacked_up.len()].copy_from_slice(&stacked_up);
+            pd.as_mut_slice()[..stacked_down.len()].copy_from_slice(&stacked_down);
+            copy_slice_fast(&mut ps.as_mut_slice()[..packed_bytes], packed_io);
+            up_buf
+                .upload_at_from_pinned_async(0, pu, 0, stacked_up.len(), stream)
+                .map_err(map_err)?;
+            down_buf
+                .upload_at_from_pinned_async(0, pd, 0, stacked_down.len(), stream)
+                .map_err(map_err)?;
+            src_buf
+                .upload_at_from_pinned_async(0, ps, 0, packed_bytes, stream)
+                .map_err(map_err)?;
+            let args = LoraBakeDeltaArgs {
+                up: Some(up_buf.ptr()),
+                down: Some(down_buf.ptr()),
+                rank: rank_i32,
+                alpha: 1.0,
+                rounding: QuantBakeRounding::Feedback,
+                grid: QuantBakeGrid::Refit,
+                ..Default::default()
+            };
+            cuda.ops()
+                .lora_bake_int8_convrot(
+                    src_buf.ptr() + w_off,
+                    src_buf.ptr() + s_off,
+                    dst_buf.ptr() + w_off,
+                    dst_buf.ptr() + s_off,
+                    rows_i32,
+                    cols_i32,
+                    &args,
+                    stream,
+                )
+                .map_err(map_err)?;
+            dst_buf
+                .download_at_to_pinned_sync(0, pdst, packed_bytes, stream)
+                .map_err(map_err)?;
+            copy_slice_fast(packed_io, &pdst.as_slice()[..packed_bytes]);
+        } else {
+            up_buf.upload_sync(&stacked_up, stream).map_err(map_err)?;
+            down_buf
+                .upload_sync(&stacked_down, stream)
+                .map_err(map_err)?;
+            src_buf.upload_sync(packed_io, stream).map_err(map_err)?;
+            let args = LoraBakeDeltaArgs {
+                up: Some(up_buf.ptr()),
+                down: Some(down_buf.ptr()),
+                rank: rank_i32,
+                alpha: 1.0,
+                rounding: QuantBakeRounding::Feedback,
+                grid: QuantBakeGrid::Refit,
+                ..Default::default()
+            };
+            cuda.ops()
+                .lora_bake_int8_convrot(
+                    src_buf.ptr() + w_off,
+                    src_buf.ptr() + s_off,
+                    dst_buf.ptr() + w_off,
+                    dst_buf.ptr() + s_off,
+                    rows_i32,
+                    cols_i32,
+                    &args,
+                    stream,
+                )
+                .map_err(map_err)?;
+            dst_buf.download_sync(packed_io, stream).map_err(map_err)?;
+        }
     } else {
         let rg_buf = row_gain_buf.expect("row_gain_buf allocated when has_dora");
-        let mut cur_packed: std::borrow::Cow<'_, [u8]> =
-            std::borrow::Cow::Borrowed(base_packed_bytes);
         for d in &deltas {
-            src_buf
-                .upload_sync(cur_packed.as_ref(), stream)
-                .map_err(map_err)?;
+            src_buf.upload_sync(packed_io, stream).map_err(map_err)?;
             let args = if let Some(mag) = d.dora_magnitude {
                 let (rg_bytes, up_b, down_b, r) = compute_int8_convrot_dora_row_gains(
-                    cur_packed.as_ref(),
+                    packed_io,
                     s_off_u,
                     d,
                     mag,
@@ -1688,20 +1835,19 @@ fn bake_int8_convrot_lora_cuda(
                     stream,
                 )
                 .map_err(map_err)?;
-            dst_buf.download_sync(&mut out, stream).map_err(map_err)?;
-            cur_packed = std::borrow::Cow::Owned(out.clone());
+            dst_buf.download_sync(packed_io, stream).map_err(map_err)?;
         }
     }
 
     let w_len = out_features * in_features;
     let s_len = out_features * 4;
     if w_len < s_off_u {
-        out[w_len..s_off_u].fill(0);
+        packed_io[w_len..s_off_u].fill(0);
     }
     if s_off_u + s_len < packed_bytes {
-        out[s_off_u + s_len..].fill(0);
+        packed_io[s_off_u + s_len..].fill(0);
     }
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(feature = "cuda")]
@@ -3216,10 +3362,10 @@ pub fn bake_weight_bytes(
 pub(crate) fn bake_weight_bytes_with_cuda_scratch(
     loras: &LoraSet,
     module_key: &str,
-    base_bytes: &[u8],
+    mut base_bytes: Vec<u8>,
     spec: DenseWeightSpec,
     engine: Option<&Engine>,
-    scratch: Option<&PreallocatedCudaBakeScratch>,
+    scratch: Option<&mut PreallocatedCudaBakeScratch>,
 ) -> Result<(Vec<u8>, bool), ExecError> {
     if let Some(eng) = engine
         && eng.is_cuda()
@@ -3231,42 +3377,44 @@ pub(crate) fn bake_weight_bytes_with_cuda_scratch(
                     eng,
                     loras,
                     module_key,
-                    base_bytes,
+                    &base_bytes,
                     dtype,
                     spec.out_features,
                     spec.in_features,
-                    scratch,
+                    scratch.as_deref(),
                 )
                 .map(|b| (b, true))
             }
-            WeightEncoding::Int8 => bake_int8_convrot_lora_cuda(
-                eng,
-                loras,
-                module_key,
-                base_bytes,
-                spec.out_features,
-                spec.in_features,
-                scratch,
-            )
-            .map(|b| (b, true)),
+            WeightEncoding::Int8 => {
+                bake_int8_convrot_lora_cuda_in_place(
+                    eng,
+                    loras,
+                    module_key,
+                    &mut base_bytes,
+                    spec.out_features,
+                    spec.in_features,
+                    scratch,
+                )?;
+                Ok((base_bytes, true))
+            }
             WeightEncoding::Fp8 => bake_fp8_rowwise_lora_cuda(
                 eng,
                 &loras.deltas_for(module_key),
                 module_key,
-                base_bytes,
+                &base_bytes,
                 spec.out_features,
                 spec.in_features,
-                scratch,
+                scratch.as_deref(),
             )
             .map(|b| (b, true)),
             WeightEncoding::NvFp4 => bake_nvfp4_lora_cuda(
                 eng,
                 &loras.deltas_for(module_key),
                 module_key,
-                base_bytes,
+                &base_bytes,
                 spec.out_features,
                 spec.in_features,
-                scratch,
+                scratch.as_deref(),
             )
             .map(|b| (b, true)),
             other => Err(ExecError::Unsupported {
@@ -3278,7 +3426,7 @@ pub(crate) fn bake_weight_bytes_with_cuda_scratch(
     bake_weight_bytes(
         loras,
         module_key,
-        base_bytes,
+        &base_bytes,
         spec,
         engine,
         Some(&EngineDenseLoraGpuBaker),
