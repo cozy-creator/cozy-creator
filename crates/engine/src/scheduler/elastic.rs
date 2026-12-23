@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::core::{
     BACKGROUND_STARVE_AGE_MS, Core, MAX_INTERACTIVE_CONSECUTIVE, MAX_STARVE_AGE_MS,
-    MAX_STARVE_SKIPS, PendingCommInit, RunningJob, slab_key_for,
+    MAX_STARVE_SKIPS, NotYieldableGuard, PendingCommInit, RunningJob, slab_key_for,
 };
 use super::preempt::AbortingRound;
 use super::types::{CommKey, CommState, Command, GpuState, JobPriority, JobSpec, PairwiseTopology, Tick};
@@ -73,9 +73,9 @@ impl Core {
         let raw = if run.allowed_widths.is_empty() { vec![1] } else { run.allowed_widths.clone() };
         sanitize_ulysses_degrees(&raw.into_iter().filter(|&w| run.is_gang_capable || w == 1).collect::<Vec<_>>(), self.gpus.len() as u32)
     }
-    fn job_eligible_for_elastic(&self, job_id: JobId, run: &RunningJob) -> bool {
-        run.elastic_gang_capable && run.canceling.is_none() && run.borrowed_from_victim.is_none()
-            && run.coresident_on.is_none() && run.standalone_on_gpu.is_none()
+    fn job_eligible_for_elastic(&self, at: Tick, job_id: JobId, run: &RunningJob) -> bool {
+        run.elastic_gang_capable && run.canceling.is_none() && !run.is_not_yieldable(at)
+            && run.borrowed_from_victim.is_none() && run.coresident_on.is_none() && run.standalone_on_gpu.is_none()
             && !self.preemptions.contains_key(&job_id) && !self.elastic_reconfigs.contains_key(&job_id)
             && !self.parent_suspended.contains_key(&job_id) && !run.gang_gpus.is_empty()
             && run.gang_gpus.iter().all(|g| !self.coresident_by_gpu.contains_key(g) && self.gpus.get(g).is_some_and(|r| r.is_live() && r.step_yield && matches!(r.state, GpuState::Busy { job_id: jid, phase: StagePhase::Denoise, .. } if jid == job_id)))
@@ -150,7 +150,7 @@ impl Core {
             let (ic, scaling) = (self.topology.to_interconnect_class(), Scaling::for_interconnect(self.topology.to_interconnect_class()));
             let mut best: Option<(u64, std::cmp::Reverse<JobId>, Vec<PhysicalGpuId>)> = None;
             for (&job_id, run) in &self.running {
-                if !self.job_eligible_for_elastic(job_id, run) || run.reconfig_count >= MAX_RECONFIGS_PER_JOB || run.last_reconfig_at.is_some_and(|p| at.elapsed_since(p) < MIN_RECONFIG_COOLDOWN_MS) { continue; }
+                if !self.job_eligible_for_elastic(at, job_id, run) || run.reconfig_count >= MAX_RECONFIGS_PER_JOB || run.last_reconfig_at.is_some_and(|p| at.elapsed_since(p) < MIN_RECONFIG_COOLDOWN_MS) { continue; }
                 let Some((rem_steps, rem_ms_w)) = self.remaining_steps_and_ms(run).filter(|&(s, ms)| s >= MIN_EXPAND_REMAINING_STEPS && ms > 0) else { continue };
                 let _ = rem_steps;
                 let cur_w = run.gang_gpus.len() as u32;
@@ -223,7 +223,7 @@ impl Core {
         if self.elastic_reconfigs.values().any(|r| r.direction == ElasticDirection::Contract && { let det: Vec<_> = r.detached_gpus().into_iter().cloned().collect(); !det.is_empty() && self.spec_fits_after_release(spec, r.job_id, &det) }) { return true; }
         let mut best: Option<(bool, usize, std::cmp::Reverse<JobId>, JobId, Vec<PhysicalGpuId>)> = None;
         for (&vid, run) in &self.running {
-            if run.gang_gpus.len() <= 1 || !self.job_eligible_for_elastic(vid, run) || self.running_has_parked_gpu_ancestor(vid) { continue; }
+            if run.gang_gpus.len() <= 1 || !self.job_eligible_for_elastic(at, vid, run) || self.running_has_parked_gpu_ancestor(vid) { continue; }
             let run_prio = run.priority.scheduling_class();
             if !(has_parked || spec_prio > run_prio || spec_starved || spec_prio == JobPriority::Interactive) { continue; }
             let cur_w = run.gang_gpus.len() as u32;
@@ -442,7 +442,7 @@ impl Core {
             match self.elastic_reconfigs[&job_id].phase {
                 ElasticReconfigPhase::StagingNewRanks { .. } | ElasticReconfigPhase::FencingStepBoundary { .. } => {
                     self.cancel_elastic_round_keep_job(at, job_id, Some(&gpu), true, &reason, cmds);
-                    if let Some(run) = self.running.get_mut(&job_id) { run.last_reconfig_at = Some(at); }
+                    if let Some(run) = self.running.get_mut(&job_id) { run.last_reconfig_at = Some(at); run.not_yieldable = Some(NotYieldableGuard { until: None }); }
                     self.pump_all(at, cmds);
                 }
                 ElasticReconfigPhase::ApplyingReconfig { .. } => self.abort_elastic_job_fail_closed(at, job_id, format!("gang reconfig rejected during apply: {reason}"), cmds),
