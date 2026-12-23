@@ -890,7 +890,7 @@ impl TypedEntrypointPackage {
         entrypoint: &str,
         meta: &PrepareMeta,
     ) -> Result<(&'static ModelSpec, &'static OperationRegistration)> {
-        let spec = self.select_spec.map_or(self.spec, |f| f(meta));
+        let mut spec = self.select_spec.map_or(self.spec, |f| f(meta));
         let trimmed = entrypoint.trim();
         let reg = if trimmed.is_empty() {
             spec.entrypoints
@@ -908,13 +908,20 @@ impl TypedEntrypointPackage {
                         spec.id
                     ))
                 })?
+        } else if let Some(found) = self.find_registration_for(spec.id, trimmed) {
+            found
+        } else if let Some((comp_spec, found)) = self
+            .companion_specs
+            .iter()
+            .find_map(|&cs| self.find_registration_for(cs.id, trimmed).map(|r| (cs, r)))
+        {
+            spec = comp_spec;
+            found
         } else {
-            self.find_registration_for(spec.id, trimmed).ok_or_else(|| {
-                ModelError::InvalidInput(format!(
-                    "package `{}` does not support entrypoint `{trimmed}`",
-                    spec.id
-                ))
-            })?
+            return Err(ModelError::InvalidInput(format!(
+                "package `{}` does not support entrypoint `{trimmed}`",
+                spec.id
+            )));
         };
         Ok((spec, reg))
     }
@@ -955,7 +962,10 @@ impl TypedEntrypointPackage {
         payload: Value,
         meta: &PrepareMeta,
     ) -> Result<(PreparedBoundaryState, EntrypointPrepareHints)> {
-        let (spec, reg) = self.resolve_target_spec_and_registration(entrypoint, meta)?;
+        let effective = self
+            .resolve_entrypoint_alias(&meta.application, entrypoint, &payload)
+            .unwrap_or(entrypoint);
+        let (spec, reg) = self.resolve_target_spec_and_registration(effective, meta)?;
         let state = decode_boundary_request(spec, reg, self.wire_policy, payload, meta)?;
         let hints = self.run_typed_prepare(&state, false)?;
         Ok((state, hints))

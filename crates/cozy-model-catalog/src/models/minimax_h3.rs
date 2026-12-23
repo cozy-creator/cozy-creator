@@ -1,9 +1,504 @@
 //! Built-in model specification for `_/minimax-h3`.
 
-use cozy_plugin_spec::{AspectRatio, CallSpec, EntrypointSpec, EstimateSpec, ModelInputs, ModelSpec, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
-use serde_json::Value;
+use cozy_plugin_spec::{
+    AspectRatio, CallSpec, EntrypointSpec, EstimateSpec, InputFieldSchema, MediaKind, ModelInputs,
+    ModelSpec, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec,
+    QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec,
+    RuntimeKind, SchemaError, SlotKind, SlotSpec, StagedInputs, StagedMedia, WeightsOutputSpec,
+    entrypoint_spec,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use crate::shared::{MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
+
+const ALL_STAGED_KINDS: &[MediaKind] = &[MediaKind::Image, MediaKind::Video, MediaKind::Audio];
+
+/// Typed staged binary/latents file reference (`latents`, `context`, `earlier_latents`) parsed
+/// and resolved once at the runtime boundary (`cr-455`).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct H3StagedFileInput(pub StagedMedia);
+
+impl InputFieldSchema for H3StagedFileInput {
+    fn field_type_json() -> Value {
+        json!("json")
+    }
+
+    fn parse_wire_field(field: &str, value: Value) -> Result<Self, SchemaError> {
+        StagedMedia::from_wire_value(field, value).map(Self)
+    }
+
+    fn validate_field(&self, field: &str) -> Result<(), SchemaError> {
+        self.0.validate_ref(field)
+    }
+
+    fn resolve_staged_field(
+        &mut self,
+        field: &str,
+        _allowed_kinds: &[MediaKind],
+        staged: &StagedInputs,
+    ) -> Result<(), SchemaError> {
+        self.0.resolve_any_of(field, ALL_STAGED_KINDS, staged)
+    }
+}
+
+/// Typed MiniMax-H3 video take envelope (`video` on `retake`/`upscale` and `pickup.take` on
+/// `generate`), parsed and staged-resolved once at the runtime boundary (`cr-455`).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct H3VideoTakeInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<StagedMedia>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latents: Option<StagedMedia>,
+    #[serde(default)]
+    pub own: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+impl InputFieldSchema for H3VideoTakeInput {
+    fn field_type_json() -> Value {
+        json!("json")
+    }
+
+    fn parse_wire_field(field: &str, value: Value) -> Result<Self, SchemaError> {
+        match value {
+            Value::String(_) => Ok(Self {
+                video: Some(StagedMedia::from_wire_value(field, value)?),
+                latents: None,
+                own: false,
+                description: None,
+            }),
+            Value::Object(mut obj) => {
+                if let Some(ty) = obj.remove("type").filter(|v| !v.is_null()) {
+                    let s = ty.as_str().ok_or_else(|| SchemaError::InvalidType {
+                        field: format!("{field}.type"),
+                        message: "expected string `video`".into(),
+                    })?;
+                    if !s.trim().eq_ignore_ascii_case("video") {
+                        return Err(SchemaError::InvalidType {
+                            field: format!("{field}.type"),
+                            message: format!("expected `video`, got {s:?}"),
+                        });
+                    }
+                }
+                if let Some(meta) = obj.remove("metadata").filter(|v| !v.is_null())
+                    && !meta.is_object()
+                {
+                    return Err(SchemaError::InvalidType {
+                        field: format!("{field}.metadata"),
+                        message: "expected JSON object".into(),
+                    });
+                }
+                let latents = obj
+                    .remove("latents")
+                    .filter(|v| !v.is_null())
+                    .map(|v| StagedMedia::from_wire_value(&format!("{field}.latents"), v))
+                    .transpose()?;
+                let own = match obj.remove("own") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(b)) => b,
+                    Some(_) => {
+                        return Err(SchemaError::InvalidType {
+                            field: format!("{field}.own"),
+                            message: "expected boolean".into(),
+                        });
+                    }
+                };
+                let description = match obj.remove("description") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => Some(s),
+                    Some(_) => {
+                        return Err(SchemaError::InvalidType {
+                            field: format!("{field}.description"),
+                            message: "expected string".into(),
+                        });
+                    }
+                };
+                let video = obj
+                    .remove("file")
+                    .or_else(|| obj.remove("asset"))
+                    .or_else(|| obj.remove("video"))
+                    .or_else(|| obj.remove("id"))
+                    .filter(|v| !v.is_null())
+                    .map(|v| StagedMedia::from_wire_value(&format!("{field}.file"), v))
+                    .transpose()?;
+                if let Some((unknown, _)) = obj.into_iter().next() {
+                    return Err(SchemaError::InvalidType {
+                        field: field.to_owned(),
+                        message: format!("unexpected key `{unknown}` in video take object"),
+                    });
+                }
+                if video.is_none() && latents.is_none() {
+                    return Err(SchemaError::InvalidType {
+                        field: field.to_owned(),
+                        message: "video take must provide a staged `file`/`asset` or `latents`"
+                            .into(),
+                    });
+                }
+                Ok(Self {
+                    video,
+                    latents,
+                    own,
+                    description,
+                })
+            }
+            _ => Err(SchemaError::InvalidType {
+                field: field.to_owned(),
+                message: "expected staged video reference string or object".into(),
+            }),
+        }
+    }
+
+    fn validate_field(&self, field: &str) -> Result<(), SchemaError> {
+        if let Some(ref v) = self.video {
+            v.validate_ref(field)?;
+        }
+        if let Some(ref l) = self.latents {
+            l.validate_ref(&format!("{field}.latents"))?;
+        }
+        Ok(())
+    }
+
+    fn resolve_staged_field(
+        &mut self,
+        field: &str,
+        _allowed_kinds: &[MediaKind],
+        staged: &StagedInputs,
+    ) -> Result<(), SchemaError> {
+        if let Some(ref mut v) = self.video {
+            v.resolve(field, MediaKind::Video, staged)?;
+        }
+        if let Some(ref mut l) = self.latents {
+            l.resolve_any_of(&format!("{field}.latents"), ALL_STAGED_KINDS, staged)?;
+        }
+        Ok(())
+    }
+}
+
+/// Typed `pickup` continuation input (`{ take, out_frame }`) on `minimax-h3/generate` (`cr-455`).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct H3PickupInput {
+    pub take: H3VideoTakeInput,
+    pub out_frame: u32,
+}
+
+impl InputFieldSchema for H3PickupInput {
+    fn field_type_json() -> Value {
+        json!("json")
+    }
+
+    fn parse_wire_field(field: &str, value: Value) -> Result<Self, SchemaError> {
+        let Value::Object(mut obj) = value else {
+            return Err(SchemaError::InvalidType {
+                field: field.to_owned(),
+                message: "expected object `{ take, out_frame }`".into(),
+            });
+        };
+        let take_val = obj
+            .remove("take")
+            .filter(|v| !v.is_null())
+            .ok_or_else(|| SchemaError::InvalidType {
+                field: format!("{field}.take"),
+                message: "missing required `take` field".into(),
+            })?;
+        let take = H3VideoTakeInput::parse_wire_field(&format!("{field}.take"), take_val)?;
+        let out_frame_val = obj
+            .remove("out_frame")
+            .filter(|v| !v.is_null())
+            .ok_or_else(|| SchemaError::InvalidType {
+                field: format!("{field}.out_frame"),
+                message: "missing required `out_frame` integer >= 1".into(),
+            })?;
+        let out_frame = out_frame_val
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n >= 1)
+            .ok_or_else(|| SchemaError::InvalidType {
+                field: format!("{field}.out_frame"),
+                message: "`out_frame` must be an integer >= 1".into(),
+            })?;
+        if let Some((unknown, _)) = obj.into_iter().next() {
+            return Err(SchemaError::InvalidType {
+                field: field.to_owned(),
+                message: format!("unexpected key `{unknown}` in pickup object"),
+            });
+        }
+        Ok(Self { take, out_frame })
+    }
+
+    fn validate_field(&self, field: &str) -> Result<(), SchemaError> {
+        self.take.validate_field(&format!("{field}.take"))?;
+        if self.out_frame < 1 {
+            return Err(SchemaError::OutOfRangeI64 {
+                field: format!("{field}.out_frame"),
+                value: i64::from(self.out_frame),
+                min: 1,
+                max: i64::from(u32::MAX),
+            });
+        }
+        Ok(())
+    }
+
+    fn resolve_staged_field(
+        &mut self,
+        field: &str,
+        allowed_kinds: &[MediaKind],
+        staged: &StagedInputs,
+    ) -> Result<(), SchemaError> {
+        self.take
+            .resolve_staged_field(&format!("{field}.take"), allowed_kinds, staged)
+    }
+}
+
+/// Typed video-clip metadata entry on `minimax-h3/ref2va_segment` (`videos`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct H3SegmentVideoMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop: Option<i64>,
+}
+
+impl InputFieldSchema for H3SegmentVideoMeta {
+    fn field_type_json() -> Value {
+        json!("json")
+    }
+
+    fn parse_wire_field(field: &str, value: Value) -> Result<Self, SchemaError> {
+        let parsed: Self = serde_json::from_value(value).map_err(|e| SchemaError::InvalidType {
+            field: field.to_owned(),
+            message: e.to_string(),
+        })?;
+        parsed.validate_field(field)?;
+        Ok(parsed)
+    }
+
+    fn validate_field(&self, field: &str) -> Result<(), SchemaError> {
+        if let Some(s) = self.start
+            && s < 0
+        {
+            return Err(SchemaError::OutOfRangeI64 {
+                field: format!("{field}.start"),
+                value: s,
+                min: 0,
+                max: i64::MAX,
+            });
+        }
+        if let Some(s) = self.stop
+            && s < 0
+        {
+            return Err(SchemaError::OutOfRangeI64 {
+                field: format!("{field}.stop"),
+                value: s,
+                min: 0,
+                max: i64::MAX,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Typed `previous_provenance` record on `minimax-h3/ref2va_segment`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct H3SegmentProvenance {
+    pub model_manifest: String,
+    #[serde(default)]
+    pub turbo_lora_manifest: String,
+}
+
+impl InputFieldSchema for H3SegmentProvenance {
+    fn field_type_json() -> Value {
+        json!("json")
+    }
+
+    fn parse_wire_field(field: &str, value: Value) -> Result<Self, SchemaError> {
+        serde_json::from_value(value).map_err(|e| SchemaError::InvalidType {
+            field: field.to_owned(),
+            message: e.to_string(),
+        })
+    }
+}
+
+/// Typed `held` / `suffix` clip anchor on `minimax-h3/ref2va_segment`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct H3SegmentClipRef {
+    pub video: StagedMedia,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latents: Option<StagedMedia>,
+    pub at: i64,
+}
+
+impl InputFieldSchema for H3SegmentClipRef {
+    fn field_type_json() -> Value {
+        json!("json")
+    }
+
+    fn parse_wire_field(field: &str, value: Value) -> Result<Self, SchemaError> {
+        let Value::Object(mut obj) = value else {
+            return Err(SchemaError::InvalidType {
+                field: field.to_owned(),
+                message: "expected clip object `{ video, latents?, at }`".into(),
+            });
+        };
+        let video_val = obj
+            .remove("video")
+            .filter(|v| !v.is_null())
+            .ok_or_else(|| SchemaError::InvalidType {
+                field: format!("{field}.video"),
+                message: "missing required `video`".into(),
+            })?;
+        let video = StagedMedia::from_wire_value(&format!("{field}.video"), video_val)?;
+        let latents = obj
+            .remove("latents")
+            .filter(|v| !v.is_null())
+            .map(|v| StagedMedia::from_wire_value(&format!("{field}.latents"), v))
+            .transpose()?;
+        let at = obj
+            .remove("at")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| SchemaError::InvalidType {
+                field: format!("{field}.at"),
+                message: "missing required integer `at` >= 0".into(),
+            })?;
+        if let Some((unknown, _)) = obj.into_iter().next() {
+            return Err(SchemaError::InvalidType {
+                field: field.to_owned(),
+                message: format!("unexpected key `{unknown}` in clip object"),
+            });
+        }
+        let parsed = Self { video, latents, at };
+        parsed.validate_field(field)?;
+        Ok(parsed)
+    }
+
+    fn validate_field(&self, field: &str) -> Result<(), SchemaError> {
+        self.video.validate_ref(&format!("{field}.video"))?;
+        if let Some(ref l) = self.latents {
+            l.validate_ref(&format!("{field}.latents"))?;
+        }
+        if self.at < 0 {
+            return Err(SchemaError::OutOfRangeI64 {
+                field: format!("{field}.at"),
+                value: self.at,
+                min: 0,
+                max: i64::MAX,
+            });
+        }
+        Ok(())
+    }
+
+    fn resolve_staged_field(
+        &mut self,
+        field: &str,
+        _allowed_kinds: &[MediaKind],
+        staged: &StagedInputs,
+    ) -> Result<(), SchemaError> {
+        self.video
+            .resolve(&format!("{field}.video"), MediaKind::Video, staged)?;
+        if let Some(ref mut l) = self.latents {
+            l.resolve_any_of(&format!("{field}.latents"), ALL_STAGED_KINDS, staged)?;
+        }
+        Ok(())
+    }
+}
+
+/// Typed reference asset item on `minimax-h3/ref2va_segment` (`assets`).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct H3SegmentAssetInput {
+    pub asset: StagedMedia,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fidelity: Option<String>,
+}
+
+const ASSET_FIDELITIES: &[&str] = &["auto", "high", "low", "medium"];
+
+impl InputFieldSchema for H3SegmentAssetInput {
+    fn field_type_json() -> Value {
+        json!("json")
+    }
+
+    fn parse_wire_field(field: &str, value: Value) -> Result<Self, SchemaError> {
+        let Value::Object(mut obj) = value else {
+            return Err(SchemaError::InvalidType {
+                field: field.to_owned(),
+                message: "expected asset object `{ asset, label?, fidelity? }`".into(),
+            });
+        };
+        let asset_val = obj
+            .remove("asset")
+            .filter(|v| !v.is_null())
+            .ok_or_else(|| SchemaError::InvalidType {
+                field: format!("{field}.asset"),
+                message: "missing required `asset`".into(),
+            })?;
+        let asset = StagedMedia::from_wire_value(&format!("{field}.asset"), asset_val)?;
+        let label = match obj.remove("label") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s),
+            Some(_) => {
+                return Err(SchemaError::InvalidType {
+                    field: format!("{field}.label"),
+                    message: "expected string".into(),
+                });
+            }
+        };
+        let fidelity = match obj.remove("fidelity") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s),
+            Some(_) => {
+                return Err(SchemaError::InvalidType {
+                    field: format!("{field}.fidelity"),
+                    message: "expected string".into(),
+                });
+            }
+        };
+        if let Some((unknown, _)) = obj.into_iter().next() {
+            return Err(SchemaError::InvalidType {
+                field: field.to_owned(),
+                message: format!("unexpected key `{unknown}` in asset object"),
+            });
+        }
+        let parsed = Self {
+            asset,
+            label,
+            fidelity,
+        };
+        parsed.validate_field(field)?;
+        Ok(parsed)
+    }
+
+    fn validate_field(&self, field: &str) -> Result<(), SchemaError> {
+        self.asset.validate_ref(&format!("{field}.asset"))?;
+        if let Some(ref f) = self.fidelity
+            && !ASSET_FIDELITIES.contains(&f.as_str())
+        {
+            return Err(SchemaError::InvalidChoiceStr {
+                field: format!("{field}.fidelity"),
+                value: f.clone(),
+                choices: ASSET_FIDELITIES,
+            });
+        }
+        Ok(())
+    }
+
+    fn resolve_staged_field(
+        &mut self,
+        field: &str,
+        _allowed_kinds: &[MediaKind],
+        staged: &StagedInputs,
+    ) -> Result<(), SchemaError> {
+        self.asset
+            .resolve_any_of(&format!("{field}.asset"), ALL_STAGED_KINDS, staged)
+    }
+}
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(
@@ -92,7 +587,7 @@ pub struct GenerateInput {
     pub carried_frames: i64,
     pub seed: Option<u64>,
     #[cozy(type_json = "{\"union\":[\"null\",{\"pickup\":{\"fields\":[{\"name\":\"take\",\"type\":{\"fields\":[{\"default\":null,\"name\":\"latents\",\"type\":{\"union\":[\"null\",{\"asset\":\"latents\"}]},\"wire\":\"optional\"},{\"default\":false,\"name\":\"own\",\"type\":\"bool\",\"wire\":\"optional\"}],\"media\":\"video\"}},{\"extra\":{\"snap\":{\"every\":17,\"first\":124,\"offset\":5}},\"name\":\"out_frame\",\"type\":\"int\"}]}}]}")]
-    pub pickup: Option<Value>,
+    pub pickup: Option<H3PickupInput>,
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
@@ -108,7 +603,7 @@ pub struct Ref2vaSegmentInput {
     pub turbo: bool,
     pub frames: i64,
     #[cozy(type_json = "{\"list\":{\"fields\":[{\"name\":\"anchor\",\"type\":\"bool\",\"wire\":\"optional\"},{\"constraints\":{\"ge\":0},\"name\":\"start\",\"type\":\"int\",\"wire\":\"optional\"},{\"constraints\":{\"ge\":0},\"name\":\"stop\",\"type\":\"int\",\"wire\":\"optional\"}]}}")]
-    pub videos: Vec<Value>,
+    pub videos: Vec<H3SegmentVideoMeta>,
     pub canvas: Vec<i64>,
     #[cozy(choices(0, 22, 39, 56), default = 0)]
     pub context_frames: i64,
@@ -119,15 +614,15 @@ pub struct Ref2vaSegmentInput {
     #[cozy(default = false)]
     pub next_context_audio: bool,
     #[cozy(type_json = "{\"union\":[\"null\",{\"fields\":[{\"name\":\"model_manifest\",\"type\":\"str\"},{\"default\":\"\",\"name\":\"turbo_lora_manifest\",\"type\":\"str\",\"wire\":\"optional\"}]}]}")]
-    pub previous_provenance: Option<Value>,
+    pub previous_provenance: Option<H3SegmentProvenance>,
     #[cozy(type_json = "{\"union\":[\"null\",{\"asset\":\"file\"}]}")]
-    pub context: Option<String>,
+    pub context: Option<H3StagedFileInput>,
     #[cozy(type_json = "{\"union\":[\"null\",{\"fields\":[{\"asset_bound\":{\"max_bytes\":1099511627776},\"name\":\"video\",\"type\":{\"asset\":\"video\"}},{\"default\":null,\"name\":\"latents\",\"type\":{\"union\":[\"null\",{\"asset\":\"file\"}]},\"wire\":\"optional\"},{\"constraints\":{\"ge\":0},\"name\":\"at\",\"type\":\"int\"}]}]}")]
-    pub held: Option<Value>,
+    pub held: Option<H3SegmentClipRef>,
     #[cozy(range(1..=362), type_json = "{\"union\":[\"int\",\"null\"]}")]
     pub new_frames: Option<i64>,
     #[cozy(type_json = "{\"union\":[\"null\",{\"fields\":[{\"asset_bound\":{\"max_bytes\":1099511627776},\"name\":\"video\",\"type\":{\"asset\":\"video\"}},{\"default\":null,\"name\":\"latents\",\"type\":{\"union\":[\"null\",{\"asset\":\"file\"}]},\"wire\":\"optional\"},{\"constraints\":{\"ge\":0},\"name\":\"at\",\"type\":\"int\"}]}]}")]
-    pub suffix: Option<Value>,
+    pub suffix: Option<H3SegmentClipRef>,
     #[cozy(choices(0, 22, 39, 56), default = 0)]
     pub suffix_frames: i64,
     #[cozy(default = false)]
@@ -149,13 +644,13 @@ pub struct Ref2vaSegmentInput {
     #[cozy(default = false)]
     pub latents: bool,
     #[cozy(default, type_json = "{\"list\":{\"asset\":\"file\"}}")]
-    pub earlier_latents: Vec<Value>,
+    pub earlier_latents: Vec<H3StagedFileInput>,
     #[cozy(staged_media(video), default)]
     pub earlier_videos: Vec<StagedMedia>,
     #[cozy(choices("draft", "standard", "full"), default = "standard")]
     pub quality: String,
     #[cozy(min_length = 1, max_length = 12, type_json = "{\"list\":{\"fields\":[{\"name\":\"asset\",\"type\":{\"asset\":\"file\"}},{\"name\":\"label\",\"type\":\"str\",\"wire\":\"optional\"},{\"name\":\"fidelity\",\"type\":{\"literal\":[\"auto\",\"high\",\"low\",\"medium\"]},\"wire\":\"optional\"}]}}")]
-    pub assets: Vec<Value>,
+    pub assets: Vec<H3SegmentAssetInput>,
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
@@ -164,7 +659,7 @@ pub struct RegenerateShotInput {
     #[cozy(staged_media(video))]
     pub video: StagedMedia,
     #[cozy(type_json = "{\"union\":[\"null\",{\"asset\":\"latents\"}]}")]
-    pub latents: Option<String>,
+    pub latents: Option<H3StagedFileInput>,
     pub prompt: String,
     #[cozy(choices("768p", "1080p", "1440p", "2160p"), default = "1440p")]
     pub resolution: String,
@@ -180,7 +675,7 @@ pub struct RegenerateShotInput {
 #[cozy(entrypoint = "retake", summary = "A range of a take made again from `prompt`, its picture and sound, the rest kept (README.md): the take is cut at the range's edges on H3's grid and only the middle is made, going on from the 22 frames before it, and landing on a shot change at its end or else on the 39 frames after it, held with their sound.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct RetakeInput {
     #[cozy(type_json = "{\"fields\":[{\"default\":null,\"name\":\"latents\",\"type\":{\"union\":[\"null\",{\"asset\":\"latents\"}]},\"wire\":\"optional\"},{\"default\":false,\"name\":\"own\",\"type\":\"bool\",\"wire\":\"optional\"}],\"media\":\"video\"}")]
-    pub video: Value,
+    pub video: H3VideoTakeInput,
     #[cozy(range(0.0..=3600.0), extra_json = "{\"unit\":\"s\"}")]
     pub start_s: f64,
     #[cozy(range(0.0..=3600.0), extra_json = "{\"unit\":\"s\"}")]
@@ -198,7 +693,7 @@ pub struct RetakeInput {
 #[cozy(entrypoint = "upscale", summary = "A take at 1080p, 1440p or 2160p, its sound kept (UPSCALE.md): its 768p latents upscaled and refined by H3 under the Regenerate LoRA, else its frames, from `prompt`, else the text the latents carry, else its description. A video already that big comes back as it is.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct UpscaleInput {
     #[cozy(type_json = "{\"fields\":[{\"default\":null,\"name\":\"latents\",\"type\":{\"union\":[\"null\",{\"asset\":\"latents\"}]},\"wire\":\"optional\"},{\"default\":false,\"name\":\"own\",\"type\":\"bool\",\"wire\":\"optional\"}],\"media\":\"video\"}")]
-    pub video: Value,
+    pub video: H3VideoTakeInput,
     #[cozy(default, extra_json = "{\"placeholder\":\"Describe the video (empty: an H3 take's own text)\"}")]
     pub prompt: PromptInput,
     #[cozy(choices("1080p", "1440p", "2160p"), default = "1440p")]

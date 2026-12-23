@@ -121,7 +121,6 @@ pub const H3_VARIANT_NAME_RESOURCE_KEY: &str = "variant_name";
 /// Resource key for `Option<u64>` VRAM cap bytes.
 pub const H3_VRAM_CAP_RESOURCE_KEY: &str = "vram_cap_bytes";
 
-pub(crate) const H3_PREPARED_REQ_SLOT: &str = "h3_prepared_request";
 pub(crate) const H3_VIDEO_META_RESOURCE_KEY: &str = "minimax_h3:session_meta";
 pub(crate) const H3_ADAPTER_BUNDLE_RESOURCE_KEY: &str = "minimax_h3:adapter_bundle";
 pub(crate) const VAE_ENCODER_SLOT: &str = "vae_encoder";
@@ -896,17 +895,15 @@ pub(crate) fn resolve_h3_request_adapters(
     weights: &WeightSlots,
     prev_fingerprint: Option<&[String]>,
 ) -> ModelResult<Option<ResolvedRequestAdapters>> {
-    let raw_req = hints
-        .resolved_slot_configs
-        .get(H3_PREPARED_REQ_SLOT)
+    let prepared = hints
+        .prepared_state::<MinimaxH3PreparedRequest>()
         .ok_or_else(|| {
             ModelError::Execution("missing prepared MinimaxH3PreparedRequest in hints".into())
         })?;
-    let prepared: MinimaxH3PreparedRequest = serde_json::from_value(raw_req.clone())
-        .map_err(|e| ModelError::Execution(format!("decode MinimaxH3PreparedRequest: {e}")))?;
 
-    match prepared {
+    match prepared.as_ref() {
         MinimaxH3PreparedRequest::Standard(req) => {
+            let req = req.as_ref();
             let trunk = req.target_trunk();
             let mut checkpoints = select_minimax_h3_checkpoints_from_weights(weights, trunk);
             let has_explicit_plate_lora = req.plate.is_some_and(|mode| {
@@ -948,7 +945,7 @@ pub(crate) fn resolve_h3_request_adapters(
             };
             let plate_sha = plate.map(|p| p.checkpoint.id().sha256.as_str());
             ensure_h3_turbo_overlay_present(
-                &req,
+                req,
                 checkpoints.pdd8_overlay_bytes.is_some(),
                 checkpoints.pdd8_checkpoint.is_some(),
             )?;
@@ -958,7 +955,7 @@ pub(crate) fn resolve_h3_request_adapters(
                 pdd8_sha,
                 checkpoints.pdd8_overlay_bytes.as_deref(),
                 plate_sha,
-                &req,
+                req,
             );
             let mut fingerprint = Vec::with_capacity(adapter_keys.len() + 2);
             fingerprint.push(format!("standard:{effective_trunk:?}:turbo={}", req.turbo));
@@ -994,7 +991,7 @@ pub(crate) fn resolve_h3_request_adapters(
                 .as_deref()
                 .or(extracted_pdd8_bytes.as_deref());
             let mut built = build_h3_adapter_stack_for_trunk(
-                &req,
+                req,
                 effective_trunk,
                 Some(&cfg),
                 effective_pdd8_bytes,

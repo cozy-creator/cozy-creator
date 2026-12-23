@@ -135,6 +135,7 @@ fn direct_picture((i, item): (usize, Value)) -> Result<PromptReference> {
         role,
         placement_box,
         description: None,
+        asset_type: None,
     })
 }
 
