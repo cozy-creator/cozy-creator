@@ -17,11 +17,13 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(feature = "import")]
 use base64::Engine as _;
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(not(feature = "import"), allow(dead_code))]
 pub struct Probe {
     pub seed: u64,
     pub rows: u64,
@@ -36,6 +38,7 @@ pub struct Probe {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(not(feature = "import"), allow(dead_code))]
 pub struct Tensor {
     /// The canonical component and key.
     pub component: String,
@@ -46,6 +49,7 @@ pub struct Tensor {
 }
 
 /// splitmix64's output for state `x`.
+#[cfg(feature = "import")]
 pub(crate) fn splitmix64(x: u64) -> u64 {
     let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -54,12 +58,14 @@ pub(crate) fn splitmix64(x: u64) -> u64 {
 }
 
 /// `n` signs at `seed`: element `j` is −1 when the top bit of `splitmix64(seed·2³² + j)` is set.
+#[cfg(feature = "import")]
 pub(crate) fn signs(seed: u64, n: usize) -> Vec<f64> {
     (0..n as u64)
         .map(|j| if splitmix64((seed << 32).wrapping_add(j)) >> 63 == 1 { -1.0 } else { 1.0 })
         .collect()
 }
 
+#[cfg(feature = "import")]
 impl Probe {
     /// The sketch of one block, its rows row-major (`rows × cols` values).
     pub(crate) fn sketch(&self, block: &[f64], cols: usize) -> Vec<f64> {
@@ -75,6 +81,7 @@ impl Probe {
     }
 }
 
+#[cfg(feature = "import")]
 impl Tensor {
     /// A variant's sketches, one `dims`-vector per block.
     pub(crate) fn sketches(&self, variant: &str, dims: usize) -> Option<Vec<Vec<f64>>> {
@@ -86,6 +93,7 @@ impl Tensor {
     }
 }
 
+#[cfg(feature = "import")]
 pub(crate) fn cosine(a: &[f64], b: &[f64]) -> f64 {
     let dot: f64 = a.iter().zip(b).map(|(x, y)| x * y).sum();
     let norm = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
@@ -97,6 +105,7 @@ pub(crate) fn cosine(a: &[f64], b: &[f64]) -> f64 {
 
 /// One probed tensor's agreement with one variant: its worst block, that block's cosine, and the
 /// mean distance (1 − cosine) over its blocks.
+#[cfg(feature = "import")]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Agreement {
     pub variant: String,
@@ -106,6 +115,7 @@ pub(crate) struct Agreement {
 }
 
 /// Each variant's agreement with `sketches` (the converted tensor's, one per probed block).
+#[cfg(feature = "import")]
 pub(crate) fn agreements(probe: &Probe, tensor: &Tensor, sketches: &[Vec<f64>]) -> Vec<Agreement> {
     let mut out = Vec::new();
     for variant in tensor.sketch.keys() {
@@ -119,7 +129,7 @@ pub(crate) fn agreements(probe: &Probe, tensor: &Tensor, sketches: &[Vec<f64>]) 
     out
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "import"))]
 mod tests {
     use super::*;
 

@@ -3,7 +3,7 @@
 use cozy_plugin_spec::{EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptInput, PromptingSpec, QuantizePlanSpec, RecipeSpec, RetiredFieldSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
 use serde_json::Value;
 
-use crate::shared::{MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput, TEXTS_RESULT_JSON, TEXT_RESULT_JSON};
+use crate::shared::{GGML_DEFAULT_EXCLUDES, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput, TEXTS_RESULT_JSON, TEXT_RESULT_JSON};
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "ask", summary = "Answer each prompt about its text, images and videos, all prompts in one pass.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
@@ -203,7 +203,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "q8_0",
         lane: "q8_0",
-        module: "qwen3_6",
         export: "Q8_0",
         fingerprint: "sha256:eeee2d26a862347e194afe9590ab0096d04da5033545ab0e676ec91451aee3dc",
         calibrate: None,
@@ -216,7 +215,7 @@ const RECIPES: &[RecipeSpec] = &[
             encoding: "ggml.q8_0",
             components: &["model"],
             include: &["model.model.language_model.layers.*.linear_attn.in_proj_[qz]*.weight", "model.model.language_model.layers.*.linear_attn.out_proj.weight", "model.model.language_model.layers.*.self_attn.[qkvo]_proj.weight", "model.model.language_model.layers.*.mlp.*_proj.weight", "model.mtp.layers.*_proj.weight"],
-            exclude: &["*visual.*", "*vision_tower.*", "*vision_model.*", "*multi_modal_projector.*", "*mm_projector.*", "*embed_vision.*", "*embed_audio.*", "*mlp.gate.weight", "*shared_expert_gate.weight", "*block_sparse_moe.gate.weight"],
+            exclude: GGML_DEFAULT_EXCLUDES,
             encodings: &[],
             output_precision: Some("preserve"),
             hook: None,
@@ -225,7 +224,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "q4_k",
         lane: "q4_k",
-        module: "qwen3_6",
         export: "Q4_K",
         fingerprint: "sha256:83f85c044bc851f505900ef730b91067469115e0a053f4d3fa5e95d482092e9d",
         calibrate: None,
@@ -238,7 +236,7 @@ const RECIPES: &[RecipeSpec] = &[
             encoding: "ggml.q8_0",
             components: &["model"],
             include: &["model.model.language_model.layers.*.linear_attn.in_proj_[qz]*.weight", "model.model.language_model.layers.*.linear_attn.out_proj.weight", "model.model.language_model.layers.*.self_attn.[qkvo]_proj.weight", "model.model.language_model.layers.*.mlp.*_proj.weight", "model.mtp.layers.*_proj.weight"],
-            exclude: &["*visual.*", "*vision_tower.*", "*vision_model.*", "*multi_modal_projector.*", "*mm_projector.*", "*embed_vision.*", "*embed_audio.*", "*mlp.gate.weight", "*shared_expert_gate.weight", "*block_sparse_moe.gate.weight"],
+            exclude: GGML_DEFAULT_EXCLUDES,
             encodings: &[
                 ("model.model.language_model.layers.*.mlp.*", "ggml.q4_k"),
                 ("model.mtp.layers.*.mlp.*", "ggml.q4_k"),

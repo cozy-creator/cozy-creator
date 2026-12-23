@@ -80,7 +80,8 @@ strassen-media = { path = "crates/strassen-media" }
 strassen-model = { path = "crates/strassen-model" }
 # Without `net` unless a member asks for it: api needs only the format.
 tensorfs = { path = "crates/tensorfs", default-features = false }
-tensorfs-tools = { path = "crates/tensorfs-tools" }
+# Without `import` unless a member needs offline converters/keeps/gguf/export: runtime workers link none.
+tensorfs-tools = { path = "crates/tensorfs-tools", default-features = false }
 # Pure-CPU `ledger` by default; GPU crates opt into `cuda` (+ `kernel-fork-guard`).
 varena = { path = "crates/varena", default-features = false }
 

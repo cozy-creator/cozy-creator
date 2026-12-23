@@ -50,42 +50,59 @@ pub(crate) const TABLES: [&str; 23] = [
 ];
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "TableRepr")]
 pub(crate) struct Table {
     pub name: String,
     /// A pinned repository (`hf://org/repo@<commit>`) whose index, configs and tokenizers the
     /// output takes when its source carries none.
-    #[serde(default)]
     pub reference: Option<String>,
     /// A layout whose headers match another's byte for byte (H3's fused Q/K/V rows: contiguous
     /// thirds or head-interleaved) is chosen without being named only for a source that declares
     /// one of these producers, whose own code writes it. Absent: its key set alone chooses it.
-    #[serde(default)]
     pub producers: Option<Vec<Producer>>,
     /// Converts only a source that names it (`--source-format`): its key set is a model's own Transformers
     /// layout, which recognition keeps as it is, re-laid for one family's component (Qwen3.5-9B as MOSS-Image's
     /// `Qwen3_5Model`).
-    #[serde(default)]
     pub named: bool,
     /// A LoRA table: rows are modules, any non-empty subset may be present. It claims a file most
     /// of whose keys it knows; any other key refuses the conversion, but for those a component
     /// leaves out by name (`optional`), which are said (`plan`'s `ignored`).
-    #[serde(default)]
     pub lora: Option<Lora>,
     /// Documents the output carries, by path.
-    #[serde(default)]
     pub files: BTreeMap<String, serde_json::Value>,
     /// The source's `config.json` stays its component's config: the table only re-lays the
     /// tensors of the layout that config builds (Transformers' fused experts, one per expert).
-    #[serde(default)]
     pub keep_config: bool,
     /// Fixed tensors the layout needs and no source holds, by name (a row's `table`).
-    #[serde(default)]
     pub constants: BTreeMap<String, Constant>,
     /// Root-level source keys a source may have (outside any component prefix); never taken.
-    #[serde(default)]
     pub optional: Vec<String>,
     pub components: Vec<Component>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TableRepr {
+    name: String,
+    #[serde(default)]
+    reference: Option<String>,
+    #[serde(default)]
+    producers: Option<Vec<Producer>>,
+    #[serde(default)]
+    named: bool,
+    #[serde(default)]
+    lora: Option<Lora>,
+    #[serde(default)]
+    files: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    keep_config: bool,
+    #[serde(default)]
+    constants: BTreeMap<String, Constant>,
+    #[serde(default)]
+    optional: Vec<serde_json::Value>,
+    #[serde(default)]
+    templates: BTreeMap<String, Vec<serde_json::Value>>,
+    components: Vec<ComponentRepr>,
 }
 
 /// A trainer or converter, by what its own code writes into a file: the key spelling and the
@@ -149,113 +166,516 @@ pub(crate) struct Lora {
     pub magnitude: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug)]
 pub(crate) struct Component {
     pub name: String,
     /// The source keys this component owns in a shared file (longest prefix wins).
-    #[serde(default)]
     pub prefix: String,
     /// Output names by source folder suffix, when one layout lands under several names.
-    #[serde(default)]
     pub folders: BTreeMap<String, String>,
-    #[serde(default)]
     pub cast: Option<Dtype>,
     /// The source file's `__metadata__` field whose JSON object is this component's config
     /// (RelayVSR writes its model config there).
-    #[serde(default)]
     pub config_from: Option<String>,
     /// Source keys every matching source has and the output does not take.
-    #[serde(default)]
     pub drop: Vec<String>,
     /// Source keys a source may have; never taken. A LoRA table's are left out by name and said.
-    #[serde(default)]
     pub optional: Vec<String>,
     /// Shape preconditions on source keys.
-    #[serde(default)]
     pub expect: BTreeMap<String, Vec<u64>>,
-    #[serde(deserialize_with = "rows")]
     pub rows: Vec<Row>,
     /// A LoRA table's plain tensors, renamed beside the factors: a parallel decoder's per-step
     /// output heads (PDD's `proj_out.weight`), `[steps, out, in]` for a row's `io` `[in, out]`.
-    #[serde(default, deserialize_with = "rows")]
     pub keep: Vec<Row>,
     /// A LoRA table's whole modules an adapter may carry beside its factors, PEFT's `modules_to_save` (LiconStudio's
     /// MSR adds LTX reference-slot embeddings): every source key in one is stored as it is under its name past the
     /// prefix, and the adapter config lists the module.
-    #[serde(default)]
     pub modules_to_save: Vec<String>,
 }
 
-/// A component's rows. `[target, source, ops, {"e": n}]` stands for n rows, `e` = 0..n: `{e}`
-/// in its strings is the number, and so is a `"{e}"` value (one row per expert of a fused
-/// tensor: `{"take": [0, ["{e}"]]}`).
-fn rows<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<Row>, D::Error> {
-    use serde::de::Error;
-    let mut out = Vec::new();
-    for value in Vec::<serde_json::Value>::deserialize(d)? {
-        let serde_json::Value::Array(parts) = &value else {
-            out.push(Row::deserialize(value).map_err(D::Error::custom)?);
-            continue;
-        };
-        let [target, source, ops, each] = parts.as_slice() else {
-            out.push(Row::deserialize(value).map_err(D::Error::custom)?);
-            continue;
-        };
-        let each: BTreeMap<String, u64> =
-            serde_json::from_value(each.clone()).map_err(D::Error::custom)?;
-        let mut texts = vec![serde_json::json!([target, source, ops]).to_string()];
-        for (name, n) in &each {
-            let mark = format!("{{{name}}}");
-            let value = format!("\"{mark}\"");
-            texts = (texts.iter())
-                .flat_map(|t| {
-                    (0..*n).map(|i| {
-                        t.replace(&value, &i.to_string())
-                            .replace(&mark, &i.to_string())
-                    })
-                })
-                .collect();
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ComponentRepr {
+    name: String,
+    #[serde(default)]
+    prefix: String,
+    #[serde(default)]
+    folders: BTreeMap<String, String>,
+    #[serde(default)]
+    cast: Option<Dtype>,
+    #[serde(default)]
+    config_from: Option<String>,
+    #[serde(default)]
+    drop: Vec<String>,
+    #[serde(default)]
+    optional: Vec<serde_json::Value>,
+    #[serde(default)]
+    expect: ExpectRepr,
+    rows: Vec<serde_json::Value>,
+    #[serde(default)]
+    keep: Vec<serde_json::Value>,
+    #[serde(default)]
+    modules_to_save: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ExpectRepr {
+    Map(BTreeMap<String, Vec<u64>>),
+    List(Vec<serde_json::Value>),
+}
+
+impl Default for ExpectRepr {
+    fn default() -> Self {
+        Self::Map(BTreeMap::new())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum BindingRange {
+    Count(i64),
+    Values(Vec<i64>),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Binding {
+    Two((String, BindingRange)),
+    Span((String, i64, i64)),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RowDirective {
+    #[serde(default, rename = "for")]
+    bindings: Vec<Binding>,
+    #[serde(default)]
+    prefix: String,
+    #[serde(default)]
+    target_prefix: String,
+    #[serde(default)]
+    source_prefix: String,
+    #[serde(default)]
+    flatten: bool,
+    #[serde(default)]
+    suffixes: Option<Vec<String>>,
+    #[serde(default)]
+    io: Option<(u64, u64)>,
+    #[serde(default, rename = "use")]
+    use_template: Option<String>,
+    #[serde(default)]
+    rows: Option<Vec<serde_json::Value>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ItemsDirective {
+    #[serde(default, rename = "for")]
+    bindings: Vec<Binding>,
+    #[serde(default)]
+    prefix: String,
+    items: Vec<serde_json::Value>,
+}
+
+impl TryFrom<TableRepr> for Table {
+    type Error = String;
+
+    fn try_from(repr: TableRepr) -> std::result::Result<Self, Self::Error> {
+        let empty = BTreeMap::new();
+        let optional = expand_optional(&repr.optional, &empty)?;
+        let mut components = Vec::with_capacity(repr.components.len());
+        for c in repr.components {
+            components.push(Component {
+                name: c.name,
+                prefix: c.prefix,
+                folders: c.folders,
+                cast: c.cast,
+                config_from: c.config_from,
+                drop: c.drop,
+                optional: expand_optional(&c.optional, &empty)?,
+                expect: expand_expect(c.expect, &empty)?,
+                rows: expand_rows(&c.rows, &repr.templates, &empty, 0)?,
+                keep: expand_rows(&c.keep, &repr.templates, &empty, 0)?,
+                modules_to_save: c.modules_to_save,
+            });
         }
-        for text in texts {
-            out.push(serde_json::from_str(&text).map_err(D::Error::custom)?);
+        Ok(Table {
+            name: repr.name,
+            reference: repr.reference,
+            producers: repr.producers,
+            named: repr.named,
+            lora: repr.lora,
+            files: repr.files,
+            keep_config: repr.keep_config,
+            constants: repr.constants,
+            optional,
+            components,
+        })
+    }
+}
+
+/// Evaluate a linear integer expression over loop variables (`i`, `i+1`, `3*i+2`, `2*i+j-1`).
+fn eval_linear_expr(expr: &str, env: &BTreeMap<String, i64>) -> std::result::Result<i64, String> {
+    let s: String = expr.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if s.is_empty() {
+        return Err("empty placeholder expression".into());
+    }
+    let bytes = s.as_bytes();
+    let mut pos = 0;
+    let mut total: i64 = 0;
+    while pos < bytes.len() {
+        let mut sign: i64 = 1;
+        if bytes[pos] == b'+' {
+            pos += 1;
+        } else if bytes[pos] == b'-' {
+            sign = -1;
+            pos += 1;
+        }
+        let start = pos;
+        while pos < bytes.len() && bytes[pos] != b'+' && bytes[pos] != b'-' {
+            pos += 1;
+        }
+        let term = &s[start..pos];
+        if term.is_empty() {
+            return Err(format!("invalid term in placeholder {expr:?}"));
+        }
+        let mut val: i64 = 1;
+        for factor in term.split('*') {
+            let n = if let Ok(lit) = factor.parse::<i64>() {
+                lit
+            } else if let Some(&bound) = env.get(factor) {
+                bound
+            } else {
+                return Err(format!("unknown loop variable {factor:?} in {expr:?}"));
+            };
+            val = val
+                .checked_mul(n)
+                .ok_or_else(|| format!("overflow evaluating {expr:?}"))?;
+        }
+        let signed = sign
+            .checked_mul(val)
+            .ok_or_else(|| format!("overflow evaluating {expr:?}"))?;
+        total = total
+            .checked_add(signed)
+            .ok_or_else(|| format!("overflow evaluating {expr:?}"))?;
+    }
+    Ok(total)
+}
+
+fn subst_str(s: &str, env: &BTreeMap<String, i64>) -> std::result::Result<String, String> {
+    if env.is_empty() || !s.contains('{') {
+        return Ok(s.to_owned());
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let close = after
+            .find('}')
+            .ok_or_else(|| format!("unclosed placeholder in {s:?}"))?;
+        let val = eval_linear_expr(&after[..close], env)?;
+        out.push_str(&val.to_string());
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn subst_json(
+    v: &serde_json::Value,
+    env: &BTreeMap<String, i64>,
+) -> std::result::Result<serde_json::Value, String> {
+    if env.is_empty() {
+        return Ok(v.clone());
+    }
+    match v {
+        serde_json::Value::String(s) => {
+            if s.starts_with('{') && s.ends_with('}') && !s[1..s.len() - 1].contains(['{', '}']) {
+                if let Ok(n) = eval_linear_expr(&s[1..s.len() - 1], env) {
+                    return Ok(serde_json::Value::Number(n.into()));
+                }
+            }
+            Ok(serde_json::Value::String(subst_str(s, env)?))
+        }
+        serde_json::Value::Array(arr) => arr
+            .iter()
+            .map(|x| subst_json(x, env))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map(serde_json::Value::Array),
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, val) in map {
+                out.insert(subst_str(k, env)?, subst_json(val, env)?);
+            }
+            Ok(serde_json::Value::Object(out))
+        }
+        _ => Ok(v.clone()),
+    }
+}
+
+fn iter_bindings(bindings: &[Binding], base: &BTreeMap<String, i64>) -> Vec<BTreeMap<String, i64>> {
+    let mut envs = vec![base.clone()];
+    for binding in bindings {
+        let (var, vals): (&str, Vec<i64>) = match binding {
+            Binding::Two((var, BindingRange::Count(n))) => (var.as_str(), (0..*n).collect()),
+            Binding::Two((var, BindingRange::Values(vs))) => (var.as_str(), vs.clone()),
+            Binding::Span((var, start, end)) => (var.as_str(), (*start..*end).collect()),
+        };
+        let mut next = Vec::with_capacity(envs.len().saturating_mul(vals.len()));
+        for env in &envs {
+            for &v in &vals {
+                let mut cloned = env.clone();
+                cloned.insert(var.to_owned(), v);
+                next.push(cloned);
+            }
+        }
+        envs = next;
+    }
+    envs
+}
+
+fn expand_plain_row(
+    parts: &[serde_json::Value],
+    env: &BTreeMap<String, i64>,
+) -> std::result::Result<Vec<Row>, String> {
+    match parts {
+        [target] => {
+            let raw = target
+                .as_str()
+                .ok_or_else(|| format!("row target must be a string, got {target}"))?;
+            let t = subst_str(raw, env)?;
+            Ok(vec![Row {
+                source: Src::Key(t.clone()),
+                target: t,
+                ops: Ops::default(),
+            }])
+        }
+        [target, second] => {
+            let raw_t = target
+                .as_str()
+                .ok_or_else(|| format!("row target must be a string, got {target}"))?;
+            let t = subst_str(raw_t, env)?;
+            if let Some(raw_s) = second.as_str() {
+                return Ok(vec![Row {
+                    target: t,
+                    source: Src::Key(subst_str(raw_s, env)?),
+                    ops: Ops::default(),
+                }]);
+            }
+            let second_sub = subst_json(second, env)?;
+            if second_sub.get("sha256").is_some() {
+                let raw: Raw = serde_json::from_value(second_sub).map_err(|e| e.to_string())?;
+                Ok(vec![Row {
+                    target: t,
+                    source: Src::Raw(raw),
+                    ops: Ops::default(),
+                }])
+            } else {
+                let ops: Ops = serde_json::from_value(second_sub).map_err(|e| e.to_string())?;
+                Ok(vec![Row {
+                    source: Src::Key(t.clone()),
+                    target: t,
+                    ops,
+                }])
+            }
+        }
+        [target, source, ops] => {
+            let raw_t = target
+                .as_str()
+                .ok_or_else(|| format!("row target must be a string, got {target}"))?;
+            let t = subst_str(raw_t, env)?;
+            let src = if let Some(raw_s) = source.as_str() {
+                Src::Key(subst_str(raw_s, env)?)
+            } else {
+                let raw: Raw =
+                    serde_json::from_value(subst_json(source, env)?).map_err(|e| e.to_string())?;
+                Src::Raw(raw)
+            };
+            let parsed_ops: Ops =
+                serde_json::from_value(subst_json(ops, env)?).map_err(|e| e.to_string())?;
+            Ok(vec![Row {
+                target: t,
+                source: src,
+                ops: parsed_ops,
+            }])
+        }
+        // Legacy 4-element loop row: `[target, source, ops, {"e": n}]`.
+        [target, source, ops, each] => {
+            let each: BTreeMap<String, u64> =
+                serde_json::from_value(each.clone()).map_err(|e| e.to_string())?;
+            let mut envs = vec![env.clone()];
+            for (name, n) in &each {
+                let mut next = Vec::with_capacity(envs.len().saturating_mul(*n as usize));
+                for cur in &envs {
+                    for i in 0..*n {
+                        let mut cloned = cur.clone();
+                        cloned.insert(name.clone(), i as i64);
+                        next.push(cloned);
+                    }
+                }
+                envs = next;
+            }
+            let mut out = Vec::with_capacity(envs.len());
+            let base = [target.clone(), source.clone(), ops.clone()];
+            for cur_env in &envs {
+                out.extend(expand_plain_row(&base, cur_env)?);
+            }
+            Ok(out)
+        }
+        _ => Err(format!("invalid converter row with {} elements", parts.len())),
+    }
+}
+
+/// Expands a component's structural row list (plain rows, indexed `for` loops, prefixes,
+/// `flatten`, `suffixes`, inherited `io`, and table-level `templates`).
+fn expand_rows(
+    items: &[serde_json::Value],
+    templates: &BTreeMap<String, Vec<serde_json::Value>>,
+    env: &BTreeMap<String, i64>,
+    depth: usize,
+) -> std::result::Result<Vec<Row>, String> {
+    if depth > 16 {
+        return Err("converter template recursion depth exceeded".into());
+    }
+    let mut out = Vec::new();
+    for item in items {
+        match item {
+            serde_json::Value::Array(parts) => {
+                out.extend(expand_plain_row(parts, env)?);
+            }
+            serde_json::Value::Object(_) => {
+                let dir: RowDirective =
+                    serde_json::from_value(item.clone()).map_err(|e| e.to_string())?;
+                for cur_env in iter_bindings(&dir.bindings, env) {
+                    let mut inner = Vec::new();
+                    if let Some(name) = &dir.use_template {
+                        let tpl = templates
+                            .get(name)
+                            .ok_or_else(|| format!("unknown converter template {name:?}"))?;
+                        inner.extend(expand_rows(tpl, templates, &cur_env, depth + 1)?);
+                    }
+                    if let Some(sub) = &dir.rows {
+                        inner.extend(expand_rows(sub, templates, &cur_env, depth + 1)?);
+                    }
+                    let p = subst_str(&dir.prefix, &cur_env)?;
+                    let tp = format!("{p}{}", subst_str(&dir.target_prefix, &cur_env)?);
+                    let sp = format!("{p}{}", subst_str(&dir.source_prefix, &cur_env)?);
+                    for mut row in inner {
+                        if dir.flatten {
+                            if let Src::Key(ref mut s) = row.source {
+                                *s = s.replace('.', "_");
+                            }
+                        }
+                        if !tp.is_empty() {
+                            row.target = format!("{tp}{}", row.target);
+                        }
+                        if !sp.is_empty() {
+                            if let Src::Key(ref mut s) = row.source {
+                                *s = format!("{sp}{s}");
+                            }
+                        }
+                        if let Some(io) = dir.io {
+                            if row.ops.io.is_none() {
+                                row.ops.io = Some(io);
+                            }
+                        }
+                        if let Some(suffixes) = &dir.suffixes {
+                            for raw_suf in suffixes {
+                                let suf = subst_str(raw_suf, &cur_env)?;
+                                let mut cloned = row.clone();
+                                cloned.target.push_str(&suf);
+                                if let Src::Key(ref mut s) = cloned.source {
+                                    s.push_str(&suf);
+                                }
+                                out.push(cloned);
+                            }
+                        } else {
+                            out.push(row);
+                        }
+                    }
+                }
+            }
+            other => return Err(format!("invalid converter row entry: {other}")),
         }
     }
     Ok(out)
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(from = "RowRepr")]
+fn expand_optional(
+    items: &[serde_json::Value],
+    env: &BTreeMap<String, i64>,
+) -> std::result::Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for item in items {
+        match item {
+            serde_json::Value::String(s) => out.push(subst_str(s, env)?),
+            serde_json::Value::Object(_) => {
+                let dir: ItemsDirective =
+                    serde_json::from_value(item.clone()).map_err(|e| e.to_string())?;
+                for cur_env in iter_bindings(&dir.bindings, env) {
+                    let p = subst_str(&dir.prefix, &cur_env)?;
+                    for entry in expand_optional(&dir.items, &cur_env)? {
+                        out.push(format!("{p}{entry}"));
+                    }
+                }
+            }
+            other => return Err(format!("invalid optional entry: {other}")),
+        }
+    }
+    Ok(out)
+}
+
+fn expand_expect_items(
+    items: &[serde_json::Value],
+    env: &BTreeMap<String, i64>,
+    prefix: &str,
+    out: &mut BTreeMap<String, Vec<u64>>,
+) -> std::result::Result<(), String> {
+    for item in items {
+        match item {
+            serde_json::Value::Array(_) => {
+                let (key, shape): (String, Vec<u64>) =
+                    serde_json::from_value(item.clone()).map_err(|e| e.to_string())?;
+                out.insert(format!("{prefix}{}", subst_str(&key, env)?), shape);
+            }
+            serde_json::Value::Object(_) => {
+                let dir: ItemsDirective =
+                    serde_json::from_value(item.clone()).map_err(|e| e.to_string())?;
+                for cur_env in iter_bindings(&dir.bindings, env) {
+                    let next_prefix = format!("{prefix}{}", subst_str(&dir.prefix, &cur_env)?);
+                    expand_expect_items(&dir.items, &cur_env, &next_prefix, out)?;
+                }
+            }
+            other => return Err(format!("invalid expect entry: {other}")),
+        }
+    }
+    Ok(())
+}
+
+fn expand_expect(
+    repr: ExpectRepr,
+    env: &BTreeMap<String, i64>,
+) -> std::result::Result<BTreeMap<String, Vec<u64>>, String> {
+    match repr {
+        ExpectRepr::Map(m) => Ok(m),
+        ExpectRepr::List(items) => {
+            let mut out = BTreeMap::new();
+            expand_expect_items(&items, env, "", &mut out)?;
+            Ok(out)
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct Row {
     pub target: String,
     pub source: Src,
     pub ops: Ops,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum RowRepr {
-    Same((String,)),
-    Rename((String, Src)),
-    Op((String, Src, Ops)),
-}
-
-impl From<RowRepr> for Row {
-    fn from(r: RowRepr) -> Row {
-        let (target, source, ops) = match r {
-            RowRepr::Same((k,)) => (k.clone(), Src::Key(k), Ops::default()),
-            RowRepr::Rename((t, s)) => (t, s, Ops::default()),
-            RowRepr::Op((t, s, o)) => (t, s, o),
-        };
-        Row {
-            target,
-            source,
-            ops,
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum Src {
     Key(String),
@@ -263,7 +683,7 @@ pub(crate) enum Src {
     Raw(Raw),
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Raw {
     pub sha256: String,
@@ -2072,5 +2492,202 @@ mod tests {
         assert!(!alt_fp8.is_square_transpose());
         assert_eq!(alt_fp8.parts[0].read.runs.count(), 1);
         assert_eq!(alt_fp8.parts[0].read.runs.run, 16);
+    }
+
+    #[test]
+    fn structural_pattern_directives_expand_loops_templates_flatten_suffixes_and_io() {
+        let table: Table = serde_json::from_str(
+            r#"{
+                "name": "fixture.patterns",
+                "templates": {
+                    "attn": [
+                        {"io": [64, 64], "rows": [["to_q"], ["to_k"], ["to_v"]]},
+                        ["to_out.0", "to_out", {"io": [64, 64]}]
+                    ]
+                },
+                "components": [
+                    {
+                        "name": "transformer",
+                        "optional": [
+                            "extra.weight",
+                            {"for": [["i", 2]], "prefix": "blocks.{i}.", "items": ["norm_q.weight", "norm_k.weight"]}
+                        ],
+                        "expect": [
+                            ["top.weight", [64]],
+                            {"for": [["i", 2]], "prefix": "blocks.{i}.", "items": [["qkv.weight", [192, 64]]]}
+                        ],
+                        "rows": [
+                            {"for": [["i", 2]], "prefix": "blocks.{i}.attn.", "use": "attn"},
+                            {"for": [["i", 1, 3]], "target_prefix": "layers.{i}.", "source_prefix": "src.{2*i-1}.", "suffixes": [".weight", ".bias"], "rows": [["proj"]]},
+                            {"for": [["i", [0, 3]], ["j", 2]], "rows": [["grid.{i}.{j}.w", "flat.{3*i+j}.w", {"take": [0, ["{j}"]]}]]},
+                            ["legacy.{e}.w", "src.{e}.w", {"take": [0, ["{e}"]]}, {"e": 2}]
+                        ]
+                    },
+                    {
+                        "name": "transformer",
+                        "prefix": "lora_unet_",
+                        "rows": [
+                            {"flatten": true, "rows": [{"for": [["i", 2]], "prefix": "blocks.{i}.attn.", "use": "attn"}]}
+                        ]
+                    }
+                ]
+            }"#,
+        )
+        .expect("structural pattern table parses");
+
+        let c0 = &table.components[0];
+        assert_eq!(
+            c0.optional,
+            [
+                "extra.weight",
+                "blocks.0.norm_q.weight",
+                "blocks.0.norm_k.weight",
+                "blocks.1.norm_q.weight",
+                "blocks.1.norm_k.weight",
+            ]
+        );
+        assert_eq!(c0.expect.len(), 3);
+        assert_eq!(c0.expect.get("top.weight"), Some(&vec![64]));
+        assert_eq!(c0.expect.get("blocks.1.qkv.weight"), Some(&vec![192, 64]));
+
+        // 8 template rows + 4 suffix rows + 4 nested 2D grid rows + 2 legacy rows = 18 rows.
+        assert_eq!(c0.rows.len(), 18);
+        assert_eq!(c0.rows[0].target, "blocks.0.attn.to_q");
+        assert_eq!(c0.rows[0].key(), Some("blocks.0.attn.to_q"));
+        assert_eq!(c0.rows[0].ops.io, Some((64, 64)));
+        assert_eq!(c0.rows[7].target, "blocks.1.attn.to_out.0");
+        assert_eq!(c0.rows[7].key(), Some("blocks.1.attn.to_out"));
+        assert_eq!(c0.rows[8].target, "layers.1.proj.weight");
+        assert_eq!(c0.rows[8].key(), Some("src.1.proj.weight"));
+        assert_eq!(c0.rows[11].target, "layers.2.proj.bias");
+        assert_eq!(c0.rows[11].key(), Some("src.3.proj.bias"));
+        assert_eq!(c0.rows[14].target, "grid.3.0.w");
+        assert_eq!(c0.rows[14].key(), Some("flat.9.w"));
+        assert_eq!(c0.rows[15].target, "grid.3.1.w");
+        assert_eq!(c0.rows[15].key(), Some("flat.10.w"));
+        assert_eq!(c0.rows[15].ops.take, Some((0, vec![1])));
+        assert_eq!(c0.rows[17].target, "legacy.1.w");
+        assert_eq!(c0.rows[17].ops.take, Some((0, vec![1])));
+
+        // `flatten: true` flattens `.` to `_` on inner source keys.
+        let c1 = &table.components[1];
+        assert_eq!(c1.rows.len(), 8);
+        assert_eq!(c1.rows[0].target, "blocks.0.attn.to_q");
+        assert_eq!(c1.rows[0].key(), Some("blocks_0_attn_to_q"));
+        assert_eq!(c1.rows[3].target, "blocks.0.attn.to_out.0");
+        assert_eq!(c1.rows[3].key(), Some("blocks_0_attn_to_out"));
+
+        // Cycle guard & unknown template both fail loudly.
+        let cycle = serde_json::from_str::<Table>(
+            r#"{"name":"cycle","templates":{"a":[{"use":"a"}]},"components":[{"name":"c","rows":[{"use":"a"}]}]}"#,
+        );
+        assert!(cycle.is_err(), "recursive template cycle must be rejected");
+        let missing = serde_json::from_str::<Table>(
+            r#"{"name":"missing","components":[{"name":"c","rows":[{"use":"nope"}]}]}"#,
+        );
+        assert!(missing.is_err(), "unknown template reference must be rejected");
+    }
+
+    #[test]
+    fn all_23_builtin_converters_expand_with_exact_counts_and_spot_checks() {
+        let all = tables();
+        assert_eq!(all.len(), 23);
+
+        let expected: &[(&str, usize, usize)] = &[
+            ("anima.diffusion_model", 2, 685),
+            ("anima.lora", 9, 4549),
+            ("anima.single_file", 4, 1189),
+            ("fibo2.lora", 6, 2765),
+            ("flux2.lora", 6, 1867),
+            ("flux3klein.lora", 6, 2672),
+            ("h3.comfy", 1, 638),
+            ("h3.latent_upscaler", 1, 322),
+            ("h3.lora", 1, 1030),
+            ("h3.native", 1, 638),
+            ("ipadapter.sdxl", 2, 195),
+            ("krea2.comfy", 1, 430),
+            ("krea2.lora", 6, 2240),
+            ("krea2.native", 1, 430),
+            ("ltx2.lora", 6, 11478),
+            ("moss.lora", 6, 1992),
+            ("moss.text_encoder", 1, 759),
+            ("qwen3vl.comfy", 1, 713),
+            ("qwenimage21.comfy", 1, 297),
+            ("qwenimage21.lora", 6, 1680),
+            ("relayvsr", 2, 1034),
+            ("sdxl.lora", 3, 1851),
+            ("sdxl.single_file", 4, 2641),
+        ];
+        let mut total_rows = 0usize;
+        for &(name, comp_count, row_count) in expected {
+            let t = all
+                .iter()
+                .find(|t| t.name == name)
+                .unwrap_or_else(|| panic!("missing built-in converter {name}"));
+            assert_eq!(t.components.len(), comp_count, "{name} component count");
+            let got: usize = t.components.iter().map(|c| c.rows.len()).sum();
+            assert_eq!(got, row_count, "{name} expanded row count");
+            total_rows += got;
+        }
+        assert_eq!(total_rows, 42_095);
+
+        // Verify expect & optional loop expansion on h3 and qwenimage21.
+        for h3_name in ["h3.comfy", "h3.native"] {
+            let h3 = all.iter().find(|t| t.name == h3_name).unwrap();
+            assert_eq!(h3.components[0].expect.len(), 156, "{h3_name} expect count");
+            assert_eq!(
+                h3.components[0].expect.get("blocks.49.mlp.fc1.weight"),
+                Some(&vec![28672, 5376])
+            );
+            let swiglu = h3.components[0]
+                .rows
+                .iter()
+                .find(|r| r.target == "transformer_blocks.10.ff.net.0.proj.weight")
+                .expect("h3 SwiGLU half-swap row");
+            assert_eq!(swiglu.key(), Some("blocks.10.mlp.fc1.weight"));
+            assert_eq!(swiglu.ops.take, Some((0, vec![1, 0])));
+        }
+
+        let qwen_lora = all.iter().find(|t| t.name == "qwenimage21.lora").unwrap();
+        assert_eq!(qwen_lora.components[5].optional.len(), 65);
+        assert!(qwen_lora.components[5]
+            .optional
+            .iter()
+            .any(|k| k == "transformer_blocks.31.attn.norm_k.weight"));
+
+        // Spot-check key/source/io/ops across LoRA and base converters.
+        let ltx = all.iter().find(|t| t.name == "ltx2.lora").unwrap();
+        let ltx_flat = &ltx.components[3]; // lora_unet_
+        assert_eq!(ltx_flat.prefix, "lora_unet_");
+        let ltx_row = ltx_flat
+            .rows
+            .iter()
+            .find(|r| {
+                r.target == "transformer_blocks.47.attn2.to_out.0"
+                    && r.key() == Some("transformer_blocks_47_attn2_to_out_0")
+            })
+            .expect("ltx2.lora flattened block 47 row");
+        assert_eq!(ltx_row.ops.io, Some((4096, 4096)));
+
+        let h3_lora = all.iter().find(|t| t.name == "h3.lora").unwrap();
+        let h3_curve = h3_lora.components[0]
+            .rows
+            .iter()
+            .find(|r| {
+                r.target == "transformer_blocks.49.adaln_curve"
+                    && r.key() == Some("diffusion_model.blocks.49.adaln_proj.linear")
+            })
+            .expect("h3.lora curve row");
+        assert_eq!(h3_curve.ops.io, Some((8, 96768)));
+        assert_eq!(h3_curve.ops.table.as_deref(), Some("adaln_t_table"));
+
+        let sdxl = all.iter().find(|t| t.name == "sdxl.single_file").unwrap();
+        let te2_k = sdxl.components[1]
+            .rows
+            .iter()
+            .find(|r| r.target == "text_model.encoder.layers.16.self_attn.k_proj.weight")
+            .expect("sdxl te2 fused QKV split row");
+        assert_eq!(te2_k.key(), Some("transformer.resblocks.16.attn.in_proj_weight"));
+        assert_eq!(te2_k.ops.take, Some((0, vec![1])));
     }
 }

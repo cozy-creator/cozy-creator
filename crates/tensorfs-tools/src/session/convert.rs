@@ -1,18 +1,29 @@
 //! Async ownership and Result callbacks around the existing import engine.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
 
-use crate::failure::{fail, Failure, Kind, Result};
+use crate::failure::{fail, Kind, Result};
+
+#[cfg(feature = "import")]
+use std::sync::mpsc;
+
+#[cfg(feature = "import")]
+use crate::failure::Failure;
+#[cfg(feature = "import")]
 use crate::format::{Body, Tree};
+#[cfg(feature = "import")]
 use crate::import::{self, remote::Access};
 
+#[cfg(feature = "import")]
 use super::{from_native, Checkpoint, Client, NativeProvider};
 
 /// A failing callback stops conversion before finalization starts.
+#[cfg(feature = "import")]
 pub type ConvertProgress<'a> = dyn Fn(&str, u64, u64) -> Result<()> + Sync + 'a;
 
 /// Options for `convert_to_cozytensors`: the converter, the source variant and a progress callback.
+#[cfg(feature = "import")]
 #[derive(Default)]
 pub struct Convert<'a> {
     pub converter: Option<&'a str>,
@@ -67,9 +78,12 @@ impl ConversionControl {
     }
 }
 
+#[cfg(feature = "import")]
 type Control = ConversionControl;
 
+#[cfg(feature = "import")]
 struct CancelOnDrop(Arc<Control>);
+#[cfg(feature = "import")]
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         // No wait, filesystem cleanup, runtime creation or callback from Drop.
@@ -77,6 +91,7 @@ impl Drop for CancelOnDrop {
     }
 }
 
+#[cfg(feature = "import")]
 struct Event {
     stage: String,
     held: u64,
@@ -87,6 +102,7 @@ struct Event {
 /// Borrowed callbacks stay on the awaiting caller; the worker sees only an owned event/ack
 /// channel. Returning a callback error waits for the worker to stop, preserving its exact
 /// family/detail. Dropping the future releases pending acks and wakes stalled native I/O.
+#[cfg(feature = "import")]
 async fn blocking<T: Send + 'static>(
     control: Arc<Control>,
     progress: Option<&ConvertProgress<'_>>,
@@ -118,6 +134,7 @@ async fn blocking<T: Send + 'static>(
     }
 }
 
+#[cfg(feature = "import")]
 fn import_access(client: &Client, control: &Control) -> Result<Access> {
     let runtime = tokio::runtime::Handle::try_current().map_err(|_| Failure {
         kind: Kind::Unsupported,
@@ -139,6 +156,7 @@ fn import_access(client: &Client, control: &Control) -> Result<Access> {
 /// Convert into the managed store with the same native Writer, layouts and byte engine.
 /// Callbacks may refuse until finalization starts; an atomic commit already in progress
 /// cannot be undone by dropping its awaiting future.
+#[cfg(feature = "import")]
 pub async fn convert_to_cozytensors(
     client: &Client,
     sources: &[String],

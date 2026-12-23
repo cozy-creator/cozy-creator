@@ -3,7 +3,7 @@
 use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptDialectSpec, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
 use serde_json::Value;
 
-use crate::shared::{IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
+use crate::shared::{GGML_DEFAULT_EXCLUDES, IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate", summary = "Anima Base 1.0 image, as a WebP: from words, an inpaint control map, or a start picture.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead.", "strength" => "Use `denoise` instead of `strength`."))]
@@ -210,7 +210,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "fp8",
         lane: "fp8",
-        module: "anima",
         export: "FP8",
         fingerprint: "sha256:21f31dbda0a9da110d6dad86ef394ce8cdaa22d162ed6bc0b8ca38591af6c72d",
         calibrate: None,
@@ -233,7 +232,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "int8",
         lane: "int8",
-        module: "anima",
         export: "INT8",
         fingerprint: "sha256:ec83b781c9bf0690c27fb502530a8c04fd59f41bdc53791f50d2d53c115226a2",
         calibrate: None,
@@ -247,7 +245,7 @@ const RECIPES: &[RecipeSpec] = &[
             encoding: "int8.convrot",
             components: &["transformer", "text_encoder"],
             include: &["transformer.transformer_blocks.*.attn[12].to_[qkv].weight", "transformer.transformer_blocks.*.attn[12].to_out.0.weight", "transformer.transformer_blocks.*.ff.net.*weight", "text_encoder.layers.*.self_attn.[qkvo]_proj.weight", "text_encoder.layers.*.mlp.*_proj.weight"],
-            exclude: &["*visual.*", "*vision_tower.*", "*vision_model.*", "*multi_modal_projector.*", "*mm_projector.*", "*embed_vision.*", "*embed_audio.*", "*mlp.gate.weight", "*shared_expert_gate.weight", "*block_sparse_moe.gate.weight"],
+            exclude: GGML_DEFAULT_EXCLUDES,
             encodings: &[
                 ("text_encoder.*", "ggml.q8_0"),
             ],

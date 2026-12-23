@@ -21,7 +21,7 @@ needs.workspace = true
 str0m = { version = "0.24", default-features = false, features = ["aws-lc-rs"] }
 reqwest.workspace = true
 tensorfs = { workspace = true, features = ["net"] }
-tensorfs-tools.workspace = true
+tensorfs-tools = { workspace = true, features = ["import"] }
 tempfile.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }

@@ -6,9 +6,16 @@ edition = "2021"
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = ["import"]
+# Offline ETL import/export tables (`converters`, `carriers`, `gguf_names`, `keeps`, `orders`).
+# Disabled on runtime inference workers (`cozy-runtime`) so they never link offline ETL tables.
+import = []
+
 [[bin]]
 name = "tfs"
 path = "src/bin/tfs/main.rs"
+required-features = ["import"]
 
 [dependencies]
 base64.workspace = true
