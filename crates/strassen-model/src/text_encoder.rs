@@ -400,6 +400,27 @@ pub trait TextEncoderService: Send + Sync {
         self.encode_with_tags(req)
     }
 
+    /// The host retains exclusive access to its session for the duration of a nested encode.
+    /// A provider that does no device work need not consult the parent at all.
+    #[doc(hidden)]
+    fn encode_with_tags_scoped(
+        &self,
+        req: &TextEncodeRequest,
+        on_stage: &mut (dyn FnMut(&str) + Send),
+        _parent: Option<&mut strassen::author::session::EncoderParent<'_>>,
+    ) -> Result<(TextEncodeOutput, Vec<u8>)> {
+        self.encode_with_tags_and_stage(req, on_stage)
+    }
+
+    #[doc(hidden)]
+    fn encode_batch_scoped(
+        &self,
+        reqs: &[TextEncodeRequest],
+        _parent: Option<&mut strassen::author::session::EncoderParent<'_>>,
+    ) -> Result<Vec<TextEncodeOutput>> {
+        self.encode_batch(reqs)
+    }
+
     /// Returns `true` when the text encoder executes on a GPU disjoint from `dit_device`, allowing
     /// concurrent TE + VAE reference encoding without contending for the same GPU.
     fn is_disjoint_from_device(&self, _dit_device: i32) -> bool {
@@ -411,8 +432,9 @@ pub trait TextEncoderService: Send + Sync {
         false
     }
 
-    /// Advisory GPU VRAM footprint (bytes) of this text encoder when running on the same device
-    /// as the caller (`0` when unknown, external, or host-only).
+    /// Legacy advisory metadata (`0` when unknown, external, or host-only). Never used to
+    /// reserve, allocate, or evict GPU memory; native encoders request space from their selected
+    /// graph plan via `encode_with_tags_scoped` / `encode_batch_scoped`.
     fn estimated_vram_bytes(&self) -> u64 {
         0
     }

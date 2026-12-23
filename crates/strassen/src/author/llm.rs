@@ -2602,6 +2602,11 @@ impl LlmPrefixCache {
         }
     }
 
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     pub(crate) fn lookup_best(&mut self, query: &LlmPrefixQuery) -> Option<CachedPrefixHit> {
         let query_cand = PrefixCandidate {
             authority_scope: query.authority_scope.as_deref(),

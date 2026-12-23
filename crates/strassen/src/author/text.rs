@@ -399,20 +399,38 @@ pub struct EncodedHostOutput {
     pub meta: TextMeta,
 }
 
-/// Host-side role-bound text/multimodal encoder test-double seam backing legacy mock tests in
-/// `SessionRequestHost` (NEVER exported in `strassen::prelude`).
-///
-/// Real native LLM encoders execute directly on device through `TextEncode::model` on the active
-/// `Request<'r>` / `AuthorSession` without implementing this trait.
+/// Host-only role for a separately mounted encoder or an external provider.
+/// Direct encoders use the active session without going through this bridge.
 pub trait TextEncoderRole: Send + Sync {
     /// Canonical backend identity included in conditioning cache keys & receipts.
     fn backend_id(&self) -> &str;
 
-    /// Advisory GPU VRAM footprint (bytes) needed by an external host text encoder so
-    /// `SessionRequestHost` can release idle pinned weights from the calling session before
-    /// invoking the external encoder on tight-VRAM GPUs (`0` = unknown / no pre-reclaim needed).
+    /// Legacy advisory metadata. Never used to reserve, allocate or evict.
     fn required_vram_bytes(&self) -> u64 {
         0
+    }
+
+    /// Only a native encoder submitting a concrete plan needs the borrow.
+    #[doc(hidden)]
+    fn encode_scoped(
+        &self,
+        role: &str,
+        spec: &TextEncode<'_>,
+        artifacts: &ArtifactStore,
+        _parent: Option<&mut super::session::EncoderParent<'_>>,
+    ) -> AuthorResult<EncodedHostOutput> {
+        self.encode(role, spec, artifacts)
+    }
+
+    #[doc(hidden)]
+    fn encode_batch_scoped(
+        &self,
+        role: &str,
+        specs: &[TextEncode<'_>],
+        artifacts: &ArtifactStore,
+        _parent: Option<&mut super::session::EncoderParent<'_>>,
+    ) -> AuthorResult<Vec<EncodedHostOutput>> {
+        self.encode_batch(role, specs, artifacts)
     }
 
     /// Encode a single prompt + ordered media handles into structured host tensors & metadata.

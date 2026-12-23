@@ -421,7 +421,9 @@ fn compute_monotonic_usable_vram(
     capped.saturating_sub(reserve)
 }
 
-fn build_engine_budget(
+/// Apply the same device budget and measured workspace allowance for nested services.
+#[doc(hidden)]
+pub fn build_engine_budget(
     engine: &Engine,
     vram_cap_bytes: Option<u64>,
     steps_hint: usize,
@@ -791,15 +793,21 @@ impl TextEncoderRole for RunCtxTextEncoderRole<'_, '_, '_> {
         &self.backend_id
     }
 
-    fn required_vram_bytes(&self) -> u64 {
-        self.service.estimated_vram_bytes()
-    }
-
     fn encode(
         &self,
         role: &str,
         spec: &TextEncode<'_>,
         artifacts: &ArtifactStore,
+    ) -> AuthorResult<EncodedHostOutput> {
+        self.encode_scoped(role, spec, artifacts, None)
+    }
+
+    fn encode_scoped(
+        &self,
+        role: &str,
+        spec: &TextEncode<'_>,
+        artifacts: &ArtifactStore,
+        parent: Option<&mut strassen::author::session::EncoderParent<'_>>,
     ) -> AuthorResult<EncodedHostOutput> {
         let enc_req = build_text_encode_request(spec, self.template.as_ref(), artifacts)?;
         let sink = self.sink;
@@ -814,7 +822,7 @@ impl TextEncoderRole for RunCtxTextEncoderRole<'_, '_, '_> {
         };
         let (out, tags) = self
             .service
-            .encode_with_tags_and_stage(&enc_req, &mut on_stage)
+            .encode_with_tags_scoped(&enc_req, &mut on_stage, parent)
             .map_err(|e| match e {
                 ModelError::Cancelled => AuthorError::Cancelled,
                 other => AuthorError::InvalidOp {
@@ -831,6 +839,16 @@ impl TextEncoderRole for RunCtxTextEncoderRole<'_, '_, '_> {
         specs: &[TextEncode<'_>],
         artifacts: &ArtifactStore,
     ) -> AuthorResult<Vec<EncodedHostOutput>> {
+        self.encode_batch_scoped(role, specs, artifacts, None)
+    }
+
+    fn encode_batch_scoped(
+        &self,
+        role: &str,
+        specs: &[TextEncode<'_>],
+        artifacts: &ArtifactStore,
+        parent: Option<&mut strassen::author::session::EncoderParent<'_>>,
+    ) -> AuthorResult<Vec<EncodedHostOutput>> {
         let mut reqs = Vec::with_capacity(specs.len());
         for spec in specs {
             reqs.push(build_text_encode_request(
@@ -839,7 +857,7 @@ impl TextEncoderRole for RunCtxTextEncoderRole<'_, '_, '_> {
                 artifacts,
             )?);
         }
-        let outs = self.service.encode_batch(&reqs).map_err(|e| match e {
+        let outs = self.service.encode_batch_scoped(&reqs, parent).map_err(|e| match e {
             ModelError::Cancelled => AuthorError::Cancelled,
             other => AuthorError::InvalidOp {
                 op: "Request::encode_texts".into(),

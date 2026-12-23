@@ -28,6 +28,7 @@ use strassen::author::{
     ArtifactStore, AuthorError, AuthorSession, CheckpointWeightStore, HostTensor, LayerPack, Media,
     OperationId, Overflow, RationalFps, RequestSpec, Tap, Taps, TextEncode, TokenKind, VideoSpec,
 };
+use strassen::author::session::EncoderParent;
 use strassen::ctx::StepCtx;
 use strassen::diffusion::f32_to_bf16_bits;
 use strassen::engine::Engine;
@@ -58,9 +59,6 @@ const DEFAULT_MEDIA_MARKER: &str = "<__media__>";
 
 /// Logical weight slot name inside the TE's dedicated [`CheckpointWeightStore`].
 const TE_SLOT_NAME: &str = "text_encoder";
-
-const GIB: u64 = 1024 * 1024 * 1024;
-const MIB: u64 = 1024 * 1024;
 
 /// Model families whose prompts are encoded by an LLM text encoder.
 pub const LLM_TEXT_ENCODER_FAMILIES: &[&str] = &[
@@ -290,18 +288,6 @@ impl ResolvedNativeTeSource {
                 ..
             } => inspect_cozytensors_te_arch(checkpoint, component.as_deref()),
             Self::GgufFile { path, .. } => inspect_gguf_te_arch(path),
-        }
-    }
-
-    /// Approximate on-disk / device weight footprint (bytes) for pre-encode VRAM headroom sizing.
-    pub fn approx_weight_bytes(&self) -> u64 {
-        match self {
-            Self::Cozytensors { checkpoint, .. } => checkpoint
-                .header()
-                .objects()
-                .map(|o| o.length)
-                .fold(0u64, u64::saturating_add),
-            Self::GgufFile { path, .. } => std::fs::metadata(path).map_or(0, |m| m.len()),
         }
     }
 
@@ -588,60 +574,6 @@ pub fn probe_engine_has_ggml_ops(engine: &Arc<Engine>) -> bool {
 // 2. Native `strassen-llm` Service (`StrassenNativeTeService`) & Warm Cache
 // ============================================================================
 
-fn resolve_te_hardware_budget(engine: &Engine, vram_cap_bytes: Option<u64>) -> HardwareBudget {
-    let mut live_free = engine
-        .mem_info()
-        .map(|(used, total)| total.saturating_sub(used))
-        .filter(|&b| b > 0);
-    // When CUDA free VRAM is tight (< 4 GiB), ask the device's single-authority `varena`
-    // manager to reclaim idle `WarmCache` / cold weight pools first so an idle DiT/VAE cache
-    // never starves the in-process native text encoder (`GEMINI-NEXT-9` §2.2).
-    #[cfg(feature = "cuda")]
-    if engine.is_cuda()
-        && live_free.is_some_and(|free| free < 4 * GIB)
-        && let Some(mgr) = varena::GpuMemoryManager::get(engine.device_ordinal())
-    {
-        let target = (4 * GIB) as usize;
-        if let Ok(report) = mgr.reclaim(target)
-            && report.reclaimed_bytes > 0
-        {
-            live_free = engine
-                .mem_info()
-                .map(|(used, total)| total.saturating_sub(used))
-                .filter(|&b| b > 0);
-        }
-    }
-    let engine_budget = Some(engine.vram_budget_bytes()).filter(|&b| b > 0);
-
-    let raw_usable = if engine.is_cuda() {
-        match (live_free, engine_budget) {
-            (Some(free), Some(eng)) => {
-                // Leave a modest 1.5 GiB safety reserve for driver/cuDNN scratch when live free is known.
-                let safe_free = free.saturating_sub(1536 * MIB).max(512 * MIB);
-                safe_free.min(eng)
-            }
-            (Some(free), None) => free.saturating_sub(1536 * MIB).max(512 * MIB),
-            (None, Some(eng)) => eng,
-            (None, None) => 4 * GIB,
-        }
-    } else {
-        vram_cap_bytes.unwrap_or(64 * MIB)
-    };
-
-    let usable_vram_bytes = match vram_cap_bytes {
-        Some(cap) if cap > 0 => raw_usable.min(cap),
-        _ => raw_usable,
-    };
-
-    HardwareBudget {
-        usable_vram_bytes,
-        vram_cap_bytes,
-        pcie_h2d_gbps: 16.0,
-        steps: 1,
-        block_compute_ms_hint: 1.0,
-    }
-}
-
 /// Stateless-per-request in-process text encoder powered by [`strassen_llm`] (`qwen3`,
 /// `qwen3_vl`, `qwen3_5`) executing inside `engine`'s `varena` pool via [`AuthorSession`] +
 /// [`LiveExecBackend`] (`cr-445`).
@@ -717,7 +649,8 @@ impl StrassenNativeTeService {
             LiveExecBackend::with_config(Arc::clone(&engine), cfg)
         };
         backend.set_pinned_dma_config(PinnedDmaConfig::default());
-        let budget = resolve_te_hardware_budget(&engine, vram_cap_bytes);
+        let budget = strassen_model::author_host::build_engine_budget(&engine, vram_cap_bytes, 1)
+            .map_err(|e| Error::Config(e.to_string()))?;
         let spec = RequestSpec::new(1, OperationId::new("strassen-llm", "native-te"), budget);
         let mut session = AuthorSession::with_backend(backend, spec);
         session.rebind_weights(Arc::clone(&store));
@@ -752,10 +685,11 @@ impl StrassenNativeTeService {
                         tracing::info!(
                             device = dev,
                             arch = arch_name,
-                            freed_mib = before / (1024 * 1024),
+                            retired_mib = before / (1024 * 1024),
                             "varena WarmCache hook evicted pinned native TE weights"
                         );
-                        before
+                        // Device buffers are retired asynchronously. Only Varena may credit them.
+                        0
                     },
                 )))
             })
@@ -1209,85 +1143,54 @@ impl StrassenNativeTeService {
         ))
     }
 
-    fn pre_encode_vram_hygiene(&self) {
-        if !self.engine.is_cuda() {
-            return;
-        }
-        let Some((used, total)) = self.engine.mem_info() else {
-            return;
-        };
-        let dev = self.engine.device_ordinal();
-        let free = total.saturating_sub(used);
-        let desired_free = self
-            .mounted
-            .approx_weight_bytes
-            .saturating_add(1536 * MIB)
-            .min(total.saturating_sub(1536 * MIB))
-            .max(2 * GIB);
-        if free < desired_free {
-            crate::media_io::release_engine_ephemera_only(&self.engine);
-            // Reclaim idle image/model weights registered via `varena` WarmCache hooks (including
-            // `HostAuthorSession` pinned DiT/VAE weights) BEFORE sizing `resolve_te_hardware_budget`.
-            let _ = crate::gpu_residency::ensure_free_vram(dev, desired_free);
-            let _ = crate::gpu_residency::reclaim_pending_persistent_vram(dev);
-            let free_after = self
-                .engine
-                .mem_info()
-                .map_or(free, |(u, t)| t.saturating_sub(u));
-            if free_after < 2 * GIB {
-                tracing::info!(
-                    free_mib = free_after / MIB,
-                    desired_free_mib = desired_free / MIB,
-                    approx_te_mib = self.mounted.approx_weight_bytes / MIB,
-                    "StrassenNativeTeService reclaiming idle DiT VMM weights before tight-VRAM text encode"
-                );
-                let _ = self.engine.release_cudnn_scratch();
-                let _ = self.engine.reclaim_own_vmm_weights();
-                let _ = crate::gpu_residency::reclaim_pending_persistent_vram(dev);
-            }
-        }
-    }
-
-    fn post_encode_vram_hygiene(&self, sess: &mut AuthorSession) {
-        // Always release ephemeral TE scratch/arena buffers before returning to DiT.
-        sess.drain_ephemeral_keep_pinned();
-        if !self.engine.is_cuda() {
-            return;
-        }
-        let Some((used, total)) = self.engine.mem_info() else {
-            return;
-        };
-        let free = total.saturating_sub(used);
-        // If TE weights are significant relative to GPU VRAM (e.g. 9+ GiB Qwen3-VL-8B or 25+ GiB
-        // Qwen3-VL-32B on a 24–32 GiB GPU), or a VRAM cap is active, or free VRAM dropped below
-        // half of total GPU memory, unpin TE weights immediately so DiT prefix-pinning and VAE
-        // decode get full VRAM headroom without thrashing or OOM! Smaller TEs remain warm for
-        // back-to-back CFG prompts and are still auto-evicted on demand by our `varena` WarmCache
-        // reclaim hook if any downstream DiT/VAE encounters VRAM pressure.
-        let should_unpin_te = self.vram_cap_bytes.is_some()
-            || self.mounted.approx_weight_bytes > total / 5
-            || free < total / 2;
-        if should_unpin_te {
-            let had_pinned = sess.backend().resident_pinned_weight_count();
+    fn post_encode_vram_hygiene(
+        &self,
+        sess: &mut AuthorSession,
+        has_vram_cap: bool,
+        headroom: u64,
+    ) {
+        // Retain immutable weights until pressure, except when an effective VRAM cap is active
+        // or the TE's resident pinned weights exceed the caller's resume headroom.
+        // Always retire one-shot scratch before the caller imports the hidden states.
+        if has_vram_cap || sess.backend().resident_pinned_bytes() > headroom {
             sess.drain_ephemeral();
-            self.engine.release_ephemeral_buffers();
-            let _ = crate::gpu_residency::trim_gpu_fast(self.engine.device_ordinal());
-            if had_pinned > 0 {
-                tracing::info!(
-                    arch = self.mounted.arch.as_str(),
-                    unpinned_weights = had_pinned,
-                    approx_te_mib = self.mounted.approx_weight_bytes / MIB,
-                    free_before_mib = free / MIB,
-                    total_mib = total / MIB,
-                    "StrassenNativeTeService unpinned TE weights after encode to preserve DiT VRAM headroom"
-                );
-            }
+            let _ = self.engine.flush_pending_persistent_vram();
+        } else {
+            sess.drain_ephemeral_keep_pinned();
         }
     }
 
-    /// Encode `req` via `strassen_llm::{qwen3, qwen3_vl, qwen3_5}` directly on `self.engine`
-    /// inside `varena`, returning `(TextEncodeOutput, token_tags)` (`0` = vision/delimiter,
-    /// `1` = text).
+    fn finish_batch_vram_hygiene(&self, has_vram_cap: bool, headroom: u64) {
+        let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        self.post_encode_vram_hygiene(&mut sess, has_vram_cap, headroom);
+    }
+
+    fn batch_exit_hygiene_target(
+        &self,
+        parent: Option<&EncoderParent<'_>>,
+    ) -> strassen_model::Result<(bool, u64)> {
+        let base = strassen_model::author_host::build_engine_budget(
+            &self.engine,
+            self.vram_cap_bytes,
+            1,
+        )?;
+        match parent {
+            Some(caller) if caller.same_cuda_device(&self.engine) => {
+                let effective_cap =
+                    tighter_vram_cap(base.vram_cap_bytes, caller.budget().vram_cap_bytes);
+                let ceiling = base
+                    .effective_cap_bytes()
+                    .min(caller.budget().effective_cap_bytes());
+                let headroom = ceiling.min(caller.resume_headroom());
+                Ok((effective_cap.is_some(), headroom))
+            }
+            _ => Ok((
+                base.vram_cap_bytes.filter(|&b| b > 0).is_some(),
+                base.effective_cap_bytes(),
+            )),
+        }
+    }
+
     pub fn encode_with_tags(
         &self,
         req: &TextEncodeRequest,
@@ -1300,7 +1203,17 @@ impl StrassenNativeTeService {
     pub fn encode_with_tags_staged(
         &self,
         req: &TextEncodeRequest,
-        mut on_stage: Option<&mut (dyn FnMut(&str) + Send)>,
+        on_stage: Option<&mut (dyn FnMut(&str) + Send)>,
+    ) -> strassen_model::Result<(TextEncodeOutput, Vec<u8>)> {
+        self.encode_scoped(req, on_stage, None, PostEncodeHygieneMode::Final)
+    }
+
+    fn encode_scoped(
+        &self,
+        req: &TextEncodeRequest,
+        on_stage: Option<&mut (dyn FnMut(&str) + Send)>,
+        parent: Option<&mut EncoderParent<'_>>,
+        hygiene: PostEncodeHygieneMode,
     ) -> strassen_model::Result<(TextEncodeOutput, Vec<u8>)> {
         Self::validate_request(req).map_err(ModelError::Strassen)?;
 
@@ -1404,16 +1317,33 @@ impl StrassenNativeTeService {
         let tok_clone = self.mounted.tokenizer.clone();
 
         let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
-        self.pre_encode_vram_hygiene();
-        let budget = resolve_te_hardware_budget(&self.engine, self.vram_cap_bytes);
-        sess.set_request_spec(RequestSpec::new(
+        let base_budget = strassen_model::author_host::build_engine_budget(
+            &self.engine,
+            self.vram_cap_bytes,
             1,
-            OperationId::new("strassen-llm", "native-te"),
-            budget,
-        ));
+        )?;
+        let caller_budget = parent.as_ref().map(|caller| ScopedCallerBudget {
+            same_cuda_device: caller.same_cuda_device(&self.engine),
+            caller_budget: caller.budget(),
+            caller_live_tensor_bytes: caller.live_tensor_bytes(),
+            caller_resume_headroom: caller.resume_headroom(),
+        });
+        let scoped = resolve_scoped_te_budget(base_budget, caller_budget)?;
+        let mut spec =
+            RequestSpec::new(1, OperationId::new("strassen-llm", "native-te"), scoped.budget);
+        if let Some(caller) = parent.as_ref() {
+            spec = spec.with_cancel_token(caller.cancellation());
+        }
+        let mut sess_guard = ScopedOomLimitGuard::new(
+            &mut sess,
+            scoped.oom_limit_bytes,
+            self.vram_cap_bytes,
+        );
+        sess_guard.sess.set_request_spec(spec);
 
         let run_res = {
-            let mut host = SessionRequestHost::new(&mut sess)
+            let mut host = SessionRequestHost::new(sess_guard.sess)
+                .with_encoder_parent(parent)
                 .with_resolver(self.store.as_ref())
                 .with_artifact_store(Arc::clone(&artifacts))
                 .with_slot_config_json(TE_SLOT_NAME, cfg_for_depth)
@@ -1434,7 +1364,19 @@ impl StrassenNativeTeService {
             })
         };
 
-        self.post_encode_vram_hygiene(&mut sess);
+        match hygiene {
+            PostEncodeHygieneMode::Final => {
+                self.post_encode_vram_hygiene(
+                    sess_guard.sess,
+                    scoped.has_vram_cap,
+                    scoped.resume_headroom,
+                );
+            }
+            PostEncodeHygieneMode::KeepPinnedMidBatch => {
+                sess_guard.sess.drain_ephemeral_keep_pinned();
+            }
+        }
+        drop(sess_guard);
 
         let (hidden_ht, mask_ht, meta) = run_res.map_err(|e| match e {
             AuthorError::Cancelled => ModelError::Cancelled,
@@ -1516,6 +1458,117 @@ impl StrassenNativeTeService {
 
         debug_assert_eq!(token_tags.len(), out.token_count);
         Ok((out, token_tags))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ScopedCallerBudget {
+    same_cuda_device: bool,
+    caller_budget: HardwareBudget,
+    caller_live_tensor_bytes: u64,
+    caller_resume_headroom: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ScopedTeBudget {
+    budget: HardwareBudget,
+    oom_limit_bytes: Option<u64>,
+    resume_headroom: u64,
+    has_vram_cap: bool,
+}
+
+fn tighter_vram_cap(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a.filter(|&v| v > 0), b.filter(|&v| v > 0)) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+fn resolve_scoped_te_budget(
+    base: HardwareBudget,
+    caller: Option<ScopedCallerBudget>,
+) -> strassen_model::Result<ScopedTeBudget> {
+    let Some(caller) = caller.filter(|c| c.same_cuda_device) else {
+        let base_cap = base.vram_cap_bytes.filter(|&b| b > 0);
+        return Ok(ScopedTeBudget {
+            budget: base,
+            oom_limit_bytes: base_cap,
+            resume_headroom: base.effective_cap_bytes(),
+            has_vram_cap: base_cap.is_some(),
+        });
+    };
+    let effective_cap = tighter_vram_cap(base.vram_cap_bytes, caller.caller_budget.vram_cap_bytes);
+    let ceiling = base
+        .effective_cap_bytes()
+        .min(caller.caller_budget.effective_cap_bytes());
+    let live = caller.caller_live_tensor_bytes;
+    let usable_after_live = ceiling.saturating_sub(live);
+    if usable_after_live == 0 {
+        return Err(ModelError::Strassen(Error::OutOfMemory(format!(
+            "live caller tensors ({live} B) exhaust available VRAM budget ({ceiling} B) for native text encoder"
+        ))));
+    }
+    let cap_after_live = effective_cap.map(|cap| cap.saturating_sub(live).max(usable_after_live));
+    let mut budget = base;
+    budget.usable_vram_bytes = usable_after_live;
+    budget.vram_cap_bytes = cap_after_live;
+    let resume_headroom = ceiling.min(caller.caller_resume_headroom);
+    Ok(ScopedTeBudget {
+        budget,
+        oom_limit_bytes: cap_after_live,
+        resume_headroom,
+        has_vram_cap: cap_after_live.is_some(),
+    })
+}
+
+struct ScopedOomLimitGuard<'a> {
+    sess: &'a mut AuthorSession,
+    restore_oom_limit: Option<u64>,
+}
+
+impl<'a> ScopedOomLimitGuard<'a> {
+    fn new(
+        sess: &'a mut AuthorSession,
+        scoped_oom_limit: Option<u64>,
+        restore_oom_limit: Option<u64>,
+    ) -> Self {
+        sess.backend_mut().config_mut().oom_limit_bytes = scoped_oom_limit;
+        Self {
+            sess,
+            restore_oom_limit,
+        }
+    }
+}
+
+impl Drop for ScopedOomLimitGuard<'_> {
+    fn drop(&mut self) {
+        self.sess.backend_mut().config_mut().oom_limit_bytes = self.restore_oom_limit;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostEncodeHygieneMode {
+    /// Standalone encode: evict pinned TE weights if capped or above caller resume headroom.
+    Final,
+    /// Intra-batch encode: keep pinned TE weights across consecutive misses; only drain arena.
+    KeepPinnedMidBatch,
+}
+
+struct BatchVramHygieneGuard<'a> {
+    svc: &'a StrassenNativeTeService,
+    has_vram_cap: bool,
+    headroom: u64,
+    dispatched_any: bool,
+}
+
+impl Drop for BatchVramHygieneGuard<'_> {
+    fn drop(&mut self) {
+        if self.dispatched_any {
+            self.svc
+                .finish_batch_vram_hygiene(self.has_vram_cap, self.headroom);
+        }
     }
 }
 
@@ -1705,6 +1758,17 @@ impl<'a> NativeTeAdapter<'a> {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_test_eligible_without_source(mut self) -> Self {
+        self.eligibility = NativeTeEligibility::Eligible {
+            arch: DetectedTeArch::Qwen3,
+            source: NativeTeSourceKind::CozytensorsCheckpoint,
+        };
+        self.resolved_source = None;
+        self.test_native_override = None;
+        self
+    }
+
     #[inline]
     pub fn eligibility(&self) -> &NativeTeEligibility {
         &self.eligibility
@@ -1881,11 +1945,30 @@ impl<'a> NativeTeAdapter<'a> {
         Ok(())
     }
 
+    fn encode_single(
+        &self,
+        req: &TextEncodeRequest,
+        parent: Option<&mut EncoderParent<'_>>,
+    ) -> strassen_model::Result<TextEncodeOutput> {
+        if req.empty_prompt_zeros
+            && req.prompt.is_empty()
+            && req.images.is_empty()
+            && req.references.is_empty()
+        {
+            let dim = req.expected_hidden_dim.unwrap_or(1024);
+            return Ok(TextEncodeOutput::from_bf16(vec![0u8; dim * 2], 1, dim));
+        }
+        self.try_encode_native_with_tags(req, None, false, parent)
+            .map(|(out, _)| out)
+            .map_err(|miss| self.fail(miss))
+    }
+
     fn try_encode_native_with_tags(
         &self,
         req: &TextEncodeRequest,
         mut on_stage: Option<&mut (dyn FnMut(&str) + Send)>,
         need_tags: bool,
+        parent: Option<&mut EncoderParent<'_>>,
     ) -> std::result::Result<(TextEncodeOutput, Vec<u8>), NativeTeMiss> {
         self.check_native_binding_eligibility()?;
         // Check `stage_memo` (Tier 0 host-RAM LRU + Tier 1 Engine disk store) BEFORE loading
@@ -1906,11 +1989,27 @@ impl<'a> NativeTeAdapter<'a> {
         } else {
             None
         };
+        if parent
+            .as_ref()
+            .is_some_and(|p| p.cancellation().is_cancelled())
+        {
+            return Err(NativeTeMiss::Fatal(ModelError::Cancelled));
+        }
         let svc = self.resolve_or_load_native_service(&mut on_stage)?;
         Self::check_request_native_eligibility(&svc, req)?;
-        self.encode_one_with_svc(&svc, req, memo_pending, on_stage, need_tags)
+        self.encode_one_with_svc(
+            &svc,
+            req,
+            memo_pending,
+            on_stage,
+            need_tags,
+            parent,
+            PostEncodeHygieneMode::Final,
+            None,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_one_with_svc(
         &self,
         svc: &StrassenNativeTeService,
@@ -1918,6 +2017,9 @@ impl<'a> NativeTeAdapter<'a> {
         mut memo_pending: Option<NativeMemoPending>,
         mut on_stage: Option<&mut (dyn FnMut(&str) + Send)>,
         need_tags: bool,
+        parent: Option<&mut EncoderParent<'_>>,
+        hygiene: PostEncodeHygieneMode,
+        mut dispatched_flag: Option<&mut bool>,
     ) -> std::result::Result<(TextEncodeOutput, Vec<u8>), NativeTeMiss> {
         if memo_pending.is_none() && req.layer_indices.iter().any(|&idx| idx < 0) {
             let (_, resolved_layers, _) = svc.resolve_taps_and_depth(req).map_err(|err| match err {
@@ -1940,14 +2042,27 @@ impl<'a> NativeTeAdapter<'a> {
                 NativeMemoLookup::Miss(pending) => memo_pending = pending,
             }
         }
+        if parent
+            .as_ref()
+            .is_some_and(|p| p.cancellation().is_cancelled())
+        {
+            return Err(NativeTeMiss::Fatal(ModelError::Cancelled));
+        }
         if let Some(cb) = on_stage.as_deref_mut() {
             cb("encoding prompt");
         }
-        match svc.encode_with_tags_staged(req, on_stage) {
+        let cancellation = parent.as_ref().map(|p| p.cancellation());
+        if let Some(flag) = dispatched_flag.as_deref_mut() {
+            *flag = true;
+        }
+        match svc.encode_scoped(req, on_stage, parent, hygiene) {
             Ok((raw_out, tags)) => {
                 self.native_dispatch_count.fetch_add(1, Ordering::Relaxed);
                 let norm =
                     normalize_native_output_for_plugin(raw_out, req).map_err(NativeTeMiss::Fatal)?;
+                if cancellation.is_some_and(|c| c.is_cancelled()) {
+                    return Err(NativeTeMiss::Fatal(ModelError::Cancelled));
+                }
                 if let Some(pending) = memo_pending {
                     commit_stage_memo(pending, &norm, &tags);
                 }
@@ -2044,28 +2159,26 @@ pub fn normalize_native_output_for_plugin(
 
 impl TextEncoderService for NativeTeAdapter<'_> {
     fn encode(&self, req: &TextEncodeRequest) -> strassen_model::Result<TextEncodeOutput> {
-        if req.empty_prompt_zeros
-            && req.prompt.is_empty()
-            && req.images.is_empty()
-            && req.references.is_empty()
-        {
-            let dim = req.expected_hidden_dim.unwrap_or(1024);
-            return Ok(TextEncodeOutput::from_bf16(vec![0u8; dim * 2], 1, dim));
-        }
-        self.try_encode_native_with_tags(req, None, false)
-            .map(|(out, _)| out)
-            .map_err(|miss| self.fail(miss))
+        self.encode_single(req, None)
     }
 
     fn encode_batch(
         &self,
         reqs: &[TextEncodeRequest],
     ) -> strassen_model::Result<Vec<TextEncodeOutput>> {
+        self.encode_batch_scoped(reqs, None)
+    }
+
+    fn encode_batch_scoped(
+        &self,
+        reqs: &[TextEncodeRequest],
+        mut parent: Option<&mut EncoderParent<'_>>,
+    ) -> strassen_model::Result<Vec<TextEncodeOutput>> {
         if reqs.is_empty() {
             return Ok(Vec::new());
         }
-        if reqs.len() == 1 {
-            return Ok(vec![self.encode(&reqs[0])?]);
+        if let [req] = reqs {
+            return Ok(vec![self.encode_single(req, parent)?]);
         }
         self.check_native_binding_eligibility()
             .map_err(|miss| self.fail(miss))?;
@@ -2088,6 +2201,13 @@ impl TextEncoderService for NativeTeAdapter<'_> {
             return Ok(results.into_iter().flatten().collect());
         }
 
+        if parent
+            .as_ref()
+            .is_some_and(|p| p.cancellation().is_cancelled())
+        {
+            return Err(ModelError::Cancelled);
+        }
+
         let mut no_stage = None;
         let svc = self
             .resolve_or_load_native_service(&mut no_stage)
@@ -2101,6 +2221,15 @@ impl TextEncoderService for NativeTeAdapter<'_> {
             Self::check_request_native_eligibility(&svc, req).map_err(|miss| self.fail(miss))?;
         }
 
+        let (initial_has_vram_cap, initial_headroom) =
+            svc.batch_exit_hygiene_target(parent.as_deref())?;
+        let mut batch_hygiene = BatchVramHygieneGuard {
+            svc: &svc,
+            has_vram_cap: initial_has_vram_cap,
+            headroom: initial_headroom,
+            dispatched_any: false,
+        };
+
         for (idx, req) in reqs.iter().enumerate() {
             if results[idx].is_some() {
                 continue;
@@ -2111,11 +2240,27 @@ impl TextEncoderService for NativeTeAdapter<'_> {
                 results[idx] = Some(out.clone());
                 continue;
             }
+            if parent
+                .as_ref()
+                .is_some_and(|p| p.cancellation().is_cancelled())
+            {
+                return Err(ModelError::Cancelled);
+            }
             let (norm, _) = self
-                .encode_one_with_svc(&svc, req, pendings[idx].take(), None, false)
+                .encode_one_with_svc(
+                    &svc,
+                    req,
+                    pendings[idx].take(),
+                    None,
+                    false,
+                    parent.as_deref_mut(),
+                    PostEncodeHygieneMode::KeepPinnedMidBatch,
+                    Some(&mut batch_hygiene.dispatched_any),
+                )
                 .map_err(|miss| self.fail(miss))?;
             results[idx] = Some(norm);
         }
+        drop(batch_hygiene);
         Ok(results.into_iter().flatten().collect())
     }
 
@@ -2123,7 +2268,7 @@ impl TextEncoderService for NativeTeAdapter<'_> {
         &self,
         req: &TextEncodeRequest,
     ) -> strassen_model::Result<(TextEncodeOutput, Vec<u8>)> {
-        self.try_encode_native_with_tags(req, None, true)
+        self.try_encode_native_with_tags(req, None, true, None)
             .map_err(|miss| self.fail(miss))
     }
 
@@ -2132,7 +2277,16 @@ impl TextEncoderService for NativeTeAdapter<'_> {
         req: &TextEncodeRequest,
         on_stage: &mut (dyn FnMut(&str) + Send),
     ) -> strassen_model::Result<(TextEncodeOutput, Vec<u8>)> {
-        self.try_encode_native_with_tags(req, Some(on_stage), true)
+        self.encode_with_tags_scoped(req, on_stage, None)
+    }
+
+    fn encode_with_tags_scoped(
+        &self,
+        req: &TextEncodeRequest,
+        on_stage: &mut (dyn FnMut(&str) + Send),
+        parent: Option<&mut EncoderParent<'_>>,
+    ) -> strassen_model::Result<(TextEncodeOutput, Vec<u8>)> {
+        self.try_encode_native_with_tags(req, Some(on_stage), true, parent)
             .map_err(|miss| self.fail(miss))
     }
 
@@ -2143,12 +2297,6 @@ impl TextEncoderService for NativeTeAdapter<'_> {
 
     fn supports_layer_extraction(&self) -> bool {
         true
-    }
-
-    fn estimated_vram_bytes(&self) -> u64 {
-        self.resolved_source
-            .as_ref()
-            .map_or(0, ResolvedNativeTeSource::approx_weight_bytes)
     }
 }
 
@@ -2645,6 +2793,14 @@ mod tests {
     }
 
     fn tiny_native_qwen3_service(layers: usize, seed: usize) -> (Arc<Engine>, Arc<StrassenNativeTeService>) {
+        tiny_native_qwen3_service_with_cap(layers, seed, None)
+    }
+
+    fn tiny_native_qwen3_service_with_cap(
+        layers: usize,
+        seed: usize,
+        vram_cap_bytes: Option<u64>,
+    ) -> (Arc<Engine>, Arc<StrassenNativeTeService>) {
         let engine = Engine::cpu(SmArch::Sm120);
         let hidden = 8usize;
         let head_dim = 4usize;
@@ -2714,7 +2870,7 @@ mod tests {
             Arc::clone(&engine),
             store,
             mounted,
-            None,
+            vram_cap_bytes,
             false,
         )
         .unwrap();
@@ -3173,5 +3329,390 @@ mod tests {
         assert_eq!(adapter.memo_hit_count(), 1);
         assert_eq!(out1.to_bf16_bytes(), out2.to_bf16_bytes());
         assert_eq!(tags1, tags2);
+    }
+
+    fn make_stage_memo_binding(fingerprint: &str) -> TeBinding {
+        use crate::stage_memo::{StageMemoCache, StageMemoClient};
+
+        let settings = Some(executor_api::MemoSettings {
+            process_bytes: 4 * 1024 * 1024,
+            entry_bytes: 1024 * 1024,
+        });
+        let cache = StageMemoCache::new();
+        cache.configure(settings);
+        let client = Arc::new(StageMemoClient::for_invoke(
+            cache,
+            None,
+            None,
+            settings,
+            "test-cpu".into(),
+            None,
+        ));
+        TeBinding {
+            snapshot: PathBuf::from("sha256:test"),
+            weights_fingerprint: Some(fingerprint.into()),
+            stage_memo: StageMemoHandle(Some(client)),
+            ..TeBinding::default()
+        }
+    }
+
+    fn make_parent_session(
+        engine: Arc<Engine>,
+        cancel: strassen::author::CancelToken,
+    ) -> AuthorSession {
+        let budget = HardwareBudget {
+            usable_vram_bytes: 64 * 1024 * 1024,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let init_spec = RequestSpec::new(1, OperationId::new("test", "parent"), budget);
+        let mut sess = AuthorSession::new(engine, init_spec.clone());
+        sess.rebind_weights(Arc::new(CheckpointWeightStore::new()));
+        {
+            let mut host = SessionRequestHost::new(&mut sess);
+            with_request(&mut host, |r| {
+                block_on(async move {
+                    let x = r
+                        .import(HostTensor::from_f32(&[1.0; 16], [16]).unwrap())
+                        .await
+                        .unwrap();
+                    let _ = r.compute(&x, |ops, t| ops.scale(t, 2.0)).await.unwrap();
+                });
+            });
+        }
+        sess.set_request_spec(init_spec.with_cancel_token(cancel));
+        sess
+    }
+
+    #[test]
+    fn stage_memo_hit_on_single_and_batch_never_loads_te_or_drains_parent() {
+        let (engine, svc) = tiny_native_qwen3_service(2, 505);
+        let d = svc.mounted().hidden_size;
+        let binding = make_stage_memo_binding("fp-hit-no-load");
+        let req1 = TextEncodeRequest::new("red fox over", 64)
+            .with_layer_indices(vec![0, 1])
+            .with_chat_template_tokens(false, false)
+            .with_expected_hidden_dim(2 * d);
+        let req2 = TextEncodeRequest::new("snowy ridge alpha", 64)
+            .with_layer_indices(vec![0, 1])
+            .with_chat_template_tokens(false, false)
+            .with_expected_hidden_dim(2 * d);
+
+        // Prime both entries into `stage_memo`.
+        let primer = NativeTeAdapter::new(
+            Arc::clone(&engine),
+            binding.clone(),
+            None,
+            &[],
+            "Primer",
+        )
+        .with_test_native_service(svc);
+        let (primed1, primed_tags1) = primer.encode_with_tags(&req1).unwrap();
+        let (primed2, _) = primer.encode_with_tags(&req2).unwrap();
+        assert_eq!(primer.native_dispatch_count(), 2);
+
+        // Second adapter has NO native service and NO resolved source: calling
+        // `resolve_or_load_native_service` would fail with `LlmUnavailable`.
+        let te_cache = SharedNativeTeCache::new();
+        let adapter = NativeTeAdapter::new(
+            Arc::clone(&engine),
+            binding,
+            Some(&te_cache),
+            &[],
+            "HitOnly",
+        )
+        .with_test_eligible_without_source();
+        let mut parent = make_parent_session(Arc::clone(&engine), strassen::author::CancelToken::new());
+        assert!(parent.backend().allocated_arena_bytes() > 0);
+        let drains_before = parent.stats().drain_count;
+
+        let mut stages = Vec::new();
+        let mut on_stage = |s: &str| stages.push(s.to_owned());
+        let (hit1, hit_tags1) = adapter
+            .encode_with_tags_scoped(&req1, &mut on_stage, Some(&mut parent.encoder_parent()))
+            .unwrap();
+        assert_eq!(hit1.to_bf16_bytes(), primed1.to_bf16_bytes());
+        assert_eq!(hit_tags1, primed_tags1);
+        assert_eq!(stages, vec!["encoding prompt"]);
+
+        let batch_hits = adapter
+            .encode_batch_scoped(
+                &[req1.clone(), req2.clone()],
+                Some(&mut parent.encoder_parent()),
+            )
+            .unwrap();
+        assert_eq!(batch_hits.len(), 2);
+        assert_eq!(batch_hits[0].to_bf16_bytes(), primed1.to_bf16_bytes());
+        assert_eq!(batch_hits[1].to_bf16_bytes(), primed2.to_bf16_bytes());
+
+        assert_eq!(adapter.native_dispatch_count(), 0);
+        assert_eq!(adapter.memo_hit_count(), 3);
+        assert!(!te_cache.is_populated());
+        assert_eq!(parent.stats().drain_count, drains_before);
+        assert!(parent.backend().allocated_arena_bytes() > 0);
+    }
+
+    #[test]
+    fn cancelled_parent_during_miss_returns_cancelled_without_committing_stage_memo() {
+        let (engine, svc) = tiny_native_qwen3_service(2, 606);
+        let d = svc.mounted().hidden_size;
+        let binding = make_stage_memo_binding("fp-cancel-no-commit");
+        let req1 = TextEncodeRequest::new("alpha beta gamma", 64)
+            .with_layer_indices(vec![0, 1])
+            .with_chat_template_tokens(false, false)
+            .with_expected_hidden_dim(2 * d);
+        let req2 = TextEncodeRequest::new("delta one two", 64)
+            .with_layer_indices(vec![0, 1])
+            .with_chat_template_tokens(false, false)
+            .with_expected_hidden_dim(2 * d);
+
+        // 1. Pre-cancelled parent fails with `Cancelled` BEFORE loading TE service on single + batch.
+        let pre_cancel = strassen::author::CancelToken::new();
+        pre_cancel.cancel();
+        let mut pre_parent = make_parent_session(Arc::clone(&engine), pre_cancel);
+        let no_load = NativeTeAdapter::new(
+            Arc::clone(&engine),
+            binding.clone(),
+            None,
+            &[],
+            "PreCancelled",
+        )
+        .with_test_eligible_without_source();
+        let mut noop_stage = |_: &str| {};
+        assert!(matches!(
+            no_load.encode_with_tags_scoped(
+                &req1,
+                &mut noop_stage,
+                Some(&mut pre_parent.encoder_parent()),
+            ),
+            Err(ModelError::Cancelled)
+        ));
+        assert!(matches!(
+            no_load.encode_batch_scoped(
+                &[req1.clone(), req2.clone()],
+                Some(&mut pre_parent.encoder_parent()),
+            ),
+            Err(ModelError::Cancelled)
+        ));
+        assert_eq!(no_load.native_dispatch_count(), 0);
+
+        // 2. Parent cancelled mid-miss (after stage_memo claim & service resolution) returns
+        //    `Cancelled` and MUST NOT commit to `stage_memo`.
+        let mid_cancel = strassen::author::CancelToken::new();
+        let cancel_trigger = mid_cancel.clone();
+        let mut mid_parent = make_parent_session(Arc::clone(&engine), mid_cancel);
+        let adapter = NativeTeAdapter::new(
+            Arc::clone(&engine),
+            binding,
+            None,
+            &[],
+            "MidCancel",
+        )
+        .with_test_native_service(svc);
+        let mut trip_on_stage = |stage: &str| {
+            if stage == "encoding prompt" {
+                cancel_trigger.cancel();
+            }
+        };
+        assert!(matches!(
+            adapter.encode_with_tags_scoped(
+                &req1,
+                &mut trip_on_stage,
+                Some(&mut mid_parent.encoder_parent()),
+            ),
+            Err(ModelError::Cancelled)
+        ));
+        assert_eq!(adapter.native_dispatch_count(), 0);
+        assert_eq!(adapter.memo_hit_count(), 0);
+
+        // Follow-up uncancelled encode MUST miss `stage_memo` (proving cancelled miss was not
+        // committed), dispatch once, and then hit on the subsequent call.
+        let (out1, _) = adapter.encode_with_tags(&req1).unwrap();
+        assert_eq!(adapter.native_dispatch_count(), 1);
+        assert_eq!(adapter.memo_hit_count(), 0);
+
+        let (out2, _) = adapter.encode_with_tags(&req1).unwrap();
+        assert_eq!(adapter.native_dispatch_count(), 1);
+        assert_eq!(adapter.memo_hit_count(), 1);
+        assert_eq!(out1.to_bf16_bytes(), out2.to_bf16_bytes());
+    }
+
+    #[test]
+    fn mixed_hit_miss_batch_dispatches_only_misses_and_keeps_weights_warm_mid_batch() {
+        let cap = Some(64 * 1024 * 1024);
+        let (engine, svc) = tiny_native_qwen3_service_with_cap(2, 707, cap);
+        let d = svc.mounted().hidden_size;
+        let binding = make_stage_memo_binding("fp-mixed-batch");
+
+        let req_hit = TextEncodeRequest::new("red fox over", 64)
+            .with_layer_indices(vec![0, 1])
+            .with_chat_template_tokens(false, false)
+            .with_expected_hidden_dim(2 * d);
+        let req_miss_a = TextEncodeRequest::new("snowy ridge alpha", 64)
+            .with_layer_indices(vec![0, 1])
+            .with_chat_template_tokens(false, false)
+            .with_expected_hidden_dim(2 * d);
+        let req_miss_b = TextEncodeRequest::new("beta gamma delta", 64)
+            .with_layer_indices(vec![0, 1])
+            .with_chat_template_tokens(false, false)
+            .with_expected_hidden_dim(2 * d);
+
+        // Prime `req_hit` using a separate service instance so `svc` starts cold.
+        let (_, prime_svc) = tiny_native_qwen3_service_with_cap(2, 707, cap);
+        let primer = NativeTeAdapter::new(
+            Arc::clone(&engine),
+            binding.clone(),
+            None,
+            &[],
+            "MixedPrimer",
+        )
+        .with_test_native_service(prime_svc);
+        let primed_hit = primer.encode(&req_hit).unwrap();
+        assert_eq!(primer.native_dispatch_count(), 1);
+
+        let adapter = NativeTeAdapter::new(
+            Arc::clone(&engine),
+            binding,
+            None,
+            &[],
+            "MixedBatch",
+        )
+        .with_test_native_service(Arc::clone(&svc));
+        let mut parent = make_parent_session(Arc::clone(&engine), strassen::author::CancelToken::new());
+
+        // 5-item batch: [hit, miss_a, dup_hit, miss_b, dup_miss_a] -> exactly 2 native dispatches!
+        let outs = adapter
+            .encode_batch_scoped(
+                &[
+                    req_hit.clone(),
+                    req_miss_a.clone(),
+                    req_hit.clone(),
+                    req_miss_b.clone(),
+                    req_miss_a.clone(),
+                ],
+                Some(&mut parent.encoder_parent()),
+            )
+            .unwrap();
+        assert_eq!(outs.len(), 5);
+        assert_eq!(outs[0].to_bf16_bytes(), primed_hit.to_bf16_bytes());
+        assert_eq!(outs[2].to_bf16_bytes(), outs[0].to_bf16_bytes());
+        assert_eq!(outs[4].to_bf16_bytes(), outs[1].to_bf16_bytes());
+        assert_ne!(outs[1].to_bf16_bytes(), outs[3].to_bf16_bytes());
+        assert_eq!(adapter.native_dispatch_count(), 2);
+        assert_eq!(adapter.memo_hit_count(), 1);
+
+        // Verify mid-batch weight retention (miss #2 hit warm pinned weights with 0 B re-upload)
+        // AND single final post-encode eviction under the active `vram_cap_bytes`.
+        {
+            let sess = svc.session.lock().unwrap();
+            assert!(
+                sess.stats().warm_prepare_hits >= 1,
+                "second miss in batch must reuse pinned TE weights instead of thrashing"
+            );
+            assert_eq!(sess.stats().pinned_bytes_uploaded_last_run, 0);
+            assert_eq!(
+                sess.backend().resident_pinned_bytes(),
+                0,
+                "capped batch must evict pinned TE weights once on exit"
+            );
+        }
+
+        // Re-running the entire mixed batch now resolves 100% from `stage_memo` (0 new dispatches).
+        let outs_repeat = adapter
+            .encode_batch_scoped(
+                &[req_hit, req_miss_a, req_miss_b],
+                Some(&mut parent.encoder_parent()),
+            )
+            .unwrap();
+        assert_eq!(outs_repeat.len(), 3);
+        assert_eq!(adapter.native_dispatch_count(), 2);
+    }
+
+    #[test]
+    fn scoped_te_budget_accounts_for_live_tensors_tighter_cap_cross_device_and_oom_restore() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: u64 = 1024 * 1024;
+
+        let base = HardwareBudget {
+            usable_vram_bytes: 20 * GIB,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 16.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let caller_capped = HardwareBudget {
+            usable_vram_bytes: 5 * GIB,
+            vram_cap_bytes: Some(6 * GIB),
+            pcie_h2d_gbps: 16.0,
+            steps: 10,
+            block_compute_ms_hint: 1.0,
+        };
+
+        // 1. Cross-device caller leaves TE budget, cap, oom_limit, and headroom untouched.
+        let cross = resolve_scoped_te_budget(
+            base,
+            Some(ScopedCallerBudget {
+                same_cuda_device: false,
+                caller_budget: caller_capped,
+                caller_live_tensor_bytes: 4 * GIB,
+                caller_resume_headroom: 512 * MIB,
+            }),
+        )
+        .unwrap();
+        assert_eq!(cross.budget.usable_vram_bytes, 20 * GIB);
+        assert_eq!(cross.budget.vram_cap_bytes, None);
+        assert_eq!(cross.oom_limit_bytes, None);
+        assert!(!cross.has_vram_cap);
+        assert_eq!(cross.resume_headroom, 20 * GIB);
+
+        // 2. Same-device caller subtracts live un-evictable tensors and propagates tighter cap.
+        let same = resolve_scoped_te_budget(
+            base,
+            Some(ScopedCallerBudget {
+                same_cuda_device: true,
+                caller_budget: caller_capped,
+                caller_live_tensor_bytes: 1 * GIB,
+                caller_resume_headroom: 2 * GIB,
+            }),
+        )
+        .unwrap();
+        assert_eq!(same.budget.usable_vram_bytes, 4 * GIB);
+        assert_eq!(same.budget.vram_cap_bytes, Some(5 * GIB));
+        assert_eq!(same.oom_limit_bytes, Some(5 * GIB));
+        assert!(same.has_vram_cap);
+        assert_eq!(same.resume_headroom, 2 * GIB);
+
+        // 3. Live caller tensors exhausting the entire grant refuse cleanly with OOM.
+        let exhausted = resolve_scoped_te_budget(
+            base,
+            Some(ScopedCallerBudget {
+                same_cuda_device: true,
+                caller_budget: caller_capped,
+                caller_live_tensor_bytes: 5 * GIB,
+                caller_resume_headroom: 0,
+            }),
+        );
+        assert!(matches!(
+            exhausted,
+            Err(ModelError::Strassen(Error::OutOfMemory(_)))
+        ));
+
+        // 4. RAII `ScopedOomLimitGuard` restores original `oom_limit_bytes` on drop.
+        let engine = Engine::cpu(SmArch::Sm120);
+        let mut sess = AuthorSession::with_config(
+            engine,
+            LiveBackendConfig {
+                enable_cuda_graphs: false,
+                oom_limit_bytes: Some(12 * GIB),
+            },
+            RequestSpec::new(1, OperationId::new("test", "guard"), base),
+        );
+        {
+            let guard = ScopedOomLimitGuard::new(&mut sess, Some(5 * GIB), Some(12 * GIB));
+            assert_eq!(guard.sess.backend().config().oom_limit_bytes, Some(5 * GIB));
+        }
+        assert_eq!(sess.backend().config().oom_limit_bytes, Some(12 * GIB));
     }
 }

@@ -2839,3 +2839,35 @@ fn delta_d3_timestep_embedding_taps_and_poisoned_reacquire() {
     .expect("entrypoint(enhance = ...) must be purely descriptive without implicit enhancer call");
     assert_eq!(echoed, "raw prompt");
 }
+
+#[test]
+fn external_text_hit_never_queries_gpu_capacity() {
+    struct MemoHit;
+    impl TextEncoderRole for MemoHit {
+        fn backend_id(&self) -> &str { "memo-hit" }
+
+        fn required_vram_bytes(&self) -> u64 {
+            panic!("a stage memo hit must not request full encoder capacity");
+        }
+
+        fn encode(
+            &self,
+            role: &str,
+            spec: &TextEncode<'_>,
+            artifacts: &ArtifactStore,
+        ) -> AuthorResult<EncodedHostOutput> {
+            StubTextRole.encode(role, spec, artifacts)
+        }
+    }
+    let mut session = cpu_session(Arc::new(CheckpointWeightStore::new()));
+    let mut host = SessionRequestHost::new(&mut session).with_text_role("te", MemoHit);
+    with_request(&mut host, |req| {
+        block_on(async {
+            let spec = TextEncode::raw(&sample_pkg::STUB_LM, "cached");
+            let _ = req.reusable().encode_text("te", &spec).await?;
+            let outs = req.encode_texts("te", &[spec.clone(), spec]).await?;
+            assert_eq!(outs.len(), 2);
+            Ok::<_, AuthorError>(())
+        })
+    }).unwrap();
+}

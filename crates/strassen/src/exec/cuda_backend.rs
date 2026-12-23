@@ -1957,6 +1957,71 @@ impl LiveExecBackend {
         0
     }
 
+    /// Total bytes of out-of-arena idle scratch buffers (staged slots, prepared outputs,
+    /// `quant_act_scratch`, `kv_meta_scratch`, `fused_out_scratch`, `f32_decode_scratch`).
+    pub fn allocated_non_arena_scratch_bytes(&self) -> u64 {
+        #[cfg(feature = "cuda")]
+        if let Some(state) = &self.cuda_state {
+            let staged: u64 = state
+                .staged
+                .values()
+                .fold(0u64, |acc, s| acc.saturating_add(s.buf.bytes() as u64));
+            let prepared: u64 = state
+                .prepared_outputs
+                .values()
+                .fold(0u64, |acc, (b, _)| acc.saturating_add(b.bytes() as u64));
+            let quant = state
+                .quant_act_scratch
+                .as_ref()
+                .map_or(0u64, |b| b.bytes() as u64);
+            let kv_meta = state
+                .kv_meta_scratch
+                .as_ref()
+                .map_or(0u64, |b| b.bytes() as u64);
+            let fused = state
+                .fused_out_scratch
+                .as_ref()
+                .map_or(0u64, |b| b.bytes() as u64);
+            let f32_dec = state
+                .f32_decode_scratch
+                .as_ref()
+                .map_or(0u64, |s| s.buf.bytes() as u64);
+            return staged
+                .saturating_add(prepared)
+                .saturating_add(quant)
+                .saturating_add(kv_meta)
+                .saturating_add(fused)
+                .saturating_add(f32_dec);
+        }
+        let staged: u64 = self
+            .cpu_staged
+            .values()
+            .fold(0u64, |acc, s| acc.saturating_add(s.storage.len() as u64));
+        let prepared: u64 = self
+            .cpu_prepared_outputs
+            .values()
+            .fold(0u64, |acc, v| acc.saturating_add(v.len() as u64));
+        staged.saturating_add(prepared)
+    }
+
+    /// Returns `true` when any captured CUDA graphs or graphlets are currently cached.
+    pub fn has_cached_captured_graphs(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        if let Some(state) = &self.cuda_state {
+            return !state.captured_plans.is_empty() || !state.graphlets.is_empty();
+        }
+        false
+    }
+
+    /// Returns `true` when `drain_and_release_ephemeral` can reclaim pinned weights, activation
+    /// arena, non-arena scratch buffers, or captured CUDA graphs.
+    pub fn has_reclaimable_storage(&self) -> bool {
+        self.resident_pinned_bytes() > 0
+            || self.allocated_arena_bytes() > 0
+            || self.allocated_non_arena_scratch_bytes() > 0
+            || self.has_cached_captured_graphs()
+    }
+
     /// Execute `plan` using optional CUDA Graph capture/replay when enabled and eligible:
     /// - `FullResident` compute-only schedules with all `capture_safe` kernels use the
     ///   single-graph whole-plan capture fast path.

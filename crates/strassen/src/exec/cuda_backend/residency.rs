@@ -148,6 +148,12 @@ impl CapturedGraphCache {
         self.entries.len()
     }
 
+    #[cfg(feature = "cuda")]
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     pub(super) fn is_fingerprint_live(
         &self,
         fingerprint: GraphFingerprint,

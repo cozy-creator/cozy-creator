@@ -463,6 +463,12 @@ impl GraphletCache {
     }
 
     #[cfg(feature = "cuda")]
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(feature = "cuda")]
     pub(crate) fn live_slot_indices(&self) -> Vec<usize> {
         self.entries
             .values()
