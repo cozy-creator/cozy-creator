@@ -208,6 +208,9 @@ pub(super) struct ScheduleAnalysis<'a> {
 
 impl<'a> ScheduleAnalysis<'a> {
     pub(super) fn new(graph: &'a OpGraph, schedule: &'a [ScheduleOp]) -> Self {
+        #[cfg(test)]
+        tests::ANALYSES.set(tests::ANALYSES.get() + 1);
+
         let graph_inputs: BTreeSet<_> = graph.inputs.iter().copied().collect();
         let graph_outputs: BTreeSet<_> = graph.outputs.iter().copied().collect();
         let mut producer = BTreeMap::new();
@@ -1613,7 +1616,11 @@ mod tests {
     }
 
     fn compile_cuda_plan(graph: &OpGraph) -> crate::exec::planner::CompiledPlan {
-        let ladder = compile_plan_ladder_prepared(
+        compile_cuda_ladder(graph).primary().expect("primary plan").clone()
+    }
+
+    fn compile_cuda_ladder(graph: &OpGraph) -> crate::exec::planner::PlanLadder {
+        compile_plan_ladder_prepared(
             graph,
             cuda_target(),
             &big_budget(),
@@ -1660,8 +1667,7 @@ mod tests {
                 Ok(0)
             },
         )
-        .expect("compile CUDA plan ladder");
-        ladder.primary().expect("primary plan").clone()
+        .expect("compile CUDA plan ladder")
     }
 
     fn ggml_q8_0_weight(slot: &str, key: &str, out_f: usize, in_f: usize) -> WeightRef {
@@ -1780,6 +1786,51 @@ mod tests {
             &[],
             &[],
         )[0]
+    }
+
+    thread_local! {
+        pub(super) static ANALYSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn streaming_plans_analyze_once_per_schedule() {
+        let mut gb = GraphBuilder::new();
+        let mut x = gb.input("x", TensorDesc::contiguous(vec![1, 256], DType::Bf16));
+        for i in 0..6 {
+            let block = gb.block_enter(format!("layer.{i}"));
+            let weight = bf16_weight("model", &format!("layer.{i}.weight"), 256 * 256);
+            x = gb.linear(
+                format!("proj.{i}"),
+                x,
+                256,
+                256,
+                weight,
+                None,
+                PrecisionReq::default(),
+            );
+            gb.block_exit(block);
+        }
+        gb.mark_output(x);
+        let graph = gb.finish().unwrap();
+        ANALYSES.set(0);
+        let ladder = compile_cuda_ladder(&graph);
+        assert!(ladder.plans.iter().any(|p| p.segment_opts.len() > 1));
+        assert_eq!(ANALYSES.get(), ladder.plans.len());
+
+        for plan in &ladder.plans {
+            verify_schedule(&graph, plan).expect("each fallback must verify");
+            for segment in &plan.segment_opts {
+                let independent = plan_schedule_opt_range_for_mode(
+                    &graph,
+                    &plan.schedule,
+                    plan.residency_mode,
+                    segment.start_op,
+                    segment.end_op,
+                    plan.quant_act_scratch_bytes,
+                );
+                assert_eq!(segment.plan, independent);
+            }
+        }
     }
 
     #[test]
