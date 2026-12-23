@@ -981,7 +981,7 @@ mod tests {
         for (package, function) in [("sdxl", "generate"), ("anima", "image"), ("moss-image", "image_to_image")] {
             let iface = api::builtins::find(package).unwrap().interface_value();
             let entry = api::interface::entrypoint(&iface, function).unwrap();
-            let check = |p: &mut Value| validate_and_strip_request_with_interface(Some(&iface), entry, None, p, &[]);
+            let check = |p: &mut Value| validate_and_normalize_request_with_interface(Some(&iface), entry, None, p, &[]);
             assert_eq!(check(&mut json!({"strength": 0.5})).unwrap_err().code, OPTION_RETIRED_CODE, "{package}/{function}");
             assert!(check(&mut json!({"denoise": 0.5})).unwrap().is_empty(), "{package}/{function}");
         }
