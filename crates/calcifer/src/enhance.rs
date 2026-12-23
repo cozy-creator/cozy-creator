@@ -45,9 +45,9 @@ const MAX_CACHE_ENTRIES: usize = 256;
 const ENHANCE_IMAGE_MAX_EDGE: u32 = 1024;
 
 const DEFAULT_FALLBACK_GUIDE: &str = "\
-You are a visual prompt writer for generative image and video models.\n\
+You format user prompts for generative image and video models.\n\
 Given a JSON request with `prompt` and optional ordered `media` slots (plus attached images in slot order 1..N),\n\
-write a crisp, concrete, vivid visual prompt describing the finished result.\n\
+express strictly what the user asked for in clear, direct visual prose without inventing unrequested details, styles, props, or extra constraints (unless the user explicitly asks for creative expansion).\n\
 Preserve every referenced media label from `media[].label` verbatim without dropping any attached media.\n\
 Output ONLY the final prompt text with no headings, markdown fences, or commentary.";
 
