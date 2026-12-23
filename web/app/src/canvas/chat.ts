@@ -81,7 +81,7 @@ export function turnsOf(view: NodeRecord): Turn[] {
   const last = Number.MAX_SAFE_INTEGER
   for (const take of view.asset?.takes ?? []) {
     const own = sent.get(take.id)
-    const asked = take.asked ?? own?.asked
+    const asked = take.asked?.cut && own ? { ...take.asked, text: own.asked.text, cut: false } : (take.asked ?? own?.asked)
     if (held.has(take.id) || !asked) continue
     held.add(take.id)
     placed.push({ at: last, turn: { id: take.id, asked, after: (take.asked ? take.after : own?.after) ?? undefined, run: take.run ?? undefined, live: true } })
