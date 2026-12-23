@@ -122,7 +122,7 @@ pub(super) async fn answered(State(api): State<Arc<Api>>, mut request: Request, 
             let store=match api.projects.store(&api,&project.id).await {Ok(store)=>store,Err(error)=>return Refusal(error).into_response()};
             let root=store.execution_scope().1;
             let path = parts.uri.path();
-            let async_wait = path.ends_with("/runs/submit") || path.ends_with("/rewrite") || path.ends_with("/caption");
+            let async_wait = path.ends_with("/runs/submit") || path.ends_with("/caption");
             activity = Some(if async_wait { api.projects.track_submit(&api, root) } else { api.projects.track_request(&api, root) });
         }
         request=Request::from_parts(parts,body);
@@ -130,9 +130,8 @@ pub(super) async fn answered(State(api): State<Arc<Api>>, mut request: Request, 
     if matches!(*request.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
         return next.run(request).await;
     }
-    // Generic invocation already has its canonical journal key, and `/rewrite` streams SSE.
-    // Caching a preparing reply or buffering an SSE stream here would break streaming/retries.
-    if request.uri().path().ends_with("/runs/submit") || request.uri().path().ends_with("/rewrite") {
+    // Generic invocation already has its canonical journal key.
+    if request.uri().path().ends_with("/runs/submit") {
         return next.run(request).await;
     }
     let key = request.headers().get("idempotency-key").and_then(|v| v.to_str().ok()).map(str::trim).filter(|k| !k.is_empty()).map(str::to_owned);

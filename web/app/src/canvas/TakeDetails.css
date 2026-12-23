@@ -249,14 +249,11 @@
   word-break: break-word;
   user-select: text;
 }
-.take-details-prompt.is-enhanced {
-  border-color: color-mix(in srgb, var(--ember) 28%, var(--line));
-}
 .take-details-prompt.is-negative {
   background: color-mix(in srgb, var(--field) 84%, var(--tint));
 }
 
-/* Shared compact copy icon button used in Take Details & PromptRewriteBar. */
+/* Shared compact copy icon button used in Take Details. */
 .prompt-copy-btn {
   display: inline-flex;
   align-items: center;

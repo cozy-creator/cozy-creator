@@ -87,14 +87,23 @@ import type {
   VaultEvent,
 } from "./calcifer"
 import { readEvents } from "./events"
-import { consumeRewriteStream } from "../canvas/rewrite"
-import type { CaptionAssetRequest, CaptionAssetResponse, RewriteDoneEvent, RewritePromptRequest, RewriteStreamHandlers } from "../canvas/rewrite"
 import type { MachineLogName, Rent } from "../types"
 import type { Transport } from "./transport"
 
 export type { VaultAsk, VaultStatus, VaultChanged } from "./calcifer"
 /** Only non-secret acknowledgement/progress events may leave the vault request reader. */
 export type VaultProgress = Extract<VaultEvent, { type: "accepted" | "progress" }>
+
+/** Request payload for `POST /v1/projects/{id}/assets/{name}/caption`. */
+export interface CaptionAssetRequest {
+  version?: number
+  dry_run?: boolean
+}
+
+/** Response returned when an image asset is auto-described via VLM. */
+export interface CaptionAssetResponse {
+  description: string
+}
 
 /** Normalized `[0..1]` source-image crop payload for `POST /v1/projects/{id}/assets/{name}/crop`. */
 export interface CropAssetRequest {
@@ -643,7 +652,7 @@ export class Client {
     names: string[],
     on: string[],
     key: string,
-    also: Pick<Runs, "pickup" | "takes" | "agreed" | "rewriter" | "no_enhance"> = {},
+    also: Pick<Runs, "pickup" | "takes" | "agreed"> = {},
     once?: AbortSignal,
   ): Promise<Asked> {
     return this.write("POST", `${project(id)}/runs`, { names, on, ...also }, key, { once })
@@ -717,31 +726,6 @@ export class Client {
   /** The box currently focused in `id` (or `null` on the canvas overview): Calcifer prefetches only this box when it has a tool attached. */
   async focus(id: string, name: string | null, signal?: AbortSignal): Promise<void> {
     await this.send(`${project(id)}/focus`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name }) }, { once: signal })
-  }
-
-  /** Streams a live prompt rewrite (`POST /v1/projects/{id}/rewrite`, SSE `delta` / `done` / `error`). */
-  async rewritePromptStream(
-    id: string,
-    body: RewritePromptRequest,
-    handlers: RewriteStreamHandlers = {},
-  ): Promise<RewriteDoneEvent | null> {
-    const response = await this.send(
-      `${project(id)}/rewrite`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
-        body: JSON.stringify(body),
-      },
-      { once: handlers.signal },
-    )
-    if (!response.body) {
-      throw new ApiError(502, {
-        kind: "internal",
-        code: "rewrite_stream_empty",
-        message: "Cozy returned an empty prompt enhancer stream.",
-      })
-    }
-    return consumeRewriteStream(response.body, handlers)
   }
 
   /** Auto-describes an image asset via VLM (`POST /v1/projects/{id}/assets/{name}/caption`) and persists its description unless `dry_run` is set. */

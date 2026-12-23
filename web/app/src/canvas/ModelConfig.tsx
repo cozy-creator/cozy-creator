@@ -7,7 +7,6 @@ import type { Tool } from "../api/calcifer"
 import type { CanvasStore, NodeRecord } from "./CanvasStore"
 import { useCanvasStore, useElement } from "./context"
 import { modelChoiceLabel, type PickerSlot, slotsOf, withTriggers } from "./ModelPicker"
-import { activeRewriterOverride } from "./rewrite"
 import { insertAtCaret } from "./triggers"
 import "./ModelConfig.css"
 
@@ -40,11 +39,6 @@ export function activeModelRows(store: CanvasStore, name: string, _view: NodeRec
   return rows
 }
 
-/** Whether a box currently overrides Cozy's default Qwen-4 rewriter with its tool's native rewriter. */
-export function activeRewriterFor(store: CanvasStore, name: string, tool: Tool | undefined) {
-  return activeRewriterOverride(store.valueOf(name, "rewriter"), tool)
-}
-
 /** The effective overrides remain visible while the picker is closed; each LoRA's strength is set here too (Paul, 11-12). */
 export function ModelConfig({ name }: { name: string }) {
   const store = useCanvasStore()
@@ -52,8 +46,7 @@ export function ModelConfig({ name }: { name: string }) {
   const tools = useSignal(store.tools)
   const tool = tools.get(view?.asset?.tool ?? "")
   const rows = activeModelRows(store, name, view, tool)
-  const rewriter = activeRewriterFor(store, name, tool)
-  if (!rows.length && !rewriter) return null
+  if (!rows.length) return null
   /** One LoRA's strength, written at once: one step in the box's history. */
   const setStrength = (at: NonNullable<Row["at"]>, strength: number) => {
     const put = (list: unknown) => entries(list).map((held, index) => index === at.index ? { ...held, strength } : held)
@@ -69,7 +62,7 @@ export function ModelConfig({ name }: { name: string }) {
       {row.at && <Strength name={modelChoiceLabel(row.ref)} reference={row.ref} value={row.strength} onChange={(strength) => setStrength(row.at!, strength)} />}
       {lora && <Triggers box={name} reference={row.ref} />}
     </li>)}</ul></section> : null
-  })}{rewriter && <section><h4>Prompt Enhancer:</h4><ul><li><span className="active-model-name" title={rewriter.description ?? rewriter.label}>{rewriter.label}</span></li></ul></section>}</div>
+  })}</div>
 }
 
 /** A LoRA's strength: a slider from 0 to 2, its number (exact, or beyond 2), and the LoRA's recommended strength back. */

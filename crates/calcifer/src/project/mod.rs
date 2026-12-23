@@ -16,7 +16,7 @@ mod crop;
 mod benchmarks;
 pub(crate) mod fit;
 mod folder;
-mod format;
+pub(crate) mod format;
 mod guess;
 pub(crate) mod graph;
 mod history;
@@ -281,7 +281,6 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/assets/{name}/caption", post(vlm_routes::caption_asset))
         .route("/v1/projects/{id}/assets/{name}/prompt-context", get(vlm_routes::context::read))
         .route("/v1/projects/{id}/assets/{name}/crop", post(crop::crop_asset))
-        .route("/v1/projects/{id}/rewrite", post(vlm_routes::rewrite_prompt))
         .route("/v1/projects/{id}/read", post(assets::read_many))
         .route("/v1/projects/{id}/assets/{name}/versions", post(assets::join))
         .route("/v1/projects/{id}/assets/{name}/versions/{number}", delete(assets::discard).patch(assets::patch_version))
@@ -2076,7 +2075,7 @@ fn unused_of(reading: &Reading, i: usize) -> Vec<Unused> {
     };
     let fields = doc.inputs_of(i);
     let reserved = tags_now(doc, known, i).unwrap_or(heard.tags.as_slice());
-    let call = binder::Call { name: &doc.assets[i].name, tool: &target, package: &heard.name, title: &heard.title, callable, fields: &fields, reserved, doc, own: Some(i), lock, stand, gone: &BTreeSet::new(), pickup: None, inline: &[], enhanced: doc.enhanced_in_force(i, stand) };
+    let call = binder::Call { name: &doc.assets[i].name, tool: &target, package: &heard.name, title: &heard.title, callable, fields: &fields, reserved, doc, own: Some(i), lock, stand, gone: &BTreeSet::new(), pickup: None, inline: &[], enhanced: None };
     binder::unused(&call)
 }
 
@@ -2096,7 +2095,7 @@ fn chosen_of(reading: &Reading, i: usize) -> Option<Vec<api::calcifer::project::
     }
     let fields = doc.inputs_of(i);
     let reserved = tags_now(doc, known, i).unwrap_or(heard.tags.as_slice());
-    let call = binder::Call { name: &doc.assets[i].name, tool: &target, package: &heard.name, title: &heard.title, callable, fields: &fields, reserved, doc, own: Some(i), lock, stand, gone: &BTreeSet::new(), pickup: None, inline: &[], enhanced: doc.enhanced_in_force(i, stand) };
+    let call = binder::Call { name: &doc.assets[i].name, tool: &target, package: &heard.name, title: &heard.title, callable, fields: &fields, reserved, doc, own: Some(i), lock, stand, gone: &BTreeSet::new(), pickup: None, inline: &[], enhanced: None };
     let answers = heard.package.admitted().answers(&callable.name, &Value::Object(binder::foreseen(&call)));
     let held = doc.assets[i].made.get("models").unwrap_or(&Value::Null);
     let chosen = slots.iter().filter(|slot| ruled(slot)).filter_map(|slot| {
@@ -6197,7 +6196,7 @@ impl Walk {
         let standing = &stand[i];
         let noun = noun(doc, lock, i);
         let sent = async {
-            let inputs = standing.inputs.clone().ok_or_else(|| cannot(&name, "something it reads isn't ready yet".into()))?;
+            let _inputs = standing.inputs.clone().ok_or_else(|| cannot(&name, "something it reads isn't ready yet".into()))?;
             for read in &standing.reads {
                 let gone: Vec<&str> = read
                     .files
@@ -6213,7 +6212,6 @@ impl Walk {
             }
             let with = doc.target(i);
             let is_auto = api::calcifer::tool::is_auto(&with);
-            let box_enhanced = doc.enhanced_in_force(i, stand);
             let mut auto_plan: Option<crate::router::AutoRoutePlan> = None;
             let mut auto_original_prompt = String::new();
             let effective_with = if is_auto {
@@ -6225,12 +6223,6 @@ impl Walk {
                         format!("{name}: write a prompt before rendering with cozy/auto."),
                     )
                 })?;
-                let visible_prompt = box_enhanced
-                    .and_then(|e| e.prompt.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&original_prompt)
-                    .to_owned();
                 let api = self.host.api();
                 let backend = crate::vlm::VlmBackend::resolve(&api, Some(&self.project.id))?;
                 let (mentions, image_targets) = vlm_routes::collect_rewrite_context(
@@ -6245,7 +6237,7 @@ impl Walk {
                 let user_params = vlm_routes::user_params_of(&raw_inputs);
                 let route_input = crate::router::RouteInput {
                     node_kind: asset.kind.clone(),
-                    original_prompt: visible_prompt.clone(),
+                    original_prompt: original_prompt.clone(),
                     mentions,
                     user_params,
                     images,
@@ -6348,162 +6340,25 @@ impl Walk {
                 ),
                 None => base_fields,
             };
-            // Owner decision (2026-12-18, cl-1425, cl-1426, cl-1428, cl-1432): automatic prompt
-            // enhancement runs as the first stage of Render (preferring the tool's official native
-            // enhancer, else Qwen-4 on eligible prompt-bearing tools like MiniMax H3 video & SDXL),
-            // reusing warm/in-flight background preparation when available, honoring explicit opt-out
-            // (`--no-enhance` / `rewriter: "off"`), and never double-expanding an already-valid
-            // Enhanced draft (including manual edits or retries). When Auto's enhancer has no runtime
-            // the Original goes, with a note (Owner decision 2026-12-22).
-            let take_rewriter = next.take.as_ref().and_then(|t| t.rewriter.as_deref());
-            let take_no_enhance = next.take.as_ref().is_some_and(|t| t.no_enhance);
-            let effective_rewriter_raw = take_rewriter.or(asset.rewriter.as_deref());
-            let enh_choice = crate::rewrite_policy::EnhancementChoice::parse(
-                effective_rewriter_raw,
-                take_no_enhance,
-            )?;
-            let callable_has_prompt = callable.request.fields.iter().any(|f| {
-                f.name != "negative_prompt"
-                    && (matches!(f.ty.plain(), api::interface::Type::Prompt(_))
-                        || f.name == "prompt")
-            });
-            let resolved_tool_meta =
-                crate::toolbox::tool_of(&self.host.api(), &effective_with, &self.folder().dir)
-                    .await
-                    .ok();
-            let is_known_generative = api::builtins::find(&package.name).is_some()
-                || resolved_tool_meta
-                    .as_ref()
-                    .is_some_and(|t| t.native_rewriter.is_some());
-            let picked = if is_known_generative
-                || !matches!(enh_choice, crate::rewrite_policy::EnhancementChoice::Auto)
-            {
-                crate::rewrite_policy::pick_enhancer(
-                    &enh_choice,
-                    &effective_with,
-                    resolved_tool_meta.as_ref(),
-                    Some(callable_has_prompt),
-                )?
-            } else {
-                crate::rewrite_policy::ResolvedEnhancer::Ineligible
-            };
-
-            // Reuse an already-valid persisted Enhanced draft (including manual edits and retries)
-            // when no conflicting per-render rewriter override was passed.
-            let can_reuse_box = box_enhanced.is_some() && take_rewriter.is_none() && !is_auto;
-            let resolved_enh = if can_reuse_box || vlm_routes::original_prompt_of(&fields).is_none() {
-                picked
-            } else {
-                picked.when_servable(&enh_choice, &effective_with)?
-            };
-            let enhancement_skipped = box_enhanced.is_none()
-                && resolved_enh == crate::rewrite_policy::ResolvedEnhancer::Unavailable;
-
-            let mut prepared_enhanced_owned: Option<(String, format::EnhancedPrompt)> = None;
-            let effective_enhanced: Option<&format::EnhancedPrompt> = match resolved_enh {
-                crate::rewrite_policy::ResolvedEnhancer::Disabled
-                | crate::rewrite_policy::ResolvedEnhancer::Ineligible => {
-                    if matches!(enh_choice, crate::rewrite_policy::EnhancementChoice::Off) {
-                        None
-                    } else {
-                        box_enhanced
-                    }
-                }
-                crate::rewrite_policy::ResolvedEnhancer::Unavailable => box_enhanced,
-                _ => {
-                    if can_reuse_box {
-                        box_enhanced
-                    } else {
-                        let has_any_prompt = vlm_routes::original_prompt_of(&fields).is_some();
-                        if !has_any_prompt {
-                            box_enhanced
-                        } else {
-                            let api = self.host.api();
-                            let prep_on = self.sending(&ask.id, &self.wider(&target));
-                            match vlm_routes::prepare_asset_enhancement(
-                                &api,
-                                &self.project,
-                                doc,
-                                lock,
-                                stand,
-                                i,
-                                &effective_with,
-                                resolved_tool_meta.as_ref(),
-                                enh_choice.clone(),
-                                &fields,
-                                prep_on,
-                                target.hub.clone(),
-                                None,
-                            )
-                            .await
-                            {
-                                Ok((model_key, outcome)) => {
-                                    let r = outcome.result;
-                                    let how = if outcome.joined {
-                                        format!("joined in-flight, {}ms", r.timing_ms)
-                                    } else if outcome.reused {
-                                        "warm cache, 0ms".to_owned()
-                                    } else {
-                                        format!("{}ms", r.timing_ms)
-                                    };
-                                    self.say(Told::Said {
-                                        message: format!(
-                                            "{name}: enhanced prompt with {} ({how}).",
-                                            r.rewriter_label
-                                        ),
-                                        name: Some(name.clone()),
-                                    });
-                                    let ep = format::EnhancedPrompt {
-                                        prompt: Some(r.prompt),
-                                        negative_prompt: r.negative_prompt,
-                                        active: true,
-                                        basis: stand.get(i).and_then(|s| s.basis.clone()),
-                                        rewriter: Some(r.rewriter_id),
-                                        rewriter_label: Some(r.rewriter_label),
-                                        checkpoint: Some(r.checkpoint),
-                                        reused: Some(outcome.reused),
-                                        timing_ms: Some(r.timing_ms),
-                                        manual: None,
-                                    };
-                                    prepared_enhanced_owned = Some((model_key, ep));
-                                    prepared_enhanced_owned.as_ref().map(|(_, ep)| ep)
-                                }
-                                Err(err) => {
-                                    if let Some((is_warn, message)) =
-                                        crate::rewrite_policy::auto_enhance_fallback_note(
-                                            &enh_choice,
-                                            &err,
-                                        )
-                                    {
-                                        if is_warn {
-                                            self.say(Told::Warning {
-                                                message: format!("{name}: {message}"),
-                                                name: Some(name.clone()),
-                                            });
-                                        } else {
-                                            self.say(Told::Said {
-                                                message: format!("{name}: {message}"),
-                                                name: Some(name.clone()),
-                                            });
-                                        }
-                                        box_enhanced
-                                    } else {
-                                        return Err(err);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            };
-            let inputs = doc.key_with_enhanced(i, &standing.reads, effective_enhanced);
+            // Owner decision (2026-12-23, cl-1454 Phase 1A): legacy prompt enhancement has been
+            // hard-deleted. Renders always pass the user's Original prompt straight through cleanly.
+            let explicit_rewriter = next
+                .take
+                .as_ref()
+                .and_then(|t| t.rewriter.as_deref())
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty()
+                        && !matches!(
+                            s.to_ascii_lowercase().as_str(),
+                            "auto" | "default" | "off" | "raw" | "none"
+                        )
+                });
+            let inputs = doc.key_with_enhanced(i, &standing.reads, None);
             let (reserved, title) = (package.reserved(), package.title());
-            let call = binder::Call { name: &name, tool: &effective_with, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &gone, pickup: pickup.as_ref(), inline: &[], enhanced: effective_enhanced };
+            let call = binder::Call { name: &name, tool: &effective_with, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &gone, pickup: pickup.as_ref(), inline: &[], enhanced: None };
             let mut bound = binder::bind(&call)?;
             self.cut(&mut bound, lock).await.map_err(|why| cannot(&name, why))?;
-            if prepared_enhanced_owned.is_none() && doc.enhanced_stale(i, stand) {
-                bound.warnings.push(format!("{name}: its Enhanced prompt was written for an earlier Original or other references, so Cozy sent the Original."));
-            }
             let (mut input, mut warnings, unused) = (bound.payload, bound.warnings, bound.unused);
             if let Some(seed) = explicit_seed {
                 if maker.accepts.contains("seed") {
@@ -6579,8 +6434,11 @@ impl Walk {
                 return self.folder().update_walk(|walk| settle(&mut walk.walk));
             }
             warnings.iter().for_each(|message| self.say(Told::Warning { message: message.clone(), name: None }));
-            if enhancement_skipped {
-                self.say(Told::Said { message: format!("{name}: {}", crate::rewrite_policy::SKIPPED_NOTE), name: Some(name.clone()) });
+            if explicit_rewriter.is_some() {
+                self.say(Told::Said {
+                    message: format!("{name}: Prompt enhancement is disabled while being rebuilt (cl-1454); sending original prompt verbatim."),
+                    name: Some(name.clone()),
+                });
             }
             // What it can't use is struck through on its box, and said once here: a note, not a warning.
             unused.iter().for_each(|unused| self.say(Told::Said { message: unused.line(&name), name: Some(name.clone()) }));
@@ -6597,35 +6455,8 @@ impl Walk {
                 }
                 None => (None, None),
             };
-            // Persist freshly prepared automatic enhancement onto the asset (after the digest
-            // check so it never bounces the walk) so Original + Effective prompt & provenance are
-            // immediately inspectable and editable in Canvas/CLI (cl-1425).
-            let mut version_fields = doc.authoring_fields(i);
-            let mut version_text = doc.text(i, stand.get(i).is_some_and(|now| now.enhanced));
-            if let Some((ref enh_model_key, ref enh_prompt)) = prepared_enhanced_owned {
-                if let Some(p) = enh_prompt.prompt_non_empty() {
-                    version_text = Some(p.to_owned());
-                }
-                let mut enh_map = doc.assets[i].enhanced.clone();
-                for other in enh_map.values_mut() {
-                    other.active = false;
-                }
-                enh_map.insert(enh_model_key.clone(), enh_prompt.clone());
-                let enh_value = format::enhanced_to_value(&enh_map);
-                version_fields.insert("enhanced".to_owned(), enh_value.clone());
-                // Only persist back to the node when this wasn't a one-off per-render override.
-                if take_rewriter.is_none() && !is_auto {
-                    let name_for_save = name.clone();
-                    let _ = self.folder().edit(|written| {
-                        written
-                            .set(
-                                &name_for_save,
-                                &Map::from_iter([("enhanced".to_owned(), enh_value.clone())]),
-                            )
-                            .map(drop)
-                    });
-                }
-            }
+            let version_fields = doc.authoring_fields(i);
+            let version_text = doc.text(i, false);
             // Its id is its take's, from the render that asked it (cl-945).
             let mut version = Version { id: key.clone(), inputs: inputs.clone(), warnings, text: version_text, fields: Some(version_fields), routed: routed_provenance, ..Default::default() };
             if let Some(seed) = explicit_seed.filter(|_| maker.accepts.contains("seed")) {

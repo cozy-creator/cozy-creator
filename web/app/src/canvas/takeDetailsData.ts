@@ -5,8 +5,8 @@
  * and extracts what actually generated that take:
  * - resolved model (including Auto-routed tool/checkpoint overrides)
  * - attached LoRA(s) with strength when present
- * - original prompt (primary prompt field or beat descriptions)
- * - enhanced prompt (ONLY when active/used for that take)
+ * - prompt (primary prompt field or beat descriptions)
+ * - negative prompt (when set)
  * - client-specified seed (ONLY from `fields.seed`, never auto-generated `take.seed`)
  * Returns `null` for imported takes or takes with no generation metadata.
  */
@@ -17,12 +17,9 @@ import {
   isAuxiliaryModelSlot,
   resolvePrimaryModelSlot,
   resolveToolLabel,
-  shortModelName,
   slotLeaf,
   stripRelease,
 } from "./autoRoute"
-import { readEnhancedMap } from "./enhancedPrompts"
-import { DEFAULT_REWRITER_LABEL, enhancedModelKey, resolveEnhancementChoice } from "./rewrite"
 
 export interface TakeLoraDetail {
   ref: string
@@ -38,17 +35,11 @@ export interface TakeModelDetail {
   extraModels: Array<{ slot: string; ref: string; label: string }>
 }
 
-export interface TakeEnhancedDetail {
-  prompt: string
-  negativePrompt: string | null
-  label: string | null
-}
-
 export interface TakeDetailsData {
   model: TakeModelDetail | null
   loras: TakeLoraDetail[]
   originalPrompt: string | null
-  enhancedPrompt: TakeEnhancedDetail | null
+  negativePrompt: string | null
   seed: string | null
   routed: AutoRouteProvenance | null
 }
@@ -325,66 +316,9 @@ function extractOriginalPrompt(
   return null
 }
 
-function extractEnhancedPrompt(
-  take: NodeTakeSnapshot,
-  fields: Record<string, unknown>,
-  toolObj: Tool | undefined,
-  originalPrompt: string | null,
-): TakeEnhancedDetail | null {
-  // Auto-routed take: router compiled the enhanced prompt into `take.routed.prompt`.
-  if (take.routed) {
-    const routedPrompt = typeof take.routed.prompt === "string" ? take.routed.prompt.trim() : ""
-    const routedNeg = typeof take.routed.negative_prompt === "string" ? take.routed.negative_prompt.trim() : ""
-    if (!routedPrompt && !routedNeg) return null
-    // If Auto kept the exact same prompt verbatim without a negative prompt, don't duplicate Original
-    // (still check `fields.enhanced` below in case the user explicitly clicked Enhance on Auto).
-    if (!(routedPrompt && originalPrompt && routedPrompt === originalPrompt && !routedNeg)) {
-      const routerLabel = take.routed.router_model?.trim()
-        ? shortModelName(take.routed.router_model.trim())
-        : "Auto"
-      return {
-        prompt: routedPrompt,
-        negativePrompt: routedNeg || null,
-        label: routerLabel,
-      }
-    }
-  }
-
-  // Explicit tool: check `fields.enhanced[modelKey]` ONLY when `active === true` and non-empty.
-  const modelKey = enhancedModelKey(take.tool, fields.models)
-  if (!modelKey) return null
-  const map = readEnhancedMap(fields.enhanced)
-  const entry = map[modelKey]
-  if (!entry || entry.active !== true) return null
-  const prompt = entry.prompt?.trim() ?? ""
-  if (!prompt) return null
-
-  const negativePrompt = entry.negative_prompt?.trim() || null
-  let label: string = entry.rewriter_label?.trim() || ""
-  if (!label) {
-    const choice = resolveEnhancementChoice(fields.rewriter, toolObj)
-    label = choice.mode !== "off" ? choice.label : DEFAULT_REWRITER_LABEL
-    if (typeof fields.rewriter === "string") {
-      const raw = fields.rewriter.trim()
-      const lower = raw.toLowerCase()
-      if (
-        raw &&
-        lower !== "default" &&
-        lower !== "auto" &&
-        lower !== "native" &&
-        lower !== "qwen4" &&
-        lower !== "qwen-4" &&
-        lower !== "off" &&
-        lower !== "raw" &&
-        lower !== "none" &&
-        (!toolObj?.native_rewriter || lower !== toolObj.native_rewriter.id.toLowerCase())
-      ) {
-        label = raw.replace(/[_-]+/g, " ").replace(/\b\w/g, (ch) => ch.toUpperCase())
-      }
-    }
-  }
-
-  return { prompt, negativePrompt, label }
+function extractNegativePrompt(fields: Record<string, unknown>): string | null {
+  const value = fields.negative_prompt
+  return typeof value === "string" && value.trim() ? value.trim() : null
 }
 
 /**
@@ -417,10 +351,10 @@ export function extractTakeDetails(
   const toolObj = lookupTool(effectiveToolId, tools)
   const { model, loras } = extractModelAndLoras(take, fields, tools)
   const originalPrompt = extractOriginalPrompt(fields, toolObj)
-  const enhancedPrompt = extractEnhancedPrompt(take, fields, toolObj, originalPrompt)
+  const negativePrompt = extractNegativePrompt(fields)
   const seed = extractClientSeed(fields)
 
-  if (!model && loras.length === 0 && !originalPrompt && !enhancedPrompt && !seed) {
+  if (!model && loras.length === 0 && !originalPrompt && !negativePrompt && !seed) {
     return null
   }
 
@@ -428,7 +362,7 @@ export function extractTakeDetails(
     model,
     loras,
     originalPrompt,
-    enhancedPrompt,
+    negativePrompt,
     seed,
     routed: take.routed ?? null,
   }

@@ -10,7 +10,6 @@ import { protectProjectView, privateProject } from "./view"
 import { say, setNoteProject } from "../ui/notes"
 import { appearanceQuery, projectQuery, projectsQuery, projectViewQuery } from "../api/queries"
 import { CanvasHost } from "../canvas/CanvasHost"
-import { rewriteStore } from "../canvas/rewriteStore"
 import { warningsOf } from "../canvas/graph"
 import { noHash } from "../canvas/text"
 import { MachineTabs } from "../panels/machines/MachineTabs"
@@ -485,15 +484,6 @@ export function Shell() {
     setNoteProject(id ?? undefined)
     return () => setNoteProject(undefined)
   }, [id])
-  const prevProjectId = useRef<string | null>(id)
-  useEffect(() => {
-    const prev = prevProjectId.current
-    if (prev && prev !== id) rewriteStore.abortProject(prev)
-    prevProjectId.current = id
-  }, [id])
-  useEffect(() => () => {
-    if (prevProjectId.current) rewriteStore.abortProject(prevProjectId.current)
-  }, [])
   const making = useSignal(asked)
   // A project opened: what the + asked for is put away.
   useEffect(() => { if (id && asked.get()?.by === "plus") asked.set(null) }, [id])
@@ -592,7 +582,6 @@ export function Shell() {
     }
     const targetId = id
     if (!beginProjectLock(targetId)) return
-    rewriteStore.abortProject(targetId)
     const epoch = bridge.projectEpoch(targetId)
     try {
       const answer = await client.vaultChange(targetId, { action: "lock" })

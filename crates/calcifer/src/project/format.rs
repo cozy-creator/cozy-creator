@@ -294,15 +294,83 @@ pub(super) fn rewriter_choice(value: Option<&Value>) -> Result<Option<String>, E
     match value {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(raw)) => {
-            let choice = crate::rewrite_policy::EnhancementChoice::parse(Some(raw), false)
-                .map_err(|e| invalid(REWRITER, e.message.clone()))?;
-            Ok(choice.persisted_value())
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            match lower.as_str() {
+                "auto" | "default" => Ok(None),
+                "off" | "raw" | "none" => Ok(Some("off".to_owned())),
+                "native" => Ok(Some("native".to_owned())),
+                "qwen4" | "qwen-4" => Ok(Some("qwen4".to_owned())),
+                _ => Ok(Some(trimmed.to_owned())),
+            }
         }
         Some(_) => Err(invalid(
             REWRITER,
             "rewriter must be \"auto\", \"native\", \"qwen4\", \"off\", a model reference, or null.".into(),
         )),
     }
+}
+
+fn model_ref_of(entry: &Value) -> Option<String> {
+    match entry {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Value::Object(obj) => obj
+            .get("ref")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        _ => None,
+    }
+}
+
+/// Extracts the explicit primary checkpoint/model reference from a box's `models` field,
+/// ignoring auxiliary slots (`vae`, `lora`, `controlnet`, `text_encoder`, `clip`, `mmproj`, etc.).
+pub(crate) fn primary_model_ref(models_field: Option<&Value>) -> Option<String> {
+    let models = models_field?;
+    if let Some(direct) = model_ref_of(models) {
+        return Some(direct);
+    }
+    let Value::Object(map) = models else {
+        return None;
+    };
+    let mut entries: Vec<(&str, String)> = map
+        .iter()
+        .filter_map(|(slot, entry)| Some((slot.as_str(), model_ref_of(entry)?)))
+        .collect();
+    entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+    ::api::model_ref::find_primary_slot(&entries, |(slot, _)| *slot).map(|(_, model)| model.clone())
+}
+
+fn plain_tool_id(tool: &str) -> &str {
+    let trimmed = tool.trim();
+    let without_release = trimmed.split('@').next().unwrap_or(trimmed).trim();
+    without_release
+        .strip_prefix("_/")
+        .or_else(|| without_release.strip_prefix("local/"))
+        .unwrap_or(without_release)
+        .trim()
+}
+
+/// Deterministic per-model key (`<tool>` or `<tool>@<checkpoint>`).
+pub(crate) fn model_key(tool: &str, models_field: Option<&Value>) -> String {
+    let plain_tool = plain_tool_id(tool);
+    if plain_tool.is_empty() {
+        return String::new();
+    }
+    if let Some(raw_model) = primary_model_ref(models_field) {
+        let slug = raw_model.trim().split('@').next().unwrap_or(raw_model.trim()).trim();
+        if !slug.is_empty() {
+            return format!("{plain_tool}@{slug}");
+        }
+    }
+    plain_tool.to_owned()
 }
 /// The reserved package Calcifer runs itself.
 const COZY: &str = "cozy";
@@ -437,7 +505,7 @@ impl Asset {
         if made_here(tool) {
             return None;
         }
-        let key = crate::rewrite::model_key(tool, self.made.get("models"));
+        let key = model_key(tool, self.made.get("models"));
         (!key.is_empty()).then_some(key)
     }
 
@@ -1317,7 +1385,7 @@ impl Doc {
         let disabled = asset
             .rewriter
             .as_deref()
-            .is_some_and(|r| matches!(crate::rewrite_policy::EnhancementChoice::parse(Some(r), false), Ok(crate::rewrite_policy::EnhancementChoice::Off)));
+            .is_some_and(|r| matches!(r.trim().to_ascii_lowercase().as_str(), "off" | "raw" | "none"));
         let enhanced = !disabled
             && asset
                 .shown_enhanced()

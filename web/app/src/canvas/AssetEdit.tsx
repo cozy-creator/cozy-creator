@@ -8,16 +8,13 @@ import { useSignal } from "../ui/signal"
 import type { CanvasStore, NodeRecord } from "./CanvasStore"
 import { carriedAt, carriedFile, LET_GO } from "./carry"
 import { ClipRange } from "./ClipRange"
-import { useCanvasStore, useDraftTakes, useElement } from "./context"
+import { useCanvasStore, useElement } from "./context"
 import { atDefault, fieldsOf, fieldWords, fullRows, mainText, newRow, optionWord, timedList, totalOf, WANTED } from "./controls"
 import { type AnchoredMenuPlacement, computeAnchoredMenuPlacement, mediaRefKey, projectMediaCandidates } from "./mediaPicker"
 import { sortChoiceOptions } from "./fieldOptions"
 import { Answer, Thumb, useWords } from "./Media"
 import { partitionAssetEditFields } from "./megapixelsBar"
 import { MentionText } from "./MentionText"
-import { PromptRewriteField } from "./PromptRewriteBar"
-import { effectivePromptText, toolSupportsNegativePrompt } from "./enhancedPrompts"
-import { enhancedModelKey, isRewritablePromptField } from "./rewrite"
 import { angleOf, baseOf, degrees, FPS, framesIn, rangeOf, ranged, timecode } from "./ranges"
 import { useClosesInPlace } from "./RenderOnNew"
 import { RenderTime } from "./RenderTime"
@@ -105,44 +102,8 @@ function TextField({ name, field, bound, view, place, label, focus, named, block
   const allFields = view.asset ? fieldsOf(view.asset, tools) : []
   const mainField = place === field.field && view.asset ? mainText(allFields)?.field : undefined
   const isPrimaryPrompt = Boolean(mainField && place === mainField)
-  const supportsNegative = toolSupportsNegativePrompt(allFields)
-  const rewritable = isRewritablePromptField(field, mainField)
   const submit = field.type === "prompt" || isPrimaryPrompt ? () => store.run(name) : undefined
-  const text = rewritable ? (
-    <PromptRewriteField
-      name={name}
-      place={place}
-      label={label}
-      view={view}
-      value={value}
-      framed={Boolean(framed) && !sections}
-      isPrimary={isPrimaryPrompt}
-      supportsNegative={supportsNegative}
-      onDraft={bound.draft}
-      onSave={bound.save}
-      onSubmit={submit}
-    >
-      {({ editorKey, value: activeValue, label: activeLabel, placeholder: activePlaceholder, onUserDraft, onUserSave, onUserSubmit, onCompositionChange }) => (
-        <MentionText
-          key={editorKey}
-          literal={editorKey.startsWith("enhanced:")}
-          asset={name}
-          place={place}
-          field={field}
-          value={activeValue}
-          label={activeLabel}
-          placeholder={activePlaceholder}
-          missing={missing}
-          focus={focus}
-          thumbs={!inFrame}
-          onDraft={onUserDraft}
-          onSave={onUserSave}
-          onSubmit={onUserSubmit}
-          onCompositionChange={onCompositionChange}
-        />
-      )}
-    </PromptRewriteField>
-  ) : (
+  const text = (
     <MentionText
       key={store.activeDraftIdOf(name) ?? "live"}
       asset={name}
@@ -878,43 +839,20 @@ export function TextAsset({ name, view }: { name: string; view: NodeRecord }) {
 /** Render. Shown only inside an unrendered draft take slot (Owner decision 2026-12-18). */
 export function RenderButton({ name, view }: { name: string; view: NodeRecord }) {
   const store = useCanvasStore()
-  const draftState = useDraftTakes(name)
   if (!shouldShowRenderButton(view)) return null
-  const onDraft = Boolean(view.ui.hereWords) && !watched(view)
-  const activeDraftId = onDraft ? draftState.activeDraftId : null
-  const activeDraft = activeDraftId ? draftState.drafts.find((draft) => draft.id === activeDraftId) : undefined
-  const pendingRender = Boolean(
-    onDraft && (activeDraft?.pendingRender || store.isPendingRenderAfterEnhance(name, activeDraftId)),
-  )
-  // Render converts the active draft slot in place (or queues after prompt enhancement, cl-1407).
   return (
     <span className="render-at">
       <RenderTime name={name} view={view} />
-      {pendingRender ? (
-        <button
-          type="button"
-          className="run pending-render canvas-control"
-          data-pending-render="true"
-          aria-label="Cancel queued render after enhance"
-          title="Prompt is enhancing — Render will start automatically when done. Click to cancel queued render."
-          onClick={() => store.cancelPendingRender(name, activeDraftId)}
-        >
-          <span className="take-draft-spinner" aria-hidden="true" />
-          <span>Enhancing → Render</span>
-          <Icon name="close" />
-        </button>
-      ) : (
-        <button
-          type="button"
-          className="run canvas-control"
-          aria-label="Render"
-          title={view.asset?.pinned ? `Render another ${view.asset.noun}. The approved one stays.` : "Render"}
-          onClick={() => store.run(name)}
-        >
-          <Icon name="play" />
-          Render
-        </button>
-      )}
+      <button
+        type="button"
+        className="run canvas-control"
+        aria-label="Render"
+        title={view.asset?.pinned ? `Render another ${view.asset.noun}. The approved one stays.` : "Render"}
+        onClick={() => store.run(name)}
+      >
+        <Icon name="play" />
+        Render
+      </button>
     </span>
   )
 }
@@ -947,13 +885,7 @@ export function InFrame({ name, view }: { name: string; view: NodeRecord }) {
   const words = useWords(view, makingRun(view))
   if (!fields.length) return null
   const values = (field: ToolField) => store.valueOf(name, field.field)
-  const modelKey = enhancedModelKey(view.asset?.tool, store.valueOf(name, "models")) ?? ""
-  const enhancedRaw = store.valueOf(name, "enhanced")
   const firstOriginal = first && first.type !== "slot" ? said(values(first)) : ""
-  const firstEffective =
-    first && first.type !== "slot"
-      ? effectivePromptText(firstOriginal, enhancedRaw, modelKey, view.asset?.basis)
-      : values(first)
   if (!list) {
     return (
       <div className="in-frame">
@@ -963,7 +895,7 @@ export function InFrame({ name, view }: { name: string; view: NodeRecord }) {
     )
   }
   const shut = open !== "first"
-  const firstPreview = typeof firstEffective === "string" ? firstEffective.replace(/\s+/g, " ").trim() : ""
+  const firstPreview = firstOriginal.replace(/\s+/g, " ").trim()
   return (
     <Sections.Provider value={{ row: typeof open === "number" ? open : null, setRow: (action) => setOpen((now) => {
       const row = typeof action === "function" ? action(typeof now === "number" ? now : null) : action

@@ -1,5 +1,4 @@
-//! Inspect the saved draft using the live rewriter's preparation, stopping before any image
-//! read or backend selection. The only query parameters are a field and a source, never text.
+//! Read-only inspection of a node's saved prompt inputs (`GET /v1/projects/{id}/assets/{name}/prompt-context`).
 use std::sync::Arc;
 
 use ::api::{
@@ -17,15 +16,15 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use super::{MAX_REWRITE_PROMPT_BYTES, RewriteHttpRequest, RewriteProject};
+use super::collect_context_from_prompts;
 use crate::{
     api::{Api, Refusal},
     project::{
         Doc,
-        format::{Asset, EnhancedPrompt, PRIMARY_PROMPT_FIELDS},
+        folder::{Folder, Lock},
+        format::{self, Asset, PRIMARY_PROMPT_FIELDS},
         graph, nodes, vault,
     },
-    rewrite::{self, RewriteMode},
     toolbox,
 };
 
@@ -79,10 +78,14 @@ pub(in crate::project) async fn read(
             ))
         })?;
     let schema = toolbox::installed_tool_for_kind(&api, tool, Some(&asset.kind));
-    let inputs = RewriteProject::new(&api, &project.folder, &doc, &snapshot.lock);
+    let hub = api.machines.hubs.default_origin();
     let result = context(
-        &inputs,
-        asset,
+        &project.folder,
+        &doc,
+        &snapshot.lock,
+        &api.model_tags,
+        &hub,
+        i,
         schema.as_ref(),
         asked,
         &node::rev_of(&snapshot.heads),
@@ -100,7 +103,6 @@ fn invalid_field() -> Error {
     )
 }
 
-/// The page edits the written text, with text-node mentions intact.
 fn saved_field<'a>(
     written: &'a Map<String, Value>,
     fields: Option<&'a [ToolField]>,
@@ -157,7 +159,6 @@ fn saved_field<'a>(
     Ok((text, is_primary))
 }
 
-/// Model references can also be provider URLs, which may contain credentials.
 fn public_reference(model: &str) -> bool {
     let (reference, _) = ::api::model_ref::components(model);
     matches!(
@@ -166,8 +167,12 @@ fn public_reference(model: &str) -> bool {
     )
 }
 
-/// Media slots and the H3 edit selector are saved separately from the draft. Show them
-/// as authoring facts, never as extra mentions or images in the writer's messages.
+fn infer_asset_model(asset: &Asset) -> Option<String> {
+    format::primary_model_ref(asset.made.get("models"))
+        .or_else(|| format::primary_model_ref(asset.inputs.get("checkpoint")))
+        .or_else(|| format::primary_model_ref(asset.inputs.get("model")))
+}
+
 fn workflow(asset: &Asset, schema: &Tool) -> Value {
     let mut media = Map::new();
     for slot in schema
@@ -188,7 +193,6 @@ fn workflow(asset: &Asset, schema: &Tool) -> Value {
     let mut facts = json!({"media_slots": media});
     if schema.id == "minimax-h3/edit" {
         let block = nodes::block(&asset.made, Some(schema));
-        // This tool's edit mode selects the model slot of the same name.
         if let Some(edit) = asset
             .inputs
             .get("edit")
@@ -211,203 +215,95 @@ fn workflow(asset: &Asset, schema: &Tool) -> Value {
     facts
 }
 
-/// The two prompt fields are always present in the inspection API, including
-/// when no enhanced draft exists. Provenance fields are optional.
 #[derive(Serialize)]
 struct ContextPrompt<'a> {
     prompt: Option<&'a str>,
     negative_prompt: Option<&'a str>,
 }
 
-#[derive(Serialize)]
-struct EnhancedContext<'a> {
-    #[serde(flatten)]
-    text: ContextPrompt<'a>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    rewriter: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    rewriter_label: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    checkpoint: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reused: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    timing_ms: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    manual: Option<bool>,
-}
-
-impl<'a> EnhancedContext<'a> {
-    fn new(draft: Option<&'a EnhancedPrompt>) -> Self {
-        Self {
-            text: ContextPrompt {
-                prompt: draft.and_then(EnhancedPrompt::prompt_non_empty),
-                negative_prompt: draft.and_then(EnhancedPrompt::negative_non_empty),
-            },
-            rewriter: draft.and_then(|e| e.rewriter.as_deref()),
-            rewriter_label: draft.and_then(|e| e.rewriter_label.as_deref()),
-            checkpoint: draft.and_then(|e| e.checkpoint.as_deref()),
-            reused: draft.and_then(|e| e.reused),
-            timing_ms: draft.and_then(|e| e.timing_ms),
-            manual: draft.and_then(|e| e.manual),
-        }
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 fn context(
-    inputs: &RewriteProject<'_>,
-    asset: &Asset,
+    folder: &Folder,
+    doc: &Doc,
+    lock: &Lock,
+    cache: &crate::hub::ModelTags,
+    hub: &str,
+    asset_idx: usize,
     schema: Option<&Tool>,
     asked: Asked,
     rev: &str,
 ) -> Result<Value, Error> {
+    let asset = &doc.assets[asset_idx];
     let fields = schema.map(|tool| tool.fields.as_slice());
     let written = asset.written.as_ref().unwrap_or(&asset.inputs);
     let (original, primary) = saved_field(written, fields, &asked.field)?;
-    let enhanced = EnhancedContext::new(asset.shown_enhanced().filter(|_| primary));
-    let positive = enhanced.text.prompt;
-    // What a render sends now: the shown draft only while it was written from this Original and these references.
-    let in_force = inputs
-        .doc
-        .find(&asset.name)
-        .is_some_and(|i| inputs.doc.enhanced_in_force(i, &inputs.doc.stand(inputs.lock)).is_some());
-    let negative = enhanced.text.negative_prompt;
-    let manual = primary
-        .then(|| written.get("negative_prompt").and_then(Value::as_str))
-        .flatten();
-    let use_enhanced = match asked.source {
-        Source::Active => in_force && positive.is_some(),
-        Source::Original => false,
-        Source::Enhanced if positive.is_some() => true,
-        Source::Enhanced => {
-            return Err(Error::new(
-                Kind::Validation,
-                "prompt_enhanced_missing",
-                "This field has no Enhanced prompt for the selected model.",
-            ));
-        }
-    };
-    let draft = if use_enhanced {
-        positive.unwrap_or_default()
-    } else {
-        original
-    };
-    if draft.len() > MAX_REWRITE_PROMPT_BYTES {
+    if matches!(asked.source, Source::Enhanced) {
         return Err(Error::new(
             Kind::Validation,
-            "rewrite_prompt_too_long",
-            "The saved draft exceeds the live rewrite limit.",
+            "prompt_enhanced_missing",
+            "Prompt enhancement is disabled while being rebuilt (cl-1454).",
         ));
     }
-    let request = RewriteHttpRequest {
-        asset: Some(asset.name.clone()),
-        tool: None,
-        model: None,
-        model_tags: vec![],
-        aspect_ratio: None,
-        prompt: draft.to_owned(),
-        field: asked.field,
-        mode: if use_enhanced {
-            RewriteMode::Polish
-        } else {
-            RewriteMode::Auto
-        },
-        include_images: true,
-        supports_negative: None,
-        rewriter: asset.rewriter.clone(),
-        speculative: false,
-        force: false,
-    };
-    let tool = inputs.tool(&request);
-    let mut prepared = inputs.prepare(request, tool, schema);
-    // Redact the CRDT key as well as the request when it embeds a provider URL.
-    let private_model = prepared
-        .request
-        .model
+    let manual_neg = primary
+        .then(|| written.get("negative_prompt").and_then(Value::as_str))
+        .flatten();
+    let tool_id = asset.tool.clone().unwrap_or_default();
+    let is_auto = tool::is_auto(&tool_id);
+    let raw_model = infer_asset_model(asset);
+    let private_model = raw_model
         .as_deref()
         .is_some_and(|model| !public_reference(model));
-    if private_model {
-        prepared.request.model = None;
-    }
-    let supports_negative = prepared.request.supports_negative;
-    let is_auto = tool::is_auto(&prepared.request.tool);
-    let tool_id = prepared.request.tool.clone();
-    let expert = prepared.request.expert.clone();
-    let effective_tags =
-        rewrite::effective_model_tags(&prepared.request.model_tags, expert.as_ref());
-    let lineage = (!is_auto)
-        .then(|| rewrite::lineage_for(&tool_id, prepared.request.model.as_deref(), &effective_tags))
-        .flatten();
-    let guide = lineage.and_then(::api::guides::find);
-    let images: Vec<_> = prepared.image_targets.iter().map(|(sha, _)| sha).collect();
-    let choice = crate::rewrite_policy::EnhancementChoice::parse(prepared.rewriter.as_deref(), false)
-        .unwrap_or(crate::rewrite_policy::EnhancementChoice::Auto);
-    let resolved_enh = crate::rewrite_policy::resolve_enhancer(&choice, &tool_id, schema, None)
-        .unwrap_or_else(|refused| match refused.code.as_str() {
-            ::api::error::LlmUnavailable::CODE
-            | ::api::builtins::BuiltinUnavailable::UNMIGRATED_CODE => {
-                crate::rewrite_policy::ResolvedEnhancer::Unavailable
-            }
-            _ => crate::rewrite_policy::ResolvedEnhancer::Ineligible,
-        });
-    let (resolved_mode, resolved_id, resolved_label) =
-        crate::enhance_prep::resolved_summary(&resolved_enh);
-    let auto_enh = crate::rewrite_policy::resolve_enhancer(
-        &crate::rewrite_policy::EnhancementChoice::Auto,
+    let public_model = (!private_model).then_some(raw_model).flatten();
+    let model_key = format::model_key(
         &tool_id,
-        schema,
-        None,
-    )
-    .unwrap_or(crate::rewrite_policy::ResolvedEnhancer::Ineligible);
-    let (_, auto_id, auto_label) = crate::enhance_prep::resolved_summary(&auto_enh);
+        public_model.as_deref().map(|m| json!(m)).as_ref(),
+    );
+    let supports_negative = match schema {
+        Some(held) => held.fields.iter().any(|f| f.field == "negative_prompt"),
+        None => ::api::builtins::tool_of(&tool_id)
+            .is_some_and(|t| t.fields.iter().any(|f| f.field == "negative_prompt")),
+    };
+    let tags = doc.tags(asset_idx).map_or(&[][..], Vec::as_slice);
+    let expanded = doc.expand_text_mentions(original, tags);
+    let stand = doc.stand(lock);
+    let (mentions, image_targets, _) = collect_context_from_prompts(
+        folder,
+        doc,
+        lock,
+        &stand,
+        Some(asset_idx),
+        &[expanded.as_str()],
+        tags,
+        true,
+    );
+    let images: Vec<_> = image_targets.iter().map(|(sha, _)| sha).collect();
+    let expert = public_model
+        .as_deref()
+        .and_then(|model| cache.expert_for(hub, model));
+
     let mut payload = json!({
-        "rev": rev, "name": asset.name,
+        "rev": rev,
+        "name": asset.name,
         "tool": tool_id,
-        "source": if use_enhanced { "enhanced" } else { "original" },
-        "original": { "prompt": original, "negative_prompt": manual },
-        "enhanced": enhanced,
+        "source": "original",
+        "original": { "prompt": original, "negative_prompt": manual_neg },
         "effective": ContextPrompt {
-            prompt: Some(positive.filter(|_| in_force).unwrap_or(original)),
-            negative_prompt: if supports_negative { negative.filter(|_| in_force).or(manual).filter(|s| !s.trim().is_empty()) } else { None },
+            prompt: Some(original),
+            negative_prompt: if supports_negative { manual_neg.filter(|s| !s.trim().is_empty()) } else { None },
         },
-        "enhancement": {
-            "eligible": !matches!(auto_enh, crate::rewrite_policy::ResolvedEnhancer::Ineligible),
-            "choice": choice.basis_key(),
-            "mode": resolved_mode,
-            "rewriter": resolved_id,
-            "rewriter_label": resolved_label,
-            "auto_rewriter": auto_id,
-            "auto_rewriter_label": auto_label,
-        },
-        "model_key": (!private_model && !is_auto).then_some(prepared.model_key),
+        "model_key": (!private_model && !is_auto).then_some(model_key),
         "model_redacted": private_model,
         "supports_negative": supports_negative,
         "workflow": schema.map(|schema| workflow(asset, schema)),
-        "default_model": schema.and_then(|schema| schema.model.as_ref()?.default.as_deref()).filter(|m| public_reference(m)),
+        "default_model": schema
+            .and_then(|schema| schema.model.as_ref()?.default.as_deref())
+            .filter(|m| public_reference(m)),
         "schema_source": if schema.is_some() { "installed" } else { "fallback" },
-        "profile": prepared.profile.id,
-        "profile_label": prepared.profile.label,
-        "edit_mode": prepared.profile.edit_mode,
-        "request": prepared.request,
-        // The reference labels a rewrite must keep, or it is refused.
-        "preserve": prepared.labels,
-        "image_digests": images, "image_limit": crate::vlm::picture_limit(crate::vlm::QWEN4_ASK),
-        "messages": { "system": prepared.system, "user": prepared.user },
-        "temperature": prepared.profile.temperature, "max_tokens": prepared.max_tokens,
+        "mentions": mentions,
+        "image_digests": images,
     });
     if let Some(expert) = expert {
         payload["expert"] = json!(expert);
-    }
-    if let Some(lineage) = lineage {
-        payload["lineage"] = json!(lineage);
-    }
-    if let Some(guide) = guide {
-        payload["guide"] = json!({
-            "lineage": guide.lineage,
-            "family": guide.family,
-            "summary": guide.summary,
-            "dialect": guide.prompting.dialect,
-        });
     }
     Ok(payload)
 }
@@ -417,214 +313,14 @@ mod tests {
     use super::*;
     use crate::{
         hub::ModelTags,
-        project::{
-            folder::{Folder, Lock},
-            written::{Boxed, Written},
-        },
+        project::written::{Boxed, Written},
     };
 
     #[test]
-    fn enhanced_context_keeps_explicit_false_and_zero_provenance_fields() {
-        let draft = EnhancedPrompt {
-            prompt: Some("Fog lifts.".into()),
-            rewriter: Some("native".into()),
-            rewriter_label: Some("Native".into()),
-            checkpoint: Some("example/model@1".into()),
-            reused: Some(false),
-            timing_ms: Some(0),
-            manual: Some(false),
-            ..Default::default()
-        };
-        let view = json!(EnhancedContext::new(Some(&draft)));
-        assert_eq!(view, json!({
-            "prompt": "Fog lifts.", "negative_prompt": null,
-            "rewriter": "native", "rewriter_label": "Native", "checkpoint": "example/model@1",
-            "reused": false, "timing_ms": 0, "manual": false,
-        }));
-    }
-
-    #[test]
-    fn saved_context_matches_live_messages_before_backend_selection() {
+    fn missing_schema_redacts_provider_and_validates_prompt_field() {
         let dir = tempfile::tempdir().unwrap();
         let folder = Folder::at(dir.path());
         let cache = ModelTags::load(dir.path());
-        let pony_card: ::api::hub::types::ModelCard = serde_json::from_value(json!({
-            "model": {
-                "org": "studio",
-                "name": "pony-v6",
-                "tags": ["dialect:pony", "sdxl"]
-            }
-        }))
-        .unwrap();
-        cache.record_card("https://tensorhub.com", &pony_card);
-        let mut lock = Lock::default();
-        // The reference and endpoint cases need live targets. A missing or
-        // discarded numbered take must not select Ref2VA (cl-1436).
-        lock.asset_mut("hero", "image").versions.push(crate::project::folder::Version {
-            number: 2,
-            files: crate::project::folder::Files::from([("image".into(), format!("sha256:{}", "a".repeat(64)))]),
-            ..Default::default()
-        });
-        for (tool, field, draft, profile, rule) in [
-            (
-                "minimax-h3/generate",
-                "prompt",
-                "Slow crane up.",
-                "minimax-h3",
-                "pure T2VA",
-            ),
-            (
-                "minimax-h3/generate",
-                "prompt",
-                "Follow <hero.3>.",
-                "minimax-h3",
-                "pure T2VA",
-            ),
-            (
-                "minimax-h3/generate",
-                "prompt",
-                "Follow <hero.2>.",
-                "minimax-h3",
-                "retention_analysis:",
-            ),
-            (
-                "minimax-h3/generate",
-                "prompt",
-                "<first-frame:hero> to <last-frame:end>",
-                "minimax-h3",
-                "role=last_frame",
-            ),
-            (
-                "minimax-h3/edit",
-                "prompt",
-                "Follow the plate.",
-                "minimax-h3-edit",
-                "background continuity",
-            ),
-            (
-                "qwen-image-2/image",
-                "prompt",
-                "Relight <edit:hero>.",
-                "qwen-image-2-edit",
-                "preserving all untouched",
-            ),
-            (
-                "sdxl/image",
-                "prompt",
-                "A boat, no rain.",
-                "dialect-pony",
-                "NEGATIVE:",
-            ),
-        ] {
-            let mut fields = vec![
-                ("tool".into(), json!(tool)),
-                ("aspect_ratio".into(), json!("16:9")),
-                (field.into(), json!(draft)),
-            ];
-            if tool == "minimax-h3/edit" {
-                fields.push(("plate".into(), json!("<guide.1>")));
-                fields.push(("edit".into(), json!("motion_transfer")));
-            }
-            if tool == "sdxl/image" {
-                fields.push((
-                    "models".into(),
-                    json!({"model": {"ref":"studio/pony-v6@1.2.3"}}),
-                ));
-            }
-            let written = Written {
-                head: vec![],
-                boxes: vec![
-                    Boxed {
-                        id: "id".into(),
-                        name: "shot".into(),
-                        fields,
-                        at: None,
-                    },
-                    Boxed {
-                        id: "end".into(),
-                        name: "end".into(),
-                        fields: vec![("node_kind".into(), json!("image"))],
-                        at: None,
-                    },
-                    Boxed {
-                        id: "hero".into(),
-                        name: "hero".into(),
-                        fields: vec![
-                            ("node_kind".into(), json!("image")),
-                            ("description".into(), json!("Striped jacket.")),
-                        ],
-                        at: None,
-                    },
-                ],
-            };
-            let doc = Doc::of(&folder, &written, &lock).unwrap();
-            let project = RewriteProject {
-                folder: &folder,
-                doc: &doc,
-                lock: &lock,
-                cache: &cache,
-                hub: "https://tensorhub.com".into(),
-            };
-            let schema = ::api::builtins::tool_of(tool).unwrap();
-            let saved = context(
-                &project,
-                &doc.assets[0],
-                Some(&schema),
-                Asked {
-                    field: field.into(),
-                    source: Source::Active,
-                },
-                "rev",
-            )
-            .unwrap();
-            let live = serde_json::from_value(json!({
-                "asset": "shot", "tool": tool, "field": field, "prompt": draft, "aspect_ratio": "16:9", "mode": "auto"
-            }))
-            .unwrap();
-            let prepared = project.prepare(live, tool.into(), Some(&schema));
-            assert_eq!(saved["tool"], tool);
-            assert_eq!(saved["supports_negative"], prepared.request.supports_negative);
-            assert_eq!(saved["messages"]["system"], prepared.system);
-            assert_eq!(saved["messages"]["user"], prepared.user);
-            assert_eq!(saved["request"], json!(prepared.request));
-            assert_eq!(saved["max_tokens"], prepared.max_tokens);
-            assert_eq!(saved["profile"], profile);
-            assert!(
-                prepared.system.contains(rule),
-                "{tool} {field}: {}",
-                prepared.system
-            );
-            assert!(!saved.to_string().contains("unrelated"));
-            if tool == "minimax-h3/edit" {
-                let workflow = &saved["workflow"];
-                assert_eq!(workflow["media_slots"]["plate"], json!(["<guide.1>"]));
-                assert_eq!(workflow["edit"], "motion_transfer");
-                assert!(
-                    workflow["edit_adapter"]
-                        .as_str()
-                        .unwrap()
-                        .contains("motion-transfer")
-                );
-                assert_eq!(saved["image_digests"], json!([]));
-                assert!(!prepared.system.contains("<guide.1>"));
-            }
-        }
-    }
-
-    #[test]
-    fn missing_schema_redacts_provider_and_ignores_inactive_model_slots() {
-        let dir = tempfile::tempdir().unwrap();
-        let folder = Folder::at(dir.path());
-        let cache = ModelTags::load(dir.path());
-        let pony_card: ::api::hub::types::ModelCard = serde_json::from_value(json!({
-            "model": {
-                "org": "studio",
-                "name": "pony-v6",
-                "tags": ["dialect:pony", "sdxl"]
-            }
-        }))
-        .unwrap();
-        cache.record_card("https://tensorhub.com", &pony_card);
         let lock = Lock::default();
         let written = Written {
             head: vec![],
@@ -634,31 +330,24 @@ mod tests {
                 at: None,
                 fields: vec![
                     ("tool".into(), json!("sdxl/image")),
-                    ("prompt".into(), json!("")),
+                    ("prompt".into(), json!("A red fox")),
                     (
                         "models".into(),
                         json!({"model": {"ref": "https://example.invalid/checkpoint?token=hidden"}}),
                     ),
                     ("negative_prompt".into(), json!("fog")),
-                    (
-                        "enhanced".into(),
-                        json!({"sdxl/image": {"prompt": "inactive"}}),
-                    ),
                 ],
             }],
         };
         let doc = Doc::of(&folder, &written, &lock).unwrap();
-        let project = RewriteProject {
-            folder: &folder,
-            doc: &doc,
-            lock: &lock,
-            cache: &cache,
-            hub: "https://tensorhub.com".into(),
-        };
         let get = |field: &str| {
             context(
-                &project,
-                &doc.assets[0],
+                &folder,
+                &doc,
+                &lock,
+                &cache,
+                "https://tensorhub.com",
+                0,
                 None,
                 Asked {
                     field: field.into(),
@@ -672,9 +361,9 @@ mod tests {
         assert_eq!(saved["model_redacted"], true);
         assert!(saved["model_key"].is_null());
         assert_eq!(saved["source"], "original");
+        assert_eq!(saved["effective"]["prompt"], "A red fox");
         assert_eq!(saved["effective"]["negative_prompt"], "fog");
         assert!(!saved.to_string().contains("hidden"));
-        assert!(!saved.to_string().contains("inactive"));
         assert_eq!(
             get("models.model.ref").unwrap_err().code,
             "prompt_field_invalid"
@@ -682,90 +371,22 @@ mod tests {
     }
 
     #[test]
-    fn cached_tensorhub_expert_and_enhanced_prompt_match_live_rewrite() {
+    fn cozy_auto_node_reports_original_prompt_and_resolved_mentions() {
         let dir = tempfile::tempdir().unwrap();
         let folder = Folder::at(dir.path());
-        let hub = "https://tensorhub.com";
         let cache = ModelTags::load(dir.path());
-        let pony_card: ::api::hub::types::ModelCard = serde_json::from_value(json!({
-            "model": {
-                "org": "studio",
-                "name": "pony-v6",
-                "tags": ["dialect:pony", "sdxl"]
-            }
-        }))
-        .unwrap();
-        cache.record_card("https://tensorhub.com", &pony_card);
-        let checkpoint_card: ::api::hub::types::ModelCard = serde_json::from_value(json!({
-            "model": {
-                "org": "studio",
-                "name": "cel-shade-xl",
-                "tags": ["anime"],
-                "expert": {
-                    "summary": "Cel-shaded anime checkpoint",
-                    "prompting": {
-                        "dialect": "illustrious",
-                        "rules": "Use concise Danbooru tags.",
-                        "avoid": ["blurry filler"]
-                    }
-                }
-            }
-        }))
-        .unwrap();
-        cache.record_card(hub, &checkpoint_card);
-
-        let default_card: ::api::hub::types::ModelCard = serde_json::from_value(json!({
-            "model": {
-                "org": "qwen",
-                "name": "qwen-image-2.1",
-                "tags": ["photoreal"],
-                "expert": {
-                    "summary": "Qwen Image 2.1 base",
-                    "prompting": {
-                        "dialect": "natural",
-                        "rules": "Describe materials and three depth layers."
-                    }
-                }
-            }
-        }))
-        .unwrap();
-        cache.record_card(hub, &default_card);
-
         let lock = Lock::default();
         let written = Written {
             head: vec![],
             boxes: vec![
                 Boxed {
-                    id: "still-id".into(),
-                    name: "still".into(),
+                    id: "auto-id".into(),
+                    name: "shot".into(),
                     at: None,
                     fields: vec![
-                        ("tool".into(), json!("sdxl/image")),
-                        ("prompt".into(), json!("A fox beside <hero>")),
-                        ("negative_prompt".into(), json!("rain")),
-                        (
-                            "models".into(),
-                            json!({"model": {"ref": "studio/cel-shade-xl@0.1.0"}}),
-                        ),
-                        (
-                            "enhanced".into(),
-                            json!({
-                                "sdxl/image@studio/cel-shade-xl": {
-                                    "prompt": "masterpiece, <hero>, red fox in snow",
-                                    "negative_prompt": "blurry, rain",
-                                    "active": true
-                                }
-                            }),
-                        ),
-                    ],
-                },
-                Boxed {
-                    id: "default-id".into(),
-                    name: "qwen_shot".into(),
-                    at: None,
-                    fields: vec![
-                        ("tool".into(), json!("qwen-image-2/image")),
-                        ("prompt".into(), json!("A glass greenhouse at dusk")),
+                        ("node_kind".into(), json!("image")),
+                        ("tool".into(), json!("cozy/auto")),
+                        ("prompt".into(), json!("Portrait of <hero> in rain")),
                     ],
                 },
                 Boxed {
@@ -780,207 +401,26 @@ mod tests {
             ],
         };
         let doc = Doc::of(&folder, &written, &lock).unwrap();
-        let project = RewriteProject {
-            folder: &folder,
-            doc: &doc,
-            lock: &lock,
-            cache: &cache,
-            hub: hub.into(),
-        };
-
-        // Explicit checkpoint override + shown enhanced entry + cached ModelExpert.
-        let sdxl_schema = ::api::builtins::tool_of("sdxl/image").unwrap();
-        let saved = context(
-            &project,
-            &doc.assets[0],
-            Some(&sdxl_schema),
-            Asked {
-                field: "prompt".into(),
-                source: Source::Enhanced,
-            },
-            "rev",
-        )
-        .unwrap();
-        assert_eq!(saved["tool"], "sdxl/image");
-        assert_eq!(saved["model_key"], "sdxl/image@studio/cel-shade-xl");
-        assert_eq!(saved["supports_negative"], true);
-        assert_eq!(saved["source"], "enhanced");
-        assert_eq!(
-            saved["original"],
-            json!({"prompt": "A fox beside <hero>", "negative_prompt": "rain"})
-        );
-        assert_eq!(
-            saved["enhanced"],
-            json!({"prompt": "masterpiece, <hero>, red fox in snow", "negative_prompt": "blurry, rain"})
-        );
-        // Shown, but written from nothing known (no basis): a render sends the Original.
-        assert_eq!(saved["effective"], saved["original"]);
-        assert_eq!(saved["profile"], "dialect-illustrious");
-        assert_eq!(saved["lineage"], "sdxl:illustrious");
-        assert_eq!(saved["guide"]["lineage"], "sdxl:illustrious");
-        assert_eq!(saved["guide"]["dialect"], "danbooru");
-        assert_eq!(saved["expert"]["summary"], "Cel-shaded anime checkpoint");
-        assert_eq!(saved["expert"]["prompting"]["dialect"], "illustrious");
-        assert_eq!(saved["request"]["expert"], saved["expert"]);
-        let system = saved["messages"]["system"].as_str().unwrap();
-        assert!(system.contains(
-            "CHECKPOINT NOTES (from TensorHub — do not override the model's required template or reference syntax above):"
-        ));
-        assert!(system.contains("Use concise Danbooru tags."));
-        assert!(system.contains("blurry filler"));
-        assert!(system.contains("NEGATIVE:"));
-
-        // Parity with live RewriteProject::prepare on the same inputs.
-        let live: RewriteHttpRequest = serde_json::from_value(json!({
-            "asset": "still",
-            "tool": "sdxl/image",
-            "field": "prompt",
-            "prompt": "masterpiece, <hero>, red fox in snow",
-            "mode": "polish"
-        }))
-        .unwrap();
-        let prepared = project.prepare(live, "sdxl/image".into(), Some(&sdxl_schema));
-        assert_eq!(saved["messages"]["system"], prepared.system);
-        assert_eq!(saved["messages"]["user"], prepared.user);
-        assert_eq!(saved["request"], json!(prepared.request));
-
-        // Tool default model fallback resolves cached ModelExpert when no override is set.
-        let qwen_schema = ::api::builtins::tool_of("qwen-image-2/image").unwrap();
-        let qwen_saved = context(
-            &project,
-            &doc.assets[1],
-            Some(&qwen_schema),
-            Asked {
-                field: "prompt".into(),
-                source: Source::Active,
-            },
-            "rev",
-        )
-        .unwrap();
-        assert_eq!(qwen_saved["model_key"], "qwen-image-2/image");
-        assert_eq!(qwen_saved["lineage"], "qwen-image-2");
-        assert_eq!(qwen_saved["guide"]["lineage"], "qwen-image-2");
-        assert_eq!(qwen_saved["supports_negative"], false);
-        assert_eq!(qwen_saved["expert"]["summary"], "Qwen Image 2.1 base");
-        assert!(
-            qwen_saved["messages"]["system"]
-                .as_str()
-                .unwrap()
-                .contains("Describe materials and three depth layers.")
-        );
-    }
-
-    #[test]
-    fn cozy_auto_node_reports_original_prompt_and_resolved_mentions_gracefully() {
-        let dir = tempfile::tempdir().unwrap();
-        let folder = Folder::at(dir.path());
-        let cache = ModelTags::load(dir.path());
-        let pony_card: ::api::hub::types::ModelCard = serde_json::from_value(json!({
-            "model": {
-                "org": "studio",
-                "name": "pony-v6",
-                "tags": ["dialect:pony", "sdxl"]
-            }
-        }))
-        .unwrap();
-        cache.record_card("https://tensorhub.com", &pony_card);
-        let lock = Lock::default();
-        let written = Written {
-            head: vec![],
-            boxes: vec![
-                Boxed {
-                    id: "auto-id".into(),
-                    name: "auto_shot".into(),
-                    at: None,
-                    fields: vec![
-                        ("node_kind".into(), json!("image")),
-                        ("tool".into(), json!("cozy/auto")),
-                        (
-                            "prompt".into(),
-                            json!("Studio portrait of <hero> in rain"),
-                        ),
-                        ("aspect_ratio".into(), json!("3:4")),
-                        (
-                            "enhanced".into(),
-                            json!({"flux-2/image": {"prompt": "routed prompt"}}),
-                        ),
-                    ],
-                },
-                Boxed {
-                    id: "hero-id".into(),
-                    name: "hero".into(),
-                    at: None,
-                    fields: vec![
-                        ("node_kind".into(), json!("image")),
-                        ("asset_type".into(), json!("character")),
-                        (
-                            "description".into(),
-                            json!("Tall ranger in a waxed canvas coat."),
-                        ),
-                    ],
-                },
-            ],
-        };
-        let doc = Doc::of(&folder, &written, &lock).unwrap();
-        let project = RewriteProject {
-            folder: &folder,
-            doc: &doc,
-            lock: &lock,
-            cache: &cache,
-            hub: "https://tensorhub.com".into(),
-        };
         let schema = ::api::calcifer::tool::auto_tool("image");
         let saved = context(
-            &project,
-            &doc.assets[0],
+            &folder,
+            &doc,
+            &lock,
+            &cache,
+            "https://tensorhub.com",
+            0,
             Some(&schema),
             Asked {
                 field: "prompt".into(),
-                source: Source::Active,
+                source: Source::Original,
             },
             "rev",
         )
         .unwrap();
+        assert_eq!(saved["name"], "shot");
         assert_eq!(saved["tool"], "cozy/auto");
-        assert_eq!(saved["request"]["tool"], "cozy/auto");
-        assert!(saved["model_key"].is_null());
-        assert_eq!(saved["supports_negative"], false);
-        assert_eq!(saved["request"]["supports_negative"], false);
         assert_eq!(saved["source"], "original");
-        assert_eq!(
-            saved["original"],
-            json!({"prompt": "Studio portrait of <hero> in rain", "negative_prompt": null})
-        );
-        assert_eq!(
-            saved["enhanced"],
-            json!({"prompt": null, "negative_prompt": null})
-        );
-        assert_eq!(saved["effective"], saved["original"]);
-        assert_eq!(saved["preserve"], json!(["image 1"]));
-        assert_eq!(saved["request"]["mentions"][0]["key"], "hero");
-        assert_eq!(
-            saved["request"]["mentions"][0]["description"],
-            "Tall ranger in a waxed canvas coat."
-        );
-        assert!(
-            saved["messages"]["system"]
-                .as_str()
-                .unwrap()
-                .contains("Tall ranger in a waxed canvas coat.")
-        );
-        assert!(saved.get("expert").is_none());
-
-        let err = context(
-            &project,
-            &doc.assets[0],
-            Some(&schema),
-            Asked {
-                field: "prompt".into(),
-                source: Source::Enhanced,
-            },
-            "rev",
-        )
-        .unwrap_err();
-        assert_eq!(err.code, "prompt_enhanced_missing");
+        assert_eq!(saved["effective"]["prompt"], "Portrait of <hero> in rain");
+        assert_eq!(saved["mentions"][0]["key"], "hero");
     }
 }

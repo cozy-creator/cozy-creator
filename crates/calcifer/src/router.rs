@@ -36,10 +36,183 @@ use tokio::sync::watch;
 
 use crate::{
     api::Api,
-    project::graph,
-    rewrite::{self, RewriteMention},
+    project::{binder, format, graph},
     vlm::{self, ChatRequest, VlmBackend, VlmImage},
 };
+
+/// One project asset or reference mention passed to the Auto router.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct RouteMention {
+    /// Mention key as written (e.g. `"hero"`, `"hero.2"`, `"clip:0-48"`).
+    pub(crate) key: String,
+    /// Role prefix (`"reference"`, `"edit"`, `"first_frame"`, `"last_frame"`, etc.).
+    pub(crate) role: String,
+    /// Media kind (`"image"`, `"video"`, `"audio"`, `"text"`, `"unknown"`).
+    pub(crate) kind: String,
+    /// Optional semantic asset type (`"character"`, `"prop"`, `"environment"`).
+    pub(crate) asset_type: Option<String>,
+    /// Optional concise human/VLM description of the referenced asset.
+    pub(crate) description: Option<String>,
+}
+
+fn is_positional_image_mention(m: &RouteMention) -> bool {
+    (m.role.eq_ignore_ascii_case("reference")
+        || m.role.eq_ignore_ascii_case("edit")
+        || m.role.trim().is_empty())
+        && m.kind.eq_ignore_ascii_case("image")
+}
+
+fn push_mention_line(out: &mut String, head: &str, m: &RouteMention) {
+    out.push_str("- ");
+    out.push_str(head);
+    out.push_str(&format!(" (kind={}, role={}", m.kind, m.role));
+    if m.role.eq_ignore_ascii_case("edit") {
+        out.push_str(", BASE IMAGE BEING EDITED IN PLACE");
+    }
+    if let Some(asset_type) = m.asset_type.as_deref().filter(|s| !s.is_empty()) {
+        out.push_str(&format!(", asset_type={asset_type}"));
+    }
+    out.push(')');
+    if let Some(desc) = m
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push_str(": ");
+        out.push_str(desc);
+    }
+    out.push('\n');
+}
+
+fn ordered_image_refs(mentions: &[RouteMention]) -> Vec<&RouteMention> {
+    let mut refs: Vec<&RouteMention> = Vec::new();
+    let mut by_key: HashMap<String, usize> = HashMap::new();
+    for m in mentions.iter().filter(|m| is_positional_image_mention(m)) {
+        let key = binder::canonical_media_key(&m.key);
+        if let Some(&idx) = by_key.get(&key) {
+            if m.role.eq_ignore_ascii_case("edit") && !refs[idx].role.eq_ignore_ascii_case("edit") {
+                refs[idx] = m;
+            }
+        } else {
+            by_key.insert(key, refs.len());
+            refs.push(m);
+        }
+    }
+    if let Some(pos) = refs
+        .iter()
+        .position(|m| m.role.eq_ignore_ascii_case("edit"))
+        && pos > 0
+    {
+        let edit_ref = refs.remove(pos);
+        refs.insert(0, edit_ref);
+    }
+    refs
+}
+
+fn replace_cozy_mentions(prompt: &str, mentions: &[RouteMention]) -> String {
+    if mentions.is_empty() {
+        return prompt.trim().to_owned();
+    }
+    let images = ordered_image_refs(mentions);
+    let key_to_idx: BTreeMap<String, usize> = images
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (binder::canonical_media_key(&m.key), i))
+        .collect();
+    let has_edit = images
+        .first()
+        .is_some_and(|m| m.role.eq_ignore_ascii_case("edit"));
+
+    let mut chunks: Vec<String> = Vec::new();
+    let mut current = String::with_capacity(prompt.len());
+    let mut has_strip = false;
+    let mut rest = prompt;
+    while let Some(open) = rest.find('<') {
+        let after = &rest[open + 1..];
+        let inner = after
+            .find(['<', '>', '\n'])
+            .filter(|&end| after.as_bytes()[end] == b'>')
+            .map(|end| &after[..end]);
+        current.push_str(&rest[..open]);
+        match inner.and_then(|inner| {
+            let key = match graph::mention(inner) {
+                Some(parsed) => parsed
+                    .spelled(&graph::name_key(parsed.name))
+                    .to_ascii_lowercase(),
+                None => {
+                    let (_, stripped) = graph::strip_role(inner);
+                    let normalized = graph::name_key(stripped).to_ascii_lowercase();
+                    if key_to_idx.contains_key(&normalized) {
+                        normalized
+                    } else {
+                        return None;
+                    }
+                }
+            };
+            if let Some(&i) = key_to_idx.get(&key) {
+                return Some((inner, Some(format!("Image {}", i + 1))));
+            }
+            let m = mentions
+                .iter()
+                .find(|m| binder::canonical_media_key(&m.key) == key)?;
+            if m.kind.eq_ignore_ascii_case("unknown") {
+                return Some((inner, None));
+            }
+            Some((inner, Some(m.key.clone())))
+        }) {
+            Some((inner, Some(replacement))) => {
+                current.push_str(&replacement);
+                rest = &after[inner.len() + 1..];
+            }
+            Some((inner, None)) => {
+                has_strip = true;
+                chunks.push(std::mem::take(&mut current));
+                rest = &after[inner.len() + 1..];
+            }
+            None => {
+                current.push('<');
+                rest = after;
+            }
+        }
+    }
+    current.push_str(rest);
+    let replaced = if has_strip {
+        chunks.push(current);
+        binder::join_stripped_chunks(&chunks)
+    } else {
+        current
+    };
+    let trimmed = replaced.trim();
+    if !has_edit {
+        return trimmed.to_owned();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("edit image 1") {
+        let after = &trimmed["edit image 1".len()..];
+        if after.is_empty() || !after.as_bytes()[0].is_ascii_digit() {
+            return trimmed.to_owned();
+        }
+    }
+    if let Some(after) = trimmed.strip_prefix("Image 1") {
+        let is_bare_prefix = after.is_empty()
+            || matches!(
+                after.as_bytes()[0],
+                b' ' | b'\t' | b'\n' | b'\r' | b',' | b':' | b'-'
+            );
+        if is_bare_prefix {
+            let rest = after
+                .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ':' | '-'))
+                .trim_start();
+            return if rest.is_empty() {
+                "Edit Image 1".to_owned()
+            } else {
+                format!("Edit Image 1: {rest}")
+            };
+        }
+    }
+    format!("Edit Image 1: {trimmed}")
+}
 
 /// Maximum number of compatible checkpoints included in the compact routing digest.
 pub(crate) const MAX_DIGEST_CHECKPOINTS: usize = 12;
@@ -63,7 +236,7 @@ pub(crate) struct RouteInput {
     /// User's Original prompt intent (with `<text>` mentions already inlined where applicable).
     pub(crate) original_prompt: String,
     /// Resolved mentions referenced by `original_prompt` (roles, media kinds, descriptions).
-    pub(crate) mentions: Vec<RewriteMention>,
+    pub(crate) mentions: Vec<RouteMention>,
     /// Parameters explicitly set by the user on the node (e.g. `aspect_ratio`, `megapixels`,
     /// `duration`, `seed`) that MUST NOT be silently overridden.
     pub(crate) user_params: Map<String, Value>,
@@ -152,12 +325,12 @@ struct PromptConstraints {
     wants_orbit: bool,
 }
 
-fn analyze_constraints(original_prompt: &str, mentions: &[RewriteMention]) -> PromptConstraints {
+fn analyze_constraints(original_prompt: &str, mentions: &[RouteMention]) -> PromptConstraints {
     let mut c = PromptConstraints::default();
     let unknown_keys: HashSet<String> = mentions
         .iter()
         .filter(|m| m.kind.eq_ignore_ascii_case("unknown"))
-        .map(|m| rewrite::canonical_media_key(&m.key))
+        .map(|m| binder::canonical_media_key(&m.key))
         .collect();
     for m in mentions {
         if m.kind.eq_ignore_ascii_case("unknown") {
@@ -384,7 +557,7 @@ pub(crate) fn filter_candidate_tools(
     catalog: &ToolCatalog,
     node_kind: &str,
     original_prompt: &str,
-    mentions: &[RewriteMention],
+    mentions: &[RouteMention],
 ) -> Vec<CatalogTool> {
     let kind = node_kind.trim().to_ascii_lowercase();
     let constraints = analyze_constraints(original_prompt, mentions);
@@ -468,7 +641,7 @@ fn families_of_tool(tool: &CatalogTool) -> BTreeSet<String> {
     fams
 }
 
-fn query_tokens(original_prompt: &str, mentions: &[RewriteMention]) -> HashSet<String> {
+fn query_tokens(original_prompt: &str, mentions: &[RouteMention]) -> HashSet<String> {
     const STOP: &[&str] = &[
         "the", "and", "for", "with", "that", "this", "from", "into", "over", "under", "about",
         "make", "create", "generate", "image", "video", "photo", "picture", "shot", "very",
@@ -625,7 +798,7 @@ pub(crate) fn build_catalog_digest(
     all_loras: &[CatalogLora],
     full_tools: &[Tool],
     original_prompt: &str,
-    mentions: &[RewriteMention],
+    mentions: &[RouteMention],
 ) -> CatalogDigest {
     let mut active_families = BTreeSet::new();
     for tool in candidates {
@@ -826,12 +999,8 @@ pub(crate) fn build_catalog_digest(
 
 /// Builds the `(system, user)` messages sent to Qwen4-35B for structured Auto routing.
 pub(crate) fn build_router_messages(input: &RouteInput, digest: &CatalogDigest) -> (String, String) {
-    let images = rewrite::ordered_image_refs(&input.mentions);
-    let draft = rewrite::replace_cozy_mentions(
-        &input.original_prompt,
-        &input.mentions,
-        &BTreeMap::new(),
-    );
+    let images = ordered_image_refs(&input.mentions);
+    let draft = replace_cozy_mentions(&input.original_prompt, &input.mentions);
     let mut system = String::from(
         "You are Cozy's expert AI creative director and model router. \
          Choose the single best installed tool, optional compatible checkpoint fine-tune, optional compatible LoRA(s), \
@@ -860,18 +1029,18 @@ pub(crate) fn build_router_messages(input: &RouteInput, digest: &CatalogDigest) 
         input.node_kind,
         draft
     );
-    let other_mentions: Vec<&RewriteMention> = input
+    let other_mentions: Vec<&RouteMention> = input
         .mentions
         .iter()
-        .filter(|m| !rewrite::is_positional_image_mention(m) && !m.kind.eq_ignore_ascii_case("unknown"))
+        .filter(|m| !is_positional_image_mention(m) && !m.kind.eq_ignore_ascii_case("unknown"))
         .collect();
     if !images.is_empty() || !other_mentions.is_empty() {
         user.push_str("\nREFERENCED ASSETS:\n");
         for (i, m) in images.iter().enumerate() {
-            rewrite::push_mention_line(&mut user, &format!("Image {}", i + 1), m);
+            push_mention_line(&mut user, &format!("Image {}", i + 1), m);
         }
         for m in other_mentions {
-            rewrite::push_mention_line(&mut user, &m.kind, m);
+            push_mention_line(&mut user, &m.kind, m);
         }
     }
     if !input.user_params.is_empty() {
@@ -1325,7 +1494,7 @@ pub(crate) fn validate_and_finalize_plan(
         (_, None, true) => (None, None),
     };
 
-    let model_key = rewrite::model_key(&chosen.id, models_override.as_ref());
+    let model_key = format::model_key(&chosen.id, models_override.as_ref());
     let rationale = raw
         .rationale
         .as_deref()
@@ -1377,7 +1546,7 @@ fn router_model_name(backend: &VlmBackend) -> Option<String> {
 pub(crate) fn infer_capability_and_style(
     node_kind: &str,
     original_prompt: &str,
-    mentions: &[RewriteMention],
+    mentions: &[RouteMention],
 ) -> (String, Option<String>) {
     let constraints = analyze_constraints(original_prompt, mentions);
     let kind = node_kind.trim().to_ascii_lowercase();
@@ -1586,7 +1755,7 @@ pub(crate) async fn scoped_candidates_with_api(
     hub: &str,
     node_kind: &str,
     original_prompt: &str,
-    mentions: &[RewriteMention],
+    mentions: &[RouteMention],
 ) -> Result<Vec<CatalogTool>, Error> {
     let resolved_hub = crate::runs::hub(api, hub);
     let full_tools = crate::toolbox::listed_for(api, project_id, Some(&resolved_hub)).await?;
@@ -1845,7 +2014,7 @@ mod tests {
             &edit_catalog,
             "image",
             "change <edit:hero>'s jacket to crimson leather",
-            &[RewriteMention {
+            &[RouteMention {
                 key: "hero".into(),
                 role: "edit".into(),
                 kind: "image".into(),
@@ -1863,7 +2032,7 @@ mod tests {
             &vid_catalog,
             "video",
             "<first-frame:start_still> slow dolly push as rain falls",
-            &[RewriteMention {
+            &[RouteMention {
                 key: "start_still".into(),
                 role: "first_frame".into(),
                 kind: "image".into(),
@@ -1958,7 +2127,7 @@ mod tests {
         let input = RouteInput {
             node_kind: "image".into(),
             original_prompt: "anime portrait of <hero>".into(),
-            mentions: vec![RewriteMention {
+            mentions: vec![RouteMention {
                 key: "hero".into(),
                 role: "reference".into(),
                 kind: "image".into(),
@@ -2197,7 +2366,7 @@ mod tests {
     fn deleted_unknown_mentions_route_cleanly_as_t2i_without_broken_tags() {
         // Owner decision (2026-12-18): missing/deleted mentions (`kind == "unknown"`) must not
         // break `cozy/auto` routing or falsely force `ref`/`edit` capability.
-        let unknown_style = vec![RewriteMention {
+        let unknown_style = vec![RouteMention {
             key: "style".into(),
             role: "reference".into(),
             kind: "unknown".into(),
@@ -2207,7 +2376,7 @@ mod tests {
         let (cap, _) = infer_capability_and_style("image", "A portrait in <style> lighting", &unknown_style);
         assert_eq!(cap, "t2i");
 
-        let unknown_edit = vec![RewriteMention {
+        let unknown_edit = vec![RouteMention {
             key: "deleted".into(),
             role: "edit".into(),
             kind: "unknown".into(),
