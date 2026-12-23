@@ -24,7 +24,6 @@
 //!   registers, attention gate logits, QK norms, and all biases remain BF16.
 
 use serde::{Deserialize, Serialize};
-use strassen::QuantLane;
 use strassen::ctx::StepCtx;
 use strassen::nn::{
     AdalnTable, AttnSpec, Attention, Linear, LinearPrologue, RMSNorm, RopeLayout, RopeTable,
@@ -500,15 +499,6 @@ pub fn is_quantizable_ltx25_connector_key(key: &str) -> bool {
         || key.ends_with(".attn1.to_out.0.weight")
         || key.ends_with(".ff.net.0.proj.weight")
         || key.ends_with(".ff.net.2.weight")
-}
-
-/// Effective [`QuantLane`] for a `connectors` tensor key under `requested_lane`.
-pub fn ltx25_connector_tensor_lane(requested_lane: QuantLane, key: &str) -> QuantLane {
-    if is_quantizable_ltx25_connector_key(key) {
-        requested_lane
-    } else {
-        QuantLane::Bf16
-    }
 }
 
 // ============================================================================
@@ -1354,7 +1344,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    use strassen::SmArch;
+    use strassen::{QuantLane, SmArch};
     use strassen::diffusion::f32_to_bf16_bits;
     use strassen::adapter::QuantPolicy;
     use strassen::ctx::align_up_256;
@@ -1514,9 +1504,14 @@ mod tests {
             let model = Ltx25TextConnectors::load(cfg.clone(), &loader).unwrap();
             let mut quant_resolved = 0usize;
             for w in &model.manifest().weights {
+                let want_lane = if is_quantizable_ltx25_connector_key(&w.key) {
+                    expected_lane
+                } else {
+                    QuantLane::Bf16
+                };
                 assert_eq!(
                     w.lane,
-                    ltx25_connector_tensor_lane(expected_lane, &w.key),
+                    want_lane,
                     "lane mismatch for key {}",
                     w.key
                 );

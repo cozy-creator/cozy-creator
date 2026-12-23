@@ -6,7 +6,6 @@
 
 use serde::{Deserialize, Serialize};
 use strassen::diffusion::linear_seq_shift;
-use strassen::kernels::QuantLane;
 use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen::{Error, Result};
 use strassen_components::hires::{hiflow_anchor_weight, inverse_exp_shift_schedule};
@@ -563,37 +562,15 @@ pub fn looks_like_fibo2_component(component: &Component) -> bool {
         && has("final_layer.adaLN_modulation.1.weight")
 }
 
-/// Per-tensor quantization lane assignment matching `packages/fibo-2/fibo_2/quantize.py`.
-pub fn fibo2_tensor_lane(checkpoint_lane: QuantLane, key: &str) -> QuantLane {
-    if !key.ends_with(".weight") {
-        return QuantLane::Bf16;
-    }
-    let is_attn_proj = key.ends_with(".to_q.weight")
+/// Whether a Fibo 2.0 transformer tensor key is a quantizable linear weight.
+pub(crate) fn is_quantizable_block_linear(key: &str) -> bool {
+    key.ends_with(".to_q.weight")
         || key.ends_with(".to_k.weight")
         || key.ends_with(".to_v.weight")
-        || key.ends_with(".to_out.0.weight");
-    let is_w13 = key.ends_with(".w1.weight") || key.ends_with(".w3.weight");
-    let is_main_w2 = key.starts_with("layers.") && key.ends_with(".feed_forward.w2.weight");
-
-    match checkpoint_lane {
-        QuantLane::Bf16 => QuantLane::Bf16,
-        QuantLane::Nvfp4 => {
-            if key.starts_with("layers.") && (is_attn_proj || is_w13 || is_main_w2) {
-                QuantLane::Nvfp4
-            } else if is_attn_proj || is_w13 {
-                QuantLane::Int8ConvRot
-            } else {
-                QuantLane::Bf16
-            }
-        }
-        other => {
-            if is_attn_proj || is_w13 {
-                other
-            } else {
-                QuantLane::Bf16
-            }
-        }
-    }
+        || key.ends_with(".to_out.0.weight")
+        || key.ends_with(".w1.weight")
+        || key.ends_with(".w3.weight")
+        || (key.starts_with("layers.") && key.ends_with(".feed_forward.w2.weight"))
 }
 
 /// Resolution-aware exponential shift `mu` for Fibo 2.0's `FlowMatchEulerDiscreteScheduler`.

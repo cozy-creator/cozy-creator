@@ -12,12 +12,11 @@
 use strassen::author::{ProbeWeightResolver, WeightResolver, derive_manifest_from_graph};
 use strassen::diffusion::{SinusoidalTimestepConfig, sinusoidal_timestep_embedding_bf16};
 use strassen::exec::OpGraph;
-use strassen::kernels::QuantLane;
 use strassen::models::{BlockGroupSpec, ExpectedTensor};
 use strassen::prelude::*;
 use strassen_components::rope::flux3_4d_positions;
 
-use crate::config::{FLUX3_IMAGE_ROPE_SCALE, Flux3KleinConfig, flux3_klein_tensor_lane};
+use crate::config::{FLUX3_IMAGE_ROPE_SCALE, Flux3KleinConfig, is_quantizable_block_linear};
 
 /// Exact 4D interleaved RoPE `(cos, sin)` tables in `[image, text, ref_0, ref_1, ...]` order.
 pub fn flux3_rope_tables(
@@ -387,10 +386,8 @@ pub fn derive_manifest_from_author_forward(
     cfg.validate()?;
     let graph = record_manifest_graph(cfg, &ProbeWeightResolver)
         .map_err(|e| strassen::Error::Config(e.to_string()))?;
-    let manifest = derive_manifest_from_graph(&graph, |key| {
-        flux3_klein_tensor_lane(QuantLane::Int8ConvRot, key) != QuantLane::Bf16
-    })
-    .map_err(|e| strassen::Error::Config(e.to_string()))?;
+    let manifest = derive_manifest_from_graph(&graph, is_quantizable_block_linear)
+        .map_err(|e| strassen::Error::Config(e.to_string()))?;
     Ok((manifest.to_expected_tensors(), manifest.to_block_group_specs()))
 }
 

@@ -23,13 +23,12 @@ use strassen::exec::{
     StepDownAttempt, StepDownOutcome, StepDownReceipt, TensorDesc, ValId, WeightByteSource,
     WeightEncoding,
 };
-use strassen::kernels::QuantLane;
 use strassen::models::{BlockGroupKind, BlockGroupSpec, ExpectedTensor};
 use strassen::{Error, Result};
 use tensorfs::format::{Body, Dtype as CozyDtype};
 use tensorfs::store::Checkpoint;
 
-use crate::config::{IDEOGRAM46_IMAGE_POSITION_OFFSET, Ideogram46Config, ideogram46_tensor_lane};
+use crate::config::{IDEOGRAM46_IMAGE_POSITION_OFFSET, Ideogram46Config, is_quantizable_block_linear};
 
 // ============================================================================
 // Timestep Sinusoid & FP64 Interleaved 3D MRoPE Position IDs / Tables
@@ -777,7 +776,7 @@ pub fn derive_manifest_from_author_forward(
         .into_iter()
         .map(|key| ExpectedTensor {
             shape: shapes.remove(&key).expect("shape recorded"),
-            quantizable: ideogram46_tensor_lane(QuantLane::Int8ConvRot, &key) != QuantLane::Bf16,
+            quantizable: is_quantizable_block_linear(&key),
             optional: false,
             key,
         })

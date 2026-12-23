@@ -31,7 +31,6 @@ pub use strassen_model::{PddPlan, read_pdd_plan};
 
 use serde::{Deserialize, Serialize};
 use strassen::diffusion::quantize_bf16;
-use strassen::kernels::QuantLane;
 use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen::prelude::{NdRope, NdRopeTables, RopeAxisSpec, RopeLayout};
 use strassen::weights::WeightManifest;
@@ -278,20 +277,15 @@ pub fn looks_like_qwen_image_2_component(component: &Component) -> bool {
         && has("transformer_blocks.0.img_mlp.gate_layer.weight")
 }
 
-pub fn qwen2_tensor_lane(checkpoint_lane: QuantLane, key: &str) -> QuantLane {
-    let is_block_linear = key.starts_with("transformer_blocks.")
+pub(crate) fn is_quantizable_block_linear(key: &str) -> bool {
+    key.starts_with("transformer_blocks.")
         && (key.ends_with(".attn.to_q.weight")
             || key.ends_with(".attn.to_k.weight")
             || key.ends_with(".attn.to_v.weight")
             || key.ends_with(".attn.to_out.0.weight")
             || key.ends_with(".img_mlp.gate_layer.weight")
             || key.ends_with(".img_mlp.proj.weight")
-            || key.ends_with(".img_mlp.out.weight"));
-    if is_block_linear {
-        checkpoint_lane
-    } else {
-        QuantLane::Bf16
-    }
+            || key.ends_with(".img_mlp.out.weight"))
 }
 
 /// Qwen-Image 2.1 DiT model topology derived directly from recording `model::{forward_prefix,

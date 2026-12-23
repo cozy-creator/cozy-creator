@@ -35,7 +35,7 @@ pub use strassen_components::rope::{
 use strassen_components::vae::autoencoder_kl::{Flux2Vae, VaeConfig};
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8};
 
-use crate::config::{MossImageConfig, moss_tensor_lane};
+use crate::config::{MossImageConfig, is_quantizable_block_linear};
 use crate::MOSS_REFERENCE_EDGE;
 
 /// Maximum row chunk size for FP32 SiTU activation (`4 * tanh(g/4) * sig(g) * 25 * tanh(u/25)`)
@@ -846,7 +846,7 @@ pub fn derive_manifest_from_author_forward(
         .iter()
         .map(|key| ExpectedTensor {
             shape: shapes[key].clone(),
-            quantizable: moss_tensor_lane(QuantLane::Int8ConvRot, key) != QuantLane::Bf16,
+            quantizable: is_quantizable_block_linear(key),
             optional: false,
             key: key.clone(),
         })
