@@ -786,7 +786,7 @@ fn models(
             .flat_map(|c| &c.adapters)
             .map(|a| wire::Adapter {
                 reference: a.reference.clone(),
-                scale: nonempty(&a.scale),
+                strength: nonempty(&a.strength),
             })
             .collect();
         out.models.push(wire::Model {

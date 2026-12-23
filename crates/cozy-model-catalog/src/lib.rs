@@ -688,4 +688,31 @@ mod tests {
             }
         }
     }
+
+    /// Re-noising an existing picture or latent is `denoise`; `strength` is a LoRA's weight (xs-282). Where `strength` was the
+    /// field, it is retired, so an old request is refused, never dropped.
+    #[test]
+    fn renoise_is_denoise_never_strength() {
+        for spec in CATALOG {
+            for ep in spec.entrypoints {
+                for field in ep.fields {
+                    assert!(!field.aliases.iter().any(|alias| matches!(*alias, "strength" | "denoise")), "{}/{}.{}", spec.id, ep.name, field.name);
+                }
+            }
+        }
+        let renamed = [
+            (&models::anima::SPEC, "generate"),
+            (&models::anima::SPEC, "image"),
+            (&models::minimax_h3::SPEC, "regenerate_shot"),
+            (&models::minimax_h3::SPEC, "upscale"),
+            (&models::moss_image::SPEC, "image_to_image"),
+            (&models::sdxl::SPEC, "generate"),
+            (&models::sdxl::SPEC, "image"),
+        ];
+        for (spec, function) in renamed {
+            let fields = spec.entrypoint(function).expect("entrypoint").fields;
+            assert!(fields.iter().any(|f| f.name == "denoise") && fields.iter().all(|f| f.name != "strength"), "{}/{function}", spec.id);
+            assert!(matches!(spec.check_retired_field(Some(function), "strength"), Err(SchemaError::RetiredField { .. })), "{}/{function}", spec.id);
+        }
+    }
 }

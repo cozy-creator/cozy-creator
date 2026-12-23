@@ -83,7 +83,7 @@ pub struct Model {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Adapter {
     pub reference: String,
-    pub scale: Option<String>,
+    pub strength: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]

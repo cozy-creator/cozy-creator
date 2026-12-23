@@ -1008,9 +1008,10 @@ pub(crate) fn asked(row: &crate::store::RunRow) -> Option<api::calcifer::RunAske
         (_, _, release) if !release.is_empty() => format!("{model}@{release}"),
         _ => model.to_owned(),
     };
+    // A run sent before the weight was named `strength` (xs-282) kept it as `scale`: what it was asked stays what it says.
     let models = row.spec.models.iter().map(|choice| {
         let lora: Vec<_> = (choice.adapters.iter())
-            .map(|a| serde_json::json!({"ref": reference(&a.source, &a.model, &a.manifest, &a.release), "strength": a.scale.parse::<f64>().unwrap_or(1.0)}))
+            .map(|a| serde_json::json!({"ref": reference(&a.source, &a.model, &a.manifest, &a.release), "strength": a.retired_scale.as_deref().unwrap_or(&a.strength).parse::<f64>().unwrap_or(1.0)}))
             .collect();
         let mut chosen = serde_json::json!({});
         if !lora.is_empty() {
@@ -2298,7 +2299,7 @@ mod tests {
         let mut lora_only = vec![Choice {
             slot: "model".to_owned(),
             reference: None,
-            adapters: vec![Adapter { reference: "org/style@0.1.0".to_owned(), scale: "0.8".to_owned() }],
+            adapters: vec![Adapter { reference: "org/style@0.1.0".to_owned(), strength: "0.8".to_owned() }],
         }];
         apply_builtin_default_overrides(builtin, "image", &slots, &mut lora_only);
         assert_eq!(lora_only.len(), 1);

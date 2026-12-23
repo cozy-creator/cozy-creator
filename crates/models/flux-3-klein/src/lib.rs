@@ -22,7 +22,7 @@ pub use config::{
     FLUX3_MULTI_REFERENCE_MAX_PIXELS, FLUX3_NORM_EPS, FLUX3_PAD_MULTIPLE, FLUX3_PATCH_PX,
     FLUX3_ROPE_AXES_DIMS, FLUX3_ROPE_THETA, FLUX3_TEXT_LAYERS, FLUX3_TEXT_MAX_LAYER,
     FLUX3_TURBO_DEFAULT_STEPS, FLUX3_TURBO_MAX_STEPS, FLUX3_UPSCALE_DEFAULT_DENOISE,
-    Flux3KleinConfig, Flux3KleinModel, default_guidance, default_steps, flux3_klein_tensor_lane,
+    Flux3KleinConfig, Flux3KleinModel, default_guidance, default_steps,
     looks_like_flux3_klein_component, padded_text_token_len,
 };
 pub use entrypoints::{

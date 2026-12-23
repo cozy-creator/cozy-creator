@@ -985,7 +985,7 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "package": "moss-image",
         "function": "image_to_image",
         "title": "MOSS-Image",
-        "summary": "The picture remade from the prompt (`remake`): 50 Euler steps at CFG 3, those above `strength` skipped.",
+        "summary": "The picture remade from the prompt (`remake`): 50 Euler steps at CFG 3, those above `denoise` skipped.",
         "runtime": "strassen",
         "output": "image",
         "internal": False,
@@ -1392,7 +1392,7 @@ class AnimaGenerateRequest(TypedDict, total=False):
     megapixels: float | None
     seed: int | None
     image: MediaInput | None
-    strength: float
+    denoise: float
     control: Sequence[AnimaGenerateControlItem]
     steps: int | None
     guidance: float | None
@@ -1414,7 +1414,7 @@ class AnimaImageRequest(TypedDict, total=False):
 
     prompt: str
     image: MediaInput | None
-    strength: float
+    denoise: float
     control: Sequence[AnimaImageControlItem]
     aspect_ratio: str | None
     megapixels: Literal["1", "2.25", "4"]
@@ -2192,7 +2192,7 @@ class MinimaxH3RegenerateShotRequest(TypedDict, total=False):
     latents: None | MediaInput
     prompt: str
     resolution: Literal["768p", "1080p", "1440p", "2160p"]
-    strength: float
+    denoise: float
     seed: int
     quality: Literal["draft", "standard", "full"]
 
@@ -2225,7 +2225,7 @@ class MinimaxH3UpscaleRequest(TypedDict, total=False):
     video: MinimaxH3UpscaleVideo | MediaInput
     prompt: PromptInput
     to: Literal["1080p", "1440p", "2160p"]
-    strength: float
+    denoise: float
 
 
 class MinimaxH3ImageGenerateEditFrame(TypedDict, total=False):
@@ -2357,11 +2357,11 @@ class MossImageImageRequest(TypedDict, total=False):
 
 
 class MossImageImageToImageRequest(TypedDict, total=False):
-    """Request payload for `moss-image/image_to_image`: The picture remade from the prompt (`remake`): 50 Euler steps at CFG 3, those above `strength` skipped."""
+    """Request payload for `moss-image/image_to_image`: The picture remade from the prompt (`remake`): 50 Euler steps at CFG 3, those above `denoise` skipped."""
 
     image: MediaInput
     prompt: str
-    strength: float
+    denoise: float
     megapixels: float | None
     steps: int | None
     guidance: float | None
@@ -2911,7 +2911,7 @@ class SdxlGenerateRequest(TypedDict, total=False):
     megapixels: float | None
     seed: int | None
     image: MediaInput | None
-    strength: float
+    denoise: float
     control: Sequence[SdxlGenerateControlItem]
     reference_strength: float
     steps: int | None
@@ -2939,7 +2939,7 @@ class SdxlImageRequest(TypedDict, total=False):
 
     prompt: PromptInput
     image: MediaInput | None
-    strength: float
+    denoise: float
     control: Sequence[SdxlImageControlItem]
     reference_strength: float
     aspect_ratio: str | None

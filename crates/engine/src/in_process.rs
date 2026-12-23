@@ -1171,6 +1171,17 @@ impl InProcessMachine {
         self.identity_uri.clone()
     }
 
+    /// Lists every package served by this machine's runtime registry (`GET /v1/packages`, `cr-426`).
+    pub async fn packages(&self) -> Result<::api::registry::Registry, InProcessError> {
+        let live = self.live()?;
+        let service = live.runs.service.clone();
+        let registry = tokio::task::spawn_blocking(move || service.packages())
+            .await
+            .map_err(|_| Error::internal("packages_stopped", "package registry query stopped"))?
+            .map_err(|detail| Error::unavailable("packages_unavailable", detail))?;
+        Ok((*registry).clone())
+    }
+
     /// Returns a handle scoped to a local private project workspace.
     pub fn with_private(&self, storage: v1::LocalPrivateStorage, token: String) -> Self {
         Self {

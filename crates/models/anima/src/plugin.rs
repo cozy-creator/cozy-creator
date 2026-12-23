@@ -162,7 +162,7 @@ fn finalize_normalized_request(
 ) -> Result<NormalizedAnimaRequest> {
     if !strength.is_finite() || strength <= 0.0 || strength > 1.0 {
         return Err(ModelError::InvalidInput(format!(
-            "`strength` ({strength}) must be finite and in (0.0, 1.0]"
+            "`denoise` ({strength}) must be finite and in (0.0, 1.0]"
         )));
     }
     if !cfg_interval_start.is_finite() || !(0.0..=1.0).contains(&cfg_interval_start) {
@@ -259,7 +259,7 @@ fn consume_generate_inputs(
         megapixels,
         seed,
         image,
-        strength,
+        denoise: strength,
         control,
         steps,
         guidance,
@@ -296,7 +296,7 @@ fn consume_image_inputs(
     let ImageInputFields {
         prompt,
         image,
-        strength,
+        denoise: strength,
         control,
         aspect_ratio,
         megapixels: mp_str,
@@ -1137,7 +1137,7 @@ mod tests {
                 json!({
                     "prompt": {"text": "a cat"},
                     "megapixels": "2.25",
-                    "strength": 0.85
+                    "denoise": 0.85
                 }),
                 &meta,
             )

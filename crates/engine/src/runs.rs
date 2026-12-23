@@ -2671,14 +2671,14 @@ impl Runs {
             };
             for adapter in &choice.adapters {
                 let named = |held: &&mut stored::DownloadAdapterRef| {
-                    stored::DownloadAdapterRef { scale: adapter.scale.clone(), ..(*held).clone() } == *adapter
+                    stored::DownloadAdapterRef { strength: adapter.strength.clone(), ..(*held).clone() } == *adapter
                 };
                 match chosen.adapters.iter_mut().find(named) {
-                    Some(held) => held.scale = adapter.scale.clone(),
+                    Some(held) => held.strength = adapter.strength.clone(),
                     None => chosen.adapters.push(adapter.clone()),
                 }
             }
-            chosen.adapters.retain(|adapter| adapter.scale != "0");
+            chosen.adapters.retain(|adapter| adapter.strength != "0");
             spec.models.push(chosen);
         }
         Ok(spec)
@@ -3204,7 +3204,7 @@ mod model_need_tests {
             parameter: "base_model".into(), model: "custom/base".into(),
             ..Default::default()
         };
-        let lora = stored::DownloadAdapterRef { model: "custom/look".into(), scale: "0.6".into(), ..Default::default() };
+        let lora = stored::DownloadAdapterRef { model: "custom/look".into(), strength: "0.6".into(), ..Default::default() };
         let overlay = stored::ModelChoice {
             parameter: "ref2va_segment_base_model".into(), adapters: vec![lora.clone()], ..Default::default()
         };
@@ -3296,12 +3296,12 @@ mod model_need_tests {
         let source = "ref2va_segment.models.base_model";
         let parent_lora = stored::DownloadAdapterRef {
             model: "custom/parent-look".into(),
-            scale: "0.6".into(),
+            strength: "0.6".into(),
             ..Default::default()
         };
         let child_lora = stored::DownloadAdapterRef {
             model: "custom/child-look".into(),
-            scale: "0.8".into(),
+            strength: "0.8".into(),
             ..Default::default()
         };
 
@@ -3380,7 +3380,7 @@ mod model_need_tests {
             parameter: "ref2va_segment_base_model".into(),
             adapters: vec![stored::DownloadAdapterRef {
                 model: "custom/parent-look".into(),
-                scale: "0.5".into(),
+                strength: "0.5".into(),
                 ..Default::default()
             }],
             ..Default::default()

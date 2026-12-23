@@ -269,15 +269,12 @@ fn resolve_cozytensors_raw_config(
         return Ok(normalize_gguf_kv_json(val));
     }
 
-    if !comp.config.is_empty() {
-        let cfg_bytes = config_json(&comp.config);
-        if let Ok(val) = serde_json::from_slice::<Json>(&cfg_bytes) {
-            let val = normalize_gguf_kv_json(val);
-            if registry.match_config_json(&val).is_some()
-                || DetectedTeArch::from_config_json(&val).is_some()
-            {
-                return Ok(val);
-            }
+    if !comp.config.is_empty()
+        && let Ok(val) = comp.config_as::<Json>()
+    {
+        let val = normalize_gguf_kv_json(val);
+        if registry.match_config_json(&val).is_some() || DetectedTeArch::from_config_json(&val).is_some() {
+            return Ok(val);
         }
     }
 
@@ -656,7 +653,7 @@ pub fn load_preprocessor_map_from_component(
             || comp.config.contains_key("image_processor")
             || comp.config.contains_key("media_proc_cfg")
             || comp.config.contains_key("size"))
-        && let Ok(Json::Object(map)) = serde_json::from_slice::<Json>(&config_json(&comp.config))
+        && let Ok(Json::Object(map)) = comp.config_as::<Json>()
     {
         return Some(unwrap_preprocessor_json_object(map));
     }

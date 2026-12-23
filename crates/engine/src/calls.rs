@@ -1382,7 +1382,7 @@ fn invocables(
             }))
             .collect()
     };
-    let mut runtime_hashes: Option<std::collections::BTreeMap<(String, String), String>> = None;
+    let mut runtime_registry: Option<Option<Arc<api::registry::Registry>>> = None;
     for (owner, interface, builtin) in apps {
         let own = !is_wasm && owner == application;
         let pkg_id = interface
@@ -1414,12 +1414,14 @@ fn invocables(
                     if let Some(h) = api::builtins::schema_hash(pkg, name) {
                         return Some(h);
                     }
-                    let hashes = runtime_hashes.get_or_insert_with(|| {
-                        crate::native_executor::describe_builtin_schema_hashes(
-                            generation.native_executor.as_ref(),
-                        )
-                    });
-                    hashes.get(&(pkg.to_owned(), name.to_owned())).cloned()
+                    let registry = runtime_registry
+                        .get_or_insert_with(|| {
+                            crate::registry::Builtins::shared()
+                                .for_executor(generation.native_executor.as_ref())
+                                .ok()
+                        })
+                        .as_deref()?;
+                    registry.schema_hash(pkg, name).map(str::to_owned)
                 });
             let callee_entry = (owner.to_string(), name.to_string(), files, schema_hash);
             let key = (module.to_string(), export.to_string());
@@ -1551,7 +1553,7 @@ fn model_choices(
                 _ => return Err(refuse(format!("for {name}: a LoRA's strength is not a number"))),
             };
             choice.adapters.push(match held(raw) {
-                Some(header) => api::machine::Adapter { manifest: header, scale: strength, ..Default::default() },
+                Some(header) => api::machine::Adapter { manifest: header, strength, ..Default::default() },
                 None => ModelRef::parse(raw).map_err(invalid)?.adapter(&strength),
             });
         }

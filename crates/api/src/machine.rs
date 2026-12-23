@@ -186,6 +186,8 @@ pub mod path {
     pub const HEALTH: &str = "/v1/health";
     /// `GET`: one JSON [`super::StatusFrame`]; SSE `status` frames with `Accept: text/event-stream`.
     pub const STATUS: &str = "/v1/status";
+    /// `GET`: every package served by this machine's runtime registry ([`crate::registry::Registry`], `cr-426`).
+    pub const PACKAGES: &str = "/v1/packages";
     /// `POST`: renews a rental's idle deadline; answers the frame.
     pub const KEEPALIVE: &str = "/v1/keepalive";
     /// `POST`: halts speculative load-ahead and terminates idle GPU executors/daemons without
@@ -978,7 +980,7 @@ pub struct ModelChoice {
     pub components: Vec<String>,
 }
 
-/// An adapter (a LoRA) on one component of a slot's model, at `scale`: a Hub model or a provider source.
+/// An adapter (a LoRA) on one component of a slot's model, at `strength`: a Hub model or a provider source.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Adapter {
@@ -990,7 +992,11 @@ pub struct Adapter {
     pub manifest: String,
     /// Canonical decimal; empty means 1. Calcifer gives a LoRA it was given without a strength its
     /// recommended one first.
-    pub scale: String,
+    pub strength: String,
+    /// The weight's retired spelling (xs-282), only in a run asked before the rename: the machine refuses it, never running it
+    /// at another weight.
+    #[serde(rename = "scale", skip_serializing_if = "Option::is_none")]
+    pub retired_scale: Option<String>,
     /// A provider source (`civitai://<version>`, `hf://…`) made here and normalized at ingest,
     /// under these reviewed `profiles` (none: the one its headers select); never with `model`.
     pub source: String,
@@ -2581,6 +2587,18 @@ pub struct VaultGenerationPurgeAnswer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// xs-282: a LoRA's weight is `strength`. A run kept from before still says `scale`, and is passed on as it is so the
+    /// machine refuses it rather than run it at another weight.
+    #[test]
+    fn adapter_weight_is_strength_and_a_kept_scale_travels_to_be_refused() {
+        let now = Adapter { model: "a/look".into(), strength: "0.8".into(), ..Default::default() };
+        let wire = serde_json::to_value(&now).unwrap();
+        assert_eq!((&wire["strength"], wire.get("scale")), (&serde_json::json!("0.8"), None));
+        let kept: Adapter = serde_json::from_value(serde_json::json!({"model": "a/look", "scale": "0.8"})).unwrap();
+        assert_eq!((kept.strength.as_str(), kept.retired_scale.as_deref()), ("", Some("0.8")));
+        assert_eq!(serde_json::to_value(&kept).unwrap()["scale"], "0.8");
+    }
 
     #[test]
     fn status_frame_executor_backend_serde_is_wire_backward_compatible() {

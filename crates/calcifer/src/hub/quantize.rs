@@ -12,7 +12,7 @@ use api::{
     code::LocalCode,
     config::Origin,
     error::{Error, Kind},
-    calcifer::hub::ModelQuantize,
+    calcifer::hub::{ModelQuantize, QuantizeLane},
     interface::{Interface, RECIPES, Recipe},
     model_ref::{self as refs, ModelRef, ModelId},
     target::Published,
@@ -39,7 +39,10 @@ struct Source {
 /// The run of `package`'s `quantize` that writes `lane` from the checkpoint `model` names into the
 /// checkpoint's own model, with each calibration model it builds bound to that checkpoint.
 pub(super) async fn plan(api: &Arc<Api>, _key: &str, hub: &Origin, on: On, agreed: Option<Agreed>, code: Option<LocalCode>, ask: ModelQuantize) -> Result<Planned, Refusal> {
-    let lane = refs::label("--lane", &ask.lane).map_err(Refusal)?;
+    let lane = refs::label("--lane", ask.lane.name()).map_err(Refusal)?;
+    if let QuantizeLane::Pinned { recipe, .. } = &ask.lane {
+        refs::label("--recipe", recipe).map_err(Refusal)?;
+    }
     let model = ModelRef::parse(&ask.model).map_err(Refusal)?;
     let target = match &code {
         Some(_) => RECIPES.to_owned(),
@@ -49,18 +52,43 @@ pub(super) async fn plan(api: &Arc<Api>, _key: &str, hub: &Origin, on: On, agree
     let Resolved::Release { package, card, .. } = Box::pin(resolve(api, hub, &target, code.as_ref(), &on, true)).await.map_err(Refusal)?;
     let (interface, release) = (card.interface, card.release);
     let source = checkpoint(api, hub, &model, &lane).await?;
-    let found = recipes(&interface, &lane, &source.components);
+    let terms = quantize_terms(&interface, &ask.lane, &source, &package, &release)?;
+    Ok(Planned::Request(Box::new(RunRequest { target, code, on: vec![on], hub: hub.to_string(), terms, recipes: true, agreed, ..Default::default() })))
+}
+
+fn quantize_terms(
+    interface: &Interface,
+    selection: &QuantizeLane,
+    source: &Source,
+    package: &str,
+    release: &str,
+) -> Result<Vec<String>, Refusal> {
+    let lane = selection.name();
     let named = match release.starts_with("sha256:") {
-        true => package.clone(),
+        true => package.to_owned(),
         false => format!("{package}@{release}"),
     };
+    let mut found: Vec<_> = interface.recipes.iter().filter(|r| r.lane == lane).collect();
+    let mut requested = lane.to_owned();
+    if let QuantizeLane::Pinned { recipe, .. } = selection {
+        let input = interface.callables.iter().find(|c| c.name == RECIPES).and_then(|c| c.field("recipe"));
+        if !matches!(input.map(|f| &f.ty), Some(api::interface::Type::Str)) {
+            return Err(Refusal(Error::validation("model_quantizer_unpinnable", format!("{named} cannot select a named recipe"))));
+        }
+        found.retain(|r| r.name == *recipe);
+        if found.len() > 1 {
+            return Err(Refusal(Error::validation("model_quantizer_ambiguous", format!("{named} declares {recipe:?} more than once for {lane}"))));
+        }
+        requested = format!("{lane} / {recipe}");
+    }
+    found.retain(|r| r.reads(&source.components));
     if found.is_empty() {
         return Err(Refusal(
             Error::not_found(
                 "model_quantizer_not_found",
-                format!("{named} has no {lane} recipe for this model ({})", source.components.join(", ")),
+                format!("{named} has no {requested} recipe for this model ({})", source.components.join(", ")),
             )
-            .remedy(declared(&interface)),
+            .remedy(declared(interface)),
         ));
     }
     // The checkpoint goes to the source's own model, in the lane; local code's records its package as
@@ -72,8 +100,11 @@ pub(super) async fn plan(api: &Arc<Api>, _key: &str, hub: &Origin, on: On, agree
         format!("package={package}"),
         format!("release={release}"),
     ];
-    terms.extend(calibration(&interface, &found, &source.spelled));
-    Ok(Planned::Request(Box::new(RunRequest { target, code, on: vec![on], hub: hub.to_string(), terms, recipes: true, agreed, ..Default::default() })))
+    if let QuantizeLane::Pinned { recipe, .. } = selection {
+        terms.push(format!("recipe={recipe}"));
+    }
+    terms.extend(calibration(interface, &found, &source.spelled));
+    Ok(terms)
 }
 
 /// `org/name[@release]` as the target of its `quantize`.
@@ -196,11 +227,6 @@ pub(super) async fn distribution(client: &::api::hub::Client, hub: &Origin) -> R
     Endpoint::with_config(hub.as_str(), &config).map_err(|f| Refusal(Error::validation("endpoint_invalid", f.detail)))
 }
 
-/// The recipes of `lane` that read a checkpoint holding `components`.
-fn recipes<'i>(interface: &'i Interface, lane: &str, components: &[String]) -> Vec<&'i Recipe> {
-    (interface.recipes.iter()).filter(|r| r.lane == lane && r.reads(components)).collect()
-}
-
 /// `model.<slot>=<source>` for each model the package's `quantize` constructs on demand (a package
 /// with a calibrated recipe serves `quantize_calibrated`) whose class one of `found` reads. The
 /// machine binds every slot, so a lane that does not calibrate binds it too (run 19801: int8 of
@@ -225,8 +251,97 @@ fn declared(interface: &Interface) -> String {
             reads.sort_unstable();
             reads.dedup();
             let reads = if reads.is_empty() { "any checkpoint".to_owned() } else { reads.join(", ") };
-            format!("{} ({}: {reads})", r.flag(), r.model.class)
+            let pin = if r.name.is_empty() { String::new() } else { format!(" --recipe {}", r.name) };
+            format!("{}{pin} ({}: {reads})", r.flag(), r.model.class)
         })
         .collect();
     format!("its recipes: {}", each.join("; "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runs::{bind::{self, ArtifactResolver, Terms}, clip::Clips};
+    use serde_json::json;
+
+    fn source() -> Source {
+        let model_id = ModelId::parse("author/weights").unwrap();
+        Source {
+            spelled: format!("{model_id}@sha256:{}", "a".repeat(64)),
+            model_id,
+            components: vec!["transformer".into(), "vae".into(), "text_encoder".into()],
+        }
+    }
+
+    fn pin(recipe: &str) -> QuantizeLane {
+        QuantizeLane::Pinned { name: "int8".into(), recipe: recipe.into() }
+    }
+
+    #[tokio::test]
+    async fn quantize_recipe_pin_survives_real_flux2_binding() {
+        let interface = api::builtins::find("_/flux-2").unwrap().interface();
+        let callable = interface.callables.iter().find(|c| c.name == RECIPES).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["dev_int8", "klein_int8"] {
+            let inputs = quantize_terms(&interface, &pin(name), &source(), "_/flux-2", "1.0").unwrap();
+            let terms = Terms {
+                inputs, input: None, input_text: None, assets: vec![], fidelities: vec![],
+                loras: vec![], key: "pin".into(), paths: Default::default(), digests: None,
+                clips: Clips { dir: dir.path().join("clips"), home: platform::paths::Home::under(dir.path()) },
+                project: None, artifacts: ArtifactResolver::None,
+            };
+            let bound = bind::bind("_/flux-2/quantize", Some("1.0"), "", &interface, callable, &terms).await.unwrap();
+            assert_eq!(bound.payload["recipe"], name);
+            assert_eq!(bound.payload["lane"], "int8");
+            assert_eq!(bound.destination.as_deref(), Some("author/weights"));
+        }
+    }
+
+    #[test]
+    fn quantize_recipe_restricts_calibration_and_preserves_auto() {
+        let interface = Interface::parse(&json!({
+            "format": "cozy.package/1",
+            "functions": [{
+                "name": "quantize", "request": {"fields": [{"name":"recipe","type":"str"}]},
+                "models": [
+                    {"slot":"first","class":"A","path":"quantize.models.first"},
+                    {"slot":"second","class":"B","path":"quantize.models.second"}
+                ]
+            }],
+            "recipes": [
+                {"name":"one","lane":"int8","model":{"class":"A"}},
+                {"name":"two","lane":"int8","model":{"class":"B"}}
+            ]
+        })).unwrap();
+        let src = source();
+        let build = |selection| quantize_terms(&interface, &selection, &src, "pkg", "1.0").unwrap();
+        let auto = build(QuantizeLane::Auto("int8".into()));
+        let first = format!("model.first={}", src.spelled);
+        let second = format!("model.second={}", src.spelled);
+        assert!(auto.contains(&first) && auto.contains(&second));
+        assert!(!auto.iter().any(|term| term.starts_with("recipe=")));
+        let pinned = build(pin("two"));
+        assert!(pinned.contains(&second) && !pinned.contains(&first));
+        assert!(pinned.contains(&"recipe=two".into()));
+    }
+
+    #[test]
+    fn quantize_recipe_never_substitutes_another_recipe() {
+        let mut interface = api::builtins::find("_/flux-2").unwrap().interface();
+        let mut src = source();
+        fn refuse(i: &Interface, name: &str, s: &Source) -> String {
+            quantize_terms(i, &pin(name), s, "pkg", "1.0").unwrap_err().0.into_code()
+        }
+        for name in ["absent", "klein_fp8", "KLEIN_INT8"] {
+            assert_eq!(refuse(&interface, name, &src), "model_quantizer_not_found");
+        }
+        let recipe = interface.recipes.iter_mut().find(|r| r.name == "dev_int8").unwrap();
+        recipe.model.component_use.insert("extra".into(), vec!["absent".into()]);
+        assert_eq!(refuse(&interface, "dev_int8", &src), "model_quantizer_not_found");
+        src.components.push("absent".into());
+        interface.recipes.iter_mut().find(|r| r.name == "dev_int8").unwrap().name = "klein_int8".into();
+        assert_eq!(refuse(&interface, "klein_int8", &src), "model_quantizer_ambiguous");
+        interface.callables.clear();
+        assert_eq!(refuse(&interface, "klein_int8", &src), "model_quantizer_unpinnable");
+    }
 }

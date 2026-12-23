@@ -33,7 +33,6 @@ pub use strassen_model::{PddPlan, read_pdd_plan};
 
 use serde::{Deserialize, Serialize};
 use strassen::diffusion::quantize_bf16;
-use strassen::kernels::QuantLane;
 use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen::prelude::{NdRope, NdRopeTables, RopeAxisSpec, RopeLayout};
 use strassen::weights::WeightManifest;
@@ -139,9 +138,9 @@ impl QwenImage2Config {
 
     pub fn from_component(component: &Component) -> Result<Self> {
         let mut cfg = Self::base_21();
-        let json: serde_json::Value =
-            serde_json::from_slice(&tensorfs::format::config_json(&component.config))
-                .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+        let json: serde_json::Value = component
+            .config_as()
+            .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
         let get_u64 = |k: &str| json.get(k).and_then(serde_json::Value::as_u64);
         let (mut max_blk, mut img_h, mut img_c, mut out_c) = (None, None, None, None);
         let (mut txt_c, mut t_c, mut hd_norm, mut ratio_out) = (None, None, None, None);
@@ -280,20 +279,15 @@ pub fn looks_like_qwen_image_2_component(component: &Component) -> bool {
         && has("transformer_blocks.0.img_mlp.gate_layer.weight")
 }
 
-pub fn qwen2_tensor_lane(checkpoint_lane: QuantLane, key: &str) -> QuantLane {
-    let is_block_linear = key.starts_with("transformer_blocks.")
+pub(crate) fn is_quantizable_block_linear(key: &str) -> bool {
+    key.starts_with("transformer_blocks.")
         && (key.ends_with(".attn.to_q.weight")
             || key.ends_with(".attn.to_k.weight")
             || key.ends_with(".attn.to_v.weight")
             || key.ends_with(".attn.to_out.0.weight")
             || key.ends_with(".img_mlp.gate_layer.weight")
             || key.ends_with(".img_mlp.proj.weight")
-            || key.ends_with(".img_mlp.out.weight"));
-    if is_block_linear {
-        checkpoint_lane
-    } else {
-        QuantLane::Bf16
-    }
+            || key.ends_with(".img_mlp.out.weight"))
 }
 
 /// Qwen-Image 2.1 DiT model topology derived directly from recording `model::{forward_prefix,

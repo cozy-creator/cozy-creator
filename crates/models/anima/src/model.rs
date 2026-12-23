@@ -39,13 +39,12 @@ use strassen::exec::{
     PlanError, PlanLadder, ResidencyMode, StepDownAttempt, StepDownOutcome, StepDownReceipt,
     TensorDesc, ValId, WeightByteSource, WeightEncoding,
 };
-use strassen::kernels::QuantLane;
 use strassen::models::{BlockGroupKind, BlockGroupSpec, ExpectedTensor};
 use strassen::{Error, Result};
 use tensorfs::format::{Body, Dtype as CozyDtype};
 use tensorfs::store::Checkpoint;
 
-use crate::config::{ANIMA_TRANSFORMER_COMPONENT, AnimaConfig, anima_quantizable_for_lane};
+use crate::config::{ANIMA_TRANSFORMER_COMPONENT, AnimaConfig, is_quantizable_block_linear};
 
 const DEFAULT_FALLBACK_VRAM_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
@@ -778,7 +777,7 @@ pub fn derive_cosmos_manifest_from_author_forward(
         .into_iter()
         .map(|key| ExpectedTensor {
             shape: shapes.remove(&key).expect("shape recorded"),
-            quantizable: anima_quantizable_for_lane(&key, QuantLane::Int8ConvRot),
+            quantizable: is_quantizable_block_linear(&key),
             optional: false,
             key,
         })

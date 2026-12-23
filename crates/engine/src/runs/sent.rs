@@ -40,7 +40,8 @@ pub(crate) fn choices(sent: Vec<v1::ModelChoice>) -> Result<Vec<stored::ModelCho
                         release: a.release,
                         lane: a.lane,
                         manifest: a.manifest,
-                        scale: a.scale,
+                        strength: a.strength,
+                        retired_scale: a.retired_scale,
                         source: a.source,
                         profiles: a.profiles,
                         ..Default::default()

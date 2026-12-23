@@ -29,6 +29,7 @@ pub mod names;
 pub mod node_status;
 pub mod package_manifest;
 pub mod prerelease;
+pub mod registry;
 pub mod release;
 pub mod sidecars;
 pub mod stage;

@@ -142,7 +142,6 @@ pub use story::{
 };
 
 use serde::{Deserialize, Serialize};
-use strassen::kernels::QuantLane;
 use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen::weights::WeightManifest;
 use tensorfs::format::Component;
@@ -485,9 +484,9 @@ impl MinimaxH3Config {
             Self::fl2va()
         };
 
-        let json: serde_json::Value =
-            serde_json::from_slice(&tensorfs::format::config_json(&component.config))
-                .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+        let json: serde_json::Value = component
+            .config_as()
+            .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
 
         let get_u64 = |key: &str| json.get(key).and_then(serde_json::Value::as_u64);
         let get_f64 = |key: &str| json.get(key).and_then(serde_json::Value::as_f64);
@@ -1489,39 +1488,6 @@ pub fn is_h3_quantizable_linear(key: &str) -> bool {
         || key.ends_with(".attn.to_out.0.weight")
         || key.ends_with(".ff.net.0.proj.weight")
         || key.ends_with(".ff.net.2.weight")
-}
-
-/// Exact MiniMax-H3 quantization lane policy matching
-/// `packages/minimax-h3/minimax_h3/preparation/lanes.py`:
-/// - Non-plan tensors (norms, biases, patch embedders/heads, `time_embedder`, `adaln_proj`,
-///   `norm_out`) always remain `Bf16` (with `_keep_in_fp32_modules` evaluated in fp32).
-/// - `fp8.rowwise` and `int8.convrot` encode all 313 plan linears.
-/// - `nvfp4` keeps `context_embedder.weight` and both `token_refiner` blocks' 12 linears in `bf16`
-///   (`NVFP4_DIT_KEEP`), encodes `transformer_blocks.{0,1,2}.ff.net.2.weight` in `int8.convrot`
-///   (`NVFP4_DIT_INT8` — protecting audio rows from subnormal E4M3 scales), and encodes the
-///   remaining 297 transformer block linears in `nvfp4`.
-pub fn minimax_h3_tensor_lane(checkpoint_lane: QuantLane, key: &str) -> QuantLane {
-    if !is_h3_quantizable_linear(key) {
-        return QuantLane::Bf16;
-    }
-    match checkpoint_lane {
-        QuantLane::Nvfp4 | QuantLane::SvdqNvfp4 => {
-            if key == "context_embedder.weight" || key.starts_with("token_refiner.refiner_blocks.")
-            {
-                QuantLane::Bf16
-            } else if matches!(
-                key,
-                "transformer_blocks.0.ff.net.2.weight"
-                    | "transformer_blocks.1.ff.net.2.weight"
-                    | "transformer_blocks.2.ff.net.2.weight"
-            ) {
-                QuantLane::Int8ConvRot
-            } else {
-                checkpoint_lane
-            }
-        }
-        other => other,
-    }
 }
 
 /// Returns `true` if transformer block `block_index` must execute exact 16-bit attention under

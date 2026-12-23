@@ -29,7 +29,7 @@ use strassen_media::{
     write_image_rgb,
 };
 
-use crate::metrics::face_id::FaceIdScorer;
+use crate::metrics::face_id::{FaceIdScore, FaceIdScorer, FaceIdStatus};
 use crate::metrics::similarity::rgb_histogram_similarity;
 use crate::metrics::ssim::{
     DEFAULT_SSIM_WINDOW, compute_image_signal_stats, compute_ssim_luma,
@@ -247,6 +247,13 @@ pub struct VideoMotionMetrics {
 /// motion amplitude (`xs-265` R9).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VideoFaceIdReport {
+    /// Identity relative to external references. Counts are face observations over all frames.
+    /// Absent when frame zero serves as a temporal anchor or evidence is incomplete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<FaceIdScore>,
+    /// An incomplete measurement has no scored frames or confirmed misses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     /// Number of target keyframes evaluated.
     pub sampled_frames: usize,
     /// Number of keyframes where at least one face was detected and scored.
@@ -578,45 +585,7 @@ pub fn compute_video_face_id_report<D: FaceDetector, E: FaceEmbedder>(
     anchor_ref: Option<&RgbImage>,
     scorer: &FaceIdScorer<D, E>,
 ) -> VideoFaceIdReport {
-    let motion = compute_video_motion_amplitude(frames).ok();
-    let motion_amplitude = motion.as_ref().map_or(0.0, |m| m.motion_amplitude);
-    let is_static_video = motion.as_ref().is_none_or(|m| m.is_static_video);
-
-    if frames.is_empty() {
-        return empty_video_face_id_report(motion_amplitude, is_static_video);
-    }
-    let (anchor, targets): (&RgbImage, &[RgbImage]) = match anchor_ref {
-        Some(r) => (r, frames),
-        None => {
-            if frames.len() < 2 {
-                return empty_video_face_id_report(motion_amplitude, is_static_video);
-            }
-            (&frames[0], &frames[1..])
-        }
-    };
-
-    let mut per_frame_sims = Vec::with_capacity(targets.len());
-    let mut per_frame_face_counts = Vec::with_capacity(targets.len());
-    let mut expected_faces: Option<usize> = None;
-    let mut matched_faces = 0usize;
-    for frame in targets {
-        let score = scorer.score_pair(anchor, frame);
-        if expected_faces.is_none() && score.ref_faces_detected > 0 {
-            expected_faces = Some(score.ref_faces_detected);
-        }
-        matched_faces += score.matched_pairs.len();
-        per_frame_face_counts.push(score.out_faces_detected);
-        per_frame_sims.push(score.similarity.filter(|v| v.is_finite()));
-    }
-
-    finalize_video_face_id_report(
-        per_frame_sims,
-        per_frame_face_counts,
-        expected_faces.unwrap_or(1),
-        matched_faces,
-        motion_amplitude,
-        is_static_video,
-    )
+    compute_video_face_id_report_multi_ref(frames, anchor_ref.map_or(&[], std::slice::from_ref), scorer)
 }
 
 /// Compute a detailed multi-frame FaceID report across video keyframes against ALL input reference
@@ -628,43 +597,77 @@ pub fn compute_video_face_id_report_multi_ref<D: FaceDetector, E: FaceEmbedder>(
     anchor_refs: &[RgbImage],
     scorer: &FaceIdScorer<D, E>,
 ) -> VideoFaceIdReport {
-    if anchor_refs.is_empty() {
-        return compute_video_face_id_report(frames, None, scorer);
-    }
     let motion = compute_video_motion_amplitude(frames).ok();
     let motion_amplitude = motion.as_ref().map_or(0.0, |m| m.motion_amplitude);
     let is_static_video = motion.as_ref().is_none_or(|m| m.is_static_video);
-
-    if frames.is_empty() {
-        return empty_video_face_id_report(motion_amplitude, is_static_video);
+    let incomplete = |reason| VideoFaceIdReport {
+        error: Some(reason),
+        ..empty_video_face_id_report(motion_amplitude, is_static_video)
+    };
+    let anchored = !anchor_refs.is_empty();
+    let (refs, targets) = if anchored {
+        (anchor_refs, frames)
+    } else if let Some((first, rest)) = frames.split_first() {
+        (std::slice::from_ref(first), rest)
+    } else {
+        return incomplete("no video frames".to_owned());
+    };
+    if targets.is_empty() {
+        return incomplete("no target frames for identity".to_owned());
     }
 
-    let mut per_frame_sims = Vec::with_capacity(frames.len());
-    let mut per_frame_face_counts = Vec::with_capacity(frames.len());
-    let mut expected_faces: Option<usize> = None;
+    let mut per_frame_sims = Vec::with_capacity(targets.len());
+    let mut per_frame_face_counts = Vec::with_capacity(targets.len());
+    let mut expected_faces = None;
     let mut matched_faces = 0usize;
-    for frame in frames {
-        let score = scorer.score_multi_ref(anchor_refs, frame);
-        if expected_faces.is_none() && score.ref_faces_detected > 0 {
-            expected_faces = Some(score.ref_faces_detected);
+    for (i, frame) in targets.iter().enumerate() {
+        let score = scorer.score_multi_ref(refs, frame);
+        match score.status {
+            FaceIdStatus::Error(reason) => return incomplete(format!("sample {i}: {reason}")),
+            FaceIdStatus::MissingFaceInRef => {
+                return incomplete("no face detected in the identity reference".to_owned());
+            }
+            FaceIdStatus::Scored | FaceIdStatus::MissingFaceInOutput => {}
+        }
+        if *expected_faces.get_or_insert(score.ref_faces_detected) != score.ref_faces_detected {
+            return incomplete("identity reference face count changed during scoring".to_owned());
         }
         matched_faces += score.matched_pairs.len();
         per_frame_face_counts.push(score.out_faces_detected);
-        per_frame_sims.push(score.similarity.filter(|v| v.is_finite()));
+        per_frame_sims.push(score.similarity);
     }
 
-    finalize_video_face_id_report(
+    let expected = expected_faces.unwrap_or(1);
+    let mut report = finalize_video_face_id_report(
         per_frame_sims,
         per_frame_face_counts,
-        expected_faces.unwrap_or(1),
+        expected,
         matched_faces,
         motion_amplitude,
         is_static_video,
-    )
+    );
+    if anchored {
+        let required = expected * targets.len();
+        report.target = Some(FaceIdScore {
+            similarity: report.coverage_weighted_similarity,
+            ref_faces_detected: required,
+            out_faces_detected: report.per_frame_face_counts.iter().sum(),
+            status: if matched_faces < required {
+                FaceIdStatus::MissingFaceInOutput
+            } else {
+                FaceIdStatus::Scored
+            },
+            // A pair of face indices has no unique meaning across different frames.
+            matched_pairs: Vec::new(),
+        });
+    }
+    report
 }
 
 fn empty_video_face_id_report(motion_amplitude: f64, is_static_video: bool) -> VideoFaceIdReport {
     VideoFaceIdReport {
+        target: None,
+        error: None,
         sampled_frames: 0,
         detected_frames: 0,
         missed_face_frames: 0,
@@ -734,6 +737,8 @@ fn finalize_video_face_id_report(
         .collect();
 
     VideoFaceIdReport {
+        target: None,
+        error: None,
         sampled_frames,
         detected_frames,
         missed_face_frames,

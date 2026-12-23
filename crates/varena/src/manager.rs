@@ -44,6 +44,21 @@ pub(crate) struct ReclaimRequestor {
     pub(crate) loop_index: Option<usize>,
 }
 
+/// Victim selection scope for [`GpuMemoryManager::pick_next_weight_victim`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WeightVictimScope {
+    /// Rung 2 Pass 1 (zero GPU sync): all tiers with zero pending fences, excluding same-group
+    /// `LoopPrefix`.
+    IdleNonSelfPrefix,
+    /// Rung 2 Pass 2 (BEFORE Rung 3): active-loop fence pacing (`StreamTail`, then same-group
+    /// `LoopPrefix` back-to-front), syncing only the chosen victim's pending fences off-lock.
+    /// Leaves pending-fence `PinClass::Evictable` regions for Rung 4 Step C.
+    LoopPacingBeforeRung3,
+    /// Rung 4 Step C (last resort after Rung 3): all tiers including pending-fence
+    /// `PinClass::Evictable` and same-group `LoopPrefix`.
+    AllWithFenceWait,
+}
+
 /// Category of GPU VRAM residing outside `varena`'s own VMM slabs that is accounted against
 /// the single device-level capacity table (`var-047`, `var-048`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -2656,11 +2671,11 @@ impl GpuMemoryManager {
         //   - Pass 1 (zero sync): evict unpinned idle regions in strict tier order:
         //       Evictable (unscheduled -> upcoming) -> StreamTail (ring/Belady/MRU) ->
         //       active LoopPlan Evictable -> cross-model LoopPrefix (NEVER same-group LoopPrefix!)
-        //   - Pass 2 (StreamTail fence-pacing BEFORE Rung 3!): if still short and an unpinned
-        //       StreamTail victim has a pending consumer fence (fast CUDA Graph replay racing
-        //       ahead of GPU execution), sync ONLY that single StreamTail victim's event off-lock
-        //       and evict it — avoiding Rung 3 scratch/WarmCache graph invalidations and keeping
-        //       LoopPrefix (0..K) 100% resident!
+        //   - Pass 2 (BEFORE Rung 3): active-loop fence pacing — `StreamTail` (ring/Belady/MRU)
+        //       and, last, same-group `LoopPrefix` back-to-front (syncing only the chosen victim's
+        //       events off-lock). Leaves pending-fence `PinClass::Evictable` regions for Rung 4
+        //       Step C so Rung 3 WarmCache hooks and Rung 4 persistent fence waits run first.
+        //       Evicting a loop weight never invalidates a captured graph; Rung 3 can.
         // ------------------------------------------------------------------
         report.rung_reached = 2;
         let rem2 = target_bytes.saturating_sub(report.reclaimed_bytes);
@@ -2706,7 +2721,8 @@ impl GpuMemoryManager {
         // Rung 4 (FenceWaitAndRetry — last resort, NEVER `ctx_synchronize()`):
         //   - sync ONLY individual pending fences of reclaimable PersistentPool slabs &
         //     candidate WeightRegions strictly OFF-LOCK (propagating fence errors -> quarantine!)
-        //   - allows last-resort emergency eviction of same-group LoopPrefix only if all else failed
+        //   - retries weight eviction across all tiers (including pending-fence `Evictable` and
+        //     same-group `LoopPrefix`) after Rung 3 / Step A released persistent buffers and pins
         //   - invoke HookPriority::LastResort hooks strictly OFF-LOCK
         // ------------------------------------------------------------------
         report.rung_reached = 4;
@@ -2821,7 +2837,11 @@ impl GpuMemoryManager {
         // order (Evictable -> StreamTail -> active LoopPlan Evictable -> cross-model LoopPrefix),
         // NEVER evicting same-group `LoopPrefix` blocks!
         while freed < target_bytes {
-            let victim = self.pick_next_weight_victim(&skipped, false, false, requestor, false);
+            let victim = self.pick_next_weight_victim(
+                &skipped,
+                WeightVictimScope::IdleNonSelfPrefix,
+                requestor,
+            );
             let Some(region) = victim else {
                 break;
             };
@@ -2835,13 +2855,18 @@ impl GpuMemoryManager {
             }
         }
 
-        // Pass 2 (StreamTail fence pacing BEFORE Rung 3): when rapid CUDA Graph replay races
-        // ahead of GPU execution so all `StreamTail` candidates still have pending consumer
-        // events, sync ONLY the furthest `StreamTail` victim's individual event off-lock and
-        // evict it rather than escalating into Rung 3 (which would trim ScratchArenas / fire
-        // WarmCache hooks and invalidate captured CUDA Graphs!).
+        // Pass 2 (BEFORE Rung 3): active-loop fence pacing — when CUDA Graph replay races ahead
+        // of the GPU, every `StreamTail` candidate still has a pending consumer event; sync ONLY
+        // the chosen victim's events off-lock. Same-group `LoopPrefix` goes last, back-to-front,
+        // so lookahead or activation growth shrinks the prefix instead of trimming scratch /
+        // firing WarmCache hooks (Rung 3). Pending-fence `PinClass::Evictable` regions stay
+        // deferred to Rung 4 Step C so WarmCache persistent frees are waited on first.
         while freed < target_bytes {
-            let victim = self.pick_next_weight_victim(&skipped, true, true, requestor, false);
+            let victim = self.pick_next_weight_victim(
+                &skipped,
+                WeightVictimScope::LoopPacingBeforeRung3,
+                requestor,
+            );
             let Some(region) = victim else {
                 break;
             };
@@ -3089,11 +3114,15 @@ impl GpuMemoryManager {
         let mut evicted = 0usize;
 
         // Step C: if still short, sync ONLY individual pending fences of candidate unpinned
-        // WeightRegions (5-tier priority; allows last-resort emergency eviction of same-group
-        // `LoopPrefix` only after all Evictable, StreamTail, and Rung-3 ephemera were exhausted).
+        // WeightRegions across all 5 tiers (including pending-fence `Evictable` and same-group
+        // `LoopPrefix` after Rung 3 / Step A released persistent buffers and pins).
         let mut skipped: BTreeSet<u64> = BTreeSet::new();
         while freed < target_bytes {
-            let victim = self.pick_next_weight_victim(&skipped, true, false, requestor, true);
+            let victim = self.pick_next_weight_victim(
+                &skipped,
+                WeightVictimScope::AllWithFenceWait,
+                requestor,
+            );
             let Some(region) = victim else {
                 break;
             };
@@ -3145,8 +3174,13 @@ impl GpuMemoryManager {
     /// hold even when no [`LoopPlan`] is actively armed:
     /// - Skips `Pinned`, `Unmapped`, `filling`, `evicting`, `quarantined`, NCCL-registered
     ///   regions (`var-047`), thread-local protected regions, and `requestor.region_id`.
-    /// - When `allow_pending_fences == false` (Rung 2 Pass 1), skips regions with pending fences.
-    /// - When `stream_tail_only == true` (Rung 2 Pass 2), selects ONLY `PinClass::StreamTail`.
+    /// - `scope == IdleNonSelfPrefix` (Rung 2 Pass 1): skips regions with pending fences and skips
+    ///   same-group `LoopPrefix`.
+    /// - `scope == LoopPacingBeforeRung3` (Rung 2 Pass 2): selects `StreamTail` and, last,
+    ///   same-group `LoopPrefix` back-to-front (with or without pending fences), leaving
+    ///   pending-fence `PinClass::Evictable` regions for Rung 4 Step C.
+    /// - `scope == AllWithFenceWait` (Rung 4 Step C): all tiers including pending-fence
+    ///   `PinClass::Evictable` and same-group `LoopPrefix`.
     /// - Eviction tier order (evicted FIRST -> LAST):
     ///   0. Unscheduled `PinClass::Evictable` (outside active `LoopPlan` and
     ///      `upcoming_region_positions`) -> normal before `high_priority`, oldest LRU first.
@@ -3158,20 +3192,20 @@ impl GpuMemoryManager {
     ///   3. Active `LoopPlan` unclassified `PinClass::Evictable` -> furthest cyclic Belady
     ///      distance first, tie-broken by oldest LRU.
     ///   4. `PinClass::LoopPrefix` -> **IMMUNE** to intra-run eviction from a sibling
-    ///      `StreamTail` / same-group requestor unless `allow_same_group_prefix == true` (Rung 4
-    ///      last-resort emergency!). Cross-model switches and explicit `reclaim()` evict other
-    ///      groups' `LoopPrefix` back-to-front (highest `loop_index` first so `0, 1, 2...` stay
-    ///      resident longest).
+    ///      `StreamTail` / same-group requestor in Rung 2 Pass 1; eligible back-to-front in
+    ///      Rung 2 Pass 2 (before Rung 3) and Rung 4 Step C. Cross-model switches and explicit
+    ///      `reclaim()` evict other groups' `LoopPrefix` back-to-front (highest `loop_index` first
+    ///      so `0, 1, 2...` stay resident longest).
     /// - Classes rank only for the live working set: regions in the active plan's phase or in the
     ///   requestor's loop group. Every other region ranks as `Evictable` (idle cache).
     fn pick_next_weight_victim(
         &self,
         skipped: &BTreeSet<u64>,
-        allow_pending_fences: bool,
-        stream_tail_only: bool,
+        scope: WeightVictimScope,
         requestor: Option<ReclaimRequestor>,
-        allow_same_group_prefix: bool,
     ) -> Option<Arc<WeightRegion>> {
+        let allow_pending_fences = !matches!(scope, WeightVictimScope::IdleNonSelfPrefix);
+        let allow_same_group_prefix = !matches!(scope, WeightVictimScope::IdleNonSelfPrefix);
         let (plan_info, upcoming_positions, group_cursors, candidates): (
             Option<(Arc<LoopPlan>, usize, usize)>,
             HashMap<RegionId, usize>,
@@ -3230,9 +3264,6 @@ impl GpuMemoryManager {
                 continue;
             }
             let pin_class = reg.pin_class();
-            if stream_tail_only && pin_class != PinClass::StreamTail {
-                continue;
-            }
             let (eligible, lru, loop_order) = {
                 let inner = reg.inner.lock().unwrap_or_else(|e| e.into_inner());
                 let basic = inner.state == RegionState::Mapped
@@ -3267,6 +3298,12 @@ impl GpuMemoryManager {
             } else {
                 PinClass::Evictable
             };
+            if matches!(scope, WeightVictimScope::LoopPacingBeforeRung3)
+                && class != PinClass::StreamTail
+                && !(class == PinClass::LoopPrefix && same_group)
+            {
+                continue;
+            }
 
             match class {
                 PinClass::StreamTail => {

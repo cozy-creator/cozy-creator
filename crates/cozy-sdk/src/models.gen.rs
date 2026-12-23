@@ -342,7 +342,7 @@ pub struct AnimaGenerateRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<MediaInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub strength: Option<f64>,
+    pub denoise: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control: Option<Vec<AnimaGenerateControlItem>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -382,7 +382,7 @@ pub struct AnimaImageRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<MediaInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub strength: Option<f64>,
+    pub denoise: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control: Option<Vec<AnimaImageControlItem>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1726,7 +1726,7 @@ pub struct MinimaxH3RegenerateShotRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub strength: Option<f64>,
+    pub denoise: Option<f64>,
     pub seed: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality: Option<String>,
@@ -1783,7 +1783,7 @@ pub struct MinimaxH3UpscaleRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub strength: Option<f64>,
+    pub denoise: Option<f64>,
 }
 
 impl ModelRequest for MinimaxH3UpscaleRequest {
@@ -2012,14 +2012,14 @@ impl ModelRequest for MossImageImageRequest {
     const TARGET: &'static str = "moss-image/image";
 }
 
-/// Request payload for `moss-image/image_to_image`: The picture remade from the prompt (`remake`): 50 Euler steps at CFG 3, those above `strength` skipped.
+/// Request payload for `moss-image/image_to_image`: The picture remade from the prompt (`remake`): 50 Euler steps at CFG 3, those above `denoise` skipped.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MossImageImageToImageRequest {
     pub image: MediaInput,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub strength: Option<f64>,
+    pub denoise: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub megapixels: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3012,7 +3012,7 @@ pub struct SdxlGenerateRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<MediaInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub strength: Option<f64>,
+    pub denoise: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control: Option<Vec<SdxlGenerateControlItem>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3059,7 +3059,7 @@ pub struct SdxlImageRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<MediaInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub strength: Option<f64>,
+    pub denoise: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control: Option<Vec<SdxlImageControlItem>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

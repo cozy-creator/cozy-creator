@@ -6,7 +6,7 @@ use serde_json::Value;
 use crate::shared::{IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "generate", summary = "Anima Base 1.0 image, as a WebP: from words, an inpaint control map, or a start picture.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
+#[cozy(entrypoint = "generate", summary = "Anima Base 1.0 image, as a WebP: from words, an inpaint control map, or a start picture.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead.", "strength" => "Use `denoise` instead of `strength`."))]
 pub struct GenerateInput {
     #[cozy(default = "")]
     pub prompt: String,
@@ -17,7 +17,7 @@ pub struct GenerateInput {
     #[cozy(staged_media(image))]
     pub image: Option<StagedMedia>,
     #[cozy(default = 0.9, gt = 0.0, le = 1.0, advanced)]
-    pub strength: f64,
+    pub denoise: f64,
     #[cozy(default, type_json = "{\"list\":{\"fields\":[{\"asset_bound\":{\"prepare\":{\"max_pixels\":16777216,\"profile\":\"image-fit/1\"}},\"name\":\"image\",\"type\":{\"asset\":\"image\"}},{\"name\":\"kind\",\"type\":{\"literal\":[\"inpaint\"]}},{\"constraints\":{\"ge\":0,\"le\":2},\"default\":1,\"name\":\"strength\",\"type\":\"float\",\"wire\":\"optional\"}]}}")]
     pub control: Vec<Value>,
     #[cozy(omissible, ge = 1, type_json = "{\"union\":[\"int\",\"null\"]}")]
@@ -37,14 +37,14 @@ pub struct GenerateInput {
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "image", summary = "Anima Base 1.0 on a canvas: `generate` from the box. A start picture or inpaint mask makes it an edit.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
+#[cozy(entrypoint = "image", summary = "Anima Base 1.0 on a canvas: `generate` from the box. A start picture or inpaint mask makes it an edit.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead.", "strength" => "Use `denoise` instead of `strength`."))]
 pub struct ImageInput {
     #[cozy(default = "")]
     pub prompt: String,
     #[cozy(staged_media(image))]
     pub image: Option<StagedMedia>,
     #[cozy(default = 0.9, gt = 0.0, le = 1.0, advanced)]
-    pub strength: f64,
+    pub denoise: f64,
     #[cozy(default, type_json = "{\"list\":{\"fields\":[{\"asset_bound\":{\"prepare\":{\"max_pixels\":16777216,\"profile\":\"image-fit/1\"}},\"name\":\"image\",\"type\":{\"asset\":\"image\"}},{\"name\":\"kind\",\"type\":{\"literal\":[\"inpaint\"]}},{\"constraints\":{\"ge\":0,\"le\":2},\"default\":1,\"name\":\"strength\",\"type\":\"float\",\"wire\":\"optional\"}]}}")]
     pub control: Vec<Value>,
     #[cozy(extra_json = "{\"ratios\":{\"max\":16,\"min\":0.0625}}")]

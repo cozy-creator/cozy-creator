@@ -4144,7 +4144,7 @@ pub fn emit_minimax_h3_video_on_request(
         req.set_output_meta("resolution", json!(res));
     }
     if let Some(st) = out.upscale_strength {
-        req.set_output_meta("strength", json!(st));
+        req.set_output_meta("denoise", json!(st));
     }
     req.set_model_override(active_variant_name);
 
